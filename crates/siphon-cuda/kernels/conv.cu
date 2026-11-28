@@ -17,6 +17,7 @@
 // own state column before overwriting it.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 namespace {
 
@@ -300,28 +301,40 @@ __device__ __forceinline__ void combine_row_wide(const __nv_bfloat16* experts, c
     }
 }
 
-}  // namespace
+__device__ __forceinline__ void load_combined_row_wide(const float* combined, int r, int c0,
+                                                       __nv_bfloat16 (&cb)[kMoeConvWideCols]) {
+    const float* p = combined + size_t(r) * kHidden + c0;
+    const float4 v0 = __ldcs(reinterpret_cast<const float4*>(p));
+    const float4 v1 = __ldcs(reinterpret_cast<const float4*>(p + 4));
+    cb[0] = __float2bfloat16(v0.x);
+    cb[1] = __float2bfloat16(v0.y);
+    cb[2] = __float2bfloat16(v0.z);
+    cb[3] = __float2bfloat16(v0.w);
+    cb[4] = __float2bfloat16(v1.x);
+    cb[5] = __float2bfloat16(v1.y);
+    cb[6] = __float2bfloat16(v1.z);
+    cb[7] = __float2bfloat16(v1.w);
+}
 
-// moe_conv_residual_2304 for the rows of a chunk: the MoE combine of each row's 8 expert
-// outputs (experts [rows, 8, 2304], weights [rows, 8]), the post-MLP conv and
-// out = bf16(residual + conv) ([rows, 2304]). A block takes 29 output rows and 128 columns
-// (16 threads x 8 BF16s per row, 8 rows in parallel across 4 warps), walking the 32-row
-// window (3 halo rows + 29 output rows) in 4 full 8-row steps through shared memory.
-//
-// Only `blockIdx.y == 0` reads `state`, so once its 4 steps finish it shifts the chunk's
-// last 3 combines into `state` in place with zero race and zero extra launch (recomputing
-// the last 3 rows' combines when `rows > 29`, or reusing `comb_s` / saved old `state`
-// otherwise). When `proj_state` is non-null (and `rows >= 3`), `blockIdx.y == 0` also
-// shifts `proj`, `k_raw` and `v_raw` into `proj_state`, `k_state` and `v_state`,
-// eliminating all 4 `shift_state_rows` launches per prefill visit. Every row and state
-// rounds as the single-row kernel does, bit for bit. Grid: (18, ceil(rows / 29)), 128 threads.
-extern "C" __global__ void __launch_bounds__(kMoeConvWideThreads)
-moe_conv_residual_rows_2304(const __nv_bfloat16* experts, const float* weights,
-                            const __nv_bfloat16* __restrict__ weight, float* state,
-                            const float* residual, __nv_bfloat16* __restrict__ out, int rows,
-                            const __nv_bfloat16* proj, float* proj_state,
-                            const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
-                            float* k_state, float* v_state) {
+__device__ __forceinline__ void load_combined_f16_row_wide(
+    const __half* combined, int r, int c0, __nv_bfloat16 (&cb)[kMoeConvWideCols]) {
+    const uint4 raw = __ldcs(reinterpret_cast<const uint4*>(combined + size_t(r) * kHidden + c0));
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&words[i]));
+        cb[2 * i] = __float2bfloat16(f.x);
+        cb[2 * i + 1] = __float2bfloat16(f.y);
+    }
+}
+
+template <int kCombineMode>
+__device__ __forceinline__ void moe_conv_residual_rows_impl(
+    const __nv_bfloat16* experts, const float* weights, const float* combined_f32,
+    const __half* combined_f16, const __nv_bfloat16* __restrict__ weight, float* state,
+    const float* residual, __nv_bfloat16* __restrict__ out, int rows, const __nv_bfloat16* proj,
+    float* proj_state, const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw, float* k_state,
+    float* v_state) {
     constexpr int kRingMask = kMoeConvWideRing - 1;
     __shared__ __align__(16) __nv_bfloat16 comb_s[kMoeConvWideRing][kMoeConvWideBlockCols];
     __shared__ __align__(16) float old_state_s[kKernel - 1][kMoeConvWideBlockCols];
@@ -377,7 +390,13 @@ moe_conv_residual_rows_2304(const __nv_bfloat16* experts, const float* weights,
             *reinterpret_cast<uint4*>(&comb_s[idx & kRingMask][c_local]) = *reinterpret_cast<const uint4*>(cb);
         } else if (r < r_end) {
             __nv_bfloat16 cb[kMoeConvWideCols];
-            combine_row_wide(experts, weights, r, c0, cb);
+            if constexpr (kCombineMode == 2) {
+                load_combined_f16_row_wide(combined_f16, r, c0, cb);
+            } else if constexpr (kCombineMode == 1) {
+                load_combined_row_wide(combined_f32, r, c0, cb);
+            } else {
+                combine_row_wide(experts, weights, r, c0, cb);
+            }
             *reinterpret_cast<uint4*>(&comb_s[idx & kRingMask][c_local]) = *reinterpret_cast<const uint4*>(cb);
         }
         __syncthreads();
@@ -424,7 +443,13 @@ moe_conv_residual_rows_2304(const __nv_bfloat16* experts, const float* weights,
                 unpack_bf16x8(*reinterpret_cast<const uint4*>(&comb_s[(kOld + src_r) & kRingMask][c_local]), sv);
             } else {
                 __nv_bfloat16 cb[kMoeConvWideCols];
-                combine_row_wide(experts, weights, src_r, c0, cb);
+                if constexpr (kCombineMode == 2) {
+                    load_combined_f16_row_wide(combined_f16, src_r, c0, cb);
+                } else if constexpr (kCombineMode == 1) {
+                    load_combined_row_wide(combined_f32, src_r, c0, cb);
+                } else {
+                    combine_row_wide(experts, weights, src_r, c0, cb);
+                }
 #pragma unroll
                 for (int j = 0; j < kMoeConvWideCols; ++j) {
                     sv[j] = __bfloat162float(cb[j]);
@@ -454,6 +479,64 @@ moe_conv_residual_rows_2304(const __nv_bfloat16* experts, const float* weights,
             }
         }
     }
+}
+
+}  // namespace
+
+// moe_conv_residual_2304 for the rows of a chunk: the MoE combine of each row's 8 expert
+// outputs (experts [rows, 8, 2304], weights [rows, 8]), the post-MLP conv and
+// out = bf16(residual + conv) ([rows, 2304]). A block takes 61 output rows and 128 columns
+// (16 threads x 8 BF16s per row, 8 rows in parallel across 4 warps), walking the 64-row
+// window (3 halo rows + 61 output rows) in 8 full 8-row steps through a 32-row rolling
+// shared-memory ring.
+//
+// Only `blockIdx.y == 0` reads `state`, so once its steps finish it shifts the chunk's
+// last 3 combines into `state` in place with zero race and zero extra launch (recomputing
+// the last 3 rows' combines when `rows > 61`, or reusing `comb_s` / saved old `state`
+// otherwise). When `proj_state` is non-null (and `rows >= 3`), `blockIdx.y == 0` also
+// shifts `proj`, `k_raw` and `v_raw` into `proj_state`, `k_state` and `v_state`,
+// eliminating all 4 `shift_state_rows` launches per prefill visit. Every row and state
+// rounds as the single-row kernel does, bit for bit. Grid: (18, ceil(rows / 61)), 128 threads.
+extern "C" __global__ void __launch_bounds__(kMoeConvWideThreads)
+moe_conv_residual_rows_2304(const __nv_bfloat16* experts, const float* weights,
+                            const __nv_bfloat16* __restrict__ weight, float* state,
+                            const float* residual, __nv_bfloat16* __restrict__ out, int rows,
+                            const __nv_bfloat16* proj, float* proj_state,
+                            const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
+                            float* k_state, float* v_state) {
+    moe_conv_residual_rows_impl<0>(experts, weights, nullptr, nullptr, weight, state, residual, out,
+                                   rows, proj, proj_state, k_raw, v_raw, k_state, v_state);
+}
+
+// Pre-combined F32 form of `moe_conv_residual_rows_2304`: reads `combined` ([rows, 2304] F32,
+// produced by `w2`'s fused weighted-combine epilogue), rounds each value to BF16 before the
+// post-MLP short conv (matching `moe_conv_residual_2304`), adds `residual`, writes `out`,
+// and updates `state` (plus optional visit states) in place.
+// Grid: (18, ceil(rows / 61)), 128 threads.
+extern "C" __global__ void __launch_bounds__(kMoeConvWideThreads)
+moe_conv_residual_rows_combined_2304(const float* combined,
+                                     const __nv_bfloat16* __restrict__ weight, float* state,
+                                     const float* residual, __nv_bfloat16* __restrict__ out,
+                                     int rows, const __nv_bfloat16* proj, float* proj_state,
+                                     const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
+                                     float* k_state, float* v_state) {
+    moe_conv_residual_rows_impl<1>(nullptr, nullptr, combined, nullptr, weight, state, residual,
+                                   out, rows, proj, proj_state, k_raw, v_raw, k_state, v_state);
+}
+
+// Pre-combined FP16 form of `moe_conv_residual_rows_2304`: reads `combined` ([rows, 2304]
+// FP16, produced by `w2`'s `red.global.add.noftz.v4.f16x2` epilogue on sm_90+/sm_120a),
+// rounds to BF16 before the post-MLP short conv, and cuts MoE conv reads to `11.8 MB`
+// (L2-resident from `w2`). Grid: (18, ceil(rows / 61)), 128 threads.
+extern "C" __global__ void __launch_bounds__(kMoeConvWideThreads)
+moe_conv_residual_rows_combined_f16_2304(const __half* combined,
+                                         const __nv_bfloat16* __restrict__ weight, float* state,
+                                         const float* residual, __nv_bfloat16* __restrict__ out,
+                                         int rows, const __nv_bfloat16* proj, float* proj_state,
+                                         const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
+                                         float* k_state, float* v_state) {
+    moe_conv_residual_rows_impl<2>(nullptr, nullptr, nullptr, combined, weight, state, residual,
+                                   out, rows, proj, proj_state, k_raw, v_raw, k_state, v_state);
 }
 
 namespace {

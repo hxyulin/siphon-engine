@@ -103,9 +103,15 @@ pub const MAX_PREFILL_ROWS: usize = 4096;
 const PREFILL_BLOCK_ROWS: usize = 128;
 /// Threads per prefill block.
 const PREFILL_BLOCK: u32 = 256;
+/// Threads per Blackwell warp-specialized prefill block (8 consumer + 4 producer warps).
+const PREFILL_WS_BLOCK: u32 = 384;
 /// Dynamic shared memory of a prefill block, checked against the kernel's layout by
 /// `static_assert`s in `attention.cu`. One block fits on an SM.
 const PREFILL_SHARED_BYTES: u32 = 84_432;
+/// Dynamic shared memory of a Blackwell warp-specialized prefill block (4-stage FP4 or
+/// 3-stage FP8 K/VT ring plus 2-stage private V staging), checked against `PrefillWsShared`'s
+/// `static_assert`s.
+const PREFILL_WS_SHARED_BYTES: u32 = 86_016;
 /// Maximum global `block_m` blocks across up to `BATCH_ROWS` packed slices totaling at most
 /// `MAX_PREFILL_ROWS` rows (`kPrefillPackedMaxBlocks` in `attention.cu`).
 pub const PREFILL_PACKED_MAX_BLOCKS: usize = 192;
@@ -1301,18 +1307,21 @@ impl Attention {
         let prefill_fp4_g32 = module.load_function("prefill_attention_fp4_g32")?;
         let prefill_fp4_mma = module.load_function("prefill_attention_fp4_mma")?;
         let prefill_fp4_g32_mma = module.load_function("prefill_attention_fp4_g32_mma")?;
-        for function in [
-            &prefill,
-            &prefill_fp8,
-            &prefill_fp8_mma,
-            &prefill_fp4,
-            &prefill_fp4_g32,
-            &prefill_fp4_mma,
-            &prefill_fp4_g32_mma,
-        ] {
+        for function in [&prefill, &prefill_fp8, &prefill_fp4, &prefill_fp4_g32] {
             function.set_attribute(
                 CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 PREFILL_SHARED_BYTES.cast_signed(),
+            )?;
+        }
+        let ws_smem = if crate::BLOCK_SCALED_MMA {
+            PREFILL_WS_SHARED_BYTES
+        } else {
+            PREFILL_SHARED_BYTES
+        };
+        for function in [&prefill_fp8_mma, &prefill_fp4_mma, &prefill_fp4_g32_mma] {
+            function.set_attribute(
+                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                ws_smem.cast_signed(),
             )?;
         }
         let sms = u32::try_from(
@@ -2617,22 +2626,30 @@ impl Attention {
             input_keys
         };
 
-        let function = match (&*cache.data, products) {
-            (KvData::Bf16 { .. }, _) => &self.prefill,
-            (KvData::Fp8 { .. }, Products::Bf16) => &self.prefill_fp8,
-            (KvData::Fp8 { .. }, Products::Fp8 | Products::Fp4) => &self.prefill_fp8_mma,
+        let (function, warp_specialized) = match (&*cache.data, products) {
+            (KvData::Bf16 { .. }, _) => (&self.prefill, false),
+            (KvData::Fp8 { .. }, Products::Bf16) => (&self.prefill_fp8, false),
+            (KvData::Fp8 { .. }, Products::Fp8 | Products::Fp4) => {
+                (&self.prefill_fp8_mma, crate::BLOCK_SCALED_MMA)
+            }
             // On sm_89, `prefill_attention_fp4[_g32]_mma` decodes staged NVFP4 keys and values to
             // E4M3 and runs both Q K^T and P V on native Ada FP8 tensor cores (330 TF/s).
             (KvData::Nvfp4 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
-                &self.prefill_fp4_mma
+                (&self.prefill_fp4_mma, false)
             }
             (KvData::Nvfp4G32 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
-                &self.prefill_fp4_g32_mma
+                (&self.prefill_fp4_g32_mma, false)
             }
-            (KvData::Nvfp4 { .. }, Products::Bf16 | Products::Fp8) => &self.prefill_fp4,
-            (KvData::Nvfp4 { .. }, Products::Fp4) => &self.prefill_fp4_mma,
-            (KvData::Nvfp4G32 { .. }, Products::Bf16 | Products::Fp8) => &self.prefill_fp4_g32,
-            (KvData::Nvfp4G32 { .. }, Products::Fp4) => &self.prefill_fp4_g32_mma,
+            (KvData::Nvfp4 { .. }, Products::Bf16 | Products::Fp8) => (&self.prefill_fp4, false),
+            (KvData::Nvfp4 { .. }, Products::Fp4) => {
+                (&self.prefill_fp4_mma, crate::BLOCK_SCALED_MMA)
+            }
+            (KvData::Nvfp4G32 { .. }, Products::Bf16 | Products::Fp8) => {
+                (&self.prefill_fp4_g32, false)
+            }
+            (KvData::Nvfp4G32 { .. }, Products::Fp4) => {
+                (&self.prefill_fp4_g32_mma, crate::BLOCK_SCALED_MMA)
+            }
         };
         let null_table: u64 = 0;
         let mut launch = stream.launch_builder(function);
@@ -2664,8 +2681,20 @@ impl Attention {
             .arg(&null_table);
         let config = LaunchConfig {
             grid_dim: (u32::try_from(scratch.blocks)?, 1, 1),
-            block_dim: (PREFILL_BLOCK, 1, 1),
-            shared_mem_bytes: PREFILL_SHARED_BYTES,
+            block_dim: (
+                if warp_specialized {
+                    PREFILL_WS_BLOCK
+                } else {
+                    PREFILL_BLOCK
+                },
+                1,
+                1,
+            ),
+            shared_mem_bytes: if warp_specialized {
+                PREFILL_WS_SHARED_BYTES
+            } else {
+                PREFILL_SHARED_BYTES
+            },
         };
         // SAFETY: the arguments match `prefill_attention_bf16(const bf16* q, const bf16* k_in,
         // const bf16* v_in, const bf16* k_cache, const bf16* v_cache, const bf16* bias, const
@@ -2772,20 +2801,28 @@ impl Attention {
             input_keys
         };
 
-        let function = match (&*cache.data, products) {
-            (KvData::Bf16 { .. }, _) => &self.prefill,
-            (KvData::Fp8 { .. }, Products::Bf16) => &self.prefill_fp8,
-            (KvData::Fp8 { .. }, Products::Fp8 | Products::Fp4) => &self.prefill_fp8_mma,
+        let (function, warp_specialized) = match (&*cache.data, products) {
+            (KvData::Bf16 { .. }, _) => (&self.prefill, false),
+            (KvData::Fp8 { .. }, Products::Bf16) => (&self.prefill_fp8, false),
+            (KvData::Fp8 { .. }, Products::Fp8 | Products::Fp4) => {
+                (&self.prefill_fp8_mma, crate::BLOCK_SCALED_MMA)
+            }
             (KvData::Nvfp4 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
-                &self.prefill_fp4_mma
+                (&self.prefill_fp4_mma, false)
             }
             (KvData::Nvfp4G32 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
-                &self.prefill_fp4_g32_mma
+                (&self.prefill_fp4_g32_mma, false)
             }
-            (KvData::Nvfp4 { .. }, Products::Bf16 | Products::Fp8) => &self.prefill_fp4,
-            (KvData::Nvfp4 { .. }, Products::Fp4) => &self.prefill_fp4_mma,
-            (KvData::Nvfp4G32 { .. }, Products::Bf16 | Products::Fp8) => &self.prefill_fp4_g32,
-            (KvData::Nvfp4G32 { .. }, Products::Fp4) => &self.prefill_fp4_g32_mma,
+            (KvData::Nvfp4 { .. }, Products::Bf16 | Products::Fp8) => (&self.prefill_fp4, false),
+            (KvData::Nvfp4 { .. }, Products::Fp4) => {
+                (&self.prefill_fp4_mma, crate::BLOCK_SCALED_MMA)
+            }
+            (KvData::Nvfp4G32 { .. }, Products::Bf16 | Products::Fp8) => {
+                (&self.prefill_fp4_g32, false)
+            }
+            (KvData::Nvfp4G32 { .. }, Products::Fp4) => {
+                (&self.prefill_fp4_g32_mma, crate::BLOCK_SCALED_MMA)
+            }
         };
         let mut launch = stream.launch_builder(function);
         launch.arg(&q);
@@ -2816,8 +2853,20 @@ impl Attention {
             .arg(&rel_table_t);
         let config = LaunchConfig {
             grid_dim: (u32::try_from(scratch.blocks)?, 1, 1),
-            block_dim: (PREFILL_BLOCK, 1, 1),
-            shared_mem_bytes: PREFILL_SHARED_BYTES,
+            block_dim: (
+                if warp_specialized {
+                    PREFILL_WS_BLOCK
+                } else {
+                    PREFILL_BLOCK
+                },
+                1,
+                1,
+            ),
+            shared_mem_bytes: if warp_specialized {
+                PREFILL_WS_SHARED_BYTES
+            } else {
+                PREFILL_SHARED_BYTES
+            },
         };
         // SAFETY: matches `prefill_attention_*` with non-null `rel_table_t`; `rel` holds
         // `[rows, HEADS, REL_DIM]` and `rel_table_t` holds `[extent, REL_DIM]`.

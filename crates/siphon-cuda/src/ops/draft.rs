@@ -29,8 +29,9 @@ const MAX_GROUP: usize = 4;
 pub const MAX_ATTENTION_SPLITS: usize = 128;
 /// Most splits of one DFlash 2 sliding-window attention (2056 keys / 128 per split).
 pub const DFLASH2_MAX_SPLITS: usize = 17;
-/// Most concurrent sequences in one batched DFlash 2 round (32 * 8 = 256 rows).
-pub const MAX_BATCH_SEQS: usize = 32;
+/// Most concurrent sequences in one batched DFlash 2 round (64 * 8 = 512 rows).
+pub const MAX_BATCH_SEQS: usize = 64;
+const _: () = assert!(MAX_BATCH_SEQS == siphon::memory::MAX_BATCH_SPEC_SEQS);
 /// Fewest keys one attention split takes, a multiple of the kernel's chunk of 32.
 const MIN_KEYS_PER_SPLIT: usize = 128;
 /// Blocks of the first argmax pass over the vocabulary in [`DraftKernels::markov_logits`].
@@ -400,8 +401,7 @@ impl BatchAttentionScratch {
         max_keys: usize,
         max_splits: usize,
     ) -> anyhow::Result<Self> {
-        let seq_splits =
-            adaptive_batch_scratch_slots(active_slots, max_seqs, max_keys, max_splits);
+        let seq_splits = adaptive_batch_scratch_slots(active_slots, max_seqs, max_keys, max_splits);
         Self::with_seq_splits(stream, seq_splits)
     }
 
@@ -780,10 +780,12 @@ fn query_attention_batch_slots(
     )?;
     let smem = usize::try_from(attention_smem(MAX_GROUP))?;
     let threads = (BLOCK * 32) as u32;
-    let per_sm_bf16 =
-        usize::try_from(bf16_kernel.occupancy_max_active_blocks_per_multiprocessor(threads, smem, None)?)?;
-    let per_sm_fp8 =
-        usize::try_from(fp8_kernel.occupancy_max_active_blocks_per_multiprocessor(threads, smem, None)?)?;
+    let per_sm_bf16 = usize::try_from(
+        bf16_kernel.occupancy_max_active_blocks_per_multiprocessor(threads, smem, None)?,
+    )?;
+    let per_sm_fp8 = usize::try_from(
+        fp8_kernel.occupancy_max_active_blocks_per_multiprocessor(threads, smem, None)?,
+    )?;
     Ok((sms, sms * per_sm_bf16.min(per_sm_fp8).max(1)))
 }
 
@@ -2875,7 +2877,15 @@ impl DraftKernels {
             shared_mem_bytes: 0,
         };
         // SAFETY: `c` matches `DflashBatchCommit`; `cache_table` holds live ring pointers.
-        unsafe { launch_by_value(stream, &self.dflash_commit_rope_store_batch, config, &c, true) }?;
+        unsafe {
+            launch_by_value(
+                stream,
+                &self.dflash_commit_rope_store_batch,
+                config,
+                &c,
+                true,
+            )
+        }?;
         Ok(())
     }
 
@@ -3016,7 +3026,8 @@ impl DraftKernels {
         fp8: bool,
     ) -> anyhow::Result<()> {
         let mut q = q.view_mut();
-        let (k, v, controls, cache_table) = (k.view(), v.view(), controls.view(), cache_table.view());
+        let (k, v, controls, cache_table) =
+            (k.view(), v.view(), controls.view(), cache_table.view());
         ensure!(seqs > 0 && layer < layers, "invalid batch rope dims");
         check_len("q", q.len(), seqs * BLOCK * q_heads * HEAD_DIM)?;
         check_len("k", k.len(), seqs * BLOCK * KV_WIDTH)?;
@@ -3261,7 +3272,10 @@ impl DraftKernels {
     ) -> anyhow::Result<()> {
         let y = y.view();
         let mut out = out.view_mut();
-        ensure!(seqs > 0 && (1..BLOCK).contains(&steps), "invalid gather dims");
+        ensure!(
+            seqs > 0 && (1..BLOCK).contains(&steps),
+            "invalid gather dims"
+        );
         check_len("y", y.len(), seqs * BLOCK * HIDDEN)?;
         check_len("out", out.len(), seqs * steps * HIDDEN)?;
         let mut args = KernelArgs::default();
@@ -3306,7 +3320,10 @@ impl DraftKernels {
             races.view(),
         );
         let (mut ids, mut confidence) = (ids.view_mut(), confidence.view_mut());
-        ensure!(seqs > 0 && (1..BLOCK).contains(&steps), "invalid select_batch dims");
+        ensure!(
+            seqs > 0 && (1..BLOCK).contains(&steps),
+            "invalid select_batch dims"
+        );
         check_len("cand", cand.len(), seqs * steps * TOP_K)?;
         check_len("unary", unary.len(), seqs * steps * TOP_K)?;
         check_len("hp", hp.len(), seqs * steps * RANK)?;

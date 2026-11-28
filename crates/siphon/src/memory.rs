@@ -82,19 +82,18 @@ pub fn validate_verify_widths(widths: &[usize]) -> anyhow::Result<()> {
 
 /// Rows of the largest batched step: one per stream.
 pub const BATCH_ROWS: usize = 64;
-/// Most total rows (`seqs * width`) one batched verify takes.
-pub const BATCH_VERIFY_MAX_ROWS: usize = 256;
+/// Most total rows (`seqs * width`) one batched verify takes (`64 * 8 = 512`).
+pub const BATCH_VERIFY_MAX_ROWS: usize = 512;
 /// Most concurrent sequences one batched DFlash 2 speculation call handles.
-pub const MAX_BATCH_SPEC_SEQS: usize = 32;
+pub const MAX_BATCH_SPEC_SEQS: usize = 64;
 /// Adaptive batched verify widths chosen by `Speculator::choose_batch_width`.
 pub const BATCH_SPEC_WIDTHS: [usize; 4] = [2, 4, 6, 8];
 /// Tight padded sequence-count buckets for batched verify and batched DFlash 2 CUDA graphs.
-/// Uses step 1 for `1..=8` (0% padding) and step 2 for `10..=32` (at most 1 dummy slot,
-/// <= 5.9% overhead for `seqs >= 17`), bounding warmup graphs to at most 20 sequence
-/// counts across `1..=32` (12 for `C <= 16`) so changing concurrency never triggers live
-/// `cuGraphInstantiateWithFlags` stalls.
-pub const BATCH_SEQ_BUCKETS: [usize; 20] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32,
+/// Uses step 1 for `1..=8` (0% padding), step 2 for `10..=32` (at most 1 dummy slot,
+/// <= 5.9% overhead for `seqs >= 17`), and step 8 for `40..=64`, bounding warmup graphs
+/// while covering full `B = 1..=64` concurrency without live `cuGraphInstantiateWithFlags` stalls.
+pub const BATCH_SEQ_BUCKETS: [usize; 24] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 40, 48, 56, 64,
 ];
 
 /// Smallest sequence-count bucket `>= seqs`, clamped to `max_seqs` (`max_seqs >= seqs`).
@@ -1182,7 +1181,7 @@ fn rows_scratch_arena(
     // inside Region B across strictly disjoint phases. Phase A reuses a single `gate.inputs`
     // slot sequentially and aliases `proj` (dead in Phase A).
     let dense_vals = if block_scaled_mma {
-        rows * 3 * 2 * hidden
+        rows * (4 * hidden).max(q_dims)
     } else {
         rows * (3 * hidden).max(q_dims)
     };
@@ -1191,11 +1190,11 @@ fn rows_scratch_arena(
     let b_after_proj = align_add(b_after_dense, rows * hidden * 2);
 
     let b_gate_a = align_add(
-        align_add(b_after_gdown, rows * 3 * hidden * 4),
+        align_add(b_after_gdown, rows * 3 * hidden * 2),
         rows * 2 * hidden * 2,
     );
     let b_gate_c1 = align_add(
-        align_add(b_after_proj, rows * hidden * 4),
+        align_add(b_after_proj, rows * hidden * 2),
         rows * 2 * hidden * 2,
     )
     .max(b_gate_a);
@@ -1268,19 +1267,39 @@ fn rows_scratch_arena(
 }
 
 /// Persistent per-chunk buffers of `PrefillScratch::new` shared by prefill and invariant chunks.
-fn rows_scratch_persistent(c: &TextConfig, rows: usize, invariant: bool) -> usize {
+fn rows_scratch_persistent(
+    c: &TextConfig,
+    rows: usize,
+    invariant: bool,
+    block_scaled_mma: bool,
+) -> usize {
     let hidden = c.hidden_size;
     let kv_dims = c.num_key_value_heads * c.head_dim;
     let top_k = c.num_experts_per_tok;
+    let looped = c.loop_config.core_end - c.loop_config.core_start;
+    let rank = c.loop_config.gate_rank;
     let blocks = max_blocks(c) + extra_bank_blocks(c);
-    // Persistent BF16: hidden, prelude_hidden (plus proj, gate.inputs[3], k_raw, v_raw for invariant).
+    // Persistent BF16: hidden, prelude_hidden (+ blocks/bank_normed and precomputed message-half
+    // down projections on non-invariant prefill, or proj, gate.inputs[3], k_raw, v_raw on
+    // invariant chunks).
     let bf16_per_row = if invariant {
         5 * hidden + 2 * kv_dims
     } else {
-        2 * hidden
+        (2 + blocks + 1) * hidden
+            + if block_scaled_mma {
+                looped * 4 * rank
+            } else {
+                0
+            }
     };
-    // Persistent F32: blocks (+ extra bank if needed), bank_normed, message_probs (1 looped slot).
-    let f32_per_row = (blocks + 1) * hidden + 4 * FUSED_MAX_CANDIDATES;
+    // Persistent F32: blocks (+ extra bank if needed) and bank_normed on invariant chunks only,
+    // plus message_probs (1 looped slot, or all `looped` layers when precomputing message halves).
+    let f32_per_row = if invariant {
+        (blocks + 1) * hidden + 4 * FUSED_MAX_CANDIDATES
+    } else {
+        let prob_sets = if block_scaled_mma { looped } else { 1 };
+        prob_sets * 4 * FUSED_MAX_CANDIDATES
+    };
     let pairs = rows * top_k;
     rows * (2 * bf16_per_row + 4 * f32_per_row + 4) + 4 * (1 + pairs + rows)
 }
@@ -1304,7 +1323,7 @@ fn rows_scratch(
         + 16 * pairs.min(pairs / 64 + experts) // tiles
         + 4 * (rows * (heads / c.num_key_value_heads)).div_ceil(128) * c.num_key_value_heads
         + cublas_workspace;
-    rows_scratch_persistent(c, rows, false)
+    rows_scratch_persistent(c, rows, false, block_scaled_mma)
         + rows_scratch_arena(c, rows, false, sms, block_scaled_mma)
         + prefill_only
 }
@@ -1313,7 +1332,7 @@ fn rows_scratch(
 /// omits prefill-only attention partials, MoE grouping/quantized scratch, and F32 `head_capped`.
 fn invariant_rows_scratch(c: &TextConfig, rows: usize, sms: usize) -> usize {
     let base_rows_attn = 4 * ROWS_ATTENTION_ROWS * (c.head_dim + 2);
-    rows_scratch_persistent(c, rows, true)
+    rows_scratch_persistent(c, rows, true, false)
         + rows_scratch_arena(c, rows, true, sms, false)
         + base_rows_attn
         + invariant_scratch(c, rows)
@@ -2178,11 +2197,11 @@ mod tests {
         let c = config();
         let small = rows_scratch(&c, 8, 170, false, true);
         let large = rows_scratch(&c, 2048, 170, false, true);
-        // With the consolidated phase-aliased arena (blocks+bank_normed persistent, bank
-        // aliasing blocks[3], dense/partials/router/quantized in Region B), prefill scratch
-        // grows by ~115-150 KB/row.
+        // With the consolidated phase-aliased arena and BF16 non-invariant prefill states
+        // (blocks+bank_normed persistent in BF16, bank aliasing blocks[3], dense/partials/router/
+        // quantized in Region B), prefill scratch grows by ~80-115 KB/row.
         let per_row = (large - small) / 2040;
-        assert!((100_000..170_000).contains(&per_row), "{per_row}");
+        assert!((75_000..120_000).contains(&per_row), "{per_row}");
     }
 
     #[test]

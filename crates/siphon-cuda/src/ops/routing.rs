@@ -137,6 +137,10 @@ const ROUTER_TILE_THREADS: u32 = 256;
 const ROWS_QUERY_COUNTS: [usize; 3] = [1, 3, 4];
 /// Query counts with a `depth_attention_rows_quant_2304_<nb>_<nq>` kernel.
 const ROWS_QUANT_QUERY_COUNTS: [usize; 3] = [1, 3, 4];
+/// Query counts with a `depth_attention_rows_bf16_2304_<nb>_<nq>` kernel.
+const ROWS_BF16_QUERY_COUNTS: [usize; 2] = [1, 3];
+/// Query counts with a `depth_attention_rows_quant_bf16_2304_<nb>_<nq>` kernel.
+const ROWS_BF16_QUANT_QUERY_COUNTS: [usize; 3] = [1, 3, 4];
 /// Minimum row count for dispatching `moe_router_logits_tc_rows_2304` (2-term TF32 MMA).
 const ROUTER_TC_MIN_ROWS: usize = 64;
 /// Valid K-splits for `moe_router_logits_tc_rows_2304` (divisors of 2304 with slice % 32 == 0).
@@ -198,6 +202,8 @@ pub struct DepthStep<'a> {
 pub enum RowsPartial<'a> {
     /// F32 rows that are already normalized.
     Normalized(CudaView<'a, f32>),
+    /// BF16 rows that are already normalized (widened to F32 without re-normalizing).
+    NormalizedBf16(CudaView<'a, bf16>),
     /// F32 rows that get an unweighted RMS norm first.
     F32(CudaView<'a, f32>),
     /// BF16 rows that are widened and get an unweighted RMS norm first.
@@ -312,6 +318,51 @@ pub struct DepthRowsQuant<'a> {
     pub rows: usize,
 }
 
+/// BF16-state counterpart of [`DepthRows`] for non-invariant prefill (`blocks`,
+/// `normed_partial`, and `out` are BF16; dot products, softmax, and norms stay F32).
+pub struct DepthRowsBf16<'a> {
+    /// The block states, 1 to 5 runs of BF16 `[rows, 2304]`.
+    pub blocks: CudaView<'a, bf16>,
+    /// Partial block candidate for each input row.
+    pub partial: RowsPartial<'a>,
+    /// Receives the partial as used, BF16 `[rows, 2304]`.
+    pub normed_partial: Option<CudaViewMut<'a, bf16>>,
+    /// The `nq` (1 or 3) queries, F32 `[nq, 2304]`.
+    pub queries: &'a dyn DeviceIn<f32>,
+    /// Receives the output rows, BF16 `[rows, nq, 2304]`.
+    pub out: Option<CudaViewMut<'a, bf16>>,
+    /// Receives the weights of each output, F32 `[rows, nq, nb + 1]`.
+    pub probs: Option<CudaViewMut<'a, f32>>,
+    /// Destinations `0..4` (BF16).
+    pub dests: [Option<NormDest<'a>>; FUSED_DESTS],
+    pub dst_stride: usize,
+    pub rows: usize,
+}
+
+/// BF16-state counterpart of [`DepthRowsQuant`] for non-invariant prefill.
+pub struct DepthRowsQuantBf16<'a> {
+    /// The block states, 1 to 5 runs of BF16 `[rows, 2304]`.
+    pub blocks: CudaView<'a, bf16>,
+    /// Partial block candidate for each input row.
+    pub partial: RowsPartial<'a>,
+    /// Receives the partial as used, BF16 `[rows, 2304]`.
+    pub normed_partial: Option<CudaViewMut<'a, bf16>>,
+    /// The `nq` (1 or 3) queries, F32 `[nq, 2304]`.
+    pub queries: &'a dyn DeviceIn<f32>,
+    /// Receives the output rows, BF16 `[rows, nq, 2304]`.
+    pub out: Option<CudaViewMut<'a, bf16>>,
+    /// Receives the weights of each output, F32 `[rows, nq, nb + 1]`.
+    pub probs: Option<CudaViewMut<'a, f32>>,
+    /// Destinations `0..4`, all using the same [`crate::ops::QuantFormat`].
+    pub dests: [Option<QuantNormDest<'a>>; 4],
+    /// Stride between destination rows, in elements.
+    pub dst_stride: usize,
+    /// Column offset within each `dst_stride`-wide MXFP8 destination row (a multiple of 32).
+    pub quant_col_offset: usize,
+    /// Number of input token rows in this chunk.
+    pub rows: usize,
+}
+
 /// How `Routing::router_logits` treats the F32 router weight.
 ///
 /// MLX on the M5 reference machine computes an F32 matmul with one row in a GEMV at full
@@ -374,6 +425,16 @@ pub struct Routing {
     depth_attention_rows_2304: Vec<Vec<CudaFunction>>,
     /// `depth_attention_rows_quant_2304_<nb>_<nq>` at `[nq index][nb - 1]` for `nq` in `[1, 3, 4]`.
     depth_attention_rows_quant_2304: Vec<Vec<CudaFunction>>,
+    /// `depth_attention_rows_bf16_2304_<nb>_<nq>` at `[nq index][nb - 1]` for `nq` in `[1, 3]`.
+    depth_attention_rows_bf16_2304: Vec<Vec<CudaFunction>>,
+    /// `depth_attention_rows_quant_bf16_2304_<nb>_<nq>` at `[nq index][nb - 1]` for `nq` in `[1, 3, 4]`.
+    depth_attention_rows_quant_bf16_2304: Vec<Vec<CudaFunction>>,
+    /// `message_bank_quant_gram_bf16_2304_<nb>` for `nb` in `1..=3`.
+    message_bank_quant_gram_bf16_2304: [CudaFunction; 3],
+    /// `message_bank_probs_bf16_2304_<nb>` for `nb` in `1..=3`.
+    message_bank_probs_bf16_2304: [CudaFunction; 3],
+    /// `message_bank_combine_down_bf16`.
+    message_bank_combine_down_bf16: CudaFunction,
     /// Multiprocessor count for wave-aware split-K selection.
     sms: usize,
 }
@@ -439,6 +500,41 @@ impl Routing {
                         .collect::<Result<Vec<_>, _>>()
                 })
                 .collect::<Result<_, _>>()?,
+            depth_attention_rows_bf16_2304: ROWS_BF16_QUERY_COUNTS
+                .iter()
+                .map(|nq| {
+                    (1..FUSED_MAX_CANDIDATES)
+                        .map(|nb| {
+                            module
+                                .load_function(&format!("depth_attention_rows_bf16_2304_{nb}_{nq}"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect::<Result<_, _>>()?,
+            depth_attention_rows_quant_bf16_2304: ROWS_BF16_QUANT_QUERY_COUNTS
+                .iter()
+                .map(|nq| {
+                    (1..FUSED_MAX_CANDIDATES)
+                        .map(|nb| {
+                            module.load_function(&format!(
+                                "depth_attention_rows_quant_bf16_2304_{nb}_{nq}"
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect::<Result<_, _>>()?,
+            message_bank_quant_gram_bf16_2304: [
+                module.load_function("message_bank_quant_gram_bf16_2304_1")?,
+                module.load_function("message_bank_quant_gram_bf16_2304_2")?,
+                module.load_function("message_bank_quant_gram_bf16_2304_3")?,
+            ],
+            message_bank_probs_bf16_2304: [
+                module.load_function("message_bank_probs_bf16_2304_1")?,
+                module.load_function("message_bank_probs_bf16_2304_2")?,
+                module.load_function("message_bank_probs_bf16_2304_3")?,
+            ],
+            message_bank_combine_down_bf16: module
+                .load_function("message_bank_combine_down_bf16")?,
             sms,
         })
     }
@@ -1215,6 +1311,428 @@ impl Routing {
         unsafe { args.launch_pdl(stream, function, config) }
     }
 
+    /// BF16-state counterpart of [`Self::depth_attention_rows`] for non-invariant prefill.
+    pub fn depth_attention_rows_bf16(
+        &self,
+        stream: &CudaStream,
+        d: DepthRowsBf16<'_>,
+        eps: f32,
+    ) -> anyhow::Result<()> {
+        let DepthRowsBf16 {
+            blocks,
+            partial,
+            mut normed_partial,
+            queries,
+            mut out,
+            mut probs,
+            mut dests,
+            dst_stride,
+            rows,
+        } = d;
+        ensure!(rows > 0, "no rows");
+        let block_len = rows * HIDDEN;
+        ensure!(
+            blocks.len().is_multiple_of(block_len),
+            "blocks has {} elements, not a multiple of {rows} x {HIDDEN}",
+            blocks.len()
+        );
+        let nb = blocks.len() / block_len;
+        ensure!(
+            (1..FUSED_MAX_CANDIDATES).contains(&nb),
+            "{nb} blocks; 1 to {} fit",
+            FUSED_MAX_CANDIDATES - 1
+        );
+        let queries = queries.view();
+        ensure!(
+            !queries.is_empty() && queries.len().is_multiple_of(HIDDEN),
+            "queries has {} elements, not whole rows of {HIDDEN}",
+            queries.len()
+        );
+        let nq = queries.len() / HIDDEN;
+        let q_index = ROWS_BF16_QUERY_COUNTS
+            .iter()
+            .position(|&n| n == nq)
+            .with_context(|| format!("no bf16 rows kernel for {nq} queries"))?;
+        ensure!(
+            normed_partial.as_ref().is_none_or(|x| x.len() == block_len),
+            "normed_partial must hold {rows} x {HIDDEN} elements"
+        );
+        ensure!(
+            out.as_ref().is_none_or(|x| x.len() == rows * nq * HIDDEN),
+            "out must hold {rows} x {nq} x {HIDDEN} elements"
+        );
+        let probs_len = rows * nq * (nb + 1);
+        ensure!(
+            probs.as_ref().is_none_or(|x| x.len() == probs_len),
+            "probs must hold {rows} x {nq} x {} elements",
+            nb + 1
+        );
+        ensure!(dst_stride >= HIDDEN, "dst_stride is below {HIDDEN}");
+        let dest_len = (rows - 1) * dst_stride + HIDDEN;
+        for dest in dests.iter().flatten() {
+            ensure!(
+                dest.out.len() >= dest_len && dest.weight.is_none_or(|w| w.len() == HIDDEN),
+                "destinations must reach {dest_len} elements and norm weights hold {HIDDEN}"
+            );
+        }
+
+        let mut args = KernelArgs::default();
+        args.ptr(&blocks, stream)
+            .i32(i32::try_from(block_len).context("too many rows")?);
+        push_rows_partial(&mut args, partial, block_len, stream)?;
+        args.opt_mut(normed_partial.as_mut(), stream)
+            .ptr(&queries, stream)
+            .opt_mut(out.as_mut(), stream)
+            .opt_mut(probs.as_mut(), stream);
+        for dest in &mut dests {
+            args.opt_mut(dest.as_mut().map(|d| &mut d.out), stream);
+        }
+        args.i32(i32::try_from(dst_stride).context("dst_stride too large")?);
+        for dest in &dests {
+            args.opt(dest.as_ref().and_then(|d| d.weight), stream);
+        }
+        let rows_u32 = u32::try_from(rows).context("too many rows")?;
+        args.f32(eps)
+            .f32((HIDDEN as f32).sqrt().recip())
+            .i32(1)
+            .i32(0)
+            .i32(0);
+        let function = &self.depth_attention_rows_bf16_2304[q_index][nb - 1];
+        let config = LaunchConfig {
+            grid_dim: (1, rows_u32, 1),
+            block_dim: (ROWS_DEPTH_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: arguments match `depth_attention_rows_bf16_2304_<nb>_<nq>`, every non-null
+        // pointer is validated above, and only query 0 is read before `pdl_wait()`.
+        unsafe { args.launch_pdl(stream, function, config) }
+    }
+
+    /// BF16-state counterpart of [`Self::depth_attention_rows_quant`] for non-invariant prefill.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates buffers and mirrors the kernel signature"
+    )]
+    pub fn depth_attention_rows_quant_bf16(
+        &self,
+        stream: &CudaStream,
+        d: DepthRowsQuantBf16<'_>,
+        eps: f32,
+    ) -> anyhow::Result<()> {
+        let DepthRowsQuantBf16 {
+            blocks,
+            partial,
+            mut normed_partial,
+            queries,
+            mut out,
+            mut probs,
+            mut dests,
+            dst_stride,
+            quant_col_offset,
+            rows,
+        } = d;
+        ensure!(rows > 0, "no rows");
+        let block_len = rows * HIDDEN;
+        ensure!(
+            blocks.len().is_multiple_of(block_len),
+            "blocks has {} elements, not a multiple of {rows} x {HIDDEN}",
+            blocks.len()
+        );
+        let nb = blocks.len() / block_len;
+        ensure!(
+            (1..FUSED_MAX_CANDIDATES).contains(&nb),
+            "{nb} blocks; 1 to {} fit",
+            FUSED_MAX_CANDIDATES - 1
+        );
+        let queries = queries.view();
+        ensure!(
+            !queries.is_empty() && queries.len().is_multiple_of(HIDDEN),
+            "queries has {} elements, not whole rows of {HIDDEN}",
+            queries.len()
+        );
+        let nq = queries.len() / HIDDEN;
+        let q_index = ROWS_BF16_QUANT_QUERY_COUNTS
+            .iter()
+            .position(|&n| n == nq)
+            .with_context(|| format!("no bf16 quant rows kernel for {nq} queries"))?;
+        ensure!(
+            normed_partial.as_ref().is_none_or(|x| x.len() == block_len),
+            "normed_partial must hold {rows} x {HIDDEN} elements"
+        );
+        ensure!(
+            out.as_ref().is_none_or(|x| x.len() == rows * nq * HIDDEN),
+            "out must hold {rows} x {nq} x {HIDDEN} elements"
+        );
+        let probs_len = rows * nq * (nb + 1);
+        ensure!(
+            probs.as_ref().is_none_or(|x| x.len() == probs_len),
+            "probs must hold {rows} x {nq} x {} elements",
+            nb + 1
+        );
+        let dest_len = (rows - 1) * dst_stride + HIDDEN;
+        let mut q_mode = 0i32;
+        for dest in dests.iter().flatten() {
+            if let Some(bf16_out) = &dest.out {
+                ensure!(dst_stride >= HIDDEN, "dst_stride is below {HIDDEN}");
+                ensure!(
+                    bf16_out.len() >= dest_len,
+                    "destination BF16 buffer must reach {dest_len} elements"
+                );
+            }
+            ensure!(
+                dest.weight.is_none_or(|w| w.len() == HIDDEN),
+                "norm weights must hold {HIDDEN} elements"
+            );
+            dest.quant
+                .check_strided(rows, HIDDEN, dst_stride, quant_col_offset)?;
+            let mode = dest.quant.format.mode();
+            if q_mode == 0 {
+                q_mode = mode;
+            } else {
+                ensure!(
+                    q_mode == mode,
+                    "all depth_attention_rows_quant_bf16 destinations must share one QuantFormat"
+                );
+            }
+        }
+
+        let mut args = KernelArgs::default();
+        args.ptr(&blocks, stream)
+            .i32(i32::try_from(block_len).context("too many rows")?);
+        push_rows_partial(&mut args, partial, block_len, stream)?;
+        args.opt_mut(normed_partial.as_mut(), stream)
+            .ptr(&queries, stream)
+            .opt_mut(out.as_mut(), stream)
+            .opt_mut(probs.as_mut(), stream);
+        for dest in &mut dests {
+            args.opt_mut(dest.as_mut().and_then(|d| d.out.as_mut()), stream);
+        }
+        args.i32(i32::try_from(dst_stride).context("dst_stride too large")?);
+        for dest in &dests {
+            args.opt(dest.as_ref().and_then(|d| d.weight), stream);
+        }
+        let rows_u32 = u32::try_from(rows).context("too many rows")?;
+        args.f32(eps)
+            .f32((HIDDEN as f32).sqrt().recip())
+            .i32(1)
+            .i32(0)
+            .i32(0);
+        for dest in &mut dests {
+            if let Some(d) = dest.as_mut() {
+                let (ptr, _) = d.quant.values.device_ptr_mut(stream);
+                args.u64(ptr + u64::try_from(quant_col_offset)?);
+            } else {
+                args.u64(0);
+            }
+        }
+        for dest in &mut dests {
+            if let Some(d) = dest.as_mut() {
+                let (ptr, _) = d.quant.scales.device_ptr_mut(stream);
+                args.u64(ptr + u64::try_from(quant_col_offset / 32)?);
+            } else {
+                args.u64(0);
+            }
+        }
+        for dest in &mut dests {
+            args.opt_mut(dest.as_mut().and_then(|d| d.quant.outer.as_mut()), stream);
+        }
+        args.i32(q_mode);
+        let function = &self.depth_attention_rows_quant_bf16_2304[q_index][nb - 1];
+        let config = LaunchConfig {
+            grid_dim: (1, rows_u32, 1),
+            block_dim: (ROWS_DEPTH_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: arguments match `depth_attention_rows_quant_bf16_2304_<nb>_<nq>`, every
+        // non-null pointer is validated above, and only query 0 is read before `pdl_wait()`.
+        unsafe { args.launch_pdl(stream, function, config) }
+    }
+
+    /// Quantizes all `nb + 1` BF16 message-bank candidates (`blocks[0..nb]` + `bank_normed`)
+    /// into contiguous MXFP8 slots in `q_values`/`q_scales` and computes their per-row
+    /// symmetric `(nb + 1) x (nb + 1)` Gram matrix in `gram` (`[rows, 16]` F32).
+    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
+    pub fn message_bank_quant_gram_bf16(
+        &self,
+        stream: &CudaStream,
+        blocks: &CudaView<'_, bf16>,
+        bank_normed: &CudaView<'_, bf16>,
+        q_values: &mut CudaViewMut<'_, u8>,
+        q_scales: &mut CudaViewMut<'_, u8>,
+        gram: &mut CudaViewMut<'_, f32>,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(rows > 0, "no rows");
+        let block_len = rows * HIDDEN;
+        ensure!(
+            !blocks.is_empty() && blocks.len().is_multiple_of(block_len),
+            "blocks has {} elements, not a positive multiple of {rows} x {HIDDEN}",
+            blocks.len()
+        );
+        let nb = blocks.len() / block_len;
+        ensure!((1..=3).contains(&nb), "{nb} bank blocks; expected 1..=3");
+        let c_count = nb + 1;
+        ensure!(
+            bank_normed.len() == block_len,
+            "bank_normed has {} elements, expected {block_len}",
+            bank_normed.len()
+        );
+        ensure!(
+            q_values.len() >= c_count * block_len,
+            "q_values has {} bytes, need {}",
+            q_values.len(),
+            c_count * block_len
+        );
+        ensure!(
+            q_scales.len() >= c_count * rows * (HIDDEN / 32),
+            "q_scales has {} bytes, need {}",
+            q_scales.len(),
+            c_count * rows * (HIDDEN / 32)
+        );
+        ensure!(
+            gram.len() >= rows * 16,
+            "gram has {} elements, need {}",
+            gram.len(),
+            rows * 16
+        );
+        let mut args = KernelArgs::default();
+        args.ptr(blocks, stream)
+            .i32(i32::try_from(block_len)?)
+            .ptr(bank_normed, stream)
+            .ptr_mut(q_values, stream)
+            .ptr_mut(q_scales, stream)
+            .ptr_mut(gram, stream)
+            .i32(i32::try_from(rows)?);
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, 1, 1),
+            block_dim: (ROWS_DEPTH_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: arguments match `message_bank_quant_gram_bf16_2304_<nb>`, all buffers are
+        // validated above, and nothing is read before `pdl_wait()`.
+        unsafe {
+            args.launch_pdl(
+                stream,
+                &self.message_bank_quant_gram_bf16_2304[nb - 1],
+                config,
+            )
+        }
+    }
+
+    /// Computes all `num_queries` (`looped * 4`) message-bank softmax probabilities into `probs`
+    /// (`[looped, rows, 4, nb + 1]`) and RMS-normalized linear combination weights into
+    /// `norm_probs` (`[num_queries, rows, nb + 1]`) from the per-row Gram matrix `gram`.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
+    pub fn message_bank_probs_bf16(
+        &self,
+        stream: &CudaStream,
+        blocks: &CudaView<'_, bf16>,
+        bank_normed: &CudaView<'_, bf16>,
+        queries: &CudaSlice<f32>,
+        gram: &CudaView<'_, f32>,
+        probs: &mut CudaViewMut<'_, f32>,
+        norm_probs: &mut CudaViewMut<'_, f32>,
+        rows: usize,
+        eps: f32,
+    ) -> anyhow::Result<()> {
+        ensure!(rows > 0, "no rows");
+        let block_len = rows * HIDDEN;
+        ensure!(
+            !blocks.is_empty() && blocks.len().is_multiple_of(block_len),
+            "blocks has {} elements, not a positive multiple of {rows} x {HIDDEN}",
+            blocks.len()
+        );
+        let nb = blocks.len() / block_len;
+        ensure!((1..=3).contains(&nb), "{nb} bank blocks; expected 1..=3");
+        let c_count = nb + 1;
+        ensure!(
+            bank_normed.len() == block_len,
+            "bank_normed has {} elements, expected {block_len}",
+            bank_normed.len()
+        );
+        ensure!(
+            !queries.is_empty() && queries.len().is_multiple_of(4 * HIDDEN),
+            "queries has {} elements, expected a positive multiple of {}",
+            queries.len(),
+            4 * HIDDEN
+        );
+        let num_queries = queries.len() / HIDDEN;
+        ensure!(gram.len() >= rows * 16, "gram too small");
+        let want_probs = num_queries * rows * c_count;
+        ensure!(
+            probs.len() >= want_probs,
+            "probs has {} elements, need {want_probs}",
+            probs.len()
+        );
+        ensure!(
+            norm_probs.len() >= want_probs,
+            "norm_probs has {} elements, need {want_probs}",
+            norm_probs.len()
+        );
+        let mut args = KernelArgs::default();
+        args.ptr(blocks, stream)
+            .i32(i32::try_from(block_len)?)
+            .ptr(bank_normed, stream)
+            .ptr(queries, stream)
+            .ptr(gram, stream)
+            .ptr_mut(probs, stream)
+            .ptr_mut(norm_probs, stream)
+            .i32(i32::try_from(rows)?)
+            .i32(i32::try_from(num_queries)?)
+            .f32(eps)
+            .f32((HIDDEN as f32).sqrt().recip());
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(rows.div_ceil(16))?,
+                u32::try_from(num_queries.div_ceil(48))?,
+                1,
+            ),
+            block_dim: (192, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: arguments match `message_bank_probs_bf16_2304_<nb>`, all buffers are validated
+        // above, and only read-only `queries` is loaded before `pdl_wait()`.
+        unsafe { args.launch_pdl(stream, &self.message_bank_probs_bf16_2304[nb - 1], config) }
+    }
+
+    /// Combines `c_count` candidate down projections (`cand_down`: `[c_count, total_rows, 64]`)
+    /// with per-row weights `norm_probs` (`[total_rows, c_count]`) into `out` (`[total_rows, 64]`).
+    pub fn message_bank_combine_down_bf16(
+        &self,
+        stream: &CudaStream,
+        cand_down: &CudaView<'_, bf16>,
+        norm_probs: &CudaView<'_, f32>,
+        out: &mut CudaViewMut<'_, bf16>,
+        total_rows: usize,
+        c_count: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(total_rows > 0, "no rows");
+        ensure!((2..=4).contains(&c_count), "c_count {c_count} not in 2..=4");
+        ensure!(
+            cand_down.len() >= c_count * total_rows * 64,
+            "cand_down too small"
+        );
+        ensure!(
+            norm_probs.len() >= total_rows * c_count,
+            "norm_probs too small"
+        );
+        ensure!(out.len() >= total_rows * 64, "out too small");
+        let mut args = KernelArgs::default();
+        args.ptr(cand_down, stream)
+            .ptr(norm_probs, stream)
+            .ptr_mut(out, stream)
+            .i32(i32::try_from(total_rows)?)
+            .i32(i32::try_from(c_count)?);
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(total_rows.div_ceil(32))?, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: arguments match `message_bank_combine_down_bf16`, all buffers are validated
+        // above, and nothing is read before `pdl_wait()`.
+        unsafe { args.launch_pdl(stream, &self.message_bank_combine_down_bf16, config) }
+    }
+
     /// The router for one BF16 row `x` that is already normalized: logits from `x`, then the
     /// top-8 routing of [`Routing::moe_router`], in one launch of one 16-block cluster. The
     /// logits sum in the order of [`Self::moe_router_step_rows`].
@@ -1566,6 +2084,18 @@ fn push_rows_partial(
             args.ptr(&x, stream)
                 .u64(0)
                 .i32(0)
+                .u64(0)
+                .u64(0)
+                .u64(0)
+                .u64(0)
+                .u64(0)
+                .i32(0);
+        }
+        RowsPartial::NormalizedBf16(x) => {
+            check(x.len())?;
+            args.u64(0)
+                .ptr(&x, stream)
+                .i32(5)
                 .u64(0)
                 .u64(0)
                 .u64(0)

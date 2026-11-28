@@ -55,7 +55,7 @@ namespace {
 constexpr int kSingleMaxRows = 8;
 constexpr int kMaxRows = 32;
 constexpr int kMaxPairs = kMaxRows * 8;
-constexpr int kWideMaxRows = 256;
+constexpr int kWideMaxRows = 512;
 constexpr int kWideMaxPairs = kWideMaxRows * 8;
 constexpr int kExperts = 128;
 // Warps per block; each runs its own tasks.
@@ -1433,7 +1433,7 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
 // double-buffered per-warp counts to cut block barriers by >3x.
 extern "C" __global__ void __launch_bounds__(kWarps * 32)
     expert_group_rows(const int32_t* indices, int m, int chunk_cap, uint32_t* sync, int sync_end) {
-    static_assert(kWideMaxPairs <= 16 * 128, "register cache holds every pair");
+    static_assert(kWideMaxPairs <= 32 * 128, "register cache holds every pair");
     __shared__ uint32_t counts_u32[kExperts];
     __shared__ uint8_t warp_rb_cnt[kWarps][16];
     __shared__ uint16_t bucket_base[16];
@@ -1457,14 +1457,17 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
     pdl_trigger();
     __syncthreads();
 
-    uint8_t my_e[16];
-    uint8_t my_off[16];
+    uint32_t my_e[8] = {};
+    uint32_t my_off[8] = {};
     for (int c = 0; c < loops; ++c) {
         const int p = c * 128 + tid;
         const int e = p < pairs ? indices[p] : -1;
-        my_e[c] = e >= 0 ? uint8_t(e) : uint8_t(255);
+        const uint32_t eb = e >= 0 ? uint32_t(e) : 255u;
         const unsigned same = __match_any_sync(0xffffffffu, e);
-        my_off[c] = uint8_t(__popc(same & below));
+        const uint32_t ob = uint32_t(__popc(same & below));
+        const int shift = (c & 3) * 8;
+        my_e[c >> 2] |= eb << shift;
+        my_off[c >> 2] |= ob << shift;
         if (e >= 0 && (same & below) == 0) {
             atomicAdd(&counts_u32[e], uint32_t(__popc(same)));
         }
@@ -1567,7 +1570,10 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
     __syncthreads();
 
     for (int c = 0; c < loops; ++c) {
-        const int e = my_e[c] < kExperts ? int(my_e[c]) : -1;
+        const int shift = (c & 3) * 8;
+        const uint32_t eb = (my_e[c >> 2] >> shift) & 0xffu;
+        const uint32_t ob = (my_off[c >> 2] >> shift) & 0xffu;
+        const int e = eb < uint32_t(kExperts) ? int(eb) : -1;
         const unsigned same = __match_any_sync(0xffffffffu, e);
         const int leader = __ffs(same) - 1;
         uint32_t base = 0;
@@ -1576,7 +1582,7 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
         }
         base = __shfl_sync(0xffffffffu, base, leader);
         if (e >= 0) {
-            meta->pair_list[base + my_off[c]] = uint16_t(c * 128 + tid);
+            meta->pair_list[base + ob] = uint16_t(c * 128 + tid);
         }
     }
 }
@@ -1667,6 +1673,18 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
                                                   sync_end, ring);                                 \
     }
 
+#define EXPERT_MLP_ROWS_WIDE64_S4(name, RING, MIN_BLOCKS)                                          \
+    extern "C" __global__ void __launch_bounds__(kWarps * 32, MIN_BLOCKS)                          \
+        name(const __nv_bfloat16* x, int m, const uint8_t* w13, const uint8_t* s13,                \
+             const uint8_t* s13_base, const float* g13, const uint8_t* w2, const uint8_t* s2,      \
+             const uint8_t* s2_base, const float* g2, __nv_bfloat16* act, __nv_bfloat16* out,      \
+             float gate_softcap, float up_softcap, uint32_t* sync, int sync_end) {                 \
+        extern __shared__ uint4 ring[];                                                            \
+        expert_mlp_rows_wide<true, RING, true, 8>(x, m, w13, s13, s13_base, g13, w2, s2, s2_base,  \
+                                                  g2, act, out, gate_softcap, up_softcap, sync,    \
+                                                  sync_end, ring);                                 \
+    }
+
 EXPERT_MLP_ROWS(expert_mlp_rows_nvfp4_3, true, 3, 3)
 EXPERT_MLP_ROWS(expert_mlp_rows_mxfp8_3, false, 3, 3)
 EXPERT_MLP_ROWS_S4(expert_mlp_rows_nvfp4_s4_3, 3, 3)
@@ -1680,7 +1698,8 @@ EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_nvfp4_3, true, 3, 4)
 EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_mxfp8_3, false, 3, 4)
 EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_nvfp4_3, true, 3, 3)
 EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_mxfp8_3, false, 3, 3)
-EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_3, 3, 2)
+EXPERT_MLP_ROWS_WIDE64_S4(expert_mlp_rows_wide64_nvfp4_s4_3, 3, 3)
+EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_3, 3, 4)
 EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_4, 4, 2)
 
 namespace {

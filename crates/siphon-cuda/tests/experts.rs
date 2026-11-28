@@ -16,7 +16,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 use anyhow::{Context as _, ensure};
 use common::Fixture;
 use cudarc::driver::{CudaSlice, CudaStream};
-use half::bf16;
+use half::{bf16, f16};
 use safetensors::{Dtype, SafeTensors};
 use siphon::Checkpoint;
 use siphon_cuda::{
@@ -3537,5 +3537,355 @@ fn mxfp8_to_nvfp4_matches_reference_and_4bit_scales() -> anyhow::Result<()> {
             .collect::<Vec<_>>(),
         "mlp_rows out 4bit vs 8bit mismatch"
     );
+    Ok(())
+}
+
+/// Fused `w2` weighted-combine epilogue (`expert_matmul_[quantized_]combine_grouped`) +
+/// `moe_conv_residual_rows_combined` against unfused `expert_matmul_[quantized_]grouped` +
+/// `moe_conv_residual_rows`, covering NVFP4, MXFP8, FP8-paired NVFP4, and BF16 paths, plus
+/// unknown expert ids (nonzero weight -> NaN), pruned slots (zero weight -> finite),
+/// all-zero weights, and repeated expert ids within one token.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests quantized NVFP4/MXFP8/FP8-paired and BF16 fused w2 combine + conv parity"
+)]
+fn fused_w2_combine_matches_unfused_and_handles_invalid_ids() -> anyhow::Result<()> {
+    let s = Setup::new()?;
+    let conv = Conv::load(s.gpu.context())?;
+    let stream = s.stream();
+    let rows = 137usize;
+    let pairs = rows * SLOTS;
+    let mut scratch_bf16 = ExpertScratch::new(stream, rows, EXPERTS)?;
+    let mut scratch_q = ExpertScratch::new(stream, rows, EXPERTS)?;
+
+    let mut ids = routing(rows, Routing::Skewed, 91);
+    let mut rweights: Vec<f32> = common::pseudo_random(pairs, 92, 1.0)
+        .into_iter()
+        .map(|v| v.abs() + 0.05)
+        .collect();
+    // Row 1: unknown expert id with nonzero router weight -> must propagate NaN.
+    ids[SLOTS + 3] = -1;
+    // Row 2: unknown expert id with zero router weight (pruned slot) -> must stay finite.
+    ids[2 * SLOTS + 5] = i32::try_from(EXPERTS)?;
+    rweights[2 * SLOTS + 5] = 0.0;
+    // Row 3: all router weights zero -> combined must be exact 0.0.
+    for slot in 0..SLOTS {
+        rweights[3 * SLOTS + slot] = 0.0;
+    }
+    // Row 4: repeated expert id across two slots of the same token.
+    ids[4 * SLOTS + 1] = ids[4 * SLOTS];
+
+    let indices = stream.clone_htod(&ids)?;
+    let router_weights = stream.clone_htod(&rweights)?;
+    s.experts
+        .expert_group(stream, &indices, EXPERTS, &mut scratch_bf16)?;
+    s.experts
+        .expert_group_quantized(stream, &indices, EXPERTS, &mut scratch_q)?;
+
+    let x_bf16 = stream.clone_htod(&common::pseudo_random_bf16(
+        pairs * INTERMEDIATE,
+        93,
+        1.0,
+        0.0,
+    ))?;
+    let conv_weight = stream.clone_htod(&common::pseudo_random_bf16(HIDDEN * 4, 94, 0.5, 0.0))?;
+    let residual = stream.clone_htod(&common::pseudo_random(rows * HIDDEN, 95, 2.0))?;
+    let state_init = common::pseudo_random(3 * HIDDEN, 96, 1.5);
+
+    // (label, fp4, quantized, fp8_paired)
+    let mut cases: Vec<(&str, bool, bool, bool)> = vec![
+        ("bf16_nvfp4", true, false, false),
+        ("bf16_mxfp8", false, false, false),
+    ];
+    if siphon_cuda::BLOCK_SCALED_MMA {
+        cases.push(("q_nvfp4", true, true, false));
+        cases.push(("q_mxfp8", false, true, false));
+        cases.push(("q8_nvfp4", true, true, true));
+    } else {
+        cases.push(("sm89_mxfp8", false, true, true));
+        cases.push(("sm89_nvfp4", true, true, true));
+    }
+
+    for (label, fp4, quantized, fp8_paired) in cases {
+        let w2 = Synthetic::new(&s, fp4, HIDDEN, INTERMEDIATE, 101)?;
+        let w2_w = w2.gpu.weights();
+
+        let mut down_ref = stream.alloc_zeros::<bf16>(pairs * HIDDEN)?;
+        let mut combined_f32 = stream.clone_htod(&vec![SENTINEL; rows * HIDDEN])?;
+        if quantized {
+            let mut xq = QuantizedRows::new(stream, pairs * INTERMEDIATE, pairs)?;
+            if !siphon_cuda::BLOCK_SCALED_MMA {
+                s.experts.quantize_rows_fp8_per_row(
+                    stream,
+                    &x_bf16,
+                    INTERMEDIATE,
+                    w2_w.format,
+                    &mut xq,
+                )?;
+            } else if fp8_paired {
+                s.experts
+                    .quantize_rows_fp8(stream, &x_bf16, INTERMEDIATE, w2_w.format, &mut xq)?;
+            } else {
+                s.experts
+                    .quantize_rows(stream, &x_bf16, INTERMEDIATE, w2_w.format, &mut xq)?;
+            }
+            s.experts.expert_matmul_quantized_grouped(
+                stream,
+                &xq,
+                &w2_w,
+                &mut down_ref,
+                &scratch_q,
+            )?;
+            s.experts.expert_matmul_quantized_combine_grouped(
+                stream,
+                &xq,
+                &router_weights,
+                &w2_w,
+                &mut combined_f32,
+                &scratch_q,
+            )?;
+        } else {
+            s.experts.expert_matmul_grouped(
+                stream,
+                &x_bf16,
+                &w2_w,
+                &mut down_ref,
+                &scratch_bf16,
+            )?;
+            s.experts.expert_matmul_combine_grouped(
+                stream,
+                &x_bf16,
+                &router_weights,
+                &w2_w,
+                &mut combined_f32,
+                &scratch_bf16,
+            )?;
+        }
+
+        // Check combined_f32 against host-combined reference from `down_ref`.
+        let down_h = stream.clone_dtoh(&down_ref)?;
+        let comb_h = stream.clone_dtoh(&combined_f32)?;
+        let mut max_rel_err = 0.0f64;
+        for r in 0..rows {
+            for c in 0..HIDDEN {
+                let got = comb_h[r * HIDDEN + c];
+                if r == 1 {
+                    assert!(
+                        got.is_nan(),
+                        "{label}: row 1 col {c} must be NaN, got {got}"
+                    );
+                    continue;
+                }
+                assert!(
+                    got.is_finite(),
+                    "{label}: row {r} col {c} must be finite, got {got}"
+                );
+                let mut ref_sum = 0.0f64;
+                let mut abs_sum = 0.0f64;
+                for slot in 0..SLOTS {
+                    let w = rweights[r * SLOTS + slot];
+                    if w != 0.0 {
+                        let e = f64::from(down_h[(r * SLOTS + slot) * HIDDEN + c].to_f32());
+                        let prod = e * f64::from(w);
+                        ref_sum += prod;
+                        abs_sum += prod.abs();
+                    }
+                }
+                if r == 3 {
+                    assert_eq!(got.to_bits(), 0, "{label}: row 3 col {c} must be exact 0.0");
+                    continue;
+                }
+                let err = (f64::from(got) - ref_sum).abs();
+                let bound = 1e-5 * abs_sum + 1e-6;
+                assert!(
+                    err <= bound,
+                    "{label}: row {r} col {c}: got {got}, ref {ref_sum}, err {err} > bound {bound}"
+                );
+                if abs_sum > 0.0 {
+                    max_rel_err = max_rel_err.max(err / abs_sum);
+                }
+            }
+        }
+        eprintln!("{label}: combined_f32 max err / abs_sum = {max_rel_err:.3e}");
+
+        // End-to-end check with `moe_conv_residual_rows_combined` vs `moe_conv_residual_rows`.
+        let mut state_ref = stream.clone_htod(&state_init)?;
+        let mut state_fused = stream.clone_htod(&state_init)?;
+        let mut unused_comb = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
+        let mut out_ref = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
+        let mut out_fused = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
+        conv.moe_conv_residual_rows(
+            stream,
+            &down_ref,
+            &router_weights,
+            &conv_weight,
+            &mut state_ref,
+            &residual,
+            &mut unused_comb,
+            &mut out_ref,
+            rows,
+        )?;
+        conv.moe_conv_residual_rows_combined(
+            stream,
+            &combined_f32,
+            &conv_weight,
+            &mut state_fused,
+            &residual,
+            &mut out_fused,
+            rows,
+        )?;
+        let out_ref_h = stream.clone_dtoh(&out_ref)?;
+        let out_fused_h = stream.clone_dtoh(&out_fused)?;
+        let mut diffs = 0usize;
+        let mut max_ulps = 0u32;
+        for r in 0..rows {
+            // Rows 1..=4 are affected by row 1's NaN through the 4-tap causal conv window.
+            let expect_nan = (1..=4).contains(&r);
+            for c in 0..HIDDEN {
+                let a = out_fused_h[r * HIDDEN + c];
+                let b = out_ref_h[r * HIDDEN + c];
+                if expect_nan {
+                    assert!(
+                        a.is_nan() && b.is_nan(),
+                        "{label}: row {r} col {c}: expected NaN in both ({a}, {b})"
+                    );
+                } else {
+                    assert!(
+                        a.is_finite() && b.is_finite(),
+                        "{label}: row {r} col {c}: expected finite ({a}, {b})"
+                    );
+                    let ulps = common::bf16_ulps(a, b);
+                    max_ulps = max_ulps.max(ulps);
+                    if ulps > 0 {
+                        diffs += 1;
+                        // An F32 summation-order tie-break right on a BF16 midpoint before the
+                        // conv + residual add can shift a cancelled output by a couple BF16 ulps.
+                        let abs_diff = (a.to_f32() - b.to_f32()).abs();
+                        let scale = a.to_f32().abs().max(b.to_f32().abs()).max(1.0);
+                        assert!(
+                            abs_diff <= 0.02 * scale + 0.1,
+                            "{label}: row {r} col {c}: fused {a} vs ref {b} ({ulps} ulps, diff {abs_diff})"
+                        );
+                    }
+                }
+            }
+        }
+        let finite_total = (rows - 4) * HIDDEN;
+        assert!(
+            diffs * 1000 <= finite_total,
+            "{label}: too many end-to-end conv diffs: {diffs} of {finite_total} (max {max_ulps} ulps)"
+        );
+        eprintln!(
+            "{label}: end-to-end conv out: {diffs} of {finite_total} finite elements differ (max {max_ulps} BF16 ulps)"
+        );
+        // Final state holds rows `rows-3..rows`, all far past row 1 -> finite and <= 1 BF16 ulp.
+        let st_ref_h = stream.clone_dtoh(&state_ref)?;
+        let st_fused_h = stream.clone_dtoh(&state_fused)?;
+        for (i, (&a, &b)) in st_fused_h.iter().zip(&st_ref_h).enumerate() {
+            let ulps = common::bf16_ulps(bf16::from_f32(a), bf16::from_f32(b));
+            assert!(
+                ulps <= 1,
+                "{label}: conv state[{i}]: fused {a} vs ref {b} ({ulps} bf16 ulps)"
+            );
+        }
+
+        // On sm_120a, also test the FP16 hardware-reduction path (`red.global.add.noftz.v4.f16x2`)
+        // for quantized/FP8 `w2` + `moe_conv_residual_rows_combined_f16`.
+        if quantized && siphon_cuda::BLOCK_SCALED_MMA {
+            let mut xq = QuantizedRows::new(stream, pairs * INTERMEDIATE, pairs)?;
+            if fp8_paired {
+                s.experts
+                    .quantize_rows_fp8(stream, &x_bf16, INTERMEDIATE, w2_w.format, &mut xq)?;
+            } else {
+                s.experts
+                    .quantize_rows(stream, &x_bf16, INTERMEDIATE, w2_w.format, &mut xq)?;
+            }
+            let mut combined_f16 =
+                stream.clone_htod(&vec![f16::from_f32(SENTINEL); rows * HIDDEN])?;
+            s.experts.expert_matmul_quantized_combine_f16_grouped(
+                stream,
+                &xq,
+                &router_weights,
+                &w2_w,
+                &mut combined_f16,
+                &scratch_q,
+            )?;
+            let comb_f16_h = stream.clone_dtoh(&combined_f16)?;
+            for r in 0..rows {
+                for c in 0..HIDDEN {
+                    let got = comb_f16_h[r * HIDDEN + c];
+                    if r == 1 {
+                        assert!(
+                            got.is_nan(),
+                            "{label} f16: row 1 col {c} must be NaN, got {got}"
+                        );
+                    } else if r == 3 {
+                        assert_eq!(
+                            got.to_bits(),
+                            0,
+                            "{label} f16: row 3 col {c} must be exact 0.0"
+                        );
+                    } else {
+                        assert!(
+                            got.is_finite(),
+                            "{label} f16: row {r} col {c} must be finite, got {got}"
+                        );
+                    }
+                }
+            }
+            let mut state_f16 = stream.clone_htod(&state_init)?;
+            let mut out_f16 = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
+            conv.moe_conv_residual_rows_combined_f16(
+                stream,
+                &combined_f16,
+                &conv_weight,
+                &mut state_f16,
+                &residual,
+                &mut out_f16,
+                rows,
+            )?;
+            let out_f16_h = stream.clone_dtoh(&out_f16)?;
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut f16_diffs = 0usize;
+            let mut f16_max_ulps = 0u32;
+            for r in 0..rows {
+                let expect_nan = (1..=4).contains(&r);
+                for c in 0..HIDDEN {
+                    let a = out_f16_h[r * HIDDEN + c];
+                    let b = out_ref_h[r * HIDDEN + c];
+                    if expect_nan {
+                        assert!(
+                            a.is_nan() && b.is_nan(),
+                            "{label} f16: row {r} col {c}: expected NaN in both"
+                        );
+                    } else {
+                        assert!(a.is_finite(), "{label} f16: row {r} col {c} non-finite");
+                        let ulps = common::bf16_ulps(a, b);
+                        if ulps > 0 {
+                            f16_diffs += 1;
+                            f16_max_ulps = f16_max_ulps.max(ulps);
+                        }
+                        let af = f64::from(a.to_f32());
+                        let bf = f64::from(b.to_f32());
+                        dot += af * bf;
+                        na += af * af;
+                        nb += bf * bf;
+                    }
+                }
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            eprintln!(
+                "{label} f16: end-to-end conv cosine vs unfused = {cos:.7}, {f16_diffs} of \
+                 {finite_total} differ (max {f16_max_ulps} BF16 ulps)"
+            );
+            assert!(
+                cos > 0.99999,
+                "{label} f16: cosine {cos} below 0.99999 threshold"
+            );
+        }
+    }
     Ok(())
 }

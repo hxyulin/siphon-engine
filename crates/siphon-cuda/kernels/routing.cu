@@ -1297,6 +1297,8 @@ enum StepPartial : int {
     // sequence of `rows_per_seq` rows reads its post-attention conv state from word 4
     // of `conv_states`.
     kPartialConvResidualBatch = 4,
+    // A BF16 row, already normalized (widened to F32 without re-normalizing).
+    kPartialNormalizedBf16 = 5,
 };
 
 // Words per sequence in a batched step's state table (see conv.cu).
@@ -2219,13 +2221,26 @@ __device__ __forceinline__ void load4_cs(const __nv_bfloat16* p, float (&v)[4]) 
     unpack_bf16x4(packed, v);
 }
 
-template <int NB, int NQ, bool kQuant = false>
+__device__ __forceinline__ void store4_state(float* p, float a, float b, float c, float d) {
+    *reinterpret_cast<float4*>(p) = make_float4(a, b, c, d);
+}
+
+__device__ __forceinline__ void store4_state(__nv_bfloat16* p, float a, float b, float c, float d) {
+    const __nv_bfloat162 lo = __float22bfloat162_rn(make_float2(a, b));
+    const __nv_bfloat162 hi = __float22bfloat162_rn(make_float2(c, d));
+    uint2 packed;
+    packed.x = *reinterpret_cast<const uint32_t*>(&lo);
+    packed.y = *reinterpret_cast<const uint32_t*>(&hi);
+    *reinterpret_cast<uint2*>(p) = packed;
+}
+
+template <int NB, int NQ, bool kQuant = false, typename StateT = float>
 __device__ __forceinline__ void
-depth_attention_rows(const float* blocks, int block_stride, const float* partial_f32,
+depth_attention_rows(const StateT* blocks, int block_stride, const float* partial_f32,
                      const __nv_bfloat16* partial_bf16, int mode, const __nv_bfloat16* __restrict__ conv_weight,
                      const float* conv_state, const __nv_bfloat16* conv_hidden, float* residual,
                      const unsigned long long* conv_states, int rows_per_seq,
-                     float* normed_partial, const float* __restrict__ queries, float* out, float* probs,
+                     StateT* normed_partial, const float* __restrict__ queries, StateT* out, float* probs,
                      __nv_bfloat16* dst0, __nv_bfloat16* dst1, __nv_bfloat16* dst2, __nv_bfloat16* dst3,
                      int dst_stride,
                      const __nv_bfloat16* __restrict__ weight0, const __nv_bfloat16* __restrict__ weight1,
@@ -2344,12 +2359,13 @@ depth_attention_rows(const float* blocks, int block_stride, const float* partial
             p[e] = conv_hidden != nullptr ? __fadd_rn(hid[e], y) : y;
         }
         *reinterpret_cast<float4*>(residual + at + c) = make_float4(p[0], p[1], p[2], p[3]);
-    } else if (mode == kPartialBf16) {
+    } else if (mode == kPartialBf16 || mode == kPartialNormalizedBf16) {
         load4(partial_bf16 + at + c, p);
     } else {
         load4(partial_f32 + at + c, p);
     }
 
+    const bool partial_normalized = mode == kPartialNormalized || mode == kPartialNormalizedBf16;
     // First reduction: one query at a time into red[warp][j * kSlotStride + 0..kSlotStride-1],
     // with the partial's sum of squares at j = 0, slot NB + 1.
 #pragma unroll
@@ -2385,7 +2401,7 @@ depth_attention_rows(const float* blocks, int block_stride, const float* partial
             }
             v[NB] = acc;
         }
-        if (j == 0 && mode != kPartialNormalized) {
+        if (j == 0 && !partial_normalized) {
             float acc = 0.f;
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
@@ -2408,7 +2424,7 @@ depth_attention_rows(const float* blocks, int block_stride, const float* partial
         }
     }
     const float squares = __shfl_sync(0xffffffffu, total, NB + 1);
-    const float inv_p = mode == kPartialNormalized ? 1.f : inv_rms_f32(squares, eps);
+    const float inv_p = partial_normalized ? 1.f : inv_rms_f32(squares, eps);
 
     // Softmax over each query's candidates: lane j * kSlotStride + i holds candidate i of
     // query j, so XOR offsets < kSlotStride stay strictly within each query's lane group.
@@ -2449,8 +2465,7 @@ depth_attention_rows(const float* blocks, int block_stride, const float* partial
             o[j][e] = fmaf(pp, p[e], acc);
         }
         if (out != nullptr) {
-            *reinterpret_cast<float4*>(out + (size_t(row) * NQ + j) * kHidden + c) =
-                make_float4(o[j][0], o[j][1], o[j][2], o[j][3]);
+            store4_state(out + (size_t(row) * NQ + j) * kHidden + c, o[j][0], o[j][1], o[j][2], o[j][3]);
         }
         if (probs != nullptr && t == 0) {
             float* pj = probs + (size_t(row) * NQ + j) * kCandidates;
@@ -2462,8 +2477,7 @@ depth_attention_rows(const float* blocks, int block_stride, const float* partial
         }
     }
     if (normed_partial != nullptr) {
-        *reinterpret_cast<float4*>(normed_partial + at + c) =
-            make_float4(p[0] * inv_p, p[1] * inv_p, p[2] * inv_p, p[3] * inv_p);
+        store4_state(normed_partial + at + c, p[0] * inv_p, p[1] * inv_p, p[2] * inv_p, p[3] * inv_p);
     }
     if (normed_rows == 0) {
         return;
@@ -2647,3 +2661,384 @@ DEPTH_ATTENTION_ROWS_Q(4)
 DEPTH_ATTENTION_ROWS_QUANT_Q(1)
 DEPTH_ATTENTION_ROWS_QUANT_Q(3)
 DEPTH_ATTENTION_ROWS_QUANT_Q(4)
+
+// Non-invariant prefill BF16-state variants: `blocks`, `normed_partial`, and `out` are BF16
+// (halving inter-layer state DRAM/L2 traffic) while all dot products, softmax, weighted sums,
+// and RMS norms accumulate in F32 in registers.
+#define DEPTH_ATTENTION_ROWS_BF16(NB, NQ)                                                                            \
+    extern "C" __global__ void __launch_bounds__(kRowsThreads, 2) depth_attention_rows_bf16_2304_##NB##_##NQ(       \
+        const __nv_bfloat16* blocks, int block_stride, const float* partial_f32,                                    \
+        const __nv_bfloat16* partial_bf16, int mode, const __nv_bfloat16* __restrict__ conv_weight,                 \
+        const float* conv_state, const __nv_bfloat16* conv_hidden, float* residual,                                 \
+        const unsigned long long* conv_states, int rows_per_seq,                                                    \
+        __nv_bfloat16* normed_partial, const float* __restrict__ queries, __nv_bfloat16* out, float* probs,         \
+        __nv_bfloat16* dst0, __nv_bfloat16* dst1, __nv_bfloat16* dst2, __nv_bfloat16* dst3, int dst_stride,         \
+        const __nv_bfloat16* __restrict__ weight0, const __nv_bfloat16* __restrict__ weight1,                       \
+        const __nv_bfloat16* __restrict__ weight2, const __nv_bfloat16* __restrict__ weight3, float eps,            \
+        float scale, int batch_count, int probs_batch, int dst_batch) {                                             \
+        depth_attention_rows<NB, NQ, false, __nv_bfloat16>(                                                         \
+            blocks, block_stride, partial_f32, partial_bf16, mode, conv_weight, conv_state, conv_hidden,            \
+            residual, conv_states, rows_per_seq, normed_partial, queries, out, probs, dst0, dst1, dst2, dst3,       \
+            dst_stride, weight0, weight1, weight2, weight3, eps, scale, batch_count, probs_batch, dst_batch);       \
+    }
+
+#define DEPTH_ATTENTION_ROWS_BF16_Q(NQ) \
+    DEPTH_ATTENTION_ROWS_BF16(1, NQ)    \
+    DEPTH_ATTENTION_ROWS_BF16(2, NQ)    \
+    DEPTH_ATTENTION_ROWS_BF16(3, NQ)    \
+    DEPTH_ATTENTION_ROWS_BF16(4, NQ)    \
+    DEPTH_ATTENTION_ROWS_BF16(5, NQ)
+
+DEPTH_ATTENTION_ROWS_BF16_Q(1)
+DEPTH_ATTENTION_ROWS_BF16_Q(3)
+
+#define DEPTH_ATTENTION_ROWS_QUANT_BF16(NB, NQ)                                                                      \
+    extern "C" __global__ void __launch_bounds__(kRowsThreads, 2) depth_attention_rows_quant_bf16_2304_##NB##_##NQ( \
+        const __nv_bfloat16* blocks, int block_stride, const float* partial_f32,                                    \
+        const __nv_bfloat16* partial_bf16, int mode, const __nv_bfloat16* __restrict__ conv_weight,                 \
+        const float* conv_state, const __nv_bfloat16* conv_hidden, float* residual,                                 \
+        const unsigned long long* conv_states, int rows_per_seq,                                                    \
+        __nv_bfloat16* normed_partial, const float* __restrict__ queries, __nv_bfloat16* out, float* probs,         \
+        __nv_bfloat16* dst0, __nv_bfloat16* dst1, __nv_bfloat16* dst2, __nv_bfloat16* dst3, int dst_stride,         \
+        const __nv_bfloat16* __restrict__ weight0, const __nv_bfloat16* __restrict__ weight1,                       \
+        const __nv_bfloat16* __restrict__ weight2, const __nv_bfloat16* __restrict__ weight3, float eps,            \
+        float scale, int batch_count, int probs_batch, int dst_batch, uint8_t* q_val0, uint8_t* q_val1,             \
+        uint8_t* q_val2, uint8_t* q_val3, uint8_t* q_scl0, uint8_t* q_scl1, uint8_t* q_scl2, uint8_t* q_scl3,       \
+        float* q_out0, float* q_out1, float* q_out2, float* q_out3, int q_mode) {                                   \
+        depth_attention_rows<NB, NQ, true, __nv_bfloat16>(                                                          \
+            blocks, block_stride, partial_f32, partial_bf16, mode, conv_weight, conv_state, conv_hidden,            \
+            residual, conv_states, rows_per_seq, normed_partial, queries, out, probs, dst0, dst1, dst2, dst3,       \
+            dst_stride, weight0, weight1, weight2, weight3, eps, scale, batch_count, probs_batch, dst_batch,        \
+            q_val0, q_val1, q_val2, q_val3, q_scl0, q_scl1, q_scl2, q_scl3, q_out0, q_out1, q_out2, q_out3,         \
+            q_mode);                                                                                                \
+    }
+
+#define DEPTH_ATTENTION_ROWS_QUANT_BF16_Q(NQ) \
+    DEPTH_ATTENTION_ROWS_QUANT_BF16(1, NQ)    \
+    DEPTH_ATTENTION_ROWS_QUANT_BF16(2, NQ)    \
+    DEPTH_ATTENTION_ROWS_QUANT_BF16(3, NQ)    \
+    DEPTH_ATTENTION_ROWS_QUANT_BF16(4, NQ)    \
+    DEPTH_ATTENTION_ROWS_QUANT_BF16(5, NQ)
+
+DEPTH_ATTENTION_ROWS_QUANT_BF16_Q(1)
+DEPTH_ATTENTION_ROWS_QUANT_BF16_Q(3)
+DEPTH_ATTENTION_ROWS_QUANT_BF16_Q(4)
+
+// ---------------------------------------------------------------------------
+// Linearized message-bank precompute for non-invariant BF16 prefill:
+//   x_m[l, s, r] = inv_rms[l, s, r] * sum_c p[l, s, r, c] * cand[c, r]
+//   W_down_R[l, s] @ x_m = sum_c (p * inv_rms) * (W_down_R[l, s] @ cand[c])
+// Reads `bank` + `bank_normed` once per pass instead of once per layer/visit.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+template <int NB>
+__device__ __forceinline__ void
+message_bank_quant_gram_bf16_impl(const __nv_bfloat16* blocks, int block_stride,
+                                  const __nv_bfloat16* bank_normed, uint8_t* q_values,
+                                  uint8_t* q_scales, float* gram, int rows) {
+    constexpr int kC = NB + 1;
+    static_assert(kC <= 4, "at most 4 candidates fit the 4x4 Gram matrix");
+    __shared__ float red[kRowsWarps][16];
+    const int row = int(blockIdx.x);
+    const int t = threadIdx.x;
+    const int lane = t % 32;
+    const int warp = t / 32;
+    const int col = 4 * t;
+    pdl_trigger();
+    if (rows > 0) {
+        pdl_wait();
+    }
+    const size_t at = size_t(row) * kHidden;
+    float cand[kC][4];
+#pragma unroll
+    for (int i = 0; i < NB; ++i) {
+        load4(blocks + size_t(i) * block_stride + at + col, cand[i]);
+    }
+    load4(bank_normed + at + col, cand[NB]);
+#pragma unroll
+    for (int i = 0; i < kC; ++i) {
+        uint8_t* qv = q_values + (size_t(i) * rows + row) * kHidden;
+        uint8_t* qs = q_scales + (size_t(i) * rows + row) * (kHidden / 32);
+        quantize_vec4_mxfp8_fast(cand[i], t / 8, lane % 8, false, qv, qs);
+    }
+    float v[16] = {};
+#pragma unroll
+    for (int i = 0; i < kC; ++i) {
+#pragma unroll
+        for (int j = 0; j < kC; ++j) {
+            float acc = 0.f;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                acc = fmaf(cand[i][e], cand[j][e], acc);
+            }
+            v[i * 4 + j] = acc;
+        }
+    }
+    const float ws = warp_transpose_sum_n<16>(v);
+    if (lane < 16) {
+        red[warp][lane] = ws;
+    }
+    __syncthreads();
+    if (t < 16) {
+        float total = 0.f;
+#pragma unroll
+        for (int w = 0; w < kRowsWarps; ++w) {
+            total += red[w][t];
+        }
+        gram[size_t(row) * 16 + t] = total;
+    }
+}
+
+__device__ __forceinline__ void router_ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+                 : "=r"(r0), "=r"(r1)
+                 : "r"(router_smem_addr(p)));
+}
+
+template <int NB>
+__device__ __forceinline__ void
+message_bank_probs_bf16_impl(const __nv_bfloat16* blocks, int block_stride,
+                             const __nv_bfloat16* bank_normed, const float* __restrict__ queries,
+                             const float* gram, float* probs, float* norm_probs, int rows,
+                             int num_queries, float eps, float scale) {
+    constexpr int kC = NB + 1;
+    constexpr int kBm = 16;
+    constexpr int kBn = 48;
+    constexpr int kBk = 32;
+    constexpr int kTiles = kHidden / kBk;  // 72
+    // Double-buffered swizzled 16-byte chunks (`c ^ ((r >> 1) & 3)`): 0-conflict ldmatrix.
+    // Total SMEM for C=2: 2 * (2*16 + 48 + 48) * 64 = 16,384 bytes (fits 4+ CTAs/SM).
+    __shared__ __align__(16) uint4 xs[2][kC][kBm][4];
+    __shared__ __align__(16) uint4 ws_hi[2][kBn][4];
+    __shared__ __align__(16) uint4 ws_lo[2][kBn][4];
+
+    const int tid = threadIdx.x;  // 0..191 (6 warps)
+    const int warp = tid >> 5;    // 0..5 (8 queries per warp -> 48 queries total)
+    const int lane = tid & 31;
+    const int g = lane >> 2;      // 0..7
+    const int t = lane & 3;       // 0..3
+    const int r0 = int(blockIdx.x) * kBm;
+    const int q0 = int(blockIdx.y) * kBn;
+
+    // Query loader: 192 threads = 48 queries x 4 chunks of 8 F32 (2 float4s per thread).
+    const int wq = tid >> 2;
+    const int wc = tid & 3;
+    const int wc_swz = wc ^ ((wq >> 1) & 3);
+    const bool q_valid = (q0 + wq) < num_queries;
+    const float* q_ptr = queries + size_t(q_valid ? q0 + wq : 0) * kHidden + wc * 8;
+
+    // Candidate loader: threads 0..63 = 16 rows x 4 chunks of 8 BF16 (1 cp.async per candidate).
+    const int xr = tid >> 2;
+    const int xc = tid & 3;
+    const int xc_swz = xc ^ ((xr >> 1) & 3);
+    const bool x_loader = tid < (kBm * 4);
+    const bool x_valid = x_loader && (r0 + xr) < rows;
+    const int x_bytes = x_valid ? 16 : 0;
+    const size_t x_row_off = size_t(x_valid ? r0 + xr : 0) * kHidden + xc * 8;
+
+    auto load_q = [&](int k_off, float4& a0, float4& a1) {
+        if (q_valid) {
+            a0 = *reinterpret_cast<const float4*>(q_ptr + k_off);
+            a1 = *reinterpret_cast<const float4*>(q_ptr + k_off + 4);
+        } else {
+            a0 = make_float4(0.f, 0.f, 0.f, 0.f);
+            a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    auto store_q = [&](int buf, float4 a0, float4 a1) {
+        uint4 h0, l0;
+        split_f32x4_bf16x2(a0, h0.x, h0.y, l0.x, l0.y);
+        split_f32x4_bf16x2(a1, h0.z, h0.w, l0.z, l0.w);
+        ws_hi[buf][wq][wc_swz] = h0;
+        ws_lo[buf][wq][wc_swz] = l0;
+    };
+    auto copy_x = [&](int buf, int k_off) {
+        if (x_loader) {
+#pragma unroll
+            for (int i = 0; i < NB; ++i) {
+                router_cp16_z(&xs[buf][i][xr][xc_swz],
+                              blocks + size_t(i) * block_stride + x_row_off + k_off, x_bytes);
+            }
+            router_cp16_z(&xs[buf][NB][xr][xc_swz], bank_normed + x_row_off + k_off, x_bytes);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    // Preload read-only queries stage 0 before pdl_wait(); candidate loads start after wait.
+    float4 qa0, qa1;
+    load_q(0, qa0, qa1);
+    pdl_trigger();
+    if (rows > 0) {
+        pdl_wait();
+    }
+    copy_x(0, 0);
+    store_q(0, qa0, qa1);
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    float acc[kC][4] = {};
+    const int ar = lane & 15;
+    const int nr = 8 * warp + (lane & 7);
+    for (int tile = 0; tile < kTiles; ++tile) {
+        const int buf = tile & 1;
+        if (tile + 1 < kTiles) {
+            const int next_k = (tile + 1) * kBk;
+            copy_x(buf ^ 1, next_k);
+            load_q(next_k, qa0, qa1);
+        }
+
+#pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            const int nc = (2 * kh + ((lane >> 3) & 1)) ^ ((nr >> 1) & 3);
+            uint32_t bh0, bh1, bl0, bl1;
+            router_ldmatrix_x2(bh0, bh1, &ws_hi[buf][nr][nc]);
+            router_ldmatrix_x2(bl0, bl1, &ws_lo[buf][nr][nc]);
+            const int ac = (2 * kh + (lane >> 4)) ^ ((ar >> 1) & 3);
+#pragma unroll
+            for (int c = 0; c < kC; ++c) {
+                uint32_t a[4];
+                router_ldmatrix_x4(a, &xs[buf][c][ar][ac]);
+                mma_bf16_16816(acc[c], a, bh0, bh1);
+                mma_bf16_16816(acc[c], a, bl0, bl1);
+            }
+        }
+
+        if (tile + 1 < kTiles) {
+            store_q(buf ^ 1, qa0, qa1);
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+        }
+    }
+
+    // Each thread holds all C logits for 2 rows (`r0 + g`, `r0 + g + 8`) x 2 queries (`8*warp + 2*t + {0,1}`).
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int row = r0 + g + 8 * half;
+        if (row >= rows) {
+            continue;
+        }
+        const float* g_row = gram + size_t(row) * 16;
+        float g_mat[kC][kC];
+#pragma unroll
+        for (int i = 0; i < kC; ++i) {
+#pragma unroll
+            for (int j = 0; j < kC; ++j) {
+                g_mat[i][j] = g_row[i * 4 + j];
+            }
+        }
+#pragma unroll
+        for (int qi = 0; qi < 2; ++qi) {
+            const int q_idx = q0 + 8 * warp + 2 * t + qi;
+            if (q_idx >= num_queries) {
+                continue;
+            }
+            float logits[kC];
+            float mx = -INFINITY;
+#pragma unroll
+            for (int c = 0; c < kC; ++c) {
+                logits[c] = acc[c][2 * half + qi] * scale;
+                mx = fmaxf(mx, logits[c]);
+            }
+            float ex[kC];
+            float z = 0.f;
+#pragma unroll
+            for (int c = 0; c < kC; ++c) {
+                ex[c] = fast_exp(logits[c] - mx);
+                z += ex[c];
+            }
+            float p[kC];
+#pragma unroll
+            for (int c = 0; c < kC; ++c) {
+                p[c] = ex[c] / z;
+            }
+            const int layer = q_idx / 4;
+            const int slot = q_idx % 4;
+            float* dst_p = probs + (size_t(layer) * rows + row) * (4 * kC) + slot * kC;
+#pragma unroll
+            for (int c = 0; c < kC; ++c) {
+                dst_p[c] = p[c];
+            }
+            float ss = 0.f;
+#pragma unroll
+            for (int i = 0; i < kC; ++i) {
+#pragma unroll
+                for (int j = 0; j < kC; ++j) {
+                    ss = fmaf(p[i] * p[j], g_mat[i][j], ss);
+                }
+            }
+            const float inv = inv_rms_f32(ss, eps);
+            float* dst_np = norm_probs + (size_t(q_idx) * rows + row) * kC;
+#pragma unroll
+            for (int c = 0; c < kC; ++c) {
+                dst_np[c] = p[c] * inv;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+#define MESSAGE_BANK_LINEAR_KERNELS(NB)                                                                        \
+    extern "C" __global__ void __launch_bounds__(kRowsThreads, 2) message_bank_quant_gram_bf16_2304_##NB(     \
+        const __nv_bfloat16* blocks, int block_stride, const __nv_bfloat16* bank_normed, uint8_t* q_values,    \
+        uint8_t* q_scales, float* gram, int rows) {                                                            \
+        message_bank_quant_gram_bf16_impl<NB>(blocks, block_stride, bank_normed, q_values, q_scales, gram,     \
+                                              rows);                                                           \
+    }                                                                                                          \
+    extern "C" __global__ void __launch_bounds__(192, 2) message_bank_probs_bf16_2304_##NB(                    \
+        const __nv_bfloat16* blocks, int block_stride, const __nv_bfloat16* bank_normed,                       \
+        const float* __restrict__ queries, const float* gram, float* probs, float* norm_probs, int rows,       \
+        int num_queries, float eps, float scale) {                                                             \
+        message_bank_probs_bf16_impl<NB>(blocks, block_stride, bank_normed, queries, gram, probs, norm_probs,  \
+                                         rows, num_queries, eps, scale);                                       \
+    }
+
+MESSAGE_BANK_LINEAR_KERNELS(1)
+MESSAGE_BANK_LINEAR_KERNELS(2)
+MESSAGE_BANK_LINEAR_KERNELS(3)
+
+extern "C" __global__ void __launch_bounds__(256)
+message_bank_combine_down_bf16(const __nv_bfloat16* cand_down, const float* norm_probs, __nv_bfloat16* out,
+                               int total_rows, int c_count) {
+    pdl_trigger();
+    if (total_rows > 0) {
+        pdl_wait();
+    }
+    const int tid = threadIdx.x;
+    const int r = int(blockIdx.x) * 32 + tid / 8;
+    const int d8 = (tid % 8) * 8;
+    if (r >= total_rows) {
+        return;
+    }
+    float acc[8] = {};
+    const float* w_row = norm_probs + size_t(r) * c_count;
+    for (int c = 0; c < c_count; ++c) {
+        const float w = w_row[c];
+        const uint4 packed =
+            *reinterpret_cast<const uint4*>(cand_down + (size_t(c) * total_rows + r) * 64 + d8);
+        const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.x));
+        const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.y));
+        const float2 p2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.z));
+        const float2 p3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.w));
+        acc[0] = fmaf(w, p0.x, acc[0]);
+        acc[1] = fmaf(w, p0.y, acc[1]);
+        acc[2] = fmaf(w, p1.x, acc[2]);
+        acc[3] = fmaf(w, p1.y, acc[3]);
+        acc[4] = fmaf(w, p2.x, acc[4]);
+        acc[5] = fmaf(w, p2.y, acc[5]);
+        acc[6] = fmaf(w, p3.x, acc[6]);
+        acc[7] = fmaf(w, p3.y, acc[7]);
+    }
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(acc[0], acc[1]);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(acc[2], acc[3]);
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[4], acc[5]);
+    const __nv_bfloat162 b3 = __floats2bfloat162_rn(acc[6], acc[7]);
+    uint4 out_v;
+    out_v.x = *reinterpret_cast<const uint32_t*>(&b0);
+    out_v.y = *reinterpret_cast<const uint32_t*>(&b1);
+    out_v.z = *reinterpret_cast<const uint32_t*>(&b2);
+    out_v.w = *reinterpret_cast<const uint32_t*>(&b3);
+    *reinterpret_cast<uint4*>(out + size_t(r) * 64 + d8) = out_v;
+}

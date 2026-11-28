@@ -149,12 +149,14 @@ pub struct Norm {
     rms_norm_quant_f32_2304: CudaFunction,
     unweighted_rms_norm_f32_2304: CudaFunction,
     unweighted_rms_norm_bf16_f32_2304: CudaFunction,
+    unweighted_rms_norm_bf16_bf16_2304: CudaFunction,
     unweighted_rms_norm_bf16_128: CudaFunction,
     l2_clip_bf16_128: CudaFunction,
     l2_clip_bf16_16: CudaFunction,
     attention_post_bf16: CudaFunction,
     attention_post_rows_bf16: CudaFunction,
     attention_post_rows_tiled_bf16: CudaFunction,
+    attention_post_rows_batch_tiled_bf16: CudaFunction,
     attention_post_rows_packed_bf16: CudaFunction,
     attention_post_rows_tree_bf16: CudaFunction,
 }
@@ -224,6 +226,8 @@ impl Norm {
             unweighted_rms_norm_f32_2304: module.load_function("unweighted_rms_norm_f32_2304")?,
             unweighted_rms_norm_bf16_f32_2304: module
                 .load_function("unweighted_rms_norm_bf16_f32_2304")?,
+            unweighted_rms_norm_bf16_bf16_2304: module
+                .load_function("unweighted_rms_norm_bf16_bf16_2304")?,
             unweighted_rms_norm_bf16_128: module.load_function("unweighted_rms_norm_bf16_128")?,
             l2_clip_bf16_128: module.load_function("l2_clip_bf16_128")?,
             l2_clip_bf16_16: module.load_function("l2_clip_bf16_16")?,
@@ -231,6 +235,8 @@ impl Norm {
             attention_post_rows_bf16: module.load_function("attention_post_rows_bf16")?,
             attention_post_rows_tiled_bf16: module
                 .load_function("attention_post_rows_tiled_bf16")?,
+            attention_post_rows_batch_tiled_bf16: module
+                .load_function("attention_post_rows_batch_tiled_bf16")?,
             attention_post_rows_packed_bf16: module
                 .load_function("attention_post_rows_packed_bf16")?,
             attention_post_rows_tree_bf16: module.load_function("attention_post_rows_tree_bf16")?,
@@ -398,6 +404,32 @@ impl Norm {
             args.launch_pdl(
                 stream,
                 &self.unweighted_rms_norm_bf16_f32_2304,
+                row_config(rows),
+            )
+        }
+    }
+
+    /// Unweighted RMSNorm of each BF16 row of `x` (shape `[rows, 2304]`), computed in F32
+    /// and written as BF16 for non-invariant prefill block/bank states.
+    pub fn unweighted_rms_norm_bf16_to_bf16(
+        &self,
+        stream: &CudaStream,
+        x: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        eps: f32,
+    ) -> anyhow::Result<()> {
+        let (x, mut out) = (x.view(), out.view_mut());
+        let rows = rows(x.len(), HIDDEN)?;
+        check_out(out.len(), x.len())?;
+        let mut args = KernelArgs::default();
+        args.ptr(&x, stream).ptr_mut(&mut out, stream).f32(eps);
+        // SAFETY: the arguments match `unweighted_rms_norm_bf16_bf16_2304(const bf16*, bf16*,
+        // float)`, the checks above keep every row inside `x` and `out`, and the kernel reads
+        // nothing before `pdl_wait`.
+        unsafe {
+            args.launch_pdl(
+                stream,
+                &self.unweighted_rms_norm_bf16_bf16_2304,
                 row_config(rows),
             )
         }
@@ -630,15 +662,25 @@ impl Norm {
         check("r_scale", a.r_scale.len(), Q_HEADS * REL_DIM)?;
         let extent = bias_extent(a.bias.as_ref(), rows)?;
         let tiled = a.batch.is_none() && a.bias.is_none();
+        let batch_tiled = a
+            .batch
+            .is_some_and(|b| b.rows_per_seq > 1 && b.rows_per_seq <= POST_TILE_ROWS);
+        let grid_y = if tiled {
+            rows.div_ceil(POST_TILE_ROWS)
+        } else if let Some(batch) = a.batch.filter(|_| batch_tiled) {
+            ensure!(
+                rows.is_multiple_of(batch.rows_per_seq),
+                "{rows} rows is not a positive multiple of rows_per_seq {}",
+                batch.rows_per_seq
+            );
+            rows / batch.rows_per_seq
+        } else {
+            rows
+        };
         let config = LaunchConfig {
             grid_dim: (
                 POST_BLOCKS + if a.bias.is_some() { BIAS_BLOCKS } else { 0 },
-                u32::try_from(if tiled {
-                    rows.div_ceil(POST_TILE_ROWS)
-                } else {
-                    rows
-                })
-                .context("too many rows")?,
+                u32::try_from(grid_y).context("too many rows")?,
                 1,
             ),
             block_dim: (POST_THREADS, 1, 1),
@@ -684,6 +726,40 @@ impl Norm {
         };
         let (mut k_out, mut v_out, mut q_out, mut r_out) = (a.k, a.v, a.q, a.r);
         let (table, mut bias) = a.bias.unzip();
+        if batch_tiled && let Some(batch) = a.batch {
+            let rows_per_seq = batch.rows_per_seq;
+            let seqs = rows / rows_per_seq;
+            check("states", batch.states.len(), seqs * BATCH_STATE_WORDS)?;
+            check("positions", batch.positions.len(), seqs)?;
+            args.ptr(&a.q_raw, stream)
+                .ptr(a.q_scale, stream)
+                .ptr(&a.r_raw, stream)
+                .ptr(a.r_scale, stream)
+                .ptr_mut(&mut k_out, stream)
+                .ptr_mut(&mut v_out, stream)
+                .ptr_mut(&mut q_out, stream)
+                .ptr_mut(&mut r_out, stream)
+                .i32(log_scale)
+                .f32(alpha)
+                .f32(n_floor)
+                .f32(a.qk_threshold)
+                .f32(a.rel_threshold)
+                .f32(a.eps)
+                .opt(table, stream)
+                .opt_mut(bias.as_mut(), stream)
+                .i32(i32::try_from(extent)?)
+                .ptr(&batch.states, stream)
+                .ptr(&batch.positions, stream)
+                .i32(i32::try_from(rows_per_seq)?);
+            // SAFETY: matches `attention_post_rows_batch_tiled_bf16`'s signature; each
+            // `blockIdx.y` handles one sequence's `rows_per_seq` (`2..=8`) consecutive rows,
+            // every buffer has the length checked above, each sequence's words 2 and 3 in
+            // `states` are live `[3, 1024]` F32 conv states, and only read-only weights/scales
+            // are read before `pdl_wait`.
+            return unsafe {
+                args.launch_pdl(stream, &self.attention_post_rows_batch_tiled_bf16, config)
+            };
+        }
         args.ptr(a.k_state, stream)
             .ptr(a.v_state, stream)
             .ptr(&a.q_raw, stream)

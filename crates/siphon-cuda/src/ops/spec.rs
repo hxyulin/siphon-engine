@@ -98,7 +98,8 @@ const _: () = assert!(VERIFY_ROWS == siphon::memory::VERIFY_ROWS);
 pub const BATCH_ROWS: usize = 64;
 const _: () = assert!(BATCH_ROWS == siphon::memory::BATCH_ROWS);
 /// Most total rows (`seqs * width`) one batched verify takes.
-pub const BATCH_VERIFY_MAX_ROWS: usize = 256;
+pub const BATCH_VERIFY_MAX_ROWS: usize = 512;
+const _: () = assert!(BATCH_VERIFY_MAX_ROWS == siphon::memory::BATCH_VERIFY_MAX_ROWS);
 /// Conv state rows per stream.
 pub const STATE_ROWS: usize = 3;
 /// Conv streams per visit: keys, values, post-attention and post-MLP.

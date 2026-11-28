@@ -664,7 +664,10 @@ fn batch_verify_matches_alone_nvfp4() -> anyhow::Result<()> {
 /// `Model::verify`.
 #[test]
 #[ignore = "needs the checkpoint, SIPHON_DFLASH (DFlash 2), and a GPU"]
-#[expect(clippy::too_many_lines, reason = "end-to-end batched DFlash 2 parity test")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end batched DFlash 2 parity test"
+)]
 fn batch_dflash2_matches_alone() -> anyhow::Result<()> {
     let Some(dflash_dir) = env::var_os("SIPHON_DFLASH") else {
         println!("SIPHON_DFLASH is not set; skipped");
@@ -698,7 +701,10 @@ fn batch_dflash2_matches_alone() -> anyhow::Result<()> {
         CAPACITY,
         &DraftOptions::fast(),
     )?;
-    ensure!(draft.is_dflash2(), "SIPHON_DFLASH must be a DFlash 2 drafter");
+    ensure!(
+        draft.is_dflash2(),
+        "SIPHON_DFLASH must be a DFlash 2 drafter"
+    );
     let linear = siphon_cuda::ops::linear::Linear::load(model.stream().context())?;
 
     // Ground truth via single-sequence one-row verifies in slot 0.
@@ -831,18 +837,65 @@ fn batch_dflash2_profile() -> anyhow::Result<()> {
         println!("SIPHON_DFLASH is not set; skipped");
         return Ok(());
     };
-    let (_gpu, mut model) = load(KvFormat::Fp8, WeightFormat::Fp8)?;
     let fp8_dense = env::var("SIPHON_PREFILL_DENSE").is_ok_and(|v| v == "fp8");
+    let max_b: usize = env::var("PROFILE_MAX_B")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32);
+    let target_ctx: usize = env::var("PROFILE_CTX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let nvfp4_experts = env::var_os("PROFILE_NVFP4_EXPERTS").is_some();
+    let s4_scales = env::var_os("PROFILE_S4").is_some();
+    let capacity = (target_ctx + 1536).max(2048);
+    let model_dir = PathBuf::from(env::var_os("SIPHON_MODEL").context("set SIPHON_MODEL")?);
+    let gpu = Gpu::new(0)?;
+    let config = TextConfig::load(&model_dir)?;
+    let passes = config.loop_config.num_passes;
+    let checkpoint = Checkpoint::open(&model_dir)?;
+    let loaded = siphon_cuda::weights::Weights::load_with_options(
+        &checkpoint,
+        &config,
+        &gpu,
+        siphon_cuda::weights::LoadOptions {
+            weights: WeightFormat::Fp8,
+            output: if fp8_dense {
+                siphon_cuda::weights::OutputProjection::Mxfp8
+            } else {
+                siphon_cuda::weights::OutputProjection::Bf16
+            },
+            lm_head: None,
+            prefill_dense_fp8: fp8_dense,
+            nvfp4_scales: if s4_scales {
+                siphon_cuda::weights::Nvfp4ScaleFormat::Offset4
+            } else {
+                siphon_cuda::weights::Nvfp4ScaleFormat::E4m3
+            },
+            mxfp8_experts: if nvfp4_experts {
+                siphon_cuda::weights::Mxfp8ExpertFormat::Nvfp4
+            } else {
+                siphon_cuda::weights::Mxfp8ExpertFormat::Mxfp8
+            },
+        },
+    )?;
+    let mut model = Model::with_formats(
+        &gpu,
+        config,
+        loaded,
+        passes,
+        capacity,
+        KvFormat::Fp8,
+        WeightFormat::Fp8,
+    )?;
     if fp8_dense {
         model.set_prefill_dense(siphon_cuda::ops::Products::Fp8)?;
     }
-    let model_dir = PathBuf::from(env::var_os("SIPHON_MODEL").context("set SIPHON_MODEL")?);
-    let checkpoint = Checkpoint::open(&model_dir)?;
     let mut draft = load_draft(
         &mut model,
         &checkpoint,
         DraftSource::Dflash(std::path::Path::new(&dflash_dir)),
-        2048,
+        capacity,
         &DraftOptions::fast(),
     )?;
     if fp8_dense {
@@ -850,7 +903,6 @@ fn batch_dflash2_profile() -> anyhow::Result<()> {
     }
     let stream = std::sync::Arc::clone(model.stream());
     let linear = siphon_cuda::ops::linear::Linear::load(stream.context())?;
-    let max_b = 32usize;
     model.add_slots(max_b - 1)?;
     model.reserve_batch_verify(max_b)?;
     draft.ensure_batch_dflash2(&stream, max_b, max_b - 1)?;
@@ -868,25 +920,59 @@ fn batch_dflash2_profile() -> anyhow::Result<()> {
             draft.commit_slot(&stream, &linear, slot, &taps, start)
         };
         let first = model.prefill_slot_with_taps(slot, &p, 256, &mut commit)?;
+        if target_ctx > p.len() {
+            model.skip_slot_to_for_benchmark(slot, target_ctx)?;
+            draft.set_slot_committed(slot, target_ctx)?;
+        }
         anchors_all.push(first);
     }
-    let shapes = [
-        (1, 8),
-        (8, 8),
-        (8, 4),
-        (16, 8),
-        (16, 6),
-        (16, 4),
-        (32, 8),
-        (32, 6),
-        (32, 5),
-        (32, 4),
-        (32, 3),
-        (32, 2),
-    ];
+    let shapes: Vec<(usize, usize)> = if max_b >= 64 {
+        vec![
+            (1, 8),
+            (4, 8),
+            (8, 8),
+            (16, 8),
+            (16, 6),
+            (16, 4),
+            (32, 8),
+            (32, 6),
+            (32, 4),
+            (64, 8),
+            (64, 6),
+            (64, 4),
+        ]
+    } else {
+        vec![
+            (1, 8),
+            (4, 8),
+            (8, 8),
+            (8, 4),
+            (16, 8),
+            (16, 6),
+            (16, 4),
+            (32, 8),
+            (32, 6),
+            (32, 5),
+            (32, 4),
+            (32, 3),
+            (32, 2),
+        ]
+    };
     let only_32_8 = env::var_os("PROFILE_32_8_ONLY").is_some();
+    let only_shape: Option<(usize, usize)> = env::var("PROFILE_ONLY").ok().and_then(|s| {
+        let (bs, ws) = s.split_once('x')?;
+        Some((bs.parse().ok()?, ws.parse().ok()?))
+    });
     for &(b, w) in &shapes {
+        if b > max_b {
+            continue;
+        }
         if only_32_8 && (b, w) != (32, 8) {
+            continue;
+        }
+        if let Some(only) = only_shape
+            && (b, w) != only
+        {
             continue;
         }
         let slots: Vec<usize> = (0..b).collect();
@@ -913,18 +999,16 @@ fn batch_dflash2_profile() -> anyhow::Result<()> {
                 .map(|&s| model.slot_position(s))
                 .collect::<anyhow::Result<_>>()?;
             let tokens = draft.batch_verify_tokens(b, w)?;
-            let ev0 = stream.record_event(Some(
-                cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT,
-            ))?;
+            let ev0 =
+                stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
             let pending = model.start_verify_batch(
                 &slots,
                 BatchVerifyTokens::Device { tokens, width: w },
                 &accept,
                 &samplings,
             )?;
-            let ev1 = stream.record_event(Some(
-                cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT,
-            ))?;
+            let ev1 =
+                stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
             draft.batch_commit_and_draft(
                 &stream,
                 model.draft_shared(),
@@ -937,9 +1021,8 @@ fn batch_dflash2_profile() -> anyhow::Result<()> {
                 w,
                 w - 1,
             )?;
-            let ev2 = stream.record_event(Some(
-                cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT,
-            ))?;
+            let ev2 =
+                stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
             let verdicts = model.finish_verify_batch(pending)?;
             for (i, v) in verdicts.iter().enumerate() {
                 draft.set_slot_committed(slots[i], starts[i] + v.accepted + 1)?;
@@ -977,7 +1060,10 @@ fn batch_dflash2_profile() -> anyhow::Result<()> {
 /// subsequent batched decode trajectories.
 #[test]
 #[ignore = "needs the checkpoint and a GPU"]
-#[expect(clippy::too_many_lines, reason = "end-to-end packed prefill parity test")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end packed prefill parity test"
+)]
 fn packed_prefill_matches_separate_fp8() -> anyhow::Result<()> {
     let (_gpu, mut model) = load(KvFormat::Fp8, WeightFormat::Fp8)?;
     model.enable_sampling()?;
@@ -1095,13 +1181,13 @@ fn packed_prefill_matches_separate_fp8() -> anyhow::Result<()> {
 /// host `[seqs, VERIFY_ROWS] -> [seqs, width]` repacking across all valid shapes.
 #[test]
 fn pack_verify_tokens_batch_matches_host() -> anyhow::Result<()> {
-    use siphon_cuda::ops::spec::{Spec, VERIFY_ROWS};
+    use siphon_cuda::ops::spec::{BATCH_VERIFY_MAX_ROWS, Spec, VERIFY_ROWS};
 
     let gpu = Gpu::new(0)?;
     let stream = gpu.stream();
     let spec = Spec::load(gpu.context())?;
 
-    for seqs in [1usize, 2, 3, 7, 16, 32] {
+    for seqs in [1usize, 2, 3, 7, 16, 32, 64] {
         let mut src_host = Vec::with_capacity(seqs * VERIFY_ROWS);
         for s in 0..seqs {
             for col in 0..VERIFY_ROWS {
@@ -1112,7 +1198,7 @@ fn pack_verify_tokens_batch_matches_host() -> anyhow::Result<()> {
         let mut dst_dev = stream.alloc_zeros::<i32>(seqs * VERIFY_ROWS)?;
 
         for width in [1usize, 2, 4, 6, 8] {
-            if seqs * width > 256 {
+            if seqs * width > BATCH_VERIFY_MAX_ROWS {
                 continue;
             }
             spec.pack_verify_tokens_batch(
@@ -1160,15 +1246,19 @@ fn shortlist_note_tokens_preserves_graphs() -> anyhow::Result<()> {
         CAPACITY,
         &DraftOptions::fast(),
     )?;
-    ensure!(draft.is_dflash2(), "SIPHON_DFLASH must be a DFlash 2 drafter");
+    ensure!(
+        draft.is_dflash2(),
+        "SIPHON_DFLASH must be a DFlash 2 drafter"
+    );
     let stream = std::sync::Arc::clone(model.stream());
     let linear = siphon_cuda::ops::linear::Linear::load(stream.context())?;
 
     // Capture a single-stream round graph and a batched draft graph.
     model.add_slots(1)?;
-    let first = model.prefill_slot_with_taps(0, prompt, DEFAULT_PREFILL_CHUNK, &mut |pos, taps| {
-        draft.commit_slot(&stream, &linear, 0, &taps, pos)
-    })?;
+    let first =
+        model.prefill_slot_with_taps(0, prompt, DEFAULT_PREFILL_CHUNK, &mut |pos, taps| {
+            draft.commit_slot(&stream, &linear, 0, &taps, pos)
+        })?;
     let first1 =
         model.prefill_slot_with_taps(1, prompt, DEFAULT_PREFILL_CHUNK, &mut |pos, taps| {
             draft.commit_slot(&stream, &linear, 1, &taps, pos)
@@ -1216,7 +1306,10 @@ fn shortlist_note_tokens_preserves_graphs() -> anyhow::Result<()> {
 /// `--prefill-dense bf16` (`LinearRows`).
 #[test]
 #[ignore = "needs the checkpoint (SIPHON_MODEL) and a GPU"]
-#[expect(clippy::too_many_lines, reason = "end-to-end B=32 decode and B=32 W=8 verify parity")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end B=32 decode and B=32 W=8 verify parity"
+)]
 fn batch_wide_fp8_dense_and_wo_parity() -> anyhow::Result<()> {
     use siphon_cuda::ops::Products;
 
@@ -1387,7 +1480,10 @@ fn batch_wide_fp8_dense_and_wo_parity() -> anyhow::Result<()> {
 /// `step_batch_sampled` calls on emitted tokens and step logits.
 #[test]
 #[ignore = "needs the checkpoint and a GPU"]
-#[expect(clippy::too_many_lines, reason = "end-to-end hybrid piggyback parity test")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end hybrid piggyback parity test"
+)]
 fn hybrid_step_matches_separate_fp8() -> anyhow::Result<()> {
     let (_gpu, mut model) = load(KvFormat::Fp8, WeightFormat::Fp8)?;
     model.enable_sampling()?;
@@ -1417,7 +1513,8 @@ fn hybrid_step_matches_separate_fp8() -> anyhow::Result<()> {
     for (slot, &(first, len, sampling)) in decode_specs.iter().enumerate() {
         model.reset_slot(slot)?;
         model.set_sampling(sampling);
-        let first_tok = model.prefill_slot(slot, &capture[first..first + len], DEFAULT_PREFILL_CHUNK)?;
+        let first_tok =
+            model.prefill_slot(slot, &capture[first..first + len], DEFAULT_PREFILL_CHUNK)?;
         ref_decode_tokens.push(vec![first_tok]);
     }
     let decode_samplings: Vec<Sampling> = decode_specs.iter().map(|s| s.2).collect();
@@ -1451,7 +1548,8 @@ fn hybrid_step_matches_separate_fp8() -> anyhow::Result<()> {
     for (slot, &(first, len, sampling)) in decode_specs.iter().enumerate() {
         model.reset_slot(slot)?;
         model.set_sampling(sampling);
-        let first_tok = model.prefill_slot(slot, &capture[first..first + len], DEFAULT_PREFILL_CHUNK)?;
+        let first_tok =
+            model.prefill_slot(slot, &capture[first..first + len], DEFAULT_PREFILL_CHUNK)?;
         got_decode_tokens.push(vec![first_tok]);
     }
     model.reset_slot(4)?;
@@ -1521,7 +1619,12 @@ fn hybrid_step_matches_separate_fp8() -> anyhow::Result<()> {
                 sampling: prefill_specs[1].2,
             });
         }
-        let res = model.step_hybrid(&decode_rows, &step_samplings, &slices, DEFAULT_PREFILL_CHUNK)?;
+        let res = model.step_hybrid(
+            &decode_rows,
+            &step_samplings,
+            &slices,
+            DEFAULT_PREFILL_CHUNK,
+        )?;
         let logits = model.batch_logits(decode_rows.len())?;
         for slot in 0..decode_n {
             let want_tok = ref_decode_tokens[slot][step + 1];
@@ -1550,8 +1653,7 @@ fn hybrid_step_matches_separate_fp8() -> anyhow::Result<()> {
             if got_tok != want_tok {
                 // Allow rare top-1 flips only on genuine near-ties (small reference margin +
                 // low KL) and teacher-force the next input.
-                let ref_margin =
-                    (want_row[want_tok as usize] - want_row[got_tok as usize]).abs();
+                let ref_margin = (want_row[want_tok as usize] - want_row[got_tok as usize]).abs();
                 println!(
                     "step {step} decode slot {slot} BF16-hybrid vs FP8-decode near-tie: \
                      got {got_tok}, want {want_tok}, ref_margin={ref_margin:.4}, \
@@ -1567,7 +1669,8 @@ fn hybrid_step_matches_separate_fp8() -> anyhow::Result<()> {
             got_decode_tokens[slot].push(want_tok);
         }
         if step == 1 {
-            got_short_step0_logits = Some(logits[decode_n * vocab..(decode_n + 1) * vocab].to_vec());
+            got_short_step0_logits =
+                Some(logits[decode_n * vocab..(decode_n + 1) * vocab].to_vec());
         }
         long_done = long_end;
         if step == 0 {
@@ -1580,7 +1683,8 @@ fn hybrid_step_matches_separate_fp8() -> anyhow::Result<()> {
             );
         } else if long_end == long_prompt.len() {
             got_long_first = Some(
-                res.prefill_tokens[0].context("finishing long piggybacked prefill missing token")?,
+                res.prefill_tokens[0]
+                    .context("finishing long piggybacked prefill missing token")?,
             );
         } else {
             ensure!(
@@ -1623,7 +1727,11 @@ fn hybrid_step_matches_separate_fp8() -> anyhow::Result<()> {
             })
     };
     for (name, got_row, want_row) in [
-        ("long(1500)", &long_step0_logits, &ref_prefill_step0_logits[0]),
+        (
+            "long(1500)",
+            &long_step0_logits,
+            &ref_prefill_step0_logits[0],
+        ),
         ("short(90)", short_got, &ref_prefill_step0_logits[1]),
     ] {
         let mut max_diff = 0.0f32;
@@ -1660,7 +1768,10 @@ fn hybrid_step_matches_separate_fp8() -> anyhow::Result<()> {
 /// single-sequence `greedy_by_verify`.
 #[test]
 #[ignore = "needs the checkpoint, DFlash 2 drafter, and a GPU"]
-#[expect(clippy::too_many_lines, reason = "end-to-end bucketed graph + parity test")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end bucketed graph + parity test"
+)]
 fn bucketed_batch_spec_avoids_live_graph_captures_and_matches_greedy() -> anyhow::Result<()> {
     let Some(drafter) = env::var_os("SIPHON_DFLASH").map(PathBuf::from) else {
         println!("SIPHON_DFLASH not set; skipping");
@@ -1721,14 +1832,8 @@ fn bucketed_batch_spec_avoids_live_graph_captures_and_matches_greedy() -> anyhow
     let mut got: Vec<Vec<u32>> = Vec::with_capacity(active_n);
     for (slot, prompt) in prompts.iter().enumerate() {
         model.reset_slot(slot)?;
-        let first = spec.prefill_slot_batch(
-            &mut model,
-            slot,
-            prompt,
-            None,
-            DEFAULT_PREFILL_CHUNK,
-            true,
-        )?;
+        let first =
+            spec.prefill_slot_batch(&mut model, slot, prompt, None, DEFAULT_PREFILL_CHUNK, true)?;
         anchors.push(first);
         got.push(vec![first]);
     }
@@ -1777,7 +1882,10 @@ fn bucketed_batch_spec_avoids_live_graph_captures_and_matches_greedy() -> anyhow
 /// alongside the original 3 slots.
 #[test]
 #[ignore = "needs the checkpoint, SIPHON_DFLASH (DFlash 2), and a GPU"]
-#[expect(clippy::too_many_lines, reason = "end-to-end hybrid DFlash 2 verify + prefill parity test")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end hybrid DFlash 2 verify + prefill parity test"
+)]
 fn hybrid_verify_matches_separate_dflash2() -> anyhow::Result<()> {
     let Some(dflash_dir) = env::var_os("SIPHON_DFLASH") else {
         println!("SIPHON_DFLASH is not set; skipped");
@@ -1852,7 +1960,10 @@ fn hybrid_verify_matches_separate_dflash2() -> anyhow::Result<()> {
         if end == prompts[3].len() {
             got_first3 = res.prefill_tokens[0];
         } else {
-            ensure!(res.prefill_tokens[0].is_none(), "unexpected early first token");
+            ensure!(
+                res.prefill_tokens[0].is_none(),
+                "unexpected early first token"
+            );
         }
     }
     let first3 = got_first3.context("missing first token for piggybacked DFlash 2 slot")?;
@@ -1872,7 +1983,8 @@ fn hybrid_verify_matches_separate_dflash2() -> anyhow::Result<()> {
     let all_slots = [0usize, 1, 2, 3];
     let mut got_gen3 = Vec::new();
     while got_gen3.len() < ref_gen3.len() {
-        let verdicts = spec.speculate_batch_round(&mut model, &all_slots, &anchors, &samplings, 4)?;
+        let verdicts =
+            spec.speculate_batch_round(&mut model, &all_slots, &anchors, &samplings, 4)?;
         for (i, v) in verdicts.iter().enumerate() {
             anchors[i] = v.next();
         }

@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// Most rows one call takes.
-pub const MAX_ROWS: usize = 256;
+pub const MAX_ROWS: usize = 512;
 /// Most rows the 8-pair single-group inline kernel takes (`kSingleMaxRows` in the kernel).
 const SINGLE_MAX_ROWS: usize = 8;
 /// Most rows the single-kernel shared-memory path takes (`kMaxRows` in the kernel).
@@ -55,13 +55,10 @@ const RINGS: [usize; 2] = [3, 4];
 const DEEP_RING_ROWS: usize = 3;
 /// Dynamic shared memory per block: `kWarps` warps of `ring` slots, each 16 rows of 128
 /// weight bytes (`24 KiB` at `ring = 3`, fitting 4 blocks/SM = 16 warps/SM on `sm_120a`).
+/// Both 8-bit and 4-bit offset scales stream directly into registers, so all NVFP4 and
+/// MXFP8 tiers share this footprint.
 const fn smem(ring: usize) -> usize {
     WARPS * ring * 16 * 128
-}
-/// Dynamic shared memory per block for 4-bit offset scales (`nvfp4_s4`): `ring` weight-only
-/// slots (16 * 128 B each) plus one contiguous 16 * 72 B tile-scale buffer per warp.
-const fn smem_s4(ring: usize) -> usize {
-    WARPS * (ring * 16 * 128 + 16 * 72)
 }
 /// Dynamic shared memory per block for MXFP6 (lo4 128 B + hi2 64 B + scales 16 B per row).
 const fn smem_mxfp6(ring: usize) -> usize {
@@ -85,10 +82,10 @@ pub struct ExpertsRows {
     wide_kernels: [CudaFunction; 3],
     /// Blocks of each wide kernel that fit on the GPU at once.
     wide_blocks: [usize; 3],
-    /// Resident wide64 MLP kernels (`m > 32`, 64 pairs/chunk, `0 = nvfp4`, `1 = mxfp8`).
-    wide64_kernels: [CudaFunction; 2],
+    /// Resident wide64 MLP kernels (`m > 32`, 64 pairs/chunk, `0 = nvfp4`, `1 = mxfp8`, `2 = nvfp4_s4`).
+    wide64_kernels: [CudaFunction; 3],
     /// Blocks of each wide64 kernel that fit on the GPU at once.
-    wide64_blocks: [usize; 2],
+    wide64_blocks: [usize; 3],
     /// MXFP6 E2M3 single-group (`m <= 8`), multi-group (`9..=32`), and wide (`> 32`) kernels.
     mxfp6_kernel: CudaFunction,
     mxfp6_blocks: usize,
@@ -142,7 +139,7 @@ impl ExpertsRows {
             let (nvfp4, nvfp4_blocks) = load(&format!("expert_mlp_rows_nvfp4_{ring}"), smem(ring))?;
             let (mxfp8, mxfp8_blocks) = load(&format!("expert_mlp_rows_mxfp8_{ring}"), smem(ring))?;
             let (nvfp4_s4, nvfp4_s4_blocks) =
-                load(&format!("expert_mlp_rows_nvfp4_s4_{ring}"), smem_s4(ring))?;
+                load(&format!("expert_mlp_rows_nvfp4_s4_{ring}"), smem(ring))?;
             Ok((
                 [nvfp4, mxfp8, nvfp4_s4],
                 [nvfp4_blocks, mxfp8_blocks, nvfp4_s4_blocks],
@@ -155,7 +152,7 @@ impl ExpertsRows {
         let (multi_mxfp8, multi_mxfp8_blocks) =
             load("expert_mlp_rows_multi_mxfp8_3", smem(RINGS[0]))?;
         let (multi_nvfp4_s4, multi_nvfp4_s4_blocks) =
-            load("expert_mlp_rows_multi_nvfp4_s4_3", smem_s4(RINGS[0]))?;
+            load("expert_mlp_rows_multi_nvfp4_s4_3", smem(RINGS[0]))?;
         let group = module.load_function("expert_group_rows")?;
         let (wide_nvfp4, wide_nvfp4_blocks) = load("expert_mlp_rows_wide_nvfp4_3", smem(RINGS[0]))?;
         let (wide_mxfp8, wide_mxfp8_blocks) = load("expert_mlp_rows_wide_mxfp8_3", smem(RINGS[0]))?;
@@ -163,10 +160,12 @@ impl ExpertsRows {
             load("expert_mlp_rows_wide64_nvfp4_3", smem(RINGS[0]))?;
         let (wide64_mxfp8, wide64_mxfp8_blocks) =
             load("expert_mlp_rows_wide64_mxfp8_3", smem(RINGS[0]))?;
+        let (wide64_nvfp4_s4, wide64_nvfp4_s4_blocks) =
+            load("expert_mlp_rows_wide64_nvfp4_s4_3", smem(RINGS[0]))?;
         let wide_s4_ring = if cfg!(sm89) { RINGS[1] } else { RINGS[0] };
         let (wide_nvfp4_s4, wide_nvfp4_s4_blocks) = load(
             &format!("expert_mlp_rows_wide_nvfp4_s4_{wide_s4_ring}"),
-            smem_s4(wide_s4_ring),
+            smem(wide_s4_ring),
         )?;
         let (mxfp6_kernel, mxfp6_blocks) = load("expert_mlp_rows_mxfp6_3", smem_mxfp6(RINGS[0]))?;
         let (mxfp6_multi, mxfp6_multi_blocks) =
@@ -185,8 +184,12 @@ impl ExpertsRows {
             group,
             wide_kernels: [wide_nvfp4, wide_mxfp8, wide_nvfp4_s4],
             wide_blocks: [wide_nvfp4_blocks, wide_mxfp8_blocks, wide_nvfp4_s4_blocks],
-            wide64_kernels: [wide64_nvfp4, wide64_mxfp8],
-            wide64_blocks: [wide64_nvfp4_blocks, wide64_mxfp8_blocks],
+            wide64_kernels: [wide64_nvfp4, wide64_mxfp8, wide64_nvfp4_s4],
+            wide64_blocks: [
+                wide64_nvfp4_blocks,
+                wide64_mxfp8_blocks,
+                wide64_nvfp4_s4_blocks,
+            ],
             mxfp6_kernel,
             mxfp6_blocks,
             mxfp6_multi,
@@ -347,7 +350,7 @@ impl ExpertsRows {
         ensure!(n13 == n2, "w13 has {n13} experts and w2 {n2}");
 
         if m > INLINE_MAX_ROWS {
-            let use_wide64 = m > 32 && (format == 0 || format == 1);
+            let use_wide64 = m > 32 && format != 3;
             let chunk_cap = if use_wide64 {
                 WIDE64_BF16_CHUNK_CAP
             } else {
@@ -403,11 +406,7 @@ impl ExpertsRows {
                 (
                     &self.wide_kernels[format],
                     self.wide_blocks[format],
-                    if format == 2 {
-                        smem_s4(ring)
-                    } else {
-                        smem(ring)
-                    },
+                    smem(ring),
                 )
             };
             let config = LaunchConfig {
@@ -436,21 +435,13 @@ impl ExpertsRows {
             (
                 &self.kernels[ring][format],
                 self.blocks[ring][format],
-                if format == 2 {
-                    smem_s4(RINGS[ring])
-                } else {
-                    smem(RINGS[ring])
-                },
+                smem(RINGS[ring]),
             )
         } else {
             (
                 &self.multi_kernels[format],
                 self.multi_blocks[format],
-                if format == 2 {
-                    smem_s4(RINGS[0])
-                } else {
-                    smem(RINGS[0])
-                },
+                smem(RINGS[0]),
             )
         };
         let mut args = KernelArgs::default();

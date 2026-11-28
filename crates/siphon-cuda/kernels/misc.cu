@@ -1795,23 +1795,84 @@ __device__ __forceinline__ void gate_mma(float (&c)[4], const uint32_t (&a)[4], 
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-}  // namespace
+__device__ __forceinline__ float2 gate_load2_cs(const float* p) {
+    return __ldcs(reinterpret_cast<const float2*>(p));
+}
 
-// For each row and column d: out[row, d] = (1 - tanh(f)) * h[row, d] + tanh(g) * m[row, d],
-// with f and g the dots of down[row] ([rows, 64] BF16) with forget[d] and gain[d]
-// ([2304, 64] BF16). The h and m rows are h_stride and m_stride floats apart (even); out
-// is [rows, 2304]. Grid: (2304 / 64, ceil(rows / 64)), 256 threads.
-//
-// With probs not null, the message is rebuilt from its depth-attention candidates as
-// depth_attention_rows_2304 computed it: m[row] = fmaf(w_nb, m_given[row], sum over
-// i < nb of w_i * blocks[i, row], chained by fmaf from 0), where blocks[i] starts at
-// blocks + i * block_stride with rows 2304 apart, and w_i = probs[row * probs_stride + i].
-// nb is at most 5.
-extern "C" __global__ void __launch_bounds__(kGtThreads)
-message_gate_out_rows_2304(const __nv_bfloat16* down, const __nv_bfloat16* __restrict__ forget,
-                           const __nv_bfloat16* __restrict__ gain, const float* h, int h_stride, const float* m,
-                           int m_stride, const float* blocks, int block_stride, int nb, const float* probs,
-                           int probs_stride, float* out, int rows) {
+__device__ __forceinline__ float2 gate_load2_cs(const __nv_bfloat16* p) {
+    const uint32_t raw = __ldcs(reinterpret_cast<const uint32_t*>(p));
+    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw));
+}
+
+__device__ __forceinline__ void gate_store2(float* p, float a, float b) {
+    *reinterpret_cast<float2*>(p) = make_float2(a, b);
+}
+
+__device__ __forceinline__ void gate_store2(__nv_bfloat16* p, float a, float b) {
+    const __nv_bfloat162 v = __float22bfloat162_rn(make_float2(a, b));
+    *reinterpret_cast<uint32_t*>(p) = *reinterpret_cast<const uint32_t*>(&v);
+}
+
+__device__ __forceinline__ void gate_load4_cs(const float* p, float (&v)[4]) {
+    const float4 q = __ldcs(reinterpret_cast<const float4*>(p));
+    v[0] = q.x;
+    v[1] = q.y;
+    v[2] = q.z;
+    v[3] = q.w;
+}
+
+__device__ __forceinline__ void gate_load4_cs(const __nv_bfloat16* p, float (&v)[4]) {
+    const uint2 q = __ldcs(reinterpret_cast<const uint2*>(p));
+    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
+    const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
+    v[0] = lo.x;
+    v[1] = lo.y;
+    v[2] = hi.x;
+    v[3] = hi.y;
+}
+
+__device__ __forceinline__ void gate_load4(const float* p, float (&v)[4]) {
+    const float4 q = *reinterpret_cast<const float4*>(p);
+    v[0] = q.x;
+    v[1] = q.y;
+    v[2] = q.z;
+    v[3] = q.w;
+}
+
+__device__ __forceinline__ void gate_load4(const __nv_bfloat16* p, float (&v)[4]) {
+    const uint2 q = *reinterpret_cast<const uint2*>(p);
+    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
+    const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
+    v[0] = lo.x;
+    v[1] = lo.y;
+    v[2] = hi.x;
+    v[3] = hi.y;
+}
+
+__device__ __forceinline__ uint4 gate_add_bf16x8(uint4 a, uint4 b) {
+    uint4 r;
+    const __nv_bfloat162 x0 = __hadd2(*reinterpret_cast<const __nv_bfloat162*>(&a.x),
+                                      *reinterpret_cast<const __nv_bfloat162*>(&b.x));
+    const __nv_bfloat162 x1 = __hadd2(*reinterpret_cast<const __nv_bfloat162*>(&a.y),
+                                      *reinterpret_cast<const __nv_bfloat162*>(&b.y));
+    const __nv_bfloat162 x2 = __hadd2(*reinterpret_cast<const __nv_bfloat162*>(&a.z),
+                                      *reinterpret_cast<const __nv_bfloat162*>(&b.z));
+    const __nv_bfloat162 x3 = __hadd2(*reinterpret_cast<const __nv_bfloat162*>(&a.w),
+                                      *reinterpret_cast<const __nv_bfloat162*>(&b.w));
+    r.x = *reinterpret_cast<const uint32_t*>(&x0);
+    r.y = *reinterpret_cast<const uint32_t*>(&x1);
+    r.z = *reinterpret_cast<const uint32_t*>(&x2);
+    r.w = *reinterpret_cast<const uint32_t*>(&x3);
+    return r;
+}
+
+template <typename StateT>
+__device__ __forceinline__ void
+message_gate_out_rows_impl(const __nv_bfloat16* down, const __nv_bfloat16* down_bias,
+                           const __nv_bfloat16* __restrict__ forget,
+                           const __nv_bfloat16* __restrict__ gain, const StateT* h, int h_stride, const StateT* m,
+                           int m_stride, const StateT* blocks, int block_stride, int nb, const float* probs,
+                           int probs_stride, StateT* out, int rows) {
     __shared__ __align__(16) __nv_bfloat16 as[kGtRows * kGateRank];
     __shared__ __align__(16) __nv_bfloat16 fs[kGtCols * kGateRank];
     __shared__ __align__(16) __nv_bfloat16 gs[kGtCols * kGateRank];
@@ -1841,13 +1902,13 @@ message_gate_out_rows_2304(const __nv_bfloat16* down, const __nv_bfloat16* __res
         const int c = idx % kGtChunks;
         dv[i] = make_uint4(0, 0, 0, 0);
         if (r0 + r < rows) {
-            dv[i] = *reinterpret_cast<const uint4*>(down + size_t(r0 + r) * kGateRank + 8 * c);
+            const size_t off = size_t(r0 + r) * kGateRank + 8 * c;
+            dv[i] = *reinterpret_cast<const uint4*>(down + off);
+            if (down_bias != nullptr) {
+                dv[i] = gate_add_bf16x8(dv[i], *reinterpret_cast<const uint4*>(down_bias + off));
+            }
         }
     }
-    // Warp w takes rows 16 (w / 2) .. and columns 32 (w % 2) .. of the tile: 4 column
-    // groups of 8, each with an f and a g accumulator. Accumulator element (half, j) of
-    // column group n is row wr + lane / 4 + 8 half and column wc + 8 n + 2 (lane % 4) + j.
-    // h and m load during the products.
     const int wr = warp / 2 * 16;
     const int wc = warp % 2 * 32;
     float2 hv[2][4];
@@ -1858,11 +1919,10 @@ message_gate_out_rows_2304(const __nv_bfloat16* down, const __nv_bfloat16* __res
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
             const int d = d0 + wc + 8 * n + 2 * (lane % 4);
-            hv[half][n] = __ldcs(reinterpret_cast<const float2*>(h + size_t(row) * h_stride + d));
-            mv[half][n] = __ldcs(reinterpret_cast<const float2*>(m + size_t(row) * m_stride + d));
+            hv[half][n] = gate_load2_cs(h + size_t(row) * h_stride + d);
+            mv[half][n] = gate_load2_cs(m + size_t(row) * m_stride + d);
         }
         if (probs != nullptr) {
-            // Every load first; the bank holds at most kGtMaxBlocks states.
             const float* w = probs + size_t(row) * probs_stride;
             float2 b[kGtMaxBlocks][4];
             float wi[kGtMaxBlocks];
@@ -1873,8 +1933,7 @@ message_gate_out_rows_2304(const __nv_bfloat16* down, const __nv_bfloat16* __res
 #pragma unroll
                     for (int n = 0; n < 4; ++n) {
                         const int d = d0 + wc + 8 * n + 2 * (lane % 4);
-                        b[i][n] = __ldcs(reinterpret_cast<const float2*>(blocks + size_t(i) * block_stride +
-                                                                         size_t(row) * kHidden + d));
+                        b[i][n] = gate_load2_cs(blocks + size_t(i) * block_stride + size_t(row) * kHidden + d);
                     }
                 }
             }
@@ -1911,7 +1970,6 @@ message_gate_out_rows_2304(const __nv_bfloat16* down, const __nv_bfloat16* __res
         gate_ldmatrix_x4(a, &as[gate_swizzle(wr + lane % 16, 2 * k + lane / 16)]);
 #pragma unroll
         for (int np = 0; np < 2; ++np) {
-            // Column groups 2 np and 2 np + 1: lanes 0-15 address the first, 16-31 the second.
             const int n = wc + 16 * np + lane % 8 + 8 * (lane / 16);
             const int chunk = 2 * k + (lane / 8) % 2;
             uint32_t bf[4];
@@ -1938,9 +1996,34 @@ message_gate_out_rows_2304(const __nv_bfloat16* down, const __nv_bfloat16* __res
                                   fmul(tanhf(acc_g[n][2 * half]), mv[half][n].x));
             const float o1 = fadd(fmul(fsub(1.f, tanhf(acc_f[n][2 * half + 1])), hv[half][n].y),
                                   fmul(tanhf(acc_g[n][2 * half + 1]), mv[half][n].y));
-            *reinterpret_cast<float2*>(out + size_t(row) * kHidden + d) = make_float2(o0, o1);
+            gate_store2(out + size_t(row) * kHidden + d, o0, o1);
         }
     }
+}
+
+}  // namespace
+
+// For each row and column d: out[row, d] = (1 - tanh(f)) * h[row, d] + tanh(g) * m[row, d],
+// with f and g the dots of down[row] ([rows, 64] BF16) with forget[d] and gain[d]
+// ([2304, 64] BF16). The h and m rows are h_stride and m_stride elements apart (even); out
+// is [rows, 2304]. Grid: (2304 / 64, ceil(rows / 64)), 256 threads.
+extern "C" __global__ void __launch_bounds__(kGtThreads)
+message_gate_out_rows_2304(const __nv_bfloat16* down, const __nv_bfloat16* __restrict__ forget,
+                           const __nv_bfloat16* __restrict__ gain, const float* h, int h_stride, const float* m,
+                           int m_stride, const float* blocks, int block_stride, int nb, const float* probs,
+                           int probs_stride, float* out, int rows) {
+    message_gate_out_rows_impl<float>(down, nullptr, forget, gain, h, h_stride, m, m_stride, blocks, block_stride, nb,
+                                      probs, probs_stride, out, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(kGtThreads)
+message_gate_out_rows_bf16_2304(const __nv_bfloat16* down, const __nv_bfloat16* down_bias,
+                                const __nv_bfloat16* __restrict__ forget,
+                                const __nv_bfloat16* __restrict__ gain, const __nv_bfloat16* h, int h_stride,
+                                const __nv_bfloat16* m, int m_stride, const __nv_bfloat16* blocks, int block_stride,
+                                int nb, const float* probs, int probs_stride, __nv_bfloat16* out, int rows) {
+    message_gate_out_rows_impl<__nv_bfloat16>(down, down_bias, forget, gain, h, h_stride, m, m_stride, blocks,
+                                              block_stride, nb, probs, probs_stride, out, rows);
 }
 
 namespace gate_out3 {
@@ -1967,6 +2050,8 @@ struct GateOut3Args {
     int probs_stride;
     int rows;
     int h_shared;     // 1 when all 3 slots share g[0].h (sliding layers)
+    // Optional precomputed message-half down projections `[rows, 64]` added to `g[s].down`.
+    const __nv_bfloat16* down_bias[3];
 };
 
 struct GateNorm3Slot {
@@ -1990,10 +2075,12 @@ struct GateNorm3Args {
 // 3-slot batched `message_gate_out_rows_2304` for attention-side message gates (Q, K, V):
 // reads shared `blocks` and `m` (and `h` on sliding layers where `h_shared == 1`) ONCE across
 // all 3 slots, overlapping `h` loads with each slot's MMA loop.
-// Produces bit-identical F32 outputs to 3 calls of `message_gate_out_rows_2304`.
 // Grid: (2304 / 64, ceil(rows / 64)), 256 threads (2 CTAs/SM).
-extern "C" __global__ void __launch_bounds__(kGtThreads, 2)
-message_gate_out_rows_3_2304(const __grid_constant__ gate_out3::GateOut3Args args) {
+namespace {
+
+template <typename StateT>
+__device__ __forceinline__ void
+message_gate_out_rows_3_impl(const gate_out3::GateOut3Args& args) {
     __shared__ __align__(16) __nv_bfloat16 as[kGtRows * kGateRank];
     __shared__ __align__(16) __nv_bfloat16 fs[kGtCols * kGateRank];
     __shared__ __align__(16) __nv_bfloat16 gs[kGtCols * kGateRank];
@@ -2030,7 +2117,11 @@ message_gate_out_rows_3_2304(const __grid_constant__ gate_out3::GateOut3Args arg
         const int c = idx % kGtChunks;
         dv0[i] = make_uint4(0, 0, 0, 0);
         if (r0 + r < rows) {
-            dv0[i] = *reinterpret_cast<const uint4*>(args.g[0].down + size_t(r0 + r) * kGateRank + 8 * c);
+            const size_t off = size_t(r0 + r) * kGateRank + 8 * c;
+            dv0[i] = *reinterpret_cast<const uint4*>(args.g[0].down + off);
+            if (args.down_bias[0] != nullptr) {
+                dv0[i] = gate_add_bf16x8(dv0[i], *reinterpret_cast<const uint4*>(args.down_bias[0] + off));
+            }
         }
     }
 
@@ -2038,9 +2129,9 @@ message_gate_out_rows_3_2304(const __grid_constant__ gate_out3::GateOut3Args arg
     const int wc = warp % 2 * 32;
     const bool has_probs = args.g[0].probs != nullptr;
     const int nb = args.nb;
+    const StateT* m_ptr = reinterpret_cast<const StateT*>(args.m);
+    const StateT* blocks_ptr = reinterpret_cast<const StateT*>(args.blocks);
 
-    // Stream single-use inputs with L2::evict_first (`__ldcs`) so the 3 slots' F32 `out`
-    // intermediates stay pinned in L2 for `message_gate_norm_rows_3_2304`.
     float2 mp[2][4];
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -2048,7 +2139,7 @@ message_gate_out_rows_3_2304(const __grid_constant__ gate_out3::GateOut3Args arg
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
             const int d = d0 + wc + 8 * n + 2 * (lane % 4);
-            mp[half][n] = __ldcs(reinterpret_cast<const float2*>(args.m + size_t(row) * args.m_stride + d));
+            mp[half][n] = gate_load2_cs(m_ptr + size_t(row) * args.m_stride + d);
         }
     }
 
@@ -2080,8 +2171,8 @@ message_gate_out_rows_3_2304(const __grid_constant__ gate_out3::GateOut3Args arg
 #pragma unroll
                     for (int n = 0; n < 4; ++n) {
                         const int d = d0 + wc + 8 * n + 2 * (lane % 4);
-                        bv[half][n] = __ldcs(reinterpret_cast<const float2*>(
-                            args.blocks + size_t(i) * args.block_stride + size_t(row) * kHidden + d));
+                        bv[half][n] =
+                            gate_load2_cs(blocks_ptr + size_t(i) * args.block_stride + size_t(row) * kHidden + d);
                     }
                 }
 #pragma unroll
@@ -2126,13 +2217,14 @@ message_gate_out_rows_3_2304(const __grid_constant__ gate_out3::GateOut3Args arg
     }
 
     float2 hv[2][4];
+    const StateT* h0_ptr = reinterpret_cast<const StateT*>(args.g[0].h);
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const int row = min(r0 + wr + lane / 4 + 8 * half, rows - 1);
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
             const int d = d0 + wc + 8 * n + 2 * (lane % 4);
-            hv[half][n] = __ldcs(reinterpret_cast<const float2*>(args.g[0].h + size_t(row) * args.h_stride + d));
+            hv[half][n] = gate_load2_cs(h0_ptr + size_t(row) * args.h_stride + d);
         }
     }
     __syncthreads();
@@ -2152,27 +2244,29 @@ message_gate_out_rows_3_2304(const __grid_constant__ gate_out3::GateOut3Args arg
                     *reinterpret_cast<const uint4*>(args.g[s].gain + at);
                 uint4 dv = make_uint4(0, 0, 0, 0);
                 if (r0 + r < rows) {
-                    dv = *reinterpret_cast<const uint4*>(args.g[s].down + size_t(r0 + r) * kGateRank + 8 * c);
+                    const size_t off = size_t(r0 + r) * kGateRank + 8 * c;
+                    dv = *reinterpret_cast<const uint4*>(args.g[s].down + off);
+                    if (args.down_bias[s] != nullptr) {
+                        dv = gate_add_bf16x8(dv, *reinterpret_cast<const uint4*>(args.down_bias[s] + off));
+                    }
                 }
                 *reinterpret_cast<uint4*>(&as[gate_swizzle(r, c)]) = dv;
             }
             if (!args.h_shared) {
-                const float* h_s = args.g[s].h;
+                const StateT* h_s = reinterpret_cast<const StateT*>(args.g[s].h);
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     const int row = min(r0 + wr + lane / 4 + 8 * half, rows - 1);
 #pragma unroll
                     for (int n = 0; n < 4; ++n) {
                         const int d = d0 + wc + 8 * n + 2 * (lane % 4);
-                        hv[half][n] = __ldcs(reinterpret_cast<const float2*>(h_s + size_t(row) * args.h_stride + d));
+                        hv[half][n] = gate_load2_cs(h_s + size_t(row) * args.h_stride + d);
                     }
                 }
             }
             __syncthreads();
         }
-        float* out_s = args.g[s].out;
-        // Split the 4 column groups into two halves (`np = 0, 1`) so peak accumulators drop
-        // from 32 regs to 16 regs, eliminating all stack spills at 2 CTAs/SM.
+        StateT* out_s = reinterpret_cast<StateT*>(args.g[s].out);
 #pragma unroll
         for (int np = 0; np < 2; ++np) {
             float acc_f[2][4] = {};
@@ -2206,7 +2300,7 @@ message_gate_out_rows_3_2304(const __grid_constant__ gate_out3::GateOut3Args arg
                                           fmul(tanhf(acc_g[ni][2 * half]), mv[s][half][n].x));
                     const float o1 = fadd(fmul(fsub(1.f, tanhf(acc_f[ni][2 * half + 1])), hv[half][n].y),
                                           fmul(tanhf(acc_g[ni][2 * half + 1]), mv[s][half][n].y));
-                    *reinterpret_cast<float2*>(out_s + size_t(row) * args.out_stride + d) = make_float2(o0, o1);
+                    gate_store2(out_s + size_t(row) * args.out_stride + d, o0, o1);
                 }
             }
         }
@@ -2214,6 +2308,18 @@ message_gate_out_rows_3_2304(const __grid_constant__ gate_out3::GateOut3Args arg
             __syncthreads();
         }
     }
+}
+
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(kGtThreads, 2)
+message_gate_out_rows_3_2304(const __grid_constant__ gate_out3::GateOut3Args args) {
+    message_gate_out_rows_3_impl<float>(args);
+}
+
+extern "C" __global__ void __launch_bounds__(kGtThreads, 2)
+message_gate_out_rows_3_bf16_2304(const __grid_constant__ gate_out3::GateOut3Args args) {
+    message_gate_out_rows_3_impl<__nv_bfloat16>(args);
 }
 
 namespace {
@@ -2250,8 +2356,11 @@ __device__ __forceinline__ void quantize_vec4_mxfp8_fast(const float (&x)[4], in
 
 // 3-slot batched `message_gate_norm_rows_2304` + optional MXFP8 quantization (`grid = (rows, 3, 1)`).
 // Bit-identical to 3 launches of `message_gate_norm[_quant]_rows_2304`.
-extern "C" __global__ void __launch_bounds__(kGateThreads)
-message_gate_norm_rows_3_2304(const __grid_constant__ gate_out3::GateNorm3Args args) {
+namespace {
+
+template <typename StateT>
+__device__ __forceinline__ void
+message_gate_norm_rows_3_impl(const gate_out3::GateNorm3Args& args) {
     __shared__ float vw[kNormVirtualWarps];
     const int s = blockIdx.y;
     const int t = threadIdx.x;
@@ -2269,11 +2378,11 @@ message_gate_norm_rows_3_2304(const __grid_constant__ gate_out3::GateNorm3Args a
     if (args.out_stride > 0) {
         pdl_wait();
     }
-    const float* out = args.g[s].out;
-    const float4 av = __ldcs(reinterpret_cast<const float4*>(out + out_at + ca));
-    const float4 bv = __ldcs(reinterpret_cast<const float4*>(out + out_at + cb));
-    const float a[4] = {av.x, av.y, av.z, av.w};
-    const float b[4] = {bv.x, bv.y, bv.z, bv.w};
+    const StateT* out = reinterpret_cast<const StateT*>(args.g[s].out);
+    float a[4];
+    float b[4];
+    gate_load4_cs(out + out_at + ca, a);
+    gate_load4_cs(out + out_at + cb, b);
     const auto* wa = reinterpret_cast<const __nv_bfloat16*>(&wpa);
     const auto* wb = reinterpret_cast<const __nv_bfloat16*>(&wpb);
     float pa = 0.f;
@@ -2319,11 +2428,9 @@ message_gate_norm_rows_3_2304(const __grid_constant__ gate_out3::GateNorm3Args a
     }
 }
 
-// normed = bf16(rms_norm(out) * norm_weight) for each row (blockIdx.x) of out and normed
-// ([rows, 2304]): the norm at the end of message_gate_out_row, with the same sums, read
-// with vector loads. 288 threads.
-extern "C" __global__ void __launch_bounds__(kGateThreads)
-message_gate_norm_rows_2304(const float* out, const __nv_bfloat16* __restrict__ norm_weight,
+template <typename StateT>
+__device__ __forceinline__ void
+message_gate_norm_rows_impl(const StateT* out, const __nv_bfloat16* __restrict__ norm_weight,
                             __nv_bfloat16* normed, float eps) {
     __shared__ float vw[kNormVirtualWarps];
     const int lane = threadIdx.x % 32;
@@ -2335,10 +2442,10 @@ message_gate_norm_rows_2304(const float* out, const __nv_bfloat16* __restrict__ 
     const uint2 wpb = *reinterpret_cast<const uint2*>(norm_weight + cb);
     pdl_trigger();
     pdl_wait();
-    const float4 av = *reinterpret_cast<const float4*>(out + at + ca);
-    const float4 bv = *reinterpret_cast<const float4*>(out + at + cb);
-    const float a[4] = {av.x, av.y, av.z, av.w};
-    const float b[4] = {bv.x, bv.y, bv.z, bv.w};
+    float a[4];
+    float b[4];
+    gate_load4(out + at + ca, a);
+    gate_load4(out + at + cb, b);
     const auto* wa = reinterpret_cast<const __nv_bfloat16*>(&wpa);
     const auto* wb = reinterpret_cast<const __nv_bfloat16*>(&wpb);
     float pa = 0.f;
@@ -2356,7 +2463,6 @@ message_gate_norm_rows_2304(const float* out, const __nv_bfloat16* __restrict__ 
     }
     __syncthreads();
     const float ss = warp_sum(lane < kNormVirtualWarps ? vw[lane] : 0.f);
-    // Two correctly rounded float operations; rms_norm_f32_2304 rounds a double rsqrt once.
     const float inv = 1.f / sqrtf(ss / static_cast<float>(kHidden) + eps);
     uint2 na;
     uint2 nb;
@@ -2371,10 +2477,9 @@ message_gate_norm_rows_2304(const float* out, const __nv_bfloat16* __restrict__ 
     *reinterpret_cast<uint2*>(normed + at + cb) = nb;
 }
 
-// message_gate_norm_rows_2304 with fused MXFP8 / NVFP4 quantization directly from
-// registers. `normed` may be null when downstream only reads the quantized rows.
-extern "C" __global__ void __launch_bounds__(kGateThreads)
-message_gate_norm_quant_rows_2304(const float* out, const __nv_bfloat16* __restrict__ norm_weight,
+template <typename StateT>
+__device__ __forceinline__ void
+message_gate_norm_quant_rows_impl(const StateT* out, const __nv_bfloat16* __restrict__ norm_weight,
                                   __nv_bfloat16* normed, uint8_t* q_values, uint8_t* q_scales,
                                   float* q_outer, int q_mode, float eps) {
     __shared__ float vw[kNormVirtualWarps];
@@ -2389,10 +2494,10 @@ message_gate_norm_quant_rows_2304(const float* out, const __nv_bfloat16* __restr
     const uint2 wpb = *reinterpret_cast<const uint2*>(norm_weight + cb);
     pdl_trigger();
     pdl_wait();
-    const float4 av = __ldcs(reinterpret_cast<const float4*>(out + at + ca));
-    const float4 bv = __ldcs(reinterpret_cast<const float4*>(out + at + cb));
-    const float a[4] = {av.x, av.y, av.z, av.w};
-    const float b[4] = {bv.x, bv.y, bv.z, bv.w};
+    float a[4];
+    float b[4];
+    gate_load4_cs(out + at + ca, a);
+    gate_load4_cs(out + at + cb, b);
     const auto* wa = reinterpret_cast<const __nv_bfloat16*>(&wpa);
     const auto* wb = reinterpret_cast<const __nv_bfloat16*>(&wpb);
     float pa = 0.f;
@@ -2410,7 +2515,6 @@ message_gate_norm_quant_rows_2304(const float* out, const __nv_bfloat16* __restr
     }
     __syncthreads();
     const float ss = warp_sum(lane < kNormVirtualWarps ? vw[lane] : 0.f);
-    // Two correctly rounded float operations; rms_norm_f32_2304 rounds a double rsqrt once.
     const float inv = 1.f / sqrtf(ss / static_cast<float>(kHidden) + eps);
     uint2 na;
     uint2 nb;
@@ -2461,6 +2565,50 @@ message_gate_norm_quant_rows_2304(const float* out, const __nv_bfloat16* __restr
         quant_epilogue::quantize_vec4_nvfp4(qa, row_amax, t / 4, lane % 4, qv, qs);
         quant_epilogue::quantize_vec4_nvfp4(qb, row_amax, 72 + t / 4, lane % 4, qv, qs);
     }
+}
+
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(kGateThreads)
+message_gate_norm_rows_3_2304(const __grid_constant__ gate_out3::GateNorm3Args args) {
+    message_gate_norm_rows_3_impl<float>(args);
+}
+
+extern "C" __global__ void __launch_bounds__(kGateThreads)
+message_gate_norm_rows_3_bf16_2304(const __grid_constant__ gate_out3::GateNorm3Args args) {
+    message_gate_norm_rows_3_impl<__nv_bfloat16>(args);
+}
+
+// normed = bf16(rms_norm(out) * norm_weight) for each row (blockIdx.x) of out and normed
+// ([rows, 2304]): the norm at the end of message_gate_out_row, with the same sums, read
+// with vector loads. 288 threads.
+extern "C" __global__ void __launch_bounds__(kGateThreads)
+message_gate_norm_rows_2304(const float* out, const __nv_bfloat16* __restrict__ norm_weight,
+                            __nv_bfloat16* normed, float eps) {
+    message_gate_norm_rows_impl<float>(out, norm_weight, normed, eps);
+}
+
+extern "C" __global__ void __launch_bounds__(kGateThreads)
+message_gate_norm_rows_bf16_2304(const __nv_bfloat16* out, const __nv_bfloat16* __restrict__ norm_weight,
+                                 __nv_bfloat16* normed, float eps) {
+    message_gate_norm_rows_impl<__nv_bfloat16>(out, norm_weight, normed, eps);
+}
+
+// message_gate_norm_rows_2304 with fused MXFP8 / NVFP4 quantization directly from
+// registers. `normed` may be null when downstream only reads the quantized rows.
+extern "C" __global__ void __launch_bounds__(kGateThreads)
+message_gate_norm_quant_rows_2304(const float* out, const __nv_bfloat16* __restrict__ norm_weight,
+                                  __nv_bfloat16* normed, uint8_t* q_values, uint8_t* q_scales,
+                                  float* q_outer, int q_mode, float eps) {
+    message_gate_norm_quant_rows_impl<float>(out, norm_weight, normed, q_values, q_scales, q_outer, q_mode, eps);
+}
+
+extern "C" __global__ void __launch_bounds__(kGateThreads)
+message_gate_norm_quant_rows_bf16_2304(const __nv_bfloat16* out, const __nv_bfloat16* __restrict__ norm_weight,
+                                       __nv_bfloat16* normed, uint8_t* q_values, uint8_t* q_scales,
+                                       float* q_outer, int q_mode, float eps) {
+    message_gate_norm_quant_rows_impl<__nv_bfloat16>(out, norm_weight, normed, q_values, q_scales, q_outer, q_mode,
+                                                     eps);
 }
 
 // ---------------------------------------------------------------------------

@@ -21,13 +21,16 @@ use siphon_cuda::{
         conv::Conv,
         elementwise::Elementwise,
         linear_fp8::{
-            Fp8Gemm, Fp8GemmQuantized, Fp8Matrix, Fp8Rows, LinearFp8, Mxfp8Gemm,
-            Mxfp8GemmQuantized,
+            Fp8Gemm, Fp8GemmQuantized, Fp8Matrix, Fp8Rows, LinearFp8, Mxfp8Gemm, Mxfp8GemmQuantized,
         },
-        misc::{GATE_SLOTS, GateRowsSlot, Misc},
+        misc::{
+            GATE_SLOTS, GateNormQuant, GateOut3Buffers, GateOut3BuffersBf16, GateOut3Slot,
+            GateRowsSlot, MessageMix, MessageMixBf16, Misc,
+        },
+        norm::Norm,
         routing::{
-            DepthRows, DepthRowsQuant, EXPERTS, NormDest, QuantNormDest, RouterRowsScratch,
-            Routing, RowsPartial,
+            DepthRows, DepthRowsBf16, DepthRowsQuant, DepthRowsQuantBf16, EXPERTS, NormDest,
+            QuantNormDest, RouterRowsScratch, Routing, RowsPartial,
         },
     },
 };
@@ -100,7 +103,10 @@ fn moe_conv_residual_rows_parity_wide() -> anyhow::Result<()> {
 /// multiple 8-row groups (65 and 256 rows, 1 and 3 gates): bit-for-bit identical to
 /// single-group launches.
 #[test]
-#[expect(clippy::too_many_lines, reason = "tests BF16 and FP8 persistent-cluster row invariance")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests BF16 and FP8 persistent-cluster row invariance"
+)]
 fn message_gate_rows_persistent_cluster_parity() -> anyhow::Result<()> {
     let gpu = Gpu::new(0)?;
     let stream = gpu.stream();
@@ -142,14 +148,7 @@ fn message_gate_rows_persistent_cluster_parity() -> anyhow::Result<()> {
         })
         .collect::<anyhow::Result<_>>()?;
     let norm_weights: Vec<CudaSlice<bf16>> = (0..GATE_SLOTS)
-        .map(|g| {
-            Ok(stream.clone_htod(&pseudo_random_bf16(
-                HIDDEN,
-                730 + g as u32,
-                0.5,
-                1.0,
-            ))?)
-        })
+        .map(|g| Ok(stream.clone_htod(&pseudo_random_bf16(HIDDEN, 730 + g as u32, 0.5, 1.0))?))
         .collect::<anyhow::Result<_>>()?;
 
     for &(rows, n_gates, use_fp8) in &[
@@ -382,7 +381,8 @@ fn moe_router_rows_tc_parity() -> anyhow::Result<()> {
             let gi = &got_indices[r * TOP_K..(r + 1) * TOP_K];
             let gw = &got_weights[r * TOP_K..(r + 1) * TOP_K];
             let mut gp: Vec<(i32, f32)> = gi.iter().copied().zip(gw.iter().copied()).collect();
-            let mut wp: Vec<(i32, f32)> = ref_idx.iter().copied().zip(ref_w.iter().copied()).collect();
+            let mut wp: Vec<(i32, f32)> =
+                ref_idx.iter().copied().zip(ref_w.iter().copied()).collect();
             gp.sort_by_key(|&(e, _)| e);
             wp.sort_by_key(|&(e, _)| e);
             for k in 0..TOP_K {
@@ -420,8 +420,18 @@ fn attention_gate_quant_mxfp8_parity() -> anyhow::Result<()> {
     let wo_mxfp8 = fp8.quantize_mxfp8(stream, &wo_bf16, HIDDEN, Q_DIMS)?;
 
     for &rows in &[2usize, 33, 130, 512] {
-        let attn = stream.clone_htod(&pseudo_random_bf16(rows * Q_DIMS, 951 + rows as u32, 2.0, 0.0))?;
-        let gate = stream.clone_htod(&pseudo_random_bf16(rows * Q_DIMS, 961 + rows as u32, 3.0, 0.0))?;
+        let attn = stream.clone_htod(&pseudo_random_bf16(
+            rows * Q_DIMS,
+            951 + rows as u32,
+            2.0,
+            0.0,
+        ))?;
+        let gate = stream.clone_htod(&pseudo_random_bf16(
+            rows * Q_DIMS,
+            961 + rows as u32,
+            3.0,
+            0.0,
+        ))?;
 
         let mut gated = stream.alloc_zeros::<bf16>(rows * Q_DIMS)?;
         let mut ref_out = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
@@ -720,5 +730,617 @@ fn depth_attention_rows_quant_strided_nq4_parity() -> anyhow::Result<()> {
         &stream.clone_dtoh(&ref_down)?,
         0,
     );
+    Ok(())
+}
+
+/// Parity of BF16-state depth attention, `unweighted_rms_norm_bf16_to_bf16`, linearized
+/// message-bank precompute (`message_bank_quant_gram_bf16` + `message_bank_probs_bf16` +
+/// `gemm_quantized_strided` + `message_bank_combine_down_bf16`), and split-down `W_down_L @ x_h + W_down_R @ x_m`
+/// against the F32 / concatenated reference path.
+#[test]
+fn bf16_state_depth_attention_and_linearized_message_bank_match_f32() -> anyhow::Result<()> {
+    if !siphon_cuda::BLOCK_SCALED_MMA {
+        return Ok(());
+    }
+    const ROWS: usize = 37;
+    const NB: usize = 1;
+    const C: usize = NB + 1;
+    const LOOPED: usize = 2;
+    const SLOTS: usize = 4;
+
+    let gpu = Gpu::new(0)?;
+    let stream = gpu.stream();
+    let norm = Norm::load(gpu.context())?;
+    let routing = Routing::load(gpu.context())?;
+    let fp8 = LinearFp8::load(gpu.context())?;
+
+    // 1. unweighted_rms_norm_bf16_to_bf16 vs unweighted_rms_norm_bf16 rounded to BF16.
+    let raw_hidden = stream.clone_htod(&pseudo_random_bf16(ROWS * HIDDEN, 9101, 2.0, 0.0))?;
+    let mut bank_normed_f32 = stream.alloc_zeros::<f32>(ROWS * HIDDEN)?;
+    let mut bank_normed_bf16 = stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?;
+    norm.unweighted_rms_norm_bf16(stream, &raw_hidden, &mut bank_normed_f32, EPS)?;
+    norm.unweighted_rms_norm_bf16_to_bf16(stream, &raw_hidden, &mut bank_normed_bf16, EPS)?;
+    let ref_bn: Vec<bf16> = stream
+        .clone_dtoh(&bank_normed_f32)?
+        .into_iter()
+        .map(bf16::from_f32)
+        .collect();
+    assert_bf16_close(
+        "unweighted_rms_norm_bf16_to_bf16",
+        &stream.clone_dtoh(&bank_normed_bf16)?,
+        &ref_bn,
+        0,
+    );
+
+    // 2. depth_attention_rows_bf16 (NQ=3) vs F32 depth_attention_rows on BF16-representable inputs.
+    let blocks_bf16_host = pseudo_random_bf16(NB * ROWS * HIDDEN, 9102, 1.0, 0.0);
+    let blocks_f32_host: Vec<f32> = blocks_bf16_host.iter().map(|x| x.to_f32()).collect();
+    let blocks_bf16 = stream.clone_htod(&blocks_bf16_host)?;
+    let blocks_f32 = stream.clone_htod(&blocks_f32_host)?;
+    let partial_bf16 = stream.clone_htod(&pseudo_random_bf16(ROWS * HIDDEN, 9103, 1.5, 0.0))?;
+    let queries3 = stream.clone_htod(&pseudo_random(3 * HIDDEN, 9104, 1.0))?;
+
+    let mut out_f32 = stream.alloc_zeros::<f32>(3 * ROWS * HIDDEN)?;
+    let mut out_bf16 = stream.alloc_zeros::<bf16>(3 * ROWS * HIDDEN)?;
+    let mut dst_f32 = [
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+    ];
+    let mut dst_bf16 = [
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+    ];
+    {
+        let [d0, d1, d2] = &mut dst_f32;
+        routing.depth_attention_rows(
+            stream,
+            DepthRows {
+                blocks: blocks_f32.as_view(),
+                partial: RowsPartial::Bf16(partial_bf16.as_view()),
+                normed_partial: None,
+                queries: &queries3,
+                out: Some(out_f32.as_view_mut()),
+                probs: None,
+                dests: [
+                    Some(NormDest {
+                        out: d0.as_view_mut(),
+                        weight: None,
+                    }),
+                    Some(NormDest {
+                        out: d1.as_view_mut(),
+                        weight: None,
+                    }),
+                    Some(NormDest {
+                        out: d2.as_view_mut(),
+                        weight: None,
+                    }),
+                    None,
+                ],
+                dst_stride: HIDDEN,
+                rows: ROWS,
+            },
+            EPS,
+        )?;
+    }
+    {
+        let [d0, d1, d2] = &mut dst_bf16;
+        routing.depth_attention_rows_bf16(
+            stream,
+            DepthRowsBf16 {
+                blocks: blocks_bf16.as_view(),
+                partial: RowsPartial::Bf16(partial_bf16.as_view()),
+                normed_partial: None,
+                queries: &queries3,
+                out: Some(out_bf16.as_view_mut()),
+                probs: None,
+                dests: [
+                    Some(NormDest {
+                        out: d0.as_view_mut(),
+                        weight: None,
+                    }),
+                    Some(NormDest {
+                        out: d1.as_view_mut(),
+                        weight: None,
+                    }),
+                    Some(NormDest {
+                        out: d2.as_view_mut(),
+                        weight: None,
+                    }),
+                    None,
+                ],
+                dst_stride: HIDDEN,
+                rows: ROWS,
+            },
+            EPS,
+        )?;
+    }
+    let out_f32_as_bf16: Vec<bf16> = stream
+        .clone_dtoh(&out_f32)?
+        .into_iter()
+        .map(bf16::from_f32)
+        .collect();
+    assert_bf16_close(
+        "depth_attention_rows_bf16 out",
+        &stream.clone_dtoh(&out_bf16)?,
+        &out_f32_as_bf16,
+        0,
+    );
+    for k in 0..3 {
+        assert_bf16_close(
+            &format!("depth_attention_rows_bf16 dst[{k}]"),
+            &stream.clone_dtoh(&dst_bf16[k])?,
+            &stream.clone_dtoh(&dst_f32[k])?,
+            0,
+        );
+    }
+
+    // 3. Linearized message-bank precompute vs per-layer `depth_attention_rows_quant_bf16(NQ=4)`
+    //    + strided FP8 GEMM (`W_down_R @ x_m`).
+    let msg_queries_host = pseudo_random(LOOPED * SLOTS * HIDDEN, 9105, 1.0);
+    let msg_queries = stream.clone_htod(&msg_queries_host)?;
+    let downs_fp8: Vec<Fp8Matrix> = (0..LOOPED * SLOTS)
+        .map(|i| {
+            let w = stream.clone_htod(&pseudo_random_bf16(
+                GATE_RANK * 2 * HIDDEN,
+                9200 + i as u32,
+                0.5,
+                0.0,
+            ))?;
+            fp8.quantize_any(stream, &w, GATE_RANK, 2 * HIDDEN)
+        })
+        .collect::<anyhow::Result<_>>()?;
+
+    // Reference: per-layer `depth_attention_rows_quant_bf16` (NQ=4) + strided GEMM.
+    let mut ref_probs = stream.alloc_zeros::<f32>(LOOPED * ROWS * SLOTS * C)?;
+    let mut ref_down_msg = stream.alloc_zeros::<bf16>(LOOPED * SLOTS * ROWS * GATE_RANK)?;
+    let mut dense = Fp8Rows::new(stream, ROWS * SLOTS * HIDDEN)?;
+    let mh = ROWS * HIDDEN;
+    let mr = ROWS * GATE_RANK;
+    for l in 0..LOOPED {
+        let [s0, s1, s2, s3]: [_; SLOTS] = dense
+            .split_slots_range_mut(ROWS, HIDDEN, 0, SLOTS)?
+            .try_into()
+            .ok()
+            .unwrap();
+        let [d0, d1, d2, d3] = [s0, s1, s2, s3].map(|(values, scales)| {
+            Some(QuantNormDest {
+                out: None,
+                weight: None,
+                quant: QuantDest {
+                    format: QuantFormat::Mxfp8,
+                    values,
+                    scales,
+                    outer: None,
+                },
+            })
+        });
+        let p_set = ROWS * SLOTS * C;
+        routing.depth_attention_rows_quant_bf16(
+            stream,
+            DepthRowsQuantBf16 {
+                blocks: blocks_bf16.as_view(),
+                partial: RowsPartial::NormalizedBf16(bank_normed_bf16.as_view()),
+                normed_partial: None,
+                queries: &msg_queries.slice(l * SLOTS * HIDDEN..(l + 1) * SLOTS * HIDDEN),
+                out: None,
+                probs: Some(ref_probs.slice_mut(l * p_set..(l + 1) * p_set)),
+                dests: [d0, d1, d2, d3],
+                dst_stride: HIDDEN,
+                quant_col_offset: 0,
+                rows: ROWS,
+            },
+            EPS,
+        )?;
+        let base = l * SLOTS * mr;
+        let mut layer_out = ref_down_msg.slice_mut(base..base + SLOTS * mr);
+        let (o0, mut rest) = layer_out.split_at_mut(mr);
+        let (o1, mut rest) = rest.split_at_mut(mr);
+        let (o2, o3) = rest.split_at_mut(mr);
+        fp8.gemm_quantized_strided(
+            stream,
+            &mut [
+                Fp8GemmQuantized {
+                    weight: &downs_fp8[l * SLOTS],
+                    x_offset: 0,
+                    out: o0,
+                },
+                Fp8GemmQuantized {
+                    weight: &downs_fp8[l * SLOTS + 1],
+                    x_offset: mh,
+                    out: o1,
+                },
+                Fp8GemmQuantized {
+                    weight: &downs_fp8[l * SLOTS + 2],
+                    x_offset: 2 * mh,
+                    out: o2,
+                },
+                Fp8GemmQuantized {
+                    weight: &downs_fp8[l * SLOTS + 3],
+                    x_offset: 3 * mh,
+                    out: o3,
+                },
+            ],
+            ROWS,
+            HIDDEN,
+            HIDDEN,
+            &dense,
+        )?;
+    }
+
+    // Linearized candidate path.
+    let mut got_probs = stream.alloc_zeros::<f32>(LOOPED * ROWS * SLOTS * C)?;
+    let mut gram = stream.alloc_zeros::<f32>(ROWS * 16)?;
+    let mut norm_probs = stream.alloc_zeros::<f32>(LOOPED * SLOTS * ROWS * C)?;
+    let mut cand_down = stream.alloc_zeros::<bf16>(C * LOOPED * SLOTS * ROWS * GATE_RANK)?;
+    let mut got_down_msg = stream.alloc_zeros::<bf16>(LOOPED * SLOTS * ROWS * GATE_RANK)?;
+    {
+        let mut q_slots = dense.split_slots_mut(ROWS, C * HIDDEN, 1)?;
+        let (mut qv, mut qs) = q_slots.pop().unwrap();
+        routing.message_bank_quant_gram_bf16(
+            stream,
+            &blocks_bf16.as_view(),
+            &bank_normed_bf16.as_view(),
+            &mut qv,
+            &mut qs,
+            &mut gram.as_view_mut(),
+            ROWS,
+        )?;
+    }
+    routing.message_bank_probs_bf16(
+        stream,
+        &blocks_bf16.as_view(),
+        &bank_normed_bf16.as_view(),
+        &msg_queries,
+        &gram.as_view(),
+        &mut got_probs.as_view_mut(),
+        &mut norm_probs.as_view_mut(),
+        ROWS,
+        EPS,
+    )?;
+    let slot_rows = LOOPED * SLOTS * ROWS;
+    let cand_stride = slot_rows * GATE_RANK;
+    for c in 0..C {
+        let mut slice = cand_down.slice_mut(c * cand_stride..(c + 1) * cand_stride);
+        let (o0, mut r) = slice.split_at_mut(mr);
+        let (o1, mut r) = r.split_at_mut(mr);
+        let (o2, mut r) = r.split_at_mut(mr);
+        let (o3, mut r) = r.split_at_mut(mr);
+        let (o4, mut r) = r.split_at_mut(mr);
+        let (o5, mut r) = r.split_at_mut(mr);
+        let (o6, o7) = r.split_at_mut(mr);
+        let x_offset = c * mh;
+        fp8.gemm_quantized_strided(
+            stream,
+            &mut [
+                Fp8GemmQuantized {
+                    weight: &downs_fp8[0],
+                    x_offset,
+                    out: o0,
+                },
+                Fp8GemmQuantized {
+                    weight: &downs_fp8[1],
+                    x_offset,
+                    out: o1,
+                },
+                Fp8GemmQuantized {
+                    weight: &downs_fp8[2],
+                    x_offset,
+                    out: o2,
+                },
+                Fp8GemmQuantized {
+                    weight: &downs_fp8[3],
+                    x_offset,
+                    out: o3,
+                },
+                Fp8GemmQuantized {
+                    weight: &downs_fp8[4],
+                    x_offset,
+                    out: o4,
+                },
+                Fp8GemmQuantized {
+                    weight: &downs_fp8[5],
+                    x_offset,
+                    out: o5,
+                },
+                Fp8GemmQuantized {
+                    weight: &downs_fp8[6],
+                    x_offset,
+                    out: o6,
+                },
+                Fp8GemmQuantized {
+                    weight: &downs_fp8[7],
+                    x_offset,
+                    out: o7,
+                },
+            ],
+            ROWS,
+            HIDDEN,
+            HIDDEN,
+            &dense,
+        )?;
+    }
+    routing.message_bank_combine_down_bf16(
+        stream,
+        &cand_down.as_view(),
+        &norm_probs.as_view(),
+        &mut got_down_msg.as_view_mut(),
+        slot_rows,
+        C,
+    )?;
+
+    let ref_p = stream.clone_dtoh(&ref_probs)?;
+    let got_p = stream.clone_dtoh(&got_probs)?;
+    let max_prob_diff = ref_p
+        .iter()
+        .zip(&got_p)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_prob_diff < 1e-4,
+        "linearized message_bank_probs max diff {max_prob_diff}"
+    );
+    let ref_dm: Vec<f32> = stream
+        .clone_dtoh(&ref_down_msg)?
+        .into_iter()
+        .map(bf16::to_f32)
+        .collect();
+    let got_dm: Vec<f32> = stream
+        .clone_dtoh(&got_down_msg)?
+        .into_iter()
+        .map(bf16::to_f32)
+        .collect();
+    let rms_diff = (ref_dm
+        .iter()
+        .zip(&got_dm)
+        .map(|(a, b)| (a - b).powi(2))
+        .sum::<f32>()
+        / ref_dm.len() as f32)
+        .sqrt();
+    let rms_ref = (ref_dm.iter().map(|a| a * a).sum::<f32>() / ref_dm.len() as f32).sqrt();
+    // Both paths quantize activations to MXFP8 E4M3 (3 mantissa bits -> ~3.6% pairwise
+    // relative RMS noise between Q(a*x + b*y) and a*Q(x) + b*Q(y)).
+    assert!(
+        rms_diff / rms_ref < 0.05,
+        "linearized down_msg relative RMS diff {:.4} (rms_diff={rms_diff:.4}, rms_ref={rms_ref:.4})",
+        rms_diff / rms_ref
+    );
+    Ok(())
+}
+
+/// Parity of BF16-state `message_gate_out_rows_3_bf16` (Shared + InPlace + `down_bias`) and
+/// `message_gate_out_rows_quant_bf16` (NVFP4 + `down_bias`) against F32 reference paths.
+#[test]
+fn bf16_state_message_gate_out_and_down_bias_match_f32() -> anyhow::Result<()> {
+    const ROWS: usize = 35;
+    const NB: usize = 1;
+    const C: usize = NB + 1;
+
+    let gpu = Gpu::new(0)?;
+    let stream = gpu.stream();
+    let misc = Misc::load(gpu.context())?;
+
+    let down_l_host = pseudo_random_bf16(3 * ROWS * GATE_RANK, 9301, 0.4, 0.0);
+    let down_r_host = pseudo_random_bf16(3 * ROWS * GATE_RANK, 9302, 0.4, 0.0);
+    let down_sum_host: Vec<bf16> = down_l_host
+        .iter()
+        .zip(&down_r_host)
+        .map(|(a, b)| bf16::from_f32(a.to_f32() + b.to_f32()))
+        .collect();
+    let down_l = stream.clone_htod(&down_l_host)?;
+    let down_r = stream.clone_htod(&down_r_host)?;
+    let down_sum = stream.clone_htod(&down_sum_host)?;
+
+    let forgets = [
+        stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 9310, 0.25, 0.0))?,
+        stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 9311, 0.25, 0.0))?,
+        stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 9312, 0.25, 0.0))?,
+    ];
+    let gains = [
+        stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 9320, 0.25, 0.0))?,
+        stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 9321, 0.25, 0.0))?,
+        stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 9322, 0.25, 0.0))?,
+    ];
+    let norm_w = [
+        stream.clone_htod(&pseudo_random_bf16(HIDDEN, 9330, 0.5, 1.0))?,
+        stream.clone_htod(&pseudo_random_bf16(HIDDEN, 9331, 0.5, 1.0))?,
+        stream.clone_htod(&pseudo_random_bf16(HIDDEN, 9332, 0.5, 1.0))?,
+    ];
+    let h_bf16_host = pseudo_random_bf16(ROWS * HIDDEN, 9340, 1.0, 0.0);
+    let m_bf16_host = pseudo_random_bf16(ROWS * HIDDEN, 9341, 1.0, 0.0);
+    let b_bf16_host = pseudo_random_bf16(NB * ROWS * HIDDEN, 9342, 1.0, 0.0);
+    let h_f32 = stream.clone_htod(&h_bf16_host.iter().map(|x| x.to_f32()).collect::<Vec<_>>())?;
+    let m_f32 = stream.clone_htod(&m_bf16_host.iter().map(|x| x.to_f32()).collect::<Vec<_>>())?;
+    let b_f32 = stream.clone_htod(&b_bf16_host.iter().map(|x| x.to_f32()).collect::<Vec<_>>())?;
+    let h_bf16 = stream.clone_htod(&h_bf16_host)?;
+    let m_bf16 = stream.clone_htod(&m_bf16_host)?;
+    let b_bf16 = stream.clone_htod(&b_bf16_host)?;
+
+    let mut probs_host = vec![0.0f32; ROWS * GATE_SLOTS * C];
+    for r in 0..ROWS {
+        for s in 0..GATE_SLOTS {
+            let p0 = 0.35 + 0.05 * (s as f32);
+            probs_host[(r * GATE_SLOTS + s) * C] = p0;
+            probs_host[(r * GATE_SLOTS + s) * C + 1] = 1.0 - p0;
+        }
+    }
+    let probs = stream.clone_htod(&probs_host)?;
+    let mr = ROWS * GATE_RANK;
+
+    // 3-slot Shared BF16 + down_bias vs F32 reference.
+    let mut ref_out_f32 = [
+        stream.alloc_zeros::<f32>(ROWS * HIDDEN)?,
+        stream.alloc_zeros::<f32>(ROWS * HIDDEN)?,
+        stream.alloc_zeros::<f32>(ROWS * HIDDEN)?,
+    ];
+    let mut ref_normed = [
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+    ];
+    {
+        let [o0, o1, o2] = &mut ref_out_f32;
+        let [n0, n1, n2] = &mut ref_normed;
+        let mut slots = [(0, n0), (1, n1), (2, n2)].map(|(i, normed)| GateOut3Slot {
+            down: down_sum.slice(i * mr..(i + 1) * mr),
+            forget: &forgets[i],
+            gain: &gains[i],
+            probs: Some(probs.slice(i * C..)),
+            norm_weight: &norm_w[i],
+            normed: Some(normed.as_view_mut()),
+            q_values: None,
+            q_scales: None,
+        });
+        let mut bufs = GateOut3Buffers::Shared {
+            h: h_f32.as_view(),
+            out: [o0.as_view_mut(), o1.as_view_mut(), o2.as_view_mut()],
+        };
+        misc.message_gate_out_rows_3(
+            stream,
+            &mut slots,
+            &mut bufs,
+            (&m_f32, HIDDEN),
+            Some(&b_f32.as_view()),
+            GATE_SLOTS * C,
+            None,
+            EPS,
+            ROWS,
+        )?;
+    }
+
+    let mut got_out_bf16 = [
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+    ];
+    let mut got_normed = [
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+        stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+    ];
+    {
+        let [o0, o1, o2] = &mut got_out_bf16;
+        let [n0, n1, n2] = &mut got_normed;
+        let mut slots = [(0, n0), (1, n1), (2, n2)].map(|(i, normed)| GateOut3Slot {
+            down: down_l.slice(i * mr..(i + 1) * mr),
+            forget: &forgets[i],
+            gain: &gains[i],
+            probs: Some(probs.slice(i * C..)),
+            norm_weight: &norm_w[i],
+            normed: Some(normed.as_view_mut()),
+            q_values: None,
+            q_scales: None,
+        });
+        let biases = [
+            down_r.slice(0..mr),
+            down_r.slice(mr..2 * mr),
+            down_r.slice(2 * mr..3 * mr),
+        ];
+        let mut bufs = GateOut3BuffersBf16::Shared {
+            h: h_bf16.as_view(),
+            out: [o0.as_view_mut(), o1.as_view_mut(), o2.as_view_mut()],
+        };
+        misc.message_gate_out_rows_3_bf16(
+            stream,
+            &mut slots,
+            Some(&biases),
+            &mut bufs,
+            (&m_bf16, HIDDEN),
+            Some(&b_bf16.as_view()),
+            GATE_SLOTS * C,
+            None,
+            EPS,
+            ROWS,
+        )?;
+    }
+    for k in 0..3 {
+        assert_bf16_close(
+            &format!("message_gate_out_rows_3_bf16 normed[{k}]"),
+            &stream.clone_dtoh(&got_normed[k])?,
+            &stream.clone_dtoh(&ref_normed[k])?,
+            2,
+        );
+    }
+
+    // 1-slot MLP NVFP4 quant + down_bias vs F32 reference.
+    let mut ref_mlp_out = stream.alloc_zeros::<f32>(ROWS * HIDDEN)?;
+    let mut ref_mlp_normed = stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?;
+    let mut ref_qv = stream.alloc_zeros::<u8>(ROWS * (HIDDEN / 2))?;
+    let mut ref_qs = stream.alloc_zeros::<u8>(ROWS * (HIDDEN / 16))?;
+    let mut ref_qo = stream.alloc_zeros::<f32>(ROWS)?;
+    misc.message_gate_out_rows_quant(
+        stream,
+        &down_sum.slice(..mr),
+        &forgets[0],
+        &gains[0],
+        (&h_f32, HIDDEN),
+        (&m_f32, HIDDEN),
+        Some(&MessageMix {
+            blocks: b_f32.as_view(),
+            probs: probs.slice(..),
+            probs_stride: GATE_SLOTS * C,
+        }),
+        &mut ref_mlp_out,
+        GateNormQuant {
+            weight: &norm_w[0],
+            normed: Some(ref_mlp_normed.as_view_mut()),
+            quant: QuantDest {
+                format: QuantFormat::Nvfp4,
+                values: ref_qv.as_view_mut(),
+                scales: ref_qs.as_view_mut(),
+                outer: Some(ref_qo.as_view_mut()),
+            },
+        },
+        EPS,
+        ROWS,
+    )?;
+
+    let mut got_mlp_out = stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?;
+    let mut got_mlp_normed = stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?;
+    let mut got_qv = stream.alloc_zeros::<u8>(ROWS * (HIDDEN / 2))?;
+    let mut got_qs = stream.alloc_zeros::<u8>(ROWS * (HIDDEN / 16))?;
+    let mut got_qo = stream.alloc_zeros::<f32>(ROWS)?;
+    misc.message_gate_out_rows_quant_bf16(
+        stream,
+        &down_l.slice(..mr),
+        Some(&down_r.slice(..mr)),
+        &forgets[0],
+        &gains[0],
+        (&h_bf16, HIDDEN),
+        (&m_bf16, HIDDEN),
+        Some(&MessageMixBf16 {
+            blocks: b_bf16.as_view(),
+            probs: probs.slice(..),
+            probs_stride: GATE_SLOTS * C,
+        }),
+        &mut got_mlp_out,
+        GateNormQuant {
+            weight: &norm_w[0],
+            normed: Some(got_mlp_normed.as_view_mut()),
+            quant: QuantDest {
+                format: QuantFormat::Nvfp4,
+                values: got_qv.as_view_mut(),
+                scales: got_qs.as_view_mut(),
+                outer: Some(got_qo.as_view_mut()),
+            },
+        },
+        EPS,
+        ROWS,
+    )?;
+    assert_bf16_close(
+        "message_gate_out_rows_quant_bf16 nvfp4 normed",
+        &stream.clone_dtoh(&got_mlp_normed)?,
+        &stream.clone_dtoh(&ref_mlp_normed)?,
+        2,
+    );
+    let ref_qo_h = stream.clone_dtoh(&ref_qo)?;
+    let got_qo_h = stream.clone_dtoh(&got_qo)?;
+    let max_qo = ref_qo_h
+        .iter()
+        .zip(&got_qo_h)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_qo < 1e-4, "nvfp4 outer scale max diff {max_qo}");
     Ok(())
 }

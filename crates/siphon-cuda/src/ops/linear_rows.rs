@@ -38,7 +38,7 @@ const MAX_TILES: usize = 4;
 /// Rows one block covers at most (`TILE_COLUMNS * MAX_TILES`).
 const CHUNK_ROWS: usize = TILE_COLUMNS * MAX_TILES;
 /// Most rows one launch takes (32-row chunks along `gridDim.x` for larger inputs).
-pub const MAX_ROWS: usize = 256;
+pub const MAX_ROWS: usize = 512;
 /// Weight rows per block, `kTileRows` in the kernel.
 const TILE_ROWS: usize = 16;
 /// Most warps per block, `kMaxWarps` in the kernel.

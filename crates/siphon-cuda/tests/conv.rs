@@ -385,7 +385,8 @@ fn moe_conv_residual_visit_rows_matches_separate_shifts() -> anyhow::Result<()> 
 
     for (chunk, &rows) in [3usize, 9, 29, 30, 130, 2048].iter().enumerate() {
         let seed = 200 + 10 * chunk as u32;
-        let experts = stream.clone_htod(&pseudo_random_bf16(rows * TOP_K * HIDDEN, seed, 2.0, 0.0))?;
+        let experts =
+            stream.clone_htod(&pseudo_random_bf16(rows * TOP_K * HIDDEN, seed, 2.0, 0.0))?;
         let routing: Vec<f32> = pseudo_random(rows * TOP_K, seed + 1, 1.0)
             .into_iter()
             .map(f32::abs)
@@ -453,6 +454,164 @@ fn moe_conv_residual_visit_rows_matches_separate_shifts() -> anyhow::Result<()> 
                 &stream.clone_dtoh(want)?,
                 0,
             );
+        }
+    }
+    Ok(())
+}
+
+/// `moe_conv_residual_rows_combined` (and `moe_conv_residual_visit_rows_combined`) reading
+/// pre-combined F32 `[rows, 2304]` must match `moe_conv_residual_rows` (and
+/// `moe_conv_residual_visit_rows`) bit for bit across short (< 3), tile-boundary (61/62),
+/// multi-tile, and full-chunk (2048) row counts.
+#[test]
+fn moe_conv_residual_rows_combined_matches_unfused() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let stream = gpu.stream();
+    let conv = Conv::load(gpu.context())?;
+    let weight = stream.clone_htod(&pseudo_random_bf16(HIDDEN * 4, 31, 0.5, 0.0))?;
+    let start = pseudo_random(3 * HIDDEN, 32, 2.0);
+    let mut state_ref = stream.clone_htod(&start)?;
+    let mut state_comb = stream.clone_htod(&start)?;
+
+    for (chunk, &rows) in [1usize, 2, 5, 61, 62, 130, 2048].iter().enumerate() {
+        let seed = 300 + 10 * chunk as u32;
+        let experts_h = pseudo_random_bf16(rows * TOP_K * HIDDEN, seed, 2.0, 0.0);
+        let routing_h: Vec<f32> = pseudo_random(rows * TOP_K, seed + 1, 1.0)
+            .into_iter()
+            .map(f32::abs)
+            .collect();
+        let residual_h = pseudo_random(rows * HIDDEN, seed + 2, 4.0);
+
+        // Compute exact F32 combine on host in the exact same order as `combine_row_wide`.
+        let mut combined_f32_h = vec![0.0f32; rows * HIDDEN];
+        for r in 0..rows {
+            for c in 0..HIDDEN {
+                let mut total = 0.0f32;
+                for k in 0..TOP_K {
+                    let w = routing_h[r * TOP_K + k];
+                    if w != 0.0 {
+                        let e = experts_h[(r * TOP_K + k) * HIDDEN + c].to_f32();
+                        total += e * w;
+                    }
+                }
+                combined_f32_h[r * HIDDEN + c] = total;
+            }
+        }
+
+        let experts = stream.clone_htod(&experts_h)?;
+        let weights = stream.clone_htod(&routing_h)?;
+        let combined_f32 = stream.clone_htod(&combined_f32_h)?;
+        let residual = stream.clone_htod(&residual_h)?;
+
+        let mut unused = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
+        let mut out_ref = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
+        let mut out_comb = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
+
+        conv.moe_conv_residual_rows(
+            stream,
+            &experts,
+            &weights,
+            &weight,
+            &mut state_ref,
+            &residual,
+            &mut unused,
+            &mut out_ref,
+            rows,
+        )?;
+        conv.moe_conv_residual_rows_combined(
+            stream,
+            &combined_f32,
+            &weight,
+            &mut state_comb,
+            &residual,
+            &mut out_comb,
+            rows,
+        )?;
+
+        let label = format!("combined chunk {chunk} ({rows} rows)");
+        assert_bf16_close(
+            &label,
+            &stream.clone_dtoh(&out_comb)?,
+            &stream.clone_dtoh(&out_ref)?,
+            0,
+        );
+        assert_f32_within_ulps(
+            &format!("{label} state"),
+            &stream.clone_dtoh(&state_comb)?,
+            &stream.clone_dtoh(&state_ref)?,
+            0,
+        );
+
+        if rows >= 3 && rows <= 130 {
+            let proj = stream.clone_htod(&pseudo_random_bf16(rows * HIDDEN, seed + 3, 2.0, 0.0))?;
+            let k_raw = stream.clone_htod(&pseudo_random_bf16(rows * 1024, seed + 4, 2.0, 0.0))?;
+            let v_raw = stream.clone_htod(&pseudo_random_bf16(rows * 1024, seed + 5, 2.0, 0.0))?;
+            let mut k_ref = stream.clone_htod(&pseudo_random(3 * 1024, seed + 6, 2.0))?;
+            let mut v_ref = stream.clone_htod(&pseudo_random(3 * 1024, seed + 7, 2.0))?;
+            let mut p_ref = stream.clone_htod(&pseudo_random(3 * HIDDEN, seed + 8, 2.0))?;
+            let mut m_ref = stream.clone_htod(&start)?;
+            let mut k_comb = stream.clone_htod(&stream.clone_dtoh(&k_ref)?)?;
+            let mut v_comb = stream.clone_htod(&stream.clone_dtoh(&v_ref)?)?;
+            let mut p_comb = stream.clone_htod(&stream.clone_dtoh(&p_ref)?)?;
+            let mut m_comb = stream.clone_htod(&start)?;
+            let mut vout_ref = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
+            let mut vout_comb = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
+            conv.moe_conv_residual_visit_rows(
+                stream,
+                &experts,
+                &weights,
+                &weight,
+                &mut m_ref,
+                &residual,
+                &mut vout_ref,
+                VisitConvs {
+                    proj: proj.slice(..),
+                    proj_state: &mut p_ref,
+                    k_raw: k_raw.slice(..),
+                    v_raw: v_raw.slice(..),
+                    k_state: &mut k_ref,
+                    v_state: &mut v_ref,
+                    inputs: None,
+                },
+                rows,
+            )?;
+            conv.moe_conv_residual_visit_rows_combined(
+                stream,
+                &combined_f32,
+                &weight,
+                &mut m_comb,
+                &residual,
+                &mut vout_comb,
+                VisitConvs {
+                    proj: proj.slice(..),
+                    proj_state: &mut p_comb,
+                    k_raw: k_raw.slice(..),
+                    v_raw: v_raw.slice(..),
+                    k_state: &mut k_comb,
+                    v_state: &mut v_comb,
+                    inputs: None,
+                },
+                rows,
+            )?;
+            assert_bf16_close(
+                &format!("{label} visit out"),
+                &stream.clone_dtoh(&vout_comb)?,
+                &stream.clone_dtoh(&vout_ref)?,
+                0,
+            );
+            for (name, got, want) in [
+                ("k_state", &k_comb, &k_ref),
+                ("v_state", &v_comb, &v_ref),
+                ("proj_state", &p_comb, &p_ref),
+                ("moe_state", &m_comb, &m_ref),
+            ] {
+                assert_f32_within_ulps(
+                    &format!("{label} visit {name}"),
+                    &stream.clone_dtoh(got)?,
+                    &stream.clone_dtoh(want)?,
+                    0,
+                );
+            }
         }
     }
     Ok(())

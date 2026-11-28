@@ -80,6 +80,52 @@ __device__ void cp_async16(void* dst, const void* src, int src_bytes) {
                  "r"(src_bytes));
 }
 
+// 128-byte opaque CUtensorMap matching CUDA driver ABI (`alignas(128)`).
+struct alignas(128) TensorMap {
+    uint64_t opaque[16];
+};
+
+#if !SIPHON_SM89
+__device__ __forceinline__ void mbar_init(uint32_t bar, uint32_t count) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(bar), "r"(count) : "memory");
+}
+
+__device__ __forceinline__ void mbar_arrive_expect_tx(uint32_t bar, uint32_t bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;" ::"r"(bar),
+                 "r"(bytes)
+                 : "memory");
+}
+
+__device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
+    asm volatile(
+        "{\n.reg .pred p;\n"
+        "wait_w_%=:\n"
+        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n"
+        "@!p bra wait_w_%=;\n}" ::"r"(bar),
+        "r"(parity)
+        : "memory");
+}
+
+__device__ __forceinline__ void tma_load_2d(uint32_t dst_smem, const TensorMap* tmap, int32_t c0,
+                                            int32_t c1, uint32_t bar_smem) {
+    asm volatile(
+        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+        "[%0], [%1, {%2, %3}], [%4];" ::"r"(dst_smem),
+        "l"(tmap), "r"(c0), "r"(c1), "r"(bar_smem)
+        : "memory");
+}
+#endif
+
+// Copies `src_bytes` (0 or 16) with L2 `evict_first` cache policy so single-use streaming
+// weights/inputs in `w2` do not evict the L2-resident combine buffer.
+__device__ __forceinline__ void cp_async16_evict_first(void* dst, const void* src, int src_bytes) {
+    uint64_t policy;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;" ::"r"(
+                     smem_addr(dst)),
+                 "l"(src), "r"(src_bytes), "l"(policy));
+}
+
 // Starts loading `bytes` (a multiple of 16, 16-byte aligned) into L2. Ada has no bulk
 // prefetch, so there it prefetches each 128-byte line the range touches.
 __device__ void prefetch_l2_bulk(const void* src, uint32_t bytes) {
@@ -234,6 +280,187 @@ __device__ void nan_rows(__nv_bfloat16* __restrict__ out, const int* __restrict_
 
 // Row stride, in BF16 values, of the epilogue's [pair][column] staging.
 constexpr int kOutStride = kTileN + 8;
+
+__device__ __forceinline__ void red_add_f32(float* dst, float v) {
+    asm volatile("red.global.add.f32 [%0], %1;" ::"l"(dst), "f"(v) : "memory");
+}
+
+#if !SIPHON_SM89
+__device__ __forceinline__ void red_add_f32x4(float* dst, float v0, float v1, float v2, float v3) {
+    asm volatile("red.global.add.v4.f32 [%0], {%1, %2, %3, %4};" ::"l"(dst), "f"(v0), "f"(v1),
+                 "f"(v2), "f"(v3)
+                 : "memory");
+}
+
+__device__ __forceinline__ void red_add_f16x2(__half* dst, uint32_t v) {
+    asm volatile("red.global.add.noftz.f16x2 [%0], %1;" ::"l"(dst), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ void red_add_f16x8(__half* dst, uint32_t v0, uint32_t v1, uint32_t v2,
+                                              uint32_t v3) {
+    asm volatile("red.global.add.noftz.v4.f16x2 [%0], {%1, %2, %3, %4};" ::"l"(dst), "r"(v0),
+                 "r"(v1), "r"(v2), "r"(v3)
+                 : "memory");
+}
+
+__device__ __forceinline__ uint32_t pack_f16x2(float2 v) {
+    const __half2 h = __float22half2_rn(v);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+#endif
+
+// NaN propagation for the fused FP16 weighted-combine epilogue (`kCombineF16 = true`, sm_90+).
+template <int kBlockThreads = kThreads>
+__device__ void nan_rows_combine_f16(__half* __restrict__ out_f16,
+                                     const float* __restrict__ router_weights,
+                                     const int* __restrict__ perm,
+                                     const int* __restrict__ group_counts, int n, int n0) {
+#if SIPHON_SM89
+    __trap();
+#else
+    const uint32_t nan2 = 0x7e007e00u;
+    const int columns = min(kTileN, n - n0);
+    const int valid = group_counts[1];
+    const int total = group_counts[2];
+    for (int pos = valid; pos < total; ++pos) {
+        const int pair_idx = perm[pos];
+        const float rw = router_weights[pair_idx];
+        if (rw != 0.f) {
+            const int row = pair_idx / kSlots;
+            __half* const dst = out_f16 + size_t(row) * n + n0;
+            for (int col = int(threadIdx.x) * 2; col < columns; col += kBlockThreads * 2) {
+                red_add_f16x2(dst + col, nan2);
+            }
+        }
+    }
+#endif
+}
+
+// Fused FP16 weighted-combine epilogue for `w2` on sm_90+/sm_120a: halves L2 atomic RMW
+// bandwidth (`94.4 MB` vs `188.7 MB` F32) and buffer size (`11.8 MB` vs `23.6 MB`), while
+// retaining FP16's 10-bit mantissa (3 guard bits past BF16) via a single 128-bit
+// `red.global.add.noftz.v4.f16x2` per 8 columns (all 128 cols in 1 pass).
+template <int kBlockThreads = kThreads>
+__device__ __noinline__ void write_tile_combine_f16(const __nv_bfloat16* staged,
+                                                    __half* __restrict__ out_f16,
+                                                    const float* __restrict__ router_weights,
+                                                    const int* __restrict__ pairs, int count, int n,
+                                                    int n0) {
+#if SIPHON_SM89
+    __trap();
+#else
+    static_assert(kBlockThreads == 256, "16 half-warps of 16 threads");
+    const int columns = min(kTileN, n - n0);
+    const int tid = int(threadIdx.x);
+    const int lane16 = tid & 15;
+    const int group16 = tid >> 4;
+    const int col = lane16 * 8;
+    const bool valid_col = col < columns;
+    for (int base = 0; base < count; base += 16) {
+        const int p = base + group16;
+        if (p >= count) {
+            break;
+        }
+        const int pair_idx = pairs[p];
+        const float rw = router_weights[pair_idx];
+        if (rw == 0.f || !valid_col) {
+            continue;
+        }
+        const int row = pair_idx / kSlots;
+        __half* const dst = out_f16 + size_t(row) * n + n0 + col;
+        const uint4 raw = *reinterpret_cast<const uint4*>(staged + p * kOutStride + col);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+        const uint32_t h0 = pack_f16x2(make_float2(__fmul_rn(f0.x, rw), __fmul_rn(f0.y, rw)));
+        const uint32_t h1 = pack_f16x2(make_float2(__fmul_rn(f1.x, rw), __fmul_rn(f1.y, rw)));
+        const uint32_t h2 = pack_f16x2(make_float2(__fmul_rn(f2.x, rw), __fmul_rn(f2.y, rw)));
+        const uint32_t h3 = pack_f16x2(make_float2(__fmul_rn(f3.x, rw), __fmul_rn(f3.y, rw)));
+        red_add_f16x8(dst, h0, h1, h2, h3);
+    }
+#endif
+}
+
+// NaN propagation for the fused weighted-combine epilogue (`kCombine = true`): for each
+// unknown expert id in `perm[valid..total)` whose router weight is nonzero (or NaN),
+// atomically reduces a quiet NaN into that token's combined F32 row (race-free with
+// concurrent valid-expert CTAs). Pruned slots (`rw == 0.f`) are skipped cleanly.
+template <int kBlockThreads = kThreads>
+__device__ void nan_rows_combine(float* __restrict__ out_f32,
+                                 const float* __restrict__ router_weights,
+                                 const int* __restrict__ perm,
+                                 const int* __restrict__ group_counts, int n, int n0) {
+    const float nan = __int_as_float(0x7fc00000);
+    const int columns = min(kTileN, n - n0);
+    const int valid = group_counts[1];
+    const int total = group_counts[2];
+    for (int pos = valid; pos < total; ++pos) {
+        const int pair_idx = perm[pos];
+        const float rw = router_weights[pair_idx];
+        if (rw != 0.f) {
+            const int row = pair_idx / kSlots;
+            float* const dst = out_f32 + size_t(row) * n + n0;
+            for (int col = int(threadIdx.x); col < columns; col += kBlockThreads) {
+                red_add_f32(dst + col, nan);
+            }
+        }
+    }
+}
+
+// Fused weighted-combine epilogue for `w2`: multiplies each pair's staged BF16 output row
+// by `router_weights[pair_idx]` and atomically accumulates into `out_f32[row, n0..n0+128]`
+// (`row = pair_idx / 8`), eliminating the `[m, 8, n]` BF16 intermediate write/read.
+// Marked `__noinline__` so epilogue temporaries never extend live ranges across the MMA loop.
+template <int kBlockThreads = kThreads>
+__device__ __noinline__ void write_tile_combine(const __nv_bfloat16* staged,
+                                                float* __restrict__ out_f32,
+                                                const float* __restrict__ router_weights,
+                                                const int* __restrict__ pairs, int count, int n,
+                                                int n0) {
+    static_assert(kBlockThreads == 256, "16 half-warps of 16 threads");
+    const int columns = min(kTileN, n - n0);
+    const int tid = int(threadIdx.x);
+    const int lane16 = tid & 15;
+    const int group16 = tid >> 4;
+    for (int base = 0; base < count; base += 16) {
+        const int p = base + group16;
+        if (p >= count) {
+            break;
+        }
+        const int pair_idx = pairs[p];
+        const float rw = router_weights[pair_idx];
+        if (rw == 0.f) {
+            continue;
+        }
+        const int row = pair_idx / kSlots;
+        float* const dst = out_f32 + size_t(row) * n + n0;
+        const __nv_bfloat16* const src = staged + p * kOutStride;
+#if SIPHON_SM89
+#pragma unroll
+        for (int pass = 0; pass < 8; ++pass) {
+            const int col = pass * 16 + lane16;
+            if (col < columns) {
+                red_add_f32(dst + col, __fmul_rn(__bfloat162float(src[col]), rw));
+            }
+        }
+#else
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int col = pass * 64 + lane16 * 4;
+            if (col < columns) {
+                const uint2 raw = *reinterpret_cast<const uint2*>(src + col);
+                const float2 f0 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+                const float2 f1 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+                red_add_f32x4(dst + col, __fmul_rn(f0.x, rw), __fmul_rn(f0.y, rw),
+                              __fmul_rn(f1.x, rw), __fmul_rn(f1.y, rw));
+            }
+        }
+#endif
+    }
+}
 
 // The end of a CTA's epilogue, after it staged its BF16 results as
 // [pair][column] in shared memory (`staged`, `kOutStride` apart): writes each
@@ -570,20 +797,26 @@ __device__ __noinline__ void write_tile_swiglu_quant(
 // Shared memory is `gemm_shared_bytes` dynamic bytes and no static ones; two
 // CTAs fit in an SM's 100 KiB when that is at most 50,176 bytes, since the
 // driver reserves 1 KiB per CTA.
-template <bool kFp4, int kStages, bool kSwiglu, bool kScale4 = false>
+template <bool kFp4, int kStages, bool kSwiglu, bool kScale4 = false, bool kCombine = false>
 __device__ void expert_gemm(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ weight,
                             const uint8_t* __restrict__ scales,
                             const uint8_t* __restrict__ scale_base,
                             const float* __restrict__ global_scale, __nv_bfloat16* __restrict__ out,
                             const int* __restrict__ perm, const int4* __restrict__ tiles,
                             const int* __restrict__ group_counts, int n, int k, int inputs_per_row,
-                            float gate_softcap, float up_softcap) {
+                            float gate_softcap, float up_softcap,
+                            float* __restrict__ out_f32 = nullptr,
+                            const float* __restrict__ router_weights = nullptr) {
     using S = Stage<kFp4, kScale4>;
     const int tile_count = group_counts[0];
     const int n0 = blockIdx.x * kTileN;
     const int tid = threadIdx.x;
     if (int(blockIdx.y) == tile_count) {
-        nan_rows<kSwiglu>(out, perm, group_counts, n, n0);
+        if constexpr (kCombine) {
+            nan_rows_combine(out_f32, router_weights, perm, group_counts, n, n0);
+        } else {
+            nan_rows<kSwiglu>(out, perm, group_counts, n, n0);
+        }
         return;
     }
     if (int(blockIdx.y) > tile_count) {
@@ -649,6 +882,8 @@ __device__ void expert_gemm(const __nv_bfloat16* __restrict__ x, const uint8_t* 
     const uint8_t* scale_src =
         scales + (size_t(expert) * n + n0 + min(tid, kTileN - 1)) * scale_row_bytes;
 
+    const bool last_tile =
+        int(blockIdx.y) + 1 >= tile_count || tiles[blockIdx.y + 1].x != expert;
     auto load_stage = [&](int chunk, int stage) {
         uint8_t* base = smem + stage * S::kBytes;
         const int k0 = chunk * kTileK;
@@ -659,8 +894,19 @@ __device__ void expert_gemm(const __nv_bfloat16* __restrict__ x, const uint8_t* 
         }
 #pragma unroll
         for (int i = 0; i < kWeightUnits; ++i) {
-            cp_async16(base + weight_dst0 + i * 4096, weight_src[i] + (kFp4 ? k0 / 2 : k0),
-                         (weight_valid_mask >> i & 1) ? 16 : 0);
+            const int bytes = (weight_valid_mask >> i & 1) ? 16 : 0;
+            if constexpr (kCombine) {
+                if (last_tile) {
+                    cp_async16_evict_first(base + weight_dst0 + i * 4096,
+                                           weight_src[i] + (kFp4 ? k0 / 2 : k0), bytes);
+                } else {
+                    cp_async16(base + weight_dst0 + i * 4096,
+                               weight_src[i] + (kFp4 ? k0 / 2 : k0), bytes);
+                }
+            } else {
+                cp_async16(base + weight_dst0 + i * 4096, weight_src[i] + (kFp4 ? k0 / 2 : k0),
+                           bytes);
+            }
         }
 #pragma unroll
         for (int i = 0; i < kInputUnits; ++i) {
@@ -882,7 +1128,11 @@ __device__ void expert_gemm(const __nv_bfloat16* __restrict__ x, const uint8_t* 
         }
     }
     __syncthreads();
-    write_tile<kSwiglu>(staged, out, perm + start, count, n, n0, gate_softcap, up_softcap);
+    if constexpr (kCombine) {
+        write_tile_combine(staged, out_f32, router_weights, perm + start, count, n, n0);
+    } else {
+        write_tile<kSwiglu>(staged, out, perm + start, count, n, n0, gate_softcap, up_softcap);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,14 +1281,28 @@ __device__ void quantize_row_nvfp4(const __nv_bfloat16* __restrict__ row, int k,
 // pieces of 8 (NVFP4) or 4 (MXFP8) bytes as their steps come up. Two stages
 // and two CTAs per SM.
 constexpr int kQTileT = 128;
-constexpr int kQStages = 2;
-constexpr int kQSlots = 2;
 constexpr int kQRowBytes = 64;
 constexpr int kQStageSteps = kQRowBytes / 32;
 constexpr int kQRows = kTileN + kQTileT;
-constexpr int kQStageBytes = kQRows * kQRowBytes;
+constexpr int kQSlots = 2;
 constexpr int kQSlotRow = 16;
+#if SIPHON_SM89
+constexpr int kQStages = 2;
+constexpr int kQStageBytes = kQRows * kQRowBytes;
 constexpr int kQShared = kQStages * kQStageBytes + kQSlots * kQRows * kQSlotRow;
+#else
+// Blackwell sm_120a asymmetric 3-stage TMA weight ring (24,576 B) + 2-stage gathered input ring
+// (16,384 B) + 2 scale slots (8,192 B) + 128B mbarriers = 49,280 B dynamic (+ 512 B pair_outer
+// = 49,792 B <= 50,688 B -> 2 CTAs/SM = 16 warps/SM with 2-stage-ahead TMA weight prefetch!).
+constexpr int kQWStages = 3;
+constexpr int kQXStages = 2;
+constexpr int kQWStageBytes = kTileN * kQRowBytes;
+constexpr int kQXStageBytes = kQTileT * kQRowBytes;
+constexpr int kQXBase = kQWStages * kQWStageBytes;
+constexpr int kQSlotsBase = kQXBase + kQXStages * kQXStageBytes;
+constexpr int kQBarsBase = kQSlotsBase + kQSlots * kQRows * kQSlotRow;
+constexpr int kQShared = kQBarsBase + 128;
+#endif
 static_assert(kQTileT * kOutStride * 2 <= kQShared, "the epilogue staging fits");
 
 template <bool kFp4>
@@ -1134,25 +1398,35 @@ __device__ __forceinline__ void mma_fp8(float (&c)[4], const uint32_t (&a)[4], u
 
 // One CTA of the quantized GEMM: 128 output columns of one tile of up to 128
 // pairs of one expert. `xq`, `xq_scales` and `xq_outer` hold the quantized
-// inputs; `xq_outer` (NVFP4 only) is each input row's outer scale.
-template <bool kFp4, bool kSwiglu, bool kQuantOut = false>
+// inputs; `xq_outer` (NVFP4 only) is each input row's outer scale. On sm_120a,
+// uses asymmetric 3-stage 2D TMA weights + 2-stage `cp.async` gathered inputs.
+template <bool kFp4, bool kSwiglu, bool kQuantOut = false, bool kCombine = false,
+          bool kCombineF16 = false>
 __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xq_scales,
-                              const float* __restrict__ xq_outer, const uint8_t* __restrict__ weight,
-                              const uint8_t* __restrict__ scales,
+                              const float* __restrict__ xq_outer,
+                              const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
                               const float* __restrict__ global_scale,
                               __nv_bfloat16* __restrict__ out, const int* __restrict__ perm,
                               const int4* __restrict__ tiles, const int* __restrict__ group_counts,
-                              int n, int k, int inputs_per_row, float gate_softcap,
-                              float up_softcap, uint8_t* __restrict__ out_val = nullptr,
+                              const TensorMap& w_tmap, int n, int k, int inputs_per_row,
+                              float gate_softcap, float up_softcap,
+                              uint8_t* __restrict__ out_val = nullptr,
                               uint8_t* __restrict__ out_scl = nullptr,
-                              float* __restrict__ out_outer = nullptr) {
+                              float* __restrict__ out_outer = nullptr,
+                              float* __restrict__ out_f32 = nullptr,
+                              const float* __restrict__ router_weights = nullptr) {
     using F = QFormat<kFp4>;
     const int tile_count = group_counts[0];
-    const int n0 = blockIdx.x * kTileN;
-    const int tid = threadIdx.x;
+    const int n0 = int(blockIdx.x) * kTileN;
+    const int tid = int(threadIdx.x);
     if (int(blockIdx.y) == tile_count) {
         if constexpr (kQuantOut) {
             nan_rows_q<kFp4>(out_val, out_scl, out_outer, perm, group_counts, n, n0);
+        } else if constexpr (kCombineF16) {
+            nan_rows_combine_f16(reinterpret_cast<__half*>(out), router_weights, perm, group_counts,
+                                 n, n0);
+        } else if constexpr (kCombine) {
+            nan_rows_combine(out_f32, router_weights, perm, group_counts, n, n0);
         } else {
             nan_rows<kSwiglu>(out, perm, group_counts, n, n0);
         }
@@ -1161,64 +1435,118 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
     if (int(blockIdx.y) > tile_count) {
         return;
     }
+
     const int4 tile = tiles[blockIdx.y];
     const int expert = tile.x;
     const int start = tile.y;
     const int count = tile.z;
 
-    extern __shared__ __align__(16) uint8_t smem[];
+    // Keep dynamic `q_smem` 128-byte aligned (static `pair_outer` is 512 B = 4 * 128 B).
+    extern __shared__ __align__(128) uint8_t q_smem[];
+    uint8_t* const smem = q_smem;
+    const uint32_t smem0 = smem_addr(smem);
+    const size_t row_bytes = kFp4 ? k / 2 : k;
+    const int stages = int(row_bytes) / kQRowBytes;
+#if SIPHON_SM89
     uint8_t* const slots = smem + kQStages * kQStageBytes;
+    (void)w_tmap;
+#else
+    uint8_t* const slots = smem + kQSlotsBase;
+    uint64_t* const w_bar = reinterpret_cast<uint64_t*>(smem + kQBarsBase);
+    (void)weight;
+    const int32_t w_row0 = expert * n + n0;
+    auto load_w = [&](int index, int w_stage) {
+        if (tid == 0) {
+            const uint32_t bar = smem_addr(&w_bar[w_stage]);
+            mbar_arrive_expect_tx(bar, uint32_t(kQWStageBytes));
+            tma_load_2d(smem0 + w_stage * kQWStageBytes, &w_tmap, index * kQRowBytes, w_row0, bar);
+        }
+    };
+    // Thread 0 is the sole producer & waiter on `w_bar`, so it initializes the mbarriers and
+    // fires the first 2 weight TMA stages immediately (no extra __syncthreads()!) in parallel
+    // with `perm` / `xq_outer` gathers by all other threads.
+    if (tid == 0) {
+#pragma unroll
+        for (int s = 0; s < kQWStages; ++s) {
+            mbar_init(smem_addr(&w_bar[s]), 1u);
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        if (0 < stages) {
+            load_w(0, 0);
+        }
+        if (1 < stages) {
+            load_w(1, 1);
+        }
+    }
+#endif
     __shared__ float pair_outer[kQTileT];
 
     const int lane = tid % 32;
     const int warp = tid / 32;
     const int g = lane / 4;
     const int t = lane % 4;
-    // This warp's 32 columns and 64 pairs.
     const int col0 = warp % 4 * 32;
     const int pair0 = warp / 4 * 64;
 
-    const size_t row_bytes = kFp4 ? k / 2 : k;
     const size_t scale_row_bytes = k / F::kGroup;
+#if !SIPHON_SM89
+    const bool scale_vec16 = kFp4 && (scale_row_bytes % 16 == 0);
+#endif
+    const bool scale_vec8 = !kFp4 && (scale_row_bytes % 8 == 0);
+    const int copy_unit = tid % 4;
+    const uint32_t dst0 = uint32_t(q_offset(tid / 4, copy_unit));
+    const int a_row = col0 + lane % 8 + 8 * (lane / 8 % 2);
+#if SIPHON_SM89
+    const int b_pair = kTileN + pair0 + lane % 8 + 8 * (lane / 16);
+#else
+    const int b_pair_local = pair0 + lane % 8 + 8 * (lane / 16);
+    const int scale_row = col0 + g + 8 * (t & 1);
+    const int scale_pair = kTileN + pair0 + lane;
+#endif
+
     auto input_of = [&](int pair) {
         const int entry = perm[start + (pair < count ? pair : 0)];
         return inputs_per_row == 1 ? entry / kSlots : entry;
     };
 
-    // Each thread copies unit tid % 4 of weight rows tid / 4 and tid / 4 + 64,
-    // and of pairs tid / 4 and tid / 4 + 64, per stage, and the scale pieces of
-    // row tid (weight rows, then pairs). Derive the 4 stage destinations as constant
-    // offsets (+0/+4096/+8192/+12288) from `dst0` and guard dead partial-tile loads.
     const int active_pairs = min((count + 7) & ~7, kQTileT);
-    const int copy_unit = tid % 4;
-    const uint32_t dst0 = uint32_t(q_offset(tid / 4, copy_unit));
+#if SIPHON_SM89
     const uint8_t* weight_src[2];
-    const uint8_t* input_src[2];
     int weight_bytes[2];
+#endif
+    const uint8_t* input_src[2];
     int input_bytes[2];
     uint32_t input_load_mask = 0u;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int row = tid / 4 + 64 * i;
+#if SIPHON_SM89
         const bool valid = n0 + row < n;
         weight_bytes[i] = valid ? 16 : 0;
-        weight_src[i] = weight + (size_t(expert) * n + n0 + (valid ? row : 0)) * row_bytes + copy_unit * 16;
+        weight_src[i] = weight + (size_t(expert) * n + n0 + (valid ? row : 0)) * row_bytes +
+                        copy_unit * 16;
+#endif
         input_src[i] = xq + size_t(input_of(row)) * row_bytes + copy_unit * 16;
         input_bytes[i] = row < count ? 16 : 0;
         input_load_mask |= uint32_t(row < active_pairs) << i;
     }
     const bool scale_load = tid < kTileN ? (n0 + tid < n) : (tid - kTileN < active_pairs);
-    const bool scale_vec16 = kFp4 && (scale_row_bytes % 16 == 0);
-    const bool scale_vec8 = !kFp4 && (scale_row_bytes % 8 == 0);
     const uint8_t* scale_src =
-        tid < kTileN ? scales + (size_t(expert) * n + n0 + (n0 + tid < n ? tid : 0)) * scale_row_bytes
-                     : xq_scales + size_t(input_of(tid - kTileN)) * scale_row_bytes;
+        tid < kTileN
+            ? scales + (size_t(expert) * n + n0 + (n0 + tid < n ? tid : 0)) * scale_row_bytes
+            : xq_scales + size_t(input_of(tid - kTileN)) * scale_row_bytes;
     if ((kFp4 || SIPHON_SM89) && tid < kQTileT) {
         pair_outer[tid] = xq_outer[input_of(tid)];
     }
 
-    auto load_stage = [&](int index, int stage) {
-        uint8_t* base = smem + stage * kQStageBytes;
+#if !SIPHON_SM89
+    if (((tile.w & 1) != 0) && n0 + warp * 16 < n && lane == 0) {
+        const size_t warp_first_row = size_t(expert) * n + n0 + warp * 16;
+        prefetch_l2_bulk(scales + warp_first_row * scale_row_bytes,
+                         uint32_t(16 * scale_row_bytes));
+    }
+
+    auto load_xs = [&](int index, int x_stage) {
         const int step = index * kQStageSteps;
         if (scale_load) {
             uint8_t* slot_row =
@@ -1229,27 +1557,45 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
                 }
             } else if (scale_vec8) {
                 if (step % 8 == 0) {
-#if SIPHON_SM89
-                    if (tid < kTileN) {
-                        cp_async_small<8>(slot_row + (step % 16 / 8) * 8,
-                                          scale_src + (step / 8) * 8);
-                    }
-#else
-                    cp_async_small<8>(slot_row + (step % 16 / 8) * 8, scale_src + (step / 8) * 8);
-#endif
+                    cp_async_small<8>(slot_row + (step % 16 / 8) * 8,
+                                      scale_src + (step / 8) * 8);
                 }
             } else if (step % F::kPieceSteps == 0) {
-#if SIPHON_SM89
-                if (tid < kTileN) {
-                    const int piece = step / F::kPieceSteps;
-                    uint8_t* dst = slot_row + step % F::kSlotSteps / F::kPieceSteps * F::kPiece;
-                    cp_async_small<F::kPiece>(dst, scale_src + piece * F::kPiece);
-                }
-#else
                 const int piece = step / F::kPieceSteps;
                 uint8_t* dst = slot_row + step % F::kSlotSteps / F::kPieceSteps * F::kPiece;
                 cp_async_small<F::kPiece>(dst, scale_src + piece * F::kPiece);
-#endif
+            }
+        }
+        uint8_t* const xbase = smem + kQXBase + x_stage * kQXStageBytes;
+        const int offset = index * kQRowBytes;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if ((input_load_mask >> i) & 1u) {
+                if constexpr (kCombine || kCombineF16) {
+                    cp_async16_evict_first(xbase + dst0 + i * 4096, input_src[i] + offset,
+                                           input_bytes[i]);
+                } else {
+                    cp_async16(xbase + dst0 + i * 4096, input_src[i] + offset, input_bytes[i]);
+                }
+            }
+        }
+    };
+#else
+    auto load_stage = [&](int index, int stage) {
+        uint8_t* base = smem + stage * kQStageBytes;
+        const int step = index * kQStageSteps;
+        if (scale_load && tid < kTileN) {
+            uint8_t* slot_row =
+                slots + step / F::kSlotSteps % kQSlots * (kQRows * kQSlotRow) + tid * kQSlotRow;
+            if (scale_vec8) {
+                if (step % 8 == 0) {
+                    cp_async_small<8>(slot_row + (step % 16 / 8) * 8,
+                                      scale_src + (step / 8) * 8);
+                }
+            } else if (step % F::kPieceSteps == 0) {
+                const int piece = step / F::kPieceSteps;
+                uint8_t* dst = slot_row + step % F::kSlotSteps / F::kPieceSteps * F::kPiece;
+                cp_async_small<F::kPiece>(dst, scale_src + piece * F::kPiece);
             }
         }
         const int offset = index * kQRowBytes;
@@ -1261,36 +1607,8 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
             }
         }
     };
-
-    // MXFP8 only: L2 prefetch of the weights by the CTAs of an expert's first
-    // tile, as in `expert_gemm`; lane 0 of warp w prefetches rows 16w to
-    // 16w + 15.
-    constexpr int kSegmentBytes = 256;
-    constexpr int kSegmentStages = kSegmentBytes / kQRowBytes;
-#if SIPHON_SM89
-    auto prefetch_segment = [&](int) {};
-#else
-    const bool prefetch = !kFp4 && (blockIdx.y == 0 || tiles[blockIdx.y - 1].x != expert) &&
-                          n0 + warp * 16 < n && lane == 0;
-    const size_t warp_first_row = size_t(expert) * n + n0 + warp * 16;
-    auto prefetch_segment = [&](int segment) {
-        const int offset = segment * kSegmentBytes;
-        if (prefetch && offset < int(row_bytes)) {
-            const uint32_t bytes = min(kSegmentBytes, int(row_bytes) - offset);
-            for (int r = 0; r < 16; ++r) {
-                prefetch_l2_bulk(weight + (warp_first_row + r) * row_bytes + offset, bytes);
-            }
-        }
-    };
-    if (prefetch) {
-        prefetch_l2_bulk(scales + warp_first_row * scale_row_bytes,
-                         uint32_t(16 * scale_row_bytes));
-    }
-    prefetch_segment(0);
-    prefetch_segment(1);
 #endif
 
-    const int stages = int(row_bytes) / kQRowBytes;
     float acc[2][8][4];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
@@ -1300,6 +1618,8 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
             for (int v = 0; v < 4; ++v) {
                 acc[i][j][v] = 0.f;
             }
+
+#if SIPHON_SM89
 #pragma unroll
     for (int s = 0; s < kQStages - 1; ++s) {
         if (s < stages) {
@@ -1307,40 +1627,30 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
         }
         cp_async_commit();
     }
-
-    const uint32_t smem0 = smem_addr(smem);
-    // ldmatrix rows: A rows col0 + 16i + lane % 8 + 8 (lane / 8 % 2), unit
-    // 2 sub + lane / 16; B pairs pair0 + 16q + lane % 8 + 8 (lane / 16), unit
-    // 2 sub + lane / 8 % 2, for k step `sub` of a stage.
-    const int a_row = col0 + lane % 8 + 8 * (lane / 8 % 2);
-    const int b_pair = kTileN + pair0 + lane % 8 + 8 * (lane / 16);
-#if !SIPHON_SM89
-    // The weight rows whose scales this lane passes: lanes t = 0 and 1 of each
-    // quad give rows g and g + 8 of each 16-row fragment.
-    const int scale_row = col0 + g + 8 * (t & 1);
-    // Pair whose scale row this lane addresses for ldmatrix: lane l gives row
-    // l % 8 of matrix l / 8, pairs 8m to 8m + 7 of each 32.
-    const int scale_pair = kTileN + pair0 + lane;
+#else
+    if (0 < stages) {
+        load_xs(0, 0);
+    }
+    cp_async_commit();
 #endif
 
-    // One stage (2 consecutive k steps: `step` and `step + 1`) from stage buffer `stage`.
-    // Hoists B scales (identical across both sub-steps of a stage for both NVFP4 and MXFP8)
-    // and MXFP8 A scales out of the sub-step loop, and double-buffers B fragments across `q`
-    // so ldmatrix latency hides behind the block-scaled FP4/FP8 MMAs.
-    auto compute_stage = [&]<int kFragments, int kSub0, int kSub1>(int step, int stage) {
+    auto compute_stage = [&]<int kFragments, int kSub0, int kSub1>(int step, int w_stage,
+                                                                   int x_stage) {
 #if SIPHON_SM89
+        (void)x_stage;
         if constexpr (kFp4) {
             __trap();
         } else {
-            const uint32_t base = smem0 + stage * kQStageBytes;
-            const uint8_t* slot = slots + step / F::kSlotSteps % kQSlots * (kQRows * kQSlotRow);
+            const uint32_t base = smem0 + w_stage * kQStageBytes;
+            const uint8_t* slot =
+                slots + step / F::kSlotSteps % kQSlots * (kQRows * kQSlotRow);
             const int word = step % 16 / 4;
             const uint32_t sa_lo0 =
                 *reinterpret_cast<const uint32_t*>(slot + (col0 + g) * kQSlotRow + 4 * word);
-            const uint32_t sa_hi0 =
-                *reinterpret_cast<const uint32_t*>(slot + (col0 + g + 8) * kQSlotRow + 4 * word);
-            const uint32_t sa_lo1 =
-                *reinterpret_cast<const uint32_t*>(slot + (col0 + 16 + g) * kQSlotRow + 4 * word);
+            const uint32_t sa_hi0 = *reinterpret_cast<const uint32_t*>(
+                slot + (col0 + g + 8) * kQSlotRow + 4 * word);
+            const uint32_t sa_lo1 = *reinterpret_cast<const uint32_t*>(
+                slot + (col0 + 16 + g) * kQSlotRow + 4 * word);
             const uint32_t sa_hi1 = *reinterpret_cast<const uint32_t*>(
                 slot + (col0 + 16 + g + 8) * kQSlotRow + 4 * word);
 
@@ -1359,8 +1669,8 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
                 for (int q = 0; q < kQCount; ++q) {
                     const int cur = q & 1;
                     if (q + 1 < kQCount) {
-                        ldmatrix_x4(b[cur ^ 1],
-                                    base + q_offset(b_pair + 16 * (q + 1), 2 * sub + lane / 8 % 2));
+                        ldmatrix_x4(b[cur ^ 1], base + q_offset(b_pair + 16 * (q + 1),
+                                                                2 * sub + lane / 8 % 2));
                     }
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
@@ -1368,8 +1678,8 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
                         if (j < kFragments) {
 #pragma unroll
                             for (int i = 0; i < 2; ++i) {
-                                mma_fp8_fma_sm89(acc[i][j], a[i], b[cur][2 * h], b[cur][2 * h + 1],
-                                                 s_lo[i], s_hi[i]);
+                                mma_fp8_fma_sm89(acc[i][j], a[i], b[cur][2 * h],
+                                                 b[cur][2 * h + 1], s_lo[i], s_hi[i]);
                             }
                         }
                     }
@@ -1379,10 +1689,11 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
             run_sub.template operator()<kSub1>(1);
         }
 #else
-        const uint32_t base = smem0 + stage * kQStageBytes;
+        const uint32_t w_base = smem0 + w_stage * kQWStageBytes;
+        const uint32_t x_base = smem0 + kQXBase + x_stage * kQXStageBytes;
         const uint8_t* slot = slots + step / F::kSlotSteps % kQSlots * (kQRows * kQSlotRow);
         uint32_t sb[8];
-        uint32_t sa_fp8[2];
+        uint32_t sa_fp8[2] = {};
         if constexpr (kFp4) {
             uint32_t r[4];
             ldmatrix_x4(r, smem_addr(slot) + scale_pair * kQSlotRow);
@@ -1393,9 +1704,10 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
             }
         } else {
             const int word = step % 16 / 4;
-            sa_fp8[0] = *reinterpret_cast<const uint32_t*>(slot + scale_row * kQSlotRow + 4 * word);
-            sa_fp8[1] =
-                *reinterpret_cast<const uint32_t*>(slot + (scale_row + 16) * kQSlotRow + 4 * word);
+            sa_fp8[0] =
+                *reinterpret_cast<const uint32_t*>(slot + scale_row * kQSlotRow + 4 * word);
+            sa_fp8[1] = *reinterpret_cast<const uint32_t*>(
+                slot + (scale_row + 16) * kQSlotRow + 4 * word);
 #pragma unroll
             for (int j = 0; j < kFragments; ++j) {
                 sb[j] = *reinterpret_cast<const uint32_t*>(
@@ -1405,27 +1717,29 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
 
         auto run_sub = [&]<int kSub>(int sub_step, int sub) {
             uint32_t a[2][4];
-            ldmatrix_x4(a[0], base + q_offset(a_row, 2 * sub + lane / 16));
-            ldmatrix_x4(a[1], base + q_offset(a_row + 16, 2 * sub + lane / 16));
+            ldmatrix_x4(a[0], w_base + q_offset(a_row, 2 * sub + lane / 16));
+            ldmatrix_x4(a[1], w_base + q_offset(a_row + 16, 2 * sub + lane / 16));
             uint32_t sa[2];
             if constexpr (kFp4) {
                 const int word = sub_step % 4;
-                sa[0] = *reinterpret_cast<const uint32_t*>(slot + scale_row * kQSlotRow + 4 * word);
-                sa[1] = *reinterpret_cast<const uint32_t*>(slot + (scale_row + 16) * kQSlotRow +
-                                                           4 * word);
+                sa[0] =
+                    *reinterpret_cast<const uint32_t*>(slot + scale_row * kQSlotRow + 4 * word);
+                sa[1] = *reinterpret_cast<const uint32_t*>(
+                    slot + (scale_row + 16) * kQSlotRow + 4 * word);
             } else {
                 sa[0] = sa_fp8[0];
                 sa[1] = sa_fp8[1];
             }
             constexpr int kQCount = (kFragments + 1) / 2;
             uint32_t b[2][4];
-            ldmatrix_x4(b[0], base + q_offset(b_pair, 2 * sub + lane / 8 % 2));
+            ldmatrix_x4(b[0], x_base + q_offset(b_pair_local, 2 * sub + lane / 8 % 2));
 #pragma unroll
             for (int q = 0; q < kQCount; ++q) {
                 const int cur = q & 1;
                 if (q + 1 < kQCount) {
                     ldmatrix_x4(b[cur ^ 1],
-                                base + q_offset(b_pair + 16 * (q + 1), 2 * sub + lane / 8 % 2));
+                                x_base + q_offset(b_pair_local + 16 * (q + 1),
+                                                  2 * sub + lane / 8 % 2));
                 }
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
@@ -1451,9 +1765,9 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
 #endif
     };
 
-    // Pair fragments of this warp holding at least one real pair.
     const int fragments = min(max((count - pair0 + 7) / 8, 0), 8);
     auto main_loop = [&]<int kFragments>() {
+#if SIPHON_SM89
         for (int index0 = 0; index0 < stages; index0 += kQStages) {
 #pragma unroll
             for (int stage = 0; stage < kQStages; ++stage) {
@@ -1466,26 +1780,59 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
                         load_stage(next, (stage + kQStages - 1) % kQStages);
                     }
                     cp_async_commit();
-                    if (index % kSegmentStages == 0 && index > 0) {
-                        prefetch_segment(index / kSegmentStages + 1);
-                    }
                     if constexpr (kFragments > 0) {
-                        // A step's selector is step % 4 = (2 stage + sub) % 4,
-                        // since index0 is even; the branch folds away once the
-                        // loop unrolls.
                         const int step = index * kQStageSteps;
                         if (stage % 2 == 0) {
-                            compute_stage.template operator()<kFragments, 0, 1>(step, stage);
+                            compute_stage.template operator()<kFragments, 0, 1>(step, stage, stage);
                         } else {
-                            compute_stage.template operator()<kFragments, 2, 3>(step, stage);
+                            compute_stage.template operator()<kFragments, 2, 3>(step, stage, stage);
                         }
                     }
                 }
             }
         }
+#else
+        // Unroll by 2 (matching kQXStages=2 and MMA scale byte parity) while tracking the
+        // 3-stage TMA weight ring with 2 registers so the kernel stays <= 128 regs / 0 spills.
+        int wst = 0;
+        uint32_t w_phase = 0u;
+        for (int index0 = 0; index0 < stages; index0 += 2) {
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int index = index0 + u;
+                if (index < stages) {
+                    const int cur_wst = wst;
+                    const uint32_t cur_phase = w_phase;
+                    const int next_w_slot = cur_wst == 0 ? 2 : cur_wst - 1;
+                    if (++wst == 3) {
+                        wst = 0;
+                        w_phase ^= 1u;
+                    }
+                    cp_async_wait<0>();
+                    if (tid == 0) {
+                        mbar_wait(smem_addr(&w_bar[cur_wst]), cur_phase);
+                    }
+                    __syncthreads();
+                    if (index + 2 < stages) {
+                        load_w(index + 2, next_w_slot);
+                    }
+                    if (index + 1 < stages) {
+                        load_xs(index + 1, u ^ 1);
+                    }
+                    cp_async_commit();
+                    if constexpr (kFragments > 0) {
+                        const int step = index * kQStageSteps;
+                        if (u == 0) {
+                            compute_stage.template operator()<kFragments, 0, 1>(step, cur_wst, u);
+                        } else {
+                            compute_stage.template operator()<kFragments, 2, 3>(step, cur_wst, u);
+                        }
+                    }
+                }
+            }
+        }
+#endif
     };
-    static_assert(kQStages % 2 == 0 && kQStageSteps == 2,
-                  "the selectors take step % 4 from the stage");
     switch (fragments) {
         case 0: main_loop.template operator()<0>(); break;
         case 1: main_loop.template operator()<1>(); break;
@@ -1500,9 +1847,6 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
     cp_async_wait<0>();
     __syncthreads();
 
-    // Stage the BF16 results as [pair][column], then write them out. The
-    // output scale is the weights' global scale times each input row's outer
-    // scale (NVFP4), or 1 (MXFP8).
     __nv_bfloat16* staged = reinterpret_cast<__nv_bfloat16*>(smem);
     float w_scale = 1.f;
     if constexpr (kFp4) {
@@ -1536,6 +1880,11 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
     if constexpr (kQuantOut) {
         write_tile_swiglu_quant<kFp4, false>(staged, out_val, out_scl, out_outer, perm + start,
                                              count, n, n0, gate_softcap, up_softcap);
+    } else if constexpr (kCombineF16) {
+        write_tile_combine_f16(staged, reinterpret_cast<__half*>(out), router_weights, perm + start,
+                               count, n, n0);
+    } else if constexpr (kCombine) {
+        write_tile_combine(staged, out_f32, router_weights, perm + start, count, n, n0);
     } else {
         write_tile<kSwiglu>(staged, out, perm + start, count, n, n0, gate_softcap, up_softcap);
     }
@@ -1702,7 +2051,8 @@ __device__ __forceinline__ void mma_fp8_scaled(float (&c)[4], const uint32_t (&a
 // One CTA of the FP8-activation NVFP4 GEMM: 128 output columns of one tile of
 // up to 128 pairs of one expert. `xq` and `xq_scales` come from
 // `quantize_rows_fp8`.
-template <bool kSwiglu, bool kQuantOut = false, bool kScale4 = false>
+template <bool kSwiglu, bool kQuantOut = false, bool kScale4 = false, bool kCombine = false,
+          bool kCombineF16 = false>
 __device__ void expert_gemm_q8(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xq_scales,
                                const float* __restrict__ xq_outer,
                                const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
@@ -1713,13 +2063,20 @@ __device__ void expert_gemm_q8(const uint8_t* __restrict__ xq, const uint8_t* __
                                int n, int k, int inputs_per_row, float gate_softcap,
                                float up_softcap, uint8_t* __restrict__ out_val = nullptr,
                                uint8_t* __restrict__ out_scl = nullptr,
-                               float* __restrict__ out_outer = nullptr) {
+                               float* __restrict__ out_outer = nullptr,
+                               float* __restrict__ out_f32 = nullptr,
+                               const float* __restrict__ router_weights = nullptr) {
     const int tile_count = group_counts[0];
     const int n0 = blockIdx.x * kTileN;
     const int tid = threadIdx.x;
     if (int(blockIdx.y) == tile_count) {
         if constexpr (kQuantOut) {
             nan_rows_q<false>(out_val, out_scl, out_outer, perm, group_counts, n, n0);
+        } else if constexpr (kCombineF16) {
+            nan_rows_combine_f16(reinterpret_cast<__half*>(out), router_weights, perm, group_counts,
+                                 n, n0);
+        } else if constexpr (kCombine) {
+            nan_rows_combine(out_f32, router_weights, perm, group_counts, n, n0);
         } else {
             nan_rows<kSwiglu>(out, perm, group_counts, n, n0);
         }
@@ -1792,6 +2149,8 @@ __device__ void expert_gemm_q8(const uint8_t* __restrict__ xq, const uint8_t* __
                            (kScale4 ? (k / 32) : (k / 16))
             : xq_scales + size_t(input_of(tid - kTileN)) * (k / 32);
 
+    const bool last_tile =
+        int(blockIdx.y) + 1 >= tile_count || tiles[blockIdx.y + 1].x != expert;
     auto load_stage = [&](int index, int stage) {
         uint8_t* base = smem + stage * kQ8StageBytes;
         if (index % 2 == 0) {
@@ -1811,10 +2170,24 @@ __device__ void expert_gemm_q8(const uint8_t* __restrict__ xq, const uint8_t* __
             }
 #endif
         }
-        cp_async16(base + weight_dst, weight_src + index * kQ8WeightRow, weight_bytes);
+        if constexpr (kCombine || kCombineF16) {
+            if (last_tile) {
+                cp_async16_evict_first(base + weight_dst, weight_src + index * kQ8WeightRow,
+                                       weight_bytes);
+            } else {
+                cp_async16(base + weight_dst, weight_src + index * kQ8WeightRow, weight_bytes);
+            }
+        } else {
+            cp_async16(base + weight_dst, weight_src + index * kQ8WeightRow, weight_bytes);
+        }
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            cp_async16(base + input_dst[i], input_src[i] + index * kQ8InputRow, input_bytes[i]);
+            if constexpr (kCombine || kCombineF16) {
+                cp_async16_evict_first(base + input_dst[i], input_src[i] + index * kQ8InputRow,
+                                       input_bytes[i]);
+            } else {
+                cp_async16(base + input_dst[i], input_src[i] + index * kQ8InputRow, input_bytes[i]);
+            }
         }
     };
 
@@ -2016,6 +2389,11 @@ __device__ void expert_gemm_q8(const uint8_t* __restrict__ xq, const uint8_t* __
     if constexpr (kQuantOut) {
         write_tile_swiglu_quant<false, true>(staged, out_val, out_scl, out_outer, perm + start,
                                              count, n, n0, gate_softcap, up_softcap);
+    } else if constexpr (kCombineF16) {
+        write_tile_combine_f16(staged, reinterpret_cast<__half*>(out), router_weights, perm + start,
+                               count, n, n0);
+    } else if constexpr (kCombine) {
+        write_tile_combine(staged, out_f32, router_weights, perm + start, count, n, n0);
     } else {
         write_tile<kSwiglu>(staged, out, perm + start, count, n, n0, gate_softcap, up_softcap);
     }
@@ -2191,26 +2569,25 @@ extern "C" __global__ void __launch_bounds__(kGroupThreads)
     }
     __syncthreads();
 
-    // Exclusive prefix sums of pairs and tiles, one expert per thread.
-    int pairs = 0;
-    int expert_tiles = 0;
-    if (tid < experts) {
-        pairs = count[tid];
-        expert_tiles = (pairs + tile_pairs - 1) / tile_pairs;
-    }
+    // Natural expert order keeps hot (compute-bound) and cold (DRAM-bound) experts mixed
+    // proportionally so Tensor Cores and DRAM overlap, while preserving contiguous weight
+    // memory order across experts.
+    const int pairs = tid < experts ? count[tid] : 0;
     const int pair_end = block_scan(pairs, warp_sums);
     if (tid == kGroupThreads - 1) {
         valid_count = pair_end;
     }
     __syncthreads();
+    const int expert_tiles = (pairs + tile_pairs - 1) / tile_pairs;
     const int tile_end = block_scan(expert_tiles, warp_sums);
     const int pair_start = pair_end - pairs;
     const int tile_start = tile_end - expert_tiles;
     if (tid < experts) {
         first[tid] = pair_start;
         for (int j = 0; j < expert_tiles; ++j) {
-            tiles[tile_start + j] =
-                make_int4(tid, pair_start + j * tile_pairs, min(tile_pairs, pairs - j * tile_pairs), 0);
+            tiles[tile_start + j] = make_int4(tid, pair_start + j * tile_pairs,
+                                              min(tile_pairs, pairs - j * tile_pairs),
+                                              j == 0 ? 1 : 0);
         }
     }
     if (tid == kGroupThreads - 1) {
@@ -2285,6 +2662,38 @@ EXPERT_GEMM(expert_gemm_mxfp8_swiglu, false, 3, true)
 EXPERT_GEMM_S4(expert_gemm_nvfp4_s4, 3, false)
 EXPERT_GEMM_S4(expert_gemm_nvfp4_s4_swiglu, 3, true)
 
+#define EXPERT_GEMM_COMBINE(name, fp4, stages)                                                    \
+    static_assert(gemm_shared_bytes<fp4, stages, false>() <= 50176);                              \
+    static_assert(kTileT * kOutStride * 2 <= gemm_shared_bytes<fp4, stages, false>());            \
+    extern "C" __global__ void __launch_bounds__(kThreads, 2)                                     \
+        name(const __nv_bfloat16* x, const uint8_t* weight, const uint8_t* scales,                \
+             const float* global_scale, float* out_f32, const float* router_weights,              \
+             const int* perm, const int4* tiles, const int* group_counts, int n, int k,           \
+             int inputs_per_row) {                                                                \
+        expert_gemm<fp4, stages, false, false, true>(x, weight, scales, nullptr, global_scale,    \
+                                                     nullptr, perm, tiles, group_counts, n, k,    \
+                                                     inputs_per_row, 0.f, 0.f, out_f32,           \
+                                                     router_weights);                             \
+    }
+
+#define EXPERT_GEMM_S4_COMBINE(name, stages)                                                      \
+    static_assert(gemm_shared_bytes<true, stages, true>() <= 50176);                              \
+    static_assert(kTileT * kOutStride * 2 <= gemm_shared_bytes<true, stages, true>());            \
+    extern "C" __global__ void __launch_bounds__(kThreads, 2)                                     \
+        name(const __nv_bfloat16* x, const uint8_t* weight, const uint8_t* scales,                \
+             const uint8_t* scale_base, const float* global_scale, float* out_f32,                \
+             const float* router_weights, const int* perm, const int4* tiles,                     \
+             const int* group_counts, int n, int k, int inputs_per_row) {                         \
+        expert_gemm<true, stages, false, true, true>(x, weight, scales, scale_base, global_scale, \
+                                                     nullptr, perm, tiles, group_counts, n, k,    \
+                                                     inputs_per_row, 0.f, 0.f, out_f32,           \
+                                                     router_weights);                             \
+    }
+
+EXPERT_GEMM_COMBINE(expert_gemm_nvfp4_combine, true, 3)
+EXPERT_GEMM_COMBINE(expert_gemm_mxfp8_combine, false, 3)
+EXPERT_GEMM_S4_COMBINE(expert_gemm_nvfp4_s4_combine, 3)
+
 // Quantizes `rows` BF16 rows of k values (`x`, `[rows, k]`) for the quantized
 // GEMMs: `values` `[rows, k / 2]` (NVFP4) or `[rows, k]` (MXFP8) in the stored
 // word order, `scales` `[rows, k / 16]` or `[rows, k / 32]`, and for NVFP4
@@ -2353,29 +2762,31 @@ extern "C" __global__ void __launch_bounds__(256)
 
 #if SIPHON_SM89
 constexpr int kQMinBlocks = 1;
+constexpr int kQMaxShared = 50688;
 constexpr int kQMxfp6MinBlocks = 1;
 constexpr int kQ8MinBlocks = 1;
 #else
 constexpr int kQMinBlocks = 2;
+constexpr int kQMaxShared = 50688;
 constexpr int kQMxfp6MinBlocks = 2;
 constexpr int kQ8MinBlocks = 2;
 #endif
-constexpr int kQMaxShared = 50176;
 
-// The quantized GEMMs: `expert_gemm_*` with `quantize_rows_*` inputs (`xq`,
-// `xq_scales`, `xq_outer`) in place of `x`, over a grouping with tiles of 128
-// pairs. Needs `kQShared` (77,824 on sm_120a, 40,960 on sm_89) bytes of dynamic
-// shared memory and k a multiple of 128.
+// The quantized GEMMs: `expert_gemm_*` with `quantize_rows_*` inputs (`xq`, `xq_scales`,
+// `xq_outer`) in place of `x`, over a grouping with tiles of 128 pairs. On sm_120a, uses
+// 3-stage 2D TMA weights (`w_tmap`, `SWIZZLE_64B`) + 2-stage `cp.async` gathered inputs
+// (49,280 B dynamic + 512 B static = 49,792 B <= 50,688 B -> 2 CTAs/SM = 16 warps/SM).
 #define EXPERT_GEMM_Q(name, fp4, swiglu)                                                          \
     static_assert(kQShared + kQTileT * 4 <= kQMaxShared);                                         \
     extern "C" __global__ void __launch_bounds__(kThreads, kQMinBlocks)                           \
         name(const uint8_t* xq, const uint8_t* xq_scales, const float* xq_outer,                  \
              const uint8_t* weight, const uint8_t* scales, const float* global_scale,             \
              __nv_bfloat16* out, const int* perm, const int4* tiles, const int* group_counts,     \
-             int n, int k, int inputs_per_row, float gate_softcap, float up_softcap) {            \
-        expert_gemm_q<fp4, swiglu>(xq, xq_scales, xq_outer, weight, scales, global_scale, out,   \
-                                   perm, tiles, group_counts, n, k, inputs_per_row,              \
-                                   gate_softcap, up_softcap);                                    \
+             const __grid_constant__ TensorMap w_tmap, int n, int k, int inputs_per_row,          \
+             float gate_softcap, float up_softcap) {                                              \
+        expert_gemm_q<fp4, swiglu>(xq, xq_scales, xq_outer, weight, scales, global_scale, out,    \
+                                   perm, tiles, group_counts, w_tmap, n, k, inputs_per_row,       \
+                                   gate_softcap, up_softcap);                                     \
     }
 
 EXPERT_GEMM_Q(expert_gemm_q_nvfp4, true, false)
@@ -2392,15 +2803,54 @@ EXPERT_GEMM_Q(expert_gemm_q_mxfp8_swiglu, false, true)
         name(const uint8_t* xq, const uint8_t* xq_scales, const float* xq_outer,                  \
              const uint8_t* weight, const uint8_t* scales, const float* global_scale,             \
              uint8_t* out_val, uint8_t* out_scl, float* out_outer, const int* perm,               \
-             const int4* tiles, const int* group_counts, int n, int k, int inputs_per_row,        \
+             const int4* tiles, const int* group_counts,                                          \
+             const __grid_constant__ TensorMap w_tmap, int n, int k, int inputs_per_row,          \
              float gate_softcap, float up_softcap) {                                              \
         expert_gemm_q<fp4, true, true>(xq, xq_scales, xq_outer, weight, scales, global_scale,     \
-                                       nullptr, perm, tiles, group_counts, n, k, inputs_per_row,  \
-                                       gate_softcap, up_softcap, out_val, out_scl, out_outer);    \
+                                       nullptr, perm, tiles, group_counts, w_tmap, n, k,          \
+                                       inputs_per_row, gate_softcap, up_softcap, out_val,         \
+                                       out_scl, out_outer);                                       \
     }
 
 EXPERT_GEMM_Q_SWIGLU_Q(expert_gemm_q_nvfp4_swiglu_q, true)
 EXPERT_GEMM_Q_SWIGLU_Q(expert_gemm_q_mxfp8_swiglu_q, false)
+
+// Quantized GEMMs with fused weighted-combine epilogue into zero-initialized F32 `[m, n]`.
+#define EXPERT_GEMM_Q_COMBINE(name, fp4)                                                          \
+    static_assert(kQShared + kQTileT * 4 <= kQMaxShared);                                         \
+    extern "C" __global__ void __launch_bounds__(kThreads, kQMinBlocks)                           \
+        name(const uint8_t* xq, const uint8_t* xq_scales, const float* xq_outer,                  \
+             const uint8_t* weight, const uint8_t* scales, const float* global_scale,             \
+             float* out_f32, const float* router_weights, const int* perm, const int4* tiles,     \
+             const int* group_counts, const __grid_constant__ TensorMap w_tmap, int n, int k,     \
+             int inputs_per_row) {                                                                \
+        expert_gemm_q<fp4, false, false, true>(xq, xq_scales, xq_outer, weight, scales,           \
+                                               global_scale, nullptr, perm, tiles, group_counts,  \
+                                               w_tmap, n, k, inputs_per_row, 0.f, 0.f, nullptr,   \
+                                               nullptr, nullptr, out_f32, router_weights);        \
+    }
+
+EXPERT_GEMM_Q_COMBINE(expert_gemm_q_nvfp4_combine, true)
+EXPERT_GEMM_Q_COMBINE(expert_gemm_q_mxfp8_combine, false)
+
+// Quantized GEMMs with fused FP16 weighted-combine epilogue (`red.global.add.noftz.v4.f16x2`
+// on sm_90+/sm_120a) into zero-initialized FP16 `[m, n]`.
+#define EXPERT_GEMM_Q_COMBINE_F16(name, fp4)                                                      \
+    static_assert(kQShared + kQTileT * 4 <= kQMaxShared);                                         \
+    extern "C" __global__ void __launch_bounds__(kThreads, kQMinBlocks)                           \
+        name(const uint8_t* xq, const uint8_t* xq_scales, const float* xq_outer,                  \
+             const uint8_t* weight, const uint8_t* scales, const float* global_scale,             \
+             __half* out_f16, const float* router_weights, const int* perm, const int4* tiles,    \
+             const int* group_counts, const __grid_constant__ TensorMap w_tmap, int n, int k,     \
+             int inputs_per_row) {                                                                \
+        expert_gemm_q<fp4, false, false, false, true>(                                            \
+            xq, xq_scales, xq_outer, weight, scales, global_scale,                                \
+            reinterpret_cast<__nv_bfloat16*>(out_f16), perm, tiles, group_counts, w_tmap, n, k,   \
+            inputs_per_row, 0.f, 0.f, nullptr, nullptr, nullptr, nullptr, router_weights);        \
+    }
+
+EXPERT_GEMM_Q_COMBINE_F16(expert_gemm_q_nvfp4_combine_f16, true)
+EXPERT_GEMM_Q_COMBINE_F16(expert_gemm_q_mxfp8_combine_f16, false)
 
 // The NVFP4 GEMMs with FP8 activations: `expert_gemm_q_nvfp4` with
 // `quantize_rows_fp8` inputs. Needs `kQ8Shared` (47,872) bytes of dynamic shared
@@ -2464,6 +2914,60 @@ extern "C" __global__ void __launch_bounds__(kThreads, kQ8MinBlocks)
                                      out_outer);
 }
 
+extern "C" __global__ void __launch_bounds__(kThreads, kQ8MinBlocks)
+    expert_gemm_q8_nvfp4_combine(const uint8_t* xq, const uint8_t* xq_scales,
+                                 const float* xq_outer, const uint8_t* weight,
+                                 const uint8_t* scales, const float* global_scale,
+                                 float* out_f32, const float* router_weights, const int* perm,
+                                 const int4* tiles, const int* group_counts, int n, int k,
+                                 int inputs_per_row) {
+    expert_gemm_q8<false, false, false, true>(xq, xq_scales, xq_outer, weight, scales, nullptr,
+                                              global_scale, nullptr, perm, tiles, group_counts, n,
+                                              k, inputs_per_row, 0.f, 0.f, nullptr, nullptr,
+                                              nullptr, out_f32, router_weights);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads, kQ8MinBlocks)
+    expert_gemm_q8_nvfp4_s4_combine(const uint8_t* xq, const uint8_t* xq_scales,
+                                    const float* xq_outer, const uint8_t* weight,
+                                    const uint8_t* scales, const uint8_t* scale_base,
+                                    const float* global_scale, float* out_f32,
+                                    const float* router_weights, const int* perm,
+                                    const int4* tiles, const int* group_counts, int n, int k,
+                                    int inputs_per_row) {
+    expert_gemm_q8<false, false, true, true>(xq, xq_scales, xq_outer, weight, scales, scale_base,
+                                             global_scale, nullptr, perm, tiles, group_counts, n, k,
+                                             inputs_per_row, 0.f, 0.f, nullptr, nullptr, nullptr,
+                                             out_f32, router_weights);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads, kQ8MinBlocks)
+    expert_gemm_q8_nvfp4_combine_f16(const uint8_t* xq, const uint8_t* xq_scales,
+                                     const float* xq_outer, const uint8_t* weight,
+                                     const uint8_t* scales, const float* global_scale,
+                                     __half* out_f16, const float* router_weights, const int* perm,
+                                     const int4* tiles, const int* group_counts, int n, int k,
+                                     int inputs_per_row) {
+    expert_gemm_q8<false, false, false, false, true>(
+        xq, xq_scales, xq_outer, weight, scales, nullptr, global_scale,
+        reinterpret_cast<__nv_bfloat16*>(out_f16), perm, tiles, group_counts, n, k, inputs_per_row,
+        0.f, 0.f, nullptr, nullptr, nullptr, nullptr, router_weights);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads, kQ8MinBlocks)
+    expert_gemm_q8_nvfp4_s4_combine_f16(const uint8_t* xq, const uint8_t* xq_scales,
+                                        const float* xq_outer, const uint8_t* weight,
+                                        const uint8_t* scales, const uint8_t* scale_base,
+                                        const float* global_scale, __half* out_f16,
+                                        const float* router_weights, const int* perm,
+                                        const int4* tiles, const int* group_counts, int n, int k,
+                                        int inputs_per_row) {
+    expert_gemm_q8<false, false, true, false, true>(
+        xq, xq_scales, xq_outer, weight, scales, scale_base, global_scale,
+        reinterpret_cast<__nv_bfloat16*>(out_f16), perm, tiles, group_counts, n, k, inputs_per_row,
+        0.f, 0.f, nullptr, nullptr, nullptr, nullptr, router_weights);
+}
+
 // Counts the NVFP4 group scales (`scales`, `count` pairs of E4M3 bytes, one
 // pair per 32-value block) for which `expert_gemm_q8_*` would not be exact
 // into `*bad`: a nonzero scale whose gap to the block's larger exponent field
@@ -2504,19 +3008,24 @@ constexpr int kMxfp6Shared = 3 * kMxfp6StageBytes + scale_slots<3>() * kMxfp6Sca
 static_assert(kMxfp6Shared <= 50176, "MXFP6 BF16 GEMM fits 2 CTAs/SM");
 static_assert(kTileT * kOutStride * 2 <= kMxfp6Shared, "epilogue staging fits");
 
-template <bool kSwiglu>
+template <bool kSwiglu, bool kCombine = false>
 __device__ void expert_gemm_mxfp6_impl(
     const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w_lo4,
     const uint8_t* __restrict__ w_hi2, const uint8_t* __restrict__ scales,
     __nv_bfloat16* __restrict__ out, const int* __restrict__ perm, const int4* __restrict__ tiles,
     const int* __restrict__ group_counts, int n, int k, int inputs_per_row, float gate_softcap,
-    float up_softcap) {
+    float up_softcap, float* __restrict__ out_f32 = nullptr,
+    const float* __restrict__ router_weights = nullptr) {
     constexpr int kStages = 3;
     const int tile_count = group_counts[0];
     const int n0 = blockIdx.x * kTileN;
     const int tid = threadIdx.x;
     if (int(blockIdx.y) == tile_count) {
-        nan_rows<kSwiglu>(out, perm, group_counts, n, n0);
+        if constexpr (kCombine) {
+            nan_rows_combine(out_f32, router_weights, perm, group_counts, n, n0);
+        } else {
+            nan_rows<kSwiglu>(out, perm, group_counts, n, n0);
+        }
         return;
     }
     if (int(blockIdx.y) > tile_count) {
@@ -2734,7 +3243,11 @@ __device__ void expert_gemm_mxfp6_impl(
         }
     }
     __syncthreads();
-    write_tile<kSwiglu>(staged, out, perm + start, count, n, n0, gate_softcap, up_softcap);
+    if constexpr (kCombine) {
+        write_tile_combine(staged, out_f32, router_weights, perm + start, count, n, n0);
+    } else {
+        write_tile<kSwiglu>(staged, out, perm + start, count, n, n0, gate_softcap, up_softcap);
+    }
 }
 
 // MXFP6 E2M3 (2-plane lo4 + hi2) FP8-activation GEMM: exact E2M3 -> E4M3 decode into
@@ -2745,20 +3258,25 @@ constexpr int kQMxfp6StageBytes = kMxfp6WeightBytes + kQTileT * kQRowBytes;
 constexpr int kQMxfp6Shared = kQMxfp6Stages * kQMxfp6StageBytes + kQMxfp6Slots * kQRows * kQSlotRow;
 static_assert(kQMxfp6Shared <= 50176, "MXFP6 quantized GEMM fits 2 CTAs/SM");
 
-template <bool kSwiglu>
+template <bool kSwiglu, bool kCombine = false>
 __device__ void expert_gemm_q_mxfp6_impl(
     const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xq_scales,
     const float* __restrict__ xq_outer, const uint8_t* __restrict__ w_lo4,
     const uint8_t* __restrict__ w_hi2, const uint8_t* __restrict__ scales,
     __nv_bfloat16* __restrict__ out, const int* __restrict__ perm, const int4* __restrict__ tiles,
     const int* __restrict__ group_counts, int n, int k, int inputs_per_row, float gate_softcap,
-    float up_softcap) {
+    float up_softcap, float* __restrict__ out_f32 = nullptr,
+    const float* __restrict__ router_weights = nullptr) {
     using F = QFormat<false>;
     const int tile_count = group_counts[0];
     const int n0 = blockIdx.x * kTileN;
     const int tid = threadIdx.x;
     if (int(blockIdx.y) == tile_count) {
-        nan_rows<kSwiglu>(out, perm, group_counts, n, n0);
+        if constexpr (kCombine) {
+            nan_rows_combine(out_f32, router_weights, perm, group_counts, n, n0);
+        } else {
+            nan_rows<kSwiglu>(out, perm, group_counts, n, n0);
+        }
         return;
     }
     if (int(blockIdx.y) > tile_count) {
@@ -3041,7 +3559,11 @@ __device__ void expert_gemm_q_mxfp6_impl(
         }
     }
     __syncthreads();
-    write_tile<kSwiglu>(staged, out, perm + start, count, n, n0, gate_softcap, up_softcap);
+    if constexpr (kCombine) {
+        write_tile_combine(staged, out_f32, router_weights, perm + start, count, n, n0);
+    } else {
+        write_tile<kSwiglu>(staged, out, perm + start, count, n, n0, gate_softcap, up_softcap);
+    }
 }
 
 }  // namespace
@@ -3064,6 +3586,16 @@ extern "C" __global__ void __launch_bounds__(kThreads, 2)
                                  inputs_per_row, gate_softcap, up_softcap);
 }
 
+extern "C" __global__ void __launch_bounds__(kThreads, 2)
+    expert_gemm_mxfp6_combine(const __nv_bfloat16* x, const uint8_t* w_lo4, const uint8_t* w_hi2,
+                              const uint8_t* scales, float* out_f32, const float* router_weights,
+                              const int* perm, const int4* tiles, const int* group_counts, int n,
+                              int k, int inputs_per_row) {
+    expert_gemm_mxfp6_impl<false, true>(x, w_lo4, w_hi2, scales, nullptr, perm, tiles,
+                                        group_counts, n, k, inputs_per_row, 0.f, 0.f, out_f32,
+                                        router_weights);
+}
+
 extern "C" __global__ void __launch_bounds__(kThreads, kQMxfp6MinBlocks)
     expert_gemm_q_mxfp6(const uint8_t* xq, const uint8_t* xq_scales, const float* xq_outer,
                         const uint8_t* w_lo4, const uint8_t* w_hi2, const uint8_t* scales,
@@ -3082,4 +3614,15 @@ extern "C" __global__ void __launch_bounds__(kThreads, kQMxfp6MinBlocks)
                                float gate_softcap, float up_softcap) {
     expert_gemm_q_mxfp6_impl<true>(xq, xq_scales, xq_outer, w_lo4, w_hi2, scales, out, perm, tiles,
                                    group_counts, n, k, inputs_per_row, gate_softcap, up_softcap);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads, kQMxfp6MinBlocks)
+    expert_gemm_q_mxfp6_combine(const uint8_t* xq, const uint8_t* xq_scales, const float* xq_outer,
+                                const uint8_t* w_lo4, const uint8_t* w_hi2, const uint8_t* scales,
+                                float* out_f32, const float* router_weights, const int* perm,
+                                const int4* tiles, const int* group_counts, int n, int k,
+                                int inputs_per_row) {
+    expert_gemm_q_mxfp6_impl<false, true>(xq, xq_scales, xq_outer, w_lo4, w_hi2, scales, nullptr,
+                                          perm, tiles, group_counts, n, k, inputs_per_row, 0.f, 0.f,
+                                          out_f32, router_weights);
 }
