@@ -58,6 +58,28 @@ struct Batch {
     int pdl;
 };
 
+__device__ __forceinline__ uint64_t evict_first_policy() {
+    uint64_t policy;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+}
+
+__device__ __forceinline__ uint4 load_weight_stream(const uint4* p, uint64_t policy) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(policy));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t load_scale_u16_stream(const uint16_t* p, uint64_t policy) {
+    uint16_t v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;"
+                 : "=h"(v)
+                 : "l"(p), "l"(policy));
+    return v;
+}
+
 // Streams weights and scales past L1: each byte is read once per step.
 __device__ __forceinline__ uint4 load_weight(const uint4* p) {
     uint4 v;
@@ -96,8 +118,8 @@ __device__ __forceinline__ float2 e2m1x2_to_float2(uint32_t byte) {
 #endif
 }
 
-__device__ __forceinline__ float e4m3_to_float(uint32_t byte) {
-    return __half2float(__half(__nv_cvt_fp8_to_halfraw(uint8_t(byte), __NV_E4M3)));
+__device__ __forceinline__ float2 e4m3x2_to_float2(uint32_t pair) {
+    return __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(uint16_t(pair), __NV_E4M3)));
 }
 
 // Sums 8 E2M1 weights in `w` times 8 BF16 inputs in `xv` into two F32 accumulators to
@@ -121,8 +143,9 @@ __device__ __forceinline__ void dot8_split(uint32_t w, uint4 xv, float& acc0, fl
 // inputs stored transposed in `xs` at chunk `p` (stride `kRowChunks` between the 4 uint4s).
 template <int kRowChunks>
 __device__ __forceinline__ float dot32(uint4 w, uint32_t s, const uint4* xs, int p) {
-    const float s0 = e4m3_to_float(s & 0xffu);
-    const float s1 = e4m3_to_float(s >> 8);
+    const float2 sc = e4m3x2_to_float2(s);
+    const float s0 = sc.x;
+    const float s1 = sc.y;
     float g0a = 0.f, g0b = 0.f;
     dot8_split(w.x, xs[p], g0a, g0b);
     dot8_split(w.y, xs[kRowChunks + p], g0a, g0b);
@@ -154,6 +177,40 @@ __device__ __forceinline__ void load_x_smem(const __nv_bfloat16* x_ptr, uint4* x
         if (u < kXUnits) {
             xs[(u & 3) * kRowChunks + (u >> 2)] = xv[i];
         }
+    }
+}
+
+// Reduces R per-lane row accumulators across a warp so lane r < R holds row r's sum.
+// For R == 4, packs rows into lane % 4 in 2 exchanges + 3 butterfly steps (7 shfls vs 20),
+// shared by gemv_nvfp4 and gemv_nvfp4_argmax to preserve bit-for-bit parity.
+template <int R>
+__device__ __forceinline__ float reduce_rows_warp(float (&acc)[R], int lane) {
+    if constexpr (R == 4) {
+        const float p0 = ((lane & 1) ? acc[1] : acc[0]) +
+                         __shfl_xor_sync(0xffffffffu, (lane & 1) ? acc[0] : acc[1], 1);
+        const float p1 = ((lane & 1) ? acc[3] : acc[2]) +
+                         __shfl_xor_sync(0xffffffffu, (lane & 1) ? acc[2] : acc[3], 1);
+        float mine = ((lane & 2) ? p1 : p0) +
+                     __shfl_xor_sync(0xffffffffu, (lane & 2) ? p0 : p1, 2);
+#pragma unroll
+        for (int offset = 16; offset >= 4; offset /= 2) {
+            mine += __shfl_xor_sync(0xffffffffu, mine, offset);
+        }
+        return mine;
+    } else {
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr) {
+#pragma unroll
+            for (int offset = 16; offset >= 1; offset /= 2) {
+                acc[rr] += __shfl_xor_sync(0xffffffffu, acc[rr], offset);
+            }
+        }
+        float mine = acc[0];
+#pragma unroll
+        for (int rr = 1; rr < R; ++rr) {
+            mine = lane == rr ? acc[rr] : mine;
+        }
+        return mine;
     }
 }
 
@@ -221,18 +278,7 @@ __device__ void gemv_nvfp4(const Batch& b, uint4* xs) {
             }
         }
     }
-#pragma unroll
-    for (int rr = 0; rr < R; ++rr) {
-#pragma unroll
-        for (int offset = 16; offset >= 1; offset /= 2) {
-            acc[rr] += __shfl_xor_sync(0xffffffffu, acc[rr], offset);
-        }
-    }
-    float mine = acc[0];
-#pragma unroll
-    for (int rr = 1; rr < R; ++rr) {
-        mine = lane == rr ? acc[rr] : mine;
-    }
+    const float mine = reduce_rows_warp<R>(acc, lane);
     const int row = row0 + lane;
     if (lane < R && row < seg.rows) {
         seg.out[row] = __float2bfloat16_rn(outer * mine);
@@ -259,6 +305,7 @@ __device__ void gemv_nvfp4_argmax(const uint8_t* weight, const uint8_t* scales,
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
     const int total_tiles = (vocab + kRowsPerBlock - 1) / kRowsPerBlock;
+    const uint64_t policy = evict_first_policy();
 
     // Preload the block's first tile of read-only weights and scales before pdl_wait.
     int tile = int(blockIdx.x);
@@ -272,8 +319,8 @@ __device__ void gemv_nvfp4_argmax(const uint8_t* weight, const uint8_t* scales,
 #pragma unroll
         for (int v = 0; v < V; ++v) {
             const int j = v * 32 + lane;
-            wv[v] = load_weight(w + j);
-            sv[v] = load_scale_u16(sc + j);
+            wv[v] = load_weight_stream(w + j, policy);
+            sv[v] = load_scale_u16_stream(sc + j, policy);
         }
         outer = lane < R ? load_outer(outer_ptr + row0 + lane) : 0.f;
     }
@@ -304,18 +351,7 @@ __device__ void gemv_nvfp4_argmax(const uint8_t* weight, const uint8_t* scales,
                 }
             }
         }
-#pragma unroll
-        for (int rr = 0; rr < R; ++rr) {
-#pragma unroll
-            for (int offset = 16; offset >= 1; offset /= 2) {
-                acc[rr] += __shfl_xor_sync(0xffffffffu, acc[rr], offset);
-            }
-        }
-        float mine = acc[0];
-#pragma unroll
-        for (int rr = 1; rr < R; ++rr) {
-            mine = lane == rr ? acc[rr] : mine;
-        }
+        const float mine = reduce_rows_warp<R>(acc, lane);
         const int row = row0 + lane;
         if (lane < R && row < vocab) {
             const float v = __bfloat162float(__float2bfloat16_rn(outer * mine));
@@ -333,8 +369,8 @@ __device__ void gemv_nvfp4_argmax(const uint8_t* weight, const uint8_t* scales,
 #pragma unroll
             for (int v = 0; v < V; ++v) {
                 const int j = v * 32 + lane;
-                wv[v] = load_weight(w + j);
-                sv[v] = load_scale_u16(sc + j);
+                wv[v] = load_weight_stream(w + j, policy);
+                sv[v] = load_scale_u16_stream(sc + j, policy);
             }
             outer = lane < R ? load_outer(outer_ptr + row0 + lane) : 0.f;
         }

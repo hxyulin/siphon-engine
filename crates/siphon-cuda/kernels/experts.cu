@@ -201,12 +201,21 @@ struct WarpRows {
         }
     }
 
-    __device__ __forceinline__ void load(int i, int lane) {
-        const int chunk = lane + 32 * i;
-        const uint8_t* sp = sr + (kScale4 ? chunk : (kFp4 ? 2 * chunk : chunk / 2));
-        w[i] = known ? load_stream(wr + 16 * chunk, policy) : make_uint4(0, 0, 0, 0);
-        s[i] = !known ? 0
-                      : (kFp4 && !kScale4) ? load_stream_u16(sp, policy) : load_stream_u8(sp, policy);
+    // Stream all weight chunks before all scale chunks so each warp issues two contiguous
+    // bursts instead of bouncing GDDR7 row buffers between the weight and scale tensors.
+    __device__ __forceinline__ void load_all(int lane) {
+#pragma unroll
+        for (int i = 0; i < kChunks; ++i) {
+            const int chunk = lane + 32 * i;
+            w[i] = known ? load_stream(wr + 16 * chunk, policy) : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int i = 0; i < kChunks; ++i) {
+            const int chunk = lane + 32 * i;
+            const uint8_t* sp = sr + (kScale4 ? chunk : (kFp4 ? 2 * chunk : chunk / 2));
+            s[i] = !known ? 0
+                          : (kFp4 && !kScale4) ? load_stream_u16(sp, policy) : load_stream_u8(sp, policy);
+        }
     }
 
     // The rows' dot products with the BF16 input `x` (kK values), before the global scale:
@@ -288,6 +297,15 @@ __device__ __forceinline__ uint32_t load_acquire(const uint32_t* p) {
 
 __device__ __forceinline__ void red_inc_release(uint32_t* p) {
     asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(p) : "memory");
+}
+#else
+__device__ __forceinline__ void fence_acquire_gpu() {
+    asm volatile("fence.acquire.gpu;" ::: "memory");
+}
+
+__device__ __forceinline__ void atom_inc_release(uint32_t* p) {
+    uint32_t old;
+    asm volatile("atom.release.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(p) : "memory");
 }
 #endif
 
@@ -388,10 +406,7 @@ __device__ __forceinline__ void expert_matvec(const __nv_bfloat16* x, const int3
         return;
     }
     WarpRows<kFp4, kK, kScale4> rows(weight, scales, expert, true, n, row0, scale_base);
-#pragma unroll
-    for (int i = 0; i < kChunks; ++i) {
-        rows.load(i, lane);
-    }
+    rows.load_all(lane);
     const unsigned input = inputs_per_row == 1 ? pair / 8 : pair;
     float result = rows.dot(x + size_t(input) * kK, lane);
     if (lane < G::kRows) {
@@ -441,10 +456,7 @@ __device__ __forceinline__ void expert_mlp(const __nv_bfloat16* x, const int32_t
             const int expert = indices[pair];
             const bool known = expert >= 0 && expert < experts;
             WarpRows<kFp4, kK13, kScale4> rows(w13, s13, expert, known, kN13, row0, s13_base);
-#pragma unroll
-            for (int i = 0; i < kChunks; ++i) {
-                rows.load(i, lane);
-            }
+            rows.load_all(lane);
             float result = rows.dot(x + size_t(pair / 8) * kK13, lane);
             if (known) {
                 result *= output_scale(kFp4, g13, expert);
@@ -462,8 +474,7 @@ __device__ __forceinline__ void expert_mlp(const __nv_bfloat16* x, const int32_t
 #if SIPHON_SM89
                 red_inc_release(&sync[1 + pair]);
 #else
-                __threadfence();
-                atomicAdd(&sync[1 + pair], 1u);
+                atom_inc_release(&sync[1 + pair]);
 #endif
             }
         } else {
@@ -482,18 +493,15 @@ __device__ __forceinline__ void expert_mlp(const __nv_bfloat16* x, const int32_t
                 (void)load_acquire(&sync[1 + pair]);
 #else
                 // With the barrier below, orders the block's activation loads after the
-                // count, and so after the stores the count covers.
-                __threadfence();
+                // release-incremented count, and so after the stores the count covers.
+                fence_acquire_gpu();
 #endif
             }
             __syncthreads();
             // Loading weights before the wait was slower: 27.0 us instead of 24.6 per NVFP4
             // layer visit with all nine chunks.
             WarpRows<kFp4, kK2, kScale4> rows(w2, s2, expert, known, n2, row0, s2_base);
-#pragma unroll
-            for (int i = 0; i < kChunks; ++i) {
-                rows.load(i, lane);
-            }
+            rows.load_all(lane);
             float result = rows.dot(act + size_t(pair) * kK2, lane);
             if (lane < G2::kRows) {
                 result = known ? result * output_scale(kFp4, g2, expert) : kNan;
@@ -515,8 +523,7 @@ __device__ __forceinline__ void expert_mlp(const __nv_bfloat16* x, const int32_t
 #if SIPHON_SM89
                         red_inc_release(count);
 #else
-                        __threadfence();
-                        atomicAdd(count, 1u);
+                        atom_inc_release(count);
 #endif
                     } else {
                         while (load_relaxed(count) < unsigned(pairs) - 1) {
@@ -525,7 +532,7 @@ __device__ __forceinline__ void expert_mlp(const __nv_bfloat16* x, const int32_t
 #if SIPHON_SM89
                         (void)load_acquire(count);
 #else
-                        __threadfence();
+                        fence_acquire_gpu();
 #endif
                         *count = 0;
                     }

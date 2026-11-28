@@ -59,12 +59,19 @@ struct Batch {
     int pdl;
 };
 
-// Streams weights past L1: each byte is read once per step.
-__device__ __forceinline__ uint4 load_weight(const uint4* p) {
+__device__ __forceinline__ uint64_t evict_first_policy() {
+    uint64_t policy;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+}
+
+// Streams weights past L1 and marks L2 evict-first so consumed dense weights do not evict
+// prefetched next-kernel weights or KV cache.
+__device__ __forceinline__ uint4 load_weight(const uint4* p, uint64_t policy) {
     uint4 v;
-    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(p));
+                 : "l"(p), "l"(policy));
     return v;
 }
 
@@ -112,6 +119,47 @@ __device__ __forceinline__ float dot4(uint32_t w, uint32_t x01, uint32_t x23, fl
 // 2.756 ms at context 0 and 3.261 instead of 3.286 ms at 32K.
 __device__ __forceinline__ int x_slot(int u) { return u ^ ((u >> 3) & 1); }
 
+// Pinned E4M3x2 -> F16x2 conversion (volatile prevents ptxas from sinking it past pdl_wait
+// without adding a memory clobber).
+__device__ __forceinline__ uint32_t cvt_e4m3x2_h2_pin(uint32_t pair) {
+    uint32_t out;
+    asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(uint16_t(pair)));
+    return out;
+}
+
+__device__ __forceinline__ float dot4_h2(uint32_t a_bits, uint32_t b_bits,
+                                         uint32_t x01, uint32_t x23, float acc) {
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&a_bits));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&b_bits));
+    acc = fmaf(a.x, lo(x01), acc);
+    acc = fmaf(a.y, hi(x01), acc);
+    acc = fmaf(b.x, lo(x23), acc);
+    acc = fmaf(b.y, hi(x23), acc);
+    return acc;
+}
+
+__device__ __forceinline__ float dot16_h2(const uint32_t (&h)[8], const uint4* xs, int seg,
+                                          float acc) {
+    const uint4 x0 = xs[x_slot(2 * seg)];
+    const uint4 x1 = xs[x_slot(2 * seg + 1)];
+    acc = dot4_h2(h[0], h[1], x0.x, x0.y, acc);
+    acc = dot4_h2(h[2], h[3], x0.z, x0.w, acc);
+    acc = dot4_h2(h[4], h[5], x1.x, x1.y, acc);
+    acc = dot4_h2(h[6], h[7], x1.z, x1.w, acc);
+    return acc;
+}
+
+__device__ __forceinline__ void pre_cvt_chunk(uint4 w, uint32_t (&h)[8]) {
+    h[0] = cvt_e4m3x2_h2_pin(w.x & 0xffffu);
+    h[1] = cvt_e4m3x2_h2_pin(w.x >> 16);
+    h[2] = cvt_e4m3x2_h2_pin(w.y & 0xffffu);
+    h[3] = cvt_e4m3x2_h2_pin(w.y >> 16);
+    h[4] = cvt_e4m3x2_h2_pin(w.z & 0xffffu);
+    h[5] = cvt_e4m3x2_h2_pin(w.z >> 16);
+    h[6] = cvt_e4m3x2_h2_pin(w.w & 0xffffu);
+    h[7] = cvt_e4m3x2_h2_pin(w.w >> 16);
+}
+
 // acc + dot(16 E4M3 weights, the 16 BF16 inputs of segment `seg` of `xs`, units 2 seg and
 // 2 seg + 1).
 __device__ __forceinline__ float dot16(uint4 w, const uint4* xs, int seg, float acc) {
@@ -143,15 +191,26 @@ __device__ void gemv_fp8(const Batch& b, __nv_bfloat16* x_smem) {
     const int warp = threadIdx.x / 32;
     const int row0 = (int(blockIdx.x) - block_begin) * kRowsPerBlock + warp * R;
     const auto* w = reinterpret_cast<const uint4*>(seg.w + size_t(row0) * K);
+    const uint64_t policy = evict_first_policy();
 
+    // Pre-convert the first 5 weight chunks to F16x2 before pdl_wait (fits within the
+    // 64-register budget of gemv_fp8_k2304 with zero spills).
+    constexpr int kPre = (V == 9) ? 5 : 0;
     uint4 wv[V];
 #pragma unroll
     for (int v = 0; v < V; ++v) {
-        wv[v] = load_weight(w + v * 32 + lane);
+        wv[v] = load_weight(w + v * 32 + lane, policy);
     }
     // Lane r < R loads the scale of row r; padding rows have scales too.
     const float scale =
         lane < R ? load_scale(static_cast<const float*>(seg.scale) + row0 + lane) : 0.f;
+    uint32_t wh[kPre > 0 ? kPre : 1][8];
+    if constexpr (kPre > 0) {
+#pragma unroll
+        for (int v = 0; v < kPre; ++v) {
+            pre_cvt_chunk(wv[v], wh[v]);
+        }
+    }
 
     // Triggering before the wait cost 50 us per step: the next kernel's blocks then take
     // SM slots while this one still needs them. ptxas moves read-only loads freely across
@@ -189,7 +248,9 @@ __device__ void gemv_fp8(const Batch& b, __nv_bfloat16* x_smem) {
     for (int v = 0; v < V; ++v) {
         const int j = v * 32 + lane;
         const int r = j / kRowVecs;
-        const float d = dot16(wv[v], xs, j - r * kRowVecs, 0.f);
+        const float d = (kPre > 0 && v < kPre)
+                            ? dot16_h2(wh[v < kPre ? v : 0], xs, j - r * kRowVecs, 0.f)
+                            : dot16(wv[v], xs, j - r * kRowVecs, 0.f);
 #pragma unroll
         for (int rr = 0; rr < R; ++rr) {
             // Rows this load touches: the select folds away where r is known.
@@ -243,11 +304,12 @@ __device__ void gemv_mxfp8(const Batch& b, __nv_bfloat16* x_smem) {
     const int warp = threadIdx.x / 32;
     const int row0 = (int(blockIdx.x) - block_begin) * kRowsPerBlock + warp * R;
     const auto* w = reinterpret_cast<const uint4*>(seg.w + size_t(row0) * K);
+    const uint64_t policy = evict_first_policy();
 
     uint4 wv[V];
 #pragma unroll
     for (int v = 0; v < V; ++v) {
-        wv[v] = load_weight(w + v * 32 + lane);
+        wv[v] = load_weight(w + v * 32 + lane, policy);
     }
     // Coalesced loads of both rows' UE8M0 scales (192 bytes = 48 u32 words for K = 3072):
     // sc0 holds words 0..31, sc1 holds words 32..kWarpScaleWords-1. Padding rows have scales.
@@ -256,6 +318,26 @@ __device__ void gemv_mxfp8(const Batch& b, __nv_bfloat16* x_smem) {
     const uint32_t sc0 = lane < kWarpScaleWords ? load_scale_u32(s_ptr + lane) : 0u;
     const uint32_t sc1 =
         lane + 32 < kWarpScaleWords ? load_scale_u32(s_ptr + 32 + lane) : 0u;
+
+    // Pre-convert all weight chunks to F16x2 and pre-shuffle UE8M0 scales during the PDL
+    // lead window before pdl_wait so the post-wait critical path only runs FMA + reduction.
+    uint32_t wh[V][8];
+#pragma unroll
+    for (int v = 0; v < V; ++v) {
+        pre_cvt_chunk(wv[v], wh[v]);
+    }
+    const int lane_word = lane >> 3;
+    const int byte_shift = ((lane >> 1) & 3) * 8;
+    float sc_f[V];
+#pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const int word_base = v * 4;
+        const uint32_t word =
+            word_base < 32
+                ? __shfl_sync(0xffffffffu, sc0, word_base + lane_word)
+                : __shfl_sync(0xffffffffu, sc1, (word_base - 32) + lane_word);
+        sc_f[v] = e8m0((word >> byte_shift) & 0xffu);
+    }
 
     if (b.pdl) {
         pdl_wait();
@@ -285,20 +367,12 @@ __device__ void gemv_mxfp8(const Batch& b, __nv_bfloat16* x_smem) {
     __syncthreads();
 
     float acc[R] = {};
-    const int lane_word = lane >> 3;
-    const int byte_shift = ((lane >> 1) & 3) * 8;
 #pragma unroll
     for (int v = 0; v < V; ++v) {
         const int r = v / kRowStripes;
         const int seg_base = (v % kRowStripes) * 32;
-        const int word_base = v * 4;
-        const float d = dot16(wv[v], xs, seg_base + lane, 0.f);
-        const uint32_t word =
-            word_base < 32
-                ? __shfl_sync(0xffffffffu, sc0, word_base + lane_word)
-                : __shfl_sync(0xffffffffu, sc1, (word_base - 32) + lane_word);
-        const float scale = e8m0((word >> byte_shift) & 0xffu);
-        acc[r] = fmaf(scale, d, acc[r]);
+        const float d = dot16_h2(wh[v], xs, seg_base + lane, 0.f);
+        acc[r] = fmaf(sc_f[v], d, acc[r]);
     }
 #pragma unroll
     for (int rr = 0; rr < R; ++rr) {
@@ -420,15 +494,61 @@ struct Batch {
     int count;
     int m;
     int k;
+    int pdl;
+};
+
+struct SplitKBatch {
+    Product p[kMaxProducts];
+    float* partials;
+    uint32_t* counters;
+    int count;
+    int m;
+    int k;
+    int pdl;
+};
+
+struct QuantItem {
+    const __nv_bfloat16* x;
+    uint8_t* values;
+    uint8_t* scales;
+};
+
+struct QuantBatch {
+    QuantItem item[kMaxProducts];
+    int count;
+    int rows;
+    int k;
+    int pdl;
 };
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
 
+__device__ __forceinline__ uint64_t evict_first_policy() {
+#if SIPHON_SM89
+    return 0ull;
+#else
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+#endif
+}
+
 __device__ __forceinline__ void cp_async16(uint32_t dst, const void* src, bool valid) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src),
                  "r"(valid ? 16 : 0));
+}
+
+__device__ __forceinline__ void cp_async16_evict(uint32_t dst, const void* src, bool valid,
+                                                 uint64_t policy) {
+#if SIPHON_SM89
+    (void)policy;
+    cp_async16(dst, src, valid);
+#else
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;" ::"r"(dst),
+                 "l"(src), "r"(valid ? 16 : 0), "l"(policy));
+#endif
 }
 
 __device__ __forceinline__ void cp_async4(uint32_t dst, const void* src, bool valid) {
@@ -513,7 +633,12 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
     constexpr int kStageA = kBm * kBk;
     constexpr int kStageB = kBn * kBk;
     constexpr int kStageScales = kBm * 4;
-    constexpr int kStage = kStageA + kStageB + kStageScales;
+    // Stage MXFP8 B scales in shared memory whenever it does not reduce occupancy (128x128,
+    // 64x128, 32x64 fit their target CTA/SM budget; 64x64 keeps 49,920 B for 2 CTAs/SM and
+    // software-pipelines B scales 1 stage ahead in registers).
+    constexpr bool kStageBScales = kBlockScaleB && !(kBm == 64 && kBn == 64);
+    constexpr int kStageScalesB = kStageBScales ? kBn * 4 : 0;
+    constexpr int kStage = kStageA + kStageB + kStageScales + kStageScalesB;
     constexpr int kSmemBytes = kStages * kStage;
     constexpr int kCopyRows = kThreads / 8;
     constexpr int kLoadsA = kBm / kCopyRows;
@@ -523,6 +648,7 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
                   "whole 16 x 16 warp slices");
     static_assert(kBm % kCopyRows == 0 && kBn % kCopyRows == 0, "threads share copies evenly");
     static_assert(kThreads >= kBm, "one thread per A row for scale copies");
+    static_assert(!kStageBScales || kThreads >= kBn, "one thread per B row for scale copies");
 
     const int block = blockIdx.x;
     int s = 0;
@@ -572,9 +698,36 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
     const bool scale_ok = tid < kBm && m0 + tid < m;
     const uint8_t* scale_src = p.x_scale + size_t(scale_ok ? m0 + tid : 0) * (k / 32);
 #endif
+    const bool b_scale_ok = kStageBScales && tid < kBn && n0 + tid < n;
+    const uint8_t* b_scale_src =
+        kStageBScales
+            ? static_cast<const uint8_t*>(p.w_scale) + size_t(b_scale_ok ? n0 + tid : 0) * (k / 32)
+            : nullptr;
 
     const uint32_t smem0 = smem_addr(smem);
-    auto load = [&](int stage, int step) {
+    const bool evict_b = m <= kBm;
+    const uint64_t b_policy = evict_b ? evict_first_policy() : 0ull;
+    auto load_b = [&](int stage, int step) {
+        const uint32_t base = smem0 + stage * kStage;
+        const int k0 = step * kBk;
+#pragma unroll
+        for (int i = 0; i < kLoadsB; ++i) {
+            const bool live = (b_live >> i) & 1;
+            const void* src = (live ? b_base + i * copy_stride : p.w) + k0;
+            if (evict_b) {
+                cp_async16_evict(base + kStageA + b_dst[i], src, live, b_policy);
+            } else {
+                cp_async16(base + kStageA + b_dst[i], src, live);
+            }
+        }
+        if constexpr (kStageBScales) {
+            if (tid < kBn) {
+                cp_async4(base + kStageA + kStageB + kStageScales + 4 * tid,
+                          b_scale_src + step * 4, b_scale_ok);
+            }
+        }
+    };
+    auto load_a = [&](int stage, int step) {
         const uint32_t base = smem0 + stage * kStage;
         const int k0 = step * kBk;
 #pragma unroll
@@ -582,17 +735,15 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
             const bool live = (a_live >> i) & 1;
             cp_async16(base + a_dst[i], (live ? a_base + i * copy_stride : p.x) + k0, live);
         }
-#pragma unroll
-        for (int i = 0; i < kLoadsB; ++i) {
-            const bool live = (b_live >> i) & 1;
-            cp_async16(base + kStageA + b_dst[i], (live ? b_base + i * copy_stride : p.w) + k0,
-                       live);
-        }
 #if !SIPHON_SM89
         if (tid < kBm) {
             cp_async4(base + kStageA + kStageB + 4 * tid, scale_src + step * 4, scale_ok);
         }
 #endif
+    };
+    auto load = [&](int stage, int step) {
+        load_a(stage, step);
+        load_b(stage, step);
     };
 
     // ldmatrix rows of this lane: x rows lane % 16, chunk lane / 16 of each 16-row
@@ -606,12 +757,56 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
 
     float acc[kMi][kNi][4] = {};
     const int steps = k / kBk;
-#pragma unroll
-    for (int st = 0; st < kStages - 1; ++st) {
-        if (st < steps) {
-            load(st, st);
+    if (b.pdl) {
+        if (steps > 0) {
+            load_b(0, 0);
+        }
+        pdl_wait();
+        pdl_trigger();
+        if (steps > 0) {
+            load_a(0, 0);
         }
         cp_async_commit();
+#pragma unroll
+        for (int st = 1; st < kStages - 1; ++st) {
+            if (st < steps) {
+                load(st, st);
+            }
+            cp_async_commit();
+        }
+    } else {
+        pdl_trigger();
+#pragma unroll
+        for (int st = 0; st < kStages - 1; ++st) {
+            if (st < steps) {
+                load(st, st);
+            }
+            cp_async_commit();
+        }
+    }
+
+    // For unstaged MXFP8 (64x64, keeping 49,920 B for 2 CTAs/SM), software-pipeline `sb`
+    // one step ahead in registers so global scale loads overlap completely with the MMAs.
+    uint32_t sb_pipe[kNi] = {};
+    auto prefetch_sb = [&](uint32_t (&dst)[kNi], int step) {
+        if constexpr (kBlockScaleB && !kStageBScales) {
+            const auto* b_scales = static_cast<const uint8_t*>(p.w_scale);
+            const size_t scale_stride = size_t(k / 32);
+            const int g = lane / 4;
+#pragma unroll
+            for (int ni = 0; ni < kNi; ++ni) {
+                const int b_scale_row = n0 + wn * kWarpCols + ni * 8 + g;
+                dst[ni] = b_scale_row < n
+                              ? __ldg(reinterpret_cast<const uint32_t*>(
+                                    b_scales + size_t(b_scale_row) * scale_stride + step * 4))
+                              : 0x7f7f7f7fu;
+            }
+        }
+    };
+    if constexpr (kBlockScaleB && !kStageBScales) {
+        if (warp_active && steps > 0) {
+            prefetch_sb(sb_pipe, 0);
+        }
     }
 
     auto compute_stage = [&](int stage, int step) {
@@ -628,17 +823,22 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
         (void)step;
 #endif
         uint32_t sb[kNi] = {};
-        if constexpr (kBlockScaleB) {
-            const auto* b_scales = static_cast<const uint8_t*>(p.w_scale);
-            const size_t scale_stride = size_t(k / 32);
+        if constexpr (kStageBScales) {
+            const uint32_t* b_scales_s = reinterpret_cast<const uint32_t*>(
+                smem + stage * kStage + kStageA + kStageB + kStageScales);
             const int g = lane / 4;
 #pragma unroll
             for (int ni = 0; ni < kNi; ++ni) {
-                const int b_scale_row = n0 + wn * kWarpCols + ni * 8 + g;
-                sb[ni] = b_scale_row < n
-                             ? *reinterpret_cast<const uint32_t*>(
-                                   b_scales + size_t(b_scale_row) * scale_stride + step * 4)
-                             : 0x7f7f7f7fu;
+                const int local_col = wn * kWarpCols + ni * 8 + g;
+                sb[ni] = n0 + local_col < n ? b_scales_s[local_col] : 0x7f7f7f7fu;
+            }
+        } else if constexpr (kBlockScaleB) {
+#pragma unroll
+            for (int ni = 0; ni < kNi; ++ni) {
+                sb[ni] = sb_pipe[ni];
+            }
+            if (step + 1 < steps) {
+                prefetch_sb(sb_pipe, step + 1);
             }
         }
         // Double-buffer A and B fragments across the four k32 slices so ldmatrix latency
@@ -786,6 +986,334 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
                 }
             }
     }
+}
+
+// Deterministic split-K variant of gemm8::gemm for narrow batches (`m <= 64`) whose
+// `(m_tile, n_tile)` count under-fills the GPU (e.g. W_o's 36 tiles or QKV's 136 tiles on
+// 170 SMs). Each `(blockIdx.x, blockIdx.y)` computes a contiguous slice of K stages, stores
+// its register accumulators coalesced into `b.partials`, and the last split to arrive via
+// `atomicAdd(&b.counters[tile], 1)` sums all splits in fixed `0..split_k-1` order, resets
+// the counter to 0, applies scales and writes BF16 `out`. Zero extra launches, CUDA-graph safe.
+template <int kBm, int kBn, int kWarpsM, int kWarpsN, int kStages, bool kBlockScaleB>
+__device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
+#if SIPHON_SM89
+    (void)b;
+    (void)smem;
+    __trap();
+#else
+    constexpr int kThreads = 32 * kWarpsM * kWarpsN;
+    constexpr int kWarpRows = kBm / kWarpsM;
+    constexpr int kWarpCols = kBn / kWarpsN;
+    constexpr int kMi = kWarpRows / 16;
+    constexpr int kNi = kWarpCols / 8;
+    constexpr int kAcc = kMi * kNi;
+    constexpr int kStageA = kBm * kBk;
+    constexpr int kStageB = kBn * kBk;
+    constexpr int kStageScales = kBm * 4;
+    constexpr int kStageScalesB = kBlockScaleB ? kBn * 4 : 0;
+    constexpr int kStage = kStageA + kStageB + kStageScales + kStageScalesB;
+    constexpr int kCopyRows = kThreads / 8;
+    constexpr int kLoadsA = kBm / kCopyRows;
+    constexpr int kLoadsB = kBn / kCopyRows;
+    static_assert(!kBlockScaleB || kThreads >= kBn, "one thread per B row for scale copies");
+
+    const int block = int(blockIdx.x);
+    const int split_id = int(blockIdx.y);
+    const int split_k = int(gridDim.y);
+
+    int s = 0;
+    int tile_begin = 0;
+    while (s + 1 < b.count && block >= b.p[s].tile_end) {
+        tile_begin = b.p[s].tile_end;
+        ++s;
+    }
+    const Product& p = b.p[s];
+    const int m = b.m, n = p.n, k = b.k;
+    const int tiles_m = (m + kBm - 1) / kBm;
+    const int tile = block - tile_begin;
+    const int m0 = (tile % tiles_m) * kBm;
+    const int n0 = (tile / tiles_m) * kBn;
+
+    const int tid = threadIdx.x;
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int wn = warp % kWarpsN;
+    const int wm = warp / kWarpsN;
+    const bool warp_active = m0 + wm * kWarpRows < m && n0 + wn * kWarpCols < n;
+
+    const int chunk = tid % 8;
+    const int base_row = tid / 8;
+    uint32_t a_dst[kLoadsA];
+    uint32_t b_dst[kLoadsB];
+    uint32_t a_live = 0;
+    uint32_t b_live = 0;
+#pragma unroll
+    for (int i = 0; i < kLoadsA; ++i) {
+        const int row = base_row + kCopyRows * i;
+        a_dst[i] = offset(row, chunk);
+        a_live |= uint32_t(m0 + row < m) << i;
+    }
+#pragma unroll
+    for (int i = 0; i < kLoadsB; ++i) {
+        const int row = base_row + kCopyRows * i;
+        b_dst[i] = offset(row, chunk);
+        b_live |= uint32_t(n0 + row < n) << i;
+    }
+    const uint8_t* const a_base = p.x + size_t(m0 + base_row) * k + chunk * 16;
+    const uint8_t* const b_base = p.w + size_t(n0 + base_row) * k + chunk * 16;
+    const size_t copy_stride = size_t(kCopyRows) * k;
+    const bool scale_ok = tid < kBm && m0 + tid < m;
+    const uint8_t* scale_src = p.x_scale + size_t(scale_ok ? m0 + tid : 0) * (k / 32);
+    const bool b_scale_ok = kBlockScaleB && tid < kBn && n0 + tid < n;
+    const uint8_t* b_scale_src =
+        kBlockScaleB
+            ? static_cast<const uint8_t*>(p.w_scale) + size_t(b_scale_ok ? n0 + tid : 0) * (k / 32)
+            : nullptr;
+
+    const uint32_t smem0 = smem_addr(smem);
+    const uint64_t b_policy = evict_first_policy();
+    auto load_b = [&](int stage, int step) {
+        const uint32_t base = smem0 + stage * kStage;
+        const int k0 = step * kBk;
+#pragma unroll
+        for (int i = 0; i < kLoadsB; ++i) {
+            const bool live = (b_live >> i) & 1;
+            cp_async16_evict(base + kStageA + b_dst[i],
+                             (live ? b_base + i * copy_stride : p.w) + k0, live, b_policy);
+        }
+        if constexpr (kBlockScaleB) {
+            if (tid < kBn) {
+                cp_async4(base + kStageA + kStageB + kStageScales + 4 * tid,
+                          b_scale_src + step * 4, b_scale_ok);
+            }
+        }
+    };
+    auto load_a = [&](int stage, int step) {
+        const uint32_t base = smem0 + stage * kStage;
+        const int k0 = step * kBk;
+#pragma unroll
+        for (int i = 0; i < kLoadsA; ++i) {
+            const bool live = (a_live >> i) & 1;
+            cp_async16(base + a_dst[i], (live ? a_base + i * copy_stride : p.x) + k0, live);
+        }
+        if (tid < kBm) {
+            cp_async4(base + kStageA + kStageB + 4 * tid, scale_src + step * 4, scale_ok);
+        }
+    };
+    auto load = [&](int stage, int step) {
+        load_a(stage, step);
+        load_b(stage, step);
+    };
+
+    const int a_row = wm * kWarpRows + lane % 16;
+    const int b_row = wn * kWarpCols + lane % 8 + lane / 16 * 8;
+    const int scale_row = wm * kWarpRows + lane / 4 + 8 * (lane % 2);
+
+    const int total_steps = k / kBk;
+    const int step_begin = (total_steps * split_id) / split_k;
+    const int step_end = (total_steps * (split_id + 1)) / split_k;
+    const int local_steps = step_end - step_begin;
+
+    float acc[kMi][kNi][4] = {};
+    if (b.pdl) {
+        if (local_steps > 0) {
+            load_b(0, step_begin);
+        }
+        pdl_wait();
+        pdl_trigger();
+        if (local_steps > 0) {
+            load_a(0, step_begin);
+        }
+        cp_async_commit();
+#pragma unroll
+        for (int st = 1; st < kStages - 1; ++st) {
+            if (st < local_steps) {
+                load(st, step_begin + st);
+            }
+            cp_async_commit();
+        }
+    } else {
+        pdl_trigger();
+#pragma unroll
+        for (int st = 0; st < kStages - 1; ++st) {
+            if (st < local_steps) {
+                load(st, step_begin + st);
+            }
+            cp_async_commit();
+        }
+    }
+
+    auto compute_stage = [&](int stage, int step) {
+        const uint32_t base = smem0 + stage * kStage;
+        uint32_t sa[kMi] = {};
+        const uint32_t* scales =
+            reinterpret_cast<const uint32_t*>(smem + stage * kStage + kStageA + kStageB);
+#pragma unroll
+        for (int mi = 0; mi < kMi; ++mi) {
+            sa[mi] = scales[scale_row + 16 * mi];
+        }
+        uint32_t sb[kNi] = {};
+        if constexpr (kBlockScaleB) {
+            const uint32_t* b_scales_s = reinterpret_cast<const uint32_t*>(
+                smem + stage * kStage + kStageA + kStageB + kStageScales);
+            const int g = lane / 4;
+#pragma unroll
+            for (int ni = 0; ni < kNi; ++ni) {
+                const int local_col = wn * kWarpCols + ni * 8 + g;
+                sb[ni] = n0 + local_col < n ? b_scales_s[local_col] : 0x7f7f7f7fu;
+            }
+        }
+        auto load_bf = [&](uint32_t (&bf)[kNi][2], int kk_idx) {
+#pragma unroll
+            for (int nj = 0; nj < kNi; nj += 2) {
+                uint32_t r[4];
+                ldmatrix_x4(r, base + kStageA + offset(b_row + nj * 8, 2 * kk_idx + lane / 8 % 2));
+                bf[nj][0] = r[0];
+                bf[nj][1] = r[1];
+                bf[nj + 1][0] = r[2];
+                bf[nj + 1][1] = r[3];
+            }
+        };
+        auto load_af = [&](uint32_t (&af)[kMi][4], int kk_idx) {
+#pragma unroll
+            for (int mi = 0; mi < kMi; ++mi) {
+                ldmatrix_x4(af[mi], base + offset(a_row + mi * 16, 2 * kk_idx + lane / 16));
+            }
+        };
+        uint32_t bf[2][kNi][2];
+        uint32_t af[2][kMi][4];
+        load_bf(bf[0], 0);
+        load_af(af[0], 0);
+        auto run_k = [&](auto tag) {
+            constexpr int kK = decltype(tag)::value;
+            constexpr int cur = kK & 1;
+            constexpr int nxt = cur ^ 1;
+            if constexpr (kK + 1 < 4) {
+                load_bf(bf[nxt], kK + 1);
+                load_af(af[nxt], kK + 1);
+            }
+#pragma unroll
+            for (int mi = 0; mi < kMi; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < kNi; ++ni) {
+                    mma<kK, kBlockScaleB>(acc[mi][ni], af[cur][mi], bf[cur][ni][0], bf[cur][ni][1],
+                                          sa[mi], kBlockScaleB ? sb[ni] : 0x7f7f7f7fu);
+                }
+            }
+        };
+        run_k(KTag<0>{});
+        run_k(KTag<1>{});
+        run_k(KTag<2>{});
+        run_k(KTag<3>{});
+    };
+
+    for (int ls0 = 0; ls0 < local_steps; ls0 += kStages) {
+#pragma unroll
+        for (int st = 0; st < kStages; ++st) {
+            const int ls = ls0 + st;
+            if (ls < local_steps) {
+                cp_async_wait<kStages - 2>();
+                __syncthreads();
+                const int next = ls + kStages - 1;
+                if (next < local_steps) {
+                    load((st + kStages - 1) % kStages, step_begin + next);
+                }
+                cp_async_commit();
+                if (warp_active) {
+                    compute_stage(st, step_begin + ls);
+                }
+            }
+        }
+    }
+
+    auto* partials4 = reinterpret_cast<float4*>(b.partials);
+    const size_t my_slot = size_t(block) * split_k + split_id;
+    float4* my_dst = partials4 + my_slot * (kThreads * kAcc);
+    if (warp_active) {
+#pragma unroll
+        for (int mi = 0; mi < kMi; ++mi) {
+#pragma unroll
+            for (int ni = 0; ni < kNi; ++ni) {
+                my_dst[(mi * kNi + ni) * kThreads + tid] =
+                    make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]);
+            }
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    __shared__ int sm_last;
+    if (tid == 0) {
+        const uint32_t done = atomicAdd(&b.counters[block], 1u);
+        sm_last = (done == uint32_t(split_k - 1)) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!sm_last) {
+        return;
+    }
+    if (tid == 0) {
+        b.counters[block] = 0u;
+    }
+    if (!warp_active) {
+        return;
+    }
+
+    float sum[kMi][kNi][4] = {};
+    for (int sid = 0; sid < split_k; ++sid) {
+        const float4* sp = partials4 + (size_t(block) * split_k + sid) * (kThreads * kAcc);
+#pragma unroll
+        for (int mi = 0; mi < kMi; ++mi) {
+#pragma unroll
+            for (int ni = 0; ni < kNi; ++ni) {
+                const float4 v =
+                    (sid == split_id)
+                        ? make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2],
+                                      acc[mi][ni][3])
+                        : sp[(mi * kNi + ni) * kThreads + tid];
+                sum[mi][ni][0] += v.x;
+                sum[mi][ni][1] += v.y;
+                sum[mi][ni][2] += v.z;
+                sum[mi][ni][3] += v.w;
+            }
+        }
+    }
+
+    const int g = lane / 4, t = lane % 4;
+#pragma unroll
+    for (int ni = 0; ni < kNi; ++ni) {
+        const int col = n0 + wn * kWarpCols + ni * 8 + 2 * t;
+        if (col >= n) {
+            continue;
+        }
+        const bool second = col + 1 < n;
+        float s0 = 1.f;
+        float s1 = 1.f;
+        if constexpr (!kBlockScaleB) {
+            const auto* w_scale_f32 = static_cast<const float*>(p.w_scale);
+            s0 = w_scale_f32[col];
+            s1 = second ? w_scale_f32[col + 1] : 0.f;
+        }
+#pragma unroll
+        for (int mi = 0; mi < kMi; ++mi)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = m0 + wm * kWarpRows + mi * 16 + g + 8 * h;
+                if (row >= m) {
+                    continue;
+                }
+                __nv_bfloat16* dst_row = p.out + size_t(row) * n + col;
+                const float v0 = sum[mi][ni][2 * h] * s0;
+                const float v1 = sum[mi][ni][2 * h + 1] * s1;
+                if (second && n % 2 == 0) {
+                    *reinterpret_cast<__nv_bfloat162*>(dst_row) = __floats2bfloat162_rn(v0, v1);
+                } else {
+                    dst_row[0] = __float2bfloat16_rn(v0);
+                    if (second) {
+                        dst_row[1] = __float2bfloat16_rn(v1);
+                    }
+                }
+            }
+    }
+#endif
 }
 
 __device__ __forceinline__ bool argmax_better(float a, int ia, float b, int ib) {
@@ -1044,6 +1572,12 @@ extern "C" __global__ void __launch_bounds__(256, 1)
     gemm8::gemm<128, 128, 2, 4, 3, false>(batch, gemm8_smem);
 }
 
+extern "C" __global__ void __launch_bounds__(256, 1)
+    gemm_fp8_64x128(const __grid_constant__ gemm8::Batch batch) {
+    extern __shared__ __align__(16) uint8_t gemm8_smem[];
+    gemm8::gemm<64, 128, 2, 4, 3, false>(batch, gemm8_smem);
+}
+
 extern "C" __global__ void __launch_bounds__(128, 2)
     gemm_fp8_64x64(const __grid_constant__ gemm8::Batch batch) {
     extern __shared__ __align__(16) uint8_t gemm8_smem[];
@@ -1054,6 +1588,12 @@ extern "C" __global__ void __launch_bounds__(128, 2)
     gemm_fp8_32x64(const __grid_constant__ gemm8::Batch batch) {
     extern __shared__ __align__(16) uint8_t gemm8_smem[];
     gemm8::gemm<32, 64, 1, 4, 3, false>(batch, gemm8_smem);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2)
+    gemm_fp8_32x64_splitk(const __grid_constant__ gemm8::SplitKBatch batch) {
+    extern __shared__ __align__(16) uint8_t gemm8_smem[];
+    gemm8::gemm_splitk<32, 64, 1, 4, 3, false>(batch, gemm8_smem);
 }
 
 // Fused FP8 GEMM + tile-argmax entry point for the LM head (m > 32). Grid: ceil(m / 128) *
@@ -1067,12 +1607,20 @@ extern "C" __global__ void __launch_bounds__(256, 1)
                        gemm8_smem);
 }
 
-// MXFP8 block-scaled GEMM entry points (per-32 UE8M0 weight scales, e.g. W_o). Same tile
-// shapes and shared memory budgets as the per-row entry points (weight scales load via L1).
+// MXFP8 block-scaled GEMM entry points (per-32 UE8M0 weight scales, e.g. W_o).
+// 128x128 (101,376 B), 64x128 (76,032 B), and 32x64[_splitk] (38,016 B) stage B scales
+// asynchronously in shared memory; 64x64 keeps 49,920 B (2 CTAs/SM) and software-pipelines
+// B scales one stage ahead in registers.
 extern "C" __global__ void __launch_bounds__(256, 1)
     gemm_mxfp8_128x128(const __grid_constant__ gemm8::Batch batch) {
     extern __shared__ __align__(16) uint8_t gemm8_smem[];
     gemm8::gemm<128, 128, 2, 4, 3, true>(batch, gemm8_smem);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1)
+    gemm_mxfp8_64x128(const __grid_constant__ gemm8::Batch batch) {
+    extern __shared__ __align__(16) uint8_t gemm8_smem[];
+    gemm8::gemm<64, 128, 2, 4, 3, true>(batch, gemm8_smem);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 2)
@@ -1087,6 +1635,12 @@ extern "C" __global__ void __launch_bounds__(128, 2)
     gemm8::gemm<32, 64, 1, 4, 3, true>(batch, gemm8_smem);
 }
 
+extern "C" __global__ void __launch_bounds__(128, 2)
+    gemm_mxfp8_32x64_splitk(const __grid_constant__ gemm8::SplitKBatch batch) {
+    extern __shared__ __align__(16) uint8_t gemm8_smem[];
+    gemm8::gemm_splitk<32, 64, 1, 4, 3, true>(batch, gemm8_smem);
+}
+
 // Quantizes `rows` BF16 rows of k values (`x`) to MXFP8: E4M3 `values` [rows, k] and UE8M0
 // `scales` [rows, k / 32]. One warp per row, 8 rows per block of 256 threads; k must be a
 // multiple of 32. Used for MXFP8 weights (W_o) on all targets and dense inputs on sm_120a.
@@ -1097,6 +1651,25 @@ extern "C" __global__ void __launch_bounds__(256)
     if (row < rows) {
         quantize_row_mxfp8<false>(x + size_t(row) * k, k, values + size_t(row) * k,
                                   scales + size_t(row) * (k / 32));
+    }
+}
+
+// Batched PDL-aware MXFP8 activation quantizer: quantizes `batch.count` distinct `[rows, k]`
+// BF16 inputs in one launch (`gridDim = (ceil(rows/8), count, 1)`), waiting on PDL before
+// reading `x` and triggering PDL early so the follow-on FP8/MXFP8 GEMM can preload weights.
+extern "C" __global__ void __launch_bounds__(256)
+    quantize_rows_mxfp8_dense_batch(const __grid_constant__ gemm8::QuantBatch batch) {
+    pdl_trigger();
+    if (batch.pdl) {
+        pdl_wait();
+    }
+    const int idx = int(blockIdx.y);
+    const int row = int(blockIdx.x) * 8 + int(threadIdx.x) / 32;
+    if (idx < batch.count && row < batch.rows) {
+        const gemm8::QuantItem& it = batch.item[idx];
+        quantize_row_mxfp8<false>(it.x + size_t(row) * batch.k, batch.k,
+                                  it.values + size_t(row) * batch.k,
+                                  it.scales + size_t(row) * (batch.k / 32));
     }
 }
 

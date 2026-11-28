@@ -5,7 +5,8 @@ use std::{mem::size_of, sync::Arc};
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtrMut as _,
-    LaunchConfig, PushKernelArg as _, sys::CUfunction_attribute,
+    LaunchConfig, PushKernelArg as _,
+    sys::{CUdevice_attribute, CUfunction_attribute},
 };
 use half::bf16;
 
@@ -373,11 +374,16 @@ pub struct Routing {
     depth_attention_rows_2304: Vec<Vec<CudaFunction>>,
     /// `depth_attention_rows_quant_2304_<nb>_<nq>` at `[nq index][nb - 1]` for `nq` in `[1, 3, 4]`.
     depth_attention_rows_quant_2304: Vec<Vec<CudaFunction>>,
+    /// Multiprocessor count for wave-aware split-K selection.
+    sms: usize,
 }
 
 impl Routing {
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "routing", cubin!("routing"))?;
+        let sms = usize::try_from(
+            ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
+        )?;
         Ok(Self {
             router_logits_2304: module.load_function("router_logits_2304")?,
             expert_routing_128_top8: module.load_function("expert_routing_128_top8")?,
@@ -433,6 +439,7 @@ impl Routing {
                         .collect::<Result<Vec<_>, _>>()
                 })
                 .collect::<Result<_, _>>()?,
+            sms,
         })
     }
 
@@ -1473,10 +1480,14 @@ impl Routing {
         let row_tiles = rows.div_ceil(ROUTER_TILE_ROWS);
         let use_tc = rows >= ROUTER_TC_MIN_ROWS;
         let splits = if use_tc {
+            // `moe_router_logits_tc_rows_2304` runs up to 2 CTAs/SM (40 KB SMEM); pick a
+            // split count with >1 CTA/SM to hide memory/barrier latency while minimizing
+            // bottleneck-SM K-work (e.g., splits=8 for 2560 rows / 40 tiles on 170 SMs).
             ROUTER_TC_SPLITS
                 .iter()
                 .copied()
-                .find(|&s| row_tiles * s >= 188)
+                .filter(|&s| row_tiles * s > self.sms)
+                .min_by_key(|&s| (row_tiles * s).div_ceil(self.sms) * (HIDDEN / s))
                 .unwrap_or(ROUTER_SPLITS)
         } else {
             ROUTER_SPLITS

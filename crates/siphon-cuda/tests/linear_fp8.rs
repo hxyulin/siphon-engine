@@ -260,7 +260,7 @@ fn gemm_matches_reference() -> anyhow::Result<()> {
     let gpu = Gpu::new(0)?;
     let stream = gpu.stream();
     let fp8 = LinearFp8::load(gpu.context())?;
-    let mut scratch = Fp8Rows::new(stream, 3 * 2048 * 4608)?;
+    let mut scratch = Fp8Rows::new(stream, 3 * 2560 * 4608)?;
     let u = f64::from(f32::EPSILON) / 2.0;
     let cases: &[Case] = &[
         (
@@ -274,7 +274,14 @@ fn gemm_matches_reference() -> anyhow::Result<()> {
         (
             32,
             2304,
-            &[(3072, 0), (384, 0), (3072, 0), (24, 0), (1024, 1), (1024, 2)],
+            &[
+                (3072, 0),
+                (384, 0),
+                (3072, 0),
+                (24, 0),
+                (1024, 1),
+                (1024, 2),
+            ],
         ),
         // m = 64 exercises gemm_fp8_64x64.
         (64, 3072, &[(2304, 0)]),
@@ -811,18 +818,22 @@ fn gemv_mxfp8_matches_reference() -> anyhow::Result<()> {
 
         for start in [Start::Serial, Start::Early] {
             let mut out_dev = stream.alloc_zeros::<bf16>(n)?;
-            fp8.gemv_mxfp8(stream, &mut [Mxfp8Gemv::new(&mat, &x_dev, &mut out_dev)], start)?;
+            fp8.gemv_mxfp8(
+                stream,
+                &mut [Mxfp8Gemv::new(&mat, &x_dev, &mut out_dev)],
+                start,
+            )?;
             let got = stream.clone_dtoh(&out_dev)?;
 
             let mut worst = 0.0f64;
             for r in 0..n {
-                let (sum, abs) = w_ref[r * k..(r + 1) * k]
-                    .iter()
-                    .zip(&x_host)
-                    .fold((0.0, 0.0), |(sum, abs), (&wv, &xv)| {
+                let (sum, abs) = w_ref[r * k..(r + 1) * k].iter().zip(&x_host).fold(
+                    (0.0, 0.0),
+                    |(sum, abs), (&wv, &xv)| {
                         let p = wv * f64::from(xv.to_f32());
                         (sum + p, abs + p.abs())
-                    });
+                    },
+                );
                 let bound = gamma * abs;
                 let allowed = bound + bf16_half_ulp(sum + bound.copysign(sum));
                 let err = (got[r].to_f64() - sum).abs();
@@ -894,7 +905,10 @@ fn gemv_mxfp8_matches_reference() -> anyhow::Result<()> {
 /// `cargo test --release --test linear_fp8 -- --ignored --nocapture gemm_fp8_throughput`.
 #[test]
 #[ignore = "timing, not a check"]
-#[expect(clippy::too_many_lines, reason = "benchmarks multiple shapes and formats")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "benchmarks multiple shapes and formats"
+)]
 fn gemm_fp8_throughput() -> anyhow::Result<()> {
     use cudarc::driver::sys::{CUevent_flags, CUgraphInstantiate_flags, CUstreamCaptureMode};
     use siphon_cuda::ops::linear::Gemm;
@@ -903,7 +917,7 @@ fn gemm_fp8_throughput() -> anyhow::Result<()> {
     let stream = gpu.stream();
     let fp8 = LinearFp8::load(gpu.context())?;
     let linear = Linear::load(gpu.context())?;
-    let mut scratch = Fp8Rows::new(stream, 3 * 2048 * 4608)?;
+    let mut scratch = Fp8Rows::new(stream, 3 * 2560 * 4608)?;
 
     let batches: &[(&str, usize, &[usize], bool)] = &[
         (
@@ -942,7 +956,7 @@ fn gemm_fp8_throughput() -> anyhow::Result<()> {
         } else {
             Vec::new()
         };
-        for m in [32, 64, 256, 2048] {
+        for m in [32, 64, 256, 2048, 2560] {
             if label.starts_with("dflash2") && m > 256 {
                 continue;
             }

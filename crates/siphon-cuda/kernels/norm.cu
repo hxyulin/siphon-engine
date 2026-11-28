@@ -89,6 +89,15 @@ __device__ void load_bf16x4(const __nv_bfloat16* p, float (&v)[kVec]) {
     }
 }
 
+__device__ __forceinline__ void load_bf16x4_cs(const __nv_bfloat16* p, float (&v)[kVec]) {
+    const uint2 packed = __ldcs(reinterpret_cast<const uint2*>(p));
+    const auto* vals = reinterpret_cast<const __nv_bfloat16*>(&packed);
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+        v[i] = __bfloat162float(vals[i]);
+    }
+}
+
 __device__ void load_f32x4(const float* p, float (&v)[kVec]) {
     const float4 packed = *reinterpret_cast<const float4*>(p);
     v[0] = packed.x;
@@ -854,6 +863,265 @@ attention_post_rows_bf16(const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
             y[i] *= scale;
         }
         store_bf16x4(v + at, y);
+    }
+}
+
+namespace {
+
+constexpr int kPostTileRows = 8;
+
+// Bit-exact x / conv_step::kShortDivisor (see div_short_conv in routing.cu).
+__device__ __forceinline__ float post_div_short_conv(float x) {
+    const float r = 1.f / conv_step::kShortDivisor;
+    const float q = __fmul_rn(x, r);
+    return copysignf(fmaf(fmaf(-q, conv_step::kShortDivisor, x), r, q), x);
+}
+
+}  // namespace
+
+// Tiled prefill fast path for `attention_post_rows_bf16` (no `batch`, no legacy `bias`):
+// each block handles `kPostTileRows` (8) consecutive rows, loading conv weights and L2-clip
+// scales once per tile, carrying the 4-tap K/V conv window in registers (1.375x vs 4x reads),
+// streaming dead inputs with `__ldcs` so `q`/`k`/`v`/`r` stay pinned in L2, and running 4
+// warps in parallel on the R block (96/128 threads active instead of 24/128). Bit-exact
+// with `attention_post_rows_bf16`. Grid: (kPostBlocks, ceil(rows / 8), 1), 128 threads.
+extern "C" __global__ void __launch_bounds__(kPostThreads)
+attention_post_rows_tiled_bf16(const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
+                               const __nv_bfloat16* __restrict__ k_weight,
+                               const __nv_bfloat16* __restrict__ v_weight,
+                               const __nv_bfloat16* k_dynamic, const __nv_bfloat16* v_dynamic,
+                               const float* __restrict__ k_static, const float* __restrict__ v_static,
+                               const float* k_state, const float* v_state, const __nv_bfloat16* q_raw,
+                               const __nv_bfloat16* __restrict__ q_scale, const __nv_bfloat16* r_raw,
+                               const __nv_bfloat16* __restrict__ r_scale, __nv_bfloat16* k,
+                               __nv_bfloat16* v, __nv_bfloat16* q, __nv_bfloat16* r,
+                               const uint32_t* start, int log_scale, float alpha, float n_floor,
+                               float qk_threshold, float rel_threshold, float eps, int rows) {
+    const int b = blockIdx.x;
+    const int r0 = int(blockIdx.y) * kPostTileRows;
+    const int r_end = min(r0 + kPostTileRows, rows);
+    if (b >= kQBlock0) {
+        if (b < kRBlock) {
+            // Queries: load read-only q_scale once before pdl_wait(), then process tile rows.
+            const int head = (b - kQBlock0) * kHeadsPerBlock + (threadIdx.x >> 5);
+            const int lane = threadIdx.x & 31;
+            const int col = head * kHeadDim + lane * kVec;
+            float sc[kVec];
+            load_bf16x4(q_scale + col, sc);
+            pdl_trigger();
+            if (rows > 0) {
+                pdl_wait();
+            }
+            const uint32_t start_pos = log_scale ? *start : 0u;
+            for (int row = r0; row < r_end; ++row) {
+                const float tau = log_scale ? log_scale_tau(start_pos + uint32_t(row), alpha, n_floor) : 1.f;
+                const size_t c0 = size_t(row) * kQHeads * kHeadDim + col;
+                float x[kVec];
+                load_bf16x4_cs(q_raw + c0, x);
+#pragma unroll
+                for (int i = 0; i < kVec; ++i) {
+                    x[i] = __fmul_rn(x[i], sc[i]);
+                }
+                const float factor = l2_clip_factor(l2_sum_128(x), qk_threshold);
+#pragma unroll
+                for (int i = 0; i < kVec; ++i) {
+                    const float clipped = __bfloat162float(__float2bfloat16(__fmul_rn(x[i], factor)));
+                    x[i] = log_scale ? __bfloat162float(__float2bfloat16(__fmul_rn(clipped, tau))) : clipped;
+                }
+                store_bf16x4(q + c0, x);
+            }
+            return;
+        }
+        // Relative-position heads: 1 warp per row (4 rows in parallel, 24 active lanes/warp).
+        const int w = threadIdx.x >> 5;
+        const int head = threadIdx.x & 31;
+        float sc[kRelDim];
+        if (head < kQHeads) {
+#pragma unroll
+            for (int i = 0; i < kRelDim; i += kVec) {
+                float part[kVec];
+                load_bf16x4(r_scale + head * kRelDim + i, part);
+#pragma unroll
+                for (int j = 0; j < kVec; ++j) {
+                    sc[i + j] = part[j];
+                }
+            }
+        }
+        pdl_trigger();
+        if (rows > 0) {
+            pdl_wait();
+        }
+        if (head >= kQHeads) {
+            return;
+        }
+        const uint32_t start_pos = log_scale ? *start : 0u;
+        for (int dr = w; dr < r_end - r0; dr += 4) {
+            const int row = r0 + dr;
+            const float tau = log_scale ? log_scale_tau(start_pos + uint32_t(row), alpha, n_floor) : 1.f;
+            const size_t at = (size_t(row) * kQHeads + head) * kRelDim;
+            float x[kRelDim];
+#pragma unroll
+            for (int i = 0; i < kRelDim; i += kVec) {
+                float part[kVec];
+                load_bf16x4_cs(r_raw + at + i, part);
+#pragma unroll
+                for (int j = 0; j < kVec; ++j) {
+                    x[i + j] = __fmul_rn(part[j], sc[i + j]);
+                }
+            }
+            float acc = 0.f;
+#pragma unroll
+            for (int i = 0; i < kRelDim; ++i) {
+                acc = __fadd_rn(acc, __fmul_rn(x[i], x[i]));
+            }
+            const float factor = l2_clip_factor(acc, rel_threshold);
+#pragma unroll
+            for (int i = 0; i < kRelDim; i += kVec) {
+                float part[kVec];
+#pragma unroll
+                for (int j = 0; j < kVec; ++j) {
+                    const float clipped = __bfloat162float(__float2bfloat16(__fmul_rn(x[i + j], factor)));
+                    part[j] = log_scale ? __bfloat162float(__float2bfloat16(__fmul_rn(clipped, tau))) : clipped;
+                }
+                store_bf16x4(r + at + i, part);
+            }
+        }
+        return;
+    }
+
+    // Keys and values: load weights once before pdl_wait(), then carry the 4-tap window
+    // in registers across the tile's rows. Separate `dyn` / static paths keep register
+    // pressure low (~48 regs vs 77) for higher SM occupancy.
+    constexpr int kOld = conv_step::kKernel - 1;
+    const bool is_k = b < kVBlock0;
+    const int head = (is_k ? b - kKBlock0 : b - kVBlock0) * kHeadsPerBlock + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int c0 = head * kHeadDim + lane * kVec;
+    const __nv_bfloat16* x = is_k ? k_raw : v_raw;
+    const float* state = is_k ? k_state : v_state;
+    const __nv_bfloat16* dynamic = is_k ? k_dynamic : v_dynamic;
+    const int halo_start = r0 + kPostTileRows - kOld;
+
+    auto finish_kv_row = [&](int row, float (&y)[kVec]) {
+        const size_t at = size_t(row) * kKvDims + c0;
+        if (is_k) {
+            const float factor = l2_clip_factor(l2_sum_128(y), qk_threshold);
+#pragma unroll
+            for (int i = 0; i < kVec; ++i) {
+                y[i] = __fmul_rn(y[i], factor);
+            }
+            store_bf16x4(k + at, y);
+        } else {
+            const float scale = inv_rms_f32(warp_sum(fma_sum_squares(y)), kHeadDim, eps);
+#pragma unroll
+            for (int i = 0; i < kVec; ++i) {
+                y[i] *= scale;
+            }
+            store_bf16x4(v + at, y);
+        }
+    };
+
+    if (dynamic != nullptr) {
+        float stat[conv_step::kKernel][kVec];
+        const float* sw = is_k ? k_static : v_static;
+#pragma unroll
+        for (int lag = 0; lag < conv_step::kKernel; ++lag) {
+            load_f32x4(sw + lag * kKvDims + c0, stat[lag]);
+        }
+        pdl_trigger();
+        if (rows > 0) {
+            pdl_wait();
+        }
+        float win[conv_step::kKernel][kVec];
+#pragma unroll
+        for (int kk = 0; kk < kOld; ++kk) {
+            const int t = r0 - kOld + kk;
+            if (t >= 0) {
+                load_bf16x4_cs(x + size_t(t) * kKvDims + c0, win[kk]);
+            } else {
+                load_f32x4(state + size_t(kOld + t) * kKvDims + c0, win[kk]);
+            }
+        }
+        for (int row = r0; row < r_end; ++row) {
+            if (row < halo_start) {
+                load_bf16x4_cs(x + size_t(row) * kKvDims + c0, win[kOld]);
+            } else {
+                load_bf16x4(x + size_t(row) * kKvDims + c0, win[kOld]);
+            }
+            float dw[conv_step::kKernel];
+            load_bf16x4(dynamic + size_t(row) * kKvHeads * conv_step::kKernel + head * conv_step::kKernel, dw);
+            float y[kVec];
+#pragma unroll
+            for (int i = 0; i < kVec; ++i) {
+                float acc = 0.f;
+#pragma unroll
+                for (int lag = 0; lag < conv_step::kKernel; ++lag) {
+                    const float w = __fadd_rn(stat[lag][i], dw[lag]);
+                    acc = __fadd_rn(acc, __fmul_rn(win[kOld - lag][i], w));
+                }
+                const float out = __fdiv_rn(__fadd_rn(acc, win[kOld][i]), conv_step::kDynamicDivisor);
+                y[i] = __bfloat162float(__float2bfloat16(out));
+            }
+#pragma unroll
+            for (int kk = 0; kk < kOld; ++kk) {
+#pragma unroll
+                for (int i = 0; i < kVec; ++i) {
+                    win[kk][i] = win[kk + 1][i];
+                }
+            }
+            finish_kv_row(row, y);
+        }
+    } else {
+        float taps[kVec][conv_step::kKernel];
+        const __nv_bfloat16* w = is_k ? k_weight : v_weight;
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+            load_bf16x4(w + size_t(c0 + i) * conv_step::kKernel, taps[i]);
+        }
+        pdl_trigger();
+        if (rows > 0) {
+            pdl_wait();
+        }
+        float win[conv_step::kKernel][kVec];
+#pragma unroll
+        for (int kk = 0; kk < kOld; ++kk) {
+            const int t = r0 - kOld + kk;
+            if (t >= 0) {
+                load_bf16x4_cs(x + size_t(t) * kKvDims + c0, win[kk]);
+            } else {
+                load_f32x4(state + size_t(kOld + t) * kKvDims + c0, win[kk]);
+#pragma unroll
+                for (int i = 0; i < kVec; ++i) {
+                    win[kk][i] = conv_step::round_bf16(win[kk][i]);
+                }
+            }
+        }
+        for (int row = r0; row < r_end; ++row) {
+            if (row < halo_start) {
+                load_bf16x4_cs(x + size_t(row) * kKvDims + c0, win[kOld]);
+            } else {
+                load_bf16x4(x + size_t(row) * kKvDims + c0, win[kOld]);
+            }
+            float y[kVec];
+#pragma unroll
+            for (int i = 0; i < kVec; ++i) {
+                float acc = 0.f;
+#pragma unroll
+                for (int kk = 0; kk < conv_step::kKernel; ++kk) {
+                    acc = __fadd_rn(acc, __fmul_rn(win[kk][i], taps[i][kk]));
+                }
+                const float out = post_div_short_conv(__fadd_rn(conv_step::round_bf16(acc), win[kOld][i]));
+                y[i] = __bfloat162float(__float2bfloat16(out));
+            }
+#pragma unroll
+            for (int kk = 0; kk < kOld; ++kk) {
+#pragma unroll
+                for (int i = 0; i < kVec; ++i) {
+                    win[kk][i] = win[kk + 1][i];
+                }
+            }
+            finish_kv_row(row, y);
+        }
     }
 }
 

@@ -92,7 +92,9 @@ pub enum BatchVerifyTokens<'a> {
     /// Device tokens in sequence-major order `[seqs, width]` (each sequence's anchor
     /// followed by `width - 1` drafts).
     Device {
+        /// Flattened token IDs, starting each sequence with its anchor.
         tokens: CudaView<'a, i32>,
+        /// Number of tokens per sequence, including the anchor.
         width: usize,
     },
 }
@@ -249,10 +251,11 @@ pub(super) struct BatchBuffers {
     pub(super) argmax: CudaSlice<i32>,
     /// The slots whose addresses `tables` holds, by sequence index.
     pub(super) members: Vec<usize>,
-    /// Persistent page-locked host staging buffers for async H2D uploads.
+    /// Persistent page-locked host staging buffers for async H2D uploads and D2H readback.
     host_tables: PinnedBuf<u64>,
     host_positions: PinnedBuf<u32>,
     host_tokens: PinnedBuf<i32>,
+    host_argmax: PinnedBuf<i32>,
     /// Recorded on the stream after each async pinned H2D upload.
     h2d_done: CudaEvent,
     /// Total sequence rows (`real + padded`) currently populated in `tables`.
@@ -284,6 +287,7 @@ impl BatchBuffers {
             host_tables: PinnedBuf::zeros(stream, visits * max_seqs * BATCH_STATE_WORDS)?,
             host_positions: PinnedBuf::zeros(stream, max_seqs)?,
             host_tokens: PinnedBuf::zeros(stream, max_rows)?,
+            host_argmax: PinnedBuf::zeros(stream, max_rows)?,
             h2d_done: sync_event(stream)?,
             padded_seqs: 0,
             verify,
@@ -401,6 +405,11 @@ pub(super) fn state_words(stream: &CudaStream, v: &VisitState) -> [u64; BATCH_ST
 impl Model {
     /// Adds `count` sequence slots, each with KV caches and conv states of slot 0's sizes
     /// and formats, starting empty at position 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA cannot allocate a slot. Slots added before the failure
+    /// remain allocated.
     pub fn add_slots(&mut self, count: usize) -> anyhow::Result<()> {
         let stream = Arc::clone(&self.ctx.stream);
         for _ in 0..count {
@@ -427,6 +436,10 @@ impl Model {
     /// another sequence ([`Model::reset_slot`], [`Model::restore_state`], a
     /// [`Model::move_slot`] into it), and that no other slot's sequence has had. While it
     /// stays the same, the slot's global caches keep every position below its position.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown.
     pub fn slot_sequence(&self, slot: usize) -> anyhow::Result<u64> {
         if slot == 0 {
             return Ok(self.sequence);
@@ -435,6 +448,10 @@ impl Model {
     }
 
     /// Position of the next token of slot `slot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown.
     pub fn slot_position(&self, slot: usize) -> anyhow::Result<usize> {
         if slot == 0 {
             return Ok(self.position);
@@ -478,6 +495,11 @@ impl Model {
     /// sequence in `to` is lost, and `from` keeps a copy until it is reset. A sequence that
     /// ran in a batch from any slot can so continue in slot 0, the slot that speculation
     /// and plain steps use, whose graphs hold slot 0's addresses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either slot is unknown or CUDA cannot map or copy the
+    /// sequence state.
     pub fn move_slot(&mut self, from: usize, to: usize) -> anyhow::Result<()> {
         self.slot_position(from)?;
         self.slot_position(to)?;
@@ -591,6 +613,11 @@ impl Model {
     /// device bandwidth, about 1 ms for 40,000 positions, while remapping a page costs about
     /// 150 µs. Otherwise it maps `from`'s pages into `to`, which needs no second copy of a
     /// long sequence, and leaves `from` empty at position 0. The sequence in `to` is lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either slot is unknown or CUDA cannot copy or remap
+    /// the sequence state.
     pub fn transfer_slot(&mut self, from: usize, to: usize) -> anyhow::Result<()> {
         self.slot_position(from)?;
         self.slot_position(to)?;
@@ -704,6 +731,11 @@ impl Model {
     /// The feature taps of row `row` of the last batched step, BF16 `[taps, 2304]` in the
     /// order of [`Model::tap_layout`], if batched steps record them
     /// ([`Model::set_batch_taps`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the batch or tap buffers are unavailable or `row` is outside
+    /// their capacity.
     pub fn batch_taps(&self, row: usize) -> anyhow::Result<CudaView<'_, bf16>> {
         let p = self.batch.as_ref().context("no batched step has run")?;
         let taps = p
@@ -717,11 +749,20 @@ impl Model {
 
     /// Starts a new sequence in slot `slot`: zeroes its caches and conv states and moves it
     /// to position 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown or CUDA cannot clear its caches.
     pub fn reset_slot(&mut self, slot: usize) -> anyhow::Result<()> {
         self.with_slot(slot, Self::reset)
     }
 
     /// [`Model::skip_to_for_benchmark`] for slot `slot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown, the position exceeds capacity, or
+    /// cache mapping fails.
     pub fn skip_slot_to_for_benchmark(
         &mut self,
         slot: usize,
@@ -732,6 +773,10 @@ impl Model {
 
     /// [`Model::prefill`] into slot `slot`, from its position, returning the next token,
     /// greedy or drawn with [`Model::sampling`]. The other slots are left alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown or [`Model::prefill`] fails.
     pub fn prefill_slot(
         &mut self,
         slot: usize,
@@ -742,6 +787,10 @@ impl Model {
     }
 
     /// [`Model::prefill_slot`] for a prompt with images ([`Model::prefill_with_images`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown or image prefill fails.
     pub fn prefill_slot_with_images(
         &mut self,
         slot: usize,
@@ -756,6 +805,10 @@ impl Model {
 
     /// [`Model::prefill_with_taps`] into slot `slot`, passing each chunk's feature taps to
     /// `taps` on the model's stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown, prefill fails, or the callback fails.
     pub fn prefill_slot_with_taps(
         &mut self,
         slot: usize,
@@ -769,6 +822,10 @@ impl Model {
     }
 
     /// [`Model::prefill_with_images`] with taps into slot `slot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown, image prefill fails, or a callback fails.
     pub fn prefill_slot_with_images_and_taps(
         &mut self,
         slot: usize,
@@ -787,6 +844,11 @@ impl Model {
     /// `sampling`. It reads the last row's logits that the prefill left in the decode
     /// buffers, so nothing may run between the two. With [`Model::move_slot`], one prefill
     /// serves several sequences of the same prompt that sample differently.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown or CUDA cannot draw and read back
+    /// the token.
     pub fn redraw_slot(&mut self, slot: usize, sampling: Sampling) -> anyhow::Result<u32> {
         if sampling.is_greedy() {
             // A sampled draw replaces the argmax the prefill computed.
@@ -809,6 +871,11 @@ impl Model {
     /// each row's greedy next token and advances each slot by one. Each row's results
     /// equal a one-row verify of its slot (see the module docs). Synchronizes once, to read
     /// the tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid row count, unknown or repeated slots, full
+    /// caches, or a CUDA failure.
     pub fn step_batch(&mut self, rows: &[(usize, u32)]) -> anyhow::Result<Vec<u32>> {
         self.step_batch_sampled(rows, &vec![Sampling::GREEDY; rows.len()])
     }
@@ -816,6 +883,11 @@ impl Model {
     /// [`Self::step_batch`] with each row's token picked by its entry of `sampling`, with
     /// sampling on ([`Model::enable_sampling`]). A row's draw depends only on its logits,
     /// its sampling and its position, so it equals a one-row verify's.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::step_batch`], or an error if `sampling` has the
+    /// wrong length or requests sampling before [`Self::enable_sampling`].
     pub fn step_batch_sampled(
         &mut self,
         rows: &[(usize, u32)],
@@ -849,31 +921,51 @@ impl Model {
         }
         self.ensure_batch(m)?;
         let stream = Arc::clone(&self.ctx.stream);
-        let members: Vec<usize> = rows.iter().map(|&(slot, _)| slot).collect();
+        let members_changed = {
+            let b = self
+                .batch
+                .as_ref()
+                .and_then(|p| p.batch.as_ref())
+                .context("the batch buffers are missing")?;
+            b.members.len() != m
+                || b.members
+                    .iter()
+                    .zip(rows)
+                    .any(|(&prev, &(slot, _))| prev != slot)
+        };
         let p = self
             .batch
             .as_mut()
             .context("the batch buffers are missing")?;
         let b = p.batch.as_mut().context("the batch buffers are missing")?;
-        if b.members != members {
-            // Every visit's table, max_seqs lines each.
-            let mut table = vec![0u64; self.visits.len() * b.max_seqs * BATCH_STATE_WORDS];
-            for (r, &slot) in members.iter().enumerate() {
-                let visits = if slot == 0 {
-                    &self.visits
-                } else {
-                    &self.slots[slot - 1].visits
-                };
-                for (i, v) in visits.iter().enumerate() {
-                    let at = (i * b.max_seqs + r) * BATCH_STATE_WORDS;
-                    table[at..at + BATCH_STATE_WORDS].copy_from_slice(&state_words(&stream, v));
+        if members_changed {
+            let table_len = self.visits.len() * b.max_seqs * BATCH_STATE_WORDS;
+            {
+                let table = b.host_tables.as_mut_slice();
+                table[..table_len].fill(0);
+                for (r, &(slot, _)) in rows.iter().enumerate() {
+                    let visits = if slot == 0 {
+                        &self.visits
+                    } else {
+                        &self.slots[slot - 1].visits
+                    };
+                    for (i, v) in visits.iter().enumerate() {
+                        let at = (i * b.max_seqs + r) * BATCH_STATE_WORDS;
+                        table[at..at + BATCH_STATE_WORDS].copy_from_slice(&state_words(&stream, v));
+                    }
                 }
             }
-            stream.memcpy_htod(&table, &mut b.tables)?;
-            b.members = members;
+            b.host_tables
+                .copy_to_device(&stream, table_len, &mut b.tables)?;
+            b.members.clear();
+            b.members.extend(rows.iter().map(|&(slot, _)| slot));
         }
-        stream.memcpy_htod(&positions, &mut b.positions.slice_mut(..m))?;
-        stream.memcpy_htod(&tokens, &mut p.tokens.slice_mut(..m))?;
+        b.host_positions.as_mut_slice()[..m].copy_from_slice(&positions);
+        b.host_positions
+            .copy_to_device(&stream, m, &mut b.positions.slice_mut(..m))?;
+        b.host_tokens.as_mut_slice()[..m].copy_from_slice(&tokens);
+        b.host_tokens
+            .copy_to_device(&stream, m, &mut p.tokens.slice_mut(..m))?;
         if let Some(sample) = p.sample.as_mut() {
             let settings: Vec<(Sampling, usize)> = sampling
                 .iter()
@@ -885,10 +977,16 @@ impl Model {
         self.launch_batch(m)?;
         let p = self
             .batch
-            .as_ref()
+            .as_mut()
             .context("the batch buffers are missing")?;
-        let b = p.batch.as_ref().context("the batch buffers are missing")?;
-        let next = stream.clone_dtoh(&b.argmax.slice(..m))?;
+        let b = p.batch.as_mut().context("the batch buffers are missing")?;
+        b.host_argmax
+            .copy_from_device(&stream, &b.argmax.slice(..m))?;
+        stream.synchronize()?;
+        let next: Vec<u32> = b.host_argmax.as_slice()[..m]
+            .iter()
+            .map(|&t| u32::try_from(t).context("argmax returned a negative index"))
+            .collect::<anyhow::Result<_>>()?;
         for &(slot, _) in rows {
             if slot == 0 {
                 self.position += 1;
@@ -896,13 +994,16 @@ impl Model {
                 self.slots[slot - 1].position += 1;
             }
         }
-        next.into_iter()
-            .map(|t| u32::try_from(t).context("argmax returned a negative index"))
-            .collect()
+        Ok(next)
     }
 
     /// The F32 logits after the softcap of the last batched step's first `rows` rows,
     /// `[rows, unpadded_vocab]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if batch buffers are unavailable, `rows` exceeds their
+    /// capacity, or the logits cannot be computed and read back.
     pub fn batch_logits(&self, rows: usize) -> anyhow::Result<Vec<f32>> {
         let p = self.batch.as_ref().context("no batched step has run")?;
         ensure!(rows <= p.rows, "a batch has at most {} rows", p.rows);
@@ -957,6 +1058,11 @@ impl Model {
     /// keeping the rows `accept[s]` chooses and rolling back the rest for each sequence.
     /// Every sequence's verdict, logits and post-rollback caches equal single-sequence
     /// [`Model::verify`] bit for bit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the batch layout, acceptance or sampling settings, or cache
+    /// capacity are invalid, or if CUDA cannot complete the pass.
     pub fn verify_batch(
         &mut self,
         slots: &[usize],
@@ -1182,6 +1288,11 @@ impl Model {
 
     /// Waits for `pending`, reads each sequence's verdict and advances each slot's
     /// position past its kept rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a slot or buffer no longer matches the pending pass, or
+    /// if reading or decoding the results fails.
     pub fn finish_verify_batch(
         &mut self,
         pending: PendingBatchVerify,
@@ -1218,6 +1329,11 @@ impl Model {
     /// Completes `pending` from batched verify result words (`[seqs * RESULT_LEN]`) that the
     /// caller already copied to the host asynchronously (for example on a copy stream
     /// overlapped with draft execution), advancing each slot's position past its kept rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed result words or a slot or buffer that no
+    /// longer matches the pending pass.
     pub fn complete_verify_batch(
         &mut self,
         pending: PendingBatchVerify,
@@ -1278,6 +1394,10 @@ impl Model {
 
     /// Feature taps of the last batched verify including bucket-padded sequences, BF16
     /// `[padded_seqs * width, taps, 2304]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the batch verify or tap buffers are unavailable.
     pub fn batch_verify_taps_padded(&self) -> anyhow::Result<CudaView<'_, bf16>> {
         let p = self
             .batch_verify
@@ -1295,6 +1415,10 @@ impl Model {
 
     /// Acceptance results of the last batched verify including bucket-padded sequences,
     /// `[padded_seqs * RESULT_LEN]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the batch verify buffers are unavailable.
     pub fn batch_verify_results_padded(&self) -> anyhow::Result<CudaView<'_, i32>> {
         let bv = self
             .batch_verify
@@ -1307,6 +1431,10 @@ impl Model {
 
     /// Next anchors of the last batched verify including bucket-padded sequences,
     /// `[padded_seqs]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the batch verify buffers are unavailable.
     pub fn batch_verify_anchors_padded(&self) -> anyhow::Result<CudaView<'_, i32>> {
         let bv = self
             .batch_verify
@@ -1318,6 +1446,10 @@ impl Model {
     }
 
     /// Feature taps of the last batched verify, BF16 `[seqs * width, taps, 2304]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the batch verify or tap buffers are unavailable.
     pub fn batch_verify_taps(&self) -> anyhow::Result<CudaView<'_, bf16>> {
         let p = self
             .batch_verify
@@ -1334,6 +1466,10 @@ impl Model {
     }
 
     /// Acceptance results of the last batched verify on the device, `[seqs * RESULT_LEN]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the batch verify buffers are unavailable.
     pub fn batch_verify_results(&self) -> anyhow::Result<CudaView<'_, i32>> {
         let bv = self
             .batch_verify
@@ -1345,6 +1481,10 @@ impl Model {
     }
 
     /// Next anchors of the last batched verify on the device, `[seqs]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the batch verify buffers are unavailable.
     pub fn batch_verify_anchors(&self) -> anyhow::Result<CudaView<'_, i32>> {
         let bv = self
             .batch_verify
@@ -1356,6 +1496,11 @@ impl Model {
     }
 
     /// F32 logits after softcap of the last batched verify, `[seqs * width, unpadded_vocab]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the batch verify buffers are unavailable or the logits
+    /// cannot be computed and read back.
     pub fn batch_verify_logits(&self) -> anyhow::Result<Vec<f32>> {
         let p = self
             .batch_verify
@@ -1379,6 +1524,10 @@ impl Model {
     /// Reserves [`Model::verify_batch`] scratch and backup buffers for up to `max_seqs`
     /// concurrent sequences (capped at `BATCH_VERIFY_MAX_ROWS / VERIFY_ROWS`), so startup
     /// memory checks observe them immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA cannot allocate the buffers.
     pub fn reserve_batch_verify(&mut self, max_seqs: usize) -> anyhow::Result<()> {
         let max_seqs = max_seqs.clamp(1, BATCH_VERIFY_MAX_ROWS / VERIFY_ROWS);
         self.ensure_batch_verify(max_seqs, max_seqs * VERIFY_ROWS)
@@ -1386,6 +1535,11 @@ impl Model {
 
     /// Copies batched DFlash 2 16-candidate ids and normalized filtered probabilities
     /// (`[seqs * 7 * 16]` each) into fixed-address batch-verify scratch for `--spec-beta`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an input length or batch size is invalid or CUDA cannot
+    /// allocate or fill the scratch buffers.
     pub fn set_batch_verify_draft_dist(
         &mut self,
         seqs: usize,

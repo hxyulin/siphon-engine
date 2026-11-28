@@ -38,7 +38,7 @@ use crate::{
 pub const MAX_BATCH_DRAFT_SEQS: usize = MAX_BATCH_SEQS;
 /// Smallest batched DFlash 2 row count that uses native FP8 tensor-core GEMMs
 /// (`LinearFp8::gemm_raw`) when `Draft::fp8_dense` is enabled.
-const BATCH_FP8_DENSE_MIN_ROWS: usize = 48;
+const BATCH_FP8_DENSE_MIN_ROWS: usize = 16;
 const _: () = assert!(BATCH_FP8_DENSE_MIN_ROWS == siphon::memory::BATCH_FP8_DENSE_MIN_ROWS);
 
 /// Captured batched DFlash 2 round and the external device addresses baked into it.

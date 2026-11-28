@@ -166,10 +166,11 @@ struct VisitState {
 /// One visit's caches from [`Model::cache_snapshot`].
 #[derive(Debug)]
 pub struct VisitSnapshot {
-    /// Every cache slot, `[slots, 8, 128]`.
+    /// Keys in cache-slot order, shaped `[slots, key_value_heads, head_dim]`.
     pub keys: Vec<f32>,
+    /// Values in the same shape and order as [`Self::keys`].
     pub values: Vec<f32>,
-    /// The key, value, post-attention and post-MLP conv states, `[3, dims]` each.
+    /// Key, value, post-attention, and post-MLP convolution histories.
     pub conv: Vec<Vec<f32>>,
 }
 
@@ -422,6 +423,16 @@ struct StepGraph(CudaGraph);
 // never overlap.
 unsafe impl Send for StepGraph {}
 
+/// An Inkling 2 Mini text model with its weights, CUDA stream, and sequence caches.
+///
+/// A new model starts with one empty sequence in slot 0. Call [`Self::prefill`] with
+/// a nonempty slice of checkpoint token IDs, then feed its returned token into
+/// [`Self::step`] to continue that sequence. The returned token becomes part of the
+/// cache when a later call consumes it. The caller handles tokenization and stop tokens.
+///
+/// For multiple sequences, allocate slots using [`Self::add_slots`], fill each using
+/// [`Self::prefill_slot`], and advance them with [`Self::step_batch`].
+/// A [`PagePool`] lets active slots share available KV-cache memory.
 pub struct Model {
     ctx: Ctx,
     passes: usize,
@@ -437,9 +448,13 @@ pub struct Model {
     /// Rows of `scratch.blocks` a step can fill.
     max_blocks: usize,
     graph: Option<StepGraph>,
+    /// Long-context step graph (`position >= WIDE_MIN_POSITION`) using `decode_step_fp4[_g32]_wide`.
+    long_graph: Option<StepGraph>,
     /// The step that also records the draft's taps ([`Model::step_with_taps`]), and its
     /// taps, BF16 `[taps, hidden]`.
     tap_graph: Option<StepGraph>,
+    /// Long-context tap-recording step graph (`position >= WIDE_MIN_POSITION`).
+    long_tap_graph: Option<StepGraph>,
     step_taps: Option<CudaSlice<bf16>>,
     /// Position of the next token.
     position: usize,
@@ -536,6 +551,14 @@ fn block_starts(config: &TextConfig, layers: Range<usize>) -> usize {
 impl Model {
     /// Builds a runner with the looped core run `passes` times and BF16 caches for
     /// `capacity` tokens in the global layers.
+    ///
+    /// The weights must come from the provided configuration and GPU stream.
+    /// Use the checkpoint's configured pass count to reproduce its default model.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA kernel loading, buffer allocation, or weight
+    /// preparation fails.
     pub fn new(
         gpu: &Gpu,
         config: TextConfig,
@@ -547,6 +570,11 @@ impl Model {
     }
 
     /// [`Model::new`] with the global-layer KV caches in `kv_format`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA cannot prepare the selected cache format or if
+    /// model initialization fails.
     pub fn with_kv_format(
         gpu: &Gpu,
         config: TextConfig,
@@ -572,6 +600,11 @@ impl Model {
     ///
     /// With `SIPHON_KV_POOL_GIB` set, the global caches come from a page pool of that many
     /// GiB ([`Model::with_kv_pool`]), so that tests run pooled memory unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on model initialization failure or if the environment
+    /// setting cannot be parsed or its pool allocated.
     pub fn with_formats(
         gpu: &Gpu,
         config: TextConfig,
@@ -607,9 +640,16 @@ impl Model {
         )
     }
 
-    /// [`Model::with_formats`] with every slot's global caches at addresses reserved for
-    /// `capacity` positions and backed by pages of `pool` as sequences grow, if given.
-    /// Kernels and graphs keep the addresses, so nothing else changes.
+    /// Builds a model with explicit cache and weight formats and an optional shared pool.
+    ///
+    /// Each slot has room for at most `capacity` positions in its global layers.
+    /// A pool backs those caches with pages as sequences grow. The pool, weights, and
+    /// stream must belong to the same device.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA cannot load the kernels or prepare the model's buffers
+    /// and weights.
     #[expect(clippy::too_many_arguments, reason = "the model's formats and memory")]
     #[expect(clippy::too_many_lines, reason = "every buffer of the model")]
     pub fn with_kv_pool(
@@ -782,7 +822,9 @@ impl Model {
             scratch,
             max_blocks,
             graph: None,
+            long_graph: None,
             tap_graph: None,
+            long_tap_graph: None,
             step_taps: None,
             position: 0,
             sequence: 0,
@@ -825,10 +867,15 @@ impl Model {
     }
 
     /// Maps slot `slot`'s global caches to hold every position below `end`, rounded up to
-    /// [`MAP_POSITIONS`], from the page pool. The model maps what each step, prefill,
+    /// the mapping granularity, from the page pool. The model maps what each step, prefill,
     /// verify and batched step writes before it runs, so callers need this only to keep
     /// memory for a sequence ahead of time, or before copying into a slot. Does nothing
     /// without a pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown slot, insufficient pool capacity, or a CUDA
+    /// mapping failure.
     pub fn map_slot(&mut self, slot: usize, end: usize) -> anyhow::Result<()> {
         let stream = Arc::clone(&self.ctx.stream);
         if slot == 0 {
@@ -839,7 +886,11 @@ impl Model {
         map_visits(&mut s.visits, s.ring_slab.as_mut(), end, &stream)
     }
 
-    /// Pages more that [`Model::map_slot`] of `end` would take.
+    /// Estimates the additional pages needed by [`Self::map_slot`] for `end`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown.
     pub fn slot_pages_to(&self, slot: usize, end: usize) -> anyhow::Result<usize> {
         let (visits, ring_slab) = if slot == 0 {
             (&self.visits, self.ring_slab.as_ref())
@@ -878,6 +929,10 @@ impl Model {
     }
 
     /// Pages of the pool that slot `slot`'s global caches and rings hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown.
     pub fn slot_pages(&self, slot: usize) -> anyhow::Result<usize> {
         let (visits, ring_slab) = if slot == 0 {
             (&self.visits, self.ring_slab.as_ref())
@@ -895,6 +950,10 @@ impl Model {
 
     /// Positions of slot `slot`'s global caches that are mapped: the capacity unless
     /// pooled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown.
     pub fn slot_mapped(&self, slot: usize) -> anyhow::Result<usize> {
         let visits = if slot == 0 {
             &self.visits
@@ -913,6 +972,11 @@ impl Model {
     /// positions, and its rings, to the pool, after the model's stream has done its work,
     /// and moves the slot back to `positions` if it was past them. Does nothing without a
     /// pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown or CUDA cannot synchronize or unmap the
+    /// memory.
     pub fn unmap_slot_from(&mut self, slot: usize, positions: usize) -> anyhow::Result<()> {
         if self.kv_pool.is_none() {
             return Ok(());
@@ -936,6 +1000,11 @@ impl Model {
     /// Replaces every sliding-window ring with one of `slots` slots, at least the window,
     /// and starts a new sequence. The kernels still see only the window. Captured graphs
     /// are dropped, since they hold the old rings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if more than one sequence slot exists, the ring is smaller than
+    /// the window, or CUDA cannot prepare or clear the replacement caches.
     pub fn set_ring_slots(&mut self, slots: usize) -> anyhow::Result<()> {
         ensure!(
             self.slots.is_empty(),
@@ -954,7 +1023,9 @@ impl Model {
         }
         self.ring_slab = None;
         self.graph = None;
+        self.long_graph = None;
         self.tap_graph = None;
+        self.long_tap_graph = None;
         self.verify = None;
         self.verify_graphs.iter_mut().for_each(|g| *g = None);
         self.verify_tree_graphs.iter_mut().for_each(|g| *g = None);
@@ -974,6 +1045,11 @@ impl Model {
 
     /// Records the taps of `layout` from now on. Drops the verify and batch buffers and
     /// graphs when the layout changes, since they hold the old taps.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty or oversized layout, or when a tap names a visit
+    /// beyond this model's configured passes.
     pub fn set_tap_layout(&mut self, layout: crate::ops::spec::TapLayout) -> anyhow::Result<()> {
         let visits = self.visits.len();
         ensure!(
@@ -990,6 +1066,7 @@ impl Model {
         if layout != self.tap_layout {
             self.tap_layout = layout;
             self.tap_graph = None;
+            self.long_tap_graph = None;
             self.step_taps = None;
             self.verify = None;
             self.verify_graphs.iter_mut().for_each(|g| *g = None);
@@ -1002,6 +1079,7 @@ impl Model {
         Ok(())
     }
 
+    /// The text-model configuration used to load the weights and allocate caches.
     #[must_use]
     pub fn config(&self) -> &TextConfig {
         &self.ctx.config
@@ -1022,12 +1100,13 @@ impl Model {
         }
     }
 
-    /// Starts a new sequence: zeroes every KV cache and conv state and moves to position 0.
     /// Makes [`Model::prefill`] run its expert products with `activations`. Decode always
     /// takes BF16 activations.
     ///
-    /// [`ExpertActivations::Fp8`] first checks that the NVFP4 weight scales allow the FP8
-    /// products' exact split (see [`Experts::fp8_inexact_scales`]), and fails otherwise.
+    /// # Errors
+    ///
+    /// Returns an error if the compiled kernels lack the requested mode, CUDA cannot
+    /// check the scales, or the NVFP4 weights are incompatible with FP8 products.
     pub fn set_expert_activations(&mut self, activations: ExpertActivations) -> anyhow::Result<()> {
         ensure!(
             crate::BLOCK_SCALED_MMA || activations != ExpertActivations::Quantized,
@@ -1094,6 +1173,11 @@ impl Model {
     /// tensor cores with MXFP8 inputs. It reads the FP8 weight copies, so it needs a model
     /// loaded with [`WeightFormat::Fp8`]; decode and single-sequence verify are unaffected.
     /// Drops the captured batched graphs when changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the format is unsupported, the needed weight copies are
+    /// unavailable, or CUDA cannot prepare the FP8 output projection.
     pub fn set_prefill_dense(&mut self, products: Products) -> anyhow::Result<()> {
         ensure!(
             products != Products::Fp4,
@@ -1152,6 +1236,11 @@ impl Model {
     /// [`Products::Fp8`] dense dispatch: `Products::Fp8` uses MXFP8 block-32 tensor cores,
     /// while `Products::Bf16` keeps `W_o` in BF16 (using `Linear::gemm_bf16` for prefill
     /// and wide batched passes `m >= 48`). Has no effect when `prefill_dense` is `Bf16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the format is unsupported, the needed output projection is
+    /// unavailable, or the CUDA conversion fails.
     pub fn set_prefill_dense_output(&mut self, products: Products) -> anyhow::Result<()> {
         ensure!(
             products != Products::Fp4,
@@ -1212,12 +1301,18 @@ impl Model {
     /// Sets MoE dynamic top-k and probability-threshold expert pruning. Drops captured
     /// decode, verify and batched graphs when the setting changes, since they hold the
     /// old router arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the requested pruning configuration is invalid.
     pub fn set_moe_pruning(&mut self, pruning: MoePruning) -> anyhow::Result<()> {
         pruning.validate()?;
         if pruning != self.ctx.moe_pruning {
             self.ctx.moe_pruning = pruning;
             self.graph = None;
+            self.long_graph = None;
             self.tap_graph = None;
+            self.long_tap_graph = None;
             self.verify_graphs.iter_mut().for_each(|g| *g = None);
             self.batch_graphs.iter_mut().for_each(|g| *g = None);
             self.batch_verify_graphs.clear();
@@ -1231,6 +1326,11 @@ impl Model {
     /// the rows before their attention reads them; a decode step rounds the row it
     /// appended after its attention, so only its own key and value reach that attention
     /// unrounded. Drops the captured graphs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the model already uses NVFP4 storage or a selected cache
+    /// uses a format other than BF16.
     pub fn set_kv_rounding(&mut self, rounding: KvRounding) -> anyhow::Result<()> {
         let on = rounding.quant != KvQuant::None;
         ensure!(
@@ -1253,7 +1353,9 @@ impl Model {
         }
         self.ctx.kv_rounding = rounding;
         self.graph = None;
+        self.long_graph = None;
         self.tap_graph = None;
+        self.long_tap_graph = None;
         self.verify_graphs.iter_mut().for_each(|g| *g = None);
         self.verify_tree_graphs.iter_mut().for_each(|g| *g = None);
         self.batch_graphs.iter_mut().for_each(|g| *g = None);
@@ -1261,6 +1363,14 @@ impl Model {
         Ok(())
     }
 
+    /// Clears slot 0's caches and convolution state to start a new sequence at position zero.
+    ///
+    /// Use [`Self::reset_slot`] to reset another slot. The model retains its allocations
+    /// and sampling configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA cannot clear a cache buffer.
     pub fn reset(&mut self) -> anyhow::Result<()> {
         let bulk_rings = if let Some(slab) = self.ring_slab.as_ref() {
             slab.zero(&self.ctx.stream)?;
@@ -1290,6 +1400,13 @@ impl Model {
 
     /// Every visit's KV cache and conv states, widened to F32, for tests that compare two
     /// ways of filling them.
+    ///
+    /// The returned values are in physical cache order. Map the full range before
+    /// reading a pooled slot this way.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if copying the buffers to the host fails.
     pub fn cache_snapshot(&self) -> anyhow::Result<Vec<VisitSnapshot>> {
         let stream = &self.ctx.stream;
         self.visits
@@ -1339,6 +1456,10 @@ impl Model {
     /// can return to them exactly. A global cache's slots from the position on are left
     /// out: no kernel reads a slot there before writing it, and copying the whole cache
     /// would double its memory at long capacities.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA cannot allocate or copy the snapshot buffers.
     pub fn save_state(&self) -> anyhow::Result<SavedState> {
         let stream = &self.ctx.stream;
         let visits = self
@@ -1397,6 +1518,11 @@ impl Model {
 
     /// Returns every KV cache, conv state and the position to `state`, which
     /// [`Model::save_state`] took from this model.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the saved visit count, cache format, or buffer sizes are
+    /// incompatible, or if CUDA cannot restore the buffers.
     pub fn restore_state(&mut self, state: &SavedState) -> anyhow::Result<()> {
         let stream = &self.ctx.stream;
         ensure!(
@@ -1450,6 +1576,10 @@ impl Model {
 
     /// Moves every cache to `position` without computing the skipped tokens, for decode
     /// benchmarks at long contexts. Outputs after this are not meaningful.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the position exceeds cache capacity or mapping fails.
     pub fn skip_to_for_benchmark(&mut self, position: usize) -> anyhow::Result<()> {
         ensure!(
             self.visits.iter().all(|v| v.kv.holds(position)),
@@ -1466,6 +1596,10 @@ impl Model {
     }
 
     /// The F32 logits of the last step after the softcap, `[unpadded_vocab]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the output cannot be computed on the device or copied back.
     pub fn logits(&self) -> anyhow::Result<Vec<f32>> {
         if self.capped_valid {
             return Ok(self.ctx.stream.clone_dtoh(&self.scratch.capped)?);
@@ -1500,6 +1634,14 @@ impl Model {
     /// Runs one token and returns the next token, greedy or drawn with [`Self::sampling`].
     /// Fills `trace` if given; otherwise replays the step's CUDA graph, capturing it first
     /// if needed.
+    ///
+    /// Pass a token ID from the model's vocabulary. The input token advances the
+    /// position by one and the returned token is the prediction at the new position.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the cache is full, the token or position does not fit
+    /// the kernel input type, or CUDA cannot run the step.
     pub fn step(&mut self, token: u32, trace: Option<&mut Trace>) -> anyhow::Result<u32> {
         self.run_step(token, trace, false)
     }
@@ -1507,6 +1649,10 @@ impl Model {
     /// [`Self::step`] that also records the token's feature taps for the draft, which
     /// [`Self::step_taps`] returns until the next step. The taps are copies, so the step's
     /// results equal [`Self::step`]'s.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::step`] or a CUDA tap-buffer allocation error.
     pub fn step_with_taps(&mut self, token: u32) -> anyhow::Result<u32> {
         if self.step_taps.is_none() {
             let len = self.tap_layout.len() * self.ctx.hidden();
@@ -1517,6 +1663,10 @@ impl Model {
 
     /// The feature taps of the last [`Self::step_with_taps`], BF16 `[taps, 2304]` in the
     /// order of [`Self::tap_layout`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tap buffer has not been allocated for the current layout.
     pub fn step_taps(&self) -> anyhow::Result<CudaView<'_, bf16>> {
         Ok(self
             .step_taps
@@ -1549,21 +1699,35 @@ impl Model {
             &[u32::try_from(position).context("position does not fit the kernels")?],
             &mut s.position,
         )?;
+        let wide_fp4 =
+            self.has_wide_fp4_global() && position >= crate::ops::attention::WIDE_MIN_POSITION;
         if let Some(trace) = trace {
             *trace = Trace::default();
-            self.enqueue(Some(trace), false)?;
+            self.enqueue(Some(trace), false, wide_fp4)?;
             self.capped_valid = true;
         } else {
-            let captured = if taps { &self.tap_graph } else { &self.graph };
-            if captured.is_none() {
-                let graph = self.capture(taps)?;
-                *(if taps {
-                    &mut self.tap_graph
-                } else {
-                    &mut self.graph
-                }) = Some(graph);
+            let need_capture = match (taps, wide_fp4) {
+                (false, false) => self.graph.is_none(),
+                (false, true) => self.long_graph.is_none(),
+                (true, false) => self.tap_graph.is_none(),
+                (true, true) => self.long_tap_graph.is_none(),
+            };
+            if need_capture {
+                let graph = self.capture(taps, wide_fp4)?;
+                let slot = match (taps, wide_fp4) {
+                    (false, false) => &mut self.graph,
+                    (false, true) => &mut self.long_graph,
+                    (true, false) => &mut self.tap_graph,
+                    (true, true) => &mut self.long_tap_graph,
+                };
+                *slot = Some(graph);
             }
-            let graph = if taps { &self.tap_graph } else { &self.graph };
+            let graph = match (taps, wide_fp4) {
+                (false, false) => &self.graph,
+                (false, true) => &self.long_graph,
+                (true, false) => &self.tap_graph,
+                (true, true) => &self.long_tap_graph,
+            };
             graph
                 .as_ref()
                 .context("the step graph is missing")?
@@ -1581,6 +1745,7 @@ impl Model {
         self.sampling = sampling;
     }
 
+    /// The sampling parameters used for slot 0's single-sequence decode.
     #[must_use]
     pub fn sampling(&self) -> Sampling {
         self.sampling
@@ -1590,6 +1755,10 @@ impl Model {
     /// token with `ops::sample`, which takes the argmax of greedy rows by the same rule,
     /// instead of the argmax kernel. Drops the captured verify and batch graphs. Without
     /// this, the verify and batched steps stay greedy whatever [`Self::set_sampling`] says.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA cannot allocate the sampling or logits buffers.
     pub fn enable_sampling(&mut self) -> anyhow::Result<()> {
         self.sampler = true;
         let stream = Arc::clone(&self.ctx.stream);
@@ -1630,6 +1799,11 @@ impl Model {
     /// lossless acceptance). When positive, a draft token whose softcapped target logit is
     /// within `margin` of the target's chosen token is accepted as well. Drops any captured
     /// verify and batched-verify graphs when the value changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a negative or non-finite margin, or a positive margin when
+    /// beta-relaxed sampling is enabled.
     pub fn set_accept_margin(&mut self, margin: f32) -> anyhow::Result<()> {
         ensure!(
             margin.is_finite() && margin >= 0.0,
@@ -1657,6 +1831,11 @@ impl Model {
     /// for DFlash 2 speculation. `Some(1.0)` is exact lossless Leviathan/Chen maximal-coupling
     /// rejection; `Some(0.70..0.90)` relaxes acceptance with 0% out-of-support mass. Drops any
     /// captured verify and batched-verify graphs when changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a beta outside `(0, 1]`, including non-finite values, or if
+    /// a positive acceptance margin is also enabled.
     pub fn set_spec_beta(&mut self, beta: Option<f32>) -> anyhow::Result<()> {
         if let Some(b) = beta {
             ensure!(
@@ -1725,11 +1904,21 @@ impl Model {
         u32::try_from(next).context("argmax returned a negative index")
     }
 
+    /// Whether any global visit uses a large NVFP4 / NVFP4-G32 cache eligible for
+    /// `decode_step_fp4[_g32]_wide` once `position >= WIDE_MIN_POSITION`.
+    fn has_wide_fp4_global(&self) -> bool {
+        self.visits.iter().any(|v| {
+            v.kv.window().is_none()
+                && matches!(v.kv.format(), KvFormat::Nvfp4 | KvFormat::Nvfp4G32)
+                && v.kv.slots() > crate::ops::attention::WIDE_MIN_CAPACITY
+        })
+    }
+
     /// Records the untraced step as a CUDA graph.
-    fn capture(&mut self, taps: bool) -> anyhow::Result<StepGraph> {
+    fn capture(&mut self, taps: bool, wide_fp4: bool) -> anyhow::Result<StepGraph> {
         let stream = Arc::clone(&self.ctx.stream);
         stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let enqueued = self.enqueue(None, taps);
+        let enqueued = self.enqueue(None, taps, wide_fp4);
         // End the capture even when enqueueing failed, so the stream is usable again.
         let graph = stream.end_capture(CUgraphInstantiate_flags(0));
         enqueued.context("capturing the decode step")?;
@@ -1745,7 +1934,12 @@ impl Model {
         clippy::too_many_lines,
         reason = "one step reads top to bottom like _run_loop"
     )]
-    fn enqueue(&mut self, mut trace: Option<&mut Trace>, taps: bool) -> anyhow::Result<()> {
+    fn enqueue(
+        &mut self,
+        mut trace: Option<&mut Trace>,
+        taps: bool,
+        wide_fp4: bool,
+    ) -> anyhow::Result<()> {
         let ctx = &self.ctx;
         let s = &mut self.scratch;
         let mut taps = StepTaps {
@@ -1822,6 +2016,7 @@ impl Model {
                     layer,
                     looped: None,
                     next: next_plan(),
+                    wide_fp4,
                 },
                 &mut blocks,
                 trace.as_deref_mut(),
@@ -1879,6 +2074,7 @@ impl Model {
                         layer,
                         looped: (pass > 0).then_some(i),
                         next: next_plan(),
+                        wide_fp4,
                     },
                     &mut blocks,
                     trace.as_deref_mut(),
@@ -1898,6 +2094,7 @@ impl Model {
                     layer,
                     looped: None,
                     next: next_plan(),
+                    wide_fp4,
                 },
                 &mut blocks,
                 trace.as_deref_mut(),
@@ -2118,6 +2315,8 @@ struct VisitPlan {
     /// messages.
     looped: Option<usize>,
     next: Upcoming,
+    /// Whether large global NVFP4 / NVFP4-G32 caches should use the wide streaming kernel.
+    wide_fp4: bool,
 }
 
 /// Each visit's layer and whether it takes messages, with the visits after it: each visit
@@ -2340,6 +2539,7 @@ impl Ctx {
             layer,
             looped,
             next,
+            wide_fp4,
         } = plan;
         let w = &self.weights.layers[layer];
         let sliding = self.config.is_sliding(layer);
@@ -2393,6 +2593,7 @@ impl Ctx {
             w,
             sliding,
             [q_in, k_in, v_in],
+            wide_fp4,
         )?;
         // The post-attention conv and residual add, depth attention for the MLP input,
         // optional MLP message gate, and MoE router.
@@ -2627,6 +2828,10 @@ impl Ctx {
         clippy::too_many_lines,
         reason = "follows SlidingAttention and FullAttention op by op"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "layer state, temps, position, weights, inputs and wide dispatch flag"
+    )]
     fn attention(
         &self,
         state: &mut VisitState,
@@ -2635,6 +2840,7 @@ impl Ctx {
         w: &LayerWeights,
         sliding: bool,
         [q_in, k_in, v_in]: [&CudaSlice<bf16>; 3],
+        wide_fp4: bool,
     ) -> anyhow::Result<()> {
         let cfg = &self.config;
         let a = &w.attention;
@@ -2726,6 +2932,7 @@ impl Ctx {
                 } else {
                     MIN_SPLIT_SLOTS
                 },
+                prefer_wide: wide_fp4,
             },
         )?;
         // The NVFP4 decode step rounds its own row.

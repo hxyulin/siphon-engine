@@ -45,11 +45,13 @@ pub struct Fp8Matrix {
 }
 
 impl Fp8Matrix {
+    /// Number of logical weight rows, excluding padding.
     #[must_use]
     pub fn rows(&self) -> usize {
         self.rows
     }
 
+    /// Inner dimension of the weight, in elements per row.
     #[must_use]
     pub fn k(&self) -> usize {
         self.k
@@ -147,11 +149,13 @@ pub struct Mxfp8Matrix {
 }
 
 impl Mxfp8Matrix {
+    /// Number of logical weight rows, excluding padding.
     #[must_use]
     pub fn rows(&self) -> usize {
         self.rows
     }
 
+    /// Inner dimension of the weight, in elements per row.
     #[must_use]
     pub fn k(&self) -> usize {
         self.k
@@ -209,14 +213,23 @@ impl<'a> Mxfp8Gemv<'a> {
     }
 }
 
-/// Three tile variants of one FP8 GEMM family (`128x128`, `64x64`, `32x64`).
+/// Four tile variants of one FP8 GEMM family (`128x128`, `64x128`, `64x64`, `32x64`) plus
+/// deterministic split-K (`32x64_splitk`) for narrow low-tile thin batches, along with each
+/// variant's dynamic shared-memory budget (MXFP8 stages B scales in smem where occupancy allows).
 #[derive(Debug)]
 struct GemmFamily {
     large: CudaFunction,
+    large_shared: u32,
+    med: CudaFunction,
+    med_shared: u32,
     small: CudaFunction,
+    small_shared: u32,
     thin: CudaFunction,
+    thin_splitk: CudaFunction,
+    thin_shared: u32,
 }
 
+/// CUDA entry points for FP8 weight conversion and matrix products.
 #[derive(Debug)]
 pub struct LinearFp8 {
     entries: Vec<Entry>,
@@ -230,25 +243,41 @@ pub struct LinearFp8 {
     gemm_argmax: CudaFunction,
     /// `quantize_rows_mxfp8_dense`: per-32 MXFP8 quantization (weights on all arches, inputs on sm_120a).
     quantize_rows: CudaFunction,
+    /// `quantize_rows_mxfp8_dense_batch`: batched PDL-aware MXFP8 activation quantization.
+    quantize_rows_batch: CudaFunction,
     /// `quantize_rows_fp8_dense`: per-row E4M3 + F32 scale quantization for sm_89 Ada FP8 GEMMs.
     quantize_rows_fp8: CudaFunction,
-    /// Multiprocessor count, for picking between the `128x128` and `64x64` tiles.
+    /// Scratch partials (`SPLITK_PARTIAL_FLOATS`) and self-resetting tile counters for split-K.
+    splitk_partials: CudaSlice<f32>,
+    splitk_counters: CudaSlice<u32>,
+    /// Multiprocessor count, for picking tile shapes and split-K factors.
     sms: usize,
 }
 
 /// Tile shapes, threads, and dynamic shared memory of the FP8/MXFP8 GEMM kernels
-/// (3 stages of `bm` x rows and `bn` W rows of 128 bytes plus `bm` x row scales).
+/// (3 stages of `bm` x rows and `bn` W rows of 128 bytes plus `bm` x row scales, and `bn` W
+/// block scales for MXFP8 on `128x128`, `64x128`, and `32x64`).
 pub const GEMM_TILE: usize = 128;
 const GEMM_THREADS: u32 = 256;
 const GEMM_SHARED: u32 = 3 * (2 * 128 * 128 + 128 * 4);
+const GEMM_MXFP8_SHARED: u32 = 3 * (2 * 128 * 128 + 2 * 128 * 4);
+const GEMM_MED_M: usize = 64;
+const GEMM_MED_N: usize = 128;
+const GEMM_MED_SHARED: u32 = 3 * ((64 + 128) * 128 + 64 * 4);
+const GEMM_MXFP8_MED_SHARED: u32 = 3 * ((64 + 128) * 128 + (64 + 128) * 4);
 const GEMM_SMALL_TILE: usize = 64;
 const GEMM_SMALL_THREADS: u32 = 128;
 const GEMM_SMALL_SHARED: u32 = 3 * (2 * 64 * 128 + 64 * 4);
 const GEMM_THIN_M: usize = 32;
 const GEMM_THIN_N: usize = 64;
 const GEMM_THIN_SHARED: u32 = 3 * ((32 + 64) * 128 + 32 * 4);
+const GEMM_MXFP8_THIN_SHARED: u32 = 3 * ((32 + 64) * 128 + (32 + 64) * 4);
 /// k of [`LinearFp8::gemm`] must be a multiple of this: one pipeline stage.
 const GEMM_K: usize = 128;
+/// Maximum tiles and total float capacity of the split-K partial workspace (3.0 MiB: covers
+/// low-tile thin projections (`m <= 32`) such as `W_o` (36 tiles) at up to split_k=6).
+const SPLITK_MAX_TILES: usize = 64;
+const SPLITK_PARTIAL_FLOATS: usize = SPLITK_MAX_TILES * 6 * GEMM_THIN_M * GEMM_THIN_N;
 
 /// Device scratch for [`LinearFp8::gemm`]: the inputs quantized to MXFP8, E4M3 values and
 /// one UE8M0 scale per 32.
@@ -367,42 +396,60 @@ impl Fp8Rows {
 
 /// One product `out [m, n] = x [m, k] @ weight [n, k]^T` of [`LinearFp8::gemm`].
 pub struct Fp8Gemm<'a> {
+    /// E4M3 weights with one F32 scale per row.
     pub weight: &'a Fp8Matrix,
+    /// Row-major BF16 input, `[m, k]`.
     pub x: CudaView<'a, bf16>,
+    /// Row-major BF16 output, `[m, n]`.
     pub out: CudaViewMut<'a, bf16>,
 }
 
 /// One product `out [m, n] = x_q [m, k] @ weight [n, k]^T` of [`LinearFp8::gemm_quantized`]
 /// whose MXFP8 input is already stored in [`Fp8Rows`] at value offset `x_offset`.
 pub struct Fp8GemmQuantized<'a> {
+    /// E4M3 weights with one F32 scale per row.
     pub weight: &'a Fp8Matrix,
+    /// Offset into the activation's value buffer in bytes, a multiple of 32.
     pub x_offset: usize,
+    /// Row-major BF16 output, `[m, n]`.
     pub out: CudaViewMut<'a, bf16>,
 }
 
 /// One product `out [m, n] = x_q [m, k] @ weight [n, k]^T` of [`LinearFp8::gemm_mxfp8_quantized`]
 /// with MXFP8 block-32 weights and an MXFP8 input already stored in [`Fp8Rows`] at `x_offset`.
 pub struct Mxfp8GemmQuantized<'a> {
+    /// MXFP8 weights with one scale per 32 values.
     pub weight: &'a Mxfp8Matrix,
+    /// Offset into the activation's value buffer in bytes, a multiple of 32.
     pub x_offset: usize,
+    /// Row-major BF16 output, `[m, n]`.
     pub out: CudaViewMut<'a, bf16>,
 }
 
 /// One product `out [m, n] = x [m, k] @ weight [n, k]^T` with separate E4M3 values and
 /// per-row F32 scales (e.g. draft weights in `ops::draft::Fp8Rows`).
 pub struct Fp8RawGemm<'a> {
+    /// Row-major E4M3 weights, `[rows, k]`.
     pub values: CudaView<'a, u8>,
+    /// One F32 scale per weight row.
     pub scales: CudaView<'a, f32>,
+    /// Number of weight rows and output columns.
     pub rows: usize,
+    /// Number of weight columns and input columns.
     pub k: usize,
+    /// Row-major BF16 input, `[m, k]`.
     pub x: CudaView<'a, bf16>,
+    /// Row-major BF16 output, `[m, n]`.
     pub out: CudaViewMut<'a, bf16>,
 }
 
 /// One product `out [m, n] = x [m, k] @ weight [n, k]^T` with MXFP8 block-32 weights.
 pub struct Mxfp8Gemm<'a> {
+    /// MXFP8 weights with one scale per 32 values.
     pub weight: &'a Mxfp8Matrix,
+    /// Row-major BF16 input, `[m, k]`.
     pub x: CudaView<'a, bf16>,
+    /// Row-major BF16 output, `[m, n]`.
     pub out: CudaViewMut<'a, bf16>,
 }
 
@@ -448,9 +495,48 @@ struct GemmBatch {
     count: i32,
     m: i32,
     k: i32,
+    pdl: i32,
+}
+
+/// Kernel parameter, as `gemm8::SplitKBatch` in the kernel.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SplitKBatch {
+    p: [GemmProduct; MAX_PRODUCTS],
+    partials: u64,
+    counters: u64,
+    count: i32,
+    m: i32,
+    k: i32,
+    pdl: i32,
+}
+
+/// One activation input to quantize, as `gemm8::QuantItem` in the kernel.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct QuantItem {
+    x: u64,
+    values: u64,
+    scales: u64,
+}
+
+/// Batched MXFP8 quantization descriptor, as `gemm8::QuantBatch` in the kernel.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct QuantBatch {
+    item: [QuantItem; MAX_PRODUCTS],
+    count: i32,
+    rows: i32,
+    k: i32,
+    pdl: i32,
 }
 
 impl LinearFp8 {
+    /// Loads the FP8 linear kernels for this CUDA context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "linear_fp8", cubin!("linear_fp8"))?;
         let sms = usize::try_from(ctx.attribute(
@@ -470,6 +556,10 @@ impl LinearFp8 {
             )?;
             Ok(function)
         };
+        let init_stream = ctx.default_stream();
+        let splitk_partials = init_stream.alloc_zeros::<f32>(SPLITK_PARTIAL_FLOATS)?;
+        let splitk_counters = init_stream.alloc_zeros::<u32>(SPLITK_MAX_TILES)?;
+        init_stream.synchronize()?;
         Ok(Self {
             entries: vec![
                 entry(2304, "gemv_fp8_k2304")?,
@@ -479,17 +569,32 @@ impl LinearFp8 {
             quantize: module.load_function("quantize_e4m3_rows")?,
             gemm: GemmFamily {
                 large: load_gemm("gemm_fp8_128x128", GEMM_SHARED)?,
+                large_shared: GEMM_SHARED,
+                med: load_gemm("gemm_fp8_64x128", GEMM_MED_SHARED)?,
+                med_shared: GEMM_MED_SHARED,
                 small: load_gemm("gemm_fp8_64x64", GEMM_SMALL_SHARED)?,
+                small_shared: GEMM_SMALL_SHARED,
                 thin: load_gemm("gemm_fp8_32x64", GEMM_THIN_SHARED)?,
+                thin_splitk: load_gemm("gemm_fp8_32x64_splitk", GEMM_THIN_SHARED)?,
+                thin_shared: GEMM_THIN_SHARED,
             },
             gemm_mxfp8: GemmFamily {
-                large: load_gemm("gemm_mxfp8_128x128", GEMM_SHARED)?,
+                large: load_gemm("gemm_mxfp8_128x128", GEMM_MXFP8_SHARED)?,
+                large_shared: GEMM_MXFP8_SHARED,
+                med: load_gemm("gemm_mxfp8_64x128", GEMM_MXFP8_MED_SHARED)?,
+                med_shared: GEMM_MXFP8_MED_SHARED,
                 small: load_gemm("gemm_mxfp8_64x64", GEMM_SMALL_SHARED)?,
-                thin: load_gemm("gemm_mxfp8_32x64", GEMM_THIN_SHARED)?,
+                small_shared: GEMM_SMALL_SHARED,
+                thin: load_gemm("gemm_mxfp8_32x64", GEMM_MXFP8_THIN_SHARED)?,
+                thin_splitk: load_gemm("gemm_mxfp8_32x64_splitk", GEMM_MXFP8_THIN_SHARED)?,
+                thin_shared: GEMM_MXFP8_THIN_SHARED,
             },
             gemm_argmax: load_gemm("gemm_fp8_128x128_argmax", GEMM_SHARED)?,
             quantize_rows: module.load_function("quantize_rows_mxfp8_dense")?,
+            quantize_rows_batch: module.load_function("quantize_rows_mxfp8_dense_batch")?,
             quantize_rows_fp8: module.load_function("quantize_rows_fp8_dense")?,
+            splitk_partials,
+            splitk_counters,
             sms,
         })
     }
@@ -653,42 +758,22 @@ impl LinearFp8 {
             k > 0 && k.is_multiple_of(GEMM_K),
             "the FP8 GEMM needs k a positive multiple of {GEMM_K}, not {k}"
         );
-        let tiles_128: usize = m.div_ceil(GEMM_TILE)
-            * products
-                .iter()
-                .map(|p| p.rows.div_ceil(GEMM_TILE))
-                .sum::<usize>();
-        let (function, tile_m, tile_n, threads, shared) = if m <= GEMM_THIN_M {
-            (
-                &family.thin,
-                GEMM_THIN_M,
-                GEMM_THIN_N,
-                GEMM_SMALL_THREADS,
-                GEMM_THIN_SHARED,
-            )
-        } else if m > GEMM_SMALL_TILE && tiles_128 >= self.sms {
-            (
-                &family.large,
-                GEMM_TILE,
-                GEMM_TILE,
-                GEMM_THREADS,
-                GEMM_SHARED,
-            )
-        } else {
-            (
-                &family.small,
-                GEMM_SMALL_TILE,
-                GEMM_SMALL_TILE,
-                GEMM_SMALL_THREADS,
-                GEMM_SMALL_SHARED,
-            )
-        };
+        let (function, tile_m, tile_n, threads, shared) =
+            self.select_gemm_tile(family, m, products.iter().map(|p| p.rows));
         // Each distinct input, by address, and its offset in the scratch.
         let mut inputs: Vec<(u64, usize)> = Vec::new();
+        let use_pdl = !cfg!(sm89) && m <= GEMM_SMALL_TILE;
+        let mut quant_batch = QuantBatch {
+            rows: i32::try_from(m).context("too many rows")?,
+            k: i32::try_from(k)?,
+            pdl: i32::from(use_pdl),
+            ..QuantBatch::default()
+        };
         let mut batch = GemmBatch {
             count: i32::try_from(products.len())?,
             m: i32::try_from(m).context("too many rows")?,
             k: i32::try_from(k)?,
+            pdl: i32::from(use_pdl),
             ..GemmBatch::default()
         };
         let (values_base, _) = scratch.values.device_ptr(stream);
@@ -718,7 +803,17 @@ impl LinearFp8 {
                     scratch.values.len(),
                     offset + m * k
                 );
-                self.quantize_rows(stream, &p.x, m, k, scratch, offset)?;
+                if cfg!(sm89) {
+                    self.quantize_rows(stream, &p.x, m, k, scratch, offset)?;
+                } else {
+                    let q_idx = usize::try_from(quant_batch.count)?;
+                    quant_batch.item[q_idx] = QuantItem {
+                        x: x_ptr,
+                        values: values_base + u64::try_from(offset)?,
+                        scales: scales_base + u64::try_from(offset / 32)?,
+                    };
+                    quant_batch.count += 1;
+                }
                 inputs.push((x_ptr, offset));
                 offset
             };
@@ -734,19 +829,145 @@ impl LinearFp8 {
                 tile_end: i32::try_from(tiles).context("too many tiles")?,
             };
         }
+        if quant_batch.count > 0 {
+            let qconfig = LaunchConfig {
+                grid_dim: (
+                    u32::try_from(m.div_ceil(8))?,
+                    u32::try_from(quant_batch.count)?,
+                    1,
+                ),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: every `quant_batch.item[..count]` holds valid `[m, k]` BF16 input and
+            // `[m, k]` / `[m, k / 32]` MXFP8 scratch slices validated above.
+            unsafe {
+                launch_by_value(
+                    stream,
+                    &self.quantize_rows_batch,
+                    qconfig,
+                    &quant_batch,
+                    use_pdl,
+                )?;
+            }
+        }
+        self.dispatch_gemm(
+            family, stream, &batch, tiles, tile_m, tile_n, threads, shared, function,
+        )
+    }
+
+    /// Chooses the tile kernel (`32x64`, `64x64`, `64x128`, or `128x128`) for a batch of
+    /// products of height `m`. Prefers `64x128` over `128x128` when `128x128` suffers a wave
+    /// tail (< 80% SM utilization) and `64x128` recovers >= 10 percentage points (e.g. `W_o`
+    /// at `m = 2560`: 360 blocks = 2.12 waves / 70.6% -> 720 blocks = 4.24 waves / 84.7%).
+    fn select_gemm_tile<'a>(
+        &self,
+        family: &'a GemmFamily,
+        m: usize,
+        n_rows: impl Iterator<Item = usize>,
+    ) -> (&'a CudaFunction, usize, usize, u32, u32) {
+        let n_tiles_128: usize = n_rows.map(|n| n.div_ceil(GEMM_TILE)).sum();
+        let tiles_128 = m.div_ceil(GEMM_TILE) * n_tiles_128;
+        if m <= GEMM_THIN_M {
+            (
+                &family.thin,
+                GEMM_THIN_M,
+                GEMM_THIN_N,
+                GEMM_SMALL_THREADS,
+                family.thin_shared,
+            )
+        } else if m > GEMM_SMALL_TILE && tiles_128 >= self.sms {
+            let tiles_med = m.div_ceil(GEMM_MED_M) * n_tiles_128;
+            let sms = self.sms.max(1);
+            let eff_128 = tiles_128 as f64 / (tiles_128.div_ceil(sms) * sms) as f64;
+            let eff_med = tiles_med as f64 / (tiles_med.div_ceil(sms) * sms) as f64;
+            if eff_128 < 0.80 && eff_med >= eff_128 + 0.10 {
+                (
+                    &family.med,
+                    GEMM_MED_M,
+                    GEMM_MED_N,
+                    GEMM_THREADS,
+                    family.med_shared,
+                )
+            } else {
+                (
+                    &family.large,
+                    GEMM_TILE,
+                    GEMM_TILE,
+                    GEMM_THREADS,
+                    family.large_shared,
+                )
+            }
+        } else {
+            (
+                &family.small,
+                GEMM_SMALL_TILE,
+                GEMM_SMALL_TILE,
+                GEMM_SMALL_THREADS,
+                family.small_shared,
+            )
+        }
+    }
+
+    /// Launches either the split-K GEMM (for narrow low-tile batches on `sm_120a`) or the
+    /// standard GEMM, with PDL enabled on `sm_120a`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "family, stream, descriptor, grid and tile metadata"
+    )]
+    fn dispatch_gemm(
+        &self,
+        family: &GemmFamily,
+        stream: &CudaStream,
+        batch: &GemmBatch,
+        tiles: usize,
+        tile_m: usize,
+        tile_n: usize,
+        threads: u32,
+        shared: u32,
+        function: &CudaFunction,
+    ) -> anyhow::Result<()> {
+        let steps = usize::try_from(batch.k)? / GEMM_K;
+        let split_k =
+            if !cfg!(sm89) && tile_m == GEMM_THIN_M && tiles > 0 && tiles <= SPLITK_MAX_TILES {
+                let desired = (2 * self.sms) / tiles;
+                let max_by_steps = steps / 4;
+                let max_by_buf = (SPLITK_PARTIAL_FLOATS / (tile_m * tile_n)) / tiles;
+                desired.min(max_by_steps).min(max_by_buf).clamp(1, 6)
+            } else {
+                1
+            };
+        let pdl = batch.pdl != 0;
+        if split_k > 1 {
+            let splitk_fn = &family.thin_splitk;
+            let (partials, _) = self.splitk_partials.device_ptr(stream);
+            let (counters, _) = self.splitk_counters.device_ptr(stream);
+            let sk = SplitKBatch {
+                p: batch.p,
+                partials,
+                counters,
+                count: batch.count,
+                m: batch.m,
+                k: batch.k,
+                pdl: batch.pdl,
+            };
+            let config = LaunchConfig {
+                grid_dim: (u32::try_from(tiles)?, u32::try_from(split_k)?, 1),
+                block_dim: (threads, 1, 1),
+                shared_mem_bytes: shared,
+            };
+            // SAFETY: `sk` matches `gemm8::SplitKBatch`; `tiles * split_k * tile_m * tile_n <=
+            // SPLITK_PARTIAL_FLOATS` and `tiles <= SPLITK_MAX_TILES` were enforced above, and
+            // counters self-reset to 0 before the last split exits.
+            return unsafe { launch_by_value(stream, splitk_fn, config, &sk, pdl) };
+        }
         let config = LaunchConfig {
             grid_dim: (u32::try_from(tiles)?, 1, 1),
             block_dim: (threads, 1, 1),
             shared_mem_bytes: shared,
         };
-        // SAFETY: `batch` has the kernel's `gemm8::Batch` layout. Each product's x region
-        // holds m rows of k quantized values and m * k / 32 scales, written above on this
-        // stream; each weight holds at least n rows of k bytes and its per-row or per-32
-        // scales, and the kernel reads only rows below n of it (zero-filling the rest) and
-        // x rows below m. It stores only rows below m and columns below n of `out`, sized
-        // m x n above. k is a multiple of 128, the stage width, so every 16-byte copy is
-        // aligned and in bounds.
-        unsafe { launch_by_value(stream, function, config, &batch, false) }
+        // SAFETY: `batch` has the kernel's `gemm8::Batch` layout, validated by the caller.
+        unsafe { launch_by_value(stream, function, config, batch, pdl) }
     }
 
     /// Single-product FP8 tensor-core LM head with a fused 128 x 128 tile-argmax epilogue:
@@ -904,40 +1125,13 @@ impl LinearFp8 {
             k.is_multiple_of(GEMM_K),
             "the FP8 GEMM needs k a multiple of {GEMM_K}, not {k}"
         );
-        let tiles_128: usize = m.div_ceil(GEMM_TILE)
-            * products
-                .iter()
-                .map(|p| p.rows.div_ceil(GEMM_TILE))
-                .sum::<usize>();
-        let (function, tile_m, tile_n, threads, shared) = if m <= GEMM_THIN_M {
-            (
-                &family.thin,
-                GEMM_THIN_M,
-                GEMM_THIN_N,
-                GEMM_SMALL_THREADS,
-                GEMM_THIN_SHARED,
-            )
-        } else if m > GEMM_SMALL_TILE && tiles_128 >= self.sms {
-            (
-                &family.large,
-                GEMM_TILE,
-                GEMM_TILE,
-                GEMM_THREADS,
-                GEMM_SHARED,
-            )
-        } else {
-            (
-                &family.small,
-                GEMM_SMALL_TILE,
-                GEMM_SMALL_TILE,
-                GEMM_SMALL_THREADS,
-                GEMM_SMALL_SHARED,
-            )
-        };
+        let (function, tile_m, tile_n, threads, shared) =
+            self.select_gemm_tile(family, m, products.iter().map(|p| p.rows));
         let mut batch = GemmBatch {
             count: i32::try_from(products.len())?,
             m: i32::try_from(m).context("too many rows")?,
             k: i32::try_from(k)?,
+            pdl: i32::from(!cfg!(sm89) && m <= GEMM_SMALL_TILE),
             ..GemmBatch::default()
         };
         let (values_base, _) = scratch.values.device_ptr(stream);
@@ -970,16 +1164,9 @@ impl LinearFp8 {
                 tile_end: i32::try_from(tiles).context("too many tiles")?,
             };
         }
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(tiles)?, 1, 1),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: shared,
-        };
-        // SAFETY: `batch` has the kernel's `gemm8::Batch` layout. Each product's `x_offset`
-        // points to `m * k` MXFP8 values and `m * k / 32` scales inside `scratch` written on
-        // this stream; each weight holds at least `n` rows of `k` bytes and its per-row or
-        // per-32 scales, and `out` holds `m * n` BF16 values. `k` is a multiple of 128.
-        unsafe { launch_by_value(stream, function, config, &batch, false) }
+        self.dispatch_gemm(
+            family, stream, &batch, tiles, tile_m, tile_n, threads, shared, function,
+        )
     }
 
     /// Quantizes `x` (`[rows, k]`) into `scratch` at value offset `offset` (a multiple of

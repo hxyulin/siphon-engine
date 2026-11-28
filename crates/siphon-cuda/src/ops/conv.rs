@@ -38,8 +38,8 @@ pub const MOE_CONV_ROWS: usize = 8;
 pub const MOE_PACKED_MAX_TILES: usize = 576;
 const MOE_CONV_THREADS: u32 = 192;
 const MOE_CONV_BLOCK_COLS: usize = 768;
-/// Tile of `moe_conv_residual_rows_2304`: 29 output rows x 128 cols, 128 threads.
-const MOE_CONV_WIDE_ROWS: usize = 29;
+/// Tile of `moe_conv_residual_rows_2304`: 61 output rows x 128 cols, 128 threads.
+const MOE_CONV_WIDE_ROWS: usize = 61;
 const MOE_CONV_WIDE_THREADS: u32 = 128;
 const MOE_CONV_WIDE_BLOCK_COLS: usize = 128;
 /// Max rows of `moe_conv_residual_step_rows_2304` and `moe_conv_residual_batch_verify_2304`.
@@ -374,15 +374,7 @@ impl Conv {
     ) -> anyhow::Result<()> {
         let _ = combined;
         self.moe_conv_residual_rows_inner(
-            stream,
-            experts,
-            weights,
-            weight,
-            state,
-            residual,
-            out,
-            None,
-            rows,
+            stream, experts, weights, weight, state, residual, out, None, rows,
         )
     }
 
@@ -807,7 +799,11 @@ impl Conv {
         check_len("weight", weight.len(), HIDDEN * KERNEL)?;
         check_len("x", x.len(), rows * HIDDEN)?;
         check_len("residual", residual.len(), rows * HIDDEN)?;
-        check_len("slices", packed.slices.len(), packed.num_slices * PACKED_SLICE_WORDS)?;
+        check_len(
+            "slices",
+            packed.slices.len(),
+            packed.num_slices * PACKED_SLICE_WORDS,
+        )?;
         ensure!(
             !packed.states.is_empty() && packed.states.len().is_multiple_of(BATCH_STATE_WORDS),
             "states has {} elements, not a positive multiple of {BATCH_STATE_WORDS}",
@@ -861,11 +857,18 @@ impl Conv {
         let (experts, weights, residual) = (experts.view(), weights.view(), residual.view());
         let (mut combined, mut out) = (combined.view_mut(), out.view_mut());
         ensure!(rows > 0, "no rows");
-        ensure!(packed.num_slices > 0 && !tiles.is_empty(), "no packed slices or tiles");
+        ensure!(
+            packed.num_slices > 0 && !tiles.is_empty(),
+            "no packed slices or tiles"
+        );
         check_len("weight", weight.len(), HIDDEN * KERNEL)?;
         check_len("experts", experts.len(), rows * TOP_K * HIDDEN)?;
         check_len("weights", weights.len(), rows * TOP_K)?;
-        check_len("slices", packed.slices.len(), packed.num_slices * PACKED_SLICE_WORDS)?;
+        check_len(
+            "slices",
+            packed.slices.len(),
+            packed.num_slices * PACKED_SLICE_WORDS,
+        )?;
         ensure!(
             !packed.states.is_empty() && packed.states.len().is_multiple_of(BATCH_STATE_WORDS),
             "states has {} elements, not a positive multiple of {BATCH_STATE_WORDS}",
@@ -903,9 +906,7 @@ impl Conv {
         // checked above, each `tiles` entry names a valid `(local_tile, slice_idx)` pair,
         // each slice's word 5 in `states` is a live `[3, 2304]` F32 conv state, and before
         // `pdl_wait` the kernel reads only `weight`.
-        unsafe {
-            args.launch_pdl(stream, &self.moe_conv_residual_rows_packed_2304, config)
-        }
+        unsafe { args.launch_pdl(stream, &self.moe_conv_residual_rows_packed_2304, config) }
     }
 
     /// Shifts up to all four conv streams (`k_raw`, `v_raw`, `proj`, `combined`) of a visit
@@ -921,7 +922,11 @@ impl Conv {
     ) -> anyhow::Result<()> {
         ensure!(rows > 0, "no rows");
         ensure!(packed.num_slices > 0, "no packed slices");
-        check_len("slices", packed.slices.len(), packed.num_slices * PACKED_SLICE_WORDS)?;
+        check_len(
+            "slices",
+            packed.slices.len(),
+            packed.num_slices * PACKED_SLICE_WORDS,
+        )?;
         ensure!(
             !packed.states.is_empty() && packed.states.len().is_multiple_of(BATCH_STATE_WORDS),
             "states has {} elements, not a positive multiple of {BATCH_STATE_WORDS}",

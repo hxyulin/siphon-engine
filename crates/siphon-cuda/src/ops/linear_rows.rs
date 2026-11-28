@@ -37,7 +37,7 @@ const TILE_COLUMNS: usize = 8;
 const MAX_TILES: usize = 4;
 /// Rows one block covers at most (`TILE_COLUMNS * MAX_TILES`).
 const CHUNK_ROWS: usize = TILE_COLUMNS * MAX_TILES;
-/// Most rows one launch takes (chunks of [`CHUNK_ROWS`] along `gridDim.x` above 32).
+/// Most rows one launch takes (32-row chunks along `gridDim.x` for larger inputs).
 pub const MAX_ROWS: usize = 256;
 /// Weight rows per block, `kTileRows` in the kernel.
 const TILE_ROWS: usize = 16;
@@ -75,9 +75,13 @@ pub enum RowsWeight<'a> {
     Fp8(&'a Fp8Matrix),
     /// E4M3 values `[rows, k]` and F32 scales `[rows]` in separate buffers (e.g. draft weights).
     Fp8Raw {
+        /// Row-major E4M3 weight bytes.
         values: CudaView<'a, u8>,
+        /// One F32 scale per weight row.
         scales: CudaView<'a, f32>,
+        /// Number of weight rows.
         rows: usize,
+        /// Number of values per weight row.
         k: usize,
     },
     /// E4M3 with one UE8M0 scale per 32 weights.
@@ -249,7 +253,7 @@ const PAIR_FROM_TILES: usize = 3;
 
 impl Entry {
     /// The entry point, grid `(x, y)` and shared memory per warp for `m` rows: single-chunk
-    /// entry points up to [`CHUNK_ROWS`], and 32-row chunks along `gridDim.x` above so
+    /// entry points up to 32 rows, and 32-row chunks along `gridDim.x` above so
     /// sibling chunks share each weight tile in L2.
     fn shape(
         &self,
@@ -284,6 +288,7 @@ impl Entry {
     }
 }
 
+/// CUDA entry points for multi-row dense matrix products.
 #[derive(Debug)]
 pub struct LinearRows {
     entries: Vec<Entry>,
@@ -354,6 +359,11 @@ fn resolve_weight(
 }
 
 impl LinearRows {
+    /// Loads the multi-row linear kernels for this CUDA context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     #[expect(
         clippy::too_many_lines,
         reason = "loads BF16, FP8 and NVFP4 multi-row and argmax kernels"
@@ -737,6 +747,8 @@ impl LinearRows {
         let (function, (grid_x, grid_y), per_warp) =
             entry.shape(m, splits, vocab_tiles, vocab_pairs);
         let partial_stride = if m > CHUNK_ROWS { grid_y } else { grid_x };
+        let block_threads = u32::try_from(32 * splits)?;
+        let shared_mem_bytes = splits * per_warp;
         ensure!(
             partial_vals.len() >= m * partial_stride && partial_idxs.len() >= m * partial_stride,
             "partial buffers ({}, {}) need at least {} elements ({m} x {partial_stride})",
@@ -746,8 +758,8 @@ impl LinearRows {
         );
         let config = LaunchConfig {
             grid_dim: (u32::try_from(grid_x)?, u32::try_from(grid_y)?, 1),
-            block_dim: (u32::try_from(32 * splits)?, 1, 1),
-            shared_mem_bytes: u32::try_from(splits * per_warp)?,
+            block_dim: (block_threads, 1, 1),
+            shared_mem_bytes: u32::try_from(shared_mem_bytes)?,
         };
         let mut args = KernelArgs::default();
         args.u64(w_ptr).u64(scale_ptr);

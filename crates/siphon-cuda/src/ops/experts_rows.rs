@@ -34,8 +34,9 @@ const SINGLE_MAX_ROWS: usize = 8;
 const INLINE_MAX_ROWS: usize = 8;
 /// `u32` words of `ExpertRowsMeta`'s fixed header (`offsetof(ExpertRowsMeta, pair_list) / 4`).
 const META_HEADER_U32: usize = 2056 / 4;
-/// Pairs per chunk for the BF16 wide path.
+/// Pairs per chunk for the BF16 wide path (`m = 9..=32`) and `wide64` path (`m > 32`).
 const WIDE_BF16_CHUNK_CAP: i32 = 32;
+const WIDE64_BF16_CHUNK_CAP: i32 = 64;
 /// Experts each row routes to.
 const SLOTS: usize = 8;
 /// Routed experts.
@@ -53,9 +54,9 @@ const WARPS: usize = 4;
 const RINGS: [usize; 2] = [3, 4];
 const DEEP_RING_ROWS: usize = 3;
 /// Dynamic shared memory per block: `kWarps` warps of `ring` slots, each 16 rows of 128
-/// weight bytes and 16 bytes of block scales.
+/// weight bytes (`24 KiB` at `ring = 3`, fitting 4 blocks/SM = 16 warps/SM on `sm_120a`).
 const fn smem(ring: usize) -> usize {
-    WARPS * ring * 16 * (128 + 16)
+    WARPS * ring * 16 * 128
 }
 /// Dynamic shared memory per block for 4-bit offset scales (`nvfp4_s4`): `ring` weight-only
 /// slots (16 * 128 B each) plus one contiguous 16 * 72 B tile-scale buffer per warp.
@@ -80,10 +81,14 @@ pub struct ExpertsRows {
     multi_blocks: [usize; 3],
     /// 1-block grouping kernel for `m > 32`.
     group: CudaFunction,
-    /// Resident wide MLP kernels (`m > 32`).
+    /// Resident wide MLP kernels (`m = 9..=32`, 32 pairs/chunk).
     wide_kernels: [CudaFunction; 3],
     /// Blocks of each wide kernel that fit on the GPU at once.
     wide_blocks: [usize; 3],
+    /// Resident wide64 MLP kernels (`m > 32`, 64 pairs/chunk, `0 = nvfp4`, `1 = mxfp8`).
+    wide64_kernels: [CudaFunction; 2],
+    /// Blocks of each wide64 kernel that fit on the GPU at once.
+    wide64_blocks: [usize; 2],
     /// MXFP6 E2M3 single-group (`m <= 8`), multi-group (`9..=32`), and wide (`> 32`) kernels.
     mxfp6_kernel: CudaFunction,
     mxfp6_blocks: usize,
@@ -154,6 +159,10 @@ impl ExpertsRows {
         let group = module.load_function("expert_group_rows")?;
         let (wide_nvfp4, wide_nvfp4_blocks) = load("expert_mlp_rows_wide_nvfp4_3", smem(RINGS[0]))?;
         let (wide_mxfp8, wide_mxfp8_blocks) = load("expert_mlp_rows_wide_mxfp8_3", smem(RINGS[0]))?;
+        let (wide64_nvfp4, wide64_nvfp4_blocks) =
+            load("expert_mlp_rows_wide64_nvfp4_3", smem(RINGS[0]))?;
+        let (wide64_mxfp8, wide64_mxfp8_blocks) =
+            load("expert_mlp_rows_wide64_mxfp8_3", smem(RINGS[0]))?;
         let wide_s4_ring = if cfg!(sm89) { RINGS[1] } else { RINGS[0] };
         let (wide_nvfp4_s4, wide_nvfp4_s4_blocks) = load(
             &format!("expert_mlp_rows_wide_nvfp4_s4_{wide_s4_ring}"),
@@ -176,6 +185,8 @@ impl ExpertsRows {
             group,
             wide_kernels: [wide_nvfp4, wide_mxfp8, wide_nvfp4_s4],
             wide_blocks: [wide_nvfp4_blocks, wide_mxfp8_blocks, wide_nvfp4_s4_blocks],
+            wide64_kernels: [wide64_nvfp4, wide64_mxfp8],
+            wide64_blocks: [wide64_nvfp4_blocks, wide64_mxfp8_blocks],
             mxfp6_kernel,
             mxfp6_blocks,
             mxfp6_multi,
@@ -336,12 +347,18 @@ impl ExpertsRows {
         ensure!(n13 == n2, "w13 has {n13} experts and w2 {n2}");
 
         if m > INLINE_MAX_ROWS {
+            let use_wide64 = m > 32 && (format == 0 || format == 1);
+            let chunk_cap = if use_wide64 {
+                WIDE64_BF16_CHUNK_CAP
+            } else {
+                WIDE_BF16_CHUNK_CAP
+            };
             let sync_end = i32::try_from((2 + groups).next_multiple_of(2))?;
             let mut gargs = KernelArgs::default();
             gargs
                 .ptr(&indices, stream)
                 .i32(i32::try_from(m)?)
-                .i32(WIDE_BF16_CHUNK_CAP)
+                .i32(chunk_cap)
                 .ptr_mut(&mut sync, stream)
                 .i32(sync_end);
             let gcfg = LaunchConfig {
@@ -371,6 +388,12 @@ impl ExpertsRows {
                     self.mxfp6_wide_blocks,
                     smem_mxfp6(RINGS[0]),
                 )
+            } else if use_wide64 {
+                (
+                    &self.wide64_kernels[format],
+                    self.wide64_blocks[format],
+                    smem(RINGS[0]),
+                )
             } else {
                 let ring = if cfg!(sm89) && format == 2 {
                     RINGS[1]
@@ -392,8 +415,8 @@ impl ExpertsRows {
                 block_dim: (u32::try_from(WARPS * 32)?, 1, 1),
                 shared_mem_bytes: u32::try_from(wide_smem)?,
             };
-            // SAFETY: the arguments match `expert_mlp_rows_wide_*`; `expert_group_rows` wrote the
-            // metadata at `sync + sync_end` before this kernel's `pdl_wait`, and the last block
+            // SAFETY: the arguments match `expert_mlp_rows_wide[64]_*`; `expert_group_rows` wrote
+            // the metadata at `sync + sync_end` before this kernel's `pdl_wait`, and the last block
             // zeroes both counters and metadata.
             return unsafe { args.launch_pdl(stream, wide_kernel, config) };
         }

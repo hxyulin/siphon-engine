@@ -216,21 +216,33 @@ constexpr int kMoeConvRows = 8;
 constexpr int kMoeConvCols = 4;
 constexpr int kMoeConvThreads = 192;
 constexpr int kMoeConvBlockCols = kMoeConvThreads * kMoeConvCols;
-// Tile of moe_conv_residual_rows_2304: 29 output rows + 3 halo rows = 32 rows (4 full
-// steps of 8 half-warps). Each half-warp (16 threads x 8 BF16s = 128 cols) handles one
-// row with 16-byte uint4 loads/stores, reducing halo expert reads from 37.5% to 10.3%.
-constexpr int kMoeConvWideRows = 29;
+// Tile of moe_conv_residual_rows_2304: 61 output rows + 3 halo rows = 64 rows (8 full
+// steps of 8 half-warps) through a 32-row rolling shared-memory ring. Each half-warp
+// (16 threads x 8 BF16s = 128 cols) handles one row with 16-byte uint4 loads/stores,
+// reducing halo expert reads from 10.3% to 4.9% at unchanged SMEM (8 KB) and barrier count.
+constexpr int kMoeConvWideRows = 61;
 constexpr int kMoeConvWideCols = 8;
 constexpr int kMoeConvWideColThreads = 16;
 constexpr int kMoeConvWideRowGroups = 8;
 constexpr int kMoeConvWideThreads = kMoeConvWideColThreads * kMoeConvWideRowGroups;
 constexpr int kMoeConvWideBlockCols = kMoeConvWideColThreads * kMoeConvWideCols;
 constexpr int kMoeConvWideWindow = kMoeConvWideRows + kKernel - 1;
+constexpr int kMoeConvWideRing = 32;
 // Max rows of moe_conv_residual_step_rows_2304 and moe_conv_residual_batch_verify_2304.
 constexpr int kStepMaxRows = 8;
 static_assert(kHidden % kMoeConvBlockCols == 0, "blocks cover the row");
 static_assert(kHidden % kMoeConvWideBlockCols == 0, "wide blocks cover the row");
 static_assert(kMoeConvWideWindow % kMoeConvWideRowGroups == 0, "window fills whole steps");
+static_assert((kMoeConvWideRing & (kMoeConvWideRing - 1)) == 0 &&
+                  kMoeConvWideRing >= 2 * kMoeConvWideRowGroups + kKernel,
+              "ring avoids step-to-step overwrite races with 1 barrier per step");
+
+// Bit-exact x / kShortDivisor (see div_short_conv in routing.cu).
+__device__ __forceinline__ float div_short_conv(float x) {
+    const float r = 1.f / kShortDivisor;
+    const float q = __fmul_rn(x, r);
+    return copysignf(fmaf(fmaf(-q, kShortDivisor, x), r, q), x);
+}
 
 __device__ __forceinline__ void load_bf16x4(const __nv_bfloat16* p, float (&v)[4]) {
     const uint2 packed = *reinterpret_cast<const uint2*>(p);
@@ -261,9 +273,9 @@ __device__ __forceinline__ void combine_row_wide(const __nv_bfloat16* experts, c
     for (int x = 0; x < kTopK; x += 2) {
         const float wx0 = wv[x];
         const float wx1 = wv[x + 1];
-        const uint4 raw0 = wx0 != 0.f ? *reinterpret_cast<const uint4*>(e + size_t(x) * kHidden)
+        const uint4 raw0 = wx0 != 0.f ? __ldcs(reinterpret_cast<const uint4*>(e + size_t(x) * kHidden))
                                       : make_uint4(0u, 0u, 0u, 0u);
-        const uint4 raw1 = wx1 != 0.f ? *reinterpret_cast<const uint4*>(e + size_t(x + 1) * kHidden)
+        const uint4 raw1 = wx1 != 0.f ? __ldcs(reinterpret_cast<const uint4*>(e + size_t(x + 1) * kHidden))
                                       : make_uint4(0u, 0u, 0u, 0u);
         if (wx0 != 0.f) {
             float v0[kMoeConvWideCols];
@@ -310,7 +322,8 @@ moe_conv_residual_rows_2304(const __nv_bfloat16* experts, const float* weights,
                             const __nv_bfloat16* proj, float* proj_state,
                             const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
                             float* k_state, float* v_state) {
-    __shared__ __align__(16) __nv_bfloat16 comb_s[kMoeConvWideWindow][kMoeConvWideBlockCols];
+    constexpr int kRingMask = kMoeConvWideRing - 1;
+    __shared__ __align__(16) __nv_bfloat16 comb_s[kMoeConvWideRing][kMoeConvWideBlockCols];
     __shared__ __align__(16) float old_state_s[kKernel - 1][kMoeConvWideBlockCols];
     __shared__ float taps_s[kKernel][kMoeConvWideCols][kMoeConvWideColThreads];
     const int tid = threadIdx.x;
@@ -361,22 +374,23 @@ moe_conv_residual_rows_2304(const __nv_bfloat16* experts, const float* weights,
                 __float2bfloat16(s0.x), __float2bfloat16(s0.y), __float2bfloat16(s0.z), __float2bfloat16(s0.w),
                 __float2bfloat16(s1.x), __float2bfloat16(s1.y), __float2bfloat16(s1.z), __float2bfloat16(s1.w),
             };
-            *reinterpret_cast<uint4*>(&comb_s[idx][c_local]) = *reinterpret_cast<const uint4*>(cb);
+            *reinterpret_cast<uint4*>(&comb_s[idx & kRingMask][c_local]) = *reinterpret_cast<const uint4*>(cb);
         } else if (r < r_end) {
             __nv_bfloat16 cb[kMoeConvWideCols];
             combine_row_wide(experts, weights, r, c0, cb);
-            *reinterpret_cast<uint4*>(&comb_s[idx][c_local]) = *reinterpret_cast<const uint4*>(cb);
+            *reinterpret_cast<uint4*>(&comb_s[idx & kRingMask][c_local]) = *reinterpret_cast<const uint4*>(cb);
         }
         __syncthreads();
         if (idx >= kOld && r < r_end) {
             const float* rp = residual + size_t(r) * kHidden + c0;
-            const float4 r_lo = *reinterpret_cast<const float4*>(rp);
-            const float4 r_hi = *reinterpret_cast<const float4*>(rp + 4);
+            const float4 r_lo = __ldcs(reinterpret_cast<const float4*>(rp));
+            const float4 r_hi = __ldcs(reinterpret_cast<const float4*>(rp + 4));
             const float rv[kMoeConvWideCols] = {r_lo.x, r_lo.y, r_lo.z, r_lo.w, r_hi.x, r_hi.y, r_hi.z, r_hi.w};
             float win[kKernel][kMoeConvWideCols];
 #pragma unroll
             for (int k = 0; k < kKernel; ++k) {
-                unpack_bf16x8(*reinterpret_cast<const uint4*>(&comb_s[idx - kOld + k][c_local]), win[k]);
+                unpack_bf16x8(*reinterpret_cast<const uint4*>(&comb_s[(idx - kOld + k) & kRingMask][c_local]),
+                              win[k]);
             }
             __nv_bfloat16 o[kMoeConvWideCols];
 #pragma unroll
@@ -387,7 +401,7 @@ moe_conv_residual_rows_2304(const __nv_bfloat16* experts, const float* weights,
                 for (int k = 0; k < kKernel; ++k) {
                     acc = __fadd_rn(acc, __fmul_rn(win[k][j], taps_s[k][j][lane16]));
                 }
-                const float y = round_bf16(__fdiv_rn(__fadd_rn(round_bf16(acc), win[kOld][j]), kShortDivisor));
+                const float y = round_bf16(div_short_conv(__fadd_rn(round_bf16(acc), win[kOld][j])));
                 o[j] = __float2bfloat16(__fadd_rn(rv[j], y));
             }
             *reinterpret_cast<uint4*>(out + size_t(r) * kHidden + c0) = *reinterpret_cast<const uint4*>(o);
@@ -407,7 +421,7 @@ moe_conv_residual_rows_2304(const __nv_bfloat16* experts, const float* weights,
             const int src_r = i - kOld;
             float sv[kMoeConvWideCols];
             if (src_r < kMoeConvWideRows) {
-                unpack_bf16x8(*reinterpret_cast<const uint4*>(&comb_s[kOld + src_r][c_local]), sv);
+                unpack_bf16x8(*reinterpret_cast<const uint4*>(&comb_s[(kOld + src_r) & kRingMask][c_local]), sv);
             } else {
                 __nv_bfloat16 cb[kMoeConvWideCols];
                 combine_row_wide(experts, weights, src_r, c0, cb);

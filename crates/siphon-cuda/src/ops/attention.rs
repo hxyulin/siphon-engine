@@ -67,6 +67,8 @@ const CONV_TAPS: usize = 4;
 const KV_ROW: usize = KV_HEADS * HEAD_DIM;
 /// Split rows the partial buffers hold per query head, `kMaxSplits` in the kernel.
 const MAX_SPLITS: usize = 64;
+/// Split rows for the all-8-KV-heads contiguous NVFP4 decode kernel (`kMaxWideSplits`).
+const MAX_WIDE_SPLITS: usize = 256;
 /// Splits of a large cache: 8 KV heads times 40 splits is 320 blocks, two per SM on an
 /// RTX 5090's 170 SMs, so one wave covers the cache.
 const SPLITS: usize = 40;
@@ -78,6 +80,20 @@ pub const MIN_SPLIT_SLOTS: usize = 64;
 pub const ONE_TILE_SPLIT_SLOTS: usize = 32;
 /// Threads per decode attention block.
 const DECODE_BLOCK: u32 = 128;
+/// Threads per all-8-KV-heads contiguous NVFP4 decode block (`kWideThreads`).
+const DECODE_WIDE_BLOCK: u32 = 256;
+/// Tile size (slots) of the all-8-KV-heads contiguous NVFP4 decode kernel (`kWideTile`).
+const WIDE_TILE_SLOTS: usize = 32;
+/// Dynamic shared memory of `decode_step_fp4_wide` and `decode_step_fp4_g32_wide`
+/// (`sizeof(DecodeWideShared<F>)` with 32-key double-buffered tiles).
+const WIDE_SHARED_BYTES: [u32; 2] = [80_512, 76_352];
+/// Minimum global cache capacity at which NVFP4 / NVFP4-G32 can dispatch to the wide kernel.
+pub const WIDE_MIN_CAPACITY: usize = 4096;
+/// Minimum decode position at which `Model` switches NVFP4 / NVFP4-G32 global caches to the
+/// all-8-head contiguous streaming kernel (`decode_step_fp4[_g32]_wide` + `decode_combine_wide`).
+/// Below this threshold, the single-launch `decode_step_fp4[_g32]` avoids the combiner launch
+/// and 170-block grid overhead.
+pub const WIDE_MIN_POSITION: usize = 65_536;
 /// Threads per block of the relative-bias kernel.
 const BIAS_BLOCK: u32 = 256;
 /// Most rows one [`Attention::prefill_attention`] call takes, `kPrefillMaxBlocks` blocks of
@@ -189,17 +205,23 @@ pub use siphon::{KvFormat, KvQuant};
 /// The key and value buffers of a [`KvCache`], each of shape `[slots, 8, 128]`.
 #[derive(Debug)]
 pub enum KvData {
+    /// BF16 storage, one value per channel and head.
     Bf16 {
+        /// Key vectors in position order.
         keys: CudaSlice<bf16>,
+        /// Value vectors in position order.
         values: CudaSlice<bf16>,
     },
     /// E4M3 bytes.
     Fp8 {
+        /// Key vectors in position order.
         keys: CudaSlice<u8>,
+        /// Value vectors in position order.
         values: CudaSlice<u8>,
     },
     /// NVFP4, [`FP4_ROW`] bytes per slot (see `KvFormat::Nvfp4`).
     Nvfp4 {
+        /// Key rows with their scales packed into each row.
         keys: CudaSlice<u8>,
         /// Value rows with their scales packed into each row.
         values: CudaSlice<u8>,
@@ -301,6 +323,7 @@ impl RingSlab {
         self.pooled.pages().len()
     }
 
+    /// The backing page pool shared by the slab's rings.
     #[must_use]
     pub fn pool(&self) -> &PagePool {
         self.pooled.pool()
@@ -802,6 +825,7 @@ impl KvCache {
         self.window.is_some() || position < self.slots
     }
 
+    /// Allocated cache slots. A sliding cache reuses the slots in a ring.
     #[must_use]
     pub fn slots(&self) -> usize {
         self.slots
@@ -834,6 +858,7 @@ impl KvCache {
         self.window
     }
 
+    /// The concrete format stored by this cache.
     #[must_use]
     pub fn format(&self) -> KvFormat {
         match *self.data {
@@ -866,6 +891,7 @@ impl KvCache {
         }
     }
 
+    /// The key and value buffers in their stored format.
     #[must_use]
     pub fn data(&self) -> &KvData {
         &self.data
@@ -909,8 +935,13 @@ pub struct AttentionScratch {
 }
 
 impl AttentionScratch {
+    /// Allocates partials and counters for one decode query.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocating CUDA scratch fails.
     pub fn new(stream: &Arc<CudaStream>) -> anyhow::Result<Self> {
-        let rows = HEADS * MAX_SPLITS;
+        let rows = HEADS * MAX_WIDE_SPLITS;
         Ok(Self {
             out: stream.alloc_zeros(rows * HEAD_DIM)?,
             max: stream.alloc_zeros(rows)?,
@@ -925,32 +956,46 @@ impl AttentionScratch {
 pub struct DecodeStep<'a> {
     /// Key and value projections, BF16 `[1024]`.
     pub k_raw: &'a CudaSlice<bf16>,
+    /// Raw value projection, BF16 `[1024]`.
     pub v_raw: &'a CudaSlice<bf16>,
+    /// Key and value convolution weights for this visit.
     pub conv: KvConvWeights<'a>,
     /// Conv states, F32 `[3, 1024]`.
     pub k_state: &'a mut CudaSlice<f32>,
+    /// Value convolution history, F32 `[3, 1024]`, updated in place.
     pub v_state: &'a mut CudaSlice<f32>,
     /// Query projection `[24 * 128]` and relative-position projection `[24 * 16]`, with
     /// their L2-clip scales of the same shapes.
     pub q_raw: &'a CudaSlice<bf16>,
+    /// Query L2-clip scale, BF16 `[24 * 128]`.
     pub q_scale: &'a CudaSlice<bf16>,
+    /// Relative-position projection, BF16 `[24 * 16]`.
     pub r_raw: &'a CudaSlice<bf16>,
+    /// Relative-position L2-clip scale, BF16 `[24 * 16]`.
     pub r_scale: &'a CudaSlice<bf16>,
     /// The relative bias table `[16, extent]`.
     pub table: &'a CudaSlice<bf16>,
     /// Sink logits `[24]` and output gate projection `[24 * 128]`.
     pub sinks: &'a CudaSlice<bf16>,
+    /// Output gate projection, BF16 `[24 * 128]`.
     pub gate: &'a CudaSlice<bf16>,
     /// For full attention, alpha and n_floor of the query log scaling.
     pub log_scale: Option<(f32, f32)>,
+    /// L2 clipping threshold for query and key heads.
     pub qk_threshold: f32,
+    /// L2 clipping threshold for relative-position heads.
     pub rel_threshold: f32,
+    /// Epsilon for value-head RMS normalization.
     pub eps: f32,
     /// Receives the gated attention output `[24 * 128]`.
     pub out: &'a mut CudaSlice<bf16>,
     /// Fewest cache slots per split, [`MIN_SPLIT_SLOTS`] or [`ONE_TILE_SPLIT_SLOTS`]. The
     /// summation order depends on it.
     pub min_split_slots: usize,
+    /// Whether global NVFP4 / NVFP4-G32 caches above [`WIDE_MIN_CAPACITY`] should dispatch to
+    /// the contiguous all-8-head wide kernel (`decode_step_fp4[_g32]_wide` + combiner) instead
+    /// of the single-launch short-context kernel.
+    pub prefer_wide: bool,
 }
 
 /// Splits of the cache slots that [`Attention::decode_attention`] launches for a cache of
@@ -960,6 +1005,16 @@ fn splits(sms: u32, slots: usize, min_slots: usize) -> u32 {
     let max_splits = ((2 * sms as usize) / KV_HEADS).clamp(1, SPLITS);
     let splits = slots.div_ceil(min_slots).clamp(1, max_splits);
     debug_assert!(splits <= MAX_SPLITS);
+    splits as u32
+}
+
+/// Splits for the all-8-KV-heads contiguous NVFP4 decode kernel: `sms` blocks (1 CTA/SM,
+/// 8 warps/SM, 3-stage pipelining), leaving headroom on every SM so `prefetch_l2_paced`
+/// never stalls a block into a second wave.
+fn wide_splits(sms: u32, slots: usize) -> u32 {
+    let max_splits = (sms as usize).clamp(1, MAX_WIDE_SPLITS);
+    let splits = slots.div_ceil(WIDE_TILE_SLOTS).clamp(1, max_splits);
+    debug_assert!(splits <= MAX_WIDE_SPLITS);
     splits as u32
 }
 
@@ -981,6 +1036,10 @@ pub fn prefill_blocks(rows: usize) -> usize {
 pub struct PrefillScratch {
     partials: ArenaBuf<f32>,
     counters: CudaSlice<u32>,
+    /// `[max_rows, KV_ROW]` E4M3 staging pair for sliding-window FP8 prefill
+    /// (`kv_pack_fp8_rows` + `input_keys == 2`), avoiding repeated per-Q-block
+    /// BF16->E4M3 conversion inside `prefill_attention_fp8_mma`.
+    kv_fp8_in: (CudaSlice<u8>, CudaSlice<u8>),
     /// Blocks per launch, the device's SM count.
     blocks: usize,
     /// Most rows per call.
@@ -1000,6 +1059,10 @@ impl PrefillScratch {
         Ok(Self {
             partials: ArenaBuf::Owned(stream.alloc_zeros(2 * blocks * PREFILL_SLOT)?),
             counters: stream.alloc_zeros(prefill_blocks(max_rows) * KV_HEADS)?,
+            kv_fp8_in: (
+                stream.alloc_zeros(max_rows * KV_ROW)?,
+                stream.alloc_zeros(max_rows * KV_ROW)?,
+            ),
             blocks,
             max_rows,
             decode: AttentionScratch::new(stream)?,
@@ -1034,6 +1097,10 @@ impl PrefillScratch {
         Ok(Self {
             partials: ArenaBuf::Arena(partials),
             counters: stream.alloc_zeros(prefill_blocks(max_rows) * KV_HEADS)?,
+            kv_fp8_in: (
+                stream.alloc_zeros(max_rows * KV_ROW)?,
+                stream.alloc_zeros(max_rows * KV_ROW)?,
+            ),
             blocks,
             max_rows,
             decode: AttentionScratch::new(stream)?,
@@ -1041,6 +1108,7 @@ impl PrefillScratch {
     }
 }
 
+/// CUDA entry points for attention and its KV cache operations.
 #[derive(Debug)]
 pub struct Attention {
     relative_bias: CudaFunction,
@@ -1049,12 +1117,16 @@ pub struct Attention {
     kv_append_fp8: CudaFunction,
     kv_append_rows: CudaFunction,
     kv_append_rows_fp8: CudaFunction,
+    kv_pack_fp8_rows: CudaFunction,
     decode: CudaFunction,
     decode_fp8: CudaFunction,
     decode_step: CudaFunction,
     decode_step_fp8: CudaFunction,
     decode_step_fp4: CudaFunction,
     decode_step_fp4_g32: CudaFunction,
+    decode_step_fp4_wide: CudaFunction,
+    decode_step_fp4_g32_wide: CudaFunction,
+    decode_combine_wide: CudaFunction,
     kv_append_rows_fp4: CudaFunction,
     kv_append_rows_fp4_g32: CudaFunction,
     kv_append_rows_packed: CudaFunction,
@@ -1097,6 +1169,7 @@ pub struct Attention {
 /// to measure its cost in quality. The caches stay BF16.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvRounding {
+    /// Four-bit rounding format simulated in the BF16 buffers.
     pub quant: KvQuant,
     /// Rounds each head in the Hadamard basis (see `kv_round_bf16`).
     pub rotate: bool,
@@ -1202,6 +1275,11 @@ fn extent(name: &str, len: usize, rows: usize) -> anyhow::Result<u32> {
 }
 
 impl Attention {
+    /// Loads the attention kernels for this CUDA context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     #[expect(
         clippy::too_many_lines,
         reason = "loads all attention, packed-prefill, and adaptive split-K kernel entry points"
@@ -1280,12 +1358,19 @@ impl Attention {
             kv_append_fp8: module.load_function("kv_append_fp8")?,
             kv_append_rows: module.load_function("kv_append_rows_bf16")?,
             kv_append_rows_fp8: module.load_function("kv_append_rows_fp8")?,
+            kv_pack_fp8_rows: module.load_function("kv_pack_fp8_rows")?,
             decode: module.load_function("decode_attention_bf16")?,
             decode_fp8: module.load_function("decode_attention_fp8")?,
             decode_step: module.load_function("decode_step_bf16")?,
             decode_step_fp8: module.load_function("decode_step_fp8")?,
             decode_step_fp4,
             decode_step_fp4_g32,
+            decode_step_fp4_wide: rows_function("decode_step_fp4_wide", WIDE_SHARED_BYTES[0])?,
+            decode_step_fp4_g32_wide: rows_function(
+                "decode_step_fp4_g32_wide",
+                WIDE_SHARED_BYTES[1],
+            )?,
+            decode_combine_wide: module.load_function("decode_combine_wide")?,
             kv_append_rows_fp4: module.load_function("kv_append_rows_fp4")?,
             kv_append_rows_fp4_g32: module.load_function("kv_append_rows_fp4_g32")?,
             kv_append_rows_packed: module.load_function("kv_append_rows_packed_bf16")?,
@@ -2267,22 +2352,31 @@ impl Attention {
             .ptr(s.table, stream)
             .ptr(s.sinks, stream)
             .ptr(s.gate, stream);
-        let function = match &mut *cache.data {
+        let use_wide = s.prefer_wide && cache.window.is_none() && cache.slots > WIDE_MIN_CAPACITY;
+        let (function, wide_smem) = match &mut *cache.data {
             KvData::Bf16 { keys, values } => {
                 args.ptr_mut(keys, stream).ptr_mut(values, stream);
-                &self.decode_step
+                (&self.decode_step, 0)
             }
             KvData::Fp8 { keys, values } => {
                 args.ptr_mut(keys, stream).ptr_mut(values, stream);
-                &self.decode_step_fp8
+                (&self.decode_step_fp8, 0)
             }
             KvData::Nvfp4 { keys, values } => {
                 args.ptr_mut(keys, stream).ptr_mut(values, stream);
-                &self.decode_step_fp4
+                if use_wide {
+                    (&self.decode_step_fp4_wide, WIDE_SHARED_BYTES[0])
+                } else {
+                    (&self.decode_step_fp4, 0)
+                }
             }
             KvData::Nvfp4G32 { keys, values } => {
                 args.ptr_mut(keys, stream).ptr_mut(values, stream);
-                &self.decode_step_fp4_g32
+                if use_wide {
+                    (&self.decode_step_fp4_g32_wide, WIDE_SHARED_BYTES[1])
+                } else {
+                    (&self.decode_step_fp4_g32, 0)
+                }
             }
         };
         let (log_scale, alpha, n_floor) = match s.log_scale {
@@ -2305,25 +2399,57 @@ impl Attention {
             .f32(s.rel_threshold)
             .f32(s.eps)
             .f32(SCALE);
-        let config = LaunchConfig {
-            grid_dim: (
-                KV_HEADS as u32,
-                splits(self.sms, cache.slots, s.min_split_slots),
-                1,
-            ),
-            block_dim: (DECODE_BLOCK, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: the arguments match `decode_step_bf16`'s signature, or `decode_step_fp8`'s
-        // with `uint8_t*` caches for an FP8 cache; the unsigned scalars pass as their bits.
-        // Every buffer has the length checked above, and the kernel reads no null pointer
-        // (the static conv weights only without dynamic taps). It reads slots below
-        // min(position + 1, slots) of the caches and writes slot position % slots, reads
-        // table columns below `extent`, and writes partial rows for 24 heads x at most
-        // `MAX_SPLITS` splits and 8 counters, which the scratch holds. Before `pdl_wait` it
-        // reads only weights and the position, which the doc above keeps the previous kernel
-        // from writing.
-        unsafe { args.launch_pdl(stream, function, config) }
+        if wide_smem > 0 {
+            let n_splits = wide_splits(self.sms, cache.slots);
+            let config = LaunchConfig {
+                grid_dim: (1, n_splits, 1),
+                block_dim: (DECODE_WIDE_BLOCK, 1, 1),
+                shared_mem_bytes: wide_smem,
+            };
+            // SAFETY: matches `decode_step_fp4[_g32]_wide`; writes `n_splits <= MAX_WIDE_SPLITS`
+            // partials per head into `scratch` and triggers PDL for `decode_combine_wide`.
+            unsafe { args.launch_pdl(stream, function, config) }?;
+            let mut cargs = KernelArgs::default();
+            cargs
+                .ptr(&scratch.out, stream)
+                .ptr(&scratch.max, stream)
+                .ptr(&scratch.sum, stream)
+                .ptr(s.gate, stream)
+                .ptr_mut(s.out, stream)
+                .ptr(position, stream)
+                .u32(slots)
+                .i32(n_splits.cast_signed());
+            let cconfig = LaunchConfig {
+                grid_dim: (HEADS as u32, 1, 1),
+                block_dim: (DECODE_WIDE_BLOCK, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: matches `decode_combine_wide(const float*, const float*, const float*,
+            // const bf16*, bf16*, const unsigned*, unsigned, int)`; waits on PDL for
+            // `decode_step_fp4[_g32]_wide`, combines `used <= n_splits` partials per head,
+            // writes `out`, and triggers PDL for the output projection.
+            unsafe { cargs.launch_pdl(stream, &self.decode_combine_wide, cconfig) }
+        } else {
+            let config = LaunchConfig {
+                grid_dim: (
+                    KV_HEADS as u32,
+                    splits(self.sms, cache.slots, s.min_split_slots),
+                    1,
+                ),
+                block_dim: (DECODE_BLOCK, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: the arguments match `decode_step_bf16`'s signature, or `decode_step_fp8`'s
+            // with `uint8_t*` caches for an FP8 cache; the unsigned scalars pass as their bits.
+            // Every buffer has the length checked above, and the kernel reads no null pointer
+            // (the static conv weights only without dynamic taps). It reads slots below
+            // min(position + 1, slots) of the caches and writes slot position % slots, reads
+            // table columns below `extent`, and writes partial rows for 24 heads x at most
+            // `MAX_SPLITS` splits and 8 counters, which the scratch holds. Before `pdl_wait` it
+            // reads only weights and the position, which the doc above keeps the previous kernel
+            // from writing.
+            unsafe { args.launch_pdl(stream, function, config) }
+        }
     }
 
     /// Writes `rows` tokens' keys `k` and values `v` (`[rows, 8, 128]` each) into `cache` at
@@ -2483,6 +2609,13 @@ impl Attention {
         if input_keys == 0 {
             self.append_rows(stream, cache, &start, rows, &k, &v)?;
         }
+        let prepack_fp8 = input_keys == 1 && matches!(&*cache.data, KvData::Fp8 { .. });
+        let kernel_input_keys = if prepack_fp8 {
+            self.pack_sliding_fp8_inputs(stream, &k, &v, rows, scratch)?;
+            2u32
+        } else {
+            input_keys
+        };
 
         let function = match (&*cache.data, products) {
             (KvData::Bf16 { .. }, _) => &self.prefill,
@@ -2503,7 +2636,12 @@ impl Attention {
         };
         let null_table: u64 = 0;
         let mut launch = stream.launch_builder(function);
-        launch.arg(&q).arg(&k).arg(&v);
+        launch.arg(&q);
+        if prepack_fp8 {
+            launch.arg(&scratch.kv_fp8_in.0).arg(&scratch.kv_fp8_in.1);
+        } else {
+            launch.arg(&k).arg(&v);
+        }
         match &*cache.data {
             KvData::Bf16 { keys, values } => launch.arg(keys).arg(values),
             KvData::Fp8 { keys, values }
@@ -2521,7 +2659,7 @@ impl Attention {
             .arg(&slots)
             .arg(&window)
             .arg(&extent)
-            .arg(&input_keys)
+            .arg(&kernel_input_keys)
             .arg(&SCALE)
             .arg(&null_table);
         let config = LaunchConfig {
@@ -2626,6 +2764,13 @@ impl Attention {
         if input_keys == 0 {
             self.append_rows(stream, cache, &start, rows, &k, &v)?;
         }
+        let prepack_fp8 = input_keys == 1 && matches!(&*cache.data, KvData::Fp8 { .. });
+        let kernel_input_keys = if prepack_fp8 {
+            self.pack_sliding_fp8_inputs(stream, &k, &v, rows, scratch)?;
+            2u32
+        } else {
+            input_keys
+        };
 
         let function = match (&*cache.data, products) {
             (KvData::Bf16 { .. }, _) => &self.prefill,
@@ -2643,7 +2788,12 @@ impl Attention {
             (KvData::Nvfp4G32 { .. }, Products::Fp4) => &self.prefill_fp4_g32_mma,
         };
         let mut launch = stream.launch_builder(function);
-        launch.arg(&q).arg(&k).arg(&v);
+        launch.arg(&q);
+        if prepack_fp8 {
+            launch.arg(&scratch.kv_fp8_in.0).arg(&scratch.kv_fp8_in.1);
+        } else {
+            launch.arg(&k).arg(&v);
+        }
         match &*cache.data {
             KvData::Bf16 { keys, values } => launch.arg(keys).arg(values),
             KvData::Fp8 { keys, values }
@@ -2661,7 +2811,7 @@ impl Attention {
             .arg(&slots)
             .arg(&window)
             .arg(&extent_u32)
-            .arg(&input_keys)
+            .arg(&kernel_input_keys)
             .arg(&SCALE)
             .arg(&rel_table_t);
         let config = LaunchConfig {
@@ -2675,6 +2825,31 @@ impl Attention {
         if input_keys == 1 {
             self.append_rows(stream, cache, &start, rows, &k, &v)?;
         }
+        Ok(())
+    }
+
+    /// Packs `[rows, KV_ROW]` BF16 `k` and `v` into `scratch.kv_fp8_in` (E4M3) once before
+    /// sliding-window FP8 prefill attention (`input_keys == 2`).
+    fn pack_sliding_fp8_inputs(
+        &self,
+        stream: &CudaStream,
+        k: &CudaView<'_, bf16>,
+        v: &CudaView<'_, bf16>,
+        rows: usize,
+        scratch: &mut PrefillScratch,
+    ) -> anyhow::Result<()> {
+        let (k8, v8) = &mut scratch.kv_fp8_in;
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, 1, 1),
+            block_dim: ((KV_ROW / 8) as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = stream.launch_builder(&self.kv_pack_fp8_rows);
+        launch.arg(k).arg(v).arg(k8).arg(v8);
+        // SAFETY: matches `kv_pack_fp8_rows(const bf16*, const bf16*, uint8_t*, uint8_t*)`;
+        // `k`/`v` hold `rows * KV_ROW` BF16 elements and `k8`/`v8` hold `max_rows * KV_ROW`
+        // bytes (`rows <= max_rows`).
+        unsafe { launch.launch(config) }?;
         Ok(())
     }
 

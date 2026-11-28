@@ -38,6 +38,8 @@ const POST_BLOCKS: u32 = ((2 * KV_HEADS + Q_HEADS) / 4 + 1) as u32;
 /// Blocks per row of `attention_post_rows_bf16` that compute the relative bias,
 /// `kBiasBlocks` in the kernel.
 const BIAS_BLOCKS: u32 = 24;
+/// Rows per tile of `attention_post_rows_tiled_bf16`, `kPostTileRows` in the kernel.
+const POST_TILE_ROWS: usize = 8;
 
 /// The key and value convolutions of [`Norm::attention_post`].
 pub enum KvConvWeights<'a> {
@@ -152,6 +154,7 @@ pub struct Norm {
     l2_clip_bf16_16: CudaFunction,
     attention_post_bf16: CudaFunction,
     attention_post_rows_bf16: CudaFunction,
+    attention_post_rows_tiled_bf16: CudaFunction,
     attention_post_rows_packed_bf16: CudaFunction,
     attention_post_rows_tree_bf16: CudaFunction,
 }
@@ -226,6 +229,8 @@ impl Norm {
             l2_clip_bf16_16: module.load_function("l2_clip_bf16_16")?,
             attention_post_bf16: module.load_function("attention_post_bf16")?,
             attention_post_rows_bf16: module.load_function("attention_post_rows_bf16")?,
+            attention_post_rows_tiled_bf16: module
+                .load_function("attention_post_rows_tiled_bf16")?,
             attention_post_rows_packed_bf16: module
                 .load_function("attention_post_rows_packed_bf16")?,
             attention_post_rows_tree_bf16: module.load_function("attention_post_rows_tree_bf16")?,
@@ -624,10 +629,16 @@ impl Norm {
         check("r", a.r.len(), rows * Q_HEADS * REL_DIM)?;
         check("r_scale", a.r_scale.len(), Q_HEADS * REL_DIM)?;
         let extent = bias_extent(a.bias.as_ref(), rows)?;
+        let tiled = a.batch.is_none() && a.bias.is_none();
         let config = LaunchConfig {
             grid_dim: (
                 POST_BLOCKS + if a.bias.is_some() { BIAS_BLOCKS } else { 0 },
-                u32::try_from(rows).context("too many rows")?,
+                u32::try_from(if tiled {
+                    rows.div_ceil(POST_TILE_ROWS)
+                } else {
+                    rows
+                })
+                .context("too many rows")?,
                 1,
             ),
             block_dim: (POST_THREADS, 1, 1),
@@ -689,8 +700,18 @@ impl Norm {
             .f32(n_floor)
             .f32(a.qk_threshold)
             .f32(a.rel_threshold)
-            .f32(a.eps)
-            .opt(table, stream)
+            .f32(a.eps);
+        if tiled {
+            args.i32(i32::try_from(rows).context("too many rows")?);
+            // SAFETY: the arguments match `attention_post_rows_tiled_bf16`'s signature, every
+            // per-row buffer holds `rows` rows as checked above, the grid covers `rows` in tiles
+            // of `POST_TILE_ROWS` (the kernel stops at `min(r0 + 8, rows)`), no null pointer is
+            // read, and the kernel reads only read-only weights/scales before `pdl_wait`.
+            return unsafe {
+                args.launch_pdl(stream, &self.attention_post_rows_tiled_bf16, config)
+            };
+        }
+        args.opt(table, stream)
             .opt_mut(bias.as_mut(), stream)
             .i32(i32::try_from(extent)?);
         if let Some(batch) = a.batch {
@@ -736,8 +757,15 @@ impl Norm {
             ensure!(len == want, "{name} has {len} elements, expected {want}");
             Ok(())
         };
-        ensure!(rows > 0 && a.packed.num_slices > 0, "no rows or packed slices");
-        check("slices", a.packed.slices.len(), a.packed.num_slices * PACKED_SLICE_WORDS)?;
+        ensure!(
+            rows > 0 && a.packed.num_slices > 0,
+            "no rows or packed slices"
+        );
+        check(
+            "slices",
+            a.packed.slices.len(),
+            a.packed.num_slices * PACKED_SLICE_WORDS,
+        )?;
         ensure!(
             !a.packed.states.is_empty() && a.packed.states.len().is_multiple_of(BATCH_STATE_WORDS),
             "states has {} elements, not a positive multiple of {BATCH_STATE_WORDS}",
@@ -851,7 +879,10 @@ impl Norm {
             Ok(())
         };
         ensure!(rows > 0, "no rows");
-        ensure!(a.batch.is_none(), "tree attention_post does not take a batch");
+        ensure!(
+            a.batch.is_none(),
+            "tree attention_post does not take a batch"
+        );
         ensure!(
             conv_anc.len() >= rows * CONV_TAPS,
             "conv_anc has {} elements, need at least {}",

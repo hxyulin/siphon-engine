@@ -208,7 +208,7 @@ impl ExpertFormat<'_> {
 
     /// Dynamic shared memory of an `expert_gemm_q_*` block, `kQShared` in
     /// `kernels/expert_matmul.cu`: 2 stages of 64 bytes for each of the 128 weight rows and
-    /// 128 pairs, then 2 scale slots of 16 bytes per row.
+    /// 128 pairs, then 2 scale slots of 16 bytes per row (40,960 B, 2 CTAs/SM on sm_120a).
     fn quantized_shared_bytes() -> usize {
         let rows = GEMM_COLUMNS + QUANTIZED_PAIRS;
         2 * rows * 64 + 2 * rows * 16

@@ -102,18 +102,28 @@ struct Geometry {
                   "4-bit offset scales align to cp.async");
 };
 
-// 16-byte vectors per ring slot: 16 rows of the larger stage, w13's, then 16 bytes of block
-// scales per row (non-s4 formats). For 4-bit offset scales (`kScale4`), all 9 stages of a
-// 16-row tile's scales are contiguous (16 * 72 = 1,152 B = 72 uint4 for w13; 576 B = 36 uint4
-// for w2), so they load once in stage 0 via coalesced 16-byte `cp.async.cg` into a dedicated
-// tail buffer after `kRing` weight-only slots.
+// 16-byte vectors per ring slot: 16 rows of the larger stage, w13's (2,048 B). Block scales
+// stream directly from global memory into registers, keeping 3 slots x 4 warps at exactly
+// 24 KiB/block so 4 blocks (16 warps, 33.3% occupancy) fit in sm_120a's 99 KiB shared memory.
 constexpr int kSlotWeightVecs = 16 * kStageBytes / 16;
-constexpr int kSlotVecs = kSlotWeightVecs + 16;
-constexpr int kTileScaleVecs = 16 * (kK13 / 32) / 16;
+constexpr int kSlotVecs = kSlotWeightVecs;
 
-template <bool kScale4, int kRing>
-__device__ constexpr int warp_ring_vecs() {
-    return kScale4 ? (kRing * kSlotWeightVecs + kTileScaleVecs) : (kRing * kSlotVecs);
+__device__ __forceinline__ uint32_t ld_scale_u32(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t ld_scale_u16(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.u16 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t ld_scale_u8(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.u8 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
 }
 
 __device__ __forceinline__ uint64_t evict_first_policy() {
@@ -166,12 +176,13 @@ __device__ __forceinline__ void atomic_inc_release(uint32_t* p) {
     asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(p) : "memory");
 }
 
-// Wait for all `kTiles` w13 tiles of a group, then order subsequent activation loads
-// after the stores those tiles cover (`__threadfence()` emits `MEMBAR.SC.GPU` without
-// `ld.acquire.gpu`'s L1-cache `CCTL.IVALL` wipe, which would evict shared `x` rows).
+// Wait for all `kTarget` w13 tiles (or tile pairs) of a group, then order subsequent
+// activation loads after the stores those tiles cover (`__threadfence()` emits `MEMBAR.SC.GPU`
+// without `ld.acquire.gpu`'s L1-cache `CCTL.IVALL` wipe, which would evict shared `x` rows).
+template <int kTarget = kTiles>
 __device__ __forceinline__ void wait_sync_tiles(const uint32_t* counter, int lane) {
     if (lane == 0) {
-        while (load_relaxed(counter) < kTiles) {
+        while (load_relaxed(counter) < kTarget) {
 #if SIPHON_SM89
             __nanosleep(32);
 #else
@@ -287,12 +298,10 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
                                              const __nv_bfloat16* x, uint4* ring, int lane,
                                              uint64_t policy, float* acc, Ready ready) {
     using G = Geometry<kFp4, K, kScale4>;
-    constexpr int kSlotStride = kScale4 ? kSlotWeightVecs : kSlotVecs;
-    constexpr int kTileScalesVecs = (16 * G::kRowScaleBytes) / 16;
-    static_assert(!kScale4 || (16 * G::kRowScaleBytes) % 16 == 0 && kTileScalesVecs <= kTileScaleVecs,
-                  "4-bit tile scales are 16-byte aligned and fit tail buffer");
     constexpr int kJ = G::kChunks / 4;
     constexpr int kXVecs = G::kValues / 8;
+    constexpr int kEffSlotVecs = 16 * G::kChunks;
+    constexpr int kEffRing = (kRing * kSlotVecs) / kEffSlotVecs;
     const int g = lane / 4;
     const int t = lane % 4;
     const uint8_t* const w_base = w + size_t(row0) * G::kRowBytes;
@@ -300,7 +309,7 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
 
     auto issue = [&](int i) {
         if (i < G::kStages) {
-            uint4* slot = ring + i % kRing * kSlotStride;
+            uint4* slot = ring + (i % kEffRing) * kEffSlotVecs;
             const uint8_t* const ws = w_base + i * G::kStageBytes;
 #pragma unroll
             for (int q = 0; q < 16 * G::kChunks / 32; ++q) {
@@ -309,29 +318,11 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
                 const int c = idx % G::kChunks;
                 copy16(slot + slot_index<G::kChunks>(r, c), ws + r * G::kRowBytes + c * 16, policy);
             }
-            if constexpr (kScale4) {
-                // Load all 9 stages' scales once in stage 0 via coalesced 16-byte copies.
-                if (i == 0) {
-                    uint4* const tile_s = ring + kRing * kSlotWeightVecs;
-                    const uint4* const src_s = reinterpret_cast<const uint4*>(s_base);
-#pragma unroll
-                    for (int v = lane; v < kTileScalesVecs; v += 32) {
-                        copy16(tile_s + v, src_s + v, policy);
-                    }
-                }
-            } else {
-                // The stage's block scales ride in the same group, 16 bytes apart per row.
-                if (lane < 16) {
-                    copy_scales<G::kStageScaleBytes>(
-                        slot + kSlotWeightVecs + lane,
-                        s_base + lane * G::kRowScaleBytes + i * G::kStageScaleBytes, policy);
-                }
-            }
         }
         commit();
     };
 #pragma unroll
-    for (int q = 0; q < kRing - 1; ++q) {
+    for (int q = 0; q < kEffRing - 1; ++q) {
         issue(q);
     }
     ready();
@@ -341,12 +332,34 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
         base_a = uint32_t(s_row_base[row0 + g]) * 0x101u;
         base_b = uint32_t(s_row_base[row0 + g + 8]) * 0x101u;
     }
-    const auto* const tile_scales =
-        reinterpret_cast<const uint8_t*>(ring + kRing * kSlotWeightVecs);
+    const uint8_t* const s_row_a = s_base + size_t(g) * G::kRowScaleBytes;
+    const uint8_t* const s_row_b = s_base + size_t(g + 8) * G::kRowScaleBytes;
     for (int i = 0; i < G::kStages; ++i) {
-        issue(i + kRing - 1);
-        // The stage's inputs load from L2 while its weights arrive. Keep this predicated
-        // rather than branching so lanes with `g >= count` do not diverge from active lanes.
+        issue(i + kEffRing - 1);
+        // Load the stage's block scales (coalesced across t = 0..3) and inputs while weights
+        // arrive via cp.async.
+        uint32_t sa_stage;
+        uint32_t sb_stage;
+        if constexpr (kFp4 && !kScale4) {
+            if constexpr (G::kChunks == 8) {
+                sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes + t * 4);
+                sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes + t * 4);
+            } else {
+                sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
+                sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
+            }
+        } else if constexpr (kScale4) {
+            if constexpr (G::kChunks == 8) {
+                sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
+                sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
+            } else {
+                sa_stage = ld_scale_u8(s_row_a + i * G::kStageScaleBytes + t);
+                sb_stage = ld_scale_u8(s_row_b + i * G::kStageScaleBytes + t);
+            }
+        } else {
+            sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes);
+            sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes);
+        }
         uint4 xv[kJ][kXVecs];
 #pragma unroll
         for (int j = 0; j < kJ; ++j) {
@@ -357,26 +370,41 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
                                         : make_uint4(0, 0, 0, 0);
             }
         }
-        wait_copies<kRing - 1>();
+        wait_copies<kEffRing - 1>();
         __syncwarp();
-        const uint4* slot = ring + i % kRing * kSlotStride;
-        const auto* scales = reinterpret_cast<const uint8_t*>(slot + kSlotWeightVecs);
+        const uint4* slot = ring + (i % kEffRing) * kEffSlotVecs;
 #pragma unroll
         for (int j = 0; j < kJ; ++j) {
             const int c = 4 * j + t;
-            const int sc = c * G::kValues / G::kGroup;
-            const uint32_t sa =
-                kScale4 ? unpack_scale4_pair(
-                              tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + c],
-                              base_a)
-                        : (kFp4 ? *reinterpret_cast<const uint16_t*>(scales + g * 16 + sc)
-                                : scales[g * 16 + sc]);
-            const uint32_t sb =
-                kScale4 ? unpack_scale4_pair(
-                              tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c],
-                              base_b)
-                        : (kFp4 ? *reinterpret_cast<const uint16_t*>(scales + (g + 8) * 16 + sc)
-                                : scales[(g + 8) * 16 + sc]);
+            uint32_t sa;
+            uint32_t sb;
+            if constexpr (kFp4 && !kScale4) {
+                if constexpr (G::kChunks == 8) {
+                    const int src_lane = g * 4 + 2 * j + (t >> 1);
+                    const int shift = (t & 1) * 16;
+                    sa = (__shfl_sync(0xffffffffu, sa_stage, src_lane) >> shift) & 0xffffu;
+                    sb = (__shfl_sync(0xffffffffu, sb_stage, src_lane) >> shift) & 0xffffu;
+                } else {
+                    sa = sa_stage;
+                    sb = sb_stage;
+                }
+            } else if constexpr (kScale4) {
+                if constexpr (G::kChunks == 8) {
+                    const int src_lane = g * 4 + 2 * j + (t >> 1);
+                    const int shift = (t & 1) * 8;
+                    sa = unpack_scale4_pair(
+                        (__shfl_sync(0xffffffffu, sa_stage, src_lane) >> shift) & 0xffu, base_a);
+                    sb = unpack_scale4_pair(
+                        (__shfl_sync(0xffffffffu, sb_stage, src_lane) >> shift) & 0xffu, base_b);
+                } else {
+                    sa = unpack_scale4_pair(sa_stage, base_a);
+                    sb = unpack_scale4_pair(sb_stage, base_b);
+                }
+            } else {
+                const int sc = 2 * j + (t >> 1);
+                sa = (sa_stage >> (8 * sc)) & 0xffu;
+                sb = (sb_stage >> (8 * sc)) & 0xffu;
+            }
             const uint4 av = slot[slot_index<G::kChunks>(g, c)];
             const uint4 bv = slot[slot_index<G::kChunks>(g + 8, c)];
             const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
@@ -427,29 +455,28 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
     }
 }
 
-// Multi-group form of `tile_product` for `expert_mlp_rows_wide`: processes `ng` (1..=4)
-// column groups of 8 pairs (up to 32 pairs) against a single DRAM load and dequantization
-// of the 16-row weight tile. Each group runs the exact same mma.sync instructions in the
-// same k order as `tile_product`, keeping every output bit-identical. `ready()` runs after
-// the first weight copies are issued and before anything reads `x_ptrs`.
-template <bool kFp4, int K, int kRing, bool kScale4 = false, typename Ready>
+// Multi-group form of `tile_product` for `expert_mlp_rows_wide` (`ng = 2..=kMaxGroups`):
+// processes `ng` column groups of 8 pairs (up to 8 * kMaxGroups pairs) against a single
+// 128 B/stage DRAM load and dequantization of the 16-row weight tile, software-pipelining
+// `x_ptrs[u+1]`'s 4 x LDG.E.128 ahead of `u`'s 8 BF16 MMAs so L2 latency is hidden.
+template <bool kFp4, int K, int kRing, bool kScale4 = false, int kMaxGroups = 4, typename Ready>
 __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_t* s,
                                                   const uint8_t* s_row_base, int row0,
-                                                  const __nv_bfloat16* const x_ptrs[4], int ng,
-                                                  uint4* ring, int lane, uint64_t policy,
-                                                  float acc[4][4], Ready ready) {
+                                                  const __nv_bfloat16* const x_ptrs[kMaxGroups],
+                                                  int ng, uint4* ring, int lane, uint64_t policy,
+                                                  float acc[kMaxGroups][4], Ready ready) {
     using G = Geometry<kFp4, K, kScale4>;
-    constexpr int kSlotStride = kScale4 ? kSlotWeightVecs : kSlotVecs;
-    constexpr int kTileScalesVecs = (16 * G::kRowScaleBytes) / 16;
     constexpr int kJ = G::kChunks / 4;
     constexpr int kXVecs = G::kValues / 8;
+    constexpr int kEffSlotVecs = 16 * G::kChunks;
+    constexpr int kEffRing = (kRing * kSlotVecs) / kEffSlotVecs;
     const int g = lane / 4;
     const int t = lane % 4;
     const uint8_t* const s_base = s + size_t(row0) * G::kRowScaleBytes;
 
     auto issue = [&](int i) {
         if (i < G::kStages) {
-            uint4* slot = ring + i % kRing * kSlotStride;
+            uint4* slot = ring + (i % kEffRing) * kEffSlotVecs;
 #pragma unroll
             for (int q = 0; q < 16 * G::kChunks / 32; ++q) {
                 const int idx = q * 32 + lane;
@@ -458,27 +485,11 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
                 copy16(slot + slot_index<G::kChunks>(r, c),
                        w + size_t(row0 + r) * G::kRowBytes + i * G::kStageBytes + c * 16, policy);
             }
-            if constexpr (kScale4) {
-                if (i == 0) {
-                    uint4* const tile_s = ring + kRing * kSlotWeightVecs;
-                    const uint4* const src_s = reinterpret_cast<const uint4*>(s_base);
-#pragma unroll
-                    for (int v = lane; v < kTileScalesVecs; v += 32) {
-                        copy16(tile_s + v, src_s + v, policy);
-                    }
-                }
-            } else {
-                if (lane < 16) {
-                    copy_scales<G::kStageScaleBytes>(
-                        slot + kSlotWeightVecs + lane,
-                        s_base + lane * G::kRowScaleBytes + i * G::kStageScaleBytes, policy);
-                }
-            }
         }
         commit();
     };
 #pragma unroll
-    for (int q = 0; q < kRing - 1; ++q) {
+    for (int q = 0; q < kEffRing - 1; ++q) {
         issue(q);
     }
     ready();
@@ -488,49 +499,124 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
         base_a = uint32_t(s_row_base[row0 + g]) * 0x101u;
         base_b = uint32_t(s_row_base[row0 + g + 8]) * 0x101u;
     }
-    const auto* const tile_scales =
-        reinterpret_cast<const uint8_t*>(ring + kRing * kSlotWeightVecs);
+    const uint8_t* const s_row_a = s + size_t(row0 + g) * G::kRowScaleBytes;
+    const uint8_t* const s_row_b = s + size_t(row0 + g + 8) * G::kRowScaleBytes;
+    auto load_x = [&](const __nv_bfloat16* xp, int k, uint4 (&dst)[kXVecs]) {
+#pragma unroll
+        for (int h = 0; h < kXVecs; ++h) {
+            dst[h] = xp != nullptr ? reinterpret_cast<const uint4*>(xp + k)[h]
+                                   : make_uint4(0, 0, 0, 0);
+        }
+    };
+    auto run_mma = [&](const uint32_t (&a)[G::kValues / 2], const uint32_t (&b)[G::kValues / 2],
+                       const uint4 (&xv)[kXVecs], float (&c)[4]) {
+        uint32_t xw[G::kValues / 2];
+#pragma unroll
+        for (int h = 0; h < kXVecs; ++h) {
+            xw[4 * h] = xv[h].x;
+            xw[4 * h + 1] = xv[h].y;
+            xw[4 * h + 2] = xv[h].z;
+            xw[4 * h + 3] = xv[h].w;
+        }
+#pragma unroll
+        for (int q = 0; q < G::kValues / 4; ++q) {
+            mma(c, a[2 * q], b[2 * q], a[2 * q + 1], b[2 * q + 1], xw[2 * q], xw[2 * q + 1]);
+        }
+    };
     for (int i = 0; i < G::kStages; ++i) {
-        issue(i + kRing - 1);
-        uint4 xv0[kJ][kXVecs];
+        issue(i + kEffRing - 1);
+        uint32_t sa_stage;
+        uint32_t sb_stage;
+        if constexpr (kFp4 && !kScale4) {
+            if constexpr (G::kChunks == 8) {
+                sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes + t * 4);
+                sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes + t * 4);
+            } else {
+                sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
+                sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
+            }
+        } else if constexpr (kScale4) {
+            if constexpr (G::kChunks == 8) {
+                sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
+                sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
+            } else {
+                sa_stage = ld_scale_u8(s_row_a + i * G::kStageScaleBytes + t);
+                sb_stage = ld_scale_u8(s_row_b + i * G::kStageScaleBytes + t);
+            }
+        } else {
+            sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes);
+            sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes);
+        }
+        // Input buffering strategy per register budget:
+        // - kMaxGroups <= 4 (wide, 128-reg budget -> 16 warps/SM): two ping-pong buffers
+        //   xv_a/xv_b (32 regs total) avoid spills; j=1's x0 hides behind j=0's last u group.
+        // - kMaxGroups > 4 (wide64, 168-reg budget -> 12 warps/SM): full xv0[kJ] preload
+        //   before wait_copies + early xv_odd prefetch before weight decode avoids branch/copy
+        //   overhead on 64-pair chunks.
+        constexpr bool kCompactX = (kMaxGroups <= 4);
+        uint4 xv_a[kXVecs];
+        uint4 xv_b[kXVecs];
+        uint4 xv0_full[kCompactX ? 1 : kJ][kXVecs];
         const __nv_bfloat16* const x0 = x_ptrs[0];
+        if constexpr (kCompactX) {
+            load_x(x0, i * G::kKPerStage + t * G::kValues, xv_a);
+            if constexpr (kJ > 1) {
+                if (ng == 1) {
+                    load_x(x0, i * G::kKPerStage + (4 + t) * G::kValues, xv_b);
+                }
+            }
+        } else {
 #pragma unroll
-        for (int j = 0; j < kJ; ++j) {
-            const int k = i * G::kKPerStage + (4 * j + t) * G::kValues;
-#pragma unroll
-            for (int h = 0; h < kXVecs; ++h) {
-                xv0[j][h] = x0 != nullptr ? reinterpret_cast<const uint4*>(x0 + k)[h]
-                                          : make_uint4(0, 0, 0, 0);
+            for (int j = 0; j < kJ; ++j) {
+                const int k = i * G::kKPerStage + (4 * j + t) * G::kValues;
+                load_x(x0, k, xv0_full[j]);
             }
         }
-        wait_copies<kRing - 1>();
+        wait_copies<kEffRing - 1>();
         __syncwarp();
-        const uint4* slot = ring + i % kRing * kSlotStride;
-        const auto* scales = reinterpret_cast<const uint8_t*>(slot + kSlotWeightVecs);
+        const uint4* slot = ring + (i % kEffRing) * kEffSlotVecs;
 #pragma unroll
         for (int j = 0; j < kJ; ++j) {
             const int c = 4 * j + t;
             const int k = i * G::kKPerStage + c * G::kValues;
-            const int sc = c * G::kValues / G::kGroup;
-            const uint32_t sa =
-                kScale4 ? unpack_scale4_pair(
-                              tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + c],
-                              base_a)
-                        : (kFp4 ? *reinterpret_cast<const uint16_t*>(scales + g * 16 + sc)
-                                : scales[g * 16 + sc]);
-            const uint32_t sb =
-                kScale4 ? unpack_scale4_pair(
-                              tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c],
-                              base_b)
-                        : (kFp4 ? *reinterpret_cast<const uint16_t*>(scales + (g + 8) * 16 + sc)
-                                : scales[(g + 8) * 16 + sc]);
+            uint32_t sa;
+            uint32_t sb;
+            if constexpr (kFp4 && !kScale4) {
+                if constexpr (G::kChunks == 8) {
+                    const int src_lane = g * 4 + 2 * j + (t >> 1);
+                    const int shift = (t & 1) * 16;
+                    sa = (__shfl_sync(0xffffffffu, sa_stage, src_lane) >> shift) & 0xffffu;
+                    sb = (__shfl_sync(0xffffffffu, sb_stage, src_lane) >> shift) & 0xffffu;
+                } else {
+                    sa = sa_stage;
+                    sb = sb_stage;
+                }
+            } else if constexpr (kScale4) {
+                if constexpr (G::kChunks == 8) {
+                    const int src_lane = g * 4 + 2 * j + (t >> 1);
+                    const int shift = (t & 1) * 8;
+                    sa = unpack_scale4_pair(
+                        (__shfl_sync(0xffffffffu, sa_stage, src_lane) >> shift) & 0xffu, base_a);
+                    sb = unpack_scale4_pair(
+                        (__shfl_sync(0xffffffffu, sb_stage, src_lane) >> shift) & 0xffu, base_b);
+                } else {
+                    sa = unpack_scale4_pair(sa_stage, base_a);
+                    sb = unpack_scale4_pair(sb_stage, base_b);
+                }
+            } else {
+                const int sc = 2 * j + (t >> 1);
+                sa = (sa_stage >> (8 * sc)) & 0xffu;
+                sb = (sb_stage >> (8 * sc)) & 0xffu;
+            }
             const uint4 av = slot[slot_index<G::kChunks>(g, c)];
             const uint4 bv = slot[slot_index<G::kChunks>(g + 8, c)];
             const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
             const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
             if (ng == 1) {
-                // Fast stream-unpack path for chunks with <= 8 pairs (>90% of B=16/32 chunks):
-                // decodes weights on the fly per MMA without materializing 32-reg a[16], b[16].
+                // Fast stream-unpack path for chunks with <= 8 pairs: decodes weights on the fly
+                // without materializing 32-reg a[16], b[16], keeping wide_nvfp4_3 at 0 spills.
+                const uint4 (&xv_cur)[kXVecs] =
+                    kCompactX ? ((j == 0) ? xv_a : xv_b) : xv0_full[kCompactX ? 0 : j];
                 if constexpr (kFp4) {
                     uint32_t scale_a[2];
                     uint32_t scale_b[2];
@@ -538,7 +624,7 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
                     e4m3x2_scale_pairs(sb, scale_b[0], scale_b[1]);
 #pragma unroll
                     for (int h = 0; h < 4; ++h) {
-                        const uint32_t xw[4] = {xv0[j][h].x, xv0[j][h].y, xv0[j][h].z, xv0[j][h].w};
+                        const uint32_t xw[4] = {xv_cur[h].x, xv_cur[h].y, xv_cur[h].z, xv_cur[h].w};
                         const uint32_t s_a = scale_a[h / 2];
                         const uint32_t s_b = scale_b[h / 2];
                         const uint32_t a0 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[h]), s_a);
@@ -557,7 +643,7 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
                     const uint32_t scale_b = e8m0_scale_pair(sb);
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
-                        const uint32_t xw[4] = {xv0[j][h].x, xv0[j][h].y, xv0[j][h].z, xv0[j][h].w};
+                        const uint32_t xw[4] = {xv_cur[h].x, xv_cur[h].y, xv_cur[h].z, xv_cur[h].w};
 #pragma unroll
                         for (int q = 0; q < 2; ++q) {
                             const int wi = 2 * h + q;
@@ -574,6 +660,10 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
                     }
                 }
                 continue;
+            }
+            if constexpr (!kCompactX) {
+                // Issue u = 1 inputs before weight decode so LDG hides behind decode + u = 0 MMAs.
+                load_x(x_ptrs[1], k, xv_b);
             }
             uint32_t a[G::kValues / 2];
             uint32_t b[G::kValues / 2];
@@ -608,40 +698,60 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
                     }
                 }
             }
-            {
-                uint32_t xw[G::kValues / 2];
-#pragma unroll
-                for (int h = 0; h < kXVecs; ++h) {
-                    xw[4 * h] = xv0[j][h].x;
-                    xw[4 * h + 1] = xv0[j][h].y;
-                    xw[4 * h + 2] = xv0[j][h].z;
-                    xw[4 * h + 3] = xv0[j][h].w;
-                }
-#pragma unroll
-                for (int q = 0; q < G::kValues / 4; ++q) {
-                    mma(acc[0], a[2 * q], b[2 * q], a[2 * q + 1], b[2 * q + 1], xw[2 * q],
-                        xw[2 * q + 1]);
-                }
-            }
-            if (ng > 1) {
-#pragma unroll
-                for (int u = 1; u < 4; ++u) {
-                    if (u < ng) {
-                        const __nv_bfloat16* const xu = x_ptrs[u];
-                        uint32_t xw[G::kValues / 2];
+            if constexpr (kCompactX) {
+                // If j > 0 and ng was odd, j - 1's last u group preloaded x0(k) into xv_b.
+                // Move it into xv_a after weight decode (so its LDG latency has fully elapsed).
+                if constexpr (kJ > 1) {
+                    if (j > 0 && (ng & 1) == 1) {
 #pragma unroll
                         for (int h = 0; h < kXVecs; ++h) {
-                            const uint4 v = xu != nullptr ? reinterpret_cast<const uint4*>(xu + k)[h]
-                                                          : make_uint4(0, 0, 0, 0);
-                            xw[4 * h] = v.x;
-                            xw[4 * h + 1] = v.y;
-                            xw[4 * h + 2] = v.z;
-                            xw[4 * h + 3] = v.w;
+                            xv_a[h] = xv_b[h];
                         }
+                    }
+                }
+                load_x(x_ptrs[1], k, xv_b);
+                run_mma(a, b, xv_a, acc[0]);
+                const int k_next = i * G::kKPerStage + (4 * (j + 1) + t) * G::kValues;
 #pragma unroll
-                        for (int q = 0; q < G::kValues / 4; ++q) {
-                            mma(acc[u], a[2 * q], b[2 * q], a[2 * q + 1], b[2 * q + 1], xw[2 * q],
-                                xw[2 * q + 1]);
+                for (int u = 1; u < kMaxGroups; ++u) {
+                    if (u < ng) {
+                        if ((u & 1) == 1) {
+                            if (u + 1 < kMaxGroups && u + 1 < ng) {
+                                load_x(x_ptrs[u + 1], k, xv_a);
+                            } else if constexpr (kJ > 1) {
+                                if (j + 1 < kJ) {
+                                    load_x(x0, k_next, xv_a);
+                                }
+                            }
+                            run_mma(a, b, xv_b, acc[u]);
+                        } else {
+                            if (u + 1 < kMaxGroups && u + 1 < ng) {
+                                load_x(x_ptrs[u + 1], k, xv_b);
+                            } else if constexpr (kJ > 1) {
+                                if (j + 1 < kJ) {
+                                    load_x(x0, k_next, xv_b);
+                                }
+                            }
+                            run_mma(a, b, xv_a, acc[u]);
+                        }
+                    }
+                }
+            } else {
+                // u = 0 (xv0_full[j] preloaded; xv_b already in flight for u = 1).
+                run_mma(a, b, xv0_full[j], acc[0]);
+#pragma unroll
+                for (int u = 1; u < kMaxGroups; ++u) {
+                    if (u < ng) {
+                        if ((u & 1) == 1) {
+                            if (u + 1 < kMaxGroups && u + 1 < ng) {
+                                load_x(x_ptrs[u + 1], k, xv0_full[j]);
+                            }
+                            run_mma(a, b, xv_b, acc[u]);
+                        } else {
+                            if (u + 1 < kMaxGroups && u + 1 < ng) {
+                                load_x(x_ptrs[u + 1], k, xv_b);
+                            }
+                            run_mma(a, b, xv0_full[j], acc[u]);
                         }
                     }
                 }
@@ -657,12 +767,12 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
 
 // Zero-smem warp-shuffle coalesced w13 SwiGLU epilogue for 1..=8 pairs: gathers each
 // pair's 8 BF16 activations into one 16-byte `uint4` global store via 4 warp shuffles.
-template <typename PairT>
-__device__ __forceinline__ void store_act_single(const float acc[4], float scale, int count,
-                                                 const PairT* pairs_of, int row0,
-                                                 float gate_softcap, float up_softcap,
-                                                 __nv_bfloat16* act, int lane, int g, int t,
-                                                 uint32_t* done_counter) {
+template <typename PairIdx, bool kSignal = true>
+__device__ __forceinline__ void store_act_single_t(const float acc[4], float scale, int count,
+                                                   const PairIdx* pairs_of, int row0,
+                                                   float gate_softcap, float up_softcap,
+                                                   __nv_bfloat16* act, int lane, int g, int t,
+                                                   uint32_t* done_counter) {
     uint16_t act_val[4] = {0, 0, 0, 0};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -694,20 +804,31 @@ __device__ __forceinline__ void store_act_single(const float acc[4], float scale
             *reinterpret_cast<uint4*>(act + size_t(pair) * kK2 + row0 / 2) = packed;
         }
     }
-    __threadfence();
-    __syncwarp();
-    if (lane == 0) {
-        atomic_inc_relaxed(done_counter);
+    if constexpr (kSignal) {
+        __threadfence();
+        __syncwarp();
+        if (lane == 0) {
+            atomic_inc_relaxed(done_counter);
+        }
     }
+}
+
+__device__ __forceinline__ void store_act_single(const float acc[4], float scale, int count,
+                                                 const uint8_t* pairs_of, int row0,
+                                                 float gate_softcap, float up_softcap,
+                                                 __nv_bfloat16* act, int lane, int g, int t,
+                                                 uint32_t* done_counter) {
+    store_act_single_t(acc, scale, count, pairs_of, row0, gate_softcap, up_softcap, act, lane, g, t,
+                       done_counter);
 }
 
 // Zero-smem warp-shuffle coalesced w2 output epilogue for 1..=8 pairs: gathers each
 // pair's 16 BF16 outputs into two contiguous 16-byte `uint4` global stores (one 32-byte
 // sector per pair) via 6 warp shuffles.
-template <typename PairT>
-__device__ __forceinline__ void store_out_single(const float acc[4], float scale, int count,
-                                                 const PairT* pairs_of, int row0,
-                                                 __nv_bfloat16* out, int g, int t) {
+template <typename PairIdx>
+__device__ __forceinline__ void store_out_single_t(const float acc[4], float scale, int count,
+                                                   const PairIdx* pairs_of, int row0,
+                                                   __nv_bfloat16* out, int g, int t) {
     const uint32_t e_lo = uint32_t(__bfloat16_as_ushort(__float2bfloat16(acc[0] * scale)));
     const uint32_t o_lo = uint32_t(__bfloat16_as_ushort(__float2bfloat16(acc[1] * scale)));
     const uint32_t e_hi = uint32_t(__bfloat16_as_ushort(__float2bfloat16(acc[2] * scale)));
@@ -742,8 +863,14 @@ __device__ __forceinline__ void store_out_single(const float acc[4], float scale
     }
 }
 
+__device__ __forceinline__ void store_out_single(const float acc[4], float scale, int count,
+                                                 const uint8_t* pairs_of, int row0,
+                                                 __nv_bfloat16* out, int g, int t) {
+    store_out_single_t(acc, scale, count, pairs_of, row0, out, g, t);
+}
+
 // Tier 1 (`m = 1..8`): every expert has at most 8 pairs (one column group).
-template <bool kFp4, int kRing, bool kScale4 = false>
+template <bool kFp4, int kRing, bool kScale4 = false, int kBlockWarps = kWarps>
 __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const int32_t* indices,
                                                 int m, const uint8_t* w13, const uint8_t* s13,
                                                 const uint8_t* s13_base, const float* g13,
@@ -754,6 +881,9 @@ __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const in
                                                 uint32_t* sync, uint4* ring_all) {
     using G13 = Geometry<kFp4, kK13, kScale4>;
     using G2 = Geometry<kFp4, kK2, kScale4>;
+    constexpr int kBlockThreads = kBlockWarps * 32;
+    static_assert(kExperts % kBlockThreads == 0 && kBlockThreads >= kSingleMaxRows * 8,
+                  "block threads cover all pairs and divide kExperts");
     __shared__ uint32_t counts_u32[kExperts];
     __shared__ unsigned present[4];
     __shared__ uint8_t expert_id[kExperts];
@@ -772,7 +902,10 @@ __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const in
 
     // Zero shared metadata before waiting on the router so it overlaps PDL startup.
     if (m > 1) {
-        counts_u32[tid] = 0;
+#pragma unroll
+        for (int e = tid; e < kExperts; e += kBlockThreads) {
+            counts_u32[e] = 0;
+        }
         if (tid < 4) {
             present[tid] = 0;
         }
@@ -819,14 +952,19 @@ __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const in
         }
         __syncthreads();
 
-        const uint32_t cnt = counts_u32[tid];
-        if (cnt > 0) {
-            int ord = __popc(present[warp] & below);
-            for (int w = 0; w < warp; ++w) {
-                ord += __popc(present[w]);
+#pragma unroll
+        for (int base = 0; base < kExperts; base += kBlockThreads) {
+            const int e = base + tid;
+            const int ew = e >> 5;
+            const uint32_t cnt = counts_u32[e];
+            if (cnt > 0) {
+                int ord = __popc(present[ew] & below);
+                for (int w = 0; w < ew; ++w) {
+                    ord += __popc(present[w]);
+                }
+                expert_id[ord] = uint8_t(e);
+                expert_count[ord] = uint8_t(cnt);
             }
-            expert_id[ord] = uint8_t(tid);
-            expert_count[ord] = uint8_t(cnt);
         }
         if (tid == 0) {
             distinct_s = __popc(present[0]) + __popc(present[1]) + __popc(present[2]) +
@@ -837,7 +975,7 @@ __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const in
 
     const int distinct = distinct_s;
     const uint64_t policy = evict_first_policy();
-    uint4* const ring = ring_all + warp * warp_ring_vecs<kScale4, kRing>();
+    uint4* const ring = ring_all + warp * kRing * kSlotVecs;
     const int tasks13 = distinct * kTiles;
     const int tasks = 2 * tasks13;
 
@@ -1026,7 +1164,7 @@ __device__ __forceinline__ void expert_mlp_rows_multi(
     const int distinct = distinct_s;
     const int groups_total = int(vstart[distinct]);
     const uint64_t policy = evict_first_policy();
-    uint4* const ring = ring_all + warp * warp_ring_vecs<kScale4, kRing>();
+    uint4* const ring = ring_all + warp * kRing * kSlotVecs;
     const int tasks13 = groups_total * kTiles;
     const int tasks = 2 * tasks13;
     const int warps = gridDim.x * kWarps;
@@ -1062,8 +1200,8 @@ __device__ __forceinline__ void expert_mlp_rows_multi(
                 kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0,
                 mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc, [] {});
             const float scale = kFp4 ? __fdiv_rn(g13[e], kNvfp4ScaleEnc) : 1.f;
-            store_act_single(acc, scale, count, pairs_of, row0, gate_softcap, up_softcap, act,
-                             lane, g, t, &sync[1 + group]);
+            store_act_single_t(acc, scale, count, pairs_of, row0, gate_softcap, up_softcap, act,
+                               lane, g, t, &sync[1 + group]);
         } else {
             const uint8_t* const w2e = w2 + size_t(e) * kN2 * G2::kRowBytes;
             tile_product<kFp4, kK2, kRing, kScale4>(
@@ -1072,7 +1210,7 @@ __device__ __forceinline__ void expert_mlp_rows_multi(
                 mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc,
                 [&] { wait_sync_tiles(&sync[1 + group], lane); });
             const float scale = kFp4 ? __fdiv_rn(g2[e], kNvfp4ScaleEnc) : 1.f;
-            store_out_single(acc, scale, count, pairs_of, row0, out, g, t);
+            store_out_single_t(acc, scale, count, pairs_of, row0, out, g, t);
         }
     }
 
@@ -1122,8 +1260,9 @@ static_assert(offsetof(ExpertRowsMeta, pair_list) == 8 + kMaxWideChunks * 8, "me
 
 // Persistent dynamic-queue BF16-dequant wide MLP (bit-exact with `expert_mlp_rows`).
 // Uses sync[0] as the dynamic warp work-queue counter, sync[1] as the finished-block counter,
-// and sync[2 + chunk] as each 32-pair chunk's w13 tile completion counter.
-template <bool kFp4, int kRing, bool kScale4 = false>
+// and sync[2 + chunk] as each chunk's w13 tile completion counter (`kMaxGroups = 4` for up to
+// 32 pairs/chunk, `kMaxGroups = 8` for up to 64 pairs/chunk at `m > 32`).
+template <bool kFp4, int kRing, bool kScale4 = false, int kMaxGroups = 4>
 __device__ __forceinline__ void expert_mlp_rows_wide(
     const __nv_bfloat16* x, int m, const uint8_t* w13, const uint8_t* s13, const uint8_t* s13_base,
     const float* g13, const uint8_t* w2, const uint8_t* s2, const uint8_t* s2_base,
@@ -1131,8 +1270,6 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
     uint32_t* sync, int sync_end, uint4* ring_all) {
     using G13 = Geometry<kFp4, kK13, kScale4>;
     using G2 = Geometry<kFp4, kK2, kScale4>;
-    __shared__ int num_chunks_s;
-    __shared__ bool last_block;
 
     const int tid = threadIdx.x;
     const int lane = tid % 32;
@@ -1141,18 +1278,14 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
     const int t = lane % 4;
     const int pairs = m * 8;
 
-    // Wait for `expert_group_rows` to finish writing `meta`.
+    // Wait for `expert_group_rows` to finish writing `meta`. Keep static shared memory at 0 B
+    // so 24 KiB dynamic smem fits 4 blocks/SM (16 warps/SM, 96 KiB <= 99 KiB) on sm_120a.
     pdl_wait();
     pdl_trigger();
     const auto* meta = reinterpret_cast<const ExpertRowsMeta*>(sync + sync_end);
-    if (tid == 0) {
-        num_chunks_s = meta->num_chunks;
-    }
-    __syncthreads();
-
-    const int num_chunks = num_chunks_s;
+    const int num_chunks = meta->num_chunks;
     const uint64_t policy = evict_first_policy();
-    uint4* ring = ring_all + warp * warp_ring_vecs<kScale4, kRing>();
+    uint4* ring = ring_all + warp * kRing * kSlotVecs;
     const int tasks13 = num_chunks * kTiles;
     const int tasks = 2 * tasks13;
 
@@ -1174,9 +1307,10 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
         const uint16_t* const pairs_of = &meta->pair_list[ch.pstart];
         const int count = int(ch.count);
         const int ng = (count + 7) / 8;
-        const __nv_bfloat16* x_ptrs[4];
+        const __nv_bfloat16* x_ptrs[kMaxGroups];
+        float acc[kMaxGroups][4];
 #pragma unroll
-        for (int u = 0; u < 4; ++u) {
+        for (int u = 0; u < kMaxGroups; ++u) {
             const int idx = u * 8 + g;
             if (idx < count) {
                 const int pair = int(pairs_of[idx]);
@@ -1184,25 +1318,22 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
             } else {
                 x_ptrs[u] = nullptr;
             }
+            acc[u][0] = acc[u][1] = acc[u][2] = acc[u][3] = 0.f;
         }
-        float acc[4][4] = {{0.f, 0.f, 0.f, 0.f},
-                           {0.f, 0.f, 0.f, 0.f},
-                           {0.f, 0.f, 0.f, 0.f},
-                           {0.f, 0.f, 0.f, 0.f}};
         if (up_proj) {
-            tile_product_wide<kFp4, kK13, kRing, kScale4>(
+            tile_product_wide<kFp4, kK13, kRing, kScale4, kMaxGroups>(
                 w13 + size_t(e) * kN13 * G13::kRowBytes,
                 s13 + size_t(e) * kN13 * G13::kRowScaleBytes,
                 kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0, x_ptrs, ng, ring, lane,
                 policy, acc, [] {});
             const float scale = kFp4 ? __fdiv_rn(g13[e], kNvfp4ScaleEnc) : 1.f;
             if (ng == 1) {
-                store_act_single(acc[0], scale, count, pairs_of, row0, gate_softcap, up_softcap,
-                                 act, lane, g, t, &sync[2 + chunk]);
+                store_act_single_t(acc[0], scale, count, pairs_of, row0, gate_softcap, up_softcap,
+                                   act, lane, g, t, &sync[2 + chunk]);
             } else {
                 __nv_bfloat16* act_smem = reinterpret_cast<__nv_bfloat16*>(ring);
 #pragma unroll
-                for (int u = 0; u < 4; ++u) {
+                for (int u = 0; u < kMaxGroups; ++u) {
                     if (u < ng) {
                         const int col_off = u * 8;
 #pragma unroll
@@ -1220,10 +1351,10 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
                     }
                 }
                 __syncwarp();
-                if (lane < count) {
-                    const int pair = int(pairs_of[lane]);
+                for (int col = lane; col < count; col += 32) {
+                    const int pair = int(pairs_of[col]);
                     *reinterpret_cast<uint4*>(act + size_t(pair) * kK2 + row0 / 2) =
-                        *reinterpret_cast<const uint4*>(act_smem + lane * 8);
+                        *reinterpret_cast<const uint4*>(act_smem + col * 8);
                 }
                 __threadfence();
                 __syncwarp();
@@ -1233,18 +1364,18 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
             }
         } else {
             const uint8_t* w2e = w2 + size_t(e) * kN2 * G2::kRowBytes;
-            tile_product_wide<kFp4, kK2, kRing, kScale4>(
+            tile_product_wide<kFp4, kK2, kRing, kScale4, kMaxGroups>(
                 w2e, s2 + size_t(e) * kN2 * G2::kRowScaleBytes,
                 kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0, x_ptrs, ng, ring, lane, policy,
                 acc, [&] { wait_sync_tiles(&sync[2 + chunk], lane); });
             const float scale = kFp4 ? __fdiv_rn(g2[e], kNvfp4ScaleEnc) : 1.f;
             if (ng == 1) {
-                store_out_single(acc[0], scale, count, pairs_of, row0, out, g, t);
+                store_out_single_t(acc[0], scale, count, pairs_of, row0, out, g, t);
             } else {
                 __nv_bfloat16* out_smem = reinterpret_cast<__nv_bfloat16*>(ring);
                 constexpr int kWideOutStride = 24;
 #pragma unroll
-                for (int u = 0; u < 4; ++u) {
+                for (int u = 0; u < kMaxGroups; ++u) {
                     if (u < ng) {
                         const int col_off = u * 8;
 #pragma unroll
@@ -1258,10 +1389,10 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
                     }
                 }
                 __syncwarp();
-                if (lane < count) {
-                    const int pair = int(pairs_of[lane]);
+                for (int col = lane; col < count; col += 32) {
+                    const int pair = int(pairs_of[col]);
                     __nv_bfloat16* dst = out + size_t(pair) * kN2 + row0;
-                    const __nv_bfloat16* src = out_smem + lane * kWideOutStride;
+                    const __nv_bfloat16* src = out_smem + col * kWideOutStride;
                     *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
                     *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(src + 8);
                 }
@@ -1270,23 +1401,25 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
         }
     }
     __syncthreads();
-    if (tid == 0) {
-        last_block = atomicAdd(&sync[1], 1u) == gridDim.x - 1;
-    }
-    __syncthreads();
-    if (last_block) {
-        for (int i = tid; i < num_chunks; i += kWarps * 32) {
-            sync[2 + i] = 0;
+    if (warp == 0) {
+        int last = 0;
+        if (lane == 0) {
+            last = atomicAdd(&sync[1], 1u) == gridDim.x - 1 ? 1 : 0;
         }
-        const int meta_words = int(offsetof(ExpertRowsMeta, pair_list) / 4) + (pairs + 1) / 2;
-        uint32_t* meta_u32 = sync + sync_end;
-        for (int i = tid; i < meta_words; i += kWarps * 32) {
-            meta_u32[i] = 0;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            sync[0] = 0;
-            sync[1] = 0;
+        if (__shfl_sync(0xffffffffu, last, 0)) {
+            for (int i = lane; i < num_chunks; i += 32) {
+                sync[2 + i] = 0;
+            }
+            const int meta_words = int(offsetof(ExpertRowsMeta, pair_list) / 4) + (pairs + 1) / 2;
+            uint32_t* meta_u32 = sync + sync_end;
+            for (int i = lane; i < meta_words; i += 32) {
+                meta_u32[i] = 0;
+            }
+            __syncwarp();
+            if (lane == 0) {
+                sync[0] = 0;
+                sync[1] = 0;
+            }
         }
     }
 }
@@ -1302,14 +1435,13 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
     expert_group_rows(const int32_t* indices, int m, int chunk_cap, uint32_t* sync, int sync_end) {
     static_assert(kWideMaxPairs <= 16 * 128, "register cache holds every pair");
     __shared__ uint32_t counts_u32[kExperts];
-    __shared__ uint8_t warp_count[2][kWarps][kExperts];
     __shared__ uint8_t warp_rb_cnt[kWarps][16];
     __shared__ uint16_t bucket_base[16];
     __shared__ uint8_t expert_id[kExperts];
     __shared__ uint16_t expert_count[kExperts];
     __shared__ uint16_t pstart[kExperts + 1];
     __shared__ uint16_t cstart[kExperts + 1];
-    __shared__ uint16_t write_pos[kExperts];
+    __shared__ uint32_t write_pos[kExperts];
     __shared__ int warp_sums[2][kWarps];
     __shared__ int distinct;
 
@@ -1320,17 +1452,9 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
     const int loops = (pairs + 127) / 128;
     const unsigned below = (1u << lane) - 1;
 
+    counts_u32[tid] = 0;
     pdl_wait();
     pdl_trigger();
-    counts_u32[tid] = 0;
-    write_pos[tid] = 0;
-#pragma unroll
-    for (int buf = 0; buf < 2; ++buf) {
-#pragma unroll
-        for (int w = 0; w < kWarps; ++w) {
-            warp_count[buf][w][tid] = 0;
-        }
-    }
     __syncthreads();
 
     uint8_t my_e[16];
@@ -1430,7 +1554,7 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
         const int ps = int(pstart[tid]);
         const int cs = int(cstart[tid]);
         const int ce = int(cstart[tid + 1]);
-        write_pos[e] = uint16_t(ps);
+        write_pos[e] = uint32_t(ps);
         for (int k = 0; k < ce - cs; ++k) {
             ExpertChunk ch;
             ch.expert = uint16_t(e);
@@ -1443,30 +1567,17 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
     __syncthreads();
 
     for (int c = 0; c < loops; ++c) {
-        const int cur = c & 1;
-        const int prev = cur ^ 1;
         const int e = my_e[c] < kExperts ? int(my_e[c]) : -1;
         const unsigned same = __match_any_sync(0xffffffffu, e);
-        if (e >= 0 && (same & below) == 0) {
-            warp_count[cur][warp][e] = uint8_t(__popc(same));
+        const int leader = __ffs(same) - 1;
+        uint32_t base = 0;
+        if (e >= 0 && lane == leader) {
+            base = atomicAdd(&write_pos[e], uint32_t(__popc(same)));
         }
-        __syncthreads();
+        base = __shfl_sync(0xffffffffu, base, leader);
         if (e >= 0) {
-            int off = int(my_off[c]);
-            for (int w = 0; w < warp; ++w) {
-                off += warp_count[cur][w][e];
-            }
-            meta->pair_list[write_pos[e] + off] = uint16_t(c * 128 + tid);
+            meta->pair_list[base + my_off[c]] = uint16_t(c * 128 + tid);
         }
-        const uint16_t delta =
-            uint16_t(warp_count[cur][0][tid] + warp_count[cur][1][tid] + warp_count[cur][2][tid] +
-                     warp_count[cur][3][tid]);
-#pragma unroll
-        for (int w = 0; w < kWarps; ++w) {
-            warp_count[prev][w][tid] = 0;
-        }
-        __syncthreads();
-        write_pos[tid] = uint16_t(write_pos[tid] + delta);
     }
 }
 
@@ -1520,8 +1631,8 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
                                                 sync, ring);                                       \
     }
 
-#define EXPERT_MLP_ROWS_WIDE(name, fp4, RING)                                                      \
-    extern "C" __global__ void __launch_bounds__(kWarps * 32)                                       \
+#define EXPERT_MLP_ROWS_WIDE(name, fp4, RING, MIN_BLOCKS)                                          \
+    extern "C" __global__ void __launch_bounds__(kWarps * 32, MIN_BLOCKS)                          \
         name(const __nv_bfloat16* x, int m, const uint8_t* w13, const uint8_t* s13,                \
              const float* g13, const uint8_t* w2, const uint8_t* s2, const float* g2,              \
              __nv_bfloat16* act, __nv_bfloat16* out, float gate_softcap, float up_softcap,         \
@@ -1544,6 +1655,18 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
                                                ring);                                              \
     }
 
+#define EXPERT_MLP_ROWS_WIDE64(name, fp4, RING, MIN_BLOCKS)                                        \
+    extern "C" __global__ void __launch_bounds__(kWarps * 32, MIN_BLOCKS)                          \
+        name(const __nv_bfloat16* x, int m, const uint8_t* w13, const uint8_t* s13,                \
+             const float* g13, const uint8_t* w2, const uint8_t* s2, const float* g2,              \
+             __nv_bfloat16* act, __nv_bfloat16* out, float gate_softcap, float up_softcap,         \
+             uint32_t* sync, int sync_end) {                                                       \
+        extern __shared__ uint4 ring[];                                                            \
+        expert_mlp_rows_wide<fp4, RING, false, 8>(x, m, w13, s13, nullptr, g13, w2, s2, nullptr,   \
+                                                  g2, act, out, gate_softcap, up_softcap, sync,    \
+                                                  sync_end, ring);                                 \
+    }
+
 EXPERT_MLP_ROWS(expert_mlp_rows_nvfp4_3, true, 3, 3)
 EXPERT_MLP_ROWS(expert_mlp_rows_mxfp8_3, false, 3, 3)
 EXPERT_MLP_ROWS_S4(expert_mlp_rows_nvfp4_s4_3, 3, 3)
@@ -1553,8 +1676,10 @@ EXPERT_MLP_ROWS_S4(expert_mlp_rows_nvfp4_s4_4, 4, 2)
 EXPERT_MLP_ROWS_MULTI(expert_mlp_rows_multi_nvfp4_3, true, 3, 3)
 EXPERT_MLP_ROWS_MULTI(expert_mlp_rows_multi_mxfp8_3, false, 3, 3)
 EXPERT_MLP_ROWS_MULTI_S4(expert_mlp_rows_multi_nvfp4_s4_3, 3, 3)
-EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_nvfp4_3, true, 3)
-EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_mxfp8_3, false, 3)
+EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_nvfp4_3, true, 3, 4)
+EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_mxfp8_3, false, 3, 4)
+EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_nvfp4_3, true, 3, 3)
+EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_mxfp8_3, false, 3, 3)
 EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_3, 3, 2)
 EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_4, 4, 2)
 
@@ -2179,7 +2304,6 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
     constexpr int kRing = 3;
     extern __shared__ uint4 ring_all[];
     __shared__ int num_chunks_s;
-    __shared__ bool last_block;
 
     const int tid = threadIdx.x;
     const int lane = tid % 32;
@@ -2311,23 +2435,25 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
         }
     }
     __syncthreads();
-    if (tid == 0) {
-        last_block = atomicAdd(&sync[1], 1u) == gridDim.x - 1;
-    }
-    __syncthreads();
-    if (last_block) {
-        for (int i = tid; i < num_chunks; i += kWarps * 32) {
-            sync[2 + i] = 0;
+    if (warp == 0) {
+        int last = 0;
+        if (lane == 0) {
+            last = atomicAdd(&sync[1], 1u) == gridDim.x - 1 ? 1 : 0;
         }
-        const int meta_words = int(offsetof(ExpertRowsMeta, pair_list) / 4) + (pairs + 1) / 2;
-        uint32_t* meta_u32 = sync + sync_end;
-        for (int i = tid; i < meta_words; i += kWarps * 32) {
-            meta_u32[i] = 0;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            sync[0] = 0;
-            sync[1] = 0;
+        if (__shfl_sync(0xffffffffu, last, 0)) {
+            for (int i = lane; i < num_chunks; i += 32) {
+                sync[2 + i] = 0;
+            }
+            const int meta_words = int(offsetof(ExpertRowsMeta, pair_list) / 4) + (pairs + 1) / 2;
+            uint32_t* meta_u32 = sync + sync_end;
+            for (int i = lane; i < meta_words; i += 32) {
+                meta_u32[i] = 0;
+            }
+            __syncwarp();
+            if (lane == 0) {
+                sync[0] = 0;
+                sync[1] = 0;
+            }
         }
     }
 }

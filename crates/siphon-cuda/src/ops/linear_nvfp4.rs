@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _,
-    DevicePtrMut as _, LaunchConfig, PushKernelArg as _,
+    DevicePtrMut as _, LaunchConfig, PushKernelArg as _, sys::CUdevice_attribute,
 };
 use half::bf16;
 
@@ -62,11 +62,13 @@ impl Nvfp4Matrix {
         Ok(Self { data, rows, k })
     }
 
+    /// Number of logical weight rows, excluding padding.
     #[must_use]
     pub fn rows(&self) -> usize {
         self.rows
     }
 
+    /// Inner dimension of the weight, in elements per row.
     #[must_use]
     pub fn k(&self) -> usize {
         self.k
@@ -169,15 +171,22 @@ struct Entry {
     function: CudaFunction,
 }
 
+/// CUDA entry points for NVFP4 weight conversion and matrix products.
 #[derive(Debug)]
 pub struct LinearNvfp4 {
     entries: Vec<Entry>,
     argmax_k2304: CudaFunction,
+    argmax_max_blocks: usize,
     quantize: CudaFunction,
     quantize_indexed: CudaFunction,
 }
 
 impl LinearNvfp4 {
+    /// Loads the NVFP4 linear kernels for this CUDA context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "linear_nvfp4", cubin!("linear_nvfp4"))?;
         let entry = |k, rows_per_block, name: &str| -> anyhow::Result<Entry> {
@@ -187,12 +196,24 @@ impl LinearNvfp4 {
                 function: module.load_function(name)?,
             })
         };
+        let argmax_k2304 = module.load_function("gemv_nvfp4_k2304_argmax")?;
+        let sms = usize::try_from(
+            ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
+        )?;
+        let smem = 2304 * size_of::<bf16>();
+        let resident = usize::try_from(
+            argmax_k2304.occupancy_max_active_blocks_per_multiprocessor(THREADS, smem, None)?,
+        )?;
+        // One exact resident wave avoids partial-wave tail imbalance and redundant x_smem
+        // reloads across the persistent tile loop.
+        let argmax_max_blocks = (sms * resident).clamp(1, ARGMAX_MAX_BLOCKS);
         Ok(Self {
             entries: vec![
                 entry(2304, 16, "gemv_nvfp4_k2304")?,
                 entry(3072, 8, "gemv_nvfp4_k3072")?,
             ],
-            argmax_k2304: module.load_function("gemv_nvfp4_k2304_argmax")?,
+            argmax_k2304,
+            argmax_max_blocks,
             quantize: module.load_function("quantize_nvfp4_rows")?,
             quantize_indexed: module.load_function("quantize_nvfp4_rows_indexed")?,
         })
@@ -414,7 +435,10 @@ impl LinearNvfp4 {
     ///
     /// Matches `LinearNvfp4::gemv -> logit_softcap -> argmax_wide_f32` bit for bit (0-ULP)
     /// for all logits in the strictly monotonic range of softcap.
-    #[expect(clippy::too_many_arguments, reason = "weight, input, vocab and partials")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "weight, input, vocab and partials"
+    )]
     pub fn gemv_argmax(
         &self,
         stream: &CudaStream,
@@ -432,14 +456,18 @@ impl LinearNvfp4 {
             "gemv_argmax supports k = 2304, got {}",
             weight.k
         );
-        ensure!(x.len() == 2304, "input has {} elements, expected 2304", x.len());
+        ensure!(
+            x.len() == 2304,
+            "input has {} elements, expected 2304",
+            x.len()
+        );
         ensure!(
             vocab > 0 && vocab <= weight.rows,
             "vocab {vocab} out of range 1..={}",
             weight.rows
         );
         let total_tiles = vocab.div_ceil(ARGMAX_TILE_ROWS);
-        let blocks = total_tiles.min(ARGMAX_MAX_BLOCKS);
+        let blocks = total_tiles.min(self.argmax_max_blocks);
         ensure!(
             partial_vals.len() >= blocks && partial_idxs.len() >= blocks,
             "partial buffers ({}, {}) need at least {blocks} elements",

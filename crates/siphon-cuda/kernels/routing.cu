@@ -1228,7 +1228,7 @@ moe_router_route_rows_2304(const float* partials, int splits, const float* __res
     }
     float total = 0.f;
     for (int s = 0; s < splits; ++s) {
-        total += partials[(size_t(s) * rows + row) * kExperts + e];
+        total += __ldcs(&partials[(size_t(s) * rows + row) * kExperts + e]);
     }
     logits[row * kExperts + e] = total;
 
@@ -2178,6 +2178,47 @@ constexpr int kRowsThreads = 576;
 constexpr int kRowsWarps = kRowsThreads / 32;
 static_assert(kRowsThreads * 4 == kHidden, "one float4 per thread covers the row");
 
+// Vectorized 0-ULP bit-exact MXFP8 quantization of 4 floats (`2x cvt.rn.satfinite.e4m3x2.f32`).
+__device__ __forceinline__ void quantize_vec4_mxfp8_fast(const float (&x)[4], int block32, int sub8,
+                                                         bool paired, uint8_t* q_values_row,
+                                                         uint8_t* q_scales_row) {
+    float amax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+#pragma unroll
+    for (int offset = 1; offset < 8; offset *= 2) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+    }
+    const float raw = __fmul_rn(amax, 1.f / 448.f);
+    const float min_scale = 0x1p-127f;
+    int exponent = ((__float_as_int(raw) + 0x007fffff) & 0x7f800000) >> 23;
+    exponent = raw <= min_scale ? 0 : min(exponent, 254);
+    exponent = raw != raw ? 255 : exponent;
+    const float scale = fmaxf(__int_as_float(exponent << 23), min_scale);
+    float inverse = exponent == 0 ? 0x1p127f : __frcp_rn(scale);
+    inverse = exponent == 255 ? 0.f : inverse;
+    if (sub8 == 0) {
+        q_scales_row[block32] = uint8_t(exponent);
+    }
+    const uint32_t lo = uint32_t(__nv_cvt_float2_to_fp8x2(
+        make_float2(__fmul_rn(x[0], inverse), __fmul_rn(x[1], inverse)), __NV_SATFINITE, __NV_E4M3));
+    const uint32_t hi = uint32_t(__nv_cvt_float2_to_fp8x2(
+        make_float2(__fmul_rn(x[2], inverse), __fmul_rn(x[3], inverse)), __NV_SATFINITE, __NV_E4M3));
+    const int dst_w = paired ? ((sub8 & 1) * 4 + (sub8 >> 1)) : sub8;
+    reinterpret_cast<uint32_t*>(q_values_row + size_t(block32) * 32)[dst_w] = lo | (hi << 16);
+}
+
+__device__ __forceinline__ void load4_cs(const float* p, float (&v)[4]) {
+    const float4 a = __ldcs(reinterpret_cast<const float4*>(p));
+    v[0] = a.x;
+    v[1] = a.y;
+    v[2] = a.z;
+    v[3] = a.w;
+}
+
+__device__ __forceinline__ void load4_cs(const __nv_bfloat16* p, float (&v)[4]) {
+    const uint2 packed = __ldcs(reinterpret_cast<const uint2*>(p));
+    unpack_bf16x4(packed, v);
+}
+
 template <int NB, int NQ, bool kQuant = false>
 __device__ __forceinline__ void
 depth_attention_rows(const float* blocks, int block_stride, const float* partial_f32,
@@ -2244,9 +2285,17 @@ depth_attention_rows(const float* blocks, int block_stride, const float* partial
 
     const size_t at = size_t(row) * kHidden;
     float s[NB][4];
+    // For single-query prefill steps (NQ == 1, batch_count == 1), the next kernel is a GEMM
+    // that does not read `blocks`; streaming loads (`L2::evict_first`) keep the outputs
+    // (`q_val`, `dst`, `residual`, `normed_partial`) pinned in L2.
+    const bool stream_blocks = (NQ == 1) && (batch_count == 1);
 #pragma unroll
     for (int i = 0; i < NB; ++i) {
-        load4(blocks + size_t(i) * block_stride + at + c, s[i]);
+        if (stream_blocks) {
+            load4_cs(blocks + size_t(i) * block_stride + at + c, s[i]);
+        } else {
+            load4(blocks + size_t(i) * block_stride + at + c, s[i]);
+        }
     }
     float p[4];
     const bool conv_mode = mode == kPartialConvResidual || mode == kPartialConvResidualBatch;
@@ -2272,10 +2321,14 @@ depth_attention_rows(const float* blocks, int block_stride, const float* partial
                 load4(partial_bf16 + size_t(first + r) * kHidden + c, wrow);
             } else {
                 load4(row_state + size_t(3 + r) * kHidden + c, wrow);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    wrow[e] = round_to_bf16(wrow[e]);
+                }
             }
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                acc[e] = __fadd_rn(acc[e], __fmul_rn(round_to_bf16(wrow[e]), __bfloat162float(w[4 * e + k])));
+                acc[e] = __fadd_rn(acc[e], __fmul_rn(wrow[e], __bfloat162float(w[4 * e + k])));
                 if (k == 3) {
                     x_cur[e] = wrow[e];
                 }
@@ -2283,7 +2336,7 @@ depth_attention_rows(const float* blocks, int block_stride, const float* partial
         }
         float hid[4];
         if (conv_hidden != nullptr) {
-            load4(conv_hidden + at + c, hid);
+            load4_cs(conv_hidden + at + c, hid);
         }
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -2478,7 +2531,7 @@ depth_attention_rows(const float* blocks, int block_stride, const float* partial
                         const bool paired = q_mode == quant_epilogue::kQuantMxfp8Paired;
                         uint8_t* qv = q_val[k] + size_t(row) * dst_stride;
                         uint8_t* qs = q_scl[k] + size_t(row) * (dst_stride / 32);
-                        quant_epilogue::quantize_vec4_mxfp8(qa, t / 8, lane % 8, paired, qv, qs);
+                        quantize_vec4_mxfp8_fast(qa, t / 8, lane % 8, paired, qv, qs);
                     } else if (q_mode == quant_epilogue::kQuantNvfp4) {
                         float local_max = 0.f;
 #pragma unroll

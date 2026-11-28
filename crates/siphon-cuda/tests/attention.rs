@@ -1088,6 +1088,7 @@ fn check_decode_step(
                 eps: EPS,
                 out: &mut gated,
                 min_split_slots: MIN_SPLIT_SLOTS,
+                prefer_wide: true,
             },
         )?;
 
@@ -2211,6 +2212,7 @@ fn decode_step_timing() -> anyhow::Result<()> {
                                 eps: EPS,
                                 out: &mut gated,
                                 min_split_slots: MIN_SPLIT_SLOTS,
+                                prefer_wide: true,
                             },
                         )?;
                     } else {

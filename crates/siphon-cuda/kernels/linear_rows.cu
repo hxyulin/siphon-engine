@@ -115,7 +115,6 @@ __device__ __forceinline__ uint2 load_scale_u64(const uint8_t* p) {
     asm volatile("ld.global.nc.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
     return v;
 }
-
 // UE8M0 scale (`2^(bits - 127)`, with 0 mapped to `2^-127`) times `2^112` duplicated into
 // a BF16x2 pair: exact for normal weight scales with zero FP conversions.
 __device__ __forceinline__ uint32_t e8m0_scale_pair(uint32_t bits) {
@@ -147,7 +146,10 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t pair) {
 // Chunk c of tile row r within a slot. Rows of odd index swap their two 64-byte halves of
 // each 128 bytes, so the 8 lanes of a shared-memory phase, which read rows g and g + 1,
 // hit distinct banks.
-__device__ __forceinline__ int slot_index(int r, int c) { return r * kChunks + (c ^ ((r & 1) << 2)); }
+template <int kRowChunks = kChunks>
+__device__ __forceinline__ int slot_index(int r, int c) {
+    return r * kRowChunks + (c ^ ((r & 1) << 2));
+}
 
 // kT tiles per block: 1, or 2 consecutive tiles of one segment, whose warps share their
 // input loads. Each tile runs the same instructions on its own accumulators either way, so
@@ -156,16 +158,21 @@ __device__ __forceinline__ int slot_index(int r, int c) { return r * kChunks + (
 // With kChunked, gridDim.x chunks m into groups of 8 * NT rows (32) and gridDim.y indexes
 // weight tiles so sibling column chunks of the same weight tile execute concurrently and
 // share the tile's weights in L2.
-template <WeightKind kKind, int K, int NT, int kT, bool kChunked = false>
+template <WeightKind kKind, int K, int NT, int kT, bool kChunked = false, int kRingSlots = kSlots,
+          int kStgBytes = kStageBytes>
 __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
     constexpr bool kFp8 = kKind == WeightKind::Fp8;
     constexpr bool kMxfp8 = kKind == WeightKind::Mxfp8;
     constexpr bool kByteWeight = kFp8 || kMxfp8;
     constexpr int kBytes = kByteWeight ? 1 : 2;
-    constexpr int kKPerStage = kStageBytes / kBytes;
+    constexpr int kLocalChunks = kStgBytes / 16;
+    constexpr int kLocalSlotVecs = kTileRows * kLocalChunks;
+    constexpr int kKPerStage = kStgBytes / kBytes;
     constexpr int kStagesPerRow = K / kKPerStage;
     static_assert(kStagesPerRow * kKPerStage == K, "whole stages per row");
     static_assert(kT == 1 || kT == 2, "one tile or a pair");
+    static_assert(kRingSlots >= 1, "at least one ring slot");
+    static_assert(kLocalSlotVecs % 32 == 0, "whole warp copies per slot");
 
     const int tile_block = kChunked ? int(blockIdx.y) : int(blockIdx.x);
     const int col_base = kChunked ? int(blockIdx.x) * (8 * NT) : 0;
@@ -184,7 +191,7 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
     // Weight row of the block's first tile; tile u starts kTileRows u rows later, and a
     // second tile past the segment's rows computes clamped rows it never stores.
     const int r0 = (tile_block - begin) * kT * kTileRows;
-    uint4* buf = ring + warp * kSlots * kT * kSlotVecs;
+    uint4* buf = ring + warp * kRingSlots * kT * kLocalSlotVecs;
     // The launcher keeps splits at most kStagesPerRow, so every warp has a stage.
     const int stages = (kStagesPerRow - warp + splits - 1) / splits;
 
@@ -195,22 +202,24 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
             const int stage = warp + i * splits;
 #pragma unroll
             for (int u = 0; u < kT; ++u) {
-                uint4* slot = buf + (i % kSlots * kT + u) * kSlotVecs;
+                uint4* slot = buf + (i % kRingSlots * kT + u) * kLocalSlotVecs;
 #pragma unroll
-                for (int q = 0; q < kSlotVecs / 32; ++q) {
+                for (int q = 0; q < kLocalSlotVecs / 32; ++q) {
                     const int idx = q * 32 + lane;
-                    const int r = idx / kChunks;
-                    const int c = idx % kChunks;
+                    const int r = idx / kLocalChunks;
+                    const int c = idx % kLocalChunks;
                     const int row = min(r0 + u * kTileRows + r, seg.n - 1);
-                    copy16(slot + slot_index(r, c),
-                           seg.w + size_t(row) * K * kBytes + stage * kStageBytes + c * 16);
+                    copy16(slot + slot_index<kLocalChunks>(r, c),
+                           seg.w + size_t(row) * K * kBytes + stage * kStgBytes + c * 16);
                 }
             }
         }
         commit();
     };
+    constexpr int kPrefetch = kRingSlots > 1 ? kRingSlots - 1 : 1;
+    constexpr int kWaitGroup = kRingSlots > 1 ? kRingSlots - 1 : 0;
 #pragma unroll
-    for (int i = 0; i < kSlots - 1; ++i) {
+    for (int i = 0; i < kPrefetch; ++i) {
         issue(i);
     }
     // A branch keeps ptxas from placing the wait before the copies (see pdl.cuh).
@@ -233,79 +242,163 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
             acc[u][n][0] = acc[u][n][1] = acc[u][n][2] = acc[u][n][3] = 0.f;
         }
     }
-    // Input vectors per lane per stage and tile: one per BF16 chunk, two per FP8/MXFP8 chunk.
-    constexpr int kXVecs = kChunks / 4 * (kByteWeight ? 2 : 1);
+    // Input vectors per lane: for NT <= 2, preload the full stage (16 or 32 regs) before
+    // `wait_copies` to overlap all input loads with weight cp.async; for NT >= 3, stream one
+    // `j` step at a time (with `j` outer, `u` inner) to cut peak `xv` registers 4x (128 -> 32
+    // regs at NT=4) and avoid the 32-LDG lg_throttle burst while preserving exact k-order.
+    constexpr int kXPerJ = kByteWeight ? 2 : 1;
+    constexpr int kXVecs = (kLocalChunks / 4) * kXPerJ;
     for (int i = 0; i < stages; ++i) {
-        issue(i + kSlots - 1);
-        const int stage = warp + i * splits;
-        // The stage's inputs load while its weights arrive; they mostly come from L2.
-        uint4 xv[NT][kXVecs];
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
-#pragma unroll
-            for (int j = 0; j < kChunks / 4; ++j) {
-                const int c = 4 * j + t;
-#pragma unroll
-                for (int h = 0; h < kXVecs / (kChunks / 4); ++h) {
-                    const int xi = (stage * kKPerStage + c * (kByteWeight ? 16 : 8)) / 8 + h;
-                    xv[n][j * (kXVecs / (kChunks / 4)) + h] = live[n] ? x[n][xi] : make_uint4(0, 0, 0, 0);
-                }
-            }
+        if constexpr (kRingSlots > 1) {
+            issue(i + kRingSlots - 1);
+        } else if (i > 0) {
+            issue(i);
         }
-        wait_copies<kSlots - 1>();
-        __syncwarp();
+        const int stage = warp + i * splits;
+        uint2 sc_a[kT];
+        uint2 sc_b[kT];
+        if constexpr (kMxfp8) {
+            constexpr int kRowScales = K / 32;
+            const auto* scales = static_cast<const uint8_t*>(seg.scale);
 #pragma unroll
-        for (int u = 0; u < kT; ++u) {
-            const uint4* slot = buf + (i % kSlots * kT + u) * kSlotVecs;
-            uint2 scales_a = make_uint2(0u, 0u);
-            uint2 scales_b = make_uint2(0u, 0u);
-            if constexpr (kMxfp8) {
-                constexpr int kRowScales = K / 32;
-                const auto* scales = static_cast<const uint8_t*>(seg.scale);
+            for (int u = 0; u < kT; ++u) {
                 const int ra = min(r0 + u * kTileRows + g, seg.n - 1);
                 const int rb = min(r0 + u * kTileRows + g + 8, seg.n - 1);
-                scales_a = load_scale_u64(scales + size_t(ra) * kRowScales + stage * 8);
-                scales_b = load_scale_u64(scales + size_t(rb) * kRowScales + stage * 8);
+                sc_a[u] = load_scale_u64(scales + size_t(ra) * kRowScales + stage * 8);
+                sc_b[u] = load_scale_u64(scales + size_t(rb) * kRowScales + stage * 8);
             }
+        }
+        if constexpr (NT <= 2) {
+            uint4 xv[NT][kXVecs];
 #pragma unroll
-            for (int j = 0; j < kChunks / 4; ++j) {
+            for (int j = 0; j < kLocalChunks / 4; ++j) {
                 const int c = 4 * j + t;
-                const uint4 a = slot[slot_index(g, c)];
-                const uint4 a8 = slot[slot_index(g + 8, c)];
-                if constexpr (kByteWeight) {
-                    // 16 E4M3 weights per row and 16 inputs: four products of k = 16.
-                    const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
-                    const uint32_t bw[4] = {a8.x, a8.y, a8.z, a8.w};
-                    uint32_t scale_a = 0x77807780u;
-                    uint32_t scale_b = 0x77807780u;
-                    if constexpr (kMxfp8) {
-                        const int sc_idx = c >> 1;
-                        const uint32_t wa = sc_idx < 4 ? scales_a.x : scales_a.y;
-                        const uint32_t wb = sc_idx < 4 ? scales_b.x : scales_b.y;
-                        const int shift = (sc_idx & 3) * 8;
-                        scale_a = e8m0_scale_pair((wa >> shift) & 0xffu);
-                        scale_b = e8m0_scale_pair((wb >> shift) & 0xffu);
-                    }
 #pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const uint32_t a0 = e4m3x2_to_bf16x2_scaled(aw[q] & 0xffffu, scale_a);
-                        const uint32_t a1 = e4m3x2_to_bf16x2_scaled(bw[q] & 0xffffu, scale_b);
-                        const uint32_t a2 = e4m3x2_to_bf16x2_scaled(aw[q] >> 16, scale_a);
-                        const uint32_t a3 = e4m3x2_to_bf16x2_scaled(bw[q] >> 16, scale_b);
-#pragma unroll
-                        for (int n = 0; n < NT; ++n) {
-                            const uint4 x0 = xv[n][2 * j];
-                            const uint4 x1 = xv[n][2 * j + 1];
-                            const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-                            mma(acc[u][n], a0, a1, a2, a3, xw[2 * q], xw[2 * q + 1]);
-                        }
-                    }
-                } else {
-                    // 8 BF16 weights per row and 8 inputs: two products of k = 16.
+                for (int h = 0; h < kXPerJ; ++h) {
+                    const int xi = (stage * kKPerStage + c * (kByteWeight ? 16 : 8)) / 8 + h;
 #pragma unroll
                     for (int n = 0; n < NT; ++n) {
-                        mma(acc[u][n], a.x, a8.x, a.y, a8.y, xv[n][j].x, xv[n][j].y);
-                        mma(acc[u][n], a.z, a8.z, a.w, a8.w, xv[n][j].z, xv[n][j].w);
+                        xv[n][kXPerJ * j + h] = live[n] ? x[n][xi] : make_uint4(0, 0, 0, 0);
+                    }
+                }
+            }
+            wait_copies<kWaitGroup>();
+            __syncwarp();
+#pragma unroll
+            for (int u = 0; u < kT; ++u) {
+                const uint4* slot = buf + (i % kRingSlots * kT + u) * kLocalSlotVecs;
+#pragma unroll
+                for (int j = 0; j < kLocalChunks / 4; ++j) {
+                    const int c = 4 * j + t;
+                    const uint4 a = slot[slot_index<kLocalChunks>(g, c)];
+                    const uint4 a8 = slot[slot_index<kLocalChunks>(g + 8, c)];
+                    if constexpr (kByteWeight) {
+                        const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
+                        const uint32_t bw[4] = {a8.x, a8.y, a8.z, a8.w};
+                        uint32_t scale_a = 0x77807780u;
+                        uint32_t scale_b = 0x77807780u;
+                        if constexpr (kMxfp8) {
+                            const int sc_byte_idx = c >> 1;
+                            const int sc_shift = 8 * (sc_byte_idx & 3);
+                            const uint32_t wa = (sc_byte_idx < 4) ? sc_a[u].x : sc_a[u].y;
+                            const uint32_t wb = (sc_byte_idx < 4) ? sc_b[u].x : sc_b[u].y;
+                            scale_a = e8m0_scale_pair((wa >> sc_shift) & 0xffu);
+                            scale_b = e8m0_scale_pair((wb >> sc_shift) & 0xffu);
+                        }
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const uint32_t a0 =
+                                e4m3x2_to_bf16x2_scaled(aw[q] & 0xffffu, scale_a);
+                            const uint32_t a1 =
+                                e4m3x2_to_bf16x2_scaled(bw[q] & 0xffffu, scale_b);
+                            const uint32_t a2 = e4m3x2_to_bf16x2_scaled(aw[q] >> 16, scale_a);
+                            const uint32_t a3 = e4m3x2_to_bf16x2_scaled(bw[q] >> 16, scale_b);
+#pragma unroll
+                            for (int n = 0; n < NT; ++n) {
+                                const uint4 v = xv[n][2 * j + (q >> 1)];
+                                const uint32_t x0 = (q & 1) == 0 ? v.x : v.z;
+                                const uint32_t x1 = (q & 1) == 0 ? v.y : v.w;
+                                mma(acc[u][n], a0, a1, a2, a3, x0, x1);
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int n = 0; n < NT; ++n) {
+                            const uint4 v = xv[n][j];
+                            mma(acc[u][n], a.x, a8.x, a.y, a8.y, v.x, v.y);
+                            mma(acc[u][n], a.z, a8.z, a.w, a8.w, v.z, v.w);
+                        }
+                    }
+                }
+            }
+        } else {
+            uint4 xv[NT][kXPerJ];
+#pragma unroll
+            for (int n = 0; n < NT; ++n) {
+#pragma unroll
+                for (int h = 0; h < kXPerJ; ++h) {
+                    const int xi = (stage * kKPerStage + t * (kByteWeight ? 16 : 8)) / 8 + h;
+                    xv[n][h] = live[n] ? x[n][xi] : make_uint4(0, 0, 0, 0);
+                }
+            }
+            wait_copies<kWaitGroup>();
+            __syncwarp();
+#pragma unroll
+            for (int j = 0; j < kLocalChunks / 4; ++j) {
+                const int c = 4 * j + t;
+                const int sc_byte_idx = c >> 1;
+                const int sc_shift = 8 * (sc_byte_idx & 3);
+#pragma unroll
+                for (int u = 0; u < kT; ++u) {
+                    const uint4* slot = buf + (i % kRingSlots * kT + u) * kLocalSlotVecs;
+                    const uint4 a = slot[slot_index<kLocalChunks>(g, c)];
+                    const uint4 a8 = slot[slot_index<kLocalChunks>(g + 8, c)];
+                    if constexpr (kByteWeight) {
+                        const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
+                        const uint32_t bw[4] = {a8.x, a8.y, a8.z, a8.w};
+                        uint32_t scale_a = 0x77807780u;
+                        uint32_t scale_b = 0x77807780u;
+                        if constexpr (kMxfp8) {
+                            const uint32_t wa = (sc_byte_idx < 4) ? sc_a[u].x : sc_a[u].y;
+                            const uint32_t wb = (sc_byte_idx < 4) ? sc_b[u].x : sc_b[u].y;
+                            scale_a = e8m0_scale_pair((wa >> sc_shift) & 0xffu);
+                            scale_b = e8m0_scale_pair((wb >> sc_shift) & 0xffu);
+                        }
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const uint32_t a0 =
+                                e4m3x2_to_bf16x2_scaled(aw[q] & 0xffffu, scale_a);
+                            const uint32_t a1 =
+                                e4m3x2_to_bf16x2_scaled(bw[q] & 0xffffu, scale_b);
+                            const uint32_t a2 = e4m3x2_to_bf16x2_scaled(aw[q] >> 16, scale_a);
+                            const uint32_t a3 = e4m3x2_to_bf16x2_scaled(bw[q] >> 16, scale_b);
+#pragma unroll
+                            for (int n = 0; n < NT; ++n) {
+                                const uint4 v = xv[n][q >> 1];
+                                const uint32_t x0 = (q & 1) == 0 ? v.x : v.z;
+                                const uint32_t x1 = (q & 1) == 0 ? v.y : v.w;
+                                if (u == kT - 1 && (q & 1) == 1 && j + 1 < kLocalChunks / 4) {
+                                    const int nc = 4 * (j + 1) + t;
+                                    const int nxi =
+                                        (stage * kKPerStage + nc * 16) / 8 + (q >> 1);
+                                    xv[n][q >> 1] = live[n] ? x[n][nxi] : make_uint4(0, 0, 0, 0);
+                                }
+                                mma(acc[u][n], a0, a1, a2, a3, x0, x1);
+                            }
+                        }
+                    } else {
+                        // 8 BF16 weights per row and 8 inputs: two products of k = 16.
+#pragma unroll
+                        for (int n = 0; n < NT; ++n) {
+                            const uint4 v = xv[n][0];
+                            if (u == kT - 1 && j + 1 < kLocalChunks / 4) {
+                                const int nc = 4 * (j + 1) + t;
+                                const int nxi = (stage * kKPerStage + nc * 8) / 8;
+                                xv[n][0] = live[n] ? x[n][nxi] : make_uint4(0, 0, 0, 0);
+                            }
+                            mma(acc[u][n], a.x, a8.x, a.y, a8.y, v.x, v.y);
+                            mma(acc[u][n], a.z, a8.z, a.w, a8.w, v.z, v.w);
+                        }
                     }
                 }
             }
@@ -315,13 +408,14 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
     }
 
     // The partial sums meet in the warps' rings, whose copies have all completed.
-    static_assert(NT * 32 * 16 <= kSlots * kSlotVecs * 16, "the partials fit a warp's ring");
+    static_assert(NT * 32 * 16 <= kRingSlots * kLocalSlotVecs * 16,
+                  "the partials fit a warp's ring");
     if (splits > 1) {
 #pragma unroll
         for (int u = 0; u < kT; ++u) {
 #pragma unroll
             for (int n = 0; n < NT; ++n) {
-                reinterpret_cast<float4*>(buf + u * kSlots * kSlotVecs)[n * 32 + lane] =
+                reinterpret_cast<float4*>(buf + u * kRingSlots * kLocalSlotVecs)[n * 32 + lane] =
                     make_float4(acc[u][n][0], acc[u][n][1], acc[u][n][2], acc[u][n][3]);
             }
         }
@@ -335,7 +429,7 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
                     const float4 p = reinterpret_cast<const float4*>(
-                        ring + (w * kT + u) * kSlots * kSlotVecs)[n * 32 + lane];
+                        ring + (w * kT + u) * kRingSlots * kLocalSlotVecs)[n * 32 + lane];
                     acc[u][n][0] += p.x;
                     acc[u][n][1] += p.y;
                     acc[u][n][2] += p.z;
@@ -444,57 +538,117 @@ __device__ __forceinline__ void rows_product_argmax(
             acc[u][n][0] = acc[u][n][1] = acc[u][n][2] = acc[u][n][3] = 0.f;
         }
     }
-    constexpr int kXVecs = kChunks / 4 * (kFp8 ? 2 : 1);
+    constexpr int kXPerJ = kFp8 ? 2 : 1;
+    constexpr int kXVecs = (kChunks / 4) * kXPerJ;
     for (int i = 0; i < stages; ++i) {
         issue(i + kSlots - 1);
         const int stage = warp + i * splits;
-        uint4 xv[NT][kXVecs];
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
+        if constexpr (NT <= 2) {
+            uint4 xv[NT][kXVecs];
 #pragma unroll
             for (int j = 0; j < kChunks / 4; ++j) {
                 const int c = 4 * j + t;
 #pragma unroll
-                for (int h = 0; h < kXVecs / (kChunks / 4); ++h) {
+                for (int h = 0; h < kXPerJ; ++h) {
                     const int xi = (stage * kKPerStage + c * (kFp8 ? 16 : 8)) / 8 + h;
-                    xv[n][j * (kXVecs / (kChunks / 4)) + h] =
-                        live[n] ? x[n][xi] : make_uint4(0, 0, 0, 0);
-                }
-            }
-        }
-        wait_copies<kSlots - 1>();
-        __syncwarp();
-#pragma unroll
-        for (int u = 0; u < kT; ++u) {
-            const uint4* slot = buf + (i % kSlots * kT + u) * kSlotVecs;
-#pragma unroll
-            for (int j = 0; j < kChunks / 4; ++j) {
-                const int c = 4 * j + t;
-                const uint4 a = slot[slot_index(g, c)];
-                const uint4 a8 = slot[slot_index(g + 8, c)];
-                if constexpr (kFp8) {
-                    const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
-                    const uint32_t bw[4] = {a8.x, a8.y, a8.z, a8.w};
-#pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const uint32_t a0 = e4m3x2_to_bf16x2(aw[q] & 0xffffu);
-                        const uint32_t a1 = e4m3x2_to_bf16x2(bw[q] & 0xffffu);
-                        const uint32_t a2 = e4m3x2_to_bf16x2(aw[q] >> 16);
-                        const uint32_t a3 = e4m3x2_to_bf16x2(bw[q] >> 16);
-#pragma unroll
-                        for (int n = 0; n < NT; ++n) {
-                            const uint4 x0 = xv[n][2 * j];
-                            const uint4 x1 = xv[n][2 * j + 1];
-                            const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w,
-                                                    x1.x, x1.y, x1.z, x1.w};
-                            mma(acc[u][n], a0, a1, a2, a3, xw[2 * q], xw[2 * q + 1]);
-                        }
-                    }
-                } else {
 #pragma unroll
                     for (int n = 0; n < NT; ++n) {
-                        mma(acc[u][n], a.x, a8.x, a.y, a8.y, xv[n][j].x, xv[n][j].y);
-                        mma(acc[u][n], a.z, a8.z, a.w, a8.w, xv[n][j].z, xv[n][j].w);
+                        xv[n][kXPerJ * j + h] = live[n] ? x[n][xi] : make_uint4(0, 0, 0, 0);
+                    }
+                }
+            }
+            wait_copies<kSlots - 1>();
+            __syncwarp();
+#pragma unroll
+            for (int u = 0; u < kT; ++u) {
+                const uint4* slot = buf + (i % kSlots * kT + u) * kSlotVecs;
+#pragma unroll
+                for (int j = 0; j < kChunks / 4; ++j) {
+                    const int c = 4 * j + t;
+                    const uint4 a = slot[slot_index(g, c)];
+                    const uint4 a8 = slot[slot_index(g + 8, c)];
+                    if constexpr (kFp8) {
+                        const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
+                        const uint32_t bw[4] = {a8.x, a8.y, a8.z, a8.w};
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const uint32_t a0 = e4m3x2_to_bf16x2(aw[q] & 0xffffu);
+                            const uint32_t a1 = e4m3x2_to_bf16x2(bw[q] & 0xffffu);
+                            const uint32_t a2 = e4m3x2_to_bf16x2(aw[q] >> 16);
+                            const uint32_t a3 = e4m3x2_to_bf16x2(bw[q] >> 16);
+#pragma unroll
+                            for (int n = 0; n < NT; ++n) {
+                                const uint4 v = xv[n][2 * j + (q >> 1)];
+                                const uint32_t x0 = (q & 1) == 0 ? v.x : v.z;
+                                const uint32_t x1 = (q & 1) == 0 ? v.y : v.w;
+                                mma(acc[u][n], a0, a1, a2, a3, x0, x1);
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int n = 0; n < NT; ++n) {
+                            const uint4 v = xv[n][j];
+                            mma(acc[u][n], a.x, a8.x, a.y, a8.y, v.x, v.y);
+                            mma(acc[u][n], a.z, a8.z, a.w, a8.w, v.z, v.w);
+                        }
+                    }
+                }
+            }
+        } else {
+            uint4 xv[NT][kXPerJ];
+#pragma unroll
+            for (int n = 0; n < NT; ++n) {
+#pragma unroll
+                for (int h = 0; h < kXPerJ; ++h) {
+                    const int xi = (stage * kKPerStage + t * (kFp8 ? 16 : 8)) / 8 + h;
+                    xv[n][h] = live[n] ? x[n][xi] : make_uint4(0, 0, 0, 0);
+                }
+            }
+            wait_copies<kSlots - 1>();
+            __syncwarp();
+#pragma unroll
+            for (int j = 0; j < kChunks / 4; ++j) {
+                const int c = 4 * j + t;
+#pragma unroll
+                for (int u = 0; u < kT; ++u) {
+                    const uint4* slot = buf + (i % kSlots * kT + u) * kSlotVecs;
+                    const uint4 a = slot[slot_index(g, c)];
+                    const uint4 a8 = slot[slot_index(g + 8, c)];
+                    if constexpr (kFp8) {
+                        const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
+                        const uint32_t bw[4] = {a8.x, a8.y, a8.z, a8.w};
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const uint32_t a0 = e4m3x2_to_bf16x2(aw[q] & 0xffffu);
+                            const uint32_t a1 = e4m3x2_to_bf16x2(bw[q] & 0xffffu);
+                            const uint32_t a2 = e4m3x2_to_bf16x2(aw[q] >> 16);
+                            const uint32_t a3 = e4m3x2_to_bf16x2(bw[q] >> 16);
+#pragma unroll
+                            for (int n = 0; n < NT; ++n) {
+                                const uint4 v = xv[n][q >> 1];
+                                const uint32_t x0 = (q & 1) == 0 ? v.x : v.z;
+                                const uint32_t x1 = (q & 1) == 0 ? v.y : v.w;
+                                if (u == kT - 1 && (q & 1) == 1 && j + 1 < kChunks / 4) {
+                                    const int nc = 4 * (j + 1) + t;
+                                    const int nxi =
+                                        (stage * kKPerStage + nc * 16) / 8 + (q >> 1);
+                                    xv[n][q >> 1] = live[n] ? x[n][nxi] : make_uint4(0, 0, 0, 0);
+                                }
+                                mma(acc[u][n], a0, a1, a2, a3, x0, x1);
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int n = 0; n < NT; ++n) {
+                            const uint4 v = xv[n][0];
+                            if (u == kT - 1 && j + 1 < kChunks / 4) {
+                                const int nc = 4 * (j + 1) + t;
+                                const int nxi = (stage * kKPerStage + nc * 8) / 8;
+                                xv[n][0] = live[n] ? x[n][nxi] : make_uint4(0, 0, 0, 0);
+                            }
+                            mma(acc[u][n], a.x, a8.x, a.y, a8.y, v.x, v.y);
+                            mma(acc[u][n], a.z, a8.z, a.w, a8.w, v.z, v.w);
+                        }
                     }
                 }
             }

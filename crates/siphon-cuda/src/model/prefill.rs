@@ -99,12 +99,14 @@ pub const FP8_ATTENTION_KEYS: usize = 2_048;
 /// cores (`m16n8k32`) over an NVFP4 cache, and uses FP8 tensor cores over an FP8 cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrefillAttention {
-    /// BF16 for chunks whose last row reads up to [`FP8_ATTENTION_KEYS`] keys, FP8 after,
-    /// so prompts up to that length prefill exactly as with `Bf16`. Always BF16 without
-    /// [`crate::BLOCK_SCALED_MMA`].
+    /// BF16 through [`FP8_ATTENTION_KEYS`] keys and FP8 products for longer contexts.
     Auto,
+    /// BF16 products for every context length.
     Bf16,
+    /// FP8 tensor-core products over a quantized cache.
     Fp8,
+    /// Native NVFP4 query-key products over an NVFP4 cache on Blackwell.
+    /// Uses FP8 products over an FP8 cache.
     Fp4,
 }
 
@@ -153,7 +155,7 @@ const HEAD_ROWS: usize = 32;
 const _: () = assert!(HEAD_ROWS == siphon::memory::HEAD_ROWS);
 /// Smallest batched/invariant row count that uses native FP8/MXFP8 tensor-core dense GEMMs
 /// (`LinearFp8::gemm` / `gemm_mxfp8`) when `prefill_dense == Products::Fp8`.
-pub(super) const BATCH_FP8_DENSE_MIN_ROWS: usize = 48;
+pub(super) const BATCH_FP8_DENSE_MIN_ROWS: usize = 16;
 const _: () = assert!(BATCH_FP8_DENSE_MIN_ROWS == siphon::memory::BATCH_FP8_DENSE_MIN_ROWS);
 /// Smallest batched/invariant row count that dispatches BF16 dense projections (without an
 /// FP8/MXFP8 copy) to BF16 tensor-core GEMMs (`Linear::gemm_bf16`) under `--prefill-dense fp8`.
@@ -178,6 +180,10 @@ pub struct ImageRows {
 
 impl ImageRows {
     /// Placeholders the image covers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `hidden`, the model's hidden width, is zero.
     #[must_use]
     pub fn len(&self, hidden: usize) -> usize {
         self.rows.len() / hidden
@@ -209,7 +215,9 @@ pub struct PackedPrefill<'a> {
 /// was set).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HybridStepResult {
+    /// Predicted tokens in the order of the decode rows.
     pub decode_tokens: Vec<u32>,
+    /// First reply tokens for prefill slices that requested them, in input order.
     pub prefill_tokens: Vec<Option<u32>>,
 }
 
@@ -218,12 +226,13 @@ pub struct HybridStepResult {
 /// slice (present iff `need_first_token` was set).
 #[derive(Clone, Debug)]
 pub struct HybridVerifyResult {
+    /// Verification verdicts in slot order as supplied to the pass.
     pub verdicts: Vec<Verdict>,
+    /// First reply tokens for prefill slices that requested them, in input order.
     pub prefill_tokens: Vec<Option<u32>>,
 }
 
-/// A hybrid batched verify + piggybacked prefill pass that [`Model::start_verify_hybrid`]
-/// launched and whose outputs [`Model::finish_verify_hybrid`] has not read yet.
+/// An in-flight hybrid verify and prefill pass, consumed by [`Model::finish_verify_hybrid`].
 #[must_use = "the slots' positions advance only in finish_verify_hybrid"]
 #[derive(Debug)]
 pub struct PendingHybridVerify {
@@ -1164,11 +1173,16 @@ fn strided_mut<T>(
 }
 
 impl Model {
-    /// Runs `tokens` from the current position in chunks of up to `chunk` rows and returns
-    /// the next token after the last one, greedy or drawn with [`Model::sampling`]. Fills every KV cache and conv state as
-    /// stepping the tokens one at a time would, so [`Model::step`] continues after it, and
-    /// advances [`Model::position`] by `tokens.len()`. `chunk` is 1 to
-    /// [`MAX_PREFILL_CHUNK`]; its buffers are allocated on the first call that needs them.
+    /// Consumes prompt tokens in chunks and predicts the token after the prompt.
+    ///
+    /// Appends to slot 0 from its current position using the model's [`Self::sampling`]
+    /// parameters. It advances [`Self::position`] by `tokens.len()` so [`Self::step`]
+    /// can continue. Set `chunk` between 1 and [`MAX_PREFILL_CHUNK`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty prompt, an invalid chunk size, insufficient
+    /// cache capacity, a failing logits callback, or a CUDA failure.
     pub fn prefill(
         &mut self,
         tokens: &[u32],
@@ -1178,10 +1192,12 @@ impl Model {
         self.prefill_chunks(tokens, chunk, logits, None, None)
     }
 
-    /// [`Model::prefill`] that also records every row's feature taps for the draft, BF16
-    /// `[rows, taps, 2304]` in the order of [`Model::tap_layout`]. After enqueueing each chunk it passes the chunk's taps and the
-    /// position of its first row to `taps`. Work that `taps` enqueues on the model's stream
-    /// runs before the next chunk overwrites them.
+    /// Prefills while passing decoder feature taps to a callback for each chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::prefill`], or an error from the tap callback or
+    /// CUDA tap-buffer allocation.
     pub fn prefill_with_taps(
         &mut self,
         tokens: &[u32],
@@ -1196,6 +1212,11 @@ impl Model {
     /// images: before each chunk it asks `images` for the images that overlap the chunk's
     /// positions, and writes their rows over the chunk's normed embeddings. The tokens at
     /// those positions are the images' placeholders; their own embeddings are discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::prefill`] or a failure while retrieving or copying
+    /// image rows or recording taps.
     pub fn prefill_with_images(
         &mut self,
         tokens: &[u32],
@@ -1209,6 +1230,11 @@ impl Model {
 
     /// The normed embedding rows of `tokens`, BF16 `[tokens, hidden]`: the rows prefill
     /// starts from. Image rows replace these, so a test can stand an image in for text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty token slice, a token that cannot fit in the kernel's
+    /// signed input type, or a CUDA failure.
     pub fn embedding_rows(&self, tokens: &[u32]) -> anyhow::Result<CudaSlice<bf16>> {
         ensure!(!tokens.is_empty(), "no tokens to embed");
         let ctx = &self.ctx;
@@ -1417,6 +1443,14 @@ impl Model {
     /// head for finishing slices) run once across all `m = sum(tokens.len())` rows while
     /// attention and short convolutions execute per slice against each slot's own KV cache
     /// and conv states.
+    ///
+    /// Returns one entry per slice, in input order. An entry is `None` when that
+    /// slice did not request its first reply token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for empty slices, invalid or repeated slots, a row count
+    /// exceeding the chunk or cache limits, or a CUDA failure.
     pub fn prefill_packed(
         &mut self,
         slices: &[PackedPrefill<'_>],
@@ -1749,6 +1783,11 @@ impl Model {
     /// causal short convs and flash prefill attention against its own slot's KV cache and
     /// conv states. Copies the decode rows' final hidden states into `self.batch` so
     /// [`Model::batch_logits`] returns their logits on demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incompatible row and sampling counts, invalid or repeated
+    /// slots, exhaustion of cache capacity, or a CUDA failure.
     pub fn step_hybrid(
         &mut self,
         decode_rows: &[(usize, u32)],
@@ -2024,6 +2063,11 @@ impl Model {
     /// Runs a batched verify pass over `verify_slots` (`seqs * width <= BATCH_VERIFY_MAX_ROWS`)
     /// with piggybacked `prefill_slices` in one forward pass, returning the verify verdicts
     /// and finishing prefill first tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incompatible row or sampling counts, invalid or repeated
+    /// slots, exhaustion of cache capacity, or a CUDA failure.
     pub fn verify_hybrid(
         &mut self,
         verify_slots: &[usize],
@@ -2358,6 +2402,11 @@ impl Model {
 
     /// Waits for `pending`, reads every verified sequence's verdict and every finishing
     /// piggybacked prefill slice's first token, and advances every slot's position.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a slot moved after launch, the readback is invalid, or CUDA
+    /// cannot read the output.
     pub fn finish_verify_hybrid(
         &mut self,
         pending: PendingHybridVerify,
@@ -4339,11 +4388,14 @@ impl Ctx {
             InputNorms::Separate { q, k, v } => [q, k, v],
         };
         let shared = matches!(w.input_norms, InputNorms::Shared(_));
-        let prequant_qkv = !a.gate.invariant
-            && self.prefill_dense == Products::Fp8
+        let prequant_qkv = self.prefill_dense == Products::Fp8
             && crate::BLOCK_SCALED_MMA
-            && m > 1
-            && w.fp8.is_some();
+            && w.fp8.is_some()
+            && if a.gate.invariant {
+                a.messages.is_none() && m >= BATCH_FP8_DENSE_MIN_ROWS
+            } else {
+                m > 1
+            };
         let Some(query) = &w.attention_query else {
             ensure!(
                 a.messages.is_none(),
@@ -5526,8 +5578,9 @@ impl Ctx {
     }
 
     /// [`Ctx::moe`] for a chunk of `m` rows from the MLP input `x` after its norm: the
-    /// router, then the expert products and SwiGLU into `t.down`. When `w13_prequantized` is
-    /// true, `t.quantized` already holds the fused-norm-quantized `w13` inputs.
+    /// router, then the expert products and SwiGLU into `t.down` (or `t.down_quant` for
+    /// non-invariant quantized-activation prefill). When `w13_prequantized` is true,
+    /// `t.quantized_in` already holds the fused-norm-quantized `w13` inputs.
     #[expect(
         clippy::too_many_lines,
         reason = "handles invariant, fused quantized SwiGLU, and BF16 MoE paths"

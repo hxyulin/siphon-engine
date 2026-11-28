@@ -258,7 +258,7 @@ pub const COMMIT_ROWS: usize = 512;
 /// Rows the LM head of a prefill or verify runs at once.
 pub const HEAD_ROWS: usize = 32;
 /// Smallest batched/invariant row count that allocates MXFP8 dense GEMM scratch.
-pub const BATCH_FP8_DENSE_MIN_ROWS: usize = 48;
+pub const BATCH_FP8_DENSE_MIN_ROWS: usize = 16;
 /// The FP8 copies of the target pad their rows to a multiple of this.
 pub const FP8_ROW_PAD: usize = 32;
 /// Floats of one prefill attention partial slot: 128 rows of 128 values, a maximum and a sum.
@@ -2304,11 +2304,12 @@ mod tests {
         let c = config();
         // 24 layers x 2304 x (3072 + 96) = 175,177,728 bytes (~167 MiB).
         assert_eq!(mxfp8_output_bytes(&c), 24 * 2304 * (3072 + 96));
-        // Below BATCH_FP8_DENSE_MIN_ROWS (48), no MXFP8 dense scratch is added.
-        let inv47 = invariant_scratch(&c, 47);
-        let inv48 = invariant_scratch(&c, 48);
-        let dense48 = 48 * (3 * c.hidden_size) + (48 * 3 * c.hidden_size) / 32;
-        assert!(inv48 - inv47 > dense48);
+        // Below BATCH_FP8_DENSE_MIN_ROWS, no MXFP8 dense scratch is added.
+        let below = invariant_scratch(&c, BATCH_FP8_DENSE_MIN_ROWS - 1);
+        let at = invariant_scratch(&c, BATCH_FP8_DENSE_MIN_ROWS);
+        let dense = BATCH_FP8_DENSE_MIN_ROWS * (3 * c.hidden_size)
+            + (BATCH_FP8_DENSE_MIN_ROWS * 3 * c.hidden_size) / 32;
+        assert!(at - below > dense);
     }
 
     #[test]
