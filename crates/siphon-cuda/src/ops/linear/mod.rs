@@ -22,7 +22,7 @@ use half::bf16;
 
 use crate::{
     DeviceIn, DeviceOut,
-    gpu::{cubin, load_module},
+    gpu::{Cubins, cubin},
 };
 
 /// `k` must be a multiple of this: one 16-byte vector of BF16 weights.
@@ -466,7 +466,11 @@ impl Linear {
     ///
     /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "linear", cubin!("linear"))?;
+        Self::load_with(ctx, &Cubins::default())
+    }
+
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "linear", cubin!("linear"))?;
         // Thread-block clusters split k for the GEMM. The sm_89 build splits it over plain
         // blocks that meet in global memory.
         ensure!(

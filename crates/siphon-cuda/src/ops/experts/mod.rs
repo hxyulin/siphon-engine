@@ -15,7 +15,7 @@ use cudarc::driver::{
 use half::bf16;
 
 use crate::{
-    gpu::{ArenaBuf, ArenaSlice, DeviceIn, DeviceOut, KernelArgs, cubin, load_module},
+    gpu::{ArenaBuf, ArenaSlice, Cubins, DeviceIn, DeviceOut, KernelArgs, cubin},
     ops::{QuantDest, QuantFormat},
 };
 
@@ -862,8 +862,12 @@ impl Experts {
     /// Returns an error if a CUDA module or kernel cannot load or its launch attributes
     /// cannot be queried or set.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "experts", cubin!("experts"))?;
-        let matmul = expert_matmul::ExpertMatmul::load(ctx)?;
+        Self::load_with(ctx, &Cubins::default())
+    }
+
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "experts", cubin!("experts"))?;
+        let matmul = expert_matmul::ExpertMatmul::load(ctx, cubins)?;
         let mlp = [
             module.load_function("expert_mlp_nvfp4")?,
             module.load_function("expert_mlp_mxfp8")?,

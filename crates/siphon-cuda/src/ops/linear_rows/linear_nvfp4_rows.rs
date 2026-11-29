@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{CudaContext, CudaStream, DevicePtr as _, DevicePtrMut as _, LaunchConfig};
 
-use crate::gpu::{cubin, load_module};
+use crate::gpu::{Cubins, cubin};
 
 use super::{
     Entry, MAX_PRODUCTS, MAX_WARPS, RowsProduct, Start, TILE_ROWS, WeightKind, launch_by_value,
@@ -43,8 +43,12 @@ struct Nvfp4Batch {
     pdl: i32,
 }
 
-pub(super) fn load(ctx: &Arc<CudaContext>, entries: &mut Vec<Entry>) -> anyhow::Result<Entry> {
-    let nvfp4_module = load_module(ctx, "linear_nvfp4_rows", cubin!("linear_nvfp4_rows"))?;
+pub(super) fn load(
+    ctx: &Arc<CudaContext>,
+    cubins: &Cubins<'_>,
+    entries: &mut Vec<Entry>,
+) -> anyhow::Result<Entry> {
+    let nvfp4_module = cubins.load(ctx, "linear_nvfp4_rows", cubin!("linear_nvfp4_rows"))?;
     for (k, name) in [
         (2304, "rows_nvfp4_k2304"),
         (3072, "rows_nvfp4_k3072"),

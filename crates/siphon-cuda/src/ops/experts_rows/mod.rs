@@ -22,7 +22,7 @@ use half::bf16;
 
 use crate::{
     DeviceIn, DeviceOut,
-    gpu::{KernelArgs, cubin, load_module},
+    gpu::{Cubins, KernelArgs, cubin},
     ops::experts::{
         ExpertFormat, ExpertWeights, SplitExpertFormat, SplitExpertWeights, push_split_weight_args,
     },
@@ -140,12 +140,16 @@ impl ExpertsRows {
     ///
     /// Returns an error if a CUDA module or kernel cannot load or its launch attributes
     /// cannot be queried or set.
+    pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
+        Self::load_with(ctx, &Cubins::default())
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "loads all format variants and split/wide kernel tables"
     )]
-    pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "experts_rows", cubin!("experts_rows"))?;
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "experts_rows", cubin!("experts_rows"))?;
         let sms = usize::try_from(
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
         )?;

@@ -10,7 +10,7 @@ use cudarc::driver::{
 use half::bf16;
 
 use crate::{
-    gpu::{DeviceIn, DeviceOut, KernelArgs, cubin, load_module},
+    gpu::{Cubins, DeviceIn, DeviceOut, KernelArgs, cubin},
     ops::{
         QuantDest,
         spec::{BATCH_STATE_WORDS, BatchRows, PACKED_SLICE_WORDS, PackedRows},
@@ -217,7 +217,11 @@ fn row_config(rows: u32) -> LaunchConfig {
 
 impl Norm {
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "norm", cubin!("norm"))?;
+        Self::load_with(ctx, &Cubins::default())
+    }
+
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "norm", cubin!("norm"))?;
         Ok(Self {
             rms_norm_bf16_2304: module.load_function("rms_norm_bf16_2304")?,
             rms_norm_f32_2304: module.load_function("rms_norm_f32_2304")?,

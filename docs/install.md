@@ -98,6 +98,31 @@ flock /tmp/gpu.lock pixi run scripts/kernel-check attention --case decode-fp8
 
 The FP8 decode case compiles only `attention.cu` and runs the existing attention fixture through the Rust launchers. It compares the BF16 output against the prepared cubin and checks the independent F64 reference. Use `--accuracy` when the arithmetic is expected to change and the F64 tolerance is the contract. Rerun `--prepare` after changing Rust launchers or the CUDA build configuration. Where `mbx` is available, pass `--cargo mbx` to the preparation command.
 
+### Reload kernels during a decode benchmark
+
+On the GPU host, build the benchmark once and start a reload session:
+
+```sh
+pixi run cargo build --profile iterate -p siphon-cuda --bin bench
+flock /tmp/gpu.lock pixi run target/iterate/bench "$MODEL_DIR" \
+  --contexts 0 --steps 20 --weights fp8 --output-projection mxfp8 \
+  --lm-head nvfp4 --kv fp8 --reload-kernels
+```
+
+The session runs the embedded baseline first. From a second shell, compile the edited attention source using the benchmark build's CUDA architecture, cluster mode, and fast-math flags. For an RTX 5090 with the default settings:
+
+```sh
+candidate=$(mktemp target/attention.XXXXXX)
+pixi run nvcc -cubin -O3 -std=c++20 -lineinfo -arch=sm_120a -DSIPHON_CLUSTER16=1 \
+  -I crates/siphon-cuda/src/ops/include \
+  crates/siphon-cuda/src/ops/attention/attention.cu -o "$candidate" &&
+  mv "$candidate" target/attention.cubin
+```
+
+Type `reload attention target/attention.cubin` to install the cubin and run again. Use the cubin stem as the module name, such as `norm`, `elementwise`, `expert_matmul`, or `linear_nvfp4_rows`. Reloads accumulate for the session. The plain decode model supports all cubins in `src/ops/cubins.txt` apart from the separate draft and vision modules.
+
+Use `run` to repeat with the current modules, or `quit` to exit. The benchmark keeps weights resident, clears sequence state before each context, and recaptures CUDA graphs after successful reloads. Use cubins built from trusted source with the same kernel arguments and launch contracts. Changes to the Rust launchers or those contracts require rebuilding and restarting the benchmark. To test a kernel that prepares weights at startup, start a fresh model with that kernel.
+
 ### Model tests and benchmarks
 
 Set `CAPTURE` to an MLX-LM reference capture for commands that take a prompt.

@@ -15,7 +15,7 @@ use cudarc::driver::{
 };
 use half::bf16;
 
-use crate::gpu::{DeviceIn, DeviceOut, KernelArgs, cubin, load_module};
+use crate::gpu::{Cubins, DeviceIn, DeviceOut, KernelArgs, cubin};
 
 /// Hidden width.
 pub const HIDDEN: usize = 2304;
@@ -166,7 +166,11 @@ impl Spec {
     ///
     /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "spec", cubin!("spec"))?;
+        Self::load_with(ctx, &Cubins::default())
+    }
+
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "spec", cubin!("spec"))?;
         let f = |name: &str| module.load_function(name);
         Ok(Self {
             copy_tap: f("copy_tap")?,

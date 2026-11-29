@@ -9,7 +9,7 @@ use cudarc::driver::{
 };
 use half::bf16;
 
-use crate::gpu::{DeviceIn, DeviceOut, KernelArgs, cubin, load_module};
+use crate::gpu::{Cubins, DeviceIn, DeviceOut, KernelArgs, cubin};
 
 /// Hidden width of the model.
 const HIDDEN: usize = 2304;
@@ -70,7 +70,11 @@ impl Elementwise {
     ///
     /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "elementwise", cubin!("elementwise"))?;
+        Self::load_with(ctx, &Cubins::default())
+    }
+
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "elementwise", cubin!("elementwise"))?;
         Ok(Self {
             embedding_bf16_2304: module.load_function("embedding_bf16_2304")?,
             softcapped_swiglu_bf16: module.load_function("softcapped_swiglu_bf16")?,

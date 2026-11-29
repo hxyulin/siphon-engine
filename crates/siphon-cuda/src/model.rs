@@ -89,6 +89,33 @@ struct Kernels {
     spec: Spec,
 }
 
+impl Kernels {
+    fn load(
+        ctx: &Arc<cudarc::driver::CudaContext>,
+        cubins: &crate::gpu::Cubins<'_>,
+    ) -> anyhow::Result<Self> {
+        let kernels = Self {
+            attention: Attention::load_with(ctx, cubins)?,
+            conv: Conv::load_with(ctx, cubins)?,
+            elementwise: Elementwise::load_with(ctx, cubins)?,
+            experts: Experts::load_with(ctx, cubins)?,
+            experts_rows: ExpertsRows::load_with(ctx, cubins)?,
+            linear: Linear::load_with(ctx, cubins)?,
+            linear_fp8: LinearFp8::load_with(ctx, cubins)?,
+            linear_nvfp4: LinearNvfp4::load_with(ctx, cubins)?,
+            linear_rows: LinearRows::load_with(ctx, cubins)?,
+            megakernel: Megakernel::load_with(ctx, cubins)?,
+            misc: Misc::load_with(ctx, cubins)?,
+            norm: Norm::load_with(ctx, cubins)?,
+            routing: Routing::load_with(ctx, cubins)?,
+            sample: Sample::load_with(ctx, cubins)?,
+            spec: Spec::load_with(ctx, cubins)?,
+        };
+        cubins.check_all_used()?;
+        Ok(kernels)
+    }
+}
+
 /// Positions a pooled global cache maps at a time, the default prefill chunk. Each step,
 /// prefill, verify and batched step maps what it writes before it runs, whatever its
 /// chunk (see [`Model::map_slot`]).
@@ -679,23 +706,7 @@ impl Model {
     ) -> anyhow::Result<Self> {
         let ctx = gpu.context();
         let stream = Arc::clone(gpu.stream());
-        let kernels = Kernels {
-            attention: Attention::load(ctx)?,
-            conv: Conv::load(ctx)?,
-            elementwise: Elementwise::load(ctx)?,
-            experts: Experts::load(ctx)?,
-            experts_rows: ExpertsRows::load(ctx)?,
-            linear: Linear::load(ctx)?,
-            linear_fp8: LinearFp8::load(ctx)?,
-            linear_nvfp4: LinearNvfp4::load(ctx)?,
-            linear_rows: LinearRows::load(ctx)?,
-            megakernel: Megakernel::load(ctx)?,
-            misc: Misc::load(ctx)?,
-            norm: Norm::load(ctx)?,
-            routing: Routing::load(ctx)?,
-            sample: Sample::load(ctx)?,
-            spec: Spec::load(ctx)?,
-        };
+        let kernels = Kernels::load(ctx, &crate::gpu::Cubins::default())?;
         let lm_head_format = weights.lm_head_format.unwrap_or(match weight_format {
             WeightFormat::Bf16 => LmHeadFormat::Bf16,
             WeightFormat::Fp8 => LmHeadFormat::Fp8,
@@ -1390,6 +1401,37 @@ impl Model {
             }
         }
         self.ctx.kv_rounding = rounding;
+        self.drop_kernel_graphs();
+        Ok(())
+    }
+
+    /// Installs a set of replacement cubins and discards captured graphs.
+    ///
+    /// # Safety
+    ///
+    /// Each cubin must match this build's kernel ABI, CUDA configuration, and buffer and
+    /// launch contracts. The caller must reset and replay any state affected by changed
+    /// kernel behavior before using it for correctness comparisons.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA context cannot synchronize or the cubin cannot load.
+    /// The current modules stay installed on error. Modules absent from the map use embedded cubins.
+    pub unsafe fn reload_kernels(
+        &mut self,
+        replacements: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        let ctx = self.ctx.stream.context();
+        ctx.synchronize()?;
+        // SAFETY: the caller guarantees the attention kernel and launch contracts.
+        let cubins = unsafe { crate::gpu::Cubins::with_replacements(replacements) };
+        let candidate = Kernels::load(ctx, &cubins)?;
+        self.drop_kernel_graphs();
+        self.ctx.kernels = candidate;
+        Ok(())
+    }
+
+    fn drop_kernel_graphs(&mut self) {
         self.short_graph = None;
         self.graph = None;
         self.long_graph = None;
@@ -1400,7 +1442,6 @@ impl Model {
         self.verify_tree_graphs.iter_mut().for_each(|g| *g = None);
         self.batch_graphs.iter_mut().for_each(|g| *g = None);
         self.batch_verify_graphs.clear();
-        Ok(())
     }
 
     /// Clears slot 0's caches and convolution state to start a new sequence at position zero.

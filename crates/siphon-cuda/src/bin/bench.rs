@@ -90,7 +90,16 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::{env, fmt::Write as _, fs, path::PathBuf, process::Command, time::Instant};
+    use std::{
+        collections::BTreeMap,
+        env,
+        fmt::Write as _,
+        fs,
+        io::{self, Write as _},
+        path::{Path, PathBuf},
+        process::Command,
+        time::Instant,
+    };
 
     use anyhow::{Context as _, ensure};
     use safetensors::{Dtype, SafeTensors};
@@ -212,6 +221,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
              [--weights bf16|fp8] [--output-projection bf16|fp8|mxfp8]
              [--lm-head bf16|fp8|nvfp4] [--nvfp4-scales 8bit|4bit]
              [--mxfp8-experts mxfp8|mxfp6|nvfp4] [--offload-experts N] [--json]
+             [--reload-kernels] [--reload-attention <cubin>]
        bench <model-dir> --prefill 512,4096 [--chunk N] [--passes N]
              [--expert-activations bf16|quantized|fp8]
              [--prefill-attention auto|bf16|fp8|fp4] [--prefill-dense bf16|fp8] [common flags]
@@ -248,6 +258,8 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
         calibrate_prompt: Option<PathBuf>,
         no_calibrate: bool,
         json: bool,
+        reload_kernels: bool,
+        reload_attention: Option<PathBuf>,
         /// Prompt lengths to time prefill at, instead of timing decode.
         prefill: Option<Vec<usize>>,
         /// Explicit `--chunk` override, or `None` to use `recommended_prefill_chunk`.
@@ -326,6 +338,8 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
         let mut calibrate_prompt = None;
         let mut no_calibrate = false;
         let mut json = false;
+        let mut reload_kernels = false;
+        let mut reload_attention = None;
         let mut prefill = None;
         let mut chunk = None;
         let mut prompt = None;
@@ -367,6 +381,11 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
                 "-h" | "--help" => {
                     println!("{USAGE}");
                     std::process::exit(0);
+                }
+                "--reload-kernels" => reload_kernels = true,
+                "--reload-attention" => {
+                    reload_attention = Some(PathBuf::from(value()?));
+                    reload_kernels = true;
                 }
                 "--contexts" => contexts = Some(token_counts(&arg, &value()?)?),
                 "--prefill" => prefill = Some(token_counts(&arg, &value()?)?),
@@ -439,6 +458,11 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
                 }
             }
         }
+        ensure!(
+            !reload_kernels
+                || (prefill.is_none() && batch.is_none() && spec.is_none() && !verify_widths),
+            "kernel reload requires the single-sequence decode benchmark"
+        );
         ensure!(steps > 0, "--steps must be positive");
         ensure!(seeds > 0, "--seeds must be positive");
         ensure!(
@@ -498,6 +522,8 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
             calibrate_prompt,
             no_calibrate,
             json,
+            reload_kernels,
+            reload_attention,
             prefill,
             chunk,
             prompt,
@@ -914,46 +940,127 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
         model.set_moe_pruning(args.moe_pruning)?;
         maybe_calibrate(&mut model, &args, None)?;
 
-        let mut rows = Vec::new();
-        let mut token = 1;
-        for &context in &contexts {
-            model.skip_to_for_benchmark(context)?;
-            for _ in 0..args.warmup {
-                token = model.step(token, None)?;
+        let run = |model: &mut Model| -> anyhow::Result<()> {
+            let mut rows = Vec::new();
+            let mut token = 1;
+            for &context in &contexts {
+                if args.reload_kernels {
+                    model.reset()?;
+                    token = 1;
+                }
+                model.skip_to_for_benchmark(context)?;
+                for _ in 0..args.warmup {
+                    token = model.step(token, None)?;
+                }
+                let mut steps = Vec::with_capacity(args.steps);
+                gpu.stream().synchronize()?;
+                let start = Instant::now();
+                for _ in 0..args.steps {
+                    let t = Instant::now();
+                    token = model.step(token, None)?;
+                    steps.push(t.elapsed().as_secs_f64());
+                }
+                gpu.stream().synchronize()?;
+                let total = start.elapsed().as_secs_f64();
+                let after = gpu_state()?;
+                // Mean context over the timed steps (global caches + active sliding-window rings).
+                let mean_context = context + args.warmup + args.steps / 2;
+                let ring_bytes =
+                    sliding_visits * mean_context.min(sliding_window) * sliding_row_bytes;
+                rows.push(Row {
+                    context,
+                    steps,
+                    total,
+                    kv_bytes: (mean_context * kv_bytes_per_token + ring_bytes) as f64,
+                    weight_bytes,
+                    peak_bandwidth: gpu.dram_bandwidth_bytes_per_sec()?,
+                    sm_mhz: after.sm_mhz,
+                    mem_mhz: after.mem_mhz,
+                });
+                if args.reload_kernels {
+                    eprintln!("context {context}: final token {token}");
+                }
+                if !args.json {
+                    eprintln!("context {context} done");
+                }
             }
-            let mut steps = Vec::with_capacity(args.steps);
-            gpu.stream().synchronize()?;
-            let start = Instant::now();
-            for _ in 0..args.steps {
-                let t = Instant::now();
-                token = model.step(token, None)?;
-                steps.push(t.elapsed().as_secs_f64());
+
+            if args.json {
+                println!("{}", json(&before, passes, &args, &rows));
+            } else {
+                print!("{}", markdown(&before, passes, &args, &rows));
             }
-            gpu.stream().synchronize()?;
-            let total = start.elapsed().as_secs_f64();
-            let after = gpu_state()?;
-            // Mean context over the timed steps (global caches + active sliding-window rings).
-            let mean_context = context + args.warmup + args.steps / 2;
-            let ring_bytes = sliding_visits * mean_context.min(sliding_window) * sliding_row_bytes;
-            rows.push(Row {
-                context,
-                steps,
-                total,
-                kv_bytes: (mean_context * kv_bytes_per_token + ring_bytes) as f64,
-                weight_bytes,
-                peak_bandwidth: gpu.dram_bandwidth_bytes_per_sec()?,
-                sm_mhz: after.sm_mhz,
-                mem_mhz: after.mem_mhz,
-            });
-            if !args.json {
-                eprintln!("context {context} done");
+            io::stdout().flush()?;
+            Ok(())
+        };
+        run(&mut model)?;
+        if args.reload_kernels {
+            kernel_session(&mut model, args.reload_attention.as_deref(), run)?;
+        }
+        Ok(())
+    }
+
+    fn kernel_session(
+        model: &mut Model,
+        attention_path: Option<&Path>,
+        run: impl Fn(&mut Model) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut replacements = BTreeMap::new();
+        eprintln!("kernel reload commands: reload <module> <cubin>, run, quit");
+        for command in io::stdin().lines() {
+            let command = command?;
+            match command.trim() {
+                "run" => run(model)?,
+                "quit" => break,
+                "" => {}
+                command => {
+                    let replacement = if command == "reload" {
+                        attention_path.map(|path| ("attention", path))
+                    } else {
+                        command.strip_prefix("reload ").and_then(|args| {
+                            let (name, path) = args.trim_start().split_once(char::is_whitespace)?;
+                            Some((name, Path::new(path.trim_start())))
+                        })
+                    };
+                    let Some((name, path)) = replacement else {
+                        eprintln!("use reload <module> <cubin>, run, or quit");
+                        continue;
+                    };
+                    let start = Instant::now();
+                    match replace_cubin(model, &mut replacements, name, path) {
+                        Ok(()) => {
+                            eprintln!(
+                                "reloaded {name} from {} in {:.2} ms",
+                                path.display(),
+                                start.elapsed().as_secs_f64() * 1000.0
+                            );
+                            run(model)?;
+                        }
+                        Err(error) => eprintln!("kernel reload failed: {error:#}"),
+                    }
+                }
             }
         }
+        Ok(())
+    }
 
-        if args.json {
-            println!("{}", json(&before, passes, &args, &rows));
-        } else {
-            print!("{}", markdown(&before, passes, &args, &rows));
+    fn replace_cubin(
+        model: &mut Model,
+        replacements: &mut BTreeMap<String, Vec<u8>>,
+        name: &str,
+        path: &Path,
+    ) -> anyhow::Result<()> {
+        let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let previous = replacements.insert(name.to_owned(), bytes);
+        // SAFETY: this development mode takes trusted cubins built for the current
+        // launcher and CUDA configuration. The replay resets sequence state.
+        if let Err(error) = unsafe { model.reload_kernels(replacements) } {
+            if let Some(bytes) = previous {
+                replacements.insert(name.to_owned(), bytes);
+            } else {
+                replacements.remove(name);
+            }
+            return Err(error);
         }
         Ok(())
     }

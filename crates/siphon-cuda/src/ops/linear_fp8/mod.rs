@@ -20,7 +20,7 @@ use half::bf16;
 
 use crate::{
     DeviceIn, DeviceOut,
-    gpu::{ArenaBuf, ArenaSlice, KernelArgs, cubin, load_module},
+    gpu::{ArenaBuf, ArenaSlice, Cubins, KernelArgs, cubin},
     ops::linear::{Prefetch, Start, launch_by_value},
 };
 
@@ -625,7 +625,11 @@ impl LinearFp8 {
     ///
     /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "linear_fp8", cubin!("linear_fp8"))?;
+        Self::load_with(ctx, &Cubins::default())
+    }
+
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "linear_fp8", cubin!("linear_fp8"))?;
         let sms = usize::try_from(ctx.attribute(
             cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
         )?)?;

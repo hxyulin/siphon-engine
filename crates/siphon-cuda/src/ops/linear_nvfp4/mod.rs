@@ -17,7 +17,7 @@ use half::bf16;
 
 use crate::{
     DeviceIn, DeviceOut,
-    gpu::{KernelArgs, cubin, load_module},
+    gpu::{Cubins, KernelArgs, cubin},
     ops::linear::{Prefetch, Start, launch_by_value},
 };
 
@@ -188,7 +188,11 @@ impl LinearNvfp4 {
     ///
     /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "linear_nvfp4", cubin!("linear_nvfp4"))?;
+        Self::load_with(ctx, &Cubins::default())
+    }
+
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "linear_nvfp4", cubin!("linear_nvfp4"))?;
         let entry = |k, rows_per_block, name: &str| -> anyhow::Result<Entry> {
             Ok(Entry {
                 k,

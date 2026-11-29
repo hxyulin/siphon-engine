@@ -22,7 +22,7 @@ use cudarc::driver::{
 use half::bf16;
 
 use crate::{
-    gpu::{KernelArgs, cubin, load_module},
+    gpu::{Cubins, KernelArgs, cubin},
     ops::{
         attention::{DecodeStep, HEAD_DIM, HEADS, KV_HEADS, KvCache, KvData, REL_DIM},
         linear_fp8::Fp8Matrix,
@@ -117,7 +117,11 @@ pub struct Megakernel {
 impl Megakernel {
     /// Loads `megakernel.cu` and checks Ada (`sm_89`) / Blackwell (`sm_120+`) support.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "megakernel", cubin!("megakernel"))?;
+        Self::load_with(ctx, &Cubins::default())
+    }
+
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "megakernel", cubin!("megakernel"))?;
         let depth_gate_mlp_zg_fp8 =
             cluster16_function(ctx, &module, "depth_gate_mlp_zerogather_fp8_2304")?;
         let depth_gate_pre_zg_fp8 =

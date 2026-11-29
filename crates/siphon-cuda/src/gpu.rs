@@ -1,4 +1,6 @@
 use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     mem::{ManuallyDrop, align_of, size_of},
     ops::{Deref, DerefMut},
@@ -961,6 +963,54 @@ macro_rules! cubin {
     };
 }
 pub(crate) use cubin;
+
+/// Cubin selection for constructing operators. Operators keep the resolved functions.
+#[derive(Default)]
+pub(crate) struct Cubins<'a> {
+    replacements: Option<&'a BTreeMap<String, Vec<u8>>>,
+    used: RefCell<BTreeSet<&'static str>>,
+}
+
+impl<'a> Cubins<'a> {
+    /// # Safety
+    ///
+    /// The replacement cubins must match the ABI and launch contracts of their named modules.
+    pub(crate) unsafe fn with_replacements(replacements: &'a BTreeMap<String, Vec<u8>>) -> Self {
+        Self {
+            replacements: Some(replacements),
+            used: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn load(
+        &self,
+        ctx: &Arc<CudaContext>,
+        name: &'static str,
+        embedded: &[u8],
+    ) -> anyhow::Result<Arc<CudaModule>> {
+        let bytes = if let Some(bytes) = self.replacements.and_then(|map| map.get(name)) {
+            ensure!(
+                bytes.len() >= 64 && bytes.starts_with(b"\x7fELF"),
+                "{name}: expected a CUDA cubin (ELF file)"
+            );
+            self.used.borrow_mut().insert(name);
+            bytes
+        } else {
+            embedded
+        };
+        load_module(ctx, name, bytes)
+    }
+
+    pub(crate) fn check_all_used(&self) -> anyhow::Result<()> {
+        if let Some(map) = self.replacements {
+            let used = self.used.borrow();
+            for name in map.keys() {
+                ensure!(used.contains(name.as_str()), "unknown model cubin {name:?}");
+            }
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn load_module(
     ctx: &Arc<CudaContext>,

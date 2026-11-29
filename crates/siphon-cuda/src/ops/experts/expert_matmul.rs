@@ -9,7 +9,7 @@ use cudarc::driver::{
 };
 use half::{bf16, f16};
 
-use crate::gpu::{DeviceIn, DeviceOut, cubin, load_module};
+use crate::gpu::{Cubins, DeviceIn, DeviceOut, cubin};
 
 use super::{
     ExpertFormat, ExpertScratch, ExpertWeights, Experts, FP8_GEMM_THREADS, GEMM_COLUMNS,
@@ -55,8 +55,8 @@ impl ExpertMatmul {
         clippy::too_many_lines,
         reason = "loads the grouped expert GEMM variants"
     )]
-    pub(super) fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let matmul = load_module(ctx, "expert_matmul", cubin!("expert_matmul"))?;
+    pub(super) fn load(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let matmul = cubins.load(ctx, "expert_matmul", cubin!("expert_matmul"))?;
         let gemm = [
             [
                 matmul.load_function("expert_gemm_nvfp4")?,

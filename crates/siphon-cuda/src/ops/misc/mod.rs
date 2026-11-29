@@ -11,7 +11,7 @@ use cudarc::driver::{
 use half::bf16;
 
 use crate::{
-    gpu::{DeviceIn, DeviceOut, KernelArgs, cubin, load_module},
+    gpu::{Cubins, DeviceIn, DeviceOut, KernelArgs, cubin},
     ops::{
         QuantDest, QuantFormat, linear::launch_by_value, linear_fp8::Fp8Matrix,
         routing::FUSED_MAX_CANDIDATES,
@@ -520,7 +520,11 @@ impl Misc {
     ///
     /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "misc", cubin!("misc"))?;
+        Self::load_with(ctx, &Cubins::default())
+    }
+
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "misc", cubin!("misc"))?;
         let sms = usize::try_from(
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
         )?;

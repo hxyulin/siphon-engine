@@ -1316,6 +1316,13 @@ impl Attention {
         unsafe { Self::load_cubin(ctx, cubin!("attention")) }
     }
 
+    pub(crate) fn load_with(
+        ctx: &Arc<CudaContext>,
+        cubins: &crate::gpu::Cubins<'_>,
+    ) -> anyhow::Result<Self> {
+        Self::from_module(ctx, &cubins.load(ctx, "attention", cubin!("attention"))?)
+    }
+
     /// Loads an externally compiled attention cubin for operator verification.
     ///
     /// # Safety
@@ -1326,12 +1333,18 @@ impl Attention {
     /// # Errors
     ///
     /// Returns an error if the module or a required entry point cannot be loaded.
+    pub unsafe fn load_cubin(ctx: &Arc<CudaContext>, bytes: &[u8]) -> anyhow::Result<Self> {
+        Self::from_module(ctx, &load_module(ctx, "attention", bytes)?)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "loads all attention, packed-prefill, and adaptive split-K kernel entry points"
     )]
-    pub unsafe fn load_cubin(ctx: &Arc<CudaContext>, bytes: &[u8]) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "attention", bytes)?;
+    fn from_module(
+        ctx: &Arc<CudaContext>,
+        module: &Arc<cudarc::driver::CudaModule>,
+    ) -> anyhow::Result<Self> {
         let rows_function = |name: &str, smem: u32| -> anyhow::Result<CudaFunction> {
             let function = module.load_function(name)?;
             function.set_attribute(

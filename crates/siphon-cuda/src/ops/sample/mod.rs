@@ -9,7 +9,7 @@ use cudarc::driver::{
 };
 use half::bf16;
 
-use crate::gpu::{DeviceIn, DeviceOut, KernelArgs, PinnedBuf, cubin, load_module, sync_event};
+use crate::gpu::{Cubins, DeviceIn, DeviceOut, KernelArgs, PinnedBuf, cubin, sync_event};
 
 /// Threads of `sample_prepare`'s blocks, and its blocks per row, one cluster:
 /// `kPrepareThreads` and `kCluster` in the kernel. Ada has no clusters, so the `sm_89`
@@ -227,7 +227,11 @@ impl Sample {
     ///
     /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "sample", cubin!("sample"))?;
+        Self::load_with(ctx, &Cubins::default())
+    }
+
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "sample", cubin!("sample"))?;
         Ok(Self {
             prepare: module.load_function("sample_prepare")?,
             prepare_bf16: module.load_function("sample_prepare_bf16")?,

@@ -12,7 +12,7 @@ use cudarc::driver::{
 use half::bf16;
 
 use crate::{
-    gpu::{ArenaBuf, ArenaSlice, DeviceIn, DeviceOut, KernelArgs, cubin, load_module},
+    gpu::{ArenaBuf, ArenaSlice, Cubins, DeviceIn, DeviceOut, KernelArgs, cubin},
     ops::QuantDest,
 };
 
@@ -464,7 +464,11 @@ fn load_cluster16_router(
 
 impl Routing {
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "routing", cubin!("routing"))?;
+        Self::load_with(ctx, &Cubins::default())
+    }
+
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "routing", cubin!("routing"))?;
         let sms = usize::try_from(
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
         )?;

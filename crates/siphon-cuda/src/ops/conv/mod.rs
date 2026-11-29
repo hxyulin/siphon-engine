@@ -14,7 +14,7 @@ use cudarc::driver::{
 use half::{bf16, f16};
 
 use crate::{
-    gpu::{DeviceIn, DeviceOut, KernelArgs, cubin, load_module},
+    gpu::{Cubins, DeviceIn, DeviceOut, KernelArgs, cubin},
     ops::spec::{
         BATCH_ROWS, BATCH_STATE_WORDS, BATCH_VERIFY_MAX_ROWS, PACKED_SLICE_WORDS, PackedRows,
         VERIFY_ROWS, VISIT_CHANNELS,
@@ -129,7 +129,11 @@ fn check_len(name: &str, len: usize, want: usize) -> anyhow::Result<()> {
 
 impl Conv {
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "conv", cubin!("conv"))?;
+        Self::load_with(ctx, &Cubins::default())
+    }
+
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "conv", cubin!("conv"))?;
         Ok(Self {
             short_conv_bf16: module.load_function("short_conv_bf16")?,
             dynamic_short_conv_bf16: module.load_function("dynamic_short_conv_bf16")?,

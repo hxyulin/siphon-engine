@@ -25,7 +25,7 @@ use half::bf16;
 
 use crate::{
     DeviceIn, DeviceOut,
-    gpu::{KernelArgs, cubin, load_module},
+    gpu::{Cubins, KernelArgs, cubin},
     ops::{
         linear::{Start, launch_by_value},
         linear_fp8::{Fp8Matrix, Mxfp8Matrix},
@@ -382,7 +382,11 @@ impl LinearRows {
     ///
     /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "linear_rows", cubin!("linear_rows"))?;
+        Self::load_with(ctx, &Cubins::default())
+    }
+
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let module = cubins.load(ctx, "linear_rows", cubin!("linear_rows"))?;
         let mut entries = Vec::new();
         for (kind, k, name) in [
             (WeightKind::Bf16, 2304, "rows_bf16_k2304"),
@@ -401,7 +405,7 @@ impl LinearRows {
         ] {
             entries.push(Entry::load(&module, kind, k, WARP_SMEM, name)?);
         }
-        let nvfp4_argmax = linear_nvfp4_rows::load(ctx, &mut entries)?;
+        let nvfp4_argmax = linear_nvfp4_rows::load(ctx, cubins, &mut entries)?;
         let argmax_entries = vec![
             Entry::load(
                 &module,
