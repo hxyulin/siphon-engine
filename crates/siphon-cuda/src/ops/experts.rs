@@ -1056,10 +1056,39 @@ impl Experts {
             w_in.len()
         );
         let total_blocks = w_in.len() / 32;
+        let mut s_out = stream.alloc_zeros::<u8>(total_blocks * 2)?;
+        let (w_out, global_scale) =
+            self.pack_mxfp8_to_nvfp4_into_scales(stream, w_in, s_in, n_experts, &mut s_out)?;
+        Ok((w_out, s_out, global_scale))
+    }
+
+    /// Like [`Self::pack_mxfp8_to_nvfp4`], writing the 8-bit E4M3 block scales into a
+    /// caller-provided `s_out` buffer (`[total_blocks * 2]` bytes) so streaming load can keep
+    /// ephemeral 8-bit scales in a temporary scratch pool before packing them to 4-bit.
+    pub fn pack_mxfp8_to_nvfp4_into_scales(
+        &self,
+        stream: &Arc<CudaStream>,
+        w_in: &CudaSlice<u8>,
+        s_in: &CudaSlice<u8>,
+        n_experts: usize,
+        s_out: &mut CudaSlice<u8>,
+    ) -> anyhow::Result<(CudaSlice<u8>, CudaSlice<f32>)> {
+        ensure!(
+            w_in.len().is_multiple_of(32),
+            "w_in has {} bytes, not a multiple of 32",
+            w_in.len()
+        );
+        let total_blocks = w_in.len() / 32;
         ensure!(
             s_in.len() == total_blocks,
             "s_in has {} bytes, expected {total_blocks}",
             s_in.len()
+        );
+        ensure!(
+            s_out.len() == total_blocks * 2,
+            "s_out has {} bytes, expected {}",
+            s_out.len(),
+            total_blocks * 2
         );
         ensure!(
             n_experts > 0 && total_blocks.is_multiple_of(n_experts),
@@ -1068,7 +1097,6 @@ impl Experts {
         let blocks_per_expert = total_blocks / n_experts;
         let mut global_scale = stream.alloc_zeros::<f32>(n_experts)?;
         let mut w_out = stream.alloc_zeros::<u8>(total_blocks * 16)?;
-        let mut s_out = stream.alloc_zeros::<u8>(total_blocks * 2)?;
         if total_blocks > 0 {
             let bpe_arg = u64::try_from(blocks_per_expert)?;
             let mut launch1 = stream.launch_builder(&self.mxfp8_expert_amax);
@@ -1093,7 +1121,7 @@ impl Experts {
                 .arg(s_in)
                 .arg(&global_scale)
                 .arg(&mut w_out)
-                .arg(&mut s_out)
+                .arg(s_out)
                 .arg(&bpe_arg)
                 .arg(&tot_arg);
             let cfg2 = LaunchConfig {
@@ -1105,7 +1133,7 @@ impl Experts {
             // buffer sizes match `total_blocks` and `n_experts` as checked above.
             unsafe { launch2.launch(cfg2) }?;
         }
-        Ok((w_out, s_out, global_scale))
+        Ok((w_out, global_scale))
     }
 
     /// Multiplies each row's input by the weights of its 8 selected experts, writing BF16

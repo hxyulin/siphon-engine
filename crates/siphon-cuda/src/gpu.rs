@@ -276,6 +276,171 @@ impl<T> Drop for HostMapped<T> {
     }
 }
 
+/// Ephemeral stream-ordered CUDA memory pool for short-lived load-time buffers (such as
+/// BF16 source weights, raw MXFP8 experts, or uncompressed 8-bit NVFP4 scales that are
+/// repacked into permanent tensors and dropped during model or draft loading).
+///
+/// Keeping short-lived buffers out of the device's default memory pool stops them from
+/// sharing 32 MiB slabs with permanent tensors. Permanent tensors then pack densely in the
+/// default pool, and dropping this pool destroys it via `cuMemPoolDestroy` after draining
+/// the stream, returning all of its backing slabs to the driver.
+pub(crate) struct ScratchPool {
+    pool: sys::CUmemoryPool,
+    stream: Arc<CudaStream>,
+}
+
+impl ScratchPool {
+    pub(crate) fn new(stream: &Arc<CudaStream>) -> anyhow::Result<Self> {
+        stream.context().bind_to_thread()?;
+        // SAFETY: `CUmemPoolProps` is plain old data; zeroing initializes `reserved` and
+        // any CUDA-version-specific fields as required by `cuMemPoolCreate`.
+        let mut props: sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
+        props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+        props.handleTypes = sys::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_NONE;
+        props.location = sys::CUmemLocation {
+            type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+            id: stream.context().cu_device(),
+        };
+        let mut pool: sys::CUmemoryPool = ptr::null_mut();
+        // SAFETY: `props` describes the bound context's device and `pool` receives the handle.
+        unsafe { sys::cuMemPoolCreate(&raw mut pool, &raw const props) }
+            .result()
+            .context("creating temporary CUDA scratch memory pool")?;
+        // Keep freed slabs cached inside this pool for immediate reuse across layers until
+        // the entire pool is destroyed on drop.
+        let mut threshold = u64::MAX;
+        // SAFETY: `pool` is a live memory pool and `threshold` is a `u64`.
+        let res = unsafe {
+            sys::cuMemPoolSetAttribute(
+                pool,
+                sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+                ptr::from_mut(&mut threshold).cast::<c_void>(),
+            )
+        };
+        if let Err(err) = res.result() {
+            // SAFETY: `pool` has no live allocations; destroy it before returning the error.
+            unsafe {
+                let _ = sys::cuMemPoolDestroy(pool);
+            }
+            return Err(err).context("configuring temporary CUDA scratch memory pool");
+        }
+        Ok(Self {
+            pool,
+            stream: Arc::clone(stream),
+        })
+    }
+
+    /// Allocates an uninitialized buffer of `len` elements of `T` from this scratch pool.
+    ///
+    /// # Safety
+    ///
+    /// Caller must initialize all elements before any kernel reads them.
+    unsafe fn alloc_uninit<T: DeviceRepr>(
+        &self,
+        len: usize,
+    ) -> anyhow::Result<ScratchSlice<'_, T>> {
+        self.stream.context().bind_to_thread()?;
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .context("scratch buffer size overflow")?;
+        let mut dptr: sys::CUdeviceptr = 0;
+        // SAFETY: `self.pool` and `self.stream` belong to the bound context; allocating at
+        // least 1 byte guarantees a valid non-null pointer for `upgrade_device_ptr`.
+        unsafe {
+            sys::cuMemAllocFromPoolAsync(
+                &raw mut dptr,
+                bytes.max(1),
+                self.pool,
+                self.stream.cu_stream(),
+            )
+        }
+        .result()
+        .context("allocating from temporary CUDA scratch pool")?;
+        // SAFETY: `dptr` was allocated from `self.pool` on `self.stream` for at least `bytes`,
+        // and `ScratchSlice::drop` leaks the `CudaSlice` and calls `cuMemFreeAsync` before
+        // `self` can drop.
+        let slice = unsafe { self.stream.upgrade_device_ptr::<T>(dptr, len) };
+        Ok(ScratchSlice {
+            slice: ManuallyDrop::new(slice),
+            pool: self,
+        })
+    }
+
+    /// Allocates a zero-initialized buffer of `len` elements of `T` from this scratch pool.
+    pub(crate) fn alloc_zeros<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        len: usize,
+    ) -> anyhow::Result<ScratchSlice<'_, T>> {
+        // SAFETY: zero-filled immediately below before returning; `ValidAsZeroBits` holds.
+        let mut buf = unsafe { self.alloc_uninit::<T>(len)? };
+        if len > 0 {
+            self.stream.memset_zeros(&mut *buf)?;
+        }
+        Ok(buf)
+    }
+
+    /// Uploads `values` into a temporary buffer backed by this scratch pool.
+    pub(crate) fn clone_htod<T: DeviceRepr>(
+        &self,
+        values: &[T],
+    ) -> anyhow::Result<ScratchSlice<'_, T>> {
+        // SAFETY: every element is overwritten by `memcpy_htod` immediately below.
+        let mut buf = unsafe { self.alloc_uninit::<T>(values.len())? };
+        if !values.is_empty() {
+            self.stream.memcpy_htod(values, &mut *buf)?;
+        }
+        Ok(buf)
+    }
+}
+
+impl Drop for ScratchPool {
+    fn drop(&mut self) {
+        let _ = self.stream.context().bind_to_thread();
+        // Drain every queued `cuMemFreeAsync` on this pool so destroying it returns all
+        // backing slabs to the driver immediately.
+        let _ = self.stream.synchronize();
+        // SAFETY: Rust lifetimes guarantee every `ScratchSlice<'_, T>` has already dropped,
+        // and synchronizing `self.stream` completed all queued frees.
+        unsafe {
+            let _ = sys::cuMemPoolDestroy(self.pool);
+        }
+    }
+}
+
+/// Owned temporary device buffer allocated from a [`ScratchPool`]. Derefs to [`CudaSlice<T>`].
+pub(crate) struct ScratchSlice<'a, T> {
+    slice: ManuallyDrop<CudaSlice<T>>,
+    pool: &'a ScratchPool,
+}
+
+impl<T> Deref for ScratchSlice<'_, T> {
+    type Target = CudaSlice<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.slice
+    }
+}
+
+impl<T> DerefMut for ScratchSlice<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.slice
+    }
+}
+
+impl<T> Drop for ScratchSlice<'_, T> {
+    fn drop(&mut self) {
+        // SAFETY: `slice` is not used again; leaking stops cudarc from double-freeing it,
+        // and we free the raw pointer stream-ordered back to `self.pool`.
+        let slice = unsafe { ManuallyDrop::take(&mut self.slice) };
+        let dptr = slice.leak();
+        let _ = self.pool.stream.context().bind_to_thread();
+        // SAFETY: `dptr` was allocated from `self.pool` on `self.pool.stream`.
+        unsafe {
+            let _ = sys::cuMemFreeAsync(dptr, self.pool.stream.cu_stream());
+        }
+    }
+}
+
 /// Alignment in bytes for sub-allocations inside [`DeviceArena`] (satisfies CUDA `uint4`,
 /// tensor-core, and L2 cache-line alignment).
 pub(crate) const ARENA_ALIGN: usize = 256;

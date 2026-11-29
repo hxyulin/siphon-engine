@@ -75,7 +75,7 @@ use crate::{
     },
     weights::{
         dflash::DflashWeights,
-        dflash2::{DFLASH2_WINDOW, Dflash2Weights, is_dflash2},
+        dflash2::{DFLASH2_WINDOW, is_dflash2},
         draft::{DraftWeights, HIDDEN},
     },
 };
@@ -752,9 +752,10 @@ impl Rebuild {
 pub enum DraftSource<'a> {
     /// The DSpark draft bundled with the checkpoint (`mtp.safetensors`).
     Bundled,
-    /// A drafter in this directory: Inco AI's DFlash 2 drafter (see [`Dflash2Weights`])
-    /// when its `config.json` names `DFlash2DraftModel`, else a DFlash draft with DSpark
-    /// heads exported by the 2DSD project (see [`DflashWeights`]).
+    /// A drafter in this directory: Inco AI's DFlash 2 drafter (see
+    /// [`crate::weights::dflash2::Dflash2Weights`]) when its `config.json` names
+    /// `DFlash2DraftModel`, else a DFlash draft with DSpark heads exported by the 2DSD
+    /// project (see [`DflashWeights`]).
     Dflash(&'a std::path::Path),
 }
 
@@ -789,17 +790,14 @@ pub fn load_draft(
                 options,
             )?
         }
-        DraftSource::Dflash(dir) if is_dflash2(dir)? => {
-            let weights = Dflash2Weights::load(dir, model.config(), &stream)?;
-            Draft::dflash2(
-                &stream,
-                model.config(),
-                weights,
-                model.draft_shared(),
-                draft_capacity,
-                options,
-            )?
-        }
+        DraftSource::Dflash(dir) if is_dflash2(dir)? => Draft::load_dflash2(
+            &stream,
+            dir,
+            model.config(),
+            model.draft_shared(),
+            draft_capacity,
+            options,
+        )?,
         DraftSource::Dflash(dir) => {
             let weights = DflashWeights::load(dir, model.config(), &stream)?;
             Draft::dflash(

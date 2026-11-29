@@ -25,7 +25,7 @@
 mod batch;
 pub use batch::MAX_BATCH_DRAFT_SEQS;
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
@@ -37,7 +37,7 @@ use siphon::TextConfig;
 
 use crate::{
     DeviceIn,
-    gpu::{PinnedBuf, sync_event},
+    gpu::{PinnedBuf, ScratchPool, sync_event},
     model::{DeviceSpan, GlobalKv},
     ops::spec::TapLayout,
     ops::{
@@ -1231,6 +1231,7 @@ impl Draft {
             shared,
             capacity,
             options,
+            None,
         )
     }
 
@@ -1275,6 +1276,107 @@ impl Draft {
             shared,
             capacity,
             options,
+            None,
+        )
+    }
+
+    /// Loads Inco AI's DFlash 2 drafter directly from `dir`, streaming BF16 projections
+    /// through an ephemeral [`ScratchPool`] when `options` quantizes the backbone so zero
+    /// temporary BF16 slabs touch the default CUDA memory pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the checkpoint cannot be read, options conflict, or CUDA fails.
+    pub fn load_dflash2(
+        stream: &Arc<CudaStream>,
+        dir: &Path,
+        config: &TextConfig,
+        shared: SharedWeights<'_>,
+        capacity: usize,
+        options: &DraftOptions,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            !(options.fp8_backbone && options.nvfp4_backbone),
+            "fp8_backbone and nvfp4_backbone are mutually exclusive"
+        );
+        if !options.nvfp4_backbone && !options.fp8_backbone {
+            let weights = Dflash2Weights::load(dir, config, stream)?;
+            return Self::dflash2(stream, config, weights, shared, capacity, options);
+        }
+        let kernels = DraftKernels::load(stream.context())?;
+        let linear_nvfp4 = LinearNvfp4::load(stream.context())?;
+        check_lm_head(config, shared)?;
+        let (weights, fc_quant, backbone) = if options.nvfp4_backbone {
+            let (weights, fc_quant, layers) = Dflash2Weights::load_quantized(
+                dir,
+                config,
+                stream,
+                |fc, k| quantize_fc(stream, &kernels, &linear_nvfp4, fc, k, options),
+                |w, k| {
+                    ensure!(w.len().is_multiple_of(k), "weight is not [rows, {k}]");
+                    linear_nvfp4.quantize_any(stream, w, w.len() / k, k)
+                },
+            )?;
+            let layers = layers
+                .into_iter()
+                .map(|[q, k, v, o, gate, up, down]| Nvfp4Layer {
+                    q,
+                    k,
+                    v,
+                    o,
+                    gate,
+                    up,
+                    down,
+                    k_ctx: None,
+                    v_ctx: None,
+                })
+                .collect();
+            (weights, fc_quant, Backbone::Nvfp4(layers))
+        } else {
+            let (weights, fc_quant, layers) = Dflash2Weights::load_quantized(
+                dir,
+                config,
+                stream,
+                |fc, k| quantize_fc(stream, &kernels, &linear_nvfp4, fc, k, options),
+                |w, k| {
+                    let rows = w.len() / k;
+                    let mut out = Fp8Rows::new(stream, rows, k)?;
+                    kernels.quantize_rows(stream, w, None, rows, 0, &mut out)?;
+                    Ok(out)
+                },
+            )?;
+            let layers = layers
+                .into_iter()
+                .map(|[q, k, v, o, gate, up, down]| Fp8Layer {
+                    q,
+                    k,
+                    v,
+                    o,
+                    gate,
+                    up,
+                    down,
+                    k_ctx: None,
+                    v_ctx: None,
+                })
+                .collect();
+            (weights, fc_quant, Backbone::Fp8(layers))
+        };
+        let mask_embed = compute_dflash2_mask_embed(stream, &kernels, shared, weights.mask_token)?;
+        let arch = Arch::Dflash2 {
+            weights,
+            fc_quant,
+            mask_embed,
+        };
+        Self::build(
+            stream,
+            config,
+            kernels,
+            linear_nvfp4,
+            arch,
+            shared,
+            capacity,
+            options,
+            Some(backbone),
         )
     }
 
@@ -1305,22 +1407,7 @@ impl Draft {
         if fc_quant.is_some() && matches!(fc_k, 2304 | 4608 | 6912 | 9216) {
             weights.fc = None;
         }
-        // The mask rows are the mask token's normed target embedding: row 0 of a block
-        // anchored at the mask token.
-        let mask = stream.clone_htod(&[i32::try_from(weights.mask_token)?])?;
-        let mut rows = stream.alloc_zeros::<bf16>(BLOCK * HIDDEN)?;
-        let unused = stream.alloc_zeros::<bf16>(HIDDEN)?;
-        kernels.block_input(
-            stream,
-            &mask,
-            shared.embed,
-            shared.embed_norm,
-            &unused,
-            &mut rows,
-            EPS,
-        )?;
-        let mut mask_embed = stream.alloc_zeros::<bf16>(HIDDEN)?;
-        stream.memcpy_dtod(&rows.slice(..HIDDEN), &mut mask_embed)?;
+        let mask_embed = compute_dflash2_mask_embed(stream, &kernels, shared, weights.mask_token)?;
         let arch = Arch::Dflash2 {
             weights,
             fc_quant,
@@ -1335,6 +1422,7 @@ impl Draft {
             shared,
             capacity,
             options,
+            None,
         )
     }
 
@@ -1351,6 +1439,7 @@ impl Draft {
         shared: SharedWeights<'_>,
         capacity: usize,
         options: &DraftOptions,
+        pre_quantized_backbone: Option<Backbone>,
     ) -> anyhow::Result<Self> {
         ensure!(
             !(options.fp8_backbone && options.nvfp4_backbone),
@@ -1384,7 +1473,9 @@ impl Draft {
             .collect::<anyhow::Result<_>>()?;
         let s = Scratch::new(stream, config, &arch)?;
         let z = |n: usize| stream.alloc_zeros::<bf16>(n);
-        let backbone = if options.nvfp4_backbone {
+        let backbone = if let Some(b) = pre_quantized_backbone {
+            Some(b)
+        } else if options.nvfp4_backbone {
             Some(Backbone::Nvfp4(quantize_backbone_nvfp4(
                 stream,
                 &linear_nvfp4,
@@ -3375,6 +3466,34 @@ fn check_lm_head(config: &TextConfig, shared: SharedWeights<'_>) -> anyhow::Resu
         config.vocab_size
     );
     Ok(())
+}
+
+/// Computes DFlash 2's normed mask-token embedding using an ephemeral [`ScratchPool`] for
+/// temporary buffers so no short-lived slices enter the default CUDA memory pool.
+fn compute_dflash2_mask_embed(
+    stream: &Arc<CudaStream>,
+    kernels: &DraftKernels,
+    shared: SharedWeights<'_>,
+    mask_token: usize,
+) -> anyhow::Result<CudaSlice<bf16>> {
+    // The mask rows are the mask token's normed target embedding: row 0 of a block
+    // anchored at the mask token.
+    let scratch = ScratchPool::new(stream)?;
+    let mask = scratch.clone_htod(&[i32::try_from(mask_token)?])?;
+    let mut rows = scratch.alloc_zeros::<bf16>(BLOCK * HIDDEN)?;
+    let unused = scratch.alloc_zeros::<bf16>(HIDDEN)?;
+    kernels.block_input(
+        stream,
+        &*mask,
+        shared.embed,
+        shared.embed_norm,
+        &unused,
+        &mut rows,
+        EPS,
+    )?;
+    let mut mask_embed = stream.alloc_zeros::<bf16>(HIDDEN)?;
+    stream.memcpy_dtod(&rows.slice(..HIDDEN), &mut mask_embed)?;
+    Ok(mask_embed)
 }
 
 /// A BF16 projection that [`Arch::release_block_bf16`] may have freed.

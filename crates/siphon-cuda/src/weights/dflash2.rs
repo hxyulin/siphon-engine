@@ -21,7 +21,7 @@ use siphon::{Checkpoint, TextConfig};
 use super::Loader;
 use super::dflash::tap_layout;
 use super::draft::{HEAD_DIM, HIDDEN, KV_HEADS};
-use crate::gpu::HostMapped;
+use crate::gpu::{HostMapped, ScratchPool};
 use crate::ops::spec::TapLayout;
 
 /// Rows of a draft block: the anchor and 7 mask rows.
@@ -169,6 +169,145 @@ impl Dflash2Weights {
             taps,
             mask_token,
         })
+    }
+
+    /// Loads DFlash 2 while streaming `fc` and each layer's 7 backbone projections
+    /// (`[q, k, v, o, gate, up, down]`) through an ephemeral [`ScratchPool`] into caller-owned
+    /// quantized tensors, avoiding BF16 temporary slabs in the default CUDA memory pool.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads permanent norms/convs/selector alongside streaming quantized projections"
+    )]
+    pub(crate) fn load_quantized<Fc, Mat>(
+        dir: &Path,
+        config: &TextConfig,
+        stream: &Arc<CudaStream>,
+        mut quantize_fc: impl FnMut(&CudaSlice<bf16>, usize) -> anyhow::Result<Fc>,
+        mut quantize_mat: impl FnMut(&CudaSlice<bf16>, usize) -> anyhow::Result<Mat>,
+    ) -> anyhow::Result<(Self, Fc, Vec<[Mat; 7]>)> {
+        let path = dir.join("config.json");
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let cfg: Value =
+            serde_json::from_str(&text).context("parsing the drafter's config.json")?;
+        let (num_layers, mask_token) = check_config(&cfg, config)?;
+        let taps = tap_layout(&cfg, config)?;
+        let checkpoint = Checkpoint::open(dir)?;
+        let loader = Loader {
+            checkpoint: &checkpoint,
+            stream,
+        };
+        let vocab = config.vocab_size;
+        let fc_k = taps.len() * HIDDEN;
+        let scratch = ScratchPool::new(stream)?;
+        let (fc, fc_quant) = if matches!(fc_k, 2304 | 4608 | 6912 | 9216) {
+            let tmp = loader.bf16_scratch(&scratch, "fc.weight", &[HIDDEN, fc_k])?;
+            let quant_fc = quantize_fc(&tmp, fc_k)?;
+            (None, quant_fc)
+        } else {
+            let weight = loader.bf16("fc.weight", &[HIDDEN, fc_k])?;
+            let quant_fc = quantize_fc(&weight, fc_k)?;
+            (Some(weight), quant_fc)
+        };
+        let hidden_norm = loader.bf16("hidden_norm.weight", &[HIDDEN])?;
+        let norm = loader.bf16("norm.weight", &[HIDDEN])?;
+
+        let kv = KV_HEADS * HEAD_DIM;
+        let q_w = DFLASH2_HEADS * HEAD_DIM;
+        let mut layers = Vec::with_capacity(num_layers);
+        let mut quantized_layers = Vec::with_capacity(num_layers);
+        for layer in 0..num_layers {
+            let prefix = format!("layers.{layer}.");
+            let attn = format!("{prefix}self_attn.");
+            let conv = |name: &str| -> anyhow::Result<ConvWeights> {
+                Ok(ConvWeights {
+                    base: loader.bf16(
+                        &format!("{prefix}{name}.base_kernel"),
+                        &[2, CONV_TAPS, HIDDEN],
+                    )?,
+                    projection: loader.bf16(
+                        &format!("{prefix}{name}.kernel_projection.weight"),
+                        &[CONV_COEFFICIENTS, HIDDEN],
+                    )?,
+                })
+            };
+            let mut quant = |name: &str, rows: usize, k_dim: usize| -> anyhow::Result<Mat> {
+                let tmp = loader.bf16_scratch(&scratch, name, &[rows, k_dim])?;
+                quantize_mat(&tmp, k_dim)
+            };
+            let input_norm = loader.bf16(&format!("{prefix}input_layernorm.weight"), &[HIDDEN])?;
+            let post_attention_norm = loader.bf16(
+                &format!("{prefix}post_attention_layernorm.weight"),
+                &[HIDDEN],
+            )?;
+            let q_proj = quant(&format!("{attn}q_proj.weight"), q_w, HIDDEN)?;
+            let k_proj = quant(&format!("{attn}k_proj.weight"), kv, HIDDEN)?;
+            let v_proj = quant(&format!("{attn}v_proj.weight"), kv, HIDDEN)?;
+            let q_norm = loader.bf16(&format!("{attn}q_norm.weight"), &[HEAD_DIM])?;
+            let k_norm = loader.bf16(&format!("{attn}k_norm.weight"), &[HEAD_DIM])?;
+            let o_proj = quant(&format!("{attn}o_proj.weight"), HIDDEN, q_w)?;
+            let gate = quant(
+                &format!("{prefix}mlp.gate_proj.weight"),
+                DFLASH2_MLP_WIDTH,
+                HIDDEN,
+            )?;
+            let up = quant(
+                &format!("{prefix}mlp.up_proj.weight"),
+                DFLASH2_MLP_WIDTH,
+                HIDDEN,
+            )?;
+            let down = quant(
+                &format!("{prefix}mlp.down_proj.weight"),
+                HIDDEN,
+                DFLASH2_MLP_WIDTH,
+            )?;
+            let attention_conv = conv("attention_conv")?;
+            let mlp_conv = conv("mlp_conv")?;
+            layers.push(Dflash2LayerWeights {
+                input_norm,
+                post_attention_norm,
+                q: None,
+                k: None,
+                v: None,
+                q_norm,
+                k_norm,
+                o: None,
+                gate: None,
+                up: None,
+                down: None,
+                attention_conv,
+                mlp_conv,
+            });
+            quantized_layers.push([q_proj, k_proj, v_proj, o_proj, gate, up, down]);
+        }
+        drop(scratch);
+        let selector = SelectorWeights {
+            hidden_projection: loader.bf16(
+                "candidate_selector.hidden_projection.weight",
+                &[SELECTOR_RANK, HIDDEN],
+            )?,
+            predecessor: loader.bf16_mapped(
+                "candidate_selector.predecessor_codebook",
+                &[vocab, SELECTOR_RANK],
+            )?,
+            successor: loader.bf16_mapped(
+                "candidate_selector.successor_codebook",
+                &[vocab, SELECTOR_RANK],
+            )?,
+        };
+        Ok((
+            Self {
+                taps,
+                mask_token,
+                fc,
+                hidden_norm,
+                norm,
+                layers,
+                selector,
+            },
+            fc_quant,
+            quantized_layers,
+        ))
     }
 }
 

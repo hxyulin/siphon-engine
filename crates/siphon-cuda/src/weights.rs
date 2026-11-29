@@ -28,7 +28,7 @@ use siphon::{Checkpoint, TextConfig};
 
 use crate::{
     Gpu,
-    gpu::HostMapped,
+    gpu::{HostMapped, ScratchPool, ScratchSlice},
     ops::{
         experts::Experts,
         linear::Prefetch,
@@ -330,6 +330,18 @@ impl Loader<'_> {
         self.upload(name, &values)
     }
 
+    fn bf16_scratch<'p>(
+        &self,
+        scratch: &'p ScratchPool,
+        name: &str,
+        shape: &[usize],
+    ) -> anyhow::Result<ScratchSlice<'p, bf16>> {
+        let values = self.bf16_host(name, shape)?;
+        scratch
+            .clone_htod(&values)
+            .with_context(|| format!("uploading {name} to scratch pool"))
+    }
+
     fn bf16_host(&self, name: &str, shape: &[usize]) -> anyhow::Result<Vec<bf16>> {
         let (dtype, bytes) = self.entry(name, shape)?;
         ensure!(dtype == Dtype::BF16, "{name} is {dtype:?}, expected BF16");
@@ -377,6 +389,32 @@ impl Loader<'_> {
         ensure!(found == dtype, "{name} is {found:?}, expected {dtype:?}");
         self.upload(name, bytes)
     }
+
+    fn raw_scratch<'p>(
+        &self,
+        scratch: &'p ScratchPool,
+        name: &str,
+        dtype: Dtype,
+        shape: &[usize],
+    ) -> anyhow::Result<ScratchSlice<'p, u8>> {
+        let (found, bytes) = self.entry(name, shape)?;
+        ensure!(found == dtype, "{name} is {found:?}, expected {dtype:?}");
+        scratch
+            .clone_htod(bytes)
+            .with_context(|| format!("uploading {name} to scratch pool"))
+    }
+}
+
+/// Streaming load-time quantization context that routes temporary source buffers through
+/// [`ScratchPool`] so permanent tensors pack densely in the default CUDA memory pool.
+struct StreamingContext<'a> {
+    scratch: &'a ScratchPool,
+    options: LoadOptions,
+    linear_fp8: Option<&'a LinearFp8>,
+    experts: Option<&'a Experts>,
+    release_inputs: bool,
+    release_o: bool,
+    need_mxfp8_o: bool,
 }
 
 impl Weights {
@@ -397,7 +435,7 @@ impl Weights {
         let vocab = config.vocab_size;
         let layers = (0..config.num_hidden_layers)
             .map(|layer| {
-                LayerWeights::load(&loader, config, layer)
+                LayerWeights::load(&loader, config, layer, None)
                     .with_context(|| format!("loading layer {layer}"))
             })
             .collect::<anyhow::Result<_>>()?;
@@ -431,10 +469,6 @@ impl Weights {
     ///
     /// Returns an error for missing or incompatible checkpoint tensors, or if CUDA
     /// cannot load a kernel, allocate memory, upload weights, or quantize them.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "streams layer weights and quantizes dense, expert, and LM-head tensors"
-    )]
     pub fn load_with_options(
         checkpoint: &Checkpoint,
         config: &TextConfig,
@@ -445,7 +479,6 @@ impl Weights {
         let loader = Loader { checkpoint, stream };
         let hidden = config.hidden_size;
         let vocab = config.vocab_size;
-        let q_dims = config.num_attention_heads * config.head_dim;
         let effective_lm_head = options.lm_head.unwrap_or(match options.weights {
             WeightFormat::Bf16 => LmHeadFormat::Bf16,
             WeightFormat::Fp8 => LmHeadFormat::Fp8,
@@ -470,55 +503,31 @@ impl Weights {
         let need_mxfp8_o = options.weights == WeightFormat::Fp8
             && (options.output == OutputProjection::Mxfp8 || options.prefill_dense_fp8);
 
-        let mut layers = Vec::with_capacity(config.num_hidden_layers);
-        for layer_idx in 0..config.num_hidden_layers {
-            let mut layer = LayerWeights::load(&loader, config, layer_idx)
-                .with_context(|| format!("loading layer {layer_idx}"))?;
-            if let Some(experts) = experts_ops.as_ref() {
-                match options.mxfp8_experts {
-                    Mxfp8ExpertFormat::Mxfp8 => {}
-                    Mxfp8ExpertFormat::Mxfp6 => {
-                        pack_layer_mxfp8_to_mxfp6(&mut layer, experts, stream).with_context(
-                            || format!("packing MXFP6 E2M3 experts for layer {layer_idx}"),
-                        )?;
-                    }
-                    Mxfp8ExpertFormat::Nvfp4 => {
-                        pack_layer_mxfp8_to_nvfp4(&mut layer, experts, config, stream)
-                            .with_context(|| {
-                                format!("packing Four Over Six NVFP4 experts for layer {layer_idx}")
-                            })?;
-                    }
-                }
-                if options.nvfp4_scales == Nvfp4ScaleFormat::Offset4 {
-                    pack_layer_nvfp4_scales_4bit(&mut layer, experts, config, stream)
-                        .with_context(|| {
-                            format!("packing 4-bit NVFP4 scales for layer {layer_idx}")
-                        })?;
-                }
+        // Route all short-lived BF16/MXFP8/8-bit-scale source buffers through an ephemeral
+        // CUDA memory pool so permanent tensors pack densely in the default pool without
+        // leaving freed holes inside 32 MiB slabs. Destroy the scratch pool right after
+        // the layer loop so 100% of its slabs return to the driver before LM-head/KV allocs.
+        let layers = {
+            let scratch = ScratchPool::new(stream)?;
+            let streaming = StreamingContext {
+                scratch: &scratch,
+                options,
+                linear_fp8: (options.weights == WeightFormat::Fp8)
+                    .then_some(linear_fp8.as_ref())
+                    .flatten(),
+                experts: experts_ops.as_ref(),
+                release_inputs,
+                release_o,
+                need_mxfp8_o,
+            };
+            let mut layers = Vec::with_capacity(config.num_hidden_layers);
+            for layer_idx in 0..config.num_hidden_layers {
+                let layer = LayerWeights::load(&loader, config, layer_idx, Some(&streaming))
+                    .with_context(|| format!("loading layer {layer_idx}"))?;
+                layers.push(layer);
             }
-            if options.weights == WeightFormat::Fp8 {
-                let linear = linear_fp8.as_ref().context("LinearFp8 missing")?;
-                quantize_layer_fp8(
-                    &mut layer,
-                    linear,
-                    stream,
-                    hidden,
-                    q_dims,
-                    options.output,
-                    need_mxfp8_o,
-                )?;
-                if release_inputs {
-                    layer.attention.release_input_bf16();
-                    for gate in layer.message_gates.iter_mut().flatten() {
-                        gate.down = None;
-                    }
-                }
-                if release_o {
-                    layer.attention.o = None;
-                }
-            }
-            layers.push(layer);
-        }
+            layers
+        };
 
         let (lm_head, lm_head_fp8, lm_head_nvfp4) = match effective_lm_head {
             LmHeadFormat::Bf16 => (
@@ -780,7 +789,12 @@ fn load_message_queries(
 }
 
 impl LayerWeights {
-    fn load(loader: &Loader<'_>, config: &TextConfig, layer: usize) -> anyhow::Result<Self> {
+    fn load(
+        loader: &Loader<'_>,
+        config: &TextConfig,
+        layer: usize,
+        streaming: Option<&StreamingContext<'_>>,
+    ) -> anyhow::Result<Self> {
         let hidden = config.hidden_size;
         let sliding = config.is_sliding(layer);
         let p = format!("model.llm.layers.{layer}");
@@ -806,12 +820,19 @@ impl LayerWeights {
         let looped = (config.loop_config.core_start..config.loop_config.core_end).contains(&layer);
         let message_gates = if looped {
             let gate = |name: &str| {
-                MessageGateWeights::load(loader, config, &format!("{p}.controllers.{name}"))
+                MessageGateWeights::load(
+                    loader,
+                    config,
+                    &format!("{p}.controllers.{name}"),
+                    streaming,
+                )
             };
             Some([gate("attn")?, gate("k")?, gate("v")?, gate("mlp")?])
         } else {
             None
         };
+        let (attention, fp8, mxfp8_o) =
+            AttentionWeights::load(loader, config, &p, sliding, streaming)?;
 
         Ok(Self {
             attention_query,
@@ -820,7 +841,7 @@ impl LayerWeights {
                 &[hidden],
             )?,
             input_norms,
-            attention: AttentionWeights::load(loader, config, &p, sliding)?,
+            attention,
             post_attention_conv: loader
                 .bf16(&format!("{p}.attn_sconv.weight"), &[hidden, 1, conv_k])?,
             post_mlp_conv: loader.bf16(&format!("{p}.mlp_sconv.weight"), &[hidden, 1, conv_k])?,
@@ -830,10 +851,10 @@ impl LayerWeights {
                 &[config.n_routed_experts, hidden],
             )?,
             router_bias: loader.f32(&format!("{p}.mlp.gate.bias"), &[config.n_routed_experts])?,
-            experts: ExpertWeights::load(loader, config, &format!("{p}.mlp.experts"))?,
+            experts: ExpertWeights::load(loader, config, &format!("{p}.mlp.experts"), streaming)?,
             message_gates,
-            fp8: None,
-            mxfp8_o: None,
+            fp8,
+            mxfp8_o,
         })
     }
 }
@@ -894,12 +915,17 @@ impl AttentionWeights {
         Ok(weights)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "streams attention projections and optional FP8/MXFP8 quantization in launch order"
+    )]
     fn load(
         loader: &Loader<'_>,
         config: &TextConfig,
-        p: &str,
+        prefix: &str,
         sliding: bool,
-    ) -> anyhow::Result<Self> {
+        streaming: Option<&StreamingContext<'_>>,
+    ) -> anyhow::Result<(Self, Option<Fp8Projections>, Option<Mxfp8Matrix>)> {
         let hidden = config.hidden_size;
         let heads = config.num_attention_heads;
         let kv_heads = config.num_key_value_heads;
@@ -907,56 +933,134 @@ impl AttentionWeights {
         let q_dim = heads * head_dim;
         let kv_dim = kv_heads * head_dim;
         let conv_k = config.sconv_kernel_size;
-        let a = format!("{p}.attn");
+        let attn = format!("{prefix}.attn");
+
+        let linear_fp8 = streaming.and_then(|s| s.linear_fp8);
+        let mut fp8_inputs = linear_fp8.map(|_| Vec::with_capacity(if sliding { 6 } else { 8 }));
+        let mut load_input_proj =
+            |name: &str, rows: usize| -> anyhow::Result<Option<CudaSlice<bf16>>> {
+                let shape = [rows, hidden];
+                if let (Some(ctx), Some(linear)) = (streaming, linear_fp8)
+                    && ctx.release_inputs
+                {
+                    let tmp = loader.bf16_scratch(ctx.scratch, name, &shape)?;
+                    if let Some(inputs) = fp8_inputs.as_mut() {
+                        inputs.push(linear.quantize(loader.stream, &tmp, rows, hidden)?);
+                    }
+                    return Ok(None);
+                }
+                let weight = loader.bf16(name, &shape)?;
+                if let (Some(linear), Some(inputs)) = (linear_fp8, fp8_inputs.as_mut()) {
+                    inputs.push(linear.quantize(loader.stream, &weight, rows, hidden)?);
+                }
+                Ok(Some(weight))
+            };
+
+        // Load input projections in `input_projections()` launch order so `fp8_inputs` matches:
+        // query, relative feature, gate, sink, key, value, then dynamic conv k/v projections.
+        let q_proj = load_input_proj(&format!("{attn}.wq_du.weight"), q_dim)?;
+        let r_proj = load_input_proj(&format!("{attn}.wr_du.weight"), heads * config.d_rel)?;
+        let gate = load_input_proj(&format!("{attn}.gate_attn.weight"), q_dim)?;
+        let sink = load_input_proj(&format!("{attn}.attn_sink_proj.weight"), heads)?;
+        let k_proj_w = load_input_proj(&format!("{attn}.wk_dv.weight"), kv_dim)?;
+        let v_proj_w = load_input_proj(&format!("{attn}.wv_dv.weight"), kv_dim)?;
         let kv_conv = if sliding {
             KvConv::Static {
-                k: loader.bf16(&format!("{a}.k_sconv.weight"), &[kv_dim, 1, conv_k])?,
-                v: loader.bf16(&format!("{a}.v_sconv.weight"), &[kv_dim, 1, conv_k])?,
+                k: loader.bf16(&format!("{attn}.k_sconv.weight"), &[kv_dim, 1, conv_k])?,
+                v: loader.bf16(&format!("{attn}.v_sconv.weight"), &[kv_dim, 1, conv_k])?,
             }
         } else {
-            let proj_shape = [kv_heads * conv_k, hidden];
+            let k_static = loader.f32(&format!("{attn}.k_sconv.static_w"), &[conv_k, kv_dim])?;
+            let k_proj =
+                load_input_proj(&format!("{attn}.k_sconv.weight_proj"), kv_heads * conv_k)?;
+            let v_static = loader.f32(&format!("{attn}.v_sconv.static_w"), &[conv_k, kv_dim])?;
+            let v_proj =
+                load_input_proj(&format!("{attn}.v_sconv.weight_proj"), kv_heads * conv_k)?;
             KvConv::Dynamic {
-                k_static: loader.f32(&format!("{a}.k_sconv.static_w"), &[conv_k, kv_dim])?,
-                k_proj: Some(loader.bf16(&format!("{a}.k_sconv.weight_proj"), &proj_shape)?),
-                v_static: loader.f32(&format!("{a}.v_sconv.static_w"), &[conv_k, kv_dim])?,
-                v_proj: Some(loader.bf16(&format!("{a}.v_sconv.weight_proj"), &proj_shape)?),
+                k_static,
+                k_proj,
+                v_static,
+                v_proj,
             }
         };
+
+        let mut fp8_o = None;
+        let mut mxfp8_o = None;
+        let o_proj = if let (Some(ctx), Some(linear)) = (streaming, linear_fp8)
+            && ctx.release_o
+        {
+            let tmp = loader.bf16_scratch(
+                ctx.scratch,
+                &format!("{attn}.wo_ud.weight"),
+                &[hidden, q_dim],
+            )?;
+            if ctx.options.output == OutputProjection::Fp8 {
+                fp8_o = Some(linear.quantize(loader.stream, &tmp, hidden, q_dim)?);
+            }
+            if ctx.need_mxfp8_o {
+                mxfp8_o = Some(linear.quantize_mxfp8(loader.stream, &tmp, hidden, q_dim)?);
+            }
+            None
+        } else {
+            let weight = loader.bf16(&format!("{attn}.wo_ud.weight"), &[hidden, q_dim])?;
+            if let (Some(ctx), Some(linear)) = (streaming, linear_fp8) {
+                if ctx.options.output == OutputProjection::Fp8 {
+                    fp8_o = Some(linear.quantize(loader.stream, &weight, hidden, q_dim)?);
+                }
+                if ctx.need_mxfp8_o {
+                    mxfp8_o = Some(linear.quantize_mxfp8(loader.stream, &weight, hidden, q_dim)?);
+                }
+            }
+            Some(weight)
+        };
+
         let rel_host = loader.bf16_host(
-            &format!("{a}.rel_logits_proj.proj"),
+            &format!("{attn}.rel_logits_proj.proj"),
             &[config.d_rel, config.rel_extent],
         )?;
         let mut rel_t_host = vec![bf16::ZERO; rel_host.len()];
-        for k in 0..config.d_rel {
+        for k_idx in 0..config.d_rel {
             for col in 0..config.rel_extent {
-                rel_t_host[col * config.d_rel + k] = rel_host[k * config.rel_extent + col];
+                rel_t_host[col * config.d_rel + k_idx] = rel_host[k_idx * config.rel_extent + col];
             }
         }
         let rel_table = loader.stream.clone_htod(&rel_host)?;
         let rel_table_t = loader.stream.clone_htod(&rel_t_host)?;
-        Ok(Self {
-            q: Some(loader.bf16(&format!("{a}.wq_du.weight"), &[q_dim, hidden])?),
-            k: Some(loader.bf16(&format!("{a}.wk_dv.weight"), &[kv_dim, hidden])?),
-            v: Some(loader.bf16(&format!("{a}.wv_dv.weight"), &[kv_dim, hidden])?),
-            r: Some(loader.bf16(
-                &format!("{a}.wr_du.weight"),
-                &[heads * config.d_rel, hidden],
-            )?),
-            o: Some(loader.bf16(&format!("{a}.wo_ud.weight"), &[hidden, q_dim])?),
-            gate: Some(loader.bf16(&format!("{a}.gate_attn.weight"), &[q_dim, hidden])?),
-            sink: Some(loader.bf16(&format!("{a}.attn_sink_proj.weight"), &[heads, hidden])?),
-            q_clip_scale: loader.bf16(&format!("{a}.q_l2_clip.scale"), &[heads, head_dim])?,
-            rel_clip_scale: loader
-                .bf16(&format!("{a}.rel_l2_clip.scale"), &[heads, config.d_rel])?,
-            rel_table,
-            rel_table_t,
-            kv_conv,
-        })
+        let fp8 = fp8_inputs.map(|inputs| Fp8Projections { inputs, o: fp8_o });
+        Ok((
+            Self {
+                q: q_proj,
+                k: k_proj_w,
+                v: v_proj_w,
+                r: r_proj,
+                o: o_proj,
+                gate,
+                sink,
+                q_clip_scale: loader
+                    .bf16(&format!("{attn}.q_l2_clip.scale"), &[heads, head_dim])?,
+                rel_clip_scale: loader
+                    .bf16(&format!("{attn}.rel_l2_clip.scale"), &[heads, config.d_rel])?,
+                rel_table,
+                rel_table_t,
+                kv_conv,
+            },
+            fp8,
+            mxfp8_o,
+        ))
     }
 }
 
 impl ExpertWeights {
-    fn load(loader: &Loader<'_>, config: &TextConfig, p: &str) -> anyhow::Result<Self> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles NVFP4, MXFP8, MXFP6, and 4-bit scale streaming conversions"
+    )]
+    fn load(
+        loader: &Loader<'_>,
+        config: &TextConfig,
+        p: &str,
+        streaming: Option<&StreamingContext<'_>>,
+    ) -> anyhow::Result<Self> {
         let experts = config.n_routed_experts;
         let hidden = config.hidden_size;
         let width = config.intermediate_size;
@@ -976,147 +1080,238 @@ impl ExpertWeights {
                     let values: Vec<f32> = amax.iter().map(|a| a * scale).collect();
                     loader.upload("global scale", &values)
                 };
+                let w13_global_scale = global_scale("w13")?;
+                let w2_global_scale = global_scale("w2")?;
+                let mut w13 = loader.raw(&name, Dtype::U8, &[experts, 2 * width, hidden / 2])?;
+                let mut w2 = loader.raw(
+                    &format!("{p}.w2_weight"),
+                    Dtype::U8,
+                    &[experts, hidden, width / 2],
+                )?;
+                let pack_4bit =
+                    streaming.is_some_and(|s| s.options.nvfp4_scales == Nvfp4ScaleFormat::Offset4);
+                let (w13_scale, w13_scale_base, w2_scale, w2_scale_base) = if pack_4bit {
+                    let ctx = streaming.context("streaming context missing")?;
+                    let ops = ctx.experts.context("Experts ops missing")?;
+                    let (s13, b13) = {
+                        let raw = loader.raw_scratch(
+                            ctx.scratch,
+                            &format!("{p}.w13_weight_scale"),
+                            Dtype::F8_E4M3,
+                            &[experts, 2 * width, hidden / 16],
+                        )?;
+                        ops.pack_nvfp4_scales_4bit(
+                            loader.stream,
+                            &mut w13,
+                            &raw,
+                            experts * 2 * width,
+                            hidden / 16,
+                        )?
+                    };
+                    let (s2, b2) = {
+                        let raw = loader.raw_scratch(
+                            ctx.scratch,
+                            &format!("{p}.w2_weight_scale"),
+                            Dtype::F8_E4M3,
+                            &[experts, hidden, width / 16],
+                        )?;
+                        ops.pack_nvfp4_scales_4bit(
+                            loader.stream,
+                            &mut w2,
+                            &raw,
+                            experts * hidden,
+                            width / 16,
+                        )?
+                    };
+                    (s13, Some(b13), s2, Some(b2))
+                } else {
+                    (
+                        loader.raw(
+                            &format!("{p}.w13_weight_scale"),
+                            Dtype::F8_E4M3,
+                            &[experts, 2 * width, hidden / 16],
+                        )?,
+                        None,
+                        loader.raw(
+                            &format!("{p}.w2_weight_scale"),
+                            Dtype::F8_E4M3,
+                            &[experts, hidden, width / 16],
+                        )?,
+                        None,
+                    )
+                };
                 Ok(Self {
                     format: ExpertFormat::Nvfp4 {
-                        w13_global_scale: global_scale("w13")?,
-                        w2_global_scale: global_scale("w2")?,
-                        w13_scale_base: None,
-                        w2_scale_base: None,
+                        w13_global_scale,
+                        w2_global_scale,
+                        w13_scale_base,
+                        w2_scale_base,
                     },
-                    w13: loader.raw(&name, Dtype::U8, &[experts, 2 * width, hidden / 2])?,
-                    w13_scale: loader.raw(
-                        &format!("{p}.w13_weight_scale"),
-                        Dtype::F8_E4M3,
-                        &[experts, 2 * width, hidden / 16],
-                    )?,
-                    w2: loader.raw(
-                        &format!("{p}.w2_weight"),
-                        Dtype::U8,
-                        &[experts, hidden, width / 2],
-                    )?,
-                    w2_scale: loader.raw(
-                        &format!("{p}.w2_weight_scale"),
-                        Dtype::F8_E4M3,
-                        &[experts, hidden, width / 16],
-                    )?,
+                    w13,
+                    w13_scale,
+                    w2,
+                    w2_scale,
                 })
             }
-            Dtype::F8_E4M3 => Ok(Self {
+            Dtype::F8_E4M3 => {
                 // One E8M0 scale per 32 values.
-                format: ExpertFormat::Mxfp8,
-                w13: loader.raw(&name, Dtype::F8_E4M3, &[experts, 2 * width, hidden])?,
-                w13_scale: loader.raw(
-                    &format!("{p}.w13_weight_scale"),
-                    Dtype::U8,
-                    &[experts, 2 * width, hidden / 32],
-                )?,
-                w2: loader.raw(
-                    &format!("{p}.w2_weight"),
-                    Dtype::F8_E4M3,
-                    &[experts, hidden, width],
-                )?,
-                w2_scale: loader.raw(
-                    &format!("{p}.w2_weight_scale"),
-                    Dtype::U8,
-                    &[experts, hidden, width / 32],
-                )?,
-            }),
+                let target =
+                    streaming.map_or(Mxfp8ExpertFormat::Mxfp8, |s| s.options.mxfp8_experts);
+                match target {
+                    Mxfp8ExpertFormat::Mxfp8 => Ok(Self {
+                        format: ExpertFormat::Mxfp8,
+                        w13: loader.raw(&name, Dtype::F8_E4M3, &[experts, 2 * width, hidden])?,
+                        w13_scale: loader.raw(
+                            &format!("{p}.w13_weight_scale"),
+                            Dtype::U8,
+                            &[experts, 2 * width, hidden / 32],
+                        )?,
+                        w2: loader.raw(
+                            &format!("{p}.w2_weight"),
+                            Dtype::F8_E4M3,
+                            &[experts, hidden, width],
+                        )?,
+                        w2_scale: loader.raw(
+                            &format!("{p}.w2_weight_scale"),
+                            Dtype::U8,
+                            &[experts, hidden, width / 32],
+                        )?,
+                    }),
+                    Mxfp8ExpertFormat::Mxfp6 => {
+                        let ctx = streaming.context("streaming context missing")?;
+                        let ops = ctx.experts.context("Experts ops missing")?;
+                        let (w13, w13_hi2, w13_scale) = {
+                            let w_raw = loader.raw_scratch(
+                                ctx.scratch,
+                                &name,
+                                Dtype::F8_E4M3,
+                                &[experts, 2 * width, hidden],
+                            )?;
+                            let s_raw = loader.raw_scratch(
+                                ctx.scratch,
+                                &format!("{p}.w13_weight_scale"),
+                                Dtype::U8,
+                                &[experts, 2 * width, hidden / 32],
+                            )?;
+                            ops.pack_mxfp8_to_mxfp6(loader.stream, &w_raw, &s_raw)?
+                        };
+                        let (w2, w2_hi2, w2_scale) = {
+                            let w_raw = loader.raw_scratch(
+                                ctx.scratch,
+                                &format!("{p}.w2_weight"),
+                                Dtype::F8_E4M3,
+                                &[experts, hidden, width],
+                            )?;
+                            let s_raw = loader.raw_scratch(
+                                ctx.scratch,
+                                &format!("{p}.w2_weight_scale"),
+                                Dtype::U8,
+                                &[experts, hidden, width / 32],
+                            )?;
+                            ops.pack_mxfp8_to_mxfp6(loader.stream, &w_raw, &s_raw)?
+                        };
+                        Ok(Self {
+                            format: ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 },
+                            w13,
+                            w13_scale,
+                            w2,
+                            w2_scale,
+                        })
+                    }
+                    Mxfp8ExpertFormat::Nvfp4 => {
+                        struct PackedNvfp4 {
+                            weight: CudaSlice<u8>,
+                            scales: CudaSlice<u8>,
+                            global_scale: CudaSlice<f32>,
+                            scale_base: Option<CudaSlice<u8>>,
+                        }
+                        let ctx = streaming.context("streaming context missing")?;
+                        let ops = ctx.experts.context("Experts ops missing")?;
+                        let pack_4bit = ctx.options.nvfp4_scales == Nvfp4ScaleFormat::Offset4;
+                        let pack_one = |w_name: &str,
+                                        s_name: &str,
+                                        rows: usize,
+                                        k: usize|
+                         -> anyhow::Result<PackedNvfp4> {
+                            let w_raw = loader.raw_scratch(
+                                ctx.scratch,
+                                w_name,
+                                Dtype::F8_E4M3,
+                                &[experts, rows, k],
+                            )?;
+                            let s_raw = loader.raw_scratch(
+                                ctx.scratch,
+                                s_name,
+                                Dtype::U8,
+                                &[experts, rows, k / 32],
+                            )?;
+                            if pack_4bit {
+                                let total_blocks = w_raw.len() / 32;
+                                let mut s_8bit = ctx.scratch.alloc_zeros::<u8>(total_blocks * 2)?;
+                                let (mut w_out, global_scale) = ops
+                                    .pack_mxfp8_to_nvfp4_into_scales(
+                                        loader.stream,
+                                        &w_raw,
+                                        &s_raw,
+                                        experts,
+                                        &mut s_8bit,
+                                    )?;
+                                drop(w_raw);
+                                drop(s_raw);
+                                let (s_packed, base) = ops.pack_nvfp4_scales_4bit(
+                                    loader.stream,
+                                    &mut w_out,
+                                    &s_8bit,
+                                    experts * rows,
+                                    k / 16,
+                                )?;
+                                Ok(PackedNvfp4 {
+                                    weight: w_out,
+                                    scales: s_packed,
+                                    global_scale,
+                                    scale_base: Some(base),
+                                })
+                            } else {
+                                let (w_out, s_out, global_scale) = ops.pack_mxfp8_to_nvfp4(
+                                    loader.stream,
+                                    &w_raw,
+                                    &s_raw,
+                                    experts,
+                                )?;
+                                Ok(PackedNvfp4 {
+                                    weight: w_out,
+                                    scales: s_out,
+                                    global_scale,
+                                    scale_base: None,
+                                })
+                            }
+                        };
+                        let p13 =
+                            pack_one(&name, &format!("{p}.w13_weight_scale"), 2 * width, hidden)?;
+                        let p2 = pack_one(
+                            &format!("{p}.w2_weight"),
+                            &format!("{p}.w2_weight_scale"),
+                            hidden,
+                            width,
+                        )?;
+                        Ok(Self {
+                            format: ExpertFormat::Nvfp4 {
+                                w13_global_scale: p13.global_scale,
+                                w2_global_scale: p2.global_scale,
+                                w13_scale_base: p13.scale_base,
+                                w2_scale_base: p2.scale_base,
+                            },
+                            w13: p13.weight,
+                            w13_scale: p13.scales,
+                            w2: p2.weight,
+                            w2_scale: p2.scales,
+                        })
+                    }
+                }
+            }
             other => bail!("{name} is {other:?}; expected NVFP4 (U8) or MXFP8 (F8_E4M3)"),
         }
     }
-}
-
-/// Packs one layer's NVFP4 8-bit E4M3 expert scales into per-row bases + 4-bit offsets on GPU
-/// (re-rounding the ~0.3–0.4% of tiny clamped blocks in place) and drops the full 8-bit scales.
-fn pack_layer_nvfp4_scales_4bit(
-    layer: &mut LayerWeights,
-    experts: &Experts,
-    config: &TextConfig,
-    stream: &Arc<CudaStream>,
-) -> anyhow::Result<()> {
-    let e = &mut layer.experts;
-    let ExpertFormat::Nvfp4 {
-        w13_scale_base,
-        w2_scale_base,
-        ..
-    } = &mut e.format
-    else {
-        return Ok(());
-    };
-    let n_experts = config.n_routed_experts;
-    let hidden = config.hidden_size;
-    let width = config.intermediate_size;
-    let (s13_packed, b13) = experts.pack_nvfp4_scales_4bit(
-        stream,
-        &mut e.w13,
-        &e.w13_scale,
-        n_experts * 2 * width,
-        hidden / 16,
-    )?;
-    e.w13_scale = s13_packed;
-    *w13_scale_base = Some(b13);
-    let (s2_packed, b2) = experts.pack_nvfp4_scales_4bit(
-        stream,
-        &mut e.w2,
-        &e.w2_scale,
-        n_experts * hidden,
-        width / 16,
-    )?;
-    e.w2_scale = s2_packed;
-    *w2_scale_base = Some(b2);
-    Ok(())
-}
-
-/// Re-quantizes one MXFP8 expert layer (`w13`, `w2`) to 2-plane MXFP6 E2M3 on GPU and drops
-/// the original 8-bit buffers right away so peak VRAM stays low.
-fn pack_layer_mxfp8_to_mxfp6(
-    layer: &mut LayerWeights,
-    experts: &Experts,
-    stream: &Arc<CudaStream>,
-) -> anyhow::Result<()> {
-    let e = &mut layer.experts;
-    if !matches!(e.format, ExpertFormat::Mxfp8) {
-        return Ok(());
-    }
-    let (w13_lo4, w13_hi2, s13_out) = experts.pack_mxfp8_to_mxfp6(stream, &e.w13, &e.w13_scale)?;
-    e.w13 = w13_lo4;
-    e.w13_scale = s13_out;
-    let (w2_lo4, w2_hi2, s2_out) = experts.pack_mxfp8_to_mxfp6(stream, &e.w2, &e.w2_scale)?;
-    e.w2 = w2_lo4;
-    e.w2_scale = s2_out;
-    e.format = ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 };
-    Ok(())
-}
-
-/// Re-quantizes one MXFP8 expert layer (`w13`, `w2`) to Four Over Six NVFP4 on GPU and drops
-/// the original 8-bit buffers right away so peak VRAM stays low (and subsequent 4-bit scale
-/// packing can compress its scales alongside layers 0–19).
-fn pack_layer_mxfp8_to_nvfp4(
-    layer: &mut LayerWeights,
-    experts: &Experts,
-    config: &TextConfig,
-    stream: &Arc<CudaStream>,
-) -> anyhow::Result<()> {
-    let e = &mut layer.experts;
-    if !matches!(e.format, ExpertFormat::Mxfp8) {
-        return Ok(());
-    }
-    let n_experts = config.n_routed_experts;
-    let (w13_out, s13_out, g13) =
-        experts.pack_mxfp8_to_nvfp4(stream, &e.w13, &e.w13_scale, n_experts)?;
-    e.w13 = w13_out;
-    e.w13_scale = s13_out;
-    let (w2_out, s2_out, g2) =
-        experts.pack_mxfp8_to_nvfp4(stream, &e.w2, &e.w2_scale, n_experts)?;
-    e.w2 = w2_out;
-    e.w2_scale = s2_out;
-    e.format = ExpertFormat::Nvfp4 {
-        w13_global_scale: g13,
-        w2_global_scale: g2,
-        w13_scale_base: None,
-        w2_scale_base: None,
-    };
-    Ok(())
 }
 
 impl MessageGateWeights {
@@ -1167,13 +1362,51 @@ impl MessageGateWeights {
         }
     }
 
-    fn load(loader: &Loader<'_>, config: &TextConfig, p: &str) -> anyhow::Result<Self> {
+    fn load(
+        loader: &Loader<'_>,
+        config: &TextConfig,
+        p: &str,
+        streaming: Option<&StreamingContext<'_>>,
+    ) -> anyhow::Result<Self> {
         let hidden = config.hidden_size;
         let rank = config.loop_config.gate_rank;
+        let forget = loader.bf16(&format!("{p}.forget_weight"), &[hidden, rank])?;
+        let gain = loader.bf16(&format!("{p}.gain_weight"), &[hidden, rank])?;
+        if let Some(ctx) = streaming
+            && let Some(linear) = ctx.linear_fp8
+        {
+            let quantize_gate = |w: &CudaSlice<bf16>, k: usize| {
+                linear.quantize_any(loader.stream, w, w.len() / k, k)
+            };
+            let (down, down_fp8) = if ctx.release_inputs {
+                let tmp = loader.bf16_scratch(
+                    ctx.scratch,
+                    &format!("{p}.down_weight"),
+                    &[rank, 2 * hidden],
+                )?;
+                let q = quantize_gate(&tmp, 2 * hidden)?;
+                (None, q)
+            } else {
+                let w = loader.bf16(&format!("{p}.down_weight"), &[rank, 2 * hidden])?;
+                let q = quantize_gate(&w, 2 * hidden)?;
+                (Some(w), q)
+            };
+            let fp8 = Some([
+                down_fp8,
+                quantize_gate(&forget, rank)?,
+                quantize_gate(&gain, rank)?,
+            ]);
+            return Ok(Self {
+                down,
+                forget,
+                gain,
+                fp8,
+            });
+        }
         Ok(Self {
             down: Some(loader.bf16(&format!("{p}.down_weight"), &[rank, 2 * hidden])?),
-            forget: loader.bf16(&format!("{p}.forget_weight"), &[hidden, rank])?,
-            gain: loader.bf16(&format!("{p}.gain_weight"), &[hidden, rank])?,
+            forget,
+            gain,
             fp8: None,
         })
     }
