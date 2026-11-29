@@ -86,6 +86,9 @@ struct Args {
     /// Set MXFP8 expert layer storage format (mxfp8, mxfp6, or nvfp4).
     #[arg(long, value_name = "FORMAT", default_value_t)]
     mxfp8_experts: siphon::Mxfp8ExpertFormat,
+    /// Offload this many decoder layers' MoE expert weights to device-mapped host RAM.
+    #[arg(long, value_name = "LAYERS", default_value_t = 0)]
+    offload_experts: usize,
     /// Set the draft weight format.
     #[arg(long, value_name = "FORMAT", default_value = "auto",
           value_parser = ["auto", "bf16", "fp8", "nvfp4", "nvfp4-backbone"])]
@@ -148,6 +151,7 @@ impl Args {
                 prefill_dense_fp8: self.prefill_dense == "fp8",
                 nvfp4_scales: self.nvfp4_scales,
                 mxfp8_experts: self.mxfp8_experts,
+                offload_experts: self.offload_experts,
                 draft_weights: self.draft_weights.clone(),
             },
         )
@@ -259,6 +263,9 @@ fn serve_command(args: &Args, app: &App) -> anyhow::Result<String> {
     }
     if args.mxfp8_experts != siphon::Mxfp8ExpertFormat::default() {
         write!(command, " --mxfp8-experts {}", args.mxfp8_experts)?;
+    }
+    if args.offload_experts > 0 {
+        write!(command, " --offload-experts {}", args.offload_experts)?;
     }
     if args.vision {
         write!(

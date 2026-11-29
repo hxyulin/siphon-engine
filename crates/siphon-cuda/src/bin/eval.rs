@@ -485,6 +485,7 @@ usage: eval <model-dir> <capture.safetensors> [--passes N]
                 prefill_dense_fp8: args.prefill_dense == Products::Fp8,
                 nvfp4_scales: args.nvfp4_scales,
                 mxfp8_experts: args.mxfp8_experts,
+                offload_experts: 0,
             },
         )?;
         gpu.stream().synchronize()?;

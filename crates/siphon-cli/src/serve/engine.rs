@@ -441,6 +441,8 @@ pub struct Options {
     pub nvfp4_scales: siphon::Nvfp4ScaleFormat,
     /// Storage format of MXFP8 expert layers (`mxfp8`, `mxfp6`, or load-time `nvfp4`).
     pub mxfp8_experts: siphon::Mxfp8ExpertFormat,
+    /// Number of decoder layers whose MoE expert weights are offloaded to mapped host RAM.
+    pub offload_experts: usize,
     /// Whether every request decodes greedily, whatever it asks.
     pub greedy: bool,
     /// Tokens per second that each decoding request gets at least while another prefills,
@@ -1020,6 +1022,7 @@ mod cuda {
             block_scaled_mma: siphon_cuda::BLOCK_SCALED_MMA,
             nvfp4_scales: options.nvfp4_scales,
             mxfp8_experts: options.mxfp8_experts,
+            offload_experts: options.offload_experts,
             kv,
             draft: options
                 .drafter
@@ -1050,6 +1053,7 @@ mod cuda {
                 prefill_dense_fp8,
                 nvfp4_scales: options.nvfp4_scales,
                 mxfp8_experts: options.mxfp8_experts,
+                offload_experts: options.offload_experts,
             },
         )?;
         let (page, _) = granularity(gpu.context())?;
@@ -1383,6 +1387,7 @@ mod cuda {
             "expert_activations": options.expert_activations,
             "nvfp4_scales": options.nvfp4_scales.to_string(),
             "mxfp8_experts": options.mxfp8_experts.to_string(),
+            "offload_experts": options.offload_experts,
             "moe_top_k": options.moe_top_k,
             "moe_min_k": options.moe_min_k,
             "moe_prune": options.moe_prune,

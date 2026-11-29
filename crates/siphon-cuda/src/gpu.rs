@@ -248,6 +248,89 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
             host,
         })
     }
+
+    /// Copies a device buffer into new page-locked, write-combined host memory mapped into
+    /// the device's address space, synchronizing `stream` so the copy completes before return.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the host allocation, D2H copy, synchronization, or CUDA address
+    /// mapping fails.
+    pub fn from_device(stream: &Arc<CudaStream>, src: &CudaSlice<T>) -> anyhow::Result<Self> {
+        let ctx = stream.context();
+        let len = src.len();
+        // SAFETY: `cuMemcpyDtoHAsync_v2` + `stream.synchronize()` initializes every element
+        // before any kernel reads it.
+        let mut host = unsafe {
+            ctx.alloc_pinned_with_flags::<T>(
+                len.max(1),
+                sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_WRITECOMBINED,
+            )
+        }
+        .context("allocating mapped host memory")?;
+        if len > 0 {
+            ctx.bind_to_thread()?;
+            let (dptr, _guard) = src.device_ptr(stream);
+            let bytes = len * size_of::<T>();
+            // SAFETY: `host` holds `len` elements of `T` and `dptr` holds `len` elements.
+            unsafe {
+                sys::cuMemcpyDtoHAsync_v2(
+                    host.as_mut_ptr()?.cast::<c_void>(),
+                    dptr,
+                    bytes,
+                    stream.cu_stream(),
+                )
+            }
+            .result()
+            .context("copying device tensor into mapped host memory")?;
+            stream.synchronize()?;
+        }
+        let mut address: sys::CUdeviceptr = 0;
+        // SAFETY: `host` was allocated with CU_MEMHOSTALLOC_DEVICEMAP in this context, which
+        // is bound to the thread, and `address` is where the call writes its device address.
+        unsafe {
+            sys::cuMemHostGetDevicePointer_v2(
+                &raw mut address,
+                host.as_mut_ptr()?.cast::<c_void>(),
+                0,
+            )
+        }
+        .result()
+        .context("mapping host memory")?;
+        // SAFETY: `address` maps the `len` elements of `host`, which outlives the slice.
+        let device = unsafe { stream.upgrade_device_ptr::<T>(address, len) };
+        Ok(Self {
+            device: ManuallyDrop::new(device),
+            host,
+        })
+    }
+}
+
+/// Asynchronously copies `src.len()` bytes from any unified-virtual-address buffer `src`
+/// (including [`HostMapped`] pointers) into `dst` on `stream`.
+pub(crate) fn copy_uva_async(
+    stream: &CudaStream,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+) -> anyhow::Result<()> {
+    ensure!(
+        src.len() == dst.len(),
+        "UVA copy length mismatch: src has {} bytes, dst has {} bytes",
+        src.len(),
+        dst.len()
+    );
+    if src.is_empty() {
+        return Ok(());
+    }
+    stream.context().bind_to_thread()?;
+    let (src_ptr, _src_guard) = src.device_ptr(stream);
+    let (dst_ptr, _dst_guard) = dst.device_ptr_mut(stream);
+    // SAFETY: `src_ptr` and `dst_ptr` are valid UVA addresses for `src.len()` bytes on
+    // `stream`'s bound context.
+    unsafe { sys::cuMemcpyAsync(dst_ptr, src_ptr, src.len(), stream.cu_stream()) }
+        .result()
+        .context("async UVA copy")?;
+    Ok(())
 }
 
 impl<T> HostMapped<T> {

@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{
     DeviceIn,
-    gpu::{ArenaBuf, ArenaCursor, ArenaSlice, DeviceArena},
+    gpu::{ArenaBuf, ArenaCursor, ArenaSlice, DeviceArena, copy_uva_async},
     ops::{
         Products, QuantDest, QuantFormat,
         attention::{self, KV_HEADS, PREFILL_PACKED_MAX_BLOCKS, prefill_blocks},
@@ -544,6 +544,92 @@ struct AttentionRows {
     proj: ArenaBuf<bf16>,
 }
 
+/// Reusable single-projection device staging arena for prefill (`expert_matmul`) on layers
+/// whose MoE experts live in device-mapped host RAM. Stages `w13`, then reuses the same
+/// arena for `w2` via async UVA DMA so tensor-core / Blackwell TMA prefill always reads
+/// real device memory.
+struct ExpertStage {
+    off_w: usize,
+    off_s: usize,
+    off_hi2: usize,
+    arena: DeviceArena,
+}
+
+impl ExpertStage {
+    fn new(stream: &Arc<CudaStream>, max_bytes: (usize, usize, usize)) -> anyhow::Result<Self> {
+        let (max_w, max_s, max_hi2) = max_bytes;
+        let mut cursor = ArenaCursor::at(0);
+        let off_w = cursor.alloc::<u8>(max_w);
+        let off_s = cursor.alloc::<u8>(max_s);
+        let off_hi2 = if max_hi2 > 0 {
+            cursor.alloc::<u8>(max_hi2)
+        } else {
+            0
+        };
+        let arena = DeviceArena::new(stream, cursor.end())?;
+        Ok(Self {
+            off_w,
+            off_s,
+            off_hi2,
+            arena,
+        })
+    }
+
+    fn stage<'a>(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: experts::ExpertWeights<'a>,
+    ) -> anyhow::Result<StagedExpert<'a>> {
+        let mut weight = self.arena.slice::<u8>(stream, self.off_w, src.weight.len());
+        copy_uva_async(stream, src.weight, &mut weight)?;
+        let mut scales = self.arena.slice::<u8>(stream, self.off_s, src.scales.len());
+        copy_uva_async(stream, src.scales, &mut scales)?;
+        let hi2 = match src.format {
+            experts::ExpertFormat::Mxfp6 { hi2 } => {
+                let mut dst = self.arena.slice::<u8>(stream, self.off_hi2, hi2.len());
+                copy_uva_async(stream, hi2, &mut dst)?;
+                Some(dst)
+            }
+            experts::ExpertFormat::Nvfp4 { .. } | experts::ExpertFormat::Mxfp8 => None,
+        };
+        Ok(StagedExpert {
+            weight,
+            scales,
+            hi2,
+            format: src.format,
+            n: src.n,
+            k: src.k,
+        })
+    }
+}
+
+struct StagedExpert<'a> {
+    weight: ArenaSlice<u8>,
+    scales: ArenaSlice<u8>,
+    hi2: Option<ArenaSlice<u8>>,
+    format: experts::ExpertFormat<'a>,
+    n: usize,
+    k: usize,
+}
+
+impl StagedExpert<'_> {
+    fn weights(&self) -> experts::ExpertWeights<'_> {
+        let format = match (self.format, self.hi2.as_ref()) {
+            (experts::ExpertFormat::Mxfp6 { .. }, Some(hi2)) => {
+                experts::ExpertFormat::Mxfp6 { hi2 }
+            }
+            (other, _) => other,
+        };
+        experts::ExpertWeights {
+            format,
+            weight: &self.weight,
+            scales: &self.scales,
+            n: self.n,
+            k: self.k,
+        }
+    }
+}
+
 /// Intermediates of the MoE block for a chunk.
 struct MoeRows {
     /// Whether the router and experts run the multi-row step kernels, whose rows are the
@@ -579,6 +665,8 @@ struct MoeRows {
     quantized_in: Option<QuantizedRows>,
     /// The quantized `w2` inputs of `ExpertActivations::Quantized` / `Fp8` (prefill only).
     quantized: Option<QuantizedRows>,
+    /// Reusable device staging buffer for `expert_matmul` on host-offloaded expert layers.
+    stage: Option<ExpertStage>,
 }
 
 /// Partial `(max_val, max_idx)` scratch for the fused greedy LM head (`verify_head`,
@@ -1355,6 +1443,7 @@ impl PrefillScratch {
                         arena.slice(stream, oo, pairs),
                     )
                 }),
+                stage: None,
             },
             final_hidden: arena.slice(stream, off_final_hidden, rows * hidden),
             head_logits,
@@ -1364,6 +1453,19 @@ impl PrefillScratch {
             head_host,
             _arena: arena,
         })
+    }
+
+    /// Allocates the reusable single-projection device staging buffer when any expert layer
+    /// is offloaded to mapped host memory.
+    pub(super) fn reserve_expert_stage(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        max_bytes: (usize, usize, usize),
+    ) -> anyhow::Result<()> {
+        if max_bytes.0 > 0 && self.moe.stage.is_none() {
+            self.moe.stage = Some(ExpertStage::new(stream, max_bytes)?);
+        }
+        Ok(())
     }
 
     /// Copies the message-bank block states from `blocks[src_start..src_end]` into the bank
@@ -1588,9 +1690,11 @@ impl Model {
             .as_ref()
             .is_none_or(|p| p.rows < rows || p.quantized_experts != quantized_experts)
         {
-            // Free the smaller buffers before allocating the new ones.
-            self.prefill = None;
-            self.prefill = Some(PrefillScratch::new(
+            // Reuse any already-allocated offloaded-expert staging arena so growing the
+            // prefill chunk (e.g. warmup prompt -> full chunk) does not drop and re-allocate
+            // a 344+ MiB staging buffer in the default CUDA memory pool.
+            let existing_stage = self.prefill.take().and_then(|p| p.moe.stage);
+            let mut p = PrefillScratch::new(
                 &self.ctx.stream,
                 &self.ctx.config,
                 self.max_blocks,
@@ -1599,7 +1703,16 @@ impl Model {
                 false,
                 false,
                 quantized_experts,
-            )?);
+            )?;
+            if let Some(stage) = existing_stage {
+                p.moe.stage = Some(stage);
+            } else {
+                p.reserve_expert_stage(
+                    &self.ctx.stream,
+                    self.ctx.weights.max_offloaded_proj_bytes(),
+                )?;
+            }
+            self.prefill = Some(p);
         }
         Ok(())
     }
@@ -6565,6 +6678,7 @@ impl Ctx {
                     self.moe_pruning,
                 )?;
                 let (w13, w2) = self.expert_weights(w);
+                let host = w.experts.is_host();
                 let experts_scratch = t
                     .experts
                     .as_mut()
@@ -6576,19 +6690,43 @@ impl Ctx {
                     cfg.n_routed_experts,
                     experts_scratch,
                 )?;
-                experts.expert_matmul_swiglu_grouped(
-                    &self.stream,
-                    &rows(x, m, hidden),
-                    &w13,
-                    &mut rows_mut(&mut t.act, m, top_k * width),
-                    experts_scratch,
-                    cfg.mlp_gate_softcap,
-                    cfg.mlp_up_softcap,
-                )?;
+                {
+                    let staged = if host {
+                        Some(
+                            t.stage
+                                .as_ref()
+                                .context("expert staging buffer missing for offloaded layer")?
+                                .stage(&self.stream, w13)?,
+                        )
+                    } else {
+                        None
+                    };
+                    let w13_dev = staged.as_ref().map_or(w13, StagedExpert::weights);
+                    experts.expert_matmul_swiglu_grouped(
+                        &self.stream,
+                        &rows(x, m, hidden),
+                        &w13_dev,
+                        &mut rows_mut(&mut t.act, m, top_k * width),
+                        experts_scratch,
+                        cfg.mlp_gate_softcap,
+                        cfg.mlp_up_softcap,
+                    )?;
+                }
+                let staged = if host {
+                    Some(
+                        t.stage
+                            .as_ref()
+                            .context("expert staging buffer missing for offloaded layer")?
+                            .stage(&self.stream, w2)?,
+                    )
+                } else {
+                    None
+                };
+                let w2_dev = staged.as_ref().map_or(w2, StagedExpert::weights);
                 return experts.expert_matmul_grouped(
                     &self.stream,
                     &rows(&t.act, m, top_k * width),
-                    &w2,
+                    &w2_dev,
                     &mut rows_mut(&mut t.down, m, top_k * hidden),
                     experts_scratch,
                 );
@@ -6637,6 +6775,8 @@ impl Ctx {
             self.moe_pruning,
         )?;
         let (w13, w2) = self.expert_weights(w);
+        let host = w.experts.is_host();
+        let stage = t.stage.as_ref();
         let experts_scratch = t
             .experts
             .as_mut()
@@ -6686,15 +6826,37 @@ impl Ctx {
                     )?;
                 }
             }
-            experts.expert_matmul_quantized_swiglu_quant_grouped(
-                stream,
-                quantized_in,
-                &w13,
-                quantized,
-                experts_scratch,
-                cfg.mlp_gate_softcap,
-                cfg.mlp_up_softcap,
-            )?;
+            {
+                let staged = if host {
+                    Some(
+                        stage
+                            .context("expert staging buffer missing for offloaded layer")?
+                            .stage(stream, w13)?,
+                    )
+                } else {
+                    None
+                };
+                let w13_dev = staged.as_ref().map_or(w13, StagedExpert::weights);
+                experts.expert_matmul_quantized_swiglu_quant_grouped(
+                    stream,
+                    quantized_in,
+                    &w13_dev,
+                    quantized,
+                    experts_scratch,
+                    cfg.mlp_gate_softcap,
+                    cfg.mlp_up_softcap,
+                )?;
+            }
+            let staged = if host {
+                Some(
+                    stage
+                        .context("expert staging buffer missing for offloaded layer")?
+                        .stage(stream, w2)?,
+                )
+            } else {
+                None
+            };
+            let w2_dev = staged.as_ref().map_or(w2, StagedExpert::weights);
             if combine {
                 let combined_f16 = t
                     .combined_f16
@@ -6704,7 +6866,7 @@ impl Ctx {
                     stream,
                     quantized,
                     &rows(&t.weights, m, top_k),
-                    &w2,
+                    &w2_dev,
                     &mut rows_mut(combined_f16, m, hidden),
                     experts_scratch,
                 );
@@ -6712,7 +6874,7 @@ impl Ctx {
             return experts.expert_matmul_quantized_grouped(
                 stream,
                 quantized,
-                &w2,
+                &w2_dev,
                 &mut rows_mut(&mut t.down_quant, m, top_k * hidden),
                 experts_scratch,
             );
@@ -6722,15 +6884,37 @@ impl Ctx {
         } else {
             (&mut t.act, &mut t.down)
         };
-        self.moe_rows(
-            &rows(x, m, hidden),
-            &w13,
-            &mut rows_mut(act_buf, m, top_k * width),
-            experts_scratch,
-            true,
-            w13_prequantized,
-            quantized_in,
-        )?;
+        {
+            let staged = if host {
+                Some(
+                    stage
+                        .context("expert staging buffer missing for offloaded layer")?
+                        .stage(&self.stream, w13)?,
+                )
+            } else {
+                None
+            };
+            let w13_dev = staged.as_ref().map_or(w13, StagedExpert::weights);
+            self.moe_rows(
+                &rows(x, m, hidden),
+                &w13_dev,
+                &mut rows_mut(act_buf, m, top_k * width),
+                experts_scratch,
+                true,
+                w13_prequantized,
+                quantized_in,
+            )?;
+        }
+        let staged = if host {
+            Some(
+                stage
+                    .context("expert staging buffer missing for offloaded layer")?
+                    .stage(&self.stream, w2)?,
+            )
+        } else {
+            None
+        };
+        let w2_dev = staged.as_ref().map_or(w2, StagedExpert::weights);
         if combine {
             let experts = &self.kernels.experts;
             let stream = &self.stream;
@@ -6742,20 +6926,30 @@ impl Ctx {
             if use_quant {
                 if self.expert_activations == ExpertActivations::Fp8 {
                     if crate::BLOCK_SCALED_MMA {
-                        experts.quantize_rows_fp8(stream, &act_view, w2.k, w2.format, quantized)?;
+                        experts.quantize_rows_fp8(
+                            stream,
+                            &act_view,
+                            w2_dev.k,
+                            w2_dev.format,
+                            quantized,
+                        )?;
                     } else {
                         experts.quantize_rows_fp8_per_row(
-                            stream, &act_view, w2.k, w2.format, quantized,
+                            stream,
+                            &act_view,
+                            w2_dev.k,
+                            w2_dev.format,
+                            quantized,
                         )?;
                     }
                 } else {
-                    experts.quantize_rows(stream, &act_view, w2.k, w2.format, quantized)?;
+                    experts.quantize_rows(stream, &act_view, w2_dev.k, w2_dev.format, quantized)?;
                 }
                 return experts.expert_matmul_quantized_combine_grouped(
                     stream,
                     quantized,
                     &rows(&t.weights, m, top_k),
-                    &w2,
+                    &w2_dev,
                     &mut rows_mut(combined_f32, m, hidden),
                     experts_scratch,
                 );
@@ -6764,14 +6958,14 @@ impl Ctx {
                 stream,
                 &act_view,
                 &rows(&t.weights, m, top_k),
-                &w2,
+                &w2_dev,
                 &mut rows_mut(combined_f32, m, hidden),
                 experts_scratch,
             );
         }
         self.moe_rows(
             &rows(act_buf, m, top_k * width),
-            &w2,
+            &w2_dev,
             &mut rows_mut(down_buf, m, top_k * hidden),
             experts_scratch,
             false,

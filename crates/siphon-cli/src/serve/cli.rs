@@ -227,6 +227,10 @@ struct FormatOptions {
     /// Set the MXFP8 expert layer storage format (mxfp8, mxfp6, or nvfp4).
     #[arg(long, value_name = "FORMAT", default_value_t)]
     mxfp8_experts: Mxfp8ExpertFormat,
+    /// Offload this many decoder layers' MoE expert weights to device-mapped host RAM
+    /// (non-looped layers first, 0 = all experts on GPU).
+    #[arg(long, value_name = "LAYERS", default_value_t = 0)]
+    offload_experts: usize,
 }
 
 #[derive(clap::Args)]
@@ -436,6 +440,7 @@ impl Cli {
                 expert_activations: formats.expert_activations,
                 nvfp4_scales: formats.nvfp4_scales,
                 mxfp8_experts: formats.mxfp8_experts,
+                offload_experts: formats.offload_experts,
                 greedy: spec.greedy,
                 decode_floor: gpu.decode_floor,
                 piggyback_budget: gpu.piggyback_budget.filter(|&budget| budget > 0),

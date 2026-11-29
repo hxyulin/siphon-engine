@@ -83,6 +83,8 @@ pub struct Settings {
     pub nvfp4_scales: siphon::Nvfp4ScaleFormat,
     /// `--mxfp8-experts`.
     pub mxfp8_experts: siphon::Mxfp8ExpertFormat,
+    /// `--offload-experts`.
+    pub offload_experts: usize,
     /// `--draft-weights`.
     pub draft_weights: String,
 }
@@ -175,6 +177,7 @@ impl App {
             prefill_dense_fp8,
             nvfp4_scales,
             mxfp8_experts,
+            offload_experts,
             ref draft_weights,
         } = *settings;
         let config = TextConfig::load(model_dir)?;
@@ -205,6 +208,7 @@ impl App {
                             block_scaled_mma: device.block_scaled_mma,
                             nvfp4_scales,
                             mxfp8_experts,
+                            offload_experts,
                             kv,
                             draft: match draft {
                                 Draft::Bundled => DraftChoice::Bundled(approx),

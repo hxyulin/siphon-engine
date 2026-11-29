@@ -358,6 +358,11 @@ pub struct PlanInputs<'a> {
     pub nvfp4_scales: Nvfp4ScaleFormat,
     /// Storage format of MXFP8 expert layers (`mxfp8`, `mxfp6`, or load-time `nvfp4`).
     pub mxfp8_experts: Mxfp8ExpertFormat,
+    /// Number of decoder layers whose routed MoE expert weights and block scales are
+    /// offloaded to device-mapped host RAM (`0` = all experts on GPU). Non-looped layers
+    /// are offloaded first (`core_end..num_hidden_layers` descending, then `0..core_start`),
+    /// followed by looped core layers only when exceeding the non-looped layer count.
+    pub offload_experts: usize,
     /// Layout and element format of the target's key and value caches.
     pub kv: KvFormat,
     /// Draft model and quantization settings for speculative decoding.
@@ -614,6 +619,13 @@ impl Planner {
                 inputs.prefill_dense_fp8,
                 inputs.block_scaled_mma,
             ) + inputs.prefill_chunk * taps * hidden * 2
+                + offload_prefill_stage_bytes(
+                    inputs.checkpoint,
+                    c,
+                    inputs.nvfp4_scales,
+                    inputs.mxfp8_experts,
+                    inputs.offload_experts,
+                )
         };
         let lm_head = inputs.lm_head.unwrap_or(match inputs.weights {
             WeightFormat::Bf16 => LmHeadFormat::Bf16,
@@ -734,11 +746,13 @@ impl Planner {
             streams,
             weights: target_weight_bytes(
                 inputs.checkpoint,
+                c,
                 lm_head,
                 release_bf16,
                 release_bf16_o,
                 inputs.nvfp4_scales,
                 inputs.mxfp8_experts,
+                inputs.offload_experts,
             ),
             fp8_copies: quantized_copy_bytes(
                 c,
@@ -886,17 +900,130 @@ fn released_bf16_input_tensor(name: &str) -> bool {
         || (name.contains(".controllers.") && name.ends_with(".down_weight"))
 }
 
+/// Layer indices ordered by MoE expert offload priority:
+/// 1. Non-looped postlude layers (`core_end..num_hidden_layers`, descending) — visited once
+///    per token and includes the larger MXFP8 layers (`20..23`) first.
+/// 2. Non-looped prelude layers (`0..core_start`, ascending) — visited once per token.
+/// 3. Looped core layers (`core_start..core_end`, descending) — visited `passes` times per
+///    token, offloaded only when `offload_experts` exceeds the non-looped layer count.
+#[must_use]
+pub fn offload_expert_layer_order(c: &TextConfig) -> Vec<usize> {
+    let mut order = Vec::with_capacity(c.num_hidden_layers);
+    order.extend((c.loop_config.core_end..c.num_hidden_layers).rev());
+    order.extend(0..c.loop_config.core_start);
+    order.extend((c.loop_config.core_start..c.loop_config.core_end).rev());
+    order
+}
+
+/// Whether `layer`'s routed expert tensors are offloaded to device-mapped host memory when
+/// `offload_experts` layers are offloaded.
+#[must_use]
+pub fn is_expert_layer_offloaded(c: &TextConfig, layer: usize, offload_experts: usize) -> bool {
+    offload_experts > 0
+        && offload_expert_layer_order(c)
+            .into_iter()
+            .take(offload_experts)
+            .any(|idx| idx == layer)
+}
+
+/// Extracts the layer index from a checkpoint tensor name `model.llm.layers.<idx>...`.
+fn tensor_layer_index(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("model.llm.layers.")?;
+    let digits = rest.split('.').next()?;
+    digits.parse().ok()
+}
+
+/// Whether `name` is one of the large per-layer expert payload tensors offloaded to
+/// device-mapped host memory when its layer is selected by [`is_expert_layer_offloaded`].
+fn expert_payload_tensor(name: &str) -> bool {
+    name.contains(".mlp.experts.")
+        && (name.ends_with(".w13_weight")
+            || name.ends_with(".w13_weight_scale")
+            || name.ends_with(".w2_weight")
+            || name.ends_with(".w2_weight_scale"))
+}
+
+/// Computes the reusable single-projection device staging buffer size (`max(w) + max(s) +
+/// max(hi2)`) needed by prefill when one or more expert layers are offloaded to host memory.
+fn offload_prefill_stage_bytes(
+    checkpoint: &Checkpoint,
+    c: &TextConfig,
+    nvfp4_scales: Nvfp4ScaleFormat,
+    mxfp8_experts: Mxfp8ExpertFormat,
+    offload_experts: usize,
+) -> usize {
+    if offload_experts == 0 {
+        return 0;
+    }
+    let mut max_w = 0usize;
+    let mut max_s = 0usize;
+    let mut max_hi2 = 0usize;
+    for (name, entry) in checkpoint.tensors() {
+        let Some(layer) = tensor_layer_index(name) else {
+            continue;
+        };
+        if !is_expert_layer_offloaded(c, layer, offload_experts) || !expert_payload_tensor(name) {
+            continue;
+        }
+        if name.ends_with(".w13_weight") || name.ends_with(".w2_weight") {
+            match entry.dtype {
+                Dtype::U8 => {
+                    max_w = max_w.max(entry.byte_len());
+                }
+                Dtype::F8_E4M3 => match mxfp8_experts {
+                    Mxfp8ExpertFormat::Mxfp8 => max_w = max_w.max(entry.byte_len()),
+                    Mxfp8ExpertFormat::Mxfp6 => {
+                        max_w = max_w.max(entry.byte_len() / 2);
+                        max_hi2 = max_hi2.max(entry.byte_len() / 4);
+                    }
+                    Mxfp8ExpertFormat::Nvfp4 => max_w = max_w.max(entry.byte_len() / 2),
+                },
+                _ => {}
+            }
+        } else if name.ends_with(".w13_weight_scale") || name.ends_with(".w2_weight_scale") {
+            let s_bytes = match entry.dtype {
+                Dtype::F8_E4M3 => {
+                    if nvfp4_scales == Nvfp4ScaleFormat::Offset4 {
+                        entry.byte_len() / 2
+                    } else {
+                        entry.byte_len()
+                    }
+                }
+                Dtype::U8 => match mxfp8_experts {
+                    Mxfp8ExpertFormat::Mxfp8 | Mxfp8ExpertFormat::Mxfp6 => entry.byte_len(),
+                    Mxfp8ExpertFormat::Nvfp4 => {
+                        if nvfp4_scales == Nvfp4ScaleFormat::Offset4 {
+                            entry.byte_len()
+                        } else {
+                            entry.byte_len() * 2
+                        }
+                    }
+                },
+                _ => entry.byte_len(),
+            };
+            max_s = max_s.max(s_bytes);
+        }
+    }
+    max_w + max_s + max_hi2
+}
+
 /// Device bytes of the target's text model kept on GPU: every `model.llm.` tensor except
-/// those in host memory ([`host_tensor`]) and BF16 projections freed after quantization,
-/// with the BF16 tensors the loader widens to F32 counted twice. The vision tower and the
-/// draft's tensors are not the target's.
+/// those in host memory ([`host_tensor`] and offloaded expert payloads) and BF16 projections
+/// freed after quantization, with the BF16 tensors the loader widens to F32 counted twice.
+/// The vision tower and the draft's tensors are not the target's.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors every load option affecting GPU-resident target weight bytes"
+)]
 fn target_weight_bytes(
     checkpoint: &Checkpoint,
+    c: &TextConfig,
     lm_head: LmHeadFormat,
     release_bf16_inputs: bool,
     release_bf16_o: bool,
     nvfp4_scales: Nvfp4ScaleFormat,
     mxfp8_experts: Mxfp8ExpertFormat,
+    offload_experts: usize,
 ) -> usize {
     checkpoint
         .tensors()
@@ -906,31 +1033,49 @@ fn target_weight_bytes(
             name.starts_with("model.llm.") && !host_tensor(name, lm_head) && !released
         })
         .map(|(name, entry)| {
+            let offloaded = offload_experts > 0
+                && expert_payload_tensor(name)
+                && tensor_layer_index(name)
+                    .is_some_and(|layer| is_expert_layer_offloaded(c, layer, offload_experts));
             if nvfp4_scales == Nvfp4ScaleFormat::Offset4
                 && entry.dtype == Dtype::F8_E4M3
                 && (name.ends_with(".w13_weight_scale") || name.ends_with(".w2_weight_scale"))
             {
-                // Packed 4-bit offsets (half the bytes) plus one E4M3 base byte per row.
+                // Packed 4-bit offsets (half the bytes, offloaded if layer is offloaded) plus
+                // one E4M3 base byte per row (always kept on GPU).
                 let rows: usize = entry
                     .shape
                     .split_last()
                     .map_or(0, |(_, prefix)| prefix.iter().product());
-                return entry.byte_len() / 2 + rows;
+                return if offloaded {
+                    rows
+                } else {
+                    entry.byte_len() / 2 + rows
+                };
             }
             if mxfp8_experts == Mxfp8ExpertFormat::Mxfp6
                 && entry.dtype == Dtype::F8_E4M3
                 && (name.ends_with(".w13_weight") || name.ends_with(".w2_weight"))
             {
                 // 6-bit E2M3 (lo4 = k/2, hi2 = k/4 -> 3/4 of MXFP8 weight bytes).
-                return entry.byte_len() * 3 / 4;
+                return if offloaded {
+                    0
+                } else {
+                    entry.byte_len() * 3 / 4
+                };
             }
             if mxfp8_experts == Mxfp8ExpertFormat::Nvfp4
                 && entry.dtype == Dtype::F8_E4M3
                 && (name.ends_with(".w13_weight") || name.ends_with(".w2_weight"))
             {
-                // 4-bit E2M1 (half the bytes) plus one F32 global scale per expert.
+                // 4-bit E2M1 (half the bytes, offloaded if layer is offloaded) plus one F32
+                // global scale per expert (always kept on GPU).
                 let experts = entry.shape.first().copied().unwrap_or(0);
-                return entry.byte_len() / 2 + experts * 4;
+                return if offloaded {
+                    experts * 4
+                } else {
+                    entry.byte_len() / 2 + experts * 4
+                };
             }
             if mxfp8_experts == Mxfp8ExpertFormat::Nvfp4
                 && entry.dtype == Dtype::U8
@@ -943,9 +1088,16 @@ fn target_weight_bytes(
                         .shape
                         .split_last()
                         .map_or(0, |(_, prefix)| prefix.iter().product());
-                    return entry.byte_len() + rows;
+                    return if offloaded {
+                        rows
+                    } else {
+                        entry.byte_len() + rows
+                    };
                 }
-                return entry.byte_len() * 2;
+                return if offloaded { 0 } else { entry.byte_len() * 2 };
+            }
+            if offloaded {
+                return 0;
             }
             let widened = [
                 "attn_res.",
@@ -1834,36 +1986,43 @@ mod tests {
             ],
         );
         let checkpoint = Checkpoint::open(&dir).expect("opening");
+        let c = config();
         assert_eq!(
             target_weight_bytes(
                 &checkpoint,
+                &c,
                 LmHeadFormat::Bf16,
                 false,
                 false,
                 Nvfp4ScaleFormat::E4m3,
-                Mxfp8ExpertFormat::Mxfp8
+                Mxfp8ExpertFormat::Mxfp8,
+                0
             ),
             200 + 40 + 1000 + 50
         );
         assert_eq!(
             target_weight_bytes(
                 &checkpoint,
+                &c,
                 LmHeadFormat::Fp8,
                 false,
                 false,
                 Nvfp4ScaleFormat::E4m3,
-                Mxfp8ExpertFormat::Mxfp8
+                Mxfp8ExpertFormat::Mxfp8,
+                0
             ),
             50 + 40 + 1000
         );
         assert_eq!(
             target_weight_bytes(
                 &checkpoint,
+                &c,
                 LmHeadFormat::Nvfp4,
                 false,
                 false,
                 Nvfp4ScaleFormat::E4m3,
-                Mxfp8ExpertFormat::Mxfp8
+                Mxfp8ExpertFormat::Mxfp8,
+                0
             ),
             50 + 40 + 1000
         );
@@ -1930,29 +2089,36 @@ mod tests {
             ],
         );
         let checkpoint = Checkpoint::open(&dir).expect("opening");
+        let c = config();
         let keep_all = target_weight_bytes(
             &checkpoint,
+            &c,
             LmHeadFormat::Fp8,
             false,
             false,
             Nvfp4ScaleFormat::E4m3,
             Mxfp8ExpertFormat::Mxfp8,
+            0,
         );
         let drop_inputs = target_weight_bytes(
             &checkpoint,
+            &c,
             LmHeadFormat::Fp8,
             true,
             false,
             Nvfp4ScaleFormat::E4m3,
             Mxfp8ExpertFormat::Mxfp8,
+            0,
         );
         let drop_inputs_and_o = target_weight_bytes(
             &checkpoint,
+            &c,
             LmHeadFormat::Fp8,
             true,
             true,
             Nvfp4ScaleFormat::E4m3,
             Mxfp8ExpertFormat::Mxfp8,
+            0,
         );
         // Dropped input projections + gate down = 2 * (500+200+200+100+500+20+30+30+80) = 3320 B.
         assert_eq!(keep_all - drop_inputs, 3320);
@@ -1995,43 +2161,53 @@ mod tests {
         let s4_cp = Checkpoint::open(&s4_dir).expect("opening");
         let b8 = target_weight_bytes(
             &s4_cp,
+            &c,
             LmHeadFormat::Fp8,
             false,
             false,
             Nvfp4ScaleFormat::E4m3,
             Mxfp8ExpertFormat::Mxfp8,
+            0,
         );
         let b4 = target_weight_bytes(
             &s4_cp,
+            &c,
             LmHeadFormat::Fp8,
             false,
             false,
             Nvfp4ScaleFormat::Offset4,
             Mxfp8ExpertFormat::Mxfp8,
+            0,
         );
         let b4_fp6 = target_weight_bytes(
             &s4_cp,
+            &c,
             LmHeadFormat::Fp8,
             false,
             false,
             Nvfp4ScaleFormat::Offset4,
             Mxfp8ExpertFormat::Mxfp6,
+            0,
         );
         let b8_fp4 = target_weight_bytes(
             &s4_cp,
+            &c,
             LmHeadFormat::Fp8,
             false,
             false,
             Nvfp4ScaleFormat::E4m3,
             Mxfp8ExpertFormat::Nvfp4,
+            0,
         );
         let b4_fp4 = target_weight_bytes(
             &s4_cp,
+            &c,
             LmHeadFormat::Fp8,
             false,
             false,
             Nvfp4ScaleFormat::Offset4,
             Mxfp8ExpertFormat::Nvfp4,
+            0,
         );
         assert_eq!(b8, 2 * 4 * (1152 + 144 + 72 + 2304 + 72));
         assert_eq!(b4, 2 * 4 * (1152 + 72 + 1 + 36 + 1 + 2304 + 72));
@@ -2107,6 +2283,7 @@ mod tests {
                 block_scaled_mma: true,
                 nvfp4_scales: Nvfp4ScaleFormat::E4m3,
                 mxfp8_experts: Mxfp8ExpertFormat::Mxfp8,
+                offload_experts: 0,
                 kv: KvFormat::Fp8,
                 draft: DraftChoice::None,
                 prefill_chunk: 2048,
@@ -2150,6 +2327,7 @@ mod tests {
                 block_scaled_mma: true,
                 nvfp4_scales: Nvfp4ScaleFormat::E4m3,
                 mxfp8_experts: Mxfp8ExpertFormat::Mxfp8,
+                offload_experts: 0,
                 kv,
                 draft: DraftChoice::None,
                 prefill_chunk: 2048,
@@ -2354,6 +2532,7 @@ mod tests {
                 block_scaled_mma: true,
                 nvfp4_scales: Nvfp4ScaleFormat::E4m3,
                 mxfp8_experts: Mxfp8ExpertFormat::Mxfp8,
+                offload_experts: 0,
                 kv,
                 draft,
                 prefill_chunk: 2048,
@@ -2436,5 +2615,24 @@ mod tests {
         assert_eq!(decode_premap_target(200, 465, POOL_CHUNK, 2), 2048);
         // Long request prompt 1000 + max_tokens 16384 => pre-maps 2 chunks ahead (6144).
         assert_eq!(decode_premap_target(1000, 17384, POOL_CHUNK, 2), 6144);
+    }
+
+    #[test]
+    fn offload_expert_layer_order_prioritizes_non_looped_postlude_then_prelude() {
+        let c = config();
+        let order = offload_expert_layer_order(&c);
+        assert_eq!(
+            order,
+            vec![
+                23, 22, 21, 20, 19, 18, 0, 1, 2, 3, 4, 5, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7,
+                6
+            ]
+        );
+        assert!(!is_expert_layer_offloaded(&c, 23, 0));
+        assert!(is_expert_layer_offloaded(&c, 23, 1));
+        assert!(!is_expert_layer_offloaded(&c, 22, 1));
+        assert!(is_expert_layer_offloaded(&c, 20, 4));
+        assert!(!is_expert_layer_offloaded(&c, 6, 12));
+        assert!(is_expert_layer_offloaded(&c, 17, 13));
     }
 }

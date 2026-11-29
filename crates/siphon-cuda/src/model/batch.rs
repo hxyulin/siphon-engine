@@ -1611,6 +1611,9 @@ impl Model {
         if self.ctx.accept_margin > 0.0 {
             p.ensure_capped_head(stream, &self.ctx.config)?;
         }
+        if max_rows > crate::ops::routing::STEP_ROUTER_ROWS {
+            p.reserve_expert_stage(stream, self.ctx.weights.max_offloaded_proj_bytes())?;
+        }
         p.record_taps = true;
         p.tap_layout = self.tap_layout.clone();
         p.taps = Some(zeros(

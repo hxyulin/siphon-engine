@@ -959,10 +959,43 @@ impl Experts {
             blocks_per_row > 0 && blocks_per_row.is_multiple_of(2),
             "blocks_per_row = {blocks_per_row} must be a positive even number"
         );
+        let mut scales_out = stream.alloc_zeros::<u8>(rows * (blocks_per_row / 2))?;
+        let scale_base = self.pack_nvfp4_scales_4bit_into(
+            stream,
+            weight,
+            scales_in,
+            &mut scales_out,
+            rows,
+            blocks_per_row,
+        )?;
+        Ok((scales_out, scale_base))
+    }
+
+    /// Like [`Self::pack_nvfp4_scales_4bit`], writing the packed 4-bit scales into
+    /// caller-provided `scales_out` so offloaded layers can pack inside a scratch pool.
+    pub fn pack_nvfp4_scales_4bit_into(
+        &self,
+        stream: &Arc<CudaStream>,
+        weight: &mut CudaSlice<u8>,
+        scales_in: &CudaSlice<u8>,
+        scales_out: &mut CudaSlice<u8>,
+        rows: usize,
+        blocks_per_row: usize,
+    ) -> anyhow::Result<CudaSlice<u8>> {
+        ensure!(
+            blocks_per_row > 0 && blocks_per_row.is_multiple_of(2),
+            "blocks_per_row = {blocks_per_row} must be a positive even number"
+        );
         ensure!(
             scales_in.len() == rows * blocks_per_row,
             "scales_in has {} bytes, expected {rows} x {blocks_per_row}",
             scales_in.len()
+        );
+        ensure!(
+            scales_out.len() == rows * (blocks_per_row / 2),
+            "scales_out has {} bytes, expected {rows} x {}",
+            scales_out.len(),
+            blocks_per_row / 2
         );
         ensure!(
             weight.len() == rows * blocks_per_row * 8,
@@ -970,7 +1003,6 @@ impl Experts {
             weight.len(),
             blocks_per_row * 8
         );
-        let mut scales_out = stream.alloc_zeros::<u8>(rows * (blocks_per_row / 2))?;
         let mut scale_base = stream.alloc_zeros::<u8>(rows)?;
         if rows > 0 {
             let rows_arg = i32::try_from(rows).context("too many rows")?;
@@ -979,7 +1011,7 @@ impl Experts {
             launch
                 .arg(weight)
                 .arg(scales_in)
-                .arg(&mut scales_out)
+                .arg(scales_out)
                 .arg(&mut scale_base)
                 .arg(&rows_arg)
                 .arg(&blocks_arg);
@@ -992,7 +1024,7 @@ impl Experts {
             // all buffer lengths match `rows` and `blocks_per_row` as checked above.
             unsafe { launch.launch(config) }?;
         }
-        Ok((scales_out, scale_base))
+        Ok(scale_base)
     }
 
     /// Re-quantizes raw MXFP8 weights (`[total_blocks * 32]` E4M3 bytes) and UE8M0 scales
@@ -1010,23 +1042,50 @@ impl Experts {
             w_in.len()
         );
         let total_blocks = w_in.len() / 32;
+        let mut w_lo4 = stream.alloc_zeros::<u8>(total_blocks * 16)?;
+        let mut w_hi2 = stream.alloc_zeros::<u8>(total_blocks * 8)?;
+        let mut s_out = stream.alloc_zeros::<u8>(total_blocks)?;
+        self.pack_mxfp8_to_mxfp6_into(stream, w_in, s_in, &mut w_lo4, &mut w_hi2, &mut s_out)?;
+        Ok((w_lo4, w_hi2, s_out))
+    }
+
+    /// Like [`Self::pack_mxfp8_to_mxfp6`], writing outputs into caller-provided buffers so
+    /// offloaded layers can pack inside a scratch pool.
+    pub fn pack_mxfp8_to_mxfp6_into(
+        &self,
+        stream: &Arc<CudaStream>,
+        w_in: &CudaSlice<u8>,
+        s_in: &CudaSlice<u8>,
+        w_lo4: &mut CudaSlice<u8>,
+        w_hi2: &mut CudaSlice<u8>,
+        s_out: &mut CudaSlice<u8>,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            w_in.len().is_multiple_of(32),
+            "w_in has {} bytes, not a multiple of 32",
+            w_in.len()
+        );
+        let total_blocks = w_in.len() / 32;
         ensure!(
             s_in.len() == total_blocks,
             "s_in has {} bytes, expected {total_blocks}",
             s_in.len()
         );
-        let mut w_lo4 = stream.alloc_zeros::<u8>(total_blocks * 16)?;
-        let mut w_hi2 = stream.alloc_zeros::<u8>(total_blocks * 8)?;
-        let mut s_out = stream.alloc_zeros::<u8>(total_blocks)?;
+        ensure!(
+            w_lo4.len() == total_blocks * 16
+                && w_hi2.len() == total_blocks * 8
+                && s_out.len() == total_blocks,
+            "pack_mxfp8_to_mxfp6_into output buffer size mismatch"
+        );
         if total_blocks > 0 {
             let blocks_arg = u64::try_from(total_blocks)?;
             let mut launch = stream.launch_builder(&self.pack_mxfp6);
             launch
                 .arg(w_in)
                 .arg(s_in)
-                .arg(&mut w_lo4)
-                .arg(&mut w_hi2)
-                .arg(&mut s_out)
+                .arg(w_lo4)
+                .arg(w_hi2)
+                .arg(s_out)
                 .arg(&blocks_arg);
             let config = LaunchConfig {
                 grid_dim: (u32::try_from(total_blocks.div_ceil(256))?, 1, 1),
@@ -1037,7 +1096,7 @@ impl Experts {
             // all buffer lengths match `total_blocks` as checked above.
             unsafe { launch.launch(config) }?;
         }
-        Ok((w_lo4, w_hi2, s_out))
+        Ok(())
     }
 
     /// Re-quantizes raw MXFP8 weights (`[n_experts * rows * k]` E4M3 bytes) and UE8M0 scales
@@ -1056,9 +1115,10 @@ impl Experts {
             w_in.len()
         );
         let total_blocks = w_in.len() / 32;
+        let mut w_out = stream.alloc_zeros::<u8>(total_blocks * 16)?;
         let mut s_out = stream.alloc_zeros::<u8>(total_blocks * 2)?;
-        let (w_out, global_scale) =
-            self.pack_mxfp8_to_nvfp4_into_scales(stream, w_in, s_in, n_experts, &mut s_out)?;
+        let global_scale =
+            self.pack_mxfp8_to_nvfp4_into(stream, w_in, s_in, n_experts, &mut w_out, &mut s_out)?;
         Ok((w_out, s_out, global_scale))
     }
 
@@ -1079,10 +1139,40 @@ impl Experts {
             w_in.len()
         );
         let total_blocks = w_in.len() / 32;
+        let mut w_out = stream.alloc_zeros::<u8>(total_blocks * 16)?;
+        let global_scale =
+            self.pack_mxfp8_to_nvfp4_into(stream, w_in, s_in, n_experts, &mut w_out, s_out)?;
+        Ok((w_out, global_scale))
+    }
+
+    /// Like [`Self::pack_mxfp8_to_nvfp4`], writing both `w_out` (`[total_blocks * 16]`) and
+    /// `s_out` (`[total_blocks * 2]`) into caller-provided buffers so offloaded layers can
+    /// pack inside a scratch pool.
+    pub fn pack_mxfp8_to_nvfp4_into(
+        &self,
+        stream: &Arc<CudaStream>,
+        w_in: &CudaSlice<u8>,
+        s_in: &CudaSlice<u8>,
+        n_experts: usize,
+        w_out: &mut CudaSlice<u8>,
+        s_out: &mut CudaSlice<u8>,
+    ) -> anyhow::Result<CudaSlice<f32>> {
+        ensure!(
+            w_in.len().is_multiple_of(32),
+            "w_in has {} bytes, not a multiple of 32",
+            w_in.len()
+        );
+        let total_blocks = w_in.len() / 32;
         ensure!(
             s_in.len() == total_blocks,
             "s_in has {} bytes, expected {total_blocks}",
             s_in.len()
+        );
+        ensure!(
+            w_out.len() == total_blocks * 16,
+            "w_out has {} bytes, expected {}",
+            w_out.len(),
+            total_blocks * 16
         );
         ensure!(
             s_out.len() == total_blocks * 2,
@@ -1096,7 +1186,6 @@ impl Experts {
         );
         let blocks_per_expert = total_blocks / n_experts;
         let mut global_scale = stream.alloc_zeros::<f32>(n_experts)?;
-        let mut w_out = stream.alloc_zeros::<u8>(total_blocks * 16)?;
         if total_blocks > 0 {
             let bpe_arg = u64::try_from(blocks_per_expert)?;
             let mut launch1 = stream.launch_builder(&self.mxfp8_expert_amax);
@@ -1120,7 +1209,7 @@ impl Experts {
                 .arg(w_in)
                 .arg(s_in)
                 .arg(&global_scale)
-                .arg(&mut w_out)
+                .arg(w_out)
                 .arg(s_out)
                 .arg(&bpe_arg)
                 .arg(&tot_arg);
@@ -1133,7 +1222,7 @@ impl Experts {
             // buffer sizes match `total_blocks` and `n_experts` as checked above.
             unsafe { launch2.launch(cfg2) }?;
         }
-        Ok((w_out, global_scale))
+        Ok(global_scale)
     }
 
     /// Multiplies each row's input by the weights of its 8 selected experts, writing BF16

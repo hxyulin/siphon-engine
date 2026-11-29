@@ -877,6 +877,7 @@ fn batch_dflash2_profile() -> anyhow::Result<()> {
             } else {
                 siphon_cuda::weights::Mxfp8ExpertFormat::Mxfp8
             },
+            offload_experts: 0,
         },
     )?;
     let mut model = Model::with_formats(

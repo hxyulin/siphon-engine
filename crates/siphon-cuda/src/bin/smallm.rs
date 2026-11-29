@@ -547,22 +547,26 @@ mod linux {
                 ),
                 ExpertFormat::Mxfp8 => (experts::ExpertFormat::Mxfp8, experts::ExpertFormat::Mxfp8),
                 ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 } => (
-                    experts::ExpertFormat::Mxfp6 { hi2: w13_hi2 },
-                    experts::ExpertFormat::Mxfp6 { hi2: w2_hi2 },
+                    experts::ExpertFormat::Mxfp6 {
+                        hi2: w13_hi2.slice(),
+                    },
+                    experts::ExpertFormat::Mxfp6 {
+                        hi2: w2_hi2.slice(),
+                    },
                 ),
             };
             (
                 ExpertWeights {
                     format: f13,
-                    weight: &e.w13,
-                    scales: &e.w13_scale,
+                    weight: e.w13.slice(),
+                    scales: e.w13_scale.slice(),
                     n: 2 * width,
                     k: hidden,
                 },
                 ExpertWeights {
                     format: f2,
-                    weight: &e.w2,
-                    scales: &e.w2_scale,
+                    weight: e.w2.slice(),
+                    scales: e.w2_scale.slice(),
                     n: hidden,
                     k: width,
                 },

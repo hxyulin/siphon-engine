@@ -123,8 +123,12 @@ pub struct LoadOptions {
     pub prefill_dense_fp8: bool,
     /// Storage format of NVFP4 expert block scales (`8bit` E4M3 or `4bit` per-row offsets).
     pub nvfp4_scales: Nvfp4ScaleFormat,
-    /// Storage format of MXFP8 expert layers (`mxfp8` or load-time `mxfp6` E2M3).
+    /// Storage format of MXFP8 expert layers (`mxfp8`, `mxfp6`, or load-time `nvfp4`).
     pub mxfp8_experts: Mxfp8ExpertFormat,
+    /// Number of decoder layers whose routed MoE expert weights and scales are offloaded to
+    /// device-mapped host RAM (`0` = all experts on GPU). Selection order follows
+    /// [`siphon::memory::offload_expert_layer_order`].
+    pub offload_experts: usize,
 }
 
 /// All device tensors used by one checkpoint decoder layer.
@@ -243,19 +247,65 @@ pub enum KvConv {
     },
 }
 
-/// One layer's 128 experts as raw checkpoint bytes.
+/// A raw byte tensor stored either in GPU device memory or in device-mapped host RAM.
+#[derive(Debug)]
+pub enum ExpertBuf {
+    /// Allocated in GPU device memory.
+    Device(CudaSlice<u8>),
+    /// Allocated in page-locked, device-mapped host memory (read over PCIe).
+    Host(HostMapped<u8>),
+}
+
+impl ExpertBuf {
+    /// The tensor as a device slice: its GPU allocation or its mapped host address.
+    #[must_use]
+    pub fn slice(&self) -> &CudaSlice<u8> {
+        match self {
+            Self::Device(buf) => buf,
+            Self::Host(buf) => buf.slice(),
+        }
+    }
+
+    /// Length of the tensor in bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.slice().len()
+    }
+
+    /// Whether the tensor has zero bytes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether kernels read this tensor over PCIe from host RAM.
+    #[must_use]
+    pub fn is_host(&self) -> bool {
+        matches!(self, Self::Host(_))
+    }
+}
+
+/// One layer's 128 experts as raw checkpoint bytes (in device memory or mapped host RAM).
 #[derive(Debug)]
 pub struct ExpertWeights {
     /// Encoding of the packed weights and their block scales.
     pub format: ExpertFormat,
     /// Gate and up rows interleaved, `[experts, 2 * width, hidden]` in the packed format.
-    pub w13: CudaSlice<u8>,
+    pub w13: ExpertBuf,
     /// Encoded block scales for the interleaved gate and up projections.
-    pub w13_scale: CudaSlice<u8>,
+    pub w13_scale: ExpertBuf,
     /// `[experts, hidden, width]` in the packed format.
-    pub w2: CudaSlice<u8>,
+    pub w2: ExpertBuf,
     /// Encoded block scales for the down projection.
-    pub w2_scale: CudaSlice<u8>,
+    pub w2_scale: ExpertBuf,
+}
+
+impl ExpertWeights {
+    /// Whether this layer's expert weights are offloaded to device-mapped host RAM.
+    #[must_use]
+    pub fn is_host(&self) -> bool {
+        self.w13.is_host()
+    }
 }
 
 /// The checkpoint's expert weight encoding and any NVFP4 scaling metadata.
@@ -279,9 +329,9 @@ pub enum ExpertFormat {
     /// packed 2-bit exponents (`k/4`), and `w13_scale` / `w2_scale` hold UE8M0 scales (`k/32`).
     Mxfp6 {
         /// Packed 2-bit exponent plane for `w13` (`[experts, 2 * width, hidden / 4]`).
-        w13_hi2: CudaSlice<u8>,
+        w13_hi2: ExpertBuf,
         /// Packed 2-bit exponent plane for `w2` (`[experts, hidden, width / 4]`).
-        w2_hi2: CudaSlice<u8>,
+        w2_hi2: ExpertBuf,
     },
 }
 
@@ -388,6 +438,17 @@ impl Loader<'_> {
         let (found, bytes) = self.entry(name, shape)?;
         ensure!(found == dtype, "{name} is {found:?}, expected {dtype:?}");
         self.upload(name, bytes)
+    }
+
+    fn raw_mapped(
+        &self,
+        name: &str,
+        dtype: Dtype,
+        shape: &[usize],
+    ) -> anyhow::Result<HostMapped<u8>> {
+        let (found, bytes) = self.entry(name, shape)?;
+        ensure!(found == dtype, "{name} is {found:?}, expected {dtype:?}");
+        HostMapped::new(self.stream, bytes).with_context(|| format!("mapping {name}"))
     }
 
     fn raw_scratch<'p>(
@@ -587,6 +648,34 @@ impl Weights {
     #[must_use]
     pub fn has_bf16_output(&self) -> bool {
         self.layers.iter().all(|l| l.attention.o.is_some())
+    }
+
+    /// Whether any decoder layer has its routed MoE experts offloaded to mapped host RAM.
+    #[must_use]
+    pub fn has_offloaded_experts(&self) -> bool {
+        self.layers.iter().any(|l| l.experts.is_host())
+    }
+
+    /// Maximum `(weight_bytes, scale_bytes, hi2_bytes)` across all projections (`w13`, `w2`)
+    /// of offloaded expert layers, for sizing prefill's reusable staging buffer. Returns
+    /// `(0, 0, 0)` when no expert layers are offloaded.
+    #[must_use]
+    pub fn max_offloaded_proj_bytes(&self) -> (usize, usize, usize) {
+        let mut max_w = 0usize;
+        let mut max_s = 0usize;
+        let mut max_hi2 = 0usize;
+        for layer in &self.layers {
+            let e = &layer.experts;
+            if !e.is_host() {
+                continue;
+            }
+            max_w = max_w.max(e.w13.len()).max(e.w2.len());
+            max_s = max_s.max(e.w13_scale.len()).max(e.w2_scale.len());
+            if let ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 } = &e.format {
+                max_hi2 = max_hi2.max(w13_hi2.len()).max(w2_hi2.len());
+            }
+        }
+        (max_w, max_s, max_hi2)
     }
 
     /// Quantizes every layer's attention input projections, its message gates and (unless
@@ -851,7 +940,13 @@ impl LayerWeights {
                 &[config.n_routed_experts, hidden],
             )?,
             router_bias: loader.f32(&format!("{p}.mlp.gate.bias"), &[config.n_routed_experts])?,
-            experts: ExpertWeights::load(loader, config, &format!("{p}.mlp.experts"), streaming)?,
+            experts: ExpertWeights::load(
+                loader,
+                config,
+                layer,
+                &format!("{p}.mlp.experts"),
+                streaming,
+            )?,
             message_gates,
             fp8,
             mxfp8_o,
@@ -1053,17 +1148,21 @@ impl AttentionWeights {
 impl ExpertWeights {
     #[expect(
         clippy::too_many_lines,
-        reason = "handles NVFP4, MXFP8, MXFP6, and 4-bit scale streaming conversions"
+        reason = "handles NVFP4, MXFP8, MXFP6, 4-bit scale streaming conversions, and host offload"
     )]
     fn load(
         loader: &Loader<'_>,
         config: &TextConfig,
+        layer: usize,
         p: &str,
         streaming: Option<&StreamingContext<'_>>,
     ) -> anyhow::Result<Self> {
         let experts = config.n_routed_experts;
         let hidden = config.hidden_size;
         let width = config.intermediate_size;
+        let offloaded = streaming.is_some_and(|s| {
+            siphon::memory::is_expert_layer_offloaded(config, layer, s.options.offload_experts)
+        });
         let name = format!("{p}.w13_weight");
         let entry = loader
             .checkpoint
@@ -1082,61 +1181,151 @@ impl ExpertWeights {
                 };
                 let w13_global_scale = global_scale("w13")?;
                 let w2_global_scale = global_scale("w2")?;
-                let mut w13 = loader.raw(&name, Dtype::U8, &[experts, 2 * width, hidden / 2])?;
-                let mut w2 = loader.raw(
-                    &format!("{p}.w2_weight"),
-                    Dtype::U8,
-                    &[experts, hidden, width / 2],
-                )?;
                 let pack_4bit =
                     streaming.is_some_and(|s| s.options.nvfp4_scales == Nvfp4ScaleFormat::Offset4);
-                let (w13_scale, w13_scale_base, w2_scale, w2_scale_base) = if pack_4bit {
+                let (w13, w13_scale, w13_scale_base, w2, w2_scale, w2_scale_base) = if pack_4bit {
                     let ctx = streaming.context("streaming context missing")?;
                     let ops = ctx.experts.context("Experts ops missing")?;
-                    let (s13, b13) = {
-                        let raw = loader.raw_scratch(
-                            ctx.scratch,
+                    if offloaded {
+                        let pack_host = |w_name: &str,
+                                         s_name: &str,
+                                         rows: usize,
+                                         k: usize|
+                         -> anyhow::Result<(
+                            ExpertBuf,
+                            ExpertBuf,
+                            CudaSlice<u8>,
+                        )> {
+                            let mut w_tmp = loader.raw_scratch(
+                                ctx.scratch,
+                                w_name,
+                                Dtype::U8,
+                                &[experts, rows, k / 2],
+                            )?;
+                            let s_raw = loader.raw_scratch(
+                                ctx.scratch,
+                                s_name,
+                                Dtype::F8_E4M3,
+                                &[experts, rows, k / 16],
+                            )?;
+                            let mut s_packed =
+                                ctx.scratch.alloc_zeros::<u8>(experts * rows * (k / 32))?;
+                            let base = ops.pack_nvfp4_scales_4bit_into(
+                                loader.stream,
+                                &mut w_tmp,
+                                &s_raw,
+                                &mut s_packed,
+                                experts * rows,
+                                k / 16,
+                            )?;
+                            let w_host = HostMapped::from_device(loader.stream, &w_tmp)?;
+                            let s_host = HostMapped::from_device(loader.stream, &s_packed)?;
+                            Ok((ExpertBuf::Host(w_host), ExpertBuf::Host(s_host), base))
+                        };
+                        let (w13, s13, b13) =
+                            pack_host(&name, &format!("{p}.w13_weight_scale"), 2 * width, hidden)?;
+                        let (w2, s2, b2) = pack_host(
+                            &format!("{p}.w2_weight"),
+                            &format!("{p}.w2_weight_scale"),
+                            hidden,
+                            width,
+                        )?;
+                        (w13, s13, Some(b13), w2, s2, Some(b2))
+                    } else {
+                        let mut w13 =
+                            loader.raw(&name, Dtype::U8, &[experts, 2 * width, hidden / 2])?;
+                        let mut w2 = loader.raw(
+                            &format!("{p}.w2_weight"),
+                            Dtype::U8,
+                            &[experts, hidden, width / 2],
+                        )?;
+                        let (s13, b13) = {
+                            let raw = loader.raw_scratch(
+                                ctx.scratch,
+                                &format!("{p}.w13_weight_scale"),
+                                Dtype::F8_E4M3,
+                                &[experts, 2 * width, hidden / 16],
+                            )?;
+                            ops.pack_nvfp4_scales_4bit(
+                                loader.stream,
+                                &mut w13,
+                                &raw,
+                                experts * 2 * width,
+                                hidden / 16,
+                            )?
+                        };
+                        let (s2, b2) = {
+                            let raw = loader.raw_scratch(
+                                ctx.scratch,
+                                &format!("{p}.w2_weight_scale"),
+                                Dtype::F8_E4M3,
+                                &[experts, hidden, width / 16],
+                            )?;
+                            ops.pack_nvfp4_scales_4bit(
+                                loader.stream,
+                                &mut w2,
+                                &raw,
+                                experts * hidden,
+                                width / 16,
+                            )?
+                        };
+                        (
+                            ExpertBuf::Device(w13),
+                            ExpertBuf::Device(s13),
+                            Some(b13),
+                            ExpertBuf::Device(w2),
+                            ExpertBuf::Device(s2),
+                            Some(b2),
+                        )
+                    }
+                } else if offloaded {
+                    (
+                        ExpertBuf::Host(loader.raw_mapped(
+                            &name,
+                            Dtype::U8,
+                            &[experts, 2 * width, hidden / 2],
+                        )?),
+                        ExpertBuf::Host(loader.raw_mapped(
                             &format!("{p}.w13_weight_scale"),
                             Dtype::F8_E4M3,
                             &[experts, 2 * width, hidden / 16],
-                        )?;
-                        ops.pack_nvfp4_scales_4bit(
-                            loader.stream,
-                            &mut w13,
-                            &raw,
-                            experts * 2 * width,
-                            hidden / 16,
-                        )?
-                    };
-                    let (s2, b2) = {
-                        let raw = loader.raw_scratch(
-                            ctx.scratch,
+                        )?),
+                        None,
+                        ExpertBuf::Host(loader.raw_mapped(
+                            &format!("{p}.w2_weight"),
+                            Dtype::U8,
+                            &[experts, hidden, width / 2],
+                        )?),
+                        ExpertBuf::Host(loader.raw_mapped(
                             &format!("{p}.w2_weight_scale"),
                             Dtype::F8_E4M3,
                             &[experts, hidden, width / 16],
-                        )?;
-                        ops.pack_nvfp4_scales_4bit(
-                            loader.stream,
-                            &mut w2,
-                            &raw,
-                            experts * hidden,
-                            width / 16,
-                        )?
-                    };
-                    (s13, Some(b13), s2, Some(b2))
+                        )?),
+                        None,
+                    )
                 } else {
                     (
-                        loader.raw(
+                        ExpertBuf::Device(loader.raw(
+                            &name,
+                            Dtype::U8,
+                            &[experts, 2 * width, hidden / 2],
+                        )?),
+                        ExpertBuf::Device(loader.raw(
                             &format!("{p}.w13_weight_scale"),
                             Dtype::F8_E4M3,
                             &[experts, 2 * width, hidden / 16],
-                        )?,
+                        )?),
                         None,
-                        loader.raw(
+                        ExpertBuf::Device(loader.raw(
+                            &format!("{p}.w2_weight"),
+                            Dtype::U8,
+                            &[experts, hidden, width / 2],
+                        )?),
+                        ExpertBuf::Device(loader.raw(
                             &format!("{p}.w2_weight_scale"),
                             Dtype::F8_E4M3,
                             &[experts, hidden, width / 16],
-                        )?,
+                        )?),
                         None,
                     )
                 };
@@ -1158,58 +1347,95 @@ impl ExpertWeights {
                 let target =
                     streaming.map_or(Mxfp8ExpertFormat::Mxfp8, |s| s.options.mxfp8_experts);
                 match target {
-                    Mxfp8ExpertFormat::Mxfp8 => Ok(Self {
-                        format: ExpertFormat::Mxfp8,
-                        w13: loader.raw(&name, Dtype::F8_E4M3, &[experts, 2 * width, hidden])?,
-                        w13_scale: loader.raw(
-                            &format!("{p}.w13_weight_scale"),
-                            Dtype::U8,
-                            &[experts, 2 * width, hidden / 32],
-                        )?,
-                        w2: loader.raw(
-                            &format!("{p}.w2_weight"),
-                            Dtype::F8_E4M3,
-                            &[experts, hidden, width],
-                        )?,
-                        w2_scale: loader.raw(
-                            &format!("{p}.w2_weight_scale"),
-                            Dtype::U8,
-                            &[experts, hidden, width / 32],
-                        )?,
-                    }),
-                    Mxfp8ExpertFormat::Mxfp6 => {
-                        let ctx = streaming.context("streaming context missing")?;
-                        let ops = ctx.experts.context("Experts ops missing")?;
-                        let (w13, w13_hi2, w13_scale) = {
-                            let w_raw = loader.raw_scratch(
-                                ctx.scratch,
-                                &name,
-                                Dtype::F8_E4M3,
-                                &[experts, 2 * width, hidden],
-                            )?;
-                            let s_raw = loader.raw_scratch(
-                                ctx.scratch,
+                    Mxfp8ExpertFormat::Mxfp8 => {
+                        let load_buf = |tname: &str,
+                                        dtype: Dtype,
+                                        shape: &[usize]|
+                         -> anyhow::Result<ExpertBuf> {
+                            if offloaded {
+                                Ok(ExpertBuf::Host(loader.raw_mapped(tname, dtype, shape)?))
+                            } else {
+                                Ok(ExpertBuf::Device(loader.raw(tname, dtype, shape)?))
+                            }
+                        };
+                        Ok(Self {
+                            format: ExpertFormat::Mxfp8,
+                            w13: load_buf(&name, Dtype::F8_E4M3, &[experts, 2 * width, hidden])?,
+                            w13_scale: load_buf(
                                 &format!("{p}.w13_weight_scale"),
                                 Dtype::U8,
                                 &[experts, 2 * width, hidden / 32],
-                            )?;
-                            ops.pack_mxfp8_to_mxfp6(loader.stream, &w_raw, &s_raw)?
-                        };
-                        let (w2, w2_hi2, w2_scale) = {
-                            let w_raw = loader.raw_scratch(
-                                ctx.scratch,
+                            )?,
+                            w2: load_buf(
                                 &format!("{p}.w2_weight"),
                                 Dtype::F8_E4M3,
                                 &[experts, hidden, width],
-                            )?;
-                            let s_raw = loader.raw_scratch(
-                                ctx.scratch,
+                            )?,
+                            w2_scale: load_buf(
                                 &format!("{p}.w2_weight_scale"),
                                 Dtype::U8,
                                 &[experts, hidden, width / 32],
+                            )?,
+                        })
+                    }
+                    Mxfp8ExpertFormat::Mxfp6 => {
+                        let ctx = streaming.context("streaming context missing")?;
+                        let ops = ctx.experts.context("Experts ops missing")?;
+                        let pack_one = |w_name: &str,
+                                        s_name: &str,
+                                        rows: usize,
+                                        k: usize|
+                         -> anyhow::Result<(ExpertBuf, ExpertBuf, ExpertBuf)> {
+                            let w_raw = loader.raw_scratch(
+                                ctx.scratch,
+                                w_name,
+                                Dtype::F8_E4M3,
+                                &[experts, rows, k],
                             )?;
-                            ops.pack_mxfp8_to_mxfp6(loader.stream, &w_raw, &s_raw)?
+                            let s_raw = loader.raw_scratch(
+                                ctx.scratch,
+                                s_name,
+                                Dtype::U8,
+                                &[experts, rows, k / 32],
+                            )?;
+                            if offloaded {
+                                let total_blocks = w_raw.len() / 32;
+                                let mut lo4 = ctx.scratch.alloc_zeros::<u8>(total_blocks * 16)?;
+                                let mut hi2 = ctx.scratch.alloc_zeros::<u8>(total_blocks * 8)?;
+                                let mut s_out = ctx.scratch.alloc_zeros::<u8>(total_blocks)?;
+                                ops.pack_mxfp8_to_mxfp6_into(
+                                    loader.stream,
+                                    &w_raw,
+                                    &s_raw,
+                                    &mut lo4,
+                                    &mut hi2,
+                                    &mut s_out,
+                                )?;
+                                drop(w_raw);
+                                drop(s_raw);
+                                Ok((
+                                    ExpertBuf::Host(HostMapped::from_device(loader.stream, &lo4)?),
+                                    ExpertBuf::Host(HostMapped::from_device(loader.stream, &hi2)?),
+                                    ExpertBuf::Host(HostMapped::from_device(loader.stream, &s_out)?),
+                                ))
+                            } else {
+                                let (lo4, hi2, s_out) =
+                                    ops.pack_mxfp8_to_mxfp6(loader.stream, &w_raw, &s_raw)?;
+                                Ok((
+                                    ExpertBuf::Device(lo4),
+                                    ExpertBuf::Device(hi2),
+                                    ExpertBuf::Device(s_out),
+                                ))
+                            }
                         };
+                        let (w13, w13_hi2, w13_scale) =
+                            pack_one(&name, &format!("{p}.w13_weight_scale"), 2 * width, hidden)?;
+                        let (w2, w2_hi2, w2_scale) = pack_one(
+                            &format!("{p}.w2_weight"),
+                            &format!("{p}.w2_weight_scale"),
+                            hidden,
+                            width,
+                        )?;
                         Ok(Self {
                             format: ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 },
                             w13,
@@ -1220,8 +1446,8 @@ impl ExpertWeights {
                     }
                     Mxfp8ExpertFormat::Nvfp4 => {
                         struct PackedNvfp4 {
-                            weight: CudaSlice<u8>,
-                            scales: CudaSlice<u8>,
+                            weight: ExpertBuf,
+                            scales: ExpertBuf,
                             global_scale: CudaSlice<f32>,
                             scale_base: Option<CudaSlice<u8>>,
                         }
@@ -1245,8 +1471,59 @@ impl ExpertWeights {
                                 Dtype::U8,
                                 &[experts, rows, k / 32],
                             )?;
-                            if pack_4bit {
-                                let total_blocks = w_raw.len() / 32;
+                            let total_blocks = w_raw.len() / 32;
+                            if offloaded {
+                                let mut w_out = ctx.scratch.alloc_zeros::<u8>(total_blocks * 16)?;
+                                let mut s_8bit = ctx.scratch.alloc_zeros::<u8>(total_blocks * 2)?;
+                                let global_scale = ops.pack_mxfp8_to_nvfp4_into(
+                                    loader.stream,
+                                    &w_raw,
+                                    &s_raw,
+                                    experts,
+                                    &mut w_out,
+                                    &mut s_8bit,
+                                )?;
+                                drop(w_raw);
+                                drop(s_raw);
+                                if pack_4bit {
+                                    let mut s_packed =
+                                        ctx.scratch.alloc_zeros::<u8>(experts * rows * (k / 32))?;
+                                    let base = ops.pack_nvfp4_scales_4bit_into(
+                                        loader.stream,
+                                        &mut w_out,
+                                        &s_8bit,
+                                        &mut s_packed,
+                                        experts * rows,
+                                        k / 16,
+                                    )?;
+                                    drop(s_8bit);
+                                    Ok(PackedNvfp4 {
+                                        weight: ExpertBuf::Host(HostMapped::from_device(
+                                            loader.stream,
+                                            &w_out,
+                                        )?),
+                                        scales: ExpertBuf::Host(HostMapped::from_device(
+                                            loader.stream,
+                                            &s_packed,
+                                        )?),
+                                        global_scale,
+                                        scale_base: Some(base),
+                                    })
+                                } else {
+                                    Ok(PackedNvfp4 {
+                                        weight: ExpertBuf::Host(HostMapped::from_device(
+                                            loader.stream,
+                                            &w_out,
+                                        )?),
+                                        scales: ExpertBuf::Host(HostMapped::from_device(
+                                            loader.stream,
+                                            &s_8bit,
+                                        )?),
+                                        global_scale,
+                                        scale_base: None,
+                                    })
+                                }
+                            } else if pack_4bit {
                                 let mut s_8bit = ctx.scratch.alloc_zeros::<u8>(total_blocks * 2)?;
                                 let (mut w_out, global_scale) = ops
                                     .pack_mxfp8_to_nvfp4_into_scales(
@@ -1266,8 +1543,8 @@ impl ExpertWeights {
                                     k / 16,
                                 )?;
                                 Ok(PackedNvfp4 {
-                                    weight: w_out,
-                                    scales: s_packed,
+                                    weight: ExpertBuf::Device(w_out),
+                                    scales: ExpertBuf::Device(s_packed),
                                     global_scale,
                                     scale_base: Some(base),
                                 })
@@ -1279,8 +1556,8 @@ impl ExpertWeights {
                                     experts,
                                 )?;
                                 Ok(PackedNvfp4 {
-                                    weight: w_out,
-                                    scales: s_out,
+                                    weight: ExpertBuf::Device(w_out),
+                                    scales: ExpertBuf::Device(s_out),
                                     global_scale,
                                     scale_base: None,
                                 })

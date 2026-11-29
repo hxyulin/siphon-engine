@@ -211,7 +211,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
              [--kv bf16|fp8|nvfp4|nvfp4-all|nvfp4-g32|nvfp4-g32-all|mixed]
              [--weights bf16|fp8] [--output-projection bf16|fp8|mxfp8]
              [--lm-head bf16|fp8|nvfp4] [--nvfp4-scales 8bit|4bit]
-             [--mxfp8-experts mxfp8|mxfp6|nvfp4] [--json]
+             [--mxfp8-experts mxfp8|mxfp6|nvfp4] [--offload-experts N] [--json]
        bench <model-dir> --prefill 512,4096 [--chunk N] [--passes N]
              [--expert-activations bf16|quantized|fp8]
              [--prefill-attention auto|bf16|fp8|fp4] [--prefill-dense bf16|fp8] [common flags]
@@ -243,6 +243,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
         prefill_dense: Products,
         nvfp4_scales: Nvfp4ScaleFormat,
         mxfp8_experts: Mxfp8ExpertFormat,
+        offload_experts: usize,
         json: bool,
         /// Prompt lengths to time prefill at, instead of timing decode.
         prefill: Option<Vec<usize>>,
@@ -318,6 +319,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
         let mut prefill_dense = Products::Bf16;
         let mut nvfp4_scales = Nvfp4ScaleFormat::default();
         let mut mxfp8_experts = Mxfp8ExpertFormat::default();
+        let mut offload_experts = 0usize;
         let mut json = false;
         let mut prefill = None;
         let mut chunk = None;
@@ -376,6 +378,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
                 "--prefill-dense" => prefill_dense = value()?.parse()?,
                 "--nvfp4-scales" => nvfp4_scales = value()?.parse()?,
                 "--mxfp8-experts" => mxfp8_experts = value()?.parse()?,
+                "--offload-experts" => offload_experts = value()?.parse()?,
                 "--json" => json = true,
                 "--prompt" => prompt = Some(PathBuf::from(value()?)),
                 "--spec" => {
@@ -484,6 +487,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
             prefill_dense,
             nvfp4_scales,
             mxfp8_experts,
+            offload_experts,
             json,
             prefill,
             chunk,
@@ -651,6 +655,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
                 prefill_dense_fp8: args.prefill_dense == Products::Fp8,
                 nvfp4_scales: args.nvfp4_scales,
                 mxfp8_experts: args.mxfp8_experts,
+                offload_experts: args.offload_experts,
             },
         )?;
         let mut model = Model::with_formats(
@@ -838,6 +843,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
             block_scaled_mma: siphon_cuda::BLOCK_SCALED_MMA,
             nvfp4_scales: args.nvfp4_scales,
             mxfp8_experts: args.mxfp8_experts,
+            offload_experts: args.offload_experts,
             kv: args.kv,
             draft: DraftChoice::None,
             prefill_chunk: 0,
@@ -863,6 +869,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
                 prefill_dense_fp8: args.prefill_dense == Products::Fp8,
                 nvfp4_scales: args.nvfp4_scales,
                 mxfp8_experts: args.mxfp8_experts,
+                offload_experts: args.offload_experts,
             },
         )?;
         let weight_bytes =
@@ -989,6 +996,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
                 prefill_dense_fp8: args.prefill_dense == Products::Fp8,
                 nvfp4_scales: args.nvfp4_scales,
                 mxfp8_experts: args.mxfp8_experts,
+                offload_experts: args.offload_experts,
             },
         )?;
         let capacity = contexts.iter().max().copied().unwrap_or(0) + tail;
@@ -1321,6 +1329,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
                     prefill_dense_fp8: args.prefill_dense == siphon_cuda::ops::Products::Fp8,
                     nvfp4_scales: args.nvfp4_scales,
                     mxfp8_experts: args.mxfp8_experts,
+                    offload_experts: args.offload_experts,
                 },
             )?;
             let mut model = Model::with_formats(
