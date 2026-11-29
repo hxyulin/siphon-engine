@@ -79,11 +79,13 @@ static_assert(kSingleMaxRows * 8 <= 2 * 32, "single-group pairs fit in two warps
 constexpr float kNvfp4ScaleEnc = 448.f * 6.f;
 
 // Stage geometry of a projection with input width K.
-template <bool kFp4, int K, bool kScale4 = false>
+template <bool kFp4, int K, bool kScale4 = false, int kStageBytesOverride = 0>
 struct Geometry {
     static constexpr int kRowBytes = kFp4 ? K / 2 : K;
-    static constexpr int kStageBytes = kRowBytes % ::kStageBytes == 0 ? ::kStageBytes : 64;
-    // NVFP4: 9 stages per row for both projections; MXFP8: 18 for w13 and 9 for w2.
+    static constexpr int kStageBytes =
+        kStageBytesOverride > 0 ? kStageBytesOverride
+                                : (kRowBytes % ::kStageBytes == 0 ? ::kStageBytes : 64);
+    // NVFP4: 9 stages per row for both projections (or custom on sm_89); MXFP8: 18 for w13, 9 for w2.
     static constexpr int kStages = kRowBytes / kStageBytes;
     // 16-byte chunks per row and stage.
     static constexpr int kChunks = kStageBytes / 16;
@@ -102,11 +104,40 @@ struct Geometry {
                   "4-bit offset scales align to cp.async");
 };
 
-// 16-byte vectors per ring slot: 16 rows of the larger stage, w13's (2,048 B). Block scales
-// stream directly from global memory into registers, keeping 3 slots x 4 warps at exactly
-// 24 KiB/block so 4 blocks (16 warps, 33.3% occupancy) fit in sm_120a's 99 KiB shared memory.
+// 16-byte vectors per ring slot: 16 rows of the larger stage, w13's (2,048 B). On sm_120a
+// block scales stream directly from global memory into registers, keeping 3 slots x 4 warps
+// at exactly 24 KiB/block so 4 blocks (16 warps, 33.3% occupancy) fit in 99 KiB smem. On
+// sm_89, block scales ride in shared memory via L2::evict_first `cp.async` so they never
+// stall on unpipelined per-stage `ld.global` or evict dense weights/KV cache from the 72 MiB
+// L2: 4-bit offset scales (`kScale4`, 16 * 72 = 1,152 B contiguous per tile) load once in
+// stage 0 into a tail buffer after `kRing` weight-only slots; 8-bit NVFP4 and MXFP8 scales
+// ride per slot (+16 uint4 = 256 B per slot).
 constexpr int kSlotWeightVecs = 16 * kStageBytes / 16;
-constexpr int kSlotVecs = kSlotWeightVecs;
+constexpr int kSlotVecs = SIPHON_SM89 ? (kSlotWeightVecs + 16) : kSlotWeightVecs;
+constexpr int kTileScaleVecs = 16 * (kK13 / 32) / 16;
+
+template <bool kScale4>
+__device__ constexpr bool use_smem_scale4() {
+#if SIPHON_SM89
+    return kScale4;
+#else
+    return false;
+#endif
+}
+
+__device__ constexpr bool use_smem_scales_slot() {
+#if SIPHON_SM89
+    return true;
+#else
+    return false;
+#endif
+}
+
+template <bool kScale4, int kRing>
+__device__ constexpr int warp_ring_vecs() {
+    return use_smem_scale4<kScale4>() ? (kRing * kSlotWeightVecs + kTileScaleVecs)
+                                      : (kRing * kSlotVecs);
+}
 
 __device__ __forceinline__ uint32_t ld_scale_u32(const void* p) {
     uint32_t v;
@@ -238,6 +269,35 @@ __device__ __forceinline__ uint32_t e2m1x2_to_scaled_bf16x2(uint32_t byte) {
 #endif
 }
 
+#if SIPHON_SM89
+// Fast 8-nibble E2M1 word unpacker for sm_89: precomputes shifted/masked magnitude views
+// once per 32-bit word so each byte (2 E2M1 values) decodes to scaled BF16x2 in 5 ALU ops
+// (2 PRMT + 1 PRMT + 1 SHF + 1 LOP3 0xF8 = A | (B & C)), bit-identical to
+// `e2m1x2_to_scaled_bf16x2`.
+struct E2m1WordSm89 {
+    uint32_t w;
+    uint32_t w4;
+    uint32_t m_lo;
+    uint32_t m_hi;
+
+    __device__ __forceinline__ explicit E2m1WordSm89(uint32_t word)
+        : w(word), w4(word << 4), m_lo(w4 & 0x70707070u), m_hi(word & 0x70707070u) {}
+
+    template <int kByte>
+    __device__ __forceinline__ uint32_t pair() const {
+        constexpr uint32_t kMagSel = ((4u + kByte) << 4) | uint32_t(kByte);
+        constexpr uint32_t kSgnSel = ((4u + kByte) << 12) | (uint32_t(kByte) << 4);
+        const uint32_t sel = __byte_perm(m_lo, m_hi, kMagSel);
+        uint32_t h;
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(sel));
+        const uint32_t s = __byte_perm(w4, w, kSgnSel);
+        uint32_t res;
+        asm("lop3.b32 %0, %1, %2, %3, 0xF8;" : "=r"(res) : "r"(h >> 3), "r"(s), "r"(0x80008000u));
+        return res;
+    }
+};
+#endif
+
 // Two E4M3 values (low byte first) as F16, exactly.
 __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t bits) {
     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(bits), __NV_E4M3);
@@ -280,7 +340,7 @@ __device__ __forceinline__ uint32_t unpack_scale4_pair(uint32_t packed_byte, uin
 // two rows already fill one 128-byte line.
 template <int kChunks>
 __device__ __forceinline__ int slot_index(int r, int c) {
-    if constexpr (kChunks >= 8) {
+    if constexpr (kChunks >= 8 && (kChunks % 8) == 0) {
         return r * kChunks + (c ^ ((r & 1) << 2));
     } else {
         return r * kChunks + c;
@@ -292,16 +352,24 @@ __device__ __forceinline__ int slot_index(int r, int c) {
 // into the accumulators of the m16n8 fragment: acc[0], acc[1] are row g and columns 2t,
 // 2t + 1; acc[2], acc[3] are row g + 8. `ready()` runs after the first weight copies are
 // issued and before anything reads `x`.
-template <bool kFp4, int K, int kRing, bool kScale4 = false, typename Ready>
+template <bool kFp4, int K, int kRing, bool kScale4 = false, int kStageBytesOverride = 0,
+          typename Ready>
 __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
                                              const uint8_t* s_row_base, int row0,
                                              const __nv_bfloat16* x, uint4* ring, int lane,
                                              uint64_t policy, float* acc, Ready ready) {
-    using G = Geometry<kFp4, K, kScale4>;
+    using G = Geometry<kFp4, K, kScale4, kStageBytesOverride>;
+    constexpr bool kSmemS4 = use_smem_scale4<kScale4>();
+    constexpr bool kSmemSlotScales = !kScale4 && use_smem_scales_slot();
+    constexpr int kTileScalesVecs = (16 * G::kRowScaleBytes) / 16;
+    static_assert(!kSmemS4 || ((16 * G::kRowScaleBytes) % 16 == 0 && kTileScalesVecs <= kTileScaleVecs),
+                  "4-bit tile scales are 16-byte aligned and fit tail buffer");
     constexpr int kJ = G::kChunks / 4;
     constexpr int kXVecs = G::kValues / 8;
-    constexpr int kEffSlotVecs = 16 * G::kChunks;
-    constexpr int kEffRing = (kRing * kSlotVecs) / kEffSlotVecs;
+    constexpr int kEffWeightVecs = 16 * G::kChunks;
+    constexpr int kEffSlotVecs = kEffWeightVecs + (kSmemSlotScales ? 16 : 0);
+    constexpr int kBaseRingVecs = kSmemS4 ? (kRing * kSlotWeightVecs) : (kRing * kSlotVecs);
+    constexpr int kEffRing = kBaseRingVecs / kEffSlotVecs;
     const int g = lane / 4;
     const int t = lane % 4;
     const uint8_t* const w_base = w + size_t(row0) * G::kRowBytes;
@@ -318,6 +386,22 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
                 const int c = idx % G::kChunks;
                 copy16(slot + slot_index<G::kChunks>(r, c), ws + r * G::kRowBytes + c * 16, policy);
             }
+            if constexpr (kSmemS4) {
+                if (i == 0) {
+                    uint4* const tile_s = ring + kRing * kSlotWeightVecs;
+                    const uint4* const src_s = reinterpret_cast<const uint4*>(s_base);
+#pragma unroll
+                    for (int v = lane; v < kTileScalesVecs; v += 32) {
+                        copy16(tile_s + v, src_s + v, policy);
+                    }
+                }
+            } else if constexpr (kSmemSlotScales) {
+                if (lane < 16) {
+                    copy_scales<G::kStageScaleBytes>(
+                        slot + kEffWeightVecs + lane,
+                        s_base + lane * G::kRowScaleBytes + i * G::kStageScaleBytes, policy);
+                }
+            }
         }
         commit();
     };
@@ -332,34 +416,53 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
         base_a = uint32_t(s_row_base[row0 + g]) * 0x101u;
         base_b = uint32_t(s_row_base[row0 + g + 8]) * 0x101u;
     }
+    const auto* const tile_scales =
+        reinterpret_cast<const uint8_t*>(ring + kRing * kSlotWeightVecs);
     const uint8_t* const s_row_a = s_base + size_t(g) * G::kRowScaleBytes;
     const uint8_t* const s_row_b = s_base + size_t(g + 8) * G::kRowScaleBytes;
     for (int i = 0; i < G::kStages; ++i) {
         issue(i + kEffRing - 1);
         // Load the stage's block scales (coalesced across t = 0..3) and inputs while weights
         // arrive via cp.async.
-        uint32_t sa_stage;
-        uint32_t sb_stage;
-        if constexpr (kFp4 && !kScale4) {
-            if constexpr (G::kChunks == 8) {
-                sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes + t * 4);
-                sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes + t * 4);
+        uint32_t sa_stage = 0u;
+        uint32_t sb_stage = 0u;
+        if constexpr (!kSmemS4 && !kSmemSlotScales) {
+            if constexpr (kFp4 && !kScale4) {
+                if constexpr (G::kChunks == 8) {
+                    sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes + t * 4);
+                    sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes + t * 4);
+                } else {
+                    sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
+                    sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
+                }
+            } else if constexpr (kScale4) {
+                if constexpr (G::kChunks == 8) {
+                    sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
+                    sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
+                } else {
+                    sa_stage = ld_scale_u8(s_row_a + i * G::kStageScaleBytes + t);
+                    sb_stage = ld_scale_u8(s_row_b + i * G::kStageScaleBytes + t);
+                }
             } else {
-                sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
-                sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
+                sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes);
+                sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes);
             }
-        } else if constexpr (kScale4) {
-            if constexpr (G::kChunks == 8) {
-                sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
-                sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
-            } else {
-                sa_stage = ld_scale_u8(s_row_a + i * G::kStageScaleBytes + t);
-                sb_stage = ld_scale_u8(s_row_b + i * G::kStageScaleBytes + t);
-            }
-        } else {
-            sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes);
-            sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes);
         }
+#if SIPHON_SM89
+        // On sm_89, stream `xv` one `j` chunk at a time (16 regs instead of 32 for w13):
+        // preload j = 0 before `wait_copies`, then overwrite each `xv[h]` with j + 1's load
+        // immediately after its MMAs consume it so LDG.E.128 latency hides behind
+        // remaining MMAs and weight decodes.
+        uint4 xv[kXVecs];
+        {
+            const int k0 = i * G::kKPerStage + t * G::kValues;
+#pragma unroll
+            for (int h = 0; h < kXVecs; ++h) {
+                xv[h] = x != nullptr ? reinterpret_cast<const uint4*>(x + k0)[h]
+                                     : make_uint4(0, 0, 0, 0);
+            }
+        }
+#else
         uint4 xv[kJ][kXVecs];
 #pragma unroll
         for (int j = 0; j < kJ; ++j) {
@@ -370,15 +473,28 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
                                         : make_uint4(0, 0, 0, 0);
             }
         }
+#endif
         wait_copies<kEffRing - 1>();
         __syncwarp();
         const uint4* slot = ring + (i % kEffRing) * kEffSlotVecs;
+        const auto* slot_scales = reinterpret_cast<const uint8_t*>(slot + kEffWeightVecs);
 #pragma unroll
         for (int j = 0; j < kJ; ++j) {
             const int c = 4 * j + t;
             uint32_t sa;
             uint32_t sb;
-            if constexpr (kFp4 && !kScale4) {
+            if constexpr (kSmemS4) {
+                sa = unpack_scale4_pair(
+                    tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_a);
+                sb = unpack_scale4_pair(
+                    tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_b);
+            } else if constexpr (kSmemSlotScales) {
+                const int sc = c * G::kValues / G::kGroup;
+                sa = kFp4 ? *reinterpret_cast<const uint16_t*>(slot_scales + g * 16 + sc)
+                          : slot_scales[g * 16 + sc];
+                sb = kFp4 ? *reinterpret_cast<const uint16_t*>(slot_scales + (g + 8) * 16 + sc)
+                          : slot_scales[(g + 8) * 16 + sc];
+            } else if constexpr (kFp4 && !kScale4) {
                 if constexpr (G::kChunks == 8) {
                     const int src_lane = g * 4 + 2 * j + (t >> 1);
                     const int shift = (t & 1) * 16;
@@ -416,6 +532,32 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
                 uint32_t scale_b[2];
                 e4m3x2_scale_pairs(sa, scale_a[0], scale_a[1]);
                 e4m3x2_scale_pairs(sb, scale_b[0], scale_b[1]);
+#if SIPHON_SM89
+                const int k_next = i * G::kKPerStage + (4 * (j + 1) + t) * G::kValues;
+#pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    const uint32_t sa_w = scale_a[wi / 2];
+                    const uint32_t sb_w = scale_b[wi / 2];
+                    const E2m1WordSm89 ad(aw[wi]);
+                    const uint32_t a0 = bf16x2_mul(ad.pair<0>(), sa_w);
+                    const uint32_t a1 = bf16x2_mul(ad.pair<1>(), sa_w);
+                    const uint32_t a2 = bf16x2_mul(ad.pair<2>(), sa_w);
+                    const uint32_t a3 = bf16x2_mul(ad.pair<3>(), sa_w);
+                    const E2m1WordSm89 bd(bw[wi]);
+                    const uint32_t b0 = bf16x2_mul(bd.pair<0>(), sb_w);
+                    const uint32_t b1 = bf16x2_mul(bd.pair<1>(), sb_w);
+                    mma(acc, a0, b0, a1, b1, xv[wi].x, xv[wi].y);
+                    const uint32_t b2 = bf16x2_mul(bd.pair<2>(), sb_w);
+                    const uint32_t b3 = bf16x2_mul(bd.pair<3>(), sb_w);
+                    mma(acc, a2, b2, a3, b3, xv[wi].z, xv[wi].w);
+                    if constexpr (kJ > 1) {
+                        if (j + 1 < kJ) {
+                            xv[wi] = x != nullptr ? reinterpret_cast<const uint4*>(x + k_next)[wi]
+                                                  : make_uint4(0, 0, 0, 0);
+                        }
+                    }
+                }
+#else
 #pragma unroll
                 for (int wi = 0; wi < 4; ++wi) {
                     const uint32_t sa_w = scale_a[wi / 2];
@@ -431,13 +573,22 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
                     const uint32_t b3 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi] >> 24), sb_w);
                     mma(acc, a2, b2, a3, b3, xv[j][wi].z, xv[j][wi].w);
                 }
+#endif
             } else {
                 const uint32_t scale_a = e8m0_scale_pair(sa);
                 const uint32_t scale_b = e8m0_scale_pair(sb);
+#if SIPHON_SM89
+                const int k_next = i * G::kKPerStage + (4 * (j + 1) + t) * G::kValues;
+#endif
 #pragma unroll
                 for (int wi = 0; wi < 4; ++wi) {
+#if SIPHON_SM89
+                    const uint32_t x0 = (wi & 1) == 0 ? xv[wi >> 1].x : xv[wi >> 1].z;
+                    const uint32_t x1 = (wi & 1) == 0 ? xv[wi >> 1].y : xv[wi >> 1].w;
+#else
                     const uint32_t x0 = (wi & 1) == 0 ? xv[j][wi >> 1].x : xv[j][wi >> 1].z;
                     const uint32_t x1 = (wi & 1) == 0 ? xv[j][wi >> 1].y : xv[j][wi >> 1].w;
+#endif
                     const uint32_t a0 = bf16x2_mul(
                         f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(aw[wi] & 0xffffu)), scale_a);
                     const uint32_t b0 = bf16x2_mul(
@@ -447,6 +598,15 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
                     const uint32_t b1 =
                         bf16x2_mul(f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(bw[wi] >> 16)), scale_b);
                     mma(acc, a0, b0, a1, b1, x0, x1);
+#if SIPHON_SM89
+                    if constexpr (kJ > 1) {
+                        if (j + 1 < kJ && (wi & 1) == 1) {
+                            const int h = wi >> 1;
+                            xv[h] = x != nullptr ? reinterpret_cast<const uint4*>(x + k_next)[h]
+                                                 : make_uint4(0, 0, 0, 0);
+                        }
+                    }
+#endif
                 }
             }
         }
@@ -466,10 +626,15 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
                                                   int ng, uint4* ring, int lane, uint64_t policy,
                                                   float acc[kMaxGroups][4], Ready ready) {
     using G = Geometry<kFp4, K, kScale4>;
+    constexpr bool kSmemS4 = use_smem_scale4<kScale4>();
+    constexpr bool kSmemSlotScales = !kScale4 && use_smem_scales_slot();
+    constexpr int kTileScalesVecs = (16 * G::kRowScaleBytes) / 16;
     constexpr int kJ = G::kChunks / 4;
     constexpr int kXVecs = G::kValues / 8;
-    constexpr int kEffSlotVecs = 16 * G::kChunks;
-    constexpr int kEffRing = (kRing * kSlotVecs) / kEffSlotVecs;
+    constexpr int kEffWeightVecs = 16 * G::kChunks;
+    constexpr int kEffSlotVecs = kEffWeightVecs + (kSmemSlotScales ? 16 : 0);
+    constexpr int kBaseRingVecs = kSmemS4 ? (kRing * kSlotWeightVecs) : (kRing * kSlotVecs);
+    constexpr int kEffRing = kBaseRingVecs / kEffSlotVecs;
     const int g = lane / 4;
     const int t = lane % 4;
     const uint8_t* const s_base = s + size_t(row0) * G::kRowScaleBytes;
@@ -485,6 +650,22 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
                 copy16(slot + slot_index<G::kChunks>(r, c),
                        w + size_t(row0 + r) * G::kRowBytes + i * G::kStageBytes + c * 16, policy);
             }
+            if constexpr (kSmemS4) {
+                if (i == 0) {
+                    uint4* const tile_s = ring + kRing * kSlotWeightVecs;
+                    const uint4* const src_s = reinterpret_cast<const uint4*>(s_base);
+#pragma unroll
+                    for (int v = lane; v < kTileScalesVecs; v += 32) {
+                        copy16(tile_s + v, src_s + v, policy);
+                    }
+                }
+            } else if constexpr (kSmemSlotScales) {
+                if (lane < 16) {
+                    copy_scales<G::kStageScaleBytes>(
+                        slot + kEffWeightVecs + lane,
+                        s_base + lane * G::kRowScaleBytes + i * G::kStageScaleBytes, policy);
+                }
+            }
         }
         commit();
     };
@@ -499,6 +680,8 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
         base_a = uint32_t(s_row_base[row0 + g]) * 0x101u;
         base_b = uint32_t(s_row_base[row0 + g + 8]) * 0x101u;
     }
+    const auto* const tile_scales =
+        reinterpret_cast<const uint8_t*>(ring + kRing * kSlotWeightVecs);
     const uint8_t* const s_row_a = s + size_t(row0 + g) * G::kRowScaleBytes;
     const uint8_t* const s_row_b = s + size_t(row0 + g + 8) * G::kRowScaleBytes;
     auto load_x = [&](const __nv_bfloat16* xp, int k, uint4 (&dst)[kXVecs]) {
@@ -525,42 +708,48 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
     };
     for (int i = 0; i < G::kStages; ++i) {
         issue(i + kEffRing - 1);
-        uint32_t sa_stage;
-        uint32_t sb_stage;
-        if constexpr (kFp4 && !kScale4) {
-            if constexpr (G::kChunks == 8) {
-                sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes + t * 4);
-                sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes + t * 4);
+        uint32_t sa_stage = 0u;
+        uint32_t sb_stage = 0u;
+        if constexpr (!kSmemS4 && !kSmemSlotScales) {
+            if constexpr (kFp4 && !kScale4) {
+                if constexpr (G::kChunks == 8) {
+                    sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes + t * 4);
+                    sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes + t * 4);
+                } else {
+                    sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
+                    sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
+                }
+            } else if constexpr (kScale4) {
+                if constexpr (G::kChunks == 8) {
+                    sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
+                    sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
+                } else {
+                    sa_stage = ld_scale_u8(s_row_a + i * G::kStageScaleBytes + t);
+                    sb_stage = ld_scale_u8(s_row_b + i * G::kStageScaleBytes + t);
+                }
             } else {
-                sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
-                sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
+                sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes);
+                sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes);
             }
-        } else if constexpr (kScale4) {
-            if constexpr (G::kChunks == 8) {
-                sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
-                sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
-            } else {
-                sa_stage = ld_scale_u8(s_row_a + i * G::kStageScaleBytes + t);
-                sb_stage = ld_scale_u8(s_row_b + i * G::kStageScaleBytes + t);
-            }
-        } else {
-            sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes);
-            sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes);
         }
         // Input buffering strategy per register budget:
         // - kMaxGroups <= 4 (wide, 128-reg budget -> 16 warps/SM): two ping-pong buffers
         //   xv_a/xv_b (32 regs total) avoid spills; j=1's x0 hides behind j=0's last u group.
-        // - kMaxGroups > 4 (wide64, 168-reg budget -> 12 warps/SM): full xv0[kJ] preload
-        //   before wait_copies + early xv_odd prefetch before weight decode avoids branch/copy
-        //   overhead on 64-pair chunks.
+        // - kMaxGroups > 4 (wide64): on sm_120a (168-reg budget), full xv0[kJ] preload avoids
+        //   branch/copy overhead; on sm_89, software E2M1 decode needs extra registers so
+        //   kCompactX = true saves 16 regs and enables higher warp occupancy without spills.
+#if SIPHON_SM89
+        constexpr bool kCompactX = true;
+#else
         constexpr bool kCompactX = (kMaxGroups <= 4);
+#endif
         uint4 xv_a[kXVecs];
         uint4 xv_b[kXVecs];
         uint4 xv0_full[kCompactX ? 1 : kJ][kXVecs];
         const __nv_bfloat16* const x0 = x_ptrs[0];
         if constexpr (kCompactX) {
             load_x(x0, i * G::kKPerStage + t * G::kValues, xv_a);
-            if constexpr (kJ > 1) {
+            if constexpr (kJ == 2) {
                 if (ng == 1) {
                     load_x(x0, i * G::kKPerStage + (4 + t) * G::kValues, xv_b);
                 }
@@ -575,13 +764,25 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
         wait_copies<kEffRing - 1>();
         __syncwarp();
         const uint4* slot = ring + (i % kEffRing) * kEffSlotVecs;
+        const auto* slot_scales = reinterpret_cast<const uint8_t*>(slot + kEffWeightVecs);
 #pragma unroll
         for (int j = 0; j < kJ; ++j) {
             const int c = 4 * j + t;
             const int k = i * G::kKPerStage + c * G::kValues;
             uint32_t sa;
             uint32_t sb;
-            if constexpr (kFp4 && !kScale4) {
+            if constexpr (kSmemS4) {
+                sa = unpack_scale4_pair(
+                    tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_a);
+                sb = unpack_scale4_pair(
+                    tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_b);
+            } else if constexpr (kSmemSlotScales) {
+                const int sc = c * G::kValues / G::kGroup;
+                sa = kFp4 ? *reinterpret_cast<const uint16_t*>(slot_scales + g * 16 + sc)
+                          : slot_scales[g * 16 + sc];
+                sb = kFp4 ? *reinterpret_cast<const uint16_t*>(slot_scales + (g + 8) * 16 + sc)
+                          : slot_scales[(g + 8) * 16 + sc];
+            } else if constexpr (kFp4 && !kScale4) {
                 if constexpr (G::kChunks == 8) {
                     const int src_lane = g * 4 + 2 * j + (t >> 1);
                     const int shift = (t & 1) * 16;
@@ -616,7 +817,9 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
                 // Fast stream-unpack path for chunks with <= 8 pairs: decodes weights on the fly
                 // without materializing 32-reg a[16], b[16], keeping wide_nvfp4_3 at 0 spills.
                 const uint4 (&xv_cur)[kXVecs] =
-                    kCompactX ? ((j == 0) ? xv_a : xv_b) : xv0_full[kCompactX ? 0 : j];
+                    (kCompactX && kJ <= 2) ? ((j == 0) ? xv_a : xv_b)
+                                           : (kCompactX ? xv_a : xv0_full[kCompactX ? 0 : j]);
+                const int k_next = i * G::kKPerStage + (4 * (j + 1) + t) * G::kValues;
                 if constexpr (kFp4) {
                     uint32_t scale_a[2];
                     uint32_t scale_b[2];
@@ -627,6 +830,20 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
                         const uint32_t xw[4] = {xv_cur[h].x, xv_cur[h].y, xv_cur[h].z, xv_cur[h].w};
                         const uint32_t s_a = scale_a[h / 2];
                         const uint32_t s_b = scale_b[h / 2];
+#if SIPHON_SM89
+                        const E2m1WordSm89 ad(aw[h]);
+                        const uint32_t a0 = bf16x2_mul(ad.pair<0>(), s_a);
+                        const uint32_t a1 = bf16x2_mul(ad.pair<1>(), s_a);
+                        const uint32_t a2 = bf16x2_mul(ad.pair<2>(), s_a);
+                        const uint32_t a3 = bf16x2_mul(ad.pair<3>(), s_a);
+                        const E2m1WordSm89 bd(bw[h]);
+                        const uint32_t b0 = bf16x2_mul(bd.pair<0>(), s_b);
+                        const uint32_t b1 = bf16x2_mul(bd.pair<1>(), s_b);
+                        mma(acc[0], a0, b0, a1, b1, xw[0], xw[1]);
+                        const uint32_t b2 = bf16x2_mul(bd.pair<2>(), s_b);
+                        const uint32_t b3 = bf16x2_mul(bd.pair<3>(), s_b);
+                        mma(acc[0], a2, b2, a3, b3, xw[2], xw[3]);
+#else
                         const uint32_t a0 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[h]), s_a);
                         const uint32_t b0 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[h]), s_b);
                         const uint32_t a1 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[h] >> 8), s_a);
@@ -637,6 +854,14 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
                         const uint32_t a3 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[h] >> 24), s_a);
                         const uint32_t b3 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[h] >> 24), s_b);
                         mma(acc[0], a2, b2, a3, b3, xw[2], xw[3]);
+#endif
+                        if constexpr (kCompactX && kJ > 2) {
+                            if (j + 1 < kJ) {
+                                xv_a[h] = x0 != nullptr
+                                              ? reinterpret_cast<const uint4*>(x0 + k_next)[h]
+                                              : make_uint4(0, 0, 0, 0);
+                            }
+                        }
                     }
                 } else {
                     const uint32_t scale_a = e8m0_scale_pair(sa);
@@ -674,6 +899,20 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
                 e4m3x2_scale_pairs(sb, scale_b[0], scale_b[1]);
 #pragma unroll
                 for (int wi = 0; wi < 4; ++wi) {
+#if SIPHON_SM89
+                    const E2m1WordSm89 ad(aw[wi]);
+                    const uint32_t sa_w = scale_a[wi / 2];
+                    a[4 * wi + 0] = bf16x2_mul(ad.pair<0>(), sa_w);
+                    a[4 * wi + 1] = bf16x2_mul(ad.pair<1>(), sa_w);
+                    a[4 * wi + 2] = bf16x2_mul(ad.pair<2>(), sa_w);
+                    a[4 * wi + 3] = bf16x2_mul(ad.pair<3>(), sa_w);
+                    const E2m1WordSm89 bd(bw[wi]);
+                    const uint32_t sb_w = scale_b[wi / 2];
+                    b[4 * wi + 0] = bf16x2_mul(bd.pair<0>(), sb_w);
+                    b[4 * wi + 1] = bf16x2_mul(bd.pair<1>(), sb_w);
+                    b[4 * wi + 2] = bf16x2_mul(bd.pair<2>(), sb_w);
+                    b[4 * wi + 3] = bf16x2_mul(bd.pair<3>(), sb_w);
+#else
 #pragma unroll
                     for (int byte = 0; byte < 4; ++byte) {
                         a[4 * wi + byte] = bf16x2_mul(
@@ -681,6 +920,7 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
                         b[4 * wi + byte] = bf16x2_mul(
                             e2m1x2_to_scaled_bf16x2(bw[wi] >> (8 * byte)), scale_b[wi / 2]);
                     }
+#endif
                 }
             } else {
                 const uint32_t scale_a = e8m0_scale_pair(sa);
@@ -879,11 +1119,28 @@ __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const in
                                                 __nv_bfloat16* act, __nv_bfloat16* out,
                                                 float gate_softcap, float up_softcap,
                                                 uint32_t* sync, uint4* ring_all) {
+    // On sm_89, 4-bit offset scales (`kScale4`) stage all tile scales once in stage 0, so w2
+    // can widen from 64 B/row (9 stages, 8 scattered rows/cp.async) to 192 B/row (3 stages,
+    // 2 slots in ring >= 3, 0 SMEM bank conflicts natively) with zero extra shared memory.
+    constexpr int kW2StageOverride = (SIPHON_SM89 && kScale4) ? 192 : 0;
     using G13 = Geometry<kFp4, kK13, kScale4>;
-    using G2 = Geometry<kFp4, kK2, kScale4>;
+    using G2 = Geometry<kFp4, kK2, kScale4, kW2StageOverride>;
     constexpr int kBlockThreads = kBlockWarps * 32;
     static_assert(kExperts % kBlockThreads == 0 && kBlockThreads >= kSingleMaxRows * 8,
                   "block threads cover all pairs and divide kExperts");
+#if SIPHON_SM89
+    // Compact static SMEM (644 B vs 1,824 B) so 2-warp CTAs with ring=4 + tile_scales fit
+    // 5 CTAs/SM (10 warps/SM, 97 KiB <= 99 KiB). Temporary grouping arrays alias `ring_all`
+    // before the work loop starts (total 1,552 B << min 8,192 B dynamic smem).
+    uint32_t* const counts_u32 = reinterpret_cast<uint32_t*>(ring_all);
+    unsigned* const present = counts_u32 + kExperts;
+    uint8_t* const tmp_pair_list = reinterpret_cast<uint8_t*>(present + 4);
+    __shared__ uint8_t expert_id[kSingleMaxRows * 8];
+    __shared__ uint8_t expert_count[kSingleMaxRows * 8];
+    // Indexed by `8 * ordinal` (at most 64 distinct experts at m <= 8 -> 512 B).
+    __shared__ uint8_t pair_list[kSingleMaxRows * 8 * 8];
+    __shared__ int distinct_s;
+#else
     __shared__ uint32_t counts_u32[kExperts];
     __shared__ unsigned present[4];
     __shared__ uint8_t expert_id[kExperts];
@@ -891,6 +1148,7 @@ __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const in
     // Indexed directly by expert id `e`: `pair_list[8 * e + 0..count-1]`.
     __shared__ uint8_t pair_list[kExperts * 8];
     __shared__ int distinct_s;
+#endif
 
     const int tid = threadIdx.x;
     const int lane = tid % 32;
@@ -925,7 +1183,11 @@ __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const in
                 const int ord = __popc(valid & below);
                 expert_id[ord] = uint8_t(e);
                 expert_count[ord] = 1;
+#if SIPHON_SM89
+                pair_list[8 * ord] = uint8_t(lane);
+#else
                 pair_list[8 * e] = uint8_t(lane);
+#endif
             }
             if (lane == 0) {
                 distinct_s = __popc(valid);
@@ -947,7 +1209,11 @@ __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const in
             }
             col_base = __shfl_sync(0xffffffffu, col_base, leader);
             if (pe >= 0) {
+#if SIPHON_SM89
+                tmp_pair_list[8 * pe + col_base + __popc(same & below)] = uint8_t(tid);
+#else
                 pair_list[8 * pe + col_base + __popc(same & below)] = uint8_t(tid);
+#endif
             }
         }
         __syncthreads();
@@ -964,6 +1230,11 @@ __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const in
                 }
                 expert_id[ord] = uint8_t(e);
                 expert_count[ord] = uint8_t(cnt);
+#if SIPHON_SM89
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    pair_list[8 * ord + k] = tmp_pair_list[8 * e + k];
+                }
+#endif
             }
         }
         if (tid == 0) {
@@ -975,7 +1246,7 @@ __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const in
 
     const int distinct = distinct_s;
     const uint64_t policy = evict_first_policy();
-    uint4* const ring = ring_all + warp * kRing * kSlotVecs;
+    uint4* const ring = ring_all + warp * warp_ring_vecs<kScale4, kRing>();
     const int tasks13 = distinct * kTiles;
     const int tasks = 2 * tasks13;
 
@@ -995,7 +1266,11 @@ __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const in
         const int ordinal = flat / kTiles;
         const int row0 = (flat % kTiles) * 16;
         const int e = int(expert_id[ordinal]);
+#if SIPHON_SM89
+        const uint8_t* const pairs_of = &pair_list[8 * ordinal];
+#else
         const uint8_t* const pairs_of = &pair_list[8 * e];
+#endif
         const int count = int(expert_count[ordinal]);
         const int mine = g < count ? int(pairs_of[g]) : -1;
         float acc[4] = {0.f, 0.f, 0.f, 0.f};
@@ -1010,8 +1285,8 @@ __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const in
                              lane, g, t, &sync[2 + ordinal]);
         } else {
             const uint8_t* const w2e = w2 + size_t(e) * kN2 * G2::kRowBytes;
-            // Overlap the first `kRing - 1` weight stages with any wait for w13 activations.
-            tile_product<kFp4, kK2, kRing, kScale4>(
+            // Overlap the first `kEffRing - 1` weight stages with any wait for w13 activations.
+            tile_product<kFp4, kK2, kRing, kScale4, kW2StageOverride>(
                 w2e, s2 + size_t(e) * kN2 * G2::kRowScaleBytes,
                 kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0,
                 mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc,
@@ -1164,7 +1439,7 @@ __device__ __forceinline__ void expert_mlp_rows_multi(
     const int distinct = distinct_s;
     const int groups_total = int(vstart[distinct]);
     const uint64_t policy = evict_first_policy();
-    uint4* const ring = ring_all + warp * kRing * kSlotVecs;
+    uint4* const ring = ring_all + warp * warp_ring_vecs<kScale4, kRing>();
     const int tasks13 = groups_total * kTiles;
     const int tasks = 2 * tasks13;
     const int warps = gridDim.x * kWarps;
@@ -1285,7 +1560,7 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
     const auto* meta = reinterpret_cast<const ExpertRowsMeta*>(sync + sync_end);
     const int num_chunks = meta->num_chunks;
     const uint64_t policy = evict_first_policy();
-    uint4* ring = ring_all + warp * kRing * kSlotVecs;
+    uint4* ring = ring_all + warp * warp_ring_vecs<kScale4, kRing>();
     const int tasks13 = num_chunks * kTiles;
     const int tasks = 2 * tasks13;
 
@@ -1694,6 +1969,18 @@ EXPERT_MLP_ROWS_S4(expert_mlp_rows_nvfp4_s4_4, 4, 2)
 EXPERT_MLP_ROWS_MULTI(expert_mlp_rows_multi_nvfp4_3, true, 3, 3)
 EXPERT_MLP_ROWS_MULTI(expert_mlp_rows_multi_mxfp8_3, false, 3, 3)
 EXPERT_MLP_ROWS_MULTI_S4(expert_mlp_rows_multi_nvfp4_s4_3, 3, 3)
+#if SIPHON_SM89
+// On sm_89, software E2M1 decode uses more registers than sm_120a's hardware converter, so
+// wide NVFP4 targets 3 CTAs/SM (168 regs, 0 spills) and wide64 NVFP4 targets 2 CTAs/SM
+// (209 regs, 0 spills) instead of forcing 128/168 regs with 152-160 B local spills.
+EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_nvfp4_3, true, 3, 3)
+EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_mxfp8_3, false, 3, 4)
+EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_nvfp4_3, true, 3, 2)
+EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_mxfp8_3, false, 3, 3)
+EXPERT_MLP_ROWS_WIDE64_S4(expert_mlp_rows_wide64_nvfp4_s4_3, 3, 2)
+EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_3, 3, 3)
+EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_4, 4, 2)
+#else
 EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_nvfp4_3, true, 3, 4)
 EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_mxfp8_3, false, 3, 4)
 EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_nvfp4_3, true, 3, 3)
@@ -1701,6 +1988,7 @@ EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_mxfp8_3, false, 3, 3)
 EXPERT_MLP_ROWS_WIDE64_S4(expert_mlp_rows_wide64_nvfp4_s4_3, 3, 3)
 EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_3, 3, 4)
 EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_4, 4, 2)
+#endif
 
 namespace {
 

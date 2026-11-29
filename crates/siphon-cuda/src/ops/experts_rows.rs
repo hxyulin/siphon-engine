@@ -47,18 +47,33 @@ const K2: usize = 1152;
 const N2: usize = 2304;
 /// Warps per block, `kWarps` in the kernel.
 const WARPS: usize = 4;
-/// Ring slots per warp of the two kernels of each format: the deeper ring for up to
-/// [`DEEP_RING_ROWS`] rows on `sm_120a` (where 3-slot 3 blocks/SM beats 4-slot 2 blocks/SM at
-/// `m >= 4`), and for all `m = 1..=8` on `sm_89` (RTX 4090), where 3 stages in flight per warp
-/// beats both 2-slot (4 blocks/SM) and 3-slot (3 blocks/SM) across every verify width.
+/// Ring slots per warp of the two kernels of each format: the deeper 4-slot ring for up to
+/// [`DEEP_RING_ROWS`] rows (where 2 blocks/SM avoids `w2` sync-wait spinning when few experts are
+/// active), and the 3-slot ring for `m >= 4` (3 blocks/SM on `sm_89`, 4 blocks/SM on `sm_120a`).
 const RINGS: [usize; 2] = [3, 4];
 const DEEP_RING_ROWS: usize = 3;
-/// Dynamic shared memory per block: `kWarps` warps of `ring` slots, each 16 rows of 128
-/// weight bytes (`24 KiB` at `ring = 3`, fitting 4 blocks/SM = 16 warps/SM on `sm_120a`).
-/// Both 8-bit and 4-bit offset scales stream directly into registers, so all NVFP4 and
-/// MXFP8 tiers share this footprint.
+/// Dynamic shared memory per block for `nvfp4` (8-bit scales) and `mxfp8`:
+/// - `sm_120a`: `kWarps` warps of `ring` weight-only slots (`16 * 128 B`), fitting 4 blocks/SM
+///   at `ring = 3` (`24 KiB`).
+/// - `sm_89`: `kWarps` warps of `ring` slots with per-slot scales (`16 * (128 + 16) B`) loaded
+///   via `cp.async.ca.L2::evict_first`, avoiding unpipelined per-stage `ld.global` stalls and
+///   L2 cache eviction.
 const fn smem(ring: usize) -> usize {
-    WARPS * ring * 16 * 128
+    if cfg!(sm89) {
+        WARPS * ring * 16 * (128 + 16)
+    } else {
+        WARPS * ring * 16 * 128
+    }
+}
+/// Dynamic shared memory per block for 4-bit offset scales (`nvfp4_s4`): on `sm_89`, each
+/// warp adds a contiguous `16 * 72 B` tile-scale buffer loaded once in stage 0 via coalesced
+/// `cp.async.cg.L2::evict_first`; on `sm_120a`, scales stream into registers so it matches [`smem`].
+const fn smem_s4(ring: usize) -> usize {
+    if cfg!(sm89) {
+        WARPS * (ring * 16 * 128 + 16 * 72)
+    } else {
+        WARPS * ring * 16 * 128
+    }
 }
 /// Dynamic shared memory per block for MXFP6 (lo4 128 B + hi2 64 B + scales 16 B per row).
 const fn smem_mxfp6(ring: usize) -> usize {
@@ -139,7 +154,7 @@ impl ExpertsRows {
             let (nvfp4, nvfp4_blocks) = load(&format!("expert_mlp_rows_nvfp4_{ring}"), smem(ring))?;
             let (mxfp8, mxfp8_blocks) = load(&format!("expert_mlp_rows_mxfp8_{ring}"), smem(ring))?;
             let (nvfp4_s4, nvfp4_s4_blocks) =
-                load(&format!("expert_mlp_rows_nvfp4_s4_{ring}"), smem(ring))?;
+                load(&format!("expert_mlp_rows_nvfp4_s4_{ring}"), smem_s4(ring))?;
             Ok((
                 [nvfp4, mxfp8, nvfp4_s4],
                 [nvfp4_blocks, mxfp8_blocks, nvfp4_s4_blocks],
@@ -152,7 +167,7 @@ impl ExpertsRows {
         let (multi_mxfp8, multi_mxfp8_blocks) =
             load("expert_mlp_rows_multi_mxfp8_3", smem(RINGS[0]))?;
         let (multi_nvfp4_s4, multi_nvfp4_s4_blocks) =
-            load("expert_mlp_rows_multi_nvfp4_s4_3", smem(RINGS[0]))?;
+            load("expert_mlp_rows_multi_nvfp4_s4_3", smem_s4(RINGS[0]))?;
         let group = module.load_function("expert_group_rows")?;
         let (wide_nvfp4, wide_nvfp4_blocks) = load("expert_mlp_rows_wide_nvfp4_3", smem(RINGS[0]))?;
         let (wide_mxfp8, wide_mxfp8_blocks) = load("expert_mlp_rows_wide_mxfp8_3", smem(RINGS[0]))?;
@@ -161,12 +176,9 @@ impl ExpertsRows {
         let (wide64_mxfp8, wide64_mxfp8_blocks) =
             load("expert_mlp_rows_wide64_mxfp8_3", smem(RINGS[0]))?;
         let (wide64_nvfp4_s4, wide64_nvfp4_s4_blocks) =
-            load("expert_mlp_rows_wide64_nvfp4_s4_3", smem(RINGS[0]))?;
-        let wide_s4_ring = if cfg!(sm89) { RINGS[1] } else { RINGS[0] };
-        let (wide_nvfp4_s4, wide_nvfp4_s4_blocks) = load(
-            &format!("expert_mlp_rows_wide_nvfp4_s4_{wide_s4_ring}"),
-            smem(wide_s4_ring),
-        )?;
+            load("expert_mlp_rows_wide64_nvfp4_s4_3", smem_s4(RINGS[0]))?;
+        let (wide_nvfp4_s4, wide_nvfp4_s4_blocks) =
+            load("expert_mlp_rows_wide_nvfp4_s4_3", smem_s4(RINGS[0]))?;
         let (mxfp6_kernel, mxfp6_blocks) = load("expert_mlp_rows_mxfp6_3", smem_mxfp6(RINGS[0]))?;
         let (mxfp6_multi, mxfp6_multi_blocks) =
             load("expert_mlp_rows_multi_mxfp6_3", smem_mxfp6(RINGS[0]))?;
@@ -395,18 +407,21 @@ impl ExpertsRows {
                 (
                     &self.wide64_kernels[format],
                     self.wide64_blocks[format],
-                    smem(RINGS[0]),
+                    if format == 2 {
+                        smem_s4(RINGS[0])
+                    } else {
+                        smem(RINGS[0])
+                    },
                 )
             } else {
-                let ring = if cfg!(sm89) && format == 2 {
-                    RINGS[1]
-                } else {
-                    RINGS[0]
-                };
                 (
                     &self.wide_kernels[format],
                     self.wide_blocks[format],
-                    smem(ring),
+                    if format == 2 {
+                        smem_s4(RINGS[0])
+                    } else {
+                        smem(RINGS[0])
+                    },
                 )
             };
             let config = LaunchConfig {
@@ -431,17 +446,26 @@ impl ExpertsRows {
                 )
             }
         } else if m <= SINGLE_MAX_ROWS {
-            let ring = usize::from(cfg!(sm89) || m <= DEEP_RING_ROWS);
+            let ring = usize::from(m <= DEEP_RING_ROWS);
+            let smem_b = if format == 2 {
+                smem_s4(RINGS[ring])
+            } else {
+                smem(RINGS[ring])
+            };
             (
                 &self.kernels[ring][format],
                 self.blocks[ring][format],
-                smem(RINGS[ring]),
+                smem_b,
             )
         } else {
             (
                 &self.multi_kernels[format],
                 self.multi_blocks[format],
-                smem(RINGS[0]),
+                if format == 2 {
+                    smem_s4(RINGS[0])
+                } else {
+                    smem(RINGS[0])
+                },
             )
         };
         let mut args = KernelArgs::default();

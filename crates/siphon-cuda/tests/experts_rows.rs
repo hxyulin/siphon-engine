@@ -268,6 +268,124 @@ fn rows_are_invariant() -> anyhow::Result<()> {
     Ok(())
 }
 
+struct S4WeightPair {
+    weight: CudaSlice<u8>,
+    scales8: CudaSlice<u8>,
+    scales4: CudaSlice<u8>,
+    scale_base: CudaSlice<u8>,
+    global: CudaSlice<f32>,
+    n: usize,
+    k: usize,
+}
+
+impl S4WeightPair {
+    fn random(stream: &Arc<CudaStream>, n: usize, k: usize, seed: u64) -> anyhow::Result<Self> {
+        let mut random = SplitMix(seed);
+        let weight: Vec<u8> = (0..EXPERTS * n * k / 2).map(|_| random.byte()).collect();
+        let rows = EXPERTS * n;
+        let blocks_per_row = k / 16;
+        let mut scales8 = Vec::with_capacity(rows * blocks_per_row);
+        let mut scales4 = Vec::with_capacity(rows * (blocks_per_row / 2));
+        let mut scale_base = Vec::with_capacity(rows);
+        for _ in 0..rows {
+            let base = 48 + (random.byte() % 32);
+            scale_base.push(base);
+            for _ in 0..(blocks_per_row / 2) {
+                let packed = random.byte();
+                scales4.push(packed);
+                scales8.push(base - (packed & 0x0f));
+                scales8.push(base - (packed >> 4));
+            }
+        }
+        let global: Vec<f32> = (0..EXPERTS)
+            .map(|e| 448.0 * 6.0 * 0.004 * (1.0 + e as f32 / 16.0))
+            .collect();
+        Ok(Self {
+            weight: stream.clone_htod(&weight)?,
+            scales8: stream.clone_htod(&scales8)?,
+            scales4: stream.clone_htod(&scales4)?,
+            scale_base: stream.clone_htod(&scale_base)?,
+            global: stream.clone_htod(&global)?,
+            n,
+            k,
+        })
+    }
+
+    fn as_nvfp4(&self) -> ExpertWeights<'_> {
+        ExpertWeights {
+            format: ExpertFormat::Nvfp4 {
+                global_scale: &self.global,
+                scale_base: None,
+            },
+            weight: &self.weight,
+            scales: &self.scales8,
+            n: self.n,
+            k: self.k,
+        }
+    }
+
+    fn as_nvfp4_s4(&self) -> ExpertWeights<'_> {
+        ExpertWeights {
+            format: ExpertFormat::Nvfp4 {
+                global_scale: &self.global,
+                scale_base: Some(&self.scale_base),
+            },
+            weight: &self.weight,
+            scales: &self.scales4,
+            n: self.n,
+            k: self.k,
+        }
+    }
+}
+
+#[test]
+fn nvfp4_s4_matches_nvfp4_and_is_invariant() -> anyhow::Result<()> {
+    let s = Setup::new()?;
+    let stream = s.stream();
+    let mut sync = stream.alloc_zeros::<u32>(ExpertsRows::sync_len(MAX_ROWS))?;
+    let p13 = S4WeightPair::random(stream, 2 * INTERMEDIATE, HIDDEN, 31)?;
+    let p2 = S4WeightPair::random(stream, HIDDEN, INTERMEDIATE, 37)?;
+    let (w13_8, w2_8) = (p13.as_nvfp4(), p2.as_nvfp4());
+    let (w13_4, w2_4) = (p13.as_nvfp4_s4(), p2.as_nvfp4_s4());
+    let x = common::pseudo_random_bf16(MAX_ROWS * HIDDEN, 41, 1.0, 0.0);
+    let ids = routing_sharing(MAX_ROWS, 43, 3);
+    let run = |w13_w: &ExpertWeights<'_>,
+               w2_w: &ExpertWeights<'_>,
+               m: usize,
+               sync: &mut CudaSlice<u32>|
+     -> anyhow::Result<(Vec<bf16>, Vec<bf16>)> {
+        let x_dev = stream.clone_htod(&x[..m * HIDDEN])?;
+        let ids_dev = stream.clone_htod(&ids[..m * SLOTS])?;
+        let mut act = stream.alloc_zeros::<bf16>(m * SLOTS * INTERMEDIATE)?;
+        let mut out = stream.alloc_zeros::<bf16>(m * SLOTS * HIDDEN)?;
+        s.rows.expert_mlp_rows(
+            stream,
+            &x_dev,
+            &ids_dev,
+            w13_w,
+            w2_w,
+            &mut act,
+            &mut out,
+            sync,
+            GATE_SOFTCAP,
+            UP_SOFTCAP,
+        )?;
+        let sync_left = stream.clone_dtoh(sync)?;
+        assert!(sync_left.iter().all(|&v| v == 0), "sync not reset");
+        Ok((stream.clone_dtoh(&act)?, stream.clone_dtoh(&out)?))
+    };
+    let (ref_act, ref_out) = run(&w13_8, &w2_8, MAX_ROWS, &mut sync)?;
+    for &m in &[1, 2, 3, 4, 8, 9, 16, 24, 32, 33, 48, 64, 128, MAX_ROWS] {
+        let (act, out) = run(&w13_4, &w2_4, m, &mut sync)?;
+        assert!(
+            same(&act, &ref_act[..act.len()]) && same(&out, &ref_out[..out.len()]),
+            "nvfp4_s4 at m = {m} differs from nvfp4 reference"
+        );
+    }
+    eprintln!("nvfp4_s4: bit-identical to nvfp4 for m = 1 to {MAX_ROWS}");
+    Ok(())
+}
+
 /// Relative RMS difference, and the share of values that differ.
 fn compare(label: &str, got: &[bf16], want: &[bf16]) -> f64 {
     let (mut diff, mut norm) = (0f64, 0f64);
