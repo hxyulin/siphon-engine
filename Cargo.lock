@@ -1827,8 +1827,10 @@ dependencies = [
  "anyhow",
  "cudarc",
  "half",
+ "jobserver",
  "safetensors",
  "serde_json",
+ "sha2",
  "siphon-engine",
 ]
 

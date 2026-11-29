@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Prepare and run a checkpoint-free CUDA operator check."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+CUDA = ROOT / "crates/siphon-cuda"
+TEST = "attention"
+CASE = "kernel_check::decode_fp8"
+
+
+def host_digest():
+    """Detect edits that require new launchers while ignoring device sources."""
+    paths = [
+        ROOT / "Cargo.toml",
+        ROOT / "Cargo.lock",
+        ROOT / "pixi.lock",
+        ROOT / "crates/siphon/Cargo.toml",
+        CUDA / "Cargo.toml",
+        CUDA / "build.rs",
+        CUDA / "tests/attention.rs",
+        CUDA / "tests/fixtures/attention.safetensors",
+    ]
+    for directory in (
+        ROOT / "crates/siphon/src",
+        CUDA / "src",
+        CUDA / "build",
+        CUDA / "tests/attention",
+        CUDA / "tests/common",
+    ):
+        paths.extend(directory.rglob("*.rs"))
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        digest.update(str(path.relative_to(ROOT)).encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def prepare(cargo, runner, stamp, digest):
+    command = [
+        cargo, "test", "--locked", "--profile", "iterate", "-p", "siphon-cuda",
+        "--test", TEST, "--no-run", "--message-format=json-render-diagnostics",
+    ]
+    result = subprocess.run(command, cwd=ROOT, check=True, text=True, stdout=subprocess.PIPE)
+    artifact = None
+    for line in result.stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        message = json.loads(line)
+        if (
+            message.get("reason") == "compiler-artifact"
+            and message["target"]["name"] == TEST
+            and "test" in message["target"]["kind"]
+            and message.get("executable")
+        ):
+            artifact = Path(message["executable"])
+    if artifact is None:
+        raise SystemExit("Cargo did not return the attention test executable")
+    available = subprocess.check_output([str(artifact), CASE, "--exact", "--list"], text=True)
+    if f"{CASE}: test" not in available.splitlines():
+        raise SystemExit("The prepared executable does not contain the requested kernel case")
+    if digest != host_digest():
+        raise SystemExit("Host inputs changed during preparation. Run --prepare again.")
+    runner.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=runner.parent) as directory:
+        copy = Path(directory) / "runner"
+        shutil.copy(artifact, copy)
+        os.replace(copy, runner)
+        temporary_stamp = Path(directory) / "digest"
+        temporary_stamp.write_text(digest)
+        os.replace(temporary_stamp, stamp)
+    print(f"Prepared {runner.relative_to(ROOT)} with the current embedded baseline.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operator", choices=["attention"])
+    parser.add_argument("--case", choices=["decode-fp8"], required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare", action="store_true", help="build and freeze the Rust runner and baseline")
+    mode.add_argument("--accuracy", action="store_true", help="allow bit changes within the F64 reference tolerance")
+    parser.add_argument("--cargo", default="cargo", help="Cargo command for --prepare (for example, mbx)")
+    args = parser.parse_args()
+    if os.uname().sysname != "Linux":
+        parser.error("the CUDA runner requires Linux")
+    runner = ROOT / "target/kernel-check" / f"{args.operator}-{args.case}"
+    stamp = runner.with_suffix(".sha256")
+    digest = host_digest()
+    if args.prepare:
+        prepare(args.cargo, runner, stamp, digest)
+        return
+    if not runner.is_file() or not stamp.is_file() or stamp.read_text() != digest:
+        parser.error("missing or stale host runner. Run this command with --prepare first.")
+    env = os.environ.copy()
+    env.pop("SIPHON_KERNEL_CHECK_ACCURACY", None)
+    if args.accuracy:
+        env["SIPHON_KERNEL_CHECK_ACCURACY"] = "1"
+    with tempfile.TemporaryDirectory(prefix="siphon-kernel-check-") as directory:
+        env["SIPHON_KERNEL_CHECK_DIR"] = directory
+        subprocess.run(
+            [str(runner), CASE, "--exact", "--ignored", "--nocapture", "--test-threads=1"],
+            cwd=ROOT, env=env, check=True,
+        )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(error.returncode) from None

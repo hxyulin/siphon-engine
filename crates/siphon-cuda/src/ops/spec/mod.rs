@@ -1,4 +1,4 @@
-//! Speculative decoding helpers (`kernels/spec.cu`): the verify pass's feature taps, its
+//! Speculative decoding helpers (`src/ops/spec/spec.cu`): the verify pass's feature taps, its
 //! greedy acceptance, and the rollback of the sliding rings and conv states that rejected
 //! rows changed.
 //!

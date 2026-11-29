@@ -287,7 +287,7 @@ impl TreeVerifyBuffers {
     }
 }
 
-/// What a verify pass keeps besides a chunk's intermediates (see `kernels/spec.cu`).
+/// What a verify pass keeps besides a chunk's intermediates (see `src/ops/spec/spec.cu`).
 pub(super) struct VerifyBuffers {
     /// Device addresses of every visit's four conv states, in visit order.
     pub states: CudaSlice<u64>,

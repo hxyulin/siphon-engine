@@ -1,4 +1,4 @@
-//! The vision tower's own kernels (`kernels/vision.cu`): embeddings, LayerNorm with the
+//! The vision tower's own kernels (`src/ops/vision/vision.cu`): embeddings, LayerNorm with the
 //! residual update, the attention projections' bias and rotary embedding, bidirectional
 //! attention over one image, and GELU. [`crate::vision::VisionTower`] runs them between
 //! the BF16 or FP8 matrix products.

@@ -20,7 +20,7 @@
 //!
 //! The numerics follow vLLM's draft, which `reference/dspark.py` reproduces in MLX: BF16
 //! weights and activations, F32 accumulation, and rounding where vLLM rounds (see
-//! `kernels/draft.cu`).
+//! `src/ops/draft/draft.cu`).
 
 mod batch;
 pub use batch::MAX_BATCH_DRAFT_SEQS;
@@ -1958,7 +1958,7 @@ impl Draft {
     /// How the verify picks tokens, from the next round on. Greedy (the default) drafts
     /// each step's argmax. A sampling request makes the bundled and DFlash 2 drafts take
     /// the coupled pick: the best of logit / T plus the noise the verify's draw uses for
-    /// the same seed and position (`kernels/race.cuh`). The verify keeps a draft only when
+    /// the same seed and position (`src/ops/include/race.cuh`). The verify keeps a draft only when
     /// it equals the draw, so the output stays the target's draw; the coupled pick is
     /// that draw whenever the draft's logits are close enough to the target's. The
     /// draft ignores the top-k, top-p and min-p filters, so it can propose a token the

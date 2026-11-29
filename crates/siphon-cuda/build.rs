@@ -1,5 +1,5 @@
-//! Compiles every `kernels/*.cu` file to a cubin in `OUT_DIR`, and hashes the cubins into
-//! `SIPHON_KERNELS_HASH`, which the prefix cache's saved files record.
+//! Compiles the CUDA sources listed in `src/ops/cubins.txt` to cubins in `OUT_DIR`.
+//! The prefix cache records the resulting `SIPHON_KERNELS_HASH`.
 //!
 //! Only runs when targeting Linux. Finds `nvcc` through `NVCC`, then `CUDA_HOME`,
 //! then `PATH`. `SIPHON_CUDA_ARCH` overrides the target (`sm_120a` for Blackwell RTX 50-series
@@ -14,7 +14,10 @@
 //! is detected) and disables it on smaller Blackwell GPUs. Always `0` on `sm_89`.
 //! On docs.rs, writes placeholder cubins so rustdoc can check the Linux API without CUDA.
 
-use std::{env, fs, path::PathBuf, process::Command};
+#[path = "build/cubins.rs"]
+mod cubins;
+
+use std::{env, process::Command};
 
 /// Queries the first local GPU's `(compute_cap, name)` via `nvidia-smi`, if available.
 fn detect_local_gpu() -> Option<(String, String)> {
@@ -69,10 +72,10 @@ fn resolve_target(target_linux: bool) -> (String, bool, bool, bool) {
 }
 
 fn main() {
-    println!("cargo::rerun-if-changed=kernels");
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=build/cubins.rs");
+    println!("cargo::rerun-if-changed=build/nvcc.rs");
     for var in [
-        "NVCC",
-        "CUDA_HOME",
         "SIPHON_CUDA_ARCH",
         "SIPHON_CLUSTER16",
         "SIPHON_FAST_MATH",
@@ -96,67 +99,10 @@ fn main() {
     if fast_math {
         println!("cargo::rustc-cfg=fast_math");
     }
-    if !target_linux {
-        println!("cargo::rustc-env=SIPHON_KERNELS_HASH=none");
-        return;
-    }
-
-    let nvcc = match (env::var_os("NVCC"), env::var_os("CUDA_HOME")) {
-        (Some(nvcc), _) => PathBuf::from(nvcc),
-        (None, Some(home)) => PathBuf::from(home).join("bin/nvcc"),
-        (None, None) => PathBuf::from("nvcc"),
+    let hash = if target_linux {
+        cubins::build(&arch, cluster16, fast_math)
+    } else {
+        "none".to_owned()
     };
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-
-    let mut sources: Vec<PathBuf> = fs::read_dir("kernels")
-        .expect("kernels directory exists")
-        .map(|entry| entry.expect("readable kernels entry").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "cu"))
-        .collect();
-    sources.sort();
-
-    if env::var_os("DOCS_RS").is_some() {
-        for source in sources {
-            let name = source.file_stem().expect("kernel file has a name");
-            fs::write(out_dir.join(name).with_extension("cubin"), [])
-                .expect("write documentation cubin placeholder");
-        }
-        println!("cargo::rustc-env=SIPHON_KERNELS_HASH=docsrs");
-        return;
-    }
-
-    // FNV-1a over every cubin's name and bytes.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut fnv = |bytes: &[u8]| {
-        for &b in bytes {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    for source in sources {
-        let stem = source
-            .file_stem()
-            .expect("kernel file has a name")
-            .to_owned();
-        let cubin = out_dir.join(&stem).with_extension("cubin");
-        let mut cmd = Command::new(&nvcc);
-        cmd.args(["-cubin", "-O3", "-std=c++20", "-lineinfo"])
-            .arg(format!("-arch={arch}"))
-            .arg(format!("-DSIPHON_CLUSTER16={}", u8::from(cluster16)))
-            .args(["-I", "kernels"]);
-        if fast_math {
-            cmd.args(["--use_fast_math", "-DSIPHON_FAST_MATH=1"]);
-        }
-        let status = cmd
-            .arg("-o")
-            .arg(&cubin)
-            .arg(&source)
-            .status()
-            .unwrap_or_else(|err| {
-                panic!("running {}: {err}; set NVCC or CUDA_HOME", nvcc.display())
-            });
-        assert!(status.success(), "nvcc failed on {}", source.display());
-        fnv(stem.as_encoded_bytes());
-        fnv(&fs::read(&cubin).expect("nvcc wrote the cubin"));
-    }
-    println!("cargo::rustc-env=SIPHON_KERNELS_HASH={hash:016x}");
+    println!("cargo::rustc-env=SIPHON_KERNELS_HASH={hash}");
 }

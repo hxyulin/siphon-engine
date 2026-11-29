@@ -1,4 +1,4 @@
-//! The DSpark draft's small kernels (`kernels/draft.cu`): the tap mix, norms, RoPE, the
+//! The DSpark draft's small kernels (`src/ops/draft/draft.cu`): the tap mix, norms, RoPE, the
 //! draft cache, block attention, the Markov head and the LM-head fold. The products run
 //! through [`crate::ops::linear::Linear`]. [`crate::draft::Draft`] puts them together.
 
@@ -254,7 +254,7 @@ struct DflashCommit {
 }
 
 /// Kernel parameter of `draft_dflash_commit_rope_store_batch`, as `DflashBatchCommit` in
-/// `kernels/draft.cu`.
+/// `src/ops/draft/draft.cu`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct DflashBatchCommit {
@@ -553,7 +553,7 @@ impl ArgmaxPartials {
 /// 16-candidate selector when sampling is active (offline study optimum across T=0.6..1.0).
 pub const DEFAULT_DRAFT_TEMP_SCALE: f32 = 0.85;
 
-/// Words of a draft's race buffer, `race::DraftRace` in `kernels/race.cuh`:
+/// Words of a draft's race buffer, `race::DraftRace` in `src/ops/include/race.cuh`:
 /// `[temperature, seed_lo, seed_hi, top_k, top_p, min_p, temp_scale, pad]`.
 /// Temperature 0 drafts greedily.
 pub const RACE_WORDS: usize = 8;
@@ -596,7 +596,7 @@ pub fn race_words_sampling(
     ]
 }
 
-/// What one Markov step's coupled pick reads (`StepRace` in `kernels/draft.cu`): the
+/// What one Markov step's coupled pick reads (`StepRace` in `src/ops/draft/draft.cu`): the
 /// draft's race buffer, the round's control, from which the kernel finds the anchor's
 /// position, and the step, 0 for the first draft.
 #[derive(Clone, Copy)]

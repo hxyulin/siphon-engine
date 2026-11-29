@@ -22,6 +22,10 @@ siphon.workspace = true
 safetensors.workspace = true
 serde_json.workspace = true
 
+[build-dependencies]
+jobserver = "0.1"
+sha2.workspace = true
+
 [dev-dependencies]
 siphon.workspace = true
 

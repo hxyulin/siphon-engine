@@ -20,13 +20,13 @@ Before rebuilding the whole Rust crate, iterate on a single `.cu` file directly 
 ```sh
 # Check sm_120a register count, spills (lmem/stack), SMEM, and barriers
 pixi run nvcc -cubin -O3 -std=c++20 -lineinfo -arch=sm_120a \
-  -I crates/siphon-cuda/kernels --ptxas-options=-v \
-  crates/siphon-cuda/kernels/<file>.cu -o /tmp/test.cubin
+  -I crates/siphon-cuda/src/ops/include --ptxas-options=-v \
+  crates/siphon-cuda/src/ops/<group>/<file>.cu -o /tmp/test.cubin
 
 # Check sm_89 compilation of the same file (must compile with 0 warnings/errors)
 pixi run nvcc -cubin -O3 -std=c++20 -lineinfo -arch=sm_89 \
-  -I crates/siphon-cuda/kernels \
-  crates/siphon-cuda/kernels/<file>.cu -o /tmp/test_sm89.cubin
+  -I crates/siphon-cuda/src/ops/include \
+  crates/siphon-cuda/src/ops/<group>/<file>.cu -o /tmp/test_sm89.cubin
 
 # Disassemble SASS (`cuobjdump` is not in pixi.toml; invoke via pixi exec)
 pixi exec --spec cuda-cuobjdump=13.5 cuobjdump -sass /tmp/test.cubin

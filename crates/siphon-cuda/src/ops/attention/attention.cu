@@ -68,7 +68,7 @@ constexpr int kWarpDims = kHeadDim / kWarps;
 // grid's split count at or below this.
 constexpr int kMaxSplits = 64;
 // Split rows for the all-8-KV-heads contiguous streaming NVFP4 decode kernel
-// (`MAX_WIDE_SPLITS` in src/ops/attention.rs), 1 CTA/SM with 32-key double-buffered tiles.
+// (`MAX_WIDE_SPLITS` in src/ops/attention/mod.rs), 1 CTA/SM with 32-key double-buffered tiles.
 constexpr int kMaxWideSplits = 256;
 constexpr int kWideWarps = kKvHeads;
 constexpr int kWideThreads = kWideWarps * 32;

@@ -1,4 +1,4 @@
-//! Matrix-vector products with NVFP4 (E2M1) weights for decode (`kernels/linear_nvfp4.cu`).
+//! Matrix-vector products with NVFP4 (E2M1) weights for decode (`src/ops/linear_nvfp4/linear_nvfp4.cu`).
 //!
 //! [`LinearNvfp4::quantize`] / [`LinearNvfp4::quantize_any`] turn a BF16 weight into an
 //! [`Nvfp4Matrix`]: packed E2M1 pairs, one E4M3 block scale per 16 values (Four Over Six by

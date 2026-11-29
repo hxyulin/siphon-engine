@@ -3,9 +3,10 @@
 
 Development often happens on macOS with builds/tests/benchmarks synced to a Linux GPU host.
 
+- **Default to the main checkout on the remote host** when working independently. Use a separate worktree only when the user asks.
 - **Use `scripts/remote.sh`** (handles `rsync`, remote `fish` shells, `PATH`, `pixi run`, env forwarding, and optional `--lock <file>`):
   ```sh
-  scripts/remote.sh [--no-sync] [--lock /tmp/gpu.lock] <host> <remote-dir> <cmd...>
+  scripts/remote.sh [--checkout | --no-sync] [--lock /tmp/gpu.lock] <host> <remote-dir> <cmd...>
   ```
 - **If running manual `ssh` commands:**
   - Always pipe into **`ssh -o BatchMode=yes <host> 'bash -s' <<'EOF'`** — remote login shells may be `fish`, which breaks bash heredocs, `$'...'`, `$|`, and `${...}`.
@@ -13,7 +14,7 @@ Development often happens on macOS with builds/tests/benchmarks synced to a Linu
   - Always invoke CUDA tools through **`pixi run`** (`pixi run cargo ...`, `pixi run nvcc ...`, `pixi run nsys ...`, `pixi run ncu ...`). Never assume `/usr/local/cuda/bin` or global `nsys`/`nvcc` exists on `PATH`.
   - `cuobjdump` is not in `pixi.toml`; run it via `pixi exec --spec cuda-cuobjdump=13.5 cuobjdump ...` (matching CUDA 13.5).
 - **Never copy or symlink `.pixi/` between directories.** Pixi environments are non-relocatable (`the environment directory has moved`). Always exclude `.pixi`, `/target`, `/target-sm89`, `/target-c0`, and `/.git` when `rsync`ing.
-- **Remote synced directories have no `.git`.** Run all `git` commands locally, never on the remote synced copy.
+- **Use `--checkout` for real remote Git worktrees.** By default the script syncs local edits into a dedicated mirror directory. Give each local worktree its own mirror and keep benchmark artifacts outside it because the mirror uses `rsync --delete`. `--no-sync` reuses an existing mirror.
 - **Serialize GPU workloads** with `flock /tmp/gpu.lock ...` when multiple agents or jobs share a GPU.
 
 ## Running Tests Without OOM or Silent Skips

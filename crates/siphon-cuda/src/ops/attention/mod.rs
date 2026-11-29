@@ -1,4 +1,4 @@
-//! Decode attention with relative bias, sinks and KV caches (`kernels/attention.cu`).
+//! Decode attention with relative bias, sinks and KV caches (`src/ops/attention/attention.cu`).
 //!
 //! Every Inkling layer has 24 query heads, 8 KV heads of width 128 and 16-wide relative
 //! states. A decode step for one layer is:
@@ -1311,12 +1311,27 @@ impl Attention {
     /// # Errors
     ///
     /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
+    pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
+        // SAFETY: the embedded cubin is built with this crate's target and kernel ABI.
+        unsafe { Self::load_cubin(ctx, cubin!("attention")) }
+    }
+
+    /// Loads an externally compiled attention cubin for operator verification.
+    ///
+    /// # Safety
+    ///
+    /// Every entry point must implement the matching attention kernel ABI, launch
+    /// contract, and buffer access rules for this crate's CUDA build configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the module or a required entry point cannot be loaded.
     #[expect(
         clippy::too_many_lines,
         reason = "loads all attention, packed-prefill, and adaptive split-K kernel entry points"
     )]
-    pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "attention", cubin!("attention"))?;
+    pub unsafe fn load_cubin(ctx: &Arc<CudaContext>, bytes: &[u8]) -> anyhow::Result<Self> {
+        let module = load_module(ctx, "attention", bytes)?;
         let rows_function = |name: &str, smem: u32| -> anyhow::Result<CudaFunction> {
             let function = module.load_function(name)?;
             function.set_attribute(

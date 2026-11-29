@@ -1,4 +1,4 @@
-//! Matrix-vector and matrix-matrix products with BF16 weights (`kernels/linear.cu`).
+//! Matrix-vector and matrix-matrix products with BF16 weights (`src/ops/linear/linear.cu`).
 //!
 //! One launch runs a batch of products that share the input length `k`, each with its own
 //! weight, input and output. The runner batches the projections of one layer input this

@@ -5,7 +5,7 @@
 //! The exceptions, with their causes:
 //! - Scores and softmax weights pass through Apple's hardware exp2, which is one ulp above
 //!   the correctly rounded value for 36% of its table entries. The kernels use the correctly
-//!   rounded value (see `apple_exp2` in `kernels/routing.cu`), so routing weights and depth
+//!   rounded value (see `apple_exp2` in `src/ops/routing/routing.cu`), so routing weights and depth
 //!   attention outputs can be off by an ulp of the weight.
 //! - MLX's GEMM for two or more router rows sums in an unknown order.
 

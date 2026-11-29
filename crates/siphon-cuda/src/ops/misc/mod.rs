@@ -1,4 +1,4 @@
-//! Message-gate combine, casts and argmax (`kernels/misc.cu`).
+//! Message-gate combine, casts and argmax (`src/ops/misc/misc.cu`).
 
 use std::sync::Arc;
 

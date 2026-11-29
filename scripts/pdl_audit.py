@@ -644,7 +644,7 @@ def audit_kernel(k: Kernel) -> tuple[list[LoadReport], list[LoadReport]]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--kernels", default="crates/siphon-cuda/kernels")
+    ap.add_argument("--kernels", default="crates/siphon-cuda/src/ops")
     ap.add_argument("--arch", default=os.environ.get("SIPHON_CUDA_ARCH", "sm_120a"))
     ap.add_argument(
         "--cluster16",
@@ -663,7 +663,10 @@ def main() -> int:
     args = ap.parse_args()
 
     kdir = Path(args.kernels)
-    all_sources = sorted(kdir.glob("*.cu"))
+    include = kdir / "include"
+    if not include.is_dir():
+        include = kdir
+    all_sources = sorted(kdir.rglob("*.cu"))
     by_file_key = {}
     for src in all_sources:
         by_file_key[src.name] = src
@@ -692,7 +695,7 @@ def main() -> int:
             f"-arch={args.arch}",
             f"-DSIPHON_CLUSTER16={args.cluster16}",
             "-I",
-            str(kdir),
+            str(include),
         ]
         run(["nvcc", "-cubin", "-O3", "-lineinfo", *flags, "-o", str(cubin), str(src)])
         sigs = kernel_signatures(run(["nvcc", "-E", *flags, str(src)]))

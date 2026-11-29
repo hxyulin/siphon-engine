@@ -17,6 +17,8 @@
 #![cfg(target_os = "linux")]
 
 mod common;
+#[path = "attention/kernel_check.rs"]
+mod kernel_check;
 
 use std::sync::{Arc, OnceLock};
 
@@ -580,15 +582,17 @@ fn run_decode(
     Ok(())
 }
 
-/// Runs the fixture's case through the kernels and compares each checked position with MLX
-/// and with the F64 reference.
-fn check_fixture(setup: &Setup, case: &str, cache: KvCache) -> anyhow::Result<()> {
+/// Runs the fixture's case through the launchers and inspects each checked position.
+fn run_fixture(
+    setup: &Setup,
+    case: &str,
+    cache: KvCache,
+    check: impl FnMut(usize, &Query, &HostCache, &[bf16]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let fixture = &setup.fixture;
     let (k, _) = fixture.bf16("k")?;
     let (v, _) = fixture.bf16("v")?;
     let checks = setup.checks()?;
-    let window = cache.window();
-    let format = cache.format();
     run_decode(
         &setup.gpu,
         &setup.attention,
@@ -606,34 +610,41 @@ fn check_fixture(setup: &Setup, case: &str, cache: KvCache) -> anyhow::Result<()
                 sinks: fixture.bf16(&format!("{prefix}.sinks"))?.0,
             }))
         },
-        |position, query, host, got| {
-            let prefix = format!("{case}.{position}");
-            let (want, magnitude) = reference(query, &host.keys, &host.values, window, position);
-            assert_within(
-                &format!("{prefix} vs F64"),
-                got,
-                &want,
-                &magnitude,
-                F32_ERROR,
-            );
-            if format == KvFormat::Fp8 {
-                let (exact, _) = reference(
-                    query,
-                    &host.exact_keys,
-                    &host.exact_values,
-                    window,
-                    position,
-                );
-                report_quantization_error(&prefix, got, &exact);
-                return Ok(());
-            }
-            let (mlx, _) = fixture.bf16(&format!("{prefix}.out"))?;
-            let mlx: Vec<f64> = mlx.iter().map(|x| x.to_f64()).collect();
-            let relative = F32_ERROR + MLX_PARTIAL_ERROR;
-            assert_within(&format!("{prefix} vs MLX"), got, &mlx, &magnitude, relative);
-            Ok(())
-        },
+        check,
     )
+}
+
+/// Compares the fixture's outputs with MLX and with the F64 reference.
+fn check_fixture(setup: &Setup, case: &str, cache: KvCache) -> anyhow::Result<()> {
+    let window = cache.window();
+    let format = cache.format();
+    run_fixture(setup, case, cache, |position, query, host, got| {
+        let prefix = format!("{case}.{position}");
+        let (want, magnitude) = reference(query, &host.keys, &host.values, window, position);
+        assert_within(
+            &format!("{prefix} vs F64"),
+            got,
+            &want,
+            &magnitude,
+            F32_ERROR,
+        );
+        if format == KvFormat::Fp8 {
+            let (exact, _) = reference(
+                query,
+                &host.exact_keys,
+                &host.exact_values,
+                window,
+                position,
+            );
+            report_quantization_error(&prefix, got, &exact);
+            return Ok(());
+        }
+        let (mlx, _) = setup.fixture.bf16(&format!("{prefix}.out"))?;
+        let mlx: Vec<f64> = mlx.iter().map(|x| x.to_f64()).collect();
+        let relative = F32_ERROR + MLX_PARTIAL_ERROR;
+        assert_within(&format!("{prefix} vs MLX"), got, &mlx, &magnitude, relative);
+        Ok(())
+    })
 }
 
 #[test]

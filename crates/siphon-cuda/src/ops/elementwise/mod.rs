@@ -1,5 +1,5 @@
 //! Embedding gather, activations, gates, residual adds and the logit softcap
-//! (`kernels/elementwise.cu`).
+//! (`src/ops/elementwise/elementwise.cu`).
 
 use std::sync::Arc;
 

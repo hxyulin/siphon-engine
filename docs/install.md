@@ -27,7 +27,35 @@ pixi run cargo build --release -p siphon-cli
 target/release/siphon serve "$MODEL_DIR"
 ```
 
+For edit-to-benchmark work, use the optimized incremental Rust profile:
+
+```sh
+pixi run cargo build --profile iterate -p siphon-cuda --bin bench
+target/iterate/bench "$MODEL_DIR" --contexts 0 --steps 20
+```
+
+Cargo reuses Rust code across edits in this profile. The CUDA build reuses cubins per translation unit. A CUDA source edit rebuilds its own cubin, and a header edit rebuilds the cubins that include it. Use the release profile for final performance measurements.
+
 When cross-compiling without the target GPU attached, set `SIPHON_CUDA_ARCH=sm_89` for Ada (RTX 40-series) or `SIPHON_CLUSTER16=0` for non-GB202 Blackwell (RTX 5080 / 5070 Ti / 5070). See the [hardware recipes](recipes.md) for launch options and [the engine notes](engine.md#rtx-4090-sm_89) for kernel differences.
+
+### Remote CUDA development
+
+Keep a base clone on the GPU host. From that clone, use Worktrunk to create a persistent branch worktree and install its Pixi environment:
+
+```sh
+wt switch --create cuda-dev --base main --no-cd --execute pixi -- install --locked
+```
+
+From the local clone, use the remote worktree's path to build with its sources:
+
+```sh
+scripts/remote.sh --checkout gpu-box dev/siphon-engine.cuda-dev \
+  cargo build --profile iterate -p siphon-cuda --bin bench
+```
+
+The checkout mode records the remote worktree's commit in the build. Each worktree has its own `.pixi` environment and reuses Pixi's package cache. Where `mbx` is installed, use `mbx` in place of `cargo` and let it manage Cargo build artifacts.
+
+To run uncommitted local edits remotely, omit `--checkout` and give each local worktree its own mirror path. Keep benchmark output outside the mirror, which removes files absent from the local workspace. Use `--no-sync` to rerun against an existing mirror.
 
 ## Apple Silicon
 
@@ -59,6 +87,19 @@ Run `siphon completions --help` for the supported shells. The commands below loa
 
 ## CUDA benchmarks and tests
 
+### Check a kernel edit
+
+On the CUDA host, prepare the attention runner from a known-good version of the kernel. Then edit the CUDA source and run the selected case:
+
+```sh
+pixi run scripts/kernel-check attention --case decode-fp8 --prepare
+flock /tmp/gpu.lock pixi run scripts/kernel-check attention --case decode-fp8
+```
+
+The FP8 decode case compiles only `attention.cu` and runs the existing attention fixture through the Rust launchers. It compares the BF16 output against the prepared cubin and checks the independent F64 reference. Use `--accuracy` when the arithmetic is expected to change and the F64 tolerance is the contract. Rerun `--prepare` after changing Rust launchers or the CUDA build configuration. Where `mbx` is available, pass `--cargo mbx` to the preparation command.
+
+### Model tests and benchmarks
+
 Set `CAPTURE` to an MLX-LM reference capture for commands that take a prompt.
 
 ```sh
@@ -76,7 +117,7 @@ target/release/bench "$MODEL_DIR" --batch 1,2,4,8 --prompt "$CAPTURE" --contexts
 | --- | --- |
 | [`crates/siphon`](../crates/siphon) (`siphon-engine`) | Config parsing, the memory-mapped safetensors checkpoint and GPU memory planning |
 | [`crates/siphon-cli`](../crates/siphon-cli) | The `siphon` command, HTTP server, terminal memory planner, and shell completions |
-| [`crates/siphon-cuda`](../crates/siphon-cuda) | Kernels (`kernels/*.cu`), their Rust launchers (`src/ops`), the model, the drafts and speculation, and the `bench`, `eval`, `parity` and `dspark` binaries |
+| [`crates/siphon-cuda`](../crates/siphon-cuda) | Paired CUDA sources and Rust launchers (`src/ops`), the model, the drafts and speculation, and the `bench`, `eval`, `parity` and `dspark` binaries |
 | [`crates/siphon-mlx`](../crates/siphon-mlx) | Baseline token generation through an MLX-LM worker on Apple Silicon |
 | [`reference`](../reference) | MLX-LM captures and kernel fixtures, run on a Mac with uv |
 | [`scripts`](../scripts) | Remote sync, the PDL read-order audit and profiling scripts |

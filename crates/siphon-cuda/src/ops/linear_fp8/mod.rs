@@ -1,4 +1,4 @@
-//! Matrix-vector products with FP8 E4M3 weights for decode (`kernels/linear_fp8.cu`).
+//! Matrix-vector products with FP8 E4M3 weights for decode (`src/ops/linear_fp8/linear_fp8.cu`).
 //!
 //! [`LinearFp8::quantize`] turns a BF16 weight into an [`Fp8Matrix`]: E4M3 values with one
 //! F32 scale per row, `amax / 448`. [`LinearFp8::gemv`] then runs a batch of products
@@ -7,7 +7,7 @@
 //! whether a launch overlaps the previous kernel, as for the BF16 GEMV.
 //!
 //! For prefill, [`LinearFp8::gemm`] runs matrix products `out = x @ weight^T` on FP8 tensor
-//! cores, with `x` quantized to MXFP8 first (see `kernels/linear_fp8.cu`).
+//! cores, with `x` quantized to MXFP8 first (see `src/ops/linear_fp8/linear_fp8.cu`).
 
 use std::sync::Arc;
 

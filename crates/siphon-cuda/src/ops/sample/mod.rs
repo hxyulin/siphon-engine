@@ -1,4 +1,4 @@
-//! Picking each row's next token from its logits (`kernels/sample.cu`): greedy, or one
+//! Picking each row's next token from its logits (`src/ops/sample/sample.cu`): greedy, or one
 //! draw from vLLM's filtered distribution, seeded by the row's seed and position.
 
 use std::sync::Arc;

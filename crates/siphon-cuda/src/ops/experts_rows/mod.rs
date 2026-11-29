@@ -1,4 +1,4 @@
-//! The expert MLP of 1 to 256 rows (`kernels/experts_rows.cu`).
+//! The expert MLP of 1 to 256 rows (`src/ops/experts_rows/experts_rows.cu`).
 //!
 //! [`ExpertsRows::expert_mlp_rows`] runs, for every (row, slot) pair, the routed expert's
 //! `w13`, the softcapped SwiGLU and `w2`, as [`crate::ops::experts::Experts::expert_mlp`]

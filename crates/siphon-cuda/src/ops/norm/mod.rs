@@ -1,4 +1,4 @@
-//! RMS normalization and L2 clipping (`kernels/norm.cu`).
+//! RMS normalization and L2 clipping (`src/ops/norm/norm.cu`).
 
 use std::sync::Arc;
 

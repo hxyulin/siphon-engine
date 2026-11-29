@@ -1,4 +1,4 @@
-//! Causal short convolutions with a carried conv state (`kernels/conv.cu`).
+//! Causal short convolutions with a carried conv state (`src/ops/conv/conv.cu`).
 //!
 //! Both ops process the rows of one sequence and update `state` in place to the
 //! last three rows of the conv window, so a decode step continues where the

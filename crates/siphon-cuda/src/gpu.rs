@@ -954,7 +954,7 @@ impl<T> DeviceOut<T> for ArenaSlice<T> {
     }
 }
 
-/// Bytes of the cubin that `build.rs` compiled from `kernels/<name>.cu`.
+/// Bytes of the cubin that `build.rs` compiled from the matching source listed in `src/ops/cubins.txt`.
 macro_rules! cubin {
     ($name:literal) => {
         include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cubin"))
@@ -1043,7 +1043,7 @@ impl KernelArgs {
 
     /// Launches `func` with programmatic stream serialization, so it may start before the
     /// previous kernel on `stream` finishes. The kernel must call `pdl_wait()` from
-    /// `kernels/pdl.cuh` before it reads anything an earlier kernel writes. The `sm_89`
+    /// `src/ops/include/pdl.cuh` before it reads anything an earlier kernel writes. The `sm_89`
     /// build launches without it, since Ada has no programmatic dependent launch.
     ///
     /// # Safety

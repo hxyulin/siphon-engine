@@ -173,7 +173,7 @@ The next token after the prompt is the same in every case. An engine's image fea
 
 `siphon_cuda::vision::VisionTower` runs the encoder, the merge and the projector on the GPU. `VisionTower::load(&gpu, &checkpoint, VisionFormat::Bf16)` uploads `model.visual.*`; BF16 is the only format (see [FP8, tried and removed](#fp8-tried-and-removed)). `encode(&PreparedImage)` enqueues one image on the model's stream and returns its embeddings, BF16 `[tokens, 2304]`, ready to overwrite the placeholder rows.
 
-Each step and what runs it (kernels in `crates/siphon-cuda/kernels/vision.cu`):
+Each step and what runs it (kernels in `crates/siphon-cuda/src/ops/vision/vision.cu`):
 
 | Step | Kernel |
 | --- | --- |

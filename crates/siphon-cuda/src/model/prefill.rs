@@ -3261,7 +3261,7 @@ impl Ctx {
     /// In the verify scratch, the chunk is a verify pass instead: it backs up the ring
     /// slots it will overwrite, records each visit's conv inputs while leaving conv states
     /// untouched, and ends with every row's logits and greedy token, the acceptance and the
-    /// in-place rollback (see `kernels/spec.cu`). The decode scratch is left alone.
+    /// in-place rollback (see `src/ops/spec/spec.cu`). The decode scratch is left alone.
     ///
     /// In the batch scratch, the chunk is a batched step instead: row r is the next token of
     /// its own sequence, whose caches, conv states and position the batch's state tables

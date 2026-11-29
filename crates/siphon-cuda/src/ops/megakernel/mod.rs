@@ -1,4 +1,4 @@
-//! PDL-native fused & low-latency `B = 1` decode kernels (`kernels/megakernel.cu`).
+//! PDL-native fused & low-latency `B = 1` decode kernels (`src/ops/megakernel/megakernel.cu`).
 //!
 //! 1. `depth_gate_mlp_zerogather_fp8_2304` & `depth_gate_pre_zerogather_fp8_2304`: 16-CTA
 //!    zero-gather FP8 depth-gate clusters eliminating the 512-store gather DSMEM hop and
@@ -99,7 +99,7 @@ impl MegaAttnScratch {
     }
 }
 
-/// Loaded `kernels/megakernel.cu` module and device capability flag.
+/// Loaded `src/ops/megakernel/megakernel.cu` module and device capability flag.
 #[derive(Debug)]
 pub struct Megakernel {
     depth_gate_mlp_zg_fp8: CudaFunction,

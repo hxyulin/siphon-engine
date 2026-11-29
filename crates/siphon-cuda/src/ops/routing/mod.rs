@@ -1,4 +1,4 @@
-//! MoE expert routing and depth attention (`kernels/routing.cu`).
+//! MoE expert routing and depth attention (`src/ops/routing/routing.cu`).
 
 use std::{mem::size_of, sync::Arc};
 

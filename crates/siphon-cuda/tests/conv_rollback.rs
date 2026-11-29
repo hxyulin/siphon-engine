@@ -1,7 +1,7 @@
 //! GPU parity tests for zero-backup in-place `conv_rollback` and `conv_rollback_batch`
-//! (`kernels/spec.cu`) and the verify-mode state preservation in
+//! (`src/ops/spec/spec.cu`) and the verify-mode state preservation in
 //! `moe_conv_residual_step_rows_2304` and `moe_conv_residual_batch_verify_2304`
-//! (`kernels/conv.cu`).
+//! (`src/ops/conv/conv.cu`).
 //!
 //! Asserts 0-ULP bit-exact parity against a CPU reference across every `accepted` in `0..8`.
 

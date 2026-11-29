@@ -39,3 +39,7 @@ missing_panics_doc = "allow"
 
 [profile.release]
 debug = "line-tables-only"
+
+[profile.iterate]
+inherits = "release"
+incremental = true

@@ -1,4 +1,4 @@
-//! Launchers for the kernels in `kernels/`, one module per `.cu` file.
+//! CUDA operators grouped alongside the device code they launch.
 //!
 //! These operators take device buffers and enqueue work on the supplied CUDA stream.
 //! Their layouts use elements unless marked as bytes. Keep the buffers on the same
@@ -30,7 +30,7 @@ use anyhow::{Context as _, ensure};
 use cudarc::driver::CudaViewMut;
 
 /// Quantized activation layout written by fused norm-quant epilogues
-/// (`kernels/quant_epilogue.cuh`).
+/// (`src/ops/include/quant_epilogue.cuh`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuantFormat {
     /// Natural MXFP8: E4M3 values `[rows, k]` and UE8M0 block scales `[rows, k / 32]`.
