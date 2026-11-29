@@ -3118,10 +3118,14 @@ impl Ctx {
             },
             prefer_wide: wide_fp4,
         };
+        // On Ada (`sm_89`), 128-thread `decode_step_fp8` fits 2 CTAs/SM (32 splits = 256 CTAs =
+        // 1 wave of 1-tile splits) and beats 384-thread `decode_step_wg3_split_fp8` (1 CTA/SM,
+        // 16 splits = 2 tiles/CTA) on full 2048-token sliding windows (6.9 us vs 10.0 us), while
+        // `decode_step_wg3_split_*` still wins at `short_ctx` (`pos < 256`, 4 splits = 32 CTAs).
         let mega_splits = if use_mega {
             if short_ctx {
                 Some(megakernel::SHORT_ATTN_SPLITS)
-            } else if sliding {
+            } else if sliding && !cfg!(sm89) {
                 Some(self.kernels.megakernel.sliding_attn_splits())
             } else {
                 None

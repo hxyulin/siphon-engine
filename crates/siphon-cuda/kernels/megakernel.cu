@@ -1,15 +1,17 @@
-// PDL-native fused & low-latency B=1 decode kernels for Inkling 2 Mini on Blackwell (sm_120a).
+// PDL-native fused & low-latency B=1 decode kernels for Inkling 2 Mini on Blackwell (sm_120a)
+// and Ada (sm_89).
 //
 // Preserves full Blackwell Programmatic Dependent Launch (PDL) overlap and concurrent
 // side-stream `prefetch_l2_paced` while slashing per-visit latency across all 48 visits:
 //   1. `depth_gate_mlp_zerogather_fp8_2304` & `depth_gate_pre_zerogather_fp8_2304` (16-CTA
-//      cluster, 288 threads/CTA, 0 spills):
+//      cluster on GB202, global mailbox fallback on non-GB202 / sm_89; 288 threads/CTA, 0 spills):
 //      Eliminates the 512-store `gather` DSMEM hop + `gather_barrier` + explicit `conv_state`
 //      cluster barrier, swizzles `x_down` SMEM bank-conflict-free via warp-pair shuffles, and
 //      pre-converts FP8 gate weights to F16x2 before `pdl_wait()`.
-//   2. `depth_attn_c4_{pre,conv}_2304` (4-CTA cluster, 160 threads/CTA, 0 spills):
+//   2. `depth_attn_c4_{pre,conv}_2304` (4-CTA cluster, 160 threads/CTA on sm_120a) and
+//      `depth_attn_c1_{pre,conv}_2304` (1-CTA, 576 threads/CTA, zero mailboxes on sm_89):
 //      Replaces the 1-CTA 288-thread `depth_attention_step_2304` bottleneck across all 48
-//      single-row visits (23 pre-attn + 24 post-attn conv+residual+DA + 1 final) with 4x
+//      single-row visits (23 pre-attn + 24 post-attn conv+residual+DA + 1 final) with high
 //      parallel L2 bandwidth, low register pressure, and Blackwell-tuned PDL ordering (`wait`
 //      before `trigger` on pre-attn so side-stream `prefetch_l2_paced` is never starved;
 //      `trigger` before `wait` on post-attn conv for full `moe_router_step_2304` preload).
@@ -19,8 +21,6 @@
 //      split-K combine with per-WG constant barriers (`bar.sync 1/2/3, 128`), uses compact
 //      dead-CTA-free split grids (32 CTAs for `pos < 256`, 128 CTAs 1-wave for sliding
 //      windows), tight partial-tile score/V bounds, and a zero-`cp.async` `n == 1` fast path.
-//
-// Compiles cleanly on sm_89 (traps if invoked; gated off in Rust on sm_89).
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -54,8 +54,6 @@ constexpr int kGateSteps = kGateRank / (4 * kLanesPerRow);    // 4
 constexpr int kChPerBlock = kHidden / kGateCluster;           // 144
 
 constexpr float kShortConvDivisor = static_cast<float>(2.23606797749979);
-
-#if !SIPHON_SM89
 
 __device__ __forceinline__ float fadd(float a, float b) {
 #if SIPHON_FAST_MATH
@@ -166,11 +164,13 @@ __device__ __forceinline__ float warp_transpose_sum32_exact(float (&v)[32]) {
     return v[0];
 }
 
+#if !SIPHON_SM89
 __device__ __forceinline__ uint32_t cluster_rank() {
     uint32_t r;
     asm("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
     return r;
 }
+#endif
 
 __device__ __forceinline__ uint32_t gate_cluster_rank() {
 #if SIPHON_CLUSTER16
@@ -181,7 +181,7 @@ __device__ __forceinline__ uint32_t gate_cluster_rank() {
 }
 
 #if !SIPHON_CLUSTER16
-// Per-block mailboxes for depth_gate_zerogather_fp8_run on non-GB202 Blackwell dies
+// Per-block mailboxes for depth_gate_zerogather_fp8_run on non-GB202 Blackwell dies & sm_89
 // (3 gates x 16 blocks, 24 KiB covers the full ~21.4 KiB static SMEM frame).
 __device__ sm89::Mailboxes<3 * kGateCluster, 24576> mega_gate_mail;
 #endif
@@ -190,6 +190,7 @@ __device__ __forceinline__ uint32_t smem_addr(const void* p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
 
+#if !SIPHON_SM89
 __device__ __forceinline__ uint32_t cluster_addr(uint32_t addr, uint32_t rank) {
     uint32_t out;
     asm("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(out) : "r"(addr), "r"(rank));
@@ -206,6 +207,7 @@ __device__ __forceinline__ void mbarrier_wait_parity0(uint32_t barrier) {
         " @!p bra wait;\n}" ::"r"(barrier)
         : "memory");
 }
+#endif
 
 __device__ __forceinline__ float bf16_lo(uint32_t pair) { return __uint_as_float(pair << 16); }
 __device__ __forceinline__ float bf16_hi(uint32_t pair) { return __uint_as_float(pair & 0xffff0000u); }
@@ -391,10 +393,13 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
         forget_scale[half] = forget_sc[rows[half]];
         gain_scale[half] = gain_sc[rows[half]];
         nw[half] = __bfloat162float(norm_weight[rows[half]]);
+#if !SIPHON_SM89
         if (sub == 0) {
             prefetch_l2(m + rows[half]);
         }
+#endif
     }
+#if !SIPHON_SM89
     if ((t & 7) == 0) {
         prefetch_l2(input_msg + 8 * t);
         for (int i = 0; i < nb; ++i) {
@@ -420,6 +425,7 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
             }
         }
     }
+#endif
 
     pdl_trigger();
     pdl_wait();
@@ -762,12 +768,17 @@ __device__ __forceinline__ void depth_attn_fast_run(
     const int t = threadIdx.x;
     const int lane = t & 31;
     const int warp = t >> 5;
+#if SIPHON_SM89
+    const uint32_t rank = 0u;
+#else
     const uint32_t rank = (kCluster > 1) ? cluster_rank() : 0u;
+#endif
     const bool active = (kActive == kThreads) || (t < kActive);
     const int col = int(rank) * kColsPerCta + 4 * t;
 
-    const uint32_t bar0 = smem_addr(&mail.arrived[0]);
-    const uint32_t bar1 = smem_addr(&mail.arrived[1]);
+    const uint32_t bar0 = (kCluster > 1) ? smem_addr(&mail.arrived[0]) : 0u;
+    const uint32_t bar1 = (kCluster > 1) ? smem_addr(&mail.arrived[1]) : 0u;
+#if !SIPHON_SM89
     if constexpr (kCluster > 1) {
         if (t == 0) {
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(bar0) : "memory");
@@ -780,6 +791,10 @@ __device__ __forceinline__ void depth_attn_fast_run(
         }
         asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     }
+#else
+    (void)bar0;
+    (void)bar1;
+#endif
 
     // Preload read-only weights before `pdl_wait()`.
     float q0[4] = {};
@@ -803,6 +818,7 @@ __device__ __forceinline__ void depth_attn_fast_run(
             ct0 = cw[0];
             ct1 = cw[1];
         }
+#if !SIPHON_SM89
         if ((t & 7) == 0) {
             for (int i = 0; i < nb; ++i) prefetch_l2(blocks + size_t(i) * kHidden + col);
             if constexpr (kConvResidual) {
@@ -817,6 +833,7 @@ __device__ __forceinline__ void depth_attn_fast_run(
                 if (conv_hidden != nullptr) prefetch_l2(conv_hidden + col);
             }
         }
+#endif
     }
 
     // On post-attn conv (`kConvResidual`), successor is 16-CTA `moe_router_step_2304` (no
@@ -900,6 +917,7 @@ __device__ __forceinline__ void depth_attn_fast_run(
                 for (int w = 0; w < kWarps; ++w) tot += red[w][lane];
             }
         } else {
+#if !SIPHON_SM89
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
             if (warp == 0) {
                 float s_loc = 0.f;
@@ -931,6 +949,7 @@ __device__ __forceinline__ void depth_attn_fast_run(
 #pragma unroll
                 for (int r = 0; r < kCluster; ++r) tot += mail.dots[r][lane];
             }
+#endif
         }
 
         const float squares = __shfl_sync(0xffffffffu, tot, kDaPartial + 1);
@@ -980,6 +999,7 @@ __device__ __forceinline__ void depth_attn_fast_run(
 #pragma unroll
             for (int w = 0; w < kWarps; ++w) sum_sq += red_norm[0][w];
         } else {
+#if !SIPHON_SM89
             if (warp == 0) {
                 float s_loc = 0.f;
 #pragma unroll
@@ -995,6 +1015,7 @@ __device__ __forceinline__ void depth_attn_fast_run(
             __syncthreads();
 #pragma unroll
             for (int r = 0; r < kCluster; ++r) sum_sq += mail.norm_parts[r][0];
+#endif
         }
 
         if (active) {
@@ -1053,6 +1074,7 @@ __device__ __forceinline__ void depth_attn_fast_run(
 #pragma unroll
             for (int w = 0; w < kWarps; ++w) tot += red[w][lane];
         } else {
+#if !SIPHON_SM89
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
             if (warp == 0) {
                 float s_loc = 0.f;
@@ -1080,6 +1102,7 @@ __device__ __forceinline__ void depth_attn_fast_run(
 #pragma unroll
                 for (int r = 0; r < kCluster; ++r) tot += mail.dots[r][lane];
             }
+#endif
         }
 
         const float squares = __shfl_sync(0xffffffffu, tot, kDaPartial + 1);
@@ -1135,6 +1158,7 @@ __device__ __forceinline__ void depth_attn_fast_run(
                 for (int w = 0; w < kWarps; ++w) sum_sq[j] += red_norm[j][w];
             }
         } else {
+#if !SIPHON_SM89
             if (warp == 0) {
                 float s_loc = 0.f;
                 if (lane < 3) {
@@ -1158,6 +1182,7 @@ __device__ __forceinline__ void depth_attn_fast_run(
 #pragma unroll
                 for (int r = 0; r < kCluster; ++r) sum_sq[j] += mail.norm_parts[r][j];
             }
+#endif
         }
 
         if (active) {
@@ -1181,8 +1206,6 @@ __device__ __forceinline__ void depth_attn_fast_run(
         }
     }
 }
-
-#endif  // !SIPHON_SM89
 
 }  // namespace mega
 
@@ -1214,8 +1237,6 @@ constexpr int kFp4G32HeadScales = kHeadDim / 32;
 constexpr int kFp4Data = kKvHeads * kFp4HeadBytes;
 constexpr int kFp4Row = kKvHeads * (kFp4HeadBytes + kFp4HeadScales);
 constexpr int kFp4G32Row = kKvHeads * (kFp4HeadBytes + kFp4G32HeadScales);
-
-#if !SIPHON_SM89
 
 __device__ __forceinline__ float fadd(float a, float b) {
     float r;
@@ -1294,6 +1315,40 @@ __device__ __forceinline__ uint32_t pack_e4m3x4(float a, float b, float c, float
         : "=r"(r) : "f"(a), "f"(b), "f"(c), "f"(d));
     return r;
 }
+#if SIPHON_SM89
+__device__ __forceinline__ float2 e2m1x2_to_f32x2_m112_sm89(uint32_t byte) {
+    const uint32_t select = ((byte & 0x7u) << 4) | ((byte & 0x70u) << 8);
+    uint32_t h;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(select));
+    const uint32_t lo = ((h & 0xffffu) << 13) | ((byte & 0x8u) << 28);
+    const uint32_t hi = ((h & 0xffff0000u) >> 3) | ((byte & 0x80u) << 24);
+    return make_float2(__uint_as_float(lo), __uint_as_float(hi));
+}
+template <int kExpShift>
+__device__ __forceinline__ float e4m3_to_f32_scaled_sm89(uint8_t s) {
+    const uint32_t h = uint32_t(__nv_cvt_fp8_to_halfraw(s, __NV_E4M3).x);
+    const uint32_t mag = h & 0x7fffu;
+    const uint32_t add = uint32_t(112 + kExpShift) << 23;
+    const uint32_t f = mag == 0u ? 0u : (((mag << 13) + add) | ((h & 0x8000u) << 16));
+    return __uint_as_float(f);
+}
+template <int kExpShift>
+__device__ __forceinline__ float2 e4m3x2_to_f32x2_scaled_sm89(uint32_t pair) {
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3);
+    const uint32_t add = uint32_t(112 + kExpShift) << 23;
+    const uint32_t m0 = uint32_t(h.x) & 0x7fffu;
+    const uint32_t m1 = uint32_t(h.y) & 0x7fffu;
+    const uint32_t f0 = m0 == 0u ? 0u : (((m0 << 13) + add) | ((uint32_t(h.x) & 0x8000u) << 16));
+    const uint32_t f1 = m1 == 0u ? 0u : (((m1 << 13) + add) | ((uint32_t(h.y) & 0x8000u) << 16));
+    return make_float2(__uint_as_float(f0), __uint_as_float(f1));
+}
+__device__ __forceinline__ uint32_t e2m1_code_sm89(float y) {
+    const float a = fabsf(y);
+    const uint32_t code = uint32_t(a > 0.25f) + uint32_t(a >= 0.75f) + uint32_t(a > 1.25f) +
+                          uint32_t(a >= 1.75f) + uint32_t(a > 2.5f) + uint32_t(a >= 3.5f) + uint32_t(a > 5.f);
+    return isnan(y) ? 7u : code | (__float_as_uint(y) >> 31 << 3);
+}
+#else
 __device__ __forceinline__ void e2m1x8_to_f16x8(uint32_t raw, uint32_t (&h)[4]) {
     asm("{\n.reg .b8 b0, b1, b2, b3;\nmov.b32 {b0, b1, b2, b3}, %4;\n"
         "cvt.rn.f16x2.e2m1x2 %0, b0;\ncvt.rn.f16x2.e2m1x2 %1, b1;\n"
@@ -1310,7 +1365,16 @@ __device__ __forceinline__ float2 f16x2_to_f32x2_m112(uint32_t u) {
     const uint32_t hi = (u & 0x80000000u) | ((u & 0x7fff0000u) >> 3);
     return make_float2(__uint_as_float(lo), __uint_as_float(hi));
 }
+#endif
 __device__ __forceinline__ uint32_t pack_e2m1x8(const float (&x)[8]) {
+#if SIPHON_SM89
+    uint32_t r = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        r |= e2m1_code_sm89(x[i]) << (4 * i);
+    }
+    return r;
+#else
     uint32_t r;
     asm("{\n.reg .b8 b0, b1, b2, b3;\n"
         "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\ncvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
@@ -1318,6 +1382,7 @@ __device__ __forceinline__ uint32_t pack_e2m1x8(const float (&x)[8]) {
         "mov.b32 %0, {b0, b1, b2, b3};\n}"
         : "=r"(r) : "f"(x[0]), "f"(x[1]), "f"(x[2]), "f"(x[3]), "f"(x[4]), "f"(x[5]), "f"(x[6]), "f"(x[7]));
     return r;
+#endif
 }
 __device__ __forceinline__ uint8_t fp4_scale_of(float amax) {
     return __nv_cvt_float_to_fp8(amax / 6.f, __NV_SATFINITE, __NV_E4M3);
@@ -1938,6 +2003,21 @@ __device__ __forceinline__ void decode_step_wg3_run(
                 const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
                 if constexpr (F::kFp4Group == 32) {
                     float dot = 0.f;
+#if SIPHON_SM89
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const uint32_t word = words[w];
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const float2 f = e2m1x2_to_f32x2_m112_sm89(word >> (8 * b));
+                            const int d0 = 8 * w + 2 * b;
+                            dot = fmaf(qs[d0], f.x, dot);
+                            dot = fmaf(qs[d0 + 1], f.y, dot);
+                        }
+                    }
+                    const float s0 = e4m3_to_f32_scaled_sm89<56>(sm.ks[stage][row * F::kFp4Scales + lw]);
+                    acc = dot * s0;
+#else
 #pragma unroll
                     for (int w = 0; w < 4; ++w) {
                         uint32_t hh[4];
@@ -1952,9 +2032,26 @@ __device__ __forceinline__ void decode_step_wg3_run(
                     }
                     const float s0 = e4m3_value(sm.ks[stage][row * F::kFp4Scales + lw]) * 0x1p56f;
                     acc = dot * s0;
+#endif
                 } else {
                     const uint8_t* sc = &sm.ks[stage][row * F::kFp4Scales + 2 * lw];
                     float dot0 = 0.f, dot1 = 0.f;
+#if SIPHON_SM89
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        float& dot = w < 2 ? dot0 : dot1;
+                        const uint32_t word = words[w];
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const float2 f = e2m1x2_to_f32x2_m112_sm89(word >> (8 * b));
+                            const int d0 = 8 * w + 2 * b;
+                            dot = fmaf(qs[d0], f.x, dot);
+                            dot = fmaf(qs[d0 + 1], f.y, dot);
+                        }
+                    }
+                    const float2 sc2 = e4m3x2_to_f32x2_scaled_sm89<56>(uint32_t(sc[0]) | (uint32_t(sc[1]) << 8));
+                    acc = fmaf(dot0, sc2.x, dot1 * sc2.y);
+#else
 #pragma unroll
                     for (int w = 0; w < 4; ++w) {
                         float& dot = w < 2 ? dot0 : dot1;
@@ -1970,6 +2067,7 @@ __device__ __forceinline__ void decode_step_wg3_run(
                     }
                     const float2 sc2 = e4m3x2_to_float2(uint32_t(sc[0]) | (uint32_t(sc[1]) << 8));
                     acc = fmaf(dot0, sc2.x * 0x1p56f, dot1 * (sc2.y * 0x1p56f));
+#endif
                 }
             }
 #pragma unroll
@@ -2048,11 +2146,18 @@ __device__ __forceinline__ void decode_step_wg3_run(
             float v[4];
             if constexpr (F::kFp4) {
                 constexpr int kGroupLanes = F::kFp4Group / 4;
+#if SIPHON_SM89
+                const uint32_t raw2 = *reinterpret_cast<const uint16_t*>(values + r * kFp4HeadBytes + 2 * lane);
+                const float sc = e4m3_to_f32_scaled_sm89<112>(sm.vs[stage][r * F::kFp4Scales + lane / kGroupLanes]);
+                const float2 a = e2m1x2_to_f32x2_m112_sm89(raw2);
+                const float2 b = e2m1x2_to_f32x2_m112_sm89(raw2 >> 8);
+#else
                 uint32_t hh[2];
                 e2m1x4_to_f16x4(*reinterpret_cast<const uint16_t*>(values + r * kFp4HeadBytes + 2 * lane), hh);
                 const float sc = e4m3_value(sm.vs[stage][r * F::kFp4Scales + lane / kGroupLanes]) * 0x1p112f;
                 const float2 a = f16x2_to_f32x2_m112(hh[0]);
                 const float2 b = f16x2_to_f32x2_m112(hh[1]);
+#endif
                 v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
                 w *= sc;
             } else {
@@ -2186,8 +2291,6 @@ __device__ __forceinline__ void decode_step_wg3_run(
     }
 }
 
-#endif  // !SIPHON_SM89
-
 }  // namespace mega_attn
 
 // ===========================================================================
@@ -2208,18 +2311,10 @@ depth_gate_mlp_zerogather_fp8_2304(
     const uint8_t* __restrict__ gain0, const float* __restrict__ gain_scale0,
     const float* m, const __nv_bfloat16* __restrict__ norm_weight0, __nv_bfloat16* normed0,
     float eps, float scale) {
-#if SIPHON_SM89
-    (void)blocks; (void)nb; (void)partial_bf16; (void)conv_weight; (void)conv_state;
-    (void)conv_hidden; (void)residual; (void)queries; (void)down_weight0; (void)down_scale0;
-    (void)input0; (void)forget0; (void)forget_scale0; (void)gain0; (void)gain_scale0;
-    (void)m; (void)norm_weight0; (void)normed0; (void)eps; (void)scale;
-    __trap();
-#else
     mega::depth_gate_zerogather_fp8_run<true>(
         blocks, nb, partial_bf16, conv_weight, conv_state, conv_hidden, residual, nullptr,
         queries, down_weight0, down_scale0, input0, forget0, forget_scale0, gain0, gain_scale0,
         m, norm_weight0, normed0, eps, scale);
-#endif
 }
 
 // Win #1B: 16-CTA Zero-Gather FP8 Pre-Attention Depth-Gate (24 looped visits)
@@ -2242,19 +2337,6 @@ depth_gate_pre_zerogather_fp8_2304(
     const __nv_bfloat16* __restrict__ norm_weight1, const __nv_bfloat16* __restrict__ norm_weight2,
     __nv_bfloat16* normed0, __nv_bfloat16* normed1, __nv_bfloat16* normed2,
     float eps, float scale) {
-#if SIPHON_SM89
-    (void)blocks; (void)nb; (void)partial_bf16; (void)normed_partial; (void)queries; (void)q_stride;
-    (void)down_weight0; (void)down_weight1; (void)down_weight2;
-    (void)down_scale0; (void)down_scale1; (void)down_scale2;
-    (void)input0; (void)input1; (void)input2;
-    (void)forget0; (void)forget1; (void)forget2;
-    (void)forget_scale0; (void)forget_scale1; (void)forget_scale2;
-    (void)gain0; (void)gain1; (void)gain2;
-    (void)gain_scale0; (void)gain_scale1; (void)gain_scale2;
-    (void)m; (void)norm_weight0; (void)norm_weight1; (void)norm_weight2;
-    (void)normed0; (void)normed1; (void)normed2; (void)eps; (void)scale;
-    __trap();
-#else
     const int g = blockIdx.y;
     const uint8_t* dw = down_weight0;
     const float* dsc = down_scale0;
@@ -2278,10 +2360,11 @@ depth_gate_pre_zerogather_fp8_2304(
         blocks, nb, partial_bf16, nullptr, nullptr, nullptr, nullptr, normed_partial,
         queries + size_t(g) * q_stride, dw, dsc, inp, fw, fsc, gw, gsc,
         m + size_t(g) * mega::kHidden, nw, nm, eps, scale);
-#endif
 }
 
-// Win #2: 4-CTA Cluster Fast Single-Row Depth Attention (160 threads/CTA, 0 spills)
+// Win #2: Fast Single-Row Depth Attention
+//   - 4-CTA cluster (160 threads/CTA) on sm_120a
+//   - 1-CTA zero-mailbox (576 threads/CTA) on sm_89
 #if !SIPHON_SM89
 extern "C" __global__ void SIPHON_CLUSTER_DIMS(4) __launch_bounds__(160)
 depth_attn_c4_pre_2304(
@@ -2307,35 +2390,32 @@ depth_attn_c4_conv_2304(
         queries, 1, dst0, nullptr, nullptr, weight0, nullptr, nullptr, eps, scale);
 }
 #else
-extern "C" __global__ void __launch_bounds__(160)
-depth_attn_c4_pre_2304(
+extern "C" __global__ void __launch_bounds__(576, 1)
+depth_attn_c1_pre_2304(
     const float* blocks, int nb, const __nv_bfloat16* partial_bf16, float* normed_partial,
     const float* __restrict__ queries, int nq,
     __nv_bfloat16* dst0, __nv_bfloat16* dst1, __nv_bfloat16* dst2,
     const __nv_bfloat16* __restrict__ weight0, const __nv_bfloat16* __restrict__ weight1,
     const __nv_bfloat16* __restrict__ weight2, float eps, float scale) {
-    (void)blocks; (void)nb; (void)partial_bf16; (void)normed_partial; (void)queries; (void)nq;
-    (void)dst0; (void)dst1; (void)dst2; (void)weight0; (void)weight1; (void)weight2;
-    (void)eps; (void)scale;
-    __trap();
+    mega::depth_attn_fast_run<1, 576, false>(
+        blocks, nb, partial_bf16, nullptr, nullptr, nullptr, nullptr, normed_partial,
+        queries, nq, dst0, dst1, dst2, weight0, weight1, weight2, eps, scale);
 }
 
-extern "C" __global__ void __launch_bounds__(160)
-depth_attn_c4_conv_2304(
+extern "C" __global__ void __launch_bounds__(576, 1)
+depth_attn_c1_conv_2304(
     const float* blocks, int nb, const __nv_bfloat16* partial_bf16,
     const __nv_bfloat16* __restrict__ conv_weight, float* conv_state,
     const __nv_bfloat16* conv_hidden, float* residual,
     const float* __restrict__ queries, __nv_bfloat16* dst0,
     const __nv_bfloat16* __restrict__ weight0, float eps, float scale) {
-    (void)blocks; (void)nb; (void)partial_bf16; (void)conv_weight; (void)conv_state;
-    (void)conv_hidden; (void)residual; (void)queries; (void)dst0; (void)weight0;
-    (void)eps; (void)scale;
-    __trap();
+    mega::depth_attn_fast_run<1, 576, true>(
+        blocks, nb, partial_bf16, conv_weight, conv_state, conv_hidden, residual, nullptr,
+        queries, 1, dst0, nullptr, nullptr, weight0, nullptr, nullptr, eps, scale);
 }
 #endif
 
 // Win #3: 3-Warp-Group `decode_step_wg3_split_{bf16,fp8,fp4,fp4_g32}`
-#if !SIPHON_SM89
 #define DEFINE_DECODE_WG3(name, ElemT, FmtT)                                                           \
     extern "C" __global__ void __launch_bounds__(mega_attn::kThreads)                                  \
     decode_step_wg3_split_##name(                                                                      \
@@ -2361,32 +2441,3 @@ DEFINE_DECODE_WG3(bf16, __nv_bfloat16, mega_attn::Bf16Format)
 DEFINE_DECODE_WG3(fp8, uint8_t, mega_attn::Fp8Format)
 DEFINE_DECODE_WG3(fp4, uint8_t, mega_attn::Fp4Format)
 DEFINE_DECODE_WG3(fp4_g32, uint8_t, mega_attn::Fp4G32Format)
-#else
-#define DEFINE_DECODE_WG3_SM89(name, ElemT)                                                            \
-    extern "C" __global__ void __launch_bounds__(mega_attn::kThreads)                                  \
-    decode_step_wg3_split_##name(                                                                      \
-        const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,                                        \
-        const __nv_bfloat16* __restrict__ k_weight, const __nv_bfloat16* __restrict__ v_weight,        \
-        const __nv_bfloat16* k_dynamic, const __nv_bfloat16* v_dynamic,                                \
-        const float* __restrict__ k_static, const float* __restrict__ v_static,                        \
-        float* k_state, float* v_state, const __nv_bfloat16* q_raw,                                    \
-        const __nv_bfloat16* __restrict__ q_scale, const __nv_bfloat16* r_raw,                         \
-        const __nv_bfloat16* __restrict__ r_scale, const __nv_bfloat16* __restrict__ table,            \
-        const __nv_bfloat16* sinks, const __nv_bfloat16* gate, ElemT* k_cache, ElemT* v_cache,         \
-        float* partial_out, float* partial_max, float* partial_sum, unsigned* counters,                \
-        __nv_bfloat16* out, const unsigned* position, unsigned slots, unsigned window,                 \
-        unsigned extent, int log_scale, float alpha, float n_floor, float qk_threshold,                \
-        float rel_threshold, float eps, float scale) {                                                 \
-        (void)k_raw; (void)v_raw; (void)k_weight; (void)v_weight; (void)k_dynamic; (void)v_dynamic;    \
-        (void)k_static; (void)v_static; (void)k_state; (void)v_state; (void)q_raw; (void)q_scale;      \
-        (void)r_raw; (void)r_scale; (void)table; (void)sinks; (void)gate; (void)k_cache;               \
-        (void)v_cache; (void)partial_out; (void)partial_max; (void)partial_sum; (void)counters;        \
-        (void)out; (void)position; (void)slots; (void)window; (void)extent; (void)log_scale;           \
-        (void)alpha; (void)n_floor; (void)qk_threshold; (void)rel_threshold; (void)eps; (void)scale;   \
-        __trap();                                                                                      \
-    }
-DEFINE_DECODE_WG3_SM89(bf16, __nv_bfloat16)
-DEFINE_DECODE_WG3_SM89(fp8, uint8_t)
-DEFINE_DECODE_WG3_SM89(fp4, uint8_t)
-DEFINE_DECODE_WG3_SM89(fp4_g32, uint8_t)
-#endif

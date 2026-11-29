@@ -44,10 +44,11 @@ pub const SLIDING_ATTN_SPLITS: u32 = 16;
 const GATE_CLUSTER: u32 = 16;
 /// Threads per CTA of the zero-gather depth-gate kernels.
 const GATE_THREADS: u32 = 288;
-/// Cluster size (4 CTAs) for fast single-row depth-attention kernels.
-const DA_CLUSTER: u32 = 4;
-/// Threads per CTA of `depth_attn_c4_{pre,conv}_2304`.
-const DA_THREADS: u32 = 160;
+/// Grid size for fast single-row depth-attention kernels (`1` CTA zero-mailbox on `sm_89`,
+/// `4`-CTA cluster on Blackwell).
+const DA_GRID: u32 = if cfg!(sm89) { 1 } else { 4 };
+/// Threads per CTA of `depth_attn_c{1,4}_{pre,conv}_2304` (`576` on `sm_89`, `160` on Blackwell).
+const DA_THREADS: u32 = if cfg!(sm89) { 576 } else { 160 };
 /// Maximum block states (`nb <= 5`) supported by depth-attention kernels.
 const MAX_BLOCKS: usize = 5;
 /// Softmax scale `HEAD_DIM^-0.5`, matching `ops/attention.rs`.
@@ -103,8 +104,8 @@ impl MegaAttnScratch {
 pub struct Megakernel {
     depth_gate_mlp_zg_fp8: CudaFunction,
     depth_gate_pre_zg_fp8: CudaFunction,
-    da_c4_pre: CudaFunction,
-    da_c4_conv: CudaFunction,
+    da_pre: CudaFunction,
+    da_conv: CudaFunction,
     decode_wg3_split_bf16: CudaFunction,
     decode_wg3_split_fp8: CudaFunction,
     decode_wg3_split_fp4: CudaFunction,
@@ -114,15 +115,23 @@ pub struct Megakernel {
 }
 
 impl Megakernel {
-    /// Loads `megakernel.cu` and checks Blackwell (`sm_120+`) support.
+    /// Loads `megakernel.cu` and checks Ada (`sm_89`) / Blackwell (`sm_120+`) support.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "megakernel", cubin!("megakernel"))?;
         let depth_gate_mlp_zg_fp8 =
             cluster16_function(ctx, &module, "depth_gate_mlp_zerogather_fp8_2304")?;
         let depth_gate_pre_zg_fp8 =
             cluster16_function(ctx, &module, "depth_gate_pre_zerogather_fp8_2304")?;
-        let da_c4_pre = module.load_function("depth_attn_c4_pre_2304")?;
-        let da_c4_conv = module.load_function("depth_attn_c4_conv_2304")?;
+        let da_pre = module.load_function(if cfg!(sm89) {
+            "depth_attn_c1_pre_2304"
+        } else {
+            "depth_attn_c4_pre_2304"
+        })?;
+        let da_conv = module.load_function(if cfg!(sm89) {
+            "depth_attn_c1_conv_2304"
+        } else {
+            "depth_attn_c4_conv_2304"
+        })?;
         let decode_wg3_split_bf16 = module.load_function("decode_step_wg3_split_bf16")?;
         let decode_wg3_split_fp8 = module.load_function("decode_step_wg3_split_fp8")?;
         let decode_wg3_split_fp4 = module.load_function("decode_step_wg3_split_fp4")?;
@@ -133,8 +142,12 @@ impl Megakernel {
         let sms = usize::try_from(
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
         )?;
-        let supported = !cfg!(sm89) && cc_major >= 12 && sms >= GATE_CLUSTER as usize;
-        // `decode_step_wg3_split_*` uses 384 threads / ~160 regs (1 CTA/SM on sm_120):
+        let cc_minor =
+            ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+        let supported = (cc_major >= 12
+            || (cfg!(sm89) && (cc_major > 8 || (cc_major == 8 && cc_minor >= 9))))
+            && sms >= GATE_CLUSTER as usize;
+        // `decode_step_wg3_split_*` uses 384 threads / ~160 regs (1 CTA/SM on sm_89 and sm_120):
         // fit 1 exact wave (`<= sms` CTAs) across 8 KV heads, keeping 16 on 128+ SM GPUs.
         let sliding_splits = u32::try_from(
             (sms / KV_HEADS).clamp(SHORT_ATTN_SPLITS as usize, SLIDING_ATTN_SPLITS as usize),
@@ -142,8 +155,8 @@ impl Megakernel {
         Ok(Self {
             depth_gate_mlp_zg_fp8,
             depth_gate_pre_zg_fp8,
-            da_c4_pre,
-            da_c4_conv,
+            da_pre,
+            da_conv,
             decode_wg3_split_bf16,
             decode_wg3_split_fp8,
             decode_wg3_split_fp4,
@@ -186,7 +199,7 @@ impl Megakernel {
     ) -> anyhow::Result<()> {
         ensure!(
             self.supported,
-            "depth_gate_mlp_zerogather_fp8_2304 requires Blackwell"
+            "depth_gate_mlp_zerogather_fp8_2304 requires Ada or Blackwell with >= 16 SMs"
         );
         ensure!(blocks.len().is_multiple_of(HIDDEN));
         let nb = blocks.len() / HIDDEN;
@@ -243,7 +256,7 @@ impl Megakernel {
     ) -> anyhow::Result<()> {
         ensure!(
             self.supported,
-            "depth_gate_pre_zerogather_fp8_2304 requires Blackwell"
+            "depth_gate_pre_zerogather_fp8_2304 requires Ada or Blackwell with >= 16 SMs"
         );
         ensure!(blocks.len().is_multiple_of(HIDDEN));
         let nb = blocks.len() / HIDDEN;
@@ -314,7 +327,10 @@ impl Megakernel {
         weights: [Option<&CudaSlice<bf16>>; 3],
         eps: f32,
     ) -> anyhow::Result<()> {
-        ensure!(self.supported, "depth_attn_c4_pre_2304 requires Blackwell");
+        ensure!(
+            self.supported,
+            "depth_attn_fast_pre requires Ada or Blackwell with >= 16 SMs"
+        );
         ensure!(blocks.len().is_multiple_of(HIDDEN));
         let nb = blocks.len() / HIDDEN;
         ensure!(nb <= MAX_BLOCKS, "nb={nb} exceeds {MAX_BLOCKS}");
@@ -338,16 +354,16 @@ impl Megakernel {
             .f32(eps)
             .f32((HIDDEN as f32).sqrt().recip());
         let config = LaunchConfig {
-            grid_dim: (DA_CLUSTER, 1, 1),
+            grid_dim: (DA_GRID, 1, 1),
             block_dim: (DA_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        // SAFETY: arguments match `depth_attn_c4_pre_2304`, and all pre-wait loads touch only
+        // SAFETY: arguments match `depth_attn_c{1,4}_pre_2304`, and all pre-wait loads touch only
         // read-only query and norm-weight buffers.
-        unsafe { args.launch_pdl(stream, &self.da_c4_pre, config) }
+        unsafe { args.launch_pdl(stream, &self.da_pre, config) }
     }
 
-    /// 4-CTA cluster fast single-row post-attention conv + residual + depth attention (`nq == 1`).
+    /// Fast single-row post-attention conv + residual + depth attention (`nq == 1`).
     #[expect(clippy::too_many_arguments, reason = "mirrors CUDA kernel signature")]
     pub fn depth_attn_fast_conv(
         &self,
@@ -363,7 +379,10 @@ impl Megakernel {
         weight0: &CudaSlice<bf16>,
         eps: f32,
     ) -> anyhow::Result<()> {
-        ensure!(self.supported, "depth_attn_c4_conv_2304 requires Blackwell");
+        ensure!(
+            self.supported,
+            "depth_attn_fast_conv requires Ada or Blackwell with >= 16 SMs"
+        );
         ensure!(blocks.len().is_multiple_of(HIDDEN));
         let nb = blocks.len() / HIDDEN;
         ensure!(nb <= MAX_BLOCKS, "nb={nb} exceeds {MAX_BLOCKS}");
@@ -382,13 +401,13 @@ impl Megakernel {
             .f32(eps)
             .f32((HIDDEN as f32).sqrt().recip());
         let config = LaunchConfig {
-            grid_dim: (DA_CLUSTER, 1, 1),
+            grid_dim: (DA_GRID, 1, 1),
             block_dim: (DA_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        // SAFETY: arguments match `depth_attn_c4_conv_2304`, and all pre-wait loads touch only
+        // SAFETY: arguments match `depth_attn_c{1,4}_conv_2304`, and all pre-wait loads touch only
         // read-only query, conv_weight, and norm-weight buffers.
-        unsafe { args.launch_pdl(stream, &self.da_c4_conv, config) }
+        unsafe { args.launch_pdl(stream, &self.da_conv, config) }
     }
 
     /// Runs `decode_step_wg3_split_{bf16,fp8,fp4,fp4_g32}` with an explicit split count `splits`.
@@ -401,7 +420,10 @@ impl Megakernel {
         s: &mut DecodeStep<'_>,
         splits: u32,
     ) -> anyhow::Result<()> {
-        ensure!(self.supported, "decode_step_wg3_split requires Blackwell");
+        ensure!(
+            self.supported,
+            "decode_step_wg3_split requires Ada or Blackwell with >= 16 SMs"
+        );
         ensure!(
             splits >= 1 && (splits as usize) <= MAX_SPLITS,
             "splits={splits} must be 1..={MAX_SPLITS}"
