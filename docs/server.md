@@ -14,7 +14,7 @@ The server selects CUDA on Linux and MLX on Apple Silicon. Use `--backend cuda` 
 
 Before loading anything, the server plans the GPU memory from the config and the checkpoint headers. The global KV caches of every stream share one pool of pages ([Concurrent requests](#concurrent-requests)). Without `--context`, the pool takes the free memory less `--margin` (0.25 GiB by default) and what the weights and buffers need, up to `--streams` times the model's 1,048,576 per-request limit (each individual request stays capped at 1,048,576). With `--context`, it stops and prints the plan if that context does not fit. It prints the plan in two lines.
 
-It then loads the model, prices each verify width on a short prompt, and serves. After warmup it compares the memory the process uses with the plan and prints both. It reads its own buffers from the CUDA memory pool that every allocation comes from, and the module images and CUDA graphs from the change in free memory. After each job it checks the pool's peak again and warns if the peak went past the plan.
+It then loads the model, runs a short ~0.15 s hot/cold expert calibration pass if `--offload-experts` splits layers between VRAM and host RAM, prices each verify width on a short prompt, and serves. After warmup it compares the memory the process uses with the plan and prints both. It reads its own buffers from the CUDA memory pool that every allocation comes from, and the module images and CUDA graphs from the change in free memory. After each job it checks the pool's peak again and warns if the peak went past the plan.
 
 `siphon plan <model-dir>` prints a GPU memory breakdown and compares the longest contexts across formats and drafts. It runs on macOS too. It reads the free memory from nvidia-smi, takes a `--free` override, or assumes an idle 32 GB RTX 5090.
 
@@ -37,16 +37,29 @@ The table shows CUDA defaults and behavior. See [MLX startup](#mlx) for supporte
 | `--context N` | most that fits | KV cache positions of the pool that every running request shares: prompts plus generated tokens. One request may take all of them. |
 | `--memory GiB` | free memory | Caps the GPU memory the plan may use, the CUDA context included. |
 | `--margin GiB` | `0.25` | Free memory the plan leaves unclaimed. |
-| `--prefill-chunk N` | `2048` | Rows of each prefill chunk, 1 to 2048. 1024 frees 0.4 GiB for the context and costs 6 to 7% of prefill speed. |
+| `--prefill-chunk N` | `2048` | Rows of each prefill chunk, 1 to 4096. 1024 frees 0.4 GiB for the context and costs 6 to 7% of prefill speed; 2560 amortizes long non-cached prefills. |
 | `--weights fp8\|bf16` | `fp8` | Dense weights: FP8 copies or the checkpoint's BF16. |
-| `--output-projection bf16\|fp8` | `bf16` | The attention output projection decode reads with FP8 weights. `fp8` saves 4 to 6% of a plain step and moves the logits further from the model. |
-| `--kv fp8\|bf16\|nvfp4\|mixed` | `fp8` | Global KV cache format: 16, 32, 9 or 10.75 KiB per position. See [engine.md](engine.md#kv-cache-reduction). |
+| `--output-projection bf16\|fp8\|mxfp8` | `bf16` | The attention output projection decode reads with FP8 weights. `mxfp8` halves bandwidth at minimal logit drift; `fp8` saves 4 to 6% of a plain step with slightly larger drift. |
+| `--lm-head bf16\|fp8\|nvfp4` | `--weights` | LM head weight format. `nvfp4` cuts head memory and bandwidth in half vs FP8. |
+| `--kv fp8\|bf16\|nvfp4\|nvfp4-all\|nvfp4-g32\|nvfp4-g32-all\|mixed` | `fp8` | Global KV cache format (16, 32, 9, 8.5, or 10.75 KiB/pos). `*-all` also compresses sliding-window rings; `nvfp4-g32` uses group-32 scales. See [engine.md](engine.md#kv-cache-reduction). |
+| `--prefill-dense bf16\|fp8` | `bf16` | Runs dense prefill projections on FP8/MXFP8 tensor cores under `--weights fp8`, releasing unused BF16 dense weights. |
+| `--expert-activations bf16\|quantized\|fp8` | `bf16` | MoE grouped-GEMM activation format in prefill and wide batches (`quantized` for Blackwell NVFP4/MXFP8 block-scaled MMA, `fp8` for Ada `sm_89` FP8 tensor cores). |
+| `--nvfp4-scales 8bit\|4bit` | `8bit` | Packs NVFP4 expert block scales to 4-bit offsets (`4bit` saves ~0.5 GiB VRAM). |
+| `--mxfp8-experts mxfp8\|mxfp6\|nvfp4` | `mxfp8` | Load-time requantization of the four MXFP8 expert layers (`nvfp4` saves ~1.0 GiB VRAM). |
+| `--offload-experts N` | `0`, off | Offloads `N` layer-equivalents of MoE experts to device-mapped host RAM (~0.50 GiB VRAM saved per layer), splitting hot/cold experts per non-looped layer with automatic startup calibration (enables 16 GB and 12 GB GPUs). |
 | `--streams N` | `1` | Requests that run at once at most, 1 to 32, as many as the pool holds. |
 | `--queue N` | `8` | Requests that wait beyond the running ones. |
 | `--decode-floor R` | `20` | Tokens per second each decoding request gets at least while another prefills. 0 runs one batched step per prefill chunk. |
+| `--piggyback-budget N` | off | Prefill tokens piggybacked onto each batched decode/verify step (0 disables). |
 | `--widths` | `1,2,...,8` | Verify widths speculation picks from. |
 | `--drafter DIR` | bundled DSpark | Runs Inco AI's DFlash 2 drafter or a 2DSD DFlash export instead. |
-| `--draft` | `fast` | The draft's approximations: `fast`, `fp8`, `exact`, or a `+`-joined set of `fp8-backbone`, `fp8-head`, `fp8-fold` and `shortlist`. |
+| `--draft` | `fast` | The draft's approximations: `fast`, `fp8`, `exact`, or a `+`-joined set of `fp8-backbone`, `fp8-head`, `fp8-fold`, `fp8-kv` and `shortlist`. |
+| `--draft-weights auto\|bf16\|fp8\|nvfp4\|nvfp4-backbone` | `auto` | Weight format for the drafter (`nvfp4` cuts DFlash 2 VRAM and latency). |
+| `--spec-tree` | off | Enables entropy-gated two-branch tree verification with DFlash 2. |
+| `--spec-beta B` | off | Rejection sampling parameter `0 < B <= 1` (`1.0` is lossless; lower values relax acceptance for higher sampled throughput). Conflicts with `--accept-margin`. |
+| `--accept-margin M` | `0.0` | Accepts draft tokens within logit margin `M`. Conflicts with `--spec-beta`. |
+| `--draft-temp-scale F` | `0.85` | Scales DFlash 2 draft temperature by `F` relative to target sampling temperature. |
+| `--group-by-confidence` | off | Splits batched DFlash 2 verification micro-batches by draft confidence. |
 | `--fallback` | off | Runs plain steps where no verify width is expected to be faster. It speeds up free prose, but the output can then differ between runs. |
 | `--no-prefix-cache` | cache on | Turns off the prefix cache and gives its memory, about 0.17 GiB per entry, to the KV cache. |
 | `--prefix-cache-entries N` | `--streams` | Prompts the prefix cache keeps, 1 to `--streams`. |
@@ -57,7 +70,7 @@ The table shows CUDA defaults and behavior. See [MLX startup](#mlx) for supporte
 | `--disk-cache-ttl SECONDS` | `3600` | Drops evicted RAM entries idle longer than this many seconds instead of writing them to `--disk-cache` (`0` disables the spill TTL). |
 | `--drain-timeout SECONDS` | `600` | How long a drain on SIGTERM waits for the running and queued requests before it ends them. |
 | `--keepalive-after SECONDS` | `20` | How long a reply that is not streamed may stay silent before the server commits to status 200 and sends keep-alive spaces; 0 turns this off. See [Keep-alive](#keep-alive). |
-| `--prefill-attention auto\|bf16\|fp8` | `auto` | Prefill's global attention over an FP8 cache. `auto` runs BF16 up to 16,384 keys and FP8 tensor cores past them. |
+| `--prefill-attention auto\|bf16\|fp8\|fp4` | `auto` | Prefill's global attention precision over a quantized KV cache. `auto` runs BF16 up to 2,048 keys and FP8 tensor cores past them; `fp4` runs native NVFP4 `Q K^T` over an NVFP4 cache. |
 | `--greedy` | off | Decodes every request greedily, whatever its sampling fields ask. |
 | `--vision` | off | Loads the vision tower and takes images in requests. See [Images](#images). |
 | `--max-image-pixels N` | `2073600` | Shrinks a larger image to N pixels, keeping its aspect ratio. The default is 1920 x 1080. |
@@ -288,7 +301,7 @@ The request's [log](#logs) line repeats the main numbers.
 The server logs to stderr, one line per event, each after a UTC timestamp to the millisecond. At startup it logs its version and the commit it was built from (`SIPHON_COMMIT` at build time, else `git rev-parse`; `scripts/remote.sh` and the Docker build set it), the memory plan and what it loaded:
 
 ```text
-2026-11-27T10:14:58.204Z siphon-serve 0.1.0 (commit 060d897a1b2c) starting with /home/u/models/inkling-2-mini
+2026-11-27T10:14:58.204Z siphon serve 0.1.0 (commit 060d897a1b2c) starting with /home/u/models/inkling-2-mini on CUDA
 ```
 
 Each HTTP request ends with one `request` line of `key=value` fields, quoted when they hold a space. It comes after the response's last byte and after the request's jobs have ended, so rejected requests, unknown routes and clients that leave get one too. Successful `GET /health`, `GET /metrics` and `GET /v1/models` requests are left out, since proxies, scrapers and gateways poll them.
@@ -346,7 +359,7 @@ A request that arrives at an idle server speculates. When another arrives, the f
 
 ## Prefix cache
 
-Chat clients and agents resend the whole conversation each turn. The server keeps the state of recent prompts, one per stream unless `--prefix-cache-entries` says fewer, each at its last multiple of `--prefill-chunk` tokens (2,048 by default). A request whose prompt starts with one of them prefills only the rest, batched or alone, and gets the same tokens and logits as without the cache. The usage object reports the reused tokens as `prompt_tokens_details.cached_tokens`.
+Chat clients and agents resend the whole conversation each turn. The server keeps exact-length state of recent prompts (using full `--prefill-chunk` chunks plus a partial tail chunk, one entry per stream unless `--prefix-cache-entries` says fewer). A request whose prompt starts with one of them prefills only the rest, batched or alone, and gets the same tokens and logits as without the cache. The usage object reports the reused tokens as `prompt_tokens_details.cached_tokens`.
 
 Each entry belongs to a stream's KV cache, so a request that hits one runs in that stream. A new prompt takes a stream without an entry, else the one whose entry was used least recently, and an entry unused for `--prefix-cache-ttl` seconds is dropped. An entry keeps its stream's pages until the pool needs them for a running request. So up to `--streams` conversations, such as an agent and its parallel subagents, each keep their own history cached between turns. Prompts that share only a beginning, such as two conversations with the same system prompt, do not share an entry.
 
@@ -448,4 +461,4 @@ Found serving a coding agent from one RTX 5090: 144 requests, a median prompt of
 
 ## Building on macOS
 
-On macOS, `siphon-cuda` compiles to an empty crate and `siphon serve` builds without its engine, so its tests run but it cannot serve. From a Mac, `scripts/remote.sh <ssh-host> <remote-dir> <command>` syncs the workspace to a Linux host and runs the command in its pixi environment. Set `NVCC` or `CUDA_HOME` to use another toolkit, and `SIPHON_CUDA_ARCH=sm_89` to build for an RTX 4090 (see [engine.md](engine.md#rtx-4090-sm_89)).
+On macOS, `siphon-cuda` compiles to an empty crate and `siphon serve` builds with the MLX backend instead of CUDA. From a Mac, `scripts/remote.sh <ssh-host> <remote-dir> <command>` syncs the workspace to a Linux host and runs the command in its pixi environment. Source builds auto-detect the local GPU (`sm_120a` vs `sm_89` and `SIPHON_CLUSTER16`); set `NVCC`, `CUDA_HOME`, `SIPHON_CUDA_ARCH=sm_89`, or `SIPHON_CLUSTER16=0` to override (see [engine.md](engine.md#rtx-4090-sm_89)).

@@ -139,13 +139,35 @@ target/release/siphon serve <model-dir> \
 
 ## RTX 4090
 
-*24 GB GDDR6X · 1.01 TB/s · `sm_89` (build with `SIPHON_CUDA_ARCH=sm_89 pixi run cargo build --release`)*
+*24 GB GDDR6X · 1.01 TB/s · `sm_89` (auto-detected on native builds, or pass `SIPHON_CUDA_ARCH=sm_89` when cross-compiling)*
 
 The `sm_89` build uses native Ada FP8 Tensor Cores for prefill attention, dense GEMMs (`--prefill-dense fp8`), and MoE grouped GEMMs (`--expert-activations fp8`, using overflow-proof 660 TFLOP/s `f16`-acc FP8 MMA for NVFP4 layers 0–19 and 330 TFLOP/s `f32`-acc FP8 MMA for MXFP8 layers 20–23). Note that `sm_89` uses `--expert-activations fp8` (not `quantized`).
 
-### 1. Fastest single-user / coding agent (FP8 KV, ~248K context)
+### 1. Full 1M context + fastest Ultra profile (recommended)
 
-Maximum speed on code, prose, and prefill with full FP8 KV fidelity:
+Packs NVFP4 expert scales to 4-bit offsets (`--nvfp4-scales 4bit`), requantizes the 4 MXFP8 expert layers to NVFP4 at load time (`--mxfp8-experts nvfp4`), and stores KV in group-32 NVFP4 (`--kv nvfp4-g32`), unlocking the model's full **1,048,576** context alongside 4 streams, L2 RAM + L3 NVMe prefix caching, and DFlash 2 speculation:
+
+```sh
+target/release/siphon serve <model-dir> \
+  --drafter <dflash2-dir> --draft-weights nvfp4 \
+  --weights fp8 --output-projection mxfp8 --lm-head nvfp4 \
+  --nvfp4-scales 4bit --mxfp8-experts nvfp4 --kv nvfp4-g32 \
+  --prefill-dense fp8 --expert-activations fp8 --prefill-attention fp8 \
+  --spec-beta 1.0 --spec-tree --fallback \
+  --streams 4 --host-cache 18 --disk-cache 64 --cache-dir /var/cache/siphon \
+  --host 0.0.0.0 --port 8000
+```
+
+- **Measured speeds:**
+  - **Code (`anyhow` 10.7K / 32K):** **601–606 tok/s** greedy (32K: **519 tok/s**) · **446 tok/s** `T=0.8` lossless.
+  - **Plain decode:** **231 tok/s** (ctx 0) · **205 tok/s** (32K) · **168 tok/s** (128K) · **98 tok/s** (512K).
+  - **Prefill:** **15,608 tok/s** (4K) · **15,151 tok/s** (16K).
+  - **Batched decode (`ctx 0 / 4K`):** `B=8` **673 / 588** · `B=16` **961 / 827** · `B=32` **1,417–1,480 / 1,191 tok/s**.
+- **Context:** Full **1,048,576** positions (`22.89 GiB` planned with 4 streams + L1/L2/L3 prefix cache).
+
+### 2. Full FP8 KV fidelity (~248K context, 1 stream)
+
+Keeps FP8 KV and original checkpoint expert precisions:
 
 ```sh
 target/release/siphon serve <model-dir> \
@@ -156,47 +178,42 @@ target/release/siphon serve <model-dir> \
   --host 0.0.0.0 --port 8000
 ```
 
-- **Measured speeds:**
-  - **Code (`anyhow` 10.7K):** **479 tok/s** greedy · **375 tok/s** `T=0.8` lossless · **347 tok/s** `T=1.0, min_p=0.05` lossless *(449 tok/s at `T=0.8` with `--spec-beta 0.80`)*.
-  - **Prose (`regex-readme` 2.3K):** **395 tok/s** greedy · **254 tok/s** `T=0.8` lossless · **249 tok/s** `T=1.0, min_p=0.05` lossless *(281 tok/s at `T=0.8` with `--spec-beta 0.80`)*.
-  - **Plain decode:** **226 tok/s** (ctx 0) · **194 tok/s** (32K) · **145 tok/s** (128K).
-  - **Prefill:** **14,457 tok/s** (4K) · **14,324 tok/s** (16K) · **13,832 tok/s** (32K).
-- **Context:** **247,808** positions (1 stream). For coding agents that issue parallel background requests (like Claude Code), add `--streams 2 --kv mixed --host-cache 12 --cache-dir /var/cache/siphon` (~371K shared KV pool at near-FP8 quality).
+- **Context:** **247,808** positions (1 stream). For coding agents that issue parallel background requests, add `--streams 2 --kv mixed --host-cache 12 --cache-dir /var/cache/siphon` (~371K shared KV pool at near-FP8 quality).
 
-### 2. Full 512K+ context (524K–614K with DFlash 2, zero slowdown)
+---
 
-Because `--weights fp8 --prefill-dense fp8` streams layer quantization and releases unused BF16 dense weights, a 24 GB RTX 4090 comfortably exceeds **524,288 (512K)** positions **at full `--prefill-chunk 2048 --margin 0.25`**—keeping `--host-cache`, prefix caching, DFlash 2 speculation, and full prefill/decode speed intact:
+## 16 GB & 12 GB GPUs (RTX 5080, RTX 5070 Ti, RTX 5070, RTX 4080)
 
-```sh
-# 512K+ context (plans up to 606,208 positions with NVFP4 KV, or 614,400 with --kv nvfp4-all):
-target/release/siphon serve <model-dir> \
-  --drafter <dflash2-dir> --draft-weights nvfp4 \
-  --weights fp8 --output-projection mxfp8 --lm-head nvfp4 \
-  --kv nvfp4 --prefill-dense fp8 --expert-activations fp8 \
-  --prefill-chunk 2048 --margin 0.25 --context 524288 \
-  --spec-beta 1.0 --spec-tree --fallback \
-  --host-cache 12 --cache-dir /var/cache/siphon \
-  --host 0.0.0.0 --port 8000
-```
+*`sm_120a` (`SIPHON_CLUSTER16=0`, auto-detected on native builds) or `sm_89` · PCIe 5.0 / 4.0 x16*
 
-- **Planned ceiling (23.17 GiB free, chunk 2048, margin 0.25):**
-  - `--output-projection mxfp8 --prefill-dense fp8`: **563,200** (`--kv nvfp4`) / **571,392** (`--kv nvfp4-all`)
-  - Adding `--lm-head nvfp4 --draft-weights nvfp4`: **606,208** (`--kv nvfp4`) / **614,400** (`--kv nvfp4-all`)
-  - With `--prefill-chunk 1024 --margin 0.1`: up to **632,832** (without `--host-cache`)
-- **Verified live at `--context 524288`:** `22.19 GiB` planned (`22,680 / 22,717 MiB` peak), **481–486 tok/s** greedy code (`anyhow` 10.7K), **14,132 tok/s** prefill (4K), **200.9 tok/s** plain at 32K, **159.2 tok/s** at 128K, and **85.8 tok/s** plain decode at full **524,288** context.
+`--offload-experts N` offloads `N` layer-equivalents (~0.50 GiB VRAM each) of MoE experts to device-mapped host RAM using a per-layer hot/cold split across non-looped layers and a ~0.15 s startup calibration pass that places the most frequently routed experts in VRAM.
 
-### 3. Multi-user / small team (2–4 streams with host swapping)
-
-Shares a ~370K mixed-precision KV pool across 4 streams and swaps idle conversations to pinned host RAM at 16–25 GB/s when oversubscribed:
+### 1. 16 GB GPU (295K context, `--offload-experts 4`)
 
 ```sh
 target/release/siphon serve <model-dir> \
-  --drafter <dflash2-dir> --draft-weights nvfp4 \
   --weights fp8 --output-projection mxfp8 --lm-head nvfp4 \
-  --kv mixed --prefill-dense fp8 --expert-activations fp8 \
-  --spec-beta 1.0 --spec-tree \
-  --streams 4 --host-cache 12 --cache-dir /var/cache/siphon \
+  --mxfp8-experts nvfp4 --nvfp4-scales 4bit --kv nvfp4-g32 \
+  --prefill-dense fp8 --expert-activations quantized --prefill-attention fp8 \
+  --offload-experts 4 --spec-beta 1.0 --spec-tree \
   --host 0.0.0.0 --port 8000
 ```
 
-- **Batched plain decode ceiling (RTX 4090, ctx 0 / 4K):** `B=8` 563 / 502 · `B=16` **814 / 709** · `B=32` **1,208 / 1,016 tok/s**.
+*(On Ada `sm_89` 16 GB cards such as RTX 4080 / 4060 Ti 16 GB, replace `--expert-activations quantized` with `--expert-activations fp8`. Add `--drafter <dflash2-dir> --draft-weights nvfp4` for an external DFlash 2 drafter.)*
+
+- **Context (16 GB budget):** **126,976** (`--offload-experts 0`), **294,912** (`--offload-experts 4`), **495,616** (`--offload-experts 8`).
+- **Measured PCIe 5.0 x16 reference (RTX 5090, `--memory 16 --offload-experts 4`):** **517 tok/s** greedy code (`spec auto`, 1.93× over `268 tok/s` plain decode), **15,319 tok/s** prefill (4K), `15.46 / 15.50 GiB` used after warmup.
+
+### 2. 12 GB GPU (96K–196K context, `--offload-experts 8` or `10`)
+
+```sh
+target/release/siphon serve <model-dir> \
+  --weights fp8 --output-projection mxfp8 --lm-head nvfp4 \
+  --mxfp8-experts nvfp4 --nvfp4-scales 4bit --kv nvfp4-g32 \
+  --prefill-dense fp8 --expert-activations quantized --prefill-attention fp8 \
+  --offload-experts 8 --spec-beta 1.0 --spec-tree \
+  --host 0.0.0.0 --port 8000
+```
+
+- **Context (12 GB budget):** **96,256** (`--offload-experts 8`, `11.43 / 11.48 GiB` used) or **196,608** (`--offload-experts 10`).
+- **Measured PCIe 5.0 x16 reference (RTX 5090, `--memory 12 --offload-experts 8`):** **301 tok/s** greedy code (`spec auto`, 1.72× over `175 tok/s` plain decode), **12,152 tok/s** prefill (4K).

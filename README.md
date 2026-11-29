@@ -11,7 +11,7 @@ Siphon serves [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2
 
 | Platform | Backend |
 | --- | --- |
-| Linux with RTX 5090, RTX PRO 6000 Blackwell, or RTX 4090 | CUDA with speculative decoding, batching, prefix caching, and image inputs |
+| Linux with Blackwell (`sm_120a`, RTX 50-series / RTX PRO Blackwell) or Ada (`sm_89`, RTX 40-series) | CUDA with speculative decoding, batching, prefix caching, host expert offloading (12–16 GB GPUs), and image inputs |
 | Apple Silicon macOS | MLX-LM baseline for one text request at a time |
 
 ## CUDA performance
@@ -35,7 +35,7 @@ pixi run cargo build --release -p siphon-cli
 target/release/siphon serve "$MODEL_DIR"
 ```
 
-On an RTX 4090, prefix the build command with `SIPHON_CUDA_ARCH=sm_89`. See [installation](docs/install.md#linux-with-cuda) for Docker and source builds.
+The build auto-detects the local GPU architecture (`sm_120a` on RTX 50-series, `sm_89` on RTX 40-series, and portable clusters on non-GB202 Blackwell cards such as RTX 5080 / 5070 Ti). When cross-compiling or building in a container without a GPU attached, pass `SIPHON_CUDA_ARCH=sm_89` (for Ada) or `SIPHON_CLUSTER16=0` (for non-GB202 Blackwell). See [installation](docs/install.md#linux-with-cuda) for Docker and source builds.
 
 ### Apple Silicon
 

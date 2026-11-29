@@ -84,7 +84,7 @@ Every request still gets the tokens it gets alone: each row of a batched step of
 
 ### Prefill and the prefix cache
 
-Prefill runs in chunks of 2,048 rows on tensor-core GEMMs, an expert-grouped MoE GEMM and flash attention. Past 16,384 keys, global attention over the FP8 cache runs on FP8 tensor cores.
+Prefill runs in chunks of 2,048 rows (or 2,560 rows for long non-cached prompts) on tensor-core GEMMs, an expert-grouped MoE GEMM and flash attention. Past 2,048 keys, `--prefill-attention auto` runs global attention over a quantized KV cache on FP8 tensor cores.
 
 | Prompt | Time to first token | Prefill tok/s |
 | ---: | ---: | ---: |
@@ -92,7 +92,7 @@ Prefill runs in chunks of 2,048 rows on tensor-core GEMMs, an expert-grouped MoE
 | 32,768 tokens | 2.11 s | 15,510 |
 | 131,072 tokens | 9.91 s | 13,220 |
 
-Chat clients resend the whole conversation each turn. The server keeps the state of recent prompts, one per stream, at their last multiple of 2,048 tokens. A follow-up turn prefills only its new tokens and gets the same tokens and logits as without the cache. Time to the first token of a follow-up turn over HTTP:
+Chat clients resend the whole conversation each turn. The server caches recent prompts (exact-length with partial tail chunks, one per stream by default; the table below was measured on an earlier 2,048-token chunk boundary build). A follow-up turn prefills only its new tokens and gets the same tokens and logits as without the cache. Time to the first token of a follow-up turn over HTTP:
 
 | Conversation | Without the cache | With it | Speedup |
 | ---: | ---: | ---: | ---: |

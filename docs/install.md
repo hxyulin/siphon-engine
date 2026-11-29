@@ -4,7 +4,7 @@ Use a local copy of the [official Inkling 2 Mini checkpoint](https://huggingface
 
 ## Linux with CUDA
 
-Use an NVIDIA driver compatible with CUDA 13.5. Siphon targets the RTX 5090 and RTX PRO 6000 Blackwell by default. For an RTX 4090, use the source build below with `SIPHON_CUDA_ARCH=sm_89`.
+Use an NVIDIA driver compatible with CUDA 13.5. Source builds auto-detect the local GPU via `nvidia-smi` (`sm_120a` on RTX 50-series / RTX PRO Blackwell, `sm_89` on RTX 40-series, and portable clusters `SIPHON_CLUSTER16=0` on non-GB202 Blackwell cards such as RTX 5080 / 5070 Ti). Container and headless builds default to GB202 Blackwell (`sm_120a`, `SIPHON_CLUSTER16=1`); override with `SIPHON_CUDA_ARCH=sm_89` or `SIPHON_CLUSTER16=0` when cross-compiling.
 
 ### Container
 
@@ -27,7 +27,7 @@ pixi run cargo build --release -p siphon-cli
 target/release/siphon serve "$MODEL_DIR"
 ```
 
-For an RTX 4090, build with `SIPHON_CUDA_ARCH=sm_89 pixi run cargo build --release -p siphon-cli`. See the [hardware recipes](recipes.md#rtx-4090) for launch options and [the engine notes](engine.md#rtx-4090-sm_89) for kernel differences.
+When cross-compiling without the target GPU attached, set `SIPHON_CUDA_ARCH=sm_89` for Ada (RTX 40-series) or `SIPHON_CLUSTER16=0` for non-GB202 Blackwell (RTX 5080 / 5070 Ti / 5070). See the [hardware recipes](recipes.md) for launch options and [the engine notes](engine.md#rtx-4090-sm_89) for kernel differences.
 
 ## Apple Silicon
 

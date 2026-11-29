@@ -48,7 +48,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 
 if [ "$sync" -eq 1 ]; then
     rsync -az --delete \
-        --exclude /target --exclude /target-sm89 --exclude .pixi --exclude /.git \
+        --exclude /target --exclude /target-sm89 --exclude /target-c0 --exclude .pixi --exclude /.git \
         --exclude /reference/.venv --exclude /reference/out --exclude /quickbench/.venv \
         --exclude /experiments --exclude /releases --exclude /.claude \
         "$root/" "$host:$dir/"
