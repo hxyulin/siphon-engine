@@ -10,19 +10,35 @@ use siphon::memory::CONTEXT_BYTES;
 const RTX_5090_TOTAL: usize = 32_607 << 20;
 const RTX_5090_IDLE_HELD: usize = (459 + 454) << 20;
 
-/// Streaming multiprocessors by device name, which nvidia-smi does not report. The first
-/// matching prefix wins, so the RTX 4090 D comes before the RTX 4090.
-const SMS: [(&str, usize); 4] = [
-    ("RTX 5090", 170),
+/// Streaming multiprocessors by device name, which nvidia-smi does not report. More specific
+/// prefixes come first (e.g. `RTX 4090 D` before `RTX 4090`, `Ti SUPER` before `Ti`).
+const SMS: [(&str, usize); 20] = [
     ("RTX PRO 6000 Blackwell", 188),
+    ("RTX PRO 5000 Blackwell", 110),
+    ("RTX PRO 4500 Blackwell", 82),
+    ("RTX PRO 4000 Blackwell", 70),
+    ("RTX 5090", 170),
+    ("RTX 5080", 84),
+    ("RTX 5070 Ti", 70),
+    ("RTX 5070", 48),
+    ("RTX 5060 Ti", 36),
+    ("RTX 5060", 30),
     ("RTX 4090 D", 114),
     ("RTX 4090", 128),
+    ("RTX 4080 SUPER", 80),
+    ("RTX 4080", 76),
+    ("RTX 4070 Ti SUPER", 66),
+    ("RTX 4070 Ti", 60),
+    ("RTX 4070 SUPER", 56),
+    ("RTX 4070", 46),
+    ("RTX 4060 Ti", 34),
+    ("RTX 4060", 24),
 ];
 
 /// The CUDA context by device name where it differs from `CONTEXT_BYTES`, the RTX 5090's:
 /// measured as nvidia-smi's free memory less the free memory right after creating the
-/// context. 392 MiB on an RTX 4090 with driver 595.
-const CONTEXTS: [(&str, usize); 1] = [("RTX 4090", 392 << 20)];
+/// context. 392 MiB on Ada (`RTX 40*`) with driver 595.
+const CONTEXTS: [(&str, usize); 1] = [("RTX 40", 392 << 20)];
 
 /// The CUDA context of the device `name`.
 fn context(name: &str) -> usize {

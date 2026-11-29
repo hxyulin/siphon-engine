@@ -642,7 +642,7 @@ __device__ __forceinline__ uint32_t gate_smem_addr(const void* p) {
 }
 
 __device__ __forceinline__ uint32_t gate_cluster_rank() {
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
     return blockIdx.x % kGateCluster;
 #else
     uint32_t r;
@@ -651,7 +651,7 @@ __device__ __forceinline__ uint32_t gate_cluster_rank() {
 #endif
 }
 
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
 // Every block's static shared memory: message_gate_step's 3 clusters, and
 // gate_rows::run's 4 clusters for each of 3 gates.
 __device__ sm89::Mailboxes<3 * kGateCluster, 16384> gate_step_mail;
@@ -672,11 +672,11 @@ __device__ __forceinline__ void gate_expect(uint32_t barrier, uint32_t bytes) {
 #endif
 
 // Waits until `bytes` have arrived at `target` on `barrier`. Every thread of the calling
-// warp calls it, or of the block with kBlock. Only sm_89 uses the template arguments and
-// `target`, and kRows picks gate_rows_mail there.
+// warp calls it, or of the block with kBlock. Only `!SIPHON_CLUSTER16` uses the template
+// arguments and `target`, and kRows picks gate_rows_mail there.
 template <bool kBlock, bool kRows>
 __device__ __forceinline__ void gate_wait(uint32_t barrier, void* target, uint32_t bytes, uint32_t parity = 0) {
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
     (void)parity;
     if constexpr (kRows) {
         gate_rows_mail.wait<kBlock>(kGateCluster, barrier, target, bytes);
@@ -712,7 +712,7 @@ message_gate_step(const GateWeights<kFp8>& wt, const __nv_bfloat16* input, const
     const uint32_t gather_barrier = gate_smem_addr(&arrived[0]);
     const uint32_t down_barrier = gate_smem_addr(&arrived[1]);
     const uint32_t norm_barrier = gate_smem_addr(&arrived[2]);
-#if !SIPHON_SM89
+#if SIPHON_CLUSTER16
     if (t == 0) {
         for (int i = 0; i < 3; ++i) {
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(gate_smem_addr(&arrived[i])) : "memory");
@@ -806,7 +806,7 @@ message_gate_step(const GateWeights<kFp8>& wt, const __nv_bfloat16* input, const
         mine[t] = acc;
     }
     __syncthreads();
-#if !SIPHON_SM89
+#if SIPHON_CLUSTER16
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 #endif
     // Thread q < 32 sends rows 4 d .. of this block's half h, q = 2 d + h, to block d, as
@@ -815,7 +815,7 @@ message_gate_step(const GateWeights<kFp8>& wt, const __nv_bfloat16* input, const
         const uint32_t dst_rank = uint32_t(t / kGateHalves);
         const int half = t % kGateHalves;
         const float4 v = reinterpret_cast<const float4*>(mine + half * kGateRank)[dst_rank];
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
         gate_step_mail.send<4>(kGateCluster, int(dst_rank), gate_smem_addr(&gathered[int(rank) * kGateHalves + half][0]),
                                gather_barrier,
                                {__float_as_uint(v.x), __float_as_uint(v.y), __float_as_uint(v.z), __float_as_uint(v.w)});
@@ -849,7 +849,7 @@ message_gate_step(const GateWeights<kFp8>& wt, const __nv_bfloat16* input, const
             down[blockIdx.y * kGateRank + int(rank) * kGateRowsPerRank + lane] = d;
         }
         if (lane < kGateCluster) {
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
             gate_step_mail.send<2>(kGateCluster, lane, gate_smem_addr(down_s + int(rank) * kGateRowsPerRank),
                                    down_barrier, {b0 | (b1 << 16), b2 | (b3 << 16)});
 #else
@@ -923,7 +923,7 @@ message_gate_step(const GateWeights<kFp8>& wt, const __nv_bfloat16* input, const
         const float s0 = __shfl_sync(0xffffffffu, acc, 0);
         const float s1 = __shfl_sync(0xffffffffu, acc, 1);
         if (lane < kGateCluster) {
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
             gate_step_mail.send<2>(kGateCluster, lane, gate_smem_addr(norm_parts + int(rank) * kGateHalves),
                                    norm_barrier, {__float_as_uint(s0), __float_as_uint(s1)});
 #else
@@ -954,7 +954,7 @@ message_gate_step(const GateWeights<kFp8>& wt, const __nv_bfloat16* input, const
 // out + 2304 s and, with a norm weight, normed_s = bf16(rms_norm(out) * norm_weight_s).
 // `down`, if not null, receives each gate's BF16 down projection ([slots, 64]). The grid
 // is (16, gates) blocks, one cluster per gate.
-extern "C" __global__ void SIPHON_CLUSTER_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
+extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
 message_gate_step_2304(const __nv_bfloat16* __restrict__ down_weight0, const __nv_bfloat16* __restrict__ down_weight1,
                        const __nv_bfloat16* __restrict__ down_weight2, const __nv_bfloat16* input0,
                        const __nv_bfloat16* input1, const __nv_bfloat16* input2,
@@ -990,7 +990,7 @@ message_gate_step_2304(const __nv_bfloat16* __restrict__ down_weight0, const __n
 // each matrix in the layout of linear_fp8.cu, and *_scale_s their F32 row scales. Each
 // product sums the exactly widened weights in F32 and multiplies the row's scale into the
 // sum once.
-extern "C" __global__ void SIPHON_CLUSTER_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
+extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
 message_gate_step_fp8_2304(const uint8_t* __restrict__ down0, const uint8_t* __restrict__ down1,
                            const uint8_t* __restrict__ down2, const float* __restrict__ down_scale0,
                            const float* __restrict__ down_scale1, const float* __restrict__ down_scale2,
@@ -1180,7 +1180,7 @@ __device__ __forceinline__ void run(
     const uint32_t down_barrier = gate_smem_addr(&mail.arrived[1]);
     const uint32_t norm_barrier = gate_smem_addr(&mail.arrived[2]);
 
-#if !SIPHON_SM89
+#if SIPHON_CLUSTER16
     if (t == 0) {
 #pragma unroll
         for (int i = 0; i < 3; ++i) {
@@ -1307,7 +1307,7 @@ __device__ __forceinline__ void run(
         // Order all blocks' conv_state reads (and mbarrier.init) before any block writes conv_state
         // after barrier.cluster.wait below — zero extra cluster barriers!
         __syncthreads();
-#if !SIPHON_SM89
+#if SIPHON_CLUSTER16
         asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
 #endif
     } else {
@@ -1489,7 +1489,7 @@ __device__ __forceinline__ void run(
         mine[t] = acc;
     }
     __syncthreads();
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
     if constexpr (kConvResidual) {
         sm89::barrier(gate_step_barriers, 3, kGateCluster);
     }
@@ -1500,7 +1500,7 @@ __device__ __forceinline__ void run(
         const uint32_t dst_rank = uint32_t(t / kGateHalves);
         const int half = t % kGateHalves;
         const float4 v4 = reinterpret_cast<const float4*>(mine + half * kGateRank)[dst_rank];
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
         gate_step_mail.send<4>(kGateCluster, int(dst_rank),
                                gate_smem_addr(&mail.gathered[int(rank) * kGateHalves + half][0]), gather_barrier,
                                {__float_as_uint(v4.x), __float_as_uint(v4.y), __float_as_uint(v4.z),
@@ -1543,7 +1543,7 @@ __device__ __forceinline__ void run(
         const uint32_t b3 = __shfl_sync(0xffffffffu, bits, 3);
         const uint32_t b0 = __shfl_sync(0xffffffffu, bits, 0);
         if (lane < kGateCluster) {
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
             gate_step_mail.send<2>(kGateCluster, lane, gate_smem_addr(mail.down_s + int(rank) * kGateRowsPerRank),
                                    down_barrier, {b0 | (b1 << 16), b2 | (b3 << 16)});
 #else
@@ -1615,7 +1615,7 @@ __device__ __forceinline__ void run(
         const float s0 = __shfl_sync(0xffffffffu, acc, 0);
         const float s1 = __shfl_sync(0xffffffffu, acc, 1);
         if (lane < kGateCluster) {
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
             gate_step_mail.send<2>(kGateCluster, lane, gate_smem_addr(mail.norm_parts + int(rank) * kGateHalves),
                                    norm_barrier, {__float_as_uint(s0), __float_as_uint(s1)});
 #else
@@ -1642,7 +1642,7 @@ __device__ __forceinline__ void run(
 }  // namespace depth_gate
 
 // Pre-attention depth attention + 3 message gates (BF16 weights), grid (16, 3, 1), 288 threads.
-extern "C" __global__ void SIPHON_CLUSTER_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
+extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
 depth_gate_step_2304(const float* blocks, int nb, const __nv_bfloat16* partial_bf16, float* normed_partial,
                      const float* __restrict__ queries, int q_stride,
                      const __nv_bfloat16* __restrict__ down_weight0,
@@ -1679,7 +1679,7 @@ depth_gate_step_2304(const float* blocks, int nb, const __nv_bfloat16* partial_b
 }
 
 // Pre-attention depth attention + 3 message gates (FP8 weights), grid (16, 3, 1), 288 threads.
-extern "C" __global__ void SIPHON_CLUSTER_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
+extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
 depth_gate_step_fp8_2304(const float* blocks, int nb, const __nv_bfloat16* partial_bf16,
                          float* normed_partial, const float* __restrict__ queries, int q_stride,
                          const uint8_t* __restrict__ down_weight0, const uint8_t* __restrict__ down_weight1,
@@ -1721,7 +1721,7 @@ depth_gate_step_fp8_2304(const float* blocks, int nb, const __nv_bfloat16* parti
 
 // Pre-MLP short_conv_residual + depth attention + message gate (BF16), grid (16, 1, 1),
 // 288 threads. Leaves moe_router_step_2304 separate so its router weight loads overlap via PDL.
-extern "C" __global__ void SIPHON_CLUSTER_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
+extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
 depth_gate_mlp_step_2304(const float* blocks, int nb, const __nv_bfloat16* partial_bf16,
                          const __nv_bfloat16* __restrict__ conv_weight, float* conv_state,
                          const __nv_bfloat16* conv_hidden, float* residual,
@@ -1738,7 +1738,7 @@ depth_gate_mlp_step_2304(const float* blocks, int nb, const __nv_bfloat16* parti
 
 // Pre-MLP short_conv_residual + depth attention + message gate (FP8), grid (16, 1, 1),
 // 288 threads. Leaves moe_router_step_2304 separate so its router weight loads overlap via PDL.
-extern "C" __global__ void SIPHON_CLUSTER_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
+extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
 depth_gate_mlp_step_fp8_2304(const float* blocks, int nb, const __nv_bfloat16* partial_bf16,
                              const __nv_bfloat16* __restrict__ conv_weight, float* conv_state,
                              const __nv_bfloat16* conv_hidden, float* residual,
@@ -2729,7 +2729,7 @@ __device__ __forceinline__ uint32_t pack_bf16(__nv_bfloat16 lo, __nv_bfloat16 hi
 }
 
 __device__ __forceinline__ void send_v2(uint32_t local, uint32_t barrier, uint32_t rank, float x, float y) {
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
     gate_rows_mail.send<2>(kGateCluster, int(rank), local, barrier, {__float_as_uint(x), __float_as_uint(y)});
 #else
     asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.b32 [%0], {%1, %2}, [%3];" ::"r"(
@@ -2740,7 +2740,7 @@ __device__ __forceinline__ void send_v2(uint32_t local, uint32_t barrier, uint32
 }
 
 __device__ __forceinline__ void send_v4(uint32_t local, uint32_t barrier, uint32_t rank, uint4 v) {
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
     gate_rows_mail.send<4>(kGateCluster, int(rank), local, barrier, {v.x, v.y, v.z, v.w});
 #else
     asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%0], {%1, %2, %3, %4}, [%5];" ::"r"(
@@ -2780,7 +2780,7 @@ __device__ __forceinline__ void run(const GateRowsArgs& a, uint4* ring) {
     const int total_groups = (a.rows + kMaxRows - 1) / kMaxRows;
     const uint32_t parts_barrier = gate_smem_addr(&arrived[0]);
     const uint32_t down_barrier = gate_smem_addr(&arrived[1]);
-#if !SIPHON_SM89
+#if SIPHON_CLUSTER16
     if (t == 0) {
         for (int i = 0; i < 2; ++i) {
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(gate_smem_addr(&arrived[i])) : "memory");
@@ -2847,7 +2847,7 @@ __device__ __forceinline__ void run(const GateRowsArgs& a, uint4* ring) {
     if (a.rows > 0) {
         pdl_wait();
     }
-#if !SIPHON_SM89
+#if SIPHON_CLUSTER16
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 #endif
     // The norm weights of row `rank`, for blocks below `kMaxRows` (reused across all groups;
@@ -2871,7 +2871,7 @@ __device__ __forceinline__ void run(const GateRowsArgs& a, uint4* ring) {
         const uint32_t parity = uint32_t(iter & 1);
         if (iter > 0) {
             __syncthreads();
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
             sm89::barrier(gate_rows_barriers, 12, kGateCluster);
 #else
             if (t == 0) {
@@ -3051,7 +3051,7 @@ __device__ __forceinline__ void run(const GateRowsArgs& a, uint4* ring) {
         }
         if (norm) {
             // Every block's outputs are visible to the cluster after the barrier.
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
             sm89::barrier(gate_rows_barriers, 12, kGateCluster);
 #else
             asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
@@ -3103,13 +3103,13 @@ __device__ __forceinline__ void run(const GateRowsArgs& a, uint4* ring) {
 // gate_rows::run with BF16 down weights, and with E4M3 down weights. The grid is
 // (16, gates, ceil(rows / 8)) blocks of 288 threads, one cluster per gate and 8 rows, with
 // gate_rows::smem_bytes<fp8>() bytes of dynamic shared memory.
-extern "C" __global__ void SIPHON_CLUSTER_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
+extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
 message_gate_rows_2304(const __grid_constant__ gate_rows::GateRowsArgs args) {
     extern __shared__ uint4 gate_ring[];
     gate_rows::run<false>(args, gate_ring);
 }
 
-extern "C" __global__ void SIPHON_CLUSTER_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
+extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
 message_gate_rows_fp8_2304(const __grid_constant__ gate_rows::GateRowsArgs args) {
     extern __shared__ uint4 gate_ring[];
     gate_rows::run<true>(args, gate_ring);

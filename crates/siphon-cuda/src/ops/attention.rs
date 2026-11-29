@@ -1727,10 +1727,10 @@ impl Attention {
             .u32(window)
             .u32(extent)
             .f32(SCALE);
-        let min_splits = if cfg!(sm89) {
-            12
-        } else {
+        let min_splits = if cfg!(cluster16) {
             ((3 * rows).min(24) as u32).saturating_sub(2).max(1)
+        } else {
+            12
         };
         let rows_blocks = exact_split_blocks(self.sms, slots).max(min_splits) + 2;
         let config = LaunchConfig {
@@ -1838,10 +1838,10 @@ impl Attention {
             .ptr(tree_attn_anc, stream)
             .ptr_mut(k_stage, stream)
             .ptr_mut(v_stage, stream);
-        let min_splits = if cfg!(sm89) {
-            12
-        } else {
+        let min_splits = if cfg!(cluster16) {
             ((3 * rows).min(24) as u32).saturating_sub(2).max(1)
+        } else {
+            12
         };
         let rows_blocks = exact_split_blocks(self.sms, slots).max(min_splits) + 2;
         let config = LaunchConfig {

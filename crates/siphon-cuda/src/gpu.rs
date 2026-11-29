@@ -51,9 +51,9 @@ impl Gpu {
         let (major, minor) = ctx.compute_capability()?;
         let device = format!("sm_{major}{minor}");
         let runs = if cfg!(sm89) {
-            "the RTX 4090"
+            "RTX 40-series (Ada, sm_89) GPUs"
         } else {
-            "the RTX 5090 and RTX PRO 6000 Blackwell"
+            "RTX 50-series and RTX PRO Blackwell (sm_120) GPUs"
         };
         ensure!(
             KERNEL_ARCH.trim_end_matches('a') == device,
@@ -78,6 +78,41 @@ impl Gpu {
             .ctx
             .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         Ok(usize::try_from(sms)?)
+    }
+
+    /// Reads the device's L2 cache size in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver cannot read the device attribute.
+    pub fn l2_cache_bytes(&self) -> anyhow::Result<usize> {
+        let bytes = self
+            .ctx
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?;
+        Ok(usize::try_from(bytes.max(0))?)
+    }
+
+    /// Computes theoretical peak DRAM bandwidth in bytes/second from memory clock rate and
+    /// bus width (`2 * mem_clock_khz * 1e3 * bus_width_bits / 8`), falling back to the
+    /// architecture baseline when a driver reports zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver cannot read the device attributes.
+    pub fn dram_bandwidth_bytes_per_sec(&self) -> anyhow::Result<f64> {
+        let clock_khz = self
+            .ctx
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)?;
+        let bus_bits = self
+            .ctx
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?;
+        if clock_khz > 0 && bus_bits > 0 {
+            let hz = f64::from(clock_khz) * 1e3;
+            let bytes_per_transfer = f64::from(bus_bits) / 8.0;
+            Ok(2.0 * hz * bytes_per_transfer)
+        } else {
+            Ok(if cfg!(sm89) { 1.008e12 } else { 1.792e12 })
+        }
     }
 
     /// The driver context used for allocations and kernel loading on this device.
@@ -526,6 +561,55 @@ pub(crate) fn sync_event(stream: &CudaStream) -> anyhow::Result<CudaEvent> {
         .context()
         .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
         .context("creating a synchronization event")
+}
+
+/// Verifies that the active CUDA device can launch a 16-block non-portable cluster for
+/// `func` (requiring `CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED = 1` already set).
+///
+/// Fails fast at module load with an actionable rebuild hint on non-GB202 Blackwell dies
+/// (e.g. RTX 5080 / 5070 Ti / 5070 / 5060 Ti with 10–12 SMs/GPC) if a `SIPHON_CLUSTER16=1`
+/// binary is run on them.
+#[cfg(cluster16)]
+pub(crate) fn check_cluster16_support(
+    ctx: &Arc<CudaContext>,
+    func: &CudaFunction,
+    name: &str,
+    block_dim: u32,
+    shared_mem_bytes: u32,
+) -> anyhow::Result<()> {
+    ctx.bind_to_thread()?;
+    let config = sys::CUlaunchConfig {
+        gridDimX: 16,
+        gridDimY: 1,
+        gridDimZ: 1,
+        blockDimX: block_dim,
+        blockDimY: 1,
+        blockDimZ: 1,
+        sharedMemBytes: shared_mem_bytes,
+        hStream: ptr::null_mut(),
+        attrs: ptr::null_mut(),
+        numAttrs: 0,
+    };
+    let mut max_cluster: i32 = 0;
+    // SAFETY: `func` is a loaded function on the bound context, `config` is valid, and
+    // `max_cluster` receives the queried maximum potential cluster size.
+    unsafe {
+        sys::cuOccupancyMaxPotentialClusterSize(
+            &raw mut max_cluster,
+            func.cu_function(),
+            &raw const config,
+        )
+    }
+    .result()
+    .with_context(|| format!("querying max cluster size for {name}"))?;
+    ensure!(
+        max_cluster >= 16,
+        "this binary was compiled with SIPHON_CLUSTER16=1 (non-portable 16-block clusters \
+         for GB202 GPUs like RTX 5090 / RTX PRO 6000), but {} supports at most {max_cluster} \
+         blocks per cluster for {name}; rebuild with SIPHON_CLUSTER16=0",
+        ctx.name()?
+    );
+    Ok(())
 }
 
 /// Device memory as [`Gpu::memory`] reads it, in bytes.

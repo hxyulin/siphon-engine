@@ -1,14 +1,17 @@
-// Thread-block clusters for Ada (sm_89), which has none: the cluster kernels' exchanges
-// through distributed shared memory go through global memory instead, with the same
-// values summed in the same order, so the results equal the sm_120a build's bit for bit.
+// Thread-block cluster mailbox fallback for GPUs without hardware support for a kernel's
+// cluster size: Ada (`SIPHON_SM89=1`, no clusters) and non-GB202 Blackwell dies
+// (`SIPHON_CLUSTER16=0`, 10-12 SMs/GPC where 16-CTA clusters cannot co-schedule). The
+// cluster kernels' exchanges through distributed shared memory go through global memory
+// instead, with the same values summed in the same order, so the results equal the
+// hardware-cluster build's bit for bit.
 //
 // A cluster is `size` consecutive blocks along x. The blocks of a cluster are ordinary
 // blocks here, and they wait for each other, so they must all be resident at once: every
-// grid that uses this keeps its clusters at 16 blocks or fewer, and the 4090's 128 SMs
-// start blocks in index order, so the earliest unfinished cluster always has every block
-// running.
+// grid that uses this keeps its clusters at 16 blocks or fewer, and the GPU starts blocks
+// in linear index order (`blockIdx.x` fastest), so on any GPU with >= 16 SMs the earliest
+// unfinished cluster always has every block running.
 //
-// Two exchanges, matching the sm_120a kernels':
+// Two exchanges, matching the hardware-cluster kernels':
 // - Mail stands in for st.async stores into another block's shared memory that complete
 //   on its mbarrier. Each block has a mailbox in global memory that mirrors its shared
 //   memory by address: a send writes the values at the target's address in the receiver's
@@ -23,7 +26,7 @@
 
 #include "arch.cuh"
 
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
 
 #include <cstdint>
 

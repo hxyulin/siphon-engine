@@ -13,10 +13,11 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
+#[cfg(cluster16)]
+use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    LaunchConfig,
-    sys::{CUdevice_attribute, CUfunction_attribute},
+    LaunchConfig, sys::CUdevice_attribute,
 };
 use half::bf16;
 
@@ -35,7 +36,8 @@ pub const HIDDEN: usize = 2304;
 pub const SHORT_ATTN_MAX_POSITION: usize = 256;
 /// Split count for short-context (`pos < SHORT_ATTN_MAX_POSITION`) attention (`32` CTAs).
 pub const SHORT_ATTN_SPLITS: u32 = 4;
-/// Split count for sliding-window attention at `pos >= SHORT_ATTN_MAX_POSITION` (`128` CTAs, 1 wave).
+/// Maximum split count for sliding-window attention at `pos >= SHORT_ATTN_MAX_POSITION`
+/// (`128` CTAs, 1 wave on 128+ SM GPUs; scaled down by SM count on smaller Blackwell GPUs).
 pub const SLIDING_ATTN_SPLITS: u32 = 16;
 
 /// Cluster size (16 CTAs) for zero-gather FP8 depth-gate kernels.
@@ -55,14 +57,22 @@ const MAX_SPLITS: usize = 64;
 /// Threads per CTA of `decode_step_wg3_split_*` (3 warp-groups × 4 warps = 384 threads).
 const DECODE_THREADS: u32 = 384;
 
-fn cluster16_function(module: &Arc<CudaModule>, name: &str) -> anyhow::Result<CudaFunction> {
+fn cluster16_function(
+    ctx: &Arc<CudaContext>,
+    module: &Arc<CudaModule>,
+    name: &str,
+) -> anyhow::Result<CudaFunction> {
     let f = module.load_function(name)?;
-    if !cfg!(sm89) {
+    #[cfg(cluster16)]
+    {
         f.set_attribute(
             CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
             1,
         )?;
+        crate::gpu::check_cluster16_support(ctx, &f, name, GATE_THREADS, 0)?;
     }
+    #[cfg(not(cluster16))]
+    let _ = ctx;
     Ok(f)
 }
 
@@ -100,6 +110,7 @@ pub struct Megakernel {
     decode_wg3_split_fp4: CudaFunction,
     decode_wg3_split_fp4_g32: CudaFunction,
     supported: bool,
+    sliding_splits: u32,
 }
 
 impl Megakernel {
@@ -107,9 +118,9 @@ impl Megakernel {
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "megakernel", cubin!("megakernel"))?;
         let depth_gate_mlp_zg_fp8 =
-            cluster16_function(&module, "depth_gate_mlp_zerogather_fp8_2304")?;
+            cluster16_function(ctx, &module, "depth_gate_mlp_zerogather_fp8_2304")?;
         let depth_gate_pre_zg_fp8 =
-            cluster16_function(&module, "depth_gate_pre_zerogather_fp8_2304")?;
+            cluster16_function(ctx, &module, "depth_gate_pre_zerogather_fp8_2304")?;
         let da_c4_pre = module.load_function("depth_attn_c4_pre_2304")?;
         let da_c4_conv = module.load_function("depth_attn_c4_conv_2304")?;
         let decode_wg3_split_bf16 = module.load_function("decode_step_wg3_split_bf16")?;
@@ -119,7 +130,15 @@ impl Megakernel {
 
         let cc_major =
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
-        let supported = !cfg!(sm89) && cc_major >= 12;
+        let sms = usize::try_from(
+            ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
+        )?;
+        let supported = !cfg!(sm89) && cc_major >= 12 && sms >= GATE_CLUSTER as usize;
+        // `decode_step_wg3_split_*` uses 384 threads / ~160 regs (1 CTA/SM on sm_120):
+        // fit 1 exact wave (`<= sms` CTAs) across 8 KV heads, keeping 16 on 128+ SM GPUs.
+        let sliding_splits = u32::try_from(
+            (sms / KV_HEADS).clamp(SHORT_ATTN_SPLITS as usize, SLIDING_ATTN_SPLITS as usize),
+        )?;
         Ok(Self {
             depth_gate_mlp_zg_fp8,
             depth_gate_pre_zg_fp8,
@@ -130,6 +149,7 @@ impl Megakernel {
             decode_wg3_split_fp4,
             decode_wg3_split_fp4_g32,
             supported,
+            sliding_splits,
         })
     }
 
@@ -137,6 +157,12 @@ impl Megakernel {
     #[must_use]
     pub const fn is_supported(&self) -> bool {
         self.supported
+    }
+
+    /// Wave-sized sliding-window split count for `decode_step_wg3_split_*` on this GPU.
+    #[must_use]
+    pub const fn sliding_attn_splits(&self) -> u32 {
+        self.sliding_splits
     }
 
     /// Runs `depth_gate_mlp_zerogather_fp8_2304` (16-CTA zero-gather FP8 post-attn depth-gate MLP).

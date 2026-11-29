@@ -3,10 +3,11 @@
 use std::{mem::size_of, sync::Arc};
 
 use anyhow::{Context as _, ensure};
+#[cfg(cluster16)]
+use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtrMut as _,
-    LaunchConfig, PushKernelArg as _,
-    sys::{CUdevice_attribute, CUfunction_attribute},
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
+    DevicePtrMut as _, LaunchConfig, PushKernelArg as _, sys::CUdevice_attribute,
 };
 use half::bf16;
 
@@ -439,12 +440,38 @@ pub struct Routing {
     sms: usize,
 }
 
+/// Loads a 16-block router cluster function, enabling non-portable cluster size and
+/// verifying hardware support when `cfg(cluster16)` is active.
+fn load_cluster16_router(
+    ctx: &Arc<CudaContext>,
+    module: &Arc<CudaModule>,
+    name: &str,
+    block_dim: u32,
+) -> anyhow::Result<CudaFunction> {
+    let f = module.load_function(name)?;
+    #[cfg(cluster16)]
+    {
+        f.set_attribute(
+            CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
+            1,
+        )?;
+        crate::gpu::check_cluster16_support(ctx, &f, name, block_dim, 0)?;
+    }
+    #[cfg(not(cluster16))]
+    let _ = (ctx, block_dim);
+    Ok(f)
+}
+
 impl Routing {
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "routing", cubin!("routing"))?;
         let sms = usize::try_from(
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
         )?;
+        ensure!(
+            sms >= STEP_ROUTER_CLUSTER as usize,
+            "CUDA device has {sms} SMs; router clusters require at least {STEP_ROUTER_CLUSTER}"
+        );
         Ok(Self {
             router_logits_2304: module.load_function("router_logits_2304")?,
             expert_routing_128_top8: module.load_function("expert_routing_128_top8")?,
@@ -456,28 +483,18 @@ impl Routing {
                 .load_function("moe_router_logits_tc_rows_2304")?,
             moe_router_route_rows_2304: module.load_function("moe_router_route_rows_2304")?,
             depth_attention_step_2304: module.load_function("depth_attention_step_2304")?,
-            moe_router_step_2304: {
-                let f = module.load_function("moe_router_step_2304")?;
-                // Its compiled cluster of 16 blocks is above the portable limit of 8. The
-                // sm_89 build has no clusters.
-                if !cfg!(sm89) {
-                    f.set_attribute(
-                        CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
-                        1,
-                    )?;
-                }
-                f
-            },
-            moe_router_step_rows_2304: {
-                let f = module.load_function("moe_router_step_rows_2304")?;
-                if !cfg!(sm89) {
-                    f.set_attribute(
-                        CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
-                        1,
-                    )?;
-                }
-                f
-            },
+            moe_router_step_2304: load_cluster16_router(
+                ctx,
+                &module,
+                "moe_router_step_2304",
+                u32::try_from(EXPERTS / STEP_ROUTER_CLUSTER as usize * 32)?,
+            )?,
+            moe_router_step_rows_2304: load_cluster16_router(
+                ctx,
+                &module,
+                "moe_router_step_rows_2304",
+                DEPTH_THREADS,
+            )?,
             depth_attention_rows_2304: ROWS_QUERY_COUNTS
                 .iter()
                 .map(|nq| {

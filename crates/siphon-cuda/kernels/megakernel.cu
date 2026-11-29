@@ -172,6 +172,20 @@ __device__ __forceinline__ uint32_t cluster_rank() {
     return r;
 }
 
+__device__ __forceinline__ uint32_t gate_cluster_rank() {
+#if SIPHON_CLUSTER16
+    return cluster_rank();
+#else
+    return blockIdx.x % kGateCluster;
+#endif
+}
+
+#if !SIPHON_CLUSTER16
+// Per-block mailboxes for depth_gate_zerogather_fp8_run on non-GB202 Blackwell dies
+// (3 gates x 16 blocks, 24 KiB covers the full ~21.4 KiB static SMEM frame).
+__device__ sm89::Mailboxes<3 * kGateCluster, 24576> mega_gate_mail;
+#endif
+
 __device__ __forceinline__ uint32_t smem_addr(const void* p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
@@ -308,12 +322,13 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
     const int sub = lane & 3;
     const int ca = 4 * t;
     const int cb = 4 * (t + kGateThreads);
-    const uint32_t rank = cluster_rank();
+    const uint32_t rank = gate_cluster_rank();
     const int ch0 = int(rank) * kChPerBlock;
 
     const uint32_t down_barrier = smem_addr(&mail.arrived[0]);
     const uint32_t norm_barrier = smem_addr(&mail.arrived[1]);
 
+#if SIPHON_CLUSTER16
     if (t == 0) {
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(down_barrier) : "memory");
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(norm_barrier) : "memory");
@@ -322,6 +337,7 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
         mbarrier_expect(norm_barrier, sizeof(mail.norm_parts));
     }
     asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+#endif
 
     // Preload ALL read-only weights & pre-convert E4M3 -> F16x2 BEFORE `pdl_wait()`!
     float q[8];
@@ -592,7 +608,9 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
     }
     __syncthreads();
 
+#if SIPHON_CLUSTER16
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+#endif
     if (warp == 0) {
         const float acc = lane < kGateRowsPerRank ? (down_half[lane][0] + down_half[lane][1]) : 0.f;
         const __nv_bfloat16 d = __float2bfloat16(d_scale * acc);
@@ -602,15 +620,24 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
         const uint32_t b2 = __shfl_sync(0xffffffffu, bits, 2);
         const uint32_t b3 = __shfl_sync(0xffffffffu, bits, 3);
         if (lane < kGateCluster) {
+#if SIPHON_CLUSTER16
             const uint32_t dst = cluster_addr(smem_addr(mail.down_s + int(rank) * kGateRowsPerRank), uint32_t(lane));
             asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.b32 [%0], {%1, %2}, [%3];"
                          ::"r"(dst), "r"(b0 | (b1 << 16)), "r"(b2 | (b3 << 16)),
                          "r"(cluster_addr(down_barrier, uint32_t(lane)))
                          : "memory");
+#else
+            mega_gate_mail.send<2>(kGateCluster, lane, smem_addr(mail.down_s + int(rank) * kGateRowsPerRank),
+                                   down_barrier, {b0 | (b1 << 16), b2 | (b3 << 16)});
+#endif
         }
     }
+#if SIPHON_CLUSTER16
     mbarrier_wait_parity0(down_barrier);
     __syncthreads();
+#else
+    mega_gate_mail.wait<true>(kGateCluster, down_barrier, mail.down_s, sizeof(mail.down_s));
+#endif
 
     if constexpr (kConvResidual) {
         if (t < kChPerBlock / 4) {
@@ -671,15 +698,24 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
         const float s0 = __shfl_sync(0xffffffffu, acc, 0);
         const float s1 = __shfl_sync(0xffffffffu, acc, 1);
         if (lane < kGateCluster) {
+#if SIPHON_CLUSTER16
             const uint32_t dst = cluster_addr(smem_addr(mail.norm_parts + int(rank) * kGateHalves), uint32_t(lane));
             asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.b32 [%0], {%1, %2}, [%3];"
                          ::"r"(dst), "r"(__float_as_uint(s0)), "r"(__float_as_uint(s1)),
                          "r"(cluster_addr(norm_barrier, uint32_t(lane)))
                          : "memory");
+#else
+            mega_gate_mail.send<2>(kGateCluster, lane, smem_addr(mail.norm_parts + int(rank) * kGateHalves),
+                                   norm_barrier, {__float_as_uint(s0), __float_as_uint(s1)});
+#endif
         }
     }
+#if SIPHON_CLUSTER16
     mbarrier_wait_parity0(norm_barrier);
     __syncthreads();
+#else
+    mega_gate_mail.wait<true>(kGateCluster, norm_barrier, mail.norm_parts, sizeof(mail.norm_parts));
+#endif
     const float total = warp_sum(mail.norm_parts[lane]);
     const float inv = inv_rms_f32(total, eps);
     if (sub == 0) {
@@ -2159,7 +2195,7 @@ __device__ __forceinline__ void decode_step_wg3_run(
 // ===========================================================================
 
 // Win #1A: 16-CTA Zero-Gather FP8 Post-Attention Depth-Gate MLP (24 looped visits)
-extern "C" __global__ void SIPHON_CLUSTER_DIMS(mega::kGateCluster)
+extern "C" __global__ void SIPHON_CLUSTER16_DIMS(mega::kGateCluster)
     __launch_bounds__(mega::kGateThreads, 1)
 depth_gate_mlp_zerogather_fp8_2304(
     const float* blocks, int nb, const __nv_bfloat16* partial_bf16,
@@ -2187,7 +2223,7 @@ depth_gate_mlp_zerogather_fp8_2304(
 }
 
 // Win #1B: 16-CTA Zero-Gather FP8 Pre-Attention Depth-Gate (24 looped visits)
-extern "C" __global__ void SIPHON_CLUSTER_DIMS(mega::kGateCluster)
+extern "C" __global__ void SIPHON_CLUSTER16_DIMS(mega::kGateCluster)
     __launch_bounds__(mega::kGateThreads, 1)
 depth_gate_pre_zerogather_fp8_2304(
     const float* blocks, int nb, const __nv_bfloat16* partial_bf16, float* normed_partial,

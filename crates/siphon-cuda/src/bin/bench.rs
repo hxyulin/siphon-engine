@@ -115,9 +115,6 @@ mod linux {
         },
     };
 
-    /// DRAM bandwidth of the RTX 5090, or of the RTX 4090 for the sm_89 build.
-    const PEAK_BANDWIDTH: f64 = if cfg!(sm89) { 1.008e12 } else { 1.79e12 };
-
     /// Exact weight bytes read by one `B = 1` decode step for the loaded `weights`,
     /// `passes`, and active MoE `top_k`.
     fn active_weight_bytes(
@@ -595,6 +592,8 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
         kv_bytes: f64,
         /// Weight bytes one step reads.
         weight_bytes: f64,
+        /// Device theoretical peak DRAM bandwidth in bytes/second.
+        peak_bandwidth: f64,
         /// Clocks read right after the timed run, while the GPU is still at speed.
         sm_mhz: String,
         mem_mhz: String,
@@ -614,11 +613,11 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
         }
 
         fn weight_fraction(&self) -> f64 {
-            self.weight_bytes / self.mean() / PEAK_BANDWIDTH
+            self.weight_bytes / self.mean() / self.peak_bandwidth
         }
 
         fn total_fraction(&self) -> f64 {
-            (self.weight_bytes + self.kv_bytes) / self.mean() / PEAK_BANDWIDTH
+            (self.weight_bytes + self.kv_bytes) / self.mean() / self.peak_bandwidth
         }
     }
 
@@ -915,6 +914,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
                 total,
                 kv_bytes: (mean_context * kv_bytes_per_token + ring_bytes) as f64,
                 weight_bytes,
+                peak_bandwidth: gpu.dram_bandwidth_bytes_per_sec()?,
                 sm_mhz: after.sm_mhz,
                 mem_mhz: after.mem_mhz,
             });

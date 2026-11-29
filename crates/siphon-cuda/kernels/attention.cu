@@ -7642,11 +7642,13 @@ static_assert(sizeof(RowsMerge) <= sizeof(RowsShared<Bf16Format>));
 
 // What a combining block keeps in shared memory: its arrival order among the KV head's
 // blocks, and the rescale factor of every partial and the combined sum of up to kRowsWarps
-// query rows at once. On sm_89, 12 combiners x 2 queries lets sliding-window attention_rows
-// launch 16 split + 2 recent = 18 blocks/head (144 blocks = 1 exact wave on 128 SMs).
-// On sm_120a, 24 combiners x 1 query keeps 1 query/combiner for all W=1..8 while
-// `ops/attention.rs` clamps sliding `rows_blocks` to `max(19, 3 * rows)` (1 wave for W=1..7).
-#if SIPHON_SM89
+// query rows at once. On non-GB202 GPUs (`!SIPHON_CLUSTER16`: all sm_89 Ada cards and
+// smaller sm_120a Blackwell cards), 12 combiners x 2 queries lets sliding-window
+// attention_rows launch fewer blocks/head (e.g. 16 split + 2 recent = 18 blocks/head,
+// 144 blocks = 1 exact wave on 128 SMs). On GB202 (`SIPHON_CLUSTER16=1`, 170-188 SMs),
+// 24 combiners x 1 query keeps 1 query/combiner for all W=1..8 while `ops/attention.rs`
+// clamps sliding `rows_blocks` to `max(19, 3 * rows)` (1 wave for W=1..7).
+#if !SIPHON_CLUSTER16
 constexpr int kRowsCombineQueries = 2;
 constexpr int kRowsCombiners = 12;
 #else

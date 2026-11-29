@@ -5,7 +5,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    DevicePtr as _, DevicePtrMut as _, LaunchConfig, PushKernelArg as _, sys::CUfunction_attribute,
+    DevicePtr as _, DevicePtrMut as _, LaunchConfig, PushKernelArg as _,
+    sys::{CUdevice_attribute, CUfunction_attribute},
 };
 use half::bf16;
 
@@ -465,6 +466,7 @@ pub struct Misc {
     message_gate_rows_2304: CudaFunction,
     message_gate_rows_fp8_2304: CudaFunction,
     decode_prologue_2304: CudaFunction,
+    sms: usize,
 }
 
 /// Launch shape for a grid-stride loop over `n` elements.
@@ -477,31 +479,32 @@ fn grid_stride(n: usize) -> LaunchConfig {
     }
 }
 
-/// Loads a kernel compiled with a cluster of 16 blocks, above the portable limit of 8. The
-/// sm_89 build compiles it without clusters.
-fn cluster_function(module: &Arc<CudaModule>, name: &str) -> anyhow::Result<CudaFunction> {
-    let f = module.load_function(name)?;
-    if !cfg!(sm89) {
-        f.set_attribute(
-            CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
-            1,
-        )?;
-    }
-    Ok(f)
-}
-
-/// [`cluster_function`] with `smem` bytes of dynamic shared memory.
-fn gate_rows_function(
+/// Loads a kernel compiled with a cluster of 16 blocks, above the portable limit of 8.
+/// Builds without `cluster16` (`sm_89` or `SIPHON_CLUSTER16=0`) compile it without clusters.
+fn cluster_function(
+    ctx: &Arc<CudaContext>,
     module: &Arc<CudaModule>,
     name: &str,
     smem: u32,
 ) -> anyhow::Result<CudaFunction> {
-    let f = cluster_function(module, name)?;
-    f.set_attribute(
-        CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-        i32::try_from(smem)?,
-    )
-    .with_context(|| format!("raising the shared memory of {name}"))?;
+    let f = module.load_function(name)?;
+    if smem > 0 {
+        f.set_attribute(
+            CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            i32::try_from(smem)?,
+        )
+        .with_context(|| format!("raising the shared memory of {name}"))?;
+    }
+    #[cfg(cluster16)]
+    {
+        f.set_attribute(
+            CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
+            1,
+        )?;
+        crate::gpu::check_cluster16_support(ctx, &f, name, GATE_OUT_THREADS, smem)?;
+    }
+    #[cfg(not(cluster16))]
+    let _ = ctx;
     Ok(f)
 }
 
@@ -518,6 +521,13 @@ impl Misc {
     /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "misc", cubin!("misc"))?;
+        let sms = usize::try_from(
+            ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
+        )?;
+        ensure!(
+            sms >= GATE_CLUSTER as usize,
+            "CUDA device has {sms} SMs; message-gate clusters require at least {GATE_CLUSTER}"
+        );
         Ok(Self {
             message_gate_combine_f32: module.load_function("message_gate_combine_f32")?,
             cast_f32_to_bf16: module.load_function("cast_f32_to_bf16")?,
@@ -542,26 +552,46 @@ impl Misc {
             message_gate_norm_rows_3_bf16_2304: module
                 .load_function("message_gate_norm_rows_3_bf16_2304")?,
             argmax_wide_f32: module.load_function("argmax_wide_f32")?,
-            message_gate_step_2304: cluster_function(&module, "message_gate_step_2304")?,
-            message_gate_step_fp8_2304: cluster_function(&module, "message_gate_step_fp8_2304")?,
-            depth_gate_step_2304: cluster_function(&module, "depth_gate_step_2304")?,
-            depth_gate_step_fp8_2304: cluster_function(&module, "depth_gate_step_fp8_2304")?,
-            depth_gate_mlp_step_2304: cluster_function(&module, "depth_gate_mlp_step_2304")?,
+            message_gate_step_2304: cluster_function(ctx, &module, "message_gate_step_2304", 0)?,
+            message_gate_step_fp8_2304: cluster_function(
+                ctx,
+                &module,
+                "message_gate_step_fp8_2304",
+                0,
+            )?,
+            depth_gate_step_2304: cluster_function(ctx, &module, "depth_gate_step_2304", 0)?,
+            depth_gate_step_fp8_2304: cluster_function(
+                ctx,
+                &module,
+                "depth_gate_step_fp8_2304",
+                0,
+            )?,
+            depth_gate_mlp_step_2304: cluster_function(
+                ctx,
+                &module,
+                "depth_gate_mlp_step_2304",
+                0,
+            )?,
             depth_gate_mlp_step_fp8_2304: cluster_function(
+                ctx,
                 &module,
                 "depth_gate_mlp_step_fp8_2304",
+                0,
             )?,
-            message_gate_rows_2304: gate_rows_function(
+            message_gate_rows_2304: cluster_function(
+                ctx,
                 &module,
                 "message_gate_rows_2304",
                 GATE_ROWS_SMEM_BF16,
             )?,
-            message_gate_rows_fp8_2304: gate_rows_function(
+            message_gate_rows_fp8_2304: cluster_function(
+                ctx,
                 &module,
                 "message_gate_rows_fp8_2304",
                 GATE_ROWS_SMEM_FP8,
             )?,
             decode_prologue_2304: module.load_function("decode_prologue_2304")?,
+            sms,
         })
     }
 
@@ -1332,9 +1362,12 @@ impl Misc {
             (&self.message_gate_rows_2304, GATE_ROWS_SMEM_BF16)
         };
         let total_groups = rows.div_ceil(GATE_CLUSTER_ROWS);
-        // Cap concurrent clusters to <= 9 so every launch fits one Blackwell wave (170-188 SMs)
-        // and sm_89's 12-cluster mailbox table while reusing down/forget/gain weights in smem.
-        let max_z = if n == 3 { 3 } else { 8 / n };
+        // Cap concurrent clusters to one resident wave (`sms / 16`, at most 9 so we stay
+        // within `gate_rows_mail`'s 12-cluster table) while reusing down/forget/gain weights
+        // in smem across persistent row groups.
+        let wave_clusters = (self.sms / GATE_CLUSTER as usize).max(1);
+        let cap_z = if n == 3 { 3 } else { 8 / n };
+        let max_z = (wave_clusters / n).clamp(1, cap_z);
         let grid_z = total_groups.min(max_z);
         let config = LaunchConfig {
             grid_dim: (GATE_CLUSTER, u32::try_from(n)?, u32::try_from(grid_z)?),

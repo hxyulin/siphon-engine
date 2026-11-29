@@ -535,6 +535,10 @@ struct Ctx {
     /// `None` uses default coupled Gumbel-Max race; `Some(1.0)` is exact lossless
     /// Leviathan/Chen rejection; `Some(0.70..0.95)` is Pareto-optimal controlled-lossy.
     spec_beta: Option<f32>,
+    /// Bytes of the LM head prefetched into L2 during the last visit (`<= L2 / 2`, capped at 32 MiB).
+    lm_head_prefetch_bytes: usize,
+    /// Paced L2 prefetch rate in TB/s for FP8 weights, scaled from the GPU's peak DRAM bandwidth.
+    prefetch_tb_per_s: f32,
 }
 
 impl std::fmt::Debug for Model {
@@ -794,6 +798,15 @@ impl Model {
         } else {
             Products::Bf16
         };
+        let l2_bytes = gpu.l2_cache_bytes()?;
+        let lm_head_prefetch_bytes = if l2_bytes > 0 {
+            (l2_bytes / 2).clamp(8 << 20, LM_HEAD_PREFETCH_BYTES)
+        } else {
+            LM_HEAD_PREFETCH_BYTES
+        };
+        let peak_tb_per_s = (gpu.dram_bandwidth_bytes_per_sec()? / 1e12) as f32;
+        let prefetch_tb_per_s =
+            (peak_tb_per_s * PREFETCH_BW_FRACTION).clamp(0.15, PREFETCH_TB_PER_S_MAX);
         Ok(Self {
             ctx: Ctx {
                 config,
@@ -821,6 +834,8 @@ impl Model {
                 moe_pruning: MoePruning::default(),
                 accept_margin: 0.0,
                 spec_beta: None,
+                lm_head_prefetch_bytes,
+                prefetch_tb_per_s,
             },
             passes,
             rounded_below: 0,
@@ -2327,7 +2342,12 @@ const LM_HEAD_PREFETCH_BYTES: usize = 32 << 20;
 /// 0.6 took 4.485 and 5.048; 0.7 took 4.334 and 4.915 (and beat 0.8 across all verify
 /// widths 1..=8 by 0.06 to 0.11 ms); 0.8 took 4.354 and 4.869; 0.9 took 4.487 and 4.946;
 /// loads took 4.528 and 4.962; no prefetch took 5.051 and 5.467.
-const PREFETCH_TB_PER_S: f32 = if cfg!(sm89) { 0.7 } else { 1.5 };
+/// Target fraction of theoretical peak DRAM bandwidth for paced FP8 L2 prefetches.
+/// Matches ~1.50 TB/s on RTX 5090 (1.792 TB/s * 0.84) and ~0.70 TB/s on RTX 4090
+/// (1.008 TB/s * 0.70), scaling smoothly to 4060–4080 and 5060–5080 GPUs.
+const PREFETCH_BW_FRACTION: f32 = if cfg!(sm89) { 0.70 } else { 0.84 };
+/// Upper clamp on paced prefetch rate (TB/s).
+const PREFETCH_TB_PER_S_MAX: f32 = 2.0;
 
 /// The first bytes of a buffer to prefetch, at most its whole length.
 struct PrefetchStart<'a>(&'a dyn Prefetch, usize);
@@ -2574,7 +2594,7 @@ impl Ctx {
                     (_, Some(fp8)) => fp8,
                     (None, None) => self.weights.lm_head.slice(),
                 };
-            lm_head_start = PrefetchStart(lm_head, LM_HEAD_PREFETCH_BYTES);
+            lm_head_start = PrefetchStart(lm_head, self.lm_head_prefetch_bytes);
             prefetch.push(&lm_head_start);
         }
         self.kernels
@@ -2590,7 +2610,7 @@ impl Ctx {
     /// reads of the window's cache. At 1.2 TB/s it took 3.831 ms at context 0.
     fn prefetch_pace(&self, layer: usize) -> Pace {
         if self.weights.layers[layer].fp8.is_some() {
-            Pace::Rate(PREFETCH_TB_PER_S)
+            Pace::Rate(self.prefetch_tb_per_s)
         } else {
             Pace::Loads
         }
@@ -3102,7 +3122,7 @@ impl Ctx {
             if short_ctx {
                 Some(megakernel::SHORT_ATTN_SPLITS)
             } else if sliding {
-                Some(megakernel::SLIDING_ATTN_SPLITS)
+                Some(self.kernels.megakernel.sliding_attn_splits())
             } else {
                 None
             }

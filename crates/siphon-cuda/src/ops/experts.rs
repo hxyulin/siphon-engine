@@ -555,6 +555,13 @@ unsafe impl DeviceRepr for TensorMap {}
 
 /// Encodes `[experts * n, row_bytes]` row-major `u8` weights into a `SWIZZLE_64B` 2D TMA
 /// descriptor with box `[64, 128]`.
+#[cfg_attr(
+    sm89,
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "sm_120a path returns CUDA driver errors"
+    )
+)]
 fn encode_weight_tma_2d(
     weight: &CudaSlice<u8>,
     stream: &CudaStream,

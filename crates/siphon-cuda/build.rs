@@ -2,11 +2,71 @@
 //! `SIPHON_KERNELS_HASH`, which the prefix cache's saved files record.
 //!
 //! Only runs when targeting Linux. Finds `nvcc` through `NVCC`, then `CUDA_HOME`,
-//! then `PATH`. `SIPHON_CUDA_ARCH` overrides the default `sm_120a` target: `sm_89` builds
-//! for the RTX 4090 and sets the `sm89` cfg, which turns off what only `sm_120a` can run.
+//! then `PATH`. `SIPHON_CUDA_ARCH` overrides the target (`sm_120a` for Blackwell RTX 50-series
+//! and RTX PRO Blackwell; `sm_89` for Ada RTX 40-series, which sets `cfg(sm89)` and turns off
+//! Blackwell-only instructions). When `SIPHON_CUDA_ARCH` is unset on Linux, `build.rs` probes
+//! `nvidia-smi` for the local GPU's compute capability and falls back to `sm_120a`.
+//!
+//! `SIPHON_CLUSTER16` (`1` or `0`) selects whether Blackwell `sm_120a` kernels use non-portable
+//! 16-block thread-block clusters (requiring 16 SMs/GPC, i.e. GB202: RTX 5090 and RTX PRO 6000)
+//! or portable mailbox exchanges compatible with every RTX 50-series die (RTX 5080, 5070 Ti,
+//! 5070, 5060 Ti). When unset, `build.rs` enables `cluster16` for GB202 GPUs (or when no GPU
+//! is detected) and disables it on smaller Blackwell GPUs. Always `0` on `sm_89`.
 //! On docs.rs, writes placeholder cubins so rustdoc can check the Linux API without CUDA.
 
 use std::{env, fs, path::PathBuf, process::Command};
+
+/// Queries the first local GPU's `(compute_cap, name)` via `nvidia-smi`, if available.
+fn detect_local_gpu() -> Option<(String, String)> {
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=compute_cap,name", "--format=csv,noheader"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let line = text.lines().next()?.trim();
+    let (cc, name) = line.split_once(',')?;
+    Some((cc.trim().to_owned(), name.trim().to_owned()))
+}
+
+/// Whether `name` is a Blackwell GB202 GPU (16 SMs/GPC) that supports 16-block clusters
+/// even for high-shared-memory kernels (`message_gate_rows_*`, 60-76 KiB/CTA).
+fn gpu_supports_cluster16(name: &str) -> bool {
+    name.contains("RTX 5090") || name.contains("RTX PRO 6000")
+}
+
+/// Resolves `(arch, sm89, cluster16, fast_math)` from environment overrides and local GPU
+/// detection (when targeting Linux outside docs.rs).
+fn resolve_target(target_linux: bool) -> (String, bool, bool, bool) {
+    let detected = if target_linux && env::var_os("DOCS_RS").is_none() {
+        detect_local_gpu()
+    } else {
+        None
+    };
+    let arch = env::var("SIPHON_CUDA_ARCH").unwrap_or_else(|_| match detected.as_ref() {
+        Some((cc, _)) if cc == "8.9" => "sm_89".to_owned(),
+        Some((cc, _)) if cc == "12.0" => "sm_120a".to_owned(),
+        _ => "sm_120a".to_owned(),
+    });
+    let sm89 = arch == "sm_89";
+    let cluster16 = if sm89 {
+        false
+    } else {
+        match env::var("SIPHON_CLUSTER16").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            Ok(other) => panic!("SIPHON_CLUSTER16 must be 0 or 1, got {other:?}"),
+            Err(_) => match detected.as_ref() {
+                Some((_, name)) => gpu_supports_cluster16(name),
+                None => true,
+            },
+        }
+    };
+    let fast_math = env::var("SIPHON_FAST_MATH").as_deref() == Ok("1");
+    (arch, sm89, cluster16, fast_math)
+}
 
 fn main() {
     println!("cargo::rerun-if-changed=kernels");
@@ -14,23 +74,29 @@ fn main() {
         "NVCC",
         "CUDA_HOME",
         "SIPHON_CUDA_ARCH",
+        "SIPHON_CLUSTER16",
         "SIPHON_FAST_MATH",
         "DOCS_RS",
     ] {
         println!("cargo::rerun-if-env-changed={var}");
     }
-    let arch = env::var("SIPHON_CUDA_ARCH").unwrap_or_else(|_| "sm_120a".to_owned());
-    let fast_math = env::var("SIPHON_FAST_MATH").as_deref() == Ok("1");
+    let target_linux = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+    let (arch, sm89, cluster16, fast_math) = resolve_target(target_linux);
     println!("cargo::rustc-env=SIPHON_CUDA_ARCH={arch}");
+    println!("cargo::rustc-env=SIPHON_CLUSTER16={}", u8::from(cluster16));
     println!("cargo::rustc-check-cfg=cfg(sm89)");
+    println!("cargo::rustc-check-cfg=cfg(cluster16)");
     println!("cargo::rustc-check-cfg=cfg(fast_math)");
-    if arch == "sm_89" {
+    if sm89 {
         println!("cargo::rustc-cfg=sm89");
+    }
+    if cluster16 {
+        println!("cargo::rustc-cfg=cluster16");
     }
     if fast_math {
         println!("cargo::rustc-cfg=fast_math");
     }
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+    if !target_linux {
         println!("cargo::rustc-env=SIPHON_KERNELS_HASH=none");
         return;
     }
@@ -75,6 +141,7 @@ fn main() {
         let mut cmd = Command::new(&nvcc);
         cmd.args(["-cubin", "-O3", "-std=c++20", "-lineinfo"])
             .arg(format!("-arch={arch}"))
+            .arg(format!("-DSIPHON_CLUSTER16={}", u8::from(cluster16)))
             .args(["-I", "kernels"]);
         if fast_math {
             cmd.args(["--use_fast_math", "-DSIPHON_FAST_MATH=1"]);

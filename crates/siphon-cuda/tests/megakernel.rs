@@ -177,6 +177,240 @@ fn run_parity(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end synthetic parity test for both pre-MLP and 3-gate pre-attn zero-gather kernels"
+)]
+fn megakernel_depth_gate_zerogather_matches_misc() -> anyhow::Result<()> {
+    use half::bf16;
+    use siphon_cuda::ops::{
+        linear_fp8::LinearFp8,
+        megakernel::{HIDDEN, Megakernel},
+        misc::{DepthGateSlot, Misc},
+    };
+
+    const GATE_RANK: usize = 64;
+    const EPS: f32 = 1e-6;
+
+    let gpu = Gpu::new(0)?;
+    let mega = Megakernel::load(gpu.context())?;
+    if !mega.is_supported() {
+        return Ok(());
+    }
+    let stream = gpu.stream();
+    let misc = Misc::load(gpu.context())?;
+    let linear_fp8 = LinearFp8::load(gpu.context())?;
+
+    let prng_f32 = |n: usize, seed: u32, scale: f32| -> Vec<f32> {
+        let mut s = u64::from(seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xbf58_476d_1ce4_e5b9;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = s;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                let u = ((z >> 40) as f32) / ((1u32 << 24) as f32);
+                (2.0 * u - 1.0) * scale
+            })
+            .collect()
+    };
+    let prng_bf16 = |n: usize, seed: u32, scale: f32, bias: f32| -> Vec<bf16> {
+        prng_f32(n, seed, scale)
+            .into_iter()
+            .map(|v| bf16::from_f32(v + bias))
+            .collect()
+    };
+
+    let mut gates_bf16 = Vec::new();
+    let mut gates_fp8 = Vec::new();
+    let mut norm_weights = Vec::new();
+    let mut inputs_msg = Vec::new();
+    for g in 0..3u32 {
+        let down = stream.clone_htod(&prng_bf16(GATE_RANK * 2 * HIDDEN, 100 + g * 10, 0.1, 0.0))?;
+        let forget = stream.clone_htod(&prng_bf16(HIDDEN * GATE_RANK, 101 + g * 10, 0.1, 0.0))?;
+        let gain = stream.clone_htod(&prng_bf16(HIDDEN * GATE_RANK, 102 + g * 10, 0.1, 0.0))?;
+        let fp8 = [
+            linear_fp8.quantize_any(stream, &down, GATE_RANK, 2 * HIDDEN)?,
+            linear_fp8.quantize_any(stream, &forget, HIDDEN, GATE_RANK)?,
+            linear_fp8.quantize_any(stream, &gain, HIDDEN, GATE_RANK)?,
+        ];
+        gates_bf16.push((down, forget, gain));
+        gates_fp8.push(fp8);
+        norm_weights.push(stream.clone_htod(&prng_bf16(HIDDEN, 103 + g * 10, 0.5, 1.0))?);
+        inputs_msg.push(stream.clone_htod(&prng_bf16(HIDDEN, 104 + g * 10, 0.6, 0.0))?);
+    }
+
+    let blocks = stream.clone_htod(&prng_f32(3 * HIDDEN, 200, 0.5))?;
+    let partial_x = stream.clone_htod(&prng_bf16(HIDDEN, 201, 0.8, 0.0))?;
+    let conv_w = stream.clone_htod(&prng_bf16(4 * HIDDEN, 202, 0.3, 0.0))?;
+    let conv_hidden = stream.clone_htod(&prng_bf16(HIDDEN, 203, 0.8, 0.0))?;
+    let conv_state_init = prng_f32(3 * HIDDEN, 204, 0.6);
+    let queries = stream.clone_htod(&prng_f32(3 * HIDDEN, 205, 0.4))?;
+    let m_buf = stream.clone_htod(&prng_f32(3 * HIDDEN, 206, 0.7))?;
+
+    // 1. Pre-MLP zero-gather depth gate (1 cluster of 16 blocks).
+    let mut ref_conv = stream.clone_htod(&conv_state_init)?;
+    let mut ref_res = stream.alloc_zeros::<f32>(HIDDEN)?;
+    let mut ref_mlp = stream.alloc_zeros::<bf16>(HIDDEN)?;
+    let mut ref_slot = DepthGateSlot {
+        down_weight: None,
+        input_msg: inputs_msg[0].as_view(),
+        forget: &gates_bf16[0].1,
+        gain: &gates_bf16[0].2,
+        norm_weight: &norm_weights[0],
+        normed: ref_mlp.as_view_mut(),
+        fp8: Some(&gates_fp8[0]),
+    };
+    misc.depth_gate_mlp_step(
+        stream,
+        &blocks.as_view(),
+        &partial_x.as_view(),
+        &conv_w,
+        ref_conv.as_view_mut(),
+        Some(&conv_hidden.as_view()),
+        ref_res.as_view_mut(),
+        &queries.slice(..HIDDEN),
+        &mut ref_slot,
+        &m_buf.slice(..HIDDEN),
+        None,
+        EPS,
+    )?;
+
+    let mut got_conv = stream.clone_htod(&conv_state_init)?;
+    let mut got_res = stream.alloc_zeros::<f32>(HIDDEN)?;
+    let mut got_mlp = stream.alloc_zeros::<bf16>(HIDDEN)?;
+    mega.depth_gate_mlp_zg_fp8(
+        stream,
+        &blocks.as_view(),
+        &partial_x.as_view(),
+        &conv_w,
+        got_conv.as_view_mut(),
+        Some(&conv_hidden.as_view()),
+        got_res.as_view_mut(),
+        &queries.slice(..HIDDEN),
+        &gates_fp8[0],
+        &inputs_msg[0].as_view(),
+        &m_buf.slice(..HIDDEN),
+        &norm_weights[0],
+        &mut got_mlp,
+        EPS,
+    )?;
+    stream.synchronize()?;
+
+    let ref_mlp_h: Vec<bf16> = stream.clone_dtoh(&ref_mlp)?;
+    let got_mlp_h: Vec<bf16> = stream.clone_dtoh(&got_mlp)?;
+    let max_mlp_diff = ref_mlp_h
+        .iter()
+        .zip(&got_mlp_h)
+        .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    ensure!(
+        max_mlp_diff <= 1e-2,
+        "depth_gate_mlp_zg_fp8 max diff {max_mlp_diff}"
+    );
+    let ref_conv_h: Vec<f32> = stream.clone_dtoh(&ref_conv)?;
+    let got_conv_h: Vec<f32> = stream.clone_dtoh(&got_conv)?;
+    ensure!(
+        ref_conv_h == got_conv_h,
+        "depth_gate_mlp_zg_fp8 conv_state mismatch"
+    );
+
+    // 2. Pre-attention 3-gate zero-gather depth gate (3 clusters of 16 blocks).
+    let mut ref_n = [
+        stream.alloc_zeros::<bf16>(HIDDEN)?,
+        stream.alloc_zeros::<bf16>(HIDDEN)?,
+        stream.alloc_zeros::<bf16>(HIDDEN)?,
+    ];
+    let mut got_n = [
+        stream.alloc_zeros::<bf16>(HIDDEN)?,
+        stream.alloc_zeros::<bf16>(HIDDEN)?,
+        stream.alloc_zeros::<bf16>(HIDDEN)?,
+    ];
+    {
+        let [r0, r1, r2] = &mut ref_n;
+        let mut slots = [
+            DepthGateSlot {
+                down_weight: None,
+                input_msg: inputs_msg[0].as_view(),
+                forget: &gates_bf16[0].1,
+                gain: &gates_bf16[0].2,
+                norm_weight: &norm_weights[0],
+                normed: r0.as_view_mut(),
+                fp8: Some(&gates_fp8[0]),
+            },
+            DepthGateSlot {
+                down_weight: None,
+                input_msg: inputs_msg[1].as_view(),
+                forget: &gates_bf16[1].1,
+                gain: &gates_bf16[1].2,
+                norm_weight: &norm_weights[1],
+                normed: r1.as_view_mut(),
+                fp8: Some(&gates_fp8[1]),
+            },
+            DepthGateSlot {
+                down_weight: None,
+                input_msg: inputs_msg[2].as_view(),
+                forget: &gates_bf16[2].1,
+                gain: &gates_bf16[2].2,
+                norm_weight: &norm_weights[2],
+                normed: r2.as_view_mut(),
+                fp8: Some(&gates_fp8[2]),
+            },
+        ];
+        misc.depth_gate_step(
+            stream,
+            &blocks.as_view(),
+            &partial_x.as_view(),
+            None,
+            &queries.as_view(),
+            HIDDEN,
+            &mut slots,
+            &m_buf,
+            None,
+            EPS,
+        )?;
+    }
+    {
+        let [g0, g1, g2] = &mut got_n;
+        mega.depth_gate_pre_zg_fp8(
+            stream,
+            &blocks.as_view(),
+            &partial_x.as_view(),
+            None,
+            &queries.as_view(),
+            HIDDEN,
+            [&gates_fp8[0], &gates_fp8[1], &gates_fp8[2]],
+            [
+                inputs_msg[0].as_view(),
+                inputs_msg[1].as_view(),
+                inputs_msg[2].as_view(),
+            ],
+            &m_buf.as_view(),
+            [&norm_weights[0], &norm_weights[1], &norm_weights[2]],
+            [g0, g1, g2],
+            EPS,
+        )?;
+    }
+    stream.synchronize()?;
+
+    for g in 0..3 {
+        let r: Vec<bf16> = stream.clone_dtoh(&ref_n[g])?;
+        let got: Vec<bf16> = stream.clone_dtoh(&got_n[g])?;
+        let max_diff = r
+            .iter()
+            .zip(&got)
+            .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+            .fold(0.0f32, f32::max);
+        ensure!(
+            max_diff <= 1e-2,
+            "depth_gate_pre_zg_fp8 gate {g} max diff {max_diff}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Inkling 2 Mini checkpoint and Blackwell GPU"]
 fn megakernel_parity_default_fp8_ctx0_and_4k() -> anyhow::Result<()> {
     let opts = LoadOptions {

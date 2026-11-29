@@ -643,6 +643,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--kernels", default="crates/siphon-cuda/kernels")
     ap.add_argument("--arch", default=os.environ.get("SIPHON_CUDA_ARCH", "sm_120a"))
+    ap.add_argument(
+        "--cluster16",
+        type=int,
+        choices=(0, 1),
+        default=int(os.environ.get("SIPHON_CLUSTER16", "1")),
+        help="value for -DSIPHON_CLUSTER16 (default: SIPHON_CLUSTER16 env or 1)",
+    )
     ap.add_argument("--verbose", "-v", action="store_true")
     ap.add_argument("--params", action="store_true", help="list each kernel's parameters")
     ap.add_argument(
@@ -677,7 +684,13 @@ def main() -> int:
     cuobjdump = cuobjdump_cmd()
     def load(src: Path, tmp: str) -> list[Kernel]:
         cubin = Path(tmp) / f"{src.stem}.cubin"
-        flags = ["-std=c++20", f"-arch={args.arch}", "-I", str(kdir)]
+        flags = [
+            "-std=c++20",
+            f"-arch={args.arch}",
+            f"-DSIPHON_CLUSTER16={args.cluster16}",
+            "-I",
+            str(kdir),
+        ]
         run(["nvcc", "-cubin", "-O3", "-lineinfo", *flags, "-o", str(cubin), str(src)])
         sigs = kernel_signatures(run(["nvcc", "-E", *flags, str(src)]))
         funcs = parse_sass(run([*cuobjdump, "-sass", str(cubin)]))

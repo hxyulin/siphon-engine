@@ -1700,7 +1700,7 @@ __device__ __forceinline__ uint32_t smem_addr(const void* p) {
 }
 
 __device__ __forceinline__ uint32_t cluster_rank() {
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
     // Both cluster kernels run clusters of kClusterRouterBlocks.
     return blockIdx.x % 16;
 #else
@@ -1711,7 +1711,7 @@ __device__ __forceinline__ uint32_t cluster_rank() {
 }
 
 // Address `a` of this block's shared memory in block `rank` of the cluster.
-#if !SIPHON_SM89
+#if SIPHON_CLUSTER16
 __device__ __forceinline__ uint32_t cluster_addr(uint32_t a, uint32_t rank) {
     uint32_t r;
     asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank));
@@ -1829,7 +1829,7 @@ constexpr int kClusterRouterThreads = 32 * kClusterRouterWarps;
 static_assert(kClusterRouterThreads == 2 * kExperts, "two threads per expert rank it");
 static_assert(kClusterRouterBlocks == 16, "cluster_rank on sm_89");
 
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
 // Every block's static shared memory, for up to 32 clusters (256 rows, matching STEP_ROUTER_ROWS).
 __device__ sm89::Mailboxes<32 * kClusterRouterBlocks, 8192> router_mail;
 #endif
@@ -1843,7 +1843,7 @@ __device__ sm89::Mailboxes<32 * kClusterRouterBlocks, 8192> router_mail;
 // block sends its 8 logits to block 0 with two st.async stores, and block 0 routes: each
 // expert's rank among the biased scores, ties to the lower index, counted by two threads
 // over half the experts each, as route_top8 does.
-extern "C" __global__ void SIPHON_CLUSTER_DIMS(kClusterRouterBlocks) __launch_bounds__(kClusterRouterThreads)
+extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kClusterRouterBlocks) __launch_bounds__(kClusterRouterThreads)
 moe_router_step_2304(const __nv_bfloat16* x, const float* __restrict__ router, const float* __restrict__ bias,
                      float* logits, int32_t* indices, float* weights, float route_scale,
                      int max_k, int min_k, float prune_threshold) {
@@ -1859,7 +1859,7 @@ moe_router_step_2304(const __nv_bfloat16* x, const float* __restrict__ router, c
     const int warp = t / 32;
     const uint32_t rank = cluster_rank();
     const uint32_t barrier = smem_addr(&arrived);
-#if !SIPHON_SM89
+#if SIPHON_CLUSTER16
     if (t == 0) {
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(barrier) : "memory");
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -1890,7 +1890,7 @@ moe_router_step_2304(const __nv_bfloat16* x, const float* __restrict__ router, c
         mine[warp] = logit;
     }
     __syncthreads();
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
     if (t < kClusterRouterWarps / 4) {
         const float4 v = reinterpret_cast<const float4*>(mine)[t];
         router_mail.send<4>(kClusterRouterBlocks, 0, smem_addr(all + rank * kClusterRouterWarps + 4 * t), barrier,
@@ -1970,7 +1970,7 @@ static_assert(kStepRouterRows <= kClusterRouterBlocks, "a block per row routes")
 constexpr int kRowsRouterThreads = kStepThreads;
 static_assert(kRowsRouterThreads >= 2 * kExperts, "two threads per expert rank it");
 
-extern "C" __global__ void SIPHON_CLUSTER_DIMS(kClusterRouterBlocks) __launch_bounds__(kRowsRouterThreads)
+extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kClusterRouterBlocks) __launch_bounds__(kRowsRouterThreads)
 moe_router_step_rows_2304(const __nv_bfloat16* x, int rows, const float* __restrict__ router,
                           const float* __restrict__ bias, float* logits, int32_t* indices,
                           float* weights, float route_scale, int max_k, int min_k, float prune_threshold) {
@@ -1999,7 +1999,7 @@ moe_router_step_rows_2304(const __nv_bfloat16* x, int rows, const float* __restr
     }
     // Block `rank` routes row `rank`, if there is one.
     const bool routes = int(rank) < rows;
-#if !SIPHON_SM89
+#if SIPHON_CLUSTER16
     if (t == 0) {
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(barrier) : "memory");
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -2063,7 +2063,7 @@ moe_router_step_rows_2304(const __nv_bfloat16* x, int rows, const float* __restr
         mine[t / kClusterRouterWarps][t % kClusterRouterWarps] = total;
     }
     __syncthreads();
-#if SIPHON_SM89
+#if !SIPHON_CLUSTER16
     if (t < 2 * rows) {
         const int r = t / 2;
         const int q = t % 2;
