@@ -136,7 +136,12 @@ const ROWS_QUERY_TILES: usize = 3;
 const ROWS_THREADS: u32 = 128;
 /// Dynamic shared memory of `attention_rows_bf16`, `attention_rows_fp8`,
 /// `attention_rows_fp4` and `attention_rows_fp4_g32`, the sizes of `RowsShared` in the kernel.
-const ROWS_SHARED_BYTES: [u32; 4] = [32_768, 49_152, 27_648, 26_112];
+const ROWS_SHARED_BYTES: [u32; 4] = [
+    32_768,
+    if cfg!(sm89) { 32_768 } else { 49_152 },
+    27_648,
+    26_112,
+];
 /// Minimum batch sequence count at which [`BatchSplitMode::Auto`] switches from exact
 /// full split-K (bit-identical to single-sequence [`Attention::attention_rows`]) to
 /// adaptive SM-aware split-K. Keeps small batches (`seqs < 8`, including `B = 1..5`
@@ -173,6 +178,19 @@ pub enum BatchSplitMode {
     Fixed(u32),
 }
 
+/// Exact split blocks per KV head shared by [`Attention::attention_rows`],
+/// [`Attention::attention_rows_tree`], and [`BatchSplitMode::Exact`].
+///
+/// Caps splits so `split_blocks + 2` (splits plus the 2 recent blocks of `attention_rows`)
+/// fits inside one 2-CTA/SM wave (`2 * sms`) on GPUs where `34 * 8 = 272` CTAs would spill
+/// a 16-CTA tail wave (e.g. RTX 4090's 128 SMs -> `30` splits + `2` recent = `256` CTAs),
+/// while staying at `32` on 170+ SM GPUs (RTX 5090 / RTX PRO 6000).
+fn exact_split_blocks(sms: u32, slots: u32) -> u32 {
+    let wave_cap = (2 * sms / KV_HEADS as u32).saturating_sub(2).max(1);
+    let max_splits = ROWS_SPLIT_BLOCKS.min(wave_cap);
+    slots.div_ceil(ROWS_SPLIT_SLOTS).clamp(1, max_splits)
+}
+
 /// Split blocks per KV head for a batched attention launch on a GPU with `sms` SMs.
 ///
 /// Returns `1` when the fused single-block no-split kernel should run, or `2..=32` for
@@ -180,12 +198,13 @@ pub enum BatchSplitMode {
 #[must_use]
 pub fn batch_split_blocks(sms: u32, seqs: usize, slots: usize, mode: BatchSplitMode) -> u32 {
     let slots = u32::try_from(slots).unwrap_or(u32::MAX);
-    let max_splits = slots.div_ceil(ROWS_SPLIT_SLOTS).clamp(1, ROWS_SPLIT_BLOCKS);
+    let max_splits = exact_split_blocks(sms, slots);
     let adaptive = || {
         let kv_heads = u32::try_from(seqs.saturating_mul(KV_HEADS)).unwrap_or(u32::MAX);
         // Target 2 blocks/SM occupancy (matching `__launch_bounds__(128, 2)` and FP8's
-        // 48 KiB SMEM per block). Floor division prevents tail-wave overflow past
-        // `2 * sms` and transitions cleanly to `1` (fused single-block no-split) once
+        // 48 KiB SMEM per block on sm_120a, or 3 blocks/SM with 32 KiB SMEM on sm_89 so
+        // `splits + 1` recent fits in one wave). Floor division prevents tail-wave overflow
+        // and transitions cleanly to `1` (fused single-block no-split) once
         // `seqs * 8 > sms`.
         ((2 * sms) / kv_heads.max(1)).clamp(1, max_splits)
     };
@@ -199,7 +218,10 @@ pub fn batch_split_blocks(sms: u32, seqs: usize, slots: usize, mode: BatchSplitM
         }
         BatchSplitMode::Exact => max_splits,
         BatchSplitMode::Adaptive => adaptive(),
-        BatchSplitMode::Fixed(n) => n.clamp(1, max_splits),
+        BatchSplitMode::Fixed(n) => n.clamp(
+            1,
+            slots.div_ceil(ROWS_SPLIT_SLOTS).clamp(1, ROWS_SPLIT_BLOCKS),
+        ),
     }
 }
 
@@ -1710,10 +1732,7 @@ impl Attention {
         } else {
             ((3 * rows).min(24) as u32).saturating_sub(2).max(1)
         };
-        let rows_blocks = slots
-            .div_ceil(ROWS_SPLIT_SLOTS)
-            .clamp(min_splits, ROWS_SPLIT_BLOCKS)
-            + 2;
+        let rows_blocks = exact_split_blocks(self.sms, slots).max(min_splits) + 2;
         let config = LaunchConfig {
             grid_dim: (KV_HEADS as u32, rows_blocks, 1),
             block_dim: (ROWS_THREADS, 1, 1),
@@ -1824,10 +1843,7 @@ impl Attention {
         } else {
             ((3 * rows).min(24) as u32).saturating_sub(2).max(1)
         };
-        let rows_blocks = slots
-            .div_ceil(ROWS_SPLIT_SLOTS)
-            .clamp(min_splits, ROWS_SPLIT_BLOCKS)
-            + 2;
+        let rows_blocks = exact_split_blocks(self.sms, slots).max(min_splits) + 2;
         let config = LaunchConfig {
             grid_dim: (KV_HEADS as u32, rows_blocks, 1),
             block_dim: (ROWS_THREADS, 1, 1),
@@ -1888,7 +1904,11 @@ impl Attention {
     /// no-split kernel (`attention_batch_nosplit_*`), avoiding all partial-buffer reads,
     /// writes, and atomic counters. Otherwise launches parameterized split-K with
     /// `split_blocks` split CTAs per `(seq, kv_head)` and single-block combine.
-    #[expect(clippy::too_many_arguments, reason = "mirrors attention_rows")]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "mirrors attention_rows and selects no-split vs split-K grid layout"
+    )]
     pub fn attention_batch_with_mode(
         &self,
         stream: &CudaStream,
@@ -1974,28 +1994,51 @@ impl Attention {
             .ptr_mut(&mut out, stream)
             .opt(gate, stream)
             .ptr(&batch.positions, stream);
-        let (function, grid_y) = if rows_per_seq == 1 {
+        let recent_blocks = if rows_per_seq == 1 {
+            1
+        } else {
+            u32::try_from(rows_per_seq.div_ceil(4))?
+        };
+        let grid_y = split_blocks + recent_blocks;
+        // Single-wave batched grids benefit from `(kv_head, seq, split)` so all sequences'
+        // short recent blocks launch at `z = 0` and exit before split blocks fill the wave;
+        // multi-wave grids keep `(kv_head, split, seq)` (signaled by `-split_blocks`) so
+        // sequences stream contiguously in DRAM and combine early without row-buffer clashes.
+        let max_wave_ctas = if cfg!(sm89) && rows_per_seq == 1 {
+            3 * self.sms
+        } else {
+            2 * self.sms
+        };
+        let total_ctas = u64::from(grid_y) * (seqs as u64) * (KV_HEADS as u64);
+        let split_in_z = total_ctas <= u64::from(max_wave_ctas);
+        let split_arg = if split_in_z {
+            split_blocks.cast_signed()
+        } else {
+            -split_blocks.cast_signed()
+        };
+        let function = if rows_per_seq == 1 {
             args.u32(slots)
                 .u32(window)
                 .u32(extent)
                 .f32(SCALE)
-                .i32(split_blocks.cast_signed());
-            (&self.batch[format_idx], split_blocks + 1)
+                .i32(split_arg);
+            &self.batch[format_idx]
         } else {
             args.i32(i32::try_from(rows_per_seq)?)
                 .u32(slots)
                 .u32(window)
                 .u32(extent)
                 .f32(SCALE)
-                .i32(split_blocks.cast_signed());
-            let recent_blocks = u32::try_from(rows_per_seq.div_ceil(4))?;
-            (
-                &self.batch_verify[nt_idx][format_idx],
-                split_blocks + recent_blocks,
-            )
+                .i32(split_arg);
+            &self.batch_verify[nt_idx][format_idx]
+        };
+        let grid_dim = if split_in_z {
+            (KV_HEADS as u32, u32::try_from(seqs)?, grid_y)
+        } else {
+            (KV_HEADS as u32, grid_y, u32::try_from(seqs)?)
         };
         let config = LaunchConfig {
-            grid_dim: (KV_HEADS as u32, grid_y, u32::try_from(seqs)?),
+            grid_dim,
             block_dim: (ROWS_THREADS, 1, 1),
             shared_mem_bytes: smem,
         };

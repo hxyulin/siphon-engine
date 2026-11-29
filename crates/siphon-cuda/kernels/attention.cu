@@ -213,7 +213,9 @@ struct Fp8Format {
     }
     // Stores one BF16 value rounded to E4M3 as kv_append_fp8 does.
     __device__ static void store1(Elem* p, __nv_bfloat16 x) {
-        *p = uint8_t(pack_e4m3x4(__bfloat162float(x), 0.f, 0.f, 0.f) & 0xffu);
+        uint16_t packed;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(packed) : "f"(__bfloat162float(x)), "f"(0.f));
+        *p = uint8_t(packed & 0xffu);
     }
 };
 
@@ -265,13 +267,37 @@ __device__ __forceinline__ size_t fp4_scales_f(unsigned slot, int head) {
     return size_t(slot) * F::kFp4RowBytes + kFp4Data + head * F::kFp4Scales;
 }
 
+#if SIPHON_SM89
+// Fast Ada E2M1x2 -> F16x2 decode using IMAD to pack both nibble selectors and both sign
+// bits simultaneously (3 fewer instructions per pair than separate shifts/masks).
+__device__ __forceinline__ uint32_t e2m1x2_to_f16x2_fast_sm89(uint32_t byte) {
+    const uint32_t select = ((byte & 0x77u) * 0x110u) & 0x7070u;
+    uint32_t h;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(select));
+    const uint32_t sign = ((byte & 0x88u) * 0x01001000u) & 0x80008000u;
+    return h | sign;
+}
+
+// Decodes two E2M1 bytes from adjacent keys (b0 = key k, b1 = key k+1) directly into
+// transposed F16x2 pairs: `even = (k_lo, (k+1)_lo)` and `odd = (k_hi, (k+1)_hi)`.
+__device__ __forceinline__ void e2m1_pair_trans_sm89(uint32_t b0, uint32_t b1, uint32_t& even, uint32_t& odd) {
+    const uint32_t sel_e = ((b0 & 0x07u) << 4) | ((b1 & 0x07u) << 12);
+    const uint32_t sel_o = (b0 & 0x70u) | ((b1 & 0x70u) << 8);
+    uint32_t he, ho;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(he) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(sel_e));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(ho) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(sel_o));
+    even = he | ((b0 & 0x08u) << 12) | ((b1 & 0x08u) << 28);
+    odd = ho | ((b0 & 0x80u) << 8) | ((b1 & 0x80u) << 24);
+}
+#endif
+
 // Four bytes of E2M1 pairs as four F16 pairs, byte i's low nibble in the low half of
 // word i.
 __device__ __forceinline__ void e2m1x8_to_f16x8(uint32_t raw, uint32_t (&h)[4]) {
 #if SIPHON_SM89
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        h[i] = e2m1x2_to_f16x2_sm89(raw >> (8 * i));
+        h[i] = e2m1x2_to_f16x2_fast_sm89(raw >> (8 * i));
     }
 #else
     asm("{\n.reg .b8 b0, b1, b2, b3;\nmov.b32 {b0, b1, b2, b3}, %4;\n"
@@ -285,8 +311,8 @@ __device__ __forceinline__ void e2m1x8_to_f16x8(uint32_t raw, uint32_t (&h)[4]) 
 // Two bytes of E2M1 pairs (low 16 bits of `raw`) as two F16 pairs.
 __device__ __forceinline__ void e2m1x4_to_f16x4(uint32_t raw, uint32_t (&h)[2]) {
 #if SIPHON_SM89
-    h[0] = e2m1x2_to_f16x2_sm89(raw);
-    h[1] = e2m1x2_to_f16x2_sm89(raw >> 8);
+    h[0] = e2m1x2_to_f16x2_fast_sm89(raw);
+    h[1] = e2m1x2_to_f16x2_fast_sm89(raw >> 8);
 #else
     asm("{\n.reg .b8 b0, b1, b2, b3;\nmov.b32 {b0, b1, b2, b3}, %2;\n"
         "cvt.rn.f16x2.e2m1x2 %0, b0;\ncvt.rn.f16x2.e2m1x2 %1, b1;\n}"
@@ -7567,7 +7593,15 @@ struct RowsStages<Bf16Format> {
 };
 template <>
 struct RowsStages<Fp8Format> {
+#if SIPHON_SM89
+    // On sm_89 (100 KiB SMEM/SM), 2 stages = 32 KiB/CTA fits 3 CTAs/SM (12 warps/SM) for
+    // NT=1/batch kernels and preserves 36 KiB L1 cache for NT=2/3 (vs 48 KiB -> 2 CTAs/SM
+    // and only 4 KiB L1). Sliding windows (1024 slots / 16 splits = 1 chunk/warp) never use
+    // a 3rd stage anyway.
+    static constexpr int kValue = 2;
+#else
     static constexpr int kValue = 3;
+#endif
 };
 template <>
 struct RowsStages<Fp4Format> {
@@ -7626,32 +7660,12 @@ struct RowsCombine {
 };
 static_assert(kRowsCombiners * kRowsCombineQueries == kRowsQueries);
 
-// A BF16 value as the cache stores it and attention reads it back.
+// Four BF16 values rounded as the cache stores and reads them back.
 template <class F>
-__device__ __forceinline__ float rows_cache_value(float x);
-
-template <>
-__device__ __forceinline__ float rows_cache_value<Bf16Format>(float x) {
-    return x;
-}
-
-// The verify pass rounds the rows to NVFP4 values before this kernel (kv_round_bf16),
-// which the append keeps exactly.
-template <>
-__device__ __forceinline__ float rows_cache_value<Fp4Format>(float x) {
-    return x;
-}
-
-template <>
-__device__ __forceinline__ float rows_cache_value<Fp4G32Format>(float x) {
-    return x;
-}
-
-template <>
-__device__ __forceinline__ float rows_cache_value<Fp8Format>(float x) {
-    float v[4];
-    unpack_e4m3x4(pack_e4m3x4(x, 0.f, 0.f, 0.f), v);
-    return v[0];
+__device__ __forceinline__ void rows_cache_values4(float (&v)[4]) {
+    if constexpr (sizeof(typename F::Elem) == 1 && !F::kFp4) {
+        unpack_e4m3x4(pack_e4m3x4(v[0], v[1], v[2], v[3]), v);
+    }
 }
 
 template <int N>
@@ -7865,11 +7879,15 @@ __device__ __forceinline__ void rows_recent(const __nv_bfloat16* q, const __nv_b
     float key[32];
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
-        float v[8];
-        unpack_bf16x8(key_new[c], v);
+        float lo[4], hi[4];
+        unpack_bf16x4(make_uint2(key_new[c].x, key_new[c].y), lo);
+        unpack_bf16x4(make_uint2(key_new[c].z, key_new[c].w), hi);
+        rows_cache_values4<F>(lo);
+        rows_cache_values4<F>(hi);
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            key[8 * c + e] = rows_cache_value<F>(v[e]);
+        for (int e = 0; e < 4; ++e) {
+            key[8 * c + e] = lo[e];
+            key[8 * c + 4 + e] = hi[e];
         }
     }
     if (d > row_depth) {
@@ -7933,10 +7951,7 @@ __device__ __forceinline__ void rows_recent(const __nv_bfloat16* q, const __nv_b
         float v[4];
         if (key_d <= row_depth) {
             unpack_bf16x4(value_new[key_d], v);
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                v[e] = rows_cache_value<F>(v[e]);
-            }
+            rows_cache_values4<F>(v);
         } else {
             RowsRaw4<F>::unpack(value_old[key_d], v);
         }
@@ -8051,11 +8066,7 @@ __device__ __forceinline__ void rows_combine(RowsCombine& sm, const float* parti
             sm.total[slot] = total;
         }
     };
-    const auto emit_query = [&](int slot, int qi, size_t query) {
-        float value = 0.f;
-        for (int b = 0; b < used; ++b) {
-            value = fmaf(sm.factor[slot][b], __ldcg(&partial_out[(query * kRowsParts + b) * kHeadDim + d]), value);
-        }
+    const auto finish_query = [&](int slot, int qi, size_t query, float value) {
         value = fmaf(sm.factor[slot][kRowsBlocks],
                      __ldcg(&partial_out[(query * kRowsParts + kRowsBlocks) * kHeadDim + d]), value);
         const float total = sm.total[slot];
@@ -8113,9 +8124,10 @@ __device__ __forceinline__ void rows_combine(RowsCombine& sm, const float* parti
         }
     };
     if constexpr (kSingleCombiner) {
-        // Single-block combine for batched multi-row verify: 4 query rows per iteration
-        // (one warp per query row for factor reduction), cutting barriers 4x with bit-exact
-        // summation order.
+        // Single-block combine for batched decode / multi-row verify: up to 4 query rows per
+        // iteration (one warp per query row for factor reduction), interleaving partial loads
+        // across active query rows with branch-free inner loops for higher L2 MLP and
+        // bit-exact summation order.
         for (int qi0 = 0; qi0 < queries; qi0 += kRowsWarps) {
             const int qi_w = qi0 + warp;
             if (qi_w < queries) {
@@ -8124,10 +8136,43 @@ __device__ __forceinline__ void rows_combine(RowsCombine& sm, const float* parti
             }
             __syncthreads();
             const int batch_q = min(kRowsWarps, queries - qi0);
-            for (int j = 0; j < batch_q; ++j) {
+            const auto q_of = [&](int j) {
                 const int qi = qi0 + j;
-                const size_t query = size_t(qi / kGroup) * kHeads + kv_head * kGroup + qi % kGroup;
-                emit_query(j, qi, query);
+                return size_t(qi / kGroup) * kHeads + kv_head * kGroup + qi % kGroup;
+            };
+            if (batch_q == 3) {
+                const size_t q0 = q_of(0), q1 = q_of(1), q2 = q_of(2);
+                float v0 = 0.f, v1 = 0.f, v2 = 0.f;
+                for (int b = 0; b < used; ++b) {
+                    v0 = fmaf(sm.factor[0][b], __ldcg(&partial_out[(q0 * kRowsParts + b) * kHeadDim + d]), v0);
+                    v1 = fmaf(sm.factor[1][b], __ldcg(&partial_out[(q1 * kRowsParts + b) * kHeadDim + d]), v1);
+                    v2 = fmaf(sm.factor[2][b], __ldcg(&partial_out[(q2 * kRowsParts + b) * kHeadDim + d]), v2);
+                }
+                finish_query(0, qi0, q0, v0);
+                finish_query(1, qi0 + 1, q1, v1);
+                finish_query(2, qi0 + 2, q2, v2);
+            } else if (batch_q == 4) {
+                const size_t q0 = q_of(0), q1 = q_of(1), q2 = q_of(2), q3 = q_of(3);
+                float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+                for (int b = 0; b < used; ++b) {
+                    v0 = fmaf(sm.factor[0][b], __ldcg(&partial_out[(q0 * kRowsParts + b) * kHeadDim + d]), v0);
+                    v1 = fmaf(sm.factor[1][b], __ldcg(&partial_out[(q1 * kRowsParts + b) * kHeadDim + d]), v1);
+                    v2 = fmaf(sm.factor[2][b], __ldcg(&partial_out[(q2 * kRowsParts + b) * kHeadDim + d]), v2);
+                    v3 = fmaf(sm.factor[3][b], __ldcg(&partial_out[(q3 * kRowsParts + b) * kHeadDim + d]), v3);
+                }
+                finish_query(0, qi0, q0, v0);
+                finish_query(1, qi0 + 1, q1, v1);
+                finish_query(2, qi0 + 2, q2, v2);
+                finish_query(3, qi0 + 3, q3, v3);
+            } else {
+                for (int j = 0; j < batch_q; ++j) {
+                    const size_t qj = q_of(j);
+                    float vj = 0.f;
+                    for (int b = 0; b < used; ++b) {
+                        vj = fmaf(sm.factor[j][b], __ldcg(&partial_out[(qj * kRowsParts + b) * kHeadDim + d]), vj);
+                    }
+                    finish_query(j, qi0 + j, qj, vj);
+                }
             }
             if (qi0 + kRowsWarps < queries) {
                 __syncthreads();
@@ -8145,12 +8190,36 @@ __device__ __forceinline__ void rows_combine(RowsCombine& sm, const float* parti
         compute_factors(warp, query_of(warp));
     }
     __syncthreads();
-#pragma unroll
-    for (int j = 0; j < kRowsCombineQueries; ++j) {
-        if (!owns(j)) {
-            continue;
+    if constexpr (kRowsCombineQueries == 2) {
+        if (owns(1)) {
+            const size_t q0 = query_of(0), q1 = query_of(1);
+            float v0 = 0.f, v1 = 0.f;
+            for (int b = 0; b < used; ++b) {
+                v0 = fmaf(sm.factor[0][b], __ldcg(&partial_out[(q0 * kRowsParts + b) * kHeadDim + d]), v0);
+                v1 = fmaf(sm.factor[1][b], __ldcg(&partial_out[(q1 * kRowsParts + b) * kHeadDim + d]), v1);
+            }
+            finish_query(0, combiner, q0, v0);
+            finish_query(1, combiner + combiners, q1, v1);
+        } else if (owns(0)) {
+            const size_t q0 = query_of(0);
+            float v0 = 0.f;
+            for (int b = 0; b < used; ++b) {
+                v0 = fmaf(sm.factor[0][b], __ldcg(&partial_out[(q0 * kRowsParts + b) * kHeadDim + d]), v0);
+            }
+            finish_query(0, combiner, q0, v0);
         }
-        emit_query(j, combiner + j * combiners, query_of(j));
+    } else {
+#pragma unroll
+        for (int j = 0; j < kRowsCombineQueries; ++j) {
+            if (owns(j)) {
+                const size_t qj = query_of(j);
+                float vj = 0.f;
+                for (int b = 0; b < used; ++b) {
+                    vj = fmaf(sm.factor[j][b], __ldcg(&partial_out[(qj * kRowsParts + b) * kHeadDim + d]), vj);
+                }
+                finish_query(j, combiner + j * combiners, qj, vj);
+            }
+        }
     }
 }
 
@@ -8341,16 +8410,15 @@ __device__ __forceinline__ void rows_split(const __nv_bfloat16* q, const typenam
             const uint32_t wb[4] = {rb.x, rb.y, rb.z, rb.w};
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
-                uint32_t ha[4];
-                uint32_t hb[4];
-                e2m1x8_to_f16x8(wa[w], ha);
-                e2m1x8_to_f16x8(wb[w], hb);
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     const int ks = 2 * w + half;
-                    const uint32_t a[4] = {hmul2_bits(ha[2 * half], sa[w / 2]), hmul2_bits(hb[2 * half], sb[w / 2]),
-                                           hmul2_bits(ha[2 * half + 1], sa[w / 2]),
-                                           hmul2_bits(hb[2 * half + 1], sb[w / 2])};
+                    uint32_t ha[2];
+                    uint32_t hb[2];
+                    e2m1x4_to_f16x4(wa[w] >> (16 * half), ha);
+                    e2m1x4_to_f16x4(wb[w] >> (16 * half), hb);
+                    const uint32_t a[4] = {hmul2_bits(ha[0], sa[w / 2]), hmul2_bits(hb[0], sb[w / 2]),
+                                           hmul2_bits(ha[1], sa[w / 2]), hmul2_bits(hb[1], sb[w / 2])};
 #pragma unroll
                     for (int j = 0; j < NT; ++j) {
                         mma_f16(s[j], a, qf[j][ks][0], qf[j][ks][1]);
@@ -8460,6 +8528,42 @@ __device__ __forceinline__ void rows_split(const __nv_bfloat16* q, const typenam
             const char* tile = reinterpret_cast<const char*>(sm.v[warp][stage]);
             const uint8_t* sc = reinterpret_cast<const uint8_t*>(tile) + kRowsFp4Scales;
             const int keys[4] = {2 * t, 2 * t + 1, 2 * t + 8, 2 * t + 9};
+#if SIPHON_SM89
+            // Decode and transpose adjacent keys directly on the fly (eliminating 32
+            // __byte_perm transposes and the 32-register vals[4][8] live array).
+            uint2 raw[4];
+            uint8_t sc_b[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                raw[k] = *reinterpret_cast<const uint2*>(tile + rows_offset<F>(keys[k], g / 2) + 8 * (g % 2));
+                sc_b[k] = sc[keys[k] * F::kFp4Scales + g / (F::kFp4Group / 16)];
+            }
+            const __half2_raw sc01_r = __nv_cvt_fp8x2_to_halfraw2(
+                __nv_fp8x2_storage_t(uint32_t(sc_b[0]) | (uint32_t(sc_b[1]) << 8)), __NV_E4M3);
+            const __half2_raw sc23_r = __nv_cvt_fp8x2_to_halfraw2(
+                __nv_fp8x2_storage_t(uint32_t(sc_b[2]) | (uint32_t(sc_b[3]) << 8)), __NV_E4M3);
+            const __half2 sc01 = *reinterpret_cast<const __half2*>(&sc01_r);
+            const __half2 sc23 = *reinterpret_cast<const __half2*>(&sc23_r);
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const int sh = 8 * w;
+                uint32_t e01_lo, o01_lo, e01_hi, o01_hi;
+                uint32_t e23_lo, o23_lo, e23_hi, o23_hi;
+                e2m1_pair_trans_sm89(raw[0].x >> sh, raw[1].x >> sh, e01_lo, o01_lo);
+                e2m1_pair_trans_sm89(raw[0].y >> sh, raw[1].y >> sh, e01_hi, o01_hi);
+                e2m1_pair_trans_sm89(raw[2].x >> sh, raw[3].x >> sh, e23_lo, o23_lo);
+                e2m1_pair_trans_sm89(raw[2].y >> sh, raw[3].y >> sh, e23_hi, o23_hi);
+                const uint32_t a0[4] = {hmul2_bits(e01_lo, sc01), hmul2_bits(e01_hi, sc01),
+                                        hmul2_bits(e23_lo, sc23), hmul2_bits(e23_hi, sc23)};
+                const uint32_t a1[4] = {hmul2_bits(o01_lo, sc01), hmul2_bits(o01_hi, sc01),
+                                        hmul2_bits(o23_lo, sc23), hmul2_bits(o23_hi, sc23)};
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    mma_f16(o[j][2 * w], a0, pb[j][0], pb[j][1]);
+                    mma_f16(o[j][2 * w + 1], a1, pb[j][0], pb[j][1]);
+                }
+            }
+#else
             // vals[k][w]: F16 pairs of dims 16 g + 2 w, + 1 of key k, scaled.
             uint32_t vals[4][8];
 #pragma unroll
@@ -8489,6 +8593,7 @@ __device__ __forceinline__ void rows_split(const __nv_bfloat16* q, const typenam
                     mma_f16(o[j][i], a, pb[j][0], pb[j][1]);
                 }
             }
+#endif
         } else if constexpr (kFp8) {
             // A fragments of V^T: m-tile i holds dims 16 g + i and 16 g + 8 + i of row g, from
             // chunk g of keys 2 t, 2 t + 1, 2 t + 8 and 2 t + 9.
@@ -8671,11 +8776,19 @@ __device__ __forceinline__ void attention_rows(const __nv_bfloat16* q, const __n
                                                typename F::Elem* k_stage = nullptr,
                                                typename F::Elem* v_stage = nullptr) {
     const int kv_head = blockIdx.x;
-    // The grid launches split blocks 0 .. split_blocks - 1, then recent blocks from 0: block
-    // index kRowsBlocks + r is recent block r. Each split block strides cache splits by
-    // `split_blocks` (1..=kRowsBlocks), so every live slot is covered exactly once.
-    const int y = int(blockIdx.y);
-    const int block = y < split_blocks ? y : kRowsBlocks + (y - split_blocks);
+    // Place the short recent blocks first (indices 0 .. recent_blocks - 1) and split blocks
+    // after them so when the grid exceeds one wave, recent blocks launch and exit within a
+    // few microseconds instead of stalling in wave 2 while combiners spin-wait.
+    // For batched kernels (`kSingleCombiner = true`), a positive `split_blocks` selects
+    // `(kv_head, seq, split)` so all sequences' recent blocks finish first in 1-wave grids;
+    // a negative `split_blocks` passes `-split_blocks` with `(kv_head, split, seq)` so
+    // multi-wave grids stream each sequence contiguously and combine early.
+    const bool split_in_z = kSingleCombiner && split_blocks > 0;
+    const int sb = split_blocks > 0 ? split_blocks : -split_blocks;
+    const int y = split_in_z ? int(blockIdx.z) : int(blockIdx.y);
+    const unsigned blocks = split_in_z ? gridDim.z : gridDim.y;
+    const int recent_blocks = int(blocks) - sb;
+    const int block = y < recent_blocks ? kRowsBlocks + y : y - recent_blocks;
     const int queries = kGroup * rows;
     if constexpr (!F::kFp4) {
         pdl_trigger();
@@ -8685,7 +8798,7 @@ __device__ __forceinline__ void attention_rows(const __nv_bfloat16* q, const __n
     // (new tree keys are staged separately and never written to the cache during forward).
     const unsigned live = kTree ? min(start, slots) : min(start + unsigned(rows), slots);
     // Split blocks with any key: those whose first split starts below the live slots.
-    const int used = min(split_blocks, int((live + kRowsSplitSlots - 1) / kRowsSplitSlots));
+    const int used = min(sb, int((live + kRowsSplitSlots - 1) / kRowsSplitSlots));
     if (block >= kRowsBlocks) {
         pdl_wait();
         rows_recent<F, false, kTree>(q, k_new, v_new, k_cache, v_cache, bias, sinks, partial_out, partial_max,
@@ -8693,7 +8806,7 @@ __device__ __forceinline__ void attention_rows(const __nv_bfloat16* q, const __n
                                      nullptr, nullptr, nullptr, tree_depth, tree_attn_anc);
     } else if (block < used) {
         rows_split<F, NT, true, kTree>(q, k_cache, v_cache, bias, partial_out, partial_max, partial_sum, start, rows,
-                                       slots, window, extent, scale, live, block, split_blocks, smem, tree_depth);
+                                       slots, window, extent, scale, live, block, sb, smem, tree_depth);
     } else {
         pdl_wait();
     }
@@ -8701,7 +8814,6 @@ __device__ __forceinline__ void attention_rows(const __nv_bfloat16* q, const __n
         pdl_trigger();
     }
 
-    const unsigned blocks = gridDim.y;
     __syncthreads();
     auto& combine = *reinterpret_cast<RowsCombine*>(smem);
     if constexpr (kSingleCombiner) {
@@ -8875,8 +8987,10 @@ ATTENTION_ROWS(2)
 ATTENTION_ROWS(3)
 
 // The NVFP4 and NVFP4-G32 variants of attention_rows, `attention_rows_fp4[_g32]_<NT>`.
-#define ATTENTION_ROWS_FP4(NT)                                                                                \
-    extern "C" __global__ void __launch_bounds__(kRowsThreads, 2) attention_rows_fp4_##NT(                   \
+// On sm_89, NT=1 fits 3 CTAs/SM (26-27 KiB smem, <=168 regs); enforce minBlocks=3 so
+// ptxas keeps 3-block occupancy instead of drifting to ~172 regs.
+#define ATTENTION_ROWS_FP4(NT, MIN_BLKS)                                                                      \
+    extern "C" __global__ void __launch_bounds__(kRowsThreads, MIN_BLKS) attention_rows_fp4_##NT(             \
         const __nv_bfloat16* q, const __nv_bfloat16* k_new, const __nv_bfloat16* v_new, uint8_t* k_cache,      \
         uint8_t* v_cache, const __nv_bfloat16* bias, const __nv_bfloat16* sinks, float* partial_out,             \
         float* partial_max, float* partial_sum, unsigned* counters, __nv_bfloat16* out,                         \
@@ -8887,7 +9001,7 @@ ATTENTION_ROWS(3)
                                       partial_max, partial_sum, counters, out, gate, start, rows, slots,         \
                                       window, extent, scale, int(gridDim.y) - kRowsRecentBlocks, rows_smem);     \
     }                                                                                                            \
-    extern "C" __global__ void __launch_bounds__(kRowsThreads, 2) attention_rows_fp4_g32_##NT(               \
+    extern "C" __global__ void __launch_bounds__(kRowsThreads, MIN_BLKS) attention_rows_fp4_g32_##NT(         \
         const __nv_bfloat16* q, const __nv_bfloat16* k_new, const __nv_bfloat16* v_new, uint8_t* k_cache,      \
         uint8_t* v_cache, const __nv_bfloat16* bias, const __nv_bfloat16* sinks, float* partial_out,             \
         float* partial_max, float* partial_sum, unsigned* counters, __nv_bfloat16* out,                         \
@@ -8899,9 +9013,13 @@ ATTENTION_ROWS(3)
                                          window, extent, scale, int(gridDim.y) - kRowsRecentBlocks, rows_smem);  \
     }
 
-ATTENTION_ROWS_FP4(1)
-ATTENTION_ROWS_FP4(2)
-ATTENTION_ROWS_FP4(3)
+#if SIPHON_SM89
+ATTENTION_ROWS_FP4(1, 3)
+#else
+ATTENTION_ROWS_FP4(1, 2)
+#endif
+ATTENTION_ROWS_FP4(2, 2)
+ATTENTION_ROWS_FP4(3, 2)
 
 // Tree-verify attention (`attention_rows_tree_{bf16,fp8,fp4}_<NT>`): each row attends over
 // the committed prefix (`k_cache`, `v_cache`) plus its own tree ancestors (`tree_attn_anc`)
@@ -8981,7 +9099,7 @@ constexpr int kBatchStateWords = 6;
 // (`kSingleCombiner = true`) so zero blocks ever spin-wait and any `split_blocks >= 1` is
 // valid. With `split_blocks == slots.div_ceil(64).clamp(1, 32)`, results are bit-identical
 // to `attention_rows`.
-// Grid (8, split_blocks + 1, rows), 128 threads, sizeof(RowsShared<F>) bytes of dynamic
+// Grid (8, rows, split_blocks + 1), 128 threads, sizeof(RowsShared<F>) bytes of dynamic
 // shared memory.
 template <class F>
 __device__ __forceinline__ void attention_batch(const __nv_bfloat16* q, const __nv_bfloat16* k_new,
@@ -8991,7 +9109,7 @@ __device__ __forceinline__ void attention_batch(const __nv_bfloat16* q, const __
                                                 unsigned* counters, __nv_bfloat16* out, const __nv_bfloat16* gate,
                                                 const unsigned* positions, unsigned slots, unsigned window,
                                                 unsigned extent, float scale, int split_blocks, char* smem) {
-    const size_t z = blockIdx.z;
+    const size_t z = split_blocks > 0 ? blockIdx.y : blockIdx.z;
     const size_t q_at = z * kHeads * kHeadDim;
     const size_t kv_at = z * kKvRow;
     const size_t query0 = z * kHeads * kRowsParts;
@@ -9028,7 +9146,11 @@ attention_batch_fp8(const __nv_bfloat16* q, const __nv_bfloat16* k_new, const __
                                rows_smem);
 }
 
+#if SIPHON_SM89
+extern "C" __global__ void __launch_bounds__(kRowsThreads, 3)
+#else
 extern "C" __global__ void __launch_bounds__(kRowsThreads, 2)
+#endif
 attention_batch_fp4(const __nv_bfloat16* q, const __nv_bfloat16* k_new, const __nv_bfloat16* v_new,
                     const unsigned long long* states, const __nv_bfloat16* bias, const __nv_bfloat16* sinks,
                     float* partial_out, float* partial_max, float* partial_sum, unsigned* counters,
@@ -9040,7 +9162,11 @@ attention_batch_fp4(const __nv_bfloat16* q, const __nv_bfloat16* k_new, const __
                                rows_smem);
 }
 
+#if SIPHON_SM89
+extern "C" __global__ void __launch_bounds__(kRowsThreads, 3)
+#else
 extern "C" __global__ void __launch_bounds__(kRowsThreads, 2)
+#endif
 attention_batch_fp4_g32(const __nv_bfloat16* q, const __nv_bfloat16* k_new, const __nv_bfloat16* v_new,
                         const unsigned long long* states, const __nv_bfloat16* bias, const __nv_bfloat16* sinks,
                         float* partial_out, float* partial_max, float* partial_sum, unsigned* counters,
@@ -9056,7 +9182,7 @@ attention_batch_fp4_g32(const __nv_bfloat16* q, const __nv_bfloat16* k_new, cons
 // consecutive tokens starting at `positions[z]` in its own cache (`states[z * 6 + {0,1}]`).
 // Uses single-block combine (kSingleCombiner = true) so zero blocks ever spin-wait and
 // `split_blocks` may be below `3 * rows` (e.g. 16 for 1,024-slot sliding rings).
-// Grid (8, split_blocks + ceil(rows / 4), seqs), 128 threads, sizeof(RowsShared<F>) smem.
+// Grid (8, seqs, split_blocks + ceil(rows / 4)), 128 threads, sizeof(RowsShared<F>) smem.
 template <class F, int NT>
 __device__ __forceinline__ void attention_batch_verify(
     const __nv_bfloat16* q, const __nv_bfloat16* k_new, const __nv_bfloat16* v_new,
@@ -9064,7 +9190,7 @@ __device__ __forceinline__ void attention_batch_verify(
     float* partial_max, float* partial_sum, unsigned* counters, __nv_bfloat16* out, const __nv_bfloat16* gate,
     const unsigned* positions, int rows, unsigned slots, unsigned window, unsigned extent, float scale,
     int split_blocks, char* smem) {
-    const size_t z = blockIdx.z;
+    const size_t z = split_blocks > 0 ? blockIdx.y : blockIdx.z;
     const size_t row0 = z * size_t(rows);
     const size_t q_at = row0 * kHeads * kHeadDim;
     const size_t kv_at = row0 * kKvRow;
@@ -9196,7 +9322,11 @@ ATTENTION_BATCH_NOSPLIT(3)
 
 // The launcher passes these as the dynamic shared memory of the four kernels.
 static_assert(sizeof(RowsShared<Bf16Format>) == 32768);
+#if SIPHON_SM89
+static_assert(sizeof(RowsShared<Fp8Format>) == 32768);
+#else
 static_assert(sizeof(RowsShared<Fp8Format>) == 49152);
+#endif
 static_assert(sizeof(RowsShared<Fp4Format>) == 27648);
 static_assert(sizeof(RowsShared<Fp4G32Format>) == 26112);
 static_assert(sizeof(RowsMerge) <= sizeof(RowsShared<Fp4G32Format>));
