@@ -92,8 +92,8 @@ pub const WIDE_MIN_CAPACITY: usize = 4096;
 /// Minimum decode position at which `Model` switches NVFP4 / NVFP4-G32 global caches to the
 /// all-8-head contiguous streaming kernel (`decode_step_fp4[_g32]_wide` + `decode_combine_wide`).
 /// Below this threshold, the single-launch `decode_step_fp4[_g32]` avoids the combiner launch
-/// and 170-block grid overhead.
-pub const WIDE_MIN_POSITION: usize = 65_536;
+/// and full-SM grid overhead.
+pub const WIDE_MIN_POSITION: usize = if cfg!(sm89) { 32_768 } else { 65_536 };
 /// Threads per block of the relative-bias kernel.
 const BIAS_BLOCK: u32 = 256;
 /// Most rows one [`Attention::prefill_attention`] call takes, `kPrefillMaxBlocks` blocks of
@@ -212,6 +212,12 @@ pub fn batch_split_blocks(sms: u32, seqs: usize, slots: usize, mode: BatchSplitM
         BatchSplitMode::Auto => {
             if seqs < BATCH_ADAPTIVE_MIN_SEQS {
                 max_splits
+            } else if cfg!(sm89) && sms <= 128 {
+                // On sm_89 (128 SMs), capping adaptive split-K at 2 gives exact 1.0
+                // split/SM balance at B=8 (128 split + 64 recent = 192 CTAs, avoiding
+                // 2.5-CTA/SM imbalance and contention with side-stream `prefetch_l2_paced`)
+                // while keeping 2 splits at B=16 and fused nosplit at B>=24.
+                adaptive().min(2)
             } else {
                 adaptive()
             }
