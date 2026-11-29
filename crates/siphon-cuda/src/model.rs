@@ -1869,6 +1869,7 @@ impl Model {
             }
             p.head_partials = None;
             p.head_fp8 = None;
+            p.head_nvfp4 = None;
         }
         self.verify_graphs.iter_mut().for_each(|g| *g = None);
         self.verify_tree_graphs.iter_mut().for_each(|g| *g = None);

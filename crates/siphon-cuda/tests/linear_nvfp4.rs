@@ -15,8 +15,9 @@ use siphon_cuda::{
     ops::{
         linear::{Gemv, Linear, Start},
         linear_fp8::LinearFp8,
-        linear_nvfp4::{LinearNvfp4, Nvfp4Gemv, Nvfp4Matrix},
+        linear_nvfp4::{GEMM_ARGMAX_BN, LinearNvfp4, Nvfp4Gemv, Nvfp4Matrix, Nvfp4Rows},
         linear_rows::{LinearRows, MAX_ROWS, RowsProduct},
+        misc::Misc,
     },
 };
 
@@ -762,5 +763,105 @@ fn quantize_indexed_matches_quantize_any() -> anyhow::Result<()> {
         stream.clone_dtoh(&got.outer())?,
         stream.clone_dtoh(&want.outer())?
     );
+    Ok(())
+}
+
+#[test]
+fn gemm_argmax_matches_reference() -> anyhow::Result<()> {
+    if !siphon_cuda::BLOCK_SCALED_MMA {
+        return Ok(());
+    }
+    let gpu = Gpu::new(0)?;
+    let nvfp4 = LinearNvfp4::load(gpu.context())?;
+    let misc = Misc::load(gpu.context())?;
+    let stream = gpu.stream();
+    let k = 2304usize;
+    let vocab = 1021usize; // non-multiple of 128 and 32
+    let w_host = hash_values(0x4a1d, vocab * k);
+    let w_dev = stream.clone_htod(&w_host)?;
+    let w_mat = nvfp4.quantize_any(stream, &w_dev, vocab, k)?;
+
+    // CPU dequant of W (matching quantize_cpu bit-for-bit).
+    let (wv, ws, wo) = quantize_cpu(&w_host, k);
+    let dequant = |vals: &[u8], sc: &[u8], out: &[f32], rows: usize| -> Vec<f64> {
+        let mut mat = vec![0.0f64; rows * k];
+        for r in 0..rows {
+            let ro = f64::from(out[r]);
+            for b in 0..(k / 16) {
+                let s = e4m3_value(sc[r * (k / 16) + b]) * ro;
+                for i in 0..16 {
+                    let byte = vals[r * (k / 2) + b * 8 + i / 2];
+                    let nibble = if i % 2 == 0 { byte & 0xf } else { byte >> 4 };
+                    mat[r * k + b * 16 + i] = e2m1_value(nibble) * s;
+                }
+            }
+        }
+        mat
+    };
+    let w_ref = dequant(&wv, &ws, &wo, vocab);
+
+    for m in [64usize, 73] {
+        let mut x_host = hash_values(0x7c3e + u32::try_from(m)?, m * k);
+        // Plant distinct winners in every row (including last vocab column) so argmax is
+        // unambiguous even across minor FP rounding differences.
+        for r in 0..m {
+            let target_col = (r * 13 + 7) % vocab;
+            for c in 0..k {
+                let base = x_host[r * k + c].to_f32();
+                let wv_c = w_host[target_col * k + c].to_f32();
+                x_host[r * k + c] = bf16::from_f32(base + 0.25 * wv_c);
+            }
+        }
+        let x_dev = stream.clone_htod(&x_host)?;
+        let (xv, xs, xo) = quantize_cpu(&x_host, k);
+        let x_ref = dequant(&xv, &xs, &xo, m);
+
+        let tiles_n = vocab.div_ceil(GEMM_ARGMAX_BN);
+        let mut scratch = Nvfp4Rows::new(stream, m, k)?;
+        let mut p_vals = stream.alloc_zeros::<f32>(m * tiles_n)?;
+        let mut p_idxs = stream.alloc_zeros::<i32>(m * tiles_n)?;
+        let mut out_dev = stream.alloc_zeros::<i32>(m)?;
+        let got_tiles = nvfp4.gemm_argmax(
+            stream,
+            &w_mat,
+            &x_dev,
+            vocab,
+            &mut scratch,
+            &mut p_vals,
+            &mut p_idxs,
+            m,
+        )?;
+        assert_eq!(got_tiles, tiles_n);
+        misc.argmax_partials(stream, &p_vals, &p_idxs, &mut out_dev, tiles_n, tiles_n)?;
+        let got_idxs = stream.clone_dtoh(&out_dev)?;
+        let got_pvals = stream.clone_dtoh(&p_vals)?;
+
+        for r in 0..m {
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_i = i32::MAX;
+            for col in 0..vocab {
+                let mut dot = 0.0f64;
+                for c in 0..k {
+                    dot += x_ref[r * k + c] * w_ref[col * k + c];
+                }
+                #[expect(clippy::cast_possible_truncation, reason = "BF16 logit rounding check")]
+                let logit = bf16::from_f32(dot as f32).to_f32();
+                let ci = i32::try_from(col)?;
+                if matches!(logit.total_cmp(&best_v), std::cmp::Ordering::Greater)
+                    || (logit.total_cmp(&best_v).is_eq() && ci < best_i)
+                {
+                    best_v = logit;
+                    best_i = ci;
+                }
+            }
+            assert_eq!(
+                got_idxs[r],
+                best_i,
+                "m={m} row={r}: got idx {}, want {best_i} (best_v={best_v}, tile0={})",
+                got_idxs[r],
+                got_pvals[r * tiles_n]
+            );
+        }
+    }
     Ok(())
 }

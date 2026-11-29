@@ -34,6 +34,42 @@ const ARGMAX_TILE_ROWS: usize = 16;
 /// Rows of an [`Nvfp4Matrix`] round up to a multiple of this, which every entry point's
 /// block height divides, so no load leaves the matrix.
 const ROW_PAD: usize = 32;
+/// M-tile height of `gemm_nvfp4_64x128_argmax`.
+const GEMM_ARGMAX_BM: usize = 64;
+/// N-tile width of `gemm_nvfp4_64x128_argmax` (vocab columns per partial).
+pub const GEMM_ARGMAX_BN: usize = 128;
+/// Dynamic shared memory for `gemm_nvfp4_64x128_argmax` (3 stages x 13,824 B = 41,472 B).
+const GEMM_ARGMAX_SMEM: u32 = 3 * 13_824;
+
+/// Scratch for quantized NVFP4 activation rows (`[rows, k]`), consumed by
+/// [`LinearNvfp4::gemm_argmax`].
+#[derive(Debug)]
+pub struct Nvfp4Rows {
+    values: CudaSlice<u8>,
+    scales: CudaSlice<u8>,
+    outer: CudaSlice<f32>,
+    rows: usize,
+    k: usize,
+}
+
+impl Nvfp4Rows {
+    /// Allocates NVFP4 activation scratch for up to `rows` rows of width `k` (a multiple of
+    /// 128).
+    pub fn new(stream: &Arc<CudaStream>, rows: usize, k: usize) -> anyhow::Result<Self> {
+        ensure!(
+            k > 0 && k.is_multiple_of(128),
+            "NVFP4 activation scratch requires k multiple of 128, got {k}"
+        );
+        let cap = rows.max(1);
+        Ok(Self {
+            values: stream.alloc_zeros::<u8>(cap * (k / 2))?,
+            scales: stream.alloc_zeros::<u8>(cap * (k / 16))?,
+            outer: stream.alloc_zeros::<f32>(cap)?,
+            rows,
+            k,
+        })
+    }
+}
 
 /// A weight `[rows, k]` as packed E2M1 bytes `[padded_rows, k / 2]`, E4M3 block scales
 /// `[padded_rows, k / 16]` and one F32 outer scale per padded row, in one device buffer.
@@ -179,6 +215,8 @@ pub struct LinearNvfp4 {
     argmax_max_blocks: usize,
     quantize: CudaFunction,
     quantize_indexed: CudaFunction,
+    quantize_acts: CudaFunction,
+    gemm_argmax_64x128: CudaFunction,
 }
 
 impl LinearNvfp4 {
@@ -220,6 +258,8 @@ impl LinearNvfp4 {
             argmax_max_blocks,
             quantize: module.load_function("quantize_nvfp4_rows")?,
             quantize_indexed: module.load_function("quantize_nvfp4_rows_indexed")?,
+            quantize_acts: module.load_function("quantize_nvfp4_acts")?,
+            gemm_argmax_64x128: module.load_function("gemm_nvfp4_64x128_argmax")?,
         })
     }
 
@@ -512,6 +552,121 @@ impl LinearNvfp4 {
             }
         }
         Ok(blocks)
+    }
+
+    /// Quantizes `m` rows of BF16 `x` (`[m, weight.k()]`) into `scratch` and runs the native
+    /// Blackwell `mxf4nvf4` Tensor Core fused tile-argmax GEMM (`64 x 128` tiles), writing
+    /// `tiles_n = ceil(vocab / 128)` partials per row into `(partial_vals, partial_idxs)`.
+    ///
+    /// Returns `tiles_n` for `Misc::argmax_partials`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stream, weight, input, vocab, quant scratch, partials, and row count"
+    )]
+    pub fn gemm_argmax(
+        &self,
+        stream: &CudaStream,
+        weight: &Nvfp4Matrix,
+        x: &impl DeviceIn<bf16>,
+        vocab: usize,
+        scratch: &mut Nvfp4Rows,
+        partial_vals: &mut impl DeviceOut<f32>,
+        partial_idxs: &mut impl DeviceOut<i32>,
+        m: usize,
+    ) -> anyhow::Result<usize> {
+        ensure!(
+            crate::BLOCK_SCALED_MMA,
+            "LinearNvfp4::gemm_argmax requires Blackwell block-scaled MMA (sm_120a)"
+        );
+        let (x, mut partial_vals, mut partial_idxs) =
+            (x.view(), partial_vals.view_mut(), partial_idxs.view_mut());
+        let k = weight.k;
+        ensure!(
+            k > 0 && k.is_multiple_of(128),
+            "gemm_argmax requires k multiple of 128, got {k}"
+        );
+        ensure!(
+            m > 0 && m <= scratch.rows && scratch.k == k,
+            "NVFP4 scratch ({} x {}) cannot hold {m} x {k}",
+            scratch.rows,
+            scratch.k
+        );
+        ensure!(
+            x.len() == m * k,
+            "input has {} elements, expected {m} x {k}",
+            x.len()
+        );
+        ensure!(
+            vocab > 0 && vocab <= weight.rows,
+            "vocab {vocab} out of range 1..={}",
+            weight.rows
+        );
+        let tiles_n = vocab.div_ceil(GEMM_ARGMAX_BN);
+        let tiles_m = m.div_ceil(GEMM_ARGMAX_BM);
+        ensure!(
+            partial_vals.len() >= m * tiles_n && partial_idxs.len() >= m * tiles_n,
+            "partial buffers ({}, {}) need at least {} elements",
+            partial_vals.len(),
+            partial_idxs.len(),
+            m * tiles_n
+        );
+
+        let (w, _) = weight.data.device_ptr(stream);
+        let (x_ptr, _) = x.device_ptr(stream);
+        ensure!(
+            (w | x_ptr).is_multiple_of(16),
+            "weight and input must be 16-byte aligned"
+        );
+        let values_bytes = u64::try_from(weight.values_bytes())?;
+        let scales_bytes = u64::try_from(weight.scales_bytes())?;
+
+        // 1. Quantize BF16 activations `[m, k]` -> NVFP4 (1 CTA per row, PDL).
+        let q_config = LaunchConfig {
+            grid_dim: (u32::try_from(m)?, 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut q_args = KernelArgs::default();
+        q_args
+            .u64(x_ptr)
+            .i32(i32::try_from(m)?)
+            .i32(i32::try_from(k)?)
+            .ptr_mut(&mut scratch.values, stream)
+            .ptr_mut(&mut scratch.scales, stream)
+            .ptr_mut(&mut scratch.outer, stream)
+            .i32(1);
+        // SAFETY: `quantize_nvfp4_acts` reads `m * k` BF16 values after `pdl_wait()` and
+        // writes `m * (k/2)` value bytes, `m * (k/16)` scale bytes, and `m` outer scales into
+        // `scratch`, validated in bounds above.
+        unsafe { q_args.launch_pdl(stream, &self.quantize_acts, q_config)? };
+
+        // 2. Native Blackwell `mxf4nvf4` Tensor Core GEMM + tile-argmax (PDL overlaps stage 0
+        //    weight/scale preloads with `quantize_nvfp4_acts`).
+        let g_config = LaunchConfig {
+            grid_dim: (u32::try_from(tiles_m * tiles_n)?, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: GEMM_ARGMAX_SMEM,
+        };
+        let mut g_args = KernelArgs::default();
+        g_args
+            .u64(w)
+            .u64(w + values_bytes)
+            .u64(w + values_bytes + scales_bytes)
+            .ptr(&scratch.values, stream)
+            .ptr(&scratch.scales, stream)
+            .ptr(&scratch.outer, stream)
+            .ptr_mut(&mut partial_vals, stream)
+            .ptr_mut(&mut partial_idxs, stream)
+            .i32(i32::try_from(m)?)
+            .i32(i32::try_from(vocab)?)
+            .i32(i32::try_from(k)?)
+            .i32(1);
+        // SAFETY: arguments match `gemm_nvfp4_64x128_argmax(...)`. Read-only `weight` and
+        // `scales` are preloaded before `pdl_wait()`, activation buffers `scratch.*` are read
+        // only after `pdl_wait()`, and outputs cover `m * tiles_n` entries.
+        unsafe { g_args.launch_pdl(stream, &self.gemm_argmax_64x128, g_config)? };
+
+        Ok(tiles_n)
     }
 }
 

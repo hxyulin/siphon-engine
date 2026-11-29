@@ -224,6 +224,9 @@ struct GemmFamily {
     med_shared: u32,
     small: CudaFunction,
     small_shared: u32,
+    narrow: CudaFunction,
+    narrow_splitk: CudaFunction,
+    narrow_shared: u32,
     thin: CudaFunction,
     thin_splitk: CudaFunction,
     thin_shared: u32,
@@ -249,6 +252,8 @@ pub struct LinearFp8 {
     quantize_rows: CudaFunction,
     /// `quantize_rows_mxfp8_dense_batch`: batched PDL-aware MXFP8 activation quantization.
     quantize_rows_batch: CudaFunction,
+    /// `quantize_rows_mxfp8_dense_batch_row`: 1-row/CTA batched MXFP8 quantizer for `m <= 128`.
+    quantize_rows_batch_row: CudaFunction,
     /// `quantize_rows_fp8_dense`: per-row E4M3 + F32 scale quantization for sm_89 Ada FP8 GEMMs.
     quantize_rows_fp8: CudaFunction,
     /// `quantize_rows_fp8_dense_batch`: batched per-row FP8 activation quantization for sm_89.
@@ -279,6 +284,10 @@ const GEMM_MXFP8_MED_SHARED: u32 = 3 * ((64 + 128) * 128 + (64 + 128) * 4);
 const GEMM_SMALL_TILE: usize = 64;
 const GEMM_SMALL_THREADS: u32 = 128;
 const GEMM_SMALL_SHARED: u32 = 3 * (2 * 64 * 128 + 64 * 4);
+const GEMM_NARROW_M: usize = 64;
+const GEMM_NARROW_N: usize = 32;
+const GEMM_NARROW_SHARED: u32 = 3 * ((64 + 32) * 128 + 64 * 4);
+const GEMM_MXFP8_NARROW_SHARED: u32 = 3 * ((64 + 32) * 128 + (64 + 32) * 4);
 const GEMM_THIN_M: usize = 32;
 const GEMM_THIN_N: usize = 64;
 const GEMM_THIN_SHARED: u32 = 3 * ((32 + 64) * 128 + 32 * 4);
@@ -297,9 +306,9 @@ const TMA_MXFP8_128X192_SHARED: u32 = 4 * (128 + 192) * 64 + 4 * ((128 + 192) * 
 /// k of [`LinearFp8::gemm`] must be a multiple of this: one pipeline stage.
 const GEMM_K: usize = 128;
 /// Maximum tiles and total float capacity of the split-K partial workspace (3.0 MiB: covers
-/// low-tile thin projections (`m <= 32`) such as `W_o` (36 tiles) at up to split_k=6).
-const SPLITK_MAX_TILES: usize = 64;
-const SPLITK_PARTIAL_FLOATS: usize = SPLITK_MAX_TILES * 6 * GEMM_THIN_M * GEMM_THIN_N;
+/// low-tile thin/narrow projections (`m <= 64`) such as `W_o` (36 or 72 tiles) at up to split_k=4..6).
+const SPLITK_MAX_TILES: usize = 128;
+const SPLITK_PARTIAL_FLOATS: usize = 64 * 6 * GEMM_THIN_M * GEMM_THIN_N;
 
 /// Device scratch for [`LinearFp8::gemm`]: the inputs quantized to MXFP8, E4M3 values and
 /// one UE8M0 scale per 32.
@@ -672,6 +681,9 @@ impl LinearFp8 {
                 med_shared: GEMM_MED_SHARED,
                 small: load_gemm("gemm_fp8_64x64", GEMM_SMALL_SHARED)?,
                 small_shared: GEMM_SMALL_SHARED,
+                narrow: load_gemm("gemm_fp8_64x32", GEMM_NARROW_SHARED)?,
+                narrow_splitk: load_gemm("gemm_fp8_64x32_splitk", GEMM_NARROW_SHARED)?,
+                narrow_shared: GEMM_NARROW_SHARED,
                 thin: load_gemm("gemm_fp8_32x64", GEMM_THIN_SHARED)?,
                 thin_splitk: load_gemm("gemm_fp8_32x64_splitk", GEMM_THIN_SHARED)?,
                 thin_shared: GEMM_THIN_SHARED,
@@ -687,6 +699,9 @@ impl LinearFp8 {
                 med_shared: GEMM_MXFP8_MED_SHARED,
                 small: load_gemm("gemm_mxfp8_64x64", GEMM_SMALL_SHARED)?,
                 small_shared: GEMM_SMALL_SHARED,
+                narrow: load_gemm("gemm_mxfp8_64x32", GEMM_MXFP8_NARROW_SHARED)?,
+                narrow_splitk: load_gemm("gemm_mxfp8_64x32_splitk", GEMM_MXFP8_NARROW_SHARED)?,
+                narrow_shared: GEMM_MXFP8_NARROW_SHARED,
                 thin: load_gemm("gemm_mxfp8_32x64", GEMM_MXFP8_THIN_SHARED)?,
                 thin_splitk: load_gemm("gemm_mxfp8_32x64_splitk", GEMM_MXFP8_THIN_SHARED)?,
                 thin_shared: GEMM_MXFP8_THIN_SHARED,
@@ -698,6 +713,7 @@ impl LinearFp8 {
             gemm_argmax: load_gemm("gemm_fp8_128x128_argmax", GEMM_SHARED)?,
             quantize_rows: module.load_function("quantize_rows_mxfp8_dense")?,
             quantize_rows_batch: module.load_function("quantize_rows_mxfp8_dense_batch")?,
+            quantize_rows_batch_row: module.load_function("quantize_rows_mxfp8_dense_batch_row")?,
             quantize_rows_fp8: module.load_function("quantize_rows_fp8_dense")?,
             quantize_rows_fp8_batch: module.load_function("quantize_rows_fp8_dense_batch")?,
             splitk_partials,
@@ -848,10 +864,6 @@ impl LinearFp8 {
         self.launch_gemm(&self.gemm_mxfp8, stream, &mut raw, m, scratch)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "validates batched FP8 products, quantizes inputs, and dispatches TMA/GEMM"
-    )]
     fn launch_gemm(
         &self,
         family: &GemmFamily,
@@ -939,21 +951,17 @@ impl LinearFp8 {
             };
         }
         if quant_batch.count > 0 {
-            let (quant_fn, warps_per_block) = if cfg!(sm89) {
-                (
-                    &self.quantize_rows_fp8_batch,
-                    if m <= GEMM_THIN_M { 1 } else { 8 },
-                )
+            let (quant_fn, grid_x, block_x) = if cfg!(sm89) {
+                let wpb = if m <= GEMM_THIN_M { 1 } else { 8 };
+                (&self.quantize_rows_fp8_batch, m.div_ceil(wpb), 32 * wpb)
+            } else if m <= GEMM_TILE {
+                (&self.quantize_rows_batch_row, m, 128)
             } else {
-                (&self.quantize_rows_batch, 8)
+                (&self.quantize_rows_batch, m.div_ceil(8), 256)
             };
             let qconfig = LaunchConfig {
-                grid_dim: (
-                    u32::try_from(m.div_ceil(warps_per_block))?,
-                    u32::try_from(quant_batch.count)?,
-                    1,
-                ),
-                block_dim: (u32::try_from(32 * warps_per_block)?, 1, 1),
+                grid_dim: (u32::try_from(grid_x)?, u32::try_from(quant_batch.count)?, 1),
+                block_dim: (u32::try_from(block_x)?, 1, 1),
                 shared_mem_bytes: 0,
             };
             // SAFETY: every `quant_batch.item[..count]` holds valid `[m, k]` BF16 input and
@@ -987,6 +995,15 @@ impl LinearFp8 {
                 GEMM_THIN_N,
                 GEMM_SMALL_THREADS,
                 family.thin_shared,
+                false,
+            )
+        } else if m <= GEMM_NARROW_M {
+            (
+                &family.narrow,
+                GEMM_NARROW_M,
+                GEMM_NARROW_N,
+                GEMM_SMALL_THREADS,
+                family.narrow_shared,
                 false,
             )
         } else if m > GEMM_SMALL_TILE && tiles_128 >= self.sms {
@@ -1119,7 +1136,14 @@ impl LinearFp8 {
         }
         let _ = use_tma;
         let steps = usize::try_from(batch.k)? / GEMM_K;
-        let split_k = if tile_m == GEMM_THIN_M && tiles > 0 && tiles <= SPLITK_MAX_TILES {
+        let splitk_fn = if tile_m == GEMM_THIN_M && tile_n == GEMM_THIN_N {
+            Some(&family.thin_splitk)
+        } else if tile_m == GEMM_NARROW_M && tile_n == GEMM_NARROW_N {
+            Some(&family.narrow_splitk)
+        } else {
+            None
+        };
+        let split_k = if splitk_fn.is_some() && tiles > 0 && tiles <= SPLITK_MAX_TILES {
             let desired = (2 * self.sms) / tiles;
             let max_by_steps = steps / 4;
             let max_by_buf = (SPLITK_PARTIAL_FLOATS / (tile_m * tile_n)) / tiles;
@@ -1127,8 +1151,9 @@ impl LinearFp8 {
         } else {
             1
         };
-        if split_k > 1 {
-            let splitk_fn = &family.thin_splitk;
+        if let Some(splitk_fn) = splitk_fn
+            && split_k > 1
+        {
             let (partials, _) = self.splitk_partials.device_ptr(stream);
             let (counters, _) = self.splitk_counters.device_ptr(stream);
             let sk = SplitKBatch {

@@ -531,6 +531,61 @@ __device__ void quantize_row_nvfp4(const __nv_bfloat16* __restrict__ row, int k,
     }
 }
 
+#if !SIPHON_SM89
+__device__ __forceinline__ uint32_t smem_addr(const void* p) {
+    return uint32_t(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ void cp_async16_evict_first(void* dst, const void* src, int src_bytes,
+                                                       uint64_t policy) {
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;" ::"r"(
+                     smem_addr(dst)),
+                 "l"(src), "r"(src_bytes), "l"(policy));
+}
+
+__device__ __forceinline__ void cp_async16_ca(void* dst, const void* src, int src_bytes) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" ::"r"(smem_addr(dst)), "l"(src),
+                 "r"(src_bytes));
+}
+
+__device__ __forceinline__ void cp_async8_ca(void* dst, const void* src, int src_bytes) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(smem_addr(dst)), "l"(src),
+                 "r"(src_bytes));
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;");
+}
+
+template <int kPending>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;" ::"n"(kPending));
+}
+
+// Byte offset of 16-byte unit `u` (0..3) of row `row` in a 64-byte-wide swizzled SMEM stage.
+__device__ __forceinline__ int q_offset(int row, int u) {
+    return row * 64 + ((u ^ ((row >> 1) & 3)) << 4);
+}
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+
+// Blackwell block-scaled NVFP4 MMA: M=16, N=8, K=64 (four 16-element UE4M3 scale blocks),
+// A scales from quad lanes t=0,1 (`tidA=0`), B scales from quad lane t=0 (`tidB=0`).
+__device__ __forceinline__ void mma_fp4_t0(float (&c)[4], const uint32_t (&a)[4], uint32_t b0,
+                                           uint32_t b1, uint32_t scale_a, uint32_t scale_b) {
+    asm("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1."
+        "e2m1.f32.ue4m3 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, "
+        "{%13}, {%14,%15};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(scale_a),
+          "h"(uint16_t(0)), "h"(uint16_t(0)), "r"(scale_b), "h"(uint16_t(0)), "h"(uint16_t(0)));
+}
+#endif
+
 }  // namespace
 
 // Entry points by k: the launcher picks one. Dynamic shared memory: k * 2 bytes.
@@ -582,4 +637,396 @@ quantize_nvfp4_rows_indexed(const __nv_bfloat16* __restrict__ w, const int* __re
         quantize_row_nvfp4(w + size_t(src_row) * k, k, values + size_t(dst_row) * (k / 2),
                            scales + size_t(dst_row) * (k / 16), outer + dst_row);
     }
+}
+
+// One-row-per-CTA PDL-aware BF16 -> NVFP4 activation quantizer (Four Over Six, 128 threads/CTA,
+// grid = (m, 1, 1)). `k` must be a multiple of 128.
+// `x` intentionally omits `__restrict__` so nvcc does not emit non-coherent `LDG.E.CONSTANT`
+// loads that could be hoisted across `pdl_wait()`.
+extern "C" __global__ void __launch_bounds__(128)
+quantize_nvfp4_acts(const __nv_bfloat16* x, int m, int k,
+                    uint8_t* __restrict__ values, uint8_t* __restrict__ scales,
+                    float* __restrict__ outer, int pdl) {
+    pdl_trigger();
+    if (pdl) {
+        pdl_wait();
+    }
+    const int row = int(blockIdx.x);
+    if (row >= m) {
+        return;
+    }
+    const int tid = int(threadIdx.x);
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int blocks = k / 16;
+    const __nv_bfloat16* src = x + size_t(row) * k;
+
+    float amax = 0.f;
+    for (int b = tid; b < blocks; b += 128) {
+        float vals[16];
+        load8(src + b * 16, vals);
+        load8(src + b * 16 + 8, vals + 8);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            amax = fmaxf(amax, fabsf(vals[i]));
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset /= 2) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+    }
+    __shared__ float warp_max[4];
+    if (lane == 0) {
+        warp_max[warp] = amax;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float m4 = lane < 4 ? warp_max[lane] : 0.f;
+        m4 = fmaxf(m4, __shfl_xor_sync(0xffffffffu, m4, 2));
+        m4 = fmaxf(m4, __shfl_xor_sync(0xffffffffu, m4, 1));
+        if (lane == 0) {
+            warp_max[0] = m4;
+        }
+    }
+    __syncthreads();
+
+    const float row_amax = warp_max[0];
+    const float encoder = fminf(__fdiv_rn(1536.f, row_amax), kFp32Max);
+    const float decoder = __fdiv_rn(1.f, encoder);
+    const float outer_scale = __fmul_rn(row_amax, 1.f / 1536.f);
+    if (tid == 0) {
+        outer[row] = outer_scale;
+    }
+    const float encoder6 = __fmul_rn(encoder, 1.f / 6.f);
+    const float encoder4 = __fmul_rn(encoder, 0.25f);
+    uint8_t* dst_v = values + size_t(row) * (k / 2);
+    uint8_t* dst_s = scales + size_t(row) * (k / 16);
+    for (int b = tid; b < blocks; b += 128) {
+        float vals[16];
+        load8(src + b * 16, vals);
+        load8(src + b * 16 + 8, vals + 8);
+        float block_max = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            block_max = fmaxf(block_max, fabsf(vals[i]));
+        }
+        const float scale6 = e4m3_round(fminf(__fmul_rn(block_max, encoder6), 448.f));
+        const float scale4 = e4m3_round(fminf(__fmul_rn(block_max, encoder4), 448.f));
+        const float inverse6 = fminf(__fdiv_rn(1.f, __fmul_rn(scale6, decoder)), kFp32Max);
+        const float inverse4 = fminf(__fdiv_rn(1.f, __fmul_rn(scale4, decoder)), kFp32Max);
+        uint2 packed6, packed4;
+        const float error6 = fp4_candidate(vals, scale6, inverse6, outer_scale, packed6);
+        const float error4 = fp4_candidate(vals, scale4, inverse4, outer_scale, packed4);
+        const bool choose4 = error4 < error6;
+        const uint2 packed = choose4 ? packed4 : packed6;
+        const __nv_fp8_e4m3 scale(choose4 ? scale4 : scale6);
+        dst_s[b] = scale.__x;
+        *reinterpret_cast<uint2*>(dst_v + b * 8) = packed;
+    }
+}
+
+// Native Blackwell block-scaled NVFP4 Tensor Core LM head with fused tile-argmax epilogue.
+// Tile: 64 rows (M) x 128 vocab cols (N) x 128 K-elements (3 stages, 41,472 B dynamic SMEM ->
+// 2 CTAs/SM = 16 warps/SM). Grid: ceil(m / 64) * ceil(vocab / 128) blocks; `k` multiple of 128.
+// Preloads stage 0 of read-only weights and block scales before `pdl_wait()`.
+// Activation pointers omit `__restrict__` so nvcc does not emit `LDG.E.CONSTANT` across PDL.
+extern "C" __global__ void __launch_bounds__(256, 2)
+gemm_nvfp4_64x128_argmax(const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
+                         const float* __restrict__ global_scale,
+                         const uint8_t* x_values, const uint8_t* x_scales,
+                         const float* x_outer, float* __restrict__ partial_vals,
+                         int* __restrict__ partial_idxs, int m, int vocab, int k, int pdl) {
+#if SIPHON_SM89
+    (void)weight;
+    (void)scales;
+    (void)global_scale;
+    (void)x_values;
+    (void)x_scales;
+    (void)x_outer;
+    (void)partial_vals;
+    (void)partial_idxs;
+    (void)m;
+    (void)vocab;
+    (void)k;
+    (void)pdl;
+    __trap();
+#else
+    constexpr int kBm = 64;
+    constexpr int kBn = 128;
+    constexpr int kBk = 128;
+    constexpr int kWarpsN = 4;
+    constexpr int kMi = 2;
+    constexpr int kNi = 4;
+    constexpr int kStages = 3;
+    constexpr int kAValBytes = kBm * (kBk / 2);      // 4,096
+    constexpr int kBValBytes = kBn * (kBk / 2);      // 8,192
+    constexpr int kAScaleBytes = kBm * (kBk / 16);   // 512
+    constexpr int kBScaleBytes = kBn * (kBk / 16);   // 1,024
+    constexpr int kStageBytes = kAValBytes + kBValBytes + kAScaleBytes + kBScaleBytes;  // 13,824
+
+    extern __shared__ __align__(16) uint8_t smem[];
+    __shared__ float sh_x_outer[kBm];
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int wm = warp / kWarpsN;
+    const int wn = warp % kWarpsN;
+    const int g = lane / 4;
+    const int t = lane % 4;
+
+    const int tiles_n = (vocab + kBn - 1) / kBn;
+    const int m_tile = int(blockIdx.x) / tiles_n;
+    const int n_tile = int(blockIdx.x) - m_tile * tiles_n;
+    const int m0 = m_tile * kBm;
+    const int n0 = n_tile * kBn;
+    const int stages = k / kBk;
+
+    const size_t val_row_bytes = size_t(k / 2);
+    const size_t sc_row_bytes = size_t(k / 16);
+    const uint64_t policy = evict_first_policy();
+
+    const int copy_row = tid >> 2;
+    const int copy_u = tid & 3;
+    const int copy_dst = q_offset(copy_row, copy_u);
+
+    const int b_row0 = n0 + copy_row;
+    const int b_row1 = n0 + copy_row + 64;
+    const bool b_v0 = b_row0 < vocab;
+    const bool b_v1 = b_row1 < vocab;
+    const uint8_t* b_src0 = weight + size_t(b_v0 ? b_row0 : 0) * val_row_bytes + copy_u * 16;
+    const uint8_t* b_src1 = weight + size_t(b_v1 ? b_row1 : 0) * val_row_bytes + copy_u * 16;
+
+    const bool b_sc_lane = tid >= 64 && tid < 192;
+    const int b_sc_row = n0 + (tid - 64);
+    const bool b_sc_v = b_sc_lane && (b_sc_row < vocab);
+    const uint8_t* b_sc_src = scales + size_t(b_sc_v ? b_sc_row : 0) * sc_row_bytes;
+
+    auto load_b = [&](int s, int st) {
+        uint8_t* base = smem + st * kStageBytes;
+        const size_t v_off = size_t(s) * 64;
+        cp_async16_evict_first(base + kAValBytes + copy_dst, b_src0 + v_off, b_v0 ? 16 : 0, policy);
+        cp_async16_evict_first(base + kAValBytes + 4096 + copy_dst, b_src1 + v_off, b_v1 ? 16 : 0,
+                               policy);
+        if (b_sc_lane) {
+            cp_async8_ca(base + kAValBytes + kBValBytes + kAScaleBytes + (tid - 64) * 8,
+                         b_sc_src + size_t(s) * 8, b_sc_v ? 8 : 0);
+        }
+    };
+
+    // Preload stage 0 of read-only weights & scales before waiting on `quantize_nvfp4_acts`.
+    if (stages > 0) {
+        load_b(0, 0);
+    }
+
+    if (pdl) {
+        pdl_wait();
+    }
+    pdl_trigger();
+
+    if (tid < kBm) {
+        const int r = m0 + tid;
+        sh_x_outer[tid] = r < m ? x_outer[r] : 0.f;
+    }
+
+    const int a_row_g = m0 + copy_row;
+    const bool a_v = a_row_g < m;
+    const uint8_t* a_src = x_values + size_t(a_v ? a_row_g : 0) * val_row_bytes + copy_u * 16;
+    const bool a_sc_lane = tid < kBm;
+    const int a_sc_row = m0 + tid;
+    const bool a_sc_v = a_sc_lane && (a_sc_row < m);
+    const uint8_t* a_sc_src = x_scales + size_t(a_sc_v ? a_sc_row : 0) * sc_row_bytes;
+
+    auto load_a = [&](int s, int st) {
+        uint8_t* base = smem + st * kStageBytes;
+        cp_async16_ca(base + copy_dst, a_src + size_t(s) * 64, a_v ? 16 : 0);
+        if (a_sc_lane) {
+            cp_async8_ca(base + kAValBytes + kBValBytes + tid * 8, a_sc_src + size_t(s) * 8,
+                         a_sc_v ? 8 : 0);
+        }
+    };
+
+    if (stages > 0) {
+        load_a(0, 0);
+    }
+    cp_async_commit();
+    if (stages > 1) {
+        load_b(1, 1);
+        load_a(1, 1);
+    }
+    cp_async_commit();
+
+    const int a_ld_row0 = wm * 32 + (lane % 8) + 8 * ((lane / 8) % 2);
+    const int b_ld_row0 = wn * 32 + (lane % 8) + 8 * (lane / 16);
+    const int a_sc_idx0 = wm * 32 + g + 8 * (t & 1);
+    const int b_sc_idx0 = wn * 32 + g;
+    const int a_ld_u_half = lane / 16;
+    const int b_ld_u_half = (lane / 8) % 2;
+
+    float acc[kMi][kNi][4];
+#pragma unroll
+    for (int mi = 0; mi < kMi; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < kNi; ++ni)
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                acc[mi][ni][v] = 0.f;
+            }
+
+    const uint32_t smem0 = smem_addr(smem);
+    for (int s0 = 0; s0 < stages; s0 += kStages) {
+#pragma unroll
+        for (int st = 0; st < kStages; ++st) {
+            const int s = s0 + st;
+            if (s < stages) {
+                cp_async_wait<kStages - 2>();
+                __syncthreads();
+                const int next_s = s + kStages - 1;
+                if (next_s < stages) {
+                    const int next_st = (st + kStages - 1) % kStages;
+                    load_b(next_s, next_st);
+                    load_a(next_s, next_st);
+                }
+                cp_async_commit();
+
+                const uint32_t st_addr = smem0 + uint32_t(st * kStageBytes);
+                const uint32_t a_addr = st_addr;
+                const uint32_t b_addr = st_addr + kAValBytes;
+                const auto* a_sc_u32 = reinterpret_cast<const uint32_t*>(
+                    smem + st * kStageBytes + kAValBytes + kBValBytes);
+                const auto* b_sc_u32 = reinterpret_cast<const uint32_t*>(
+                    smem + st * kStageBytes + kAValBytes + kBValBytes + kAScaleBytes);
+
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    uint32_t a[kMi][4];
+                    uint32_t sa[kMi];
+#pragma unroll
+                    for (int mi = 0; mi < kMi; ++mi) {
+                        ldmatrix_x4(a[mi], a_addr + q_offset(a_ld_row0 + 16 * mi,
+                                                             2 * sub + a_ld_u_half));
+                        sa[mi] = a_sc_u32[(a_sc_idx0 + 16 * mi) * 2 + sub];
+                    }
+                    uint32_t b[2][4];
+                    uint32_t sb[kNi];
+#pragma unroll
+                    for (int q = 0; q < 2; ++q) {
+                        ldmatrix_x4(b[q], b_addr + q_offset(b_ld_row0 + 16 * q,
+                                                            2 * sub + b_ld_u_half));
+                    }
+#pragma unroll
+                    for (int ni = 0; ni < kNi; ++ni) {
+                        sb[ni] = b_sc_u32[(b_sc_idx0 + 8 * ni) * 2 + sub];
+                    }
+#pragma unroll
+                    for (int q = 0; q < 2; ++q) {
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            const int ni = 2 * q + h;
+#pragma unroll
+                            for (int mi = 0; mi < kMi; ++mi) {
+                                mma_fp4_t0(acc[mi][ni], a[mi], b[q][2 * h], b[q][2 * h + 1],
+                                           sa[mi], sb[ni]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Drain any final async group before reusing SMEM for tile-argmax reduction.
+    cp_async_wait<0>();
+    __syncthreads();
+
+    float s0_w[kNi];
+    float s1_w[kNi];
+#pragma unroll
+    for (int ni = 0; ni < kNi; ++ni) {
+        const int col = n0 + wn * 32 + ni * 8 + 2 * t;
+        if (col < vocab) {
+            if (col + 1 < vocab) {
+                const float2 s2 = *reinterpret_cast<const float2*>(global_scale + col);
+                s0_w[ni] = s2.x;
+                s1_w[ni] = s2.y;
+            } else {
+                s0_w[ni] = global_scale[col];
+                s1_w[ni] = 0.f;
+            }
+        } else {
+            s0_w[ni] = 0.f;
+            s1_w[ni] = 0.f;
+        }
+    }
+
+    auto* sh_vals = reinterpret_cast<float*>(smem);
+    auto* sh_idxs = reinterpret_cast<int*>(smem + kBm * kWarpsN * sizeof(float));
+
+#pragma unroll
+    for (int mi = 0; mi < kMi; ++mi) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int local_row = wm * 32 + mi * 16 + g + 8 * h;
+            const int row = m0 + local_row;
+            float best_v = -INFINITY;
+            int best_i = INT_MAX;
+            if (row < m) {
+                const float xo = sh_x_outer[local_row];
+#pragma unroll
+                for (int ni = 0; ni < kNi; ++ni) {
+                    const int col = n0 + wn * 32 + ni * 8 + 2 * t;
+                    if (col < vocab) {
+                        const float v0 = __bfloat162float(
+                            __float2bfloat16_rn(acc[mi][ni][2 * h] * (xo * s0_w[ni])));
+                        if (argmax_better(v0, col, best_v, best_i)) {
+                            best_v = v0;
+                            best_i = col;
+                        }
+                        if (col + 1 < vocab) {
+                            const float v1 = __bfloat162float(
+                                __float2bfloat16_rn(acc[mi][ni][2 * h + 1] * (xo * s1_w[ni])));
+                            if (argmax_better(v1, col + 1, best_v, best_i)) {
+                                best_v = v1;
+                                best_i = col + 1;
+                            }
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int offset = 1; offset <= 2; offset *= 2) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+                const int oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
+                if (argmax_better(ov, oi, best_v, best_i)) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            if (t == 0) {
+                sh_vals[local_row * kWarpsN + wn] = best_v;
+                sh_idxs[local_row * kWarpsN + wn] = best_i;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < kBm) {
+        const int row = m0 + tid;
+        if (row < m) {
+            float best_v = sh_vals[tid * kWarpsN + 0];
+            int best_i = sh_idxs[tid * kWarpsN + 0];
+#pragma unroll
+            for (int w = 1; w < kWarpsN; ++w) {
+                const float ov = sh_vals[tid * kWarpsN + w];
+                const int oi = sh_idxs[tid * kWarpsN + w];
+                if (argmax_better(ov, oi, best_v, best_i)) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            const size_t dst = size_t(row) * tiles_n + n_tile;
+            partial_vals[dst] = best_v;
+            partial_idxs[dst] = best_i;
+        }
+    }
+#endif
 }

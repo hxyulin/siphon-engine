@@ -2271,6 +2271,18 @@ extern "C" __global__ void __launch_bounds__(128, 2)
 }
 
 extern "C" __global__ void __launch_bounds__(128, 2)
+    gemm_fp8_64x32(const __grid_constant__ gemm8::Batch batch) {
+    extern __shared__ __align__(16) uint8_t gemm8_smem[];
+    gemm8::gemm<64, 32, 2, 2, 3, false>(batch, gemm8_smem);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2)
+    gemm_fp8_64x32_splitk(const __grid_constant__ gemm8::SplitKBatch batch) {
+    extern __shared__ __align__(16) uint8_t gemm8_smem[];
+    gemm8::gemm_splitk<64, 32, 2, 2, 3, false>(batch, gemm8_smem);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2)
     gemm_fp8_32x64(const __grid_constant__ gemm8::Batch batch) {
     extern __shared__ __align__(16) uint8_t gemm8_smem[];
     gemm8::gemm<32, 64, 1, 4, 3, false>(batch, gemm8_smem);
@@ -2313,6 +2325,18 @@ extern "C" __global__ void __launch_bounds__(128, 2)
     gemm_mxfp8_64x64(const __grid_constant__ gemm8::Batch batch) {
     extern __shared__ __align__(16) uint8_t gemm8_smem[];
     gemm8::gemm<64, 64, 2, 2, 3, true>(batch, gemm8_smem);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2)
+    gemm_mxfp8_64x32(const __grid_constant__ gemm8::Batch batch) {
+    extern __shared__ __align__(16) uint8_t gemm8_smem[];
+    gemm8::gemm<64, 32, 2, 2, 3, true>(batch, gemm8_smem);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2)
+    gemm_mxfp8_64x32_splitk(const __grid_constant__ gemm8::SplitKBatch batch) {
+    extern __shared__ __align__(16) uint8_t gemm8_smem[];
+    gemm8::gemm_splitk<64, 32, 2, 2, 3, true>(batch, gemm8_smem);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 2)
@@ -2385,6 +2409,29 @@ extern "C" __global__ void __launch_bounds__(256)
         quantize_row_mxfp8<false>(it.x + size_t(row) * batch.k, batch.k,
                                   it.values + size_t(row) * batch.k,
                                   it.scales + size_t(row) * (batch.k / 32));
+    }
+}
+
+// One-row-per-CTA batched MXFP8 activation quantizer for narrow batches (`rows <= 128`):
+// `gridDim = (rows, count, 1)`, 128 threads/CTA (each thread quantizes 32 elements, so
+// k <= 4096 finishes in a single parallel pass across all SMs).
+extern "C" __global__ void __launch_bounds__(128)
+    quantize_rows_mxfp8_dense_batch_row(const __grid_constant__ gemm8::QuantBatch batch) {
+    pdl_trigger();
+    if (batch.pdl) {
+        pdl_wait();
+    }
+    const int idx = int(blockIdx.y);
+    const int row = int(blockIdx.x);
+    if (idx < batch.count && row < batch.rows) {
+        const gemm8::QuantItem& it = batch.item[idx];
+        const __nv_bfloat16* src = it.x + size_t(row) * batch.k;
+        uint8_t* dst_v = it.values + size_t(row) * batch.k;
+        uint8_t* dst_s = it.scales + size_t(row) * (batch.k / 32);
+        const int blocks = batch.k / 32;
+        for (int b = int(threadIdx.x); b < blocks; b += 128) {
+            quantize_block_mxfp8<false>(src, b, dst_v, dst_s);
+        }
     }
 }
 

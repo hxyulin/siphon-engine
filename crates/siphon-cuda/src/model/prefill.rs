@@ -35,10 +35,11 @@ use crate::{
         experts::{self, ExpertActivations, ExpertScratch, QuantizedRows},
         linear::Start,
         linear_fp8::{self, Fp8GemmQuantized, Fp8Matrix, Fp8Rows, Mxfp8GemmQuantized},
+        linear_nvfp4::Nvfp4Rows,
         linear_rows::{self, RowsProduct, RowsWeight},
         misc::{
-            GATE_SLOTS, GateNormQuant, GateOut3BuffersBf16, GateOut3Slot, GateRowsSlot,
-            MessageMixBf16,
+            GATE_SLOTS, GateNormQuant, GateOut3Buffers, GateOut3BuffersBf16, GateOut3Slot,
+            GateRowsSlot, MessageMix, MessageMixBf16,
         },
         norm::{AttentionPostRows, AttentionPostRowsPacked, KvConvWeights},
         routing::{
@@ -814,6 +815,8 @@ pub(super) struct PrefillScratch {
     pub(super) head_partials: Option<HeadArgmaxScratch>,
     /// MXFP8 quantized `final_hidden` scratch for native FP8 LM head (`m > 32`).
     pub(super) head_fp8: Option<Fp8Rows>,
+    /// NVFP4 quantized `final_hidden` scratch for native Blackwell NVFP4 LM head (`m > 32`).
+    pub(super) head_nvfp4: Option<Nvfp4Rows>,
     /// Host copy of `head_capped` (non-invariant prefill only).
     head_host: Vec<f32>,
     /// Backing allocation for all phase-aliased `ArenaSlice` fields above. MUST remain the
@@ -1231,7 +1234,7 @@ impl PrefillScratch {
                 arena.slice(stream, off_s, (prefill_dense_vals / 32).max(1)),
             )
         } else {
-            let dense_len = if rows >= 96 && crate::BLOCK_SCALED_MMA {
+            let dense_len = if rows >= 64 && crate::BLOCK_SCALED_MMA {
                 rows * GATE_SLOTS * 2 * hidden
             } else if rows >= BATCH_FP8_DENSE_MIN_ROWS {
                 rows * (3 * hidden).max(q_dims)
@@ -1259,6 +1262,9 @@ impl PrefillScratch {
         };
         let head_fp8 = (invariant && !sampler && rows > 32 && fp8_wide)
             .then(|| Fp8Rows::new(stream, rows * hidden))
+            .transpose()?;
+        let head_nvfp4 = (invariant && !sampler && rows > 32 && crate::BLOCK_SCALED_MMA)
+            .then(|| Nvfp4Rows::new(stream, rows, hidden))
             .transpose()?;
         let head_host = if invariant {
             Vec::new()
@@ -1460,6 +1466,7 @@ impl PrefillScratch {
             head_capped,
             head_partials,
             head_fp8,
+            head_nvfp4,
             head_host,
             _arena: arena,
         })
@@ -3298,6 +3305,7 @@ impl Ctx {
         // 1, 4 and 8 rows, 5.61, 7.68 and 9.89 ms with it against 5.38, 7.20 and 9.29
         // without.
         let prefetch = (p.verify.is_some() || p.batch.is_some())
+            && m < 64
             && self.weights.layers.first().is_some_and(|l| l.fp8.is_some());
         let plan = visit_plan(cfg, passes);
         if prefetch {
@@ -3662,7 +3670,9 @@ impl Ctx {
     /// directly from `x` (`[m, hidden]`) into `out` (`[m]`) without writing `head_logits`
     /// or `head_capped`.
     ///
-    /// - NVFP4 LM head: `LinearRows::run_argmax` (`rows_nvfp4_k2304_argmax`) + PDL
+    /// - `m > 32` with NVFP4 weights, `prefill_dense == Fp8` on `sm_120a`: native NVFP4
+    ///   tensor-core `LinearNvfp4::gemm_argmax` (64 x 128 tiles) + PDL `argmax_partials`.
+    /// - Other NVFP4 LM heads: `LinearRows::run_argmax` (`rows_nvfp4_k2304_argmax`) + PDL
     ///   `argmax_partials`.
     /// - `m <= 32` (or BF16 weights / `sm_89`): `LinearRows::run_argmax` (0-ULP bit-exact
     ///   with `linear_rows -> logit_softcap_bf16_f32 -> argmax_f32`) + PDL `argmax_partials`.
@@ -3674,20 +3684,38 @@ impl Ctx {
         m: usize,
         partials: &mut HeadArgmaxScratch,
         head_fp8: Option<&mut Fp8Rows>,
+        head_nvfp4: Option<&mut Nvfp4Rows>,
         out: &mut CudaViewMut<'_, i32>,
     ) -> anyhow::Result<()> {
         let vocab = self.config.unpadded_vocab_size;
         let n_partials = if let Some(nvfp4) = self.weights.lm_head_nvfp4.as_ref() {
-            self.kernels.linear_rows.run_argmax(
-                &self.stream,
-                &RowsWeight::Nvfp4(nvfp4),
-                x,
-                vocab,
-                &mut partials.vals,
-                &mut partials.idxs,
-                m,
-                Start::Early,
-            )?
+            if m > 32
+                && self.prefill_dense == Products::Fp8
+                && crate::BLOCK_SCALED_MMA
+                && let Some(scratch) = head_nvfp4
+            {
+                self.kernels.linear_nvfp4.gemm_argmax(
+                    &self.stream,
+                    nvfp4,
+                    x,
+                    vocab,
+                    scratch,
+                    &mut partials.vals,
+                    &mut partials.idxs,
+                    m,
+                )?
+            } else {
+                self.kernels.linear_rows.run_argmax(
+                    &self.stream,
+                    &RowsWeight::Nvfp4(nvfp4),
+                    x,
+                    vocab,
+                    &mut partials.vals,
+                    &mut partials.idxs,
+                    m,
+                    Start::Early,
+                )?
+            }
         } else if m > 32
             && let (Some(fp8), Some(scratch)) = (self.weights.lm_head_fp8.as_ref(), head_fp8)
         {
@@ -3974,6 +4002,7 @@ impl Ctx {
                     m,
                     partials,
                     p.head_fp8.as_mut(),
+                    p.head_nvfp4.as_mut(),
                     &mut v.argmax.slice_mut(..m),
                 )?;
             }
@@ -4163,6 +4192,7 @@ impl Ctx {
                 m,
                 partials,
                 p.head_fp8.as_mut(),
+                p.head_nvfp4.as_mut(),
                 &mut b.argmax.slice_mut(..m),
             )?;
         }
@@ -4788,7 +4818,7 @@ impl Ctx {
     fn prequant_message_gates(&self, invariant: bool, m: usize) -> bool {
         let loops = self.config.loop_config;
         let eligible = if invariant {
-            crate::BLOCK_SCALED_MMA && m >= 96
+            crate::BLOCK_SCALED_MMA && m >= 64
         } else {
             m > 1
         };
@@ -6401,6 +6431,199 @@ impl Ctx {
         } else {
             0
         };
+        if let (StateView::F32(bank_f32), StateView::F32(normed_f32), StateArena::F32(out_f32)) =
+            (&messages.bank, &messages.normed, &mut t.out)
+        {
+            if n == GATE_SLOTS
+                && let GateState::Attention {
+                    inputs: StateArena::F32(inputs),
+                    shared,
+                } = state
+            {
+                let bank_view = bank_f32.slice(..);
+                let run_gate3 = |buffers: &mut GateOut3Buffers<'_>| match norms {
+                    GateNorms::Bf16(norms) => {
+                        let [(n0, o0), (n1, o1), (n2, o2)]: [_; GATE_SLOTS] = norms
+                            .try_into()
+                            .ok()
+                            .context("expected 3 BF16 gate norms")?;
+                        let mut slots =
+                            [(0, n0, o0), (1, n1, o1), (2, n2, o2)].map(|(i, norm, normed)| {
+                                GateOut3Slot {
+                                    down: t.down.slice(i * mr..(i + 1) * mr),
+                                    forget: &weights[i].forget,
+                                    gain: &weights[i].gain,
+                                    probs: Some(
+                                        messages.probs.slice((prob_base + i) * probs_slot_offset..),
+                                    ),
+                                    norm_weight: norm,
+                                    normed: Some(normed),
+                                    q_values: None,
+                                    q_scales: None,
+                                }
+                            });
+                        self.kernels.misc.message_gate_out_rows_3(
+                            &self.stream,
+                            &mut slots,
+                            buffers,
+                            (normed_f32, hidden),
+                            Some(&bank_view),
+                            probs_stride,
+                            None,
+                            self.eps(),
+                            m,
+                        )
+                    }
+                    GateNorms::DenseFp8(norm_weights) => {
+                        let [(v0, s0), (v1, s1), (v2, s2)]: [_; GATE_SLOTS] = t
+                            .dense
+                            .split_slots_mut(m, hidden, GATE_SLOTS)?
+                            .try_into()
+                            .ok()
+                            .context("expected 3 dense slots")?;
+                        let mut slots =
+                            [(0, v0, s0), (1, v1, s1), (2, v2, s2)].map(|(i, values, scales)| {
+                                GateOut3Slot {
+                                    down: t.down.slice(i * mr..(i + 1) * mr),
+                                    forget: &weights[i].forget,
+                                    gain: &weights[i].gain,
+                                    probs: Some(
+                                        messages.probs.slice((prob_base + i) * probs_slot_offset..),
+                                    ),
+                                    norm_weight: norm_weights[i],
+                                    normed: None,
+                                    q_values: Some(values),
+                                    q_scales: Some(scales),
+                                }
+                            });
+                        self.kernels.misc.message_gate_out_rows_3(
+                            &self.stream,
+                            &mut slots,
+                            buffers,
+                            (normed_f32, hidden),
+                            Some(&bank_view),
+                            probs_stride,
+                            Some(QuantFormat::Mxfp8),
+                            self.eps(),
+                            m,
+                        )
+                    }
+                    GateNorms::Quant { .. } => unreachable!("3 gates cannot use single Quant"),
+                };
+                if shared {
+                    let (h_slice, mut rest) = inputs.split_at_mut(mh);
+                    let (out1, mut rest2) = rest.split_at_mut(mh);
+                    let out2 = rest2.slice_mut(..mh);
+                    let out0 = rows_mut(out_f32, m, hidden);
+                    let mut buffers = GateOut3Buffers::Shared {
+                        h: h_slice.slice(..),
+                        out: [out0, out1, out2],
+                    };
+                    return run_gate3(&mut buffers);
+                }
+                let mut buffers = GateOut3Buffers::InPlace {
+                    h_and_out: inputs.slice_mut(..GATE_SLOTS * mh),
+                };
+                return run_gate3(&mut buffers);
+            }
+            let (state_view, h_stride, h_slot_stride) = match state {
+                GateState::Single(StateView::F32(view)) => (view, hidden, 0),
+                GateState::Attention {
+                    inputs: StateArena::F32(inputs),
+                    shared,
+                } => (
+                    inputs.slice(..),
+                    if shared { hidden } else { GATE_SLOTS * hidden },
+                    if shared { 0 } else { hidden },
+                ),
+                _ => unreachable!("invariant prefill message gates use F32 state buffers"),
+            };
+            match norms {
+                GateNorms::Bf16(norms) => {
+                    for (i, (w, (norm, mut normed))) in weights.iter().zip(norms).enumerate() {
+                        self.kernels.misc.message_gate_out_rows(
+                            &self.stream,
+                            &t.down.slice(i * mr..(i + 1) * mr),
+                            &w.forget,
+                            &w.gain,
+                            (&state_view.slice(i * h_slot_stride..), h_stride),
+                            (normed_f32, hidden),
+                            Some(&MessageMix {
+                                blocks: bank_f32.slice(..),
+                                probs: messages.probs.slice((prob_base + i) * candidates..),
+                                probs_stride,
+                            }),
+                            &mut rows_mut(out_f32, m, hidden),
+                            Some((norm, &mut normed)),
+                            self.eps(),
+                            m,
+                        )?;
+                    }
+                }
+                GateNorms::DenseFp8(norm_weights) => {
+                    let slots = t.dense.split_slots_mut(m, hidden, n)?;
+                    for (i, ((w, norm), (values, scales))) in
+                        weights.iter().zip(norm_weights).zip(slots).enumerate()
+                    {
+                        self.kernels.misc.message_gate_out_rows_quant(
+                            &self.stream,
+                            &t.down.slice(i * mr..(i + 1) * mr),
+                            &w.forget,
+                            &w.gain,
+                            (&state_view.slice(i * h_slot_stride..), h_stride),
+                            (normed_f32, hidden),
+                            Some(&MessageMix {
+                                blocks: bank_f32.slice(..),
+                                probs: messages.probs.slice((prob_base + i) * candidates..),
+                                probs_stride,
+                            }),
+                            &mut rows_mut(out_f32, m, hidden),
+                            GateNormQuant {
+                                weight: norm,
+                                normed: None,
+                                quant: QuantDest {
+                                    format: QuantFormat::Mxfp8,
+                                    values,
+                                    scales,
+                                    outer: None,
+                                },
+                            },
+                            self.eps(),
+                            m,
+                        )?;
+                    }
+                }
+                GateNorms::Quant {
+                    weight,
+                    normed,
+                    quant,
+                } => {
+                    let w = &weights[0];
+                    self.kernels.misc.message_gate_out_rows_quant(
+                        &self.stream,
+                        &t.down.slice(..mr),
+                        &w.forget,
+                        &w.gain,
+                        (&state_view, h_stride),
+                        (normed_f32, hidden),
+                        Some(&MessageMix {
+                            blocks: bank_f32.slice(..),
+                            probs: messages.probs.slice(prob_base * candidates..),
+                            probs_stride,
+                        }),
+                        &mut rows_mut(out_f32, m, hidden),
+                        GateNormQuant {
+                            weight,
+                            normed: Some(normed),
+                            quant,
+                        },
+                        self.eps(),
+                        m,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
         let (StateView::Bf16(bank_bf16), StateView::Bf16(normed_bf16), StateArena::Bf16(out_bf16)) =
             (&messages.bank, &messages.normed, &mut t.out)
         else {
@@ -7279,6 +7502,7 @@ impl Ctx {
                     &p.hidden.slice(first * hidden..(first + n) * hidden),
                     n,
                     partials,
+                    None,
                     None,
                     &mut p.packed_argmax.slice_mut(first..first + n),
                 )?;
@@ -8307,6 +8531,7 @@ impl Ctx {
                     batch_rows,
                     partials,
                     batch_p.head_fp8.as_mut(),
+                    batch_p.head_nvfp4.as_mut(),
                     &mut b.argmax.slice_mut(..batch_rows),
                 )?;
             }
@@ -8428,6 +8653,7 @@ impl Ctx {
                     &p.hidden.slice(first * hidden..(first + n) * hidden),
                     n,
                     partials,
+                    None,
                     None,
                     &mut p.packed_argmax.slice_mut(first..first + n),
                 )?;
