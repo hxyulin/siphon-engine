@@ -127,6 +127,10 @@ impl QuantDest<'_> {
             return self.check(rows, k);
         }
         ensure!(
+            crate::BLOCK_SCALED_MMA,
+            "strided quantized destinations ({dst_stride}, offset {col_offset}) require block-scaled MXFP8"
+        );
+        ensure!(
             matches!(self.format, QuantFormat::Mxfp8 | QuantFormat::Mxfp8Paired),
             "strided quantized destinations ({dst_stride}, offset {col_offset}) are only supported for MXFP8"
         );

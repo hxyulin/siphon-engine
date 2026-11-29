@@ -408,9 +408,6 @@ fn moe_router_rows_tc_parity() -> anyhow::Result<()> {
 #[test]
 fn attention_gate_quant_mxfp8_parity() -> anyhow::Result<()> {
     const Q_DIMS: usize = 24 * 128;
-    if !siphon_cuda::BLOCK_SCALED_MMA {
-        return Ok(());
-    }
     let gpu = Gpu::new(0)?;
     let stream = gpu.stream();
     let elem = Elementwise::load(gpu.context())?;
@@ -748,9 +745,6 @@ fn bf16_state_depth_attention_and_linearized_message_bank_match_f32() -> anyhow:
     const C: usize = NB + 1;
     const LOOPED: usize = 2;
     const SLOTS: usize = 4;
-    if !siphon_cuda::BLOCK_SCALED_MMA {
-        return Ok(());
-    }
 
     let gpu = Gpu::new(0)?;
     let stream = gpu.stream();
@@ -1275,12 +1269,22 @@ fn bf16_state_message_gate_out_and_down_bias_match_f32() -> anyhow::Result<()> {
         );
     }
 
-    // 1-slot MLP NVFP4 quant + down_bias vs F32 reference.
+    // 1-slot MLP quant + down_bias vs F32 reference (NVFP4 on Blackwell, per-row FP8 on Ada).
     let mut ref_mlp_out = stream.alloc_zeros::<f32>(ROWS * HIDDEN)?;
     let mut ref_mlp_normed = stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?;
-    let mut ref_qv = stream.alloc_zeros::<u8>(ROWS * (HIDDEN / 2))?;
-    let mut ref_qs = stream.alloc_zeros::<u8>(ROWS * (HIDDEN / 16))?;
+    let mut got_mlp_out = stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?;
+    let mut got_mlp_normed = stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?;
+    let q_fmt = if siphon_cuda::BLOCK_SCALED_MMA {
+        QuantFormat::Nvfp4
+    } else {
+        QuantFormat::Mxfp8
+    };
+    let mut ref_qv = stream.alloc_zeros::<u8>(ROWS * q_fmt.value_bytes(HIDDEN))?;
+    let mut ref_qs = stream.alloc_zeros::<u8>(ROWS * q_fmt.scale_bytes(HIDDEN))?;
     let mut ref_qo = stream.alloc_zeros::<f32>(ROWS)?;
+    let mut got_qv = stream.alloc_zeros::<u8>(ROWS * q_fmt.value_bytes(HIDDEN))?;
+    let mut got_qs = stream.alloc_zeros::<u8>(ROWS * q_fmt.scale_bytes(HIDDEN))?;
+    let mut got_qo = stream.alloc_zeros::<f32>(ROWS)?;
     misc.message_gate_out_rows_quant(
         stream,
         &down_sum.slice(..mr),
@@ -1298,7 +1302,7 @@ fn bf16_state_message_gate_out_and_down_bias_match_f32() -> anyhow::Result<()> {
             weight: &norm_w[0],
             normed: Some(ref_mlp_normed.as_view_mut()),
             quant: QuantDest {
-                format: QuantFormat::Nvfp4,
+                format: q_fmt,
                 values: ref_qv.as_view_mut(),
                 scales: ref_qs.as_view_mut(),
                 outer: Some(ref_qo.as_view_mut()),
@@ -1308,11 +1312,6 @@ fn bf16_state_message_gate_out_and_down_bias_match_f32() -> anyhow::Result<()> {
         ROWS,
     )?;
 
-    let mut got_mlp_out = stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?;
-    let mut got_mlp_normed = stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?;
-    let mut got_qv = stream.alloc_zeros::<u8>(ROWS * (HIDDEN / 2))?;
-    let mut got_qs = stream.alloc_zeros::<u8>(ROWS * (HIDDEN / 16))?;
-    let mut got_qo = stream.alloc_zeros::<f32>(ROWS)?;
     misc.message_gate_out_rows_quant_bf16(
         stream,
         &down_l.slice(..mr),
@@ -1331,7 +1330,7 @@ fn bf16_state_message_gate_out_and_down_bias_match_f32() -> anyhow::Result<()> {
             weight: &norm_w[0],
             normed: Some(got_mlp_normed.as_view_mut()),
             quant: QuantDest {
-                format: QuantFormat::Nvfp4,
+                format: q_fmt,
                 values: got_qv.as_view_mut(),
                 scales: got_qs.as_view_mut(),
                 outer: Some(got_qo.as_view_mut()),
@@ -1341,7 +1340,7 @@ fn bf16_state_message_gate_out_and_down_bias_match_f32() -> anyhow::Result<()> {
         ROWS,
     )?;
     assert_bf16_close(
-        "message_gate_out_rows_quant_bf16 nvfp4 normed",
+        "message_gate_out_rows_quant_bf16 normed",
         &stream.clone_dtoh(&got_mlp_normed)?,
         &stream.clone_dtoh(&ref_mlp_normed)?,
         2,
@@ -1353,6 +1352,6 @@ fn bf16_state_message_gate_out_and_down_bias_match_f32() -> anyhow::Result<()> {
         .zip(&got_qo_h)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
-    assert!(max_qo < 1e-4, "nvfp4 outer scale max diff {max_qo}");
+    assert!(max_qo < 1e-4, "outer scale max diff {max_qo}");
     Ok(())
 }

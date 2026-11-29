@@ -595,6 +595,24 @@ fn quantize_reference(
     dummy_global_scale: &CudaSlice<f32>,
     out: &mut QuantizedRows,
 ) -> anyhow::Result<()> {
+    if !BLOCK_SCALED_MMA {
+        return match format {
+            QuantFormat::Mxfp8 => {
+                experts.quantize_rows_fp8_per_row(stream, x, HIDDEN, ExpertFormat::Mxfp8, out)
+            }
+            QuantFormat::Mxfp8Paired => experts.quantize_rows_fp8_per_row(
+                stream,
+                x,
+                HIDDEN,
+                ExpertFormat::Nvfp4 {
+                    global_scale: dummy_global_scale,
+                    scale_base: None,
+                },
+                out,
+            ),
+            QuantFormat::Nvfp4 => unreachable!("NVFP4 quantization is sm_120a only"),
+        };
+    }
     match format {
         QuantFormat::Mxfp8 => experts.quantize_rows(stream, x, HIDDEN, ExpertFormat::Mxfp8, out),
         QuantFormat::Mxfp8Paired => experts.quantize_rows_fp8(
@@ -625,26 +643,89 @@ fn assert_quant_exact(
     label: &str,
     stream: &std::sync::Arc<cudarc::driver::CudaStream>,
     got: &QuantizedRows,
+    got_outer_override: Option<&CudaSlice<f32>>,
     want: &QuantizedRows,
     rows: usize,
     format: QuantFormat,
 ) -> anyhow::Result<()> {
     let v_len = rows * format.value_bytes(HIDDEN);
-    let s_len = rows * format.scale_bytes(HIDDEN);
     assert_eq!(
         stream.clone_dtoh(&got.values().slice(..v_len))?,
         stream.clone_dtoh(&want.values().slice(..v_len))?,
         "{label}: quantized values"
     );
-    assert_eq!(
-        stream.clone_dtoh(&got.scales().slice(..s_len))?,
-        stream.clone_dtoh(&want.scales().slice(..s_len))?,
-        "{label}: quantized scales"
-    );
-    if format == QuantFormat::Nvfp4 {
-        let g = stream.clone_dtoh(&got.outer().slice(..rows))?;
+    if BLOCK_SCALED_MMA {
+        let s_len = rows * format.scale_bytes(HIDDEN);
+        assert_eq!(
+            stream.clone_dtoh(&got.scales().slice(..s_len))?,
+            stream.clone_dtoh(&want.scales().slice(..s_len))?,
+            "{label}: quantized scales"
+        );
+        if format == QuantFormat::Nvfp4 {
+            let g = stream.clone_dtoh(&got.outer().slice(..rows))?;
+            let w = stream.clone_dtoh(&want.outer().slice(..rows))?;
+            assert_f32_exact(&format!("{label}: outer scale"), &g, &w);
+        }
+    } else {
+        let g = stream.clone_dtoh(&got_outer_override.unwrap_or(got.outer()).slice(..rows))?;
         let w = stream.clone_dtoh(&want.outer().slice(..rows))?;
-        assert_f32_exact(&format!("{label}: outer scale"), &g, &w);
+        assert_f32_exact(&format!("{label}: per-row outer scale"), &g, &w);
+    }
+    Ok(())
+}
+
+/// Asserts that one slot of `fp8_rows` matches `want_q` (`BLOCK_SCALED_MMA`: bit-exact block-32
+/// values + UE8M0 scales; `sm_89`: bit-exact per-row E4M3 values + F32 scales within 1 ULP of
+/// `amax * (1 / 448)`).
+fn assert_fp8_slot_matches(
+    label: &str,
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    fp8_rows: &Fp8Rows,
+    want_q: &QuantizedRows,
+    slot: usize,
+    rows: usize,
+) -> anyhow::Result<()> {
+    let slot_vals = rows * HIDDEN;
+    let slot_scales = rows * (HIDDEN / 32);
+    assert_eq!(
+        stream.clone_dtoh(
+            &fp8_rows
+                .values()
+                .slice(slot * slot_vals..(slot + 1) * slot_vals)
+        )?,
+        stream.clone_dtoh(&want_q.values().slice(..slot_vals))?,
+        "{label}: values"
+    );
+    if BLOCK_SCALED_MMA {
+        assert_eq!(
+            stream.clone_dtoh(
+                &fp8_rows
+                    .scales()
+                    .slice(slot * slot_scales..(slot + 1) * slot_scales)
+            )?,
+            stream.clone_dtoh(&want_q.scales().slice(..slot_scales))?,
+            "{label}: scales"
+        );
+    } else {
+        let raw = stream.clone_dtoh(
+            &fp8_rows
+                .scales()
+                .slice(slot * slot_scales..slot * slot_scales + rows * 4),
+        )?;
+        let got_scales: Vec<f32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        let want_scales = stream.clone_dtoh(&want_q.outer().slice(..rows))?;
+        assert_f32_within_ulps(
+            &format!("{label}: per-row scales"),
+            &got_scales,
+            &want_scales,
+            1,
+        );
     }
     Ok(())
 }
@@ -701,7 +782,11 @@ fn rms_norm_quant_matches_separate() -> anyhow::Result<()> {
             )?;
             for write_bf16 in [true, false] {
                 let mut got_bf16 = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
-                let dest = got_q.as_quant_dest(rows, HIDDEN, format)?;
+                let mut got_outer = stream.alloc_zeros::<f32>(rows)?;
+                let mut dest = got_q.as_quant_dest(rows, HIDDEN, format)?;
+                if !BLOCK_SCALED_MMA {
+                    dest.outer = Some(got_outer.as_view_mut());
+                }
                 norm.rms_norm_quant(
                     stream,
                     &x_bf16,
@@ -714,7 +799,15 @@ fn rms_norm_quant_matches_separate() -> anyhow::Result<()> {
                 if write_bf16 {
                     assert_bf16_close(&label, &stream.clone_dtoh(&got_bf16)?, &ref_bf16_host, 0);
                 }
-                assert_quant_exact(&label, stream, &got_q, &want_q, rows, format)?;
+                assert_quant_exact(
+                    &label,
+                    stream,
+                    &got_q,
+                    (!BLOCK_SCALED_MMA).then_some(&got_outer),
+                    &want_q,
+                    rows,
+                    format,
+                )?;
             }
 
             quantize_reference(
@@ -727,7 +820,11 @@ fn rms_norm_quant_matches_separate() -> anyhow::Result<()> {
             )?;
             for write_bf16 in [true, false] {
                 let mut got_bf16 = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
-                let dest = got_q.as_quant_dest(rows, HIDDEN, format)?;
+                let mut got_outer = stream.alloc_zeros::<f32>(rows)?;
+                let mut dest = got_q.as_quant_dest(rows, HIDDEN, format)?;
+                if !BLOCK_SCALED_MMA {
+                    dest.outer = Some(got_outer.as_view_mut());
+                }
                 norm.rms_norm_f32_quant(
                     stream,
                     &x_f32,
@@ -740,14 +837,22 @@ fn rms_norm_quant_matches_separate() -> anyhow::Result<()> {
                 if write_bf16 {
                     assert_bf16_close(&label, &stream.clone_dtoh(&got_bf16)?, &ref_f32_host, 0);
                 }
-                assert_quant_exact(&label, stream, &got_q, &want_q, rows, format)?;
+                assert_quant_exact(
+                    &label,
+                    stream,
+                    &got_q,
+                    (!BLOCK_SCALED_MMA).then_some(&got_outer),
+                    &want_q,
+                    rows,
+                    format,
+                )?;
             }
         }
     }
 
     // End-to-end check: `rms_norm_quant` -> `LinearFp8::gemm_quantized` matches
-    // `rms_norm` -> `LinearFp8::gemm` bit for bit.
-    if BLOCK_SCALED_MMA {
+    // `rms_norm` -> `LinearFp8::gemm` bit for bit on both sm_120a and sm_89.
+    {
         const M: usize = 35;
         const N: usize = 256;
         let x = stream.clone_htod(&pseudo_random_bf16(M * HIDDEN, 850, 3.0, 0.0))?;
@@ -887,7 +992,11 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
         )?;
         for write_bf16 in [true, false] {
             let mut got_bf16 = stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?;
-            let quant = got_q.as_quant_dest(ROWS, HIDDEN, format)?;
+            let mut got_outer = stream.alloc_zeros::<f32>(ROWS)?;
+            let mut quant = got_q.as_quant_dest(ROWS, HIDDEN, format)?;
+            if !BLOCK_SCALED_MMA {
+                quant.outer = Some(got_outer.as_view_mut());
+            }
             routing.depth_attention_rows_quant(
                 stream,
                 DepthRowsQuant {
@@ -917,7 +1026,15 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
             if write_bf16 {
                 assert_bf16_close(&label, &stream.clone_dtoh(&got_bf16)?, &ref_bf16_host, 0);
             }
-            assert_quant_exact(&label, stream, &got_q, &want_q, ROWS, format)?;
+            assert_quant_exact(
+                &label,
+                stream,
+                &got_q,
+                (!BLOCK_SCALED_MMA).then_some(&got_outer),
+                &want_q,
+                ROWS,
+                format,
+            )?;
         }
     }
 
@@ -1009,8 +1126,6 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
             EPS,
         )?;
     }
-    let slot_vals = ROWS * HIDDEN;
-    let slot_scales = slot_vals / 32;
     for (k, ref_d) in [&ref_d0, &ref_d1, &ref_d2].into_iter().enumerate() {
         quantize_reference(
             stream,
@@ -1020,20 +1135,14 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
             &dummy_scale,
             &mut want_q,
         )?;
-        assert_eq!(
-            stream.clone_dtoh(&fp8_rows.values().slice(k * slot_vals..(k + 1) * slot_vals))?,
-            stream.clone_dtoh(&want_q.values().slice(..slot_vals))?,
-            "depth_attention_rows_quant nq=3 slot {k}: values"
-        );
-        assert_eq!(
-            stream.clone_dtoh(
-                &fp8_rows
-                    .scales()
-                    .slice(k * slot_scales..(k + 1) * slot_scales)
-            )?,
-            stream.clone_dtoh(&want_q.scales().slice(..slot_scales))?,
-            "depth_attention_rows_quant nq=3 slot {k}: scales"
-        );
+        assert_fp8_slot_matches(
+            &format!("depth_attention_rows_quant nq=3 slot {k}"),
+            stream,
+            &fp8_rows,
+            &want_q,
+            k,
+            ROWS,
+        )?;
     }
 
     // 3. message_gate_out_rows_quant: all formats, with and without BF16 normed output.
@@ -1071,7 +1180,11 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
         for write_bf16 in [true, false] {
             let mut gate_out = stream.alloc_zeros::<f32>(ROWS * HIDDEN)?;
             let mut gate_norm = stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?;
-            let quant = got_q.as_quant_dest(ROWS, HIDDEN, format)?;
+            let mut got_outer = stream.alloc_zeros::<f32>(ROWS)?;
+            let mut quant = got_q.as_quant_dest(ROWS, HIDDEN, format)?;
+            if !BLOCK_SCALED_MMA {
+                quant.outer = Some(got_outer.as_view_mut());
+            }
             misc.message_gate_out_rows_quant(
                 stream,
                 &down,
@@ -1103,7 +1216,15 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
                     0,
                 );
             }
-            assert_quant_exact(&label, stream, &got_q, &want_q, ROWS, format)?;
+            assert_quant_exact(
+                &label,
+                stream,
+                &got_q,
+                (!BLOCK_SCALED_MMA).then_some(&got_outer),
+                &want_q,
+                ROWS,
+                format,
+            )?;
         }
     }
 
@@ -1240,8 +1361,6 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
                 EPS,
                 ROWS,
             )?;
-            let slot_vals = ROWS * HIDDEN;
-            let slot_scales = ROWS * (HIDDEN / 32);
             for k in 0..3 {
                 assert_bf16_close(
                     &format!("message_gate_out_rows_3 h_shared={h_shared} slot {k}: normed"),
@@ -1257,21 +1376,14 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
                     &dummy_scale,
                     &mut want_q,
                 )?;
-                assert_eq!(
-                    stream
-                        .clone_dtoh(&fp8_rows.values().slice(k * slot_vals..(k + 1) * slot_vals))?,
-                    stream.clone_dtoh(&want_q.values().slice(..slot_vals))?,
-                    "message_gate_out_rows_3 h_shared={h_shared} slot {k}: mxfp8 values"
-                );
-                assert_eq!(
-                    stream.clone_dtoh(
-                        &fp8_rows
-                            .scales()
-                            .slice(k * slot_scales..(k + 1) * slot_scales)
-                    )?,
-                    stream.clone_dtoh(&want_q.scales().slice(..slot_scales))?,
-                    "message_gate_out_rows_3 h_shared={h_shared} slot {k}: mxfp8 scales"
-                );
+                assert_fp8_slot_matches(
+                    &format!("message_gate_out_rows_3 h_shared={h_shared} slot {k}"),
+                    stream,
+                    &fp8_rows,
+                    &want_q,
+                    k,
+                    ROWS,
+                )?;
             }
         }
     }

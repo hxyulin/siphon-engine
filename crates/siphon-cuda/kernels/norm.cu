@@ -197,8 +197,31 @@ __device__ __forceinline__ void rms_norm_quant_2304(const void* x,
     }
     if (q_mode == quant_epilogue::kQuantMxfp8 || q_mode == quant_epilogue::kQuantMxfp8Paired) {
         const bool paired = q_mode == quant_epilogue::kQuantMxfp8Paired;
+#if SIPHON_SM89
+        __shared__ float warp_maxs[kRowWarps];
+        float local_max = fmaxf(fmaxf(fabsf(q[0]), fabsf(q[1])), fmaxf(fabsf(q[2]), fabsf(q[3])));
+        local_max = quant_epilogue::warp_max(local_max);
+        if (lane == 0) {
+            warp_maxs[warp] = local_max;
+        }
+        __syncthreads();
+        const float row_amax =
+            quant_epilogue::warp_max(lane < kRowWarps ? warp_maxs[lane] : 0.f);
+        const float max_fp8 = paired ? 44.f : 448.f;
+        const float inv = row_amax > 0.f ? __fdiv_rn(max_fp8, row_amax) : 0.f;
+        if (t == 0) {
+            if (q_outer != nullptr) {
+                q_outer[row] = row_amax > 0.f ? __fmul_rn(row_amax, 1.f / max_fp8) : 0.f;
+            } else {
+                reinterpret_cast<float*>(q_scales)[row] = row_amax / 448.f;
+            }
+        }
+        quant_epilogue::quantize_vec4_fp8_per_row(q, inv, t / 8, lane % 8, paired,
+                                                  q_values + row * kHidden);
+#else
         quant_epilogue::quantize_vec4_mxfp8(q, t / 8, lane % 8, paired, q_values + row * kHidden,
                                             q_scales + row * (kHidden / 32));
+#endif
     } else if (q_mode == quant_epilogue::kQuantNvfp4) {
         __shared__ float warp_maxs[kRowWarps];
         float local_max = 0.f;

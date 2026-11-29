@@ -2084,13 +2084,20 @@ impl Misc {
             .outer
             .as_mut()
             .map_or(0, |o| o.device_ptr_mut(stream).0);
+        let bf16_sz = size_of::<bf16>() as u64;
+        let f32_sz = size_of::<f32>() as u64;
         let (qv_row_bytes, qs_row_bytes) = match norm.quant.format {
-            QuantFormat::Mxfp8 | QuantFormat::Mxfp8Paired => (HIDDEN as u64, (HIDDEN / 32) as u64),
+            QuantFormat::Mxfp8 | QuantFormat::Mxfp8Paired => (
+                HIDDEN as u64,
+                if cfg!(sm89) {
+                    f32_sz
+                } else {
+                    (HIDDEN / 32) as u64
+                },
+            ),
             QuantFormat::Nvfp4 => ((HIDDEN / 2) as u64, (HIDDEN / 16) as u64),
         };
         let q_mode = norm.quant.format.mode();
-        let bf16_sz = size_of::<bf16>() as u64;
-        let f32_sz = size_of::<f32>() as u64;
 
         let mut r0 = 0usize;
         while r0 < rows {
@@ -2383,7 +2390,13 @@ impl Misc {
                         0
                     },
                     q_scales: if qs_bases[k] != 0 {
-                        qs_bases[k] + r0_u64 * ((HIDDEN / 32) as u64)
+                        qs_bases[k]
+                            + r0_u64
+                                * if cfg!(sm89) {
+                                    f32_sz
+                                } else {
+                                    (HIDDEN / 32) as u64
+                                }
                     } else {
                         0
                     },

@@ -63,21 +63,19 @@ const _: () = assert!(MAX_PREFILL_CHUNK == siphon::memory::MAX_PREFILL_CHUNK);
 /// VMM page mapping and prefix-cache boundaries stay power-of-2 aligned.
 pub const DEFAULT_PREFILL_CHUNK: usize = 2048;
 const _: () = assert!(DEFAULT_PREFILL_CHUNK == siphon::memory::DEFAULT_PREFILL_CHUNK);
-/// Longer chunk size used for non-prefix-cached long prompts (`>= 2560` tokens) on Blackwell
-/// where 2560-row MoE and dense GEMMs amortize weight loads further without changing
+/// Longer chunk size used for non-prefix-cached long prompts (`>= 2560` tokens) where
+/// 2560-row MoE and dense GEMMs amortize weight loads further without changing
 /// [`DEFAULT_PREFILL_CHUNK`] or [`super::MAP_POSITIONS`].
 pub const PREFILL_LONG_CHUNK: usize = 2560;
 const _: () = assert!(PREFILL_LONG_CHUNK <= MAX_PREFILL_CHUNK);
 
 /// Recommended non-cached prefill chunk size for a prompt of `tokens` tokens:
-/// [`PREFILL_LONG_CHUNK`] on Blackwell (`sm_120a`) whenever it strictly reduces the chunk
-/// count compared to [`DEFAULT_PREFILL_CHUNK`] (e.g., 16K and 32K, leaving 4K/8K at 2048),
-/// otherwise [`DEFAULT_PREFILL_CHUNK`].
+/// [`PREFILL_LONG_CHUNK`] whenever it strictly reduces the chunk count compared to
+/// [`DEFAULT_PREFILL_CHUNK`] (e.g., 16K and 32K, leaving 4K/8K at 2048), otherwise
+/// [`DEFAULT_PREFILL_CHUNK`].
 #[must_use]
 pub const fn recommended_prefill_chunk(tokens: usize) -> usize {
-    if crate::BLOCK_SCALED_MMA
-        && tokens.div_ceil(PREFILL_LONG_CHUNK) < tokens.div_ceil(DEFAULT_PREFILL_CHUNK)
-    {
+    if tokens.div_ceil(PREFILL_LONG_CHUNK) < tokens.div_ceil(DEFAULT_PREFILL_CHUNK) {
         PREFILL_LONG_CHUNK
     } else {
         DEFAULT_PREFILL_CHUNK
@@ -894,11 +892,7 @@ impl PrefillScratch {
         let pairs = rows * top_k;
         let q_vals = pairs * width.max(hidden / top_k);
         let q_in_vals = rows * hidden;
-        let prefill_dense_vals = if crate::BLOCK_SCALED_MMA {
-            rows * (MESSAGE_SLOTS * hidden).max(q_dims)
-        } else {
-            rows * (3 * hidden).max(q_dims)
-        };
+        let prefill_dense_vals = rows * (MESSAGE_SLOTS * hidden).max(q_dims);
         let prefill_bias_rows = rows.min(STEP_ROWS);
 
         let (
@@ -1054,11 +1048,7 @@ impl PrefillScratch {
             let off_bank_norm_probs =
                 b_bank_pre.alloc::<f32>(looped * MESSAGE_SLOTS * rows * MESSAGE_SLOTS);
             let off_bank_cand_down = b_bank_pre.alloc::<bf16>(MESSAGE_SLOTS * 8 * rows * rank);
-            let off_bank_linear = crate::BLOCK_SCALED_MMA.then_some((
-                off_bank_gram,
-                off_bank_norm_probs,
-                off_bank_cand_down,
-            ));
+            let off_bank_linear = Some((off_bank_gram, off_bank_norm_probs, off_bank_cand_down));
             let gate_in_base = b_gate_a.end().max(b_bank_pre.end());
             let mut b_gate_a_tail = ArenaCursor::at(gate_in_base);
             let off_gate_in0 = b_gate_a_tail.alloc::<bf16>(rows * 2 * hidden);
@@ -1286,20 +1276,11 @@ impl PrefillScratch {
                 StateSlice::Bf16(zeros(stream, rows * hidden)?)
             },
             bank_rows: 0,
-            message_probs: zeros(
-                stream,
-                if invariant || crate::BLOCK_SCALED_MMA {
-                    looped
-                } else {
-                    1
-                } * rows
-                    * MESSAGE_SLOTS
-                    * FUSED_MAX_CANDIDATES,
-            )?,
+            message_probs: zeros(stream, looped * rows * MESSAGE_SLOTS * FUSED_MAX_CANDIDATES)?,
             message_x: invariant
                 .then(|| zeros(stream, MESSAGE_SLOTS * looped * rows * hidden))
                 .transpose()?,
-            gate_down_msg: (!invariant && crate::BLOCK_SCALED_MMA)
+            gate_down_msg: (!invariant)
                 .then(|| zeros(stream, looped * MESSAGE_SLOTS * rows * rank))
                 .transpose()?,
             bank_gram: off_bank_linear.map(|(og, _, _)| arena.slice(stream, og, rows * 16)),
@@ -4728,16 +4709,24 @@ impl Ctx {
         Ok(())
     }
 
-    /// Whether FP8 prefill or wide (`m >= 96`) batched verify can fuse MXFP8 quantization
-    /// of both halves of all 4 message-gate inputs directly into `depth_attention_rows_quant`
-    /// -> `GateRows::dense` and run the tensor-core message-gate kernels (`message_gate_out_rows[_3]`
-    /// + `message_gate_norm_rows[_3]`).
+    /// Whether FP8 prefill or wide (`m >= 96`, Blackwell only) batched verify can fuse FP8
+    /// quantization of message-gate inputs directly into `depth_attention_rows_quant` ->
+    /// `GateRows::dense` and run the tensor-core message-gate kernels
+    /// (`message_gate_out_rows[_3]` + `message_gate_norm_rows[_3]`).
+    ///
+    /// On Ada (`sm_89`), non-invariant prefill always uses split-down (`gate_down_msg`), so
+    /// every quantized destination is a full `hidden`-wide row matching per-row F32 scaling.
+    /// Invariant wide batches lack `gate_down_msg` and write strided `[0..2304] + [2304..4608]`
+    /// halves, which require block-scaled MXFP8 (`BLOCK_SCALED_MMA`).
     fn prequant_message_gates(&self, invariant: bool, m: usize) -> bool {
         let loops = self.config.loop_config;
-        let eligible = if invariant { m >= 96 } else { m > 1 };
+        let eligible = if invariant {
+            crate::BLOCK_SCALED_MMA && m >= 96
+        } else {
+            m > 1
+        };
         eligible
             && self.prefill_dense == Products::Fp8
-            && crate::BLOCK_SCALED_MMA
             && self.weights.layers[loops.core_start..loops.core_end]
                 .iter()
                 .all(|l| {
@@ -5228,7 +5217,7 @@ impl Ctx {
         let q_dims = self.config.num_attention_heads * self.config.head_dim;
         let hidden = self.hidden();
         let attn_out = t.out.as_ref().context("prefill attention out missing")?;
-        let use_fp8_o = self.prefill_dense == Products::Fp8 && crate::BLOCK_SCALED_MMA && m > 1;
+        let use_fp8_o = self.prefill_dense == Products::Fp8 && m > 1;
         if use_fp8_o
             && self.prefill_dense_o == Products::Fp8
             && let Some(mxfp8_o) = w.mxfp8_o.as_ref()
@@ -5315,7 +5304,6 @@ impl Ctx {
         let shared = matches!(w.input_norms, InputNorms::Shared(_));
         let prequant_gates = self.prequant_message_gates(a.gate.invariant, m);
         let prequant_qkv = self.prefill_dense == Products::Fp8
-            && crate::BLOCK_SCALED_MMA
             && w.fp8.is_some()
             && if a.gate.invariant {
                 (a.messages.is_none() && m >= BATCH_FP8_DENSE_MIN_ROWS) || prequant_gates

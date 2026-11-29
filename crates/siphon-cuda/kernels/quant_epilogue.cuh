@@ -77,6 +77,24 @@ __device__ __forceinline__ void quantize_vec4_mxfp8(const float (&x)[4], int blo
     reinterpret_cast<uint32_t*>(q_values_row + size_t(block32) * 32)[dst_w] = word;
 }
 
+#if SIPHON_SM89
+// Quantizes 4 consecutive BF16-rounded values `x` held by lane `sub8 = lane % 8` of an
+// 8-lane sub-warp (32 elements = one block `block32`) under per-row `inv` into `q_values_row`.
+// Matches `linear_fp8.cu::quantize_row_fp8_dense` (`paired = false`, `max_fp8 = 448.f`) and
+// `expert_matmul.cu::quantize_row_fp8_per_row` (`paired = false/true`, `max_fp8 = 448/44.f`)
+// bit for bit.
+__device__ __forceinline__ void quantize_vec4_fp8_per_row(const float (&x)[4], float inv,
+                                                          int block32, int sub8, bool paired,
+                                                          uint8_t* q_values_row) {
+    const float2 f0 = make_float2(x[0] * inv, x[1] * inv);
+    const float2 f1 = make_float2(x[2] * inv, x[3] * inv);
+    const uint32_t lo2 = uint32_t(__nv_cvt_float2_to_fp8x2(f0, __NV_SATFINITE, __NV_E4M3));
+    const uint32_t hi2 = uint32_t(__nv_cvt_float2_to_fp8x2(f1, __NV_SATFINITE, __NV_E4M3));
+    const int dst_w = paired ? ((sub8 & 1) * 4 + (sub8 >> 1)) : sub8;
+    reinterpret_cast<uint32_t*>(q_values_row + size_t(block32) * 32)[dst_w] = lo2 | (hi2 << 16);
+}
+#endif
+
 __device__ __forceinline__ float e4m3_round(float x) {
     const __nv_fp8_e4m3 q(x);
     return float(q);

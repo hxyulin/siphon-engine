@@ -180,9 +180,10 @@ impl Elementwise {
         unsafe { args.launch_pdl(stream, &self.attention_gate_bf16, grid_stride(n / 8)) }
     }
 
-    /// Fused [`Self::attention_gate`] + MXFP8 block-32 quantization directly into
-    /// `(values, scales)` (`[rows, 3072]` E4M3 and `[rows, 96]` UE8M0), skipping the BF16
-    /// intermediate and standalone `quantize_rows_mxfp8_dense`. Bit-for-bit identical.
+    /// Fused [`Self::attention_gate`] + dense FP8 activation quantization directly into
+    /// `(values, scales)` (`[rows, 3072]` E4M3 and `[rows, 96]` UE8M0 on Blackwell or `[rows]`
+    /// F32 scales inside the `[rows, 96]` byte slice on Ada `sm_89`), skipping the BF16
+    /// intermediate and standalone quantizer. Bit-for-bit identical.
     pub fn attention_gate_quant_mxfp8(
         &self,
         stream: &CudaStream,
@@ -193,7 +194,7 @@ impl Elementwise {
     ) -> anyhow::Result<()> {
         let (attn, gate) = (attn.view(), gate.view());
         let (mut values, mut scales) = (values.view_mut(), scales.view_mut());
-        ensure_rows("attn", attn.len(), ATTENTION_WIDTH)?;
+        let rows = ensure_rows("attn", attn.len(), ATTENTION_WIDTH)?;
         let n = attn.len();
         ensure!(
             gate.len() == n,
@@ -207,23 +208,40 @@ impl Elementwise {
             scales.len(),
             n / 32
         );
-        let total_blocks32 = n / 32;
-        let blocks = total_blocks32.div_ceil(32);
+        if rows == 0 {
+            return Ok(());
+        }
+        let (count_arg, config) = if cfg!(sm89) {
+            (
+                i32::try_from(rows).context("too many rows")?,
+                LaunchConfig {
+                    grid_dim: (u32::try_from(rows).context("too many rows")?, 1, 1),
+                    block_dim: ((ATTENTION_WIDTH / 8) as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            )
+        } else {
+            let total_blocks32 = n / 32;
+            let blocks = total_blocks32.div_ceil(32);
+            (
+                i32::try_from(total_blocks32).context("too many blocks")?,
+                LaunchConfig {
+                    grid_dim: (u32::try_from(blocks).context("too many blocks")?, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            )
+        };
         let mut args = KernelArgs::default();
         args.ptr(&attn, stream)
             .ptr(&gate, stream)
             .ptr_mut(&mut values, stream)
             .ptr_mut(&mut scales, stream)
-            .i32(i32::try_from(total_blocks32).context("too many blocks")?);
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(blocks).context("too many blocks")?, 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
-        };
+            .i32(count_arg);
         // SAFETY: the arguments match `attention_gate_quant_mxfp8(const bf16*, const bf16*,
-        // u8*, u8*, int)`, `attn` and `gate` hold `total_blocks32 * 32` elements (8-byte
-        // aligned for every 4-element lane load), `values` holds `n` bytes and `scales`
-        // `n / 32` bytes, and the kernel reads nothing before `pdl_wait`.
+        // u8*, u8*, int)`, `attn` and `gate` hold `rows * 3072` elements (16-byte aligned for
+        // every row and 8-element thread vector), `values` holds `n` bytes and `scales`
+        // `n / 32` bytes (`96 >= 4` bytes/row), and the kernel reads nothing before `pdl_wait`.
         unsafe { args.launch_pdl(stream, &self.attention_gate_quant_mxfp8, config) }
     }
 

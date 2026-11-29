@@ -2324,6 +2324,7 @@ message_gate_out_rows_3_bf16_2304(const __grid_constant__ gate_out3::GateOut3Arg
 
 namespace {
 
+#if !SIPHON_SM89
 // Vectorized 0-ULP bit-exact MXFP8 quantization of 4 floats (`2x cvt.rn.satfinite.e4m3x2.f32`).
 __device__ __forceinline__ void quantize_vec4_mxfp8_fast(const float (&x)[4], int block32, int sub8,
                                                          bool paired, uint8_t* q_values_row,
@@ -2351,6 +2352,7 @@ __device__ __forceinline__ void quantize_vec4_mxfp8_fast(const float (&x)[4], in
     const int dst_w = paired ? ((sub8 & 1) * 4 + (sub8 >> 1)) : sub8;
     reinterpret_cast<uint32_t*>(q_values_row + size_t(block32) * 32)[dst_w] = lo | (hi << 16);
 }
+#endif
 
 }  // namespace
 
@@ -2422,9 +2424,33 @@ message_gate_norm_rows_3_impl(const gate_out3::GateNorm3Args& args) {
     if (args.q_mode == quant_epilogue::kQuantMxfp8 || args.q_mode == quant_epilogue::kQuantMxfp8Paired) {
         const bool paired = args.q_mode == quant_epilogue::kQuantMxfp8Paired;
         uint8_t* qv = args.g[s].q_values + row * kHidden;
+#if SIPHON_SM89
+        __shared__ float warp_maxs[kGateWarps];
+        float local_max = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            local_max = fmaxf(local_max, fabsf(qa[i]));
+            local_max = fmaxf(local_max, fabsf(qb[i]));
+        }
+        local_max = quant_epilogue::warp_max(local_max);
+        if (lane == 0) {
+            warp_maxs[warp] = local_max;
+        }
+        __syncthreads();
+        const float row_amax =
+            quant_epilogue::warp_max(lane < kGateWarps ? warp_maxs[lane] : 0.f);
+        const float max_fp8 = paired ? 44.f : 448.f;
+        const float inv = row_amax > 0.f ? __fdiv_rn(max_fp8, row_amax) : 0.f;
+        if (t == 0) {
+            reinterpret_cast<float*>(args.g[s].q_scales)[row] = row_amax / 448.f;
+        }
+        quant_epilogue::quantize_vec4_fp8_per_row(qa, inv, t / 8, lane % 8, paired, qv);
+        quant_epilogue::quantize_vec4_fp8_per_row(qb, inv, 36 + t / 8, lane % 8, paired, qv);
+#else
         uint8_t* qs = args.g[s].q_scales + row * (kHidden / 32);
         quantize_vec4_mxfp8_fast(qa, t / 8, lane % 8, paired, qv, qs);
         quantize_vec4_mxfp8_fast(qb, 36 + t / 8, lane % 8, paired, qv, qs);
+#endif
     }
 }
 
@@ -2536,9 +2562,37 @@ message_gate_norm_quant_rows_impl(const StateT* out, const __nv_bfloat16* __rest
     if (q_mode == quant_epilogue::kQuantMxfp8 || q_mode == quant_epilogue::kQuantMxfp8Paired) {
         const bool paired = q_mode == quant_epilogue::kQuantMxfp8Paired;
         uint8_t* qv = q_values + row * kHidden;
+#if SIPHON_SM89
+        __shared__ float warp_maxs[kGateWarps];
+        float local_max = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            local_max = fmaxf(local_max, fabsf(qa[i]));
+            local_max = fmaxf(local_max, fabsf(qb[i]));
+        }
+        local_max = quant_epilogue::warp_max(local_max);
+        if (lane == 0) {
+            warp_maxs[warp] = local_max;
+        }
+        __syncthreads();
+        const float row_amax =
+            quant_epilogue::warp_max(lane < kGateWarps ? warp_maxs[lane] : 0.f);
+        const float max_fp8 = paired ? 44.f : 448.f;
+        const float inv = row_amax > 0.f ? __fdiv_rn(max_fp8, row_amax) : 0.f;
+        if (t == 0) {
+            if (q_outer != nullptr) {
+                q_outer[row] = row_amax > 0.f ? __fmul_rn(row_amax, 1.f / max_fp8) : 0.f;
+            } else {
+                reinterpret_cast<float*>(q_scales)[row] = row_amax / 448.f;
+            }
+        }
+        quant_epilogue::quantize_vec4_fp8_per_row(qa, inv, t / 8, lane % 8, paired, qv);
+        quant_epilogue::quantize_vec4_fp8_per_row(qb, inv, 36 + t / 8, lane % 8, paired, qv);
+#else
         uint8_t* qs = q_scales + row * (kHidden / 32);
         quantize_vec4_mxfp8_fast(qa, t / 8, lane % 8, paired, qv, qs);
         quantize_vec4_mxfp8_fast(qb, 36 + t / 8, lane % 8, paired, qv, qs);
+#endif
     } else if (q_mode == quant_epilogue::kQuantNvfp4) {
         __shared__ float warp_maxs[kGateWarps];
         float local_max = 0.f;

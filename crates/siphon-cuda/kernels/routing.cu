@@ -2180,6 +2180,7 @@ constexpr int kRowsThreads = 576;
 constexpr int kRowsWarps = kRowsThreads / 32;
 static_assert(kRowsThreads * 4 == kHidden, "one float4 per thread covers the row");
 
+#if !SIPHON_SM89
 // Vectorized 0-ULP bit-exact MXFP8 quantization of 4 floats (`2x cvt.rn.satfinite.e4m3x2.f32`).
 __device__ __forceinline__ void quantize_vec4_mxfp8_fast(const float (&x)[4], int block32, int sub8,
                                                          bool paired, uint8_t* q_values_row,
@@ -2207,6 +2208,7 @@ __device__ __forceinline__ void quantize_vec4_mxfp8_fast(const float (&x)[4], in
     const int dst_w = paired ? ((sub8 & 1) * 4 + (sub8 >> 1)) : sub8;
     reinterpret_cast<uint32_t*>(q_values_row + size_t(block32) * 32)[dst_w] = lo | (hi << 16);
 }
+#endif
 
 __device__ __forceinline__ void load4_cs(const float* p, float (&v)[4]) {
     const float4 a = __ldcs(reinterpret_cast<const float4*>(p));
@@ -2543,9 +2545,35 @@ depth_attention_rows(const StateT* blocks, int block_stride, const float* partia
                     if (q_mode == quant_epilogue::kQuantMxfp8 ||
                         q_mode == quant_epilogue::kQuantMxfp8Paired) {
                         const bool paired = q_mode == quant_epilogue::kQuantMxfp8Paired;
+#if SIPHON_SM89
+                        float local_max = fmaxf(fmaxf(fabsf(qa[0]), fabsf(qa[1])),
+                                                fmaxf(fabsf(qa[2]), fabsf(qa[3])));
+                        local_max = quant_epilogue::warp_max(local_max);
+                        if (lane == 0) {
+                            red_amax[warp] = local_max;
+                        }
+                        __syncthreads();
+                        const float row_amax =
+                            quant_epilogue::warp_max(lane < kRowsWarps ? red_amax[lane] : 0.f);
+                        const float max_fp8 = paired ? 44.f : 448.f;
+                        const float inv = row_amax > 0.f ? __fdiv_rn(max_fp8, row_amax) : 0.f;
+                        if (t == 0) {
+                            if (q_out[k] != nullptr) {
+                                q_out[k][row] =
+                                    row_amax > 0.f ? __fmul_rn(row_amax, 1.f / max_fp8) : 0.f;
+                            } else {
+                                reinterpret_cast<float*>(q_scl[k])[row] = row_amax / 448.f;
+                            }
+                        }
+                        uint8_t* qv = q_val[k] + size_t(row) * dst_stride;
+                        quant_epilogue::quantize_vec4_fp8_per_row(qa, inv, t / 8, lane % 8, paired,
+                                                                  qv);
+                        __syncthreads();
+#else
                         uint8_t* qv = q_val[k] + size_t(row) * dst_stride;
                         uint8_t* qs = q_scl[k] + size_t(row) * (dst_stride / 32);
                         quantize_vec4_mxfp8_fast(qa, t / 8, lane % 8, paired, qv, qs);
+#endif
                     } else if (q_mode == quant_epilogue::kQuantNvfp4) {
                         float local_max = 0.f;
 #pragma unroll
@@ -2757,12 +2785,38 @@ message_bank_quant_gram_bf16_impl(const __nv_bfloat16* blocks, int block_stride,
         load4(blocks + size_t(i) * block_stride + at + col, cand[i]);
     }
     load4(bank_normed + at + col, cand[NB]);
+#if SIPHON_SM89
+    __shared__ float red_amax[kC][kRowsWarps];
+#pragma unroll
+    for (int i = 0; i < kC; ++i) {
+        float m = fmaxf(fmaxf(fabsf(cand[i][0]), fabsf(cand[i][1])),
+                        fmaxf(fabsf(cand[i][2]), fabsf(cand[i][3])));
+        m = quant_epilogue::warp_max(m);
+        if (lane == 0) {
+            red_amax[i][warp] = m;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < kC; ++i) {
+        const float row_amax =
+            quant_epilogue::warp_max(lane < kRowsWarps ? red_amax[i][lane] : 0.f);
+        const float inv = row_amax > 0.f ? __fdiv_rn(448.f, row_amax) : 0.f;
+        if (t == 0) {
+            reinterpret_cast<float*>(q_scales + size_t(i) * rows * (kHidden / 32))[row] =
+                row_amax / 448.f;
+        }
+        uint8_t* qv = q_values + (size_t(i) * rows + row) * kHidden;
+        quant_epilogue::quantize_vec4_fp8_per_row(cand[i], inv, t / 8, lane % 8, false, qv);
+    }
+#else
 #pragma unroll
     for (int i = 0; i < kC; ++i) {
         uint8_t* qv = q_values + (size_t(i) * rows + row) * kHidden;
         uint8_t* qs = q_scales + (size_t(i) * rows + row) * (kHidden / 32);
         quantize_vec4_mxfp8_fast(cand[i], t / 8, lane % 8, false, qv, qs);
     }
+#endif
     float v[16] = {};
 #pragma unroll
     for (int i = 0; i < kC; ++i) {

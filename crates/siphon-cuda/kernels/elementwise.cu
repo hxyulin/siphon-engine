@@ -96,12 +96,69 @@ extern "C" __global__ void attention_gate_bf16(const __nv_bfloat16* attn,
     }
 }
 
-// Fused `attention_gate_bf16` + `quantize_rows_mxfp8_dense`: computes
-// `y = bf16(f32(attn) * sigmoid(f32(gate)))` and immediately quantizes each 32-element
-// block directly from registers to MXFP8 (`values` E4M3, `scales` UE8M0) without writing
-// the BF16 intermediate. Matches `attention_gate_bf16` + `quantize_rows_mxfp8_dense`
-// bit for bit. `total_blocks32 = (rows * width) / 32`; 32 sub-warps of 8 lanes per
-// 256-thread block, each lane handling 4 consecutive elements.
+// Fused `attention_gate_bf16` + dense FP8 activation quantization: computes
+// `y = bf16(f32(attn) * sigmoid(f32(gate)))` and immediately quantizes directly from
+// registers without writing the BF16 intermediate.
+// - On Blackwell (`!SIPHON_SM89`): MXFP8 block-32 (`values` E4M3, `scales` UE8M0);
+//   `count = total_blocks32 = (rows * width) / 32`, 256 threads/block (32 8-lane sub-warps).
+// - On Ada (`SIPHON_SM89`): per-row FP8 (`values` E4M3, `reinterpret_cast<float*>(scales)[row]
+//   = amax / 448.f`) matching `attention_gate_bf16` + `quantize_rows_fp8_dense` bit for bit;
+//   `count = rows`, 1 block of 384 threads per 3072-wide row (8 elements = 1 uint4 per thread).
+#if SIPHON_SM89
+extern "C" __global__ void __launch_bounds__(384)
+attention_gate_quant_mxfp8(const __nv_bfloat16* attn, const __nv_bfloat16* gate,
+                           uint8_t* values, uint8_t* scales, int rows) {
+    pdl_trigger();
+    pdl_wait();
+    constexpr int kWidth = 24 * 128;  // 3072
+    constexpr int kWarps = 384 / 32;  // 12
+    const int row = int(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    const int t = int(threadIdx.x);
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const size_t base = size_t(row) * kWidth + size_t(t) * 8;
+    const uint4 a = *reinterpret_cast<const uint4*>(attn + base);
+    const uint4 g = *reinterpret_cast<const uint4*>(gate + base);
+    const auto* av = reinterpret_cast<const __nv_bfloat16*>(&a);
+    const auto* gv = reinterpret_cast<const __nv_bfloat16*>(&g);
+    float y[8];
+    float local_max = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const __nv_bfloat16 yb =
+            to_bf16(fmul(__bfloat162float(av[i]), mlx_sigmoid(__bfloat162float(gv[i]))));
+        y[i] = __bfloat162float(yb);
+        local_max = fmaxf(local_max, fabsf(y[i]));
+    }
+    __shared__ float warp_maxs[kWarps];
+    local_max = quant_epilogue::warp_max(local_max);
+    if (lane == 0) {
+        warp_maxs[warp] = local_max;
+    }
+    __syncthreads();
+    const float row_amax = quant_epilogue::warp_max(lane < kWarps ? warp_maxs[lane] : 0.f);
+    const float inv = row_amax > 0.f ? __fdiv_rn(448.f, row_amax) : 0.f;
+    if (t == 0) {
+        reinterpret_cast<float*>(scales)[row] = row_amax / 448.f;
+    }
+    const uint32_t w0 =
+        uint32_t(__nv_cvt_float2_to_fp8x2(make_float2(y[0] * inv, y[1] * inv), __NV_SATFINITE,
+                                          __NV_E4M3)) |
+        (uint32_t(__nv_cvt_float2_to_fp8x2(make_float2(y[2] * inv, y[3] * inv), __NV_SATFINITE,
+                                           __NV_E4M3))
+         << 16);
+    const uint32_t w1 =
+        uint32_t(__nv_cvt_float2_to_fp8x2(make_float2(y[4] * inv, y[5] * inv), __NV_SATFINITE,
+                                          __NV_E4M3)) |
+        (uint32_t(__nv_cvt_float2_to_fp8x2(make_float2(y[6] * inv, y[7] * inv), __NV_SATFINITE,
+                                           __NV_E4M3))
+         << 16);
+    reinterpret_cast<uint2*>(values + size_t(row) * kWidth)[t] = make_uint2(w0, w1);
+}
+#else
 extern "C" __global__ void __launch_bounds__(256)
 attention_gate_quant_mxfp8(const __nv_bfloat16* attn, const __nv_bfloat16* gate,
                            uint8_t* values, uint8_t* scales, int total_blocks32) {
@@ -125,6 +182,7 @@ attention_gate_quant_mxfp8(const __nv_bfloat16* attn, const __nv_bfloat16* gate,
     }
     quant_epilogue::quantize_vec4_mxfp8(x, block32, sub8, false, values, scales);
 }
+#endif
 
 // In-place x = bf16(f32(x) * tau) for rows at positions *start, *start + 1, ..., with
 // tau = 1 + alpha * log(max((position + 1) / n_floor, 1)) as `FullAttention` computes
