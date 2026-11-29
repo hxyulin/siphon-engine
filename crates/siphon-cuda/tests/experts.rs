@@ -2941,7 +2941,38 @@ fn nvfp4_4bit_scales_match_unpacked() -> anyhow::Result<()> {
         GATE_SOFTCAP,
         UP_SOFTCAP,
     )?;
-    assert_bf16_eq("gemm fp8 w13 swiglu", &a4, &a8)?;
+    let assert_bf16_close =
+        |label: &str, a: &CudaSlice<bf16>, b: &CudaSlice<bf16>| -> anyhow::Result<()> {
+            if siphon_cuda::BLOCK_SCALED_MMA {
+                return assert_bf16_eq(label, a, b);
+            }
+            // On sm_89, the 4-bit scale FP8 GEMM uses constant per-row `scale_base` with
+            // 2-step (K=64) FP16 MMA accumulation before promoting to F32, while the 8-bit
+            // path promotes every K=32 step with per-block scaling; both represent the same
+            // weights within tiny FP16 rounding differences.
+            let ha = stream.clone_dtoh(a)?;
+            let hb = stream.clone_dtoh(b)?;
+            assert_eq!(ha.len(), hb.len(), "{label}: length mismatch");
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (i, (&x, &y)) in ha.iter().zip(&hb).enumerate() {
+                assert!(
+                    x.is_finite() && y.is_finite(),
+                    "{label}: non-finite at {i}: 4bit={x} vs 8bit={y}"
+                );
+                let xf = f64::from(x.to_f32());
+                let yf = f64::from(y.to_f32());
+                dot += xf * yf;
+                na += xf * xf;
+                nb += yf * yf;
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            assert!(
+                cos > 0.9999,
+                "{label}: cosine {cos:.7} below 0.9999 threshold"
+            );
+            Ok(())
+        };
+    assert_bf16_close("gemm fp8 w13 swiglu", &a4, &a8)?;
     if siphon_cuda::BLOCK_SCALED_MMA {
         s.experts
             .quantize_rows_fp8(stream, &a4, INTERMEDIATE, w2_4.format, &mut xq)?;
@@ -2953,7 +2984,7 @@ fn nvfp4_4bit_scales_match_unpacked() -> anyhow::Result<()> {
         .expert_matmul_quantized_grouped(stream, &xq, &w2_8, &mut o8, &scratch)?;
     s.experts
         .expert_matmul_quantized_grouped(stream, &xq, &w2_4, &mut o4, &scratch)?;
-    assert_bf16_eq("gemm fp8 w2", &o4, &o8)?;
+    assert_bf16_close("gemm fp8 w2", &o4, &o8)?;
     Ok(())
 }
 
@@ -3818,11 +3849,19 @@ fn fused_w2_combine_matches_unfused_and_handles_invalid_ids() -> anyhow::Result<
             );
         }
 
-        // On sm_120a, also test the FP16 hardware-reduction path (`red.global.add.noftz.v4.f16x2`)
+        // Also test the FP16 hardware-reduction path (`red.global.add.noftz[.v4].f16x2`)
         // for quantized/FP8 `w2` + `moe_conv_residual_rows_combined_f16`.
-        if quantized && siphon_cuda::BLOCK_SCALED_MMA {
+        if quantized {
             let mut xq = QuantizedRows::new(stream, pairs * INTERMEDIATE, pairs)?;
-            if fp8_paired {
+            if !siphon_cuda::BLOCK_SCALED_MMA {
+                s.experts.quantize_rows_fp8_per_row(
+                    stream,
+                    &x_bf16,
+                    INTERMEDIATE,
+                    w2_w.format,
+                    &mut xq,
+                )?;
+            } else if fp8_paired {
                 s.experts
                     .quantize_rows_fp8(stream, &x_bf16, INTERMEDIATE, w2_w.format, &mut xq)?;
             } else {

@@ -1798,10 +1798,6 @@ impl Experts {
         out_f16: &mut impl DeviceOut<f16>,
         scratch: &ExpertScratch,
     ) -> anyhow::Result<()> {
-        ensure!(
-            crate::BLOCK_SCALED_MMA,
-            "FP16 atomic combine requires sm_90+ hardware v4.f16x2 reductions"
-        );
         let router_weights = router_weights.view();
         let mut out_f16 = out_f16.view_mut();
         let input = GemmInput::Quantized(xq);
