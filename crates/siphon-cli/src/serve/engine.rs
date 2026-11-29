@@ -937,10 +937,12 @@ mod cuda {
                 reported: 0,
             };
             log!(
-                "memory check: {} GiB of a planned {} GiB in use after warmup ({} GiB in \
-                 buffers, peak {} GiB; {} GiB in the KV pool; {} GiB in modules and graphs)",
+                "memory check: {} GiB of a planned {} GiB in use after warmup ({} GiB live / \
+                 {} GiB reserved in buffers, peak {} GiB; {} GiB in the KV pool; {} GiB in \
+                 modules and graphs)",
                 gib(check.peak(&now)),
                 gib(planned),
+                gib(now.pool_used),
                 gib(now.pool_reserved),
                 gib(now.pool_reserved_peak),
                 gib(kv_pool),
@@ -1118,6 +1120,11 @@ mod cuda {
             slot_capacity,
             &draft_options,
         )?;
+        // Draft quantization (e.g. DFlash 2 BF16 -> NVFP4) frees its temporary BF16 weights
+        // into the stream-ordered pool; trim now so freed pages return to the device and
+        // peak tracking reflects post-load steady-state buffers.
+        model.stream().synchronize()?;
+        gpu.trim_mem_pool()?;
         let mut speculator = Speculator::with_draft(&model, draft, width)?;
         speculator.set_draft_temp_scale(options.draft_temp_scale)?;
         if options.spec_tree {

@@ -61,6 +61,12 @@ pub const MAX_PREFILL_CHUNK: usize = 4096;
 /// that took turns in a pool of 524,288 peaked 17 MiB past a plan without it.
 pub const POOL_RUNTIME_BYTES: usize = 64 << 20;
 
+/// Extra CUDA stream-ordered memory pool slab slack when load-time weight repacking frees
+/// temporary BF16/MXFP8/8-bit-scale buffers interleaved with permanent tensors (`--prefill-dense
+/// fp8`, `--nvfp4-scales 4bit`, or `--mxfp8-experts nvfp4|mxfp6`). Measured on an RTX 4090
+/// (`13.52 GiB` live vs `13.66 GiB` reserved after `cuMemPoolTrimTo`, ~140 MiB slab slack).
+pub const REPACK_POOL_SLACK_BYTES: usize = 128 << 20;
+
 /// Rows of the largest verify pass.
 pub const VERIFY_ROWS: usize = 8;
 
@@ -728,6 +734,9 @@ impl Planner {
                 inputs.output,
                 OutputProjection::Fp8 | OutputProjection::Mxfp8
             );
+        let repacks_weights = release_bf16
+            || inputs.nvfp4_scales == Nvfp4ScaleFormat::Offset4
+            || inputs.mxfp8_experts != Mxfp8ExpertFormat::Mxfp8;
         let fixed = Plan {
             capacity: 0,
             pooled: inputs.pooled,
@@ -763,7 +772,12 @@ impl Planner {
             vision,
             runtime: RUNTIME_BYTES
                 + (streams - 1) * STREAM_RUNTIME_BYTES
-                + if inputs.pooled { POOL_RUNTIME_BYTES } else { 0 },
+                + if inputs.pooled { POOL_RUNTIME_BYTES } else { 0 }
+                + if repacks_weights {
+                    REPACK_POOL_SLACK_BYTES
+                } else {
+                    0
+                },
         };
         Ok(Self {
             fixed,
