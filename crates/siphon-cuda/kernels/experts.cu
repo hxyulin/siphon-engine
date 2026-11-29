@@ -217,9 +217,12 @@ struct WarpRows {
     bool known;
 
     // Rows `row0 ..` of `expert`, whose rows number n. An unknown expert loads zeros.
+    // `base_expert` indexes `scale_base` (defaults to `expert`, differing only for split
+    // host/device layouts where `weight`/`scales` are indexed by `phys` while `scale_base`
+    // stays indexed by logical `expert`).
     __device__ __forceinline__ WarpRows(const uint8_t* weight, const uint8_t* scales, int expert,
                                         bool known_expert, int n, int row0,
-                                        const uint8_t* scale_base = nullptr)
+                                        const uint8_t* scale_base = nullptr, int base_expert = -1)
         : base_lo(0u), base_hi(0u), known(known_expert) {
         policy = evict_first_policy();
         const size_t first_row = size_t(known ? expert : 0) * n + row0;
@@ -227,9 +230,11 @@ struct WarpRows {
         sr = scales + first_row * G::kRowScaleBytes;
         if constexpr (kScale4) {
             if (known) {
-                base_lo = *reinterpret_cast<const uint32_t*>(scale_base + first_row);
+                const int be = base_expert >= 0 ? base_expert : expert;
+                const size_t base_row = size_t(be) * n + row0;
+                base_lo = *reinterpret_cast<const uint32_t*>(scale_base + base_row);
                 if constexpr (G::kRows == 8) {
-                    base_hi = *reinterpret_cast<const uint32_t*>(scale_base + first_row + 4);
+                    base_hi = *reinterpret_cast<const uint32_t*>(scale_base + base_row + 4);
                 }
             }
         }
@@ -468,15 +473,14 @@ __device__ __forceinline__ void expert_matvec(const __nv_bfloat16* x, const int3
 // are `w13` tasks too. So as long as every block of the grid can be resident at once,
 // which the launcher ensures, every count completes. The last block to finish zeroes
 // `sync` for the next launch.
-template <bool kFp4, int kK13, int kK2, bool kScale4 = false>
-__device__ __forceinline__ void expert_mlp(const __nv_bfloat16* x, const int32_t* indices,
-                                           const uint8_t* w13, const uint8_t* s13,
-                                           const uint8_t* s13_base, const float* g13,
-                                           const uint8_t* w2, const uint8_t* s2,
-                                           const uint8_t* s2_base, const float* g2,
-                                           __nv_bfloat16* act, __nv_bfloat16* out, int n2,
-                                           int pairs, int experts, float gate_softcap,
-                                           float up_softcap, uint32_t* sync, const MoeConv& conv) {
+template <bool kFp4, int kK13, int kK2, bool kScale4 = false, bool kSplit = false>
+__device__ __forceinline__ void expert_mlp(
+    const __nv_bfloat16* x, const int32_t* indices, const uint8_t* w13, const uint8_t* s13,
+    const uint8_t* w13_host, const uint8_t* s13_host, const uint8_t* s13_base, const float* g13,
+    const uint8_t* w2, const uint8_t* s2, const uint8_t* w2_host, const uint8_t* s2_host,
+    const uint8_t* s2_base, const float* g2, __nv_bfloat16* act, __nv_bfloat16* out, int n2,
+    int pairs, int experts, int gpu_experts, float gate_softcap, float up_softcap, uint32_t* sync,
+    const MoeConv& conv) {
     using G13 = Geometry<kFp4, kK13, kScale4>;
     using G2 = Geometry<kFp4, kK2, kScale4>;
     constexpr int kN13 = 2 * kK2;
@@ -496,7 +500,10 @@ __device__ __forceinline__ void expert_mlp(const __nv_bfloat16* x, const int32_t
             const int row0 = task % kTiles13 * G13::kBlockRows + warp * G13::kRows;
             const int expert = indices[pair];
             const bool known = expert >= 0 && expert < experts;
-            WarpRows<kFp4, kK13, kScale4> rows(w13, s13, expert, known, kN13, row0, s13_base);
+            const bool on_host = kSplit && known && expert >= gpu_experts;
+            const int phys = on_host ? (expert - gpu_experts) : expert;
+            WarpRows<kFp4, kK13, kScale4> rows(on_host ? w13_host : w13, on_host ? s13_host : s13,
+                                               phys, known, kN13, row0, s13_base, expert);
             rows.load_all(lane);
             float result = rows.dot(x + size_t(pair / 8) * kK13, lane);
             if (known) {
@@ -541,7 +548,10 @@ __device__ __forceinline__ void expert_mlp(const __nv_bfloat16* x, const int32_t
             __syncthreads();
             // Loading weights before the wait was slower: 27.0 us instead of 24.6 per NVFP4
             // layer visit with all nine chunks.
-            WarpRows<kFp4, kK2, kScale4> rows(w2, s2, expert, known, n2, row0, s2_base);
+            const bool on_host = kSplit && known && expert >= gpu_experts;
+            const int phys = on_host ? (expert - gpu_experts) : expert;
+            WarpRows<kFp4, kK2, kScale4> rows(on_host ? w2_host : w2, on_host ? s2_host : s2, phys,
+                                              known, n2, row0, s2_base, expert);
             rows.load_all(lane);
             float result = rows.dot(act + size_t(pair) * kK2, lane);
             if (lane < G2::kRows) {
@@ -662,13 +672,33 @@ EXPERT_MATVEC_S4(expert_matvec_nvfp4_s4_1152, 1152)
              const float* weights, const __nv_bfloat16* __restrict__ conv_weight,                  \
              float* conv_state, const float* residual, __nv_bfloat16* hidden) {                    \
         const MoeConv conv{weights, conv_weight, conv_state, residual, hidden};                    \
-        expert_mlp<fp4, 2304, 1152, false>(x, indices, w13, s13, nullptr, g13, w2, s2, nullptr,    \
-                                           g2, act, out, n2, pairs, experts, gate_softcap,         \
-                                           up_softcap, sync, conv);                                \
+        expert_mlp<fp4, 2304, 1152, false, false>(                                                 \
+            x, indices, w13, s13, nullptr, nullptr, nullptr, g13, w2, s2, nullptr, nullptr,        \
+            nullptr, g2, act, out, n2, pairs, experts, experts, gate_softcap, up_softcap, sync,    \
+            conv);                                                                                 \
+    }
+
+#define EXPERT_MLP_SPLIT(name, fp4, min_blocks)                                                    \
+    extern "C" __global__ void __launch_bounds__(kWarps * 32, min_blocks)                          \
+        name(const __nv_bfloat16* x, const int32_t* indices, const uint8_t* w13,                   \
+             const uint8_t* s13, const uint8_t* w13_host, const uint8_t* s13_host,                 \
+             const float* g13, const uint8_t* w2, const uint8_t* s2, const uint8_t* w2_host,       \
+             const uint8_t* s2_host, const float* g2, __nv_bfloat16* act, __nv_bfloat16* out,      \
+             int n2, int pairs, int experts, int gpu_experts, float gate_softcap,                  \
+             float up_softcap, uint32_t* sync, const float* weights,                               \
+             const __nv_bfloat16* __restrict__ conv_weight, float* conv_state,                     \
+             const float* residual, __nv_bfloat16* hidden) {                                       \
+        const MoeConv conv{weights, conv_weight, conv_state, residual, hidden};                    \
+        expert_mlp<fp4, 2304, 1152, false, true>(x, indices, w13, s13, w13_host, s13_host,         \
+                                                 nullptr, g13, w2, s2, w2_host, s2_host, nullptr,  \
+                                                 g2, act, out, n2, pairs, experts, gpu_experts,    \
+                                                 gate_softcap, up_softcap, sync, conv);            \
     }
 
 EXPERT_MLP(expert_mlp_nvfp4, true, 5)
 EXPERT_MLP(expert_mlp_mxfp8, false, 5)
+EXPERT_MLP_SPLIT(expert_mlp_split_nvfp4, true, 4)
+EXPERT_MLP_SPLIT(expert_mlp_split_mxfp8, false, 4)
 
 extern "C" __global__ void __launch_bounds__(kWarps * 32, 5)
     expert_mlp_nvfp4_s4(const __nv_bfloat16* x, const int32_t* indices, const uint8_t* w13,
@@ -679,9 +709,27 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32, 5)
                         const float* weights, const __nv_bfloat16* __restrict__ conv_weight,
                         float* conv_state, const float* residual, __nv_bfloat16* hidden) {
     const MoeConv conv{weights, conv_weight, conv_state, residual, hidden};
-    expert_mlp<true, 2304, 1152, true>(x, indices, w13, s13, s13_base, g13, w2, s2, s2_base, g2,
-                                       act, out, n2, pairs, experts, gate_softcap, up_softcap, sync,
-                                       conv);
+    expert_mlp<true, 2304, 1152, true, false>(x, indices, w13, s13, nullptr, nullptr, s13_base, g13,
+                                              w2, s2, nullptr, nullptr, s2_base, g2, act, out, n2,
+                                              pairs, experts, experts, gate_softcap, up_softcap,
+                                              sync, conv);
+}
+
+extern "C" __global__ void __launch_bounds__(kWarps * 32, 4)
+    expert_mlp_split_nvfp4_s4(const __nv_bfloat16* x, const int32_t* indices, const uint8_t* w13,
+                              const uint8_t* s13, const uint8_t* w13_host, const uint8_t* s13_host,
+                              const uint8_t* s13_base, const float* g13, const uint8_t* w2,
+                              const uint8_t* s2, const uint8_t* w2_host, const uint8_t* s2_host,
+                              const uint8_t* s2_base, const float* g2, __nv_bfloat16* act,
+                              __nv_bfloat16* out, int n2, int pairs, int experts, int gpu_experts,
+                              float gate_softcap, float up_softcap, uint32_t* sync,
+                              const float* weights, const __nv_bfloat16* __restrict__ conv_weight,
+                              float* conv_state, const float* residual, __nv_bfloat16* hidden) {
+    const MoeConv conv{weights, conv_weight, conv_state, residual, hidden};
+    expert_mlp<true, 2304, 1152, true, true>(x, indices, w13, s13, w13_host, s13_host, s13_base,
+                                             g13, w2, s2, w2_host, s2_host, s2_base, g2, act, out,
+                                             n2, pairs, experts, gpu_experts, gate_softcap,
+                                             up_softcap, sync, conv);
 }
 
 namespace {
@@ -882,12 +930,14 @@ __device__ __forceinline__ void expert_matvec_mxfp6(const __nv_bfloat16* x, cons
     }
 }
 
-template <int kK13, int kK2>
+template <int kK13, int kK2, bool kSplit = false>
 __device__ __forceinline__ void expert_mlp_mxfp6_impl(
     const __nv_bfloat16* x, const int32_t* indices, const uint8_t* w13_lo4, const uint8_t* w13_hi2,
-    const uint8_t* s13, const uint8_t* w2_lo4, const uint8_t* w2_hi2, const uint8_t* s2,
-    __nv_bfloat16* act, __nv_bfloat16* out, int n2, int pairs, int experts, float gate_softcap,
-    float up_softcap, uint32_t* sync, const MoeConv& conv) {
+    const uint8_t* s13, const uint8_t* w13_lo4_host, const uint8_t* w13_hi2_host,
+    const uint8_t* s13_host, const uint8_t* w2_lo4, const uint8_t* w2_hi2, const uint8_t* s2,
+    const uint8_t* w2_lo4_host, const uint8_t* w2_hi2_host, const uint8_t* s2_host,
+    __nv_bfloat16* act, __nv_bfloat16* out, int n2, int pairs, int experts, int gpu_experts,
+    float gate_softcap, float up_softcap, uint32_t* sync, const MoeConv& conv) {
     using W13 = WarpRowsMxfp6<kK13>;
     using W2 = WarpRowsMxfp6<kK2>;
     constexpr int kN13 = 2 * kK2;
@@ -905,7 +955,10 @@ __device__ __forceinline__ void expert_mlp_mxfp6_impl(
             const int row0 = task % kTiles13 * W13::kBlockRows + warp * W13::kRows;
             const int expert = indices[pair];
             const bool known = expert >= 0 && expert < experts;
-            W13 rows(w13_lo4, w13_hi2, s13, expert, known, kN13, row0);
+            const bool on_host = kSplit && known && expert >= gpu_experts;
+            const int phys = on_host ? (expert - gpu_experts) : expert;
+            W13 rows(on_host ? w13_lo4_host : w13_lo4, on_host ? w13_hi2_host : w13_hi2,
+                     on_host ? s13_host : s13, phys, known, kN13, row0);
 #pragma unroll
             for (int i = 0; i < kChunks; ++i) {
                 rows.load(i, lane);
@@ -937,7 +990,10 @@ __device__ __forceinline__ void expert_mlp_mxfp6_impl(
                 __threadfence();
             }
             __syncthreads();
-            W2 rows(w2_lo4, w2_hi2, s2, expert, known, n2, row0);
+            const bool on_host = kSplit && known && expert >= gpu_experts;
+            const int phys = on_host ? (expert - gpu_experts) : expert;
+            W2 rows(on_host ? w2_lo4_host : w2_lo4, on_host ? w2_hi2_host : w2_hi2,
+                    on_host ? s2_host : s2, phys, known, n2, row0);
 #pragma unroll
             for (int i = 0; i < kChunks; ++i) {
                 rows.load(i, lane);
@@ -1023,8 +1079,28 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32, 4)
                      const __nv_bfloat16* __restrict__ conv_weight, float* conv_state,
                      const float* residual, __nv_bfloat16* hidden) {
     const MoeConv conv{weights, conv_weight, conv_state, residual, hidden};
-    expert_mlp_mxfp6_impl<2304, 1152>(x, indices, w13_lo4, w13_hi2, s13, w2_lo4, w2_hi2, s2, act,
-                                      out, n2, pairs, experts, gate_softcap, up_softcap, sync, conv);
+    expert_mlp_mxfp6_impl<2304, 1152, false>(x, indices, w13_lo4, w13_hi2, s13, nullptr, nullptr,
+                                             nullptr, w2_lo4, w2_hi2, s2, nullptr, nullptr, nullptr,
+                                             act, out, n2, pairs, experts, experts, gate_softcap,
+                                             up_softcap, sync, conv);
+}
+
+extern "C" __global__ void __launch_bounds__(kWarps * 32, 4)
+    expert_mlp_split_mxfp6(const __nv_bfloat16* x, const int32_t* indices, const uint8_t* w13_lo4,
+                           const uint8_t* w13_hi2, const uint8_t* s13, const uint8_t* w13_lo4_host,
+                           const uint8_t* w13_hi2_host, const uint8_t* s13_host,
+                           const uint8_t* w2_lo4, const uint8_t* w2_hi2, const uint8_t* s2,
+                           const uint8_t* w2_lo4_host, const uint8_t* w2_hi2_host,
+                           const uint8_t* s2_host, __nv_bfloat16* act, __nv_bfloat16* out, int n2,
+                           int pairs, int experts, int gpu_experts, float gate_softcap,
+                           float up_softcap, uint32_t* sync, const float* weights,
+                           const __nv_bfloat16* __restrict__ conv_weight, float* conv_state,
+                           const float* residual, __nv_bfloat16* hidden) {
+    const MoeConv conv{weights, conv_weight, conv_state, residual, hidden};
+    expert_mlp_mxfp6_impl<2304, 1152, true>(x, indices, w13_lo4, w13_hi2, s13, w13_lo4_host,
+                                            w13_hi2_host, s13_host, w2_lo4, w2_hi2, s2, w2_lo4_host,
+                                            w2_hi2_host, s2_host, act, out, n2, pairs, experts,
+                                            gpu_experts, gate_softcap, up_softcap, sync, conv);
 }
 
 // Re-quantizes MXFP8 blocks (32 E4M3 values + 1 UE8M0 scale each) into 2-plane MXFP6 E2M3

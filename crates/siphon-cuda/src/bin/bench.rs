@@ -225,7 +225,8 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
        bench <model-dir> --prompt <capture.safetensors> --verify-widths [common flags]
        every mode also takes [--kv-quant none|nvfp4|q4_0] [--kv-rotate]
              [--kv-quant-visits V,V,...] [--kv-recent N] [--kv-keys-per-channel]
-             [--moe-top-k 1..=8] [--moe-prune 0.0..1.0] [--moe-min-k 1..=8]";
+             [--moe-top-k 1..=8] [--moe-prune 0.0..1.0] [--moe-min-k 1..=8]
+             [--calibrate-prompt <capture.safetensors>] [--no-calibrate]";
 
     #[expect(clippy::struct_excessive_bools, reason = "command-line flags")]
     struct Args {
@@ -244,6 +245,8 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
         nvfp4_scales: Nvfp4ScaleFormat,
         mxfp8_experts: Mxfp8ExpertFormat,
         offload_experts: usize,
+        calibrate_prompt: Option<PathBuf>,
+        no_calibrate: bool,
         json: bool,
         /// Prompt lengths to time prefill at, instead of timing decode.
         prefill: Option<Vec<usize>>,
@@ -320,6 +323,8 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
         let mut nvfp4_scales = Nvfp4ScaleFormat::default();
         let mut mxfp8_experts = Mxfp8ExpertFormat::default();
         let mut offload_experts = 0usize;
+        let mut calibrate_prompt = None;
+        let mut no_calibrate = false;
         let mut json = false;
         let mut prefill = None;
         let mut chunk = None;
@@ -379,6 +384,8 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
                 "--nvfp4-scales" => nvfp4_scales = value()?.parse()?,
                 "--mxfp8-experts" => mxfp8_experts = value()?.parse()?,
                 "--offload-experts" => offload_experts = value()?.parse()?,
+                "--calibrate-prompt" => calibrate_prompt = Some(PathBuf::from(value()?)),
+                "--no-calibrate" => no_calibrate = true,
                 "--json" => json = true,
                 "--prompt" => prompt = Some(PathBuf::from(value()?)),
                 "--spec" => {
@@ -488,6 +495,8 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
             nvfp4_scales,
             mxfp8_experts,
             offload_experts,
+            calibrate_prompt,
+            no_calibrate,
             json,
             prefill,
             chunk,
@@ -881,7 +890,17 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
             .count();
         let sliding_row_bytes = 2 * args.kv.sliding_format().row_bytes(kv_dims);
         let sliding_window = config.sliding_window_size;
-        let capacity = contexts.iter().max().copied().unwrap_or(0) + tail;
+        let capacity = contexts
+            .iter()
+            .max()
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(tail)
+            .max(if args.calibrate_prompt.is_some() {
+                512
+            } else {
+                0
+            });
         let mut model = Model::with_formats(
             &gpu,
             config,
@@ -893,6 +912,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
         )?;
         args.kv_options.apply(&mut model)?;
         model.set_moe_pruning(args.moe_pruning)?;
+        maybe_calibrate(&mut model, &args, None)?;
 
         let mut rows = Vec::new();
         let mut token = 1;
@@ -934,6 +954,41 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
             println!("{}", json(&before, passes, &args, &rows));
         } else {
             print!("{}", markdown(&before, passes, &args, &rows));
+        }
+        Ok(())
+    }
+
+    /// Calibrates hot/cold expert placement on split-offloaded layers using up to 512 tokens
+    /// from `--calibrate-prompt` (if supplied) or `fallback_tokens`.
+    fn maybe_calibrate(
+        model: &mut Model,
+        args: &Args,
+        fallback_tokens: Option<&[u32]>,
+    ) -> anyhow::Result<()> {
+        if args.no_calibrate || !model.has_split_offloaded_experts() {
+            return Ok(());
+        }
+        let owned;
+        let cal: &[u32] = if let Some(path) = args.calibrate_prompt.as_deref() {
+            owned = tokens(path)?;
+            &owned[..owned.len().min(512)]
+        } else if let Some(toks) = fallback_tokens {
+            &toks[..toks.len().min(512)]
+        } else {
+            return Ok(());
+        };
+        if cal.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let promoted =
+            model.calibrate_offloaded_experts(cal, cal.len().min(DEFAULT_PREFILL_CHUNK))?;
+        if !args.json {
+            eprintln!(
+                "calibrated offloaded experts on {} tokens: promoted {promoted} experts in {:.2} s",
+                cal.len(),
+                started.elapsed().as_secs_f64(),
+            );
         }
         Ok(())
     }
@@ -999,7 +1054,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
                 offload_experts: args.offload_experts,
             },
         )?;
-        let capacity = contexts.iter().max().copied().unwrap_or(0) + tail;
+        let capacity = (contexts.iter().max().copied().unwrap_or(0) + tail).max(512);
         let mut model = Model::with_formats(
             &gpu,
             config,
@@ -1013,6 +1068,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
         model.set_prefill_dense(args.prefill_dense)?;
         model.set_moe_pruning(args.moe_pruning)?;
         model.set_accept_margin(args.accept_margin)?;
+        maybe_calibrate(&mut model, args, Some(&text))?;
         model.add_slots(largest - 1)?;
         let mut speculator = if args.follow {
             let mut options = DraftOptions::fast()
@@ -1346,6 +1402,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
             model.set_moe_pruning(args.moe_pruning)?;
             model.set_accept_margin(args.accept_margin)?;
             model.set_spec_beta(args.spec_beta)?;
+            super::maybe_calibrate(&mut model, args, Some(text))?;
             println!(
                 "{} | {} | driver {} | max clocks SM {} MHz, memory {} MHz | compute processes \
                  before load: {}",

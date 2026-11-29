@@ -163,6 +163,19 @@ __device__ __forceinline__ uint64_t evict_first_policy() {
     return policy;
 }
 
+// 16 weight bytes via global load bypassing L1 and evicting first from L2.
+// Used for HostMapped (PCIe) expert weights/scales: on Ada and Blackwell, wide `ld.global`
+// into registers followed by a shared-memory store sustains ~24 GB/s (PCIe 4.0) / ~51 GB/s
+// (PCIe 5.0), 2.5-3.6x faster than `cp.async` (`LDGSTS`) over PCIe when paired with live
+// `LDS` + `MMA` (and without `.nc`, never emits `.CONSTANT` loads under PDL).
+__device__ __forceinline__ uint4 load_host_v4(const void* p, uint64_t policy) {
+    uint4 v;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(policy));
+    return v;
+}
+
 // 16 weight bytes to shared memory, past L1, first out of L2: expert weights are read once.
 __device__ __forceinline__ void copy16(void* dst, const void* src, uint64_t policy) {
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" ::"r"(
@@ -615,6 +628,145 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
     }
 }
 
+// HostMapped (PCIe) version of `tile_product`: stages weights and scales through a single
+// shared-memory slot (`ring[0..128)`) plus a per-tile scale buffer (`ring[128..128+tile_s)`)
+// using `ld.global.nc` instead of `cp.async`, avoiding the `LDGSTS` + `LDS` PCIe pipeline stall
+// while executing the exact same BF16 tensor-core arithmetic in exact k order.
+template <bool kFp4, int K, bool kScale4 = false>
+__device__ __forceinline__ void tile_product_host(const uint8_t* w, const uint8_t* s,
+                                                  const uint8_t* s_row_base, int row0,
+                                                  const __nv_bfloat16* x, uint4* ring, int lane,
+                                                  uint64_t policy, float* acc) {
+    using G = Geometry<kFp4, K, kScale4>;
+    constexpr int kJ = G::kChunks / 4;
+    constexpr int kQ = 16 * G::kChunks / 32;
+    constexpr int kTileScalesVecs = (16 * G::kRowScaleBytes) / 16;
+    static_assert((16 * G::kRowScaleBytes) % 16 == 0 && 128 + kTileScalesVecs <= 3 * kSlotWeightVecs,
+                  "host tile slot and scales fit inside ring=3");
+    const int g = lane / 4;
+    const int t = lane % 4;
+    const uint8_t* const w_base = w + size_t(row0) * G::kRowBytes;
+    const uint8_t* const s_base = s + size_t(row0) * G::kRowScaleBytes;
+
+    uint32_t base_a = 0u;
+    uint32_t base_b = 0u;
+    if constexpr (kScale4) {
+        base_a = uint32_t(s_row_base[row0 + g]) * 0x101u;
+        base_b = uint32_t(s_row_base[row0 + g + 8]) * 0x101u;
+    }
+    uint4* const tile_s = ring + 128;
+    for (int v = lane; v < kTileScalesVecs; v += 32) {
+        tile_s[v] = load_host_v4(s_base + v * 16, policy);
+    }
+    const auto* const tile_scales = reinterpret_cast<const uint8_t*>(tile_s);
+
+    for (int i = 0; i < G::kStages; ++i) {
+        const uint8_t* const ws = w_base + i * G::kStageBytes;
+        uint4 tmp[kQ];
+#pragma unroll
+        for (int q = 0; q < kQ; ++q) {
+            const int idx = q * 32 + lane;
+            const int r = idx / G::kChunks;
+            const int c = idx % G::kChunks;
+            tmp[q] = load_host_v4(ws + r * G::kRowBytes + c * 16, policy);
+        }
+#pragma unroll
+        for (int q = 0; q < kQ; ++q) {
+            const int idx = q * 32 + lane;
+            const int r = idx / G::kChunks;
+            const int c = idx % G::kChunks;
+            ring[slot_index<G::kChunks>(r, c)] = tmp[q];
+        }
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < kJ; ++j) {
+            const int c = 4 * j + t;
+            uint32_t sa;
+            uint32_t sb;
+            if constexpr (kScale4) {
+                sa = unpack_scale4_pair(
+                    tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_a);
+                sb = unpack_scale4_pair(
+                    tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_b);
+            } else if constexpr (kFp4) {
+                sa = *reinterpret_cast<const uint16_t*>(
+                    tile_scales + g * G::kRowScaleBytes + i * G::kStageScaleBytes + c * 2);
+                sb = *reinterpret_cast<const uint16_t*>(
+                    tile_scales + (g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c * 2);
+            } else {
+                sa = tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + (c >> 1)];
+                sb = tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + (c >> 1)];
+            }
+            const uint4 av = ring[slot_index<G::kChunks>(g, c)];
+            const uint4 bv = ring[slot_index<G::kChunks>(g + 8, c)];
+            const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
+            const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
+            const int k0 = i * G::kKPerStage + c * G::kValues;
+            if constexpr (kFp4) {
+                uint32_t scale_a[2];
+                uint32_t scale_b[2];
+                e4m3x2_scale_pairs(sa, scale_a[0], scale_a[1]);
+                e4m3x2_scale_pairs(sb, scale_b[0], scale_b[1]);
+#pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    const uint4 xv = x != nullptr ? reinterpret_cast<const uint4*>(x + k0)[wi]
+                                                  : make_uint4(0, 0, 0, 0);
+                    const uint32_t sa_w = scale_a[wi / 2];
+                    const uint32_t sb_w = scale_b[wi / 2];
+#if SIPHON_SM89
+                    const E2m1WordSm89 ad(aw[wi]);
+                    const uint32_t a0 = bf16x2_mul(ad.pair<0>(), sa_w);
+                    const uint32_t a1 = bf16x2_mul(ad.pair<1>(), sa_w);
+                    const uint32_t a2 = bf16x2_mul(ad.pair<2>(), sa_w);
+                    const uint32_t a3 = bf16x2_mul(ad.pair<3>(), sa_w);
+                    const E2m1WordSm89 bd(bw[wi]);
+                    const uint32_t b0 = bf16x2_mul(bd.pair<0>(), sb_w);
+                    const uint32_t b1 = bf16x2_mul(bd.pair<1>(), sb_w);
+                    mma(acc, a0, b0, a1, b1, xv.x, xv.y);
+                    const uint32_t b2 = bf16x2_mul(bd.pair<2>(), sb_w);
+                    const uint32_t b3 = bf16x2_mul(bd.pair<3>(), sb_w);
+                    mma(acc, a2, b2, a3, b3, xv.z, xv.w);
+#else
+                    const uint32_t a0 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[wi]), sa_w);
+                    const uint32_t b0 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi]), sb_w);
+                    const uint32_t a1 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[wi] >> 8), sa_w);
+                    const uint32_t b1 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi] >> 8), sb_w);
+                    mma(acc, a0, b0, a1, b1, xv.x, xv.y);
+                    const uint32_t a2 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[wi] >> 16), sa_w);
+                    const uint32_t b2 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi] >> 16), sb_w);
+                    const uint32_t a3 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[wi] >> 24), sa_w);
+                    const uint32_t b3 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi] >> 24), sb_w);
+                    mma(acc, a2, b2, a3, b3, xv.z, xv.w);
+#endif
+                }
+            } else {
+                const uint32_t scale_a = e8m0_scale_pair(sa);
+                const uint32_t scale_b = e8m0_scale_pair(sb);
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const uint4 xv = x != nullptr ? reinterpret_cast<const uint4*>(x + k0)[h]
+                                                  : make_uint4(0, 0, 0, 0);
+                    const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+                    for (int q = 0; q < 2; ++q) {
+                        const int wi = 2 * h + q;
+                        const uint32_t a0 = bf16x2_mul(
+                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(aw[wi] & 0xffffu)), scale_a);
+                        const uint32_t b0 = bf16x2_mul(
+                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(bw[wi] & 0xffffu)), scale_b);
+                        const uint32_t a1 = bf16x2_mul(
+                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(aw[wi] >> 16)), scale_a);
+                        const uint32_t b1 = bf16x2_mul(
+                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(bw[wi] >> 16)), scale_b);
+                        mma(acc, a0, b0, a1, b1, xw[2 * q], xw[2 * q + 1]);
+                    }
+                }
+            }
+        }
+        __syncwarp();
+    }
+}
+
 // Multi-group form of `tile_product` for `expert_mlp_rows_wide` (`ng = 2..=kMaxGroups`):
 // processes `ng` column groups of 8 pairs (up to 8 * kMaxGroups pairs) against a single
 // 128 B/stage DRAM load and dequantization of the 16-row weight tile, software-pipelining
@@ -1005,6 +1157,152 @@ __device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_
     }
 }
 
+// HostMapped (PCIe) version of `tile_product_wide`: reads weights/scales via `ld.global.nc`
+// into a single shared-memory slot (`ring[0..128)`) + tile scales (`ring[128..)`), reusing the
+// dequantized weights across `ng = 1..=kMaxGroups` column groups (up to 32 pairs/chunk).
+template <bool kFp4, int K, bool kScale4 = false, int kMaxGroups = 4>
+__device__ __forceinline__ void tile_product_wide_host(
+    const uint8_t* w, const uint8_t* s, const uint8_t* s_row_base, int row0,
+    const __nv_bfloat16* const x_ptrs[kMaxGroups], int ng, uint4* ring, int lane, uint64_t policy,
+    float acc[kMaxGroups][4]) {
+    using G = Geometry<kFp4, K, kScale4>;
+    constexpr int kJ = G::kChunks / 4;
+    constexpr int kQ = 16 * G::kChunks / 32;
+    constexpr int kXVecs = G::kValues / 8;
+    constexpr int kTileScalesVecs = (16 * G::kRowScaleBytes) / 16;
+    const int g = lane / 4;
+    const int t = lane % 4;
+    const uint8_t* const w_base = w + size_t(row0) * G::kRowBytes;
+    const uint8_t* const s_base = s + size_t(row0) * G::kRowScaleBytes;
+
+    uint32_t base_a = 0u;
+    uint32_t base_b = 0u;
+    if constexpr (kScale4) {
+        base_a = uint32_t(s_row_base[row0 + g]) * 0x101u;
+        base_b = uint32_t(s_row_base[row0 + g + 8]) * 0x101u;
+    }
+    uint4* const tile_s = ring + 128;
+    for (int v = lane; v < kTileScalesVecs; v += 32) {
+        tile_s[v] = load_host_v4(s_base + v * 16, policy);
+    }
+    const auto* const tile_scales = reinterpret_cast<const uint8_t*>(tile_s);
+
+    for (int i = 0; i < G::kStages; ++i) {
+        const uint8_t* const ws = w_base + i * G::kStageBytes;
+        uint4 tmp[kQ];
+#pragma unroll
+        for (int q = 0; q < kQ; ++q) {
+            const int idx = q * 32 + lane;
+            const int r = idx / G::kChunks;
+            const int c = idx % G::kChunks;
+            tmp[q] = load_host_v4(ws + r * G::kRowBytes + c * 16, policy);
+        }
+#pragma unroll
+        for (int q = 0; q < kQ; ++q) {
+            const int idx = q * 32 + lane;
+            const int r = idx / G::kChunks;
+            const int c = idx % G::kChunks;
+            ring[slot_index<G::kChunks>(r, c)] = tmp[q];
+        }
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < kJ; ++j) {
+            const int c = 4 * j + t;
+            const int k0 = i * G::kKPerStage + c * G::kValues;
+            uint32_t sa;
+            uint32_t sb;
+            if constexpr (kScale4) {
+                sa = unpack_scale4_pair(
+                    tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_a);
+                sb = unpack_scale4_pair(
+                    tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_b);
+            } else if constexpr (kFp4) {
+                sa = *reinterpret_cast<const uint16_t*>(
+                    tile_scales + g * G::kRowScaleBytes + i * G::kStageScaleBytes + c * 2);
+                sb = *reinterpret_cast<const uint16_t*>(
+                    tile_scales + (g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c * 2);
+            } else {
+                sa = tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + (c >> 1)];
+                sb = tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + (c >> 1)];
+            }
+            const uint4 av = ring[slot_index<G::kChunks>(g, c)];
+            const uint4 bv = ring[slot_index<G::kChunks>(g + 8, c)];
+            const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
+            const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
+            uint32_t a[G::kValues / 2];
+            uint32_t b[G::kValues / 2];
+            if constexpr (kFp4) {
+                uint32_t scale_a[2];
+                uint32_t scale_b[2];
+                e4m3x2_scale_pairs(sa, scale_a[0], scale_a[1]);
+                e4m3x2_scale_pairs(sb, scale_b[0], scale_b[1]);
+#pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    const uint32_t sa_w = scale_a[wi / 2];
+                    const uint32_t sb_w = scale_b[wi / 2];
+#if SIPHON_SM89
+                    const E2m1WordSm89 ad(aw[wi]);
+                    a[4 * wi + 0] = bf16x2_mul(ad.pair<0>(), sa_w);
+                    a[4 * wi + 1] = bf16x2_mul(ad.pair<1>(), sa_w);
+                    a[4 * wi + 2] = bf16x2_mul(ad.pair<2>(), sa_w);
+                    a[4 * wi + 3] = bf16x2_mul(ad.pair<3>(), sa_w);
+                    const E2m1WordSm89 bd(bw[wi]);
+                    b[4 * wi + 0] = bf16x2_mul(bd.pair<0>(), sb_w);
+                    b[4 * wi + 1] = bf16x2_mul(bd.pair<1>(), sb_w);
+                    b[4 * wi + 2] = bf16x2_mul(bd.pair<2>(), sb_w);
+                    b[4 * wi + 3] = bf16x2_mul(bd.pair<3>(), sb_w);
+#else
+#pragma unroll
+                    for (int byte = 0; byte < 4; ++byte) {
+                        a[4 * wi + byte] = bf16x2_mul(
+                            e2m1x2_to_scaled_bf16x2(aw[wi] >> (8 * byte)), sa_w);
+                        b[4 * wi + byte] = bf16x2_mul(
+                            e2m1x2_to_scaled_bf16x2(bw[wi] >> (8 * byte)), sb_w);
+                    }
+#endif
+                }
+            } else {
+                const uint32_t scale_a = e8m0_scale_pair(sa);
+                const uint32_t scale_b = e8m0_scale_pair(sb);
+#pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        a[2 * wi + h] = bf16x2_mul(
+                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2((aw[wi] >> (16 * h)) & 0xffff)),
+                            scale_a);
+                        b[2 * wi + h] = bf16x2_mul(
+                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2((bw[wi] >> (16 * h)) & 0xffff)),
+                            scale_b);
+                    }
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < kMaxGroups; ++u) {
+                if (u < ng) {
+                    const __nv_bfloat16* const xu = x_ptrs[u];
+                    uint32_t xw[G::kValues / 2];
+#pragma unroll
+                    for (int h = 0; h < kXVecs; ++h) {
+                        const uint4 v = xu != nullptr ? reinterpret_cast<const uint4*>(xu + k0)[h]
+                                                      : make_uint4(0, 0, 0, 0);
+                        xw[4 * h + 0] = v.x;
+                        xw[4 * h + 1] = v.y;
+                        xw[4 * h + 2] = v.z;
+                        xw[4 * h + 3] = v.w;
+                    }
+#pragma unroll
+                    for (int q = 0; q < G::kValues / 4; ++q) {
+                        mma(acc[u], a[2 * q], b[2 * q], a[2 * q + 1], b[2 * q + 1], xw[2 * q],
+                            xw[2 * q + 1]);
+                    }
+                }
+            }
+        }
+        __syncwarp();
+    }
+}
+
 // Zero-smem warp-shuffle coalesced w13 SwiGLU epilogue for 1..=8 pairs: gathers each
 // pair's 8 BF16 activations into one 16-byte `uint4` global store via 4 warp shuffles.
 template <typename PairIdx, bool kSignal = true>
@@ -1110,21 +1408,23 @@ __device__ __forceinline__ void store_out_single(const float acc[4], float scale
 }
 
 // Tier 1 (`m = 1..8`): every expert has at most 8 pairs (one column group).
-template <bool kFp4, int kRing, bool kScale4 = false, int kBlockWarps = kWarps>
-__device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const int32_t* indices,
-                                                int m, const uint8_t* w13, const uint8_t* s13,
-                                                const uint8_t* s13_base, const float* g13,
-                                                const uint8_t* w2, const uint8_t* s2,
-                                                const uint8_t* s2_base, const float* g2,
-                                                __nv_bfloat16* act, __nv_bfloat16* out,
-                                                float gate_softcap, float up_softcap,
-                                                uint32_t* sync, uint4* ring_all) {
+// When `kSplit` is true, experts `< gpu_experts` stream from device memory (`w13`/`w2`) via
+// `cp.async`, and experts `>= gpu_experts` stream from mapped host RAM (`w13_host`/`w2_host`)
+// via `ld.global.nc` (`tile_product_host`).
+template <bool kFp4, int kRing, bool kScale4 = false, int kBlockWarps = kWarps, bool kSplit = false>
+__device__ __forceinline__ void expert_mlp_rows(
+    const __nv_bfloat16* x, const int32_t* indices, int m, const uint8_t* w13, const uint8_t* s13,
+    const uint8_t* w13_host, const uint8_t* s13_host, const uint8_t* s13_base, const float* g13,
+    const uint8_t* w2, const uint8_t* s2, const uint8_t* w2_host, const uint8_t* s2_host,
+    const uint8_t* s2_base, const float* g2, int gpu_experts, __nv_bfloat16* act,
+    __nv_bfloat16* out, float gate_softcap, float up_softcap, uint32_t* sync, uint4* ring_all) {
     // On sm_89, 4-bit offset scales (`kScale4`) stage all tile scales once in stage 0, so w2
     // can widen from 64 B/row (9 stages, 8 scattered rows/cp.async) to 192 B/row (3 stages,
     // 2 slots in ring >= 3, 0 SMEM bank conflicts natively) with zero extra shared memory.
     constexpr int kW2StageOverride = (SIPHON_SM89 && kScale4) ? 192 : 0;
     using G13 = Geometry<kFp4, kK13, kScale4>;
     using G2 = Geometry<kFp4, kK2, kScale4, kW2StageOverride>;
+    using G2Host = Geometry<kFp4, kK2, kScale4>;
     constexpr int kBlockThreads = kBlockWarps * 32;
     static_assert(kExperts % kBlockThreads == 0 && kBlockThreads >= kSingleMaxRows * 8,
                   "block threads cover all pairs and divide kExperts");
@@ -1275,22 +1575,60 @@ __device__ __forceinline__ void expert_mlp_rows(const __nv_bfloat16* x, const in
         const int mine = g < count ? int(pairs_of[g]) : -1;
         float acc[4] = {0.f, 0.f, 0.f, 0.f};
         if (up_proj) {
-            tile_product<kFp4, kK13, kRing, kScale4>(
-                w13 + size_t(e) * kN13 * G13::kRowBytes,
-                s13 + size_t(e) * kN13 * G13::kRowScaleBytes,
-                kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0,
-                mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc, [] {});
+            if constexpr (kSplit) {
+                if (e >= gpu_experts) {
+                    const int phys = e - gpu_experts;
+                    tile_product_host<kFp4, kK13, kScale4>(
+                        w13_host + size_t(phys) * kN13 * G13::kRowBytes,
+                        s13_host + size_t(phys) * kN13 * G13::kRowScaleBytes,
+                        kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0,
+                        mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc);
+                } else {
+                    tile_product<kFp4, kK13, kRing, kScale4>(
+                        w13 + size_t(e) * kN13 * G13::kRowBytes,
+                        s13 + size_t(e) * kN13 * G13::kRowScaleBytes,
+                        kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0,
+                        mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc,
+                        [] {});
+                }
+            } else {
+                tile_product<kFp4, kK13, kRing, kScale4>(
+                    w13 + size_t(e) * kN13 * G13::kRowBytes,
+                    s13 + size_t(e) * kN13 * G13::kRowScaleBytes,
+                    kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0,
+                    mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc,
+                    [] {});
+            }
             const float scale = kFp4 ? __fdiv_rn(g13[e], kNvfp4ScaleEnc) : 1.f;
             store_act_single(acc, scale, count, pairs_of, row0, gate_softcap, up_softcap, act,
                              lane, g, t, &sync[2 + ordinal]);
         } else {
-            const uint8_t* const w2e = w2 + size_t(e) * kN2 * G2::kRowBytes;
-            // Overlap the first `kEffRing - 1` weight stages with any wait for w13 activations.
-            tile_product<kFp4, kK2, kRing, kScale4, kW2StageOverride>(
-                w2e, s2 + size_t(e) * kN2 * G2::kRowScaleBytes,
-                kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0,
-                mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc,
-                [&] { wait_sync_tiles(&sync[2 + ordinal], lane); });
+            if constexpr (kSplit) {
+                if (e >= gpu_experts) {
+                    const int phys = e - gpu_experts;
+                    wait_sync_tiles(&sync[2 + ordinal], lane);
+                    tile_product_host<kFp4, kK2, kScale4>(
+                        w2_host + size_t(phys) * kN2 * G2Host::kRowBytes,
+                        s2_host + size_t(phys) * kN2 * G2Host::kRowScaleBytes,
+                        kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0,
+                        mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc);
+                } else {
+                    const uint8_t* const w2e = w2 + size_t(e) * kN2 * G2::kRowBytes;
+                    tile_product<kFp4, kK2, kRing, kScale4, kW2StageOverride>(
+                        w2e, s2 + size_t(e) * kN2 * G2::kRowScaleBytes,
+                        kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0,
+                        mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc,
+                        [&] { wait_sync_tiles(&sync[2 + ordinal], lane); });
+                }
+            } else {
+                const uint8_t* const w2e = w2 + size_t(e) * kN2 * G2::kRowBytes;
+                // Overlap the first `kEffRing - 1` weight stages with any wait for w13 activations.
+                tile_product<kFp4, kK2, kRing, kScale4, kW2StageOverride>(
+                    w2e, s2 + size_t(e) * kN2 * G2::kRowScaleBytes,
+                    kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0,
+                    mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc,
+                    [&] { wait_sync_tiles(&sync[2 + ordinal], lane); });
+            }
             const float scale = kFp4 ? __fdiv_rn(g2[e], kNvfp4ScaleEnc) : 1.f;
             store_out_single(acc, scale, count, pairs_of, row0, out, g, t);
         }
@@ -1537,12 +1875,13 @@ static_assert(offsetof(ExpertRowsMeta, pair_list) == 8 + kMaxWideChunks * 8, "me
 // Uses sync[0] as the dynamic warp work-queue counter, sync[1] as the finished-block counter,
 // and sync[2 + chunk] as each chunk's w13 tile completion counter (`kMaxGroups = 4` for up to
 // 32 pairs/chunk, `kMaxGroups = 8` for up to 64 pairs/chunk at `m > 32`).
-template <bool kFp4, int kRing, bool kScale4 = false, int kMaxGroups = 4>
+template <bool kFp4, int kRing, bool kScale4 = false, int kMaxGroups = 4, bool kSplit = false>
 __device__ __forceinline__ void expert_mlp_rows_wide(
-    const __nv_bfloat16* x, int m, const uint8_t* w13, const uint8_t* s13, const uint8_t* s13_base,
-    const float* g13, const uint8_t* w2, const uint8_t* s2, const uint8_t* s2_base,
-    const float* g2, __nv_bfloat16* act, __nv_bfloat16* out, float gate_softcap, float up_softcap,
-    uint32_t* sync, int sync_end, uint4* ring_all) {
+    const __nv_bfloat16* x, int m, const uint8_t* w13, const uint8_t* s13, const uint8_t* w13_host,
+    const uint8_t* s13_host, const uint8_t* s13_base, const float* g13, const uint8_t* w2,
+    const uint8_t* s2, const uint8_t* w2_host, const uint8_t* s2_host, const uint8_t* s2_base,
+    const float* g2, int gpu_experts, __nv_bfloat16* act, __nv_bfloat16* out, float gate_softcap,
+    float up_softcap, uint32_t* sync, int sync_end, uint4* ring_all) {
     using G13 = Geometry<kFp4, kK13, kScale4>;
     using G2 = Geometry<kFp4, kK2, kScale4>;
 
@@ -1596,11 +1935,28 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
             acc[u][0] = acc[u][1] = acc[u][2] = acc[u][3] = 0.f;
         }
         if (up_proj) {
-            tile_product_wide<kFp4, kK13, kRing, kScale4, kMaxGroups>(
-                w13 + size_t(e) * kN13 * G13::kRowBytes,
-                s13 + size_t(e) * kN13 * G13::kRowScaleBytes,
-                kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0, x_ptrs, ng, ring, lane,
-                policy, acc, [] {});
+            if constexpr (kSplit) {
+                if (e >= gpu_experts) {
+                    const int phys = e - gpu_experts;
+                    tile_product_wide_host<kFp4, kK13, kScale4, kMaxGroups>(
+                        w13_host + size_t(phys) * kN13 * G13::kRowBytes,
+                        s13_host + size_t(phys) * kN13 * G13::kRowScaleBytes,
+                        kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0, x_ptrs, ng, ring,
+                        lane, policy, acc);
+                } else {
+                    tile_product_wide<kFp4, kK13, kRing, kScale4, kMaxGroups>(
+                        w13 + size_t(e) * kN13 * G13::kRowBytes,
+                        s13 + size_t(e) * kN13 * G13::kRowScaleBytes,
+                        kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0, x_ptrs, ng, ring,
+                        lane, policy, acc, [] {});
+                }
+            } else {
+                tile_product_wide<kFp4, kK13, kRing, kScale4, kMaxGroups>(
+                    w13 + size_t(e) * kN13 * G13::kRowBytes,
+                    s13 + size_t(e) * kN13 * G13::kRowScaleBytes,
+                    kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0, x_ptrs, ng, ring, lane,
+                    policy, acc, [] {});
+            }
             const float scale = kFp4 ? __fdiv_rn(g13[e], kNvfp4ScaleEnc) : 1.f;
             if (ng == 1) {
                 store_act_single_t(acc[0], scale, count, pairs_of, row0, gate_softcap, up_softcap,
@@ -1638,11 +1994,29 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
                 }
             }
         } else {
-            const uint8_t* w2e = w2 + size_t(e) * kN2 * G2::kRowBytes;
-            tile_product_wide<kFp4, kK2, kRing, kScale4, kMaxGroups>(
-                w2e, s2 + size_t(e) * kN2 * G2::kRowScaleBytes,
-                kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0, x_ptrs, ng, ring, lane, policy,
-                acc, [&] { wait_sync_tiles(&sync[2 + chunk], lane); });
+            if constexpr (kSplit) {
+                if (e >= gpu_experts) {
+                    const int phys = e - gpu_experts;
+                    wait_sync_tiles(&sync[2 + chunk], lane);
+                    tile_product_wide_host<kFp4, kK2, kScale4, kMaxGroups>(
+                        w2_host + size_t(phys) * kN2 * G2::kRowBytes,
+                        s2_host + size_t(phys) * kN2 * G2::kRowScaleBytes,
+                        kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0, x_ptrs, ng, ring, lane,
+                        policy, acc);
+                } else {
+                    const uint8_t* w2e = w2 + size_t(e) * kN2 * G2::kRowBytes;
+                    tile_product_wide<kFp4, kK2, kRing, kScale4, kMaxGroups>(
+                        w2e, s2 + size_t(e) * kN2 * G2::kRowScaleBytes,
+                        kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0, x_ptrs, ng, ring, lane,
+                        policy, acc, [&] { wait_sync_tiles(&sync[2 + chunk], lane); });
+                }
+            } else {
+                const uint8_t* w2e = w2 + size_t(e) * kN2 * G2::kRowBytes;
+                tile_product_wide<kFp4, kK2, kRing, kScale4, kMaxGroups>(
+                    w2e, s2 + size_t(e) * kN2 * G2::kRowScaleBytes,
+                    kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0, x_ptrs, ng, ring, lane,
+                    policy, acc, [&] { wait_sync_tiles(&sync[2 + chunk], lane); });
+            }
             const float scale = kFp4 ? __fdiv_rn(g2[e], kNvfp4ScaleEnc) : 1.f;
             if (ng == 1) {
                 store_out_single_t(acc[0], scale, count, pairs_of, row0, out, g, t);
@@ -1873,8 +2247,9 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
              const float* g2, __nv_bfloat16* act, __nv_bfloat16* out, float gate_softcap,          \
              float up_softcap, uint32_t* sync) {                                                   \
         extern __shared__ uint4 ring[];                                                            \
-        expert_mlp_rows<fp4, RING, false>(x, indices, m, w13, s13, nullptr, g13, w2, s2, nullptr,  \
-                                          g2, act, out, gate_softcap, up_softcap, sync, ring);     \
+        expert_mlp_rows<fp4, RING, false, kWarps, false>(                                          \
+            x, indices, m, w13, s13, nullptr, nullptr, nullptr, g13, w2, s2, nullptr, nullptr,     \
+            nullptr, g2, kExperts, act, out, gate_softcap, up_softcap, sync, ring);                \
     }
 
 #define EXPERT_MLP_ROWS_S4(name, RING, MIN_BLOCKS)                                                 \
@@ -1884,8 +2259,36 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
              const uint8_t* s2, const uint8_t* s2_base, const float* g2, __nv_bfloat16* act,       \
              __nv_bfloat16* out, float gate_softcap, float up_softcap, uint32_t* sync) {           \
         extern __shared__ uint4 ring[];                                                            \
-        expert_mlp_rows<true, RING, true>(x, indices, m, w13, s13, s13_base, g13, w2, s2, s2_base, \
-                                          g2, act, out, gate_softcap, up_softcap, sync, ring);     \
+        expert_mlp_rows<true, RING, true, kWarps, false>(                                          \
+            x, indices, m, w13, s13, nullptr, nullptr, s13_base, g13, w2, s2, nullptr, nullptr,    \
+            s2_base, g2, kExperts, act, out, gate_softcap, up_softcap, sync, ring);                \
+    }
+
+#define EXPERT_MLP_ROWS_SPLIT(name, fp4)                                                           \
+    extern "C" __global__ void __launch_bounds__(kWarps * 32, 2)                                   \
+        name(const __nv_bfloat16* x, const int32_t* indices, int m, const uint8_t* w13,            \
+             const uint8_t* s13, const uint8_t* w13_host, const uint8_t* s13_host,                 \
+             const float* g13, const uint8_t* w2, const uint8_t* s2, const uint8_t* w2_host,       \
+             const uint8_t* s2_host, const float* g2, int gpu_experts, __nv_bfloat16* act,         \
+             __nv_bfloat16* out, float gate_softcap, float up_softcap, uint32_t* sync) {           \
+        extern __shared__ uint4 ring[];                                                            \
+        expert_mlp_rows<fp4, 3, false, kWarps, true>(                                              \
+            x, indices, m, w13, s13, w13_host, s13_host, nullptr, g13, w2, s2, w2_host, s2_host,   \
+            nullptr, g2, gpu_experts, act, out, gate_softcap, up_softcap, sync, ring);             \
+    }
+
+#define EXPERT_MLP_ROWS_SPLIT_S4(name)                                                             \
+    extern "C" __global__ void __launch_bounds__(kWarps * 32, 2)                                   \
+        name(const __nv_bfloat16* x, const int32_t* indices, int m, const uint8_t* w13,            \
+             const uint8_t* s13, const uint8_t* w13_host, const uint8_t* s13_host,                 \
+             const uint8_t* s13_base, const float* g13, const uint8_t* w2, const uint8_t* s2,      \
+             const uint8_t* w2_host, const uint8_t* s2_host, const uint8_t* s2_base,               \
+             const float* g2, int gpu_experts, __nv_bfloat16* act, __nv_bfloat16* out,             \
+             float gate_softcap, float up_softcap, uint32_t* sync) {                               \
+        extern __shared__ uint4 ring[];                                                            \
+        expert_mlp_rows<true, 3, true, kWarps, true>(                                              \
+            x, indices, m, w13, s13, w13_host, s13_host, s13_base, g13, w2, s2, w2_host, s2_host,  \
+            s2_base, g2, gpu_experts, act, out, gate_softcap, up_softcap, sync, ring);             \
     }
 
 #define EXPERT_MLP_ROWS_MULTI(name, fp4, RING, MIN_BLOCKS)                                         \
@@ -1919,9 +2322,9 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
              __nv_bfloat16* act, __nv_bfloat16* out, float gate_softcap, float up_softcap,         \
              uint32_t* sync, int sync_end) {                                                       \
         extern __shared__ uint4 ring[];                                                            \
-        expert_mlp_rows_wide<fp4, RING, false>(x, m, w13, s13, nullptr, g13, w2, s2, nullptr, g2,  \
-                                               act, out, gate_softcap, up_softcap, sync, sync_end, \
-                                               ring);                                              \
+        expert_mlp_rows_wide<fp4, RING, false, 4, false>(                                          \
+            x, m, w13, s13, nullptr, nullptr, nullptr, g13, w2, s2, nullptr, nullptr, nullptr, g2, \
+            kExperts, act, out, gate_softcap, up_softcap, sync, sync_end, ring);                   \
     }
 
 #define EXPERT_MLP_ROWS_WIDE_S4(name, RING, MIN_BLOCKS)                                            \
@@ -1931,9 +2334,36 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
              const uint8_t* s2_base, const float* g2, __nv_bfloat16* act, __nv_bfloat16* out,      \
              float gate_softcap, float up_softcap, uint32_t* sync, int sync_end) {                 \
         extern __shared__ uint4 ring[];                                                            \
-        expert_mlp_rows_wide<true, RING, true>(x, m, w13, s13, s13_base, g13, w2, s2, s2_base, g2, \
-                                               act, out, gate_softcap, up_softcap, sync, sync_end, \
-                                               ring);                                              \
+        expert_mlp_rows_wide<true, RING, true, 4, false>(                                          \
+            x, m, w13, s13, nullptr, nullptr, s13_base, g13, w2, s2, nullptr, nullptr, s2_base,    \
+            g2, kExperts, act, out, gate_softcap, up_softcap, sync, sync_end, ring);               \
+    }
+
+#define EXPERT_MLP_ROWS_WIDE_SPLIT(name, fp4)                                                      \
+    extern "C" __global__ void __launch_bounds__(kWarps * 32, 2)                                   \
+        name(const __nv_bfloat16* x, int m, const uint8_t* w13, const uint8_t* s13,                \
+             const uint8_t* w13_host, const uint8_t* s13_host, const float* g13,                   \
+             const uint8_t* w2, const uint8_t* s2, const uint8_t* w2_host, const uint8_t* s2_host, \
+             const float* g2, int gpu_experts, __nv_bfloat16* act, __nv_bfloat16* out,             \
+             float gate_softcap, float up_softcap, uint32_t* sync, int sync_end) {                 \
+        extern __shared__ uint4 ring[];                                                            \
+        expert_mlp_rows_wide<fp4, 3, false, 4, true>(                                              \
+            x, m, w13, s13, w13_host, s13_host, nullptr, g13, w2, s2, w2_host, s2_host, nullptr,   \
+            g2, gpu_experts, act, out, gate_softcap, up_softcap, sync, sync_end, ring);            \
+    }
+
+#define EXPERT_MLP_ROWS_WIDE_SPLIT_S4(name)                                                        \
+    extern "C" __global__ void __launch_bounds__(kWarps * 32, 2)                                   \
+        name(const __nv_bfloat16* x, int m, const uint8_t* w13, const uint8_t* s13,                \
+             const uint8_t* w13_host, const uint8_t* s13_host, const uint8_t* s13_base,            \
+             const float* g13, const uint8_t* w2, const uint8_t* s2, const uint8_t* w2_host,       \
+             const uint8_t* s2_host, const uint8_t* s2_base, const float* g2, int gpu_experts,     \
+             __nv_bfloat16* act, __nv_bfloat16* out, float gate_softcap, float up_softcap,         \
+             uint32_t* sync, int sync_end) {                                                       \
+        extern __shared__ uint4 ring[];                                                            \
+        expert_mlp_rows_wide<true, 3, true, 4, true>(                                              \
+            x, m, w13, s13, w13_host, s13_host, s13_base, g13, w2, s2, w2_host, s2_host, s2_base,  \
+            g2, gpu_experts, act, out, gate_softcap, up_softcap, sync, sync_end, ring);            \
     }
 
 #define EXPERT_MLP_ROWS_WIDE64(name, fp4, RING, MIN_BLOCKS)                                        \
@@ -1943,9 +2373,9 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
              __nv_bfloat16* act, __nv_bfloat16* out, float gate_softcap, float up_softcap,         \
              uint32_t* sync, int sync_end) {                                                       \
         extern __shared__ uint4 ring[];                                                            \
-        expert_mlp_rows_wide<fp4, RING, false, 8>(x, m, w13, s13, nullptr, g13, w2, s2, nullptr,   \
-                                                  g2, act, out, gate_softcap, up_softcap, sync,    \
-                                                  sync_end, ring);                                 \
+        expert_mlp_rows_wide<fp4, RING, false, 8, false>(                                          \
+            x, m, w13, s13, nullptr, nullptr, nullptr, g13, w2, s2, nullptr, nullptr, nullptr, g2, \
+            kExperts, act, out, gate_softcap, up_softcap, sync, sync_end, ring);                   \
     }
 
 #define EXPERT_MLP_ROWS_WIDE64_S4(name, RING, MIN_BLOCKS)                                          \
@@ -1955,9 +2385,9 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
              const uint8_t* s2_base, const float* g2, __nv_bfloat16* act, __nv_bfloat16* out,      \
              float gate_softcap, float up_softcap, uint32_t* sync, int sync_end) {                 \
         extern __shared__ uint4 ring[];                                                            \
-        expert_mlp_rows_wide<true, RING, true, 8>(x, m, w13, s13, s13_base, g13, w2, s2, s2_base,  \
-                                                  g2, act, out, gate_softcap, up_softcap, sync,    \
-                                                  sync_end, ring);                                 \
+        expert_mlp_rows_wide<true, RING, true, 8, false>(                                          \
+            x, m, w13, s13, nullptr, nullptr, s13_base, g13, w2, s2, nullptr, nullptr, s2_base,    \
+            g2, kExperts, act, out, gate_softcap, up_softcap, sync, sync_end, ring);               \
     }
 
 EXPERT_MLP_ROWS(expert_mlp_rows_nvfp4_3, true, 3, 3)
@@ -1966,6 +2396,12 @@ EXPERT_MLP_ROWS_S4(expert_mlp_rows_nvfp4_s4_3, 3, 3)
 EXPERT_MLP_ROWS(expert_mlp_rows_nvfp4_4, true, 4, 2)
 EXPERT_MLP_ROWS(expert_mlp_rows_mxfp8_4, false, 4, 2)
 EXPERT_MLP_ROWS_S4(expert_mlp_rows_nvfp4_s4_4, 4, 2)
+EXPERT_MLP_ROWS_SPLIT(expert_mlp_rows_split_nvfp4, true)
+EXPERT_MLP_ROWS_SPLIT(expert_mlp_rows_split_mxfp8, false)
+EXPERT_MLP_ROWS_SPLIT_S4(expert_mlp_rows_split_nvfp4_s4)
+EXPERT_MLP_ROWS_WIDE_SPLIT(expert_mlp_rows_wide_split_nvfp4, true)
+EXPERT_MLP_ROWS_WIDE_SPLIT(expert_mlp_rows_wide_split_mxfp8, false)
+EXPERT_MLP_ROWS_WIDE_SPLIT_S4(expert_mlp_rows_wide_split_nvfp4_s4)
 EXPERT_MLP_ROWS_MULTI(expert_mlp_rows_multi_nvfp4_3, true, 3, 3)
 EXPERT_MLP_ROWS_MULTI(expert_mlp_rows_multi_mxfp8_3, false, 3, 3)
 EXPERT_MLP_ROWS_MULTI_S4(expert_mlp_rows_multi_nvfp4_s4_3, 3, 3)
@@ -2272,18 +2708,222 @@ __device__ __forceinline__ void tile_product_wide_mxfp6(
     __syncwarp();
 }
 
-}  // namespace
+template <int K>
+__device__ __forceinline__ void tile_product_mxfp6_host(const uint8_t* w_lo4, const uint8_t* w_hi2,
+                                                        const uint8_t* s, int row0,
+                                                        const __nv_bfloat16* x, uint4* ring,
+                                                        int lane, uint64_t policy, float* acc) {
+    using G = GeometryMxfp6<K>;
+    constexpr int kJ = G::kChunks / 4;
+    constexpr int kQLo = 16 * G::kChunks / 32;
+    constexpr int kQHi = 16 * G::kHi2Chunks / 32;
+    constexpr int kTileScalesVecs = (16 * G::kRowScaleBytes) / 16;
+    const int g = lane / 4;
+    const int t = lane % 4;
+    const uint8_t* const lo_base = w_lo4 + size_t(row0) * G::kRowLo4Bytes;
+    const uint8_t* const hi_base = w_hi2 + size_t(row0) * G::kRowHi2Bytes;
+    const uint8_t* const s_base = s + size_t(row0) * G::kRowScaleBytes;
 
-extern "C" __global__ void __launch_bounds__(kWarps * 32, 2)
-    expert_mlp_rows_mxfp6_3(const __nv_bfloat16* x, const int32_t* indices, int m,
-                            const uint8_t* w13_lo4, const uint8_t* w13_hi2, const uint8_t* s13,
-                            const uint8_t* w2_lo4, const uint8_t* w2_hi2, const uint8_t* s2,
-                            __nv_bfloat16* act, __nv_bfloat16* out, float gate_softcap,
-                            float up_softcap, uint32_t* sync) {
+    uint4* const hi_slot = ring + kMxfp6SlotLo4Vecs;
+    uint4* const tile_s = hi_slot + kMxfp6SlotHi2Vecs;
+    for (int v = lane; v < kTileScalesVecs; v += 32) {
+        tile_s[v] = load_host_v4(s_base + v * 16, policy);
+    }
+    const auto* const tile_scales = reinterpret_cast<const uint8_t*>(tile_s);
+
+    for (int i = 0; i < G::kStages; ++i) {
+        const uint8_t* const ls = lo_base + i * G::kStageLo4Bytes;
+        const uint8_t* const hs = hi_base + i * G::kStageHi2Bytes;
+        uint4 tmp_lo[kQLo];
+        uint4 tmp_hi[kQHi];
+#pragma unroll
+        for (int q = 0; q < kQLo; ++q) {
+            const int idx = q * 32 + lane;
+            const int r = idx / G::kChunks;
+            const int c = idx % G::kChunks;
+            tmp_lo[q] = load_host_v4(ls + r * G::kRowLo4Bytes + c * 16, policy);
+        }
+#pragma unroll
+        for (int q = 0; q < kQHi; ++q) {
+            const int idx = q * 32 + lane;
+            const int r = idx / G::kHi2Chunks;
+            const int c = idx % G::kHi2Chunks;
+            tmp_hi[q] = load_host_v4(hs + r * G::kRowHi2Bytes + c * 16, policy);
+        }
+#pragma unroll
+        for (int q = 0; q < kQLo; ++q) {
+            const int idx = q * 32 + lane;
+            const int r = idx / G::kChunks;
+            const int c = idx % G::kChunks;
+            ring[slot_index<G::kChunks>(r, c)] = tmp_lo[q];
+        }
+#pragma unroll
+        for (int q = 0; q < kQHi; ++q) {
+            const int idx = q * 32 + lane;
+            const int r = idx / G::kHi2Chunks;
+            const int c = idx % G::kHi2Chunks;
+            hi_slot[r * G::kHi2Chunks + c] = tmp_hi[q];
+        }
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < kJ; ++j) {
+            const int c = 4 * j + t;
+            const uint32_t scale_a =
+                e8m0_scale_pair(tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + c]);
+            const uint32_t scale_b = e8m0_scale_pair(
+                tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c]);
+            const uint4 av = ring[slot_index<G::kChunks>(g, c)];
+            const uint4 bv = ring[slot_index<G::kChunks>(g + 8, c)];
+            const uint2 ah = reinterpret_cast<const uint2*>(hi_slot + g * G::kHi2Chunks)[c];
+            const uint2 bh = reinterpret_cast<const uint2*>(hi_slot + (g + 8) * G::kHi2Chunks)[c];
+            const uint32_t alw[4] = {av.x, av.y, av.z, av.w};
+            const uint32_t blw[4] = {bv.x, bv.y, bv.z, bv.w};
+            const int k0 = i * G::kKPerStage + c * G::kValues;
+#pragma unroll
+            for (int wi = 0; wi < 4; ++wi) {
+                const uint4 xv = x != nullptr ? reinterpret_cast<const uint4*>(x + k0)[wi]
+                                              : make_uint4(0, 0, 0, 0);
+                const uint32_t ahi16 = ((wi < 2 ? ah.x : ah.y) >> (16 * (wi & 1))) & 0xffffu;
+                const uint32_t bhi16 = ((wi < 2 ? bh.x : bh.y) >> (16 * (wi & 1))) & 0xffffu;
+                const uint32_t ae0 = mxfp6::e2m3x4_to_e4m3x4(alw[wi] & 0xffffu, ahi16 & 0xffu);
+                const uint32_t be0 = mxfp6::e2m3x4_to_e4m3x4(blw[wi] & 0xffffu, bhi16 & 0xffu);
+                const uint32_t a0 = bf16x2_mul(
+                    f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(ae0 & 0xffffu)), scale_a);
+                const uint32_t b0 = bf16x2_mul(
+                    f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(be0 & 0xffffu)), scale_b);
+                const uint32_t a1 =
+                    bf16x2_mul(f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(ae0 >> 16)), scale_a);
+                const uint32_t b1 =
+                    bf16x2_mul(f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(be0 >> 16)), scale_b);
+                mma(acc, a0, b0, a1, b1, xv.x, xv.y);
+
+                const uint32_t ae1 = mxfp6::e2m3x4_to_e4m3x4(alw[wi] >> 16, ahi16 >> 8);
+                const uint32_t be1 = mxfp6::e2m3x4_to_e4m3x4(blw[wi] >> 16, bhi16 >> 8);
+                const uint32_t a2 = bf16x2_mul(
+                    f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(ae1 & 0xffffu)), scale_a);
+                const uint32_t b2 = bf16x2_mul(
+                    f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(be1 & 0xffffu)), scale_b);
+                const uint32_t a3 =
+                    bf16x2_mul(f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(ae1 >> 16)), scale_a);
+                const uint32_t b3 =
+                    bf16x2_mul(f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(be1 >> 16)), scale_b);
+                mma(acc, a2, b2, a3, b3, xv.z, xv.w);
+            }
+        }
+        __syncwarp();
+    }
+}
+
+template <int K>
+__device__ __forceinline__ void tile_product_wide_mxfp6_host(
+    const uint8_t* w_lo4, const uint8_t* w_hi2, const uint8_t* s, int row0,
+    const __nv_bfloat16* const x_ptrs[4], int ng, uint4* ring, int lane, uint64_t policy,
+    float acc[4][4]) {
+    using G = GeometryMxfp6<K>;
+    constexpr int kJ = G::kChunks / 4;
+    constexpr int kQLo = 16 * G::kChunks / 32;
+    constexpr int kQHi = 16 * G::kHi2Chunks / 32;
+    constexpr int kTileScalesVecs = (16 * G::kRowScaleBytes) / 16;
+    const int g = lane / 4;
+    const int t = lane % 4;
+    const uint8_t* const lo_base = w_lo4 + size_t(row0) * G::kRowLo4Bytes;
+    const uint8_t* const hi_base = w_hi2 + size_t(row0) * G::kRowHi2Bytes;
+    const uint8_t* const s_base = s + size_t(row0) * G::kRowScaleBytes;
+
+    uint4* const hi_slot = ring + kMxfp6SlotLo4Vecs;
+    uint4* const tile_s = hi_slot + kMxfp6SlotHi2Vecs;
+    for (int v = lane; v < kTileScalesVecs; v += 32) {
+        tile_s[v] = load_host_v4(s_base + v * 16, policy);
+    }
+    const auto* const tile_scales = reinterpret_cast<const uint8_t*>(tile_s);
+
+    for (int i = 0; i < G::kStages; ++i) {
+        const uint8_t* const ls = lo_base + i * G::kStageLo4Bytes;
+        const uint8_t* const hs = hi_base + i * G::kStageHi2Bytes;
+        uint4 tmp_lo[kQLo];
+        uint4 tmp_hi[kQHi];
+#pragma unroll
+        for (int q = 0; q < kQLo; ++q) {
+            const int idx = q * 32 + lane;
+            const int r = idx / G::kChunks;
+            const int c = idx % G::kChunks;
+            tmp_lo[q] = load_host_v4(ls + r * G::kRowLo4Bytes + c * 16, policy);
+        }
+#pragma unroll
+        for (int q = 0; q < kQHi; ++q) {
+            const int idx = q * 32 + lane;
+            const int r = idx / G::kHi2Chunks;
+            const int c = idx % G::kHi2Chunks;
+            tmp_hi[q] = load_host_v4(hs + r * G::kRowHi2Bytes + c * 16, policy);
+        }
+#pragma unroll
+        for (int q = 0; q < kQLo; ++q) {
+            const int idx = q * 32 + lane;
+            const int r = idx / G::kChunks;
+            const int c = idx % G::kChunks;
+            ring[slot_index<G::kChunks>(r, c)] = tmp_lo[q];
+        }
+#pragma unroll
+        for (int q = 0; q < kQHi; ++q) {
+            const int idx = q * 32 + lane;
+            const int r = idx / G::kHi2Chunks;
+            const int c = idx % G::kHi2Chunks;
+            hi_slot[r * G::kHi2Chunks + c] = tmp_hi[q];
+        }
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < kJ; ++j) {
+            const int c = 4 * j + t;
+            const int k0 = i * G::kKPerStage + c * G::kValues;
+            const uint32_t scale_a =
+                e8m0_scale_pair(tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + c]);
+            const uint32_t scale_b = e8m0_scale_pair(
+                tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c]);
+            const uint4 av = ring[slot_index<G::kChunks>(g, c)];
+            const uint4 bv = ring[slot_index<G::kChunks>(g + 8, c)];
+            const uint2 ah = reinterpret_cast<const uint2*>(hi_slot + g * G::kHi2Chunks)[c];
+            const uint2 bh = reinterpret_cast<const uint2*>(hi_slot + (g + 8) * G::kHi2Chunks)[c];
+            uint32_t a[16];
+            uint32_t b[16];
+            decode_mxfp6_chunk(av, ah, scale_a, a);
+            decode_mxfp6_chunk(bv, bh, scale_b, b);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                if (u < ng) {
+                    const __nv_bfloat16* const xu = x_ptrs[u];
+                    uint32_t xw[16];
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) {
+                        const uint4 v = xu != nullptr ? reinterpret_cast<const uint4*>(xu + k0)[h]
+                                                      : make_uint4(0, 0, 0, 0);
+                        xw[4 * h + 0] = v.x;
+                        xw[4 * h + 1] = v.y;
+                        xw[4 * h + 2] = v.z;
+                        xw[4 * h + 3] = v.w;
+                    }
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        mma(acc[u], a[2 * q], b[2 * q], a[2 * q + 1], b[2 * q + 1], xw[2 * q],
+                            xw[2 * q + 1]);
+                    }
+                }
+            }
+        }
+        __syncwarp();
+    }
+}
+
+template <bool kSplit>
+__device__ __forceinline__ void expert_mlp_rows_mxfp6_impl(
+    const __nv_bfloat16* x, const int32_t* indices, int m, const uint8_t* w13_lo4,
+    const uint8_t* w13_hi2, const uint8_t* s13, const uint8_t* w13_lo4_host,
+    const uint8_t* w13_hi2_host, const uint8_t* s13_host, const uint8_t* w2_lo4,
+    const uint8_t* w2_hi2, const uint8_t* s2, const uint8_t* w2_lo4_host,
+    const uint8_t* w2_hi2_host, const uint8_t* s2_host, int gpu_experts, __nv_bfloat16* act,
+    __nv_bfloat16* out, float gate_softcap, float up_softcap, uint32_t* sync, uint4* ring_all) {
     using G13 = GeometryMxfp6<kK13>;
     using G2 = GeometryMxfp6<kK2>;
     constexpr int kRing = 3;
-    extern __shared__ uint4 ring_all[];
     __shared__ uint32_t counts_u32[kExperts];
     __shared__ unsigned present[4];
     __shared__ uint8_t expert_id[kExperts];
@@ -2381,20 +3021,58 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32, 2)
         const int mine = g < count ? int(pairs_of[g]) : -1;
         float acc[4] = {0.f, 0.f, 0.f, 0.f};
         if (up_proj) {
-            tile_product_mxfp6<kK13, kRing>(
-                w13_lo4 + size_t(e) * kN13 * G13::kRowLo4Bytes,
-                w13_hi2 + size_t(e) * kN13 * G13::kRowHi2Bytes,
-                s13 + size_t(e) * kN13 * G13::kRowScaleBytes, row0,
-                mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc, [] {});
+            if constexpr (kSplit) {
+                if (e >= gpu_experts) {
+                    const int phys = e - gpu_experts;
+                    tile_product_mxfp6_host<kK13>(
+                        w13_lo4_host + size_t(phys) * kN13 * G13::kRowLo4Bytes,
+                        w13_hi2_host + size_t(phys) * kN13 * G13::kRowHi2Bytes,
+                        s13_host + size_t(phys) * kN13 * G13::kRowScaleBytes, row0,
+                        mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc);
+                } else {
+                    tile_product_mxfp6<kK13, kRing>(
+                        w13_lo4 + size_t(e) * kN13 * G13::kRowLo4Bytes,
+                        w13_hi2 + size_t(e) * kN13 * G13::kRowHi2Bytes,
+                        s13 + size_t(e) * kN13 * G13::kRowScaleBytes, row0,
+                        mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc,
+                        [] {});
+                }
+            } else {
+                tile_product_mxfp6<kK13, kRing>(
+                    w13_lo4 + size_t(e) * kN13 * G13::kRowLo4Bytes,
+                    w13_hi2 + size_t(e) * kN13 * G13::kRowHi2Bytes,
+                    s13 + size_t(e) * kN13 * G13::kRowScaleBytes, row0,
+                    mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc,
+                    [] {});
+            }
             store_act_single(acc, 1.f, count, pairs_of, row0, gate_softcap, up_softcap, act, lane,
                              g, t, &sync[2 + ordinal]);
         } else {
-            tile_product_mxfp6<kK2, kRing>(
-                w2_lo4 + size_t(e) * kN2 * G2::kRowLo4Bytes,
-                w2_hi2 + size_t(e) * kN2 * G2::kRowHi2Bytes,
-                s2 + size_t(e) * kN2 * G2::kRowScaleBytes, row0,
-                mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc,
-                [&] { wait_sync_tiles(&sync[2 + ordinal], lane); });
+            if constexpr (kSplit) {
+                if (e >= gpu_experts) {
+                    const int phys = e - gpu_experts;
+                    wait_sync_tiles(&sync[2 + ordinal], lane);
+                    tile_product_mxfp6_host<kK2>(
+                        w2_lo4_host + size_t(phys) * kN2 * G2::kRowLo4Bytes,
+                        w2_hi2_host + size_t(phys) * kN2 * G2::kRowHi2Bytes,
+                        s2_host + size_t(phys) * kN2 * G2::kRowScaleBytes, row0,
+                        mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc);
+                } else {
+                    tile_product_mxfp6<kK2, kRing>(
+                        w2_lo4 + size_t(e) * kN2 * G2::kRowLo4Bytes,
+                        w2_hi2 + size_t(e) * kN2 * G2::kRowHi2Bytes,
+                        s2 + size_t(e) * kN2 * G2::kRowScaleBytes, row0,
+                        mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc,
+                        [&] { wait_sync_tiles(&sync[2 + ordinal], lane); });
+                }
+            } else {
+                tile_product_mxfp6<kK2, kRing>(
+                    w2_lo4 + size_t(e) * kN2 * G2::kRowLo4Bytes,
+                    w2_hi2 + size_t(e) * kN2 * G2::kRowHi2Bytes,
+                    s2 + size_t(e) * kN2 * G2::kRowScaleBytes, row0,
+                    mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc,
+                    [&] { wait_sync_tiles(&sync[2 + ordinal], lane); });
+            }
             store_out_single(acc, 1.f, count, pairs_of, row0, out, g, t);
         }
     }
@@ -2416,6 +3094,250 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32, 2)
             }
         }
     }
+}
+
+template <bool kSplit>
+__device__ __forceinline__ void expert_mlp_rows_wide_mxfp6_impl(
+    const __nv_bfloat16* x, int m, const uint8_t* w13_lo4, const uint8_t* w13_hi2,
+    const uint8_t* s13, const uint8_t* w13_lo4_host, const uint8_t* w13_hi2_host,
+    const uint8_t* s13_host, const uint8_t* w2_lo4, const uint8_t* w2_hi2, const uint8_t* s2,
+    const uint8_t* w2_lo4_host, const uint8_t* w2_hi2_host, const uint8_t* s2_host, int gpu_experts,
+    __nv_bfloat16* act, __nv_bfloat16* out, float gate_softcap, float up_softcap, uint32_t* sync,
+    int sync_end, uint4* ring_all) {
+    using G13 = GeometryMxfp6<kK13>;
+    using G2 = GeometryMxfp6<kK2>;
+    constexpr int kRing = 3;
+    __shared__ int num_chunks_s;
+
+    const int tid = threadIdx.x;
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int g = lane / 4;
+    const int t = lane % 4;
+    const int pairs = m * 8;
+
+    pdl_wait();
+    pdl_trigger();
+    const auto* meta = reinterpret_cast<const ExpertRowsMeta*>(sync + sync_end);
+    if (tid == 0) {
+        num_chunks_s = meta->num_chunks;
+    }
+    __syncthreads();
+
+    const int num_chunks = num_chunks_s;
+    const uint64_t policy = evict_first_policy();
+    uint4* ring = ring_all + warp * kRing * kMxfp6SlotVecs;
+    const int tasks13 = num_chunks * kTiles;
+    const int tasks = 2 * tasks13;
+
+    for (;;) {
+        int task;
+        if (lane == 0) {
+            task = int(atomicAdd(&sync[0], 1u));
+        }
+        task = __shfl_sync(0xffffffffu, task, 0);
+        if (task >= tasks) {
+            break;
+        }
+        const bool up_proj = task < tasks13;
+        const int flat = up_proj ? task : task - tasks13;
+        const int chunk = flat / kTiles;
+        const int row0 = (flat % kTiles) * 16;
+        const ExpertChunk ch = meta->chunks[chunk];
+        const int e = int(ch.expert);
+        const uint16_t* const pairs_of = &meta->pair_list[ch.pstart];
+        const int count = int(ch.count);
+        const int ng = (count + 7) / 8;
+        const __nv_bfloat16* x_ptrs[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int idx = u * 8 + g;
+            if (idx < count) {
+                const int pair = int(pairs_of[idx]);
+                x_ptrs[u] = up_proj ? (x + size_t(pair / 8) * kK13) : (act + size_t(pair) * kK2);
+            } else {
+                x_ptrs[u] = nullptr;
+            }
+        }
+        float acc[4][4] = {{0.f, 0.f, 0.f, 0.f},
+                           {0.f, 0.f, 0.f, 0.f},
+                           {0.f, 0.f, 0.f, 0.f},
+                           {0.f, 0.f, 0.f, 0.f}};
+        if (up_proj) {
+            if constexpr (kSplit) {
+                if (e >= gpu_experts) {
+                    const int phys = e - gpu_experts;
+                    tile_product_wide_mxfp6_host<kK13>(
+                        w13_lo4_host + size_t(phys) * kN13 * G13::kRowLo4Bytes,
+                        w13_hi2_host + size_t(phys) * kN13 * G13::kRowHi2Bytes,
+                        s13_host + size_t(phys) * kN13 * G13::kRowScaleBytes, row0, x_ptrs, ng,
+                        ring, lane, policy, acc);
+                } else {
+                    tile_product_wide_mxfp6<kK13, kRing>(
+                        w13_lo4 + size_t(e) * kN13 * G13::kRowLo4Bytes,
+                        w13_hi2 + size_t(e) * kN13 * G13::kRowHi2Bytes,
+                        s13 + size_t(e) * kN13 * G13::kRowScaleBytes, row0, x_ptrs, ng, ring, lane,
+                        policy, acc, [] {});
+                }
+            } else {
+                tile_product_wide_mxfp6<kK13, kRing>(
+                    w13_lo4 + size_t(e) * kN13 * G13::kRowLo4Bytes,
+                    w13_hi2 + size_t(e) * kN13 * G13::kRowHi2Bytes,
+                    s13 + size_t(e) * kN13 * G13::kRowScaleBytes, row0, x_ptrs, ng, ring, lane,
+                    policy, acc, [] {});
+            }
+            __nv_bfloat16* act_smem = reinterpret_cast<__nv_bfloat16*>(ring);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                if (u < ng) {
+                    const int col_off = u * 8;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float gate = acc[u][i];
+                        const float up = __shfl_down_sync(0xffffffffu, gate, 4);
+                        const int column = col_off + 2 * t + (i & 1);
+                        if (g % 2 == 0 && column < count) {
+                            act_smem[column * 8 + (g >> 1) + (i >> 1) * 4] = softcapped_swiglu(
+                                __bfloat162float(__float2bfloat16(gate)),
+                                __bfloat162float(__float2bfloat16(up)), gate_softcap, up_softcap);
+                        }
+                    }
+                }
+            }
+            __syncwarp();
+            if (lane < count) {
+                const int pair = int(pairs_of[lane]);
+                *reinterpret_cast<uint4*>(act + size_t(pair) * kK2 + row0 / 2) =
+                    *reinterpret_cast<const uint4*>(act_smem + lane * 8);
+            }
+            fence_acq_rel_gpu();
+            __syncwarp();
+            if (lane == 0) {
+                atomic_inc_release(&sync[2 + chunk]);
+            }
+        } else {
+            if constexpr (kSplit) {
+                if (e >= gpu_experts) {
+                    const int phys = e - gpu_experts;
+                    if (lane == 0) {
+                        while (load_acquire(&sync[2 + chunk]) < kTiles) {
+                            __nanosleep(64);
+                        }
+                    }
+                    __syncwarp();
+                    tile_product_wide_mxfp6_host<kK2>(
+                        w2_lo4_host + size_t(phys) * kN2 * G2::kRowLo4Bytes,
+                        w2_hi2_host + size_t(phys) * kN2 * G2::kRowHi2Bytes,
+                        s2_host + size_t(phys) * kN2 * G2::kRowScaleBytes, row0, x_ptrs, ng, ring,
+                        lane, policy, acc);
+                } else {
+                    tile_product_wide_mxfp6<kK2, kRing>(
+                        w2_lo4 + size_t(e) * kN2 * G2::kRowLo4Bytes,
+                        w2_hi2 + size_t(e) * kN2 * G2::kRowHi2Bytes,
+                        s2 + size_t(e) * kN2 * G2::kRowScaleBytes, row0, x_ptrs, ng, ring, lane,
+                        policy, acc, [&] {
+                            if (lane == 0) {
+                                while (load_acquire(&sync[2 + chunk]) < kTiles) {
+                                    __nanosleep(64);
+                                }
+                            }
+                            __syncwarp();
+                        });
+                }
+            } else {
+                tile_product_wide_mxfp6<kK2, kRing>(
+                    w2_lo4 + size_t(e) * kN2 * G2::kRowLo4Bytes,
+                    w2_hi2 + size_t(e) * kN2 * G2::kRowHi2Bytes,
+                    s2 + size_t(e) * kN2 * G2::kRowScaleBytes, row0, x_ptrs, ng, ring, lane, policy,
+                    acc, [&] {
+                        if (lane == 0) {
+                            while (load_acquire(&sync[2 + chunk]) < kTiles) {
+                                __nanosleep(64);
+                            }
+                        }
+                        __syncwarp();
+                    });
+            }
+            __nv_bfloat16* out_smem = reinterpret_cast<__nv_bfloat16*>(ring);
+            constexpr int kWideOutStride = 24;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                if (u < ng) {
+                    const int col_off = u * 8;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int column = col_off + 2 * t + (i & 1);
+                        if (column < count) {
+                            out_smem[column * kWideOutStride + g + (i >> 1) * 8] =
+                                __float2bfloat16(acc[u][i]);
+                        }
+                    }
+                }
+            }
+            __syncwarp();
+            if (lane < count) {
+                const int pair = int(pairs_of[lane]);
+                __nv_bfloat16* dst = out + size_t(pair) * kN2 + row0;
+                const __nv_bfloat16* src = out_smem + lane * kWideOutStride;
+                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+                *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(src + 8);
+            }
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        int last = 0;
+        if (lane == 0) {
+            last = atomicAdd(&sync[1], 1u) == gridDim.x - 1 ? 1 : 0;
+        }
+        if (__shfl_sync(0xffffffffu, last, 0)) {
+            for (int i = lane; i < num_chunks; i += 32) {
+                sync[2 + i] = 0;
+            }
+            const int meta_words = int(offsetof(ExpertRowsMeta, pair_list) / 4) + (pairs + 1) / 2;
+            uint32_t* meta_u32 = sync + sync_end;
+            for (int i = lane; i < meta_words; i += 32) {
+                meta_u32[i] = 0;
+            }
+            __syncwarp();
+            if (lane == 0) {
+                sync[0] = 0;
+                sync[1] = 0;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(kWarps * 32, 2)
+    expert_mlp_rows_mxfp6_3(const __nv_bfloat16* x, const int32_t* indices, int m,
+                            const uint8_t* w13_lo4, const uint8_t* w13_hi2, const uint8_t* s13,
+                            const uint8_t* w2_lo4, const uint8_t* w2_hi2, const uint8_t* s2,
+                            __nv_bfloat16* act, __nv_bfloat16* out, float gate_softcap,
+                            float up_softcap, uint32_t* sync) {
+    extern __shared__ uint4 ring_all[];
+    expert_mlp_rows_mxfp6_impl<false>(x, indices, m, w13_lo4, w13_hi2, s13, nullptr, nullptr,
+                                      nullptr, w2_lo4, w2_hi2, s2, nullptr, nullptr, nullptr,
+                                      kExperts, act, out, gate_softcap, up_softcap, sync, ring_all);
+}
+
+extern "C" __global__ void __launch_bounds__(kWarps * 32, 2)
+    expert_mlp_rows_split_mxfp6(const __nv_bfloat16* x, const int32_t* indices, int m,
+                                const uint8_t* w13_lo4, const uint8_t* w13_hi2, const uint8_t* s13,
+                                const uint8_t* w13_lo4_host, const uint8_t* w13_hi2_host,
+                                const uint8_t* s13_host, const uint8_t* w2_lo4,
+                                const uint8_t* w2_hi2, const uint8_t* s2,
+                                const uint8_t* w2_lo4_host, const uint8_t* w2_hi2_host,
+                                const uint8_t* s2_host, int gpu_experts, __nv_bfloat16* act,
+                                __nv_bfloat16* out, float gate_softcap, float up_softcap,
+                                uint32_t* sync) {
+    extern __shared__ uint4 ring_all[];
+    expert_mlp_rows_mxfp6_impl<true>(x, indices, m, w13_lo4, w13_hi2, s13, w13_lo4_host,
+                                     w13_hi2_host, s13_host, w2_lo4, w2_hi2, s2, w2_lo4_host,
+                                     w2_hi2_host, s2_host, gpu_experts, act, out, gate_softcap,
+                                     up_softcap, sync, ring_all);
 }
 
 extern "C" __global__ void __launch_bounds__(kWarps * 32, 2)
@@ -2606,161 +3528,26 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
                                  const uint8_t* w2_lo4, const uint8_t* w2_hi2, const uint8_t* s2,
                                  __nv_bfloat16* act, __nv_bfloat16* out, float gate_softcap,
                                  float up_softcap, uint32_t* sync, int sync_end) {
-    using G13 = GeometryMxfp6<kK13>;
-    using G2 = GeometryMxfp6<kK2>;
-    constexpr int kRing = 3;
     extern __shared__ uint4 ring_all[];
-    __shared__ int num_chunks_s;
+    expert_mlp_rows_wide_mxfp6_impl<false>(x, m, w13_lo4, w13_hi2, s13, nullptr, nullptr, nullptr,
+                                           w2_lo4, w2_hi2, s2, nullptr, nullptr, nullptr, kExperts,
+                                           act, out, gate_softcap, up_softcap, sync, sync_end,
+                                           ring_all);
+}
 
-    const int tid = threadIdx.x;
-    const int lane = tid % 32;
-    const int warp = tid / 32;
-    const int g = lane / 4;
-    const int t = lane % 4;
-    const int pairs = m * 8;
-
-    pdl_wait();
-    pdl_trigger();
-    const auto* meta = reinterpret_cast<const ExpertRowsMeta*>(sync + sync_end);
-    if (tid == 0) {
-        num_chunks_s = meta->num_chunks;
-    }
-    __syncthreads();
-
-    const int num_chunks = num_chunks_s;
-    const uint64_t policy = evict_first_policy();
-    uint4* ring = ring_all + warp * kRing * kMxfp6SlotVecs;
-    const int tasks13 = num_chunks * kTiles;
-    const int tasks = 2 * tasks13;
-
-    for (;;) {
-        int task;
-        if (lane == 0) {
-            task = int(atomicAdd(&sync[0], 1u));
-        }
-        task = __shfl_sync(0xffffffffu, task, 0);
-        if (task >= tasks) {
-            break;
-        }
-        const bool up_proj = task < tasks13;
-        const int flat = up_proj ? task : task - tasks13;
-        const int chunk = flat / kTiles;
-        const int row0 = (flat % kTiles) * 16;
-        const ExpertChunk ch = meta->chunks[chunk];
-        const int e = int(ch.expert);
-        const uint16_t* const pairs_of = &meta->pair_list[ch.pstart];
-        const int count = int(ch.count);
-        const int ng = (count + 7) / 8;
-        const __nv_bfloat16* x_ptrs[4];
-#pragma unroll
-        for (int u = 0; u < 4; ++u) {
-            const int idx = u * 8 + g;
-            if (idx < count) {
-                const int pair = int(pairs_of[idx]);
-                x_ptrs[u] = up_proj ? (x + size_t(pair / 8) * kK13) : (act + size_t(pair) * kK2);
-            } else {
-                x_ptrs[u] = nullptr;
-            }
-        }
-        float acc[4][4] = {{0.f, 0.f, 0.f, 0.f},
-                           {0.f, 0.f, 0.f, 0.f},
-                           {0.f, 0.f, 0.f, 0.f},
-                           {0.f, 0.f, 0.f, 0.f}};
-        if (up_proj) {
-            tile_product_wide_mxfp6<kK13, kRing>(
-                w13_lo4 + size_t(e) * kN13 * G13::kRowLo4Bytes,
-                w13_hi2 + size_t(e) * kN13 * G13::kRowHi2Bytes,
-                s13 + size_t(e) * kN13 * G13::kRowScaleBytes, row0, x_ptrs, ng, ring, lane, policy,
-                acc, [] {});
-            __nv_bfloat16* act_smem = reinterpret_cast<__nv_bfloat16*>(ring);
-#pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                if (u < ng) {
-                    const int col_off = u * 8;
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const float gate = acc[u][i];
-                        const float up = __shfl_down_sync(0xffffffffu, gate, 4);
-                        const int column = col_off + 2 * t + (i & 1);
-                        if (g % 2 == 0 && column < count) {
-                            act_smem[column * 8 + (g >> 1) + (i >> 1) * 4] = softcapped_swiglu(
-                                __bfloat162float(__float2bfloat16(gate)),
-                                __bfloat162float(__float2bfloat16(up)), gate_softcap, up_softcap);
-                        }
-                    }
-                }
-            }
-            __syncwarp();
-            if (lane < count) {
-                const int pair = int(pairs_of[lane]);
-                *reinterpret_cast<uint4*>(act + size_t(pair) * kK2 + row0 / 2) =
-                    *reinterpret_cast<const uint4*>(act_smem + lane * 8);
-            }
-            fence_acq_rel_gpu();
-            __syncwarp();
-            if (lane == 0) {
-                atomic_inc_release(&sync[2 + chunk]);
-            }
-        } else {
-            tile_product_wide_mxfp6<kK2, kRing>(
-                w2_lo4 + size_t(e) * kN2 * G2::kRowLo4Bytes,
-                w2_hi2 + size_t(e) * kN2 * G2::kRowHi2Bytes,
-                s2 + size_t(e) * kN2 * G2::kRowScaleBytes, row0, x_ptrs, ng, ring, lane, policy,
-                acc, [&] {
-                    if (lane == 0) {
-                        while (load_acquire(&sync[2 + chunk]) < kTiles) {
-                            __nanosleep(64);
-                        }
-                    }
-                    __syncwarp();
-                });
-            __nv_bfloat16* out_smem = reinterpret_cast<__nv_bfloat16*>(ring);
-            constexpr int kWideOutStride = 24;
-#pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                if (u < ng) {
-                    const int col_off = u * 8;
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int column = col_off + 2 * t + (i & 1);
-                        if (column < count) {
-                            out_smem[column * kWideOutStride + g + (i >> 1) * 8] =
-                                __float2bfloat16(acc[u][i]);
-                        }
-                    }
-                }
-            }
-            __syncwarp();
-            if (lane < count) {
-                const int pair = int(pairs_of[lane]);
-                __nv_bfloat16* dst = out + size_t(pair) * kN2 + row0;
-                const __nv_bfloat16* src = out_smem + lane * kWideOutStride;
-                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
-                *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(src + 8);
-            }
-            __syncwarp();
-        }
-    }
-    __syncthreads();
-    if (warp == 0) {
-        int last = 0;
-        if (lane == 0) {
-            last = atomicAdd(&sync[1], 1u) == gridDim.x - 1 ? 1 : 0;
-        }
-        if (__shfl_sync(0xffffffffu, last, 0)) {
-            for (int i = lane; i < num_chunks; i += 32) {
-                sync[2 + i] = 0;
-            }
-            const int meta_words = int(offsetof(ExpertRowsMeta, pair_list) / 4) + (pairs + 1) / 2;
-            uint32_t* meta_u32 = sync + sync_end;
-            for (int i = lane; i < meta_words; i += 32) {
-                meta_u32[i] = 0;
-            }
-            __syncwarp();
-            if (lane == 0) {
-                sync[0] = 0;
-                sync[1] = 0;
-            }
-        }
-    }
+extern "C" __global__ void __launch_bounds__(kWarps * 32)
+    expert_mlp_rows_wide_split_mxfp6(const __nv_bfloat16* x, int m, const uint8_t* w13_lo4,
+                                     const uint8_t* w13_hi2, const uint8_t* s13,
+                                     const uint8_t* w13_lo4_host, const uint8_t* w13_hi2_host,
+                                     const uint8_t* s13_host, const uint8_t* w2_lo4,
+                                     const uint8_t* w2_hi2, const uint8_t* s2,
+                                     const uint8_t* w2_lo4_host, const uint8_t* w2_hi2_host,
+                                     const uint8_t* s2_host, int gpu_experts, __nv_bfloat16* act,
+                                     __nv_bfloat16* out, float gate_softcap, float up_softcap,
+                                     uint32_t* sync, int sync_end) {
+    extern __shared__ uint4 ring_all[];
+    expert_mlp_rows_wide_mxfp6_impl<true>(x, m, w13_lo4, w13_hi2, s13, w13_lo4_host, w13_hi2_host,
+                                          s13_host, w2_lo4, w2_hi2, s2, w2_lo4_host, w2_hi2_host,
+                                          s2_host, gpu_experts, act, out, gate_softcap, up_softcap,
+                                          sync, sync_end, ring_all);
 }

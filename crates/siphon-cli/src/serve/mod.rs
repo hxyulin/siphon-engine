@@ -41,6 +41,32 @@ const WARMUP: &str = "Explain, step by step, how a hash map handles collisions, 
                       separate chaining with open addressing in terms of memory use, cache \
                       behaviour and worst-case lookup time.";
 
+/// Diverse prose + code prompt (~250 tokens) used once at startup when `--offload-experts`
+/// splits layers across GPU and host memory, to place the hottest routed experts in VRAM.
+const CALIBRATION: &str = "\
+Summarize the trade-offs between lock-free ring buffers, work-stealing queues, and \
+batched message passing in a high-throughput inference server. Include a brief discussion \
+of memory ordering (acquire/release vs sequential consistency), NUMA locality, and tail \
+latency under bursty traffic.
+
+Then review this Rust snippet for correctness and edge cases:
+```rust
+pub fn binary_search_first<T: Ord>(slice: &[T], target: &T) -> Option<usize> {
+    let (mut lo, mut hi) = (0usize, slice.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if &slice[mid] < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo < slice.len() && &slice[lo] == target).then_some(lo)
+}
+```
+Finally, provide a concise SQL query that computes a 7-day rolling average of daily active \
+users grouped by region, handling missing calendar days gracefully.";
+
 /// Waits for SIGTERM or Ctrl-C.
 async fn stop_signal() {
     let ctrl_c = tokio::signal::ctrl_c();
@@ -194,8 +220,19 @@ fn serve(args: Args, process_started: SystemTime) -> anyhow::Result<()> {
     } else {
         Vec::new()
     };
+    let calibrate = if args.backend == Backend::Cuda && args.engine.offload_experts > 0 {
+        vocab
+            .render(
+                &[json!({"role": "user", "content": CALIBRATION})],
+                &[],
+                chat::DEFAULT_EFFORT,
+            )
+            .map_err(|e| anyhow::anyhow!("rendering the calibration prompt: {e}"))?
+    } else {
+        Vec::new()
+    };
     let sampling = request::SamplingDefaults::load(&args.model_dir)?;
-    let engine = engine::start(&args.engine, vocab.stop_ids(), warmup)?;
+    let engine = engine::start(&args.engine, vocab.stop_ids(), warmup, calibrate)?;
     let app = Arc::new(openai::App {
         vocab,
         engine,

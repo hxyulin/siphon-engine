@@ -573,28 +573,57 @@ impl ExpertStage {
         })
     }
 
-    fn stage<'a>(
+    fn stage_split<'a>(
         &self,
         stream: &Arc<CudaStream>,
-        src: experts::ExpertWeights<'a>,
+        src: experts::SplitExpertWeights<'a>,
     ) -> anyhow::Result<StagedExpert<'a>> {
-        let mut weight = self.arena.slice::<u8>(stream, self.off_w, src.weight.len());
-        copy_uva_async(stream, src.weight, &mut weight)?;
-        let mut scales = self.arena.slice::<u8>(stream, self.off_s, src.scales.len());
-        copy_uva_async(stream, src.scales, &mut scales)?;
-        let hi2 = match src.format {
-            experts::ExpertFormat::Mxfp6 { hi2 } => {
-                let mut dst = self.arena.slice::<u8>(stream, self.off_hi2, hi2.len());
-                copy_uva_async(stream, hi2, &mut dst)?;
-                Some(dst)
+        let total_w = src.dev_weight.map_or(0, CudaSlice::len) + src.host_weight.len();
+        let total_s = src.dev_scales.map_or(0, CudaSlice::len) + src.host_scales.len();
+        let mut weight = self.arena.slice::<u8>(stream, self.off_w, total_w);
+        let mut scales = self.arena.slice::<u8>(stream, self.off_s, total_s);
+        if let Some(dw) = src.dev_weight {
+            copy_uva_async(stream, dw, &mut weight.slice_mut(..dw.len()))?;
+            copy_uva_async(stream, src.host_weight, &mut weight.slice_mut(dw.len()..))?;
+        } else {
+            copy_uva_async(stream, src.host_weight, &mut weight)?;
+        }
+        if let Some(ds) = src.dev_scales {
+            copy_uva_async(stream, ds, &mut scales.slice_mut(..ds.len()))?;
+            copy_uva_async(stream, src.host_scales, &mut scales.slice_mut(ds.len()..))?;
+        } else {
+            copy_uva_async(stream, src.host_scales, &mut scales)?;
+        }
+        let (hi2, format) = match src.format {
+            experts::SplitExpertFormat::Nvfp4 {
+                global_scale,
+                scale_base,
+            } => (
+                None,
+                experts::ExpertFormat::Nvfp4 {
+                    global_scale,
+                    scale_base,
+                },
+            ),
+            experts::SplitExpertFormat::Mxfp8 => (None, experts::ExpertFormat::Mxfp8),
+            experts::SplitExpertFormat::Mxfp6 => {
+                let hh = src.host_hi2.context("missing host_hi2 for MXFP6 staging")?;
+                let total_h = src.dev_hi2.map_or(0, CudaSlice::len) + hh.len();
+                let mut dst = self.arena.slice::<u8>(stream, self.off_hi2, total_h);
+                if let Some(dh) = src.dev_hi2 {
+                    copy_uva_async(stream, dh, &mut dst.slice_mut(..dh.len()))?;
+                    copy_uva_async(stream, hh, &mut dst.slice_mut(dh.len()..))?;
+                } else {
+                    copy_uva_async(stream, hh, &mut dst)?;
+                }
+                (Some(dst), experts::ExpertFormat::Mxfp6 { hi2: hh })
             }
-            experts::ExpertFormat::Nvfp4 { .. } | experts::ExpertFormat::Mxfp8 => None,
         };
         Ok(StagedExpert {
             weight,
             scales,
             hi2,
-            format: src.format,
+            format,
             n: src.n,
             k: src.k,
         })
@@ -1568,6 +1597,55 @@ impl Model {
     /// Appends to slot 0 from its current position using the model's [`Self::sampling`]
     /// parameters. It advances [`Self::position`] by `tokens.len()` so [`Self::step`]
     /// can continue. Set `chunk` between 1 and [`MAX_PREFILL_CHUNK`].
+    /// Whether any routed-expert layer splits its experts between GPU memory and host RAM.
+    #[must_use]
+    pub fn has_split_offloaded_experts(&self) -> bool {
+        self.ctx.weights.has_split_offloaded_experts()
+    }
+
+    /// Runs a short prefill pass over `tokens` to observe empirical expert routing counts on
+    /// split-offloaded layers, then rebalances hot/cold experts in place across GPU and host
+    /// buffers so the most frequently selected experts reside in VRAM.
+    ///
+    /// Returns the total number of experts promoted from host RAM into GPU VRAM across all
+    /// split layers (or `0` if no layer is split-offloaded or `tokens` is empty). Leaves the
+    /// model reset to position 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the calibration prefill, weight rebalance, or model reset fails.
+    pub fn calibrate_offloaded_experts(
+        &mut self,
+        tokens: &[u32],
+        chunk: usize,
+    ) -> anyhow::Result<usize> {
+        if !self.has_split_offloaded_experts() || tokens.is_empty() {
+            return Ok(0);
+        }
+        self.reset()?;
+        let n_layers = self.ctx.weights.layers.len();
+        *self.ctx.route_counts.borrow_mut() = Some(vec![[0u32; 128]; n_layers]);
+        let prefill_res = self.prefill_chunks(
+            tokens,
+            chunk.clamp(1, MAX_PREFILL_CHUNK),
+            PrefillLogits::Last,
+            None,
+            None,
+        );
+        let counts = self.ctx.route_counts.borrow_mut().take();
+        prefill_res?;
+        let promoted = if let Some(counts) = counts {
+            self.ctx
+                .weights
+                .rebalance_offloaded_experts(&self.ctx.stream, &counts)?
+        } else {
+            0
+        };
+        self.reset()?;
+        Ok(promoted)
+    }
+
+    /// Prefills `tokens` in chunks of `chunk` rows and returns the greedy next token.
     ///
     /// # Errors
     ///
@@ -4350,13 +4428,7 @@ impl Ctx {
         // quantization directly into the MLP RMSNorm epilogue (writing both BF16 `p.mlp_x`
         // for the router and quantized `p.moe.quantized` for `w13`).
         let w13_quant = (!p.moe.invariant && self.expert_activations != ExpertActivations::Bf16)
-            .then(|| {
-                let (w13, _) = self.expert_weights(w);
-                experts::expert_quant_format(
-                    w13.format,
-                    self.expert_activations == ExpertActivations::Fp8,
-                )
-            });
+            .then(|| self.expert_quant_format(w));
         // The post-attention conv and residual add run inside the MLP's depth attention.
         // Without message gates, its output goes straight to the router input after the
         // MLP norm; with them, the gate normalizes its output into the router input.
@@ -4527,10 +4599,7 @@ impl Ctx {
         let use_f16_combine = fuse_w2_combine
             && crate::BLOCK_SCALED_MMA
             && self.expert_activations != ExpertActivations::Bf16
-            && !matches!(
-                self.expert_weights(w).1.format,
-                experts::ExpertFormat::Mxfp6 { .. }
-            );
+            && !Self::expert_is_mxfp6(w);
         self.moe_block_rows(
             w,
             &mut p.moe,
@@ -6663,8 +6732,7 @@ impl Ctx {
                     m,
                     self.moe_pruning,
                 )?;
-                let (w13, w2) = self.expert_weights(w);
-                let host = w.experts.is_host();
+                let split = self.expert_weights_split(w);
                 let experts_scratch = t
                     .experts
                     .as_mut()
@@ -6677,17 +6745,19 @@ impl Ctx {
                     experts_scratch,
                 )?;
                 {
-                    let staged = if host {
+                    let staged = if let Some((w13_s, _)) = split {
                         Some(
                             t.stage
                                 .as_ref()
                                 .context("expert staging buffer missing for offloaded layer")?
-                                .stage(&self.stream, w13)?,
+                                .stage_split(&self.stream, w13_s)?,
                         )
                     } else {
                         None
                     };
-                    let w13_dev = staged.as_ref().map_or(w13, StagedExpert::weights);
+                    let w13_dev = staged
+                        .as_ref()
+                        .map_or_else(|| self.expert_weights(w).0, StagedExpert::weights);
                     experts.expert_matmul_swiglu_grouped(
                         &self.stream,
                         &rows(x, m, hidden),
@@ -6698,17 +6768,19 @@ impl Ctx {
                         cfg.mlp_up_softcap,
                     )?;
                 }
-                let staged = if host {
+                let staged = if let Some((_, w2_s)) = split {
                     Some(
                         t.stage
                             .as_ref()
                             .context("expert staging buffer missing for offloaded layer")?
-                            .stage(&self.stream, w2)?,
+                            .stage_split(&self.stream, w2_s)?,
                     )
                 } else {
                     None
                 };
-                let w2_dev = staged.as_ref().map_or(w2, StagedExpert::weights);
+                let w2_dev = staged
+                    .as_ref()
+                    .map_or_else(|| self.expert_weights(w).1, StagedExpert::weights);
                 return experts.expert_matmul_grouped(
                     &self.stream,
                     &rows(&t.act, m, top_k * width),
@@ -6729,6 +6801,20 @@ impl Ctx {
                 m,
                 self.moe_pruning,
             )?;
+            if let Some((w13, w2)) = self.expert_weights_split(w) {
+                return self.kernels.experts_rows.expert_mlp_rows_split(
+                    &self.stream,
+                    &rows(x, m, hidden),
+                    &rows(&t.indices, m, top_k),
+                    &w13,
+                    &w2,
+                    &mut rows_mut(&mut t.act, m, top_k * width),
+                    &mut rows_mut(&mut t.down, m, top_k * hidden),
+                    &mut t.expert_sync,
+                    cfg.mlp_gate_softcap,
+                    cfg.mlp_up_softcap,
+                );
+            }
             let (w13, w2) = self.expert_weights(w);
             return self.kernels.experts_rows.expert_mlp_rows(
                 &self.stream,
@@ -6760,8 +6846,25 @@ impl Ctx {
             m,
             self.moe_pruning,
         )?;
-        let (w13, w2) = self.expert_weights(w);
-        let host = w.experts.is_host();
+        if w.experts.is_split()
+            && let Some(counts) = self.route_counts.borrow_mut().as_mut()
+            && let Some(layer_idx) = self
+                .weights
+                .layers
+                .iter()
+                .position(|lw| std::ptr::eq(lw, w))
+            && let Some(dst) = counts.get_mut(layer_idx)
+        {
+            let host_idx = self.stream.clone_dtoh(&rows(&t.indices, m, top_k))?;
+            for &e in &host_idx {
+                if let Ok(ei) = usize::try_from(e)
+                    && ei < dst.len()
+                {
+                    dst[ei] = dst[ei].saturating_add(1);
+                }
+            }
+        }
+        let split = self.expert_weights_split(w);
         let stage = t.stage.as_ref();
         let experts_scratch = t
             .experts
@@ -6777,52 +6880,51 @@ impl Ctx {
             .context("prefill quantized scratch missing")?;
         self.group_rows(&rows(&t.indices, m, top_k), experts_scratch, m)?;
         let use_quant = self.expert_activations != ExpertActivations::Bf16;
-        if crate::BLOCK_SCALED_MMA
-            && use_quant
-            && !matches!(w13.format, experts::ExpertFormat::Mxfp6 { .. })
-        {
+        if crate::BLOCK_SCALED_MMA && use_quant && !Self::expert_is_mxfp6(w) {
             let experts = &self.kernels.experts;
             let stream = &self.stream;
-            if !w13_prequantized {
-                if self.expert_activations == ExpertActivations::Fp8 {
-                    if crate::BLOCK_SCALED_MMA {
-                        experts.quantize_rows_fp8(
-                            stream,
-                            &rows(x, m, hidden),
-                            w13.k,
-                            w13.format,
-                            quantized_in,
-                        )?;
-                    } else {
-                        experts.quantize_rows_fp8_per_row(
-                            stream,
-                            &rows(x, m, hidden),
-                            w13.k,
-                            w13.format,
-                            quantized_in,
-                        )?;
-                    }
-                } else {
-                    experts.quantize_rows(
-                        stream,
-                        &rows(x, m, hidden),
-                        w13.k,
-                        w13.format,
-                        quantized_in,
-                    )?;
-                }
-            }
             {
-                let staged = if host {
+                let staged = if let Some((w13_s, _)) = split {
                     Some(
                         stage
                             .context("expert staging buffer missing for offloaded layer")?
-                            .stage(stream, w13)?,
+                            .stage_split(stream, w13_s)?,
                     )
                 } else {
                     None
                 };
-                let w13_dev = staged.as_ref().map_or(w13, StagedExpert::weights);
+                let w13_dev = staged
+                    .as_ref()
+                    .map_or_else(|| self.expert_weights(w).0, StagedExpert::weights);
+                if !w13_prequantized {
+                    if self.expert_activations == ExpertActivations::Fp8 {
+                        if crate::BLOCK_SCALED_MMA {
+                            experts.quantize_rows_fp8(
+                                stream,
+                                &rows(x, m, hidden),
+                                w13_dev.k,
+                                w13_dev.format,
+                                quantized_in,
+                            )?;
+                        } else {
+                            experts.quantize_rows_fp8_per_row(
+                                stream,
+                                &rows(x, m, hidden),
+                                w13_dev.k,
+                                w13_dev.format,
+                                quantized_in,
+                            )?;
+                        }
+                    } else {
+                        experts.quantize_rows(
+                            stream,
+                            &rows(x, m, hidden),
+                            w13_dev.k,
+                            w13_dev.format,
+                            quantized_in,
+                        )?;
+                    }
+                }
                 experts.expert_matmul_quantized_swiglu_quant_grouped(
                     stream,
                     quantized_in,
@@ -6833,16 +6935,18 @@ impl Ctx {
                     cfg.mlp_up_softcap,
                 )?;
             }
-            let staged = if host {
+            let staged = if let Some((_, w2_s)) = split {
                 Some(
                     stage
                         .context("expert staging buffer missing for offloaded layer")?
-                        .stage(stream, w2)?,
+                        .stage_split(stream, w2_s)?,
                 )
             } else {
                 None
             };
-            let w2_dev = staged.as_ref().map_or(w2, StagedExpert::weights);
+            let w2_dev = staged
+                .as_ref()
+                .map_or_else(|| self.expert_weights(w).1, StagedExpert::weights);
             if combine {
                 let combined_f16 = t
                     .combined_f16
@@ -6871,16 +6975,18 @@ impl Ctx {
             (&mut t.act, &mut t.down)
         };
         {
-            let staged = if host {
+            let staged = if let Some((w13_s, _)) = split {
                 Some(
                     stage
                         .context("expert staging buffer missing for offloaded layer")?
-                        .stage(&self.stream, w13)?,
+                        .stage_split(&self.stream, w13_s)?,
                 )
             } else {
                 None
             };
-            let w13_dev = staged.as_ref().map_or(w13, StagedExpert::weights);
+            let w13_dev = staged
+                .as_ref()
+                .map_or_else(|| self.expert_weights(w).0, StagedExpert::weights);
             self.moe_rows(
                 &rows(x, m, hidden),
                 &w13_dev,
@@ -6891,16 +6997,18 @@ impl Ctx {
                 quantized_in,
             )?;
         }
-        let staged = if host {
+        let staged = if let Some((_, w2_s)) = split {
             Some(
                 stage
                     .context("expert staging buffer missing for offloaded layer")?
-                    .stage(&self.stream, w2)?,
+                    .stage_split(&self.stream, w2_s)?,
             )
         } else {
             None
         };
-        let w2_dev = staged.as_ref().map_or(w2, StagedExpert::weights);
+        let w2_dev = staged
+            .as_ref()
+            .map_or_else(|| self.expert_weights(w).1, StagedExpert::weights);
         if combine {
             let experts = &self.kernels.experts;
             let stream = &self.stream;
@@ -7678,13 +7786,7 @@ impl Ctx {
             )?;
         }
         let w13_quant = (!p.moe.invariant && self.expert_activations != ExpertActivations::Bf16)
-            .then(|| {
-                let (w13, _) = self.expert_weights(layer_w);
-                experts::expert_quant_format(
-                    w13.format,
-                    self.expert_activations == ExpertActivations::Fp8,
-                )
-            });
+            .then(|| self.expert_quant_format(layer_w));
         if gates.is_none()
             && let Some(qfmt) = w13_quant
         {
@@ -8810,13 +8912,7 @@ impl Ctx {
 
         // MLP depth attention + optional message gate once across all `m` rows.
         let w13_quant = (!p.moe.invariant && self.expert_activations != ExpertActivations::Bf16)
-            .then(|| {
-                let (w13, _) = self.expert_weights(layer_w);
-                experts::expert_quant_format(
-                    w13.format,
-                    self.expert_activations == ExpertActivations::Fp8,
-                )
-            });
+            .then(|| self.expert_quant_format(layer_w));
         if gates.is_none()
             && let Some(qfmt) = w13_quant
         {

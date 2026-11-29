@@ -622,7 +622,12 @@ impl Engine {
 }
 
 #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
-pub fn start(_options: &Options, _stop: Vec<u32>, _warmup: Vec<u32>) -> anyhow::Result<Engine> {
+pub fn start(
+    _options: &Options,
+    _stop: Vec<u32>,
+    _warmup: Vec<u32>,
+    _calibrate: Vec<u32>,
+) -> anyhow::Result<Engine> {
     anyhow::bail!("the engine requires Linux with CUDA or Apple Silicon macOS with MLX")
 }
 
@@ -796,7 +801,12 @@ mod cuda {
     /// Loads the model on a new thread, prices the verify widths on `warmup` (a prompt
     /// of at least 32 tokens), and returns once the thread takes jobs. `stop` holds the
     /// ids that end a turn.
-    pub fn start(options: &Options, stop: Vec<u32>, warmup: Vec<u32>) -> anyhow::Result<Engine> {
+    pub fn start(
+        options: &Options,
+        stop: Vec<u32>,
+        warmup: Vec<u32>,
+        calibrate: Vec<u32>,
+    ) -> anyhow::Result<Engine> {
         anyhow::ensure!(warmup.len() >= 32, "the warmup prompt is too short");
         // Each submission holds at least one job, so the channel never holds more
         // submissions than `Load::reserve` lets wait.
@@ -808,7 +818,7 @@ mod cuda {
         let engine_control = std::sync::Arc::clone(&control);
         thread::Builder::new()
             .name("engine".to_owned())
-            .spawn(move || match load(&options, &warmup) {
+            .spawn(move || match load(&options, &warmup, &calibrate) {
                 Ok((model, speculator, tower, capacity, check)) => {
                     if let Some(pool) = model.kv_pool() {
                         let _ = engine_control.kv_pool.set(pool.usage());
@@ -995,6 +1005,7 @@ mod cuda {
     fn load(
         options: &Options,
         warmup: &[u32],
+        calibrate: &[u32],
     ) -> anyhow::Result<(Model, Speculator, Tower, usize, MemoryCheck)> {
         let started = Instant::now();
         let config = TextConfig::load(&options.model_dir)?;
@@ -1137,6 +1148,26 @@ mod cuda {
         speculator.set_prefill_chunk(chunk)?;
         let tower = load_tower(options, &gpu, &checkpoint)?;
         log!("loaded in {:.1} s", started.elapsed().as_secs_f64());
+
+        // Calibrate hot/cold expert placement on split-offloaded layers before pricing verify
+        // widths, so the adaptive width policy measures the calibrated PCIe latency.
+        if model.has_split_offloaded_experts() {
+            let cal_src = if calibrate.is_empty() {
+                warmup
+            } else {
+                calibrate
+            };
+            let cal_len = cal_src.len().min(slot_capacity.saturating_sub(1));
+            if cal_len > 0 {
+                let cal_started = Instant::now();
+                let promoted = model.calibrate_offloaded_experts(&cal_src[..cal_len], chunk)?;
+                log!(
+                    "calibrated offloaded experts on {cal_len} tokens: promoted {promoted} \
+                     experts into VRAM in {:.2} s",
+                    cal_started.elapsed().as_secs_f64(),
+                );
+            }
+        }
 
         // Price each width at the warmup prompt, which also captures the graphs.
         model.reset()?;

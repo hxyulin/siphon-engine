@@ -23,7 +23,9 @@ use half::bf16;
 use crate::{
     DeviceIn, DeviceOut,
     gpu::{KernelArgs, cubin, load_module},
-    ops::experts::{ExpertFormat, ExpertWeights},
+    ops::experts::{
+        ExpertFormat, ExpertWeights, SplitExpertFormat, SplitExpertWeights, push_split_weight_args,
+    },
 };
 
 /// Most rows one call takes.
@@ -108,6 +110,14 @@ pub struct ExpertsRows {
     mxfp6_multi_blocks: usize,
     mxfp6_wide: CudaFunction,
     mxfp6_wide_blocks: usize,
+    /// Split/offloaded single-group (`m <= 8`) and wide (`m > 8`) kernels using `ld.global`
+    /// for host-mapped experts (`0 = nvfp4`, `1 = mxfp8`, `2 = nvfp4_s4`, `3 = mxfp6`).
+    split_kernels: [CudaFunction; 4],
+    split_blocks: [usize; 4],
+    wide_split_kernels: [CudaFunction; 4],
+    wide_split_blocks: [usize; 4],
+    /// Multiprocessor count for capping PCIe-bound offload grid sizes.
+    sms: usize,
 }
 
 impl ExpertsRows {
@@ -130,6 +140,10 @@ impl ExpertsRows {
     ///
     /// Returns an error if a CUDA module or kernel cannot load or its launch attributes
     /// cannot be queried or set.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads all format variants and split/wide kernel tables"
+    )]
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "experts_rows", cubin!("experts_rows"))?;
         let sms = usize::try_from(
@@ -184,6 +198,22 @@ impl ExpertsRows {
             load("expert_mlp_rows_multi_mxfp6_3", smem_mxfp6(RINGS[0]))?;
         let (mxfp6_wide, mxfp6_wide_blocks) =
             load("expert_mlp_rows_wide_mxfp6_3", smem_mxfp6(RINGS[0]))?;
+        let (split_nvfp4, split_nvfp4_blocks) =
+            load("expert_mlp_rows_split_nvfp4", smem(RINGS[0]))?;
+        let (split_mxfp8, split_mxfp8_blocks) =
+            load("expert_mlp_rows_split_mxfp8", smem(RINGS[0]))?;
+        let (split_nvfp4_s4, split_nvfp4_s4_blocks) =
+            load("expert_mlp_rows_split_nvfp4_s4", smem_s4(RINGS[0]))?;
+        let (split_mxfp6, split_mxfp6_blocks) =
+            load("expert_mlp_rows_split_mxfp6", smem_mxfp6(RINGS[0]))?;
+        let (wide_split_nvfp4, wide_split_nvfp4_blocks) =
+            load("expert_mlp_rows_wide_split_nvfp4", smem(RINGS[0]))?;
+        let (wide_split_mxfp8, wide_split_mxfp8_blocks) =
+            load("expert_mlp_rows_wide_split_mxfp8", smem(RINGS[0]))?;
+        let (wide_split_nvfp4_s4, wide_split_nvfp4_s4_blocks) =
+            load("expert_mlp_rows_wide_split_nvfp4_s4", smem_s4(RINGS[0]))?;
+        let (wide_split_mxfp6, wide_split_mxfp6_blocks) =
+            load("expert_mlp_rows_wide_split_mxfp6", smem_mxfp6(RINGS[0]))?;
         Ok(Self {
             kernels: [shallow, deep],
             blocks: [shallow_blocks, deep_blocks],
@@ -208,6 +238,26 @@ impl ExpertsRows {
             mxfp6_multi_blocks,
             mxfp6_wide,
             mxfp6_wide_blocks,
+            split_kernels: [split_nvfp4, split_mxfp8, split_nvfp4_s4, split_mxfp6],
+            split_blocks: [
+                split_nvfp4_blocks,
+                split_mxfp8_blocks,
+                split_nvfp4_s4_blocks,
+                split_mxfp6_blocks,
+            ],
+            wide_split_kernels: [
+                wide_split_nvfp4,
+                wide_split_mxfp8,
+                wide_split_nvfp4_s4,
+                wide_split_mxfp6,
+            ],
+            wide_split_blocks: [
+                wide_split_nvfp4_blocks,
+                wide_split_mxfp8_blocks,
+                wide_split_nvfp4_s4_blocks,
+                wide_split_mxfp6_blocks,
+            ],
+            sms,
         })
     }
 
@@ -491,6 +541,164 @@ impl ExpertsRows {
         // with the ring's shared memory, which the kernel's waits need. The kernel reads nothing
         // before `pdl_wait`.
         unsafe { args.launch_pdl(stream, kernel, config) }
+    }
+
+    /// Split/offloaded form of [`Self::expert_mlp_rows`] for layers with `0 <= gpu_experts < 128`:
+    /// GPU-resident experts (`e < gpu_experts`) stream via `cp.async`, and host-mapped experts
+    /// (`e >= gpu_experts`) stream via `ld.global` (`tile_product[_wide]_host`) with PCIe-optimal
+    /// grid concurrency (~24 GB/s PCIe 4.0 / ~51 GB/s PCIe 5.0).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "the MLP's inputs, validation, and split inline/wide launch"
+    )]
+    pub fn expert_mlp_rows_split(
+        &self,
+        stream: &CudaStream,
+        x: &impl DeviceIn<bf16>,
+        indices: &impl DeviceIn<i32>,
+        w13: &SplitExpertWeights<'_>,
+        w2: &SplitExpertWeights<'_>,
+        act: &mut impl DeviceOut<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        sync: &mut impl DeviceOut<u32>,
+        gate_softcap: f32,
+        up_softcap: f32,
+    ) -> anyhow::Result<()> {
+        let (x, indices, mut act, mut out, mut sync) = (
+            x.view(),
+            indices.view(),
+            act.view_mut(),
+            out.view_mut(),
+            sync.view_mut(),
+        );
+        ensure!(
+            indices.len().is_multiple_of(SLOTS),
+            "indices has {} ids, not whole rows of {SLOTS}",
+            indices.len()
+        );
+        let m = indices.len() / SLOTS;
+        ensure!(
+            (1..=MAX_ROWS).contains(&m),
+            "{m} rows, expected 1 to {MAX_ROWS}"
+        );
+        ensure!(
+            x.len() == m * K13 && act.len() == m * SLOTS * K2 && out.len() == m * SLOTS * N2,
+            "expert_mlp_rows_split buffer shape mismatch"
+        );
+        let groups = (m * SLOTS).min(EXPERTS) + m;
+        let sync_needed = Self::sync_len(m);
+        ensure!(
+            sync.len() >= sync_needed,
+            "sync has {} words, expected at least {sync_needed}",
+            sync.len()
+        );
+        ensure!(
+            w13.k == K13 && w13.n == 2 * K2 && w2.k == K2 && w2.n == N2,
+            "expert_mlp_rows_split weight shape mismatch"
+        );
+        w13.check()?;
+        w2.check()?;
+        let format = match (w13.format, w2.format) {
+            (
+                SplitExpertFormat::Nvfp4 {
+                    scale_base: None, ..
+                },
+                SplitExpertFormat::Nvfp4 {
+                    scale_base: None, ..
+                },
+            ) => 0,
+            (SplitExpertFormat::Mxfp8, SplitExpertFormat::Mxfp8) => 1,
+            (
+                SplitExpertFormat::Nvfp4 {
+                    scale_base: Some(_),
+                    ..
+                },
+                SplitExpertFormat::Nvfp4 {
+                    scale_base: Some(_),
+                    ..
+                },
+            ) => 2,
+            (SplitExpertFormat::Mxfp6, SplitExpertFormat::Mxfp6) => 3,
+            _ => anyhow::bail!("w13 and w2 must share a format"),
+        };
+        ensure!(
+            w13.total_experts == EXPERTS
+                && w2.total_experts == EXPERTS
+                && w13.gpu_experts == w2.gpu_experts,
+            "expert_mlp_rows_split requires {EXPERTS} experts and matching gpu_experts"
+        );
+        let smem_bytes = match format {
+            2 => smem_s4(RINGS[0]),
+            3 => smem_mxfp6(RINGS[0]),
+            _ => smem(RINGS[0]),
+        };
+        let pcie_cap = if w13.gpu_experts == 0 {
+            (self.sms / 2).max(1)
+        } else {
+            self.sms.max(1)
+        };
+
+        if m > INLINE_MAX_ROWS {
+            let sync_end = i32::try_from((2 + groups).next_multiple_of(2))?;
+            let mut gargs = KernelArgs::default();
+            gargs
+                .ptr(&indices, stream)
+                .i32(i32::try_from(m)?)
+                .i32(WIDE_BF16_CHUNK_CAP)
+                .ptr_mut(&mut sync, stream)
+                .i32(sync_end);
+            let gcfg = LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (u32::try_from(WARPS * 32)?, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: `expert_group_rows` writes metadata into `sync + sync_end` after `pdl_wait`.
+            unsafe { gargs.launch_pdl(stream, &self.group, gcfg) }?;
+
+            let mut args = KernelArgs::default();
+            args.ptr(&x, stream).i32(i32::try_from(m)?);
+            push_split_weight_args(&mut args, w13, stream);
+            push_split_weight_args(&mut args, w2, stream);
+            args.i32(i32::try_from(w13.gpu_experts)?)
+                .ptr_mut(&mut act, stream)
+                .ptr_mut(&mut out, stream)
+                .f32(gate_softcap)
+                .f32(up_softcap)
+                .ptr_mut(&mut sync, stream)
+                .i32(sync_end);
+            let grid_blocks = pcie_cap.min(self.wide_split_blocks[format]);
+            let config = LaunchConfig {
+                grid_dim: (u32::try_from(grid_blocks).context("grid")?, 1, 1),
+                block_dim: (u32::try_from(WARPS * 32)?, 1, 1),
+                shared_mem_bytes: u32::try_from(smem_bytes)?,
+            };
+            // SAFETY: arguments match `expert_mlp_rows_wide_split_*`; metadata was written by
+            // `expert_group_rows` before `pdl_wait`, and all blocks fit on the GPU at once.
+            return unsafe { args.launch_pdl(stream, &self.wide_split_kernels[format], config) };
+        }
+
+        let mut args = KernelArgs::default();
+        args.ptr(&x, stream)
+            .ptr(&indices, stream)
+            .i32(i32::try_from(m)?);
+        push_split_weight_args(&mut args, w13, stream);
+        push_split_weight_args(&mut args, w2, stream);
+        args.i32(i32::try_from(w13.gpu_experts)?)
+            .ptr_mut(&mut act, stream)
+            .ptr_mut(&mut out, stream)
+            .f32(gate_softcap)
+            .f32(up_softcap)
+            .ptr_mut(&mut sync, stream);
+        let grid_blocks = pcie_cap.min(self.split_blocks[format]);
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(grid_blocks).context("grid")?, 1, 1),
+            block_dim: (u32::try_from(WARPS * 32)?, 1, 1),
+            shared_mem_bytes: u32::try_from(smem_bytes)?,
+        };
+        // SAFETY: arguments match `expert_mlp_rows_split_*`; all pointers and lengths are checked
+        // above, all blocks fit on the GPU at once, and the kernel reads nothing before `pdl_wait`.
+        unsafe { args.launch_pdl(stream, &self.split_kernels[format], config) }
     }
 }
 

@@ -38,7 +38,7 @@ use siphon::{KvQuant, TextConfig};
 use crate::{
     DeviceIn, Gpu,
     ops::{
-        Products,
+        Products, QuantFormat,
         attention::{
             self, Attention, AttentionScratch, DecodeStep, KvCache, KvData, KvFormat, KvRounding,
             MIN_SPLIT_SLOTS, ONE_TILE_SPLIT_SLOTS, RingSlab,
@@ -541,6 +541,9 @@ struct Ctx {
     prefetch_tb_per_s: f32,
     /// Paced L2 prefetch rate in TB/s for multi-row FP8 verify/batch passes.
     prefetch_rows_tb_per_s: f32,
+    /// Optional per-layer routing frequency accumulator enabled only during
+    /// [`Model::calibrate_offloaded_experts`] (`None` on every normal forward pass).
+    route_counts: std::cell::RefCell<Option<Vec<[u32; 128]>>>,
 }
 
 impl std::fmt::Debug for Model {
@@ -841,6 +844,7 @@ impl Model {
                 lm_head_prefetch_bytes,
                 prefetch_tb_per_s,
                 prefetch_rows_tb_per_s,
+                route_counts: std::cell::RefCell::new(None),
             },
             passes,
             rounded_below: 0,
@@ -3224,29 +3228,143 @@ impl Ctx {
             self.moe_pruning,
         )?;
 
-        let (w13, w2) = self.expert_weights(w);
-        self.kernels.experts.expert_mlp(
-            &self.stream,
-            x,
-            &t.indices,
-            &w13,
-            &w2,
-            &mut t.act,
-            &mut t.down,
-            &mut t.mlp_sync,
-            cfg.mlp_gate_softcap,
-            cfg.mlp_up_softcap,
-            end.map(|(conv_state, residual, hidden)| MoeEnd {
-                weights: &t.weights,
-                conv_weight: &w.post_mlp_conv,
-                conv_state,
-                residual,
-                hidden,
-            }),
-        )
+        let end = end.map(|(conv_state, residual, hidden)| MoeEnd {
+            weights: &t.weights,
+            conv_weight: &w.post_mlp_conv,
+            conv_state,
+            residual,
+            hidden,
+        });
+        if let Some((w13, w2)) = self.expert_weights_split(w) {
+            self.kernels.experts.expert_mlp_split(
+                &self.stream,
+                x,
+                &t.indices,
+                &w13,
+                &w2,
+                &mut t.act,
+                &mut t.down,
+                &mut t.mlp_sync,
+                cfg.mlp_gate_softcap,
+                cfg.mlp_up_softcap,
+                end,
+            )
+        } else {
+            let (w13, w2) = self.expert_weights(w);
+            self.kernels.experts.expert_mlp(
+                &self.stream,
+                x,
+                &t.indices,
+                &w13,
+                &w2,
+                &mut t.act,
+                &mut t.down,
+                &mut t.mlp_sync,
+                cfg.mlp_gate_softcap,
+                cfg.mlp_up_softcap,
+                end,
+            )
+        }
     }
 
-    /// The layer's `w13` and `w2` expert projections as the expert kernels take them.
+    /// Whether `w`'s experts use MXFP6 storage.
+    fn expert_is_mxfp6(w: &LayerWeights) -> bool {
+        matches!(w.experts.format, ExpertFormat::Mxfp6 { .. })
+    }
+
+    /// The [`QuantFormat`] a fused norm-quant epilogue writes for `w`'s `w13` expert weights.
+    fn expert_quant_format(&self, w: &LayerWeights) -> QuantFormat {
+        let fp8 = self.expert_activations == ExpertActivations::Fp8;
+        match (&w.experts.format, fp8) {
+            (ExpertFormat::Nvfp4 { .. }, false) => QuantFormat::Nvfp4,
+            (ExpertFormat::Nvfp4 { .. }, true) => QuantFormat::Mxfp8Paired,
+            (ExpertFormat::Mxfp8 | ExpertFormat::Mxfp6 { .. }, _) => QuantFormat::Mxfp8,
+        }
+    }
+
+    /// Split/offloaded `w13` and `w2` views when `w` has any experts in mapped host RAM
+    /// (`0 <= gpu_experts < total_experts`), or `None` when all experts reside on GPU.
+    fn expert_weights_split<'a>(
+        &self,
+        w: &'a LayerWeights,
+    ) -> Option<(
+        experts::SplitExpertWeights<'a>,
+        experts::SplitExpertWeights<'a>,
+    )> {
+        let e = &w.experts;
+        if !e.is_host() {
+            return None;
+        }
+        let (hidden, width) = (self.config.hidden_size, self.config.intermediate_size);
+        let total = self.config.n_routed_experts;
+        let (w13_format, w2_format, w13_dev_hi2, w13_host_hi2, w2_dev_hi2, w2_host_hi2) =
+            match &e.format {
+                ExpertFormat::Nvfp4 {
+                    w13_global_scale,
+                    w2_global_scale,
+                    w13_scale_base,
+                    w2_scale_base,
+                } => (
+                    experts::SplitExpertFormat::Nvfp4 {
+                        global_scale: w13_global_scale,
+                        scale_base: w13_scale_base.as_ref(),
+                    },
+                    experts::SplitExpertFormat::Nvfp4 {
+                        global_scale: w2_global_scale,
+                        scale_base: w2_scale_base.as_ref(),
+                    },
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                ExpertFormat::Mxfp8 => (
+                    experts::SplitExpertFormat::Mxfp8,
+                    experts::SplitExpertFormat::Mxfp8,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 } => (
+                    experts::SplitExpertFormat::Mxfp6,
+                    experts::SplitExpertFormat::Mxfp6,
+                    w13_hi2.device_slice(),
+                    w13_hi2.host_slice(),
+                    w2_hi2.device_slice(),
+                    w2_hi2.host_slice(),
+                ),
+            };
+        let w13 = experts::SplitExpertWeights {
+            format: w13_format,
+            dev_weight: e.w13.device_slice(),
+            dev_scales: e.w13_scale.device_slice(),
+            dev_hi2: w13_dev_hi2,
+            host_weight: e.w13.host_slice()?,
+            host_scales: e.w13_scale.host_slice()?,
+            host_hi2: w13_host_hi2,
+            gpu_experts: e.gpu_experts,
+            total_experts: total,
+            n: 2 * width,
+            k: hidden,
+        };
+        let w2 = experts::SplitExpertWeights {
+            format: w2_format,
+            dev_weight: e.w2.device_slice(),
+            dev_scales: e.w2_scale.device_slice(),
+            dev_hi2: w2_dev_hi2,
+            host_weight: e.w2.host_slice()?,
+            host_scales: e.w2_scale.host_slice()?,
+            host_hi2: w2_host_hi2,
+            gpu_experts: e.gpu_experts,
+            total_experts: total,
+            n: hidden,
+            k: width,
+        };
+        Some((w13, w2))
+    }
+
+    /// The layer's all-GPU `w13` and `w2` expert projections as the expert kernels take them.
     fn expert_weights<'a>(
         &self,
         w: &'a LayerWeights,

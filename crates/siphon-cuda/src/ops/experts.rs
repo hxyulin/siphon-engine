@@ -260,6 +260,158 @@ impl ExpertFormat<'_> {
     }
 }
 
+/// Quantization format of a split/offloaded expert projection (`0 <= gpu_experts < experts`).
+#[derive(Debug, Clone, Copy)]
+pub enum SplitExpertFormat<'a> {
+    /// E2M1 weights, E4M3 or 4-bit offset scales, and GPU-resident F32 global scales (`[experts]`).
+    Nvfp4 {
+        /// One outer scale per expert (`[experts]`), always GPU-resident.
+        global_scale: &'a CudaSlice<f32>,
+        /// Optional per-row E4M3 base bytes (`[experts, n]`), always GPU-resident.
+        scale_base: Option<&'a CudaSlice<u8>>,
+    },
+    /// E4M3 weights and E8M0 scales.
+    Mxfp8,
+    /// Two-plane MXFP6 E2M3 (`weight` = `lo4`, `hi2` = 2-bit exponent plane).
+    Mxfp6,
+}
+
+impl SplitExpertFormat<'_> {
+    fn index(self) -> usize {
+        match self {
+            Self::Nvfp4 {
+                scale_base: None, ..
+            } => 0,
+            Self::Mxfp8 => 1,
+            Self::Nvfp4 {
+                scale_base: Some(_),
+                ..
+            } => 2,
+            Self::Mxfp6 => 3,
+        }
+    }
+
+    fn row_bytes(self, k: usize) -> usize {
+        match self {
+            Self::Nvfp4 { .. } | Self::Mxfp6 => k / 2,
+            Self::Mxfp8 => k,
+        }
+    }
+
+    fn scale_bytes_per_row(self, k: usize) -> usize {
+        match self {
+            Self::Nvfp4 {
+                scale_base: None, ..
+            } => k / 16,
+            Self::Nvfp4 {
+                scale_base: Some(_),
+                ..
+            }
+            | Self::Mxfp8
+            | Self::Mxfp6 => k / 32,
+        }
+    }
+
+    fn matvec_block_rows(self, k: usize) -> usize {
+        let chunk_values = match self {
+            Self::Nvfp4 { .. } | Self::Mxfp6 => 32,
+            Self::Mxfp8 => 16,
+        };
+        MATVEC_WARPS * 32 * MATVEC_CHUNKS * chunk_values / k
+    }
+}
+
+/// One split or fully-offloaded expert projection (`w13` or `w2`), where experts
+/// `0..gpu_experts` reside in GPU memory (`dev_*`) and `gpu_experts..total_experts` reside
+/// in device-mapped host RAM (`host_*`).
+#[derive(Debug, Clone, Copy)]
+pub struct SplitExpertWeights<'a> {
+    /// Value encoding and GPU-resident per-expert / per-row metadata.
+    pub format: SplitExpertFormat<'a>,
+    /// GPU-resident experts `0..gpu_experts` (`None` when `gpu_experts == 0`).
+    pub dev_weight: Option<&'a CudaSlice<u8>>,
+    /// Block scales for GPU-resident experts (`None` when `gpu_experts == 0`).
+    pub dev_scales: Option<&'a CudaSlice<u8>>,
+    /// MXFP6 `hi2` plane for GPU-resident experts (`Some` iff `Mxfp6` and `gpu_experts > 0`).
+    pub dev_hi2: Option<&'a CudaSlice<u8>>,
+    /// Host-mapped experts `gpu_experts..total_experts`.
+    pub host_weight: &'a CudaSlice<u8>,
+    /// Block scales for host-mapped experts.
+    pub host_scales: &'a CudaSlice<u8>,
+    /// MXFP6 `hi2` plane for host-mapped experts (`Some` iff `Mxfp6`).
+    pub host_hi2: Option<&'a CudaSlice<u8>>,
+    /// Number of hot experts kept on GPU (`0 <= gpu_experts < total_experts`).
+    pub gpu_experts: usize,
+    /// Total experts (`128`).
+    pub total_experts: usize,
+    /// Output rows per expert (`2304`).
+    pub n: usize,
+    /// Input width (`2304` for `w13`, `1152` for `w2`).
+    pub k: usize,
+}
+
+impl SplitExpertWeights<'_> {
+    pub(crate) fn check(&self) -> anyhow::Result<()> {
+        let cold = self
+            .total_experts
+            .checked_sub(self.gpu_experts)
+            .filter(|&c| c > 0)
+            .context("split expert projection must have at least one host expert")?;
+        let row_bytes = self.n * self.format.row_bytes(self.k);
+        let scale_bytes = self.n * self.format.scale_bytes_per_row(self.k);
+        ensure!(
+            self.host_weight.len() == cold * row_bytes
+                && self.host_scales.len() == cold * scale_bytes,
+            "host expert buffer size mismatch"
+        );
+        if self.gpu_experts > 0 {
+            let dw = self.dev_weight.context("missing dev_weight")?;
+            let ds = self.dev_scales.context("missing dev_scales")?;
+            ensure!(
+                dw.len() == self.gpu_experts * row_bytes
+                    && ds.len() == self.gpu_experts * scale_bytes,
+                "device expert buffer size mismatch"
+            );
+        }
+        match self.format {
+            SplitExpertFormat::Nvfp4 {
+                global_scale,
+                scale_base,
+            } => {
+                ensure!(
+                    global_scale.len() == self.total_experts,
+                    "global_scale has {} elements, expected {}",
+                    global_scale.len(),
+                    self.total_experts
+                );
+                if let Some(base) = scale_base {
+                    ensure!(
+                        base.len() == self.total_experts * self.n,
+                        "scale_base has {} bytes, expected {} x {}",
+                        base.len(),
+                        self.total_experts,
+                        self.n
+                    );
+                }
+            }
+            SplitExpertFormat::Mxfp8 => {}
+            SplitExpertFormat::Mxfp6 => {
+                let hi2_bytes = self.n * (self.k / 4);
+                let hh = self.host_hi2.context("missing host_hi2 for MXFP6")?;
+                ensure!(hh.len() == cold * hi2_bytes, "host_hi2 size mismatch");
+                if self.gpu_experts > 0 {
+                    let dh = self.dev_hi2.context("missing dev_hi2 for MXFP6")?;
+                    ensure!(
+                        dh.len() == self.gpu_experts * hi2_bytes,
+                        "dev_hi2 size mismatch"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One expert projection (`w13` or `w2`) as raw checkpoint bytes on the GPU.
 #[derive(Debug, Clone, Copy)]
 pub struct ExpertWeights<'a> {
@@ -685,6 +837,11 @@ pub struct Experts {
     /// fit on the GPU at once.
     mlp: [CudaFunction; 4],
     mlp_blocks: [usize; 4],
+    /// Split/offloaded `expert_mlp_split_*` for NVFP4, MXFP8, NVFP4-s4, and MXFP6.
+    mlp_split: [CudaFunction; 4],
+    mlp_split_blocks: [usize; 4],
+    /// Multiprocessor count for capping PCIe-bound offload grid sizes.
+    sms: usize,
     /// `pack_nvfp4_scales_4bit`: load-time 8-bit -> 4-bit offset scale packer.
     pack_scales_4bit: CudaFunction,
     /// `pack_mxfp8_to_mxfp6`: load-time MXFP8 -> 2-plane MXFP6 E2M3 packer.
@@ -902,6 +1059,15 @@ impl Experts {
             module.load_function("expert_mlp_nvfp4_s4")?,
             module.load_function("expert_mlp_mxfp6")?,
         ];
+        let mlp_split = [
+            module.load_function("expert_mlp_split_nvfp4")?,
+            module.load_function("expert_mlp_split_mxfp8")?,
+            module.load_function("expert_mlp_split_nvfp4_s4")?,
+            module.load_function("expert_mlp_split_mxfp6")?,
+        ];
+        let sms = usize::try_from(
+            ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
+        )?;
         let pack_scales_4bit = module.load_function("pack_nvfp4_scales_4bit")?;
         let pack_mxfp6 = module.load_function("pack_mxfp8_to_mxfp6")?;
         let mxfp8_expert_amax = module.load_function("mxfp8_expert_amax")?;
@@ -917,7 +1083,15 @@ impl Experts {
                 mlp_blocks(ctx, &mlp[2], MLP_BLOCKS_PER_SM[2])?,
                 mlp_blocks(ctx, &mlp[3], MLP_BLOCKS_PER_SM[3])?,
             ],
+            mlp_split_blocks: [
+                mlp_blocks(ctx, &mlp_split[0], 4)?,
+                mlp_blocks(ctx, &mlp_split[1], 4)?,
+                mlp_blocks(ctx, &mlp_split[2], 4)?,
+                mlp_blocks(ctx, &mlp_split[3], 4)?,
+            ],
+            sms,
             mlp,
+            mlp_split,
             pack_scales_4bit,
             pack_mxfp6,
             mxfp8_expert_amax,
@@ -1434,6 +1608,176 @@ impl Experts {
         unsafe { args.launch_pdl(stream, &self.mlp[w13.format.index()], config) }
     }
 
+    /// Split/offloaded form of [`Self::expert_mlp`] for layers with `0 <= gpu_experts < 128`
+    /// where hot experts `0..gpu_experts` live in VRAM and cold experts `gpu_experts..128`
+    /// stream from device-mapped host RAM over PCIe.
+    #[expect(clippy::too_many_arguments, reason = "two projections and two caps")]
+    pub fn expert_mlp_split(
+        &self,
+        stream: &CudaStream,
+        x: &impl DeviceIn<bf16>,
+        indices: &impl DeviceIn<i32>,
+        w13: &SplitExpertWeights<'_>,
+        w2: &SplitExpertWeights<'_>,
+        act: &mut impl DeviceOut<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        sync: &mut impl DeviceOut<u32>,
+        gate_softcap: f32,
+        up_softcap: f32,
+        end: Option<MoeEnd<'_>>,
+    ) -> anyhow::Result<()> {
+        let (x, indices, mut act, mut out, mut sync) = (
+            x.view(),
+            indices.view(),
+            act.view_mut(),
+            out.view_mut(),
+            sync.view_mut(),
+        );
+        ensure!(
+            w13.k == MLP_K13 && w13.n == 2 * MLP_K2 && w2.k == MLP_K2,
+            "expert_mlp_split shape mismatch"
+        );
+        w13.check()?;
+        w2.check()?;
+        let fmt = w13.format.index();
+        ensure!(
+            fmt == w2.format.index()
+                && w13.total_experts == w2.total_experts
+                && w13.gpu_experts == w2.gpu_experts,
+            "w13 and w2 must share format, total_experts, and gpu_experts"
+        );
+        ensure!(
+            indices.len().is_multiple_of(SLOTS),
+            "indices has {} elements, not a multiple of {SLOTS}",
+            indices.len()
+        );
+        let rows = indices.len() / SLOTS;
+        let pairs = rows * SLOTS;
+        ensure!(
+            x.len() == rows * MLP_K13 && act.len() == pairs * MLP_K2 && out.len() == pairs * w2.n,
+            "expert_mlp_split buffer length mismatch"
+        );
+        ensure!(
+            sync.len() > pairs,
+            "sync has {} elements, expected at least {}",
+            sync.len(),
+            1 + pairs
+        );
+        let block_rows2 = w2.format.matvec_block_rows(MLP_K2);
+        ensure!(
+            w2.n.is_multiple_of(block_rows2),
+            "expert_mlp_split needs w2.n a multiple of {block_rows2}, got {}",
+            w2.n
+        );
+        if end.is_some() {
+            ensure!(
+                pairs == SLOTS && w2.n == HIDDEN && sync.len() > pairs + w2.n / block_rows2,
+                "invalid MoeEnd for expert_mlp_split"
+            );
+        }
+        if pairs == 0 {
+            return Ok(());
+        }
+        let tiles13 = w13.n / w13.format.matvec_block_rows(MLP_K13);
+        let tiles2 = w2.n / block_rows2;
+        let max_blocks = if w13.gpu_experts == 0 {
+            self.sms.min(self.mlp_split_blocks[fmt])
+        } else {
+            self.mlp_split_blocks[fmt]
+        };
+        let blocks = mlp_grid_blocks(pairs, tiles13, tiles2, max_blocks);
+        let mut args = KernelArgs::default();
+        args.ptr(&x, stream).ptr(&indices, stream);
+        push_split_weight_args(&mut args, w13, stream);
+        push_split_weight_args(&mut args, w2, stream);
+        args.ptr_mut(&mut act, stream)
+            .ptr_mut(&mut out, stream)
+            .i32(i32::try_from(w2.n).context("n is too large")?)
+            .i32(i32::try_from(pairs).context("too many rows")?)
+            .i32(i32::try_from(w13.total_experts).context("too many experts")?)
+            .i32(i32::try_from(w13.gpu_experts).context("too many gpu experts")?)
+            .f32(gate_softcap)
+            .f32(up_softcap)
+            .ptr_mut(&mut sync, stream);
+        match end {
+            Some(end) => args
+                .ptr(end.weights, stream)
+                .ptr(end.conv_weight, stream)
+                .ptr_mut(end.conv_state, stream)
+                .ptr(end.residual, stream)
+                .ptr_mut(end.hidden, stream),
+            None => args.u64(0).u64(0).u64(0).u64(0).u64(0),
+        };
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(blocks)?, 1, 1),
+            block_dim: (u32::try_from(MATVEC_WARPS * 32)?, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: arguments match `expert_mlp_split_*`; all pointers and lengths are checked
+        // above, and the kernel reads nothing before `pdl_wait`.
+        unsafe { args.launch_pdl(stream, &self.mlp_split[fmt], config) }
+    }
+}
+
+/// Pushes split device/host pointers for `expert_mlp_split_*` and `expert_mlp_rows[_wide]_split_*`.
+pub(crate) fn push_split_weight_args(
+    args: &mut KernelArgs,
+    p: &SplitExpertWeights<'_>,
+    stream: &CudaStream,
+) {
+    match p.format {
+        SplitExpertFormat::Nvfp4 {
+            global_scale,
+            scale_base,
+        } => {
+            match (p.dev_weight, p.dev_scales) {
+                (Some(w), Some(s)) => {
+                    args.ptr(w, stream).ptr(s, stream);
+                }
+                _ => {
+                    args.u64(0).u64(0);
+                }
+            }
+            args.ptr(p.host_weight, stream).ptr(p.host_scales, stream);
+            if let Some(base) = scale_base {
+                args.ptr(base, stream);
+            }
+            args.ptr(global_scale, stream);
+        }
+        SplitExpertFormat::Mxfp8 => {
+            match (p.dev_weight, p.dev_scales) {
+                (Some(w), Some(s)) => {
+                    args.ptr(w, stream).ptr(s, stream);
+                }
+                _ => {
+                    args.u64(0).u64(0);
+                }
+            }
+            args.ptr(p.host_weight, stream)
+                .ptr(p.host_scales, stream)
+                .u64(0);
+        }
+        SplitExpertFormat::Mxfp6 => {
+            match (p.dev_weight, p.dev_hi2, p.dev_scales) {
+                (Some(w), Some(h), Some(s)) => {
+                    args.ptr(w, stream).ptr(h, stream).ptr(s, stream);
+                }
+                _ => {
+                    args.u64(0).u64(0).u64(0);
+                }
+            }
+            args.ptr(p.host_weight, stream);
+            if let Some(h) = p.host_hi2 {
+                args.ptr(h, stream);
+            } else {
+                args.u64(0);
+            }
+            args.ptr(p.host_scales, stream);
+        }
+    }
+}
+
+impl Experts {
     /// [`Self::expert_matvec`] for many rows: the same arguments, shapes and results, up to
     /// F32 summation order.
     ///

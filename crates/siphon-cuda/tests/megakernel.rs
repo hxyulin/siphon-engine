@@ -456,6 +456,10 @@ fn megakernel_parity_ultra_ctx0_and_4k() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires Inkling 2 Mini checkpoint and CUDA GPU"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "runs GPU reference plus bias-split, calibrated-split, and full-host parity checks"
+)]
 fn offload_experts_matches_gpu_exact() -> anyhow::Result<()> {
     struct RunOut {
         step_tokens: Vec<u32>,
@@ -474,7 +478,7 @@ fn offload_experts_matches_gpu_exact() -> anyhow::Result<()> {
         .collect();
     let verify_toks = [42u32, 101, 202, 303, 404, 505, 606, 707];
 
-    let run_one = |offload: usize| -> anyhow::Result<RunOut> {
+    let run_one = |offload: usize, calibrate: bool| -> anyhow::Result<RunOut> {
         let gpu = Gpu::new(0)?;
         let opts = LoadOptions {
             weights: WeightFormat::Fp8,
@@ -495,8 +499,12 @@ fn offload_experts_matches_gpu_exact() -> anyhow::Result<()> {
             KvFormat::Nvfp4G32,
             opts.weights,
         )?;
+        if calibrate {
+            let promoted = model.calibrate_offloaded_experts(&prompt, 64)?;
+            eprintln!("offload_experts({offload}) calibration promoted {promoted} experts");
+        }
 
-        // 1. Deterministic B=1 step (4 tokens from ctx=0): exercises `expert_mlp` over PCIe.
+        // 1. Deterministic B=1 step (4 tokens from ctx=0): exercises `expert_mlp[_split]`.
         let mut step_tokens = Vec::with_capacity(4);
         let mut tok = 42u32;
         for _ in 0..4 {
@@ -505,13 +513,13 @@ fn offload_experts_matches_gpu_exact() -> anyhow::Result<()> {
         }
         let step_logits = model.logits()?;
 
-        // 2. Deterministic W=8 verify from ctx=0: exercises `expert_mlp_rows` over PCIe.
+        // 2. Deterministic W=8 verify from ctx=0: exercises `expert_mlp_rows[_split]`.
         model.reset()?;
         let verdict = model.verify(VerifyTokens::Host(&verify_toks), Accept::Greedy)?;
         let verify_out = vec![u32::try_from(verdict.accepted)?, verdict.next()];
         let verify_logits = model.logits()?;
 
-        // 3. Staged prefill (`ExpertStage` + `expert_matmul`): exercises UVA DMA staging.
+        // 3. Staged prefill (`ExpertStage::stage_split` + `expert_matmul`): exercises UVA DMA.
         model.reset()?;
         let _ = model.prefill(&prompt, 64, PrefillLogits::Last)?;
         let prefill_logits = model.logits()?;
@@ -524,46 +532,52 @@ fn offload_experts_matches_gpu_exact() -> anyhow::Result<()> {
         })
     };
 
-    let gpu_ref = run_one(0)?;
-    let offloaded = run_one(8)?;
     let max_diff = |a: &[f32], b: &[f32]| -> f32 {
         a.iter()
             .zip(b.iter())
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max)
     };
-    let step_diff = max_diff(&gpu_ref.step_logits, &offloaded.step_logits);
-    let verify_diff = max_diff(&gpu_ref.verify_logits, &offloaded.verify_logits);
-    let prefill_diff = max_diff(&gpu_ref.prefill_logits, &offloaded.prefill_logits);
-    eprintln!(
-        "offload_experts(8) vs GPU(0): step max_diff={step_diff:.6e}, \
-         verify(W=8) max_diff={verify_diff:.6e}, prefill max_diff={prefill_diff:.6e}, \
-         step_tokens={:?} vs {:?}, verify={:?} vs {:?}",
-        gpu_ref.step_tokens, offloaded.step_tokens, gpu_ref.verify_out, offloaded.verify_out
-    );
-    ensure!(
-        step_diff == 0.0,
-        "step logit mismatch: max_diff={step_diff}"
-    );
-    ensure!(
-        verify_diff == 0.0,
-        "verify(W=8) logit mismatch: max_diff={verify_diff}"
-    );
-    ensure!(
-        gpu_ref.step_tokens == offloaded.step_tokens,
-        "step token mismatch: {:?} vs {:?}",
-        gpu_ref.step_tokens,
-        offloaded.step_tokens
-    );
-    ensure!(
-        gpu_ref.verify_out == offloaded.verify_out,
-        "verify mismatch: {:?} vs {:?}",
-        gpu_ref.verify_out,
-        offloaded.verify_out
-    );
-    ensure!(
-        offloaded.prefill_logits.iter().all(|v| v.is_finite()),
-        "staged prefill produced non-finite logits"
-    );
+    let gpu_ref = run_one(0, false)?;
+    for (label, offload, calibrate) in [
+        ("split(4)-bias", 4, false),
+        ("split(4)-calibrated", 4, true),
+        ("full-nonlooped(12)", 12, false),
+    ] {
+        let offloaded = run_one(offload, calibrate)?;
+        let step_diff = max_diff(&gpu_ref.step_logits, &offloaded.step_logits);
+        let verify_diff = max_diff(&gpu_ref.verify_logits, &offloaded.verify_logits);
+        let prefill_diff = max_diff(&gpu_ref.prefill_logits, &offloaded.prefill_logits);
+        eprintln!(
+            "offload_experts {label} vs GPU(0): step max_diff={step_diff:.6e}, \
+             verify(W=8) max_diff={verify_diff:.6e}, prefill max_diff={prefill_diff:.6e}, \
+             step_tokens={:?} vs {:?}, verify={:?} vs {:?}",
+            gpu_ref.step_tokens, offloaded.step_tokens, gpu_ref.verify_out, offloaded.verify_out
+        );
+        ensure!(
+            step_diff == 0.0,
+            "{label}: step logit mismatch: max_diff={step_diff}"
+        );
+        ensure!(
+            verify_diff == 0.0,
+            "{label}: verify(W=8) logit mismatch: max_diff={verify_diff}"
+        );
+        ensure!(
+            gpu_ref.step_tokens == offloaded.step_tokens,
+            "{label}: step token mismatch: {:?} vs {:?}",
+            gpu_ref.step_tokens,
+            offloaded.step_tokens
+        );
+        ensure!(
+            gpu_ref.verify_out == offloaded.verify_out,
+            "{label}: verify mismatch: {:?} vs {:?}",
+            gpu_ref.verify_out,
+            offloaded.verify_out
+        );
+        ensure!(
+            offloaded.prefill_logits.iter().all(|v| v.is_finite()),
+            "{label}: staged prefill produced non-finite logits"
+        );
+    }
     Ok(())
 }

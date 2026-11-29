@@ -914,15 +914,87 @@ pub fn offload_expert_layer_order(c: &TextConfig) -> Vec<usize> {
     order
 }
 
-/// Whether `layer`'s routed expert tensors are offloaded to device-mapped host memory when
-/// `offload_experts` layers are offloaded.
+/// Number of cold experts offloaded to device-mapped host RAM on `layer` when offloading
+/// `offload_experts` layer-equivalents (`offload_experts * n_routed_experts` total experts).
+///
+/// Design B (hot/cold expert split): spreads the offload budget across non-looped layers
+/// first so each non-looped layer keeps its hottest experts in VRAM (cutting PCIe traffic
+/// 2–6x for the same VRAM savings because postlude and prelude routing is heavily skewed):
+/// 1. Phase 1 (`<= 3/4` of non-looped experts): allocates 2:1 to postlude (`core_end..layers`,
+///    descending so larger MXFP8 layers come first) vs prelude (`0..core_start`), capping
+///    each group at `3/4 * n_routed_experts` so every non-looped layer retains its top 25%
+///    ultra-hot experts in VRAM as long as possible.
+/// 2. Phase 2 (`3/4..1` of non-looped experts): fills remaining prelude/postlude slots up to
+///    `n_routed_experts`.
+/// 3. Phase 3 (`offload_experts > non_looped`): spills remaining budget evenly across looped
+///    core layers (`core_start..core_end`, descending).
+#[must_use]
+pub fn offload_layer_cold_experts(c: &TextConfig, layer: usize, offload_experts: usize) -> usize {
+    let experts = c.n_routed_experts;
+    if offload_experts == 0 || experts == 0 || layer >= c.num_hidden_layers {
+        return 0;
+    }
+    let total_budget = offload_experts
+        .min(c.num_hidden_layers)
+        .saturating_mul(experts);
+    let post_count = c.num_hidden_layers.saturating_sub(c.loop_config.core_end);
+    let pre_count = c.loop_config.core_start.min(c.num_hidden_layers);
+    let core_count = c
+        .loop_config
+        .core_end
+        .saturating_sub(c.loop_config.core_start);
+    let non_looped_cap = (post_count + pre_count) * experts;
+
+    if layer >= c.loop_config.core_start && layer < c.loop_config.core_end {
+        let core_budget = total_budget.saturating_sub(non_looped_cap);
+        if core_budget == 0 || core_count == 0 {
+            return 0;
+        }
+        // Descending order inside the looped core (`core_end - 1` down to `core_start`).
+        let rank = c.loop_config.core_end - 1 - layer;
+        return (core_budget / core_count + usize::from(rank < core_budget % core_count))
+            .min(experts);
+    }
+
+    let nl_budget = total_budget.min(non_looped_cap);
+    let hot_floor = experts / 4; // keep top 25% ultra-hot experts in VRAM until phase 2
+    let phase1_per_layer = experts - hot_floor;
+    let post_p1_cap = post_count * phase1_per_layer;
+    let pre_p1_cap = pre_count * phase1_per_layer;
+    let p1_cap = post_p1_cap + pre_p1_cap;
+
+    let (post_tot, pre_tot) = if nl_budget <= p1_cap {
+        let desired_post = (2 * nl_budget).div_ceil(3);
+        let post_t = desired_post.min(post_p1_cap);
+        let pre_t = (nl_budget - post_t).min(pre_p1_cap);
+        let post_t = (nl_budget - pre_t).min(post_p1_cap);
+        (post_t, pre_t)
+    } else {
+        let rem = nl_budget - p1_cap;
+        let post_extra_cap = post_count * hot_floor;
+        let pre_extra_cap = pre_count * hot_floor;
+        let post_extra = (rem / 2).min(post_extra_cap);
+        let pre_extra = (rem - post_extra).min(pre_extra_cap);
+        let post_extra = (rem - pre_extra).min(post_extra_cap);
+        (post_p1_cap + post_extra, pre_p1_cap + pre_extra)
+    };
+
+    if layer >= c.loop_config.core_end {
+        // Postlude descending (`num_hidden_layers - 1` down to `core_end`).
+        let rank = c.num_hidden_layers - 1 - layer;
+        post_tot / post_count + usize::from(rank < post_tot % post_count)
+    } else {
+        // Prelude ascending (`0` up to `core_start - 1`).
+        let rank = layer;
+        pre_tot / pre_count + usize::from(rank < pre_tot % pre_count)
+    }
+}
+
+/// Whether any routed experts of `layer` are offloaded to device-mapped host memory when
+/// `offload_experts` layer-equivalents are offloaded.
 #[must_use]
 pub fn is_expert_layer_offloaded(c: &TextConfig, layer: usize, offload_experts: usize) -> bool {
-    offload_experts > 0
-        && offload_expert_layer_order(c)
-            .into_iter()
-            .take(offload_experts)
-            .any(|idx| idx == layer)
+    offload_layer_cold_experts(c, layer, offload_experts) > 0
 }
 
 /// Extracts the layer index from a checkpoint tensor name `model.llm.layers.<idx>...`.
@@ -1032,49 +1104,48 @@ fn target_weight_bytes(
             name.starts_with("model.llm.") && !host_tensor(name, lm_head) && !released
         })
         .map(|(name, entry)| {
-            let offloaded = offload_experts > 0
-                && expert_payload_tensor(name)
-                && tensor_layer_index(name)
-                    .is_some_and(|layer| is_expert_layer_offloaded(c, layer, offload_experts));
+            let cold = if offload_experts > 0 && expert_payload_tensor(name) {
+                tensor_layer_index(name).map_or(0, |layer| {
+                    offload_layer_cold_experts(c, layer, offload_experts)
+                })
+            } else {
+                0
+            };
+            let gpu_experts = c.n_routed_experts.saturating_sub(cold);
+            let resident = |payload_bytes: usize| -> usize {
+                if cold == 0 {
+                    payload_bytes
+                } else {
+                    (payload_bytes / c.n_routed_experts) * gpu_experts
+                }
+            };
             if nvfp4_scales == Nvfp4ScaleFormat::Offset4
                 && entry.dtype == Dtype::F8_E4M3
                 && (name.ends_with(".w13_weight_scale") || name.ends_with(".w2_weight_scale"))
             {
-                // Packed 4-bit offsets (half the bytes, offloaded if layer is offloaded) plus
-                // one E4M3 base byte per row (always kept on GPU).
+                // Packed 4-bit offsets (half the bytes, split by hot/cold) plus one E4M3 base
+                // byte per row (always kept on GPU).
                 let rows: usize = entry
                     .shape
                     .split_last()
                     .map_or(0, |(_, prefix)| prefix.iter().product());
-                return if offloaded {
-                    rows
-                } else {
-                    entry.byte_len() / 2 + rows
-                };
+                return resident(entry.byte_len() / 2) + rows;
             }
             if mxfp8_experts == Mxfp8ExpertFormat::Mxfp6
                 && entry.dtype == Dtype::F8_E4M3
                 && (name.ends_with(".w13_weight") || name.ends_with(".w2_weight"))
             {
                 // 6-bit E2M3 (lo4 = k/2, hi2 = k/4 -> 3/4 of MXFP8 weight bytes).
-                return if offloaded {
-                    0
-                } else {
-                    entry.byte_len() * 3 / 4
-                };
+                return resident(entry.byte_len() * 3 / 4);
             }
             if mxfp8_experts == Mxfp8ExpertFormat::Nvfp4
                 && entry.dtype == Dtype::F8_E4M3
                 && (name.ends_with(".w13_weight") || name.ends_with(".w2_weight"))
             {
-                // 4-bit E2M1 (half the bytes, offloaded if layer is offloaded) plus one F32
-                // global scale per expert (always kept on GPU).
+                // 4-bit E2M1 (half the bytes, split by hot/cold) plus one F32 global scale per
+                // expert (always kept on GPU).
                 let experts = entry.shape.first().copied().unwrap_or(0);
-                return if offloaded {
-                    experts * 4
-                } else {
-                    entry.byte_len() / 2 + experts * 4
-                };
+                return resident(entry.byte_len() / 2) + experts * 4;
             }
             if mxfp8_experts == Mxfp8ExpertFormat::Nvfp4
                 && entry.dtype == Dtype::U8
@@ -1087,16 +1158,12 @@ fn target_weight_bytes(
                         .shape
                         .split_last()
                         .map_or(0, |(_, prefix)| prefix.iter().product());
-                    return if offloaded {
-                        rows
-                    } else {
-                        entry.byte_len() + rows
-                    };
+                    return resident(entry.byte_len()) + rows;
                 }
-                return if offloaded { 0 } else { entry.byte_len() * 2 };
+                return resident(entry.byte_len() * 2);
             }
-            if offloaded {
-                return 0;
+            if cold > 0 {
+                return resident(entry.byte_len());
             }
             let widened = [
                 "attn_res.",
@@ -2598,9 +2665,45 @@ mod tests {
                 6
             ]
         );
-        assert!(!is_expert_layer_offloaded(&c, 23, 0));
+        // Zero offload keeps every expert on GPU.
+        for layer in 0..c.num_hidden_layers {
+            assert_eq!(offload_layer_cold_experts(&c, layer, 0), 0);
+            assert!(!is_expert_layer_offloaded(&c, layer, 0));
+        }
+        // Every offload count 0..=24 matches exact total budget N * 128 and keeps looped core
+        // untouched through N = 12.
+        for n in 1..=c.num_hidden_layers {
+            let cold: Vec<usize> = (0..c.num_hidden_layers)
+                .map(|l| offload_layer_cold_experts(&c, l, n))
+                .collect();
+            let sum: usize = cold.iter().sum();
+            assert_eq!(sum, n * c.n_routed_experts, "n={n}: {cold:?}");
+            assert!(cold.iter().all(|&x| x <= c.n_routed_experts));
+            if n <= 12 {
+                // Core layers 6..18 stay 100% resident until non-looped layers are full.
+                for (l, &x) in cold.iter().enumerate().take(18).skip(6) {
+                    assert_eq!(x, 0, "n={n} core layer {l} should have 0 cold experts");
+                }
+            }
+            if n <= 9 {
+                // Phase 1 keeps at least 25% (32) ultra-hot experts in VRAM on every non-looped
+                // layer.
+                for l in (0..6).chain(18..24) {
+                    assert!(
+                        cold[l] <= 96,
+                        "n={n} non-looped layer {l} exceeded 96 cold experts ({})",
+                        cold[l]
+                    );
+                }
+            }
+        }
+        // At N=4 (512 cold experts): postlude gets ~2:1 share (~342 -> 57 each) vs prelude
+        // (~170 -> 29/28 each), keeping 71 hot experts on postlude and 99-100 on prelude.
+        let post4: usize = (18..24).map(|l| offload_layer_cold_experts(&c, l, 4)).sum();
+        let pre4: usize = (0..6).map(|l| offload_layer_cold_experts(&c, l, 4)).sum();
+        assert_eq!(post4 + pre4, 4 * 128);
+        assert!(post4 > pre4);
         assert!(is_expert_layer_offloaded(&c, 23, 1));
-        assert!(!is_expert_layer_offloaded(&c, 22, 1));
         assert!(is_expert_layer_offloaded(&c, 20, 4));
         assert!(!is_expert_layer_offloaded(&c, 6, 12));
         assert!(is_expert_layer_offloaded(&c, 17, 13));

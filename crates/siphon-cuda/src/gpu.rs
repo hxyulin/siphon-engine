@@ -256,7 +256,8 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
     ///
     /// Returns an error if the host allocation, D2H copy, synchronization, or CUDA address
     /// mapping fails.
-    pub fn from_device(stream: &Arc<CudaStream>, src: &CudaSlice<T>) -> anyhow::Result<Self> {
+    pub fn from_device(stream: &Arc<CudaStream>, src: &impl DeviceIn<T>) -> anyhow::Result<Self> {
+        let src = src.view();
         let ctx = stream.context();
         let len = src.len();
         // SAFETY: `cuMemcpyDtoHAsync_v2` + `stream.synchronize()` initializes every element
@@ -306,16 +307,18 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
     }
 }
 
-/// Asynchronously copies `src.len()` bytes from any unified-virtual-address buffer `src`
-/// (including [`HostMapped`] pointers) into `dst` on `stream`.
-pub(crate) fn copy_uva_async(
+/// Asynchronously copies `src.len()` elements of `T` from any unified-virtual-address buffer
+/// `src` (device memory or [`HostMapped`]) into `dst` on `stream`.
+pub(crate) fn copy_uva_async<T: DeviceRepr>(
     stream: &CudaStream,
-    src: &CudaSlice<u8>,
-    dst: &mut CudaSlice<u8>,
+    src: &impl DeviceIn<T>,
+    dst: &mut impl DeviceOut<T>,
 ) -> anyhow::Result<()> {
+    let src = src.view();
+    let mut dst = dst.view_mut();
     ensure!(
         src.len() == dst.len(),
-        "UVA copy length mismatch: src has {} bytes, dst has {} bytes",
+        "UVA copy length mismatch: src has {} elements, dst has {} elements",
         src.len(),
         dst.len()
     );
@@ -325,9 +328,10 @@ pub(crate) fn copy_uva_async(
     stream.context().bind_to_thread()?;
     let (src_ptr, _src_guard) = src.device_ptr(stream);
     let (dst_ptr, _dst_guard) = dst.device_ptr_mut(stream);
-    // SAFETY: `src_ptr` and `dst_ptr` are valid UVA addresses for `src.len()` bytes on
-    // `stream`'s bound context.
-    unsafe { sys::cuMemcpyAsync(dst_ptr, src_ptr, src.len(), stream.cu_stream()) }
+    let bytes = src.len() * size_of::<T>();
+    // SAFETY: `src_ptr` and `dst_ptr` are valid UVA addresses for `bytes` on `stream`'s
+    // bound context.
+    unsafe { sys::cuMemcpyAsync(dst_ptr, src_ptr, bytes, stream.cu_stream()) }
         .result()
         .context("async UVA copy")?;
     Ok(())
@@ -338,6 +342,13 @@ impl<T> HostMapped<T> {
     #[must_use]
     pub fn slice(&self) -> &CudaSlice<T> {
         &self.device
+    }
+
+    /// Mutable view of the mapped host buffer as a device slice, for in-place UVA updates
+    /// (such as swapping cold/hot MoE experts during offload calibration).
+    #[must_use]
+    pub(crate) fn slice_mut(&mut self) -> &mut CudaSlice<T> {
+        &mut self.device
     }
 
     /// Bytes of host memory the buffer takes.
@@ -895,6 +906,24 @@ impl<T> DeviceIn<T> for CudaView<'_, T> {
     }
 }
 
+impl<T> DeviceIn<T> for CudaViewMut<'_, T> {
+    fn view(&self) -> CudaView<'_, T> {
+        self.slice(..)
+    }
+}
+
+impl<T> DeviceIn<T> for ScratchSlice<'_, T> {
+    fn view(&self) -> CudaView<'_, T> {
+        self.as_view()
+    }
+}
+
+impl<T> DeviceIn<T> for ArenaSlice<T> {
+    fn view(&self) -> CudaView<'_, T> {
+        self.as_view()
+    }
+}
+
 /// Device memory a launcher writes: a whole buffer or a view of rows of one.
 pub trait DeviceOut<T> {
     /// Mutably borrows the writable range without copying device memory.
@@ -910,6 +939,18 @@ impl<T> DeviceOut<T> for CudaSlice<T> {
 impl<T> DeviceOut<T> for CudaViewMut<'_, T> {
     fn view_mut(&mut self) -> CudaViewMut<'_, T> {
         self.slice_mut(..)
+    }
+}
+
+impl<T> DeviceOut<T> for ScratchSlice<'_, T> {
+    fn view_mut(&mut self) -> CudaViewMut<'_, T> {
+        self.as_view_mut()
+    }
+}
+
+impl<T> DeviceOut<T> for ArenaSlice<T> {
+    fn view_mut(&mut self) -> CudaViewMut<'_, T> {
+        self.as_view_mut()
     }
 }
 

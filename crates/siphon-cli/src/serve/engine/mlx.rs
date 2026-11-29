@@ -20,6 +20,7 @@ pub(in crate::serve) fn start(
     options: &Options,
     stop: Vec<u32>,
     _warmup: Vec<u32>,
+    _calibrate: Vec<u32>,
 ) -> anyhow::Result<Engine> {
     let queue_len = options.queue;
     let (jobs, queue) = sync_channel(queue_len.checked_add(1).context("queue is too large")?);

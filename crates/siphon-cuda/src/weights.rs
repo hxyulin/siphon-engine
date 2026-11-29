@@ -28,7 +28,7 @@ use siphon::{Checkpoint, TextConfig};
 
 use crate::{
     Gpu,
-    gpu::{HostMapped, ScratchPool, ScratchSlice},
+    gpu::{HostMapped, ScratchPool, ScratchSlice, copy_uva_async},
     ops::{
         experts::Experts,
         linear::Prefetch,
@@ -247,29 +247,65 @@ pub enum KvConv {
     },
 }
 
-/// A raw byte tensor stored either in GPU device memory or in device-mapped host RAM.
+/// A raw byte tensor stored in GPU device memory, device-mapped host RAM, or split across both.
 #[derive(Debug)]
 pub enum ExpertBuf {
-    /// Allocated in GPU device memory.
+    /// All experts allocated in GPU device memory.
     Device(CudaSlice<u8>),
-    /// Allocated in page-locked, device-mapped host memory (read over PCIe).
+    /// All experts allocated in page-locked, device-mapped host memory (read over PCIe).
     Host(HostMapped<u8>),
+    /// Hot experts `0..gpu_experts` in GPU device memory and cold experts `gpu_experts..128`
+    /// in page-locked, device-mapped host memory.
+    Split {
+        /// Hot experts resident on GPU.
+        device: CudaSlice<u8>,
+        /// Cold experts in mapped host RAM.
+        host: HostMapped<u8>,
+    },
 }
 
 impl ExpertBuf {
-    /// The tensor as a device slice: its GPU allocation or its mapped host address.
+    /// Device slice when all experts live in a single buffer (`Device` or `Host`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a [`Self::Split`] buffer; use [`Self::device_slice`] and
+    /// [`Self::host_slice`] on split buffers.
     #[must_use]
     pub fn slice(&self) -> &CudaSlice<u8> {
         match self {
             Self::Device(buf) => buf,
             Self::Host(buf) => buf.slice(),
+            Self::Split { .. } => panic!("ExpertBuf::slice called on a split buffer"),
         }
     }
 
-    /// Length of the tensor in bytes.
+    /// GPU-resident part (`Some` for `Device` and `Split`, `None` for `Host`).
+    #[must_use]
+    pub fn device_slice(&self) -> Option<&CudaSlice<u8>> {
+        match self {
+            Self::Device(buf) | Self::Split { device: buf, .. } => Some(buf),
+            Self::Host(_) => None,
+        }
+    }
+
+    /// Host-mapped part (`Some` for `Host` and `Split`, `None` for `Device`).
+    #[must_use]
+    pub fn host_slice(&self) -> Option<&CudaSlice<u8>> {
+        match self {
+            Self::Device(_) => None,
+            Self::Host(buf) | Self::Split { host: buf, .. } => Some(buf.slice()),
+        }
+    }
+
+    /// Total length of the tensor in bytes across device and host buffers.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.slice().len()
+        match self {
+            Self::Device(buf) => buf.len(),
+            Self::Host(buf) => buf.slice().len(),
+            Self::Split { device, host } => device.len() + host.slice().len(),
+        }
     }
 
     /// Whether the tensor has zero bytes.
@@ -278,18 +314,21 @@ impl ExpertBuf {
         self.len() == 0
     }
 
-    /// Whether kernels read this tensor over PCIe from host RAM.
+    /// Whether any experts in this tensor live in mapped host RAM (read over PCIe).
     #[must_use]
     pub fn is_host(&self) -> bool {
-        matches!(self, Self::Host(_))
+        matches!(self, Self::Host(_) | Self::Split { .. })
     }
 }
 
-/// One layer's 128 experts as raw checkpoint bytes (in device memory or mapped host RAM).
+/// One layer's 128 experts as raw checkpoint bytes (in device memory, mapped host RAM, or split).
 #[derive(Debug)]
 pub struct ExpertWeights {
     /// Encoding of the packed weights and their block scales.
     pub format: ExpertFormat,
+    /// Number of hot experts `0..gpu_experts` resident in GPU VRAM (`128` = all GPU,
+    /// `0` = all HostMapped, `1..127` = hot/cold split).
+    pub gpu_experts: usize,
     /// Gate and up rows interleaved, `[experts, 2 * width, hidden]` in the packed format.
     pub w13: ExpertBuf,
     /// Encoded block scales for the interleaved gate and up projections.
@@ -301,10 +340,17 @@ pub struct ExpertWeights {
 }
 
 impl ExpertWeights {
-    /// Whether this layer's expert weights are offloaded to device-mapped host RAM.
+    /// Whether any of this layer's routed experts are offloaded to device-mapped host RAM.
     #[must_use]
     pub fn is_host(&self) -> bool {
         self.w13.is_host()
+    }
+
+    /// Whether this layer is partially split between GPU-resident hot experts and host-mapped
+    /// cold experts (`0 < gpu_experts < total_experts`).
+    #[must_use]
+    pub fn is_split(&self) -> bool {
+        matches!(self.w13, ExpertBuf::Split { .. })
     }
 }
 
@@ -438,17 +484,6 @@ impl Loader<'_> {
         let (found, bytes) = self.entry(name, shape)?;
         ensure!(found == dtype, "{name} is {found:?}, expected {dtype:?}");
         self.upload(name, bytes)
-    }
-
-    fn raw_mapped(
-        &self,
-        name: &str,
-        dtype: Dtype,
-        shape: &[usize],
-    ) -> anyhow::Result<HostMapped<u8>> {
-        let (found, bytes) = self.entry(name, shape)?;
-        ensure!(found == dtype, "{name} is {found:?}, expected {dtype:?}");
-        HostMapped::new(self.stream, bytes).with_context(|| format!("mapping {name}"))
     }
 
     fn raw_scratch<'p>(
@@ -654,6 +689,226 @@ impl Weights {
     #[must_use]
     pub fn has_offloaded_experts(&self) -> bool {
         self.layers.iter().any(|l| l.experts.is_host())
+    }
+
+    /// Whether any decoder layer has a partial hot/cold expert split (`0 < gpu_experts < 128`).
+    #[must_use]
+    pub fn has_split_offloaded_experts(&self) -> bool {
+        self.layers.iter().any(|l| l.experts.is_split())
+    }
+
+    /// Rebalances every partially-offloaded (`Split`) layer in place so the top `gpu_experts`
+    /// experts by `counts[layer]` reside in GPU VRAM and the coldest experts reside in mapped
+    /// host RAM, keeping router weights, router bias, global scales, and 4-bit scale bases
+    /// aligned. Returns the total number of experts promoted from host to GPU.
+    ///
+    /// Because all swaps occur in place inside existing allocations, VRAM footprint does not
+    /// grow and any already-captured CUDA graph pointers remain valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a CUDA allocation or UVA copy fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "swaps expert payloads, scales, and router metadata in place across all formats"
+    )]
+    pub fn rebalance_offloaded_experts(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        counts: &[[u32; 128]],
+    ) -> anyhow::Result<usize> {
+        let mut max_elem_bytes = 0usize;
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if !layer.experts.is_split() {
+                continue;
+            }
+            if counts
+                .get(layer_idx)
+                .is_none_or(|c| c.iter().all(|&v| v == 0))
+            {
+                continue;
+            }
+            max_elem_bytes = max_elem_bytes
+                .max(layer.experts.w13.len() / 128)
+                .max(layer.experts.w2.len() / 128);
+        }
+        if max_elem_bytes == 0 {
+            return Ok(0);
+        }
+
+        let scratch = ScratchPool::new(stream)?;
+        let mut tmp_u8 = scratch.alloc_zeros::<u8>(max_elem_bytes)?;
+        let hidden = self.embed_norm.len();
+        let mut tmp_f32 = scratch.alloc_zeros::<f32>(hidden)?;
+        let mut promoted_total = 0usize;
+
+        let swap_buf = |stream: &Arc<CudaStream>,
+                        buf: &mut ExpertBuf,
+                        tmp: &mut ScratchSlice<'_, u8>,
+                        gpu_e: usize,
+                        h: usize,
+                        c: usize|
+         -> anyhow::Result<()> {
+            let ExpertBuf::Split { device, host } = buf else {
+                bail!("expected Split expert buffer during rebalance");
+            };
+            let per_e = device.len() / gpu_e;
+            let host_idx = c - gpu_e;
+            let mut t = tmp.slice_mut(..per_e);
+            copy_uva_async(stream, &device.slice(h * per_e..(h + 1) * per_e), &mut t)?;
+            copy_uva_async(
+                stream,
+                &host.slice().slice(host_idx * per_e..(host_idx + 1) * per_e),
+                &mut device.slice_mut(h * per_e..(h + 1) * per_e),
+            )?;
+            copy_uva_async(
+                stream,
+                &t,
+                &mut host
+                    .slice_mut()
+                    .slice_mut(host_idx * per_e..(host_idx + 1) * per_e),
+            )?;
+            Ok(())
+        };
+
+        let swap_gpu_chunks = |stream: &Arc<CudaStream>,
+                               buf: &mut CudaSlice<u8>,
+                               tmp: &mut ScratchSlice<'_, u8>,
+                               per_e: usize,
+                               h: usize,
+                               c: usize|
+         -> anyhow::Result<()> {
+            let mut t = tmp.slice_mut(..per_e);
+            copy_uva_async(stream, &buf.slice(h * per_e..(h + 1) * per_e), &mut t)?;
+            let mut tmp2 = scratch.alloc_zeros::<u8>(per_e)?;
+            copy_uva_async(stream, &buf.slice(c * per_e..(c + 1) * per_e), &mut tmp2)?;
+            copy_uva_async(
+                stream,
+                &tmp2,
+                &mut buf.slice_mut(h * per_e..(h + 1) * per_e),
+            )?;
+            copy_uva_async(stream, &t, &mut buf.slice_mut(c * per_e..(c + 1) * per_e))?;
+            Ok(())
+        };
+
+        for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+            let g = layer.experts.gpu_experts;
+            if !layer.experts.is_split() || g == 0 || g >= 128 {
+                continue;
+            }
+            let Some(layer_counts) = counts.get(layer_idx) else {
+                continue;
+            };
+            if layer_counts.iter().all(|&v| v == 0) {
+                continue;
+            }
+            let mut order: [usize; 128] = std::array::from_fn(|i| i);
+            // Sort by activation count descending; tie-break by keeping already-GPU experts first
+            // so equal-count experts never swap unnecessarily.
+            order.sort_by(|&a, &b| {
+                layer_counts[b]
+                    .cmp(&layer_counts[a])
+                    .then_with(|| (a >= g).cmp(&(b >= g)))
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut is_hot = [false; 128];
+            for &e in &order[..g] {
+                is_hot[e] = true;
+            }
+            let evict: Vec<usize> = (0..g).filter(|&e| !is_hot[e]).collect();
+            let promote: Vec<usize> = (g..128).filter(|&e| is_hot[e]).collect();
+            ensure!(
+                evict.len() == promote.len(),
+                "rebalance swap count mismatch"
+            );
+            if evict.is_empty() {
+                continue;
+            }
+            // Swap small F32 host-copied metadata (`router_bias`, `global_scale`) in one batch
+            // and swap larger GPU/Host expert tensors via async UVA copies.
+            let mut bias_host = stream.clone_dtoh(&layer.router_bias)?;
+            let mut g13_g2_host = match &layer.experts.format {
+                ExpertFormat::Nvfp4 {
+                    w13_global_scale,
+                    w2_global_scale,
+                    ..
+                } => Some((
+                    stream.clone_dtoh(w13_global_scale)?,
+                    stream.clone_dtoh(w2_global_scale)?,
+                )),
+                ExpertFormat::Mxfp8 | ExpertFormat::Mxfp6 { .. } => None,
+            };
+            let mut tmp_router_c = scratch.alloc_zeros::<f32>(hidden)?;
+            for (&h, &c) in evict.iter().zip(&promote) {
+                swap_buf(stream, &mut layer.experts.w13, &mut tmp_u8, g, h, c)?;
+                swap_buf(stream, &mut layer.experts.w13_scale, &mut tmp_u8, g, h, c)?;
+                swap_buf(stream, &mut layer.experts.w2, &mut tmp_u8, g, h, c)?;
+                swap_buf(stream, &mut layer.experts.w2_scale, &mut tmp_u8, g, h, c)?;
+                match &mut layer.experts.format {
+                    ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 } => {
+                        swap_buf(stream, w13_hi2, &mut tmp_u8, g, h, c)?;
+                        swap_buf(stream, w2_hi2, &mut tmp_u8, g, h, c)?;
+                    }
+                    ExpertFormat::Nvfp4 {
+                        w13_scale_base,
+                        w2_scale_base,
+                        ..
+                    } => {
+                        if let Some(b13) = w13_scale_base.as_mut() {
+                            let per_e = b13.len() / 128;
+                            swap_gpu_chunks(stream, b13, &mut tmp_u8, per_e, h, c)?;
+                        }
+                        if let Some(b2) = w2_scale_base.as_mut() {
+                            let per_e = b2.len() / 128;
+                            swap_gpu_chunks(stream, b2, &mut tmp_u8, per_e, h, c)?;
+                        }
+                    }
+                    ExpertFormat::Mxfp8 => {}
+                }
+                // Swap `router` rows `h` and `c` (`[128, hidden]` F32).
+                copy_uva_async(
+                    stream,
+                    &layer.router.slice(h * hidden..(h + 1) * hidden),
+                    &mut tmp_f32,
+                )?;
+                copy_uva_async(
+                    stream,
+                    &layer.router.slice(c * hidden..(c + 1) * hidden),
+                    &mut tmp_router_c,
+                )?;
+                copy_uva_async(
+                    stream,
+                    &tmp_router_c,
+                    &mut layer.router.slice_mut(h * hidden..(h + 1) * hidden),
+                )?;
+                copy_uva_async(
+                    stream,
+                    &tmp_f32,
+                    &mut layer.router.slice_mut(c * hidden..(c + 1) * hidden),
+                )?;
+                bias_host.swap(h, c);
+                if let Some((g13, g2)) = g13_g2_host.as_mut() {
+                    g13.swap(h, c);
+                    g2.swap(h, c);
+                }
+            }
+            stream.memcpy_htod(&bias_host, &mut layer.router_bias)?;
+            if let (
+                Some((g13, g2)),
+                ExpertFormat::Nvfp4 {
+                    w13_global_scale,
+                    w2_global_scale,
+                    ..
+                },
+            ) = (g13_g2_host, &mut layer.experts.format)
+            {
+                stream.memcpy_htod(&g13, w13_global_scale)?;
+                stream.memcpy_htod(&g2, w2_global_scale)?;
+            }
+            promoted_total += evict.len();
+        }
+        stream.synchronize()?;
+        Ok(promoted_total)
     }
 
     /// Maximum `(weight_bytes, scale_bytes, hi2_bytes)` across all projections (`w13`, `w2`)
@@ -923,6 +1178,39 @@ impl LayerWeights {
         let (attention, fp8, mxfp8_o) =
             AttentionWeights::load(loader, config, &p, sliding, streaming)?;
 
+        let cold = streaming.map_or(0, |s| {
+            siphon::memory::offload_layer_cold_experts(config, layer, s.options.offload_experts)
+        });
+        let gpu_experts = config.n_routed_experts.saturating_sub(cold);
+        let experts_n = config.n_routed_experts;
+        let mut router_host =
+            loader.f32_host(&format!("{p}.mlp.gate.weight"), &[experts_n, hidden])?;
+        let mut bias_host = loader.f32_host(&format!("{p}.mlp.gate.bias"), &[experts_n])?;
+        let perm = if gpu_experts > 0 && gpu_experts < experts_n {
+            // Initial ordering before calibration: sort by router_bias descending (highest-bias
+            // experts first into GPU VRAM; preserves deterministic order on ties).
+            let mut order: Vec<usize> = (0..experts_n).collect();
+            order.sort_by(|&a, &b| {
+                bias_host[b]
+                    .total_cmp(&bias_host[a])
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut new_router = vec![0.0f32; router_host.len()];
+            let mut new_bias = vec![0.0f32; bias_host.len()];
+            for (new_idx, &old_idx) in order.iter().enumerate() {
+                new_router[new_idx * hidden..(new_idx + 1) * hidden]
+                    .copy_from_slice(&router_host[old_idx * hidden..(old_idx + 1) * hidden]);
+                new_bias[new_idx] = bias_host[old_idx];
+            }
+            router_host = new_router;
+            bias_host = new_bias;
+            Some(order)
+        } else {
+            None
+        };
+        let router = loader.upload(&format!("{p}.mlp.gate.weight"), &router_host)?;
+        let router_bias = loader.upload(&format!("{p}.mlp.gate.bias"), &bias_host)?;
+
         Ok(Self {
             attention_query,
             mlp_query: loader.f32(
@@ -935,15 +1223,13 @@ impl LayerWeights {
                 .bf16(&format!("{p}.attn_sconv.weight"), &[hidden, 1, conv_k])?,
             post_mlp_conv: loader.bf16(&format!("{p}.mlp_sconv.weight"), &[hidden, 1, conv_k])?,
             mlp_norm: loader.bf16(&format!("{p}.mlp_norm.weight"), &[hidden])?,
-            router: loader.f32(
-                &format!("{p}.mlp.gate.weight"),
-                &[config.n_routed_experts, hidden],
-            )?,
-            router_bias: loader.f32(&format!("{p}.mlp.gate.bias"), &[config.n_routed_experts])?,
+            router,
+            router_bias,
             experts: ExpertWeights::load(
                 loader,
                 config,
-                layer,
+                gpu_experts,
+                perm.as_deref(),
                 &format!("{p}.mlp.experts"),
                 streaming,
             )?,
@@ -1145,24 +1431,106 @@ impl AttentionWeights {
     }
 }
 
+/// Reorders `experts` equal-sized contiguous slices in `raw` so output slot `i` holds input
+/// slot `perm[i]`.
+fn permute_expert_bytes(raw: &[u8], experts: usize, perm: &[usize]) -> Vec<u8> {
+    let per_e = raw.len() / experts;
+    let mut out = vec![0u8; raw.len()];
+    for (new_idx, &old_idx) in perm.iter().enumerate() {
+        out[new_idx * per_e..(new_idx + 1) * per_e]
+            .copy_from_slice(&raw[old_idx * per_e..(old_idx + 1) * per_e]);
+    }
+    out
+}
+
+/// Splits a packed scratch-pool tensor into permanent device memory (`0..gpu_experts`) and/or
+/// device-mapped host RAM (`gpu_experts..experts`) without touching the default pool for
+/// temporary allocations.
+fn split_from_scratch(
+    stream: &Arc<CudaStream>,
+    src: &ScratchSlice<'_, u8>,
+    gpu_experts: usize,
+    experts: usize,
+) -> anyhow::Result<ExpertBuf> {
+    if gpu_experts == 0 {
+        return Ok(ExpertBuf::Host(HostMapped::from_device(stream, src)?));
+    }
+    if gpu_experts >= experts {
+        let mut dev = stream.alloc_zeros::<u8>(src.len())?;
+        copy_uva_async(stream, src, &mut dev)?;
+        return Ok(ExpertBuf::Device(dev));
+    }
+    let split = (src.len() / experts) * gpu_experts;
+    let mut device = stream.alloc_zeros::<u8>(split)?;
+    copy_uva_async(stream, &src.slice(..split), &mut device)?;
+    let host = HostMapped::from_device(stream, &src.slice(split..))?;
+    Ok(ExpertBuf::Split { device, host })
+}
+
 impl ExpertWeights {
     #[expect(
         clippy::too_many_lines,
-        reason = "handles NVFP4, MXFP8, MXFP6, 4-bit scale streaming conversions, and host offload"
+        reason = "handles NVFP4, MXFP8, MXFP6, 4-bit scale streaming conversions, and split host offload"
     )]
-    fn load(
+    fn load<'s>(
         loader: &Loader<'_>,
         config: &TextConfig,
-        layer: usize,
+        gpu_experts: usize,
+        perm: Option<&[usize]>,
         p: &str,
-        streaming: Option<&StreamingContext<'_>>,
+        streaming: Option<&StreamingContext<'s>>,
     ) -> anyhow::Result<Self> {
         let experts = config.n_routed_experts;
         let hidden = config.hidden_size;
         let width = config.intermediate_size;
-        let offloaded = streaming.is_some_and(|s| {
-            siphon::memory::is_expert_layer_offloaded(config, layer, s.options.offload_experts)
-        });
+        let offloaded = gpu_experts < experts;
+
+        let load_direct =
+            |tname: &str, dtype: Dtype, shape: &[usize]| -> anyhow::Result<ExpertBuf> {
+                let (found, raw) = loader.entry(tname, shape)?;
+                ensure!(found == dtype, "{tname} is {found:?}, expected {dtype:?}");
+                let owned;
+                let bytes = if let Some(order) = perm {
+                    owned = permute_expert_bytes(raw, experts, order);
+                    owned.as_slice()
+                } else {
+                    raw
+                };
+                if gpu_experts == 0 {
+                    Ok(ExpertBuf::Host(
+                        HostMapped::new(loader.stream, bytes)
+                            .with_context(|| format!("mapping {tname}"))?,
+                    ))
+                } else if gpu_experts >= experts {
+                    Ok(ExpertBuf::Device(loader.upload(tname, bytes)?))
+                } else {
+                    let split = (bytes.len() / experts) * gpu_experts;
+                    let device = loader.upload(tname, &bytes[..split])?;
+                    let host = HostMapped::new(loader.stream, &bytes[split..])
+                        .with_context(|| format!("mapping {tname}"))?;
+                    Ok(ExpertBuf::Split { device, host })
+                }
+            };
+
+        let load_scratch = |scratch: &'s ScratchPool,
+                            tname: &str,
+                            dtype: Dtype,
+                            shape: &[usize]|
+         -> anyhow::Result<ScratchSlice<'s, u8>> {
+            let (found, raw) = loader.entry(tname, shape)?;
+            ensure!(found == dtype, "{tname} is {found:?}, expected {dtype:?}");
+            if let Some(order) = perm {
+                let permuted = permute_expert_bytes(raw, experts, order);
+                scratch
+                    .clone_htod(&permuted)
+                    .with_context(|| format!("uploading {tname} to scratch pool"))
+            } else {
+                scratch
+                    .clone_htod(raw)
+                    .with_context(|| format!("uploading {tname} to scratch pool"))
+            }
+        };
+
         let name = format!("{p}.w13_weight");
         let entry = loader
             .checkpoint
@@ -1176,7 +1544,11 @@ impl ExpertWeights {
                     let denominator = loader
                         .f32_host(&format!("{p}.{w}_weight_outer_scale_denominator"), &[1])?[0];
                     let scale = NVFP4_E2M1_MAX * NVFP4_E4M3_MAX / denominator;
-                    let values: Vec<f32> = amax.iter().map(|a| a * scale).collect();
+                    let values: Vec<f32> = if let Some(order) = perm {
+                        order.iter().map(|&i| amax[i] * scale).collect()
+                    } else {
+                        amax.iter().map(|a| a * scale).collect()
+                    };
                     loader.upload("global scale", &values)
                 };
                 let w13_global_scale = global_scale("w13")?;
@@ -1187,22 +1559,22 @@ impl ExpertWeights {
                     let ctx = streaming.context("streaming context missing")?;
                     let ops = ctx.experts.context("Experts ops missing")?;
                     if offloaded {
-                        let pack_host = |w_name: &str,
-                                         s_name: &str,
-                                         rows: usize,
-                                         k: usize|
+                        let pack_offload = |w_name: &str,
+                                            s_name: &str,
+                                            rows: usize,
+                                            k: usize|
                          -> anyhow::Result<(
                             ExpertBuf,
                             ExpertBuf,
                             CudaSlice<u8>,
                         )> {
-                            let mut w_tmp = loader.raw_scratch(
+                            let mut w_tmp = load_scratch(
                                 ctx.scratch,
                                 w_name,
                                 Dtype::U8,
                                 &[experts, rows, k / 2],
                             )?;
-                            let s_raw = loader.raw_scratch(
+                            let s_raw = load_scratch(
                                 ctx.scratch,
                                 s_name,
                                 Dtype::F8_E4M3,
@@ -1218,13 +1590,19 @@ impl ExpertWeights {
                                 experts * rows,
                                 k / 16,
                             )?;
-                            let w_host = HostMapped::from_device(loader.stream, &w_tmp)?;
-                            let s_host = HostMapped::from_device(loader.stream, &s_packed)?;
-                            Ok((ExpertBuf::Host(w_host), ExpertBuf::Host(s_host), base))
+                            let w_buf =
+                                split_from_scratch(loader.stream, &w_tmp, gpu_experts, experts)?;
+                            let s_buf =
+                                split_from_scratch(loader.stream, &s_packed, gpu_experts, experts)?;
+                            Ok((w_buf, s_buf, base))
                         };
-                        let (w13, s13, b13) =
-                            pack_host(&name, &format!("{p}.w13_weight_scale"), 2 * width, hidden)?;
-                        let (w2, s2, b2) = pack_host(
+                        let (w13, s13, b13) = pack_offload(
+                            &name,
+                            &format!("{p}.w13_weight_scale"),
+                            2 * width,
+                            hidden,
+                        )?;
+                        let (w2, s2, b2) = pack_offload(
                             &format!("{p}.w2_weight"),
                             &format!("{p}.w2_weight_scale"),
                             hidden,
@@ -1278,54 +1656,25 @@ impl ExpertWeights {
                             Some(b2),
                         )
                     }
-                } else if offloaded {
-                    (
-                        ExpertBuf::Host(loader.raw_mapped(
-                            &name,
-                            Dtype::U8,
-                            &[experts, 2 * width, hidden / 2],
-                        )?),
-                        ExpertBuf::Host(loader.raw_mapped(
-                            &format!("{p}.w13_weight_scale"),
-                            Dtype::F8_E4M3,
-                            &[experts, 2 * width, hidden / 16],
-                        )?),
-                        None,
-                        ExpertBuf::Host(loader.raw_mapped(
-                            &format!("{p}.w2_weight"),
-                            Dtype::U8,
-                            &[experts, hidden, width / 2],
-                        )?),
-                        ExpertBuf::Host(loader.raw_mapped(
-                            &format!("{p}.w2_weight_scale"),
-                            Dtype::F8_E4M3,
-                            &[experts, hidden, width / 16],
-                        )?),
-                        None,
-                    )
                 } else {
                     (
-                        ExpertBuf::Device(loader.raw(
-                            &name,
-                            Dtype::U8,
-                            &[experts, 2 * width, hidden / 2],
-                        )?),
-                        ExpertBuf::Device(loader.raw(
+                        load_direct(&name, Dtype::U8, &[experts, 2 * width, hidden / 2])?,
+                        load_direct(
                             &format!("{p}.w13_weight_scale"),
                             Dtype::F8_E4M3,
                             &[experts, 2 * width, hidden / 16],
-                        )?),
+                        )?,
                         None,
-                        ExpertBuf::Device(loader.raw(
+                        load_direct(
                             &format!("{p}.w2_weight"),
                             Dtype::U8,
                             &[experts, hidden, width / 2],
-                        )?),
-                        ExpertBuf::Device(loader.raw(
+                        )?,
+                        load_direct(
                             &format!("{p}.w2_weight_scale"),
                             Dtype::F8_E4M3,
                             &[experts, hidden, width / 16],
-                        )?),
+                        )?,
                         None,
                     )
                 };
@@ -1336,6 +1685,7 @@ impl ExpertWeights {
                         w13_scale_base,
                         w2_scale_base,
                     },
+                    gpu_experts,
                     w13,
                     w13_scale,
                     w2,
@@ -1347,37 +1697,26 @@ impl ExpertWeights {
                 let target =
                     streaming.map_or(Mxfp8ExpertFormat::Mxfp8, |s| s.options.mxfp8_experts);
                 match target {
-                    Mxfp8ExpertFormat::Mxfp8 => {
-                        let load_buf = |tname: &str,
-                                        dtype: Dtype,
-                                        shape: &[usize]|
-                         -> anyhow::Result<ExpertBuf> {
-                            if offloaded {
-                                Ok(ExpertBuf::Host(loader.raw_mapped(tname, dtype, shape)?))
-                            } else {
-                                Ok(ExpertBuf::Device(loader.raw(tname, dtype, shape)?))
-                            }
-                        };
-                        Ok(Self {
-                            format: ExpertFormat::Mxfp8,
-                            w13: load_buf(&name, Dtype::F8_E4M3, &[experts, 2 * width, hidden])?,
-                            w13_scale: load_buf(
-                                &format!("{p}.w13_weight_scale"),
-                                Dtype::U8,
-                                &[experts, 2 * width, hidden / 32],
-                            )?,
-                            w2: load_buf(
-                                &format!("{p}.w2_weight"),
-                                Dtype::F8_E4M3,
-                                &[experts, hidden, width],
-                            )?,
-                            w2_scale: load_buf(
-                                &format!("{p}.w2_weight_scale"),
-                                Dtype::U8,
-                                &[experts, hidden, width / 32],
-                            )?,
-                        })
-                    }
+                    Mxfp8ExpertFormat::Mxfp8 => Ok(Self {
+                        format: ExpertFormat::Mxfp8,
+                        gpu_experts,
+                        w13: load_direct(&name, Dtype::F8_E4M3, &[experts, 2 * width, hidden])?,
+                        w13_scale: load_direct(
+                            &format!("{p}.w13_weight_scale"),
+                            Dtype::U8,
+                            &[experts, 2 * width, hidden / 32],
+                        )?,
+                        w2: load_direct(
+                            &format!("{p}.w2_weight"),
+                            Dtype::F8_E4M3,
+                            &[experts, hidden, width],
+                        )?,
+                        w2_scale: load_direct(
+                            &format!("{p}.w2_weight_scale"),
+                            Dtype::U8,
+                            &[experts, hidden, width / 32],
+                        )?,
+                    }),
                     Mxfp8ExpertFormat::Mxfp6 => {
                         let ctx = streaming.context("streaming context missing")?;
                         let ops = ctx.experts.context("Experts ops missing")?;
@@ -1386,13 +1725,13 @@ impl ExpertWeights {
                                         rows: usize,
                                         k: usize|
                          -> anyhow::Result<(ExpertBuf, ExpertBuf, ExpertBuf)> {
-                            let w_raw = loader.raw_scratch(
+                            let w_raw = load_scratch(
                                 ctx.scratch,
                                 w_name,
                                 Dtype::F8_E4M3,
                                 &[experts, rows, k],
                             )?;
-                            let s_raw = loader.raw_scratch(
+                            let s_raw = load_scratch(
                                 ctx.scratch,
                                 s_name,
                                 Dtype::U8,
@@ -1414,9 +1753,14 @@ impl ExpertWeights {
                                 drop(w_raw);
                                 drop(s_raw);
                                 Ok((
-                                    ExpertBuf::Host(HostMapped::from_device(loader.stream, &lo4)?),
-                                    ExpertBuf::Host(HostMapped::from_device(loader.stream, &hi2)?),
-                                    ExpertBuf::Host(HostMapped::from_device(loader.stream, &s_out)?),
+                                    split_from_scratch(loader.stream, &lo4, gpu_experts, experts)?,
+                                    split_from_scratch(loader.stream, &hi2, gpu_experts, experts)?,
+                                    split_from_scratch(
+                                        loader.stream,
+                                        &s_out,
+                                        gpu_experts,
+                                        experts,
+                                    )?,
                                 ))
                             } else {
                                 let (lo4, hi2, s_out) =
@@ -1438,6 +1782,7 @@ impl ExpertWeights {
                         )?;
                         Ok(Self {
                             format: ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 },
+                            gpu_experts,
                             w13,
                             w13_scale,
                             w2,
@@ -1459,13 +1804,13 @@ impl ExpertWeights {
                                         rows: usize,
                                         k: usize|
                          -> anyhow::Result<PackedNvfp4> {
-                            let w_raw = loader.raw_scratch(
+                            let w_raw = load_scratch(
                                 ctx.scratch,
                                 w_name,
                                 Dtype::F8_E4M3,
                                 &[experts, rows, k],
                             )?;
-                            let s_raw = loader.raw_scratch(
+                            let s_raw = load_scratch(
                                 ctx.scratch,
                                 s_name,
                                 Dtype::U8,
@@ -1498,27 +1843,35 @@ impl ExpertWeights {
                                     )?;
                                     drop(s_8bit);
                                     Ok(PackedNvfp4 {
-                                        weight: ExpertBuf::Host(HostMapped::from_device(
+                                        weight: split_from_scratch(
                                             loader.stream,
                                             &w_out,
-                                        )?),
-                                        scales: ExpertBuf::Host(HostMapped::from_device(
+                                            gpu_experts,
+                                            experts,
+                                        )?,
+                                        scales: split_from_scratch(
                                             loader.stream,
                                             &s_packed,
-                                        )?),
+                                            gpu_experts,
+                                            experts,
+                                        )?,
                                         global_scale,
                                         scale_base: Some(base),
                                     })
                                 } else {
                                     Ok(PackedNvfp4 {
-                                        weight: ExpertBuf::Host(HostMapped::from_device(
+                                        weight: split_from_scratch(
                                             loader.stream,
                                             &w_out,
-                                        )?),
-                                        scales: ExpertBuf::Host(HostMapped::from_device(
+                                            gpu_experts,
+                                            experts,
+                                        )?,
+                                        scales: split_from_scratch(
                                             loader.stream,
                                             &s_8bit,
-                                        )?),
+                                            gpu_experts,
+                                            experts,
+                                        )?,
                                         global_scale,
                                         scale_base: None,
                                     })
@@ -1578,6 +1931,7 @@ impl ExpertWeights {
                                 w13_scale_base: p13.scale_base,
                                 w2_scale_base: p2.scale_base,
                             },
+                            gpu_experts,
                             w13: p13.weight,
                             w13_scale: p13.scales,
                             w2: p2.weight,

@@ -49,8 +49,11 @@ READ_ONLY = {
     "weight", "scales", "global_scale", "router", "bias", "norm_weight", "conv_weight",
     "q_scale", "r_scale", "k_weight", "v_weight", "k_static", "v_static", "table",
     "w13", "s13", "g13", "w2", "s2", "g2", "forget", "gain",
+    # Split/offloaded expert weights, scales, and 4-bit offset bases (read-only tensors loaded at startup).
+    "w13_host", "s13_host", "w2_host", "s2_host", "s13_base", "s2_base",
     # MXFP6 2-plane expert weights (read-only tensors loaded at startup).
     "w13_lo4", "w13_hi2", "w2_lo4", "w2_hi2", "w_lo4", "w_hi2",
+    "w13_lo4_host", "w13_hi2_host", "w2_lo4_host", "w2_hi2_host",
     # Depth attention: learned queries (copied from the weights at load) and the RMS
     # norm weights of the destinations.
     "queries", "weight0", "weight1", "weight2", "weight3",
