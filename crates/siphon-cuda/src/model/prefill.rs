@@ -3133,7 +3133,7 @@ impl Ctx {
             self.kernels.linear.prefetch(
                 &self.stream,
                 &self.visit_prefetch(layer, messages, true),
-                self.prefetch_pace(layer),
+                self.prefetch_pace(layer, true),
             )?;
         }
         // The sliding rings as decode prefetches them (see `Ctx::prefetch_rest`), from the

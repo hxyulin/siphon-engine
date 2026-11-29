@@ -81,6 +81,38 @@ __device__ __forceinline__ uint32_t load_stream_u8(const void* p, uint64_t polic
 __device__ __forceinline__ float bf16_lo(uint32_t pair) { return __uint_as_float(pair << 16); }
 __device__ __forceinline__ float bf16_hi(uint32_t pair) { return __uint_as_float(pair & 0xffff0000u); }
 
+#if SIPHON_SM89
+// Two E2M1 values directly to F32 * 2^-112 via PRMT LUT + shifts, eliminating all
+// F2F.F32.F16 instructions on Ada while staying bit-exact when paired with e4m3_p112_sm89.
+__device__ __forceinline__ float2 e2m1x2_m112_sm89(uint32_t byte) {
+    const uint32_t select = ((byte & 0x77u) * 0x110u) & 0x7070u;
+    uint32_t h;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(select));
+    const uint32_t lo = ((h & 0xffffu) << 13) | ((byte & 0x8u) << 28);
+    const uint32_t hi = ((h & 0xffff0000u) >> 3) | ((byte & 0x80u) << 24);
+    return make_float2(__uint_as_float(lo), __uint_as_float(hi));
+}
+
+// Finite E4M3 scale byte to float(s) * 2^112 without F2F.F32.F16.
+__device__ __forceinline__ float e4m3_p112_sm89(uint32_t bits) {
+    const uint32_t h = uint32_t(__nv_cvt_fp8_to_halfraw(uint8_t(bits), __NV_E4M3).x);
+    const uint32_t mag = h & 0x7fffu;
+    const uint32_t f = mag == 0u ? 0u : (((mag << 13) + (224u << 23)) | ((h & 0x8000u) << 16));
+    return __uint_as_float(f);
+}
+
+// Sum of 8 BF16 inputs (`x`, 4 words) times 8 E2M1 weights (`w`, 4 bytes) scaled by 2^-112.
+__device__ __forceinline__ float dot8_e2m1_m112_sm89(const uint32_t* x, uint32_t w, float acc) {
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const float2 wv = e2m1x2_m112_sm89(w >> (8 * b));
+        acc = fmaf(bf16_lo(x[b]), wv.x, acc);
+        acc = fmaf(bf16_hi(x[b]), wv.y, acc);
+    }
+    return acc;
+}
+#endif
+
 // Two E2M1 values, low nibble first, decoded by the hardware converter. Every E2M1 value is
 // exact in half precision.
 __device__ __forceinline__ float2 e2m1x2(uint32_t bits) {
@@ -117,6 +149,7 @@ __device__ __forceinline__ uint32_t unpack_scale4_pair(uint32_t packed_byte, uin
     return s0 | (s1 << 8);
 }
 
+#if !SIPHON_SM89
 // Sum of 8 BF16 inputs (`x`, 4 words) times 8 E2M1 weights (`w`, 4 bytes).
 __device__ __forceinline__ float dot8_e2m1(const uint32_t* x, uint32_t w, float acc) {
 #pragma unroll
@@ -127,6 +160,7 @@ __device__ __forceinline__ float dot8_e2m1(const uint32_t* x, uint32_t w, float 
     }
     return acc;
 }
+#endif
 
 // Sum of 4 BF16 inputs (`x`, 2 words) times 4 E4M3 weights (`w`, 4 bytes).
 __device__ __forceinline__ float dot4_e4m3(const uint32_t* x, uint32_t w, float acc) {
@@ -202,7 +236,7 @@ struct WarpRows {
     }
 
     // Stream all weight chunks before all scale chunks so each warp issues two contiguous
-    // bursts instead of bouncing GDDR7 row buffers between the weight and scale tensors.
+    // bursts instead of bouncing DRAM row buffers between the weight and scale tensors.
     __device__ __forceinline__ void load_all(int lane) {
 #pragma unroll
         for (int i = 0; i < kChunks; ++i) {
@@ -231,6 +265,7 @@ struct WarpRows {
         for (int i = 0; i < kChunks; ++i) {
             const int chunk = lane + 32 * i;
             const int p = chunk % G::kRowChunks;
+            const uint4 wi = w[i];
             uint32_t sc = s[i];
             if constexpr (kScale4) {
                 const int r = chunk / G::kRowChunks;
@@ -248,13 +283,19 @@ struct WarpRows {
                 const uint32_t xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
                 float group = 0.f;
                 if constexpr (kFp4) {
-                    group = dot8_e2m1(xv, word(w[i], 2 * g), group);
-                    group = dot8_e2m1(xv + 4, word(w[i], 2 * g + 1), group);
+#if SIPHON_SM89
+                    group = dot8_e2m1_m112_sm89(xv, word(wi, 2 * g), group);
+                    group = dot8_e2m1_m112_sm89(xv + 4, word(wi, 2 * g + 1), group);
+                    sum = fmaf(e4m3_p112_sm89(sc >> (8 * g)), group, sum);
+#else
+                    group = dot8_e2m1(xv, word(wi, 2 * g), group);
+                    group = dot8_e2m1(xv + 4, word(wi, 2 * g + 1), group);
                     sum = fmaf(e4m3(sc >> (8 * g)), group, sum);
+#endif
                 } else {
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        group = dot4_e4m3(xv + 2 * j, word(w[i], j), group);
+                        group = dot4_e4m3(xv + 2 * j, word(wi, j), group);
                     }
                     sum = e8m0(sc & 0xff) * group;
                 }

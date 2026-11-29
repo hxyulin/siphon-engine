@@ -537,8 +537,10 @@ struct Ctx {
     spec_beta: Option<f32>,
     /// Bytes of the LM head prefetched into L2 during the last visit (`<= L2 / 2`, capped at 32 MiB).
     lm_head_prefetch_bytes: usize,
-    /// Paced L2 prefetch rate in TB/s for FP8 weights, scaled from the GPU's peak DRAM bandwidth.
+    /// Paced L2 prefetch rate in TB/s for `B = 1` FP8 decode, scaled from peak DRAM bandwidth.
     prefetch_tb_per_s: f32,
+    /// Paced L2 prefetch rate in TB/s for multi-row FP8 verify/batch passes.
+    prefetch_rows_tb_per_s: f32,
 }
 
 impl std::fmt::Debug for Model {
@@ -807,6 +809,8 @@ impl Model {
         let peak_tb_per_s = (gpu.dram_bandwidth_bytes_per_sec()? / 1e12) as f32;
         let prefetch_tb_per_s =
             (peak_tb_per_s * PREFETCH_BW_FRACTION).clamp(0.15, PREFETCH_TB_PER_S_MAX);
+        let prefetch_rows_tb_per_s =
+            (peak_tb_per_s * PREFETCH_ROWS_BW_FRACTION).clamp(0.15, PREFETCH_TB_PER_S_MAX);
         Ok(Self {
             ctx: Ctx {
                 config,
@@ -836,6 +840,7 @@ impl Model {
                 spec_beta: None,
                 lm_head_prefetch_bytes,
                 prefetch_tb_per_s,
+                prefetch_rows_tb_per_s,
             },
             passes,
             rounded_below: 0,
@@ -2068,7 +2073,7 @@ impl Model {
         first.extend(first_window.iter().flatten().map(|r| r as &dyn Prefetch));
         ctx.kernels
             .linear
-            .prefetch(&ctx.stream, &first, ctx.prefetch_pace(plan[0].0.0))?;
+            .prefetch(&ctx.stream, &first, ctx.prefetch_pace(plan[0].0.0, false))?;
         for layer in 0..core_start {
             taps.visit(ctx, &s.hidden)?;
             ctx.visit(
@@ -2343,9 +2348,13 @@ const LM_HEAD_PREFETCH_BYTES: usize = 32 << 20;
 /// widths 1..=8 by 0.06 to 0.11 ms); 0.8 took 4.354 and 4.869; 0.9 took 4.487 and 4.946;
 /// loads took 4.528 and 4.962; no prefetch took 5.051 and 5.467.
 /// Target fraction of theoretical peak DRAM bandwidth for paced FP8 L2 prefetches.
-/// Matches ~1.50 TB/s on RTX 5090 (1.792 TB/s * 0.84) and ~0.70 TB/s on RTX 4090
-/// (1.008 TB/s * 0.70), scaling smoothly to 4060–4080 and 5060–5080 GPUs.
-const PREFETCH_BW_FRACTION: f32 = if cfg!(sm89) { 0.70 } else { 0.84 };
+/// Matches ~1.50 TB/s on RTX 5090 (1.792 TB/s * 0.84). On Ada (`sm_89`), enabling the
+/// `B = 1` megakernel shortened the chain between prefetches so 0.80 (~0.81 TB/s on RTX
+/// 4090) won across contexts 0, 4K and 32K (4.225 / 4.365 / 4.791 ms vs 4.285 / 4.451 /
+/// 4.891 at 0.70), while multi-row verify/batch peaks at 0.75 (~0.76 TB/s).
+const PREFETCH_BW_FRACTION: f32 = if cfg!(sm89) { 0.80 } else { 0.84 };
+/// Target fraction of theoretical peak DRAM bandwidth for multi-row FP8 L2 prefetches.
+const PREFETCH_ROWS_BW_FRACTION: f32 = if cfg!(sm89) { 0.75 } else { 0.84 };
 /// Upper clamp on paced prefetch rate (TB/s).
 const PREFETCH_TB_PER_S_MAX: f32 = 2.0;
 
@@ -2599,7 +2608,7 @@ impl Ctx {
         }
         self.kernels
             .linear
-            .prefetch(&self.stream, &prefetch, self.prefetch_pace(layer))
+            .prefetch(&self.stream, &prefetch, self.prefetch_pace(layer, rows))
     }
 
     /// The pace of a prefetch that runs beside a visit of `layer`. With FP8 weights a
@@ -2608,9 +2617,13 @@ impl Ctx {
     /// paced at 1.5 TB/s beside sliding layers, a step took 3.669 instead of 3.767 ms at
     /// context 0 but 4.934 instead of 4.777 ms at 32K, where it slowed the attention's
     /// reads of the window's cache. At 1.2 TB/s it took 3.831 ms at context 0.
-    fn prefetch_pace(&self, layer: usize) -> Pace {
+    fn prefetch_pace(&self, layer: usize, rows: bool) -> Pace {
         if self.weights.layers[layer].fp8.is_some() {
-            Pace::Rate(self.prefetch_tb_per_s)
+            Pace::Rate(if rows {
+                self.prefetch_rows_tb_per_s
+            } else {
+                self.prefetch_tb_per_s
+            })
         } else {
             Pace::Loads
         }
