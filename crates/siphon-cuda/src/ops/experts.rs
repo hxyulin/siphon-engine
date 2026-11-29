@@ -421,6 +421,8 @@ impl RowFormat {
 
     const fn from_quant(format: QuantFormat) -> Self {
         match format {
+            QuantFormat::Mxfp8 if !crate::BLOCK_SCALED_MMA => Self::Fp8PerRowNatural,
+            QuantFormat::Mxfp8Paired if !crate::BLOCK_SCALED_MMA => Self::Fp8PerRowPaired,
             QuantFormat::Mxfp8 => Self::Mxfp8,
             QuantFormat::Mxfp8Paired => Self::Fp8Paired,
             QuantFormat::Nvfp4 => Self::Nvfp4,
@@ -512,7 +514,8 @@ impl QuantizedRows {
             format,
             values: self.values.slice_mut(..val_bytes),
             scales: self.scales.slice_mut(..scale_bytes),
-            outer: (format == QuantFormat::Nvfp4).then(|| self.outer.slice_mut(..rows)),
+            outer: (!crate::BLOCK_SCALED_MMA || format == QuantFormat::Nvfp4)
+                .then(|| self.outer.slice_mut(..rows)),
         })
     }
 

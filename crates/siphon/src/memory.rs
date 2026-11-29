@@ -617,7 +617,6 @@ impl Planner {
                 inputs.prefill_chunk,
                 inputs.sms,
                 inputs.prefill_dense_fp8,
-                inputs.block_scaled_mma,
             ) + inputs.prefill_chunk * taps * hidden * 2
                 + offload_prefill_stage_bytes(
                     inputs.checkpoint,
@@ -1250,13 +1249,7 @@ fn extra_bank_blocks(c: &TextConfig) -> usize {
     clippy::too_many_lines,
     reason = "phase-aliased prefill scratch breakdown"
 )]
-fn rows_scratch_arena(
-    c: &TextConfig,
-    rows: usize,
-    invariant: bool,
-    sms: usize,
-    block_scaled_mma: bool,
-) -> usize {
+fn rows_scratch_arena(c: &TextConfig, rows: usize, invariant: bool, sms: usize) -> usize {
     const ALIGN: usize = 256;
     let align_add = |off: usize, bytes: usize| off.next_multiple_of(ALIGN) + bytes.max(1);
 
@@ -1332,11 +1325,7 @@ fn rows_scratch_arena(
     // `attention.partials`, `moe.router`, `moe.quantized`, and `moe.quantized_in` all live
     // inside Region B across strictly disjoint phases. Phase A reuses a single `gate.inputs`
     // slot sequentially and aliases `proj` (dead in Phase A).
-    let dense_vals = if block_scaled_mma {
-        rows * (4 * hidden).max(q_dims)
-    } else {
-        rows * (3 * hidden).max(q_dims)
-    };
+    let dense_vals = rows * (4 * hidden).max(q_dims);
     let b_after_dense = align_add(align_add(region_b, dense_vals), (dense_vals / 32).max(1));
     let b_after_gdown = align_add(b_after_dense, 3 * rows * rank * 2);
     let b_after_proj = align_add(b_after_dense, rows * hidden * 2);
@@ -1419,12 +1408,7 @@ fn rows_scratch_arena(
 }
 
 /// Persistent per-chunk buffers of `PrefillScratch::new` shared by prefill and invariant chunks.
-fn rows_scratch_persistent(
-    c: &TextConfig,
-    rows: usize,
-    invariant: bool,
-    block_scaled_mma: bool,
-) -> usize {
+fn rows_scratch_persistent(c: &TextConfig, rows: usize, invariant: bool) -> usize {
     let hidden = c.hidden_size;
     let kv_dims = c.num_key_value_heads * c.head_dim;
     let top_k = c.num_experts_per_tok;
@@ -1437,20 +1421,14 @@ fn rows_scratch_persistent(
     let bf16_per_row = if invariant {
         5 * hidden + 2 * kv_dims
     } else {
-        (2 + blocks + 1) * hidden
-            + if block_scaled_mma {
-                looped * 4 * rank
-            } else {
-                0
-            }
+        (2 + blocks + 1) * hidden + looped * 4 * rank
     };
     // Persistent F32: blocks (+ extra bank if needed) and bank_normed on invariant chunks only,
-    // plus message_probs (1 looped slot, or all `looped` layers when precomputing message halves).
+    // plus message_probs (1 looped slot on invariant chunks, all `looped` layers on prefill).
     let f32_per_row = if invariant {
         (blocks + 1) * hidden + 4 * FUSED_MAX_CANDIDATES
     } else {
-        let prob_sets = if block_scaled_mma { looped } else { 1 };
-        prob_sets * 4 * FUSED_MAX_CANDIDATES
+        looped * 4 * FUSED_MAX_CANDIDATES
     };
     let pairs = rows * top_k;
     rows * (2 * bf16_per_row + 4 * f32_per_row + 4) + 4 * (1 + pairs + rows)
@@ -1459,13 +1437,7 @@ fn rows_scratch_persistent(
 /// `PrefillScratch::new` for a non-invariant prefill chunk of `rows` rows, including the
 /// phase-aliased arena (which holds `gate.dense`, `attention.partials`, `moe.router`,
 /// `moe.quantized*`, and `HEAD_ROWS` of `head_logits`/`head_capped`) and small grouping metadata.
-fn rows_scratch(
-    c: &TextConfig,
-    rows: usize,
-    sms: usize,
-    prefill_dense_fp8: bool,
-    block_scaled_mma: bool,
-) -> usize {
+fn rows_scratch(c: &TextConfig, rows: usize, sms: usize, prefill_dense_fp8: bool) -> usize {
     let heads = c.num_attention_heads;
     let top_k = c.num_experts_per_tok;
     let experts = c.n_routed_experts;
@@ -1475,17 +1447,15 @@ fn rows_scratch(
         + 16 * pairs.min(pairs / 64 + experts) // tiles
         + 4 * (rows * (heads / c.num_key_value_heads)).div_ceil(128) * c.num_key_value_heads
         + cublas_workspace;
-    rows_scratch_persistent(c, rows, false, block_scaled_mma)
-        + rows_scratch_arena(c, rows, false, sms, block_scaled_mma)
-        + prefill_only
+    rows_scratch_persistent(c, rows, false) + rows_scratch_arena(c, rows, false, sms) + prefill_only
 }
 
 /// `PrefillScratch::new` for an invariant chunk (`verify`, `batch`, `batch_verify`):
 /// omits prefill-only attention partials, MoE grouping/quantized scratch, and F32 `head_capped`.
 fn invariant_rows_scratch(c: &TextConfig, rows: usize, sms: usize) -> usize {
     let base_rows_attn = 4 * ROWS_ATTENTION_ROWS * (c.head_dim + 2);
-    rows_scratch_persistent(c, rows, true, false)
-        + rows_scratch_arena(c, rows, true, sms, false)
+    rows_scratch_persistent(c, rows, true)
+        + rows_scratch_arena(c, rows, true, sms)
         + base_rows_attn
         + invariant_scratch(c, rows)
 }
@@ -2377,8 +2347,8 @@ mod tests {
     #[test]
     fn prefill_scratch_grows_with_the_chunk() {
         let c = config();
-        let small = rows_scratch(&c, 8, 170, false, true);
-        let large = rows_scratch(&c, 2048, 170, false, true);
+        let small = rows_scratch(&c, 8, 170, false);
+        let large = rows_scratch(&c, 2048, 170, false);
         // With the consolidated phase-aliased arena and BF16 non-invariant prefill states
         // (blocks+bank_normed persistent in BF16, bank aliasing blocks[3], dense/partials/router/
         // quantized in Region B), prefill scratch grows by ~80-115 KB/row.
@@ -2402,7 +2372,7 @@ mod tests {
         // Invariant scratch is strictly smaller than full prefill scratch at the same rows
         // (no 16+ MiB flash attention partials or quantized MoE buffers).
         let inv8 = invariant_rows_scratch(&c, 8, 170);
-        let pre8 = rows_scratch(&c, 8, 170, false, true);
+        let pre8 = rows_scratch(&c, 8, 170, false);
         assert!(inv8 < pre8, "inv8={inv8} should be < pre8={pre8}");
     }
 

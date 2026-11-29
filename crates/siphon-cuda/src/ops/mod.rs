@@ -112,6 +112,12 @@ impl QuantDest<'_> {
                 "quantized outer scales has {} elements, expected {rows}",
                 outer.len()
             );
+        } else if let Some(outer) = self.outer.as_ref() {
+            ensure!(
+                outer.len() == rows,
+                "quantized outer scales has {} elements, expected {rows}",
+                outer.len()
+            );
         }
         Ok(())
     }
