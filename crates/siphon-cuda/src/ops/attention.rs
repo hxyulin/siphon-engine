@@ -108,10 +108,10 @@ const PREFILL_WS_BLOCK: u32 = 384;
 /// Dynamic shared memory of a prefill block, checked against the kernel's layout by
 /// `static_assert`s in `attention.cu`. One block fits on an SM.
 const PREFILL_SHARED_BYTES: u32 = 84_432;
-/// Dynamic shared memory of a Blackwell warp-specialized prefill block (4-stage FP4 or
-/// 3-stage FP8 K/VT ring plus 2-stage private V staging), checked against `PrefillWsShared`'s
-/// `static_assert`s.
-const PREFILL_WS_SHARED_BYTES: u32 = 86_016;
+/// Dynamic shared memory of a warp-specialized prefill block (4-stage FP4 or 3-stage FP8
+/// K/VT ring on `sm_120a`; 3-stage E4M3 K/VT ring plus 2-stage raw K/V staging on `sm_89`),
+/// checked against `PrefillWsShared`'s `static_assert`s.
+const PREFILL_WS_SHARED_BYTES: u32 = if cfg!(sm89) { 88_064 } else { 86_016 };
 /// Maximum global `block_m` blocks across up to `BATCH_ROWS` packed slices totaling at most
 /// `MAX_PREFILL_ROWS` rows (`kPrefillPackedMaxBlocks` in `attention.cu`).
 pub const PREFILL_PACKED_MAX_BLOCKS: usize = 192;
@@ -1338,15 +1338,10 @@ impl Attention {
                 PREFILL_SHARED_BYTES.cast_signed(),
             )?;
         }
-        let ws_smem = if crate::BLOCK_SCALED_MMA {
-            PREFILL_WS_SHARED_BYTES
-        } else {
-            PREFILL_SHARED_BYTES
-        };
         for function in [&prefill_fp8_mma, &prefill_fp4_mma, &prefill_fp4_g32_mma] {
             function.set_attribute(
                 CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                ws_smem.cast_signed(),
+                PREFILL_WS_SHARED_BYTES.cast_signed(),
             )?;
         }
         let sms = u32::try_from(
@@ -2681,16 +2676,14 @@ impl Attention {
         let (function, warp_specialized) = match (&*cache.data, products) {
             (KvData::Bf16 { .. }, _) => (&self.prefill, false),
             (KvData::Fp8 { .. }, Products::Bf16) => (&self.prefill_fp8, false),
-            (KvData::Fp8 { .. }, Products::Fp8 | Products::Fp4) => {
-                (&self.prefill_fp8_mma, crate::BLOCK_SCALED_MMA)
-            }
-            // On sm_89, `prefill_attention_fp4[_g32]_mma` decodes staged NVFP4 keys and values to
-            // E4M3 and runs both Q K^T and P V on native Ada FP8 tensor cores (330 TF/s).
+            (KvData::Fp8 { .. }, Products::Fp8 | Products::Fp4) => (&self.prefill_fp8_mma, true),
+            // On sm_89, `prefill_attention_fp4[_g32]_mma` runs the warp-specialized kernel:
+            // producer warps decode NVFP4 keys/values to E4M3 while consumer warps run Ada FP8 MMA.
             (KvData::Nvfp4 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
-                (&self.prefill_fp4_mma, false)
+                (&self.prefill_fp4_mma, true)
             }
             (KvData::Nvfp4G32 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
-                (&self.prefill_fp4_g32_mma, false)
+                (&self.prefill_fp4_g32_mma, true)
             }
             (KvData::Nvfp4 { .. }, Products::Bf16 | Products::Fp8) => (&self.prefill_fp4, false),
             (KvData::Nvfp4 { .. }, Products::Fp4) => {
@@ -2860,14 +2853,12 @@ impl Attention {
         let (function, warp_specialized) = match (&*cache.data, products) {
             (KvData::Bf16 { .. }, _) => (&self.prefill, false),
             (KvData::Fp8 { .. }, Products::Bf16) => (&self.prefill_fp8, false),
-            (KvData::Fp8 { .. }, Products::Fp8 | Products::Fp4) => {
-                (&self.prefill_fp8_mma, crate::BLOCK_SCALED_MMA)
-            }
+            (KvData::Fp8 { .. }, Products::Fp8 | Products::Fp4) => (&self.prefill_fp8_mma, true),
             (KvData::Nvfp4 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
-                (&self.prefill_fp4_mma, false)
+                (&self.prefill_fp4_mma, true)
             }
             (KvData::Nvfp4G32 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
-                (&self.prefill_fp4_g32_mma, false)
+                (&self.prefill_fp4_g32_mma, true)
             }
             (KvData::Nvfp4 { .. }, Products::Bf16 | Products::Fp8) => (&self.prefill_fp4, false),
             (KvData::Nvfp4 { .. }, Products::Fp4) => {

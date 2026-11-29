@@ -2840,6 +2840,39 @@ __device__ __forceinline__ void mma_fp4(float (&c)[4], const uint32_t (&a)[4], u
 #endif
 }
 
+#if SIPHON_SM89
+// Ada 660 TF/s FP8 MMA with F16 accumulator (2x throughput of F32-acc mma_fp8).
+// d[0] holds (c[0], c[1]) as f16x2, d[1] holds (c[2], c[3]) as f16x2.
+__device__ __forceinline__ void mma_fp8_f16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
+        "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};"
+        : "+r"(d[0]), "+r"(d[1])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Fast Ada E2M1x8 * E4M3_scale -> E4M3x8 decode using direct IEEE F16 subnormal
+// bit-placement: for every 4-bit E2M1 code (s, m), `(s << 15) | (m << 9)` equals
+// `value(s, m) * 2^-14` bit-exactly in IEEE F16 (with m=1 as subnormal 0.5*2^-14).
+// Multiplying by `2^7` then `sc_x128 = scale * 2^7` (<= 448*128 = 57,344 < 65,504)
+// cuts Producer INT32 decode instructions by ~3x with zero IMADs.
+__device__ __forceinline__ void e2m1x8_scale_to_e4m3x8_sm89(uint32_t raw, __half2 sc_x128, uint32_t& e_lo,
+                                                            uint32_t& e_hi) {
+    const __half2 k128 = __halves2half2(__ushort_as_half(0x5800u), __ushort_as_half(0x5800u));
+    const uint32_t h0 = ((raw << 12) & 0x80008000u) | ((raw << 9) & 0x0e000e00u);  // (n0, n4) * 2^-14
+    const uint32_t h1 = ((raw << 8) & 0x80008000u) | ((raw << 5) & 0x0e000e00u);   // (n1, n5) * 2^-14
+    const uint32_t h2 = ((raw << 4) & 0x80008000u) | ((raw << 1) & 0x0e000e00u);   // (n2, n6) * 2^-14
+    const uint32_t h3 = (raw & 0x80008000u) | ((raw >> 3) & 0x0e000e00u);          // (n3, n7) * 2^-14
+    const uint32_t p0 = hmul2_bits(hmul2_bits(h0, k128), sc_x128);
+    const uint32_t p1 = hmul2_bits(hmul2_bits(h1, k128), sc_x128);
+    const uint32_t p2 = hmul2_bits(hmul2_bits(h2, k128), sc_x128);
+    const uint32_t p3 = hmul2_bits(hmul2_bits(h3, k128), sc_x128);
+    const uint32_t u01 = f16x4_to_e4m3x4(p0, p1);  // [n0, n4, n1, n5]
+    const uint32_t u23 = f16x4_to_e4m3x4(p2, p3);  // [n2, n6, n3, n7]
+    e_lo = prmt(u01, u23, 0x6420u);                // [n0, n1, n2, n3]
+    e_hi = prmt(u01, u23, 0x7531u);                // [n4, n5, n6, n7]
+}
+#endif
+
 // c += a b, FP8 E4M3 with F32 accumulators: on sm_120a, block-scaled MMA with A scales of
 // rows g and g + 8 from byte 0 of lanes 4g and 4g + 1's `scale_a`, B scales 1; on sm_89,
 // native Ada FP8 MMA (per-head-row Q scale folded into `row_score_scale`, unscaled K/V/P).
@@ -4591,40 +4624,23 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
 
 constexpr int kPrefillWarps = 8;
 
-#if !SIPHON_SM89
 // ============================================================================
-// Blackwell (sm_120a) Warp-Specialized 12-Warp Prefill Attention
+// Warp-Specialized 12-Warp Prefill Attention
 // (8 Consumer Warps in 2 Warpgroups + 4 Producer/Prep Warps in 1 Warpgroup)
 // ============================================================================
-// Uses dynamic register reallocation (`setmaxnreg.inc 208` for Consumers,
+// On sm_120a: uses dynamic register reallocation (`setmaxnreg.inc 208` for Consumers,
 // `setmaxnreg.dec 88` for Producer -> 3 warps/scheduler, 64,512 <= 65,536 regs/SM)
-// and a 3-stage SMEM K/VT ring (`k_ring`, `vt_ring`) plus a 2-stage private V
-// staging buffer so Producer overlaps `cp.async` + `prepare_vt` asynchronously
-// ahead of Consumers, while Consumer WG0 and WG1 ping-pong Tensor Core vs SFU
-// softmax with hardware-sleeping named barriers.
+// and mbarrier-synchronized K/VT ring (`k_ring`, `vt_ring`) + 2-stage V staging.
+// On sm_89: uses static 168 regs/thread (`__launch_bounds__(384, 1)`), hardware-sleeping
+// named barriers (`bar.arrive`/`bar.sync`), a 3-stage E4M3 K/VT ring (with Producer
+// decoding NVFP4 K+V into E4M3 concurrently with Consumers), and Ada's 660 TF/s F16-acc
+// FP8 MMA for P V.
 constexpr int kWsConsumerWarps = 8;
 constexpr int kWsProducerWarps = 4;
 constexpr int kWsWarps = kWsConsumerWarps + kWsProducerWarps;
 constexpr int kWsThreads = kWsWarps * 32;
 
-template <class F>
-struct alignas(16) PrefillWsShared {
-    static constexpr int kRows = 16 * kWsConsumerWarps;
-    static constexpr int kStages = F::kFp4 ? 4 : 3;
-    static constexpr int kKBytes =
-        F::kFp4 ? kPrefillKeys * (kFp4HeadBytes + F::kFp4Scales) : kPrefillKeys * kHeadDim;
-    static constexpr int kVtBytes = kPrefillKeys * kHeadDim;
-    alignas(16) uint8_t k_ring[kStages][kKBytes];
-    alignas(16) uint8_t vt_ring[kStages][kVtBytes];
-    alignas(16) uint8_t v_stage[2][kKBytes];
-    alignas(16) __nv_bfloat16 bias[kRows * kBiasStride];
-    alignas(8) uint64_t tile_ready[kStages];
-    alignas(8) uint64_t slot_done[kStages];
-    unsigned tiles[kPrefillMaxBlocks + 1];
-    unsigned wm[8];
-    bool last;
-};
-
+#if !SIPHON_SM89
 __device__ __forceinline__ void mbar_init(uint64_t* bar, int count) {
     const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(bar));
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(addr), "r"(count) : "memory");
@@ -4644,6 +4660,55 @@ __device__ __forceinline__ void mbar_wait(uint64_t* bar, unsigned phase) {
         "@!p bra wait_ws_mbar_%=;\n}"
         :: "r"(addr), "r"(phase)
         : "memory");
+}
+#endif
+
+__device__ __forceinline__ void ws_tile_ready_arrive(uint64_t* bars, int stage) {
+#if SIPHON_SM89
+    (void)bars;
+    // Separate per-warpgroup tile_ready barriers (5..7 for WG0, 8..10 for WG1, count=256)
+    // so Consumer WG0 and WG1 stay half a tile apart (overlapping TC with SFU/softmax)
+    // instead of re-synchronizing into lockstep on every tile.
+    const unsigned id0 = 5u + unsigned(stage);
+    const unsigned id1 = 8u + unsigned(stage);
+    asm volatile("bar.arrive %0, %1;" :: "r"(id0), "n"(kWsProducerWarps * 32 + 128) : "memory");
+    asm volatile("bar.arrive %0, %1;" :: "r"(id1), "n"(kWsProducerWarps * 32 + 128) : "memory");
+#else
+    mbar_arrive(&bars[stage]);
+#endif
+}
+
+__device__ __forceinline__ void ws_tile_ready_wait(uint64_t* bars, int stage, unsigned phase, int wg) {
+#if SIPHON_SM89
+    (void)bars;
+    (void)phase;
+    const unsigned id = (wg == 0 ? 5u : 8u) + unsigned(stage);
+    asm volatile("bar.sync %0, %1;" :: "r"(id), "n"(kWsProducerWarps * 32 + 128) : "memory");
+#else
+    (void)wg;
+    mbar_wait(&bars[stage], phase);
+#endif
+}
+
+__device__ __forceinline__ void ws_slot_done_arrive(uint64_t* bars, int stage) {
+#if SIPHON_SM89
+    (void)bars;
+    const unsigned id = 12u + unsigned(stage);
+    asm volatile("bar.arrive %0, %1;" :: "r"(id), "n"(kWsThreads) : "memory");
+#else
+    mbar_arrive(&bars[stage]);
+#endif
+}
+
+__device__ __forceinline__ void ws_slot_done_wait(uint64_t* bars, int stage, unsigned phase) {
+#if SIPHON_SM89
+    (void)bars;
+    (void)phase;
+    const unsigned id = 12u + unsigned(stage);
+    asm volatile("bar.sync %0, %1;" :: "r"(id), "n"(kWsThreads) : "memory");
+#else
+    mbar_wait(&bars[stage], phase);
+#endif
 }
 
 template <int kId, int kCount>
@@ -4820,11 +4885,51 @@ struct PrefillWsSched {
 };
 
 template <class F>
+struct alignas(16) PrefillWsShared {
+    static constexpr int kRows = 16 * kWsConsumerWarps;
+#if SIPHON_SM89
+    static constexpr int kStages = 3;
+    static constexpr int kKBytes = kPrefillKeys * kHeadDim;
+    static constexpr int kRawBytes =
+        F::kFp4 ? kPrefillKeys * (kFp4HeadBytes + F::kFp4Scales) : kPrefillKeys * kHeadDim;
+    static constexpr int kKStageBytes = F::kFp4 ? kRawBytes : 16;
+    static constexpr int kVtBytes = kPrefillKeys * kHeadDim;
+    alignas(16) uint8_t k_ring[kStages][kKBytes];
+    alignas(16) uint8_t vt_ring[kStages][kVtBytes];
+    alignas(16) uint8_t v_stage[2][kRawBytes];
+    alignas(16) uint8_t k_stage[2][kKStageBytes];
+#else
+    static constexpr int kStages = F::kFp4 ? 4 : 3;
+    static constexpr int kKBytes =
+        F::kFp4 ? kPrefillKeys * (kFp4HeadBytes + F::kFp4Scales) : kPrefillKeys * kHeadDim;
+    static constexpr int kVtBytes = kPrefillKeys * kHeadDim;
+    alignas(16) uint8_t k_ring[kStages][kKBytes];
+    alignas(16) uint8_t vt_ring[kStages][kVtBytes];
+    alignas(16) uint8_t v_stage[2][kKBytes];
+#endif
+    alignas(16) __nv_bfloat16 bias[kRows * kBiasStride];
+    alignas(8) uint64_t tile_ready[kStages];
+    alignas(8) uint64_t slot_done[kStages];
+    unsigned tiles[kPrefillMaxBlocks + 1];
+    unsigned wm[8];
+#if SIPHON_SM89
+    // CTA-uniform consumer schedule & current segment kept in SMEM on sm_89 so the
+    // 12-warp consumer frees ~30 registers/thread and avoids spilling inside tile loops.
+    PrefillWsSched c_sched;
+    PrefillSegment c_seg;
+    unsigned c_wave_rem;
+#endif
+    bool last;
+};
+
+template <class F>
 __device__ __forceinline__ void prefill_ws_producer(const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
                                                  const uint8_t* k_cache, const uint8_t* v_cache, unsigned start,
                                                  unsigned rows, unsigned slots, unsigned window, unsigned extent,
                                                  unsigned input_keys) {
+#if !SIPHON_SM89
     asm volatile("setmaxnreg.dec.sync.aligned.u32 88;" ::: "memory");
+#endif
     using Shared = PrefillWsShared<F>;
     constexpr int kStages = Shared::kStages;
     constexpr bool kMma8 = IsFp8Mma<F>::value;
@@ -5071,6 +5176,18 @@ __device__ __forceinline__ void prefill_ws_producer(const __nv_bfloat16* k_in, c
                 }
                 const __half2 sc01 =
                     __half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(s0 | (s1 << 8)), __NV_E4M3));
+#if SIPHON_SM89
+                const __half2 k128 = __halves2half2(__ushort_as_half(0x5800u), __ushort_as_half(0x5800u));
+                const __half2 sc01_x128 = __hmul2(sc01, k128);
+                const __half2 sc0 = __low2half2(sc01_x128);
+                const __half2 sc1 = __high2half2(sc01_x128);
+
+                uint32_t e0[4], e1[4];
+                e2m1x8_scale_to_e4m3x8_sm89(raw0.x, sc0, e0[0], e0[1]);
+                e2m1x8_scale_to_e4m3x8_sm89(raw0.y, sc0, e0[2], e0[3]);
+                e2m1x8_scale_to_e4m3x8_sm89(raw1.x, sc1, e1[0], e1[1]);
+                e2m1x8_scale_to_e4m3x8_sm89(raw1.y, sc1, e1[2], e1[3]);
+#else
                 const __half2 sc0 = __low2half2(sc01);
                 const __half2 sc1 = __high2half2(sc01);
 
@@ -5090,6 +5207,7 @@ __device__ __forceinline__ void prefill_ws_producer(const __nv_bfloat16* k_in, c
                     e1[2] = f16x4_to_e4m3x4(hmul2_bits(h[0], sc1), hmul2_bits(h[1], sc1));
                     e1[3] = f16x4_to_e4m3x4(hmul2_bits(h[2], sc1), hmul2_bits(h[3], sc1));
                 }
+#endif
 
                 const uint32_t r0_a = __shfl_xor_sync(0xffffffffu, odd ? e0[0] : e0[2], 8);
                 const uint32_t r0_b = __shfl_xor_sync(0xffffffffu, odd ? e0[1] : e0[3], 8);
@@ -5130,6 +5248,63 @@ __device__ __forceinline__ void prefill_ws_producer(const __nv_bfloat16* k_in, c
         }
     };
 
+#if SIPHON_SM89
+    // On sm_89, decode staged NVFP4 keys (`k_stage`, swizzled with `k4_offset`) into swizzled
+    // `[64, 128]` E4M3 (`k_ring`, swizzled with `k8_offset`) across the 4 producer warps.
+    // Conflict-free LDS.128 + paired e4m3x2 scale decode + zero-IMAD subnormal-F16 decode + STS.128.
+    auto decode_k_128 = [&](const uint8_t* k_src, uint8_t* k_dst) {
+        if constexpr (F::kFp4) {
+            constexpr int kScalesAt = kPrefillKeys * kFp4HeadBytes;
+            const __half2 k128 = __halves2half2(__ushort_as_half(0x5800u), __ushort_as_half(0x5800u));
+            const int row0 = p_tid >> 2;
+            const int row1 = row0 + 32;
+            const int chunk = p_tid & 3;
+            const uint4 raw0 = *reinterpret_cast<const uint4*>(&k_src[k4_offset(row0, chunk)]);
+            const uint4 raw1 = *reinterpret_cast<const uint4*>(&k_src[k4_offset(row1, chunk)]);
+            if constexpr (F::kFp4Group == 32) {
+                const uint32_t s0 = k_src[kScalesAt + row0 * F::kFp4Scales + chunk];
+                const uint32_t s1 = k_src[kScalesAt + row1 * F::kFp4Scales + chunk];
+                const __half2 sc01 =
+                    __hmul2(__half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(s0 | (s1 << 8)), __NV_E4M3)), k128);
+                const __half2 sc[2] = {__low2half2(sc01), __high2half2(sc01)};
+                const uint4 raws[2] = {raw0, raw1};
+                const int rows_k[2] = {row0, row1};
+#pragma unroll
+                for (int it = 0; it < 2; ++it) {
+                    uint32_t e0, e1, e2, e3, e4, e5, e6, e7;
+                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].x, sc[it], e0, e1);
+                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].y, sc[it], e2, e3);
+                    *reinterpret_cast<uint4*>(&k_dst[k8_offset(rows_k[it], 2 * chunk)]) = make_uint4(e0, e1, e2, e3);
+                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].z, sc[it], e4, e5);
+                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].w, sc[it], e6, e7);
+                    *reinterpret_cast<uint4*>(&k_dst[k8_offset(rows_k[it], 2 * chunk + 1)]) =
+                        make_uint4(e4, e5, e6, e7);
+                }
+            } else {
+                const uint4 raws[2] = {raw0, raw1};
+                const int rows_k[2] = {row0, row1};
+#pragma unroll
+                for (int it = 0; it < 2; ++it) {
+                    const uint16_t sp = *reinterpret_cast<const uint16_t*>(
+                        &k_src[kScalesAt + rows_k[it] * F::kFp4Scales + 2 * chunk]);
+                    const __half2 sc01 =
+                        __hmul2(__half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(sp), __NV_E4M3)), k128);
+                    const __half2 sc0 = __low2half2(sc01);
+                    const __half2 sc1 = __high2half2(sc01);
+                    uint32_t e0, e1, e2, e3, e4, e5, e6, e7;
+                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].x, sc0, e0, e1);
+                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].y, sc0, e2, e3);
+                    *reinterpret_cast<uint4*>(&k_dst[k8_offset(rows_k[it], 2 * chunk)]) = make_uint4(e0, e1, e2, e3);
+                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].z, sc1, e4, e5);
+                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].w, sc1, e6, e7);
+                    *reinterpret_cast<uint4*>(&k_dst[k8_offset(rows_k[it], 2 * chunk + 1)]) =
+                        make_uint4(e4, e5, e6, e7);
+                }
+            }
+        }
+    };
+#endif
+
     unsigned wave_rem = sm.wm[1];
     PrefillSegment seg = wave_rem > 0u ? sched.wave_seg(0) : sched.segment_at(sched.my_begin);
     int stage = 0;
@@ -5137,10 +5312,17 @@ __device__ __forceinline__ void prefill_ws_producer(const __nv_bfloat16* k_in, c
     int v_st = 0;
     unsigned tile_idx = 0u;
 
-    // Prologue: issue first tile's async load into stage 0, v_stage 0.
+    constexpr bool kStageK = SIPHON_SM89 && F::kFp4;
+
+    // Prologue: issue first tile's async load into stage 0 (or k_stage 0), v_stage 0.
     {
         const PrefillTile first = sched.tile_at(seg, seg.t_begin);
-        issue_load(seg, first, sm.k_ring[0], sm.v_stage[0]);
+#if SIPHON_SM89
+        uint8_t* first_k = kStageK ? sm.k_stage[0] : sm.k_ring[0];
+#else
+        uint8_t* first_k = sm.k_ring[0];
+#endif
+        issue_load(seg, first, first_k, sm.v_stage[0]);
     }
 
     for (;;) {
@@ -5151,19 +5333,34 @@ __device__ __forceinline__ void prefill_ws_producer(const __nv_bfloat16* k_in, c
         for (unsigned t = seg.t_begin; t < t_fast_end; ++t) {
             const int n_stage = (stage + 1 == kStages) ? 0 : (stage + 1);
             const unsigned n_phase = (stage + 1 == kStages) ? (phase ^ 1u) : phase;
-            if (tile_idx + 1 >= unsigned(kStages)) {
-                mbar_wait(&sm.slot_done[n_stage], n_phase ^ 1u);
+            if constexpr (!kStageK) {
+                if (tile_idx + 1 >= unsigned(kStages)) {
+                    ws_slot_done_wait(sm.slot_done, n_stage, n_phase ^ 1u);
+                }
             }
+#if SIPHON_SM89
+            uint8_t* next_k = kStageK ? sm.k_stage[v_st ^ 1] : sm.k_ring[n_stage];
+#else
+            uint8_t* next_k = sm.k_ring[n_stage];
+#endif
             if (t + 1 < t_fast_end) {
-                issue_load_fast(kv_head, (t + 1) * kPrefillKeys, sm.k_ring[n_stage], sm.v_stage[v_st ^ 1]);
+                issue_load_fast(kv_head, (t + 1) * kPrefillKeys, next_k, sm.v_stage[v_st ^ 1]);
             } else {
                 const PrefillTile next = sched.tile_at(seg, t + 1);
-                issue_load(seg, next, sm.k_ring[n_stage], sm.v_stage[v_st ^ 1]);
+                issue_load(seg, next, next_k, sm.v_stage[v_st ^ 1]);
             }
             copy_async_wait_one();
             bar_sync<4, kPThreads>();
+            if constexpr (kStageK) {
+                if (tile_idx >= unsigned(kStages)) {
+                    ws_slot_done_wait(sm.slot_done, stage, phase ^ 1u);
+                }
+#if SIPHON_SM89
+                decode_k_128(sm.k_stage[v_st], sm.k_ring[stage]);
+#endif
+            }
             prepare_vt_128(sm.v_stage[v_st], sm.vt_ring[stage]);
-            mbar_arrive(&sm.tile_ready[stage]);
+            ws_tile_ready_arrive(sm.tile_ready, stage);
             bar_sync<4, kPThreads>();
             if (++stage == kStages) {
                 stage = 0;
@@ -5178,19 +5375,34 @@ __device__ __forceinline__ void prefill_ws_producer(const __nv_bfloat16* k_in, c
             if (more) {
                 const int n_stage = (stage + 1 == kStages) ? 0 : (stage + 1);
                 const unsigned n_phase = (stage + 1 == kStages) ? (phase ^ 1u) : phase;
-                if (tile_idx + 1 >= unsigned(kStages)) {
-                    mbar_wait(&sm.slot_done[n_stage], n_phase ^ 1u);
+                if constexpr (!kStageK) {
+                    if (tile_idx + 1 >= unsigned(kStages)) {
+                        ws_slot_done_wait(sm.slot_done, n_stage, n_phase ^ 1u);
+                    }
                 }
                 const PrefillSegment& next_owner = last_tile ? next_seg : seg;
                 const PrefillTile next = sched.tile_at(next_owner, last_tile ? next_seg.t_begin : t + 1);
-                issue_load(next_owner, next, sm.k_ring[n_stage], sm.v_stage[v_st ^ 1]);
+#if SIPHON_SM89
+                uint8_t* next_k = kStageK ? sm.k_stage[v_st ^ 1] : sm.k_ring[n_stage];
+#else
+                uint8_t* next_k = sm.k_ring[n_stage];
+#endif
+                issue_load(next_owner, next, next_k, sm.v_stage[v_st ^ 1]);
                 copy_async_wait_one();
             } else {
                 copy_async_wait_all();
             }
             bar_sync<4, kPThreads>();
+            if constexpr (kStageK) {
+                if (tile_idx >= unsigned(kStages)) {
+                    ws_slot_done_wait(sm.slot_done, stage, phase ^ 1u);
+                }
+#if SIPHON_SM89
+                decode_k_128(sm.k_stage[v_st], sm.k_ring[stage]);
+#endif
+            }
             prepare_vt_128(sm.v_stage[v_st], sm.vt_ring[stage]);
-            mbar_arrive(&sm.tile_ready[stage]);
+            ws_tile_ready_arrive(sm.tile_ready, stage);
             bar_sync<4, kPThreads>();
             if (++stage == kStages) {
                 stage = 0;
@@ -5215,14 +5427,29 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                                                  __nv_bfloat16* out, unsigned start, unsigned rows, unsigned slots,
                                                  unsigned window, unsigned extent, unsigned input_keys, float scale,
                                                  const __nv_bfloat16* rel_table_t) {
+#if !SIPHON_SM89
     asm volatile("setmaxnreg.inc.sync.aligned.u32 208;" ::: "memory");
+#endif
     using Shared = PrefillWsShared<F>;
     constexpr int kStages = Shared::kStages;
     constexpr bool kMma8 = IsFp8Mma<F>::value;
     constexpr bool kMma4 = IsFp4Mma<F>::value;
+    (void)kMma8;
     constexpr int kCThreads = kWsConsumerWarps * 32;
     constexpr int kRows = Shared::kRows;
     constexpr int kSlot = kRows * (kHeadDim + 2);
+#if SIPHON_SM89
+    // On sm_89, P V runs on Ada's 660 TF/s F16-acc FP8 MMA (2x throughput of F32-acc).
+    // Each 32-key half-tile's weights are normalized to sum to 128 in E4M3:
+    //   - 100% overflow-proof: |sum_{32} p_j * v_j| <= 128 * 448 = 57,344 < 65,504;
+    //   - full E4M3 precision down to 2^-16 of the half-tile mass for both peaked and
+    //     diffuse attention, plus F32 `tscale` on off-peak tiles.
+    constexpr float kPScaleLog2Ws = 0.f;
+    constexpr float kPScaleWs = 1.f;
+#else
+    constexpr float kPScaleLog2Ws = kPScaleLog2Fp8;
+    constexpr float kPScaleWs = kPScaleFp8;
+#endif
     extern __shared__ __align__(16) unsigned char prefill_smem[];
     Shared& sm = *reinterpret_cast<Shared*>(prefill_smem);
 
@@ -5231,9 +5458,21 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
     const int wg = warp >> 2;
     (void)wg;
 
+#if SIPHON_SM89
+    PrefillWsSched& sched = sm.c_sched;
+    if (threadIdx.x == 0) {
+        sched.init(sm.tiles, sm.wm, start, rows, slots, window, extent, input_keys);
+        sm.c_wave_rem = sm.wm[1];
+        sm.c_seg = sm.c_wave_rem > 0u ? sched.wave_seg(0) : sched.segment_at(sched.my_begin);
+    }
+    bar_sync<0, kCThreads>();
+    PrefillSegment& seg = sm.c_seg;
+    const unsigned total_m = rows * kGroup;
+#else
     PrefillWsSched sched = {};
     sched.init(sm.tiles, sm.wm, start, rows, slots, window, extent, input_keys);
     const unsigned total_m = sched.total_m;
+#endif
     const float score_scale = scale * kLog2e;
 
     uint32_t ra[4];
@@ -5289,6 +5528,51 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
         copy_async_commit();
     };
 
+#if SIPHON_SM89
+    uint32_t qa8[kHeadDim / 32][4];
+    float q_outer[2] = {1.f, 1.f};
+
+    // Two-pass L1-cached Q load avoids holding a 32-float staging array in registers
+    // so the 12-warp sm_89 kernel stays within 168 regs/thread with zero spills.
+    auto load_q = [&](const PrefillSegment& g) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const unsigned mg = g.block_m * kRows + warp * 16 + lane / 4 + 8 * i;
+            const bool valid = mg < total_m;
+            const size_t head = size_t(valid ? mg / kGroup : 0) * kHeads + g.kv_head * kGroup + mg % kGroup;
+            const __nv_bfloat16* row = q + head * kHeadDim + (lane % 4) * 4;
+            float amax = 0.f;
+#pragma unroll
+            for (int s = 0; s < kHeadDim / 32; ++s) {
+                float lo4[4];
+                float hi4[4];
+                unpack_bf16x4(valid ? *reinterpret_cast<const uint2*>(row + 32 * s) : make_uint2(0, 0), lo4);
+                unpack_bf16x4(valid ? *reinterpret_cast<const uint2*>(row + 32 * s + 16) : make_uint2(0, 0), hi4);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    amax = fmaxf(amax, fmaxf(fabsf(lo4[j]), fabsf(hi4[j])));
+                }
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            // Scale Q per row to [-1.75, 1.75] (= 448 * 2^-8, exact power-of-2 shift of 448
+            // so normal E4M3 mantissas match mxfp8_queries bit-for-bit). Accumulating 2 k-steps
+            // (64 dims) per F16-acc MMA is 100% overflow-proof (64 * 1.75 * 448 = 50,176 < 65,504).
+            const float sc = __fmul_rn(amax, 1.f / 1.75f);
+            const float inv = amax > 0.f ? __fdiv_rn(1.75f, amax) : 0.f;
+            q_outer[i] = sc;
+#pragma unroll
+            for (int s = 0; s < kHeadDim / 32; ++s) {
+                float lo4[4];
+                float hi4[4];
+                unpack_bf16x4(valid ? *reinterpret_cast<const uint2*>(row + 32 * s) : make_uint2(0, 0), lo4);
+                unpack_bf16x4(valid ? *reinterpret_cast<const uint2*>(row + 32 * s + 16) : make_uint2(0, 0), hi4);
+                qa8[s][i] = pack_e4m3x4(lo4[0] * inv, lo4[1] * inv, lo4[2] * inv, lo4[3] * inv);
+                qa8[s][2 + i] = pack_e4m3x4(hi4[0] * inv, hi4[1] * inv, hi4[2] * inv, hi4[3] * inv);
+            }
+        }
+    };
+#else
     uint32_t qa8[kMma8 ? kHeadDim / 32 : 1][4];
     uint32_t qs[kMma8 ? kHeadDim / 32 : 1];
     uint32_t qa4[kMma4 ? kHeadDim / 64 : 1][4];
@@ -5389,16 +5673,24 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
             }
         }
     };
+#endif
 
+#if !SIPHON_SM89
     unsigned wave_rem = sm.wm[1];
     PrefillSegment seg = wave_rem > 0u ? sched.wave_seg(0) : sched.segment_at(sched.my_begin);
+    load_q(seg);
+#endif
     int stage = 0;
     unsigned phase = 0u;
-    load_q(seg);
 
     for (;;) {
+#if SIPHON_SM89
+        load_q(seg);
+        const bool has_next = sched.has_next_seg(sm.c_wave_rem, seg);
+#else
         const bool has_next = sched.has_next_seg(wave_rem, seg);
         const PrefillSegment next_seg = sched.next_segment(wave_rem, seg, has_next);
+#endif
         const unsigned m0 = seg.block_m * kRows;
         const int kv_head = seg.kv_head;
         if (rel_table_t != nullptr) {
@@ -5408,7 +5700,9 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
         int local[2];
         bool valid_row[2];
         unsigned position[2];
+#if !SIPHON_SM89
         size_t row_head[2];
+#endif
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             local[i] = warp * 16 + lane / 4 + 8 * i;
@@ -5416,7 +5710,9 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
             valid_row[i] = mg < total_m;
             const unsigned r = valid_row[i] ? mg / kGroup : 0;
             position[i] = start + r;
+#if !SIPHON_SM89
             row_head[i] = size_t(r) * kHeads + kv_head * kGroup + mg % kGroup;
+#endif
         }
 
         float m[2];
@@ -5426,20 +5722,30 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
             m[i] = -FLT_MAX;
             l[i] = 0.f;
             if (seg.t_begin == 0) {
+#if SIPHON_SM89
+                const unsigned mg = m0 + local[i];
+                const unsigned r = valid_row[i] ? mg / kGroup : 0;
+                const size_t rh = size_t(r) * kHeads + kv_head * kGroup + mg % kGroup;
+                m[i] = valid_row[i] ? __bfloat162float(sinks[rh]) * kLog2e : 0.f;
+                l[i] = kPScaleWs;
+#else
                 m[i] = valid_row[i] ? __bfloat162float(sinks[row_head[i]]) * kLog2e : 0.f;
-                l[i] = lane % 4 == 0 ? kPScaleFp8 : 0.f;
+                l[i] = lane % 4 == 0 ? kPScaleWs : 0.f;
+#endif
             }
         }
         float o[kHeadDim / 8][4] = {};
+        constexpr bool kHasQOuter = kMma4 || SIPHON_SM89;
         const float row_score_scale[2] = {
-            kMma4 ? score_scale * q_outer[0] : score_scale,
-            kMma4 ? score_scale * q_outer[1] : score_scale,
+            kHasQOuter ? score_scale * q_outer[0] : score_scale,
+            kHasQOuter ? score_scale * q_outer[1] : score_scale,
         };
 
         const int sub_lane = (lane & 7) + 8 * (lane >> 4);
         const int k_bit = (lane >> 3) & 1;
 
         auto run_qk = [&](float (&s)[kPrefillKeys / 8][4], int st) {
+#if !SIPHON_SM89
             if constexpr (kMma4) {
                 const uint8_t* keys4 = sm.k_ring[st];
                 constexpr int kScalesAt = kPrefillKeys * kFp4HeadBytes;
@@ -5479,11 +5785,59 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                     }
                 }
             } else {
+#endif
                 const uint8_t* keys8 = sm.k_ring[st];
                 constexpr int kNps = kPrefillKeys / 16;
                 constexpr int kSteps = (kHeadDim / 32) * kNps;
                 uint32_t b[2][4];
                 ldmatrix_x4(b[0], keys8 + k8_offset(sub_lane, k_bit));
+#if SIPHON_SM89
+                uint32_t s16[kPrefillKeys / 8][2] = {};
+#pragma unroll
+                for (int step = 0; step < 8; ++step) {
+                    const int cur = step & 1;
+                    const int n_ks = (step + 1) / kNps;
+                    const int n_np = (step + 1) % kNps;
+                    ldmatrix_x4(b[cur ^ 1], keys8 + k8_offset(n_np * 16 + sub_lane, n_ks * 2 + k_bit));
+                    const int ks = step / kNps;
+                    const int np = step % kNps;
+                    mma_fp8_f16(s16[2 * np], qa8[ks], b[cur][0], b[cur][1]);
+                    mma_fp8_f16(s16[2 * np + 1], qa8[ks], b[cur][2], b[cur][3]);
+                }
+#pragma unroll
+                for (int n = 0; n < kPrefillKeys / 8; ++n) {
+                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&s16[n][0]));
+                    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&s16[n][1]));
+                    s[n][0] = f0.x;
+                    s[n][1] = f0.y;
+                    s[n][2] = f1.x;
+                    s[n][3] = f1.y;
+                    s16[n][0] = 0u;
+                    s16[n][1] = 0u;
+                }
+#pragma unroll
+                for (int step = 8; step < kSteps; ++step) {
+                    const int cur = step & 1;
+                    if (step + 1 < kSteps) {
+                        const int n_ks = (step + 1) / kNps;
+                        const int n_np = (step + 1) % kNps;
+                        ldmatrix_x4(b[cur ^ 1], keys8 + k8_offset(n_np * 16 + sub_lane, n_ks * 2 + k_bit));
+                    }
+                    const int ks = step / kNps;
+                    const int np = step % kNps;
+                    mma_fp8_f16(s16[2 * np], qa8[ks], b[cur][0], b[cur][1]);
+                    mma_fp8_f16(s16[2 * np + 1], qa8[ks], b[cur][2], b[cur][3]);
+                }
+#pragma unroll
+                for (int n = 0; n < kPrefillKeys / 8; ++n) {
+                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&s16[n][0]));
+                    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&s16[n][1]));
+                    s[n][0] += f0.x;
+                    s[n][1] += f0.y;
+                    s[n][2] += f1.x;
+                    s[n][3] += f1.y;
+                }
+#else
 #pragma unroll
                 for (int step = 0; step < kSteps; ++step) {
                     const int cur = step & 1;
@@ -5497,8 +5851,65 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                     mma_fp8(s[2 * np], qa8[ks], b[cur][0], b[cur][1], qs[ks]);
                     mma_fp8(s[2 * np + 1], qa8[ks], b[cur][2], b[cur][3], qs[ks]);
                 }
+#endif
+#if !SIPHON_SM89
+            }
+#endif
+        };
+
+#if SIPHON_SM89
+        // Fused 64-key P V on Ada's 660 TF/s F16-acc FP8 MMA, 2-way unrolled across `dp`
+        // (4 independent F16 accumulators d0a/d1a/d0b/d1b) so `pa1` never stalls on `pa0`'s
+        // QMMA write latency even when WG0 and WG1 are staggered.
+        auto pv_fused_f16 = [&](const uint32_t (&pa0)[4], const uint32_t (&pa1)[4], const uint8_t* vt_st,
+                                float om0, float om1) {
+            uint32_t vb0a[4], vb0b[4], vb1a[4], vb1b[4];
+            ldmatrix_x4(vb0a, vt_st + vt_offset(sub_lane, k_bit));
+            ldmatrix_x4(vb0b, vt_st + vt_offset(16 + sub_lane, k_bit));
+            ldmatrix_x4(vb1a, vt_st + vt_offset(sub_lane, 2 + k_bit));
+            ldmatrix_x4(vb1b, vt_st + vt_offset(16 + sub_lane, 2 + k_bit));
+#pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+                const int dp = 2 * pair;
+                uint32_t d0a[2] = {0u, 0u};
+                uint32_t d1a[2] = {0u, 0u};
+                uint32_t d0b[2] = {0u, 0u};
+                uint32_t d1b[2] = {0u, 0u};
+                mma_fp8_f16(d0a, pa0, vb0a[0], vb0a[1]);
+                mma_fp8_f16(d1a, pa0, vb0a[2], vb0a[3]);
+                if (pair + 1 < 4) {
+                    ldmatrix_x4(vb0a, vt_st + vt_offset((dp + 2) * 16 + sub_lane, k_bit));
+                }
+                mma_fp8_f16(d0b, pa0, vb0b[0], vb0b[1]);
+                mma_fp8_f16(d1b, pa0, vb0b[2], vb0b[3]);
+                if (pair + 1 < 4) {
+                    ldmatrix_x4(vb0b, vt_st + vt_offset((dp + 3) * 16 + sub_lane, k_bit));
+                }
+                mma_fp8_f16(d0a, pa1, vb1a[0], vb1a[1]);
+                mma_fp8_f16(d1a, pa1, vb1a[2], vb1a[3]);
+                if (pair + 1 < 4) {
+                    ldmatrix_x4(vb1a, vt_st + vt_offset((dp + 2) * 16 + sub_lane, 2 + k_bit));
+                }
+                mma_fp8_f16(d0b, pa1, vb1b[0], vb1b[1]);
+                mma_fp8_f16(d1b, pa1, vb1b[2], vb1b[3]);
+                if (pair + 1 < 4) {
+                    ldmatrix_x4(vb1b, vt_st + vt_offset((dp + 3) * 16 + sub_lane, 2 + k_bit));
+                }
+                auto acc = [&](float (&dst)[4], const uint32_t (&d)[2]) {
+                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+                    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+                    dst[0] = fmaf(om0, f0.x, dst[0]);
+                    dst[1] = fmaf(om0, f0.y, dst[1]);
+                    dst[2] = fmaf(om1, f1.x, dst[2]);
+                    dst[3] = fmaf(om1, f1.y, dst[3]);
+                };
+                acc(o[2 * dp], d0a);
+                acc(o[2 * dp + 1], d1a);
+                acc(o[2 * dp + 2], d0b);
+                acc(o[2 * dp + 3], d1b);
             }
         };
+#endif
 
         auto row_max8 = [](const float (&s)[kPrefillKeys / 8][4], int i) {
             const float a0 = fmaxf(s[0][2 * i], s[0][2 * i + 1]);
@@ -5515,16 +5926,19 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
         const unsigned t_fast_end = sched.fast_end_of(seg);
 
         // Fast unbiased full-tile prefix loop: zero tile_at/bias/mask/last_tile branches.
-        // - For kMma4 (4-stage ring): full software-pipelined loop deferring kk=1 of tile
-        //   (t-1)'s P V into tile t; overlaps all 32 SFU exp2_ftz with 32 P V Tensor Core MMAs.
-        // - For kMma8 (3-stage ring): non-deferred loop with initial half-tile stagger so
-        //   Producer always retains 2 free ring slots while overlapping second-half exp2+pack.
-        if constexpr (kMma4) {
+        // - For kMma4 on sm_120a (4-stage ring): full software-pipelined loop deferring kk=1 of
+        //   tile (t-1)'s P V into tile t; overlaps all 32 SFU exp2_ftz with 32 P V Tensor Core MMAs.
+        // - For kMma8 (or all formats on sm_89, 3-stage ring): non-deferred loop with initial
+        //   half-tile stagger so Producer always retains 2 free ring slots while overlapping
+        //   second-half exp2+pack.
+        constexpr bool kUseDeferredLoop = !SIPHON_SM89 && kMma4;
+        if constexpr (kUseDeferredLoop) {
+#if !SIPHON_SM89
             bool has_prev_pv = false;
             int prev_stage = 0;
             uint32_t pa1_prev[4] = {};
             for (unsigned t = seg.t_begin; t < t_fast_end; ++t) {
-                mbar_wait(&sm.tile_ready[stage], phase);
+                ws_tile_ready_wait(sm.tile_ready, stage, phase, wg);
                 float s[kPrefillKeys / 8][4] = {};
                 run_qk(s, stage);
 
@@ -5564,7 +5978,7 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                         mma_fp8(o[2 * dp], pa1_prev, vb[cur][0], vb[cur][1], 0x7f7f7f7fu);
                         mma_fp8(o[2 * dp + 1], pa1_prev, vb[cur][2], vb[cur][3], 0x7f7f7f7fu);
                     }
-                    mbar_arrive(&sm.slot_done[prev_stage]);
+                    ws_slot_done_arrive(sm.slot_done, prev_stage);
                 } else {
 #pragma unroll
                     for (int n = 0; n < 4; ++n) {
@@ -5650,11 +6064,12 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                     mma_fp8(o[2 * dp], pa1_prev, vb[cur][0], vb[cur][1], 0x7f7f7f7fu);
                     mma_fp8(o[2 * dp + 1], pa1_prev, vb[cur][2], vb[cur][3], 0x7f7f7f7fu);
                 }
-                mbar_arrive(&sm.slot_done[prev_stage]);
+                ws_slot_done_arrive(sm.slot_done, prev_stage);
             }
+#endif
         } else {
             for (unsigned t = seg.t_begin; t < t_fast_end; ++t) {
-                mbar_wait(&sm.tile_ready[stage], phase);
+                ws_tile_ready_wait(sm.tile_ready, stage, phase, wg);
                 if (t == seg.t_begin && wg == 1) {
                     bar_sync<1, kCThreads>();
                 }
@@ -5669,14 +6084,23 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                 mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
                 mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
                 mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
-                const float nm0 = fmaxf(m[0], mx0 * row_score_scale[0]);
-                const float nm1 = fmaxf(m[1], mx1 * row_score_scale[1]);
+                const float tm0 = mx0 * row_score_scale[0];
+                const float tm1 = mx1 * row_score_scale[1];
+                const float nm0 = fmaxf(m[0], tm0);
+                const float nm1 = fmaxf(m[1], tm1);
                 const float factor0 = exp2_ftz(m[0] - nm0);
                 const float factor1 = exp2_ftz(m[1] - nm1);
                 m[0] = nm0;
                 m[1] = nm1;
-                const float off0 = nm0 - kPScaleLog2Fp8;
-                const float off1 = nm1 - kPScaleLog2Fp8;
+#if SIPHON_SM89
+                const float tscale0 = exp2_ftz(tm0 - nm0);
+                const float tscale1 = exp2_ftz(tm1 - nm1);
+                const float off0 = tm0 - kPScaleLog2Ws;
+                const float off1 = tm1 - kPScaleLog2Ws;
+#else
+                const float off0 = nm0 - kPScaleLog2Ws;
+                const float off1 = nm1 - kPScaleLog2Ws;
+#endif
 
                 if (!__all_sync(0xffffffffu, factor0 == 1.f)) {
 #pragma unroll
@@ -5693,6 +6117,42 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                     }
                 }
 
+#if SIPHON_SM89
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    s[n][0] = exp2_ftz(fmaf(s[n][0], row_score_scale[0], -off0));
+                    s[n][1] = exp2_ftz(fmaf(s[n][1], row_score_scale[0], -off0));
+                    s[n][2] = exp2_ftz(fmaf(s[n][2], row_score_scale[1], -off1));
+                    s[n][3] = exp2_ftz(fmaf(s[n][3], row_score_scale[1], -off1));
+                }
+                float sum_0 = ((s[0][0] + s[0][1]) + (s[1][0] + s[1][1]) + ((s[2][0] + s[2][1]) + (s[3][0] + s[3][1]))) +
+                              ((s[4][0] + s[4][1]) + (s[5][0] + s[5][1]) + ((s[6][0] + s[6][1]) + (s[7][0] + s[7][1])));
+                float sum_1 = ((s[0][2] + s[0][3]) + (s[1][2] + s[1][3]) + ((s[2][2] + s[2][3]) + (s[3][2] + s[3][3]))) +
+                              ((s[4][2] + s[4][3]) + (s[5][2] + s[5][3]) + ((s[6][2] + s[6][3]) + (s[7][2] + s[7][3])));
+                sum_0 += __shfl_xor_sync(0xffffffffu, sum_0, 1);
+                sum_1 += __shfl_xor_sync(0xffffffffu, sum_1, 1);
+                sum_0 += __shfl_xor_sync(0xffffffffu, sum_0, 2);
+                sum_1 += __shfl_xor_sync(0xffffffffu, sum_1, 2);
+                const float pm0 = fminf(__fdividef(128.f, fmaxf(sum_0, 1e-30f)), 1e30f);
+                const float pm1 = fminf(__fdividef(128.f, fmaxf(sum_1, 1e-30f)), 1e30f);
+                const float om0 = tscale0 * (sum_0 * (1.f / 128.f));
+                const float om1 = tscale1 * (sum_1 * (1.f / 128.f));
+                l[0] = fmaf(l[0], factor0, tscale0 * sum_0);
+                l[1] = fmaf(l[1], factor1, tscale1 * sum_1);
+                const uint32_t pa0[4] = {
+                    pack_e4m3x4(s[0][0] * pm0, s[0][1] * pm0, s[1][0] * pm0, s[1][1] * pm0),
+                    pack_e4m3x4(s[0][2] * pm1, s[0][3] * pm1, s[1][2] * pm1, s[1][3] * pm1),
+                    pack_e4m3x4(s[2][0] * pm0, s[2][1] * pm0, s[3][0] * pm0, s[3][1] * pm0),
+                    pack_e4m3x4(s[2][2] * pm1, s[2][3] * pm1, s[3][2] * pm1, s[3][3] * pm1),
+                };
+                const uint32_t pa1[4] = {
+                    pack_e4m3x4(s[4][0] * pm0, s[4][1] * pm0, s[5][0] * pm0, s[5][1] * pm0),
+                    pack_e4m3x4(s[4][2] * pm1, s[4][3] * pm1, s[5][2] * pm1, s[5][3] * pm1),
+                    pack_e4m3x4(s[6][0] * pm0, s[6][1] * pm0, s[7][0] * pm0, s[7][1] * pm0),
+                    pack_e4m3x4(s[6][2] * pm1, s[6][3] * pm1, s[7][2] * pm1, s[7][3] * pm1),
+                };
+                pv_fused_f16(pa0, pa1, sm.vt_ring[stage], om0, om1);
+#else
 #pragma unroll
                 for (int n = 0; n < 4; ++n) {
                     s[n][0] = exp2_ftz(fmaf(s[n][0], row_score_scale[0], -off0));
@@ -5755,7 +6215,8 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                     mma_fp8(o[2 * dp], pa1, vb[cur][0], vb[cur][1], 0x7f7f7f7fu);
                     mma_fp8(o[2 * dp + 1], pa1, vb[cur][2], vb[cur][3], 0x7f7f7f7fu);
                 }
-                mbar_arrive(&sm.slot_done[stage]);
+#endif
+                ws_slot_done_arrive(sm.slot_done, stage);
 
                 if (++stage == kStages) {
                     stage = 0;
@@ -5769,17 +6230,30 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
 
         for (unsigned t = t_fast_end; t < seg.t_end; ++t) {
             const PrefillTile tile = sched.tile_at(seg, t);
+#if !SIPHON_SM89
             const bool last_tile = t + 1 == seg.t_end;
+#endif
 
             if (rel_table_t == nullptr && tile.biased) {
                 load_bias(seg, tile);
             }
-            mbar_wait(&sm.tile_ready[stage], phase);
+            ws_tile_ready_wait(sm.tile_ready, stage, phase, wg);
+#if SIPHON_SM89
+            if (t == t_fast_end && t_fast_end == seg.t_begin && wg == 1) {
+                bar_sync<1, kCThreads>();
+            }
+#endif
             float s[kPrefillKeys / 8][4] = {};
             run_qk(s, stage);
+#if SIPHON_SM89
+            if (t == t_fast_end && t_fast_end == seg.t_begin && wg == 0) {
+                bar_arrive<1, kCThreads>();
+            }
+#else
             if (last_tile && has_next) {
                 load_q(next_seg);
             }
+#endif
 
             const bool fast_unbiased = tile.full && !tile.biased;
             if (!fast_unbiased) {
@@ -5834,6 +6308,12 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
             }
 
             float factor[2];
+#if SIPHON_SM89
+            float tscale[2];
+            float offset[2];
+#else
+            float offset[2];
+#endif
             if (fast_unbiased) {
                 float mx0 = row_max8(s, 0);
                 float mx1 = row_max8(s, 1);
@@ -5841,25 +6321,46 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                 mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
                 mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
                 mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
-                const float nm0 = fmaxf(m[0], mx0 * row_score_scale[0]);
-                const float nm1 = fmaxf(m[1], mx1 * row_score_scale[1]);
+                const float tm0 = mx0 * row_score_scale[0];
+                const float tm1 = mx1 * row_score_scale[1];
+                const float nm0 = fmaxf(m[0], tm0);
+                const float nm1 = fmaxf(m[1], tm1);
                 factor[0] = exp2_ftz(m[0] - nm0);
                 factor[1] = exp2_ftz(m[1] - nm1);
                 m[0] = nm0;
                 m[1] = nm1;
+#if SIPHON_SM89
+                tscale[0] = exp2_ftz(tm0 - nm0);
+                tscale[1] = exp2_ftz(tm1 - nm1);
+                offset[0] = tm0 - kPScaleLog2Ws;
+                offset[1] = tm1 - kPScaleLog2Ws;
+#else
+                offset[0] = m[0] - kPScaleLog2Ws;
+                offset[1] = m[1] - kPScaleLog2Ws;
+#endif
             } else {
-                float mx0 = fmaxf(m[0], row_max8(s, 0));
-                float mx1 = fmaxf(m[1], row_max8(s, 1));
-                mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
-                mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
-                mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
-                mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
-                factor[0] = exp2_ftz(m[0] - mx0);
-                factor[1] = exp2_ftz(m[1] - mx1);
-                m[0] = mx0;
-                m[1] = mx1;
+                float tm0 = row_max8(s, 0);
+                float tm1 = row_max8(s, 1);
+                tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 1));
+                tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 1));
+                tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 2));
+                tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 2));
+                const float nm0 = fmaxf(m[0], tm0);
+                const float nm1 = fmaxf(m[1], tm1);
+                factor[0] = exp2_ftz(m[0] - nm0);
+                factor[1] = exp2_ftz(m[1] - nm1);
+                m[0] = nm0;
+                m[1] = nm1;
+#if SIPHON_SM89
+                tscale[0] = exp2_ftz(tm0 - nm0);
+                tscale[1] = exp2_ftz(tm1 - nm1);
+                offset[0] = (tm0 == -INFINITY ? 0.f : tm0) - kPScaleLog2Ws;
+                offset[1] = (tm1 == -INFINITY ? 0.f : tm1) - kPScaleLog2Ws;
+#else
+                offset[0] = m[0] - kPScaleLog2Ws;
+                offset[1] = m[1] - kPScaleLog2Ws;
+#endif
             }
-            const float offset[2] = {m[0] - kPScaleLog2Fp8, m[1] - kPScaleLog2Fp8};
             if (!__all_sync(0xffffffffu, factor[0] == 1.f)) {
 #pragma unroll
                 for (int n = 0; n < kHeadDim / 8; ++n) {
@@ -5874,6 +6375,52 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                     o[n][3] *= factor[1];
                 }
             }
+#if SIPHON_SM89
+            if (fast_unbiased) {
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    s[n][0] = exp2_ftz(fmaf(s[n][0], row_score_scale[0], -offset[0]));
+                    s[n][1] = exp2_ftz(fmaf(s[n][1], row_score_scale[0], -offset[0]));
+                    s[n][2] = exp2_ftz(fmaf(s[n][2], row_score_scale[1], -offset[1]));
+                    s[n][3] = exp2_ftz(fmaf(s[n][3], row_score_scale[1], -offset[1]));
+                }
+            } else {
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    s[n][0] = exp2_ftz(s[n][0] - offset[0]);
+                    s[n][1] = exp2_ftz(s[n][1] - offset[0]);
+                    s[n][2] = exp2_ftz(s[n][2] - offset[1]);
+                    s[n][3] = exp2_ftz(s[n][3] - offset[1]);
+                }
+            }
+            float sum_0 = ((s[0][0] + s[0][1]) + (s[1][0] + s[1][1]) + ((s[2][0] + s[2][1]) + (s[3][0] + s[3][1]))) +
+                          ((s[4][0] + s[4][1]) + (s[5][0] + s[5][1]) + ((s[6][0] + s[6][1]) + (s[7][0] + s[7][1])));
+            float sum_1 = ((s[0][2] + s[0][3]) + (s[1][2] + s[1][3]) + ((s[2][2] + s[2][3]) + (s[3][2] + s[3][3]))) +
+                          ((s[4][2] + s[4][3]) + (s[5][2] + s[5][3]) + ((s[6][2] + s[6][3]) + (s[7][2] + s[7][3])));
+            sum_0 += __shfl_xor_sync(0xffffffffu, sum_0, 1);
+            sum_1 += __shfl_xor_sync(0xffffffffu, sum_1, 1);
+            sum_0 += __shfl_xor_sync(0xffffffffu, sum_0, 2);
+            sum_1 += __shfl_xor_sync(0xffffffffu, sum_1, 2);
+            const float pm0 = fminf(__fdividef(128.f, fmaxf(sum_0, 1e-30f)), 1e30f);
+            const float pm1 = fminf(__fdividef(128.f, fmaxf(sum_1, 1e-30f)), 1e30f);
+            const float om0 = tscale[0] * (sum_0 * (1.f / 128.f));
+            const float om1 = tscale[1] * (sum_1 * (1.f / 128.f));
+            l[0] = fmaf(l[0], factor[0], tscale[0] * sum_0);
+            l[1] = fmaf(l[1], factor[1], tscale[1] * sum_1);
+            const uint32_t pa0[4] = {
+                pack_e4m3x4(s[0][0] * pm0, s[0][1] * pm0, s[1][0] * pm0, s[1][1] * pm0),
+                pack_e4m3x4(s[0][2] * pm1, s[0][3] * pm1, s[1][2] * pm1, s[1][3] * pm1),
+                pack_e4m3x4(s[2][0] * pm0, s[2][1] * pm0, s[3][0] * pm0, s[3][1] * pm0),
+                pack_e4m3x4(s[2][2] * pm1, s[2][3] * pm1, s[3][2] * pm1, s[3][3] * pm1),
+            };
+            const uint32_t pa1[4] = {
+                pack_e4m3x4(s[4][0] * pm0, s[4][1] * pm0, s[5][0] * pm0, s[5][1] * pm0),
+                pack_e4m3x4(s[4][2] * pm1, s[4][3] * pm1, s[5][2] * pm1, s[5][3] * pm1),
+                pack_e4m3x4(s[6][0] * pm0, s[6][1] * pm0, s[7][0] * pm0, s[7][1] * pm0),
+                pack_e4m3x4(s[6][2] * pm1, s[6][3] * pm1, s[7][2] * pm1, s[7][3] * pm1),
+            };
+            pv_fused_f16(pa0, pa1, sm.vt_ring[stage], om0, om1);
+#else
             if (fast_unbiased) {
 #pragma unroll
                 for (int n = 0; n < 4; ++n) {
@@ -5953,7 +6500,8 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                 mma_fp8(o[2 * dp], pa1, vb[cur][0], vb[cur][1], 0x7f7f7f7fu);
                 mma_fp8(o[2 * dp + 1], pa1, vb[cur][2], vb[cur][3], 0x7f7f7f7fu);
             }
-            mbar_arrive(&sm.slot_done[stage]);
+#endif
+            ws_slot_done_arrive(sm.slot_done, stage);
 
             if (++stage == kStages) {
                 stage = 0;
@@ -5961,11 +6509,13 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
             }
         }
 
+#if !SIPHON_SM89
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
             l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
         }
+#endif
 
         if (seg.t_begin != 0 || seg.t_end != seg.range.tiles) {
             float* slot = partials + size_t(2 * blockIdx.x + (seg.begin != sched.my_begin)) * kSlot;
@@ -6045,10 +6595,21 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                 if (!has_next) {
                     break;
                 }
+#if SIPHON_SM89
+                if (threadIdx.x == 0) {
+                    const unsigned w = sm.c_wave_rem;
+                    sm.c_seg = sched.next_segment(w, seg, true);
+                    if (w > 0u) {
+                        sm.c_wave_rem = w - 1u;
+                    }
+                }
+                bar_sync<0, kCThreads>();
+#else
                 if (wave_rem > 0u) {
                     --wave_rem;
                 }
                 seg = next_seg;
+#endif
                 continue;
             }
         }
@@ -6059,7 +6620,13 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                 continue;
             }
             const float inv = 1.f / l[i];
+#if SIPHON_SM89
+            const unsigned mg = m0 + local[i];
+            const size_t rh = size_t(mg / kGroup) * kHeads + kv_head * kGroup + mg % kGroup;
+            __nv_bfloat16* dst = out + rh * kHeadDim + (lane % 4) * 2;
+#else
             __nv_bfloat16* dst = out + row_head[i] * kHeadDim + (lane % 4) * 2;
+#endif
 #pragma unroll
             for (int n = 0; n < kHeadDim / 8; ++n) {
                 *reinterpret_cast<__nv_bfloat162*>(dst + 8 * n) =
@@ -6069,10 +6636,22 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
         if (!has_next) {
             break;
         }
+#if SIPHON_SM89
+        bar_sync<0, kCThreads>();
+        if (threadIdx.x == 0) {
+            const unsigned w = sm.c_wave_rem;
+            sm.c_seg = sched.next_segment(w, seg, true);
+            if (w > 0u) {
+                sm.c_wave_rem = w - 1u;
+            }
+        }
+        bar_sync<0, kCThreads>();
+#else
         if (wave_rem > 0u) {
             --wave_rem;
         }
         seg = next_seg;
+#endif
     }
 }
 
@@ -6157,11 +6736,13 @@ __device__ __forceinline__ void prefill_attention_ws(const __nv_bfloat16* q, con
             sm.wm[3] = sk_total;
             sm.wm[4] = sk_grid;
             sm.wm[5] = grid;
+#if !SIPHON_SM89
 #pragma unroll
             for (int s = 0; s < Shared::kStages; ++s) {
                 mbar_init(&sm.tile_ready[s], kWsProducerWarps * 32);
                 mbar_init(&sm.slot_done[s], kWsConsumerWarps * 32);
             }
+#endif
         }
     }
     __syncthreads();
@@ -6175,7 +6756,6 @@ __device__ __forceinline__ void prefill_attention_ws(const __nv_bfloat16* q, con
                                scale, rel_table_t);
     }
 }
-#endif
 
 }  // namespace
 
@@ -6345,44 +6925,8 @@ prefill_attention_fp8(const __nv_bfloat16* q, const __nv_bfloat16* k_in, const _
                                                 scale, rel_table_t);
 }
 
-// `prefill_attention_fp8` with both products on FP8 tensor cores (see above).
-#if SIPHON_SM89
-extern "C" __global__ void __launch_bounds__(kPrefillWarps * 32)
-prefill_attention_fp8_mma(const __nv_bfloat16* q, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
-                          const uint8_t* k_cache, const uint8_t* v_cache, const __nv_bfloat16* bias,
-                          const __nv_bfloat16* sinks, float* partials, unsigned* counters, __nv_bfloat16* out,
-                          const unsigned* start, unsigned rows, unsigned slots, unsigned window, unsigned extent,
-                          unsigned input_keys, float scale, const __nv_bfloat16* rel_table_t) {
-    prefill_attention<Fp8MmaFormat, kPrefillWarps>(q, k_in, v_in, k_cache, v_cache, bias, sinks, partials,
-                                                   counters, out, start, rows, slots, window, extent, input_keys,
-                                                   scale, rel_table_t);
-}
-
-// `prefill_attention_fp4` with Q K^T on native Blackwell NVFP4 tensor cores
-// (`kind::mxf4nvf4`, m16n8k64) and P V on block-scaled FP8 tensor cores
-// (`kind::mxf8f6f4`, m16n8k32). Every key comes from the NVFP4 cache.
-extern "C" __global__ void __launch_bounds__(kPrefillWarps * 32)
-prefill_attention_fp4_mma(const __nv_bfloat16* q, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
-                          const uint8_t* k_cache, const uint8_t* v_cache, const __nv_bfloat16* bias,
-                          const __nv_bfloat16* sinks, float* partials, unsigned* counters, __nv_bfloat16* out,
-                          const unsigned* start, unsigned rows, unsigned slots, unsigned window, unsigned extent,
-                          unsigned input_keys, float scale, const __nv_bfloat16* rel_table_t) {
-    prefill_attention<Fp4MmaFormat, kPrefillWarps>(q, k_in, v_in, k_cache, v_cache, bias, sinks, partials,
-                                                   counters, out, start, rows, slots, window, extent, input_keys,
-                                                   scale, rel_table_t);
-}
-
-extern "C" __global__ void __launch_bounds__(kPrefillWarps * 32)
-prefill_attention_fp4_g32_mma(const __nv_bfloat16* q, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
-                              const uint8_t* k_cache, const uint8_t* v_cache, const __nv_bfloat16* bias,
-                              const __nv_bfloat16* sinks, float* partials, unsigned* counters, __nv_bfloat16* out,
-                              const unsigned* start, unsigned rows, unsigned slots, unsigned window, unsigned extent,
-                              unsigned input_keys, float scale, const __nv_bfloat16* rel_table_t) {
-    prefill_attention<Fp4G32MmaFormat, kPrefillWarps>(q, k_in, v_in, k_cache, v_cache, bias, sinks, partials,
-                                                      counters, out, start, rows, slots, window, extent, input_keys,
-                                                      scale, rel_table_t);
-}
-#else
+// `prefill_attention_fp8` with both products on FP8 tensor cores (warp-specialized
+// 12-warp kernel on both sm_89 and sm_120a).
 extern "C" __global__ void __launch_bounds__(kWsThreads, 1)
 prefill_attention_fp8_mma(const __nv_bfloat16* q, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
                           const uint8_t* k_cache, const uint8_t* v_cache, const __nv_bfloat16* bias,
@@ -6412,6 +6956,11 @@ prefill_attention_fp4_g32_mma(const __nv_bfloat16* q, const __nv_bfloat16* k_in,
     prefill_attention_ws<Fp4G32MmaFormat>(q, k_in, v_in, k_cache, v_cache, bias, sinks, partials, counters, out, start,
                                           rows, slots, window, extent, input_keys, scale, rel_table_t);
 }
+#if SIPHON_SM89
+static_assert(sizeof(PrefillWsShared<Fp8MmaFormat>) <= 88064);
+static_assert(sizeof(PrefillWsShared<Fp4MmaFormat>) <= 88064);
+static_assert(sizeof(PrefillWsShared<Fp4G32MmaFormat>) <= 88064);
+#else
 static_assert(sizeof(PrefillWsShared<Fp8MmaFormat>) <= 86016);
 static_assert(sizeof(PrefillWsShared<Fp4MmaFormat>) <= 86016);
 static_assert(sizeof(PrefillWsShared<Fp4G32MmaFormat>) <= 86016);
