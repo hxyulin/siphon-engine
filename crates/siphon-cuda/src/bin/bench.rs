@@ -209,16 +209,26 @@ mod linux {
     const DEFAULT_CONTEXTS: [usize; 3] = [0, 4096, 32768];
     /// Added to the defaults when the memory plan fits.
     const LONG_CONTEXT: usize = 131_072;
-    const USAGE: &str = "usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] \
-                         [--steps N] [--warmup N] [--kv bf16|fp8] [--weights bf16|fp8] \
-                         [--output-projection bf16|fp8|mxfp8] [--json]\n       \
-                         bench <model-dir> --prefill 512,4096 [--chunk N] [--passes N] \
-                         [--kv bf16|fp8] [--weights bf16|fp8] \
-                         [--expert-activations bf16|quantized|fp8] \
-                         [--prefill-attention auto|bf16|fp8|fp4] [--prefill-dense bf16|fp8] [--json]\n       \
-                         every mode also takes [--kv-quant none|nvfp4|q4_0] [--kv-rotate] \
-                         [--kv-quant-visits V,V,...] [--moe-top-k 1..=8] [--moe-prune 0.0..1.0] \
-                         [--moe-min-k 1..=8]";
+    const USAGE: &str = "\
+usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--warmup N]
+             [--kv bf16|fp8|nvfp4|nvfp4-all|nvfp4-g32|nvfp4-g32-all|mixed]
+             [--weights bf16|fp8] [--output-projection bf16|fp8|mxfp8]
+             [--lm-head bf16|fp8|nvfp4] [--nvfp4-scales 8bit|4bit]
+             [--mxfp8-experts mxfp8|mxfp6|nvfp4] [--json]
+       bench <model-dir> --prefill 512,4096 [--chunk N] [--passes N]
+             [--expert-activations bf16|quantized|fp8]
+             [--prefill-attention auto|bf16|fp8|fp4] [--prefill-dense bf16|fp8] [common flags]
+       bench <model-dir> --batch 1,2,4,8 --prompt <capture.safetensors> [--follow] [common flags]
+       bench <model-dir> --prompt <capture.safetensors> --spec K|auto [--drafter DIR]
+             [--widths 1,2,..,8] [--draft fast|fp8|exact|...] [--draft-weights auto|bf16|fp8|nvfp4|nvfp4-backbone]
+             [--shortlist FILE] [--draft-shortlist N] [--draft-context-rows N]
+             [--fallback] [--accept-margin M] [--spec-beta B] [--draft-temp-scale A]
+             [--spec-tree] [--spec-tree-k2 N] [--spec-tree-branch auto|N] [--spec-tree-entropy H]
+             [--temperature T [--top-p P] [--min-p P] [--seeds N]] [--sweep FILE] [common flags]
+       bench <model-dir> --prompt <capture.safetensors> --verify-widths [common flags]
+       every mode also takes [--kv-quant none|nvfp4|q4_0] [--kv-rotate]
+             [--kv-quant-visits V,V,...] [--kv-recent N] [--kv-keys-per-channel]
+             [--moe-top-k 1..=8] [--moe-prune 0.0..1.0] [--moe-min-k 1..=8]";
 
     #[expect(clippy::struct_excessive_bools, reason = "command-line flags")]
     struct Args {
@@ -350,6 +360,10 @@ mod linux {
             }
             let mut value = || it.next().with_context(|| format!("{arg} needs a value"));
             match arg.as_str() {
+                "-h" | "--help" => {
+                    println!("{USAGE}");
+                    std::process::exit(0);
+                }
                 "--contexts" => contexts = Some(token_counts(&arg, &value()?)?),
                 "--prefill" => prefill = Some(token_counts(&arg, &value()?)?),
                 "--chunk" => chunk = Some(value()?.parse()?),

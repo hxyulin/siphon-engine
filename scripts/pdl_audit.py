@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Checks in SASS that PDL kernels read nothing an earlier kernel writes before pdl_wait.
 
-usage: scripts/pdl_audit.py [--kernels DIR] [--arch sm_120a] [--verbose] [KERNEL...]
+usage: scripts/pdl_audit.py [--kernels DIR] [--arch sm_120a] [--verbose] [FILE_OR_KERNEL...]
 
 Run it in the pixi environment from the workspace root (`pixi run python3
-scripts/pdl_audit.py`). It compiles every `.cu` file in the kernel directory with the
+scripts/pdl_audit.py`). Positional arguments may be `.cu` file stems/names (e.g.
+`megakernel`, `draft.cu`) or exact kernel function names; when only `.cu` files are
+named, only those files are compiled. Exits non-zero if a filter matches no kernels or
+if any checked kernel fails. It compiles each selected `.cu` file with the
 flags build.rs uses, disassembles the cubins with cuobjdump (from PATH, or else through
 `pixi exec`), and checks each kernel that contains a `griddepcontrol.wait` (SASS
 `ACQBULK`):
@@ -46,6 +49,8 @@ READ_ONLY = {
     "weight", "scales", "global_scale", "router", "bias", "norm_weight", "conv_weight",
     "q_scale", "r_scale", "k_weight", "v_weight", "k_static", "v_static", "table",
     "w13", "s13", "g13", "w2", "s2", "g2", "forget", "gain",
+    # MXFP6 2-plane expert weights (read-only tensors loaded at startup).
+    "w13_lo4", "w13_hi2", "w2_lo4", "w2_hi2", "w_lo4", "w_hi2",
     # Depth attention: learned queries (copied from the weights at load) and the RMS
     # norm weights of the destinations.
     "queries", "weight0", "weight1", "weight2", "weight3",
@@ -65,6 +70,10 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     "decode_step_bf16": {"position"},
     "decode_step_fp8": {"position"},
     "decode_step_fp4": {"position"},
+    "decode_step_fp4_g32": {"position"},
+    "decode_step_fp4_wide": {"position"},
+    "decode_step_fp4_g32_wide": {"position"},
+    "decode_combine_wide": {"position_ptr"},
     "attention_post_bf16": {"position"},
     # The embedding norm and the first layer's input norm.
     "decode_prologue_2304": {"embed_norm", "input_norm"},
@@ -74,13 +83,14 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     # uploads the start before the pass, and only the kernel's own combining blocks
     # append to the cache, after the wait.
     **{f"attention_rows_{f}_{nt}": {"k_cache", "v_cache", "start"}
-       for f in ("bf16", "fp8", "fp4") for nt in (1, 2, 3)},
+       for f in ("bf16", "fp8", "fp4", "fp4_g32") for nt in (1, 2, 3)},
     **{f"attention_rows_tree_{f}_{nt}": {"k_cache", "v_cache", "start"}
-       for f in ("bf16", "fp8", "fp4") for nt in (1, 2, 3)},
+       for f in ("bf16", "fp8", "fp4", "fp4_g32") for nt in (1, 2, 3)},
     # A batched step's state tables and positions: the host writes them before the step.
-    **{f"attention_batch_{f}": {"states", "positions"} for f in ("bf16", "fp8", "fp4")},
+    **{f"attention_batch_{f}": {"states", "positions"}
+       for f in ("bf16", "fp8", "fp4", "fp4_g32")},
     **{f"attention_batch_nosplit_{f}_{nt}": {"states", "positions"}
-       for f in ("bf16", "fp8", "fp4") for nt in (1, 2, 3)},
+       for f in ("bf16", "fp8", "fp4", "fp4_g32") for nt in (1, 2, 3)},
     "attention_post_rows_bf16": {"states", "positions"},
     # Ragged packed prefill: host uploads the per-visit state pointer table, slice metadata,
     # and MoE tile descriptors before the pass; no kernel writes them.
@@ -95,9 +105,9 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
 # copies its first cache tiles before the wait, from each row's caches in its state table,
 # as attention_rows does from k_cache and v_cache.
 ADDRESS_TABLES: dict[str, set[str]] = {
-    **{f"attention_batch_{f}": {"states"} for f in ("bf16", "fp8", "fp4")},
+    **{f"attention_batch_{f}": {"states"} for f in ("bf16", "fp8", "fp4", "fp4_g32")},
     **{f"attention_batch_nosplit_{f}_{nt}": {"states"}
-       for f in ("bf16", "fp8", "fp4") for nt in (1, 2, 3)},
+       for f in ("bf16", "fp8", "fp4", "fp4_g32") for nt in (1, 2, 3)},
 }
 
 # Pointer fields of struct parameters, by (kernel file, type name): the stride of the
@@ -635,10 +645,35 @@ def main() -> int:
     ap.add_argument("--arch", default=os.environ.get("SIPHON_CUDA_ARCH", "sm_120a"))
     ap.add_argument("--verbose", "-v", action="store_true")
     ap.add_argument("--params", action="store_true", help="list each kernel's parameters")
-    ap.add_argument("only", nargs="*", help="kernel names to check (default: all)")
+    ap.add_argument(
+        "only",
+        nargs="*",
+        help="`.cu` file stems/names or exact kernel names to check (default: all)",
+    )
     args = ap.parse_args()
 
     kdir = Path(args.kernels)
+    all_sources = sorted(kdir.glob("*.cu"))
+    by_file_key = {}
+    for src in all_sources:
+        by_file_key[src.name] = src
+        by_file_key[src.stem] = src
+
+    file_filters: set[str] = set()
+    kernel_filters: set[str] = set()
+    for token in args.only:
+        if token in by_file_key:
+            file_filters.add(by_file_key[token].name)
+        else:
+            kernel_filters.add(token)
+
+    # If every filter refers to a `.cu` file/stem, compile only those files.
+    sources = (
+        [s for s in all_sources if s.name in file_filters]
+        if (file_filters and not kernel_filters)
+        else all_sources
+    )
+
     cuobjdump = cuobjdump_cmd()
     def load(src: Path, tmp: str) -> list[Kernel]:
         cubin = Path(tmp) / f"{src.stem}.cubin"
@@ -661,15 +696,25 @@ def main() -> int:
 
     kernels: dict[str, Kernel] = {}
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor() as pool:
-        for ks in pool.map(lambda src: load(src, tmp), sorted(kdir.glob("*.cu"))):
+        for ks in pool.map(lambda src: load(src, tmp), sources):
             kernels.update((k.name, k) for k in ks)
 
+    missing_kernels = sorted(k for k in kernel_filters if k not in kernels)
+    if missing_kernels:
+        print(
+            f"error: unknown kernel or .cu file(s): {', '.join(missing_kernels)}",
+            file=sys.stderr,
+        )
+        return 2
+
+    checked = 0
     failed = 0
     no_wait = []
     for name in sorted(kernels, key=lambda n: (kernels[n].source, n)):
         k = kernels[name]
-        if args.only and name not in args.only:
+        if args.only and k.source not in file_filters and name not in kernel_filters:
             continue
+        checked += 1
         if not any(is_wait(x) for x in k.instrs):
             no_wait.append(k)
             continue
@@ -692,9 +737,12 @@ def main() -> int:
             extra += f"; {'; '.join(r.unknown)}" if r.unknown else ""
             mark = "  !" if r.bad else "   "
             print(f"{mark} {tag}: {r.ins.addr:#06x} {r.ins.text}  <- {src}{extra}")
+    if checked == 0:
+        print("error: filter matched 0 kernels", file=sys.stderr)
+        return 2
     print(f"\nkernels without a wait (must not read earlier kernels' output when launched "
           f"with PDL): {', '.join(k.name for k in no_wait)}")
-    print(f"\n{failed} kernel(s) failed")
+    print(f"\n{checked} kernel(s) checked, {failed} kernel(s) failed")
     return 1 if failed else 0
 
 

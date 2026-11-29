@@ -80,6 +80,19 @@ mod linux {
     /// Worst sampled positions to list.
     const WORST: usize = 8;
 
+    const USAGE: &str = "\
+usage: eval <model-dir> <capture.safetensors> [--passes N]
+            [--kv bf16|fp8|nvfp4|nvfp4-all|nvfp4-g32|nvfp4-g32-all|mixed]
+            [--weights bf16|fp8] [--output-projection bf16|fp8|mxfp8]
+            [--lm-head bf16|fp8|nvfp4] [--nvfp4-scales 8bit|4bit]
+            [--mxfp8-experts mxfp8|mxfp6|nvfp4]
+            [--prefill CHUNK | --verify WIDTH] [--accept-margin MARGIN] [--dump FILE]
+            [--expert-activations bf16|quantized|fp8]
+            [--prefill-attention auto|bf16|fp8|fp4] [--prefill-dense bf16|fp8]
+            [--moe-top-k 1..=8] [--moe-prune 0.0..1.0] [--moe-min-k 1..=8]
+            [--kv-quant none|nvfp4|q4_0] [--kv-rotate] [--kv-quant-visits V,V,...]
+            [--kv-recent N] [--kv-keys-per-channel]";
+
     struct Args {
         model: PathBuf,
         capture: PathBuf,
@@ -126,7 +139,10 @@ mod linux {
         let mut moe_prune = None;
         let mut it = env::args().skip(1);
         while let Some(arg) = it.next() {
-            if kv_options.parse(&arg, &mut it)? {
+            if arg == "-h" || arg == "--help" {
+                println!("{USAGE}");
+                std::process::exit(0);
+            } else if kv_options.parse(&arg, &mut it)? {
             } else if arg == "--passes" {
                 passes = Some(it.next().context("--passes needs a value")?.parse()?);
             } else if arg == "--kv" {
@@ -200,18 +216,13 @@ mod linux {
                     "--verify takes 1 to {VERIFY_ROWS} rows"
                 );
                 verify = Some(width);
+            } else if arg.starts_with("--") {
+                anyhow::bail!("unknown flag {arg}\n{USAGE}");
             } else {
                 positional.push(PathBuf::from(arg));
             }
         }
-        let [model, capture] = <[PathBuf; 2]>::try_from(positional).ok().context(
-            "usage: eval <model-dir> <capture.safetensors> [--passes N] [--kv bf16|fp8] \
-             [--weights bf16|fp8] [--output-projection bf16|fp8|mxfp8] [--prefill CHUNK] \
-             [--verify WIDTH] [--accept-margin MARGIN] [--dump FILE] \
-             [--expert-activations bf16|quantized|fp8] [--prefill-attention auto|bf16|fp8|fp4] \
-             [--prefill-dense bf16|fp8] [--moe-top-k 1..=8] [--moe-prune 0.0..1.0] \
-             [--moe-min-k 1..=8] [kv options]",
-        )?;
+        let [model, capture] = <[PathBuf; 2]>::try_from(positional).ok().context(USAGE)?;
         ensure!(
             prefill.is_none() || verify.is_none(),
             "--prefill and --verify exclude each other"
