@@ -417,6 +417,21 @@ def regs_of(operand: str) -> list[str]:
     return regs
 
 
+PRED_DEST_RE = re.compile(r"^U?(?:P\d+|PT)$")
+
+
+def dest_operand_index(ins: Instr) -> int:
+    # `LOP3.LUT P3, R9, ...` and `ULOP3.LUT UP3, UR9, ...` write an optional predicate
+    # destination in operand 0 and the register destination in operand 1.
+    if (
+        ins.base in ("LOP3", "ULOP3")
+        and len(ins.operands) >= 2
+        and PRED_DEST_RE.match(ins.operands[0].strip())
+    ):
+        return 1
+    return 0
+
+
 def dest_regs(ins: Instr) -> list[str]:
     if ins.base == "STL" and ins.operands:
         return [f"L:{ins.operands[0]}"]
@@ -424,7 +439,7 @@ def dest_regs(ins: Instr) -> list[str]:
         return []
     if ins.base in ("LDGSTS",):
         return []
-    first = ins.operands[0]
+    first = ins.operands[dest_operand_index(ins)]
     m = REG_RE.match(first.strip())
     if not m:
         return []
@@ -575,7 +590,7 @@ class Tracer:
                 elif is_load(d):
                     work.extend((j, r, True) for r in regs_of(address_operand(d)))
                 else:
-                    for o in d.operands[1:]:
+                    for o in d.operands[dest_operand_index(d) + 1:]:
                         for index, c in CBANK_RE.findall(o):
                             # A register-indexed load, c[0x0][R44+0x380], may pick one of
                             # several parameters; use the index's values when they are

@@ -1716,7 +1716,11 @@ __device__ __forceinline__ void decode_step_wg3_run(
     const int head0 = kv_head * kGroup;
     const int head = head0 + wg;
     const int c0 = kv_head * kHeadDim + lane * 4;
-    const bool is_kv_warp = (warp == 3);
+    // Run K (warp 3) and V (warp 7) conv+norm+quant in parallel across two idle `lw == 3` warps,
+    // halving both per-warp KV register arrays and pre-loop barrier latency.
+    const bool is_k_warp = (warp == 3);
+    const bool is_v_warp = (warp == 7);
+    const bool is_kv_warp = is_k_warp || is_v_warp;
 
     // Preload read-only weights BEFORE `pdl_wait()` (all in pdl_audit READ_ONLY!).
     const bool dynamic = k_static != nullptr;
@@ -1731,23 +1735,20 @@ __device__ __forceinline__ void decode_step_wg3_run(
             r_scale_raw[i] = *reinterpret_cast<const uint2*>(r_scale + head * kRelDim + 4 * i);
         }
     }
-    uint4 taps_raw[2][2];
-    float4 statics[2][conv_step::kKernel];
+    uint4 taps_raw[2];
+    float4 statics[conv_step::kKernel];
     if (is_kv_warp) {
+        if (dynamic) {
+            const float* weights = is_k_warp ? k_static : v_static;
 #pragma unroll
-        for (int kv = 0; kv < 2; ++kv) {
-            if (dynamic) {
-                const float* weights = kv == 0 ? k_static : v_static;
+            for (int lag = 0; lag < conv_step::kKernel; ++lag) {
+                statics[lag] = *reinterpret_cast<const float4*>(weights + lag * kKvRow + c0);
+            }
+        } else {
+            const __nv_bfloat16* weights = is_k_warp ? k_weight : v_weight;
 #pragma unroll
-                for (int lag = 0; lag < conv_step::kKernel; ++lag) {
-                    statics[kv][lag] = *reinterpret_cast<const float4*>(weights + lag * kKvRow + c0);
-                }
-            } else {
-                const __nv_bfloat16* weights = kv == 0 ? k_weight : v_weight;
-#pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    taps_raw[kv][i] = *reinterpret_cast<const uint4*>(weights + c0 * conv_step::kKernel + 8 * i);
-                }
+            for (int i = 0; i < 2; ++i) {
+                taps_raw[i] = *reinterpret_cast<const uint4*>(weights + c0 * conv_step::kKernel + 8 * i);
             }
         }
     }
@@ -1787,22 +1788,18 @@ __device__ __forceinline__ void decode_step_wg3_run(
             r_raw[i] = *reinterpret_cast<const uint2*>(r_raw_ptr + head * kRelDim + 4 * i);
         }
     }
-    uint2 x_raw[2];
-    float4 state[2][conv_step::kKernel - 1];
-    uint2 dynamic_raw[2];
+    uint2 x_raw = {};
+    float4 state[conv_step::kKernel - 1];
+    uint2 dynamic_raw = {};
     if (appends && is_kv_warp) {
+        x_raw = *reinterpret_cast<const uint2*>((is_k_warp ? k_raw : v_raw) + c0);
 #pragma unroll
-        for (int kv = 0; kv < 2; ++kv) {
-            x_raw[kv] = *reinterpret_cast<const uint2*>((kv == 0 ? k_raw : v_raw) + c0);
-#pragma unroll
-            for (int k = 0; k < conv_step::kKernel - 1; ++k) {
-                state[kv][k] =
-                    *reinterpret_cast<const float4*>((kv == 0 ? k_state : v_state) + k * kKvRow + c0);
-            }
-            if (dynamic) {
-                dynamic_raw[kv] = *reinterpret_cast<const uint2*>((kv == 0 ? k_dynamic : v_dynamic) +
-                                                                  kv_head * conv_step::kKernel);
-            }
+        for (int k = 0; k < conv_step::kKernel - 1; ++k) {
+            state[k] = *reinterpret_cast<const float4*>((is_k_warp ? k_state : v_state) + k * kKvRow + c0);
+        }
+        if (dynamic) {
+            dynamic_raw = *reinterpret_cast<const uint2*>((is_k_warp ? k_dynamic : v_dynamic) +
+                                                          kv_head * conv_step::kKernel);
         }
     }
 
@@ -1864,86 +1861,77 @@ __device__ __forceinline__ void decode_step_wg3_run(
         }
     }
     if (appends && is_kv_warp) {
-        float win[2][4][conv_step::kKernel];
-        float y[2][4];
+        float win[4][conv_step::kKernel];
+        float y[4];
+        float x[4];
+        unpack_bf16x4(x_raw, x);
+        float taps[16];
+        float lag_taps[conv_step::kKernel];
+        if (dynamic) {
+            unpack_bf16x4(dynamic_raw, lag_taps);
+        } else {
+            float half[8];
 #pragma unroll
-        for (int kv = 0; kv < 2; ++kv) {
-            float x[4];
-            unpack_bf16x4(x_raw[kv], x);
-            float taps[16];
-            float lag_taps[conv_step::kKernel];
-            if (dynamic) {
-                unpack_bf16x4(dynamic_raw[kv], lag_taps);
-            } else {
-                float half[8];
+            for (int i = 0; i < 2; ++i) {
+                unpack_bf16x8(taps_raw[i], half);
 #pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    unpack_bf16x8(taps_raw[kv][i], half);
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) taps[8 * i + j] = half[j];
-                }
-            }
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const auto element = [i](float4 v) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; };
-#pragma unroll
-                for (int k = 0; k < conv_step::kKernel - 1; ++k) win[kv][i][k] = element(state[kv][k]);
-                win[kv][i][conv_step::kKernel - 1] = x[i];
-                if (dynamic) {
-                    float lag_statics[conv_step::kKernel];
-#pragma unroll
-                    for (int lag = 0; lag < conv_step::kKernel; ++lag) lag_statics[lag] = element(statics[kv][lag]);
-                    y[kv][i] = dynamic_conv_taps(win[kv][i], lag_statics, lag_taps);
-                } else {
-                    const float channel_taps[conv_step::kKernel] = {taps[4 * i], taps[4 * i + 1],
-                                                                    taps[4 * i + 2], taps[4 * i + 3]};
-                    y[kv][i] = short_conv_taps(win[kv][i], channel_taps);
-                }
+                for (int j = 0; j < 8; ++j) taps[8 * i + j] = half[j];
             }
         }
-        const float factor = l2_clip_factor(l2_sum_128(y[0]), qk_threshold);
-        const float norm = inv_rms_f32(warp_sum_metal(fma_sum_squares(y[1])), kHeadDim, eps);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            y[0][i] = conv_step::round_bf16(__fmul_rn(y[0][i], factor));
-            y[1][i] = conv_step::round_bf16(y[1][i] * norm);
+            const auto element = [i](float4 v) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; };
+#pragma unroll
+            for (int k = 0; k < conv_step::kKernel - 1; ++k) win[i][k] = element(state[k]);
+            win[i][conv_step::kKernel - 1] = x[i];
+            if (dynamic) {
+                float lag_statics[conv_step::kKernel];
+#pragma unroll
+                for (int lag = 0; lag < conv_step::kKernel; ++lag) lag_statics[lag] = element(statics[lag]);
+                y[i] = dynamic_conv_taps(win[i], lag_statics, lag_taps);
+            } else {
+                const float channel_taps[conv_step::kKernel] = {taps[4 * i], taps[4 * i + 1],
+                                                                taps[4 * i + 2], taps[4 * i + 3]};
+                y[i] = short_conv_taps(win[i], channel_taps);
+            }
+        }
+        if (is_k_warp) {
+            const float factor = l2_clip_factor(l2_sum_128(y), qk_threshold);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) y[i] = conv_step::round_bf16(__fmul_rn(y[i], factor));
+        } else {
+            const float norm = inv_rms_f32(warp_sum_metal(fma_sum_squares(y)), kHeadDim, eps);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) y[i] = conv_step::round_bf16(y[i] * norm);
         }
         if constexpr (F::kFp4) {
+            float amax = fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3])));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            if constexpr (F::kFp4Group == 32) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            const uint8_t s8 = fp4_scale_of(amax);
+            const float sc = e4m3_value(s8);
+            float qx[8] = {};
 #pragma unroll
-            for (int kv = 0; kv < 2; ++kv) {
-                float amax = fmaxf(fmaxf(fabsf(y[kv][0]), fabsf(y[kv][1])), fmaxf(fabsf(y[kv][2]), fabsf(y[kv][3])));
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                if constexpr (F::kFp4Group == 32) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-                const uint8_t s8 = fp4_scale_of(amax);
-                const float sc = e4m3_value(s8);
-                float x[8] = {};
-#pragma unroll
-                for (int i = 0; i < 4; ++i) x[i] = sc == 0.f ? 0.f : __fdiv_rn(y[kv][i], sc);
-                const auto code = uint16_t(pack_e2m1x8(x) & 0xffffu);
-                uint8_t* cache = kv == 0 ? k_cache : v_cache;
-                *reinterpret_cast<uint16_t*>(cache + fp4_data_f<F>(newest, kv_head) + 2 * lane) = code;
-                *reinterpret_cast<uint16_t*>((kv == 0 ? sm.new_k : sm.new_v) + 2 * lane) = code;
-                constexpr int kGroupLanes = F::kFp4Group / 4;
-                if (lane % kGroupLanes == 0) {
-                    cache[fp4_scales_f<F>(newest, kv_head) + lane / kGroupLanes] = s8;
-                    (kv == 0 ? sm.new_ks : sm.new_vs)[lane / kGroupLanes] = s8;
-                }
+            for (int i = 0; i < 4; ++i) qx[i] = sc == 0.f ? 0.f : __fdiv_rn(y[i], sc);
+            const auto code = uint16_t(pack_e2m1x8(qx) & 0xffffu);
+            uint8_t* cache = is_k_warp ? k_cache : v_cache;
+            *reinterpret_cast<uint16_t*>(cache + fp4_data_f<F>(newest, kv_head) + 2 * lane) = code;
+            *reinterpret_cast<uint16_t*>((is_k_warp ? sm.new_k : sm.new_v) + 2 * lane) = code;
+            constexpr int kGroupLanes = F::kFp4Group / 4;
+            if (lane % kGroupLanes == 0) {
+                cache[fp4_scales_f<F>(newest, kv_head) + lane / kGroupLanes] = s8;
+                (is_k_warp ? sm.new_ks : sm.new_vs)[lane / kGroupLanes] = s8;
             }
         } else {
             const size_t row = size_t(newest) * kKvRow + c0;
-            F::store4(k_cache + row, y[0]);
-            F::store4(v_cache + row, y[1]);
-            F::store4(sm.new_k + lane * 4, y[0]);
-            F::store4(sm.new_v + lane * 4, y[1]);
+            F::store4((is_k_warp ? k_cache : v_cache) + row, y);
+            F::store4((is_k_warp ? sm.new_k : sm.new_v) + lane * 4, y);
         }
 #pragma unroll
-        for (int kv = 0; kv < 2; ++kv) {
-#pragma unroll
-            for (int k = 0; k < conv_step::kKernel - 1; ++k) {
-                *reinterpret_cast<float4*>((kv == 0 ? k_state : v_state) + k * kKvRow + c0) =
-                    make_float4(win[kv][0][k + 1], win[kv][1][k + 1], win[kv][2][k + 1], win[kv][3][k + 1]);
-            }
+        for (int k = 0; k < conv_step::kKernel - 1; ++k) {
+            *reinterpret_cast<float4*>((is_k_warp ? k_state : v_state) + k * kKvRow + c0) =
+                make_float4(win[0][k + 1], win[1][k + 1], win[2][k + 1], win[3][k + 1]);
         }
     }
     const float gate_val = mlx_sigmoid(__uint_as_float(unsigned(gate_raw) << 16));

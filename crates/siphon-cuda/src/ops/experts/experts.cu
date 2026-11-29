@@ -494,6 +494,7 @@ __device__ __forceinline__ void expert_mlp(
     const unsigned tasks = tasks13 + unsigned(pairs) * tiles2;
 
     pdl_wait();
+    bool triggered = false;
     for (unsigned task = blockIdx.x; task < tasks; task += gridDim.x) {
         if (task < tasks13) {
             const unsigned pair = task / kTiles13;
@@ -568,6 +569,13 @@ __device__ __forceinline__ void expert_mlp(
                 const MoeConvInputs inputs = finisher && threadIdx.x < G2::kBlockRows
                                                  ? MoeConvInputs(conv, channel, n2)
                                                  : MoeConvInputs();
+                // On a block's final task, all expert weight streaming and dot products are done
+                // and finisher conv inputs have been issued. Release the next PDL kernel here so
+                // its launch and read-only preloads overlap with the conv reduction and sync cleanup.
+                if (!triggered && task + gridDim.x >= tasks) {
+                    pdl_trigger();
+                    triggered = true;
+                }
                 __syncthreads();
                 if (threadIdx.x == 0) {
                     if (!finisher) {
@@ -597,10 +605,10 @@ __device__ __forceinline__ void expert_mlp(
             }
         }
     }
-    // Release the next PDL kernel only after the task loop so it does not compete for SM
-    // slots or DRAM bandwidth while expert weights stream, while still overlapping with
-    // counter cleanup and CTA teardown.
-    pdl_trigger();
+    // Fallback for launches without fused conv (`conv.hidden == nullptr`) or grids larger than `tasks`.
+    if (!triggered) {
+        pdl_trigger();
+    }
     if (warp == 0) {
         uint32_t last = 0;
         if (lane == 0) {
@@ -949,6 +957,7 @@ __device__ __forceinline__ void expert_mlp_mxfp6_impl(
     const unsigned tasks = tasks13 + unsigned(pairs) * tiles2;
 
     pdl_wait();
+    bool triggered = false;
     for (unsigned task = blockIdx.x; task < tasks; task += gridDim.x) {
         if (task < tasks13) {
             const unsigned pair = task / kTiles13;
@@ -1010,6 +1019,10 @@ __device__ __forceinline__ void expert_mlp_mxfp6_impl(
                 const MoeConvInputs inputs = finisher && threadIdx.x < W2::kBlockRows
                                                  ? MoeConvInputs(conv, channel, n2)
                                                  : MoeConvInputs();
+                if (!triggered && task + gridDim.x >= tasks) {
+                    pdl_trigger();
+                    triggered = true;
+                }
                 __syncthreads();
                 if (threadIdx.x == 0) {
                     if (!finisher) {
@@ -1040,7 +1053,9 @@ __device__ __forceinline__ void expert_mlp_mxfp6_impl(
             }
         }
     }
-    pdl_trigger();
+    if (!triggered) {
+        pdl_trigger();
+    }
     if (warp == 0) {
         uint32_t last = 0;
         if (lane == 0) {
