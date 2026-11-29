@@ -36,10 +36,16 @@ use crate::{
 
 /// Maximum sequences one batched DFlash 2 round drafts.
 pub const MAX_BATCH_DRAFT_SEQS: usize = MAX_BATCH_SEQS;
-/// Smallest batched DFlash 2 row count that uses native FP8 tensor-core GEMMs
-/// (`LinearFp8::gemm_raw`) when `Draft::fp8_dense` is enabled.
+/// Smallest batched DFlash 2 row count that allocates FP8 dense scratch (kept in lockstep
+/// with `siphon::memory::BATCH_FP8_DENSE_MIN_ROWS` for VRAM planning).
 const BATCH_FP8_DENSE_MIN_ROWS: usize = 16;
 const _: () = assert!(BATCH_FP8_DENSE_MIN_ROWS == siphon::memory::BATCH_FP8_DENSE_MIN_ROWS);
+/// Smallest batched DFlash 2 row count that dispatches to `LinearFp8::gemm_raw`.
+const BATCH_FP8_DENSE_DISPATCH_MIN_ROWS: usize = if cfg!(sm89) {
+    24
+} else {
+    BATCH_FP8_DENSE_MIN_ROWS
+};
 
 /// Captured batched DFlash 2 round and the external device addresses baked into it.
 /// Per-round varying metadata (`controls`, `starts`, `races`, `cache_table`) lives inside
@@ -327,7 +333,7 @@ fn run_rows_products(
             .all(|p| matches!(p.1, Some(QuantizedWeight::Fp8(_))));
     let use_fp8_tc = use_fp8
         && fp8_dense
-        && m >= BATCH_FP8_DENSE_MIN_ROWS
+        && m >= BATCH_FP8_DENSE_DISPATCH_MIN_ROWS
         && matches!(
             products.first().and_then(|p| p.1),
             Some(QuantizedWeight::Fp8(w)) if w.k.is_multiple_of(128)
@@ -1449,7 +1455,7 @@ impl Draft {
                     )?;
                 }
                 Some(Matrix::Fp8(w)) => {
-                    if fp8_dense && sm >= BATCH_FP8_DENSE_MIN_ROWS {
+                    if fp8_dense && sm >= BATCH_FP8_DENSE_DISPATCH_MIN_ROWS {
                         lfp8.gemm_raw(
                             stream,
                             &mut [Fp8RawGemm {

@@ -154,10 +154,20 @@ const STEP_ROWS: usize = VERIFY_ROWS;
 /// logits take 13 MB in BF16 and 26 MB after the F32 softcap.
 const HEAD_ROWS: usize = 32;
 const _: () = assert!(HEAD_ROWS == siphon::memory::HEAD_ROWS);
-/// Smallest batched/invariant row count that uses native FP8/MXFP8 tensor-core dense GEMMs
-/// (`LinearFp8::gemm` / `gemm_mxfp8`) when `prefill_dense == Products::Fp8`.
+/// Smallest batched/invariant row count that allocates FP8/MXFP8 dense scratch (kept in
+/// lockstep with `siphon::memory::BATCH_FP8_DENSE_MIN_ROWS` for VRAM planning).
 pub(super) const BATCH_FP8_DENSE_MIN_ROWS: usize = 16;
 const _: () = assert!(BATCH_FP8_DENSE_MIN_ROWS == siphon::memory::BATCH_FP8_DENSE_MIN_ROWS);
+/// Smallest invariant/batched row count that dispatches dense projections to native
+/// FP8/MXFP8 tensor-core GEMMs (`LinearFp8::gemm` / `gemm_mxfp8`) under `--prefill-dense fp8`.
+/// On `sm_120a`, fused norm-quant avoids extra launches so `m >= 16` wins; on `sm_89`,
+/// `LinearRows` is faster and BF16-exact at `B = 16` (no extra per-step quantize graph
+/// nodes), while `m >= 24` (`B = 32+`) wins with native FP8 MMA + split-K.
+pub(super) const BATCH_FP8_DENSE_DISPATCH_MIN_ROWS: usize = if cfg!(sm89) {
+    24
+} else {
+    BATCH_FP8_DENSE_MIN_ROWS
+};
 /// Smallest batched/invariant row count that dispatches BF16 dense projections (without an
 /// FP8/MXFP8 copy) to BF16 tensor-core GEMMs (`Linear::gemm_bf16`) under `--prefill-dense fp8`.
 pub(super) const BATCH_BF16_GEMM_MIN_ROWS: usize = 48;

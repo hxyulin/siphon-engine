@@ -42,6 +42,7 @@
 #include <climits>
 #include <cstdint>
 
+#include "arch.cuh"
 #include "pdl.cuh"
 
 namespace {
@@ -87,6 +88,21 @@ struct Batch {
 __device__ __forceinline__ uint32_t smem_addr(const void* p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
+
+#if SIPHON_SM89
+__device__ __forceinline__ uint64_t evict_first_policy() {
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+}
+
+__device__ __forceinline__ void copy16_evict(void* dst, const void* src, uint64_t policy) {
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" ::"r"(
+                     smem_addr(dst)),
+                 "l"(src), "l"(policy)
+                 : "memory");
+}
+#endif
 
 // 16 weight bytes from global to shared memory, past L1.
 __device__ __forceinline__ void copy16(void* dst, const void* src) {
@@ -197,6 +213,9 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
 
     // Stage i of this warp into its slot. Rows past n repeat row n - 1 (BF16 weights have
     // no padding rows); their results are not stored.
+#if SIPHON_SM89
+    const uint64_t policy = (!kChunked) ? evict_first_policy() : 0ull;
+#endif
     auto issue = [&](int i) {
         if (i < stages) {
             const int stage = warp + i * splits;
@@ -209,8 +228,17 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
                     const int r = idx / kLocalChunks;
                     const int c = idx % kLocalChunks;
                     const int row = min(r0 + u * kTileRows + r, seg.n - 1);
-                    copy16(slot + slot_index<kLocalChunks>(r, c),
-                           seg.w + size_t(row) * K * kBytes + stage * kStgBytes + c * 16);
+                    const uint8_t* src =
+                        seg.w + size_t(row) * K * kBytes + stage * kStgBytes + c * 16;
+#if SIPHON_SM89
+                    if constexpr (!kChunked) {
+                        copy16_evict(slot + slot_index<kLocalChunks>(r, c), src, policy);
+                    } else {
+                        copy16(slot + slot_index<kLocalChunks>(r, c), src);
+                    }
+#else
+                    copy16(slot + slot_index<kLocalChunks>(r, c), src);
+#endif
                 }
             }
         }
@@ -257,7 +285,7 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
         const int stage = warp + i * splits;
         uint2 sc_a[kT];
         uint2 sc_b[kT];
-        if constexpr (kMxfp8) {
+        if constexpr (kMxfp8 && (!SIPHON_SM89 || NT > 2)) {
             constexpr int kRowScales = K / 32;
             const auto* scales = static_cast<const uint8_t*>(seg.scale);
 #pragma unroll
@@ -287,6 +315,16 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
 #pragma unroll
             for (int u = 0; u < kT; ++u) {
                 const uint4* slot = buf + (i % kRingSlots * kT + u) * kLocalSlotVecs;
+                uint2 scales_a = sc_a[u];
+                uint2 scales_b = sc_b[u];
+                if constexpr (kMxfp8 && SIPHON_SM89) {
+                    constexpr int kRowScales = K / 32;
+                    const auto* scales = static_cast<const uint8_t*>(seg.scale);
+                    const int ra = min(r0 + u * kTileRows + g, seg.n - 1);
+                    const int rb = min(r0 + u * kTileRows + g + 8, seg.n - 1);
+                    scales_a = load_scale_u64(scales + size_t(ra) * kRowScales + stage * 8);
+                    scales_b = load_scale_u64(scales + size_t(rb) * kRowScales + stage * 8);
+                }
 #pragma unroll
                 for (int j = 0; j < kLocalChunks / 4; ++j) {
                     const int c = 4 * j + t;
@@ -300,8 +338,8 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
                         if constexpr (kMxfp8) {
                             const int sc_byte_idx = c >> 1;
                             const int sc_shift = 8 * (sc_byte_idx & 3);
-                            const uint32_t wa = (sc_byte_idx < 4) ? sc_a[u].x : sc_a[u].y;
-                            const uint32_t wb = (sc_byte_idx < 4) ? sc_b[u].x : sc_b[u].y;
+                            const uint32_t wa = (sc_byte_idx < 4) ? scales_a.x : scales_a.y;
+                            const uint32_t wb = (sc_byte_idx < 4) ? scales_b.x : scales_b.y;
                             scale_a = e8m0_scale_pair((wa >> sc_shift) & 0xffu);
                             scale_b = e8m0_scale_pair((wb >> sc_shift) & 0xffu);
                         }
@@ -497,6 +535,9 @@ __device__ __forceinline__ void rows_product_argmax(
     uint4* buf = ring + warp * kSlots * kT * kSlotVecs;
     const int stages = (kStagesPerRow - warp + splits - 1) / splits;
 
+#if SIPHON_SM89
+    const uint64_t policy = (!kChunked) ? evict_first_policy() : 0ull;
+#endif
     auto issue = [&](int i) {
         if (i < stages) {
             const int stage = warp + i * splits;
@@ -509,8 +550,17 @@ __device__ __forceinline__ void rows_product_argmax(
                     const int r = idx / kChunks;
                     const int c = idx % kChunks;
                     const int row = min(r0 + u * kTileRows + r, vocab - 1);
-                    copy16(slot + slot_index(r, c),
-                           weight + size_t(row) * K * kBytes + stage * kStageBytes + c * 16);
+                    const uint8_t* src =
+                        weight + size_t(row) * K * kBytes + stage * kStageBytes + c * 16;
+#if SIPHON_SM89
+                    if constexpr (!kChunked) {
+                        copy16_evict(slot + slot_index(r, c), src, policy);
+                    } else {
+                        copy16(slot + slot_index(r, c), src);
+                    }
+#else
+                    copy16(slot + slot_index(r, c), src);
+#endif
                 }
             }
         }

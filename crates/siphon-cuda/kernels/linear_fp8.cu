@@ -545,13 +545,9 @@ __device__ __forceinline__ uint32_t smem_addr(const void* p) {
 }
 
 __device__ __forceinline__ uint64_t evict_first_policy() {
-#if SIPHON_SM89
-    return 0ull;
-#else
     uint64_t policy;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
     return policy;
-#endif
 }
 
 __device__ __forceinline__ void cp_async16(uint32_t dst, const void* src, bool valid) {
@@ -561,13 +557,8 @@ __device__ __forceinline__ void cp_async16(uint32_t dst, const void* src, bool v
 
 __device__ __forceinline__ void cp_async16_evict(uint32_t dst, const void* src, bool valid,
                                                  uint64_t policy) {
-#if SIPHON_SM89
-    (void)policy;
-    cp_async16(dst, src, valid);
-#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;" ::"r"(dst),
                  "l"(src), "r"(valid ? 16 : 0), "l"(policy));
-#endif
 }
 
 __device__ __forceinline__ void cp_async4(uint32_t dst, const void* src, bool valid) {
@@ -1353,7 +1344,9 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
     const int a_row = wm * kWarpRows + lane % 16;
     const int b_row = wn * kWarpCols + lane % 8 + lane / 16 * 8;
     // The x row whose scales this lane passes: g (t = 0) or g + 8 (t = 1).
+#if !SIPHON_SM89
     const int scale_row = wm * kWarpRows + lane / 4 + 8 * (lane % 2);
+#endif
 
     float acc[kMi][kNi][4] = {};
     const int steps = k / kBk;
@@ -1457,6 +1450,13 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
         auto load_af = [&](uint32_t (&af)[kMi][4], int kk_idx) {
 #pragma unroll
             for (int mi = 0; mi < kMi; ++mi) {
+#if SIPHON_SM89
+                if constexpr (kMi == 2) {
+                    if (mi == 1 && m0 + wm * kWarpRows + 16 >= m) {
+                        continue;
+                    }
+                }
+#endif
                 ldmatrix_x4(af[mi], base + offset(a_row + mi * 16, 2 * kk_idx + lane / 16));
             }
         };
@@ -1473,21 +1473,25 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
                 load_af(af[nxt], kK + 1);
             }
 #if SIPHON_SM89
+            const bool active_m1 = (kMi != 2) || (m0 + wm * kWarpRows + 16 < m);
             if constexpr (kBlockScaleB) {
                 const int t = lane % 4;
 #pragma unroll
                 for (int ni = 0; ni < kNi; ++ni) {
-                    const uint32_t byte_k = (sb[ni] >> (8 * kK)) & 0xffu;
-                    const float s0 = e8m0(__shfl_sync(0xffffffffu, byte_k, 8 * t));
-                    const float s1 = e8m0(__shfl_sync(0xffffffffu, byte_k, 8 * t + 4));
+                    const float s_col = e8m0((sb[ni] >> (8 * kK)) & 0xffu);
+                    const float s0 = __shfl_sync(0xffffffffu, s_col, 8 * t);
+                    const float s1 = __shfl_sync(0xffffffffu, s_col, 8 * t + 4);
 #pragma unroll
                     for (int mi = 0; mi < kMi; ++mi) {
-                        float tmp[4] = {};
-                        mma<kK, false>(tmp, af[cur][mi], bf[cur][ni][0], bf[cur][ni][1], 0u, 0u);
-                        acc[mi][ni][0] = fmaf(tmp[0], s0, acc[mi][ni][0]);
-                        acc[mi][ni][1] = fmaf(tmp[1], s1, acc[mi][ni][1]);
-                        acc[mi][ni][2] = fmaf(tmp[2], s0, acc[mi][ni][2]);
-                        acc[mi][ni][3] = fmaf(tmp[3], s1, acc[mi][ni][3]);
+                        if (mi == 0 || active_m1) {
+                            float tmp[4] = {};
+                            mma<kK, false>(tmp, af[cur][mi], bf[cur][ni][0], bf[cur][ni][1], 0u,
+                                           0u);
+                            acc[mi][ni][0] = fmaf(tmp[0], s0, acc[mi][ni][0]);
+                            acc[mi][ni][1] = fmaf(tmp[1], s1, acc[mi][ni][1]);
+                            acc[mi][ni][2] = fmaf(tmp[2], s0, acc[mi][ni][2]);
+                            acc[mi][ni][3] = fmaf(tmp[3], s1, acc[mi][ni][3]);
+                        }
                     }
                 }
             } else
@@ -1495,6 +1499,11 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
             {
 #pragma unroll
                 for (int mi = 0; mi < kMi; ++mi) {
+#if SIPHON_SM89
+                    if (mi > 0 && !active_m1) {
+                        continue;
+                    }
+#endif
 #pragma unroll
                     for (int ni = 0; ni < kNi; ++ni) {
                         mma<kK, kBlockScaleB>(acc[mi][ni], af[cur][mi], bf[cur][ni][0],
@@ -1596,11 +1605,6 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
 // the counter to 0, applies scales and writes BF16 `out`. Zero extra launches, CUDA-graph safe.
 template <int kBm, int kBn, int kWarpsM, int kWarpsN, int kStages, bool kBlockScaleB>
 __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
-#if SIPHON_SM89
-    (void)b;
-    (void)smem;
-    __trap();
-#else
     constexpr int kThreads = 32 * kWarpsM * kWarpsN;
     constexpr int kWarpRows = kBm / kWarpsM;
     constexpr int kWarpCols = kBn / kWarpsN;
@@ -1640,6 +1644,9 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
     const int wn = warp % kWarpsN;
     const int wm = warp / kWarpsN;
     const bool warp_active = m0 + wm * kWarpRows < m && n0 + wn * kWarpCols < n;
+#if SIPHON_SM89
+    const bool active_m1 = (kMi != 2) || (m0 + wm * kWarpRows + 16 < m);
+#endif
 
     const int chunk = tid % 8;
     const int base_row = tid / 8;
@@ -1664,8 +1671,10 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
     const uint8_t* const b_base = p.w + size_t(n0 + base_row) * wk + chunk * 16;
     const size_t copy_stride_a = size_t(kCopyRows) * k;
     const size_t copy_stride_b = size_t(kCopyRows) * wk;
+#if !SIPHON_SM89
     const bool scale_ok = tid < kBm && m0 + tid < m;
     const uint8_t* scale_src = p.x_scale + size_t(scale_ok ? m0 + tid : 0) * (k / 32);
+#endif
     const bool b_scale_ok = kBlockScaleB && tid < kBn && n0 + tid < n;
     const uint8_t* b_scale_src =
         kBlockScaleB
@@ -1698,9 +1707,11 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
             const bool live = (a_live >> i) & 1;
             cp_async16(base + a_dst[i], (live ? a_base + i * copy_stride_a : p.x) + k0, live);
         }
+#if !SIPHON_SM89
         if (tid < kBm) {
             cp_async4(base + kStageA + kStageB + 4 * tid, scale_src + step * 4, scale_ok);
         }
+#endif
     };
     auto load = [&](int stage, int step) {
         load_a(stage, step);
@@ -1709,7 +1720,9 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
 
     const int a_row = wm * kWarpRows + lane % 16;
     const int b_row = wn * kWarpCols + lane % 8 + lane / 16 * 8;
+#if !SIPHON_SM89
     const int scale_row = wm * kWarpRows + lane / 4 + 8 * (lane % 2);
+#endif
 
     const int total_steps = k / kBk;
     const int step_begin = (total_steps * split_id) / split_k;
@@ -1745,15 +1758,17 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
         }
     }
 
-    auto compute_stage = [&](int stage, int step) {
+    auto compute_stage = [&](int stage) {
         const uint32_t base = smem0 + stage * kStage;
         uint32_t sa[kMi] = {};
+#if !SIPHON_SM89
         const uint32_t* scales =
             reinterpret_cast<const uint32_t*>(smem + stage * kStage + kStageA + kStageB);
 #pragma unroll
         for (int mi = 0; mi < kMi; ++mi) {
             sa[mi] = scales[scale_row + 16 * mi];
         }
+#endif
         uint32_t sb[kNi] = {};
         if constexpr (kBlockScaleB) {
             const uint32_t* b_scales_s = reinterpret_cast<const uint32_t*>(
@@ -1779,6 +1794,11 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
         auto load_af = [&](uint32_t (&af)[kMi][4], int kk_idx) {
 #pragma unroll
             for (int mi = 0; mi < kMi; ++mi) {
+#if SIPHON_SM89
+                if (mi > 0 && !active_m1) {
+                    continue;
+                }
+#endif
                 ldmatrix_x4(af[mi], base + offset(a_row + mi * 16, 2 * kk_idx + lane / 16));
             }
         };
@@ -1794,12 +1814,43 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
                 load_bf(bf[nxt], kK + 1);
                 load_af(af[nxt], kK + 1);
             }
-#pragma unroll
-            for (int mi = 0; mi < kMi; ++mi) {
+#if SIPHON_SM89
+            if constexpr (kBlockScaleB) {
+                const int t = lane % 4;
 #pragma unroll
                 for (int ni = 0; ni < kNi; ++ni) {
-                    mma<kK, kBlockScaleB>(acc[mi][ni], af[cur][mi], bf[cur][ni][0], bf[cur][ni][1],
-                                          sa[mi], kBlockScaleB ? sb[ni] : 0x7f7f7f7fu);
+                    const float s_col = e8m0((sb[ni] >> (8 * kK)) & 0xffu);
+                    const float s0 = __shfl_sync(0xffffffffu, s_col, 8 * t);
+                    const float s1 = __shfl_sync(0xffffffffu, s_col, 8 * t + 4);
+#pragma unroll
+                    for (int mi = 0; mi < kMi; ++mi) {
+                        if (mi == 0 || active_m1) {
+                            float tmp[4] = {};
+                            mma<kK, false>(tmp, af[cur][mi], bf[cur][ni][0], bf[cur][ni][1], 0u,
+                                           0u);
+                            acc[mi][ni][0] = fmaf(tmp[0], s0, acc[mi][ni][0]);
+                            acc[mi][ni][1] = fmaf(tmp[1], s1, acc[mi][ni][1]);
+                            acc[mi][ni][2] = fmaf(tmp[2], s0, acc[mi][ni][2]);
+                            acc[mi][ni][3] = fmaf(tmp[3], s1, acc[mi][ni][3]);
+                        }
+                    }
+                }
+            } else
+#endif
+            {
+#pragma unroll
+                for (int mi = 0; mi < kMi; ++mi) {
+#if SIPHON_SM89
+                    if (mi > 0 && !active_m1) {
+                        continue;
+                    }
+#endif
+#pragma unroll
+                    for (int ni = 0; ni < kNi; ++ni) {
+                        mma<kK, kBlockScaleB>(acc[mi][ni], af[cur][mi], bf[cur][ni][0],
+                                              bf[cur][ni][1], sa[mi],
+                                              kBlockScaleB ? sb[ni] : 0x7f7f7f7fu);
+                    }
                 }
             }
         };
@@ -1822,7 +1873,7 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
                 }
                 cp_async_commit();
                 if (warp_active) {
-                    compute_stage(st, step_begin + ls);
+                    compute_stage(st);
                 }
             }
         }
@@ -1834,6 +1885,11 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
     if (warp_active) {
 #pragma unroll
         for (int mi = 0; mi < kMi; ++mi) {
+#if SIPHON_SM89
+            if (mi > 0 && !active_m1) {
+                continue;
+            }
+#endif
 #pragma unroll
             for (int ni = 0; ni < kNi; ++ni) {
                 my_dst[(mi * kNi + ni) * kThreads + tid] =
@@ -1864,13 +1920,22 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
         const float4* sp = partials4 + (size_t(block) * split_k + sid) * (kThreads * kAcc);
 #pragma unroll
         for (int mi = 0; mi < kMi; ++mi) {
+#if SIPHON_SM89
+            if (mi > 0 && !active_m1) {
+                continue;
+            }
+#endif
 #pragma unroll
             for (int ni = 0; ni < kNi; ++ni) {
-                const float4 v =
-                    (sid == split_id)
-                        ? make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2],
-                                      acc[mi][ni][3])
-                        : sp[(mi * kNi + ni) * kThreads + tid];
+                float4 v;
+                if (sid == split_id) {
+                    v = make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]);
+                } else {
+                    const float4* src = sp + (mi * kNi + ni) * kThreads + tid;
+                    asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
+                                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                                 : "l"(src));
+                }
                 sum[mi][ni][0] += v.x;
                 sum[mi][ni][1] += v.y;
                 sum[mi][ni][2] += v.z;
@@ -1880,6 +1945,18 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
     }
 
     const int g = lane / 4, t = lane % 4;
+#if SIPHON_SM89
+    const auto* x_scale_f32 = reinterpret_cast<const float*>(p.x_scale);
+    float xs[kMi][2];
+#pragma unroll
+    for (int mi = 0; mi < kMi; ++mi) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = m0 + wm * kWarpRows + mi * 16 + g + 8 * h;
+            xs[mi][h] = row < m ? x_scale_f32[row] : 0.f;
+        }
+    }
+#endif
 #pragma unroll
     for (int ni = 0; ni < kNi; ++ni) {
         const int col = n0 + wn * kWarpCols + ni * 8 + 2 * t;
@@ -1903,8 +1980,14 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
                     continue;
                 }
                 __nv_bfloat16* dst_row = p.out + size_t(row) * n + col;
+#if SIPHON_SM89
+                const float rscale = xs[mi][h];
+                const float v0 = (sum[mi][ni][2 * h] * rscale) * s0;
+                const float v1 = (sum[mi][ni][2 * h + 1] * rscale) * s1;
+#else
                 const float v0 = sum[mi][ni][2 * h] * s0;
                 const float v1 = sum[mi][ni][2 * h + 1] * s1;
+#endif
                 if (second && n % 2 == 0) {
                     *reinterpret_cast<__nv_bfloat162*>(dst_row) = __floats2bfloat162_rn(v0, v1);
                 } else {
@@ -1915,7 +1998,6 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
                 }
             }
     }
-#endif
 }
 
 __device__ __forceinline__ bool argmax_better(float a, int ia, float b, int ib) {
@@ -2005,7 +2087,9 @@ __device__ void gemm_argmax(const uint8_t* weight, const float* scales, const ui
 
     const int a_row = wm * kWarpRows + lane % 16;
     const int b_row = wn * kWarpCols + lane % 8 + lane / 16 * 8;
+#if !SIPHON_SM89
     const int scale_row = wm * kWarpRows + lane / 4 + 8 * (lane % 2);
+#endif
 
     float acc[kMi][kNi][4] = {};
     const int steps = k / kBk;
@@ -2304,16 +2388,12 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
-// Quantizes `rows` BF16 rows of k values (`x`) to per-row E4M3 `values` [rows, k] and one
-// F32 scale per row in `scales` [rows] (fits in `k / 32 >= 4` bytes per row for k >= 128).
-// Used by sm_89's native Ada FP8 dense GEMM (`gemm_fp8_*`).
-extern "C" __global__ void __launch_bounds__(256)
-    quantize_rows_fp8_dense(const __nv_bfloat16* __restrict__ x, int rows, int k,
-                            uint8_t* __restrict__ values, uint8_t* __restrict__ scales) {
-    const int row = blockIdx.x * 8 + threadIdx.x / 32;
-    if (row >= rows) {
-        return;
-    }
+// Quantizes one BF16 row of k values (`x[row]`) to per-row E4M3 `values[row]` and one F32
+// scale in `scales[row]` (fits in `k / 32 >= 4` bytes per row for k >= 128).
+static __device__ __forceinline__ void quantize_row_fp8_dense(const __nv_bfloat16* __restrict__ x,
+                                                              int row, int k,
+                                                              uint8_t* __restrict__ values,
+                                                              uint8_t* __restrict__ scales) {
     const int lane = threadIdx.x % 32;
     const auto* src = reinterpret_cast<const uint4*>(x + size_t(row) * k);
     auto* dst = reinterpret_cast<uint2*>(values + size_t(row) * k);
@@ -2384,5 +2464,33 @@ extern "C" __global__ void __launch_bounds__(256)
     for (int i = lane; i < vecs; i += 32) {
         const uint4 v = src[i];
         dst[i] = make_uint2(pack4(v.x, v.y, inv), pack4(v.z, v.w, inv));
+    }
+}
+
+// Quantizes `rows` BF16 rows of k values (`x`) to per-row E4M3 `values` [rows, k] and one
+// F32 scale per row in `scales` [rows] (fits in `k / 32 >= 4` bytes per row for k >= 128).
+// Used by sm_89's native Ada FP8 dense GEMM (`gemm_fp8_*`).
+extern "C" __global__ void __launch_bounds__(256)
+    quantize_rows_fp8_dense(const __nv_bfloat16* __restrict__ x, int rows, int k,
+                            uint8_t* __restrict__ values, uint8_t* __restrict__ scales) {
+    const int row = int(blockIdx.x) * (int(blockDim.x) / 32) + int(threadIdx.x) / 32;
+    if (row < rows) {
+        quantize_row_fp8_dense(x, row, k, values, scales);
+    }
+}
+
+// Batched per-row FP8 activation quantizer for sm_89: quantizes `batch.count` distinct
+// `[rows, k]` BF16 inputs in one launch (`gridDim = (ceil(rows / warps), count, 1)`).
+extern "C" __global__ void __launch_bounds__(256)
+    quantize_rows_fp8_dense_batch(const __grid_constant__ gemm8::QuantBatch batch) {
+    pdl_trigger();
+    if (batch.pdl) {
+        pdl_wait();
+    }
+    const int idx = int(blockIdx.y);
+    const int row = int(blockIdx.x) * (int(blockDim.x) / 32) + int(threadIdx.x) / 32;
+    if (idx < batch.count && row < batch.rows) {
+        const gemm8::QuantItem& it = batch.item[idx];
+        quantize_row_fp8_dense(it.x, row, batch.k, it.values, it.scales);
     }
 }

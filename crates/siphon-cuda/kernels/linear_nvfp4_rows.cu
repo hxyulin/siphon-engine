@@ -86,31 +86,22 @@ __device__ __forceinline__ uint32_t smem_addr(const void* p) {
 }
 
 __device__ __forceinline__ uint64_t evict_first_policy() {
-#if SIPHON_SM89
-    return 0ull;
-#else
     uint64_t policy;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
     return policy;
-#endif
 }
 
-// 16 bytes from global to shared memory, past L1, with L2 evict-first hint on Blackwell.
+// 16 bytes from global to shared memory, past L1, with L2 evict-first hint (sm_80+).
 __device__ __forceinline__ void copy16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_addr(dst)), "l"(src)
                  : "memory");
 }
 
 __device__ __forceinline__ void copy16_evict(void* dst, const void* src, uint64_t policy) {
-#if SIPHON_SM89
-    (void)policy;
-    copy16(dst, src);
-#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" ::"r"(
                      smem_addr(dst)),
                  "l"(src), "l"(policy)
                  : "memory");
-#endif
 }
 
 __device__ __forceinline__ void commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }

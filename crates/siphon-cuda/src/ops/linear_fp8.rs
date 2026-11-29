@@ -251,6 +251,8 @@ pub struct LinearFp8 {
     quantize_rows_batch: CudaFunction,
     /// `quantize_rows_fp8_dense`: per-row E4M3 + F32 scale quantization for sm_89 Ada FP8 GEMMs.
     quantize_rows_fp8: CudaFunction,
+    /// `quantize_rows_fp8_dense_batch`: batched per-row FP8 activation quantization for sm_89.
+    quantize_rows_fp8_batch: CudaFunction,
     /// Scratch partials (`SPLITK_PARTIAL_FLOATS`) and self-resetting tile counters for split-K.
     splitk_partials: CudaSlice<f32>,
     splitk_counters: CudaSlice<u32>,
@@ -693,6 +695,7 @@ impl LinearFp8 {
             quantize_rows: module.load_function("quantize_rows_mxfp8_dense")?,
             quantize_rows_batch: module.load_function("quantize_rows_mxfp8_dense_batch")?,
             quantize_rows_fp8: module.load_function("quantize_rows_fp8_dense")?,
+            quantize_rows_fp8_batch: module.load_function("quantize_rows_fp8_dense_batch")?,
             splitk_partials,
             splitk_counters,
             streamk_partials,
@@ -909,17 +912,13 @@ impl LinearFp8 {
                     scratch.values.len(),
                     offset + m * k
                 );
-                if cfg!(sm89) {
-                    self.quantize_rows(stream, &p.x, m, k, scratch, offset)?;
-                } else {
-                    let q_idx = usize::try_from(quant_batch.count)?;
-                    quant_batch.item[q_idx] = QuantItem {
-                        x: x_ptr,
-                        values: values_base + u64::try_from(offset)?,
-                        scales: scales_base + u64::try_from(offset / 32)?,
-                    };
-                    quant_batch.count += 1;
-                }
+                let q_idx = usize::try_from(quant_batch.count)?;
+                quant_batch.item[q_idx] = QuantItem {
+                    x: x_ptr,
+                    values: values_base + u64::try_from(offset)?,
+                    scales: scales_base + u64::try_from(offset / 32)?,
+                };
+                quant_batch.count += 1;
                 inputs.push((x_ptr, offset));
                 offset
             };
@@ -936,25 +935,27 @@ impl LinearFp8 {
             };
         }
         if quant_batch.count > 0 {
+            let (quant_fn, warps_per_block) = if cfg!(sm89) {
+                (
+                    &self.quantize_rows_fp8_batch,
+                    if m <= GEMM_THIN_M { 1 } else { 8 },
+                )
+            } else {
+                (&self.quantize_rows_batch, 8)
+            };
             let qconfig = LaunchConfig {
                 grid_dim: (
-                    u32::try_from(m.div_ceil(8))?,
+                    u32::try_from(m.div_ceil(warps_per_block))?,
                     u32::try_from(quant_batch.count)?,
                     1,
                 ),
-                block_dim: (256, 1, 1),
+                block_dim: (u32::try_from(32 * warps_per_block)?, 1, 1),
                 shared_mem_bytes: 0,
             };
             // SAFETY: every `quant_batch.item[..count]` holds valid `[m, k]` BF16 input and
-            // `[m, k]` / `[m, k / 32]` MXFP8 scratch slices validated above.
+            // `[m, k]` / `[m, k / 32]` quantized scratch slices validated above.
             unsafe {
-                launch_by_value(
-                    stream,
-                    &self.quantize_rows_batch,
-                    qconfig,
-                    &quant_batch,
-                    use_pdl,
-                )?;
+                launch_by_value(stream, quant_fn, qconfig, &quant_batch, use_pdl)?;
             }
         }
         self.dispatch_gemm(
@@ -1114,15 +1115,14 @@ impl LinearFp8 {
         }
         let _ = use_tma;
         let steps = usize::try_from(batch.k)? / GEMM_K;
-        let split_k =
-            if !cfg!(sm89) && tile_m == GEMM_THIN_M && tiles > 0 && tiles <= SPLITK_MAX_TILES {
-                let desired = (2 * self.sms) / tiles;
-                let max_by_steps = steps / 4;
-                let max_by_buf = (SPLITK_PARTIAL_FLOATS / (tile_m * tile_n)) / tiles;
-                desired.min(max_by_steps).min(max_by_buf).clamp(1, 6)
-            } else {
-                1
-            };
+        let split_k = if tile_m == GEMM_THIN_M && tiles > 0 && tiles <= SPLITK_MAX_TILES {
+            let desired = (2 * self.sms) / tiles;
+            let max_by_steps = steps / 4;
+            let max_by_buf = (SPLITK_PARTIAL_FLOATS / (tile_m * tile_n)) / tiles;
+            desired.min(max_by_steps).min(max_by_buf).clamp(1, 6)
+        } else {
+            1
+        };
         if split_k > 1 {
             let splitk_fn = &family.thin_splitk;
             let (partials, _) = self.splitk_partials.device_ptr(stream);

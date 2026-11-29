@@ -3286,7 +3286,7 @@ impl Ctx {
         }
         let use_fp8_gemm = self.prefill_dense == Products::Fp8
             && if invariant {
-                m >= prefill::BATCH_FP8_DENSE_MIN_ROWS
+                m >= prefill::BATCH_FP8_DENSE_DISPATCH_MIN_ROWS
             } else {
                 m > 1
             };
