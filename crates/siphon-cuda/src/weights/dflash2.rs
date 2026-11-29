@@ -59,34 +59,44 @@ pub struct Dflash2Weights {
     pub mask_token: usize,
     /// `[2304, taps * 2304]`.
     pub fc: Option<CudaSlice<bf16>>,
+    /// RMS normalization weights applied after projecting the target taps.
     pub hidden_norm: CudaSlice<bf16>,
     /// Final norm of the decoder.
     pub norm: CudaSlice<bf16>,
+    /// Draft decoder layers in execution order.
     pub layers: Vec<Dflash2LayerWeights>,
+    /// Weights that score candidate tokens using the previous proposal.
     pub selector: SelectorWeights,
 }
 
 /// One decoder layer. The context rows and the block rows share `k` and `v`.
 #[derive(Debug)]
 pub struct Dflash2LayerWeights {
+    /// RMS normalization weights for the attention input.
     pub input_norm: CudaSlice<bf16>,
+    /// RMS normalization weights for the MLP input.
     pub post_attention_norm: CudaSlice<bf16>,
     /// `[4096, 2304]`.
     pub q: Option<CudaSlice<bf16>>,
     /// `[1024, 2304]` each.
     pub k: Option<CudaSlice<bf16>>,
+    /// Value projection, BF16 `[1024, 2304]` until quantized.
     pub v: Option<CudaSlice<bf16>>,
     /// `[128]` each.
     pub q_norm: CudaSlice<bf16>,
+    /// Per-head normalization weight for keys, BF16 `[128]`.
     pub k_norm: CudaSlice<bf16>,
     /// `[2304, 4096]`.
     pub o: Option<CudaSlice<bf16>>,
     /// `[6912, 2304]` each.
     pub gate: Option<CudaSlice<bf16>>,
+    /// MLP up projection, BF16 `[6912, 2304]` until quantized.
     pub up: Option<CudaSlice<bf16>>,
     /// `[2304, 6912]`.
     pub down: Option<CudaSlice<bf16>>,
+    /// Dynamic convolution weights around attention.
     pub attention_conv: ConvWeights,
+    /// Dynamic convolution weights around the MLP.
     pub mlp_conv: ConvWeights,
 }
 
@@ -117,6 +127,11 @@ pub struct SelectorWeights {
 impl Dflash2Weights {
     /// Loads the drafter in `dir` for the target `config`, after checking that its
     /// `config.json` describes a drafter these kernels run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unreadable or incompatible configuration, missing or
+    /// incompatible tensors, or a CUDA upload failure.
     pub fn load(dir: &Path, config: &TextConfig, stream: &Arc<CudaStream>) -> anyhow::Result<Self> {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path)
@@ -202,6 +217,10 @@ impl Dflash2LayerWeights {
 
 /// Whether the drafter in `dir` is a DFlash 2 drafter: its `config.json` names
 /// `DFlash2DraftModel` as its architecture.
+///
+/// # Errors
+///
+/// Returns an error if `config.json` cannot be read or parsed as JSON.
 pub fn is_dflash2(dir: &Path) -> anyhow::Result<bool> {
     let path = dir.join("config.json");
     let text =

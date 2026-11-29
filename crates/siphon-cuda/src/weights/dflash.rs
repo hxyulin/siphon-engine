@@ -36,9 +36,11 @@ pub struct DflashWeights {
     pub mask_embed: CudaSlice<bf16>,
     /// `[2304, taps * 2304]`.
     pub fc: Option<CudaSlice<bf16>>,
+    /// RMS normalization weights applied after projecting the target taps.
     pub hidden_norm: CudaSlice<bf16>,
     /// Final norm of the decoder.
     pub norm: CudaSlice<bf16>,
+    /// Draft decoder layers in execution order.
     pub layers: Vec<DflashLayerWeights>,
     /// The previous token's Markov embedding, `[vocab, 256]`.
     pub w1: CudaSlice<bf16>,
@@ -53,20 +55,25 @@ pub struct DflashWeights {
 /// One decoder layer. The context rows and the block rows share `k` and `v`.
 #[derive(Debug)]
 pub struct DflashLayerWeights {
+    /// RMS normalization weights for the attention input.
     pub input_norm: CudaSlice<bf16>,
+    /// RMS normalization weights for the MLP input.
     pub post_attention_norm: CudaSlice<bf16>,
     /// `[3072, 2304]`.
     pub q: Option<CudaSlice<bf16>>,
     /// `[1024, 2304]` each.
     pub k: Option<CudaSlice<bf16>>,
+    /// Value projection, BF16 `[1024, 2304]` until replaced by a quantized copy.
     pub v: Option<CudaSlice<bf16>>,
     /// `[128]` each.
     pub q_norm: CudaSlice<bf16>,
+    /// Per-head normalization weight for keys, BF16 `[128]`.
     pub k_norm: CudaSlice<bf16>,
     /// `[2304, 3072]`.
     pub o: Option<CudaSlice<bf16>>,
     /// `[9216, 2304]` each.
     pub gate: Option<CudaSlice<bf16>>,
+    /// MLP up projection, BF16 `[9216, 2304]` until quantized.
     pub up: Option<CudaSlice<bf16>>,
     /// `[2304, 9216]`.
     pub down: Option<CudaSlice<bf16>>,
@@ -77,6 +84,11 @@ impl DflashWeights {
     /// `config.json` describes a draft these kernels run: the target's widths, blocks of
     /// 8 with the anchor in row 0, full attention, a vanilla Markov head of rank 256 and
     /// a confidence head over the block row and the Markov embedding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unreadable or incompatible configuration, missing or
+    /// incompatible tensors, or a CUDA upload failure.
     pub fn load(dir: &Path, config: &TextConfig, stream: &Arc<CudaStream>) -> anyhow::Result<Self> {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path)

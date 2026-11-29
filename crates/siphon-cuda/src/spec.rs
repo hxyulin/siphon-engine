@@ -98,7 +98,9 @@ const _: () = assert!(
 /// The cache saves and compares keys only, so an entry serves a prompt only when every
 /// image below its boundary is the same.
 pub struct Prompt<'a> {
+    /// The token IDs passed to the model, including any image placeholders.
     pub tokens: &'a [u32],
+    /// The IDs compared by the prefix cache, one per position in `tokens`.
     pub key: &'a [u32],
     /// Gives the image rows of each chunk ([`Model::prefill_with_images`]); `None` for a
     /// prompt without images.
@@ -303,6 +305,11 @@ pub struct Plain {
 impl WidthPolicy {
     /// A policy over `widths` (ascending, 1 to 8, the widest at least 2) that prices a
     /// round of width `w` at `round_ms[w - 1]` milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid widths or if a selected round time is nonpositive
+    /// or NaN.
     pub fn new(widths: &[usize], round_ms: [f64; VERIFY_ROWS]) -> anyhow::Result<Self> {
         siphon::memory::validate_verify_widths(widths)?;
         ensure!(
@@ -318,6 +325,11 @@ impl WidthPolicy {
 
     /// The policy that also falls back to runs of plain steps priced at `plain` when no
     /// width is expected to emit tokens faster, or never with `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the step time is positive and the probe time is
+    /// nonnegative when fallback is enabled.
     pub fn with_plain(mut self, plain: Option<Plain>) -> anyhow::Result<Self> {
         ensure!(
             plain.is_none_or(|p| p.step_ms > 0.0 && p.probe_ms >= 0.0),
@@ -327,6 +339,7 @@ impl WidthPolicy {
         Ok(self)
     }
 
+    /// The allowed verify widths in ascending order, including the anchor row.
     #[must_use]
     pub fn widths(&self) -> &[usize] {
         &self.widths
@@ -478,7 +491,9 @@ impl SpecStats {
 /// confidences.
 #[derive(Clone, Debug)]
 pub struct SweepRow {
+    /// Proposed token IDs in generation order, starting just after the anchor.
     pub drafts: Vec<u32>,
+    /// Draft confidence for each proposed token in the same order.
     pub confidence: Vec<f32>,
 }
 
@@ -735,6 +750,14 @@ pub enum DraftSource<'a> {
 
 /// Loads the draft `source` names for `model`, with room for `capacity` positions and the
 /// approximations in `options`, and makes the model record the draft's taps.
+///
+/// The draft also reserves space for its lookahead block.
+///
+/// # Errors
+///
+/// Returns an error if the checkpoint or options are incompatible with the model, the
+/// capacity cannot accommodate the lookahead block, or loading the weights or setting
+/// the tap layout fails.
 pub fn load_draft(
     model: &mut Model,
     checkpoint: &Checkpoint,
@@ -799,6 +822,10 @@ impl Speculator {
     /// Loads the draft from `checkpoint` for `model`, with room for `capacity` positions,
     /// verifying `k` drafts per round (1 to 7), with the approximations of
     /// [`DraftOptions::fast`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::with_options`], including an invalid `k`.
     pub fn new(
         model: &Model,
         checkpoint: &Checkpoint,
@@ -815,6 +842,11 @@ impl Speculator {
     }
 
     /// [`Self::new`] with a [`Width`] and the draft's approximations in `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid width or capacity, incompatible checkpoint or model
+    /// tap layout, or CUDA initialization failure.
     pub fn with_options(
         model: &Model,
         checkpoint: &Checkpoint,
@@ -838,6 +870,11 @@ impl Speculator {
     }
 
     /// A speculator around `draft` (see [`load_draft`]), whose taps `model` must record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the width is invalid, the tap layouts differ, or CUDA
+    /// initialization fails.
     pub fn with_draft(model: &Model, draft: Draft, width: Width) -> anyhow::Result<Self> {
         width.check()?;
         ensure!(
@@ -2039,6 +2076,7 @@ impl Speculator {
         self.draft.record_logits(model.stream())
     }
 
+    /// The verify-width policy applied to subsequent rounds.
     #[must_use]
     pub fn width(&self) -> &Width {
         &self.width
@@ -2051,6 +2089,7 @@ impl Speculator {
         Ok(())
     }
 
+    /// Counts and timings collected since generation last started.
     #[must_use]
     pub fn stats(&self) -> &SpecStats {
         &self.stats
@@ -2058,6 +2097,11 @@ impl Speculator {
 
     /// Prefills `prompt` from position 0 in chunks of `chunk` rows, commits every row's
     /// taps to the draft and returns the greedy next token, the first anchor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the model is already past position 0, the prompt or chunk
+    /// is invalid, the prompt exceeds capacity, or prefill fails.
     pub fn prefill(
         &mut self,
         model: &mut Model,
@@ -2114,8 +2158,8 @@ impl Speculator {
     }
 
     /// Prefills `tokens` from the model's position in chunks of `chunk` rows, commits every
-    /// row's taps to the draft and keeps the last [`TAIL`] rows' taps. Returns the greedy
-    /// next token.
+    /// row's taps to the draft and keeps the taps needed to recreate its local rings.
+    /// Returns the greedy next token.
     fn prefill_rows(
         &mut self,
         model: &mut Model,
@@ -2181,7 +2225,7 @@ impl Speculator {
     /// `first` as the anchor again, after the model's state was restored to that point
     /// ([`Model::restore_state`]). Rounds after the prompt overwrite the ring slots of
     /// the prompt's last positions in the draft's ring layers, but nothing of its global
-    /// layers below the prompt's end, so committing the prompt's last [`TAIL`] rows again
+    /// layers below the prompt's end. Committing the prompt's last rows again
     /// restores the draft. A shortlist head keeps the tokens noted since the prefill.
     pub fn restart(&mut self, model: &mut Model, first: u32) -> anyhow::Result<()> {
         ensure!(self.prompt_len > 0, "nothing was prefilled");
@@ -2239,7 +2283,7 @@ impl Speculator {
 
     /// After a batched step in which the followed sequence was row `row` and emitted
     /// `token`: keeps the row's taps, which batched steps must record
-    /// ([`Model::set_batch_taps`]). Commits them to the draft every [`MAX_PLAIN_RUN`] rows.
+    /// ([`Model::set_batch_taps`]). Commits them to the draft after at most 32 rows.
     /// Each row of a batched step equals a one-row verify, so the draft gets the taps that
     /// speculation would have committed.
     pub fn keep_batched(&mut self, model: &Model, row: usize, token: u32) -> anyhow::Result<()> {
@@ -2460,6 +2504,11 @@ impl Speculator {
     /// drafts' confidences, from which [`Width`] picks the next round's width. A policy
     /// with a plain step time ([`WidthPolicy::with_plain`]) runs plain steps instead when
     /// no width is expected to be faster, then a draft round that decides again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if prefill did not prepare the draft and anchor, the sequence
+    /// exceeds the cache capacity, or a draft or target operation fails.
     pub fn generate(
         &mut self,
         model: &mut Model,

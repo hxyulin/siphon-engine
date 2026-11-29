@@ -1,4 +1,10 @@
 //! Launchers for the kernels in `kernels/`, one module per `.cu` file.
+//!
+//! These operators take device buffers and enqueue work on the supplied CUDA stream.
+//! Their layouts use elements unless marked as bytes. Keep the buffers on the same
+//! device as the stream. When a buffer stores device addresses, keep the allocations
+//! it points to alive until the queued work has completed. For model-level inference,
+//! start with [`crate::model::Model`].
 
 pub mod attention;
 pub mod conv;
@@ -68,9 +74,13 @@ impl QuantFormat {
 /// bytes, and `outer` holds `rows` F32 outer scales (required for [`QuantFormat::Nvfp4`],
 /// ignored for MXFP8 formats).
 pub struct QuantDest<'a> {
+    /// Encoding and block scale layout to write.
     pub format: QuantFormat,
+    /// Destination for the quantized activation bytes.
     pub values: CudaViewMut<'a, u8>,
+    /// Destination for the per-block scale bytes.
     pub scales: CudaViewMut<'a, u8>,
+    /// Destination for per-row F32 scales, required for NVFP4.
     pub outer: Option<CudaViewMut<'a, f32>>,
 }
 
@@ -151,9 +161,12 @@ impl QuantDest<'_> {
 /// opt-in for prefill; decode never uses them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Products {
+    /// BF16 products, with F16 for attention's weighted values.
     #[default]
     Bf16,
+    /// FP8 tensor-core products, with activations quantized to E4M3.
     Fp8,
+    /// Blackwell NVFP4 query-key products with FP8 weighted values in prefill attention.
     Fp4,
 }
 

@@ -160,11 +160,12 @@ impl ExpertFormat<'_> {
             Self::Nvfp4 {
                 scale_base: Some(_),
                 ..
-            } => k / 32,
+            }
+            | Self::Mxfp8
+            | Self::Mxfp6 { .. } => k / 32,
             Self::Nvfp4 {
                 scale_base: None, ..
             } => k / 16,
-            Self::Mxfp8 | Self::Mxfp6 { .. } => k / 32,
         }
     }
 
@@ -767,6 +768,10 @@ impl Experts {
     ///
     /// Returns an error if a CUDA module or kernel cannot load or its launch attributes
     /// cannot be queried or set.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads all expert matvec, MLP, GEMM, and packing kernels and sets attributes"
+    )]
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "experts", cubin!("experts"))?;
         let matmul = load_module(ctx, "expert_matmul", cubin!("expert_matmul"))?;
@@ -2056,6 +2061,10 @@ impl Experts {
 
     /// Launches an `expert_gemm_*` kernel for [`Self::expert_matmul_grouped`] and
     /// [`Self::expert_matmul_swiglu_grouped`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates grouped expert inputs and dispatches TMA/non-TMA GEMM kernels"
+    )]
     fn gemm(
         &self,
         stream: &CudaStream,
@@ -2203,6 +2212,10 @@ impl Experts {
 
     /// Launches an `expert_gemm_*_combine` kernel for [`Self::expert_matmul_combine_grouped`]
     /// and [`Self::expert_matmul_quantized_combine_grouped`], zeroing `out_f32` first.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates grouped expert combine inputs and dispatches TMA/non-TMA kernels"
+    )]
     fn gemm_combine(
         &self,
         stream: &Arc<CudaStream>,
@@ -2409,26 +2422,24 @@ impl Experts {
                         FP8_GEMM_THREADS,
                         false,
                     )
+                } else if matches!(format, ExpertFormat::Mxfp6 { .. }) {
+                    (
+                        &self.gemm_q_mxfp6[swiglu],
+                        ExpertFormat::mxfp6_quantized_shared_bytes(),
+                        GEMM_THREADS,
+                        false,
+                    )
                 } else {
-                    if matches!(format, ExpertFormat::Mxfp6 { .. }) {
-                        (
-                            &self.gemm_q_mxfp6[swiglu],
-                            ExpertFormat::mxfp6_quantized_shared_bytes(),
-                            GEMM_THREADS,
-                            false,
-                        )
-                    } else {
-                        ensure!(
-                            !format.is_scale4(),
-                            "4-bit NVFP4 scales require BF16 or FP8 expert activations, not quantized NVFP4 activations"
-                        );
-                        (
-                            &self.gemm_q[format.index()][swiglu],
-                            ExpertFormat::quantized_shared_bytes(),
-                            GEMM_THREADS,
-                            true,
-                        )
-                    }
+                    ensure!(
+                        !format.is_scale4(),
+                        "4-bit NVFP4 scales require BF16 or FP8 expert activations, not quantized NVFP4 activations"
+                    );
+                    (
+                        &self.gemm_q[format.index()][swiglu],
+                        ExpertFormat::quantized_shared_bytes(),
+                        GEMM_THREADS,
+                        true,
+                    )
                 }
             }
         })

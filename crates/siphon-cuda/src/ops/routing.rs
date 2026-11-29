@@ -1050,6 +1050,10 @@ impl Routing {
     /// elements after set 0's. Every set sums as a launch of its own would. With more than
     /// one set, `out` and `normed_partial` must be `None` and the partial not a
     /// [`RowsPartial::ConvResidual`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates batched depth-attention inputs and launches kernel"
+    )]
     pub fn depth_attention_rows_batch(
         &self,
         stream: &CudaStream,

@@ -424,7 +424,7 @@ fn max_shared(f: CudaFunction) -> anyhow::Result<CudaFunction> {
 /// How [`Linear::prefetch`] pulls weights into L2.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pace {
-    /// Real loads from [`PREFETCH_BLOCKS`] blocks, which slow down while other kernels
+    /// Real loads from a fixed number of blocks, which slow down while other kernels
     /// load from DRAM.
     Loads,
     /// TMA bulk prefetches issued at a fixed rate in TB/s, which leave the SMs and the
@@ -440,6 +440,7 @@ const PREFETCH_BLOCKS: u32 = 96;
 /// ms per BF16 step against 3.657); 32 and 64 were equal.
 const PACED_BLOCKS: u32 = 32;
 
+/// CUDA entry points for small BF16 and F32 matrix products.
 #[derive(Debug)]
 pub struct Linear {
     bf16: Kernels,
@@ -455,6 +456,11 @@ pub struct Linear {
 }
 
 impl Linear {
+    /// Loads the dense matrix-vector and small matrix-product kernels.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "linear", cubin!("linear"))?;
         // Thread-block clusters split k for the GEMM. The sm_89 build splits it over plain

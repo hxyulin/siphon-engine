@@ -1872,6 +1872,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks BF16 release and retention across all dense FP8 matrix configurations"
+    )]
     fn prefill_dense_fp8_releases_bf16_inputs_gate_down_and_quantized_output() {
         let dir = checkpoint(
             "release-bf16",

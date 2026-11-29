@@ -468,7 +468,7 @@ impl StateArena {
     }
 }
 
-impl<'a> StateView<'a> {
+impl StateView<'_> {
     fn len(&self) -> usize {
         match self {
             Self::F32(v) => v.len(),
@@ -709,6 +709,18 @@ impl PrefillScratch {
         clippy::too_many_lines,
         reason = "plans phase-aliased arena layout and allocates prefill scratch buffers together"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stream, config, sizing, and mode flags for prefill scratch allocation"
+    )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "invariant, sampler, fp8_wide, and quantized_experts configure arena layout"
+    )]
+    #[expect(
+        clippy::similar_names,
+        reason = "offset bindings mirror q/k/v/r projection tensor names"
+    )]
     pub(super) fn new(
         stream: &Arc<CudaStream>,
         cfg: &TextConfig,
@@ -776,10 +788,10 @@ impl PrefillScratch {
         let mut b_embed = ArenaCursor::at(region_b_base);
         let off_embedded = b_embed.alloc::<bf16>(rows * hidden);
 
-        let sm_blocks = if !invariant {
-            attention::PrefillScratch::sm_count(stream)?
-        } else {
+        let sm_blocks = if invariant {
             0
+        } else {
+            attention::PrefillScratch::sm_count(stream)?
         };
         let pairs = rows * top_k;
         let q_vals = pairs * width.max(hidden / top_k);

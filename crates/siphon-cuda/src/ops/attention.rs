@@ -2427,7 +2427,7 @@ impl Attention {
                 .ptr(position, stream)
                 .u32(slots)
                 .i32(n_splits.cast_signed());
-            let cconfig = LaunchConfig {
+            let combine_config = LaunchConfig {
                 grid_dim: (HEADS as u32, 1, 1),
                 block_dim: (DECODE_WIDE_BLOCK, 1, 1),
                 shared_mem_bytes: 0,
@@ -2436,7 +2436,7 @@ impl Attention {
             // const bf16*, bf16*, const unsigned*, unsigned, int)`; waits on PDL for
             // `decode_step_fp4[_g32]_wide`, combines `used <= n_splits` partials per head,
             // writes `out`, and triggers PDL for the output projection.
-            unsafe { cargs.launch_pdl(stream, &self.decode_combine_wide, cconfig) }
+            unsafe { cargs.launch_pdl(stream, &self.decode_combine_wide, combine_config) }
         } else {
             let config = LaunchConfig {
                 grid_dim: (
@@ -2541,6 +2541,10 @@ impl Attention {
     /// `rows` is 1 to `scratch`'s row count. The caller checks [`KvCache::holds`] for
     /// position `start + rows - 1`, and `extent` must be a multiple of 8.
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel inputs")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches BF16, FP8, and NVFP4 prefill attention variants"
+    )]
     pub fn prefill_attention(
         &self,
         stream: &CudaStream,
@@ -2721,6 +2725,10 @@ impl Attention {
     /// `rel` is `[rows, 24, 16]` BF16 and `rel_table_t` is `[extent, 16]` BF16 (the transpose
     /// of `rel_table`).
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel inputs")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches fused-bias BF16, FP8, and NVFP4 prefill attention variants"
+    )]
     pub fn prefill_attention_fused_bias(
         &self,
         stream: &CudaStream,

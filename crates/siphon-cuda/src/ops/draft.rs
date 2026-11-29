@@ -83,6 +83,7 @@ const FOLD_ROWS: usize = 16;
 /// Threads of the row kernels, `kRowThreads` in the kernel.
 const ROW_THREADS: u32 = 256;
 
+/// CUDA entry points for draft cache updates, attention, and token proposal.
 #[derive(Debug)]
 pub struct DraftKernels {
     mix_rms_norm: CudaFunction,
@@ -151,8 +152,11 @@ pub struct DraftKernels {
 /// A matrix `[rows, k]` of E4M3 values with one F32 scale per row, `amax / 448`, as
 /// [`crate::ops::linear_fp8::Fp8Matrix`] holds them, in two buffers.
 pub struct Fp8Rows {
+    /// E4M3 values in row-major order.
     pub values: CudaSlice<u8>,
+    /// One F32 scale per row.
     pub scales: CudaSlice<f32>,
+    /// Number of values in each row.
     pub k: usize,
 }
 
@@ -183,16 +187,22 @@ impl Fp8Rows {
 /// One product of [`DraftKernels::gemm_fp8`]: `out[i, n] = scale[n] * x[i] · w[n]` for the
 /// first `rows` rows of `w`, with output rows `ld` elements apart.
 pub struct Fp8Product<'a> {
+    /// Quantized weight rows and their scales.
     pub w: &'a Fp8Rows,
+    /// Number of leading weight rows used by this product.
     pub rows: usize,
+    /// BF16 output, with each input row contributing one row of output.
     pub out: CudaViewMut<'a, bf16>,
+    /// Output row stride in BF16 elements.
     pub ld: usize,
 }
 
 /// The fold weights [`DraftKernels::markov_fold_any`] reads.
 #[derive(Clone, Copy)]
 pub enum FoldRows<'a> {
+    /// Dense BF16 fold rows.
     Bf16(&'a CudaSlice<bf16>),
+    /// E4M3 fold rows with one F32 scale per row.
     Fp8(&'a Fp8Rows),
 }
 
@@ -276,16 +286,25 @@ pub enum Rope {
 #[derive(Clone, Copy)]
 pub enum AttentionKeys<'a> {
     /// Positions `first..first + keys`.
-    Host { first: usize, keys: usize },
+    Host {
+        /// First absolute key position.
+        first: usize,
+        /// Number of consecutive keys.
+        keys: usize,
+    },
     /// The block of the round whose inputs `control` holds (see
     /// [`DraftKernels::set_control`]), after `window` positions (0: every position).
     /// `max_keys` bounds the key count, which sizes the grid. With `row_window` above
     /// zero, block row `j` at `P + j` sees only keys at or after `P + j - (row_window -
     /// 1)`, a sliding window of `row_window` positions that ends at the row.
     Device {
+        /// Control buffer holding the block's position and input metadata.
         control: &'a CudaSlice<i32>,
+        /// Maximum positions preceding the block to attend to, or zero for all.
         window: usize,
+        /// Per-query sliding window, or zero to use the same key range for every row.
         row_window: usize,
+        /// Upper bound on the key count used to size the launch.
         max_keys: usize,
     },
 }
@@ -297,6 +316,11 @@ pub struct AttentionScratch {
 }
 
 impl AttentionScratch {
+    /// Allocates partial outputs and softmax statistics for draft attention.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocating CUDA scratch fails.
     pub fn new(stream: &Arc<CudaStream>) -> anyhow::Result<Self> {
         let rows = MAX_ATTENTION_SPLITS * KV_HEADS * BLOCK * MAX_GROUP;
         Ok(Self {
@@ -451,10 +475,20 @@ pub struct TopkScratch {
 }
 
 impl TopkScratch {
+    /// Allocates top-k scratch for the proposal rows of one draft block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocating CUDA scratch fails.
     pub fn new(stream: &Arc<CudaStream>) -> anyhow::Result<Self> {
         Self::new_for_rows(stream, BLOCK - 1)
     }
 
+    /// Allocates top-k scratch for up to `max_rows` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocating CUDA scratch fails.
     pub fn new_for_rows(stream: &Arc<CudaStream>, max_rows: usize) -> anyhow::Result<Self> {
         let n = max_rows * TOPK_SPAN;
         Ok(Self {
@@ -464,7 +498,7 @@ impl TopkScratch {
     }
 }
 
-/// The bounds of the pruned exact Markov argmax (see [`DraftKernels::markov_bound`]).
+/// The upper and lower bounds used to prune the exact Markov argmax.
 pub struct LogitBounds {
     /// Each row's upper bound, F32 `[vocab]`.
     upper: CudaSlice<f32>,
@@ -473,6 +507,11 @@ pub struct LogitBounds {
 }
 
 impl LogitBounds {
+    /// Allocates upper bounds for `vocab` logits and the reduction's lower bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocating CUDA scratch fails.
     pub fn new(stream: &Arc<CudaStream>, vocab: usize) -> anyhow::Result<Self> {
         Ok(Self {
             upper: stream.alloc_zeros(vocab)?,
@@ -492,6 +531,11 @@ pub struct ArgmaxPartials {
 }
 
 impl ArgmaxPartials {
+    /// Allocates partial results for the Markov head's argmax reduction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocating CUDA scratch fails.
     pub fn new(stream: &Arc<CudaStream>) -> anyhow::Result<Self> {
         Ok(Self {
             value: stream.alloc_zeros(MAX_PARTIALS)?,
@@ -554,8 +598,11 @@ pub fn race_words_sampling(
 /// position, and the step, 0 for the first draft.
 #[derive(Clone, Copy)]
 pub struct StepRace<'a> {
+    /// Device sampling settings laid out by [`race_words_sampling`].
     pub race: &'a CudaSlice<u32>,
+    /// Draft control buffer containing the position of the anchor.
     pub control: &'a CudaSlice<i32>,
+    /// Zero-based proposal index within this draft round.
     pub step: usize,
 }
 
@@ -587,8 +634,11 @@ pub struct KvCache {
     /// The keys' and values' bytes. With `pooled`, their addresses are the reservations',
     /// which own the memory, and dropping the cache leaks them.
     pub k: ManuallyDrop<CudaSlice<u8>>,
+    /// Value buffer with the same ownership and layout as [`Self::k`].
     pub v: ManuallyDrop<CudaSlice<u8>>,
+    /// Number of positions stored before the cache wraps.
     pub slots: usize,
+    /// Whether the backing buffers hold E4M3 values instead of BF16 values.
     pub fp8: bool,
     /// For a global layer in pooled memory, the keys' and values' reservations.
     pooled: Option<[Pooled; 2]>,
@@ -802,6 +852,11 @@ fn query_attention_batch_slots(
 }
 
 impl DraftKernels {
+    /// Loads the draft kernels for this CUDA context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "draft", cubin!("draft"))?;
         let f = |name: &str| module.load_function(name);
@@ -1177,6 +1232,10 @@ impl DraftKernels {
 
     /// [`Self::attention`] with the keys from `keys`. The split count depends only on the
     /// number of keys, so the result does not depend on where that number comes from.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates cache layout and launches split attention + combine"
+    )]
     pub fn attention_from(
         &self,
         stream: &CudaStream,

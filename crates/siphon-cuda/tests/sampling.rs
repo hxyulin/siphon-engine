@@ -357,11 +357,18 @@ fn speculation_keeps_the_distribution() -> anyhow::Result<()> {
 /// entropy prefix of `regex-readme`. Also verifies P0 matches batched steps bit-for-bit.
 #[test]
 #[ignore = "needs SIPHON_MODEL, SIPHON_DFLASH2, captures and about 21 GB of GPU memory"]
-#[expect(clippy::too_many_lines, reason = "tests exact batch parity + 1000-seed chi-square for P0 and beta=1.0")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests exact batch parity + 1000-seed chi-square for P0 and beta=1.0"
+)]
 fn speculation_dflash2_p0_and_beta1_keep_distribution() -> anyhow::Result<()> {
     let dflash2 = PathBuf::from(env::var_os("SIPHON_DFLASH2").context("set SIPHON_DFLASH2")?);
     let (_gpu, mut model) = load_model(1)?;
-    let mut speculator = speculator_for(&mut model, DraftSource::Dflash(&dflash2), &DraftOptions::fast())?;
+    let mut speculator = speculator_for(
+        &mut model,
+        DraftSource::Dflash(&dflash2),
+        &DraftOptions::fast(),
+    )?;
     let readme = capture("regex-readme")?;
     let prompt = &readme[..open_cut(&mut model, &readme)?];
     let seeds = seeds();
@@ -414,7 +421,9 @@ fn speculation_dflash2_p0_and_beta1_keep_distribution() -> anyhow::Result<()> {
                 "DFlash2 P0 {name}, seed {seed}: differs from batched at {differ:?}"
             );
         }
-        println!("DFlash2 P0 {name}: matches batched bit-for-bit ({EXACT_SEEDS} seeds x {EXACT_TOKENS} tok)");
+        println!(
+            "DFlash2 P0 {name}: matches batched bit-for-bit ({EXACT_SEEDS} seeds x {EXACT_TOKENS} tok)"
+        );
 
         // 2. Collect plain `Model::step` reference sample (DRAWN tokens starting after first_greedy).
         let mut plain = Vec::with_capacity(usize::try_from(seeds)?);
@@ -432,7 +441,10 @@ fn speculation_dflash2_p0_and_beta1_keep_distribution() -> anyhow::Result<()> {
         }
 
         // 3. Compare both P0 default (`beta = None`) and P1 lossless (`beta = Some(1.0)`).
-        for (mode_idx, (label, beta)) in [(2u64, ("P0 race_f", None)), (3u64, ("P1 beta=1.0", Some(1.0)))] {
+        for (mode_idx, (label, beta)) in [
+            (2u64, ("P0 race_f", None)),
+            (3u64, ("P1 beta=1.0", Some(1.0))),
+        ] {
             model.set_spec_beta(beta)?;
             let mut spec = Vec::with_capacity(usize::try_from(seeds)?);
             let (mut rounds, mut emitted) = (0usize, 0usize);
@@ -453,8 +465,12 @@ fn speculation_dflash2_p0_and_beta1_keep_distribution() -> anyhow::Result<()> {
                 let b: Vec<u32> = plain.iter().map(|t| t[j]).collect();
                 tests.push((format!("token {}", j + 1), compare(&a, &b)));
             }
-            let pairs = |v: &[Vec<u32>]| -> Vec<(u32, u32)> { v.iter().map(|t| (t[0], t[1])).collect() };
-            tests.push(("tokens 1-2".to_owned(), compare(&pairs(&spec), &pairs(&plain))));
+            let pairs =
+                |v: &[Vec<u32>]| -> Vec<(u32, u32)> { v.iter().map(|t| (t[0], t[1])).collect() };
+            tests.push((
+                "tokens 1-2".to_owned(),
+                compare(&pairs(&spec), &pairs(&plain)),
+            ));
             tests.push(("tokens 1-4".to_owned(), compare(&spec, &plain)));
             println!(
                 "DFlash2 {label} ({name}): {seeds} seeds, {:.3} tok/rd",

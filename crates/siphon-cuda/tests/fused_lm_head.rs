@@ -170,7 +170,10 @@ fn fused_linear_rows_argmax_matches_unfused_bf16_and_fp8() -> anyhow::Result<()>
             )?;
             let got = stream.clone_dtoh(&got_dev.slice(..m))?;
             let vocab_i32 = i32::try_from(VOCAB)?;
-            assert_eq!(got, want, "{label} m = {m}: fused argmax differs from unfused");
+            assert_eq!(
+                got, want,
+                "{label} m = {m}: fused argmax differs from unfused"
+            );
             assert!(
                 got.iter().all(|&id| (0..vocab_i32).contains(&id)),
                 "{label} m = {m}: returned out-of-vocab token"
@@ -186,48 +189,49 @@ fn fused_linear_rows_argmax_tie_breaking_nan_and_masking() -> anyhow::Result<()>
     let s = Setup::new()?;
     let stream = s.gpu.stream();
 
-    let run_both = |w_host: &[bf16], x_host: &[bf16], m: usize| -> anyhow::Result<(Vec<i32>, Vec<i32>)> {
-        let w_dev = stream.clone_htod(w_host)?;
-        let x_dev = stream.clone_htod(x_host)?;
+    let run_both =
+        |w_host: &[bf16], x_host: &[bf16], m: usize| -> anyhow::Result<(Vec<i32>, Vec<i32>)> {
+            let w_dev = stream.clone_htod(w_host)?;
+            let x_dev = stream.clone_htod(x_host)?;
 
-        let mut logits = stream.alloc_zeros::<bf16>(m * PADDED_VOCAB)?;
-        let mut capped = stream.alloc_zeros::<f32>(m * VOCAB)?;
-        let mut want_dev = stream.alloc_zeros::<i32>(m)?;
-        s.rows.run(
-            stream,
-            &mut [RowsProduct::bf16(&w_dev, &x_dev, &mut logits)],
-            m,
-            Start::Serial,
-        )?;
-        s.elementwise
-            .logit_softcap(stream, &logits, &mut capped, SOFTCAP)?;
-        s.misc.argmax_f32(stream, &capped, &mut want_dev, VOCAB)?;
-        let want = stream.clone_dtoh(&want_dev)?;
+            let mut logits = stream.alloc_zeros::<bf16>(m * PADDED_VOCAB)?;
+            let mut capped = stream.alloc_zeros::<f32>(m * VOCAB)?;
+            let mut want_dev = stream.alloc_zeros::<i32>(m)?;
+            s.rows.run(
+                stream,
+                &mut [RowsProduct::bf16(&w_dev, &x_dev, &mut logits)],
+                m,
+                Start::Serial,
+            )?;
+            s.elementwise
+                .logit_softcap(stream, &logits, &mut capped, SOFTCAP)?;
+            s.misc.argmax_f32(stream, &capped, &mut want_dev, VOCAB)?;
+            let want = stream.clone_dtoh(&want_dev)?;
 
-        let max_partials = m * VOCAB.div_ceil(16);
-        let mut partial_vals = stream.alloc_zeros::<f32>(max_partials)?;
-        let mut partial_idxs = stream.alloc_zeros::<i32>(max_partials)?;
-        let mut got_dev = stream.alloc_zeros::<i32>(m)?;
-        let n_partials = s.rows.run_argmax(
-            stream,
-            &RowsWeight::Bf16(w_dev.as_view()),
-            &x_dev,
-            VOCAB,
-            &mut partial_vals,
-            &mut partial_idxs,
-            m,
-            Start::Early,
-        )?;
-        s.misc.argmax_partials(
-            stream,
-            &partial_vals.slice(..m * n_partials),
-            &partial_idxs.slice(..m * n_partials),
-            &mut got_dev,
-            n_partials,
-            n_partials,
-        )?;
-        Ok((stream.clone_dtoh(&got_dev)?, want))
-    };
+            let max_partials = m * VOCAB.div_ceil(16);
+            let mut partial_vals = stream.alloc_zeros::<f32>(max_partials)?;
+            let mut partial_idxs = stream.alloc_zeros::<i32>(max_partials)?;
+            let mut got_dev = stream.alloc_zeros::<i32>(m)?;
+            let n_partials = s.rows.run_argmax(
+                stream,
+                &RowsWeight::Bf16(w_dev.as_view()),
+                &x_dev,
+                VOCAB,
+                &mut partial_vals,
+                &mut partial_idxs,
+                m,
+                Start::Early,
+            )?;
+            s.misc.argmax_partials(
+                stream,
+                &partial_vals.slice(..m * n_partials),
+                &partial_idxs.slice(..m * n_partials),
+                &mut got_dev,
+                n_partials,
+                n_partials,
+            )?;
+            Ok((stream.clone_dtoh(&got_dev)?, want))
+        };
 
     // Construct weights where specific rows produce exact ties and masked-out padding spikes.
     let mut w_host = vec![bf16::ZERO; PADDED_VOCAB * HIDDEN];
@@ -342,7 +346,10 @@ fn fused_linear_fp8_gemm_argmax_matches_unfused() -> anyhow::Result<()> {
         let got = stream.clone_dtoh(&got_dev.slice(..m))?;
 
         let vocab_i32 = i32::try_from(VOCAB)?;
-        assert_eq!(got, want, "gemm_fp8_128x128_argmax m = {m} differs from unfused");
+        assert_eq!(
+            got, want,
+            "gemm_fp8_128x128_argmax m = {m} differs from unfused"
+        );
         assert!(
             got.iter().all(|&id| (0..vocab_i32).contains(&id)),
             "gemm_fp8_128x128_argmax m = {m}: returned out-of-vocab token"
@@ -661,7 +668,11 @@ fn fused_nvfp4_gemv_and_rows_argmax_match_unfused() -> anyhow::Result<()> {
         np,
         np,
     )?;
-    assert_eq!(stream.clone_dtoh(&got_b1)?[0], 5, "NVFP4 gemv_argmax tie/mask");
+    assert_eq!(
+        stream.clone_dtoh(&got_b1)?[0],
+        5,
+        "NVFP4 gemv_argmax tie/mask"
+    );
 
     let np_r = s.rows.run_argmax(
         stream,
@@ -681,6 +692,10 @@ fn fused_nvfp4_gemv_and_rows_argmax_match_unfused() -> anyhow::Result<()> {
         np_r,
         np_r,
     )?;
-    assert_eq!(stream.clone_dtoh(&got_b1)?[0], 5, "NVFP4 rows_argmax tie/mask");
+    assert_eq!(
+        stream.clone_dtoh(&got_b1)?[0],
+        5,
+        "NVFP4 rows_argmax tie/mask"
+    );
     Ok(())
 }

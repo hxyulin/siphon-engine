@@ -441,7 +441,10 @@ fn sampling_cost() -> anyhow::Result<()> {
 /// filtering + `temp_scale` sharpening + exact `q_probs` output) against host F64 vLLM
 /// filtering and `siphon::race`.
 #[test]
-#[expect(clippy::too_many_lines, reason = "exercises both single and batched draft_select")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises both single and batched draft_select"
+)]
 fn draft_select_filter_and_q_probs_exact() -> anyhow::Result<()> {
     use half::bf16;
     use siphon_cuda::{
@@ -635,7 +638,16 @@ fn accept_margin_two_sided_prevents_argmax_collapse() -> anyhow::Result<()> {
     let mut anchor = stream.alloc_zeros::<i32>(1)?;
 
     spec.accept_margin(
-        stream, &tokens, &argmax, &logits_d, vocab, &keep, m, 0.1, &mut result, &mut anchor,
+        stream,
+        &tokens,
+        &argmax,
+        &logits_d,
+        vocab,
+        &keep,
+        m,
+        0.1,
+        &mut result,
+        &mut anchor,
     )?;
     let r = stream.clone_dtoh(&result)?;
     assert_eq!(r[0], 0, "two-sided margin must reject +2.0 logit overshoot");
@@ -644,7 +656,16 @@ fn accept_margin_two_sided_prevents_argmax_collapse() -> anyhow::Result<()> {
     logits[vocab + 4] = 4.92;
     let logits_d2 = stream.clone_htod(&logits)?;
     spec.accept_margin(
-        stream, &tokens, &argmax, &logits_d2, vocab, &keep, m, 0.1, &mut result, &mut anchor,
+        stream,
+        &tokens,
+        &argmax,
+        &logits_d2,
+        vocab,
+        &keep,
+        m,
+        0.1,
+        &mut result,
+        &mut anchor,
     )?;
     let r2 = stream.clone_dtoh(&result)?;
     assert_eq!(
@@ -676,7 +697,10 @@ fn accept_margin_two_sided_prevents_argmax_collapse() -> anyhow::Result<()> {
 /// acceptance rate, chi-square z-score < 4.0) and matches theoretical relaxed acceptance at
 /// `beta = 0.80` with 0 out-of-support tokens and greedy/batch parity.
 #[test]
-#[expect(clippy::too_many_lines, reason = "8,000-seed statistical verification + greedy check")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "8,000-seed statistical verification + greedy check"
+)]
 fn beta_rejection_exact_and_relaxed_distribution() -> anyhow::Result<()> {
     use half::bf16;
     use siphon_cuda::ops::{
@@ -909,7 +933,11 @@ fn beta_rejection_exact_and_relaxed_distribution() -> anyhow::Result<()> {
         &mut g_res,
         &mut g_anc,
     )?;
-    assert_eq!(stream.clone_dtoh(&g_res)?[0], 1, "greedy match should accept");
+    assert_eq!(
+        stream.clone_dtoh(&g_res)?[0],
+        1,
+        "greedy match should accept"
+    );
     Ok(())
 }
 
@@ -918,7 +946,10 @@ fn beta_rejection_exact_and_relaxed_distribution() -> anyhow::Result<()> {
 /// multi-row (`width = 4`) `first_reject` early-exit in `sample_race_beta_bf16` (including
 /// `keep != 0` forced rows).
 #[test]
-#[expect(clippy::too_many_lines, reason = "tests both Z_kept fast paths and width=4 first_reject")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests both Z_kept fast paths and width=4 first_reject"
+)]
 fn beta_fast_paths_z_kept_and_first_reject() -> anyhow::Result<()> {
     use half::bf16;
     use siphon_cuda::ops::{
@@ -953,8 +984,14 @@ fn beta_fast_paths_z_kept_and_first_reject() -> anyhow::Result<()> {
     let mut anchors_d = stream.alloc_zeros::<i32>(batch_seqs)?;
 
     for (label, sampling) in [
-        ("top_p=0.95 (threshold kept_mass)", Sampling::new(0.85, 0, 0.95, 0.0, 1)?),
-        ("pure T=0.85 (online softmax)", Sampling::new(0.85, 0, 1.0, 0.0, 1)?),
+        (
+            "top_p=0.95 (threshold kept_mass)",
+            Sampling::new(0.85, 0, 0.95, 0.0, 1)?,
+        ),
+        (
+            "pure T=0.85 (online softmax)",
+            Sampling::new(0.85, 0, 1.0, 0.0, 1)?,
+        ),
     ] {
         let target_p = filtered(&quantized_f32, sampling);
         let mut order: Vec<usize> = (0..vocab).collect();
@@ -1071,7 +1108,10 @@ fn beta_fast_paths_z_kept_and_first_reject() -> anyhow::Result<()> {
         }
 
         assert_eq!(oos_emitted, 0, "{label}: emitted out-of-support token");
-        assert!(bonus_hits > 0, "{label}: expected some all-accepted bonus draws");
+        assert!(
+            bonus_hits > 0,
+            "{label}: expected some all-accepted bonus draws"
+        );
 
         let theory_p1: f64 = (0..BETA_CAND_K)
             .map(|k| {
@@ -1116,7 +1156,8 @@ fn beta_fast_paths_z_kept_and_first_reject() -> anyhow::Result<()> {
     // Verify forced `keep = 2` (Accept::Rows(2)) draws row 1 even when row 0 is rejected.
     let keep_forced = stream.clone_htod(&[2u32])?;
     let tok_forced = stream.clone_htod(&[0i32, 0, 0, 0])?;
-    let logits_1 = stream.clone_htod(&[&row_bf16[..], &row_bf16[..], &row_bf16[..], &row_bf16[..]].concat())?;
+    let logits_1 = stream
+        .clone_htod(&[&row_bf16[..], &row_bf16[..], &row_bf16[..], &row_bf16[..]].concat())?;
     let mut cand_1 = vec![0i32; steps_stride * BETA_CAND_K];
     let mut q_1 = vec![0.0f32; steps_stride * BETA_CAND_K];
     let sampling_p = Sampling::new(0.85, 0, 0.95, 0.0, 77)?;
@@ -1180,7 +1221,10 @@ fn beta_fast_paths_z_kept_and_first_reject() -> anyhow::Result<()> {
 /// analytical theory at `beta = 0.80` with 0 out-of-support tokens. Also checks
 /// `draft_select_top2` / `draft_select_branch` `q_probs` output and greedy fallback.
 #[test]
-#[expect(clippy::too_many_lines, reason = "8,000-seed 2-branch tree chi-square + selector check")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "8,000-seed 2-branch tree chi-square + selector check"
+)]
 fn beta_tree_two_branch_without_replacement_exact_and_relaxed() -> anyhow::Result<()> {
     use half::bf16;
     use siphon::tree::{SpecTree, sample_without_replacement, secondary_draw_uniform};
@@ -1629,7 +1673,11 @@ fn beta_tree_two_branch_without_replacement_exact_and_relaxed() -> anyhow::Resul
         &mut path_d,
         &mut anc_d,
     )?;
-    assert_eq!(stream.clone_dtoh(&res_d)?[0], 1, "greedy secondary should accept");
+    assert_eq!(
+        stream.clone_dtoh(&res_d)?[0],
+        1,
+        "greedy secondary should accept"
+    );
     assert_eq!(&stream.clone_dtoh(&path_d)?[..2], &[0, 2]);
     Ok(())
 }

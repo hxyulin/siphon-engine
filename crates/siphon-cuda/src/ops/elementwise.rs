@@ -30,6 +30,7 @@ const BLOCK: u32 = 256;
 /// Upper bound on blocks for the grid-stride kernels.
 const MAX_BLOCKS: usize = 1 << 16;
 
+/// CUDA entry points for pointwise activations, gates, and conversions.
 #[derive(Debug)]
 pub struct Elementwise {
     embedding_bf16_2304: CudaFunction,
@@ -63,6 +64,11 @@ fn ensure_rows(name: &str, len: usize, width: usize) -> anyhow::Result<usize> {
 }
 
 impl Elementwise {
+    /// Loads the elementwise kernels for this CUDA context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "elementwise", cubin!("elementwise"))?;
         Ok(Self {
@@ -379,6 +385,12 @@ impl Elementwise {
         // SAFETY: the arguments match `logit_softcap_bf16_f32(const bf16*, float*, size_t,
         // uint32_t, uint32_t, float)`; `out` holds `n` elements, `logits` holds the same rows
         // at the wider stride, and the kernel reads nothing before `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.logit_softcap_bf16_f32, grid_stride(total_chunks)) }
+        unsafe {
+            args.launch_pdl(
+                stream,
+                &self.logit_softcap_bf16_f32,
+                grid_stride(total_chunks),
+            )
+        }
     }
 }

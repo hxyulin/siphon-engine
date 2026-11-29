@@ -500,6 +500,10 @@ impl Model {
     ///
     /// Returns an error if either slot is unknown or CUDA cannot map or copy the
     /// sequence state.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "copies every per-visit KV, conv, and ring buffer between two slots"
+    )]
     pub fn move_slot(&mut self, from: usize, to: usize) -> anyhow::Result<()> {
         self.slot_position(from)?;
         self.slot_position(to)?;
@@ -888,6 +892,10 @@ impl Model {
     ///
     /// Returns the errors of [`Self::step_batch`], or an error if `sampling` has the
     /// wrong length or requests sampling before [`Self::enable_sampling`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates rows and sampling, runs batched decode, and returns draws"
+    )]
     pub fn step_batch_sampled(
         &mut self,
         rows: &[(usize, u32)],

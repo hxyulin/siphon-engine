@@ -953,7 +953,10 @@ fn decode_prologue_matches_separate_kernels() -> anyhow::Result<()> {
 /// `message_gate_step` for both BF16 and FP8 weights, both shared (1 query) and separate
 /// (3 queries) attention inputs, across block counts.
 #[test]
-#[expect(clippy::too_many_lines, reason = "tests BF16 and FP8, shared and separate queries")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests BF16 and FP8, shared and separate queries"
+)]
 fn depth_gate_step_matches_separate_kernels() -> anyhow::Result<()> {
     let gpu = Gpu::new(0)?;
     let stream = gpu.stream();
@@ -962,13 +965,24 @@ fn depth_gate_step_matches_separate_kernels() -> anyhow::Result<()> {
     let linear_fp8 = LinearFp8::load(gpu.context())?;
 
     let down_w: Vec<CudaSlice<bf16>> = (0..3)
-        .map(|k| Ok(stream.clone_htod(&pseudo_random_bf16(GATE_RANK * 2 * HIDDEN, 800 + k, 0.1, 0.0))?))
+        .map(|k| {
+            Ok(stream.clone_htod(&pseudo_random_bf16(
+                GATE_RANK * 2 * HIDDEN,
+                800 + k,
+                0.1,
+                0.0,
+            ))?)
+        })
         .collect::<anyhow::Result<_>>()?;
     let forget_w: Vec<CudaSlice<bf16>> = (0..3)
-        .map(|k| Ok(stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 810 + k, 0.1, 0.0))?))
+        .map(|k| {
+            Ok(stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 810 + k, 0.1, 0.0))?)
+        })
         .collect::<anyhow::Result<_>>()?;
     let gain_w: Vec<CudaSlice<bf16>> = (0..3)
-        .map(|k| Ok(stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 820 + k, 0.1, 0.0))?))
+        .map(|k| {
+            Ok(stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 820 + k, 0.1, 0.0))?)
+        })
         .collect::<anyhow::Result<_>>()?;
     let fp8_w: Vec<[Fp8Matrix; 3]> = (0..3)
         .map(|k| {
@@ -1164,7 +1178,10 @@ fn depth_gate_step_matches_separate_kernels() -> anyhow::Result<()> {
 /// `message_gate_step` bit-for-bit (0-ULP) for both BF16 and FP8 weights, with and without
 /// `conv_hidden`, across block counts.
 #[test]
-#[expect(clippy::too_many_lines, reason = "tests BF16 and FP8 pre-MLP fused chain")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests BF16 and FP8 pre-MLP fused chain"
+)]
 fn depth_gate_mlp_step_matches_separate_kernels() -> anyhow::Result<()> {
     let gpu = Gpu::new(0)?;
     let stream = gpu.stream();

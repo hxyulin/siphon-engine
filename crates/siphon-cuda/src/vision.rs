@@ -75,7 +75,7 @@ struct Buffers {
     scratch: CudaSlice<bf16>,
 }
 
-/// The vision tower's weights, kernels and buffers.
+/// The GPU vision encoder that produces BF16 embeddings for image placeholders.
 #[derive(Debug)]
 pub struct VisionTower {
     stream: Arc<CudaStream>,
@@ -220,6 +220,11 @@ impl VisionTower {
     /// Uploads the checkpoint's `model.visual.*` tensors (0.59 GiB) and loads the kernels.
     /// Activation buffers are allocated by the first [`Self::encode`] or by
     /// [`Self::reserve`]. Every launch goes to `gpu`'s stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the vision configuration or tensors are missing or
+    /// unsupported, or if the device rejects a load, allocation, or upload.
     pub fn load(gpu: &Gpu, checkpoint: &Checkpoint, format: VisionFormat) -> anyhow::Result<Self> {
         check_config(checkpoint)?;
         let stream = Arc::clone(gpu.stream());
@@ -273,6 +278,7 @@ impl VisionTower {
         &self.stream
     }
 
+    /// The precision used for the vision tower's weights and products.
     #[must_use]
     pub fn format(&self) -> VisionFormat {
         self.format
@@ -281,6 +287,11 @@ impl VisionTower {
     /// Allocates the buffers for images of up to `max_patches` patches now, so that
     /// encoding such images allocates nothing but its output. Device bytes:
     /// [`siphon::memory::vision_buffer_bytes`], less the output.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `max_patches` is zero or shared activation buffers cannot
+    /// be allocated.
     pub fn reserve(&mut self, max_patches: usize) -> anyhow::Result<()> {
         ensure!(max_patches > 0, "no patches to reserve for");
         if self
@@ -316,6 +327,14 @@ impl VisionTower {
     /// Embeddings for one image: `[image.tokens(), 2304]` BF16, ready to replace the
     /// placeholder rows. Enqueued on the stream without waiting for it; the buffers grow
     /// to the image's patches if they are smaller.
+    ///
+    /// Prepare inputs using [`PreparedImage`]. Consumers on the same stream can enqueue
+    /// work with the result immediately. Synchronize before use on a different stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid patch grid or data length, or if CUDA cannot
+    /// allocate buffers, upload patches, or execute the encoder.
     #[expect(
         clippy::too_many_lines,
         clippy::many_single_char_names,

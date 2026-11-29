@@ -1,8 +1,44 @@
-//! CUDA kernels for Inkling 2 Mini, precompiled for `sm_120a` (or `sm_89` with
-//! `SIPHON_CUDA_ARCH=sm_89`) and loaded through cudarc.
+//! Run Inkling 2 Mini inference on a Linux NVIDIA GPU.
 //!
-//! Each `ops` module owns one `kernels/<name>.cu` file. The crate is empty on targets
-//! other than Linux.
+//! Start with [`Gpu`] to open a device, [`weights::Weights`] to upload a checkpoint, and
+//! [`model::Model`] to prefill and decode token IDs. [`spec::Speculator`] adds speculative
+//! decoding and prefix-cache reuse. [`vision::VisionTower`] produces the embeddings
+//! for image placeholders.
+//!
+//! Building for Linux requires the CUDA toolkit. The build script compiles for
+//! `sm_120a` by default. Set `SIPHON_CUDA_ARCH=sm_89` before building for an RTX 4090.
+//! The library exports its API on Linux.
+//!
+//! # Example
+//!
+//! Given token IDs prepared with the checkpoint's tokenizer, prefill the prompt and
+//! feed the returned token into the next decode step.
+//!
+//! ```no_run
+//! # #[cfg(target_os = "linux")]
+//! # mod linux {
+//! # use siphon as siphon_engine;
+//! use siphon_cuda::{
+//!     Gpu,
+//!     model::{DEFAULT_PREFILL_CHUNK, Model, PrefillLogits},
+//!     weights::Weights,
+//! };
+//! use siphon_engine::{Checkpoint, TextConfig};
+//! use std::path::Path;
+//!
+//! fn first_two_tokens(model_dir: &Path, prompt: &[u32]) -> anyhow::Result<[u32; 2]> {
+//!     let gpu = Gpu::new(0)?;
+//!     let checkpoint = Checkpoint::open(model_dir)?;
+//!     let config = TextConfig::load(model_dir)?;
+//!     let weights = Weights::load(&checkpoint, &config, gpu.stream())?;
+//!     let passes = config.loop_config.num_passes;
+//!     let mut model = Model::new(&gpu, config, weights, passes, prompt.len() + 2)?;
+//!     let first = model.prefill(prompt, DEFAULT_PREFILL_CHUNK, PrefillLogits::Last)?;
+//!     let second = model.step(first, None)?;
+//!     Ok([first, second])
+//! }
+//! # }
+//! ```
 
 #![cfg(target_os = "linux")]
 
@@ -16,8 +52,7 @@ pub mod vision;
 pub mod vmm;
 pub mod weights;
 
-pub use gpu::{BLOCK_SCALED_MMA, DeviceIn, DeviceOut, Gpu, MemoryUse};
+pub use gpu::{BLOCK_SCALED_MMA, DeviceIn, DeviceOut, Gpu, HostMapped, MemoryUse};
 
-/// A hash of the kernels this build compiled, which changes whenever any kernel's code
-/// does. The prefix cache's files on disk record it.
+/// A hash of the compiled kernel images, recorded in on-disk prefix-cache entries.
 pub const KERNELS_HASH: &str = env!("SIPHON_KERNELS_HASH");

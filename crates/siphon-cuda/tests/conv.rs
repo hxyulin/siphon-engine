@@ -464,6 +464,10 @@ fn moe_conv_residual_visit_rows_matches_separate_shifts() -> anyhow::Result<()> 
 /// `moe_conv_residual_visit_rows`) bit for bit across short (< 3), tile-boundary (61/62),
 /// multi-tile, and full-chunk (2048) row counts.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies combined and visit-combined conv parity across chunk sizes"
+)]
 fn moe_conv_residual_rows_combined_matches_unfused() -> anyhow::Result<()> {
     let gpu = Gpu::new(0)?;
     let stream = gpu.stream();
@@ -542,7 +546,7 @@ fn moe_conv_residual_rows_combined_matches_unfused() -> anyhow::Result<()> {
             0,
         );
 
-        if rows >= 3 && rows <= 130 {
+        if (3..=130).contains(&rows) {
             let proj = stream.clone_htod(&pseudo_random_bf16(rows * HIDDEN, seed + 3, 2.0, 0.0))?;
             let k_raw = stream.clone_htod(&pseudo_random_bf16(rows * 1024, seed + 4, 2.0, 0.0))?;
             let v_raw = stream.clone_htod(&pseudo_random_bf16(rows * 1024, seed + 5, 2.0, 0.0))?;

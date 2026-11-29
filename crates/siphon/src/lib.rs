@@ -1,4 +1,24 @@
-//! Model description and checkpoint access for Inkling 2 Mini.
+//! Loads Inkling 2 Mini checkpoint metadata and plans inference memory on the host.
+//!
+//! Use [`TextConfig`] for decoder dimensions, [`Checkpoint`] for tensor metadata and
+//! bytes, and [`memory::Planner`] to size the GPU allocation. The [`vision`] module
+//! prepares image patches and their prompt tokens on the CPU.
+//!
+//! # Example
+//!
+//! Inspect the vocabulary and tensor count before loading any weights onto a GPU.
+//!
+//! ```no_run
+//! use siphon_engine::{Checkpoint, TextConfig};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let model_dir = "/path/to/inkling-2-mini";
+//! let config = TextConfig::load(model_dir)?;
+//! let checkpoint = Checkpoint::open(model_dir)?;
+//! println!("Vocabulary entries: {}", config.unpadded_vocab_size);
+//! println!("Stored tensors: {}", checkpoint.tensors().count());
+//! # Ok(())
+//! # }
+//! ```
 
 mod checkpoint;
 mod config;

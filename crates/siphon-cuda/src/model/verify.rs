@@ -92,12 +92,20 @@ pub struct Verdict {
 impl Verdict {
     /// The row's token after the kept rows: the correction, or the bonus when every draft
     /// was kept. It is the next anchor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Self::accepted`] is outside [`Self::argmax`].
     #[must_use]
     pub fn next(&self) -> u32 {
         self.argmax[self.accepted]
     }
 
     /// The tokens the round emits: the kept drafts and [`Self::next`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the acceptance count is outside the verified or predicted token lists.
     #[must_use]
     pub fn emitted(&self) -> Vec<u32> {
         let mut out = self.tokens[1..=self.accepted].to_vec();
@@ -123,6 +131,11 @@ pub struct TreeVerdict {
 
 impl TreeVerdict {
     /// The target's next token after the winning branch (the next anchor).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the acceptance count is outside the path or the last node has
+    /// no corresponding prediction.
     #[must_use]
     pub fn next(&self) -> u32 {
         self.argmax[self.path[self.accepted]]
@@ -130,6 +143,10 @@ impl TreeVerdict {
 
     /// The tokens emitted by this tree verify round: accepted drafts along the winning
     /// path followed by [`Self::next`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the count or path references an absent node or prediction.
     #[must_use]
     pub fn emitted(&self) -> Vec<u32> {
         let mut out = Vec::with_capacity(self.accepted + 1);
@@ -406,6 +423,10 @@ impl Model {
     /// Copies DFlash 2's per-step 16-candidate ids and normalized filtered probabilities
     /// (`[7 * 16]` each) into fixed-address verify scratch for `--spec-beta` rejection
     /// sampling inside captured verify graphs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incorrectly sized buffers or a CUDA allocation or copy failure.
     pub fn set_verify_draft_dist(
         &mut self,
         cand: &CudaView<'_, i32>,
@@ -429,6 +450,11 @@ impl Model {
     /// Uploads per-tree-node 16-sparse draft candidates and normalized filtered probabilities
     /// (`[rows * 16]`, `rows <= VERIFY_ROWS`) into fixed-address tree verify scratch for
     /// `--spec-beta` 2-branch residual tree verification inside captured tree verify graphs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incompatible input lengths or a CUDA allocation,
+    /// upload, or synchronization failure.
     pub fn set_verify_tree_draft_dist(
         &mut self,
         cand: &[i32],
@@ -468,6 +494,11 @@ impl Model {
     /// their count, 1 to [`VERIFY_ROWS`] rows, keeps the rows `accept` chooses and rolls back
     /// the rest. Advances the position past the kept rows. The next anchor stays on the
     /// device for [`VerifyTokens::Drafts`]. Synchronizes once, to read the verdict.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the token count or acceptance range is invalid, an earlier
+    /// pass has yet to finish, cache space is insufficient, or CUDA cannot complete the pass.
     pub fn verify(&mut self, tokens: VerifyTokens<'_>, accept: Accept) -> anyhow::Result<Verdict> {
         let pending = self.start_verify(tokens, accept)?;
         self.finish_verify(pending)
@@ -478,6 +509,11 @@ impl Model {
     /// verdict is read: [`Self::verify_taps`], [`Self::verify_kept`] and
     /// [`Self::verify_anchor`] hold the pass's results on the device. The position stays at
     /// the pass's start until then.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a pass is already pending, its inputs or cache space are
+    /// invalid, or the CUDA launch fails.
     pub fn start_verify(
         &mut self,
         tokens: VerifyTokens<'_>,
@@ -568,6 +604,11 @@ impl Model {
 
     /// Waits for the pass of `pending` and the work enqueued after it, reads the verdict
     /// and advances the position past the kept rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pending pass does not match the model's position and
+    /// buffers, or if reading or decoding the verdict fails.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "taking the pass by value reads each verdict once"
@@ -593,6 +634,11 @@ impl Model {
     /// Completes `pending` from verify result words (`[RESULT_LEN]`) that the caller already
     /// copied to the host asynchronously (for example on a copy stream overlapped with draft
     /// execution), advancing the model's position past the kept rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed result words or a pass that no longer matches
+    /// the model's position and buffers.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "taking the pass by value reads each verdict once"
@@ -631,6 +677,10 @@ impl Model {
 
     /// Sets the anchor that the next [`VerifyTokens::Drafts`] verify starts with, after a
     /// prefill. A verify leaves its own next anchor there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the token ID cannot fit in I32 or a CUDA operation fails.
     pub fn set_verify_anchor(&mut self, token: u32) -> anyhow::Result<()> {
         self.ensure_verify()?;
         let stream = Arc::clone(&self.ctx.stream);
@@ -647,6 +697,10 @@ impl Model {
     }
 
     /// The acceptance result buffer of the last verify on the device, `[RESULT_LEN]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if verify buffers are unavailable.
     pub fn verify_result_device(&self) -> anyhow::Result<CudaView<'_, i32>> {
         self.verify
             .as_ref()
@@ -656,6 +710,10 @@ impl Model {
     }
 
     /// The number of drafts the last verify kept, on the device, one I32.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if verify buffers are unavailable.
     pub fn verify_kept(&self) -> anyhow::Result<CudaView<'_, i32>> {
         self.verify
             .as_ref()
@@ -672,6 +730,10 @@ impl Model {
     }
 
     /// The anchor of the next round on the device, one I32.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if verify buffers are unavailable.
     pub fn verify_anchor(&self) -> anyhow::Result<&CudaSlice<i32>> {
         self.verify
             .as_ref()
@@ -681,6 +743,11 @@ impl Model {
     }
 
     /// The F32 logits after the softcap of the last verify's rows, `[rows, unpadded_vocab]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if verify buffers are unavailable or the logits cannot
+    /// be computed or read back.
     pub fn verify_logits(&self) -> anyhow::Result<Vec<f32>> {
         let p = self.verify.as_ref().context("no verify has run")?;
         self.ctx
@@ -689,6 +756,10 @@ impl Model {
 
     /// The feature taps of the last verify's rows, BF16 `[rows, taps, 2304]` in the order
     /// of [`Model::tap_layout`], for the draft.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the verify or tap buffers are unavailable.
     pub fn verify_taps(&self) -> anyhow::Result<CudaView<'_, bf16>> {
         let p = self.verify.as_ref().context("no verify has run")?;
         let taps = p.taps.as_ref().context("the taps buffer is missing")?;
@@ -780,6 +851,11 @@ impl Model {
     /// (`1..=VERIFY_ROWS`) in a single target forward pass, commits only the winning
     /// branch's KV cache entries and conv states, compacts the winning branch's feature
     /// taps for the drafter, and advances the model's position past the accepted nodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid tree or token input, insufficient cache
+    /// capacity, or a CUDA failure during launch or readback.
     pub fn verify_tree(
         &mut self,
         tokens: VerifyTreeTokens<'_>,
@@ -960,6 +1036,11 @@ impl Model {
 
     /// Completes a tree verify pass from host-copied `result` (`[RESULT_LEN]`) and `raw_path`
     /// (`[VERIFY_ROWS]`) buffers, advancing the model's position past the accepted nodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed result words or a pass that no longer matches
+    /// the model's position and buffers.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "taking the pass by value reads each verdict once"
@@ -1010,6 +1091,10 @@ impl Model {
 
     /// Device buffer holding the winning tree node path (`I32 [VERIFY_ROWS]`) written by the
     /// last [`Self::start_verify_tree`], for async copy on a dedicated copy stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if tree verify buffers are unavailable.
     pub fn verify_tree_path_device(&self) -> anyhow::Result<CudaView<'_, i32>> {
         let p = self.verify.as_ref().context("no verify has run")?;
         let tv = p
@@ -1023,6 +1108,10 @@ impl Model {
     /// The compacted winning-branch feature taps of the last [`Self::start_verify_tree`],
     /// BF16 `[rows, taps, 2304]`, where rows `0..=accepted` hold the winning path in depth
     /// order so [`crate::draft::Draft::set_round_inputs_kept`] commits them directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if tree verify buffers are unavailable.
     pub fn verify_tree_taps(&self) -> anyhow::Result<CudaView<'_, bf16>> {
         let p = self.verify.as_ref().context("no verify has run")?;
         let tv = p

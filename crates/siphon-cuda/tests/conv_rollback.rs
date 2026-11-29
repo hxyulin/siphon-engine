@@ -380,7 +380,11 @@ fn alloc_batch_states(
     let mut table = vec![0u64; seqs * BATCH_STATE_WORDS];
     for seq in 0..seqs {
         for (s, &dims) in STREAM_DIMS.iter().enumerate() {
-            let init = pseudo_random(STATE_ROWS * dims, seed + u32::try_from(seq * STREAMS + s)?, 2.5);
+            let init = pseudo_random(
+                STATE_ROWS * dims,
+                seed + u32::try_from(seq * STREAMS + s)?,
+                2.5,
+            );
             let buf = stream.clone_htod(&init)?;
             table[seq * BATCH_STATE_WORDS + 2 + s] = buf.device_ptr(stream).0;
             bufs.push(buf);

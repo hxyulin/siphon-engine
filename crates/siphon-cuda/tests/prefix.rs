@@ -1211,6 +1211,14 @@ fn host_cache_round_trips_mixed() -> anyhow::Result<()> {
 /// Active L3 NVMe disk tier (`Speculator::enable_disk_cache`): verifies eviction spillover
 /// from a tight RAM pool, bit-exact L3 promotion & restore, zero-write clean re-eviction,
 /// content-addressed KV chunk deduplication, restart persistence, and identity discard.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises L3 disk spill, promotion, dedup, restart persistence, and TTL eviction"
+)]
+#[expect(
+    clippy::similar_names,
+    reason = "got_a2/got_b2 mirror sequences A and B in the test"
+)]
 fn disk_cache_spills_promotes_and_dedups(
     drafter: Option<&std::path::Path>,
     kv: KvFormat,

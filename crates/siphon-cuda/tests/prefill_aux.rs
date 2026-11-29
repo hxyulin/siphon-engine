@@ -738,15 +738,19 @@ fn depth_attention_rows_quant_strided_nq4_parity() -> anyhow::Result<()> {
 /// `gemm_quantized_strided` + `message_bank_combine_down_bf16`), and split-down `W_down_L @ x_h + W_down_R @ x_m`
 /// against the F32 / concatenated reference path.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end parity across BF16 norm, depth attention, and linearized message bank"
+)]
 fn bf16_state_depth_attention_and_linearized_message_bank_match_f32() -> anyhow::Result<()> {
-    if !siphon_cuda::BLOCK_SCALED_MMA {
-        return Ok(());
-    }
     const ROWS: usize = 37;
     const NB: usize = 1;
     const C: usize = NB + 1;
     const LOOPED: usize = 2;
     const SLOTS: usize = 4;
+    if !siphon_cuda::BLOCK_SCALED_MMA {
+        return Ok(());
+    }
 
     let gpu = Gpu::new(0)?;
     let stream = gpu.stream();
@@ -1112,6 +1116,14 @@ fn bf16_state_depth_attention_and_linearized_message_bank_match_f32() -> anyhow:
 /// Parity of BF16-state `message_gate_out_rows_3_bf16` (Shared + InPlace + `down_bias`) and
 /// `message_gate_out_rows_quant_bf16` (NVFP4 + `down_bias`) against F32 reference paths.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies 3-slot and quantized BF16 message-gate paths against F32 reference"
+)]
+#[expect(
+    clippy::similar_names,
+    reason = "down_l/down_r and qv/qs/qo mirror split-down and quantized buffer names"
+)]
 fn bf16_state_message_gate_out_and_down_bias_match_f32() -> anyhow::Result<()> {
     const ROWS: usize = 35;
     const NB: usize = 1;

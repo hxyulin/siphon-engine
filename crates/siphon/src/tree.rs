@@ -32,10 +32,13 @@ pub const SECONDARY_DRAW_SALT: u64 = 0xd1b5_4a32_d192_ed03;
 /// How a 2-branch speculative tree chooses the node where the secondary branch diverges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BranchStrategy {
-    /// Branch at the primary position `0 <= b <= max_depth` with the highest expected
+    /// Branch at the primary position with the highest expected
     /// rejection probability `survival(b) * (1 - conf[b])` (or `survival(b) * alt_conf[b]`
     /// when runner-up probabilities are known).
-    LowestConfidence { max_depth: usize },
+    LowestConfidence {
+        /// Deepest candidate parent, inclusive. Depth zero is the anchor.
+        max_depth: usize,
+    },
     /// Always branch at a fixed parent depth `b` (0 = anchor / position 1).
     Fixed(usize),
 }
@@ -93,6 +96,11 @@ impl SpecTreeConfig {
     }
 
     /// Validates the configuration fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the secondary branch length, confidence, entropy, or
+    /// fixed parent depth is outside its supported range.
     pub fn check(&self) -> anyhow::Result<()> {
         ensure!(
             (1..=MAX_TREE_NODES - 2).contains(&self.secondary_len),
@@ -121,9 +129,10 @@ impl SpecTreeConfig {
         Ok(())
     }
 
-    /// Primary draft count for a target total verify width `total_rows` (`2..=8`) when
-    /// branching with `secondary_len` secondary nodes. Returns `None` if `total_rows` is too
-    /// small to fit both a primary child and a secondary branch.
+    /// Returns the primary and secondary draft counts for a total verify width.
+    ///
+    /// Returns `None` if branching is disabled or the width is outside
+    /// `3..=`[`MAX_TREE_NODES`].
     #[must_use]
     pub fn primary_len_for(&self, total_rows: usize) -> Option<(usize, usize)> {
         if !self.enabled || !(3..=MAX_TREE_NODES).contains(&total_rows) {
@@ -142,6 +151,10 @@ impl SpecTreeConfig {
 
 /// Precomputed topology and device-ready ancestor lookup tables for a verify tree of
 /// `1..=MAX_TREE_NODES` rows.
+///
+/// Use [`Self::linear`], [`Self::two_branch`], or [`Self::from_parents`] to keep the
+/// derived tables consistent with the topology. The public fields expose the tables
+/// for callers that send them to a device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpecTree {
     /// Active nodes in this tree (`1..=MAX_TREE_NODES`).
@@ -173,6 +186,10 @@ pub struct SpecTree {
 impl SpecTree {
     /// Builds a degenerate single-branch (linear) tree of `m` rows (`1..=8`):
     /// `0 -> 1 -> ... -> m - 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `m` is zero or exceeds [`MAX_TREE_NODES`].
     pub fn linear(m: usize) -> anyhow::Result<Self> {
         ensure!(
             (1..=MAX_TREE_NODES).contains(&m),
@@ -193,6 +210,11 @@ impl SpecTree {
     ///   `branch_parent` (`0 <= branch_parent < primary_len`).
     ///
     /// Total rows `1 + primary_len + secondary_len` must be at most [`MAX_TREE_NODES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either branch is empty, there are too many nodes, or
+    /// the branch parent is outside the permitted primary depths.
     pub fn two_branch(
         primary_len: usize,
         branch_parent: usize,
@@ -200,7 +222,10 @@ impl SpecTree {
     ) -> anyhow::Result<Self> {
         ensure!(primary_len >= 1, "primary_len must be at least 1");
         ensure!(secondary_len >= 1, "secondary_len must be at least 1");
-        let total = 1 + primary_len + secondary_len;
+        let total = primary_len
+            .checked_add(secondary_len)
+            .and_then(|branches| branches.checked_add(1))
+            .context("tree node count does not fit usize")?;
         ensure!(
             total <= MAX_TREE_NODES,
             "tree has {total} nodes (1 + {primary_len} + {secondary_len}), max is {MAX_TREE_NODES}"
@@ -226,6 +251,11 @@ impl SpecTree {
 
     /// Builds a validated tree from topological parent pointers (`parents[0] == -1`,
     /// `0 <= parents[r] < r` for `r > 0`, at most 2 children per node).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the table is empty or too long, a parent index is
+    /// invalid, a node has more than two children, or the tree branches twice.
     pub fn from_parents(parents: &[i32]) -> anyhow::Result<Self> {
         let m = parents.len();
         ensure!(
@@ -330,6 +360,10 @@ impl SpecTree {
     }
 
     /// Root-to-node path `[0, ..., node]` for an active node `node < num_nodes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `node` is outside the active rows.
     pub fn path_to(&self, node: usize) -> anyhow::Result<Vec<usize>> {
         ensure!(
             node < self.num_nodes,
@@ -546,6 +580,10 @@ pub struct TreeAccept {
 /// `(seed, start + depth[u] + 1)` independently of the draft tokens (or is `argmax` when
 /// greedy), this preserves the target distribution identically when sibling tokens are
 /// distinct.
+///
+/// # Errors
+///
+/// Returns an error unless each token slice contains one entry per active tree node.
 pub fn accept_tree_greedy(
     tree: &SpecTree,
     tokens: &[u32],
@@ -627,7 +665,13 @@ pub enum ResidualNodeOutcome {
 ///    `p_res1` using `u_res`.
 ///
 /// This guarantees `P(emitted = y) == target_p[y]` for every token `y` regardless of
-/// `q1` and `q2`.
+/// `q1` and `q2`, given normalized probability distributions and independent
+/// uniform draws in `[0, 1)`.
+///
+/// # Errors
+///
+/// Returns an error for an empty vocabulary or an out-of-range token ID or mismatched
+/// distribution length in a proposal it evaluates.
 pub fn verify_node_residual(
     target_p: &[f64],
     primary: (usize, &[f64]),
@@ -671,7 +715,10 @@ pub fn verify_node_residual(
     let Some((x2, q2)) = secondary else {
         return Ok(ResidualNodeOutcome::RejectSample(sample_cdf(&res1, u_res)));
     };
-    ensure!(q2.len() == vocab && x2 < vocab, "invalid secondary proposal");
+    ensure!(
+        q2.len() == vocab && x2 < vocab,
+        "invalid secondary proposal"
+    );
 
     let accept_p2 = if q2[x2] <= 0.0 {
         0.0
@@ -720,10 +767,7 @@ fn sample_cdf(probs: &[f64], u: f64) -> usize {
 #[must_use]
 pub fn softmax_f64(logits: &[f32], temperature: f32) -> Vec<f64> {
     let inv_t = 1.0 / f64::from(temperature);
-    let max_val = logits
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max);
+    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut probs: Vec<f64> = logits
         .iter()
         .map(|&x| (f64::from(x - max_val) * inv_t).exp())
@@ -744,6 +788,11 @@ pub fn softmax_f64(logits: &[f32], temperature: f32) -> Vec<f64> {
 /// - If `u` has no children (leaf), samples a bonus token directly from `target_probs[u]`.
 /// - Otherwise applies [`verify_node_residual`] against `primary_child[u]` and optional
 ///   `secondary_child[u]`.
+///
+/// # Errors
+///
+/// Returns an error if the slices do not cover all active nodes, a visited child lacks
+/// a proposal, or a visited proposal fails [`verify_node_residual`]'s checks.
 pub fn verify_tree_residual(
     tree: &SpecTree,
     tokens: &[u32],
@@ -823,6 +872,11 @@ pub fn verify_tree_residual(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_tree_returns_an_error() {
+        assert!(SpecTree::two_branch(usize::MAX, 0, 1).is_err());
+    }
 
     #[test]
     fn tree_topology_and_ancestor_masks() -> anyhow::Result<()> {
@@ -970,7 +1024,10 @@ mod tests {
                         node_x[path[idx - CONV_STATE_ROWS]]
                     };
                 }
-                assert_eq!(got_state, want_state, "conv commit mismatch at b={b}, win={win_node}");
+                assert_eq!(
+                    got_state, want_state,
+                    "conv commit mismatch at b={b}, win={win_node}"
+                );
             }
             // Also sanity check final states match full branch commits.
             let _ = (prim_final_state, sec_final_state);
@@ -995,7 +1052,10 @@ mod tests {
             for (d, &src_row) in path.iter().enumerate() {
                 got_ring[(start + d) % ring_slots] = staged_kv[src_row];
             }
-            assert_eq!(got_ring, want_ring, "ring commit mismatch for win_node={win_node}");
+            assert_eq!(
+                got_ring, want_ring,
+                "ring commit mismatch for win_node={win_node}"
+            );
         }
         Ok(())
     }
@@ -1060,7 +1120,13 @@ mod tests {
                 // Build q2(. | x1) = q renormalized on V \ {x1}.
                 let rem = 1.0 - q[x1];
                 let q2: Vec<f64> = (0..v)
-                    .map(|y| if y == x1 || rem <= 0.0 { 0.0 } else { q[y] / rem })
+                    .map(|y| {
+                        if y == x1 || rem <= 0.0 {
+                            0.0
+                        } else {
+                            q[y] / rem
+                        }
+                    })
                     .collect();
 
                 // Second residual r2 = (p_res1 - q2)_+, total mass Z2.

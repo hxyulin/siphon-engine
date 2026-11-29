@@ -16,9 +16,11 @@ use super::{Loader, Weights};
 
 /// Hidden width of the draft, equal to the target's.
 pub const HIDDEN: usize = 2304;
-/// Query heads, KV heads and head dimension of the draft's attention.
+/// Query heads in the draft's attention.
 pub const HEADS: usize = 24;
+/// Key/value heads in the draft's attention.
 pub const KV_HEADS: usize = 8;
+/// Elements in one draft attention head.
 pub const HEAD_DIM: usize = 128;
 /// Width of the SiLU-gated MLP.
 pub const MLP_WIDTH: usize = 9216;
@@ -44,40 +46,52 @@ pub struct DraftWeights {
     /// `softmax(fuse_weight, axis -1)` in F32, `[4 rows, 4 taps]`: row l mixes the taps
     /// for draft layer l, row 3 for the Markov head.
     pub alpha: [[f32; TAPS]; LAYERS + 1],
+    /// Learned placeholder for the seven proposal rows, BF16 `[2304]`.
     pub mask_embed: CudaSlice<bf16>,
     /// Final norm of the decoder.
     pub norm: CudaSlice<bf16>,
+    /// Draft decoder layers in execution order.
     pub layers: Vec<DraftLayerWeights>,
+    /// Weights for the recurrent token proposal head.
     pub markov: MarkovWeights,
 }
 
+/// Projections and normalization weights for one bundled draft layer.
 #[derive(Debug)]
 pub struct DraftLayerWeights {
     /// RMSNorm of the layer's mixed taps.
     pub dflare_norm: CudaSlice<bf16>,
+    /// RMS normalization weights for the attention input.
     pub input_norm: CudaSlice<bf16>,
+    /// RMS normalization weights for the MLP input.
     pub post_attention_norm: CudaSlice<bf16>,
     /// `[3072, 2304]`.
     pub q: Option<CudaSlice<bf16>>,
     /// `[1024, 2304]` each: block keys and values.
     pub k: Option<CudaSlice<bf16>>,
+    /// Block value projection, BF16 `[1024, 2304]` until quantized.
     pub v: Option<CudaSlice<bf16>>,
     /// `[1024, 2304]` each: context keys and values from the mixed taps.
     pub k_ctx: Option<CudaSlice<bf16>>,
+    /// Context value projection, BF16 `[1024, 2304]` until quantized.
     pub v_ctx: Option<CudaSlice<bf16>>,
     /// `[128]` each: per-head norms of queries, block keys and context keys.
     pub q_norm: CudaSlice<bf16>,
+    /// Per-head normalization weight for block keys, BF16 `[128]`.
     pub k_norm: CudaSlice<bf16>,
+    /// Per-head normalization weight for context keys, BF16 `[128]`.
     pub k_norm_ctx: CudaSlice<bf16>,
     /// `[2304, 3072]`.
     pub o: Option<CudaSlice<bf16>>,
     /// `[9216, 2304]` each.
     pub gate: Option<CudaSlice<bf16>>,
+    /// MLP up projection, BF16 `[9216, 2304]` until quantized.
     pub up: Option<CudaSlice<bf16>>,
     /// `[2304, 9216]`.
     pub down: Option<CudaSlice<bf16>>,
 }
 
+/// Bundled draft weights for the recurrent head that scores token proposals.
 #[derive(Debug)]
 pub struct MarkovWeights {
     /// RMSNorm of the head's mixed taps.
@@ -92,6 +106,7 @@ pub struct MarkovWeights {
     pub rnn_bias: CudaSlice<f32>,
     /// `hidden_out`, `[2304, 256]` and `[2304]`: folded into the LM head at load.
     pub hidden_out: CudaSlice<bf16>,
+    /// Hidden-output bias, BF16 `[2304]`, folded into the LM head at load.
     pub hidden_out_bias: CudaSlice<bf16>,
 }
 
@@ -101,6 +116,7 @@ pub struct MarkovWeights {
 pub struct SharedWeights<'a> {
     /// `[vocab, 2304]`.
     pub embed: &'a CudaSlice<bf16>,
+    /// RMS normalization weights applied to the anchor token embedding.
     pub embed_norm: &'a CudaSlice<bf16>,
     /// `[vocab, 2304]`.
     pub lm_head: &'a CudaSlice<bf16>,
@@ -128,12 +144,20 @@ impl<'a> From<&'a Weights> for SharedWeights<'a> {
 /// without the rest of the target.
 #[derive(Debug)]
 pub struct SharedTensors {
+    /// Target token embeddings, BF16 `[vocab, 2304]`.
     pub embed: CudaSlice<bf16>,
+    /// Target embedding normalization weights, BF16 `[2304]`.
     pub embed_norm: CudaSlice<bf16>,
+    /// Target LM head, BF16 `[vocab, 2304]`.
     pub lm_head: CudaSlice<bf16>,
 }
 
 impl SharedTensors {
+    /// Uploads the target tensors needed to drive a standalone draft.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the checkpoint lacks compatible tensors or CUDA upload fails.
     pub fn load(
         checkpoint: &Checkpoint,
         config: &TextConfig,
@@ -163,6 +187,11 @@ impl<'a> From<&'a SharedTensors> for SharedWeights<'a> {
 
 impl DraftWeights {
     /// Uploads the draft's weights, about 0.64 GB.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the model dimensions or checkpoint tensors are incompatible,
+    /// or if a CUDA upload fails.
     pub fn load(
         checkpoint: &Checkpoint,
         config: &TextConfig,

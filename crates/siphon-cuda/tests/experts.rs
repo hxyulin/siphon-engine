@@ -1964,6 +1964,10 @@ fn check_nvfp4_sm89_reference(
 /// `expert_matmul_quantized_grouped` against the F64 reference on the dequantized inputs,
 /// with every output written and two runs equal. With `fp8`, the inputs are MXFP8 (sm_120a)
 /// or per-row E4M3 (sm_89) for both weight formats.
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies quantized grouped matmul against F64 reference across modes"
+)]
 fn check_quantized(fp4: bool, fp8: bool) -> anyhow::Result<()> {
     let s = Setup::new()?;
     let stream = s.stream();
@@ -2615,6 +2619,14 @@ fn bench_expert_activations() -> anyhow::Result<()> {
 /// the existing 8-bit scale kernels running on the unpacked `(packed_weight, unpacked_scales)`
 /// tensors — they must agree bit for bit.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies 4-bit NVFP4 scale packing across matvec, mlp, mlp_rows, and matmul"
+)]
+#[expect(
+    clippy::similar_names,
+    reason = "full_w_gpu/full_s_gpu mirror weights and scales"
+)]
 fn nvfp4_4bit_scales_match_unpacked() -> anyhow::Result<()> {
     use siphon_cuda::ops::experts_rows::ExpertsRows;
 
@@ -2816,7 +2828,7 @@ fn nvfp4_4bit_scales_match_unpacked() -> anyhow::Result<()> {
             let src = r % (x13_h.len() / HIDDEN);
             xm.extend_from_slice(&x13_h[src * HIDDEN..(src + 1) * HIDDEN]);
             for slot in 0..SLOTS {
-                idm.push(((r * 3 + slot) % n_exp) as i32);
+                idm.push(i32::try_from((r * 3 + slot) % n_exp)?);
             }
         }
         let x_g = stream.clone_htod(&xm)?;
@@ -2862,7 +2874,7 @@ fn nvfp4_4bit_scales_match_unpacked() -> anyhow::Result<()> {
         let src = r % (x13_h.len() / HIDDEN);
         xm.extend_from_slice(&x13_h[src * HIDDEN..(src + 1) * HIDDEN]);
         for slot in 0..SLOTS {
-            idm.push(((r * 5 + slot) % n_exp) as i32);
+            idm.push(i32::try_from((r * 5 + slot) % n_exp)?);
         }
     }
     let x_g = stream.clone_htod(&xm)?;
@@ -2949,6 +2961,14 @@ fn nvfp4_4bit_scales_match_unpacked() -> anyhow::Result<()> {
 /// `mlp`, `mlp_rows` across all tiers, `gemm` BF16-act, and `gemm_q` FP8-act) against
 /// the existing MXFP8 kernels running on exact E2M3->E4M3 unpacked weights.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies 2-plane MXFP6 across matvec, mlp, mlp_rows, gemm, and gemm_q"
+)]
+#[expect(
+    clippy::similar_names,
+    reason = "w/s and u8 bindings mirror packed weight and scale planes"
+)]
 fn mxfp6_matches_unpacked_mxfp8() -> anyhow::Result<()> {
     use siphon_cuda::ops::experts_rows::ExpertsRows;
 
@@ -3126,7 +3146,7 @@ fn mxfp6_matches_unpacked_mxfp8() -> anyhow::Result<()> {
             let src = r % (x13_h.len() / HIDDEN);
             xm.extend_from_slice(&x13_h[src * HIDDEN..(src + 1) * HIDDEN]);
             for slot in 0..SLOTS {
-                idm.push(((r * 3 + slot) % n_exp) as i32);
+                idm.push(i32::try_from((r * 3 + slot) % n_exp)?);
             }
         }
         let x_g = stream.clone_htod(&xm)?;
@@ -3172,7 +3192,7 @@ fn mxfp6_matches_unpacked_mxfp8() -> anyhow::Result<()> {
         let src = r % (x13_h.len() / HIDDEN);
         xm.extend_from_slice(&x13_h[src * HIDDEN..(src + 1) * HIDDEN]);
         for slot in 0..SLOTS {
-            idm.push(((r * 5 + slot) % n_exp) as i32);
+            idm.push(i32::try_from((r * 5 + slot) % n_exp)?);
         }
     }
     let x_g = stream.clone_htod(&xm)?;
@@ -3260,6 +3280,14 @@ fn mxfp6_matches_unpacked_mxfp8() -> anyhow::Result<()> {
 /// `pack_nvfp4_scales_4bit` matches unpacked 8-bit scales bit for bit across `mlp` and
 /// `mlp_rows`.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies MXFP8->NVFP4 Four Over Six conversion and 4-bit scale parity"
+)]
+#[expect(
+    clippy::similar_names,
+    reason = "full_w_gpu/full_s_gpu mirror weights and scales"
+)]
 fn mxfp8_to_nvfp4_matches_reference_and_4bit_scales() -> anyhow::Result<()> {
     use siphon_cuda::ops::experts_rows::ExpertsRows;
 
@@ -3477,7 +3505,7 @@ fn mxfp8_to_nvfp4_matches_reference_and_4bit_scales() -> anyhow::Result<()> {
         let src = r % (x13_h.len() / HIDDEN);
         xm.extend_from_slice(&x13_h[src * HIDDEN..(src + 1) * HIDDEN]);
         for slot in 0..SLOTS {
-            idm.push(((r * 3 + slot) % n_exp) as i32);
+            idm.push(i32::try_from((r * 3 + slot) % n_exp)?);
         }
     }
     let x_g = stream.clone_htod(&xm)?;

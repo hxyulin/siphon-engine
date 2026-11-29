@@ -370,15 +370,9 @@ fn quantize_any_dflash2_shapes() -> anyhow::Result<()> {
     let gpu = Gpu::new(0)?;
     let nvfp4 = LinearNvfp4::load(gpu.context())?;
     let stream = gpu.stream();
-    for (seed, &(rows, k)) in [
-        (37, 2304),
-        (64, 4096),
-        (33, 4608),
-        (48, 6912),
-        (19, 9216),
-    ]
-    .iter()
-    .enumerate()
+    for (seed, &(rows, k)) in [(37, 2304), (64, 4096), (33, 4608), (48, 6912), (19, 9216)]
+        .iter()
+        .enumerate()
     {
         let mut w = hash_values(seed as u32 + 50, rows * k);
         w[k..2 * k].fill(bf16::ZERO);
@@ -397,7 +391,10 @@ fn quantize_any_dflash2_shapes() -> anyhow::Result<()> {
 /// batches (mirroring DFlash 2 Q/K/V and Gate/Up), single-stream `m = 1..16`, batched
 /// `m > 16` up to `MAX_ROWS` (256), and CUDA graph capture/replay.
 #[test]
-#[expect(clippy::too_many_lines, reason = "covers all k widths, m sizes and graph replay")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers all k widths, m sizes and graph replay"
+)]
 fn rows_nvfp4_matches_reference() -> anyhow::Result<()> {
     let gpu = Gpu::new(0)?;
     let stream = gpu.stream();
@@ -609,7 +606,10 @@ fn rows_nvfp4_is_row_invariant() -> anyhow::Result<()> {
 /// Run with `cargo test --release --test linear_nvfp4 -- --ignored --nocapture`.
 #[test]
 #[ignore = "timing, not a check"]
-#[expect(clippy::too_many_lines, reason = "benchmarks multiple shapes and cache residencies")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "benchmarks multiple shapes and cache residencies"
+)]
 fn gemv_nvfp4_bandwidth() -> anyhow::Result<()> {
     use cudarc::driver::sys::CUevent_flags;
     use siphon_cuda::ops::linear_fp8::Fp8Gemv;
@@ -750,8 +750,17 @@ fn quantize_indexed_matches_quantize_any() -> anyhow::Result<()> {
     nvfp4.quantize_indexed(stream, &src_dev, &ids_dev.slice(..split), 0, &mut got)?;
     nvfp4.quantize_indexed(stream, &src_dev, &ids_dev.slice(split..), split, &mut got)?;
 
-    assert_eq!(stream.clone_dtoh(&got.values())?, stream.clone_dtoh(&want.values())?);
-    assert_eq!(stream.clone_dtoh(&got.scales())?, stream.clone_dtoh(&want.scales())?);
-    assert_eq!(stream.clone_dtoh(&got.outer())?, stream.clone_dtoh(&want.outer())?);
+    assert_eq!(
+        stream.clone_dtoh(&got.values())?,
+        stream.clone_dtoh(&want.values())?
+    );
+    assert_eq!(
+        stream.clone_dtoh(&got.scales())?,
+        stream.clone_dtoh(&want.scales())?
+    );
+    assert_eq!(
+        stream.clone_dtoh(&got.outer())?,
+        stream.clone_dtoh(&want.outer())?
+    );
     Ok(())
 }

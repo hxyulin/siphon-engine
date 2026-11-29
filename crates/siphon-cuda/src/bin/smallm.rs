@@ -333,11 +333,7 @@ mod linux {
                         let attn = &weights.layers[layer].attention;
                         let fp8w = weights.layers[layer].fp8.as_ref();
                         let o = attn.o.as_ref().expect("BF16 W_o");
-                        vec![(
-                            o,
-                            fp8w.and_then(|fp8w| fp8w.o.as_ref()),
-                            o.len() / hidden,
-                        )]
+                        vec![(o, fp8w.and_then(|fp8w| fp8w.o.as_ref()), o.len() / hidden)]
                     })
                     .collect(),
                 Kind::GateDown => visits

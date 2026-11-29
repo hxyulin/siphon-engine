@@ -1768,10 +1768,6 @@ fn hybrid_step_matches_separate_fp8() -> anyhow::Result<()> {
 /// single-sequence `greedy_by_verify`.
 #[test]
 #[ignore = "needs the checkpoint, DFlash 2 drafter, and a GPU"]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end bucketed graph + parity test"
-)]
 fn bucketed_batch_spec_avoids_live_graph_captures_and_matches_greedy() -> anyhow::Result<()> {
     let Some(drafter) = env::var_os("SIPHON_DFLASH").map(PathBuf::from) else {
         println!("SIPHON_DFLASH not set; skipping");

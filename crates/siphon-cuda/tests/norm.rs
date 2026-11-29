@@ -654,7 +654,10 @@ fn assert_quant_exact(
 /// MXFP8, and (on Blackwell) NVFP4, both with and without BF16 output, and feed
 /// `LinearFp8::gemm_quantized` identically to `LinearFp8::gemm`.
 #[test]
-#[expect(clippy::too_many_lines, reason = "tests BF16/F32 inputs, all formats, and FP8 GEMM")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests BF16/F32 inputs, all formats, and FP8 GEMM"
+)]
 fn rms_norm_quant_matches_separate() -> anyhow::Result<()> {
     let gpu = Gpu::new(0)?;
     let stream = gpu.stream();
@@ -675,7 +678,8 @@ fn rms_norm_quant_matches_separate() -> anyhow::Result<()> {
 
     for rows in [1usize, 17, 64] {
         let seed_off = u32::try_from(rows)?;
-        let x_bf16 = stream.clone_htod(&pseudo_random_bf16(rows * HIDDEN, 810 + seed_off, 4.0, 0.0))?;
+        let x_bf16 =
+            stream.clone_htod(&pseudo_random_bf16(rows * HIDDEN, 810 + seed_off, 4.0, 0.0))?;
         let x_f32 = stream.clone_htod(&pseudo_random(rows * HIDDEN, 820 + seed_off, 4.0))?;
         let mut ref_bf16 = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
         let mut ref_f32 = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
@@ -687,7 +691,14 @@ fn rms_norm_quant_matches_separate() -> anyhow::Result<()> {
         let mut want_q = QuantizedRows::new(stream, rows * HIDDEN, rows)?;
         let mut got_q = QuantizedRows::new(stream, rows * HIDDEN, rows)?;
         for &format in &formats {
-            quantize_reference(stream, &experts, &ref_bf16, format, &dummy_scale, &mut want_q)?;
+            quantize_reference(
+                stream,
+                &experts,
+                &ref_bf16,
+                format,
+                &dummy_scale,
+                &mut want_q,
+            )?;
             for write_bf16 in [true, false] {
                 let mut got_bf16 = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
                 let dest = got_q.as_quant_dest(rows, HIDDEN, format)?;
@@ -706,7 +717,14 @@ fn rms_norm_quant_matches_separate() -> anyhow::Result<()> {
                 assert_quant_exact(&label, stream, &got_q, &want_q, rows, format)?;
             }
 
-            quantize_reference(stream, &experts, &ref_f32, format, &dummy_scale, &mut want_q)?;
+            quantize_reference(
+                stream,
+                &experts,
+                &ref_f32,
+                format,
+                &dummy_scale,
+                &mut want_q,
+            )?;
             for write_bf16 in [true, false] {
                 let mut got_bf16 = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
                 let dest = got_q.as_quant_dest(rows, HIDDEN, format)?;
@@ -795,7 +813,10 @@ fn rms_norm_quant_matches_separate() -> anyhow::Result<()> {
 /// `Misc::message_gate_out_rows_quant` match unfused norm + standalone quantization bit for
 /// bit across MXFP8, paired MXFP8, and (on Blackwell) NVFP4.
 #[test]
-#[expect(clippy::too_many_lines, reason = "tests depth attention (nq=1,3) and message gate")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests depth attention (nq=1,3) and message gate"
+)]
 fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
     const ROWS: usize = 35;
     const NB: usize = 2;
@@ -856,7 +877,14 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
     let mut want_q = QuantizedRows::new(stream, ROWS * HIDDEN, ROWS)?;
     let mut got_q = QuantizedRows::new(stream, ROWS * HIDDEN, ROWS)?;
     for &format in &formats {
-        quantize_reference(stream, &experts, &ref_bf16, format, &dummy_scale, &mut want_q)?;
+        quantize_reference(
+            stream,
+            &experts,
+            &ref_bf16,
+            format,
+            &dummy_scale,
+            &mut want_q,
+        )?;
         for write_bf16 in [true, false] {
             let mut got_bf16 = stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?;
             let quant = got_q.as_quant_dest(ROWS, HIDDEN, format)?;
@@ -1062,7 +1090,11 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
                 ROWS,
             )?;
             let label = format!("message_gate_out_rows_quant {format:?} bf16={write_bf16}");
-            assert_f32_exact(&format!("{label}: out"), &stream.clone_dtoh(&gate_out)?, &gate_out_ref_host);
+            assert_f32_exact(
+                &format!("{label}: out"),
+                &stream.clone_dtoh(&gate_out)?,
+                &gate_out_ref_host,
+            );
             if write_bf16 {
                 assert_bf16_close(
                     &format!("{label}: normed"),
@@ -1226,7 +1258,8 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
                     &mut want_q,
                 )?;
                 assert_eq!(
-                    stream.clone_dtoh(&fp8_rows.values().slice(k * slot_vals..(k + 1) * slot_vals))?,
+                    stream
+                        .clone_dtoh(&fp8_rows.values().slice(k * slot_vals..(k + 1) * slot_vals))?,
                     stream.clone_dtoh(&want_q.values().slice(..slot_vals))?,
                     "message_gate_out_rows_3 h_shared={h_shared} slot {k}: mxfp8 values"
                 );

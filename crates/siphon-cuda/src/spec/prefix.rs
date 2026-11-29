@@ -986,7 +986,7 @@ impl Speculator {
         e.tokens.clear();
         e.tokens.extend_from_slice(tokens);
         e.hash = prefix_hash(tokens);
-        e.prefix_chunks = if chunk > 0 { tokens.len() / chunk } else { 0 };
+        e.prefix_chunks = tokens.len().checked_div(chunk).unwrap_or(0);
         e.prefix_chunk_hash = if e.prefix_chunks > 0 {
             prefix_hash(&tokens[..e.prefix_chunks * chunk])
         } else {

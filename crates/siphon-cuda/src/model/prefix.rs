@@ -206,7 +206,14 @@ impl Model {
         })
     }
 
-    /// Slot `slot`'s rings and conv states, in the order of [`LocalState::spans`].
+    /// Lists the device buffers for the slot's sliding rings and convolution state.
+    ///
+    /// For each visit, this returns keys and values if the visit has a ring, followed
+    /// by the four convolution histories. Map pooled rings before copying their buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown.
     pub fn local_spans(&self, slot: usize) -> anyhow::Result<Vec<DeviceSpan>> {
         let visits = if slot == 0 {
             &self.visits
@@ -219,6 +226,11 @@ impl Model {
     /// Moves slot `slot`, just reset, to `position`, once its global caches below
     /// `position` and its rings and conv states hold a sequence's state at that position,
     /// copied from elsewhere (the prefix cache's host tier).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown or has not been reset or the required
+    /// global cache range does not fit or is not mapped.
     pub fn set_loaded_position(&mut self, slot: usize, position: usize) -> anyhow::Result<()> {
         self.with_slot(slot, |m| {
             ensure!(
@@ -328,6 +340,11 @@ impl Model {
     /// saved from, with the same [`Model::slot_sequence`] as when it was saved or copied
     /// there: its global caches then keep the slots below that position, which the
     /// sequence wrote before `state` was saved and has not written since.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is unknown, is earlier than the saved position,
+    /// or cannot restore the state because the buffers were released or a CUDA copy fails.
     pub fn restore_local_state(&mut self, slot: usize, state: &LocalState) -> anyhow::Result<()> {
         self.with_slot(slot, |m| m.restore_slot0_state(state))
     }

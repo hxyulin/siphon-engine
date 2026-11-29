@@ -628,10 +628,6 @@ impl Norm {
     /// shifts `k_raw` and `v_raw` into them afterwards with
     /// [`Conv::shift_state`](crate::ops::conv::Conv::shift_state). Each row's results equal
     /// a single-row call's bit for bit.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "checks and pushes every kernel argument"
-    )]
     pub fn attention_post_rows(
         &self,
         stream: &CudaStream,

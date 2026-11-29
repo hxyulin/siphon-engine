@@ -841,6 +841,10 @@ impl LinearFp8 {
         self.launch_gemm(&self.gemm_mxfp8, stream, &mut raw, m, scratch)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates batched FP8 products, quantizes inputs, and dispatches TMA/GEMM"
+    )]
     fn launch_gemm(
         &self,
         family: &GemmFamily,
@@ -988,7 +992,7 @@ impl LinearFp8 {
             if !cfg!(sm89) && allow_tma {
                 let n_tiles_wide: usize = ns.iter().map(|&n| n.div_ceil(TMA_WIDE_N)).sum();
                 let tiles_wide = m.div_ceil(GEMM_TILE) * n_tiles_wide;
-                let mostly_wide = ns.iter().all(|&n| n >= TMA_WIDE_N || n < GEMM_TILE);
+                let mostly_wide = ns.iter().all(|&n| !(GEMM_TILE..TMA_WIDE_N).contains(&n));
                 if tiles_wide >= sms && mostly_wide {
                     return (
                         &family.tma_128x192,

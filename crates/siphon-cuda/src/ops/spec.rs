@@ -36,8 +36,11 @@ pub const BATCH_STATE_WORDS: usize = 6;
 /// addresses), its starting position (`[seqs]`), and consecutive rows per sequence (`1`
 /// for `step_batch`, `1..=VERIFY_ROWS` for `verify_batch`).
 pub struct BatchRows<'a> {
+    /// One row of device addresses per sequence, with [`BATCH_STATE_WORDS`] entries.
     pub states: CudaView<'a, u64>,
+    /// Starting position of each sequence.
     pub positions: CudaView<'a, u32>,
+    /// Number of consecutive rows processed for each sequence.
     pub rows_per_seq: usize,
 }
 
@@ -50,8 +53,12 @@ pub const PACKED_SLICE_WORDS: usize = 4;
 /// [`BatchRows::states`]), and `slices` holds `[num_slices, PACKED_SLICE_WORDS]`
 /// (`[row_start, row_len, kv_start, state_idx]`).
 pub struct PackedRows<'a> {
+    /// Device-address table shared by the packed slices, laid out as in
+    /// [`BatchRows::states`].
     pub states: CudaView<'a, u64>,
+    /// Packed slice table with [`PACKED_SLICE_WORDS`] values per slice.
     pub slices: CudaView<'a, u32>,
+    /// Number of valid entries in the packed slice table.
     pub num_slices: usize,
 }
 
@@ -59,7 +66,9 @@ pub struct PackedRows<'a> {
 /// `visits`, in order, then the final normed hidden state if `final_hidden` is set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TapLayout {
+    /// Visit indices whose input hidden state is recorded, in output order.
     pub visits: Vec<usize>,
+    /// Whether to append the final normed hidden state.
     pub final_hidden: bool,
 }
 
@@ -125,6 +134,7 @@ fn check_len(name: &str, len: usize, want: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// CUDA entry points for verify acceptance, feature taps, and cache rollback.
 #[derive(Debug)]
 pub struct Spec {
     copy_tap: CudaFunction,
@@ -150,6 +160,11 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// Loads the speculation kernels for this CUDA context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "spec", cubin!("spec"))?;
         let f = |name: &str| module.load_function(name);

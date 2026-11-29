@@ -19,10 +19,10 @@ use cudarc::{
 /// The target the kernels are compiled for, `SIPHON_CUDA_ARCH` at build time.
 const KERNEL_ARCH: &str = env!("SIPHON_CUDA_ARCH");
 
-/// Whether the kernels have the block-scaled MMA (`mma.sync ... block_scale`), which only
-/// `sm_120a` has. The `sm_89` build for the RTX 4090 lacks it, so it refuses the prefill
-/// options that need it: FP8 global attention, quantized or FP8 expert activations and FP8
-/// dense products.
+/// Whether this build supports the block-scaled tensor-core instructions used on Blackwell.
+///
+/// The RTX 4090 build uses separate kernels for supported FP8 products. Native FP4
+/// prefill attention and block-scaled expert activations require the Blackwell build.
 pub const BLOCK_SCALED_MMA: bool = !cfg!(sm89);
 
 /// One CUDA device and the stream every op launches on.
@@ -30,6 +30,8 @@ pub const BLOCK_SCALED_MMA: bool = !cfg!(sm89);
 /// All work runs on that one stream, so cudarc's per-buffer events, which order work
 /// across streams, are turned off. They would also break CUDA graph capture: a captured
 /// stream cannot wait on an event recorded outside the capture.
+/// Use [`Self::stream`] for operations on model buffers, or synchronize access
+/// explicitly before sharing those buffers with another stream.
 #[derive(Debug)]
 pub struct Gpu {
     ctx: Arc<CudaContext>,
@@ -37,6 +39,12 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    /// Opens the CUDA device at the given zero-based ordinal and creates its inference stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA device or stream cannot be opened, or if the device's
+    /// compute capability differs from the architecture selected at build time.
     pub fn new(ordinal: usize) -> anyhow::Result<Self> {
         let ctx =
             CudaContext::new(ordinal).with_context(|| format!("opening CUDA device {ordinal}"))?;
@@ -60,7 +68,11 @@ impl Gpu {
         Ok(Self { ctx, stream })
     }
 
-    /// The device's streaming multiprocessors.
+    /// Reads the number of streaming multiprocessors on this device.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver cannot read the device attribute.
     pub fn sms(&self) -> anyhow::Result<usize> {
         let sms = self
             .ctx
@@ -68,11 +80,13 @@ impl Gpu {
         Ok(usize::try_from(sms)?)
     }
 
+    /// The driver context used for allocations and kernel loading on this device.
     #[must_use]
     pub fn context(&self) -> &Arc<CudaContext> {
         &self.ctx
     }
 
+    /// The stream that orders this device's inference work and buffer accesses.
     #[must_use]
     pub fn stream(&self) -> &Arc<CudaStream> {
         &self.stream
@@ -164,6 +178,10 @@ pub struct HostMapped<T> {
 impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
     /// Copies `values` into new page-locked, write-combined host memory mapped into the
     /// device's address space.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the host allocation or the CUDA address mapping fails.
     pub fn new(stream: &Arc<CudaStream>, values: &[T]) -> anyhow::Result<Self> {
         let ctx = stream.context();
         // SAFETY: every element is written below before any kernel reads it.
@@ -515,17 +533,21 @@ pub(crate) fn sync_event(stream: &CudaStream) -> anyhow::Result<CudaEvent> {
 pub struct MemoryUse {
     /// Free on the device, for every process.
     pub free: usize,
+    /// Total memory on the CUDA device.
     pub total: usize,
-    /// In this process's live buffers, now and at most so far.
+    /// Memory in live allocations from this process's default CUDA pool.
     pub pool_used: usize,
+    /// High-water mark of memory used by live pool allocations.
     pub pool_used_peak: usize,
-    /// Held by the pool from the driver, its rounding included, now and at most so far.
+    /// Memory held by the pool from the driver, including allocation rounding.
     pub pool_reserved: usize,
+    /// High-water mark of memory reserved by the pool.
     pub pool_reserved_peak: usize,
 }
 
 /// Device memory a launcher reads: a whole buffer or a view of rows of one.
 pub trait DeviceIn<T> {
+    /// Borrows the readable range without copying device memory.
     fn view(&self) -> CudaView<'_, T>;
 }
 
@@ -543,6 +565,7 @@ impl<T> DeviceIn<T> for CudaView<'_, T> {
 
 /// Device memory a launcher writes: a whole buffer or a view of rows of one.
 pub trait DeviceOut<T> {
+    /// Mutably borrows the writable range without copying device memory.
     fn view_mut(&mut self) -> CudaViewMut<'_, T>;
 }
 

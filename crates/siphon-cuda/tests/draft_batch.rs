@@ -78,7 +78,10 @@ fn capture_tokens() -> anyhow::Result<Vec<u32>> {
 /// Every generated token must match single-sequence `Model::verify` bit-for-bit.
 #[test]
 #[ignore = "needs the checkpoint, SIPHON_DFLASH (DFlash 2), and a GPU"]
-#[expect(clippy::too_many_lines, reason = "end-to-end batched DFlash 2 graph replay test")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end batched DFlash 2 graph replay test"
+)]
 fn batch_dflash2_graph_permutations_and_recapture() -> anyhow::Result<()> {
     let Some(dflash_dir) = env::var_os("SIPHON_DFLASH") else {
         println!("SIPHON_DFLASH is not set; skipped");
@@ -107,7 +110,10 @@ fn batch_dflash2_graph_permutations_and_recapture() -> anyhow::Result<()> {
         CAPACITY,
         &DraftOptions::fast(),
     )?;
-    ensure!(draft.is_dflash2(), "SIPHON_DFLASH must be a DFlash 2 drafter");
+    ensure!(
+        draft.is_dflash2(),
+        "SIPHON_DFLASH must be a DFlash 2 drafter"
+    );
     let stream = Arc::clone(model.stream());
     let linear = Linear::load(stream.context())?;
     let tokens = capture_tokens()?;
@@ -126,8 +132,11 @@ fn batch_dflash2_graph_permutations_and_recapture() -> anyhow::Result<()> {
     for &(first, len, sampling) in &specs {
         model.reset()?;
         model.set_sampling(sampling);
-        let mut tok =
-            model.prefill(&tokens[first..first + len], DEFAULT_PREFILL_CHUNK, PrefillLogits::Last)?;
+        let mut tok = model.prefill(
+            &tokens[first..first + len],
+            DEFAULT_PREFILL_CHUNK,
+            PrefillLogits::Last,
+        )?;
         let mut seq = vec![tok];
         while seq.len() <= gen_tokens {
             let v = model.verify(VerifyTokens::Host(&[tok]), Accept::Rows(1))?;
@@ -361,9 +370,7 @@ fn encode_controls(positions: &[usize]) -> anyhow::Result<Vec<i32>> {
 /// cancellation where ULP spacing shrinks toward subnormals).
 fn assert_batch_bf16_parity(label: &str, got: &[bf16], want: &[bf16], max_ulps: u32) {
     assert_eq!(got.len(), want.len(), "{label}: length mismatch");
-    let largest = want
-        .iter()
-        .fold(0.0f32, |m, v| m.max(v.to_f32().abs()));
+    let largest = want.iter().fold(0.0f32, |m, v| m.max(v.to_f32().abs()));
     let near_zero_atol = largest * 2f32.powi(-15);
     let mut worst_ulp = 0u32;
     let mut worst_abs = 0.0f32;
@@ -401,12 +408,24 @@ fn batch_attention_splits_policy_and_vram_savings() {
     for slots in [128usize, 170, 188] {
         // Large batches B = 16, 32 dispatch fused single-split no-combine (`splits == 1`).
         assert_eq!(
-            batch_attention_splits(slots, 16, SLOTS, DFLASH2_MAX_SPLITS, DraftBatchSplitMode::Adaptive),
+            batch_attention_splits(
+                slots,
+                16,
+                SLOTS,
+                DFLASH2_MAX_SPLITS,
+                DraftBatchSplitMode::Adaptive
+            ),
             1,
             "slots={slots} B=16 should use nosplit"
         );
         assert_eq!(
-            batch_attention_splits(slots, 32, SLOTS, DFLASH2_MAX_SPLITS, DraftBatchSplitMode::Adaptive),
+            batch_attention_splits(
+                slots,
+                32,
+                SLOTS,
+                DFLASH2_MAX_SPLITS,
+                DraftBatchSplitMode::Adaptive
+            ),
             1,
             "slots={slots} B=32 should use nosplit"
         );
@@ -430,16 +449,34 @@ fn batch_attention_splits_policy_and_vram_savings() {
         }
         // Very short max_keys (<= 128) collapses straight to nosplit even at B = 1.
         assert_eq!(
-            batch_attention_splits(slots, 1, 128, DFLASH2_MAX_SPLITS, DraftBatchSplitMode::Adaptive),
+            batch_attention_splits(
+                slots,
+                1,
+                128,
+                DFLASH2_MAX_SPLITS,
+                DraftBatchSplitMode::Adaptive
+            ),
             1
         );
         assert_eq!(
-            batch_attention_splits(slots, 1, 64, DFLASH2_MAX_SPLITS, DraftBatchSplitMode::Adaptive),
+            batch_attention_splits(
+                slots,
+                1,
+                64,
+                DFLASH2_MAX_SPLITS,
+                DraftBatchSplitMode::Adaptive
+            ),
             1
         );
         // Reference mode always picks 17 splits for full DFlash 2 window.
         assert_eq!(
-            batch_attention_splits(slots, 32, SLOTS, DFLASH2_MAX_SPLITS, DraftBatchSplitMode::Reference),
+            batch_attention_splits(
+                slots,
+                32,
+                SLOTS,
+                DFLASH2_MAX_SPLITS,
+                DraftBatchSplitMode::Reference
+            ),
             DFLASH2_MAX_SPLITS
         );
 
@@ -525,9 +562,7 @@ fn check_parity_for_format(
 
     for seqs in [1usize, 2, 4, 8, 16, 32] {
         let cache_table = build_cache_table(stream, &caches[..seqs], DFLASH2_LAYERS)?;
-        let positions: Vec<usize> = (0..seqs)
-            .map(|s| POS_POOL[s % POS_POOL.len()])
-            .collect();
+        let positions: Vec<usize> = (0..seqs).map(|s| POS_POOL[s % POS_POOL.len()]).collect();
         let controls = stream.clone_htod(&encode_controls(&positions)?)?;
         let q_len = seqs * BLOCK * Q_WIDTH;
         let q = stream.clone_htod(&pseudo_random_bf16(
@@ -627,7 +662,13 @@ fn attention_g4_batch_adaptive_and_nosplit_parity() -> anyhow::Result<()> {
     );
 
     for fp8 in [false, true] {
-        check_parity_for_format(stream, &kernels, fp8, &mut ref_scratch, &mut adaptive_scratch)?;
+        check_parity_for_format(
+            stream,
+            &kernels,
+            fp8,
+            &mut ref_scratch,
+            &mut adaptive_scratch,
+        )?;
     }
     Ok(())
 }
@@ -710,7 +751,12 @@ fn attention_g4_batch_cuda_graph_replay() -> anyhow::Result<()> {
                 DraftBatchSplitMode::Reference,
             )?;
             let want = stream.clone_dtoh(&out_ref)?;
-            assert_batch_bf16_parity(&format!("graph fp8 B={seqs:2} round={round}"), &got, &want, 2);
+            assert_batch_bf16_parity(
+                &format!("graph fp8 B={seqs:2} round={round}"),
+                &got,
+                &want,
+                2,
+            );
         }
     }
     Ok(())

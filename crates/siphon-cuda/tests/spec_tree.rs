@@ -130,7 +130,10 @@ fn tree_single_branch_matches_linear() -> anyhow::Result<()> {
     let vocab = model.config().unpadded_vocab_size;
 
     for &prefix in &PREFIXES {
-        ensure!(tokens.len() > prefix + ROWS, "capture too short for {prefix}");
+        ensure!(
+            tokens.len() > prefix + ROWS,
+            "capture too short for {prefix}"
+        );
         let saved = prefill_state(&mut model, &tokens[..prefix])?;
         let chunk = &tokens[prefix..prefix + ROWS];
         for m in 1..=ROWS {
@@ -418,10 +421,13 @@ fn tree_speculation_greedy_and_sampled() -> anyhow::Result<()> {
 /// plain `Model::step`, z < 4.5, with active tree rounds and secondary branch wins).
 #[test]
 #[ignore = "needs the checkpoint (SIPHON_MODEL), DFlash 2 (SIPHON_DFLASH), and ~21 GB GPU memory"]
-#[expect(clippy::too_many_lines, reason = "1,000-seed chi-square verification across two sampling settings")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "1,000-seed chi-square verification across two sampling settings"
+)]
 fn tree_speculation_beta_lossless_distribution() -> anyhow::Result<()> {
-    use std::collections::HashMap;
     use siphon_cuda::{ops::attention::KvFormat, weights::WeightFormat};
+    use std::collections::HashMap;
     const DRAWN: usize = 4;
 
     let dflash_dir = env::var_os("SIPHON_DFLASH")
@@ -433,8 +439,8 @@ fn tree_speculation_beta_lossless_distribution() -> anyhow::Result<()> {
         PathBuf::from,
     );
     let readme_path = cap_dir.join("regex-readme-chunked.safetensors");
-    let bytes = fs::read(&readme_path)
-        .with_context(|| format!("reading {}", readme_path.display()))?;
+    let bytes =
+        fs::read(&readme_path).with_context(|| format!("reading {}", readme_path.display()))?;
     let tensors = SafeTensors::deserialize(&bytes)?;
     let view = tensors.tensor("tokens")?;
     ensure!(view.dtype() == Dtype::I32, "tokens are {:?}", view.dtype());
@@ -574,7 +580,8 @@ fn tree_speculation_beta_lossless_distribution() -> anyhow::Result<()> {
         model.set_spec_beta(Some(1.0))?;
         speculator.set_spec_tree(SpecTreeConfig::two_branch())?;
         let mut tree_seqs = Vec::with_capacity(usize::try_from(seeds)?);
-        let (mut rounds, mut emitted, mut tree_rounds, mut secondary_wins) = (0usize, 0usize, 0usize, 0usize);
+        let (mut rounds, mut emitted, mut tree_rounds, mut secondary_wins) =
+            (0usize, 0usize, 0usize, 0usize);
         for seed in 0..seeds {
             let sampling = make_s(4, seed)?;
             model.set_sampling(sampling);

@@ -22,7 +22,9 @@ pub struct Checkpoint {
 /// Location and layout of one stored tensor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorEntry {
+    /// Element type recorded in the safetensors header.
     pub dtype: Dtype,
+    /// Tensor dimension lengths in storage order.
     pub shape: Vec<usize>,
     file: usize,
     bytes: Range<usize>,
@@ -38,6 +40,13 @@ impl TensorEntry {
 
 impl Checkpoint {
     /// Maps every `*.safetensors` file in `dir` and indexes its tensors.
+    ///
+    /// The mapped files must remain unchanged until the checkpoint is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no safetensors files are found, a directory entry or file
+    /// cannot be read or mapped, a header is invalid, or a tensor name appears twice.
     pub fn open(dir: impl AsRef<Path>) -> anyhow::Result<Self> {
         let dir = dir.as_ref();
         let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -85,18 +94,27 @@ impl Checkpoint {
             .map(|(name, entry)| (name.as_str(), entry))
     }
 
+    /// Looks up the tensor with the exact stored name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&TensorEntry> {
         self.tensors.get(name)
     }
 
-    /// Raw stored bytes of `entry`, borrowed from the mapping.
+    /// Borrows the stored bytes of an entry obtained from this checkpoint.
+    ///
+    /// # Panics
+    ///
+    /// May panic if the entry came from a different checkpoint.
     #[must_use]
     pub fn bytes(&self, entry: &TensorEntry) -> &[u8] {
         &self.files[entry.file].1[entry.bytes.clone()]
     }
 
-    /// Path of the file that stores `entry`.
+    /// Returns the path that backs an entry obtained from this checkpoint.
+    ///
+    /// # Panics
+    ///
+    /// May panic if the entry came from a different checkpoint.
     #[must_use]
     pub fn file_path(&self, entry: &TensorEntry) -> &Path {
         &self.files[entry.file].0

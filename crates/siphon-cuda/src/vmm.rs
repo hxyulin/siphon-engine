@@ -28,6 +28,10 @@ fn properties(device: i32) -> sys::CUmemAllocationProp {
 }
 
 /// The device's allocation granularities in bytes: the minimum and the recommended.
+///
+/// # Errors
+///
+/// Returns an error if the context cannot be bound or CUDA cannot query either value.
 pub fn granularity(ctx: &Arc<CudaContext>) -> anyhow::Result<(usize, usize)> {
     ctx.bind_to_thread()?;
     let prop = properties(ctx.cu_device());
@@ -108,6 +112,14 @@ pub struct Page {
     pool: Arc<PoolShared>,
 }
 
+impl std::fmt::Debug for Page {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Page")
+            .field("bytes", &self.pool.page)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for Page {
     fn drop(&mut self) {
         self.pool.free().push(self.handle);
@@ -116,12 +128,21 @@ impl Drop for Page {
 
 impl PagePool {
     /// Creates `pages` pages of the device's minimum granularity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA cannot query the granularity or allocate the pages.
     pub fn new(ctx: &Arc<CudaContext>, pages: usize) -> anyhow::Result<Self> {
         let (page, _) = granularity(ctx)?;
         Self::with_page(ctx, pages, page)
     }
 
     /// Creates `pages` pages of `page` bytes, a multiple of the granularity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the page size is zero or misaligned, or if CUDA cannot
+    /// query the granularity or allocate the requested pages.
     pub fn with_page(ctx: &Arc<CudaContext>, pages: usize, page: usize) -> anyhow::Result<Self> {
         let (min, _) = granularity(ctx)?;
         ensure!(
@@ -158,16 +179,19 @@ impl PagePool {
         Ok(Self(shared(free)))
     }
 
+    /// Bytes in each physical page.
     #[must_use]
     pub fn page_bytes(&self) -> usize {
         self.0.page
     }
 
+    /// Total number of physical pages in the pool, including pages in use.
     #[must_use]
     pub fn total_pages(&self) -> usize {
         self.0.total
     }
 
+    /// Number of available pages at the time of the query.
     #[must_use]
     pub fn free_pages(&self) -> usize {
         self.0.free().len()
@@ -208,10 +232,18 @@ impl std::fmt::Debug for Pooled {
 
 impl Pooled {
     /// Reserves virtual addresses for `bytes`, rounded up to whole pages, with none mapped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the rounded size overflows or CUDA cannot bind the context
+    /// or reserve the address range.
     pub fn reserve(pool: &PagePool, bytes: usize) -> anyhow::Result<Self> {
         let ctx = &pool.0.ctx;
         ctx.bind_to_thread()?;
-        let reserved = bytes.max(1).next_multiple_of(pool.0.page);
+        let reserved = bytes
+            .max(1)
+            .checked_next_multiple_of(pool.0.page)
+            .context("virtual memory reservation size overflow")?;
         let mut base = 0;
         // SAFETY: the call writes the reserved range's start to `base`.
         unsafe { sys::cuMemAddressReserve(&raw mut base, reserved, pool.0.page, 0, 0) }
@@ -225,22 +257,25 @@ impl Pooled {
         })
     }
 
-    /// The buffer's device address.
+    /// The fixed device address of the reservation, valid for access only in mapped pages.
     #[must_use]
     pub fn ptr(&self) -> u64 {
         self.base
     }
 
+    /// Size of the entire virtual reservation in bytes, rounded up to whole pages.
     #[must_use]
     pub fn reserved_bytes(&self) -> usize {
         self.reserved
     }
 
+    /// Bytes currently backed by physical pages at the start of the reservation.
     #[must_use]
     pub fn mapped_bytes(&self) -> usize {
         self.pages.len() * self.pool.0.page
     }
 
+    /// Bytes in each page of the associated pool.
     #[must_use]
     pub fn page_bytes(&self) -> usize {
         self.pool.0.page
@@ -270,6 +305,12 @@ impl Pooled {
     /// Maps pages until at least the first `bytes` (at most the reserved size) are backed,
     /// without zeroing the newly mapped pages. Returns the number of newly mapped bytes.
     /// Fails, mapping nothing, if the pool lacks them.
+    ///
+    /// Initialize newly mapped bytes before reading them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pool has too few pages or CUDA rejects a mapping.
     pub fn map_to_uninit(&mut self, bytes: usize) -> anyhow::Result<usize> {
         let more = self.pages_to(bytes);
         if more == 0 {
@@ -292,6 +333,10 @@ impl Pooled {
 
     /// Maps pages until at least the first `bytes` (at most the reserved size) are backed,
     /// and zeroes the new pages on `stream`. Fails, mapping nothing, if the pool lacks them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if mapping fails or CUDA cannot queue the initialization.
     pub fn map_to(&mut self, bytes: usize, stream: &CudaStream) -> anyhow::Result<()> {
         let start = self.mapped_bytes();
         let added = self.map_to_uninit(bytes)?;
@@ -308,6 +353,10 @@ impl Pooled {
 
     /// Zeroes every currently mapped byte of this reservation in one async memset on
     /// `stream`. Does nothing when no pages are mapped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA cannot queue the initialization.
     pub fn zero_mapped(&self, stream: &CudaStream) -> anyhow::Result<()> {
         let mapped = self.mapped_bytes();
         if mapped == 0 {
@@ -322,6 +371,13 @@ impl Pooled {
 
     /// Maps `pages`, which other buffers may map too, after the mapped ones, without
     /// zeroing them.
+    ///
+    /// The pages must have the reservation's page size. Writes to shared pages are
+    /// visible to their other mappings, so order accesses across streams explicitly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pages exceed the reservation or CUDA rejects a mapping.
     pub fn map_shared(&mut self, pages: &[Arc<Page>]) -> anyhow::Result<()> {
         self.map_pages(pages.to_vec())
     }
@@ -368,6 +424,10 @@ impl Pooled {
 
     /// Unmaps every page past the first `bytes`, rounded up to a page, in one contiguous
     /// `cuMemUnmap` call. Queued work must not touch them any more.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA cannot bind the context or unmap the range.
     pub fn unmap_from(&mut self, bytes: usize) -> anyhow::Result<()> {
         let keep = bytes.div_ceil(self.pool.0.page).min(self.pages.len());
         if keep == self.pages.len() {

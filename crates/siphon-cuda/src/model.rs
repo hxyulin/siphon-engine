@@ -2998,7 +2998,11 @@ impl Ctx {
     )]
     #[expect(
         clippy::too_many_arguments,
-        reason = "layer state, temps, position, weights, inputs and wide dispatch flag"
+        reason = "layer state, temps, position, weights, inputs and dispatch flags"
+    )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "sliding, wide_fp4, use_mega, and short_ctx select attention graph paths"
     )]
     fn attention(
         &self,

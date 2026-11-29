@@ -193,9 +193,8 @@ impl PrefixHashes {
         if len == 0 || len > tokens.len() {
             return None;
         }
-        if self.chunk > 0 {
-            let full = len / self.chunk;
-            let rem = len % self.chunk;
+        if let Some(full) = len.checked_div(self.chunk) {
+            let rem = len - full * self.chunk;
             if rem == 0
                 && let Some(h) = self.hash_at_chunks(full)
             {

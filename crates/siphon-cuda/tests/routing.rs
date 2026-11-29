@@ -1470,7 +1470,8 @@ fn depth_attention_rows_conv_residual_batch_matches_unfused() -> anyhow::Result<
         let states_dev = stream.clone_htod(&table)?;
 
         for nb in [1usize, 3, 5] {
-            let blocks = stream.clone_htod(&pseudo_random(nb * rows * HIDDEN, 730 + nb as u32, 1.0))?;
+            let blocks =
+                stream.clone_htod(&pseudo_random(nb * rows * HIDDEN, 730 + nb as u32, 1.0))?;
             let queries = stream.clone_htod(&pseudo_random(HIDDEN, 740, 1.0))?;
 
             let mut residual_want = stream.alloc_zeros::<f32>(rows * HIDDEN)?;
@@ -1495,7 +1496,12 @@ fn depth_attention_rows_conv_residual_batch_matches_unfused() -> anyhow::Result<
                     queries: &queries,
                     out: Some(out_want.as_view_mut()),
                     probs: None,
-                    dests: [Some(norm_dest(&mut dst_want, Some(&norm_weight))), None, None, None],
+                    dests: [
+                        Some(norm_dest(&mut dst_want, Some(&norm_weight))),
+                        None,
+                        None,
+                        None,
+                    ],
                     dst_stride: HIDDEN,
                     rows,
                 },
@@ -1521,7 +1527,12 @@ fn depth_attention_rows_conv_residual_batch_matches_unfused() -> anyhow::Result<
                     queries: &queries,
                     out: Some(out_got.as_view_mut()),
                     probs: None,
-                    dests: [Some(norm_dest(&mut dst_got, Some(&norm_weight))), None, None, None],
+                    dests: [
+                        Some(norm_dest(&mut dst_got, Some(&norm_weight))),
+                        None,
+                        None,
+                        None,
+                    ],
                     dst_stride: HIDDEN,
                     rows,
                 },

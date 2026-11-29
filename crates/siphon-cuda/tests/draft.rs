@@ -622,7 +622,10 @@ fn batch_helper_kernels_exact() -> anyhow::Result<()> {
 ///   `nvfp4-backbone` and `nvfp4` produces bit-identical draft tokens to single-stream.
 #[test]
 #[ignore = "needs SIPHON_MODEL, SIPHON_DFLASH (DFlash 2), and a GPU"]
-#[expect(clippy::too_many_lines, reason = "end-to-end NVFP4 vs FP8 DFlash 2 parity test")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end NVFP4 vs FP8 DFlash 2 parity test"
+)]
 fn dflash2_nvfp4_parity_with_fp8() -> anyhow::Result<()> {
     use std::{env, path::PathBuf};
 
@@ -674,7 +677,10 @@ fn dflash2_nvfp4_parity_with_fp8() -> anyhow::Result<()> {
     ensure!(nvfp4_bb_opts.nvfp4_backbone && !nvfp4_bb_opts.fp8_backbone && nvfp4_bb_opts.fp8_head);
 
     let mut fp8_draft = load_draft(&mut model, &checkpoint, source, capacity, &fp8_opts)?;
-    ensure!(fp8_draft.is_dflash2(), "SIPHON_DFLASH must be a DFlash 2 drafter");
+    ensure!(
+        fp8_draft.is_dflash2(),
+        "SIPHON_DFLASH must be a DFlash 2 drafter"
+    );
     let layout = fp8_draft.tap_layout();
     let row_len = layout.len() * HIDDEN;
     let mut host_taps = vec![bf16::ZERO; prompt.len() * row_len];
@@ -793,7 +799,10 @@ fn dflash2_nvfp4_parity_with_fp8() -> anyhow::Result<()> {
         fp8_ids.len(),
         100.0 * draft_agree_rate
     );
-    ensure!(cosine >= 0.98, "NVFP4 draft logit cosine {cosine:.5} < 0.98");
+    ensure!(
+        cosine >= 0.98,
+        "NVFP4 draft logit cosine {cosine:.5} < 0.98"
+    );
     ensure!(
         base_top1_rate >= 0.70,
         "NVFP4 draft base top-1 agreement {base_top1_rate:.3} < 0.70"

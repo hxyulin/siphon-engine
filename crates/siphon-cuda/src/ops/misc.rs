@@ -63,8 +63,11 @@ const ARGMAX_WIDE_BLOCKS: usize = 256;
 /// One gate of [`Misc::message_gate_out`]: its forget and gain weights, and optionally the
 /// weight of the norm after it and the normalized output.
 pub struct GateSlot<'a> {
+    /// Forget projection weight, BF16 `[2304, 64]`.
     pub forget: &'a CudaSlice<bf16>,
+    /// Gain projection weight, BF16 `[2304, 64]`.
     pub gain: &'a CudaSlice<bf16>,
+    /// Optional trailing RMS normalization weight and BF16 destination.
     pub norm: Option<(&'a CudaSlice<bf16>, CudaViewMut<'a, bf16>)>,
 }
 
@@ -75,11 +78,14 @@ pub struct GateStep<'a> {
     pub down_weight: Option<&'a CudaSlice<bf16>>,
     /// The normalized state and message side by side, BF16 `[4608]`.
     pub input: CudaView<'a, bf16>,
+    /// Forget projection weight, BF16 `[2304, 64]`.
     pub forget: &'a CudaSlice<bf16>,
+    /// Gain projection weight, BF16 `[2304, 64]`.
     pub gain: &'a CudaSlice<bf16>,
     /// FP8 copies of the down, forget and gain weights, which the gate then reads instead.
     /// Every gate of a launch has them or none does.
     pub fp8: Option<&'a [Fp8Matrix; 3]>,
+    /// Optional trailing RMS normalization weight and BF16 destination.
     pub norm: Option<(&'a CudaSlice<bf16>, CudaViewMut<'a, bf16>)>,
 }
 
@@ -92,10 +98,12 @@ pub struct GateRowsSlot<'a> {
     pub down_fp8: Option<&'a Fp8Matrix>,
     /// `[2304, 64]` each.
     pub forget: &'a CudaSlice<bf16>,
+    /// Gain projection weight, BF16 `[2304, 64]`.
     pub gain: &'a CudaSlice<bf16>,
     /// The down projection's input: the normalized state and the normalized message, BF16
     /// rows of 2304 with the row strides of [`Misc::message_gate_rows`].
     pub x_state: CudaView<'a, bf16>,
+    /// Normalized message rows with the launch's input stride.
     pub x_message: CudaView<'a, bf16>,
     /// The gate's state, rows `h_stride` apart.
     pub h: CudaView<'a, f32>,
@@ -249,6 +257,11 @@ pub struct ArgmaxScratch {
 }
 
 impl ArgmaxScratch {
+    /// Allocates partial values, indices, and a counter for wide argmax.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocating CUDA scratch fails.
     pub fn new(stream: &Arc<CudaStream>) -> anyhow::Result<Self> {
         Ok(Self {
             vals: stream.alloc_zeros(ARGMAX_WIDE_BLOCKS)?,
@@ -263,8 +276,11 @@ impl ArgmaxScratch {
 /// the `nb` block states of `[rows, 2304]` each, one after another, and the weights of
 /// each row `probs_stride` elements apart. The partial candidate is the `m` argument.
 pub struct MessageMix<'a> {
+    /// Consecutive F32 block states, each with shape `[rows, 2304]`.
     pub blocks: CudaView<'a, f32>,
+    /// F32 weights for the block states followed by the partial candidate.
     pub probs: CudaView<'a, f32>,
+    /// Stride between weight rows, in F32 elements.
     pub probs_stride: usize,
 }
 
@@ -285,8 +301,11 @@ pub type GateNorm<'a> = (&'a CudaSlice<bf16>, &'a mut dyn DeviceOut<bf16>);
 /// BF16 normalized rows (skip when only quantized rows are read downstream) and the
 /// quantized destination.
 pub struct GateNormQuant<'a> {
+    /// RMS normalization weight, BF16 `[2304]`.
     pub weight: &'a CudaSlice<bf16>,
+    /// Optional destination for a BF16 copy of the normalized rows.
     pub normed: Option<CudaViewMut<'a, bf16>>,
+    /// Destination for the quantized normalized rows.
     pub quant: QuantDest<'a>,
 }
 
@@ -298,23 +317,35 @@ pub struct DepthGateSlot<'a> {
     pub down_weight: Option<&'a CudaSlice<bf16>>,
     /// Precomputed normalized message half, BF16 `[2304]`.
     pub input_msg: CudaView<'a, bf16>,
+    /// Forget projection weight, BF16 `[2304, 64]`.
     pub forget: &'a CudaSlice<bf16>,
+    /// Gain projection weight, BF16 `[2304, 64]`.
     pub gain: &'a CudaSlice<bf16>,
     /// FP8 copies of the down, forget and gain weights.
     pub fp8: Option<&'a [Fp8Matrix; 3]>,
+    /// Trailing RMS normalization weight, BF16 `[2304]`.
     pub norm_weight: &'a CudaSlice<bf16>,
+    /// Destination for the normalized BF16 output.
     pub normed: CudaViewMut<'a, bf16>,
 }
 
 /// One slot of [`Misc::message_gate_out_rows_3`].
 pub struct GateOut3Slot<'a> {
+    /// The gate's down projection, BF16 `[rows, 64]`.
     pub down: CudaView<'a, bf16>,
+    /// Forget projection weight, BF16 `[2304, 64]`.
     pub forget: &'a CudaSlice<bf16>,
+    /// Gain projection weight, BF16 `[2304, 64]`.
     pub gain: &'a CudaSlice<bf16>,
+    /// Weights for reconstructing the message, when block states are supplied.
     pub probs: Option<CudaView<'a, f32>>,
+    /// Trailing RMS normalization weight, BF16 `[2304]`.
     pub norm_weight: &'a CudaSlice<bf16>,
+    /// Destination for the normalized BF16 output.
     pub normed: Option<CudaViewMut<'a, bf16>>,
+    /// Destination for quantized activation bytes.
     pub q_values: Option<CudaViewMut<'a, u8>>,
+    /// Destination for quantized block-scale bytes.
     pub q_scales: Option<CudaViewMut<'a, u8>>,
 }
 
@@ -323,8 +354,16 @@ pub enum GateOut3Buffers<'a> {
     /// Sliding layers: all 3 slots share `h` (`[rows, 2304]`) and write to 3 disjoint
     /// `[rows, 2304]` F32 scratch slices (reusing `t.out` + `attention_inputs[mh..3*mh]`).
     Shared {
+        /// Read-only state shared across the gates in each row.
         h: CudaView<'a, f32>,
+        /// One pre-normalization F32 destination per gate.
         out: [CudaViewMut<'a, f32>; GATE_SLOTS],
+    },
+    /// Global layers: `h_and_out` (`[rows, 3, 2304]`, stride `3 * 2304`) holds each slot's
+    /// input `h` and is overwritten in-place element-by-element by each thread with `out`.
+    InPlace {
+        /// Interleaved per-gate state, updated with the pre-normalization output.
+        h_and_out: CudaViewMut<'a, f32>,
     },
 }
 
@@ -344,9 +383,6 @@ pub enum GateOut3BuffersBf16<'a> {
         /// Interleaved per-gate BF16 state, updated with the pre-normalization output.
         h_and_out: CudaViewMut<'a, bf16>,
     },
-    /// Global layers: `h_and_out` (`[rows, 3, 2304]`, stride `3 * 2304`) holds each slot's
-    /// input `h` and is overwritten in-place element-by-element by each thread with `out`.
-    InPlace { h_and_out: CudaViewMut<'a, f32> },
 }
 
 #[repr(C)]
@@ -400,6 +436,7 @@ struct GateNorm3Args {
 /// dispatch (`usize::MAX`) minimizes wave-tail drain across the 36x40 CTA grid on RTX 5090.
 const GATE_STRIP_ROWS: usize = usize::MAX;
 
+/// CUDA entry points for embeddings, message gates, and reductions.
 #[derive(Debug)]
 pub struct Misc {
     message_gate_combine_f32: CudaFunction,
@@ -474,6 +511,11 @@ fn check_len(name: &str, len: usize, want: usize) -> anyhow::Result<()> {
 }
 
 impl Misc {
+    /// Loads the miscellaneous kernels for this CUDA context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "misc", cubin!("misc"))?;
         Ok(Self {
@@ -1749,6 +1791,10 @@ impl Misc {
     /// BF16-state counterpart of [`Self::message_gate_out_rows`] for non-invariant prefill,
     /// tiled in L2-resident [`GATE_STRIP_ROWS`] strips when `norm` is `Some`.
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates buffers and dispatches BF16 message-gate out strips"
+    )]
     pub fn message_gate_out_rows_bf16(
         &self,
         stream: &CudaStream,
@@ -1847,6 +1893,10 @@ impl Misc {
 
         let mut r0 = 0usize;
         while r0 < rows {
+            #[expect(
+                clippy::unnecessary_min_or_max,
+                reason = "GATE_STRIP_ROWS is tunable and currently usize::MAX for full-chunk dispatch"
+            )]
             let strip = (rows - r0).min(GATE_STRIP_ROWS);
             let r0_u64 = r0 as u64;
             // SAFETY: every strip offset stays within the buffers validated above; `out_ptr`
@@ -1911,6 +1961,14 @@ impl Misc {
     /// BF16-state counterpart of [`Self::message_gate_out_rows_quant`] for non-invariant prefill,
     /// tiled in L2-resident [`GATE_STRIP_ROWS`] strips reusing `[0..strip * 2304]` of `out`.
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates buffers and dispatches BF16 message-gate out + quant strips"
+    )]
+    #[expect(
+        clippy::similar_names,
+        reason = "qv/qs/qo mirror quantized value, scale, and outer-scale buffers"
+    )]
     pub fn message_gate_out_rows_quant_bf16(
         &self,
         stream: &CudaStream,
@@ -2003,6 +2061,10 @@ impl Misc {
 
         let mut r0 = 0usize;
         while r0 < rows {
+            #[expect(
+                clippy::unnecessary_min_or_max,
+                reason = "GATE_STRIP_ROWS is tunable and currently usize::MAX for full-chunk dispatch"
+            )]
             let strip = (rows - r0).min(GATE_STRIP_ROWS);
             let r0_u64 = r0 as u64;
             // SAFETY: every strip offset stays within the buffers validated above; `out_ptr`
@@ -2083,6 +2145,10 @@ impl Misc {
         reason = "mirrors the batched kernel signature"
     )]
     #[expect(clippy::too_many_lines, reason = "validates and packs 3 gate slots")]
+    #[expect(
+        clippy::similar_names,
+        reason = "qv_bases/qs_bases mirror quantized value and scale buffers"
+    )]
     pub fn message_gate_out_rows_3_bf16(
         &self,
         stream: &CudaStream,
@@ -2214,6 +2280,10 @@ impl Misc {
 
         let mut r0 = 0usize;
         while r0 < rows {
+            #[expect(
+                clippy::unnecessary_min_or_max,
+                reason = "GATE_STRIP_ROWS is tunable and currently usize::MAX for full-chunk dispatch"
+            )]
             let strip = (rows - r0).min(GATE_STRIP_ROWS);
             let r0_u64 = r0 as u64;
             let mut out_args = GateOut3Args {

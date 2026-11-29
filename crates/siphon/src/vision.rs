@@ -28,8 +28,11 @@ const CHANNELS: usize = 3;
 /// checkpoint's `config.json`, `processor_config.json` and `tokenizer_config.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisionConfig {
+    /// Width of the vision encoder's residual stream.
     pub hidden_size: usize,
+    /// Number of transformer layers in the vision encoder.
     pub num_hidden_layers: usize,
+    /// Number of attention heads per encoder layer.
     pub num_attention_heads: usize,
     /// MLP width: `hidden_size * mlp_ratio`.
     pub intermediate_size: usize,
@@ -39,14 +42,19 @@ pub struct VisionConfig {
     pub merge_size: usize,
     /// Side of the learned position embedding grid.
     pub posemb_grid_size: usize,
+    /// Hidden width of the projector that maps merged patches to text embeddings.
     pub projection_hidden_dim: usize,
+    /// Whether the vision projector's linear layers use bias.
     pub projector_bias: bool,
+    /// Epsilon used by vision layer normalization.
     pub layer_norm_eps: f32,
+    /// Width of the text embeddings produced by the vision projector.
     pub text_hidden_size: usize,
     /// Axial rotary base. `config.json` sets none, so this is Transformers' default.
     pub rope_theta: f32,
-    /// Per-channel mean and std on the 0 to 255 scale, after folding in the rescale factor.
+    /// Per-channel mean on the 0 to 255 scale, after folding in the rescale factor.
     pub mean: [f32; 3],
+    /// Per-channel standard deviation on the same scale as [`Self::mean`].
     pub std: [f32; 3],
     /// `<|unused_200054|>`, repeated once per image token.
     pub image_token_id: u32,
@@ -114,6 +122,11 @@ struct AddedToken {
 
 impl VisionConfig {
     /// Reads the vision settings from the checkpoint folder `model_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any of the configuration files cannot be read or
+    /// [`Self::from_json`] rejects its contents.
     pub fn load(model_dir: &Path) -> anyhow::Result<Self> {
         let read = |name: &str| {
             let path = model_dir.join(name);
@@ -128,6 +141,11 @@ impl VisionConfig {
 
     /// Parses the contents of `config.json`, `processor_config.json` and
     /// `tokenizer_config.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid JSON or a missing required field or added token.
+    /// Also rejects processor settings incompatible with RGB patch normalization.
     #[allow(clippy::cast_sign_loss)]
     pub fn from_json(config: &str, processor: &str, tokenizer: &str) -> anyhow::Result<Self> {
         let v = serde_json::from_str::<ConfigFile>(config)
@@ -225,11 +243,19 @@ impl PreparedImage {
 
 /// Decodes `bytes` (PNG, JPEG, WebP, or the first frame of a GIF) and prepares it, shrinking
 /// it to at most `cfg.max_pixels` pixels.
+///
+/// # Errors
+///
+/// Returns an error for invalid or unsupported image data or a zero pixel limit.
 pub fn prepare(cfg: &VisionConfig, bytes: &[u8]) -> anyhow::Result<PreparedImage> {
     prepare_with_max_pixels(cfg, bytes, cfg.max_pixels)
 }
 
 /// [`prepare`] with an explicit pixel limit instead of `cfg.max_pixels`.
+///
+/// # Errors
+///
+/// Returns an error for invalid or unsupported image data or a zero pixel limit.
 pub fn prepare_with_max_pixels(
     cfg: &VisionConfig,
     bytes: &[u8],

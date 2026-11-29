@@ -18,7 +18,9 @@ use crate::gpu::{cubin, load_module};
 
 /// Width of the tower, heads and head width, `kDim` and `kHeadDim` in the kernels.
 pub const DIM: usize = 1024;
+/// Number of heads in vision tower attention.
 pub const HEADS: usize = 16;
+/// Number of channels per vision attention head.
 pub const HEAD_DIM: usize = 64;
 /// Side of the learned position-embedding grid, `kTable` in the kernels.
 pub const POS_GRID: usize = 32;
@@ -34,6 +36,7 @@ const ELEMENTWISE_THREADS: u32 = 256;
 /// A null device pointer for an absent optional argument.
 const NULL: u64 = 0;
 
+/// CUDA entry points for vision embeddings, attention, and residual updates.
 #[derive(Debug)]
 pub struct Vision {
     f32_to_bf16: CudaFunction,
@@ -48,10 +51,13 @@ pub struct Vision {
 pub struct EmbedWeights<'a> {
     /// The resampled learned positions' table, `[32 * 32, 1024]`.
     pub table: &'a CudaSlice<bf16>,
+    /// Learned class-token embedding, BF16 `[1024]`.
     pub class: &'a CudaSlice<bf16>,
+    /// Learned class-token positional embedding, BF16 `[1024]`.
     pub class_position: &'a CudaSlice<bf16>,
     /// The pre-LayerNorm's weight and bias.
     pub norm_weight: &'a CudaSlice<bf16>,
+    /// Bias of the LayerNorm applied after adding positions.
     pub norm_bias: &'a CudaSlice<bf16>,
 }
 
@@ -59,7 +65,9 @@ pub struct EmbedWeights<'a> {
 pub struct Residual<'a> {
     /// The product output, or `None` when it is in the rows of `out`.
     pub delta: Option<CudaView<'a, bf16>>,
+    /// Projection bias added before scaling, BF16 `[1024]`.
     pub bias: &'a CudaSlice<bf16>,
+    /// Per-channel residual scale, BF16 `[1024]`.
     pub gamma: &'a CudaSlice<bf16>,
 }
 
@@ -99,6 +107,11 @@ fn check_grid(grid: [usize; 3], patches: usize) -> anyhow::Result<(i32, i32)> {
 }
 
 impl Vision {
+    /// Loads the vision tower kernels for this CUDA context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "vision", cubin!("vision"))?;
         let f = |name: &str| module.load_function(name);

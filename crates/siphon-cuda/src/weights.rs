@@ -431,6 +431,10 @@ impl Weights {
     ///
     /// Returns an error for missing or incompatible checkpoint tensors, or if CUDA
     /// cannot load a kernel, allocate memory, upload weights, or quantize them.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "streams layer weights and quantizes dense, expert, and LM-head tensors"
+    )]
     pub fn load_with_options(
         checkpoint: &Checkpoint,
         config: &TextConfig,

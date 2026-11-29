@@ -99,6 +99,10 @@ pub const HEAD_BUCKET: usize = 1024;
 
 /// Validates a configured shortlist ranked-token budget: a multiple of [`HEAD_BUCKET`] in
 /// `HEAD_BUCKET..=SHORTLIST_ROWS`.
+///
+/// # Errors
+///
+/// Returns an error when the budget is outside that range or misses a bucket boundary.
 pub fn validate_shortlist_rows(n: usize) -> anyhow::Result<usize> {
     ensure!(
         (HEAD_BUCKET..=SHORTLIST_ROWS).contains(&n) && n.is_multiple_of(HEAD_BUCKET),
@@ -109,6 +113,10 @@ pub fn validate_shortlist_rows(n: usize) -> anyhow::Result<usize> {
 
 /// Validates a configured shortlist context-token budget: a multiple of [`HEAD_BUCKET`] in
 /// `0..=CONTEXT_ROWS`.
+///
+/// # Errors
+///
+/// Returns an error when the budget exceeds [`CONTEXT_ROWS`] or misses a bucket boundary.
 pub fn validate_context_rows(n: usize) -> anyhow::Result<usize> {
     ensure!(
         n <= CONTEXT_ROWS && n.is_multiple_of(HEAD_BUCKET),
@@ -378,6 +386,10 @@ pub fn counted_ranking() -> Vec<u32> {
 
 /// Reads a token ranking for [`DraftOptions::shortlist`]: little-endian u32 token ids,
 /// most frequent first, as [`counted_ranking`]'s file or Ingine's `draft_shortlist.bin`.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or ends with a partial token ID.
 pub fn read_ranking(path: &std::path::Path) -> anyhow::Result<Vec<u32>> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     ensure!(bytes.len() % 4 == 0, "the ranking is not whole u32s");
@@ -418,6 +430,11 @@ pub fn rope_inv_freq_theta(theta: f64) -> Vec<f32> {
 }
 
 /// The draft's weights, its LM-head fold, its cache and its scratch buffers.
+///
+/// To pair a draft with a target model, start with [`crate::spec::load_draft`], which
+/// configures the target to record the feature taps the draft expects. For standalone
+/// drafting, [`Self::commit`] records target taps and [`Self::round`] proposes tokens for
+/// the next position. Keep the CUDA stream, buffers, and shared weights on one device.
 pub struct Draft {
     kernels: DraftKernels,
     linear_rows: LinearRows,
@@ -1151,6 +1168,11 @@ impl Draft {
     /// Uploads the fold and allocates the cache and scratch. The global layer's cache holds
     /// `capacity` positions, 4 KiB each (2 KiB with [`DraftOptions::fp8_kv`]); the local
     /// layers' rings hold 1032.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the shared LM head or checkpoint is incompatible, or CUDA
+    /// initialization fails.
     pub fn new(
         stream: &Arc<CudaStream>,
         config: &TextConfig,
@@ -1169,6 +1191,11 @@ impl Draft {
     }
 
     /// [`Self::new`] with the approximations in `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incompatible options or weights, or if CUDA initialization
+    /// or quantizing the requested weights fails.
     pub fn with_options(
         stream: &Arc<CudaStream>,
         config: &TextConfig,
@@ -2210,6 +2237,11 @@ impl Draft {
     /// hidden state, and the last row's taps also become the Markov head's context for the
     /// round anchored right after it. `start` may go back to rewrite positions, but
     /// must not skip any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tap buffer is empty or contains partial rows, the
+    /// write skips a position or exceeds capacity, or a CUDA operation fails.
     pub fn commit(
         &mut self,
         stream: &CudaStream,
@@ -2419,6 +2451,11 @@ impl Draft {
     /// Runs one round anchored at the token in `anchor` (one I32 on the device) at position
     /// [`Self::committed`]: the block forward, the base logits and the 7 greedy Markov
     /// steps. The ids land in [`Self::draft_ids`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there are no committed positions, the block exceeds the
+    /// draft's capacity, or a CUDA operation fails.
     pub fn round(
         &mut self,
         stream: &CudaStream,
@@ -2448,6 +2485,10 @@ impl Draft {
     /// right after them and `steps` Markov steps (1 to 7), which leave `steps` ids in
     /// [`Self::draft_ids`]. Every position comes from device memory. The caller keeps the
     /// block inside the capacity: positions past it are not stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `steps` is outside `1..=STEPS` or a CUDA operation fails.
     pub fn run_round(
         &mut self,
         stream: &CudaStream,
@@ -2466,6 +2507,11 @@ impl Draft {
 
     /// [`Self::run_round`] as a CUDA graph, captured on the first call for each `steps`.
     /// `shared` must be the same tensors on every call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `steps` is outside `1..=STEPS`, the shared LM head changed
+    /// since capture, or CUDA graph capture or launch fails.
     pub fn replay_round(
         &mut self,
         stream: &Arc<CudaStream>,

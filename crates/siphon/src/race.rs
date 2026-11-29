@@ -6,7 +6,7 @@
 //! kept tokens is a draw from the filtered distribution. A coupled draft takes the best
 //! score over its own logits with the same noise.
 //!
-//! [`mix64`], [`draw_key`] and [`unit`] are bit-exact ports. [`race_boost`] takes three
+//! [`mix64`], [`draw_key`] and [`unit()`] are bit-exact ports. [`race_boost`] takes three
 //! logarithms, which the GPU computes with its own `logf` and `log1pf` (within 1 ulp,
 //! not correctly rounded), so it can differ from the kernel's value in the last bits.
 
@@ -62,7 +62,12 @@ pub fn score(logit: f32, inv_t: f32, key: u64, i: u32) -> f32 {
 
 /// The winner of the race over `candidates` (token ids into `logits`) at temperature
 /// `temperature` with `key`: the best [`score`], ties to the smaller id, NaN logits never
-/// winning. `None` without candidates.
+/// winning. Returns `None` when no candidate has a non-NaN logit or an ID cannot fit in
+/// `u32`. Pass a positive, finite temperature.
+///
+/// # Panics
+///
+/// Panics if a candidate ID is outside `logits`.
 #[must_use]
 pub fn pick(
     logits: &[f32],

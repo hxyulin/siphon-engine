@@ -84,6 +84,7 @@ impl Sampling {
         })
     }
 
+    /// Whether token selection takes the argmax and bypasses sampling.
     #[must_use]
     pub fn is_greedy(&self) -> bool {
         self.temperature == 0.0
@@ -143,6 +144,11 @@ impl Drop for SampleBuffers {
 }
 
 impl SampleBuffers {
+    /// Allocates device scratch and pinned staging for up to `rows` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocating CUDA scratch fails.
     pub fn new(stream: &Arc<CudaStream>, rows: usize) -> anyhow::Result<Self> {
         Ok(Self {
             rows,
@@ -199,6 +205,7 @@ impl SampleBuffers {
     }
 }
 
+/// CUDA entry points for filtered sampling and speculative acceptance.
 #[derive(Debug)]
 pub struct Sample {
     prepare: CudaFunction,
@@ -214,6 +221,11 @@ pub struct Sample {
 }
 
 impl Sample {
+    /// Loads the sampling kernels for this CUDA context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         let module = load_module(ctx, "sample", cubin!("sample"))?;
         Ok(Self {
@@ -333,7 +345,10 @@ impl Sample {
     /// columns with 8-wide `uint4` loads and applying `softcap` inline on non-greedy rows)
     /// to `out` (`[rows]`) with the settings in `buffers`. Eliminates the separate
     /// `logit_softcap` pass and F32 `head_capped` buffer.
-    #[expect(clippy::too_many_arguments, reason = "logits, shape, softcap, buffers and output")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "logits, shape, softcap, buffers and output"
+    )]
     pub fn run_bf16(
         &self,
         stream: &CudaStream,
@@ -450,7 +465,10 @@ impl Sample {
             q_probs.view(),
             out.view_mut(),
         );
-        ensure!(n > 0 && stride >= n, "invalid logits shape n={n}, stride={stride}");
+        ensure!(
+            n > 0 && stride >= n,
+            "invalid logits shape n={n}, stride={stride}"
+        );
         ensure!(
             logits.len().is_multiple_of(stride),
             "logits have {} elements, not a multiple of stride {stride}",
@@ -488,8 +506,16 @@ impl Sample {
             "{rows} rows, the buffers hold {}",
             buffers.rows
         );
-        ensure!(tokens.len() == rows, "tokens has {} elements, not {rows}", tokens.len());
-        ensure!(out.len() == rows, "out has {} elements, not {rows}", out.len());
+        ensure!(
+            tokens.len() == rows,
+            "tokens has {} elements, not {rows}",
+            tokens.len()
+        );
+        ensure!(
+            out.len() == rows,
+            "out has {} elements, not {rows}",
+            out.len()
+        );
         let min_cand = seqs * cand_steps_stride * BETA_CAND_K;
         ensure!(
             cand.len() >= min_cand && q_probs.len() >= min_cand,
@@ -583,7 +609,14 @@ impl Sample {
     /// Writes per-row acceptance flags (`1` primary, `2` secondary, `0` rejected/leaf,
     /// `-1` greedy) into `buffers.accept_flags(rows)` and accepted/residual/bonus draws
     /// into `out` (`[rows]`).
-    #[expect(clippy::too_many_arguments, reason = "logits, tree topology, draft dist, beta and buffers")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "logits, tree topology, draft dist, beta and buffers"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates tree buffers and launches beta tree sampling kernel"
+    )]
     pub fn run_beta_tree_bf16(
         &self,
         stream: &CudaStream,
@@ -609,7 +642,10 @@ impl Sample {
             q_probs.view(),
             out.view_mut(),
         );
-        ensure!(n > 0 && stride >= n, "invalid logits shape n={n}, stride={stride}");
+        ensure!(
+            n > 0 && stride >= n,
+            "invalid logits shape n={n}, stride={stride}"
+        );
         ensure!(
             logits.len().is_multiple_of(stride),
             "logits have {} elements, not a multiple of stride {stride}",
@@ -633,14 +669,22 @@ impl Sample {
             "{rows} rows, the buffers hold {}",
             buffers.rows
         );
-        ensure!(tokens.len() == rows, "tokens has {} elements, not {rows}", tokens.len());
+        ensure!(
+            tokens.len() == rows,
+            "tokens has {} elements, not {rows}",
+            tokens.len()
+        );
         ensure!(
             primary_child.len() >= rows && secondary_child.len() >= rows,
             "tree child arrays too small ({}, {}) for {rows} rows",
             primary_child.len(),
             secondary_child.len()
         );
-        ensure!(out.len() == rows, "out has {} elements, not {rows}", out.len());
+        ensure!(
+            out.len() == rows,
+            "out has {} elements, not {rows}",
+            out.len()
+        );
         let min_cand = rows * BETA_CAND_K;
         ensure!(
             cand.len() >= min_cand && q_probs.len() >= min_cand,
