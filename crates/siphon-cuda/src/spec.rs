@@ -2745,12 +2745,9 @@ impl Speculator {
             .copy_from_device(&self.copy_stream, &model.verify_result_device()?)?;
         self.results_copied.record(&self.copy_stream)?;
         if drafts == Drafts::Dspark && matches!(self.width, Width::Adaptive(_)) {
-            self.copy_stream.wait(&self.round_events[slot][2])?;
-            self.pinned_conf.copy_from_device(
-                &self.copy_stream,
-                &self.draft.confidences().slice(..proposals),
-            )?;
-            self.conf_copied.record(&self.copy_stream)?;
+            self.pinned_conf
+                .copy_from_device(&stream, &self.draft.confidences().slice(..proposals))?;
+            self.conf_copied.record(&stream)?;
             self.conf_in_flight = true;
         }
         if drafts == Drafts::Dspark

@@ -521,10 +521,11 @@ impl Model {
             .as_mut()
             .context("the verify buffers are missing")?;
         ensure!(!v.pending, "the last verify's verdict was not read");
-        v.h2d_done.synchronize()?;
         v.tree_active = false;
+        let start_u32 = u32::try_from(start).context("position does not fit the kernels")?;
         match tokens {
             VerifyTokens::Host(t) => {
+                v.h2d_done.synchronize()?;
                 {
                     let dst = v.host_tokens.as_mut_slice();
                     for (slot, &tok) in dst[..m].iter_mut().zip(t) {
@@ -533,20 +534,26 @@ impl Model {
                 }
                 v.host_tokens
                     .copy_to_device(&stream, m, &mut p.tokens.slice_mut(..m))?;
+                v.host_start.as_mut_slice()[0] = start_u32;
+                v.host_start.copy_to_device(&stream, 1, &mut p.start)?;
+                v.host_keep.as_mut_slice()[0] = keep;
+                v.host_keep.copy_to_device(&stream, 1, &mut v.keep)?;
+                v.h2d_done.record(&stream)?;
             }
             VerifyTokens::Drafts(d) => {
-                stream.memcpy_dtod(&v.anchor, &mut p.tokens.slice_mut(..1))?;
-                if m > 1 {
-                    stream.memcpy_dtod(&d, &mut p.tokens.slice_mut(1..m))?;
-                }
+                self.ctx.kernels.spec.prepare_verify(
+                    &stream,
+                    &v.anchor,
+                    (m > 1).then_some(&d),
+                    m,
+                    start_u32,
+                    keep,
+                    &mut p.tokens,
+                    &mut p.start,
+                    &mut v.keep,
+                )?;
             }
         }
-        v.host_start.as_mut_slice()[0] =
-            u32::try_from(start).context("position does not fit the kernels")?;
-        v.host_start.copy_to_device(&stream, 1, &mut p.start)?;
-        v.host_keep.as_mut_slice()[0] = keep;
-        v.host_keep.copy_to_device(&stream, 1, &mut v.keep)?;
-        v.h2d_done.record(&stream)?;
         if let Some(sample) = p.sample.as_mut() {
             // Row j picks the token at position start + j + 1.
             let settings: Vec<(Sampling, usize)> =

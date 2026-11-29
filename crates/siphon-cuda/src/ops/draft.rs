@@ -34,20 +34,32 @@ pub const MAX_BATCH_SEQS: usize = 64;
 const _: () = assert!(MAX_BATCH_SEQS == siphon::memory::MAX_BATCH_SPEC_SEQS);
 /// Fewest keys one attention split takes, a multiple of the kernel's chunk of 32.
 const MIN_KEYS_PER_SPLIT: usize = 128;
+/// Fewest keys one single-sequence DFlash 2 (G=4) TC attention split takes (`kG4MinKeysPerSplit`).
+const G4_MIN_KEYS_PER_SPLIT: usize = 64;
+/// Threads per block of 4-warp `draft_attention_combine[_batch]` (`kCombineThreads` in `draft.cu`).
+const COMBINE_THREADS: u32 = 128;
 /// Blocks of the first argmax pass over the vocabulary in [`DraftKernels::markov_logits`].
 pub const LOGIT_BLOCKS: usize = 148;
 /// Blocks of [`DraftKernels::markov_fold`]: two per SM of the RTX 5090.
 pub const FOLD_BLOCKS: usize = 340;
 /// Partials an [`ArgmaxPartials`] holds.
 const MAX_PARTIALS: usize = 512;
-/// Dynamic shared memory of the block attention with `group` query heads per KV head,
-/// `attention_smem` in the kernel.
+/// Dynamic shared memory of the scalar block attention with `group` query heads per KV head,
+/// `attention_smem` in the kernel (used for `group == 3`).
 const fn attention_smem(group: usize) -> u32 {
     (4 * BLOCK * group * HEAD_DIM
         + 2 * 2 * 32 * (HEAD_DIM + 8)
         + 2 * 2 * 32 * HEAD_DIM
         + 16 * BLOCK * 32) as u32
 }
+/// Threads of the Tensor-Core G=4 block attention (`kTcAttnThreads` in `draft.cu`).
+const TC_ATTN_THREADS: u32 = 128;
+/// Dynamic shared memory of the Tensor-Core G=4 block attention (`kTcAttnSmem` in `draft.cu`).
+const TC_ATTN_SMEM: u32 = 32_768;
+/// Threads per block of `draft_conv` (`kConvThreads` in `draft.cu`; 3 blocks cover 2304 channels).
+const CONV_THREADS: u32 = 96;
+/// Threads per block of `draft_conv_add_rms_norm` and batched conv (`kConvNormThreads` in `draft.cu`).
+const CONV_NORM_THREADS: u32 = 288;
 /// Candidates the DFlash 2 selector keeps per draft row, `kTopK` in the kernel.
 pub const TOP_K: usize = 16;
 /// Values per block of the first top-k pass, `kTopkSpan` in the kernel.
@@ -778,8 +790,8 @@ fn query_attention_batch_slots(
     let sms = usize::try_from(
         ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
     )?;
-    let smem = usize::try_from(attention_smem(MAX_GROUP))?;
-    let threads = (BLOCK * 32) as u32;
+    let smem = usize::try_from(TC_ATTN_SMEM)?;
+    let threads = TC_ATTN_THREADS;
     let per_sm_bf16 = usize::try_from(
         bf16_kernel.occupancy_max_active_blocks_per_multiprocessor(threads, smem, None)?,
     )?;
@@ -801,19 +813,19 @@ impl DraftKernels {
         let attention_g4_batch_fp8 = f("draft_attention_g4_batch_fp8")?;
         let attention_g4_batch_nosplit = f("draft_attention_g4_batch_nosplit")?;
         let attention_g4_batch_nosplit_fp8 = f("draft_attention_g4_batch_nosplit_fp8")?;
-        for (func, group) in [
-            (&attention, GROUP),
-            (&attention_g4, MAX_GROUP),
-            (&attention_g4_fp8, MAX_GROUP),
-            (&attention_fp8, GROUP),
-            (&attention_g4_batch, MAX_GROUP),
-            (&attention_g4_batch_fp8, MAX_GROUP),
-            (&attention_g4_batch_nosplit, MAX_GROUP),
-            (&attention_g4_batch_nosplit_fp8, MAX_GROUP),
+        for (func, smem) in [
+            (&attention, attention_smem(GROUP)),
+            (&attention_fp8, attention_smem(GROUP)),
+            (&attention_g4, TC_ATTN_SMEM),
+            (&attention_g4_fp8, TC_ATTN_SMEM),
+            (&attention_g4_batch, TC_ATTN_SMEM),
+            (&attention_g4_batch_fp8, TC_ATTN_SMEM),
+            (&attention_g4_batch_nosplit, TC_ATTN_SMEM),
+            (&attention_g4_batch_nosplit_fp8, TC_ATTN_SMEM),
         ] {
             func.set_attribute(
                 CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                i32::try_from(attention_smem(group))?,
+                i32::try_from(smem)?,
             )
             .context("raising the shared memory of the block attention")?;
         }
@@ -1222,13 +1234,24 @@ impl DraftKernels {
             }
         };
         // The splits of the largest key count bound the splits of every smaller one.
-        let grid_splits = max_keys
-            .div_ceil(MIN_KEYS_PER_SPLIT)
-            .clamp(1, MAX_ATTENTION_SPLITS);
-        let config = LaunchConfig {
-            grid_dim: (KV_HEADS as u32, u32::try_from(grid_splits)?, 1),
-            block_dim: ((BLOCK * 32) as u32, 1, 1),
-            shared_mem_bytes: attention_smem(group),
+        let min_per = if group == MAX_GROUP {
+            G4_MIN_KEYS_PER_SPLIT
+        } else {
+            MIN_KEYS_PER_SPLIT
+        };
+        let grid_splits = max_keys.div_ceil(min_per).clamp(1, MAX_ATTENTION_SPLITS);
+        let config = if group == MAX_GROUP {
+            LaunchConfig {
+                grid_dim: (KV_HEADS as u32, u32::try_from(grid_splits)?, 1),
+                block_dim: (TC_ATTN_THREADS, 1, 1),
+                shared_mem_bytes: TC_ATTN_SMEM,
+            }
+        } else {
+            LaunchConfig {
+                grid_dim: (KV_HEADS as u32, u32::try_from(grid_splits)?, 1),
+                block_dim: ((BLOCK * 32) as u32, 1, 1),
+                shared_mem_bytes: attention_smem(group),
+            }
         };
         let mut args = KernelArgs::default();
         args.ptr(q, stream)
@@ -1248,18 +1271,12 @@ impl DraftKernels {
             (false, false) => &self.attention_g4,
             (false, true) => &self.attention_g4_fp8,
         };
-        // SAFETY: the arguments match `draft_attention(const bf16*, const void*, const void*,
-        // int, const int*, int, int, int, int, float*, float*)`, `draft_attention_fp8` and
-        // `draft_attention_g4`, picked by the head count of `q` and the cache's element. Every key position maps to a slot below
-        // `slots`; the grid covers the splits of `max_keys` keys, at most
-        // MAX_ATTENTION_SPLITS, which the scratch holds for 4 query heads per KV head, and
-        // blocks past the split count of the actual keys exit. The kernel reads earlier
-        // outputs only after `pdl_wait`.
+        // SAFETY: the arguments match `draft_attention[_fp8]` and `draft_attention_g4[_fp8]`.
         unsafe { args.launch_pdl(stream, attention, config) }?;
 
         let config = LaunchConfig {
             grid_dim: (KV_HEADS as u32, (BLOCK * group) as u32, 1),
-            block_dim: (HEAD_DIM as u32, 1, 1),
+            block_dim: (COMBINE_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
         let mut args = KernelArgs::default();
@@ -1289,10 +1306,12 @@ impl DraftKernels {
         let n = out.len();
         check_len("gate", gate.len(), n)?;
         check_len("up", up.len(), n)?;
-        let blocks = n.div_ceil(256).clamp(1, 1 << 16);
+        // Vectorized path processes 8 BF16 elements (uint4) per thread when n % 8 == 0.
+        let work = if n.is_multiple_of(8) { n / 8 } else { n };
+        let blocks = work.div_ceil(128).clamp(1, 1 << 16);
         let config = LaunchConfig {
             grid_dim: (u32::try_from(blocks)?, 1, 1),
-            block_dim: (256, 1, 1),
+            block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
         let mut args = KernelArgs::default();
@@ -2257,10 +2276,15 @@ impl DraftKernels {
             .i32(i32_arg("side", side)?)
             .ptr(base, stream)
             .ptr_mut(out, stream);
+        let config = LaunchConfig {
+            grid_dim: (BLOCK as u32, 3, 1),
+            block_dim: (CONV_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
         // SAFETY: the arguments match `draft_conv(const bf16*, const bf16*, int, const
-        // bf16*, bf16*)`, with one block per row of the checked buffers. The kernel reads
-        // earlier outputs only after `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.conv, row_config(BLOCK)?) }?;
+        // bf16*, bf16*)`, with 3 blocks of 96 threads per row (8 channels/thread = 2304).
+        // The kernel preloads read-only `base` (`conv_weight`) before `pdl_wait`.
+        unsafe { args.launch_pdl(stream, &self.conv, config) }?;
         Ok(())
     }
 
@@ -2294,10 +2318,16 @@ impl DraftKernels {
             .ptr(weight, stream)
             .ptr_mut(out, stream)
             .f32(eps);
+        let config = LaunchConfig {
+            grid_dim: (BLOCK as u32, 1, 1),
+            block_dim: (CONV_NORM_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
         // SAFETY: the arguments match `draft_conv_add_rms_norm(const bf16*, const bf16*,
-        // const bf16*, bf16*, const bf16*, bf16*, float)`, with one block per row of the
-        // checked buffers. The kernel reads earlier outputs only after `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.conv_add_rms_norm, row_config(BLOCK)?) }?;
+        // const bf16*, bf16*, const bf16*, bf16*, float)`, with 288 threads per row (8
+        // channels/thread = 2304). The kernel preloads read-only `base` and `weight` before
+        // `pdl_wait`.
+        unsafe { args.launch_pdl(stream, &self.conv_add_rms_norm, config) }?;
         Ok(())
     }
 
@@ -2758,10 +2788,11 @@ impl DraftKernels {
         let n = gate.len();
         check_len("up", up.len(), n)?;
         check_len("out", out.len(), n)?;
-        let blocks = n.div_ceil(256).min(1024);
+        let work = if n.is_multiple_of(8) { n / 8 } else { n };
+        let blocks = work.div_ceil(128).clamp(1, 1024);
         let config = LaunchConfig {
-            grid_dim: (u32::try_from(blocks.max(1))?, 1, 1),
-            block_dim: (256, 1, 1),
+            grid_dim: (u32::try_from(blocks)?, 1, 1),
+            block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
         let mut args = KernelArgs::default();
@@ -2954,7 +2985,7 @@ impl DraftKernels {
             .ptr_mut(&mut out, stream);
         let config = LaunchConfig {
             grid_dim: (BLOCK as u32, u32::try_from(seqs)?, 1),
-            block_dim: (ROW_THREADS, 1, 1),
+            block_dim: (CONV_NORM_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
         // SAFETY: matches `draft_conv_batch`.
@@ -2995,7 +3026,7 @@ impl DraftKernels {
             .f32(eps);
         let config = LaunchConfig {
             grid_dim: (BLOCK as u32, u32::try_from(seqs)?, 1),
-            block_dim: (ROW_THREADS, 1, 1),
+            block_dim: (CONV_NORM_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
         // SAFETY: matches `draft_conv_add_rms_norm_batch`.
@@ -3174,8 +3205,8 @@ impl DraftKernels {
                 u32::try_from(grid_splits)?,
                 u32::try_from(seqs)?,
             ),
-            block_dim: ((BLOCK * 32) as u32, 1, 1),
-            shared_mem_bytes: attention_smem(MAX_GROUP),
+            block_dim: (TC_ATTN_THREADS, 1, 1),
+            shared_mem_bytes: TC_ATTN_SMEM,
         };
         let mut args = KernelArgs::default();
         args.ptr(&q, stream)
@@ -3203,7 +3234,7 @@ impl DraftKernels {
                 (BLOCK * MAX_GROUP) as u32,
                 u32::try_from(seqs)?,
             ),
-            block_dim: (HEAD_DIM as u32, 1, 1),
+            block_dim: (COMBINE_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
         let mut args = KernelArgs::default();
@@ -3237,8 +3268,8 @@ impl DraftKernels {
     ) -> anyhow::Result<()> {
         let config = LaunchConfig {
             grid_dim: (KV_HEADS as u32, 1, u32::try_from(seqs)?),
-            block_dim: ((BLOCK * 32) as u32, 1, 1),
-            shared_mem_bytes: attention_smem(MAX_GROUP),
+            block_dim: (TC_ATTN_THREADS, 1, 1),
+            shared_mem_bytes: TC_ATTN_SMEM,
         };
         let mut args = KernelArgs::default();
         args.ptr(q, stream)

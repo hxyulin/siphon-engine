@@ -5779,6 +5779,21 @@ impl Ctx {
             }),
             batch,
         };
+        let fused_kv_round_mode = if state.round
+            && tree.is_none()
+            && batch.is_none()
+            && step
+            && !self.kv_rounding.rotate
+            && self.kv_rounding.recent == 0
+        {
+            match self.kv_rounding.quant {
+                attention::KvQuant::Nvfp4 => 1,
+                attention::KvQuant::Nvfp4G32 => 4,
+                _ => 0,
+            }
+        } else {
+            0
+        };
         if let Some(tv) = &tree {
             self.kernels.norm.attention_post_rows_tree(
                 &self.stream,
@@ -5788,9 +5803,12 @@ impl Ctx {
                 m,
             )?;
         } else {
-            self.kernels
-                .norm
-                .attention_post_rows(&self.stream, post_args, m)?;
+            self.kernels.norm.attention_post_rows_rounded(
+                &self.stream,
+                post_args,
+                m,
+                fused_kv_round_mode,
+            )?;
         }
         if shift_kv {
             let [k_state, v_state, ..] = &mut state.conv;
@@ -5819,7 +5837,7 @@ impl Ctx {
             )?;
         }
 
-        if state.round {
+        if state.round && fused_kv_round_mode == 0 {
             self.kernels.attention.round_rows(
                 &self.stream,
                 &mut rows_mut(&mut t.k, m, kv_dims),

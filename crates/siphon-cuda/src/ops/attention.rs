@@ -127,9 +127,6 @@ pub const ROWS_MAX: usize = 8;
 /// 32nd split of 64 slots, and one for the row's 8 nearest keys.
 const ROWS_PARTS: usize = 33;
 const _: () = assert!(ROWS_MAX * HEADS * ROWS_PARTS == siphon::memory::ROWS_ATTENTION_ROWS);
-/// Blocks per KV head of `attention_rows_*`: the 32 split blocks and two for the rows' 8
-/// nearest keys, 4 rows each.
-const ROWS_BLOCKS: u32 = 34;
 /// Split blocks per KV head of `attention_rows_*`, and the slots of each split.
 const ROWS_SPLIT_BLOCKS: u32 = 32;
 const ROWS_SPLIT_SLOTS: u32 = 64;
@@ -1708,14 +1705,15 @@ impl Attention {
             .u32(window)
             .u32(extent)
             .f32(SCALE);
-        let rows_blocks = if cfg!(sm89) {
-            slots
-                .div_ceil(ROWS_SPLIT_SLOTS)
-                .clamp(12, ROWS_SPLIT_BLOCKS)
-                + 2
+        let min_splits = if cfg!(sm89) {
+            12
         } else {
-            ROWS_BLOCKS
+            ((3 * rows).min(24) as u32).saturating_sub(2).max(1)
         };
+        let rows_blocks = slots
+            .div_ceil(ROWS_SPLIT_SLOTS)
+            .clamp(min_splits, ROWS_SPLIT_BLOCKS)
+            + 2;
         let config = LaunchConfig {
             grid_dim: (KV_HEADS as u32, rows_blocks, 1),
             block_dim: (ROWS_THREADS, 1, 1),
@@ -1821,14 +1819,15 @@ impl Attention {
             .ptr(tree_attn_anc, stream)
             .ptr_mut(k_stage, stream)
             .ptr_mut(v_stage, stream);
-        let rows_blocks = if cfg!(sm89) {
-            slots
-                .div_ceil(ROWS_SPLIT_SLOTS)
-                .clamp(12, ROWS_SPLIT_BLOCKS)
-                + 2
+        let min_splits = if cfg!(sm89) {
+            12
         } else {
-            ROWS_BLOCKS
+            ((3 * rows).min(24) as u32).saturating_sub(2).max(1)
         };
+        let rows_blocks = slots
+            .div_ceil(ROWS_SPLIT_SLOTS)
+            .clamp(min_splits, ROWS_SPLIT_BLOCKS)
+            + 2;
         let config = LaunchConfig {
             grid_dim: (KV_HEADS as u32, rows_blocks, 1),
             block_dim: (ROWS_THREADS, 1, 1),

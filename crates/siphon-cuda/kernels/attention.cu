@@ -7610,14 +7610,13 @@ static_assert(sizeof(RowsMerge) <= sizeof(RowsShared<Bf16Format>));
 // blocks, and the rescale factor of every partial and the combined sum of up to kRowsWarps
 // query rows at once. On sm_89, 12 combiners x 2 queries lets sliding-window attention_rows
 // launch 16 split + 2 recent = 18 blocks/head (144 blocks = 1 exact wave on 128 SMs).
+// On sm_120a, 24 combiners x 1 query keeps 1 query/combiner for all W=1..8 while
+// `ops/attention.rs` clamps sliding `rows_blocks` to `max(19, 3 * rows)` (1 wave for W=1..7).
 #if SIPHON_SM89
 constexpr int kRowsCombineQueries = 2;
 constexpr int kRowsCombiners = 12;
 #else
 constexpr int kRowsCombineQueries = 1;
-// Most blocks of a KV head that share its combine, one per query row: a single block reads
-// the partials of 24 query rows at one SM's L2 bandwidth, and 8 blocks of 3 rows each took
-// 0.7 us longer than 24 at 8 rows.
 constexpr int kRowsCombiners = 24;
 #endif
 struct RowsCombine {
@@ -8678,7 +8677,9 @@ __device__ __forceinline__ void attention_rows(const __nv_bfloat16* q, const __n
     const int y = int(blockIdx.y);
     const int block = y < split_blocks ? y : kRowsBlocks + (y - split_blocks);
     const int queries = kGroup * rows;
-    pdl_trigger();
+    if constexpr (!F::kFp4) {
+        pdl_trigger();
+    }
     const unsigned start = *start_ptr;
     // Live slots of the cache: in tree mode only prefix slots below `start` hold keys
     // (new tree keys are staged separately and never written to the cache during forward).
@@ -8695,6 +8696,9 @@ __device__ __forceinline__ void attention_rows(const __nv_bfloat16* q, const __n
                                        slots, window, extent, scale, live, block, split_blocks, smem, tree_depth);
     } else {
         pdl_wait();
+    }
+    if constexpr (F::kFp4) {
+        pdl_trigger();
     }
 
     const unsigned blocks = gridDim.y;

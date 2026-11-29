@@ -208,6 +208,8 @@ __device__ __forceinline__ void rows_product_nvfp4(const Batch& b, uint4* ring) 
     uint4* buf = ring + warp * kSlots * kT * kSlotVecs;
     const int stages = (kStagesPerRow - warp + splits - 1) / splits;
 
+    const uint64_t policy = evict_first_policy();
+    const bool stream_w = seg.n > 8192;
     auto issue = [&](int i) {
         if (i < stages) {
             const int stage = warp + i * splits;
@@ -220,8 +222,13 @@ __device__ __forceinline__ void rows_product_nvfp4(const Batch& b, uint4* ring) 
                     const int r = idx / kValChunks;
                     const int c = idx % kValChunks;
                     const int row = min(r0 + u * kTileRows + r, seg.n - 1);
-                    copy16(slot + val_index(r, c),
-                           seg.w + size_t(row) * (K / 2) + stage * (kKPerStage / 2) + c * 16);
+                    const uint8_t* src =
+                        seg.w + size_t(row) * (K / 2) + stage * (kKPerStage / 2) + c * 16;
+                    if (stream_w) {
+                        copy16_evict(slot + val_index(r, c), src, policy);
+                    } else {
+                        copy16(slot + val_index(r, c), src);
+                    }
                 }
                 if (lane < kTileRows) {
                     const int row = min(r0 + u * kTileRows + lane, seg.n - 1);
@@ -416,9 +423,10 @@ __device__ __forceinline__ void rows_product_nvfp4_argmax(
                 }
                 if (lane < kTileRows) {
                     const int row = min(r0 + u * kTileRows + lane, vocab - 1);
-                    copy16_evict(slot + kValSlotVecs + lane,
-                                 scales + size_t(row) * (K / 16) + stage * (kKPerStage / 16),
-                                 policy);
+                    // Keep 16-byte per-stage block scales at normal L2 priority so stages
+                    // 0..7 reuse the same 128-byte cache line instead of re-fetching from DRAM.
+                    copy16(slot + kValSlotVecs + lane,
+                           scales + size_t(row) * (K / 16) + stage * (kKPerStage / 16));
                 }
             }
         }

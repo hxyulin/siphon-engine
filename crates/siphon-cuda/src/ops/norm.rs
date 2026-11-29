@@ -638,6 +638,23 @@ impl Norm {
         a: AttentionPostRows<'_>,
         rows: usize,
     ) -> anyhow::Result<()> {
+        self.attention_post_rows_rounded(stream, a, rows, 0)
+    }
+
+    /// [`Self::attention_post_rows`] with optional fused in-register NVFP4 (`kv_round_mode == 1`)
+    /// or NVFP4-G32 (`kv_round_mode == 4`) rounding on `k` and `v` for the non-tiled verify/step
+    /// path, eliminating a separate `kv_round_bf16` launch.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks and pushes every kernel argument"
+    )]
+    pub fn attention_post_rows_rounded(
+        &self,
+        stream: &CudaStream,
+        a: AttentionPostRows<'_>,
+        rows: usize,
+        kv_round_mode: i32,
+    ) -> anyhow::Result<()> {
         let kv = KV_HEADS * HEAD_DIM;
         let check = |name: &str, len: usize, want: usize| {
             ensure!(len == want, "{name} has {len} elements, expected {want}");
@@ -801,9 +818,10 @@ impl Norm {
             check("positions", batch.positions.len(), seqs)?;
             args.ptr(&batch.states, stream)
                 .ptr(&batch.positions, stream)
-                .i32(i32::try_from(rows_per_seq)?);
+                .i32(i32::try_from(rows_per_seq)?)
+                .i32(kv_round_mode);
         } else {
-            args.u64(0).u64(0).i32(1);
+            args.u64(0).u64(0).i32(1).i32(kv_round_mode);
         }
         // SAFETY: the arguments match `attention_post_rows_bf16`'s signature, which is
         // `attention_post_bf16`'s with `start` for `position`, then the table, the bias, the

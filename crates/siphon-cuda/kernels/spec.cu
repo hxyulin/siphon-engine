@@ -686,3 +686,21 @@ taps_compact_tree(const __nv_bfloat16* src_taps, __nv_bfloat16* dst_taps, const 
     *reinterpret_cast<uint4*>(dst_taps + (size_t(d) * tap_count + tap) * kHidden + c) =
         *reinterpret_cast<const uint4*>(src_taps + (size_t(src_row) * tap_count + tap) * kHidden + c);
 }
+
+// Prepares a single-stream verify pass in one tiny kernel instead of 4 separate D2D/H2D
+// memcpys + host event sync: copies anchor and m - 1 device drafts into `tokens[0..m]`,
+// and writes `start_val` and `keep_val` by value. Grid: (1, 1, 1), 32 threads.
+extern "C" __global__ void __launch_bounds__(32)
+prepare_verify(const int* anchor, const int* drafts, int m, unsigned start_val, unsigned keep_val,
+               int* tokens, unsigned* start_out, unsigned* keep_out) {
+    pdl_trigger();
+    pdl_wait();
+    const int lane = threadIdx.x;
+    if (lane == 0) {
+        tokens[0] = *anchor;
+        *start_out = start_val;
+        *keep_out = keep_val;
+    } else if (lane < m && drafts != nullptr) {
+        tokens[lane] = drafts[lane - 1];
+    }
+}

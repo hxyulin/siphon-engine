@@ -10,6 +10,7 @@ pub mod linear;
 pub mod linear_fp8;
 pub mod linear_nvfp4;
 pub mod linear_rows;
+pub mod megakernel;
 pub mod misc;
 pub mod norm;
 pub mod routing;

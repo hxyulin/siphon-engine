@@ -370,6 +370,7 @@ constexpr int kMaxGroup = 4;                  // query heads per KV head, at mos
 constexpr int kKeyChunk = 32;                 // one key per lane
 constexpr int kMaxSplits = 128;               // MAX_ATTENTION_SPLITS in src/ops/draft.rs
 constexpr int kMinKeysPerSplit = 128;         // MIN_KEYS_PER_SPLIT in src/ops/draft.rs
+constexpr int kG4MinKeysPerSplit = 64;        // G4_MIN_KEYS_PER_SPLIT in src/ops/draft.rs
 constexpr int kKeyStride = kHeadDim + 8;      // BF16 elements per key row in shared memory
 // Dynamic shared memory of draft_attention with G query heads per KV head,
 // attention_smem in src/ops/draft.rs.
@@ -381,9 +382,10 @@ static_assert(attention_smem(kGroup) == 50176, "attention_smem in src/ops/draft.
 static_assert(attention_smem(kMaxGroup) == 54272, "attention_smem in src/ops/draft.rs");
 
 // The keys of each split of a block attention over `keys` keys, as attention_splits in
-// src/ops/draft.rs: a multiple of 32, at least 128, capped to at most `max_splits` splits.
-__device__ __forceinline__ int keys_per_split(int keys, int max_splits = kMaxSplits) {
-    const int per = max((keys + max_splits - 1) / max_splits, kMinKeysPerSplit);
+// src/ops/draft.rs: a multiple of 32, at least `min_per_split`, capped to at most `max_splits`.
+__device__ __forceinline__ int keys_per_split(int keys, int max_splits = kMaxSplits,
+                                              int min_per_split = kMinKeysPerSplit) {
+    const int per = max((keys + max_splits - 1) / max_splits, min_per_split);
     return (per + 31) / 32 * 32;
 }
 
@@ -407,6 +409,406 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* global) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(global) : "memory");
 }
 
+__device__ __forceinline__ void cp_async16_z(void* smem, const void* global, bool valid) {
+    const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    const int src_bytes = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(global),
+                 "r"(src_bytes)
+                 : "memory");
+}
+
+__device__ __forceinline__ void mma_m16n8k16_bf16(float* c, uint32_t a0, uint32_t a1, uint32_t a2,
+                                                  uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem) {
+    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* smem) {
+    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
+    const uint16_t a = __bfloat16_as_ushort(__float2bfloat16_rn(lo));
+    const uint16_t b = __bfloat16_as_ushort(__float2bfloat16_rn(hi));
+    return uint32_t(a) | (uint32_t(b) << 16);
+}
+
+// Widens 16 E4M3 values to BF16, exactly, writing the low 8 BF16s to `out_lo` and the high
+// 8 BF16s to `out_hi` (each 16-byte aligned; supports swizzled shared-memory chunks).
+__device__ __forceinline__ void widen_e4m3x16_split(uint4 raw, __nv_bfloat16* out_lo,
+                                                    __nv_bfloat16* out_hi) {
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+    uint32_t pairs[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t two = (words[i / 2] >> (16 * (i % 2))) & 0xffffu;
+        const float2 f = __half22float2(
+            __half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(two), __NV_E4M3)));
+        pairs[i] = (__float_as_uint(f.x) >> 16) | (__float_as_uint(f.y) & 0xffff0000u);
+    }
+    *reinterpret_cast<uint4*>(out_lo) = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
+    *reinterpret_cast<uint4*>(out_hi) = make_uint4(pairs[4], pairs[5], pairs[6], pairs[7]);
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+}
+
+constexpr int kTcAttnThreads = 128;  // 4 warps = 2 query-halves x 2 K-warps
+constexpr int kTcAttnSmem = 32768;   // K [2][32][128] + V [2][32][128] BF16, swizzled
+static_assert(kTcAttnSmem == 2 * 2 * 32 * kHeadDim * sizeof(__nv_bfloat16),
+              "TC attention shared memory size");
+
+// Tensor-Core (m16n8k16 BF16) block attention for DFlash 2 (G = 4, 32 query rows per KV head).
+// 4 warps (128 threads): warp 0/1 own K-chunk 0 (keys c0..c0+31) for Q rows 0..15 / 16..31;
+// warp 2/3 own K-chunk 1 (keys c0+32..c0+63) for Q rows 0..15 / 16..31.
+// Shared memory is 32 KiB (2 blocks/SM on sm_120a / sm_89).
+template <bool FP8, bool kSingleSplit, bool kPdl, int kMinPerSplit = kMinKeysPerSplit>
+__device__ __forceinline__ void attention_split_g4_tc(
+    const __nv_bfloat16* q, const void* cache_k, const void* cache_v, int32_t slots,
+    const int32_t* control, int32_t window, int32_t row_window, int32_t first, int32_t keys,
+    float* partial_out, float* partial_stats, int32_t max_splits, __nv_bfloat16* direct_out) {
+    constexpr int kG = kMaxGroup;
+    constexpr int kQueryRows = kBlock * kG;  // 32
+    constexpr int kWarpKeys = 32;
+    constexpr int kStepKeys = 2 * kWarpKeys;  // 64 keys per iteration across 2 K-warps
+
+    extern __shared__ __align__(16) unsigned char smem[];
+    auto& ks = *reinterpret_cast<__nv_bfloat16 (*)[2][kWarpKeys][kHeadDim]>(smem);
+    auto& vs = *reinterpret_cast<__nv_bfloat16 (*)[2][kWarpKeys][kHeadDim]>(
+        smem + 2 * kWarpKeys * kHeadDim * sizeof(__nv_bfloat16));
+
+    if constexpr (kPdl) {
+        pdl_wait();
+        pdl_trigger();
+    }
+    attention_range(control, window, first, keys);
+    const int kv = blockIdx.x;
+    int split = 0;
+    int begin = 0;
+    int end = keys;
+    if constexpr (!kSingleSplit) {
+        const int per_split = keys_per_split(keys, max_splits, kMinPerSplit);
+        const int splits = (keys + per_split - 1) / per_split;
+        split = blockIdx.y;
+        if (split >= splits) {
+            return;
+        }
+        begin = split * per_split;
+        end = min(keys, begin + per_split);
+    }
+
+    const int t = threadIdx.x;
+    const int warp = t / 32;
+    const int lane = t % 32;
+    const int q_half = warp & 1;   // 0: rows 0..15, 1: rows 16..31
+    const int k_warp = warp >> 1;  // 0: keys 0..31, 1: keys 32..63
+    const int g = lane / 4;        // 0..7
+    const int u = lane % 4;        // 0..3
+    const float scale = rsqrtf(static_cast<float>(kHeadDim));
+
+    // Load this warp's 16 x 128 BF16 query tile directly into m16n8k16 A-fragments.
+    const int r0 = q_half * 16 + g;
+    const int r8 = r0 + 8;
+    const __nv_bfloat16* qp0 =
+        q + (size_t(r0 / kG) * kG * kKvHeads + kv * kG + (r0 % kG)) * kHeadDim;
+    const __nv_bfloat16* qp8 =
+        q + (size_t(r8 / kG) * kG * kKvHeads + kv * kG + (r8 % kG)) * kHeadDim;
+    uint32_t qf[8][4];
+#pragma unroll
+    for (int ks_i = 0; ks_i < 8; ++ks_i) {
+        qf[ks_i][0] = *reinterpret_cast<const uint32_t*>(qp0 + 16 * ks_i + 2 * u);
+        qf[ks_i][1] = *reinterpret_cast<const uint32_t*>(qp8 + 16 * ks_i + 2 * u);
+        qf[ks_i][2] = *reinterpret_cast<const uint32_t*>(qp0 + 16 * ks_i + 2 * u + 8);
+        qf[ks_i][3] = *reinterpret_cast<const uint32_t*>(qp8 + 16 * ks_i + 2 * u + 8);
+    }
+
+    // Per-token sliding window lower bound for rows r0 and r8.
+    int32_t row_first0 = INT32_MIN;
+    int32_t row_first8 = INT32_MIN;
+    if (control != nullptr && row_window > 0) {
+        const int32_t base_pos = control[0] + control[1] - (row_window - 1);
+        row_first0 = base_pos + (r0 / kG);
+        row_first8 = base_pos + (r8 / kG);
+    }
+
+    float o[16][4];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    }
+    float row_max0 = -INFINITY, row_sum0 = 0.f;
+    float row_max8 = -INFINITY, row_sum8 = 0.f;
+
+    // Cooperative K/V loader: each 64-thread half (k_warp = 0 or 1) loads 32 keys x 128 dims
+    // into ks[k_warp] and vs[k_warp] with 16-byte XOR swizzling (chunk ^ (key & 7)).
+    const int tid_half = t & 63;
+    const int ld_key = tid_half / 2;   // 0..31
+    const int ld_side = tid_half & 1;  // 0: dims 0..63, 1: dims 64..127
+
+    const int k_ld_row_base = (lane % 8) + 8 * (lane / 16);
+    const int k_ld_chunk_sub = (lane / 8) & 1;
+    const int v_ld_row_sub = (lane % 8) + 8 * ((lane / 8) & 1);
+    const int v_ld_chunk_sub = lane / 16;
+
+    for (int c0 = begin; c0 < end; c0 += kStepKeys) {
+        const int base_key = c0 + k_warp * kWarpKeys;
+        const int n_warp = max(0, min(kWarpKeys, end - base_key));
+        const bool ld_valid = ld_key < n_warp;
+        const size_t ld_slot = ld_valid ? size_t((first + base_key + ld_key) % slots) : 0;
+        const size_t ld_head_off = (ld_slot * kKvHeads + kv) * kHeadDim;
+        if constexpr (FP8) {
+            const auto* ck = static_cast<const uint8_t*>(cache_k) + ld_head_off;
+            const auto* cv = static_cast<const uint8_t*>(cache_v) + ld_head_off;
+            const uint4 zero4 = make_uint4(0, 0, 0, 0);
+#pragma unroll
+            for (int q4 = 0; q4 < 4; ++q4) {
+                const int d16 = ld_side * 4 + q4;  // 0..7 (groups of 16 elements)
+                const uint4 kr =
+                    ld_valid ? *reinterpret_cast<const uint4*>(ck + d16 * 16) : zero4;
+                const uint4 vr =
+                    ld_valid ? *reinterpret_cast<const uint4*>(cv + d16 * 16) : zero4;
+                const int c_lo = (2 * d16) ^ (ld_key & 7);
+                const int c_hi = (2 * d16 + 1) ^ (ld_key & 7);
+                widen_e4m3x16_split(kr, &ks[k_warp][ld_key][c_lo * 8],
+                                    &ks[k_warp][ld_key][c_hi * 8]);
+                widen_e4m3x16_split(vr, &vs[k_warp][ld_key][c_lo * 8],
+                                    &vs[k_warp][ld_key][c_hi * 8]);
+            }
+        } else {
+            const auto* ck = static_cast<const __nv_bfloat16*>(cache_k) + ld_head_off;
+            const auto* cv = static_cast<const __nv_bfloat16*>(cache_v) + ld_head_off;
+#pragma unroll
+            for (int c8 = 0; c8 < 8; ++c8) {
+                const int chunk = ld_side * 8 + c8;
+                const int sw = chunk ^ (ld_key & 7);
+                cp_async16_z(&ks[k_warp][ld_key][sw * 8], ck + chunk * 8, ld_valid);
+                cp_async16_z(&vs[k_warp][ld_key][sw * 8], cv + chunk * 8, ld_valid);
+            }
+            cp_async_commit();
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        if (n_warp > 0) {
+            // S = Q @ K^T: [16, 32] across 4 n-tiles of 8 keys.
+            float s[4][4] = {};
+#pragma unroll
+            for (int ks_i = 0; ks_i < 8; ++ks_i) {
+                const int k_chunk = 2 * ks_i + k_ld_chunk_sub;
+#pragma unroll
+                for (int nt2 = 0; nt2 < 2; ++nt2) {
+                    const int m_row = nt2 * 16 + k_ld_row_base;
+                    uint32_t kb[4];
+                    ldmatrix_x4(kb, &ks[k_warp][m_row][(k_chunk ^ (m_row & 7)) * 8]);
+                    mma_m16n8k16_bf16(s[2 * nt2], qf[ks_i][0], qf[ks_i][1], qf[ks_i][2],
+                                      qf[ks_i][3], kb[0], kb[1]);
+                    mma_m16n8k16_bf16(s[2 * nt2 + 1], qf[ks_i][0], qf[ks_i][1], qf[ks_i][2],
+                                      qf[ks_i][3], kb[2], kb[3]);
+                }
+            }
+
+            // Mask & online softmax across the 4 lanes sharing row r0 / r8 (lanes g*4 + 0..3).
+            float m0 = -INFINITY;
+            float m8 = -INFINITY;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int k0 = nt * 8 + 2 * u;
+                const int k1 = k0 + 1;
+                const int32_t p0 = first + base_key + k0;
+                const int32_t p1 = first + base_key + k1;
+                const bool v0_r0 = k0 < n_warp && p0 >= row_first0;
+                const bool v1_r0 = k1 < n_warp && p1 >= row_first0;
+                const bool v0_r8 = k0 < n_warp && p0 >= row_first8;
+                const bool v1_r8 = k1 < n_warp && p1 >= row_first8;
+                s[nt][0] = v0_r0 ? __fmul_rn(s[nt][0], scale) : -INFINITY;
+                s[nt][1] = v1_r0 ? __fmul_rn(s[nt][1], scale) : -INFINITY;
+                s[nt][2] = v0_r8 ? __fmul_rn(s[nt][2], scale) : -INFINITY;
+                s[nt][3] = v1_r8 ? __fmul_rn(s[nt][3], scale) : -INFINITY;
+                m0 = fmaxf(m0, fmaxf(s[nt][0], s[nt][1]));
+                m8 = fmaxf(m8, fmaxf(s[nt][2], s[nt][3]));
+            }
+            m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1));
+            m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
+            m8 = fmaxf(m8, __shfl_xor_sync(0xffffffffu, m8, 1));
+            m8 = fmaxf(m8, __shfl_xor_sync(0xffffffffu, m8, 2));
+
+            const float new_m0 = fmaxf(row_max0, m0);
+            const float new_m8 = fmaxf(row_max8, m8);
+            const float base0 = new_m0 == -INFINITY ? 0.f : new_m0;
+            const float base8 = new_m8 == -INFINITY ? 0.f : new_m8;
+            const float corr0 = row_max0 == -INFINITY ? 0.f : expf(__fsub_rn(row_max0, base0));
+            const float corr8 = row_max8 == -INFINITY ? 0.f : expf(__fsub_rn(row_max8, base8));
+            row_max0 = new_m0;
+            row_max8 = new_m8;
+
+            float sum0_loc = 0.f;
+            float sum8_loc = 0.f;
+            uint32_t pa[2][4];
+            uint32_t pa_lo[2][4];
+            auto pack_split = [](float a, float b, uint32_t& hi, uint32_t& lo) {
+                const __nv_bfloat16 ah = __float2bfloat16_rn(a);
+                const __nv_bfloat16 bh = __float2bfloat16_rn(b);
+                const __nv_bfloat16 al = __float2bfloat16_rn(__fsub_rn(a, __bfloat162float(ah)));
+                const __nv_bfloat16 bl = __float2bfloat16_rn(__fsub_rn(b, __bfloat162float(bh)));
+                hi = uint32_t(__bfloat16_as_ushort(ah)) |
+                     (uint32_t(__bfloat16_as_ushort(bh)) << 16);
+                lo = uint32_t(__bfloat16_as_ushort(al)) |
+                     (uint32_t(__bfloat16_as_ushort(bl)) << 16);
+            };
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const float p00 = s[nt][0] == -INFINITY ? 0.f : expf(__fsub_rn(s[nt][0], base0));
+                const float p01 = s[nt][1] == -INFINITY ? 0.f : expf(__fsub_rn(s[nt][1], base0));
+                const float p80 = s[nt][2] == -INFINITY ? 0.f : expf(__fsub_rn(s[nt][2], base8));
+                const float p81 = s[nt][3] == -INFINITY ? 0.f : expf(__fsub_rn(s[nt][3], base8));
+                sum0_loc += p00 + p01;
+                sum8_loc += p80 + p81;
+                const int kstep = nt >> 1;
+                const int sub = nt & 1;
+                pack_split(p00, p01, pa[kstep][2 * sub], pa_lo[kstep][2 * sub]);
+                pack_split(p80, p81, pa[kstep][2 * sub + 1], pa_lo[kstep][2 * sub + 1]);
+            }
+            sum0_loc += __shfl_xor_sync(0xffffffffu, sum0_loc, 1);
+            sum0_loc += __shfl_xor_sync(0xffffffffu, sum0_loc, 2);
+            sum8_loc += __shfl_xor_sync(0xffffffffu, sum8_loc, 1);
+            sum8_loc += __shfl_xor_sync(0xffffffffu, sum8_loc, 2);
+            row_sum0 = fmaf(row_sum0, corr0, sum0_loc);
+            row_sum8 = fmaf(row_sum8, corr8, sum8_loc);
+
+            if (corr0 != 1.f || corr8 != 1.f) {
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    o[i][0] *= corr0;
+                    o[i][1] *= corr0;
+                    o[i][2] *= corr8;
+                    o[i][3] *= corr8;
+                }
+            }
+
+            // O += (P_hi + P_lo) @ V: 16-bit mantissa accuracy on P while reusing vb[0..3].
+#pragma unroll
+            for (int kstep = 0; kstep < 2; ++kstep) {
+                const int v_row = kstep * 16 + v_ld_row_sub;
+                const int v_sw = v_row & 7;
+#pragma unroll
+                for (int nd2 = 0; nd2 < 8; ++nd2) {
+                    const int v_chunk = 2 * nd2 + v_ld_chunk_sub;
+                    uint32_t vb[4];
+                    ldmatrix_x4_trans(vb, &vs[k_warp][v_row][(v_chunk ^ v_sw) * 8]);
+                    mma_m16n8k16_bf16(o[2 * nd2], pa[kstep][0], pa[kstep][1], pa[kstep][2],
+                                      pa[kstep][3], vb[0], vb[1]);
+                    mma_m16n8k16_bf16(o[2 * nd2], pa_lo[kstep][0], pa_lo[kstep][1],
+                                      pa_lo[kstep][2], pa_lo[kstep][3], vb[0], vb[1]);
+                    mma_m16n8k16_bf16(o[2 * nd2 + 1], pa[kstep][0], pa[kstep][1], pa[kstep][2],
+                                      pa[kstep][3], vb[2], vb[3]);
+                    mma_m16n8k16_bf16(o[2 * nd2 + 1], pa_lo[kstep][0], pa_lo[kstep][1],
+                                      pa_lo[kstep][2], pa_lo[kstep][3], vb[2], vb[3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Merge the 2 K-warps (k_warp = 1 -> SMEM, k_warp = 0 merges and writes out).
+    auto& merge_o = *reinterpret_cast<float (*)[kQueryRows][kHeadDim]>(smem);
+    auto& merge_m = *reinterpret_cast<float (*)[kQueryRows]>(
+        smem + kQueryRows * kHeadDim * sizeof(float));
+    auto& merge_s = *reinterpret_cast<float (*)[kQueryRows]>(
+        smem + kQueryRows * kHeadDim * sizeof(float) + kQueryRows * sizeof(float));
+
+    if (k_warp == 1) {
+#pragma unroll
+        for (int nd = 0; nd < 16; ++nd) {
+            *reinterpret_cast<float2*>(&merge_o[r0][nd * 8 + 2 * u]) =
+                make_float2(o[nd][0], o[nd][1]);
+            *reinterpret_cast<float2*>(&merge_o[r8][nd * 8 + 2 * u]) =
+                make_float2(o[nd][2], o[nd][3]);
+        }
+        if (u == 0) {
+            merge_m[r0] = row_max0;
+            merge_s[r0] = row_sum0;
+            merge_m[r8] = row_max8;
+            merge_s[r8] = row_sum8;
+        }
+    }
+    __syncthreads();
+
+    if (k_warp == 0) {
+        const float m1_0 = merge_m[r0], s1_0 = merge_s[r0];
+        const float m1_8 = merge_m[r8], s1_8 = merge_s[r8];
+        const float fm0 = fmaxf(row_max0, m1_0);
+        const float fm8 = fmaxf(row_max8, m1_8);
+        const float fb0 = fm0 == -INFINITY ? 0.f : fm0;
+        const float fb8 = fm8 == -INFINITY ? 0.f : fm8;
+        const float w0_0 = row_max0 == -INFINITY ? 0.f : expf(__fsub_rn(row_max0, fb0));
+        const float w1_0 = m1_0 == -INFINITY ? 0.f : expf(__fsub_rn(m1_0, fb0));
+        const float w0_8 = row_max8 == -INFINITY ? 0.f : expf(__fsub_rn(row_max8, fb8));
+        const float w1_8 = m1_8 == -INFINITY ? 0.f : expf(__fsub_rn(m1_8, fb8));
+        const float fs0 = fmaf(row_sum0, w0_0, __fmul_rn(s1_0, w1_0));
+        const float fs8 = fmaf(row_sum8, w0_8, __fmul_rn(s1_8, w1_8));
+
+        if constexpr (kSingleSplit) {
+            const float inv0 = 1.f / fs0;
+            const float inv8 = 1.f / fs8;
+            __nv_bfloat16* dst0 =
+                direct_out + (size_t(r0 / kG) * kG * kKvHeads + kv * kG + (r0 % kG)) * kHeadDim;
+            __nv_bfloat16* dst8 =
+                direct_out + (size_t(r8 / kG) * kG * kKvHeads + kv * kG + (r8 % kG)) * kHeadDim;
+#pragma unroll
+            for (int nd = 0; nd < 16; ++nd) {
+                const float2 b0 = *reinterpret_cast<const float2*>(&merge_o[r0][nd * 8 + 2 * u]);
+                const float2 b8 = *reinterpret_cast<const float2*>(&merge_o[r8][nd * 8 + 2 * u]);
+                const float v00 = fmaf(o[nd][0], w0_0, __fmul_rn(b0.x, w1_0)) * inv0;
+                const float v01 = fmaf(o[nd][1], w0_0, __fmul_rn(b0.y, w1_0)) * inv0;
+                const float v80 = fmaf(o[nd][2], w0_8, __fmul_rn(b8.x, w1_8)) * inv8;
+                const float v81 = fmaf(o[nd][3], w0_8, __fmul_rn(b8.y, w1_8)) * inv8;
+                *reinterpret_cast<uint32_t*>(dst0 + nd * 8 + 2 * u) = pack_bf16x2(v00, v01);
+                *reinterpret_cast<uint32_t*>(dst8 + nd * 8 + 2 * u) = pack_bf16x2(v80, v81);
+            }
+        } else {
+            const size_t base = (size_t(split) * kKvHeads + kv) * kQueryRows;
+            float* po0 = partial_out + (base + r0) * kHeadDim;
+            float* po8 = partial_out + (base + r8) * kHeadDim;
+#pragma unroll
+            for (int nd = 0; nd < 16; ++nd) {
+                const float2 b0 = *reinterpret_cast<const float2*>(&merge_o[r0][nd * 8 + 2 * u]);
+                const float2 b8 = *reinterpret_cast<const float2*>(&merge_o[r8][nd * 8 + 2 * u]);
+                *reinterpret_cast<float2*>(po0 + nd * 8 + 2 * u) = make_float2(
+                    fmaf(o[nd][0], w0_0, __fmul_rn(b0.x, w1_0)),
+                    fmaf(o[nd][1], w0_0, __fmul_rn(b0.y, w1_0)));
+                *reinterpret_cast<float2*>(po8 + nd * 8 + 2 * u) = make_float2(
+                    fmaf(o[nd][2], w0_8, __fmul_rn(b8.x, w1_8)),
+                    fmaf(o[nd][3], w0_8, __fmul_rn(b8.y, w1_8)));
+            }
+            if (u == 0) {
+                partial_stats[(base + r0) * 2] = fm0;
+                partial_stats[(base + r0) * 2 + 1] = fs0;
+                partial_stats[(base + r8) * 2] = fm8;
+                partial_stats[(base + r8) * 2 + 1] = fs8;
+            }
+        }
+    }
+}
+
 // Widens 16 E4M3 values to BF16, exactly, into 16 BF16 values at `out` (16-byte aligned).
 __device__ __forceinline__ void widen_e4m3x16(uint4 raw, __nv_bfloat16* out) {
     const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
@@ -422,15 +824,6 @@ __device__ __forceinline__ void widen_e4m3x16(uint4 raw, __nv_bfloat16* out) {
     auto* dst = reinterpret_cast<uint4*>(out);
     dst[0] = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
     dst[1] = make_uint4(pairs[4], pairs[5], pairs[6], pairs[7]);
-}
-
-__device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;" ::: "memory");
-}
-
-template <int N>
-__device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
 }
 
 // One split of the block attention: the 8 rows' queries (BF16 [8, G * 8 * 128], after
@@ -739,54 +1132,122 @@ draft_attention_fp8(const __nv_bfloat16* q, const void* cache_k, const void* cac
                                   keys, partial_out, partial_stats);
 }
 
-// attention_split with 4 query heads per KV head (DFlash 2).
-extern "C" __global__ void __launch_bounds__(kAttnThreads)
+// attention_split with 4 query heads per KV head (DFlash 2), Tensor-Core MMA, 64-key splits.
+extern "C" __global__ void __launch_bounds__(kTcAttnThreads, 2)
 draft_attention_g4(const __nv_bfloat16* q, const void* cache_k, const void* cache_v,
                    int32_t slots, const int32_t* control, int32_t window, int32_t row_window,
                    int32_t first, int32_t keys, float* partial_out, float* partial_stats) {
-    attention_split<kMaxGroup, false>(q, cache_k, cache_v, slots, control, window, row_window,
-                                      first, keys, partial_out, partial_stats);
+    attention_split_g4_tc<false, false, true, kG4MinKeysPerSplit>(
+        q, cache_k, cache_v, slots, control, window, row_window, first, keys, partial_out,
+        partial_stats, kMaxSplits, nullptr);
 }
 
-// draft_attention_g4 over E4M3 caches (DFlash 2 with FP8 KV).
-extern "C" __global__ void __launch_bounds__(kAttnThreads)
+// draft_attention_g4 over E4M3 caches (DFlash 2 with FP8 KV), Tensor-Core MMA, 64-key splits.
+extern "C" __global__ void __launch_bounds__(kTcAttnThreads, 2)
 draft_attention_g4_fp8(const __nv_bfloat16* q, const void* cache_k, const void* cache_v,
                        int32_t slots, const int32_t* control, int32_t window, int32_t row_window,
                        int32_t first, int32_t keys, float* partial_out, float* partial_stats) {
-    attention_split<kMaxGroup, true>(q, cache_k, cache_v, slots, control, window, row_window,
-                                     first, keys, partial_out, partial_stats);
+    attention_split_g4_tc<true, false, true, kG4MinKeysPerSplit>(
+        q, cache_k, cache_v, slots, control, window, row_window, first, keys, partial_out,
+        partial_stats, kMaxSplits, nullptr);
 }
 
-// Combines the splits of draft_attention into out, BF16 [8, group * 8 * 128]. Grid (8
-// KV heads, 8 * group query rows), 128 threads. With `control` not null the split count
-// comes from the round's position, as in draft_attention; otherwise from first and keys.
-extern "C" __global__ void __launch_bounds__(kHeadDim)
+namespace {
+
+constexpr int kCombineThreads = 128;  // 4 warps splitting `splits` with float4 loads
+constexpr int kCombineWarps = kCombineThreads / 32;
+
+// 4-warp parallel combine (128 threads per (kv, r)):
+// - Warp 0 computes the max, per-split softmax weights `cw[s] = expf(stat - m)`, and `sum`
+//   across its 32 lanes in parallel into shared memory.
+// - All 4 warps split `0..splits` (strided by 4), each lane loading float4 (4 dims) per split.
+// - Warps 1..3 reduce into warp 0 via 1.5 KiB SMEM, then warp 0 stores uint2 (4 BF16s).
+__device__ __forceinline__ void combine_block_row(const float* partial_out,
+                                                  const float* partial_stats, int splits, int kv,
+                                                  int r, int query_rows, int group,
+                                                  __nv_bfloat16* out_base) {
+    __shared__ float cw[kMaxSplits];
+    __shared__ float s_sum;
+    __shared__ float4 warp_acc[kCombineWarps - 1][32];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    if (warp == 0) {
+        float m = -INFINITY;
+        for (int s = lane; s < splits; s += 32) {
+            const size_t row = (size_t(s) * kKvHeads + kv) * query_rows + r;
+            m = fmaxf(m, partial_stats[row * 2]);
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
+        }
+        float sum_loc = 0.f;
+        for (int s = lane; s < splits; s += 32) {
+            const size_t row = (size_t(s) * kKvHeads + kv) * query_rows + r;
+            const float stat = partial_stats[row * 2];
+            const float w = stat == -INFINITY ? 0.f : expf(stat - m);
+            cw[s] = w;
+            sum_loc = fmaf(partial_stats[row * 2 + 1], w, sum_loc);
+        }
+        const float sum = warp_sum(sum_loc);
+        if (lane == 0) {
+            s_sum = sum;
+        }
+    }
+    __syncthreads();
+
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int s = warp; s < splits; s += kCombineWarps) {
+        const float w = cw[s];
+        const size_t row = (size_t(s) * kKvHeads + kv) * query_rows + r;
+        const float4 po =
+            *reinterpret_cast<const float4*>(&partial_out[row * kHeadDim + 4 * lane]);
+        acc.x = fmaf(po.x, w, acc.x);
+        acc.y = fmaf(po.y, w, acc.y);
+        acc.z = fmaf(po.z, w, acc.z);
+        acc.w = fmaf(po.w, w, acc.w);
+    }
+    if (warp > 0) {
+        warp_acc[warp - 1][lane] = acc;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+#pragma unroll
+        for (int w = 0; w < kCombineWarps - 1; ++w) {
+            const float4 other = warp_acc[w][lane];
+            acc.x += other.x;
+            acc.y += other.y;
+            acc.z += other.z;
+            acc.w += other.w;
+        }
+        const float sum = s_sum;
+        const int token = r / group, head = kv * group + r % group;
+        const uint32_t lo = pack_bf16x2(acc.x / sum, acc.y / sum);
+        const uint32_t hi = pack_bf16x2(acc.z / sum, acc.w / sum);
+        *reinterpret_cast<uint2*>(
+            out_base + size_t(token) * group * kKvHeads * kHeadDim + head * kHeadDim + 4 * lane) =
+            make_uint2(lo, hi);
+    }
+}
+
+}  // namespace
+
+// Combines the splits of draft_attention[_g4] into out, BF16 [8, group * 8 * 128]. Grid (8
+// KV heads, 8 * group query rows), 128 threads (4 warps per row).
+extern "C" __global__ void __launch_bounds__(kCombineThreads)
 draft_attention_combine(const float* partial_out, const float* partial_stats,
                         const int32_t* control, int32_t window, int32_t first, int32_t keys,
                         int32_t group, __nv_bfloat16* out) {
     pdl_wait();
     pdl_trigger();
     attention_range(control, window, first, keys);
-    const int per_split = keys_per_split(keys);
+    const int min_per = group == kMaxGroup ? kG4MinKeysPerSplit : kMinKeysPerSplit;
+    const int per_split = keys_per_split(keys, kMaxSplits, min_per);
     const int splits = (keys + per_split - 1) / per_split;
-    const int query_rows = kBlock * group;
-    const int kv = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
-    float m = -INFINITY;
-    for (int s = 0; s < splits; ++s) {
-        m = fmaxf(m, partial_stats[((size_t(s) * kKvHeads + kv) * query_rows + r) * 2]);
-    }
-    float sum = 0.f, value = 0.f;
-    for (int s = 0; s < splits; ++s) {
-        const size_t row = (size_t(s) * kKvHeads + kv) * query_rows + r;
-        const float stat = partial_stats[row * 2];
-        // A split none of whose keys the row sees adds nothing.
-        const float w = stat == -INFINITY ? 0.f : expf(stat - m);
-        sum = fmaf(partial_stats[row * 2 + 1], w, sum);
-        value = fmaf(partial_out[row * kHeadDim + d], w, value);
-    }
-    const int token = r / group, head = kv * group + r % group;
-    out[size_t(token) * group * kKvHeads * kHeadDim + head * kHeadDim + d] =
-        __float2bfloat16_rn(value / sum);
+    combine_block_row(partial_out, partial_stats, splits, blockIdx.x, blockIdx.y, kBlock * group,
+                      group, out);
 }
 
 namespace {
@@ -2332,70 +2793,124 @@ constexpr int kConvGroup = 16;                          // channels per coeffici
 constexpr int kConvGroups = kHidden / kConvGroup;       // 144
 constexpr int kConvTaps = 2;
 constexpr int kConvCoefficients = 2 * kConvTaps * kConvGroups;  // 576 per row
+constexpr int kConvThreads = 96;                        // 96 threads x 8 = 768 channels/block (3 blocks/row)
+constexpr int kConvNormThreads = 288;                   // 288 threads x 8 = 2304 channels/block
+static_assert(kConvNormThreads * 8 == kHidden, "288 threads cover 2304 channels via uint4");
+static_assert(kConvThreads * 8 * 3 == kHidden, "3 blocks of 96 threads cover 2304 channels");
 
-// Row `row` of the two-tap convolution of x (BF16 [8, 2304]) with side `side` of the
-// coefficients: tap j of channel c weighs base[side, j, c] + coef[row, side, j, c / 16]
-// and reads x[row - j], zero before the block. Products and sums in F32, as SGLang's
-// Triton kernel and the compiled reference; the caller rounds.
-__device__ __forceinline__ void conv_row(const __nv_bfloat16* x, const __nv_bfloat16* coef,
-                                         int side, const __nv_bfloat16* base, int row,
-                                         float (&out)[kRowVec]) {
-    const __nv_bfloat16* d = coef + size_t(row) * kConvCoefficients + side * kConvTaps * kConvGroups;
-    const __nv_bfloat16* b = base + size_t(side) * kConvTaps * kHidden;
+__device__ __forceinline__ void unpack_bf16x8(uint4 packed, float (&v)[8]) {
+    const uint32_t w[4] = {packed.x, packed.y, packed.z, packed.w};
 #pragma unroll
-    for (int i = 0; i < kRowVec; ++i) {
-        const int c = threadIdx.x + i * kRowThreads;
-        const int g = c / kConvGroup;
-        const float c0 = __fadd_rn(bf(b[c]), bf(d[g]));
-        float acc = __fmul_rn(c0, bf(x[size_t(row) * kHidden + c]));
-        if (row > 0) {
-            const float c1 = __fadd_rn(bf(b[kHidden + c]), bf(d[kConvGroups + g]));
-            acc = fmaf(c1, bf(x[size_t(row - 1) * kHidden + c]), acc);
-        }
-        out[i] = acc;
+    for (int i = 0; i < 4; ++i) {
+        v[2 * i] = bf_lo(w[i]);
+        v[2 * i + 1] = bf_hi(w[i]);
     }
+}
+
+__device__ __forceinline__ uint4 pack_bf16x8(const float (&v)[8]) {
+    return make_uint4(pack_bf16x2(v[0], v[1]), pack_bf16x2(v[2], v[3]),
+                      pack_bf16x2(v[4], v[5]), pack_bf16x2(v[6], v[7]));
+}
+
+// Computes 8 contiguous channels [c0 .. c0 + 7] (all inside conv group c0 / 16) of the
+// two-tap convolution with preloaded base tap vectors `b0` and `b1`, bit-exact with F32
+// products and sums.
+__device__ __forceinline__ void conv_vec8(const __nv_bfloat16* x, const __nv_bfloat16* coef,
+                                          int side, const float (&b0)[8], const float (&b1)[8],
+                                          int row, int c0, float (&out)[8]) {
+    const __nv_bfloat16* d = coef + size_t(row) * kConvCoefficients + side * kConvTaps * kConvGroups;
+    const int g = c0 / kConvGroup;
+    const float d0 = bf(d[g]);
+    float x0[8];
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(x + size_t(row) * kHidden + c0), x0);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        out[i] = __fmul_rn(__fadd_rn(b0[i], d0), x0[i]);
+    }
+    if (row > 0) {
+        const float d1 = bf(d[kConvGroups + g]);
+        float x1[8];
+        unpack_bf16x8(*reinterpret_cast<const uint4*>(x + size_t(row - 1) * kHidden + c0), x1);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            out[i] = fmaf(__fadd_rn(b1[i], d1), x1[i], out[i]);
+        }
+    }
+}
+
+// Block sum over kConvNormThreads (288 = 9 warps) threads.
+__device__ __forceinline__ float block_sum_288(float v) {
+    __shared__ float partial[kConvNormThreads / 32];
+    v = warp_sum(v);
+    if ((threadIdx.x & 31) == 0) {
+        partial[threadIdx.x >> 5] = v;
+    }
+    __syncthreads();
+    float total = 0.f;
+#pragma unroll
+    for (int w = 0; w < kConvNormThreads / 32; ++w) {
+        total += partial[w];
+    }
+    return total;
 }
 
 }  // namespace
 
-// out = bf16(conv(x)) with side `side` of the coefficients (see conv_row), for the 8 rows
-// of x, BF16 [8, 2304]. coef is BF16 [8, 576], the coefficient projection of the
-// sublayer's input; base BF16 [2, 2, 2304]. One block per row.
-extern "C" __global__ void __launch_bounds__(kRowThreads)
+// out = bf16(conv(x)) with side `side` of the coefficients, for the 8 rows of x (BF16 [8, 2304]).
+// Grid: (8, 3, 1), 96 threads (24 blocks total, 8 contiguous channels per thread via uint4).
+// Preloads read-only `conv_weight` before `pdl_wait()`.
+extern "C" __global__ void __launch_bounds__(kConvThreads)
 draft_conv(const __nv_bfloat16* x, const __nv_bfloat16* coef, int32_t side,
-           const __nv_bfloat16* base, __nv_bfloat16* out) {
+           const __nv_bfloat16* __restrict__ conv_weight, __nv_bfloat16* out) {
+    const int row = blockIdx.x;
+    const int c0 = (int(blockIdx.y) * kConvThreads + threadIdx.x) * 8;
+    const __nv_bfloat16* b = conv_weight + size_t(side) * kConvTaps * kHidden;
+    float b0[8], b1[8];
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(b + c0), b0);
+    if (row > 0) {
+        unpack_bf16x8(*reinterpret_cast<const uint4*>(b + kHidden + c0), b1);
+    }
     pdl_wait();
     pdl_trigger();
-    const int row = blockIdx.x;
-    float v[kRowVec];
-    conv_row(x, coef, side, base, row, v);
-#pragma unroll
-    for (int i = 0; i < kRowVec; ++i) {
-        out[size_t(row) * kHidden + threadIdx.x + i * kRowThreads] = __float2bfloat16_rn(v[i]);
-    }
+    float v[8];
+    conv_vec8(x, coef, side, b0, b1, row, c0, v);
+    *reinterpret_cast<uint4*>(out + size_t(row) * kHidden + c0) = pack_bf16x8(v);
 }
 
-// The output convolution of a sublayer fused with the residual add and the next norm:
-// t = bf16(conv(x)) with side 1 of the coefficients, sum = residual + t in F32,
-// residual = bf16(sum), out = rms_norm(sum; weight), as draft_add_rms_norm. One block per
-// row.
-extern "C" __global__ void __launch_bounds__(kRowThreads)
+// Output convolution fused with residual add and RMSNorm. Grid: (8, 1, 1), 288 threads
+// (8 contiguous channels per thread via uint4). Preloads `conv_weight` and `weight` before `pdl_wait()`.
+extern "C" __global__ void __launch_bounds__(kConvNormThreads)
 draft_conv_add_rms_norm(const __nv_bfloat16* x, const __nv_bfloat16* coef,
-                        const __nv_bfloat16* base, __nv_bfloat16* residual,
-                        const __nv_bfloat16* weight, __nv_bfloat16* out, float eps) {
+                        const __nv_bfloat16* __restrict__ conv_weight, __nv_bfloat16* residual,
+                        const __nv_bfloat16* __restrict__ weight, __nv_bfloat16* out, float eps) {
+    const int row = blockIdx.x;
+    const int c0 = threadIdx.x * 8;
+    const __nv_bfloat16* b = conv_weight + size_t(1) * kConvTaps * kHidden;
+    float b0[8], b1[8], w[8];
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(b + c0), b0);
+    if (row > 0) {
+        unpack_bf16x8(*reinterpret_cast<const uint4*>(b + kHidden + c0), b1);
+    }
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(weight + c0), w);
     pdl_wait();
     pdl_trigger();
-    const int row = blockIdx.x;
-    float v[kRowVec];
-    conv_row(x, coef, 1, base, row, v);
-    const size_t base_index = size_t(row) * kHidden;
+    float v[8], res[8];
+    conv_vec8(x, coef, 1, b0, b1, row, c0, v);
+    const size_t base_index = size_t(row) * kHidden + c0;
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(residual + base_index), res);
+    float sq = 0.f;
 #pragma unroll
-    for (int i = 0; i < kRowVec; ++i) {
-        const size_t c = base_index + threadIdx.x + i * kRowThreads;
-        v[i] = __fadd_rn(bf(residual[c]), round_bf16(v[i]));
-        residual[c] = __float2bfloat16_rn(v[i]);
+    for (int i = 0; i < 8; ++i) {
+        v[i] = __fadd_rn(res[i], round_bf16(v[i]));
+        sq = fmaf(v[i], v[i], sq);
     }
-    store_normed_row(v, weight, out + base_index, eps);
+    *reinterpret_cast<uint4*>(residual + base_index) = pack_bf16x8(v);
+    const float inv = inv_rms(block_sum_288(sq), kHidden, eps);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = __fmul_rn(__fmul_rn(v[i], inv), w[i]);
+    }
+    *reinterpret_cast<uint4*>(out + base_index) = pack_bf16x8(v);
 }
 
 namespace {
@@ -2673,8 +3188,6 @@ draft_select(const int32_t* cand, const float* unary, const __nv_bfloat16* hp,
                    ? *reinterpret_cast<const uint4*>(table + size_t(id) * kRank + lane * 8)
                    : zero;
     };
-    // Every row this warp may need: the successor rows of its candidates and the
-    // predecessor rows of its candidates at the rows before; warp 0 also the anchor's.
     uint4 succ[kSelectSteps], pred[kSelectSteps];
 #pragma unroll
     for (int e = 0; e < kSelectSteps; ++e) {
@@ -3114,47 +3627,65 @@ draft_block_input_batch(const int32_t* controls, const __nv_bfloat16* embed, int
 }
 
 // Batched DFlash 2 input convolution over seqs independent 8-row blocks.
-// Grid: (8, seqs, 1), 256 threads.
-extern "C" __global__ void __launch_bounds__(kRowThreads)
+// Grid: (8, seqs, 1), 288 threads (8 contiguous channels per thread via uint4).
+extern "C" __global__ void __launch_bounds__(kConvNormThreads)
 draft_conv_batch(const __nv_bfloat16* x, const __nv_bfloat16* coef, int32_t side,
-                 const __nv_bfloat16* base, __nv_bfloat16* out) {
-    pdl_wait();
-    pdl_trigger();
+                 const __nv_bfloat16* __restrict__ conv_weight, __nv_bfloat16* out) {
     const int row = blockIdx.x;
     const int seq = blockIdx.y;
+    const int c0 = threadIdx.x * 8;
+    const __nv_bfloat16* b = conv_weight + size_t(side) * kConvTaps * kHidden;
+    float b0[8], b1[8];
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(b + c0), b0);
+    if (row > 0) {
+        unpack_bf16x8(*reinterpret_cast<const uint4*>(b + kHidden + c0), b1);
+    }
+    pdl_wait();
+    pdl_trigger();
     const size_t x_off = size_t(seq) * kBlock * kHidden;
     const size_t c_off = size_t(seq) * kBlock * kConvCoefficients;
-    float v[kRowVec];
-    conv_row(x + x_off, coef + c_off, side, base, row, v);
-#pragma unroll
-    for (int i = 0; i < kRowVec; ++i) {
-        out[x_off + size_t(row) * kHidden + threadIdx.x + i * kRowThreads] =
-            __float2bfloat16_rn(v[i]);
-    }
+    float v[8];
+    conv_vec8(x + x_off, coef + c_off, side, b0, b1, row, c0, v);
+    *reinterpret_cast<uint4*>(out + x_off + size_t(row) * kHidden + c0) = pack_bf16x8(v);
 }
 
 // Batched DFlash 2 output convolution fused with residual add and RMSNorm over seqs
-// independent 8-row blocks. Grid: (8, seqs, 1), 256 threads.
-extern "C" __global__ void __launch_bounds__(kRowThreads)
+// independent 8-row blocks. Grid: (8, seqs, 1), 288 threads.
+extern "C" __global__ void __launch_bounds__(kConvNormThreads)
 draft_conv_add_rms_norm_batch(const __nv_bfloat16* x, const __nv_bfloat16* coef,
-                              const __nv_bfloat16* base, __nv_bfloat16* residual,
-                              const __nv_bfloat16* weight, __nv_bfloat16* out, float eps) {
-    pdl_wait();
-    pdl_trigger();
+                              const __nv_bfloat16* __restrict__ conv_weight, __nv_bfloat16* residual,
+                              const __nv_bfloat16* __restrict__ weight, __nv_bfloat16* out, float eps) {
     const int row = blockIdx.x;
     const int seq = blockIdx.y;
+    const int c0 = threadIdx.x * 8;
+    const __nv_bfloat16* b = conv_weight + size_t(1) * kConvTaps * kHidden;
+    float b0[8], b1[8], w[8];
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(b + c0), b0);
+    if (row > 0) {
+        unpack_bf16x8(*reinterpret_cast<const uint4*>(b + kHidden + c0), b1);
+    }
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(weight + c0), w);
+    pdl_wait();
+    pdl_trigger();
     const size_t x_off = size_t(seq) * kBlock * kHidden;
     const size_t c_off = size_t(seq) * kBlock * kConvCoefficients;
-    float v[kRowVec];
-    conv_row(x + x_off, coef + c_off, 1, base, row, v);
-    const size_t base_index = x_off + size_t(row) * kHidden;
+    float v[8], res[8];
+    conv_vec8(x + x_off, coef + c_off, 1, b0, b1, row, c0, v);
+    const size_t base_index = x_off + size_t(row) * kHidden + c0;
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(residual + base_index), res);
+    float sq = 0.f;
 #pragma unroll
-    for (int i = 0; i < kRowVec; ++i) {
-        const size_t c = base_index + threadIdx.x + i * kRowThreads;
-        v[i] = __fadd_rn(bf(residual[c]), round_bf16(v[i]));
-        residual[c] = __float2bfloat16_rn(v[i]);
+    for (int i = 0; i < 8; ++i) {
+        v[i] = __fadd_rn(res[i], round_bf16(v[i]));
+        sq = fmaf(v[i], v[i], sq);
     }
-    store_normed_row(v, weight, out + base_index, eps);
+    *reinterpret_cast<uint4*>(residual + base_index) = pack_bf16x8(v);
+    const float inv = inv_rms(block_sum_288(sq), kHidden, eps);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = __fmul_rn(__fmul_rn(v[i], inv), w[i]);
+    }
+    *reinterpret_cast<uint4*>(out + base_index) = pack_bf16x8(v);
 }
 
 // Batched draft_block_rope_store for seqs independent 8-row blocks into per-sequence
@@ -3191,10 +3722,9 @@ draft_block_rope_store_batch(__nv_bfloat16* q, const __nv_bfloat16* k, const __n
     rope_store_head(k + src, v + src, ck, cv, dst, fp8 != 0, k_norm, inv_freq, position, eps, rope);
 }
 
-// Batched DFlash 2 block attention (G=4, BF16 rings, split-K).
-// Grid: (8, max_splits, seqs), 256 threads. `max_splits` caps the split count per sequence
-// and gives the sequence stride in `partial_out` / `partial_stats`.
-extern "C" __global__ void __launch_bounds__(kAttnThreads, 2)
+// Batched DFlash 2 block attention (G=4, BF16 rings, split-K), Tensor-Core MMA.
+// Grid: (8, max_splits, seqs), 128 threads, 32 KiB SMEM.
+extern "C" __global__ void __launch_bounds__(kTcAttnThreads, 2)
 draft_attention_g4_batch(const __nv_bfloat16* q, const unsigned long long* cache_table,
                          int32_t layer, int32_t layers, int32_t slots, const int32_t* controls,
                          int32_t window, int32_t row_window, int32_t max_splits,
@@ -3207,14 +3737,14 @@ draft_attention_g4_batch(const __nv_bfloat16* q, const unsigned long long* cache
     const void* cv = reinterpret_cast<const void*>(cache_table[entry + 1]);
     const size_t q_off = size_t(seq) * kBlock * kMaxGroup * kKvHeads * kHeadDim;
     const size_t p_rows = size_t(seq) * max_splits * kKvHeads * kBlock * kMaxGroup;
-    attention_split<kMaxGroup, false, false, false>(
+    attention_split_g4_tc<false, false, false, kMinKeysPerSplit>(
         q + q_off, ck, cv, slots, controls + size_t(seq) * 3, window, row_window, 0, 0,
         partial_out + p_rows * kHeadDim, partial_stats + p_rows * 2, max_splits, nullptr);
 }
 
-// Batched DFlash 2 block attention (G=4, E4M3 FP8 rings, split-K).
-// Grid: (8, max_splits, seqs), 256 threads.
-extern "C" __global__ void __launch_bounds__(kAttnThreads, 2)
+// Batched DFlash 2 block attention (G=4, E4M3 FP8 rings, split-K), Tensor-Core MMA.
+// Grid: (8, max_splits, seqs), 128 threads, 32 KiB SMEM.
+extern "C" __global__ void __launch_bounds__(kTcAttnThreads, 2)
 draft_attention_g4_batch_fp8(const __nv_bfloat16* q, const unsigned long long* cache_table,
                              int32_t layer, int32_t layers, int32_t slots, const int32_t* controls,
                              int32_t window, int32_t row_window, int32_t max_splits,
@@ -3227,15 +3757,14 @@ draft_attention_g4_batch_fp8(const __nv_bfloat16* q, const unsigned long long* c
     const void* cv = reinterpret_cast<const void*>(cache_table[entry + 1]);
     const size_t q_off = size_t(seq) * kBlock * kMaxGroup * kKvHeads * kHeadDim;
     const size_t p_rows = size_t(seq) * max_splits * kKvHeads * kBlock * kMaxGroup;
-    attention_split<kMaxGroup, true, false, false>(
+    attention_split_g4_tc<true, false, false, kMinKeysPerSplit>(
         q + q_off, ck, cv, slots, controls + size_t(seq) * 3, window, row_window, 0, 0,
         partial_out + p_rows * kHeadDim, partial_stats + p_rows * 2, max_splits, nullptr);
 }
 
-// Batched DFlash 2 block attention (G=4, BF16 rings, fused single-split no-combine).
-// Grid: (8, 1, seqs), 256 threads. Normalizes value / sum directly in registers and writes
-// BF16 `out`, skipping partial scratch and `draft_attention_combine_batch`.
-extern "C" __global__ void __launch_bounds__(kAttnThreads, 2)
+// Batched DFlash 2 block attention (G=4, BF16 rings, fused single-split no-combine), Tensor-Core MMA.
+// Grid: (8, 1, seqs), 128 threads, 32 KiB SMEM.
+extern "C" __global__ void __launch_bounds__(kTcAttnThreads, 2)
 draft_attention_g4_batch_nosplit(const __nv_bfloat16* q, const unsigned long long* cache_table,
                                  int32_t layer, int32_t layers, int32_t slots,
                                  const int32_t* controls, int32_t window, int32_t row_window,
@@ -3247,14 +3776,14 @@ draft_attention_g4_batch_nosplit(const __nv_bfloat16* q, const unsigned long lon
     const void* ck = reinterpret_cast<const void*>(cache_table[entry]);
     const void* cv = reinterpret_cast<const void*>(cache_table[entry + 1]);
     const size_t q_off = size_t(seq) * kBlock * kMaxGroup * kKvHeads * kHeadDim;
-    attention_split<kMaxGroup, false, true, false>(
+    attention_split_g4_tc<false, true, false, kMinKeysPerSplit>(
         q + q_off, ck, cv, slots, controls + size_t(seq) * 3, window, row_window, 0, 0,
         nullptr, nullptr, 1, out + q_off);
 }
 
-// Batched DFlash 2 block attention (G=4, E4M3 FP8 rings, fused single-split no-combine).
-// Grid: (8, 1, seqs), 256 threads.
-extern "C" __global__ void __launch_bounds__(kAttnThreads, 2)
+// Batched DFlash 2 block attention (G=4, E4M3 FP8 rings, fused single-split no-combine), Tensor-Core MMA.
+// Grid: (8, 1, seqs), 128 threads, 32 KiB SMEM.
+extern "C" __global__ void __launch_bounds__(kTcAttnThreads, 2)
 draft_attention_g4_batch_nosplit_fp8(const __nv_bfloat16* q, const unsigned long long* cache_table,
                                      int32_t layer, int32_t layers, int32_t slots,
                                      const int32_t* controls, int32_t window, int32_t row_window,
@@ -3266,14 +3795,14 @@ draft_attention_g4_batch_nosplit_fp8(const __nv_bfloat16* q, const unsigned long
     const void* ck = reinterpret_cast<const void*>(cache_table[entry]);
     const void* cv = reinterpret_cast<const void*>(cache_table[entry + 1]);
     const size_t q_off = size_t(seq) * kBlock * kMaxGroup * kKvHeads * kHeadDim;
-    attention_split<kMaxGroup, true, true, false>(
+    attention_split_g4_tc<true, true, false, kMinKeysPerSplit>(
         q + q_off, ck, cv, slots, controls + size_t(seq) * 3, window, row_window, 0, 0,
         nullptr, nullptr, 1, out + q_off);
 }
 
-// Batched draft_attention_combine for seqs blocks. Grid: (8, 8 * group, seqs), 128 threads.
+// Batched draft_attention_combine for seqs blocks. Grid: (8, 8 * group, seqs), 128 threads (4 warps).
 // `max_splits` matches the split cap passed to `draft_attention_g4_batch[_fp8]`.
-extern "C" __global__ void __launch_bounds__(kHeadDim)
+extern "C" __global__ void __launch_bounds__(kCombineThreads)
 draft_attention_combine_batch(const float* partial_out, const float* partial_stats,
                               const int32_t* controls, int32_t window, int32_t max_splits,
                               int32_t group, __nv_bfloat16* out) {
@@ -3286,26 +3815,10 @@ draft_attention_combine_batch(const float* partial_out, const float* partial_sta
     const int per_split = keys_per_split(keys, max_splits);
     const int splits = (keys + per_split - 1) / per_split;
     const int query_rows = kBlock * group;
-    const int kv = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
     const size_t p_base = size_t(seq) * max_splits * kKvHeads * query_rows;
-    const float* po = partial_out + p_base * kHeadDim;
-    const float* ps = partial_stats + p_base * 2;
-    float m = -INFINITY;
-    for (int s = 0; s < splits; ++s) {
-        m = fmaxf(m, ps[((size_t(s) * kKvHeads + kv) * query_rows + r) * 2]);
-    }
-    float sum = 0.f, value = 0.f;
-    for (int s = 0; s < splits; ++s) {
-        const size_t row = (size_t(s) * kKvHeads + kv) * query_rows + r;
-        const float stat = ps[row * 2];
-        const float w = stat == -INFINITY ? 0.f : expf(stat - m);
-        sum = fmaf(ps[row * 2 + 1], w, sum);
-        value = fmaf(po[row * kHeadDim + d], w, value);
-    }
-    const int token = r / group, head = kv * group + r % group;
     const size_t out_off = size_t(seq) * kBlock * group * kKvHeads * kHeadDim;
-    out[out_off + size_t(token) * group * kKvHeads * kHeadDim + head * kHeadDim + d] =
-        __float2bfloat16_rn(value / sum);
+    combine_block_row(partial_out + p_base * kHeadDim, partial_stats + p_base * 2, splits,
+                      blockIdx.x, blockIdx.y, query_rows, group, out + out_off);
 }
 
 // Copies rows 1..=steps of each sequence's 8-row block in y [seqs, 8, 2304] into contiguous

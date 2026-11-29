@@ -146,6 +146,7 @@ pub struct Spec {
     kv_commit_tree: CudaFunction,
     conv_commit_tree: CudaFunction,
     taps_compact_tree: CudaFunction,
+    prepare_verify: CudaFunction,
 }
 
 impl Spec {
@@ -172,7 +173,50 @@ impl Spec {
             kv_commit_tree: f("kv_commit_tree")?,
             conv_commit_tree: f("conv_commit_tree")?,
             taps_compact_tree: f("taps_compact_tree")?,
+            prepare_verify: f("prepare_verify")?,
         })
+    }
+
+    /// Populates `tokens[0..rows]` from device `anchor` + `drafts` and writes `start_val`
+    /// and `keep_val` by value in one tiny PDL kernel, avoiding 4 separate H2D/D2D memcpys.
+    #[expect(clippy::too_many_arguments, reason = "mirrors prepare_verify kernel")]
+    pub fn prepare_verify(
+        &self,
+        stream: &CudaStream,
+        anchor: &CudaSlice<i32>,
+        drafts: Option<&CudaView<'_, i32>>,
+        rows: usize,
+        start_val: u32,
+        keep_val: u32,
+        tokens: &mut CudaSlice<i32>,
+        start_out: &mut CudaSlice<u32>,
+        keep_out: &mut CudaSlice<u32>,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            (1..=VERIFY_ROWS).contains(&rows),
+            "{rows} rows, expected 1 to {VERIFY_ROWS}"
+        );
+        check_len("anchor", anchor.len(), 1)?;
+        if let Some(d) = drafts {
+            check_len("drafts", d.len(), rows - 1)?;
+        } else {
+            ensure!(rows == 1, "drafts missing for {rows} verify rows");
+        }
+        ensure!(tokens.len() >= rows, "tokens buffer too short");
+        check_len("start_out", start_out.len(), 1)?;
+        check_len("keep_out", keep_out.len(), 1)?;
+        let mut args = KernelArgs::default();
+        args.ptr(anchor, stream)
+            .opt(drafts, stream)
+            .i32(i32::try_from(rows)?)
+            .u32(start_val)
+            .u32(keep_val)
+            .ptr_mut(tokens, stream)
+            .ptr_mut(start_out, stream)
+            .ptr_mut(keep_out, stream);
+        // SAFETY: arguments match `prepare_verify`; all lengths are validated above, and the
+        // kernel calls `pdl_wait()` before reading `anchor` or `drafts`.
+        unsafe { args.launch_pdl(stream, &self.prepare_verify, one_block(32)) }
     }
 
     /// Copies the rows of `src` `[rows, 2304]` into tap `tap` of `taps`

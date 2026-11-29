@@ -18,6 +18,8 @@
 // `__fmul_rn` and `__fadd_rn`, which it never contracts.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cstdint>
 
 #include "packed.cuh"
@@ -688,6 +690,48 @@ __device__ __forceinline__ float relative_bias_dot(const float (&r)[kRelDim], co
 // attention_batch in attention.cu) and `positions` ([seqs]) are not null: each group of
 // `rows_per_seq` rows is its own chunk, with its own k and v conv states (words 2 and 3)
 // starting at `positions[row / rows_per_seq]`.
+// Nearest E2M1 value (ties to even), bit-identical to `e2m1_round` in `attention.cu`.
+__device__ __forceinline__ float norm_e2m1_round(float y) {
+    const float a = fabsf(y);
+    float r;
+    if (a <= 0.25f) {
+        r = 0.f;
+    } else if (a < 0.75f) {
+        r = 0.5f;
+    } else if (a <= 1.25f) {
+        r = 1.f;
+    } else if (a < 1.75f) {
+        r = 1.5f;
+    } else if (a <= 2.5f) {
+        r = 2.f;
+    } else if (a < 3.5f) {
+        r = 3.f;
+    } else if (a <= 5.f) {
+        r = 4.f;
+    } else {
+        r = 6.f;
+    }
+    return copysignf(r, y);
+}
+
+// In-register NVFP4 (mode == 1, group 16) or NVFP4-G32 (mode == 4, group 32) rounding
+// across a warp owning one 128-dim head (4 elements per lane), bit-identical to
+// `kv_round_bf16` in `attention.cu`.
+__device__ __forceinline__ void norm_round_nvfp4(float (&x)[4], int mode) {
+    float amax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    if (mode == 4) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    }
+    const __nv_fp8_storage_t s8 = __nv_cvt_float_to_fp8(amax / 6.f, __NV_SATFINITE, __NV_E4M3);
+    const float s = __half2float(__half(__nv_cvt_fp8_to_halfraw(s8, __NV_E4M3)));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        x[j] = s == 0.f ? 0.f : norm_e2m1_round(__fdiv_rn(x[j], s)) * s;
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(kPostThreads)
 attention_post_rows_bf16(const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
                          const __nv_bfloat16* __restrict__ k_weight, const __nv_bfloat16* __restrict__ v_weight,
@@ -699,7 +743,8 @@ attention_post_rows_bf16(const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
                          __nv_bfloat16* q, __nv_bfloat16* r, const uint32_t* start, int log_scale, float alpha,
                          float n_floor, float qk_threshold, float rel_threshold, float eps,
                          const __nv_bfloat16* __restrict__ table, __nv_bfloat16* bias, int extent,
-                         const unsigned long long* states, const uint32_t* positions, int rows_per_seq) {
+                         const unsigned long long* states, const uint32_t* positions, int rows_per_seq,
+                         int kv_round_mode) {
     const int row = blockIdx.y;
     const int b = blockIdx.x;
     const int seq = states != nullptr ? row / rows_per_seq : 0;
@@ -872,12 +917,26 @@ attention_post_rows_bf16(const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
         for (int i = 0; i < kVec; ++i) {
             y[i] = __fmul_rn(y[i], factor);
         }
+        if (kv_round_mode != 0) {
+#pragma unroll
+            for (int i = 0; i < kVec; ++i) {
+                y[i] = __bfloat162float(__float2bfloat16(y[i]));
+            }
+            norm_round_nvfp4(y, kv_round_mode);
+        }
         store_bf16x4(k + at, y);
     } else {
         const float scale = inv_rms_f32(warp_sum(fma_sum_squares(y)), kHeadDim, eps);
 #pragma unroll
         for (int i = 0; i < kVec; ++i) {
             y[i] *= scale;
+        }
+        if (kv_round_mode != 0) {
+#pragma unroll
+            for (int i = 0; i < kVec; ++i) {
+                y[i] = __bfloat162float(__float2bfloat16(y[i]));
+            }
+            norm_round_nvfp4(y, kv_round_mode);
         }
         store_bf16x4(v + at, y);
     }

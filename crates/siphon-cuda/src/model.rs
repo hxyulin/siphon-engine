@@ -53,6 +53,7 @@ use crate::{
         },
         linear_nvfp4::{ARGMAX_MAX_BLOCKS as NVFP4_ARGMAX_MAX_BLOCKS, LinearNvfp4, Nvfp4Gemv},
         linear_rows::{self, LinearRows, RowsProduct},
+        megakernel::{self, MegaAttnScratch, Megakernel},
         misc::{ArgmaxScratch, DepthGateSlot, Misc},
         norm::{KvConvWeights, Norm},
         routing::{DepthStep, NormDest, Routing, StepPartial},
@@ -80,6 +81,7 @@ struct Kernels {
     linear_fp8: LinearFp8,
     linear_nvfp4: LinearNvfp4,
     linear_rows: LinearRows,
+    megakernel: Megakernel,
     misc: Misc,
     norm: Norm,
     routing: Routing,
@@ -324,6 +326,7 @@ struct AttentionTemps {
     gate: CudaSlice<bf16>,
     sinks: CudaSlice<bf16>,
     partials: AttentionScratch,
+    mega_partials: MegaAttnScratch,
     gated: CudaSlice<bf16>,
     /// The output projection, BF16 `[hidden]`.
     proj: CudaSlice<bf16>,
@@ -391,6 +394,7 @@ impl Scratch {
                 gate: zeros(stream, heads * head_dim)?,
                 sinks: zeros(stream, heads)?,
                 partials: AttentionScratch::new(stream)?,
+                mega_partials: MegaAttnScratch::new(stream)?,
                 gated: zeros(stream, heads * head_dim)?,
                 proj: zeros(stream, hidden)?,
             },
@@ -447,11 +451,13 @@ pub struct Model {
     scratch: Scratch,
     /// Rows of `scratch.blocks` a step can fill.
     max_blocks: usize,
+    short_graph: Option<StepGraph>,
     graph: Option<StepGraph>,
     /// Long-context step graph (`position >= WIDE_MIN_POSITION`) using `decode_step_fp4[_g32]_wide`.
     long_graph: Option<StepGraph>,
     /// The step that also records the draft's taps ([`Model::step_with_taps`]), and its
     /// taps, BF16 `[taps, hidden]`.
+    short_tap_graph: Option<StepGraph>,
     tap_graph: Option<StepGraph>,
     /// Long-context tap-recording step graph (`position >= WIDE_MIN_POSITION`).
     long_tap_graph: Option<StepGraph>,
@@ -674,6 +680,7 @@ impl Model {
             linear_fp8: LinearFp8::load(ctx)?,
             linear_nvfp4: LinearNvfp4::load(ctx)?,
             linear_rows: LinearRows::load(ctx)?,
+            megakernel: Megakernel::load(ctx)?,
             misc: Misc::load(ctx)?,
             norm: Norm::load(ctx)?,
             routing: Routing::load(ctx)?,
@@ -821,8 +828,10 @@ impl Model {
             ring_slab,
             scratch,
             max_blocks,
+            short_graph: None,
             graph: None,
             long_graph: None,
+            short_tap_graph: None,
             tap_graph: None,
             long_tap_graph: None,
             step_taps: None,
@@ -1022,8 +1031,10 @@ impl Model {
             }
         }
         self.ring_slab = None;
+        self.short_graph = None;
         self.graph = None;
         self.long_graph = None;
+        self.short_tap_graph = None;
         self.tap_graph = None;
         self.long_tap_graph = None;
         self.verify = None;
@@ -1065,6 +1076,7 @@ impl Model {
         );
         if layout != self.tap_layout {
             self.tap_layout = layout;
+            self.short_tap_graph = None;
             self.tap_graph = None;
             self.long_tap_graph = None;
             self.step_taps = None;
@@ -1309,8 +1321,10 @@ impl Model {
         pruning.validate()?;
         if pruning != self.ctx.moe_pruning {
             self.ctx.moe_pruning = pruning;
+            self.short_graph = None;
             self.graph = None;
             self.long_graph = None;
+            self.short_tap_graph = None;
             self.tap_graph = None;
             self.long_tap_graph = None;
             self.verify_graphs.iter_mut().for_each(|g| *g = None);
@@ -1352,8 +1366,10 @@ impl Model {
             }
         }
         self.ctx.kv_rounding = rounding;
+        self.short_graph = None;
         self.graph = None;
         self.long_graph = None;
+        self.short_tap_graph = None;
         self.tap_graph = None;
         self.long_tap_graph = None;
         self.verify_graphs.iter_mut().for_each(|g| *g = None);
@@ -1701,32 +1717,39 @@ impl Model {
         )?;
         let wide_fp4 =
             self.has_wide_fp4_global() && position >= crate::ops::attention::WIDE_MIN_POSITION;
+        let short_ctx = self.can_use_megakernel() && position < megakernel::SHORT_ATTN_MAX_POSITION;
         if let Some(trace) = trace {
             *trace = Trace::default();
-            self.enqueue(Some(trace), false, wide_fp4)?;
+            self.enqueue(Some(trace), false, wide_fp4, false)?;
             self.capped_valid = true;
         } else {
-            let need_capture = match (taps, wide_fp4) {
-                (false, false) => self.graph.is_none(),
-                (false, true) => self.long_graph.is_none(),
-                (true, false) => self.tap_graph.is_none(),
-                (true, true) => self.long_tap_graph.is_none(),
+            let need_capture = match (taps, short_ctx, wide_fp4) {
+                (false, true, _) => self.short_graph.is_none(),
+                (false, false, false) => self.graph.is_none(),
+                (false, false, true) => self.long_graph.is_none(),
+                (true, true, _) => self.short_tap_graph.is_none(),
+                (true, false, false) => self.tap_graph.is_none(),
+                (true, false, true) => self.long_tap_graph.is_none(),
             };
             if need_capture {
-                let graph = self.capture(taps, wide_fp4)?;
-                let slot = match (taps, wide_fp4) {
-                    (false, false) => &mut self.graph,
-                    (false, true) => &mut self.long_graph,
-                    (true, false) => &mut self.tap_graph,
-                    (true, true) => &mut self.long_tap_graph,
+                let graph = self.capture(taps, wide_fp4, short_ctx)?;
+                let slot = match (taps, short_ctx, wide_fp4) {
+                    (false, true, _) => &mut self.short_graph,
+                    (false, false, false) => &mut self.graph,
+                    (false, false, true) => &mut self.long_graph,
+                    (true, true, _) => &mut self.short_tap_graph,
+                    (true, false, false) => &mut self.tap_graph,
+                    (true, false, true) => &mut self.long_tap_graph,
                 };
                 *slot = Some(graph);
             }
-            let graph = match (taps, wide_fp4) {
-                (false, false) => &self.graph,
-                (false, true) => &self.long_graph,
-                (true, false) => &self.tap_graph,
-                (true, true) => &self.long_tap_graph,
+            let graph = match (taps, short_ctx, wide_fp4) {
+                (false, true, _) => &self.short_graph,
+                (false, false, false) => &self.graph,
+                (false, false, true) => &self.long_graph,
+                (true, true, _) => &self.short_tap_graph,
+                (true, false, false) => &self.tap_graph,
+                (true, false, true) => &self.long_tap_graph,
             };
             graph
                 .as_ref()
@@ -1914,11 +1937,33 @@ impl Model {
         })
     }
 
+    /// Whether this model configuration and device can use the PDL-native fused decode kernels.
+    fn can_use_megakernel(&self) -> bool {
+        if !self.ctx.kernels.megakernel.is_supported() {
+            return false;
+        }
+        if std::env::var("SIPHON_NO_MEGAKERNEL").as_deref() == Ok("1") {
+            return false;
+        }
+        let cfg = &self.ctx.config;
+        cfg.hidden_size == megakernel::HIDDEN
+            && cfg.sconv_kernel_size == 4
+            && cfg.n_routed_experts == 128
+            && cfg.num_experts_per_tok == 8
+            && cfg.loop_config.gate_rank == 64
+            && self.max_blocks <= 5
+    }
+
     /// Records the untraced step as a CUDA graph.
-    fn capture(&mut self, taps: bool, wide_fp4: bool) -> anyhow::Result<StepGraph> {
+    fn capture(
+        &mut self,
+        taps: bool,
+        wide_fp4: bool,
+        short_ctx: bool,
+    ) -> anyhow::Result<StepGraph> {
         let stream = Arc::clone(&self.ctx.stream);
         stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let enqueued = self.enqueue(None, taps, wide_fp4);
+        let enqueued = self.enqueue(None, taps, wide_fp4, short_ctx);
         // End the capture even when enqueueing failed, so the stream is usable again.
         let graph = stream.end_capture(CUgraphInstantiate_flags(0));
         enqueued.context("capturing the decode step")?;
@@ -1939,7 +1984,9 @@ impl Model {
         mut trace: Option<&mut Trace>,
         taps: bool,
         wide_fp4: bool,
+        short_ctx: bool,
     ) -> anyhow::Result<()> {
+        let use_mega = trace.is_none() && self.can_use_megakernel();
         let ctx = &self.ctx;
         let s = &mut self.scratch;
         let mut taps = StepTaps {
@@ -2017,6 +2064,8 @@ impl Model {
                     looped: None,
                     next: next_plan(),
                     wide_fp4,
+                    use_mega,
+                    short_ctx,
                 },
                 &mut blocks,
                 trace.as_deref_mut(),
@@ -2075,6 +2124,8 @@ impl Model {
                         looped: (pass > 0).then_some(i),
                         next: next_plan(),
                         wide_fp4,
+                        use_mega,
+                        short_ctx,
                     },
                     &mut blocks,
                     trace.as_deref_mut(),
@@ -2095,6 +2146,8 @@ impl Model {
                     looped: None,
                     next: next_plan(),
                     wide_fp4,
+                    use_mega,
+                    short_ctx,
                 },
                 &mut blocks,
                 trace.as_deref_mut(),
@@ -2102,28 +2155,46 @@ impl Model {
         }
 
         ctx.kernels.linear.join_prefetch(&ctx.stream)?;
-        ctx.kernels.routing.depth_attention_step(
-            &ctx.stream,
-            DepthStep {
-                blocks: blocks.rows(&s.blocks, hidden)?,
-                partial: StepPartial::Bf16(s.hidden.as_view()),
-                normed_partial: None,
-                queries: ctx.weights.final_query.as_view(),
-                batch: 1,
-                out: None,
-                dests: [
-                    Some(NormDest {
-                        out: s.final_hidden.as_view_mut(),
-                        weight: Some(&ctx.weights.norm),
-                    }),
-                    None,
-                    None,
-                    None,
-                ],
-                dst_stride: 0,
-            },
-            ctx.eps(),
-        )?;
+        if use_mega {
+            let block_rows = blocks.rows(&s.blocks, hidden)?;
+            let hid_view = s.hidden.as_view();
+            let q_view = ctx.weights.final_query.as_view();
+            let [_, q1, q2] = &mut s.qkv_in;
+            ctx.kernels.megakernel.depth_attn_fast_pre(
+                &ctx.stream,
+                &block_rows,
+                &hid_view,
+                None,
+                &q_view,
+                1,
+                [&mut s.final_hidden, q1, q2],
+                [Some(&ctx.weights.norm), None, None],
+                ctx.eps(),
+            )?;
+        } else {
+            ctx.kernels.routing.depth_attention_step(
+                &ctx.stream,
+                DepthStep {
+                    blocks: blocks.rows(&s.blocks, hidden)?,
+                    partial: StepPartial::Bf16(s.hidden.as_view()),
+                    normed_partial: None,
+                    queries: ctx.weights.final_query.as_view(),
+                    batch: 1,
+                    out: None,
+                    dests: [
+                        Some(NormDest {
+                            out: s.final_hidden.as_view_mut(),
+                            weight: Some(&ctx.weights.norm),
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                    dst_stride: 0,
+                },
+                ctx.eps(),
+            )?;
+        }
         taps.final_hidden(ctx, &s.final_hidden)?;
         if let Some(lm_head) = &ctx.weights.lm_head_nvfp4 {
             if let Some(t) = trace {
@@ -2317,6 +2388,10 @@ struct VisitPlan {
     next: Upcoming,
     /// Whether large global NVFP4 / NVFP4-G32 caches should use the wide streaming kernel.
     wide_fp4: bool,
+    /// Whether to use the Blackwell PDL-native fused decode kernels.
+    use_mega: bool,
+    /// Whether `position < SHORT_ATTN_MAX_POSITION` (uses compact 4-split attention grid).
+    short_ctx: bool,
 }
 
 /// Each visit's layer and whether it takes messages, with the visits after it: each visit
@@ -2540,6 +2615,8 @@ impl Ctx {
             looped,
             next,
             wide_fp4,
+            use_mega,
+            short_ctx,
         } = plan;
         let w = &self.weights.layers[layer];
         let sliding = self.config.is_sliding(layer);
@@ -2576,6 +2653,8 @@ impl Ctx {
                 messages: gates.map(|(g, i)| (g, i, &s.messages)),
             },
             sliding,
+            block_start,
+            use_mega,
         )?;
         if block_start {
             blocks.len += 1;
@@ -2594,6 +2673,8 @@ impl Ctx {
             sliding,
             [q_in, k_in, v_in],
             wide_fp4,
+            use_mega,
+            short_ctx,
         )?;
         // The post-attention conv and residual add, depth attention for the MLP input,
         // optional MLP message gate, and MoE router.
@@ -2603,20 +2684,58 @@ impl Ctx {
             let msg_off = (i * MESSAGE_SLOTS + 3) * hidden;
             let msg_in_row = i * 2 * hidden + hidden..i * 2 * hidden + 2 * hidden;
             let g = &gates[3];
-            let mut slot = DepthGateSlot {
-                down_weight: g.down.as_ref(),
-                input_msg: s.gate.inputs[3].slice(msg_in_row),
-                forget: &g.forget,
-                gain: &g.gain,
-                fp8: g.fp8.as_ref(),
-                norm_weight: &w.mlp_norm,
-                normed: s.mlp_x.as_view_mut(),
-            };
             let block_rows = blocks.rows(&s.blocks, hidden)?;
             let proj_view = s.attention.proj.as_view();
             let hid_view = (!block_start).then(|| s.hidden.as_view());
             let mlp_q_view = w.mlp_query.as_view();
-            self.kernels.misc.depth_gate_mlp_step(
+            if use_mega && let Some(gfp8) = g.fp8.as_ref() {
+                self.kernels.megakernel.depth_gate_mlp_zg_fp8(
+                    &self.stream,
+                    &block_rows,
+                    &proj_view,
+                    &w.post_attention_conv,
+                    conv_state.as_view_mut(),
+                    hid_view.as_ref(),
+                    s.residual.as_view_mut(),
+                    &mlp_q_view,
+                    gfp8,
+                    &s.gate.inputs[3].slice(msg_in_row),
+                    &s.messages.slice(msg_off..msg_off + hidden),
+                    &w.mlp_norm,
+                    &mut s.mlp_x,
+                    self.eps(),
+                )?;
+            } else {
+                let mut slot = DepthGateSlot {
+                    down_weight: g.down.as_ref(),
+                    input_msg: s.gate.inputs[3].slice(msg_in_row),
+                    forget: &g.forget,
+                    gain: &g.gain,
+                    fp8: g.fp8.as_ref(),
+                    norm_weight: &w.mlp_norm,
+                    normed: s.mlp_x.as_view_mut(),
+                };
+                self.kernels.misc.depth_gate_mlp_step(
+                    &self.stream,
+                    &block_rows,
+                    &proj_view,
+                    &w.post_attention_conv,
+                    conv_state.as_view_mut(),
+                    hid_view.as_ref(),
+                    s.residual.as_view_mut(),
+                    &mlp_q_view,
+                    &mut slot,
+                    &s.messages.slice(msg_off..msg_off + hidden),
+                    None,
+                    self.eps(),
+                )?;
+            }
+        } else if use_mega {
+            let block_rows = blocks.rows(&s.blocks, hidden)?;
+            let proj_view = s.attention.proj.as_view();
+            let hid_view = (!block_start).then(|| s.hidden.as_view());
+            let mlp_q_view = w.mlp_query.as_view();
+            self.kernels.megakernel.depth_attn_fast_conv(
                 &self.stream,
                 &block_rows,
                 &proj_view,
@@ -2625,9 +2744,8 @@ impl Ctx {
                 hid_view.as_ref(),
                 s.residual.as_view_mut(),
                 &mlp_q_view,
-                &mut slot,
-                &s.messages.slice(msg_off..msg_off + hidden),
-                None,
+                &mut s.mlp_x,
+                &w.mlp_norm,
                 self.eps(),
             )?;
         } else {
@@ -2714,6 +2832,8 @@ impl Ctx {
         w: &LayerWeights,
         a: AttentionInputs<'_>,
         sliding: bool,
+        block_start: bool,
+        use_mega: bool,
     ) -> anyhow::Result<bool> {
         let hidden = self.hidden();
         let norms: [&CudaSlice<bf16>; 3] = match &w.input_norms {
@@ -2741,6 +2861,35 @@ impl Ctx {
         if let Some((gates, looped, messages)) = a.messages {
             let msg_in_row = looped * 2 * hidden + hidden..looped * 2 * hidden + 2 * hidden;
             let message = looped * MESSAGE_SLOTS * hidden;
+            let x_view = a.x.as_view();
+            let q_view = query.as_view();
+            if use_mega
+                && let (Some(f0), Some(f1), Some(f2)) = (
+                    gates[0].fp8.as_ref(),
+                    gates[1].fp8.as_ref(),
+                    gates[2].fp8.as_ref(),
+                )
+            {
+                self.kernels.megakernel.depth_gate_pre_zg_fp8(
+                    &self.stream,
+                    &a.states,
+                    &x_view,
+                    block_start.then_some(a.normed),
+                    &q_view,
+                    if shared { 0 } else { hidden },
+                    [f0, f1, f2],
+                    [
+                        g0.slice(msg_in_row.clone()),
+                        g1.slice(msg_in_row.clone()),
+                        g2.slice(msg_in_row),
+                    ],
+                    &messages.slice(message..message + 3 * hidden),
+                    norms,
+                    [q0, q1, q2],
+                    self.eps(),
+                )?;
+                return Ok(false);
+            }
             let mut slots = [
                 DepthGateSlot {
                     down_weight: gates[0].down.as_ref(),
@@ -2770,8 +2919,6 @@ impl Ctx {
                     normed: q2.as_view_mut(),
                 },
             ];
-            let x_view = a.x.as_view();
-            let q_view = query.as_view();
             self.kernels.misc.depth_gate_step(
                 &self.stream,
                 &a.states,
@@ -2787,6 +2934,27 @@ impl Ctx {
             return Ok(false);
         }
         // Without messages, the depth-attention kernel applies the input norms directly.
+        if use_mega {
+            let x_view = a.x.as_view();
+            let q_view = query.as_view();
+            let ws = if shared {
+                [Some(norms[0]), None, None]
+            } else {
+                [Some(norms[0]), Some(norms[1]), Some(norms[2])]
+            };
+            self.kernels.megakernel.depth_attn_fast_pre(
+                &self.stream,
+                &a.states,
+                &x_view,
+                block_start.then_some(a.normed),
+                &q_view,
+                count,
+                [q0, q1, q2],
+                ws,
+                self.eps(),
+            )?;
+            return Ok(shared);
+        }
         let dests = if shared {
             [
                 Some(NormDest {
@@ -2841,6 +3009,8 @@ impl Ctx {
         sliding: bool,
         [q_in, k_in, v_in]: [&CudaSlice<bf16>; 3],
         wide_fp4: bool,
+        use_mega: bool,
+        short_ctx: bool,
     ) -> anyhow::Result<()> {
         let cfg = &self.config;
         let a = &w.attention;
@@ -2883,7 +3053,6 @@ impl Ctx {
                 .linear
                 .gemv_bf16(&self.stream, &mut products, Start::Serial)?;
         }
-        drop(outs);
 
         let conv = match &a.kv_conv {
             KvConv::Static { k, v } => KvConvWeights::Static { k, v },
@@ -2899,42 +3068,61 @@ impl Ctx {
         // Post-processing, relative bias, KV append, attention and output gate in one
         // launch.
         let [k_state, v_state, ..] = &mut state.conv;
-        self.kernels.attention.decode_step(
-            &self.stream,
-            &mut state.kv,
-            position,
-            &mut t.partials,
-            DecodeStep {
-                k_raw: &t.k_raw,
-                v_raw: &t.v_raw,
-                conv,
-                k_state,
-                v_state,
-                q_raw: &t.q_raw,
-                q_scale: &a.q_clip_scale,
-                r_raw: &t.r_raw,
-                r_scale: &a.rel_clip_scale,
-                table: &a.rel_table,
-                sinks: &t.sinks,
-                gate: &t.gate,
-                log_scale: (!sliding)
-                    .then_some((cfg.log_scaling_alpha, cfg.log_scaling_n_floor as f32)),
-                qk_threshold: cfg.qk_l2_clip_threshold,
-                rel_threshold: cfg.rel_l2_clip_threshold,
-                eps: self.eps(),
-                out: &mut t.gated,
-                // With FP8 weights, a full sliding window in 32 one-tile splits took a step at
-                // 32K from 3.367 to 3.328 ms and at context 0 from 2.814 to 2.818 ms. With
-                // BF16 weights, whose unpaced prefetch then competes with the window's reads,
-                // it took 4.770 to 4.834 ms at 32K and 3.736 to 3.755 at context 0.
-                min_split_slots: if w.fp8.is_some() {
-                    ONE_TILE_SPLIT_SLOTS
-                } else {
-                    MIN_SPLIT_SLOTS
-                },
-                prefer_wide: wide_fp4,
+        let mut decode_step = DecodeStep {
+            k_raw: &t.k_raw,
+            v_raw: &t.v_raw,
+            conv,
+            k_state,
+            v_state,
+            q_raw: &t.q_raw,
+            q_scale: &a.q_clip_scale,
+            r_raw: &t.r_raw,
+            r_scale: &a.rel_clip_scale,
+            table: &a.rel_table,
+            sinks: &t.sinks,
+            gate: &t.gate,
+            log_scale: (!sliding)
+                .then_some((cfg.log_scaling_alpha, cfg.log_scaling_n_floor as f32)),
+            qk_threshold: cfg.qk_l2_clip_threshold,
+            rel_threshold: cfg.rel_l2_clip_threshold,
+            eps: self.eps(),
+            out: &mut t.gated,
+            min_split_slots: if w.fp8.is_some() {
+                ONE_TILE_SPLIT_SLOTS
+            } else {
+                MIN_SPLIT_SLOTS
             },
-        )?;
+            prefer_wide: wide_fp4,
+        };
+        let mega_splits = if use_mega {
+            if short_ctx {
+                Some(megakernel::SHORT_ATTN_SPLITS)
+            } else if sliding {
+                Some(megakernel::SLIDING_ATTN_SPLITS)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(splits) = mega_splits {
+            self.kernels.megakernel.decode_step_wg3(
+                &self.stream,
+                &mut state.kv,
+                position,
+                &mut t.mega_partials,
+                &mut decode_step,
+                splits,
+            )?;
+        } else {
+            self.kernels.attention.decode_step(
+                &self.stream,
+                &mut state.kv,
+                position,
+                &mut t.partials,
+                decode_step,
+            )?;
+        }
         // The NVFP4 decode step rounds its own row.
         if state.round && state.kv.format() == KvFormat::Bf16 {
             self.kernels.attention.round_cache_row(
