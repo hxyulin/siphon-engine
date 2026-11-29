@@ -3,11 +3,14 @@
 //
 // Preserves full Blackwell Programmatic Dependent Launch (PDL) overlap and concurrent
 // side-stream `prefetch_l2_paced` while slashing per-visit latency across all 48 visits:
-//   1. `depth_gate_mlp_zerogather_fp8_2304` & `depth_gate_pre_zerogather_fp8_2304` (16-CTA
-//      cluster on GB202, global mailbox fallback on non-GB202 / sm_89; 288 threads/CTA, 0 spills):
+//   1. `depth_gate_mlp_zerogather_fp8_2304` & `depth_gate_pre_zerogather_fp8_2304` (portable 8-CTA
+//      cluster on all Blackwell dies, global mailbox fallback on sm_89; 576 threads/CTA, 96 regs,
+//      0 spills):
 //      Eliminates the 512-store `gather` DSMEM hop + `gather_barrier` + explicit `conv_state`
-//      cluster barrier, swizzles `x_down` SMEM bank-conflict-free via warp-pair shuffles, and
-//      pre-converts FP8 gate weights to F16x2 before `pdl_wait()`.
+//      cluster barrier, cuts cluster width 2x (4x less DSMEM traffic, faster GPC scheduling),
+//      swizzles `x_down` SMEM bank-conflict-free via warp-pair shuffles, and matches Blackwell
+//      PDL ordering (`wait` before `trigger` on pre-attn so side-stream `prefetch_l2_paced` is
+//      never starved; `trigger` before `wait` on post-attn MLP for full `moe_router` preload).
 //   2. `depth_attn_c4_{pre,conv}_2304` (4-CTA cluster, 160 threads/CTA on sm_120a) and
 //      `depth_attn_c1_{pre,conv}_2304` (1-CTA, 576 threads/CTA, zero mailboxes on sm_89):
 //      Replaces the 1-CTA 288-thread `depth_attention_step_2304` bottleneck across all 48
@@ -40,18 +43,18 @@ constexpr int kHidden = 2304;
 constexpr int kDaBlocks = 5;
 constexpr int kDaPartial = kDaBlocks;
 
-constexpr int kGateCluster = 16;
-constexpr int kGateThreads = 288;
-constexpr int kGateWarps = 9;
+constexpr int kGateCluster = 8;
+constexpr int kGateThreads = 576;
+constexpr int kGateWarps = 18;
 constexpr int kGateRank = 64;
 constexpr int kGateHalves = 2;
-constexpr int kGateBlocks = kGateCluster * kGateHalves;       // 32
-constexpr int kGateRowsPerRank = kGateRank / kGateCluster;    // 4
+constexpr int kGateBlocks = kGateCluster * kGateHalves;       // 16
+constexpr int kGateRowsPerRank = kGateRank / kGateCluster;    // 8
 constexpr int kLanesPerRow = 4;
 constexpr int kRowsPerWarp = 32 / kLanesPerRow;               // 8
-constexpr int kGateRowsPerBlock = kGateWarps * kRowsPerWarp;  // 72
+constexpr int kGateRowsPerBlock = kGateWarps * kRowsPerWarp;  // 144
 constexpr int kGateSteps = kGateRank / (4 * kLanesPerRow);    // 4
-constexpr int kChPerBlock = kHidden / kGateCluster;           // 144
+constexpr int kChPerBlock = kHidden / kGateCluster;           // 288
 
 constexpr float kShortConvDivisor = static_cast<float>(2.23606797749979);
 
@@ -173,17 +176,17 @@ __device__ __forceinline__ uint32_t cluster_rank() {
 #endif
 
 __device__ __forceinline__ uint32_t gate_cluster_rank() {
-#if SIPHON_CLUSTER16
+#if !SIPHON_SM89
     return cluster_rank();
 #else
     return blockIdx.x % kGateCluster;
 #endif
 }
 
-#if !SIPHON_CLUSTER16
-// Per-block mailboxes for depth_gate_zerogather_fp8_run on non-GB202 Blackwell dies & sm_89
-// (3 gates x 16 blocks, 24 KiB covers the full ~21.4 KiB static SMEM frame).
-__device__ sm89::Mailboxes<3 * kGateCluster, 24576> mega_gate_mail;
+#if SIPHON_SM89
+// Per-block mailboxes for depth_gate_zerogather_fp8_run on Ada (`sm_89`, no clusters):
+// 3 gates x 8 blocks, 28 KiB covers the full ~24.1 KiB static SMEM frame.
+__device__ sm89::Mailboxes<3 * kGateCluster, 28672> mega_gate_mail;
 #endif
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) {
@@ -284,7 +287,7 @@ __device__ __forceinline__ void unpack4_h2(uint32_t h0, uint32_t h1, float (&v)[
 }
 
 // ===========================================================================
-// Win #1: 16-CTA Zero-Gather FP8 Depth-Gate with swizzled SMEM + pre-converted F16x2 weights
+// Win #1: Portable 8-CTA (576-thread) Zero-Gather FP8 Depth-Gate with swizzled SMEM
 // ===========================================================================
 template <bool kConvResidual>
 __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
@@ -301,19 +304,19 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
 
     struct MailSmem {
         __align__(16) __nv_bfloat16 down_s[kGateRank];       // 128 B
-        __align__(16) float norm_parts[kGateBlocks];         // 128 B
+        __align__(16) float norm_parts[kGateBlocks];         // 64 B
         __align__(8) uint64_t arrived[2];                    // 16 B
     };
     __shared__ MailSmem mail;
-    __shared__ __align__(16) float h_smem[kChPerBlock];       // 576 B
-    __shared__ __align__(16) float conv_upd[3][kChPerBlock];  // 1,728 B
+    __shared__ __align__(16) float h_smem[kChPerBlock];       // 1,152 B
+    __shared__ __align__(16) float conv_upd[3][kChPerBlock];  // 3,456 B
     __shared__ float red[kGateWarps][8];
     __shared__ float red_norm[kGateWarps];
-    __shared__ float down_half[kGateRowsPerRank][2];          // 32 B
+    __shared__ float down_half[kGateRowsPerRank][2];          // 64 B
     __shared__ float warp_ss[kGateHalves][kGateWarps];
 
     union PhaseSmem {
-        uint4 conv_taps[4][kGateThreads];                  // 18,432 B
+        uint4 conv_taps[2][kGateThreads];                  // 18,432 B
         __align__(16) uint4 x_down_u4[(2 * kHidden) / 8];  // 576 uint4s = 9,216 B (swizzled!)
     };
     __shared__ __align__(16) PhaseSmem psm;
@@ -322,15 +325,14 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
     const int lane = t & 31;
     const int warp = t >> 5;
     const int sub = lane & 3;
-    const int ca = 4 * t;
-    const int cb = 4 * (t + kGateThreads);
+    const int col = 4 * t;  // 576 * 4 = 2304
     const uint32_t rank = gate_cluster_rank();
     const int ch0 = int(rank) * kChPerBlock;
 
     const uint32_t down_barrier = smem_addr(&mail.arrived[0]);
     const uint32_t norm_barrier = smem_addr(&mail.arrived[1]);
 
-#if SIPHON_CLUSTER16
+#if !SIPHON_SM89
     if (t == 0) {
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(down_barrier) : "memory");
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(norm_barrier) : "memory");
@@ -341,20 +343,17 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
     asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
 #endif
 
-    // Preload ALL read-only weights & pre-convert E4M3 -> F16x2 BEFORE `pdl_wait()`!
-    float q[8];
-    load8_f32(query, ca, cb, q);
+    // Preload ALL read-only weights in raw E4M3 BEFORE `pdl_wait()` (fits in 96 regs, 0 spills!).
+    float q[4];
+    load4_f32(query + col, q);
     if constexpr (kConvResidual) {
-        const uint4* cwa = reinterpret_cast<const uint4*>(conv_weight + 4 * ca);
-        const uint4* cwb = reinterpret_cast<const uint4*>(conv_weight + 4 * cb);
-        psm.conv_taps[0][t] = cwa[0];
-        psm.conv_taps[1][t] = cwa[1];
-        psm.conv_taps[2][t] = cwb[0];
-        psm.conv_taps[3][t] = cwb[1];
+        const uint4* cwp = reinterpret_cast<const uint4*>(conv_weight + 4 * col);
+        psm.conv_taps[0][t] = cwp[0];
+        psm.conv_taps[1][t] = cwp[1];
     }
 
-    uint32_t dh[5][8];
-    if (warp < 8) {
+    uint4 dw_raw[5];
+    if (warp < 16) {
         const int dr = int(rank) * kGateRowsPerRank + (warp >> 1);
         const int hk = warp & 1;
         const auto* drow = reinterpret_cast<const uint4*>(down_w + size_t(dr) * (2 * kHidden));
@@ -363,15 +362,14 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
 #pragma unroll
         for (int i = 0; i < 5; ++i) {
             if (i < cnt) {
-                const uint4 dw = drow[(base + i) * 32 + lane];
-                pre_cvt_chunk(dw, dh[i]);
+                dw_raw[i] = drow[(base + i) * 32 + lane];
             }
         }
     }
     const float d_scale = (t < kGateRowsPerRank) ? down_sc[int(rank) * kGateRowsPerRank + t] : 1.f;
 
-    uint32_t fh[kGateHalves][kGateSteps][2];
-    uint32_t gh[kGateHalves][kGateSteps][2];
+    uint32_t fw_raw[kGateHalves][kGateSteps];
+    uint32_t gw_raw[kGateHalves][kGateSteps];
     float forget_scale[kGateHalves];
     float gain_scale[kGateHalves];
     float nw[kGateHalves];
@@ -382,13 +380,9 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
         rows[half] = blk * kGateRowsPerBlock + warp * kRowsPerWarp + (lane >> 2);
 #pragma unroll
         for (int i = 0; i < kGateSteps; ++i) {
-            const int col = i * 4 * kLanesPerRow + sub * 4;
-            const uint32_t fw = *reinterpret_cast<const uint32_t*>(forget_w + size_t(rows[half]) * kGateRank + col);
-            const uint32_t gw = *reinterpret_cast<const uint32_t*>(gain_w + size_t(rows[half]) * kGateRank + col);
-            fh[half][i][0] = cvt_e4m3x2_h2_pin(fw & 0xffffu);
-            fh[half][i][1] = cvt_e4m3x2_h2_pin(fw >> 16);
-            gh[half][i][0] = cvt_e4m3x2_h2_pin(gw & 0xffffu);
-            gh[half][i][1] = cvt_e4m3x2_h2_pin(gw >> 16);
+            const int c = i * 4 * kLanesPerRow + sub * 4;
+            fw_raw[half][i] = *reinterpret_cast<const uint32_t*>(forget_w + size_t(rows[half]) * kGateRank + c);
+            gw_raw[half][i] = *reinterpret_cast<const uint32_t*>(gain_w + size_t(rows[half]) * kGateRank + c);
         }
         forget_scale[half] = forget_sc[rows[half]];
         gain_scale[half] = gain_sc[rows[half]];
@@ -401,91 +395,84 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
     }
 #if !SIPHON_SM89
     if ((t & 7) == 0) {
-        prefetch_l2(input_msg + 8 * t);
+        if (t < 288) prefetch_l2(input_msg + 8 * t);
         for (int i = 0; i < nb; ++i) {
-            prefetch_l2(blocks + size_t(i) * kHidden + ca);
-            prefetch_l2(blocks + size_t(i) * kHidden + cb);
+            prefetch_l2(blocks + size_t(i) * kHidden + col);
         }
         if constexpr (kConvResidual) {
 #pragma unroll
             for (int k = 0; k < 3; ++k) {
-                prefetch_l2(conv_state + size_t(k) * kHidden + ca);
-                prefetch_l2(conv_state + size_t(k) * kHidden + cb);
+                prefetch_l2(conv_state + size_t(k) * kHidden + col);
             }
         }
     }
 
     if ((t & 15) == 0) {
-        prefetch_l2(partial_bf16 + ca);
-        prefetch_l2(partial_bf16 + cb);
+        prefetch_l2(partial_bf16 + col);
         if constexpr (kConvResidual) {
             if (conv_hidden != nullptr) {
-                prefetch_l2(conv_hidden + ca);
-                prefetch_l2(conv_hidden + cb);
+                prefetch_l2(conv_hidden + col);
             }
         }
     }
 #endif
 
-    pdl_trigger();
-    pdl_wait();
-
-    // Phase 1: Exact 288-thread post_conv + residual + 1-query depth attention.
-    const bool own_a = int(rank) < 8 && (t / 36) == int(rank);
-    const bool own_b = int(rank) >= 8 && (t / 36) == int(rank) - 8;
-
-    float p[8];
+    // On post-attn MLP (`kConvResidual`), successor is 16-CTA `moe_router_step_2304`, so trigger
+    // BEFORE `pdl_wait()` for full router weight preload overlap. On pre-attn (`!kConvResidual`),
+    // wait first so side-stream `prefetch_l2_paced` gets its SM slots before 1,075-CTA QKV launches.
     if constexpr (kConvResidual) {
-        const uint4 conv_taps[4] = {
-            psm.conv_taps[0][t], psm.conv_taps[1][t],
-            psm.conv_taps[2][t], psm.conv_taps[3][t]};
-        const auto* cw = reinterpret_cast<const __nv_bfloat16*>(conv_taps);
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const int col = half == 0 ? ca : cb;
-            const bool own = half == 0 ? own_a : own_b;
-            float xh[4];
-            unpack_bf16x4(*reinterpret_cast<const uint2*>(partial_bf16 + col), xh);
-            float w0[4], w1[4], w2[4];
-            load4_f32(conv_state + col, w0);
-            load4_f32(conv_state + kHidden + col, w1);
-            load4_f32(conv_state + 2 * kHidden + col, w2);
-            float hid[4];
-            if (conv_hidden != nullptr) unpack_bf16x4(*reinterpret_cast<const uint2*>(conv_hidden + col), hid);
-            const int base = 4 * half;
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                float acc = 0.f;
-                acc = __fadd_rn(acc, __fmul_rn(round_to_bf16(w0[e]), __bfloat162float(cw[4 * (base + e) + 0])));
-                acc = __fadd_rn(acc, __fmul_rn(round_to_bf16(w1[e]), __bfloat162float(cw[4 * (base + e) + 1])));
-                acc = __fadd_rn(acc, __fmul_rn(round_to_bf16(w2[e]), __bfloat162float(cw[4 * (base + e) + 2])));
-                acc = __fadd_rn(acc, __fmul_rn(round_to_bf16(xh[e]), __bfloat162float(cw[4 * (base + e) + 3])));
-                const float y = round_to_bf16(div_short_conv(__fadd_rn(round_to_bf16(acc), xh[e])));
-                p[base + e] = conv_hidden != nullptr ? __fadd_rn(hid[e], y) : y;
-            }
-            if (own) {
-                *reinterpret_cast<float4*>(residual + col) =
-                    make_float4(p[base], p[base + 1], p[base + 2], p[base + 3]);
-                const int off = col - ch0;
-                *reinterpret_cast<float4*>(conv_upd[0] + off) = make_float4(w1[0], w1[1], w1[2], w1[3]);
-                *reinterpret_cast<float4*>(conv_upd[1] + off) = make_float4(w2[0], w2[1], w2[2], w2[3]);
-                *reinterpret_cast<float4*>(conv_upd[2] + off) = make_float4(xh[0], xh[1], xh[2], xh[3]);
-            }
-        }
+        pdl_trigger();
+        pdl_wait();
     } else {
-        unpack_bf16x4(*reinterpret_cast<const uint2*>(partial_bf16 + ca), p);
-        unpack_bf16x4(*reinterpret_cast<const uint2*>(partial_bf16 + cb), p + 4);
+        pdl_wait();
+        pdl_trigger();
     }
 
-    float s[kDaBlocks][8];
+    // Phase 1: 576-thread (4 channels/thread) post_conv + residual + 1-query depth attention.
+    const bool own = (t / 72) == int(rank);
+
+    float p[4];
+    if constexpr (kConvResidual) {
+        const uint4 conv_taps[2] = {psm.conv_taps[0][t], psm.conv_taps[1][t]};
+        const auto* cw = reinterpret_cast<const __nv_bfloat16*>(conv_taps);
+        float xh[4];
+        unpack_bf16x4(*reinterpret_cast<const uint2*>(partial_bf16 + col), xh);
+        float w0[4], w1[4], w2[4];
+        load4_f32(conv_state + col, w0);
+        load4_f32(conv_state + kHidden + col, w1);
+        load4_f32(conv_state + 2 * kHidden + col, w2);
+        float hid[4];
+        if (conv_hidden != nullptr) unpack_bf16x4(*reinterpret_cast<const uint2*>(conv_hidden + col), hid);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            float acc = 0.f;
+            acc = __fadd_rn(acc, __fmul_rn(round_to_bf16(w0[e]), __bfloat162float(cw[4 * e + 0])));
+            acc = __fadd_rn(acc, __fmul_rn(round_to_bf16(w1[e]), __bfloat162float(cw[4 * e + 1])));
+            acc = __fadd_rn(acc, __fmul_rn(round_to_bf16(w2[e]), __bfloat162float(cw[4 * e + 2])));
+            acc = __fadd_rn(acc, __fmul_rn(round_to_bf16(xh[e]), __bfloat162float(cw[4 * e + 3])));
+            const float y = round_to_bf16(div_short_conv(__fadd_rn(round_to_bf16(acc), xh[e])));
+            p[e] = conv_hidden != nullptr ? __fadd_rn(hid[e], y) : y;
+        }
+        if (own) {
+            *reinterpret_cast<float4*>(residual + col) = make_float4(p[0], p[1], p[2], p[3]);
+            const int off = col - ch0;
+            *reinterpret_cast<float4*>(conv_upd[0] + off) = make_float4(w1[0], w1[1], w1[2], w1[3]);
+            *reinterpret_cast<float4*>(conv_upd[1] + off) = make_float4(w2[0], w2[1], w2[2], w2[3]);
+            *reinterpret_cast<float4*>(conv_upd[2] + off) = make_float4(xh[0], xh[1], xh[2], xh[3]);
+        }
+    } else {
+        unpack_bf16x4(*reinterpret_cast<const uint2*>(partial_bf16 + col), p);
+    }
+
+    float s[kDaBlocks][4];
     float v[8] = {};
 #pragma unroll
     for (int i = 0; i < kDaBlocks; ++i) {
         if (i < nb) {
-            load8_f32(blocks + size_t(i) * kHidden, ca, cb, s[i]);
+            load4_f32(blocks + size_t(i) * kHidden + col, s[i]);
             float acc = 0.f;
 #pragma unroll
-            for (int e = 0; e < 8; ++e) acc = fmaf(s[i][e], q[e], acc);
+            for (int e = 0; e < 4; ++e) acc = fmaf(s[i][e], q[e], acc);
             v[i] = acc;
         }
     }
@@ -493,7 +480,7 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
         float acc_q = 0.f;
         float acc_s = 0.f;
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
+        for (int e = 0; e < 4; ++e) {
             acc_q = fmaf(p[e], q[e], acc_q);
             acc_s = fmaf(p[e], p[e], acc_s);
         }
@@ -512,15 +499,9 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
     const float inv_p = inv_rms_f32(squares, eps);
 
     if constexpr (!kConvResidual) {
-        if (normed_partial != nullptr && blockIdx.y == 0) {
-            if (own_a) {
-                *reinterpret_cast<float4*>(normed_partial + ca) =
-                    make_float4(p[0] * inv_p, p[1] * inv_p, p[2] * inv_p, p[3] * inv_p);
-            }
-            if (own_b) {
-                *reinterpret_cast<float4*>(normed_partial + cb) =
-                    make_float4(p[4] * inv_p, p[5] * inv_p, p[6] * inv_p, p[7] * inv_p);
-            }
+        if (normed_partial != nullptr && blockIdx.y == 0 && own) {
+            *reinterpret_cast<float4*>(normed_partial + col) =
+                make_float4(p[0] * inv_p, p[1] * inv_p, p[2] * inv_p, p[3] * inv_p);
         }
     }
 
@@ -538,11 +519,11 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
 #pragma unroll
     for (int i = 0; i <= kDaBlocks; ++i) pr[i] = __shfl_sync(0xffffffffu, prob, i);
 
-    float h_vec[8];
+    float h_vec[4];
     const float pp = pr[kDaPartial] * inv_p;
     float h_acc = 0.f;
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
+    for (int e = 0; e < 4; ++e) {
         float acc = 0.f;
 #pragma unroll
         for (int i = 0; i < kDaBlocks; ++i) {
@@ -551,15 +532,15 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
         h_vec[e] = fmaf(pp, p[e], acc);
         h_acc = fmaf(h_vec[e], h_vec[e], h_acc);
     }
-    if (own_a) {
-        *reinterpret_cast<float4*>(h_smem + (ca - ch0)) = make_float4(h_vec[0], h_vec[1], h_vec[2], h_vec[3]);
-    }
-    if (own_b) {
-        *reinterpret_cast<float4*>(h_smem + (cb - ch0)) = make_float4(h_vec[4], h_vec[5], h_vec[6], h_vec[7]);
+    if (own) {
+        *reinterpret_cast<float4*>(h_smem + (col - ch0)) = make_float4(h_vec[0], h_vec[1], h_vec[2], h_vec[3]);
     }
     h_acc = warp_sum(h_acc);
     if (lane == 0) red_norm[warp] = h_acc;
-    const uint4 msg_u4 = reinterpret_cast<const uint4*>(input_msg)[t];
+    uint4 msg_u4 = make_uint4(0, 0, 0, 0);
+    if (t < 288) {
+        msg_u4 = reinterpret_cast<const uint4*>(input_msg)[t];
+    }
     __syncthreads();
 
     float h_sum = 0.f;
@@ -568,26 +549,22 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
     const float inv_h = inv_rms_f32(h_sum, eps);
     {
         const float ha[4] = {h_vec[0] * inv_h, h_vec[1] * inv_h, h_vec[2] * inv_h, h_vec[3] * inv_h};
-        const float hb[4] = {h_vec[4] * inv_h, h_vec[5] * inv_h, h_vec[6] * inv_h, h_vec[7] * inv_h};
         const uint2 pa = pack_bf16x4(ha);
-        const uint2 pb = pack_bf16x4(hb);
         // Shuffle adjacent thread pairs to assemble full 16B `uint4` units directly into
         // bank-conflict-free swizzled `psm.x_down_u4[x_slot(u)]` with zero extra barriers!
         const uint32_t pax = __shfl_xor_sync(0xffffffffu, pa.x, 1);
         const uint32_t pay = __shfl_xor_sync(0xffffffffu, pa.y, 1);
-        const uint32_t pbx = __shfl_xor_sync(0xffffffffu, pb.x, 1);
-        const uint32_t pby = __shfl_xor_sync(0xffffffffu, pb.y, 1);
         if ((t & 1) == 0) {
             psm.x_down_u4[x_slot(t >> 1)] = make_uint4(pa.x, pa.y, pax, pay);
-        } else {
-            psm.x_down_u4[x_slot(144 + (t >> 1))] = make_uint4(pbx, pby, pb.x, pb.y);
         }
-        psm.x_down_u4[x_slot(288 + t)] = msg_u4;
+        if (t < 288) {
+            psm.x_down_u4[x_slot(288 + t)] = msg_u4;
+        }
     }
     __syncthreads();
 
-    // Phase 2A: ZERO-GATHER `down_proj` with pre-converted F16x2 weights & swizzled SMEM!
-    if (warp < 8) {
+    // Phase 2A: ZERO-GATHER `down_proj` (16 warps = 8 rows x 2 halves) with swizzled SMEM.
+    if (warp < 16) {
         const int r_loc = warp >> 1;
         const int hk = warp & 1;
         const int base = hk == 0 ? 0 : 5;
@@ -596,8 +573,9 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
 #pragma unroll
         for (int i = 0; i < 5; ++i) {
             if (i < cnt) {
-                const int seg = (base + i) * 32 + lane;
-                acc = dot16_h2(dh[i], psm.x_down_u4, seg, acc);
+                uint32_t dh_tmp[8];
+                pre_cvt_chunk(dw_raw[i], dh_tmp);
+                acc = dot16_h2(dh_tmp, psm.x_down_u4, (base + i) * 32 + lane, acc);
             }
         }
         acc = warp_sum(acc);
@@ -614,7 +592,7 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
     }
     __syncthreads();
 
-#if SIPHON_CLUSTER16
+#if !SIPHON_SM89
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 #endif
     if (warp == 0) {
@@ -625,20 +603,28 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
         const uint32_t b1 = __shfl_sync(0xffffffffu, bits, 1);
         const uint32_t b2 = __shfl_sync(0xffffffffu, bits, 2);
         const uint32_t b3 = __shfl_sync(0xffffffffu, bits, 3);
+        const uint32_t b4 = __shfl_sync(0xffffffffu, bits, 4);
+        const uint32_t b5 = __shfl_sync(0xffffffffu, bits, 5);
+        const uint32_t b6 = __shfl_sync(0xffffffffu, bits, 6);
+        const uint32_t b7 = __shfl_sync(0xffffffffu, bits, 7);
+        const uint32_t p0 = b0 | (b1 << 16);
+        const uint32_t p1 = b2 | (b3 << 16);
+        const uint32_t p2 = b4 | (b5 << 16);
+        const uint32_t p3 = b6 | (b7 << 16);
         if (lane < kGateCluster) {
-#if SIPHON_CLUSTER16
+#if !SIPHON_SM89
             const uint32_t dst = cluster_addr(smem_addr(mail.down_s + int(rank) * kGateRowsPerRank), uint32_t(lane));
-            asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.b32 [%0], {%1, %2}, [%3];"
-                         ::"r"(dst), "r"(b0 | (b1 << 16)), "r"(b2 | (b3 << 16)),
+            asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%0], {%1, %2, %3, %4}, [%5];"
+                         ::"r"(dst), "r"(p0), "r"(p1), "r"(p2), "r"(p3),
                          "r"(cluster_addr(down_barrier, uint32_t(lane)))
                          : "memory");
 #else
-            mega_gate_mail.send<2>(kGateCluster, lane, smem_addr(mail.down_s + int(rank) * kGateRowsPerRank),
-                                   down_barrier, {b0 | (b1 << 16), b2 | (b3 << 16)});
+            mega_gate_mail.send<4>(kGateCluster, lane, smem_addr(mail.down_s + int(rank) * kGateRowsPerRank),
+                                   down_barrier, {p0, p1, p2, p3});
 #endif
         }
     }
-#if SIPHON_CLUSTER16
+#if !SIPHON_SM89
     mbarrier_wait_parity0(down_barrier);
     __syncthreads();
 #else
@@ -648,16 +634,16 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
     if constexpr (kConvResidual) {
         if (t < kChPerBlock / 4) {
             const int off = 4 * t;
-            const int col = ch0 + off;
-            *reinterpret_cast<float4*>(conv_state + col) = *reinterpret_cast<const float4*>(conv_upd[0] + off);
-            *reinterpret_cast<float4*>(conv_state + kHidden + col) =
+            const int c = ch0 + off;
+            *reinterpret_cast<float4*>(conv_state + c) = *reinterpret_cast<const float4*>(conv_upd[0] + off);
+            *reinterpret_cast<float4*>(conv_state + kHidden + c) =
                 *reinterpret_cast<const float4*>(conv_upd[1] + off);
-            *reinterpret_cast<float4*>(conv_state + 2 * kHidden + col) =
+            *reinterpret_cast<float4*>(conv_state + 2 * kHidden + c) =
                 *reinterpret_cast<const float4*>(conv_upd[2] + off);
         }
     }
 
-    // Phase 2B: Exact `misc.cu` forget/gain + combine + norm using pre-converted F16x2 weights.
+    // Phase 2B: Exact `misc.cu` forget/gain + combine + norm (2 passes across 18 warps).
     float o[kGateHalves];
 #pragma unroll
     for (int half = 0; half < kGateHalves; ++half) {
@@ -665,12 +651,14 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
         float gg = 0.f;
 #pragma unroll
         for (int i = 0; i < kGateSteps; ++i) {
-            const int col = i * 4 * kLanesPerRow + sub * 4;
-            const uint2 packed = *reinterpret_cast<const uint2*>(mail.down_s + col);
+            const int c = i * 4 * kLanesPerRow + sub * 4;
+            const uint2 packed = *reinterpret_cast<const uint2*>(mail.down_s + c);
+            const uint32_t fw = fw_raw[half][i];
+            const uint32_t gw = gw_raw[half][i];
             float xv[4], fv[4], gv[4];
             unpack_bf16x4(packed, xv);
-            unpack4_h2(fh[half][i][0], fh[half][i][1], fv);
-            unpack4_h2(gh[half][i][0], gh[half][i][1], gv);
+            unpack4_h2(cvt_e4m3x2_h2_pin(fw & 0xffffu), cvt_e4m3x2_h2_pin(fw >> 16), fv);
+            unpack4_h2(cvt_e4m3x2_h2_pin(gw & 0xffffu), cvt_e4m3x2_h2_pin(gw >> 16), gv);
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 f = ffma(fv[k], xv[k], f);
@@ -704,7 +692,7 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
         const float s0 = __shfl_sync(0xffffffffu, acc, 0);
         const float s1 = __shfl_sync(0xffffffffu, acc, 1);
         if (lane < kGateCluster) {
-#if SIPHON_CLUSTER16
+#if !SIPHON_SM89
             const uint32_t dst = cluster_addr(smem_addr(mail.norm_parts + int(rank) * kGateHalves), uint32_t(lane));
             asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.b32 [%0], {%1, %2}, [%3];"
                          ::"r"(dst), "r"(__float_as_uint(s0)), "r"(__float_as_uint(s1)),
@@ -716,13 +704,14 @@ __device__ __forceinline__ void depth_gate_zerogather_fp8_run(
 #endif
         }
     }
-#if SIPHON_CLUSTER16
+#if !SIPHON_SM89
     mbarrier_wait_parity0(norm_barrier);
     __syncthreads();
 #else
     mega_gate_mail.wait<true>(kGateCluster, norm_barrier, mail.norm_parts, sizeof(mail.norm_parts));
 #endif
-    const float total = warp_sum(mail.norm_parts[lane]);
+    const float part = lane < kGateBlocks ? mail.norm_parts[lane] : 0.f;
+    const float total = warp_sum(part);
     const float inv = inv_rms_f32(total, eps);
     if (sub == 0) {
 #pragma unroll
@@ -2285,8 +2274,8 @@ __device__ __forceinline__ void decode_step_wg3_run(
 // Exported Entry Points
 // ===========================================================================
 
-// Win #1A: 16-CTA Zero-Gather FP8 Post-Attention Depth-Gate MLP (24 looped visits)
-extern "C" __global__ void SIPHON_CLUSTER16_DIMS(mega::kGateCluster)
+// Win #1A: Portable 8-CTA Zero-Gather FP8 Post-Attention Depth-Gate MLP (24 looped visits)
+extern "C" __global__ void SIPHON_CLUSTER_DIMS(mega::kGateCluster)
     __launch_bounds__(mega::kGateThreads, 1)
 depth_gate_mlp_zerogather_fp8_2304(
     const float* blocks, int nb, const __nv_bfloat16* partial_bf16,
@@ -2305,8 +2294,8 @@ depth_gate_mlp_zerogather_fp8_2304(
         m, norm_weight0, normed0, eps, scale);
 }
 
-// Win #1B: 16-CTA Zero-Gather FP8 Pre-Attention Depth-Gate (24 looped visits)
-extern "C" __global__ void SIPHON_CLUSTER16_DIMS(mega::kGateCluster)
+// Win #1B: Portable 8-CTA Zero-Gather FP8 Pre-Attention Depth-Gate (24 looped visits)
+extern "C" __global__ void SIPHON_CLUSTER_DIMS(mega::kGateCluster)
     __launch_bounds__(mega::kGateThreads, 1)
 depth_gate_pre_zerogather_fp8_2304(
     const float* blocks, int nb, const __nv_bfloat16* partial_bf16, float* normed_partial,

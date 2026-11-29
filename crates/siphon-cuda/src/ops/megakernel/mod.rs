@@ -1,9 +1,9 @@
 //! PDL-native fused & low-latency `B = 1` decode kernels (`src/ops/megakernel/megakernel.cu`).
 //!
-//! 1. `depth_gate_mlp_zerogather_fp8_2304` & `depth_gate_pre_zerogather_fp8_2304`: 16-CTA
-//!    zero-gather FP8 depth-gate clusters eliminating the 512-store gather DSMEM hop and
-//!    explicit `conv_state` cluster barrier, with swizzled `x_down` SMEM and pre-converted
-//!    F16x2 weights.
+//! 1. `depth_gate_mlp_zerogather_fp8_2304` & `depth_gate_pre_zerogather_fp8_2304`: portable
+//!    8-CTA (576-thread) zero-gather FP8 depth-gate clusters eliminating the 512-store gather
+//!    DSMEM hop and explicit `conv_state` cluster barrier, with swizzled `x_down` SMEM and
+//!    Blackwell-tuned PDL ordering.
 //! 2. `depth_attn_c4_{pre,conv}_2304`: 4-CTA cluster fast single-row depth attention
 //!    replacing `depth_attention_step_2304` across all 48 single-row visits.
 //! 3. `decode_step_wg3_split_{bf16,fp8,fp4,fp4_g32}`: 3-warp-group (384-thread, 1 WG per
@@ -13,11 +13,9 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
-#[cfg(cluster16)]
-use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    LaunchConfig, sys::CUdevice_attribute,
+    CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, LaunchConfig,
+    sys::CUdevice_attribute,
 };
 use half::bf16;
 
@@ -40,10 +38,10 @@ pub const SHORT_ATTN_SPLITS: u32 = 4;
 /// (`128` CTAs, 1 wave on 128+ SM GPUs; scaled down by SM count on smaller Blackwell GPUs).
 pub const SLIDING_ATTN_SPLITS: u32 = 16;
 
-/// Cluster size (16 CTAs) for zero-gather FP8 depth-gate kernels.
-const GATE_CLUSTER: u32 = 16;
-/// Threads per CTA of the zero-gather depth-gate kernels.
-const GATE_THREADS: u32 = 288;
+/// Cluster size (portable 8 CTAs on all Blackwell dies) for zero-gather FP8 depth-gate kernels.
+const GATE_CLUSTER: u32 = 8;
+/// Threads per CTA of the zero-gather depth-gate kernels (18 warps).
+const GATE_THREADS: u32 = 576;
 /// Grid size for fast single-row depth-attention kernels (`1` CTA zero-mailbox on `sm_89`,
 /// `4`-CTA cluster on Blackwell).
 const DA_GRID: u32 = if cfg!(sm89) { 1 } else { 4 };
@@ -57,25 +55,6 @@ const ATTN_SCALE: f32 = 0.088_388_346;
 const MAX_SPLITS: usize = 64;
 /// Threads per CTA of `decode_step_wg3_split_*` (3 warp-groups × 4 warps = 384 threads).
 const DECODE_THREADS: u32 = 384;
-
-fn cluster16_function(
-    ctx: &Arc<CudaContext>,
-    module: &Arc<CudaModule>,
-    name: &str,
-) -> anyhow::Result<CudaFunction> {
-    let f = module.load_function(name)?;
-    #[cfg(cluster16)]
-    {
-        f.set_attribute(
-            CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
-            1,
-        )?;
-        crate::gpu::check_cluster16_support(ctx, &f, name, GATE_THREADS, 0)?;
-    }
-    #[cfg(not(cluster16))]
-    let _ = ctx;
-    Ok(f)
-}
 
 /// Partial-split scratch buffers for `decode_step_wg3_split_*` (~800 KiB total).
 #[derive(Debug)]
@@ -122,10 +101,8 @@ impl Megakernel {
 
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let module = cubins.load(ctx, "megakernel", cubin!("megakernel"))?;
-        let depth_gate_mlp_zg_fp8 =
-            cluster16_function(ctx, &module, "depth_gate_mlp_zerogather_fp8_2304")?;
-        let depth_gate_pre_zg_fp8 =
-            cluster16_function(ctx, &module, "depth_gate_pre_zerogather_fp8_2304")?;
+        let depth_gate_mlp_zg_fp8 = module.load_function("depth_gate_mlp_zerogather_fp8_2304")?;
+        let depth_gate_pre_zg_fp8 = module.load_function("depth_gate_pre_zerogather_fp8_2304")?;
         let da_pre = module.load_function(if cfg!(sm89) {
             "depth_attn_c1_pre_2304"
         } else {
@@ -182,7 +159,7 @@ impl Megakernel {
         self.sliding_splits
     }
 
-    /// Runs `depth_gate_mlp_zerogather_fp8_2304` (16-CTA zero-gather FP8 post-attn depth-gate MLP).
+    /// Runs `depth_gate_mlp_zerogather_fp8_2304` (8-CTA zero-gather FP8 post-attn depth-gate MLP).
     #[expect(clippy::too_many_arguments, reason = "mirrors CUDA kernel signature")]
     pub fn depth_gate_mlp_zg_fp8(
         &self,
@@ -203,7 +180,7 @@ impl Megakernel {
     ) -> anyhow::Result<()> {
         ensure!(
             self.supported,
-            "depth_gate_mlp_zerogather_fp8_2304 requires Ada or Blackwell with >= 16 SMs"
+            "depth_gate_mlp_zerogather_fp8_2304 requires Ada or Blackwell with >= 8 SMs"
         );
         ensure!(blocks.len().is_multiple_of(HIDDEN));
         let nb = blocks.len() / HIDDEN;
@@ -236,12 +213,12 @@ impl Megakernel {
             .ptr_mut(mlp_x, stream)
             .f32(eps)
             .f32((HIDDEN as f32).sqrt().recip());
-        // SAFETY: arguments match `depth_gate_mlp_zerogather_fp8_2304`, grid is a 16-CTA cluster,
+        // SAFETY: arguments match `depth_gate_mlp_zerogather_fp8_2304`, grid is an 8-CTA cluster,
         // and all pre-wait loads touch only read-only weight buffers.
         unsafe { args.launch_pdl(stream, &self.depth_gate_mlp_zg_fp8, config) }
     }
 
-    /// Runs `depth_gate_pre_zerogather_fp8_2304` (16-CTA × 3-gate zero-gather FP8 pre-attn gate).
+    /// Runs `depth_gate_pre_zerogather_fp8_2304` (8-CTA × 3-gate zero-gather FP8 pre-attn gate).
     #[expect(clippy::too_many_arguments, reason = "mirrors CUDA kernel signature")]
     pub fn depth_gate_pre_zg_fp8(
         &self,
@@ -260,7 +237,7 @@ impl Megakernel {
     ) -> anyhow::Result<()> {
         ensure!(
             self.supported,
-            "depth_gate_pre_zerogather_fp8_2304 requires Ada or Blackwell with >= 16 SMs"
+            "depth_gate_pre_zerogather_fp8_2304 requires Ada or Blackwell with >= 8 SMs"
         );
         ensure!(blocks.len().is_multiple_of(HIDDEN));
         let nb = blocks.len() / HIDDEN;
@@ -312,8 +289,8 @@ impl Megakernel {
             .ptr_mut(n2, stream)
             .f32(eps)
             .f32((HIDDEN as f32).sqrt().recip());
-        // SAFETY: arguments match `depth_gate_pre_zerogather_fp8_2304`, grid is (16, 3, 1) with
-        // 16-CTA clusters, and all pre-wait loads touch only read-only weight buffers.
+        // SAFETY: arguments match `depth_gate_pre_zerogather_fp8_2304`, grid is (8, 3, 1) with
+        // 8-CTA clusters, and all pre-wait loads touch only read-only weight buffers.
         unsafe { args.launch_pdl(stream, &self.depth_gate_pre_zg_fp8, config) }
     }
 
