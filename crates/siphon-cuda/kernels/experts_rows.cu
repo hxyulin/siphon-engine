@@ -139,19 +139,19 @@ __device__ constexpr int warp_ring_vecs() {
                                       : (kRing * kSlotVecs);
 }
 
-__device__ __forceinline__ uint32_t ld_scale_u32(const void* p) {
+[[maybe_unused]] __device__ __forceinline__ uint32_t ld_scale_u32(const void* p) {
     uint32_t v;
     asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
 }
 
-__device__ __forceinline__ uint32_t ld_scale_u16(const void* p) {
+[[maybe_unused]] __device__ __forceinline__ uint32_t ld_scale_u16(const void* p) {
     uint32_t v;
     asm volatile("ld.global.u16 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
 }
 
-__device__ __forceinline__ uint32_t ld_scale_u8(const void* p) {
+[[maybe_unused]] __device__ __forceinline__ uint32_t ld_scale_u8(const void* p) {
     uint32_t v;
     asm volatile("ld.global.u8 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
@@ -257,7 +257,7 @@ __device__ __forceinline__ uint32_t bf16x2_mul(uint32_t a, uint32_t b) {
 // values), exactly. On sm_89 this fuses `f16x2_to_scaled_bf16x2(e2m1x2_to_f16x2_sm89(byte))`:
 // `prmt.b32` produces F16 magnitudes with zero sign bits and zero low bytes, so shifting right
 // by 3 and ORing the sign bits directly avoids masking off the sign bits it just inserted.
-__device__ __forceinline__ uint32_t e2m1x2_to_scaled_bf16x2(uint32_t byte) {
+[[maybe_unused]] __device__ __forceinline__ uint32_t e2m1x2_to_scaled_bf16x2(uint32_t byte) {
 #if SIPHON_SM89
     const uint32_t select = ((byte & 0x7u) << 4) | ((byte & 0x70u) << 8);
     uint32_t h;

@@ -675,9 +675,19 @@ impl BatchSpecBuffers {
 }
 
 /// Relative round time model for batched DFlash 2 (`seqs` sequences x `width` verify rows),
-/// fitted to measured Blackwell `verify_batch + batch_commit_and_draft` timings.
+/// fitted to measured `verify_batch + batch_commit_and_draft` timings.
+///
+/// On Ada (`sm_89`, RTX 4090), fitted to measured serving-config timings over
+/// `seqs in {1, 2, 4, 8}` x `width in {2, 4, 6, 8}` (MAE 0.19 ms, MAPE 1.65%): the
+/// `sqrt(rows)` term captures sublinear MoE active-expert growth while the linear term
+/// captures dense GEMM + attention scaling.
 fn batch_round_cost_ms(seqs: usize, width: usize) -> f64 {
-    5.4 + 0.165 * (seqs * width) as f64 + 0.10 * seqs as f64
+    let rows = (seqs * width) as f64;
+    if cfg!(sm89) {
+        4.96 + 1.40 * rows.sqrt() + 0.046 * rows + 0.214 * seqs as f64
+    } else {
+        5.4 + 0.165 * rows + 0.10 * seqs as f64
+    }
 }
 
 /// What a verify round saw, for [`Speculator::set_round_hook`].
@@ -3506,4 +3516,29 @@ fn splitmix64(state: &mut u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_round_cost_is_positive_and_monotonic() {
+        for seqs in [1usize, 2, 4, 8, 16, 32] {
+            let mut prev = 0.0;
+            for w in 1..=VERIFY_ROWS {
+                let c = batch_round_cost_ms(seqs, w);
+                assert!(c > prev, "seqs={seqs} w={w}: {c} <= {prev}");
+                prev = c;
+            }
+        }
+        for w in 1..=VERIFY_ROWS {
+            let mut prev = 0.0;
+            for seqs in [1usize, 2, 4, 8, 16, 32] {
+                let c = batch_round_cost_ms(seqs, w);
+                assert!(c > prev, "seqs={seqs} w={w}: {c} <= {prev}");
+                prev = c;
+            }
+        }
+    }
 }

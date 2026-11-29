@@ -236,9 +236,9 @@ draft_block_input(const int32_t* anchor, const __nv_bfloat16* __restrict__ embed
 namespace {
 
 // RoPE arithmetic of norm_rope_head, as `Rope` in src/ops/draft.rs.
-constexpr int kRopeF32 = 0;         // F32 cosine and sine, F32 arithmetic
-constexpr int kRopeBf16Table = 1;   // BF16 cosine and sine, F32 arithmetic
-constexpr int kRopeBf16Ops = 2;     // BF16 cosine and sine, every product and sum rounded
+constexpr int kRopeF32 = 0;                         // F32 cosine and sine, F32 arithmetic
+[[maybe_unused]] constexpr int kRopeBf16Table = 1;  // BF16 cosine and sine, F32 arithmetic
+constexpr int kRopeBf16Ops = 2;                     // BF16 cosine and sine, every product and sum rounded
 
 // Stores x rounded to BF16, or for an E4M3 cache then rounded to the nearest E4M3 value,
 // ties to even, as the target's kv_append_fp8 rounds its BF16 keys and values.
@@ -370,7 +370,13 @@ constexpr int kMaxGroup = 4;                  // query heads per KV head, at mos
 constexpr int kKeyChunk = 32;                 // one key per lane
 constexpr int kMaxSplits = 128;               // MAX_ATTENTION_SPLITS in src/ops/draft.rs
 constexpr int kMinKeysPerSplit = 128;         // MIN_KEYS_PER_SPLIT in src/ops/draft.rs
+#if SIPHON_SM89
+// On sm_89 (128 SMs, 2 CTAs/SM = 256 active CTAs), 128 keys/split gives 17 splits (136 CTAs,
+// 1 wave) for DFlash 2's 2056-key window instead of 33 splits (264 CTAs, 2.06 waves).
+constexpr int kG4MinKeysPerSplit = 128;       // G4_MIN_KEYS_PER_SPLIT in src/ops/draft.rs
+#else
 constexpr int kG4MinKeysPerSplit = 64;        // G4_MIN_KEYS_PER_SPLIT in src/ops/draft.rs
+#endif
 constexpr int kKeyStride = kHeadDim + 8;      // BF16 elements per key row in shared memory
 // Dynamic shared memory of draft_attention with G query heads per KV head,
 // attention_smem in src/ops/draft.rs.

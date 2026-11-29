@@ -35,7 +35,10 @@ const _: () = assert!(MAX_BATCH_SEQS == siphon::memory::MAX_BATCH_SPEC_SEQS);
 /// Fewest keys one attention split takes, a multiple of the kernel's chunk of 32.
 const MIN_KEYS_PER_SPLIT: usize = 128;
 /// Fewest keys one single-sequence DFlash 2 (G=4) TC attention split takes (`kG4MinKeysPerSplit`).
-const G4_MIN_KEYS_PER_SPLIT: usize = 64;
+/// On `sm_89` (128 SMs, 256 active CTAs), 128 keys/split yields 17 splits (136 CTAs, 1 wave)
+/// for DFlash 2's 2056-key sliding window instead of 33 splits (264 CTAs, 2.06 waves), cutting
+/// attention + combine latency while leaving `sm_120a` (340 slots) at 64 keys/split.
+const G4_MIN_KEYS_PER_SPLIT: usize = if cfg!(sm89) { 128 } else { 64 };
 /// Threads per block of 4-warp `draft_attention_combine[_batch]` (`kCombineThreads` in `draft.cu`).
 const COMBINE_THREADS: u32 = 128;
 /// Blocks of the first argmax pass over the vocabulary in [`DraftKernels::markov_logits`].

@@ -436,9 +436,13 @@ pub enum Pace {
 /// to 112 and 3.95 ms with 128: fewer fetch too slowly, more take SMs from the main stream.
 /// Alone, 64 blocks stream 1.38 TB/s and 96 blocks 1.49 TB/s.
 const PREFETCH_BLOCKS: u32 = 96;
-/// One-warp blocks of the paced prefetch kernel: 16 issued too slowly at 1.6 TB/s (3.681
-/// ms per BF16 step against 3.657); 32 and 64 were equal.
-const PACED_BLOCKS: u32 = 32;
+/// One-warp blocks of the paced prefetch kernel: on Blackwell (`sm_120a`) 16 TMA blocks
+/// issued too slowly at 1.6 TB/s (3.681 ms per BF16 step against 3.657), while 32 and 64
+/// were equal. On Ada (`sm_89`, no TMA bulk prefetch; scalar 128B line-prefetch loop), 48
+/// blocks give enough warp issue slots to hold 0.7 TB/s under main-stream contention
+/// (measured on RTX 4090: -11/-23 us on B=1 0/32K and -51/-78 us on verify W=8 32K vs 32;
+/// 8/12/16/24 blocks regressed B=1 by +30 to +70 us).
+const PACED_BLOCKS: u32 = if cfg!(sm89) { 48 } else { 32 };
 
 /// CUDA entry points for small BF16 and F32 matrix products.
 #[derive(Debug)]
