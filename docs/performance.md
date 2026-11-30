@@ -8,7 +8,7 @@ The same kernels serve the RTX 5090 and the RTX PRO 6000 Blackwell (`sm_120a`). 
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | **RTX 5090** | 32 GB, 1.79 TB/s, `sm_120a` | 885 · 715 | 384 · 310 | 34,316 · 32,669 | 1,452 · 2,145 · 3,237 | 729,088 · 1,048,576 | [RTX 5090](recipes.md#rtx-5090) |
 | **RTX PRO 6000 Blackwell** | 96 GB, 1.79 TB/s, `sm_120a` | 883 · 706 | 352 · 326 | 36,053 · 33,975 | 1,449 · 2,176 · 3,462 | 1,048,576 · 1,048,576 | [RTX PRO 6000](recipes.md#rtx-pro-6000-blackwell) |
-| **RTX 4090** | 24 GB, 1.01 TB/s, `sm_89` | **601 · 446** | 233 · 203 | 15,608 · 15,151 | 982 · **1,480** · — | 247,808 · **1,048,576** | [RTX 4090](recipes.md#rtx-4090) |
+| **RTX 4090** | 24 GB, 1.01 TB/s, `sm_89` | **589 · 430** | **238 · 207** | **20,875 · 20,781** | **984 · 1,515** · — | 247,808 · **1,048,576** | [RTX 4090](recipes.md#rtx-4090) |
 
 See [docs/recipes.md](recipes.md) for copy-pasteable `siphon serve` commands per card (single-user coding, multi-user serving, relaxed speculation, and max context). [RTX PRO 6000 Blackwell](#rtx-pro-6000-blackwell) and [RTX 4090](#rtx-4090) below have full breakdowns.
 
@@ -146,14 +146,15 @@ Measured on an RTX 4090 (24 GB, 450 W, driver 620.70.10, Force-P2 compute memory
 
 | Context | FP8 KV | NVFP4-G32 KV |
 | ---: | ---: | ---: |
-| 0 | **232.9 tok/s** *(76.6%)* | 230.5 tok/s *(75.8%)* |
-| 32,768 | 196.7 tok/s *(76.7%)* | **204.7 tok/s** *(74.7%)* |
-| 131,072 | 148.0 tok/s *(81.3%)* | **168.0 tok/s** *(75.6%)* |
-| 524,288 | — | **98.1 tok/s** *(77.5%)* |
+| 0 | 238.0 tok/s *(78.2%)* | **238.2 tok/s** *(78.3%)* |
+| 32,768 | 200.5 tok/s *(78.2%)* | **207.0 tok/s** *(75.6%)* |
+| 131,072 | 150.2 tok/s *(82.5%)* | **174.6 tok/s** *(78.5%)* |
+| 524,288 | — | **107.1 tok/s** *(84.5%)* |
 
-- **Prefill** (`--prefill-dense fp8 --expert-activations fp8 --prefill-attention fp8 --kv nvfp4-g32`, native Ada FP8 Tensor Cores, `--chunk 2560`): **`15,608 tok/s`** (`262.4 ms`) at 4K and **`15,151 tok/s`** (`1,081 ms`) at 16K (`+31%` to `+45%` over BF16 prefill, within `<= 0.41%` PPL on `eval`).
-- **Single-stream speculation** (`bench --spec auto`, 256 tokens, DFlash 2 with `--draft-weights nvfp4`, `--kv nvfp4-g32`, 4-seed median for sampled run with `--spec-tree`):
-  - **Code (`anyhow`, 10.7K / 32K):** greedy **`606.2`** (`2.79x`) / **`519.4 tok/s`** (`2.55x`); sampled lossless (`--spec-beta 1.0`) `T=0.8, p=0.95` **`445.9 tok/s`**.
-  - **Prose (`regex-readme`, 2.3K / 32K, FP8 KV baseline):** greedy **`394.8`** (`1.79x`) / **`385.4 tok/s`** (`1.99x`); sampled lossless (`--spec-beta 1.0 --fallback`) `T=0.8, p=0.95` **`254.0 tok/s`** (`280.5 tok/s` at `--spec-beta 0.80`), `T=1.0, p=0.95, m=0.05` **`249.1 tok/s`**.
-- **Batched plain decode** (`bench`, `--kv nvfp4-g32`, `ctx 0 / 4,096`): `B=8` **`673 / 588`**, `B=16` **`961 / 827`**, `B=32` **`1,417 / 1,191 tok/s`**.
+- **Prefill** (`--prefill-dense fp8 --expert-activations fp8 --prefill-attention fp8 --kv nvfp4-g32`, native Ada FP8 Tensor Cores, `--chunk 2560`): **`20,875 tok/s`** (`196.2 ms`) at 4K and **`20,781 tok/s`** (`788.4 ms`) at 16K (within `<= 0.41%` PPL on `eval`).
+- **Single-stream speculation** (`bench --spec auto`, 256 tokens, DFlash 2 with `--draft-weights nvfp4`, 4-seed medians for sampled runs):
+  - **Code (`anyhow`, 10.7K / 32K, `--kv nvfp4-g32`):** greedy **`589.2`** (`2.67x`) / **`533.5 tok/s`** (`2.59x`); sampled lossless (`--spec-beta 1.0 --spec-tree`) `T=0.8, p=0.95` **`429.7 tok/s`** (`2.11x`).
+  - **Prose (`regex-readme`, 2.3K):** greedy **`408.1 tok/s`** (`1.76x`, FP8 KV; `381.4 tok/s` with NVFP4-G32 KV); sampled lossless (`--spec-beta 1.0 --fallback`, NVFP4-G32 KV) `T=0.8, p=0.95` **`296.0 tok/s`** (`1.39x`).
+- **Batched plain decode** (`bench`, `--kv nvfp4-g32 --prefill-dense fp8`, `ctx 0 / 4,096`): `B=4` `456 / 414`, `B=8` **`680 / 598`**, `B=16` **`984 / 849`**, `B=32` **`1,515 / 1,236 tok/s`**.
+- **Batched DFlash 2 verify+draft** (`batch_dflash2_profile`, FP8 dense + split-down message gates + NVFP4-s4 experts, `ctx 256 / 4,096`): `B=4, W=8` `15.25 / 16.68 ms`, `B=8, W=8` `20.35 / 22.48 ms`, `B=16, W=8` `28.38 / 31.33 ms`, `B=32, W=8` `41.98 / 47.69 ms`.
 - **Context budget (23.17 GiB free after CUDA context):** with `--weights fp8 --output-projection mxfp8 --lm-head nvfp4 --nvfp4-scales 4bit --mxfp8-experts nvfp4 --kv nvfp4-g32 --prefill-dense fp8 --expert-activations fp8 --prefill-attention fp8` and DFlash 2 (`--draft-weights nvfp4`), host-pinned prefix-cache local/draft states (`0 MiB` GPU prefix overhead) and the phase-aliased prefill arena let `siphon serve` plan the model's full **`1,048,576` (1M)** context even with **`--streams 4 --prefill-chunk 2048 --margin 0.25 --host-cache 18 --disk-cache 64 --cache-dir /var/cache/siphon`** (`22.89 GiB` planned, `4,512 × 2 MiB` KV pool pages = `8.81 GiB`, verified live on RTX 4090 with L1 GPU + L2 pinned RAM + L3 deduplicated NVMe prefix caching and DFlash 2 speculation active). See [docs/recipes.md](recipes.md#rtx-4090) and [server.md](server.md#serving-on-an-rtx-4090) for full configurations and [engine.md](engine.md#rtx-4090-sm_89) for architectural details.
