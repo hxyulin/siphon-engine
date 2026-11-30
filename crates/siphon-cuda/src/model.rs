@@ -1869,7 +1869,13 @@ impl Model {
             }
             p.head_partials = None;
             p.head_fp8 = None;
-            p.head_nvfp4 = None;
+            if p.rows > 32 && crate::BLOCK_SCALED_MMA && p.head_nvfp4.is_none() {
+                p.head_nvfp4 = Some(crate::ops::linear_nvfp4::Nvfp4Rows::new(
+                    &stream,
+                    p.rows,
+                    self.ctx.hidden(),
+                )?);
+            }
         }
         self.verify_graphs.iter_mut().for_each(|g| *g = None);
         self.verify_tree_graphs.iter_mut().for_each(|g| *g = None);

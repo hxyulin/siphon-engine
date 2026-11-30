@@ -216,6 +216,7 @@ pub struct LinearNvfp4 {
     quantize: CudaFunction,
     quantize_indexed: CudaFunction,
     quantize_acts: CudaFunction,
+    gemm_64x128: CudaFunction,
     gemm_argmax_64x128: CudaFunction,
 }
 
@@ -259,6 +260,7 @@ impl LinearNvfp4 {
             quantize: module.load_function("quantize_nvfp4_rows")?,
             quantize_indexed: module.load_function("quantize_nvfp4_rows_indexed")?,
             quantize_acts: module.load_function("quantize_nvfp4_acts")?,
+            gemm_64x128: module.load_function("gemm_nvfp4_64x128")?,
             gemm_argmax_64x128: module.load_function("gemm_nvfp4_64x128_argmax")?,
         })
     }
@@ -667,6 +669,117 @@ impl LinearNvfp4 {
         unsafe { g_args.launch_pdl(stream, &self.gemm_argmax_64x128, g_config)? };
 
         Ok(tiles_n)
+    }
+
+    /// Quantizes `m` rows of BF16 `x` (`[m, weight.k()]`) into `scratch` and runs the native
+    /// Blackwell `mxf4nvf4` Tensor Core `64 x 128` GEMM, writing `n` BF16 output columns per
+    /// row with row stride `ld` (`out` length `>= m * ld`, `ld` even).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stream, weight, input, output, column count, stride, quant scratch, and row count"
+    )]
+    pub fn gemm(
+        &self,
+        stream: &CudaStream,
+        weight: &Nvfp4Matrix,
+        x: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        n: usize,
+        ld: usize,
+        scratch: &mut Nvfp4Rows,
+        m: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            crate::BLOCK_SCALED_MMA,
+            "LinearNvfp4::gemm requires Blackwell block-scaled MMA (sm_120a)"
+        );
+        let (x, mut out) = (x.view(), out.view_mut());
+        let k = weight.k;
+        ensure!(
+            k > 0 && k.is_multiple_of(128),
+            "LinearNvfp4::gemm requires k multiple of 128, got {k}"
+        );
+        ensure!(
+            m > 0 && m <= scratch.rows && scratch.k == k,
+            "NVFP4 scratch ({} x {}) cannot hold {m} x {k}",
+            scratch.rows,
+            scratch.k
+        );
+        ensure!(
+            x.len() == m * k,
+            "input has {} elements, expected {m} x {k}",
+            x.len()
+        );
+        ensure!(
+            n > 0 && n <= weight.rows && n <= ld && ld.is_multiple_of(2),
+            "invalid output shape n={n}, ld={ld} for weight rows {}",
+            weight.rows
+        );
+        ensure!(
+            out.len() >= m * ld,
+            "output has {} elements, need at least {}",
+            out.len(),
+            m * ld
+        );
+
+        let (w_ptr, _) = weight.data.device_ptr(stream);
+        let (x_ptr, _) = x.device_ptr(stream);
+        let (out_ptr, _) = out.device_ptr_mut(stream);
+        ensure!(
+            (w_ptr | x_ptr).is_multiple_of(16) && out_ptr.is_multiple_of(4),
+            "weight/input must be 16-byte aligned and output 4-byte aligned"
+        );
+        let values_bytes = u64::try_from(weight.values_bytes())?;
+        let scales_bytes = u64::try_from(weight.scales_bytes())?;
+
+        // 1. Quantize BF16 activations `[m, k]` -> NVFP4 (1 CTA per row, PDL).
+        let q_config = LaunchConfig {
+            grid_dim: (u32::try_from(m)?, 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut q_args = KernelArgs::default();
+        q_args
+            .u64(x_ptr)
+            .i32(i32::try_from(m)?)
+            .i32(i32::try_from(k)?)
+            .ptr_mut(&mut scratch.values, stream)
+            .ptr_mut(&mut scratch.scales, stream)
+            .ptr_mut(&mut scratch.outer, stream)
+            .i32(1);
+        // SAFETY: `quantize_nvfp4_acts` reads `m * k` BF16 values after `pdl_wait()` and
+        // writes `m * (k/2)` value bytes, `m * (k/16)` scale bytes, and `m` outer scales into
+        // `scratch`, validated in bounds above.
+        unsafe { q_args.launch_pdl(stream, &self.quantize_acts, q_config)? };
+
+        // 2. Native Blackwell `mxf4nvf4` Tensor Core `64 x 128` GEMM (PDL overlaps stage 0
+        //    weight/scale preloads with `quantize_nvfp4_acts`).
+        let tiles_n = n.div_ceil(GEMM_ARGMAX_BN);
+        let tiles_m = m.div_ceil(GEMM_ARGMAX_BM);
+        let g_config = LaunchConfig {
+            grid_dim: (u32::try_from(tiles_m * tiles_n)?, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: GEMM_ARGMAX_SMEM,
+        };
+        let mut g_args = KernelArgs::default();
+        g_args
+            .u64(w_ptr)
+            .u64(w_ptr + values_bytes)
+            .u64(w_ptr + values_bytes + scales_bytes)
+            .ptr(&scratch.values, stream)
+            .ptr(&scratch.scales, stream)
+            .ptr(&scratch.outer, stream)
+            .u64(out_ptr)
+            .i32(i32::try_from(m)?)
+            .i32(i32::try_from(n)?)
+            .i32(i32::try_from(ld)?)
+            .i32(i32::try_from(k)?)
+            .i32(1);
+        // SAFETY: arguments match `gemm_nvfp4_64x128(...)`. Read-only `weight` and `scales`
+        // are preloaded before `pdl_wait()`, activation buffers `scratch.*` are read only after
+        // `pdl_wait()`, and `out` holds at least `m * ld` 4-byte-aligned BF16 elements.
+        unsafe { g_args.launch_pdl(stream, &self.gemm_64x128, g_config)? };
+        Ok(())
     }
 }
 

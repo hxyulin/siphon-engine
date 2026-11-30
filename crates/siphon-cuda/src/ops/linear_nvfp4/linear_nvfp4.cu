@@ -730,12 +730,18 @@ quantize_nvfp4_acts(const __nv_bfloat16* x, int m, int k,
 // 2 CTAs/SM = 16 warps/SM). Grid: ceil(m / 64) * ceil(vocab / 128) blocks; `k` multiple of 128.
 // Preloads stage 0 of read-only weights and block scales before `pdl_wait()`.
 // Activation pointers omit `__restrict__` so nvcc does not emit `LDG.E.CONSTANT` across PDL.
-extern "C" __global__ void __launch_bounds__(256, 2)
-gemm_nvfp4_64x128_argmax(const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
-                         const float* __restrict__ global_scale,
-                         const uint8_t* x_values, const uint8_t* x_scales,
-                         const float* x_outer, float* __restrict__ partial_vals,
-                         int* __restrict__ partial_idxs, int m, int vocab, int k, int pdl) {
+// Native Blackwell `mxf4nvf4` Tensor Core `64 x 128` GEMM (`out = x @ W^T`):
+// - `kArgmax = true`: fuses BF16-rounded tile-argmax into `(partial_vals, partial_idxs)`
+//   for `argmax_partials` (greedy LM head).
+// - `kArgmax = false`: writes BF16 `[m, ld]` (`0..n` columns) directly for sampled /
+//   `--spec-beta` batched verify and batched decode (`m > 32`).
+// Activation pointers omit `__restrict__` so nvcc does not emit `LDG.E.CONSTANT` across PDL.
+template <bool kArgmax>
+__device__ __forceinline__ void gemm_nvfp4_64x128_impl(
+    const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
+    const float* __restrict__ global_scale, const uint8_t* x_values, const uint8_t* x_scales,
+    const float* x_outer, __nv_bfloat16* __restrict__ out, float* __restrict__ partial_vals,
+    int* __restrict__ partial_idxs, int m, int n, int ld, int k, int pdl) {
 #if SIPHON_SM89
     (void)weight;
     (void)scales;
@@ -743,10 +749,12 @@ gemm_nvfp4_64x128_argmax(const uint8_t* __restrict__ weight, const uint8_t* __re
     (void)x_values;
     (void)x_scales;
     (void)x_outer;
+    (void)out;
     (void)partial_vals;
     (void)partial_idxs;
     (void)m;
-    (void)vocab;
+    (void)n;
+    (void)ld;
     (void)k;
     (void)pdl;
     __trap();
@@ -775,7 +783,7 @@ gemm_nvfp4_64x128_argmax(const uint8_t* __restrict__ weight, const uint8_t* __re
     const int g = lane / 4;
     const int t = lane % 4;
 
-    const int tiles_n = (vocab + kBn - 1) / kBn;
+    const int tiles_n = (n + kBn - 1) / kBn;
     const int m_tile = int(blockIdx.x) / tiles_n;
     const int n_tile = int(blockIdx.x) - m_tile * tiles_n;
     const int m0 = m_tile * kBm;
@@ -792,14 +800,14 @@ gemm_nvfp4_64x128_argmax(const uint8_t* __restrict__ weight, const uint8_t* __re
 
     const int b_row0 = n0 + copy_row;
     const int b_row1 = n0 + copy_row + 64;
-    const bool b_v0 = b_row0 < vocab;
-    const bool b_v1 = b_row1 < vocab;
+    const bool b_v0 = b_row0 < n;
+    const bool b_v1 = b_row1 < n;
     const uint8_t* b_src0 = weight + size_t(b_v0 ? b_row0 : 0) * val_row_bytes + copy_u * 16;
     const uint8_t* b_src1 = weight + size_t(b_v1 ? b_row1 : 0) * val_row_bytes + copy_u * 16;
 
     const bool b_sc_lane = tid >= 64 && tid < 192;
     const int b_sc_row = n0 + (tid - 64);
-    const bool b_sc_v = b_sc_lane && (b_sc_row < vocab);
+    const bool b_sc_v = b_sc_lane && (b_sc_row < n);
     const uint8_t* b_sc_src = scales + size_t(b_sc_v ? b_sc_row : 0) * sc_row_bytes;
 
     auto load_b = [&](int s, int st) {
@@ -935,17 +943,13 @@ gemm_nvfp4_64x128_argmax(const uint8_t* __restrict__ weight, const uint8_t* __re
         }
     }
 
-    // Drain any final async group before reusing SMEM for tile-argmax reduction.
-    cp_async_wait<0>();
-    __syncthreads();
-
     float s0_w[kNi];
     float s1_w[kNi];
 #pragma unroll
     for (int ni = 0; ni < kNi; ++ni) {
         const int col = n0 + wn * 32 + ni * 8 + 2 * t;
-        if (col < vocab) {
-            if (col + 1 < vocab) {
+        if (col < n) {
+            if (col + 1 < n) {
                 const float2 s2 = *reinterpret_cast<const float2*>(global_scale + col);
                 s0_w[ni] = s2.x;
                 s1_w[ni] = s2.y;
@@ -958,6 +962,41 @@ gemm_nvfp4_64x128_argmax(const uint8_t* __restrict__ weight, const uint8_t* __re
             s1_w[ni] = 0.f;
         }
     }
+
+    if constexpr (!kArgmax) {
+        cp_async_wait<0>();
+#pragma unroll
+        for (int mi = 0; mi < kMi; ++mi) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int local_row = wm * 32 + mi * 16 + g + 8 * h;
+                const int row = m0 + local_row;
+                if (row < m) {
+                    const float xo = sh_x_outer[local_row];
+                    __nv_bfloat16* const dst = out + size_t(row) * ld;
+#pragma unroll
+                    for (int ni = 0; ni < kNi; ++ni) {
+                        const int col = n0 + wn * 32 + ni * 8 + 2 * t;
+                        if (col < n) {
+                            const float v0 = acc[mi][ni][2 * h] * (xo * s0_w[ni]);
+                            if (col + 1 < n) {
+                                const float v1 = acc[mi][ni][2 * h + 1] * (xo * s1_w[ni]);
+                                *reinterpret_cast<__nv_bfloat162*>(dst + col) =
+                                    __floats2bfloat162_rn(v0, v1);
+                            } else {
+                                dst[col] = __float2bfloat16_rn(v0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Drain any final async group before reusing SMEM for tile-argmax reduction.
+    cp_async_wait<0>();
+    __syncthreads();
 
     auto* sh_vals = reinterpret_cast<float*>(smem);
     auto* sh_idxs = reinterpret_cast<int*>(smem + kBm * kWarpsN * sizeof(float));
@@ -975,14 +1014,14 @@ gemm_nvfp4_64x128_argmax(const uint8_t* __restrict__ weight, const uint8_t* __re
 #pragma unroll
                 for (int ni = 0; ni < kNi; ++ni) {
                     const int col = n0 + wn * 32 + ni * 8 + 2 * t;
-                    if (col < vocab) {
+                    if (col < n) {
                         const float v0 = __bfloat162float(
                             __float2bfloat16_rn(acc[mi][ni][2 * h] * (xo * s0_w[ni])));
                         if (argmax_better(v0, col, best_v, best_i)) {
                             best_v = v0;
                             best_i = col;
                         }
-                        if (col + 1 < vocab) {
+                        if (col + 1 < n) {
                             const float v1 = __bfloat162float(
                                 __float2bfloat16_rn(acc[mi][ni][2 * h + 1] * (xo * s1_w[ni])));
                             if (argmax_better(v1, col + 1, best_v, best_i)) {
@@ -1029,4 +1068,23 @@ gemm_nvfp4_64x128_argmax(const uint8_t* __restrict__ weight, const uint8_t* __re
         }
     }
 #endif
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+gemm_nvfp4_64x128_argmax(const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
+                         const float* __restrict__ global_scale, const uint8_t* x_values,
+                         const uint8_t* x_scales, const float* x_outer,
+                         float* __restrict__ partial_vals, int* __restrict__ partial_idxs, int m,
+                         int vocab, int k, int pdl) {
+    gemm_nvfp4_64x128_impl<true>(weight, scales, global_scale, x_values, x_scales, x_outer, nullptr,
+                                 partial_vals, partial_idxs, m, vocab, 0, k, pdl);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+gemm_nvfp4_64x128(const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
+                  const float* __restrict__ global_scale, const uint8_t* x_values,
+                  const uint8_t* x_scales, const float* x_outer, __nv_bfloat16* __restrict__ out,
+                  int m, int n, int ld, int k, int pdl) {
+    gemm_nvfp4_64x128_impl<false>(weight, scales, global_scale, x_values, x_scales, x_outer, out,
+                                  nullptr, nullptr, m, n, ld, k, pdl);
 }

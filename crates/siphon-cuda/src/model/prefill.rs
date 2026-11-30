@@ -1263,7 +1263,7 @@ impl PrefillScratch {
         let head_fp8 = (invariant && !sampler && rows > 32 && fp8_wide)
             .then(|| Fp8Rows::new(stream, rows * hidden))
             .transpose()?;
-        let head_nvfp4 = (invariant && !sampler && rows > 32 && crate::BLOCK_SCALED_MMA)
+        let head_nvfp4 = (invariant && rows > 32 && crate::BLOCK_SCALED_MMA)
             .then(|| Nvfp4Rows::new(stream, rows, hidden))
             .transpose()?;
         let head_host = if invariant {
@@ -3556,6 +3556,7 @@ impl Ctx {
             1,
             quantized_head,
             None,
+            None,
         )?;
         self.kernels.elementwise.logit_softcap(
             &self.stream,
@@ -3602,6 +3603,7 @@ impl Ctx {
                 n,
                 quantized_head,
                 None,
+                None,
             )?;
             self.kernels.elementwise.logit_softcap(
                 &self.stream,
@@ -3629,8 +3631,10 @@ impl Ctx {
         Ok(())
     }
 
-    /// Multi-row LM head product (`out = x @ lm_head^T`) over `m` rows: dispatches to
-    /// `LinearRows` NVFP4 when `--lm-head nvfp4` is active, otherwise to `Ctx::gemm_rows`.
+    /// Multi-row LM head product (`out = x @ lm_head^T`) over `m` rows: dispatches to native
+    /// Blackwell `LinearNvfp4::gemm` (`64 x 128` Tensor Cores) for `m > 32` with `--lm-head nvfp4`
+    /// and `--prefill-dense fp8`, to `LinearRows` NVFP4 otherwise for NVFP4 LM heads, or to
+    /// `Ctx::gemm_rows`.
     fn lm_head_rows(
         &self,
         x: CudaView<'_, bf16>,
@@ -3638,8 +3642,25 @@ impl Ctx {
         m: usize,
         invariant: bool,
         dense: Option<&mut Fp8Rows>,
+        head_nvfp4: Option<&mut Nvfp4Rows>,
     ) -> anyhow::Result<()> {
         if let Some(nvfp4) = self.weights.lm_head_nvfp4.as_ref() {
+            if m > 32
+                && self.prefill_dense == Products::Fp8
+                && crate::BLOCK_SCALED_MMA
+                && let Some(scratch) = head_nvfp4
+            {
+                return self.kernels.linear_nvfp4.gemm(
+                    &self.stream,
+                    nvfp4,
+                    &x,
+                    &mut out,
+                    self.config.unpadded_vocab_size,
+                    self.config.vocab_size,
+                    scratch,
+                    m,
+                );
+            }
             return self.kernels.linear_rows.run(
                 &self.stream,
                 &mut [RowsProduct::nvfp4(nvfp4, &x, &mut out)],
@@ -3781,6 +3802,7 @@ impl Ctx {
                 n,
                 true,
                 None,
+                None,
             )?;
             self.kernels.elementwise.logit_softcap(
                 &self.stream,
@@ -3822,6 +3844,7 @@ impl Ctx {
                 rows_mut(head_logits, m, padded),
                 m,
                 true,
+                None,
                 None,
             )?;
             let tv = v
@@ -3894,6 +3917,7 @@ impl Ctx {
                 m,
                 true,
                 None,
+                None,
             )?;
             self.kernels.sample.run_beta_bf16(
                 &self.stream,
@@ -3935,6 +3959,7 @@ impl Ctx {
                 rows_mut(head_logits, m, padded),
                 m,
                 true,
+                None,
                 None,
             )?;
             self.kernels.elementwise.logit_softcap(
@@ -3981,6 +4006,7 @@ impl Ctx {
                     rows_mut(head_logits, m, padded),
                     m,
                     true,
+                    None,
                     None,
                 )?;
                 self.kernels.sample.run_bf16(
@@ -4105,6 +4131,7 @@ impl Ctx {
                 m,
                 true,
                 Some(&mut p.gate.dense),
+                p.head_nvfp4.as_mut(),
             )?;
             let bv = b.verify.as_ref().context("verify state missing")?;
             let sample = p.sample.as_mut().context("sample buffers missing")?;
@@ -4139,6 +4166,7 @@ impl Ctx {
                 m,
                 true,
                 Some(&mut p.gate.dense),
+                p.head_nvfp4.as_mut(),
             )?;
             self.kernels.elementwise.logit_softcap(
                 &self.stream,
@@ -4172,6 +4200,7 @@ impl Ctx {
                 m,
                 true,
                 Some(&mut p.gate.dense),
+                p.head_nvfp4.as_mut(),
             )?;
             self.kernels.sample.run_bf16(
                 &self.stream,
@@ -4625,7 +4654,10 @@ impl Ctx {
                     .mark_quantized(&self.stream, m, hidden, qfmt);
             }
         }
-        let fuse_w2_combine = !p.moe.invariant && !step && !tree_active && p.batch.is_none();
+        // Keep `w2` separate from the weighted combine during prefill: the fused combine
+        // kernels use non-deterministic floating-point `red.global.add` across active experts,
+        // which causes run-to-run prefill drift and breaks bit-exact single-vs-batched parity.
+        let fuse_w2_combine = false;
         let use_f16_combine = fuse_w2_combine
             && crate::BLOCK_SCALED_MMA
             && self.expert_activations != ExpertActivations::Bf16
@@ -7517,6 +7549,7 @@ impl Ctx {
                     n,
                     quantized_head,
                     None,
+                    None,
                 )?;
                 for (j, &si) in finishing[first..first + n].iter().enumerate() {
                     let s = &meta[si];
@@ -8444,6 +8477,7 @@ impl Ctx {
                     batch_rows,
                     true,
                     Some(&mut batch_p.gate.dense),
+                    batch_p.head_nvfp4.as_mut(),
                 )?;
                 let bv = b.verify.as_ref().context("verify state missing")?;
                 let sample = batch_p.sample.as_mut().context("sample buffers missing")?;
@@ -8478,6 +8512,7 @@ impl Ctx {
                     batch_rows,
                     true,
                     Some(&mut batch_p.gate.dense),
+                    batch_p.head_nvfp4.as_mut(),
                 )?;
                 self.kernels.elementwise.logit_softcap(
                     &self.stream,
@@ -8511,6 +8546,7 @@ impl Ctx {
                     batch_rows,
                     true,
                     Some(&mut batch_p.gate.dense),
+                    batch_p.head_nvfp4.as_mut(),
                 )?;
                 self.kernels.sample.run_bf16(
                     &self.stream,
@@ -8667,6 +8703,7 @@ impl Ctx {
                     rows_mut(head_logits, n, padded),
                     n,
                     quantized_head,
+                    None,
                     None,
                 )?;
                 for (j, &si) in finishing[first..first + n].iter().enumerate() {

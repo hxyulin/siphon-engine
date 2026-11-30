@@ -1054,14 +1054,32 @@ impl LinearFp8 {
                 )
             }
         } else {
-            (
-                &family.small,
-                GEMM_SMALL_TILE,
-                GEMM_SMALL_TILE,
-                GEMM_SMALL_THREADS,
-                family.small_shared,
-                false,
-            )
+            let n_tiles_64: usize = ns.iter().map(|&n| n.div_ceil(GEMM_SMALL_TILE)).sum();
+            let tiles_64 = m.div_ceil(GEMM_SMALL_TILE) * n_tiles_64;
+            // On Blackwell, `64x64` drops to 1 CTA/SM (50.9 KiB SMEM) and has no split-K.
+            // Very low-tile projections (`tiles_64 <= 48`, e.g. `message_gate_down` in batched
+            // verify and small-chunk prefill) leave most SMs idle; `64x32` + split-K (38 KiB
+            // SMEM, 2 CTAs/SM) increases active CTAs by 6-12x without doubling `x` loads on
+            // wide-N projections (`W_o`, QKV, DFlash 2 `O`/`Down`).
+            if !cfg!(sm89) && tiles_64 <= 48 {
+                (
+                    &family.narrow,
+                    GEMM_NARROW_M,
+                    GEMM_NARROW_N,
+                    GEMM_SMALL_THREADS,
+                    family.narrow_shared,
+                    false,
+                )
+            } else {
+                (
+                    &family.small,
+                    GEMM_SMALL_TILE,
+                    GEMM_SMALL_TILE,
+                    GEMM_SMALL_THREADS,
+                    family.small_shared,
+                    false,
+                )
+            }
         }
     }
 

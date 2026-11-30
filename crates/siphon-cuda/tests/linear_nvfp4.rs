@@ -767,6 +767,10 @@ fn quantize_indexed_matches_quantize_any() -> anyhow::Result<()> {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies both gemm_argmax and BF16 gemm against CPU NVFP4 reference"
+)]
 fn gemm_argmax_matches_reference() -> anyhow::Result<()> {
     if !siphon_cuda::BLOCK_SCALED_MMA {
         return Ok(());
@@ -821,6 +825,8 @@ fn gemm_argmax_matches_reference() -> anyhow::Result<()> {
         let mut p_vals = stream.alloc_zeros::<f32>(m * tiles_n)?;
         let mut p_idxs = stream.alloc_zeros::<i32>(m * tiles_n)?;
         let mut out_dev = stream.alloc_zeros::<i32>(m)?;
+        let ld = vocab.next_multiple_of(32);
+        let mut gemm_out = stream.alloc_zeros::<bf16>(m * ld)?;
         let got_tiles = nvfp4.gemm_argmax(
             stream,
             &w_mat,
@@ -833,12 +839,25 @@ fn gemm_argmax_matches_reference() -> anyhow::Result<()> {
         )?;
         assert_eq!(got_tiles, tiles_n);
         misc.argmax_partials(stream, &p_vals, &p_idxs, &mut out_dev, tiles_n, tiles_n)?;
+        nvfp4.gemm(
+            stream,
+            &w_mat,
+            &x_dev,
+            &mut gemm_out,
+            vocab,
+            ld,
+            &mut scratch,
+            m,
+        )?;
         let got_idxs = stream.clone_dtoh(&out_dev)?;
         let got_pvals = stream.clone_dtoh(&p_vals)?;
+        let got_logits = stream.clone_dtoh(&gemm_out)?;
 
         for r in 0..m {
             let mut best_v = f32::NEG_INFINITY;
             let mut best_i = i32::MAX;
+            let mut gemm_best_v = f32::NEG_INFINITY;
+            let mut gemm_best_i = i32::MAX;
             for col in 0..vocab {
                 let mut dot = 0.0f64;
                 for c in 0..k {
@@ -846,7 +865,19 @@ fn gemm_argmax_matches_reference() -> anyhow::Result<()> {
                 }
                 #[expect(clippy::cast_possible_truncation, reason = "BF16 logit rounding check")]
                 let logit = bf16::from_f32(dot as f32).to_f32();
+                let got_v = got_logits[r * ld + col].to_f32();
+                let tol = 0.02 * logit.abs().max(1.0);
+                assert!(
+                    (got_v - logit).abs() <= tol,
+                    "gemm m={m} row={r} col={col}: got {got_v}, want {logit}"
+                );
                 let ci = i32::try_from(col)?;
+                if matches!(got_v.total_cmp(&gemm_best_v), std::cmp::Ordering::Greater)
+                    || (got_v.total_cmp(&gemm_best_v).is_eq() && ci < gemm_best_i)
+                {
+                    gemm_best_v = got_v;
+                    gemm_best_i = ci;
+                }
                 if matches!(logit.total_cmp(&best_v), std::cmp::Ordering::Greater)
                     || (logit.total_cmp(&best_v).is_eq() && ci < best_i)
                 {
@@ -854,6 +885,11 @@ fn gemm_argmax_matches_reference() -> anyhow::Result<()> {
                     best_i = ci;
                 }
             }
+            assert_eq!(
+                got_idxs[r], gemm_best_i,
+                "m={m} row={r}: gemm_argmax {} != gemm argmax {gemm_best_i}",
+                got_idxs[r]
+            );
             assert_eq!(
                 got_idxs[r],
                 best_i,

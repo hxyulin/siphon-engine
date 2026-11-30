@@ -612,6 +612,9 @@ struct PendingBatchDraft {
     slots: Vec<usize>,
     max_width: usize,
     slot_idx: usize,
+    /// Post-round effective KV scan length (`sum_s (5 * min(pos_s, 2048) + pos_s) / 1000`)
+    /// across `slots`, matching Inkling 2 Mini's 40 sliding + 8 global attention visits.
+    eff_kv_k: f64,
 }
 
 /// Pre-allocated device and pinned-host buffers for zero-sync batched speculation.
@@ -674,19 +677,34 @@ impl BatchSpecBuffers {
     }
 }
 
-/// Relative round time model for batched DFlash 2 (`seqs` sequences x `width` verify rows),
-/// fitted to measured `verify_batch + batch_commit_and_draft` timings.
+/// Effective KV attention scan weight across a batch of sequence positions, in thousands
+/// of global-equivalent KV tokens: `sum_s (5 * min(pos_s, 2048) + pos_s) / 1000.0`,
+/// matching Inkling 2 Mini's 40 sliding visits (window 2048) + 8 global visits (`5:1`).
+fn batch_eff_kv_k(positions: impl IntoIterator<Item = usize>) -> f64 {
+    positions
+        .into_iter()
+        .map(|pos| (5 * pos.min(2048) + pos) as f64)
+        .sum::<f64>()
+        / 1000.0
+}
+
+/// Relative round time model for batched DFlash 2 (`seqs` sequences x `width` verify rows
+/// at effective KV scan length `eff_kv_k`), fitted to measured `verify_batch +
+/// batch_commit_and_draft` timings.
 ///
-/// On Ada (`sm_89`, RTX 4090), fitted to measured serving-config timings over
-/// `seqs in {1, 2, 4, 8}` x `width in {2, 4, 6, 8}` (MAE 0.19 ms, MAPE 1.65%): the
-/// `sqrt(rows)` term captures sublinear MoE active-expert growth while the linear term
-/// captures dense GEMM + attention scaling.
-fn batch_round_cost_ms(seqs: usize, width: usize) -> f64 {
+/// - On Ada (`sm_89`, RTX 4090), fitted over `seqs in {1, 2, 4, 8}` x `width in {2, 4, 6, 8}`
+///   (MAE 0.19 ms, MAPE 1.65%): `sqrt(rows)` captures sublinear MoE active-expert growth
+///   while the linear term captures dense GEMM + attention scaling.
+/// - On Blackwell (`sm_120a`, RTX 5090 / PRO 6000), fitted over `seqs in {1, 4, 8, 16, 32}`
+///   x `width in {2..=8}` across `ctx in {256, 4096}` (MAE 0.26 ms, MAPE 1.82%), including
+///   the context-dependent KV scan term (`eff_kv_k`) so long-context batches amortize fixed
+///   KV bandwidth across wider verify widths.
+fn batch_round_cost_ms(seqs: usize, width: usize, eff_kv_k: f64) -> f64 {
     let rows = (seqs * width) as f64;
     if cfg!(sm89) {
         4.96 + 1.40 * rows.sqrt() + 0.046 * rows + 0.214 * seqs as f64
     } else {
-        5.4 + 0.165 * rows + 0.10 * seqs as f64
+        4.001 + 0.744 * rows.sqrt() + 0.0391 * rows + 0.0121 * seqs as f64 + 0.01184 * eff_kv_k
     }
 }
 
@@ -1528,7 +1546,8 @@ impl Speculator {
                     .context("batch spec buffers missing")?;
                 bs.pinned_conf.as_slice()[..seqs * STEPS].to_vec()
             };
-            let w = self.choose_batch_width(seqs, &init_conf, max_width);
+            let eff_kv_k = batch_eff_kv_k(starts.iter().copied());
+            let w = self.choose_batch_width(seqs, &init_conf, max_width, eff_kv_k);
             let src = self.draft.batch_verify_tokens(seqs, VERIFY_ROWS)?;
             let bs = self
                 .batch_spec
@@ -1698,11 +1717,18 @@ impl Speculator {
                 .note_tokens(&stream, model.draft_shared(), &noted)?;
         }
         if let Some(bs) = self.batch_spec.as_mut() {
+            let eff_kv_k = batch_eff_kv_k(
+                starts
+                    .iter()
+                    .zip(&result.verdicts)
+                    .map(|(&s, v)| s + v.accepted + 1),
+            );
             bs.cache[slot_idx].valid = false;
             bs.pending = Some(PendingBatchDraft {
                 slots: verify_slots.to_vec(),
                 max_width,
                 slot_idx,
+                eff_kv_k,
             });
         }
         Ok(result)
@@ -1710,8 +1736,14 @@ impl Speculator {
 
     /// Chooses the verify width in `[2, 4, 6, 8]` (at most `max_width`) that maximizes
     /// expected tokens per millisecond for a batch of `seqs` sequences given their calibrated
-    /// per-position draft confidences `[seqs, STEPS]`.
-    fn choose_batch_width(&self, seqs: usize, confidences: &[f32], max_width: usize) -> usize {
+    /// per-position draft confidences `[seqs, STEPS]` and effective KV length `eff_kv_k`.
+    fn choose_batch_width(
+        &self,
+        seqs: usize,
+        confidences: &[f32],
+        max_width: usize,
+        eff_kv_k: f64,
+    ) -> usize {
         let mut best_w = 2usize.min(max_width);
         let mut best_rate = f64::NEG_INFINITY;
         for &w in &[2usize, 4, 6, 8] {
@@ -1731,7 +1763,7 @@ impl Speculator {
                 total_tok += tok;
             }
             let mean_tok = total_tok / seqs as f64;
-            let rate = mean_tok / batch_round_cost_ms(seqs, w);
+            let rate = mean_tok / batch_round_cost_ms(seqs, w, eff_kv_k);
             if rate > best_rate {
                 best_rate = rate;
                 best_w = w;
@@ -1768,7 +1800,7 @@ impl Speculator {
         } else {
             pending.max_width
         };
-        let next_w = self.choose_batch_width(seqs, &next_conf, eff_max);
+        let next_w = self.choose_batch_width(seqs, &next_conf, eff_max, pending.eff_kv_k);
         let next_tokens = self.draft.batch_verify_tokens(seqs, VERIFY_ROWS)?;
         let bs = self
             .batch_spec
@@ -1891,7 +1923,8 @@ impl Speculator {
                     .context("batch spec buffers missing")?;
                 bs.pinned_conf.as_slice()[..seqs * STEPS].to_vec()
             };
-            let w = self.choose_batch_width(seqs, &init_conf, max_width);
+            let eff_kv_k = batch_eff_kv_k(starts.iter().copied());
+            let w = self.choose_batch_width(seqs, &init_conf, max_width, eff_kv_k);
             let src = self.draft.batch_verify_tokens(seqs, VERIFY_ROWS)?;
             let bs = self
                 .batch_spec
@@ -2023,11 +2056,18 @@ impl Speculator {
                 .note_tokens(&stream, model.draft_shared(), &emitted_ids)?;
         }
         if let Some(bs) = self.batch_spec.as_mut() {
+            let eff_kv_k = batch_eff_kv_k(
+                starts
+                    .iter()
+                    .zip(&verdicts)
+                    .map(|(&s, v)| s + v.accepted + 1),
+            );
             bs.cache[slot_idx].valid = false;
             bs.pending = Some(PendingBatchDraft {
                 slots: slots.to_vec(),
                 max_width,
                 slot_idx,
+                eff_kv_k,
             });
         }
         Ok(verdicts)
@@ -3411,12 +3451,28 @@ pub fn plain_times(
     Ok(times)
 }
 
+/// Median of a non-empty timing sample in ms. Using the median instead of the minimum
+/// prevents wide verify widths (whose MoE expert-routing diversity has much higher
+/// variance than `W=1`) from being systematically underpriced relative to narrow widths.
+fn median_ms(mut times: Vec<f64>) -> f64 {
+    if times.is_empty() {
+        return f64::INFINITY;
+    }
+    times.sort_by(f64::total_cmp);
+    let mid = times.len() / 2;
+    if times.len() % 2 == 1 {
+        times[mid]
+    } else {
+        f64::midpoint(times[mid - 1], times[mid])
+    }
+}
+
 /// Prices an adaptive `speculator` at the state `saved`, which [`Speculator::prefill`]
 /// left with `first` as its result, and returns its policy with the prices: each width at
-/// the fastest of a few verify passes of that width, plus the draft and host time per
-/// round of a short warmup generation, and a plain step with taps at the fastest of a few.
-/// `rows` holds tokens for the verify passes (see [`verify_times`]). Leaves the model at
-/// `saved`.
+/// the median of a few verify passes of that width, plus the steady-state draft and host
+/// time per round of a short warmup generation, and a plain step with taps at the median
+/// of a few. `rows` holds tokens for the verify passes (see [`verify_times`]). Leaves the
+/// model at `saved`.
 pub fn price(
     model: &mut Model,
     speculator: &mut Speculator,
@@ -3430,20 +3486,30 @@ pub fn price(
     let mut verify = [f64::INFINITY; VERIFY_ROWS];
     for &w in policy.widths() {
         let times = verify_times(model, saved, rows, w, PRICE_REPEATS)?;
-        verify[w - 1] = times.into_iter().fold(f64::INFINITY, f64::min);
+        verify[w - 1] = median_ms(times);
     }
-    let plain = plain_times(model, saved, rows, PRICE_REPEATS)?
-        .into_iter()
-        .fold(f64::INFINITY, f64::min);
+    let plain = median_ms(plain_times(model, saved, rows, PRICE_REPEATS)?);
     model.restore_state(saved)?;
     speculator.restart(model, first)?;
     speculator.set_width(Width::Adaptive(policy.clone().with_plain(None)?))?;
-    let warmup = speculator.generate(model, 64, Drafts::Dspark);
+    // Warm up the draft graph and copy stream before timing steady-state `draft + host`
+    // overhead so cold first-round setup does not inflate `other` / `probe_ms`.
+    let warmed = speculator.generate(model, 16, Drafts::Dspark);
+    let timed = warmed.and_then(|_| {
+        model.restore_state(saved)?;
+        speculator.restart(model, first)?;
+        speculator.generate(model, 64, Drafts::Dspark)
+    });
     speculator.set_width(Width::Adaptive(policy.clone()))?;
-    warmup?;
+    timed?;
     let stats = speculator.stats();
     let rounds = stats.rounds.max(1) as f64;
-    let other = (stats.draft + stats.host()).as_secs_f64() * 1e3 / rounds;
+    // `generate` runs one initial draft round before the verify loop whose time lands in
+    // `stats.host()` rather than `stats.draft`; subtract one draft round from host time so
+    // `other` measures steady-state per-round `draft + host`.
+    let draft_ms = stats.draft.as_secs_f64() * 1e3 / rounds;
+    let host_ms = (stats.host().as_secs_f64() * 1e3 - draft_ms).max(0.0) / rounds;
+    let other = draft_ms + host_ms;
     model.restore_state(saved)?;
     WidthPolicy::new(
         policy.widths(),
@@ -3522,20 +3588,24 @@ mod tests {
 
     #[test]
     fn batch_round_cost_is_positive_and_monotonic() {
-        for seqs in [1usize, 2, 4, 8, 16, 32] {
-            let mut prev = 0.0;
-            for w in 1..=VERIFY_ROWS {
-                let c = batch_round_cost_ms(seqs, w);
-                assert!(c > prev, "seqs={seqs} w={w}: {c} <= {prev}");
-                prev = c;
-            }
-        }
-        for w in 1..=VERIFY_ROWS {
-            let mut prev = 0.0;
+        for ctx in [0usize, 2048, 16384] {
             for seqs in [1usize, 2, 4, 8, 16, 32] {
-                let c = batch_round_cost_ms(seqs, w);
-                assert!(c > prev, "seqs={seqs} w={w}: {c} <= {prev}");
-                prev = c;
+                let kv = batch_eff_kv_k(std::iter::repeat_n(ctx, seqs));
+                let mut prev = 0.0;
+                for w in 1..=VERIFY_ROWS {
+                    let c = batch_round_cost_ms(seqs, w, kv);
+                    assert!(c > prev, "ctx={ctx} seqs={seqs} w={w}: {c} <= {prev}");
+                    prev = c;
+                }
+            }
+            for w in 1..=VERIFY_ROWS {
+                let mut prev = 0.0;
+                for seqs in [1usize, 2, 4, 8, 16, 32] {
+                    let kv = batch_eff_kv_k(std::iter::repeat_n(ctx, seqs));
+                    let c = batch_round_cost_ms(seqs, w, kv);
+                    assert!(c > prev, "ctx={ctx} seqs={seqs} w={w}: {c} <= {prev}");
+                    prev = c;
+                }
             }
         }
     }
