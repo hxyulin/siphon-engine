@@ -1327,11 +1327,6 @@ fn batch_wide_fp8_dense_and_wo_parity() -> anyhow::Result<()> {
         p.iter().zip(&q).map(|(lp, lq)| lp.exp() * (lp - lq)).sum()
     }
 
-    if !siphon_cuda::BLOCK_SCALED_MMA {
-        println!("skipped: FP8 dense GEMM needs block-scaled MMA, which sm_89 lacks");
-        return Ok(());
-    }
-
     let (_gpu, mut model) = load(KvFormat::Fp8, WeightFormat::Fp8)?;
     let vocab = model.config().unpadded_vocab_size;
     let capture = capture_tokens()?;

@@ -692,9 +692,10 @@ fn batch_eff_kv_k(positions: impl IntoIterator<Item = usize>) -> f64 {
 /// at effective KV scan length `eff_kv_k`), fitted to measured `verify_batch +
 /// batch_commit_and_draft` timings.
 ///
-/// - On Ada (`sm_89`, RTX 4090), fitted over `seqs in {1, 2, 4, 8}` x `width in {2, 4, 6, 8}`
-///   (MAE 0.19 ms, MAPE 1.65%): `sqrt(rows)` captures sublinear MoE active-expert growth
-///   while the linear term captures dense GEMM + attention scaling.
+/// - On Ada (`sm_89`, RTX 4090), fitted over `seqs in {1, 4, 8, 16, 32}` x `width in {2..=8}`
+///   across `ctx in {256, 4096}` (MAE 0.28 ms, MAPE 1.16%): `sqrt(rows)` captures sublinear
+///   MoE active-expert growth, the linear term captures dense FP8 TC GEMM scaling, and
+///   `eff_kv_k` captures context-dependent KV scan bandwidth.
 /// - On Blackwell (`sm_120a`, RTX 5090 / PRO 6000), fitted over `seqs in {1, 4, 8, 16, 32}`
 ///   x `width in {2..=8}` across `ctx in {256, 4096}` (MAE 0.26 ms, MAPE 1.82%), including
 ///   the context-dependent KV scan term (`eff_kv_k`) so long-context batches amortize fixed
@@ -702,7 +703,7 @@ fn batch_eff_kv_k(positions: impl IntoIterator<Item = usize>) -> f64 {
 fn batch_round_cost_ms(seqs: usize, width: usize, eff_kv_k: f64) -> f64 {
     let rows = (seqs * width) as f64;
     if cfg!(sm89) {
-        4.96 + 1.40 * rows.sqrt() + 0.046 * rows + 0.214 * seqs as f64
+        5.772 + 1.482 * rows.sqrt() + 0.0397 * rows + 0.0379 * seqs as f64 + 0.01387 * eff_kv_k
     } else {
         4.001 + 0.744 * rows.sqrt() + 0.0391 * rows + 0.0121 * seqs as f64 + 0.01184 * eff_kv_k
     }

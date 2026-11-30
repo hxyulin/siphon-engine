@@ -1210,6 +1210,7 @@ fn bf16_state_message_gate_out_and_down_bias_match_f32() -> anyhow::Result<()> {
         misc.message_gate_out_rows_3(
             stream,
             &mut slots,
+            None,
             &mut bufs,
             (&m_f32, HIDDEN),
             Some(&b_f32.as_view()),
@@ -1218,6 +1219,63 @@ fn bf16_state_message_gate_out_and_down_bias_match_f32() -> anyhow::Result<()> {
             EPS,
             ROWS,
         )?;
+    }
+
+    // F32-state `message_gate_out_rows_3` with split `down_l + down_r` matches `down_sum`.
+    {
+        let mut split_out = [
+            stream.alloc_zeros::<f32>(ROWS * HIDDEN)?,
+            stream.alloc_zeros::<f32>(ROWS * HIDDEN)?,
+            stream.alloc_zeros::<f32>(ROWS * HIDDEN)?,
+        ];
+        let mut split_normed = [
+            stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+            stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+            stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?,
+        ];
+        {
+            let [o0, o1, o2] = &mut split_out;
+            let [n0, n1, n2] = &mut split_normed;
+            let mut slots = [(0, n0), (1, n1), (2, n2)].map(|(i, normed)| GateOut3Slot {
+                down: down_l.slice(i * mr..(i + 1) * mr),
+                forget: &forgets[i],
+                gain: &gains[i],
+                probs: Some(probs.slice(i * C..)),
+                norm_weight: &norm_w[i],
+                normed: Some(normed.as_view_mut()),
+                q_values: None,
+                q_scales: None,
+            });
+            let biases = [
+                down_r.slice(0..mr),
+                down_r.slice(mr..2 * mr),
+                down_r.slice(2 * mr..3 * mr),
+            ];
+            let mut bufs = GateOut3Buffers::Shared {
+                h: h_f32.as_view(),
+                out: [o0.as_view_mut(), o1.as_view_mut(), o2.as_view_mut()],
+            };
+            misc.message_gate_out_rows_3(
+                stream,
+                &mut slots,
+                Some(&biases),
+                &mut bufs,
+                (&m_f32, HIDDEN),
+                Some(&b_f32.as_view()),
+                GATE_SLOTS * C,
+                None,
+                EPS,
+                ROWS,
+            )?;
+        }
+        for k in 0..3 {
+            assert_bf16_close(
+                &format!("message_gate_out_rows_3 f32 down_bias normed[{k}]"),
+                &stream.clone_dtoh(&split_normed[k])?,
+                &stream.clone_dtoh(&ref_normed[k])?,
+                1,
+            );
+        }
     }
 
     let mut got_out_bf16 = [
@@ -1293,6 +1351,7 @@ fn bf16_state_message_gate_out_and_down_bias_match_f32() -> anyhow::Result<()> {
     misc.message_gate_out_rows_quant(
         stream,
         &down_sum.slice(..mr),
+        None,
         &forgets[0],
         &gains[0],
         (&h_f32, HIDDEN),

@@ -1156,6 +1156,7 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
     misc.message_gate_out_rows(
         stream,
         &down,
+        None,
         &forget,
         &gain,
         (&h, HIDDEN),
@@ -1188,6 +1189,7 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
             misc.message_gate_out_rows_quant(
                 stream,
                 &down,
+                None,
                 &forget,
                 &gain,
                 (&h, HIDDEN),
@@ -1277,6 +1279,7 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
                 misc.message_gate_out_rows(
                     stream,
                     &downs3[k],
+                    None,
                     &forgets3[k],
                     &gains3[k],
                     (&h_ref.slice(k * h_slot_stride..), h_stride),
@@ -1353,6 +1356,7 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
             misc.message_gate_out_rows_3(
                 stream,
                 &mut slots,
+                None,
                 &mut buffers,
                 (&m_vec, HIDDEN),
                 Some(&blocks.as_view()),

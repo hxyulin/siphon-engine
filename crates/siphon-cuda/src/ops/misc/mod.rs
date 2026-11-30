@@ -1415,6 +1415,7 @@ impl Misc {
         &self,
         stream: &CudaStream,
         down: &CudaView<'_, bf16>,
+        down_bias: Option<&CudaView<'_, bf16>>,
         forget: &CudaSlice<bf16>,
         gain: &CudaSlice<bf16>,
         (h, h_stride): (&CudaView<'_, f32>, usize),
@@ -1425,6 +1426,9 @@ impl Misc {
     ) -> anyhow::Result<()> {
         ensure!(rows > 0, "no rows");
         check_len("down", down.len(), rows * GATE_RANK)?;
+        if let Some(bias) = down_bias {
+            check_len("down_bias", bias.len(), rows * GATE_RANK)?;
+        }
         check_len("forget", forget.len(), HIDDEN * GATE_RANK)?;
         check_len("gain", gain.len(), HIDDEN * GATE_RANK)?;
         for (name, len, stride) in [("h", h.len(), h_stride), ("m", m.len(), m_stride)] {
@@ -1467,6 +1471,7 @@ impl Misc {
         };
         let mut args = KernelArgs::default();
         args.ptr(down, stream)
+            .opt(down_bias, stream)
             .ptr(forget, stream)
             .ptr(gain, stream)
             .ptr(h, stream)
@@ -1485,9 +1490,9 @@ impl Misc {
         args.ptr_mut(out, stream)
             .i32(i32::try_from(rows).context("too many rows")?);
         // SAFETY: the arguments match `message_gate_out_rows_2304(const bf16*, const bf16*,
-        // const bf16*, const float*, int, const float*, int, const float*, int, int, const
-        // float*, int, float*, int)`, every buffer holds `rows` rows as checked above, a null
-        // `probs` leaves `blocks` unread, the grid covers the rows in tiles of 64 (the kernel
+        // const bf16*, const bf16*, const float*, int, const float*, int, const float*, int, int,
+        // const float*, int, float*, int)`, every buffer holds `rows` rows as checked above, a
+        // null `probs` leaves `blocks` unread, the grid covers the rows in tiles of 64 (the kernel
         // skips rows past `rows`), and it reads only weights before `pdl_wait`.
         unsafe { args.launch_pdl(stream, &self.message_gate_out_rows_2304, config) }
     }
@@ -1503,6 +1508,7 @@ impl Misc {
         &self,
         stream: &CudaStream,
         down: &impl DeviceIn<bf16>,
+        down_bias: Option<&CudaView<'_, bf16>>,
         forget: &CudaSlice<bf16>,
         gain: &CudaSlice<bf16>,
         (h, h_stride): (&impl DeviceIn<f32>, usize),
@@ -1517,6 +1523,7 @@ impl Misc {
         self.launch_message_gate_out_rows(
             stream,
             &down,
+            down_bias,
             forget,
             gain,
             (&h, h_stride),
@@ -1556,6 +1563,7 @@ impl Misc {
         &self,
         stream: &CudaStream,
         down: &impl DeviceIn<bf16>,
+        down_bias: Option<&CudaView<'_, bf16>>,
         forget: &CudaSlice<bf16>,
         gain: &CudaSlice<bf16>,
         (h, h_stride): (&impl DeviceIn<f32>, usize),
@@ -1575,6 +1583,7 @@ impl Misc {
         self.launch_message_gate_out_rows(
             stream,
             &down,
+            down_bias,
             forget,
             gain,
             (&h, h_stride),
@@ -1618,6 +1627,7 @@ impl Misc {
         &self,
         stream: &CudaStream,
         slots: &mut [GateOut3Slot<'_>; GATE_SLOTS],
+        down_bias: Option<&[CudaView<'_, bf16>; GATE_SLOTS]>,
         buffers: &mut GateOut3Buffers<'_>,
         (m, m_stride): (&impl DeviceIn<f32>, usize),
         mix_blocks: Option<&CudaView<'_, f32>>,
@@ -1745,6 +1755,13 @@ impl Misc {
                 h: h_ptrs[k],
                 probs: probs_ptr,
                 out: out_ptrs[k],
+            };
+            out_args.down_bias[k] = match down_bias {
+                Some(biases) => {
+                    check_len("down_bias", biases[k].len(), rows * GATE_RANK)?;
+                    biases[k].device_ptr(stream).0
+                }
+                None => 0,
             };
             norm_args.g[k] = GateNorm3KernelSlot {
                 out: out_ptrs[k],

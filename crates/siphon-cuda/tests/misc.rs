@@ -499,6 +499,7 @@ fn message_gate_out_rows_matches_single_row() -> anyhow::Result<()> {
     s.misc.message_gate_out_rows(
         stream,
         &down,
+        None,
         &forget,
         &gain,
         (&h, STRIDE),
@@ -513,6 +514,7 @@ fn message_gate_out_rows_matches_single_row() -> anyhow::Result<()> {
     s.misc.message_gate_out_rows(
         stream,
         &down,
+        None,
         &forget,
         &gain,
         (&h, STRIDE),

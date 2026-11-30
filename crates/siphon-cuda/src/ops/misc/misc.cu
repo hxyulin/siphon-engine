@@ -2008,12 +2008,13 @@ message_gate_out_rows_impl(const __nv_bfloat16* down, const __nv_bfloat16* down_
 // ([2304, 64] BF16). The h and m rows are h_stride and m_stride elements apart (even); out
 // is [rows, 2304]. Grid: (2304 / 64, ceil(rows / 64)), 256 threads.
 extern "C" __global__ void __launch_bounds__(kGtThreads)
-message_gate_out_rows_2304(const __nv_bfloat16* down, const __nv_bfloat16* __restrict__ forget,
+message_gate_out_rows_2304(const __nv_bfloat16* down, const __nv_bfloat16* down_bias,
+                           const __nv_bfloat16* __restrict__ forget,
                            const __nv_bfloat16* __restrict__ gain, const float* h, int h_stride, const float* m,
                            int m_stride, const float* blocks, int block_stride, int nb, const float* probs,
                            int probs_stride, float* out, int rows) {
-    message_gate_out_rows_impl<float>(down, nullptr, forget, gain, h, h_stride, m, m_stride, blocks, block_stride, nb,
-                                      probs, probs_stride, out, rows);
+    message_gate_out_rows_impl<float>(down, down_bias, forget, gain, h, h_stride, m, m_stride, blocks, block_stride,
+                                      nb, probs, probs_stride, out, rows);
 }
 
 extern "C" __global__ void __launch_bounds__(kGtThreads)

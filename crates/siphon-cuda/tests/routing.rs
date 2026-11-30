@@ -1410,6 +1410,7 @@ fn message_gate_rebuilds_messages_bit_for_bit() -> anyhow::Result<()> {
                 misc.message_gate_out_rows(
                     stream,
                     &down,
+                    None,
                     &forget,
                     &gain,
                     (&h, HIDDEN),

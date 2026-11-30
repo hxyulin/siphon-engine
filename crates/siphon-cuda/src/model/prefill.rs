@@ -1236,6 +1236,8 @@ impl PrefillScratch {
         } else {
             let dense_len = if rows >= 64 && crate::BLOCK_SCALED_MMA {
                 rows * GATE_SLOTS * 2 * hidden
+            } else if rows >= 64 {
+                rows * (MESSAGE_SLOTS * hidden).max(q_dims)
             } else if rows >= BATCH_FP8_DENSE_MIN_ROWS {
                 rows * (3 * hidden).max(q_dims)
             } else {
@@ -1315,7 +1317,7 @@ impl PrefillScratch {
             message_x: invariant
                 .then(|| zeros(stream, MESSAGE_SLOTS * looped * rows * hidden))
                 .transpose()?,
-            gate_down_msg: (!invariant)
+            gate_down_msg: (!invariant || (!crate::BLOCK_SCALED_MMA && rows >= 64))
                 .then(|| zeros(stream, looped * MESSAGE_SLOTS * rows * rank))
                 .transpose()?,
             bank_gram: off_bank_linear.map(|(og, _, _)| arena.slice(stream, og, rows * 16)),
@@ -4601,7 +4603,7 @@ impl Ctx {
             )?;
         }
         if let Some(gates) = gates {
-            if (!p.gate.invariant && !split_down) || (p.gate.invariant && prequant_gates) {
+            if !split_down && (!p.gate.invariant || prequant_gates) {
                 self.message_bank_mlp_input_rows(p, looped.0, m)?;
             }
             let norms = match w13_quant {
@@ -4843,17 +4845,13 @@ impl Ctx {
     /// `GateRows::dense` and run the tensor-core message-gate kernels
     /// (`message_gate_out_rows[_3]` + `message_gate_norm_rows[_3]`).
     ///
-    /// On Ada (`sm_89`), non-invariant prefill always uses split-down (`gate_down_msg`), so
-    /// every quantized destination is a full `hidden`-wide row matching per-row F32 scaling.
-    /// Invariant wide batches lack `gate_down_msg` and write strided `[0..2304] + [2304..4608]`
-    /// halves, which require block-scaled MXFP8 (`BLOCK_SCALED_MMA`).
+    /// On Ada (`sm_89`), both non-invariant prefill and wide invariant batches (`rows >= 64`)
+    /// allocate `gate_down_msg` and use split-down, so every quantized destination is a full
+    /// `hidden`-wide row matching per-row F32 scaling. On Blackwell (`BLOCK_SCALED_MMA`), wide
+    /// invariant batches write strided `[0..2304] + [2304..4608]` halves with block scales.
     fn prequant_message_gates(&self, invariant: bool, m: usize) -> bool {
         let loops = self.config.loop_config;
-        let eligible = if invariant {
-            crate::BLOCK_SCALED_MMA && m >= 64
-        } else {
-            m > 1
-        };
+        let eligible = if invariant { m >= 64 } else { m > 1 };
         eligible
             && self.prefill_dense == Products::Fp8
             && self.weights.layers[loops.core_start..loops.core_end]
@@ -6473,6 +6471,13 @@ impl Ctx {
                 } = state
             {
                 let bank_view = bank_f32.slice(..);
+                let down_bias_3 = messages.down_msg.as_ref().map(|dm| {
+                    [
+                        dm[first].slice(..),
+                        dm[first + 1].slice(..),
+                        dm[first + 2].slice(..),
+                    ]
+                });
                 let run_gate3 = |buffers: &mut GateOut3Buffers<'_>| match norms {
                     GateNorms::Bf16(norms) => {
                         let [(n0, o0), (n1, o1), (n2, o2)]: [_; GATE_SLOTS] = norms
@@ -6497,6 +6502,7 @@ impl Ctx {
                         self.kernels.misc.message_gate_out_rows_3(
                             &self.stream,
                             &mut slots,
+                            down_bias_3.as_ref(),
                             buffers,
                             (normed_f32, hidden),
                             Some(&bank_view),
@@ -6531,6 +6537,7 @@ impl Ctx {
                         self.kernels.misc.message_gate_out_rows_3(
                             &self.stream,
                             &mut slots,
+                            down_bias_3.as_ref(),
                             buffers,
                             (normed_f32, hidden),
                             Some(&bank_view),
@@ -6576,6 +6583,7 @@ impl Ctx {
                         self.kernels.misc.message_gate_out_rows(
                             &self.stream,
                             &t.down.slice(i * mr..(i + 1) * mr),
+                            messages.down_msg.as_ref().map(|dm| &dm[first + i]),
                             &w.forget,
                             &w.gain,
                             (&state_view.slice(i * h_slot_stride..), h_stride),
@@ -6600,6 +6608,7 @@ impl Ctx {
                         self.kernels.misc.message_gate_out_rows_quant(
                             &self.stream,
                             &t.down.slice(i * mr..(i + 1) * mr),
+                            messages.down_msg.as_ref().map(|dm| &dm[first + i]),
                             &w.forget,
                             &w.gain,
                             (&state_view.slice(i * h_slot_stride..), h_stride),
@@ -6634,6 +6643,7 @@ impl Ctx {
                     self.kernels.misc.message_gate_out_rows_quant(
                         &self.stream,
                         &t.down.slice(..mr),
+                        messages.down_msg.as_ref().map(|dm| &dm[first]),
                         &w.forget,
                         &w.gain,
                         (&state_view, h_stride),
