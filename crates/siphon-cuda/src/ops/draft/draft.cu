@@ -503,8 +503,8 @@ __device__ __forceinline__ void attention_split_g4_tc(
         smem + 2 * kWarpKeys * kHeadDim * sizeof(__nv_bfloat16));
 
     if constexpr (kPdl) {
-        pdl_wait();
         pdl_trigger();
+        pdl_wait();
     }
     attention_range(control, window, first, keys);
     const int kv = blockIdx.x;
@@ -879,8 +879,8 @@ __device__ __forceinline__ void attention_split(const __nv_bfloat16* q, const vo
         2 * 2 * kKeyChunk * kHeadDim);
 
     if constexpr (kPdl) {
-        pdl_wait();
         pdl_trigger();
+        pdl_wait();
     }
     attention_range(control, window, first, keys);
     const int kv = blockIdx.x;
@@ -1246,8 +1246,8 @@ extern "C" __global__ void __launch_bounds__(kCombineThreads)
 draft_attention_combine(const float* partial_out, const float* partial_stats,
                         const int32_t* control, int32_t window, int32_t first, int32_t keys,
                         int32_t group, __nv_bfloat16* out) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     attention_range(control, window, first, keys);
     const int min_per = group == kMaxGroup ? kG4MinKeysPerSplit : kMinKeysPerSplit;
     const int per_split = keys_per_split(keys, kMaxSplits, min_per);
@@ -1274,8 +1274,8 @@ __device__ __forceinline__ uint32_t silu_mul_pair(uint32_t g_pair, uint32_t u_pa
 // out = bf16(silu(gate) * up) over n elements, in F32 with IEEE exp and division.
 extern "C" __global__ void draft_silu_mul(const __nv_bfloat16* gate, const __nv_bfloat16* up,
                                           __nv_bfloat16* out, size_t n) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     if ((n & 7u) == 0 &&
         ((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up) |
           reinterpret_cast<uintptr_t>(out)) &
@@ -1305,8 +1305,8 @@ extern "C" __global__ void draft_silu_mul(const __nv_bfloat16* gate, const __nv_
 // [y[i + 1]; f], the draft output of mask row i + 1 and the head's mixed taps, widened.
 extern "C" __global__ void draft_markov_context_input(const __nv_bfloat16* y,
                                                       const __nv_bfloat16* f, float* out) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int row = blockIdx.x;
     for (int c = threadIdx.x; c < 2 * kHidden; c += blockDim.x) {
         const float v = c < kHidden ? bf(y[size_t(row + 1) * kHidden + c]) : bf(f[c - kHidden]);
@@ -1622,8 +1622,8 @@ extern "C" __global__ void draft_set_i32(int32_t* dst, int32_t value) { *dst = v
 extern "C" __global__ void draft_set_control_kept(int32_t* control, int32_t start,
                                                   const int32_t* kept, int32_t max_rows,
                                                   const int32_t* anchor) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     control[0] = start;
     control[1] = min(max(*kept, 0) + 1, max_rows);
     control[2] = *anchor;
@@ -1645,8 +1645,8 @@ draft_commit_mix(const __nv_bfloat16* taps, const int32_t* control, const float*
                  const __nv_bfloat16* norm0, const __nv_bfloat16* norm1,
                  const __nv_bfloat16* norm2, const __nv_bfloat16* norm3,
                  __nv_bfloat16* mixed, __nv_bfloat16* f, float eps) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int rows = control_rows(control);
     const int row = blockIdx.x, mix = blockIdx.y;
     if (row >= rows || (mix == kTaps - 1 && row != rows - 1)) {
@@ -1672,8 +1672,8 @@ draft_commit_rope_store(const __nv_bfloat16* ctx_k, const __nv_bfloat16* ctx_v,
                         int32_t slots0, void* cache_k1, void* cache_v1, int32_t slots1,
                         void* cache_k2, void* cache_v2, int32_t slots2, int32_t fp8_layers) {
     constexpr int kWidth = kKvHeads * kHeadDim;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int rows = control_rows(control);
     const int row = blockIdx.x, head = blockIdx.y, layer = blockIdx.z;
     if (row >= rows) {
@@ -1708,8 +1708,8 @@ draft_block_rope_store(__nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bflo
                        void* cache_v, int32_t slots, int32_t limit, int32_t rope,
                        int32_t q_heads, int32_t fp8) {
     constexpr int kWidth = kKvHeads * kHeadDim;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int row = blockIdx.x, head = blockIdx.y;
     const int32_t position = control[0] + control_rows(control) + row;
     if (head < q_heads) {
@@ -1754,8 +1754,8 @@ struct DflashCommit {
 extern "C" __global__ void __launch_bounds__(kHalf)
 draft_dflash_commit_rope_store(const __grid_constant__ DflashCommit c) {
     constexpr int kWidth = kKvHeads * kHeadDim;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int rows = control_rows(c.control);
     const int row = blockIdx.x, head = blockIdx.y, layer = blockIdx.z;
     if (row >= rows) {
@@ -1842,8 +1842,8 @@ draft_dflash_step(int32_t step, int32_t steps, const float* partial_value,
                   int32_t* ids, const __nv_bfloat16* w1, int32_t vocab, const __nv_bfloat16* y,
                   const __nv_bfloat16* conf_w, float conf_b, float* latent, float* confidence) {
     __shared__ int32_t picked;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     if (warp == 0) {
         int32_t token;
@@ -2265,8 +2265,8 @@ draft_gemm_fp8(const __grid_constant__ F8Batch b) {
     const int k = b.k;
     const bool once = k <= kF8Tile;
     const int groups = b.seg[b.count - 1].block_end;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     if (once) {
         stage_x(xs, b.x, b.m, k, 0, k);
         __syncthreads();
@@ -2415,8 +2415,8 @@ __device__ __forceinline__ void fold_any(const void* weight, const float* scale,
     __shared__ float best_value[kFoldWarps];
     __shared__ int32_t best_index[kFoldWarps];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     if (count != nullptr) {
         rows = *count;
     }
@@ -2637,8 +2637,8 @@ draft_markov_bound(int32_t reverse, const uint8_t* q, const float* scale, const 
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int groups = (vocab + kRowsPerGroup - 1) / kRowsPerGroup;
     const int stride = gridDim.x * kFoldWarps;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const StepRace r = step_race(race, control, step);
     z[threadIdx.x] = latent[threadIdx.x];
     __syncthreads();
@@ -2740,8 +2740,8 @@ draft_markov_exact(const __nv_bfloat16* fold_weight, const __nv_bfloat16* fold_b
     __shared__ float best_value[kFoldWarps];
     __shared__ int32_t best_index[kFoldWarps];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const StepRace r = step_race(race, control, step);
     z[threadIdx.x] = latent[threadIdx.x];
     if (warp == 0) {
@@ -2876,8 +2876,8 @@ draft_conv(const __nv_bfloat16* x, const __nv_bfloat16* coef, int32_t side,
     if (row > 0) {
         unpack_bf16x8(*reinterpret_cast<const uint4*>(b + kHidden + c0), b1);
     }
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     float v[8];
     conv_vec8(x, coef, side, b0, b1, row, c0, v);
     *reinterpret_cast<uint4*>(out + size_t(row) * kHidden + c0) = pack_bf16x8(v);
@@ -2898,8 +2898,8 @@ draft_conv_add_rms_norm(const __nv_bfloat16* x, const __nv_bfloat16* coef,
         unpack_bf16x8(*reinterpret_cast<const uint4*>(b + kHidden + c0), b1);
     }
     unpack_bf16x8(*reinterpret_cast<const uint4*>(weight + c0), w);
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     float v[8], res[8];
     conv_vec8(x, coef, 1, b0, b1, row, c0, v);
     const size_t base_index = size_t(row) * kHidden + c0;
@@ -3028,8 +3028,8 @@ __device__ void block_top16(float (&v)[kTopkPer], int32_t (&id)[kTopkPer], float
 extern "C" __global__ void __launch_bounds__(kTopkThreads)
 draft_topk_partial(const __nv_bfloat16* logits, int32_t ld, int32_t n, const int32_t* count,
                    const int32_t* map, float* part_v, int32_t* part_id) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int row = blockIdx.y;
     const int limit = count != nullptr ? min(n, *count) : n;
     float v[kTopkPer];
@@ -3055,8 +3055,8 @@ draft_topk_partial(const __nv_bfloat16* logits, int32_t ld, int32_t n, const int
 extern "C" __global__ void __launch_bounds__(kTopkThreads)
 draft_topk_merge(const float* part_v, const int32_t* part_id, int32_t parts, float* values,
                  int32_t* ids) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int row = blockIdx.x;
     float v[kTopkPer];
     int32_t id[kTopkPer];
@@ -3185,8 +3185,8 @@ draft_select(const int32_t* cand, const float* unary, const __nv_bfloat16* hp,
     __shared__ float boost[kTopK];
     __shared__ float q_sh[kTopK];
     __shared__ int32_t chosen;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const uint4 zero = make_uint4(0, 0, 0, 0);
     auto row = [&](const __nv_bfloat16* table, int32_t id) {
@@ -3313,8 +3313,8 @@ draft_select_top2(const int32_t* cand, const float* unary, const __nv_bfloat16* 
     __shared__ float boost[kTopK];
     __shared__ float q_sh[kTopK];
     __shared__ int32_t chosen;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const uint4 zero = make_uint4(0, 0, 0, 0);
     auto row = [&](const __nv_bfloat16* table, int32_t id) {
@@ -3453,8 +3453,8 @@ draft_select_branch(const int32_t* cand, const float* unary, const __nv_bfloat16
     __shared__ float boost[kTopK];
     __shared__ float q_sh[kTopK];
     __shared__ int32_t cur_token;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const uint4 zero = make_uint4(0, 0, 0, 0);
     auto row = [&](const __nv_bfloat16* table, int32_t id) {
@@ -3548,8 +3548,8 @@ draft_select_branch(const int32_t* cand, const float* unary, const __nv_bfloat16
 extern "C" __global__ void draft_set_control_kept_batch(
     int32_t* controls, const int32_t* starts, const int32_t* results, int32_t result_stride,
     int32_t max_rows, const int32_t* anchors) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int seq = blockIdx.x;
     const int32_t kept = results[size_t(seq) * result_stride];
     int32_t* c = controls + size_t(seq) * 3;
@@ -3582,8 +3582,8 @@ struct DflashBatchCommit {
 extern "C" __global__ void __launch_bounds__(kHalf)
 draft_dflash_commit_rope_store_batch(const __grid_constant__ DflashBatchCommit c) {
     constexpr int kWidth = kKvHeads * kHeadDim;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int seq = static_cast<int>(blockIdx.z) / c.layers;
     const int layer = static_cast<int>(blockIdx.z) % c.layers;
     const int row = blockIdx.x;
@@ -3612,8 +3612,8 @@ extern "C" __global__ void __launch_bounds__(kRowThreads)
 draft_block_input_batch(const int32_t* controls, const __nv_bfloat16* embed, int32_t vocab,
                         const __nv_bfloat16* embed_norm, const __nv_bfloat16* mask_embed,
                         __nv_bfloat16* out, float eps) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int r = blockIdx.x;
     const int seq = blockIdx.y;
     __nv_bfloat16* row = out + (size_t(seq) * kBlock + r) * kHidden;
@@ -3646,8 +3646,8 @@ draft_conv_batch(const __nv_bfloat16* x, const __nv_bfloat16* coef, int32_t side
     if (row > 0) {
         unpack_bf16x8(*reinterpret_cast<const uint4*>(b + kHidden + c0), b1);
     }
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const size_t x_off = size_t(seq) * kBlock * kHidden;
     const size_t c_off = size_t(seq) * kBlock * kConvCoefficients;
     float v[8];
@@ -3671,8 +3671,8 @@ draft_conv_add_rms_norm_batch(const __nv_bfloat16* x, const __nv_bfloat16* coef,
         unpack_bf16x8(*reinterpret_cast<const uint4*>(b + kHidden + c0), b1);
     }
     unpack_bf16x8(*reinterpret_cast<const uint4*>(weight + c0), w);
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const size_t x_off = size_t(seq) * kBlock * kHidden;
     const size_t c_off = size_t(seq) * kBlock * kConvCoefficients;
     float v[8], res[8];
@@ -3703,8 +3703,8 @@ draft_block_rope_store_batch(__nv_bfloat16* q, const __nv_bfloat16* k, const __n
                              const unsigned long long* cache_table, int32_t layer, int32_t layers,
                              int32_t slots, int32_t rope, int32_t q_heads, int32_t fp8) {
     constexpr int kWidth = kKvHeads * kHeadDim;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int row = blockIdx.x;
     const int head = blockIdx.y;
     const int seq = blockIdx.z;
@@ -3735,8 +3735,8 @@ draft_attention_g4_batch(const __nv_bfloat16* q, const unsigned long long* cache
                          int32_t layer, int32_t layers, int32_t slots, const int32_t* controls,
                          int32_t window, int32_t row_window, int32_t max_splits,
                          float* partial_out, float* partial_stats) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int seq = blockIdx.z;
     const size_t entry = (size_t(seq) * layers + size_t(layer)) * 2;
     const void* ck = reinterpret_cast<const void*>(cache_table[entry]);
@@ -3755,8 +3755,8 @@ draft_attention_g4_batch_fp8(const __nv_bfloat16* q, const unsigned long long* c
                              int32_t layer, int32_t layers, int32_t slots, const int32_t* controls,
                              int32_t window, int32_t row_window, int32_t max_splits,
                              float* partial_out, float* partial_stats) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int seq = blockIdx.z;
     const size_t entry = (size_t(seq) * layers + size_t(layer)) * 2;
     const void* ck = reinterpret_cast<const void*>(cache_table[entry]);
@@ -3775,8 +3775,8 @@ draft_attention_g4_batch_nosplit(const __nv_bfloat16* q, const unsigned long lon
                                  int32_t layer, int32_t layers, int32_t slots,
                                  const int32_t* controls, int32_t window, int32_t row_window,
                                  __nv_bfloat16* out) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int seq = blockIdx.z;
     const size_t entry = (size_t(seq) * layers + size_t(layer)) * 2;
     const void* ck = reinterpret_cast<const void*>(cache_table[entry]);
@@ -3794,8 +3794,8 @@ draft_attention_g4_batch_nosplit_fp8(const __nv_bfloat16* q, const unsigned long
                                      int32_t layer, int32_t layers, int32_t slots,
                                      const int32_t* controls, int32_t window, int32_t row_window,
                                      __nv_bfloat16* out) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int seq = blockIdx.z;
     const size_t entry = (size_t(seq) * layers + size_t(layer)) * 2;
     const void* ck = reinterpret_cast<const void*>(cache_table[entry]);
@@ -3812,8 +3812,8 @@ extern "C" __global__ void __launch_bounds__(kCombineThreads)
 draft_attention_combine_batch(const float* partial_out, const float* partial_stats,
                               const int32_t* controls, int32_t window, int32_t max_splits,
                               int32_t group, __nv_bfloat16* out) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int seq = blockIdx.z;
     const int32_t* ctrl = controls + size_t(seq) * 3;
     int32_t first = 0, keys = 0;
@@ -3831,8 +3831,8 @@ draft_attention_combine_batch(const float* partial_out, const float* partial_sta
 // out [seqs * steps, 2304]. Grid: (steps, seqs, 1), 256 threads.
 extern "C" __global__ void __launch_bounds__(kRowThreads)
 draft_gather_mask_rows(const __nv_bfloat16* y, __nv_bfloat16* out, int32_t steps) {
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int e = blockIdx.x;
     const int seq = blockIdx.y;
     const __nv_bfloat16* src = y + (size_t(seq) * kBlock + e + 1) * kHidden;
@@ -3856,8 +3856,8 @@ draft_select_batch(const int32_t* cand, const float* unary, const __nv_bfloat16*
     __shared__ float boost[kTopK];
     __shared__ float q_sh[kTopK];
     __shared__ int32_t chosen;
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     const int seq = blockIdx.x;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int32_t* seq_cand = cand + size_t(seq) * steps * kTopK;

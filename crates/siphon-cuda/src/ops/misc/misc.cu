@@ -2720,8 +2720,11 @@ struct Gate {
     // The down weight: BF16, or E4M3 bytes with one F32 scale per row.
     const uint8_t* down;
     const float* down_scale;
-    const __nv_bfloat16* forget;
-    const __nv_bfloat16* gain;
+    // BF16 (`message_gate_rows_2304`) or E4M3 bytes (`message_gate_rows_fp8_2304`).
+    const void* forget;
+    const float* forget_scale;
+    const void* gain;
+    const float* gain_scale;
     // The down projection's input: the normalized state ([rows, 2304], rows x_state_stride
     // apart), then the normalized message (rows x_message_stride apart).
     const __nv_bfloat16* x_state;
@@ -2733,7 +2736,7 @@ struct Gate {
     const __nv_bfloat16* norm_weight;
     // [rows, 2304], or null to skip the norm.
     __nv_bfloat16* normed;
-    // [rows, 2304] scratch.
+    // [rows, 2304] scratch (required for BF16 when `normed != nullptr`; optional for FP8).
     float* out;
 };
 
@@ -2753,7 +2756,7 @@ struct GateRowsArgs {
     int rows;
     float eps;
 };
-static_assert(sizeof(Gate) == 88, "scripts/pdl_audit.py names the fields by offset");
+static_assert(sizeof(Gate) == 104, "scripts/pdl_audit.py names the fields by offset");
 
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t pair) {
     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3);
@@ -2877,8 +2880,8 @@ __device__ __forceinline__ void run(const GateRowsArgs& a, uint4* ring) {
         constexpr int kRowChunks = kGateRank / 8;
         constexpr int kPerThread = kCols * kRowChunks / kGateThreads;
         static_assert(kPerThread * kGateThreads == kCols * kRowChunks, "threads cover the rows");
-        const __nv_bfloat16* forget = a.g[gate].forget;
-        const __nv_bfloat16* gain = a.g[gate].gain;
+        const auto* forget = static_cast<const __nv_bfloat16*>(a.g[gate].forget);
+        const auto* gain = static_cast<const __nv_bfloat16*>(a.g[gate].gain);
 #pragma unroll
         for (int i = 0; i < kPerThread; ++i) {
             const int idx = t + i * kGateThreads;
@@ -3078,20 +3081,14 @@ __device__ __forceinline__ void run(const GateRowsArgs& a, uint4* ring) {
                 const int d = col0 + 16 * warp + 8 * n + 2 * tq;
                 const float2 hv = *reinterpret_cast<const float2*>(h + d);
                 float2 mv = *reinterpret_cast<const float2*>(m + d);
-                float2 b[kGtMaxBlocks];
-#pragma unroll
-                for (int i = 0; i < kGtMaxBlocks; ++i) {
-                    if (i < nb) {
-                        b[i] = *reinterpret_cast<const float2*>(a.blocks + size_t(i) * a.block_stride +
-                                                                size_t(row) * kHidden + d);
-                    }
-                }
                 float2 acc = {};
 #pragma unroll
                 for (int i = 0; i < kGtMaxBlocks; ++i) {
                     if (i < nb) {
-                        acc.x = fmaf(wi[i], b[i].x, acc.x);
-                        acc.y = fmaf(wi[i], b[i].y, acc.y);
+                        const float2 bi = *reinterpret_cast<const float2*>(
+                            a.blocks + size_t(i) * a.block_stride + size_t(row) * kHidden + d);
+                        acc.x = fmaf(wi[i], bi.x, acc.x);
+                        acc.y = fmaf(wi[i], bi.y, acc.y);
                     }
                 }
                 mv.x = fmaf(wp, mv.x, acc.x);
@@ -3152,21 +3149,432 @@ __device__ __forceinline__ void run(const GateRowsArgs& a, uint4* ring) {
     }
 }
 
+// 16-CTA (288-thread, 9-warp) FP8 message-gate kernel:
+// - Reads FP8 down, FP8 forget and FP8 gain weights (`w.fp8[0..3]`), halving forget/gain DRAM
+//   traffic vs BF16.
+// - Holds FP8 forget/gain directly in registers (100% coalesced uint4 loads + 3-shuffle 4x4
+//   quad transpose before the persistent loop), eliminating 36 KiB of SMEM (down to 24 KiB)
+//   and all ldmatrix instructions while preserving 16-CTA SM parallelism (48 CTAs pre-attn,
+//   16 CTAs post-attn) and full `load_stage_x` preload overlap with zero spills.
+// - Exchanges only 16x8 F32 partial sums of squares (512 B) across the cluster via DSMEM and
+//   normalizes register-resident outputs directly into BF16 `normed`, eliminating the F32
+//   `out` global write + read-back round-trip when `out == nullptr` and keeping all 16 ranks
+//   active during norm.
+// Transposes 16 E4M3 weights loaded by lane (gq, tq) for k = 16*tq .. 16*tq+15 across the
+// 4-lane quad so each lane holds the 4 packed E4M3 byte-pairs needed by m16n8k16 B-fragments
+// across k_step = 0..3: low 16 bits = (2*tq, 2*tq+1), high 16 bits = (8+2*tq, 8+2*tq+1).
+__device__ __forceinline__ void transpose_fp8_quad_inplace(uint32_t (&v)[4], int tq) {
+    const uint32_t p0 = (v[0] & 0xffffu) | ((v[2] & 0xffffu) << 16);
+    const uint32_t p1 = (v[0] >> 16) | (v[2] & 0xffff0000u);
+    const uint32_t p2 = (v[1] & 0xffffu) | ((v[3] & 0xffffu) << 16);
+    const uint32_t p3 = (v[1] >> 16) | (v[3] & 0xffff0000u);
+    const uint32_t r0 = (tq == 0) ? p0 : (tq == 1) ? p1 : (tq == 2) ? p2 : p3;
+    const uint32_t s1 = (tq == 0) ? p1 : (tq == 1) ? p0 : (tq == 2) ? p3 : p2;
+    const uint32_t s2 = (tq == 0) ? p2 : (tq == 1) ? p3 : (tq == 2) ? p0 : p1;
+    const uint32_t s3 = (tq == 0) ? p3 : (tq == 1) ? p2 : (tq == 2) ? p1 : p0;
+    const uint32_t r1 = __shfl_xor_sync(0xffffffffu, s1, 1);
+    const uint32_t r2 = __shfl_xor_sync(0xffffffffu, s2, 2);
+    const uint32_t r3 = __shfl_xor_sync(0xffffffffu, s3, 3);
+    v[0] = (tq == 0) ? r0 : (tq == 1) ? r1 : (tq == 2) ? r2 : r3;
+    v[1] = (tq == 0) ? r1 : (tq == 1) ? r0 : (tq == 2) ? r3 : r2;
+    v[2] = (tq == 0) ? r2 : (tq == 1) ? r3 : (tq == 2) ? r0 : r1;
+    v[3] = (tq == 0) ? r3 : (tq == 1) ? r2 : (tq == 2) ? r1 : r0;
+}
+
+__device__ __forceinline__ void run_fp8_reg(const GateRowsArgs& a, uint4* ring) {
+    constexpr int kS = kStagesPerRow<true>;  // 18
+    constexpr int kMS = kMaxStages<true>;    // 3
+    constexpr int kXVecs = kChunks / 4 * 2;  // 8
+    struct MailSmem {
+        __align__(16) float parts[kSplits][kOwnedRows][kMaxRows];    // 1024 B
+        __align__(16) __nv_bfloat16 down_t[kGateRank][kMaxRows];     // 1024 B
+        __align__(16) float ss_cluster[kGateCluster][kMaxRows];      // 512 B
+        __align__(8) uint64_t arrived[3];                            // 24 B
+    };
+    __shared__ MailSmem mail;
+    __shared__ __align__(16) __nv_bfloat16 owned[kOwnedRows][kMaxRows];  // 64 B
+    __shared__ float ss_warp[kGateWarps][kMaxRows];                      // 288 B
+
+    const int gate = blockIdx.y;
+    const int t = threadIdx.x;
+    const int lane = t % 32;
+    const int warp = t / 32;
+    const int gq = lane / 4;
+    const int tq = lane % 4;
+    const uint32_t rank = gate_cluster_rank();
+    const int total_groups = (a.rows + kMaxRows - 1) / kMaxRows;
+    const bool norm = a.g[gate].normed != nullptr;
+    const uint32_t parts_barrier = gate_smem_addr(&mail.arrived[0]);
+    const uint32_t down_barrier = gate_smem_addr(&mail.arrived[1]);
+    const uint32_t norm_barrier = gate_smem_addr(&mail.arrived[2]);
+#if SIPHON_CLUSTER16
+    if (t == 0) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(gate_smem_addr(&mail.arrived[i])) : "memory");
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        gate_expect(parts_barrier, sizeof(mail.parts));
+        gate_expect(down_barrier, sizeof(mail.down_t));
+        if (norm) {
+            gate_expect(norm_barrier, sizeof(mail.ss_cluster));
+        }
+    }
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+#endif
+
+    // Preload all read-only weights before pdl_wait: down (cp.async into 24 KiB SMEM),
+    // down_scale, forget/gain (E4M3 uint4 + scales into registers), and norm_weight.
+    const int tile = int(rank) / kBlocksPerTile;
+    const int split = (int(rank) % kBlocksPerTile) * kUnitsPerBlock + warp;
+    const int stages = warp < kUnitsPerBlock ? (kS - split + kSplits - 1) / kSplits : 0;
+    uint4* buf = ring + warp * kMS * kSlotVecs;
+    if (warp < kUnitsPerBlock) {
+        const uint8_t* w = a.g[gate].down;
+#pragma unroll
+        for (int i = 0; i < kMS; ++i) {
+            if (i < stages) {
+                const int stage = split + i * kSplits;
+#pragma unroll
+                for (int q = 0; q < kSlotVecs / 32; ++q) {
+                    const int idx = q * 32 + lane;
+                    const int r = idx / kChunks;
+                    const int c = idx % kChunks;
+                    copy16(buf + i * kSlotVecs + slot_index(r, c),
+                           w + size_t(tile * kTileRows + r) * kK + stage * kStageBytes + c * 16);
+                }
+            }
+        }
+        commit();
+    }
+    float own_scale = 1.f;
+    if (warp == kOwnerWarp) {
+        own_scale = a.g[gate].down_scale[int(rank) * kOwnedRows + lane / kMaxRows];
+    }
+
+    const int col0 = int(rank) * kCols;
+    const auto* forget_u8 = static_cast<const uint8_t*>(a.g[gate].forget);
+    const auto* gain_u8 = static_cast<const uint8_t*>(a.g[gate].gain);
+    const float* forget_sc = a.g[gate].forget_scale;
+    const float* gain_sc = a.g[gate].gain_scale;
+    const __nv_bfloat16* norm_weight = a.g[gate].norm_weight;
+    uint32_t fw_k[2][4];
+    uint32_t gw_k[2][4];
+    float2 fsc[2];
+    float2 gsc[2];
+    uint32_t nw[2] = {0u, 0u};
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const int r = col0 + 16 * warp + 8 * n + gq;
+        const uint4 fr = __ldg(reinterpret_cast<const uint4*>(forget_u8 + size_t(r) * kGateRank + 16 * tq));
+        const uint4 gr = __ldg(reinterpret_cast<const uint4*>(gain_u8 + size_t(r) * kGateRank + 16 * tq));
+        fw_k[n][0] = fr.x;
+        fw_k[n][1] = fr.y;
+        fw_k[n][2] = fr.z;
+        fw_k[n][3] = fr.w;
+        gw_k[n][0] = gr.x;
+        gw_k[n][1] = gr.y;
+        gw_k[n][2] = gr.z;
+        gw_k[n][3] = gr.w;
+        const int d = col0 + 16 * warp + 8 * n + 2 * tq;
+        fsc[n] = __ldg(reinterpret_cast<const float2*>(forget_sc + d));
+        gsc[n] = __ldg(reinterpret_cast<const float2*>(gain_sc + d));
+        if (norm) {
+            nw[n] = __ldg(reinterpret_cast<const uint32_t*>(norm_weight + d));
+        }
+    }
+
+    // Trigger next kernel immediately before the quad transpose consumes fr/gr, while keeping
+    // the transpose before pdl_wait so ptxas cannot sink forget/gain loads past pdl_wait.
+    pdl_trigger();
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        transpose_fp8_quad_inplace(fw_k[n], tq);
+        transpose_fp8_quad_inplace(gw_k[n], tq);
+    }
+    // A branch keeps ptxas from placing the wait before the weight loads (see pdl.cuh).
+    if (a.rows > 0) {
+        pdl_wait();
+    }
+#if SIPHON_CLUSTER16
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+#endif
+
+    for (int iter = 0, group = int(blockIdx.z); group < total_groups; ++iter, group += int(gridDim.z)) {
+        const int row0 = group * kMaxRows;
+        const int rows = min(a.rows - row0, kMaxRows);
+        const uint32_t parity = uint32_t(iter & 1);
+        if (iter > 0) {
+            __syncthreads();
+#if !SIPHON_CLUSTER16
+            sm89::barrier(gate_rows_barriers, 12, kGateCluster);
+#else
+            if (t == 0) {
+                gate_expect(parts_barrier, sizeof(mail.parts));
+                gate_expect(down_barrier, sizeof(mail.down_t));
+                if (norm) {
+                    gate_expect(norm_barrier, sizeof(mail.ss_cluster));
+                }
+            }
+            asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+#endif
+        }
+
+        if (warp < kUnitsPerBlock) {
+            static_assert(kS % 2 == 0, "no stage spans both halves");
+            const uint4* xs =
+                reinterpret_cast<const uint4*>(a.g[gate].x_state + size_t(row0 + gq) * a.x_state_stride);
+            const uint4* xm =
+                reinterpret_cast<const uint4*>(a.g[gate].x_message + size_t(row0 + gq) * a.x_message_stride);
+            const bool live = gq < rows;
+#if SIPHON_SM89
+            if (iter == 0) {
+                wait_copies<0>();
+            }
+            __syncwarp();
+            float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+            for (int i = 0; i < kMS; ++i) {
+                if (i < stages) {
+                    const int stage = split + i * kSplits;
+                    const bool message = stage >= kS / 2;
+                    const uint4* x = message ? xm : xs;
+                    const int k0 = (message ? stage - kS / 2 : stage) * kStageBytes;
+                    const uint4* slot = buf + i * kSlotVecs;
+#pragma unroll
+                    for (int j = 0; j < kChunks / 4; ++j) {
+                        const int c = 4 * j + tq;
+                        const int xi = (k0 + c * 16) / 8;
+                        const uint4 x0 = live ? x[xi] : make_uint4(0, 0, 0, 0);
+                        const uint4 x1 = live ? x[xi + 1] : make_uint4(0, 0, 0, 0);
+                        const uint4 w0 = slot[slot_index(gq, c)];
+                        const uint4 w8 = slot[slot_index(gq + 8, c)];
+                        const uint32_t aw[4] = {w0.x, w0.y, w0.z, w0.w};
+                        const uint32_t bw[4] = {w8.x, w8.y, w8.z, w8.w};
+                        const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const uint32_t af[4] = {e4m3x2_to_bf16x2(aw[q] & 0xffffu),
+                                                    e4m3x2_to_bf16x2(bw[q] & 0xffffu),
+                                                    e4m3x2_to_bf16x2(aw[q] >> 16),
+                                                    e4m3x2_to_bf16x2(bw[q] >> 16)};
+                            gate_mma(acc, af, xw[2 * q], xw[2 * q + 1]);
+                        }
+                    }
+                }
+            }
+#else
+            auto load_stage_x = [&](int i, uint4 xv[kXVecs]) {
+                const int stage = split + i * kSplits;
+                const bool message = stage >= kS / 2;
+                const uint4* x = message ? xm : xs;
+                const int k0 = (message ? stage - kS / 2 : stage) * kStageBytes;
+#pragma unroll
+                for (int j = 0; j < kChunks / 4; ++j) {
+                    const int c = 4 * j + tq;
+#pragma unroll
+                    for (int hh = 0; hh < 2; ++hh) {
+                        const int xi = (k0 + c * 16) / 8 + hh;
+                        xv[j * 2 + hh] = live ? x[xi] : make_uint4(0, 0, 0, 0);
+                    }
+                }
+            };
+            uint4 xv[kXVecs];
+            if (0 < stages) {
+                load_stage_x(0, xv);
+            }
+            if (iter == 0) {
+                wait_copies<0>();
+            }
+            __syncwarp();
+            float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int i = 0; i < kMS; ++i) {
+                if (i < stages) {
+                    if (i > 0) {
+                        load_stage_x(i, xv);
+                    }
+                    const uint4* slot = buf + i * kSlotVecs;
+#pragma unroll
+                    for (int j = 0; j < kChunks / 4; ++j) {
+                        const int c = 4 * j + tq;
+                        const uint4 w0 = slot[slot_index(gq, c)];
+                        const uint4 w8 = slot[slot_index(gq + 8, c)];
+                        const uint4 x0 = xv[2 * j];
+                        const uint4 x1 = xv[2 * j + 1];
+                        const uint32_t aw[4] = {w0.x, w0.y, w0.z, w0.w};
+                        const uint32_t bw[4] = {w8.x, w8.y, w8.z, w8.w};
+                        const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const uint32_t af[4] = {e4m3x2_to_bf16x2(aw[q] & 0xffffu),
+                                                    e4m3x2_to_bf16x2(bw[q] & 0xffffu),
+                                                    e4m3x2_to_bf16x2(aw[q] >> 16),
+                                                    e4m3x2_to_bf16x2(bw[q] >> 16)};
+                            gate_mma(acc, af, xw[2 * q], xw[2 * q + 1]);
+                        }
+                    }
+                }
+            }
+#endif
+            const int r_lo = tile * kTileRows + gq;
+            const int r_hi = r_lo + 8;
+            send_v2(gate_smem_addr(&mail.parts[split][r_lo % kOwnedRows][2 * tq]), parts_barrier,
+                    uint32_t(r_lo / kOwnedRows), acc[0], acc[1]);
+            send_v2(gate_smem_addr(&mail.parts[split][r_hi % kOwnedRows][2 * tq]), parts_barrier,
+                    uint32_t(r_hi / kOwnedRows), acc[2], acc[3]);
+        } else if (warp == kOwnerWarp) {
+            gate_wait<false, true>(parts_barrier, mail.parts, sizeof(mail.parts), parity);
+            const int i = lane / kMaxRows;
+            const int j = lane % kMaxRows;
+            float acc = mail.parts[0][i][j];
+#pragma unroll
+            for (int u = 1; u < kSplits; ++u) {
+                acc += mail.parts[u][i][j];
+            }
+            owned[i][j] = __float2bfloat16_rn(own_scale * acc);
+            __syncwarp();
+            const uint32_t dst = uint32_t(lane / 2);
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int r = 2 * (lane % 2) + k;
+                send_v4(gate_smem_addr(&mail.down_t[int(rank) * kOwnedRows + r][0]), down_barrier, dst,
+                        *reinterpret_cast<const uint4*>(&owned[r][0]));
+            }
+        }
+        gate_wait<true, true>(down_barrier, mail.down_t, sizeof(mail.down_t), parity);
+
+        float acc_f[2][4] = {};
+        float acc_g[2][4] = {};
+#pragma unroll
+        for (int k = 0; k < kGateRank / 16; ++k) {
+            const uint32_t af[4] = {
+                pack_bf16(mail.down_t[16 * k + 2 * tq][gq], mail.down_t[16 * k + 2 * tq + 1][gq]), 0u,
+                pack_bf16(mail.down_t[16 * k + 8 + 2 * tq][gq], mail.down_t[16 * k + 9 + 2 * tq][gq]), 0u};
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const uint32_t bf0 = e4m3x2_to_bf16x2(fw_k[n][k] & 0xffffu);
+                const uint32_t bf1 = e4m3x2_to_bf16x2(fw_k[n][k] >> 16);
+                const uint32_t bg0 = e4m3x2_to_bf16x2(gw_k[n][k] & 0xffffu);
+                const uint32_t bg1 = e4m3x2_to_bf16x2(gw_k[n][k] >> 16);
+                gate_mma(acc_f[n], af, bf0, bf1);
+                gate_mma(acc_g[n], af, bg0, bg1);
+            }
+        }
+
+        float o[2][2] = {};
+        if (gq < rows) {
+            const int row = row0 + gq;
+            const float* pw = a.g[gate].probs + size_t(row) * a.probs_stride;
+            const int nb = a.nb;
+            float wi[kGtMaxBlocks];
+#pragma unroll
+            for (int i = 0; i < kGtMaxBlocks; ++i) {
+                wi[i] = i < nb ? pw[i] : 0.f;
+            }
+            const float wp = pw[nb];
+            const float* h = a.g[gate].h + size_t(row) * a.h_stride;
+            const float* m = a.m + size_t(row) * a.m_stride;
+            float* out_ptr = a.g[gate].out;
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const int d = col0 + 16 * warp + 8 * n + 2 * tq;
+                const float2 hv = *reinterpret_cast<const float2*>(h + d);
+                float2 mv = *reinterpret_cast<const float2*>(m + d);
+                float2 acc = {};
+#pragma unroll
+                for (int i = 0; i < kGtMaxBlocks; ++i) {
+                    if (i < nb) {
+                        const float2 bi = *reinterpret_cast<const float2*>(
+                            a.blocks + size_t(i) * a.block_stride + size_t(row) * kHidden + d);
+                        acc.x = fmaf(wi[i], bi.x, acc.x);
+                        acc.y = fmaf(wi[i], bi.y, acc.y);
+                    }
+                }
+                mv.x = fmaf(wp, mv.x, acc.x);
+                mv.y = fmaf(wp, mv.y, acc.y);
+                o[n][0] = fadd(fmul(fsub(1.f, tanhf(acc_f[n][0] * fsc[n].x)), hv.x),
+                               fmul(tanhf(acc_g[n][0] * gsc[n].x), mv.x));
+                o[n][1] = fadd(fmul(fsub(1.f, tanhf(acc_f[n][1] * fsc[n].y)), hv.y),
+                               fmul(tanhf(acc_g[n][1] * gsc[n].y), mv.y));
+                if (out_ptr != nullptr) {
+                    *reinterpret_cast<float2*>(out_ptr + size_t(row) * kHidden + d) =
+                        make_float2(o[n][0], o[n][1]);
+                }
+            }
+        }
+
+        if (norm) {
+            float sq = 0.f;
+            if (gq < rows) {
+                sq = fmaf(o[0][0], o[0][0], fmaf(o[0][1], o[0][1], fmaf(o[1][0], o[1][0], o[1][1] * o[1][1])));
+            }
+            sq += __shfl_xor_sync(0xffffffffu, sq, 1);
+            sq += __shfl_xor_sync(0xffffffffu, sq, 2);
+            if (tq == 0) {
+                ss_warp[warp][gq] = sq;
+            }
+            __syncthreads();
+            if (warp == 0) {
+                float bs = 0.f;
+                if (lane < kMaxRows) {
+#pragma unroll
+                    for (int w = 0; w < kGateWarps; ++w) {
+                        bs += ss_warp[w][lane];
+                    }
+                }
+                const uint32_t b0 = __float_as_uint(__shfl_sync(0xffffffffu, bs, 0));
+                const uint32_t b1 = __float_as_uint(__shfl_sync(0xffffffffu, bs, 1));
+                const uint32_t b2 = __float_as_uint(__shfl_sync(0xffffffffu, bs, 2));
+                const uint32_t b3 = __float_as_uint(__shfl_sync(0xffffffffu, bs, 3));
+                const uint32_t b4 = __float_as_uint(__shfl_sync(0xffffffffu, bs, 4));
+                const uint32_t b5 = __float_as_uint(__shfl_sync(0xffffffffu, bs, 5));
+                const uint32_t b6 = __float_as_uint(__shfl_sync(0xffffffffu, bs, 6));
+                const uint32_t b7 = __float_as_uint(__shfl_sync(0xffffffffu, bs, 7));
+                if (lane < kGateCluster) {
+                    send_v4(gate_smem_addr(&mail.ss_cluster[rank][0]), norm_barrier, uint32_t(lane),
+                            make_uint4(b0, b1, b2, b3));
+                    send_v4(gate_smem_addr(&mail.ss_cluster[rank][4]), norm_barrier, uint32_t(lane),
+                            make_uint4(b4, b5, b6, b7));
+                }
+            }
+            gate_wait<true, true>(norm_barrier, mail.ss_cluster, sizeof(mail.ss_cluster), parity);
+            if (gq < rows) {
+                float total_ss = 0.f;
+#pragma unroll
+                for (int r = 0; r < kGateCluster; ++r) {
+                    total_ss += mail.ss_cluster[r][gq];
+                }
+                const float inv = 1.f / sqrtf(total_ss / static_cast<float>(kHidden) + a.eps);
+                __nv_bfloat16* normed = a.g[gate].normed + size_t(row0 + gq) * kHidden;
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    const auto* wn = reinterpret_cast<const __nv_bfloat16*>(&nw[n]);
+                    const __nv_bfloat16 o0 = __float2bfloat16((o[n][0] * inv) * __bfloat162float(wn[0]));
+                    const __nv_bfloat16 o1 = __float2bfloat16((o[n][1] * inv) * __bfloat162float(wn[1]));
+                    const int d = col0 + 16 * warp + 8 * n + 2 * tq;
+                    *reinterpret_cast<uint32_t*>(normed + d) = pack_bf16(o0, o1);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace gate_rows
 
-// gate_rows::run with BF16 down weights, and with E4M3 down weights. The grid is
-// (16, gates, ceil(rows / 8)) blocks of 288 threads, one cluster per gate and 8 rows, with
-// gate_rows::smem_bytes<fp8>() bytes of dynamic shared memory.
+// BF16 message-gate rows: 16-CTA cluster of 288 threads per gate and 8 rows.
 extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
 message_gate_rows_2304(const __grid_constant__ gate_rows::GateRowsArgs args) {
     extern __shared__ uint4 gate_ring[];
     gate_rows::run<false>(args, gate_ring);
 }
 
+// FP8 message-gate rows: 16-CTA cluster of 288 threads per gate and 8 rows, register FP8
+// forget/gain and register-resident DSMEM-reduced RMSNorm.
 extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
 message_gate_rows_fp8_2304(const __grid_constant__ gate_rows::GateRowsArgs args) {
     extern __shared__ uint4 gate_ring[];
-    gate_rows::run<true>(args, gate_ring);
+    gate_rows::run_fp8_reg(args, gate_ring);
 }
 
 namespace prologue {

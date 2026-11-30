@@ -127,11 +127,11 @@ STRUCT_FIELDS = {
     ("linear_nvfp4_rows.cu", "Batch"): (
         56, 448, {0: "seg.w", 8: "seg.scale", 16: "seg.outer", 24: "seg.x", 32: "seg.out"},
     ),
-    # message_gate_rows_2304: one gate_rows::Gate per gate slot.
-    ("misc.cu", "GateRowsArgs"): (88, 264, {
-        0: "g.down", 8: "g.down_scale", 16: "g.forget", 24: "g.gain", 32: "g.x_state",
-        40: "g.x_message", 48: "g.h", 56: "g.probs", 64: "g.norm_weight", 72: "g.normed",
-        80: "g.out"}),
+    # message_gate_rows_2304 / message_gate_rows_fp8_2304: one gate_rows::Gate per gate slot.
+    ("misc.cu", "GateRowsArgs"): (104, 312, {
+        0: "g.down", 8: "g.down_scale", 16: "g.forget", 24: "g.forget_scale",
+        32: "g.gain", 40: "g.gain_scale", 48: "g.x_state", 56: "g.x_message",
+        64: "g.h", 72: "g.probs", 80: "g.norm_weight", 88: "g.normed", 96: "g.out"}),
     # message_gate_out_rows_3_2304 & message_gate_norm_rows_3_2304: 3 batched attention-side slots.
     ("misc.cu", "GateOut3Args"): (48, 144, {
         0: "g.down_act", 8: "g.forget", 16: "g.gain", 24: "g.h", 32: "g.probs", 40: "g.out"}),
@@ -139,7 +139,7 @@ STRUCT_FIELDS = {
         0: "g.out", 8: "g.norm_weight", 16: "g.normed", 24: "g.q_values", 32: "g.q_scales"}),
 }
 READ_ONLY |= {"batch.seg.w", "batch.seg.scale", "batch.seg.outer", "outer"}
-READ_ONLY |= {f"args.g.{n}" for n in ("down", "down_scale", "forget", "gain", "norm_weight")}
+READ_ONLY |= {f"args.g.{n}" for n in ("down", "down_scale", "forget", "forget_scale", "gain", "gain_scale", "norm_weight")}
 
 # The kernel parameters start at this constant bank 0 offset on sm_90 and later. The
 # script reads the real base from EIATTR_PARAM_CBANK when present.

@@ -123,10 +123,6 @@ fn message_gate_rows_persistent_cluster_parity() -> anyhow::Result<()> {
             ))?)
         })
         .collect::<anyhow::Result<_>>()?;
-    let downs_fp8: Vec<Fp8Matrix> = downs
-        .iter()
-        .map(|d| fp8.quantize_any(stream, d, GATE_RANK, 2 * HIDDEN))
-        .collect::<anyhow::Result<_>>()?;
     let forgets: Vec<CudaSlice<bf16>> = (0..GATE_SLOTS)
         .map(|g| {
             Ok(stream.clone_htod(&pseudo_random_bf16(
@@ -145,6 +141,15 @@ fn message_gate_rows_persistent_cluster_parity() -> anyhow::Result<()> {
                 0.3,
                 0.0,
             ))?)
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let gates_fp8: Vec<[Fp8Matrix; 3]> = (0..GATE_SLOTS)
+        .map(|g| {
+            Ok([
+                fp8.quantize_any(stream, &downs[g], GATE_RANK, 2 * HIDDEN)?,
+                fp8.quantize_any(stream, &forgets[g], HIDDEN, GATE_RANK)?,
+                fp8.quantize_any(stream, &gains[g], HIDDEN, GATE_RANK)?,
+            ])
         })
         .collect::<anyhow::Result<_>>()?;
     let norm_weights: Vec<CudaSlice<bf16>> = (0..GATE_SLOTS)
@@ -202,7 +207,7 @@ fn message_gate_rows_persistent_cluster_parity() -> anyhow::Result<()> {
                 .zip(normeds.iter_mut())
                 .map(|((g, out), normed)| GateRowsSlot {
                     down: Some(&downs[g]),
-                    down_fp8: use_fp8.then_some(&downs_fp8[g]),
+                    fp8: use_fp8.then_some(&gates_fp8[g]),
                     forget: &forgets[g],
                     gain: &gains[g],
                     x_state: x_state[g].as_view(),
@@ -210,7 +215,7 @@ fn message_gate_rows_persistent_cluster_parity() -> anyhow::Result<()> {
                     h: h_dev.as_view(),
                     probs: probs_dev.slice(g * cand..),
                     norm: (&norm_weights[g], normed.as_view_mut()),
-                    out: out.as_view_mut(),
+                    out: Some(out.as_view_mut()),
                 })
                 .collect();
             misc.message_gate_rows(
@@ -248,7 +253,7 @@ fn message_gate_rows_persistent_cluster_parity() -> anyhow::Result<()> {
                     .zip(ref_normeds.iter_mut())
                     .map(|((g, out), normed)| GateRowsSlot {
                         down: Some(&downs[g]),
-                        down_fp8: use_fp8.then_some(&downs_fp8[g]),
+                        fp8: use_fp8.then_some(&gates_fp8[g]),
                         forget: &forgets[g],
                         gain: &gains[g],
                         x_state: x_state[g].slice(r0 * HIDDEN..(r0 + chunk) * HIDDEN),
@@ -256,7 +261,7 @@ fn message_gate_rows_persistent_cluster_parity() -> anyhow::Result<()> {
                         h: h_dev.slice(r0 * HIDDEN..(r0 + chunk) * HIDDEN),
                         probs: probs_dev.slice(r0 * probs_stride + g * cand..),
                         norm: (&norm_weights[g], normed.as_view_mut()),
-                        out: out.as_view_mut(),
+                        out: Some(out.as_view_mut()),
                     })
                     .collect();
                 misc.message_gate_rows(

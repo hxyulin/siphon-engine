@@ -6876,7 +6876,7 @@ impl Ctx {
                 let slot = first + i;
                 GateRowsSlot {
                     down: w.down.as_ref(),
-                    down_fp8: w.fp8.as_ref().filter(|_| fp8).map(|f| &f[0]),
+                    fp8: w.fp8.as_ref().filter(|_| fp8),
                     forget: &w.forget,
                     gain: &w.gain,
                     x_state: rows(&inputs[slot], m, 2 * hidden),
@@ -6887,7 +6887,7 @@ impl Ctx {
                     h: state.slice(i * h_slot_stride..),
                     probs: messages.probs.slice(slot * candidates..),
                     norm,
-                    out,
+                    out: (!fp8).then_some(out),
                 }
             })
             .collect();

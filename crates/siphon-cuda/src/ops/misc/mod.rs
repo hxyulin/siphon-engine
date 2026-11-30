@@ -32,7 +32,7 @@ const GATE_RANK: usize = 64;
 /// Blocks and threads of `message_gate_out_2304`: 72 output rows per block.
 const GATE_OUT_BLOCKS: u32 = (HIDDEN / 72) as u32;
 const GATE_OUT_THREADS: u32 = 288;
-/// Blocks per gate of `message_gate_step`, one cluster, `kGateCluster` in the kernel.
+/// Blocks per gate of `message_gate_step` and `message_gate_rows`, `kGateCluster`.
 const GATE_CLUSTER: u32 = 16;
 /// Tile of `message_gate_out_rows_2304`: rows by output columns, with 256 threads.
 const GATE_TILE_ROWS: usize = 64;
@@ -45,11 +45,10 @@ const GATE_MAX_BLOCKS: usize = 5;
 const GATE_CLUSTER_ROWS: usize = 8;
 /// Most rows of [`Misc::message_gate_rows`]: 32 clusters per gate.
 pub const GATE_ROWS_MAX: usize = 32 * GATE_CLUSTER_ROWS;
-/// Dynamic shared memory of `message_gate_rows_2304` and `message_gate_rows_fp8_2304`,
-/// `gate_rows::smem_bytes` in the kernel: the down stages of two warp splits (5 of 4 KiB
-/// each for BF16 weights, 3 for FP8), then the block's forget and gain rows.
+/// Dynamic shared memory of `message_gate_rows_2304` (BF16: 2x5 down stages + forget/gain)
+/// and `message_gate_rows_fp8_2304` (FP8: 2x3 down stages; forget/gain live in registers).
 const GATE_ROWS_SMEM_BF16: u32 = 2 * 5 * 4096 + 2 * 144 * 64 * 2;
-const GATE_ROWS_SMEM_FP8: u32 = 2 * 3 * 4096 + 2 * 144 * 64 * 2;
+const GATE_ROWS_SMEM_FP8: u32 = 2 * 3 * 4096;
 /// Gates [`Misc::message_gate_out`] runs in one launch.
 pub const GATE_SLOTS: usize = 3;
 const _: () = assert!(
@@ -92,14 +91,14 @@ pub struct GateStep<'a> {
 
 /// One gate of [`Misc::message_gate_rows`].
 pub struct GateRowsSlot<'a> {
-    /// `[64, 4608]`, required when `down_fp8` is `None`.
+    /// `[64, 4608]`, required when `fp8` is `None`.
     pub down: Option<&'a CudaSlice<bf16>>,
-    /// The down weight's FP8 copy, which the gate reads instead. Every gate of a launch has
-    /// one or none does.
-    pub down_fp8: Option<&'a Fp8Matrix>,
-    /// `[2304, 64]` each.
+    /// FP8 copies of `[down, forget, gain]`, which the gate reads instead. Every gate of a
+    /// launch has them or none does.
+    pub fp8: Option<&'a [Fp8Matrix; 3]>,
+    /// `[2304, 64]` each (used when `fp8` is `None`).
     pub forget: &'a CudaSlice<bf16>,
-    /// Gain projection weight, BF16 `[2304, 64]`.
+    /// Gain projection weight, BF16 `[2304, 64]` (used when `fp8` is `None`).
     pub gain: &'a CudaSlice<bf16>,
     /// The down projection's input: the normalized state and the normalized message, BF16
     /// rows of 2304 with the row strides of [`Misc::message_gate_rows`].
@@ -112,8 +111,8 @@ pub struct GateRowsSlot<'a> {
     pub probs: CudaView<'a, f32>,
     /// The norm weight and the normalized output, `[rows, 2304]`.
     pub norm: (&'a CudaSlice<bf16>, CudaViewMut<'a, bf16>),
-    /// Receives the gate's output before the norm, F32 `[rows, 2304]`.
-    pub out: CudaViewMut<'a, f32>,
+    /// Optional pre-norm F32 output `[rows, 2304]` (required for BF16; optional for FP8).
+    pub out: Option<CudaViewMut<'a, f32>>,
 }
 
 /// The launch shape [`GateRowsSlot::push`] checks a gate's buffers against.
@@ -142,12 +141,13 @@ impl GateRowsSlot<'_> {
             x_strides,
             h_stride,
         } = *shape;
-        if self.down_fp8.is_none() {
+        if self.fp8.is_none() {
             let down = self.down.context("BF16 down weight missing")?;
             check_len("down weight", down.len(), GATE_RANK * 2 * HIDDEN)?;
+            check_len("forget", self.forget.len(), HIDDEN * GATE_RANK)?;
+            check_len("gain", self.gain.len(), HIDDEN * GATE_RANK)?;
+            ensure!(self.out.is_some(), "BF16 message_gate_rows requires out");
         }
-        check_len("forget", self.forget.len(), HIDDEN * GATE_RANK)?;
-        check_len("gain", self.gain.len(), HIDDEN * GATE_RANK)?;
         for (name, x, stride) in [
             ("x_state", &self.x_state, x_strides[0]),
             ("x_message", &self.x_message, x_strides[1]),
@@ -170,16 +170,34 @@ impl GateRowsSlot<'_> {
         );
         check_len("norm weight", self.norm.0.len(), HIDDEN)?;
         check_len("normed", self.norm.1.len(), rows * HIDDEN)?;
-        check_len("out", self.out.len(), rows * HIDDEN)?;
-        let (down, scale) = match self.down_fp8 {
-            Some(w) => {
+        let out_ptr = match self.out.as_mut() {
+            Some(out) => {
+                check_len("out", out.len(), rows * HIDDEN)?;
+                out.device_ptr_mut(stream).0
+            }
+            None => 0,
+        };
+        let (down, down_scale, forget, forget_scale, gain, gain_scale) = match self.fp8 {
+            Some([d, f, g]) => {
                 ensure!(
-                    (w.rows(), w.k()) == (GATE_RANK, 2 * HIDDEN),
+                    (d.rows(), d.k()) == (GATE_RANK, 2 * HIDDEN),
                     "FP8 down weight shape"
                 );
+                ensure!(
+                    (f.rows(), f.k()) == (HIDDEN, GATE_RANK),
+                    "FP8 forget weight shape"
+                );
+                ensure!(
+                    (g.rows(), g.k()) == (HIDDEN, GATE_RANK),
+                    "FP8 gain weight shape"
+                );
                 (
-                    w.values().device_ptr(stream).0,
-                    w.scales().device_ptr(stream).0,
+                    d.values().device_ptr(stream).0,
+                    d.scales().device_ptr(stream).0,
+                    f.values().device_ptr(stream).0,
+                    f.scales().device_ptr(stream).0,
+                    g.values().device_ptr(stream).0,
+                    g.scales().device_ptr(stream).0,
                 )
             }
             None => (
@@ -188,26 +206,32 @@ impl GateRowsSlot<'_> {
                     .device_ptr(stream)
                     .0,
                 0,
+                self.forget.device_ptr(stream).0,
+                0,
+                self.gain.device_ptr(stream).0,
+                0,
             ),
         };
         let x_state = self.x_state.device_ptr(stream).0;
         let x_message = self.x_message.device_ptr(stream).0;
         ensure!(
-            (down | x_state | x_message).is_multiple_of(16),
-            "the down weight and x must be 16-byte aligned"
+            (down | forget | gain | x_state | x_message).is_multiple_of(16),
+            "the gate weights and x must be 16-byte aligned"
         );
         args.g[k] = GateRowsGate {
             down,
-            down_scale: scale,
-            forget: self.forget.device_ptr(stream).0,
-            gain: self.gain.device_ptr(stream).0,
+            down_scale,
+            forget,
+            forget_scale,
+            gain,
+            gain_scale,
             x_state,
             x_message,
             h: self.h.device_ptr(stream).0,
             probs: self.probs.device_ptr(stream).0,
             norm_weight: self.norm.0.device_ptr(stream).0,
             normed: self.norm.1.device_ptr_mut(stream).0,
-            out: self.out.device_ptr_mut(stream).0,
+            out: out_ptr,
         };
         Ok(())
     }
@@ -220,7 +244,9 @@ struct GateRowsGate {
     down: u64,
     down_scale: u64,
     forget: u64,
+    forget_scale: u64,
     gain: u64,
+    gain_scale: u64,
     x_state: u64,
     x_message: u64,
     h: u64,
@@ -1298,7 +1324,7 @@ impl Misc {
             (1..=GATE_ROWS_MAX).contains(&rows),
             "{rows} rows, expected 1 to {GATE_ROWS_MAX}"
         );
-        let fp8 = gates[0].down_fp8.is_some();
+        let fp8 = gates[0].fp8.is_some();
         let block_len = rows * HIDDEN;
         ensure!(
             blocks.len().is_multiple_of(block_len),
@@ -1355,8 +1381,8 @@ impl Misc {
         };
         for (k, gate) in gates.iter_mut().enumerate() {
             ensure!(
-                gate.down_fp8.is_some() == fp8,
-                "every gate of a launch has an FP8 down weight or none does"
+                gate.fp8.is_some() == fp8,
+                "every gate of a launch has FP8 weights or none does"
             );
             gate.push(&mut args, k, &shape, stream)?;
         }
@@ -1366,9 +1392,6 @@ impl Misc {
             (&self.message_gate_rows_2304, GATE_ROWS_SMEM_BF16)
         };
         let total_groups = rows.div_ceil(GATE_CLUSTER_ROWS);
-        // Cap concurrent clusters to one resident wave (`sms / 16`, at most 9 so we stay
-        // within `gate_rows_mail`'s 12-cluster table) while reusing down/forget/gain weights
-        // in smem across persistent row groups.
         let wave_clusters = (self.sms / GATE_CLUSTER as usize).max(1);
         let cap_z = if n == 3 { 3 } else { 8 / n };
         let max_z = (wave_clusters / n).clamp(1, cap_z);

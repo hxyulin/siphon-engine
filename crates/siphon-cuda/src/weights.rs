@@ -1976,21 +1976,11 @@ impl MessageGateWeights {
         }
     }
 
-    /// The matrices a verify pass reads, in the order the gate reads them: the FP8 copy of
-    /// the down projection if there is one, and the BF16 forget and gain weights.
+    /// The matrices a verify pass reads, in the order the gate reads them: the FP8 copies of
+    /// down, forget, and gain if present.
     #[must_use]
     pub fn rows_matrices(&self) -> Vec<&dyn Prefetch> {
-        if let Some([down, ..]) = &self.fp8 {
-            vec![down, &self.forget, &self.gain]
-        } else {
-            let mut v: Vec<&dyn Prefetch> = Vec::with_capacity(3);
-            if let Some(down) = &self.down {
-                v.push(down);
-            }
-            v.push(&self.forget);
-            v.push(&self.gain);
-            v
-        }
+        self.decode_matrices()
     }
 
     fn load(
