@@ -1265,7 +1265,7 @@ impl PrefillScratch {
         let head_fp8 = (invariant && !sampler && rows > 32 && fp8_wide)
             .then(|| Fp8Rows::new(stream, rows * hidden))
             .transpose()?;
-        let head_nvfp4 = (invariant && rows > 32 && crate::BLOCK_SCALED_MMA)
+        let head_nvfp4 = (invariant && rows > 32)
             .then(|| Nvfp4Rows::new(stream, rows, hidden))
             .transpose()?;
         let head_host = if invariant {
@@ -3649,7 +3649,6 @@ impl Ctx {
         if let Some(nvfp4) = self.weights.lm_head_nvfp4.as_ref() {
             if m > 32
                 && self.prefill_dense == Products::Fp8
-                && crate::BLOCK_SCALED_MMA
                 && let Some(scratch) = head_nvfp4
             {
                 return self.kernels.linear_nvfp4.gemm(
@@ -3714,7 +3713,6 @@ impl Ctx {
         let n_partials = if let Some(nvfp4) = self.weights.lm_head_nvfp4.as_ref() {
             if m > 32
                 && self.prefill_dense == Products::Fp8
-                && crate::BLOCK_SCALED_MMA
                 && let Some(scratch) = head_nvfp4
             {
                 self.kernels.linear_nvfp4.gemm_argmax(

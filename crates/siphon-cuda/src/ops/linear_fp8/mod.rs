@@ -654,6 +654,14 @@ impl LinearFp8 {
                 cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 shared.cast_signed(),
             )?;
+            if cfg!(sm89) && shared > 32_768 && shared <= 51_200 {
+                // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
+                // so 37-50 KiB/CTA tiles (64x64, 64x32, 32x64) run 2 CTAs/SM instead of 1 CTA/SM.
+                function.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )?;
+            }
             Ok(function)
         };
         let init_stream = ctx.default_stream();

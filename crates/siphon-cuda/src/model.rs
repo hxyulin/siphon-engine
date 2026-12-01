@@ -1869,7 +1869,7 @@ impl Model {
             }
             p.head_partials = None;
             p.head_fp8 = None;
-            if p.rows > 32 && crate::BLOCK_SCALED_MMA && p.head_nvfp4.is_none() {
+            if p.rows > 32 && p.head_nvfp4.is_none() {
                 p.head_nvfp4 = Some(crate::ops::linear_nvfp4::Nvfp4Rows::new(
                     &stream,
                     p.rows,

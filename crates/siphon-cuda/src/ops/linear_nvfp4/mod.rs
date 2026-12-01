@@ -11,7 +11,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _,
-    DevicePtrMut as _, LaunchConfig, PushKernelArg as _, sys::CUdevice_attribute,
+    DevicePtrMut as _, LaunchConfig, PushKernelArg as _,
+    sys::{CUdevice_attribute, CUfunction_attribute},
 };
 use half::bf16;
 
@@ -38,11 +39,19 @@ const ROW_PAD: usize = 32;
 const GEMM_ARGMAX_BM: usize = 64;
 /// N-tile width of `gemm_nvfp4_64x128_argmax` (vocab columns per partial).
 pub const GEMM_ARGMAX_BN: usize = 128;
-/// Dynamic shared memory for `gemm_nvfp4_64x128_argmax` (3 stages x 13,824 B = 41,472 B).
-const GEMM_ARGMAX_SMEM: u32 = 3 * 13_824;
+/// Dynamic shared memory for `gemm_nvfp4_64x128[_argmax]`:
+/// - `sm_89`: 2 W chunks x 16,384 B + 2 scale slots x 2,048 B + 2 X stages x 4,096 B +
+///   1,408 B table = 46,464 B (2 CTAs/SM with 100% carveout).
+/// - `sm_120a`: 3 stages x 13,824 B = 41,472 B (2 CTAs/SM).
+const GEMM_ARGMAX_SMEM: u32 = if cfg!(sm89) {
+    2 * 16_384 + 2 * 2_048 + 2 * 4_096 + 176 * 8
+} else {
+    3 * 13_824
+};
 
-/// Scratch for quantized NVFP4 activation rows (`[rows, k]`), consumed by
-/// [`LinearNvfp4::gemm_argmax`].
+/// Scratch for quantized activation rows (`[rows, k]`), consumed by [`LinearNvfp4::gemm`] and
+/// [`LinearNvfp4::gemm_argmax`]. Holds NVFP4 activations on `sm_120a` and paired E4M3 activations
+/// on `sm_89`.
 #[derive(Debug)]
 pub struct Nvfp4Rows {
     values: CudaSlice<u8>,
@@ -53,7 +62,7 @@ pub struct Nvfp4Rows {
 }
 
 impl Nvfp4Rows {
-    /// Allocates NVFP4 activation scratch for up to `rows` rows of width `k` (a multiple of
+    /// Allocates quantized activation scratch for up to `rows` rows of width `k` (a multiple of
     /// 128).
     pub fn new(stream: &Arc<CudaStream>, rows: usize, k: usize) -> anyhow::Result<Self> {
         ensure!(
@@ -61,9 +70,14 @@ impl Nvfp4Rows {
             "NVFP4 activation scratch requires k multiple of 128, got {k}"
         );
         let cap = rows.max(1);
+        let (values_len, scales_len) = if cfg!(sm89) {
+            (cap * k, 1)
+        } else {
+            (cap * (k / 2), cap * (k / 16))
+        };
         Ok(Self {
-            values: stream.alloc_zeros::<u8>(cap * (k / 2))?,
-            scales: stream.alloc_zeros::<u8>(cap * (k / 16))?,
+            values: stream.alloc_zeros::<u8>(values_len)?,
+            scales: stream.alloc_zeros::<u8>(scales_len)?,
             outer: stream.alloc_zeros::<f32>(cap)?,
             rows,
             k,
@@ -250,6 +264,16 @@ impl LinearNvfp4 {
         // One exact resident wave avoids partial-wave tail imbalance and redundant x_smem
         // reloads across the persistent tile loop.
         let argmax_max_blocks = (sms * resident).clamp(1, ARGMAX_MAX_BLOCKS);
+        let gemm_64x128 = module.load_function("gemm_nvfp4_64x128")?;
+        let gemm_argmax_64x128 = module.load_function("gemm_nvfp4_64x128_argmax")?;
+        if cfg!(sm89) {
+            for f in [&gemm_64x128, &gemm_argmax_64x128] {
+                f.set_attribute(
+                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )?;
+            }
+        }
         Ok(Self {
             entries: vec![
                 entry(2304, 16, "gemv_nvfp4_k2304")?,
@@ -260,8 +284,8 @@ impl LinearNvfp4 {
             quantize: module.load_function("quantize_nvfp4_rows")?,
             quantize_indexed: module.load_function("quantize_nvfp4_rows_indexed")?,
             quantize_acts: module.load_function("quantize_nvfp4_acts")?,
-            gemm_64x128: module.load_function("gemm_nvfp4_64x128")?,
-            gemm_argmax_64x128: module.load_function("gemm_nvfp4_64x128_argmax")?,
+            gemm_64x128,
+            gemm_argmax_64x128,
         })
     }
 
@@ -576,10 +600,6 @@ impl LinearNvfp4 {
         partial_idxs: &mut impl DeviceOut<i32>,
         m: usize,
     ) -> anyhow::Result<usize> {
-        ensure!(
-            crate::BLOCK_SCALED_MMA,
-            "LinearNvfp4::gemm_argmax requires Blackwell block-scaled MMA (sm_120a)"
-        );
         let (x, mut partial_vals, mut partial_idxs) =
             (x.view(), partial_vals.view_mut(), partial_idxs.view_mut());
         let k = weight.k;
@@ -689,10 +709,6 @@ impl LinearNvfp4 {
         scratch: &mut Nvfp4Rows,
         m: usize,
     ) -> anyhow::Result<()> {
-        ensure!(
-            crate::BLOCK_SCALED_MMA,
-            "LinearNvfp4::gemm requires Blackwell block-scaled MMA (sm_120a)"
-        );
         let (x, mut out) = (x.view(), out.view_mut());
         let k = weight.k;
         ensure!(

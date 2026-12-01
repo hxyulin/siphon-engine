@@ -1345,14 +1345,23 @@ impl Attention {
         ctx: &Arc<CudaContext>,
         module: &Arc<cudarc::driver::CudaModule>,
     ) -> anyhow::Result<Self> {
-        let rows_function = |name: &str, smem: u32| -> anyhow::Result<CudaFunction> {
-            let function = module.load_function(name)?;
-            function.set_attribute(
-                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                smem.cast_signed(),
-            )?;
-            Ok(function)
-        };
+        let rows_function =
+            |name: &str, smem: u32, carveout100: bool| -> anyhow::Result<CudaFunction> {
+                let function = module.load_function(name)?;
+                function.set_attribute(
+                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    smem.cast_signed(),
+                )?;
+                if cfg!(sm89) && carveout100 {
+                    // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
+                    // for NT=1/batch/decode kernels so 26-32 KiB/CTA fits 3 CTAs/SM (12 warps/SM).
+                    function.set_attribute(
+                        CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                        100,
+                    )?;
+                }
+                Ok(function)
+            };
         let prefill = module.load_function("prefill_attention_bf16")?;
         let prefill_fp8 = module.load_function("prefill_attention_fp8")?;
         let prefill_fp8_mma = module.load_function("prefill_attention_fp8_mma")?;
@@ -1398,19 +1407,14 @@ impl Attention {
         }
         let decode_step_fp4 = module.load_function("decode_step_fp4")?;
         let decode_step_fp4_g32 = module.load_function("decode_step_fp4_g32")?;
-        let decode_step_fp4_wide = rows_function("decode_step_fp4_wide", WIDE_SHARED_BYTES[0])?;
+        let decode_step_fp4_wide =
+            rows_function("decode_step_fp4_wide", WIDE_SHARED_BYTES[0], true)?;
         let decode_step_fp4_g32_wide =
-            rows_function("decode_step_fp4_g32_wide", WIDE_SHARED_BYTES[1])?;
+            rows_function("decode_step_fp4_g32_wide", WIDE_SHARED_BYTES[1], true)?;
         if cfg!(sm89) {
-            // On sm_89, DecodeShared<Fp4*> and DecodeWideShared<Fp4*> need 40-44 KiB/blk;
-            // prefer the 100 KB SMEM carveout so 2 blocks/SM stay resident and co-schedule
-            // cleanly with `prefetch_l2_paced`.
-            for f in [
-                &decode_step_fp4,
-                &decode_step_fp4_g32,
-                &decode_step_fp4_wide,
-                &decode_step_fp4_g32_wide,
-            ] {
+            // On sm_89, DecodeShared<Fp4*> needs 40-44 KiB/blk; prefer the 100 KB SMEM carveout
+            // so 2 blocks/SM stay resident and co-schedule cleanly with `prefetch_l2_paced`.
+            for f in [&decode_step_fp4, &decode_step_fp4_g32] {
                 f.set_attribute(
                     CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
                     100,
@@ -1454,85 +1458,114 @@ impl Attention {
             prefill_packed_fp8_mma,
             rows: (1..=ROWS_QUERY_TILES)
                 .map(|nt| {
+                    let carveout = nt == 1;
                     Ok([
-                        rows_function(&format!("attention_rows_bf16_{nt}"), ROWS_SHARED_BYTES[0])?,
-                        rows_function(&format!("attention_rows_fp8_{nt}"), ROWS_SHARED_BYTES[1])?,
-                        rows_function(&format!("attention_rows_fp4_{nt}"), ROWS_SHARED_BYTES[2])?,
+                        rows_function(
+                            &format!("attention_rows_bf16_{nt}"),
+                            ROWS_SHARED_BYTES[0],
+                            carveout,
+                        )?,
+                        rows_function(
+                            &format!("attention_rows_fp8_{nt}"),
+                            ROWS_SHARED_BYTES[1],
+                            carveout,
+                        )?,
+                        rows_function(
+                            &format!("attention_rows_fp4_{nt}"),
+                            ROWS_SHARED_BYTES[2],
+                            carveout,
+                        )?,
                         rows_function(
                             &format!("attention_rows_fp4_g32_{nt}"),
                             ROWS_SHARED_BYTES[3],
+                            carveout,
                         )?,
                     ])
                 })
                 .collect::<anyhow::Result<_>>()?,
             rows_tree: (1..=ROWS_QUERY_TILES)
                 .map(|nt| {
+                    let carveout = nt == 1;
                     Ok([
                         rows_function(
                             &format!("attention_rows_tree_bf16_{nt}"),
                             ROWS_SHARED_BYTES[0],
+                            carveout,
                         )?,
                         rows_function(
                             &format!("attention_rows_tree_fp8_{nt}"),
                             ROWS_SHARED_BYTES[1],
+                            carveout,
                         )?,
                         rows_function(
                             &format!("attention_rows_tree_fp4_{nt}"),
                             ROWS_SHARED_BYTES[2],
+                            carveout,
                         )?,
                         rows_function(
                             &format!("attention_rows_tree_fp4_g32_{nt}"),
                             ROWS_SHARED_BYTES[3],
+                            carveout,
                         )?,
                     ])
                 })
                 .collect::<anyhow::Result<_>>()?,
             batch: [
-                rows_function("attention_batch_bf16", ROWS_SHARED_BYTES[0])?,
-                rows_function("attention_batch_fp8", ROWS_SHARED_BYTES[1])?,
-                rows_function("attention_batch_fp4", ROWS_SHARED_BYTES[2])?,
-                rows_function("attention_batch_fp4_g32", ROWS_SHARED_BYTES[3])?,
+                rows_function("attention_batch_bf16", ROWS_SHARED_BYTES[0], true)?,
+                rows_function("attention_batch_fp8", ROWS_SHARED_BYTES[1], true)?,
+                rows_function("attention_batch_fp4", ROWS_SHARED_BYTES[2], true)?,
+                rows_function("attention_batch_fp4_g32", ROWS_SHARED_BYTES[3], true)?,
             ],
             batch_verify: (1..=ROWS_QUERY_TILES)
                 .map(|nt| {
+                    let carveout = nt == 1;
                     Ok([
                         rows_function(
                             &format!("attention_batch_verify_bf16_{nt}"),
                             ROWS_SHARED_BYTES[0],
+                            carveout,
                         )?,
                         rows_function(
                             &format!("attention_batch_verify_fp8_{nt}"),
                             ROWS_SHARED_BYTES[1],
+                            carveout,
                         )?,
                         rows_function(
                             &format!("attention_batch_verify_fp4_{nt}"),
                             ROWS_SHARED_BYTES[2],
+                            carveout,
                         )?,
                         rows_function(
                             &format!("attention_batch_verify_fp4_g32_{nt}"),
                             ROWS_SHARED_BYTES[3],
+                            carveout,
                         )?,
                     ])
                 })
                 .collect::<anyhow::Result<_>>()?,
             batch_nosplit: (1..=ROWS_QUERY_TILES)
                 .map(|nt| {
+                    let carveout = nt == 1;
                     Ok([
                         rows_function(
                             &format!("attention_batch_nosplit_bf16_{nt}"),
                             ROWS_SHARED_BYTES[0],
+                            carveout,
                         )?,
                         rows_function(
                             &format!("attention_batch_nosplit_fp8_{nt}"),
                             ROWS_SHARED_BYTES[1],
+                            carveout,
                         )?,
                         rows_function(
                             &format!("attention_batch_nosplit_fp4_{nt}"),
                             ROWS_SHARED_BYTES[2],
+                            carveout,
                         )?,
                         rows_function(
                             &format!("attention_batch_nosplit_fp4_g32_{nt}"),
                             ROWS_SHARED_BYTES[3],
+                            carveout,
                         )?,
                     ])
                 })

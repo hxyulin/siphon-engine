@@ -772,9 +772,6 @@ fn quantize_indexed_matches_quantize_any() -> anyhow::Result<()> {
     reason = "verifies both gemm_argmax and BF16 gemm against CPU NVFP4 reference"
 )]
 fn gemm_argmax_matches_reference() -> anyhow::Result<()> {
-    if !siphon_cuda::BLOCK_SCALED_MMA {
-        return Ok(());
-    }
     let gpu = Gpu::new(0)?;
     let nvfp4 = LinearNvfp4::load(gpu.context())?;
     let misc = Misc::load(gpu.context())?;
@@ -817,8 +814,24 @@ fn gemm_argmax_matches_reference() -> anyhow::Result<()> {
             }
         }
         let x_dev = stream.clone_htod(&x_host)?;
-        let (xv, xs, xo) = quantize_cpu(&x_host, k);
-        let x_ref = dequant(&xv, &xs, &xo, m);
+        let x_ref = if siphon_cuda::BLOCK_SCALED_MMA {
+            let (xv, xs, xo) = quantize_cpu(&x_host, k);
+            dequant(&xv, &xs, &xo, m)
+        } else {
+            // sm_89 quantizes activations to per-row E4M3 scaled to [-44, 44] for f16-acc FP8 MMA.
+            let mut mat = vec![0.0f64; m * k];
+            for r in 0..m {
+                let row = &x_host[r * k..(r + 1) * k];
+                let amax = row.iter().map(|v| v.to_f32().abs()).fold(0.0f32, f32::max);
+                let scale = if amax > 0.0 { amax / 44.0 } else { 0.0 };
+                let inv = if amax > 0.0 { 44.0 / amax } else { 0.0 };
+                for c in 0..k {
+                    let q = e4m3_from_f32(row[c].to_f32() * inv);
+                    mat[r * k + c] = e4m3_value(q) * f64::from(scale);
+                }
+            }
+            mat
+        };
 
         let tiles_n = vocab.div_ceil(GEMM_ARGMAX_BN);
         let mut scratch = Nvfp4Rows::new(stream, m, k)?;
@@ -853,6 +866,8 @@ fn gemm_argmax_matches_reference() -> anyhow::Result<()> {
         let got_pvals = stream.clone_dtoh(&p_vals)?;
         let got_logits = stream.clone_dtoh(&gemm_out)?;
 
+        let mut err2 = 0.0f64;
+        let mut ref2 = 0.0f64;
         for r in 0..m {
             let mut best_v = f32::NEG_INFINITY;
             let mut best_i = i32::MAX;
@@ -866,11 +881,18 @@ fn gemm_argmax_matches_reference() -> anyhow::Result<()> {
                 #[expect(clippy::cast_possible_truncation, reason = "BF16 logit rounding check")]
                 let logit = bf16::from_f32(dot as f32).to_f32();
                 let got_v = got_logits[r * ld + col].to_f32();
-                let tol = 0.02 * logit.abs().max(1.0);
-                assert!(
-                    (got_v - logit).abs() <= tol,
-                    "gemm m={m} row={r} col={col}: got {got_v}, want {logit}"
-                );
+                if siphon_cuda::BLOCK_SCALED_MMA {
+                    let tol = 0.02 * logit.abs().max(1.0);
+                    assert!(
+                        (got_v - logit).abs() <= tol,
+                        "gemm m={m} row={r} col={col}: got {got_v}, want {logit}"
+                    );
+                } else {
+                    // sm_89 rounds each E2M1 * E4M3-scale weight to E4M3 (3-bit mantissa) for
+                    // Ada's 660 TFLOP/s FP8 MMA; verify tight RMS accuracy over the whole tile.
+                    err2 += f64::from(got_v - logit).powi(2);
+                    ref2 += f64::from(logit).powi(2);
+                }
                 let ci = i32::try_from(col)?;
                 if matches!(got_v.total_cmp(&gemm_best_v), std::cmp::Ordering::Greater)
                     || (got_v.total_cmp(&gemm_best_v).is_eq() && ci < gemm_best_i)
@@ -898,6 +920,116 @@ fn gemm_argmax_matches_reference() -> anyhow::Result<()> {
                 got_pvals[r * tiles_n]
             );
         }
+        if !siphon_cuda::BLOCK_SCALED_MMA {
+            let rel_rms = (err2 / ref2).sqrt();
+            eprintln!("sm_89 gemm_nvfp4_64x128 m={m}: rel_rms={rel_rms:.4}");
+            assert!(
+                rel_rms < 0.025,
+                "sm_89 gemm m={m}: relative RMS {rel_rms:.4} >= 0.025"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "benchmark; run alone on an idle GPU with --nocapture"]
+fn bench_lm_head_nvfp4() -> anyhow::Result<()> {
+    use cudarc::driver::sys::CUevent_flags;
+    use siphon_cuda::ops::linear_rows::RowsWeight;
+
+    fn time_fn(
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        mut f: impl FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<f64> {
+        for _ in 0..5 {
+            f()?;
+        }
+        stream.synchronize()?;
+        let ev0 = stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+        let iters = 20;
+        for _ in 0..iters {
+            f()?;
+        }
+        let ev1 = stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+        ev1.synchronize()?;
+        Ok(f64::from(ev0.elapsed_ms(&ev1)?) * 1000.0 / f64::from(iters))
+    }
+
+    let gpu = Gpu::new(0)?;
+    let nvfp4 = LinearNvfp4::load(gpu.context())?;
+    let rows_op = LinearRows::load(gpu.context())?;
+    let misc = Misc::load(gpu.context())?;
+    let stream = gpu.stream();
+    let k = 2304usize;
+    let vocab = 200_058usize;
+    let padded_vocab = 201_024usize;
+    let w_dev = stream.alloc_zeros::<bf16>(padded_vocab * k)?;
+    let w_mat = nvfp4.quantize_any(stream, &w_dev, padded_vocab, k)?;
+
+    for m in [64usize, 128, 256] {
+        let x_dev = stream.alloc_zeros::<bf16>(m * k)?;
+        let mut scratch = Nvfp4Rows::new(stream, m, k)?;
+        let tiles_n = vocab.div_ceil(GEMM_ARGMAX_BN);
+        let rows_tiles = vocab.div_ceil(32);
+        let max_tiles = tiles_n.max(rows_tiles);
+        let mut p_vals = stream.alloc_zeros::<f32>(m * max_tiles)?;
+        let mut p_idxs = stream.alloc_zeros::<i32>(m * max_tiles)?;
+        let mut out_idx = stream.alloc_zeros::<i32>(m)?;
+        let mut out_bf16 = stream.alloc_zeros::<bf16>(m * padded_vocab)?;
+
+        let t_gemm_argmax = time_fn(stream, || {
+            let n_p = nvfp4.gemm_argmax(
+                stream,
+                &w_mat,
+                &x_dev,
+                vocab,
+                &mut scratch,
+                &mut p_vals,
+                &mut p_idxs,
+                m,
+            )?;
+            misc.argmax_partials(stream, &p_vals, &p_idxs, &mut out_idx, n_p, n_p)
+        })?;
+        let t_rows_argmax = time_fn(stream, || {
+            let n_p = rows_op.run_argmax(
+                stream,
+                &RowsWeight::Nvfp4(&w_mat),
+                &x_dev,
+                vocab,
+                &mut p_vals,
+                &mut p_idxs,
+                m,
+                Start::Early,
+            )?;
+            misc.argmax_partials(stream, &p_vals, &p_idxs, &mut out_idx, n_p, n_p)
+        })?;
+        let t_gemm = time_fn(stream, || {
+            nvfp4.gemm(
+                stream,
+                &w_mat,
+                &x_dev,
+                &mut out_bf16,
+                vocab,
+                padded_vocab,
+                &mut scratch,
+                m,
+            )
+        })?;
+        let t_rows = time_fn(stream, || {
+            rows_op.run(
+                stream,
+                &mut [RowsProduct::nvfp4(&w_mat, &x_dev, &mut out_bf16)],
+                m,
+                Start::Early,
+            )
+        })?;
+        println!(
+            "M={m:3}: argmax: gemm={t_gemm_argmax:7.1}us vs rows={t_rows_argmax:7.1}us ({:.2}x) | \
+             bf16: gemm={t_gemm:7.1}us vs rows={t_rows:7.1}us ({:.2}x)",
+            t_rows_argmax / t_gemm_argmax,
+            t_rows / t_gemm
+        );
     }
     Ok(())
 }

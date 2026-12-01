@@ -159,6 +159,14 @@ impl ExpertsRows {
                 CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 i32::try_from(smem)?,
             )?;
+            if cfg!(sm89) && smem > 20_480 {
+                // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
+                // so 27-29 KiB/CTA kernels run 3 CTAs/SM (85.5 KiB) without carveout throttling.
+                function.set_attribute(
+                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )?;
+            }
             let per_sm = function.occupancy_max_active_blocks_per_multiprocessor(
                 u32::try_from(WARPS * 32)?,
                 smem,
@@ -416,7 +424,11 @@ impl ExpertsRows {
         ensure!(n13 == n2, "w13 has {n13} experts and w2 {n2}");
 
         if m > INLINE_MAX_ROWS {
-            let use_wide64 = m > 32 && format != 3;
+            // On sm_89, NVFP4 wide64 uses 209 regs (2 CTAs/SM) vs 168 regs (3 CTAs/SM) for wide;
+            // keeping 32-pair wide through m <= 256 saves 0.34-0.62 ms at M=64..256. MXFP8 fits
+            // 3 CTAs/SM in both wide (124 regs) and wide64 (158 regs), so it keeps > 32.
+            let wide64_min = if cfg!(sm89) && format != 1 { 256 } else { 32 };
+            let use_wide64 = m > wide64_min && format != 3;
             let chunk_cap = if use_wide64 {
                 WIDE64_BF16_CHUNK_CAP
             } else {

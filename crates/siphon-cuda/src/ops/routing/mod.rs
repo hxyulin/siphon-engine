@@ -422,6 +422,7 @@ pub struct Routing {
     depth_attention_step_2304: CudaFunction,
     moe_router_step_2304: CudaFunction,
     moe_router_step_rows_2304: CudaFunction,
+    moe_router_step_logits_rows_2304: CudaFunction,
     /// `depth_attention_rows_2304_<nb>_<nq>` at `[nq index][nb - 1]`.
     depth_attention_rows_2304: Vec<Vec<CudaFunction>>,
     /// `depth_attention_rows_quant_2304_<nb>_<nq>` at `[nq index][nb - 1]` for `nq` in `[1, 3, 4]`.
@@ -499,6 +500,8 @@ impl Routing {
                 "moe_router_step_rows_2304",
                 DEPTH_THREADS,
             )?,
+            moe_router_step_logits_rows_2304: module
+                .load_function("moe_router_step_logits_rows_2304")?,
             depth_attention_rows_2304: ROWS_QUERY_COUNTS
                 .iter()
                 .map(|nq| {
@@ -1914,6 +1917,65 @@ impl Routing {
             indices.len() == rows * TOP_K && weights.len() == rows * TOP_K,
             "indices or weights length"
         );
+        if !cfg!(cluster16) && rows >= STEP_ROUTER_GROUP {
+            // Non-cluster16 GPUs (`sm_89` and non-GB202 Blackwell): avoid global-memory
+            // `router_mail` spin-waits and 1-CTA/SM register pressure by splitting into a
+            // wave-sized exact `router_logit` pass (`16 x grid_y` CTAs holding 8 router rows
+            // across `rows_per_block` rows) followed by `moe_router_route_rows_2304(splits=0)`.
+            let target_y = ((self.sms * 2) / STEP_ROUTER_CLUSTER as usize).max(1);
+            let rows_per_block = rows.div_ceil(target_y).next_multiple_of(2).max(2);
+            let logits_config = LaunchConfig {
+                grid_dim: (
+                    STEP_ROUTER_CLUSTER,
+                    u32::try_from(rows.div_ceil(rows_per_block))?,
+                    1,
+                ),
+                block_dim: (STEP_ROUTER_ROWS_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut logits_args = KernelArgs::default();
+            logits_args
+                .ptr(&x, stream)
+                .i32(i32::try_from(rows)?)
+                .i32(i32::try_from(rows_per_block)?)
+                .ptr(router, stream)
+                .ptr_mut(&mut logits, stream);
+            // SAFETY: arguments match `moe_router_step_logits_rows_2304(const bf16*, int, int,
+            // const float*, float*)`; `router` is preloaded before `pdl_wait()`, and `x`/`logits`
+            // bounds for `rows` rows were checked above.
+            unsafe {
+                logits_args.launch_pdl(
+                    stream,
+                    &self.moe_router_step_logits_rows_2304,
+                    logits_config,
+                )?;
+            }
+
+            let route_config = LaunchConfig {
+                grid_dim: (u32::try_from(rows)?, 1, 1),
+                block_dim: (u32::try_from(EXPERTS)?, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut route_args = KernelArgs::default();
+            route_args
+                .u64(0)
+                .i32(0)
+                .ptr(bias, stream)
+                .ptr_mut(&mut logits, stream)
+                .ptr_mut(&mut indices, stream)
+                .ptr_mut(&mut weights, stream)
+                .i32(i32::try_from(rows)?)
+                .f32(route_scale)
+                .i32(max_k)
+                .i32(min_k)
+                .f32(threshold);
+            // SAFETY: arguments match `moe_router_route_rows_2304(...)`; with `splits == 0`,
+            // `partials` is unused, `bias` is loaded before `pdl_wait()`, and `logits` (written by
+            // the preceding pass) is read after `pdl_wait()`, writing `indices` and `weights`.
+            return unsafe {
+                route_args.launch_pdl(stream, &self.moe_router_route_rows_2304, route_config)
+            };
+        }
         let config = LaunchConfig {
             grid_dim: (
                 STEP_ROUTER_CLUSTER,

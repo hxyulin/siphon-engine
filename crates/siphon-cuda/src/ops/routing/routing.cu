@@ -1227,10 +1227,14 @@ moe_router_route_rows_2304(const float* partials, int splits, const float* __res
         pdl_wait();
     }
     float total = 0.f;
-    for (int s = 0; s < splits; ++s) {
-        total += __ldcs(&partials[(size_t(s) * rows + row) * kExperts + e]);
+    if (splits == 0) {
+        total = __ldcs(&logits[row * kExperts + e]);
+    } else {
+        for (int s = 0; s < splits; ++s) {
+            total += __ldcs(&partials[(size_t(s) * rows + row) * kExperts + e]);
+        }
+        logits[row * kExperts + e] = total;
     }
-    logits[row * kExperts + e] = total;
 
     // Metal's form of the sigmoid: exp of |x| cannot overflow to inf/inf.
     const float y = 1.f / (1.f + expf(fabsf(total)));
@@ -2132,6 +2136,133 @@ moe_router_step_rows_2304(const __nv_bfloat16* x, int rows, const float* __restr
     if (t < kTopK) {
         finalize_top8(top, indices + r * kTopK, weights + r * kTopK, t, route_scale, max_k, min_k,
                       prune_threshold);
+    }
+}
+
+namespace {
+
+// Compact variant of `router_sums_rows<R>` for R = 1..2 (at most 16 sums = one 16-value
+// butterfly): keeps every element of `v[16]` in registers (0-byte stack frame, 0 STL/LDL)
+// while preserving exact `router_logit` FMA and warp_sum order.
+__device__ __forceinline__ float warp_butterfly_transpose16(float (&v)[16]) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int offset = 1 << s;
+        const int half = 8 >> s;
+        const bool upper = (lane & offset) != 0;
+#pragma unroll
+        for (int k = 0; k < half; ++k) {
+            const float send = upper ? v[k] : v[k + half];
+            const float keep = upper ? v[k + half] : v[k];
+            v[k] = keep + __shfl_xor_sync(0xffffffffu, send, offset);
+        }
+    }
+    return v[0] + __shfl_xor_sync(0xffffffffu, v[0], 16);
+}
+
+template <int R>
+__device__ __forceinline__ void router_sums_rows_compact(const float4 (&w)[16],
+                                                         const __nv_bfloat16* x, int lane, int vw,
+                                                         float* sums) {
+    static_assert(R == 1 || R == 2, "compact form handles 1..2 rows in one 16-value butterfly");
+    constexpr int kSums = R * 8;
+    float v[16];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float xa[4], xb[4];
+        const __nv_bfloat16* xr = x + size_t(r) * kHidden;
+        unpack_bf16x4(*reinterpret_cast<const uint2*>(xr + 4 * (lane + 32 * vw)), xa);
+        unpack_bf16x4(*reinterpret_cast<const uint2*>(xr + 4 * (lane + 32 * vw + kStepThreads)),
+                      xb);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float4 a = w[j];
+            const float4 b = w[8 + j];
+            float acc = 0.f;
+            acc = fmaf(a.x, xa[0], acc);
+            acc = fmaf(a.y, xa[1], acc);
+            acc = fmaf(a.z, xa[2], acc);
+            acc = fmaf(a.w, xa[3], acc);
+            acc = fmaf(b.x, xb[0], acc);
+            acc = fmaf(b.y, xb[1], acc);
+            acc = fmaf(b.z, xb[2], acc);
+            acc = fmaf(b.w, xb[3], acc);
+            v[8 * r + j] = acc;
+        }
+    }
+#pragma unroll
+    for (int k = kSums; k < 16; ++k) {
+        v[k] = 0.f;
+    }
+    const float sum = warp_butterfly_transpose16(v);
+    if (lane < 16) {
+        const int i = int(__brev(unsigned(lane)) >> 28);
+        if (i < kSums) {
+            sums[i] = sum;
+        }
+    }
+}
+
+}  // namespace
+
+// Zero-mailbox exact `router_logit` logits pass for `!SIPHON_CLUSTER16` GPUs (`sm_89` and
+// non-GB202 Blackwell). Grid `(16, ceil(rows / rows_per_block), 1)`, block `288` threads (9 warps).
+// Each CTA holds 8 experts' F32 router rows in registers (loaded before `pdl_wait()`), streams
+// `rows_per_block` rows of `x` in 2-row chunks (0-byte stack, 0 spills, 2 CTAs/SM) with exact
+// `router_logit` summation order, and writes `logits[row, 8*bx .. 8*bx+7]` directly to L2 for
+// `moe_router_route_rows_2304(splits=0)`.
+extern "C" __global__ void __launch_bounds__(kRowsRouterThreads, 2)
+moe_router_step_logits_rows_2304(const __nv_bfloat16* x, int rows, int rows_per_block,
+                                 const float* __restrict__ router, float* logits) {
+    __shared__ float sums[kStepWarps][2 * kClusterRouterWarps];
+    const int t = threadIdx.x;
+    const int lane = t % 32;
+    const int warp = t / 32;
+    const int eb = int(blockIdx.x);
+    const int row0 = int(blockIdx.y) * rows_per_block;
+    const int count = min(rows - row0, rows_per_block);
+
+    float4 w[2 * kClusterRouterWarps];
+#pragma unroll
+    for (int j = 0; j < kClusterRouterWarps; ++j) {
+        const auto* row =
+            reinterpret_cast<const float4*>(router + size_t(eb * kClusterRouterWarps + j) * kHidden);
+        w[j] = row[lane + 32 * warp];
+        w[kClusterRouterWarps + j] = row[lane + 32 * warp + kStepThreads];
+    }
+    pdl_trigger();
+    pdl_wait();
+
+    if (count <= 0) {
+        return;
+    }
+    x += size_t(row0) * kHidden;
+    logits += size_t(row0) * kExperts + eb * kClusterRouterWarps;
+    float* my_sums = sums[warp];
+
+    for (int off = 0; off < count; off += 2) {
+        const int chunk = min(count - off, 2);
+        const __nv_bfloat16* xc = x + size_t(off) * kHidden;
+        if (chunk == 2) {
+            router_sums_rows_compact<2>(w, xc, lane, warp, my_sums);
+        } else {
+            router_sums_rows_compact<1>(w, xc, lane, warp, my_sums);
+        }
+        __syncthreads();
+        if (t < kClusterRouterWarps * chunk) {
+            float total = 0.f;
+#pragma unroll
+            for (int v = 0; v < kStepWarps; ++v) {
+                total += sums[v][t];
+            }
+            const int r = t / kClusterRouterWarps;
+            const int j = t % kClusterRouterWarps;
+            logits[size_t(off + r) * kExperts + j] = total;
+        }
+        if (off + 2 < count) {
+            __syncthreads();
+        }
     }
 }
 

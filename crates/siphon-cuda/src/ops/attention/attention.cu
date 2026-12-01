@@ -278,6 +278,70 @@ __device__ __forceinline__ uint32_t e2m1x2_to_f16x2_fast_sm89(uint32_t byte) {
     return h | sign;
 }
 
+// Fast 8-nibble E2M1 word -> F16x2 unpacker for sm_89 (4 ALU ops per byte: PRMT + PRMT +
+// PRMT + LOP3 0xF8, bit-identical to `e2m1x2_to_f16x2_fast_sm89`).
+struct E2m1WordF16Sm89 {
+    uint32_t w;
+    uint32_t w4;
+    uint32_t m_lo;
+    uint32_t m_hi;
+
+    __device__ __forceinline__ explicit E2m1WordF16Sm89(uint32_t word)
+        : w(word), w4(word << 4), m_lo(w4 & 0x70707070u), m_hi(word & 0x70707070u) {}
+
+    template <int kByte>
+    __device__ __forceinline__ uint32_t pair() const {
+        constexpr uint32_t kMagSel = ((4u + kByte) << 4) | uint32_t(kByte);
+        constexpr uint32_t kSgnSel = ((4u + kByte) << 12) | (uint32_t(kByte) << 4);
+        const uint32_t sel = __byte_perm(m_lo, m_hi, kMagSel);
+        uint32_t h;
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(sel));
+        const uint32_t s = __byte_perm(w4, w, kSgnSel);
+        uint32_t res;
+        asm("lop3.b32 %0, %1, %2, %3, 0xF8;" : "=r"(res) : "r"(h), "r"(s), "r"(0x80008000u));
+        return res;
+    }
+};
+
+// Word-level transposed unpacker for adjacent E2M1 key words (w0 = key k, w1 = key k+1) on sm_89:
+// precomputes nibble magnitude/sign views once per 32-bit word pair so each byte decodes directly
+// into transposed F16x2 pairs `even = (k_lo, (k+1)_lo)` and `odd = (k_hi, (k+1)_hi)` in 8 ops.
+struct E2m1PairWordSm89 {
+    uint32_t w0;
+    uint32_t w1;
+    uint32_t w0_4;
+    uint32_t w1_4;
+    uint32_t e0;
+    uint32_t e1;
+    uint32_t o0;
+    uint32_t o1;
+
+    __device__ __forceinline__ E2m1PairWordSm89(uint32_t a, uint32_t b)
+        : w0(a),
+          w1(b),
+          w0_4(a << 4),
+          w1_4(b << 4),
+          e0(w0_4 & 0x70707070u),
+          e1(w1_4 & 0x70707070u),
+          o0(a & 0x70707070u),
+          o1(b & 0x70707070u) {}
+
+    template <int kByte>
+    __device__ __forceinline__ void trans(uint32_t& even, uint32_t& odd) const {
+        constexpr uint32_t kMagSel = ((4u + kByte) << 4) | uint32_t(kByte);
+        constexpr uint32_t kSgnSel = ((4u + kByte) << 12) | (uint32_t(kByte) << 4);
+        const uint32_t sel_e = __byte_perm(e0, e1, kMagSel);
+        const uint32_t sel_o = __byte_perm(o0, o1, kMagSel);
+        uint32_t he, ho;
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(he) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(sel_e));
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(ho) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(sel_o));
+        const uint32_t se = __byte_perm(w0_4, w1_4, kSgnSel);
+        const uint32_t so = __byte_perm(w0, w1, kSgnSel);
+        asm("lop3.b32 %0, %1, %2, %3, 0xF8;" : "=r"(even) : "r"(he), "r"(se), "r"(0x80008000u));
+        asm("lop3.b32 %0, %1, %2, %3, 0xF8;" : "=r"(odd) : "r"(ho), "r"(so), "r"(0x80008000u));
+    }
+};
+
 // Decodes two E2M1 bytes from adjacent keys (b0 = key k, b1 = key k+1) directly into
 // transposed F16x2 pairs: `even = (k_lo, (k+1)_lo)` and `odd = (k_hi, (k+1)_hi)`.
 __device__ __forceinline__ void e2m1_pair_trans_sm89(uint32_t b0, uint32_t b1, uint32_t& even, uint32_t& odd) {
@@ -9231,6 +9295,31 @@ __device__ __forceinline__ void rows_split(const __nv_bfloat16* q, const typenam
             }
             const uint32_t wa[4] = {ra.x, ra.y, ra.z, ra.w};
             const uint32_t wb[4] = {rb.x, rb.y, rb.z, rb.w};
+#if SIPHON_SM89
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const E2m1WordF16Sm89 ad(wa[w]);
+                const E2m1WordF16Sm89 bd(wb[w]);
+                const __half2 sa_w = sa[w / 2];
+                const __half2 sb_w = sb[w / 2];
+                {
+                    const uint32_t a[4] = {hmul2_bits(ad.pair<0>(), sa_w), hmul2_bits(bd.pair<0>(), sb_w),
+                                           hmul2_bits(ad.pair<1>(), sa_w), hmul2_bits(bd.pair<1>(), sb_w)};
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) {
+                        mma_f16(s[j], a, qf[j][2 * w][0], qf[j][2 * w][1]);
+                    }
+                }
+                {
+                    const uint32_t a[4] = {hmul2_bits(ad.pair<2>(), sa_w), hmul2_bits(bd.pair<2>(), sb_w),
+                                           hmul2_bits(ad.pair<3>(), sa_w), hmul2_bits(bd.pair<3>(), sb_w)};
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) {
+                        mma_f16(s[j], a, qf[j][2 * w + 1][0], qf[j][2 * w + 1][1]);
+                    }
+                }
+            }
+#else
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
 #pragma unroll
@@ -9248,6 +9337,7 @@ __device__ __forceinline__ void rows_split(const __nv_bfloat16* q, const typenam
                     }
                 }
             }
+#endif
         } else if constexpr (kFp8) {
             const char* tile = reinterpret_cast<const char*>(sm.k[warp][stage]);
             const uint4 a0 = *reinterpret_cast<const uint4*>(tile + rows_offset<F>(g, 2 * t));
@@ -9367,25 +9457,31 @@ __device__ __forceinline__ void rows_split(const __nv_bfloat16* q, const typenam
                 __nv_fp8x2_storage_t(uint32_t(sc_b[2]) | (uint32_t(sc_b[3]) << 8)), __NV_E4M3);
             const __half2 sc01 = *reinterpret_cast<const __half2*>(&sc01_r);
             const __half2 sc23 = *reinterpret_cast<const __half2*>(&sc23_r);
-#pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                const int sh = 8 * w;
+            const E2m1PairWordSm89 p01_lo(raw[0].x, raw[1].x);
+            const E2m1PairWordSm89 p01_hi(raw[0].y, raw[1].y);
+            const E2m1PairWordSm89 p23_lo(raw[2].x, raw[3].x);
+            const E2m1PairWordSm89 p23_hi(raw[2].y, raw[3].y);
+            auto emit_v_byte = [&]<int kByte>() {
                 uint32_t e01_lo, o01_lo, e01_hi, o01_hi;
                 uint32_t e23_lo, o23_lo, e23_hi, o23_hi;
-                e2m1_pair_trans_sm89(raw[0].x >> sh, raw[1].x >> sh, e01_lo, o01_lo);
-                e2m1_pair_trans_sm89(raw[0].y >> sh, raw[1].y >> sh, e01_hi, o01_hi);
-                e2m1_pair_trans_sm89(raw[2].x >> sh, raw[3].x >> sh, e23_lo, o23_lo);
-                e2m1_pair_trans_sm89(raw[2].y >> sh, raw[3].y >> sh, e23_hi, o23_hi);
+                p01_lo.trans<kByte>(e01_lo, o01_lo);
+                p01_hi.trans<kByte>(e01_hi, o01_hi);
+                p23_lo.trans<kByte>(e23_lo, o23_lo);
+                p23_hi.trans<kByte>(e23_hi, o23_hi);
                 const uint32_t a0[4] = {hmul2_bits(e01_lo, sc01), hmul2_bits(e01_hi, sc01),
                                         hmul2_bits(e23_lo, sc23), hmul2_bits(e23_hi, sc23)};
                 const uint32_t a1[4] = {hmul2_bits(o01_lo, sc01), hmul2_bits(o01_hi, sc01),
                                         hmul2_bits(o23_lo, sc23), hmul2_bits(o23_hi, sc23)};
 #pragma unroll
                 for (int j = 0; j < NT; ++j) {
-                    mma_f16(o[j][2 * w], a0, pb[j][0], pb[j][1]);
-                    mma_f16(o[j][2 * w + 1], a1, pb[j][0], pb[j][1]);
+                    mma_f16(o[j][2 * kByte], a0, pb[j][0], pb[j][1]);
+                    mma_f16(o[j][2 * kByte + 1], a1, pb[j][0], pb[j][1]);
                 }
-            }
+            };
+            emit_v_byte.template operator()<0>();
+            emit_v_byte.template operator()<1>();
+            emit_v_byte.template operator()<2>();
+            emit_v_byte.template operator()<3>();
 #else
             // vals[k][w]: F16 pairs of dims 16 g + 2 w, + 1 of key k, scaled.
             uint32_t vals[4][8];
