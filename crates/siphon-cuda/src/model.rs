@@ -1273,10 +1273,22 @@ impl Model {
         self.ctx.prefill_dense = products;
         self.ctx.prefill_dense_o = dense_o;
         if changed {
+            self.batch = None;
+            self.batch_verify = None;
             self.batch_graphs.iter_mut().for_each(|g| *g = None);
             self.batch_verify_graphs.clear();
         }
         Ok(())
+    }
+
+    /// Sets the split-K policy used by batched attention (`step_batch`, `verify_batch`),
+    /// invalidating cached batched CUDA graphs if the policy changes.
+    pub fn set_batch_split_mode(&mut self, mode: crate::ops::attention::BatchSplitMode) {
+        if self.ctx.kernels.attention.batch_split_mode() != mode {
+            self.ctx.kernels.attention.set_batch_split_mode(mode);
+            self.batch_graphs.iter_mut().for_each(|g| *g = None);
+            self.batch_verify_graphs.clear();
+        }
     }
 
     /// Overrides the attention output projection (`W_o`) product format under

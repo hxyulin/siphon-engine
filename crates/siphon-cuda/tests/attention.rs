@@ -1319,8 +1319,13 @@ fn nvfp4_wide_decode_step_matches_non_wide() -> anyhow::Result<()> {
                 .map(|(&a, &b)| bf16_ulps(a, b))
                 .max()
                 .unwrap_or(0);
+            // `decode_combine_wide` rounds `attn = val / total` to BF16 and then multiplies by
+            // `sigmoid(gate) in (0, 1)` before rounding `out` to BF16. When a 1e-6 FP32 split
+            // reduction difference flips `attn` by 1 BF16 ULP just above a power-of-two boundary
+            // (e.g. |attn| >= 0.5, ULP 2^-8) and `sigmoid(gate)` scales `out` below it (e.g.
+            // |out| < 0.5, ULP 2^-9), the 1-ULP `attn` diff spans up to 2 BF16 ULPs in `out`.
             assert!(
-                max_abs_tiny <= 1e-4 && max_ulp_non_tiny <= 1,
+                max_abs_tiny <= 1e-4 && max_ulp_non_tiny <= 2,
                 "{label}: max_abs_tiny={max_abs_tiny:.3e}, max_ulp_non_tiny={max_ulp_non_tiny}"
             );
             for (i, name) in ["k state", "v state"].into_iter().enumerate() {

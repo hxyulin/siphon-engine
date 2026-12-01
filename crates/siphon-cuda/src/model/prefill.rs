@@ -3685,7 +3685,9 @@ impl Ctx {
 
     /// Whether wide (`m > 32`) greedy LM heads can use the native FP8 tensor-core GEMM.
     pub(super) fn fp8_wide_head(&self) -> bool {
-        self.weights.lm_head_nvfp4.is_none() && self.weights.lm_head_fp8.is_some()
+        self.prefill_dense == Products::Fp8
+            && self.weights.lm_head_nvfp4.is_none()
+            && self.weights.lm_head_fp8.is_some()
     }
 
     /// Fused greedy LM head: computes each row's argmax over `0..unpadded_vocab_size`
@@ -3698,8 +3700,10 @@ impl Ctx {
     ///   `argmax_partials`.
     /// - `m <= 32` (or BF16 weights / `sm_89`): `LinearRows::run_argmax` (0-ULP bit-exact
     ///   with `linear_rows -> logit_softcap_bf16_f32 -> argmax_f32`) + PDL `argmax_partials`.
-    /// - `m > 32` with FP8 weights on `sm_120a`: native FP8 tensor-core `LinearFp8::gemm_argmax`
-    ///   (128 x 128 tiles, ~12.5 KB/row partials) + PDL `argmax_partials`.
+    /// - `m > 32` with FP8 weights and `prefill_dense == Fp8` on `sm_120a`: native FP8
+    ///   tensor-core `LinearFp8::gemm_argmax` (128 x 128 tiles, ~12.5 KB/row partials) + PDL
+    ///   `argmax_partials`. Otherwise (`prefill_dense == Bf16`) falls back to `linear_rows` so
+    ///   greedy tokens stay 0-ULP bit-exact with `batch_logits` and `verify`.
     fn greedy_head_argmax(
         &self,
         x: &CudaView<'_, bf16>,
@@ -3738,6 +3742,7 @@ impl Ctx {
                 )?
             }
         } else if m > 32
+            && self.prefill_dense == Products::Fp8
             && let (Some(fp8), Some(scratch)) = (self.weights.lm_head_fp8.as_ref(), head_fp8)
         {
             self.kernels.linear_fp8.gemm_argmax(
