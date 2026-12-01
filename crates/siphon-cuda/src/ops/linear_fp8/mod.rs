@@ -1042,7 +1042,8 @@ impl LinearFp8 {
                     true,
                 );
             }
-            if eff_128 < 0.80 && eff_med >= eff_128 + 0.10 {
+            let med_eff_cutoff = if cfg!(sm89) { 0.70 } else { 0.80 };
+            if eff_128 < med_eff_cutoff && eff_med >= eff_128 + 0.10 {
                 (
                     &family.med,
                     GEMM_MED_M,

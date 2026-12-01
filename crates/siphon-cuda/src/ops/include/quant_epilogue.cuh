@@ -28,6 +28,11 @@ enum QuantMode : int {
 };
 
 constexpr float kFp32Max = 3.4028234663852886e38f;
+// Per-row E4M3 activation ceiling for sm_89 Ada FP8/MXFP8 dense GEMMs: 1.125f is the largest
+// E4M3 value satisfying 128 * 1.125 * 448 = 64,512 < 65,504 (F16 max), allowing an entire
+// 128-element K stage to accumulate in F16 at Ada's 660 TF/s FP8 MMA rate with zero in-loop
+// rescaling. Must stay in sync with `gemm8::kSm89DenseMax` in `linear_fp8.cu`.
+constexpr float kSm89DenseFp8Max = 1.125f;
 
 // Warp-wide max over 32 lanes (all lanes receive the result).
 __device__ __forceinline__ float warp_max(float v) {

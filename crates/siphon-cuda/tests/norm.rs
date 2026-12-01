@@ -674,29 +674,36 @@ fn assert_quant_exact(
     Ok(())
 }
 
-/// Asserts that one slot of `fp8_rows` matches `want_q` (`BLOCK_SCALED_MMA`: bit-exact block-32
-/// values + UE8M0 scales; `sm_89`: bit-exact per-row E4M3 values + F32 scales within 1 ULP of
-/// `amax * (1 / 448)`).
+/// Asserts that one slot of `fp8_rows` matches the standalone dense FP8 quantizer
+/// (`BLOCK_SCALED_MMA`: bit-exact block-32 values + UE8M0 scales via `want_q`; `sm_89`:
+/// bit-exact per-row E4M3 values + F32 scales via `LinearFp8::gemm`'s dense quantizer).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "compares one Fp8Rows slot against standalone dense quantization on sm_120a and sm_89"
+)]
 fn assert_fp8_slot_matches(
     label: &str,
     stream: &std::sync::Arc<cudarc::driver::CudaStream>,
     fp8_rows: &Fp8Rows,
     want_q: &QuantizedRows,
+    linear_fp8: &LinearFp8,
+    dummy_weight: &siphon_cuda::ops::linear_fp8::Fp8Matrix,
+    ref_bf16: &CudaSlice<bf16>,
     slot: usize,
     rows: usize,
 ) -> anyhow::Result<()> {
     let slot_vals = rows * HIDDEN;
     let slot_scales = rows * (HIDDEN / 32);
-    assert_eq!(
-        stream.clone_dtoh(
-            &fp8_rows
-                .values()
-                .slice(slot * slot_vals..(slot + 1) * slot_vals)
-        )?,
-        stream.clone_dtoh(&want_q.values().slice(..slot_vals))?,
-        "{label}: values"
-    );
     if BLOCK_SCALED_MMA {
+        assert_eq!(
+            stream.clone_dtoh(
+                &fp8_rows
+                    .values()
+                    .slice(slot * slot_vals..(slot + 1) * slot_vals)
+            )?,
+            stream.clone_dtoh(&want_q.values().slice(..slot_vals))?,
+            "{label}: values"
+        );
         assert_eq!(
             stream.clone_dtoh(
                 &fp8_rows
@@ -707,23 +714,45 @@ fn assert_fp8_slot_matches(
             "{label}: scales"
         );
     } else {
-        let raw = stream.clone_dtoh(
+        let mut ref_fp8 = Fp8Rows::new(stream, slot_vals)?;
+        let mut dummy_out = stream.alloc_zeros::<bf16>(rows * dummy_weight.rows())?;
+        linear_fp8.gemm(
+            stream,
+            &mut [Fp8Gemm {
+                weight: dummy_weight,
+                x: ref_bf16.slice(..),
+                out: dummy_out.slice_mut(..),
+            }],
+            rows,
+            &mut ref_fp8,
+        )?;
+        assert_eq!(
+            stream.clone_dtoh(
+                &fp8_rows
+                    .values()
+                    .slice(slot * slot_vals..(slot + 1) * slot_vals)
+            )?,
+            stream.clone_dtoh(&ref_fp8.values().slice(..slot_vals))?,
+            "{label}: values"
+        );
+        let raw_got = stream.clone_dtoh(
             &fp8_rows
                 .scales()
                 .slice(slot * slot_scales..slot * slot_scales + rows * 4),
         )?;
-        let got_scales: Vec<f32> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(f32::from_le_bytes)
-            .collect();
-        let want_scales = stream.clone_dtoh(&want_q.outer().slice(..rows))?;
+        let raw_want = stream.clone_dtoh(&ref_fp8.scales().slice(..rows * 4))?;
+        let to_f32 = |raw: &[u8]| -> Vec<f32> {
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect()
+        };
         assert_f32_within_ulps(
             &format!("{label}: per-row scales"),
-            &got_scales,
-            &want_scales,
+            &to_f32(&raw_got),
+            &to_f32(&raw_want),
             1,
         );
     }
@@ -930,6 +959,9 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
     let routing = Routing::load(gpu.context())?;
     let misc = Misc::load(gpu.context())?;
     let experts = Experts::load(gpu.context())?;
+    let linear_fp8 = LinearFp8::load(gpu.context())?;
+    let dummy_w_bf16 = stream.alloc_zeros::<bf16>(32 * HIDDEN)?;
+    let dummy_fp8_w = linear_fp8.quantize_any(stream, &dummy_w_bf16, 32, HIDDEN)?;
     let dummy_scale = stream.alloc_zeros::<f32>(1)?;
     let formats: Vec<QuantFormat> = if BLOCK_SCALED_MMA {
         vec![
@@ -1140,6 +1172,9 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
             stream,
             &fp8_rows,
             &want_q,
+            &linear_fp8,
+            &dummy_fp8_w,
+            ref_d,
             k,
             ROWS,
         )?;
@@ -1385,6 +1420,9 @@ fn fused_depth_and_gate_norm_quant_match_separate() -> anyhow::Result<()> {
                     stream,
                     &fp8_rows,
                     &want_q,
+                    &linear_fp8,
+                    &dummy_fp8_w,
+                    &ref_norms[k],
                     k,
                     ROWS,
                 )?;

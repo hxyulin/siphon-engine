@@ -3070,26 +3070,17 @@ __device__ __forceinline__ void mma_fp8_f16(uint32_t (&d)[2], const uint32_t (&a
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// Fast Ada E2M1x8 * E4M3_scale -> E4M3x8 decode using direct IEEE F16 subnormal
-// bit-placement: for every 4-bit E2M1 code (s, m), `(s << 15) | (m << 9)` equals
-// `value(s, m) * 2^-14` bit-exactly in IEEE F16 (with m=1 as subnormal 0.5*2^-14).
-// Multiplying by `2^7` then `sc_x128 = scale * 2^7` (<= 448*128 = 57,344 < 65,504)
-// cuts Producer INT32 decode instructions by ~3x with zero IMADs.
-__device__ __forceinline__ void e2m1x8_scale_to_e4m3x8_sm89(uint32_t raw, __half2 sc_x128, uint32_t& e_lo,
-                                                            uint32_t& e_hi) {
-    const __half2 k128 = __halves2half2(__ushort_as_half(0x5800u), __ushort_as_half(0x5800u));
-    const uint32_t h0 = ((raw << 12) & 0x80008000u) | ((raw << 9) & 0x0e000e00u);  // (n0, n4) * 2^-14
-    const uint32_t h1 = ((raw << 8) & 0x80008000u) | ((raw << 5) & 0x0e000e00u);   // (n1, n5) * 2^-14
-    const uint32_t h2 = ((raw << 4) & 0x80008000u) | ((raw << 1) & 0x0e000e00u);   // (n2, n6) * 2^-14
-    const uint32_t h3 = (raw & 0x80008000u) | ((raw >> 3) & 0x0e000e00u);          // (n3, n7) * 2^-14
-    const uint32_t p0 = hmul2_bits(hmul2_bits(h0, k128), sc_x128);
-    const uint32_t p1 = hmul2_bits(hmul2_bits(h1, k128), sc_x128);
-    const uint32_t p2 = hmul2_bits(hmul2_bits(h2, k128), sc_x128);
-    const uint32_t p3 = hmul2_bits(hmul2_bits(h3, k128), sc_x128);
-    const uint32_t u01 = f16x4_to_e4m3x4(p0, p1);  // [n0, n4, n1, n5]
-    const uint32_t u23 = f16x4_to_e4m3x4(p2, p3);  // [n2, n6, n3, n7]
-    e_lo = prmt(u01, u23, 0x6420u);                // [n0, n1, n2, n3]
-    e_hi = prmt(u01, u23, 0x7531u);                // [n4, n5, n6, n7]
+// Fast Ada E2M1x8 * E4M3_scale -> E4M3x8 decode via a 1 KiB SMEM LUT (`uint2 lut[128]`
+// indexed by unsigned E4M3 scale `s & 0x7fu`): 6 integer ops per 8 nibbles with zero
+// software-emulated FP8 conversions, zero HMUL2, and zero branches.
+__device__ __forceinline__ void e2m1x8_scale_to_e4m3x8_lut_sm89(uint32_t raw, uint2 entry,
+                                                                uint32_t& e_lo, uint32_t& e_hi) {
+    const uint32_t magnitude = raw & 0x77777777u;
+    const uint32_t up = raw << 4;
+    const uint32_t sign0 = prmt(up, raw, 0x5140u) & 0x80808080u;
+    const uint32_t sign1 = prmt(up, raw, 0x7362u) & 0x80808080u;
+    e_lo = prmt(entry.x, entry.y, magnitude) | sign0;
+    e_hi = prmt(entry.x, entry.y, magnitude >> 16) | sign1;
 }
 #endif
 
@@ -5138,6 +5129,8 @@ struct alignas(16) PrefillWsShared {
     PrefillWsSched c_sched;
     PrefillSegment c_seg;
     unsigned c_wave_rem;
+    // 1 KiB E2M1_mag * E4M3_scale -> E4M3 LUT for sm_89 FP4 producer decode.
+    alignas(8) uint2 fp4_lut[F::kFp4 ? 128 : 1];
 #endif
     bool last;
 };
@@ -5394,20 +5387,18 @@ __device__ __forceinline__ void prefill_ws_producer(const __nv_bfloat16* k_in, c
                     s0 = next_s0;
                     s1 = next_s1;
                 }
-                const __half2 sc01 =
-                    __half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(s0 | (s1 << 8)), __NV_E4M3));
 #if SIPHON_SM89
-                const __half2 k128 = __halves2half2(__ushort_as_half(0x5800u), __ushort_as_half(0x5800u));
-                const __half2 sc01_x128 = __hmul2(sc01, k128);
-                const __half2 sc0 = __low2half2(sc01_x128);
-                const __half2 sc1 = __high2half2(sc01_x128);
+                const uint2 lut0 = sm.fp4_lut[s0 & 0x7fu];
+                const uint2 lut1 = sm.fp4_lut[s1 & 0x7fu];
 
                 uint32_t e0[4], e1[4];
-                e2m1x8_scale_to_e4m3x8_sm89(raw0.x, sc0, e0[0], e0[1]);
-                e2m1x8_scale_to_e4m3x8_sm89(raw0.y, sc0, e0[2], e0[3]);
-                e2m1x8_scale_to_e4m3x8_sm89(raw1.x, sc1, e1[0], e1[1]);
-                e2m1x8_scale_to_e4m3x8_sm89(raw1.y, sc1, e1[2], e1[3]);
+                e2m1x8_scale_to_e4m3x8_lut_sm89(raw0.x, lut0, e0[0], e0[1]);
+                e2m1x8_scale_to_e4m3x8_lut_sm89(raw0.y, lut0, e0[2], e0[3]);
+                e2m1x8_scale_to_e4m3x8_lut_sm89(raw1.x, lut1, e1[0], e1[1]);
+                e2m1x8_scale_to_e4m3x8_lut_sm89(raw1.y, lut1, e1[2], e1[3]);
 #else
+                const __half2 sc01 =
+                    __half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(s0 | (s1 << 8)), __NV_E4M3));
                 const __half2 sc0 = __low2half2(sc01);
                 const __half2 sc1 = __high2half2(sc01);
 
@@ -5470,33 +5461,31 @@ __device__ __forceinline__ void prefill_ws_producer(const __nv_bfloat16* k_in, c
 
 #if SIPHON_SM89
     // On sm_89, decode staged NVFP4 keys (`k_stage`, swizzled with `k4_offset`) into swizzled
-    // `[64, 128]` E4M3 (`k_ring`, swizzled with `k8_offset`) across the 4 producer warps.
-    // Conflict-free LDS.128 + paired e4m3x2 scale decode + zero-IMAD subnormal-F16 decode + STS.128.
+    // `[64, 128]` E4M3 (`k_ring`, swizzled with `k8_offset`) across the 4 producer warps via the
+    // 1 KiB SMEM PRMT LUT (zero software FP8 conversions, zero HMUL2, zero branches).
     auto decode_k_128 = [&](const uint8_t* k_src, uint8_t* k_dst) {
         if constexpr (F::kFp4) {
             constexpr int kScalesAt = kPrefillKeys * kFp4HeadBytes;
-            const __half2 k128 = __halves2half2(__ushort_as_half(0x5800u), __ushort_as_half(0x5800u));
             const int row0 = p_tid >> 2;
             const int row1 = row0 + 32;
             const int chunk = p_tid & 3;
             const uint4 raw0 = *reinterpret_cast<const uint4*>(&k_src[k4_offset(row0, chunk)]);
             const uint4 raw1 = *reinterpret_cast<const uint4*>(&k_src[k4_offset(row1, chunk)]);
             if constexpr (F::kFp4Group == 32) {
-                const uint32_t s0 = k_src[kScalesAt + row0 * F::kFp4Scales + chunk];
-                const uint32_t s1 = k_src[kScalesAt + row1 * F::kFp4Scales + chunk];
-                const __half2 sc01 =
-                    __hmul2(__half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(s0 | (s1 << 8)), __NV_E4M3)), k128);
-                const __half2 sc[2] = {__low2half2(sc01), __high2half2(sc01)};
+                const uint2 lut[2] = {
+                    sm.fp4_lut[k_src[kScalesAt + row0 * F::kFp4Scales + chunk] & 0x7fu],
+                    sm.fp4_lut[k_src[kScalesAt + row1 * F::kFp4Scales + chunk] & 0x7fu],
+                };
                 const uint4 raws[2] = {raw0, raw1};
                 const int rows_k[2] = {row0, row1};
 #pragma unroll
                 for (int it = 0; it < 2; ++it) {
                     uint32_t e0, e1, e2, e3, e4, e5, e6, e7;
-                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].x, sc[it], e0, e1);
-                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].y, sc[it], e2, e3);
+                    e2m1x8_scale_to_e4m3x8_lut_sm89(raws[it].x, lut[it], e0, e1);
+                    e2m1x8_scale_to_e4m3x8_lut_sm89(raws[it].y, lut[it], e2, e3);
                     *reinterpret_cast<uint4*>(&k_dst[k8_offset(rows_k[it], 2 * chunk)]) = make_uint4(e0, e1, e2, e3);
-                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].z, sc[it], e4, e5);
-                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].w, sc[it], e6, e7);
+                    e2m1x8_scale_to_e4m3x8_lut_sm89(raws[it].z, lut[it], e4, e5);
+                    e2m1x8_scale_to_e4m3x8_lut_sm89(raws[it].w, lut[it], e6, e7);
                     *reinterpret_cast<uint4*>(&k_dst[k8_offset(rows_k[it], 2 * chunk + 1)]) =
                         make_uint4(e4, e5, e6, e7);
                 }
@@ -5507,16 +5496,14 @@ __device__ __forceinline__ void prefill_ws_producer(const __nv_bfloat16* k_in, c
                 for (int it = 0; it < 2; ++it) {
                     const uint16_t sp = *reinterpret_cast<const uint16_t*>(
                         &k_src[kScalesAt + rows_k[it] * F::kFp4Scales + 2 * chunk]);
-                    const __half2 sc01 =
-                        __hmul2(__half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(sp), __NV_E4M3)), k128);
-                    const __half2 sc0 = __low2half2(sc01);
-                    const __half2 sc1 = __high2half2(sc01);
+                    const uint2 lut0 = sm.fp4_lut[sp & 0x7fu];
+                    const uint2 lut1 = sm.fp4_lut[(sp >> 8) & 0x7fu];
                     uint32_t e0, e1, e2, e3, e4, e5, e6, e7;
-                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].x, sc0, e0, e1);
-                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].y, sc0, e2, e3);
+                    e2m1x8_scale_to_e4m3x8_lut_sm89(raws[it].x, lut0, e0, e1);
+                    e2m1x8_scale_to_e4m3x8_lut_sm89(raws[it].y, lut0, e2, e3);
                     *reinterpret_cast<uint4*>(&k_dst[k8_offset(rows_k[it], 2 * chunk)]) = make_uint4(e0, e1, e2, e3);
-                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].z, sc1, e4, e5);
-                    e2m1x8_scale_to_e4m3x8_sm89(raws[it].w, sc1, e6, e7);
+                    e2m1x8_scale_to_e4m3x8_lut_sm89(raws[it].z, lut1, e4, e5);
+                    e2m1x8_scale_to_e4m3x8_lut_sm89(raws[it].w, lut1, e6, e7);
                     *reinterpret_cast<uint4*>(&k_dst[k8_offset(rows_k[it], 2 * chunk + 1)]) =
                         make_uint4(e4, e5, e6, e7);
                 }
@@ -6965,6 +6952,22 @@ __device__ __forceinline__ void prefill_attention_ws(const __nv_bfloat16* q, con
 #endif
         }
     }
+#if SIPHON_SM89
+    if constexpr (F::kFp4) {
+        if (threadIdx.x < 128) {
+            const float magnitudes[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+            __nv_fp8_e4m3 raw_s;
+            raw_s.__x = static_cast<__nv_fp8_storage_t>(threadIdx.x);
+            const float s = threadIdx.x < 127 ? float(raw_s) : 0.f;
+            uint8_t bytes[8];
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                bytes[v] = __nv_cvt_float_to_fp8(magnitudes[v] * s, __NV_SATFINITE, __NV_E4M3);
+            }
+            sm.fp4_lut[threadIdx.x] = *reinterpret_cast<const uint2*>(bytes);
+        }
+    }
+#endif
     __syncthreads();
     if (blockIdx.x >= sm.wm[5]) {
         return;
@@ -7177,9 +7180,9 @@ prefill_attention_fp4_g32_mma(const __nv_bfloat16* q, const __nv_bfloat16* k_in,
                                           rows, slots, window, extent, input_keys, scale, rel_table_t);
 }
 #if SIPHON_SM89
-static_assert(sizeof(PrefillWsShared<Fp8MmaFormat>) <= 88064);
-static_assert(sizeof(PrefillWsShared<Fp4MmaFormat>) <= 88064);
-static_assert(sizeof(PrefillWsShared<Fp4G32MmaFormat>) <= 88064);
+static_assert(sizeof(PrefillWsShared<Fp8MmaFormat>) <= 89088);
+static_assert(sizeof(PrefillWsShared<Fp4MmaFormat>) <= 89088);
+static_assert(sizeof(PrefillWsShared<Fp4G32MmaFormat>) <= 89088);
 #else
 static_assert(sizeof(PrefillWsShared<Fp8MmaFormat>) <= 86016);
 static_assert(sizeof(PrefillWsShared<Fp4MmaFormat>) <= 86016);

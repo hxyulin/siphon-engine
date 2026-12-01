@@ -120,6 +120,14 @@ impl ExpertMatmul {
                 CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 shared_bf16,
             )?;
+            if cfg!(sm89) {
+                // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
+                // so 37-50 KiB/CTA expert GEMM kernels actually run 2 CTAs/SM instead of 1.
+                function.set_attribute(
+                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )?;
+            }
         }
         let shared_q = i32::try_from(ExpertFormat::quantized_shared_bytes())?;
         for function in gemm_q
@@ -133,6 +141,12 @@ impl ExpertMatmul {
                 CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 shared_q,
             )?;
+            if cfg!(sm89) {
+                function.set_attribute(
+                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )?;
+            }
         }
         let gemm_q8 = [
             [
@@ -167,6 +181,12 @@ impl ExpertMatmul {
                 CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 i32::try_from(ExpertFormat::fp8_shared_bytes())?,
             )?;
+            if cfg!(sm89) {
+                function.set_attribute(
+                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )?;
+            }
         }
         Ok(Self {
             group: matmul.load_function("expert_group")?,

@@ -2686,14 +2686,17 @@ depth_attention_rows(const StateT* blocks, int block_stride, const float* partia
                         __syncthreads();
                         const float row_amax =
                             quant_epilogue::warp_max(lane < kRowsWarps ? red_amax[lane] : 0.f);
-                        const float max_fp8 = paired ? 44.f : 448.f;
+                        const float max_fp8 = paired ? 44.f
+                                                     : (q_out[k] != nullptr
+                                                            ? 448.f
+                                                            : quant_epilogue::kSm89DenseFp8Max);
                         const float inv = row_amax > 0.f ? __fdiv_rn(max_fp8, row_amax) : 0.f;
                         if (t == 0) {
                             if (q_out[k] != nullptr) {
                                 q_out[k][row] =
                                     row_amax > 0.f ? __fmul_rn(row_amax, 1.f / max_fp8) : 0.f;
                             } else {
-                                reinterpret_cast<float*>(q_scl[k])[row] = row_amax / 448.f;
+                                reinterpret_cast<float*>(q_scl[k])[row] = row_amax / max_fp8;
                             }
                         }
                         uint8_t* qv = q_val[k] + size_t(row) * dst_stride;
@@ -2932,10 +2935,11 @@ message_bank_quant_gram_bf16_impl(const __nv_bfloat16* blocks, int block_stride,
     for (int i = 0; i < kC; ++i) {
         const float row_amax =
             quant_epilogue::warp_max(lane < kRowsWarps ? red_amax[i][lane] : 0.f);
-        const float inv = row_amax > 0.f ? __fdiv_rn(448.f, row_amax) : 0.f;
+        const float inv =
+            row_amax > 0.f ? __fdiv_rn(quant_epilogue::kSm89DenseFp8Max, row_amax) : 0.f;
         if (t == 0) {
             reinterpret_cast<float*>(q_scales + size_t(i) * rows * (kHidden / 32))[row] =
-                row_amax / 448.f;
+                row_amax / quant_epilogue::kSm89DenseFp8Max;
         }
         uint8_t* qv = q_values + (size_t(i) * rows + row) * kHidden;
         quant_epilogue::quantize_vec4_fp8_per_row(cand[i], inv, t / 8, lane % 8, false, qv);

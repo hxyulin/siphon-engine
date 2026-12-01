@@ -233,13 +233,18 @@ fn mxfp8_rows(x: &[bf16]) -> Vec<f64> {
 }
 
 /// `x` rows of k values as the sm_89 FP8 GEMM quantizes them, dequantized: per-row E4M3
-/// with one F32 scale (`amax / 448`) per row.
+/// scaled to `[-1.125, 1.125]` (`amax / 1.125` per row) for overflow-proof 660 TF/s F16-acc MMA.
 fn per_row_fp8_rows(x: &[bf16], k: usize) -> Vec<f64> {
+    const SM89_DENSE_MAX: f32 = 1.125;
     x.chunks_exact(k)
         .flat_map(|row| {
             let amax = row.iter().fold(0f32, |m, v| m.max(v.to_f32().abs()));
-            let scale = f64::from(amax / 448.0);
-            let inv = if amax > 0.0 { 448.0 / amax } else { 0.0 };
+            let scale = f64::from(amax / SM89_DENSE_MAX);
+            let inv = if amax > 0.0 {
+                SM89_DENSE_MAX / amax
+            } else {
+                0.0
+            };
             row.iter()
                 .map(move |v| f64::from(e4m3_value(e4m3_from_f32(v.to_f32() * inv))) * scale)
         })

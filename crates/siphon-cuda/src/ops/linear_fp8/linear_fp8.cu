@@ -623,6 +623,35 @@ __device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4], uint3
 #endif
 }
 
+#if SIPHON_SM89
+// Per-row activation quantization ceiling for sm_89 Ada FP8 dense GEMMs: 1.125f is the largest
+// E4M3 value satisfying 128 * 1.125 * 448 = 64,512 < 65,504 (F16 max), allowing an entire
+// 128-element K stage (4x m16n8k32 MMAs) to accumulate in F16 at Ada's full 660 TF/s rate with
+// a single F16->F32 promotion per stage and zero in-loop rescaling instructions.
+constexpr float kSm89DenseMax = 1.125f;
+
+__device__ __forceinline__ void mma_fp8_f16_init(uint32_t& h0, uint32_t& h1,
+                                                 const uint32_t (&a)[4], uint32_t b0,
+                                                 uint32_t b1) {
+    const uint32_t zero = 0u;
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%8};"
+        : "=r"(h0), "=r"(h1)
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(zero));
+}
+
+__device__ __forceinline__ void mma_fp8_f16_acc(uint32_t& h0, uint32_t& h1,
+                                                const uint32_t (&a)[4], uint32_t b0,
+                                                uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+        : "+r"(h0), "+r"(h1)
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif
+
 // Byte offset of 16-byte chunk `chunk` of row `row` in a [rows, 128] byte tile.
 __device__ __forceinline__ int offset(int row, int chunk) {
     return row * kBk + ((chunk ^ (row & 7)) << 4);
@@ -1380,6 +1409,34 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
 
     // For unstaged MXFP8 (64x64, keeping 49,920 B for 2 CTAs/SM), software-pipeline `sb`
     // one step ahead in registers so global scale loads overlap completely with the MMAs.
+#if SIPHON_SM89
+    uint2 sb_pipe2[kNi] = {};
+    auto prefetch_sb2 = [&](uint2 (&dst)[kNi], int step) {
+        if constexpr (kBlockScaleB && !kStageBScales) {
+            const auto* b_scales = static_cast<const uint8_t*>(p.w_scale);
+            const size_t scale_stride = size_t(k / 32);
+            const int t = lane % 4;
+#pragma unroll
+            for (int ni = 0; ni < kNi; ++ni) {
+                const int b_row0 = n0 + wn * kWarpCols + ni * 8 + 2 * t;
+                const uint32_t s0 =
+                    b_row0 < n ? __ldg(reinterpret_cast<const uint32_t*>(
+                                     b_scales + size_t(b_row0) * scale_stride + step * 4))
+                               : 0x7f7f7f7fu;
+                const uint32_t s1 =
+                    b_row0 + 1 < n ? __ldg(reinterpret_cast<const uint32_t*>(
+                                         b_scales + size_t(b_row0 + 1) * scale_stride + step * 4))
+                                   : 0x7f7f7f7fu;
+                dst[ni] = make_uint2(s0, s1);
+            }
+        }
+    };
+    if constexpr (kBlockScaleB && !kStageBScales) {
+        if (warp_active && steps > 0) {
+            prefetch_sb2(sb_pipe2, 0);
+        }
+    }
+#else
     uint32_t sb_pipe[kNi] = {};
     auto prefetch_sb = [&](uint32_t (&dst)[kNi], int step) {
         if constexpr (kBlockScaleB && !kStageBScales) {
@@ -1401,6 +1458,7 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
             prefetch_sb(sb_pipe, 0);
         }
     }
+#endif
 
     auto compute_stage = [&](int stage, int step) {
         const uint32_t base = smem0 + stage * kStage;
@@ -1412,9 +1470,6 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
         for (int mi = 0; mi < kMi; ++mi) {
             sa[mi] = scales[scale_row + 16 * mi];
         }
-#else
-        (void)step;
-#endif
         uint32_t sb[kNi] = {};
         if constexpr (kStageBScales) {
             const uint32_t* b_scales_s = reinterpret_cast<const uint32_t*>(
@@ -1434,6 +1489,31 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
                 prefetch_sb(sb_pipe, step + 1);
             }
         }
+#else
+        uint2 sb2[kNi] = {};
+        if constexpr (kStageBScales) {
+            const uint32_t* b_scales_s = reinterpret_cast<const uint32_t*>(
+                smem + stage * kStage + kStageA + kStageB + kStageScales);
+            const int t = lane % 4;
+#pragma unroll
+            for (int ni = 0; ni < kNi; ++ni) {
+                const int local_col = wn * kWarpCols + ni * 8 + 2 * t;
+                const uint2 pair = *reinterpret_cast<const uint2*>(b_scales_s + local_col);
+                sb2[ni] = make_uint2(n0 + local_col < n ? pair.x : 0x7f7f7f7fu,
+                                     n0 + local_col + 1 < n ? pair.y : 0x7f7f7f7fu);
+            }
+        } else if constexpr (kBlockScaleB) {
+#pragma unroll
+            for (int ni = 0; ni < kNi; ++ni) {
+                sb2[ni] = sb_pipe2[ni];
+            }
+            if (step + 1 < steps) {
+                prefetch_sb2(sb_pipe2, step + 1);
+            }
+        } else {
+            (void)step;
+        }
+#endif
         // Double-buffer A and B fragments across the four k32 slices so ldmatrix latency
         // hides behind the FP8 MMAs of the previous slice.
         auto load_bf = [&](uint32_t (&bf)[kNi][2], int kk_idx) {
@@ -1462,6 +1542,9 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
         };
         uint32_t bf[2][kNi][2];
         uint32_t af[2][kMi][4];
+#if SIPHON_SM89
+        uint32_t hacc[kMi][kNi][2];
+#endif
         load_bf(bf[0], 0);
         load_af(af[0], 0);
         auto run_k = [&](auto tag) {
@@ -1475,35 +1558,58 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
 #if SIPHON_SM89
             const bool active_m1 = (kMi != 2) || (m0 + wm * kWarpRows + 16 < m);
             if constexpr (kBlockScaleB) {
-                const int t = lane % 4;
 #pragma unroll
                 for (int ni = 0; ni < kNi; ++ni) {
-                    const float s_col = e8m0((sb[ni] >> (8 * kK)) & 0xffu);
-                    const float s0 = __shfl_sync(0xffffffffu, s_col, 8 * t);
-                    const float s1 = __shfl_sync(0xffffffffu, s_col, 8 * t + 4);
+                    const float s0 = e8m0((sb2[ni].x >> (8 * kK)) & 0xffu);
+                    const float s1 = e8m0((sb2[ni].y >> (8 * kK)) & 0xffu);
 #pragma unroll
                     for (int mi = 0; mi < kMi; ++mi) {
                         if (mi == 0 || active_m1) {
-                            float tmp[4] = {};
-                            mma<kK, false>(tmp, af[cur][mi], bf[cur][ni][0], bf[cur][ni][1], 0u,
-                                           0u);
-                            acc[mi][ni][0] = fmaf(tmp[0], s0, acc[mi][ni][0]);
-                            acc[mi][ni][1] = fmaf(tmp[1], s1, acc[mi][ni][1]);
-                            acc[mi][ni][2] = fmaf(tmp[2], s0, acc[mi][ni][2]);
-                            acc[mi][ni][3] = fmaf(tmp[3], s1, acc[mi][ni][3]);
+                            uint32_t h0, h1;
+                            mma_fp8_f16_init(h0, h1, af[cur][mi], bf[cur][ni][0], bf[cur][ni][1]);
+                            const float2 f0 =
+                                __half22float2(*reinterpret_cast<const __half2*>(&h0));
+                            const float2 f1 =
+                                __half22float2(*reinterpret_cast<const __half2*>(&h1));
+                            acc[mi][ni][0] = fmaf(f0.x, s0, acc[mi][ni][0]);
+                            acc[mi][ni][1] = fmaf(f0.y, s1, acc[mi][ni][1]);
+                            acc[mi][ni][2] = fmaf(f1.x, s0, acc[mi][ni][2]);
+                            acc[mi][ni][3] = fmaf(f1.y, s1, acc[mi][ni][3]);
                         }
                     }
                 }
-            } else
-#endif
-            {
+            } else {
 #pragma unroll
                 for (int mi = 0; mi < kMi; ++mi) {
-#if SIPHON_SM89
                     if (mi > 0 && !active_m1) {
                         continue;
                     }
-#endif
+#pragma unroll
+                    for (int ni = 0; ni < kNi; ++ni) {
+                        if constexpr (kK == 0) {
+                            mma_fp8_f16_init(hacc[mi][ni][0], hacc[mi][ni][1], af[cur][mi],
+                                             bf[cur][ni][0], bf[cur][ni][1]);
+                        } else {
+                            mma_fp8_f16_acc(hacc[mi][ni][0], hacc[mi][ni][1], af[cur][mi],
+                                            bf[cur][ni][0], bf[cur][ni][1]);
+                        }
+                        if constexpr (kK == 3) {
+                            const float2 f0 =
+                                __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][ni][0]));
+                            const float2 f1 =
+                                __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][ni][1]));
+                            acc[mi][ni][0] += f0.x;
+                            acc[mi][ni][1] += f0.y;
+                            acc[mi][ni][2] += f1.x;
+                            acc[mi][ni][3] += f1.y;
+                        }
+                    }
+                }
+            }
+#else
+            {
+#pragma unroll
+                for (int mi = 0; mi < kMi; ++mi) {
 #pragma unroll
                     for (int ni = 0; ni < kNi; ++ni) {
                         mma<kK, kBlockScaleB>(acc[mi][ni], af[cur][mi], bf[cur][ni][0],
@@ -1512,6 +1618,7 @@ __device__ void gemm(const Batch& b, uint8_t* smem) {
                     }
                 }
             }
+#endif
         };
         run_k(KTag<0>{});
         run_k(KTag<1>{});
@@ -1768,7 +1875,6 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
         for (int mi = 0; mi < kMi; ++mi) {
             sa[mi] = scales[scale_row + 16 * mi];
         }
-#endif
         uint32_t sb[kNi] = {};
         if constexpr (kBlockScaleB) {
             const uint32_t* b_scales_s = reinterpret_cast<const uint32_t*>(
@@ -1780,6 +1886,21 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
                 sb[ni] = n0 + local_col < n ? b_scales_s[local_col] : 0x7f7f7f7fu;
             }
         }
+#else
+        uint2 sb2[kNi] = {};
+        if constexpr (kBlockScaleB) {
+            const uint32_t* b_scales_s = reinterpret_cast<const uint32_t*>(
+                smem + stage * kStage + kStageA + kStageB + kStageScales);
+            const int t = lane % 4;
+#pragma unroll
+            for (int ni = 0; ni < kNi; ++ni) {
+                const int local_col = wn * kWarpCols + ni * 8 + 2 * t;
+                const uint2 pair = *reinterpret_cast<const uint2*>(b_scales_s + local_col);
+                sb2[ni] = make_uint2(n0 + local_col < n ? pair.x : 0x7f7f7f7fu,
+                                     n0 + local_col + 1 < n ? pair.y : 0x7f7f7f7fu);
+            }
+        }
+#endif
         auto load_bf = [&](uint32_t (&bf)[kNi][2], int kk_idx) {
 #pragma unroll
             for (int nj = 0; nj < kNi; nj += 2) {
@@ -1804,6 +1925,9 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
         };
         uint32_t bf[2][kNi][2];
         uint32_t af[2][kMi][4];
+#if SIPHON_SM89
+        uint32_t hacc[kMi][kNi][2];
+#endif
         load_bf(bf[0], 0);
         load_af(af[0], 0);
         auto run_k = [&](auto tag) {
@@ -1816,35 +1940,58 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
             }
 #if SIPHON_SM89
             if constexpr (kBlockScaleB) {
-                const int t = lane % 4;
 #pragma unroll
                 for (int ni = 0; ni < kNi; ++ni) {
-                    const float s_col = e8m0((sb[ni] >> (8 * kK)) & 0xffu);
-                    const float s0 = __shfl_sync(0xffffffffu, s_col, 8 * t);
-                    const float s1 = __shfl_sync(0xffffffffu, s_col, 8 * t + 4);
+                    const float s0 = e8m0((sb2[ni].x >> (8 * kK)) & 0xffu);
+                    const float s1 = e8m0((sb2[ni].y >> (8 * kK)) & 0xffu);
 #pragma unroll
                     for (int mi = 0; mi < kMi; ++mi) {
                         if (mi == 0 || active_m1) {
-                            float tmp[4] = {};
-                            mma<kK, false>(tmp, af[cur][mi], bf[cur][ni][0], bf[cur][ni][1], 0u,
-                                           0u);
-                            acc[mi][ni][0] = fmaf(tmp[0], s0, acc[mi][ni][0]);
-                            acc[mi][ni][1] = fmaf(tmp[1], s1, acc[mi][ni][1]);
-                            acc[mi][ni][2] = fmaf(tmp[2], s0, acc[mi][ni][2]);
-                            acc[mi][ni][3] = fmaf(tmp[3], s1, acc[mi][ni][3]);
+                            uint32_t h0, h1;
+                            mma_fp8_f16_init(h0, h1, af[cur][mi], bf[cur][ni][0], bf[cur][ni][1]);
+                            const float2 f0 =
+                                __half22float2(*reinterpret_cast<const __half2*>(&h0));
+                            const float2 f1 =
+                                __half22float2(*reinterpret_cast<const __half2*>(&h1));
+                            acc[mi][ni][0] = fmaf(f0.x, s0, acc[mi][ni][0]);
+                            acc[mi][ni][1] = fmaf(f0.y, s1, acc[mi][ni][1]);
+                            acc[mi][ni][2] = fmaf(f1.x, s0, acc[mi][ni][2]);
+                            acc[mi][ni][3] = fmaf(f1.y, s1, acc[mi][ni][3]);
                         }
                     }
                 }
-            } else
-#endif
-            {
+            } else {
 #pragma unroll
                 for (int mi = 0; mi < kMi; ++mi) {
-#if SIPHON_SM89
                     if (mi > 0 && !active_m1) {
                         continue;
                     }
-#endif
+#pragma unroll
+                    for (int ni = 0; ni < kNi; ++ni) {
+                        if constexpr (kK == 0) {
+                            mma_fp8_f16_init(hacc[mi][ni][0], hacc[mi][ni][1], af[cur][mi],
+                                             bf[cur][ni][0], bf[cur][ni][1]);
+                        } else {
+                            mma_fp8_f16_acc(hacc[mi][ni][0], hacc[mi][ni][1], af[cur][mi],
+                                            bf[cur][ni][0], bf[cur][ni][1]);
+                        }
+                        if constexpr (kK == 3) {
+                            const float2 f0 =
+                                __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][ni][0]));
+                            const float2 f1 =
+                                __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][ni][1]));
+                            acc[mi][ni][0] += f0.x;
+                            acc[mi][ni][1] += f0.y;
+                            acc[mi][ni][2] += f1.x;
+                            acc[mi][ni][3] += f1.y;
+                        }
+                    }
+                }
+            }
+#else
+            {
+#pragma unroll
+                for (int mi = 0; mi < kMi; ++mi) {
 #pragma unroll
                     for (int ni = 0; ni < kNi; ++ni) {
                         mma<kK, kBlockScaleB>(acc[mi][ni], af[cur][mi], bf[cur][ni][0],
@@ -1853,6 +2000,7 @@ __device__ void gemm_splitk(const SplitKBatch& b, uint8_t* smem) {
                     }
                 }
             }
+#endif
         };
         run_k(KTag<0>{});
         run_k(KTag<1>{});
@@ -2121,6 +2269,9 @@ __device__ void gemm_argmax(const uint8_t* weight, const float* scales, const ui
             sa[mi] = x_scales[scale_row + 16 * mi];
         }
 #endif
+#if SIPHON_SM89
+        uint32_t hacc[kMi][kNi][2];
+#endif
         auto k_step = [&]<int kK>() {
             uint32_t bf[kNi][2];
 #pragma unroll
@@ -2138,7 +2289,26 @@ __device__ void gemm_argmax(const uint8_t* weight, const float* scales, const ui
                 ldmatrix_x4(af, base + offset(a_row + mi * 16, 2 * kK + lane / 16));
 #pragma unroll
                 for (int ni = 0; ni < kNi; ++ni) {
+#if SIPHON_SM89
+                    if constexpr (kK == 0) {
+                        mma_fp8_f16_init(hacc[mi][ni][0], hacc[mi][ni][1], af, bf[ni][0],
+                                         bf[ni][1]);
+                    } else {
+                        mma_fp8_f16_acc(hacc[mi][ni][0], hacc[mi][ni][1], af, bf[ni][0], bf[ni][1]);
+                    }
+                    if constexpr (kK == 3) {
+                        const float2 f0 =
+                            __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][ni][0]));
+                        const float2 f1 =
+                            __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][ni][1]));
+                        acc[mi][ni][0] += f0.x;
+                        acc[mi][ni][1] += f0.y;
+                        acc[mi][ni][2] += f1.x;
+                        acc[mi][ni][3] += f1.y;
+                    }
+#else
                     mma<kK, false>(acc[mi][ni], af, bf[ni][0], bf[ni][1], sa[mi], 0x7f7f7f7fu);
+#endif
                 }
             }
         };
@@ -2474,8 +2644,13 @@ static __device__ __forceinline__ void quantize_row_fp8_dense(const __nv_bfloat1
         for (int offset = 16; offset >= 1; offset /= 2) {
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
         }
+#if SIPHON_SM89
+        const float s = amax / gemm8::kSm89DenseMax;
+        const float inv = amax > 0.f ? __fdiv_rn(gemm8::kSm89DenseMax, amax) : 0.f;
+#else
         const float s = amax / kE4m3Max;
         const float inv = amax > 0.f ? __fdiv_rn(kE4m3Max, amax) : 0.f;
+#endif
         if (lane == 0) {
             reinterpret_cast<float*>(scales)[row] = s;
         }
@@ -2503,8 +2678,13 @@ static __device__ __forceinline__ void quantize_row_fp8_dense(const __nv_bfloat1
     for (int offset = 16; offset >= 1; offset /= 2) {
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
     }
+#if SIPHON_SM89
+    const float s = amax / gemm8::kSm89DenseMax;
+    const float inv = amax > 0.f ? __fdiv_rn(gemm8::kSm89DenseMax, amax) : 0.f;
+#else
     const float s = amax / kE4m3Max;
     const float inv = amax > 0.f ? __fdiv_rn(kE4m3Max, amax) : 0.f;
+#endif
     if (lane == 0) {
         reinterpret_cast<float*>(scales)[row] = s;
     }

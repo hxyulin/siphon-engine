@@ -2440,10 +2440,10 @@ message_gate_norm_rows_3_impl(const gate_out3::GateNorm3Args& args) {
         __syncthreads();
         const float row_amax =
             quant_epilogue::warp_max(lane < kGateWarps ? warp_maxs[lane] : 0.f);
-        const float max_fp8 = paired ? 44.f : 448.f;
+        const float max_fp8 = paired ? 44.f : quant_epilogue::kSm89DenseFp8Max;
         const float inv = row_amax > 0.f ? __fdiv_rn(max_fp8, row_amax) : 0.f;
         if (t == 0) {
-            reinterpret_cast<float*>(args.g[s].q_scales)[row] = row_amax / 448.f;
+            reinterpret_cast<float*>(args.g[s].q_scales)[row] = row_amax / max_fp8;
         }
         quant_epilogue::quantize_vec4_fp8_per_row(qa, inv, t / 8, lane % 8, paired, qv);
         quant_epilogue::quantize_vec4_fp8_per_row(qb, inv, 36 + t / 8, lane % 8, paired, qv);
@@ -2578,13 +2578,14 @@ message_gate_norm_quant_rows_impl(const StateT* out, const __nv_bfloat16* __rest
         __syncthreads();
         const float row_amax =
             quant_epilogue::warp_max(lane < kGateWarps ? warp_maxs[lane] : 0.f);
-        const float max_fp8 = paired ? 44.f : 448.f;
+        const float max_fp8 =
+            paired ? 44.f : (q_outer != nullptr ? 448.f : quant_epilogue::kSm89DenseFp8Max);
         const float inv = row_amax > 0.f ? __fdiv_rn(max_fp8, row_amax) : 0.f;
         if (t == 0) {
             if (q_outer != nullptr) {
                 q_outer[row] = row_amax > 0.f ? __fmul_rn(row_amax, 1.f / max_fp8) : 0.f;
             } else {
-                reinterpret_cast<float*>(q_scales)[row] = row_amax / 448.f;
+                reinterpret_cast<float*>(q_scales)[row] = row_amax / max_fp8;
             }
         }
         quant_epilogue::quantize_vec4_fp8_per_row(qa, inv, t / 8, lane % 8, paired, qv);

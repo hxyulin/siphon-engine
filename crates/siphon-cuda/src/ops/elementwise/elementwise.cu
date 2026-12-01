@@ -140,9 +140,9 @@ attention_gate_quant_mxfp8(const __nv_bfloat16* attn, const __nv_bfloat16* gate,
     }
     __syncthreads();
     const float row_amax = quant_epilogue::warp_max(lane < kWarps ? warp_maxs[lane] : 0.f);
-    const float inv = row_amax > 0.f ? __fdiv_rn(448.f, row_amax) : 0.f;
+    const float inv = row_amax > 0.f ? __fdiv_rn(quant_epilogue::kSm89DenseFp8Max, row_amax) : 0.f;
     if (t == 0) {
-        reinterpret_cast<float*>(scales)[row] = row_amax / 448.f;
+        reinterpret_cast<float*>(scales)[row] = row_amax / quant_epilogue::kSm89DenseFp8Max;
     }
     const uint32_t w0 =
         uint32_t(__nv_cvt_float2_to_fp8x2(make_float2(y[0] * inv, y[1] * inv), __NV_SATFINITE,

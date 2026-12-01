@@ -111,7 +111,7 @@ const PREFILL_SHARED_BYTES: u32 = 84_432;
 /// Dynamic shared memory of a warp-specialized prefill block (4-stage FP4 or 3-stage FP8
 /// K/VT ring on `sm_120a`; 3-stage E4M3 K/VT ring plus 2-stage raw K/V staging on `sm_89`),
 /// checked against `PrefillWsShared`'s `static_assert`s.
-const PREFILL_WS_SHARED_BYTES: u32 = if cfg!(sm89) { 88_064 } else { 86_016 };
+const PREFILL_WS_SHARED_BYTES: u32 = if cfg!(sm89) { 89_088 } else { 86_016 };
 /// Maximum global `block_m` blocks across up to `BATCH_ROWS` packed slices totaling at most
 /// `MAX_PREFILL_ROWS` rows (`kPrefillPackedMaxBlocks` in `attention.cu`).
 pub const PREFILL_PACKED_MAX_BLOCKS: usize = 192;
