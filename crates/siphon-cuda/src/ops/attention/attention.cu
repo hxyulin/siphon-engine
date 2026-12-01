@@ -5886,6 +5886,7 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
     unsigned wave_rem = sm.wm[1];
     PrefillSegment seg = wave_rem > 0u ? sched.wave_seg(0) : sched.segment_at(sched.my_begin);
     load_q(seg);
+    bool stagger_ready = true;
 #endif
     int stage = 0;
     unsigned phase = 0u;
@@ -6277,14 +6278,30 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
         } else {
             for (unsigned t = seg.t_begin; t < t_fast_end; ++t) {
                 ws_tile_ready_wait(sm.tile_ready, stage, phase, wg);
+#if SIPHON_SM89
                 if (t == seg.t_begin && wg == 1) {
                     bar_sync<1, kCThreads>();
                 }
+#else
+                const bool do_fast_stagger = (t == seg.t_begin) && stagger_ready;
+                if (do_fast_stagger && wg == 1) {
+                    bar_sync<1, kCThreads>();
+                }
+#endif
                 float s[kPrefillKeys / 8][4] = {};
                 run_qk(s, stage);
+#if SIPHON_SM89
                 if (t == seg.t_begin && wg == 0) {
                     bar_arrive<1, kCThreads>();
                 }
+#else
+                if (do_fast_stagger) {
+                    if (wg == 0) {
+                        bar_arrive<1, kCThreads>();
+                    }
+                    stagger_ready = false;
+                }
+#endif
                 float mx0 = row_max8(s, 0);
                 float mx1 = row_max8(s, 1);
                 mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
@@ -6432,6 +6449,9 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
             }
             if (t_fast_end > seg.t_begin) {
                 bar_sync<0, kCThreads>();
+#if !SIPHON_SM89
+                stagger_ready = true;
+#endif
             }
         }
 
@@ -6449,6 +6469,11 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
             if (t == t_fast_end && t_fast_end == seg.t_begin && wg == 1) {
                 bar_sync<1, kCThreads>();
             }
+#else
+            const bool do_tail_stagger = (t == t_fast_end) && stagger_ready;
+            if (do_tail_stagger && wg == 1) {
+                bar_sync<1, kCThreads>();
+            }
 #endif
             float s[kPrefillKeys / 8][4] = {};
             run_qk(s, stage);
@@ -6457,6 +6482,12 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                 bar_arrive<1, kCThreads>();
             }
 #else
+            if (do_tail_stagger) {
+                if (wg == 0) {
+                    bar_arrive<1, kCThreads>();
+                }
+                stagger_ready = false;
+            }
             if (last_tile && has_next) {
                 load_q(next_seg);
             }
@@ -6798,6 +6829,9 @@ __device__ __forceinline__ void prefill_ws_consumer(const __nv_bfloat16* q, cons
                 }
             }
             bar_sync<0, kCThreads>();
+#if !SIPHON_SM89
+            stagger_ready = true;
+#endif
             if (!combine) {
                 if (!has_next) {
                     break;

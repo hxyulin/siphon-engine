@@ -1539,24 +1539,39 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
 #if SIPHON_SM89
     const uint8_t* weight_src[2];
     int weight_bytes[2];
-#endif
     const uint8_t* input_src[2];
     int input_bytes[2];
     uint32_t input_load_mask = 0u;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int row = tid / 4 + 64 * i;
-#if SIPHON_SM89
         const bool valid = n0 + row < n;
         weight_bytes[i] = valid ? 16 : 0;
         weight_src[i] = weight + (size_t(expert) * n + n0 + (valid ? row : 0)) * row_bytes +
                         copy_unit * 16;
-#endif
         input_src[i] = xq + size_t(input_of(row)) * row_bytes + copy_unit * 16;
         input_bytes[i] = row < count ? 16 : 0;
         input_load_mask |= uint32_t(row < active_pairs) << i;
     }
     const bool scale_load = tid < kTileN ? (n0 + tid < n) : (tid - kTileN < active_pairs);
+#else
+    // Pack input byte-offsets (32-bit; max buffer is 32,768 pairs * 2,304 B = 75 MiB << 4 GiB)
+    // and load/valid/scale flags into a single register, adding the loop-variant offset in 32-bit
+    // so ptxas avoids hoisting 64-bit input pointers across the K-loop.
+    uint32_t input_off[2];
+    uint32_t copy_mask = 0u;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int row = tid / 4 + 64 * i;
+        input_off[i] = uint32_t(size_t(input_of(row)) * row_bytes + size_t(copy_unit * 16));
+        copy_mask |= uint32_t(row < count) << i;
+        copy_mask |= uint32_t(row < active_pairs) << (2 + i);
+    }
+    const bool scale_load_flag = tid < kTileN ? (n0 + tid < n) : (tid - kTileN < active_pairs);
+    copy_mask |= uint32_t(scale_load_flag) << 4;
+    copy_mask |= uint32_t(scale_vec16) << 5;
+    copy_mask |= uint32_t(scale_vec8) << 6;
+#endif
     const uint8_t* scale_src =
         tid < kTileN
             ? scales + (size_t(expert) * n + n0 + (n0 + tid < n ? tid : 0)) * scale_row_bytes
@@ -1574,14 +1589,14 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
 
     auto load_xs = [&](int index, int x_stage) {
         const int step = index * kQStageSteps;
-        if (scale_load) {
+        if ((copy_mask >> 4) & 1u) {
             uint8_t* slot_row =
                 slots + step / F::kSlotSteps % kQSlots * (kQRows * kQSlotRow) + tid * kQSlotRow;
-            if (scale_vec16) {
+            if ((copy_mask >> 5) & 1u) {
                 if (step % 4 == 0) {
                     cp_async16(slot_row, scale_src + (step / 4) * 16, 16);
                 }
-            } else if (scale_vec8) {
+            } else if ((copy_mask >> 6) & 1u) {
                 if (step % 8 == 0) {
                     cp_async_small<8>(slot_row + (step % 16 / 8) * 8,
                                       scale_src + (step / 8) * 8);
@@ -1593,15 +1608,16 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
             }
         }
         uint8_t* const xbase = smem + kQXBase + x_stage * kQXStageBytes;
-        const int offset = index * kQRowBytes;
+        const uint32_t offset = uint32_t(index * kQRowBytes);
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            if ((input_load_mask >> i) & 1u) {
+            if ((copy_mask >> (2 + i)) & 1u) {
+                const uint8_t* const src = xq + size_t(input_off[i] + offset);
+                const int bytes = ((copy_mask >> i) & 1u) ? 16 : 0;
                 if constexpr (kCombine || kCombineF16) {
-                    cp_async16_evict_first(xbase + dst0 + i * 4096, input_src[i] + offset,
-                                           input_bytes[i]);
+                    cp_async16_evict_first(xbase + dst0 + i * 4096, src, bytes);
                 } else {
-                    cp_async16(xbase + dst0 + i * 4096, input_src[i] + offset, input_bytes[i]);
+                    cp_async16(xbase + dst0 + i * 4096, src, bytes);
                 }
             }
         }
@@ -1874,13 +1890,26 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
     __syncthreads();
 
     __nv_bfloat16* staged = reinterpret_cast<__nv_bfloat16*>(smem);
+    // Reload tile metadata and thread coordinates in the epilogue (matching `expert_gemm_q8`)
+    // so they are dead during the K-loop and `expert_gemm_q_nvfp4_*` stay spill-free / minimal.
+    const int4 ep_tile = tiles[blockIdx.y];
+    const int ep_expert = ep_tile.x;
+    const int ep_start = ep_tile.y;
+    const int ep_count = ep_tile.z;
+    const int ep_tid = int(threadIdx.x);
+    const int ep_lane = ep_tid % 32;
+    const int ep_warp = ep_tid / 32;
+    const int ep_g = ep_lane / 4;
+    const int ep_t = ep_lane % 4;
+    const int ep_col0 = ep_warp % 4 * 32;
+    const int ep_pair0 = ep_warp / 4 * 64;
     float w_scale = 1.f;
     if constexpr (kFp4) {
-        w_scale = __fdiv_rn(global_scale[expert], kNvfp4ScaleEnc);
+        w_scale = __fdiv_rn(global_scale[ep_expert], kNvfp4ScaleEnc);
     }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const int pair = pair0 + j * 8 + 2 * t;
+        const int pair = ep_pair0 + j * 8 + 2 * ep_t;
         float s0 = 1.f;
         float s1 = 1.f;
         if constexpr (kFp4) {
@@ -1895,7 +1924,7 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
 #endif
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const int col = col0 + 16 * i + g;
+            const int col = ep_col0 + 16 * i + ep_g;
             staged[pair * kOutStride + col] = __float2bfloat16(acc[i][j][0] * s0);
             staged[(pair + 1) * kOutStride + col] = __float2bfloat16(acc[i][j][1] * s1);
             staged[pair * kOutStride + col + 8] = __float2bfloat16(acc[i][j][2] * s0);
@@ -1904,15 +1933,16 @@ __device__ void expert_gemm_q(const uint8_t* __restrict__ xq, const uint8_t* __r
     }
     __syncthreads();
     if constexpr (kQuantOut) {
-        write_tile_swiglu_quant<kFp4, false>(staged, out_val, out_scl, out_outer, perm + start,
-                                             count, n, n0, gate_softcap, up_softcap);
+        write_tile_swiglu_quant<kFp4, false>(staged, out_val, out_scl, out_outer, perm + ep_start,
+                                             ep_count, n, n0, gate_softcap, up_softcap);
     } else if constexpr (kCombineF16) {
-        write_tile_combine_f16(staged, reinterpret_cast<__half*>(out), router_weights, perm + start,
-                               count, n, n0);
+        write_tile_combine_f16(staged, reinterpret_cast<__half*>(out), router_weights,
+                               perm + ep_start, ep_count, n, n0);
     } else if constexpr (kCombine) {
-        write_tile_combine(staged, out_f32, router_weights, perm + start, count, n, n0);
+        write_tile_combine(staged, out_f32, router_weights, perm + ep_start, ep_count, n, n0);
     } else {
-        write_tile<kSwiglu>(staged, out, perm + start, count, n, n0, gate_softcap, up_softcap);
+        write_tile<kSwiglu>(staged, out, perm + ep_start, ep_count, n, n0, gate_softcap,
+                            up_softcap);
     }
 }
 

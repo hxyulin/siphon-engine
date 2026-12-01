@@ -104,33 +104,24 @@ struct Geometry {
                   "4-bit offset scales align to cp.async");
 };
 
-// 16-byte vectors per ring slot: 16 rows of the larger stage, w13's (2,048 B). On sm_120a
-// block scales stream directly from global memory into registers, keeping 3 slots x 4 warps
-// at exactly 24 KiB/block so 4 blocks (16 warps, 33.3% occupancy) fit in 99 KiB smem. On
-// sm_89, block scales ride in shared memory via L2::evict_first `cp.async` so they never
-// stall on unpipelined per-stage `ld.global` or evict dense weights/KV cache from the 72 MiB
-// L2: 4-bit offset scales (`kScale4`, 16 * 72 = 1,152 B contiguous per tile) load once in
-// stage 0 into a tail buffer after `kRing` weight-only slots; 8-bit NVFP4 and MXFP8 scales
-// ride per slot (+16 uint4 = 256 B per slot).
+// 16-byte vectors per ring slot: 16 rows of the larger stage, w13's (2,048 B). Block scales
+// ride in shared memory via L2::evict_first `cp.async` on both sm_89 and sm_120a so they never
+// stall on unpipelined per-stage `ld.global` or evict dense weights/KV cache from L2: 4-bit
+// offset scales (`kScale4`, 16 * 72 = 1,152 B contiguous per tile) load once in stage 0 into a
+// tail buffer after `kRing` weight-only slots (29,184 B/block -> 3 blocks/SM in 100 KiB smem);
+// 8-bit NVFP4 and MXFP8 scales ride per slot (+16 uint4 = 256 B per slot, 27,648 B/block ->
+// 3 blocks/SM in 100 KiB smem).
 constexpr int kSlotWeightVecs = 16 * kStageBytes / 16;
-constexpr int kSlotVecs = SIPHON_SM89 ? (kSlotWeightVecs + 16) : kSlotWeightVecs;
+constexpr int kSlotVecs = kSlotWeightVecs + 16;
 constexpr int kTileScaleVecs = 16 * (kK13 / 32) / 16;
 
 template <bool kScale4>
 __device__ constexpr bool use_smem_scale4() {
-#if SIPHON_SM89
     return kScale4;
-#else
-    return false;
-#endif
 }
 
 __device__ constexpr bool use_smem_scales_slot() {
-#if SIPHON_SM89
     return true;
-#else
-    return false;
-#endif
 }
 
 template <bool kScale4, int kRing>
@@ -2417,12 +2408,14 @@ EXPERT_MLP_ROWS_WIDE64_S4(expert_mlp_rows_wide64_nvfp4_s4_3, 3, 2)
 EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_3, 3, 3)
 EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_4, 4, 2)
 #else
-EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_nvfp4_3, true, 3, 4)
-EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_mxfp8_3, false, 3, 4)
+// On sm_120a with SMEM scale rings (27.6-29.2 KiB/block), SMEM fits 3 CTAs/SM (168-reg
+// budget), which also eliminates `wide_nvfp4_s4_3`'s 16 B stack spill under MIN_BLOCKS=4.
+EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_nvfp4_3, true, 3, 3)
+EXPERT_MLP_ROWS_WIDE(expert_mlp_rows_wide_mxfp8_3, false, 3, 3)
 EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_nvfp4_3, true, 3, 3)
 EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_mxfp8_3, false, 3, 3)
 EXPERT_MLP_ROWS_WIDE64_S4(expert_mlp_rows_wide64_nvfp4_s4_3, 3, 3)
-EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_3, 3, 4)
+EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_3, 3, 3)
 EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_4, 4, 2)
 #endif
 

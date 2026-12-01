@@ -54,28 +54,18 @@ const WARPS: usize = 4;
 /// active), and the 3-slot ring for `m >= 4` (3 blocks/SM on `sm_89`, 4 blocks/SM on `sm_120a`).
 const RINGS: [usize; 2] = [3, 4];
 const DEEP_RING_ROWS: usize = 3;
-/// Dynamic shared memory per block for `nvfp4` (8-bit scales) and `mxfp8`:
-/// - `sm_120a`: `kWarps` warps of `ring` weight-only slots (`16 * 128 B`), fitting 4 blocks/SM
-///   at `ring = 3` (`24 KiB`).
-/// - `sm_89`: `kWarps` warps of `ring` slots with per-slot scales (`16 * (128 + 16) B`) loaded
-///   via `cp.async.ca.L2::evict_first`, avoiding unpipelined per-stage `ld.global` stalls and
-///   L2 cache eviction.
+/// Dynamic shared memory per block for `nvfp4` (8-bit scales) and `mxfp8`: `kWarps` warps of
+/// `ring` slots with per-slot scales (`16 * (128 + 16) B`) loaded via `cp.async.ca.L2::evict_first`,
+/// avoiding unpipelined per-stage `ld.global` stalls and L2 cache eviction (`27,648 B` at `ring = 3`,
+/// fitting 3 blocks/SM in 100 KiB SMEM on both `sm_89` and `sm_120a`).
 const fn smem(ring: usize) -> usize {
-    if cfg!(sm89) {
-        WARPS * ring * 16 * (128 + 16)
-    } else {
-        WARPS * ring * 16 * 128
-    }
+    WARPS * ring * 16 * (128 + 16)
 }
-/// Dynamic shared memory per block for 4-bit offset scales (`nvfp4_s4`): on `sm_89`, each
-/// warp adds a contiguous `16 * 72 B` tile-scale buffer loaded once in stage 0 via coalesced
-/// `cp.async.cg.L2::evict_first`; on `sm_120a`, scales stream into registers so it matches [`smem`].
+/// Dynamic shared memory per block for 4-bit offset scales (`nvfp4_s4`): each warp adds a
+/// contiguous `16 * 72 B` tile-scale buffer loaded once in stage 0 via coalesced
+/// `cp.async.cg.L2::evict_first` (`29,184 B` at `ring = 3`, fitting 3 blocks/SM in 100 KiB SMEM).
 const fn smem_s4(ring: usize) -> usize {
-    if cfg!(sm89) {
-        WARPS * (ring * 16 * 128 + 16 * 72)
-    } else {
-        WARPS * ring * 16 * 128
-    }
+    WARPS * (ring * 16 * 128 + 16 * 72)
 }
 /// Dynamic shared memory per block for MXFP6 (lo4 128 B + hi2 64 B + scales 16 B per row).
 const fn smem_mxfp6(ring: usize) -> usize {
@@ -159,9 +149,10 @@ impl ExpertsRows {
                 CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 i32::try_from(smem)?,
             )?;
-            if cfg!(sm89) && smem > 20_480 {
-                // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
-                // so 27-29 KiB/CTA kernels run 3 CTAs/SM (85.5 KiB) without carveout throttling.
+            if smem > 20_480 {
+                // On 100 KiB SMEM/SM GPUs (sm_89 and sm_120a, 64 KiB default carveout), prefer
+                // 100% SMEM carveout so 27-29 KiB/CTA kernels run 3 CTAs/SM without carveout
+                // throttling.
                 function.set_attribute(
                     CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
                     100,
