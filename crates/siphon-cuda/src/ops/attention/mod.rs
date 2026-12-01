@@ -1040,7 +1040,7 @@ fn splits(sms: u32, slots: usize, min_slots: usize) -> u32 {
 }
 
 /// Splits for the all-8-KV-heads contiguous NVFP4 decode kernel: `sms` blocks (1 CTA/SM,
-/// 8 warps/SM, 3-stage pipelining), leaving headroom on every SM so `prefetch_l2_paced`
+/// 8 warps/SM, 2-stage pipelining), leaving headroom on every SM so `prefetch_l2_paced`
 /// never stalls a block into a second wave.
 fn wide_splits(sms: u32, slots: usize) -> u32 {
     let max_splits = (sms as usize).clamp(1, MAX_WIDE_SPLITS);
@@ -1398,10 +1398,19 @@ impl Attention {
         }
         let decode_step_fp4 = module.load_function("decode_step_fp4")?;
         let decode_step_fp4_g32 = module.load_function("decode_step_fp4_g32")?;
+        let decode_step_fp4_wide = rows_function("decode_step_fp4_wide", WIDE_SHARED_BYTES[0])?;
+        let decode_step_fp4_g32_wide =
+            rows_function("decode_step_fp4_g32_wide", WIDE_SHARED_BYTES[1])?;
         if cfg!(sm89) {
-            // On sm_89, DecodeShared<Fp4*> uses a 3-stage ring (~32-34 KiB/blk); prefer
-            // the 100 KB SMEM carveout so 2 blocks/SM always remain resident.
-            for f in [&decode_step_fp4, &decode_step_fp4_g32] {
+            // On sm_89, DecodeShared<Fp4*> and DecodeWideShared<Fp4*> need 40-44 KiB/blk;
+            // prefer the 100 KB SMEM carveout so 2 blocks/SM stay resident and co-schedule
+            // cleanly with `prefetch_l2_paced`.
+            for f in [
+                &decode_step_fp4,
+                &decode_step_fp4_g32,
+                &decode_step_fp4_wide,
+                &decode_step_fp4_g32_wide,
+            ] {
                 f.set_attribute(
                     CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
                     100,
@@ -1422,11 +1431,8 @@ impl Attention {
             decode_step_fp8: module.load_function("decode_step_fp8")?,
             decode_step_fp4,
             decode_step_fp4_g32,
-            decode_step_fp4_wide: rows_function("decode_step_fp4_wide", WIDE_SHARED_BYTES[0])?,
-            decode_step_fp4_g32_wide: rows_function(
-                "decode_step_fp4_g32_wide",
-                WIDE_SHARED_BYTES[1],
-            )?,
+            decode_step_fp4_wide,
+            decode_step_fp4_g32_wide,
             decode_combine_wide: module.load_function("decode_combine_wide")?,
             kv_append_rows_fp4: module.load_function("kv_append_rows_fp4")?,
             kv_append_rows_fp4_g32: module.load_function("kv_append_rows_fp4_g32")?,

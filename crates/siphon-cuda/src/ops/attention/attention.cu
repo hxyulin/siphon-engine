@@ -334,7 +334,7 @@ __device__ __forceinline__ float2 f16x2_to_f32x2_m112(uint32_t u) {
 // PRMT magnitude LUT + pure bit-shifts, skipping F16 sign insertion/re-extraction and
 // eliminating all F2F.F32.F16 instructions in decode_step_fp4[_g32].
 __device__ __forceinline__ float2 e2m1x2_to_f32x2_m112_sm89(uint32_t byte) {
-    const uint32_t select = ((byte & 0x7u) << 4) | ((byte & 0x70u) << 8);
+    const uint32_t select = ((byte & 0x77u) * 0x110u) & 0x7070u;
     uint32_t h;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(select));
     const uint32_t lo = ((h & 0xffffu) << 13) | ((byte & 0x8u) << 28);
@@ -2061,6 +2061,26 @@ __device__ __forceinline__ void load_tile_wide(uint8_t* dst_k, uint8_t* dst_v, c
     const size_t base = size_t(first) * kRowBytes;
     const unsigned live_rows = first < end ? min(end - first, unsigned(kWideTile)) : 0u;
     if (live_rows == unsigned(kWideTile)) {
+#if SIPHON_SM89
+#pragma unroll
+        for (int c = threadIdx.x; c < kTotalChunks; c += kWideThreads) {
+            const size_t off = base + size_t(c) * 16;
+            if (evict_first) {
+                copy_async16_evict(dst_k + c * 16, k_cache + off, true, policy);
+            } else {
+                copy_async16(dst_k + c * 16, k_cache + off, true);
+            }
+        }
+#pragma unroll
+        for (int c = threadIdx.x; c < kTotalChunks; c += kWideThreads) {
+            const size_t off = base + size_t(c) * 16;
+            if (evict_first) {
+                copy_async16_evict(dst_v + c * 16, v_cache + off, true, policy);
+            } else {
+                copy_async16(dst_v + c * 16, v_cache + off, true);
+            }
+        }
+#else
 #pragma unroll
         for (int c = threadIdx.x; c < kTotalChunks; c += kWideThreads) {
             const size_t off = base + size_t(c) * 16;
@@ -2072,6 +2092,7 @@ __device__ __forceinline__ void load_tile_wide(uint8_t* dst_k, uint8_t* dst_v, c
                 copy_async16(dst_v + c * 16, v_cache + off, true);
             }
         }
+#endif
     } else {
         const int valid_chunks = int(live_rows) * kRowChunks;
 #pragma unroll
@@ -2175,6 +2196,43 @@ __device__ __forceinline__ void decode_step_wide(
     const float tau = log_scale ? log_scale_tau(position, alpha, n_floor) : 1.f;
     const auto scaled = [&](float x) { return log_scale ? conv_step::round_bf16(__fmul_rn(x, tau)) : x; };
 
+#if SIPHON_SM89
+    // Each warp computes its 3 query heads into `sm.q_tmp[warp]` and packs them as F16x2
+    // fragments `qf[8][2]` (16 regs/thread vs 48 for F32 `qs`) for Ada's F16 Tensor Core
+    // `decode_mma_f16` (`m16n8k16` -> F32).
+    const int g_mma = lane >> 2;
+    const int t_mma = lane & 3;
+    uint32_t qf[kHeadDim / 16][2] = {};
+#pragma unroll
+    for (int h = 0; h < kGroup; ++h) {
+        const uint2 q_raw_h = *reinterpret_cast<const uint2*>(q_raw + (head0 + h) * kHeadDim + lane * 4);
+        float s[4];
+        float sc[4];
+        unpack_bf16x4(q_raw_h, s);
+        unpack_bf16x4(q_scale_raw[h], sc);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s[i] = __fmul_rn(s[i], sc[i]);
+        }
+        const float factor = l2_clip_factor(l2_sum_128(s), qk_threshold);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            sm.q_tmp[warp][lane * 4 + i] = scale * scaled(conv_step::round_bf16(__fmul_rn(s[i], factor)));
+        }
+        __syncwarp();
+        if (g_mma == h) {
+#pragma unroll
+            for (int ks = 0; ks < kHeadDim / 16; ++ks) {
+                const int d0 = ks * 16 + 2 * t_mma;
+                const __half2 h0 = __floats2half2_rn(sm.q_tmp[warp][d0], sm.q_tmp[warp][d0 + 1]);
+                const __half2 h1 = __floats2half2_rn(sm.q_tmp[warp][d0 + 8], sm.q_tmp[warp][d0 + 9]);
+                qf[ks][0] = *reinterpret_cast<const uint32_t*>(&h0);
+                qf[ks][1] = *reinterpret_cast<const uint32_t*>(&h1);
+            }
+        }
+        __syncwarp();
+    }
+#else
     // Each warp computes its 3 query heads and distributes dims 16*g..16*g+15 (g = lane & 7)
     // into `qs[3][16]`, pre-scaled by 2^+56 for zero-F2F bit-shift E2M1 decoding.
     const int g = lane & 7;
@@ -2203,6 +2261,7 @@ __device__ __forceinline__ void decode_step_wide(
         }
         __syncwarp();
     }
+#endif
 
     // Relative state of the 3 heads of this warp (lanes 0..2).
     if (lane < kGroup) {
@@ -2350,7 +2409,11 @@ __device__ __forceinline__ void decode_step_wide(
     const auto tile_may_have_bias = [&](unsigned tile_first) {
         return window != 0 || newest < extent || tile_first + unsigned(kWideTile) > newest - extent;
     };
+#if SIPHON_SM89
+    const int my_key = lane;
+#else
     const int my_key = 4 * g + kl;
+#endif
 
     for (int t = 0; t < tiles; ++t) {
         const int stage = t & 1;
@@ -2366,43 +2429,94 @@ __device__ __forceinline__ void decode_step_wide(
                               evict_first);
         }
 
-        // 1. Warp-local Q.K over kWideTile = 32 keys (8 iterations x 4 keys -> 1 key/lane).
+        // 1. Warp-local Q.K over kWideTile = 32 keys (-> 1 key/lane in `key_score`).
         float key_score[kGroup];
+        const uint8_t* k_tile = sm.k[stage];
+#if SIPHON_SM89
+        const int sh = 8 * t_mma;
+        float tot[2][4] = {};
+#pragma unroll
+        for (int rt = 0; rt < kWideTile / 16; ++rt) {
+            const int r0 = rt * 16 + g_mma;
+            const int r1 = r0 + 8;
+            const uint8_t* row0 = k_tile + r0 * kRowBytes;
+            const uint8_t* row1 = k_tile + r1 * kRowBytes;
+#pragma unroll
+            for (int sg = 0; sg < kHeadDim / 32; ++sg) {
+                const uint4 v0 = *reinterpret_cast<const uint4*>(row0 + warp * kFp4HeadBytes + sg * 16);
+                const uint4 v1 = *reinterpret_cast<const uint4*>(row1 + warp * kFp4HeadBytes + sg * 16);
+                if constexpr (F::kFp4Group == 32) {
+                    float acc[4] = {};
+                    decode_mma_f16(acc, e2m1x2_to_f16x2_fast_sm89(v0.x >> sh), e2m1x2_to_f16x2_fast_sm89(v1.x >> sh),
+                                   e2m1x2_to_f16x2_fast_sm89(v0.y >> sh), e2m1x2_to_f16x2_fast_sm89(v1.y >> sh),
+                                   qf[2 * sg][0], qf[2 * sg][1]);
+                    decode_mma_f16(acc, e2m1x2_to_f16x2_fast_sm89(v0.z >> sh), e2m1x2_to_f16x2_fast_sm89(v1.z >> sh),
+                                   e2m1x2_to_f16x2_fast_sm89(v0.w >> sh), e2m1x2_to_f16x2_fast_sm89(v1.w >> sh),
+                                   qf[2 * sg + 1][0], qf[2 * sg + 1][1]);
+                    if (t_mma < 2) {
+                        const uint32_t s_pair =
+                            uint32_t(row0[kFp4Data + warp * F::kFp4Scales + sg]) |
+                            (uint32_t(row1[kFp4Data + warp * F::kFp4Scales + sg]) << 8);
+                        const float2 sf = e4m3x2_to_f32x2_scaled_sm89<0>(s_pair);
+                        tot[rt][0] = fmaf(acc[0], sf.x, tot[rt][0]);
+                        tot[rt][1] = fmaf(acc[1], sf.x, tot[rt][1]);
+                        tot[rt][2] = fmaf(acc[2], sf.y, tot[rt][2]);
+                        tot[rt][3] = fmaf(acc[3], sf.y, tot[rt][3]);
+                    }
+                } else {
+                    float acc0[4] = {};
+                    float acc1[4] = {};
+                    decode_mma_f16(acc0, e2m1x2_to_f16x2_fast_sm89(v0.x >> sh), e2m1x2_to_f16x2_fast_sm89(v1.x >> sh),
+                                   e2m1x2_to_f16x2_fast_sm89(v0.y >> sh), e2m1x2_to_f16x2_fast_sm89(v1.y >> sh),
+                                   qf[2 * sg][0], qf[2 * sg][1]);
+                    decode_mma_f16(acc1, e2m1x2_to_f16x2_fast_sm89(v0.z >> sh), e2m1x2_to_f16x2_fast_sm89(v1.z >> sh),
+                                   e2m1x2_to_f16x2_fast_sm89(v0.w >> sh), e2m1x2_to_f16x2_fast_sm89(v1.w >> sh),
+                                   qf[2 * sg + 1][0], qf[2 * sg + 1][1]);
+                    if (t_mma < 2) {
+                        const uint8_t* sc0 = row0 + kFp4Data + warp * F::kFp4Scales + 2 * sg;
+                        const uint8_t* sc1 = row1 + kFp4Data + warp * F::kFp4Scales + 2 * sg;
+                        const float2 f0 = e4m3x2_to_f32x2_scaled_sm89<0>(uint32_t(sc0[0]) | (uint32_t(sc0[1]) << 8));
+                        const float2 f1 = e4m3x2_to_f32x2_scaled_sm89<0>(uint32_t(sc1[0]) | (uint32_t(sc1[1]) << 8));
+                        tot[rt][0] = fmaf(acc0[0], f0.x, fmaf(acc1[0], f0.y, tot[rt][0]));
+                        tot[rt][1] = fmaf(acc0[1], f0.x, fmaf(acc1[1], f0.y, tot[rt][1]));
+                        tot[rt][2] = fmaf(acc0[2], f1.x, fmaf(acc1[2], f1.y, tot[rt][2]));
+                        tot[rt][3] = fmaf(acc0[3], f1.x, fmaf(acc1[3], f1.y, tot[rt][3]));
+                    }
+                }
+            }
+        }
+        {
+            const int src01 = (lane & 7) << 2;
+            const int src2 = src01 | 1;
+            const bool hi8 = (lane & 8) != 0;
+            const bool hi16 = lane >= 16;
+            const float h0_00 = __shfl_sync(0xffffffffu, tot[0][0], src01);
+            const float h0_01 = __shfl_sync(0xffffffffu, tot[0][2], src01);
+            const float h0_10 = __shfl_sync(0xffffffffu, tot[1][0], src01);
+            const float h0_11 = __shfl_sync(0xffffffffu, tot[1][2], src01);
+            key_score[0] = hi16 ? (hi8 ? h0_11 : h0_10) : (hi8 ? h0_01 : h0_00);
+            const float h1_00 = __shfl_sync(0xffffffffu, tot[0][1], src01);
+            const float h1_01 = __shfl_sync(0xffffffffu, tot[0][3], src01);
+            const float h1_10 = __shfl_sync(0xffffffffu, tot[1][1], src01);
+            const float h1_11 = __shfl_sync(0xffffffffu, tot[1][3], src01);
+            key_score[1] = hi16 ? (hi8 ? h1_11 : h1_10) : (hi8 ? h1_01 : h1_00);
+            const float h2_00 = __shfl_sync(0xffffffffu, tot[0][0], src2);
+            const float h2_01 = __shfl_sync(0xffffffffu, tot[0][2], src2);
+            const float h2_10 = __shfl_sync(0xffffffffu, tot[1][0], src2);
+            const float h2_11 = __shfl_sync(0xffffffffu, tot[1][2], src2);
+            key_score[2] = hi16 ? (hi8 ? h2_11 : h2_10) : (hi8 ? h2_01 : h2_00);
+        }
+#else
 #pragma unroll
         for (int h = 0; h < kGroup; ++h) {
             key_score[h] = -INFINITY;
         }
-        const uint8_t* k_tile = sm.k[stage];
 #pragma unroll
         for (int it = 0; it < kWideTile / 4; ++it) {
             const int r = 4 * it + kl;
             const uint8_t* row_ptr = k_tile + r * kRowBytes;
             const uint2 raw = *reinterpret_cast<const uint2*>(row_ptr + warp * kFp4HeadBytes + g * 8);
             float dot[kGroup] = {};
-#if SIPHON_SM89
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 f = e2m1x2_to_f32x2_m112_sm89(raw.x >> (8 * i));
-                const int d0 = 2 * i;
-#pragma unroll
-                for (int h = 0; h < kGroup; ++h) {
-                    dot[h] = fmaf(qs[h][d0], f.x, dot[h]);
-                    dot[h] = fmaf(qs[h][d0 + 1], f.y, dot[h]);
-                }
-            }
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 f = e2m1x2_to_f32x2_m112_sm89(raw.y >> (8 * i));
-                const int d0 = 8 + 2 * i;
-#pragma unroll
-                for (int h = 0; h < kGroup; ++h) {
-                    dot[h] = fmaf(qs[h][d0], f.x, dot[h]);
-                    dot[h] = fmaf(qs[h][d0 + 1], f.y, dot[h]);
-                }
-            }
-            const int s_idx = F::kFp4Group == 32 ? (g >> 1) : g;
-            const float s0 = e4m3_to_f32_scaled_sm89<56>(row_ptr[kFp4Data + warp * F::kFp4Scales + s_idx]);
-#else
             uint32_t hh[4];
             e2m1x8_to_f16x8(raw.x, hh);
 #pragma unroll
@@ -2428,7 +2542,6 @@ __device__ __forceinline__ void decode_step_wide(
             }
             const int s_idx = F::kFp4Group == 32 ? (g >> 1) : g;
             const float s0 = e4m3_value(row_ptr[kFp4Data + warp * F::kFp4Scales + s_idx]) * 0x1p56f;
-#endif
 #pragma unroll
             for (int h = 0; h < kGroup; ++h) {
                 float v = dot[h] * s0;
@@ -2440,6 +2553,7 @@ __device__ __forceinline__ void decode_step_wide(
                 }
             }
         }
+#endif
 
         // 2. Boundary mask + relative bias (at most 1 biased tile per SM via cyclic striping).
         const bool plain_tile = window == 0 && first + unsigned(kWideTile) <= n && !tile_may_have_bias(first);
@@ -2484,8 +2598,57 @@ __device__ __forceinline__ void decode_step_wide(
             }
         }
 
-        // 3. Warp-local P.V over kWideTile = 16 keys (lane l owns dims 4l..4l+3).
+        // 3. Warp-local P.V over kWideTile = 32 keys (lane l owns dims 4l..4l+3).
         const uint8_t* v_tile = sm.v[stage];
+#if SIPHON_SM89
+#pragma unroll
+        for (int r = 0; r < kWideTile; r += 2) {
+            const uint8_t* rp0 = v_tile + r * kRowBytes;
+            const uint8_t* rp1 = v_tile + (r + 1) * kRowBytes;
+            const int s_off = kFp4Data + warp * F::kFp4Scales + lane / kGroupLanes;
+            const float2 sc2 = e4m3x2_to_f32x2_scaled_sm89<112>(uint32_t(rp0[s_off]) | (uint32_t(rp1[s_off]) << 8));
+            {
+                const float wx = __shfl_sync(0xffffffffu, w_key[0], r) * sc2.x;
+                const float wy = __shfl_sync(0xffffffffu, w_key[1], r) * sc2.x;
+                const float wz = __shfl_sync(0xffffffffu, w_key[2], r) * sc2.x;
+                const uint32_t raw2 = *reinterpret_cast<const uint16_t*>(rp0 + warp * kFp4HeadBytes + 2 * lane);
+                const float2 a = e2m1x2_to_f32x2_m112_sm89(raw2);
+                const float2 b = e2m1x2_to_f32x2_m112_sm89(raw2 >> 8);
+                o[0][0] = fmaf(wx, a.x, o[0][0]);
+                o[0][1] = fmaf(wx, a.y, o[0][1]);
+                o[0][2] = fmaf(wx, b.x, o[0][2]);
+                o[0][3] = fmaf(wx, b.y, o[0][3]);
+                o[1][0] = fmaf(wy, a.x, o[1][0]);
+                o[1][1] = fmaf(wy, a.y, o[1][1]);
+                o[1][2] = fmaf(wy, b.x, o[1][2]);
+                o[1][3] = fmaf(wy, b.y, o[1][3]);
+                o[2][0] = fmaf(wz, a.x, o[2][0]);
+                o[2][1] = fmaf(wz, a.y, o[2][1]);
+                o[2][2] = fmaf(wz, b.x, o[2][2]);
+                o[2][3] = fmaf(wz, b.y, o[2][3]);
+            }
+            {
+                const float wx = __shfl_sync(0xffffffffu, w_key[0], r + 1) * sc2.y;
+                const float wy = __shfl_sync(0xffffffffu, w_key[1], r + 1) * sc2.y;
+                const float wz = __shfl_sync(0xffffffffu, w_key[2], r + 1) * sc2.y;
+                const uint32_t raw2 = *reinterpret_cast<const uint16_t*>(rp1 + warp * kFp4HeadBytes + 2 * lane);
+                const float2 a = e2m1x2_to_f32x2_m112_sm89(raw2);
+                const float2 b = e2m1x2_to_f32x2_m112_sm89(raw2 >> 8);
+                o[0][0] = fmaf(wx, a.x, o[0][0]);
+                o[0][1] = fmaf(wx, a.y, o[0][1]);
+                o[0][2] = fmaf(wx, b.x, o[0][2]);
+                o[0][3] = fmaf(wx, b.y, o[0][3]);
+                o[1][0] = fmaf(wy, a.x, o[1][0]);
+                o[1][1] = fmaf(wy, a.y, o[1][1]);
+                o[1][2] = fmaf(wy, b.x, o[1][2]);
+                o[1][3] = fmaf(wy, b.y, o[1][3]);
+                o[2][0] = fmaf(wz, a.x, o[2][0]);
+                o[2][1] = fmaf(wz, a.y, o[2][1]);
+                o[2][2] = fmaf(wz, b.x, o[2][2]);
+                o[2][3] = fmaf(wz, b.y, o[2][3]);
+            }
+        }
+#else
 #pragma unroll
         for (int r = 0; r < kWideTile; ++r) {
             const int src_lane = (r & 3) * 8 + (r >> 2);
@@ -2493,19 +2656,11 @@ __device__ __forceinline__ void decode_step_wide(
             float wy = __shfl_sync(0xffffffffu, w_key[1], src_lane);
             float wz = __shfl_sync(0xffffffffu, w_key[2], src_lane);
             const uint8_t* row_ptr = v_tile + r * kRowBytes;
-#if SIPHON_SM89
-            const uint32_t raw2 = *reinterpret_cast<const uint16_t*>(row_ptr + warp * kFp4HeadBytes + 2 * lane);
-            const float sc =
-                e4m3_to_f32_scaled_sm89<112>(row_ptr[kFp4Data + warp * F::kFp4Scales + lane / kGroupLanes]);
-            const float2 a = e2m1x2_to_f32x2_m112_sm89(raw2);
-            const float2 b = e2m1x2_to_f32x2_m112_sm89(raw2 >> 8);
-#else
             uint32_t hh[2];
             e2m1x4_to_f16x4(*reinterpret_cast<const uint16_t*>(row_ptr + warp * kFp4HeadBytes + 2 * lane), hh);
             const float sc = e4m3_value(row_ptr[kFp4Data + warp * F::kFp4Scales + lane / kGroupLanes]) * 0x1p112f;
             const float2 a = f16x2_to_f32x2_m112(hh[0]);
             const float2 b = f16x2_to_f32x2_m112(hh[1]);
-#endif
             wx *= sc;
             wy *= sc;
             wz *= sc;
@@ -2522,6 +2677,7 @@ __device__ __forceinline__ void decode_step_wide(
             o[2][2] = fmaf(wz, b.x, o[2][2]);
             o[2][3] = fmaf(wz, b.y, o[2][3]);
         }
+#endif
     }
 
     if (n > 4096u) {

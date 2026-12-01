@@ -1152,6 +1152,207 @@ fn fp8_global_decode_step_matches_separate_kernels() -> anyhow::Result<()> {
     )
 }
 
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end NVFP4 and NVFP4-G32 wide vs non-wide decode parity sweep"
+)]
+fn nvfp4_wide_decode_step_matches_non_wide() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let stream = gpu.stream();
+    let attention = Attention::load(gpu.context())?;
+    let mut rng = Rng(71);
+    let slots = 12_288;
+    let checks = [0, 1, 31, 32, 33, 1023, 1024, 1025, 4096, 8191, 8192, 10_000];
+    let weights = [
+        stream.clone_htod(&rng.normals(ROW * 4, 0.3))?,
+        stream.clone_htod(&rng.normals(ROW * 4, 0.3))?,
+    ];
+    let statics = [
+        stream.clone_htod(&pseudo_random(4 * ROW, 72, 0.3))?,
+        stream.clone_htod(&pseudo_random(4 * ROW, 73, 0.3))?,
+    ];
+    let q_scale = stream.clone_htod(&rng.normals(HEADS * HEAD_DIM, 1.0))?;
+    let r_scale = stream.clone_htod(&rng.normals(HEADS * REL_DIM, 1.0))?;
+    let table = stream.clone_htod(&rng.normals(REL_DIM * EXTENT, 0.25))?;
+
+    for format in [KvFormat::Nvfp4, KvFormat::Nvfp4G32] {
+        let mut cache_ref = KvCache::global_with_format(stream, slots, format)?;
+        let mut cache_wide = KvCache::global_with_format(stream, slots, format)?;
+        let row_bytes = format.row_bytes(ROW);
+        let data_bytes = ROW / 2;
+        let mut lcg = 0x9e37_79b9_7f4a_7c15u64 ^ (format as u64);
+        let mut fill_bytes = || -> Vec<u8> {
+            let mut next_u8 = || -> u8 {
+                lcg = lcg
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (lcg >> 33) as u8
+            };
+            let mut buf = vec![0u8; slots * row_bytes];
+            for s in 0..slots {
+                let row = &mut buf[s * row_bytes..(s + 1) * row_bytes];
+                for b in &mut row[..data_bytes] {
+                    *b = next_u8();
+                }
+                for b in &mut row[data_bytes..] {
+                    // Finite positive E4M3 scales in [0.0625, 2.0] (`0x18..=0x40`).
+                    *b = 0x18 + (next_u8() % 0x29);
+                }
+            }
+            buf
+        };
+        let init_k = fill_bytes();
+        let init_v = fill_bytes();
+        for c in [&mut cache_ref, &mut cache_wide] {
+            match c.data_mut() {
+                KvData::Nvfp4 { keys, values } | KvData::Nvfp4G32 { keys, values } => {
+                    stream.memcpy_htod(&init_k, keys)?;
+                    stream.memcpy_htod(&init_v, values)?;
+                }
+                _ => anyhow::bail!("expected NVFP4 cache"),
+            }
+        }
+        let mut scratch_ref = AttentionScratch::new(stream)?;
+        let mut scratch_wide = AttentionScratch::new(stream)?;
+        let mut states_ref = [
+            stream.clone_htod(&pseudo_random(3 * ROW, 74, 1.0))?,
+            stream.clone_htod(&pseudo_random(3 * ROW, 75, 1.0))?,
+        ];
+        let mut states_wide = [
+            stream.clone_dtod(&states_ref[0])?,
+            stream.clone_dtod(&states_ref[1])?,
+        ];
+        let mut out_ref = stream.alloc_zeros::<bf16>(HEADS * HEAD_DIM)?;
+        let mut out_wide = stream.alloc_zeros::<bf16>(HEADS * HEAD_DIM)?;
+        let mut position_dev = stream.alloc_zeros::<u32>(1)?;
+
+        for (index, &position) in checks.iter().enumerate() {
+            stream.memcpy_htod(&[u32::try_from(position)?], &mut position_dev)?;
+            let dynamic = index % 2 == 1;
+            let k_raw = stream.clone_htod(&rng.normals(ROW, 3.0))?;
+            let v_raw = stream.clone_htod(&rng.normals(ROW, 3.0))?;
+            let taps = [
+                stream.clone_htod(&rng.normals(KV_HEADS * 4, 0.3))?,
+                stream.clone_htod(&rng.normals(KV_HEADS * 4, 0.3))?,
+            ];
+            let q_raw = stream.clone_htod(&rng.normals(HEADS * HEAD_DIM, 2.0))?;
+            let r_raw = stream.clone_htod(&rng.normals(HEADS * REL_DIM, 2.0))?;
+            let gate = stream.clone_htod(&rng.normals(HEADS * HEAD_DIM, 2.0))?;
+            let sinks = stream.clone_htod(&rng.normals(HEADS, 2.0))?;
+
+            let [kr, vr] = &mut states_ref;
+            attention.decode_step(
+                stream,
+                &mut cache_ref,
+                &position_dev,
+                &mut scratch_ref,
+                DecodeStep {
+                    k_raw: &k_raw,
+                    v_raw: &v_raw,
+                    conv: conv_weights(dynamic, &weights, &taps, &statics),
+                    k_state: kr,
+                    v_state: vr,
+                    q_raw: &q_raw,
+                    q_scale: &q_scale,
+                    r_raw: &r_raw,
+                    r_scale: &r_scale,
+                    table: &table,
+                    sinks: &sinks,
+                    gate: &gate,
+                    log_scale: Some(LOG_SCALE),
+                    qk_threshold: QK_THRESHOLD,
+                    rel_threshold: REL_THRESHOLD,
+                    eps: EPS,
+                    out: &mut out_ref,
+                    min_split_slots: MIN_SPLIT_SLOTS,
+                    prefer_wide: false,
+                },
+            )?;
+
+            let [kw, vw] = &mut states_wide;
+            attention.decode_step(
+                stream,
+                &mut cache_wide,
+                &position_dev,
+                &mut scratch_wide,
+                DecodeStep {
+                    k_raw: &k_raw,
+                    v_raw: &v_raw,
+                    conv: conv_weights(dynamic, &weights, &taps, &statics),
+                    k_state: kw,
+                    v_state: vw,
+                    q_raw: &q_raw,
+                    q_scale: &q_scale,
+                    r_raw: &r_raw,
+                    r_scale: &r_scale,
+                    table: &table,
+                    sinks: &sinks,
+                    gate: &gate,
+                    log_scale: Some(LOG_SCALE),
+                    qk_threshold: QK_THRESHOLD,
+                    rel_threshold: REL_THRESHOLD,
+                    eps: EPS,
+                    out: &mut out_wide,
+                    min_split_slots: MIN_SPLIT_SLOTS,
+                    prefer_wide: true,
+                },
+            )?;
+
+            let label = format!("{format:?} pos {position}, dynamic {dynamic}");
+            let want = stream.clone_dtoh(&out_ref)?;
+            let got = stream.clone_dtoh(&out_wide)?;
+            assert!(
+                want.iter().any(|x| x.to_f32() != 0.0),
+                "{label}: output is all zero"
+            );
+            let max_abs_tiny = got
+                .iter()
+                .zip(&want)
+                .filter(|(_, b)| b.to_f32().abs() < 1e-3)
+                .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+                .fold(0.0f32, f32::max);
+            let max_ulp_non_tiny = got
+                .iter()
+                .zip(&want)
+                .filter(|(_, b)| b.to_f32().abs() >= 1e-3)
+                .map(|(&a, &b)| bf16_ulps(a, b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_abs_tiny <= 1e-4 && max_ulp_non_tiny <= 1,
+                "{label}: max_abs_tiny={max_abs_tiny:.3e}, max_ulp_non_tiny={max_ulp_non_tiny}"
+            );
+            for (i, name) in ["k state", "v state"].into_iter().enumerate() {
+                assert_f32_within_ulps(
+                    &format!("{label}: {name}"),
+                    &stream.clone_dtoh(&states_wide[i])?,
+                    &stream.clone_dtoh(&states_ref[i])?,
+                    0,
+                );
+            }
+            let row_bytes = format.row_bytes(ROW);
+            let kv_slice = |cache: &KvCache| -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+                match cache.data() {
+                    KvData::Nvfp4 { keys, values } | KvData::Nvfp4G32 { keys, values } => {
+                        let r = position * row_bytes..(position + 1) * row_bytes;
+                        Ok((
+                            stream.clone_dtoh(&keys.slice(r.clone()))?,
+                            stream.clone_dtoh(&values.slice(r))?,
+                        ))
+                    }
+                    _ => anyhow::bail!("expected NVFP4 cache"),
+                }
+            };
+            assert!(
+                kv_slice(&cache_wide)? == kv_slice(&cache_ref)?,
+                "{label}: appended row differs"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// One chunk of a prefill test: `rows` tokens, whether to also run decode attention on each
 /// row and compare, and the rows to check against the F64 reference (all when `None`).
 struct Chunk {

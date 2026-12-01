@@ -308,7 +308,10 @@ __device__ void gemv_nvfp4_argmax(const uint8_t* weight, const uint8_t* scales,
     const uint64_t policy = evict_first_policy();
 
     // Preload the block's first tile of read-only weights and scales before pdl_wait.
+    // On sm_89 (no PDL), stream chunks on the fly inside the loop to cut register pressure
+    // from 92 -> 48 regs/thread and double occupancy (5 -> 10 CTAs/SM).
     int tile = int(blockIdx.x);
+#if !SIPHON_SM89
     int row0 = tile * kRowsPerBlock + warp * R;
     uint4 wv[V];
     uint32_t sv[V];
@@ -324,6 +327,7 @@ __device__ void gemv_nvfp4_argmax(const uint8_t* weight, const uint8_t* scales,
         }
         outer = lane < R ? load_outer(outer_ptr + row0 + lane) : 0.f;
     }
+#endif
 
     if (pdl) {
         pdl_wait();
@@ -337,6 +341,38 @@ __device__ void gemv_nvfp4_argmax(const uint8_t* weight, const uint8_t* scales,
     int best_i = INT_MAX;
 
     while (tile < total_tiles) {
+#if SIPHON_SM89
+        const int row0 = tile * kRowsPerBlock + warp * R;
+        const auto* w = reinterpret_cast<const uint4*>(weight + size_t(row0) * (K / 2));
+        const auto* sc = reinterpret_cast<const uint16_t*>(scales + size_t(row0) * (K / 16));
+        const float outer = lane < R ? load_outer(outer_ptr + row0 + lane) : 0.f;
+        float acc[R] = {};
+#pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const int j = v * 32 + lane;
+            const uint4 w_cur = load_weight_stream(w + j, policy);
+            const uint32_t s_cur = load_scale_u16_stream(sc + j, policy);
+            const int r = j / kRowChunks;
+            const int p = j - r * kRowChunks;
+            const float d = dot32<kRowChunks>(w_cur, s_cur, xs, p);
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr) {
+                if (rr * kRowChunks <= v * 32 + 31 && (rr + 1) * kRowChunks > v * 32) {
+                    acc[rr] += r == rr ? d : 0.f;
+                }
+            }
+        }
+        const float mine = reduce_rows_warp<R>(acc, lane);
+        const int row = row0 + lane;
+        if (lane < R && row < vocab) {
+            const float v = __bfloat162float(__float2bfloat16_rn(outer * mine));
+            if (argmax_better(v, row, best_v, best_i)) {
+                best_v = v;
+                best_i = row;
+            }
+        }
+        tile += int(gridDim.x);
+#else
         float acc[R] = {};
 #pragma unroll
         for (int v = 0; v < V; ++v) {
@@ -374,6 +410,7 @@ __device__ void gemv_nvfp4_argmax(const uint8_t* weight, const uint8_t* scales,
             }
             outer = lane < R ? load_outer(outer_ptr + row0 + lane) : 0.f;
         }
+#endif
     }
 
     // Reduce across lanes 0..R-1 (all lanes >= R hold (-INFINITY, INT_MAX)).
