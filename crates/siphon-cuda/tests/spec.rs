@@ -20,10 +20,8 @@
 //! - `random_drafts_change_nothing` (test B): the same with uniformly random drafts at
 //!   k = 3, with widths cycling from 1 to 8, and with widths and runs of plain steps
 //!   cycling; the target almost never accepts them.
-//! - `dflash_speculation_is_exact` (test C): test A's widths with the drafter in
-//!   `SIPHON_DFLASH`: an export of the 2DSD project (see `DflashWeights`, with its research
-//!   checkpoint) or Inco AI's DFlash 2 drafter (see `Dflash2Weights`, with the official
-//!   checkpoint).
+//! - `dflash_speculation_is_exact` (test C): test A's widths with Inco AI's DFlash 2
+//!   drafter in `SIPHON_DFLASH` (see `Dflash2Weights`).
 
 #![cfg(target_os = "linux")]
 

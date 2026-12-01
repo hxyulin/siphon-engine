@@ -5,7 +5,6 @@
 //!        [--weights bf16|fp8] [--output-projection bf16|fp8] [--prefill CHUNK] [--verify WIDTH]
 //!        [--accept-margin M] [--expert-activations bf16|quantized|fp8]
 //!        [--prefill-attention auto|bf16|fp8] [--prefill-dense bf16|fp8]
-//!        [--kv-quant none|nvfp4|q4_0] [--kv-rotate] [--kv-quant-visits V,V,...]
 //!        [--moe-top-k 1..=8] [--moe-prune 0.0..1.0] [--moe-min-k 1..=8]
 //!
 //! The capture comes from `reference/capture_eval.py capture`. Every step feeds the
@@ -50,7 +49,6 @@ mod linux {
     use siphon::{Checkpoint, TextConfig};
     use siphon_cuda::{
         Gpu,
-        kv_options::KvOptions,
         model::{
             Accept, DEFAULT_PREFILL_ATTENTION, MAX_PREFILL_CHUNK, Model, MoePruning,
             PrefillAttention, PrefillLogits, VerifyTokens,
@@ -85,13 +83,11 @@ usage: eval <model-dir> <capture.safetensors> [--passes N]
             [--kv bf16|fp8|nvfp4|nvfp4-all|nvfp4-g32|nvfp4-g32-all|mixed]
             [--weights bf16|fp8] [--output-projection bf16|fp8|mxfp8]
             [--lm-head bf16|fp8|nvfp4] [--nvfp4-scales 8bit|4bit]
-            [--mxfp8-experts mxfp8|mxfp6|nvfp4]
+            [--mxfp8-experts mxfp8|nvfp4]
             [--prefill CHUNK | --verify WIDTH] [--accept-margin MARGIN] [--dump FILE]
             [--expert-activations bf16|quantized|fp8]
             [--prefill-attention auto|bf16|fp8|fp4] [--prefill-dense bf16|fp8]
-            [--moe-top-k 1..=8] [--moe-prune 0.0..1.0] [--moe-min-k 1..=8]
-            [--kv-quant none|nvfp4|q4_0] [--kv-rotate] [--kv-quant-visits V,V,...]
-            [--kv-recent N] [--kv-keys-per-channel]";
+            [--moe-top-k 1..=8] [--moe-prune 0.0..1.0] [--moe-min-k 1..=8]";
 
     struct Args {
         model: PathBuf,
@@ -112,7 +108,6 @@ usage: eval <model-dir> <capture.safetensors> [--passes N]
         nvfp4_scales: Nvfp4ScaleFormat,
         mxfp8_experts: Mxfp8ExpertFormat,
         accept_margin: f32,
-        kv_options: KvOptions,
         moe_pruning: MoePruning,
     }
 
@@ -133,7 +128,6 @@ usage: eval <model-dir> <capture.safetensors> [--passes N]
         let mut nvfp4_scales = Nvfp4ScaleFormat::default();
         let mut mxfp8_experts = Mxfp8ExpertFormat::default();
         let mut accept_margin = 0.0f32;
-        let mut kv_options = KvOptions::default();
         let mut moe_top_k = None;
         let mut moe_min_k = None;
         let mut moe_prune = None;
@@ -142,7 +136,6 @@ usage: eval <model-dir> <capture.safetensors> [--passes N]
             if arg == "-h" || arg == "--help" {
                 println!("{USAGE}");
                 std::process::exit(0);
-            } else if kv_options.parse(&arg, &mut it)? {
             } else if arg == "--passes" {
                 passes = Some(it.next().context("--passes needs a value")?.parse()?);
             } else if arg == "--kv" {
@@ -185,7 +178,7 @@ usage: eval <model-dir> <capture.safetensors> [--passes N]
             } else if arg == "--mxfp8-experts" {
                 mxfp8_experts = it
                     .next()
-                    .context("--mxfp8-experts needs mxfp8, mxfp6 or nvfp4")?
+                    .context("--mxfp8-experts needs mxfp8 or nvfp4")?
                     .parse()?;
             } else if arg == "--moe-top-k" {
                 moe_top_k = Some(it.next().context("--moe-top-k needs 1..=8")?.parse()?);
@@ -252,7 +245,6 @@ usage: eval <model-dir> <capture.safetensors> [--passes N]
             nvfp4_scales,
             mxfp8_experts,
             accept_margin,
-            kv_options,
             moe_pruning,
         })
     }
@@ -500,7 +492,6 @@ usage: eval <model-dir> <capture.safetensors> [--passes N]
             args.kv,
             args.weights,
         )?;
-        args.kv_options.apply(&mut model)?;
         model.set_moe_pruning(args.moe_pruning)?;
         model.set_expert_activations(args.expert_activations)?;
         model.set_prefill_attention(args.prefill_attention)?;
@@ -625,8 +616,8 @@ usage: eval <model-dir> <capture.safetensors> [--passes N]
             String::new()
         };
         println!(
-            "{n} tokens; MLX capture mode: {}; engine: {engine_mode}; {}{pruning}",
-            capture.mode, args.kv_options
+            "{n} tokens; MLX capture mode: {}; engine: {engine_mode}{pruning}",
+            capture.mode
         );
         println!(
             "{:<20} {:>13} {:>7} {:>8} {:>12}  perplexity engine / MLX",

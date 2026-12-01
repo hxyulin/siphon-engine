@@ -1,23 +1,19 @@
-//! Message-gate combine, casts and argmax against MLX outputs from `reference/fixtures/misc.py`.
-//!
-//! Casts, argmax and every message-gate step before the combine are bit-exact. The combine
-//! uses CUDA's tanh, which rounds differently from Metal's `precise::tanh`, so its output is
-//! checked against a bound on the error that a few-ulp tanh difference can cause.
+//! Message gates, decode prologue, and argmax against MLX outputs from
+//! `reference/fixtures/misc.py` and F64 host references.
 
 #![cfg(target_os = "linux")]
 
 mod common;
 
-use common::{Fixture, assert_bf16_close, assert_f32_close, pseudo_random, pseudo_random_bf16};
+use common::{Fixture, assert_bf16_close, pseudo_random, pseudo_random_bf16};
 use cudarc::driver::{CudaSlice, CudaStream};
 use half::bf16;
 use siphon_cuda::{
     Gpu,
     ops::{
         elementwise::Elementwise,
-        linear::{Gemv, Linear, Start},
         linear_fp8::{Fp8Matrix, LinearFp8},
-        misc::{ArgmaxScratch, DepthGateSlot, GATE_SLOTS, GateSlot, GateStep, Misc},
+        misc::{ArgmaxScratch, DepthGateSlot, GateStep, Misc},
         norm::Norm,
         routing::{DepthStep, NormDest, Routing, StepPartial},
     },
@@ -26,12 +22,9 @@ use siphon_cuda::{
 const HIDDEN: usize = 2304;
 const GATE_RANK: usize = 64;
 const EPS: f32 = 1e-6;
-/// Allowed combine error, as a multiple of `|h| + |m|`. Metal's tanh is up to 3 F32 ulps from
-/// the true value, which is at most 3 * 2^-24 for a result below 1.
-const COMBINE_TOLERANCE: f32 = 1.0 / (1 << 21) as f32;
-/// Allowed difference between the chunked and single-row gate outputs, as a multiple of
-/// `|h| + |m|`: the dots of 64 products, summed in two orders, differ by a few F32 ulps of
-/// their magnitude, and tanh' <= 1 carries that into each factor.
+/// Allowed difference between the chunked gate output and the F64 host reference, as a
+/// multiple of `|h| + |m|`: 64 BF16 products summed on tensor cores differ from F64 by a
+/// few F32 ulps, and tanh' <= 1 carries that into each factor.
 const GATE_ROWS_TOLERANCE: f32 = 1.0 / (1 << 18) as f32;
 
 struct Setup {
@@ -54,11 +47,6 @@ impl Setup {
     fn stream(&self) -> &std::sync::Arc<CudaStream> {
         self.gpu.stream()
     }
-
-    fn f32(&self, key: &str) -> anyhow::Result<CudaSlice<f32>> {
-        let (host, _) = self.fixture.f32(key)?;
-        Ok(self.stream().clone_htod(&host)?)
-    }
 }
 
 /// Fails unless `got` equals `want` bit for bit, NaNs included.
@@ -75,81 +63,6 @@ fn assert_f32_exact(label: &str, got: &[f32], want: &[f32]) {
     eprintln!("{label}: all {} elements bit-exact", want.len());
 }
 
-/// Fails if any combine output is off by more than `COMBINE_TOLERANCE * (|h| + |m|)`.
-fn assert_combine_close(label: &str, got: &[f32], want: &[f32], h: &[f32], m: &[f32]) {
-    assert_eq!(got.len(), want.len(), "{label}: length");
-    let mut worst = 0.0f32;
-    let mut differing = 0;
-    for i in 0..want.len() {
-        let scale = h[i].abs() + m[i].abs();
-        let err = (got[i] - want[i]).abs();
-        assert!(
-            err <= COMBINE_TOLERANCE * scale,
-            "{label}[{i}]: got {}, want {}, |h| + |m| = {scale}",
-            got[i],
-            want[i]
-        );
-        worst = worst.max(err / scale);
-        differing += usize::from(got[i].to_bits() != want[i].to_bits());
-    }
-    eprintln!(
-        "{label}: {differing} of {} elements differ; worst error {worst:e} x (|h| + |m|)",
-        want.len()
-    );
-}
-
-#[test]
-fn message_gate_combine_matches_mlx() -> anyhow::Result<()> {
-    let s = Setup::new()?;
-    let (h, _) = s.fixture.f32("combine.h")?;
-    let (m, _) = s.fixture.f32("combine.m")?;
-    let (want, _) = s.fixture.f32("combine.out")?;
-    let mut out = s.stream().alloc_zeros::<f32>(want.len())?;
-    s.misc.message_gate_combine(
-        s.stream(),
-        &s.stream().clone_htod(&h)?,
-        &s.stream().clone_htod(&m)?,
-        &s.f32("combine.f_pre")?,
-        &s.f32("combine.g_pre")?,
-        &mut out,
-    )?;
-    assert_combine_close("combine", &s.stream().clone_dtoh(&out)?, &want, &h, &m);
-    Ok(())
-}
-
-#[test]
-fn cast_f32_to_bf16_matches_mlx() -> anyhow::Result<()> {
-    let s = Setup::new()?;
-    let (want, _) = s.fixture.bf16("cast_f32_to_bf16.out")?;
-    let mut out = s.stream().alloc_zeros::<bf16>(want.len())?;
-    s.misc
-        .cast_f32_to_bf16(s.stream(), &s.f32("cast_f32_to_bf16.x")?, &mut out)?;
-    let got = s.stream().clone_dtoh(&out)?;
-    // Compare bits: the inputs include NaNs, and MLX writes one NaN pattern for all of them.
-    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-        assert!(
-            g.to_bits() == w.to_bits(),
-            "cast_f32_to_bf16[{i}]: got {:#06x}, want {:#06x}",
-            g.to_bits(),
-            w.to_bits()
-        );
-    }
-    eprintln!("cast_f32_to_bf16: all {} elements bit-exact", want.len());
-    Ok(())
-}
-
-#[test]
-fn cast_bf16_to_f32_matches_mlx() -> anyhow::Result<()> {
-    let s = Setup::new()?;
-    let (x, _) = s.fixture.bf16("cast_bf16_to_f32.x")?;
-    let (want, _) = s.fixture.f32("cast_bf16_to_f32.out")?;
-    let mut out = s.stream().alloc_zeros::<f32>(want.len())?;
-    s.misc
-        .cast_bf16_to_f32(s.stream(), &s.stream().clone_htod(&x)?, &mut out)?;
-    assert_f32_exact("cast_bf16_to_f32", &s.stream().clone_dtoh(&out)?, &want);
-    Ok(())
-}
-
 #[test]
 fn argmax_matches_mlx() -> anyhow::Result<()> {
     let s = Setup::new()?;
@@ -160,260 +73,6 @@ fn argmax_matches_mlx() -> anyhow::Result<()> {
         s.misc
             .argmax_f32(s.stream(), &s.stream().clone_htod(&x)?, &mut out, shape[1])?;
         assert_eq!(s.stream().clone_dtoh(&out)?, want, "{name}");
-    }
-    Ok(())
-}
-
-/// Runs `MessageGate.__call__` for one row with the norm, linear and misc kernels, checking
-/// each intermediate against MLX.
-#[test]
-fn message_gate_chain_matches_mlx() -> anyhow::Result<()> {
-    let s = Setup::new()?;
-    let stream = s.stream();
-    let norm = Norm::load(s.gpu.context())?;
-    let linear = Linear::load(s.gpu.context())?;
-    let fixture = &s.fixture;
-
-    // 1. Unweighted RMS norm of h and m, side by side in one 4608-wide row.
-    let (h, _) = fixture.f32("gate.h")?;
-    let (m, _) = fixture.f32("gate.m")?;
-    let h_dev = stream.clone_htod(&h)?;
-    let m_dev = stream.clone_htod(&m)?;
-    let mut h_norm = stream.alloc_zeros::<f32>(HIDDEN)?;
-    let mut m_norm = stream.alloc_zeros::<f32>(HIDDEN)?;
-    norm.unweighted_rms_norm(stream, &h_dev, &mut h_norm, EPS)?;
-    norm.unweighted_rms_norm(stream, &m_dev, &mut m_norm, EPS)?;
-    let mut states = stream.alloc_zeros::<f32>(2 * HIDDEN)?;
-    stream.memcpy_dtod(&h_norm, &mut states.slice_mut(..HIDDEN))?;
-    stream.memcpy_dtod(&m_norm, &mut states.slice_mut(HIDDEN..))?;
-    let (want, _) = fixture.f32("gate.states")?;
-    assert_f32_exact("gate.states", &stream.clone_dtoh(&states)?, &want);
-
-    // 2-3. Cast to BF16, down projection, cast back to F32.
-    let mut states_bf16 = stream.alloc_zeros::<bf16>(2 * HIDDEN)?;
-    s.misc.cast_f32_to_bf16(stream, &states, &mut states_bf16)?;
-    let (down_weight, _) = fixture.bf16("gate.down_weight")?;
-    let mut down = stream.alloc_zeros::<bf16>(GATE_RANK)?;
-    let down_weight = stream.clone_htod(&down_weight)?;
-    linear.gemv_bf16(
-        stream,
-        &mut [Gemv::new(&down_weight, &states_bf16, &mut down)],
-        Start::Serial,
-    )?;
-    // The linear kernels sum in another order than MLX; tests/linear.rs bounds the error.
-    let (want, _) = fixture.bf16("gate.down")?;
-    assert_bf16_close("gate.down", &stream.clone_dtoh(&down)?, &want, 1);
-    let mut down_f32 = stream.alloc_zeros::<f32>(GATE_RANK)?;
-    s.misc.cast_bf16_to_f32(stream, &down, &mut down_f32)?;
-
-    // 4. Forget and gain projections in one launch, with the BF16 weights MLX widens to F32.
-    let (forget, _) = fixture.bf16("gate.forget_weight")?;
-    let (gain, _) = fixture.bf16("gate.gain_weight")?;
-    let (forget, gain) = (stream.clone_htod(&forget)?, stream.clone_htod(&gain)?);
-    let mut f_pre = stream.alloc_zeros::<f32>(HIDDEN)?;
-    let mut g_pre = stream.alloc_zeros::<f32>(HIDDEN)?;
-    linear.gemv_f32(
-        stream,
-        &mut [
-            Gemv::new(&forget, &down_f32, &mut f_pre),
-            Gemv::new(&gain, &down_f32, &mut g_pre),
-        ],
-        Start::Serial,
-    )?;
-    let (want, _) = fixture.f32("gate.f_pre")?;
-    assert_f32_close("gate.f_pre", &stream.clone_dtoh(&f_pre)?, &want, 1e-5, 1e-6);
-    let (want, _) = fixture.f32("gate.g_pre")?;
-    assert_f32_close("gate.g_pre", &stream.clone_dtoh(&g_pre)?, &want, 1e-5, 1e-6);
-
-    // 5. Combine.
-    let mut out = stream.alloc_zeros::<f32>(HIDDEN)?;
-    s.misc
-        .message_gate_combine(stream, &h_dev, &m_dev, &f_pre, &g_pre, &mut out)?;
-    let (want, _) = fixture.f32("gate.out")?;
-    assert_combine_close("gate.out", &stream.clone_dtoh(&out)?, &want, &h, &m);
-    Ok(())
-}
-
-/// The fused end of `MessageGate`, from MLX's own BF16 down projection, against MLX's gate
-/// output. The forget and gain projections sum in MLX's GEMV order, so only tanh differs,
-/// within the combine bound above. With the norm, its output is checked against
-/// `rms_norm_f32` of the gate output: the same sums, with 1 / sqrt in float rather than a
-/// rounded double rsqrt, so BF16 values differ by at most one ulp.
-#[test]
-fn message_gate_out_matches_mlx() -> anyhow::Result<()> {
-    let s = Setup::new()?;
-    let stream = s.stream();
-    let norm = Norm::load(s.gpu.context())?;
-    let fixture = &s.fixture;
-    let (h, _) = fixture.f32("gate.h")?;
-    let (m, _) = fixture.f32("gate.m")?;
-    let (down, _) = fixture.bf16("gate.down")?;
-    let (forget, _) = fixture.bf16("gate.forget_weight")?;
-    let (gain, _) = fixture.bf16("gate.gain_weight")?;
-    let (want, _) = fixture.f32("gate.out")?;
-    let h_dev = stream.clone_htod(&h)?;
-    let m_dev = stream.clone_htod(&m)?;
-    let down = stream.clone_htod(&down)?;
-    let (forget, gain) = (stream.clone_htod(&forget)?, stream.clone_htod(&gain)?);
-
-    let mut counter = stream.alloc_zeros::<u32>(GATE_SLOTS)?;
-    let mut out = stream.alloc_zeros::<f32>(HIDDEN)?;
-    s.misc.message_gate_out(
-        stream,
-        &down,
-        &mut [GateSlot {
-            forget: &forget,
-            gain: &gain,
-            norm: None,
-        }],
-        &h_dev,
-        0,
-        &m_dev,
-        &mut out,
-        &mut counter,
-        EPS,
-    )?;
-    assert_combine_close("gate.out", &stream.clone_dtoh(&out)?, &want, &h, &m);
-
-    let weight: Vec<bf16> = (0..HIDDEN)
-        .map(|i| bf16::from_f32(0.5 + (i % 97) as f32 / 97.0))
-        .collect();
-    let weight = stream.clone_htod(&weight)?;
-    // Twice, so the second run relies on the first resetting the counter.
-    for run in 0..2 {
-        let mut out = stream.alloc_zeros::<f32>(HIDDEN)?;
-        let mut normed = stream.alloc_zeros::<bf16>(HIDDEN)?;
-        s.misc.message_gate_out(
-            stream,
-            &down,
-            &mut [GateSlot {
-                forget: &forget,
-                gain: &gain,
-                norm: Some((&weight, normed.as_view_mut())),
-            }],
-            &h_dev,
-            0,
-            &m_dev,
-            &mut out,
-            &mut counter,
-            EPS,
-        )?;
-        let mut normed_want = stream.alloc_zeros::<bf16>(HIDDEN)?;
-        norm.rms_norm_f32(stream, &out, &weight, &mut normed_want, EPS)?;
-        assert_bf16_close(
-            &format!("gate.normed, run {run}"),
-            &stream.clone_dtoh(&normed)?,
-            &stream.clone_dtoh(&normed_want)?,
-            1,
-        );
-        assert_eq!(
-            stream.clone_dtoh(&counter)?,
-            [0; GATE_SLOTS],
-            "the kernel resets its counter"
-        );
-    }
-    Ok(())
-}
-
-/// Three gates in one launch against one launch each, bit for bit: different weights,
-/// inputs and norms per gate, the last without a norm, and h rows given once and shared.
-#[test]
-fn message_gate_out_slots_match_single_slots() -> anyhow::Result<()> {
-    let s = Setup::new()?;
-    let stream = s.stream();
-    let upload = |seed: u32, scale: f32| -> anyhow::Result<CudaSlice<bf16>> {
-        Ok(stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, seed, scale, 0.0))?)
-    };
-    let forgets = [upload(900, 0.3)?, upload(901, 0.3)?, upload(902, 0.3)?];
-    let gains = [upload(903, 0.3)?, upload(904, 0.3)?, upload(905, 0.3)?];
-    let norm_weights: Vec<CudaSlice<bf16>> = (0..2)
-        .map(|k| Ok(stream.clone_htod(&pseudo_random_bf16(HIDDEN, 906 + k, 0.5, 1.0))?))
-        .collect::<anyhow::Result<_>>()?;
-    let h_host = pseudo_random(GATE_SLOTS * HIDDEN, 910, 3.0);
-    let m_host = pseudo_random(GATE_SLOTS * HIDDEN, 911, 3.0);
-    let down_host = pseudo_random_bf16(GATE_SLOTS * GATE_RANK, 912, 2.0, 0.0);
-    let (h, m) = (stream.clone_htod(&h_host)?, stream.clone_htod(&m_host)?);
-    let down = stream.clone_htod(&down_host)?;
-    let mut counter = stream.alloc_zeros::<u32>(GATE_SLOTS)?;
-    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
-    let bf_bits = |v: &[bf16]| -> Vec<u16> { v.iter().map(|x| x.to_bits()).collect() };
-
-    for h_stride in [HIDDEN, 0] {
-        let mut out = stream.alloc_zeros::<f32>(GATE_SLOTS * HIDDEN)?;
-        let mut normed: Vec<CudaSlice<bf16>> = (0..2)
-            .map(|_| Ok(stream.alloc_zeros::<bf16>(HIDDEN)?))
-            .collect::<anyhow::Result<_>>()?;
-        let [n0, n1] = &mut normed[..] else {
-            unreachable!()
-        };
-        s.misc.message_gate_out(
-            stream,
-            &down,
-            &mut [
-                GateSlot {
-                    forget: &forgets[0],
-                    gain: &gains[0],
-                    norm: Some((&norm_weights[0], n0.as_view_mut())),
-                },
-                GateSlot {
-                    forget: &forgets[1],
-                    gain: &gains[1],
-                    norm: Some((&norm_weights[1], n1.as_view_mut())),
-                },
-                GateSlot {
-                    forget: &forgets[2],
-                    gain: &gains[2],
-                    norm: None,
-                },
-            ],
-            &h,
-            h_stride,
-            &m,
-            &mut out,
-            &mut counter,
-            EPS,
-        )?;
-        let out = stream.clone_dtoh(&out)?;
-        for k in 0..GATE_SLOTS {
-            let label = format!("h stride {h_stride}, gate {k}");
-            let h_row = stream.clone_htod(&h_host[k * h_stride..k * h_stride + HIDDEN])?;
-            let m_row = stream.clone_htod(&m_host[k * HIDDEN..(k + 1) * HIDDEN])?;
-            let down_row = stream.clone_htod(&down_host[k * GATE_RANK..(k + 1) * GATE_RANK])?;
-            let mut out_want = stream.alloc_zeros::<f32>(HIDDEN)?;
-            let mut normed_want = stream.alloc_zeros::<bf16>(HIDDEN)?;
-            s.misc.message_gate_out(
-                stream,
-                &down_row,
-                &mut [GateSlot {
-                    forget: &forgets[k],
-                    gain: &gains[k],
-                    norm: norm_weights.get(k).map(|w| (w, normed_want.as_view_mut())),
-                }],
-                &h_row,
-                0,
-                &m_row,
-                &mut out_want,
-                &mut counter,
-                EPS,
-            )?;
-            assert_eq!(
-                bits(&out[k * HIDDEN..(k + 1) * HIDDEN]),
-                bits(&stream.clone_dtoh(&out_want)?),
-                "{label}: out"
-            );
-            if k < 2 {
-                assert_eq!(
-                    bf_bits(&stream.clone_dtoh(&normed[k])?),
-                    bf_bits(&stream.clone_dtoh(&normed_want)?),
-                    "{label}: normed"
-                );
-            }
-        }
-        assert_eq!(
-            stream.clone_dtoh(&counter)?,
-            [0; GATE_SLOTS],
-            "the kernel resets its counters"
-        );
     }
     Ok(())
 }
@@ -465,34 +124,118 @@ fn argmax_wide_matches_argmax() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The chunked message gate against single-row calls, with and without the norm. 77 rows
-/// cover a full row tile of 64 and a partial one; h and m rows sit 2 x 2304 floats apart,
-/// as in the model.
-///
-/// The chunked kernel sums the two products with the down projection on tensor cores, the
-/// single-row kernel with FMA chains, so the dots differ by F32 rounding: 64 products of
-/// BF16 values, each exact in F32, whose sums round at most 64 times. The gate output is
-/// checked within `GATE_ROWS_TOLERANCE` of `|h| + |m|`, and the BF16 normalized output
-/// within one ulp.
+/// F64 host reference for one row of `message_gate_out` + trailing weighted RMSNorm.
+fn cpu_gate_out_row(
+    down: &[bf16],
+    forget: &[bf16],
+    gain: &[bf16],
+    h_row: &[f32],
+    m_row: &[f32],
+    norm_weight: &[bf16],
+) -> (Vec<f32>, Vec<bf16>) {
+    let down_f64: Vec<f64> = down.iter().map(|v| v.to_f64()).collect();
+    let mut out = Vec::with_capacity(HIDDEN);
+    for row in 0..HIDDEN {
+        let f_pre: f64 = forget[row * GATE_RANK..(row + 1) * GATE_RANK]
+            .iter()
+            .zip(&down_f64)
+            .map(|(w, &d)| w.to_f64() * d)
+            .sum();
+        let g_pre: f64 = gain[row * GATE_RANK..(row + 1) * GATE_RANK]
+            .iter()
+            .zip(&down_f64)
+            .map(|(w, &d)| w.to_f64() * d)
+            .sum();
+        let val =
+            (1.0 - f_pre.tanh()) * f64::from(h_row[row]) + g_pre.tanh() * f64::from(m_row[row]);
+        out.push(val as f32);
+    }
+    let mean = out.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / HIDDEN as f64;
+    let inv = 1.0 / (mean + f64::from(EPS)).sqrt();
+    let normed = out
+        .iter()
+        .zip(norm_weight)
+        .map(|(&o, w)| bf16::from_f64(f64::from(o) * inv * w.to_f64()))
+        .collect();
+    (out, normed)
+}
+
+/// Checks one BF16 `depth_gate[_mlp]_step` output against the exact down-projection sum
+/// order (32 blocks of 18 chunks of 8 FMAs) followed by F64 forget/gain/combine/RMSNorm.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one BF16 gate's inputs and outputs"
+)]
+fn check_bf16_gate(
+    label: &str,
+    down_w: &[bf16],
+    forget_w: &[bf16],
+    gain_w: &[bf16],
+    norm_w: &[bf16],
+    input: &[bf16],
+    (h_row, m_row): (&[f32], &[f32]),
+    out: &[f32],
+    normed: &[bf16],
+) {
+    let mut down = [bf16::ZERO; GATE_RANK];
+    for (r, d_out) in down.iter_mut().enumerate() {
+        let w_row = &down_w[r * 2 * HIDDEN..(r + 1) * 2 * HIDDEN];
+        let mut total = 0.0f32;
+        for blk in 0..32 {
+            let mut blk_sum = 0.0f32;
+            for ch in 0..18 {
+                let col = blk * 144 + ch * 8;
+                let mut chunk = 0.0f32;
+                for i in 0..8 {
+                    chunk = w_row[col + i]
+                        .to_f32()
+                        .mul_add(input[col + i].to_f32(), chunk);
+                }
+                blk_sum += chunk;
+            }
+            total += blk_sum;
+        }
+        *d_out = bf16::from_f32(total);
+    }
+    let (out_want, normed_want) = cpu_gate_out_row(&down, forget_w, gain_w, h_row, m_row, norm_w);
+    for row in 0..HIDDEN {
+        let scale = f64::from(h_row[row]).abs() + f64::from(m_row[row]).abs();
+        let err = (f64::from(out[row]) - f64::from(out_want[row])).abs();
+        assert!(
+            err <= 1e-5 * scale,
+            "{label}: out[{row}] = {}, want {}",
+            out[row],
+            out_want[row]
+        );
+    }
+    assert_bf16_close(&format!("{label}: normed"), normed, &normed_want, 1);
+}
+
+/// The chunked message gate against the F64 host reference, with and without the norm.
+/// 77 rows cover a full row tile of 64 and a partial one; h and m rows sit 2 x 2304 floats
+/// apart, as in the model.
 #[test]
-fn message_gate_out_rows_matches_single_row() -> anyhow::Result<()> {
+fn message_gate_out_rows_matches_reference() -> anyhow::Result<()> {
     const ROWS: usize = 77;
     const STRIDE: usize = 2 * HIDDEN;
     let s = Setup::new()?;
     let stream = s.stream();
     let fixture = &s.fixture;
-    let (forget, _) = fixture.bf16("gate.forget_weight")?;
-    let (gain, _) = fixture.bf16("gate.gain_weight")?;
-    let (forget, gain) = (stream.clone_htod(&forget)?, stream.clone_htod(&gain)?);
+    let (forget_host, _) = fixture.bf16("gate.forget_weight")?;
+    let (gain_host, _) = fixture.bf16("gate.gain_weight")?;
+    let (forget, gain) = (
+        stream.clone_htod(&forget_host)?,
+        stream.clone_htod(&gain_host)?,
+    );
     let h_host = pseudo_random(ROWS * STRIDE, 800, 3.0);
     let m_host = pseudo_random(ROWS * STRIDE, 801, 3.0);
     let down_host = pseudo_random_bf16(ROWS * GATE_RANK, 802, 2.0, 0.0);
     let (h, m) = (stream.clone_htod(&h_host)?, stream.clone_htod(&m_host)?);
     let down = stream.clone_htod(&down_host)?;
-    let weight: Vec<bf16> = (0..HIDDEN)
+    let weight_host: Vec<bf16> = (0..HIDDEN)
         .map(|i| bf16::from_f32(0.5 + (i % 97) as f32 / 97.0))
         .collect();
-    let weight = stream.clone_htod(&weight)?;
+    let weight = stream.clone_htod(&weight_host)?;
 
     let mut out = stream.alloc_zeros::<f32>(ROWS * HIDDEN)?;
     let mut normed = stream.alloc_zeros::<bf16>(ROWS * HIDDEN)?;
@@ -528,30 +271,19 @@ fn message_gate_out_rows_matches_single_row() -> anyhow::Result<()> {
     let (out, normed) = (stream.clone_dtoh(&out)?, stream.clone_dtoh(&normed)?);
     let out_plain = stream.clone_dtoh(&out_plain)?;
 
-    let mut counter = stream.alloc_zeros::<u32>(GATE_SLOTS)?;
     let mut worst = 0.0f32;
     for row in 0..ROWS {
-        let h_row = stream.clone_htod(&h_host[row * STRIDE..row * STRIDE + HIDDEN])?;
-        let m_row = stream.clone_htod(&m_host[row * STRIDE..row * STRIDE + HIDDEN])?;
-        let down_row = stream.clone_htod(&down_host[row * GATE_RANK..(row + 1) * GATE_RANK])?;
-        let mut out_want = stream.alloc_zeros::<f32>(HIDDEN)?;
-        let mut normed_want = stream.alloc_zeros::<bf16>(HIDDEN)?;
-        s.misc.message_gate_out(
-            stream,
-            &down_row,
-            &mut [GateSlot {
-                forget: &forget,
-                gain: &gain,
-                norm: Some((&weight, normed_want.as_view_mut())),
-            }],
-            &h_row,
-            0,
-            &m_row,
-            &mut out_want,
-            &mut counter,
-            EPS,
-        )?;
-        let out_want = stream.clone_dtoh(&out_want)?;
+        let h_row = &h_host[row * STRIDE..row * STRIDE + HIDDEN];
+        let m_row = &m_host[row * STRIDE..row * STRIDE + HIDDEN];
+        let down_row = &down_host[row * GATE_RANK..(row + 1) * GATE_RANK];
+        let (out_want, normed_want) = cpu_gate_out_row(
+            down_row,
+            &forget_host,
+            &gain_host,
+            h_row,
+            m_row,
+            &weight_host,
+        );
         let range = row * HIDDEN..(row + 1) * HIDDEN;
         assert_eq!(
             out[range.clone()],
@@ -559,7 +291,7 @@ fn message_gate_out_rows_matches_single_row() -> anyhow::Result<()> {
             "row {row}: out with and without the norm"
         );
         for (d, (&got, &want)) in out[range.clone()].iter().zip(&out_want).enumerate() {
-            let scale = h_host[row * STRIDE + d].abs() + m_host[row * STRIDE + d].abs();
+            let scale = h_row[d].abs() + m_row[d].abs();
             let error = (got - want).abs() / scale;
             worst = worst.max(error);
             assert!(
@@ -570,154 +302,11 @@ fn message_gate_out_rows_matches_single_row() -> anyhow::Result<()> {
         assert_bf16_close(
             &format!("row {row}: normed"),
             &normed[range],
-            &stream.clone_dtoh(&normed_want)?,
+            &normed_want,
             1,
         );
     }
     eprintln!("largest gate output error: {worst:.2e} of |h| + |m|");
-    Ok(())
-}
-
-/// The one-launch gate against the down-projection GEMV and `message_gate_out`, for three
-/// gates (the last without a norm) with h rows given apart and shared, three runs each so
-/// the barrier counters cycle. The down projection sums in another order than the GEMV, so
-/// each BF16 value may differ by one ulp. From the kernel's own down projection,
-/// `message_gate_out` must give the same output bit for bit and the same normalized output
-/// within one BF16 ulp (the sum of squares adds in another order).
-#[test]
-#[expect(clippy::too_many_lines, reason = "three gates, two references")]
-fn message_gate_step_matches_gemv_and_gate_out() -> anyhow::Result<()> {
-    let s = Setup::new()?;
-    let stream = s.stream();
-    let linear = Linear::load(s.gpu.context())?;
-    let upload = |len: usize, seed: u32, scale: f32| -> anyhow::Result<CudaSlice<bf16>> {
-        Ok(stream.clone_htod(&pseudo_random_bf16(len, seed, scale, 0.0))?)
-    };
-    let downs = [
-        upload(GATE_RANK * 2 * HIDDEN, 930, 0.05)?,
-        upload(GATE_RANK * 2 * HIDDEN, 931, 0.05)?,
-        upload(GATE_RANK * 2 * HIDDEN, 932, 0.05)?,
-    ];
-    let inputs = [
-        upload(2 * HIDDEN, 933, 2.0)?,
-        upload(2 * HIDDEN, 934, 2.0)?,
-        upload(2 * HIDDEN, 935, 2.0)?,
-    ];
-    let forgets = [
-        upload(HIDDEN * GATE_RANK, 936, 0.3)?,
-        upload(HIDDEN * GATE_RANK, 937, 0.3)?,
-        upload(HIDDEN * GATE_RANK, 938, 0.3)?,
-    ];
-    let gains = [
-        upload(HIDDEN * GATE_RANK, 939, 0.3)?,
-        upload(HIDDEN * GATE_RANK, 940, 0.3)?,
-        upload(HIDDEN * GATE_RANK, 941, 0.3)?,
-    ];
-    let norm_weights: Vec<CudaSlice<bf16>> = (0..2)
-        .map(|k| Ok(stream.clone_htod(&pseudo_random_bf16(HIDDEN, 942 + k, 0.5, 1.0))?))
-        .collect::<anyhow::Result<_>>()?;
-    let h_host = pseudo_random(GATE_SLOTS * HIDDEN, 944, 3.0);
-    let m_host = pseudo_random(GATE_SLOTS * HIDDEN, 945, 3.0);
-    let (h, m) = (stream.clone_htod(&h_host)?, stream.clone_htod(&m_host)?);
-    let mut counter = stream.alloc_zeros::<u32>(GATE_SLOTS)?;
-    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
-
-    for (run, h_stride) in [HIDDEN, 0, HIDDEN].into_iter().enumerate() {
-        let mut out = stream.alloc_zeros::<f32>(GATE_SLOTS * HIDDEN)?;
-        let mut down = stream.alloc_zeros::<bf16>(GATE_SLOTS * GATE_RANK)?;
-        let mut normed: Vec<CudaSlice<bf16>> = (0..2)
-            .map(|_| Ok(stream.alloc_zeros::<bf16>(HIDDEN)?))
-            .collect::<anyhow::Result<_>>()?;
-        let [n0, n1] = &mut normed[..] else {
-            unreachable!()
-        };
-        let mut gates = [
-            GateStep {
-                down_weight: Some(&downs[0]),
-                input: inputs[0].as_view(),
-                forget: &forgets[0],
-                gain: &gains[0],
-                fp8: None,
-                norm: Some((&norm_weights[0], n0.as_view_mut())),
-            },
-            GateStep {
-                down_weight: Some(&downs[1]),
-                input: inputs[1].as_view(),
-                forget: &forgets[1],
-                gain: &gains[1],
-                fp8: None,
-                norm: Some((&norm_weights[1], n1.as_view_mut())),
-            },
-            GateStep {
-                down_weight: Some(&downs[2]),
-                input: inputs[2].as_view(),
-                forget: &forgets[2],
-                gain: &gains[2],
-                fp8: None,
-                norm: None,
-            },
-        ];
-        s.misc.message_gate_step(
-            stream,
-            &mut gates,
-            &h,
-            h_stride,
-            &m,
-            &mut out,
-            Some(&mut down),
-            EPS,
-        )?;
-        let out = stream.clone_dtoh(&out)?;
-        let down = stream.clone_dtoh(&down)?;
-        for k in 0..GATE_SLOTS {
-            let label = format!("run {run}, gate {k}");
-            let mut down_want = stream.alloc_zeros::<bf16>(GATE_RANK)?;
-            linear.gemv_bf16(
-                stream,
-                &mut [Gemv::new(&downs[k], &inputs[k], &mut down_want)],
-                Start::Serial,
-            )?;
-            let own_down = &down[k * GATE_RANK..(k + 1) * GATE_RANK];
-            assert_bf16_close(
-                &format!("{label}: down"),
-                own_down,
-                &stream.clone_dtoh(&down_want)?,
-                1,
-            );
-            let h_row = stream.clone_htod(&h_host[k * h_stride..k * h_stride + HIDDEN])?;
-            let m_row = stream.clone_htod(&m_host[k * HIDDEN..(k + 1) * HIDDEN])?;
-            let mut out_want = stream.alloc_zeros::<f32>(HIDDEN)?;
-            let mut normed_want = stream.alloc_zeros::<bf16>(HIDDEN)?;
-            s.misc.message_gate_out(
-                stream,
-                &stream.clone_htod(own_down)?,
-                &mut [GateSlot {
-                    forget: &forgets[k],
-                    gain: &gains[k],
-                    norm: norm_weights.get(k).map(|w| (w, normed_want.as_view_mut())),
-                }],
-                &h_row,
-                0,
-                &m_row,
-                &mut out_want,
-                &mut counter,
-                EPS,
-            )?;
-            assert_eq!(
-                bits(&out[k * HIDDEN..(k + 1) * HIDDEN]),
-                bits(&stream.clone_dtoh(&out_want)?),
-                "{label}: out"
-            );
-            if k < 2 {
-                assert_bf16_close(
-                    &format!("{label}: normed"),
-                    &stream.clone_dtoh(&normed[k])?,
-                    &stream.clone_dtoh(&normed_want)?,
-                    1,
-                );
-            }
-        }
-    }
     Ok(())
 }
 
@@ -818,7 +407,6 @@ fn message_gate_step_fp8_matches_reference() -> anyhow::Result<()> {
     let stream = setup.stream();
     let fp8 = LinearFp8::load(setup.gpu.context())?;
     let mut gates_fp8 = Vec::new();
-    let mut bf16_weights = Vec::new();
     let mut inputs = Vec::new();
     for k in 0..GATES {
         let seed = 960 + 10 * u32::try_from(k)?;
@@ -833,7 +421,6 @@ fn message_gate_step_fp8_matches_reference() -> anyhow::Result<()> {
             fp8.quantize_any(stream, &forget, HIDDEN, GATE_RANK)?,
             fp8.quantize_any(stream, &gain, HIDDEN, GATE_RANK)?,
         ]);
-        bf16_weights.push([down, forget, gain]);
         inputs.push(pseudo_random_bf16(2 * HIDDEN, seed + 3, 2.0, 0.0));
     }
     let input_dev: Vec<CudaSlice<bf16>> = inputs
@@ -851,16 +438,13 @@ fn message_gate_step_fp8_matches_reference() -> anyhow::Result<()> {
         let mut normed = stream.alloc_zeros::<bf16>(HIDDEN)?;
         let mut gates: Vec<GateStep<'_>> = (0..GATES)
             .map(|k| GateStep {
-                down_weight: Some(&bf16_weights[k][0]),
                 input: input_dev[k].as_view(),
-                forget: &bf16_weights[k][1],
-                gain: &bf16_weights[k][2],
-                fp8: Some(&gates_fp8[k]),
+                fp8: &gates_fp8[k],
                 norm: None,
             })
             .collect();
         gates[0].norm = Some((&norm_weight, normed.as_view_mut()));
-        setup.misc.message_gate_step(
+        setup.misc.message_gate_step_fp8(
             stream,
             &mut gates,
             &h_dev,
@@ -952,8 +536,9 @@ fn decode_prologue_matches_separate_kernels() -> anyhow::Result<()> {
 }
 
 /// Fused pre-attention `depth_gate_step` matches separate `depth_attention_step` +
-/// `message_gate_step` for both BF16 and FP8 weights, both shared (1 query) and separate
-/// (3 queries) attention inputs, across block counts.
+/// `message_gate_step_fp8` (0-ULP for FP8) and `depth_attention_step` + F64 host reference
+/// (for BF16), for both shared (1 query) and separate (3 queries) attention inputs, across
+/// block counts.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -966,25 +551,29 @@ fn depth_gate_step_matches_separate_kernels() -> anyhow::Result<()> {
     let routing = Routing::load(gpu.context())?;
     let linear_fp8 = LinearFp8::load(gpu.context())?;
 
-    let down_w: Vec<CudaSlice<bf16>> = (0..3)
-        .map(|k| {
-            Ok(stream.clone_htod(&pseudo_random_bf16(
-                GATE_RANK * 2 * HIDDEN,
-                800 + k,
-                0.1,
-                0.0,
-            ))?)
-        })
+    let down_host: Vec<Vec<bf16>> = (0..3)
+        .map(|k| pseudo_random_bf16(GATE_RANK * 2 * HIDDEN, 800 + k, 0.1, 0.0))
+        .collect();
+    let forget_host: Vec<Vec<bf16>> = (0..3)
+        .map(|k| pseudo_random_bf16(HIDDEN * GATE_RANK, 810 + k, 0.1, 0.0))
+        .collect();
+    let gain_host: Vec<Vec<bf16>> = (0..3)
+        .map(|k| pseudo_random_bf16(HIDDEN * GATE_RANK, 820 + k, 0.1, 0.0))
+        .collect();
+    let norm_host: Vec<Vec<bf16>> = (0..3)
+        .map(|k| pseudo_random_bf16(HIDDEN, 830 + k, 0.5, 1.0))
+        .collect();
+    let down_w: Vec<CudaSlice<bf16>> = down_host
+        .iter()
+        .map(|w| Ok(stream.clone_htod(w)?))
         .collect::<anyhow::Result<_>>()?;
-    let forget_w: Vec<CudaSlice<bf16>> = (0..3)
-        .map(|k| {
-            Ok(stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 810 + k, 0.1, 0.0))?)
-        })
+    let forget_w: Vec<CudaSlice<bf16>> = forget_host
+        .iter()
+        .map(|w| Ok(stream.clone_htod(w)?))
         .collect::<anyhow::Result<_>>()?;
-    let gain_w: Vec<CudaSlice<bf16>> = (0..3)
-        .map(|k| {
-            Ok(stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 820 + k, 0.1, 0.0))?)
-        })
+    let gain_w: Vec<CudaSlice<bf16>> = gain_host
+        .iter()
+        .map(|w| Ok(stream.clone_htod(w)?))
         .collect::<anyhow::Result<_>>()?;
     let fp8_w: Vec<[Fp8Matrix; 3]> = (0..3)
         .map(|k| {
@@ -995,13 +584,15 @@ fn depth_gate_step_matches_separate_kernels() -> anyhow::Result<()> {
             ])
         })
         .collect::<anyhow::Result<_>>()?;
-    let norm_w: Vec<CudaSlice<bf16>> = (0..3)
-        .map(|k| Ok(stream.clone_htod(&pseudo_random_bf16(HIDDEN, 830 + k, 0.5, 1.0))?))
+    let norm_w: Vec<CudaSlice<bf16>> = norm_host
+        .iter()
+        .map(|w| Ok(stream.clone_htod(w)?))
         .collect::<anyhow::Result<_>>()?;
     let msg_half: Vec<CudaSlice<bf16>> = (0..3)
         .map(|k| Ok(stream.clone_htod(&pseudo_random_bf16(HIDDEN, 840 + k, 0.6, 0.0))?))
         .collect::<anyhow::Result<_>>()?;
-    let m_buf = stream.clone_htod(&pseudo_random(3 * HIDDEN, 850, 0.7))?;
+    let m_host = pseudo_random(3 * HIDDEN, 850, 0.7);
+    let m_buf = stream.clone_htod(&m_host)?;
     let partial_bf16 = stream.clone_htod(&pseudo_random_bf16(HIDDEN, 851, 0.8, 0.0))?;
 
     for &(nb, shared, use_fp8) in &[
@@ -1014,7 +605,7 @@ fn depth_gate_step_matches_separate_kernels() -> anyhow::Result<()> {
         let blocks = stream.clone_htod(&pseudo_random(nb * HIDDEN, 860 + nb as u32, 0.5))?;
         let queries = stream.clone_htod(&pseudo_random(nq * HIDDEN, 870 + nq as u32, 0.4))?;
 
-        // Reference: depth_attention_step -> message_gate_step.
+        // Reference Phase 1: depth_attention_step.
         let mut ref_normed_partial = stream.alloc_zeros::<f32>(HIDDEN)?;
         let mut ref_attn_in = stream.alloc_zeros::<f32>(nq * HIDDEN)?;
         let mut ref_gate_in: Vec<CudaSlice<bf16>> = (0..3)
@@ -1053,49 +644,6 @@ fn depth_gate_step_matches_separate_kernels() -> anyhow::Result<()> {
                 ],
                 dst_stride: 0,
             },
-            EPS,
-        )?;
-        let mut ref_out = stream.alloc_zeros::<f32>(3 * HIDDEN)?;
-        let mut ref_qkv: [CudaSlice<bf16>; 3] = [
-            stream.alloc_zeros(HIDDEN)?,
-            stream.alloc_zeros(HIDDEN)?,
-            stream.alloc_zeros(HIDDEN)?,
-        ];
-        let [rq0, rq1, rq2] = &mut ref_qkv;
-        let mut ref_steps = [
-            GateStep {
-                down_weight: Some(&down_w[0]),
-                input: rg0.as_view(),
-                forget: &forget_w[0],
-                gain: &gain_w[0],
-                fp8: use_fp8.then_some(&fp8_w[0]),
-                norm: Some((&norm_w[0], rq0.as_view_mut())),
-            },
-            GateStep {
-                down_weight: Some(&down_w[1]),
-                input: rg1.as_view(),
-                forget: &forget_w[1],
-                gain: &gain_w[1],
-                fp8: use_fp8.then_some(&fp8_w[1]),
-                norm: Some((&norm_w[1], rq1.as_view_mut())),
-            },
-            GateStep {
-                down_weight: Some(&down_w[2]),
-                input: rg2.as_view(),
-                forget: &forget_w[2],
-                gain: &gain_w[2],
-                fp8: use_fp8.then_some(&fp8_w[2]),
-                norm: Some((&norm_w[2], rq2.as_view_mut())),
-            },
-        ];
-        misc.message_gate_step(
-            stream,
-            &mut ref_steps,
-            &ref_attn_in,
-            if shared { 0 } else { HIDDEN },
-            &m_buf,
-            &mut ref_out,
-            None,
             EPS,
         )?;
 
@@ -1159,26 +707,84 @@ fn depth_gate_step_matches_separate_kernels() -> anyhow::Result<()> {
             &stream.clone_dtoh(&got_normed_partial)?,
             &stream.clone_dtoh(&ref_normed_partial)?,
         );
-        assert_f32_exact(
-            &format!("{label}: out"),
-            &stream.clone_dtoh(&got_out)?,
-            &stream.clone_dtoh(&ref_out)?,
-        );
-        for k in 0..3 {
-            assert_bf16_close(
-                &format!("{label}: qkv[{k}]"),
-                &stream.clone_dtoh(&got_qkv[k])?,
-                &stream.clone_dtoh(&ref_qkv[k])?,
-                0,
+        if use_fp8 {
+            let mut ref_out = stream.alloc_zeros::<f32>(3 * HIDDEN)?;
+            let mut ref_qkv: [CudaSlice<bf16>; 3] = [
+                stream.alloc_zeros(HIDDEN)?,
+                stream.alloc_zeros(HIDDEN)?,
+                stream.alloc_zeros(HIDDEN)?,
+            ];
+            let [rq0, rq1, rq2] = &mut ref_qkv;
+            let mut ref_steps = [
+                GateStep {
+                    input: rg0.as_view(),
+                    fp8: &fp8_w[0],
+                    norm: Some((&norm_w[0], rq0.as_view_mut())),
+                },
+                GateStep {
+                    input: rg1.as_view(),
+                    fp8: &fp8_w[1],
+                    norm: Some((&norm_w[1], rq1.as_view_mut())),
+                },
+                GateStep {
+                    input: rg2.as_view(),
+                    fp8: &fp8_w[2],
+                    norm: Some((&norm_w[2], rq2.as_view_mut())),
+                },
+            ];
+            misc.message_gate_step_fp8(
+                stream,
+                &mut ref_steps,
+                &ref_attn_in,
+                if shared { 0 } else { HIDDEN },
+                &m_buf,
+                &mut ref_out,
+                None,
+                EPS,
+            )?;
+            assert_f32_exact(
+                &format!("{label}: out"),
+                &stream.clone_dtoh(&got_out)?,
+                &stream.clone_dtoh(&ref_out)?,
             );
+            for k in 0..3 {
+                assert_bf16_close(
+                    &format!("{label}: qkv[{k}]"),
+                    &stream.clone_dtoh(&got_qkv[k])?,
+                    &stream.clone_dtoh(&ref_qkv[k])?,
+                    0,
+                );
+            }
+        } else {
+            let ref_h = stream.clone_dtoh(&ref_attn_in)?;
+            let got_out_h = stream.clone_dtoh(&got_out)?;
+            for k in 0..3 {
+                let h_off = if shared { 0 } else { k * HIDDEN };
+                let gate_in = stream.clone_dtoh(&ref_gate_in[k])?;
+                let got_normed = stream.clone_dtoh(&got_qkv[k])?;
+                check_bf16_gate(
+                    &format!("{label}: gate[{k}]"),
+                    &down_host[k],
+                    &forget_host[k],
+                    &gain_host[k],
+                    &norm_host[k],
+                    &gate_in,
+                    (
+                        &ref_h[h_off..h_off + HIDDEN],
+                        &m_host[k * HIDDEN..(k + 1) * HIDDEN],
+                    ),
+                    &got_out_h[k * HIDDEN..(k + 1) * HIDDEN],
+                    &got_normed,
+                );
+            }
         }
     }
     Ok(())
 }
 
 /// Fused pre-MLP `depth_gate_mlp_step` matches separate `depth_attention_step` +
-/// `message_gate_step` bit-for-bit (0-ULP) for both BF16 and FP8 weights, with and without
-/// `conv_hidden`, across block counts.
+/// `message_gate_step_fp8` (0-ULP for FP8) and `depth_attention_step` + F64 host reference
+/// (for BF16), with and without `conv_hidden`, across block counts.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1191,17 +797,22 @@ fn depth_gate_mlp_step_matches_separate_kernels() -> anyhow::Result<()> {
     let routing = Routing::load(gpu.context())?;
     let linear_fp8 = LinearFp8::load(gpu.context())?;
 
-    let down_w = stream.clone_htod(&pseudo_random_bf16(GATE_RANK * 2 * HIDDEN, 900, 0.1, 0.0))?;
-    let forget_w = stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 901, 0.1, 0.0))?;
-    let gain_w = stream.clone_htod(&pseudo_random_bf16(HIDDEN * GATE_RANK, 902, 0.1, 0.0))?;
+    let down_host = pseudo_random_bf16(GATE_RANK * 2 * HIDDEN, 900, 0.1, 0.0);
+    let forget_host = pseudo_random_bf16(HIDDEN * GATE_RANK, 901, 0.1, 0.0);
+    let gain_host = pseudo_random_bf16(HIDDEN * GATE_RANK, 902, 0.1, 0.0);
+    let norm_host = pseudo_random_bf16(HIDDEN, 903, 0.5, 1.0);
+    let down_w = stream.clone_htod(&down_host)?;
+    let forget_w = stream.clone_htod(&forget_host)?;
+    let gain_w = stream.clone_htod(&gain_host)?;
     let fp8_w = [
         linear_fp8.quantize_any(stream, &down_w, GATE_RANK, 2 * HIDDEN)?,
         linear_fp8.quantize_any(stream, &forget_w, HIDDEN, GATE_RANK)?,
         linear_fp8.quantize_any(stream, &gain_w, HIDDEN, GATE_RANK)?,
     ];
-    let norm_w = stream.clone_htod(&pseudo_random_bf16(HIDDEN, 903, 0.5, 1.0))?;
+    let norm_w = stream.clone_htod(&norm_host)?;
     let msg_half = stream.clone_htod(&pseudo_random_bf16(HIDDEN, 904, 0.6, 0.0))?;
-    let m_buf = stream.clone_htod(&pseudo_random(HIDDEN, 905, 0.7))?;
+    let m_host = pseudo_random(HIDDEN, 905, 0.7);
+    let m_buf = stream.clone_htod(&m_host)?;
     let conv_w = stream.clone_htod(&pseudo_random_bf16(4 * HIDDEN, 906, 0.3, 0.0))?;
     let query = stream.clone_htod(&pseudo_random(HIDDEN, 907, 0.4))?;
     let partial_x = stream.clone_htod(&pseudo_random_bf16(HIDDEN, 908, 0.8, 0.0))?;
@@ -1219,7 +830,7 @@ fn depth_gate_mlp_step_matches_separate_kernels() -> anyhow::Result<()> {
     {
         let blocks = stream.clone_htod(&pseudo_random(nb * HIDDEN, 920 + idx as u32, 0.5))?;
 
-        // Reference: depth_attention_step -> message_gate_step.
+        // Reference Phase 1: depth_attention_step.
         let mut ref_conv_state = stream.clone_htod(&conv_state_init)?;
         let mut ref_residual = stream.alloc_zeros::<f32>(HIDDEN)?;
         let mut ref_mlp_in = stream.alloc_zeros::<f32>(HIDDEN)?;
@@ -1251,26 +862,6 @@ fn depth_gate_mlp_step_matches_separate_kernels() -> anyhow::Result<()> {
                 ],
                 dst_stride: 0,
             },
-            EPS,
-        )?;
-        let mut ref_gated = stream.alloc_zeros::<f32>(HIDDEN)?;
-        let mut ref_mlp_x = stream.alloc_zeros::<bf16>(HIDDEN)?;
-        let mut ref_steps = [GateStep {
-            down_weight: Some(&down_w),
-            input: ref_gate_in.as_view(),
-            forget: &forget_w,
-            gain: &gain_w,
-            fp8: use_fp8.then_some(&fp8_w),
-            norm: Some((&norm_w, ref_mlp_x.as_view_mut())),
-        }];
-        misc.message_gate_step(
-            stream,
-            &mut ref_steps,
-            &ref_mlp_in,
-            0,
-            &m_buf,
-            &mut ref_gated,
-            None,
             EPS,
         )?;
 
@@ -1318,17 +909,48 @@ fn depth_gate_mlp_step_matches_separate_kernels() -> anyhow::Result<()> {
             &stream.clone_dtoh(&got_conv_state)?,
             &stream.clone_dtoh(&ref_conv_state)?,
         );
-        assert_f32_exact(
-            &format!("{label}: gated"),
-            &stream.clone_dtoh(&got_gated)?,
-            &stream.clone_dtoh(&ref_gated)?,
-        );
-        assert_bf16_close(
-            &format!("{label}: mlp_x"),
-            &stream.clone_dtoh(&got_mlp_x)?,
-            &stream.clone_dtoh(&ref_mlp_x)?,
-            0,
-        );
+        if use_fp8 {
+            let mut ref_gated = stream.alloc_zeros::<f32>(HIDDEN)?;
+            let mut ref_mlp_x = stream.alloc_zeros::<bf16>(HIDDEN)?;
+            let mut ref_steps = [GateStep {
+                input: ref_gate_in.as_view(),
+                fp8: &fp8_w,
+                norm: Some((&norm_w, ref_mlp_x.as_view_mut())),
+            }];
+            misc.message_gate_step_fp8(
+                stream,
+                &mut ref_steps,
+                &ref_mlp_in,
+                0,
+                &m_buf,
+                &mut ref_gated,
+                None,
+                EPS,
+            )?;
+            assert_f32_exact(
+                &format!("{label}: gated"),
+                &stream.clone_dtoh(&got_gated)?,
+                &stream.clone_dtoh(&ref_gated)?,
+            );
+            assert_bf16_close(
+                &format!("{label}: mlp_x"),
+                &stream.clone_dtoh(&got_mlp_x)?,
+                &stream.clone_dtoh(&ref_mlp_x)?,
+                0,
+            );
+        } else {
+            check_bf16_gate(
+                &label,
+                &down_host,
+                &forget_host,
+                &gain_host,
+                &norm_host,
+                &stream.clone_dtoh(&ref_gate_in)?,
+                (&stream.clone_dtoh(&ref_mlp_in)?, &m_host),
+                &stream.clone_dtoh(&got_gated)?,
+                &stream.clone_dtoh(&got_mlp_x)?,
+            );
+        }
     }
     Ok(())
 }

@@ -19,10 +19,9 @@ use serde_json::Value;
 use siphon::{Checkpoint, TextConfig};
 
 use super::Loader;
-use super::dflash::tap_layout;
 use super::draft::{HEAD_DIM, HIDDEN, KV_HEADS};
 use crate::gpu::{HostMapped, ScratchPool};
-use crate::ops::spec::TapLayout;
+use crate::ops::spec::{MAX_TAPS, TapLayout};
 
 /// Rows of a draft block: the anchor and 7 mask rows.
 const BLOCK: usize = 8;
@@ -473,4 +472,36 @@ fn check_config(c: &Value, target: &TextConfig) -> anyhow::Result<(usize, usize)
         "the mask token {mask_token} is outside the vocabulary"
     );
     Ok((layers, mask_token))
+}
+
+/// The taps of `dflash_config.target_layer_ids`: visit ids of the target, whose input
+/// partial block is the tap, or the visit count for the final normed hidden state, last.
+fn tap_layout(c: &Value, target: &TextConfig) -> anyhow::Result<TapLayout> {
+    let ids = c
+        .pointer("/dflash_config/target_layer_ids")
+        .and_then(Value::as_array)
+        .context("config.json lacks dflash_config.target_layer_ids")?;
+    let visits = target.layer_visits();
+    let mut layout = TapLayout {
+        visits: Vec::new(),
+        final_hidden: false,
+    };
+    for (i, id) in ids.iter().enumerate() {
+        let id = usize::try_from(id.as_u64().context("a target layer id is not an integer")?)?;
+        if id == visits && i + 1 == ids.len() {
+            layout.final_hidden = true;
+        } else {
+            ensure!(
+                id < visits,
+                "target layer id {id} is past the {visits} visits"
+            );
+            layout.visits.push(id);
+        }
+    }
+    ensure!(
+        (1..=MAX_TAPS).contains(&layout.len()),
+        "{} taps, expected 1 to {MAX_TAPS}",
+        layout.len()
+    );
+    Ok(layout)
 }

@@ -4,13 +4,13 @@
 //! Every Inkling layer has 24 query heads, 8 KV heads of width 128 and 16-wide relative
 //! states. A decode step for one layer is:
 //!
-//! 1. [`Attention::relative_bias`] turns the relative states into the bias table row of each
+//! 1. [`Attention::relative_bias_rows`] turns the relative states into the bias table row of each
 //!    head.
 //! 2. [`Attention::append`] writes the token's key and value into the layer's [`KvCache`].
 //! 3. [`Attention::decode_attention`] attends from the token's query over the cache.
 //!
 //! [`Attention::decode_step`] runs a layer's whole decode step from its projections in one
-//! launch: the post-processing of `Norm::attention_post`, steps 1 to 3, and the output gate.
+//! launch: the post-processing of `Norm::attention_post_rows`, steps 1 to 3, and the output gate.
 //!
 //! [`Attention::prefill_attention`] does steps 2 and 3 for a chunk of up to
 //! [`MAX_PREFILL_ROWS`] consecutive tokens with tensor cores, after
@@ -38,8 +38,8 @@ use cudarc::driver::{
 use half::bf16;
 
 pub use kv_cache::{KvCache, KvData, RingSlab};
-pub use scratch::{AttentionScratch, DecodeStep, KvRounding, PrefillScratch, RowsAttentionScratch};
-pub use siphon::{KvFormat, KvQuant};
+pub use scratch::{AttentionScratch, DecodeStep, PrefillScratch, RowsAttentionScratch};
+pub use siphon::KvFormat;
 
 use crate::{
     gpu::{DeviceIn, DeviceOut, KernelArgs, cubin, load_module},
@@ -300,7 +300,6 @@ struct TreeArgs<'a> {
 /// CUDA entry points for attention and its KV cache operations.
 #[derive(Debug)]
 pub struct Attention {
-    relative_bias: CudaFunction,
     relative_bias_rows: CudaFunction,
     kv_append: [CudaFunction; 2],
     kv_append_rows: [CudaFunction; 4],
@@ -332,7 +331,6 @@ pub struct Attention {
     /// Default split-K policy used by [`Attention::attention_batch`].
     batch_split_mode: BatchSplitMode,
     kv_round: CudaFunction,
-    kv_round_channels: CudaFunction,
 }
 
 fn load_with_smem(
@@ -496,7 +494,6 @@ impl Attention {
             load_with_smem(decode, "decode_step_fp4_g32", 0, true)?,
         ];
         Ok(Self {
-            relative_bias: decode.load_function("relative_bias_bf16")?,
             relative_bias_rows: decode.load_function("relative_bias_rows_bf16")?,
             kv_append: [
                 decode.load_function("kv_append_bf16")?,
@@ -571,7 +568,6 @@ impl Attention {
             sms,
             batch_split_mode,
             kv_round: decode.load_function("kv_round_bf16")?,
-            kv_round_channels: decode.load_function("kv_round_channels_bf16")?,
         })
     }
 
@@ -592,15 +588,16 @@ impl Attention {
         self.batch_split_mode = mode;
     }
 
-    /// Rounds `rows` rows of keys `k` and values `v` (`[rows, 8, 128]`) as `rounding` writes
-    /// them, in place.
+    /// Rounds `rows` rows of keys `k` and values `v` (`[rows, 8, 128]`) in place to NVFP4
+    /// (group 16 when `!group32`) or NVFP4-G32 (group 32 when `group32`) values, so native
+    /// NVFP4 caches and recent-token readers see one identical representation.
     pub fn round_rows(
         &self,
         stream: &CudaStream,
         k: &mut impl DeviceOut<bf16>,
         v: &mut impl DeviceOut<bf16>,
         rows: usize,
-        rounding: KvRounding,
+        group32: bool,
     ) -> anyhow::Result<()> {
         let (mut k, mut v) = (k.view_mut(), v.view_mut());
         check_len("k", k.len(), rows * KV_ROW)?;
@@ -608,103 +605,15 @@ impl Attention {
         let mut args = KernelArgs::default();
         args.ptr_mut(&mut k, stream)
             .ptr_mut(&mut v, stream)
-            .u64(0)
-            .u32(0)
-            .i32(rounding.write_mode())
-            .i32(i32::from(rounding.rotate))
-            .i32(3);
-        self.launch_round(stream, &args, rows)
-    }
-
-    /// Rounds the row of `cache` at the position in the device word `position` as
-    /// `rounding` writes it, in place: what a decode step appended.
-    pub fn round_cache_row(
-        &self,
-        stream: &CudaStream,
-        cache: &mut KvCache,
-        position: u64,
-        rounding: KvRounding,
-    ) -> anyhow::Result<()> {
-        ensure!(cache.window.is_none(), "only global caches are rounded");
-        let KvData::Bf16 { keys, values } = &mut *cache.data else {
-            anyhow::bail!("4-bit rounding needs a BF16 cache");
-        };
-        let mut args = KernelArgs::default();
-        args.ptr_mut(keys, stream)
-            .ptr_mut(values, stream)
-            .u64(position)
-            .u32(0)
-            .i32(rounding.write_mode())
-            .i32(i32::from(rounding.rotate))
-            .i32(3);
-        self.launch_round(stream, &args, 1)
-    }
-
-    /// Rounds rows `first .. first + rows` of `cache` to `rounding`'s 4-bit format as they
-    /// age out of its recent window: values per token, keys per token or, with
-    /// [`KvRounding::keys_per_channel`], per channel over groups of
-    /// [`KvRounding::channel_rows`] (`first` and `rows` multiples of it).
-    pub fn age_rows(
-        &self,
-        stream: &CudaStream,
-        cache: &mut KvCache,
-        first: usize,
-        rows: usize,
-        rounding: KvRounding,
-    ) -> anyhow::Result<()> {
-        ensure!(first + rows <= cache.slots, "rows past the cache");
-        let KvData::Bf16 { keys, values } = &mut *cache.data else {
-            anyhow::bail!("4-bit rounding needs a BF16 cache");
-        };
-        let mut args = KernelArgs::default();
-        args.ptr_mut(keys, stream)
-            .ptr_mut(values, stream)
-            .u64(0)
-            .u32(u32::try_from(first)?)
-            .i32(rounding.mode())
-            .i32(i32::from(rounding.rotate))
-            .i32(if rounding.keys_per_channel { 2 } else { 3 });
-        self.launch_round(stream, &args, rows)?;
-        if rounding.keys_per_channel {
-            let group = rounding.channel_rows();
-            ensure!(
-                first.is_multiple_of(group) && rows.is_multiple_of(group),
-                "per-channel rows come in groups of {group}"
-            );
-            let groups = rows / group;
-            let mut args = KernelArgs::default();
-            args.ptr_mut(keys, stream)
-                .u32(u32::try_from(first)?)
-                .u32(u32::try_from(groups)?)
-                .i32(rounding.mode());
-            let config = LaunchConfig {
-                grid_dim: (u32::try_from((groups * KV_ROW).div_ceil(256))?, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            // SAFETY: the arguments match `kv_round_channels_bf16(bf16*, unsigned, unsigned,
-            // int)`; the groups lie inside the cache (checked above), and the kernel waits
-            // for earlier kernels before reading.
-            unsafe { args.launch_pdl(stream, &self.kv_round_channels, config) }?;
-        }
-        Ok(())
-    }
-
-    fn launch_round(
-        &self,
-        stream: &CudaStream,
-        args: &KernelArgs,
-        rows: usize,
-    ) -> anyhow::Result<()> {
+            .i32(i32::from(group32));
         let config = LaunchConfig {
             grid_dim: (u32::try_from(rows)?, 2, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        // SAFETY: the arguments match `kv_round_bf16(bf16*, bf16*, const unsigned*, unsigned,
-        // int, int, int)`; every row the grid names lies inside k and v (the caller checks the
-        // cache holds the position), and the kernel calls `pdl_wait()` before its first read
-        // and never triggers its successor early.
+        // SAFETY: the arguments match `kv_round_bf16(bf16*, bf16*, int)`; every row the grid
+        // names lies inside `k` and `v` (checked above), and the kernel calls `pdl_wait()`
+        // before its first read and never triggers its successor early.
         unsafe { args.launch_pdl(stream, &self.kv_round, config) }
     }
 
@@ -1094,49 +1003,8 @@ impl Attention {
 
     /// `bias = rel @ table` for relative states `rel` `[rows, 24, 16]` and the layer's
     /// `rel_logits_proj.proj` table `[16, extent]`, written to `bias` `[rows, 24, extent]`.
-    /// Decode passes one row.
-    ///
-    /// Bit-exact with MLX's BF16 matmul for this shape.
-    pub fn relative_bias(
-        &self,
-        stream: &CudaStream,
-        rel: &impl DeviceIn<bf16>,
-        table: &CudaSlice<bf16>,
-        bias: &mut impl DeviceOut<bf16>,
-    ) -> anyhow::Result<()> {
-        let (rel, mut bias) = (rel.view(), bias.view_mut());
-        ensure!(
-            !rel.is_empty() && rel.len().is_multiple_of(HEADS * REL_DIM),
-            "rel has {} elements, not a positive multiple of {HEADS} x {REL_DIM}",
-            rel.len()
-        );
-        let heads = rel.len() / REL_DIM;
-        let extent = extent("table", table.len(), REL_DIM)?;
-        check_len("bias", bias.len(), heads * extent as usize)?;
-        let config = LaunchConfig {
-            grid_dim: (
-                extent.div_ceil(BIAS_BLOCK),
-                u32::try_from(heads).context("too many rows")?,
-                1,
-            ),
-            block_dim: (BIAS_BLOCK, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let extent = i32::try_from(extent).context("bias table too wide")?;
-        let mut launch = stream.launch_builder(&self.relative_bias);
-        launch.arg(&rel).arg(table).arg(&mut bias).arg(&extent);
-        // SAFETY: the arguments match `relative_bias_bf16(const bf16*, const bf16*, bf16*, int)`.
-        // The kernel takes one head per `blockIdx.y`; the checks above size `rel`, `table`
-        // and `bias` for `heads` heads and `extent` columns, and the kernel skips threads past
-        // `extent`.
-        unsafe { launch.launch(config) }?;
-        Ok(())
-    }
-
-    /// [`Attention::relative_bias`] for a chunk: `rel` `[rows, 24, 16]` and `table`
-    /// `[16, extent]` give `bias` `[rows, 24, extent]`, each value bit for bit as
-    /// [`Attention::relative_bias`] computes it. One block per row keeps the table columns in
-    /// registers across the 24 heads. `extent` must be a multiple of 4.
+    /// Bit-exact with MLX's BF16 matmul for this shape. One block per row keeps the table
+    /// columns in registers across the 24 heads. `extent` must be a multiple of 4.
     pub fn relative_bias_rows(
         &self,
         stream: &CudaStream,
@@ -1215,7 +1083,7 @@ impl Attention {
     /// Attention output `out` `[24, 128]` of the token at `position` (one value), whose query
     /// is `q` `[24, 128]`, over `cache` after the token's append.
     ///
-    /// `bias` `[24, extent]` comes from [`Attention::relative_bias`]; a key at distance `d`
+    /// `bias` `[24, extent]` comes from [`Attention::relative_bias_rows`]; a key at distance `d`
     /// gets `bias[h, d]` when `d < extent` and nothing otherwise. `sinks` `[24]` are the sink
     /// logits. An FP8 cache's E4M3 values are decoded exactly, so only the cache rounding
     /// differs from BF16. One launch: each block reads one KV head over one split of the cache for its 3
@@ -1288,8 +1156,9 @@ impl Attention {
 
     /// One layer's decode step from its projections to the input of its output projection,
     /// in one launch, with the results of these calls in sequence, bit for bit:
-    /// `Norm::attention_post` (writing `k`, `v`, `q` and `r`), [`Attention::relative_bias`]
-    /// of `r` with `s.table`, [`Attention::append`] of `k` and `v`,
+    /// `Norm::attention_post_rows` (writing `k`, `v`, `q` and `r`),
+    /// [`Attention::relative_bias_rows`] of `r` with `s.table`, [`Attention::append`] of `k` and
+    /// `v`,
     /// [`Attention::decode_attention`] with `q` and `s.sinks`, and
     /// `Elementwise::attention_gate` with `s.gate` into `s.out`. It updates the conv states
     /// and appends to `cache` as they do.

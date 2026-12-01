@@ -30,7 +30,6 @@ mod linux {
     use siphon::{Checkpoint, TextConfig};
     use siphon_cuda::{
         Gpu,
-        kv_options::KvOptions,
         model::{Model, Trace},
         ops::attention::KvFormat,
         weights::{WeightFormat, Weights},
@@ -46,7 +45,6 @@ mod linux {
         detail: Option<String>,
         kv: KvFormat,
         weights: WeightFormat,
-        kv_options: KvOptions,
     }
 
     fn args() -> anyhow::Result<Args> {
@@ -55,25 +53,27 @@ mod linux {
         let mut detail = None;
         let mut kv = KvFormat::Bf16;
         let mut weights = WeightFormat::Bf16;
-        let mut kv_options = KvOptions::default();
         let mut it = env::args().skip(1);
         while let Some(arg) = it.next() {
-            if kv_options.parse(&arg, &mut it)? {
-            } else if arg == "--passes" {
-                passes = Some(it.next().context("--passes needs a value")?.parse()?);
-            } else if arg == "--detail" {
-                detail = Some(it.next().context("--detail needs a step name")?);
-            } else if arg == "--kv" {
-                kv = it.next().context("--kv needs bf16 or fp8")?.parse()?;
-            } else if arg == "--weights" {
-                weights = it.next().context("--weights needs bf16 or fp8")?.parse()?;
-            } else {
-                positional.push(PathBuf::from(arg));
+            match arg.as_str() {
+                "--passes" => {
+                    passes = Some(it.next().context("--passes needs a value")?.parse()?);
+                }
+                "--detail" => {
+                    detail = Some(it.next().context("--detail needs a step name")?);
+                }
+                "--kv" => {
+                    kv = it.next().context("--kv needs a value")?.parse()?;
+                }
+                "--weights" => {
+                    weights = it.next().context("--weights needs bf16 or fp8")?.parse()?;
+                }
+                _ => positional.push(PathBuf::from(arg)),
             }
         }
         let [model, capture] = <[PathBuf; 2]>::try_from(positional).ok().context(
             "usage: parity <model-dir> <capture.safetensors> [--passes N] [--detail STEP] \
-             [--kv bf16|fp8] [--weights bf16|fp8] [kv options]",
+             [--kv bf16|fp8|nvfp4|nvfp4-all|nvfp4-g32|nvfp4-g32-all|mixed] [--weights bf16|fp8]",
         )?;
         Ok(Args {
             model,
@@ -82,7 +82,6 @@ mod linux {
             detail,
             kv,
             weights,
-            kv_options,
         })
     }
 
@@ -173,7 +172,6 @@ mod linux {
             args.kv,
             args.weights,
         )?;
-        args.kv_options.apply(&mut model)?;
 
         let mut trace = Trace::default();
         let mut matches = 0;

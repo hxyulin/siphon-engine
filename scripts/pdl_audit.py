@@ -51,9 +51,6 @@ READ_ONLY = {
     "w13", "s13", "g13", "w2", "s2", "g2", "forget", "gain",
     # Split/offloaded expert weights, scales, and 4-bit offset bases (read-only tensors loaded at startup).
     "w13_host", "s13_host", "w2_host", "s2_host", "s13_base", "s2_base",
-    # MXFP6 2-plane expert weights (read-only tensors loaded at startup).
-    "w13_lo4", "w13_hi2", "w2_lo4", "w2_hi2", "w_lo4", "w_hi2",
-    "w13_lo4_host", "w13_hi2_host", "w2_lo4_host", "w2_hi2_host",
     # Depth attention: learned queries (copied from the weights at load) and the RMS
     # norm weights of the destinations.
     "queries", "weight0", "weight1", "weight2", "weight3",
@@ -77,7 +74,6 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     "decode_step_fp4_wide": {"position"},
     "decode_step_fp4_g32_wide": {"position"},
     "decode_combine_wide": {"position_ptr"},
-    "attention_post_bf16": {"position"},
     # The embedding norm and the first layer's input norm.
     "decode_prologue_2304": {"embed_norm", "input_norm"},
     # The draft's block input kernel preloads embed_norm / mask_embed and reads embed.

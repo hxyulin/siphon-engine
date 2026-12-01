@@ -1,30 +1,10 @@
 #include "attention_common.cuh"
 
-// bias[h, r] = sum_k rel[h, k] * table[k, r] for rel [24, 16] and table
-// [16, extent], written as BF16 [24, extent]. One thread per output.
-extern "C" __global__ void __launch_bounds__(256)
-relative_bias_bf16(const __nv_bfloat16* rel, const __nv_bfloat16* table, __nv_bfloat16* bias, int extent) {
-    const int r = blockIdx.x * blockDim.x + threadIdx.x;
-    const int h = blockIdx.y;
-    if (r >= extent) {
-        return;
-    }
-    float a[kRelDim];
-    float b[kRelDim];
-#pragma unroll
-    for (int k = 0; k < kRelDim; ++k) {
-        a[k] = __bfloat162float(rel[h * kRelDim + k]);
-        b[k] = __bfloat162float(table[size_t(k) * extent + r]);
-    }
-    bias[h * extent + r] = __float2bfloat16(relative_bias_dot(a, b));
-}
-
 // The bias of `rows` = gridDim.x rows at once: rel [rows, 24, 16] and table
-// [16, extent] give bias [rows, 24, extent], each value as relative_bias_bf16
-// computes it, bit for bit. Block i takes row i. Thread t keeps table columns
-// 4t..4t+3 (and those 4 * blockDim.x further on) in registers and computes
-// them for all 24 heads, writing 4 values at a time. `extent` is a multiple
-// of 4.
+// [16, extent] give bias [rows, 24, extent], bit-exact with MLX's BF16 matmul.
+// Block i takes row i. Thread t keeps table columns 4t..4t+3 (and those
+// 4 * blockDim.x further on) in registers and computes them for all 24 heads,
+// writing 4 values at a time. `extent` is a multiple of 4.
 extern "C" __global__ void __launch_bounds__(256)
 relative_bias_rows_bf16(const __nv_bfloat16* rel, const __nv_bfloat16* table, __nv_bfloat16* bias, int extent) {
     __shared__ __align__(16) float rel_s[kHeads * kRelDim];
@@ -2089,21 +2069,15 @@ static_assert(sizeof(DecodeWideShared<Fp4Format>) == 80512);
 static_assert(sizeof(DecodeWideShared<Fp4G32Format>) == 76352);
 
 
-// Rounds a global cache's keys and values through a 4-bit format and back, in place,
-// to measure what a 4-bit cache would cost in quality (`KvQuant` on the host). The
-// storage stays BF16, which holds every rounded value exactly for NVFP4 and to 8
-// significant bits for q4_0. Row r is row *start + r of k and v, or row r without
-// start; each row is [8 heads, 128]. One warp per head of one row of k (blockIdx.y
-// 0) or v (1); lane l holds elements 4l .. 4l + 3.
+// Rounds `rows` = gridDim.x rows of BF16 keys `k` and values `v` ([rows, 8, 128])
+// in place to NVFP4 (group 16 when `group32 == 0`) or NVFP4-G32 (group 32 when
+// `group32 != 0`) values so native NVFP4/NVFP4-G32 caches and recent-token readers
+// see one identical representation. BF16 holds every rounded NVFP4 value exactly.
 //
-// mode 1, NVFP4: per 16 elements, scale s = E4M3(amax / 6) rounded to nearest, each
-// element E2M1(x / s) rounded to nearest, ties to even, saturated to +-6.
-// mode 2, q4_0 as llama.cpp's quantize_row_q4_0: per 32 elements, d = m / -8 for the
-// signed element m of largest magnitude, q = min(15, floor(x / d + 8.5)), value
-// (q - 8) * F16(d).
-// With rotate, each head goes through the orthonormal 128-point Hadamard transform
-// before rounding and back after, as if queries and outputs were rotated the same way
-// and the cache stored rotated keys and values.
+// One warp per head of one row of `k` (blockIdx.y == 0) or `v` (blockIdx.y == 1);
+// lane `l` holds elements `4l .. 4l + 3`. Per group of 16 or 32 elements, scale
+// `s = E4M3(amax / 6)` rounded to nearest, each element `E2M1(x / s) * s` rounded
+// to nearest, ties to even, saturated to +-6.
 namespace {
 
 __device__ __forceinline__ float e2m1_round(float y) {
@@ -2129,157 +2103,38 @@ __device__ __forceinline__ float e2m1_round(float y) {
     return copysignf(r, y);
 }
 
-// The orthonormal Hadamard transform (Sylvester order) of the warp's 128 elements;
-// its own inverse.
-__device__ __forceinline__ void hadamard128(float (&x)[4]) {
-    const float a0 = x[0] + x[1], a1 = x[0] - x[1], a2 = x[2] + x[3], a3 = x[2] - x[3];
-    x[0] = a0 + a2;
-    x[2] = a0 - a2;
-    x[1] = a1 + a3;
-    x[3] = a1 - a3;
-    const unsigned lane = threadIdx.x & 31u;
-#pragma unroll
-    for (unsigned m = 1; m < 32; m <<= 1) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float o = __shfl_xor_sync(0xffffffffu, x[j], m);
-            x[j] = (lane & m) ? o - x[j] : x[j] + o;
-        }
-    }
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        x[j] *= 0.08838834764831845f;
-    }
-}
-
-__device__ __forceinline__ void round_nvfp4(float (&x)[4]) {
+__device__ __forceinline__ void round_nvfp4(float (&x)[4], int group32) {
     float amax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    if (group32) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    }
     const __nv_fp8_storage_t s8 = __nv_cvt_float_to_fp8(amax / 6.f, __NV_SATFINITE, __NV_E4M3);
     const float s = __half2float(__half(__nv_cvt_fp8_to_halfraw(s8, __NV_E4M3)));
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         x[j] = s == 0.f ? 0.f : e2m1_round(__fdiv_rn(x[j], s)) * s;
-    }
-}
-
-__device__ __forceinline__ void round_nvfp4_g32(float (&x)[4]) {
-    float amax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-    const __nv_fp8_storage_t s8 = __nv_cvt_float_to_fp8(amax / 6.f, __NV_SATFINITE, __NV_E4M3);
-    const float s = __half2float(__half(__nv_cvt_fp8_to_halfraw(s8, __NV_E4M3)));
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        x[j] = s == 0.f ? 0.f : e2m1_round(__fdiv_rn(x[j], s)) * s;
-    }
-}
-
-__device__ __forceinline__ void round_q4_0(float (&x)[4]) {
-    float m = x[0];
-#pragma unroll
-    for (int j = 1; j < 4; ++j) {
-        if (fabsf(x[j]) > fabsf(m)) {
-            m = x[j];
-        }
-    }
-#pragma unroll
-    for (unsigned o = 1; o < 8; o <<= 1) {
-        const float other = __shfl_xor_sync(0xffffffffu, m, o);
-        // Ties keep the earlier element, as llama.cpp's scan does.
-        const bool lower = (threadIdx.x & o) != 0;
-        if (fabsf(other) > fabsf(m) || (fabsf(other) == fabsf(m) && lower)) {
-            m = other;
-        }
-    }
-    const float d = m / -8.f;
-    const float id = d != 0.f ? 1.f / d : 0.f;
-    const float dh = __half2float(__float2half_rn(d));
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int q = min(15, int(x[j] * id + 8.5f));
-        x[j] = float(q - 8) * dh;
     }
 }
 
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(256)
-kv_round_bf16(__nv_bfloat16* k, __nv_bfloat16* v, const unsigned* start, unsigned first, int mode, int rotate,
-              int which) {
+kv_round_bf16(__nv_bfloat16* k, __nv_bfloat16* v, int group32) {
     // Everything this kernel reads comes from earlier kernels. It never triggers early, so
     // the next kernel starts after it ends.
     pdl_wait();
-    if (!(which & (1 << blockIdx.y))) {
-        return;
-    }
-    const unsigned row = blockIdx.x + first + (start ? *start : 0u);
-    __nv_bfloat16* base = (blockIdx.y == 0 ? k : v) + size_t(row) * kKvRow + (threadIdx.x / 32) * kHeadDim +
+    __nv_bfloat16* base = (blockIdx.y == 0 ? k : v) + size_t(blockIdx.x) * kKvRow + (threadIdx.x / 32) * kHeadDim +
                           (threadIdx.x & 31u) * 4;
     float x[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         x[j] = __bfloat162float(base[j]);
     }
-    if (rotate) {
-        hadamard128(x);
-    }
-    if (mode == 1) {
-        round_nvfp4(x);
-    } else if (mode == 2) {
-        round_q4_0(x);
-    } else if (mode == 4) {
-        round_nvfp4_g32(x);
-    } else {
-        unpack_e4m3x4(pack_e4m3x4(x[0], x[1], x[2], x[3]), x);
-    }
-    if (rotate) {
-        hadamard128(x);
-    }
+    round_nvfp4(x, group32);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         base[j] = __float2bfloat16_rn(x[j]);
-    }
-}
-
-// Rounds keys per channel instead of per token, as KIVI quantizes them: each group of
-// 16 (mode 1, NVFP4) or 32 (mode 2, q4_0) consecutive rows from row `first` shares one
-// scale per channel. One thread per group and channel of k ([rows, 1024]).
-extern "C" __global__ void __launch_bounds__(256)
-kv_round_channels_bf16(__nv_bfloat16* k, unsigned first, unsigned groups, int mode) {
-    pdl_wait();
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= groups * kKvRow) {
-        return;
-    }
-    const int rows = mode == 1 ? 16 : 32;
-    __nv_bfloat16* base = k + (size_t(first) + size_t(i / kKvRow) * rows) * kKvRow + i % kKvRow;
-    float x[32];
-    float amax = 0.f, m = 0.f;
-    for (int r = 0; r < rows; ++r) {
-        x[r] = __bfloat162float(base[size_t(r) * kKvRow]);
-        if (fabsf(x[r]) > fabsf(m)) {
-            m = x[r];
-        }
-        amax = fmaxf(amax, fabsf(x[r]));
-    }
-    if (mode == 1) {
-        const __nv_fp8_storage_t s8 = __nv_cvt_float_to_fp8(amax / 6.f, __NV_SATFINITE, __NV_E4M3);
-        const float sc = __half2float(__half(__nv_cvt_fp8_to_halfraw(s8, __NV_E4M3)));
-        for (int r = 0; r < rows; ++r) {
-            x[r] = sc == 0.f ? 0.f : e2m1_round(__fdiv_rn(x[r], sc)) * sc;
-        }
-    } else {
-        const float d = m / -8.f;
-        const float id = d != 0.f ? 1.f / d : 0.f;
-        const float dh = __half2float(__float2half_rn(d));
-        for (int r = 0; r < rows; ++r) {
-            x[r] = float(min(15, int(x[r] * id + 8.5f)) - 8) * dh;
-        }
-    }
-    for (int r = 0; r < rows; ++r) {
-        base[size_t(r) * kKvRow] = __float2bfloat16_rn(x[r]);
     }
 }

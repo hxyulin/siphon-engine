@@ -37,7 +37,6 @@ use crate::{
     },
 };
 
-pub mod dflash;
 pub mod dflash2;
 pub mod draft;
 
@@ -123,7 +122,7 @@ pub struct LoadOptions {
     pub prefill_dense_fp8: bool,
     /// Storage format of NVFP4 expert block scales (`8bit` E4M3 or `4bit` per-row offsets).
     pub nvfp4_scales: Nvfp4ScaleFormat,
-    /// Storage format of MXFP8 expert layers (`mxfp8`, `mxfp6`, or load-time `nvfp4`).
+    /// Storage format of MXFP8 expert layers (`mxfp8` or load-time `nvfp4`).
     pub mxfp8_experts: Mxfp8ExpertFormat,
     /// Number of decoder layers whose routed MoE expert weights and scales are offloaded to
     /// device-mapped host RAM (`0` = all experts on GPU). Selection order follows
@@ -356,6 +355,10 @@ impl ExpertWeights {
 
 /// The checkpoint's expert weight encoding and any NVFP4 scaling metadata.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "only 24 LayerWeights exist for the model's lifetime"
+)]
 pub enum ExpertFormat {
     /// E2M1 pairs per byte, E4M3 scales per 16 values (or packed 4-bit offsets from per-row
     /// `*_scale_base`), and an F32 global scale per expert.
@@ -371,14 +374,6 @@ pub enum ExpertFormat {
     },
     /// E4M3 values with E8M0 scales per 32 values.
     Mxfp8,
-    /// Two-plane MXFP6 E2M3: `w13` / `w2` hold `lo4` (`k/2`), `w13_hi2` / `w2_hi2` hold
-    /// packed 2-bit exponents (`k/4`), and `w13_scale` / `w2_scale` hold UE8M0 scales (`k/32`).
-    Mxfp6 {
-        /// Packed 2-bit exponent plane for `w13` (`[experts, 2 * width, hidden / 4]`).
-        w13_hi2: ExpertBuf,
-        /// Packed 2-bit exponent plane for `w2` (`[experts, hidden, width / 4]`).
-        w2_hi2: ExpertBuf,
-    },
 }
 
 /// Projections for one of the repeated core's recurrent message gates.
@@ -836,7 +831,7 @@ impl Weights {
                     stream.clone_dtoh(w13_global_scale)?,
                     stream.clone_dtoh(w2_global_scale)?,
                 )),
-                ExpertFormat::Mxfp8 | ExpertFormat::Mxfp6 { .. } => None,
+                ExpertFormat::Mxfp8 => None,
             };
             let mut tmp_router_c = scratch.alloc_zeros::<f32>(hidden)?;
             for (&h, &c) in evict.iter().zip(&promote) {
@@ -844,26 +839,20 @@ impl Weights {
                 swap_buf(stream, &mut layer.experts.w13_scale, &mut tmp_u8, g, h, c)?;
                 swap_buf(stream, &mut layer.experts.w2, &mut tmp_u8, g, h, c)?;
                 swap_buf(stream, &mut layer.experts.w2_scale, &mut tmp_u8, g, h, c)?;
-                match &mut layer.experts.format {
-                    ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 } => {
-                        swap_buf(stream, w13_hi2, &mut tmp_u8, g, h, c)?;
-                        swap_buf(stream, w2_hi2, &mut tmp_u8, g, h, c)?;
+                if let ExpertFormat::Nvfp4 {
+                    w13_scale_base,
+                    w2_scale_base,
+                    ..
+                } = &mut layer.experts.format
+                {
+                    if let Some(b13) = w13_scale_base.as_mut() {
+                        let per_e = b13.len() / 128;
+                        swap_gpu_chunks(stream, b13, &mut tmp_u8, per_e, h, c)?;
                     }
-                    ExpertFormat::Nvfp4 {
-                        w13_scale_base,
-                        w2_scale_base,
-                        ..
-                    } => {
-                        if let Some(b13) = w13_scale_base.as_mut() {
-                            let per_e = b13.len() / 128;
-                            swap_gpu_chunks(stream, b13, &mut tmp_u8, per_e, h, c)?;
-                        }
-                        if let Some(b2) = w2_scale_base.as_mut() {
-                            let per_e = b2.len() / 128;
-                            swap_gpu_chunks(stream, b2, &mut tmp_u8, per_e, h, c)?;
-                        }
+                    if let Some(b2) = w2_scale_base.as_mut() {
+                        let per_e = b2.len() / 128;
+                        swap_gpu_chunks(stream, b2, &mut tmp_u8, per_e, h, c)?;
                     }
-                    ExpertFormat::Mxfp8 => {}
                 }
                 // Swap `router` rows `h` and `c` (`[128, hidden]` F32).
                 copy_uva_async(
@@ -911,14 +900,13 @@ impl Weights {
         Ok(promoted_total)
     }
 
-    /// Maximum `(weight_bytes, scale_bytes, hi2_bytes)` across all projections (`w13`, `w2`)
+    /// Maximum `(weight_bytes, scale_bytes)` across all projections (`w13`, `w2`)
     /// of offloaded expert layers, for sizing prefill's reusable staging buffer. Returns
-    /// `(0, 0, 0)` when no expert layers are offloaded.
+    /// `(0, 0)` when no expert layers are offloaded.
     #[must_use]
-    pub fn max_offloaded_proj_bytes(&self) -> (usize, usize, usize) {
+    pub fn max_offloaded_proj_bytes(&self) -> (usize, usize) {
         let mut max_w = 0usize;
         let mut max_s = 0usize;
-        let mut max_hi2 = 0usize;
         for layer in &self.layers {
             let e = &layer.experts;
             if !e.is_host() {
@@ -926,11 +914,8 @@ impl Weights {
             }
             max_w = max_w.max(e.w13.len()).max(e.w2.len());
             max_s = max_s.max(e.w13_scale.len()).max(e.w2_scale.len());
-            if let ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 } = &e.format {
-                max_hi2 = max_hi2.max(w13_hi2.len()).max(w2_hi2.len());
-            }
         }
-        (max_w, max_s, max_hi2)
+        (max_w, max_s)
     }
 
     /// Quantizes every layer's attention input projections, its message gates and (unless
@@ -1470,7 +1455,7 @@ fn split_from_scratch(
 impl ExpertWeights {
     #[expect(
         clippy::too_many_lines,
-        reason = "handles NVFP4, MXFP8, MXFP6, 4-bit scale streaming conversions, and split host offload"
+        reason = "handles NVFP4, MXFP8, 4-bit scale streaming conversions, and split host offload"
     )]
     fn load<'s>(
         loader: &Loader<'_>,
@@ -1717,78 +1702,6 @@ impl ExpertWeights {
                             &[experts, hidden, width / 32],
                         )?,
                     }),
-                    Mxfp8ExpertFormat::Mxfp6 => {
-                        let ctx = streaming.context("streaming context missing")?;
-                        let ops = ctx.experts.context("Experts ops missing")?;
-                        let pack_one = |w_name: &str,
-                                        s_name: &str,
-                                        rows: usize,
-                                        k: usize|
-                         -> anyhow::Result<(ExpertBuf, ExpertBuf, ExpertBuf)> {
-                            let w_raw = load_scratch(
-                                ctx.scratch,
-                                w_name,
-                                Dtype::F8_E4M3,
-                                &[experts, rows, k],
-                            )?;
-                            let s_raw = load_scratch(
-                                ctx.scratch,
-                                s_name,
-                                Dtype::U8,
-                                &[experts, rows, k / 32],
-                            )?;
-                            if offloaded {
-                                let total_blocks = w_raw.len() / 32;
-                                let mut lo4 = ctx.scratch.alloc_zeros::<u8>(total_blocks * 16)?;
-                                let mut hi2 = ctx.scratch.alloc_zeros::<u8>(total_blocks * 8)?;
-                                let mut s_out = ctx.scratch.alloc_zeros::<u8>(total_blocks)?;
-                                ops.pack_mxfp8_to_mxfp6_into(
-                                    loader.stream,
-                                    &w_raw,
-                                    &s_raw,
-                                    &mut lo4,
-                                    &mut hi2,
-                                    &mut s_out,
-                                )?;
-                                drop(w_raw);
-                                drop(s_raw);
-                                Ok((
-                                    split_from_scratch(loader.stream, &lo4, gpu_experts, experts)?,
-                                    split_from_scratch(loader.stream, &hi2, gpu_experts, experts)?,
-                                    split_from_scratch(
-                                        loader.stream,
-                                        &s_out,
-                                        gpu_experts,
-                                        experts,
-                                    )?,
-                                ))
-                            } else {
-                                let (lo4, hi2, s_out) =
-                                    ops.pack_mxfp8_to_mxfp6(loader.stream, &w_raw, &s_raw)?;
-                                Ok((
-                                    ExpertBuf::Device(lo4),
-                                    ExpertBuf::Device(hi2),
-                                    ExpertBuf::Device(s_out),
-                                ))
-                            }
-                        };
-                        let (w13, w13_hi2, w13_scale) =
-                            pack_one(&name, &format!("{p}.w13_weight_scale"), 2 * width, hidden)?;
-                        let (w2, w2_hi2, w2_scale) = pack_one(
-                            &format!("{p}.w2_weight"),
-                            &format!("{p}.w2_weight_scale"),
-                            hidden,
-                            width,
-                        )?;
-                        Ok(Self {
-                            format: ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 },
-                            gpu_experts,
-                            w13,
-                            w13_scale,
-                            w2,
-                            w2_scale,
-                        })
-                    }
                     Mxfp8ExpertFormat::Nvfp4 => {
                         struct PackedNvfp4 {
                             weight: ExpertBuf,

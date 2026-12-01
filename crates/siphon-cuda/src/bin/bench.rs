@@ -67,9 +67,8 @@
 //! `exact`, or a `+`-joined set of `fp8-backbone`, `fp8-head`, `fp8-fold`, `fp8-kv` and
 //! `shortlist`. The shortlist ranks tokens by `draft::counted_ranking` unless
 //! `--shortlist` names a ranking file (with `fp8`, the file adds the shortlist).
-//! `--drafter DIR` runs the drafter in DIR instead of the bundled draft, with the same
-//! variants: Inco AI's DFlash 2 drafter (`Dflash2Weights`) or a DFlash draft with DSpark
-//! heads exported by the 2DSD project (`DflashWeights`), told apart by its `config.json`.
+//! `--drafter DIR` runs Inco AI's DFlash 2 drafter (`Dflash2Weights`) in DIR instead of the
+//! bundled draft, with the same variants.
 //! `--sweep FILE` also decodes `--steps` tokens one verify row at a time with a draft
 //! round of 7 at every anchor, and writes the tokens and every anchor's drafts and
 //! confidences to FILE as JSON lines, one per context. The verify and the draft's
@@ -110,7 +109,6 @@ mod linux {
     use siphon_cuda::{
         Gpu,
         draft::{DraftOptions, validate_context_rows, validate_shortlist_rows},
-        kv_options::KvOptions,
         model::{
             Accept, BATCH_ROWS, DEFAULT_PREFILL_ATTENTION, DEFAULT_PREFILL_CHUNK,
             MAX_PREFILL_CHUNK, Model, MoePruning, PrefillAttention, PrefillLogits, VerifyTokens,
@@ -193,9 +191,6 @@ mod linux {
                         .as_ref()
                         .map_or(0, cudarc::driver::CudaSlice::len);
                 }
-                ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 } => {
-                    all_experts += w13_hi2.len() + w2_hi2.len();
-                }
                 ExpertFormat::Mxfp8 => {}
             }
             total += all_experts * top_k / config.n_routed_experts;
@@ -220,7 +215,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
              [--kv bf16|fp8|nvfp4|nvfp4-all|nvfp4-g32|nvfp4-g32-all|mixed]
              [--weights bf16|fp8] [--output-projection bf16|fp8|mxfp8]
              [--lm-head bf16|fp8|nvfp4] [--nvfp4-scales 8bit|4bit]
-             [--mxfp8-experts mxfp8|mxfp6|nvfp4] [--offload-experts N] [--json]
+             [--mxfp8-experts mxfp8|nvfp4] [--offload-experts N] [--json]
              [--reload-kernels] [--reload-attention <cubin>]
        bench <model-dir> --prefill 512,4096 [--chunk N] [--passes N]
              [--expert-activations bf16|quantized|fp8]
@@ -233,9 +228,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
              [--spec-tree] [--spec-tree-k2 N] [--spec-tree-branch auto|N] [--spec-tree-entropy H]
              [--temperature T [--top-p P] [--min-p P] [--seeds N]] [--sweep FILE] [common flags]
        bench <model-dir> --prompt <capture.safetensors> --verify-widths [common flags]
-       every mode also takes [--kv-quant none|nvfp4|q4_0] [--kv-rotate]
-             [--kv-quant-visits V,V,...] [--kv-recent N] [--kv-keys-per-channel]
-             [--moe-top-k 1..=8] [--moe-prune 0.0..1.0] [--moe-min-k 1..=8]
+       every mode also takes [--moe-top-k 1..=8] [--moe-prune 0.0..1.0] [--moe-min-k 1..=8]
              [--calibrate-prompt <capture.safetensors>] [--no-calibrate]";
 
     #[expect(clippy::struct_excessive_bools, reason = "command-line flags")]
@@ -306,7 +299,6 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
         spec_tree_branch: Option<usize>,
         /// Minimum draft entropy (nats) to branch under `--spec-tree --spec-beta` (default 0.80).
         spec_tree_entropy: f32,
-        kv_options: KvOptions,
         moe_pruning: MoePruning,
     }
 
@@ -367,15 +359,11 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
         let mut spec_tree_k2 = 2usize;
         let mut spec_tree_branch = None;
         let mut spec_tree_entropy = siphon_cuda::spec::DEFAULT_MIN_BRANCH_ENTROPY;
-        let mut kv_options = KvOptions::default();
         let mut moe_top_k = None;
         let mut moe_min_k = None;
         let mut moe_prune = None;
         let mut it = env::args().skip(1);
         while let Some(arg) = it.next() {
-            if kv_options.parse(&arg, &mut it)? {
-                continue;
-            }
             let mut value = || it.next().with_context(|| format!("{arg} needs a value"));
             match arg.as_str() {
                 "-h" | "--help" => {
@@ -549,7 +537,6 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
             spec_tree_k2,
             spec_tree_branch,
             spec_tree_entropy,
-            kv_options,
             moe_pruning,
         })
     }
@@ -702,7 +689,6 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
             args.kv,
             args.weights,
         )?;
-        args.kv_options.apply(&mut model)?;
         model.set_moe_pruning(args.moe_pruning)?;
         model.set_expert_activations(args.expert_activations)?;
         model.set_prefill_attention(args.prefill_attention)?;
@@ -936,7 +922,6 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
             args.kv,
             args.weights,
         )?;
-        args.kv_options.apply(&mut model)?;
         model.set_moe_pruning(args.moe_pruning)?;
         maybe_calibrate(&mut model, &args, None)?;
 
@@ -1171,7 +1156,6 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
             args.kv,
             args.weights,
         )?;
-        args.kv_options.apply(&mut model)?;
         model.set_prefill_dense(args.prefill_dense)?;
         model.set_moe_pruning(args.moe_pruning)?;
         model.set_accept_margin(args.accept_margin)?;
@@ -1504,7 +1488,6 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
                 args.kv,
                 args.weights,
             )?;
-            args.kv_options.apply(&mut model)?;
             model.set_prefill_dense(args.prefill_dense)?;
             model.set_moe_pruning(args.moe_pruning)?;
             model.set_accept_margin(args.accept_margin)?;

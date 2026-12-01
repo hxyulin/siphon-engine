@@ -1,4 +1,4 @@
-//! Embedding gather, activations, gates, residual adds and the logit softcap
+//! Embedding gather, attention output gates, log-scaling and the logit softcap
 //! (`src/ops/elementwise/elementwise.cu`).
 
 use std::sync::Arc;
@@ -15,12 +15,8 @@ use crate::gpu::{Cubins, DeviceIn, DeviceOut, KernelArgs, cubin};
 const HIDDEN: usize = 2304;
 /// Elements each embedding thread copies with one 16-byte access.
 const EMBEDDING_VEC: usize = 8;
-/// Width of one expert's activation, half the interleaved gate/up width.
-const EXPERT_WIDTH: usize = 1152;
 /// Query heads times head dimension: the width of the attention output and its gate.
 const ATTENTION_WIDTH: usize = 24 * 128;
-/// Experts each token is routed to.
-const TOP_K: usize = 8;
 /// LM head width, padded past the tokenizer's vocabulary.
 const PADDED_VOCAB: usize = 201_024;
 /// Logits the model returns per row; the padding columns are dropped.
@@ -34,13 +30,9 @@ const MAX_BLOCKS: usize = 1 << 16;
 #[derive(Debug)]
 pub struct Elementwise {
     embedding_bf16_2304: CudaFunction,
-    softcapped_swiglu_bf16: CudaFunction,
     attention_gate_bf16: CudaFunction,
     attention_gate_quant_mxfp8: CudaFunction,
     log_scale_bf16: CudaFunction,
-    add_bf16_bf16_f32: CudaFunction,
-    add_f32_bf16_bf16: CudaFunction,
-    moe_combine_bf16: CudaFunction,
     logit_softcap_bf16_f32: CudaFunction,
 }
 
@@ -77,13 +69,9 @@ impl Elementwise {
         let module = cubins.load(ctx, "elementwise", cubin!("elementwise"))?;
         Ok(Self {
             embedding_bf16_2304: module.load_function("embedding_bf16_2304")?,
-            softcapped_swiglu_bf16: module.load_function("softcapped_swiglu_bf16")?,
             attention_gate_bf16: module.load_function("attention_gate_bf16")?,
             attention_gate_quant_mxfp8: module.load_function("attention_gate_quant_mxfp8")?,
             log_scale_bf16: module.load_function("log_scale_bf16")?,
-            add_bf16_bf16_f32: module.load_function("add_bf16_bf16_f32")?,
-            add_f32_bf16_bf16: module.load_function("add_f32_bf16_bf16")?,
-            moe_combine_bf16: module.load_function("moe_combine_bf16")?,
             logit_softcap_bf16_f32: module.load_function("logit_softcap_bf16_f32")?,
         })
     }
@@ -121,37 +109,6 @@ impl Elementwise {
         // `out` holds one row per id, and the kernel bounds-checks each id against `vocab`.
         unsafe { launch.launch(config) }?;
         Ok(())
-    }
-
-    /// Softcapped SwiGLU of the interleaved expert projection `gate_up` (shape
-    /// `[rows, 2 * 1152]`, gate at even columns, up at odd) into `out` (`[rows, 1152]`).
-    pub fn softcapped_swiglu(
-        &self,
-        stream: &CudaStream,
-        gate_up: &impl DeviceIn<bf16>,
-        out: &mut impl DeviceOut<bf16>,
-        gate_softcap: f32,
-        up_softcap: f32,
-    ) -> anyhow::Result<()> {
-        let (gate_up, mut out) = (gate_up.view(), out.view_mut());
-        ensure_rows("gate_up", gate_up.len(), 2 * EXPERT_WIDTH)?;
-        ensure!(
-            gate_up.len() == 2 * out.len(),
-            "gate_up has {} elements, out has {}; expected twice as many",
-            gate_up.len(),
-            out.len()
-        );
-        let n = out.len();
-        let mut args = KernelArgs::default();
-        args.ptr(&gate_up, stream)
-            .ptr_mut(&mut out, stream)
-            .u64(n as u64)
-            .f32(gate_softcap)
-            .f32(up_softcap);
-        // SAFETY: the arguments match `softcapped_swiglu_bf16(const bf162*, bf16*, size_t,
-        // float, float)`, `gate_up` holds `n` BF16 pairs for the `n` outputs, and the kernel
-        // reads nothing before `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.softcapped_swiglu_bf16, grid_stride(n)) }
     }
 
     /// `out = attn * sigmoid(gate)` over `[rows, 24 * 128]` BF16 matrices.
@@ -290,87 +247,6 @@ impl Elementwise {
         // SAFETY: the arguments match `log_scale_bf16(bf16*, uint32_t, const uint32_t*, float,
         // float)`, `start_position` holds the one value the kernel reads, and `x` holds `rows` rows of `row_width` elements, one block per row.
         unsafe { launch.launch(config) }?;
-        Ok(())
-    }
-
-    /// `out = f32(a) + f32(b)` for `[rows, 2304]` matrices: the residual add after
-    /// attention.
-    pub fn add_bf16_to_f32(
-        &self,
-        stream: &CudaStream,
-        a: &CudaSlice<bf16>,
-        b: &CudaSlice<bf16>,
-        out: &mut CudaSlice<f32>,
-    ) -> anyhow::Result<()> {
-        ensure_rows("a", a.len(), HIDDEN)?;
-        ensure!(
-            b.len() == a.len() && out.len() == a.len(),
-            "a, b and out have {}, {} and {} elements",
-            a.len(),
-            b.len(),
-            out.len()
-        );
-        let n = a.len();
-        let mut launch = stream.launch_builder(&self.add_bf16_bf16_f32);
-        launch.arg(a).arg(b).arg(out).arg(&n);
-        // SAFETY: the arguments match `add_bf16_bf16_f32(const bf16*, const bf16*, float*,
-        // size_t)`, and all three buffers hold `n` elements.
-        unsafe { launch.launch(grid_stride(n)) }?;
-        Ok(())
-    }
-
-    /// `out = bf16(residual + f32(x))` for `[rows, 2304]` matrices: the residual add that
-    /// ends a decoder layer.
-    pub fn add_to_bf16(
-        &self,
-        stream: &CudaStream,
-        residual: &CudaSlice<f32>,
-        x: &CudaSlice<bf16>,
-        out: &mut CudaSlice<bf16>,
-    ) -> anyhow::Result<()> {
-        ensure_rows("residual", residual.len(), HIDDEN)?;
-        ensure!(
-            x.len() == residual.len() && out.len() == residual.len(),
-            "residual, x and out have {}, {} and {} elements",
-            residual.len(),
-            x.len(),
-            out.len()
-        );
-        let n = residual.len();
-        let mut launch = stream.launch_builder(&self.add_f32_bf16_bf16);
-        launch.arg(residual).arg(x).arg(out).arg(&n);
-        // SAFETY: the arguments match `add_f32_bf16_bf16(const float*, const bf16*, bf16*,
-        // size_t)`, and all three buffers hold `n` elements.
-        unsafe { launch.launch(grid_stride(n)) }?;
-        Ok(())
-    }
-
-    /// Weighted sum of each token's 8 expert outputs: `experts` is `[rows, 8, 2304]`,
-    /// `weights` is `[rows, 8]` in the router's slot order, `out` is `[rows, 2304]`.
-    pub fn moe_combine(
-        &self,
-        stream: &CudaStream,
-        experts: &CudaSlice<bf16>,
-        weights: &CudaSlice<f32>,
-        out: &mut CudaSlice<bf16>,
-    ) -> anyhow::Result<()> {
-        let rows = ensure_rows("out", out.len(), HIDDEN)?;
-        ensure!(
-            experts.len() == rows * TOP_K * HIDDEN,
-            "experts has {} elements, expected {rows} x {TOP_K} x {HIDDEN}",
-            experts.len()
-        );
-        ensure!(
-            weights.len() == rows * TOP_K,
-            "weights has {} elements, expected {rows} x {TOP_K}",
-            weights.len()
-        );
-        let n = out.len();
-        let mut launch = stream.launch_builder(&self.moe_combine_bf16);
-        launch.arg(experts).arg(weights).arg(out).arg(&n);
-        // SAFETY: the arguments match `moe_combine_bf16(const bf16*, const float*, bf16*,
-        // size_t)`, and the checks above size `experts` and `weights` for `n / 2304` rows.
-        unsafe { launch.launch(grid_stride(n)) }?;
         Ok(())
     }
 

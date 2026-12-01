@@ -4,8 +4,7 @@
 //! and the next token's log-probability against it, by range of positions.
 //!
 //! usage: kvdiff <model-dir> <tokens.u32> --out FILE [--against FILE] [--tokens N]
-//!        [--every 64] [--top 256] [--chunk 2048] [--kv bf16|fp8] [--weights bf16|fp8]
-//!        [kv options]
+//!        [--every 64] [--top 256] [--chunk 2048] [--kv FORMAT] [--weights bf16|fp8]
 //!
 //! The token file holds little-endian u32 ids. The record keeps, per sampled position, the
 //! argmax, the next token's log-probability and the `--top` largest log-probabilities with
@@ -37,7 +36,6 @@ mod linux {
     use siphon::{Checkpoint, TextConfig};
     use siphon_cuda::{
         Gpu,
-        kv_options::{self, KvOptions},
         model::{Model, PrefillLogits},
         ops::attention::KvFormat,
         weights::{WeightFormat, Weights},
@@ -70,16 +68,11 @@ mod linux {
         chunk: usize,
         kv: KvFormat,
         weights: WeightFormat,
-        kv_options: KvOptions,
     }
 
-    fn usage() -> String {
-        format!(
-            "usage: kvdiff <model-dir> <tokens.u32> --out FILE [--against FILE] [--tokens N] \
-             [--every 64] [--top 256] [--chunk 2048] [--kv bf16|fp8] [--weights bf16|fp8] {}",
-            kv_options::USAGE
-        )
-    }
+    const USAGE: &str = "usage: kvdiff <model-dir> <tokens.u32> --out FILE [--against FILE] \
+        [--tokens N] [--every 64] [--top 256] [--chunk 2048] \
+        [--kv bf16|fp8|nvfp4|nvfp4-all|nvfp4-g32|nvfp4-g32-all|mixed] [--weights bf16|fp8]";
 
     fn args() -> anyhow::Result<Args> {
         let mut positional = Vec::new();
@@ -87,12 +80,8 @@ mod linux {
         let (mut every, mut top, mut chunk) = (64, 256, 2048);
         let mut kv = KvFormat::Bf16;
         let mut weights = WeightFormat::Bf16;
-        let mut kv_options = KvOptions::default();
         let mut it = env::args().skip(1);
         while let Some(arg) = it.next() {
-            if kv_options.parse(&arg, &mut it)? {
-                continue;
-            }
             let mut value = || it.next().with_context(|| format!("{arg} needs a value"));
             match arg.as_str() {
                 "--out" => out = Some(PathBuf::from(value()?)),
@@ -103,18 +92,16 @@ mod linux {
                 "--chunk" => chunk = value()?.parse()?,
                 "--kv" => kv = value()?.parse()?,
                 "--weights" => weights = value()?.parse()?,
-                _ if arg.starts_with("--") => anyhow::bail!("unknown flag {arg}\n{}", usage()),
+                _ if arg.starts_with("--") => anyhow::bail!("unknown flag {arg}\n{USAGE}"),
                 _ => positional.push(PathBuf::from(arg)),
             }
         }
-        let [model, tokens] = <[PathBuf; 2]>::try_from(positional)
-            .ok()
-            .with_context(usage)?;
+        let [model, tokens] = <[PathBuf; 2]>::try_from(positional).ok().context(USAGE)?;
         ensure!(every > 0 && top > 0, "--every and --top must be positive");
         Ok(Args {
             model,
             tokens,
-            out: out.with_context(usage)?,
+            out: out.context(USAGE)?,
             against,
             limit,
             every,
@@ -122,7 +109,6 @@ mod linux {
             chunk,
             kv,
             weights,
-            kv_options,
         })
     }
 
@@ -285,7 +271,6 @@ mod linux {
         let weights = Weights::load(&checkpoint, &config, gpu.stream())?;
         let mut model =
             Model::with_formats(&gpu, config, weights, passes, n + 1, args.kv, args.weights)?;
-        args.kv_options.apply(&mut model)?;
         gpu.stream().synchronize()?;
         eprintln!("loaded in {:.1} s", started.elapsed().as_secs_f64());
 
@@ -371,13 +356,12 @@ mod linux {
         let seconds = prefill_started.elapsed().as_secs_f64();
         write_records(&args.out, args.top, &records)?;
         println!(
-            "{n} tokens, {} sampled every {}, prefill {seconds:.1} s ({:.0} tok/s); kv {} weights {}; {}",
+            "{n} tokens, {} sampled every {}, prefill {seconds:.1} s ({:.0} tok/s); kv {} weights {}",
             records.len(),
             args.every,
             n as f64 / seconds,
             args.kv,
             args.weights,
-            args.kv_options
         );
         let Some(_) = base else {
             return Ok(());

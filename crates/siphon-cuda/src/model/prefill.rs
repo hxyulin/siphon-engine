@@ -550,26 +550,19 @@ struct AttentionRows {
 struct ExpertStage {
     off_w: usize,
     off_s: usize,
-    off_hi2: usize,
     arena: DeviceArena,
 }
 
 impl ExpertStage {
-    fn new(stream: &Arc<CudaStream>, max_bytes: (usize, usize, usize)) -> anyhow::Result<Self> {
-        let (max_w, max_s, max_hi2) = max_bytes;
+    fn new(stream: &Arc<CudaStream>, max_bytes: (usize, usize)) -> anyhow::Result<Self> {
+        let (max_w, max_s) = max_bytes;
         let mut cursor = ArenaCursor::at(0);
         let off_w = cursor.alloc::<u8>(max_w);
         let off_s = cursor.alloc::<u8>(max_s);
-        let off_hi2 = if max_hi2 > 0 {
-            cursor.alloc::<u8>(max_hi2)
-        } else {
-            0
-        };
         let arena = DeviceArena::new(stream, cursor.end())?;
         Ok(Self {
             off_w,
             off_s,
-            off_hi2,
             arena,
         })
     }
@@ -595,35 +588,19 @@ impl ExpertStage {
         } else {
             copy_uva_async(stream, src.host_scales, &mut scales)?;
         }
-        let (hi2, format) = match src.format {
+        let format = match src.format {
             experts::SplitExpertFormat::Nvfp4 {
                 global_scale,
                 scale_base,
-            } => (
-                None,
-                experts::ExpertFormat::Nvfp4 {
-                    global_scale,
-                    scale_base,
-                },
-            ),
-            experts::SplitExpertFormat::Mxfp8 => (None, experts::ExpertFormat::Mxfp8),
-            experts::SplitExpertFormat::Mxfp6 => {
-                let hh = src.host_hi2.context("missing host_hi2 for MXFP6 staging")?;
-                let total_h = src.dev_hi2.map_or(0, CudaSlice::len) + hh.len();
-                let mut dst = self.arena.slice::<u8>(stream, self.off_hi2, total_h);
-                if let Some(dh) = src.dev_hi2 {
-                    copy_uva_async(stream, dh, &mut dst.slice_mut(..dh.len()))?;
-                    copy_uva_async(stream, hh, &mut dst.slice_mut(dh.len()..))?;
-                } else {
-                    copy_uva_async(stream, hh, &mut dst)?;
-                }
-                (Some(dst), experts::ExpertFormat::Mxfp6 { hi2: hh })
-            }
+            } => experts::ExpertFormat::Nvfp4 {
+                global_scale,
+                scale_base,
+            },
+            experts::SplitExpertFormat::Mxfp8 => experts::ExpertFormat::Mxfp8,
         };
         Ok(StagedExpert {
             weight,
             scales,
-            hi2,
             format,
             n: src.n,
             k: src.k,
@@ -634,7 +611,6 @@ impl ExpertStage {
 struct StagedExpert<'a> {
     weight: ArenaSlice<u8>,
     scales: ArenaSlice<u8>,
-    hi2: Option<ArenaSlice<u8>>,
     format: experts::ExpertFormat<'a>,
     n: usize,
     k: usize,
@@ -642,14 +618,8 @@ struct StagedExpert<'a> {
 
 impl StagedExpert<'_> {
     fn weights(&self) -> experts::ExpertWeights<'_> {
-        let format = match (self.format, self.hi2.as_ref()) {
-            (experts::ExpertFormat::Mxfp6 { .. }, Some(hi2)) => {
-                experts::ExpertFormat::Mxfp6 { hi2 }
-            }
-            (other, _) => other,
-        };
         experts::ExpertWeights {
-            format,
+            format: self.format,
             weight: &self.weight,
             scales: &self.scales,
             n: self.n,
@@ -1476,7 +1446,7 @@ impl PrefillScratch {
     pub(super) fn reserve_expert_stage(
         &mut self,
         stream: &Arc<CudaStream>,
-        max_bytes: (usize, usize, usize),
+        max_bytes: (usize, usize),
     ) -> anyhow::Result<()> {
         if max_bytes.0 > 0 && self.moe.stage.is_none() {
             self.moe.stage = Some(ExpertStage::new(stream, max_bytes)?);
@@ -1870,29 +1840,8 @@ impl Model {
             scratch,
             max_blocks,
             prefill,
-            rounded_below,
             ..
         } = self;
-        let rounding = ctx.kv_rounding;
-        if rounding.recent > 0 {
-            // Rows that left the recent window since the last chunk take the 4-bit format.
-            let mut end = start.saturating_sub(rounding.recent);
-            if rounding.keys_per_channel {
-                end -= end % rounding.channel_rows();
-            }
-            if end > *rounded_below {
-                for v in visits.iter_mut().filter(|v| v.round) {
-                    ctx.kernels.attention.age_rows(
-                        &ctx.stream,
-                        &mut v.kv,
-                        *rounded_below,
-                        end - *rounded_below,
-                        rounding,
-                    )?;
-                }
-                *rounded_below = end;
-            }
-        }
         let p = prefill
             .as_mut()
             .context("the prefill buffers are missing")?;
@@ -1965,10 +1914,6 @@ impl Model {
         ensure!(
             (1..=MAX_PREFILL_CHUNK).contains(&chunk),
             "chunk is {chunk}, expected 1 to {MAX_PREFILL_CHUNK}"
-        );
-        ensure!(
-            self.ctx.kv_rounding.recent == 0,
-            "packed prefill does not support recent-window kv rounding"
         );
         let hidden = self.ctx.hidden();
         let mut total_rows = 0usize;
@@ -2078,8 +2023,7 @@ impl Model {
                 ensure!(
                     other.kv.format() == proto.kv.format()
                         && other.kv.slots() == proto.kv.slots()
-                        && other.kv.window() == proto.kv.window()
-                        && other.round == proto.round,
+                        && other.kv.window() == proto.kv.window(),
                     "packed slice {si} visit {v} cache metadata differs from slice 0"
                 );
             }
@@ -2318,10 +2262,6 @@ impl Model {
         ensure!(
             (1..=MAX_PREFILL_CHUNK).contains(&chunk),
             "chunk is {chunk}, expected 1 to {MAX_PREFILL_CHUNK}"
-        );
-        ensure!(
-            self.ctx.kv_rounding.recent == 0,
-            "hybrid step does not support recent-window kv rounding"
         );
         ensure!(
             self.sampler
@@ -2617,10 +2557,6 @@ impl Model {
         ensure!(
             (1..=MAX_PREFILL_CHUNK).contains(&chunk),
             "chunk is {chunk}, expected 1 to {MAX_PREFILL_CHUNK}"
-        );
-        ensure!(
-            self.ctx.kv_rounding.recent == 0,
-            "hybrid verify does not support recent-window kv rounding"
         );
         ensure!(
             self.sampler
@@ -6134,17 +6070,16 @@ impl Ctx {
             }),
             batch,
         };
-        let fused_kv_round_mode = if state.round
-            && tree.is_none()
-            && batch.is_none()
-            && step
-            && !self.kv_rounding.rotate
-            && self.kv_rounding.recent == 0
-        {
-            match self.kv_rounding.quant {
-                attention::KvQuant::Nvfp4 => 1,
-                attention::KvQuant::Nvfp4G32 => 4,
-                _ => 0,
+        let nvfp4_group32 = match state.kv.format() {
+            attention::KvFormat::Nvfp4 => Some(false),
+            attention::KvFormat::Nvfp4G32 => Some(true),
+            _ => None,
+        };
+        let fused_kv_round_mode = if tree.is_none() && batch.is_none() && step {
+            match nvfp4_group32 {
+                Some(false) => 1,
+                Some(true) => 4,
+                None => 0,
             }
         } else {
             0
@@ -6192,13 +6127,15 @@ impl Ctx {
             )?;
         }
 
-        if state.round && fused_kv_round_mode == 0 {
+        if fused_kv_round_mode == 0
+            && let Some(group32) = nvfp4_group32
+        {
             self.kernels.attention.round_rows(
                 &self.stream,
                 &mut rows_mut(&mut t.k, m, kv_dims),
                 &mut rows_mut(&mut t.v, m, kv_dims),
                 m,
-                self.kv_rounding,
+                group32,
             )?;
         }
         if let Some(batch) = batch {
@@ -7142,7 +7079,7 @@ impl Ctx {
             .context("prefill quantized scratch missing")?;
         self.group_rows(&rows(&t.indices, m, top_k), experts_scratch, m)?;
         let use_quant = self.expert_activations != ExpertActivations::Bf16;
-        if crate::BLOCK_SCALED_MMA && use_quant && !Self::expert_is_mxfp6(w) {
+        if crate::BLOCK_SCALED_MMA && use_quant {
             let experts = &self.kernels.experts;
             let stream = &self.stream;
             {
@@ -7710,13 +7647,17 @@ impl Ctx {
                 &mut rows_mut(packed_bias, m, bias_w),
             )?;
         }
-        if slice_visits[0][index].round {
+        if let Some(group32) = match slice_visits[0][index].kv.format() {
+            attention::KvFormat::Nvfp4 => Some(false),
+            attention::KvFormat::Nvfp4G32 => Some(true),
+            _ => None,
+        } {
             self.kernels.attention.round_rows(
                 &self.stream,
                 &mut rows_mut(&mut attn.k, m, kv_dims),
                 &mut rows_mut(&mut attn.v, m, kv_dims),
                 m,
-                self.kv_rounding,
+                group32,
             )?;
         }
 
@@ -8486,13 +8427,17 @@ impl Ctx {
             &attn_w.rel_table,
             &mut batch_p.attention.bias.slice_mut(..batch_rows * bias_w),
         )?;
-        if slice_visits[0][index].round {
+        if let Some(group32) = match slice_visits[0][index].kv.format() {
+            attention::KvFormat::Nvfp4 => Some(false),
+            attention::KvFormat::Nvfp4G32 => Some(true),
+            _ => None,
+        } {
             self.kernels.attention.round_rows(
                 &self.stream,
                 &mut rows_mut(&mut attn.k, m, kv_dims),
                 &mut rows_mut(&mut attn.v, m, kv_dims),
                 m,
-                self.kv_rounding,
+                group32,
             )?;
         }
 

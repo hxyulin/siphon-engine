@@ -77,10 +77,6 @@ impl Setup {
     fn bf16(&self, key: &str) -> anyhow::Result<CudaSlice<bf16>> {
         Ok(self.stream().clone_htod(&self.fixture.bf16(key)?.0)?)
     }
-
-    fn f32(&self, key: &str) -> anyhow::Result<CudaSlice<f32>> {
-        Ok(self.stream().clone_htod(&self.fixture.f32(key)?.0)?)
-    }
 }
 
 #[test]
@@ -93,18 +89,6 @@ fn embedding_matches_mlx() -> anyhow::Result<()> {
     let mut out = s.stream().alloc_zeros::<bf16>(want.len())?;
     s.ops.embedding(s.stream(), &ids, &table, &mut out)?;
     assert_bf16_close("embedding", &s.stream().clone_dtoh(&out)?, &want, 0);
-    Ok(())
-}
-
-#[test]
-fn softcapped_swiglu_matches_mlx() -> anyhow::Result<()> {
-    let s = Setup::new()?;
-    let (want, _) = s.fixture.bf16("swiglu.out")?;
-    let gate_up = s.bf16("swiglu.gate_up")?;
-    let mut out = s.stream().alloc_zeros::<bf16>(want.len())?;
-    s.ops
-        .softcapped_swiglu(s.stream(), &gate_up, &mut out, 4.0, 25.0)?;
-    assert_bf16_close("swiglu", &s.stream().clone_dtoh(&out)?, &want, 1);
     Ok(())
 }
 
@@ -134,38 +118,6 @@ fn log_scale_matches_mlx() -> anyhow::Result<()> {
             assert_bf16_close(&format!("{name}.{part}"), &got, &want, 1);
         }
     }
-    Ok(())
-}
-
-#[test]
-fn residual_adds_match_mlx() -> anyhow::Result<()> {
-    let s = Setup::new()?;
-    let (want, _) = s.fixture.f32("add_bf16_to_f32.out")?;
-    let a = s.bf16("add_bf16_to_f32.a")?;
-    let b = s.bf16("add_bf16_to_f32.b")?;
-    let mut out = s.stream().alloc_zeros::<f32>(want.len())?;
-    s.ops.add_bf16_to_f32(s.stream(), &a, &b, &mut out)?;
-    assert_f32_ulps("add_bf16_to_f32", &s.stream().clone_dtoh(&out)?, &want, 0);
-
-    let (want, _) = s.fixture.bf16("add_to_bf16.out")?;
-    let residual = s.f32("add_to_bf16.residual")?;
-    let x = s.bf16("add_to_bf16.x")?;
-    let mut out = s.stream().alloc_zeros::<bf16>(want.len())?;
-    s.ops.add_to_bf16(s.stream(), &residual, &x, &mut out)?;
-    assert_bf16_close("add_to_bf16", &s.stream().clone_dtoh(&out)?, &want, 0);
-    Ok(())
-}
-
-#[test]
-fn moe_combine_matches_mlx() -> anyhow::Result<()> {
-    let s = Setup::new()?;
-    let (want, _) = s.fixture.bf16("moe_combine.out")?;
-    let experts = s.bf16("moe_combine.experts")?;
-    let weights = s.f32("moe_combine.weights")?;
-    let mut out = s.stream().alloc_zeros::<bf16>(want.len())?;
-    s.ops
-        .moe_combine(s.stream(), &experts, &weights, &mut out)?;
-    assert_bf16_close("moe_combine", &s.stream().clone_dtoh(&out)?, &want, 0);
     Ok(())
 }
 

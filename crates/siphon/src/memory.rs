@@ -356,7 +356,7 @@ pub struct PlanInputs<'a> {
     pub block_scaled_mma: bool,
     /// Storage format of NVFP4 expert block scales (`8bit` E4M3 or `4bit` per-row offsets).
     pub nvfp4_scales: Nvfp4ScaleFormat,
-    /// Storage format of MXFP8 expert layers (`mxfp8`, `mxfp6`, or load-time `nvfp4`).
+    /// Storage format of MXFP8 expert layers (`mxfp8` or load-time `nvfp4`).
     pub mxfp8_experts: Mxfp8ExpertFormat,
     /// Number of decoder layers whose routed MoE expert weights and block scales are
     /// offloaded to device-mapped host RAM (`0` = all experts on GPU). Non-looped layers
@@ -1028,7 +1028,6 @@ fn offload_prefill_stage_bytes(
     }
     let mut max_w = 0usize;
     let mut max_s = 0usize;
-    let mut max_hi2 = 0usize;
     for (name, entry) in checkpoint.tensors() {
         let Some(layer) = tensor_layer_index(name) else {
             continue;
@@ -1043,10 +1042,6 @@ fn offload_prefill_stage_bytes(
                 }
                 Dtype::F8_E4M3 => match mxfp8_experts {
                     Mxfp8ExpertFormat::Mxfp8 => max_w = max_w.max(entry.byte_len()),
-                    Mxfp8ExpertFormat::Mxfp6 => {
-                        max_w = max_w.max(entry.byte_len() / 2);
-                        max_hi2 = max_hi2.max(entry.byte_len() / 4);
-                    }
                     Mxfp8ExpertFormat::Nvfp4 => max_w = max_w.max(entry.byte_len() / 2),
                 },
                 _ => {}
@@ -1061,7 +1056,7 @@ fn offload_prefill_stage_bytes(
                     }
                 }
                 Dtype::U8 => match mxfp8_experts {
-                    Mxfp8ExpertFormat::Mxfp8 | Mxfp8ExpertFormat::Mxfp6 => entry.byte_len(),
+                    Mxfp8ExpertFormat::Mxfp8 => entry.byte_len(),
                     Mxfp8ExpertFormat::Nvfp4 => {
                         if nvfp4_scales == Nvfp4ScaleFormat::Offset4 {
                             entry.byte_len()
@@ -1075,7 +1070,7 @@ fn offload_prefill_stage_bytes(
             max_s = max_s.max(s_bytes);
         }
     }
-    max_w + max_s + max_hi2
+    max_w + max_s
 }
 
 /// Device bytes of the target's text model kept on GPU: every `model.llm.` tensor except
@@ -1130,13 +1125,6 @@ fn target_weight_bytes(
                     .split_last()
                     .map_or(0, |(_, prefix)| prefix.iter().product());
                 return resident(entry.byte_len() / 2) + rows;
-            }
-            if mxfp8_experts == Mxfp8ExpertFormat::Mxfp6
-                && entry.dtype == Dtype::F8_E4M3
-                && (name.ends_with(".w13_weight") || name.ends_with(".w2_weight"))
-            {
-                // 6-bit E2M3 (lo4 = k/2, hi2 = k/4 -> 3/4 of MXFP8 weight bytes).
-                return resident(entry.byte_len() * 3 / 4);
             }
             if mxfp8_experts == Mxfp8ExpertFormat::Nvfp4
                 && entry.dtype == Dtype::F8_E4M3
@@ -2163,8 +2151,7 @@ mod tests {
         assert_eq!(drop_inputs - drop_inputs_and_o, 800);
         assert_eq!(drop_inputs_and_o, 1000 + 2 * 80 + 2 * 80);
 
-        // 4-bit offset NVFP4 scales halve F8_E4M3 w13/w2 scale tensors plus 1 base byte per row,
-        // and MXFP6 shrinks F8_E4M3 w13/w2 weights by 25% without touching NVFP4 U8 weights.
+        // 4-bit offset NVFP4 scales halve F8_E4M3 w13/w2 scale tensors plus 1 base byte per row.
         let s4_dir = self::checkpoint(
             "nvfp4-scales-4bit",
             &[
@@ -2216,16 +2203,6 @@ mod tests {
             Mxfp8ExpertFormat::Mxfp8,
             0,
         );
-        let b4_fp6 = target_weight_bytes(
-            &s4_cp,
-            &c,
-            LmHeadFormat::Fp8,
-            false,
-            false,
-            Nvfp4ScaleFormat::Offset4,
-            Mxfp8ExpertFormat::Mxfp6,
-            0,
-        );
         let b8_fp4 = target_weight_bytes(
             &s4_cp,
             &c,
@@ -2248,7 +2225,6 @@ mod tests {
         );
         assert_eq!(b8, 2 * 4 * (1152 + 144 + 72 + 2304 + 72));
         assert_eq!(b4, 2 * 4 * (1152 + 72 + 1 + 36 + 1 + 2304 + 72));
-        assert_eq!(b4_fp6, 2 * 4 * (1152 + 72 + 1 + 36 + 1 + 1728 + 72));
         assert_eq!(b8_fp4, 2 * 4 * (1152 + 144 + 72 + 1152 + 144) + 2 * 4);
         assert_eq!(
             b4_fp4,

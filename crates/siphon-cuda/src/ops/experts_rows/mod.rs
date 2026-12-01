@@ -66,17 +66,13 @@ const fn smem(ring: usize) -> usize {
 const fn smem_s4(ring: usize) -> usize {
     WARPS * (ring * 16 * 128 + 16 * 72)
 }
-/// Dynamic shared memory per block for MXFP6 (lo4 128 B + hi2 64 B + scales 16 B per row).
-const fn smem_mxfp6(ring: usize) -> usize {
-    WARPS * ring * 16 * (128 + 64 + 16)
-}
-/// Dynamic shared memory per block by format index (`0 = nvfp4`, `1 = mxfp8`, `2 = nvfp4_s4`,
-/// `3 = mxfp6`) and ring depth.
+/// Dynamic shared memory per block by format index (`0 = nvfp4`, `1 = mxfp8`, `2 = nvfp4_s4`)
+/// and ring depth.
 const fn smem_for(format: usize, ring: usize) -> usize {
-    match format {
-        2 => smem_s4(ring),
-        3 => smem_mxfp6(ring),
-        _ => smem(ring),
+    if format == 2 {
+        smem_s4(ring)
+    } else {
+        smem(ring)
     }
 }
 
@@ -97,17 +93,12 @@ pub struct ExpertsRows {
     wide64_kernels: [CudaFunction; 3],
     /// Blocks of each wide64 kernel that fit on the GPU at once.
     wide64_blocks: [usize; 3],
-    /// MXFP6 E2M3 single-group (`m <= 8`) and wide (`> 8`) kernels.
-    mxfp6_kernel: CudaFunction,
-    mxfp6_blocks: usize,
-    mxfp6_wide: CudaFunction,
-    mxfp6_wide_blocks: usize,
     /// Split/offloaded single-group (`m <= 8`) and wide (`m > 8`) kernels using `ld.global`
-    /// for host-mapped experts (`0 = nvfp4`, `1 = mxfp8`, `2 = nvfp4_s4`, `3 = mxfp6`).
-    split_kernels: [CudaFunction; 4],
-    split_blocks: [usize; 4],
-    wide_split_kernels: [CudaFunction; 4],
-    wide_split_blocks: [usize; 4],
+    /// for host-mapped experts (`0 = nvfp4`, `1 = mxfp8`, `2 = nvfp4_s4`).
+    split_kernels: [CudaFunction; 3],
+    split_blocks: [usize; 3],
+    wide_split_kernels: [CudaFunction; 3],
+    wide_split_blocks: [usize; 3],
     /// Multiprocessor count for capping PCIe-bound offload grid sizes.
     sms: usize,
 }
@@ -136,10 +127,6 @@ impl ExpertsRows {
         Self::load_with(ctx, &Cubins::default())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "loads all format variants and split/wide kernel tables"
-    )]
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let module = cubins.load(ctx, "experts_rows", cubin!("experts_rows"))?;
         let sms = usize::try_from(
@@ -189,25 +176,18 @@ impl ExpertsRows {
             load("expert_mlp_rows_wide64_nvfp4_s4_3", smem_s4(RINGS[0]))?;
         let (wide_nvfp4_s4, wide_nvfp4_s4_blocks) =
             load("expert_mlp_rows_wide_nvfp4_s4_3", smem_s4(RINGS[0]))?;
-        let (mxfp6_kernel, mxfp6_blocks) = load("expert_mlp_rows_mxfp6_3", smem_mxfp6(RINGS[0]))?;
-        let (mxfp6_wide, mxfp6_wide_blocks) =
-            load("expert_mlp_rows_wide_mxfp6_3", smem_mxfp6(RINGS[0]))?;
         let (split_nvfp4, split_nvfp4_blocks) =
             load("expert_mlp_rows_split_nvfp4", smem(RINGS[0]))?;
         let (split_mxfp8, split_mxfp8_blocks) =
             load("expert_mlp_rows_split_mxfp8", smem(RINGS[0]))?;
         let (split_nvfp4_s4, split_nvfp4_s4_blocks) =
             load("expert_mlp_rows_split_nvfp4_s4", smem_s4(RINGS[0]))?;
-        let (split_mxfp6, split_mxfp6_blocks) =
-            load("expert_mlp_rows_split_mxfp6", smem_mxfp6(RINGS[0]))?;
         let (wide_split_nvfp4, wide_split_nvfp4_blocks) =
             load("expert_mlp_rows_wide_split_nvfp4", smem(RINGS[0]))?;
         let (wide_split_mxfp8, wide_split_mxfp8_blocks) =
             load("expert_mlp_rows_wide_split_mxfp8", smem(RINGS[0]))?;
         let (wide_split_nvfp4_s4, wide_split_nvfp4_s4_blocks) =
             load("expert_mlp_rows_wide_split_nvfp4_s4", smem_s4(RINGS[0]))?;
-        let (wide_split_mxfp6, wide_split_mxfp6_blocks) =
-            load("expert_mlp_rows_wide_split_mxfp6", smem_mxfp6(RINGS[0]))?;
         Ok(Self {
             kernels: [shallow, deep],
             blocks: [shallow_blocks, deep_blocks],
@@ -220,28 +200,17 @@ impl ExpertsRows {
                 wide64_mxfp8_blocks,
                 wide64_nvfp4_s4_blocks,
             ],
-            mxfp6_kernel,
-            mxfp6_blocks,
-            mxfp6_wide,
-            mxfp6_wide_blocks,
-            split_kernels: [split_nvfp4, split_mxfp8, split_nvfp4_s4, split_mxfp6],
+            split_kernels: [split_nvfp4, split_mxfp8, split_nvfp4_s4],
             split_blocks: [
                 split_nvfp4_blocks,
                 split_mxfp8_blocks,
                 split_nvfp4_s4_blocks,
-                split_mxfp6_blocks,
             ],
-            wide_split_kernels: [
-                wide_split_nvfp4,
-                wide_split_mxfp8,
-                wide_split_nvfp4_s4,
-                wide_split_mxfp6,
-            ],
+            wide_split_kernels: [wide_split_nvfp4, wide_split_mxfp8, wide_split_nvfp4_s4],
             wide_split_blocks: [
                 wide_split_nvfp4_blocks,
                 wide_split_mxfp8_blocks,
                 wide_split_nvfp4_s4_blocks,
-                wide_split_mxfp6_blocks,
             ],
             sms,
         })
@@ -317,7 +286,7 @@ impl ExpertsRows {
             // keeping 32-pair wide through m <= 256 saves 0.34-0.62 ms at M=64..256. MXFP8 fits
             // 3 CTAs/SM in both wide (124 regs) and wide64 (158 regs), so it keeps > 32.
             let wide64_min = if cfg!(sm89) && format != 1 { 256 } else { 32 };
-            let use_wide64 = m > wide64_min && format != 3;
+            let use_wide64 = m > wide64_min;
             let chunk_cap = if use_wide64 {
                 WIDE64_BF16_CHUNK_CAP
             } else {
@@ -325,9 +294,7 @@ impl ExpertsRows {
             };
             let sync_end =
                 self.launch_group_rows(stream, &indices, m, chunk_cap, &mut sync, groups)?;
-            let (wide_kernel, wide_blocks) = if format == 3 {
-                (&self.mxfp6_wide, self.mxfp6_wide_blocks)
-            } else if use_wide64 {
+            let (wide_kernel, wide_blocks) = if use_wide64 {
                 (&self.wide64_kernels[format], self.wide64_blocks[format])
             } else {
                 (&self.wide_kernels[format], self.wide_blocks[format])
@@ -340,17 +307,13 @@ impl ExpertsRows {
             )
         } else {
             args.ptr(&indices, stream);
-            let (inline_kernel, inline_blocks, ring) = if format == 3 {
-                (&self.mxfp6_kernel, self.mxfp6_blocks, RINGS[0])
-            } else {
-                let ring_idx = usize::from(m <= DEEP_RING_ROWS);
-                (
-                    &self.kernels[ring_idx][format],
-                    self.blocks[ring_idx][format],
-                    RINGS[ring_idx],
-                )
-            };
-            (inline_kernel, inline_blocks, smem_for(format, ring), None)
+            let ring_idx = usize::from(m <= DEEP_RING_ROWS);
+            (
+                &self.kernels[ring_idx][format],
+                self.blocks[ring_idx][format],
+                smem_for(format, RINGS[ring_idx]),
+                None,
+            )
         };
         args.i32(i32::try_from(m)?);
         push_weight_args(&mut args, w13, stream);

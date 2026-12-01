@@ -361,7 +361,6 @@ fn empty_slot_visits(
                     stream.alloc_zeros(v.conv[2].len())?,
                     stream.alloc_zeros(v.conv[3].len())?,
                 ],
-                round: v.round,
             })
         })
         .collect::<anyhow::Result<_>>()?;

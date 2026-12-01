@@ -53,7 +53,6 @@ use crate::{
         sample::Sampling,
     },
     weights::{
-        dflash::{DflashLayerWeights, DflashWeights},
         dflash2::{
             CONV_COEFFICIENTS, ConvWeights, DFLASH2_HEADS, DFLASH2_MLP_WIDTH, DFLASH2_ROPE_THETA,
             DFLASH2_WINDOW, Dflash2LayerWeights, Dflash2Weights,
@@ -535,15 +534,6 @@ enum Arch {
         /// `softmax(fuse_weight)`, F32 `[4, 4]`.
         alpha: CudaSlice<f32>,
     },
-    /// A DFlash draft with DSpark heads ([`DflashWeights`]): `fc` over the concatenated
-    /// taps, every layer global, a vanilla Markov head and a confidence head.
-    Dflash {
-        weights: DflashWeights,
-        /// Zeros over the vocabulary: the vanilla head's bias has no constant term.
-        zero_bias: CudaSlice<bf16>,
-        /// Quantized copy of `fc` (FP8 or NVFP4), when quantized backbone is enabled.
-        fc_quant: Option<QuantizedFc>,
-    },
     /// Inco AI's DFlash 2 drafter ([`Dflash2Weights`]): `fc` over the taps, sliding layers
     /// with block convolutions, and a candidate selector over the top 16 tokens.
     Dflash2 {
@@ -562,7 +552,7 @@ type ContextLayerRefs<'a> = (
     &'a CudaSlice<bf16>,
 );
 
-/// The context rows of a DFlash or DFlash 2 draft: `fc` and `hidden_norm` of the taps,
+/// The context rows of a DFlash 2 draft: `fc` and `hidden_norm` of the taps,
 /// then each layer's `k_proj`, `v_proj` and key norm.
 struct ContextRefs<'a> {
     fc: Option<&'a CudaSlice<bf16>>,
@@ -610,25 +600,6 @@ impl<'a> From<&'a DraftLayerWeights> for LayerRefs<'a> {
     }
 }
 
-impl<'a> From<&'a DflashLayerWeights> for LayerRefs<'a> {
-    fn from(w: &'a DflashLayerWeights) -> Self {
-        Self {
-            input_norm: &w.input_norm,
-            post_attention_norm: &w.post_attention_norm,
-            q: w.q.as_ref(),
-            k: w.k.as_ref(),
-            v: w.v.as_ref(),
-            o: w.o.as_ref(),
-            q_norm: &w.q_norm,
-            k_norm: &w.k_norm,
-            gate: w.gate.as_ref(),
-            up: w.up.as_ref(),
-            down: w.down.as_ref(),
-            convs: None,
-        }
-    }
-}
-
 impl<'a> From<&'a Dflash2LayerWeights> for LayerRefs<'a> {
     fn from(w: &'a Dflash2LayerWeights) -> Self {
         Self {
@@ -652,7 +623,6 @@ impl Arch {
     fn layers(&self) -> usize {
         match self {
             Self::Stock { weights, .. } => weights.layers.len(),
-            Self::Dflash { weights, .. } => weights.layers.len(),
             Self::Dflash2 { weights, .. } => weights.layers.len(),
         }
     }
@@ -678,10 +648,6 @@ impl Arch {
                 w.k_ctx = None;
                 w.v_ctx = None;
             }
-            Self::Dflash { weights, .. } => {
-                let w = &mut weights.layers[layer];
-                release!(w);
-            }
             Self::Dflash2 { weights, .. } => {
                 let w = &mut weights.layers[layer];
                 release!(w);
@@ -692,7 +658,6 @@ impl Arch {
     fn layer(&self, layer: usize) -> LayerRefs<'_> {
         match self {
             Self::Stock { weights, .. } => (&weights.layers[layer]).into(),
-            Self::Dflash { weights, .. } => (&weights.layers[layer]).into(),
             Self::Dflash2 { weights, .. } => (&weights.layers[layer]).into(),
         }
     }
@@ -701,7 +666,6 @@ impl Arch {
     fn global(&self, layer: usize) -> bool {
         match self {
             Self::Stock { .. } => layer == 1,
-            Self::Dflash { .. } => true,
             Self::Dflash2 { .. } => false,
         }
     }
@@ -710,8 +674,8 @@ impl Arch {
     fn slots(&self, layer: usize, capacity: usize) -> usize {
         match self {
             Self::Dflash2 { .. } => DFLASH2_SLOTS,
-            _ if self.global(layer) => capacity,
-            _ => LOCAL_SLOTS,
+            Self::Stock { .. } if self.global(layer) => capacity,
+            Self::Stock { .. } => LOCAL_SLOTS,
         }
     }
 
@@ -721,8 +685,8 @@ impl Arch {
     fn attention_window(&self, layer: usize) -> (usize, usize) {
         match self {
             Self::Dflash2 { .. } => (DFLASH2_WINDOW - 1, DFLASH2_WINDOW),
-            _ if self.global(layer) => (0, 0),
-            _ => (WINDOW, 0),
+            Self::Stock { .. } if self.global(layer) => (0, 0),
+            Self::Stock { .. } => (WINDOW, 0),
         }
     }
 
@@ -730,7 +694,7 @@ impl Arch {
     fn q_width(&self) -> usize {
         match self {
             Self::Dflash2 { .. } => DFLASH2_HEADS * HEAD_DIM,
-            _ => HEADS * HEAD_DIM,
+            Self::Stock { .. } => HEADS * HEAD_DIM,
         }
     }
 
@@ -738,7 +702,7 @@ impl Arch {
     fn mlp_width(&self) -> usize {
         match self {
             Self::Dflash2 { .. } => DFLASH2_MLP_WIDTH,
-            _ => MLP_WIDTH,
+            Self::Stock { .. } => MLP_WIDTH,
         }
     }
 
@@ -746,7 +710,6 @@ impl Arch {
     fn rope(&self) -> Rope {
         match self {
             Self::Stock { .. } => Rope::F32,
-            Self::Dflash { .. } => Rope::Bf16Table,
             Self::Dflash2 { .. } => Rope::Bf16Ops,
         }
     }
@@ -754,14 +717,13 @@ impl Arch {
     fn rope_theta(&self) -> f64 {
         match self {
             Self::Dflash2 { .. } => DFLASH2_ROPE_THETA,
-            _ => ROPE_THETA,
+            Self::Stock { .. } => ROPE_THETA,
         }
     }
 
     fn mask_embed(&self) -> &CudaSlice<bf16> {
         match self {
             Self::Stock { weights, .. } => &weights.mask_embed,
-            Self::Dflash { weights, .. } => &weights.mask_embed,
             Self::Dflash2 { mask_embed, .. } => mask_embed,
         }
     }
@@ -769,7 +731,6 @@ impl Arch {
     fn norm(&self) -> &CudaSlice<bf16> {
         match self {
             Self::Stock { weights, .. } => &weights.norm,
-            Self::Dflash { weights, .. } => &weights.norm,
             Self::Dflash2 { weights, .. } => &weights.norm,
         }
     }
@@ -779,29 +740,14 @@ impl Arch {
     fn fold_rows(&self) -> Option<(&CudaSlice<bf16>, &CudaSlice<bf16>)> {
         match self {
             Self::Stock { fold, .. } => Some((&fold.weight, &fold.bias)),
-            Self::Dflash {
-                weights, zero_bias, ..
-            } => Some((&weights.w2, zero_bias)),
             Self::Dflash2 { .. } => None,
         }
     }
 
-    /// The context projections of a DFlash or DFlash 2 draft.
+    /// The context projections of a DFlash 2 draft.
     fn context(&self) -> Option<ContextRefs<'_>> {
         match self {
             Self::Stock { .. } => None,
-            Self::Dflash {
-                weights, fc_quant, ..
-            } => Some(ContextRefs {
-                fc: weights.fc.as_ref(),
-                fc_quant: fc_quant.as_ref().map(QuantizedFc::as_weight),
-                hidden_norm: &weights.hidden_norm,
-                layers: weights
-                    .layers
-                    .iter()
-                    .map(|l| (l.k.as_ref(), l.v.as_ref(), &l.k_norm))
-                    .collect(),
-            }),
             Self::Dflash2 {
                 weights, fc_quant, ..
             } => Some(ContextRefs {
@@ -820,7 +766,6 @@ impl Arch {
     fn taps(&self) -> TapLayout {
         match self {
             Self::Stock { .. } => TapLayout::stock(),
-            Self::Dflash { weights, .. } => weights.taps.clone(),
             Self::Dflash2 { weights, .. } => weights.taps.clone(),
         }
     }
@@ -838,7 +783,7 @@ enum QuantizedWeight<'a> {
     Nvfp4(&'a Nvfp4Matrix),
 }
 
-/// Owned quantized copy of DFlash / DFlash 2's `fc` projection.
+/// Owned quantized copy of DFlash 2's `fc` projection.
 enum QuantizedFc {
     Fp8(Fp8Rows),
     Nvfp4(Nvfp4Matrix),
@@ -1057,7 +1002,7 @@ struct Scratch {
     fallback_topk: Option<(TopkScratch, CudaSlice<f32>, CudaSlice<i32>)>,
     /// Each step's Markov logits, BF16 `[7, vocab]`, when recorded.
     logits: Option<CudaSlice<bf16>>,
-    /// The context rows of a DFlash or DFlash 2 draft.
+    /// The context rows of a DFlash 2 draft.
     dflash: Option<DflashScratch>,
     /// DFlash 2's convolutions and selector.
     dflash2: Option<Dflash2Scratch>,
@@ -1083,7 +1028,7 @@ struct Dflash2Scratch {
     hp: CudaSlice<bf16>,
 }
 
-/// The context rows of a DFlash draft: `fc` of the taps, then `hidden_norm`.
+/// The context rows of a DFlash 2 draft: `fc` of the taps, then `hidden_norm`.
 struct DflashScratch {
     /// [`Draft::commit`]'s, BF16 `[512, 2304]` each.
     raw: CudaSlice<bf16>,
@@ -1099,7 +1044,7 @@ impl Scratch {
         let zf = |n: usize| stream.alloc_zeros::<f32>(n);
         let dflash = match arch {
             Arch::Stock { .. } => None,
-            Arch::Dflash { .. } | Arch::Dflash2 { .. } => Some(DflashScratch {
+            Arch::Dflash2 { .. } => Some(DflashScratch {
                 raw: z(COMMIT_ROWS * HIDDEN)?,
                 normed: z(COMMIT_ROWS * HIDDEN)?,
                 round_raw: z(BLOCK * HIDDEN)?,
@@ -1118,7 +1063,7 @@ impl Scratch {
                 branch_q_probs: zf(STEPS * TOP_K)?,
                 hp: z(STEPS * RANK)?,
             }),
-            _ => None,
+            Arch::Stock { .. } => None,
         };
         let q_width = arch.q_width();
         let mlp_width = arch.mlp_width();
@@ -1220,51 +1165,6 @@ impl Draft {
             weights,
             fold,
             alpha,
-        };
-        Self::build(
-            stream,
-            config,
-            kernels,
-            linear_nvfp4,
-            arch,
-            shared,
-            capacity,
-            options,
-            None,
-        )
-    }
-
-    /// A DFlash draft with DSpark heads ([`DflashWeights`]) in place of the bundled one,
-    /// with the approximations in `options`. Every layer keeps `capacity` positions, 4 KiB
-    /// each (2 KiB with [`DraftOptions::fp8_kv`]). Its taps are [`Self::tap_layout`], which
-    /// the target must record.
-    pub fn dflash(
-        stream: &Arc<CudaStream>,
-        config: &TextConfig,
-        mut weights: DflashWeights,
-        shared: SharedWeights<'_>,
-        capacity: usize,
-        options: &DraftOptions,
-    ) -> anyhow::Result<Self> {
-        let kernels = DraftKernels::load(stream.context())?;
-        let linear_nvfp4 = LinearNvfp4::load(stream.context())?;
-        check_lm_head(config, shared)?;
-        let fc_k = weights.taps.len() * HIDDEN;
-        let fc_quant = quantize_fc(
-            stream,
-            &kernels,
-            &linear_nvfp4,
-            freed(weights.fc.as_ref())?,
-            fc_k,
-            options,
-        )?;
-        if fc_quant.is_some() && matches!(fc_k, 2304 | 4608 | 6912 | 9216) {
-            weights.fc = None;
-        }
-        let arch = Arch::Dflash {
-            weights,
-            zero_bias: stream.alloc_zeros(config.vocab_size)?,
-            fc_quant,
         };
         Self::build(
             stream,
@@ -1962,7 +1862,7 @@ impl Draft {
     /// that draw whenever the draft's logits are close enough to the target's. The
     /// draft ignores the top-k, top-p and min-p filters, so it can propose a token the
     /// verify filters out. The settings live in [`RoundInputs::race`], so captured
-    /// rounds replay with them. 2DSD's DFlash drafts stay greedy.
+    /// rounds replay with them.
     pub fn set_sampling(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -2111,10 +2011,10 @@ impl Draft {
     /// (`0..steps`), starting with a token distinct from `primary_at_branch`.
     ///
     /// On DFlash 2, uses the runner-up token recorded by `draft_select_top2` and rolls
-    /// out `k2 - 1` conditioned continuation tokens via `draft_select_branch`. On DSpark
-    /// and DFlash 1, extracts the top-16 base logits for rows `branch_step..branch_step+k2`
-    /// and picks the runner-up at `branch_step` plus top-1 continuations. Returns `Ok(None)`
-    /// if no valid distinct alternate token exists.
+    /// out `k2 - 1` conditioned continuation tokens via `draft_select_branch`. On DSpark,
+    /// extracts the top-16 base logits for rows `branch_step..branch_step+k2` and picks
+    /// the runner-up at `branch_step` plus top-1 continuations. Returns `Ok(None)` if no
+    /// valid distinct alternate token exists.
     #[expect(
         clippy::too_many_lines,
         reason = "DFlash 2 GPU branch rollout plus base-logit fallback"
@@ -2177,7 +2077,7 @@ impl Draft {
             return Ok(Some(tokens));
         }
 
-        // Fallback for DSpark / DFlash 1: top-16 from `self.s.base` rows `branch_step..branch_step+k2`.
+        // Fallback for DSpark: top-16 from `self.s.base` rows `branch_step..branch_step+k2`.
         let list = self.head.as_ref().and_then(|h| h.shortlist.as_ref());
         let (rows, ld) = match list {
             Some(l) => {
@@ -2430,7 +2330,7 @@ impl Draft {
                     EPS,
                 )?;
             }
-            Arch::Dflash { .. } | Arch::Dflash2 { .. } => {
+            Arch::Dflash2 { .. } => {
                 self.commit_dflash(stream, linear, &taps, start, rows)?;
             }
         }
@@ -2438,9 +2338,9 @@ impl Draft {
         Ok(())
     }
 
-    /// [`Self::commit`]'s work for a DFlash or DFlash 2 draft: `fc` and `hidden_norm` of
-    /// each position's taps, then every layer's keys and values of that context row.
-    /// DFlash 2 skips positions that no later block's window reaches.
+    /// [`Self::commit`]'s work for a DFlash 2 draft: `fc` and `hidden_norm` of each
+    /// position's taps, then every layer's keys and values of that context row, skipping
+    /// positions that no later block's window reaches.
     fn commit_dflash(
         &mut self,
         stream: &CudaStream,
@@ -2449,21 +2349,15 @@ impl Draft {
         start: usize,
         rows: usize,
     ) -> anyhow::Result<()> {
-        let context = self
-            .arch
-            .context()
-            .context("not a DFlash or DFlash 2 draft")?;
+        let context = self.arch.context().context("not a DFlash 2 draft")?;
         let rope = self.arch.rope();
         let row_len = self.arch.tap_count() * HIDDEN;
         // The next block sits at start + rows or later, and its rows see at most the
         // DFLASH2_WINDOW - 1 positions before it.
-        let skip = match self.arch {
-            Arch::Dflash2 { .. } => (start + rows)
-                .saturating_sub(DFLASH2_WINDOW - 1)
-                .saturating_sub(start)
-                .min(rows),
-            _ => 0,
-        };
+        let skip = (start + rows)
+            .saturating_sub(DFLASH2_WINDOW - 1)
+            .saturating_sub(start)
+            .min(rows);
         let (taps, start, rows) = (taps.slice(skip * row_len..), start + skip, rows - skip);
         let s = &mut self.s;
         let dfl = s
@@ -2691,17 +2585,14 @@ impl Draft {
                     &mut self.caches,
                 )
             }
-            Arch::Dflash { .. } | Arch::Dflash2 { .. } => self.commit_round_dflash(stream, linear),
+            Arch::Dflash2 { .. } => self.commit_round_dflash(stream, linear),
         }
     }
 
-    /// [`Self::commit_round`]'s work for a DFlash or DFlash 2 draft.
+    /// [`Self::commit_round`]'s work for a DFlash 2 draft.
     fn commit_round_dflash(&mut self, stream: &CudaStream, linear: &Linear) -> anyhow::Result<()> {
-        let context = self
-            .arch
-            .context()
-            .context("not a DFlash or DFlash 2 draft")?;
-        let ring = matches!(self.arch, Arch::Dflash2 { .. });
+        let context = self.arch.context().context("not a DFlash 2 draft")?;
+        let ring = true;
         let rope = self.arch.rope();
         let k = &self.kernels;
         let s = &mut self.s;
@@ -2883,7 +2774,6 @@ impl Draft {
     ) -> anyhow::Result<()> {
         let (weights, fold) = match &self.arch {
             Arch::Stock { weights, fold, .. } => (weights, fold),
-            Arch::Dflash { .. } => return self.markov_dflash(stream, linear, shared, steps),
             Arch::Dflash2 { .. } => return self.select_dflash2(stream, linear, shared, steps),
         };
         let k = &self.kernels;
@@ -2967,87 +2857,6 @@ impl Draft {
                     &s.latent,
                     logits,
                     &mut s.bounds,
-                    &mut s.partials,
-                )?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Draft {
-    /// The base logits and `steps` greedy steps of a DFlash draft's vanilla Markov head
-    /// over the block in [`Self::y`]. Step `j` adds the bias `w2 · w1[t]` of the token `t`
-    /// before draft `j` to the base logits of row `j + 1` and takes the argmax of the
-    /// uncapped sum, as the 2DSD runner does; its confidence is the confidence head's.
-    fn markov_dflash(
-        &mut self,
-        stream: &CudaStream,
-        linear: &Linear,
-        shared: SharedWeights<'_>,
-        steps: usize,
-    ) -> anyhow::Result<()> {
-        let Arch::Dflash {
-            weights, zero_bias, ..
-        } = &self.arch
-        else {
-            anyhow::bail!("not a DFlash draft");
-        };
-        let k = &self.kernels;
-        let s = &mut self.s;
-        let control = &self.inputs.control;
-        let head = self.head.as_ref();
-        let list = head.and_then(|h| h.shortlist.as_ref());
-        let (rows, ld) = base_logits(
-            linear,
-            &self.linear_rows,
-            k,
-            stream,
-            self.head_copy.as_ref().unwrap_or(shared.lm_head),
-            head,
-            s,
-            steps,
-            self.vocab,
-            self.padded_vocab,
-        )?;
-        let (weight, bias) = match head {
-            None => (FoldRows::Bf16(&weights.w2), zero_bias),
-            Some(h) => (
-                match &h.fold {
-                    None => FoldRows::Bf16(&weights.w2),
-                    Some(Matrix::Bf16(w)) => FoldRows::Bf16(w),
-                    Some(Matrix::Fp8(w)) => FoldRows::Fp8(w),
-                    Some(Matrix::Nvfp4(_)) => anyhow::bail!("NVFP4 fold weights are not supported"),
-                },
-                h.fold_bias.as_ref().unwrap_or(zero_bias),
-            ),
-        };
-        for step in 0..=steps {
-            k.dflash_step(
-                stream,
-                step,
-                steps,
-                &s.partials,
-                control,
-                &mut s.ids,
-                &weights.w1,
-                &s.y,
-                &weights.confidence,
-                weights.confidence_bias,
-                &mut s.latent,
-                &mut s.confidence,
-            )?;
-            if step < steps {
-                let base = s.base.slice(step * ld..step * ld + rows);
-                k.markov_fold_raw(
-                    stream,
-                    weight,
-                    bias,
-                    &base,
-                    &s.latent,
-                    rows,
-                    list.map(|l| &l.count),
-                    list.map(|l| &l.map),
                     &mut s.partials,
                 )?;
             }
@@ -3496,7 +3305,7 @@ fn freed(w: Option<&CudaSlice<bf16>>) -> anyhow::Result<&CudaSlice<bf16>> {
     w.context("a BF16 projection was freed")
 }
 
-/// Quantizes DFlash / DFlash 2's `fc` projection to NVFP4 or FP8 according to `options`.
+/// Quantizes DFlash 2's `fc` projection to NVFP4 or FP8 according to `options`.
 fn quantize_fc(
     stream: &Arc<CudaStream>,
     kernels: &DraftKernels,
@@ -3543,7 +3352,7 @@ fn quantize_backbone(
                         Some(quantize(freed(c.v_ctx.as_ref())?, HIDDEN)?),
                     )
                 }
-                Arch::Dflash { .. } | Arch::Dflash2 { .. } => (None, None),
+                Arch::Dflash2 { .. } => (None, None),
             };
             Fp8Layer {
                 q: quantize(freed(w.q)?, HIDDEN)?,
@@ -3586,7 +3395,7 @@ fn quantize_backbone_nvfp4(
                         Some(quantize(freed(c.v_ctx.as_ref())?, HIDDEN)?),
                     )
                 }
-                Arch::Dflash { .. } | Arch::Dflash2 { .. } => (None, None),
+                Arch::Dflash2 { .. } => (None, None),
             };
             Nvfp4Layer {
                 q: quantize(freed(w.q)?, HIDDEN)?,

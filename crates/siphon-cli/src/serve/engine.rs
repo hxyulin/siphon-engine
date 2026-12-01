@@ -439,7 +439,7 @@ pub struct Options {
     pub expert_activations: String,
     /// Storage format of NVFP4 expert block scales (`8bit` E4M3 or `4bit` per-row offsets).
     pub nvfp4_scales: siphon::Nvfp4ScaleFormat,
-    /// Storage format of MXFP8 expert layers (`mxfp8`, `mxfp6`, or load-time `nvfp4`).
+    /// Storage format of MXFP8 expert layers (`mxfp8` or load-time `nvfp4`).
     pub mxfp8_experts: siphon::Mxfp8ExpertFormat,
     /// Number of decoder layers whose MoE expert weights are offloaded to mapped host RAM.
     pub offload_experts: usize,
@@ -461,8 +461,6 @@ pub struct Options {
     pub draft_temp_scale: f32,
     /// Split mixed-confidence batched DFlash 2 rounds into high/low confidence micro-batches.
     pub group_by_confidence: bool,
-    /// The KV options of `siphon_cuda::kv_options` as given on the command line.
-    pub kv_args: Vec<String>,
     /// Maximum MoE experts per token (`1..=8`, `--moe-top-k`).
     pub moe_top_k: usize,
     /// Minimum MoE experts kept per token under threshold pruning (`1..=moe_top_k`,
@@ -666,7 +664,6 @@ mod cuda {
     use siphon_cuda::{
         Gpu, MemoryUse,
         draft::DraftOptions,
-        kv_options::KvOptions,
         model::{
             BATCH_ROWS, BATCH_VERIFY_MAX_ROWS, DEFAULT_PREFILL_CHUNK, ImageRows, MAP_POSITIONS,
             Model, MoePruning, PackedPrefill, Sampling as ModelSampling,
@@ -1018,7 +1015,6 @@ mod cuda {
             .with_shortlist_budget(options.draft_shortlist, options.draft_context_rows)?;
         draft_options.apply_draft_weights(&options.draft_weights)?;
         let chunk = options.prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK);
-        let kv_options = kv_options(options)?;
         let output = output_projection(options);
         let lm_head: Option<siphon::LmHeadFormat> =
             options.lm_head.as_deref().map(str::parse).transpose()?;
@@ -1096,7 +1092,6 @@ mod cuda {
             weight_format,
             Some(pool),
         )?;
-        kv_options.apply(&mut model)?;
         let moe_pruning = MoePruning {
             top_k: options.moe_top_k,
             threshold: options.moe_prune,
@@ -1291,19 +1286,6 @@ mod cuda {
     /// The attention output projection's format `options` ask for.
     fn output_projection(options: &Options) -> OutputProjection {
         options.output_projection
-    }
-
-    /// The KV options of `siphon_cuda::kv_options` that `options` carries.
-    fn kv_options(options: &Options) -> anyhow::Result<KvOptions> {
-        let mut kv_options = KvOptions::default();
-        let mut kv_args = options.kv_args.iter().cloned();
-        while let Some(arg) = kv_args.next() {
-            anyhow::ensure!(
-                kv_options.parse(&arg, &mut kv_args)?,
-                "unknown KV option {arg}"
-            );
-        }
-        Ok(kv_options)
     }
 
     /// The weight and KV cache formats `options` ask for.

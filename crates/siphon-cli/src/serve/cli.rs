@@ -118,16 +118,6 @@ pub(super) struct Cli {
           value_parser = RangedU64ValueParser::<usize>::new().range(1..), help_heading = "Vision")]
     max_images: usize,
 
-    /// Round KV values through a 4-bit format with --kv bf16 for quality comparisons.
-    #[arg(long, value_name = "FORMAT", value_parser = ["none", "nvfp4", "q4_0"],
-          help_heading = "Experimental options")]
-    kv_quant: Option<String>,
-    /// Apply a Hadamard rotation before KV rounding.
-    #[arg(long, help_heading = "Experimental options")]
-    kv_rotate: bool,
-    /// Limit KV rounding to these comma-separated visit indices.
-    #[arg(long, value_name = "VISITS", help_heading = "Experimental options")]
-    kv_quant_visits: Option<String>,
     /// Cap the number of active experts per token.
     #[arg(long, value_name = "COUNT", default_value_t = 8,
           value_parser = RangedU64ValueParser::<usize>::new().range(1..=8),
@@ -224,7 +214,7 @@ struct FormatOptions {
     /// Set the NVFP4 expert block scale format (8bit or 4bit).
     #[arg(long, value_name = "FORMAT", default_value_t)]
     nvfp4_scales: Nvfp4ScaleFormat,
-    /// Set the MXFP8 expert layer storage format (mxfp8, mxfp6, or nvfp4).
+    /// Set the MXFP8 expert layer storage format (mxfp8 or nvfp4).
     #[arg(long, value_name = "FORMAT", default_value_t)]
     mxfp8_experts: Mxfp8ExpertFormat,
     /// Offload this many decoder layers' MoE expert weights to device-mapped host RAM
@@ -396,17 +386,6 @@ impl Cli {
             "--accept-margin and --spec-beta cannot both be enabled"
         );
 
-        let mut kv_args = Vec::new();
-        if let Some(quant) = self.kv_quant {
-            kv_args.extend(["--kv-quant".into(), quant]);
-        }
-        if self.kv_rotate {
-            kv_args.push("--kv-rotate".into());
-        }
-        if let Some(visits) = self.kv_quant_visits {
-            kv_args.extend(["--kv-quant-visits".into(), visits]);
-        }
-
         Ok(Args {
             backend,
             engine: engine::Options {
@@ -451,7 +430,6 @@ impl Cli {
                 spec_beta: spec.spec_beta,
                 draft_temp_scale: spec.draft_temp_scale,
                 group_by_confidence: spec.group_by_confidence,
-                kv_args,
                 moe_top_k: self.moe_top_k,
                 moe_min_k,
                 moe_prune: self.moe_prune,

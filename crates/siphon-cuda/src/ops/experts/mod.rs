@@ -41,28 +41,14 @@ pub struct MoeEnd<'a> {
     /// Destination for the updated hidden row, BF16 `[2304]`.
     pub hidden: &'a mut CudaSlice<bf16>,
 }
-/// `expert_matvec` and `expert_mlp`: warps per block, and 16-byte weight chunks per lane.
+/// `expert_mlp`: warps per block, and 16-byte weight chunks per lane.
 const MATVEC_WARPS: usize = 4;
 const MATVEC_CHUNKS: usize = 9;
-/// Input widths the `expert_matvec` kernels support, in the order of [`MATVEC_KERNELS`].
-const MATVEC_K: [usize; 2] = [2304, 1152];
-/// `expert_matvec` kernels by format (`0 = nvfp4`, `1 = mxfp8`, `2 = nvfp4_s4`, `3 = mxfp6`)
-/// and input width.
-const MATVEC_KERNELS: [&str; 8] = [
-    "expert_matvec_nvfp4_2304",
-    "expert_matvec_nvfp4_1152",
-    "expert_matvec_mxfp8_2304",
-    "expert_matvec_mxfp8_1152",
-    "expert_matvec_nvfp4_s4_2304",
-    "expert_matvec_nvfp4_s4_1152",
-    "expert_matvec_mxfp6_2304",
-    "expert_matvec_mxfp6_1152",
-];
 /// `expert_mlp`: the input widths of `w13` and `w2`, and the resident block ceiling per SM
-/// for NVFP4, MXFP8, NVFP4-4bit-scale, and MXFP6.
+/// for NVFP4, MXFP8, and NVFP4-4bit-scale.
 const MLP_K13: usize = 2304;
 const MLP_K2: usize = 1152;
-const MLP_BLOCKS_PER_SM: [usize; 4] = [5, 5, 5, 4];
+const MLP_BLOCKS_PER_SM: [usize; 3] = [5, 5, 5];
 /// `expert_matmul`: output columns per block, pairs per tile, input values per pipeline stage,
 /// and threads per block.
 const GEMM_COLUMNS: usize = 128;
@@ -137,20 +123,13 @@ pub enum ExpertFormat<'a> {
     },
     /// Layers 20 to 23: E4M3 weights and one E8M0 scale per 32 values.
     Mxfp8,
-    /// Layers 20 to 23 packed to 2-plane MXFP6 E2M3: `weight` holds `lo4` (`[experts, n, k / 2]`),
-    /// `hi2` holds packed 2-bit exponent fields (`[experts, n, k / 4]`), and `scales` holds one
-    /// UE8M0 scale per 32 values (`[experts, n, k / 32]`).
-    Mxfp6 {
-        /// Packed 2-bit exponent plane (`[experts, n, k / 4]`).
-        hi2: &'a CudaSlice<u8>,
-    },
 }
 
 impl ExpertFormat<'_> {
     fn group(self) -> usize {
         match self {
             Self::Nvfp4 { .. } => 16,
-            Self::Mxfp8 | Self::Mxfp6 { .. } => 32,
+            Self::Mxfp8 => 32,
         }
     }
 
@@ -160,8 +139,7 @@ impl ExpertFormat<'_> {
                 scale_base: Some(_),
                 ..
             }
-            | Self::Mxfp8
-            | Self::Mxfp6 { .. } => k / 32,
+            | Self::Mxfp8 => k / 32,
             Self::Nvfp4 {
                 scale_base: None, ..
             } => k / 16,
@@ -178,11 +156,11 @@ impl ExpertFormat<'_> {
         )
     }
 
-    /// Output rows one `expert_matvec` or `expert_mlp` block covers for input width k:
+    /// Output rows one `expert_mlp` block covers for input width k:
     /// `MATVEC_WARPS` warps, each with whole rows of `MATVEC_CHUNKS` 16-byte chunks per lane.
     fn matvec_block_rows(self, k: usize) -> usize {
         let chunk_values = match self {
-            Self::Nvfp4 { .. } | Self::Mxfp6 { .. } => 32,
+            Self::Nvfp4 { .. } => 32,
             Self::Mxfp8 => 16,
         };
         MATVEC_WARPS * 32 * MATVEC_CHUNKS * chunk_values / k
@@ -198,13 +176,12 @@ impl ExpertFormat<'_> {
                 scale_base: Some(_),
                 ..
             } => 2,
-            Self::Mxfp6 { .. } => 3,
         }
     }
 
     fn row_bytes(self, k: usize) -> usize {
         match self {
-            Self::Nvfp4 { .. } | Self::Mxfp6 { .. } => k / 2,
+            Self::Nvfp4 { .. } => k / 2,
             Self::Mxfp8 => k,
         }
     }
@@ -223,13 +200,6 @@ impl ExpertFormat<'_> {
         }
     }
 
-    /// Dynamic shared memory of an `expert_gemm_q_mxfp6*` block (`kQMxfp6Shared` = 36,864 B):
-    /// 2 stages of (48 B weight + 64 B pair) + 2 scale slots of 16 B per row.
-    fn mxfp6_quantized_shared_bytes() -> usize {
-        let rows = GEMM_COLUMNS + QUANTIZED_PAIRS;
-        2 * (GEMM_COLUMNS * 48 + QUANTIZED_PAIRS * 64) + 2 * rows * 16
-    }
-
     /// Dynamic shared memory of an `expert_gemm_q8_*` block, `kQ8Shared` in
     /// `src/ops/experts/expert_matmul.cu`: 3 stages of 32 bytes per weight row and 64 per pair,
     /// scale slots (`128` rows on `sm_89`, `256` on `sm_120a`), and the 176-entry decode
@@ -245,16 +215,12 @@ impl ExpertFormat<'_> {
 
     /// Dynamic shared memory of an `expert_gemm_*` block: per pipeline stage, the weight bytes
     /// and the BF16 inputs (64 pairs), then 2 slots of scales for a pair of stages. All
-    /// formats run 3 stages (38,912 B NVFP4, 37,888 B NVFP4-s4, 44,032 B MXFP6, 50,176 B MXFP8),
-    /// so two blocks fit in an SM.
+    /// formats run 3 stages (38,912 B NVFP4, 37,888 B NVFP4-s4, 50,176 B MXFP8), so two blocks
+    /// fit in an SM.
     fn gemm_shared_bytes(self) -> usize {
         let stages = 3;
         let scale_slots = 2;
-        let weight_row_bytes = match self {
-            Self::Mxfp6 { .. } => GEMM_K * 3 / 4,
-            _ => self.row_bytes(GEMM_K),
-        };
-        stages * (GEMM_COLUMNS * weight_row_bytes + GEMM_PAIRS * GEMM_K * 2)
+        stages * (GEMM_COLUMNS * self.row_bytes(GEMM_K) + GEMM_PAIRS * GEMM_K * 2)
             + scale_slots * GEMM_COLUMNS * self.scale_bytes_per_row(2 * GEMM_K)
     }
 }
@@ -271,8 +237,6 @@ pub enum SplitExpertFormat<'a> {
     },
     /// E4M3 weights and E8M0 scales.
     Mxfp8,
-    /// Two-plane MXFP6 E2M3 (`weight` = `lo4`, `hi2` = 2-bit exponent plane).
-    Mxfp6,
 }
 
 impl SplitExpertFormat<'_> {
@@ -286,13 +250,12 @@ impl SplitExpertFormat<'_> {
                 scale_base: Some(_),
                 ..
             } => 2,
-            Self::Mxfp6 => 3,
         }
     }
 
     fn row_bytes(self, k: usize) -> usize {
         match self {
-            Self::Nvfp4 { .. } | Self::Mxfp6 => k / 2,
+            Self::Nvfp4 { .. } => k / 2,
             Self::Mxfp8 => k,
         }
     }
@@ -306,14 +269,13 @@ impl SplitExpertFormat<'_> {
                 scale_base: Some(_),
                 ..
             }
-            | Self::Mxfp8
-            | Self::Mxfp6 => k / 32,
+            | Self::Mxfp8 => k / 32,
         }
     }
 
     fn matvec_block_rows(self, k: usize) -> usize {
         let chunk_values = match self {
-            Self::Nvfp4 { .. } | Self::Mxfp6 => 32,
+            Self::Nvfp4 { .. } => 32,
             Self::Mxfp8 => 16,
         };
         MATVEC_WARPS * 32 * MATVEC_CHUNKS * chunk_values / k
@@ -331,14 +293,10 @@ pub struct SplitExpertWeights<'a> {
     pub dev_weight: Option<&'a CudaSlice<u8>>,
     /// Block scales for GPU-resident experts (`None` when `gpu_experts == 0`).
     pub dev_scales: Option<&'a CudaSlice<u8>>,
-    /// MXFP6 `hi2` plane for GPU-resident experts (`Some` iff `Mxfp6` and `gpu_experts > 0`).
-    pub dev_hi2: Option<&'a CudaSlice<u8>>,
     /// Host-mapped experts `gpu_experts..total_experts`.
     pub host_weight: &'a CudaSlice<u8>,
     /// Block scales for host-mapped experts.
     pub host_scales: &'a CudaSlice<u8>,
-    /// MXFP6 `hi2` plane for host-mapped experts (`Some` iff `Mxfp6`).
-    pub host_hi2: Option<&'a CudaSlice<u8>>,
     /// Number of hot experts kept on GPU (`0 <= gpu_experts < total_experts`).
     pub gpu_experts: usize,
     /// Total experts (`128`).
@@ -372,39 +330,25 @@ impl SplitExpertWeights<'_> {
                 "device expert buffer size mismatch"
             );
         }
-        match self.format {
-            SplitExpertFormat::Nvfp4 {
-                global_scale,
-                scale_base,
-            } => {
+        if let SplitExpertFormat::Nvfp4 {
+            global_scale,
+            scale_base,
+        } = self.format
+        {
+            ensure!(
+                global_scale.len() == self.total_experts,
+                "global_scale has {} elements, expected {}",
+                global_scale.len(),
+                self.total_experts
+            );
+            if let Some(base) = scale_base {
                 ensure!(
-                    global_scale.len() == self.total_experts,
-                    "global_scale has {} elements, expected {}",
-                    global_scale.len(),
-                    self.total_experts
+                    base.len() == self.total_experts * self.n,
+                    "scale_base has {} bytes, expected {} x {}",
+                    base.len(),
+                    self.total_experts,
+                    self.n
                 );
-                if let Some(base) = scale_base {
-                    ensure!(
-                        base.len() == self.total_experts * self.n,
-                        "scale_base has {} bytes, expected {} x {}",
-                        base.len(),
-                        self.total_experts,
-                        self.n
-                    );
-                }
-            }
-            SplitExpertFormat::Mxfp8 => {}
-            SplitExpertFormat::Mxfp6 => {
-                let hi2_bytes = self.n * (self.k / 4);
-                let hh = self.host_hi2.context("missing host_hi2 for MXFP6")?;
-                ensure!(hh.len() == cold * hi2_bytes, "host_hi2 size mismatch");
-                if self.gpu_experts > 0 {
-                    let dh = self.dev_hi2.context("missing dev_hi2 for MXFP6")?;
-                    ensure!(
-                        dh.len() == self.gpu_experts * hi2_bytes,
-                        "dev_hi2 size mismatch"
-                    );
-                }
             }
         }
         Ok(())
@@ -426,7 +370,7 @@ pub struct ExpertWeights<'a> {
     pub k: usize,
 }
 
-/// Checked shapes of one `expert_matvec` or `expert_matmul` call.
+/// Checked shapes of one `expert_matmul` or `expert_mlp` call.
 pub(crate) struct Shape {
     pub(crate) experts: usize,
     pub(crate) rows: usize,
@@ -485,13 +429,6 @@ impl ExpertWeights<'_> {
                     base.len()
                 );
             }
-        } else if let ExpertFormat::Mxfp6 { hi2 } = format {
-            let hi2_row_bytes = k / 4;
-            ensure!(
-                hi2.len() == experts * n * hi2_row_bytes,
-                "hi2 has {} bytes, expected {experts} x {n} x {hi2_row_bytes}",
-                hi2.len()
-            );
         }
         ensure!(
             indices_len.is_multiple_of(SLOTS),
@@ -563,7 +500,7 @@ impl RowFormat {
         match (weights, fp8) {
             (ExpertFormat::Nvfp4 { .. }, false) => Self::Nvfp4,
             (ExpertFormat::Nvfp4 { .. }, true) => Self::Fp8Paired,
-            (ExpertFormat::Mxfp8 | ExpertFormat::Mxfp6 { .. }, _) => Self::Mxfp8,
+            (ExpertFormat::Mxfp8, _) => Self::Mxfp8,
         }
     }
 
@@ -571,7 +508,7 @@ impl RowFormat {
     fn per_row(weights: ExpertFormat<'_>) -> Self {
         match weights {
             ExpertFormat::Nvfp4 { .. } => Self::Fp8PerRowPaired,
-            ExpertFormat::Mxfp8 | ExpertFormat::Mxfp6 { .. } => Self::Fp8PerRowNatural,
+            ExpertFormat::Mxfp8 => Self::Fp8PerRowNatural,
         }
     }
 
@@ -593,7 +530,7 @@ pub const fn expert_quant_format(weights: ExpertFormat<'_>, fp8: bool) -> QuantF
     match (weights, fp8) {
         (ExpertFormat::Nvfp4 { .. }, false) => QuantFormat::Nvfp4,
         (ExpertFormat::Nvfp4 { .. }, true) => QuantFormat::Mxfp8Paired,
-        (ExpertFormat::Mxfp8 | ExpertFormat::Mxfp6 { .. }, _) => QuantFormat::Mxfp8,
+        (ExpertFormat::Mxfp8, _) => QuantFormat::Mxfp8,
     }
 }
 
@@ -764,21 +701,17 @@ fn max_tiles(pairs: usize, experts: usize) -> usize {
 /// CUDA entry points for expert products and fused mixture-of-experts blocks.
 #[derive(Debug)]
 pub struct Experts {
-    /// The kernels of [`MATVEC_KERNELS`], in its order.
-    matvec: Vec<CudaFunction>,
-    /// `expert_mlp` for NVFP4, MXFP8, NVFP4-s4, and MXFP6, and the blocks each runs: all must
+    /// `expert_mlp` for NVFP4, MXFP8, and NVFP4-s4, and the blocks each runs: all must
     /// fit on the GPU at once.
-    mlp: [CudaFunction; 4],
-    mlp_blocks: [usize; 4],
-    /// Split/offloaded `expert_mlp_split_*` for NVFP4, MXFP8, NVFP4-s4, and MXFP6.
-    mlp_split: [CudaFunction; 4],
-    mlp_split_blocks: [usize; 4],
+    mlp: [CudaFunction; 3],
+    mlp_blocks: [usize; 3],
+    /// Split/offloaded `expert_mlp_split_*` for NVFP4, MXFP8, and NVFP4-s4.
+    mlp_split: [CudaFunction; 3],
+    mlp_split_blocks: [usize; 3],
     /// Multiprocessor count for capping PCIe-bound offload grid sizes.
     sms: usize,
     /// `pack_nvfp4_scales_4bit`: load-time 8-bit -> 4-bit offset scale packer.
     pack_scales_4bit: CudaFunction,
-    /// `pack_mxfp8_to_mxfp6`: load-time MXFP8 -> 2-plane MXFP6 E2M3 packer.
-    pack_mxfp6: CudaFunction,
     /// `mxfp8_expert_amax`: per-expert amax -> global scale for Four Over Six NVFP4.
     mxfp8_expert_amax: CudaFunction,
     /// `pack_mxfp8_to_nvfp4`: load-time MXFP8 -> Four Over Six NVFP4 packer.
@@ -804,43 +737,33 @@ impl Experts {
             module.load_function("expert_mlp_nvfp4")?,
             module.load_function("expert_mlp_mxfp8")?,
             module.load_function("expert_mlp_nvfp4_s4")?,
-            module.load_function("expert_mlp_mxfp6")?,
         ];
         let mlp_split = [
             module.load_function("expert_mlp_split_nvfp4")?,
             module.load_function("expert_mlp_split_mxfp8")?,
             module.load_function("expert_mlp_split_nvfp4_s4")?,
-            module.load_function("expert_mlp_split_mxfp6")?,
         ];
         let sms = usize::try_from(
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
         )?;
         let pack_scales_4bit = module.load_function("pack_nvfp4_scales_4bit")?;
-        let pack_mxfp6 = module.load_function("pack_mxfp8_to_mxfp6")?;
         let mxfp8_expert_amax = module.load_function("mxfp8_expert_amax")?;
         let pack_mxfp8_nvfp4 = module.load_function("pack_mxfp8_to_nvfp4")?;
         Ok(Self {
-            matvec: MATVEC_KERNELS
-                .iter()
-                .map(|name| module.load_function(name))
-                .collect::<Result<_, _>>()?,
             mlp_blocks: [
                 mlp_blocks(ctx, &mlp[0], MLP_BLOCKS_PER_SM[0])?,
                 mlp_blocks(ctx, &mlp[1], MLP_BLOCKS_PER_SM[1])?,
                 mlp_blocks(ctx, &mlp[2], MLP_BLOCKS_PER_SM[2])?,
-                mlp_blocks(ctx, &mlp[3], MLP_BLOCKS_PER_SM[3])?,
             ],
             mlp_split_blocks: [
                 mlp_blocks(ctx, &mlp_split[0], 4)?,
                 mlp_blocks(ctx, &mlp_split[1], 4)?,
                 mlp_blocks(ctx, &mlp_split[2], 4)?,
-                mlp_blocks(ctx, &mlp_split[3], 4)?,
             ],
             sms,
             mlp,
             mlp_split,
             pack_scales_4bit,
-            pack_mxfp6,
             mxfp8_expert_amax,
             pack_mxfp8_nvfp4,
             matmul,
@@ -929,78 +852,6 @@ impl Experts {
             unsafe { launch.launch(config) }?;
         }
         Ok(scale_base)
-    }
-
-    /// Re-quantizes raw MXFP8 weights (`[total_blocks * 32]` E4M3 bytes) and UE8M0 scales
-    /// (`[total_blocks]` bytes) into 2-plane MXFP6 E2M3: `(w_lo4, w_hi2, scales_out)` of sizes
-    /// `total_blocks * 16`, `total_blocks * 8`, and `total_blocks` bytes.
-    pub fn pack_mxfp8_to_mxfp6(
-        &self,
-        stream: &Arc<CudaStream>,
-        w_in: &CudaSlice<u8>,
-        s_in: &CudaSlice<u8>,
-    ) -> anyhow::Result<(CudaSlice<u8>, CudaSlice<u8>, CudaSlice<u8>)> {
-        ensure!(
-            w_in.len().is_multiple_of(32),
-            "w_in has {} bytes, not a multiple of 32",
-            w_in.len()
-        );
-        let total_blocks = w_in.len() / 32;
-        let mut w_lo4 = stream.alloc_zeros::<u8>(total_blocks * 16)?;
-        let mut w_hi2 = stream.alloc_zeros::<u8>(total_blocks * 8)?;
-        let mut s_out = stream.alloc_zeros::<u8>(total_blocks)?;
-        self.pack_mxfp8_to_mxfp6_into(stream, w_in, s_in, &mut w_lo4, &mut w_hi2, &mut s_out)?;
-        Ok((w_lo4, w_hi2, s_out))
-    }
-
-    /// Like [`Self::pack_mxfp8_to_mxfp6`], writing outputs into caller-provided buffers so
-    /// offloaded layers can pack inside a scratch pool.
-    pub fn pack_mxfp8_to_mxfp6_into(
-        &self,
-        stream: &Arc<CudaStream>,
-        w_in: &CudaSlice<u8>,
-        s_in: &CudaSlice<u8>,
-        w_lo4: &mut CudaSlice<u8>,
-        w_hi2: &mut CudaSlice<u8>,
-        s_out: &mut CudaSlice<u8>,
-    ) -> anyhow::Result<()> {
-        ensure!(
-            w_in.len().is_multiple_of(32),
-            "w_in has {} bytes, not a multiple of 32",
-            w_in.len()
-        );
-        let total_blocks = w_in.len() / 32;
-        ensure!(
-            s_in.len() == total_blocks,
-            "s_in has {} bytes, expected {total_blocks}",
-            s_in.len()
-        );
-        ensure!(
-            w_lo4.len() == total_blocks * 16
-                && w_hi2.len() == total_blocks * 8
-                && s_out.len() == total_blocks,
-            "pack_mxfp8_to_mxfp6_into output buffer size mismatch"
-        );
-        if total_blocks > 0 {
-            let blocks_arg = u64::try_from(total_blocks)?;
-            let mut launch = stream.launch_builder(&self.pack_mxfp6);
-            launch
-                .arg(w_in)
-                .arg(s_in)
-                .arg(w_lo4)
-                .arg(w_hi2)
-                .arg(s_out)
-                .arg(&blocks_arg);
-            let config = LaunchConfig {
-                grid_dim: (u32::try_from(total_blocks.div_ceil(256))?, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            // SAFETY: matches `pack_mxfp8_to_mxfp6(const u8*, const u8*, u8*, u8*, u8*, size_t)`;
-            // all buffer lengths match `total_blocks` as checked above.
-            unsafe { launch.launch(config) }?;
-        }
-        Ok(())
     }
 
     /// Re-quantizes raw MXFP8 weights (`[n_experts * rows * k]` E4M3 bytes) and UE8M0 scales
@@ -1129,69 +980,6 @@ impl Experts {
         Ok(global_scale)
     }
 
-    /// Multiplies each row's input by the weights of its 8 selected experts, writing BF16
-    /// `[rows, 8, n]` to `out`.
-    ///
-    /// `indices` is `[rows, 8]`. `x` is BF16 `[rows, 1, k]`, one input shared by all 8 slots
-    /// (`w13`), or `[rows, 8, k]`, one input per slot (`w2`). Each id must be below the expert
-    /// count of `weights`; an id outside it gives a NaN row. k must be 2304 or 1152, and n a
-    /// multiple of 16 (NVFP4, k = 2304) to 32 (NVFP4, k = 1152).
-    ///
-    /// Equals MLX's `mx.gather_qmm` up to F32 summation order.
-    pub fn expert_matvec(
-        &self,
-        stream: &CudaStream,
-        x: &impl DeviceIn<bf16>,
-        indices: &impl DeviceIn<i32>,
-        weights: &ExpertWeights<'_>,
-        out: &mut impl DeviceOut<bf16>,
-    ) -> anyhow::Result<()> {
-        let (x, indices, mut out) = (x.view(), indices.view(), out.view_mut());
-        let Shape {
-            experts,
-            rows,
-            inputs_per_row,
-        } = weights.check(x.len(), indices.len(), out.len())?;
-        let &ExpertWeights { format, n, k, .. } = weights;
-        let k_index = MATVEC_K
-            .iter()
-            .position(|&supported| supported == k)
-            .with_context(|| format!("expert_matvec supports k in {MATVEC_K:?}, got {k}"))?;
-        let block_rows = format.matvec_block_rows(k);
-        ensure!(
-            n.is_multiple_of(block_rows),
-            "expert_matvec needs n a multiple of {block_rows} for k = {k}, got {n}"
-        );
-        if rows == 0 {
-            return Ok(());
-        }
-        let mut args = KernelArgs::default();
-        args.ptr(&x, stream).ptr(&indices, stream);
-        push_weight_args(&mut args, weights, stream);
-        args.ptr_mut(&mut out, stream)
-            .i32(i32::try_from(n).context("n is too large")?)
-            .i32(inputs_per_row)
-            .i32(i32::try_from(experts).context("too many experts")?);
-        let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(n / block_rows).context("n is too large")?,
-                u32::try_from(rows * SLOTS).context("too many rows")?,
-                1,
-            ),
-            block_dim: (u32::try_from(MATVEC_WARPS * 32)?, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let function = &self.matvec[2 * format.index() + k_index];
-        // SAFETY: the arguments match `expert_matvec_*(const bf16*, const int*, const u8*,
-        // const u8*, const float*, bf16*, int, int, int)`, and the kernel's k is the weights'
-        // k. `check` kept every input row inside `x`, every output inside `out`, and every
-        // weight and scale row of an expert below `experts` inside `weight` and `scales`; the
-        // kernel skips other ids, and the grid covers exactly n rows. Only the NVFP4 kernels
-        // read `global_scale`, which then holds `experts` values. The kernel reads nothing
-        // before `pdl_wait`.
-        unsafe { args.launch_pdl(stream, function, config) }
-    }
-
     /// The decode expert MLP: `act = softcapped_swiglu(x @ w13)` for each row and slot, then
     /// `out = act @ w2`, in one kernel.
     ///
@@ -1202,9 +990,8 @@ impl Experts {
     /// `1 + rows * 8` zeros, which the kernel leaves zero. Unknown ids give NaN rows in `act`
     /// and `out`.
     ///
-    /// Equals [`Self::expert_matvec`], `Elementwise::softcapped_swiglu` and
-    /// [`Self::expert_matvec`] again, bit for bit. The `w2` products of each slot start as
-    /// soon as its activations are ready, so DRAM streams both projections without a gap.
+    /// The `w2` products of each slot start as soon as its activations are ready, so DRAM
+    /// streams both projections without a gap.
     ///
     /// With `end`, which needs one row and `w2.n` = 2304, the kernel also ends the MoE block
     /// as `Conv::moe_conv_residual` does from `out`, bit for bit, and `sync` holds at least
@@ -1528,32 +1315,14 @@ pub(crate) fn push_split_weight_args(
                 .ptr(p.host_scales, stream)
                 .u64(0);
         }
-        SplitExpertFormat::Mxfp6 => {
-            match (p.dev_weight, p.dev_hi2, p.dev_scales) {
-                (Some(w), Some(h), Some(s)) => {
-                    args.ptr(w, stream).ptr(h, stream).ptr(s, stream);
-                }
-                _ => {
-                    args.u64(0).u64(0).u64(0);
-                }
-            }
-            args.ptr(p.host_weight, stream);
-            if let Some(h) = p.host_hi2 {
-                args.ptr(h, stream);
-            } else {
-                args.u64(0);
-            }
-            args.ptr(p.host_scales, stream);
-        }
     }
 }
 
-/// Pushes the weight, scale, and format-specific auxiliary pointer arguments for `expert_matvec_*`,
-/// `expert_mlp_*`, and `expert_mlp_rows_*`:
+/// Pushes the weight, scale, and format-specific auxiliary pointer arguments for `expert_mlp_*`
+/// and `expert_mlp_rows_*`:
 /// - NVFP4 (8-bit): `(weight, scales, global_scale)`
 /// - NVFP4 (4-bit): `(weight, scales, scale_base, global_scale)`
 /// - MXFP8: `(weight, scales, nullptr)`
-/// - MXFP6: `(w_lo4, w_hi2, scales)`
 pub(crate) fn push_weight_args(args: &mut KernelArgs, p: &ExpertWeights<'_>, stream: &CudaStream) {
     match p.format {
         ExpertFormat::Nvfp4 {
@@ -1568,11 +1337,6 @@ pub(crate) fn push_weight_args(args: &mut KernelArgs, p: &ExpertWeights<'_>, str
         }
         ExpertFormat::Mxfp8 => {
             args.ptr(p.weight, stream).ptr(p.scales, stream).u64(0);
-        }
-        ExpertFormat::Mxfp6 { hi2 } => {
-            args.ptr(p.weight, stream)
-                .ptr(hi2, stream)
-                .ptr(p.scales, stream);
         }
     }
 }

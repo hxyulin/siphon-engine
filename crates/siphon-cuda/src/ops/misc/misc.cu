@@ -1,14 +1,5 @@
-// Message-gate combine, F32/BF16 casts and argmax, following MLX 0.32.4 on Apple GPUs.
+// Message gates, decode prologue, and argmax.
 //
-// - Casts: MLX's F32-to-BF16 cast rounds to nearest even, flushes subnormal inputs
-//   to a signed zero and turns every NaN into 0x7fc0. CUDA's own conversion gives
-//   0x7fff for NaN, so the cast here is written out. BF16-to-F32 is a 16-bit
-//   shift in both, keeping subnormals and NaN payloads.
-// - The combine copies the separate MLX ops of `MessageGate.__call__`, each
-//   rounded on its own with subnormals flushed. Metal's tanh is not correctly
-//   rounded and nothing here reproduces it. On the random F32 inputs of the misc
-//   fixture, 29% of combine outputs differ from MLX with a correctly rounded tanh
-//   (through double) and 36% with tanhf, each by at most 3.1e-7 * (|h| + |m|).
 // - Argmax: `mx.argmax` returns the first maximum, and treats NaN as larger than
 //   every number, so the first NaN wins when there is one.
 
@@ -16,7 +7,6 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <type_traits>
-#include <cfloat>
 #include <climits>
 #include <cstdint>
 
@@ -30,19 +20,10 @@ constexpr int kArgmaxThreads = 1024;
 constexpr int kArgmaxWideThreads = 256;
 constexpr int kArgmaxPartialsThreads = 256;
 
-__device__ __forceinline__ size_t grid_index() {
-    return size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-}
-
-__device__ __forceinline__ size_t grid_stride() {
-    return size_t(gridDim.x) * blockDim.x;
-}
-
 #if SIPHON_FAST_MATH
 __device__ __forceinline__ float fadd(float a, float b) { return a + b; }
 __device__ __forceinline__ float fsub(float a, float b) { return a - b; }
 __device__ __forceinline__ float fmul(float a, float b) { return a * b; }
-__device__ __forceinline__ float mlx_tanh(float x) { return tanhf(x); }
 #else
 __device__ __forceinline__ float fadd(float a, float b) {
     float r;
@@ -61,23 +42,7 @@ __device__ __forceinline__ float fmul(float a, float b) {
     asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
     return r;
 }
-
-__device__ __forceinline__ float mlx_tanh(float x) {
-    return float(tanh(double(x)));
-}
 #endif
-
-__device__ __forceinline__ uint16_t f32_to_bf16_bits(float x) {
-    if (isnan(x)) {
-        return 0x7fc0;
-    }
-    uint32_t bits = __float_as_uint(x);
-    if (fabsf(x) < FLT_MIN) {
-        return uint16_t((bits >> 16) & 0x8000);
-    }
-    bits += 0x7fff + ((bits >> 16) & 1);
-    return uint16_t(bits >> 16);
-}
 
 // True if (a, ia) should be the argmax over (b, ib).
 __device__ __forceinline__ bool argmax_better(float a, int ia, float b, int ib) {
@@ -90,29 +55,6 @@ __device__ __forceinline__ bool argmax_better(float a, int ia, float b, int ib) 
 }
 
 }  // namespace
-
-// out = (1 - tanh(f_pre)) * h + tanh(g_pre) * m over n F32 elements.
-extern "C" __global__ void message_gate_combine_f32(const float* h, const float* m,
-                                                    const float* f_pre, const float* g_pre,
-                                                    float* out, size_t n) {
-    for (size_t i = grid_index(); i < n; i += grid_stride()) {
-        const float forget = mlx_tanh(f_pre[i]);
-        const float gain = mlx_tanh(g_pre[i]);
-        out[i] = fadd(fmul(fsub(1.f, forget), h[i]), fmul(gain, m[i]));
-    }
-}
-
-extern "C" __global__ void cast_f32_to_bf16(const float* x, uint16_t* out, size_t n) {
-    for (size_t i = grid_index(); i < n; i += grid_stride()) {
-        out[i] = f32_to_bf16_bits(x[i]);
-    }
-}
-
-extern "C" __global__ void cast_bf16_to_f32(const uint16_t* x, float* out, size_t n) {
-    for (size_t i = grid_index(); i < n; i += grid_stride()) {
-        out[i] = __uint_as_float(uint32_t(x[i]) << 16);
-    }
-}
 
 // out[r] = index of the largest of the n values in row r of x. One block per row.
 // Vectorized with 16-byte float4 loads (peeling any unaligned head/tail) and PDL-enabled.
@@ -368,184 +310,15 @@ __device__ __forceinline__ float warp_sum(float v) {
 
 }  // namespace
 
-// The end of MessageGate for one row, from the BF16 down projection `down` ([64]):
-// f_pre = forget @ down, g_pre = gain @ down (BF16 weights [2304, 64], widened to F32
-// as they are read), then out = (1 - tanh(f_pre)) * h + tanh(g_pre) * m. Each output
-// row sums in the order of MLX's GEMV for k = 64; tanh is CUDA's tanhf.
-//
-// With `normed` not null, also writes normed = bf16(rms_norm(out) * norm_weight), the
-// RMSNorm after every query, key and value gate, summed as rms_norm_f32_2304 does.
-// The last block to finish, found with `counter`, applies it. `counter` must start
-// at 0 and is reset by that block.
-namespace {
-
-__device__ __forceinline__ void
-message_gate_out_row(const __nv_bfloat16* down, const __nv_bfloat16* __restrict__ forget,
-                     const __nv_bfloat16* __restrict__ gain, const float* h, const float* m, float* out,
-                     const __nv_bfloat16* __restrict__ norm_weight, __nv_bfloat16* normed,
-                     unsigned* counter, float eps) {
-    __shared__ float vw[kNormVirtualWarps];
-    __shared__ bool last;
-    const int lane = threadIdx.x % 32;
-    const int warp = threadIdx.x / 32;
-    const int sub = lane % kLanesPerRow;
-    const int row = blockIdx.x * kGateRowsPerBlock + warp * kRowsPerWarp + lane / kLanesPerRow;
-
-    uint2 fw[kGateSteps];
-    uint2 gw[kGateSteps];
-    float x[kGateSteps][4];
-#pragma unroll
-    for (int i = 0; i < kGateSteps; ++i) {
-        const int col = i * 4 * kLanesPerRow + sub * 4;
-        fw[i] = *reinterpret_cast<const uint2*>(forget + size_t(row) * kGateRank + col);
-        gw[i] = *reinterpret_cast<const uint2*>(gain + size_t(row) * kGateRank + col);
-    }
-    // The norm weights, for the block that turns out to be last.
-    const int ca = 4 * threadIdx.x;
-    const int cb = 4 * (threadIdx.x + kGateThreads);
-    float wa[4];
-    float wb[4];
-    if (normed != nullptr) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            wa[i] = __bfloat162float(norm_weight[ca + i]);
-            wb[i] = __bfloat162float(norm_weight[cb + i]);
-        }
-    }
-    // The gate's inputs, which earlier kernels write and which may have left L2 since:
-    // the messages were written at the start of the pass.
-    if (sub == 0) {
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(h + row));
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(m + row));
-    }
-    pdl_trigger();
-    pdl_wait();
-#pragma unroll
-    for (int i = 0; i < kGateSteps; ++i) {
-        const int col = i * 4 * kLanesPerRow + sub * 4;
-        const uint2 packed = *reinterpret_cast<const uint2*>(down + col);
-        const auto* vals = reinterpret_cast<const __nv_bfloat16*>(&packed);
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            x[i][k] = __bfloat162float(vals[k]);
-        }
-    }
-    float f = 0.f;
-    float g = 0.f;
-#pragma unroll
-    for (int i = 0; i < kGateSteps; ++i) {
-        const auto* fv = reinterpret_cast<const __nv_bfloat16*>(&fw[i]);
-        const auto* gv = reinterpret_cast<const __nv_bfloat16*>(&gw[i]);
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            f = ffma(__bfloat162float(fv[k]), x[i][k], f);
-            g = ffma(__bfloat162float(gv[k]), x[i][k], g);
-        }
-    }
-    // MLX's simd_shuffle_down tree over the row's 4 lanes; lane 0 of the row ends with it.
-#pragma unroll
-    for (int offset = kLanesPerRow / 2; offset > 0; offset /= 2) {
-        f = fadd(f, __shfl_down_sync(0xffffffffu, f, offset));
-        g = fadd(g, __shfl_down_sync(0xffffffffu, g, offset));
-    }
-    if (sub == 0) {
-        const float forget_t = tanhf(f);
-        const float gain_t = tanhf(g);
-        out[row] = fadd(fmul(fsub(1.f, forget_t), h[row]), fmul(gain_t, m[row]));
-    }
-    if (normed == nullptr) {
-        return;
-    }
-    // Make this block's outputs visible to the last block before counting it as done.
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        last = atomicAdd(counter, 1u) == kGateBlocks - 1;
-    }
-    __syncthreads();
-    if (!last) {
-        return;
-    }
-    __threadfence();
-    float a[4];
-    float b[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        a[i] = __ldcg(out + ca + i);
-        b[i] = __ldcg(out + cb + i);
-    }
-    float pa = 0.f;
-    float pb = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        pa = fmaf(a[i], a[i], pa);
-        pb = fmaf(b[i], b[i], pb);
-    }
-    pa = warp_sum(pa);
-    pb = warp_sum(pb);
-    if (lane == 0) {
-        vw[warp] = pa;
-        vw[warp + kGateWarps] = pb;
-    }
-    __syncthreads();
-    const float ss = warp_sum(lane < kNormVirtualWarps ? vw[lane] : 0.f);
-    // Two correctly rounded float operations; rms_norm_f32_2304 rounds a double rsqrt once.
-    const float inv = 1.f / sqrtf(ss / static_cast<float>(kHidden) + eps);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        normed[ca + i] = __float2bfloat16((a[i] * inv) * wa[i]);
-        normed[cb + i] = __float2bfloat16((b[i] * inv) * wb[i]);
-    }
-    if (threadIdx.x == 0) {
-        *counter = 0;
-    }
-}
-
-}  // namespace
-
-// Up to three gates in one launch, one per blockIdx.y (the slot s): down + 64 s,
-// forget_s, gain_s, h + s * h_stride, m + 2304 s, out + 2304 s, norm_weight_s,
-// normed_s and counter + s. A null normed_s skips that slot's norm.
-extern "C" __global__ void __launch_bounds__(kGateThreads)
-message_gate_out_2304(const __nv_bfloat16* down, const __nv_bfloat16* __restrict__ forget0,
-                      const __nv_bfloat16* __restrict__ forget1, const __nv_bfloat16* __restrict__ forget2,
-                      const __nv_bfloat16* __restrict__ gain0, const __nv_bfloat16* __restrict__ gain1,
-                      const __nv_bfloat16* __restrict__ gain2, const float* h, int h_stride, const float* m,
-                      float* out, const __nv_bfloat16* __restrict__ norm_weight0,
-                      const __nv_bfloat16* __restrict__ norm_weight1,
-                      const __nv_bfloat16* __restrict__ norm_weight2, __nv_bfloat16* normed0,
-                      __nv_bfloat16* normed1, __nv_bfloat16* normed2, unsigned* counter, float eps) {
-    // An explicit branch: nvcc 13.0 miscompiled the same selection written as a generic
-    // lambda in message_gate_step_2304, giving the third gate a garbage pointer.
-    const int s = blockIdx.y;
-    const __nv_bfloat16* forget = s == 0 ? forget0 : forget1;
-    const __nv_bfloat16* gain = s == 0 ? gain0 : gain1;
-    const __nv_bfloat16* norm_weight = s == 0 ? norm_weight0 : norm_weight1;
-    __nv_bfloat16* normed = s == 0 ? normed0 : normed1;
-    if (s == 2) {
-        forget = forget2;
-        gain = gain2;
-        norm_weight = norm_weight2;
-        normed = normed2;
-    }
-    message_gate_out_row(down + s * kGateRank, forget, gain, h + size_t(s) * h_stride, m + size_t(s) * kHidden,
-                         out + size_t(s) * kHidden, norm_weight, normed, counter + s, eps);
-}
-
 // ---------------------------------------------------------------------------
-// The whole MessageGate for decode in one launch: the down projection and the end of
-// message_gate_out_2304, for up to three gates (blockIdx.y), one cluster of 16 blocks per
-// gate. Block r sums the down projection's partial products over two slices of its inner
-// dimension, then adds rows 4r .. 4r + 3 of all 32 partials, which every block sends it,
-// and sends the 4 BF16 results to every block. Each block then computes 144 output rows
-// from the BF16 down projection. With a norm, every block sends its two partial sums of
-// squares to every block, and each normalizes its own rows.
-//
-// The exchanges are st.async stores into the receivers' shared memory that complete on
-// their mbarriers, a few per block: remote shared-memory stores are slow in volume on
-// this GPU, and an all-to-all of the partial projections took 10 us per launch. The
-// launch had 32 blocks per gate and two grid barriers on global counters before, and took
-// 4.5 us in the decode step instead of 3.5; the sums are the same, in the same order.
+// The whole MessageGate for decode in one launch: the down projection and gate
+// combine + optional norm, for up to three gates (blockIdx.y), one cluster of 16
+// blocks per gate. Block r sums the down projection's partial products over two
+// slices of its inner dimension, then adds rows 4r .. 4r + 3 of all 32 partials,
+// which every block sends it, and sends the 4 BF16 results to every block. Each
+// block then computes 144 output rows from the BF16 down projection. With a norm,
+// every block sends its two partial sums of squares to every block, and each
+// normalizes its own rows.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -949,47 +722,10 @@ message_gate_step(const GateWeights<kFp8>& wt, const __nv_bfloat16* input, const
 
 }  // namespace
 
-// Gate s reads down_weight_s ([64, 4608] BF16), input_s ([4608] BF16: the normalized
-// state and message), forget_s and gain_s, h + s * h_stride and m + 2304 s, and writes
-// out + 2304 s and, with a norm weight, normed_s = bf16(rms_norm(out) * norm_weight_s).
-// `down`, if not null, receives each gate's BF16 down projection ([slots, 64]). The grid
-// is (16, gates) blocks, one cluster per gate.
-extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
-message_gate_step_2304(const __nv_bfloat16* __restrict__ down_weight0, const __nv_bfloat16* __restrict__ down_weight1,
-                       const __nv_bfloat16* __restrict__ down_weight2, const __nv_bfloat16* input0,
-                       const __nv_bfloat16* input1, const __nv_bfloat16* input2,
-                       const __nv_bfloat16* __restrict__ forget0, const __nv_bfloat16* __restrict__ forget1,
-                       const __nv_bfloat16* __restrict__ forget2, const __nv_bfloat16* __restrict__ gain0,
-                       const __nv_bfloat16* __restrict__ gain1, const __nv_bfloat16* __restrict__ gain2,
-                       const float* h, int h_stride, const float* m, float* out,
-                       const __nv_bfloat16* __restrict__ norm_weight0, const __nv_bfloat16* __restrict__ norm_weight1,
-                       const __nv_bfloat16* __restrict__ norm_weight2, __nv_bfloat16* normed0,
-                       __nv_bfloat16* normed1, __nv_bfloat16* normed2, __nv_bfloat16* down, float eps) {
-    const int g = blockIdx.y;
-    // An explicit branch rather than a generic lambda, which nvcc 13.0 miscompiled here.
-    GateWeights<false> wt{down_weight0, nullptr, forget0, nullptr, gain0, nullptr};
-    const __nv_bfloat16* input = input0;
-    const __nv_bfloat16* norm_weight = norm_weight0;
-    __nv_bfloat16* normed = normed0;
-    if (g == 1) {
-        wt = {down_weight1, nullptr, forget1, nullptr, gain1, nullptr};
-        input = input1;
-        norm_weight = norm_weight1;
-        normed = normed1;
-    } else if (g == 2) {
-        wt = {down_weight2, nullptr, forget2, nullptr, gain2, nullptr};
-        input = input2;
-        norm_weight = norm_weight2;
-        normed = normed2;
-    }
-    message_gate_step<false>(wt, input, h + size_t(g) * h_stride, m + size_t(g) * kHidden,
-                             out + size_t(g) * kHidden, norm_weight, normed, down, eps);
-}
-
-// message_gate_step_2304 with E4M3 weights: down_s, forget_s and gain_s are the bytes of
+// One-launch MessageGate with E4M3 weights: down_s, forget_s and gain_s are the bytes of
 // each matrix in the layout of linear_fp8.cu, and *_scale_s their F32 row scales. Each
 // product sums the exactly widened weights in F32 and multiplies the row's scale into the
-// sum once.
+// sum once. The grid is (16, gates) blocks, one cluster per gate.
 extern "C" __global__ void SIPHON_CLUSTER16_DIMS(kGateCluster) __launch_bounds__(kGateThreads)
 message_gate_step_fp8_2304(const uint8_t* __restrict__ down0, const uint8_t* __restrict__ down1,
                            const uint8_t* __restrict__ down2, const float* __restrict__ down_scale0,

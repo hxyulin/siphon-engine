@@ -1,4 +1,4 @@
-//! Message-gate combine, casts and argmax (`src/ops/misc/misc.cu`).
+//! Message gates, decode prologue, and argmax (`src/ops/misc/misc.cu`).
 
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ use anyhow::{Context as _, ensure};
 use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    DevicePtr as _, DevicePtrMut as _, LaunchConfig, PushKernelArg as _, sys::CUdevice_attribute,
+    DevicePtr as _, DevicePtrMut as _, LaunchConfig, sys::CUdevice_attribute,
 };
 use half::bf16;
 
@@ -19,10 +19,6 @@ use crate::{
     },
 };
 
-/// Threads per block for the elementwise kernels.
-const BLOCK: u32 = 256;
-/// Upper bound on blocks for the grid-stride kernels.
-const MAX_BLOCKS: usize = 1 << 16;
 /// Threads per block of the argmax kernel, one block per row.
 const ARGMAX_THREADS: u32 = 1024;
 /// Threads per block of `argmax_partials`, one block per row.
@@ -30,10 +26,9 @@ const ARGMAX_PARTIALS_THREADS: u32 = 256;
 /// Hidden width and message-gate rank of the model.
 const HIDDEN: usize = 2304;
 const GATE_RANK: usize = 64;
-/// Blocks and threads of `message_gate_out_2304`: 72 output rows per block.
-const GATE_OUT_BLOCKS: u32 = (HIDDEN / 72) as u32;
+/// Threads per block of the 16-block message-gate clusters and norm kernels.
 const GATE_OUT_THREADS: u32 = 288;
-/// Blocks per gate of `message_gate_step` and `message_gate_rows`, `kGateCluster`.
+/// Blocks per gate of `message_gate_step_fp8` and `message_gate_rows`, `kGateCluster`.
 const GATE_CLUSTER: u32 = 16;
 /// Tile of `message_gate_out_rows_2304`: rows by output columns, with 256 threads.
 const GATE_TILE_ROWS: usize = 64;
@@ -50,7 +45,7 @@ pub const GATE_ROWS_MAX: usize = 32 * GATE_CLUSTER_ROWS;
 /// and `message_gate_rows_fp8_2304` (FP8: 2x3 down stages; forget/gain live in registers).
 const GATE_ROWS_SMEM_BF16: u32 = 2 * 5 * 4096 + 2 * 144 * 64 * 2;
 const GATE_ROWS_SMEM_FP8: u32 = 2 * 3 * 4096;
-/// Gates [`Misc::message_gate_out`] runs in one launch.
+/// Gates a batched message-gate launch runs in parallel.
 pub const GATE_SLOTS: usize = 3;
 const _: () = assert!(
     GATE_SLOTS == 3,
@@ -61,31 +56,13 @@ const ARGMAX_WIDE_THREADS: u32 = 256;
 const ARGMAX_WIDE_PER_THREAD: usize = 2;
 const ARGMAX_WIDE_BLOCKS: usize = 256;
 
-/// One gate of [`Misc::message_gate_out`]: its forget and gain weights, and optionally the
-/// weight of the norm after it and the normalized output.
-pub struct GateSlot<'a> {
-    /// Forget projection weight, BF16 `[2304, 64]`.
-    pub forget: &'a CudaSlice<bf16>,
-    /// Gain projection weight, BF16 `[2304, 64]`.
-    pub gain: &'a CudaSlice<bf16>,
-    /// Optional trailing RMS normalization weight and BF16 destination.
-    pub norm: Option<(&'a CudaSlice<bf16>, CudaViewMut<'a, bf16>)>,
-}
-
-/// One gate of [`Misc::message_gate_step`]: its weights, its down projection's input, and
-/// optionally the weight of the norm after it and the normalized output.
+/// One gate of [`Misc::message_gate_step_fp8`]: its FP8 weights, its down projection's
+/// input, and optionally the weight of the norm after it and the normalized output.
 pub struct GateStep<'a> {
-    /// `[64, 4608]`, required when `fp8` is `None`.
-    pub down_weight: Option<&'a CudaSlice<bf16>>,
     /// The normalized state and message side by side, BF16 `[4608]`.
     pub input: CudaView<'a, bf16>,
-    /// Forget projection weight, BF16 `[2304, 64]`.
-    pub forget: &'a CudaSlice<bf16>,
-    /// Gain projection weight, BF16 `[2304, 64]`.
-    pub gain: &'a CudaSlice<bf16>,
-    /// FP8 copies of the down, forget and gain weights, which the gate then reads instead.
-    /// Every gate of a launch has them or none does.
-    pub fp8: Option<&'a [Fp8Matrix; 3]>,
+    /// FP8 `[down, forget, gain]` weights.
+    pub fp8: &'a [Fp8Matrix; 3],
     /// Optional trailing RMS normalization weight and BF16 destination.
     pub norm: Option<(&'a CudaSlice<bf16>, CudaViewMut<'a, bf16>)>,
 }
@@ -467,12 +444,8 @@ const GATE_STRIP_ROWS: usize = usize::MAX;
 /// CUDA entry points for embeddings, message gates, and reductions.
 #[derive(Debug)]
 pub struct Misc {
-    message_gate_combine_f32: CudaFunction,
-    cast_f32_to_bf16: CudaFunction,
-    cast_bf16_to_f32: CudaFunction,
     argmax_f32: CudaFunction,
     argmax_partials: CudaFunction,
-    message_gate_out_2304: CudaFunction,
     message_gate_out_rows_2304: CudaFunction,
     message_gate_out_rows_bf16_2304: CudaFunction,
     message_gate_out_rows_3_2304: CudaFunction,
@@ -484,7 +457,6 @@ pub struct Misc {
     message_gate_norm_rows_3_2304: CudaFunction,
     message_gate_norm_rows_3_bf16_2304: CudaFunction,
     argmax_wide_f32: CudaFunction,
-    message_gate_step_2304: CudaFunction,
     message_gate_step_fp8_2304: CudaFunction,
     depth_gate_step_2304: CudaFunction,
     depth_gate_step_fp8_2304: CudaFunction,
@@ -494,16 +466,6 @@ pub struct Misc {
     message_gate_rows_fp8_2304: CudaFunction,
     decode_prologue_2304: CudaFunction,
     sms: usize,
-}
-
-/// Launch shape for a grid-stride loop over `n` elements.
-fn grid_stride(n: usize) -> LaunchConfig {
-    let blocks = n.div_ceil(BLOCK as usize).clamp(1, MAX_BLOCKS);
-    LaunchConfig {
-        grid_dim: (blocks as u32, 1, 1),
-        block_dim: (BLOCK, 1, 1),
-        shared_mem_bytes: 0,
-    }
 }
 
 /// Loads a kernel compiled with a cluster of 16 blocks, above the portable limit of 8.
@@ -666,12 +628,8 @@ impl Misc {
             "CUDA device has {sms} SMs; message-gate clusters require at least {GATE_CLUSTER}"
         );
         Ok(Self {
-            message_gate_combine_f32: module.load_function("message_gate_combine_f32")?,
-            cast_f32_to_bf16: module.load_function("cast_f32_to_bf16")?,
-            cast_bf16_to_f32: module.load_function("cast_bf16_to_f32")?,
             argmax_f32: module.load_function("argmax_f32")?,
             argmax_partials: module.load_function("argmax_partials")?,
-            message_gate_out_2304: module.load_function("message_gate_out_2304")?,
             message_gate_out_rows_2304: module.load_function("message_gate_out_rows_2304")?,
             message_gate_out_rows_bf16_2304: module
                 .load_function("message_gate_out_rows_bf16_2304")?,
@@ -689,7 +647,6 @@ impl Misc {
             message_gate_norm_rows_3_bf16_2304: module
                 .load_function("message_gate_norm_rows_3_bf16_2304")?,
             argmax_wide_f32: module.load_function("argmax_wide_f32")?,
-            message_gate_step_2304: cluster_function(ctx, &module, "message_gate_step_2304", 0)?,
             message_gate_step_fp8_2304: cluster_function(
                 ctx,
                 &module,
@@ -730,73 +687,6 @@ impl Misc {
             decode_prologue_2304: module.load_function("decode_prologue_2304")?,
             sms,
         })
-    }
-
-    /// `out = (1 - tanh(f_pre)) * h + tanh(g_pre) * m`, the last step of `MessageGate`.
-    ///
-    /// All five slices have the same length, normally `[rows, 2304]`. `f_pre` and `g_pre`
-    /// are the forget and gain projections before their tanh.
-    pub fn message_gate_combine(
-        &self,
-        stream: &CudaStream,
-        h: &impl DeviceIn<f32>,
-        m: &impl DeviceIn<f32>,
-        f_pre: &CudaSlice<f32>,
-        g_pre: &CudaSlice<f32>,
-        out: &mut CudaSlice<f32>,
-    ) -> anyhow::Result<()> {
-        let (h, m) = (h.view(), m.view());
-        let n = h.len();
-        check_len("m", m.len(), n)?;
-        check_len("f_pre", f_pre.len(), n)?;
-        check_len("g_pre", g_pre.len(), n)?;
-        check_len("out", out.len(), n)?;
-        let mut launch = stream.launch_builder(&self.message_gate_combine_f32);
-        launch
-            .arg(&h)
-            .arg(&m)
-            .arg(f_pre)
-            .arg(g_pre)
-            .arg(out)
-            .arg(&n);
-        // SAFETY: the arguments match `message_gate_combine_f32(const float*, const float*,
-        // const float*, const float*, float*, size_t)`, and every slice holds `n` elements.
-        unsafe { launch.launch(grid_stride(n)) }?;
-        Ok(())
-    }
-
-    /// Rounds each F32 value of `x` to BF16 in `out`, as MLX's `astype(mx.bfloat16)` does.
-    pub fn cast_f32_to_bf16(
-        &self,
-        stream: &CudaStream,
-        x: &CudaSlice<f32>,
-        out: &mut CudaSlice<bf16>,
-    ) -> anyhow::Result<()> {
-        let n = x.len();
-        check_len("out", out.len(), n)?;
-        let mut launch = stream.launch_builder(&self.cast_f32_to_bf16);
-        launch.arg(x).arg(out).arg(&n);
-        // SAFETY: the arguments match `cast_f32_to_bf16(const float*, uint16_t*, size_t)`; BF16
-        // is passed as its 16 bits, and both slices hold `n` elements.
-        unsafe { launch.launch(grid_stride(n)) }?;
-        Ok(())
-    }
-
-    /// Widens each BF16 value of `x` to F32 in `out`.
-    pub fn cast_bf16_to_f32(
-        &self,
-        stream: &CudaStream,
-        x: &CudaSlice<bf16>,
-        out: &mut CudaSlice<f32>,
-    ) -> anyhow::Result<()> {
-        let n = x.len();
-        check_len("out", out.len(), n)?;
-        let mut launch = stream.launch_builder(&self.cast_bf16_to_f32);
-        launch.arg(x).arg(out).arg(&n);
-        // SAFETY: the arguments match `cast_bf16_to_f32(const uint16_t*, float*, size_t)`; BF16
-        // is passed as its 16 bits, and both slices hold `n` elements.
-        unsafe { launch.launch(grid_stride(n)) }?;
-        Ok(())
     }
 
     /// Writes the index of the largest value in each row of `x` (shape `[rows, n]`) to `out`
@@ -877,101 +767,14 @@ impl Misc {
         unsafe { args.launch_pdl(stream, &self.argmax_partials, config) }
     }
 
-    /// The end of `MessageGate` for one row from its BF16 down projection: the forget and
-    /// gain projections (BF16 weights `[2304, 64]` with an F32 input) and the combine into
-    /// `out`, as [`Misc::message_gate_combine`] after the F32 GEMVs. Each row sums in the
-    /// order of MLX's GEMV for k = 64; tanh is CUDA's `tanhf`.
-    ///
-    /// Runs up to three gates in one launch, one per entry of `slots`. Gate `s` reads
-    /// `down[64 s..]`, `h[s * h_stride..]` and `m[2304 s..]`, and writes `out[2304 s..]`.
-    /// With a norm, it also writes `normed = bf16(rms_norm(out) * weight)`, using
-    /// `counter[s]`, which must hold 0; the kernel leaves it at 0.
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
-    pub fn message_gate_out(
-        &self,
-        stream: &CudaStream,
-        down: &impl DeviceIn<bf16>,
-        slots: &mut [GateSlot<'_>],
-        h: &impl DeviceIn<f32>,
-        h_stride: usize,
-        m: &impl DeviceIn<f32>,
-        out: &mut impl DeviceOut<f32>,
-        counter: &mut CudaSlice<u32>,
-        eps: f32,
-    ) -> anyhow::Result<()> {
-        let (down, h, m, mut out) = (down.view(), h.view(), m.view(), out.view_mut());
-        let n = slots.len();
-        ensure!(
-            (1..=GATE_SLOTS).contains(&n),
-            "{n} gates; one launch takes 1 to {GATE_SLOTS}"
-        );
-        check_len("down", down.len(), n * GATE_RANK)?;
-        ensure!(
-            h.len() >= (n - 1) * h_stride + HIDDEN,
-            "h has {} elements, too few for {n} rows {h_stride} apart",
-            h.len()
-        );
-        check_len("m", m.len(), n * HIDDEN)?;
-        check_len("out", out.len(), n * HIDDEN)?;
-        ensure!(counter.len() >= n, "counter needs {n} elements");
-        for slot in &*slots {
-            check_len("forget", slot.forget.len(), HIDDEN * GATE_RANK)?;
-            check_len("gain", slot.gain.len(), HIDDEN * GATE_RANK)?;
-            if let Some((weight, normed)) = &slot.norm {
-                check_len("norm weight", weight.len(), HIDDEN)?;
-                check_len("normed", normed.len(), HIDDEN)?;
-            }
-        }
-        let config = LaunchConfig {
-            grid_dim: (GATE_OUT_BLOCKS, u32::try_from(n)?, 1),
-            block_dim: (GATE_OUT_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut args = KernelArgs::default();
-        args.ptr(&down, stream);
-        for k in 0..GATE_SLOTS {
-            args.ptr(slots[k.min(n - 1)].forget, stream);
-        }
-        for k in 0..GATE_SLOTS {
-            args.ptr(slots[k.min(n - 1)].gain, stream);
-        }
-        args.ptr(&h, stream)
-            .i32(i32::try_from(h_stride).context("h_stride too large")?)
-            .ptr(&m, stream)
-            .ptr_mut(&mut out, stream);
-        for k in 0..GATE_SLOTS {
-            args.opt(
-                slots.get(k).and_then(|s| s.norm.as_ref()).map(|n| n.0),
-                stream,
-            );
-        }
-        for k in 0..GATE_SLOTS {
-            args.opt_mut(
-                slots
-                    .get_mut(k)
-                    .and_then(|s| s.norm.as_mut())
-                    .map(|n| &mut n.1),
-                stream,
-            );
-        }
-        args.ptr_mut(counter, stream).f32(eps);
-        // SAFETY: the arguments match `message_gate_out_2304`'s signature, every buffer has
-        // the length checked above for the `n` gates of the grid's y dimension, a null
-        // `normed` makes a gate skip the norm, and the kernel reads only weights before
-        // `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.message_gate_out_2304, config) }
-    }
-
-    /// The whole `MessageGate` for one row and up to three gates in one launch: the down
-    /// projection of each gate's input, rounded to BF16, then the end of
-    /// [`Misc::message_gate_out`] from it. The down projection sums in another order than
-    /// [`crate::ops::linear::Linear::gemv_bf16`], and the norm's sum of squares in another
-    /// order than [`Misc::message_gate_out`]'s.
+    /// The whole `MessageGate` with FP8 weights for one row and up to three gates in one
+    /// launch: the down projection of each gate's input, rounded to BF16, then the forget/gain
+    /// projections, combine, and optional trailing RMSNorm.
     ///
     /// Gate `k` reads `h[k * h_stride..]` and `m[2304 k..]` and writes `out[2304 k..]`.
     /// `down`, if given, receives the BF16 down projections, `[gates, 64]`.
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
-    pub fn message_gate_step(
+    pub fn message_gate_step_fp8(
         &self,
         stream: &CudaStream,
         gates: &mut [GateStep<'_>],
@@ -999,22 +802,15 @@ impl Misc {
             check_len("down", down.len(), n * GATE_RANK)?;
         }
         for gate in &*gates {
-            if gate.fp8.is_none() {
-                let down = gate.down_weight.context("BF16 down weight missing")?;
-                check_len("down weight", down.len(), GATE_RANK * 2 * HIDDEN)?;
-            }
             check_len("input", gate.input.len(), 2 * HIDDEN)?;
-            check_len("forget", gate.forget.len(), HIDDEN * GATE_RANK)?;
-            check_len("gain", gate.gain.len(), HIDDEN * GATE_RANK)?;
-            if let Some([down, forget, gain]) = gate.fp8 {
-                ensure!(
-                    (down.rows(), down.k()) == (GATE_RANK, 2 * HIDDEN)
-                        && [forget, gain]
-                            .iter()
-                            .all(|m| (m.rows(), m.k()) == (HIDDEN, GATE_RANK)),
-                    "FP8 gate weight shapes"
-                );
-            }
+            let [down_w, forget, gain] = gate.fp8;
+            ensure!(
+                (down_w.rows(), down_w.k()) == (GATE_RANK, 2 * HIDDEN)
+                    && [forget, gain]
+                        .iter()
+                        .all(|m| (m.rows(), m.k()) == (HIDDEN, GATE_RANK)),
+                "FP8 gate weight shapes"
+            );
             if let Some((weight, normed)) = &gate.norm {
                 check_len("norm weight", weight.len(), HIDDEN)?;
                 check_len("normed", normed.len(), HIDDEN)?;
@@ -1026,7 +822,7 @@ impl Misc {
             shared_mem_bytes: 0,
         };
         let mut args = KernelArgs::default();
-        let fp8 = push_gate_weights(&mut args, gates, stream)?;
+        push_gate_weights_fp8(&mut args, gates, stream);
         args.ptr(&h, stream)
             .i32(i32::try_from(h_stride).context("h_stride too large")?)
             .ptr(&m, stream)
@@ -1047,17 +843,11 @@ impl Misc {
             );
         }
         args.opt_mut(down, stream).f32(eps);
-        let function = if fp8 {
-            &self.message_gate_step_fp8_2304
-        } else {
-            &self.message_gate_step_2304
-        };
-        // SAFETY: the arguments match `message_gate_step_2304`'s signature, or with FP8
-        // weights `message_gate_step_fp8_2304`'s, every buffer has the length checked above
-        // for the `n` gates of the grid's y dimension, the grid is one cluster of 16 blocks
-        // per gate as the kernel is compiled, a null `normed` makes a gate skip the norm, and
-        // the kernel reads only weights before `pdl_wait`.
-        unsafe { args.launch_pdl(stream, function, config) }
+        // SAFETY: the arguments match `message_gate_step_fp8_2304`'s signature, every buffer
+        // has the length checked above for the `n` gates of the grid's y dimension, the grid
+        // is one cluster of 16 blocks per gate as the kernel is compiled, a null `normed`
+        // makes a gate skip the norm, and the kernel reads only weights before `pdl_wait`.
+        unsafe { args.launch_pdl(stream, &self.message_gate_step_fp8_2304, config) }
     }
 
     /// Fused pre-attention depth attention + 3 message gates (Q, K, V) + weighted RMSNorms
@@ -1999,12 +1789,11 @@ impl Misc {
         Ok(())
     }
 
-    /// [`Misc::message_gate_out`] for each of the `rows` rows of a chunk: `down`
+    /// The end of `MessageGate` for each of the `rows` rows of a chunk: `down`
     /// `[rows, 64]`, `out` `[rows, 2304]`, and the rows of `h` and `m` `h_stride` and
     /// `m_stride` elements apart. With `norm` set to `(weight, normed)`, `normed` is
     /// `[rows, 2304]`. With `mix`, the message is rebuilt from its candidates, `m` being the
-    /// partial one. The products with the down projection run on tensor cores, so results
-    /// differ from a single-row call's by F32 rounding.
+    /// partial one. The products with the down projection run on tensor cores.
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
     pub fn message_gate_out_rows(
         &self,
@@ -2249,53 +2038,24 @@ impl Misc {
     }
 }
 
-/// The weight and input arguments of `message_gate_step_2304`, or of
-/// `message_gate_step_fp8_2304` if the gates have FP8 weights, which it returns. Slots past
-/// the last gate repeat it.
-fn push_gate_weights(
-    args: &mut KernelArgs,
-    gates: &[GateStep<'_>],
-    stream: &CudaStream,
-) -> anyhow::Result<bool> {
+/// The FP8 weight and input arguments of `message_gate_step_fp8_2304`. Slots past the last
+/// gate repeat it.
+fn push_gate_weights_fp8(args: &mut KernelArgs, gates: &[GateStep<'_>], stream: &CudaStream) {
     let n = gates.len();
-    let fp8 = gates[0].fp8.is_some();
-    ensure!(
-        gates.iter().all(|g| g.fp8.is_some() == fp8),
-        "every gate of a launch has FP8 weights or none does"
-    );
     let slot = |k: usize| &gates[k.min(n - 1)];
-    if fp8 {
-        // Each matrix's E4M3 values, then its row scales; the inputs follow the down
-        // projection's.
-        for matrix in 0..3 {
+    // Each matrix's E4M3 values, then its row scales; the inputs follow the down
+    // projection's.
+    for matrix in 0..3 {
+        for k in 0..GATE_SLOTS {
+            args.ptr(&slot(k).fp8[matrix].values(), stream);
+        }
+        for k in 0..GATE_SLOTS {
+            args.ptr(&slot(k).fp8[matrix].scales(), stream);
+        }
+        if matrix == 0 {
             for k in 0..GATE_SLOTS {
-                args.ptr(&slot(k).fp8.context("FP8 gate")?[matrix].values(), stream);
+                args.ptr(&slot(k).input, stream);
             }
-            for k in 0..GATE_SLOTS {
-                args.ptr(&slot(k).fp8.context("FP8 gate")?[matrix].scales(), stream);
-            }
-            if matrix == 0 {
-                for k in 0..GATE_SLOTS {
-                    args.ptr(&slot(k).input, stream);
-                }
-            }
-        }
-    } else {
-        for k in 0..GATE_SLOTS {
-            args.ptr(
-                slot(k).down_weight.context("BF16 down weight missing")?,
-                stream,
-            );
-        }
-        for k in 0..GATE_SLOTS {
-            args.ptr(&slot(k).input, stream);
-        }
-        for k in 0..GATE_SLOTS {
-            args.ptr(slot(k).forget, stream);
-        }
-        for k in 0..GATE_SLOTS {
-            args.ptr(slot(k).gain, stream);
         }
     }
-    Ok(fp8)
 }

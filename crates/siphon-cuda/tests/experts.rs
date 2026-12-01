@@ -4,8 +4,7 @@
 //! The kernels add the exact products in another order than MLX's `fp_gather_qmv`, so
 //! outputs may differ from MLX in the last BF16 bit. Every output must stay within the F64
 //! bound described above `check_reference`, and the tests print how many differ from MLX.
-//! `expert_mlp` must equal `expert_matvec`, the softcapped SwiGLU and `expert_matvec`
-//! again bit for bit, and with the end of the MoE block, also `moe_conv_residual`.
+//! With the end of the MoE block, `expert_mlp` must equal `moe_conv_residual` bit for bit.
 
 #![cfg(target_os = "linux")]
 
@@ -16,14 +15,13 @@ use std::{fs, path::PathBuf, sync::Arc};
 use anyhow::{Context as _, ensure};
 use common::Fixture;
 use cudarc::driver::{CudaSlice, CudaStream};
-use half::{bf16, f16};
+use half::bf16;
 use safetensors::{Dtype, SafeTensors};
 use siphon::Checkpoint;
 use siphon_cuda::{
     Gpu,
     ops::{
         conv::Conv,
-        elementwise::Elementwise,
         experts::{ExpertFormat, ExpertScratch, ExpertWeights, Experts, MoeEnd, QuantizedRows},
     },
 };
@@ -117,52 +115,6 @@ impl Projection {
     }
 }
 
-/// Runs both projections of `experts_<format>`, checks them against the F64 reference and
-/// prints how far they are from MLX.
-fn check_fixture(format: &str) -> anyhow::Result<()> {
-    let s = Setup::new()?;
-    let file = format!("experts_{format}");
-    let fixture = Fixture::load(&file)?;
-    let (indices, _) = fixture.i32("indices")?;
-    let indices_gpu = s.stream().clone_htod(&indices)?;
-    for name in ["gate_up", "down"] {
-        let projection = Projection::load(&s, &fixture, &file, name)?;
-        let (x, x_shape) = fixture.bf16(&format!("{name}.x"))?;
-        let (want, _) = fixture.bf16(&format!("{name}.out"))?;
-        let x_gpu = s.stream().clone_htod(&x)?;
-        let mut out = s.stream().alloc_zeros::<bf16>(want.len())?;
-        s.experts.expert_matvec(
-            s.stream(),
-            &x_gpu,
-            &indices_gpu,
-            &projection.weights(),
-            &mut out,
-        )?;
-        let got = s.stream().clone_dtoh(&out)?;
-        let weight = fixture_bytes(&file, &format!("{name}.weight"))?;
-        let scales = fixture_bytes(&file, &format!("{name}.scales"))?;
-        let host = HostProjection {
-            weight: &weight,
-            scales: &scales,
-            global_scale: match format {
-                "nvfp4" => Some(fixture.f32(&format!("{name}.global_scale"))?.0),
-                _ => None,
-            },
-            n: projection.n,
-            k: projection.k,
-        };
-        let inputs_per_row = if x_shape.len() == 3 { SLOTS } else { 1 };
-        let label = format!("{format} {name}");
-        let worst = check_reference(&label, &host, &to_f64(&x), &indices, inputs_per_row, &got);
-        report_ulps(
-            &format!("{label}: worst error {worst:.3} of bound; against MLX"),
-            &got,
-            &want,
-        );
-    }
-    Ok(())
-}
-
 /// Prints how many values of `got` differ from `want` by 0, 1, 2 or more BF16 ulps.
 fn report_ulps(label: &str, got: &[bf16], want: &[bf16]) {
     let mut ulps = [0usize; 4];
@@ -182,39 +134,85 @@ fn report_ulps(label: &str, got: &[bf16], want: &[bf16]) {
     );
 }
 
-#[test]
-fn nvfp4_matches_mlx() -> anyhow::Result<()> {
-    check_fixture("nvfp4")
+/// CPU reference for `mlx_ops.cuh::softcapped_swiglu` on one BF16-rounded `(gate, up)` pair.
+fn cpu_softcapped_swiglu_one(gate: f32, up: f32, gate_cap: f32, up_cap: f32) -> bf16 {
+    let ftz = |v: f32| {
+        if v.abs() < f32::MIN_POSITIVE {
+            0.0_f32.copysign(v)
+        } else {
+            v
+        }
+    };
+    let softcap = |x: f32, cap: f32| ftz(ftz(x / cap).tanh() * cap);
+    let y = ftz(1.0 / ftz(1.0 + gate.abs().exp()));
+    let sig = if gate < 0.0 { y } else { ftz(1.0 - y) };
+    let g = ftz(softcap(gate, gate_cap) * sig);
+    bf16::from_f32(ftz(g * softcap(up, up_cap)))
 }
 
-#[test]
-fn mxfp8_matches_mlx() -> anyhow::Result<()> {
-    check_fixture("mxfp8")
+/// CPU reference for interleaved `(gate, up)` BF16 softcapped SwiGLU.
+fn cpu_softcapped_swiglu(gate_up: &[bf16], gate_cap: f32, up_cap: f32) -> Vec<bf16> {
+    gate_up
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|gu| cpu_softcapped_swiglu_one(gu[0].to_f32(), gu[1].to_f32(), gate_cap, up_cap))
+        .collect()
 }
 
-#[test]
-fn unknown_expert_gives_nan() -> anyhow::Result<()> {
-    let s = Setup::new()?;
-    let file = "experts_nvfp4";
-    let fixture = Fixture::load(file)?;
-    let projection = Projection::load(&s, &fixture, file, "gate_up")?;
-    // The fixture keeps 10 experts, so ids -1 and 10 are outside it.
-    let indices = s.stream().clone_htod(&[0, 1, 2, -1, 4, 5, 10, 7])?;
-    let (x, _) = fixture.bf16("gate_up.x")?;
-    let x = s.stream().clone_htod(&x[..projection.k])?;
-    let mut out = s.stream().alloc_zeros::<bf16>(SLOTS * projection.n)?;
-    s.experts
-        .expert_matvec(s.stream(), &x, &indices, &projection.weights(), &mut out)?;
-    let got = s.stream().clone_dtoh(&out)?;
-    for (slot, row) in got.chunks(projection.n).enumerate() {
-        let bad = slot == 3 || slot == 6;
-        assert!(
-            row.iter().all(|v| v.is_nan() == bad),
-            "slot {slot}: expected {} values",
-            if bad { "NaN" } else { "finite" }
-        );
+/// Checks every valid output of `got_act` (`[pairs, w13.n / 2]`) against F64 `w13` dot products
+/// followed by softcapped SwiGLU, propagating the F64 dot-product error bound through the
+/// Lipschitz bounds of softcapped SwiGLU (`|f'(g)| <= 1.2`, `|h'(u)| <= 1.0`).
+fn check_swiglu_reference(
+    label: &str,
+    host: &HostProjection<'_>,
+    x: &[f64],
+    indices: &[i32],
+    got_act: &[bf16],
+) {
+    let (n, k) = (host.n, host.k);
+    let out_n = n / 2;
+    let expert_of = |pair: usize| usize::try_from(indices[pair]).ok();
+    let mut experts: Vec<usize> = (0..indices.len()).filter_map(expert_of).collect();
+    experts.sort_unstable();
+    experts.dedup();
+    let gc = f64::from(GATE_SOFTCAP);
+    let uc = f64::from(UP_SOFTCAP);
+    for &expert in &experts {
+        let decoded = host.decode(expert);
+        let scale = host.output_scale(expert);
+        for pair in (0..indices.len()).filter(|&p| expert_of(p) == Some(expert)) {
+            let xin = &x[(pair / SLOTS) * k..(pair / SLOTS + 1) * k];
+            for col in 0..out_n {
+                let dot_sum = |row_idx: usize| -> (f64, f64) {
+                    let row = &decoded[row_idx * k..(row_idx + 1) * k];
+                    let (mut dot, mut sum) = (0.0f64, 0.0f64);
+                    for (xi, wi) in xin.iter().zip(row) {
+                        let prod = xi * wi;
+                        dot += prod;
+                        sum += prod.abs();
+                    }
+                    (dot * scale, sum * scale)
+                };
+                let (g0, gs) = dot_sum(2 * col);
+                let (u0, us) = dot_sum(2 * col + 1);
+                let dg = 2f64.powi(-8) * g0.abs() + 2f64.powi(-14) * gs;
+                let du = 2f64.powi(-8) * u0.abs() + 2f64.powi(-14) * us;
+                let fg = gc * (g0 / gc).tanh() / (1.0 + (-g0).exp());
+                let hu = uc * (u0 / uc).tanh();
+                let want = fg * hu;
+                let prop = 1.2 * dg * (hu.abs() + du) + fg.abs() * du;
+                let bound = 2f64.powi(-7) * (want.abs() + prop) + prop + 2f64.powi(-120);
+                let got = f64::from(got_act[pair * out_n + col].to_f32());
+                let err = (got - want).abs();
+                assert!(
+                    err <= bound,
+                    "{label}: pair {pair} (expert {expert}) col {col}: got {got}, want {want}, \
+                     err {err} > bound {bound}"
+                );
+            }
+        }
     }
-    Ok(())
 }
 
 /// Directory of the original checkpoint: `SIPHON_MODEL`, or the GPU host's usual location.
@@ -270,82 +268,81 @@ fn checkpoint_projection(
     })
 }
 
-/// Layers 0 (NVFP4) and 20 (MXFP8) of the checkpoint on MLX's inputs: prints how far the
-/// separate kernels are from MLX, and requires `expert_mlp` to equal them.
+/// Layers 0 (NVFP4) and 20 (MXFP8) of the checkpoint on MLX's inputs: checks `expert_mlp`
+/// determinism, sync reset, and accuracy against the F64 reference and MLX.
 #[test]
 #[ignore = "reads the original checkpoint from SIPHON_MODEL or ~/.local/share/inkling-mini/model"]
 fn expert_mlp_matches_mlx() -> anyhow::Result<()> {
     let s = Setup::new()?;
-    let elementwise = Elementwise::load(s.gpu.context())?;
     let checkpoint = Checkpoint::open(model_dir()?)?;
     let fixture = Fixture::load("experts_mlp")?;
     for layer in [0, 20] {
         let stream = s.stream();
         let w13 = checkpoint_projection(stream, &checkpoint, layer, "w13", HIDDEN)?;
         let w2 = checkpoint_projection(stream, &checkpoint, layer, "w2", INTERMEDIATE)?;
-        let (x, _) = fixture.bf16(&format!("layer{layer}.x"))?;
-        let (indices, _) = fixture.i32(&format!("layer{layer}.indices"))?;
-        let (want_gate_up, _) = fixture.bf16(&format!("layer{layer}.gate_up"))?;
+        let host_proj = |which: &str, proj: &Projection| -> anyhow::Result<HostProjection<'_>> {
+            let prefix = format!("model.llm.layers.{layer}.mlp.experts.{which}_weight");
+            let bytes = |suffix: &str| {
+                let name = format!("{prefix}{suffix}");
+                let entry = checkpoint
+                    .get(&name)
+                    .with_context(|| format!("{name} missing from checkpoint"))?;
+                anyhow::Ok(checkpoint.bytes(entry))
+            };
+            Ok(HostProjection {
+                weight: bytes("")?,
+                scales: bytes("_scale")?,
+                global_scale: proj
+                    .global_scale
+                    .as_ref()
+                    .map(|g| stream.clone_dtoh(g))
+                    .transpose()?,
+                n: proj.n,
+                k: proj.k,
+            })
+        };
+        let h13 = host_proj("w13", &w13)?;
+        let h2 = host_proj("w2", &w2)?;
+        let (x_h, _) = fixture.bf16(&format!("layer{layer}.x"))?;
+        let (ids, _) = fixture.i32(&format!("layer{layer}.indices"))?;
         let (want, _) = fixture.bf16(&format!("layer{layer}.out"))?;
 
-        let x = stream.clone_htod(&x)?;
-        let indices = stream.clone_htod(&indices)?;
-        let (gate_up, act, out) = separate_mlp(
-            &s,
-            &elementwise,
-            &x,
-            &indices,
-            &w13.weights(),
-            &w2.weights(),
-        )?;
-        report_ulps(&format!("layer {layer} gate_up"), &gate_up, &want_gate_up);
+        let x = stream.clone_htod(&x_h)?;
+        let indices = stream.clone_htod(&ids)?;
+        let (act, out) = run_mlp_twice(&s, &x, &indices, &w13.weights(), &w2.weights())?;
+        check_swiglu_reference(
+            &format!("layer {layer} w13"),
+            &h13,
+            &to_f64(&x_h),
+            &ids,
+            &act,
+        );
+        check_reference(
+            &format!("layer {layer} w2"),
+            &h2,
+            &to_f64(&act),
+            &ids,
+            SLOTS,
+            &out,
+        );
         report_ulps(&format!("layer {layer} out"), &out, &want);
-        check_mlp(&s, &x, &indices, &w13.weights(), &w2.weights(), &act, &out)?;
     }
     Ok(())
 }
 
-/// `expert_matvec` on `w13`, the softcapped SwiGLU and `expert_matvec` on `w2`: the gate/up
-/// projection, the activations and the output.
-fn separate_mlp(
-    s: &Setup,
-    elementwise: &Elementwise,
-    x: &CudaSlice<bf16>,
-    indices: &CudaSlice<i32>,
-    w13: &ExpertWeights<'_>,
-    w2: &ExpertWeights<'_>,
-) -> anyhow::Result<(Vec<bf16>, Vec<bf16>, Vec<bf16>)> {
-    let stream = s.stream();
-    let pairs = indices.len();
-    let mut gate_up = stream.alloc_zeros::<bf16>(pairs * w13.n)?;
-    s.experts
-        .expert_matvec(stream, x, indices, w13, &mut gate_up)?;
-    let mut act = stream.alloc_zeros::<bf16>(pairs * w2.k)?;
-    elementwise.softcapped_swiglu(stream, &gate_up, &mut act, GATE_SOFTCAP, UP_SOFTCAP)?;
-    let mut out = stream.alloc_zeros::<bf16>(pairs * w2.n)?;
-    s.experts
-        .expert_matvec(stream, &act, indices, w2, &mut out)?;
-    Ok((
-        stream.clone_dtoh(&gate_up)?,
-        stream.clone_dtoh(&act)?,
-        stream.clone_dtoh(&out)?,
-    ))
-}
-
-/// Runs `expert_mlp` twice, so the second run starts from the counters the first left, and
-/// requires both to give `want_act` and `want_out` bit for bit.
-fn check_mlp(
+/// Runs `expert_mlp` twice, so the second run starts from the counters the first left, checks
+/// that both runs agree bit for bit and reset `sync`, and returns `(act, out)`.
+fn run_mlp_twice(
     s: &Setup,
     x: &CudaSlice<bf16>,
     indices: &CudaSlice<i32>,
     w13: &ExpertWeights<'_>,
     w2: &ExpertWeights<'_>,
-    want_act: &[bf16],
-    want_out: &[bf16],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(Vec<bf16>, Vec<bf16>)> {
     let stream = s.stream();
     let pairs = indices.len();
     let mut sync = stream.alloc_zeros::<u32>(1 + pairs)?;
+    let mut runs = Vec::new();
     for run in 0..2 {
         let mut act = stream.alloc_zeros::<bf16>(pairs * w2.k)?;
         let mut out = stream.alloc_zeros::<bf16>(pairs * w2.n)?;
@@ -362,32 +359,22 @@ fn check_mlp(
             UP_SOFTCAP,
             None,
         )?;
-        let same = |got: &[bf16], want: &[bf16]| {
-            got.iter()
-                .zip(want)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-        };
-        assert!(
-            same(&stream.clone_dtoh(&act)?, want_act),
-            "run {run}: act differs"
-        );
-        assert!(
-            same(&stream.clone_dtoh(&out)?, want_out),
-            "run {run}: out differs"
-        );
         assert!(
             stream.clone_dtoh(&sync)?.iter().all(|&v| v == 0),
             "run {run}: sync not reset"
         );
+        runs.push((stream.clone_dtoh(&act)?, stream.clone_dtoh(&out)?));
     }
-    Ok(())
+    let same = |a: &[bf16], b: &[bf16]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    assert!(same(&runs[0].0, &runs[1].0), "two runs differ in act");
+    assert!(same(&runs[0].1, &runs[1].1), "two runs differ in out");
+    Ok(runs.remove(0))
 }
 
-/// `expert_mlp` equals the separate kernels on random weights, with unknown ids.
+/// `expert_mlp` matches the F64 reference on random weights, with unknown ids giving NaN.
 #[test]
-fn expert_mlp_matches_separate_kernels() -> anyhow::Result<()> {
+fn expert_mlp_matches_reference() -> anyhow::Result<()> {
     let s = Setup::new()?;
-    let elementwise = Elementwise::load(s.gpu.context())?;
     let stream = s.stream();
     let experts = 10;
     for fp4 in [true, false] {
@@ -402,21 +389,11 @@ fn expert_mlp_matches_separate_kernels() -> anyhow::Result<()> {
                 ids[4] = -1;
                 ids[13] = 10;
             }
+            let x_h = common::pseudo_random_bf16(rows * HIDDEN, rows as u32, 1.0, 0.0);
             let indices = stream.clone_htod(&ids)?;
-            let x = stream.clone_htod(&common::pseudo_random_bf16(
-                rows * HIDDEN,
-                rows as u32,
-                1.0,
-                0.0,
-            ))?;
-            let (_, act, out) = separate_mlp(
-                &s,
-                &elementwise,
-                &x,
-                &indices,
-                &w13.gpu.weights(),
-                &w2.gpu.weights(),
-            )?;
+            let x = stream.clone_htod(&x_h)?;
+            let (act, out) =
+                run_mlp_twice(&s, &x, &indices, &w13.gpu.weights(), &w2.gpu.weights())?;
             for (pair, &id) in ids.iter().enumerate() {
                 let bad = !usize::try_from(id).is_ok_and(|id| id < experts);
                 assert!(
@@ -424,16 +401,37 @@ fn expert_mlp_matches_separate_kernels() -> anyhow::Result<()> {
                         .iter()
                         .all(|v| v.is_nan() == bad)
                 );
+                assert!(
+                    out[pair * 256..(pair + 1) * 256]
+                        .iter()
+                        .all(|v| v.is_nan() == bad)
+                );
             }
-            check_mlp(
-                &s,
-                &x,
-                &indices,
-                &w13.gpu.weights(),
-                &w2.gpu.weights(),
+            let valid_ids: Vec<i32> = ids
+                .iter()
+                .map(|&id| {
+                    if usize::try_from(id).is_ok_and(|e| e < experts) {
+                        id
+                    } else {
+                        -1
+                    }
+                })
+                .collect();
+            check_swiglu_reference(
+                &format!("fp4 {fp4} rows {rows} w13"),
+                &w13.host(),
+                &to_f64(&x_h),
+                &valid_ids,
                 &act,
+            );
+            check_reference(
+                &format!("fp4 {fp4} rows {rows} w2"),
+                &w2.host(),
+                &to_f64(&act),
+                &valid_ids,
+                SLOTS,
                 &out,
-            )?;
+            );
         }
     }
     Ok(())
@@ -588,13 +586,12 @@ fn expert_mlp_end_matches_moe_conv_residual() -> anyhow::Result<()> {
 }
 
 /// Pruned slots (`index = -1, weight = 0.0`), including when the finisher slot 7 is
-/// pruned, must not deadlock or propagate `0 * NaN` in either fused `expert_mlp` (`MoeEnd`),
-/// `moe_conv_residual`, or `moe_combine`.
+/// pruned, must not deadlock or propagate `0 * NaN` in either fused `expert_mlp` (`MoeEnd`)
+/// or `moe_conv_residual`.
 #[test]
 fn expert_mlp_pruned_slots_skip_nan_and_finish_cleanly() -> anyhow::Result<()> {
     let s = Setup::new()?;
     let conv = Conv::load(s.gpu.context())?;
-    let elementwise = Elementwise::load(s.gpu.context())?;
     let stream = s.stream();
     let experts = 10;
     let ids = [3, 1, 4, -1, 5, -1, -1, -1];
@@ -658,20 +655,6 @@ fn expert_mlp_pruned_slots_skip_nan_and_finish_cleanly() -> anyhow::Result<()> {
         assert!(
             stream.clone_dtoh(&sync_got)?.iter().all(|&v| v == 0),
             "fp4 {fp4}: sync not reset"
-        );
-
-        // Also check standalone `moe_combine` ignores 0-weighted NaN slots.
-        let out_dev = stream.clone_htod(
-            &got[1]
-                .iter()
-                .map(|&b| bf16::from_bits(b))
-                .collect::<Vec<_>>(),
-        )?;
-        let mut combined = stream.alloc_zeros::<bf16>(HIDDEN)?;
-        elementwise.moe_combine(stream, &out_dev, &row.routing, &mut combined)?;
-        assert!(
-            stream.clone_dtoh(&combined)?.iter().all(|v| v.is_finite()),
-            "fp4 {fp4}: moe_combine contains NaN/Inf"
         );
     }
     Ok(())
@@ -988,12 +971,11 @@ fn routing(rows: usize, routing: Routing, seed: u32) -> Vec<i32> {
     indices
 }
 
-/// Runs `expert_matvec` and `expert_matmul` on the same inputs, checks both against the F64
-/// reference, checks that `expert_matmul` writes every output and repeats bit for bit, and
-/// reports how far the two kernels are apart.
+/// Runs `expert_matmul` twice on the same inputs, checks it against the F64 reference, and
+/// checks that it writes every output and repeats bit for bit.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the kernels' inputs are separate buffers"
+    reason = "the kernel's inputs are separate buffers"
 )]
 fn compare_kernels(
     s: &Setup,
@@ -1012,9 +994,6 @@ fn compare_kernels(
     let indices_gpu = stream.clone_htod(indices)?;
     let weights = projection.weights();
 
-    let mut matvec = stream.alloc_zeros::<bf16>(pairs * n)?;
-    s.experts
-        .expert_matvec(stream, &x_gpu, &indices_gpu, &weights, &mut matvec)?;
     let mut runs = Vec::new();
     for _ in 0..2 {
         let mut out = stream.clone_htod(&vec![bf16::from_f32(SENTINEL); pairs * n])?;
@@ -1022,7 +1001,6 @@ fn compare_kernels(
             .expert_matmul(stream, &x_gpu, &indices_gpu, &weights, &mut out, scratch)?;
         runs.push(stream.clone_dtoh(&out)?);
     }
-    let matvec = stream.clone_dtoh(&matvec)?;
     let got = &runs[0];
     assert!(
         runs[0]
@@ -1037,29 +1015,9 @@ fn compare_kernels(
     );
 
     let x64 = to_f64(x);
-    let worst_matvec = check_reference(
-        &format!("{label} matvec"),
-        host,
-        &x64,
-        indices,
-        inputs_per_row,
-        &matvec,
-    );
     let worst = check_reference(label, host, &x64, indices, inputs_per_row, got);
-    let mut ulps = [0usize; 4];
-    let mut max_ulps = 0;
-    for (a, b) in got.iter().zip(&matvec) {
-        let d = common::bf16_ulps(*a, *b);
-        ulps[(d as usize).min(3)] += 1;
-        max_ulps = max_ulps.max(d);
-    }
     eprintln!(
-        "{label}: worst error {worst:.3} of bound (matvec {worst_matvec:.3}); against matvec, \
-         {} equal, {} at 1 ulp, {} at 2, {} beyond (max {max_ulps}) of {}",
-        ulps[0],
-        ulps[1],
-        ulps[2],
-        ulps[3],
+        "{label}: worst error {worst:.3} of bound ({} outputs)",
         got.len()
     );
     Ok(())
@@ -1248,13 +1206,12 @@ fn matmul_grouped_reuses_grouping() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `expert_matmul_swiglu_grouped` equals `expert_matmul_grouped` on `w13` followed by
-/// `softcapped_swiglu`, bit for bit, unknown ids included.
+/// `expert_matmul_swiglu_grouped` matches `expert_matmul_grouped` on `w13` followed by CPU
+/// `softcapped_swiglu` (within 1 BF16 ulp from `tanhf`/`expf`), unknown ids included.
 #[test]
 fn matmul_swiglu_matches_separate_kernels() -> anyhow::Result<()> {
     let s = Setup::new()?;
     let stream = s.stream();
-    let elementwise = Elementwise::load(s.gpu.context())?;
     let mut scratch = ExpertScratch::new(stream, 2048, EXPERTS)?;
     for fp4 in [true, false] {
         let w13 = Synthetic::new(&s, fp4, 2 * INTERMEDIATE, HIDDEN, 41)?;
@@ -1280,8 +1237,8 @@ fn matmul_swiglu_matches_separate_kernels() -> anyhow::Result<()> {
             let mut gate_up = stream.alloc_zeros::<bf16>(pairs * 2 * INTERMEDIATE)?;
             s.experts
                 .expert_matmul_grouped(stream, &x, &weights, &mut gate_up, &scratch)?;
-            let mut want = stream.alloc_zeros::<bf16>(pairs * INTERMEDIATE)?;
-            elementwise.softcapped_swiglu(stream, &gate_up, &mut want, GATE_SOFTCAP, UP_SOFTCAP)?;
+            let want =
+                cpu_softcapped_swiglu(&stream.clone_dtoh(&gate_up)?, GATE_SOFTCAP, UP_SOFTCAP);
             let mut got =
                 stream.clone_htod(&vec![bf16::from_f32(SENTINEL); pairs * INTERMEDIATE])?;
             s.experts.expert_matmul_swiglu_grouped(
@@ -1293,14 +1250,17 @@ fn matmul_swiglu_matches_separate_kernels() -> anyhow::Result<()> {
                 GATE_SOFTCAP,
                 UP_SOFTCAP,
             )?;
-            let (got, want) = (stream.clone_dtoh(&got)?, stream.clone_dtoh(&want)?);
-            let differing = got
+            let got = stream.clone_dtoh(&got)?;
+            let exceeding = got
                 .iter()
                 .zip(&want)
-                .filter(|(a, b)| a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan()))
+                .filter(|&(a, b)| !(a.is_nan() && b.is_nan()) && common::bf16_ulps(*a, *b) > 1)
                 .count();
-            eprintln!("fp4 {fp4} rows {rows}: {differing} of {} differ", got.len());
-            assert_eq!(differing, 0, "fused and separate SwiGLU differ");
+            eprintln!(
+                "fp4 {fp4} rows {rows}: {exceeding} of {} exceed 1 ulp",
+                got.len()
+            );
+            assert_eq!(exceeding, 0, "fused and CPU SwiGLU differ by > 1 ulp");
             assert!(
                 got[5 * INTERMEDIATE..6 * INTERMEDIATE]
                     .iter()
@@ -1399,7 +1359,7 @@ fn matmul_matches_reference_on_checkpoint() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Times `expert_matvec` and `expert_matmul` at the model's shapes with random weights.
+/// Times `expert_matmul` at the model's shapes with random weights.
 #[test]
 #[ignore = "benchmark; run alone on an idle GPU with --nocapture"]
 fn bench_expert_matmul() -> anyhow::Result<()> {
@@ -1409,8 +1369,8 @@ fn bench_expert_matmul() -> anyhow::Result<()> {
     let timing = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
     // Runs only the cases whose label (such as "NVFP4 w13 Uniform 512") contains this.
     let filter = std::env::var("EXPERT_BENCH_FILTER").unwrap_or_default();
-    println!("| format | projection | routing | rows | matvec (us) | matmul (us) | speedup |");
-    println!("| --- | --- | --- | ---: | ---: | ---: | ---: |");
+    println!("| format | projection | routing | rows | matmul (us) |");
+    println!("| --- | --- | --- | ---: | ---: |");
     for fp4 in [true, false] {
         for (name, k, inputs_per_row) in [("w13", HIDDEN, 1), ("w2", INTERMEDIATE, SLOTS)] {
             let projection = Synthetic::new(&s, fp4, HIDDEN, k, 3)?;
@@ -1430,57 +1390,49 @@ fn bench_expert_matmul() -> anyhow::Result<()> {
                         0.0,
                     ))?;
                     let mut out = stream.alloc_zeros::<bf16>(rows * SLOTS * HIDDEN)?;
-                    let mut time = |matmul: bool| -> anyhow::Result<f64> {
-                        let mut call = |out: &mut CudaSlice<bf16>| {
-                            if matmul {
-                                s.experts.expert_matmul(
-                                    stream,
-                                    &x,
-                                    &indices,
-                                    &weights,
-                                    out,
-                                    &mut scratch,
-                                )
-                            } else {
-                                s.experts.expert_matvec(stream, &x, &indices, &weights, out)
-                            }
-                        };
-                        // Run for about 100 ms first so the clocks settle, then report the
-                        // best of 5 repetitions.
-                        let mut iterations = 1;
-                        loop {
-                            let start = stream.record_event(timing)?;
-                            for _ in 0..iterations {
-                                call(&mut out)?;
-                            }
-                            let end = stream.record_event(timing)?;
-                            end.synchronize()?;
-                            if start.elapsed_ms(&end)? > 100.0 {
-                                break;
-                            }
-                            iterations *= 2;
+                    // Run for about 100 ms first so the clocks settle, then report the
+                    // best of 5 repetitions.
+                    let mut iterations = 1;
+                    loop {
+                        let start = stream.record_event(timing)?;
+                        for _ in 0..iterations {
+                            s.experts.expert_matmul(
+                                stream,
+                                &x,
+                                &indices,
+                                &weights,
+                                &mut out,
+                                &mut scratch,
+                            )?;
                         }
-                        let iterations = (iterations / 4).max(1);
-                        let mut best = f64::INFINITY;
-                        for _ in 0..5 {
-                            let start = stream.record_event(timing)?;
-                            for _ in 0..iterations {
-                                call(&mut out)?;
-                            }
-                            let end = stream.record_event(timing)?;
-                            end.synchronize()?;
-                            let us =
-                                f64::from(start.elapsed_ms(&end)?) * 1000.0 / f64::from(iterations);
-                            best = best.min(us);
+                        let end = stream.record_event(timing)?;
+                        end.synchronize()?;
+                        if start.elapsed_ms(&end)? > 100.0 {
+                            break;
                         }
-                        Ok(best)
-                    };
-                    let matvec = time(false)?;
-                    let matmul = time(true)?;
-                    println!(
-                        "| {format} | {name} | {kind:?} | {rows} | {matvec:.1} | {matmul:.1} | {:.2} |",
-                        matvec / matmul
-                    );
+                        iterations *= 2;
+                    }
+                    let iterations = (iterations / 4).max(1);
+                    let mut best = f64::INFINITY;
+                    for _ in 0..5 {
+                        let start = stream.record_event(timing)?;
+                        for _ in 0..iterations {
+                            s.experts.expert_matmul(
+                                stream,
+                                &x,
+                                &indices,
+                                &weights,
+                                &mut out,
+                                &mut scratch,
+                            )?;
+                        }
+                        let end = stream.record_event(timing)?;
+                        end.synchronize()?;
+                        let us =
+                            f64::from(start.elapsed_ms(&end)?) * 1000.0 / f64::from(iterations);
+                        best = best.min(us);
+                    }
+                    println!("| {format} | {name} | {kind:?} | {rows} | {best:.1} |");
                 }
             }
         }
@@ -2182,13 +2134,13 @@ fn matmul_fp8_nvfp4_exact_at_wide_scale_gaps() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `expert_matmul_quantized_swiglu_grouped` equals `expert_matmul_quantized_grouped`
-/// followed by `softcapped_swiglu`, bit for bit, unknown ids included.
+/// `expert_matmul_quantized_swiglu_grouped` matches `expert_matmul_quantized_grouped`
+/// followed by CPU `softcapped_swiglu` (within 1 BF16 ulp from `tanhf`/`expf`), unknown ids
+/// included.
 #[test]
 fn matmul_quantized_swiglu_matches_separate_kernels() -> anyhow::Result<()> {
     let s = Setup::new()?;
     let stream = s.stream();
-    let elementwise = Elementwise::load(s.gpu.context())?;
     let rows = 700;
     let pairs = rows * SLOTS;
     let mut scratch = ExpertScratch::new(stream, rows, EXPERTS)?;
@@ -2220,8 +2172,7 @@ fn matmul_quantized_swiglu_matches_separate_kernels() -> anyhow::Result<()> {
         let mut gate_up = stream.alloc_zeros::<bf16>(pairs * 2 * INTERMEDIATE)?;
         s.experts
             .expert_matmul_quantized_grouped(stream, &xq, &weights, &mut gate_up, &scratch)?;
-        let mut want = stream.alloc_zeros::<bf16>(pairs * INTERMEDIATE)?;
-        elementwise.softcapped_swiglu(stream, &gate_up, &mut want, GATE_SOFTCAP, UP_SOFTCAP)?;
+        let want = cpu_softcapped_swiglu(&stream.clone_dtoh(&gate_up)?, GATE_SOFTCAP, UP_SOFTCAP);
         let mut got = stream.alloc_zeros::<bf16>(pairs * INTERMEDIATE)?;
         s.experts.expert_matmul_quantized_swiglu_grouped(
             stream,
@@ -2232,15 +2183,15 @@ fn matmul_quantized_swiglu_matches_separate_kernels() -> anyhow::Result<()> {
             GATE_SOFTCAP,
             UP_SOFTCAP,
         )?;
-        let (got, want) = (stream.clone_dtoh(&got)?, stream.clone_dtoh(&want)?);
-        let differing = got
+        let got = stream.clone_dtoh(&got)?;
+        let exceeding = got
             .iter()
             .zip(&want)
-            .filter(|(a, b)| a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan()))
+            .filter(|&(a, b)| !(a.is_nan() && b.is_nan()) && common::bf16_ulps(*a, *b) > 1)
             .count();
         assert_eq!(
-            differing, 0,
-            "fp4 {fp4} fp8 {fp8}: fused and separate SwiGLU differ"
+            exceeding, 0,
+            "fp4 {fp4} fp8 {fp8}: fused and CPU SwiGLU differ by > 1 ulp"
         );
         assert!(
             got[9 * INTERMEDIATE..10 * INTERMEDIATE]
@@ -2742,10 +2693,8 @@ fn nvfp4_4bit_scales_match_unpacked() -> anyhow::Result<()> {
 
     let (indices_h, _) = fixture.i32("indices")?;
     let (x13_h, _) = fixture.bf16("gate_up.x")?;
-    let (x2_h, _) = fixture.bf16("down.x")?;
     let indices_gpu = stream.clone_htod(&indices_h)?;
     let x13_gpu = stream.clone_htod(&x13_h)?;
-    let x2_gpu = stream.clone_htod(&x2_h)?;
 
     let assert_bf16_eq =
         |label: &str, a: &CudaSlice<bf16>, b: &CudaSlice<bf16>| -> anyhow::Result<()> {
@@ -2764,27 +2713,7 @@ fn nvfp4_4bit_scales_match_unpacked() -> anyhow::Result<()> {
             Ok(())
         };
 
-    // 1. expert_matvec (w13 and w2)
-    for (label, x, w8, w4, out_len) in [
-        (
-            "matvec w13",
-            &x13_gpu,
-            &w13_8,
-            &w13_4,
-            indices_h.len() * w13_p.n,
-        ),
-        ("matvec w2", &x2_gpu, &w2_8, &w2_4, indices_h.len() * w2_p.n),
-    ] {
-        let mut out8 = stream.alloc_zeros::<bf16>(out_len)?;
-        let mut out4 = stream.alloc_zeros::<bf16>(out_len)?;
-        s.experts
-            .expert_matvec(stream, x, &indices_gpu, w8, &mut out8)?;
-        s.experts
-            .expert_matvec(stream, x, &indices_gpu, w4, &mut out4)?;
-        assert_bf16_eq(label, &out4, &out8)?;
-    }
-
-    // 2. expert_mlp (decode)
+    // 1. expert_mlp (decode)
     let pairs = indices_h.len();
     let mut act8 = stream.alloc_zeros::<bf16>(pairs * INTERMEDIATE)?;
     let mut act4 = stream.alloc_zeros::<bf16>(pairs * INTERMEDIATE)?;
@@ -2985,324 +2914,6 @@ fn nvfp4_4bit_scales_match_unpacked() -> anyhow::Result<()> {
     s.experts
         .expert_matmul_quantized_grouped(stream, &xq, &w2_4, &mut o4, &scratch)?;
     assert_bf16_close("gemm fp8 w2", &o4, &o8)?;
-    Ok(())
-}
-
-/// Verifies `pack_mxfp8_to_mxfp6` and every 2-plane MXFP6 E2M3 expert kernel (`matvec`,
-/// `mlp`, `mlp_rows` across all tiers, `gemm` BF16-act, and `gemm_q` FP8-act) against
-/// the existing MXFP8 kernels running on exact E2M3->E4M3 unpacked weights.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies 2-plane MXFP6 across matvec, mlp, mlp_rows, gemm, and gemm_q"
-)]
-#[expect(
-    clippy::similar_names,
-    reason = "w/s and u8 bindings mirror packed weight and scale planes"
-)]
-fn mxfp6_matches_unpacked_mxfp8() -> anyhow::Result<()> {
-    use siphon_cuda::ops::experts_rows::ExpertsRows;
-
-    let s = Setup::new()?;
-    let rows_ops = ExpertsRows::load(s.gpu.context())?;
-    let stream = s.stream();
-    let file = "experts_mxfp8";
-    let fixture = Fixture::load(file)?;
-
-    // Exact E2M3 (sign, e1..0, m2..0) -> E4M3 byte conversion on CPU.
-    let e2m3_to_e4m3 = |lo4: u8, hi2: u8| -> u8 {
-        let sign = (lo4 & 0x08) << 4;
-        let m = lo4 & 0x07;
-        let e = hi2 & 0x03;
-        if e != 0 {
-            sign | ((e + 6) << 3) | m
-        } else {
-            const SUB: [u8; 8] = [0x00, 0x20, 0x28, 0x2c, 0x30, 0x32, 0x34, 0x36];
-            sign | SUB[usize::from(m)]
-        }
-    };
-
-    let pack_proj = |name: &str, target_n: usize| -> anyhow::Result<_> {
-        let proj = Projection::load(&s, &fixture, file, name)?;
-        let experts = proj.weight.len() / (proj.n * proj.k);
-        assert_eq!(target_n % proj.n, 0);
-        let reps = target_n / proj.n;
-        let orig_w = stream.clone_dtoh(&proj.weight)?;
-        let orig_s = stream.clone_dtoh(&proj.scales)?;
-        let w_stride = proj.n * proj.k;
-        let s_stride = proj.n * (proj.k / 32);
-        let mut full_w = Vec::with_capacity(experts * reps * w_stride);
-        let mut full_s = Vec::with_capacity(experts * reps * s_stride);
-        for e in 0..experts {
-            for _ in 0..reps {
-                full_w.extend_from_slice(&orig_w[e * w_stride..(e + 1) * w_stride]);
-                full_s.extend_from_slice(&orig_s[e * s_stride..(e + 1) * s_stride]);
-            }
-        }
-        let full_w_gpu = stream.clone_htod(&full_w)?;
-        let full_s_gpu = stream.clone_htod(&full_s)?;
-        let (lo4, hi2, scales_out) =
-            s.experts
-                .pack_mxfp8_to_mxfp6(stream, &full_w_gpu, &full_s_gpu)?;
-        let h_lo4 = stream.clone_dtoh(&lo4)?;
-        let h_hi2 = stream.clone_dtoh(&hi2)?;
-        let total = experts * target_n * proj.k;
-        let mut h_unpacked = vec![0u8; total];
-        for i in 0..total {
-            let l = (h_lo4[i / 2] >> (4 * (i & 1))) & 0x0f;
-            let h = (h_hi2[i / 4] >> (2 * (i & 3))) & 0x03;
-            h_unpacked[i] = e2m3_to_e4m3(l, h);
-        }
-        let unpacked_w = stream.clone_htod(&h_unpacked)?;
-        Ok((lo4, hi2, scales_out, unpacked_w, target_n, proj.k, experts))
-    };
-
-    let (w13_lo, w13_hi, s13, w13_u8, n13, k13, n_exp) = pack_proj("gate_up", 2 * INTERMEDIATE)?;
-    let (w2_lo, w2_hi, s2, w2_u8, n2, k2, _) = pack_proj("down", HIDDEN)?;
-
-    let w13_8 = ExpertWeights {
-        format: ExpertFormat::Mxfp8,
-        weight: &w13_u8,
-        scales: &s13,
-        n: n13,
-        k: k13,
-    };
-    let w13_6 = ExpertWeights {
-        format: ExpertFormat::Mxfp6 { hi2: &w13_hi },
-        weight: &w13_lo,
-        scales: &s13,
-        n: n13,
-        k: k13,
-    };
-    let w2_8 = ExpertWeights {
-        format: ExpertFormat::Mxfp8,
-        weight: &w2_u8,
-        scales: &s2,
-        n: n2,
-        k: k2,
-    };
-    let w2_6 = ExpertWeights {
-        format: ExpertFormat::Mxfp6 { hi2: &w2_hi },
-        weight: &w2_lo,
-        scales: &s2,
-        n: n2,
-        k: k2,
-    };
-
-    let (indices_h, _) = fixture.i32("indices")?;
-    let (x13_h, _) = fixture.bf16("gate_up.x")?;
-    let (x2_h, _) = fixture.bf16("down.x")?;
-    let indices_gpu = stream.clone_htod(&indices_h)?;
-    let x13_gpu = stream.clone_htod(&x13_h)?;
-    let x2_gpu = stream.clone_htod(&x2_h)?;
-
-    let assert_bf16_eq =
-        |label: &str, a: &CudaSlice<bf16>, b: &CudaSlice<bf16>| -> anyhow::Result<()> {
-            let ha = stream.clone_dtoh(a)?;
-            let hb = stream.clone_dtoh(b)?;
-            assert_eq!(ha.len(), hb.len(), "{label}: length mismatch");
-            for (i, (&x, &y)) in ha.iter().zip(&hb).enumerate() {
-                assert_eq!(
-                    x.to_bits(),
-                    y.to_bits(),
-                    "{label}: mismatch at {i}: mxfp6={x} ({:#06x}) vs mxfp8={y} ({:#06x})",
-                    x.to_bits(),
-                    y.to_bits()
-                );
-            }
-            Ok(())
-        };
-
-    // 1. expert_matvec (w13 and w2)
-    for (label, x, w8, w6, out_len) in [
-        (
-            "matvec w13",
-            &x13_gpu,
-            &w13_8,
-            &w13_6,
-            indices_h.len() * n13,
-        ),
-        ("matvec w2", &x2_gpu, &w2_8, &w2_6, indices_h.len() * n2),
-    ] {
-        let mut out8 = stream.alloc_zeros::<bf16>(out_len)?;
-        let mut out6 = stream.alloc_zeros::<bf16>(out_len)?;
-        s.experts
-            .expert_matvec(stream, x, &indices_gpu, w8, &mut out8)?;
-        s.experts
-            .expert_matvec(stream, x, &indices_gpu, w6, &mut out6)?;
-        assert_bf16_eq(label, &out6, &out8)?;
-    }
-
-    // 2. expert_mlp (decode)
-    let pairs = indices_h.len();
-    let mut act8 = stream.alloc_zeros::<bf16>(pairs * INTERMEDIATE)?;
-    let mut act6 = stream.alloc_zeros::<bf16>(pairs * INTERMEDIATE)?;
-    let mut out8 = stream.alloc_zeros::<bf16>(pairs * HIDDEN)?;
-    let mut out6 = stream.alloc_zeros::<bf16>(pairs * HIDDEN)?;
-    let mut sync = stream.alloc_zeros::<u32>(1 + pairs)?;
-    s.experts.expert_mlp(
-        stream,
-        &x13_gpu,
-        &indices_gpu,
-        &w13_8,
-        &w2_8,
-        &mut act8,
-        &mut out8,
-        &mut sync,
-        GATE_SOFTCAP,
-        UP_SOFTCAP,
-        None,
-    )?;
-    s.experts.expert_mlp(
-        stream,
-        &x13_gpu,
-        &indices_gpu,
-        &w13_6,
-        &w2_6,
-        &mut act6,
-        &mut out6,
-        &mut sync,
-        GATE_SOFTCAP,
-        UP_SOFTCAP,
-        None,
-    )?;
-    assert_bf16_eq("mlp act", &act6, &act8)?;
-    assert_bf16_eq("mlp out", &out6, &out8)?;
-
-    // 3. expert_mlp_rows across all tiers (m = 1, 4, 12, 40)
-    for m in [1usize, 4, 12, 40] {
-        let mut xm = Vec::with_capacity(m * HIDDEN);
-        let mut idm = Vec::with_capacity(m * SLOTS);
-        for r in 0..m {
-            let src = r % (x13_h.len() / HIDDEN);
-            xm.extend_from_slice(&x13_h[src * HIDDEN..(src + 1) * HIDDEN]);
-            for slot in 0..SLOTS {
-                idm.push(i32::try_from((r * 3 + slot) % n_exp)?);
-            }
-        }
-        let x_g = stream.clone_htod(&xm)?;
-        let id_g = stream.clone_htod(&idm)?;
-        let mut a8 = stream.alloc_zeros::<bf16>(m * SLOTS * INTERMEDIATE)?;
-        let mut a6 = stream.alloc_zeros::<bf16>(m * SLOTS * INTERMEDIATE)?;
-        let mut o8 = stream.alloc_zeros::<bf16>(m * SLOTS * HIDDEN)?;
-        let mut o6 = stream.alloc_zeros::<bf16>(m * SLOTS * HIDDEN)?;
-        let mut rsync = stream.alloc_zeros::<u32>(ExpertsRows::sync_len(m))?;
-        rows_ops.expert_mlp_rows(
-            stream,
-            &x_g,
-            &id_g,
-            &w13_8,
-            &w2_8,
-            &mut a8,
-            &mut o8,
-            &mut rsync,
-            GATE_SOFTCAP,
-            UP_SOFTCAP,
-        )?;
-        rows_ops.expert_mlp_rows(
-            stream,
-            &x_g,
-            &id_g,
-            &w13_6,
-            &w2_6,
-            &mut a6,
-            &mut o6,
-            &mut rsync,
-            GATE_SOFTCAP,
-            UP_SOFTCAP,
-        )?;
-        assert_bf16_eq(&format!("mlp_rows m={m} act"), &a6, &a8)?;
-        assert_bf16_eq(&format!("mlp_rows m={m} out"), &o6, &o8)?;
-    }
-
-    // 4. expert_matmul (BF16-act + FP8-act, plain + SwiGLU)
-    let m = 48usize;
-    let mut xm = Vec::with_capacity(m * HIDDEN);
-    let mut idm = Vec::with_capacity(m * SLOTS);
-    for r in 0..m {
-        let src = r % (x13_h.len() / HIDDEN);
-        xm.extend_from_slice(&x13_h[src * HIDDEN..(src + 1) * HIDDEN]);
-        for slot in 0..SLOTS {
-            idm.push(i32::try_from((r * 5 + slot) % n_exp)?);
-        }
-    }
-    let x_g = stream.clone_htod(&xm)?;
-    let id_g = stream.clone_htod(&idm)?;
-    let mut scratch = ExpertScratch::new(stream, m, n_exp)?;
-
-    // BF16-act SwiGLU + w2
-    s.experts.expert_group(stream, &id_g, n_exp, &mut scratch)?;
-    let mut a8 = stream.alloc_zeros::<bf16>(m * SLOTS * INTERMEDIATE)?;
-    let mut a6 = stream.alloc_zeros::<bf16>(m * SLOTS * INTERMEDIATE)?;
-    s.experts.expert_matmul_swiglu_grouped(
-        stream,
-        &x_g,
-        &w13_8,
-        &mut a8,
-        &scratch,
-        GATE_SOFTCAP,
-        UP_SOFTCAP,
-    )?;
-    s.experts.expert_matmul_swiglu_grouped(
-        stream,
-        &x_g,
-        &w13_6,
-        &mut a6,
-        &scratch,
-        GATE_SOFTCAP,
-        UP_SOFTCAP,
-    )?;
-    assert_bf16_eq("gemm bf16 w13 swiglu", &a6, &a8)?;
-    let mut o8 = stream.alloc_zeros::<bf16>(m * SLOTS * HIDDEN)?;
-    let mut o6 = stream.alloc_zeros::<bf16>(m * SLOTS * HIDDEN)?;
-    s.experts
-        .expert_matmul_grouped(stream, &a8, &w2_8, &mut o8, &scratch)?;
-    s.experts
-        .expert_matmul_grouped(stream, &a6, &w2_6, &mut o6, &scratch)?;
-    assert_bf16_eq("gemm bf16 w2", &o6, &o8)?;
-
-    // FP8-act SwiGLU + w2
-    s.experts
-        .expert_group_quantized(stream, &id_g, n_exp, &mut scratch)?;
-    let mut xq = QuantizedRows::new(stream, m * SLOTS * HIDDEN, m * SLOTS)?;
-    if siphon_cuda::BLOCK_SCALED_MMA {
-        s.experts
-            .quantize_rows_fp8(stream, &x_g, HIDDEN, w13_6.format, &mut xq)?;
-    } else {
-        s.experts
-            .quantize_rows_fp8_per_row(stream, &x_g, HIDDEN, w13_6.format, &mut xq)?;
-    }
-    s.experts.expert_matmul_quantized_swiglu_grouped(
-        stream,
-        &xq,
-        &w13_8,
-        &mut a8,
-        &scratch,
-        GATE_SOFTCAP,
-        UP_SOFTCAP,
-    )?;
-    s.experts.expert_matmul_quantized_swiglu_grouped(
-        stream,
-        &xq,
-        &w13_6,
-        &mut a6,
-        &scratch,
-        GATE_SOFTCAP,
-        UP_SOFTCAP,
-    )?;
-    assert_bf16_eq("gemm fp8 w13 swiglu", &a6, &a8)?;
-    if siphon_cuda::BLOCK_SCALED_MMA {
-        s.experts
-            .quantize_rows_fp8(stream, &a6, INTERMEDIATE, w2_6.format, &mut xq)?;
-    } else {
-        s.experts
-            .quantize_rows_fp8_per_row(stream, &a6, INTERMEDIATE, w2_6.format, &mut xq)?;
-    }
-    s.experts
-        .expert_matmul_quantized_grouped(stream, &xq, &w2_8, &mut o8, &scratch)?;
-    s.experts
-        .expert_matmul_quantized_grouped(stream, &xq, &w2_6, &mut o6, &scratch)?;
-    assert_bf16_eq("gemm fp8 w2", &o6, &o8)?;
     Ok(())
 }
 
@@ -3596,363 +3207,5 @@ fn mxfp8_to_nvfp4_matches_reference_and_4bit_scales() -> anyhow::Result<()> {
             .collect::<Vec<_>>(),
         "mlp_rows out 4bit vs 8bit mismatch"
     );
-    Ok(())
-}
-
-/// Fused `w2` weighted-combine epilogue (`expert_matmul_[quantized_]combine_grouped`) +
-/// `moe_conv_residual_rows_combined` against unfused `expert_matmul_[quantized_]grouped` +
-/// `moe_conv_residual_rows`, covering NVFP4, MXFP8, FP8-paired NVFP4, and BF16 paths, plus
-/// unknown expert ids (nonzero weight -> NaN), pruned slots (zero weight -> finite),
-/// all-zero weights, and repeated expert ids within one token.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "tests quantized NVFP4/MXFP8/FP8-paired and BF16 fused w2 combine + conv parity"
-)]
-fn fused_w2_combine_matches_unfused_and_handles_invalid_ids() -> anyhow::Result<()> {
-    let s = Setup::new()?;
-    let conv = Conv::load(s.gpu.context())?;
-    let stream = s.stream();
-    let rows = 137usize;
-    let pairs = rows * SLOTS;
-    let mut scratch_bf16 = ExpertScratch::new(stream, rows, EXPERTS)?;
-    let mut scratch_q = ExpertScratch::new(stream, rows, EXPERTS)?;
-
-    let mut ids = routing(rows, Routing::Skewed, 91);
-    let mut rweights: Vec<f32> = common::pseudo_random(pairs, 92, 1.0)
-        .into_iter()
-        .map(|v| v.abs() + 0.05)
-        .collect();
-    // Row 1: unknown expert id with nonzero router weight -> must propagate NaN.
-    ids[SLOTS + 3] = -1;
-    // Row 2: unknown expert id with zero router weight (pruned slot) -> must stay finite.
-    ids[2 * SLOTS + 5] = i32::try_from(EXPERTS)?;
-    rweights[2 * SLOTS + 5] = 0.0;
-    // Row 3: all router weights zero -> combined must be exact 0.0.
-    for slot in 0..SLOTS {
-        rweights[3 * SLOTS + slot] = 0.0;
-    }
-    // Row 4: repeated expert id across two slots of the same token.
-    ids[4 * SLOTS + 1] = ids[4 * SLOTS];
-
-    let indices = stream.clone_htod(&ids)?;
-    let router_weights = stream.clone_htod(&rweights)?;
-    s.experts
-        .expert_group(stream, &indices, EXPERTS, &mut scratch_bf16)?;
-    s.experts
-        .expert_group_quantized(stream, &indices, EXPERTS, &mut scratch_q)?;
-
-    let x_bf16 = stream.clone_htod(&common::pseudo_random_bf16(
-        pairs * INTERMEDIATE,
-        93,
-        1.0,
-        0.0,
-    ))?;
-    let conv_weight = stream.clone_htod(&common::pseudo_random_bf16(HIDDEN * 4, 94, 0.5, 0.0))?;
-    let residual = stream.clone_htod(&common::pseudo_random(rows * HIDDEN, 95, 2.0))?;
-    let state_init = common::pseudo_random(3 * HIDDEN, 96, 1.5);
-
-    // (label, fp4, quantized, fp8_paired)
-    let mut cases: Vec<(&str, bool, bool, bool)> = vec![
-        ("bf16_nvfp4", true, false, false),
-        ("bf16_mxfp8", false, false, false),
-    ];
-    if siphon_cuda::BLOCK_SCALED_MMA {
-        cases.push(("q_nvfp4", true, true, false));
-        cases.push(("q_mxfp8", false, true, false));
-        cases.push(("q8_nvfp4", true, true, true));
-    } else {
-        cases.push(("sm89_mxfp8", false, true, true));
-        cases.push(("sm89_nvfp4", true, true, true));
-    }
-
-    for (label, fp4, quantized, fp8_paired) in cases {
-        let w2 = Synthetic::new(&s, fp4, HIDDEN, INTERMEDIATE, 101)?;
-        let w2_w = w2.gpu.weights();
-
-        let mut down_ref = stream.alloc_zeros::<bf16>(pairs * HIDDEN)?;
-        let mut combined_f32 = stream.clone_htod(&vec![SENTINEL; rows * HIDDEN])?;
-        if quantized {
-            let mut xq = QuantizedRows::new(stream, pairs * INTERMEDIATE, pairs)?;
-            if !siphon_cuda::BLOCK_SCALED_MMA {
-                s.experts.quantize_rows_fp8_per_row(
-                    stream,
-                    &x_bf16,
-                    INTERMEDIATE,
-                    w2_w.format,
-                    &mut xq,
-                )?;
-            } else if fp8_paired {
-                s.experts
-                    .quantize_rows_fp8(stream, &x_bf16, INTERMEDIATE, w2_w.format, &mut xq)?;
-            } else {
-                s.experts
-                    .quantize_rows(stream, &x_bf16, INTERMEDIATE, w2_w.format, &mut xq)?;
-            }
-            s.experts.expert_matmul_quantized_grouped(
-                stream,
-                &xq,
-                &w2_w,
-                &mut down_ref,
-                &scratch_q,
-            )?;
-            s.experts.expert_matmul_quantized_combine_grouped(
-                stream,
-                &xq,
-                &router_weights,
-                &w2_w,
-                &mut combined_f32,
-                &scratch_q,
-            )?;
-        } else {
-            s.experts.expert_matmul_grouped(
-                stream,
-                &x_bf16,
-                &w2_w,
-                &mut down_ref,
-                &scratch_bf16,
-            )?;
-            s.experts.expert_matmul_combine_grouped(
-                stream,
-                &x_bf16,
-                &router_weights,
-                &w2_w,
-                &mut combined_f32,
-                &scratch_bf16,
-            )?;
-        }
-
-        // Check combined_f32 against host-combined reference from `down_ref`.
-        let down_h = stream.clone_dtoh(&down_ref)?;
-        let comb_h = stream.clone_dtoh(&combined_f32)?;
-        let mut max_rel_err = 0.0f64;
-        for r in 0..rows {
-            for c in 0..HIDDEN {
-                let got = comb_h[r * HIDDEN + c];
-                if r == 1 {
-                    assert!(
-                        got.is_nan(),
-                        "{label}: row 1 col {c} must be NaN, got {got}"
-                    );
-                    continue;
-                }
-                assert!(
-                    got.is_finite(),
-                    "{label}: row {r} col {c} must be finite, got {got}"
-                );
-                let mut ref_sum = 0.0f64;
-                let mut abs_sum = 0.0f64;
-                for slot in 0..SLOTS {
-                    let w = rweights[r * SLOTS + slot];
-                    if w != 0.0 {
-                        let e = f64::from(down_h[(r * SLOTS + slot) * HIDDEN + c].to_f32());
-                        let prod = e * f64::from(w);
-                        ref_sum += prod;
-                        abs_sum += prod.abs();
-                    }
-                }
-                if r == 3 {
-                    assert_eq!(got.to_bits(), 0, "{label}: row 3 col {c} must be exact 0.0");
-                    continue;
-                }
-                let err = (f64::from(got) - ref_sum).abs();
-                let bound = 1e-5 * abs_sum + 1e-6;
-                assert!(
-                    err <= bound,
-                    "{label}: row {r} col {c}: got {got}, ref {ref_sum}, err {err} > bound {bound}"
-                );
-                if abs_sum > 0.0 {
-                    max_rel_err = max_rel_err.max(err / abs_sum);
-                }
-            }
-        }
-        eprintln!("{label}: combined_f32 max err / abs_sum = {max_rel_err:.3e}");
-
-        // End-to-end check with `moe_conv_residual_rows_combined` vs `moe_conv_residual_rows`.
-        let mut state_ref = stream.clone_htod(&state_init)?;
-        let mut state_fused = stream.clone_htod(&state_init)?;
-        let mut unused_comb = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
-        let mut out_ref = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
-        let mut out_fused = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
-        conv.moe_conv_residual_rows(
-            stream,
-            &down_ref,
-            &router_weights,
-            &conv_weight,
-            &mut state_ref,
-            &residual,
-            &mut unused_comb,
-            &mut out_ref,
-            rows,
-        )?;
-        conv.moe_conv_residual_rows_combined(
-            stream,
-            &combined_f32,
-            &conv_weight,
-            &mut state_fused,
-            &residual,
-            &mut out_fused,
-            rows,
-        )?;
-        let out_ref_h = stream.clone_dtoh(&out_ref)?;
-        let out_fused_h = stream.clone_dtoh(&out_fused)?;
-        let mut diffs = 0usize;
-        let mut max_ulps = 0u32;
-        for r in 0..rows {
-            // Rows 1..=4 are affected by row 1's NaN through the 4-tap causal conv window.
-            let expect_nan = (1..=4).contains(&r);
-            for c in 0..HIDDEN {
-                let a = out_fused_h[r * HIDDEN + c];
-                let b = out_ref_h[r * HIDDEN + c];
-                if expect_nan {
-                    assert!(
-                        a.is_nan() && b.is_nan(),
-                        "{label}: row {r} col {c}: expected NaN in both ({a}, {b})"
-                    );
-                } else {
-                    assert!(
-                        a.is_finite() && b.is_finite(),
-                        "{label}: row {r} col {c}: expected finite ({a}, {b})"
-                    );
-                    let ulps = common::bf16_ulps(a, b);
-                    max_ulps = max_ulps.max(ulps);
-                    if ulps > 0 {
-                        diffs += 1;
-                        // An F32 summation-order tie-break right on a BF16 midpoint before the
-                        // conv + residual add can shift a cancelled output by a couple BF16 ulps.
-                        let abs_diff = (a.to_f32() - b.to_f32()).abs();
-                        let scale = a.to_f32().abs().max(b.to_f32().abs()).max(1.0);
-                        assert!(
-                            abs_diff <= 0.02 * scale + 0.1,
-                            "{label}: row {r} col {c}: fused {a} vs ref {b} ({ulps} ulps, diff {abs_diff})"
-                        );
-                    }
-                }
-            }
-        }
-        let finite_total = (rows - 4) * HIDDEN;
-        assert!(
-            diffs * 1000 <= finite_total,
-            "{label}: too many end-to-end conv diffs: {diffs} of {finite_total} (max {max_ulps} ulps)"
-        );
-        eprintln!(
-            "{label}: end-to-end conv out: {diffs} of {finite_total} finite elements differ (max {max_ulps} BF16 ulps)"
-        );
-        // Final state holds rows `rows-3..rows`, all far past row 1 -> finite and <= 1 BF16 ulp.
-        let st_ref_h = stream.clone_dtoh(&state_ref)?;
-        let st_fused_h = stream.clone_dtoh(&state_fused)?;
-        for (i, (&a, &b)) in st_fused_h.iter().zip(&st_ref_h).enumerate() {
-            let ulps = common::bf16_ulps(bf16::from_f32(a), bf16::from_f32(b));
-            assert!(
-                ulps <= 1,
-                "{label}: conv state[{i}]: fused {a} vs ref {b} ({ulps} bf16 ulps)"
-            );
-        }
-
-        // Also test the FP16 hardware-reduction path (`red.global.add.noftz[.v4].f16x2`)
-        // for quantized/FP8 `w2` + `moe_conv_residual_rows_combined_f16`.
-        if quantized {
-            let mut xq = QuantizedRows::new(stream, pairs * INTERMEDIATE, pairs)?;
-            if !siphon_cuda::BLOCK_SCALED_MMA {
-                s.experts.quantize_rows_fp8_per_row(
-                    stream,
-                    &x_bf16,
-                    INTERMEDIATE,
-                    w2_w.format,
-                    &mut xq,
-                )?;
-            } else if fp8_paired {
-                s.experts
-                    .quantize_rows_fp8(stream, &x_bf16, INTERMEDIATE, w2_w.format, &mut xq)?;
-            } else {
-                s.experts
-                    .quantize_rows(stream, &x_bf16, INTERMEDIATE, w2_w.format, &mut xq)?;
-            }
-            let mut combined_f16 =
-                stream.clone_htod(&vec![f16::from_f32(SENTINEL); rows * HIDDEN])?;
-            s.experts.expert_matmul_quantized_combine_f16_grouped(
-                stream,
-                &xq,
-                &router_weights,
-                &w2_w,
-                &mut combined_f16,
-                &scratch_q,
-            )?;
-            let comb_f16_h = stream.clone_dtoh(&combined_f16)?;
-            for r in 0..rows {
-                for c in 0..HIDDEN {
-                    let got = comb_f16_h[r * HIDDEN + c];
-                    if r == 1 {
-                        assert!(
-                            got.is_nan(),
-                            "{label} f16: row 1 col {c} must be NaN, got {got}"
-                        );
-                    } else if r == 3 {
-                        assert_eq!(
-                            got.to_bits(),
-                            0,
-                            "{label} f16: row 3 col {c} must be exact 0.0"
-                        );
-                    } else {
-                        assert!(
-                            got.is_finite(),
-                            "{label} f16: row {r} col {c} must be finite, got {got}"
-                        );
-                    }
-                }
-            }
-            let mut state_f16 = stream.clone_htod(&state_init)?;
-            let mut out_f16 = stream.alloc_zeros::<bf16>(rows * HIDDEN)?;
-            conv.moe_conv_residual_rows_combined_f16(
-                stream,
-                &combined_f16,
-                &conv_weight,
-                &mut state_f16,
-                &residual,
-                &mut out_f16,
-                rows,
-            )?;
-            let out_f16_h = stream.clone_dtoh(&out_f16)?;
-            let mut dot = 0.0f64;
-            let mut na = 0.0f64;
-            let mut nb = 0.0f64;
-            let mut f16_diffs = 0usize;
-            let mut f16_max_ulps = 0u32;
-            for r in 0..rows {
-                let expect_nan = (1..=4).contains(&r);
-                for c in 0..HIDDEN {
-                    let a = out_f16_h[r * HIDDEN + c];
-                    let b = out_ref_h[r * HIDDEN + c];
-                    if expect_nan {
-                        assert!(
-                            a.is_nan() && b.is_nan(),
-                            "{label} f16: row {r} col {c}: expected NaN in both"
-                        );
-                    } else {
-                        assert!(a.is_finite(), "{label} f16: row {r} col {c} non-finite");
-                        let ulps = common::bf16_ulps(a, b);
-                        if ulps > 0 {
-                            f16_diffs += 1;
-                            f16_max_ulps = f16_max_ulps.max(ulps);
-                        }
-                        let af = f64::from(a.to_f32());
-                        let bf = f64::from(b.to_f32());
-                        dot += af * bf;
-                        na += af * af;
-                        nb += bf * bf;
-                    }
-                }
-            }
-            let cos = dot / (na.sqrt() * nb.sqrt());
-            eprintln!(
-                "{label} f16: end-to-end conv cosine vs unfused = {cos:.7}, {f16_diffs} of \
-                 {finite_total} differ (max {f16_max_ulps} BF16 ulps)"
-            );
-            assert!(
-                cos > 0.99999,
-                "{label} f16: cosine {cos} below 0.99999 threshold"
-            );
-        }
-    }
     Ok(())
 }

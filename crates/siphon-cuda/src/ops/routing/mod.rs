@@ -1,13 +1,13 @@
 //! MoE expert routing and depth attention (`src/ops/routing/routing.cu`).
 
-use std::{mem::size_of, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 #[cfg(cluster16)]
 use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    DevicePtrMut as _, LaunchConfig, PushKernelArg as _, sys::CUdevice_attribute,
+    DevicePtrMut as _, LaunchConfig, sys::CUdevice_attribute,
 };
 use half::bf16;
 
@@ -110,23 +110,16 @@ const STEP_ROUTER_CLUSTER: u32 = 16;
 /// Threads per block of `moe_router_step_rows_2304`, `kRowsRouterThreads` in the kernel:
 /// one warp per virtual warp of the step router's 288-thread sum order.
 const STEP_ROUTER_ROWS_THREADS: u32 = 288;
-/// Threads per block of `router_logits_2304`, which fixes its summation order.
-const LOGITS_THREADS: u32 = 256;
-/// Threads per block of `expert_routing_128_top8`: one warp per row.
-const ROUTING_THREADS: u32 = 256;
-/// Threads per row of `depth_attention_2304`, which fixes its summation order.
+/// Threads per block of `depth_attention_step_2304`.
 const DEPTH_THREADS: u32 = 288;
 /// Threads per block of `depth_attention_rows_2304_<nb>_<nq>`: one float4 per thread.
 const ROWS_DEPTH_THREADS: u32 = 576;
-/// Candidates and queries `depth_attention_fused_2304` holds in registers.
+/// Maximum candidates and queries held in registers by depth-attention kernels.
 pub const FUSED_MAX_CANDIDATES: usize = 6;
 const _: () = assert!(FUSED_MAX_CANDIDATES == siphon::memory::FUSED_MAX_CANDIDATES);
 pub const FUSED_MAX_QUERIES: usize = 4;
-/// Normalized copies `depth_attention_fused_2304` can write.
+/// Normalized copies a depth-attention kernel can write.
 pub const FUSED_DESTS: usize = 4;
-/// Blocks and threads of `moe_router_2304`.
-const ROUTER_BLOCKS: u32 = 64;
-const ROUTER_THREADS: u32 = 288;
 /// Slices of the inner dimension that `moe_router_logits_rows_2304` sums separately, of
 /// 256 columns each.
 pub(crate) const ROUTER_SPLITS: usize = 9;
@@ -147,16 +140,6 @@ const ROUTER_TC_MIN_ROWS: usize = 64;
 /// Valid K-splits for `moe_router_logits_tc_rows_2304` (divisors of 2304 with slice % 32 == 0).
 const ROUTER_TC_SPLITS: [usize; 7] = [1, 2, 3, 4, 6, 8, 9];
 
-/// The partial candidate of [`Routing::depth_attention_fused`].
-pub enum Partial<'a> {
-    /// An F32 row that is already normalized.
-    Normalized(CudaView<'a, f32>),
-    /// An F32 row that gets an unweighted RMS norm first.
-    F32(CudaView<'a, f32>),
-    /// A BF16 row that is widened and gets an unweighted RMS norm first.
-    Bf16(CudaView<'a, bf16>),
-}
-
 /// The partial candidate of [`Routing::depth_attention_step`].
 pub enum StepPartial<'a> {
     /// An F32 row that is already normalized.
@@ -165,8 +148,8 @@ pub enum StepPartial<'a> {
     F32(CudaView<'a, f32>),
     /// A BF16 row that is widened and gets an unweighted RMS norm first.
     Bf16(CudaView<'a, bf16>),
-    /// The post-attention conv and residual add of [`crate::ops::conv::Conv::short_conv_residual`],
-    /// computed in the kernel and written to `residual`, then an unweighted RMS norm.
+    /// The post-attention short conv and residual add, computed in the kernel and written to
+    /// `residual`, then an unweighted RMS norm.
     ConvResidual {
         /// The attention output, BF16 `[2304]`.
         x: CudaView<'a, bf16>,
@@ -364,21 +347,6 @@ pub struct DepthRowsQuantBf16<'a> {
     pub rows: usize,
 }
 
-/// How `Routing::router_logits` treats the F32 router weight.
-///
-/// MLX on the M5 reference machine computes an F32 matmul with one row in a GEMV at full
-/// precision, but with two or more rows in a GEMM that truncates both operands' mantissas
-/// to TF32's 10 bits. Matching MLX means picking `Tf32` exactly when MLX had more than one
-/// row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RouterMatmul {
-    /// Full F32 products, summed in the order of MLX's GEMV.
-    F32,
-    /// Weight mantissas truncated to 10 bits. The hidden states are BF16, which TF32 holds
-    /// exactly.
-    Tf32,
-}
-
 /// Scratch of [`Routing::moe_router_rows`] for chunks of up to `rows` rows.
 pub struct RouterRowsScratch {
     rows: usize,
@@ -411,11 +379,6 @@ impl RouterRowsScratch {
 /// CUDA entry points for expert routing and depth attention.
 #[derive(Debug)]
 pub struct Routing {
-    router_logits_2304: CudaFunction,
-    expert_routing_128_top8: CudaFunction,
-    depth_attention_2304: CudaFunction,
-    depth_attention_fused_2304: CudaFunction,
-    moe_router_2304: CudaFunction,
     moe_router_logits_rows_2304: CudaFunction,
     moe_router_logits_tc_rows_2304: CudaFunction,
     moe_router_route_rows_2304: CudaFunction,
@@ -581,11 +544,6 @@ impl Routing {
                 .collect::<Result<Vec<_>, _>>()
         };
         Ok(Self {
-            router_logits_2304: module.load_function("router_logits_2304")?,
-            expert_routing_128_top8: module.load_function("expert_routing_128_top8")?,
-            depth_attention_2304: module.load_function("depth_attention_2304")?,
-            depth_attention_fused_2304: module.load_function("depth_attention_fused_2304")?,
-            moe_router_2304: module.load_function("moe_router_2304")?,
             moe_router_logits_rows_2304: module.load_function("moe_router_logits_rows_2304")?,
             moe_router_logits_tc_rows_2304: module
                 .load_function("moe_router_logits_tc_rows_2304")?,
@@ -637,410 +595,9 @@ impl Routing {
         })
     }
 
-    /// Router logits `F32(hidden) @ weight.T` for BF16 `hidden` (`[rows, 2304]`) and the
-    /// F32 router weight (`[128, 2304]`) into `logits` (`[rows, 128]`).
-    pub fn router_logits(
-        &self,
-        stream: &CudaStream,
-        hidden: &CudaSlice<bf16>,
-        weight: &CudaSlice<f32>,
-        logits: &mut CudaSlice<f32>,
-        matmul: RouterMatmul,
-    ) -> anyhow::Result<()> {
-        ensure!(
-            weight.len() == EXPERTS * HIDDEN,
-            "weight has {} elements, expected {EXPERTS} x {HIDDEN}",
-            weight.len()
-        );
-        ensure!(
-            hidden.len().is_multiple_of(HIDDEN),
-            "hidden has {} elements, not a multiple of {HIDDEN}",
-            hidden.len()
-        );
-        let rows = hidden.len() / HIDDEN;
-        ensure!(
-            logits.len() == rows * EXPERTS,
-            "logits has {} elements, expected {rows} x {EXPERTS}",
-            logits.len()
-        );
-        let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(rows).context("too many rows")?,
-                EXPERTS as u32,
-                1,
-            ),
-            block_dim: (LOGITS_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let truncate_tf32 = i32::from(matmul == RouterMatmul::Tf32);
-        let mut launch = stream.launch_builder(&self.router_logits_2304);
-        launch
-            .arg(hidden)
-            .arg(weight)
-            .arg(logits)
-            .arg(&truncate_tf32);
-        // SAFETY: the arguments match `router_logits_2304(const bf16*, const float*, float*,
-        // int)`, and the checks above keep every row inside `hidden` and `logits`.
-        unsafe { launch.launch(config) }?;
-        Ok(())
-    }
-
-    /// Top-8 experts of each row of `logits` (`[rows, 128]`) by sigmoid score plus `bias`
-    /// (`[128]`), into `indices` and `weights` (both `[rows, 8]`). The weights are the
-    /// unbiased scores over their sum plus 1e-20, times `route_scale`. Experts come in
-    /// MLX's order: highest biased score first, ties to the lower index.
-    pub fn expert_routing(
-        &self,
-        stream: &CudaStream,
-        logits: &CudaSlice<f32>,
-        bias: &CudaSlice<f32>,
-        indices: &mut CudaSlice<i32>,
-        weights: &mut CudaSlice<f32>,
-        route_scale: f32,
-    ) -> anyhow::Result<()> {
-        self.expert_routing_pruned(
-            stream,
-            logits,
-            bias,
-            indices,
-            weights,
-            route_scale,
-            MoePruning::default(),
-        )
-    }
-
-    /// [`Self::expert_routing`] with optional dynamic top-k and probability-threshold
-    /// pruning.
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
-    pub fn expert_routing_pruned(
-        &self,
-        stream: &CudaStream,
-        logits: &CudaSlice<f32>,
-        bias: &CudaSlice<f32>,
-        indices: &mut CudaSlice<i32>,
-        weights: &mut CudaSlice<f32>,
-        route_scale: f32,
-        pruning: MoePruning,
-    ) -> anyhow::Result<()> {
-        let (max_k, min_k, threshold) = pruning.kernel_args()?;
-        ensure!(
-            bias.len() == EXPERTS,
-            "bias has {} elements, expected {EXPERTS}",
-            bias.len()
-        );
-        ensure!(
-            logits.len().is_multiple_of(EXPERTS),
-            "logits has {} elements, not a multiple of {EXPERTS}",
-            logits.len()
-        );
-        let rows = logits.len() / EXPERTS;
-        ensure!(
-            indices.len() == rows * TOP_K && weights.len() == rows * TOP_K,
-            "indices has {} and weights {} elements, expected {rows} x {TOP_K}",
-            indices.len(),
-            weights.len()
-        );
-        let rows = i32::try_from(rows).context("too many rows")?;
-        let rows_per_block = ROUTING_THREADS / 32;
-        let config = LaunchConfig {
-            grid_dim: (rows.unsigned_abs().div_ceil(rows_per_block), 1, 1),
-            block_dim: (ROUTING_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut launch = stream.launch_builder(&self.expert_routing_128_top8);
-        launch
-            .arg(logits)
-            .arg(bias)
-            .arg(indices)
-            .arg(weights)
-            .arg(&rows)
-            .arg(&route_scale)
-            .arg(&max_k)
-            .arg(&min_k)
-            .arg(&threshold);
-        // SAFETY: the arguments match `expert_routing_128_top8(const float*, const float*,
-        // int32_t*, float*, int, float, int, int, float)`, the kernel skips warps past
-        // `rows`, and the checks above keep every row inside the buffers.
-        unsafe { launch.launch(config) }?;
-        Ok(())
-    }
-
-    /// Depth attention: for each row, the `nq` F32 `queries` (`[nq, 2304]`) attend over
-    /// the `nb + 1` candidate states `blocks` (`[nb, rows, 2304]`) and `partial`
-    /// (`[rows, 2304]`) with scores scaled by `2304^-0.5`, into `out` (`[rows, nq, 2304]`).
-    pub fn depth_attention(
-        &self,
-        stream: &CudaStream,
-        blocks: &impl DeviceIn<f32>,
-        partial: &CudaSlice<f32>,
-        queries: &CudaSlice<f32>,
-        out: &mut impl DeviceOut<f32>,
-    ) -> anyhow::Result<()> {
-        let (blocks, mut out) = (blocks.view(), out.view_mut());
-        ensure!(
-            !partial.is_empty() && partial.len().is_multiple_of(HIDDEN),
-            "partial has {} elements, not a positive multiple of {HIDDEN}",
-            partial.len()
-        );
-        ensure!(
-            blocks.len().is_multiple_of(partial.len()),
-            "blocks has {} elements, not a multiple of partial's {}",
-            blocks.len(),
-            partial.len()
-        );
-        ensure!(
-            !queries.is_empty() && queries.len().is_multiple_of(HIDDEN),
-            "queries has {} elements, not a positive multiple of {HIDDEN}",
-            queries.len()
-        );
-        let rows = partial.len() / HIDDEN;
-        let nb = blocks.len() / partial.len();
-        let nq = queries.len() / HIDDEN;
-        ensure!(
-            out.len() == rows * nq * HIDDEN,
-            "out has {} elements, expected {rows} x {nq} x {HIDDEN}",
-            out.len()
-        );
-        // Metal computes the scale in F64 and passes it as F32; 1 / 48 rounds the same way.
-        let scale = (HIDDEN as f32).sqrt().recip();
-        let shared_floats = (nb + 1) * nq * (DEPTH_THREADS as usize / 32 + 1);
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(rows).context("too many rows")?, 1, 1),
-            block_dim: (DEPTH_THREADS, 1, 1),
-            shared_mem_bytes: u32::try_from(shared_floats * size_of::<f32>())
-                .context("too many candidates")?,
-        };
-        let nb = i32::try_from(nb).context("too many blocks")?;
-        let nq = i32::try_from(nq).context("too many queries")?;
-        let mut launch = stream.launch_builder(&self.depth_attention_2304);
-        launch
-            .arg(&blocks)
-            .arg(partial)
-            .arg(queries)
-            .arg(&mut out)
-            .arg(&nb)
-            .arg(&nq)
-            .arg(&scale);
-        // SAFETY: the arguments match `depth_attention_2304(const float*, const float*,
-        // const float*, float*, int, int, float)`, the checks above keep every row inside the
-        // buffers, and the dynamic shared memory holds the (nb + 1) * nq * 10 floats the
-        // kernel uses.
-        unsafe { launch.launch(config) }?;
-        Ok(())
-    }
-
-    /// Depth attention for one row, as [`Routing::depth_attention`] with `rows = 1`, with the
-    /// RMS norms around it fused in. Sums in the order of the separate kernels; the softmax
-    /// uses CUDA's `exp2f`.
-    ///
-    /// The `nb` rows of `blocks` (`[nb, 2304]`) and the `partial` row are the candidates;
-    /// `normed_partial` receives the partial as used. `out` receives the `nq` output rows
-    /// (`[nq, 2304]`). Each `dests[k]` receives output row `min(k, nq - 1)` after an RMS
-    /// norm, rounded to BF16.
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
-    pub fn depth_attention_fused(
-        &self,
-        stream: &CudaStream,
-        blocks: &impl DeviceIn<f32>,
-        partial: Partial<'_>,
-        mut normed_partial: Option<CudaViewMut<'_, f32>>,
-        queries: &CudaSlice<f32>,
-        mut out: Option<CudaViewMut<'_, f32>>,
-        mut dests: [Option<NormDest<'_>>; FUSED_DESTS],
-        eps: f32,
-    ) -> anyhow::Result<()> {
-        let blocks = blocks.view();
-        ensure!(
-            blocks.len().is_multiple_of(HIDDEN),
-            "blocks has {} elements, not a multiple of {HIDDEN}",
-            blocks.len()
-        );
-        let nb = blocks.len() / HIDDEN;
-        ensure!(
-            nb < FUSED_MAX_CANDIDATES,
-            "{nb} blocks; at most {} fit",
-            FUSED_MAX_CANDIDATES - 1
-        );
-        ensure!(
-            !queries.is_empty() && queries.len().is_multiple_of(HIDDEN),
-            "queries has {} elements, not a positive multiple of {HIDDEN}",
-            queries.len()
-        );
-        let nq = queries.len() / HIDDEN;
-        ensure!(
-            nq <= FUSED_MAX_QUERIES,
-            "{nq} queries; at most {FUSED_MAX_QUERIES} fit"
-        );
-        let (partial_f32, partial_bf16, normalize) = match partial {
-            Partial::Normalized(x) => (Some(x), None, 0i32),
-            Partial::F32(x) => (Some(x), None, 1),
-            Partial::Bf16(x) => (None, Some(x), 1),
-        };
-        let partial_len = partial_f32.as_ref().map_or_else(
-            || partial_bf16.as_ref().map_or(0, CudaView::len),
-            CudaView::len,
-        );
-        ensure!(
-            partial_len == HIDDEN,
-            "partial has {partial_len} elements, expected {HIDDEN}"
-        );
-        ensure!(
-            normed_partial.as_ref().is_none_or(|x| x.len() == HIDDEN),
-            "normed_partial must hold {HIDDEN} elements"
-        );
-        ensure!(
-            out.as_ref().is_none_or(|x| x.len() == nq * HIDDEN),
-            "out must hold {nq} x {HIDDEN} elements"
-        );
-        for dest in dests.iter().flatten() {
-            ensure!(
-                dest.out.len() == HIDDEN && dest.weight.is_none_or(|w| w.len() == HIDDEN),
-                "destinations and norm weights must hold {HIDDEN} elements"
-            );
-        }
-
-        let scale = (HIDDEN as f32).sqrt().recip();
-        let mut args = KernelArgs::default();
-        args.ptr(&blocks, stream)
-            .i32(i32::try_from(nb)?)
-            .opt(partial_f32.as_ref(), stream)
-            .opt(partial_bf16.as_ref(), stream)
-            .i32(normalize)
-            .opt_mut(normed_partial.as_mut(), stream)
-            .ptr(queries, stream)
-            .i32(i32::try_from(nq)?)
-            .opt_mut(out.as_mut(), stream);
-        for dest in &mut dests {
-            args.opt_mut(dest.as_mut().map(|d| &mut d.out), stream);
-        }
-        for dest in &dests {
-            args.opt(dest.as_ref().and_then(|d| d.weight), stream);
-        }
-        args.f32(eps).f32(scale);
-        let config = LaunchConfig {
-            grid_dim: (1, 1, 1),
-            block_dim: (DEPTH_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: the arguments match `depth_attention_fused_2304`'s signature, every non-null
-        // pointer comes from a live buffer of the length checked above, the kernel reads `nb`
-        // block rows and `nq` query rows, and it reads only the queries before `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.depth_attention_fused_2304, config) }
-    }
-
-    /// The MoE input norm and router for one row: `x_out = bf16(rms_norm(x) * norm_weight)`,
-    /// router logits from `x_out`, then the top-8 routing of [`Routing::expert_routing`].
-    /// The norm and logits sum in the order of the separate kernels; the scores use CUDA's
-    /// `expf` rather than an emulation of Apple's exp.
-    ///
-    /// `counter` must hold 0; the kernel leaves it at 0.
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
-    pub fn moe_router(
-        &self,
-        stream: &CudaStream,
-        x: &impl DeviceIn<f32>,
-        norm_weight: &CudaSlice<bf16>,
-        eps: f32,
-        router: &CudaSlice<f32>,
-        bias: &CudaSlice<f32>,
-        x_out: &mut CudaSlice<bf16>,
-        logits: &mut CudaSlice<f32>,
-        indices: &mut CudaSlice<i32>,
-        weights: &mut CudaSlice<f32>,
-        counter: &mut CudaSlice<u32>,
-        route_scale: f32,
-    ) -> anyhow::Result<()> {
-        self.moe_router_pruned(
-            stream,
-            x,
-            norm_weight,
-            eps,
-            router,
-            bias,
-            x_out,
-            logits,
-            indices,
-            weights,
-            counter,
-            route_scale,
-            MoePruning::default(),
-        )
-    }
-
-    /// [`Self::moe_router`] with optional dynamic top-k and probability-threshold pruning.
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
-    pub fn moe_router_pruned(
-        &self,
-        stream: &CudaStream,
-        x: &impl DeviceIn<f32>,
-        norm_weight: &CudaSlice<bf16>,
-        eps: f32,
-        router: &CudaSlice<f32>,
-        bias: &CudaSlice<f32>,
-        x_out: &mut CudaSlice<bf16>,
-        logits: &mut CudaSlice<f32>,
-        indices: &mut CudaSlice<i32>,
-        weights: &mut CudaSlice<f32>,
-        counter: &mut CudaSlice<u32>,
-        route_scale: f32,
-        pruning: MoePruning,
-    ) -> anyhow::Result<()> {
-        let (max_k, min_k, threshold) = pruning.kernel_args()?;
-        let x = x.view();
-        ensure!(
-            x.len() == HIDDEN,
-            "x has {} elements, expected {HIDDEN}",
-            x.len()
-        );
-        ensure!(
-            norm_weight.len() == HIDDEN && x_out.len() == HIDDEN,
-            "norm weight or x_out length"
-        );
-        ensure!(
-            router.len() == EXPERTS * HIDDEN,
-            "router has {} elements",
-            router.len()
-        );
-        ensure!(
-            bias.len() == EXPERTS && logits.len() == EXPERTS,
-            "bias or logits length"
-        );
-        ensure!(
-            indices.len() == TOP_K && weights.len() == TOP_K,
-            "indices or weights length"
-        );
-        ensure!(!counter.is_empty(), "counter is empty");
-        let config = LaunchConfig {
-            grid_dim: (ROUTER_BLOCKS, 1, 1),
-            block_dim: (ROUTER_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut args = KernelArgs::default();
-        args.ptr(&x, stream)
-            .ptr(norm_weight, stream)
-            .f32(eps)
-            .ptr(router, stream)
-            .ptr(bias, stream)
-            .ptr_mut(x_out, stream)
-            .ptr_mut(logits, stream)
-            .ptr_mut(indices, stream)
-            .ptr_mut(weights, stream)
-            .ptr_mut(counter, stream)
-            .f32(route_scale)
-            .i32(max_k)
-            .i32(min_k)
-            .f32(threshold);
-        // SAFETY: the arguments match `moe_router_2304(const float*, const bf16*, float,
-        // const float*, const float*, bf16*, float*, int32_t*, float*, unsigned*, float,
-        // int, int, float)`, every buffer has the length the kernel reads or writes, and it
-        // reads only weights before `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.moe_router_2304, config) }
-    }
-
-    /// Depth attention for decode, as [`Routing::depth_attention_fused`], summed in the
-    /// order of `depth_attention_step_2304` rather than the separate kernels'. `d.batch`
-    /// sets of queries attend over the same candidates in one launch. A
-    /// [`StepPartial::ConvResidual`] partial needs a batch of 1.
+    /// Depth attention for decode with fused RMS norms around it. `d.batch` sets of queries
+    /// attend over the same candidates in one launch. A [`StepPartial::ConvResidual`] partial
+    /// needs a batch of 1.
     pub fn depth_attention_step(
         &self,
         stream: &CudaStream,
@@ -1129,8 +686,7 @@ impl Routing {
     }
 
     /// Depth attention for the rows of a chunk, summed in the order of
-    /// `depth_attention_step_2304` (see [`Routing::depth_attention_step`]), so results
-    /// differ from [`Routing::depth_attention_fused`] by F32 rounding. A
+    /// `depth_attention_step_2304` (see [`Routing::depth_attention_step`]). A
     /// [`RowsPartial::ConvResidual`] partial also computes the post-attention conv and
     /// residual of each row.
     pub fn depth_attention_rows(
@@ -1614,9 +1170,9 @@ impl Routing {
         unsafe { args.launch_pdl(stream, &self.message_bank_combine_down_bf16, config) }
     }
 
-    /// The router for one BF16 row `x` that is already normalized: logits from `x`, then the
-    /// top-8 routing of [`Routing::moe_router`], in one launch of one 16-block cluster. The
-    /// logits sum in the order of [`Self::moe_router_step_rows`].
+    /// The router for one BF16 row `x` that is already normalized: logits from `x`, then
+    /// top-8 routing, in one launch of one 16-block cluster. The logits sum in the order of
+    /// [`Self::moe_router_step_rows`].
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
     pub fn moe_router_step(
         &self,
@@ -1858,12 +1414,11 @@ impl Routing {
         unsafe { args.launch_pdl(stream, &self.moe_router_step_rows_2304, config) }
     }
 
-    /// The router for each of the `rows` rows of a chunk from rows `x` (`[rows, 2304]`) that
-    /// are already normalized, as [`Routing::moe_router`] writes `x_out`: `logits`
-    /// `[rows, 128]`, `indices` and `weights` `[rows, 8]`, with `scratch` for at least
-    /// `rows` rows. The logits sum in their own order (a tiled matrix product split along
-    /// the inner dimension), so they differ from a single-row call's by F32 rounding; the
-    /// routing is [`Routing::moe_router`]'s.
+    /// The router for each of the `rows` rows of a chunk from BF16 rows `x` (`[rows, 2304]`)
+    /// that are already normalized: `logits` `[rows, 128]`, `indices` and `weights`
+    /// `[rows, 8]`, with `scratch` for at least `rows` rows. The logits sum in their own order
+    /// (a tiled matrix product split along the inner dimension), so they differ from a
+    /// single-row call's by F32 rounding.
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signatures")]
     pub fn moe_router_rows(
         &self,

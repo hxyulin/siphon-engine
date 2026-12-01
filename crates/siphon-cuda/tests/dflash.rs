@@ -1,13 +1,11 @@
-//! A drafter given with `--drafter` against a PyTorch reference, given the same target
-//! features: 2DSD's DFlash draft (`Draft::dflash`) against the 2DSD project's runner, or
-//! Inco AI's DFlash 2 drafter (`Draft::dflash2`) against `reference/dflash2.py`.
+//! Inco AI's DFlash 2 drafter (`Draft::dflash2`) given with `--drafter` against
+//! `reference/dflash2.py`, given the same target features.
 //!
-//! Needs the checkpoint the drafter was trained for (`SIPHON_MODEL`: the research
-//! checkpoint for 2DSD's draft, the official one for DFlash 2), the drafter's directory
-//! (`SIPHON_DFLASH`, see `DflashWeights` and `Dflash2Weights`) and a directory
-//! `SIPHON_DFLASH_REF` that holds `tokens.safetensors`, an I32 `tokens` tensor: a prompt
-//! and the target's greedy continuation. With `SIPHON_DFLASH_CONTINUE=N` the test appends
-//! N greedy tokens of plain decode to `tokens` first. About 20 GB of GPU memory:
+//! Needs the checkpoint (`SIPHON_MODEL`), the drafter's directory (`SIPHON_DFLASH`, see
+//! `Dflash2Weights`) and a directory `SIPHON_DFLASH_REF` that holds `tokens.safetensors`,
+//! an I32 `tokens` tensor: a prompt and the target's greedy continuation. With
+//! `SIPHON_DFLASH_CONTINUE=N` the test appends N greedy tokens of plain decode to `tokens`
+//! first. About 20 GB of GPU memory:
 //!
 //! ```sh
 //! SIPHON_MODEL=<model-dir> SIPHON_DFLASH=<draft-dir> SIPHON_DFLASH_REF=<dir> \
@@ -22,19 +20,16 @@
 //! every token of the text). It writes the drafts and confidences to
 //! `<dir>/siphon.safetensors`.
 //!
-//! A reference script runs the runner over `taps.safetensors` and writes
-//! `<dir>/reference.safetensors`: `ids` (I32 `[anchors, 7]`), `confidence` (F32) and
-//! `gap` (F32), the difference between the largest and the second-largest corrected logit
-//! (DFlash 2: capped selector score) at each draft. For DFlash 2:
+//! Run `reference/dflash2.py` over `taps.safetensors` to write `<dir>/reference.safetensors`:
+//! `ids` (I32 `[anchors, 7]`), `confidence` (F32), `gap` (F32, the difference between the
+//! largest and the second-largest capped selector score at each draft), and `kgap` (F32
+//! `[anchors, 7]`, how far the 16th logit of each draft row lies above the 17th: the
+//! selector picks among the top 16, and a tie at that boundary lets either token in):
 //!
 //! ```sh
 //! uv run --script reference/dflash2.py <dir>/taps.safetensors <drafter-dir> <model-dir> \
 //!     <dir>/reference.safetensors
 //! ```
-//!
-//! DFlash 2's reference also writes `kgap` (F32 `[anchors, 7]`), how far the 16th logit of
-//! each draft row lies above the 17th: the selector picks among the top 16, and a tie at
-//! that boundary lets either token in.
 //!
 //! When that file exists, the test compares the exact draft with it. In each round the
 //! drafts before the first difference must match; that difference must fall on a

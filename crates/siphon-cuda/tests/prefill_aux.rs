@@ -301,7 +301,7 @@ fn message_gate_rows_persistent_cluster_parity() -> anyhow::Result<()> {
 }
 
 /// 2-term BF16 tensor-core `moe_router_logits_tc_rows_2304` + warp bitonic
-/// `moe_router_route_rows_2304` match single-row `moe_router` across adaptive K-splits
+/// `moe_router_route_rows_2304` match single-row `moe_router_step` across adaptive K-splits
 /// (`rows = 64, 65, 512, 2048`), including exact tie-breaking on duplicated expert weights.
 #[test]
 fn moe_router_rows_tc_parity() -> anyhow::Result<()> {
@@ -351,22 +351,17 @@ fn moe_router_rows_tc_parity() -> anyhow::Result<()> {
             .filter(|&r| r < rows)
             .collect();
         for r in sample_rows {
-            // Reference logits via router_logits F32 + expert_routing directly on the same x_host.
+            // Reference logits and routing via single-row `moe_router_step` on the same x_host.
             let x_row_bf16 = stream.clone_htod(&x_host[r * HIDDEN..(r + 1) * HIDDEN])?;
             let mut ref_logits_dev = stream.alloc_zeros::<f32>(EXPERTS)?;
-            routing.router_logits(
+            let mut ref_idx_dev = stream.alloc_zeros::<i32>(TOP_K)?;
+            let mut ref_w_dev = stream.alloc_zeros::<f32>(TOP_K)?;
+            routing.moe_router_step(
                 stream,
                 &x_row_bf16,
                 &router,
-                &mut ref_logits_dev,
-                siphon_cuda::ops::routing::RouterMatmul::F32,
-            )?;
-            let mut ref_idx_dev = stream.alloc_zeros::<i32>(TOP_K)?;
-            let mut ref_w_dev = stream.alloc_zeros::<f32>(TOP_K)?;
-            routing.expert_routing(
-                stream,
-                &ref_logits_dev,
                 &bias,
+                &mut ref_logits_dev,
                 &mut ref_idx_dev,
                 &mut ref_w_dev,
                 8.0,

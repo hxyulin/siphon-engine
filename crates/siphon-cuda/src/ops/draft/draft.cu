@@ -235,10 +235,9 @@ draft_block_input(const int32_t* anchor, const __nv_bfloat16* __restrict__ embed
 
 namespace {
 
-// RoPE arithmetic of norm_rope_head, as `Rope` in src/ops/draft.rs.
-constexpr int kRopeF32 = 0;                         // F32 cosine and sine, F32 arithmetic
-[[maybe_unused]] constexpr int kRopeBf16Table = 1;  // BF16 cosine and sine, F32 arithmetic
-constexpr int kRopeBf16Ops = 2;                     // BF16 cosine and sine, every product and sum rounded
+// RoPE arithmetic of norm_rope_head, as `Rope` in src/ops/draft/mod.rs.
+constexpr int kRopeF32 = 0;      // F32 cosine and sine, F32 arithmetic
+constexpr int kRopeBf16Ops = 1;  // BF16 cosine and sine, every product and sum rounded
 
 // Stores x rounded to BF16, or for an E4M3 cache then rounded to the nearest E4M3 value,
 // ties to even, as the target's kv_append_fp8 rounds its BF16 keys and values.
@@ -249,11 +248,9 @@ __device__ __forceinline__ void put(uint8_t* out, float x) {
 
 // Per-head RMSNorm of the 128 values at `in` with `weight`, rounded to BF16, then NeoX
 // RoPE at `position`, written to `out`, which may equal `in`. A block of 64 threads:
-// thread i rotates elements i and i + 64. With kRopeBf16Table the cosine and sine are
-// rounded to BF16 first, as a BF16 RoPE table holds them (the 2DSD runner's DFlash
-// draft, and Transformers' Qwen3 rotary embedding it was trained with). kRopeBf16Ops
-// also rounds each product and the sum to BF16, as BF16 tensor arithmetic does
-// (SGLang's table_qk_norm_rope with a BF16 table, and Transformers in BF16).
+// thread i rotates elements i and i + 64. With kRopeBf16Ops the cosine, sine, each
+// product and the sum are rounded to BF16, as BF16 tensor arithmetic does (SGLang's
+// table_qk_norm_rope with a BF16 table, and Transformers in BF16).
 template <typename Out>
 __device__ void norm_rope_head(const __nv_bfloat16* in, Out* out, const __nv_bfloat16* weight,
                                const float* inv_freq, int32_t position, float eps,
@@ -272,11 +269,9 @@ __device__ void norm_rope_head(const __nv_bfloat16* in, Out* out, const __nv_bfl
     const float n2 = round_bf16(__fmul_rn(__fmul_rn(x2, inv), bf(weight[i + kHalf])));
     float sin_f, cos_f;
     sincosf(__fmul_rn(static_cast<float>(position), inv_freq[i]), &sin_f, &cos_f);
-    if (rope != kRopeF32) {
+    if (rope == kRopeBf16Ops) {
         sin_f = round_bf16(sin_f);
         cos_f = round_bf16(cos_f);
-    }
-    if (rope == kRopeBf16Ops) {
         put(out + i,
             __fsub_rn(round_bf16(__fmul_rn(n1, cos_f)), round_bf16(__fmul_rn(n2, sin_f))));
         put(out + i + kHalf,
@@ -1119,8 +1114,7 @@ __device__ __forceinline__ void attention_split(const __nv_bfloat16* q, const vo
 
 }  // namespace
 
-// attention_split with 3 query heads per KV head (the bundled draft and 2DSD's DFlash
-// draft).
+// attention_split with 3 query heads per KV head (the bundled draft).
 extern "C" __global__ void __launch_bounds__(kAttnThreads)
 draft_attention(const __nv_bfloat16* q, const void* cache_k, const void* cache_v, int32_t slots,
                 const int32_t* control, int32_t window, int32_t row_window, int32_t first,
@@ -1314,29 +1308,6 @@ extern "C" __global__ void draft_markov_context_input(const __nv_bfloat16* y,
     }
 }
 
-// One Markov gate: r = (context + bias) + raw (all F32 [768]: the step's [y; f] product,
-// the rnn_proj bias and the [state; w1] product). Reads the state from step_in[0:256],
-// replaces it with the new state, and writes the latent tanh(out) to latent (F32
-// [256]). Every operation rounds to BF16, as the reference's BF16 torch ops do.
-extern "C" __global__ void __launch_bounds__(kRank)
-draft_markov_gate(const float* raw, const float* context, const float* bias, float* step_in,
-                  float* latent) {
-    const int j = threadIdx.x;
-    float r[3];
-#pragma unroll
-    for (int part = 0; part < 3; ++part) {
-        const int c = part * kRank + j;
-        r[part] = round_bf16(__fadd_rn(__fadd_rn(context[c], bias[c]), raw[c]));
-    }
-    const float state = step_in[j];
-    const float sigma = round_bf16(__fdiv_rn(1.f, __fadd_rn(1.f, expf(-r[0]))));
-    const float keep = round_bf16(__fmul_rn(sigma, state));
-    const float update = round_bf16(__fmul_rn(round_bf16(__fsub_rn(1.f, sigma)),
-                                              round_bf16(tanhf(r[1]))));
-    step_in[j] = round_bf16(__fadd_rn(keep, update));
-    latent[j] = round_bf16(tanhf(r[2]));
-}
-
 // The Markov logits of one step and the first pass of their argmax. For column c below
 // vocab: bias = bf16(fold_bias[c] + acc[c]), where acc is the F32 product
 // fold_weight · latent, then logit = bf16(30 tanh(bf16(base[c] + bias) / 30)). Writes
@@ -1382,43 +1353,6 @@ draft_markov_logits(const __nv_bfloat16* base, const __nv_bfloat16* fold_bias, c
         partial_value[blockIdx.x] = best_value[0];
         partial_index[blockIdx.x] = best_index[0];
     }
-}
-
-// The second argmax pass: reduces `count` partials to the step's draft id, written to
-// *id, and puts that token's markov_w1 row into step_in[256:512] for the next step. One
-// block of 256 threads.
-extern "C" __global__ void __launch_bounds__(kRank)
-draft_markov_pick(const float* partial_value, const int32_t* partial_index, int32_t count,
-                  int32_t* id, const __nv_bfloat16* w1, float* step_in) {
-    __shared__ float best_value[kRank];
-    __shared__ int32_t best_index[kRank];
-    float value = -INFINITY;
-    int32_t index = INT32_MAX;
-    for (int i = threadIdx.x; i < count; i += kRank) {
-        if (better(partial_value[i], partial_index[i], value, index)) {
-            value = partial_value[i];
-            index = partial_index[i];
-        }
-    }
-    best_value[threadIdx.x] = value;
-    best_index[threadIdx.x] = index;
-    __syncthreads();
-    for (int stride = kRank / 2; stride > 0; stride /= 2) {
-        if (threadIdx.x < stride) {
-            const int o = threadIdx.x + stride;
-            if (better(best_value[o], best_index[o], best_value[threadIdx.x],
-                       best_index[threadIdx.x])) {
-                best_value[threadIdx.x] = best_value[o];
-                best_index[threadIdx.x] = best_index[o];
-            }
-        }
-        __syncthreads();
-    }
-    const int32_t token = best_index[0] == INT32_MAX ? 0 : best_index[0];
-    if (threadIdx.x == 0) {
-        *id = token;
-    }
-    step_in[kRank + threadIdx.x] = bf(w1[size_t(token) * kRank + threadIdx.x]);
 }
 
 namespace {
@@ -1815,69 +1749,6 @@ __device__ __forceinline__ void block_partial_max(float v, float* shared, float*
 }
 
 }  // namespace
-
-static_assert(kRank == kRowThreads, "draft_dflash_step: one thread per Markov rank");
-
-// One step of a DFlash draft's vanilla Markov head, or with step == steps only the last
-// pick. Picks the previous token: the anchor (control[2]) at step 0, otherwise the argmax
-// of `count` partials from draft_markov_fold_raw, written to ids[step - 1]. Below `steps`
-// it then writes latent = w1[token] widened to F32, and confidence[step], the confidence
-// head's acceptance probability of the draft this step picks: sigmoid(bf16(bf16(conf_w ·
-// [y[step + 1]; w1[token]]) + conf_b)), as the 2DSD runner rounds it. A token outside
-// [0, vocab) has a zero embedding. One block of 256 threads.
-extern "C" __global__ void __launch_bounds__(kRowThreads)
-draft_dflash_step(int32_t step, int32_t steps, const float* partial_value,
-                  const int32_t* partial_index, int32_t count, const int32_t* control,
-                  int32_t* ids, const __nv_bfloat16* w1, int32_t vocab, const __nv_bfloat16* y,
-                  const __nv_bfloat16* conf_w, float conf_b, float* latent, float* confidence) {
-    __shared__ int32_t picked;
-    pdl_trigger();
-    pdl_wait();
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (warp == 0) {
-        int32_t token;
-        if (step == 0) {
-            token = control[2];
-        } else {
-            float value = -INFINITY;
-            int32_t index = INT32_MAX;
-            for (int i = lane; i < count; i += 32) {
-                if (better(partial_value[i], partial_index[i], value, index)) {
-                    value = partial_value[i];
-                    index = partial_index[i];
-                }
-            }
-            warp_best(value, index);
-            token = index == INT32_MAX ? 0 : index;
-        }
-        if (lane == 0) {
-            picked = token >= 0 && token < vocab ? token : -1;
-            if (step > 0) {
-                ids[step - 1] = token;
-            }
-        }
-    }
-    __syncthreads();
-    if (step >= steps) {
-        return;
-    }
-    const int32_t token = picked;
-    const int t = threadIdx.x;
-    const float e = token >= 0 ? bf(w1[size_t(token) * kRank + t]) : 0.f;
-    latent[t] = e;
-    const __nv_bfloat16* row = y + size_t(step + 1) * kHidden;
-    float acc = 0.f;
-#pragma unroll
-    for (int i = 0; i < kRowVec; ++i) {
-        const int c = t + i * kRowThreads;
-        acc = fmaf(bf(row[c]), bf(conf_w[c]), acc);
-    }
-    acc = fmaf(e, bf(conf_w[kHidden + t]), acc);
-    const float logit = round_bf16(__fadd_rn(round_bf16(block_sum(acc)), conf_b));
-    if (t == 0) {
-        confidence[step] = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-logit)));
-    }
-}
 
 // One Markov step, or with step == steps only the last pick. Picks the previous step's
 // token: the anchor (control[2]) at step 0, otherwise the argmax of `count` partials
@@ -2384,20 +2255,21 @@ __device__ void fold_partial(float value, int32_t index, float* best_value, int3
 
 }  // namespace
 
-namespace {
-
-// The body of draft_markov_fold_any and draft_markov_fold_raw. Without kCapped the logit
-// is the uncapped bf16(base[n] + bf16(fold_bias[n] + acc)) and the sums stay zero.
-template <bool kCapped>
-__device__ __forceinline__ void fold_any(const void* weight, const float* scale,
-                                         const __nv_bfloat16* fold_bias,
-                                         const __nv_bfloat16* base, const float* latent,
-                                         int32_t rows, const int32_t* count,
-                                         const int32_t* map, float softcap,
-                                         float* partial_value, int32_t* partial_index,
-                                         float* partial_sum, const race::DraftRace* race,
-                                         const int32_t* control, int32_t step,
-                                         float* partial_peak) {
+// One Markov step's logits and the first pass of their argmax over head rows that are
+// FP8, a shortlist, or both: row n's fold product is sum_j w[n, j] latent[j], times
+// scale[n] when the weights are E4M3 (`scale` not null), else BF16. Then logit =
+// bf16(cap tanh(bf16(base[n] + bf16(fold_bias[n] + acc)) / cap)). The rows are
+// `rows` or, with `count` not null, *count; row n stands for token map[n], or n without
+// a map. Each block writes its best (value, token) pair and its sum of exp(logit - cap)
+// to the partials. When the request samples (`race`, as draft_markov_fold), the values
+// are noisy scores of the tokens, and each block's largest logit goes to partial_peak.
+extern "C" __global__ void __launch_bounds__(kFoldWarps * 32)
+draft_markov_fold_any(const void* weight, const float* scale, const __nv_bfloat16* fold_bias,
+                      const __nv_bfloat16* base, const float* latent, int32_t rows,
+                      const int32_t* count, const int32_t* map, float softcap,
+                      float* partial_value, int32_t* partial_index, float* partial_sum,
+                      const race::DraftRace* race, const int32_t* control, int32_t step,
+                      float* partial_peak) {
     __shared__ __align__(16) float z[kRank];
     __shared__ float warp_sums[kFoldWarps];
     __shared__ float warp_peaks[kFoldWarps];
@@ -2475,12 +2347,9 @@ __device__ __forceinline__ void fold_any(const void* weight, const float* scale,
             }
             const float bias = round_bf16(__fadd_rn(bf(fold_bias[n]), mine));
             const float total = round_bf16(__fadd_rn(bf(base[n]), bias));
-            float logit = total;
-            if constexpr (kCapped) {
-                logit = step_logit(total, softcap);
-                sum += r.weight(logit, softcap);
-                peak = fmaxf(peak, logit);
-            }
+            const float logit = step_logit(total, softcap);
+            sum += r.weight(logit, softcap);
+            peak = fmaxf(peak, logit);
             const int32_t token = map != nullptr ? map[n] : n;
             const float score = r.score(logit, token, value);
             if (better(score, token, value, index)) {
@@ -2494,41 +2363,6 @@ __device__ __forceinline__ void fold_any(const void* weight, const float* scale,
         block_partial_max(peak, warp_peaks, partial_peak);
     }
     fold_partial(value, index, best_value, best_index, partial_value, partial_index);
-}
-
-}  // namespace
-
-// One Markov step's logits and the first pass of their argmax over head rows that are
-// FP8, a shortlist, or both: row n's fold product is sum_j w[n, j] latent[j], times
-// scale[n] when the weights are E4M3 (`scale` not null), else BF16. Then logit =
-// bf16(cap tanh(bf16(base[n] + bf16(fold_bias[n] + acc)) / cap)). The rows are
-// `rows` or, with `count` not null, *count; row n stands for token map[n], or n without
-// a map. Each block writes its best (value, token) pair and its sum of exp(logit - cap)
-// to the partials. When the request samples (`race`, as draft_markov_fold), the values
-// are noisy scores of the tokens, and each block's largest logit goes to partial_peak.
-extern "C" __global__ void __launch_bounds__(kFoldWarps * 32)
-draft_markov_fold_any(const void* weight, const float* scale, const __nv_bfloat16* fold_bias,
-                      const __nv_bfloat16* base, const float* latent, int32_t rows,
-                      const int32_t* count, const int32_t* map, float softcap,
-                      float* partial_value, int32_t* partial_index, float* partial_sum,
-                      const race::DraftRace* race, const int32_t* control, int32_t step,
-                      float* partial_peak) {
-    fold_any<true>(weight, scale, fold_bias, base, latent, rows, count, map, softcap,
-                   partial_value, partial_index, partial_sum, race, control, step,
-                   partial_peak);
-}
-
-// draft_markov_fold_any without the softcap, for a head whose argmax reads the uncapped
-// logits (the 2DSD runner's DSpark drafts): logit = bf16(base[n] + bf16(fold_bias[n] +
-// acc)). The softcap is monotone, but in BF16 it maps neighbouring logits to one value,
-// which changes the first-index tie-break. The partial sums are zero.
-extern "C" __global__ void __launch_bounds__(kFoldWarps * 32)
-draft_markov_fold_raw(const void* weight, const float* scale, const __nv_bfloat16* fold_bias,
-                      const __nv_bfloat16* base, const float* latent, int32_t rows,
-                      const int32_t* count, const int32_t* map, float* partial_value,
-                      int32_t* partial_index, float* partial_sum) {
-    fold_any<false>(weight, scale, fold_bias, base, latent, rows, count, map, 1.f,
-                    partial_value, partial_index, partial_sum, nullptr, nullptr, 0, nullptr);
 }
 
 // ---------------------------------------------------------------------------------------

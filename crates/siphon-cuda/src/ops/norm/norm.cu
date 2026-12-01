@@ -137,35 +137,13 @@ rms_norm_bf16_2304(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfl
     store_bf16x4(out + offset, v);
 }
 
-// Weighted RMSNorm of F32 rows with a BF16 weight, written as BF16. MLX
-// promotes the weight to F32 and returns F32 (`x * inv_rms`, then `* weight`,
-// each rounded to F32); every caller then casts to BF16, which happens here.
-extern "C" __global__ void __launch_bounds__(kRowThreads)
-rms_norm_f32_2304(const float* x, const __nv_bfloat16* weight, __nv_bfloat16* out, float eps) {
-    const size_t offset = size_t(blockIdx.x) * kHidden + threadIdx.x * kVec;
-    float v[kVec];
-    load_f32x4(x + offset, v);
-    const float scale = inv_rms(row_sum_squares(v), kHidden, eps);
-    float w[kVec];
-    load_bf16x4(weight + threadIdx.x * kVec, w);
-#pragma unroll
-    for (int i = 0; i < kVec; ++i) {
-        v[i] = (v[i] * scale) * w[i];
-    }
-    store_bf16x4(out + offset, v);
-}
-
-namespace {
-
-// Fused weighted RMSNorm -> MXFP8 / NVFP4 quantization for 2304-wide rows. Rounds each
+// Fused weighted RMSNorm -> MXFP8 / NVFP4 quantization for 2304-wide BF16 rows. Rounds each
 // normalized value to BF16 first (optionally storing `out` if non-null), then quantizes
 // directly from registers bit-for-bit with `quantize_rows_{mxfp8_dense,mxfp8,fp8,nvfp4}`.
-template <bool kF32>
-__device__ __forceinline__ void rms_norm_quant_2304(const void* x,
-                                                    const __nv_bfloat16* __restrict__ weight,
-                                                    __nv_bfloat16* out, uint8_t* q_values,
-                                                    uint8_t* q_scales, float* q_outer, int q_mode,
-                                                    float eps) {
+extern "C" __global__ void __launch_bounds__(kRowThreads)
+rms_norm_quant_bf16_2304(const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ weight,
+                         __nv_bfloat16* out, uint8_t* q_values, uint8_t* q_scales, float* q_outer,
+                         int q_mode, float eps) {
     pdl_trigger();
     pdl_wait();
     const int t = threadIdx.x;
@@ -174,11 +152,7 @@ __device__ __forceinline__ void rms_norm_quant_2304(const void* x,
     const size_t row = blockIdx.x;
     const size_t offset = row * kHidden + t * kVec;
     float v[kVec];
-    if constexpr (kF32) {
-        load_f32x4(reinterpret_cast<const float*>(x) + offset, v);
-    } else {
-        load_bf16x4(reinterpret_cast<const __nv_bfloat16*>(x) + offset, v);
-    }
+    load_bf16x4(x + offset, v);
     const float scale = inv_rms(row_sum_squares(v), kHidden, eps);
     float w[kVec];
     load_bf16x4(weight + t * kVec, w);
@@ -187,8 +161,7 @@ __device__ __forceinline__ void rms_norm_quant_2304(const void* x,
     float q[kVec];
 #pragma unroll
     for (int i = 0; i < kVec; ++i) {
-        const float y = kF32 ? ((v[i] * scale) * w[i])
-                             : (__bfloat162float(__float2bfloat16(v[i] * scale)) * w[i]);
+        const float y = __bfloat162float(__float2bfloat16(v[i] * scale)) * w[i];
         vals[i] = __float2bfloat16(y);
         q[i] = __bfloat162float(vals[i]);
     }
@@ -246,36 +219,7 @@ __device__ __forceinline__ void rms_norm_quant_2304(const void* x,
     }
 }
 
-}  // namespace
-
-extern "C" __global__ void __launch_bounds__(kRowThreads)
-rms_norm_quant_bf16_2304(const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ weight,
-                         __nv_bfloat16* out, uint8_t* q_values, uint8_t* q_scales, float* q_outer,
-                         int q_mode, float eps) {
-    rms_norm_quant_2304<false>(x, weight, out, q_values, q_scales, q_outer, q_mode, eps);
-}
-
-extern "C" __global__ void __launch_bounds__(kRowThreads)
-rms_norm_quant_f32_2304(const float* x, const __nv_bfloat16* __restrict__ weight,
-                        __nv_bfloat16* out, uint8_t* q_values, uint8_t* q_scales, float* q_outer,
-                        int q_mode, float eps) {
-    rms_norm_quant_2304<true>(x, weight, out, q_values, q_scales, q_outer, q_mode, eps);
-}
-
-// Unweighted RMSNorm of F32 rows.
-extern "C" __global__ void __launch_bounds__(kRowThreads)
-unweighted_rms_norm_f32_2304(const float* x, float* out, float eps) {
-    const size_t offset = size_t(blockIdx.x) * kHidden + threadIdx.x * kVec;
-    float v[kVec];
-    load_f32x4(x + offset, v);
-    const float scale = inv_rms(row_sum_squares(v), kHidden, eps);
-    *reinterpret_cast<float4*>(out + offset) =
-        make_float4(v[0] * scale, v[1] * scale, v[2] * scale, v[3] * scale);
-}
-
 // Unweighted RMSNorm of BF16 rows, written as F32: `unweighted_rms_norm(x.astype(float32))`.
-// Widening is exact, so this equals cast_bf16_to_f32 followed by
-// unweighted_rms_norm_f32_2304 bit for bit.
 extern "C" __global__ void __launch_bounds__(kRowThreads)
 unweighted_rms_norm_bf16_f32_2304(const __nv_bfloat16* x, float* out, float eps) {
     pdl_trigger();
@@ -305,21 +249,12 @@ unweighted_rms_norm_bf16_bf16_2304(const __nv_bfloat16* x, __nv_bfloat16* out, f
     store_bf16x4(out + offset, v);
 }
 
-// Unweighted RMSNorm of each 128-wide BF16 head, computed in F32. One warp per
-// head. MLX uses a single simdgroup for rows of 128, so its second `simd_sum`
-// adds only zeros and is skipped here.
-extern "C" __global__ void __launch_bounds__(32)
-unweighted_rms_norm_bf16_128(const __nv_bfloat16* x, __nv_bfloat16* out, float eps) {
-    const size_t offset = size_t(blockIdx.x) * kHeadDim + threadIdx.x * kVec;
-    float v[kVec];
-    load_bf16x4(x + offset, v);
-    const float scale = inv_rms(warp_sum(fma_sum_squares(v)), kHeadDim, eps);
-#pragma unroll
-    for (int i = 0; i < kVec; ++i) {
-        v[i] *= scale;
-    }
-    store_bf16x4(out + offset, v);
-}
+// ---------------------------------------------------------------------------
+// Fused multi-row attention post-processing kernels. They keep MLX's summation
+// order, differing from double-precision rsqrt only by at most one float ulp.
+// ---------------------------------------------------------------------------
+
+#include "conv_step.cuh"
 
 namespace {
 
@@ -329,96 +264,12 @@ __device__ float l2_clip_factor(float sum_squares, float threshold) {
     return fminf(__fdiv_rn(threshold, __fadd_rn(norm, 1e-6f)), 1.f);
 }
 
-}  // namespace
-
-// L2 clip of each 128-wide BF16 head. One warp per head. `scale` is
-// `[heads, 128]`, or null for an unscaled clip; multiplying by MLX's scalar
-// 1.0 is exact, so null skips the multiply.
-extern "C" __global__ void __launch_bounds__(32)
-l2_clip_bf16_128(const __nv_bfloat16* x, const __nv_bfloat16* scale, __nv_bfloat16* out, int heads,
-                 float threshold) {
-    const size_t offset = size_t(blockIdx.x) * kHeadDim + threadIdx.x * kVec;
-    float s[kVec];
-    load_bf16x4(x + offset, s);
-    if (scale != nullptr) {
-        float sc[kVec];
-        load_bf16x4(scale + (blockIdx.x % unsigned(heads)) * kHeadDim + threadIdx.x * kVec, sc);
-#pragma unroll
-        for (int i = 0; i < kVec; ++i) {
-            s[i] = __fmul_rn(s[i], sc[i]);
-        }
-    }
-    float acc = 0.f;
-#pragma unroll
-    for (int i = 0; i < kVec; ++i) {
-        acc = __fadd_rn(acc, __fmul_rn(s[i], s[i]));
-    }
-    const float factor = l2_clip_factor(warp_sum(acc), threshold);
-#pragma unroll
-    for (int i = 0; i < kVec; ++i) {
-        s[i] = __fmul_rn(s[i], factor);
-    }
-    store_bf16x4(out + offset, s);
-}
-
-// L2 clip of each 16-wide BF16 head (the relative-position states). One thread
-// per head, summing in order as MLX's `row_reduce_small` does. `scale` is
-// `[heads, 16]`, or null for an unscaled clip.
-extern "C" __global__ void __launch_bounds__(128)
-l2_clip_bf16_16(const __nv_bfloat16* x, const __nv_bfloat16* scale, __nv_bfloat16* out, int heads,
-                float threshold, unsigned total_heads) {
-    constexpr int kDim = 16;
-    const unsigned head = blockIdx.x * blockDim.x + threadIdx.x;
-    if (head >= total_heads) {
-        return;
-    }
-    float s[kDim];
-#pragma unroll
-    for (int i = 0; i < kDim; i += kVec) {
-        float part[kVec];
-        load_bf16x4(x + size_t(head) * kDim + i, part);
-        float sc[kVec] = {1.f, 1.f, 1.f, 1.f};
-        if (scale != nullptr) {
-            load_bf16x4(scale + (head % unsigned(heads)) * kDim + i, sc);
-        }
-#pragma unroll
-        for (int j = 0; j < kVec; ++j) {
-            s[i + j] = __fmul_rn(part[j], sc[j]);
-        }
-    }
-    float acc = 0.f;
-#pragma unroll
-    for (int i = 0; i < kDim; ++i) {
-        acc = __fadd_rn(acc, __fmul_rn(s[i], s[i]));
-    }
-    const float factor = l2_clip_factor(acc, threshold);
-#pragma unroll
-    for (int i = 0; i < kDim; i += kVec) {
-        float part[kVec];
-#pragma unroll
-        for (int j = 0; j < kVec; ++j) {
-            part[j] = __fmul_rn(s[i + j], factor);
-        }
-        store_bf16x4(out + size_t(head) * kDim + i, part);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Fused decode kernel. It keeps the summation order of the separate kernels, so
-// its results differ from theirs only where rsqrt rounds differently.
-// ---------------------------------------------------------------------------
-
-#include "conv_step.cuh"
-
-namespace {
-
 constexpr int kKvHeads = 8;
 constexpr int kKvDims = kKvHeads * kHeadDim;
 constexpr int kQHeads = 24;
 constexpr int kRelDim = 16;
-// Blocks of 4 warps, one head per warp and 4 consecutive elements per lane as in the
-// separate kernels: keys, values and queries, then one block whose first 24 threads
-// each clip one relative-position head.
+// Blocks of 4 warps, one head per warp and 4 consecutive elements per lane:
+// keys, values and queries, then one block whose threads clip relative-position heads.
 constexpr int kPostThreads = 128;
 constexpr int kHeadsPerBlock = kPostThreads / 32;
 constexpr int kKBlock0 = 0;
@@ -436,14 +287,14 @@ __device__ float inv_rms_f32(float sum_squares, int n, float eps) {
 #endif
 }
 
-// The `FullAttention` query scale for the row at `position`, as log_scale_bf16 computes it.
+// The `FullAttention` query scale for the row at `position`.
 __device__ float log_scale_tau(uint32_t position, float alpha, float n_floor) {
     const float pos = float(position);
     const float ratio = fmaxf(__fdiv_rn(__fadd_rn(pos, 1.f), n_floor), 1.f);
     return __fadd_rn(1.f, __fmul_rn(alpha, __logf(ratio)));
 }
 
-// l2_clip_bf16_128's sum for one head: each lane adds its 4 rounded squares, then a
+// Sum of squares for one 128-wide head: each lane adds its 4 rounded squares, then a
 // warp_sum.
 __device__ float l2_sum_128(const float (&v)[kVec]) {
     float acc = 0.f;
@@ -453,182 +304,6 @@ __device__ float l2_sum_128(const float (&v)[kVec]) {
     }
     return warp_sum(acc);
 }
-
-}  // namespace
-
-// Everything between attention's projections and its KV append for one row:
-// - keys: short conv (static, or dynamic when k_dynamic is not null), then the L2 clip;
-// - values: the same conv, then the unweighted RMS norm of each head;
-// - queries and relative-position states: the scaled L2 clip, then, with log_scale set,
-//   the `FullAttention` position scale.
-// Each step rounds to BF16 where the separate kernels do.
-//
-// With kRows, the row is row `row` of a chunk: every per-row pointer is the chunk's,
-// the convs read the chunk's earlier rows and leave the state alone, and the row sits
-// at position `position`. Without it, the row is the only one and the convs update the
-// state.
-namespace {
-
-template <bool kRows>
-__device__ __forceinline__ void
-attention_post_row(const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
-                   const __nv_bfloat16* __restrict__ k_weight, const __nv_bfloat16* __restrict__ v_weight,
-                   const __nv_bfloat16* k_dynamic, const __nv_bfloat16* v_dynamic,
-                   const float* __restrict__ k_static, const float* __restrict__ v_static,
-                   float* k_state, float* v_state,
-                   const __nv_bfloat16* q_raw, const __nv_bfloat16* __restrict__ q_scale,
-                   const __nv_bfloat16* r_raw, const __nv_bfloat16* __restrict__ r_scale,
-                   __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v,
-                   __nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ r, int row,
-                   uint32_t position, int log_scale, float alpha, float n_floor, float qk_threshold,
-                   float rel_threshold, float eps) {
-    if constexpr (kRows) {
-        k += size_t(row) * kKvDims;
-        v += size_t(row) * kKvDims;
-        q_raw += size_t(row) * kQHeads * kHeadDim;
-        q += size_t(row) * kQHeads * kHeadDim;
-        r_raw += size_t(row) * kQHeads * kRelDim;
-        r += size_t(row) * kQHeads * kRelDim;
-        if (k_dynamic != nullptr) {
-            k_dynamic += size_t(row) * kKvHeads * conv_step::kKernel;
-            v_dynamic += size_t(row) * kKvHeads * conv_step::kKernel;
-        }
-    }
-    const int b = blockIdx.x;
-    const int head_in_block = threadIdx.x / 32;
-    const int lane = threadIdx.x % 32;
-    if (b < kQBlock0) {
-        const bool is_k = b < kVBlock0;
-        const int head = (is_k ? b - kKBlock0 : b - kVBlock0) * kHeadsPerBlock + head_in_block;
-        const int c0 = head * kHeadDim + lane * kVec;
-        float* state = is_k ? k_state : v_state;
-        const __nv_bfloat16* dynamic = is_k ? k_dynamic : v_dynamic;
-        float y[kVec];
-        if constexpr (kRows) {
-#pragma unroll
-            for (int i = 0; i < kVec; ++i) {
-                const int c = c0 + i;
-                float win[conv_step::kKernel];
-                conv_step::load_window(is_k ? k_raw : v_raw, state, c, kKvDims, row, win);
-                const __nv_bfloat16 conv =
-                    dynamic != nullptr
-                        ? conv_step::dynamic_conv_window(win, dynamic + head * conv_step::kKernel,
-                                                         is_k ? k_static : v_static, c, kKvDims)
-                        : conv_step::short_conv_window(win, is_k ? k_weight : v_weight, c);
-                y[i] = __bfloat162float(conv);
-            }
-        } else {
-            float x[kVec];
-            load_bf16x4((is_k ? k_raw : v_raw) + c0, x);
-#pragma unroll
-            for (int i = 0; i < kVec; ++i) {
-                const int c = c0 + i;
-                const __nv_bfloat16 conv =
-                    dynamic != nullptr
-                        ? conv_step::dynamic_conv(x[i], dynamic + head * conv_step::kKernel,
-                                                  is_k ? k_static : v_static, state, c, kKvDims)
-                        : conv_step::short_conv(x[i], is_k ? k_weight : v_weight, state, c, kKvDims);
-                y[i] = __bfloat162float(conv);
-            }
-        }
-        if (is_k) {
-            const float factor = l2_clip_factor(l2_sum_128(y), qk_threshold);
-#pragma unroll
-            for (int i = 0; i < kVec; ++i) {
-                y[i] = __fmul_rn(y[i], factor);
-            }
-            store_bf16x4(k + c0, y);
-        } else {
-            const float scale = inv_rms_f32(warp_sum(fma_sum_squares(y)), kHeadDim, eps);
-#pragma unroll
-            for (int i = 0; i < kVec; ++i) {
-                y[i] *= scale;
-            }
-            store_bf16x4(v + c0, y);
-        }
-        return;
-    }
-    const float tau = log_scale ? log_scale_tau(position, alpha, n_floor) : 1.f;
-    // bf16(x * tau) as log_scale_bf16 does it, or x unchanged.
-    const auto scaled = [&](float x) {
-        return log_scale ? __bfloat162float(__float2bfloat16(__fmul_rn(x, tau))) : x;
-    };
-    if (b < kRBlock) {
-        const int head = (b - kQBlock0) * kHeadsPerBlock + head_in_block;
-        const int c0 = head * kHeadDim + lane * kVec;
-        float s[kVec];
-        float sc[kVec];
-        load_bf16x4(q_raw + c0, s);
-        load_bf16x4(q_scale + c0, sc);
-#pragma unroll
-        for (int i = 0; i < kVec; ++i) {
-            s[i] = __fmul_rn(s[i], sc[i]);
-        }
-        const float factor = l2_clip_factor(l2_sum_128(s), qk_threshold);
-#pragma unroll
-        for (int i = 0; i < kVec; ++i) {
-            s[i] = scaled(__bfloat162float(__float2bfloat16(__fmul_rn(s[i], factor))));
-        }
-        store_bf16x4(q + c0, s);
-        return;
-    }
-    // Relative-position heads: one thread each, summing in order as l2_clip_bf16_16 does.
-    const int head = threadIdx.x;
-    if (head >= kQHeads) {
-        return;
-    }
-    float s[kRelDim];
-#pragma unroll
-    for (int i = 0; i < kRelDim; i += kVec) {
-        float part[kVec];
-        float sc[kVec];
-        load_bf16x4(r_raw + head * kRelDim + i, part);
-        load_bf16x4(r_scale + head * kRelDim + i, sc);
-#pragma unroll
-        for (int j = 0; j < kVec; ++j) {
-            s[i + j] = __fmul_rn(part[j], sc[j]);
-        }
-    }
-    float acc = 0.f;
-#pragma unroll
-    for (int i = 0; i < kRelDim; ++i) {
-        acc = __fadd_rn(acc, __fmul_rn(s[i], s[i]));
-    }
-    const float factor = l2_clip_factor(acc, rel_threshold);
-#pragma unroll
-    for (int i = 0; i < kRelDim; i += kVec) {
-        float part[kVec];
-#pragma unroll
-        for (int j = 0; j < kVec; ++j) {
-            part[j] = scaled(__bfloat162float(__float2bfloat16(__fmul_rn(s[i + j], factor))));
-        }
-        store_bf16x4(r + head * kRelDim + i, part);
-    }
-}
-
-}  // namespace
-
-extern "C" __global__ void __launch_bounds__(kPostThreads)
-attention_post_bf16(const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
-                    const __nv_bfloat16* __restrict__ k_weight, const __nv_bfloat16* __restrict__ v_weight,
-                    const __nv_bfloat16* k_dynamic, const __nv_bfloat16* v_dynamic,
-                    const float* __restrict__ k_static, const float* __restrict__ v_static,
-                    float* k_state, float* v_state,
-                    const __nv_bfloat16* q_raw, const __nv_bfloat16* __restrict__ q_scale,
-                    const __nv_bfloat16* r_raw, const __nv_bfloat16* __restrict__ r_scale,
-                    __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v,
-                    __nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ r,
-                    const uint32_t* position, int log_scale, float alpha, float n_floor,
-                    float qk_threshold, float rel_threshold, float eps) {
-    pdl_trigger();
-    pdl_wait();
-    attention_post_row<false>(k_raw, v_raw, k_weight, v_weight, k_dynamic, v_dynamic, k_static, v_static,
-                              k_state, v_state, q_raw, q_scale, r_raw, r_scale, k, v, q, r, 0,
-                              log_scale ? *position : 0u, log_scale, alpha, n_floor, qk_threshold,
-                              rel_threshold, eps);
-}
-
-namespace {
 
 // Blocks per row of attention_post_rows_bf16 that compute the relative bias, and the heads
 // each one takes.

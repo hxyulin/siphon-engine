@@ -9,9 +9,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, LaunchConfig,
-    PushKernelArg as _,
 };
-use half::{bf16, f16};
+use half::bf16;
 
 use crate::{
     gpu::{Cubins, DeviceIn, DeviceOut, KernelArgs, cubin},
@@ -30,8 +29,6 @@ const KERNEL: usize = 4;
 const STATE_ROWS: usize = KERNEL - 1;
 /// Channel width of the K/V projections that use the dynamic convolution.
 const DYNAMIC_DIMS: usize = 1024;
-/// Heads that each get their own dynamic taps.
-const DYNAMIC_HEADS: usize = 8;
 /// Threads per block; each thread owns one channel.
 const BLOCK: u32 = 256;
 /// Rows per block of `moe_conv_residual_rows_packed_2304`, and its threads and columns.
@@ -76,14 +73,9 @@ fn check_hidden_conv(weight: &CudaSlice<bf16>, state: &CudaSlice<f32>) -> anyhow
 
 #[derive(Debug)]
 pub struct Conv {
-    short_conv_bf16: CudaFunction,
-    dynamic_short_conv_bf16: CudaFunction,
-    short_conv_residual_2304: CudaFunction,
     moe_conv_residual_2304: CudaFunction,
     short_conv_residual_rows_2304: CudaFunction,
     moe_conv_residual_rows_2304: CudaFunction,
-    moe_conv_residual_rows_combined_2304: CudaFunction,
-    moe_conv_residual_rows_combined_f16_2304: CudaFunction,
     moe_conv_residual_step_rows_2304: CudaFunction,
     residual_batch_2304: CudaFunction,
     moe_conv_residual_batch_2304: CudaFunction,
@@ -133,16 +125,9 @@ impl Conv {
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let module = cubins.load(ctx, "conv", cubin!("conv"))?;
         Ok(Self {
-            short_conv_bf16: module.load_function("short_conv_bf16")?,
-            dynamic_short_conv_bf16: module.load_function("dynamic_short_conv_bf16")?,
-            short_conv_residual_2304: module.load_function("short_conv_residual_2304")?,
             moe_conv_residual_2304: module.load_function("moe_conv_residual_2304")?,
             short_conv_residual_rows_2304: module.load_function("short_conv_residual_rows_2304")?,
             moe_conv_residual_rows_2304: module.load_function("moe_conv_residual_rows_2304")?,
-            moe_conv_residual_rows_combined_2304: module
-                .load_function("moe_conv_residual_rows_combined_2304")?,
-            moe_conv_residual_rows_combined_f16_2304: module
-                .load_function("moe_conv_residual_rows_combined_f16_2304")?,
             moe_conv_residual_step_rows_2304: module
                 .load_function("moe_conv_residual_step_rows_2304")?,
             residual_batch_2304: module.load_function("conv_residual_batch_2304")?,
@@ -160,124 +145,6 @@ impl Conv {
             moe_conv_residual_tree_rows_2304: module
                 .load_function("moe_conv_residual_tree_rows_2304")?,
         })
-    }
-
-    /// MLX-LM `ShortConvolution` of the BF16 rows `x` (shape `[rows, dims]`) into `out`.
-    ///
-    /// `weight` is the checkpoint's depthwise `conv1d.weight` as stored after `sanitize`,
-    /// shape `[dims, 4, 1]`: tap 0 multiplies the oldest row and tap 3 the current one.
-    /// `state` is F32 `[3, dims]`.
-    pub fn short_conv(
-        &self,
-        stream: &CudaStream,
-        x: &CudaSlice<bf16>,
-        weight: &CudaSlice<bf16>,
-        state: &mut CudaSlice<f32>,
-        out: &mut CudaSlice<bf16>,
-    ) -> anyhow::Result<()> {
-        ensure!(
-            !weight.is_empty() && weight.len().is_multiple_of(KERNEL),
-            "weight has {} elements, expected [dims, {KERNEL}]",
-            weight.len()
-        );
-        let dims = weight.len() / KERNEL;
-        ensure!(
-            state.len() == STATE_ROWS * dims,
-            "state has {} elements, expected [{STATE_ROWS}, {dims}]",
-            state.len()
-        );
-        let rows = check_rows(x, out, dims)?;
-        let mut launch = stream.launch_builder(&self.short_conv_bf16);
-        let dims_arg = i32::try_from(dims).context("too many channels")?;
-        launch
-            .arg(x)
-            .arg(weight)
-            .arg(state)
-            .arg(out)
-            .arg(&dims_arg)
-            .arg(&rows);
-        // SAFETY: the arguments match `short_conv_bf16(const bf16*, const bf16*, float*, bf16*,
-        // int, int)`, and the checks above keep every channel and row inside `x`, `weight`,
-        // `state` and `out`.
-        unsafe { launch.launch(channel_config(dims)?) }?;
-        Ok(())
-    }
-
-    /// MLX-LM `DynamicShortConvolution` of the BF16 rows `x` (shape `[rows, 1024]`) into `out`.
-    ///
-    /// `dynamic` is the BF16 `weight_proj` output, shape `[rows, 8 heads, 4 lags]`.
-    /// `static_weight` is the F32 `static_weight`, shape `[4 lags, 1024]`; lag 0 multiplies
-    /// the current row. `state` is F32 `[3, 1024]`.
-    pub fn dynamic_short_conv(
-        &self,
-        stream: &CudaStream,
-        x: &CudaSlice<bf16>,
-        dynamic: &CudaSlice<bf16>,
-        static_weight: &CudaSlice<f32>,
-        state: &mut CudaSlice<f32>,
-        out: &mut CudaSlice<bf16>,
-    ) -> anyhow::Result<()> {
-        ensure!(
-            static_weight.len() == KERNEL * DYNAMIC_DIMS,
-            "static_weight has {} elements, expected [{KERNEL}, {DYNAMIC_DIMS}]",
-            static_weight.len()
-        );
-        ensure!(
-            state.len() == STATE_ROWS * DYNAMIC_DIMS,
-            "state has {} elements, expected [{STATE_ROWS}, {DYNAMIC_DIMS}]",
-            state.len()
-        );
-        let rows = check_rows(x, out, DYNAMIC_DIMS)?;
-        ensure!(
-            dynamic.len() == x.len() / DYNAMIC_DIMS * DYNAMIC_HEADS * KERNEL,
-            "dynamic has {} elements, expected [{rows}, {}]",
-            dynamic.len(),
-            DYNAMIC_HEADS * KERNEL
-        );
-        let mut launch = stream.launch_builder(&self.dynamic_short_conv_bf16);
-        launch
-            .arg(x)
-            .arg(dynamic)
-            .arg(static_weight)
-            .arg(state)
-            .arg(out)
-            .arg(&rows);
-        // SAFETY: the arguments match `dynamic_short_conv_bf16(const bf16*, const bf16*,
-        // const float*, float*, bf16*, int)`, and the checks above keep every row inside `x`,
-        // `dynamic` and `out`; the kernel's channel count is fixed at 1024.
-        unsafe { launch.launch(channel_config(DYNAMIC_DIMS)?) }?;
-        Ok(())
-    }
-
-    /// The post-attention conv and residual add for one row: `residual = f32(hidden) +
-    /// f32(short_conv(x))`, or `f32(short_conv(x))` without `hidden`. Equals
-    /// [`Conv::short_conv`] followed by the elementwise add or cast.
-    pub fn short_conv_residual(
-        &self,
-        stream: &CudaStream,
-        x: &CudaSlice<bf16>,
-        weight: &CudaSlice<bf16>,
-        state: &mut CudaSlice<f32>,
-        hidden: Option<&CudaSlice<bf16>>,
-        residual: &mut CudaSlice<f32>,
-    ) -> anyhow::Result<()> {
-        check_hidden_conv(weight, state)?;
-        ensure!(
-            x.len() == HIDDEN
-                && residual.len() == HIDDEN
-                && hidden.is_none_or(|h| h.len() == HIDDEN),
-            "x, hidden and residual must hold {HIDDEN} elements"
-        );
-        let mut args = KernelArgs::default();
-        args.ptr(x, stream)
-            .ptr(weight, stream)
-            .ptr_mut(state, stream)
-            .opt(hidden, stream)
-            .ptr_mut(residual, stream);
-        // SAFETY: the arguments match `short_conv_residual_2304(const bf16*, const bf16*, float*,
-        // const bf16*, float*)`; every buffer has the length checked above, a null `hidden` is
-        // never read, and the kernel reads nothing before `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.short_conv_residual_2304, hidden_config()) }
     }
 
     /// The end of the MoE block and the layer for one row: the combine of the expert outputs
@@ -320,10 +187,10 @@ impl Conv {
 }
 
 impl Conv {
-    /// [`Conv::short_conv_residual`] for the `rows` rows of a chunk, `[rows, 2304]` each,
-    /// in order: row `t` convolves rows `t - 3 ..= t` of `x`, reaching into `state` before
-    /// row 0. Afterwards `state` holds the chunk's last three inputs, as after `rows`
-    /// single-row calls, whose results this gives bit for bit.
+    /// Post-attention short conv and residual add for the `rows` rows of a chunk, `[rows, 2304]`
+    /// each, in order: row `t` convolves rows `t - 3 ..= t` of `x`, reaching into `state` before
+    /// row 0, and computes `residual = f32(hidden) + f32(short_conv(x))` (or `f32(short_conv(x))`
+    /// without `hidden`). Afterwards `state` holds the chunk's last three inputs.
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel inputs")]
     pub fn short_conv_residual_rows(
         &self,
@@ -381,62 +248,6 @@ impl Conv {
         rows: usize,
     ) -> anyhow::Result<()> {
         let _ = combined;
-        self.moe_conv_residual_rows_inner(
-            stream, experts, weights, weight, state, residual, out, None, rows,
-        )
-    }
-
-    /// [`Conv::moe_conv_residual_rows`] that also shifts the visit's other three conv states
-    /// (`proj_state`, `k_state`, `v_state`) from `convs` in the same launch (`rows >= 3`,
-    /// `convs.inputs` must be `None`). Eliminates all four `shift_state_rows` launches of a
-    /// prefill visit, bit for bit identical to shifting each state separately.
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel inputs")]
-    pub fn moe_conv_residual_visit_rows(
-        &self,
-        stream: &CudaStream,
-        experts: &impl DeviceIn<bf16>,
-        weights: &impl DeviceIn<f32>,
-        weight: &CudaSlice<bf16>,
-        state: &mut CudaSlice<f32>,
-        residual: &impl DeviceIn<f32>,
-        out: &mut impl DeviceOut<bf16>,
-        convs: VisitConvs<'_>,
-        rows: usize,
-    ) -> anyhow::Result<()> {
-        ensure!(
-            rows >= STATE_ROWS,
-            "fused visit shift needs at least {STATE_ROWS} rows, got {rows}"
-        );
-        ensure!(
-            convs.inputs.is_none(),
-            "moe_conv_residual_visit_rows does not record verify inputs"
-        );
-        self.moe_conv_residual_rows_inner(
-            stream,
-            experts,
-            weights,
-            weight,
-            state,
-            residual,
-            out,
-            Some(convs),
-            rows,
-        )
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel inputs")]
-    fn moe_conv_residual_rows_inner(
-        &self,
-        stream: &CudaStream,
-        experts: &impl DeviceIn<bf16>,
-        weights: &impl DeviceIn<f32>,
-        weight: &CudaSlice<bf16>,
-        state: &mut CudaSlice<f32>,
-        residual: &impl DeviceIn<f32>,
-        out: &mut impl DeviceOut<bf16>,
-        convs: Option<VisitConvs<'_>>,
-        rows: usize,
-    ) -> anyhow::Result<()> {
         let (experts, weights, residual) = (experts.view(), weights.view(), residual.view());
         let mut out = out.view_mut();
         check_hidden_conv(weight, state)?;
@@ -445,14 +256,6 @@ impl Conv {
         check_len("weights", weights.len(), rows * TOP_K)?;
         for (name, len) in [("residual", residual.len()), ("out", out.len())] {
             check_len(name, len, rows * HIDDEN)?;
-        }
-        if let Some(convs) = &convs {
-            check_len("proj", convs.proj.len(), rows * HIDDEN)?;
-            check_len("proj state", convs.proj_state.len(), STATE_ROWS * HIDDEN)?;
-            check_len("k_raw", convs.k_raw.len(), rows * DYNAMIC_DIMS)?;
-            check_len("v_raw", convs.v_raw.len(), rows * DYNAMIC_DIMS)?;
-            check_len("k state", convs.k_state.len(), STATE_ROWS * DYNAMIC_DIMS)?;
-            check_len("v state", convs.v_state.len(), STATE_ROWS * DYNAMIC_DIMS)?;
         }
         let config = LaunchConfig {
             grid_dim: (
@@ -471,202 +274,11 @@ impl Conv {
             .ptr(&residual, stream)
             .ptr_mut(&mut out, stream)
             .i32(i32::try_from(rows).context("too many rows")?);
-        if let Some(convs) = convs {
-            args.ptr(&convs.proj, stream)
-                .ptr_mut(convs.proj_state, stream)
-                .ptr(&convs.k_raw, stream)
-                .ptr(&convs.v_raw, stream)
-                .ptr_mut(convs.k_state, stream)
-                .ptr_mut(convs.v_state, stream);
-        } else {
-            args.u64(0).u64(0).u64(0).u64(0).u64(0).u64(0);
-        }
         // SAFETY: the arguments match `moe_conv_residual_rows_2304(const bf16*, const float*,
-        // const bf16*, float*, const float*, bf16*, int, const bf16*, float*, const bf16*,
-        // const bf16*, float*, float*)`, the buffers hold `rows` rows as checked above, only
-        // `blockIdx.y == 0` reads and updates `state` (and the optional visit states when
-        // `proj_state` is non-null and `rows >= 3`), and the grid covers all 2304 channels.
+        // const bf16*, float*, const float*, bf16*, int)`, the buffers hold `rows` rows as
+        // checked above, only `blockIdx.y == 0` reads and updates `state`, and the grid covers
+        // all 2304 channels.
         unsafe { args.launch_pdl(stream, &self.moe_conv_residual_rows_2304, config) }
-    }
-
-    /// Pre-combined form of [`Conv::moe_conv_residual_rows`]: reads `combined` (`[rows, 2304]`
-    /// F32, written by `w2`'s fused weighted-combine epilogue), rounds each value to BF16
-    /// before the post-MLP short conv, adds `residual`, writes `out`, and updates `state` in
-    /// place. Cuts MoE conv DRAM reads from `[rows, 8, 2304]` BF16 + `[rows, 8]` F32 to
-    /// `[rows, 2304]` F32.
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel inputs")]
-    pub fn moe_conv_residual_rows_combined(
-        &self,
-        stream: &CudaStream,
-        combined: &impl DeviceIn<f32>,
-        weight: &CudaSlice<bf16>,
-        state: &mut CudaSlice<f32>,
-        residual: &impl DeviceIn<f32>,
-        out: &mut impl DeviceOut<bf16>,
-        rows: usize,
-    ) -> anyhow::Result<()> {
-        self.moe_conv_residual_rows_combined_inner(
-            stream, combined, weight, state, residual, out, None, rows,
-        )
-    }
-
-    /// [`Conv::moe_conv_residual_rows_combined`] that also shifts the visit's other three
-    /// conv states (`proj_state`, `k_state`, `v_state`) from `convs` in the same launch
-    /// (`rows >= 3`, `convs.inputs` must be `None`).
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel inputs")]
-    pub fn moe_conv_residual_visit_rows_combined(
-        &self,
-        stream: &CudaStream,
-        combined: &impl DeviceIn<f32>,
-        weight: &CudaSlice<bf16>,
-        state: &mut CudaSlice<f32>,
-        residual: &impl DeviceIn<f32>,
-        out: &mut impl DeviceOut<bf16>,
-        convs: VisitConvs<'_>,
-        rows: usize,
-    ) -> anyhow::Result<()> {
-        ensure!(
-            rows >= STATE_ROWS,
-            "fused visit shift needs at least {STATE_ROWS} rows, got {rows}"
-        );
-        ensure!(
-            convs.inputs.is_none(),
-            "moe_conv_residual_visit_rows_combined does not record verify inputs"
-        );
-        self.moe_conv_residual_rows_combined_inner(
-            stream,
-            combined,
-            weight,
-            state,
-            residual,
-            out,
-            Some(convs),
-            rows,
-        )
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel inputs")]
-    fn moe_conv_residual_rows_combined_inner(
-        &self,
-        stream: &CudaStream,
-        combined: &impl DeviceIn<f32>,
-        weight: &CudaSlice<bf16>,
-        state: &mut CudaSlice<f32>,
-        residual: &impl DeviceIn<f32>,
-        out: &mut impl DeviceOut<bf16>,
-        convs: Option<VisitConvs<'_>>,
-        rows: usize,
-    ) -> anyhow::Result<()> {
-        let (combined, residual) = (combined.view(), residual.view());
-        let mut out = out.view_mut();
-        check_hidden_conv(weight, state)?;
-        ensure!(rows > 0, "no rows");
-        for (name, len) in [
-            ("combined", combined.len()),
-            ("residual", residual.len()),
-            ("out", out.len()),
-        ] {
-            check_len(name, len, rows * HIDDEN)?;
-        }
-        if let Some(convs) = &convs {
-            check_len("proj", convs.proj.len(), rows * HIDDEN)?;
-            check_len("proj state", convs.proj_state.len(), STATE_ROWS * HIDDEN)?;
-            check_len("k_raw", convs.k_raw.len(), rows * DYNAMIC_DIMS)?;
-            check_len("v_raw", convs.v_raw.len(), rows * DYNAMIC_DIMS)?;
-            check_len("k state", convs.k_state.len(), STATE_ROWS * DYNAMIC_DIMS)?;
-            check_len("v state", convs.v_state.len(), STATE_ROWS * DYNAMIC_DIMS)?;
-        }
-        let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(HIDDEN / MOE_CONV_WIDE_BLOCK_COLS)?,
-                u32::try_from(rows.div_ceil(MOE_CONV_WIDE_ROWS)).context("too many rows")?,
-                1,
-            ),
-            block_dim: (MOE_CONV_WIDE_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut args = KernelArgs::default();
-        args.ptr(&combined, stream)
-            .ptr(weight, stream)
-            .ptr_mut(state, stream)
-            .ptr(&residual, stream)
-            .ptr_mut(&mut out, stream)
-            .i32(i32::try_from(rows).context("too many rows")?);
-        if let Some(convs) = convs {
-            args.ptr(&convs.proj, stream)
-                .ptr_mut(convs.proj_state, stream)
-                .ptr(&convs.k_raw, stream)
-                .ptr(&convs.v_raw, stream)
-                .ptr_mut(convs.k_state, stream)
-                .ptr_mut(convs.v_state, stream);
-        } else {
-            args.u64(0).u64(0).u64(0).u64(0).u64(0).u64(0);
-        }
-        // SAFETY: matches `moe_conv_residual_rows_combined_2304(const float*, const bf16*,
-        // float*, const float*, bf16*, int, const bf16*, float*, const bf16*, const bf16*,
-        // float*, float*)`; every buffer holds `rows` rows as checked above, only
-        // `blockIdx.y == 0` reads and updates `state` (and optional visit states when
-        // `proj_state` is non-null and `rows >= 3`), and the grid covers all 2304 channels.
-        unsafe { args.launch_pdl(stream, &self.moe_conv_residual_rows_combined_2304, config) }
-    }
-
-    /// Pre-combined FP16 form of [`Conv::moe_conv_residual_rows`]: reads `combined`
-    /// (`[rows, 2304]` FP16, written by `w2`'s fused `red.global.add.noftz.v4.f16x2`
-    /// epilogue), rounds each value to BF16 before the post-MLP short conv, adds `residual`,
-    /// writes `out`, and updates `state` in place.
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel inputs")]
-    pub fn moe_conv_residual_rows_combined_f16(
-        &self,
-        stream: &CudaStream,
-        combined: &impl DeviceIn<f16>,
-        weight: &CudaSlice<bf16>,
-        state: &mut CudaSlice<f32>,
-        residual: &impl DeviceIn<f32>,
-        out: &mut impl DeviceOut<bf16>,
-        rows: usize,
-    ) -> anyhow::Result<()> {
-        let (combined, residual) = (combined.view(), residual.view());
-        let mut out = out.view_mut();
-        check_hidden_conv(weight, state)?;
-        ensure!(rows > 0, "no rows");
-        for (name, len) in [
-            ("combined", combined.len()),
-            ("residual", residual.len()),
-            ("out", out.len()),
-        ] {
-            check_len(name, len, rows * HIDDEN)?;
-        }
-        let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(HIDDEN / MOE_CONV_WIDE_BLOCK_COLS)?,
-                u32::try_from(rows.div_ceil(MOE_CONV_WIDE_ROWS)).context("too many rows")?,
-                1,
-            ),
-            block_dim: (MOE_CONV_WIDE_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut args = KernelArgs::default();
-        args.ptr(&combined, stream)
-            .ptr(weight, stream)
-            .ptr_mut(state, stream)
-            .ptr(&residual, stream)
-            .ptr_mut(&mut out, stream)
-            .i32(i32::try_from(rows).context("too many rows")?)
-            .u64(0)
-            .u64(0)
-            .u64(0)
-            .u64(0)
-            .u64(0)
-            .u64(0);
-        // SAFETY: matches `moe_conv_residual_rows_combined_f16_2304(const half*, const bf16*,
-        // float*, const float*, bf16*, int, ...)` with null optional visit-shift pointers.
-        unsafe {
-            args.launch_pdl(
-                stream,
-                &self.moe_conv_residual_rows_combined_f16_2304,
-                config,
-            )
-        }
     }
 
     /// [`Conv::moe_conv_residual_rows`] for the 1 to 8 rows of a step. With `convs.inputs`
@@ -1274,23 +886,6 @@ impl Conv {
         // only `weight` is read before `pdl_wait`.
         unsafe { args.launch_pdl(stream, &self.moe_conv_residual_tree_rows_2304, config) }
     }
-}
-
-/// Checks that `x` holds whole rows of `dims` channels and `out` matches it, and returns the
-/// row count as the kernels' `int`.
-fn check_rows(x: &CudaSlice<bf16>, out: &CudaSlice<bf16>, dims: usize) -> anyhow::Result<i32> {
-    ensure!(
-        x.len().is_multiple_of(dims),
-        "x has {} elements, not a multiple of {dims}",
-        x.len()
-    );
-    ensure!(
-        out.len() == x.len(),
-        "out has {} elements, x has {}",
-        out.len(),
-        x.len()
-    );
-    i32::try_from(x.len() / dims).context("too many rows")
 }
 
 /// One thread per channel.

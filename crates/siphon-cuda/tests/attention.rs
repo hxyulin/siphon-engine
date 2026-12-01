@@ -36,8 +36,9 @@ use siphon_cuda::{
             Attention, AttentionScratch, DecodeStep, HEAD_DIM, HEADS, KV_HEADS, KvCache, KvData,
             KvFormat, MAX_PREFILL_ROWS, MIN_SPLIT_SLOTS, PrefillScratch, REL_DIM,
         },
+        conv::Conv,
         elementwise::Elementwise,
-        norm::{AttentionPost, KvConvWeights, Norm},
+        norm::{AttentionPostRows, KvConvWeights, Norm},
     },
 };
 
@@ -446,7 +447,7 @@ fn report_quantization_error(label: &str, got: &[bf16], want: &[f64]) {
 }
 
 #[test]
-fn relative_bias_matches_mlx() -> anyhow::Result<()> {
+fn relative_bias_rows_matches_mlx() -> anyhow::Result<()> {
     let setup = Setup::new()?;
     let Setup {
         fixture,
@@ -463,7 +464,7 @@ fn relative_bias_matches_mlx() -> anyhow::Result<()> {
             let (rel, _) = fixture.bf16(&format!("{prefix}.rel"))?;
             let (want, _) = fixture.bf16(&format!("{prefix}.bias"))?;
             let rel_dev = stream.clone_htod(&rel)?;
-            attention.relative_bias(stream, &rel_dev, &table_dev, &mut bias_dev)?;
+            attention.relative_bias_rows(stream, &rel_dev, &table_dev, &mut bias_dev)?;
             let got = stream.clone_dtoh(&bias_dev)?;
             assert_bf16_close(&format!("{prefix}.bias"), &got, &want, 0);
         }
@@ -471,10 +472,10 @@ fn relative_bias_matches_mlx() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The multi-row bias kernel gives each row exactly what the single-row kernel gives, on the
-/// fixture's tables and random relative states.
+/// The multi-row bias kernel gives each row bit-for-bit identical output whether launched on
+/// many rows at once or one row at a time.
 #[test]
-fn relative_bias_rows_matches_relative_bias() -> anyhow::Result<()> {
+fn relative_bias_rows_matches_single_row() -> anyhow::Result<()> {
     let setup = Setup::new()?;
     let stream = setup.gpu.stream();
     let mut rng = Rng(11);
@@ -496,7 +497,7 @@ fn relative_bias_rows_matches_relative_bias() -> anyhow::Result<()> {
                 stream.clone_htod(&rel[row * HEADS * REL_DIM..(row + 1) * HEADS * REL_DIM])?;
             setup
                 .attention
-                .relative_bias(stream, &rel_row, &table_dev, &mut want_dev)?;
+                .relative_bias_rows(stream, &rel_row, &table_dev, &mut want_dev)?;
             let want = stream.clone_dtoh(&want_dev)?;
             let span = row * HEADS * extent..(row + 1) * HEADS * extent;
             assert_bf16_close(&format!("{case} row {row}"), &got[span], &want, 0);
@@ -948,11 +949,11 @@ fn cache_row(
     Ok([k?, v?])
 }
 
-/// `Attention::decode_step` against the kernels it replaces (`Norm::attention_post`,
-/// relative bias, append, decode attention and the output gate), on random inputs at each
-/// position in `checks`, alternating static and dynamic convs. Positions between checks get
-/// random keys and values through `append`. The output, the conv states and the appended
-/// cache row must match bit for bit.
+/// `Attention::decode_step` against the kernels it replaces (`Norm::attention_post_rows`,
+/// `Conv::shift_state`, relative bias, append, decode attention and the output gate), on random
+/// inputs at each position in `checks`, alternating static and dynamic convs. Positions between
+/// checks get random keys and values through `append`. The output, the conv states and the
+/// appended cache row must match bit for bit.
 #[expect(
     clippy::too_many_lines,
     reason = "the separate kernels and the fused one, per position"
@@ -967,6 +968,7 @@ fn check_decode_step(
     let stream = gpu.stream();
     let attention = Attention::load(gpu.context())?;
     let norm = Norm::load(gpu.context())?;
+    let conv = Conv::load(gpu.context())?;
     let elementwise = Elementwise::load(gpu.context())?;
     let (mut cache_ref, mut cache) = (new_cache(stream)?, new_cache(stream)?);
     let log_scale = cache.window().is_none();
@@ -1038,29 +1040,34 @@ fn check_decode_step(
         let sinks = stream.clone_htod(&rng.normals(HEADS, 2.0))?;
 
         let [k_state, v_state] = &mut states_ref;
-        norm.attention_post(
+        norm.attention_post_rows(
             stream,
-            AttentionPost {
-                k_raw: &k_raw,
-                v_raw: &v_raw,
+            AttentionPostRows {
+                k_raw: k_raw.as_view(),
+                v_raw: v_raw.as_view(),
                 conv: conv_weights(dynamic, &weights, &taps, &statics),
-                k_state,
-                v_state,
-                q_raw: &q_raw,
+                k_state: &*k_state,
+                v_state: &*v_state,
+                q_raw: q_raw.as_view(),
                 q_scale: &q_scale,
-                r_raw: &r_raw,
+                r_raw: r_raw.as_view(),
                 r_scale: &r_scale,
-                k: &mut k,
-                v: &mut v,
-                q: &mut q,
-                r: &mut r,
-                log_scale: log_scale.then_some((&position_dev, LOG_SCALE.0, LOG_SCALE.1)),
+                k: k.as_view_mut(),
+                v: v.as_view_mut(),
+                q: q.as_view_mut(),
+                r: r.as_view_mut(),
+                log_scale: log_scale.then_some((position_dev.as_view(), LOG_SCALE.0, LOG_SCALE.1)),
                 qk_threshold: QK_THRESHOLD,
                 rel_threshold: REL_THRESHOLD,
                 eps: EPS,
+                bias: None,
+                batch: None,
             },
+            1,
         )?;
-        attention.relative_bias(stream, &r, &table, &mut bias)?;
+        conv.shift_state(stream, &k_raw, k_state, ROW, 1)?;
+        conv.shift_state(stream, &v_raw, v_state, ROW, 1)?;
+        attention.relative_bias_rows(stream, &r, &table, &mut bias)?;
         attention.append(stream, &mut cache_ref, &position_dev, &k, &v)?;
         attention.decode_attention(
             stream,
@@ -2280,24 +2287,16 @@ fn prefill_attention_timing() -> anyhow::Result<()> {
         );
 
         if format.is_none() && start > 0 && rows > 1 {
-            // The chunk's relative bias, which runs before prefill attention: the multi-row
-            // kernel, and the single-row kernel launched over all rows at once.
+            // The chunk's relative bias, which runs before prefill attention.
             let written = (rows * HEADS * EXTENT * 2) as f64;
             let rows_kernel =
                 time(&mut || attention.relative_bias_rows(stream, &rel, &table, &mut bias))?;
-            let single_kernel =
-                time(&mut || attention.relative_bias(stream, &rel, &table, &mut bias))?;
-            for (label, seconds) in [
-                ("relative_bias_rows", rows_kernel),
-                ("relative_bias", single_kernel),
-            ] {
-                eprintln!(
-                    "| {label} | {rows} | | {:.1} | | | {:.0} written | {:.0}% |",
-                    seconds * 1e6,
-                    written / seconds * 1e-9,
-                    100.0 * written / seconds / PEAK_BYTES,
-                );
-            }
+            eprintln!(
+                "| relative_bias_rows | {rows} | | {:.1} | | | {:.0} written | {:.0}% |",
+                rows_kernel * 1e6,
+                written / rows_kernel * 1e-9,
+                100.0 * written / rows_kernel / PEAK_BYTES,
+            );
         }
 
         if rows == 1 {
@@ -2344,6 +2343,7 @@ fn decode_step_timing() -> anyhow::Result<()> {
     let stream = gpu.stream();
     let attention = Attention::load(gpu.context())?;
     let norm = Norm::load(gpu.context())?;
+    let conv = Conv::load(gpu.context())?;
     let elementwise = Elementwise::load(gpu.context())?;
     let mut rng = Rng(5);
     let mut upload = |len: usize, scale: f32| stream.clone_htod(&rng.normals(len, scale));
@@ -2433,33 +2433,38 @@ fn decode_step_timing() -> anyhow::Result<()> {
                             },
                         )?;
                     } else {
-                        norm.attention_post(
+                        norm.attention_post_rows(
                             stream,
-                            AttentionPost {
-                                k_raw: &k_raw,
-                                v_raw: &v_raw,
+                            AttentionPostRows {
+                                k_raw: k_raw.as_view(),
+                                v_raw: v_raw.as_view(),
                                 conv: conv_weights(log_scale, &weights, &taps, &statics),
-                                k_state,
-                                v_state,
-                                q_raw: &q_raw,
+                                k_state: &*k_state,
+                                v_state: &*v_state,
+                                q_raw: q_raw.as_view(),
                                 q_scale: &q_scale,
-                                r_raw: &r_raw,
+                                r_raw: r_raw.as_view(),
                                 r_scale: &r_scale,
-                                k: &mut k,
-                                v: &mut v,
-                                q: &mut q,
-                                r: &mut r,
+                                k: k.as_view_mut(),
+                                v: v.as_view_mut(),
+                                q: q.as_view_mut(),
+                                r: r.as_view_mut(),
                                 log_scale: log_scale.then_some((
-                                    &position_dev,
+                                    position_dev.as_view(),
                                     LOG_SCALE.0,
                                     LOG_SCALE.1,
                                 )),
                                 qk_threshold: QK_THRESHOLD,
                                 rel_threshold: REL_THRESHOLD,
                                 eps: EPS,
+                                bias: None,
+                                batch: None,
                             },
+                            1,
                         )?;
-                        attention.relative_bias(stream, &r, &table, &mut bias)?;
+                        conv.shift_state(stream, &k_raw, k_state, ROW, 1)?;
+                        conv.shift_state(stream, &v_raw, v_state, ROW, 1)?;
+                        attention.relative_bias_rows(stream, &r, &table, &mut bias)?;
                         attention.append(stream, &mut cache, &position_dev, &k, &v)?;
                         attention.decode_attention(
                             stream,

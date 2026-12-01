@@ -31,7 +31,7 @@ use cudarc::driver::{
     CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _, DeviceRepr, ValidAsZeroBits,
 };
 use half::bf16;
-use siphon::{KvQuant, TextConfig};
+use siphon::TextConfig;
 
 use crate::{
     DeviceIn, Gpu,
@@ -39,7 +39,7 @@ use crate::{
     ops::{
         Products, QuantFormat,
         attention::{
-            self, Attention, AttentionScratch, DecodeStep, KvCache, KvData, KvFormat, KvRounding,
+            self, Attention, AttentionScratch, DecodeStep, KvCache, KvData, KvFormat,
             MIN_SPLIT_SLOTS, ONE_TILE_SPLIT_SLOTS, RingSlab,
         },
         conv::Conv,
@@ -187,8 +187,6 @@ struct VisitState {
     /// Short-conv input history, F32 `[kernel - 1, dims]`: keys, values, post-attention
     /// and post-MLP, as in MLX-LM's `ArraysCache(4)`.
     conv: [CudaSlice<f32>; 4],
-    /// Whether the visit rounds the keys and values it writes ([`Model::set_kv_rounding`]).
-    round: bool,
 }
 
 /// One visit's caches from [`Model::cache_snapshot`].
@@ -521,9 +519,6 @@ impl ModelGraphs {
 pub struct Model {
     ctx: Ctx,
     passes: usize,
-    /// Slot 0's global cache rows below this have aged out of the rounding's recent window
-    /// and been rounded to 4 bits ([`KvRounding::recent`]).
-    rounded_below: usize,
     visits: Vec<VisitState>,
     /// Contiguous VMM slab backing slot 0's sliding rings when `kv_pool` is present.
     /// Declared after `visits` so `KvCache::drop` leaks its slices before the slab frees
@@ -591,8 +586,6 @@ struct Ctx {
     /// How `W_o` (the attention output projection) multiplies when `prefill_dense == Fp8`:
     /// `Fp8` uses MXFP8 block-32 tensor cores (`mxfp8_o`), `Bf16` keeps BF16 (`Linear::gemm_bf16`).
     prefill_dense_o: Products,
-    /// The 4-bit rounding of the global caches' writes, for the visits with `round` set.
-    kv_rounding: KvRounding,
     /// Opt-in MoE dynamic top-k and probability-threshold expert pruning.
     moe_pruning: MoePruning,
     /// Opt-in logit margin for speculative acceptance (`0.0` for exact lossless acceptance).
@@ -807,8 +800,6 @@ impl Model {
                     None => KvCache::global_with_format(&stream, capacity, format)?,
                 }
             };
-            // NVFP4 caches take rows already rounded to their values (`kv_round_bf16`).
-            let round = matches!(kv.format(), KvFormat::Nvfp4 | KvFormat::Nvfp4G32);
             visits.push(VisitState {
                 kv,
                 conv: [
@@ -817,7 +808,6 @@ impl Model {
                     stream.alloc_zeros(history * hidden)?,
                     stream.alloc_zeros(history * hidden)?,
                 ],
-                round,
             });
         }
         let loops = config.loop_config;
@@ -839,8 +829,6 @@ impl Model {
             )?;
         }
         let sample_one = SampleBuffers::new(&stream, 1)?;
-        let has_nvfp4_g32 = visits.iter().any(|v| v.kv.format() == KvFormat::Nvfp4G32);
-        let has_nvfp4 = visits.iter().any(|v| v.kv.format() == KvFormat::Nvfp4);
         let prefill_dense = if weights.has_bf16_inputs() {
             Products::Bf16
         } else {
@@ -875,19 +863,6 @@ impl Model {
                 chunk_attention: Products::Bf16,
                 prefill_dense,
                 prefill_dense_o,
-                kv_rounding: if has_nvfp4_g32 {
-                    KvRounding {
-                        quant: KvQuant::Nvfp4G32,
-                        ..KvRounding::default()
-                    }
-                } else if has_nvfp4 {
-                    KvRounding {
-                        quant: KvQuant::Nvfp4,
-                        ..KvRounding::default()
-                    }
-                } else {
-                    KvRounding::default()
-                },
                 moe_pruning: MoePruning::default(),
                 accept_margin: 0.0,
                 spec_beta: None,
@@ -897,7 +872,6 @@ impl Model {
                 route_counts: std::cell::RefCell::new(None),
             },
             passes,
-            rounded_below: 0,
             visits,
             ring_slab,
             scratch,
@@ -1385,42 +1359,6 @@ impl Model {
         Ok(())
     }
 
-    /// Rounds the keys and values that the global visits in `rounding.visits` write through
-    /// a 4-bit format before they are stored, in every slot, to measure what a 4-bit cache
-    /// costs in quality. Needs BF16 global caches. Prefill, verify and batched steps round
-    /// the rows before their attention reads them; a decode step rounds the row it
-    /// appended after its attention, so only its own key and value reach that attention
-    /// unrounded. Drops the captured graphs.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the model already uses NVFP4 storage or a selected cache
-    /// uses a format other than BF16.
-    pub fn set_kv_rounding(&mut self, rounding: KvRounding) -> anyhow::Result<()> {
-        let on = rounding.quant != KvQuant::None;
-        ensure!(
-            self.visits
-                .iter()
-                .all(|v| !matches!(v.kv.format(), KvFormat::Nvfp4 | KvFormat::Nvfp4G32)),
-            "NVFP4 caches store 4-bit values already; the rounding is for BF16 caches"
-        );
-        let layers = self.ctx.config.visit_layers(self.passes);
-        let mut slots: Vec<&mut Vec<VisitState>> = vec![&mut self.visits];
-        slots.extend(self.slots.iter_mut().map(|s| &mut s.visits));
-        for visits in slots {
-            for (v, state) in visits.iter_mut().enumerate() {
-                state.round = on && !self.ctx.config.is_sliding(layers[v]) && rounding.applies(v);
-                ensure!(
-                    !state.round || state.kv.format() == KvFormat::Bf16,
-                    "4-bit rounding needs BF16 global caches"
-                );
-            }
-        }
-        self.ctx.kv_rounding = rounding;
-        self.drop_kernel_graphs();
-        Ok(())
-    }
-
     /// Installs a set of replacement cubins and discards captured graphs.
     ///
     /// # Safety
@@ -1475,7 +1413,6 @@ impl Model {
             }
         }
         self.position = 0;
-        self.rounded_below = 0;
         self.sequence = self.new_sequence();
         Ok(())
     }
@@ -3175,15 +3112,6 @@ impl Ctx {
                 decode_step,
             )?;
         }
-        // The NVFP4 decode step rounds its own row.
-        if state.round && state.kv.format() == KvFormat::Bf16 {
-            self.kernels.attention.round_cache_row(
-                &self.stream,
-                &mut state.kv,
-                position.device_ptr(&self.stream).0,
-                self.kv_rounding,
-            )?;
-        }
         // decode_step triggers early, and no prefetch starts here.
         if let Some(o) = w.fp8.as_ref().and_then(|f| f.o.as_ref()) {
             self.kernels.linear_fp8.gemv(
@@ -3274,18 +3202,13 @@ impl Ctx {
         }
     }
 
-    /// Whether `w`'s experts use MXFP6 storage.
-    fn expert_is_mxfp6(w: &LayerWeights) -> bool {
-        matches!(w.experts.format, ExpertFormat::Mxfp6 { .. })
-    }
-
     /// The [`QuantFormat`] a fused norm-quant epilogue writes for `w`'s `w13` expert weights.
     fn expert_quant_format(&self, w: &LayerWeights) -> QuantFormat {
         let fp8 = self.expert_activations == ExpertActivations::Fp8;
         match (&w.experts.format, fp8) {
             (ExpertFormat::Nvfp4 { .. }, false) => QuantFormat::Nvfp4,
             (ExpertFormat::Nvfp4 { .. }, true) => QuantFormat::Mxfp8Paired,
-            (ExpertFormat::Mxfp8 | ExpertFormat::Mxfp6 { .. }, _) => QuantFormat::Mxfp8,
+            (ExpertFormat::Mxfp8, _) => QuantFormat::Mxfp8,
         }
     }
 
@@ -3304,52 +3227,33 @@ impl Ctx {
         }
         let (hidden, width) = (self.config.hidden_size, self.config.intermediate_size);
         let total = self.config.n_routed_experts;
-        let (w13_format, w2_format, w13_dev_hi2, w13_host_hi2, w2_dev_hi2, w2_host_hi2) =
-            match &e.format {
-                ExpertFormat::Nvfp4 {
-                    w13_global_scale,
-                    w2_global_scale,
-                    w13_scale_base,
-                    w2_scale_base,
-                } => (
-                    experts::SplitExpertFormat::Nvfp4 {
-                        global_scale: w13_global_scale,
-                        scale_base: w13_scale_base.as_ref(),
-                    },
-                    experts::SplitExpertFormat::Nvfp4 {
-                        global_scale: w2_global_scale,
-                        scale_base: w2_scale_base.as_ref(),
-                    },
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
-                ExpertFormat::Mxfp8 => (
-                    experts::SplitExpertFormat::Mxfp8,
-                    experts::SplitExpertFormat::Mxfp8,
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
-                ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 } => (
-                    experts::SplitExpertFormat::Mxfp6,
-                    experts::SplitExpertFormat::Mxfp6,
-                    w13_hi2.device_slice(),
-                    w13_hi2.host_slice(),
-                    w2_hi2.device_slice(),
-                    w2_hi2.host_slice(),
-                ),
-            };
+        let (w13_format, w2_format) = match &e.format {
+            ExpertFormat::Nvfp4 {
+                w13_global_scale,
+                w2_global_scale,
+                w13_scale_base,
+                w2_scale_base,
+            } => (
+                experts::SplitExpertFormat::Nvfp4 {
+                    global_scale: w13_global_scale,
+                    scale_base: w13_scale_base.as_ref(),
+                },
+                experts::SplitExpertFormat::Nvfp4 {
+                    global_scale: w2_global_scale,
+                    scale_base: w2_scale_base.as_ref(),
+                },
+            ),
+            ExpertFormat::Mxfp8 => (
+                experts::SplitExpertFormat::Mxfp8,
+                experts::SplitExpertFormat::Mxfp8,
+            ),
+        };
         let w13 = experts::SplitExpertWeights {
             format: w13_format,
             dev_weight: e.w13.device_slice(),
             dev_scales: e.w13_scale.device_slice(),
-            dev_hi2: w13_dev_hi2,
             host_weight: e.w13.host_slice()?,
             host_scales: e.w13_scale.host_slice()?,
-            host_hi2: w13_host_hi2,
             gpu_experts: e.gpu_experts,
             total_experts: total,
             n: 2 * width,
@@ -3359,10 +3263,8 @@ impl Ctx {
             format: w2_format,
             dev_weight: e.w2.device_slice(),
             dev_scales: e.w2_scale.device_slice(),
-            dev_hi2: w2_dev_hi2,
             host_weight: e.w2.host_slice()?,
             host_scales: e.w2_scale.host_slice()?,
-            host_hi2: w2_host_hi2,
             gpu_experts: e.gpu_experts,
             total_experts: total,
             n: hidden,
@@ -3395,14 +3297,6 @@ impl Ctx {
                 },
             ),
             ExpertFormat::Mxfp8 => (experts::ExpertFormat::Mxfp8, experts::ExpertFormat::Mxfp8),
-            ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 } => (
-                experts::ExpertFormat::Mxfp6 {
-                    hi2: w13_hi2.slice(),
-                },
-                experts::ExpertFormat::Mxfp6 {
-                    hi2: w2_hi2.slice(),
-                },
-            ),
         };
         let w13 = experts::ExpertWeights {
             format: w13_format,

@@ -22,8 +22,8 @@ use siphon_cuda::{
     ops::{
         attention::{
             Attention, AttentionScratch, BATCH_ADAPTIVE_MIN_SEQS, BatchSplitMode, HEAD_DIM, HEADS,
-            KV_HEADS, KvCache, KvData, KvFormat, KvQuant, KvRounding, ROWS_MAX,
-            RowsAttentionScratch, batch_split_blocks,
+            KV_HEADS, KvCache, KvData, KvFormat, ROWS_MAX, RowsAttentionScratch,
+            batch_split_blocks,
         },
         spec::{BATCH_STATE_WORDS, BATCH_VERIFY_MAX_ROWS, BatchRows},
     },
@@ -451,17 +451,10 @@ impl BatchInputs {
             kind,
             Kind::GlobalNvfp4 | Kind::GlobalNvfp4G32 | Kind::SlidingNvfp4G32
         ) {
-            let rounding = KvRounding {
-                quant: if kind == Kind::GlobalNvfp4 {
-                    KvQuant::Nvfp4
-                } else {
-                    KvQuant::Nvfp4G32
-                },
-                ..KvRounding::default()
-            };
+            let group32 = kind != Kind::GlobalNvfp4;
             setup
                 .attention
-                .round_rows(stream, &mut k, &mut v, total_rows, rounding)?;
+                .round_rows(stream, &mut k, &mut v, total_rows, group32)?;
         }
         let bias = stream.clone_htod(&common::pseudo_random_bf16(
             total_rows * HEADS * EXTENT,

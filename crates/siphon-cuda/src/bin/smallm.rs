@@ -546,14 +546,6 @@ mod linux {
                     },
                 ),
                 ExpertFormat::Mxfp8 => (experts::ExpertFormat::Mxfp8, experts::ExpertFormat::Mxfp8),
-                ExpertFormat::Mxfp6 { w13_hi2, w2_hi2 } => (
-                    experts::ExpertFormat::Mxfp6 {
-                        hi2: w13_hi2.slice(),
-                    },
-                    experts::ExpertFormat::Mxfp6 {
-                        hi2: w2_hi2.slice(),
-                    },
-                ),
             };
             (
                 ExpertWeights {

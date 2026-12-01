@@ -1,11 +1,10 @@
-//! Attention scratch buffers, decode step descriptors, and KV rounding settings.
+//! Attention scratch buffers and decode step descriptors.
 
 use std::sync::Arc;
 
 use anyhow::ensure;
 use cudarc::driver::{CudaSlice, CudaStream, sys::CUdevice_attribute};
 use half::bf16;
-use siphon::KvQuant;
 
 use super::{
     HEAD_DIM, HEADS, KV_HEADS, KV_ROW, MAX_PREFILL_ROWS, MAX_WIDE_SPLITS, PREFILL_SLOT, ROWS_MAX,
@@ -173,66 +172,6 @@ impl PrefillScratch {
             max_rows,
             decode: AttentionScratch::new(stream)?,
         })
-    }
-}
-
-/// A 4-bit rounding of the global caches' keys and values, applied before they are stored,
-/// to measure its cost in quality. The caches stay BF16.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KvRounding {
-    /// Four-bit rounding format simulated in the BF16 buffers.
-    pub quant: KvQuant,
-    /// Rounds each head in the Hadamard basis (see `kv_round_bf16`).
-    pub rotate: bool,
-    /// The visits whose writes are rounded, one bit per visit index.
-    pub visits: u64,
-    /// Keeps the newest positions, at least this many, rounded to E4M3 only and rounds them
-    /// to 4 bits as they age, before each prefill chunk (prefill only; 0 for none).
-    pub recent: usize,
-    /// Rounds aged keys with one scale per channel and group of positions, as KIVI does,
-    /// instead of per token. Needs `recent`.
-    pub keys_per_channel: bool,
-}
-
-impl Default for KvRounding {
-    fn default() -> Self {
-        Self {
-            quant: KvQuant::None,
-            rotate: false,
-            visits: u64::MAX,
-            recent: 0,
-            keys_per_channel: false,
-        }
-    }
-}
-
-impl KvRounding {
-    /// Whether visit `visit`'s keys and values are rounded.
-    #[must_use]
-    pub fn applies(&self, visit: usize) -> bool {
-        self.quant != KvQuant::None && visit < 64 && (self.visits >> visit) & 1 == 1
-    }
-
-    /// The kernel's mode for aged rows: the 4-bit format.
-    pub(super) fn mode(self) -> i32 {
-        match self.quant {
-            KvQuant::None => 0,
-            KvQuant::Nvfp4 => 1,
-            KvQuant::Q4_0 => 2,
-            KvQuant::Nvfp4G32 => 4,
-        }
-    }
-
-    /// The kernel's mode for rows as they are written: E4M3 while they are recent, the
-    /// 4-bit format otherwise.
-    pub(super) fn write_mode(self) -> i32 {
-        if self.recent > 0 { 3 } else { self.mode() }
-    }
-
-    /// Rows per group of [`Self::keys_per_channel`].
-    #[must_use]
-    pub fn channel_rows(self) -> usize {
-        if self.quant == KvQuant::Nvfp4 { 16 } else { 32 }
     }
 }
 

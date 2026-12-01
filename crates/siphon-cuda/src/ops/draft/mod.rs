@@ -20,7 +20,7 @@ use crate::weights::draft::{HEAD_DIM, HIDDEN, KV_HEADS, RANK, TAPS};
 pub const BLOCK: usize = 8;
 /// Width of the keys or values of one position: 8 heads of 128.
 pub const KV_WIDTH: usize = KV_HEADS * HEAD_DIM;
-/// Query heads per KV head of the bundled draft and of 2DSD's DFlash draft.
+/// Query heads per KV head of the bundled draft.
 const GROUP: usize = 3;
 /// Query heads per KV head of DFlash 2, the most a block attention takes.
 const MAX_GROUP: usize = 4;
@@ -100,9 +100,7 @@ pub struct DraftKernels {
     attention_combine: CudaFunction,
     silu_mul: CudaFunction,
     markov_context_input: CudaFunction,
-    markov_gate: CudaFunction,
     markov_logits: CudaFunction,
-    markov_pick: CudaFunction,
     fold_weight: CudaFunction,
     fold_bias: CudaFunction,
     set_control: CudaFunction,
@@ -120,9 +118,7 @@ pub struct DraftKernels {
     markov_exact: CudaFunction,
     gemm_fp8: CudaFunction,
     markov_fold_any: CudaFunction,
-    markov_fold_raw: CudaFunction,
     dflash_commit_rope_store: CudaFunction,
-    dflash_step: CudaFunction,
     conv: CudaFunction,
     conv_add_rms_norm: CudaFunction,
     topk_partial: CudaFunction,
@@ -276,11 +272,9 @@ struct DflashBatchCommit {
 pub enum Rope {
     /// F32 cosine, sine and arithmetic, rounded once (vLLM's bundled draft).
     F32 = 0,
-    /// BF16 cosine and sine with F32 arithmetic (the 2DSD runner).
-    Bf16Table = 1,
     /// BF16 cosine and sine, each product and the sum rounded to BF16 (SGLang's
     /// `table_qk_norm_rope` with a BF16 table, and Transformers in BF16).
-    Bf16Ops = 2,
+    Bf16Ops = 1,
 }
 
 /// Where a block attention takes its keys from.
@@ -882,9 +876,7 @@ impl DraftKernels {
             attention_combine: f("draft_attention_combine")?,
             silu_mul: f("draft_silu_mul")?,
             markov_context_input: f("draft_markov_context_input")?,
-            markov_gate: f("draft_markov_gate")?,
             markov_logits: f("draft_markov_logits")?,
-            markov_pick: f("draft_markov_pick")?,
             fold_weight: f("draft_fold_weight")?,
             fold_bias: f("draft_fold_bias")?,
             set_control: f("draft_set_control")?,
@@ -902,9 +894,7 @@ impl DraftKernels {
             gather_rows: f("draft_gather_rows")?,
             gemm_fp8: f("draft_gemm_fp8")?,
             markov_fold_any: f("draft_markov_fold_any")?,
-            markov_fold_raw: f("draft_markov_fold_raw")?,
             dflash_commit_rope_store: f("draft_dflash_commit_rope_store")?,
-            dflash_step: f("draft_dflash_step")?,
             conv: f("draft_conv")?,
             conv_add_rms_norm: f("draft_conv_add_rms_norm")?,
             topk_partial: f("draft_topk_partial")?,
@@ -1388,40 +1378,6 @@ impl DraftKernels {
         Ok(())
     }
 
-    /// One Markov gate from the F32 `[768]` products `raw` (`[state; w1 token]`) and
-    /// `context` (`[y; f]`) and the bias: replaces the state in `step_in[..256]` and
-    /// writes the latent (F32 `[256]`).
-    pub fn markov_gate(
-        &self,
-        stream: &CudaStream,
-        raw: &CudaSlice<f32>,
-        context: &CudaView<'_, f32>,
-        bias: &CudaSlice<f32>,
-        step_in: &mut CudaSlice<f32>,
-        latent: &mut CudaSlice<f32>,
-    ) -> anyhow::Result<()> {
-        for (name, len) in [
-            ("raw", raw.len()),
-            ("context", context.len()),
-            ("bias", bias.len()),
-        ] {
-            check_len(name, len, 3 * RANK)?;
-        }
-        check_len("step_in", step_in.len(), 2 * RANK)?;
-        check_len("latent", latent.len(), RANK)?;
-        let mut launch = stream.launch_builder(&self.markov_gate);
-        launch
-            .arg(raw)
-            .arg(context)
-            .arg(bias)
-            .arg(step_in)
-            .arg(latent);
-        // SAFETY: the arguments match `draft_markov_gate(const float*, const float*, const
-        // float*, float*, float*)`, and every buffer has the checked size.
-        unsafe { launch.launch(one_block(RANK)) }?;
-        Ok(())
-    }
-
     /// The Markov logits of one step over the first `vocab` columns and the first pass of
     /// their argmax: `bf16(cap tanh(bf16(base + bf16(fold_bias + acc)) / cap))`, written to
     /// `logits` if given. `base` is BF16, `fold_bias` BF16 and `acc` F32, each with at least
@@ -1472,35 +1428,6 @@ impl DraftKernels {
         // float*, int, float, bf16*, float*, int*)`, with no logits passed as a zero pointer.
         // The kernel reads and writes columns below `vocab` and one partial per block.
         unsafe { launch.launch(config) }?;
-        Ok(())
-    }
-
-    /// The second argmax pass: writes the step's draft id to `id` (one element) and puts
-    /// its `w1` row into `step_in[256..]`.
-    pub fn markov_pick(
-        &self,
-        stream: &CudaStream,
-        partials: &ArgmaxPartials,
-        id: &mut impl DeviceOut<i32>,
-        w1: &CudaSlice<bf16>,
-        step_in: &mut CudaSlice<f32>,
-    ) -> anyhow::Result<()> {
-        let mut id = id.view_mut();
-        check_len("id", id.len(), 1)?;
-        check_len("step_in", step_in.len(), 2 * RANK)?;
-        let count = i32_arg("partials", LOGIT_BLOCKS)?;
-        let mut launch = stream.launch_builder(&self.markov_pick);
-        launch
-            .arg(&partials.value)
-            .arg(&partials.index)
-            .arg(&count)
-            .arg(&mut id)
-            .arg(w1)
-            .arg(step_in);
-        // SAFETY: the arguments match `draft_markov_pick(const float*, const int*, int, int*,
-        // const bf16*, float*)`. The picked index is a column of the logits, below the
-        // vocabulary, so its `w1` row exists.
-        unsafe { launch.launch(one_block(RANK)) }?;
         Ok(())
     }
 
@@ -2101,64 +2028,7 @@ impl DraftKernels {
         Ok(())
     }
 
-    /// [`Self::markov_fold_any`] without the softcap (see `draft_markov_fold_raw`): the
-    /// partials' values are the uncapped logits and their sums zero.
-    #[expect(clippy::too_many_arguments, reason = "one argument per kernel input")]
-    pub fn markov_fold_raw(
-        &self,
-        stream: &CudaStream,
-        weight: FoldRows<'_>,
-        fold_bias: &CudaSlice<bf16>,
-        base: &CudaView<'_, bf16>,
-        latent: &CudaSlice<f32>,
-        rows: usize,
-        count: Option<&CudaSlice<i32>>,
-        map: Option<&CudaSlice<i32>>,
-        partials: &mut ArgmaxPartials,
-    ) -> anyhow::Result<()> {
-        let capacity = match weight {
-            FoldRows::Bf16(w) => rows_of("fold weight", w.len(), RANK)?,
-            FoldRows::Fp8(w) => {
-                ensure!(w.k == RANK, "FP8 fold rows have k = {}", w.k);
-                w.rows()
-            }
-        };
-        ensure!(
-            rows <= capacity && rows <= fold_bias.len() && rows <= base.len(),
-            "{rows} rows exceed the fold, its bias or the base logits"
-        );
-        check_len("latent", latent.len(), RANK)?;
-        if let Some(map) = map {
-            ensure!(map.len() >= rows, "the map is too short");
-        }
-        let mut args = KernelArgs::default();
-        match weight {
-            FoldRows::Bf16(w) => args.ptr(w, stream).u64(0),
-            FoldRows::Fp8(w) => args.ptr(&w.values, stream).ptr(&w.scales, stream),
-        };
-        args.ptr(fold_bias, stream)
-            .ptr(base, stream)
-            .ptr(latent, stream)
-            .i32(i32_arg("rows", rows)?)
-            .opt(count, stream)
-            .opt(map, stream)
-            .ptr_mut(&mut partials.value, stream)
-            .ptr_mut(&mut partials.index, stream)
-            .ptr_mut(&mut partials.sum, stream);
-        let config = LaunchConfig {
-            grid_dim: (FOLD_BLOCKS as u32, 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: the arguments match `draft_markov_fold_raw(const void*, const float*, const
-        // bf16*, const bf16*, const float*, int, const int*, const int*, float*, int*,
-        // float*)`. With `count`, the caller keeps *count at most `rows`, which the buffers
-        // hold; the kernel writes FOLD_BLOCKS partials.
-        unsafe { args.launch_pdl(stream, &self.markov_fold_raw, config) }?;
-        Ok(())
-    }
-
-    /// Norm, RoPE and cache stores of a DFlash draft round's context keys and values (see
+    /// Norm, RoPE and cache stores of a DFlash 2 draft round's context keys and values (see
     /// `draft_dflash_commit_rope_store`): `ctx_k` and `ctx_v` are BF16 `[layers, 8, 1024]`,
     /// the projections of the round's context rows by each layer's `k_proj` and `v_proj`.
     /// With `ring` the caches are rings; otherwise positions past a cache are skipped.
@@ -2214,61 +2084,6 @@ impl DraftKernels {
         // `slots` with `ring`, else skipping positions past them), skips positions below
         // zero, and reads `ctx_k` and `ctx_v` after `pdl_wait`.
         unsafe { launch_by_value(stream, &self.dflash_commit_rope_store, config, &c, true) }?;
-        Ok(())
-    }
-
-    /// One step of a DFlash draft's vanilla Markov head (see `draft_dflash_step`), or with
-    /// `step == steps` only the pick of the last step's id. Reads the partials of
-    /// [`Self::markov_fold_raw`]; writes the step's latent (F32 `[256]`) and the
-    /// confidence of the draft it picks.
-    #[expect(clippy::too_many_arguments, reason = "one argument per kernel input")]
-    pub fn dflash_step(
-        &self,
-        stream: &CudaStream,
-        step: usize,
-        steps: usize,
-        partials: &ArgmaxPartials,
-        control: &CudaSlice<i32>,
-        ids: &mut CudaSlice<i32>,
-        w1: &CudaSlice<bf16>,
-        y: &CudaSlice<bf16>,
-        conf_w: &CudaSlice<bf16>,
-        conf_b: f32,
-        latent: &mut CudaSlice<f32>,
-        confidence: &mut CudaSlice<f32>,
-    ) -> anyhow::Result<()> {
-        ensure!(
-            step <= steps && steps < BLOCK && steps <= ids.len() && confidence.len() == ids.len(),
-            "step {step} of {steps} with {} ids and {} confidences",
-            ids.len(),
-            confidence.len()
-        );
-        check_len("control", control.len(), CONTROL)?;
-        let vocab = i32_arg("vocab", rows_of("w1", w1.len(), RANK)?)?;
-        check_len("y", y.len(), BLOCK * HIDDEN)?;
-        check_len("conf_w", conf_w.len(), HIDDEN + RANK)?;
-        check_len("latent", latent.len(), RANK)?;
-        let mut args = KernelArgs::default();
-        args.i32(i32_arg("step", step)?)
-            .i32(i32_arg("steps", steps)?)
-            .ptr(&partials.value, stream)
-            .ptr(&partials.index, stream)
-            .i32(i32_arg("partials", FOLD_BLOCKS)?)
-            .ptr(control, stream)
-            .ptr_mut(ids, stream)
-            .ptr(w1, stream)
-            .i32(vocab)
-            .ptr(y, stream)
-            .ptr(conf_w, stream)
-            .f32(conf_b)
-            .ptr_mut(latent, stream)
-            .ptr_mut(confidence, stream);
-        // SAFETY: the arguments match `draft_dflash_step(int, int, const float*, const int*,
-        // int, const int*, int*, const bf16*, int, const bf16*, const bf16*, float, float*,
-        // float*)`. The kernel reads everything after `pdl_wait`, bounds-checks the token
-        // against `vocab`, reads row step + 1 of the 8 rows of `y`, and writes ids and
-        // confidences below `steps`.
-        unsafe { args.launch_pdl(stream, &self.dflash_step, one_block(256)) }?;
         Ok(())
     }
 

@@ -218,49 +218,6 @@ impl fmt::Display for KvFormat {
     }
 }
 
-/// A 4-bit rounding the global caches' keys and values go through before they are stored,
-/// to measure what a 4-bit cache would cost in quality. The storage stays in its
-/// [`KvFormat`], so memory and speed do not change.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum KvQuant {
-    /// The values as computed.
-    #[default]
-    None,
-    /// NVFP4: E2M1 values with one E4M3 scale per 16 elements, the scale `amax / 6`
-    /// rounded to nearest.
-    Nvfp4,
-    /// llama.cpp's `q4_0`: 4-bit integers with one F16 scale per 32 elements, the scale the
-    /// signed element of largest magnitude over -8.
-    Q4_0,
-    /// NVFP4 with group-32 E4M3 scales (544 B/slot, 4.25 bits/element).
-    Nvfp4G32,
-}
-
-impl FromStr for KvQuant {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> anyhow::Result<Self> {
-        match s {
-            "none" => Ok(Self::None),
-            "nvfp4" => Ok(Self::Nvfp4),
-            "q4_0" => Ok(Self::Q4_0),
-            "nvfp4-g32" => Ok(Self::Nvfp4G32),
-            _ => bail!("unknown KV rounding {s:?}; expected none, nvfp4, q4_0 or nvfp4-g32"),
-        }
-    }
-}
-
-impl fmt::Display for KvQuant {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::None => "none",
-            Self::Nvfp4 => "nvfp4",
-            Self::Q4_0 => "q4_0",
-            Self::Nvfp4G32 => "nvfp4-g32",
-        })
-    }
-}
-
 /// The format of the vision tower's linear layers. Only BF16: FP8 weights with MXFP8
 /// activations changed the model's answers (see docs/vision.md).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -328,9 +285,6 @@ impl fmt::Display for Nvfp4ScaleFormat {
 
 /// Storage format of the checkpoint's MXFP8 expert layers (layers 20–23, `--mxfp8-experts`).
 ///
-/// `Mxfp6` re-quantizes each 32-element MXFP8 block to OCP MXFP6 E2M3 at load time using
-/// MSE-optimal UE8M0 block scales, saving 25% of weight bytes (`-0.95 GiB`, ~`+111K` NVFP4 KV
-/// positions) while mapping bit-exactly back into E4M3 for single-pass FP8 MMA.
 /// `Nvfp4` re-quantizes each 16-element half-block to Four Over Six NVFP4 at load time using
 /// the same kernels and optional `--nvfp4-scales 4bit` compression as layers 0–19, saving
 /// `1.78 GiB` (`1.90 GiB` with 4-bit scales) over MXFP8 and speeding up decode, verify, and prefill.
@@ -339,8 +293,6 @@ pub enum Mxfp8ExpertFormat {
     /// Raw checkpoint MXFP8 (E4M3 values + UE8M0 per-32 scales).
     #[default]
     Mxfp8,
-    /// Load-time MXFP6 E2M3 (6-bit values in 2 planes `lo4` + `hi2` + UE8M0 per-32 scales).
-    Mxfp6,
     /// Load-time Four Over Six NVFP4 (E2M1 values + E4M3 or 4-bit offset per-16 scales).
     Nvfp4,
 }
@@ -351,9 +303,8 @@ impl FromStr for Mxfp8ExpertFormat {
     fn from_str(s: &str) -> anyhow::Result<Self> {
         match s {
             "mxfp8" => Ok(Self::Mxfp8),
-            "mxfp6" => Ok(Self::Mxfp6),
             "nvfp4" => Ok(Self::Nvfp4),
-            _ => bail!("unknown MXFP8 expert format {s:?}; expected mxfp8, mxfp6 or nvfp4"),
+            _ => bail!("unknown MXFP8 expert format {s:?}; expected mxfp8 or nvfp4"),
         }
     }
 }
@@ -362,7 +313,6 @@ impl fmt::Display for Mxfp8ExpertFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Mxfp8 => "mxfp8",
-            Self::Mxfp6 => "mxfp6",
             Self::Nvfp4 => "nvfp4",
         })
     }

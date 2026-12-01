@@ -7,7 +7,7 @@ use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _,
     LaunchConfig, PushKernelArg as _, sys::CUfunction_attribute,
 };
-use half::{bf16, f16};
+use half::bf16;
 
 use crate::{
     gpu::{Cubins, DeviceIn, DeviceOut, TensorMap, cubin, encode_tma_2d},
@@ -23,29 +23,13 @@ use super::{
 #[derive(Debug)]
 pub(super) struct ExpertMatmul {
     group: CudaFunction,
-    /// `expert_gemm_*` for NVFP4, MXFP8, NVFP4-s4, and MXFP6, each plain and with SwiGLU.
-    gemm: [[CudaFunction; 2]; 4],
-    /// `expert_gemm_*_combine` for NVFP4, MXFP8, NVFP4-s4, and MXFP6: fused weighted combine.
-    gemm_combine: [CudaFunction; 4],
+    /// `expert_gemm_*` for NVFP4, MXFP8, and NVFP4-s4, each plain and with SwiGLU.
+    gemm: [[CudaFunction; 2]; 3],
     /// `expert_gemm_q_nvfp4[_swiglu]`: NVFP4 weights with quantized NVFP4 activations (`sm_120a`).
     #[cfg(not(sm89))]
     gemm_q_nvfp4: [CudaFunction; 2],
     /// `expert_gemm_q_mxfp8[_swiglu]`: MXFP8 weights with quantized FP8 activations.
     gemm_q_mxfp8: [CudaFunction; 2],
-    /// `expert_gemm_q_nvfp4_combine`: NVFP4 quantized `w2` with fused F32 combine (`sm_120a`).
-    #[cfg(not(sm89))]
-    gemm_q_nvfp4_combine: CudaFunction,
-    /// `expert_gemm_q_mxfp8_combine`: MXFP8 quantized `w2` with fused F32 combine.
-    gemm_q_mxfp8_combine: CudaFunction,
-    /// `expert_gemm_q_nvfp4_combine_f16`: NVFP4 quantized `w2` with fused FP16 combine (`sm_120a`).
-    #[cfg(not(sm89))]
-    gemm_q_nvfp4_combine_f16: CudaFunction,
-    /// `expert_gemm_q_mxfp8_combine_f16`: MXFP8 quantized `w2` with fused FP16 combine.
-    gemm_q_mxfp8_combine_f16: CudaFunction,
-    /// `expert_gemm_q_mxfp6[_swiglu]`: MXFP6 weights with FP8 activations.
-    gemm_q_mxfp6: [CudaFunction; 2],
-    /// `expert_gemm_q_mxfp6_combine`: quantized MXFP6 `w2` with fused weighted combine.
-    gemm_q_mxfp6_combine: CudaFunction,
     /// `expert_gemm_q_nvfp4_swiglu_q`: NVFP4 quantized SwiGLU output (`sm_120a`).
     #[cfg(not(sm89))]
     gemm_swiglu_quant_nvfp4: CudaFunction,
@@ -53,10 +37,6 @@ pub(super) struct ExpertMatmul {
     gemm_swiglu_quant_mxfp8: CudaFunction,
     /// `expert_gemm_q8_nvfp4` (0 = 8-bit scales, 1 = 4-bit scales), plain and SwiGLU epilogue.
     gemm_q8: [[CudaFunction; 2]; 2],
-    /// `expert_gemm_q8_nvfp4[_s4]_combine`: FP8-activation NVFP4 `w2` with fused F32 combine.
-    gemm_q8_combine: [CudaFunction; 2],
-    /// `expert_gemm_q8_nvfp4[_s4]_combine_f16`: FP8-activation NVFP4 `w2` with fused FP16 combine.
-    gemm_q8_combine_f16: [CudaFunction; 2],
     /// `expert_gemm_q8_nvfp4[_s4]_swiglu_q`: paired MXFP8 SwiGLU output directly for `w2`.
     fp8_swiglu_quant: [CudaFunction; 2],
     /// `quantize_rows_{nvfp4,mxfp8,fp8}` (block-scaled / reference quantizers).
@@ -69,10 +49,6 @@ pub(super) struct ExpertMatmul {
 }
 
 impl ExpertMatmul {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "loads the grouped expert GEMM variants"
-    )]
     pub(super) fn load(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let matmul = cubins.load(ctx, "expert_matmul", cubin!("expert_matmul"))?;
         let gemm = [
@@ -88,16 +64,6 @@ impl ExpertMatmul {
                 matmul.load_function("expert_gemm_nvfp4_s4")?,
                 matmul.load_function("expert_gemm_nvfp4_s4_swiglu")?,
             ],
-            [
-                matmul.load_function("expert_gemm_mxfp6")?,
-                matmul.load_function("expert_gemm_mxfp6_swiglu")?,
-            ],
-        ];
-        let gemm_combine = [
-            matmul.load_function("expert_gemm_nvfp4_combine")?,
-            matmul.load_function("expert_gemm_mxfp8_combine")?,
-            matmul.load_function("expert_gemm_nvfp4_s4_combine")?,
-            matmul.load_function("expert_gemm_mxfp6_combine")?,
         ];
         let configure_shared = |function: &CudaFunction, shared: usize| -> anyhow::Result<()> {
             set_max_dynamic_smem(function, shared)?;
@@ -121,43 +87,18 @@ impl ExpertMatmul {
             matmul.load_function("expert_gemm_q_mxfp8_swiglu")?,
         ];
         #[cfg(not(sm89))]
-        let gemm_q_nvfp4_combine = matmul.load_function("expert_gemm_q_nvfp4_combine")?;
-        let gemm_q_mxfp8_combine = matmul.load_function("expert_gemm_q_mxfp8_combine")?;
-        #[cfg(not(sm89))]
-        let gemm_q_nvfp4_combine_f16 = matmul.load_function("expert_gemm_q_nvfp4_combine_f16")?;
-        let gemm_q_mxfp8_combine_f16 = matmul.load_function("expert_gemm_q_mxfp8_combine_f16")?;
-        let gemm_q_mxfp6 = [
-            matmul.load_function("expert_gemm_q_mxfp6")?,
-            matmul.load_function("expert_gemm_q_mxfp6_swiglu")?,
-        ];
-        let gemm_q_mxfp6_combine = matmul.load_function("expert_gemm_q_mxfp6_combine")?;
-        #[cfg(not(sm89))]
         let gemm_swiglu_quant_nvfp4 = matmul.load_function("expert_gemm_q_nvfp4_swiglu_q")?;
         let gemm_swiglu_quant_mxfp8 = matmul.load_function("expert_gemm_q_mxfp8_swiglu_q")?;
         let shared_bf16 = ExpertFormat::Mxfp8.gemm_shared_bytes();
-        for function in gemm
-            .iter()
-            .flatten()
-            .chain(&gemm_combine)
-            .chain(&gemm_q_mxfp6)
-            .chain(std::iter::once(&gemm_q_mxfp6_combine))
-        {
+        for function in gemm.iter().flatten() {
             configure_shared(function, shared_bf16)?;
         }
         let shared_q = ExpertFormat::quantized_shared_bytes();
-        for function in gemm_q_mxfp8.iter().chain([
-            &gemm_q_mxfp8_combine,
-            &gemm_q_mxfp8_combine_f16,
-            &gemm_swiglu_quant_mxfp8,
-        ]) {
+        for function in gemm_q_mxfp8.iter().chain([&gemm_swiglu_quant_mxfp8]) {
             configure_shared(function, shared_q)?;
         }
         #[cfg(not(sm89))]
-        for function in gemm_q_nvfp4.iter().chain([
-            &gemm_q_nvfp4_combine,
-            &gemm_q_nvfp4_combine_f16,
-            &gemm_swiglu_quant_nvfp4,
-        ]) {
+        for function in gemm_q_nvfp4.iter().chain([&gemm_swiglu_quant_nvfp4]) {
             configure_shared(function, shared_q)?;
         }
         let gemm_q8 = [
@@ -170,49 +111,24 @@ impl ExpertMatmul {
                 matmul.load_function("expert_gemm_q8_nvfp4_s4_swiglu")?,
             ],
         ];
-        let fp8_combine = [
-            matmul.load_function("expert_gemm_q8_nvfp4_combine")?,
-            matmul.load_function("expert_gemm_q8_nvfp4_s4_combine")?,
-        ];
-        let fp8_combine_f16 = [
-            matmul.load_function("expert_gemm_q8_nvfp4_combine_f16")?,
-            matmul.load_function("expert_gemm_q8_nvfp4_s4_combine_f16")?,
-        ];
         let fp8_swiglu_quant = [
             matmul.load_function("expert_gemm_q8_nvfp4_swiglu_q")?,
             matmul.load_function("expert_gemm_q8_nvfp4_s4_swiglu_q")?,
         ];
         let shared_fp8 = ExpertFormat::fp8_shared_bytes();
-        for function in gemm_q8
-            .iter()
-            .flatten()
-            .chain(&fp8_combine)
-            .chain(&fp8_combine_f16)
-            .chain(&fp8_swiglu_quant)
-        {
+        for function in gemm_q8.iter().flatten().chain(&fp8_swiglu_quant) {
             configure_shared(function, shared_fp8)?;
         }
         Ok(Self {
             group: matmul.load_function("expert_group")?,
             gemm,
-            gemm_combine,
             #[cfg(not(sm89))]
             gemm_q_nvfp4,
             gemm_q_mxfp8,
             #[cfg(not(sm89))]
-            gemm_q_nvfp4_combine,
-            gemm_q_mxfp8_combine,
-            #[cfg(not(sm89))]
-            gemm_q_nvfp4_combine_f16,
-            gemm_q_mxfp8_combine_f16,
-            gemm_q_mxfp6,
-            gemm_q_mxfp6_combine,
-            #[cfg(not(sm89))]
             gemm_swiglu_quant_nvfp4,
             gemm_swiglu_quant_mxfp8,
             gemm_q8,
-            gemm_q8_combine: fp8_combine,
-            gemm_q8_combine_f16: fp8_combine_f16,
             fp8_swiglu_quant,
             quantize_block: [
                 matmul.load_function("quantize_rows_nvfp4")?,
@@ -263,8 +179,6 @@ impl ExpertMatmul {
             return Ok(match kind {
                 GemmKind::Plain => &self.gemm_q_mxfp8[0],
                 GemmKind::Swiglu => &self.gemm_q_mxfp8[1],
-                GemmKind::CombineF32 => &self.gemm_q_mxfp8_combine,
-                GemmKind::CombineF16 => &self.gemm_q_mxfp8_combine_f16,
                 GemmKind::SwigluQuant => &self.gemm_swiglu_quant_mxfp8,
             });
         }
@@ -273,8 +187,6 @@ impl ExpertMatmul {
             Ok(match kind {
                 GemmKind::Plain => &self.gemm_q_nvfp4[0],
                 GemmKind::Swiglu => &self.gemm_q_nvfp4[1],
-                GemmKind::CombineF32 => &self.gemm_q_nvfp4_combine,
-                GemmKind::CombineF16 => &self.gemm_q_nvfp4_combine_f16,
                 GemmKind::SwigluQuant => &self.gemm_swiglu_quant_nvfp4,
             })
         }
@@ -291,8 +203,6 @@ impl ExpertMatmul {
 enum GemmKind {
     Plain,
     Swiglu,
-    CombineF32,
-    CombineF16,
     SwigluQuant,
 }
 
@@ -317,14 +227,6 @@ enum GemmOutput<'a> {
         gate_softcap: f32,
         up_softcap: f32,
     },
-    CombineF32 {
-        out: CudaViewMut<'a, f32>,
-        router_weights: CudaView<'a, f32>,
-    },
-    CombineF16 {
-        out: CudaViewMut<'a, f16>,
-        router_weights: CudaView<'a, f32>,
-    },
     SwigluQuant {
         act_q: &'a mut QuantizedRows,
         gate_softcap: f32,
@@ -333,7 +235,7 @@ enum GemmOutput<'a> {
 }
 
 impl GemmOutput<'_> {
-    fn softcaps(&self) -> Option<(f32, f32)> {
+    fn softcaps(&self) -> (f32, f32) {
         match *self {
             Self::Bf16 {
                 gate_softcap,
@@ -344,8 +246,7 @@ impl GemmOutput<'_> {
                 gate_softcap,
                 up_softcap,
                 ..
-            } => Some((gate_softcap, up_softcap)),
-            Self::CombineF32 { .. } | Self::CombineF16 { .. } => None,
+            } => (gate_softcap, up_softcap),
         }
     }
 }
@@ -398,8 +299,8 @@ enum Epilogue {
 }
 
 impl Experts {
-    /// [`Self::expert_matvec`] for many rows: the same arguments, shapes and results, up to
-    /// F32 summation order.
+    /// Expert-grouped matrix products for many rows, equal to MLX's `mx.gather_qmm` up to F32
+    /// summation order.
     ///
     /// Runs [`Self::expert_group`], then [`Self::expert_matmul_grouped`]. To multiply several
     /// projections with the same `indices`, group once and call the latter for each.
@@ -526,29 +427,11 @@ impl Experts {
         self.gemm(stream, &input, weights, out, scratch, Epilogue::Plain)
     }
 
-    /// [`Self::expert_matmul_grouped`] with a fused weighted-combine epilogue: multiplies
-    /// each pair's BF16 output row by `router_weights[pair]` (`[rows, 8]`) and atomically
-    /// accumulates into zero-initialized F32 `out_f32` (`[rows, n]`), eliminating the
-    /// `[rows, 8, n]` BF16 intermediate write/read.
-    pub fn expert_matmul_combine_grouped(
-        &self,
-        stream: &Arc<CudaStream>,
-        x: &impl DeviceIn<bf16>,
-        router_weights: &impl DeviceIn<f32>,
-        weights: &ExpertWeights<'_>,
-        out_f32: &mut impl DeviceOut<f32>,
-        scratch: &ExpertScratch,
-    ) -> anyhow::Result<()> {
-        let input = GemmInput::Bf16(x.view());
-        self.gemm_combine(stream, &input, router_weights, weights, out_f32, scratch)
-    }
-
-    /// [`Self::expert_matmul_grouped`] on `w13` followed by `Elementwise::softcapped_swiglu`,
+    /// [`Self::expert_matmul_grouped`] on `w13` followed by softcapped SwiGLU,
     /// in one kernel: `act` `[rows, 8, w13.n / 2]` from `x` `[rows, 1, k]`, where `w13`
     /// interleaves gate (even) and up (odd) rows.
     ///
-    /// Equals the two calls bit for bit: the products round to BF16 before the SwiGLU, as
-    /// the separate kernels store them.
+    /// Rounds the products to BF16 before the SwiGLU.
     #[expect(
         clippy::too_many_arguments,
         reason = "the product's inputs and the two caps"
@@ -732,83 +615,6 @@ impl Experts {
         self.gemm(stream, &input, weights, out, scratch, Epilogue::Plain)
     }
 
-    /// [`Self::expert_matmul_quantized_grouped`] with a fused weighted-combine epilogue:
-    /// multiplies each pair's BF16 output row by `router_weights[pair]` (`[rows, 8]`) and
-    /// atomically accumulates into zero-initialized F32 `out_f32` (`[rows, n]`), eliminating
-    /// the `[rows, 8, n]` BF16 intermediate write/read.
-    pub fn expert_matmul_quantized_combine_grouped(
-        &self,
-        stream: &Arc<CudaStream>,
-        xq: &QuantizedRows,
-        router_weights: &impl DeviceIn<f32>,
-        weights: &ExpertWeights<'_>,
-        out_f32: &mut impl DeviceOut<f32>,
-        scratch: &ExpertScratch,
-    ) -> anyhow::Result<()> {
-        let input = GemmInput::Quantized(xq);
-        self.gemm_combine(stream, &input, router_weights, weights, out_f32, scratch)
-    }
-
-    /// [`Self::expert_matmul_quantized_combine_grouped`] reducing directly into FP16
-    /// `[rows, n]` via Blackwell/Hopper `red.global.add.noftz.v4.f16x2`, halving L2 atomic
-    /// RMW bandwidth (`94.4 MB` vs `188.7 MB` F32), memset size, and conv read size while
-    /// keeping 10 mantissa bits (3 guard bits beyond BF16).
-    pub fn expert_matmul_quantized_combine_f16_grouped(
-        &self,
-        stream: &Arc<CudaStream>,
-        xq: &QuantizedRows,
-        router_weights: &impl DeviceIn<f32>,
-        weights: &ExpertWeights<'_>,
-        out_f16: &mut impl DeviceOut<f16>,
-        scratch: &ExpertScratch,
-    ) -> anyhow::Result<()> {
-        let router_weights = router_weights.view();
-        let mut out_f16 = out_f16.view_mut();
-        let input = GemmInput::Quantized(xq);
-        let shape = check_grouped(
-            stream,
-            &input,
-            weights,
-            None,
-            scratch,
-            "expert_matmul_quantized_combine_f16_grouped",
-        )?;
-        check_combine_buffers(
-            router_weights.len(),
-            out_f16.len(),
-            weights,
-            &shape,
-            "out_f16",
-        )?;
-        if shape.rows == 0 {
-            return Ok(());
-        }
-        ensure!(
-            !matches!(weights.format, ExpertFormat::Mxfp6 { .. }),
-            "FP16 atomic combine does not support MXFP6 weights"
-        );
-        ensure!(
-            weights.n.is_multiple_of(16) && weights.k.is_multiple_of(GEMM_K_MULTIPLE),
-            "expert_matmul needs n a multiple of 16 and k of {GEMM_K_MULTIPLE}, got n = {}, k = {}",
-            weights.n,
-            weights.k
-        );
-        stream.memset_zeros(&mut out_f16)?;
-        let mut output = GemmOutput::CombineF16 {
-            out: out_f16,
-            router_weights,
-        };
-        self.launch_grouped_gemm(
-            stream,
-            &input,
-            weights,
-            &mut output,
-            scratch,
-            &shape,
-            GemmKind::CombineF16,
-        )
-    }
-
     /// [`Self::expert_matmul_swiglu_grouped`] with quantized inputs, as
     /// [`Self::expert_matmul_quantized_grouped`] multiplies them.
     #[expect(
@@ -883,10 +689,6 @@ impl Experts {
             | RowFormat::Fp8PerRowNatural
             | RowFormat::Fp8PerRowPaired => 64,
         };
-        ensure!(
-            !matches!(w13.format, ExpertFormat::Mxfp6 { .. }),
-            "fused SwiGLU-quant does not support MXFP6 weights"
-        );
         ensure!(
             crate::BLOCK_SCALED_MMA
                 || matches!(
@@ -995,60 +797,6 @@ impl Experts {
         self.launch_grouped_gemm(stream, input, weights, &mut output, scratch, &shape, kind)
     }
 
-    /// Launches an `expert_gemm_*_combine` kernel for [`Self::expert_matmul_combine_grouped`]
-    /// and [`Self::expert_matmul_quantized_combine_grouped`], zeroing `out_f32` first.
-    fn gemm_combine(
-        &self,
-        stream: &Arc<CudaStream>,
-        input: &GemmInput<'_, '_>,
-        router_weights: &impl DeviceIn<f32>,
-        weights: &ExpertWeights<'_>,
-        out_f32: &mut impl DeviceOut<f32>,
-        scratch: &ExpertScratch,
-    ) -> anyhow::Result<()> {
-        let router_weights = router_weights.view();
-        let mut out_f32 = out_f32.view_mut();
-        let shape = check_grouped(
-            stream,
-            input,
-            weights,
-            None,
-            scratch,
-            "expert_matmul_combine_grouped",
-        )?;
-        check_combine_buffers(
-            router_weights.len(),
-            out_f32.len(),
-            weights,
-            &shape,
-            "out_f32",
-        )?;
-        if shape.rows == 0 {
-            return Ok(());
-        }
-        ensure!(
-            weights.n.is_multiple_of(16) && weights.k.is_multiple_of(GEMM_K_MULTIPLE),
-            "expert_matmul needs n a multiple of 16 and k of {GEMM_K_MULTIPLE}, got n = {}, \
-             k = {}",
-            weights.n,
-            weights.k
-        );
-        stream.memset_zeros(&mut out_f32)?;
-        let mut output = GemmOutput::CombineF32 {
-            out: out_f32,
-            router_weights,
-        };
-        self.launch_grouped_gemm(
-            stream,
-            input,
-            weights,
-            &mut output,
-            scratch,
-            &shape,
-            GemmKind::CombineF32,
-        )
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "stream, input, weights, output, scratch, validated shape and kernel kind"
@@ -1075,7 +823,7 @@ impl Experts {
         let k_arg = i32::try_from(k).context("k is too large")?;
         let inputs_per_row = shape.inputs_per_row;
         let null: u64 = 0;
-        let softcaps = output.softcaps();
+        let (gate_softcap, up_softcap) = output.softcaps();
         let (config, w_tmap) = gemm_launch_config(stream, weights, shape, &selected)?;
         let mut launch = stream.launch_builder(selected.function);
         match input {
@@ -1100,25 +848,10 @@ impl Experts {
             ExpertFormat::Mxfp8 => {
                 launch.arg(weight).arg(scales).arg(&null);
             }
-            ExpertFormat::Mxfp6 { hi2 } => {
-                launch.arg(weight).arg(hi2).arg(scales);
-            }
         }
         match output {
             GemmOutput::Bf16 { out, .. } => {
                 launch.arg(out);
-            }
-            GemmOutput::CombineF32 {
-                out,
-                router_weights,
-            } => {
-                launch.arg(out).arg(&*router_weights);
-            }
-            GemmOutput::CombineF16 {
-                out,
-                router_weights,
-            } => {
-                launch.arg(out).arg(&*router_weights);
             }
             GemmOutput::SwigluQuant { act_q, .. } => {
                 launch
@@ -1134,16 +867,17 @@ impl Experts {
         if let Some(tmap) = &w_tmap {
             launch.arg(tmap);
         }
-        launch.arg(&n_arg).arg(&k_arg).arg(&inputs_per_row);
-        if let Some((gate_softcap, up_softcap)) = &softcaps {
-            launch.arg(gate_softcap).arg(up_softcap);
-        }
+        launch
+            .arg(&n_arg)
+            .arg(&k_arg)
+            .arg(&inputs_per_row)
+            .arg(&gate_softcap)
+            .arg(&up_softcap);
         // SAFETY: arguments match the selected `expert_gemm_*` variant's ABI: input pointers,
-        // weight/scale pointers (`null` global_scale for MXFP8, `hi2` before `scales` for MXFP6),
-        // output pointers (+ `router_weights` for combine), grouping scratch (`perm`, `tiles`,
-        // `group_counts`), optional 2D weight `TensorMap`, `(n, k, inputs_per_row)`, and
-        // `(gate_softcap, up_softcap)` for plain/SwiGLU kernels. All buffer shapes, stream
-        // grouping, alignment, and format invariants were validated by the caller.
+        // weight/scale pointers (`null` global_scale for MXFP8), output pointers, grouping
+        // scratch (`perm`, `tiles`, `group_counts`), optional 2D weight `TensorMap`,
+        // `(n, k, inputs_per_row)`, and `(gate_softcap, up_softcap)`. All buffer shapes,
+        // stream grouping, alignment, and format invariants were validated by the caller.
         unsafe { launch.launch(config) }?;
         Ok(())
     }
@@ -1161,8 +895,7 @@ impl Experts {
                 let function = match kind {
                     GemmKind::Plain => &self.matmul.gemm[format.index()][0],
                     GemmKind::Swiglu => &self.matmul.gemm[format.index()][1],
-                    GemmKind::CombineF32 => &self.matmul.gemm_combine[format.index()],
-                    GemmKind::CombineF16 | GemmKind::SwigluQuant => {
+                    GemmKind::SwigluQuant => {
                         bail!("BF16 activations do not support {kind:?}")
                     }
                 };
@@ -1182,32 +915,12 @@ impl Experts {
                     let function = match kind {
                         GemmKind::Plain => &self.matmul.gemm_q8[s4][0],
                         GemmKind::Swiglu => &self.matmul.gemm_q8[s4][1],
-                        GemmKind::CombineF32 => &self.matmul.gemm_q8_combine[s4],
-                        GemmKind::CombineF16 => &self.matmul.gemm_q8_combine_f16[s4],
                         GemmKind::SwigluQuant => &self.matmul.fp8_swiglu_quant[s4],
                     };
                     Ok(SelectedKernel {
                         function,
                         shared: ExpertFormat::fp8_shared_bytes(),
                         threads: FP8_GEMM_THREADS,
-                        use_tma: false,
-                    })
-                } else if matches!(format, ExpertFormat::Mxfp6 { .. }) {
-                    let function = match kind {
-                        GemmKind::Plain => &self.matmul.gemm_q_mxfp6[0],
-                        GemmKind::Swiglu => &self.matmul.gemm_q_mxfp6[1],
-                        GemmKind::CombineF32 => &self.matmul.gemm_q_mxfp6_combine,
-                        GemmKind::CombineF16 => {
-                            bail!("FP16 atomic combine does not support MXFP6 weights")
-                        }
-                        GemmKind::SwigluQuant => {
-                            bail!("fused SwiGLU-quant does not support MXFP6 weights")
-                        }
-                    };
-                    Ok(SelectedKernel {
-                        function,
-                        shared: ExpertFormat::mxfp6_quantized_shared_bytes(),
-                        threads: GEMM_THREADS,
                         use_tma: false,
                     })
                 } else {
@@ -1299,25 +1012,4 @@ fn check_grouped(
         inputs_per_row,
         tile_pairs,
     })
-}
-
-fn check_combine_buffers(
-    router_len: usize,
-    out_len: usize,
-    weights: &ExpertWeights<'_>,
-    shape: &GroupedShape,
-    out_name: &str,
-) -> anyhow::Result<()> {
-    ensure!(
-        router_len == shape.pairs,
-        "router_weights has {router_len} elements, expected {} x {SLOTS}",
-        shape.rows
-    );
-    ensure!(
-        out_len == shape.rows * weights.n,
-        "{out_name} has {out_len} elements, expected {} x {}",
-        shape.rows,
-        weights.n
-    );
-    Ok(())
 }

@@ -23,9 +23,7 @@ use half::bf16;
 use siphon_cuda::{
     Gpu,
     draft::rope_inv_freq,
-    ops::draft::{
-        ArgmaxPartials, AttentionScratch, BLOCK, CONTROL, DraftKernels, KvCache, LOGIT_BLOCKS,
-    },
+    ops::draft::{ArgmaxPartials, AttentionScratch, BLOCK, CONTROL, DraftKernels, KvCache},
 };
 
 const EPS: f32 = 1e-6;
@@ -384,44 +382,7 @@ fn silu_mul_matches_reference() -> anyhow::Result<()> {
 }
 
 #[test]
-fn markov_gate_matches_reference() -> anyhow::Result<()> {
-    let t = Setup::new()?;
-    let context = t.f32("gate.context")?;
-    let bias = t.f32("gate.bias")?;
-    let raw = t.f32("gate.raw")?;
-    let state: Vec<f32> = t
-        .fixture
-        .bf16("gate.state")?
-        .0
-        .iter()
-        .map(|v| v.to_f32())
-        .chain(std::iter::repeat_n(0.0, 256))
-        .collect();
-    let mut step_in = t.stream().clone_htod(&state)?;
-    let mut latent = t.stream().alloc_zeros::<f32>(256)?;
-    t.kernels.markov_gate(
-        t.stream(),
-        &raw,
-        &context.slice(..),
-        &bias,
-        &mut step_in,
-        &mut latent,
-    )?;
-    let to_bf16 = |v: Vec<f32>| v.into_iter().map(bf16::from_f32).collect::<Vec<_>>();
-    let state_out = to_bf16(t.stream().clone_dtoh(&step_in)?);
-    assert_bf16_close(
-        "state",
-        &state_out[..256],
-        &t.fixture.bf16("gate.state_out")?.0,
-        1,
-    );
-    let latent = to_bf16(t.stream().clone_dtoh(&latent)?);
-    assert_bf16_close("latent", &latent, &t.fixture.bf16("gate.latent")?.0, 1);
-    Ok(())
-}
-
-#[test]
-fn markov_logits_and_pick_match_reference() -> anyhow::Result<()> {
+fn markov_logits_matches_reference() -> anyhow::Result<()> {
     let t = Setup::new()?;
     let base = t.bf16("logits.base")?;
     let fold_bias = t.bf16("logits.fold_bias")?;
@@ -439,31 +400,7 @@ fn markov_logits_and_pick_match_reference() -> anyhow::Result<()> {
         Some(logits.slice_mut(..)),
         &mut partials,
     )?;
-    t.check("logits", &logits, "logits.out", 1)?;
-
-    // A w1 table whose row r holds r, so step_in shows which row the pick copied.
-    let w1: Vec<bf16> = (0..vocab * 256)
-        .map(|i| bf16::from_f32((i / 256 % 256) as f32))
-        .collect();
-    let w1 = t.stream().clone_htod(&w1)?;
-    let mut step_in = t.stream().alloc_zeros::<f32>(512)?;
-    let mut id = t.stream().alloc_zeros::<i32>(1)?;
-    t.kernels
-        .markov_pick(t.stream(), &partials, &mut id, &w1, &mut step_in)?;
-    let id = t.stream().clone_dtoh(&id)?[0];
-    assert_eq!(
-        id,
-        t.fixture.i32("logits.argmax")?.0[0],
-        "argmax over {LOGIT_BLOCKS} blocks"
-    );
-    let step_in = t.stream().clone_dtoh(&step_in)?;
-    assert!(
-        step_in[256..]
-            .iter()
-            .all(|&v| v.to_bits() == ((id % 256) as f32).to_bits()),
-        "step_in holds the picked token's w1 row"
-    );
-    Ok(())
+    t.check("logits", &logits, "logits.out", 1)
 }
 
 #[test]
