@@ -441,6 +441,99 @@ pub struct Routing {
     sms: usize,
 }
 
+/// Sealed marker mapping depth-attention row state element type (`f32` or `bf16`) to its
+/// compiled kernel table, supported query counts, and diagnostic label.
+trait DepthRowsElem {
+    fn kernels(
+        routing: &Routing,
+        quant: bool,
+    ) -> (&[Vec<CudaFunction>], &'static [usize], &'static str);
+}
+
+impl DepthRowsElem for f32 {
+    fn kernels(
+        routing: &Routing,
+        quant: bool,
+    ) -> (&[Vec<CudaFunction>], &'static [usize], &'static str) {
+        if quant {
+            (
+                &routing.depth_attention_rows_quant_2304,
+                &ROWS_QUANT_QUERY_COUNTS,
+                "quant rows",
+            )
+        } else {
+            (
+                &routing.depth_attention_rows_2304,
+                &ROWS_QUERY_COUNTS,
+                "rows",
+            )
+        }
+    }
+}
+
+impl DepthRowsElem for bf16 {
+    fn kernels(
+        routing: &Routing,
+        quant: bool,
+    ) -> (&[Vec<CudaFunction>], &'static [usize], &'static str) {
+        if quant {
+            (
+                &routing.depth_attention_rows_quant_bf16_2304,
+                &ROWS_BF16_QUANT_QUERY_COUNTS,
+                "bf16 quant rows",
+            )
+        } else {
+            (
+                &routing.depth_attention_rows_bf16_2304,
+                &ROWS_BF16_QUERY_COUNTS,
+                "bf16 rows",
+            )
+        }
+    }
+}
+
+/// Unified destination slot for [`Routing::depth_attention_rows_impl`].
+struct RowsDest<'a> {
+    out: Option<CudaViewMut<'a, bf16>>,
+    weight: Option<&'a CudaSlice<bf16>>,
+    quant: Option<QuantDest<'a>>,
+}
+
+impl<'a> From<NormDest<'a>> for RowsDest<'a> {
+    fn from(d: NormDest<'a>) -> Self {
+        Self {
+            out: Some(d.out),
+            weight: d.weight,
+            quant: None,
+        }
+    }
+}
+
+impl<'a> From<QuantNormDest<'a>> for RowsDest<'a> {
+    fn from(d: QuantNormDest<'a>) -> Self {
+        Self {
+            out: d.out,
+            weight: d.weight,
+            quant: Some(d.quant),
+        }
+    }
+}
+
+/// Element-generic launch descriptor for [`Routing::depth_attention_rows_impl`].
+struct DepthRowsLaunch<'a, T> {
+    blocks: CudaView<'a, T>,
+    partial: RowsPartial<'a>,
+    normed_partial: Option<CudaViewMut<'a, T>>,
+    queries: &'a dyn DeviceIn<f32>,
+    out: Option<CudaViewMut<'a, T>>,
+    probs: Option<CudaViewMut<'a, f32>>,
+    dests: [Option<RowsDest<'a>>; FUSED_DESTS],
+    dst_stride: usize,
+    quant_col_offset: Option<usize>,
+    rows: usize,
+    batch: RowsBatch,
+}
+
 /// Loads a 16-block router cluster function, enabling non-portable cluster size and
 /// verifying hardware support when `cfg(cluster16)` is active.
 fn load_cluster16_router(
@@ -477,6 +570,16 @@ impl Routing {
             sms >= STEP_ROUTER_CLUSTER as usize,
             "CUDA device has {sms} SMs; router clusters require at least {STEP_ROUTER_CLUSTER}"
         );
+        let load_depth_rows = |prefix: &str, query_counts: &[usize]| {
+            query_counts
+                .iter()
+                .map(|nq| {
+                    (1..FUSED_MAX_CANDIDATES)
+                        .map(|nb| module.load_function(&format!("{prefix}_{nb}_{nq}")))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
         Ok(Self {
             router_logits_2304: module.load_function("router_logits_2304")?,
             expert_routing_128_top8: module.load_function("expert_routing_128_top8")?,
@@ -502,51 +605,22 @@ impl Routing {
             )?,
             moe_router_step_logits_rows_2304: module
                 .load_function("moe_router_step_logits_rows_2304")?,
-            depth_attention_rows_2304: ROWS_QUERY_COUNTS
-                .iter()
-                .map(|nq| {
-                    (1..FUSED_MAX_CANDIDATES)
-                        .map(|nb| {
-                            module.load_function(&format!("depth_attention_rows_2304_{nb}_{nq}"))
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .collect::<Result<_, _>>()?,
-            depth_attention_rows_quant_2304: ROWS_QUANT_QUERY_COUNTS
-                .iter()
-                .map(|nq| {
-                    (1..FUSED_MAX_CANDIDATES)
-                        .map(|nb| {
-                            module.load_function(&format!(
-                                "depth_attention_rows_quant_2304_{nb}_{nq}"
-                            ))
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .collect::<Result<_, _>>()?,
-            depth_attention_rows_bf16_2304: ROWS_BF16_QUERY_COUNTS
-                .iter()
-                .map(|nq| {
-                    (1..FUSED_MAX_CANDIDATES)
-                        .map(|nb| {
-                            module
-                                .load_function(&format!("depth_attention_rows_bf16_2304_{nb}_{nq}"))
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .collect::<Result<_, _>>()?,
-            depth_attention_rows_quant_bf16_2304: ROWS_BF16_QUANT_QUERY_COUNTS
-                .iter()
-                .map(|nq| {
-                    (1..FUSED_MAX_CANDIDATES)
-                        .map(|nb| {
-                            module.load_function(&format!(
-                                "depth_attention_rows_quant_bf16_2304_{nb}_{nq}"
-                            ))
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .collect::<Result<_, _>>()?,
+            depth_attention_rows_2304: load_depth_rows(
+                "depth_attention_rows_2304",
+                &ROWS_QUERY_COUNTS,
+            )?,
+            depth_attention_rows_quant_2304: load_depth_rows(
+                "depth_attention_rows_quant_2304",
+                &ROWS_QUANT_QUERY_COUNTS,
+            )?,
+            depth_attention_rows_bf16_2304: load_depth_rows(
+                "depth_attention_rows_bf16_2304",
+                &ROWS_BF16_QUERY_COUNTS,
+            )?,
+            depth_attention_rows_quant_bf16_2304: load_depth_rows(
+                "depth_attention_rows_quant_bf16_2304",
+                &ROWS_BF16_QUANT_QUERY_COUNTS,
+            )?,
             message_bank_quant_gram_bf16_2304: [
                 module.load_function("message_bank_quant_gram_bf16_2304_1")?,
                 module.load_function("message_bank_quant_gram_bf16_2304_2")?,
@@ -1068,24 +1142,20 @@ impl Routing {
         self.depth_attention_rows_batch(stream, d, RowsBatch::default(), eps)
     }
 
-    /// [`Routing::depth_attention_rows`] for `b.count` sets of queries over the same
-    /// candidates in one launch: `d.queries` holds the sets one after another, and set `i`
-    /// writes its weights `i * b.probs_stride` and its destinations `i * b.dst_stride`
-    /// elements after set 0's. Every set sums as a launch of its own would. With more than
-    /// one set, `out` and `normed_partial` must be `None` and the partial not a
-    /// [`RowsPartial::ConvResidual`].
+    /// Element-generic implementation of [`Self::depth_attention_rows_batch`],
+    /// [`Self::depth_attention_rows_quant`], [`Self::depth_attention_rows_bf16`], and
+    /// [`Self::depth_attention_rows_quant_bf16`].
     #[expect(
         clippy::too_many_lines,
-        reason = "validates batched depth-attention inputs and launches kernel"
+        reason = "validates depth-attention rows inputs and launches kernel"
     )]
-    pub fn depth_attention_rows_batch(
+    fn depth_attention_rows_impl<T: DepthRowsElem>(
         &self,
         stream: &CudaStream,
-        d: DepthRows<'_>,
-        b: RowsBatch,
+        d: DepthRowsLaunch<'_, T>,
         eps: f32,
     ) -> anyhow::Result<()> {
-        let DepthRows {
+        let DepthRowsLaunch {
             blocks,
             partial,
             mut normed_partial,
@@ -1094,7 +1164,9 @@ impl Routing {
             mut probs,
             mut dests,
             dst_stride,
+            quant_col_offset,
             rows,
+            batch: b,
         } = d;
         ensure!(rows > 0, "no rows");
         let block_len = rows * HIDDEN;
@@ -1112,7 +1184,7 @@ impl Routing {
         let queries = queries.view();
         let count = b.count.max(1);
         ensure!(
-            queries.len().is_multiple_of(count * HIDDEN),
+            !queries.is_empty() && queries.len().is_multiple_of(count * HIDDEN),
             "queries has {} elements, not {count} sets of whole rows of {HIDDEN}",
             queries.len()
         );
@@ -1126,11 +1198,12 @@ impl Routing {
                     )),
             "a batch of sets writes only weights and destinations"
         );
+        let (kernels, query_counts, label) = T::kernels(self, quant_col_offset.is_some());
         let nq = queries.len() / (count * HIDDEN);
-        let q_index = ROWS_QUERY_COUNTS
+        let q_index = query_counts
             .iter()
             .position(|&n| n == nq)
-            .with_context(|| format!("no rows kernel for {nq} queries"))?;
+            .with_context(|| format!("no {label} kernel for {nq} queries"))?;
         ensure!(
             normed_partial.as_ref().is_none_or(|x| x.len() == block_len),
             "normed_partial must hold {rows} x {HIDDEN} elements"
@@ -1149,13 +1222,35 @@ impl Routing {
             "probs must hold {count} sets of {rows} x {nq} x {} elements",
             nb + 1
         );
-        ensure!(dst_stride >= HIDDEN, "dst_stride is below {HIDDEN}");
+        if quant_col_offset.is_none() {
+            ensure!(dst_stride >= HIDDEN, "dst_stride is below {HIDDEN}");
+        }
         let dest_len = (count - 1) * b.dst_stride + (rows - 1) * dst_stride + HIDDEN;
+        let mut q_mode = 0i32;
         for dest in dests.iter().flatten() {
+            if let Some(bf16_out) = &dest.out {
+                ensure!(dst_stride >= HIDDEN, "dst_stride is below {HIDDEN}");
+                ensure!(
+                    bf16_out.len() >= dest_len,
+                    "destination BF16 buffer must reach {dest_len} elements"
+                );
+            }
             ensure!(
-                dest.out.len() >= dest_len && dest.weight.is_none_or(|w| w.len() == HIDDEN),
-                "destinations must reach {dest_len} elements and norm weights hold {HIDDEN}"
+                dest.weight.is_none_or(|w| w.len() == HIDDEN),
+                "norm weights must hold {HIDDEN} elements"
             );
+            if let (Some(quant), Some(col_offset)) = (&dest.quant, quant_col_offset) {
+                quant.check_strided(rows, HIDDEN, dst_stride, col_offset)?;
+                let mode = quant.format.mode();
+                if q_mode == 0 {
+                    q_mode = mode;
+                } else {
+                    ensure!(
+                        q_mode == mode,
+                        "all {label} destinations must share one QuantFormat"
+                    );
+                }
+            }
         }
 
         let mut args = KernelArgs::default();
@@ -1167,7 +1262,7 @@ impl Routing {
             .opt_mut(out.as_mut(), stream)
             .opt_mut(probs.as_mut(), stream);
         for dest in &mut dests {
-            args.opt_mut(dest.as_mut().map(|d| &mut d.out), stream);
+            args.opt_mut(dest.as_mut().and_then(|d| d.out.as_mut()), stream);
         }
         args.i32(i32::try_from(dst_stride).context("dst_stride too large")?);
         for dest in &dests {
@@ -1180,17 +1275,76 @@ impl Routing {
             .i32(i32::try_from(count).context("too many sets")?)
             .i32(i32::try_from(b.probs_stride).context("probs stride too large")?)
             .i32(i32::try_from(b.dst_stride).context("destination stride too large")?);
-        let function = &self.depth_attention_rows_2304[q_index][nb - 1];
+        if let Some(col_offset) = quant_col_offset {
+            for dest in &mut dests {
+                if let Some(quant) = dest.as_mut().and_then(|d| d.quant.as_mut()) {
+                    let (ptr, _) = quant.values.device_ptr_mut(stream);
+                    args.u64(ptr + u64::try_from(col_offset)?);
+                } else {
+                    args.u64(0);
+                }
+            }
+            for dest in &mut dests {
+                if let Some(quant) = dest.as_mut().and_then(|d| d.quant.as_mut()) {
+                    let (ptr, _) = quant.scales.device_ptr_mut(stream);
+                    args.u64(ptr + u64::try_from(col_offset / 32)?);
+                } else {
+                    args.u64(0);
+                }
+            }
+            for dest in &mut dests {
+                args.opt_mut(
+                    dest.as_mut()
+                        .and_then(|d| d.quant.as_mut())
+                        .and_then(|q| q.outer.as_mut()),
+                    stream,
+                );
+            }
+            args.i32(q_mode);
+        }
+        let function = &kernels[q_index][nb - 1];
         let config = LaunchConfig {
             grid_dim: (count_u32, rows_u32, 1),
             block_dim: (ROWS_DEPTH_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        // SAFETY: the arguments match `depth_attention_rows_2304_<nb>_<nq>`'s signature,
-        // every non-null pointer comes from a live buffer that holds the rows of every set
-        // checked above, each block covers one (set, row) pair of the 2D grid, and the kernel
-        // reads only query 0 before `pdl_wait`.
+        // SAFETY: `T::kernels` selects the exact F32/BF16 and quant/non-quant entry point matching
+        // the pushed arguments; every non-null pointer comes from a live buffer sized for all
+        // `count` sets and `rows` rows as checked above, each block covers one `(set, row)` pair
+        // of the 2D grid, and the kernel reads only query 0 before `pdl_wait()`.
         unsafe { args.launch_pdl(stream, function, config) }
+    }
+
+    /// [`Routing::depth_attention_rows`] for `b.count` sets of queries over the same
+    /// candidates in one launch: `d.queries` holds the sets one after another, and set `i`
+    /// writes its weights `i * b.probs_stride` and its destinations `i * b.dst_stride`
+    /// elements after set 0's. Every set sums as a launch of its own would. With more than
+    /// one set, `out` and `normed_partial` must be `None` and the partial not a
+    /// [`RowsPartial::ConvResidual`].
+    pub fn depth_attention_rows_batch(
+        &self,
+        stream: &CudaStream,
+        d: DepthRows<'_>,
+        b: RowsBatch,
+        eps: f32,
+    ) -> anyhow::Result<()> {
+        self.depth_attention_rows_impl::<f32>(
+            stream,
+            DepthRowsLaunch {
+                blocks: d.blocks,
+                partial: d.partial,
+                normed_partial: d.normed_partial,
+                queries: d.queries,
+                out: d.out,
+                probs: d.probs,
+                dests: d.dests.map(|dest| dest.map(Into::into)),
+                dst_stride: d.dst_stride,
+                quant_col_offset: None,
+                rows: d.rows,
+                batch: b,
+            },
+            eps,
+        )
     }
 
     /// [`Routing::depth_attention_rows`] with fused MXFP8 or NVFP4 activation quantization
@@ -1198,145 +1352,29 @@ impl Routing {
     /// writes quantized activations from registers (and BF16 only when `dest.out` is `Some`),
     /// matching [`Self::depth_attention_rows`] followed by the standalone quantizer bit for
     /// bit.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "validates buffers and mirrors the kernel signature"
-    )]
     pub fn depth_attention_rows_quant(
         &self,
         stream: &CudaStream,
         d: DepthRowsQuant<'_>,
         eps: f32,
     ) -> anyhow::Result<()> {
-        let DepthRowsQuant {
-            blocks,
-            partial,
-            mut normed_partial,
-            queries,
-            mut out,
-            mut probs,
-            mut dests,
-            dst_stride,
-            quant_col_offset,
-            rows,
-        } = d;
-        ensure!(rows > 0, "no rows");
-        let block_len = rows * HIDDEN;
-        ensure!(
-            blocks.len().is_multiple_of(block_len),
-            "blocks has {} elements, not a multiple of {rows} x {HIDDEN}",
-            blocks.len()
-        );
-        let nb = blocks.len() / block_len;
-        ensure!(
-            (1..FUSED_MAX_CANDIDATES).contains(&nb),
-            "{nb} blocks; 1 to {} fit",
-            FUSED_MAX_CANDIDATES - 1
-        );
-        let queries = queries.view();
-        ensure!(
-            !queries.is_empty() && queries.len().is_multiple_of(HIDDEN),
-            "queries has {} elements, not whole rows of {HIDDEN}",
-            queries.len()
-        );
-        let nq = queries.len() / HIDDEN;
-        let q_index = ROWS_QUANT_QUERY_COUNTS
-            .iter()
-            .position(|&n| n == nq)
-            .with_context(|| format!("no quant rows kernel for {nq} queries"))?;
-        ensure!(
-            normed_partial.as_ref().is_none_or(|x| x.len() == block_len),
-            "normed_partial must hold {rows} x {HIDDEN} elements"
-        );
-        ensure!(
-            out.as_ref().is_none_or(|x| x.len() == rows * nq * HIDDEN),
-            "out must hold {rows} x {nq} x {HIDDEN} elements"
-        );
-        let probs_len = rows * nq * (nb + 1);
-        ensure!(
-            probs.as_ref().is_none_or(|x| x.len() == probs_len),
-            "probs must hold {rows} x {nq} x {} elements",
-            nb + 1
-        );
-        let dest_len = (rows - 1) * dst_stride + HIDDEN;
-        let mut q_mode = 0i32;
-        for dest in dests.iter().flatten() {
-            if let Some(bf16_out) = &dest.out {
-                ensure!(dst_stride >= HIDDEN, "dst_stride is below {HIDDEN}");
-                ensure!(
-                    bf16_out.len() >= dest_len,
-                    "destination BF16 buffer must reach {dest_len} elements"
-                );
-            }
-            ensure!(
-                dest.weight.is_none_or(|w| w.len() == HIDDEN),
-                "norm weights must hold {HIDDEN} elements"
-            );
-            dest.quant
-                .check_strided(rows, HIDDEN, dst_stride, quant_col_offset)?;
-            let mode = dest.quant.format.mode();
-            if q_mode == 0 {
-                q_mode = mode;
-            } else {
-                ensure!(
-                    q_mode == mode,
-                    "all depth_attention_rows_quant destinations must share one QuantFormat"
-                );
-            }
-        }
-
-        let mut args = KernelArgs::default();
-        args.ptr(&blocks, stream)
-            .i32(i32::try_from(block_len).context("too many rows")?);
-        push_rows_partial(&mut args, partial, block_len, stream)?;
-        args.opt_mut(normed_partial.as_mut(), stream)
-            .ptr(&queries, stream)
-            .opt_mut(out.as_mut(), stream)
-            .opt_mut(probs.as_mut(), stream);
-        for dest in &mut dests {
-            args.opt_mut(dest.as_mut().and_then(|d| d.out.as_mut()), stream);
-        }
-        args.i32(i32::try_from(dst_stride).context("dst_stride too large")?);
-        for dest in &dests {
-            args.opt(dest.as_ref().and_then(|d| d.weight), stream);
-        }
-        let rows_u32 = u32::try_from(rows).context("too many rows")?;
-        args.f32(eps)
-            .f32((HIDDEN as f32).sqrt().recip())
-            .i32(1)
-            .i32(0)
-            .i32(0);
-        for dest in &mut dests {
-            if let Some(d) = dest.as_mut() {
-                let (ptr, _) = d.quant.values.device_ptr_mut(stream);
-                args.u64(ptr + u64::try_from(quant_col_offset)?);
-            } else {
-                args.u64(0);
-            }
-        }
-        for dest in &mut dests {
-            if let Some(d) = dest.as_mut() {
-                let (ptr, _) = d.quant.scales.device_ptr_mut(stream);
-                args.u64(ptr + u64::try_from(quant_col_offset / 32)?);
-            } else {
-                args.u64(0);
-            }
-        }
-        for dest in &mut dests {
-            args.opt_mut(dest.as_mut().and_then(|d| d.quant.outer.as_mut()), stream);
-        }
-        args.i32(q_mode);
-        let function = &self.depth_attention_rows_quant_2304[q_index][nb - 1];
-        let config = LaunchConfig {
-            grid_dim: (1, rows_u32, 1),
-            block_dim: (ROWS_DEPTH_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: the arguments match `depth_attention_rows_quant_2304_<nb>_<nq>`'s signature,
-        // every non-null pointer comes from a live buffer sized for `rows` as checked above,
-        // each block covers one row of the 2D grid, and the kernel reads only query 0 before
-        // `pdl_wait`.
-        unsafe { args.launch_pdl(stream, function, config) }
+        self.depth_attention_rows_impl::<f32>(
+            stream,
+            DepthRowsLaunch {
+                blocks: d.blocks,
+                partial: d.partial,
+                normed_partial: d.normed_partial,
+                queries: d.queries,
+                out: d.out,
+                probs: d.probs,
+                dests: d.dests.map(|dest| dest.map(Into::into)),
+                dst_stride: d.dst_stride,
+                quant_col_offset: Some(d.quant_col_offset),
+                rows: d.rows,
+                batch: RowsBatch::default(),
+            },
+            eps,
+        )
     }
 
     /// BF16-state counterpart of [`Self::depth_attention_rows`] for non-invariant prefill.
@@ -1346,234 +1384,49 @@ impl Routing {
         d: DepthRowsBf16<'_>,
         eps: f32,
     ) -> anyhow::Result<()> {
-        let DepthRowsBf16 {
-            blocks,
-            partial,
-            mut normed_partial,
-            queries,
-            mut out,
-            mut probs,
-            mut dests,
-            dst_stride,
-            rows,
-        } = d;
-        ensure!(rows > 0, "no rows");
-        let block_len = rows * HIDDEN;
-        ensure!(
-            blocks.len().is_multiple_of(block_len),
-            "blocks has {} elements, not a multiple of {rows} x {HIDDEN}",
-            blocks.len()
-        );
-        let nb = blocks.len() / block_len;
-        ensure!(
-            (1..FUSED_MAX_CANDIDATES).contains(&nb),
-            "{nb} blocks; 1 to {} fit",
-            FUSED_MAX_CANDIDATES - 1
-        );
-        let queries = queries.view();
-        ensure!(
-            !queries.is_empty() && queries.len().is_multiple_of(HIDDEN),
-            "queries has {} elements, not whole rows of {HIDDEN}",
-            queries.len()
-        );
-        let nq = queries.len() / HIDDEN;
-        let q_index = ROWS_BF16_QUERY_COUNTS
-            .iter()
-            .position(|&n| n == nq)
-            .with_context(|| format!("no bf16 rows kernel for {nq} queries"))?;
-        ensure!(
-            normed_partial.as_ref().is_none_or(|x| x.len() == block_len),
-            "normed_partial must hold {rows} x {HIDDEN} elements"
-        );
-        ensure!(
-            out.as_ref().is_none_or(|x| x.len() == rows * nq * HIDDEN),
-            "out must hold {rows} x {nq} x {HIDDEN} elements"
-        );
-        let probs_len = rows * nq * (nb + 1);
-        ensure!(
-            probs.as_ref().is_none_or(|x| x.len() == probs_len),
-            "probs must hold {rows} x {nq} x {} elements",
-            nb + 1
-        );
-        ensure!(dst_stride >= HIDDEN, "dst_stride is below {HIDDEN}");
-        let dest_len = (rows - 1) * dst_stride + HIDDEN;
-        for dest in dests.iter().flatten() {
-            ensure!(
-                dest.out.len() >= dest_len && dest.weight.is_none_or(|w| w.len() == HIDDEN),
-                "destinations must reach {dest_len} elements and norm weights hold {HIDDEN}"
-            );
-        }
-
-        let mut args = KernelArgs::default();
-        args.ptr(&blocks, stream)
-            .i32(i32::try_from(block_len).context("too many rows")?);
-        push_rows_partial(&mut args, partial, block_len, stream)?;
-        args.opt_mut(normed_partial.as_mut(), stream)
-            .ptr(&queries, stream)
-            .opt_mut(out.as_mut(), stream)
-            .opt_mut(probs.as_mut(), stream);
-        for dest in &mut dests {
-            args.opt_mut(dest.as_mut().map(|d| &mut d.out), stream);
-        }
-        args.i32(i32::try_from(dst_stride).context("dst_stride too large")?);
-        for dest in &dests {
-            args.opt(dest.as_ref().and_then(|d| d.weight), stream);
-        }
-        let rows_u32 = u32::try_from(rows).context("too many rows")?;
-        args.f32(eps)
-            .f32((HIDDEN as f32).sqrt().recip())
-            .i32(1)
-            .i32(0)
-            .i32(0);
-        let function = &self.depth_attention_rows_bf16_2304[q_index][nb - 1];
-        let config = LaunchConfig {
-            grid_dim: (1, rows_u32, 1),
-            block_dim: (ROWS_DEPTH_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: arguments match `depth_attention_rows_bf16_2304_<nb>_<nq>`, every non-null
-        // pointer is validated above, and only query 0 is read before `pdl_wait()`.
-        unsafe { args.launch_pdl(stream, function, config) }
+        self.depth_attention_rows_impl::<bf16>(
+            stream,
+            DepthRowsLaunch {
+                blocks: d.blocks,
+                partial: d.partial,
+                normed_partial: d.normed_partial,
+                queries: d.queries,
+                out: d.out,
+                probs: d.probs,
+                dests: d.dests.map(|dest| dest.map(Into::into)),
+                dst_stride: d.dst_stride,
+                quant_col_offset: None,
+                rows: d.rows,
+                batch: RowsBatch::default(),
+            },
+            eps,
+        )
     }
 
     /// BF16-state counterpart of [`Self::depth_attention_rows_quant`] for non-invariant prefill.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "validates buffers and mirrors the kernel signature"
-    )]
     pub fn depth_attention_rows_quant_bf16(
         &self,
         stream: &CudaStream,
         d: DepthRowsQuantBf16<'_>,
         eps: f32,
     ) -> anyhow::Result<()> {
-        let DepthRowsQuantBf16 {
-            blocks,
-            partial,
-            mut normed_partial,
-            queries,
-            mut out,
-            mut probs,
-            mut dests,
-            dst_stride,
-            quant_col_offset,
-            rows,
-        } = d;
-        ensure!(rows > 0, "no rows");
-        let block_len = rows * HIDDEN;
-        ensure!(
-            blocks.len().is_multiple_of(block_len),
-            "blocks has {} elements, not a multiple of {rows} x {HIDDEN}",
-            blocks.len()
-        );
-        let nb = blocks.len() / block_len;
-        ensure!(
-            (1..FUSED_MAX_CANDIDATES).contains(&nb),
-            "{nb} blocks; 1 to {} fit",
-            FUSED_MAX_CANDIDATES - 1
-        );
-        let queries = queries.view();
-        ensure!(
-            !queries.is_empty() && queries.len().is_multiple_of(HIDDEN),
-            "queries has {} elements, not whole rows of {HIDDEN}",
-            queries.len()
-        );
-        let nq = queries.len() / HIDDEN;
-        let q_index = ROWS_BF16_QUANT_QUERY_COUNTS
-            .iter()
-            .position(|&n| n == nq)
-            .with_context(|| format!("no bf16 quant rows kernel for {nq} queries"))?;
-        ensure!(
-            normed_partial.as_ref().is_none_or(|x| x.len() == block_len),
-            "normed_partial must hold {rows} x {HIDDEN} elements"
-        );
-        ensure!(
-            out.as_ref().is_none_or(|x| x.len() == rows * nq * HIDDEN),
-            "out must hold {rows} x {nq} x {HIDDEN} elements"
-        );
-        let probs_len = rows * nq * (nb + 1);
-        ensure!(
-            probs.as_ref().is_none_or(|x| x.len() == probs_len),
-            "probs must hold {rows} x {nq} x {} elements",
-            nb + 1
-        );
-        let dest_len = (rows - 1) * dst_stride + HIDDEN;
-        let mut q_mode = 0i32;
-        for dest in dests.iter().flatten() {
-            if let Some(bf16_out) = &dest.out {
-                ensure!(dst_stride >= HIDDEN, "dst_stride is below {HIDDEN}");
-                ensure!(
-                    bf16_out.len() >= dest_len,
-                    "destination BF16 buffer must reach {dest_len} elements"
-                );
-            }
-            ensure!(
-                dest.weight.is_none_or(|w| w.len() == HIDDEN),
-                "norm weights must hold {HIDDEN} elements"
-            );
-            dest.quant
-                .check_strided(rows, HIDDEN, dst_stride, quant_col_offset)?;
-            let mode = dest.quant.format.mode();
-            if q_mode == 0 {
-                q_mode = mode;
-            } else {
-                ensure!(
-                    q_mode == mode,
-                    "all depth_attention_rows_quant_bf16 destinations must share one QuantFormat"
-                );
-            }
-        }
-
-        let mut args = KernelArgs::default();
-        args.ptr(&blocks, stream)
-            .i32(i32::try_from(block_len).context("too many rows")?);
-        push_rows_partial(&mut args, partial, block_len, stream)?;
-        args.opt_mut(normed_partial.as_mut(), stream)
-            .ptr(&queries, stream)
-            .opt_mut(out.as_mut(), stream)
-            .opt_mut(probs.as_mut(), stream);
-        for dest in &mut dests {
-            args.opt_mut(dest.as_mut().and_then(|d| d.out.as_mut()), stream);
-        }
-        args.i32(i32::try_from(dst_stride).context("dst_stride too large")?);
-        for dest in &dests {
-            args.opt(dest.as_ref().and_then(|d| d.weight), stream);
-        }
-        let rows_u32 = u32::try_from(rows).context("too many rows")?;
-        args.f32(eps)
-            .f32((HIDDEN as f32).sqrt().recip())
-            .i32(1)
-            .i32(0)
-            .i32(0);
-        for dest in &mut dests {
-            if let Some(d) = dest.as_mut() {
-                let (ptr, _) = d.quant.values.device_ptr_mut(stream);
-                args.u64(ptr + u64::try_from(quant_col_offset)?);
-            } else {
-                args.u64(0);
-            }
-        }
-        for dest in &mut dests {
-            if let Some(d) = dest.as_mut() {
-                let (ptr, _) = d.quant.scales.device_ptr_mut(stream);
-                args.u64(ptr + u64::try_from(quant_col_offset / 32)?);
-            } else {
-                args.u64(0);
-            }
-        }
-        for dest in &mut dests {
-            args.opt_mut(dest.as_mut().and_then(|d| d.quant.outer.as_mut()), stream);
-        }
-        args.i32(q_mode);
-        let function = &self.depth_attention_rows_quant_bf16_2304[q_index][nb - 1];
-        let config = LaunchConfig {
-            grid_dim: (1, rows_u32, 1),
-            block_dim: (ROWS_DEPTH_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: arguments match `depth_attention_rows_quant_bf16_2304_<nb>_<nq>`, every
-        // non-null pointer is validated above, and only query 0 is read before `pdl_wait()`.
-        unsafe { args.launch_pdl(stream, function, config) }
+        self.depth_attention_rows_impl::<bf16>(
+            stream,
+            DepthRowsLaunch {
+                blocks: d.blocks,
+                partial: d.partial,
+                normed_partial: d.normed_partial,
+                queries: d.queries,
+                out: d.out,
+                probs: d.probs,
+                dests: d.dests.map(|dest| dest.map(Into::into)),
+                dst_stride: d.dst_stride,
+                quant_col_offset: Some(d.quant_col_offset),
+                rows: d.rows,
+                batch: RowsBatch::default(),
+            },
+            eps,
+        )
     }
 
     /// Quantizes all `nb + 1` BF16 message-bank candidates (`blocks[0..nb]` + `bank_normed`)

@@ -6,10 +6,8 @@ mod expert_matmul;
 use std::{fmt, str::FromStr, sync::Arc};
 
 use anyhow::{Context as _, bail, ensure};
-#[cfg(not(sm89))]
-use cudarc::driver::DevicePtr as _;
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, LaunchConfig, PushKernelArg as _,
+    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg as _,
     sys::CUdevice_attribute,
 };
 use half::bf16;
@@ -190,7 +188,7 @@ impl ExpertFormat<'_> {
         MATVEC_WARPS * 32 * MATVEC_CHUNKS * chunk_values / k
     }
 
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Self::Nvfp4 {
                 scale_base: None, ..
@@ -278,7 +276,7 @@ pub enum SplitExpertFormat<'a> {
 }
 
 impl SplitExpertFormat<'_> {
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Self::Nvfp4 {
                 scale_base: None, ..
@@ -429,15 +427,20 @@ pub struct ExpertWeights<'a> {
 }
 
 /// Checked shapes of one `expert_matvec` or `expert_matmul` call.
-struct Shape {
-    experts: usize,
-    rows: usize,
+pub(crate) struct Shape {
+    pub(crate) experts: usize,
+    pub(crate) rows: usize,
     /// 1 for one input shared by the 8 slots, 8 for one input per slot.
-    inputs_per_row: i32,
+    pub(crate) inputs_per_row: i32,
 }
 
 impl ExpertWeights<'_> {
-    fn check(&self, x_len: usize, indices_len: usize, out_len: usize) -> anyhow::Result<Shape> {
+    pub(crate) fn check(
+        &self,
+        x_len: usize,
+        indices_len: usize,
+        out_len: usize,
+    ) -> anyhow::Result<Shape> {
         let &ExpertWeights {
             format,
             weight,
@@ -693,77 +696,6 @@ impl QuantizedRows {
 /// Device scratch for [`Experts::expert_matmul`]: the (row, slot) pairs sorted by expert and
 /// the list of tiles. Create it once for the largest call.
 #[derive(Debug)]
-/// 128-byte aligned `CUtensorMap` wrapper matching `TensorMap` in `expert_matmul.cu`.
-#[repr(C, align(128))]
-#[derive(Clone, Copy)]
-struct TensorMap(cudarc::driver::sys::CUtensorMap);
-
-impl Default for TensorMap {
-    fn default() -> Self {
-        // SAFETY: zero-initialized opaque descriptor; unused on sm_89 and encoded before launch
-        // on sm_120a.
-        Self(unsafe { std::mem::zeroed() })
-    }
-}
-
-// SAFETY: `TensorMap` is a 128-byte POD descriptor passed by value to `__grid_constant__`.
-unsafe impl DeviceRepr for TensorMap {}
-
-/// Encodes `[experts * n, row_bytes]` row-major `u8` weights into a `SWIZZLE_64B` 2D TMA
-/// descriptor with box `[64, 128]`.
-#[cfg_attr(
-    sm89,
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "sm_120a path returns CUDA driver errors"
-    )
-)]
-fn encode_weight_tma_2d(
-    weight: &CudaSlice<u8>,
-    stream: &CudaStream,
-    total_rows: usize,
-    row_bytes: usize,
-) -> anyhow::Result<TensorMap> {
-    #[cfg(sm89)]
-    {
-        let _ = (weight, stream, total_rows, row_bytes);
-        Ok(TensorMap::default())
-    }
-    #[cfg(not(sm89))]
-    {
-        use cudarc::driver::sys;
-        let (ptr, _) = weight.device_ptr(stream);
-        let mut tmap = TensorMap::default();
-        let global_dim = [u64::try_from(row_bytes)?, u64::try_from(total_rows)?];
-        let global_strides = [u64::try_from(row_bytes)?];
-        let box_dim = [64u32, u32::try_from(GEMM_COLUMNS)?];
-        let element_strides = [1u32, 1u32];
-        // SAFETY: `ptr` is 16-byte aligned device memory of shape `[total_rows, row_bytes]` with
-        // `row_bytes % 64 == 0`, and all array lengths match `tensorRank = 2`.
-        let res = unsafe {
-            sys::cuTensorMapEncodeTiled(
-                &raw mut tmap.0,
-                sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
-                2,
-                ptr as *mut std::ffi::c_void,
-                global_dim.as_ptr(),
-                global_strides.as_ptr(),
-                box_dim.as_ptr(),
-                element_strides.as_ptr(),
-                sys::CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
-                sys::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_64B,
-                sys::CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-                sys::CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
-            )
-        };
-        ensure!(
-            res == sys::CUresult::CUDA_SUCCESS,
-            "cuTensorMapEncodeTiled failed: {res:?} (ptr={ptr:#x}, rows={total_rows}, row_bytes={row_bytes})"
-        );
-        Ok(tmap)
-    }
-}
-
 pub struct ExpertScratch {
     /// Flat pair index `row * 8 + slot` of each pair, in expert order, then the pairs with
     /// unknown ids.
@@ -1220,13 +1152,7 @@ impl Experts {
             rows,
             inputs_per_row,
         } = weights.check(x.len(), indices.len(), out.len())?;
-        let &ExpertWeights {
-            format,
-            weight,
-            scales,
-            n,
-            k,
-        } = weights;
+        let &ExpertWeights { format, n, k, .. } = weights;
         let k_index = MATVEC_K
             .iter()
             .position(|&supported| supported == k)
@@ -1241,7 +1167,7 @@ impl Experts {
         }
         let mut args = KernelArgs::default();
         args.ptr(&x, stream).ptr(&indices, stream);
-        push_weight_args(&mut args, weight, scales, format, stream);
+        push_weight_args(&mut args, weights, stream);
         args.ptr_mut(&mut out, stream)
             .i32(i32::try_from(n).context("n is too large")?)
             .i32(inputs_per_row)
@@ -1298,109 +1224,18 @@ impl Experts {
         up_softcap: f32,
         end: Option<MoeEnd<'_>>,
     ) -> anyhow::Result<()> {
-        let (x, indices, mut act, mut out, mut sync) = (
-            x.view(),
-            indices.view(),
-            act.view_mut(),
-            out.view_mut(),
-            sync.view_mut(),
-        );
-        ensure!(
-            w13.k == MLP_K13 && w13.n == 2 * MLP_K2 && w2.k == MLP_K2,
-            "expert_mlp needs w13 of {} x {MLP_K13} and w2 of input width {MLP_K2}, got {} x {} \
-             and {}",
-            2 * MLP_K2,
-            w13.n,
-            w13.k,
-            w2.k
-        );
-        let gate_up = w13.check(x.len(), indices.len(), 2 * act.len())?;
-        ensure!(gate_up.inputs_per_row == 1, "x must hold one input per row");
-        let down = w2.check(act.len(), indices.len(), out.len())?;
-        ensure!(
-            w13.format.index() == w2.format.index() && gate_up.experts == down.experts,
-            "w13 and w2 must share format and expert count"
-        );
-        let pairs = gate_up.rows * SLOTS;
-        ensure!(
-            sync.len() > pairs,
-            "sync has {} elements, expected at least {}",
-            sync.len(),
-            1 + pairs
-        );
-        let block_rows2 = w2.format.matvec_block_rows(MLP_K2);
-        ensure!(
-            w2.n.is_multiple_of(block_rows2),
-            "expert_mlp needs w2's n a multiple of {block_rows2}, got {}",
-            w2.n
-        );
-        if let Some(end) = &end {
-            ensure!(
-                pairs == SLOTS && w2.n == HIDDEN,
-                "ending the MoE block needs one row and w2.n = {HIDDEN}, got {pairs} pairs \
-                 and {}",
-                w2.n
-            );
-            ensure!(
-                sync.len() > pairs + w2.n / block_rows2,
-                "sync has {} elements, expected at least {}",
-                sync.len(),
-                1 + pairs + w2.n / block_rows2
-            );
-            ensure!(
-                end.weights.len() == SLOTS
-                    && end.conv_weight.len() == CONV_TAPS * HIDDEN
-                    && end.conv_state.len() == (CONV_TAPS - 1) * HIDDEN
-                    && end.residual.len() == HIDDEN
-                    && end.hidden.len() == HIDDEN,
-                "the MoE block's end needs 8 weights, [2304, 4] conv taps, a [3, 2304] conv \
-                 state, and 2304-wide residual and hidden"
-            );
-        }
-        if pairs == 0 {
-            return Ok(());
-        }
-        let tiles13 = w13.n / w13.format.matvec_block_rows(MLP_K13);
-        let tiles2 = w2.n / block_rows2;
-        let blocks = mlp_grid_blocks(pairs, tiles13, tiles2, self.mlp_blocks[w13.format.index()]);
-        let mut args = KernelArgs::default();
-        args.ptr(&x, stream).ptr(&indices, stream);
-        push_weight_args(&mut args, w13.weight, w13.scales, w13.format, stream);
-        push_weight_args(&mut args, w2.weight, w2.scales, w2.format, stream);
-        args.ptr_mut(&mut act, stream)
-            .ptr_mut(&mut out, stream)
-            .i32(i32::try_from(w2.n).context("n is too large")?)
-            .i32(i32::try_from(pairs).context("too many rows")?)
-            .i32(i32::try_from(gate_up.experts).context("too many experts")?)
-            .f32(gate_softcap)
-            .f32(up_softcap)
-            .ptr_mut(&mut sync, stream);
-        match end {
-            Some(end) => args
-                .ptr(end.weights, stream)
-                .ptr(end.conv_weight, stream)
-                .ptr_mut(end.conv_state, stream)
-                .ptr(end.residual, stream)
-                .ptr_mut(end.hidden, stream),
-            None => args.u64(0).u64(0).u64(0).u64(0).u64(0),
-        };
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(blocks)?, 1, 1),
-            block_dim: (u32::try_from(MATVEC_WARPS * 32)?, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: the arguments match `expert_mlp_*(const bf16*, const int*, const u8*,
-        // const u8*, const float*, const u8*, const u8*, const float*, bf16*, bf16*, int, int,
-        // int, float, float, unsigned*, const float*, const bf16*, float*, const float*,
-        // bf16*)`. The checks above give `x` one 2304-wide input per row, `act` 1152 values
-        // and `out` w2.n values per pair, the weights the kernel's shapes and `experts`
-        // experts each, and `sync` room for its 1 + pairs counters, and with `end` its
-        // per-tile counters, zero as the kernel leaves them; `end`'s buffers have the lengths
-        // checked above, and a null `hidden` makes the kernel read none of them. The grid has at most one block per task, and all
-        // its blocks fit on the GPU at once (`mlp_blocks`), which the kernel's waits
-        // need. Only the NVFP4 kernel reads the global scales, which then hold `experts`
-        // values. The kernel reads nothing before `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.mlp[w13.format.index()], config) }
+        self.run_mlp(
+            stream,
+            x,
+            indices,
+            MlpWeights::Full(w13, w2),
+            act,
+            out,
+            sync,
+            gate_softcap,
+            up_softcap,
+            end,
+        )
     }
 
     /// Split/offloaded form of [`Self::expert_mlp`] for layers with `0 <= gpu_experts < 128`
@@ -1421,6 +1256,115 @@ impl Experts {
         up_softcap: f32,
         end: Option<MoeEnd<'_>>,
     ) -> anyhow::Result<()> {
+        self.run_mlp(
+            stream,
+            x,
+            indices,
+            MlpWeights::Split(w13, w2),
+            act,
+            out,
+            sync,
+            gate_softcap,
+            up_softcap,
+            end,
+        )
+    }
+
+    fn validate_mlp_weights(
+        &self,
+        weights: MlpWeights<'_>,
+        x_len: usize,
+        indices_len: usize,
+        act_len: usize,
+        out_len: usize,
+    ) -> anyhow::Result<MlpPlan<'_>> {
+        match weights {
+            MlpWeights::Full(w13, w2) => {
+                ensure!(
+                    w13.k == MLP_K13 && w13.n == 2 * MLP_K2 && w2.k == MLP_K2,
+                    "expert_mlp needs w13 of {} x {MLP_K13} and w2 of input width {MLP_K2}, \
+                     got {} x {} and {}",
+                    2 * MLP_K2,
+                    w13.n,
+                    w13.k,
+                    w2.k
+                );
+                let gate_up = w13.check(x_len, indices_len, 2 * act_len)?;
+                ensure!(gate_up.inputs_per_row == 1, "x must hold one input per row");
+                let down = w2.check(act_len, indices_len, out_len)?;
+                let fmt = w13.format.index();
+                ensure!(
+                    fmt == w2.format.index() && gate_up.experts == down.experts,
+                    "w13 and w2 must share format and expert count"
+                );
+                Ok(MlpPlan {
+                    w2_n: w2.n,
+                    pairs: gate_up.rows * SLOTS,
+                    experts: gate_up.experts,
+                    gpu_experts: None,
+                    tiles13: w13.n / w13.format.matvec_block_rows(MLP_K13),
+                    block_rows2: w2.format.matvec_block_rows(MLP_K2),
+                    max_blocks: self.mlp_blocks[fmt],
+                    kernel: &self.mlp[fmt],
+                })
+            }
+            MlpWeights::Split(w13, w2) => {
+                ensure!(
+                    w13.k == MLP_K13 && w13.n == 2 * MLP_K2 && w2.k == MLP_K2,
+                    "expert_mlp_split shape mismatch"
+                );
+                w13.check()?;
+                w2.check()?;
+                let fmt = w13.format.index();
+                ensure!(
+                    fmt == w2.format.index()
+                        && w13.total_experts == w2.total_experts
+                        && w13.gpu_experts == w2.gpu_experts,
+                    "w13 and w2 must share format, total_experts, and gpu_experts"
+                );
+                ensure!(
+                    indices_len.is_multiple_of(SLOTS),
+                    "indices has {indices_len} elements, not a multiple of {SLOTS}"
+                );
+                let rows = indices_len / SLOTS;
+                let pairs = rows * SLOTS;
+                ensure!(
+                    x_len == rows * MLP_K13 && act_len == pairs * MLP_K2 && out_len == pairs * w2.n,
+                    "expert_mlp_split buffer length mismatch"
+                );
+                let max_blocks = if w13.gpu_experts == 0 {
+                    self.sms.min(self.mlp_split_blocks[fmt])
+                } else {
+                    self.mlp_split_blocks[fmt]
+                };
+                Ok(MlpPlan {
+                    w2_n: w2.n,
+                    pairs,
+                    experts: w13.total_experts,
+                    gpu_experts: Some(w13.gpu_experts),
+                    tiles13: w13.n / w13.format.matvec_block_rows(MLP_K13),
+                    block_rows2: w2.format.matvec_block_rows(MLP_K2),
+                    max_blocks,
+                    kernel: &self.mlp_split[fmt],
+                })
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "two projections and two caps")]
+    fn run_mlp(
+        &self,
+        stream: &CudaStream,
+        x: &impl DeviceIn<bf16>,
+        indices: &impl DeviceIn<i32>,
+        weights: MlpWeights<'_>,
+        act: &mut impl DeviceOut<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        sync: &mut impl DeviceOut<u32>,
+        gate_softcap: f32,
+        up_softcap: f32,
+        end: Option<MoeEnd<'_>>,
+    ) -> anyhow::Result<()> {
         let (x, indices, mut act, mut out, mut sync) = (
             x.view(),
             indices.view(),
@@ -1428,70 +1372,45 @@ impl Experts {
             out.view_mut(),
             sync.view_mut(),
         );
-        ensure!(
-            w13.k == MLP_K13 && w13.n == 2 * MLP_K2 && w2.k == MLP_K2,
-            "expert_mlp_split shape mismatch"
-        );
-        w13.check()?;
-        w2.check()?;
-        let fmt = w13.format.index();
-        ensure!(
-            fmt == w2.format.index()
-                && w13.total_experts == w2.total_experts
-                && w13.gpu_experts == w2.gpu_experts,
-            "w13 and w2 must share format, total_experts, and gpu_experts"
-        );
-        ensure!(
-            indices.len().is_multiple_of(SLOTS),
-            "indices has {} elements, not a multiple of {SLOTS}",
-            indices.len()
-        );
-        let rows = indices.len() / SLOTS;
-        let pairs = rows * SLOTS;
-        ensure!(
-            x.len() == rows * MLP_K13 && act.len() == pairs * MLP_K2 && out.len() == pairs * w2.n,
-            "expert_mlp_split buffer length mismatch"
-        );
-        ensure!(
-            sync.len() > pairs,
-            "sync has {} elements, expected at least {}",
+        let plan =
+            self.validate_mlp_weights(weights, x.len(), indices.len(), act.len(), out.len())?;
+        check_mlp_tail(
+            plan.pairs,
+            plan.w2_n,
+            plan.block_rows2,
             sync.len(),
-            1 + pairs
-        );
-        let block_rows2 = w2.format.matvec_block_rows(MLP_K2);
-        ensure!(
-            w2.n.is_multiple_of(block_rows2),
-            "expert_mlp_split needs w2.n a multiple of {block_rows2}, got {}",
-            w2.n
-        );
-        if end.is_some() {
-            ensure!(
-                pairs == SLOTS && w2.n == HIDDEN && sync.len() > pairs + w2.n / block_rows2,
-                "invalid MoeEnd for expert_mlp_split"
-            );
-        }
-        if pairs == 0 {
+            end.as_ref(),
+        )?;
+        if plan.pairs == 0 {
             return Ok(());
         }
-        let tiles13 = w13.n / w13.format.matvec_block_rows(MLP_K13);
-        let tiles2 = w2.n / block_rows2;
-        let max_blocks = if w13.gpu_experts == 0 {
-            self.sms.min(self.mlp_split_blocks[fmt])
-        } else {
-            self.mlp_split_blocks[fmt]
-        };
-        let blocks = mlp_grid_blocks(pairs, tiles13, tiles2, max_blocks);
+        let blocks = mlp_grid_blocks(
+            plan.pairs,
+            plan.tiles13,
+            plan.w2_n / plan.block_rows2,
+            plan.max_blocks,
+        );
         let mut args = KernelArgs::default();
         args.ptr(&x, stream).ptr(&indices, stream);
-        push_split_weight_args(&mut args, w13, stream);
-        push_split_weight_args(&mut args, w2, stream);
+        match weights {
+            MlpWeights::Full(w13, w2) => {
+                push_weight_args(&mut args, w13, stream);
+                push_weight_args(&mut args, w2, stream);
+            }
+            MlpWeights::Split(w13, w2) => {
+                push_split_weight_args(&mut args, w13, stream);
+                push_split_weight_args(&mut args, w2, stream);
+            }
+        }
         args.ptr_mut(&mut act, stream)
             .ptr_mut(&mut out, stream)
-            .i32(i32::try_from(w2.n).context("n is too large")?)
-            .i32(i32::try_from(pairs).context("too many rows")?)
-            .i32(i32::try_from(w13.total_experts).context("too many experts")?)
-            .i32(i32::try_from(w13.gpu_experts).context("too many gpu experts")?)
-            .f32(gate_softcap)
+            .i32(i32::try_from(plan.w2_n).context("n is too large")?)
+            .i32(i32::try_from(plan.pairs).context("too many rows")?)
+            .i32(i32::try_from(plan.experts).context("too many experts")?);
+        if let Some(gpu_experts) = plan.gpu_experts {
+            args.i32(i32::try_from(gpu_experts).context("too many gpu experts")?);
+        }
+        args.f32(gate_softcap)
             .f32(up_softcap)
             .ptr_mut(&mut sync, stream);
         match end {
@@ -1508,10 +1427,67 @@ impl Experts {
             block_dim: (u32::try_from(MATVEC_WARPS * 32)?, 1, 1),
             shared_mem_bytes: 0,
         };
-        // SAFETY: arguments match `expert_mlp_split_*`; all pointers and lengths are checked
-        // above, and the kernel reads nothing before `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.mlp_split[fmt], config) }
+        // SAFETY: arguments match `expert_mlp[_split]_*`. The checks above size `x`, `act`, `out`,
+        // both projections, `sync`, and optional `end` buffers; all grid blocks fit on the GPU at
+        // once, and the kernel reads nothing before `pdl_wait`.
+        unsafe { args.launch_pdl(stream, plan.kernel, config) }
     }
+}
+
+#[derive(Clone, Copy)]
+enum MlpWeights<'a> {
+    Full(&'a ExpertWeights<'a>, &'a ExpertWeights<'a>),
+    Split(&'a SplitExpertWeights<'a>, &'a SplitExpertWeights<'a>),
+}
+
+struct MlpPlan<'a> {
+    w2_n: usize,
+    pairs: usize,
+    experts: usize,
+    gpu_experts: Option<usize>,
+    tiles13: usize,
+    block_rows2: usize,
+    max_blocks: usize,
+    kernel: &'a CudaFunction,
+}
+
+fn check_mlp_tail(
+    pairs: usize,
+    w2_n: usize,
+    block_rows2: usize,
+    sync_len: usize,
+    end: Option<&MoeEnd<'_>>,
+) -> anyhow::Result<()> {
+    ensure!(
+        sync_len > pairs,
+        "sync has {sync_len} elements, expected at least {}",
+        1 + pairs
+    );
+    ensure!(
+        w2_n.is_multiple_of(block_rows2),
+        "expert_mlp needs w2's n a multiple of {block_rows2}, got {w2_n}"
+    );
+    if let Some(end) = end {
+        ensure!(
+            pairs == SLOTS && w2_n == HIDDEN,
+            "ending the MoE block needs one row and w2.n = {HIDDEN}, got {pairs} pairs and {w2_n}"
+        );
+        ensure!(
+            sync_len > pairs + w2_n / block_rows2,
+            "sync has {sync_len} elements, expected at least {}",
+            1 + pairs + w2_n / block_rows2
+        );
+        ensure!(
+            end.weights.len() == SLOTS
+                && end.conv_weight.len() == CONV_TAPS * HIDDEN
+                && end.conv_state.len() == (CONV_TAPS - 1) * HIDDEN
+                && end.residual.len() == HIDDEN
+                && end.hidden.len() == HIDDEN,
+            "the MoE block's end needs 8 weights, [2304, 4] conv taps, a [3, 2304] conv \
+             state, and 2304-wide residual and hidden"
+        );
+    }
+    Ok(())
 }
 
 /// Pushes split device/host pointers for `expert_mlp_split_*` and `expert_mlp_rows[_wide]_split_*`.
@@ -1572,37 +1548,31 @@ pub(crate) fn push_split_weight_args(
     }
 }
 
-/// Pushes the weight, scale, and format-specific auxiliary pointer arguments for `expert_matvec_*`
-/// and `expert_mlp_*`:
+/// Pushes the weight, scale, and format-specific auxiliary pointer arguments for `expert_matvec_*`,
+/// `expert_mlp_*`, and `expert_mlp_rows_*`:
 /// - NVFP4 (8-bit): `(weight, scales, global_scale)`
 /// - NVFP4 (4-bit): `(weight, scales, scale_base, global_scale)`
 /// - MXFP8: `(weight, scales, nullptr)`
 /// - MXFP6: `(w_lo4, w_hi2, scales)`
-fn push_weight_args(
-    args: &mut KernelArgs,
-    weight: &CudaSlice<u8>,
-    scales: &CudaSlice<u8>,
-    format: ExpertFormat<'_>,
-    stream: &CudaStream,
-) {
-    match format {
+pub(crate) fn push_weight_args(args: &mut KernelArgs, p: &ExpertWeights<'_>, stream: &CudaStream) {
+    match p.format {
         ExpertFormat::Nvfp4 {
             global_scale,
             scale_base,
         } => {
-            args.ptr(weight, stream).ptr(scales, stream);
+            args.ptr(p.weight, stream).ptr(p.scales, stream);
             if let Some(base) = scale_base {
                 args.ptr(base, stream);
             }
             args.ptr(global_scale, stream);
         }
         ExpertFormat::Mxfp8 => {
-            args.ptr(weight, stream).ptr(scales, stream).u64(0);
+            args.ptr(p.weight, stream).ptr(p.scales, stream).u64(0);
         }
         ExpertFormat::Mxfp6 { hi2 } => {
-            args.ptr(weight, stream)
+            args.ptr(p.weight, stream)
                 .ptr(hi2, stream)
-                .ptr(scales, stream);
+                .ptr(p.scales, stream);
         }
     }
 }

@@ -27,7 +27,22 @@ pub mod vision;
 use std::{fmt, str::FromStr};
 
 use anyhow::{Context as _, ensure};
-use cudarc::driver::CudaViewMut;
+use cudarc::driver::{CudaFunction, CudaViewMut, sys::CUfunction_attribute};
+
+/// Checks that a device buffer has exact element/byte length `want`.
+pub(crate) fn check_len(name: &str, got: usize, want: usize) -> anyhow::Result<()> {
+    ensure!(got == want, "{name} has {got} elements, expected {want}");
+    Ok(())
+}
+
+/// Raises a kernel's dynamic shared memory limit to `bytes`.
+pub(crate) fn set_max_dynamic_smem(func: &CudaFunction, bytes: usize) -> anyhow::Result<()> {
+    func.set_attribute(
+        CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+        i32::try_from(bytes)?,
+    )?;
+    Ok(())
+}
 
 /// Quantized activation layout written by fused norm-quant epilogues
 /// (`src/ops/include/quant_epilogue.cuh`).

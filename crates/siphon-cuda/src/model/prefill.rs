@@ -15,7 +15,7 @@ use std::{fmt, str::FromStr, sync::Arc};
 
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _};
-use half::{bf16, f16};
+use half::bf16;
 use siphon::TextConfig;
 
 use super::{
@@ -38,8 +38,8 @@ use crate::{
         linear_nvfp4::Nvfp4Rows,
         linear_rows::{self, RowsProduct, RowsWeight},
         misc::{
-            GATE_SLOTS, GateNormQuant, GateOut3Buffers, GateOut3BuffersBf16, GateOut3Slot,
-            GateRowsSlot, MessageMix, MessageMixBf16,
+            GATE_SLOTS, GateMixRef, GateNormKind, GateNormQuant, GateOut3BuffersRef, GateOut3Slot,
+            GateRowsSlot, GateState as MiscGateState,
         },
         norm::{AttentionPostRows, AttentionPostRowsPacked, KvConvWeights},
         routing::{
@@ -681,12 +681,6 @@ struct MoeRows {
     down_quant: ArenaSlice<bf16>,
     /// The combined expert outputs, the post-MLP conv's input.
     combined: ArenaSlice<bf16>,
-    /// Fused `w2` weighted-combine F32 output (`[rows, hidden]`, non-invariant prefill only),
-    /// aliasing `down_quant` (quantized mode) or `down` (BF16 mode) with zero extra arena bytes.
-    combined_f32: Option<ArenaSlice<f32>>,
-    /// Fused `w2` weighted-combine FP16 output (`[rows, hidden]`, Blackwell quantized/FP8
-    /// prefill), aliasing `combined_f32` (`down_quant`) with zero extra arena bytes.
-    combined_f16: Option<ArenaSlice<f16>>,
     /// Grouping of the (row, slot) pairs by expert, shared by w13 and w2 (prefill only).
     experts: Option<ExpertScratch>,
     /// The quantized `w13` inputs of `ExpertActivations::Quantized` / `Fp8` (prefill only).
@@ -824,6 +818,62 @@ pub(super) struct PrefillScratch {
     _arena: DeviceArena,
 }
 
+enum MlpPartial<'a> {
+    /// Residual is already written into `p.residual`.
+    Residual,
+    /// Fuse post-attention short conv + residual into MLP depth attention.
+    Conv {
+        conv: &'a mut CudaSlice<f32>,
+        block_start: bool,
+        shift: bool,
+    },
+    /// Fuse batched post-attention short conv + residual into MLP depth attention.
+    ConvBatch { index: usize, block_start: bool },
+}
+
+struct PrefillArenaOffsets {
+    dense: Option<(usize, usize)>,
+    proj: Option<usize>,
+    gate_down: usize,
+    gate_down_len: usize,
+    gate_out: usize,
+    gate_out_slots: usize,
+    attention_inputs: usize,
+    gate_in0: usize,
+    gate_in1: usize,
+    gate_in2: usize,
+    gate_in3: Option<usize>,
+    mlp_input: usize,
+    gate: usize,
+    sinks: usize,
+    r: usize,
+    bias: usize,
+    bias_rows: usize,
+    q_raw: usize,
+    r_raw: usize,
+    k_raw: Option<usize>,
+    v_raw: Option<usize>,
+    k_dynamic: usize,
+    v_dynamic: usize,
+    attn_partials: Option<usize>,
+    attn_out: Option<usize>,
+    attn_gated: usize,
+    logits: usize,
+    indices: usize,
+    weights: usize,
+    act: usize,
+    down: usize,
+    act_quant: usize,
+    down_quant: usize,
+    combined: usize,
+    router: Option<usize>,
+    quantized: Option<(usize, usize, usize)>,
+    quantized_in: Option<(usize, usize, usize)>,
+    head_capped: Option<usize>,
+    bank_linear: Option<(usize, usize, usize)>,
+    arena_bytes: usize,
+}
+
 impl PrefillScratch {
     /// Buffers for chunks of up to `rows` rows. With `invariant`, each row's results depend
     /// only on its position, its token and the state before it, bit for bit: not on the
@@ -927,87 +977,45 @@ impl PrefillScratch {
         let prefill_dense_vals = rows * (MESSAGE_SLOTS * hidden).max(q_dims);
         let prefill_bias_rows = rows.min(STEP_ROWS);
 
-        let (
-            off_dense,
-            off_proj,
-            off_gate_down,
-            gate_down_len,
-            off_gate_out,
-            gate_out_slots,
-            off_attention_inputs,
-            off_gate_in0,
-            off_gate_in1,
-            off_gate_in2,
-            off_gate_in3,
-            off_mlp_input,
-            off_gate,
-            off_sinks,
-            off_r,
-            off_bias,
-            bias_rows,
-            off_q_raw,
-            off_r_raw,
-            off_k_raw,
-            off_v_raw,
-            off_k_dynamic,
-            off_v_dynamic,
-            off_attn_partials,
-            off_attn_out,
-            off_attn_gated,
-            off_logits,
-            off_indices,
-            off_weights,
-            off_act,
-            off_down,
-            off_act_quant,
-            off_down_quant,
-            off_combined,
-            off_combined_f32,
-            off_router,
-            off_quantized,
-            off_quantized_in,
-            off_head_capped,
-            off_bank_linear,
-            arena_bytes,
-        ) = if invariant {
+        let off = if invariant {
             let mut b_gate_shared = ArenaCursor::at(region_b_base);
-            let off_gate_out = b_gate_shared.alloc::<f32>(GATE_SLOTS * rows * hidden);
-            let off_gate_down = b_gate_shared.alloc::<bf16>(MESSAGE_SLOTS * rows * rank);
+            let gate_out = b_gate_shared.alloc::<f32>(GATE_SLOTS * rows * hidden);
+            let gate_down = b_gate_shared.alloc::<bf16>(MESSAGE_SLOTS * rows * rank);
             let mut b_gate_a = ArenaCursor::at(b_gate_shared.end());
-            let off_attention_inputs = b_gate_a.alloc::<f32>(rows * 3 * hidden);
-            let off_gate_in0 = b_gate_a.alloc::<bf16>(rows * 2 * hidden);
-            let off_gate_in1 = b_gate_a.alloc::<bf16>(rows * 2 * hidden);
-            let off_gate_in2 = b_gate_a.alloc::<bf16>(rows * 2 * hidden);
+            let attention_inputs = b_gate_a.alloc::<f32>(rows * 3 * hidden);
+            let gate_in0 = b_gate_a.alloc::<bf16>(rows * 2 * hidden);
+            let gate_in1 = b_gate_a.alloc::<bf16>(rows * 2 * hidden);
+            let gate_in2 = b_gate_a.alloc::<bf16>(rows * 2 * hidden);
             let mut b_gate_c1 = ArenaCursor::at(b_gate_shared.end());
-            let off_mlp_input = b_gate_c1.alloc::<f32>(rows * hidden);
+            let mlp_input = b_gate_c1.alloc::<f32>(rows * hidden);
 
             let mut b_attn = ArenaCursor::at(region_b_base);
-            let off_gate = b_attn.alloc::<bf16>(rows * q_dims);
-            let off_sinks = b_attn.alloc::<bf16>(rows * heads);
-            let off_r = b_attn.alloc::<bf16>(rows * rel_dims);
-            let off_bias = b_attn.alloc::<bf16>(rows * bias_dims);
+            let gate = b_attn.alloc::<bf16>(rows * q_dims);
+            let sinks = b_attn.alloc::<bf16>(rows * heads);
+            let r = b_attn.alloc::<bf16>(rows * rel_dims);
+            let bias = b_attn.alloc::<bf16>(rows * bias_dims);
             let b_attn_post_bias = b_attn.end();
             let mut b_attn_raw = ArenaCursor::at(b_attn_post_bias);
-            let off_q_raw = b_attn_raw.alloc::<bf16>(rows * q_dims);
-            let off_r_raw = b_attn_raw.alloc::<bf16>(rows * rel_dims);
-            let off_k_dynamic = b_attn_raw.alloc::<bf16>(rows * dynamic);
-            let off_v_dynamic = b_attn_raw.alloc::<bf16>(rows * dynamic);
+            let q_raw = b_attn_raw.alloc::<bf16>(rows * q_dims);
+            let r_raw = b_attn_raw.alloc::<bf16>(rows * rel_dims);
+            let k_dynamic = b_attn_raw.alloc::<bf16>(rows * dynamic);
+            let v_dynamic = b_attn_raw.alloc::<bf16>(rows * dynamic);
             let mut b_attn_out = ArenaCursor::at(b_attn_post_bias);
-            let off_attn_gated = b_attn_out.alloc::<bf16>(rows * q_dims);
+            let attn_gated = b_attn_out.alloc::<bf16>(rows * q_dims);
             let b_attn_end = b_attn_raw.end().max(b_attn_out.end());
 
             let mut b_moe = ArenaCursor::at(region_b_base);
-            let off_logits = b_moe.alloc::<f32>(rows * cfg.n_routed_experts);
-            let off_indices = b_moe.alloc::<i32>(rows * top_k);
-            let off_weights = b_moe.alloc::<f32>(rows * top_k);
+            let logits = b_moe.alloc::<f32>(rows * cfg.n_routed_experts);
+            let indices = b_moe.alloc::<i32>(rows * top_k);
+            let weights = b_moe.alloc::<f32>(rows * top_k);
             let b_moe_post_hdr = b_moe.end();
             let mut b_router = ArenaCursor::at(b_moe_post_hdr);
-            let off_router = b_router.alloc::<f32>(
+            let router = b_router.alloc::<f32>(
                 crate::ops::routing::ROUTER_SPLITS * rows * crate::ops::routing::EXPERTS,
             );
-            let off_act = b_moe.alloc::<bf16>(rows * top_k * width);
-            let off_down = b_moe.alloc::<bf16>(rows * top_k * hidden);
-            let off_combined = b_moe.alloc::<bf16>(rows * hidden);
+            let act = b_moe.alloc::<bf16>(rows * top_k * width);
+            let down = b_moe.alloc::<bf16>(rows * top_k * hidden);
+            let combined = b_moe.alloc::<bf16>(rows * hidden);
             let b_moe_end = b_moe.end().max(b_router.end());
 
             let arena_bytes = b_embed
@@ -1016,49 +1024,48 @@ impl PrefillScratch {
                 .max(b_gate_c1.end())
                 .max(b_attn_end)
                 .max(b_moe_end);
-            (
-                None,
-                None,
-                off_gate_down,
-                MESSAGE_SLOTS * rows * rank,
-                off_gate_out,
-                GATE_SLOTS,
-                off_attention_inputs,
-                off_gate_in0,
-                off_gate_in1,
-                off_gate_in2,
-                None,
-                off_mlp_input,
-                off_gate,
-                off_sinks,
-                off_r,
-                off_bias,
-                rows,
-                off_q_raw,
-                off_r_raw,
-                None,
-                None,
-                off_k_dynamic,
-                off_v_dynamic,
-                None,
-                None,
-                off_attn_gated,
-                off_logits,
-                off_indices,
-                off_weights,
-                off_act,
-                off_down,
-                off_act,
-                off_down,
-                off_combined,
-                Some(off_router),
-                None,
-                None,
-                None,
-                None,
-                None,
+            PrefillArenaOffsets {
+                dense: None,
+                proj: None,
+                gate_down,
+                gate_down_len: MESSAGE_SLOTS * rows * rank,
+                gate_out,
+                gate_out_slots: GATE_SLOTS,
+                attention_inputs,
+                gate_in0,
+                gate_in1,
+                gate_in2,
+                gate_in3: None,
+                mlp_input,
+                gate,
+                sinks,
+                r,
+                bias,
+                bias_rows: rows,
+                q_raw,
+                r_raw,
+                k_raw: None,
+                v_raw: None,
+                k_dynamic,
+                v_dynamic,
+                attn_partials: None,
+                attn_out: None,
+                attn_gated,
+                logits,
+                indices,
+                weights,
+                act,
+                down,
+                act_quant: act,
+                down_quant: down,
+                combined,
+                router: Some(router),
+                quantized: None,
+                quantized_in: None,
+                head_capped: None,
+                bank_linear: None,
                 arena_bytes,
-            )
+            }
         } else {
             // Non-invariant prefill: `gate.dense` sits at the start of Region B for Phases A/B/C1
             // (dead in Phase C2 MoE). Phase A (`b_gdown`, `attention_inputs`, 1 reused `gate.inputs`
@@ -1066,57 +1073,56 @@ impl PrefillScratch {
             // and Phase C1a (shifted before Phase C1b writes `gate.down`). `gate.out` aliases
             // `gate.inputs[0]` (Phase A) / `gate.inputs[3]` (Phase C1).
             let mut b_dense = ArenaCursor::at(region_b_base);
-            let off_dense_vals = b_dense.alloc::<u8>(prefill_dense_vals);
-            let off_dense_scales = b_dense.alloc::<u8>((prefill_dense_vals / 32).max(1));
+            let dense_vals = b_dense.alloc::<u8>(prefill_dense_vals);
+            let dense_scales = b_dense.alloc::<u8>((prefill_dense_vals / 32).max(1));
             let mut b_gdown = ArenaCursor::at(b_dense.end());
-            let off_gate_down = b_gdown.alloc::<bf16>(GATE_SLOTS * rows * rank);
+            let gate_down = b_gdown.alloc::<bf16>(GATE_SLOTS * rows * rank);
             let mut b_proj = ArenaCursor::at(b_dense.end());
-            let off_proj = b_proj.alloc::<bf16>(rows * hidden);
+            let proj = b_proj.alloc::<bf16>(rows * hidden);
 
             let mut b_gate_a = ArenaCursor::at(b_gdown.end());
-            let off_attention_inputs = b_gate_a.alloc::<bf16>(rows * 3 * hidden);
-            let mut b_bank_pre = ArenaCursor::at(off_attention_inputs);
-            let off_bank_gram = b_bank_pre.alloc::<f32>(rows * 16);
-            let off_bank_norm_probs =
+            let attention_inputs = b_gate_a.alloc::<bf16>(rows * 3 * hidden);
+            let mut b_bank_pre = ArenaCursor::at(attention_inputs);
+            let bank_gram = b_bank_pre.alloc::<f32>(rows * 16);
+            let bank_norm_probs =
                 b_bank_pre.alloc::<f32>(looped * MESSAGE_SLOTS * rows * MESSAGE_SLOTS);
-            let off_bank_cand_down = b_bank_pre.alloc::<bf16>(MESSAGE_SLOTS * 8 * rows * rank);
-            let off_bank_linear = Some((off_bank_gram, off_bank_norm_probs, off_bank_cand_down));
+            let bank_cand_down = b_bank_pre.alloc::<bf16>(MESSAGE_SLOTS * 8 * rows * rank);
+            let bank_linear = Some((bank_gram, bank_norm_probs, bank_cand_down));
             let gate_in_base = b_gate_a.end().max(b_bank_pre.end());
             let mut b_gate_a_tail = ArenaCursor::at(gate_in_base);
-            let off_gate_in0 = b_gate_a_tail.alloc::<bf16>(rows * 2 * hidden);
-            let off_gate_in1 = off_gate_in0;
-            let off_gate_in2 = off_gate_in0;
+            let gate_in0 = b_gate_a_tail.alloc::<bf16>(rows * 2 * hidden);
+            let gate_in1 = gate_in0;
+            let gate_in2 = gate_in0;
             // `gate.out` (1 BF16 slot = rows * hidden * 2 <= rows * 2 * hidden * 2) aliases
             // `gate.inputs[0]` in Phase A and `gate.inputs[3]` in Phase C1.
             let mut b_gate_c1 = ArenaCursor::at(b_proj.end());
-            let off_mlp_input = b_gate_c1.alloc::<bf16>(rows * hidden);
+            let mlp_input = b_gate_c1.alloc::<bf16>(rows * hidden);
             // `b_proj + mlp_input` (4 * hidden B/row) < `b_gdown + attention_inputs` (6 * hidden + 6 * rank B/row),
-            // so `off_gate_in3 == off_gate_out == off_gate_in0` never overlaps `proj` or `mlp_input`.
-            debug_assert!(b_gate_c1.end() <= off_gate_in0);
-            let off_gate_in3 = off_gate_in0;
-            let off_gate_out = off_gate_in0;
-            let mut b_gate_c1_end_cur = ArenaCursor::at(off_gate_in3);
+            // so `gate_in3 == gate_out == gate_in0` never overlaps `proj` or `mlp_input`.
+            debug_assert!(b_gate_c1.end() <= gate_in0);
+            let gate_in3 = gate_in0;
+            let gate_out = gate_in0;
+            let mut b_gate_c1_end_cur = ArenaCursor::at(gate_in3);
             let _ = b_gate_c1_end_cur.alloc::<bf16>(rows * 2 * hidden);
             let b_gate_c1_end = b_gate_c1_end_cur.end();
 
             let mut b_attn = ArenaCursor::at(b_proj.end());
-            let off_gate = b_attn.alloc::<bf16>(rows * q_dims);
-            let off_sinks = b_attn.alloc::<bf16>(rows * heads);
-            let off_r = b_attn.alloc::<bf16>(rows * rel_dims);
-            let off_bias = b_attn.alloc::<bf16>(prefill_bias_rows * bias_dims);
+            let gate = b_attn.alloc::<bf16>(rows * q_dims);
+            let sinks = b_attn.alloc::<bf16>(rows * heads);
+            let r = b_attn.alloc::<bf16>(rows * rel_dims);
+            let bias = b_attn.alloc::<bf16>(prefill_bias_rows * bias_dims);
             let b_attn_sub = b_attn.end();
             let mut b_attn_raw = ArenaCursor::at(b_attn_sub);
-            let off_q_raw = b_attn_raw.alloc::<bf16>(rows * q_dims);
-            let off_r_raw = b_attn_raw.alloc::<bf16>(rows * rel_dims);
-            let off_k_raw = b_attn_raw.alloc::<bf16>(rows * kv_dims);
-            let off_v_raw = b_attn_raw.alloc::<bf16>(rows * kv_dims);
-            let off_k_dynamic = b_attn_raw.alloc::<bf16>(rows * dynamic);
-            let off_v_dynamic = b_attn_raw.alloc::<bf16>(rows * dynamic);
+            let q_raw = b_attn_raw.alloc::<bf16>(rows * q_dims);
+            let r_raw = b_attn_raw.alloc::<bf16>(rows * rel_dims);
+            let k_raw = b_attn_raw.alloc::<bf16>(rows * kv_dims);
+            let v_raw = b_attn_raw.alloc::<bf16>(rows * kv_dims);
+            let k_dynamic = b_attn_raw.alloc::<bf16>(rows * dynamic);
+            let v_dynamic = b_attn_raw.alloc::<bf16>(rows * dynamic);
             let mut b_attn_exec = ArenaCursor::at(b_attn_sub);
-            let off_attn_partials =
-                b_attn_exec.alloc::<f32>(2 * sm_blocks * attention::PREFILL_SLOT);
-            let off_attn_out = b_attn_exec.alloc::<bf16>(rows * q_dims);
-            let off_attn_gated = b_attn_exec.alloc::<bf16>(rows * q_dims);
+            let attn_partials = b_attn_exec.alloc::<f32>(2 * sm_blocks * attention::PREFILL_SLOT);
+            let attn_out = b_attn_exec.alloc::<bf16>(rows * q_dims);
+            let attn_gated = b_attn_exec.alloc::<bf16>(rows * q_dims);
             let b_attn_end = b_attn_raw.end().max(b_attn_exec.end());
 
             // Phase C2 (MoE): dual non-overlapping views inside one unified region:
@@ -1126,54 +1132,44 @@ impl PrefillScratch {
             //   - `quantized_in` sits after `max(b_act_q, b_gate_c1_end)` so Blackwell fused
             //     Phase C1 norm-quant can write `quantized_in` without touching Phase C1 or `act_quant`.
             let mut b_moe_hdr = ArenaCursor::at(region_b_base);
-            let off_logits = b_moe_hdr.alloc::<f32>(rows * cfg.n_routed_experts);
-            let off_indices = b_moe_hdr.alloc::<i32>(rows * top_k);
-            let off_weights = b_moe_hdr.alloc::<f32>(rows * top_k);
+            let logits = b_moe_hdr.alloc::<f32>(rows * cfg.n_routed_experts);
+            let indices = b_moe_hdr.alloc::<i32>(rows * top_k);
+            let weights = b_moe_hdr.alloc::<f32>(rows * top_k);
 
             let mut b_combined = ArenaCursor::at(b_moe_hdr.end());
-            let off_combined = b_combined.alloc::<bf16>(rows * hidden);
+            let combined = b_combined.alloc::<bf16>(rows * hidden);
 
             let mut b_moe_q = ArenaCursor::at(b_moe_hdr.end());
-            let off_q_vals = b_moe_q.alloc::<u8>(q_vals);
-            let off_q_scales = b_moe_q.alloc::<u8>((q_vals / 16).max(1));
-            let off_q_outer = b_moe_q.alloc::<f32>(pairs);
+            let q_vals_off = b_moe_q.alloc::<u8>(q_vals);
+            let q_scales_off = b_moe_q.alloc::<u8>((q_vals / 16).max(1));
+            let q_outer_off = b_moe_q.alloc::<f32>(pairs);
             let b_moe_q_body_base = b_moe_q.end();
             let mut b_router = ArenaCursor::at(b_moe_q_body_base);
-            let off_router = b_router.alloc::<f32>(
+            let router = b_router.alloc::<f32>(
                 crate::ops::routing::ROUTER_SPLITS * rows * crate::ops::routing::EXPERTS,
             );
             let mut b_act_q = ArenaCursor::at(b_moe_q_body_base);
-            let off_act_quant = b_act_q.alloc::<bf16>(rows * top_k * width);
+            let act_quant = b_act_q.alloc::<bf16>(rows * top_k * width);
             let mut b_down_q = ArenaCursor::at(b_moe_q_body_base);
-            let off_down_quant = b_down_q.alloc::<bf16>(rows * top_k * hidden);
+            let down_quant = b_down_q.alloc::<bf16>(rows * top_k * hidden);
             let mut b_q_in = ArenaCursor::at(b_act_q.end().max(b_gate_c1_end));
-            let off_qin_vals = b_q_in.alloc::<u8>(q_in_vals);
-            let off_qin_scales = b_q_in.alloc::<u8>((q_in_vals / 16).max(1));
-            let off_qin_outer = b_q_in.alloc::<f32>(rows);
+            let qin_vals = b_q_in.alloc::<u8>(q_in_vals);
+            let qin_scales = b_q_in.alloc::<u8>((q_in_vals / 16).max(1));
+            let qin_outer = b_q_in.alloc::<f32>(rows);
             let b_moe_q_end = b_router.end().max(b_down_q.end()).max(b_q_in.end());
 
-            let (off_act, off_down, off_combined_f32, b_moe_end) = if quantized_experts {
-                (
-                    off_act_quant,
-                    off_down_quant,
-                    Some(off_down_quant),
-                    b_moe_q_end,
-                )
+            let (act, down, b_moe_end) = if quantized_experts {
+                (act_quant, down_quant, b_moe_q_end)
             } else {
                 let mut b_moe_bf16 = ArenaCursor::at(b_moe_hdr.end());
-                let off_act = b_moe_bf16.alloc::<bf16>(rows * top_k * width);
-                let off_down = b_moe_bf16.alloc::<bf16>(rows * top_k * hidden);
-                debug_assert!(b_combined.end() <= off_down);
-                (
-                    off_act,
-                    off_down,
-                    Some(off_down),
-                    b_moe_bf16.end().max(b_moe_q_end),
-                )
+                let act = b_moe_bf16.alloc::<bf16>(rows * top_k * width);
+                let down = b_moe_bf16.alloc::<bf16>(rows * top_k * hidden);
+                debug_assert!(b_combined.end() <= down);
+                (act, down, b_moe_bf16.end().max(b_moe_q_end))
             };
 
             let mut b_head = ArenaCursor::at(region_b_base);
-            let off_head_capped = b_head.alloc::<f32>(HEAD_ROWS * cfg.unpadded_vocab_size);
+            let head_capped = b_head.alloc::<f32>(HEAD_ROWS * cfg.unpadded_vocab_size);
 
             let arena_bytes = b_embed
                 .end()
@@ -1182,53 +1178,52 @@ impl PrefillScratch {
                 .max(b_attn_end)
                 .max(b_moe_end)
                 .max(b_head.end());
-            (
-                Some((off_dense_vals, off_dense_scales)),
-                Some(off_proj),
-                off_gate_down,
-                GATE_SLOTS * rows * rank,
-                off_gate_out,
-                1,
-                off_attention_inputs,
-                off_gate_in0,
-                off_gate_in1,
-                off_gate_in2,
-                Some(off_gate_in3),
-                off_mlp_input,
-                off_gate,
-                off_sinks,
-                off_r,
-                off_bias,
-                prefill_bias_rows,
-                off_q_raw,
-                off_r_raw,
-                Some(off_k_raw),
-                Some(off_v_raw),
-                off_k_dynamic,
-                off_v_dynamic,
-                Some(off_attn_partials),
-                Some(off_attn_out),
-                off_attn_gated,
-                off_logits,
-                off_indices,
-                off_weights,
-                off_act,
-                off_down,
-                off_act_quant,
-                off_down_quant,
-                off_combined,
-                off_combined_f32,
-                Some(off_router),
-                Some((off_q_vals, off_q_scales, off_q_outer)),
-                Some((off_qin_vals, off_qin_scales, off_qin_outer)),
-                Some(off_head_capped),
-                off_bank_linear,
+            PrefillArenaOffsets {
+                dense: Some((dense_vals, dense_scales)),
+                proj: Some(proj),
+                gate_down,
+                gate_down_len: GATE_SLOTS * rows * rank,
+                gate_out,
+                gate_out_slots: 1,
+                attention_inputs,
+                gate_in0,
+                gate_in1,
+                gate_in2,
+                gate_in3: Some(gate_in3),
+                mlp_input,
+                gate,
+                sinks,
+                r,
+                bias,
+                bias_rows: prefill_bias_rows,
+                q_raw,
+                r_raw,
+                k_raw: Some(k_raw),
+                v_raw: Some(v_raw),
+                k_dynamic,
+                v_dynamic,
+                attn_partials: Some(attn_partials),
+                attn_out: Some(attn_out),
+                attn_gated,
+                logits,
+                indices,
+                weights,
+                act,
+                down,
+                act_quant,
+                down_quant,
+                combined,
+                router: Some(router),
+                quantized: Some((q_vals_off, q_scales_off, q_outer_off)),
+                quantized_in: Some((qin_vals, qin_scales, qin_outer)),
+                head_capped: Some(head_capped),
+                bank_linear,
                 arena_bytes,
-            )
+            }
         };
-        let arena = DeviceArena::new(stream, arena_bytes)?;
+        let arena = DeviceArena::new(stream, off.arena_bytes)?;
 
-        let gate_dense = if let Some((off_v, off_s)) = off_dense {
+        let gate_dense = if let Some((off_v, off_s)) = off.dense {
             Fp8Rows::from_arena(
                 arena.slice(stream, off_v, prefill_dense_vals),
                 arena.slice(stream, off_s, (prefill_dense_vals / 32).max(1)),
@@ -1247,7 +1242,7 @@ impl PrefillScratch {
         };
         let head_logits =
             off_head_logits.map(|off| ArenaBuf::Arena(arena.slice(stream, off, head_logits_len)));
-        let head_capped = off_head_capped.map(|off| {
+        let head_capped = off.head_capped.map(|off| {
             ArenaBuf::Arena(arena.slice(stream, off, HEAD_ROWS * cfg.unpadded_vocab_size))
         });
         let head_partials = if invariant {
@@ -1320,40 +1315,43 @@ impl PrefillScratch {
             gate_down_msg: (!invariant || (!crate::BLOCK_SCALED_MMA && rows >= 64))
                 .then(|| zeros(stream, looped * MESSAGE_SLOTS * rows * rank))
                 .transpose()?,
-            bank_gram: off_bank_linear.map(|(og, _, _)| arena.slice(stream, og, rows * 16)),
-            bank_norm_probs: off_bank_linear.map(|(_, onp, _)| {
+            bank_gram: off
+                .bank_linear
+                .map(|(og, _, _)| arena.slice(stream, og, rows * 16)),
+            bank_norm_probs: off.bank_linear.map(|(_, onp, _)| {
                 arena.slice(stream, onp, looped * MESSAGE_SLOTS * rows * MESSAGE_SLOTS)
             }),
-            bank_cand_down: off_bank_linear
+            bank_cand_down: off
+                .bank_linear
                 .map(|(_, _, ocd)| arena.slice(stream, ocd, MESSAGE_SLOTS * 8 * rows * rank)),
             attention_inputs: if invariant {
-                StateArena::F32(arena.slice(stream, off_attention_inputs, rows * 3 * hidden))
+                StateArena::F32(arena.slice(stream, off.attention_inputs, rows * 3 * hidden))
             } else {
-                StateArena::Bf16(arena.slice(stream, off_attention_inputs, rows * 3 * hidden))
+                StateArena::Bf16(arena.slice(stream, off.attention_inputs, rows * 3 * hidden))
             },
             gate: GateRows {
                 invariant,
                 inputs: [
-                    ArenaBuf::Arena(arena.slice(stream, off_gate_in0, rows * 2 * hidden)),
-                    ArenaBuf::Arena(arena.slice(stream, off_gate_in1, rows * 2 * hidden)),
-                    ArenaBuf::Arena(arena.slice(stream, off_gate_in2, rows * 2 * hidden)),
-                    match off_gate_in3 {
-                        Some(off) => ArenaBuf::Arena(arena.slice(stream, off, rows * 2 * hidden)),
+                    ArenaBuf::Arena(arena.slice(stream, off.gate_in0, rows * 2 * hidden)),
+                    ArenaBuf::Arena(arena.slice(stream, off.gate_in1, rows * 2 * hidden)),
+                    ArenaBuf::Arena(arena.slice(stream, off.gate_in2, rows * 2 * hidden)),
+                    match off.gate_in3 {
+                        Some(o) => ArenaBuf::Arena(arena.slice(stream, o, rows * 2 * hidden)),
                         None => ArenaBuf::Owned(zeros(stream, rows * 2 * hidden)?),
                     },
                 ],
-                down: arena.slice(stream, off_gate_down, gate_down_len),
+                down: arena.slice(stream, off.gate_down, off.gate_down_len),
                 out: if invariant {
                     StateArena::F32(arena.slice(
                         stream,
-                        off_gate_out,
-                        gate_out_slots * rows * hidden,
+                        off.gate_out,
+                        off.gate_out_slots * rows * hidden,
                     ))
                 } else {
                     StateArena::Bf16(arena.slice(
                         stream,
-                        off_gate_out,
-                        gate_out_slots * rows * hidden,
+                        off.gate_out,
+                        off.gate_out_slots * rows * hidden,
                     ))
                 },
                 dense: gate_dense,
@@ -1373,47 +1371,48 @@ impl PrefillScratch {
                         )
                     })
                     .transpose()?,
-                k_raw: match off_k_raw {
-                    Some(off) => ArenaBuf::Arena(arena.slice(stream, off, rows * kv_dims)),
+                k_raw: match off.k_raw {
+                    Some(o) => ArenaBuf::Arena(arena.slice(stream, o, rows * kv_dims)),
                     None => ArenaBuf::Owned(zeros(stream, rows * kv_dims)?),
                 },
-                v_raw: match off_v_raw {
-                    Some(off) => ArenaBuf::Arena(arena.slice(stream, off, rows * kv_dims)),
+                v_raw: match off.v_raw {
+                    Some(o) => ArenaBuf::Arena(arena.slice(stream, o, rows * kv_dims)),
                     None => ArenaBuf::Owned(zeros(stream, rows * kv_dims)?),
                 },
-                k_dynamic: arena.slice(stream, off_k_dynamic, rows * dynamic),
-                v_dynamic: arena.slice(stream, off_v_dynamic, rows * dynamic),
-                q_raw: arena.slice(stream, off_q_raw, rows * q_dims),
-                r_raw: arena.slice(stream, off_r_raw, rows * rel_dims),
-                gate: arena.slice(stream, off_gate, rows * q_dims),
-                sinks: arena.slice(stream, off_sinks, rows * heads),
+                k_dynamic: arena.slice(stream, off.k_dynamic, rows * dynamic),
+                v_dynamic: arena.slice(stream, off.v_dynamic, rows * dynamic),
+                q_raw: arena.slice(stream, off.q_raw, rows * q_dims),
+                r_raw: arena.slice(stream, off.r_raw, rows * rel_dims),
+                gate: arena.slice(stream, off.gate, rows * q_dims),
+                sinks: arena.slice(stream, off.sinks, rows * heads),
                 q: arena.slice(stream, off_q, rows * q_dims),
                 k: arena.slice(stream, off_k, rows * kv_dims),
                 v: arena.slice(stream, off_v, rows * kv_dims),
-                r: arena.slice(stream, off_r, rows * rel_dims),
-                bias: arena.slice(stream, off_bias, bias_rows * bias_dims),
-                partials: off_attn_partials
-                    .map(|off| {
+                r: arena.slice(stream, off.r, rows * rel_dims),
+                bias: arena.slice(stream, off.bias, off.bias_rows * bias_dims),
+                partials: off
+                    .attn_partials
+                    .map(|o| {
                         attention::PrefillScratch::from_arena(
                             stream,
                             rows,
                             sm_blocks,
-                            arena.slice(stream, off, 2 * sm_blocks * attention::PREFILL_SLOT),
+                            arena.slice(stream, o, 2 * sm_blocks * attention::PREFILL_SLOT),
                         )
                     })
                     .transpose()?,
-                out: off_attn_out.map(|off| arena.slice(stream, off, rows * q_dims)),
-                gated: arena.slice(stream, off_attn_gated, rows * q_dims),
-                proj: match off_proj {
-                    Some(off) => ArenaBuf::Arena(arena.slice(stream, off, rows * hidden)),
+                out: off.attn_out.map(|o| arena.slice(stream, o, rows * q_dims)),
+                gated: arena.slice(stream, off.attn_gated, rows * q_dims),
+                proj: match off.proj {
+                    Some(o) => ArenaBuf::Arena(arena.slice(stream, o, rows * hidden)),
                     None => ArenaBuf::Owned(zeros(stream, rows * hidden)?),
                 },
             },
             residual: arena.slice(stream, off_residual, rows * hidden),
             mlp_input: if invariant {
-                StateArena::F32(arena.slice(stream, off_mlp_input, rows * hidden))
+                StateArena::F32(arena.slice(stream, off.mlp_input, rows * hidden))
             } else {
-                StateArena::Bf16(arena.slice(stream, off_mlp_input, rows * hidden))
+                StateArena::Bf16(arena.slice(stream, off.mlp_input, rows * hidden))
             },
             mlp_x: arena.slice(stream, off_mlp_x, rows * hidden),
             moe: MoeRows {
@@ -1422,39 +1421,37 @@ impl PrefillScratch {
                     stream,
                     crate::ops::experts_rows::ExpertsRows::sync_len(rows),
                 )?,
-                logits: arena.slice(stream, off_logits, rows * cfg.n_routed_experts),
-                router: off_router.map(|off| {
+                logits: arena.slice(stream, off.logits, rows * cfg.n_routed_experts),
+                router: off.router.map(|o| {
                     RouterRowsScratch::from_arena(
                         rows,
                         arena.slice(
                             stream,
-                            off,
+                            o,
                             crate::ops::routing::ROUTER_SPLITS
                                 * rows
                                 * crate::ops::routing::EXPERTS,
                         ),
                     )
                 }),
-                indices: arena.slice(stream, off_indices, rows * top_k),
-                weights: arena.slice(stream, off_weights, rows * top_k),
-                act: arena.slice(stream, off_act, rows * top_k * width),
-                down: arena.slice(stream, off_down, rows * top_k * hidden),
-                act_quant: arena.slice(stream, off_act_quant, rows * top_k * width),
-                down_quant: arena.slice(stream, off_down_quant, rows * top_k * hidden),
-                combined: arena.slice(stream, off_combined, rows * hidden),
-                combined_f32: off_combined_f32.map(|off| arena.slice(stream, off, rows * hidden)),
-                combined_f16: off_combined_f32.map(|off| arena.slice(stream, off, rows * hidden)),
+                indices: arena.slice(stream, off.indices, rows * top_k),
+                weights: arena.slice(stream, off.weights, rows * top_k),
+                act: arena.slice(stream, off.act, rows * top_k * width),
+                down: arena.slice(stream, off.down, rows * top_k * hidden),
+                act_quant: arena.slice(stream, off.act_quant, rows * top_k * width),
+                down_quant: arena.slice(stream, off.down_quant, rows * top_k * hidden),
+                combined: arena.slice(stream, off.combined, rows * hidden),
                 experts: (!invariant || rows > crate::ops::routing::STEP_ROUTER_ROWS)
                     .then(|| ExpertScratch::new(stream, rows, cfg.n_routed_experts))
                     .transpose()?,
-                quantized_in: off_quantized_in.map(|(ov, os, oo)| {
+                quantized_in: off.quantized_in.map(|(ov, os, oo)| {
                     QuantizedRows::from_arena(
                         arena.slice(stream, ov, q_in_vals),
                         arena.slice(stream, os, (q_in_vals / 16).max(1)),
                         arena.slice(stream, oo, rows),
                     )
                 }),
-                quantized: off_quantized.map(|(ov, os, oo)| {
+                quantized: off.quantized.map(|(ov, os, oo)| {
                     QuantizedRows::from_arena(
                         arena.slice(stream, ov, q_vals),
                         arena.slice(stream, os, (q_vals / 16).max(1)),
@@ -3101,6 +3098,14 @@ enum GateState<'a> {
     },
 }
 
+enum TypedGateState<'a, T> {
+    Single(CudaView<'a, T>),
+    Attention {
+        inputs: &'a mut ArenaSlice<T>,
+        shared: bool,
+    },
+}
+
 /// Where [`Ctx::message_gate_rows`] writes each gate's normalized output.
 enum GateNorms<'a> {
     /// BF16 normalized rows (invariant chunks and non-quantized prefill).
@@ -4106,18 +4111,30 @@ impl Ctx {
     /// The end of a batched step or batched verify of `m` rows: every row's token (fused
     /// greedy argmax or BF16 inline-softcap sampling), plus per-sequence acceptance and
     /// rollback for a batched verify.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "handles fused greedy, BF16 inline-softcap sampling, and opt-in margin acceptance"
-    )]
     fn batch_head(
         &self,
         p: &mut PrefillScratch,
         m: usize,
         num_visits: usize,
     ) -> anyhow::Result<()> {
+        self.batch_head_with(p, None, m, num_visits)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles fused greedy, BF16 inline-softcap sampling, and opt-in margin acceptance"
+    )]
+    fn batch_head_with(
+        &self,
+        p: &mut PrefillScratch,
+        override_inputs: Option<(&ArenaSlice<bf16>, &CudaSlice<i32>)>,
+        m: usize,
+        num_visits: usize,
+    ) -> anyhow::Result<()> {
         let cfg = &self.config;
         let (vocab, padded) = (cfg.unpadded_vocab_size, cfg.vocab_size);
+        let final_hidden = override_inputs.map_or(&p.final_hidden, |(fh, _)| fh);
+        let input_tokens = override_inputs.map_or(&p.tokens, |(_, tok)| tok);
         let b = p.batch.as_mut().context("the batch buffers are missing")?;
         let use_beta = b.verify.is_some() && self.spec_beta.is_some() && p.sample.is_some();
         let use_margin = b.verify.is_some() && self.accept_margin > 0.0;
@@ -4131,7 +4148,7 @@ impl Ctx {
                 .as_mut()
                 .context("the head_logits buffer is missing")?;
             self.lm_head_rows(
-                rows(&p.final_hidden, m, self.hidden()),
+                rows(final_hidden, m, self.hidden()),
                 rows_mut(head_logits, m, padded),
                 m,
                 true,
@@ -4146,7 +4163,7 @@ impl Ctx {
                 vocab,
                 padded,
                 cfg.final_logit_softcapping,
-                &rows(&p.tokens, m, 1),
+                &rows(input_tokens, m, 1),
                 &bv.keep.slice(..seqs),
                 width,
                 &bv.draft_cand.slice(..cand_n),
@@ -4166,7 +4183,7 @@ impl Ctx {
                 .as_mut()
                 .context("the head_capped buffer is missing")?;
             self.lm_head_rows(
-                rows(&p.final_hidden, m, self.hidden()),
+                rows(final_hidden, m, self.hidden()),
                 rows_mut(head_logits, m, padded),
                 m,
                 true,
@@ -4200,7 +4217,7 @@ impl Ctx {
                 .as_mut()
                 .context("the head_logits buffer is missing")?;
             self.lm_head_rows(
-                rows(&p.final_hidden, m, self.hidden()),
+                rows(final_hidden, m, self.hidden()),
                 rows_mut(head_logits, m, padded),
                 m,
                 true,
@@ -4222,7 +4239,7 @@ impl Ctx {
                 .as_mut()
                 .context("the head_partials buffer is missing")?;
             self.greedy_head_argmax(
-                &rows(&p.final_hidden, m, self.hidden()),
+                &rows(final_hidden, m, self.hidden()),
                 m,
                 partials,
                 p.head_fp8.as_mut(),
@@ -4234,7 +4251,7 @@ impl Ctx {
             let width = bv.width;
             let seqs = m / width;
             let spec = &self.kernels.spec;
-            let (tokens, argmax) = (rows(&p.tokens, m, 1), b.argmax.slice(..m));
+            let (tokens, argmax) = (rows(input_tokens, m, 1), b.argmax.slice(..m));
             let keep = bv.keep.slice(..seqs);
             let mut results = bv.results.slice_mut(..seqs * RESULT_LEN);
             let mut anchors = bv.anchors.slice_mut(..seqs);
@@ -4304,6 +4321,91 @@ impl Ctx {
                 &bv.results.slice(..seqs * RESULT_LEN),
                 bv.ring_row_bytes,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Runs the LM head and greedy argmax / BF16 sampling for the last row of every finishing
+    /// packed prefill slice, writing results into `p.packed_argmax[..finishing.len()]`.
+    fn packed_finishing_head(
+        &self,
+        p: &mut PrefillScratch,
+        meta: &[PackedSliceMeta<'_>],
+        finishing: &[usize],
+        sampler: bool,
+        sample_one: &mut SampleBuffers,
+    ) -> anyhow::Result<()> {
+        if finishing.is_empty() {
+            return Ok(());
+        }
+        let cfg = &self.config;
+        let hidden = self.hidden();
+        // Gather each finishing slice's final hidden row into contiguous `p.hidden[..finishing.len()]`
+        // (`p.hidden` is dead after `p.final_hidden` was computed).
+        for (k, &si) in finishing.iter().enumerate() {
+            let last_row = meta[si].offset + meta[si].len - 1;
+            self.stream.memcpy_dtod(
+                &p.final_hidden
+                    .slice(last_row * hidden..(last_row + 1) * hidden),
+                &mut p.hidden.slice_mut(k * hidden..(k + 1) * hidden),
+            )?;
+        }
+        let quantized_head =
+            self.weights.lm_head_nvfp4.is_some() || self.weights.lm_head_fp8.is_some();
+        let (vocab, padded) = (cfg.unpadded_vocab_size, cfg.vocab_size);
+        let step = if quantized_head {
+            HEAD_ROWS.min(linear_rows::MAX_ROWS)
+        } else {
+            HEAD_ROWS
+        };
+        for first in (0..finishing.len()).step_by(step) {
+            let n = step.min(finishing.len() - first);
+            let all_greedy = !sampler
+                || finishing[first..first + n]
+                    .iter()
+                    .all(|&si| meta[si].sampling.is_greedy());
+            if all_greedy {
+                let partials = p
+                    .head_partials
+                    .as_mut()
+                    .context("the head_partials buffer is missing")?;
+                self.greedy_head_argmax(
+                    &p.hidden.slice(first * hidden..(first + n) * hidden),
+                    n,
+                    partials,
+                    None,
+                    None,
+                    &mut p.packed_argmax.slice_mut(first..first + n),
+                )?;
+            } else {
+                let head_logits = p
+                    .head_logits
+                    .as_mut()
+                    .context("the head_logits buffer is missing")?;
+                self.lm_head_rows(
+                    p.hidden.slice(first * hidden..(first + n) * hidden),
+                    rows_mut(head_logits, n, padded),
+                    n,
+                    quantized_head,
+                    None,
+                    None,
+                )?;
+                for (j, &si) in finishing[first..first + n].iter().enumerate() {
+                    let s = &meta[si];
+                    let row_logits = head_logits.slice(j * padded..(j + 1) * padded);
+                    let mut dst = p.packed_argmax.slice_mut((first + j)..=(first + j));
+                    sample_one.upload(&self.stream, &[(s.sampling, s.start + s.len)])?;
+                    self.kernels.sample.run_bf16(
+                        &self.stream,
+                        &row_logits,
+                        vocab,
+                        padded,
+                        cfg.final_logit_softcapping,
+                        sample_one,
+                        &mut dst,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -4452,15 +4554,8 @@ impl Ctx {
             !step && !tree_active,
         )?;
 
-        let partial = if let Some(batch) = batch {
-            RowsPartial::ConvResidualBatch {
-                x: rows(&p.attention.proj, m, hidden),
-                weight: &w.post_attention_conv,
-                states: batch.states,
-                rows_per_seq: batch.rows_per_seq,
-                hidden: (!block_start).then(|| rows(&p.hidden, m, hidden)),
-                residual: rows_mut(&mut p.residual, m, hidden),
-            }
+        let partial_mode = if batch.is_some() {
+            MlpPartial::ConvBatch { index, block_start }
         } else if tree_active {
             let conv_anc = &p
                 .verify
@@ -4478,203 +4573,15 @@ impl Ctx {
                 conv_anc,
                 m,
             )?;
-            RowsPartial::F32(rows(&p.residual, m, hidden))
+            MlpPartial::Residual
         } else {
-            RowsPartial::ConvResidual {
-                x: rows(&p.attention.proj, m, hidden),
-                weight: &w.post_attention_conv,
-                state: state.conv[2].as_view(),
-                hidden: (!block_start).then(|| rows(&p.hidden, m, hidden)),
-                residual: rows_mut(&mut p.residual, m, hidden),
+            MlpPartial::Conv {
+                conv: &mut state.conv[2],
+                block_start,
+                shift: !step,
             }
         };
-        // Non-invariant prefill with quantized expert activations fuses w13 activation
-        // quantization directly into the MLP RMSNorm epilogue (writing both BF16 `p.mlp_x`
-        // for the router and quantized `p.moe.quantized` for `w13`).
-        let w13_quant = (!p.moe.invariant && self.expert_activations != ExpertActivations::Bf16)
-            .then(|| self.expert_quant_format(w));
-        // The post-attention conv and residual add run inside the MLP's depth attention.
-        // Without message gates, its output goes straight to the router input after the
-        // MLP norm; with them, the gate normalizes its output into the router input.
-        if gates.is_none()
-            && let Some(qfmt) = w13_quant
-        {
-            let q_in = p
-                .moe
-                .quantized_in
-                .as_mut()
-                .context("prefill quantized_in scratch missing")?;
-            let quant = q_in.as_quant_dest(m, hidden, qfmt)?;
-            self.depth_attention_quant_state(
-                p.blocks.blocks_rows(blocks, mh)?,
-                partial,
-                None,
-                &w.mlp_query,
-                None,
-                None,
-                [
-                    Some(QuantNormDest {
-                        out: Some(rows_mut(&mut p.mlp_x, m, hidden)),
-                        weight: Some(&w.mlp_norm),
-                        quant,
-                    }),
-                    None,
-                    None,
-                    None,
-                ],
-                hidden,
-                0,
-                m,
-            )?;
-            q_in.mark_quantized(&self.stream, m, hidden, qfmt);
-        } else if gates.is_some() && self.prequant_message_gates(p.gate.invariant, m) {
-            let slot_width = if split_down { hidden } else { 2 * hidden };
-            let mut slots = p.gate.dense.split_slots_range_mut(m, slot_width, 0, 1)?;
-            let (values, scales) = slots.pop().context("missing mlp gate dense slot")?;
-            self.depth_attention_quant_state(
-                p.blocks.blocks_rows(blocks, mh)?,
-                partial,
-                None,
-                &w.mlp_query,
-                Some(p.mlp_input.rows_mut(m, hidden)),
-                None,
-                [
-                    None,
-                    None,
-                    None,
-                    Some(QuantNormDest {
-                        out: None,
-                        weight: None,
-                        quant: QuantDest {
-                            format: QuantFormat::Mxfp8,
-                            values,
-                            scales,
-                            outer: None,
-                        },
-                    }),
-                ],
-                slot_width,
-                0,
-                m,
-            )?;
-        } else {
-            let (mlp_out, dests) = match gates {
-                Some(_) => (
-                    Some(p.mlp_input.rows_mut(m, hidden)),
-                    [
-                        None,
-                        None,
-                        None,
-                        Some(NormDest {
-                            out: strided_mut(&mut p.gate.inputs[3], m, 2 * hidden, 0, hidden),
-                            weight: None,
-                        }),
-                    ],
-                ),
-                None => (
-                    None,
-                    [
-                        Some(NormDest {
-                            out: rows_mut(&mut p.mlp_x, m, hidden),
-                            weight: Some(&w.mlp_norm),
-                        }),
-                        None,
-                        None,
-                        None,
-                    ],
-                ),
-            };
-            self.depth_attention_state(
-                p.blocks.blocks_rows(blocks, mh)?,
-                partial,
-                None,
-                &w.mlp_query,
-                mlp_out,
-                None,
-                dests,
-                if gates.is_some() { 2 * hidden } else { hidden },
-                m,
-            )?;
-        }
-        if !step && !tree_active {
-            self.kernels.conv.shift_state(
-                &self.stream,
-                &rows(&p.attention.proj, m, hidden),
-                &mut state.conv[2],
-                hidden,
-                m,
-            )?;
-        }
-        if let Some(gates) = gates {
-            if !split_down && (!p.gate.invariant || prequant_gates) {
-                self.message_bank_mlp_input_rows(p, looped.0, m)?;
-            }
-            let norms = match w13_quant {
-                Some(qfmt) => GateNorms::Quant {
-                    weight: &w.mlp_norm,
-                    normed: rows_mut(&mut p.mlp_x, m, hidden),
-                    quant: p
-                        .moe
-                        .quantized_in
-                        .as_mut()
-                        .context("prefill quantized_in scratch missing")?
-                        .as_quant_dest(m, hidden, qfmt)?,
-                },
-                None => GateNorms::Bf16(vec![(&w.mlp_norm, rows_mut(&mut p.mlp_x, m, hidden))]),
-            };
-            let bank_view = bank_slice(
-                &p.blocks,
-                p.bank.as_ref(),
-                p.max_blocks,
-                p.bank_capacity,
-                p.bank_rows,
-                mh,
-            );
-            self.message_gate_rows(
-                &gates[3..],
-                &mut p.gate,
-                3,
-                GateState::Single(p.mlp_input.rows(m, hidden)),
-                &Messages::new(
-                    bank_view,
-                    p.bank_rows,
-                    &p.bank_normed,
-                    &p.message_probs,
-                    p.message_x.as_ref().filter(|_| !prequant_gates),
-                    p.gate_down_msg.as_ref().filter(|_| split_down),
-                    m,
-                    hidden,
-                    loops.gate_rank,
-                    1,
-                    looped,
-                ),
-                norms,
-                m,
-            )?;
-            if let Some(qfmt) = w13_quant {
-                p.moe
-                    .quantized_in
-                    .as_mut()
-                    .context("prefill quantized_in scratch missing")?
-                    .mark_quantized(&self.stream, m, hidden, qfmt);
-            }
-        }
-        // Keep `w2` separate from the weighted combine during prefill: the fused combine
-        // kernels use non-deterministic floating-point `red.global.add` across active experts,
-        // which causes run-to-run prefill drift and breaks bit-exact single-vs-batched parity.
-        let fuse_w2_combine = false;
-        let use_f16_combine = fuse_w2_combine
-            && crate::BLOCK_SCALED_MMA
-            && self.expert_activations != ExpertActivations::Bf16
-            && !Self::expert_is_mxfp6(w);
-        self.moe_block_rows(
-            w,
-            &mut p.moe,
-            &p.mlp_x,
-            w13_quant.is_some(),
-            fuse_w2_combine,
-            m,
-        )?;
+        self.mlp_phase_rows(p, w, gates, blocks, partial_mode, looped, m)?;
         // The experts are the visit's last DRAM stream, so the next visits' weights start
         // as soon as they finish.
         if let Some(Upcoming {
@@ -4797,50 +4704,245 @@ impl Ctx {
             )?;
             return Ok(());
         }
-        if use_f16_combine {
-            let combined_f16 = p
+        self.kernels.conv.moe_conv_residual_rows(
+            &self.stream,
+            &rows(moe_down, m, 8 * hidden),
+            &rows(&p.moe.weights, m, 8),
+            &w.post_mlp_conv,
+            &mut state.conv[3],
+            &rows(&p.residual, m, hidden),
+            &mut rows_mut(&mut p.moe.combined, m, hidden),
+            &mut rows_mut(&mut p.hidden, m, hidden),
+            m,
+        )?;
+        Ok(())
+    }
+
+    /// Runs MLP depth attention (fusing optional post-attention conv + residual and optional
+    /// w13 / message-gate quantization), the optional MLP message gate, and the MoE router +
+    /// expert GEMMs across all `m` rows. Shared by `visit_rows`, `visit_packed_rows`, and
+    /// `visit_hybrid_rows`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared MLP depth-attention, message-gate, and MoE phase across visit paths"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles quantized/BF16 depth attention, optional message gate, and MoE dispatch"
+    )]
+    fn mlp_phase_rows(
+        &self,
+        p: &mut PrefillScratch,
+        w: &LayerWeights,
+        gates: Option<&[MessageGateWeights; MESSAGE_SLOTS]>,
+        blocks: &Blocks,
+        partial_mode: MlpPartial<'_>,
+        looped: (usize, usize),
+        m: usize,
+    ) -> anyhow::Result<()> {
+        let hidden = self.hidden();
+        let mh = m * hidden;
+        let prequant_gates = self.prequant_message_gates(p.gate.invariant, m);
+        let split_down = p.gate_down_msg.is_some() && prequant_gates;
+        // Non-invariant prefill with quantized expert activations fuses w13 activation
+        // quantization directly into the MLP RMSNorm epilogue (writing both BF16 `p.mlp_x`
+        // for the router and quantized `p.moe.quantized_in` for `w13`).
+        let w13_quant = (!p.moe.invariant && self.expert_activations != ExpertActivations::Bf16)
+            .then(|| self.expert_quant_format(w));
+        let partial = match &partial_mode {
+            MlpPartial::Residual => RowsPartial::F32(rows(&p.residual, m, hidden)),
+            MlpPartial::Conv {
+                conv, block_start, ..
+            } => RowsPartial::ConvResidual {
+                x: rows(&p.attention.proj, m, hidden),
+                weight: &w.post_attention_conv,
+                state: conv.as_view(),
+                hidden: (!block_start).then(|| rows(&p.hidden, m, hidden)),
+                residual: rows_mut(&mut p.residual, m, hidden),
+            },
+            MlpPartial::ConvBatch { index, block_start } => {
+                let batch = p
+                    .batch
+                    .as_ref()
+                    .context("the batch buffers are missing")?
+                    .rows(*index, m);
+                RowsPartial::ConvResidualBatch {
+                    x: rows(&p.attention.proj, m, hidden),
+                    weight: &w.post_attention_conv,
+                    states: batch.states,
+                    rows_per_seq: batch.rows_per_seq,
+                    hidden: (!block_start).then(|| rows(&p.hidden, m, hidden)),
+                    residual: rows_mut(&mut p.residual, m, hidden),
+                }
+            }
+        };
+        if gates.is_none()
+            && let Some(qfmt) = w13_quant
+        {
+            let q_in = p
                 .moe
-                .combined_f16
-                .as_ref()
-                .context("prefill combined_f16 scratch missing")?;
-            self.kernels.conv.moe_conv_residual_rows_combined_f16(
-                &self.stream,
-                &rows(combined_f16, m, hidden),
-                &w.post_mlp_conv,
-                &mut state.conv[3],
-                &rows(&p.residual, m, hidden),
-                &mut rows_mut(&mut p.hidden, m, hidden),
+                .quantized_in
+                .as_mut()
+                .context("prefill quantized_in scratch missing")?;
+            let quant = q_in.as_quant_dest(m, hidden, qfmt)?;
+            self.depth_attention_quant_state(
+                p.blocks.blocks_rows(blocks, mh)?,
+                partial,
+                None,
+                &w.mlp_query,
+                None,
+                None,
+                [
+                    Some(QuantNormDest {
+                        out: Some(rows_mut(&mut p.mlp_x, m, hidden)),
+                        weight: Some(&w.mlp_norm),
+                        quant,
+                    }),
+                    None,
+                    None,
+                    None,
+                ],
+                hidden,
+                0,
                 m,
             )?;
-        } else if fuse_w2_combine {
-            let combined_f32 = p
-                .moe
-                .combined_f32
-                .as_ref()
-                .context("prefill combined_f32 scratch missing")?;
-            self.kernels.conv.moe_conv_residual_rows_combined(
-                &self.stream,
-                &rows(combined_f32, m, hidden),
-                &w.post_mlp_conv,
-                &mut state.conv[3],
-                &rows(&p.residual, m, hidden),
-                &mut rows_mut(&mut p.hidden, m, hidden),
+            q_in.mark_quantized(&self.stream, m, hidden, qfmt);
+        } else if gates.is_some() && prequant_gates {
+            let slot_width = if split_down { hidden } else { 2 * hidden };
+            let mut slots = p.gate.dense.split_slots_range_mut(m, slot_width, 0, 1)?;
+            let (values, scales) = slots.pop().context("missing mlp gate dense slot")?;
+            self.depth_attention_quant_state(
+                p.blocks.blocks_rows(blocks, mh)?,
+                partial,
+                None,
+                &w.mlp_query,
+                Some(p.mlp_input.rows_mut(m, hidden)),
+                None,
+                [
+                    None,
+                    None,
+                    None,
+                    Some(QuantNormDest {
+                        out: None,
+                        weight: None,
+                        quant: QuantDest {
+                            format: QuantFormat::Mxfp8,
+                            values,
+                            scales,
+                            outer: None,
+                        },
+                    }),
+                ],
+                slot_width,
+                0,
                 m,
             )?;
         } else {
-            self.kernels.conv.moe_conv_residual_rows(
-                &self.stream,
-                &rows(moe_down, m, 8 * hidden),
-                &rows(&p.moe.weights, m, 8),
-                &w.post_mlp_conv,
-                &mut state.conv[3],
-                &rows(&p.residual, m, hidden),
-                &mut rows_mut(&mut p.moe.combined, m, hidden),
-                &mut rows_mut(&mut p.hidden, m, hidden),
+            let (mlp_out, dests) = match gates {
+                Some(_) => (
+                    Some(p.mlp_input.rows_mut(m, hidden)),
+                    [
+                        None,
+                        None,
+                        None,
+                        Some(NormDest {
+                            out: strided_mut(&mut p.gate.inputs[3], m, 2 * hidden, 0, hidden),
+                            weight: None,
+                        }),
+                    ],
+                ),
+                None => (
+                    None,
+                    [
+                        Some(NormDest {
+                            out: rows_mut(&mut p.mlp_x, m, hidden),
+                            weight: Some(&w.mlp_norm),
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                ),
+            };
+            self.depth_attention_state(
+                p.blocks.blocks_rows(blocks, mh)?,
+                partial,
+                None,
+                &w.mlp_query,
+                mlp_out,
+                None,
+                dests,
+                if gates.is_some() { 2 * hidden } else { hidden },
                 m,
             )?;
         }
-        Ok(())
+        if let MlpPartial::Conv {
+            conv, shift: true, ..
+        } = partial_mode
+        {
+            self.kernels.conv.shift_state(
+                &self.stream,
+                &rows(&p.attention.proj, m, hidden),
+                conv,
+                hidden,
+                m,
+            )?;
+        }
+        if let Some(gates) = gates {
+            if !split_down && (!p.gate.invariant || prequant_gates) {
+                self.message_bank_mlp_input_rows(p, looped.0, m)?;
+            }
+            let norms = match w13_quant {
+                Some(qfmt) => GateNorms::Quant {
+                    weight: &w.mlp_norm,
+                    normed: rows_mut(&mut p.mlp_x, m, hidden),
+                    quant: p
+                        .moe
+                        .quantized_in
+                        .as_mut()
+                        .context("prefill quantized_in scratch missing")?
+                        .as_quant_dest(m, hidden, qfmt)?,
+                },
+                None => GateNorms::Bf16(vec![(&w.mlp_norm, rows_mut(&mut p.mlp_x, m, hidden))]),
+            };
+            let bank_view = bank_slice(
+                &p.blocks,
+                p.bank.as_ref(),
+                p.max_blocks,
+                p.bank_capacity,
+                p.bank_rows,
+                mh,
+            );
+            self.message_gate_rows(
+                &gates[3..],
+                &mut p.gate,
+                3,
+                GateState::Single(p.mlp_input.rows(m, hidden)),
+                &Messages::new(
+                    bank_view,
+                    p.bank_rows,
+                    &p.bank_normed,
+                    &p.message_probs,
+                    p.message_x.as_ref().filter(|_| !prequant_gates),
+                    p.gate_down_msg.as_ref().filter(|_| split_down),
+                    m,
+                    hidden,
+                    self.config.loop_config.gate_rank,
+                    1,
+                    looped,
+                ),
+                norms,
+                m,
+            )?;
+            if let Some(qfmt) = w13_quant {
+                p.moe
+                    .quantized_in
+                    .as_mut()
+                    .context("prefill quantized_in scratch missing")?
+                    .mark_quantized(&self.stream, m, hidden, qfmt);
+            }
+        }
+        self.moe_block_rows(w, &mut p.moe, &p.mlp_x, w13_quant.is_some(), m)
     }
 
     /// Whether FP8 prefill or wide (`m >= 96`, Blackwell only) batched verify can fuse FP8
@@ -6453,6 +6555,116 @@ impl Ctx {
                 }
             }
         }
+        match (state, &messages.bank, &messages.normed, &mut t.out) {
+            (
+                GateState::Attention {
+                    inputs: StateArena::F32(inputs),
+                    shared,
+                },
+                StateView::F32(bank),
+                StateView::F32(normed),
+                StateArena::F32(out),
+            ) => self.message_gate_out_typed(
+                weights,
+                &t.down,
+                &mut t.dense,
+                first,
+                TypedGateState::Attention { inputs, shared },
+                bank,
+                normed,
+                out,
+                messages,
+                norms,
+                m,
+            ),
+            (
+                GateState::Single(StateView::F32(view)),
+                StateView::F32(bank),
+                StateView::F32(normed),
+                StateArena::F32(out),
+            ) => self.message_gate_out_typed(
+                weights,
+                &t.down,
+                &mut t.dense,
+                first,
+                TypedGateState::Single(view),
+                bank,
+                normed,
+                out,
+                messages,
+                norms,
+                m,
+            ),
+            (
+                GateState::Attention {
+                    inputs: StateArena::Bf16(inputs),
+                    shared,
+                },
+                StateView::Bf16(bank),
+                StateView::Bf16(normed),
+                StateArena::Bf16(out),
+            ) => self.message_gate_out_typed(
+                weights,
+                &t.down,
+                &mut t.dense,
+                first,
+                TypedGateState::Attention { inputs, shared },
+                bank,
+                normed,
+                out,
+                messages,
+                norms,
+                m,
+            ),
+            (
+                GateState::Single(StateView::Bf16(view)),
+                StateView::Bf16(bank),
+                StateView::Bf16(normed),
+                StateArena::Bf16(out),
+            ) => self.message_gate_out_typed(
+                weights,
+                &t.down,
+                &mut t.dense,
+                first,
+                TypedGateState::Single(view),
+                bank,
+                normed,
+                out,
+                messages,
+                norms,
+                m,
+            ),
+            _ => unreachable!("message gate state, bank, normed, and out share element type"),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "typed F32/BF16 message-gate output and norm epilogue dispatch"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles 3-slot batched and 1-slot sequential BF16/FP8/quant epilogues"
+    )]
+    fn message_gate_out_typed<T: MiscGateState>(
+        &self,
+        weights: &[MessageGateWeights],
+        down: &ArenaSlice<bf16>,
+        dense: &mut Fp8Rows,
+        first: usize,
+        state: TypedGateState<'_, T>,
+        bank: &CudaView<'_, T>,
+        normed_state: &CudaView<'_, T>,
+        out_buf: &mut ArenaSlice<T>,
+        messages: &Messages<'_>,
+        norms: GateNorms<'_>,
+        m: usize,
+    ) -> anyhow::Result<()> {
+        let hidden = self.hidden();
+        let rank = self.config.loop_config.gate_rank;
+        let mh = m * hidden;
+        let mr = m * rank;
+        let n = weights.len();
         let candidates = messages.bank.len() / mh + 1;
         let (probs_stride, probs_slot_offset) = if messages.probs_planar {
             (candidates, m * candidates)
@@ -6464,223 +6676,10 @@ impl Ctx {
         } else {
             0
         };
-        if let (StateView::F32(bank_f32), StateView::F32(normed_f32), StateArena::F32(out_f32)) =
-            (&messages.bank, &messages.normed, &mut t.out)
-        {
-            if n == GATE_SLOTS
-                && let GateState::Attention {
-                    inputs: StateArena::F32(inputs),
-                    shared,
-                } = state
-            {
-                let bank_view = bank_f32.slice(..);
-                let down_bias_3 = messages.down_msg.as_ref().map(|dm| {
-                    [
-                        dm[first].slice(..),
-                        dm[first + 1].slice(..),
-                        dm[first + 2].slice(..),
-                    ]
-                });
-                let run_gate3 = |buffers: &mut GateOut3Buffers<'_>| match norms {
-                    GateNorms::Bf16(norms) => {
-                        let [(n0, o0), (n1, o1), (n2, o2)]: [_; GATE_SLOTS] = norms
-                            .try_into()
-                            .ok()
-                            .context("expected 3 BF16 gate norms")?;
-                        let mut slots =
-                            [(0, n0, o0), (1, n1, o1), (2, n2, o2)].map(|(i, norm, normed)| {
-                                GateOut3Slot {
-                                    down: t.down.slice(i * mr..(i + 1) * mr),
-                                    forget: &weights[i].forget,
-                                    gain: &weights[i].gain,
-                                    probs: Some(
-                                        messages.probs.slice((prob_base + i) * probs_slot_offset..),
-                                    ),
-                                    norm_weight: norm,
-                                    normed: Some(normed),
-                                    q_values: None,
-                                    q_scales: None,
-                                }
-                            });
-                        self.kernels.misc.message_gate_out_rows_3(
-                            &self.stream,
-                            &mut slots,
-                            down_bias_3.as_ref(),
-                            buffers,
-                            (normed_f32, hidden),
-                            Some(&bank_view),
-                            probs_stride,
-                            None,
-                            self.eps(),
-                            m,
-                        )
-                    }
-                    GateNorms::DenseFp8(norm_weights) => {
-                        let [(v0, s0), (v1, s1), (v2, s2)]: [_; GATE_SLOTS] = t
-                            .dense
-                            .split_slots_mut(m, hidden, GATE_SLOTS)?
-                            .try_into()
-                            .ok()
-                            .context("expected 3 dense slots")?;
-                        let mut slots =
-                            [(0, v0, s0), (1, v1, s1), (2, v2, s2)].map(|(i, values, scales)| {
-                                GateOut3Slot {
-                                    down: t.down.slice(i * mr..(i + 1) * mr),
-                                    forget: &weights[i].forget,
-                                    gain: &weights[i].gain,
-                                    probs: Some(
-                                        messages.probs.slice((prob_base + i) * probs_slot_offset..),
-                                    ),
-                                    norm_weight: norm_weights[i],
-                                    normed: None,
-                                    q_values: Some(values),
-                                    q_scales: Some(scales),
-                                }
-                            });
-                        self.kernels.misc.message_gate_out_rows_3(
-                            &self.stream,
-                            &mut slots,
-                            down_bias_3.as_ref(),
-                            buffers,
-                            (normed_f32, hidden),
-                            Some(&bank_view),
-                            probs_stride,
-                            Some(QuantFormat::Mxfp8),
-                            self.eps(),
-                            m,
-                        )
-                    }
-                    GateNorms::Quant { .. } => unreachable!("3 gates cannot use single Quant"),
-                };
-                if shared {
-                    let (h_slice, mut rest) = inputs.split_at_mut(mh);
-                    let (out1, mut rest2) = rest.split_at_mut(mh);
-                    let out2 = rest2.slice_mut(..mh);
-                    let out0 = rows_mut(out_f32, m, hidden);
-                    let mut buffers = GateOut3Buffers::Shared {
-                        h: h_slice.slice(..),
-                        out: [out0, out1, out2],
-                    };
-                    return run_gate3(&mut buffers);
-                }
-                let mut buffers = GateOut3Buffers::InPlace {
-                    h_and_out: inputs.slice_mut(..GATE_SLOTS * mh),
-                };
-                return run_gate3(&mut buffers);
-            }
-            let (state_view, h_stride, h_slot_stride) = match state {
-                GateState::Single(StateView::F32(view)) => (view, hidden, 0),
-                GateState::Attention {
-                    inputs: StateArena::F32(inputs),
-                    shared,
-                } => (
-                    inputs.slice(..),
-                    if shared { hidden } else { GATE_SLOTS * hidden },
-                    if shared { 0 } else { hidden },
-                ),
-                _ => unreachable!("invariant prefill message gates use F32 state buffers"),
-            };
-            match norms {
-                GateNorms::Bf16(norms) => {
-                    for (i, (w, (norm, mut normed))) in weights.iter().zip(norms).enumerate() {
-                        self.kernels.misc.message_gate_out_rows(
-                            &self.stream,
-                            &t.down.slice(i * mr..(i + 1) * mr),
-                            messages.down_msg.as_ref().map(|dm| &dm[first + i]),
-                            &w.forget,
-                            &w.gain,
-                            (&state_view.slice(i * h_slot_stride..), h_stride),
-                            (normed_f32, hidden),
-                            Some(&MessageMix {
-                                blocks: bank_f32.slice(..),
-                                probs: messages.probs.slice((prob_base + i) * candidates..),
-                                probs_stride,
-                            }),
-                            &mut rows_mut(out_f32, m, hidden),
-                            Some((norm, &mut normed)),
-                            self.eps(),
-                            m,
-                        )?;
-                    }
-                }
-                GateNorms::DenseFp8(norm_weights) => {
-                    let slots = t.dense.split_slots_mut(m, hidden, n)?;
-                    for (i, ((w, norm), (values, scales))) in
-                        weights.iter().zip(norm_weights).zip(slots).enumerate()
-                    {
-                        self.kernels.misc.message_gate_out_rows_quant(
-                            &self.stream,
-                            &t.down.slice(i * mr..(i + 1) * mr),
-                            messages.down_msg.as_ref().map(|dm| &dm[first + i]),
-                            &w.forget,
-                            &w.gain,
-                            (&state_view.slice(i * h_slot_stride..), h_stride),
-                            (normed_f32, hidden),
-                            Some(&MessageMix {
-                                blocks: bank_f32.slice(..),
-                                probs: messages.probs.slice((prob_base + i) * candidates..),
-                                probs_stride,
-                            }),
-                            &mut rows_mut(out_f32, m, hidden),
-                            GateNormQuant {
-                                weight: norm,
-                                normed: None,
-                                quant: QuantDest {
-                                    format: QuantFormat::Mxfp8,
-                                    values,
-                                    scales,
-                                    outer: None,
-                                },
-                            },
-                            self.eps(),
-                            m,
-                        )?;
-                    }
-                }
-                GateNorms::Quant {
-                    weight,
-                    normed,
-                    quant,
-                } => {
-                    let w = &weights[0];
-                    self.kernels.misc.message_gate_out_rows_quant(
-                        &self.stream,
-                        &t.down.slice(..mr),
-                        messages.down_msg.as_ref().map(|dm| &dm[first]),
-                        &w.forget,
-                        &w.gain,
-                        (&state_view, h_stride),
-                        (normed_f32, hidden),
-                        Some(&MessageMix {
-                            blocks: bank_f32.slice(..),
-                            probs: messages.probs.slice(prob_base * candidates..),
-                            probs_stride,
-                        }),
-                        &mut rows_mut(out_f32, m, hidden),
-                        GateNormQuant {
-                            weight,
-                            normed: Some(normed),
-                            quant,
-                        },
-                        self.eps(),
-                        m,
-                    )?;
-                }
-            }
-            return Ok(());
-        }
-        let (StateView::Bf16(bank_bf16), StateView::Bf16(normed_bf16), StateArena::Bf16(out_bf16)) =
-            (&messages.bank, &messages.normed, &mut t.out)
-        else {
-            unreachable!("non-invariant prefill message gates use BF16 state buffers");
-        };
         if n == GATE_SLOTS
-            && let GateState::Attention {
-                inputs: StateArena::Bf16(inputs),
-                shared,
-            } = state
+            && let TypedGateState::Attention { inputs, shared } = state
         {
-            let bank_view = bank_bf16.slice(..);
+            let bank_view = bank.slice(..);
             let down_bias_3 = messages.down_msg.as_ref().map(|dm| {
                 [
                     dm[first].slice(..),
@@ -6688,7 +6687,7 @@ impl Ctx {
                     dm[first + 2].slice(..),
                 ]
             });
-            let run_gate3 = |buffers: &mut GateOut3BuffersBf16<'_>| match norms {
+            let run_gate3 = |buffers: GateOut3BuffersRef<'_, '_, T>| match norms {
                 GateNorms::Bf16(norms) => {
                     let [(n0, o0), (n1, o1), (n2, o2)]: [_; GATE_SLOTS] = norms
                         .try_into()
@@ -6697,7 +6696,7 @@ impl Ctx {
                     let mut slots =
                         [(0, n0, o0), (1, n1, o1), (2, n2, o2)].map(|(i, norm, normed)| {
                             GateOut3Slot {
-                                down: t.down.slice(i * mr..(i + 1) * mr),
+                                down: down.slice(i * mr..(i + 1) * mr),
                                 forget: &weights[i].forget,
                                 gain: &weights[i].gain,
                                 probs: Some(
@@ -6709,12 +6708,12 @@ impl Ctx {
                                 q_scales: None,
                             }
                         });
-                    self.kernels.misc.message_gate_out_rows_3_bf16(
+                    self.kernels.misc.message_gate_out_rows_3_impl(
                         &self.stream,
                         &mut slots,
                         down_bias_3.as_ref(),
                         buffers,
-                        (normed_bf16, hidden),
+                        (normed_state, hidden),
                         Some(&bank_view),
                         probs_stride,
                         None,
@@ -6723,8 +6722,7 @@ impl Ctx {
                     )
                 }
                 GateNorms::DenseFp8(norm_weights) => {
-                    let [(v0, s0), (v1, s1), (v2, s2)]: [_; GATE_SLOTS] = t
-                        .dense
+                    let [(v0, s0), (v1, s1), (v2, s2)]: [_; GATE_SLOTS] = dense
                         .split_slots_mut(m, hidden, GATE_SLOTS)?
                         .try_into()
                         .ok()
@@ -6732,7 +6730,7 @@ impl Ctx {
                     let mut slots =
                         [(0, v0, s0), (1, v1, s1), (2, v2, s2)].map(|(i, values, scales)| {
                             GateOut3Slot {
-                                down: t.down.slice(i * mr..(i + 1) * mr),
+                                down: down.slice(i * mr..(i + 1) * mr),
                                 forget: &weights[i].forget,
                                 gain: &weights[i].gain,
                                 probs: Some(
@@ -6744,12 +6742,12 @@ impl Ctx {
                                 q_scales: Some(scales),
                             }
                         });
-                    self.kernels.misc.message_gate_out_rows_3_bf16(
+                    self.kernels.misc.message_gate_out_rows_3_impl(
                         &self.stream,
                         &mut slots,
                         down_bias_3.as_ref(),
                         buffers,
-                        (normed_bf16, hidden),
+                        (normed_state, hidden),
                         Some(&bank_view),
                         probs_stride,
                         Some(QuantFormat::Mxfp8),
@@ -6763,76 +6761,73 @@ impl Ctx {
                 let (h_slice, mut rest) = inputs.split_at_mut(mh);
                 let (out1, mut rest2) = rest.split_at_mut(mh);
                 let out2 = rest2.slice_mut(..mh);
-                let out0 = rows_mut(out_bf16, m, hidden);
-                let mut buffers = GateOut3BuffersBf16::Shared {
-                    h: h_slice.slice(..),
-                    out: [out0, out1, out2],
-                };
-                return run_gate3(&mut buffers);
+                let out0 = rows_mut(out_buf, m, hidden);
+                let h_view = h_slice.slice(..);
+                let mut shared_out = [out0, out1, out2];
+                return run_gate3(GateOut3BuffersRef::Shared {
+                    h: &h_view,
+                    out: &mut shared_out,
+                });
             }
-            let mut buffers = GateOut3BuffersBf16::InPlace {
-                h_and_out: inputs.slice_mut(..GATE_SLOTS * mh),
-            };
-            return run_gate3(&mut buffers);
+            let mut h_and_out = inputs.slice_mut(..GATE_SLOTS * mh);
+            return run_gate3(GateOut3BuffersRef::InPlace {
+                h_and_out: &mut h_and_out,
+            });
         }
         let (state_view, h_stride, h_slot_stride) = match state {
-            GateState::Single(StateView::Bf16(view)) => (view, hidden, 0),
-            GateState::Attention {
-                inputs: StateArena::Bf16(inputs),
-                shared,
-            } => (
+            TypedGateState::Single(view) => (view, hidden, 0),
+            TypedGateState::Attention { inputs, shared } => (
                 inputs.slice(..),
                 if shared { hidden } else { GATE_SLOTS * hidden },
                 if shared { 0 } else { hidden },
             ),
-            _ => unreachable!("non-invariant prefill message gates use BF16 state buffers"),
         };
-        // Sequential per-gate path (1-slot MLP gate).
+        let bank_view = bank.slice(..);
         match norms {
             GateNorms::Bf16(norms) => {
-                for (i, (w, (norm, mut normed))) in weights.iter().zip(norms).enumerate() {
-                    self.kernels.misc.message_gate_out_rows_bf16(
+                for (i, (w, (norm, normed))) in weights.iter().zip(norms).enumerate() {
+                    let probs = messages.probs.slice((prob_base + i) * candidates..);
+                    self.kernels.misc.message_gate_out_rows_impl(
                         &self.stream,
-                        &t.down.slice(i * mr..(i + 1) * mr),
+                        &down.slice(i * mr..(i + 1) * mr),
                         messages.down_msg.as_ref().map(|dm| &dm[first + i]),
                         &w.forget,
                         &w.gain,
                         (&state_view.slice(i * h_slot_stride..), h_stride),
-                        (normed_bf16, hidden),
-                        Some(&MessageMixBf16 {
-                            blocks: bank_bf16.slice(..),
-                            probs: messages.probs.slice((prob_base + i) * candidates..),
+                        (normed_state, hidden),
+                        Some(GateMixRef {
+                            blocks: &bank_view,
+                            probs: &probs,
                             probs_stride,
                         }),
-                        &mut rows_mut(out_bf16, m, hidden),
-                        Some((norm, &mut normed)),
+                        &mut rows_mut(out_buf, m, hidden),
+                        GateNormKind::Bf16(norm, normed),
                         self.eps(),
                         m,
                     )?;
                 }
             }
             GateNorms::DenseFp8(norm_weights) => {
-                // `t.dense` is free now that the down projections finished above; each gate's
-                // norm epilogue writes MXFP8 directly into its slot for `LinearFp8::gemm_quantized`.
-                let slots = t.dense.split_slots_mut(m, hidden, n)?;
+                let slots = dense.split_slots_mut(m, hidden, n)?;
                 for (i, ((w, norm), (values, scales))) in
                     weights.iter().zip(norm_weights).zip(slots).enumerate()
                 {
-                    self.kernels.misc.message_gate_out_rows_quant_bf16(
+                    let probs = messages.probs.slice((prob_base + i) * candidates..);
+                    self.kernels.misc.message_gate_out_rows_impl(
                         &self.stream,
-                        &t.down.slice(i * mr..(i + 1) * mr),
+                        &down.slice(i * mr..(i + 1) * mr),
                         messages.down_msg.as_ref().map(|dm| &dm[first + i]),
                         &w.forget,
                         &w.gain,
                         (&state_view.slice(i * h_slot_stride..), h_stride),
-                        (normed_bf16, hidden),
-                        Some(&MessageMixBf16 {
-                            blocks: bank_bf16.slice(..),
-                            probs: messages.probs.slice((prob_base + i) * candidates..),
+                        (normed_state, hidden),
+                        Some(GateMixRef {
+                            blocks: &bank_view,
+                            probs: &probs,
                             probs_stride,
                         }),
-                        &mut rows_mut(out_bf16, m, hidden),
-                        GateNormQuant {
+                        &mut rows_mut(out_buf, m, hidden),
+                        GateNormKind::Quant(GateNormQuant {
                             weight: norm,
                             normed: None,
                             quant: QuantDest {
@@ -6841,7 +6836,7 @@ impl Ctx {
                                 scales,
                                 outer: None,
                             },
-                        },
+                        }),
                         self.eps(),
                         m,
                     )?;
@@ -6853,25 +6848,26 @@ impl Ctx {
                 quant,
             } => {
                 let w = &weights[0];
-                self.kernels.misc.message_gate_out_rows_quant_bf16(
+                let probs = messages.probs.slice(prob_base * candidates..);
+                self.kernels.misc.message_gate_out_rows_impl(
                     &self.stream,
-                    &t.down.slice(..mr),
+                    &down.slice(..mr),
                     messages.down_msg.as_ref().map(|dm| &dm[first]),
                     &w.forget,
                     &w.gain,
                     (&state_view, h_stride),
-                    (normed_bf16, hidden),
-                    Some(&MessageMixBf16 {
-                        blocks: bank_bf16.slice(..),
-                        probs: messages.probs.slice(prob_base * candidates..),
+                    (normed_state, hidden),
+                    Some(GateMixRef {
+                        blocks: &bank_view,
+                        probs: &probs,
                         probs_stride,
                     }),
-                    &mut rows_mut(out_bf16, m, hidden),
-                    GateNormQuant {
+                    &mut rows_mut(out_buf, m, hidden),
+                    GateNormKind::Quant(GateNormQuant {
                         weight,
                         normed: Some(normed),
                         quant,
-                    },
+                    }),
                     self.eps(),
                     m,
                 )?;
@@ -6956,12 +6952,11 @@ impl Ctx {
 
     /// [`Ctx::moe`] for a chunk of `m` rows from the MLP input `x` after its norm: the
     /// router, then the expert products and SwiGLU into `t.down` (or `t.down_quant` for
-    /// non-invariant quantized-activation prefill), or directly into `t.combined_f32` when
-    /// `combine` is true. When `w13_prequantized` is true, `t.quantized_in` already holds
-    /// the fused-norm-quantized `w13` inputs.
+    /// non-invariant quantized-activation prefill). When `w13_prequantized` is true,
+    /// `t.quantized_in` already holds the fused-norm-quantized `w13` inputs.
     #[expect(
         clippy::too_many_lines,
-        reason = "handles invariant, fused quantized SwiGLU, fused combine, and BF16 MoE paths"
+        reason = "handles invariant, fused quantized SwiGLU, and BF16 MoE paths"
     )]
     fn moe_block_rows(
         &self,
@@ -6969,7 +6964,6 @@ impl Ctx {
         t: &mut MoeRows,
         x: &CudaSlice<bf16>,
         w13_prequantized: bool,
-        combine: bool,
         m: usize,
     ) -> anyhow::Result<()> {
         let cfg = &self.config;
@@ -7166,23 +7160,13 @@ impl Ctx {
                     .map_or_else(|| self.expert_weights(w).0, StagedExpert::weights);
                 if !w13_prequantized {
                     if self.expert_activations == ExpertActivations::Fp8 {
-                        if crate::BLOCK_SCALED_MMA {
-                            experts.quantize_rows_fp8(
-                                stream,
-                                &rows(x, m, hidden),
-                                w13_dev.k,
-                                w13_dev.format,
-                                quantized_in,
-                            )?;
-                        } else {
-                            experts.quantize_rows_fp8_per_row(
-                                stream,
-                                &rows(x, m, hidden),
-                                w13_dev.k,
-                                w13_dev.format,
-                                quantized_in,
-                            )?;
-                        }
+                        experts.quantize_rows_fp8(
+                            stream,
+                            &rows(x, m, hidden),
+                            w13_dev.k,
+                            w13_dev.format,
+                            quantized_in,
+                        )?;
                     } else {
                         experts.quantize_rows(
                             stream,
@@ -7215,20 +7199,6 @@ impl Ctx {
             let w2_dev = staged
                 .as_ref()
                 .map_or_else(|| self.expert_weights(w).1, StagedExpert::weights);
-            if combine {
-                let combined_f16 = t
-                    .combined_f16
-                    .as_mut()
-                    .context("prefill combined_f16 scratch missing")?;
-                return experts.expert_matmul_quantized_combine_f16_grouped(
-                    stream,
-                    quantized,
-                    &rows(&t.weights, m, top_k),
-                    &w2_dev,
-                    &mut rows_mut(combined_f16, m, hidden),
-                    experts_scratch,
-                );
-            }
             return experts.expert_matmul_quantized_grouped(
                 stream,
                 quantized,
@@ -7277,54 +7247,6 @@ impl Ctx {
         let w2_dev = staged
             .as_ref()
             .map_or_else(|| self.expert_weights(w).1, StagedExpert::weights);
-        if combine {
-            let experts = &self.kernels.experts;
-            let stream = &self.stream;
-            let combined_f32 = t
-                .combined_f32
-                .as_mut()
-                .context("prefill combined_f32 scratch missing")?;
-            let act_view = rows(act_buf, m, top_k * width);
-            if use_quant {
-                if self.expert_activations == ExpertActivations::Fp8 {
-                    if crate::BLOCK_SCALED_MMA {
-                        experts.quantize_rows_fp8(
-                            stream,
-                            &act_view,
-                            w2_dev.k,
-                            w2_dev.format,
-                            quantized,
-                        )?;
-                    } else {
-                        experts.quantize_rows_fp8_per_row(
-                            stream,
-                            &act_view,
-                            w2_dev.k,
-                            w2_dev.format,
-                            quantized,
-                        )?;
-                    }
-                } else {
-                    experts.quantize_rows(stream, &act_view, w2_dev.k, w2_dev.format, quantized)?;
-                }
-                return experts.expert_matmul_quantized_combine_grouped(
-                    stream,
-                    quantized,
-                    &rows(&t.weights, m, top_k),
-                    &w2_dev,
-                    &mut rows_mut(combined_f32, m, hidden),
-                    experts_scratch,
-                );
-            }
-            return experts.expert_matmul_combine_grouped(
-                stream,
-                &act_view,
-                &rows(&t.weights, m, top_k),
-                &w2_dev,
-                &mut rows_mut(combined_f32, m, hidden),
-                experts_scratch,
-            );
-        }
         self.moe_rows(
             &rows(act_buf, m, top_k * width),
             &w2_dev,
@@ -7511,77 +7433,7 @@ impl Ctx {
                 count,
             )?;
         }
-        if finishing.is_empty() {
-            return Ok(());
-        }
-        // Gather each finishing slice's final hidden row into contiguous `p.hidden[..finishing.len()]`
-        // (`p.hidden` is dead after `p.final_hidden` was computed above).
-        for (k, &si) in finishing.iter().enumerate() {
-            let last_row = meta[si].offset + meta[si].len - 1;
-            self.stream.memcpy_dtod(
-                &p.final_hidden
-                    .slice(last_row * hidden..(last_row + 1) * hidden),
-                &mut p.hidden.slice_mut(k * hidden..(k + 1) * hidden),
-            )?;
-        }
-        let quantized_head =
-            self.weights.lm_head_nvfp4.is_some() || self.weights.lm_head_fp8.is_some();
-        let (vocab, padded) = (cfg.unpadded_vocab_size, cfg.vocab_size);
-        let step = if quantized_head {
-            HEAD_ROWS.min(linear_rows::MAX_ROWS)
-        } else {
-            HEAD_ROWS
-        };
-        for first in (0..finishing.len()).step_by(step) {
-            let n = step.min(finishing.len() - first);
-            let all_greedy = !sampler
-                || finishing[first..first + n]
-                    .iter()
-                    .all(|&si| meta[si].sampling.is_greedy());
-            if all_greedy {
-                let partials = p
-                    .head_partials
-                    .as_mut()
-                    .context("the head_partials buffer is missing")?;
-                self.greedy_head_argmax(
-                    &p.hidden.slice(first * hidden..(first + n) * hidden),
-                    n,
-                    partials,
-                    None,
-                    None,
-                    &mut p.packed_argmax.slice_mut(first..first + n),
-                )?;
-            } else {
-                let head_logits = p
-                    .head_logits
-                    .as_mut()
-                    .context("the head_logits buffer is missing")?;
-                self.lm_head_rows(
-                    p.hidden.slice(first * hidden..(first + n) * hidden),
-                    rows_mut(head_logits, n, padded),
-                    n,
-                    quantized_head,
-                    None,
-                    None,
-                )?;
-                for (j, &si) in finishing[first..first + n].iter().enumerate() {
-                    let s = &meta[si];
-                    let row_logits = head_logits.slice(j * padded..(j + 1) * padded);
-                    let mut dst = p.packed_argmax.slice_mut((first + j)..=(first + j));
-                    sample_one.upload(&self.stream, &[(s.sampling, s.start + s.len)])?;
-                    self.kernels.sample.run_bf16(
-                        &self.stream,
-                        &row_logits,
-                        vocab,
-                        padded,
-                        cfg.final_logit_softcapping,
-                        sample_one,
-                        &mut dst,
-                    )?;
-                }
-            }
-        }
-        Ok(())
+        self.packed_finishing_head(p, meta, &finishing, sampler, sample_one)
     }
 
     /// One decoder-layer visit for a packed multi-prompt prefill pass.
@@ -8055,167 +7907,8 @@ impl Ctx {
                 m,
             )?;
         }
-        let w13_quant = (!p.moe.invariant && self.expert_activations != ExpertActivations::Bf16)
-            .then(|| self.expert_quant_format(layer_w));
-        if gates.is_none()
-            && let Some(qfmt) = w13_quant
-        {
-            let q_in = p
-                .moe
-                .quantized_in
-                .as_mut()
-                .context("prefill quantized_in scratch missing")?;
-            let quant = q_in.as_quant_dest(m, hidden, qfmt)?;
-            self.depth_attention_quant_state(
-                p.blocks.blocks_rows(blocks, mh)?,
-                RowsPartial::F32(rows(&p.residual, m, hidden)),
-                None,
-                &layer_w.mlp_query,
-                None,
-                None,
-                [
-                    Some(QuantNormDest {
-                        out: Some(rows_mut(&mut p.mlp_x, m, hidden)),
-                        weight: Some(&layer_w.mlp_norm),
-                        quant,
-                    }),
-                    None,
-                    None,
-                    None,
-                ],
-                hidden,
-                0,
-                m,
-            )?;
-            q_in.mark_quantized(&self.stream, m, hidden, qfmt);
-        } else if gates.is_some() && self.prequant_message_gates(p.gate.invariant, m) {
-            let slot_width = if split_down { hidden } else { 2 * hidden };
-            let mut slots = p.gate.dense.split_slots_range_mut(m, slot_width, 0, 1)?;
-            let (values, scales) = slots.pop().context("missing mlp gate dense slot")?;
-            self.depth_attention_quant_state(
-                p.blocks.blocks_rows(blocks, mh)?,
-                RowsPartial::F32(rows(&p.residual, m, hidden)),
-                None,
-                &layer_w.mlp_query,
-                Some(p.mlp_input.rows_mut(m, hidden)),
-                None,
-                [
-                    None,
-                    None,
-                    None,
-                    Some(QuantNormDest {
-                        out: None,
-                        weight: None,
-                        quant: QuantDest {
-                            format: QuantFormat::Mxfp8,
-                            values,
-                            scales,
-                            outer: None,
-                        },
-                    }),
-                ],
-                slot_width,
-                0,
-                m,
-            )?;
-        } else {
-            let (mlp_out, dests) = match gates {
-                Some(_) => (
-                    Some(p.mlp_input.rows_mut(m, hidden)),
-                    [
-                        None,
-                        None,
-                        None,
-                        Some(NormDest {
-                            out: strided_mut(&mut p.gate.inputs[3], m, 2 * hidden, 0, hidden),
-                            weight: None,
-                        }),
-                    ],
-                ),
-                None => (
-                    None,
-                    [
-                        Some(NormDest {
-                            out: rows_mut(&mut p.mlp_x, m, hidden),
-                            weight: Some(&layer_w.mlp_norm),
-                        }),
-                        None,
-                        None,
-                        None,
-                    ],
-                ),
-            };
-            self.depth_attention_state(
-                p.blocks.blocks_rows(blocks, mh)?,
-                RowsPartial::F32(rows(&p.residual, m, hidden)),
-                None,
-                &layer_w.mlp_query,
-                mlp_out,
-                None,
-                dests,
-                if gates.is_some() { 2 * hidden } else { hidden },
-                m,
-            )?;
-        }
-        if let Some(gates) = gates {
-            if !split_down {
-                self.message_bank_mlp_input_rows(p, looped.0, m)?;
-            }
-            let norms = match w13_quant {
-                Some(qfmt) => GateNorms::Quant {
-                    weight: &layer_w.mlp_norm,
-                    normed: rows_mut(&mut p.mlp_x, m, hidden),
-                    quant: p
-                        .moe
-                        .quantized_in
-                        .as_mut()
-                        .context("prefill quantized_in scratch missing")?
-                        .as_quant_dest(m, hidden, qfmt)?,
-                },
-                None => {
-                    GateNorms::Bf16(vec![(&layer_w.mlp_norm, rows_mut(&mut p.mlp_x, m, hidden))])
-                }
-            };
-            let bank_view = bank_slice(
-                &p.blocks,
-                p.bank.as_ref(),
-                p.max_blocks,
-                p.bank_capacity,
-                p.bank_rows,
-                mh,
-            );
-            self.message_gate_rows(
-                &gates[3..],
-                &mut p.gate,
-                3,
-                GateState::Single(p.mlp_input.rows(m, hidden)),
-                &Messages::new(
-                    bank_view,
-                    p.bank_rows,
-                    &p.bank_normed,
-                    &p.message_probs,
-                    p.message_x.as_ref(),
-                    p.gate_down_msg.as_ref().filter(|_| split_down),
-                    m,
-                    hidden,
-                    loops.gate_rank,
-                    1,
-                    looped,
-                ),
-                norms,
-                m,
-            )?;
-            if let Some(qfmt) = w13_quant {
-                p.moe
-                    .quantized_in
-                    .as_mut()
-                    .context("prefill quantized_in scratch missing")?
-                    .mark_quantized(&self.stream, m, hidden, qfmt);
-            }
-        }
-
-        // 7. MoE router + grouping + expert GEMMs once across all `m` rows.
-        self.moe_block_rows(layer_w, &mut p.moe, &p.mlp_x, w13_quant.is_some(), false, m)?;
+        // 7. MLP depth attention + optional message gate + MoE router/experts once across all `m` rows.
+        self.mlp_phase_rows(p, layer_w, gates, blocks, MlpPartial::Residual, looped, m)?;
 
         // 8. Ragged packed post-MLP conv + residual add across all S slices in 1 launch,
         //    writing directly into `p.hidden`, then shift post-MLP conv state.
@@ -8464,203 +8157,13 @@ impl Ctx {
 
         // 1. Batched LM head, sampling/fused greedy argmax, and (for verify) acceptance +
         //    rollback over rows `0..batch_rows`.
-        let (vocab, padded) = (cfg.unpadded_vocab_size, cfg.vocab_size);
-        let quantized_head =
-            self.weights.lm_head_nvfp4.is_some() || self.weights.lm_head_fp8.is_some();
-        {
-            let b = batch_p
-                .batch
-                .as_mut()
-                .context("the batch buffers are missing")?;
-            let use_beta =
-                b.verify.is_some() && self.spec_beta.is_some() && batch_p.sample.is_some();
-            let use_margin = b.verify.is_some() && self.accept_margin > 0.0;
-            if use_beta {
-                let beta = self.spec_beta.context("spec_beta missing")?;
-                let width = b.verify.as_ref().context("verify state missing")?.width;
-                let seqs = batch_rows / width;
-                let cand_n = seqs * crate::draft::STEPS * crate::ops::sample::BETA_CAND_K;
-                let head_logits = batch_p
-                    .head_logits
-                    .as_mut()
-                    .context("the head_logits buffer is missing")?;
-                self.lm_head_rows(
-                    p.final_hidden.slice(..batch_rows * hidden),
-                    rows_mut(head_logits, batch_rows, padded),
-                    batch_rows,
-                    true,
-                    Some(&mut batch_p.gate.dense),
-                    batch_p.head_nvfp4.as_mut(),
-                )?;
-                let bv = b.verify.as_ref().context("verify state missing")?;
-                let sample = batch_p.sample.as_mut().context("sample buffers missing")?;
-                self.kernels.sample.run_beta_bf16(
-                    &self.stream,
-                    &rows(head_logits, batch_rows, padded),
-                    vocab,
-                    padded,
-                    cfg.final_logit_softcapping,
-                    &rows(&p.tokens, batch_rows, 1),
-                    &bv.keep.slice(..seqs),
-                    width,
-                    &bv.draft_cand.slice(..cand_n),
-                    &bv.draft_q.slice(..cand_n),
-                    crate::draft::STEPS,
-                    beta,
-                    sample,
-                    &mut b.argmax.slice_mut(..batch_rows),
-                )?;
-            } else if use_margin {
-                let head_logits = batch_p
-                    .head_logits
-                    .as_mut()
-                    .context("the head_logits buffer is missing")?;
-                let head_capped = batch_p
-                    .head_capped
-                    .as_mut()
-                    .context("the head_capped buffer is missing")?;
-                self.lm_head_rows(
-                    p.final_hidden.slice(..batch_rows * hidden),
-                    rows_mut(head_logits, batch_rows, padded),
-                    batch_rows,
-                    true,
-                    Some(&mut batch_p.gate.dense),
-                    batch_p.head_nvfp4.as_mut(),
-                )?;
-                self.kernels.elementwise.logit_softcap(
-                    &self.stream,
-                    &rows(head_logits, batch_rows, padded),
-                    &mut rows_mut(head_capped, batch_rows, vocab),
-                    cfg.final_logit_softcapping,
-                )?;
-                match batch_p.sample.as_mut() {
-                    Some(sample) => self.kernels.sample.run(
-                        &self.stream,
-                        &rows(head_capped, batch_rows, vocab),
-                        vocab,
-                        sample,
-                        &mut b.argmax.slice_mut(..batch_rows),
-                    )?,
-                    None => self.kernels.misc.argmax_f32(
-                        &self.stream,
-                        &rows(head_capped, batch_rows, vocab),
-                        &mut b.argmax.slice_mut(..batch_rows),
-                        vocab,
-                    )?,
-                }
-            } else if let Some(sample) = batch_p.sample.as_mut() {
-                let head_logits = batch_p
-                    .head_logits
-                    .as_mut()
-                    .context("the head_logits buffer is missing")?;
-                self.lm_head_rows(
-                    p.final_hidden.slice(..batch_rows * hidden),
-                    rows_mut(head_logits, batch_rows, padded),
-                    batch_rows,
-                    true,
-                    Some(&mut batch_p.gate.dense),
-                    batch_p.head_nvfp4.as_mut(),
-                )?;
-                self.kernels.sample.run_bf16(
-                    &self.stream,
-                    &rows(head_logits, batch_rows, padded),
-                    vocab,
-                    padded,
-                    cfg.final_logit_softcapping,
-                    sample,
-                    &mut b.argmax.slice_mut(..batch_rows),
-                )?;
-            } else {
-                let partials = batch_p
-                    .head_partials
-                    .as_mut()
-                    .context("the head_partials buffer is missing")?;
-                self.greedy_head_argmax(
-                    &p.final_hidden.slice(..batch_rows * hidden),
-                    batch_rows,
-                    partials,
-                    batch_p.head_fp8.as_mut(),
-                    batch_p.head_nvfp4.as_mut(),
-                    &mut b.argmax.slice_mut(..batch_rows),
-                )?;
-            }
-            if let Some(bv) = b.verify.as_mut() {
-                let width = bv.width;
-                let seqs = batch_rows / width;
-                let spec = &self.kernels.spec;
-                let (tokens, argmax) =
-                    (rows(&p.tokens, batch_rows, 1), b.argmax.slice(..batch_rows));
-                let keep = bv.keep.slice(..seqs);
-                let mut results = bv.results.slice_mut(..seqs * RESULT_LEN);
-                let mut anchors = bv.anchors.slice_mut(..seqs);
-                if use_beta {
-                    let sample = batch_p.sample.as_ref().context("sample buffers missing")?;
-                    spec.accept_beta_batch(
-                        &self.stream,
-                        &tokens,
-                        &argmax,
-                        &sample.accept_flags(batch_rows),
-                        &keep,
-                        seqs,
-                        width,
-                        &mut results,
-                        &mut anchors,
-                    )?;
-                } else if use_margin {
-                    let head_capped = batch_p
-                        .head_capped
-                        .as_ref()
-                        .context("the head_capped buffer is missing")?;
-                    spec.accept_margin_batch(
-                        &self.stream,
-                        &tokens,
-                        &argmax,
-                        &rows(head_capped, batch_rows, vocab),
-                        vocab,
-                        &keep,
-                        seqs,
-                        width,
-                        self.accept_margin,
-                        &mut results,
-                        &mut anchors,
-                    )?;
-                } else {
-                    spec.accept_greedy_batch(
-                        &self.stream,
-                        &tokens,
-                        &argmax,
-                        &keep,
-                        seqs,
-                        width,
-                        &mut results,
-                        &mut anchors,
-                    )?;
-                }
-                spec.conv_rollback_batch(
-                    &self.stream,
-                    &b.tables,
-                    num_visits,
-                    b.max_seqs,
-                    seqs,
-                    &bv.inputs,
-                    &bv.results.slice(..seqs * RESULT_LEN),
-                )?;
-                spec.ring_restore_batch(
-                    &self.stream,
-                    &b.tables,
-                    &bv.sliding_visits,
-                    num_visits,
-                    b.max_seqs,
-                    seqs,
-                    bv.ring_slots,
-                    &b.positions.slice(..seqs),
-                    width,
-                    &bv.ring_backup,
-                    &bv.results.slice(..seqs * RESULT_LEN),
-                    bv.ring_row_bytes,
-                )?;
-            }
-        }
+        // 1. Batch decode/verify head on rows `0..batch_rows`, writing into `batch_p`.
+        self.batch_head_with(
+            batch_p,
+            Some((&p.final_hidden, &p.tokens)),
+            batch_rows,
+            num_visits,
+        )?;
 
         // 2. Finishing prefill slices: gather last hidden row of each into `p.hidden`
         //    (dead after `p.final_hidden` was computed above) and run fused greedy argmax
@@ -8671,72 +8174,7 @@ impl Ctx {
             .filter(|(_, s)| s.need_first_token)
             .map(|(i, _)| i)
             .collect();
-        if finishing.is_empty() {
-            return Ok(());
-        }
-        for (k, &si) in finishing.iter().enumerate() {
-            let last_row = meta[si].offset + meta[si].len - 1;
-            self.stream.memcpy_dtod(
-                &p.final_hidden
-                    .slice(last_row * hidden..(last_row + 1) * hidden),
-                &mut p.hidden.slice_mut(k * hidden..(k + 1) * hidden),
-            )?;
-        }
-        let step = if quantized_head {
-            HEAD_ROWS.min(linear_rows::MAX_ROWS)
-        } else {
-            HEAD_ROWS
-        };
-        for first in (0..finishing.len()).step_by(step) {
-            let n = step.min(finishing.len() - first);
-            let all_greedy = !sampler
-                || finishing[first..first + n]
-                    .iter()
-                    .all(|&si| meta[si].sampling.is_greedy());
-            if all_greedy {
-                let partials = p
-                    .head_partials
-                    .as_mut()
-                    .context("the head_partials buffer is missing")?;
-                self.greedy_head_argmax(
-                    &p.hidden.slice(first * hidden..(first + n) * hidden),
-                    n,
-                    partials,
-                    None,
-                    None,
-                    &mut p.packed_argmax.slice_mut(first..first + n),
-                )?;
-            } else {
-                let head_logits = p
-                    .head_logits
-                    .as_mut()
-                    .context("the head_logits buffer is missing")?;
-                self.lm_head_rows(
-                    p.hidden.slice(first * hidden..(first + n) * hidden),
-                    rows_mut(head_logits, n, padded),
-                    n,
-                    quantized_head,
-                    None,
-                    None,
-                )?;
-                for (j, &si) in finishing[first..first + n].iter().enumerate() {
-                    let s = &meta[si];
-                    let row_logits = head_logits.slice(j * padded..(j + 1) * padded);
-                    let mut dst = p.packed_argmax.slice_mut((first + j)..=(first + j));
-                    sample_one.upload(&self.stream, &[(s.sampling, s.start + s.len)])?;
-                    self.kernels.sample.run_bf16(
-                        &self.stream,
-                        &row_logits,
-                        vocab,
-                        padded,
-                        cfg.final_logit_softcapping,
-                        sample_one,
-                        &mut dst,
-                    )?;
-                }
-            }
-        }
-        Ok(())
+        self.packed_finishing_head(p, meta, &finishing, sampler, sample_one)
     }
 
     /// One decoder-layer visit for a hybrid decode/verify + piggybacked prefill pass.
@@ -9186,168 +8624,8 @@ impl Ctx {
             )?;
         }
 
-        // MLP depth attention + optional message gate once across all `m` rows.
-        let w13_quant = (!p.moe.invariant && self.expert_activations != ExpertActivations::Bf16)
-            .then(|| self.expert_quant_format(layer_w));
-        if gates.is_none()
-            && let Some(qfmt) = w13_quant
-        {
-            let q_in = p
-                .moe
-                .quantized_in
-                .as_mut()
-                .context("prefill quantized_in scratch missing")?;
-            let quant = q_in.as_quant_dest(m, hidden, qfmt)?;
-            self.depth_attention_quant_state(
-                p.blocks.blocks_rows(blocks, mh)?,
-                RowsPartial::F32(rows(&p.residual, m, hidden)),
-                None,
-                &layer_w.mlp_query,
-                None,
-                None,
-                [
-                    Some(QuantNormDest {
-                        out: Some(rows_mut(&mut p.mlp_x, m, hidden)),
-                        weight: Some(&layer_w.mlp_norm),
-                        quant,
-                    }),
-                    None,
-                    None,
-                    None,
-                ],
-                hidden,
-                0,
-                m,
-            )?;
-            q_in.mark_quantized(&self.stream, m, hidden, qfmt);
-        } else if gates.is_some() && self.prequant_message_gates(p.gate.invariant, m) {
-            let slot_width = if split_down { hidden } else { 2 * hidden };
-            let mut slots = p.gate.dense.split_slots_range_mut(m, slot_width, 0, 1)?;
-            let (values, scales) = slots.pop().context("missing mlp gate dense slot")?;
-            self.depth_attention_quant_state(
-                p.blocks.blocks_rows(blocks, mh)?,
-                RowsPartial::F32(rows(&p.residual, m, hidden)),
-                None,
-                &layer_w.mlp_query,
-                Some(p.mlp_input.rows_mut(m, hidden)),
-                None,
-                [
-                    None,
-                    None,
-                    None,
-                    Some(QuantNormDest {
-                        out: None,
-                        weight: None,
-                        quant: QuantDest {
-                            format: QuantFormat::Mxfp8,
-                            values,
-                            scales,
-                            outer: None,
-                        },
-                    }),
-                ],
-                slot_width,
-                0,
-                m,
-            )?;
-        } else {
-            let (mlp_out, dests) = match gates {
-                Some(_) => (
-                    Some(p.mlp_input.rows_mut(m, hidden)),
-                    [
-                        None,
-                        None,
-                        None,
-                        Some(NormDest {
-                            out: strided_mut(&mut p.gate.inputs[3], m, 2 * hidden, 0, hidden),
-                            weight: None,
-                        }),
-                    ],
-                ),
-                None => (
-                    None,
-                    [
-                        Some(NormDest {
-                            out: rows_mut(&mut p.mlp_x, m, hidden),
-                            weight: Some(&layer_w.mlp_norm),
-                        }),
-                        None,
-                        None,
-                        None,
-                    ],
-                ),
-            };
-            self.depth_attention_state(
-                p.blocks.blocks_rows(blocks, mh)?,
-                RowsPartial::F32(rows(&p.residual, m, hidden)),
-                None,
-                &layer_w.mlp_query,
-                mlp_out,
-                None,
-                dests,
-                if gates.is_some() { 2 * hidden } else { hidden },
-                m,
-            )?;
-        }
-        if let Some(gates) = gates {
-            if !split_down {
-                self.message_bank_mlp_input_rows(p, looped.0, m)?;
-            }
-            let norms = match w13_quant {
-                Some(qfmt) => GateNorms::Quant {
-                    weight: &layer_w.mlp_norm,
-                    normed: rows_mut(&mut p.mlp_x, m, hidden),
-                    quant: p
-                        .moe
-                        .quantized_in
-                        .as_mut()
-                        .context("prefill quantized_in scratch missing")?
-                        .as_quant_dest(m, hidden, qfmt)?,
-                },
-                None => {
-                    GateNorms::Bf16(vec![(&layer_w.mlp_norm, rows_mut(&mut p.mlp_x, m, hidden))])
-                }
-            };
-            let bank_view = bank_slice(
-                &p.blocks,
-                p.bank.as_ref(),
-                p.max_blocks,
-                p.bank_capacity,
-                p.bank_rows,
-                mh,
-            );
-            self.message_gate_rows(
-                &gates[3..],
-                &mut p.gate,
-                3,
-                GateState::Single(p.mlp_input.rows(m, hidden)),
-                &Messages::new(
-                    bank_view,
-                    p.bank_rows,
-                    &p.bank_normed,
-                    &p.message_probs,
-                    p.message_x.as_ref(),
-                    p.gate_down_msg.as_ref().filter(|_| split_down),
-                    m,
-                    hidden,
-                    loops.gate_rank,
-                    1,
-                    looped,
-                ),
-                norms,
-                m,
-            )?;
-            if let Some(qfmt) = w13_quant {
-                p.moe
-                    .quantized_in
-                    .as_mut()
-                    .context("prefill quantized_in scratch missing")?
-                    .mark_quantized(&self.stream, m, hidden, qfmt);
-            }
-        }
-
-        // 7. MoE router + grouping + expert GEMMs once across all `m` rows.
-        self.moe_block_rows(layer_w, &mut p.moe, &p.mlp_x, w13_quant.is_some(), false, m)?;
+        // 7. MLP depth attention + optional message gate + MoE router/experts once across all `m` rows.
+        self.mlp_phase_rows(p, layer_w, gates, blocks, MlpPartial::Residual, looped, m)?;
 
         let moe_down = if !p.moe.invariant && self.expert_activations != ExpertActivations::Bf16 {
             &p.moe.down_quant

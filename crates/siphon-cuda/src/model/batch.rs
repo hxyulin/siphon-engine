@@ -18,18 +18,15 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
-use cudarc::driver::{
-    CudaEvent, CudaSlice, CudaStream, CudaView, DevicePtr as _,
-    sys::{CUgraphInstantiate_flags, CUstreamCaptureMode},
-};
+use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, CudaView, DevicePtr as _};
 use half::bf16;
 
 use super::{
-    Accept, ImageSource, Model, PrefillLogits, Sampling, StepGraph, Verdict, VisitState,
+    Accept, ImageSource, Model, PrefillLogits, Sampling, Verdict, VisitState,
     prefill::PrefillScratch, zeros,
 };
 use crate::{
-    gpu::{PinnedBuf, sync_event},
+    gpu::{PinnedBuf, capture_graph, sync_event},
     ops::{
         attention::{KvCache, KvData, RingSlab},
         sample::SampleBuffers,
@@ -728,7 +725,7 @@ impl Model {
         if on != self.batch_taps {
             self.batch_taps = on;
             self.batch = None;
-            self.batch_graphs.iter_mut().for_each(|g| *g = None);
+            self.graphs.batch.clear();
         }
     }
 
@@ -1027,7 +1024,7 @@ impl Model {
             return Ok(());
         }
         self.batch = None;
-        self.batch_graphs.iter_mut().for_each(|g| *g = None);
+        self.graphs.batch.clear();
         let stream = &self.ctx.stream;
         let mut p = PrefillScratch::new(
             stream,
@@ -1526,7 +1523,7 @@ impl Model {
     /// Number of captured `(bucket_seqs, width)` batched verify CUDA graphs currently cached.
     #[must_use]
     pub fn batch_verify_graph_count(&self) -> usize {
-        self.batch_verify_graphs.len()
+        self.graphs.batch_verify.len()
     }
 
     /// Reserves [`Model::verify_batch`] scratch and backup buffers for up to `max_seqs`
@@ -1596,7 +1593,7 @@ impl Model {
             return Ok(());
         }
         self.batch_verify = None;
-        self.batch_verify_graphs.clear();
+        self.graphs.batch_verify.clear();
         let stream = &self.ctx.stream;
         let mut p = PrefillScratch::new(
             stream,
@@ -1637,22 +1634,14 @@ impl Model {
 
     fn launch_batch_verify(&mut self, seqs: usize, width: usize) -> anyhow::Result<()> {
         let key = (seqs, width);
-        if !self.batch_verify_graphs.contains_key(&key) {
+        if !self.graphs.batch_verify.contains_key(&key) {
             let stream = Arc::clone(&self.ctx.stream);
-            stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let enqueued = self.enqueue_batch_verify(seqs * width);
-            let graph = stream.end_capture(CUgraphInstantiate_flags(0));
-            enqueued.context("capturing the batched verify pass")?;
-            let graph = graph?.context("the batched verify capture recorded no work")?;
-            graph.upload()?;
-            self.batch_verify_graphs.insert(key, StepGraph(graph));
+            let graph = capture_graph(&stream, "the batched verify pass", || {
+                self.enqueue_batch_verify(seqs * width)
+            })?;
+            self.graphs.batch_verify.insert(key, graph);
         }
-        let graph = self
-            .batch_verify_graphs
-            .get(&key)
-            .context("the batched verify graph is missing")?;
-        graph.0.launch()?;
-        Ok(())
+        self.graphs.batch_verify.launch(&key)
     }
 
     fn enqueue_batch_verify(&mut self, total_rows: usize) -> anyhow::Result<()> {
@@ -1684,22 +1673,12 @@ impl Model {
 
     /// Replays the batched step graph of `m` rows, capturing it first if needed.
     fn launch_batch(&mut self, m: usize) -> anyhow::Result<()> {
-        if self.batch_graphs[m - 1].is_none() {
+        if !self.graphs.batch.contains_key(&m) {
             let stream = Arc::clone(&self.ctx.stream);
-            stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let enqueued = self.enqueue_batch(m);
-            // End the capture even when enqueueing failed, so the stream is usable again.
-            let graph = stream.end_capture(CUgraphInstantiate_flags(0));
-            enqueued.context("capturing the batched step")?;
-            let graph = graph?.context("the batched step capture recorded no work")?;
-            graph.upload()?;
-            self.batch_graphs[m - 1] = Some(StepGraph(graph));
+            let graph = capture_graph(&stream, "the batched step", || self.enqueue_batch(m))?;
+            self.graphs.batch.insert(m, graph);
         }
-        let graph = self.batch_graphs[m - 1]
-            .as_ref()
-            .context("the batched step graph is missing")?;
-        graph.0.launch()?;
-        Ok(())
+        self.graphs.batch.launch(&m)
     }
 
     fn enqueue_batch(&mut self, m: usize) -> anyhow::Result<()> {

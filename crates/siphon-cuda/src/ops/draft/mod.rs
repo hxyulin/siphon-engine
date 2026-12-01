@@ -7,13 +7,12 @@ use std::{mem::ManuallyDrop, sync::Arc};
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _,
-    DevicePtrMut as _, LaunchConfig, PushKernelArg as _,
-    sys::{CUdevice_attribute, CUfunction_attribute},
+    DevicePtrMut as _, LaunchConfig, PushKernelArg as _, sys::CUdevice_attribute,
 };
 use half::bf16;
 
 use crate::gpu::{DeviceIn, DeviceOut, KernelArgs, cubin, load_module};
-use crate::ops::linear::launch_by_value;
+use crate::ops::{check_len, linear::launch_by_value, set_max_dynamic_smem};
 use crate::vmm::{PagePool, Pooled};
 use crate::weights::draft::{HEAD_DIM, HIDDEN, KV_HEADS, RANK, TAPS};
 
@@ -101,7 +100,6 @@ pub struct DraftKernels {
     attention_combine: CudaFunction,
     silu_mul: CudaFunction,
     markov_context_input: CudaFunction,
-    markov_init: CudaFunction,
     markov_gate: CudaFunction,
     markov_logits: CudaFunction,
     markov_pick: CudaFunction,
@@ -797,11 +795,6 @@ fn one_block(threads: usize) -> LaunchConfig {
     }
 }
 
-fn check_len(name: &str, len: usize, want: usize) -> anyhow::Result<()> {
-    ensure!(len == want, "{name} has {len} elements, expected {want}");
-    Ok(())
-}
-
 fn rows_of(name: &str, len: usize, width: usize) -> anyhow::Result<usize> {
     ensure!(
         len.is_multiple_of(width),
@@ -823,16 +816,6 @@ fn start_arg(start: usize, rows: usize) -> anyhow::Result<i32> {
 /// Elements of a round's control buffer: the first position the round commits, the
 /// number of positions it commits and the anchor token.
 pub const CONTROL: usize = 3;
-
-/// Splits of the block attention over `keys` keys, and the keys of each split.
-#[must_use]
-pub fn attention_splits(keys: usize) -> (usize, usize) {
-    let per_split = keys
-        .div_ceil(MAX_ATTENTION_SPLITS)
-        .max(MIN_KEYS_PER_SPLIT)
-        .next_multiple_of(32);
-    (keys.div_ceil(per_split), per_split)
-}
 
 /// Concurrent resident CTAs of `draft_attention_g4_batch[_fp8]` across the device.
 fn query_attention_batch_slots(
@@ -881,11 +864,8 @@ impl DraftKernels {
             (&attention_g4_batch_nosplit, TC_ATTN_SMEM),
             (&attention_g4_batch_nosplit_fp8, TC_ATTN_SMEM),
         ] {
-            func.set_attribute(
-                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                i32::try_from(smem)?,
-            )
-            .context("raising the shared memory of the block attention")?;
+            set_max_dynamic_smem(func, smem as usize)
+                .context("raising the shared memory of the block attention")?;
         }
         let (sms, attention_batch_slots) =
             query_attention_batch_slots(ctx, &attention_g4_batch, &attention_g4_batch_fp8)?;
@@ -902,7 +882,6 @@ impl DraftKernels {
             attention_combine: f("draft_attention_combine")?,
             silu_mul: f("draft_silu_mul")?,
             markov_context_input: f("draft_markov_context_input")?,
-            markov_init: f("draft_markov_init")?,
             markov_gate: f("draft_markov_gate")?,
             markov_logits: f("draft_markov_logits")?,
             markov_pick: f("draft_markov_pick")?,
@@ -1406,26 +1385,6 @@ impl DraftKernels {
         // float*)`, with one block per output row inside the checked sizes, and the kernel
         // calls `pdl_wait()` before reading anything.
         unsafe { args.launch_pdl(stream, &self.markov_context_input, row_config(BLOCK - 1)?) }?;
-        Ok(())
-    }
-
-    /// Starts the Markov loop: `step_in` (F32 `[512]`) becomes `[0; w1[anchor]]`.
-    pub fn markov_init(
-        &self,
-        stream: &CudaStream,
-        anchor: &impl DeviceIn<i32>,
-        w1: &CudaSlice<bf16>,
-        step_in: &mut CudaSlice<f32>,
-    ) -> anyhow::Result<()> {
-        let anchor = anchor.view();
-        check_len("anchor", anchor.len(), 1)?;
-        check_len("step_in", step_in.len(), 2 * RANK)?;
-        let vocab = i32_arg("vocab", rows_of("w1", w1.len(), RANK)?)?;
-        let mut launch = stream.launch_builder(&self.markov_init);
-        launch.arg(&anchor).arg(w1).arg(&vocab).arg(step_in);
-        // SAFETY: the arguments match `draft_markov_init(const int*, const bf16*, int,
-        // float*)`; the kernel bounds-checks the anchor and writes the 512 inputs.
-        unsafe { launch.launch(one_block(RANK)) }?;
         Ok(())
     }
 

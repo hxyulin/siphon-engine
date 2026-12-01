@@ -1674,7 +1674,7 @@ __device__ __forceinline__ float dynamic_conv_taps(const float (&win)[conv_step:
     return conv_step::round_bf16(__fdiv_rn(__fadd_rn(acc, win[conv_step::kKernel - 1]), conv_step::kDynamicDivisor));
 }
 
-template <class F, bool kSingleSplit>
+template <class F>
 __device__ __forceinline__ void decode_step_wg3_run(
     const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw, const __nv_bfloat16* __restrict__ k_weight,
     const __nv_bfloat16* __restrict__ v_weight, const __nv_bfloat16* k_dynamic, const __nv_bfloat16* v_dynamic,
@@ -1695,8 +1695,8 @@ __device__ __forceinline__ void decode_step_wg3_run(
 
     __shared__ DecodeWg3Shared<F> sm;
     const int kv_head = blockIdx.x;
-    const int split = kSingleSplit ? 0 : int(blockIdx.y);
-    const int splits = kSingleSplit ? 1 : int(gridDim.y);
+    const int split = int(blockIdx.y);
+    const int splits = int(gridDim.y);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int wg = warp >> 2;               // 0, 1, 2 (query head inside GQA group)
@@ -1748,21 +1748,16 @@ __device__ __forceinline__ void decode_step_wg3_run(
     const unsigned position = *position_ptr;
     const unsigned n = min(position + 1, slots);
     const unsigned newest = position % slots;
-    unsigned begin = 0;
-    unsigned end = n;
-    int used = 1;
-    if constexpr (!kSingleSplit) {
-        const unsigned share = (n + splits - 1) / splits;
-        const unsigned chunk = (share + kTile - 1) / kTile * kTile;
-        used = int((n + chunk - 1) / chunk);
-        if (split >= used) return;
-        begin = unsigned(split) * chunk;
-        end = min(begin + chunk, n);
-    }
+    const unsigned share = (n + splits - 1) / splits;
+    const unsigned chunk = (share + kTile - 1) / kTile * kTile;
+    const int used = int((n + chunk - 1) / chunk);
+    if (split >= used) return;
+    const unsigned begin = unsigned(split) * chunk;
+    const unsigned end = min(begin + chunk, n);
     pdl_trigger();
 
     const int tiles = int((end - begin + kTile - 1) / kTile);
-    const bool appends = kSingleSplit ? true : (newest - begin < end - begin);
+    const bool appends = (newest - begin < end - begin);
 
     // Every thread computes ONLY ONE gate sigmoid (3x less than 128-thread kernel!).
     const uint16_t gate_raw = __bfloat16_as_ushort(gate_ptr[head * kHeadDim + tid_in_wg]);
@@ -2157,7 +2152,7 @@ __device__ __forceinline__ void decode_step_wg3_run(
 #pragma unroll
     for (int i = 0; i < 4; ++i) reduce[wg][lw][lane * 4 + i] = o[i];
 
-    if constexpr (kSingleSplit) {
+    if (used == 1) {
         if (lw == 0) {
             sum = warp_sum(sum);
             if (lane == 0) sm.total[wg] = sum;
@@ -2169,103 +2164,89 @@ __device__ __forceinline__ void decode_step_wg3_run(
         const __nv_bfloat16 attn = __float2bfloat16(total == 0.f ? value : value / total);
         out[head * kHeadDim + tid_in_wg] = to_bf16_ftz(fmul(__bfloat162float(attn), gate_val));
         return;
-    } else {
-        if (used == 1) {
-            if (lw == 0) {
-                sum = warp_sum(sum);
-                if (lane == 0) sm.total[wg] = sum;
-            }
-            sync_wg(wg);
-            const float* r = &reduce[wg][0][tid_in_wg];
-            const float value = (r[0] + r[kHeadDim]) + (r[2 * kHeadDim] + r[3 * kHeadDim]);
-            const float total = sm.total[wg];
-            const __nv_bfloat16 attn = __float2bfloat16(total == 0.f ? value : value / total);
-            out[head * kHeadDim + tid_in_wg] = to_bf16_ftz(fmul(__bfloat162float(attn), gate_val));
-            return;
-        }
-        sync_wg(wg);
-        const float* r = &reduce[wg][0][tid_in_wg];
-        const float value = (r[0] + r[kHeadDim]) + (r[2 * kHeadDim] + r[3 * kHeadDim]);
-        partial_out[(size_t(head) * kMaxSplits + split) * kHeadDim + tid_in_wg] = value;
-        if (lw == 0) {
-            sum = warp_sum(sum);
-            if (lane == 0) {
-                partial_max[head * kMaxSplits + split] = m;
-                partial_sum[head * kMaxSplits + split] = sum;
-            }
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            sm.last = atomic_add_acq_rel(&counters[kv_head], 1u) == unsigned(used - 1);
-        }
-        __syncthreads();
-        if (!sm.last) return;
-
-        // Parallel 3-head split-K combine!
-        constexpr int kFastSplits = 16;
-        float4 parts[kFastSplits / kGroupWarps];
-        if (used <= kFastSplits) {
-#pragma unroll
-            for (int i = 0; i < kFastSplits / kGroupWarps; ++i) {
-                const int j = lw + kGroupWarps * i;
-                parts[i] = j < used ? __ldcg(reinterpret_cast<const float4*>(
-                                          partial_out + (size_t(head) * kMaxSplits + j) * kHeadDim) +
-                                      lane)
-                                    : make_float4(0.f, 0.f, 0.f, 0.f);
-            }
-        }
-        auto* factors = reinterpret_cast<float(*)[kMaxSplits]>(sm.v[0]);
-        if (lw == 0) {
-            float maxs[2], sums[2];
-#pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const int j = lane + 32 * i;
-                maxs[i] = j < used ? __ldcg(&partial_max[head * kMaxSplits + j]) : -FLT_MAX;
-                sums[i] = j < used ? __ldcg(&partial_sum[head * kMaxSplits + j]) : 0.f;
-            }
-            const float mm = warp_max(fmaxf(maxs[0], maxs[1]));
-            float ss = 0.f;
-#pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const float factor = lane + 32 * i < used ? fast_exp(maxs[i] - mm) : 0.f;
-                factors[wg][lane + 32 * i] = factor;
-                ss = fmaf(factor, sums[i], ss);
-            }
-            ss = warp_sum(ss);
-            if (lane == 0) sm.total[wg] = ss;
-        }
-        sync_wg(wg);
-        float c[4] = {};
-        const auto accumulate = [&](int j, float4 p) {
-            const float factor = factors[wg][j];
-            c[0] = fmaf(factor, p.x, c[0]);
-            c[1] = fmaf(factor, p.y, c[1]);
-            c[2] = fmaf(factor, p.z, c[2]);
-            c[3] = fmaf(factor, p.w, c[3]);
-        };
-        if (used <= kFastSplits) {
-#pragma unroll
-            for (int i = 0; i < kFastSplits / kGroupWarps; ++i) {
-                const int j = lw + kGroupWarps * i;
-                if (j < used) accumulate(j, parts[i]);
-            }
-        } else {
-            for (int j = lw; j < used; j += kGroupWarps) {
-                accumulate(j, __ldcg(reinterpret_cast<const float4*>(
-                                         partial_out + (size_t(head) * kMaxSplits + j) * kHeadDim) +
-                                     lane));
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < 4; ++i) reduce[wg][lw][lane * 4 + i] = c[i];
-        sync_wg(wg);
-        const float* r2 = &reduce[wg][0][tid_in_wg];
-        const float value2 = (r2[0] + r2[kHeadDim]) + (r2[2 * kHeadDim] + r2[3 * kHeadDim]);
-        const float total2 = sm.total[wg];
-        const __nv_bfloat16 attn2 = __float2bfloat16(total2 == 0.f ? value2 : value2 / total2);
-        out[head * kHeadDim + tid_in_wg] = to_bf16_ftz(fmul(__bfloat162float(attn2), gate_val));
-        if (threadIdx.x == 0) counters[kv_head] = 0;
     }
+    sync_wg(wg);
+    const float* r = &reduce[wg][0][tid_in_wg];
+    const float value = (r[0] + r[kHeadDim]) + (r[2 * kHeadDim] + r[3 * kHeadDim]);
+    partial_out[(size_t(head) * kMaxSplits + split) * kHeadDim + tid_in_wg] = value;
+    if (lw == 0) {
+        sum = warp_sum(sum);
+        if (lane == 0) {
+            partial_max[head * kMaxSplits + split] = m;
+            partial_sum[head * kMaxSplits + split] = sum;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        sm.last = atomic_add_acq_rel(&counters[kv_head], 1u) == unsigned(used - 1);
+    }
+    __syncthreads();
+    if (!sm.last) return;
+
+    // Parallel 3-head split-K combine!
+    constexpr int kFastSplits = 16;
+    float4 parts[kFastSplits / kGroupWarps];
+    if (used <= kFastSplits) {
+#pragma unroll
+        for (int i = 0; i < kFastSplits / kGroupWarps; ++i) {
+            const int j = lw + kGroupWarps * i;
+            parts[i] = j < used ? __ldcg(reinterpret_cast<const float4*>(
+                                      partial_out + (size_t(head) * kMaxSplits + j) * kHeadDim) +
+                                  lane)
+                                : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    }
+    auto* factors = reinterpret_cast<float(*)[kMaxSplits]>(sm.v[0]);
+    if (lw == 0) {
+        float maxs[2], sums[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int j = lane + 32 * i;
+            maxs[i] = j < used ? __ldcg(&partial_max[head * kMaxSplits + j]) : -FLT_MAX;
+            sums[i] = j < used ? __ldcg(&partial_sum[head * kMaxSplits + j]) : 0.f;
+        }
+        const float mm = warp_max(fmaxf(maxs[0], maxs[1]));
+        float ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float factor = lane + 32 * i < used ? fast_exp(maxs[i] - mm) : 0.f;
+            factors[wg][lane + 32 * i] = factor;
+            ss = fmaf(factor, sums[i], ss);
+        }
+        ss = warp_sum(ss);
+        if (lane == 0) sm.total[wg] = ss;
+    }
+    sync_wg(wg);
+    float c[4] = {};
+    const auto accumulate = [&](int j, float4 p) {
+        const float factor = factors[wg][j];
+        c[0] = fmaf(factor, p.x, c[0]);
+        c[1] = fmaf(factor, p.y, c[1]);
+        c[2] = fmaf(factor, p.z, c[2]);
+        c[3] = fmaf(factor, p.w, c[3]);
+    };
+    if (used <= kFastSplits) {
+#pragma unroll
+        for (int i = 0; i < kFastSplits / kGroupWarps; ++i) {
+            const int j = lw + kGroupWarps * i;
+            if (j < used) accumulate(j, parts[i]);
+        }
+    } else {
+        for (int j = lw; j < used; j += kGroupWarps) {
+            accumulate(j, __ldcg(reinterpret_cast<const float4*>(
+                                     partial_out + (size_t(head) * kMaxSplits + j) * kHeadDim) +
+                                 lane));
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) reduce[wg][lw][lane * 4 + i] = c[i];
+    sync_wg(wg);
+    const float* r2 = &reduce[wg][0][tid_in_wg];
+    const float value2 = (r2[0] + r2[kHeadDim]) + (r2[2 * kHeadDim] + r2[3 * kHeadDim]);
+    const float total2 = sm.total[wg];
+    const __nv_bfloat16 attn2 = __float2bfloat16(total2 == 0.f ? value2 : value2 / total2);
+    out[head * kHeadDim + tid_in_wg] = to_bf16_ftz(fmul(__bfloat162float(attn2), gate_val));
+    if (threadIdx.x == 0) counters[kv_head] = 0;
 }
 
 }  // namespace mega_attn
@@ -2408,7 +2389,7 @@ depth_attn_c1_conv_2304(
         __nv_bfloat16* out, const unsigned* position, unsigned slots, unsigned window,                 \
         unsigned extent, int log_scale, float alpha, float n_floor, float qk_threshold,                \
         float rel_threshold, float eps, float scale) {                                                 \
-        mega_attn::decode_step_wg3_run<FmtT, false>(                                                   \
+        mega_attn::decode_step_wg3_run<FmtT>(                                                          \
             k_raw, v_raw, k_weight, v_weight, k_dynamic, v_dynamic, k_static, v_static, k_state,       \
             v_state, q_raw, q_scale, r_raw, r_scale, table, sinks, gate, k_cache, v_cache,             \
             partial_out, partial_max, partial_sum, counters, out, position, slots, window, extent,     \

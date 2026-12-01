@@ -24,7 +24,6 @@ const COMPILER_ENV: &[&str] = &[
     "CUDAHOSTCXX",
     "CC",
     "CXX",
-    "PATH",
     "CPATH",
     "C_INCLUDE_PATH",
     "CPLUS_INCLUDE_PATH",
@@ -149,7 +148,9 @@ fn compiler_signature(nvcc: &Path, flags: &[String]) -> [u8; 32] {
     };
     if let Some(compiler) = compiler {
         println!("cargo::rerun-if-changed={}", compiler.display());
-        let metadata = fs::metadata(compiler).expect("read nvcc metadata");
+        settings.update(compiler.as_os_str().as_encoded_bytes());
+        settings.update([0]);
+        let metadata = fs::metadata(&compiler).expect("read nvcc metadata");
         settings.update(metadata.len().to_le_bytes());
         settings.update(format!("{:?}", metadata.modified()).as_bytes());
     }
@@ -175,7 +176,7 @@ fn compile(units: &[&Unit], nvcc: &Path, flags: &[String], settings: &[u8]) {
     };
     thread::scope(|scope| {
         if let Some(jobs) = jobs {
-            for _ in 1..units.len().min(4) {
+            for _ in 1..units.len() {
                 let Ok(Some(permit)) = jobs.try_acquire() else {
                     break;
                 };

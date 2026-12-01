@@ -1,4 +1,6 @@
-attention/attention.cu
+attention/attention_decode.cu
+attention/attention_prefill.cu
+attention/attention_rows.cu
 conv/conv.cu
 draft/draft.cu
 elementwise/elementwise.cu

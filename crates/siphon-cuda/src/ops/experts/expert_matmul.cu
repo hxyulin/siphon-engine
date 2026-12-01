@@ -2687,6 +2687,7 @@ __device__ void expert_gemm_q8(const uint8_t* __restrict__ xq, const uint8_t* __
     }
 }
 
+#if SIPHON_SM89
 // Per-row E4M3 quantization for sm_89 Ada FP8 tensor-core expert GEMMs:
 // one F32 scale (`amax / 448`) per row in `*outer`, and E4M3 values in
 // natural (`kPaired = false`, MXFP8 weights) or paired (`kPaired = true`,
@@ -2803,6 +2804,7 @@ __device__ void quantize_row_fp8_per_row(const __nv_bfloat16* __restrict__ row, 
         }
     }
 }
+#endif
 
 }  // namespace
 
@@ -3022,6 +3024,7 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
+#if SIPHON_SM89
 // Per-row E4M3 quantization for sm_89 Ada FP8 expert GEMMs (natural order for
 // MXFP8 experts, paired order for NVFP4 experts).
 extern "C" __global__ void __launch_bounds__(256)
@@ -3047,6 +3050,7 @@ extern "C" __global__ void __launch_bounds__(256)
                                        outer + row);
     }
 }
+#endif
 
 #if SIPHON_SM89
 constexpr int kQMinBlocks = 1;
@@ -3079,9 +3083,11 @@ constexpr int kQ8S4MinBlocks = 2;
                                    gate_softcap, up_softcap);                                     \
     }
 
+#if !SIPHON_SM89
 EXPERT_GEMM_Q(expert_gemm_q_nvfp4, true, false)
-EXPERT_GEMM_Q(expert_gemm_q_mxfp8, false, false)
 EXPERT_GEMM_Q(expert_gemm_q_nvfp4_swiglu, true, true)
+#endif
+EXPERT_GEMM_Q(expert_gemm_q_mxfp8, false, false)
 EXPERT_GEMM_Q(expert_gemm_q_mxfp8_swiglu, false, true)
 
 // Quantized GEMMs with fused SwiGLU + quantized activation epilogue (`QuantizedRows`
@@ -3102,7 +3108,9 @@ EXPERT_GEMM_Q(expert_gemm_q_mxfp8_swiglu, false, true)
                                        out_scl, out_outer);                                       \
     }
 
+#if !SIPHON_SM89
 EXPERT_GEMM_Q_SWIGLU_Q(expert_gemm_q_nvfp4_swiglu_q, true)
+#endif
 EXPERT_GEMM_Q_SWIGLU_Q(expert_gemm_q_mxfp8_swiglu_q, false)
 
 // Quantized GEMMs with fused weighted-combine epilogue into zero-initialized F32 `[m, n]`.
@@ -3120,7 +3128,9 @@ EXPERT_GEMM_Q_SWIGLU_Q(expert_gemm_q_mxfp8_swiglu_q, false)
                                                nullptr, nullptr, out_f32, router_weights);        \
     }
 
+#if !SIPHON_SM89
 EXPERT_GEMM_Q_COMBINE(expert_gemm_q_nvfp4_combine, true)
+#endif
 EXPERT_GEMM_Q_COMBINE(expert_gemm_q_mxfp8_combine, false)
 
 // Quantized GEMMs with fused FP16 weighted-combine epilogue (`red.global.add.noftz.v4.f16x2`
@@ -3139,7 +3149,9 @@ EXPERT_GEMM_Q_COMBINE(expert_gemm_q_mxfp8_combine, false)
             inputs_per_row, 0.f, 0.f, nullptr, nullptr, nullptr, nullptr, router_weights);        \
     }
 
+#if !SIPHON_SM89
 EXPERT_GEMM_Q_COMBINE_F16(expert_gemm_q_nvfp4_combine_f16, true)
+#endif
 EXPERT_GEMM_Q_COMBINE_F16(expert_gemm_q_mxfp8_combine_f16, false)
 
 // The NVFP4 GEMMs with FP8 activations: `expert_gemm_q_nvfp4` with

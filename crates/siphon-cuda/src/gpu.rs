@@ -1,7 +1,9 @@
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::c_void,
+    fmt,
+    hash::Hash,
     mem::{ManuallyDrop, align_of, size_of},
     ops::{Deref, DerefMut},
     ptr,
@@ -11,8 +13,8 @@ use std::{
 use anyhow::{Context as _, ensure};
 use cudarc::{
     driver::{
-        CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView,
-        CudaViewMut, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig, PinnedHostSlice,
+        CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream,
+        CudaView, CudaViewMut, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig, PinnedHostSlice,
         ValidAsZeroBits, sys,
     },
     nvrtc::Ptx,
@@ -1021,29 +1023,52 @@ pub(crate) fn load_module(
         .with_context(|| format!("loading {name}.cubin"))
 }
 
-/// Arguments for [`KernelArgs::launch_pdl`], one 8-byte slot each. Every parameter of the
-/// kernels launched this way is a pointer or a 4-byte scalar, and the driver reads a
-/// parameter from the start of its slot, which on a little-endian host holds the value.
-#[derive(Default)]
-pub(crate) struct KernelArgs(Vec<u64>);
+/// Maximum number of parameters a single [`KernelArgs`] launch can carry without heap allocation.
+const MAX_KERNEL_ARGS: usize = 64;
+
+/// Arguments for [`KernelArgs::launch_pdl`], stored inline as 8-byte slots so launching a
+/// kernel does zero heap allocation. Every parameter of the kernels launched this way is a
+/// pointer or a 4-byte scalar, and the driver reads a parameter from the start of its slot,
+/// which on a little-endian host holds the value.
+pub(crate) struct KernelArgs {
+    slots: [u64; MAX_KERNEL_ARGS],
+    len: usize,
+}
+
+impl Default for KernelArgs {
+    fn default() -> Self {
+        Self {
+            slots: [0; MAX_KERNEL_ARGS],
+            len: 0,
+        }
+    }
+}
 
 impl KernelArgs {
-    /// A device buffer. Event tracking is off (see [`Gpu`]), so the guard `device_ptr`
-    /// returns does nothing and is dropped at once.
-    pub fn ptr<T>(&mut self, x: &impl DevicePtr<T>, stream: &CudaStream) -> &mut Self {
-        self.0.push(x.device_ptr(stream).0);
+    #[inline]
+    fn push(&mut self, value: u64) -> &mut Self {
+        assert!(
+            self.len < MAX_KERNEL_ARGS,
+            "KernelArgs capacity ({MAX_KERNEL_ARGS}) exceeded"
+        );
+        self.slots[self.len] = value;
+        self.len += 1;
         self
     }
 
+    /// A device buffer. Event tracking is off (see [`Gpu`]), so the guard `device_ptr`
+    /// returns does nothing and is dropped at once.
+    pub fn ptr<T>(&mut self, x: &impl DevicePtr<T>, stream: &CudaStream) -> &mut Self {
+        self.push(x.device_ptr(stream).0)
+    }
+
     pub fn ptr_mut<T>(&mut self, x: &mut impl DevicePtrMut<T>, stream: &CudaStream) -> &mut Self {
-        self.0.push(x.device_ptr_mut(stream).0);
-        self
+        self.push(x.device_ptr_mut(stream).0)
     }
 
     /// A device buffer, or a null pointer for `None`.
     pub fn opt<T>(&mut self, x: Option<&impl DevicePtr<T>>, stream: &CudaStream) -> &mut Self {
-        self.0.push(x.map_or(0, |x| x.device_ptr(stream).0));
-        self
+        self.push(x.map_or(0, |x| x.device_ptr(stream).0))
     }
 
     pub fn opt_mut<T>(
@@ -1051,28 +1076,23 @@ impl KernelArgs {
         x: Option<&mut impl DevicePtrMut<T>>,
         stream: &CudaStream,
     ) -> &mut Self {
-        self.0.push(x.map_or(0, |x| x.device_ptr_mut(stream).0));
-        self
+        self.push(x.map_or(0, |x| x.device_ptr_mut(stream).0))
     }
 
     pub fn i32(&mut self, v: i32) -> &mut Self {
-        self.0.push(u64::from(v.cast_unsigned()));
-        self
+        self.push(u64::from(v.cast_unsigned()))
     }
 
     pub fn u32(&mut self, v: u32) -> &mut Self {
-        self.0.push(u64::from(v));
-        self
+        self.push(u64::from(v))
     }
 
     pub fn f32(&mut self, v: f32) -> &mut Self {
-        self.0.push(u64::from(v.to_bits()));
-        self
+        self.push(u64::from(v.to_bits()))
     }
 
     pub fn u64(&mut self, v: u64) -> &mut Self {
-        self.0.push(v);
-        self
+        self.push(v)
     }
 
     /// Launches `func` without programmatic stream serialization.
@@ -1124,11 +1144,10 @@ impl KernelArgs {
         cfg: LaunchConfig,
         pdl: bool,
     ) -> anyhow::Result<()> {
-        let mut params: Vec<*mut c_void> = self
-            .0
-            .iter()
-            .map(|slot| ptr::from_ref(slot).cast_mut().cast())
-            .collect();
+        let mut params = [ptr::null_mut::<c_void>(); MAX_KERNEL_ARGS];
+        for (dst, slot) in params.iter_mut().zip(&self.slots[..self.len]) {
+            *dst = ptr::from_ref(slot).cast_mut().cast();
+        }
         // SAFETY: zero is a valid bit pattern for the attribute value union.
         let mut value: sys::CUlaunchAttributeValue = unsafe { std::mem::zeroed() };
         value.programmaticStreamSerializationAllowed = 1;
@@ -1161,6 +1180,144 @@ impl KernelArgs {
             )
         }
         .result()?;
+        Ok(())
+    }
+}
+
+/// 128-byte aligned `CUtensorMap` wrapper matching CUDA's `TensorMap` `__grid_constant__`
+/// parameter layout (2D TMA descriptors for Blackwell `sm_120a`).
+#[repr(C, align(128))]
+#[derive(Clone, Copy)]
+pub(crate) struct TensorMap(sys::CUtensorMap);
+
+impl Default for TensorMap {
+    fn default() -> Self {
+        // SAFETY: zero-initialized opaque descriptor; overwritten before kernel launch.
+        Self(unsafe { std::mem::zeroed() })
+    }
+}
+
+// SAFETY: `CUtensorMap` is a 128-byte plain-old-data descriptor passed by value via
+// `__grid_constant__`.
+unsafe impl cudarc::driver::DeviceRepr for TensorMap {}
+
+/// Encodes `[rows, row_bytes]` row-major `u8` device memory into a `SWIZZLE_64B` 2D TMA
+/// descriptor with box `[64, box_rows]`. Returns a zeroed placeholder on `sm_89`.
+#[cfg_attr(
+    sm89,
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "sm_120a path returns CUDA driver errors"
+    )
+)]
+pub(crate) fn encode_tma_2d(
+    ptr: u64,
+    rows: usize,
+    row_bytes: usize,
+    box_rows: u32,
+) -> anyhow::Result<TensorMap> {
+    #[cfg(sm89)]
+    {
+        let _ = (ptr, rows, row_bytes, box_rows);
+        Ok(TensorMap::default())
+    }
+    #[cfg(not(sm89))]
+    {
+        let mut tmap = TensorMap::default();
+        let global_dim = [u64::try_from(row_bytes)?, u64::try_from(rows)?];
+        let global_strides = [u64::try_from(row_bytes)?];
+        let box_dim = [64u32, box_rows];
+        let element_strides = [1u32, 1u32];
+        // SAFETY: `ptr` is 16-byte aligned device memory of shape `[rows, row_bytes]` with
+        // `row_bytes % 16 == 0`, and all array lengths match `tensorRank = 2`.
+        let res = unsafe {
+            sys::cuTensorMapEncodeTiled(
+                &raw mut tmap.0,
+                sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                2,
+                ptr as *mut c_void,
+                global_dim.as_ptr(),
+                global_strides.as_ptr(),
+                box_dim.as_ptr(),
+                element_strides.as_ptr(),
+                sys::CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
+                sys::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_64B,
+                sys::CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                sys::CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+            )
+        };
+        ensure!(
+            res == sys::CUresult::CUDA_SUCCESS,
+            "cuTensorMapEncodeTiled failed: {res:?} (ptr={ptr:#x}, rows={rows}, row_bytes={row_bytes}, box_rows={box_rows})"
+        );
+        Ok(tmap)
+    }
+}
+
+/// Captures the work queued by `enqueue` on `stream` into an uploaded CUDA graph, always
+/// ending stream capture even if `enqueue` fails so the stream remains usable.
+pub(crate) fn capture_graph(
+    stream: &Arc<CudaStream>,
+    label: &str,
+    enqueue: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<CudaGraph> {
+    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+    let enqueued = enqueue();
+    // End the capture even when enqueueing failed, so the stream is usable again.
+    let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+    enqueued.with_context(|| format!("capturing {label}"))?;
+    let graph = graph?.with_context(|| format!("{label} capture recorded no work"))?;
+    graph.upload()?;
+    Ok(graph)
+}
+
+/// Keyed cache of uploaded CUDA graphs (`CudaGraph` does not implement `Debug` or `Send`).
+pub(crate) struct GraphCache<K>(HashMap<K, CudaGraph>);
+
+// SAFETY: a CUDA graph executable is launched from any host thread on the stream that
+// captured it; callers hold `&mut` access around launches so executions never race.
+unsafe impl<K: Send> Send for GraphCache<K> {}
+
+impl<K> Default for GraphCache<K> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<K> fmt::Debug for GraphCache<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("GraphCache").field(&self.0.len()).finish()
+    }
+}
+
+impl<K: Eq + Hash> GraphCache<K> {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.0.retain(|k, _| keep(k));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.0.contains_key(key)
+    }
+
+    pub fn insert(&mut self, key: K, graph: CudaGraph) {
+        self.0.insert(key, graph);
+    }
+
+    pub fn launch(&self, key: &K) -> anyhow::Result<()> {
+        let graph = self.0.get(key).context("cached CUDA graph is missing")?;
+        graph.launch()?;
         Ok(())
     }
 }

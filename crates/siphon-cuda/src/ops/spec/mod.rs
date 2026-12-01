@@ -15,7 +15,10 @@ use cudarc::driver::{
 };
 use half::bf16;
 
-use crate::gpu::{Cubins, DeviceIn, DeviceOut, KernelArgs, cubin};
+use crate::{
+    gpu::{Cubins, DeviceIn, DeviceOut, KernelArgs, cubin},
+    ops::check_len,
+};
 
 /// Hidden width.
 pub const HIDDEN: usize = 2304;
@@ -128,11 +131,6 @@ const STATE_BLOCKS: u32 = 3;
 const _: () = assert!(STATE_BLOCKS as usize * ROLLBACK_THREADS as usize * ROLLBACK_VEC == HIDDEN);
 const _: () = assert!(KV_DIMS.is_multiple_of(ROLLBACK_VEC));
 const _: () = assert!(VISIT_CHANNELS.is_multiple_of(ROLLBACK_VEC));
-
-fn check_len(name: &str, len: usize, want: usize) -> anyhow::Result<()> {
-    ensure!(len == want, "{name} has {len} elements, expected {want}");
-    Ok(())
-}
 
 /// CUDA entry points for verify acceptance, feature taps, and cache rollback.
 #[derive(Debug)]

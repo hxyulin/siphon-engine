@@ -23,6 +23,7 @@ use half::bf16;
 use crate::{
     DeviceIn, DeviceOut,
     gpu::{Cubins, cubin},
+    ops::set_max_dynamic_smem,
 };
 
 /// `k` must be a multiple of this: one 16-byte vector of BF16 weights.
@@ -313,11 +314,7 @@ impl GemmKernel {
     ) -> anyhow::Result<Self> {
         let function = module.load_function(tile.name)?;
         let smem = tile.smem_bytes(x_bytes);
-        function
-            .set_attribute(
-                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                i32::try_from(smem)?,
-            )
+        set_max_dynamic_smem(&function, smem)
             .with_context(|| format!("raising the shared memory of {}", tile.name))?;
         let per_sm = function.occupancy_max_active_blocks_per_multiprocessor(
             u32::try_from(tile.threads())?,

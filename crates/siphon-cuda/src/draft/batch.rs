@@ -7,7 +7,6 @@ use std::{collections::HashMap, sync::Arc};
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
     CudaEvent, CudaGraph, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _,
-    sys::{CUgraphInstantiate_flags, CUstreamCaptureMode},
 };
 use half::bf16;
 
@@ -16,7 +15,7 @@ use super::{
 };
 use crate::{
     DeviceIn,
-    gpu::{PinnedBuf, sync_event},
+    gpu::{PinnedBuf, capture_graph, sync_event},
     model::Sampling,
     ops::{
         draft::{
@@ -1043,13 +1042,9 @@ impl Draft {
                     || g.anchors != anchors_ptr
             });
         if needs_capture {
-            stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let enqueued = self.enqueue_batch_dflash2(stream, shared, seqs, commit, draft_steps);
-            // End the capture even when enqueueing failed, so the stream is usable again.
-            let graph = stream.end_capture(CUgraphInstantiate_flags(0));
-            enqueued.context("capturing batched DFlash 2 round")?;
-            let graph = graph?.context("batched DFlash 2 capture recorded no work")?;
-            graph.upload()?;
+            let graph = capture_graph(stream, "batched DFlash 2 round", || {
+                self.enqueue_batch_dflash2(stream, shared, seqs, commit, draft_steps)
+            })?;
             let b = self.batch.as_mut().context("batch DFlash 2 missing")?;
             b.graphs.insert(
                 key,

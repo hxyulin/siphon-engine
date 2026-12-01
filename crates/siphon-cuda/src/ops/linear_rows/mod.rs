@@ -19,7 +19,7 @@ use linear_nvfp4_rows::{NVFP4_STAGE_K, TARGET_WARPS_NVFP4};
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaStream, CudaView, CudaViewMut, DevicePtr as _,
-    DevicePtrMut as _, LaunchConfig, sys::CUfunction_attribute,
+    DevicePtrMut as _, LaunchConfig,
 };
 use half::bf16;
 
@@ -30,6 +30,7 @@ use crate::{
         linear::{Start, launch_by_value},
         linear_fp8::{Fp8Matrix, Mxfp8Matrix},
         linear_nvfp4::Nvfp4Matrix,
+        set_max_dynamic_smem,
     },
 };
 
@@ -206,6 +207,45 @@ struct Batch {
     pdl: i32,
 }
 
+/// Validated segment pointers and tile bounds packed into either [`Batch`] or
+/// [`linear_nvfp4_rows::Nvfp4Batch`].
+#[derive(Clone, Copy)]
+pub(super) struct ValidatedSegment {
+    pub(super) w: u64,
+    pub(super) scale: u64,
+    pub(super) outer: u64,
+    pub(super) x: u64,
+    pub(super) out: u64,
+    pub(super) n: i32,
+    pub(super) tile_end: i32,
+    pub(super) pair_end: i32,
+}
+
+pub(super) trait RowsBatch: Default {
+    fn set_header(&mut self, count: i32, m: i32, pdl: i32);
+    fn set_segment(&mut self, idx: usize, seg: ValidatedSegment);
+}
+
+impl RowsBatch for Batch {
+    fn set_header(&mut self, count: i32, m: i32, pdl: i32) {
+        self.count = count;
+        self.m = m;
+        self.pdl = pdl;
+    }
+
+    fn set_segment(&mut self, idx: usize, seg: ValidatedSegment) {
+        self.seg[idx] = Segment {
+            w: seg.w,
+            scale: seg.scale,
+            x: seg.x,
+            out: seg.out,
+            n: seg.n,
+            tile_end: seg.tile_end,
+            pair_end: seg.pair_end,
+        };
+    }
+}
+
 /// One weight format and `k`: its entry point for each count of column tiles, 1 to
 /// [`MAX_TILES`], the tile-pair entry points for 3 and 4 column tiles, and the chunked
 /// 4-tile entry points for `m > 32`.
@@ -233,14 +273,10 @@ impl Entry {
         warp_smem: usize,
         name: &str,
     ) -> anyhow::Result<Entry> {
-        let smem = i32::try_from(MAX_WARPS * warp_smem)?;
+        let smem = MAX_WARPS * warp_smem;
         let load = |name: String| -> anyhow::Result<CudaFunction> {
             let function = module.load_function(&name)?;
-            function
-                .set_attribute(
-                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    smem,
-                )
+            set_max_dynamic_smem(&function, smem)
                 .with_context(|| format!("raising the shared memory of {name}"))?;
             Ok(function)
         };
@@ -471,79 +507,10 @@ impl LinearRows {
             .with_context(|| format!("no multi-row {kind:?} product for k = {width}"))?;
 
         if kind == WeightKind::Nvfp4 {
-            return linear_nvfp4_rows::run(stream, entry, products, m, width, start);
-        }
-
-        let mut batch = Batch {
-            count: i32::try_from(products.len())?,
-            m: i32::try_from(m)?,
-            pdl: i32::from(start == Start::Early),
-            ..Batch::default()
-        };
-        let mut tiles = 0usize;
-        let mut pairs = 0usize;
-        for (i, p) in products.iter_mut().enumerate() {
-            ensure!(
-                p.weight.kind() == kind,
-                "product {i} has another weight format"
-            );
-            ensure!(
-                p.x.len() == m * width,
-                "product {i}: input has {} elements, expected {m} x {width}",
-                p.x.len()
-            );
-            ensure!(
-                !p.out.is_empty() && p.out.len().is_multiple_of(m),
-                "product {i}: output has {} elements, not whole rows of {m}",
-                p.out.len()
-            );
-            let out_rows = p.out.len() / m;
-            let (w, scale, _, weight_rows) = resolve_weight(stream, &p.weight, width)?;
-            ensure!(
-                weight_rows == out_rows,
-                "product {i}: weight has {weight_rows} rows, expected {out_rows}"
-            );
-            let x = p.x.device_ptr(stream).0;
-            let out = p.out.device_ptr_mut(stream).0;
-            ensure!(
-                (w | x).is_multiple_of(16),
-                "product {i}: weight and input must be 16-byte aligned"
-            );
-            tiles += out_rows.div_ceil(TILE_ROWS);
-            pairs += out_rows.div_ceil(TILE_ROWS).div_ceil(2);
-            batch.seg[i] = Segment {
-                w,
-                scale,
-                x,
-                out,
-                n: i32::try_from(out_rows).context("too many output rows")?,
-                tile_end: i32::try_from(tiles).context("too many tiles")?,
-                pair_end: i32::try_from(pairs).context("too many tiles")?,
-            };
-        }
-        // The split depends on the shapes only, never on m, so each row's sum order is the
-        // same for every m.
-        let byte_weight = kind != WeightKind::Bf16;
-        let stages = width * if byte_weight { 1 } else { 2 } / STAGE_BYTES;
-        let target = if byte_weight {
-            TARGET_WARPS_FP8
+            launch_rows_batch::<linear_nvfp4_rows::Nvfp4Batch>(stream, entry, products, m, start)
         } else {
-            TARGET_WARPS_BF16
-        };
-        let splits = target.div_ceil(tiles).clamp(1, MAX_WARPS.min(stages));
-        let (function, (grid_x, grid_y), per_warp) = entry.shape(m, splits, tiles, pairs);
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(grid_x)?, u32::try_from(grid_y)?, 1),
-            block_dim: (u32::try_from(32 * splits)?, 1, 1),
-            shared_mem_bytes: u32::try_from(splits * per_warp)?,
-        };
-        // SAFETY: `batch` has the kernel's `Batch` layout. The checks above size each weight
-        // as [n, k] (an FP8 weight's values and scales come from its matrix), each input as
-        // [m, k] and each output as [m, n]. The kernel reads weight rows below n (it clamps
-        // the last tile), input rows below m and columns below k, writes only rows below m
-        // and columns below n, and before `pdl_wait` reads only weights. The stream orders
-        // the kernel before any later use of the buffers.
-        unsafe { launch_by_value(stream, function, config, &batch, start == Start::Early) }
+            launch_rows_batch::<Batch>(stream, entry, products, m, start)
+        }
     }
 
     /// Single-product LM head with a fused tile-argmax epilogue: computes `x @ weight^T`
@@ -614,16 +581,7 @@ impl LinearRows {
 
         // Compute `splits` from `weight_rows` (padded vocab) so warp reduction order matches
         // `LinearRows::run` bit for bit, while launching tiles only up to `vocab`.
-        let padded_tiles = weight_rows.div_ceil(TILE_ROWS);
-        let (stages, target) = match kind {
-            WeightKind::Bf16 => (width * 2 / STAGE_BYTES, TARGET_WARPS_BF16),
-            WeightKind::Fp8 => (width / STAGE_BYTES, TARGET_WARPS_FP8),
-            WeightKind::Nvfp4 => (width / NVFP4_STAGE_K, TARGET_WARPS_NVFP4),
-            WeightKind::Mxfp8 => unreachable!("rejected above"),
-        };
-        let splits = target
-            .div_ceil(padded_tiles)
-            .clamp(1, MAX_WARPS.min(stages));
+        let splits = splits_for(kind, width, weight_rows.div_ceil(TILE_ROWS));
         let vocab_tiles = vocab.div_ceil(TILE_ROWS);
         let vocab_pairs = vocab_tiles.div_ceil(2);
         let (function, (grid_x, grid_y), per_warp) =
@@ -668,4 +626,94 @@ impl LinearRows {
         }
         Ok(partial_stride)
     }
+}
+
+fn splits_for(kind: WeightKind, width: usize, tiles: usize) -> usize {
+    let (stages, target) = match kind {
+        WeightKind::Bf16 => (width * 2 / STAGE_BYTES, TARGET_WARPS_BF16),
+        WeightKind::Fp8 | WeightKind::Mxfp8 => (width / STAGE_BYTES, TARGET_WARPS_FP8),
+        WeightKind::Nvfp4 => (width / NVFP4_STAGE_K, TARGET_WARPS_NVFP4),
+    };
+    target.div_ceil(tiles).clamp(1, MAX_WARPS.min(stages))
+}
+
+fn launch_rows_batch<B: RowsBatch>(
+    stream: &CudaStream,
+    entry: &Entry,
+    products: &mut [RowsProduct<'_>],
+    m: usize,
+    start: Start,
+) -> anyhow::Result<()> {
+    let kind = entry.kind;
+    let width = entry.k;
+    let mut batch = B::default();
+    batch.set_header(
+        i32::try_from(products.len())?,
+        i32::try_from(m)?,
+        i32::from(start == Start::Early),
+    );
+    let mut tiles = 0usize;
+    let mut pairs = 0usize;
+    for (i, p) in products.iter_mut().enumerate() {
+        ensure!(
+            p.weight.kind() == kind,
+            "product {i} has another weight format"
+        );
+        ensure!(
+            p.x.len() == m * width,
+            "product {i}: input has {} elements, expected {m} x {width}",
+            p.x.len()
+        );
+        ensure!(
+            !p.out.is_empty() && p.out.len().is_multiple_of(m),
+            "product {i}: output has {} elements, not whole rows of {m}",
+            p.out.len()
+        );
+        let out_rows = p.out.len() / m;
+        let (w, scale, outer, weight_rows) = resolve_weight(stream, &p.weight, width)?;
+        ensure!(
+            weight_rows == out_rows,
+            "product {i}: weight has {weight_rows} rows, expected {out_rows}"
+        );
+        let x = p.x.device_ptr(stream).0;
+        let out = p.out.device_ptr_mut(stream).0;
+        let align_mask = if kind == WeightKind::Nvfp4 {
+            w | scale | x
+        } else {
+            w | x
+        };
+        ensure!(
+            align_mask.is_multiple_of(16),
+            "product {i}: weight, input (and NVFP4 scales) must be 16-byte aligned"
+        );
+        tiles += out_rows.div_ceil(TILE_ROWS);
+        pairs += out_rows.div_ceil(TILE_ROWS).div_ceil(2);
+        batch.set_segment(
+            i,
+            ValidatedSegment {
+                w,
+                scale,
+                outer,
+                x,
+                out,
+                n: i32::try_from(out_rows).context("too many output rows")?,
+                tile_end: i32::try_from(tiles).context("too many tiles")?,
+                pair_end: i32::try_from(pairs).context("too many tiles")?,
+            },
+        );
+    }
+    // The split depends on the shapes only, never on m, so each row's sum order is the
+    // same for every m.
+    let splits = splits_for(kind, width, tiles);
+    let (function, (grid_x, grid_y), per_warp) = entry.shape(m, splits, tiles, pairs);
+    let config = LaunchConfig {
+        grid_dim: (u32::try_from(grid_x)?, u32::try_from(grid_y)?, 1),
+        block_dim: (u32::try_from(32 * splits)?, 1, 1),
+        shared_mem_bytes: u32::try_from(splits * per_warp)?,
+    };
+    // SAFETY: `batch` matches the kernel's `Batch` layout (`linear_rows.cu` or
+    // `linear_nvfp4_rows.cu`). Each weight is sized [n, k], each input [m, k], and each output
+    // [m, n]; the kernel clamps the last tile, reads only weights/scales before `pdl_wait`, and
+    // the stream orders the launch before any later use of the buffers.
+    unsafe { launch_by_value(stream, function, config, &batch, start == Start::Early) }
 }

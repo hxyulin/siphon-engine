@@ -2,19 +2,22 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context as _, ensure};
+use anyhow::{Context as _, bail, ensure};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, LaunchConfig, PushKernelArg as _,
-    sys::CUfunction_attribute,
+    CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _,
+    LaunchConfig, PushKernelArg as _, sys::CUfunction_attribute,
 };
 use half::{bf16, f16};
 
-use crate::gpu::{Cubins, DeviceIn, DeviceOut, cubin};
+use crate::{
+    gpu::{Cubins, DeviceIn, DeviceOut, TensorMap, cubin, encode_tma_2d},
+    ops::set_max_dynamic_smem,
+};
 
 use super::{
     ExpertFormat, ExpertScratch, ExpertWeights, Experts, FP8_GEMM_THREADS, GEMM_COLUMNS,
     GEMM_K_MULTIPLE, GEMM_PAIRS, GEMM_THREADS, GROUP_THREADS, Grouping, QUANTIZED_PAIRS, Quantized,
-    QuantizedRows, RowFormat, SLOTS, Shape, encode_weight_tma_2d, max_tiles_for, stream_id,
+    QuantizedRows, RowFormat, SLOTS, Shape, max_tiles_for, stream_id,
 };
 
 #[derive(Debug)]
@@ -24,18 +27,30 @@ pub(super) struct ExpertMatmul {
     gemm: [[CudaFunction; 2]; 4],
     /// `expert_gemm_*_combine` for NVFP4, MXFP8, NVFP4-s4, and MXFP6: fused weighted combine.
     gemm_combine: [CudaFunction; 4],
-    /// The same for `expert_gemm_q_*`, the products with quantized activations (NVFP4 and MXFP8).
-    gemm_q: [[CudaFunction; 2]; 2],
-    /// `expert_gemm_q_{nvfp4,mxfp8}_combine`: quantized `w2` with fused F32 weighted combine.
-    gemm_q_combine: [CudaFunction; 2],
-    /// `expert_gemm_q_{nvfp4,mxfp8}_combine_f16`: quantized `w2` with fused FP16 weighted combine.
-    gemm_q_combine_f16: [CudaFunction; 2],
+    /// `expert_gemm_q_nvfp4[_swiglu]`: NVFP4 weights with quantized NVFP4 activations (`sm_120a`).
+    #[cfg(not(sm89))]
+    gemm_q_nvfp4: [CudaFunction; 2],
+    /// `expert_gemm_q_mxfp8[_swiglu]`: MXFP8 weights with quantized FP8 activations.
+    gemm_q_mxfp8: [CudaFunction; 2],
+    /// `expert_gemm_q_nvfp4_combine`: NVFP4 quantized `w2` with fused F32 combine (`sm_120a`).
+    #[cfg(not(sm89))]
+    gemm_q_nvfp4_combine: CudaFunction,
+    /// `expert_gemm_q_mxfp8_combine`: MXFP8 quantized `w2` with fused F32 combine.
+    gemm_q_mxfp8_combine: CudaFunction,
+    /// `expert_gemm_q_nvfp4_combine_f16`: NVFP4 quantized `w2` with fused FP16 combine (`sm_120a`).
+    #[cfg(not(sm89))]
+    gemm_q_nvfp4_combine_f16: CudaFunction,
+    /// `expert_gemm_q_mxfp8_combine_f16`: MXFP8 quantized `w2` with fused FP16 combine.
+    gemm_q_mxfp8_combine_f16: CudaFunction,
     /// `expert_gemm_q_mxfp6[_swiglu]`: MXFP6 weights with FP8 activations.
     gemm_q_mxfp6: [CudaFunction; 2],
     /// `expert_gemm_q_mxfp6_combine`: quantized MXFP6 `w2` with fused weighted combine.
     gemm_q_mxfp6_combine: CudaFunction,
-    /// `expert_gemm_q_{nvfp4,mxfp8}_swiglu_q`: quantized SwiGLU output directly for `w2`.
-    gemm_swiglu_quant: [CudaFunction; 2],
+    /// `expert_gemm_q_nvfp4_swiglu_q`: NVFP4 quantized SwiGLU output (`sm_120a`).
+    #[cfg(not(sm89))]
+    gemm_swiglu_quant_nvfp4: CudaFunction,
+    /// `expert_gemm_q_mxfp8_swiglu_q`: MXFP8 quantized SwiGLU output.
+    gemm_swiglu_quant_mxfp8: CudaFunction,
     /// `expert_gemm_q8_nvfp4` (0 = 8-bit scales, 1 = 4-bit scales), plain and SwiGLU epilogue.
     gemm_q8: [[CudaFunction; 2]; 2],
     /// `expert_gemm_q8_nvfp4[_s4]_combine`: FP8-activation NVFP4 `w2` with fused F32 combine.
@@ -44,8 +59,11 @@ pub(super) struct ExpertMatmul {
     gemm_q8_combine_f16: [CudaFunction; 2],
     /// `expert_gemm_q8_nvfp4[_s4]_swiglu_q`: paired MXFP8 SwiGLU output directly for `w2`.
     fp8_swiglu_quant: [CudaFunction; 2],
-    /// `quantize_rows_*` in [`RowFormat`] order.
-    quantize: [CudaFunction; 5],
+    /// `quantize_rows_{nvfp4,mxfp8,fp8}` (block-scaled / reference quantizers).
+    quantize_block: [CudaFunction; 3],
+    /// `quantize_rows_fp8_per_row_{natural,paired}` (`sm_89` Ada per-row E4M3 quantizers).
+    #[cfg(sm89)]
+    quantize_per_row: [CudaFunction; 2],
     /// `nvfp4_scale_spread`.
     scale_spread: CudaFunction,
 }
@@ -81,45 +99,8 @@ impl ExpertMatmul {
             matmul.load_function("expert_gemm_nvfp4_s4_combine")?,
             matmul.load_function("expert_gemm_mxfp6_combine")?,
         ];
-        let gemm_q = [
-            [
-                matmul.load_function("expert_gemm_q_nvfp4")?,
-                matmul.load_function("expert_gemm_q_nvfp4_swiglu")?,
-            ],
-            [
-                matmul.load_function("expert_gemm_q_mxfp8")?,
-                matmul.load_function("expert_gemm_q_mxfp8_swiglu")?,
-            ],
-        ];
-        let gemm_q_combine = [
-            matmul.load_function("expert_gemm_q_nvfp4_combine")?,
-            matmul.load_function("expert_gemm_q_mxfp8_combine")?,
-        ];
-        let gemm_q_combine_f16 = [
-            matmul.load_function("expert_gemm_q_nvfp4_combine_f16")?,
-            matmul.load_function("expert_gemm_q_mxfp8_combine_f16")?,
-        ];
-        let gemm_q_mxfp6 = [
-            matmul.load_function("expert_gemm_q_mxfp6")?,
-            matmul.load_function("expert_gemm_q_mxfp6_swiglu")?,
-        ];
-        let gemm_q_mxfp6_combine = matmul.load_function("expert_gemm_q_mxfp6_combine")?;
-        let gemm_swiglu_quant = [
-            matmul.load_function("expert_gemm_q_nvfp4_swiglu_q")?,
-            matmul.load_function("expert_gemm_q_mxfp8_swiglu_q")?,
-        ];
-        let shared_bf16 = i32::try_from(ExpertFormat::Mxfp8.gemm_shared_bytes())?;
-        for function in gemm
-            .iter()
-            .flatten()
-            .chain(&gemm_combine)
-            .chain(&gemm_q_mxfp6)
-            .chain(std::iter::once(&gemm_q_mxfp6_combine))
-        {
-            function.set_attribute(
-                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                shared_bf16,
-            )?;
+        let configure_shared = |function: &CudaFunction, shared: usize| -> anyhow::Result<()> {
+            set_max_dynamic_smem(function, shared)?;
             if cfg!(sm89) {
                 // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
                 // so 37-50 KiB/CTA expert GEMM kernels actually run 2 CTAs/SM instead of 1.
@@ -128,25 +109,56 @@ impl ExpertMatmul {
                     100,
                 )?;
             }
-        }
-        let shared_q = i32::try_from(ExpertFormat::quantized_shared_bytes())?;
-        for function in gemm_q
+            Ok(())
+        };
+        #[cfg(not(sm89))]
+        let gemm_q_nvfp4 = [
+            matmul.load_function("expert_gemm_q_nvfp4")?,
+            matmul.load_function("expert_gemm_q_nvfp4_swiglu")?,
+        ];
+        let gemm_q_mxfp8 = [
+            matmul.load_function("expert_gemm_q_mxfp8")?,
+            matmul.load_function("expert_gemm_q_mxfp8_swiglu")?,
+        ];
+        #[cfg(not(sm89))]
+        let gemm_q_nvfp4_combine = matmul.load_function("expert_gemm_q_nvfp4_combine")?;
+        let gemm_q_mxfp8_combine = matmul.load_function("expert_gemm_q_mxfp8_combine")?;
+        #[cfg(not(sm89))]
+        let gemm_q_nvfp4_combine_f16 = matmul.load_function("expert_gemm_q_nvfp4_combine_f16")?;
+        let gemm_q_mxfp8_combine_f16 = matmul.load_function("expert_gemm_q_mxfp8_combine_f16")?;
+        let gemm_q_mxfp6 = [
+            matmul.load_function("expert_gemm_q_mxfp6")?,
+            matmul.load_function("expert_gemm_q_mxfp6_swiglu")?,
+        ];
+        let gemm_q_mxfp6_combine = matmul.load_function("expert_gemm_q_mxfp6_combine")?;
+        #[cfg(not(sm89))]
+        let gemm_swiglu_quant_nvfp4 = matmul.load_function("expert_gemm_q_nvfp4_swiglu_q")?;
+        let gemm_swiglu_quant_mxfp8 = matmul.load_function("expert_gemm_q_mxfp8_swiglu_q")?;
+        let shared_bf16 = ExpertFormat::Mxfp8.gemm_shared_bytes();
+        for function in gemm
             .iter()
             .flatten()
-            .chain(&gemm_q_combine)
-            .chain(&gemm_q_combine_f16)
-            .chain(&gemm_swiglu_quant)
+            .chain(&gemm_combine)
+            .chain(&gemm_q_mxfp6)
+            .chain(std::iter::once(&gemm_q_mxfp6_combine))
         {
-            function.set_attribute(
-                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                shared_q,
-            )?;
-            if cfg!(sm89) {
-                function.set_attribute(
-                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
-                    100,
-                )?;
-            }
+            configure_shared(function, shared_bf16)?;
+        }
+        let shared_q = ExpertFormat::quantized_shared_bytes();
+        for function in gemm_q_mxfp8.iter().chain([
+            &gemm_q_mxfp8_combine,
+            &gemm_q_mxfp8_combine_f16,
+            &gemm_swiglu_quant_mxfp8,
+        ]) {
+            configure_shared(function, shared_q)?;
+        }
+        #[cfg(not(sm89))]
+        for function in gemm_q_nvfp4.iter().chain([
+            &gemm_q_nvfp4_combine,
+            &gemm_q_nvfp4_combine_f16,
+            &gemm_swiglu_quant_nvfp4,
+        ]) {
+            configure_shared(function, shared_q)?;
         }
         let gemm_q8 = [
             [
@@ -170,6 +182,7 @@ impl ExpertMatmul {
             matmul.load_function("expert_gemm_q8_nvfp4_swiglu_q")?,
             matmul.load_function("expert_gemm_q8_nvfp4_s4_swiglu_q")?,
         ];
+        let shared_fp8 = ExpertFormat::fp8_shared_bytes();
         for function in gemm_q8
             .iter()
             .flatten()
@@ -177,40 +190,163 @@ impl ExpertMatmul {
             .chain(&fp8_combine_f16)
             .chain(&fp8_swiglu_quant)
         {
-            function.set_attribute(
-                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                i32::try_from(ExpertFormat::fp8_shared_bytes())?,
-            )?;
-            if cfg!(sm89) {
-                function.set_attribute(
-                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
-                    100,
-                )?;
-            }
+            configure_shared(function, shared_fp8)?;
         }
         Ok(Self {
             group: matmul.load_function("expert_group")?,
             gemm,
             gemm_combine,
-            gemm_q,
-            gemm_q_combine,
-            gemm_q_combine_f16,
+            #[cfg(not(sm89))]
+            gemm_q_nvfp4,
+            gemm_q_mxfp8,
+            #[cfg(not(sm89))]
+            gemm_q_nvfp4_combine,
+            gemm_q_mxfp8_combine,
+            #[cfg(not(sm89))]
+            gemm_q_nvfp4_combine_f16,
+            gemm_q_mxfp8_combine_f16,
             gemm_q_mxfp6,
             gemm_q_mxfp6_combine,
-            gemm_swiglu_quant,
+            #[cfg(not(sm89))]
+            gemm_swiglu_quant_nvfp4,
+            gemm_swiglu_quant_mxfp8,
             gemm_q8,
             gemm_q8_combine: fp8_combine,
             gemm_q8_combine_f16: fp8_combine_f16,
             fp8_swiglu_quant,
-            quantize: [
+            quantize_block: [
                 matmul.load_function("quantize_rows_nvfp4")?,
                 matmul.load_function("quantize_rows_mxfp8")?,
                 matmul.load_function("quantize_rows_fp8")?,
+            ],
+            #[cfg(sm89)]
+            quantize_per_row: [
                 matmul.load_function("quantize_rows_fp8_per_row_natural")?,
                 matmul.load_function("quantize_rows_fp8_per_row_paired")?,
             ],
             scale_spread: matmul.load_function("nvfp4_scale_spread")?,
         })
+    }
+
+    #[cfg_attr(
+        sm89,
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "non-sm_89 builds return Err for per-row FP8 quantization"
+        )
+    )]
+    fn quantize_function(&self, format: RowFormat) -> anyhow::Result<&CudaFunction> {
+        match format {
+            RowFormat::Nvfp4 => Ok(&self.quantize_block[0]),
+            RowFormat::Mxfp8 => Ok(&self.quantize_block[1]),
+            RowFormat::Fp8Paired => Ok(&self.quantize_block[2]),
+            #[cfg(sm89)]
+            RowFormat::Fp8PerRowNatural => Ok(&self.quantize_per_row[0]),
+            #[cfg(sm89)]
+            RowFormat::Fp8PerRowPaired => Ok(&self.quantize_per_row[1]),
+            #[cfg(not(sm89))]
+            RowFormat::Fp8PerRowNatural | RowFormat::Fp8PerRowPaired => {
+                anyhow::bail!("per-row FP8 expert quantization is sm_89-only")
+            }
+        }
+    }
+
+    #[cfg_attr(
+        not(sm89),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "sm_89 builds return Err for NVFP4-activation expert GEMM"
+        )
+    )]
+    fn gemm_q_fn(&self, format: ExpertFormat<'_>, kind: GemmKind) -> anyhow::Result<&CudaFunction> {
+        if matches!(format, ExpertFormat::Mxfp8) {
+            return Ok(match kind {
+                GemmKind::Plain => &self.gemm_q_mxfp8[0],
+                GemmKind::Swiglu => &self.gemm_q_mxfp8[1],
+                GemmKind::CombineF32 => &self.gemm_q_mxfp8_combine,
+                GemmKind::CombineF16 => &self.gemm_q_mxfp8_combine_f16,
+                GemmKind::SwigluQuant => &self.gemm_swiglu_quant_mxfp8,
+            });
+        }
+        #[cfg(not(sm89))]
+        {
+            Ok(match kind {
+                GemmKind::Plain => &self.gemm_q_nvfp4[0],
+                GemmKind::Swiglu => &self.gemm_q_nvfp4[1],
+                GemmKind::CombineF32 => &self.gemm_q_nvfp4_combine,
+                GemmKind::CombineF16 => &self.gemm_q_nvfp4_combine_f16,
+                GemmKind::SwigluQuant => &self.gemm_swiglu_quant_nvfp4,
+            })
+        }
+        #[cfg(sm89)]
+        {
+            let _ = kind;
+            bail!("NVFP4-activation expert GEMM requires block-scaled MMA (sm_120a)")
+        }
+    }
+}
+
+/// Epilogue / output variant of a grouped `expert_gemm_*` launch.
+#[derive(Debug, Clone, Copy)]
+enum GemmKind {
+    Plain,
+    Swiglu,
+    CombineF32,
+    CombineF16,
+    SwigluQuant,
+}
+
+struct SelectedKernel<'a> {
+    function: &'a CudaFunction,
+    shared: usize,
+    threads: u32,
+    use_tma: bool,
+}
+
+struct GroupedShape {
+    experts: usize,
+    rows: usize,
+    pairs: usize,
+    inputs_per_row: i32,
+    tile_pairs: usize,
+}
+
+enum GemmOutput<'a> {
+    Bf16 {
+        out: CudaViewMut<'a, bf16>,
+        gate_softcap: f32,
+        up_softcap: f32,
+    },
+    CombineF32 {
+        out: CudaViewMut<'a, f32>,
+        router_weights: CudaView<'a, f32>,
+    },
+    CombineF16 {
+        out: CudaViewMut<'a, f16>,
+        router_weights: CudaView<'a, f32>,
+    },
+    SwigluQuant {
+        act_q: &'a mut QuantizedRows,
+        gate_softcap: f32,
+        up_softcap: f32,
+    },
+}
+
+impl GemmOutput<'_> {
+    fn softcaps(&self) -> Option<(f32, f32)> {
+        match *self {
+            Self::Bf16 {
+                gate_softcap,
+                up_softcap,
+                ..
+            }
+            | Self::SwigluQuant {
+                gate_softcap,
+                up_softcap,
+                ..
+            } => Some((gate_softcap, up_softcap)),
+            Self::CombineF32 { .. } | Self::CombineF16 { .. } => None,
+        }
     }
 }
 
@@ -549,7 +685,8 @@ impl Experts {
         if rows > 0 {
             let rows_arg = i32::try_from(rows).context("too many rows")?;
             let k_arg = i32::try_from(k).context("k is too large")?;
-            let mut launch = stream.launch_builder(&self.matmul.quantize[format as usize]);
+            let quant_fn = self.matmul.quantize_function(format)?;
+            let mut launch = stream.launch_builder(quant_fn);
             launch
                 .arg(&x)
                 .arg(&rows_arg)
@@ -616,10 +753,6 @@ impl Experts {
     /// `[rows, n]` via Blackwell/Hopper `red.global.add.noftz.v4.f16x2`, halving L2 atomic
     /// RMW bandwidth (`94.4 MB` vs `188.7 MB` F32), memset size, and conv read size while
     /// keeping 10 mantissa bits (3 guard bits beyond BF16).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "checks shapes, zeros out_f16, and marshals fused FP16 combine args"
-    )]
     pub fn expert_matmul_quantized_combine_f16_grouped(
         &self,
         stream: &Arc<CudaStream>,
@@ -632,141 +765,48 @@ impl Experts {
         let router_weights = router_weights.view();
         let mut out_f16 = out_f16.view_mut();
         let input = GemmInput::Quantized(xq);
-        let x_len = input.len(weights, stream)?;
-        let grouping = scratch
-            .grouping
-            .context("expert_matmul_quantized_combine_f16_grouped needs a grouping")?;
-        let pairs = grouping.rows * SLOTS;
-        let Shape {
-            experts,
-            rows,
-            inputs_per_row,
-        } = weights.check(x_len, pairs, pairs * weights.n)?;
-        ensure!(
-            router_weights.len() == pairs,
-            "router_weights has {} elements, expected {rows} x {SLOTS}",
-            router_weights.len()
-        );
-        ensure!(
-            out_f16.len() == rows * weights.n,
-            "out_f16 has {} elements, expected {rows} x {}",
+        let shape = check_grouped(
+            stream,
+            &input,
+            weights,
+            None,
+            scratch,
+            "expert_matmul_quantized_combine_f16_grouped",
+        )?;
+        check_combine_buffers(
+            router_weights.len(),
             out_f16.len(),
-            weights.n
-        );
-        ensure!(
-            experts == grouping.experts,
-            "weights have {experts} experts, the grouping {}",
-            grouping.experts
-        );
-        ensure!(
-            grouping.stream == stream_id(stream),
-            "the grouping was queued on another stream"
-        );
-        ensure!(
-            grouping.tile_pairs == QUANTIZED_PAIRS,
-            "the grouping has tiles of {} pairs, the product needs {QUANTIZED_PAIRS}",
-            grouping.tile_pairs
-        );
-        if rows == 0 {
+            weights,
+            &shape,
+            "out_f16",
+        )?;
+        if shape.rows == 0 {
             return Ok(());
         }
-        let &ExpertWeights {
-            format,
-            weight,
-            scales,
-            n,
-            k,
-        } = weights;
         ensure!(
-            !matches!(format, ExpertFormat::Mxfp6 { .. }),
+            !matches!(weights.format, ExpertFormat::Mxfp6 { .. }),
             "FP16 atomic combine does not support MXFP6 weights"
         );
         ensure!(
-            n.is_multiple_of(16) && k.is_multiple_of(GEMM_K_MULTIPLE),
-            "expert_matmul needs n a multiple of 16 and k of {GEMM_K_MULTIPLE}, got n = {n}, k = {k}"
+            weights.n.is_multiple_of(16) && weights.k.is_multiple_of(GEMM_K_MULTIPLE),
+            "expert_matmul needs n a multiple of 16 and k of {GEMM_K_MULTIPLE}, got n = {}, k = {}",
+            weights.n,
+            weights.k
         );
         stream.memset_zeros(&mut out_f16)?;
-
-        let n_arg = i32::try_from(n).context("n is too large")?;
-        let k_arg = i32::try_from(k).context("k is too large")?;
-        let (function, shared, threads, use_tma) = if matches!(
-            xq.contents.map(|c| c.format),
-            Some(RowFormat::Fp8Paired | RowFormat::Fp8PerRowPaired)
-        ) {
-            (
-                &self.matmul.gemm_q8_combine_f16[usize::from(format.is_scale4())],
-                ExpertFormat::fp8_shared_bytes(),
-                FP8_GEMM_THREADS,
-                false,
-            )
-        } else {
-            ensure!(
-                !format.is_scale4(),
-                "4-bit NVFP4 scales require BF16 or FP8 expert activations, not quantized NVFP4 activations"
-            );
-            (
-                &self.matmul.gemm_q_combine_f16[format.index()],
-                ExpertFormat::quantized_shared_bytes(),
-                GEMM_THREADS,
-                true,
-            )
+        let mut output = GemmOutput::CombineF16 {
+            out: out_f16,
+            router_weights,
         };
-        let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(n.div_ceil(GEMM_COLUMNS))?,
-                u32::try_from(max_tiles_for(pairs, experts, QUANTIZED_PAIRS) + 1)?,
-                1,
-            ),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: u32::try_from(shared)?,
-        };
-        let w_tmap = if use_tma {
-            Some(encode_weight_tma_2d(
-                weight,
-                stream,
-                experts * n,
-                format.row_bytes(k),
-            )?)
-        } else {
-            None
-        };
-        let null: u64 = 0;
-        let mut launch = stream.launch_builder(function);
-        launch.arg(&*xq.values).arg(&*xq.scales).arg(&*xq.outer);
-        match format {
-            ExpertFormat::Nvfp4 {
-                global_scale,
-                scale_base,
-            } => {
-                launch.arg(weight).arg(scales);
-                if let Some(base) = scale_base {
-                    launch.arg(base);
-                }
-                launch.arg(global_scale);
-            }
-            ExpertFormat::Mxfp8 => {
-                launch.arg(weight).arg(scales).arg(&null);
-            }
-            ExpertFormat::Mxfp6 { hi2 } => {
-                launch.arg(weight).arg(hi2).arg(scales);
-            }
-        }
-        launch
-            .arg(&mut out_f16)
-            .arg(&router_weights)
-            .arg(&scratch.perm)
-            .arg(&scratch.tiles)
-            .arg(&scratch.group_counts);
-        if let Some(ref tmap) = w_tmap {
-            launch.arg(tmap);
-        }
-        launch.arg(&n_arg).arg(&k_arg).arg(&inputs_per_row);
-        // SAFETY: matches `expert_gemm_q*_combine_f16(..., half*, const float*, const int*,
-        // const int4*, const int*, [const TensorMap,] int, int, int)`; `out_f16` holds `rows * n`
-        // zero-initialized FP16s (16-byte aligned, `n` a multiple of 16), `router_weights` holds
-        // `rows * 8` floats, and all other invariants match `Self::gemm`.
-        unsafe { launch.launch(config) }?;
-        Ok(())
+        self.launch_grouped_gemm(
+            stream,
+            &input,
+            weights,
+            &mut output,
+            scratch,
+            &shape,
+            GemmKind::CombineF16,
+        )
     }
 
     /// [`Self::expert_matmul_swiglu_grouped`] with quantized inputs, as
@@ -815,10 +855,6 @@ impl Experts {
         clippy::too_many_arguments,
         reason = "the product's inputs, quantized output and two caps"
     )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "checks shapes, builds launch args, and updates QuantizedRows state"
-    )]
     pub fn expert_matmul_quantized_swiglu_quant_grouped(
         &self,
         stream: &CudaStream,
@@ -830,47 +866,16 @@ impl Experts {
         up_softcap: f32,
     ) -> anyhow::Result<()> {
         let input = GemmInput::Quantized(xq);
-        let x_len = input.len(w13, stream)?;
-        let grouping = scratch
-            .grouping
-            .context("expert_matmul_grouped needs a grouping from expert_group")?;
-        let out_n = w13.n / 2;
-        let pairs = grouping.rows * SLOTS;
-        let Shape {
-            experts,
-            rows,
-            inputs_per_row,
-        } = w13.check(x_len, pairs, pairs * w13.n)?;
+        let shape = check_grouped(stream, &input, w13, None, scratch, "expert_matmul_grouped")?;
         ensure!(
-            inputs_per_row == 1,
+            shape.inputs_per_row == 1,
             "the SwiGLU product takes one input per row"
         );
-        ensure!(
-            experts == grouping.experts,
-            "weights have {experts} experts, the grouping {}",
-            grouping.experts
-        );
-        ensure!(
-            grouping.stream == stream_id(stream),
-            "the grouping was queued on another stream"
-        );
-        ensure!(
-            grouping.tile_pairs == QUANTIZED_PAIRS,
-            "the grouping has tiles of {} pairs, the product needs {QUANTIZED_PAIRS}",
-            grouping.tile_pairs
-        );
-        let &ExpertWeights {
-            format,
-            weight,
-            scales,
-            n,
-            k,
-        } = w13;
-        let in_format = xq
+        let out_n = w13.n / 2;
+        let out_format = xq
             .contents
             .context("the quantized products need inputs from quantize_rows")?
             .format;
-        let out_format = in_format;
         let n_mult = match out_format {
             RowFormat::Nvfp4 => 32,
             RowFormat::Mxfp8
@@ -879,7 +884,7 @@ impl Experts {
             | RowFormat::Fp8PerRowPaired => 64,
         };
         ensure!(
-            !matches!(format, ExpertFormat::Mxfp6 { .. }),
+            !matches!(w13.format, ExpertFormat::Mxfp6 { .. }),
             "fused SwiGLU-quant does not support MXFP6 weights"
         );
         ensure!(
@@ -891,118 +896,48 @@ impl Experts {
             "fused SwiGLU-quant for {out_format:?} needs block-scaled MMA, which this sm_89 build lacks"
         );
         ensure!(
-            n.is_multiple_of(n_mult) && k.is_multiple_of(GEMM_K_MULTIPLE),
-            "fused SwiGLU-quant needs n a multiple of {n_mult} and k of {GEMM_K_MULTIPLE}, got n = {n}, k = {k}"
+            w13.n.is_multiple_of(n_mult) && w13.k.is_multiple_of(GEMM_K_MULTIPLE),
+            "fused SwiGLU-quant needs n a multiple of {n_mult} and k of {GEMM_K_MULTIPLE}, got n = {}, k = {}",
+            w13.n,
+            w13.k
         );
         ensure!(
             gate_softcap > 0.0 && up_softcap > 0.0,
             "SwiGLU softcaps must be positive, got {gate_softcap} and {up_softcap}"
         );
-        let val_bytes = match out_format {
-            RowFormat::Nvfp4 => pairs * (out_n / 2),
+        let (val_bytes, scl_bytes) = match out_format {
+            RowFormat::Nvfp4 => (shape.pairs * (out_n / 2), shape.pairs * (out_n / 16)),
             RowFormat::Mxfp8
             | RowFormat::Fp8Paired
             | RowFormat::Fp8PerRowNatural
-            | RowFormat::Fp8PerRowPaired => pairs * out_n,
-        };
-        let scl_bytes = match out_format {
-            RowFormat::Nvfp4 => pairs * (out_n / 16),
-            RowFormat::Mxfp8
-            | RowFormat::Fp8Paired
-            | RowFormat::Fp8PerRowNatural
-            | RowFormat::Fp8PerRowPaired => pairs * (out_n / 32),
+            | RowFormat::Fp8PerRowPaired => (shape.pairs * out_n, shape.pairs * (out_n / 32)),
         };
         ensure!(
             val_bytes <= act_q.values.len()
                 && scl_bytes <= act_q.scales.len()
-                && pairs <= act_q.outer.len(),
-            "{pairs} rows of {out_n} ({out_format:?}) do not fit in QuantizedRows"
+                && shape.pairs <= act_q.outer.len(),
+            "{} rows of {out_n} ({out_format:?}) do not fit in QuantizedRows",
+            shape.pairs
         );
         act_q.contents = None;
-        if rows > 0 {
-            let n_arg = i32::try_from(n).context("n is too large")?;
-            let k_arg = i32::try_from(k).context("k is too large")?;
-            let (function, shared, threads, use_tma) = match out_format {
-                RowFormat::Fp8Paired | RowFormat::Fp8PerRowPaired => (
-                    &self.matmul.fp8_swiglu_quant[usize::from(format.is_scale4())],
-                    ExpertFormat::fp8_shared_bytes(),
-                    FP8_GEMM_THREADS,
-                    false,
-                ),
-                RowFormat::Nvfp4 | RowFormat::Mxfp8 | RowFormat::Fp8PerRowNatural => {
-                    ensure!(
-                        !format.is_scale4(),
-                        "4-bit NVFP4 scales require BF16 or FP8 expert activations, not quantized NVFP4 activations"
-                    );
-                    (
-                        &self.matmul.gemm_swiglu_quant[format.index()],
-                        ExpertFormat::quantized_shared_bytes(),
-                        GEMM_THREADS,
-                        true,
-                    )
-                }
+        if shape.rows > 0 {
+            let mut output = GemmOutput::SwigluQuant {
+                act_q,
+                gate_softcap,
+                up_softcap,
             };
-            let null: u64 = 0;
-            let n_tiles = n.div_ceil(GEMM_COLUMNS);
-            let max_y = max_tiles_for(pairs, experts, QUANTIZED_PAIRS) + 1;
-            let config = LaunchConfig {
-                grid_dim: (u32::try_from(n_tiles)?, u32::try_from(max_y)?, 1),
-                block_dim: (threads, 1, 1),
-                shared_mem_bytes: u32::try_from(shared)?,
-            };
-            let w_tmap = if use_tma {
-                Some(encode_weight_tma_2d(
-                    weight,
-                    stream,
-                    experts * n,
-                    format.row_bytes(k),
-                )?)
-            } else {
-                None
-            };
-            let mut launch = stream.launch_builder(function);
-            launch
-                .arg(&*xq.values)
-                .arg(&*xq.scales)
-                .arg(&*xq.outer)
-                .arg(weight)
-                .arg(scales);
-            if let ExpertFormat::Nvfp4 {
-                scale_base: Some(base),
-                ..
-            } = format
-            {
-                launch.arg(base);
-            }
-            match format {
-                ExpertFormat::Nvfp4 { global_scale, .. } => launch.arg(global_scale),
-                ExpertFormat::Mxfp8 | ExpertFormat::Mxfp6 { .. } => launch.arg(&null),
-            };
-            launch
-                .arg(&mut *act_q.values)
-                .arg(&mut *act_q.scales)
-                .arg(&mut *act_q.outer)
-                .arg(&scratch.perm)
-                .arg(&scratch.tiles)
-                .arg(&scratch.group_counts);
-            if let Some(ref tmap) = w_tmap {
-                launch.arg(tmap);
-            }
-            launch
-                .arg(&n_arg)
-                .arg(&k_arg)
-                .arg(&inputs_per_row)
-                .arg(&gate_softcap)
-                .arg(&up_softcap);
-            // SAFETY: matches `expert_gemm_q_{nvfp4,mxfp8}_swiglu_q` and
-            // `expert_gemm_q8_nvfp4_swiglu_q`; input `xq` holds `rows` quantized rows of
-            // width `k` in `in_format`, `act_q` holds room for `pairs` rows of width `n / 2`
-            // in `out_format`, `scratch` holds a valid 128-pair grouping for `rows` rows and
-            // `experts` experts on `stream`, and `n` and `k` meet alignment requirements.
-            unsafe { launch.launch(config) }?;
+            self.launch_grouped_gemm(
+                stream,
+                &input,
+                w13,
+                &mut output,
+                scratch,
+                &shape,
+                GemmKind::SwigluQuant,
+            )?;
         }
         act_q.contents = Some(Quantized {
-            rows: pairs,
+            rows: shape.pairs,
             k: out_n,
             format: out_format,
             stream: stream_id(stream),
@@ -1012,10 +947,6 @@ impl Experts {
 
     /// Launches an `expert_gemm_*` kernel for [`Self::expert_matmul_grouped`] and
     /// [`Self::expert_matmul_swiglu_grouped`].
-    #[expect(
-        clippy::too_many_lines,
-        reason = "validates grouped expert inputs and dispatches TMA/non-TMA GEMM kernels"
-    )]
     fn gemm(
         &self,
         stream: &CudaStream,
@@ -1025,148 +956,47 @@ impl Experts {
         scratch: &ExpertScratch,
         epilogue: Epilogue,
     ) -> anyhow::Result<()> {
-        let mut out = out.view_mut();
-        let x_len = input.len(weights, stream)?;
-        let grouping = scratch
-            .grouping
-            .context("expert_matmul_grouped needs a grouping from expert_group")?;
+        let out = out.view_mut();
         // `check` takes the product's width; the SwiGLU halves it.
-        let (out_per_value, swiglu, (gate_softcap, up_softcap)) = match epilogue {
-            Epilogue::Plain => (1, 0, (0.0, 0.0)),
+        let (out_per_value, kind, (gate_softcap, up_softcap)) = match epilogue {
+            Epilogue::Plain => (1, GemmKind::Plain, (0.0, 0.0)),
             Epilogue::Swiglu {
                 gate_softcap,
                 up_softcap,
-            } => (2, 1, (gate_softcap, up_softcap)),
+            } => (2, GemmKind::Swiglu, (gate_softcap, up_softcap)),
         };
-        let Shape {
-            experts,
-            rows,
-            inputs_per_row,
-        } = weights.check(x_len, grouping.rows * SLOTS, out_per_value * out.len())?;
+        let shape = check_grouped(
+            stream,
+            input,
+            weights,
+            Some(out_per_value * out.len()),
+            scratch,
+            "expert_matmul_grouped",
+        )?;
         ensure!(
-            swiglu == 0 || inputs_per_row == 1,
+            matches!(kind, GemmKind::Plain) || shape.inputs_per_row == 1,
             "the SwiGLU product takes one input per row"
         );
-        ensure!(
-            experts == grouping.experts,
-            "weights have {experts} experts, the grouping {}",
-            grouping.experts
-        );
-        ensure!(
-            grouping.stream == stream_id(stream),
-            "the grouping was queued on another stream"
-        );
-        let tile_pairs = match input {
-            GemmInput::Bf16(_) => GEMM_PAIRS,
-            GemmInput::Quantized(_) => QUANTIZED_PAIRS,
-        };
-        ensure!(
-            grouping.tile_pairs == tile_pairs,
-            "the grouping has tiles of {} pairs, the product needs {tile_pairs}; group with \
-             expert_group for BF16 inputs and expert_group_quantized for quantized ones",
-            grouping.tile_pairs
-        );
-        if rows == 0 {
+        if shape.rows == 0 {
             return Ok(());
         }
-        let &ExpertWeights {
-            format,
-            weight,
-            scales,
-            n,
-            k,
-        } = weights;
         ensure!(
-            n.is_multiple_of(16) && k.is_multiple_of(GEMM_K_MULTIPLE),
-            "expert_matmul needs n a multiple of 16 and k of {GEMM_K_MULTIPLE}, got n = {n}, \
-             k = {k}"
+            weights.n.is_multiple_of(16) && weights.k.is_multiple_of(GEMM_K_MULTIPLE),
+            "expert_matmul needs n a multiple of 16 and k of {GEMM_K_MULTIPLE}, got n = {}, \
+             k = {}",
+            weights.n,
+            weights.k
         );
-
-        let pairs = rows * SLOTS;
-        let n_arg = i32::try_from(n).context("n is too large")?;
-        let k_arg = i32::try_from(k).context("k is too large")?;
-        let (function, shared, threads, use_tma) = self.gemm_function(input, format, swiglu)?;
-        let null: u64 = 0;
-        let n_tiles = n.div_ceil(GEMM_COLUMNS);
-        let max_y = max_tiles_for(pairs, experts, tile_pairs) + 1;
-        // One more row of blocks than tiles: the row at `group_counts[0]` writes NaN rows.
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(n_tiles)?, u32::try_from(max_y)?, 1),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: u32::try_from(shared)?,
+        let mut output = GemmOutput::Bf16 {
+            out,
+            gate_softcap,
+            up_softcap,
         };
-        let w_tmap = if use_tma {
-            Some(encode_weight_tma_2d(
-                weight,
-                stream,
-                experts * n,
-                format.row_bytes(k),
-            )?)
-        } else {
-            None
-        };
-        let mut launch = stream.launch_builder(function);
-        match input {
-            GemmInput::Bf16(x) => launch.arg(x),
-            GemmInput::Quantized(xq) => launch.arg(&*xq.values).arg(&*xq.scales).arg(&*xq.outer),
-        };
-        match format {
-            ExpertFormat::Nvfp4 {
-                global_scale,
-                scale_base,
-            } => {
-                launch.arg(weight).arg(scales);
-                if let Some(base) = scale_base {
-                    launch.arg(base);
-                }
-                launch.arg(global_scale);
-            }
-            ExpertFormat::Mxfp8 => {
-                launch.arg(weight).arg(scales).arg(&null);
-            }
-            ExpertFormat::Mxfp6 { hi2 } => {
-                launch.arg(weight).arg(hi2).arg(scales);
-            }
-        }
-        launch
-            .arg(&mut out)
-            .arg(&scratch.perm)
-            .arg(&scratch.tiles)
-            .arg(&scratch.group_counts);
-        if let Some(ref tmap) = w_tmap {
-            launch.arg(tmap);
-        }
-        launch
-            .arg(&n_arg)
-            .arg(&k_arg)
-            .arg(&inputs_per_row)
-            .arg(&gate_softcap)
-            .arg(&up_softcap);
-        // SAFETY: the arguments match `expert_gemm_*(const bf16*, const u8*, const u8*,
-        // [const u8*,] const float*, bf16*, const int*, const int4*, const int*, int, int, int,
-        // float, float)`, or for quantized inputs `expert_gemm_q_*` and `expert_gemm_q8_*(const u8*,
-        // const u8*, const float*, ...)` with the same remaining parameters; the paired rows
-        // go only to `expert_gemm_q8_nvfp4*`, with NVFP4 weights, as `len` checked. `quantize_rows` wrote
-        // `x_len / k` rows of k values of the weights' format into `xq`, so its values,
-        // scales and outer scales cover every input row. The `_swiglu` kernels write n / 2
-        // values per pair, which `out` holds.
-        // `expert_group` ran earlier on this stream for `rows` rows and `experts` experts, so
-        // `perm` holds a permutation of the `pairs` pair indices, its first `group_counts[1]`
-        // with ids below `experts`, and `tiles` holds at most `max_tiles` tiles of those. So
-        // every input row is inside `x`, every output row inside `out`, and every weight and
-        // scale row inside `weight` and `scales`; the kernel reads weight rows only below n.
-        // n and k meet the kernel's alignment needs, checked above. Only the NVFP4 kernel
-        // reads `global_scale`, which then holds `experts` values.
-        unsafe { launch.launch(config) }?;
-        Ok(())
+        self.launch_grouped_gemm(stream, input, weights, &mut output, scratch, &shape, kind)
     }
 
     /// Launches an `expert_gemm_*_combine` kernel for [`Self::expert_matmul_combine_grouped`]
     /// and [`Self::expert_matmul_quantized_combine_grouped`], zeroing `out_f32` first.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "validates grouped expert combine inputs and dispatches TMA/non-TMA kernels"
-    )]
     fn gemm_combine(
         &self,
         stream: &Arc<CudaStream>,
@@ -1178,49 +1008,61 @@ impl Experts {
     ) -> anyhow::Result<()> {
         let router_weights = router_weights.view();
         let mut out_f32 = out_f32.view_mut();
-        let x_len = input.len(weights, stream)?;
-        let grouping = scratch
-            .grouping
-            .context("expert_matmul_combine_grouped needs a grouping from expert_group")?;
-        let pairs = grouping.rows * SLOTS;
-        let Shape {
-            experts,
-            rows,
-            inputs_per_row,
-        } = weights.check(x_len, pairs, pairs * weights.n)?;
-        ensure!(
-            router_weights.len() == pairs,
-            "router_weights has {} elements, expected {rows} x {SLOTS}",
-            router_weights.len()
-        );
-        ensure!(
-            out_f32.len() == rows * weights.n,
-            "out_f32 has {} elements, expected {rows} x {}",
+        let shape = check_grouped(
+            stream,
+            input,
+            weights,
+            None,
+            scratch,
+            "expert_matmul_combine_grouped",
+        )?;
+        check_combine_buffers(
+            router_weights.len(),
             out_f32.len(),
-            weights.n
-        );
-        ensure!(
-            experts == grouping.experts,
-            "weights have {experts} experts, the grouping {}",
-            grouping.experts
-        );
-        ensure!(
-            grouping.stream == stream_id(stream),
-            "the grouping was queued on another stream"
-        );
-        let tile_pairs = match input {
-            GemmInput::Bf16(_) => GEMM_PAIRS,
-            GemmInput::Quantized(_) => QUANTIZED_PAIRS,
-        };
-        ensure!(
-            grouping.tile_pairs == tile_pairs,
-            "the grouping has tiles of {} pairs, the product needs {tile_pairs}; group with \
-             expert_group for BF16 inputs and expert_group_quantized for quantized ones",
-            grouping.tile_pairs
-        );
-        if rows == 0 {
+            weights,
+            &shape,
+            "out_f32",
+        )?;
+        if shape.rows == 0 {
             return Ok(());
         }
+        ensure!(
+            weights.n.is_multiple_of(16) && weights.k.is_multiple_of(GEMM_K_MULTIPLE),
+            "expert_matmul needs n a multiple of 16 and k of {GEMM_K_MULTIPLE}, got n = {}, \
+             k = {}",
+            weights.n,
+            weights.k
+        );
+        stream.memset_zeros(&mut out_f32)?;
+        let mut output = GemmOutput::CombineF32 {
+            out: out_f32,
+            router_weights,
+        };
+        self.launch_grouped_gemm(
+            stream,
+            input,
+            weights,
+            &mut output,
+            scratch,
+            &shape,
+            GemmKind::CombineF32,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stream, input, weights, output, scratch, validated shape and kernel kind"
+    )]
+    fn launch_grouped_gemm(
+        &self,
+        stream: &CudaStream,
+        input: &GemmInput<'_, '_>,
+        weights: &ExpertWeights<'_>,
+        output: &mut GemmOutput<'_>,
+        scratch: &ExpertScratch,
+        shape: &GroupedShape,
+        kind: GemmKind,
+    ) -> anyhow::Result<()> {
         let &ExpertWeights {
             format,
             weight,
@@ -1228,42 +1070,22 @@ impl Experts {
             n,
             k,
         } = weights;
-        ensure!(
-            n.is_multiple_of(16) && k.is_multiple_of(GEMM_K_MULTIPLE),
-            "expert_matmul needs n a multiple of 16 and k of {GEMM_K_MULTIPLE}, got n = {n}, \
-             k = {k}"
-        );
-
-        stream.memset_zeros(&mut out_f32)?;
-
+        let selected = self.select_gemm_kernel(input, format, kind)?;
         let n_arg = i32::try_from(n).context("n is too large")?;
         let k_arg = i32::try_from(k).context("k is too large")?;
-        let (function, shared, threads, use_tma) = self.gemm_combine_function(input, format)?;
-        let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(n.div_ceil(GEMM_COLUMNS))?,
-                u32::try_from(max_tiles_for(pairs, experts, tile_pairs) + 1)?,
-                1,
-            ),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: u32::try_from(shared)?,
-        };
-        let w_tmap = if use_tma {
-            Some(encode_weight_tma_2d(
-                weight,
-                stream,
-                experts * n,
-                format.row_bytes(k),
-            )?)
-        } else {
-            None
-        };
+        let inputs_per_row = shape.inputs_per_row;
         let null: u64 = 0;
-        let mut launch = stream.launch_builder(function);
+        let softcaps = output.softcaps();
+        let (config, w_tmap) = gemm_launch_config(stream, weights, shape, &selected)?;
+        let mut launch = stream.launch_builder(selected.function);
         match input {
-            GemmInput::Bf16(x) => launch.arg(x),
-            GemmInput::Quantized(xq) => launch.arg(&*xq.values).arg(&*xq.scales).arg(&*xq.outer),
-        };
+            GemmInput::Bf16(x) => {
+                launch.arg(x);
+            }
+            GemmInput::Quantized(xq) => {
+                launch.arg(&*xq.values).arg(&*xq.scales).arg(&*xq.outer);
+            }
+        }
         match format {
             ExpertFormat::Nvfp4 {
                 global_scale,
@@ -1282,117 +1104,220 @@ impl Experts {
                 launch.arg(weight).arg(hi2).arg(scales);
             }
         }
+        match output {
+            GemmOutput::Bf16 { out, .. } => {
+                launch.arg(out);
+            }
+            GemmOutput::CombineF32 {
+                out,
+                router_weights,
+            } => {
+                launch.arg(out).arg(&*router_weights);
+            }
+            GemmOutput::CombineF16 {
+                out,
+                router_weights,
+            } => {
+                launch.arg(out).arg(&*router_weights);
+            }
+            GemmOutput::SwigluQuant { act_q, .. } => {
+                launch
+                    .arg(&mut *act_q.values)
+                    .arg(&mut *act_q.scales)
+                    .arg(&mut *act_q.outer);
+            }
+        }
         launch
-            .arg(&mut out_f32)
-            .arg(&router_weights)
             .arg(&scratch.perm)
             .arg(&scratch.tiles)
             .arg(&scratch.group_counts);
-        if let Some(ref tmap) = w_tmap {
+        if let Some(tmap) = &w_tmap {
             launch.arg(tmap);
         }
         launch.arg(&n_arg).arg(&k_arg).arg(&inputs_per_row);
-        // SAFETY: the arguments match `expert_gemm_*_combine(..., float*, const float*, const int*,
-        // const int4*, const int*, [const TensorMap,] int, int, int)`. `out_f32` holds `rows * n`
-        // zero-initialized floats (16-byte aligned, `n` a multiple of 16), `router_weights` holds
-        // `rows * 8` floats, and every input, weight, scale and grouping invariant matches `Self::gemm` above.
+        if let Some((gate_softcap, up_softcap)) = &softcaps {
+            launch.arg(gate_softcap).arg(up_softcap);
+        }
+        // SAFETY: arguments match the selected `expert_gemm_*` variant's ABI: input pointers,
+        // weight/scale pointers (`null` global_scale for MXFP8, `hi2` before `scales` for MXFP6),
+        // output pointers (+ `router_weights` for combine), grouping scratch (`perm`, `tiles`,
+        // `group_counts`), optional 2D weight `TensorMap`, `(n, k, inputs_per_row)`, and
+        // `(gate_softcap, up_softcap)` for plain/SwiGLU kernels. All buffer shapes, stream
+        // grouping, alignment, and format invariants were validated by the caller.
         unsafe { launch.launch(config) }?;
         Ok(())
     }
 
-    fn gemm_combine_function(
+    /// Selects the `expert_gemm_*` kernel for `input`, `format`, and `kind`, returning its
+    /// dynamic shared memory, threads per block, and whether it takes a 2D weight TMA descriptor.
+    fn select_gemm_kernel(
         &self,
         input: &GemmInput<'_, '_>,
         format: ExpertFormat<'_>,
-    ) -> anyhow::Result<(&CudaFunction, usize, u32, bool)> {
-        Ok(match *input {
-            GemmInput::Bf16(_) => (
-                &self.matmul.gemm_combine[format.index()],
-                format.gemm_shared_bytes(),
-                GEMM_THREADS,
-                false,
-            ),
+        kind: GemmKind,
+    ) -> anyhow::Result<SelectedKernel<'_>> {
+        match *input {
+            GemmInput::Bf16(_) => {
+                let function = match kind {
+                    GemmKind::Plain => &self.matmul.gemm[format.index()][0],
+                    GemmKind::Swiglu => &self.matmul.gemm[format.index()][1],
+                    GemmKind::CombineF32 => &self.matmul.gemm_combine[format.index()],
+                    GemmKind::CombineF16 | GemmKind::SwigluQuant => {
+                        bail!("BF16 activations do not support {kind:?}")
+                    }
+                };
+                Ok(SelectedKernel {
+                    function,
+                    shared: format.gemm_shared_bytes(),
+                    threads: GEMM_THREADS,
+                    use_tma: false,
+                })
+            }
             GemmInput::Quantized(xq) => {
                 if matches!(
                     xq.contents.map(|c| c.format),
                     Some(RowFormat::Fp8Paired | RowFormat::Fp8PerRowPaired)
                 ) {
-                    (
-                        &self.matmul.gemm_q8_combine[usize::from(format.is_scale4())],
-                        ExpertFormat::fp8_shared_bytes(),
-                        FP8_GEMM_THREADS,
-                        false,
-                    )
+                    let s4 = usize::from(format.is_scale4());
+                    let function = match kind {
+                        GemmKind::Plain => &self.matmul.gemm_q8[s4][0],
+                        GemmKind::Swiglu => &self.matmul.gemm_q8[s4][1],
+                        GemmKind::CombineF32 => &self.matmul.gemm_q8_combine[s4],
+                        GemmKind::CombineF16 => &self.matmul.gemm_q8_combine_f16[s4],
+                        GemmKind::SwigluQuant => &self.matmul.fp8_swiglu_quant[s4],
+                    };
+                    Ok(SelectedKernel {
+                        function,
+                        shared: ExpertFormat::fp8_shared_bytes(),
+                        threads: FP8_GEMM_THREADS,
+                        use_tma: false,
+                    })
                 } else if matches!(format, ExpertFormat::Mxfp6 { .. }) {
-                    (
-                        &self.matmul.gemm_q_mxfp6_combine,
-                        ExpertFormat::mxfp6_quantized_shared_bytes(),
-                        GEMM_THREADS,
-                        false,
-                    )
+                    let function = match kind {
+                        GemmKind::Plain => &self.matmul.gemm_q_mxfp6[0],
+                        GemmKind::Swiglu => &self.matmul.gemm_q_mxfp6[1],
+                        GemmKind::CombineF32 => &self.matmul.gemm_q_mxfp6_combine,
+                        GemmKind::CombineF16 => {
+                            bail!("FP16 atomic combine does not support MXFP6 weights")
+                        }
+                        GemmKind::SwigluQuant => {
+                            bail!("fused SwiGLU-quant does not support MXFP6 weights")
+                        }
+                    };
+                    Ok(SelectedKernel {
+                        function,
+                        shared: ExpertFormat::mxfp6_quantized_shared_bytes(),
+                        threads: GEMM_THREADS,
+                        use_tma: false,
+                    })
                 } else {
                     ensure!(
                         !format.is_scale4(),
                         "4-bit NVFP4 scales require BF16 or FP8 expert activations, not quantized NVFP4 activations"
                     );
-                    (
-                        &self.matmul.gemm_q_combine[format.index()],
-                        ExpertFormat::quantized_shared_bytes(),
-                        GEMM_THREADS,
-                        true,
-                    )
+                    Ok(SelectedKernel {
+                        function: self.matmul.gemm_q_fn(format, kind)?,
+                        shared: ExpertFormat::quantized_shared_bytes(),
+                        threads: GEMM_THREADS,
+                        use_tma: true,
+                    })
                 }
             }
-        })
+        }
     }
+}
 
-    /// The `expert_gemm_*` kernel for `input` and weights of `format`, plain (`swiglu` 0) or
-    /// with the SwiGLU epilogue (1), with its dynamic shared memory, threads per block, and
-    /// whether it uses the persistent dynamic-queue `work_counter` ABI.
-    fn gemm_function(
-        &self,
-        input: &GemmInput<'_, '_>,
-        format: ExpertFormat<'_>,
-        swiglu: usize,
-    ) -> anyhow::Result<(&CudaFunction, usize, u32, bool)> {
-        Ok(match *input {
-            GemmInput::Bf16(_) => (
-                &self.matmul.gemm[format.index()][swiglu],
-                format.gemm_shared_bytes(),
-                GEMM_THREADS,
-                false,
-            ),
-            GemmInput::Quantized(xq) => {
-                if matches!(
-                    xq.contents.map(|c| c.format),
-                    Some(RowFormat::Fp8Paired | RowFormat::Fp8PerRowPaired)
-                ) {
-                    (
-                        &self.matmul.gemm_q8[usize::from(format.is_scale4())][swiglu],
-                        ExpertFormat::fp8_shared_bytes(),
-                        FP8_GEMM_THREADS,
-                        false,
-                    )
-                } else if matches!(format, ExpertFormat::Mxfp6 { .. }) {
-                    (
-                        &self.matmul.gemm_q_mxfp6[swiglu],
-                        ExpertFormat::mxfp6_quantized_shared_bytes(),
-                        GEMM_THREADS,
-                        false,
-                    )
-                } else {
-                    ensure!(
-                        !format.is_scale4(),
-                        "4-bit NVFP4 scales require BF16 or FP8 expert activations, not quantized NVFP4 activations"
-                    );
-                    (
-                        &self.matmul.gemm_q[format.index()][swiglu],
-                        ExpertFormat::quantized_shared_bytes(),
-                        GEMM_THREADS,
-                        true,
-                    )
-                }
-            }
-        })
-    }
+fn gemm_launch_config(
+    stream: &CudaStream,
+    weights: &ExpertWeights<'_>,
+    shape: &GroupedShape,
+    selected: &SelectedKernel<'_>,
+) -> anyhow::Result<(LaunchConfig, Option<TensorMap>)> {
+    let n_tiles = weights.n.div_ceil(GEMM_COLUMNS);
+    let max_y = max_tiles_for(shape.pairs, shape.experts, shape.tile_pairs) + 1;
+    // One more row of blocks than tiles: the row at `group_counts[0]` writes NaN rows.
+    let config = LaunchConfig {
+        grid_dim: (u32::try_from(n_tiles)?, u32::try_from(max_y)?, 1),
+        block_dim: (selected.threads, 1, 1),
+        shared_mem_bytes: u32::try_from(selected.shared)?,
+    };
+    let w_tmap = if selected.use_tma {
+        Some(encode_tma_2d(
+            weights.weight.device_ptr(stream).0,
+            shape.experts * weights.n,
+            weights.format.row_bytes(weights.k),
+            u32::try_from(GEMM_COLUMNS)?,
+        )?)
+    } else {
+        None
+    };
+    Ok((config, w_tmap))
+}
+
+fn check_grouped(
+    stream: &CudaStream,
+    input: &GemmInput<'_, '_>,
+    weights: &ExpertWeights<'_>,
+    out_elems_for_check: Option<usize>,
+    scratch: &ExpertScratch,
+    op_name: &str,
+) -> anyhow::Result<GroupedShape> {
+    let x_len = input.len(weights, stream)?;
+    let grouping = scratch
+        .grouping
+        .with_context(|| format!("{op_name} needs a grouping from expert_group"))?;
+    let pairs = grouping.rows * SLOTS;
+    let check_out_len = out_elems_for_check.unwrap_or(pairs * weights.n);
+    let Shape {
+        experts,
+        rows,
+        inputs_per_row,
+    } = weights.check(x_len, pairs, check_out_len)?;
+    ensure!(
+        experts == grouping.experts,
+        "weights have {experts} experts, the grouping {}",
+        grouping.experts
+    );
+    ensure!(
+        grouping.stream == stream_id(stream),
+        "the grouping was queued on another stream"
+    );
+    let tile_pairs = match input {
+        GemmInput::Bf16(_) => GEMM_PAIRS,
+        GemmInput::Quantized(_) => QUANTIZED_PAIRS,
+    };
+    ensure!(
+        grouping.tile_pairs == tile_pairs,
+        "the grouping has tiles of {} pairs, the product needs {tile_pairs}; group with \
+         expert_group for BF16 inputs and expert_group_quantized for quantized ones",
+        grouping.tile_pairs
+    );
+    Ok(GroupedShape {
+        experts,
+        rows,
+        pairs,
+        inputs_per_row,
+        tile_pairs,
+    })
+}
+
+fn check_combine_buffers(
+    router_len: usize,
+    out_len: usize,
+    weights: &ExpertWeights<'_>,
+    shape: &GroupedShape,
+    out_name: &str,
+) -> anyhow::Result<()> {
+    ensure!(
+        router_len == shape.pairs,
+        "router_weights has {router_len} elements, expected {} x {SLOTS}",
+        shape.rows
+    );
+    ensure!(
+        out_len == shape.rows * weights.n,
+        "{out_name} has {out_len} elements, expected {} x {}",
+        shape.rows,
+        weights.n
+    );
+    Ok(())
 }

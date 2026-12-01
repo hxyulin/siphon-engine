@@ -1314,17 +1314,6 @@ extern "C" __global__ void draft_markov_context_input(const __nv_bfloat16* y,
     }
 }
 
-// Starts the Markov loop: step_in, F32 [512], becomes [0; markov_w1[anchor]], the zero
-// state and the anchor's token embedding. One block of 256 threads.
-extern "C" __global__ void __launch_bounds__(kRank)
-draft_markov_init(const int32_t* anchor, const __nv_bfloat16* w1, int32_t vocab,
-                  float* step_in) {
-    const int32_t id = *anchor;
-    const bool valid = id >= 0 && id < vocab;
-    step_in[threadIdx.x] = 0.f;
-    step_in[kRank + threadIdx.x] = valid ? bf(w1[size_t(id) * kRank + threadIdx.x]) : 0.f;
-}
-
 // One Markov gate: r = (context + bias) + raw (all F32 [768]: the step's [y; f] product,
 // the rnn_proj bias and the [state; w1] product). Reads the state from step_in[0:256],
 // replaces it with the new state, and writes the latent tanh(out) to latent (F32

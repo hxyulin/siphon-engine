@@ -1015,7 +1015,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
                 "" => {}
                 command => {
                     let replacement = if command == "reload" {
-                        attention_path.map(|path| ("attention", path))
+                        attention_path.map(|path| ("attention_decode", path))
                     } else {
                         command.strip_prefix("reload ").and_then(|args| {
                             let (name, path) = args.trim_start().split_once(char::is_whitespace)?;

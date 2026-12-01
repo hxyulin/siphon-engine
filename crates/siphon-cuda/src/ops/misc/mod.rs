@@ -3,17 +3,18 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
+#[cfg(cluster16)]
+use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    DevicePtr as _, DevicePtrMut as _, LaunchConfig, PushKernelArg as _,
-    sys::{CUdevice_attribute, CUfunction_attribute},
+    DevicePtr as _, DevicePtrMut as _, LaunchConfig, PushKernelArg as _, sys::CUdevice_attribute,
 };
 use half::bf16;
 
 use crate::{
     gpu::{Cubins, DeviceIn, DeviceOut, KernelArgs, cubin},
     ops::{
-        QuantDest, QuantFormat, linear::launch_by_value, linear_fp8::Fp8Matrix,
+        QuantDest, QuantFormat, check_len, linear::launch_by_value, linear_fp8::Fp8Matrix,
         routing::FUSED_MAX_CANDIDATES,
     },
 };
@@ -515,11 +516,8 @@ fn cluster_function(
 ) -> anyhow::Result<CudaFunction> {
     let f = module.load_function(name)?;
     if smem > 0 {
-        f.set_attribute(
-            CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-            i32::try_from(smem)?,
-        )
-        .with_context(|| format!("raising the shared memory of {name}"))?;
+        crate::ops::set_max_dynamic_smem(&f, smem as usize)
+            .with_context(|| format!("raising the shared memory of {name}"))?;
     }
     #[cfg(cluster16)]
     {
@@ -534,9 +532,118 @@ fn cluster_function(
     Ok(f)
 }
 
-fn check_len(name: &str, len: usize, want: usize) -> anyhow::Result<()> {
-    ensure!(len == want, "{name} has {len} elements, expected {want}");
-    Ok(())
+/// Kernel entry points for [`Misc::message_gate_out_rows_impl`] and
+/// [`Misc::message_gate_out_rows_3_impl`].
+pub(crate) struct GateRowKernels<'a> {
+    out_rows: &'a CudaFunction,
+    norm_rows: &'a CudaFunction,
+    norm_quant_rows: &'a CudaFunction,
+    out_rows_3: &'a CudaFunction,
+    norm_rows_3: &'a CudaFunction,
+}
+
+/// Sealed marker mapping message-gate state element type (`f32` or `bf16`) to its
+/// strip-tiling width and matching CUDA entry points.
+pub(crate) trait GateState: Sized {
+    const STRIP_ROWS: usize;
+    fn kernels(misc: &Misc) -> GateRowKernels<'_>;
+}
+
+impl GateState for f32 {
+    const STRIP_ROWS: usize = usize::MAX;
+    fn kernels(misc: &Misc) -> GateRowKernels<'_> {
+        GateRowKernels {
+            out_rows: &misc.message_gate_out_rows_2304,
+            norm_rows: &misc.message_gate_norm_rows_2304,
+            norm_quant_rows: &misc.message_gate_norm_quant_rows_2304,
+            out_rows_3: &misc.message_gate_out_rows_3_2304,
+            norm_rows_3: &misc.message_gate_norm_rows_3_2304,
+        }
+    }
+}
+
+impl GateState for bf16 {
+    const STRIP_ROWS: usize = GATE_STRIP_ROWS;
+    fn kernels(misc: &Misc) -> GateRowKernels<'_> {
+        GateRowKernels {
+            out_rows: &misc.message_gate_out_rows_bf16_2304,
+            norm_rows: &misc.message_gate_norm_rows_bf16_2304,
+            norm_quant_rows: &misc.message_gate_norm_quant_rows_bf16_2304,
+            out_rows_3: &misc.message_gate_out_rows_3_bf16_2304,
+            norm_rows_3: &misc.message_gate_norm_rows_3_bf16_2304,
+        }
+    }
+}
+
+/// Element-generic view over [`MessageMix`] or [`MessageMixBf16`].
+pub(crate) struct GateMixRef<'a, 'b, T> {
+    pub(crate) blocks: &'a CudaView<'b, T>,
+    pub(crate) probs: &'a CudaView<'b, f32>,
+    pub(crate) probs_stride: usize,
+}
+
+/// Element-generic view over [`GateOut3Buffers`] or [`GateOut3BuffersBf16`].
+pub(crate) enum GateOut3BuffersRef<'a, 'b, T> {
+    Shared {
+        h: &'a CudaView<'b, T>,
+        out: &'a mut [CudaViewMut<'b, T>; GATE_SLOTS],
+    },
+    InPlace {
+        h_and_out: &'a mut CudaViewMut<'b, T>,
+    },
+}
+
+/// Optional trailing RMSNorm epilogue for [`Misc::message_gate_out_rows_impl`].
+pub(crate) enum GateNormKind<'a> {
+    None,
+    Bf16(&'a CudaSlice<bf16>, CudaViewMut<'a, bf16>),
+    Quant(GateNormQuant<'a>),
+}
+
+/// Validates optional message-mix `blocks` (`[nb, rows, HIDDEN]`) and returns `(ptr, nb)`.
+fn check_mix_blocks<T>(
+    stream: &CudaStream,
+    blocks: Option<&CudaView<'_, T>>,
+    probs_stride: usize,
+    rows: usize,
+) -> anyhow::Result<(u64, usize)> {
+    let Some(blocks) = blocks else {
+        return Ok((0, 0));
+    };
+    let block_len = rows * HIDDEN;
+    ensure!(
+        !blocks.is_empty() && blocks.len().is_multiple_of(block_len),
+        "blocks has {} elements, not a positive multiple of {rows} x {HIDDEN}",
+        blocks.len()
+    );
+    let nb = blocks.len() / block_len;
+    ensure!(
+        nb <= GATE_MAX_BLOCKS,
+        "{nb} block states; at most {GATE_MAX_BLOCKS} fit"
+    );
+    ensure!(
+        probs_stride > nb,
+        "probs_stride {probs_stride} holds no {} weights",
+        nb + 1
+    );
+    Ok((blocks.device_ptr(stream).0, nb))
+}
+
+/// Offsets a non-null device pointer by `byte_offset`, preserving `0` (null).
+#[inline]
+const fn offset_opt(base: u64, byte_offset: u64) -> u64 {
+    if base == 0 { 0 } else { base + byte_offset }
+}
+
+/// Per-row byte stride of MXFP8 scales (`f32` per row on `sm_89`, `HIDDEN / 32` UE8M0 bytes on
+/// Blackwell).
+#[inline]
+const fn mxfp8_scale_row_bytes() -> u64 {
+    if cfg!(sm89) {
+        size_of::<f32>() as u64
+    } else {
+        (HIDDEN / 32) as u64
+    }
 }
 
 impl Misc {
@@ -1409,417 +1516,12 @@ impl Misc {
         unsafe { launch_by_value(stream, function, config, &args, true) }
     }
 
-    /// Launches `message_gate_out_rows_2304` (without the trailing RMSNorm).
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
-    fn launch_message_gate_out_rows(
-        &self,
-        stream: &CudaStream,
-        down: &CudaView<'_, bf16>,
-        down_bias: Option<&CudaView<'_, bf16>>,
-        forget: &CudaSlice<bf16>,
-        gain: &CudaSlice<bf16>,
-        (h, h_stride): (&CudaView<'_, f32>, usize),
-        (m, m_stride): (&CudaView<'_, f32>, usize),
-        mix: Option<&MessageMix<'_>>,
-        out: &mut CudaViewMut<'_, f32>,
-        rows: usize,
-    ) -> anyhow::Result<()> {
-        ensure!(rows > 0, "no rows");
-        check_len("down", down.len(), rows * GATE_RANK)?;
-        if let Some(bias) = down_bias {
-            check_len("down_bias", bias.len(), rows * GATE_RANK)?;
-        }
-        check_len("forget", forget.len(), HIDDEN * GATE_RANK)?;
-        check_len("gain", gain.len(), HIDDEN * GATE_RANK)?;
-        for (name, len, stride) in [("h", h.len(), h_stride), ("m", m.len(), m_stride)] {
-            ensure!(
-                stride >= HIDDEN && len >= (rows - 1) * stride + HIDDEN,
-                "{name} has {len} elements, too few for {rows} rows {stride} apart"
-            );
-            // The kernel reads pairs of floats.
-            ensure!(stride.is_multiple_of(2), "{name} stride {stride} is odd");
-        }
-        check_len("out", out.len(), rows * HIDDEN)?;
-        let block_len = rows * HIDDEN;
-        if let Some(mix) = mix {
-            ensure!(
-                !mix.blocks.is_empty() && mix.blocks.len().is_multiple_of(block_len),
-                "blocks has {} elements, not a positive multiple of {rows} x {HIDDEN}",
-                mix.blocks.len()
-            );
-            let nb = mix.blocks.len() / block_len;
-            ensure!(
-                nb <= GATE_MAX_BLOCKS,
-                "{nb} block states; at most {GATE_MAX_BLOCKS} fit"
-            );
-            ensure!(
-                mix.probs_stride > nb && mix.probs.len() > (rows - 1) * mix.probs_stride + nb,
-                "probs has {} elements, too few for {rows} rows of {} weights {} apart",
-                mix.probs.len(),
-                nb + 1,
-                mix.probs_stride
-            );
-        }
-        let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(HIDDEN / GATE_TILE_COLS)?,
-                u32::try_from(rows.div_ceil(GATE_TILE_ROWS)).context("too many rows")?,
-                1,
-            ),
-            block_dim: (GATE_TILE_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut args = KernelArgs::default();
-        args.ptr(down, stream)
-            .opt(down_bias, stream)
-            .ptr(forget, stream)
-            .ptr(gain, stream)
-            .ptr(h, stream)
-            .i32(i32::try_from(h_stride)?)
-            .ptr(m, stream)
-            .i32(i32::try_from(m_stride)?);
-        match mix {
-            Some(mix) => args
-                .ptr(&mix.blocks, stream)
-                .i32(i32::try_from(block_len)?)
-                .i32(i32::try_from(mix.blocks.len() / block_len)?)
-                .ptr(&mix.probs, stream)
-                .i32(i32::try_from(mix.probs_stride)?),
-            None => args.u64(0).i32(0).i32(0).u64(0).i32(0),
-        };
-        args.ptr_mut(out, stream)
-            .i32(i32::try_from(rows).context("too many rows")?);
-        // SAFETY: the arguments match `message_gate_out_rows_2304(const bf16*, const bf16*,
-        // const bf16*, const bf16*, const float*, int, const float*, int, const float*, int, int,
-        // const float*, int, float*, int)`, every buffer holds `rows` rows as checked above, a
-        // null `probs` leaves `blocks` unread, the grid covers the rows in tiles of 64 (the kernel
-        // skips rows past `rows`), and it reads only weights before `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.message_gate_out_rows_2304, config) }
-    }
-
-    /// [`Misc::message_gate_out`] for each of the `rows` rows of a chunk: `down`
-    /// `[rows, 64]`, `out` `[rows, 2304]`, and the rows of `h` and `m` `h_stride` and
-    /// `m_stride` elements apart. With `norm` set to `(weight, normed)`, `normed` is
-    /// `[rows, 2304]`. With `mix`, the message is rebuilt from its candidates, `m` being the
-    /// partial one. The products with the down projection run on tensor cores, so results
-    /// differ from a single-row call's by F32 rounding.
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
-    pub fn message_gate_out_rows(
-        &self,
-        stream: &CudaStream,
-        down: &impl DeviceIn<bf16>,
-        down_bias: Option<&CudaView<'_, bf16>>,
-        forget: &CudaSlice<bf16>,
-        gain: &CudaSlice<bf16>,
-        (h, h_stride): (&impl DeviceIn<f32>, usize),
-        (m, m_stride): (&impl DeviceIn<f32>, usize),
-        mix: Option<&MessageMix<'_>>,
-        out: &mut impl DeviceOut<f32>,
-        norm: Option<GateNorm<'_>>,
-        eps: f32,
-        rows: usize,
-    ) -> anyhow::Result<()> {
-        let (down, h, m, mut out) = (down.view(), h.view(), m.view(), out.view_mut());
-        self.launch_message_gate_out_rows(
-            stream,
-            &down,
-            down_bias,
-            forget,
-            gain,
-            (&h, h_stride),
-            (&m, m_stride),
-            mix,
-            &mut out,
-            rows,
-        )?;
-        let Some((weight, normed)) = norm else {
-            return Ok(());
-        };
-        let mut normed = normed.view_mut();
-        check_len("norm weight", weight.len(), HIDDEN)?;
-        check_len("normed", normed.len(), rows * HIDDEN)?;
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(rows).context("too many rows")?, 1, 1),
-            block_dim: (GATE_OUT_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut args = KernelArgs::default();
-        args.ptr(&out, stream)
-            .ptr(weight, stream)
-            .ptr_mut(&mut normed, stream)
-            .f32(eps);
-        // SAFETY: the arguments match `message_gate_norm_rows_2304(const float*, const bf16*,
-        // bf16*, float)`, out and normed hold `rows` rows of 2304, the grid has one block per
-        // row, and the kernel reads only the norm weight before `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.message_gate_norm_rows_2304, config) }
-    }
-
-    /// [`Misc::message_gate_out_rows`] whose trailing RMSNorm fuses MXFP8 or NVFP4 activation
-    /// quantization directly from registers into `norm.quant` (and optionally writes BF16
-    /// `norm.normed`). Matches [`Self::message_gate_out_rows`] followed by the standalone
-    /// quantizer bit for bit.
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
-    pub fn message_gate_out_rows_quant(
-        &self,
-        stream: &CudaStream,
-        down: &impl DeviceIn<bf16>,
-        down_bias: Option<&CudaView<'_, bf16>>,
-        forget: &CudaSlice<bf16>,
-        gain: &CudaSlice<bf16>,
-        (h, h_stride): (&impl DeviceIn<f32>, usize),
-        (m, m_stride): (&impl DeviceIn<f32>, usize),
-        mix: Option<&MessageMix<'_>>,
-        out: &mut impl DeviceOut<f32>,
-        mut norm: GateNormQuant<'_>,
-        eps: f32,
-        rows: usize,
-    ) -> anyhow::Result<()> {
-        let (down, h, m, mut out) = (down.view(), h.view(), m.view(), out.view_mut());
-        check_len("norm weight", norm.weight.len(), HIDDEN)?;
-        if let Some(normed) = &norm.normed {
-            check_len("normed", normed.len(), rows * HIDDEN)?;
-        }
-        norm.quant.check(rows, HIDDEN)?;
-        self.launch_message_gate_out_rows(
-            stream,
-            &down,
-            down_bias,
-            forget,
-            gain,
-            (&h, h_stride),
-            (&m, m_stride),
-            mix,
-            &mut out,
-            rows,
-        )?;
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(rows).context("too many rows")?, 1, 1),
-            block_dim: (GATE_OUT_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut args = KernelArgs::default();
-        args.ptr(&out, stream)
-            .ptr(norm.weight, stream)
-            .opt_mut(norm.normed.as_mut(), stream)
-            .ptr_mut(&mut norm.quant.values, stream)
-            .ptr_mut(&mut norm.quant.scales, stream)
-            .opt_mut(norm.quant.outer.as_mut(), stream)
-            .i32(norm.quant.format.mode())
-            .f32(eps);
-        // SAFETY: the arguments match `message_gate_norm_quant_rows_2304(const float*, const
-        // bf16*, bf16*, u8*, u8*, float*, int, float)`, all buffers hold `rows` rows of 2304
-        // as checked above, and the kernel reads only `norm_weight` before `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.message_gate_norm_quant_rows_2304, config) }
-    }
-
-    /// 3-slot batched `message_gate_out_rows` + `message_gate_norm[_quant]_rows` for the
-    /// three attention-side message gates (Q, K, V). Reads shared `blocks` and `m` (and `h`
-    /// on sliding layers) once across all three slots, pins the F32 intermediates in L2 via
-    /// `L2::evict_first` on the inputs, and runs the 3 trailing RMSNorm (+ optional MXFP8)
-    /// passes in one grid `(rows, 3, 1)` launch. Bit-identical to 3 sequential calls of
-    /// [`Self::message_gate_out_rows`] / [`Self::message_gate_out_rows_quant`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors the batched kernel signature"
-    )]
-    #[expect(clippy::too_many_lines, reason = "validates and packs 3 gate slots")]
-    pub fn message_gate_out_rows_3(
-        &self,
-        stream: &CudaStream,
-        slots: &mut [GateOut3Slot<'_>; GATE_SLOTS],
-        down_bias: Option<&[CudaView<'_, bf16>; GATE_SLOTS]>,
-        buffers: &mut GateOut3Buffers<'_>,
-        (m, m_stride): (&impl DeviceIn<f32>, usize),
-        mix_blocks: Option<&CudaView<'_, f32>>,
-        probs_stride: usize,
-        quant_format: Option<QuantFormat>,
-        eps: f32,
-        rows: usize,
-    ) -> anyhow::Result<()> {
-        ensure!(rows > 0, "no rows");
-        let m = m.view();
-        ensure!(
-            m_stride >= HIDDEN
-                && m_stride.is_multiple_of(2)
-                && m.len() >= (rows - 1) * m_stride + HIDDEN,
-            "m has {} elements, too few for {rows} even rows {m_stride} apart",
-            m.len()
-        );
-        let block_len = rows * HIDDEN;
-        let (blocks_ptr, nb) = match mix_blocks {
-            Some(blocks) => {
-                ensure!(
-                    !blocks.is_empty() && blocks.len().is_multiple_of(block_len),
-                    "blocks has {} elements, not a positive multiple of {rows} x {HIDDEN}",
-                    blocks.len()
-                );
-                let nb = blocks.len() / block_len;
-                ensure!(
-                    nb <= GATE_MAX_BLOCKS,
-                    "{nb} block states; at most {GATE_MAX_BLOCKS} fit"
-                );
-                ensure!(
-                    probs_stride > nb,
-                    "probs_stride {probs_stride} holds no {} weights",
-                    nb + 1
-                );
-                (blocks.device_ptr(stream).0, nb)
-            }
-            None => (0, 0),
-        };
-        let q_mode = match quant_format {
-            None => 0,
-            Some(fmt @ (QuantFormat::Mxfp8 | QuantFormat::Mxfp8Paired)) => fmt.mode(),
-            Some(QuantFormat::Nvfp4) => {
-                anyhow::bail!("3-slot batched message gate supports BF16 or MXFP8 only")
-            }
-        };
-        let (h_ptrs, out_ptrs, h_stride, out_stride, h_shared) = match buffers {
-            GateOut3Buffers::Shared { h, out } => {
-                check_len("h", h.len(), rows * HIDDEN)?;
-                let hp = h.device_ptr(stream).0;
-                let mut ops = [0u64; GATE_SLOTS];
-                for (k, o) in out.iter_mut().enumerate() {
-                    check_len("out", o.len(), rows * HIDDEN)?;
-                    ops[k] = o.device_ptr_mut(stream).0;
-                }
-                ([hp; GATE_SLOTS], ops, HIDDEN, HIDDEN, 1)
-            }
-            GateOut3Buffers::InPlace { h_and_out } => {
-                check_len("h_and_out", h_and_out.len(), rows * GATE_SLOTS * HIDDEN)?;
-                let base = h_and_out.device_ptr_mut(stream).0;
-                let stride_bytes = (HIDDEN * size_of::<f32>()) as u64;
-                let ptrs = [base, base + stride_bytes, base + 2 * stride_bytes];
-                (ptrs, ptrs, GATE_SLOTS * HIDDEN, GATE_SLOTS * HIDDEN, 0)
-            }
-        };
-        let mut out_args = GateOut3Args {
-            m: m.device_ptr(stream).0,
-            blocks: blocks_ptr,
-            h_stride: i32::try_from(h_stride)?,
-            m_stride: i32::try_from(m_stride)?,
-            out_stride: i32::try_from(out_stride)?,
-            block_stride: i32::try_from(block_len)?,
-            nb: i32::try_from(nb)?,
-            probs_stride: i32::try_from(probs_stride)?,
-            rows: i32::try_from(rows).context("too many rows")?,
-            h_shared,
-            ..GateOut3Args::default()
-        };
-        let mut norm_args = GateNorm3Args {
-            out_stride: i32::try_from(out_stride)?,
-            q_mode,
-            eps,
-            ..GateNorm3Args::default()
-        };
-        let want_values = rows * HIDDEN;
-        let want_scales = rows * (HIDDEN / 32);
-        for (k, slot) in slots.iter_mut().enumerate() {
-            check_len("down", slot.down.len(), rows * GATE_RANK)?;
-            check_len("forget", slot.forget.len(), HIDDEN * GATE_RANK)?;
-            check_len("gain", slot.gain.len(), HIDDEN * GATE_RANK)?;
-            check_len("norm_weight", slot.norm_weight.len(), HIDDEN)?;
-            let probs_ptr = match (&slot.probs, mix_blocks) {
-                (Some(p), Some(_)) => {
-                    ensure!(
-                        p.len() > (rows - 1) * probs_stride + nb,
-                        "slot {k}: probs has {} elements, too few for {rows} rows",
-                        p.len()
-                    );
-                    p.device_ptr(stream).0
-                }
-                (None, None) => 0,
-                _ => anyhow::bail!("slot {k}: probs and mix_blocks must both be set or both None"),
-            };
-            let normed_ptr = match slot.normed.as_mut() {
-                Some(normed) => {
-                    check_len("normed", normed.len(), rows * HIDDEN)?;
-                    normed.device_ptr_mut(stream).0
-                }
-                None => 0,
-            };
-            let (values_ptr, scales_ptr) =
-                match (quant_format, slot.q_values.as_mut(), slot.q_scales.as_mut()) {
-                    (Some(_), Some(qv), Some(qs)) => {
-                        check_len("q_values", qv.len(), want_values)?;
-                        check_len("q_scales", qs.len(), want_scales)?;
-                        (qv.device_ptr_mut(stream).0, qs.device_ptr_mut(stream).0)
-                    }
-                    (None, None, None) => (0, 0),
-                    _ => anyhow::bail!("slot {k}: quant_format and q_values/q_scales mismatch"),
-                };
-            out_args.g[k] = GateOut3KernelSlot {
-                down: slot.down.device_ptr(stream).0,
-                forget: slot.forget.device_ptr(stream).0,
-                gain: slot.gain.device_ptr(stream).0,
-                h: h_ptrs[k],
-                probs: probs_ptr,
-                out: out_ptrs[k],
-            };
-            out_args.down_bias[k] = match down_bias {
-                Some(biases) => {
-                    check_len("down_bias", biases[k].len(), rows * GATE_RANK)?;
-                    biases[k].device_ptr(stream).0
-                }
-                None => 0,
-            };
-            norm_args.g[k] = GateNorm3KernelSlot {
-                out: out_ptrs[k],
-                norm_weight: slot.norm_weight.device_ptr(stream).0,
-                normed: normed_ptr,
-                q_values: values_ptr,
-                q_scales: scales_ptr,
-            };
-        }
-        let out_config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(HIDDEN / GATE_TILE_COLS)?,
-                u32::try_from(rows.div_ceil(GATE_TILE_ROWS)).context("too many rows")?,
-                1,
-            ),
-            block_dim: (GATE_TILE_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: `out_args` matches `gate_out3::GateOut3Args`, all slot buffers are validated
-        // above, in-place mode updates each thread's own disjoint `(row, d)` element after
-        // reading it, and only `forget`/`gain` weights are read before `pdl_wait()`.
-        unsafe {
-            launch_by_value(
-                stream,
-                &self.message_gate_out_rows_3_2304,
-                out_config,
-                &out_args,
-                true,
-            )
-        }?;
-        let norm_config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(rows).context("too many rows")?,
-                GATE_SLOTS as u32,
-                1,
-            ),
-            block_dim: (GATE_OUT_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: `norm_args` matches `gate_out3::GateNorm3Args`, all slot buffers are
-        // validated above, and only `norm_weight` is read before `pdl_wait()`.
-        unsafe {
-            launch_by_value(
-                stream,
-                &self.message_gate_norm_rows_3_2304,
-                norm_config,
-                &norm_args,
-                true,
-            )
-        }
-    }
-
-    /// Launches `message_gate_out_rows_bf16_2304` for a row strip with explicit `block_stride`
+    /// Launches `message_gate_out_rows[_bf16]_2304` for a row strip with explicit `block_stride`
     /// and `nb`, writing into `out_ptr` (`[strip_rows, 2304]`).
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
-    unsafe fn launch_message_gate_out_rows_bf16_raw(
-        &self,
+    unsafe fn launch_message_gate_out_rows_raw(
         stream: &CudaStream,
+        function: &CudaFunction,
         down_ptr: u64,
         down_bias_ptr: u64,
         forget_ptr: u64,
@@ -1861,207 +1563,56 @@ impl Misc {
             .i32(i32::try_from(probs_stride)?)
             .u64(out_ptr)
             .i32(i32::try_from(rows).context("too many rows")?);
-        // SAFETY: caller validated all buffer bounds for `rows` rows and explicit `block_stride`.
-        unsafe { args.launch_pdl(stream, &self.message_gate_out_rows_bf16_2304, config) }
+        // SAFETY: caller validated all buffer bounds for `rows` rows and explicit `block_stride`,
+        // a null `probs` leaves `blocks` unread, and the kernel reads only weights before
+        // `pdl_wait`.
+        unsafe { args.launch_pdl(stream, function, config) }
     }
 
-    /// BF16-state counterpart of [`Self::message_gate_out_rows`] for non-invariant prefill,
-    /// tiled in L2-resident [`GATE_STRIP_ROWS`] strips when `norm` is `Some`.
+    /// Element-generic implementation of [`Self::message_gate_out_rows`],
+    /// [`Self::message_gate_out_rows_quant`], [`Self::message_gate_out_rows_bf16`], and
+    /// [`Self::message_gate_out_rows_quant_bf16`].
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
     #[expect(
         clippy::too_many_lines,
-        reason = "validates buffers and dispatches BF16 message-gate out strips"
-    )]
-    pub fn message_gate_out_rows_bf16(
-        &self,
-        stream: &CudaStream,
-        down: &impl DeviceIn<bf16>,
-        down_bias: Option<&CudaView<'_, bf16>>,
-        forget: &CudaSlice<bf16>,
-        gain: &CudaSlice<bf16>,
-        (h, h_stride): (&impl DeviceIn<bf16>, usize),
-        (m, m_stride): (&impl DeviceIn<bf16>, usize),
-        mix: Option<&MessageMixBf16<'_>>,
-        out: &mut impl DeviceOut<bf16>,
-        norm: Option<GateNorm<'_>>,
-        eps: f32,
-        rows: usize,
-    ) -> anyhow::Result<()> {
-        let (down, h, m, mut out) = (down.view(), h.view(), m.view(), out.view_mut());
-        ensure!(rows > 0, "no rows");
-        check_len("down", down.len(), rows * GATE_RANK)?;
-        if let Some(bias) = down_bias {
-            check_len("down_bias", bias.len(), rows * GATE_RANK)?;
-        }
-        check_len("forget", forget.len(), HIDDEN * GATE_RANK)?;
-        check_len("gain", gain.len(), HIDDEN * GATE_RANK)?;
-        for (name, len, stride) in [("h", h.len(), h_stride), ("m", m.len(), m_stride)] {
-            ensure!(
-                stride >= HIDDEN && len >= (rows - 1) * stride + HIDDEN,
-                "{name} has {len} elements, too few for {rows} rows {stride} apart"
-            );
-            ensure!(stride.is_multiple_of(2), "{name} stride {stride} is odd");
-        }
-        check_len("out", out.len(), rows * HIDDEN)?;
-        let block_len = rows * HIDDEN;
-        let (blocks_base, nb, probs_base, probs_stride) = match mix {
-            Some(mix) => {
-                ensure!(
-                    !mix.blocks.is_empty() && mix.blocks.len().is_multiple_of(block_len),
-                    "blocks has {} elements, not a positive multiple of {rows} x {HIDDEN}",
-                    mix.blocks.len()
-                );
-                let nb = mix.blocks.len() / block_len;
-                ensure!(
-                    nb <= GATE_MAX_BLOCKS,
-                    "{nb} block states; at most {GATE_MAX_BLOCKS} fit"
-                );
-                ensure!(
-                    mix.probs_stride > nb && mix.probs.len() > (rows - 1) * mix.probs_stride + nb,
-                    "probs has {} elements, too few for {rows} rows",
-                    mix.probs.len()
-                );
-                (
-                    mix.blocks.device_ptr(stream).0,
-                    nb,
-                    mix.probs.device_ptr(stream).0,
-                    mix.probs_stride,
-                )
-            }
-            None => (0, 0, 0, 0),
-        };
-        let Some((weight, normed)) = norm else {
-            // SAFETY: all buffers are validated above for `rows` rows.
-            return unsafe {
-                self.launch_message_gate_out_rows_bf16_raw(
-                    stream,
-                    down.device_ptr(stream).0,
-                    down_bias.map_or(0, |b| b.device_ptr(stream).0),
-                    forget.device_ptr(stream).0,
-                    gain.device_ptr(stream).0,
-                    h.device_ptr(stream).0,
-                    h_stride,
-                    m.device_ptr(stream).0,
-                    m_stride,
-                    blocks_base,
-                    block_len,
-                    nb,
-                    probs_base,
-                    probs_stride,
-                    out.device_ptr_mut(stream).0,
-                    rows,
-                )
-            };
-        };
-        let mut normed = normed.view_mut();
-        check_len("norm weight", weight.len(), HIDDEN)?;
-        check_len("normed", normed.len(), rows * HIDDEN)?;
-        let down_base = down.device_ptr(stream).0;
-        let bias_base = down_bias.map_or(0, |b| b.device_ptr(stream).0);
-        let forget_ptr = forget.device_ptr(stream).0;
-        let gain_ptr = gain.device_ptr(stream).0;
-        let h_base = h.device_ptr(stream).0;
-        let m_base = m.device_ptr(stream).0;
-        let out_ptr = out.device_ptr_mut(stream).0;
-        let weight_ptr = weight.device_ptr(stream).0;
-        let normed_base = normed.device_ptr_mut(stream).0;
-        let bf16_sz = size_of::<bf16>() as u64;
-        let f32_sz = size_of::<f32>() as u64;
-
-        let mut r0 = 0usize;
-        while r0 < rows {
-            #[expect(
-                clippy::unnecessary_min_or_max,
-                reason = "GATE_STRIP_ROWS is tunable and currently usize::MAX for full-chunk dispatch"
-            )]
-            let strip = (rows - r0).min(GATE_STRIP_ROWS);
-            let r0_u64 = r0 as u64;
-            // SAFETY: every strip offset stays within the buffers validated above; `out_ptr`
-            // reuses `[0..strip * HIDDEN]` in L2 across strips.
-            unsafe {
-                self.launch_message_gate_out_rows_bf16_raw(
-                    stream,
-                    down_base + r0_u64 * (GATE_RANK as u64) * bf16_sz,
-                    if bias_base != 0 {
-                        bias_base + r0_u64 * (GATE_RANK as u64) * bf16_sz
-                    } else {
-                        0
-                    },
-                    forget_ptr,
-                    gain_ptr,
-                    h_base + r0_u64 * (h_stride as u64) * bf16_sz,
-                    h_stride,
-                    m_base + r0_u64 * (m_stride as u64) * bf16_sz,
-                    m_stride,
-                    if blocks_base != 0 {
-                        blocks_base + r0_u64 * (HIDDEN as u64) * bf16_sz
-                    } else {
-                        0
-                    },
-                    block_len,
-                    nb,
-                    if probs_base != 0 {
-                        probs_base + r0_u64 * (probs_stride as u64) * f32_sz
-                    } else {
-                        0
-                    },
-                    probs_stride,
-                    out_ptr,
-                    strip,
-                )?;
-            }
-            let norm_config = LaunchConfig {
-                grid_dim: (u32::try_from(strip).context("too many rows")?, 1, 1),
-                block_dim: (GATE_OUT_THREADS, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut norm_args = KernelArgs::default();
-            norm_args
-                .u64(out_ptr)
-                .u64(weight_ptr)
-                .u64(normed_base + r0_u64 * (HIDDEN as u64) * bf16_sz)
-                .f32(eps);
-            // SAFETY: `out_ptr` holds `strip` rows written just above, and `normed_base` holds
-            // `rows` rows of `HIDDEN`.
-            unsafe {
-                norm_args.launch_pdl(
-                    stream,
-                    &self.message_gate_norm_rows_bf16_2304,
-                    norm_config,
-                )?;
-            }
-            r0 += strip;
-        }
-        Ok(())
-    }
-
-    /// BF16-state counterpart of [`Self::message_gate_out_rows_quant`] for non-invariant prefill,
-    /// tiled in L2-resident [`GATE_STRIP_ROWS`] strips reusing `[0..strip * 2304]` of `out`.
-    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "validates buffers and dispatches BF16 message-gate out + quant strips"
+        reason = "validates buffers and dispatches out + optional norm/quant strips"
     )]
     #[expect(
         clippy::similar_names,
         reason = "qv/qs/qo mirror quantized value, scale, and outer-scale buffers"
     )]
-    pub fn message_gate_out_rows_quant_bf16(
+    pub(crate) fn message_gate_out_rows_impl<T: GateState>(
         &self,
         stream: &CudaStream,
-        down: &impl DeviceIn<bf16>,
+        down: &CudaView<'_, bf16>,
         down_bias: Option<&CudaView<'_, bf16>>,
         forget: &CudaSlice<bf16>,
         gain: &CudaSlice<bf16>,
-        (h, h_stride): (&impl DeviceIn<bf16>, usize),
-        (m, m_stride): (&impl DeviceIn<bf16>, usize),
-        mix: Option<&MessageMixBf16<'_>>,
-        out: &mut impl DeviceOut<bf16>,
-        mut norm: GateNormQuant<'_>,
+        (h, h_stride): (&CudaView<'_, T>, usize),
+        (m, m_stride): (&CudaView<'_, T>, usize),
+        mix: Option<GateMixRef<'_, '_, T>>,
+        out: &mut CudaViewMut<'_, T>,
+        norm: GateNormKind<'_>,
         eps: f32,
         rows: usize,
     ) -> anyhow::Result<()> {
-        let (down, h, m, mut out) = (down.view(), h.view(), m.view(), out.view_mut());
+        enum NormStrip {
+            Bf16 {
+                weight_ptr: u64,
+                normed_base: u64,
+            },
+            Quant {
+                weight_ptr: u64,
+                normed_base: u64,
+                qv_base: u64,
+                qs_base: u64,
+                qo_base: u64,
+                qv_row_bytes: u64,
+                qs_row_bytes: u64,
+                q_mode: i32,
+            },
+        }
+
         ensure!(rows > 0, "no rows");
         check_len("down", down.len(), rows * GATE_RANK)?;
         if let Some(bias) = down_bias {
@@ -2069,46 +1620,79 @@ impl Misc {
         }
         check_len("forget", forget.len(), HIDDEN * GATE_RANK)?;
         check_len("gain", gain.len(), HIDDEN * GATE_RANK)?;
-        check_len("norm weight", norm.weight.len(), HIDDEN)?;
-        if let Some(normed) = &norm.normed {
-            check_len("normed", normed.len(), rows * HIDDEN)?;
-        }
-        norm.quant.check(rows, HIDDEN)?;
         for (name, len, stride) in [("h", h.len(), h_stride), ("m", m.len(), m_stride)] {
             ensure!(
                 stride >= HIDDEN && len >= (rows - 1) * stride + HIDDEN,
                 "{name} has {len} elements, too few for {rows} rows {stride} apart"
             );
+            // The kernel reads pairs of elements.
             ensure!(stride.is_multiple_of(2), "{name} stride {stride} is odd");
         }
         check_len("out", out.len(), rows * HIDDEN)?;
-        let block_len = rows * HIDDEN;
-        let (blocks_base, nb, probs_base, probs_stride) = match mix {
+        let (blocks_base, block_stride, nb, probs_base, probs_stride) = match mix {
             Some(mix) => {
+                let (blocks_ptr, nb) =
+                    check_mix_blocks(stream, Some(mix.blocks), mix.probs_stride, rows)?;
                 ensure!(
-                    !mix.blocks.is_empty() && mix.blocks.len().is_multiple_of(block_len),
-                    "blocks has {} elements, not a positive multiple of {rows} x {HIDDEN}",
-                    mix.blocks.len()
-                );
-                let nb = mix.blocks.len() / block_len;
-                ensure!(
-                    nb <= GATE_MAX_BLOCKS,
-                    "{nb} block states; at most {GATE_MAX_BLOCKS} fit"
-                );
-                ensure!(
-                    mix.probs_stride > nb && mix.probs.len() > (rows - 1) * mix.probs_stride + nb,
-                    "probs has {} elements, too few for {rows} rows",
-                    mix.probs.len()
+                    mix.probs.len() > (rows - 1) * mix.probs_stride + nb,
+                    "probs has {} elements, too few for {rows} rows of {} weights {} apart",
+                    mix.probs.len(),
+                    nb + 1,
+                    mix.probs_stride
                 );
                 (
-                    mix.blocks.device_ptr(stream).0,
+                    blocks_ptr,
+                    rows * HIDDEN,
                     nb,
                     mix.probs.device_ptr(stream).0,
                     mix.probs_stride,
                 )
             }
-            None => (0, 0, 0, 0),
+            None => (0, 0, 0, 0, 0),
         };
+        let norm_strip = match norm {
+            GateNormKind::None => None,
+            GateNormKind::Bf16(weight, mut normed) => {
+                check_len("norm weight", weight.len(), HIDDEN)?;
+                check_len("normed", normed.len(), rows * HIDDEN)?;
+                Some(NormStrip::Bf16 {
+                    weight_ptr: weight.device_ptr(stream).0,
+                    normed_base: normed.device_ptr_mut(stream).0,
+                })
+            }
+            GateNormKind::Quant(mut norm) => {
+                check_len("norm weight", norm.weight.len(), HIDDEN)?;
+                if let Some(normed) = &norm.normed {
+                    check_len("normed", normed.len(), rows * HIDDEN)?;
+                }
+                norm.quant.check(rows, HIDDEN)?;
+                let (qv_row_bytes, qs_row_bytes) = match norm.quant.format {
+                    QuantFormat::Mxfp8 | QuantFormat::Mxfp8Paired => {
+                        (HIDDEN as u64, mxfp8_scale_row_bytes())
+                    }
+                    QuantFormat::Nvfp4 => ((HIDDEN / 2) as u64, (HIDDEN / 16) as u64),
+                };
+                Some(NormStrip::Quant {
+                    weight_ptr: norm.weight.device_ptr(stream).0,
+                    normed_base: norm
+                        .normed
+                        .as_mut()
+                        .map_or(0, |n| n.device_ptr_mut(stream).0),
+                    qv_base: norm.quant.values.device_ptr_mut(stream).0,
+                    qs_base: norm.quant.scales.device_ptr_mut(stream).0,
+                    qo_base: norm
+                        .quant
+                        .outer
+                        .as_mut()
+                        .map_or(0, |o| o.device_ptr_mut(stream).0),
+                    qv_row_bytes,
+                    qs_row_bytes,
+                    q_mode: norm.quant.format.mode(),
+                })
+            }
+        };
+
+        let kernels = T::kernels(self);
         let down_base = down.device_ptr(stream).0;
         let bias_base = down_bias.map_or(0, |b| b.device_ptr(stream).0);
         let forget_ptr = forget.device_ptr(stream).0;
@@ -2116,114 +1700,100 @@ impl Misc {
         let h_base = h.device_ptr(stream).0;
         let m_base = m.device_ptr(stream).0;
         let out_ptr = out.device_ptr_mut(stream).0;
-        let weight_ptr = norm.weight.device_ptr(stream).0;
-        let normed_base = norm
-            .normed
-            .as_mut()
-            .map_or(0, |n| n.device_ptr_mut(stream).0);
-        let qv_base = norm.quant.values.device_ptr_mut(stream).0;
-        let qs_base = norm.quant.scales.device_ptr_mut(stream).0;
-        let qo_base = norm
-            .quant
-            .outer
-            .as_mut()
-            .map_or(0, |o| o.device_ptr_mut(stream).0);
+        let elem_sz = size_of::<T>() as u64;
         let bf16_sz = size_of::<bf16>() as u64;
         let f32_sz = size_of::<f32>() as u64;
-        let (qv_row_bytes, qs_row_bytes) = match norm.quant.format {
-            QuantFormat::Mxfp8 | QuantFormat::Mxfp8Paired => (
-                HIDDEN as u64,
-                if cfg!(sm89) {
-                    f32_sz
-                } else {
-                    (HIDDEN / 32) as u64
-                },
-            ),
-            QuantFormat::Nvfp4 => ((HIDDEN / 2) as u64, (HIDDEN / 16) as u64),
+        let strip_limit = if norm_strip.is_some() {
+            T::STRIP_ROWS
+        } else {
+            usize::MAX
         };
-        let q_mode = norm.quant.format.mode();
 
         let mut r0 = 0usize;
         while r0 < rows {
-            #[expect(
-                clippy::unnecessary_min_or_max,
-                reason = "GATE_STRIP_ROWS is tunable and currently usize::MAX for full-chunk dispatch"
-            )]
-            let strip = (rows - r0).min(GATE_STRIP_ROWS);
+            let strip = (rows - r0).min(strip_limit);
             let r0_u64 = r0 as u64;
             // SAFETY: every strip offset stays within the buffers validated above; `out_ptr`
-            // reuses `[0..strip * HIDDEN]` in L2 across strips.
+            // reuses `[0..strip * HIDDEN]` in L2 across strips when `strip_limit < rows`.
             unsafe {
-                self.launch_message_gate_out_rows_bf16_raw(
+                Self::launch_message_gate_out_rows_raw(
                     stream,
+                    kernels.out_rows,
                     down_base + r0_u64 * (GATE_RANK as u64) * bf16_sz,
-                    if bias_base != 0 {
-                        bias_base + r0_u64 * (GATE_RANK as u64) * bf16_sz
-                    } else {
-                        0
-                    },
+                    offset_opt(bias_base, r0_u64 * (GATE_RANK as u64) * bf16_sz),
                     forget_ptr,
                     gain_ptr,
-                    h_base + r0_u64 * (h_stride as u64) * bf16_sz,
+                    h_base + r0_u64 * (h_stride as u64) * elem_sz,
                     h_stride,
-                    m_base + r0_u64 * (m_stride as u64) * bf16_sz,
+                    m_base + r0_u64 * (m_stride as u64) * elem_sz,
                     m_stride,
-                    if blocks_base != 0 {
-                        blocks_base + r0_u64 * (HIDDEN as u64) * bf16_sz
-                    } else {
-                        0
-                    },
-                    block_len,
+                    offset_opt(blocks_base, r0_u64 * (HIDDEN as u64) * elem_sz),
+                    block_stride,
                     nb,
-                    if probs_base != 0 {
-                        probs_base + r0_u64 * (probs_stride as u64) * f32_sz
-                    } else {
-                        0
-                    },
+                    offset_opt(probs_base, r0_u64 * (probs_stride as u64) * f32_sz),
                     probs_stride,
                     out_ptr,
                     strip,
                 )?;
             }
+            let Some(ref norm_strip) = norm_strip else {
+                break;
+            };
             let norm_config = LaunchConfig {
                 grid_dim: (u32::try_from(strip).context("too many rows")?, 1, 1),
                 block_dim: (GATE_OUT_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
             let mut norm_args = KernelArgs::default();
-            norm_args
-                .u64(out_ptr)
-                .u64(weight_ptr)
-                .u64(if normed_base != 0 {
-                    normed_base + r0_u64 * (HIDDEN as u64) * bf16_sz
-                } else {
-                    0
-                })
-                .u64(qv_base + r0_u64 * qv_row_bytes)
-                .u64(qs_base + r0_u64 * qs_row_bytes)
-                .u64(if qo_base != 0 {
-                    qo_base + r0_u64 * f32_sz
-                } else {
-                    0
-                })
-                .i32(q_mode)
-                .f32(eps);
-            // SAFETY: all strip pointers stay within buffers validated above.
-            unsafe {
-                norm_args.launch_pdl(
-                    stream,
-                    &self.message_gate_norm_quant_rows_bf16_2304,
-                    norm_config,
-                )?;
+            match *norm_strip {
+                NormStrip::Bf16 {
+                    weight_ptr,
+                    normed_base,
+                } => {
+                    norm_args
+                        .u64(out_ptr)
+                        .u64(weight_ptr)
+                        .u64(normed_base + r0_u64 * (HIDDEN as u64) * bf16_sz)
+                        .f32(eps);
+                    // SAFETY: `out_ptr` holds `strip` rows written just above, `normed_base` holds
+                    // `rows` rows of `HIDDEN`, and only `weight_ptr` is read before `pdl_wait`.
+                    unsafe {
+                        norm_args.launch_pdl(stream, kernels.norm_rows, norm_config)?;
+                    }
+                }
+                NormStrip::Quant {
+                    weight_ptr,
+                    normed_base,
+                    qv_base,
+                    qs_base,
+                    qo_base,
+                    qv_row_bytes,
+                    qs_row_bytes,
+                    q_mode,
+                } => {
+                    norm_args
+                        .u64(out_ptr)
+                        .u64(weight_ptr)
+                        .u64(offset_opt(normed_base, r0_u64 * (HIDDEN as u64) * bf16_sz))
+                        .u64(qv_base + r0_u64 * qv_row_bytes)
+                        .u64(qs_base + r0_u64 * qs_row_bytes)
+                        .u64(offset_opt(qo_base, r0_u64 * f32_sz))
+                        .i32(q_mode)
+                        .f32(eps);
+                    // SAFETY: all strip pointers stay within buffers validated above, and only
+                    // `weight_ptr` is read before `pdl_wait`.
+                    unsafe {
+                        norm_args.launch_pdl(stream, kernels.norm_quant_rows, norm_config)?;
+                    }
+                }
             }
             r0 += strip;
         }
         Ok(())
     }
 
-    /// BF16-state counterpart of [`Self::message_gate_out_rows_3`] for non-invariant prefill,
-    /// tiled in L2-resident [`GATE_STRIP_ROWS`] strips so the 3-slot `gate.out` working set
-    /// stays at 8.85 MB in L2 (reused across strips on sliding layers) instead of 35.4 MB.
+    /// Element-generic implementation of [`Self::message_gate_out_rows_3`] and
+    /// [`Self::message_gate_out_rows_3_bf16`].
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors the batched kernel signature"
@@ -2233,21 +1803,20 @@ impl Misc {
         clippy::similar_names,
         reason = "qv_bases/qs_bases mirror quantized value and scale buffers"
     )]
-    pub fn message_gate_out_rows_3_bf16(
+    pub(crate) fn message_gate_out_rows_3_impl<T: GateState>(
         &self,
         stream: &CudaStream,
         slots: &mut [GateOut3Slot<'_>; GATE_SLOTS],
         down_bias: Option<&[CudaView<'_, bf16>; GATE_SLOTS]>,
-        buffers: &mut GateOut3BuffersBf16<'_>,
-        (m, m_stride): (&impl DeviceIn<bf16>, usize),
-        mix_blocks: Option<&CudaView<'_, bf16>>,
+        buffers: GateOut3BuffersRef<'_, '_, T>,
+        (m, m_stride): (&CudaView<'_, T>, usize),
+        mix_blocks: Option<&CudaView<'_, T>>,
         probs_stride: usize,
         quant_format: Option<QuantFormat>,
         eps: f32,
         rows: usize,
     ) -> anyhow::Result<()> {
         ensure!(rows > 0, "no rows");
-        let m = m.view();
         ensure!(
             m_stride >= HIDDEN
                 && m_stride.is_multiple_of(2)
@@ -2256,27 +1825,7 @@ impl Misc {
             m.len()
         );
         let block_len = rows * HIDDEN;
-        let (blocks_base, nb) = match mix_blocks {
-            Some(blocks) => {
-                ensure!(
-                    !blocks.is_empty() && blocks.len().is_multiple_of(block_len),
-                    "blocks has {} elements, not a positive multiple of {rows} x {HIDDEN}",
-                    blocks.len()
-                );
-                let nb = blocks.len() / block_len;
-                ensure!(
-                    nb <= GATE_MAX_BLOCKS,
-                    "{nb} block states; at most {GATE_MAX_BLOCKS} fit"
-                );
-                ensure!(
-                    probs_stride > nb,
-                    "probs_stride {probs_stride} holds no {} weights",
-                    nb + 1
-                );
-                (blocks.device_ptr(stream).0, nb)
-            }
-            None => (0, 0),
-        };
+        let (blocks_base, nb) = check_mix_blocks(stream, mix_blocks, probs_stride, rows)?;
         let q_mode = match quant_format {
             None => 0,
             Some(fmt @ (QuantFormat::Mxfp8 | QuantFormat::Mxfp8Paired)) => fmt.mode(),
@@ -2285,7 +1834,7 @@ impl Misc {
             }
         };
         let (h_bases, out_bases, h_stride, out_stride, h_shared) = match buffers {
-            GateOut3BuffersBf16::Shared { h, out } => {
+            GateOut3BuffersRef::Shared { h, out } => {
                 check_len("h", h.len(), rows * HIDDEN)?;
                 let hp = h.device_ptr(stream).0;
                 let mut ops = [0u64; GATE_SLOTS];
@@ -2295,10 +1844,10 @@ impl Misc {
                 }
                 ([hp; GATE_SLOTS], ops, HIDDEN, HIDDEN, 1)
             }
-            GateOut3BuffersBf16::InPlace { h_and_out } => {
+            GateOut3BuffersRef::InPlace { h_and_out } => {
                 check_len("h_and_out", h_and_out.len(), rows * GATE_SLOTS * HIDDEN)?;
                 let base = h_and_out.device_ptr_mut(stream).0;
-                let stride_bytes = (HIDDEN * size_of::<bf16>()) as u64;
+                let stride_bytes = (HIDDEN * size_of::<T>()) as u64;
                 let ptrs = [base, base + stride_bytes, base + 2 * stride_bytes];
                 (ptrs, ptrs, GATE_SLOTS * HIDDEN, GATE_SLOTS * HIDDEN, 0)
             }
@@ -2358,25 +1907,20 @@ impl Misc {
             qv_bases[k] = vp;
             qs_bases[k] = sp;
         }
+        let kernels = T::kernels(self);
         let m_base = m.device_ptr(stream).0;
+        let elem_sz = size_of::<T>() as u64;
         let bf16_sz = size_of::<bf16>() as u64;
         let f32_sz = size_of::<f32>() as u64;
+        let qs_row_bytes = mxfp8_scale_row_bytes();
 
         let mut r0 = 0usize;
         while r0 < rows {
-            #[expect(
-                clippy::unnecessary_min_or_max,
-                reason = "GATE_STRIP_ROWS is tunable and currently usize::MAX for full-chunk dispatch"
-            )]
-            let strip = (rows - r0).min(GATE_STRIP_ROWS);
+            let strip = (rows - r0).min(T::STRIP_ROWS);
             let r0_u64 = r0 as u64;
             let mut out_args = GateOut3Args {
-                m: m_base + r0_u64 * (m_stride as u64) * bf16_sz,
-                blocks: if blocks_base != 0 {
-                    blocks_base + r0_u64 * (HIDDEN as u64) * bf16_sz
-                } else {
-                    0
-                },
+                m: m_base + r0_u64 * (m_stride as u64) * elem_sz,
+                blocks: offset_opt(blocks_base, r0_u64 * (HIDDEN as u64) * elem_sz),
                 h_stride: i32::try_from(h_stride)?,
                 m_stride: i32::try_from(m_stride)?,
                 out_stride: i32::try_from(out_stride)?,
@@ -2394,56 +1938,31 @@ impl Misc {
                 ..GateNorm3Args::default()
             };
             for k in 0..GATE_SLOTS {
-                let h_ptr = h_bases[k] + r0_u64 * (h_stride as u64) * bf16_sz;
+                let h_ptr = h_bases[k] + r0_u64 * (h_stride as u64) * elem_sz;
                 // On sliding layers (`h_shared == 1`), reuse `out_bases[k][0..strip * HIDDEN]`
-                // across strips so the same 8.85 MB L2 lines are overwritten in place.
+                // across strips so the same L2 lines are overwritten in place.
                 // On global layers (`h_shared == 0`, in-place), advance with `r0`.
                 let out_ptr = if h_shared != 0 {
                     out_bases[k]
                 } else {
-                    out_bases[k] + r0_u64 * (out_stride as u64) * bf16_sz
+                    out_bases[k] + r0_u64 * (out_stride as u64) * elem_sz
                 };
                 out_args.g[k] = GateOut3KernelSlot {
                     down: down_bases[k] + r0_u64 * (GATE_RANK as u64) * bf16_sz,
                     forget: forget_ptrs[k],
                     gain: gain_ptrs[k],
                     h: h_ptr,
-                    probs: if probs_bases[k] != 0 {
-                        probs_bases[k] + r0_u64 * (probs_stride as u64) * f32_sz
-                    } else {
-                        0
-                    },
+                    probs: offset_opt(probs_bases[k], r0_u64 * (probs_stride as u64) * f32_sz),
                     out: out_ptr,
                 };
-                out_args.down_bias[k] = if bias_bases[k] != 0 {
-                    bias_bases[k] + r0_u64 * (GATE_RANK as u64) * bf16_sz
-                } else {
-                    0
-                };
+                out_args.down_bias[k] =
+                    offset_opt(bias_bases[k], r0_u64 * (GATE_RANK as u64) * bf16_sz);
                 norm_args.g[k] = GateNorm3KernelSlot {
                     out: out_ptr,
                     norm_weight: norm_weight_ptrs[k],
-                    normed: if normed_bases[k] != 0 {
-                        normed_bases[k] + r0_u64 * (HIDDEN as u64) * bf16_sz
-                    } else {
-                        0
-                    },
-                    q_values: if qv_bases[k] != 0 {
-                        qv_bases[k] + r0_u64 * (HIDDEN as u64)
-                    } else {
-                        0
-                    },
-                    q_scales: if qs_bases[k] != 0 {
-                        qs_bases[k]
-                            + r0_u64
-                                * if cfg!(sm89) {
-                                    f32_sz
-                                } else {
-                                    (HIDDEN / 32) as u64
-                                }
-                    } else {
-                        0
-                    },
+                    normed: offset_opt(normed_bases[k], r0_u64 * (HIDDEN as u64) * bf16_sz),
+                    q_values: offset_opt(qv_bases[k], r0_u64 * (HIDDEN as u64)),
+                    q_scales: offset_opt(qs_bases[k], r0_u64 * qs_row_bytes),
                 };
             }
             let out_config = LaunchConfig {
@@ -2455,16 +1974,11 @@ impl Misc {
                 block_dim: (GATE_TILE_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            // SAFETY: `out_args` matches `gate_out3::GateOut3Args` with BF16 pointers validated
-            // above for `strip` rows.
+            // SAFETY: `out_args` matches `gate_out3::GateOut3Args`, all slot buffers are validated
+            // above for `strip` rows, in-place mode updates each thread's own disjoint `(row, d)`
+            // element after reading it, and only `forget`/`gain` weights are read before `pdl_wait()`.
             unsafe {
-                launch_by_value(
-                    stream,
-                    &self.message_gate_out_rows_3_bf16_2304,
-                    out_config,
-                    &out_args,
-                    true,
-                )?;
+                launch_by_value(stream, kernels.out_rows_3, out_config, &out_args, true)?;
             }
             let norm_config = LaunchConfig {
                 grid_dim: (
@@ -2475,19 +1989,263 @@ impl Misc {
                 block_dim: (GATE_OUT_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            // SAFETY: `norm_args` matches `gate_out3::GateNorm3Args` for `strip` rows.
+            // SAFETY: `norm_args` matches `gate_out3::GateNorm3Args` for `strip` rows, and only
+            // `norm_weight` is read before `pdl_wait()`.
             unsafe {
-                launch_by_value(
-                    stream,
-                    &self.message_gate_norm_rows_3_bf16_2304,
-                    norm_config,
-                    &norm_args,
-                    true,
-                )?;
+                launch_by_value(stream, kernels.norm_rows_3, norm_config, &norm_args, true)?;
             }
             r0 += strip;
         }
         Ok(())
+    }
+
+    /// [`Misc::message_gate_out`] for each of the `rows` rows of a chunk: `down`
+    /// `[rows, 64]`, `out` `[rows, 2304]`, and the rows of `h` and `m` `h_stride` and
+    /// `m_stride` elements apart. With `norm` set to `(weight, normed)`, `normed` is
+    /// `[rows, 2304]`. With `mix`, the message is rebuilt from its candidates, `m` being the
+    /// partial one. The products with the down projection run on tensor cores, so results
+    /// differ from a single-row call's by F32 rounding.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
+    pub fn message_gate_out_rows(
+        &self,
+        stream: &CudaStream,
+        down: &impl DeviceIn<bf16>,
+        down_bias: Option<&CudaView<'_, bf16>>,
+        forget: &CudaSlice<bf16>,
+        gain: &CudaSlice<bf16>,
+        (h, h_stride): (&impl DeviceIn<f32>, usize),
+        (m, m_stride): (&impl DeviceIn<f32>, usize),
+        mix: Option<&MessageMix<'_>>,
+        out: &mut impl DeviceOut<f32>,
+        norm: Option<GateNorm<'_>>,
+        eps: f32,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        let norm = match norm {
+            Some((weight, normed)) => GateNormKind::Bf16(weight, normed.view_mut()),
+            None => GateNormKind::None,
+        };
+        let mix = mix.map(|mix| GateMixRef {
+            blocks: &mix.blocks,
+            probs: &mix.probs,
+            probs_stride: mix.probs_stride,
+        });
+        self.message_gate_out_rows_impl::<f32>(
+            stream,
+            &down.view(),
+            down_bias,
+            forget,
+            gain,
+            (&h.view(), h_stride),
+            (&m.view(), m_stride),
+            mix,
+            &mut out.view_mut(),
+            norm,
+            eps,
+            rows,
+        )
+    }
+
+    /// [`Misc::message_gate_out_rows`] whose trailing RMSNorm fuses MXFP8 or NVFP4 activation
+    /// quantization directly from registers into `norm.quant` (and optionally writes BF16
+    /// `norm.normed`). Matches [`Self::message_gate_out_rows`] followed by the standalone
+    /// quantizer bit for bit.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
+    pub fn message_gate_out_rows_quant(
+        &self,
+        stream: &CudaStream,
+        down: &impl DeviceIn<bf16>,
+        down_bias: Option<&CudaView<'_, bf16>>,
+        forget: &CudaSlice<bf16>,
+        gain: &CudaSlice<bf16>,
+        (h, h_stride): (&impl DeviceIn<f32>, usize),
+        (m, m_stride): (&impl DeviceIn<f32>, usize),
+        mix: Option<&MessageMix<'_>>,
+        out: &mut impl DeviceOut<f32>,
+        norm: GateNormQuant<'_>,
+        eps: f32,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        let mix = mix.map(|mix| GateMixRef {
+            blocks: &mix.blocks,
+            probs: &mix.probs,
+            probs_stride: mix.probs_stride,
+        });
+        self.message_gate_out_rows_impl::<f32>(
+            stream,
+            &down.view(),
+            down_bias,
+            forget,
+            gain,
+            (&h.view(), h_stride),
+            (&m.view(), m_stride),
+            mix,
+            &mut out.view_mut(),
+            GateNormKind::Quant(norm),
+            eps,
+            rows,
+        )
+    }
+
+    /// 3-slot batched `message_gate_out_rows` + `message_gate_norm[_quant]_rows` for the
+    /// three attention-side message gates (Q, K, V). Reads shared `blocks` and `m` (and `h`
+    /// on sliding layers) once across all three slots, pins the F32 intermediates in L2 via
+    /// `L2::evict_first` on the inputs, and runs the 3 trailing RMSNorm (+ optional MXFP8)
+    /// passes in one grid `(rows, 3, 1)` launch. Bit-identical to 3 sequential calls of
+    /// [`Self::message_gate_out_rows`] / [`Self::message_gate_out_rows_quant`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the batched kernel signature"
+    )]
+    pub fn message_gate_out_rows_3(
+        &self,
+        stream: &CudaStream,
+        slots: &mut [GateOut3Slot<'_>; GATE_SLOTS],
+        down_bias: Option<&[CudaView<'_, bf16>; GATE_SLOTS]>,
+        buffers: &mut GateOut3Buffers<'_>,
+        (m, m_stride): (&impl DeviceIn<f32>, usize),
+        mix_blocks: Option<&CudaView<'_, f32>>,
+        probs_stride: usize,
+        quant_format: Option<QuantFormat>,
+        eps: f32,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        let buffers = match buffers {
+            GateOut3Buffers::Shared { h, out } => GateOut3BuffersRef::Shared { h, out },
+            GateOut3Buffers::InPlace { h_and_out } => GateOut3BuffersRef::InPlace { h_and_out },
+        };
+        self.message_gate_out_rows_3_impl::<f32>(
+            stream,
+            slots,
+            down_bias,
+            buffers,
+            (&m.view(), m_stride),
+            mix_blocks,
+            probs_stride,
+            quant_format,
+            eps,
+            rows,
+        )
+    }
+
+    /// BF16-state counterpart of [`Self::message_gate_out_rows`] for non-invariant prefill,
+    /// tiled in L2-resident [`GATE_STRIP_ROWS`] strips when `norm` is `Some`.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
+    pub fn message_gate_out_rows_bf16(
+        &self,
+        stream: &CudaStream,
+        down: &impl DeviceIn<bf16>,
+        down_bias: Option<&CudaView<'_, bf16>>,
+        forget: &CudaSlice<bf16>,
+        gain: &CudaSlice<bf16>,
+        (h, h_stride): (&impl DeviceIn<bf16>, usize),
+        (m, m_stride): (&impl DeviceIn<bf16>, usize),
+        mix: Option<&MessageMixBf16<'_>>,
+        out: &mut impl DeviceOut<bf16>,
+        norm: Option<GateNorm<'_>>,
+        eps: f32,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        let norm = match norm {
+            Some((weight, normed)) => GateNormKind::Bf16(weight, normed.view_mut()),
+            None => GateNormKind::None,
+        };
+        let mix = mix.map(|mix| GateMixRef {
+            blocks: &mix.blocks,
+            probs: &mix.probs,
+            probs_stride: mix.probs_stride,
+        });
+        self.message_gate_out_rows_impl::<bf16>(
+            stream,
+            &down.view(),
+            down_bias,
+            forget,
+            gain,
+            (&h.view(), h_stride),
+            (&m.view(), m_stride),
+            mix,
+            &mut out.view_mut(),
+            norm,
+            eps,
+            rows,
+        )
+    }
+
+    /// BF16-state counterpart of [`Self::message_gate_out_rows_quant`] for non-invariant prefill,
+    /// tiled in L2-resident [`GATE_STRIP_ROWS`] strips reusing `[0..strip * 2304]` of `out`.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
+    pub fn message_gate_out_rows_quant_bf16(
+        &self,
+        stream: &CudaStream,
+        down: &impl DeviceIn<bf16>,
+        down_bias: Option<&CudaView<'_, bf16>>,
+        forget: &CudaSlice<bf16>,
+        gain: &CudaSlice<bf16>,
+        (h, h_stride): (&impl DeviceIn<bf16>, usize),
+        (m, m_stride): (&impl DeviceIn<bf16>, usize),
+        mix: Option<&MessageMixBf16<'_>>,
+        out: &mut impl DeviceOut<bf16>,
+        norm: GateNormQuant<'_>,
+        eps: f32,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        let mix = mix.map(|mix| GateMixRef {
+            blocks: &mix.blocks,
+            probs: &mix.probs,
+            probs_stride: mix.probs_stride,
+        });
+        self.message_gate_out_rows_impl::<bf16>(
+            stream,
+            &down.view(),
+            down_bias,
+            forget,
+            gain,
+            (&h.view(), h_stride),
+            (&m.view(), m_stride),
+            mix,
+            &mut out.view_mut(),
+            GateNormKind::Quant(norm),
+            eps,
+            rows,
+        )
+    }
+
+    /// BF16-state counterpart of [`Self::message_gate_out_rows_3`] for non-invariant prefill,
+    /// tiled in L2-resident [`GATE_STRIP_ROWS`] strips so the 3-slot `gate.out` working set
+    /// stays at 8.85 MB in L2 (reused across strips on sliding layers) instead of 35.4 MB.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the batched kernel signature"
+    )]
+    pub fn message_gate_out_rows_3_bf16(
+        &self,
+        stream: &CudaStream,
+        slots: &mut [GateOut3Slot<'_>; GATE_SLOTS],
+        down_bias: Option<&[CudaView<'_, bf16>; GATE_SLOTS]>,
+        buffers: &mut GateOut3BuffersBf16<'_>,
+        (m, m_stride): (&impl DeviceIn<bf16>, usize),
+        mix_blocks: Option<&CudaView<'_, bf16>>,
+        probs_stride: usize,
+        quant_format: Option<QuantFormat>,
+        eps: f32,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        let buffers = match buffers {
+            GateOut3BuffersBf16::Shared { h, out } => GateOut3BuffersRef::Shared { h, out },
+            GateOut3BuffersBf16::InPlace { h_and_out } => GateOut3BuffersRef::InPlace { h_and_out },
+        };
+        self.message_gate_out_rows_3_impl::<bf16>(
+            stream,
+            slots,
+            down_bias,
+            buffers,
+            (&m.view(), m_stride),
+            mix_blocks,
+            probs_stride,
+            quant_format,
+            eps,
+            rows,
+        )
     }
 }
 

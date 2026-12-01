@@ -31,7 +31,7 @@ fn compile_candidate() -> anyhow::Result<Vec<u8>> {
 
     let output =
         PathBuf::from(env::var_os("SIPHON_KERNEL_CHECK_DIR").context("use scripts/kernel-check")?)
-            .join("attention.cubin");
+            .join("attention_decode.cubin");
     let mut command = Command::new(nvcc::path());
     command
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -40,15 +40,15 @@ fn compile_candidate() -> anyhow::Result<Vec<u8>> {
     let status = command
         .arg("-o")
         .arg(&output)
-        .arg("src/ops/attention/attention.cu")
+        .arg("src/ops/attention/attention_decode.cu")
         .status()
         .context("launching nvcc (run the tool through Pixi)")?;
     ensure!(
         status.success(),
-        "attention.cu compilation failed: {status}"
+        "attention_decode.cu compilation failed: {status}"
     );
     eprintln!(
-        "attention.cu {arch}, cluster16={cluster}, fast_math={fast_math}: compiled in {:.2} s",
+        "attention_decode.cu {arch}, cluster16={cluster}, fast_math={fast_math}: compiled in {:.2} s",
         start.elapsed().as_secs_f64()
     );
     fs::read(output).context("reading candidate cubin")

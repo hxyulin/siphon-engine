@@ -20,18 +20,13 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
-use cudarc::driver::{
-    CudaEvent, CudaSlice, CudaStream, CudaView, DevicePtr as _,
-    sys::{CUgraphInstantiate_flags, CUstreamCaptureMode},
-};
+use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, CudaView, DevicePtr as _};
 use half::bf16;
 use siphon::tree::SpecTree;
 
-use super::{
-    Model, PrefillLogits, Sampling, StepGraph, VisitState, prefill::PrefillScratch, zeros,
-};
+use super::{Model, PrefillLogits, Sampling, VisitState, prefill::PrefillScratch, zeros};
 use crate::{
-    gpu::{PinnedBuf, sync_event},
+    gpu::{PinnedBuf, capture_graph, sync_event},
     ops::{
         attention::KvData,
         sample::SampleBuffers,
@@ -804,22 +799,13 @@ impl Model {
 
     /// Replays the verify graph of `m` rows, capturing it first if needed.
     fn launch_verify(&mut self, m: usize, start: usize) -> anyhow::Result<()> {
-        if self.verify_graphs[m - 1].is_none() {
+        if !self.graphs.verify.contains_key(&m) {
             let stream = Arc::clone(&self.ctx.stream);
-            stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let enqueued = self.enqueue_verify(m, start);
-            // End the capture even when enqueueing failed, so the stream is usable again.
-            let graph = stream.end_capture(CUgraphInstantiate_flags(0));
-            enqueued.context("capturing the verify pass")?;
-            let graph = graph?.context("the verify capture recorded no work")?;
-            graph.upload()?;
-            self.verify_graphs[m - 1] = Some(StepGraph(graph));
+            let graph =
+                capture_graph(&stream, "the verify pass", || self.enqueue_verify(m, start))?;
+            self.graphs.verify.insert(m, graph);
         }
-        let graph = self.verify_graphs[m - 1]
-            .as_ref()
-            .context("the verify graph is missing")?;
-        graph.0.launch()?;
-        Ok(())
+        self.graphs.verify.launch(&m)
     }
 
     fn enqueue_verify(&mut self, m: usize, start: usize) -> anyhow::Result<()> {
@@ -1144,20 +1130,13 @@ impl Model {
 
     /// Replays the tree-verify CUDA graph for `m` nodes, capturing it first if needed.
     fn launch_verify_tree(&mut self, m: usize, start: usize) -> anyhow::Result<()> {
-        if self.verify_tree_graphs[m - 1].is_none() {
+        if !self.graphs.verify_tree.contains_key(&m) {
             let stream = Arc::clone(&self.ctx.stream);
-            stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let enqueued = self.enqueue_verify(m, start);
-            let graph = stream.end_capture(CUgraphInstantiate_flags(0));
-            enqueued.context("capturing the tree verify pass")?;
-            let graph = graph?.context("the tree verify capture recorded no work")?;
-            graph.upload()?;
-            self.verify_tree_graphs[m - 1] = Some(StepGraph(graph));
+            let graph = capture_graph(&stream, "the tree verify pass", || {
+                self.enqueue_verify(m, start)
+            })?;
+            self.graphs.verify_tree.insert(m, graph);
         }
-        let graph = self.verify_tree_graphs[m - 1]
-            .as_ref()
-            .context("the tree verify graph is missing")?;
-        graph.0.launch()?;
-        Ok(())
+        self.graphs.verify_tree.launch(&m)
     }
 }

@@ -30,14 +30,13 @@ use std::{path::Path, sync::Arc};
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
     CudaEvent, CudaGraph, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _,
-    sys::{CUgraphInstantiate_flags, CUstreamCaptureMode},
 };
 use half::bf16;
 use siphon::TextConfig;
 
 use crate::{
     DeviceIn,
-    gpu::{PinnedBuf, ScratchPool, sync_event},
+    gpu::{PinnedBuf, ScratchPool, capture_graph, sync_event},
     model::{DeviceSpan, GlobalKv},
     ops::spec::TapLayout,
     ops::{
@@ -2617,13 +2616,9 @@ impl Draft {
         self.sync_shortlist(stream)?;
         let lm_head = shared.lm_head.device_ptr(stream).0;
         if self.graphs[steps - 1].is_none() {
-            stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let enqueued = self.run_round(stream, linear, shared, steps);
-            // End the capture even when enqueueing failed, so the stream is usable again.
-            let graph = stream.end_capture(CUgraphInstantiate_flags(0));
-            enqueued?;
-            let graph = graph?.context("the round capture recorded no work")?;
-            graph.upload()?;
+            let graph = capture_graph(stream, "the draft round", || {
+                self.run_round(stream, linear, shared, steps)
+            })?;
             self.graphs[steps - 1] = Some(RoundGraph { graph, lm_head });
         }
         let round = self.graphs[steps - 1]

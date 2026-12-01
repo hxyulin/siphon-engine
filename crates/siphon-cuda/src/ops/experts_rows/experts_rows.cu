@@ -53,16 +53,11 @@
 namespace {
 
 constexpr int kSingleMaxRows = 8;
-constexpr int kMaxRows = 32;
-constexpr int kMaxPairs = kMaxRows * 8;
 constexpr int kWideMaxRows = 512;
 constexpr int kWideMaxPairs = kWideMaxRows * 8;
 constexpr int kExperts = 128;
 // Warps per block; each runs its own tasks.
 constexpr int kWarps = 4;
-// Pairs each thread groups, and the warps of 32 pairs, for `m = 9..32`.
-constexpr int kPairChunks = kMaxPairs / (kWarps * 32);
-constexpr int kPairWarps = kMaxPairs / 32;
 // Bytes of each weight row per stage: 128, or 64 for NVFP4's w2, whose rows are 576 bytes.
 constexpr int kStageBytes = 128;
 constexpr int kK13 = 2304;
@@ -72,7 +67,6 @@ constexpr int kN2 = 2304;
 // 16-row tiles of either projection.
 constexpr int kTiles = 144;
 static_assert(kTiles * 16 == kN13 && kTiles * 16 == kN2, "whole tiles");
-static_assert(kPairChunks * kWarps * 32 == kMaxPairs, "threads cover the pairs");
 static_assert(kWarps * 32 == kExperts, "a thread per expert ordinal");
 static_assert(kSingleMaxRows * 8 <= 2 * 32, "single-group pairs fit in two warps");
 // `F8E4M3_MAX * F4E2M1_MAX` in MLX's `inv_scale_enc`.
@@ -1644,199 +1638,7 @@ __device__ __forceinline__ void expert_mlp_rows(
     }
 }
 
-// Tier 2 (`m = 9..32`): deterministic inline shared-memory grouping into 8-pair column
-// groups so sibling groups of one tile run on neighboring warps, using the same zero-smem
-// warp-shuffle coalesced stores and L2::evict_first streaming policy.
-template <bool kFp4, int kRing, bool kScale4 = false>
-__device__ __forceinline__ void expert_mlp_rows_multi(
-    const __nv_bfloat16* x, const int32_t* indices, int m, const uint8_t* w13, const uint8_t* s13,
-    const uint8_t* s13_base, const float* g13, const uint8_t* w2, const uint8_t* s2,
-    const uint8_t* s2_base, const float* g2, __nv_bfloat16* act, __nv_bfloat16* out,
-    float gate_softcap, float up_softcap, uint32_t* sync, uint4* ring_all) {
-    using G13 = Geometry<kFp4, kK13, kScale4>;
-    using G2 = Geometry<kFp4, kK2, kScale4>;
-    __shared__ uint8_t warp_count[kPairWarps][kExperts];
-    __shared__ uint8_t expert_id[kExperts];
-    __shared__ uint8_t expert_count[kExperts];
-    __shared__ uint16_t pstart[kExperts + 1];
-    __shared__ uint16_t vstart[kExperts + 1];
-    __shared__ uint16_t pstart_of_e[kExperts];
-    __shared__ uint8_t pair_list[kMaxPairs];
-    __shared__ int warp_sums[3][kWarps];
-    __shared__ int distinct_s;
-
-    const int tid = threadIdx.x;
-    const int lane = tid % 32;
-    const int warp = tid / 32;
-    const int g = lane / 4;
-    const int t = lane % 4;
-    const int pairs = m * 8;
-    const int pair_warps = (pairs + 31) / 32;
-    const unsigned below = (1u << lane) - 1;
-
-    // Zero warp_count before waiting on the router so it overlaps PDL startup.
-#pragma unroll
-    for (int i = 0; i < kPairWarps; ++i) {
-        warp_count[i][tid] = 0;
-    }
-
-    pdl_wait();
-    pdl_trigger();
-    const int pe0 = tid < pairs ? indices[tid] : -1;
-    const int pe1 = (tid + 128) < pairs ? indices[tid + 128] : -1;
-    __syncthreads();
-
-    const unsigned same0 = __match_any_sync(0xffffffffu, pe0);
-    if (pe0 >= 0 && (same0 & below) == 0) {
-        warp_count[warp][pe0] = uint8_t(__popc(same0));
-    }
-    unsigned same1 = 0;
-    if (pairs > 128) {
-        same1 = __match_any_sync(0xffffffffu, pe1);
-        if (pe1 >= 0 && (same1 & below) == 0) {
-            warp_count[kWarps + warp][pe1] = uint8_t(__popc(same1));
-        }
-    }
-    __syncthreads();
-
-    // Thread `tid` owns expert `e = tid`: sum its pair count across active pair warps and
-    // run one combined prefix scan for ordinal, group offset, and pair offset.
-    int cnt_e = 0;
-    for (int i = 0; i < pair_warps; ++i) {
-        cnt_e += int(warp_count[i][tid]);
-    }
-    const int act_e = cnt_e > 0 ? 1 : 0;
-    const int grp_e = (cnt_e + 7) >> 3;
-    int act_inc = act_e;
-    int grp_inc = grp_e;
-    int cnt_inc = cnt_e;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-        const int va = __shfl_up_sync(0xffffffffu, act_inc, o);
-        const int vg = __shfl_up_sync(0xffffffffu, grp_inc, o);
-        const int vc = __shfl_up_sync(0xffffffffu, cnt_inc, o);
-        act_inc += lane >= o ? va : 0;
-        grp_inc += lane >= o ? vg : 0;
-        cnt_inc += lane >= o ? vc : 0;
-    }
-    if (lane == 31) {
-        warp_sums[0][warp] = act_inc;
-        warp_sums[1][warp] = grp_inc;
-        warp_sums[2][warp] = cnt_inc;
-    }
-    __syncthreads();
-
-    for (int w = 0; w < warp; ++w) {
-        act_inc += warp_sums[0][w];
-        grp_inc += warp_sums[1][w];
-        cnt_inc += warp_sums[2][w];
-    }
-    if (act_e) {
-        const int ord = act_inc - 1;
-        const int p0 = cnt_inc - cnt_e;
-        expert_id[ord] = uint8_t(tid);
-        expert_count[ord] = uint8_t(cnt_e);
-        vstart[ord] = uint16_t(grp_inc - grp_e);
-        pstart[ord] = uint16_t(p0);
-        pstart_of_e[tid] = uint16_t(p0);
-    }
-    if (tid == kExperts - 1) {
-        distinct_s = act_inc;
-        vstart[act_inc] = uint16_t(grp_inc);
-        pstart[act_inc] = uint16_t(cnt_inc);
-    }
-    __syncthreads();
-
-    // Deterministic pair scatter in ascending pair order (identical across all CTAs so every
-    // column group maps to the same pairs in w13 and w2).
-    if (pe0 >= 0) {
-        int col = __popc(same0 & below);
-        for (int i = 0; i < warp; ++i) {
-            col += int(warp_count[i][pe0]);
-        }
-        pair_list[int(pstart_of_e[pe0]) + col] = uint8_t(tid);
-    }
-    if (pairs > 128 && pe1 >= 0) {
-        int col = __popc(same1 & below);
-        for (int i = 0; i < kWarps + warp; ++i) {
-            col += int(warp_count[i][pe1]);
-        }
-        pair_list[int(pstart_of_e[pe1]) + col] = uint8_t(128 + tid);
-    }
-    __syncthreads();
-
-    const int distinct = distinct_s;
-    const int groups_total = int(vstart[distinct]);
-    const uint64_t policy = evict_first_policy();
-    uint4* const ring = ring_all + warp * warp_ring_vecs<kScale4, kRing>();
-    const int tasks13 = groups_total * kTiles;
-    const int tasks = 2 * tasks13;
-    const int warps = gridDim.x * kWarps;
-
-    for (int task = blockIdx.x * kWarps + warp; task < tasks; task += warps) {
-        const bool up_proj = task < tasks13;
-        const int flat = up_proj ? task : task - tasks13;
-        int lo = 0;
-        int hi = distinct - 1;
-        while (lo < hi) {
-            const int mid = (lo + hi + 1) / 2;
-            if (int(vstart[mid]) * kTiles <= flat) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        const int ordinal = lo;
-        const int groups = int(vstart[lo + 1]) - int(vstart[lo]);
-        const int local = flat - int(vstart[lo]) * kTiles;
-        const int row0 = (local / groups) * 16;
-        const int group = int(vstart[lo]) + local % groups;
-        const int e = int(expert_id[ordinal]);
-        const int col0 = 8 * (group - int(vstart[ordinal]));
-        const uint8_t* const pairs_of = &pair_list[int(pstart[ordinal]) + col0];
-        const int count = min(int(expert_count[ordinal]) - col0, 8);
-        const int mine = g < count ? int(pairs_of[g]) : -1;
-        float acc[4] = {0.f, 0.f, 0.f, 0.f};
-        if (up_proj) {
-            tile_product<kFp4, kK13, kRing, kScale4>(
-                w13 + size_t(e) * kN13 * G13::kRowBytes,
-                s13 + size_t(e) * kN13 * G13::kRowScaleBytes,
-                kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0,
-                mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc, [] {});
-            const float scale = kFp4 ? __fdiv_rn(g13[e], kNvfp4ScaleEnc) : 1.f;
-            store_act_single_t(acc, scale, count, pairs_of, row0, gate_softcap, up_softcap, act,
-                               lane, g, t, &sync[1 + group]);
-        } else {
-            const uint8_t* const w2e = w2 + size_t(e) * kN2 * G2::kRowBytes;
-            tile_product<kFp4, kK2, kRing, kScale4>(
-                w2e, s2 + size_t(e) * kN2 * G2::kRowScaleBytes,
-                kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0,
-                mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc,
-                [&] { wait_sync_tiles(&sync[1 + group], lane); });
-            const float scale = kFp4 ? __fdiv_rn(g2[e], kNvfp4ScaleEnc) : 1.f;
-            store_out_single_t(acc, scale, count, pairs_of, row0, out, g, t);
-        }
-    }
-
-    __syncthreads();
-    if (warp == 0) {
-        int last = 0;
-        if (lane == 0) {
-            last = atomicAdd(&sync[0], 1u) == gridDim.x - 1 ? 1 : 0;
-        }
-        if (__shfl_sync(0xffffffffu, last, 0)) {
-            for (int i = lane; i < groups_total; i += 32) {
-                sync[1 + i] = 0;
-            }
-            __syncwarp();
-            if (lane == 0) {
-                sync[0] = 0;
-            }
-        }
-    }
-}
-
-// Grouped routing metadata written once by `expert_group_rows` for calls with m > 32
+// Grouped routing metadata written once by `expert_group_rows` for calls with m > 8
 // (up to kWideMaxRows = 256 rows, 2048 pairs), stored in global memory right after the
 // sync counters and read from L2 by every block of `expert_mlp_rows_wide`.
 //
@@ -2282,30 +2084,6 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32)
             s2_base, g2, gpu_experts, act, out, gate_softcap, up_softcap, sync, ring);             \
     }
 
-#define EXPERT_MLP_ROWS_MULTI(name, fp4, RING, MIN_BLOCKS)                                         \
-    extern "C" __global__ void __launch_bounds__(kWarps * 32, MIN_BLOCKS)                          \
-        name(const __nv_bfloat16* x, const int32_t* indices, int m, const uint8_t* w13,            \
-             const uint8_t* s13, const float* g13, const uint8_t* w2, const uint8_t* s2,           \
-             const float* g2, __nv_bfloat16* act, __nv_bfloat16* out, float gate_softcap,          \
-             float up_softcap, uint32_t* sync) {                                                   \
-        extern __shared__ uint4 ring[];                                                            \
-        expert_mlp_rows_multi<fp4, RING, false>(x, indices, m, w13, s13, nullptr, g13, w2, s2,     \
-                                                nullptr, g2, act, out, gate_softcap, up_softcap,   \
-                                                sync, ring);                                       \
-    }
-
-#define EXPERT_MLP_ROWS_MULTI_S4(name, RING, MIN_BLOCKS)                                           \
-    extern "C" __global__ void __launch_bounds__(kWarps * 32, MIN_BLOCKS)                          \
-        name(const __nv_bfloat16* x, const int32_t* indices, int m, const uint8_t* w13,            \
-             const uint8_t* s13, const uint8_t* s13_base, const float* g13, const uint8_t* w2,     \
-             const uint8_t* s2, const uint8_t* s2_base, const float* g2, __nv_bfloat16* act,       \
-             __nv_bfloat16* out, float gate_softcap, float up_softcap, uint32_t* sync) {           \
-        extern __shared__ uint4 ring[];                                                            \
-        expert_mlp_rows_multi<true, RING, true>(x, indices, m, w13, s13, s13_base, g13, w2, s2,    \
-                                                s2_base, g2, act, out, gate_softcap, up_softcap,   \
-                                                sync, ring);                                       \
-    }
-
 #define EXPERT_MLP_ROWS_WIDE(name, fp4, RING, MIN_BLOCKS)                                          \
     extern "C" __global__ void __launch_bounds__(kWarps * 32, MIN_BLOCKS)                          \
         name(const __nv_bfloat16* x, int m, const uint8_t* w13, const uint8_t* s13,                \
@@ -2393,9 +2171,6 @@ EXPERT_MLP_ROWS_SPLIT_S4(expert_mlp_rows_split_nvfp4_s4)
 EXPERT_MLP_ROWS_WIDE_SPLIT(expert_mlp_rows_wide_split_nvfp4, true)
 EXPERT_MLP_ROWS_WIDE_SPLIT(expert_mlp_rows_wide_split_mxfp8, false)
 EXPERT_MLP_ROWS_WIDE_SPLIT_S4(expert_mlp_rows_wide_split_nvfp4_s4)
-EXPERT_MLP_ROWS_MULTI(expert_mlp_rows_multi_nvfp4_3, true, 3, 3)
-EXPERT_MLP_ROWS_MULTI(expert_mlp_rows_multi_mxfp8_3, false, 3, 3)
-EXPERT_MLP_ROWS_MULTI_S4(expert_mlp_rows_multi_nvfp4_s4_3, 3, 3)
 #if SIPHON_SM89
 // On sm_89, software E2M1 decode uses more registers than sm_120a's hardware converter, so
 // wide NVFP4 targets 3 CTAs/SM (168 regs, 0 spills) and wide64 NVFP4 targets 2 CTAs/SM
@@ -2406,7 +2181,6 @@ EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_nvfp4_3, true, 3, 2)
 EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_mxfp8_3, false, 3, 3)
 EXPERT_MLP_ROWS_WIDE64_S4(expert_mlp_rows_wide64_nvfp4_s4_3, 3, 2)
 EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_3, 3, 3)
-EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_4, 4, 2)
 #else
 // On sm_120a with SMEM scale rings (27.6-29.2 KiB/block), SMEM fits 3 CTAs/SM (168-reg
 // budget), which also eliminates `wide_nvfp4_s4_3`'s 16 B stack spill under MIN_BLOCKS=4.
@@ -2416,7 +2190,6 @@ EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_nvfp4_3, true, 3, 3)
 EXPERT_MLP_ROWS_WIDE64(expert_mlp_rows_wide64_mxfp8_3, false, 3, 3)
 EXPERT_MLP_ROWS_WIDE64_S4(expert_mlp_rows_wide64_nvfp4_s4_3, 3, 3)
 EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_3, 3, 3)
-EXPERT_MLP_ROWS_WIDE_S4(expert_mlp_rows_wide_nvfp4_s4_4, 4, 2)
 #endif
 
 namespace {
@@ -3331,188 +3104,6 @@ extern "C" __global__ void __launch_bounds__(kWarps * 32, 2)
                                      w13_hi2_host, s13_host, w2_lo4, w2_hi2, s2, w2_lo4_host,
                                      w2_hi2_host, s2_host, gpu_experts, act, out, gate_softcap,
                                      up_softcap, sync, ring_all);
-}
-
-extern "C" __global__ void __launch_bounds__(kWarps * 32, 2)
-    expert_mlp_rows_multi_mxfp6_3(const __nv_bfloat16* x, const int32_t* indices, int m,
-                                  const uint8_t* w13_lo4, const uint8_t* w13_hi2,
-                                  const uint8_t* s13, const uint8_t* w2_lo4, const uint8_t* w2_hi2,
-                                  const uint8_t* s2, __nv_bfloat16* act, __nv_bfloat16* out,
-                                  float gate_softcap, float up_softcap, uint32_t* sync) {
-    using G13 = GeometryMxfp6<kK13>;
-    using G2 = GeometryMxfp6<kK2>;
-    constexpr int kRing = 3;
-    extern __shared__ uint4 ring_all[];
-    __shared__ uint8_t warp_count[kPairWarps][kExperts];
-    __shared__ uint8_t expert_id[kExperts];
-    __shared__ uint8_t expert_count[kExperts];
-    __shared__ uint16_t pstart[kExperts + 1];
-    __shared__ uint16_t vstart[kExperts + 1];
-    __shared__ uint16_t pstart_of_e[kExperts];
-    __shared__ uint8_t pair_list[kMaxPairs];
-    __shared__ int warp_sums[3][kWarps];
-    __shared__ int distinct_s;
-
-    const int tid = threadIdx.x;
-    const int lane = tid % 32;
-    const int warp = tid / 32;
-    const int g = lane / 4;
-    const int t = lane % 4;
-    const int pairs = m * 8;
-    const int pair_warps = (pairs + 31) / 32;
-    const unsigned below = (1u << lane) - 1;
-
-#pragma unroll
-    for (int i = 0; i < kPairWarps; ++i) {
-        warp_count[i][tid] = 0;
-    }
-    pdl_wait();
-    pdl_trigger();
-    const int pe0 = tid < pairs ? indices[tid] : -1;
-    const int pe1 = (tid + 128) < pairs ? indices[tid + 128] : -1;
-    __syncthreads();
-
-    const unsigned same0 = __match_any_sync(0xffffffffu, pe0);
-    if (pe0 >= 0 && (same0 & below) == 0) {
-        warp_count[warp][pe0] = uint8_t(__popc(same0));
-    }
-    unsigned same1 = 0;
-    if (pairs > 128) {
-        same1 = __match_any_sync(0xffffffffu, pe1);
-        if (pe1 >= 0 && (same1 & below) == 0) {
-            warp_count[kWarps + warp][pe1] = uint8_t(__popc(same1));
-        }
-    }
-    __syncthreads();
-
-    int cnt_e = 0;
-    for (int i = 0; i < pair_warps; ++i) {
-        cnt_e += int(warp_count[i][tid]);
-    }
-    const int act_e = cnt_e > 0 ? 1 : 0;
-    const int grp_e = (cnt_e + 7) >> 3;
-    int act_inc = act_e;
-    int grp_inc = grp_e;
-    int cnt_inc = cnt_e;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-        const int va = __shfl_up_sync(0xffffffffu, act_inc, o);
-        const int vg = __shfl_up_sync(0xffffffffu, grp_inc, o);
-        const int vc = __shfl_up_sync(0xffffffffu, cnt_inc, o);
-        act_inc += lane >= o ? va : 0;
-        grp_inc += lane >= o ? vg : 0;
-        cnt_inc += lane >= o ? vc : 0;
-    }
-    if (lane == 31) {
-        warp_sums[0][warp] = act_inc;
-        warp_sums[1][warp] = grp_inc;
-        warp_sums[2][warp] = cnt_inc;
-    }
-    __syncthreads();
-    for (int w = 0; w < warp; ++w) {
-        act_inc += warp_sums[0][w];
-        grp_inc += warp_sums[1][w];
-        cnt_inc += warp_sums[2][w];
-    }
-    if (act_e) {
-        const int ord = act_inc - 1;
-        const int p0 = cnt_inc - cnt_e;
-        expert_id[ord] = uint8_t(tid);
-        expert_count[ord] = uint8_t(cnt_e);
-        vstart[ord] = uint16_t(grp_inc - grp_e);
-        pstart[ord] = uint16_t(p0);
-        pstart_of_e[tid] = uint16_t(p0);
-    }
-    if (tid == kExperts - 1) {
-        distinct_s = act_inc;
-        vstart[act_inc] = uint16_t(grp_inc);
-        pstart[act_inc] = uint16_t(cnt_inc);
-    }
-    __syncthreads();
-
-    if (pe0 >= 0) {
-        int col = __popc(same0 & below);
-        for (int i = 0; i < warp; ++i) {
-            col += int(warp_count[i][pe0]);
-        }
-        pair_list[int(pstart_of_e[pe0]) + col] = uint8_t(tid);
-    }
-    if (pairs > 128 && pe1 >= 0) {
-        int col = __popc(same1 & below);
-        for (int i = 0; i < kWarps + warp; ++i) {
-            col += int(warp_count[i][pe1]);
-        }
-        pair_list[int(pstart_of_e[pe1]) + col] = uint8_t(128 + tid);
-    }
-    __syncthreads();
-
-    const int distinct = distinct_s;
-    const int groups_total = int(vstart[distinct]);
-    const uint64_t policy = evict_first_policy();
-    uint4* const ring = ring_all + warp * kRing * kMxfp6SlotVecs;
-    const int tasks13 = groups_total * kTiles;
-    const int tasks = 2 * tasks13;
-    const int warps = gridDim.x * kWarps;
-
-    for (int task = blockIdx.x * kWarps + warp; task < tasks; task += warps) {
-        const bool up_proj = task < tasks13;
-        const int flat = up_proj ? task : task - tasks13;
-        int lo = 0;
-        int hi = distinct - 1;
-        while (lo < hi) {
-            const int mid = (lo + hi + 1) / 2;
-            if (int(vstart[mid]) * kTiles <= flat) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        const int ordinal = lo;
-        const int groups = int(vstart[lo + 1]) - int(vstart[lo]);
-        const int local = flat - int(vstart[lo]) * kTiles;
-        const int row0 = (local / groups) * 16;
-        const int group = int(vstart[lo]) + local % groups;
-        const int e = int(expert_id[ordinal]);
-        const int col0 = 8 * (group - int(vstart[ordinal]));
-        const uint8_t* const pairs_of = &pair_list[int(pstart[ordinal]) + col0];
-        const int count = min(int(expert_count[ordinal]) - col0, 8);
-        const int mine = g < count ? int(pairs_of[g]) : -1;
-        float acc[4] = {0.f, 0.f, 0.f, 0.f};
-        if (up_proj) {
-            tile_product_mxfp6<kK13, kRing>(
-                w13_lo4 + size_t(e) * kN13 * G13::kRowLo4Bytes,
-                w13_hi2 + size_t(e) * kN13 * G13::kRowHi2Bytes,
-                s13 + size_t(e) * kN13 * G13::kRowScaleBytes, row0,
-                mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc, [] {});
-            store_act_single(acc, 1.f, count, pairs_of, row0, gate_softcap, up_softcap, act, lane,
-                             g, t, &sync[1 + group]);
-        } else {
-            tile_product_mxfp6<kK2, kRing>(
-                w2_lo4 + size_t(e) * kN2 * G2::kRowLo4Bytes,
-                w2_hi2 + size_t(e) * kN2 * G2::kRowHi2Bytes,
-                s2 + size_t(e) * kN2 * G2::kRowScaleBytes, row0,
-                mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc,
-                [&] { wait_sync_tiles(&sync[1 + group], lane); });
-            store_out_single(acc, 1.f, count, pairs_of, row0, out, g, t);
-        }
-    }
-
-    __syncthreads();
-    if (warp == 0) {
-        int last = 0;
-        if (lane == 0) {
-            last = atomicAdd(&sync[0], 1u) == gridDim.x - 1 ? 1 : 0;
-        }
-        if (__shfl_sync(0xffffffffu, last, 0)) {
-            for (int i = lane; i < groups_total; i += 32) {
-                sync[1 + i] = 0;
-            }
-            __syncwarp();
-            if (lane == 0) {
-                sync[0] = 0;
-            }
-        }
-    }
 }
 
 extern "C" __global__ void __launch_bounds__(kWarps * 32)

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaStream, LaunchConfig,
+    CudaContext, CudaFunction, CudaStream, CudaView, CudaViewMut, LaunchConfig,
     sys::{CUdevice_attribute, CUfunction_attribute},
 };
 use half::bf16;
@@ -23,16 +23,15 @@ use half::bf16;
 use crate::{
     DeviceIn, DeviceOut,
     gpu::{Cubins, KernelArgs, cubin},
-    ops::experts::{
-        ExpertFormat, ExpertWeights, SplitExpertFormat, SplitExpertWeights, push_split_weight_args,
+    ops::{
+        experts::{ExpertWeights, SplitExpertWeights, push_split_weight_args, push_weight_args},
+        set_max_dynamic_smem,
     },
 };
 
 /// Most rows one call takes.
 pub const MAX_ROWS: usize = 512;
 /// Most rows the 8-pair single-group inline kernel takes (`kSingleMaxRows` in the kernel).
-const SINGLE_MAX_ROWS: usize = 8;
-/// Most rows the single-kernel shared-memory path takes (`kMaxRows` in the kernel).
 const INLINE_MAX_ROWS: usize = 8;
 /// `u32` words of `ExpertRowsMeta`'s fixed header (`offsetof(ExpertRowsMeta, pair_list) / 4`).
 const META_HEADER_U32: usize = 2056 / 4;
@@ -71,6 +70,15 @@ const fn smem_s4(ring: usize) -> usize {
 const fn smem_mxfp6(ring: usize) -> usize {
     WARPS * ring * 16 * (128 + 64 + 16)
 }
+/// Dynamic shared memory per block by format index (`0 = nvfp4`, `1 = mxfp8`, `2 = nvfp4_s4`,
+/// `3 = mxfp6`) and ring depth.
+const fn smem_for(format: usize, ring: usize) -> usize {
+    match format {
+        2 => smem_s4(ring),
+        3 => smem_mxfp6(ring),
+        _ => smem(ring),
+    }
+}
 
 /// CUDA entry points for multi-row mixture-of-experts blocks.
 #[derive(Debug)]
@@ -79,11 +87,7 @@ pub struct ExpertsRows {
     kernels: [[CudaFunction; 3]; 2],
     /// Blocks of each single-group kernel that fit on the GPU at once.
     blocks: [[usize; 3]; 2],
-    /// Inline multi-group 8-pair MLP kernels (`9 <= m <= 32`).
-    multi_kernels: [CudaFunction; 3],
-    /// Blocks of each multi-group kernel that fit on the GPU at once.
-    multi_blocks: [usize; 3],
-    /// 1-block grouping kernel for `m > 32`.
+    /// 1-block grouping kernel for `m > 8`.
     group: CudaFunction,
     /// Resident wide MLP kernels (`m = 9..=32`, 32 pairs/chunk).
     wide_kernels: [CudaFunction; 3],
@@ -93,11 +97,9 @@ pub struct ExpertsRows {
     wide64_kernels: [CudaFunction; 3],
     /// Blocks of each wide64 kernel that fit on the GPU at once.
     wide64_blocks: [usize; 3],
-    /// MXFP6 E2M3 single-group (`m <= 8`), multi-group (`9..=32`), and wide (`> 32`) kernels.
+    /// MXFP6 E2M3 single-group (`m <= 8`) and wide (`> 8`) kernels.
     mxfp6_kernel: CudaFunction,
     mxfp6_blocks: usize,
-    mxfp6_multi: CudaFunction,
-    mxfp6_multi_blocks: usize,
     mxfp6_wide: CudaFunction,
     mxfp6_wide_blocks: usize,
     /// Split/offloaded single-group (`m <= 8`) and wide (`m > 8`) kernels using `ld.global`
@@ -145,10 +147,7 @@ impl ExpertsRows {
         )?;
         let load = |name: &str, smem: usize| -> anyhow::Result<(CudaFunction, usize)> {
             let function = module.load_function(name)?;
-            function.set_attribute(
-                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                i32::try_from(smem)?,
-            )?;
+            set_max_dynamic_smem(&function, smem)?;
             if smem > 20_480 {
                 // On 100 KiB SMEM/SM GPUs (sm_89 and sm_120a, 64 KiB default carveout), prefer
                 // 100% SMEM carveout so 27-29 KiB/CTA kernels run 3 CTAs/SM without carveout
@@ -179,12 +178,6 @@ impl ExpertsRows {
         };
         let (shallow, shallow_blocks) = load_ring(RINGS[0])?;
         let (deep, deep_blocks) = load_ring(RINGS[1])?;
-        let (multi_nvfp4, multi_nvfp4_blocks) =
-            load("expert_mlp_rows_multi_nvfp4_3", smem(RINGS[0]))?;
-        let (multi_mxfp8, multi_mxfp8_blocks) =
-            load("expert_mlp_rows_multi_mxfp8_3", smem(RINGS[0]))?;
-        let (multi_nvfp4_s4, multi_nvfp4_s4_blocks) =
-            load("expert_mlp_rows_multi_nvfp4_s4_3", smem_s4(RINGS[0]))?;
         let group = module.load_function("expert_group_rows")?;
         let (wide_nvfp4, wide_nvfp4_blocks) = load("expert_mlp_rows_wide_nvfp4_3", smem(RINGS[0]))?;
         let (wide_mxfp8, wide_mxfp8_blocks) = load("expert_mlp_rows_wide_mxfp8_3", smem(RINGS[0]))?;
@@ -197,8 +190,6 @@ impl ExpertsRows {
         let (wide_nvfp4_s4, wide_nvfp4_s4_blocks) =
             load("expert_mlp_rows_wide_nvfp4_s4_3", smem_s4(RINGS[0]))?;
         let (mxfp6_kernel, mxfp6_blocks) = load("expert_mlp_rows_mxfp6_3", smem_mxfp6(RINGS[0]))?;
-        let (mxfp6_multi, mxfp6_multi_blocks) =
-            load("expert_mlp_rows_multi_mxfp6_3", smem_mxfp6(RINGS[0]))?;
         let (mxfp6_wide, mxfp6_wide_blocks) =
             load("expert_mlp_rows_wide_mxfp6_3", smem_mxfp6(RINGS[0]))?;
         let (split_nvfp4, split_nvfp4_blocks) =
@@ -220,12 +211,6 @@ impl ExpertsRows {
         Ok(Self {
             kernels: [shallow, deep],
             blocks: [shallow_blocks, deep_blocks],
-            multi_kernels: [multi_nvfp4, multi_mxfp8, multi_nvfp4_s4],
-            multi_blocks: [
-                multi_nvfp4_blocks,
-                multi_mxfp8_blocks,
-                multi_nvfp4_s4_blocks,
-            ],
             group,
             wide_kernels: [wide_nvfp4, wide_mxfp8, wide_nvfp4_s4],
             wide_blocks: [wide_nvfp4_blocks, wide_mxfp8_blocks, wide_nvfp4_s4_blocks],
@@ -237,8 +222,6 @@ impl ExpertsRows {
             ],
             mxfp6_kernel,
             mxfp6_blocks,
-            mxfp6_multi,
-            mxfp6_multi_blocks,
             mxfp6_wide,
             mxfp6_wide_blocks,
             split_kernels: [split_nvfp4, split_mxfp8, split_nvfp4_s4, split_mxfp6],
@@ -280,7 +263,6 @@ impl ExpertsRows {
     /// previous kernel ends.
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "the MLP's inputs, validation, and inline/wide launch"
     )]
     pub fn expert_mlp_rows(
@@ -303,36 +285,8 @@ impl ExpertsRows {
             out.view_mut(),
             sync.view_mut(),
         );
-        ensure!(
-            indices.len().is_multiple_of(SLOTS),
-            "indices has {} ids, not whole rows of {SLOTS}",
-            indices.len()
-        );
-        let m = indices.len() / SLOTS;
-        ensure!(
-            (1..=MAX_ROWS).contains(&m),
-            "{m} rows, expected 1 to {MAX_ROWS}"
-        );
-        ensure!(
-            x.len() == m * K13,
-            "x has {} values, expected {m} x {K13}",
-            x.len()
-        );
-        ensure!(
-            act.len() == m * SLOTS * K2 && out.len() == m * SLOTS * N2,
-            "act has {} and out {} values, expected {m} x 8 x {K2} and x {N2}",
-            act.len(),
-            out.len()
-        );
-        // One counter per column group of up to 8 pairs, plus grouped routing metadata
-        // above 32 rows (`Self::sync_len(m)`).
-        let groups = (m * SLOTS).min(EXPERTS) + m;
-        let sync_needed = Self::sync_len(m);
-        ensure!(
-            sync.len() >= sync_needed,
-            "sync has {} words, expected at least {sync_needed}",
-            sync.len(),
-        );
+        let (m, groups) =
+            validate_rows_buffers(indices.len(), x.len(), act.len(), out.len(), sync.len())?;
         ensure!(
             w13.k == K13 && w13.n == 2 * K2 && w2.k == K2 && w2.n == N2,
             "w13 must be {} x {K13} and w2 {N2} x {K2}, not {} x {} and {} x {}",
@@ -342,79 +296,23 @@ impl ExpertsRows {
             w2.n,
             w2.k
         );
-        let format = match (w13.format, w2.format) {
-            (
-                ExpertFormat::Nvfp4 {
-                    scale_base: None, ..
-                },
-                ExpertFormat::Nvfp4 {
-                    scale_base: None, ..
-                },
-            ) => 0,
-            (ExpertFormat::Mxfp8, ExpertFormat::Mxfp8) => 1,
-            (
-                ExpertFormat::Nvfp4 {
-                    scale_base: Some(_),
-                    ..
-                },
-                ExpertFormat::Nvfp4 {
-                    scale_base: Some(_),
-                    ..
-                },
-            ) => 2,
-            (ExpertFormat::Mxfp6 { .. }, ExpertFormat::Mxfp6 { .. }) => 3,
-            _ => anyhow::bail!("w13 and w2 must share a format"),
-        };
-        let experts = |p: &ExpertWeights<'_>, row_bytes: usize, scale_div: usize| {
-            let per_expert = p.n * row_bytes;
-            ensure!(
-                p.weight.len().is_multiple_of(per_expert) && !p.weight.is_empty(),
-                "weight of {} bytes is not whole experts",
-                p.weight.len()
-            );
-            let n = p.weight.len() / per_expert;
-            ensure!(
-                p.scales.len() == n * p.n * (p.k / scale_div),
-                "scales of {} bytes, expected {n} x {} x {}",
-                p.scales.len(),
-                p.n,
-                p.k / scale_div
-            );
-            if let ExpertFormat::Nvfp4 {
-                global_scale,
-                scale_base,
-            } = p.format
-            {
-                ensure!(global_scale.len() == n, "one global scale per expert");
-                if let Some(base) = scale_base {
-                    ensure!(
-                        base.len() == n * p.n,
-                        "scale_base of {} bytes, expected {n} x {}",
-                        base.len(),
-                        p.n
-                    );
-                }
-            } else if let ExpertFormat::Mxfp6 { hi2 } = p.format {
-                ensure!(
-                    hi2.len() == n * p.n * (p.k / 4),
-                    "hi2 of {} bytes, expected {n} x {} x {}",
-                    hi2.len(),
-                    p.n,
-                    p.k / 4
-                );
-            }
-            Ok(n)
-        };
-        let (bytes, scale_div) = match format {
-            0 => (2, 16),
-            1 => (1, 32),
-            _ => (2, 32),
-        };
-        let n13 = experts(w13, w13.k / bytes, scale_div)?;
-        let n2 = experts(w2, w2.k / bytes, scale_div)?;
-        ensure!(n13 == n2, "w13 has {n13} experts and w2 {n2}");
+        let format = w13.format.index();
+        ensure!(
+            format == w2.format.index(),
+            "w13 and w2 must share a format"
+        );
+        let s13 = w13.check(x.len(), indices.len(), 2 * act.len())?;
+        let s2 = w2.check(act.len(), indices.len(), out.len())?;
+        ensure!(
+            s13.experts == s2.experts,
+            "w13 has {} experts and w2 {}",
+            s13.experts,
+            s2.experts
+        );
 
-        if m > INLINE_MAX_ROWS {
+        let mut args = KernelArgs::default();
+        args.ptr(&x, stream);
+        let (kernel, grid_blocks, smem_bytes, sync_end) = if m > INLINE_MAX_ROWS {
             // On sm_89, NVFP4 wide64 uses 209 regs (2 CTAs/SM) vs 168 regs (3 CTAs/SM) for wide;
             // keeping 32-pair wide through m <= 256 saves 0.34-0.62 ms at M=64..256. MXFP8 fits
             // 3 CTAs/SM in both wide (124 regs) and wide64 (158 regs), so it keeps > 32.
@@ -425,110 +323,36 @@ impl ExpertsRows {
             } else {
                 WIDE_BF16_CHUNK_CAP
             };
-            let sync_end = i32::try_from((2 + groups).next_multiple_of(2))?;
-            let mut gargs = KernelArgs::default();
-            gargs
-                .ptr(&indices, stream)
-                .i32(i32::try_from(m)?)
-                .i32(chunk_cap)
-                .ptr_mut(&mut sync, stream)
-                .i32(sync_end);
-            let gcfg = LaunchConfig {
-                grid_dim: (1, 1, 1),
-                block_dim: (u32::try_from(WARPS * 32)?, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            // SAFETY: `expert_group_rows(const int*, int, int, unsigned*, int)` writes
-            // `ExpertRowsMeta` into `sync + sync_end` (8-byte aligned), which has at least
-            // `META_HEADER_U32 + ceil(8*m / 2)` words as checked above, and reads `indices`
-            // only after `pdl_wait`.
-            unsafe { gargs.launch_pdl(stream, &self.group, gcfg) }?;
-
-            let mut args = KernelArgs::default();
-            args.ptr(&x, stream).i32(i32::try_from(m)?);
-            push_weight_args(&mut args, w13, stream);
-            push_weight_args(&mut args, w2, stream);
-            args.ptr_mut(&mut act, stream)
-                .ptr_mut(&mut out, stream)
-                .f32(gate_softcap)
-                .f32(up_softcap)
-                .ptr_mut(&mut sync, stream)
-                .i32(sync_end);
-            let (wide_kernel, wide_blocks, wide_smem) = if format == 3 {
-                (
-                    &self.mxfp6_wide,
-                    self.mxfp6_wide_blocks,
-                    smem_mxfp6(RINGS[0]),
-                )
+            let sync_end =
+                self.launch_group_rows(stream, &indices, m, chunk_cap, &mut sync, groups)?;
+            let (wide_kernel, wide_blocks) = if format == 3 {
+                (&self.mxfp6_wide, self.mxfp6_wide_blocks)
             } else if use_wide64 {
-                (
-                    &self.wide64_kernels[format],
-                    self.wide64_blocks[format],
-                    if format == 2 {
-                        smem_s4(RINGS[0])
-                    } else {
-                        smem(RINGS[0])
-                    },
-                )
+                (&self.wide64_kernels[format], self.wide64_blocks[format])
             } else {
-                (
-                    &self.wide_kernels[format],
-                    self.wide_blocks[format],
-                    if format == 2 {
-                        smem_s4(RINGS[0])
-                    } else {
-                        smem(RINGS[0])
-                    },
-                )
-            };
-            let config = LaunchConfig {
-                grid_dim: (u32::try_from(wide_blocks).context("grid")?, 1, 1),
-                block_dim: (u32::try_from(WARPS * 32)?, 1, 1),
-                shared_mem_bytes: u32::try_from(wide_smem)?,
-            };
-            // SAFETY: the arguments match `expert_mlp_rows_wide[64]_*`; `expert_group_rows` wrote
-            // the metadata at `sync + sync_end` before this kernel's `pdl_wait`, and the last block
-            // zeroes both counters and metadata.
-            return unsafe { args.launch_pdl(stream, wide_kernel, config) };
-        }
-
-        let (kernel, grid_blocks, smem_bytes) = if format == 3 {
-            if m <= SINGLE_MAX_ROWS {
-                (&self.mxfp6_kernel, self.mxfp6_blocks, smem_mxfp6(RINGS[0]))
-            } else {
-                (
-                    &self.mxfp6_multi,
-                    self.mxfp6_multi_blocks,
-                    smem_mxfp6(RINGS[0]),
-                )
-            }
-        } else if m <= SINGLE_MAX_ROWS {
-            let ring = usize::from(m <= DEEP_RING_ROWS);
-            let smem_b = if format == 2 {
-                smem_s4(RINGS[ring])
-            } else {
-                smem(RINGS[ring])
+                (&self.wide_kernels[format], self.wide_blocks[format])
             };
             (
-                &self.kernels[ring][format],
-                self.blocks[ring][format],
-                smem_b,
+                wide_kernel,
+                wide_blocks,
+                smem_for(format, RINGS[0]),
+                Some(sync_end),
             )
         } else {
-            (
-                &self.multi_kernels[format],
-                self.multi_blocks[format],
-                if format == 2 {
-                    smem_s4(RINGS[0])
-                } else {
-                    smem(RINGS[0])
-                },
-            )
+            args.ptr(&indices, stream);
+            let (inline_kernel, inline_blocks, ring) = if format == 3 {
+                (&self.mxfp6_kernel, self.mxfp6_blocks, RINGS[0])
+            } else {
+                let ring_idx = usize::from(m <= DEEP_RING_ROWS);
+                (
+                    &self.kernels[ring_idx][format],
+                    self.blocks[ring_idx][format],
+                    RINGS[ring_idx],
+                )
+            };
+            (inline_kernel, inline_blocks, smem_for(format, ring), None)
         };
-        let mut args = KernelArgs::default();
-        args.ptr(&x, stream)
-            .ptr(&indices, stream)
-            .i32(i32::try_from(m)?);
+        args.i32(i32::try_from(m)?);
         push_weight_args(&mut args, w13, stream);
         push_weight_args(&mut args, w2, stream);
         args.ptr_mut(&mut act, stream)
@@ -536,17 +360,13 @@ impl ExpertsRows {
             .f32(gate_softcap)
             .f32(up_softcap)
             .ptr_mut(&mut sync, stream);
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(grid_blocks).context("grid")?, 1, 1),
-            block_dim: (u32::try_from(WARPS * 32)?, 1, 1),
-            shared_mem_bytes: u32::try_from(smem_bytes)?,
-        };
-        // SAFETY: the arguments match `expert_mlp_rows[_multi]_*`. The checks above give `x` m
-        // rows of 2304, `act` and `out` 8 m pairs of 1152 and 2304, the weights the kernel's
-        // shapes for every expert id the router writes, and `sync` a counter per column group,
-        // zero as the kernel leaves them. The grid holds only blocks that fit on the GPU at once
-        // with the ring's shared memory, which the kernel's waits need. The kernel reads nothing
-        // before `pdl_wait`.
+        if let Some(sync_end) = sync_end {
+            args.i32(sync_end);
+        }
+        let config = mlp_rows_config(grid_blocks, smem_bytes)?;
+        // SAFETY: arguments match `expert_mlp_rows[_wide[64]]_*`. Buffers and weights are validated
+        // above; for `m > INLINE_MAX_ROWS`, `expert_group_rows` wrote metadata at `sync + sync_end`
+        // before `pdl_wait`, and all grid blocks fit on the GPU at once.
         unsafe { args.launch_pdl(stream, kernel, config) }
     }
 
@@ -556,7 +376,6 @@ impl ExpertsRows {
     /// grid concurrency (~24 GB/s PCIe 4.0 / ~51 GB/s PCIe 5.0).
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "the MLP's inputs, validation, and split inline/wide launch"
     )]
     pub fn expert_mlp_rows_split(
@@ -579,116 +398,53 @@ impl ExpertsRows {
             out.view_mut(),
             sync.view_mut(),
         );
-        ensure!(
-            indices.len().is_multiple_of(SLOTS),
-            "indices has {} ids, not whole rows of {SLOTS}",
-            indices.len()
-        );
-        let m = indices.len() / SLOTS;
-        ensure!(
-            (1..=MAX_ROWS).contains(&m),
-            "{m} rows, expected 1 to {MAX_ROWS}"
-        );
-        ensure!(
-            x.len() == m * K13 && act.len() == m * SLOTS * K2 && out.len() == m * SLOTS * N2,
-            "expert_mlp_rows_split buffer shape mismatch"
-        );
-        let groups = (m * SLOTS).min(EXPERTS) + m;
-        let sync_needed = Self::sync_len(m);
-        ensure!(
-            sync.len() >= sync_needed,
-            "sync has {} words, expected at least {sync_needed}",
-            sync.len()
-        );
+        let (m, groups) =
+            validate_rows_buffers(indices.len(), x.len(), act.len(), out.len(), sync.len())?;
         ensure!(
             w13.k == K13 && w13.n == 2 * K2 && w2.k == K2 && w2.n == N2,
             "expert_mlp_rows_split weight shape mismatch"
         );
         w13.check()?;
         w2.check()?;
-        let format = match (w13.format, w2.format) {
-            (
-                SplitExpertFormat::Nvfp4 {
-                    scale_base: None, ..
-                },
-                SplitExpertFormat::Nvfp4 {
-                    scale_base: None, ..
-                },
-            ) => 0,
-            (SplitExpertFormat::Mxfp8, SplitExpertFormat::Mxfp8) => 1,
-            (
-                SplitExpertFormat::Nvfp4 {
-                    scale_base: Some(_),
-                    ..
-                },
-                SplitExpertFormat::Nvfp4 {
-                    scale_base: Some(_),
-                    ..
-                },
-            ) => 2,
-            (SplitExpertFormat::Mxfp6, SplitExpertFormat::Mxfp6) => 3,
-            _ => anyhow::bail!("w13 and w2 must share a format"),
-        };
+        let format = w13.format.index();
+        ensure!(
+            format == w2.format.index(),
+            "w13 and w2 must share a format"
+        );
         ensure!(
             w13.total_experts == EXPERTS
                 && w2.total_experts == EXPERTS
                 && w13.gpu_experts == w2.gpu_experts,
             "expert_mlp_rows_split requires {EXPERTS} experts and matching gpu_experts"
         );
-        let smem_bytes = match format {
-            2 => smem_s4(RINGS[0]),
-            3 => smem_mxfp6(RINGS[0]),
-            _ => smem(RINGS[0]),
-        };
+        let smem_bytes = smem_for(format, RINGS[0]);
         let pcie_cap = if w13.gpu_experts == 0 {
             (self.sms / 2).max(1)
         } else {
             self.sms.max(1)
         };
 
-        if m > INLINE_MAX_ROWS {
-            let sync_end = i32::try_from((2 + groups).next_multiple_of(2))?;
-            let mut gargs = KernelArgs::default();
-            gargs
-                .ptr(&indices, stream)
-                .i32(i32::try_from(m)?)
-                .i32(WIDE_BF16_CHUNK_CAP)
-                .ptr_mut(&mut sync, stream)
-                .i32(sync_end);
-            let gcfg = LaunchConfig {
-                grid_dim: (1, 1, 1),
-                block_dim: (u32::try_from(WARPS * 32)?, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            // SAFETY: `expert_group_rows` writes metadata into `sync + sync_end` after `pdl_wait`.
-            unsafe { gargs.launch_pdl(stream, &self.group, gcfg) }?;
-
-            let mut args = KernelArgs::default();
-            args.ptr(&x, stream).i32(i32::try_from(m)?);
-            push_split_weight_args(&mut args, w13, stream);
-            push_split_weight_args(&mut args, w2, stream);
-            args.i32(i32::try_from(w13.gpu_experts)?)
-                .ptr_mut(&mut act, stream)
-                .ptr_mut(&mut out, stream)
-                .f32(gate_softcap)
-                .f32(up_softcap)
-                .ptr_mut(&mut sync, stream)
-                .i32(sync_end);
-            let grid_blocks = pcie_cap.min(self.wide_split_blocks[format]);
-            let config = LaunchConfig {
-                grid_dim: (u32::try_from(grid_blocks).context("grid")?, 1, 1),
-                block_dim: (u32::try_from(WARPS * 32)?, 1, 1),
-                shared_mem_bytes: u32::try_from(smem_bytes)?,
-            };
-            // SAFETY: arguments match `expert_mlp_rows_wide_split_*`; metadata was written by
-            // `expert_group_rows` before `pdl_wait`, and all blocks fit on the GPU at once.
-            return unsafe { args.launch_pdl(stream, &self.wide_split_kernels[format], config) };
-        }
-
         let mut args = KernelArgs::default();
-        args.ptr(&x, stream)
-            .ptr(&indices, stream)
-            .i32(i32::try_from(m)?);
+        args.ptr(&x, stream);
+        let (kernel, max_blocks, sync_end) = if m > INLINE_MAX_ROWS {
+            let sync_end = self.launch_group_rows(
+                stream,
+                &indices,
+                m,
+                WIDE_BF16_CHUNK_CAP,
+                &mut sync,
+                groups,
+            )?;
+            (
+                &self.wide_split_kernels[format],
+                self.wide_split_blocks[format],
+                Some(sync_end),
+            )
+        } else {
+            args.ptr(&indices, stream);
+            (&self.split_kernels[format], self.split_blocks[format], None)
+        };
+        args.i32(i32::try_from(m)?);
         push_split_weight_args(&mut args, w13, stream);
         push_split_weight_args(&mut args, w2, stream);
         args.i32(i32::try_from(w13.gpu_experts)?)
@@ -697,39 +453,88 @@ impl ExpertsRows {
             .f32(gate_softcap)
             .f32(up_softcap)
             .ptr_mut(&mut sync, stream);
-        let grid_blocks = pcie_cap.min(self.split_blocks[format]);
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(grid_blocks).context("grid")?, 1, 1),
+        if let Some(sync_end) = sync_end {
+            args.i32(sync_end);
+        }
+        let config = mlp_rows_config(pcie_cap.min(max_blocks), smem_bytes)?;
+        // SAFETY: arguments match `expert_mlp_rows[_wide]_split_*`; all pointers and lengths are
+        // checked above, metadata was written by `expert_group_rows` when `m > INLINE_MAX_ROWS`,
+        // all blocks fit on the GPU at once, and the kernel reads nothing before `pdl_wait`.
+        unsafe { args.launch_pdl(stream, kernel, config) }
+    }
+
+    /// Launches `expert_group_rows` to pack routed pairs into `sync + sync_end` and returns
+    /// `sync_end` (in `u32` words, 8-byte aligned).
+    fn launch_group_rows(
+        &self,
+        stream: &CudaStream,
+        indices: &CudaView<'_, i32>,
+        m: usize,
+        chunk_cap: i32,
+        sync: &mut CudaViewMut<'_, u32>,
+        groups: usize,
+    ) -> anyhow::Result<i32> {
+        let sync_end = i32::try_from((2 + groups).next_multiple_of(2))?;
+        let mut gargs = KernelArgs::default();
+        gargs
+            .ptr(indices, stream)
+            .i32(i32::try_from(m)?)
+            .i32(chunk_cap)
+            .ptr_mut(sync, stream)
+            .i32(sync_end);
+        let gcfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
             block_dim: (u32::try_from(WARPS * 32)?, 1, 1),
-            shared_mem_bytes: u32::try_from(smem_bytes)?,
+            shared_mem_bytes: 0,
         };
-        // SAFETY: arguments match `expert_mlp_rows_split_*`; all pointers and lengths are checked
-        // above, all blocks fit on the GPU at once, and the kernel reads nothing before `pdl_wait`.
-        unsafe { args.launch_pdl(stream, &self.split_kernels[format], config) }
+        // SAFETY: `expert_group_rows(const int*, int, int, unsigned*, int)` writes
+        // `ExpertRowsMeta` into `sync + sync_end` (8-byte aligned), which has at least
+        // `META_HEADER_U32 + ceil(8*m / 2)` words as checked above, and reads `indices`
+        // only after `pdl_wait`.
+        unsafe { gargs.launch_pdl(stream, &self.group, gcfg) }?;
+        Ok(sync_end)
     }
 }
 
-/// Pushes `(weight, scales, [scale_base,] global_scale)` for NVFP4/MXFP8 or `(lo4, hi2, scales)`
-/// for MXFP6.
-fn push_weight_args(args: &mut KernelArgs, p: &ExpertWeights<'_>, stream: &CudaStream) {
-    match p.format {
-        ExpertFormat::Nvfp4 {
-            global_scale,
-            scale_base,
-        } => {
-            args.ptr(p.weight, stream).ptr(p.scales, stream);
-            if let Some(base) = scale_base {
-                args.ptr(base, stream);
-            }
-            args.ptr(global_scale, stream);
-        }
-        ExpertFormat::Mxfp8 => {
-            args.ptr(p.weight, stream).ptr(p.scales, stream).u64(0);
-        }
-        ExpertFormat::Mxfp6 { hi2 } => {
-            args.ptr(p.weight, stream)
-                .ptr(hi2, stream)
-                .ptr(p.scales, stream);
-        }
-    }
+fn validate_rows_buffers(
+    indices_len: usize,
+    x_len: usize,
+    act_len: usize,
+    out_len: usize,
+    sync_len: usize,
+) -> anyhow::Result<(usize, usize)> {
+    ensure!(
+        indices_len.is_multiple_of(SLOTS),
+        "indices has {indices_len} ids, not whole rows of {SLOTS}"
+    );
+    let m = indices_len / SLOTS;
+    ensure!(
+        (1..=MAX_ROWS).contains(&m),
+        "{m} rows, expected 1 to {MAX_ROWS}"
+    );
+    ensure!(
+        x_len == m * K13,
+        "x has {x_len} values, expected {m} x {K13}"
+    );
+    ensure!(
+        act_len == m * SLOTS * K2 && out_len == m * SLOTS * N2,
+        "act has {act_len} and out {out_len} values, expected {m} x 8 x {K2} and x {N2}"
+    );
+    // One counter per column group of up to 8 pairs, plus grouped routing metadata above
+    // `INLINE_MAX_ROWS` (`ExpertsRows::sync_len(m)`).
+    let groups = (m * SLOTS).min(EXPERTS) + m;
+    let sync_needed = ExpertsRows::sync_len(m);
+    ensure!(
+        sync_len >= sync_needed,
+        "sync has {sync_len} words, expected at least {sync_needed}"
+    );
+    Ok((m, groups))
+}
+
+fn mlp_rows_config(grid_blocks: usize, smem_bytes: usize) -> anyhow::Result<LaunchConfig> {
+    Ok(LaunchConfig {
+        grid_dim: (u32::try_from(grid_blocks).context("grid")?, 1, 1),
+        block_dim: (u32::try_from(WARPS * 32)?, 1, 1),
+        shared_mem_bytes: u32::try_from(smem_bytes)?,
+    })
 }

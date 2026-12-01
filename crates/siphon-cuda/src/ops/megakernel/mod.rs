@@ -22,7 +22,7 @@ use half::bf16;
 use crate::{
     gpu::{Cubins, KernelArgs, cubin},
     ops::{
-        attention::{DecodeStep, HEAD_DIM, HEADS, KV_HEADS, KvCache, KvData, REL_DIM},
+        attention::{DecodeStep, HEAD_DIM, HEADS, KV_HEADS, KvCache, REL_DIM},
         linear_fp8::Fp8Matrix,
         norm::KvConvWeights,
     },
@@ -85,10 +85,7 @@ pub struct Megakernel {
     depth_gate_pre_zg_fp8: CudaFunction,
     da_pre: CudaFunction,
     da_conv: CudaFunction,
-    decode_wg3_split_bf16: CudaFunction,
-    decode_wg3_split_fp8: CudaFunction,
-    decode_wg3_split_fp4: CudaFunction,
-    decode_wg3_split_fp4_g32: CudaFunction,
+    decode_wg3_split: [CudaFunction; 4],
     supported: bool,
     sliding_splits: u32,
 }
@@ -113,10 +110,12 @@ impl Megakernel {
         } else {
             "depth_attn_c4_conv_2304"
         })?;
-        let decode_wg3_split_bf16 = module.load_function("decode_step_wg3_split_bf16")?;
-        let decode_wg3_split_fp8 = module.load_function("decode_step_wg3_split_fp8")?;
-        let decode_wg3_split_fp4 = module.load_function("decode_step_wg3_split_fp4")?;
-        let decode_wg3_split_fp4_g32 = module.load_function("decode_step_wg3_split_fp4_g32")?;
+        let decode_wg3_split = [
+            module.load_function("decode_step_wg3_split_bf16")?,
+            module.load_function("decode_step_wg3_split_fp8")?,
+            module.load_function("decode_step_wg3_split_fp4")?,
+            module.load_function("decode_step_wg3_split_fp4_g32")?,
+        ];
 
         let cc_major =
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
@@ -138,10 +137,7 @@ impl Megakernel {
             depth_gate_pre_zg_fp8,
             da_pre,
             da_conv,
-            decode_wg3_split_bf16,
-            decode_wg3_split_fp8,
-            decode_wg3_split_fp4,
-            decode_wg3_split_fp4_g32,
+            decode_wg3_split,
             supported,
             sliding_splits,
         })
@@ -447,24 +443,9 @@ impl Megakernel {
             .ptr(s.table, stream)
             .ptr(s.sinks, stream)
             .ptr(s.gate, stream);
-        let func = match cache.data_mut() {
-            KvData::Bf16 { keys, values } => {
-                args.ptr_mut(keys, stream).ptr_mut(values, stream);
-                &self.decode_wg3_split_bf16
-            }
-            KvData::Fp8 { keys, values } => {
-                args.ptr_mut(keys, stream).ptr_mut(values, stream);
-                &self.decode_wg3_split_fp8
-            }
-            KvData::Nvfp4 { keys, values } => {
-                args.ptr_mut(keys, stream).ptr_mut(values, stream);
-                &self.decode_wg3_split_fp4
-            }
-            KvData::Nvfp4G32 { keys, values } => {
-                args.ptr_mut(keys, stream).ptr_mut(values, stream);
-                &self.decode_wg3_split_fp4_g32
-            }
-        };
+        let data = cache.data_mut();
+        let func = &self.decode_wg3_split[data.format_idx()];
+        data.push_args_mut(&mut args, stream);
         let (log_scale, alpha, n_floor) = match s.log_scale {
             Some((alpha, n_floor)) => (1, alpha, n_floor),
             None => (0, 0.0, 1.0),

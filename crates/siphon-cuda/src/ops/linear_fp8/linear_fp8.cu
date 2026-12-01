@@ -711,13 +711,9 @@ __device__ __forceinline__ void tma_load_2d(uint32_t dst_smem, const TensorMap* 
 //   the K-loop; `bar.sync 1` synchronizes only consumer warps during split-tile reduction).
 // - 1 dedicated producer warp issuing 2D hardware-swizzled TMA (`SWIZZLE_64B`, `kBk = 64`)
 //   seamlessly across tile boundaries so next-tile loads overlap with the previous epilogue.
+#if !SIPHON_SM89
 template <int kBm, int kBn, int kWarpsM, int kWarpsN, int kStages, bool kBlockScaleB>
 __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
-#if SIPHON_SM89
-    (void)tb;
-    (void)smem;
-    __trap();
-#else
     constexpr int kTmaBk = 64;
     constexpr int kConsWarps = kWarpsM * kWarpsN;
     constexpr int kConsThreads = 32 * kConsWarps;
@@ -1233,8 +1229,8 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
                 }
         }
     }
-#endif
 }
+#endif
 
 template <int kV>
 struct KTag {
@@ -2521,6 +2517,7 @@ extern "C" __global__ void __launch_bounds__(128, 2)
     gemm8::gemm_splitk<32, 64, 1, 4, 3, true>(batch, gemm8_smem);
 }
 
+#if !SIPHON_SM89
 // Blackwell sm_120a Persistent Hybrid DP + Stream-K TMA warp-specialized FP8/MXFP8 GEMMs:
 // - 128x128: 16 consumer warps (4x4) + 1 TMA producer warp = 544 threads,
 //   5 stages of k64 + 4 scale slots + 128B mbarriers (84,096 B FP8 / 86,144 B MXFP8, 1 CTA/SM).
@@ -2549,6 +2546,7 @@ extern "C" __global__ void __launch_bounds__(416, 1)
     extern __shared__ __align__(128) uint8_t tma_smem[];
     gemm8::gemm_tma_ws<128, 192, 4, 3, 4, true>(batch, tma_smem);
 }
+#endif
 
 // Quantizes `rows` BF16 rows of k values (`x`) to MXFP8: E4M3 `values` [rows, k] and UE8M0
 // `scales` [rows, k / 32]. One warp per row, 8 rows per block of 256 threads; k must be a
@@ -2563,6 +2561,7 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
+#if !SIPHON_SM89
 // Batched PDL-aware MXFP8 activation quantizer: quantizes `batch.count` distinct `[rows, k]`
 // BF16 inputs in one launch (`gridDim = (ceil(rows/8), count, 1)`), waiting on PDL before
 // reading `x` and triggering PDL early so the follow-on FP8/MXFP8 GEMM can preload weights.
@@ -2604,7 +2603,7 @@ extern "C" __global__ void __launch_bounds__(128)
         }
     }
 }
-
+#else
 // Quantizes one BF16 row of k values (`x[row]`) to per-row E4M3 `values[row]` and one F32
 // scale in `scales[row]` (fits in `k / 32 >= 4` bytes per row for k >= 128).
 static __device__ __forceinline__ void quantize_row_fp8_dense(const __nv_bfloat16* __restrict__ x,
@@ -2644,13 +2643,8 @@ static __device__ __forceinline__ void quantize_row_fp8_dense(const __nv_bfloat1
         for (int offset = 16; offset >= 1; offset /= 2) {
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
         }
-#if SIPHON_SM89
         const float s = amax / gemm8::kSm89DenseMax;
         const float inv = amax > 0.f ? __fdiv_rn(gemm8::kSm89DenseMax, amax) : 0.f;
-#else
-        const float s = amax / kE4m3Max;
-        const float inv = amax > 0.f ? __fdiv_rn(kE4m3Max, amax) : 0.f;
-#endif
         if (lane == 0) {
             reinterpret_cast<float*>(scales)[row] = s;
         }
@@ -2678,13 +2672,8 @@ static __device__ __forceinline__ void quantize_row_fp8_dense(const __nv_bfloat1
     for (int offset = 16; offset >= 1; offset /= 2) {
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
     }
-#if SIPHON_SM89
     const float s = amax / gemm8::kSm89DenseMax;
     const float inv = amax > 0.f ? __fdiv_rn(gemm8::kSm89DenseMax, amax) : 0.f;
-#else
-    const float s = amax / kE4m3Max;
-    const float inv = amax > 0.f ? __fdiv_rn(kE4m3Max, amax) : 0.f;
-#endif
     if (lane == 0) {
         reinterpret_cast<float*>(scales)[row] = s;
     }
@@ -2721,3 +2710,4 @@ extern "C" __global__ void __launch_bounds__(256)
         quantize_row_fp8_dense(it.x, row, batch.k, it.values, it.scales);
     }
 }
+#endif

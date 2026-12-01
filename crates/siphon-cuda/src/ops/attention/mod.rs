@@ -1,4 +1,5 @@
-//! Decode attention with relative bias, sinks and KV caches (`src/ops/attention/attention.cu`).
+//! Decode, prefill, and multi-row attention with relative bias, sinks and KV caches
+//! (`src/ops/attention/attention_{decode,prefill,rows}.cu`).
 //!
 //! Every Inkling layer has 24 query heads, 8 KV heads of width 128 and 16-wide relative
 //! states. A decode step for one layer is:
@@ -23,32 +24,30 @@
 //! picks its kernels when they are launched, so a captured graph holds the variant of each
 //! cache and nothing branches when it replays.
 
-use std::{
-    mem::ManuallyDrop,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+mod kv_cache;
+mod scratch;
+
+use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, DevicePtr as _, LaunchConfig,
-    PushKernelArg as _,
-    sys::{self, CUdevice_attribute, CUfunction_attribute},
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
+    LaunchConfig, PushKernelArg as _,
+    sys::{CUdevice_attribute, CUfunction_attribute},
 };
 use half::bf16;
 
+pub use kv_cache::{KvCache, KvData, RingSlab};
+pub use scratch::{AttentionScratch, DecodeStep, KvRounding, PrefillScratch, RowsAttentionScratch};
+pub use siphon::{KvFormat, KvQuant};
+
 use crate::{
-    gpu::{ArenaBuf, ArenaSlice, DeviceIn, DeviceOut, KernelArgs, cubin, load_module},
+    gpu::{DeviceIn, DeviceOut, KernelArgs, cubin, load_module},
     ops::{
-        Products,
+        Products, check_len,
         norm::KvConvWeights,
-        spec::{
-            BATCH_STATE_WORDS, BATCH_VERIFY_MAX_ROWS, BatchRows, PACKED_SLICE_WORDS, PackedRows,
-        },
+        spec::{BATCH_STATE_WORDS, BatchRows, PACKED_SLICE_WORDS, PackedRows},
     },
-    vmm::{Page, PagePool, Pooled},
 };
 
 /// Query heads.
@@ -106,17 +105,17 @@ const PREFILL_BLOCK: u32 = 256;
 /// Threads per Blackwell warp-specialized prefill block (8 consumer + 4 producer warps).
 const PREFILL_WS_BLOCK: u32 = 384;
 /// Dynamic shared memory of a prefill block, checked against the kernel's layout by
-/// `static_assert`s in `attention.cu`. One block fits on an SM.
+/// `static_assert`s in `attention_prefill.cu`. One block fits on an SM.
 const PREFILL_SHARED_BYTES: u32 = 84_432;
 /// Dynamic shared memory of a warp-specialized prefill block (4-stage FP4 or 3-stage FP8
 /// K/VT ring on `sm_120a`; 3-stage E4M3 K/VT ring plus 2-stage raw K/V staging on `sm_89`),
 /// checked against `PrefillWsShared`'s `static_assert`s.
 const PREFILL_WS_SHARED_BYTES: u32 = if cfg!(sm89) { 89_088 } else { 86_016 };
 /// Maximum global `block_m` blocks across up to `BATCH_ROWS` packed slices totaling at most
-/// `MAX_PREFILL_ROWS` rows (`kPrefillPackedMaxBlocks` in `attention.cu`).
+/// `MAX_PREFILL_ROWS` rows (`kPrefillPackedMaxBlocks` in `attention_prefill.cu`).
 pub const PREFILL_PACKED_MAX_BLOCKS: usize = 192;
 /// Dynamic shared memory of a packed prefill block, checked against `PrefillPackedShared`'s
-/// `static_assert`s in `attention.cu`.
+/// `static_assert`s in `attention_prefill.cu`.
 const PREFILL_PACKED_SHARED_BYTES: u32 = 85_248;
 /// F32 values of one prefill partial slot: 128 rows of 128 outputs, a max and a sum.
 pub(crate) const PREFILL_SLOT: usize = PREFILL_BLOCK_ROWS * (HEAD_DIM + 2);
@@ -142,6 +141,8 @@ const ROWS_SHARED_BYTES: [u32; 4] = [
     27_648,
     26_112,
 ];
+/// Kernel symbol suffixes in [`KvData::format_idx`] order.
+const FORMAT_SUFFIXES: [&str; 4] = ["bf16", "fp8", "fp4", "fp4_g32"];
 /// Minimum batch sequence count at which [`BatchSplitMode::Auto`] switches from exact
 /// full split-K (bit-identical to single-sequence [`Attention::attention_rows`]) to
 /// adaptive SM-aware split-K. Keeps small batches (`seqs < 8`, including `B = 1..5`
@@ -231,804 +232,6 @@ pub fn batch_split_blocks(sms: u32, seqs: usize, slots: usize, mode: BatchSplitM
     }
 }
 
-pub use siphon::{KvFormat, KvQuant};
-
-/// The key and value buffers of a [`KvCache`], each of shape `[slots, 8, 128]`.
-#[derive(Debug)]
-pub enum KvData {
-    /// BF16 storage, one value per channel and head.
-    Bf16 {
-        /// Key vectors in position order.
-        keys: CudaSlice<bf16>,
-        /// Value vectors in position order.
-        values: CudaSlice<bf16>,
-    },
-    /// E4M3 bytes.
-    Fp8 {
-        /// Key vectors in position order.
-        keys: CudaSlice<u8>,
-        /// Value vectors in position order.
-        values: CudaSlice<u8>,
-    },
-    /// NVFP4, [`FP4_ROW`] bytes per slot (see `KvFormat::Nvfp4`).
-    Nvfp4 {
-        /// Key rows with their scales packed into each row.
-        keys: CudaSlice<u8>,
-        /// Value rows with their scales packed into each row.
-        values: CudaSlice<u8>,
-    },
-    /// Group-32 NVFP4, [`FP4_G32_ROW`] bytes per slot (see `KvFormat::Nvfp4G32`).
-    Nvfp4G32 {
-        /// Key rows with their group-32 scales packed into each row.
-        keys: CudaSlice<u8>,
-        /// Value rows with their group-32 scales packed into each row.
-        values: CudaSlice<u8>,
-    },
-}
-
-/// One layer's keys and values.
-///
-/// The keys and values are buffers of shape `[slots, 8, 128]`. A sliding cache is a ring:
-/// position `p` lives in slot `p % slots`. A global cache stores position `p` in slot `p` and
-/// holds positions below its capacity. The layout matches MLX's `RotatingKVCache` and
-/// `KVCache` fed one token at a time.
-///
-/// The cache does not count its tokens: append and attention take the position, and a
-/// One contiguous VMM reservation holding every sliding ring of a slot (or a prefix-cache
-/// `LocalState`), so mapping, zeroing, copying and unmapping all sliding rings takes a single
-/// `cuMemSetAccess` / `cuMemsetD8Async` / `cuMemcpyDtoDAsync_v2` / `cuMemUnmap` call instead
-/// of one per sliding visit.
-#[derive(Debug)]
-pub struct RingSlab {
-    pooled: Pooled,
-    mapped: Arc<AtomicBool>,
-    layout: siphon::memory::RingSlabLayout,
-}
-
-impl RingSlab {
-    /// Reserves one contiguous VMM range for `ring_count` sliding rings of `slots` positions
-    /// in `format` (`Bf16`, `Fp8`, or `Nvfp4`).
-    pub fn reserve(
-        pool: &PagePool,
-        ring_count: usize,
-        slots: usize,
-        format: KvFormat,
-    ) -> anyhow::Result<Self> {
-        ensure!(ring_count > 0, "a ring slab needs at least one ring");
-        ensure!(slots > 0, "a ring needs at least one slot");
-        let buffer_bytes = match format {
-            KvFormat::Bf16 => slots * KV_ROW * size_of::<bf16>(),
-            KvFormat::Fp8 => slots * KV_ROW,
-            KvFormat::Nvfp4 => slots * FP4_ROW,
-            KvFormat::Nvfp4G32 => slots * FP4_G32_ROW,
-            KvFormat::Mixed | KvFormat::Nvfp4All | KvFormat::Nvfp4G32All => {
-                anyhow::bail!(
-                    "sliding caches take a concrete format (BF16, FP8, NVFP4 or NVFP4-G32)"
-                )
-            }
-        };
-        let layout =
-            siphon::memory::RingSlabLayout::new(ring_count, buffer_bytes, pool.page_bytes());
-        let pooled = Pooled::reserve(pool, layout.total_bytes)?;
-        Ok(Self {
-            pooled,
-            mapped: Arc::new(AtomicBool::new(false)),
-            layout,
-        })
-    }
-
-    /// Device pointers `(keys, values)` for sliding ring `index` inside this slab.
-    #[must_use]
-    pub fn ring_ptrs(&self, index: usize) -> (u64, u64) {
-        let (k, v) = self.layout.ring_offsets(index);
-        (self.pooled.ptr() + k as u64, self.pooled.ptr() + v as u64)
-    }
-
-    /// Shared flag reflecting whether the slab's pages are currently mapped.
-    #[must_use]
-    pub fn mapped_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.mapped)
-    }
-
-    /// Whether every ring in the slab is currently backed by pages.
-    #[must_use]
-    pub fn is_mapped(&self) -> bool {
-        self.pooled.mapped_bytes() >= self.layout.total_bytes
-    }
-
-    /// Pages more that [`Self::map`] or [`Self::map_uninit`] would take from the pool.
-    #[must_use]
-    pub fn pages_needed(&self) -> usize {
-        self.pooled.pages_to(self.layout.total_bytes)
-    }
-
-    /// Total pages the slab takes when mapped.
-    #[must_use]
-    pub fn pages_total(&self) -> usize {
-        self.layout.pages
-    }
-
-    /// Pages currently held by this slab.
-    #[must_use]
-    pub fn held_pages(&self) -> usize {
-        self.pooled.pages().len()
-    }
-
-    /// The backing page pool shared by the slab's rings.
-    #[must_use]
-    pub fn pool(&self) -> &PagePool {
-        self.pooled.pool()
-    }
-
-    /// Live byte span of all packed rings (`ring_count * 2 * buffer_bytes`).
-    #[must_use]
-    pub fn bytes(&self) -> usize {
-        self.layout.ring_count * self.layout.ring_stride
-    }
-
-    /// Maps the whole slab in one `cuMemSetAccess` and zeroes it in one `cuMemsetD8Async`.
-    pub fn map(&mut self, stream: &CudaStream) -> anyhow::Result<()> {
-        self.pooled.map_to(self.layout.total_bytes, stream)?;
-        self.mapped.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    /// Maps the whole slab in one `cuMemSetAccess` without zeroing (for callers that
-    /// immediately overwrite every byte with `copy_to`).
-    pub fn map_uninit(&mut self) -> anyhow::Result<()> {
-        self.pooled.map_to_uninit(self.layout.total_bytes)?;
-        self.mapped.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    /// Returns every page of the slab to the pool in one contiguous `cuMemUnmap`.
-    pub fn unmap(&mut self) -> anyhow::Result<()> {
-        self.pooled.unmap_from(0)?;
-        self.mapped.store(false, Ordering::Release);
-        Ok(())
-    }
-
-    /// Zeroes every mapped byte of the slab in one async memset.
-    pub fn zero(&self, stream: &CudaStream) -> anyhow::Result<()> {
-        self.pooled.zero_mapped(stream)
-    }
-
-    /// Copies all packed rings into `dst` in one async device-to-device transfer.
-    pub fn copy_to(&self, dst: &mut Self, stream: &CudaStream) -> anyhow::Result<()> {
-        ensure!(self.layout == dst.layout, "ring slab layouts differ");
-        ensure!(
-            self.is_mapped() && dst.is_mapped(),
-            "ring slabs must be mapped before copying"
-        );
-        let bytes = self.bytes();
-        if bytes == 0 {
-            return Ok(());
-        }
-        // SAFETY: both slabs are mapped for at least `bytes` and live across the copy.
-        unsafe {
-            sys::cuMemcpyDtoDAsync_v2(
-                dst.pooled.ptr(),
-                self.pooled.ptr(),
-                bytes,
-                stream.cu_stream(),
-            )
-        }
-        .result()
-        .context("copying sliding ring slab")?;
-        Ok(())
-    }
-
-    /// Unmaps this slab and returns its physical pages so another slab can map them via
-    /// [`Self::map_shared_pages`].
-    pub fn take_pages(&mut self) -> anyhow::Result<Vec<Arc<Page>>> {
-        let pages = self.pooled.pages().to_vec();
-        self.unmap()?;
-        Ok(pages)
-    }
-
-    /// Replaces any mapped pages in this slab with `pages` in one `cuMemSetAccess`.
-    pub fn map_shared_pages(&mut self, pages: &[Arc<Page>]) -> anyhow::Result<()> {
-        self.unmap()?;
-        if !pages.is_empty() {
-            self.pooled.map_shared(pages)?;
-            self.mapped.store(self.is_mapped(), Ordering::Release);
-        }
-        Ok(())
-    }
-}
-
-/// How a [`KvCache`]'s device memory is owned.
-#[derive(Debug)]
-enum KvBacking {
-    /// Ordinary `CudaSlice` allocations owned by `data`.
-    Owned,
-    /// Per-cache VMM reservations owned directly by this `KvCache`.
-    Pooled(Vec<Pooled>),
-    /// Contiguous VMM slab owned externally by a [`RingSlab`] (dropped after the cache).
-    Slab(Arc<AtomicBool>),
-}
-
-/// cache at position `p` holds the tokens at positions below `p`.
-#[derive(Debug)]
-pub struct KvCache {
-    /// The buffers. With `Pooled` or `Slab`, their addresses come from VMM reservations,
-    /// which own the memory, and dropping the cache leaks them.
-    data: ManuallyDrop<KvData>,
-    slots: usize,
-    window: Option<usize>,
-    backing: KvBacking,
-}
-
-impl Drop for KvCache {
-    fn drop(&mut self) {
-        // SAFETY: `data` is not used again.
-        let data = unsafe { ManuallyDrop::take(&mut self.data) };
-        if matches!(self.backing, KvBacking::Owned) {
-            return;
-        }
-        // The VMM reservation owns the addresses; it unmaps and frees them after this.
-        match data {
-            KvData::Bf16 { keys, values } => {
-                let _ = (keys.leak(), values.leak());
-            }
-            KvData::Fp8 { keys, values }
-            | KvData::Nvfp4 { keys, values }
-            | KvData::Nvfp4G32 { keys, values } => {
-                let _ = (keys.leak(), values.leak());
-            }
-        }
-    }
-}
-
-impl KvCache {
-    /// A BF16 ring of `window` slots for a sliding-window layer, which sees the last `window`
-    /// keys.
-    pub fn sliding(stream: &Arc<CudaStream>, window: usize) -> anyhow::Result<Self> {
-        Self::sliding_ring(stream, window, window)
-    }
-
-    /// [`KvCache::sliding`] with a ring of `slots`, at least `window`. The kernels find each
-    /// key by its distance modulo `slots` and still see only the last `window` keys.
-    pub fn sliding_ring(
-        stream: &Arc<CudaStream>,
-        window: usize,
-        slots: usize,
-    ) -> anyhow::Result<Self> {
-        Self::sliding_ring_with_format(stream, window, slots, KvFormat::Bf16)
-    }
-
-    /// [`KvCache::sliding_ring`] storing `format` (`Bf16`, `Fp8` or `Nvfp4`) elements.
-    pub fn sliding_ring_with_format(
-        stream: &Arc<CudaStream>,
-        window: usize,
-        slots: usize,
-        format: KvFormat,
-    ) -> anyhow::Result<Self> {
-        ensure!(
-            slots >= window,
-            "a ring of {slots} slots cannot hold a window of {window}"
-        );
-        Self::new(stream, slots, Some(window), format)
-    }
-
-    /// A BF16 cache of `capacity` slots for a global layer, which sees every earlier key.
-    pub fn global(stream: &Arc<CudaStream>, capacity: usize) -> anyhow::Result<Self> {
-        Self::global_with_format(stream, capacity, KvFormat::Bf16)
-    }
-
-    /// [`KvCache::global`] storing `format` elements.
-    pub fn global_with_format(
-        stream: &Arc<CudaStream>,
-        capacity: usize,
-        format: KvFormat,
-    ) -> anyhow::Result<Self> {
-        Self::new(stream, capacity, None, format)
-    }
-
-    /// [`KvCache::global_with_format`] at addresses reserved for `capacity` positions,
-    /// backed by pages of `pool` only as [`KvCache::map`] asks.
-    pub fn global_pooled(
-        stream: &Arc<CudaStream>,
-        capacity: usize,
-        format: KvFormat,
-        pool: &PagePool,
-    ) -> anyhow::Result<Self> {
-        Self::new_pooled(stream, capacity, None, format, pool)
-    }
-
-    /// A pooled cache of `capacity` slots. A ring whose key buffer is not a whole number
-    /// of pages keeps its keys and values in one reservation, so that an FP8 ring of 1 MiB
-    /// buffers or an NVFP4 ring of 576 KiB buffers takes one 2 MiB page, not two.
-    fn new_pooled(
-        stream: &Arc<CudaStream>,
-        capacity: usize,
-        window: Option<usize>,
-        format: KvFormat,
-        pool: &PagePool,
-    ) -> anyhow::Result<Self> {
-        ensure!(capacity > 0, "a KV cache needs at least one slot");
-        u32::try_from(capacity).context("too many KV cache slots")?;
-        let (len, bytes) = match format {
-            KvFormat::Bf16 => (capacity * KV_ROW, capacity * KV_ROW * size_of::<bf16>()),
-            KvFormat::Fp8 => (capacity * KV_ROW, capacity * KV_ROW),
-            KvFormat::Nvfp4 => (capacity * FP4_ROW, capacity * FP4_ROW),
-            KvFormat::Nvfp4G32 => (capacity * FP4_G32_ROW, capacity * FP4_G32_ROW),
-            KvFormat::Mixed | KvFormat::Nvfp4All | KvFormat::Nvfp4G32All => {
-                anyhow::bail!("each cache takes a concrete format (BF16, FP8, NVFP4 or NVFP4-G32)")
-            }
-        };
-        let packed = window.is_some() && !bytes.is_multiple_of(pool.page_bytes());
-        let (pooled, keys, values) = if packed {
-            let both = Pooled::reserve(pool, 2 * bytes)?;
-            let (keys, values) = (both.ptr(), both.ptr() + bytes as u64);
-            (vec![both], keys, values)
-        } else {
-            let keys = Pooled::reserve(pool, bytes)?;
-            let values = Pooled::reserve(pool, bytes)?;
-            let ptrs = (keys.ptr(), values.ptr());
-            (vec![keys, values], ptrs.0, ptrs.1)
-        };
-        // SAFETY: each address starts `len` elements of a reservation that lives as long
-        // as the cache; `Drop` leaks the slices, so cudarc never frees them. Kernels touch
-        // only positions below `mapped`, which `map` backs first.
-        let data = unsafe {
-            match format {
-                KvFormat::Bf16 => KvData::Bf16 {
-                    keys: stream.upgrade_device_ptr(keys, len),
-                    values: stream.upgrade_device_ptr(values, len),
-                },
-                KvFormat::Fp8 => KvData::Fp8 {
-                    keys: stream.upgrade_device_ptr(keys, len),
-                    values: stream.upgrade_device_ptr(values, len),
-                },
-                KvFormat::Nvfp4 => KvData::Nvfp4 {
-                    keys: stream.upgrade_device_ptr(keys, len),
-                    values: stream.upgrade_device_ptr(values, len),
-                },
-                KvFormat::Nvfp4G32 => KvData::Nvfp4G32 {
-                    keys: stream.upgrade_device_ptr(keys, len),
-                    values: stream.upgrade_device_ptr(values, len),
-                },
-                KvFormat::Mixed | KvFormat::Nvfp4All | KvFormat::Nvfp4G32All => {
-                    unreachable!("refused above")
-                }
-            }
-        };
-        Ok(Self {
-            data: ManuallyDrop::new(data),
-            slots: capacity,
-            window,
-            backing: KvBacking::Pooled(pooled),
-        })
-    }
-
-    /// A pooled sliding ring whose keys and values sit at slot `index` inside a shared
-    /// [`RingSlab`]. The caller must ensure `slab` outlives this `KvCache`.
-    pub fn sliding_in_slab(
-        stream: &Arc<CudaStream>,
-        window: usize,
-        slots: usize,
-        format: KvFormat,
-        slab: &RingSlab,
-        index: usize,
-    ) -> anyhow::Result<Self> {
-        ensure!(
-            slots >= window,
-            "a ring of {slots} slots cannot hold a window of {window}"
-        );
-        ensure!(
-            matches!(
-                format,
-                KvFormat::Bf16 | KvFormat::Fp8 | KvFormat::Nvfp4 | KvFormat::Nvfp4G32
-            ),
-            "sliding caches take a concrete format (BF16, FP8, NVFP4 or NVFP4-G32)"
-        );
-        u32::try_from(slots).context("too many KV cache slots")?;
-        let (keys, values) = slab.ring_ptrs(index);
-        // SAFETY: `keys` and `values` point into `slab`'s reservation, which outlives this
-        // cache; `Drop` leaks the slices so cudarc never frees them.
-        let data = unsafe {
-            match format {
-                KvFormat::Bf16 => KvData::Bf16 {
-                    keys: stream.upgrade_device_ptr(keys, slots * KV_ROW),
-                    values: stream.upgrade_device_ptr(values, slots * KV_ROW),
-                },
-                KvFormat::Fp8 => KvData::Fp8 {
-                    keys: stream.upgrade_device_ptr(keys, slots * KV_ROW),
-                    values: stream.upgrade_device_ptr(values, slots * KV_ROW),
-                },
-                KvFormat::Nvfp4 => KvData::Nvfp4 {
-                    keys: stream.upgrade_device_ptr(keys, slots * FP4_ROW),
-                    values: stream.upgrade_device_ptr(values, slots * FP4_ROW),
-                },
-                KvFormat::Nvfp4G32 => KvData::Nvfp4G32 {
-                    keys: stream.upgrade_device_ptr(keys, slots * FP4_G32_ROW),
-                    values: stream.upgrade_device_ptr(values, slots * FP4_G32_ROW),
-                },
-                KvFormat::Mixed | KvFormat::Nvfp4All | KvFormat::Nvfp4G32All => {
-                    unreachable!("refused above")
-                }
-            }
-        };
-        Ok(Self {
-            data: ManuallyDrop::new(data),
-            slots,
-            window: Some(window),
-            backing: KvBacking::Slab(slab.mapped_flag()),
-        })
-    }
-
-    /// [`KvCache::sliding_ring`] at addresses reserved for the ring, backed by pages of
-    /// `pool` only while [`KvCache::map`] keeps it mapped: a slot without a sequence holds
-    /// none. A ring maps whole or not at all.
-    pub fn sliding_pooled(
-        stream: &Arc<CudaStream>,
-        window: usize,
-        slots: usize,
-        pool: &PagePool,
-    ) -> anyhow::Result<Self> {
-        Self::sliding_pooled_with_format(stream, window, slots, KvFormat::Bf16, pool)
-    }
-
-    /// [`KvCache::sliding_pooled`] storing `format` (`Bf16`, `Fp8` or `Nvfp4`) elements. An
-    /// FP8 or NVFP4 ring's keys and values share pages: one reservation holds the keys, then
-    /// the values.
-    pub fn sliding_pooled_with_format(
-        stream: &Arc<CudaStream>,
-        window: usize,
-        slots: usize,
-        format: KvFormat,
-        pool: &PagePool,
-    ) -> anyhow::Result<Self> {
-        ensure!(
-            slots >= window,
-            "a ring of {slots} slots cannot hold a window of {window}"
-        );
-        ensure!(
-            matches!(
-                format,
-                KvFormat::Bf16 | KvFormat::Fp8 | KvFormat::Nvfp4 | KvFormat::Nvfp4G32
-            ),
-            "sliding caches are BF16, FP8, NVFP4 or NVFP4-G32"
-        );
-        Self::new_pooled(stream, slots, Some(window), format, pool)
-    }
-
-    /// Bytes of each reservation that back the positions below `positions`: of a packed
-    /// ring's one reservation, both buffers whole, since its values follow its keys.
-    fn pooled_bytes(&self, positions: usize) -> usize {
-        let bytes = positions.min(self.slots) * self.row_bytes();
-        match &self.backing {
-            KvBacking::Pooled(p) if p.len() == 1 && bytes > 0 => 2 * self.slots * self.row_bytes(),
-            _ => bytes,
-        }
-    }
-
-    /// Whether the cache's memory comes from a page pool (directly or via a [`RingSlab`]).
-    #[must_use]
-    pub fn is_pooled(&self) -> bool {
-        !matches!(self.backing, KvBacking::Owned)
-    }
-
-    /// Positions whose memory is backed: every slot unless pooled.
-    #[must_use]
-    pub fn mapped(&self) -> usize {
-        match &self.backing {
-            KvBacking::Pooled(p) => match p.as_slice() {
-                [both] if both.mapped_bytes() >= self.pooled_bytes(self.slots) => self.slots,
-                [_] => 0,
-                [keys, ..] => (keys.mapped_bytes() / self.row_bytes()).min(self.slots),
-                [] => self.slots,
-            },
-            KvBacking::Slab(mapped) => {
-                if mapped.load(Ordering::Acquire) {
-                    self.slots
-                } else {
-                    0
-                }
-            }
-            KvBacking::Owned => self.slots,
-        }
-    }
-
-    /// Pages more that [`KvCache::map`] of `positions` would take from the pool.
-    #[must_use]
-    pub fn pages_to(&self, positions: usize) -> usize {
-        let bytes = self.pooled_bytes(positions);
-        match &self.backing {
-            KvBacking::Pooled(p) => p.iter().map(|b| b.pages_to(bytes)).sum(),
-            KvBacking::Owned | KvBacking::Slab(_) => 0,
-        }
-    }
-
-    /// Backs the positions below `positions` (at most the capacity) with pages, zeroed on
-    /// `stream`. Does nothing for a cache that is not directly pooled.
-    pub fn map(&mut self, positions: usize, stream: &CudaStream) -> anyhow::Result<()> {
-        let bytes = self.pooled_bytes(positions);
-        if let KvBacking::Pooled(pooled) = &mut self.backing {
-            let more: usize = pooled.iter().map(|b| b.pages_to(bytes)).sum();
-            let free = pooled[0].pool().free_pages();
-            ensure!(
-                more <= free,
-                "the KV pool is out of pages: {more} more needed for {positions} positions, \
-                 {free} free"
-            );
-            for b in pooled {
-                b.map_to(bytes, stream)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns the pages past the first `positions` to the pool. Queued work must not
-    /// touch those positions any more. Does nothing for a cache that is not directly pooled.
-    pub fn unmap_from(&mut self, positions: usize) -> anyhow::Result<()> {
-        let bytes = self.pooled_bytes(positions);
-        if let KvBacking::Pooled(pooled) = &mut self.backing {
-            for b in pooled {
-                b.unmap_from(bytes)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The directly pooled reservations: the keys' and the values', or a packed ring's one.
-    #[must_use]
-    pub fn pooled(&self) -> Option<&[Pooled]> {
-        match &self.backing {
-            KvBacking::Pooled(p) => Some(p.as_slice()),
-            KvBacking::Owned | KvBacking::Slab(_) => None,
-        }
-    }
-
-    /// The directly pooled reservations, to map shared pages into.
-    pub fn pooled_mut(&mut self) -> Option<&mut [Pooled]> {
-        match &mut self.backing {
-            KvBacking::Pooled(p) => Some(p.as_mut_slice()),
-            KvBacking::Owned | KvBacking::Slab(_) => None,
-        }
-    }
-
-    /// Pages of the pool that the cache takes while it holds the positions below
-    /// `positions`, 0 unless directly pooled.
-    #[must_use]
-    pub fn pages_for(&self, positions: usize) -> usize {
-        let bytes = self.pooled_bytes(positions);
-        match &self.backing {
-            KvBacking::Pooled(p) => p
-                .iter()
-                .map(|b| bytes.min(b.reserved_bytes()).div_ceil(b.page_bytes()))
-                .sum(),
-            KvBacking::Owned | KvBacking::Slab(_) => 0,
-        }
-    }
-
-    fn new(
-        stream: &Arc<CudaStream>,
-        slots: usize,
-        window: Option<usize>,
-        format: KvFormat,
-    ) -> anyhow::Result<Self> {
-        ensure!(slots > 0, "a KV cache needs at least one slot");
-        u32::try_from(slots).context("too many KV cache slots")?;
-        ensure!(
-            window.is_none()
-                || matches!(
-                    format,
-                    KvFormat::Bf16 | KvFormat::Fp8 | KvFormat::Nvfp4 | KvFormat::Nvfp4G32
-                ),
-            "sliding caches are BF16, FP8, NVFP4 or NVFP4-G32"
-        );
-        let len = slots * KV_ROW;
-        let data = match format {
-            KvFormat::Bf16 => KvData::Bf16 {
-                keys: stream.alloc_zeros(len)?,
-                values: stream.alloc_zeros(len)?,
-            },
-            KvFormat::Fp8 => KvData::Fp8 {
-                keys: stream.alloc_zeros(len)?,
-                values: stream.alloc_zeros(len)?,
-            },
-            KvFormat::Nvfp4 => KvData::Nvfp4 {
-                keys: stream.alloc_zeros(slots * FP4_ROW)?,
-                values: stream.alloc_zeros(slots * FP4_ROW)?,
-            },
-            KvFormat::Nvfp4G32 => KvData::Nvfp4G32 {
-                keys: stream.alloc_zeros(slots * FP4_G32_ROW)?,
-                values: stream.alloc_zeros(slots * FP4_G32_ROW)?,
-            },
-            KvFormat::Mixed | KvFormat::Nvfp4All | KvFormat::Nvfp4G32All => {
-                anyhow::bail!("each cache takes a concrete format (BF16, FP8, NVFP4 or NVFP4-G32)")
-            }
-        };
-        Ok(Self {
-            data: ManuallyDrop::new(data),
-            slots,
-            window,
-            backing: KvBacking::Owned,
-        })
-    }
-
-    /// Whether the token at `position` fits: always for a sliding cache, below the capacity
-    /// for a global one.
-    #[must_use]
-    pub fn holds(&self, position: usize) -> bool {
-        self.window.is_some() || position < self.slots
-    }
-
-    /// Allocated cache slots. A sliding cache reuses the slots in a ring.
-    #[must_use]
-    pub fn slots(&self) -> usize {
-        self.slots
-    }
-
-    /// For a sliding cache: the device address and length in bytes of its key and value
-    /// buffers, and the bytes of one slot of each. Position `p < slots` lives in slot `p`,
-    /// so the first `min(p, slots)` slots hold every key and value at position `p`.
-    #[must_use]
-    pub fn ring_buffers(&self, stream: &CudaStream) -> Option<([(u64, usize); 2], usize)> {
-        self.window?;
-        let (keys, values) = match &*self.data {
-            KvData::Bf16 { keys, values } => {
-                (keys.device_ptr(stream).0, values.device_ptr(stream).0)
-            }
-            KvData::Fp8 { keys, values }
-            | KvData::Nvfp4 { keys, values }
-            | KvData::Nvfp4G32 { keys, values } => {
-                (keys.device_ptr(stream).0, values.device_ptr(stream).0)
-            }
-        };
-        let row_bytes = self.row_bytes();
-        let bytes = self.slots * row_bytes;
-        Some(([(keys, bytes), (values, bytes)], row_bytes))
-    }
-
-    /// The sliding window, or `None` for a global layer.
-    #[must_use]
-    pub fn window(&self) -> Option<usize> {
-        self.window
-    }
-
-    /// The concrete format stored by this cache.
-    #[must_use]
-    pub fn format(&self) -> KvFormat {
-        match *self.data {
-            KvData::Bf16 { .. } => KvFormat::Bf16,
-            KvData::Fp8 { .. } => KvFormat::Fp8,
-            KvData::Nvfp4 { .. } => KvFormat::Nvfp4,
-            KvData::Nvfp4G32 { .. } => KvFormat::Nvfp4G32,
-        }
-    }
-
-    /// Bytes of one slot in each of the key and value buffers.
-    #[must_use]
-    pub fn row_bytes(&self) -> usize {
-        match *self.data {
-            KvData::Bf16 { .. } => KV_ROW * size_of::<bf16>(),
-            KvData::Fp8 { .. } => KV_ROW,
-            KvData::Nvfp4 { .. } => FP4_ROW,
-            KvData::Nvfp4G32 { .. } => FP4_G32_ROW,
-        }
-    }
-
-    /// Elements of one slot in each of the key and value buffers: 1,024 values, or for
-    /// NVFP4 [`FP4_ROW`] / [`FP4_G32_ROW`] bytes.
-    #[must_use]
-    pub fn row_len(&self) -> usize {
-        match *self.data {
-            KvData::Nvfp4 { .. } => FP4_ROW,
-            KvData::Nvfp4G32 { .. } => FP4_G32_ROW,
-            _ => KV_ROW,
-        }
-    }
-
-    /// The key and value buffers in their stored format.
-    #[must_use]
-    pub fn data(&self) -> &KvData {
-        &self.data
-    }
-
-    /// The key and value buffers, for copying a saved cache back.
-    pub fn data_mut(&mut self) -> &mut KvData {
-        &mut self.data
-    }
-
-    /// Zeroes every slot, of a pooled cache every mapped one: it keeps its pages, which
-    /// the next sequence then needs not map again ([`KvCache::unmap_from`] returns them).
-    pub fn clear(&mut self, stream: &Arc<CudaStream>) -> anyhow::Result<()> {
-        let len = self.mapped() * self.row_len();
-        match &mut *self.data {
-            KvData::Bf16 { keys, values } => {
-                stream.memset_zeros(&mut keys.slice_mut(..len))?;
-                stream.memset_zeros(&mut values.slice_mut(..len))?;
-            }
-            KvData::Fp8 { keys, values }
-            | KvData::Nvfp4 { keys, values }
-            | KvData::Nvfp4G32 { keys, values } => {
-                stream.memset_zeros(&mut keys.slice_mut(..len))?;
-                stream.memset_zeros(&mut values.slice_mut(..len))?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Per-split partial results of [`Attention::decode_attention`] and the per-KV-head counts of
-/// finished splits, reused across calls and layers.
-///
-/// The kernel returns every count to zero, so calls must not overlap.
-#[derive(Debug)]
-pub struct AttentionScratch {
-    out: CudaSlice<f32>,
-    max: CudaSlice<f32>,
-    sum: CudaSlice<f32>,
-    counters: CudaSlice<u32>,
-}
-
-impl AttentionScratch {
-    /// Allocates partials and counters for one decode query.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if allocating CUDA scratch fails.
-    pub fn new(stream: &Arc<CudaStream>) -> anyhow::Result<Self> {
-        let rows = HEADS * MAX_WIDE_SPLITS;
-        Ok(Self {
-            out: stream.alloc_zeros(rows * HEAD_DIM)?,
-            max: stream.alloc_zeros(rows)?,
-            sum: stream.alloc_zeros(rows)?,
-            counters: stream.alloc_zeros(KV_HEADS)?,
-        })
-    }
-}
-
-/// What [`Attention::decode_step`] reads and writes besides the cache, the position and the
-/// scratch.
-pub struct DecodeStep<'a> {
-    /// Key and value projections, BF16 `[1024]`.
-    pub k_raw: &'a CudaSlice<bf16>,
-    /// Raw value projection, BF16 `[1024]`.
-    pub v_raw: &'a CudaSlice<bf16>,
-    /// Key and value convolution weights for this visit.
-    pub conv: KvConvWeights<'a>,
-    /// Conv states, F32 `[3, 1024]`.
-    pub k_state: &'a mut CudaSlice<f32>,
-    /// Value convolution history, F32 `[3, 1024]`, updated in place.
-    pub v_state: &'a mut CudaSlice<f32>,
-    /// Query projection `[24 * 128]` and relative-position projection `[24 * 16]`, with
-    /// their L2-clip scales of the same shapes.
-    pub q_raw: &'a CudaSlice<bf16>,
-    /// Query L2-clip scale, BF16 `[24 * 128]`.
-    pub q_scale: &'a CudaSlice<bf16>,
-    /// Relative-position projection, BF16 `[24 * 16]`.
-    pub r_raw: &'a CudaSlice<bf16>,
-    /// Relative-position L2-clip scale, BF16 `[24 * 16]`.
-    pub r_scale: &'a CudaSlice<bf16>,
-    /// The relative bias table `[16, extent]`.
-    pub table: &'a CudaSlice<bf16>,
-    /// Sink logits `[24]` and output gate projection `[24 * 128]`.
-    pub sinks: &'a CudaSlice<bf16>,
-    /// Output gate projection, BF16 `[24 * 128]`.
-    pub gate: &'a CudaSlice<bf16>,
-    /// For full attention, alpha and n_floor of the query log scaling.
-    pub log_scale: Option<(f32, f32)>,
-    /// L2 clipping threshold for query and key heads.
-    pub qk_threshold: f32,
-    /// L2 clipping threshold for relative-position heads.
-    pub rel_threshold: f32,
-    /// Epsilon for value-head RMS normalization.
-    pub eps: f32,
-    /// Receives the gated attention output `[24 * 128]`.
-    pub out: &'a mut CudaSlice<bf16>,
-    /// Fewest cache slots per split, [`MIN_SPLIT_SLOTS`] or [`ONE_TILE_SPLIT_SLOTS`]. The
-    /// summation order depends on it.
-    pub min_split_slots: usize,
-    /// Whether global NVFP4 / NVFP4-G32 caches above [`WIDE_MIN_CAPACITY`] should dispatch to
-    /// the contiguous all-8-head wide kernel (`decode_step_fp4[_g32]_wide` + combiner) instead
-    /// of the single-launch short-context kernel.
-    pub prefer_wide: bool,
-}
-
 /// Splits of the cache slots that [`Attention::decode_attention`] launches for a cache of
 /// `slots`: at most [`SPLITS`] (capped at `2 * sms / KV_HEADS` so one 2-block/SM wave covers
 /// the device), or fewer so that each covers at least `min_slots`.
@@ -1055,88 +258,43 @@ pub fn prefill_blocks(rows: usize) -> usize {
     (rows * (HEADS / KV_HEADS)).div_ceil(PREFILL_BLOCK_ROWS)
 }
 
-/// Partial results of [`Attention::prefill_attention`], the counts of finished segments
-/// per unit of rows, and the decode scratch of a single-row call, reused across calls and
-/// layers.
-///
-/// The kernel runs one block per SM. Each block stores at most two partial segments, so the
-/// partial buffer holds two output slots per SM, 22 MB on an RTX 5090,
-/// whatever the chunk size. The kernel returns every count to zero, so calls must not
-/// overlap.
-#[derive(Debug)]
-pub struct PrefillScratch {
-    partials: ArenaBuf<f32>,
-    counters: CudaSlice<u32>,
-    /// `[max_rows, KV_ROW]` E4M3 staging pair for sliding-window FP8 prefill
-    /// (`kv_pack_fp8_rows` + `input_keys == 2`), avoiding repeated per-Q-block
-    /// BF16->E4M3 conversion inside `prefill_attention_fp8_mma`.
-    kv_fp8_in: (CudaSlice<u8>, CudaSlice<u8>),
-    /// Blocks per launch, the device's SM count.
-    blocks: usize,
-    /// Most rows per call.
-    max_rows: usize,
-    /// Scratch of the decode kernel, which serves single rows.
-    decode: AttentionScratch,
+/// Threads per block for bulk KV append (`kv_append_rows*` and `kv_append_rows_packed*`).
+const fn append_threads(format: KvFormat) -> u32 {
+    match format {
+        KvFormat::Nvfp4 => (KV_ROW / 16) as u32,
+        KvFormat::Nvfp4G32 => (KV_ROW / 32) as u32,
+        _ => (KV_ROW / 8) as u32,
+    }
 }
 
-impl PrefillScratch {
-    /// Scratch for chunks of up to `max_rows` rows.
-    pub fn new(stream: &Arc<CudaStream>, max_rows: usize) -> anyhow::Result<Self> {
-        ensure!(
-            (1..=MAX_PREFILL_ROWS).contains(&max_rows),
-            "prefill takes 1 to {MAX_PREFILL_ROWS} rows, not {max_rows}"
-        );
-        let blocks = Self::sm_count(stream)?;
-        Ok(Self {
-            partials: ArenaBuf::Owned(stream.alloc_zeros(2 * blocks * PREFILL_SLOT)?),
-            counters: stream.alloc_zeros(prefill_blocks(max_rows) * KV_HEADS)?,
-            kv_fp8_in: (
-                stream.alloc_zeros(max_rows * KV_ROW)?,
-                stream.alloc_zeros(max_rows * KV_ROW)?,
-            ),
-            blocks,
-            max_rows,
-            decode: AttentionScratch::new(stream)?,
-        })
-    }
+/// Width of the bias table whose `[16, extent]` or `[24, extent]` buffer has `len` elements.
+fn extent(name: &str, len: usize, rows: usize) -> anyhow::Result<u32> {
+    ensure!(
+        len > 0 && len.is_multiple_of(rows),
+        "{name} has {len} elements, not a positive multiple of {rows}"
+    );
+    u32::try_from(len / rows).context("bias table too wide")
+}
 
-    /// Number of SMs (launch blocks) on `stream`'s device.
-    pub(crate) fn sm_count(stream: &Arc<CudaStream>) -> anyhow::Result<usize> {
-        Ok(usize::try_from(stream.context().attribute(
-            CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-        )?)?)
-    }
+/// Bias input to [`Attention::launch_prefill_attention`].
+enum PrefillBias<'a> {
+    Precomputed {
+        bias: CudaView<'a, bf16>,
+        extent: u32,
+    },
+    Fused {
+        rel: CudaView<'a, bf16>,
+        rel_table_t: CudaView<'a, bf16>,
+        extent: u32,
+    },
+}
 
-    /// Creates arena-backed prefill attention scratch from a pre-carved partials slice
-    /// (`2 * blocks * PREFILL_SLOT` F32 elements).
-    pub(crate) fn from_arena(
-        stream: &Arc<CudaStream>,
-        max_rows: usize,
-        blocks: usize,
-        partials: ArenaSlice<f32>,
-    ) -> anyhow::Result<Self> {
-        ensure!(
-            (1..=MAX_PREFILL_ROWS).contains(&max_rows),
-            "prefill takes 1 to {MAX_PREFILL_ROWS} rows, not {max_rows}"
-        );
-        ensure!(
-            partials.len() == 2 * blocks * PREFILL_SLOT,
-            "prefill attention partials len {} != {}",
-            partials.len(),
-            2 * blocks * PREFILL_SLOT
-        );
-        Ok(Self {
-            partials: ArenaBuf::Arena(partials),
-            counters: stream.alloc_zeros(prefill_blocks(max_rows) * KV_HEADS)?,
-            kv_fp8_in: (
-                stream.alloc_zeros(max_rows * KV_ROW)?,
-                stream.alloc_zeros(max_rows * KV_ROW)?,
-            ),
-            blocks,
-            max_rows,
-            decode: AttentionScratch::new(stream)?,
-        })
-    }
+/// Tree topology and staging buffers for [`Attention::attention_rows_tree`].
+struct TreeArgs<'a> {
+    tree_depth: &'a CudaSlice<u32>,
+    tree_attn_anc: &'a CudaSlice<i32>,
+    k_stage: &'a mut CudaSlice<u8>,
+    v_stage: &'a mut CudaSlice<u8>,
 }
 
 /// CUDA entry points for attention and its KV cache operations.
@@ -1144,39 +302,20 @@ impl PrefillScratch {
 pub struct Attention {
     relative_bias: CudaFunction,
     relative_bias_rows: CudaFunction,
-    kv_append: CudaFunction,
-    kv_append_fp8: CudaFunction,
-    kv_append_rows: CudaFunction,
-    kv_append_rows_fp8: CudaFunction,
+    kv_append: [CudaFunction; 2],
+    kv_append_rows: [CudaFunction; 4],
     kv_pack_fp8_rows: CudaFunction,
-    decode: CudaFunction,
-    decode_fp8: CudaFunction,
-    decode_step: CudaFunction,
-    decode_step_fp8: CudaFunction,
-    decode_step_fp4: CudaFunction,
-    decode_step_fp4_g32: CudaFunction,
-    decode_step_fp4_wide: CudaFunction,
-    decode_step_fp4_g32_wide: CudaFunction,
+    decode: [CudaFunction; 2],
+    decode_step: [CudaFunction; 4],
+    decode_step_wide: [CudaFunction; 2],
     decode_combine_wide: CudaFunction,
-    kv_append_rows_fp4: CudaFunction,
-    kv_append_rows_fp4_g32: CudaFunction,
-    kv_append_rows_packed: CudaFunction,
-    kv_append_rows_packed_fp8: CudaFunction,
-    kv_append_rows_packed_fp4: CudaFunction,
-    kv_append_rows_packed_fp4_g32: CudaFunction,
-    prefill_fp4: CudaFunction,
-    prefill_fp4_g32: CudaFunction,
-    /// `prefill_attention_fp4_mma`, for [`Products::Fp4`] on an NVFP4 cache.
-    prefill_fp4_mma: CudaFunction,
-    prefill_fp4_g32_mma: CudaFunction,
-    prefill: CudaFunction,
-    prefill_fp8: CudaFunction,
-    /// `prefill_attention_fp8_mma`, for [`Products::Fp8`].
-    prefill_fp8_mma: CudaFunction,
-    prefill_packed_fp4: CudaFunction,
-    prefill_packed_fp4_g32: CudaFunction,
-    prefill_packed: CudaFunction,
-    prefill_packed_fp8: CudaFunction,
+    kv_append_rows_packed: [CudaFunction; 4],
+    /// `prefill_attention_{bf16,fp8,fp4,fp4_g32}`.
+    prefill: [CudaFunction; 4],
+    /// `prefill_attention_{fp8,fp4,fp4_g32}_mma`.
+    prefill_mma: [CudaFunction; 3],
+    /// `prefill_attention_packed_{bf16,fp8,fp4,fp4_g32}`.
+    prefill_packed: [CudaFunction; 4],
     prefill_packed_fp8_mma: CudaFunction,
     /// `attention_rows_{bf16,fp8,fp4,fp4_g32}_<NT>` for NT = 1 to 3.
     rows: Vec<[CudaFunction; 4]>,
@@ -1196,113 +335,96 @@ pub struct Attention {
     kv_round_channels: CudaFunction,
 }
 
-/// A 4-bit rounding of the global caches' keys and values, applied before they are stored,
-/// to measure its cost in quality. The caches stay BF16.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KvRounding {
-    /// Four-bit rounding format simulated in the BF16 buffers.
-    pub quant: KvQuant,
-    /// Rounds each head in the Hadamard basis (see `kv_round_bf16`).
-    pub rotate: bool,
-    /// The visits whose writes are rounded, one bit per visit index.
-    pub visits: u64,
-    /// Keeps the newest positions, at least this many, rounded to E4M3 only and rounds them
-    /// to 4 bits as they age, before each prefill chunk (prefill only; 0 for none).
-    pub recent: usize,
-    /// Rounds aged keys with one scale per channel and group of positions, as KIVI does,
-    /// instead of per token. Needs `recent`.
-    pub keys_per_channel: bool,
+fn load_with_smem(
+    module: &Arc<CudaModule>,
+    name: &str,
+    smem: u32,
+    carveout100: bool,
+) -> anyhow::Result<CudaFunction> {
+    let function = module.load_function(name)?;
+    if smem > 0 {
+        crate::ops::set_max_dynamic_smem(&function, smem as usize)?;
+    }
+    if cfg!(sm89) && carveout100 {
+        // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
+        // so 26-44 KiB/CTA kernels fit 2-3 CTAs/SM without carveout throttling.
+        function.set_attribute(
+            CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+            100,
+        )?;
+    }
+    Ok(function)
 }
 
-impl Default for KvRounding {
-    fn default() -> Self {
-        Self {
-            quant: KvQuant::None,
-            rotate: false,
-            visits: u64::MAX,
-            recent: 0,
-            keys_per_channel: false,
-        }
-    }
+fn load_format_group(
+    module: &Arc<CudaModule>,
+    prefix: &str,
+    smems: [u32; 4],
+    carveout100: bool,
+) -> anyhow::Result<[CudaFunction; 4]> {
+    Ok([
+        load_with_smem(
+            module,
+            &format!("{prefix}_{}", FORMAT_SUFFIXES[0]),
+            smems[0],
+            carveout100,
+        )?,
+        load_with_smem(
+            module,
+            &format!("{prefix}_{}", FORMAT_SUFFIXES[1]),
+            smems[1],
+            carveout100,
+        )?,
+        load_with_smem(
+            module,
+            &format!("{prefix}_{}", FORMAT_SUFFIXES[2]),
+            smems[2],
+            carveout100,
+        )?,
+        load_with_smem(
+            module,
+            &format!("{prefix}_{}", FORMAT_SUFFIXES[3]),
+            smems[3],
+            carveout100,
+        )?,
+    ])
 }
 
-impl KvRounding {
-    /// Whether visit `visit`'s keys and values are rounded.
-    #[must_use]
-    pub fn applies(&self, visit: usize) -> bool {
-        self.quant != KvQuant::None && visit < 64 && (self.visits >> visit) & 1 == 1
-    }
-
-    /// The kernel's mode for aged rows: the 4-bit format.
-    fn mode(self) -> i32 {
-        match self.quant {
-            KvQuant::None => 0,
-            KvQuant::Nvfp4 => 1,
-            KvQuant::Q4_0 => 2,
-            KvQuant::Nvfp4G32 => 4,
-        }
-    }
-
-    /// The kernel's mode for rows as they are written: E4M3 while they are recent, the
-    /// 4-bit format otherwise.
-    fn write_mode(self) -> i32 {
-        if self.recent > 0 { 3 } else { self.mode() }
-    }
-
-    /// Rows per group of [`Self::keys_per_channel`].
-    #[must_use]
-    pub fn channel_rows(self) -> usize {
-        if self.quant == KvQuant::Nvfp4 { 16 } else { 32 }
-    }
-}
-
-/// The partials of [`Attention::attention_rows`] and [`Attention::attention_batch`]: per
-/// query row of up to 8 x 24, one output, max and sum per block of its KV head. The
-/// counters, two per KV head and batch row, count the finished blocks and combiners, and
-/// return to zero at the end of every call.
-#[derive(Debug)]
-pub struct RowsAttentionScratch {
-    /// Rows the partials and counters serve.
-    rows: usize,
-    out: CudaSlice<f32>,
-    max: CudaSlice<f32>,
-    sum: CudaSlice<f32>,
-    counters: CudaSlice<u32>,
-}
-
-impl RowsAttentionScratch {
-    /// Partials and counters for calls of up to `rows` rows: at least [`ROWS_MAX`] for
-    /// [`Attention::attention_rows`], up to [`BATCH_VERIFY_MAX_ROWS`] for
-    /// [`Attention::attention_batch`].
-    pub fn new(stream: &Arc<CudaStream>, rows: usize) -> anyhow::Result<Self> {
-        ensure!(
-            (1..=BATCH_VERIFY_MAX_ROWS).contains(&rows),
-            "{rows} rows, expected 1 to {BATCH_VERIFY_MAX_ROWS}"
-        );
-        let rows = rows.max(ROWS_MAX);
-        let queries = rows * HEADS * ROWS_PARTS;
-        Ok(Self {
-            rows,
-            out: stream.alloc_zeros(queries * HEAD_DIM)?,
-            max: stream.alloc_zeros(queries)?,
-            sum: stream.alloc_zeros(queries)?,
-            counters: stream.alloc_zeros(2 * KV_HEADS * rows)?,
+fn load_rows_table(
+    module: &Arc<CudaModule>,
+    prefix: &str,
+) -> anyhow::Result<Vec<[CudaFunction; 4]>> {
+    (1..=ROWS_QUERY_TILES)
+        .map(|nt| {
+            let carveout = nt == 1;
+            Ok([
+                load_with_smem(
+                    module,
+                    &format!("{prefix}_{}_{nt}", FORMAT_SUFFIXES[0]),
+                    ROWS_SHARED_BYTES[0],
+                    carveout,
+                )?,
+                load_with_smem(
+                    module,
+                    &format!("{prefix}_{}_{nt}", FORMAT_SUFFIXES[1]),
+                    ROWS_SHARED_BYTES[1],
+                    carveout,
+                )?,
+                load_with_smem(
+                    module,
+                    &format!("{prefix}_{}_{nt}", FORMAT_SUFFIXES[2]),
+                    ROWS_SHARED_BYTES[2],
+                    carveout,
+                )?,
+                load_with_smem(
+                    module,
+                    &format!("{prefix}_{}_{nt}", FORMAT_SUFFIXES[3]),
+                    ROWS_SHARED_BYTES[3],
+                    carveout,
+                )?,
+            ])
         })
-    }
-}
-
-fn check_len(name: &str, len: usize, want: usize) -> anyhow::Result<()> {
-    ensure!(len == want, "{name} has {len} elements, expected {want}");
-    Ok(())
-}
-
-/// Width of the bias table whose `[16, extent]` or `[24, extent]` buffer has `len` elements.
-fn extent(name: &str, len: usize, rows: usize) -> anyhow::Result<u32> {
-    ensure!(
-        len > 0 && len.is_multiple_of(rows),
-        "{name} has {len} elements, not a positive multiple of {rows}"
-    );
-    u32::try_from(len / rows).context("bias table too wide")
+        .collect()
 }
 
 impl Attention {
@@ -1310,20 +432,30 @@ impl Attention {
     ///
     /// # Errors
     ///
-    /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
+    /// Returns an error if the CUDA driver cannot load the modules or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        // SAFETY: the embedded cubin is built with this crate's target and kernel ABI.
-        unsafe { Self::load_cubin(ctx, cubin!("attention")) }
+        Self::from_modules(
+            ctx,
+            &load_module(ctx, "attention_decode", cubin!("attention_decode"))?,
+            &load_module(ctx, "attention_prefill", cubin!("attention_prefill"))?,
+            &load_module(ctx, "attention_rows", cubin!("attention_rows"))?,
+        )
     }
 
     pub(crate) fn load_with(
         ctx: &Arc<CudaContext>,
         cubins: &crate::gpu::Cubins<'_>,
     ) -> anyhow::Result<Self> {
-        Self::from_module(ctx, &cubins.load(ctx, "attention", cubin!("attention"))?)
+        Self::from_modules(
+            ctx,
+            &cubins.load(ctx, "attention_decode", cubin!("attention_decode"))?,
+            &cubins.load(ctx, "attention_prefill", cubin!("attention_prefill"))?,
+            &cubins.load(ctx, "attention_rows", cubin!("attention_rows"))?,
+        )
     }
 
-    /// Loads an externally compiled attention cubin for operator verification.
+    /// Loads an externally compiled decode attention cubin for operator verification, keeping
+    /// the embedded prefill and multi-row cubins.
     ///
     /// # Safety
     ///
@@ -1332,55 +464,22 @@ impl Attention {
     ///
     /// # Errors
     ///
-    /// Returns an error if the module or a required entry point cannot be loaded.
+    /// Returns an error if a module or a required entry point cannot be loaded.
     pub unsafe fn load_cubin(ctx: &Arc<CudaContext>, bytes: &[u8]) -> anyhow::Result<Self> {
-        Self::from_module(ctx, &load_module(ctx, "attention", bytes)?)
+        Self::from_modules(
+            ctx,
+            &load_module(ctx, "attention_decode", bytes)?,
+            &load_module(ctx, "attention_prefill", cubin!("attention_prefill"))?,
+            &load_module(ctx, "attention_rows", cubin!("attention_rows"))?,
+        )
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "loads all attention, packed-prefill, and adaptive split-K kernel entry points"
-    )]
-    fn from_module(
+    fn from_modules(
         ctx: &Arc<CudaContext>,
-        module: &Arc<cudarc::driver::CudaModule>,
+        decode: &Arc<CudaModule>,
+        prefill: &Arc<CudaModule>,
+        rows: &Arc<CudaModule>,
     ) -> anyhow::Result<Self> {
-        let rows_function =
-            |name: &str, smem: u32, carveout100: bool| -> anyhow::Result<CudaFunction> {
-                let function = module.load_function(name)?;
-                function.set_attribute(
-                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    smem.cast_signed(),
-                )?;
-                if cfg!(sm89) && carveout100 {
-                    // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
-                    // for NT=1/batch/decode kernels so 26-32 KiB/CTA fits 3 CTAs/SM (12 warps/SM).
-                    function.set_attribute(
-                        CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
-                        100,
-                    )?;
-                }
-                Ok(function)
-            };
-        let prefill = module.load_function("prefill_attention_bf16")?;
-        let prefill_fp8 = module.load_function("prefill_attention_fp8")?;
-        let prefill_fp8_mma = module.load_function("prefill_attention_fp8_mma")?;
-        let prefill_fp4 = module.load_function("prefill_attention_fp4")?;
-        let prefill_fp4_g32 = module.load_function("prefill_attention_fp4_g32")?;
-        let prefill_fp4_mma = module.load_function("prefill_attention_fp4_mma")?;
-        let prefill_fp4_g32_mma = module.load_function("prefill_attention_fp4_g32_mma")?;
-        for function in [&prefill, &prefill_fp8, &prefill_fp4, &prefill_fp4_g32] {
-            function.set_attribute(
-                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                PREFILL_SHARED_BYTES.cast_signed(),
-            )?;
-        }
-        for function in [&prefill_fp8_mma, &prefill_fp4_mma, &prefill_fp4_g32_mma] {
-            function.set_attribute(
-                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                PREFILL_WS_SHARED_BYTES.cast_signed(),
-            )?;
-        }
         let sms = u32::try_from(
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
         )?;
@@ -1388,192 +487,91 @@ impl Attention {
             Ok("1" | "true" | "TRUE" | "yes" | "YES") => BatchSplitMode::Exact,
             _ => BatchSplitMode::Auto,
         };
-        let prefill_packed = module.load_function("prefill_attention_packed_bf16")?;
-        let prefill_packed_fp8 = module.load_function("prefill_attention_packed_fp8")?;
-        let prefill_packed_fp8_mma = module.load_function("prefill_attention_packed_fp8_mma")?;
-        let prefill_packed_fp4 = module.load_function("prefill_attention_packed_fp4")?;
-        let prefill_packed_fp4_g32 = module.load_function("prefill_attention_packed_fp4_g32")?;
-        for function in [
-            &prefill_packed,
-            &prefill_packed_fp8,
-            &prefill_packed_fp8_mma,
-            &prefill_packed_fp4,
-            &prefill_packed_fp4_g32,
-        ] {
-            function.set_attribute(
-                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                PREFILL_PACKED_SHARED_BYTES.cast_signed(),
-            )?;
-        }
-        let decode_step_fp4 = module.load_function("decode_step_fp4")?;
-        let decode_step_fp4_g32 = module.load_function("decode_step_fp4_g32")?;
-        let decode_step_fp4_wide =
-            rows_function("decode_step_fp4_wide", WIDE_SHARED_BYTES[0], true)?;
-        let decode_step_fp4_g32_wide =
-            rows_function("decode_step_fp4_g32_wide", WIDE_SHARED_BYTES[1], true)?;
-        if cfg!(sm89) {
-            // On sm_89, DecodeShared<Fp4*> needs 40-44 KiB/blk; prefer the 100 KB SMEM carveout
+        let decode_step = [
+            decode.load_function("decode_step_bf16")?,
+            decode.load_function("decode_step_fp8")?,
+            // On sm_89, DecodeShared<Fp4*> needs 40-44 KiB/blk; prefer 100% SMEM carveout
             // so 2 blocks/SM stay resident and co-schedule cleanly with `prefetch_l2_paced`.
-            for f in [&decode_step_fp4, &decode_step_fp4_g32] {
-                f.set_attribute(
-                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
-                    100,
-                )?;
-            }
-        }
+            load_with_smem(decode, "decode_step_fp4", 0, true)?,
+            load_with_smem(decode, "decode_step_fp4_g32", 0, true)?,
+        ];
         Ok(Self {
-            relative_bias: module.load_function("relative_bias_bf16")?,
-            relative_bias_rows: module.load_function("relative_bias_rows_bf16")?,
-            kv_append: module.load_function("kv_append_bf16")?,
-            kv_append_fp8: module.load_function("kv_append_fp8")?,
-            kv_append_rows: module.load_function("kv_append_rows_bf16")?,
-            kv_append_rows_fp8: module.load_function("kv_append_rows_fp8")?,
-            kv_pack_fp8_rows: module.load_function("kv_pack_fp8_rows")?,
-            decode: module.load_function("decode_attention_bf16")?,
-            decode_fp8: module.load_function("decode_attention_fp8")?,
-            decode_step: module.load_function("decode_step_bf16")?,
-            decode_step_fp8: module.load_function("decode_step_fp8")?,
-            decode_step_fp4,
-            decode_step_fp4_g32,
-            decode_step_fp4_wide,
-            decode_step_fp4_g32_wide,
-            decode_combine_wide: module.load_function("decode_combine_wide")?,
-            kv_append_rows_fp4: module.load_function("kv_append_rows_fp4")?,
-            kv_append_rows_fp4_g32: module.load_function("kv_append_rows_fp4_g32")?,
-            kv_append_rows_packed: module.load_function("kv_append_rows_packed_bf16")?,
-            kv_append_rows_packed_fp8: module.load_function("kv_append_rows_packed_fp8")?,
-            kv_append_rows_packed_fp4: module.load_function("kv_append_rows_packed_fp4")?,
-            kv_append_rows_packed_fp4_g32: module.load_function("kv_append_rows_packed_fp4_g32")?,
-            prefill_fp4,
-            prefill_fp4_g32,
-            prefill_fp4_mma,
-            prefill_fp4_g32_mma,
-            prefill,
-            prefill_fp8,
-            prefill_fp8_mma,
-            prefill_packed_fp4,
-            prefill_packed_fp4_g32,
-            prefill_packed,
-            prefill_packed_fp8,
-            prefill_packed_fp8_mma,
-            rows: (1..=ROWS_QUERY_TILES)
-                .map(|nt| {
-                    let carveout = nt == 1;
-                    Ok([
-                        rows_function(
-                            &format!("attention_rows_bf16_{nt}"),
-                            ROWS_SHARED_BYTES[0],
-                            carveout,
-                        )?,
-                        rows_function(
-                            &format!("attention_rows_fp8_{nt}"),
-                            ROWS_SHARED_BYTES[1],
-                            carveout,
-                        )?,
-                        rows_function(
-                            &format!("attention_rows_fp4_{nt}"),
-                            ROWS_SHARED_BYTES[2],
-                            carveout,
-                        )?,
-                        rows_function(
-                            &format!("attention_rows_fp4_g32_{nt}"),
-                            ROWS_SHARED_BYTES[3],
-                            carveout,
-                        )?,
-                    ])
-                })
-                .collect::<anyhow::Result<_>>()?,
-            rows_tree: (1..=ROWS_QUERY_TILES)
-                .map(|nt| {
-                    let carveout = nt == 1;
-                    Ok([
-                        rows_function(
-                            &format!("attention_rows_tree_bf16_{nt}"),
-                            ROWS_SHARED_BYTES[0],
-                            carveout,
-                        )?,
-                        rows_function(
-                            &format!("attention_rows_tree_fp8_{nt}"),
-                            ROWS_SHARED_BYTES[1],
-                            carveout,
-                        )?,
-                        rows_function(
-                            &format!("attention_rows_tree_fp4_{nt}"),
-                            ROWS_SHARED_BYTES[2],
-                            carveout,
-                        )?,
-                        rows_function(
-                            &format!("attention_rows_tree_fp4_g32_{nt}"),
-                            ROWS_SHARED_BYTES[3],
-                            carveout,
-                        )?,
-                    ])
-                })
-                .collect::<anyhow::Result<_>>()?,
-            batch: [
-                rows_function("attention_batch_bf16", ROWS_SHARED_BYTES[0], true)?,
-                rows_function("attention_batch_fp8", ROWS_SHARED_BYTES[1], true)?,
-                rows_function("attention_batch_fp4", ROWS_SHARED_BYTES[2], true)?,
-                rows_function("attention_batch_fp4_g32", ROWS_SHARED_BYTES[3], true)?,
+            relative_bias: decode.load_function("relative_bias_bf16")?,
+            relative_bias_rows: decode.load_function("relative_bias_rows_bf16")?,
+            kv_append: [
+                decode.load_function("kv_append_bf16")?,
+                decode.load_function("kv_append_fp8")?,
             ],
-            batch_verify: (1..=ROWS_QUERY_TILES)
-                .map(|nt| {
-                    let carveout = nt == 1;
-                    Ok([
-                        rows_function(
-                            &format!("attention_batch_verify_bf16_{nt}"),
-                            ROWS_SHARED_BYTES[0],
-                            carveout,
-                        )?,
-                        rows_function(
-                            &format!("attention_batch_verify_fp8_{nt}"),
-                            ROWS_SHARED_BYTES[1],
-                            carveout,
-                        )?,
-                        rows_function(
-                            &format!("attention_batch_verify_fp4_{nt}"),
-                            ROWS_SHARED_BYTES[2],
-                            carveout,
-                        )?,
-                        rows_function(
-                            &format!("attention_batch_verify_fp4_g32_{nt}"),
-                            ROWS_SHARED_BYTES[3],
-                            carveout,
-                        )?,
-                    ])
-                })
-                .collect::<anyhow::Result<_>>()?,
-            batch_nosplit: (1..=ROWS_QUERY_TILES)
-                .map(|nt| {
-                    let carveout = nt == 1;
-                    Ok([
-                        rows_function(
-                            &format!("attention_batch_nosplit_bf16_{nt}"),
-                            ROWS_SHARED_BYTES[0],
-                            carveout,
-                        )?,
-                        rows_function(
-                            &format!("attention_batch_nosplit_fp8_{nt}"),
-                            ROWS_SHARED_BYTES[1],
-                            carveout,
-                        )?,
-                        rows_function(
-                            &format!("attention_batch_nosplit_fp4_{nt}"),
-                            ROWS_SHARED_BYTES[2],
-                            carveout,
-                        )?,
-                        rows_function(
-                            &format!("attention_batch_nosplit_fp4_g32_{nt}"),
-                            ROWS_SHARED_BYTES[3],
-                            carveout,
-                        )?,
-                    ])
-                })
-                .collect::<anyhow::Result<_>>()?,
+            kv_append_rows: load_format_group(prefill, "kv_append_rows", [0; 4], false)?,
+            kv_pack_fp8_rows: prefill.load_function("kv_pack_fp8_rows")?,
+            decode: [
+                decode.load_function("decode_attention_bf16")?,
+                decode.load_function("decode_attention_fp8")?,
+            ],
+            decode_step,
+            decode_step_wide: [
+                load_with_smem(decode, "decode_step_fp4_wide", WIDE_SHARED_BYTES[0], true)?,
+                load_with_smem(
+                    decode,
+                    "decode_step_fp4_g32_wide",
+                    WIDE_SHARED_BYTES[1],
+                    true,
+                )?,
+            ],
+            decode_combine_wide: decode.load_function("decode_combine_wide")?,
+            kv_append_rows_packed: load_format_group(
+                prefill,
+                "kv_append_rows_packed",
+                [0; 4],
+                false,
+            )?,
+            prefill: load_format_group(
+                prefill,
+                "prefill_attention",
+                [PREFILL_SHARED_BYTES; 4],
+                false,
+            )?,
+            prefill_mma: [
+                load_with_smem(
+                    prefill,
+                    "prefill_attention_fp8_mma",
+                    PREFILL_WS_SHARED_BYTES,
+                    false,
+                )?,
+                load_with_smem(
+                    prefill,
+                    "prefill_attention_fp4_mma",
+                    PREFILL_WS_SHARED_BYTES,
+                    false,
+                )?,
+                load_with_smem(
+                    prefill,
+                    "prefill_attention_fp4_g32_mma",
+                    PREFILL_WS_SHARED_BYTES,
+                    false,
+                )?,
+            ],
+            prefill_packed: load_format_group(
+                prefill,
+                "prefill_attention_packed",
+                [PREFILL_PACKED_SHARED_BYTES; 4],
+                false,
+            )?,
+            prefill_packed_fp8_mma: load_with_smem(
+                prefill,
+                "prefill_attention_packed_fp8_mma",
+                PREFILL_PACKED_SHARED_BYTES,
+                false,
+            )?,
+            rows: load_rows_table(rows, "attention_rows")?,
+            rows_tree: load_rows_table(rows, "attention_rows_tree")?,
+            batch: load_format_group(rows, "attention_batch", ROWS_SHARED_BYTES, true)?,
+            batch_verify: load_rows_table(rows, "attention_batch_verify")?,
+            batch_nosplit: load_rows_table(rows, "attention_batch_nosplit")?,
             sms,
             batch_split_mode,
-            kv_round: module.load_function("kv_round_bf16")?,
-            kv_round_channels: module.load_function("kv_round_channels_bf16")?,
+            kv_round: decode.load_function("kv_round_bf16")?,
+            kv_round_channels: decode.load_function("kv_round_channels_bf16")?,
         })
     }
 
@@ -1745,82 +743,21 @@ impl Attention {
         scratch: &mut RowsAttentionScratch,
         out: &mut impl DeviceOut<bf16>,
     ) -> anyhow::Result<()> {
-        let (q, k, v, bias, sinks) = (q.view(), k.view(), v.view(), bias.view(), sinks.view());
-        let mut out = out.view_mut();
-        if let Some(gate) = gate {
-            check_len("gate", gate.len(), rows * HEADS * HEAD_DIM)?;
-        }
-        ensure!(
-            (1..=ROWS_MAX).contains(&rows),
-            "{rows} rows, expected 1 to {ROWS_MAX}"
-        );
-        check_len("q", q.len(), rows * HEADS * HEAD_DIM)?;
-        check_len("k", k.len(), rows * KV_ROW)?;
-        check_len("v", v.len(), rows * KV_ROW)?;
-        check_len("sinks", sinks.len(), rows * HEADS)?;
-        check_len("out", out.len(), rows * HEADS * HEAD_DIM)?;
-        check_len("start", start.len(), 1)?;
-        let extent = extent("bias", bias.len(), rows * HEADS)?;
-        let slots = u32::try_from(cache.slots)?;
-        let window = u32::try_from(cache.window.unwrap_or(0)).context("window too large")?;
-        // The entry point for the 8-column tiles of query rows, ceil(3 rows / 8).
-        let entry = &self.rows[(3 * rows).div_ceil(8) - 1];
-        let (function, smem) = match *cache.data {
-            KvData::Bf16 { .. } => (&entry[0], ROWS_SHARED_BYTES[0]),
-            KvData::Fp8 { .. } => (&entry[1], ROWS_SHARED_BYTES[1]),
-            KvData::Nvfp4 { .. } => (&entry[2], ROWS_SHARED_BYTES[2]),
-            KvData::Nvfp4G32 { .. } => (&entry[3], ROWS_SHARED_BYTES[3]),
-        };
-        let mut args = KernelArgs::default();
-        args.ptr(&q, stream).ptr(&k, stream).ptr(&v, stream);
-        match &mut *cache.data {
-            KvData::Bf16 { keys, values } => args.ptr_mut(keys, stream).ptr_mut(values, stream),
-            KvData::Fp8 { keys, values }
-            | KvData::Nvfp4 { keys, values }
-            | KvData::Nvfp4G32 { keys, values } => {
-                args.ptr_mut(keys, stream).ptr_mut(values, stream)
-            }
-        };
-        args.ptr(&bias, stream)
-            .ptr(&sinks, stream)
-            .ptr_mut(&mut scratch.out, stream)
-            .ptr_mut(&mut scratch.max, stream)
-            .ptr_mut(&mut scratch.sum, stream)
-            .ptr_mut(&mut scratch.counters, stream)
-            .ptr_mut(&mut out, stream)
-            .opt(gate, stream)
-            .ptr(start, stream)
-            .i32(i32::try_from(rows)?)
-            .u32(slots)
-            .u32(window)
-            .u32(extent)
-            .f32(SCALE);
-        let min_splits = if cfg!(cluster16) {
-            ((3 * rows).min(24) as u32).saturating_sub(2).max(1)
-        } else {
-            12
-        };
-        let rows_blocks = exact_split_blocks(self.sms, slots).max(min_splits) + 2;
-        let config = LaunchConfig {
-            grid_dim: (KV_HEADS as u32, rows_blocks, 1),
-            block_dim: (ROWS_THREADS, 1, 1),
-            shared_mem_bytes: smem,
-        };
-        // SAFETY: the arguments match `attention_rows_bf16_<NT>(const bf16* q, const bf16*
-        // k_new, const bf16* v_new, bf16* k_cache, bf16* v_cache, const bf16* bias, const
-        // bf16* sinks, float* partial_out, float* partial_max, float* partial_sum, unsigned*
-        // counters, bf16* out, const bf16* gate, const unsigned* start, int rows, unsigned
-        // slots, unsigned window, unsigned extent, float scale)`, or `attention_rows_fp8_<NT>`
-        // with `uint8_t*` caches. The kernel reads slots below min(start + rows, slots) of the
-        // caches, which the caller checked the cache holds, and `rows` rows of q, k, v, bias,
-        // sinks and gate (if any). It writes partials for `rows` x 24 query rows of
-        // `ROWS_PARTS` partials, which the scratch holds, uses the scratch's 16 counters,
-        // which every call leaves at zero, and writes `rows` rows of `out`. The combining
-        // blocks write the rows' keys and values at slots (start + row) mod slots once every
-        // block of their KV head has finished reading the cache; no two blocks write the same
-        // elements, since rows <= 8 < slots. Before `pdl_wait` it reads only `start` and the
-        // caches, which no kernel of the pass writes before this one.
-        unsafe { args.launch_pdl(stream, function, config) }
+        self.launch_attention_rows(
+            stream,
+            &q.view(),
+            &k.view(),
+            &v.view(),
+            cache,
+            start,
+            rows,
+            &bias.view(),
+            &sinks.view(),
+            gate,
+            scratch,
+            &mut out.view_mut(),
+            None,
+        )
     }
 
     /// Tree-verify variant of [`Self::attention_rows`]: row `r` sits at sequence position
@@ -1851,8 +788,48 @@ impl Attention {
         k_stage: &mut CudaSlice<u8>,
         v_stage: &mut CudaSlice<u8>,
     ) -> anyhow::Result<()> {
-        let (q, k, v, bias, sinks) = (q.view(), k.view(), v.view(), bias.view(), sinks.view());
-        let mut out = out.view_mut();
+        self.launch_attention_rows(
+            stream,
+            &q.view(),
+            &k.view(),
+            &v.view(),
+            cache,
+            start,
+            rows,
+            &bias.view(),
+            &sinks.view(),
+            gate,
+            scratch,
+            &mut out.view_mut(),
+            Some(TreeArgs {
+                tree_depth,
+                tree_attn_anc,
+                k_stage,
+                v_stage,
+            }),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared launcher for attention_rows and attention_rows_tree"
+    )]
+    fn launch_attention_rows(
+        &self,
+        stream: &CudaStream,
+        q: &CudaView<'_, bf16>,
+        k: &CudaView<'_, bf16>,
+        v: &CudaView<'_, bf16>,
+        cache: &KvCache,
+        start: &CudaSlice<u32>,
+        rows: usize,
+        bias: &CudaView<'_, bf16>,
+        sinks: &CudaView<'_, bf16>,
+        gate: Option<&CudaView<'_, bf16>>,
+        scratch: &mut RowsAttentionScratch,
+        out: &mut CudaViewMut<'_, bf16>,
+        tree: Option<TreeArgs<'_>>,
+    ) -> anyhow::Result<()> {
         if let Some(gate) = gate {
             check_len("gate", gate.len(), rows * HEADS * HEAD_DIM)?;
         }
@@ -1866,46 +843,50 @@ impl Attention {
         check_len("sinks", sinks.len(), rows * HEADS)?;
         check_len("out", out.len(), rows * HEADS * HEAD_DIM)?;
         check_len("start", start.len(), 1)?;
-        check_len("tree_depth", tree_depth.len(), ROWS_MAX)?;
-        check_len("tree_attn_anc", tree_attn_anc.len(), ROWS_MAX * ROWS_MAX)?;
-        check_len("k_stage", k_stage.len(), ROWS_MAX * cache.row_bytes())?;
-        check_len("v_stage", v_stage.len(), ROWS_MAX * cache.row_bytes())?;
+        if let Some(tree) = &tree {
+            check_len("tree_depth", tree.tree_depth.len(), ROWS_MAX)?;
+            check_len(
+                "tree_attn_anc",
+                tree.tree_attn_anc.len(),
+                ROWS_MAX * ROWS_MAX,
+            )?;
+            check_len("k_stage", tree.k_stage.len(), ROWS_MAX * cache.row_bytes())?;
+            check_len("v_stage", tree.v_stage.len(), ROWS_MAX * cache.row_bytes())?;
+        }
         let extent = extent("bias", bias.len(), rows * HEADS)?;
         let slots = u32::try_from(cache.slots)?;
         let window = u32::try_from(cache.window.unwrap_or(0)).context("window too large")?;
-        let entry = &self.rows_tree[(3 * rows).div_ceil(8) - 1];
-        let (function, smem) = match *cache.data {
-            KvData::Bf16 { .. } => (&entry[0], ROWS_SHARED_BYTES[0]),
-            KvData::Fp8 { .. } => (&entry[1], ROWS_SHARED_BYTES[1]),
-            KvData::Nvfp4 { .. } => (&entry[2], ROWS_SHARED_BYTES[2]),
-            KvData::Nvfp4G32 { .. } => (&entry[3], ROWS_SHARED_BYTES[3]),
+        let nt_idx = (3 * rows).div_ceil(8) - 1;
+        let fmt_idx = cache.data.format_idx();
+        let function = if tree.is_some() {
+            &self.rows_tree[nt_idx][fmt_idx]
+        } else {
+            &self.rows[nt_idx][fmt_idx]
         };
+        let smem = ROWS_SHARED_BYTES[fmt_idx];
         let mut args = KernelArgs::default();
-        args.ptr(&q, stream).ptr(&k, stream).ptr(&v, stream);
-        match &*cache.data {
-            KvData::Bf16 { keys, values } => args.ptr(keys, stream).ptr(values, stream),
-            KvData::Fp8 { keys, values }
-            | KvData::Nvfp4 { keys, values }
-            | KvData::Nvfp4G32 { keys, values } => args.ptr(keys, stream).ptr(values, stream),
-        };
-        args.ptr(&bias, stream)
-            .ptr(&sinks, stream)
+        args.ptr(q, stream).ptr(k, stream).ptr(v, stream);
+        cache.data.push_args(&mut args, stream);
+        args.ptr(bias, stream)
+            .ptr(sinks, stream)
             .ptr_mut(&mut scratch.out, stream)
             .ptr_mut(&mut scratch.max, stream)
             .ptr_mut(&mut scratch.sum, stream)
             .ptr_mut(&mut scratch.counters, stream)
-            .ptr_mut(&mut out, stream)
+            .ptr_mut(out, stream)
             .opt(gate, stream)
             .ptr(start, stream)
             .i32(i32::try_from(rows)?)
             .u32(slots)
             .u32(window)
             .u32(extent)
-            .f32(SCALE)
-            .ptr(tree_depth, stream)
-            .ptr(tree_attn_anc, stream)
-            .ptr_mut(k_stage, stream)
-            .ptr_mut(v_stage, stream);
+            .f32(SCALE);
+        if let Some(tree) = tree {
+            args.ptr(tree.tree_depth, stream)
+                .ptr(tree.tree_attn_anc, stream)
+                .ptr_mut(tree.k_stage, stream)
+                .ptr_mut(tree.v_stage, stream);
+        }
         let min_splits = if cfg!(cluster16) {
             ((3 * rows).min(24) as u32).saturating_sub(2).max(1)
         } else {
@@ -1917,10 +898,12 @@ impl Attention {
             block_dim: (ROWS_THREADS, 1, 1),
             shared_mem_bytes: smem,
         };
-        // SAFETY: matches `attention_rows_tree_{bf16,fp8,fp4}_<NT>`; `k_cache` and
-        // `v_cache` are read-only below `min(*start, slots)`, `k_stage` and `v_stage` hold
-        // 8 rows of `cache.row_bytes()` bytes in the cache's native format, and only
-        // `start`, `k_cache`, `v_cache` are read before `pdl_wait`.
+        // SAFETY: the arguments match `attention_rows[_tree]_{bf16,fp8,fp4,fp4_g32}_<NT>`.
+        // All buffers are sized for `rows` rows and `slots` cache slots as checked above;
+        // `attention_rows` takes `&mut KvCache` at its public boundary and writes slots
+        // `(start + row) mod slots` after reading, while `attention_rows_tree` leaves `cache`
+        // read-only and writes `k_stage`/`v_stage`. Only `start` and the caches are read
+        // before `pdl_wait`.
         unsafe { args.launch_pdl(stream, function, config) }
     }
 
@@ -2020,42 +1003,38 @@ impl Attention {
         let slots = u32::try_from(like.slots)?;
         let window = u32::try_from(like.window.unwrap_or(0)).context("window too large")?;
         let split_blocks = batch_split_blocks(self.sms, seqs, like.slots, mode);
-        let format_idx = match *like.data {
-            KvData::Bf16 { .. } => 0,
-            KvData::Fp8 { .. } => 1,
-            KvData::Nvfp4 { .. } => 2,
-            KvData::Nvfp4G32 { .. } => 3,
-        };
+        let format_idx = like.data.format_idx();
         let smem = ROWS_SHARED_BYTES[format_idx];
         let nt_idx = (3 * rows_per_seq).div_ceil(8) - 1;
-        if split_blocks == 1 {
-            return self.launch_batch_nosplit(
-                stream,
-                nt_idx,
-                format_idx,
-                &q,
-                &k,
-                &v,
-                batch,
-                &bias,
-                &sinks,
-                &mut out,
-                gate,
-                seqs,
-                rows_per_seq,
-                slots,
-                window,
-                extent,
-            );
-        }
         let mut args = KernelArgs::default();
         args.ptr(&q, stream)
             .ptr(&k, stream)
             .ptr(&v, stream)
             .ptr(&batch.states, stream)
             .ptr(&bias, stream)
-            .ptr(&sinks, stream)
-            .ptr_mut(&mut scratch.out, stream)
+            .ptr(&sinks, stream);
+        if split_blocks == 1 {
+            args.ptr_mut(&mut out, stream)
+                .opt(gate, stream)
+                .ptr(&batch.positions, stream)
+                .i32(i32::try_from(rows_per_seq)?)
+                .u32(slots)
+                .u32(window)
+                .u32(extent)
+                .f32(SCALE);
+            let config = LaunchConfig {
+                grid_dim: (KV_HEADS as u32, 1, u32::try_from(seqs)?),
+                block_dim: (ROWS_THREADS, 1, 1),
+                shared_mem_bytes: smem,
+            };
+            // SAFETY: matches `attention_batch_nosplit_{bf16,fp8,fp4,fp4_g32}_<NT>`; each CTA
+            // owns one `(kv_head, seq)` pair exclusively, combines in shared memory/registers
+            // without touching `scratch`, writes `out`, and appends `k`/`v`.
+            return unsafe {
+                args.launch_pdl(stream, &self.batch_nosplit[nt_idx][format_idx], config)
+            };
+        }
+        args.ptr_mut(&mut scratch.out, stream)
             .ptr_mut(&mut scratch.max, stream)
             .ptr_mut(&mut scratch.sum, stream)
             .ptr_mut(&mut scratch.counters, stream)
@@ -2085,21 +1064,16 @@ impl Attention {
             -split_blocks.cast_signed()
         };
         let function = if rows_per_seq == 1 {
-            args.u32(slots)
-                .u32(window)
-                .u32(extent)
-                .f32(SCALE)
-                .i32(split_arg);
             &self.batch[format_idx]
         } else {
-            args.i32(i32::try_from(rows_per_seq)?)
-                .u32(slots)
-                .u32(window)
-                .u32(extent)
-                .f32(SCALE)
-                .i32(split_arg);
+            args.i32(i32::try_from(rows_per_seq)?);
             &self.batch_verify[nt_idx][format_idx]
         };
+        args.u32(slots)
+            .u32(window)
+            .u32(extent)
+            .f32(SCALE)
+            .i32(split_arg);
         let grid_dim = if split_in_z {
             (KV_HEADS as u32, u32::try_from(seqs)?, grid_y)
         } else {
@@ -2110,63 +1084,11 @@ impl Attention {
             block_dim: (ROWS_THREADS, 1, 1),
             shared_mem_bytes: smem,
         };
-        // SAFETY: matches `attention_batch_{bf16,fp8,fp4}` (when `rows_per_seq == 1`) or
-        // `attention_batch_verify_{bf16,fp8,fp4}_<NT>`; sequence `z` attends over
+        // SAFETY: matches `attention_batch_{bf16,fp8,fp4,fp4_g32}` (when `rows_per_seq == 1`)
+        // or `attention_batch_verify_{bf16,fp8,fp4,fp4_g32}_<NT>`; sequence `z` attends over
         // `rows_per_seq` rows at `positions[z]` in its own cache, uses partials within
         // `scratch.rows`, and single-block combine leaves every counter at zero without
         // spin-waiting.
-        unsafe { args.launch_pdl(stream, function, config) }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors attention_batch_nosplit parameters"
-    )]
-    fn launch_batch_nosplit(
-        &self,
-        stream: &CudaStream,
-        nt_idx: usize,
-        format_idx: usize,
-        q: &CudaView<'_, bf16>,
-        k: &CudaView<'_, bf16>,
-        v: &CudaView<'_, bf16>,
-        batch: &BatchRows<'_>,
-        bias: &CudaView<'_, bf16>,
-        sinks: &CudaView<'_, bf16>,
-        out: &mut cudarc::driver::CudaViewMut<'_, bf16>,
-        gate: Option<&CudaView<'_, bf16>>,
-        seqs: usize,
-        rows_per_seq: usize,
-        slots: u32,
-        window: u32,
-        extent: u32,
-    ) -> anyhow::Result<()> {
-        let function = &self.batch_nosplit[nt_idx][format_idx];
-        let smem = ROWS_SHARED_BYTES[format_idx];
-        let mut args = KernelArgs::default();
-        args.ptr(q, stream)
-            .ptr(k, stream)
-            .ptr(v, stream)
-            .ptr(&batch.states, stream)
-            .ptr(bias, stream)
-            .ptr(sinks, stream)
-            .ptr_mut(out, stream)
-            .opt(gate, stream)
-            .ptr(&batch.positions, stream)
-            .i32(i32::try_from(rows_per_seq)?)
-            .u32(slots)
-            .u32(window)
-            .u32(extent)
-            .f32(SCALE);
-        let config = LaunchConfig {
-            grid_dim: (KV_HEADS as u32, 1, u32::try_from(seqs)?),
-            block_dim: (ROWS_THREADS, 1, 1),
-            shared_mem_bytes: smem,
-        };
-        // SAFETY: matches `attention_batch_nosplit_{bf16,fp8,fp4}_<NT>`; each CTA owns
-        // one `(kv_head, seq)` pair exclusively, reads all cache slots and recent keys,
-        // combines in shared memory/registers without touching `scratch`, writes `out`,
-        // and appends `k`/`v` after synchronizing its warps.
         unsafe { args.launch_pdl(stream, function, config) }
     }
 
@@ -2269,32 +1191,23 @@ impl Attention {
         check_len("v", v.len(), KV_ROW)?;
         check_len("position", position.len(), 1)?;
         let slots = u32::try_from(cache.slots)?;
+        let fmt_idx = cache.data.format_idx();
+        ensure!(
+            fmt_idx < 2,
+            "NVFP4 caches append through the fused decode step"
+        );
         let config = LaunchConfig {
             grid_dim: (1, 1, 1),
             block_dim: ((KV_ROW / 8) as u32, 1, 1),
             shared_mem_bytes: 0,
         };
-        let function = match *cache.data {
-            KvData::Bf16 { .. } => &self.kv_append,
-            KvData::Fp8 { .. } => &self.kv_append_fp8,
-            KvData::Nvfp4 { .. } | KvData::Nvfp4G32 { .. } => {
-                anyhow::bail!("NVFP4 caches append through the fused decode step")
-            }
-        };
-        let mut launch = stream.launch_builder(function);
+        let mut launch = stream.launch_builder(&self.kv_append[fmt_idx]);
         launch.arg(&k).arg(&v);
-        match &mut *cache.data {
-            KvData::Bf16 { keys, values } => launch.arg(keys).arg(values),
-            KvData::Fp8 { keys, values }
-            | KvData::Nvfp4 { keys, values }
-            | KvData::Nvfp4G32 { keys, values } => launch.arg(keys).arg(values),
-        };
+        cache.data.push_launch_mut(&mut launch);
         launch.arg(&position).arg(&slots);
-        // SAFETY: the arguments match `kv_append_bf16(const bf16*, const bf16*, bf16*, bf16*,
-        // const unsigned*, unsigned)`, or `kv_append_fp8` with `uint8_t*` caches for an FP8
-        // cache. `k` and `v` hold one 1024-element row, `position` the one value the kernel
-        // reads, and the kernel writes slot `position % slots`, inside the `[slots, 1024]`
-        // caches.
+        // SAFETY: the arguments match `kv_append_{bf16,fp8}`. `k` and `v` hold one 1024-element
+        // row, `position` the one value the kernel reads, and the kernel writes slot
+        // `position % slots`, inside the `[slots, 1024]` caches.
         unsafe { launch.launch(config) }?;
         Ok(())
     }
@@ -2335,22 +1248,14 @@ impl Attention {
         let extent = extent("bias", bias.len(), HEADS)?;
         let slots = u32::try_from(cache.slots)?;
         let window = u32::try_from(cache.window.unwrap_or(0)).context("window too large")?;
-
-        let function = match *cache.data {
-            KvData::Bf16 { .. } => &self.decode,
-            KvData::Fp8 { .. } => &self.decode_fp8,
-            KvData::Nvfp4 { .. } | KvData::Nvfp4G32 { .. } => {
-                anyhow::bail!("NVFP4 caches attend through the fused decode step")
-            }
-        };
-        let mut launch = stream.launch_builder(function);
+        let fmt_idx = cache.data.format_idx();
+        ensure!(
+            fmt_idx < 2,
+            "NVFP4 caches attend through the fused decode step"
+        );
+        let mut launch = stream.launch_builder(&self.decode[fmt_idx]);
         launch.arg(&q);
-        match &*cache.data {
-            KvData::Bf16 { keys, values } => launch.arg(keys).arg(values),
-            KvData::Fp8 { keys, values }
-            | KvData::Nvfp4 { keys, values }
-            | KvData::Nvfp4G32 { keys, values } => launch.arg(keys).arg(values),
-        };
+        cache.data.push_launch(&mut launch);
         launch
             .arg(&bias)
             .arg(&sinks)
@@ -2373,14 +1278,10 @@ impl Attention {
             block_dim: (DECODE_BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
-        // SAFETY: the arguments match `decode_attention_bf16(const bf16* q, const bf16* k_cache,
-        // const bf16* v_cache, const bf16* bias, const bf16* sinks, float* partial_out, float*
-        // partial_max, float* partial_sum, unsigned* counters, bf16* out, const unsigned*
-        // position, unsigned slots, unsigned window, unsigned extent, float scale)`, or
-        // `decode_attention_fp8` with `uint8_t*` caches for an FP8 cache. The kernel
-        // reads slots below min(position + 1, slots) of the caches and bias columns below
-        // `extent`. It writes partial rows for 24 heads x at most `MAX_SPLITS` splits and 8
-        // counters, which the scratch holds, and `out`, checked to hold 24 x 128 values.
+        // SAFETY: the arguments match `decode_attention_{bf16,fp8}`. The kernel reads slots
+        // below min(position + 1, slots) of the caches and bias columns below `extent`. It
+        // writes partial rows for 24 heads x at most `MAX_SPLITS` splits and 8 counters,
+        // which the scratch holds, and `out`, checked to hold 24 x 128 values.
         unsafe { launch.launch(config) }?;
         Ok(())
     }
@@ -2472,31 +1373,15 @@ impl Attention {
             .ptr(s.sinks, stream)
             .ptr(s.gate, stream);
         let use_wide = s.prefer_wide && cache.window.is_none() && cache.slots > WIDE_MIN_CAPACITY;
-        let (function, wide_smem) = match &mut *cache.data {
-            KvData::Bf16 { keys, values } => {
-                args.ptr_mut(keys, stream).ptr_mut(values, stream);
-                (&self.decode_step, 0)
-            }
-            KvData::Fp8 { keys, values } => {
-                args.ptr_mut(keys, stream).ptr_mut(values, stream);
-                (&self.decode_step_fp8, 0)
-            }
-            KvData::Nvfp4 { keys, values } => {
-                args.ptr_mut(keys, stream).ptr_mut(values, stream);
-                if use_wide {
-                    (&self.decode_step_fp4_wide, WIDE_SHARED_BYTES[0])
-                } else {
-                    (&self.decode_step_fp4, 0)
-                }
-            }
-            KvData::Nvfp4G32 { keys, values } => {
-                args.ptr_mut(keys, stream).ptr_mut(values, stream);
-                if use_wide {
-                    (&self.decode_step_fp4_g32_wide, WIDE_SHARED_BYTES[1])
-                } else {
-                    (&self.decode_step_fp4_g32, 0)
-                }
-            }
+        let fmt_idx = cache.data.format_idx();
+        cache.data.push_args_mut(&mut args, stream);
+        let (function, wide_smem) = if use_wide && fmt_idx >= 2 {
+            (
+                &self.decode_step_wide[fmt_idx - 2],
+                WIDE_SHARED_BYTES[fmt_idx - 2],
+            )
+        } else {
+            (&self.decode_step[fmt_idx], 0)
         };
         let (log_scale, alpha, n_floor) = match s.log_scale {
             Some((alpha, n_floor)) => (1, alpha, n_floor),
@@ -2558,15 +1443,9 @@ impl Attention {
                 block_dim: (DECODE_BLOCK, 1, 1),
                 shared_mem_bytes: 0,
             };
-            // SAFETY: the arguments match `decode_step_bf16`'s signature, or `decode_step_fp8`'s
-            // with `uint8_t*` caches for an FP8 cache; the unsigned scalars pass as their bits.
-            // Every buffer has the length checked above, and the kernel reads no null pointer
-            // (the static conv weights only without dynamic taps). It reads slots below
-            // min(position + 1, slots) of the caches and writes slot position % slots, reads
-            // table columns below `extent`, and writes partial rows for 24 heads x at most
-            // `MAX_SPLITS` splits and 8 counters, which the scratch holds. Before `pdl_wait` it
-            // reads only weights and the position, which the doc above keeps the previous kernel
-            // from writing.
+            // SAFETY: the arguments match `decode_step_{bf16,fp8,fp4,fp4_g32}`. Every buffer
+            // has the length checked above, and before `pdl_wait` it reads only weights and
+            // `position`, which the caller keeps the previous kernel from writing.
             unsafe { args.launch_pdl(stream, function, config) }
         }
     }
@@ -2585,38 +1464,20 @@ impl Attention {
     ) -> anyhow::Result<()> {
         let start = start.view();
         let slots = u32::try_from(cache.slots)?;
-        // One thread per 8 values, or per group of 16 / 32 for NVFP4 / NVFP4-G32.
-        let threads = match cache.format() {
-            KvFormat::Nvfp4 => KV_ROW / 16,
-            KvFormat::Nvfp4G32 => KV_ROW / 32,
-            _ => KV_ROW / 8,
-        };
         let config = LaunchConfig {
             grid_dim: (u32::try_from(rows)?, 1, 1),
-            block_dim: (threads as u32, 1, 1),
+            block_dim: (append_threads(cache.format()), 1, 1),
             shared_mem_bytes: 0,
         };
-        let function = match *cache.data {
-            KvData::Bf16 { .. } => &self.kv_append_rows,
-            KvData::Fp8 { .. } => &self.kv_append_rows_fp8,
-            KvData::Nvfp4 { .. } => &self.kv_append_rows_fp4,
-            KvData::Nvfp4G32 { .. } => &self.kv_append_rows_fp4_g32,
-        };
+        let function = &self.kv_append_rows[cache.data.format_idx()];
         let mut launch = stream.launch_builder(function);
         launch.arg(k).arg(v);
-        match &mut *cache.data {
-            KvData::Bf16 { keys, values } => launch.arg(keys).arg(values),
-            KvData::Fp8 { keys, values }
-            | KvData::Nvfp4 { keys, values }
-            | KvData::Nvfp4G32 { keys, values } => launch.arg(keys).arg(values),
-        };
+        cache.data.push_launch_mut(&mut launch);
         launch.arg(&start).arg(&slots);
-        // SAFETY: the arguments match `kv_append_rows_bf16(const bf16*, const bf16*, bf16*,
-        // bf16*, const unsigned*, unsigned)`, or `kv_append_rows_fp8` and `kv_append_rows_fp4`
-        // with `uint8_t*` caches.
-        // The caller checked that `k` and `v` hold `rows` rows of 1024 and `start` one value;
-        // block `i` reads row `i` and writes slot `(start + i) % slots` of the caches, or
-        // nothing when `i + slots < rows`, so no two blocks write the same slot.
+        // SAFETY: the arguments match `kv_append_rows_{bf16,fp8,fp4,fp4_g32}`. The caller
+        // checked that `k` and `v` hold `rows` rows of 1024 and `start` one value; block `i`
+        // reads row `i` and writes slot `(start + i) % slots` of the caches, or nothing when
+        // `i + slots < rows`, so no two blocks write the same slot.
         unsafe { launch.launch(config) }?;
         Ok(())
     }
@@ -2652,10 +1513,6 @@ impl Attention {
     /// `rows` is 1 to `scratch`'s row count. The caller checks [`KvCache::holds`] for
     /// position `start + rows - 1`, and `extent` must be a multiple of 8.
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel inputs")]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "dispatches BF16, FP8, and NVFP4 prefill attention variants"
-    )]
     pub fn prefill_attention(
         &self,
         stream: &CudaStream,
@@ -2671,161 +1528,26 @@ impl Attention {
         out: &mut impl DeviceOut<bf16>,
         products: Products,
     ) -> anyhow::Result<()> {
-        let (q, k, v, bias, sinks) = (q.view(), k.view(), v.view(), bias.view(), sinks.view());
-        let start = start.view();
-        let mut out = out.view_mut();
-        ensure!(
-            (1..=scratch.max_rows).contains(&rows),
-            "prefill scratch takes 1 to {} rows, not {rows}",
-            scratch.max_rows
-        );
-        check_len("q", q.len(), rows * HEADS * HEAD_DIM)?;
-        check_len("k", k.len(), rows * KV_ROW)?;
-        check_len("v", v.len(), rows * KV_ROW)?;
-        check_len("sinks", sinks.len(), rows * HEADS)?;
-        check_len("out", out.len(), rows * HEADS * HEAD_DIM)?;
-        check_len("start", start.len(), 1)?;
+        let bias = bias.view();
         let extent = extent("bias", bias.len(), rows * HEADS)?;
         ensure!(
             extent.is_multiple_of(8),
             "prefill needs a bias extent that is a multiple of 8, not {extent}"
         );
-        if rows == 1 && !matches!(cache.format(), KvFormat::Nvfp4 | KvFormat::Nvfp4G32) {
-            // Decode attention streams the cache faster than a block of 128 rows with 3
-            // used ones, and computes the same thing.
-            self.append(stream, cache, &start, &k, &v)?;
-            return self.decode_attention(
-                stream,
-                &q,
-                cache,
-                &start,
-                &bias,
-                &sinks,
-                &mut scratch.decode,
-                &mut out,
-            );
-        }
-        let slots = u32::try_from(cache.slots)?;
-        let window = u32::try_from(cache.window.unwrap_or(0)).context("window too large")?;
-        let rows_u32 = u32::try_from(rows)?;
-        // A sliding cache appends after attention, a global one before.
-        let input_keys = u32::from(cache.window.is_some());
-        ensure!(
-            input_keys == 0
-                || matches!(
-                    cache.format(),
-                    KvFormat::Bf16 | KvFormat::Fp8 | KvFormat::Nvfp4 | KvFormat::Nvfp4G32
-                ),
-            "sliding caches are BF16, FP8, NVFP4 or NVFP4-G32"
-        );
-        ensure!(
-            crate::BLOCK_SCALED_MMA
-                || !matches!(
-                    (&*cache.data, products),
-                    (
-                        KvData::Fp8 { .. } | KvData::Nvfp4 { .. } | KvData::Nvfp4G32 { .. },
-                        Products::Fp4
-                    )
-                ),
-            "{products} prefill attention needs the block-scaled MMA, which this sm_89 build lacks"
-        );
-        if input_keys == 0 {
-            self.append_rows(stream, cache, &start, rows, &k, &v)?;
-        }
-        let prepack_fp8 = input_keys == 1 && matches!(&*cache.data, KvData::Fp8 { .. });
-        let kernel_input_keys = if prepack_fp8 {
-            self.pack_sliding_fp8_inputs(stream, &k, &v, rows, scratch)?;
-            2u32
-        } else {
-            input_keys
-        };
-
-        let (function, warp_specialized) = match (&*cache.data, products) {
-            (KvData::Bf16 { .. }, _) => (&self.prefill, false),
-            (KvData::Fp8 { .. }, Products::Bf16) => (&self.prefill_fp8, false),
-            (KvData::Fp8 { .. }, Products::Fp8 | Products::Fp4) => (&self.prefill_fp8_mma, true),
-            // On sm_89, `prefill_attention_fp4[_g32]_mma` runs the warp-specialized kernel:
-            // producer warps decode NVFP4 keys/values to E4M3 while consumer warps run Ada FP8 MMA.
-            (KvData::Nvfp4 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
-                (&self.prefill_fp4_mma, true)
-            }
-            (KvData::Nvfp4G32 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
-                (&self.prefill_fp4_g32_mma, true)
-            }
-            (KvData::Nvfp4 { .. }, Products::Bf16 | Products::Fp8) => (&self.prefill_fp4, false),
-            (KvData::Nvfp4 { .. }, Products::Fp4) => {
-                (&self.prefill_fp4_mma, crate::BLOCK_SCALED_MMA)
-            }
-            (KvData::Nvfp4G32 { .. }, Products::Bf16 | Products::Fp8) => {
-                (&self.prefill_fp4_g32, false)
-            }
-            (KvData::Nvfp4G32 { .. }, Products::Fp4) => {
-                (&self.prefill_fp4_g32_mma, crate::BLOCK_SCALED_MMA)
-            }
-        };
-        let null_table: u64 = 0;
-        let mut launch = stream.launch_builder(function);
-        launch.arg(&q);
-        if prepack_fp8 {
-            launch.arg(&scratch.kv_fp8_in.0).arg(&scratch.kv_fp8_in.1);
-        } else {
-            launch.arg(&k).arg(&v);
-        }
-        match &*cache.data {
-            KvData::Bf16 { keys, values } => launch.arg(keys).arg(values),
-            KvData::Fp8 { keys, values }
-            | KvData::Nvfp4 { keys, values }
-            | KvData::Nvfp4G32 { keys, values } => launch.arg(keys).arg(values),
-        };
-        launch
-            .arg(&bias)
-            .arg(&sinks)
-            .arg(&mut *scratch.partials)
-            .arg(&mut scratch.counters)
-            .arg(&mut out)
-            .arg(&start)
-            .arg(&rows_u32)
-            .arg(&slots)
-            .arg(&window)
-            .arg(&extent)
-            .arg(&kernel_input_keys)
-            .arg(&SCALE)
-            .arg(&null_table);
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(scratch.blocks)?, 1, 1),
-            block_dim: (
-                if warp_specialized {
-                    PREFILL_WS_BLOCK
-                } else {
-                    PREFILL_BLOCK
-                },
-                1,
-                1,
-            ),
-            shared_mem_bytes: if warp_specialized {
-                PREFILL_WS_SHARED_BYTES
-            } else {
-                PREFILL_SHARED_BYTES
-            },
-        };
-        // SAFETY: the arguments match `prefill_attention_bf16(const bf16* q, const bf16* k_in,
-        // const bf16* v_in, const bf16* k_cache, const bf16* v_cache, const bf16* bias, const
-        // bf16* sinks, float* partials, unsigned* counters, bf16* out, const unsigned* start,
-        // unsigned rows, unsigned slots, unsigned window, unsigned extent, unsigned
-        // input_keys, float scale, const bf16* rel_table_t)`, or `prefill_attention_fp8`,
-        // `prefill_attention_fp8_mma`, `prefill_attention_fp4` and `prefill_attention_fp4_mma`
-        // with `uint8_t*` caches. The checks above size `q`, `k`, `v`, `bias`, `sinks` and `out`
-        // for `rows` rows. The kernel reads input rows below `rows`, cache slots below `slots`
-        // and bias columns below `extent`. Its `scratch.blocks` blocks write at most two partial
-        // slots each, which `scratch.partials` holds, and `prefill_blocks(rows) * 8` counters,
-        // which `scratch.counters` holds since `rows` is at most `scratch.max_rows`; the shared
-        // memory size matches the kernel's `static_assert`s.
-        unsafe { launch.launch(config) }?;
-
-        if input_keys == 1 {
-            self.append_rows(stream, cache, &start, rows, &k, &v)?;
-        }
-        Ok(())
+        self.launch_prefill_attention(
+            stream,
+            &q.view(),
+            &k.view(),
+            &v.view(),
+            cache,
+            &start.view(),
+            rows,
+            &PrefillBias::Precomputed { bias, extent },
+            &sinks.view(),
+            scratch,
+            &mut out.view_mut(),
+            products,
+        )
     }
 
     /// [`Self::prefill_attention`] with fused on-the-fly relative bias (`rel @ rel_table_t^T`
@@ -2834,10 +1556,6 @@ impl Attention {
     /// `rel` is `[rows, 24, 16]` BF16 and `rel_table_t` is `[extent, 16]` BF16 (the transpose
     /// of `rel_table`).
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel inputs")]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "dispatches fused-bias BF16, FP8, and NVFP4 prefill attention variants"
-    )]
     pub fn prefill_attention_fused_bias(
         &self,
         stream: &CudaStream,
@@ -2855,16 +1573,57 @@ impl Attention {
         out: &mut impl DeviceOut<bf16>,
         products: Products,
     ) -> anyhow::Result<()> {
-        let (q, k, v, rel, rel_table_t, sinks) = (
-            q.view(),
-            k.view(),
-            v.view(),
-            rel.view(),
-            rel_table_t.view(),
-            sinks.view(),
+        let (rel, rel_table_t) = (rel.view(), rel_table_t.view());
+        check_len("rel", rel.len(), rows * HEADS * REL_DIM)?;
+        check_len("rel_table_t", rel_table_t.len(), extent * REL_DIM)?;
+        ensure!(
+            extent > 0 && extent.is_multiple_of(8),
+            "prefill needs a bias extent that is a positive multiple of 8, not {extent}"
         );
-        let start = start.view();
-        let mut out = out.view_mut();
+        let extent = u32::try_from(extent).context("extent too large")?;
+        self.launch_prefill_attention(
+            stream,
+            &q.view(),
+            &k.view(),
+            &v.view(),
+            cache,
+            &start.view(),
+            rows,
+            &PrefillBias::Fused {
+                rel,
+                rel_table_t,
+                extent,
+            },
+            &sinks.view(),
+            scratch,
+            &mut out.view_mut(),
+            products,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared launcher for prefill_attention and prefill_attention_fused_bias"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates prefill buffers and selects persistent/WS kernel across 4 KV formats"
+    )]
+    fn launch_prefill_attention(
+        &self,
+        stream: &CudaStream,
+        q: &CudaView<'_, bf16>,
+        k: &CudaView<'_, bf16>,
+        v: &CudaView<'_, bf16>,
+        cache: &mut KvCache,
+        start: &CudaView<'_, u32>,
+        rows: usize,
+        bias: &PrefillBias<'_>,
+        sinks: &CudaView<'_, bf16>,
+        scratch: &mut PrefillScratch,
+        out: &mut CudaViewMut<'_, bf16>,
+        products: Products,
+    ) -> anyhow::Result<()> {
         ensure!(
             (1..=scratch.max_rows).contains(&rows),
             "prefill scratch takes 1 to {} rows, not {rows}",
@@ -2873,28 +1632,32 @@ impl Attention {
         check_len("q", q.len(), rows * HEADS * HEAD_DIM)?;
         check_len("k", k.len(), rows * KV_ROW)?;
         check_len("v", v.len(), rows * KV_ROW)?;
-        check_len("rel", rel.len(), rows * HEADS * REL_DIM)?;
-        check_len("rel_table_t", rel_table_t.len(), extent * REL_DIM)?;
         check_len("sinks", sinks.len(), rows * HEADS)?;
         check_len("out", out.len(), rows * HEADS * HEAD_DIM)?;
         check_len("start", start.len(), 1)?;
-        ensure!(
-            extent > 0 && extent.is_multiple_of(8),
-            "prefill needs a bias extent that is a positive multiple of 8, not {extent}"
-        );
-        let extent_u32 = u32::try_from(extent).context("extent too large")?;
+        if let PrefillBias::Precomputed { bias: b, .. } = bias
+            && rows == 1
+            && !matches!(cache.format(), KvFormat::Nvfp4 | KvFormat::Nvfp4G32)
+        {
+            // Decode attention streams the cache faster than a block of 128 rows with 3
+            // used ones, and computes the same thing.
+            self.append(stream, cache, start, k, v)?;
+            return self.decode_attention(
+                stream,
+                q,
+                cache,
+                start,
+                b,
+                sinks,
+                &mut scratch.decode,
+                out,
+            );
+        }
         let slots = u32::try_from(cache.slots)?;
         let window = u32::try_from(cache.window.unwrap_or(0)).context("window too large")?;
         let rows_u32 = u32::try_from(rows)?;
+        // A sliding cache appends after attention, a global one before.
         let input_keys = u32::from(cache.window.is_some());
-        ensure!(
-            input_keys == 0
-                || matches!(
-                    cache.format(),
-                    KvFormat::Bf16 | KvFormat::Fp8 | KvFormat::Nvfp4 | KvFormat::Nvfp4G32
-                ),
-            "sliding caches are BF16, FP8, NVFP4 or NVFP4-G32"
-        );
         ensure!(
             crate::BLOCK_SCALED_MMA
                 || !matches!(
@@ -2907,64 +1670,57 @@ impl Attention {
             "{products} prefill attention needs the block-scaled MMA, which this sm_89 build lacks"
         );
         if input_keys == 0 {
-            self.append_rows(stream, cache, &start, rows, &k, &v)?;
+            self.append_rows(stream, cache, start, rows, k, v)?;
         }
         let prepack_fp8 = input_keys == 1 && matches!(&*cache.data, KvData::Fp8 { .. });
         let kernel_input_keys = if prepack_fp8 {
-            self.pack_sliding_fp8_inputs(stream, &k, &v, rows, scratch)?;
+            self.pack_sliding_fp8_inputs(stream, k, v, rows, scratch)?;
             2u32
         } else {
             input_keys
         };
-
-        let (function, warp_specialized) = match (&*cache.data, products) {
-            (KvData::Bf16 { .. }, _) => (&self.prefill, false),
-            (KvData::Fp8 { .. }, Products::Bf16) => (&self.prefill_fp8, false),
-            (KvData::Fp8 { .. }, Products::Fp8 | Products::Fp4) => (&self.prefill_fp8_mma, true),
-            (KvData::Nvfp4 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
-                (&self.prefill_fp4_mma, true)
-            }
-            (KvData::Nvfp4G32 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
-                (&self.prefill_fp4_g32_mma, true)
-            }
-            (KvData::Nvfp4 { .. }, Products::Bf16 | Products::Fp8) => (&self.prefill_fp4, false),
-            (KvData::Nvfp4 { .. }, Products::Fp4) => {
-                (&self.prefill_fp4_mma, crate::BLOCK_SCALED_MMA)
-            }
-            (KvData::Nvfp4G32 { .. }, Products::Bf16 | Products::Fp8) => {
-                (&self.prefill_fp4_g32, false)
-            }
-            (KvData::Nvfp4G32 { .. }, Products::Fp4) => {
-                (&self.prefill_fp4_g32_mma, crate::BLOCK_SCALED_MMA)
+        let (function, warp_specialized) = self.select_prefill_kernel(&cache.data, products);
+        let (extent, null_table) = match &bias {
+            PrefillBias::Precomputed { extent, .. } | PrefillBias::Fused { extent, .. } => {
+                (*extent, 0u64)
             }
         };
         let mut launch = stream.launch_builder(function);
-        launch.arg(&q);
+        launch.arg(q);
         if prepack_fp8 {
             launch.arg(&scratch.kv_fp8_in.0).arg(&scratch.kv_fp8_in.1);
         } else {
-            launch.arg(&k).arg(&v);
+            launch.arg(k).arg(v);
         }
-        match &*cache.data {
-            KvData::Bf16 { keys, values } => launch.arg(keys).arg(values),
-            KvData::Fp8 { keys, values }
-            | KvData::Nvfp4 { keys, values }
-            | KvData::Nvfp4G32 { keys, values } => launch.arg(keys).arg(values),
-        };
+        cache.data.push_launch(&mut launch);
+        match &bias {
+            PrefillBias::Precomputed { bias, .. } => {
+                launch.arg(bias);
+            }
+            PrefillBias::Fused { rel, .. } => {
+                launch.arg(rel);
+            }
+        }
         launch
-            .arg(&rel)
-            .arg(&sinks)
+            .arg(sinks)
             .arg(&mut *scratch.partials)
             .arg(&mut scratch.counters)
-            .arg(&mut out)
-            .arg(&start)
+            .arg(out)
+            .arg(start)
             .arg(&rows_u32)
             .arg(&slots)
             .arg(&window)
-            .arg(&extent_u32)
+            .arg(&extent)
             .arg(&kernel_input_keys)
-            .arg(&SCALE)
-            .arg(&rel_table_t);
+            .arg(&SCALE);
+        match &bias {
+            PrefillBias::Precomputed { .. } => {
+                launch.arg(&null_table);
+            }
+            PrefillBias::Fused { rel_table_t, .. } => {
+                launch.arg(rel_table_t);
+            }
+        }
         let config = LaunchConfig {
             grid_dim: (u32::try_from(scratch.blocks)?, 1, 1),
             block_dim: (
@@ -2982,13 +1738,39 @@ impl Attention {
                 PREFILL_SHARED_BYTES
             },
         };
-        // SAFETY: matches `prefill_attention_*` with non-null `rel_table_t`; `rel` holds
-        // `[rows, HEADS, REL_DIM]` and `rel_table_t` holds `[extent, REL_DIM]`.
+        // SAFETY: the arguments match `prefill_attention_{bf16,fp8,fp4,fp4_g32}[_mma]` with
+        // either a precomputed bias table (`rel_table_t == null`) or fused `rel` + `rel_table_t`.
+        // All buffers are sized for `rows` rows and `scratch.blocks` blocks, and dynamic shared
+        // memory matches the `static_assert`s in `attention_rows.cu`.
         unsafe { launch.launch(config) }?;
         if input_keys == 1 {
-            self.append_rows(stream, cache, &start, rows, &k, &v)?;
+            self.append_rows(stream, cache, start, rows, k, v)?;
         }
         Ok(())
+    }
+
+    fn select_prefill_kernel(&self, data: &KvData, products: Products) -> (&CudaFunction, bool) {
+        match (data, products) {
+            (KvData::Bf16 { .. }, _) => (&self.prefill[0], false),
+            (KvData::Fp8 { .. }, Products::Bf16) => (&self.prefill[1], false),
+            (KvData::Fp8 { .. }, Products::Fp8 | Products::Fp4) => (&self.prefill_mma[0], true),
+            // On sm_89, `prefill_attention_fp4[_g32]_mma` runs the warp-specialized kernel:
+            // producer warps decode NVFP4 keys/values to E4M3 while consumer warps run Ada FP8 MMA.
+            (KvData::Nvfp4 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
+                (&self.prefill_mma[1], true)
+            }
+            (KvData::Nvfp4G32 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
+                (&self.prefill_mma[2], true)
+            }
+            (KvData::Nvfp4 { .. }, Products::Bf16 | Products::Fp8) => (&self.prefill[2], false),
+            (KvData::Nvfp4 { .. }, Products::Fp4) => {
+                (&self.prefill_mma[1], crate::BLOCK_SCALED_MMA)
+            }
+            (KvData::Nvfp4G32 { .. }, Products::Bf16 | Products::Fp8) => (&self.prefill[3], false),
+            (KvData::Nvfp4G32 { .. }, Products::Fp4) => {
+                (&self.prefill_mma[2], crate::BLOCK_SCALED_MMA)
+            }
+        }
     }
 
     /// Packs `[rows, KV_ROW]` BF16 `k` and `v` into `scratch.kv_fp8_in` (E4M3) once before
@@ -3045,22 +1827,12 @@ impl Attention {
         );
         let slots = u32::try_from(cache.slots)?;
         let num_slices = i32::try_from(packed.num_slices)?;
-        let threads = match cache.format() {
-            KvFormat::Nvfp4 => KV_ROW / 16,
-            KvFormat::Nvfp4G32 => KV_ROW / 32,
-            _ => KV_ROW / 8,
-        };
         let config = LaunchConfig {
             grid_dim: (u32::try_from(rows)?, 1, 1),
-            block_dim: (threads as u32, 1, 1),
+            block_dim: (append_threads(cache.format()), 1, 1),
             shared_mem_bytes: 0,
         };
-        let function = match *cache.data {
-            KvData::Bf16 { .. } => &self.kv_append_rows_packed,
-            KvData::Fp8 { .. } => &self.kv_append_rows_packed_fp8,
-            KvData::Nvfp4 { .. } => &self.kv_append_rows_packed_fp4,
-            KvData::Nvfp4G32 { .. } => &self.kv_append_rows_packed_fp4_g32,
-        };
+        let function = &self.kv_append_rows_packed[cache.data.format_idx()];
         let mut launch = stream.launch_builder(function);
         launch
             .arg(&k)
@@ -3069,8 +1841,7 @@ impl Attention {
             .arg(&packed.slices)
             .arg(&num_slices)
             .arg(&slots);
-        // SAFETY: the arguments match `kv_append_rows_packed_{bf16,fp8,fp4}(const bf16*,
-        // const bf16*, const unsigned long long*, const PackedSlice*, int, unsigned)`. Each
+        // SAFETY: the arguments match `kv_append_rows_packed_{bf16,fp8,fp4,fp4_g32}`. Each
         // row finds its slice in `slices`, appends into that slice's live, distinct KV caches
         // (words 0 and 1 of `states`) of `slots` slots and `cache.format()`, and skips
         // overwritten rows when `row_len > slots`.
@@ -3144,20 +1915,9 @@ impl Attention {
         let window = u32::try_from(cache.window.unwrap_or(0)).context("window too large")?;
         let total_blocks_u32 = u32::try_from(total_blocks_m)?;
         let input_keys = u32::from(cache.window.is_some());
-        ensure!(
-            input_keys == 0
-                || matches!(
-                    cache.format(),
-                    KvFormat::Bf16 | KvFormat::Fp8 | KvFormat::Nvfp4 | KvFormat::Nvfp4G32
-                ),
-            "sliding caches are BF16, FP8, NVFP4 or NVFP4-G32"
-        );
         let function = match (&*cache.data, products) {
-            (KvData::Bf16 { .. }, _) => &self.prefill_packed,
-            (KvData::Fp8 { .. }, Products::Bf16) => &self.prefill_packed_fp8,
             (KvData::Fp8 { .. }, Products::Fp8 | Products::Fp4) => &self.prefill_packed_fp8_mma,
-            (KvData::Nvfp4 { .. }, _) => &self.prefill_packed_fp4,
-            (KvData::Nvfp4G32 { .. }, _) => &self.prefill_packed_fp4_g32,
+            _ => &self.prefill_packed[cache.data.format_idx()],
         };
         let mut launch = stream.launch_builder(function);
         launch
@@ -3183,14 +1943,13 @@ impl Attention {
             block_dim: (PREFILL_BLOCK, 1, 1),
             shared_mem_bytes: PREFILL_PACKED_SHARED_BYTES,
         };
-        // SAFETY: the arguments match `prefill_attention_packed_{bf16,fp8,fp8_mma,fp4}`.
+        // SAFETY: the arguments match `prefill_attention_packed_{bf16,fp8,fp8_mma,fp4,fp4_g32}`.
         // Every per-row buffer holds `rows` rows as checked above, `block_descs` names
-        // `total_blocks_m <= 128` valid `(local_block_m, slice_idx)` pairs into `slices`,
+        // `total_blocks_m <= 192` valid `(local_block_m, slice_idx)` pairs into `slices`,
         // each slice's KV caches (words 0 and 1 of `states`) match `cache.format()` and
-        // `slots` and hold all positions up to `kv_start + row_len - 1`, `scratch.partials`
-        // holds two slots per SM, `counters` holds at least `total_blocks_m * 8` zeroed
-        // counters (returned to zero), and `PREFILL_PACKED_SHARED_BYTES` matches the
-        // `static_assert`s in `attention.cu`.
+        // `slots`, `scratch.partials` holds two slots per SM, `counters` holds at least
+        // `total_blocks_m * 8` zeroed counters, and `PREFILL_PACKED_SHARED_BYTES` matches
+        // the `static_assert`s in `attention_rows.cu`.
         unsafe { launch.launch(config) }?;
         Ok(())
     }

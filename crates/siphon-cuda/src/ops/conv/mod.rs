@@ -15,9 +15,12 @@ use half::{bf16, f16};
 
 use crate::{
     gpu::{Cubins, DeviceIn, DeviceOut, KernelArgs, cubin},
-    ops::spec::{
-        BATCH_ROWS, BATCH_STATE_WORDS, BATCH_VERIFY_MAX_ROWS, PACKED_SLICE_WORDS, PackedRows,
-        VERIFY_ROWS, VISIT_CHANNELS,
+    ops::{
+        check_len,
+        spec::{
+            BATCH_ROWS, BATCH_STATE_WORDS, BATCH_VERIFY_MAX_ROWS, PACKED_SLICE_WORDS, PackedRows,
+            VERIFY_ROWS, VISIT_CHANNELS,
+        },
     },
 };
 
@@ -120,11 +123,6 @@ fn hidden_rows_config(rows: usize) -> anyhow::Result<LaunchConfig> {
         block_dim: (BLOCK, 1, 1),
         shared_mem_bytes: 0,
     })
-}
-
-fn check_len(name: &str, len: usize, want: usize) -> anyhow::Result<()> {
-    ensure!(len == want, "{name} has {len} elements, expected {want}");
-    Ok(())
 }
 
 impl Conv {

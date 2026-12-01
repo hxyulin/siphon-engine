@@ -24,19 +24,18 @@ pub use verify::{
 
 pub use crate::ops::{routing::MoePruning, sample::Sampling};
 
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
-    CudaGraph, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _, DeviceRepr,
-    ValidAsZeroBits,
-    sys::{CUgraphInstantiate_flags, CUstreamCaptureMode},
+    CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _, DeviceRepr, ValidAsZeroBits,
 };
 use half::bf16;
 use siphon::{KvQuant, TextConfig};
 
 use crate::{
     DeviceIn, Gpu,
+    gpu::{GraphCache, capture_graph},
     ops::{
         Products, QuantFormat,
         attention::{
@@ -58,7 +57,7 @@ use crate::{
         norm::{KvConvWeights, Norm},
         routing::{DepthStep, NormDest, Routing, StepPartial},
         sample::{Sample, SampleBuffers},
-        spec::{Spec, VERIFY_ROWS},
+        spec::Spec,
     },
     vmm::PagePool,
     weights::{
@@ -446,13 +445,68 @@ impl Scratch {
     }
 }
 
-/// The captured untraced step.
-struct StepGraph(CudaGraph);
+/// Key identifying one captured `B = 1` decode step graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct StepKey {
+    taps: bool,
+    short_ctx: bool,
+    /// Ignored when `short_ctx` is true (normalized to `false` by `StepKey::new`).
+    wide_fp4: bool,
+}
 
-// SAFETY: a graph exec may be launched from any thread with its context bound, which
-// `CudaGraph::launch` does. The runner launches it only through `&mut Model`, so launches
-// never overlap.
-unsafe impl Send for StepGraph {}
+impl StepKey {
+    const fn new(taps: bool, short_ctx: bool, wide_fp4: bool) -> Self {
+        Self {
+            taps,
+            short_ctx,
+            wide_fp4: !short_ctx && wide_fp4,
+        }
+    }
+}
+
+/// All CUDA graph caches owned by a [`Model`], grouped so invalidation never misses one.
+#[derive(Default)]
+struct ModelGraphs {
+    /// Captured `B = 1` decode steps keyed by `(taps, short_ctx, wide_fp4)`.
+    step: GraphCache<StepKey>,
+    /// Captured single-sequence verify graphs keyed by row count (`1..=VERIFY_ROWS`).
+    verify: GraphCache<usize>,
+    /// Captured tree-verify graphs keyed by node count (`1..=VERIFY_ROWS`).
+    verify_tree: GraphCache<usize>,
+    /// Captured batched step graphs keyed by row count (`1..=BATCH_ROWS`).
+    batch: GraphCache<usize>,
+    /// Captured batched verify graphs keyed by `(seqs, width)`.
+    batch_verify: GraphCache<(usize, usize)>,
+}
+
+impl ModelGraphs {
+    fn clear_all(&mut self) {
+        self.step.clear();
+        self.clear_verify();
+        self.batch.clear();
+    }
+
+    fn clear_verify(&mut self) {
+        self.verify.clear();
+        self.verify_tree.clear();
+        self.batch_verify.clear();
+    }
+
+    fn clear_batch_all(&mut self) {
+        self.batch.clear();
+        self.batch_verify.clear();
+    }
+
+    fn clear_non_step(&mut self) {
+        self.clear_verify();
+        self.batch.clear();
+    }
+
+    fn clear_tap_and_non_step(&mut self) {
+        self.step.retain(|k| !k.taps);
+        self.clear_non_step();
+    }
+}
 
 /// An Inkling 2 Mini text model with its weights, CUDA stream, and sequence caches.
 ///
@@ -478,16 +532,9 @@ pub struct Model {
     scratch: Scratch,
     /// Rows of `scratch.blocks` a step can fill.
     max_blocks: usize,
-    short_graph: Option<StepGraph>,
-    graph: Option<StepGraph>,
-    /// Long-context step graph (`position >= WIDE_MIN_POSITION`) using `decode_step_fp4[_g32]_wide`.
-    long_graph: Option<StepGraph>,
-    /// The step that also records the draft's taps ([`Model::step_with_taps`]), and its
-    /// taps, BF16 `[taps, hidden]`.
-    short_tap_graph: Option<StepGraph>,
-    tap_graph: Option<StepGraph>,
-    /// Long-context tap-recording step graph (`position >= WIDE_MIN_POSITION`).
-    long_tap_graph: Option<StepGraph>,
+    /// Captured CUDA graphs across decode, verify, tree-verify, batch, and batch-verify.
+    graphs: ModelGraphs,
+    /// Draft taps recorded by [`Model::step_with_taps`], BF16 `[taps, hidden]`.
     step_taps: Option<CudaSlice<bf16>>,
     /// Position of the next token.
     position: usize,
@@ -501,10 +548,6 @@ pub struct Model {
     prefill: Option<prefill::PrefillScratch>,
     /// Buffers of [`Model::verify`], allocated on its first call.
     verify: Option<prefill::PrefillScratch>,
-    /// The captured verify pass of each width from 1 to [`VERIFY_ROWS`].
-    verify_graphs: Vec<Option<StepGraph>>,
-    /// The captured tree-verify pass of each node count from 1 to [`VERIFY_ROWS`].
-    verify_tree_graphs: Vec<Option<StepGraph>>,
     /// Rows of the last verify.
     verify_rows: usize,
     /// The feature taps that prefill with taps and verify record for the draft.
@@ -513,12 +556,8 @@ pub struct Model {
     slots: Vec<batch::Slot>,
     /// Buffers of [`Model::step_batch`], allocated on its first call.
     batch: Option<prefill::PrefillScratch>,
-    /// The captured batched step of each size from 1 to [`BATCH_ROWS`].
-    batch_graphs: Vec<Option<StepGraph>>,
     /// Buffers of [`Model::verify_batch`], allocated on its first call.
     batch_verify: Option<prefill::PrefillScratch>,
-    /// The captured batched verify pass of each `(seqs, width)` pair.
-    batch_verify_graphs: HashMap<(usize, usize), StepGraph>,
     /// Whether batched steps record each row's taps ([`Model::set_batch_taps`]).
     batch_taps: bool,
     /// How slot 0's next tokens are picked ([`Model::set_sampling`]).
@@ -578,7 +617,7 @@ impl std::fmt::Debug for Model {
         f.debug_struct("Model")
             .field("passes", &self.passes)
             .field("position", &self.position)
-            .field("graph", &self.graph.is_some())
+            .field("graph", &!self.graphs.step.is_empty())
             .finish_non_exhaustive()
     }
 }
@@ -863,27 +902,18 @@ impl Model {
             ring_slab,
             scratch,
             max_blocks,
-            short_graph: None,
-            graph: None,
-            long_graph: None,
-            short_tap_graph: None,
-            tap_graph: None,
-            long_tap_graph: None,
+            graphs: ModelGraphs::default(),
             step_taps: None,
             position: 0,
             sequence: 0,
             sequences: 0,
             prefill: None,
             verify: None,
-            verify_graphs: (0..VERIFY_ROWS).map(|_| None).collect(),
-            verify_tree_graphs: (0..VERIFY_ROWS).map(|_| None).collect(),
             verify_rows: 0,
             tap_layout: crate::ops::spec::TapLayout::stock(),
             slots: Vec::new(),
             batch: None,
-            batch_graphs: (0..BATCH_ROWS).map(|_| None).collect(),
             batch_verify: None,
-            batch_verify_graphs: HashMap::new(),
             batch_taps: false,
             sampling: Sampling::GREEDY,
             sampler: false,
@@ -1066,19 +1096,10 @@ impl Model {
             }
         }
         self.ring_slab = None;
-        self.short_graph = None;
-        self.graph = None;
-        self.long_graph = None;
-        self.short_tap_graph = None;
-        self.tap_graph = None;
-        self.long_tap_graph = None;
+        self.graphs.clear_all();
         self.verify = None;
-        self.verify_graphs.iter_mut().for_each(|g| *g = None);
-        self.verify_tree_graphs.iter_mut().for_each(|g| *g = None);
         self.batch = None;
-        self.batch_graphs.iter_mut().for_each(|g| *g = None);
         self.batch_verify = None;
-        self.batch_verify_graphs.clear();
         self.reset()
     }
 
@@ -1111,17 +1132,11 @@ impl Model {
         );
         if layout != self.tap_layout {
             self.tap_layout = layout;
-            self.short_tap_graph = None;
-            self.tap_graph = None;
-            self.long_tap_graph = None;
+            self.graphs.clear_tap_and_non_step();
             self.step_taps = None;
             self.verify = None;
-            self.verify_graphs.iter_mut().for_each(|g| *g = None);
-            self.verify_tree_graphs.iter_mut().for_each(|g| *g = None);
             self.batch = None;
-            self.batch_graphs.iter_mut().for_each(|g| *g = None);
             self.batch_verify = None;
-            self.batch_verify_graphs.clear();
         }
         Ok(())
     }
@@ -1275,8 +1290,7 @@ impl Model {
         if changed {
             self.batch = None;
             self.batch_verify = None;
-            self.batch_graphs.iter_mut().for_each(|g| *g = None);
-            self.batch_verify_graphs.clear();
+            self.graphs.clear_batch_all();
         }
         Ok(())
     }
@@ -1286,8 +1300,7 @@ impl Model {
     pub fn set_batch_split_mode(&mut self, mode: crate::ops::attention::BatchSplitMode) {
         if self.ctx.kernels.attention.batch_split_mode() != mode {
             self.ctx.kernels.attention.set_batch_split_mode(mode);
-            self.batch_graphs.iter_mut().for_each(|g| *g = None);
-            self.batch_verify_graphs.clear();
+            self.graphs.clear_batch_all();
         }
     }
 
@@ -1345,8 +1358,7 @@ impl Model {
                 }
             }
             self.ctx.prefill_dense_o = products;
-            self.batch_graphs.iter_mut().for_each(|g| *g = None);
-            self.batch_verify_graphs.clear();
+            self.graphs.clear_batch_all();
         }
         Ok(())
     }
@@ -1368,15 +1380,7 @@ impl Model {
         pruning.validate()?;
         if pruning != self.ctx.moe_pruning {
             self.ctx.moe_pruning = pruning;
-            self.short_graph = None;
-            self.graph = None;
-            self.long_graph = None;
-            self.short_tap_graph = None;
-            self.tap_graph = None;
-            self.long_tap_graph = None;
-            self.verify_graphs.iter_mut().for_each(|g| *g = None);
-            self.batch_graphs.iter_mut().for_each(|g| *g = None);
-            self.batch_verify_graphs.clear();
+            self.graphs.clear_all();
         }
         Ok(())
     }
@@ -1444,16 +1448,7 @@ impl Model {
     }
 
     fn drop_kernel_graphs(&mut self) {
-        self.short_graph = None;
-        self.graph = None;
-        self.long_graph = None;
-        self.short_tap_graph = None;
-        self.tap_graph = None;
-        self.long_tap_graph = None;
-        self.verify_graphs.iter_mut().for_each(|g| *g = None);
-        self.verify_tree_graphs.iter_mut().for_each(|g| *g = None);
-        self.batch_graphs.iter_mut().for_each(|g| *g = None);
-        self.batch_verify_graphs.clear();
+        self.graphs.clear_all();
     }
 
     /// Clears slot 0's caches and convolution state to start a new sequence at position zero.
@@ -1800,39 +1795,15 @@ impl Model {
             self.enqueue(Some(trace), false, wide_fp4, false)?;
             self.capped_valid = true;
         } else {
-            let need_capture = match (taps, short_ctx, wide_fp4) {
-                (false, true, _) => self.short_graph.is_none(),
-                (false, false, false) => self.graph.is_none(),
-                (false, false, true) => self.long_graph.is_none(),
-                (true, true, _) => self.short_tap_graph.is_none(),
-                (true, false, false) => self.tap_graph.is_none(),
-                (true, false, true) => self.long_tap_graph.is_none(),
-            };
-            if need_capture {
-                let graph = self.capture(taps, wide_fp4, short_ctx)?;
-                let slot = match (taps, short_ctx, wide_fp4) {
-                    (false, true, _) => &mut self.short_graph,
-                    (false, false, false) => &mut self.graph,
-                    (false, false, true) => &mut self.long_graph,
-                    (true, true, _) => &mut self.short_tap_graph,
-                    (true, false, false) => &mut self.tap_graph,
-                    (true, false, true) => &mut self.long_tap_graph,
-                };
-                *slot = Some(graph);
+            let key = StepKey::new(taps, short_ctx, wide_fp4);
+            if !self.graphs.step.contains_key(&key) {
+                let stream = Arc::clone(&self.ctx.stream);
+                let graph = capture_graph(&stream, "the decode step", || {
+                    self.enqueue(None, taps, wide_fp4, short_ctx)
+                })?;
+                self.graphs.step.insert(key, graph);
             }
-            let graph = match (taps, short_ctx, wide_fp4) {
-                (false, true, _) => &self.short_graph,
-                (false, false, false) => &self.graph,
-                (false, false, true) => &self.long_graph,
-                (true, true, _) => &self.short_tap_graph,
-                (true, false, false) => &self.tap_graph,
-                (true, false, true) => &self.long_tap_graph,
-            };
-            graph
-                .as_ref()
-                .context("the step graph is missing")?
-                .0
-                .launch()?;
+            self.graphs.step.launch(&key)?;
             self.capped_valid = self.ctx.weights.lm_head_nvfp4.is_none();
         }
         self.position += 1;
@@ -1889,10 +1860,7 @@ impl Model {
                 )?);
             }
         }
-        self.verify_graphs.iter_mut().for_each(|g| *g = None);
-        self.verify_tree_graphs.iter_mut().for_each(|g| *g = None);
-        self.batch_graphs.iter_mut().for_each(|g| *g = None);
-        self.batch_verify_graphs.clear();
+        self.graphs.clear_non_step();
         Ok(())
     }
 
@@ -1922,8 +1890,7 @@ impl Model {
         );
         if self.ctx.accept_margin.to_bits() != margin.to_bits() {
             self.ctx.accept_margin = margin;
-            self.verify_graphs.iter_mut().for_each(|g| *g = None);
-            self.batch_verify_graphs.clear();
+            self.graphs.clear_verify();
         }
         Ok(())
     }
@@ -1957,9 +1924,7 @@ impl Model {
         let changed = self.ctx.spec_beta.map(f32::to_bits) != beta.map(f32::to_bits);
         if changed {
             self.ctx.spec_beta = beta;
-            self.verify_graphs.iter_mut().for_each(|g| *g = None);
-            self.verify_tree_graphs.iter_mut().for_each(|g| *g = None);
-            self.batch_verify_graphs.clear();
+            self.graphs.clear_verify();
         }
         Ok(())
     }
@@ -2036,24 +2001,6 @@ impl Model {
             && cfg.num_experts_per_tok == 8
             && cfg.loop_config.gate_rank == 64
             && self.max_blocks <= 5
-    }
-
-    /// Records the untraced step as a CUDA graph.
-    fn capture(
-        &mut self,
-        taps: bool,
-        wide_fp4: bool,
-        short_ctx: bool,
-    ) -> anyhow::Result<StepGraph> {
-        let stream = Arc::clone(&self.ctx.stream);
-        stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let enqueued = self.enqueue(None, taps, wide_fp4, short_ctx);
-        // End the capture even when enqueueing failed, so the stream is usable again.
-        let graph = stream.end_capture(CUgraphInstantiate_flags(0));
-        enqueued.context("capturing the decode step")?;
-        let graph = graph?.context("the step capture recorded no work")?;
-        graph.upload()?;
-        Ok(StepGraph(graph))
     }
 
     /// Enqueues one step on the stream, for the token and position already uploaded, and

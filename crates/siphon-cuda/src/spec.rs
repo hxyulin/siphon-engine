@@ -617,6 +617,24 @@ struct PendingBatchDraft {
     eff_kv_k: f64,
 }
 
+/// Resolved per-round inputs and cache slot prepared before launching a batched or hybrid
+/// verify pass.
+struct PreparedBatchRound {
+    starts: Vec<usize>,
+    draft_samplings: Vec<Sampling>,
+    verify_w: usize,
+    used_conf: Vec<f32>,
+    slot_idx: usize,
+    max_width: usize,
+}
+
+/// Linear vs 2-branch tree dispatch for single-stream verify rounds.
+#[derive(Clone, Copy)]
+enum SingleVerifyKind {
+    Linear { run_draft: bool },
+    Tree,
+}
+
 /// Pre-allocated device and pinned-host buffers for zero-sync batched speculation.
 struct BatchSpecBuffers {
     cache: [BatchDraftedSlot; BATCH_DRAFT_CACHE_SLOTS],
@@ -1088,10 +1106,6 @@ impl Speculator {
     /// `Draft::batch_*`, this eliminates live `cuGraphInstantiateWithFlags` stalls for every
     /// concurrency level `1..=max_seqs` and adaptive verify width `{2, 4, 6, 8}`.
     /// Returns the number of `(seqs, width)` verify+draft graph pairs captured.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "pre-captures bucketed batched verify + draft graph pairs"
-    )]
     pub fn warmup_batch_spec(
         &mut self,
         model: &mut Model,
@@ -1150,42 +1164,9 @@ impl Speculator {
                     .iter()
                     .map(|&s| model.slot_position(s))
                     .collect::<anyhow::Result<_>>()?;
-                {
-                    let src = self.draft.batch_verify_tokens(seqs, VERIFY_ROWS)?;
-                    let spec_beta = model.spec_beta().is_some();
-                    let bs = self
-                        .batch_spec
-                        .as_mut()
-                        .context("batch spec buffers missing")?;
-                    self.spec.pack_verify_tokens_batch(
-                        &stream,
-                        &src,
-                        &mut bs.cache[0].tokens.slice_mut(..seqs * w),
-                        seqs,
-                        w,
-                    )?;
-                    if spec_beta {
-                        let (src_cand, src_q) =
-                            self.draft.batch_dflash2_distributions(seqs, STEPS)?;
-                        let dist_n = src_cand.len();
-                        stream.memcpy_dtod(&src_cand, &mut bs.cache[0].cand.slice_mut(..dist_n))?;
-                        stream.memcpy_dtod(&src_q, &mut bs.cache[0].q_probs.slice_mut(..dist_n))?;
-                    }
-                    bs.cache[0].has_dist = spec_beta;
-                }
-                if model.spec_beta().is_some() {
-                    let dist_n = seqs * STEPS * crate::ops::sample::BETA_CAND_K;
-                    let bs = self
-                        .batch_spec
-                        .as_ref()
-                        .context("batch spec buffers missing")?;
-                    model.set_batch_verify_draft_dist(
-                        seqs,
-                        w,
-                        &bs.cache[0].cand.slice(..dist_n),
-                        &bs.cache[0].q_probs.slice(..dist_n),
-                    )?;
-                }
+                let spec_beta = model.spec_beta().is_some();
+                self.pack_batch_draft_slot(&stream, 0, seqs, w, spec_beta)?;
+                self.bind_batch_verify_draft_dist(model, 0, seqs, w)?;
                 let pending = {
                     let bs = self
                         .batch_spec
@@ -1316,6 +1297,45 @@ impl Speculator {
         }
     }
 
+    /// Resets DFlash 2 state for prefill slices that request both draft commit and reset.
+    fn reset_prefill_draft_slots(
+        &mut self,
+        slices: &[PackedPrefill<'_>],
+        commit_draft: &[bool],
+        reset_draft: &[bool],
+    ) {
+        for ((s, &commit), &reset) in slices.iter().zip(commit_draft).zip(reset_draft) {
+            if commit && reset {
+                self.draft.reset_slot(s.slot);
+            }
+        }
+    }
+
+    /// Appends a bounded tail of prompt tokens from each draft-committed prefill slice into
+    /// `out` for shortlist context tracking.
+    fn collect_prefill_noted_tokens(
+        &self,
+        slices: &[PackedPrefill<'_>],
+        commit_draft: &[bool],
+        out: &mut Vec<i32>,
+    ) -> anyhow::Result<()> {
+        let noted_cap = (self.draft.context_capacity() / 2).min(256);
+        let per_slice = if noted_cap == 0 {
+            0
+        } else {
+            (noted_cap / slices.len().max(1)).max(32).min(noted_cap)
+        };
+        for (s, &commit) in slices.iter().zip(commit_draft) {
+            if !commit {
+                continue;
+            }
+            for &t in s.tokens.iter().rev().take(per_slice) {
+                out.push(i32::try_from(t)?);
+            }
+        }
+        Ok(())
+    }
+
     /// Prefills multiple independent prompt slices packed into a single pass of up to `chunk`
     /// total rows, committing feature taps into each DFlash 2-ready slot's sliding rings.
     pub fn prefill_packed_batch(
@@ -1332,26 +1352,10 @@ impl Speculator {
         );
         self.invalidate_batch_draft();
         let stream = Arc::clone(model.stream());
-        let any_draft = commit_draft.iter().any(|&c| c);
-        if any_draft {
+        if commit_draft.iter().any(|&c| c) {
+            self.reset_prefill_draft_slots(slices, commit_draft, reset_draft);
             let mut noted = Vec::new();
-            let noted_cap = (self.draft.context_capacity() / 2).min(256);
-            let per_slice = if noted_cap == 0 {
-                0
-            } else {
-                (noted_cap / slices.len().max(1)).max(32).min(noted_cap)
-            };
-            for ((s, &commit), &reset) in slices.iter().zip(commit_draft).zip(reset_draft) {
-                if !commit {
-                    continue;
-                }
-                if reset {
-                    self.draft.reset_slot(s.slot);
-                }
-                for &t in s.tokens.iter().rev().take(per_slice) {
-                    noted.push(i32::try_from(t)?);
-                }
-            }
+            self.collect_prefill_noted_tokens(slices, commit_draft, &mut noted)?;
             if !noted.is_empty() {
                 self.draft
                     .note_tokens(&stream, model.draft_shared(), &noted)?;
@@ -1394,32 +1398,14 @@ impl Speculator {
         );
         self.invalidate_batch_draft();
         let stream = Arc::clone(model.stream());
-        let any_draft = commit_prefill_draft.iter().any(|&c| c);
-        if any_draft {
+        if commit_prefill_draft.iter().any(|&c| c) {
+            self.reset_prefill_draft_slots(
+                prefill_slices,
+                commit_prefill_draft,
+                reset_prefill_draft,
+            );
             let mut noted = Vec::new();
-            let noted_cap = (self.draft.context_capacity() / 2).min(256);
-            let per_slice = if noted_cap == 0 {
-                0
-            } else {
-                (noted_cap / prefill_slices.len().max(1))
-                    .max(32)
-                    .min(noted_cap)
-            };
-            for ((s, &commit), &reset) in prefill_slices
-                .iter()
-                .zip(commit_prefill_draft)
-                .zip(reset_prefill_draft)
-            {
-                if !commit {
-                    continue;
-                }
-                if reset {
-                    self.draft.reset_slot(s.slot);
-                }
-                for &t in s.tokens.iter().rev().take(per_slice) {
-                    noted.push(i32::try_from(t)?);
-                }
-            }
+            self.collect_prefill_noted_tokens(prefill_slices, commit_prefill_draft, &mut noted)?;
             if !noted.is_empty() {
                 self.draft
                     .note_tokens(&stream, model.draft_shared(), &noted)?;
@@ -1445,13 +1431,267 @@ impl Speculator {
         }
     }
 
+    /// Queues an async pinned D2H of the latest batched draft confidences on `copy_stream`
+    /// after `stream` finishes the draft launch.
+    fn enqueue_batch_conf_d2h(&mut self, stream: &CudaStream, seqs: usize) -> anyhow::Result<()> {
+        self.sync_drafted.record(stream)?;
+        self.copy_stream.wait(&self.sync_drafted)?;
+        let bs = self
+            .batch_spec
+            .as_mut()
+            .context("batch spec buffers missing")?;
+        bs.pinned_conf.copy_from_device(
+            &self.copy_stream,
+            &self.draft.batch_confidences_device(seqs, STEPS)?,
+        )?;
+        self.conf_copied.record(&self.copy_stream)?;
+        Ok(())
+    }
+
+    /// Packs `[seqs, VERIFY_ROWS]` drafted verify tokens into `batch_spec.cache[slot_idx]` at
+    /// width `width` and copies 16-sparse draft distributions when `spec_beta` is active.
+    fn pack_batch_draft_slot(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        slot_idx: usize,
+        seqs: usize,
+        width: usize,
+        spec_beta: bool,
+    ) -> anyhow::Result<()> {
+        let src = self.draft.batch_verify_tokens(seqs, VERIFY_ROWS)?;
+        let bs = self
+            .batch_spec
+            .as_mut()
+            .context("batch spec buffers missing")?;
+        let entry = &mut bs.cache[slot_idx];
+        self.spec.pack_verify_tokens_batch(
+            stream,
+            &src,
+            &mut entry.tokens.slice_mut(..seqs * width),
+            seqs,
+            width,
+        )?;
+        if spec_beta {
+            let (src_cand, src_q) = self.draft.batch_dflash2_distributions(seqs, STEPS)?;
+            let dist_n = src_cand.len();
+            stream.memcpy_dtod(&src_cand, &mut entry.cand.slice_mut(..dist_n))?;
+            stream.memcpy_dtod(&src_q, &mut entry.q_probs.slice_mut(..dist_n))?;
+        }
+        entry.has_dist = spec_beta;
+        Ok(())
+    }
+
+    /// Packs drafted tokens/distributions into `batch_spec.cache[slot_idx]` and marks the
+    /// cache slot valid with metadata for `slots` at `width`.
+    fn store_batch_draft_slot(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        slot_idx: usize,
+        slots: Vec<usize>,
+        width: usize,
+        confidences: Vec<f32>,
+        spec_beta: bool,
+    ) -> anyhow::Result<()> {
+        self.pack_batch_draft_slot(stream, slot_idx, slots.len(), width, spec_beta)?;
+        let bs = self
+            .batch_spec
+            .as_mut()
+            .context("batch spec buffers missing")?;
+        let tick = bs.next_tick();
+        let entry = &mut bs.cache[slot_idx];
+        entry.slots = slots;
+        entry.width = width;
+        entry.confidences = confidences;
+        entry.valid = true;
+        entry.tick = tick;
+        Ok(())
+    }
+
+    /// Binds `batch_spec.cache[slot_idx]`'s 16-sparse draft distributions onto `model` when
+    /// `--spec-beta` rejection sampling is active.
+    fn bind_batch_verify_draft_dist(
+        &self,
+        model: &mut Model,
+        slot_idx: usize,
+        seqs: usize,
+        verify_w: usize,
+    ) -> anyhow::Result<()> {
+        if model.spec_beta().is_some() {
+            let dist_n = seqs * STEPS * crate::ops::sample::BETA_CAND_K;
+            let bs = self
+                .batch_spec
+                .as_ref()
+                .context("batch spec buffers missing")?;
+            model.set_batch_verify_draft_dist(
+                seqs,
+                verify_w,
+                &bs.cache[slot_idx].cand.slice(..dist_n),
+                &bs.cache[slot_idx].q_probs.slice(..dist_n),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Validates batched speculation arguments, resolves any pending async draft, looks up or
+    /// drafts packed verify tokens into a cache slot, and binds `--spec-beta` distributions.
+    fn prepare_batch_spec_round(
+        &mut self,
+        model: &mut Model,
+        stream: &Arc<CudaStream>,
+        slots: &[usize],
+        anchors: &[u32],
+        samplings: &[Sampling],
+        max_width: usize,
+    ) -> anyhow::Result<PreparedBatchRound> {
+        let seqs = slots.len();
+        ensure!(
+            (1..=MAX_BATCH_SEQS).contains(&seqs),
+            "batched speculation takes 1 to {MAX_BATCH_SEQS} sequences, not {seqs}"
+        );
+        ensure!(
+            (2..=VERIFY_ROWS).contains(&max_width) && seqs * max_width <= BATCH_VERIFY_MAX_ROWS,
+            "invalid batched verify shape {seqs} x {max_width}"
+        );
+        ensure!(
+            anchors.len() == seqs && samplings.len() == seqs,
+            "mismatched batched speculation lengths"
+        );
+        let spec_beta = model.spec_beta().is_some();
+        self.ensure_batch_spec(stream)?;
+        self.resolve_pending_batch_draft(stream, slots, max_width, spec_beta)?;
+        self.draft
+            .set_fp8_dense(model.prefill_dense() == crate::ops::Products::Fp8)?;
+        let starts: Vec<usize> = slots
+            .iter()
+            .map(|&s| model.slot_position(s))
+            .collect::<anyhow::Result<_>>()?;
+        let draft_samplings: Vec<Sampling> = if self.coupled && model.sampling_enabled() {
+            samplings.to_vec()
+        } else {
+            vec![Sampling::GREEDY; seqs]
+        };
+        let cached_idx = self.batch_spec.as_ref().and_then(|bs| {
+            bs.cache.iter().position(|e| {
+                e.valid
+                    && e.slots.as_slice() == slots
+                    && e.width <= max_width
+                    && (!spec_beta || e.has_dist)
+            })
+        });
+        let (verify_w, used_conf, slot_idx) = if let Some(idx) = cached_idx {
+            let bs = self
+                .batch_spec
+                .as_mut()
+                .context("batch spec buffers missing")?;
+            let tick = bs.next_tick();
+            let entry = &mut bs.cache[idx];
+            entry.tick = tick;
+            (entry.width, entry.confidences.clone(), idx)
+        } else {
+            self.draft.batch_draft_initial(
+                stream,
+                model.draft_shared(),
+                slots,
+                anchors,
+                &draft_samplings,
+                STEPS,
+            )?;
+            self.enqueue_batch_conf_d2h(stream, seqs)?;
+            self.conf_copied.synchronize()?;
+            let init_conf = {
+                let bs = self
+                    .batch_spec
+                    .as_ref()
+                    .context("batch spec buffers missing")?;
+                bs.pinned_conf.as_slice()[..seqs * STEPS].to_vec()
+            };
+            let eff_kv_k = batch_eff_kv_k(starts.iter().copied());
+            let w = self.choose_batch_width(seqs, &init_conf, max_width, eff_kv_k);
+            let idx = self
+                .batch_spec
+                .as_mut()
+                .context("batch spec buffers missing")?
+                .alloc_slot();
+            self.store_batch_draft_slot(
+                stream,
+                idx,
+                slots.to_vec(),
+                w,
+                init_conf.clone(),
+                spec_beta,
+            )?;
+            (w, init_conf, idx)
+        };
+        self.bind_batch_verify_draft_dist(model, slot_idx, seqs, verify_w)?;
+        Ok(PreparedBatchRound {
+            starts,
+            draft_samplings,
+            verify_w,
+            used_conf,
+            slot_idx,
+            max_width,
+        })
+    }
+
+    /// Commits host-tracked draft positions, records bounded confidence calibration, notes
+    /// emitted (plus any piggybacked prefill) tokens, and registers the in-flight next draft.
+    fn finish_batch_spec_round(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Model,
+        slots: &[usize],
+        prepared: &PreparedBatchRound,
+        verdicts: &[Verdict],
+        extra_noted: &[i32],
+    ) -> anyhow::Result<()> {
+        for (s, (&slot, (&start, v))) in slots
+            .iter()
+            .zip(prepared.starts.iter().zip(verdicts))
+            .enumerate()
+        {
+            self.draft
+                .set_slot_committed(slot, start + v.accepted + 1)?;
+            self.batch_calibration.record_bounded(
+                &prepared.used_conf[s * STEPS..(s + 1) * STEPS],
+                prepared.verify_w,
+                v.accepted,
+            );
+        }
+        let mut noted: Vec<i32> = verdicts
+            .iter()
+            .flat_map(Verdict::emitted)
+            .map(i32::try_from)
+            .collect::<Result<_, _>>()?;
+        noted.extend_from_slice(extra_noted);
+        if !noted.is_empty() {
+            self.draft
+                .note_tokens(stream, model.draft_shared(), &noted)?;
+        }
+        if let Some(bs) = self.batch_spec.as_mut() {
+            let eff_kv_k = batch_eff_kv_k(
+                prepared
+                    .starts
+                    .iter()
+                    .zip(verdicts)
+                    .map(|(&s, v)| s + v.accepted + 1),
+            );
+            bs.cache[prepared.slot_idx].valid = false;
+            bs.pending = Some(PendingBatchDraft {
+                slots: slots.to_vec(),
+                max_width: prepared.max_width,
+                slot_idx: prepared.slot_idx,
+                eff_kv_k,
+            });
+        }
+        Ok(())
+    }
+
     /// Runs one batched DFlash 2 speculation round for `verify_slots` while piggybacking
     /// `prefill_slices` onto the same target forward pass, preserving the pre-drafted
     /// `batch_spec` pipeline for `verify_slots` and committing DFlash 2 taps for each
     /// draft-ready prefill slice on the same stream.
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "pipelined adaptive batch verify + piggybacked prefill"
     )]
     pub fn speculate_hybrid_round(
@@ -1466,142 +1706,29 @@ impl Speculator {
         reset_prefill_draft: &[bool],
         chunk: usize,
     ) -> anyhow::Result<HybridVerifyResult> {
-        let seqs = verify_slots.len();
-        ensure!(
-            (1..=MAX_BATCH_SEQS).contains(&seqs),
-            "batched speculation takes 1 to {MAX_BATCH_SEQS} sequences, not {seqs}"
-        );
-        ensure!(
-            (2..=VERIFY_ROWS).contains(&max_width) && seqs * max_width <= BATCH_VERIFY_MAX_ROWS,
-            "invalid batched verify shape {seqs} x {max_width}"
-        );
-        ensure!(
-            anchors.len() == seqs && verify_samplings.len() == seqs,
-            "mismatched batched speculation lengths"
-        );
         ensure!(
             commit_prefill_draft.len() == prefill_slices.len()
                 && reset_prefill_draft.len() == prefill_slices.len(),
             "mismatched hybrid prefill draft flags"
         );
         let stream = Arc::clone(model.stream());
-        let spec_beta = model.spec_beta().is_some();
-        self.ensure_batch_spec(&stream)?;
-        self.resolve_pending_batch_draft(&stream, verify_slots, max_width, spec_beta)?;
-        self.draft
-            .set_fp8_dense(model.prefill_dense() == crate::ops::Products::Fp8)?;
-        let starts: Vec<usize> = verify_slots
-            .iter()
-            .map(|&s| model.slot_position(s))
-            .collect::<anyhow::Result<_>>()?;
-        let draft_samplings: Vec<Sampling> = if self.coupled && model.sampling_enabled() {
-            verify_samplings.to_vec()
-        } else {
-            vec![Sampling::GREEDY; seqs]
-        };
-        let cached_idx = self.batch_spec.as_ref().and_then(|bs| {
-            bs.cache.iter().position(|e| {
-                e.valid
-                    && e.slots.as_slice() == verify_slots
-                    && e.width <= max_width
-                    && (!spec_beta || e.has_dist)
-            })
-        });
+        let prepared = self.prepare_batch_spec_round(
+            model,
+            &stream,
+            verify_slots,
+            anchors,
+            verify_samplings,
+            max_width,
+        )?;
+        let seqs = verify_slots.len();
         let accept = vec![Accept::Greedy; seqs];
-        let (verify_w, used_conf, slot_idx) = if let Some(idx) = cached_idx {
-            let bs = self
-                .batch_spec
-                .as_mut()
-                .context("batch spec buffers missing")?;
-            let tick = bs.next_tick();
-            let entry = &mut bs.cache[idx];
-            entry.tick = tick;
-            (entry.width, entry.confidences.clone(), idx)
-        } else {
-            self.draft.batch_draft_initial(
-                &stream,
-                model.draft_shared(),
-                verify_slots,
-                anchors,
-                &draft_samplings,
-                STEPS,
-            )?;
-            self.sync_drafted.record(&stream)?;
-            self.copy_stream.wait(&self.sync_drafted)?;
-            {
-                let bs = self
-                    .batch_spec
-                    .as_mut()
-                    .context("batch spec buffers missing")?;
-                bs.pinned_conf.copy_from_device(
-                    &self.copy_stream,
-                    &self.draft.batch_confidences_device(seqs, STEPS)?,
-                )?;
-            }
-            self.conf_copied.record(&self.copy_stream)?;
-            self.conf_copied.synchronize()?;
-            let init_conf = {
-                let bs = self
-                    .batch_spec
-                    .as_ref()
-                    .context("batch spec buffers missing")?;
-                bs.pinned_conf.as_slice()[..seqs * STEPS].to_vec()
-            };
-            let eff_kv_k = batch_eff_kv_k(starts.iter().copied());
-            let w = self.choose_batch_width(seqs, &init_conf, max_width, eff_kv_k);
-            let src = self.draft.batch_verify_tokens(seqs, VERIFY_ROWS)?;
-            let bs = self
-                .batch_spec
-                .as_mut()
-                .context("batch spec buffers missing")?;
-            let idx = bs.alloc_slot();
-            let tick = bs.next_tick();
-            let entry = &mut bs.cache[idx];
-            self.spec.pack_verify_tokens_batch(
-                &stream,
-                &src,
-                &mut entry.tokens.slice_mut(..seqs * w),
-                seqs,
-                w,
-            )?;
-            if spec_beta {
-                let (src_cand, src_q) = self.draft.batch_dflash2_distributions(seqs, STEPS)?;
-                let dist_n = src_cand.len();
-                stream.memcpy_dtod(&src_cand, &mut entry.cand.slice_mut(..dist_n))?;
-                stream.memcpy_dtod(&src_q, &mut entry.q_probs.slice_mut(..dist_n))?;
-            }
-            entry.has_dist = spec_beta;
-            entry.slots = verify_slots.to_vec();
-            entry.width = w;
-            entry.confidences.clone_from(&init_conf);
-            entry.valid = true;
-            entry.tick = tick;
-            (w, init_conf, idx)
-        };
         let any_prefill_draft = commit_prefill_draft.iter().any(|&c| c);
         if any_prefill_draft {
-            for ((s, &commit), &reset) in prefill_slices
-                .iter()
-                .zip(commit_prefill_draft)
-                .zip(reset_prefill_draft)
-            {
-                if commit && reset {
-                    self.draft.reset_slot(s.slot);
-                }
-            }
-        }
-        if model.spec_beta().is_some() {
-            let dist_n = seqs * STEPS * crate::ops::sample::BETA_CAND_K;
-            let bs = self
-                .batch_spec
-                .as_ref()
-                .context("batch spec buffers missing")?;
-            model.set_batch_verify_draft_dist(
-                seqs,
-                verify_w,
-                &bs.cache[slot_idx].cand.slice(..dist_n),
-                &bs.cache[slot_idx].q_probs.slice(..dist_n),
-            )?;
+            self.reset_prefill_draft_slots(
+                prefill_slices,
+                commit_prefill_draft,
+                reset_prefill_draft,
+            );
         }
         let pending = {
             let Self {
@@ -1611,127 +1738,66 @@ impl Speculator {
                 ..
             } = self;
             let bs = batch_spec.as_ref().context("batch spec buffers missing")?;
-            let tokens = bs.cache[slot_idx].tokens.slice(..seqs * verify_w);
-            if any_prefill_draft {
-                let mut commit_fn = |slot: usize, start: usize, taps: CudaView<'_, bf16>| {
-                    if let Some(pos) = prefill_slices.iter().position(|s| s.slot == slot)
-                        && commit_prefill_draft[pos]
-                    {
-                        draft.commit_slot(&stream, linear, slot, &taps, start)?;
-                    }
-                    Ok(())
-                };
-                model.start_verify_hybrid(
-                    verify_slots,
-                    BatchVerifyTokens::Device {
-                        tokens,
-                        width: verify_w,
-                    },
-                    &accept,
-                    verify_samplings,
-                    prefill_slices,
-                    chunk,
-                    Some(&mut commit_fn),
-                )?
-            } else {
-                model.start_verify_hybrid(
-                    verify_slots,
-                    BatchVerifyTokens::Device {
-                        tokens,
-                        width: verify_w,
-                    },
-                    &accept,
-                    verify_samplings,
-                    prefill_slices,
-                    chunk,
-                    None,
-                )?
-            }
+            let tokens = bs.cache[prepared.slot_idx]
+                .tokens
+                .slice(..seqs * prepared.verify_w);
+            let mut commit_fn = |slot: usize, start: usize, taps: CudaView<'_, bf16>| {
+                if let Some(pos) = prefill_slices.iter().position(|s| s.slot == slot)
+                    && commit_prefill_draft[pos]
+                {
+                    draft.commit_slot(&stream, linear, slot, &taps, start)?;
+                }
+                Ok(())
+            };
+            model.start_verify_hybrid(
+                verify_slots,
+                BatchVerifyTokens::Device {
+                    tokens,
+                    width: prepared.verify_w,
+                },
+                &accept,
+                verify_samplings,
+                prefill_slices,
+                chunk,
+                if any_prefill_draft {
+                    Some(&mut commit_fn)
+                } else {
+                    None
+                },
+            )?
         };
         // Pipeline commit + next-round draft for `verify_slots` on the GPU before syncing.
         self.draft.batch_commit_and_draft(
             &stream,
             model.draft_shared(),
             verify_slots,
-            &starts,
+            &prepared.starts,
             &model.batch_verify_taps()?,
             &model.batch_verify_results()?,
             &model.batch_verify_anchors()?,
-            &draft_samplings,
-            verify_w,
+            &prepared.draft_samplings,
+            prepared.verify_w,
             STEPS,
         )?;
-        self.sync_drafted.record(&stream)?;
-        self.copy_stream.wait(&self.sync_drafted)?;
-        {
-            let bs = self
-                .batch_spec
-                .as_mut()
-                .context("batch spec buffers missing")?;
-            bs.pinned_conf.copy_from_device(
-                &self.copy_stream,
-                &self.draft.batch_confidences_device(seqs, STEPS)?,
-            )?;
-        }
-        self.conf_copied.record(&self.copy_stream)?;
+        self.enqueue_batch_conf_d2h(&stream, seqs)?;
         // Single host synchronization for the whole hybrid verify + prefill round.
         let result = model.finish_verify_hybrid(pending)?;
-        for (s, (&slot, (&start, v))) in verify_slots
-            .iter()
-            .zip(starts.iter().zip(&result.verdicts))
-            .enumerate()
-        {
-            self.draft
-                .set_slot_committed(slot, start + v.accepted + 1)?;
-            self.batch_calibration.record_bounded(
-                &used_conf[s * STEPS..(s + 1) * STEPS],
-                verify_w,
-                v.accepted,
-            );
-        }
-        let mut noted: Vec<i32> = result
-            .verdicts
-            .iter()
-            .flat_map(Verdict::emitted)
-            .map(i32::try_from)
-            .collect::<Result<_, _>>()?;
+        let mut extra_noted = Vec::new();
         if any_prefill_draft {
-            let noted_cap = (self.draft.context_capacity() / 2).min(256);
-            let per_slice = if noted_cap == 0 {
-                0
-            } else {
-                (noted_cap / prefill_slices.len().max(1))
-                    .max(32)
-                    .min(noted_cap)
-            };
-            for (s, &commit) in prefill_slices.iter().zip(commit_prefill_draft) {
-                if !commit {
-                    continue;
-                }
-                for &t in s.tokens.iter().rev().take(per_slice) {
-                    noted.push(i32::try_from(t)?);
-                }
-            }
+            self.collect_prefill_noted_tokens(
+                prefill_slices,
+                commit_prefill_draft,
+                &mut extra_noted,
+            )?;
         }
-        if !noted.is_empty() {
-            self.draft
-                .note_tokens(&stream, model.draft_shared(), &noted)?;
-        }
-        if let Some(bs) = self.batch_spec.as_mut() {
-            let eff_kv_k = batch_eff_kv_k(
-                starts
-                    .iter()
-                    .zip(&result.verdicts)
-                    .map(|(&s, v)| s + v.accepted + 1),
-            );
-            bs.cache[slot_idx].valid = false;
-            bs.pending = Some(PendingBatchDraft {
-                slots: verify_slots.to_vec(),
-                max_width,
-                slot_idx,
-                eff_kv_k,
-            });
-        }
+        self.finish_batch_spec_round(
+            &stream,
+            model,
+            verify_slots,
+            &prepared,
+            &result.verdicts,
+            &extra_noted,
+        )?;
         Ok(result)
     }
 
@@ -1802,33 +1868,14 @@ impl Speculator {
             pending.max_width
         };
         let next_w = self.choose_batch_width(seqs, &next_conf, eff_max, pending.eff_kv_k);
-        let next_tokens = self.draft.batch_verify_tokens(seqs, VERIFY_ROWS)?;
-        let bs = self
-            .batch_spec
-            .as_mut()
-            .context("batch spec buffers missing")?;
-        let tick = bs.next_tick();
-        let entry = &mut bs.cache[pending.slot_idx];
-        self.spec.pack_verify_tokens_batch(
+        self.store_batch_draft_slot(
             stream,
-            &next_tokens,
-            &mut entry.tokens.slice_mut(..seqs * next_w),
-            seqs,
+            pending.slot_idx,
+            pending.slots,
             next_w,
-        )?;
-        if spec_beta {
-            let (src_cand, src_q) = self.draft.batch_dflash2_distributions(seqs, STEPS)?;
-            let dist_n = src_cand.len();
-            stream.memcpy_dtod(&src_cand, &mut entry.cand.slice_mut(..dist_n))?;
-            stream.memcpy_dtod(&src_q, &mut entry.q_probs.slice_mut(..dist_n))?;
-        }
-        entry.has_dist = spec_beta;
-        entry.slots = pending.slots;
-        entry.width = next_w;
-        entry.confidences = next_conf;
-        entry.valid = true;
-        entry.tick = tick;
-        Ok(())
+            next_conf,
+            spec_beta,
+        )
     }
 
     /// Runs one batched DFlash 2 speculation round for `slots` (`1..=32`) of up to `max_width`
@@ -1836,10 +1883,6 @@ impl Speculator {
     /// calibrated per-position confidences and pipelining `Model::start_verify_batch` with
     /// `Draft::batch_commit_and_draft`, while overlapping verify D2H and host verdict/scheduler
     /// work with draft execution on a dedicated copy stream.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "pipelined adaptive batch verify + draft"
-    )]
     pub fn speculate_batch_round(
         &mut self,
         model: &mut Model,
@@ -1848,137 +1891,24 @@ impl Speculator {
         samplings: &[Sampling],
         max_width: usize,
     ) -> anyhow::Result<Vec<Verdict>> {
-        let seqs = slots.len();
-        ensure!(
-            (1..=MAX_BATCH_SEQS).contains(&seqs),
-            "batched speculation takes 1 to {MAX_BATCH_SEQS} sequences, not {seqs}"
-        );
-        ensure!(
-            (2..=VERIFY_ROWS).contains(&max_width) && seqs * max_width <= BATCH_VERIFY_MAX_ROWS,
-            "invalid batched verify shape {seqs} x {max_width}"
-        );
-        ensure!(
-            anchors.len() == seqs && samplings.len() == seqs,
-            "mismatched batched speculation lengths"
-        );
         let stream = Arc::clone(model.stream());
-        let spec_beta = model.spec_beta().is_some();
-        self.ensure_batch_spec(&stream)?;
-        self.resolve_pending_batch_draft(&stream, slots, max_width, spec_beta)?;
-        self.draft
-            .set_fp8_dense(model.prefill_dense() == crate::ops::Products::Fp8)?;
-        let starts: Vec<usize> = slots
-            .iter()
-            .map(|&s| model.slot_position(s))
-            .collect::<anyhow::Result<_>>()?;
-        let draft_samplings: Vec<Sampling> = if self.coupled && model.sampling_enabled() {
-            samplings.to_vec()
-        } else {
-            vec![Sampling::GREEDY; seqs]
-        };
-        let cached_idx = self.batch_spec.as_ref().and_then(|bs| {
-            bs.cache.iter().position(|e| {
-                e.valid
-                    && e.slots.as_slice() == slots
-                    && e.width <= max_width
-                    && (!spec_beta || e.has_dist)
-            })
-        });
+        let prepared =
+            self.prepare_batch_spec_round(model, &stream, slots, anchors, samplings, max_width)?;
+        let seqs = slots.len();
         let accept = vec![Accept::Greedy; seqs];
-        let (verify_w, used_conf, slot_idx) = if let Some(idx) = cached_idx {
-            let bs = self
-                .batch_spec
-                .as_mut()
-                .context("batch spec buffers missing")?;
-            let tick = bs.next_tick();
-            let entry = &mut bs.cache[idx];
-            entry.tick = tick;
-            (entry.width, entry.confidences.clone(), idx)
-        } else {
-            self.draft.batch_draft_initial(
-                &stream,
-                model.draft_shared(),
-                slots,
-                anchors,
-                &draft_samplings,
-                STEPS,
-            )?;
-            self.sync_drafted.record(&stream)?;
-            self.copy_stream.wait(&self.sync_drafted)?;
-            {
-                let bs = self
-                    .batch_spec
-                    .as_mut()
-                    .context("batch spec buffers missing")?;
-                bs.pinned_conf.copy_from_device(
-                    &self.copy_stream,
-                    &self.draft.batch_confidences_device(seqs, STEPS)?,
-                )?;
-            }
-            self.conf_copied.record(&self.copy_stream)?;
-            self.conf_copied.synchronize()?;
-            let init_conf = {
-                let bs = self
-                    .batch_spec
-                    .as_ref()
-                    .context("batch spec buffers missing")?;
-                bs.pinned_conf.as_slice()[..seqs * STEPS].to_vec()
-            };
-            let eff_kv_k = batch_eff_kv_k(starts.iter().copied());
-            let w = self.choose_batch_width(seqs, &init_conf, max_width, eff_kv_k);
-            let src = self.draft.batch_verify_tokens(seqs, VERIFY_ROWS)?;
-            let bs = self
-                .batch_spec
-                .as_mut()
-                .context("batch spec buffers missing")?;
-            let idx = bs.alloc_slot();
-            let tick = bs.next_tick();
-            let entry = &mut bs.cache[idx];
-            self.spec.pack_verify_tokens_batch(
-                &stream,
-                &src,
-                &mut entry.tokens.slice_mut(..seqs * w),
-                seqs,
-                w,
-            )?;
-            if spec_beta {
-                let (src_cand, src_q) = self.draft.batch_dflash2_distributions(seqs, STEPS)?;
-                let dist_n = src_cand.len();
-                stream.memcpy_dtod(&src_cand, &mut entry.cand.slice_mut(..dist_n))?;
-                stream.memcpy_dtod(&src_q, &mut entry.q_probs.slice_mut(..dist_n))?;
-            }
-            entry.has_dist = spec_beta;
-            entry.slots = slots.to_vec();
-            entry.width = w;
-            entry.confidences.clone_from(&init_conf);
-            entry.valid = true;
-            entry.tick = tick;
-            (w, init_conf, idx)
-        };
-        if model.spec_beta().is_some() {
-            let dist_n = seqs * STEPS * crate::ops::sample::BETA_CAND_K;
-            let bs = self
-                .batch_spec
-                .as_ref()
-                .context("batch spec buffers missing")?;
-            model.set_batch_verify_draft_dist(
-                seqs,
-                verify_w,
-                &bs.cache[slot_idx].cand.slice(..dist_n),
-                &bs.cache[slot_idx].q_probs.slice(..dist_n),
-            )?;
-        }
         let pending = {
             let bs = self
                 .batch_spec
                 .as_ref()
                 .context("batch spec buffers missing")?;
-            let tokens = bs.cache[slot_idx].tokens.slice(..seqs * verify_w);
+            let tokens = bs.cache[prepared.slot_idx]
+                .tokens
+                .slice(..seqs * prepared.verify_w);
             model.start_verify_batch(
                 slots,
                 BatchVerifyTokens::Device {
                     tokens,
-                    width: verify_w,
+                    width: prepared.verify_w,
                 },
                 &accept,
                 samplings,
@@ -2002,28 +1932,16 @@ impl Speculator {
             &stream,
             model.draft_shared(),
             slots,
-            &starts,
+            &prepared.starts,
             &model.batch_verify_taps_padded()?,
             &model.batch_verify_results_padded()?,
             &model.batch_verify_anchors_padded()?,
-            &draft_samplings,
-            verify_w,
+            &prepared.draft_samplings,
+            prepared.verify_w,
             STEPS,
         )?;
         // Queue async pinned D2H of next round's confidences on `copy_stream` right after draft.
-        self.sync_drafted.record(&stream)?;
-        self.copy_stream.wait(&self.sync_drafted)?;
-        {
-            let bs = self
-                .batch_spec
-                .as_mut()
-                .context("batch spec buffers missing")?;
-            bs.pinned_conf.copy_from_device(
-                &self.copy_stream,
-                &self.draft.batch_confidences_device(seqs, STEPS)?,
-            )?;
-        }
-        self.conf_copied.record(&self.copy_stream)?;
+        self.enqueue_batch_conf_d2h(&stream, seqs)?;
         // Wait only for verify results (not draft!), so host verdict parsing, calibration,
         // `note_tokens` enqueue, and engine token streaming overlap with the draft graph.
         self.results_copied.synchronize()?;
@@ -2037,40 +1955,7 @@ impl Speculator {
                 &bs.pinned_results.as_slice()[..seqs * RESULT_LEN],
             )?
         };
-        for (s, (&slot, (&start, v))) in slots.iter().zip(starts.iter().zip(&verdicts)).enumerate()
-        {
-            self.draft
-                .set_slot_committed(slot, start + v.accepted + 1)?;
-            self.batch_calibration.record_bounded(
-                &used_conf[s * STEPS..(s + 1) * STEPS],
-                verify_w,
-                v.accepted,
-            );
-        }
-        let emitted_ids: Vec<i32> = verdicts
-            .iter()
-            .flat_map(Verdict::emitted)
-            .map(i32::try_from)
-            .collect::<Result<_, _>>()?;
-        if !emitted_ids.is_empty() {
-            self.draft
-                .note_tokens(&stream, model.draft_shared(), &emitted_ids)?;
-        }
-        if let Some(bs) = self.batch_spec.as_mut() {
-            let eff_kv_k = batch_eff_kv_k(
-                starts
-                    .iter()
-                    .zip(&verdicts)
-                    .map(|(&s, v)| s + v.accepted + 1),
-            );
-            bs.cache[slot_idx].valid = false;
-            bs.pending = Some(PendingBatchDraft {
-                slots: slots.to_vec(),
-                max_width,
-                slot_idx,
-                eff_kv_k,
-            });
-        }
+        self.finish_batch_spec_round(&stream, model, slots, &prepared, &verdicts, &[])?;
         Ok(verdicts)
     }
 
@@ -2584,10 +2469,6 @@ impl Speculator {
     /// position below which the model writes before the draft's first round and before
     /// each verify round or run of plain steps, so that it can free pages of the KV pool
     /// for them. Generation stops before the work when `room` returns false.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "main speculative generation loop with plain-step fallback and tree verify"
-    )]
     pub fn generate_with_room(
         &mut self,
         model: &mut Model,
@@ -2609,14 +2490,8 @@ impl Speculator {
         if !room(model, self, model.position() + 1) {
             return Ok(Vec::new());
         }
-        if self.conf_in_flight {
-            self.conf_copied.synchronize()?;
-            self.conf_in_flight = false;
-        }
-        if self.tree_dist_in_flight {
-            self.tree_dist_copied.synchronize()?;
-            self.tree_dist_in_flight = false;
-        }
+        self.sync_conf_in_flight()?;
+        self.sync_tree_dist_in_flight()?;
         self.round_event_pending = [false; 2];
         self.round_event_slot = 0;
         self.probe_event_pending = false;
@@ -2628,16 +2503,8 @@ impl Speculator {
         let mut next = Next::Verify(proposals + 1);
         self.sync_draft_sampling(model)?;
         if drafts == Drafts::Dspark {
-            // Prefill committed the prompt, so the first round commits no rows.
-            self.draft.set_round_inputs(
-                &stream,
-                &self.plain_taps.slice(..0),
-                model.position(),
-                model.verify_anchor()?,
-            )?;
-            self.draft
-                .replay_round(&stream, &self.linear, model.draft_shared(), proposals)?;
-            next = self.next_round(&stream, 0, &mut run, sampling_active)?;
+            next =
+                self.start_initial_draft(model, &stream, proposals, &mut run, sampling_active)?;
         }
         // The anchor on the host, once a round or step has emitted it.
         let mut anchor = None;
@@ -2652,10 +2519,7 @@ impl Speculator {
             let width = match next {
                 Next::Verify(width) => width,
                 Next::Plain(steps) => {
-                    if self.tree_dist_in_flight {
-                        self.tree_dist_copied.synchronize()?;
-                        self.tree_dist_in_flight = false;
-                    }
+                    self.sync_tree_dist_in_flight()?;
                     let start = model.position();
                     let token = match anchor {
                         Some(t) => t,
@@ -2697,14 +2561,8 @@ impl Speculator {
                 Drafts::Random(_) => self.next_blind(self.stats.rounds),
             };
         }
-        if self.conf_in_flight {
-            self.conf_copied.synchronize()?;
-            self.conf_in_flight = false;
-        }
-        if self.tree_dist_in_flight {
-            self.tree_dist_copied.synchronize()?;
-            self.tree_dist_in_flight = false;
-        }
+        self.sync_conf_in_flight()?;
+        self.sync_tree_dist_in_flight()?;
         stream.synchronize()?;
         self.stats.wall = started.elapsed();
         self.stats.emitted = out.len();
@@ -2712,6 +2570,45 @@ impl Speculator {
         self.flush_round_event(1)?;
         self.flush_probe_event()?;
         Ok(out)
+    }
+
+    /// Runs the initial zero-commit draft round after prefill and chooses the first step.
+    fn start_initial_draft(
+        &mut self,
+        model: &Model,
+        stream: &Arc<CudaStream>,
+        proposals: usize,
+        run: &mut usize,
+        sampling_active: bool,
+    ) -> anyhow::Result<Next> {
+        // Prefill committed the prompt, so the first round commits no rows.
+        self.draft.set_round_inputs(
+            stream,
+            &self.plain_taps.slice(..0),
+            model.position(),
+            model.verify_anchor()?,
+        )?;
+        self.draft
+            .replay_round(stream, &self.linear, model.draft_shared(), proposals)?;
+        self.next_round(stream, 0, run, sampling_active)
+    }
+
+    fn sync_conf_in_flight(&mut self) -> anyhow::Result<bool> {
+        if !self.conf_in_flight {
+            return Ok(false);
+        }
+        self.conf_copied.synchronize()?;
+        self.conf_in_flight = false;
+        Ok(true)
+    }
+
+    fn sync_tree_dist_in_flight(&mut self) -> anyhow::Result<bool> {
+        if !self.tree_dist_in_flight {
+            return Ok(false);
+        }
+        self.tree_dist_copied.synchronize()?;
+        self.tree_dist_in_flight = false;
+        Ok(true)
     }
 
     fn flush_round_event(&mut self, slot: usize) -> anyhow::Result<()> {
@@ -2733,13 +2630,132 @@ impl Speculator {
         Ok(())
     }
 
+    /// Flushes and records the start timing event for the active ping-pong round slot.
+    fn begin_round_timing(&mut self, stream: &CudaStream) -> anyhow::Result<usize> {
+        let slot = self.round_event_slot;
+        self.flush_round_event(slot)?;
+        self.round_events[slot][0].record(stream)?;
+        Ok(slot)
+    }
+
+    /// Records the verify-complete timing event, pipelines the next draft round on the
+    /// compute stream when enabled, pulls verify results (and tree path for tree rounds) on
+    /// `copy_stream`, queues async confidence and tree-distribution D2H transfers, and waits
+    /// only for the verify results to arrive on the host.
+    fn finish_verify_draft_and_copy(
+        &mut self,
+        model: &Model,
+        slot: usize,
+        start: usize,
+        proposals: usize,
+        kind: SingleVerifyKind,
+    ) -> anyhow::Result<()> {
+        let stream = model.stream();
+        let (run_draft, is_tree) = match kind {
+            SingleVerifyKind::Linear { run_draft } => (run_draft, false),
+            SingleVerifyKind::Tree => (true, true),
+        };
+        self.round_events[slot][1].record(stream)?;
+        // Enqueue the draft graph on the compute stream immediately after recording `verified`
+        // so it launches with zero host-side delay, then pull the verify result on `copy_stream`
+        // in parallel.
+        if run_draft {
+            let taps = if is_tree {
+                model.verify_tree_taps()?
+            } else {
+                model.verify_taps()?
+            };
+            self.draft.set_round_inputs_kept(
+                stream,
+                &taps,
+                start,
+                &model.verify_kept()?,
+                model.verify_anchor()?,
+            )?;
+            self.draft
+                .replay_round(stream, &self.linear, model.draft_shared(), proposals)?;
+        }
+        self.round_events[slot][2].record(stream)?;
+        self.round_event_pending[slot] = true;
+        self.round_event_slot ^= 1;
+        self.copy_stream.wait(&self.round_events[slot][1])?;
+        self.pinned_verify_result
+            .copy_from_device(&self.copy_stream, &model.verify_result_device()?)?;
+        if is_tree {
+            self.pinned_tree_path
+                .copy_from_device(&self.copy_stream, &model.verify_tree_path_device()?)?;
+        }
+        self.results_copied.record(&self.copy_stream)?;
+        let mut waited_draft = false;
+        if run_draft && matches!(self.width, Width::Adaptive(_)) {
+            let conf_stream = if is_tree {
+                self.copy_stream.wait(&self.round_events[slot][2])?;
+                waited_draft = true;
+                &self.copy_stream
+            } else {
+                stream
+            };
+            self.pinned_conf
+                .copy_from_device(conf_stream, &self.draft.confidences().slice(..proposals))?;
+            self.conf_copied.record(conf_stream)?;
+            self.conf_in_flight = true;
+        }
+        if run_draft
+            && self.tree_config.enabled
+            && let Some((cand, q_probs)) = self.draft.dflash2_distributions()
+        {
+            if !waited_draft {
+                self.copy_stream.wait(&self.round_events[slot][2])?;
+            }
+            let dist_n = proposals * crate::ops::sample::BETA_CAND_K;
+            self.pinned_tree_cand
+                .copy_from_device(&self.copy_stream, &cand.slice(..dist_n))?;
+            self.pinned_tree_q
+                .copy_from_device(&self.copy_stream, &q_probs.slice(..dist_n))?;
+            self.pinned_tree_ids.copy_from_device(
+                &self.copy_stream,
+                &self.draft.draft_ids().slice(..proposals),
+            )?;
+            self.tree_dist_copied.record(&self.copy_stream)?;
+            self.tree_dist_in_flight = true;
+        }
+        // Wait only for verify results (not draft!), overlapping verdict processing,
+        // `note_tokens`, and the caller's `on_round` callback with the GPU draft graph.
+        self.results_copied.synchronize()?;
+        Ok(())
+    }
+
+    /// Updates single-stream verify round statistics, calibration, and shortlist context
+    /// tokens after a linear or tree verify round finishes.
+    fn record_verify_round(
+        &mut self,
+        model: &Model,
+        emitted: &[u32],
+        verified_rows: usize,
+        accepted: usize,
+        calibration: (usize, usize),
+        note_draft: bool,
+    ) -> anyhow::Result<()> {
+        self.stats.rounds += 1;
+        self.stats.widths[verified_rows - 1] += 1;
+        for kept in &mut self.stats.accepted_at[..accepted] {
+            *kept += 1;
+        }
+        self.calibration.record(calibration.0, calibration.1);
+        if note_draft {
+            let ids: Vec<i32> = emitted
+                .iter()
+                .map(|&t| i32::try_from(t))
+                .collect::<Result<_, _>>()?;
+            self.draft
+                .note_tokens(model.stream(), model.draft_shared(), &ids)?;
+        }
+        Ok(())
+    }
+
     /// Runs a verify round of `width` rows: the verify, then the draft's next round when
     /// `drafts` is the draft's, overlapping verify D2H and host verdict/callback work with
     /// the GPU draft graph via `copy_stream`. Reuses pre-allocated ping-pong timing events.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "overlapped verify, draft, and pinned D2H round"
-    )]
     fn verify_round(
         &mut self,
         model: &mut Model,
@@ -2754,16 +2770,11 @@ impl Speculator {
         {
             return Ok(emitted);
         }
-        if self.tree_dist_in_flight {
-            self.tree_dist_copied.synchronize()?;
-            self.tree_dist_in_flight = false;
-        }
+        self.sync_tree_dist_in_flight()?;
         let stream = Arc::clone(model.stream());
         let vocab = model.config().unpadded_vocab_size as u64;
         let proposals = self.width.drafts();
-        let slot = self.round_event_slot;
-        self.flush_round_event(slot)?;
-        self.round_events[slot][0].record(&stream)?;
+        let slot = self.begin_round_timing(&stream)?;
         let start = model.position();
         let tokens = match drafts {
             Drafts::Dspark => self.draft.draft_ids().slice(..width - 1),
@@ -2820,54 +2831,14 @@ impl Speculator {
             }
         }
         let pending = model.start_verify(VerifyTokens::Drafts(tokens), Accept::Greedy)?;
-        self.round_events[slot][1].record(&stream)?;
-        // Enqueue the draft graph on the compute stream immediately after recording `verified`
-        // so it launches with zero host-side delay, then pull the verify result on `copy_stream`
-        // in parallel.
-        if drafts == Drafts::Dspark {
-            self.draft.set_round_inputs_kept(
-                &stream,
-                &model.verify_taps()?,
-                start,
-                &model.verify_kept()?,
-                model.verify_anchor()?,
-            )?;
-            self.draft
-                .replay_round(&stream, &self.linear, model.draft_shared(), proposals)?;
-        }
-        self.round_events[slot][2].record(&stream)?;
-        self.round_event_pending[slot] = true;
-        self.round_event_slot ^= 1;
-        self.copy_stream.wait(&self.round_events[slot][1])?;
-        self.pinned_verify_result
-            .copy_from_device(&self.copy_stream, &model.verify_result_device()?)?;
-        self.results_copied.record(&self.copy_stream)?;
-        if drafts == Drafts::Dspark && matches!(self.width, Width::Adaptive(_)) {
-            self.pinned_conf
-                .copy_from_device(&stream, &self.draft.confidences().slice(..proposals))?;
-            self.conf_copied.record(&stream)?;
-            self.conf_in_flight = true;
-        }
-        if drafts == Drafts::Dspark
-            && self.tree_config.enabled
-            && let Some((cand, q_probs)) = self.draft.dflash2_distributions()
-        {
-            self.copy_stream.wait(&self.round_events[slot][2])?;
-            let dist_n = proposals * crate::ops::sample::BETA_CAND_K;
-            self.pinned_tree_cand
-                .copy_from_device(&self.copy_stream, &cand.slice(..dist_n))?;
-            self.pinned_tree_q
-                .copy_from_device(&self.copy_stream, &q_probs.slice(..dist_n))?;
-            self.pinned_tree_ids.copy_from_device(
-                &self.copy_stream,
-                &self.draft.draft_ids().slice(..proposals),
-            )?;
-            self.tree_dist_copied.record(&self.copy_stream)?;
-            self.tree_dist_in_flight = true;
-        }
-        // Wait only for verify results (not draft!), overlapping verdict processing,
-        // `note_tokens`, and the caller's `on_round` callback with the GPU draft graph.
-        self.results_copied.synchronize()?;
+        let run_draft = drafts == Drafts::Dspark;
+        self.finish_verify_draft_and_copy(
+            model,
+            slot,
+            start,
+            proposals,
+            SingleVerifyKind::Linear { run_draft },
+        )?;
         let verdict = model.complete_verify(pending, self.pinned_verify_result.as_slice())?;
         let a = verdict.accepted;
         if let (Some((ids, draft_logits)), Some(hook)) = (observed, self.round_hook.as_mut()) {
@@ -2885,20 +2856,7 @@ impl Speculator {
             })?;
         }
         let emitted = verdict.emitted();
-        self.stats.rounds += 1;
-        self.stats.widths[width - 1] += 1;
-        for kept in &mut self.stats.accepted_at[..a] {
-            *kept += 1;
-        }
-        self.calibration.record(width, a);
-        if drafts == Drafts::Dspark {
-            let ids: Vec<i32> = emitted
-                .iter()
-                .map(|&t| i32::try_from(t))
-                .collect::<Result<_, _>>()?;
-            self.draft
-                .note_tokens(&stream, model.draft_shared(), &ids)?;
-        }
+        self.record_verify_round(model, &emitted, width, a, (width, a), run_draft)?;
         Ok(emitted)
     }
 
@@ -2922,17 +2880,8 @@ impl Speculator {
         if max_k2 == 0 || proposals < width - 1 {
             return Ok(None);
         }
-        if self.conf_in_flight {
-            self.conf_copied.synchronize()?;
-            self.conf_in_flight = false;
-        }
-        let had_tree_dist = if self.tree_dist_in_flight {
-            self.tree_dist_copied.synchronize()?;
-            self.tree_dist_in_flight = false;
-            true
-        } else {
-            false
-        };
+        self.sync_conf_in_flight()?;
+        let had_tree_dist = self.sync_tree_dist_in_flight()?;
 
         let start = model.position();
         let beta_sampling = model.spec_beta().is_some() && !model.sampling().is_greedy();
@@ -3076,57 +3025,13 @@ impl Speculator {
         }
         tree_drafts.extend_from_slice(&alt_tokens);
 
-        let slot = self.round_event_slot;
-        self.flush_round_event(slot)?;
-        self.round_events[slot][0].record(&stream)?;
+        let slot = self.begin_round_timing(&stream)?;
         let pending = model.start_verify_tree(
             VerifyTreeTokens::WithDeviceAnchor(&tree_drafts),
             &tree,
             AcceptTree::Auto,
         )?;
-        self.round_events[slot][1].record(&stream)?;
-        self.draft.set_round_inputs_kept(
-            &stream,
-            &model.verify_tree_taps()?,
-            start,
-            &model.verify_kept()?,
-            model.verify_anchor()?,
-        )?;
-        self.draft
-            .replay_round(&stream, &self.linear, model.draft_shared(), proposals)?;
-        self.round_events[slot][2].record(&stream)?;
-        self.round_event_pending[slot] = true;
-        self.round_event_slot ^= 1;
-        self.copy_stream.wait(&self.round_events[slot][1])?;
-        self.pinned_verify_result
-            .copy_from_device(&self.copy_stream, &model.verify_result_device()?)?;
-        self.pinned_tree_path
-            .copy_from_device(&self.copy_stream, &model.verify_tree_path_device()?)?;
-        self.results_copied.record(&self.copy_stream)?;
-        if matches!(self.width, Width::Adaptive(_)) {
-            self.copy_stream.wait(&self.round_events[slot][2])?;
-            self.pinned_conf.copy_from_device(
-                &self.copy_stream,
-                &self.draft.confidences().slice(..proposals),
-            )?;
-            self.conf_copied.record(&self.copy_stream)?;
-            self.conf_in_flight = true;
-        }
-        if let Some((cand, q_probs)) = self.draft.dflash2_distributions() {
-            self.copy_stream.wait(&self.round_events[slot][2])?;
-            let dist_n = proposals * crate::ops::sample::BETA_CAND_K;
-            self.pinned_tree_cand
-                .copy_from_device(&self.copy_stream, &cand.slice(..dist_n))?;
-            self.pinned_tree_q
-                .copy_from_device(&self.copy_stream, &q_probs.slice(..dist_n))?;
-            self.pinned_tree_ids.copy_from_device(
-                &self.copy_stream,
-                &self.draft.draft_ids().slice(..proposals),
-            )?;
-            self.tree_dist_copied.record(&self.copy_stream)?;
-            self.tree_dist_in_flight = true;
-        }
-        self.results_copied.synchronize()?;
+        self.finish_verify_draft_and_copy(model, slot, start, proposals, SingleVerifyKind::Tree)?;
         let verdict = model.complete_verify_tree(
             pending,
             self.pinned_verify_result.as_slice(),
@@ -3144,27 +3049,23 @@ impl Speculator {
             })?;
         }
         let emitted = verdict.emitted();
-        self.stats.rounds += 1;
         self.stats.tree_rounds += 1;
         if verdict.took_secondary {
             self.stats.secondary_accepted += 1;
-        }
-        self.stats.widths[tree.num_nodes - 1] += 1;
-        for kept in &mut self.stats.accepted_at[..a] {
-            *kept += 1;
         }
         let primary_kept = if verdict.took_secondary {
             branch_parent
         } else {
             a
         };
-        self.calibration.record(k1 + 1, primary_kept);
-        let ids: Vec<i32> = emitted
-            .iter()
-            .map(|&t| i32::try_from(t))
-            .collect::<Result<_, _>>()?;
-        self.draft
-            .note_tokens(&stream, model.draft_shared(), &ids)?;
+        self.record_verify_round(
+            model,
+            &emitted,
+            tree.num_nodes,
+            a,
+            (k1 + 1, primary_kept),
+            true,
+        )?;
         Ok(Some(emitted))
     }
 
@@ -3279,10 +3180,7 @@ impl Speculator {
             Width::Adaptive(policy) => policy.widest() - 1,
             Width::Fixed(_) => return Ok(self.next_blind(round)),
         };
-        if self.conf_in_flight {
-            self.conf_copied.synchronize()?;
-            self.conf_in_flight = false;
-        } else {
+        if !self.sync_conf_in_flight()? {
             self.sync_drafted.record(stream)?;
             self.copy_stream.wait(&self.sync_drafted)?;
             self.pinned_conf
