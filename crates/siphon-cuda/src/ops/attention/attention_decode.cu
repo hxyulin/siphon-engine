@@ -52,10 +52,7 @@ relative_bias_rows_bf16(const __nv_bfloat16* rel, const __nv_bfloat16* table, __
 extern "C" __global__ void __launch_bounds__(128)
 kv_append_bf16(const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
                const unsigned* position, unsigned slots) {
-    const size_t i = threadIdx.x * 8;
-    const size_t dst = size_t(*position % slots) * kKvRow + i;
-    *reinterpret_cast<uint4*>(k_cache + dst) = *reinterpret_cast<const uint4*>(k + i);
-    *reinterpret_cast<uint4*>(v_cache + dst) = *reinterpret_cast<const uint4*>(v + i);
+    kv_store_row_bf16(k, v, k_cache, v_cache, 0, *position % slots);
 }
 
 // The FP8 variant of `kv_append_bf16`: rounds each BF16 value to E4M3, nearest
@@ -66,15 +63,7 @@ kv_append_bf16(const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat16* k_
 extern "C" __global__ void __launch_bounds__(128)
 kv_append_fp8(const __nv_bfloat16* k, const __nv_bfloat16* v, uint8_t* k_cache, uint8_t* v_cache,
               const unsigned* position, unsigned slots) {
-    const size_t i = threadIdx.x * 8;
-    const size_t dst = size_t(*position % slots) * kKvRow + i;
-    float x[8];
-    unpack_bf16x8(*reinterpret_cast<const uint4*>(k + i), x);
-    *reinterpret_cast<uint2*>(k_cache + dst) =
-        make_uint2(pack_e4m3x4(x[0], x[1], x[2], x[3]), pack_e4m3x4(x[4], x[5], x[6], x[7]));
-    unpack_bf16x8(*reinterpret_cast<const uint4*>(v + i), x);
-    *reinterpret_cast<uint2*>(v_cache + dst) =
-        make_uint2(pack_e4m3x4(x[0], x[1], x[2], x[3]), pack_e4m3x4(x[4], x[5], x[6], x[7]));
+    kv_store_row_fp8(k, v, k_cache, v_cache, 0, *position % slots);
 }
 
 namespace {

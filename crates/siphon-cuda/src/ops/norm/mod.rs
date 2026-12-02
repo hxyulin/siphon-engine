@@ -333,8 +333,8 @@ impl Norm {
     }
 
     /// [`Self::attention_post_rows`] with optional fused in-register NVFP4 (`kv_round_mode == 1`)
-    /// or NVFP4-G32 (`kv_round_mode == 4`) rounding on `k` and `v` for the non-tiled verify/step
-    /// path, eliminating a separate `kv_round_bf16` launch.
+    /// or NVFP4-G32 (`kv_round_mode == 4`) rounding on `k` and `v` across standard, tiled
+    /// prefill, and batch-tiled paths, eliminating a separate `kv_round_bf16` launch.
     #[expect(
         clippy::too_many_lines,
         reason = "checks and pushes every kernel argument"
@@ -458,7 +458,8 @@ impl Norm {
                 .i32(i32::try_from(extent)?)
                 .ptr(&batch.states, stream)
                 .ptr(&batch.positions, stream)
-                .i32(i32::try_from(rows_per_seq)?);
+                .i32(i32::try_from(rows_per_seq)?)
+                .i32(kv_round_mode);
             // SAFETY: matches `attention_post_rows_batch_tiled_bf16`'s signature; each
             // `blockIdx.y` handles one sequence's `rows_per_seq` (`2..=8`) consecutive rows,
             // every buffer has the length checked above, each sequence's words 2 and 3 in
@@ -486,7 +487,8 @@ impl Norm {
             .f32(a.rel_threshold)
             .f32(a.eps);
         if tiled {
-            args.i32(i32::try_from(rows).context("too many rows")?);
+            args.i32(i32::try_from(rows).context("too many rows")?)
+                .i32(kv_round_mode);
             // SAFETY: the arguments match `attention_post_rows_tiled_bf16`'s signature, every
             // per-row buffer holds `rows` rows as checked above, the grid covers `rows` in tiles
             // of `POST_TILE_ROWS` (the kernel stops at `min(r0 + 8, rows)`), no null pointer is
@@ -535,6 +537,18 @@ impl Norm {
         stream: &CudaStream,
         a: AttentionPostRowsPacked<'_>,
         rows: usize,
+    ) -> anyhow::Result<()> {
+        self.attention_post_rows_packed_rounded(stream, a, rows, 0)
+    }
+
+    /// [`Self::attention_post_rows_packed`] with optional fused in-register NVFP4
+    /// (`kv_round_mode == 1`) or NVFP4-G32 (`kv_round_mode == 4`) rounding on `k` and `v`.
+    pub fn attention_post_rows_packed_rounded(
+        &self,
+        stream: &CudaStream,
+        a: AttentionPostRowsPacked<'_>,
+        rows: usize,
+        kv_round_mode: i32,
     ) -> anyhow::Result<()> {
         let kv = KV_HEADS * HEAD_DIM;
         let check = |name: &str, len: usize, want: usize| {
@@ -632,7 +646,8 @@ impl Norm {
             .i32(i32::try_from(extent)?)
             .ptr(&a.packed.states, stream)
             .ptr(&a.packed.slices, stream)
-            .i32(i32::try_from(a.packed.num_slices)?);
+            .i32(i32::try_from(a.packed.num_slices)?)
+            .i32(kv_round_mode);
         // SAFETY: the arguments match `attention_post_rows_packed_bf16`'s signature. Every
         // per-row buffer holds `rows` rows as checked above, `slices` holds `num_slices`
         // sorted `PackedSlice` entries covering `0..rows`, each entry's `state_idx` indexes a
@@ -645,10 +660,6 @@ impl Norm {
     /// position `*start + depth[r]` (for full-attention log scaling) and convolves its K/V
     /// windows from its 4 tree ancestors `conv_anc[r * 4 .. r * 4 + 4]`. Leaves `k_state`
     /// and `v_state` intact.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "checks and pushes every kernel argument"
-    )]
     pub fn attention_post_rows_tree(
         &self,
         stream: &CudaStream,
@@ -656,6 +667,24 @@ impl Norm {
         conv_anc: &CudaSlice<i32>,
         depth: &CudaSlice<u32>,
         rows: usize,
+    ) -> anyhow::Result<()> {
+        self.attention_post_rows_tree_rounded(stream, a, conv_anc, depth, rows, 0)
+    }
+
+    /// [`Self::attention_post_rows_tree`] with optional fused in-register NVFP4
+    /// (`kv_round_mode == 1`) or NVFP4-G32 (`kv_round_mode == 4`) rounding on `k` and `v`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks and pushes every kernel argument"
+    )]
+    pub fn attention_post_rows_tree_rounded(
+        &self,
+        stream: &CudaStream,
+        a: AttentionPostRows<'_>,
+        conv_anc: &CudaSlice<i32>,
+        depth: &CudaSlice<u32>,
+        rows: usize,
+        kv_round_mode: i32,
     ) -> anyhow::Result<()> {
         let kv = KV_HEADS * HEAD_DIM;
         let check = |name: &str, len: usize, want: usize| {
@@ -765,7 +794,8 @@ impl Norm {
             .opt_mut(bias.as_mut(), stream)
             .i32(i32::try_from(extent)?)
             .ptr(conv_anc, stream)
-            .ptr(depth, stream);
+            .ptr(depth, stream)
+            .i32(kv_round_mode);
         // SAFETY: matches `attention_post_rows_tree_bf16`; every buffer is checked for
         // `rows` rows, `conv_anc` holds 4 valid ancestor indices per row (in `-3..rows`),
         // `depth` holds `rows` tree depths, and the kernel reads nothing non-weight before

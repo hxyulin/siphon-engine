@@ -36,6 +36,8 @@
 #include "cluster_sm89.cuh"
 #include "conv_step.cuh"
 #include "pdl.cuh"
+#include "ptx_common.cuh"
+#include "quant_common.cuh"
 
 namespace mega {
 
@@ -1278,7 +1280,7 @@ __device__ __forceinline__ void unpack_bf16x4(uint2 raw, float (&v)[4]) {
     v[3] = __uint_as_float(raw.y & 0xffff0000u);
 }
 __device__ __forceinline__ float2 e4m3x2_to_float2(uint32_t pair) {
-    return __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3)));
+    return siphon_quant::e4m3x2_to_float2(pair);
 }
 __device__ __forceinline__ void unpack_e4m3x4(uint32_t raw, float (&v)[4]) {
     const float2 a = e4m3x2_to_float2(raw & 0xffffu);
@@ -1443,34 +1445,25 @@ template <class F> __device__ __forceinline__ size_t fp4_data_f(unsigned slot, i
 template <class F> __device__ __forceinline__ size_t fp4_scales_f(unsigned slot, int head) {
     return size_t(slot) * F::kFp4RowBytes + kFp4Data + head * F::kFp4Scales;
 }
-__device__ __forceinline__ uint64_t l2_evict_first() {
-    uint64_t policy;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    return policy;
-}
+__device__ __forceinline__ uint64_t l2_evict_first() { return siphon_ptx::evict_first_policy(); }
 __device__ __forceinline__ void copy_async4(void* dst, const void* src, bool valid) {
-    const auto shared = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(shared), "l"(src), "r"(valid ? 4 : 0));
+    siphon_ptx::cp_async4_ca_zfill(siphon_ptx::smem_addr(dst), src, valid ? 4 : 0);
 }
 __device__ __forceinline__ void copy_async8(void* dst, const void* src, bool valid) {
-    const auto shared = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(shared), "l"(src), "r"(valid ? 8 : 0));
+    siphon_ptx::cp_async8_ca_zfill(dst, src, valid ? 8 : 0);
 }
 template <int kBytes> __device__ __forceinline__ void copy_async_scales(void* dst, const void* src, bool valid) {
     if constexpr (kBytes == 4) copy_async4(dst, src, valid); else copy_async8(dst, src, valid);
 }
 __device__ __forceinline__ void copy_async16(void* dst, const void* src, bool valid) {
-    const auto shared = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(shared), "l"(src), "r"(valid ? 16 : 0));
+    siphon_ptx::cp_async16_cg_zfill(siphon_ptx::smem_addr(dst), src, valid ? 16 : 0);
 }
 __device__ __forceinline__ void copy_async16_evict(void* dst, const void* src, bool valid, uint64_t policy) {
-    const auto shared = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;" ::"r"(shared), "l"(src),
-                 "r"(valid ? 16 : 0), "l"(policy));
+    siphon_ptx::cp_async16_cg_evict_zfill(siphon_ptx::smem_addr(dst), src, valid ? 16 : 0, policy);
 }
-__device__ __forceinline__ void copy_async_commit() { asm volatile("cp.async.commit_group;"); }
-__device__ __forceinline__ void copy_async_wait_all() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
-__device__ __forceinline__ void copy_async_wait_one() { asm volatile("cp.async.wait_group 1;" ::: "memory"); }
+__device__ __forceinline__ void copy_async_commit() { siphon_ptx::cp_async_commit(); }
+__device__ __forceinline__ void copy_async_wait_all() { siphon_ptx::cp_async_wait<0>(); }
+__device__ __forceinline__ void copy_async_wait_one() { siphon_ptx::cp_async_wait<1>(); }
 __device__ __forceinline__ unsigned atomic_add_acq_rel(unsigned* p, unsigned v) {
     unsigned old;
     asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");

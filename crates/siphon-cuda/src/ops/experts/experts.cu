@@ -25,8 +25,15 @@
 #include "mlx_ops.cuh"
 #include "arch.cuh"
 #include "pdl.cuh"
+#include "ptx_common.cuh"
+#include "quant_common.cuh"
 
 namespace {
+
+using siphon_ptx::evict_first_policy;
+using siphon_quant::e2m1x2_to_float2;
+using siphon_quant::e4m3x2_to_float2;
+using siphon_quant::e8m0_to_float;
 
 // 16-byte weight chunks per lane.
 constexpr int kChunks = 9;
@@ -34,13 +41,6 @@ constexpr int kChunks = 9;
 constexpr int kWarps = 4;
 // `F8E4M3_MAX * F4E2M1_MAX` in MLX's `inv_scale_enc`.
 constexpr float kNvfp4ScaleEnc = 448.f * 6.f;
-
-// Expert weights are read once per token, so they stream past L1 and leave L2 first.
-__device__ __forceinline__ uint64_t evict_first_policy() {
-    uint64_t policy;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    return policy;
-}
 
 __device__ __forceinline__ uint4 load_stream(const void* p, uint64_t policy) {
     uint4 v;
@@ -102,33 +102,14 @@ __device__ __forceinline__ float dot8_e2m1_m112_sm89(const uint32_t* x, uint32_t
 }
 #endif
 
-// Two E2M1 values, low nibble first, decoded by the hardware converter. Every E2M1 value is
-// exact in half precision.
-__device__ __forceinline__ float2 e2m1x2(uint32_t bits) {
-#if SIPHON_SM89
-    __half2_raw h;
-    const uint32_t v = e2m1x2_to_f16x2_sm89(bits);
-    h.x = uint16_t(v);
-    h.y = uint16_t(v >> 16);
-    return __half22float2(__half2(h));
-#else
-    return __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(uint8_t(bits), __NV_E2M1)));
-#endif
-}
-
-// Two E4M3 values, low byte first.
-__device__ __forceinline__ float2 e4m3x2(uint32_t bits) {
-    return __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(uint16_t(bits), __NV_E4M3)));
-}
+__device__ __forceinline__ float2 e2m1x2(uint32_t bits) { return e2m1x2_to_float2(bits); }
+__device__ __forceinline__ float2 e4m3x2(uint32_t bits) { return e4m3x2_to_float2(bits); }
 
 __device__ __forceinline__ float e4m3(uint32_t bits) {
     return __half2float(__half(__nv_cvt_fp8_to_halfraw(uint8_t(bits), __NV_E4M3)));
 }
 
-// MLX's `fp8_e8m0` to float: 2^(bits - 127), with 0 mapped to 2^-127.
-__device__ __forceinline__ float e8m0(uint32_t bits) {
-    return __uint_as_float(bits == 0 ? 0x400000u : bits << 23);
-}
+__device__ __forceinline__ float e8m0(uint32_t bits) { return e8m0_to_float(bits); }
 
 // Two E4M3 block scales reconstructed from one packed byte of 4-bit offsets (`off_lo | off_hi<<4`)
 // subtracted from the row's E4M3 base scale (`base >= off_i` by construction).

@@ -44,8 +44,20 @@
 
 #include "arch.cuh"
 #include "pdl.cuh"
+#include "ptx_common.cuh"
+#include "quant_common.cuh"
 
 namespace {
+
+using siphon_ptx::argmax_better;
+using siphon_ptx::cp_async16_cg;
+using siphon_ptx::cp_async16_cg_evict;
+using siphon_ptx::cp_async_commit;
+using siphon_ptx::cp_async_wait;
+using siphon_ptx::evict_first_policy;
+using siphon_ptx::mma_bf16_m16n8k16;
+using siphon_quant::e4m3x2_to_bf16x2_scaled;
+using siphon_quant::e8m0_scale_pair;
 
 constexpr int kMaxSegments = 8;
 // Most warps per block, and so most splits of a tile's k range.
@@ -85,78 +97,10 @@ struct Batch {
     int pdl;
 };
 
-__device__ __forceinline__ uint32_t smem_addr(const void* p) {
-    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
-}
-
-#if SIPHON_SM89
-__device__ __forceinline__ uint64_t evict_first_policy() {
-    uint64_t policy;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    return policy;
-}
-
-__device__ __forceinline__ void copy16_evict(void* dst, const void* src, uint64_t policy) {
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" ::"r"(
-                     smem_addr(dst)),
-                 "l"(src), "l"(policy)
-                 : "memory");
-}
-#endif
-
-// 16 weight bytes from global to shared memory, past L1.
-__device__ __forceinline__ void copy16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_addr(dst)), "l"(src)
-                 : "memory");
-}
-
-__device__ __forceinline__ void commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
-
-template <int N>
-__device__ __forceinline__ void wait_copies() {
-    asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
-}
-
-__device__ __forceinline__ void mma(float* c, uint32_t a0, uint32_t a1, uint32_t a2,
-                                    uint32_t a3, uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, "
-        "{%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
 __device__ __forceinline__ uint2 load_scale_u64(const uint8_t* p) {
     uint2 v;
     asm volatile("ld.global.nc.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
     return v;
-}
-// UE8M0 scale (`2^(bits - 127)`, with 0 mapped to `2^-127`) times `2^112` duplicated into
-// a BF16x2 pair: exact for normal weight scales with zero FP conversions.
-__device__ __forceinline__ uint32_t e8m0_scale_pair(uint32_t bits) {
-    const uint32_t exp = bits == 0 ? 112u : min(bits + 112u, 255u);
-    const uint32_t b = exp << 7;
-    return b | (b << 16);
-}
-
-// Two E4M3 values (low byte first) as two BF16 values scaled by `scale_pair` (which
-// carries the 2^112 shift compensation: 0x77807780u for unit scale, or e8m0_scale_pair).
-__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2_scaled(uint32_t pair, uint32_t scale_pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3);
-    const uint32_t u = uint32_t(h.x) | (uint32_t(h.y) << 16);
-    uint32_t r = ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-    __nv_bfloat162 v = *reinterpret_cast<__nv_bfloat162*>(&r);
-    const __nv_bfloat162 s = *reinterpret_cast<const __nv_bfloat162*>(&scale_pair);
-    v = __hmul2(v, s);
-    return *reinterpret_cast<uint32_t*>(&v);
-}
-
-// Two E4M3 values (low byte first) as two BF16 values, exactly. Every E4M3 value is a
-// normal F16 value with the low 7 mantissa bits zero, so shifting its exponent and
-// mantissa right by 3 gives a BF16 value 2^-112 times as large, which the multiply
-// scales back exactly.
-__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t pair) {
-    return e4m3x2_to_bf16x2_scaled(pair, 0x77807780u);
 }
 
 // Chunk c of tile row r within a slot. Rows of odd index swap their two 64-byte halves of
@@ -174,9 +118,15 @@ __device__ __forceinline__ int slot_index(int r, int c) {
 // With kChunked, gridDim.x chunks m into groups of 8 * NT rows (32) and gridDim.y indexes
 // weight tiles so sibling column chunks of the same weight tile execute concurrently and
 // share the tile's weights in L2.
-template <WeightKind kKind, int K, int NT, int kT, bool kChunked = false, int kRingSlots = kSlots,
-          int kStgBytes = kStageBytes>
-__device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
+// With kArgmax, runs a single-segment LM head with a fused tile-argmax epilogue: rounds
+// each logit to BF16 (matching head_logits bit for bit), masks row < vocab, reduces across
+// the 8 g-lanes sharing each input row, and writes one (max_val, max_idx) partial per
+// (row, tile_block).
+template <WeightKind kKind, int K, int NT, int kT, bool kChunked = false, bool kArgmax = false,
+          int kRingSlots = kSlots, int kStgBytes = kStageBytes>
+__device__ __forceinline__ void rows_product(const Batch& b, uint4* ring,
+                                             float* partial_vals = nullptr,
+                                             int* partial_idxs = nullptr, int partial_stride = 0) {
     constexpr bool kFp8 = kKind == WeightKind::Fp8;
     constexpr bool kMxfp8 = kKind == WeightKind::Mxfp8;
     constexpr bool kByteWeight = kFp8 || kMxfp8;
@@ -194,9 +144,11 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
     const int col_base = kChunked ? int(blockIdx.x) * (8 * NT) : 0;
     int s = 0;
     int begin = 0;
-    while (s + 1 < b.count && tile_block >= (kT == 1 ? b.seg[s].tile_end : b.seg[s].pair_end)) {
-        begin = kT == 1 ? b.seg[s].tile_end : b.seg[s].pair_end;
-        ++s;
+    if constexpr (!kArgmax) {
+        while (s + 1 < b.count && tile_block >= (kT == 1 ? b.seg[s].tile_end : b.seg[s].pair_end)) {
+            begin = kT == 1 ? b.seg[s].tile_end : b.seg[s].pair_end;
+            ++s;
+        }
     }
     const Segment& seg = b.seg[s];
     const int splits = blockDim.x / 32;
@@ -232,17 +184,17 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
                         seg.w + size_t(row) * K * kBytes + stage * kStgBytes + c * 16;
 #if SIPHON_SM89
                     if constexpr (!kChunked) {
-                        copy16_evict(slot + slot_index<kLocalChunks>(r, c), src, policy);
+                        cp_async16_cg_evict(slot + slot_index<kLocalChunks>(r, c), src, policy);
                     } else {
-                        copy16(slot + slot_index<kLocalChunks>(r, c), src);
+                        cp_async16_cg(slot + slot_index<kLocalChunks>(r, c), src);
                     }
 #else
-                    copy16(slot + slot_index<kLocalChunks>(r, c), src);
+                    cp_async16_cg(slot + slot_index<kLocalChunks>(r, c), src);
 #endif
                 }
             }
         }
-        commit();
+        cp_async_commit();
     };
     constexpr int kPrefetch = kRingSlots > 1 ? kRingSlots - 1 : 1;
     constexpr int kWaitGroup = kRingSlots > 1 ? kRingSlots - 1 : 0;
@@ -310,7 +262,7 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
                     }
                 }
             }
-            wait_copies<kWaitGroup>();
+            cp_async_wait<kWaitGroup>();
             __syncwarp();
 #pragma unroll
             for (int u = 0; u < kT; ++u) {
@@ -356,15 +308,15 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
                                 const uint4 v = xv[n][2 * j + (q >> 1)];
                                 const uint32_t x0 = (q & 1) == 0 ? v.x : v.z;
                                 const uint32_t x1 = (q & 1) == 0 ? v.y : v.w;
-                                mma(acc[u][n], a0, a1, a2, a3, x0, x1);
+                                mma_bf16_m16n8k16(acc[u][n], a0, a1, a2, a3, x0, x1);
                             }
                         }
                     } else {
 #pragma unroll
                         for (int n = 0; n < NT; ++n) {
                             const uint4 v = xv[n][j];
-                            mma(acc[u][n], a.x, a8.x, a.y, a8.y, v.x, v.y);
-                            mma(acc[u][n], a.z, a8.z, a.w, a8.w, v.z, v.w);
+                            mma_bf16_m16n8k16(acc[u][n], a.x, a8.x, a.y, a8.y, v.x, v.y);
+                            mma_bf16_m16n8k16(acc[u][n], a.z, a8.z, a.w, a8.w, v.z, v.w);
                         }
                     }
                 }
@@ -379,7 +331,7 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
                     xv[n][h] = live[n] ? x[n][xi] : make_uint4(0, 0, 0, 0);
                 }
             }
-            wait_copies<kWaitGroup>();
+            cp_async_wait<kWaitGroup>();
             __syncwarp();
 #pragma unroll
             for (int j = 0; j < kLocalChunks / 4; ++j) {
@@ -421,7 +373,7 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
                                         (stage * kKPerStage + nc * 16) / 8 + (q >> 1);
                                     xv[n][q >> 1] = live[n] ? x[n][nxi] : make_uint4(0, 0, 0, 0);
                                 }
-                                mma(acc[u][n], a0, a1, a2, a3, x0, x1);
+                                mma_bf16_m16n8k16(acc[u][n], a0, a1, a2, a3, x0, x1);
                             }
                         }
                     } else {
@@ -434,8 +386,8 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
                                 const int nxi = (stage * kKPerStage + nc * 8) / 8;
                                 xv[n][0] = live[n] ? x[n][nxi] : make_uint4(0, 0, 0, 0);
                             }
-                            mma(acc[u][n], a.x, a8.x, a.y, a8.y, v.x, v.y);
-                            mma(acc[u][n], a.z, a8.z, a.w, a8.w, v.z, v.w);
+                            mma_bf16_m16n8k16(acc[u][n], a.x, a8.x, a.y, a8.y, v.x, v.y);
+                            mma_bf16_m16n8k16(acc[u][n], a.z, a8.z, a.w, a8.w, v.z, v.w);
                         }
                     }
                 }
@@ -478,314 +430,76 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring) {
     }
     // acc[u][n][0], acc[u][n][1]: weight row g of tile u, input rows col_base + 8 n + 2t and
     // col_base + 8 n + 2t + 1; acc[u][n][2], acc[u][n][3]: weight row g + 8.
+    if constexpr (!kArgmax) {
 #pragma unroll
-    for (int u = 0; u < kT; ++u) {
+        for (int u = 0; u < kT; ++u) {
+#pragma unroll
+            for (int n = 0; n < NT; ++n) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int col = col_base + 8 * n + 2 * t + (e & 1);
+                    const int row = r0 + u * kTileRows + g + (e >> 1) * 8;
+                    if (col < b.m && row < seg.n) {
+                        const float v =
+                            kFp8 ? static_cast<const float*>(seg.scale)[row] * acc[u][n][e]
+                                 : acc[u][n][e];
+                        seg.out[size_t(col) * seg.n + row] = __float2bfloat16_rn(v);
+                    }
+                }
+            }
+        }
+    } else {
+        float sc[kT][2];
+        if constexpr (kFp8) {
+            const auto* scales = static_cast<const float*>(seg.scale);
+#pragma unroll
+            for (int u = 0; u < kT; ++u) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int row = r0 + u * kTileRows + g + h * 8;
+                    sc[u][h] = row < seg.n ? scales[row] : 0.f;
+                }
+            }
+        }
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int col = col_base + 8 * n + 2 * t + (e & 1);
-                const int row = r0 + u * kTileRows + g + (e >> 1) * 8;
-                if (col < b.m && row < seg.n) {
-                    const float v =
-                        kFp8 ? static_cast<const float*>(seg.scale)[row] * acc[u][n][e]
-                             : acc[u][n][e];
-                    seg.out[size_t(col) * seg.n + row] = __float2bfloat16_rn(v);
-                }
-            }
-        }
-    }
-}
-
-// True if (a, ia) beats (b, ib) under argmax_f32's rule: larger value wins, ties go to the
-// smaller index, and NaN beats every number (first NaN wins).
-__device__ __forceinline__ bool argmax_better(float a, int ia, float b, int ib) {
-    const bool a_nan = isnan(a);
-    const bool b_nan = isnan(b);
-    if (a_nan || b_nan) {
-        return a_nan && (!b_nan || ia < ib);
-    }
-    return a > b || (a == b && ia < ib);
-}
-
-// Single-product LM head with a fused tile-argmax epilogue: runs the exact same MMA and
-// warp reduction as rows_product, rounds each logit to BF16 (matching head_logits so
-// argmax(softcap(bf16(x))) == argmax(bf16(x)) bit for bit), masks row < vocab, reduces
-// across the 8 g-lanes sharing each input row, and writes one (max_val, max_idx) partial
-// per (row, tile_block).
-template <bool kFp8, int K, int NT, int kT, bool kChunked = false>
-__device__ __forceinline__ void rows_product_argmax(
-    const uint8_t* weight, const float* scales, const __nv_bfloat16* x_in,
-    float* partial_vals, int* partial_idxs, int m, int vocab, int partial_stride, int pdl,
-    uint4* ring) {
-    constexpr int kBytes = kFp8 ? 1 : 2;
-    constexpr int kKPerStage = kStageBytes / kBytes;
-    constexpr int kStagesPerRow = K / kKPerStage;
-    static_assert(kStagesPerRow * kKPerStage == K, "whole stages per row");
-    static_assert(kT == 1 || kT == 2, "one tile or a pair");
-
-    const int tile_block = kChunked ? int(blockIdx.y) : int(blockIdx.x);
-    const int col_base = kChunked ? int(blockIdx.x) * (8 * NT) : 0;
-    const int splits = blockDim.x / 32;
-    const int lane = threadIdx.x % 32;
-    const int warp = threadIdx.x / 32;
-    const int g = lane / 4;
-    const int t = lane % 4;
-    const int r0 = tile_block * kT * kTileRows;
-    uint4* buf = ring + warp * kSlots * kT * kSlotVecs;
-    const int stages = (kStagesPerRow - warp + splits - 1) / splits;
-
-#if SIPHON_SM89
-    const uint64_t policy = (!kChunked) ? evict_first_policy() : 0ull;
-#endif
-    auto issue = [&](int i) {
-        if (i < stages) {
-            const int stage = warp + i * splits;
+            for (int e_col = 0; e_col < 2; ++e_col) {
+                const int col = col_base + 8 * n + 2 * t + e_col;
+                float best_v = -INFINITY;
+                int best_i = INT_MAX;
+                if (col < b.m) {
 #pragma unroll
-            for (int u = 0; u < kT; ++u) {
-                uint4* slot = buf + (i % kSlots * kT + u) * kSlotVecs;
+                    for (int u = 0; u < kT; ++u) {
 #pragma unroll
-                for (int q = 0; q < kSlotVecs / 32; ++q) {
-                    const int idx = q * 32 + lane;
-                    const int r = idx / kChunks;
-                    const int c = idx % kChunks;
-                    const int row = min(r0 + u * kTileRows + r, vocab - 1);
-                    const uint8_t* src =
-                        weight + size_t(row) * K * kBytes + stage * kStageBytes + c * 16;
-#if SIPHON_SM89
-                    if constexpr (!kChunked) {
-                        copy16_evict(slot + slot_index(r, c), src, policy);
-                    } else {
-                        copy16(slot + slot_index(r, c), src);
-                    }
-#else
-                    copy16(slot + slot_index(r, c), src);
-#endif
-                }
-            }
-        }
-        commit();
-    };
-#pragma unroll
-    for (int i = 0; i < kSlots - 1; ++i) {
-        issue(i);
-    }
-    if (pdl) {
-        pdl_wait();
-    }
-    pdl_trigger();
-
-    const uint4* x[NT];
-    bool live[NT];
-    float acc[kT][NT][4];
-#pragma unroll
-    for (int n = 0; n < NT; ++n) {
-        const int col_row = col_base + g + 8 * n;
-        x[n] = reinterpret_cast<const uint4*>(x_in + size_t(col_row) * K);
-        live[n] = col_row < m;
-#pragma unroll
-        for (int u = 0; u < kT; ++u) {
-            acc[u][n][0] = acc[u][n][1] = acc[u][n][2] = acc[u][n][3] = 0.f;
-        }
-    }
-    constexpr int kXPerJ = kFp8 ? 2 : 1;
-    constexpr int kXVecs = (kChunks / 4) * kXPerJ;
-    for (int i = 0; i < stages; ++i) {
-        issue(i + kSlots - 1);
-        const int stage = warp + i * splits;
-        if constexpr (NT <= 2) {
-            uint4 xv[NT][kXVecs];
-#pragma unroll
-            for (int j = 0; j < kChunks / 4; ++j) {
-                const int c = 4 * j + t;
-#pragma unroll
-                for (int h = 0; h < kXPerJ; ++h) {
-                    const int xi = (stage * kKPerStage + c * (kFp8 ? 16 : 8)) / 8 + h;
-#pragma unroll
-                    for (int n = 0; n < NT; ++n) {
-                        xv[n][kXPerJ * j + h] = live[n] ? x[n][xi] : make_uint4(0, 0, 0, 0);
-                    }
-                }
-            }
-            wait_copies<kSlots - 1>();
-            __syncwarp();
-#pragma unroll
-            for (int u = 0; u < kT; ++u) {
-                const uint4* slot = buf + (i % kSlots * kT + u) * kSlotVecs;
-#pragma unroll
-                for (int j = 0; j < kChunks / 4; ++j) {
-                    const int c = 4 * j + t;
-                    const uint4 a = slot[slot_index(g, c)];
-                    const uint4 a8 = slot[slot_index(g + 8, c)];
-                    if constexpr (kFp8) {
-                        const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
-                        const uint32_t bw[4] = {a8.x, a8.y, a8.z, a8.w};
-#pragma unroll
-                        for (int q = 0; q < 4; ++q) {
-                            const uint32_t a0 = e4m3x2_to_bf16x2(aw[q] & 0xffffu);
-                            const uint32_t a1 = e4m3x2_to_bf16x2(bw[q] & 0xffffu);
-                            const uint32_t a2 = e4m3x2_to_bf16x2(aw[q] >> 16);
-                            const uint32_t a3 = e4m3x2_to_bf16x2(bw[q] >> 16);
-#pragma unroll
-                            for (int n = 0; n < NT; ++n) {
-                                const uint4 v = xv[n][2 * j + (q >> 1)];
-                                const uint32_t x0 = (q & 1) == 0 ? v.x : v.z;
-                                const uint32_t x1 = (q & 1) == 0 ? v.y : v.w;
-                                mma(acc[u][n], a0, a1, a2, a3, x0, x1);
-                            }
-                        }
-                    } else {
-#pragma unroll
-                        for (int n = 0; n < NT; ++n) {
-                            const uint4 v = xv[n][j];
-                            mma(acc[u][n], a.x, a8.x, a.y, a8.y, v.x, v.y);
-                            mma(acc[u][n], a.z, a8.z, a.w, a8.w, v.z, v.w);
-                        }
-                    }
-                }
-            }
-        } else {
-            uint4 xv[NT][kXPerJ];
-#pragma unroll
-            for (int n = 0; n < NT; ++n) {
-#pragma unroll
-                for (int h = 0; h < kXPerJ; ++h) {
-                    const int xi = (stage * kKPerStage + t * (kFp8 ? 16 : 8)) / 8 + h;
-                    xv[n][h] = live[n] ? x[n][xi] : make_uint4(0, 0, 0, 0);
-                }
-            }
-            wait_copies<kSlots - 1>();
-            __syncwarp();
-#pragma unroll
-            for (int j = 0; j < kChunks / 4; ++j) {
-                const int c = 4 * j + t;
-#pragma unroll
-                for (int u = 0; u < kT; ++u) {
-                    const uint4* slot = buf + (i % kSlots * kT + u) * kSlotVecs;
-                    const uint4 a = slot[slot_index(g, c)];
-                    const uint4 a8 = slot[slot_index(g + 8, c)];
-                    if constexpr (kFp8) {
-                        const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
-                        const uint32_t bw[4] = {a8.x, a8.y, a8.z, a8.w};
-#pragma unroll
-                        for (int q = 0; q < 4; ++q) {
-                            const uint32_t a0 = e4m3x2_to_bf16x2(aw[q] & 0xffffu);
-                            const uint32_t a1 = e4m3x2_to_bf16x2(bw[q] & 0xffffu);
-                            const uint32_t a2 = e4m3x2_to_bf16x2(aw[q] >> 16);
-                            const uint32_t a3 = e4m3x2_to_bf16x2(bw[q] >> 16);
-#pragma unroll
-                            for (int n = 0; n < NT; ++n) {
-                                const uint4 v = xv[n][q >> 1];
-                                const uint32_t x0 = (q & 1) == 0 ? v.x : v.z;
-                                const uint32_t x1 = (q & 1) == 0 ? v.y : v.w;
-                                if (u == kT - 1 && (q & 1) == 1 && j + 1 < kChunks / 4) {
-                                    const int nc = 4 * (j + 1) + t;
-                                    const int nxi =
-                                        (stage * kKPerStage + nc * 16) / 8 + (q >> 1);
-                                    xv[n][q >> 1] = live[n] ? x[n][nxi] : make_uint4(0, 0, 0, 0);
+                        for (int h = 0; h < 2; ++h) {
+                            const int row = r0 + u * kTileRows + g + h * 8;
+                            if (row < seg.n) {
+                                const float raw = kFp8 ? sc[u][h] * acc[u][n][2 * h + e_col]
+                                                       : acc[u][n][2 * h + e_col];
+                                const float v = __bfloat162float(__float2bfloat16_rn(raw));
+                                if (argmax_better(v, row, best_v, best_i)) {
+                                    best_v = v;
+                                    best_i = row;
                                 }
-                                mma(acc[u][n], a0, a1, a2, a3, x0, x1);
-                            }
-                        }
-                    } else {
-#pragma unroll
-                        for (int n = 0; n < NT; ++n) {
-                            const uint4 v = xv[n][0];
-                            if (u == kT - 1 && j + 1 < kChunks / 4) {
-                                const int nc = 4 * (j + 1) + t;
-                                const int nxi = (stage * kKPerStage + nc * 8) / 8;
-                                xv[n][0] = live[n] ? x[n][nxi] : make_uint4(0, 0, 0, 0);
-                            }
-                            mma(acc[u][n], a.x, a8.x, a.y, a8.y, v.x, v.y);
-                            mma(acc[u][n], a.z, a8.z, a.w, a8.w, v.z, v.w);
-                        }
-                    }
-                }
-            }
-        }
-        __syncwarp();
-    }
-
-    static_assert(NT * 32 * 16 <= kSlots * kSlotVecs * 16, "the partials fit a warp's ring");
-    if (splits > 1) {
-#pragma unroll
-        for (int u = 0; u < kT; ++u) {
-#pragma unroll
-            for (int n = 0; n < NT; ++n) {
-                reinterpret_cast<float4*>(buf + u * kSlots * kSlotVecs)[n * 32 + lane] =
-                    make_float4(acc[u][n][0], acc[u][n][1], acc[u][n][2], acc[u][n][3]);
-            }
-        }
-        __syncthreads();
-        if (warp != 0) {
-            return;
-        }
-        for (int w = 1; w < splits; ++w) {
-#pragma unroll
-            for (int u = 0; u < kT; ++u) {
-#pragma unroll
-                for (int n = 0; n < NT; ++n) {
-                    const float4 p = reinterpret_cast<const float4*>(
-                        ring + (w * kT + u) * kSlots * kSlotVecs)[n * 32 + lane];
-                    acc[u][n][0] += p.x;
-                    acc[u][n][1] += p.y;
-                    acc[u][n][2] += p.z;
-                    acc[u][n][3] += p.w;
-                }
-            }
-        }
-    }
-
-    float sc[kT][2];
-    if constexpr (kFp8) {
-#pragma unroll
-        for (int u = 0; u < kT; ++u) {
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int row = r0 + u * kTileRows + g + h * 8;
-                sc[u][h] = row < vocab ? scales[row] : 0.f;
-            }
-        }
-    }
-
-#pragma unroll
-    for (int n = 0; n < NT; ++n) {
-#pragma unroll
-        for (int e_col = 0; e_col < 2; ++e_col) {
-            const int col = col_base + 8 * n + 2 * t + e_col;
-            float best_v = -INFINITY;
-            int best_i = INT_MAX;
-            if (col < m) {
-#pragma unroll
-                for (int u = 0; u < kT; ++u) {
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        const int row = r0 + u * kTileRows + g + h * 8;
-                        if (row < vocab) {
-                            const float raw = kFp8 ? sc[u][h] * acc[u][n][2 * h + e_col]
-                                                   : acc[u][n][2 * h + e_col];
-                            const float v = __bfloat162float(__float2bfloat16_rn(raw));
-                            if (argmax_better(v, row, best_v, best_i)) {
-                                best_v = v;
-                                best_i = row;
                             }
                         }
                     }
                 }
-            }
 #pragma unroll
-            for (int offset = 4; offset <= 16; offset *= 2) {
-                const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
-                const int oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
-                if (argmax_better(ov, oi, best_v, best_i)) {
-                    best_v = ov;
-                    best_i = oi;
+                for (int offset = 4; offset <= 16; offset *= 2) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+                    const int oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
+                    if (argmax_better(ov, oi, best_v, best_i)) {
+                        best_v = ov;
+                        best_i = oi;
+                    }
                 }
-            }
-            if (g == 0 && col < m) {
-                const size_t dst = size_t(col) * partial_stride + tile_block;
-                partial_vals[dst] = best_v;
-                partial_idxs[dst] = best_i;
+                if (g == 0 && col < b.m) {
+                    const size_t dst = size_t(col) * partial_stride + tile_block;
+                    partial_vals[dst] = best_v;
+                    partial_idxs[dst] = best_i;
+                }
             }
         }
     }
@@ -816,31 +530,35 @@ __device__ __forceinline__ void rows_product_argmax(
     ROWS_ENTRY_NT(name##_4_pair_chunk, kind, K, 4, 2, true)
 
 // Fused tile-argmax entry points for the LM head (K = 2304).
-#define ROWS_ARGMAX_ENTRY_NT(name, fp8, K, NT, kT, chunked)                                    \
+#define ROWS_ARGMAX_ENTRY_NT(name, kind, K, NT, kT, chunked)                                   \
     extern "C" __global__ void __launch_bounds__(kMaxWarps * 32) name(                         \
         const uint8_t* weight, const float* scales, const __nv_bfloat16* x_in,                 \
         float* partial_vals, int* partial_idxs, int m, int vocab, int partial_stride,          \
         int pdl) {                                                                             \
         extern __shared__ uint4 ring[];                                                        \
-        rows_product_argmax<fp8, K, NT, kT, chunked>(weight, scales, x_in, partial_vals,       \
-                                                     partial_idxs, m, vocab, partial_stride,   \
-                                                     pdl, ring);                               \
+        Batch batch{};                                                                         \
+        batch.seg[0] = {weight, scales, x_in, nullptr, vocab, 0, 0};                           \
+        batch.count = 1;                                                                       \
+        batch.m = m;                                                                           \
+        batch.pdl = pdl;                                                                       \
+        rows_product<kind, K, NT, kT, chunked, true>(batch, ring, partial_vals, partial_idxs,  \
+                                                     partial_stride);                          \
     }
-#define ROWS_ARGMAX_ENTRY(name, fp8, K)                                                        \
-    ROWS_ARGMAX_ENTRY_NT(name##_argmax, fp8, K, 1, 1, false)                                   \
-    ROWS_ARGMAX_ENTRY_NT(name##_argmax_2, fp8, K, 2, 1, false)                                 \
-    ROWS_ARGMAX_ENTRY_NT(name##_argmax_3, fp8, K, 3, 1, false)                                 \
-    ROWS_ARGMAX_ENTRY_NT(name##_argmax_4, fp8, K, 4, 1, false)                                 \
-    ROWS_ARGMAX_ENTRY_NT(name##_argmax_3_pair, fp8, K, 3, 2, false)                            \
-    ROWS_ARGMAX_ENTRY_NT(name##_argmax_4_pair, fp8, K, 4, 2, false)                            \
-    ROWS_ARGMAX_ENTRY_NT(name##_argmax_4_chunk, fp8, K, 4, 1, true)                            \
-    ROWS_ARGMAX_ENTRY_NT(name##_argmax_4_pair_chunk, fp8, K, 4, 2, true)
+#define ROWS_ARGMAX_ENTRY(name, kind, K)                                                       \
+    ROWS_ARGMAX_ENTRY_NT(name##_argmax, kind, K, 1, 1, false)                                  \
+    ROWS_ARGMAX_ENTRY_NT(name##_argmax_2, kind, K, 2, 1, false)                                \
+    ROWS_ARGMAX_ENTRY_NT(name##_argmax_3, kind, K, 3, 1, false)                                \
+    ROWS_ARGMAX_ENTRY_NT(name##_argmax_4, kind, K, 4, 1, false)                                \
+    ROWS_ARGMAX_ENTRY_NT(name##_argmax_3_pair, kind, K, 3, 2, false)                           \
+    ROWS_ARGMAX_ENTRY_NT(name##_argmax_4_pair, kind, K, 4, 2, false)                           \
+    ROWS_ARGMAX_ENTRY_NT(name##_argmax_4_chunk, kind, K, 4, 1, true)                           \
+    ROWS_ARGMAX_ENTRY_NT(name##_argmax_4_pair_chunk, kind, K, 4, 2, true)
 
 // The attention input projections and the LM head.
 ROWS_ENTRY(rows_bf16_k2304, WeightKind::Bf16, 2304)
 ROWS_ENTRY(rows_fp8_k2304, WeightKind::Fp8, 2304)
-ROWS_ARGMAX_ENTRY(rows_bf16_k2304, false, 2304)
-ROWS_ARGMAX_ENTRY(rows_fp8_k2304, true, 2304)
+ROWS_ARGMAX_ENTRY(rows_bf16_k2304, WeightKind::Bf16, 2304)
+ROWS_ARGMAX_ENTRY(rows_fp8_k2304, WeightKind::Fp8, 2304)
 // The output projection.
 ROWS_ENTRY(rows_bf16_k3072, WeightKind::Bf16, 3072)
 ROWS_ENTRY(rows_fp8_k3072, WeightKind::Fp8, 3072)

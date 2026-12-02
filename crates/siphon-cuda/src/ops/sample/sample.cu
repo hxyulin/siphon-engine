@@ -946,28 +946,23 @@ sample_race_bf16(const __nv_bfloat16* logits, int n, int stride, float cap, cons
 // sample_race_bf16 ((kRaceBlocks, rows), 256 threads). Accepted sampling rows early-return
 // in sample_race_beta_bf16 without scanning the vocabulary.
 
-extern "C" __global__ void SIPHON_CLUSTER_DIMS(kCluster) __launch_bounds__(kPrepareThreads)
-sample_prepare_beta_bf16(const __nv_bfloat16* logits, int n, int stride, float cap,
-                         const Params* params, const int* tokens, int width, const int* cand,
-                         const float* q_probs, int cand_steps_stride, float beta, State* state,
-                         int* accept_flag, float* r_log, int* out) {
-    constexpr int kCandK = 16;
-    __shared__ Search sh;
-    pdl_wait();
-#if SIPHON_SM89
-    ClusterGroup cluster;
-#else
-    cg::cluster_group cluster = cg::this_cluster();
-#endif
-    const int rank = static_cast<int>(cluster.block_rank());
-    const int row = blockIdx.x / kCluster;
-    const __nv_bfloat16* x = logits + static_cast<size_t>(row) * stride;
-    constexpr int kAlign = 8;
-    const int share = ((n + kCluster - 1) / kCluster + (kAlign - 1)) & ~(kAlign - 1);
-    const int offset = min(n, rank * share);
-    const Part<__nv_bfloat16> part{x + offset, min(share, n - offset), offset, cap};
-    const Params p = params[row];
+namespace {
 
+constexpr int kBetaCandK = 16;
+
+// Shared greedy-argmax + filtered-threshold + partition-function prologue for both
+// `sample_prepare_beta_bf16` and `sample_prepare_beta_tree_bf16`. Returns `false` if the
+// row was greedy (already wrote `out`/`state`/`accept_flag` and synchronized the cluster);
+// otherwise sets `max_out`, `lowest_out`, and (on rank 0 warp 0) `z_kept_out`.
+__device__ __forceinline__ bool prepare_beta_common(
+    const Part<__nv_bfloat16>& part, const Params& p, int n, int row, int rank, Search& sh,
+#if SIPHON_SM89
+    ClusterGroup& cluster,
+#else
+    cg::cluster_group& cluster,
+#endif
+    State* state, int* accept_flag, int* out, float& max_out, unsigned& lowest_out,
+    float& z_kept_out) {
     if (!(p.temperature > 0.f)) {
         float best = -INFINITY;
         int best_idx = INT_MAX;
@@ -1018,7 +1013,7 @@ sample_prepare_beta_bf16(const __nv_bfloat16* logits, int n, int stride, float c
         }
         cluster.sync();
         pdl_trigger();
-        return;
+        return false;
     }
 
     const bool top_k = p.top_k > 0 && p.top_k < n;
@@ -1077,7 +1072,8 @@ sample_prepare_beta_bf16(const __nv_bfloat16* logits, int n, int stride, float c
         have_z = true;
     } else {
         float m = -INFINITY;
-        for_each_part<kPrepareThreads, true>(part, threadIdx.x, [&](float v, int) { m = fmaxf(m, v); });
+        for_each_part<kPrepareThreads, true>(part, threadIdx.x,
+                                             [&](float v, int) { m = fmaxf(m, v); });
         m = block_max(m, sh.fscratch);
         if (threadIdx.x == 0) {
             sh.max = m;
@@ -1088,8 +1084,8 @@ sample_prepare_beta_bf16(const __nv_bfloat16* logits, int n, int stride, float c
         }
         max = m;
         if (top_k) {
-            lowest = threshold(part, lowest, max, inv_t, false, static_cast<unsigned long long>(p.top_k),
-                               1.f, sh, cluster);
+            lowest = threshold(part, lowest, max, inv_t, false,
+                               static_cast<unsigned long long>(p.top_k), 1.f, sh, cluster);
         }
         if (top_p) {
             unsigned long long kept_mass = 0;
@@ -1101,7 +1097,6 @@ sample_prepare_beta_bf16(const __nv_bfloat16* logits, int n, int stride, float c
             }
         }
         if (!have_z) {
-            // Filtered partition function Z_kept = sum_{kept} exp((v - max) / T).
             float own_z = 0.f;
             for_each_part<kPrepareThreads, true>(part, threadIdx.x, [&](float v, int) {
                 if (isnan(v) || order_key(v) < lowest) {
@@ -1125,8 +1120,9 @@ sample_prepare_beta_bf16(const __nv_bfloat16* logits, int n, int stride, float c
         }
     }
 
+    max_out = max;
+    lowest_out = lowest;
     if (rank == 0 && (threadIdx.x / 32) == 0) {
-        const int lane = threadIdx.x & 31;
         float z_kept = z_kept_fast;
         if (!have_z) {
             z_kept = 0.f;
@@ -1134,8 +1130,177 @@ sample_prepare_beta_bf16(const __nv_bfloat16* logits, int n, int stride, float c
                 z_kept += cluster.map_shared_rank(&sh, r)->z_sum;
             }
         }
-        z_kept = fmaxf(z_kept, 1e-30f);
+        z_kept_out = fmaxf(z_kept, 1e-30f);
+    }
+    return true;
+}
 
+// Shared residual Gumbel-Max race body for `sample_race_beta_bf16` and `sample_race_beta_tree_bf16`.
+__device__ __forceinline__ void race_beta_common(
+    const __nv_bfloat16* logits, int n, int stride, float cap, const Params& p, const State& s,
+    int row, bool has_draft, const int* cand_row_ptr, const float* rlog_row_ptr,
+    float* partial_scores, int* partial_idxs, float* fb_scores, int* fb_idxs, unsigned* counters,
+    int* out) {
+    __shared__ float warp_scores[kRaceThreads / 32];
+    __shared__ int warp_idxs[kRaceThreads / 32];
+    __shared__ float fb_warp_scores[kRaceThreads / 32];
+    __shared__ int fb_warp_idxs[kRaceThreads / 32];
+    __shared__ int sh_cand[kBetaCandK];
+    __shared__ float sh_rlog[kBetaCandK];
+    __shared__ bool last;
+    if (has_draft && threadIdx.x < kBetaCandK) {
+        sh_cand[threadIdx.x] = cand_row_ptr[threadIdx.x];
+        sh_rlog[threadIdx.x] = rlog_row_ptr[threadIdx.x];
+    }
+    __syncthreads();
+
+    const __nv_bfloat16* x = logits + static_cast<size_t>(row) * stride;
+    const float inv_t = 1.f / p.temperature;
+    const bool min_p = p.min_p > 0.f;
+    const unsigned long long key = race::mix64(draw_key(p) ^ race::kResidSalt);
+    float best = -INFINITY;
+    int best_idx = INT_MAX;
+    float fb_best = -INFINITY;
+    int fb_idx = INT_MAX;
+    const auto take = [&](float score, int i) {
+        if (score > best || (score == best && i < best_idx)) {
+            best = score;
+            best_idx = i;
+        }
+    };
+    const auto fb_take = [&](float score, int i) {
+        if (score > fb_best || (score == fb_best && i < fb_idx)) {
+            fb_best = score;
+            fb_idx = i;
+        }
+    };
+    const auto consider = [&](float v, int i) {
+        if (order_key(v) < s.lowest || isnan(v)) {
+            return;
+        }
+        const float z = (v - s.max) * inv_t;
+        if (z + kMaxBoost + 0.01f < fminf(best, fb_best)) {
+            return;
+        }
+        if (min_p && expf(z) < p.min_p) {
+            return;
+        }
+        float z_res = z;
+        bool res_ok = true;
+        if (has_draft) {
+#pragma unroll
+            for (int k = 0; k < kBetaCandK; ++k) {
+                if (i == sh_cand[k]) {
+                    z_res = sh_rlog[k];
+                    res_ok = isfinite(z_res);
+                    break;
+                }
+            }
+        }
+        const bool need_res = res_ok && (z_res + kMaxBoost >= best);
+        const bool need_fb = (z + kMaxBoost >= fb_best);
+        if (!need_res && !need_fb) {
+            return;
+        }
+        const float boost = race_boost(key, i);
+        if (need_res) {
+            take(z_res + boost, i);
+        }
+        if (need_fb) {
+            fb_take(z + boost, i);
+        }
+    };
+    const Part<__nv_bfloat16> part{x, n, 0, cap};
+    for_each_part<kRaceBlocks * kRaceThreads, true>(part, blockIdx.x * kRaceThreads + threadIdx.x,
+                                                    consider);
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    const auto warp_reduce = [&] {
+#pragma unroll
+        for (int offset = 16; offset >= 1; offset /= 2) {
+            take(__shfl_xor_sync(0xffffffffu, best, offset),
+                 __shfl_xor_sync(0xffffffffu, best_idx, offset));
+            fb_take(__shfl_xor_sync(0xffffffffu, fb_best, offset),
+                    __shfl_xor_sync(0xffffffffu, fb_idx, offset));
+        }
+    };
+    warp_reduce();
+    if (lane == 0) {
+        warp_scores[warp] = best;
+        warp_idxs[warp] = best_idx;
+        fb_warp_scores[warp] = fb_best;
+        fb_warp_idxs[warp] = fb_idx;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        best = lane < kRaceThreads / 32 ? warp_scores[lane] : -INFINITY;
+        best_idx = lane < kRaceThreads / 32 ? warp_idxs[lane] : INT_MAX;
+        fb_best = lane < kRaceThreads / 32 ? fb_warp_scores[lane] : -INFINITY;
+        fb_idx = lane < kRaceThreads / 32 ? fb_warp_idxs[lane] : INT_MAX;
+        warp_reduce();
+        if (lane == 0) {
+            partial_scores[row * kRaceBlocks + blockIdx.x] = best;
+            partial_idxs[row * kRaceBlocks + blockIdx.x] = best_idx;
+            fb_scores[row * kRaceBlocks + blockIdx.x] = fb_best;
+            fb_idxs[row * kRaceBlocks + blockIdx.x] = fb_idx;
+            __threadfence();
+            last = atomicAdd(&counters[row], 1u) == kRaceBlocks - 1;
+        }
+    }
+    __syncthreads();
+    if (!last) {
+        return;
+    }
+    if (warp == 0) {
+        __threadfence();
+        best = lane < kRaceBlocks ? __ldcg(&partial_scores[row * kRaceBlocks + lane]) : -INFINITY;
+        best_idx = lane < kRaceBlocks ? __ldcg(&partial_idxs[row * kRaceBlocks + lane]) : INT_MAX;
+        fb_best = lane < kRaceBlocks ? __ldcg(&fb_scores[row * kRaceBlocks + lane]) : -INFINITY;
+        fb_idx = lane < kRaceBlocks ? __ldcg(&fb_idxs[row * kRaceBlocks + lane]) : INT_MAX;
+        warp_reduce();
+        if (lane == 0) {
+            const int chosen = best_idx != INT_MAX ? best_idx : (fb_idx != INT_MAX ? fb_idx : 0);
+            out[row] = chosen;
+            counters[row] = 0;
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" __global__ void SIPHON_CLUSTER_DIMS(kCluster) __launch_bounds__(kPrepareThreads)
+sample_prepare_beta_bf16(const __nv_bfloat16* logits, int n, int stride, float cap,
+                         const Params* params, const int* tokens, int width, const int* cand,
+                         const float* q_probs, int cand_steps_stride, float beta, State* state,
+                         int* accept_flag, float* r_log, int* out) {
+    __shared__ Search sh;
+    pdl_wait();
+#if SIPHON_SM89
+    ClusterGroup cluster;
+#else
+    cg::cluster_group cluster = cg::this_cluster();
+#endif
+    const int rank = static_cast<int>(cluster.block_rank());
+    const int row = blockIdx.x / kCluster;
+    const __nv_bfloat16* x = logits + static_cast<size_t>(row) * stride;
+    constexpr int kAlign = 8;
+    const int share = ((n + kCluster - 1) / kCluster + (kAlign - 1)) & ~(kAlign - 1);
+    const int offset = min(n, rank * share);
+    const Part<__nv_bfloat16> part{x + offset, min(share, n - offset), offset, cap};
+    const Params p = params[row];
+
+    float max = 0.f;
+    unsigned lowest = 0;
+    float z_kept = 0.f;
+    if (!prepare_beta_common(part, p, n, row, rank, sh, cluster, state, accept_flag, out, max,
+                             lowest, z_kept)) {
+        return;
+    }
+
+    if (rank == 0 && (threadIdx.x / 32) == 0) {
+        const int lane = threadIdx.x & 31;
+        const float inv_t = 1.f / p.temperature;
+        const bool min_p = p.min_p > 0.f;
         const int seq = row / width;
         const int local_row = row % width;
         const bool has_draft = (local_row < width - 1) && (cand != nullptr) && (q_probs != nullptr);
@@ -1149,9 +1314,9 @@ sample_prepare_beta_bf16(const __nv_bfloat16* logits, int n, int stride, float c
             const int cand_row = seq * cand_steps_stride + local_row;
             const int draft_tok = tokens[seq * width + local_row + 1];
             int hit = 0;
-            if (lane < kCandK) {
-                const int cid = cand[static_cast<size_t>(cand_row) * kCandK + lane];
-                const float qp = q_probs[static_cast<size_t>(cand_row) * kCandK + lane];
+            if (lane < kBetaCandK) {
+                const int cid = cand[static_cast<size_t>(cand_row) * kBetaCandK + lane];
+                const float qp = q_probs[static_cast<size_t>(cand_row) * kBetaCandK + lane];
                 float w_p = 0.f;
                 bool passes = false;
                 if (cid >= 0 && cid < n) {
@@ -1166,7 +1331,7 @@ sample_prepare_beta_bf16(const __nv_bfloat16* logits, int n, int stride, float c
                     }
                 }
                 const float w_q = beta * qp * z_kept;
-                r_log[static_cast<size_t>(row) * kCandK + lane] =
+                r_log[static_cast<size_t>(row) * kBetaCandK + lane] =
                     (w_p > w_q) ? logf(w_p - w_q) : -INFINITY;
                 if (cid == draft_tok && qp > 0.f && passes) {
                     const float p_d = w_p / z_kept;
@@ -1222,14 +1387,6 @@ sample_race_beta_bf16(const __nv_bfloat16* logits, int n, int stride, float cap,
                       int cand_steps_stride, const int* accept_flag, const int* first_reject,
                       const float* r_log, float* partial_scores, int* partial_idxs,
                       float* fb_scores, int* fb_idxs, unsigned* counters, int* out) {
-    constexpr int kCandK = 16;
-    __shared__ float warp_scores[kRaceThreads / 32];
-    __shared__ int warp_idxs[kRaceThreads / 32];
-    __shared__ float fb_warp_scores[kRaceThreads / 32];
-    __shared__ int fb_warp_idxs[kRaceThreads / 32];
-    __shared__ int sh_cand[kCandK];
-    __shared__ float sh_rlog[kCandK];
-    __shared__ bool last;
     pdl_trigger();
     pdl_wait();
     const int row = blockIdx.y;
@@ -1243,152 +1400,22 @@ sample_race_beta_bf16(const __nv_bfloat16* logits, int n, int stride, float cap,
         return;
     }
     const bool has_draft = (local_row < width - 1) && (cand != nullptr) && (r_log != nullptr);
-    if (has_draft && threadIdx.x < kCandK) {
-        const int cand_row = seq * cand_steps_stride + local_row;
-        sh_cand[threadIdx.x] = cand[static_cast<size_t>(cand_row) * kCandK + threadIdx.x];
-        sh_rlog[threadIdx.x] = r_log[static_cast<size_t>(row) * kCandK + threadIdx.x];
-    }
-    __syncthreads();
-
-    const Params p = params[row];
-    const __nv_bfloat16* x = logits + static_cast<size_t>(row) * stride;
-    const float inv_t = 1.f / p.temperature;
-    const bool min_p = p.min_p > 0.f;
-    const unsigned long long key = race::mix64(draw_key(p) ^ race::kResidSalt);
-    float best = -INFINITY;
-    int best_idx = INT_MAX;
-    float fb_best = -INFINITY;
-    int fb_idx = INT_MAX;
-    const auto take = [&](float score, int i) {
-        if (score > best || (score == best && i < best_idx)) {
-            best = score;
-            best_idx = i;
-        }
-    };
-    const auto fb_take = [&](float score, int i) {
-        if (score > fb_best || (score == fb_best && i < fb_idx)) {
-            fb_best = score;
-            fb_idx = i;
-        }
-    };
-    const auto consider = [&](float v, int i) {
-        if (order_key(v) < s.lowest || isnan(v)) {
-            return;
-        }
-        const float z = (v - s.max) * inv_t;
-        if (z + kMaxBoost + 0.01f < fminf(best, fb_best)) {
-            return;
-        }
-        if (min_p && expf(z) < p.min_p) {
-            return;
-        }
-        float z_res = z;
-        bool res_ok = true;
-        if (has_draft) {
-#pragma unroll
-            for (int k = 0; k < kCandK; ++k) {
-                if (i == sh_cand[k]) {
-                    z_res = sh_rlog[k];
-                    res_ok = isfinite(z_res);
-                    break;
-                }
-            }
-        }
-        const bool need_res = res_ok && (z_res + kMaxBoost >= best);
-        const bool need_fb = (z + kMaxBoost >= fb_best);
-        if (!need_res && !need_fb) {
-            return;
-        }
-        const float boost = race_boost(key, i);
-        if (need_res) {
-            take(z_res + boost, i);
-        }
-        if (need_fb) {
-            fb_take(z + boost, i);
-        }
-    };
-    const Part<__nv_bfloat16> part{x, n, 0, cap};
-    for_each_part<kRaceBlocks * kRaceThreads, true>(part, blockIdx.x * kRaceThreads + threadIdx.x,
-                                                    consider);
-    const int lane = threadIdx.x % 32;
-    const int warp = threadIdx.x / 32;
-    const auto warp_reduce = [&] {
-#pragma unroll
-        for (int offset = 16; offset >= 1; offset /= 2) {
-            take(__shfl_xor_sync(0xffffffffu, best, offset),
-                 __shfl_xor_sync(0xffffffffu, best_idx, offset));
-            fb_take(__shfl_xor_sync(0xffffffffu, fb_best, offset),
-                    __shfl_xor_sync(0xffffffffu, fb_idx, offset));
-        }
-    };
-    warp_reduce();
-    if (lane == 0) {
-        warp_scores[warp] = best;
-        warp_idxs[warp] = best_idx;
-        fb_warp_scores[warp] = fb_best;
-        fb_warp_idxs[warp] = fb_idx;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        best = lane < kRaceThreads / 32 ? warp_scores[lane] : -INFINITY;
-        best_idx = lane < kRaceThreads / 32 ? warp_idxs[lane] : INT_MAX;
-        fb_best = lane < kRaceThreads / 32 ? fb_warp_scores[lane] : -INFINITY;
-        fb_idx = lane < kRaceThreads / 32 ? fb_warp_idxs[lane] : INT_MAX;
-        warp_reduce();
-        if (lane == 0) {
-            partial_scores[row * kRaceBlocks + blockIdx.x] = best;
-            partial_idxs[row * kRaceBlocks + blockIdx.x] = best_idx;
-            fb_scores[row * kRaceBlocks + blockIdx.x] = fb_best;
-            fb_idxs[row * kRaceBlocks + blockIdx.x] = fb_idx;
-            __threadfence();
-            last = atomicAdd(&counters[row], 1u) == kRaceBlocks - 1;
-        }
-    }
-    __syncthreads();
-    if (!last) {
-        return;
-    }
-    if (warp == 0) {
-        __threadfence();
-        best = lane < kRaceBlocks ? __ldcg(&partial_scores[row * kRaceBlocks + lane]) : -INFINITY;
-        best_idx = lane < kRaceBlocks ? __ldcg(&partial_idxs[row * kRaceBlocks + lane]) : INT_MAX;
-        fb_best = lane < kRaceBlocks ? __ldcg(&fb_scores[row * kRaceBlocks + lane]) : -INFINITY;
-        fb_idx = lane < kRaceBlocks ? __ldcg(&fb_idxs[row * kRaceBlocks + lane]) : INT_MAX;
-        warp_reduce();
-        if (lane == 0) {
-            const int chosen = best_idx != INT_MAX ? best_idx : (fb_idx != INT_MAX ? fb_idx : 0);
-            out[row] = chosen;
-            counters[row] = 0;
-        }
-    }
+    const int cand_row = seq * cand_steps_stride + local_row;
+    race_beta_common(logits, n, stride, cap, params[row], s, row, has_draft,
+                     has_draft ? cand + static_cast<size_t>(cand_row) * kBetaCandK : nullptr,
+                     has_draft ? r_log + static_cast<size_t>(row) * kBetaCandK : nullptr,
+                     partial_scores, partial_idxs, fb_scores, fb_idxs, counters, out);
 }
 
 // ---------------------------------------------------------------------------------------
 // 2-branch without-replacement beta-residual tree rejection sampling for 16-sparse
 // DFlash 2 drafts (P2).
-//
-// Each tree row `row` in 0..m has:
-// - `primary_child[row]` (or -1 if leaf) and `secondary_child[row]` (or -1 if non-branching).
-// - Per-node 16-sparse draft distribution `(cand[row, 0..16], q_probs[row, 0..16])`.
-// - At a leaf (`primary_child[row] < 0`): sets `accept_flag[row] = 0` so the race draws a
-//   bonus token directly from the filtered target distribution `p`.
-// - At a non-branching node (`c1 >= 0, c2 < 0`): standard beta-rejection against `tokens[c1]`
-//   with residual `r1(y) \propto max(0, p(y) - beta * q(y))`; `accept_flag = 1` on accept.
-// - At the branching parent node (`c1 >= 0, c2 >= 0`):
-//   1. Test primary `x1 = tokens[c1]` with `u1 * beta * q(x1) <= p(x1)` (`accept_flag = 1`).
-//   2. On rejection, form `r1(y) = max(0, p(y) - beta * q(y)) / R1` and without-replacement
-//      proposal `q2(y) = q(y) / (1 - q(x1))` for `y != x1`, and test secondary `x2 = tokens[c2]`
-//      with `u2 * beta * q2(x2) <= r1(x2)` (`accept_flag = 2`).
-//   3. On double rejection, sample from second-stage residual `r2(y) \propto max(0, r1(y) -
-//      beta * q2(y))`, falling back to `r1` then `p` if empty under `beta < 1`.
-// At `beta = 1.0`, `P(emit y) == p(y)` identically.
 
 extern "C" __global__ void SIPHON_CLUSTER_DIMS(kCluster) __launch_bounds__(kPrepareThreads)
 sample_prepare_beta_tree_bf16(const __nv_bfloat16* logits, int n, int stride, float cap,
                               const Params* params, const int* tokens, const int* primary_child,
                               const int* secondary_child, const int* cand, const float* q_probs,
                               float beta, State* state, int* accept_flag, float* r_log, int* out) {
-    constexpr int kCandK = 16;
     __shared__ Search sh;
     pdl_wait();
 #if SIPHON_SM89
@@ -1405,119 +1432,25 @@ sample_prepare_beta_tree_bf16(const __nv_bfloat16* logits, int n, int stride, fl
     const Part<__nv_bfloat16> part{x + offset, min(share, n - offset), offset, cap};
     const Params p = params[row];
 
-    if (!(p.temperature > 0.f)) {
-        float best = -INFINITY;
-        int best_idx = INT_MAX;
-        for_each_part<kPrepareThreads, false>(part, threadIdx.x, [&](float v, int i) {
-            if (argmax_better(v, part.offset + i, best, best_idx)) {
-                best = v;
-                best_idx = part.offset + i;
-            }
-        });
-        const auto warp_reduce = [&] {
-#pragma unroll
-            for (int o = 16; o >= 1; o /= 2) {
-                const float v = __shfl_xor_sync(0xffffffffu, best, o);
-                const int idx = __shfl_xor_sync(0xffffffffu, best_idx, o);
-                if (argmax_better(v, idx, best, best_idx)) {
-                    best = v;
-                    best_idx = idx;
-                }
-            }
-        };
-        warp_reduce();
-        const int lane = threadIdx.x % 32;
-        const int warp = threadIdx.x / 32;
-        if (lane == 0) {
-            sh.fscratch[warp] = best;
-            sh.iscratch[warp] = best_idx;
-        }
-        __syncthreads();
-        if (warp == 0) {
-            best = lane < kWarps ? sh.fscratch[lane] : -INFINITY;
-            best_idx = lane < kWarps ? sh.iscratch[lane] : INT_MAX;
-            warp_reduce();
-            if (lane == 0) {
-                sh.best = best;
-                sh.best_idx = best_idx;
-            }
-        }
-        cluster.sync();
-        if (rank == 0 && warp == 0) {
-            best = lane < kCluster ? cluster.map_shared_rank(&sh, lane)->best : -INFINITY;
-            best_idx = lane < kCluster ? cluster.map_shared_rank(&sh, lane)->best_idx : INT_MAX;
-            warp_reduce();
-            if (lane == 0) {
-                out[row] = best_idx;
-                state[row] = State{0u, 0u, 0.f, 0u};
-                accept_flag[row] = -1;
-            }
-        }
-        cluster.sync();
-        pdl_trigger();
+    float max = 0.f;
+    unsigned lowest = 0;
+    float z_kept = 0.f;
+    if (!prepare_beta_common(part, p, n, row, rank, sh, cluster, state, accept_flag, out, max,
+                             lowest, z_kept)) {
         return;
     }
 
-    const bool top_k = p.top_k > 0 && p.top_k < n;
-    const bool top_p = p.top_p < 1.f;
-    const bool min_p = p.min_p > 0.f;
-    float m = -INFINITY;
-    for_each_part<kPrepareThreads, true>(part, threadIdx.x, [&](float v, int) { m = fmaxf(m, v); });
-    m = block_max(m, sh.fscratch);
-    if (threadIdx.x == 0) {
-        sh.max = m;
-    }
-    cluster.sync();
-    for (int r = 0; r < kCluster; ++r) {
-        m = fmaxf(m, cluster.map_shared_rank(&sh, r)->max);
-    }
-    const float max = m;
-    const float inv_t = 1.f / p.temperature;
-    unsigned lowest = 0;
-    if (top_k) {
-        lowest = threshold(part, lowest, max, inv_t, false, static_cast<unsigned long long>(p.top_k),
-                           1.f, sh, cluster);
-    }
-    if (top_p) {
-        lowest = threshold(part, lowest, max, inv_t, true, 0, p.top_p, sh, cluster);
-    }
-
-    float own_z = 0.f;
-    for_each_part<kPrepareThreads, true>(part, threadIdx.x, [&](float v, int) {
-        if (isnan(v) || order_key(v) < lowest) {
-            return;
-        }
-        const float z = (v - max) * inv_t;
-        if (!(z >= kMassFloor)) {
-            return;
-        }
-        const float w = expf(z);
-        if (min_p && w < p.min_p) {
-            return;
-        }
-        own_z += w;
-    });
-    own_z = block_sum_f32(own_z, sh.fscratch);
-    if (threadIdx.x == 0) {
-        sh.z_sum = own_z;
-    }
-    cluster.sync();
-
     if (rank == 0 && (threadIdx.x / 32) == 0) {
         const int lane = threadIdx.x & 31;
+        const float inv_t = 1.f / p.temperature;
+        const bool min_p = p.min_p > 0.f;
         auto warp_sum_16 = [](float v) {
 #pragma unroll
-            for (int offset = 8; offset >= 1; offset >>= 1) {
-                v += __shfl_xor_sync(0xffffffffu, v, offset);
+            for (int o = 8; o >= 1; o >>= 1) {
+                v += __shfl_xor_sync(0xffffffffu, v, o);
             }
             return __shfl_sync(0xffffffffu, v, 0);
         };
-        float z_kept = 0.f;
-        for (int r = 0; r < kCluster; ++r) {
-            z_kept += cluster.map_shared_rank(&sh, r)->z_sum;
-        }
-        z_kept = fmaxf(z_kept, 1e-30f);
-
         const int c1 = primary_child[row];
         const int c2 = secondary_child[row];
         const bool has_draft = (c1 >= 0) && (cand != nullptr) && (q_probs != nullptr);
@@ -1536,9 +1469,9 @@ sample_prepare_beta_tree_bf16(const __nv_bfloat16* logits, int n, int stride, fl
             bool passes = false;
             bool in_z = false;
             int hit1 = 0;
-            if (lane < kCandK) {
-                cid = cand[static_cast<size_t>(row) * kCandK + lane];
-                qp = q_probs[static_cast<size_t>(row) * kCandK + lane];
+            if (lane < kBetaCandK) {
+                cid = cand[static_cast<size_t>(row) * kBetaCandK + lane];
+                qp = q_probs[static_cast<size_t>(row) * kBetaCandK + lane];
                 if (cid >= 0 && cid < n) {
                     const float raw = __bfloat162float(x[cid]);
                     const float v = cap > 0.f ? softcap_f32(raw, cap) : raw;
@@ -1569,9 +1502,9 @@ sample_prepare_beta_tree_bf16(const __nv_bfloat16* logits, int n, int stride, fl
                     out[row] = x1;
                 }
             } else if (c2 < 0) {
-                if (lane < kCandK) {
+                if (lane < kBetaCandK) {
                     const float w_q = beta * qp * z_kept;
-                    r_log[static_cast<size_t>(row) * kCandK + lane] =
+                    r_log[static_cast<size_t>(row) * kBetaCandK + lane] =
                         (w_p > w_q) ? logf(w_p - w_q) : -INFINITY;
                 }
                 if (lane == 0) {
@@ -1579,20 +1512,17 @@ sample_prepare_beta_tree_bf16(const __nv_bfloat16* logits, int n, int stride, fl
                     accept_flag[row] = 0;
                 }
             } else {
-                // Branching parent node: primary rejected -> form r1 = (p - beta*q)_+ / R1 and
-                // test secondary x2 against r1 / (beta * q2) with q2 = q(. | != x1).
-                const float w_r1 = (lane < kCandK) ? fmaxf(0.f, w_p - beta * qp * z_kept) : 0.f;
-                const float z_cand = warp_sum_16((lane < kCandK && in_z) ? w_p : 0.f);
+                const float w_r1 = (lane < kBetaCandK) ? fmaxf(0.f, w_p - beta * qp * z_kept) : 0.f;
+                const float z_cand = warp_sum_16((lane < kBetaCandK && in_z) ? w_p : 0.f);
                 const float sum_r1_cand = warp_sum_16(w_r1);
                 const float z_out = fmaxf(0.f, z_kept - z_cand);
                 const float s1 = z_out + sum_r1_cand;
-                const float q_rem =
-                    warp_sum_16((lane < kCandK && cid >= 0 && cid != x1 && qp > 0.f) ? qp : 0.f);
+                const float q_rem = warp_sum_16(
+                    (lane < kBetaCandK && cid >= 0 && cid != x1 && qp > 0.f) ? qp : 0.f);
 
                 if (!(s1 > 0.f)) {
-                    // Degenerate under beta < 1 where beta*q >= p everywhere: fall back to p.
-                    if (lane < kCandK) {
-                        r_log[static_cast<size_t>(row) * kCandK + lane] =
+                    if (lane < kBetaCandK) {
+                        r_log[static_cast<size_t>(row) * kBetaCandK + lane] =
                             passes ? z_val : -INFINITY;
                     }
                     if (lane == 0) {
@@ -1600,9 +1530,8 @@ sample_prepare_beta_tree_bf16(const __nv_bfloat16* logits, int n, int stride, fl
                         accept_flag[row] = 0;
                     }
                 } else if (!(q_rem > 1e-7f)) {
-                    // No secondary support in q(. | != x1): fall back to single-stage residual r1.
-                    if (lane < kCandK) {
-                        r_log[static_cast<size_t>(row) * kCandK + lane] =
+                    if (lane < kBetaCandK) {
+                        r_log[static_cast<size_t>(row) * kBetaCandK + lane] =
                             (w_r1 > 0.f) ? logf(w_r1) : -INFINITY;
                     }
                     if (lane == 0) {
@@ -1611,9 +1540,9 @@ sample_prepare_beta_tree_bf16(const __nv_bfloat16* logits, int n, int stride, fl
                     }
                 } else {
                     const float q2 =
-                        (lane < kCandK && cid >= 0 && cid != x1 && qp > 0.f) ? (qp / q_rem) : 0.f;
+                        (lane < kBetaCandK && cid >= 0 && cid != x1 && qp > 0.f) ? (qp / q_rem) : 0.f;
                     int hit2 = 0;
-                    if (lane < kCandK && cid == x2 && q2 > 0.f && passes && w_r1 > 0.f) {
+                    if (lane < kBetaCandK && cid == x2 && q2 > 0.f && passes && w_r1 > 0.f) {
                         const float u2 = race::unit(race::mix64(draw_key(p) ^ race::kAccept2Salt));
                         if (u2 * beta * q2 * s1 <= w_r1) {
                             hit2 = 1;
@@ -1627,16 +1556,14 @@ sample_prepare_beta_tree_bf16(const __nv_bfloat16* logits, int n, int stride, fl
                             out[row] = x2;
                         }
                     } else {
-                        // Both primary and secondary rejected -> second-stage residual
-                        // r2(y) \propto max(0, r1(y) - beta * q2(y)), falling back to r1 if empty.
                         const float w_r2 =
-                            (lane < kCandK) ? fmaxf(0.f, w_r1 - beta * q2 * s1) : 0.f;
+                            (lane < kBetaCandK) ? fmaxf(0.f, w_r1 - beta * q2 * s1) : 0.f;
                         const float sum_r2_cand = warp_sum_16(w_r2);
                         const bool r2_nonempty =
                             (sum_r2_cand > 0.f) || (z_out > 1e-6f * z_kept);
-                        if (lane < kCandK) {
+                        if (lane < kBetaCandK) {
                             const float w_use = r2_nonempty ? w_r2 : w_r1;
-                            r_log[static_cast<size_t>(row) * kCandK + lane] =
+                            r_log[static_cast<size_t>(row) * kBetaCandK + lane] =
                                 (w_use > 0.f) ? logf(w_use) : -INFINITY;
                         }
                         if (lane == 0) {
@@ -1658,14 +1585,6 @@ sample_race_beta_tree_bf16(const __nv_bfloat16* logits, int n, int stride, float
                            const int* cand, const int* accept_flag, const float* r_log,
                            float* partial_scores, int* partial_idxs, float* fb_scores, int* fb_idxs,
                            unsigned* counters, int* out) {
-    constexpr int kCandK = 16;
-    __shared__ float warp_scores[kRaceThreads / 32];
-    __shared__ int warp_idxs[kRaceThreads / 32];
-    __shared__ float fb_warp_scores[kRaceThreads / 32];
-    __shared__ int fb_warp_idxs[kRaceThreads / 32];
-    __shared__ int sh_cand[kCandK];
-    __shared__ float sh_rlog[kCandK];
-    __shared__ bool last;
     pdl_trigger();
     pdl_wait();
     const int row = blockIdx.y;
@@ -1674,123 +1593,10 @@ sample_race_beta_tree_bf16(const __nv_bfloat16* logits, int n, int stride, float
         return;
     }
     const bool has_draft = (primary_child[row] >= 0) && (cand != nullptr) && (r_log != nullptr);
-    if (has_draft && threadIdx.x < kCandK) {
-        sh_cand[threadIdx.x] = cand[static_cast<size_t>(row) * kCandK + threadIdx.x];
-        sh_rlog[threadIdx.x] = r_log[static_cast<size_t>(row) * kCandK + threadIdx.x];
-    }
-    __syncthreads();
-
-    const Params p = params[row];
-    const __nv_bfloat16* x = logits + static_cast<size_t>(row) * stride;
-    const float inv_t = 1.f / p.temperature;
-    const bool min_p = p.min_p > 0.f;
-    const unsigned long long key = race::mix64(draw_key(p) ^ race::kResidSalt);
-    float best = -INFINITY;
-    int best_idx = INT_MAX;
-    float fb_best = -INFINITY;
-    int fb_idx = INT_MAX;
-    const auto take = [&](float score, int i) {
-        if (score > best || (score == best && i < best_idx)) {
-            best = score;
-            best_idx = i;
-        }
-    };
-    const auto fb_take = [&](float score, int i) {
-        if (score > fb_best || (score == fb_best && i < fb_idx)) {
-            fb_best = score;
-            fb_idx = i;
-        }
-    };
-    const auto consider = [&](float v, int i) {
-        if (order_key(v) < s.lowest || isnan(v)) {
-            return;
-        }
-        const float z = (v - s.max) * inv_t;
-        if (z + kMaxBoost + 0.01f < fminf(best, fb_best)) {
-            return;
-        }
-        if (min_p && expf(z) < p.min_p) {
-            return;
-        }
-        float z_res = z;
-        bool res_ok = true;
-        if (has_draft) {
-#pragma unroll
-            for (int k = 0; k < kCandK; ++k) {
-                if (i == sh_cand[k]) {
-                    z_res = sh_rlog[k];
-                    res_ok = isfinite(z_res);
-                    break;
-                }
-            }
-        }
-        const bool need_res = res_ok && (z_res + kMaxBoost >= best);
-        const bool need_fb = (z + kMaxBoost >= fb_best);
-        if (!need_res && !need_fb) {
-            return;
-        }
-        const float boost = race_boost(key, i);
-        if (need_res) {
-            take(z_res + boost, i);
-        }
-        if (need_fb) {
-            fb_take(z + boost, i);
-        }
-    };
-    const Part<__nv_bfloat16> part{x, n, 0, cap};
-    for_each_part<kRaceBlocks * kRaceThreads, true>(part, blockIdx.x * kRaceThreads + threadIdx.x,
-                                                    consider);
-    const int lane = threadIdx.x % 32;
-    const int warp = threadIdx.x / 32;
-    const auto warp_reduce = [&] {
-#pragma unroll
-        for (int offset = 16; offset >= 1; offset /= 2) {
-            take(__shfl_xor_sync(0xffffffffu, best, offset),
-                 __shfl_xor_sync(0xffffffffu, best_idx, offset));
-            fb_take(__shfl_xor_sync(0xffffffffu, fb_best, offset),
-                    __shfl_xor_sync(0xffffffffu, fb_idx, offset));
-        }
-    };
-    warp_reduce();
-    if (lane == 0) {
-        warp_scores[warp] = best;
-        warp_idxs[warp] = best_idx;
-        fb_warp_scores[warp] = fb_best;
-        fb_warp_idxs[warp] = fb_idx;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        best = lane < kRaceThreads / 32 ? warp_scores[lane] : -INFINITY;
-        best_idx = lane < kRaceThreads / 32 ? warp_idxs[lane] : INT_MAX;
-        fb_best = lane < kRaceThreads / 32 ? fb_warp_scores[lane] : -INFINITY;
-        fb_idx = lane < kRaceThreads / 32 ? fb_warp_idxs[lane] : INT_MAX;
-        warp_reduce();
-        if (lane == 0) {
-            partial_scores[row * kRaceBlocks + blockIdx.x] = best;
-            partial_idxs[row * kRaceBlocks + blockIdx.x] = best_idx;
-            fb_scores[row * kRaceBlocks + blockIdx.x] = fb_best;
-            fb_idxs[row * kRaceBlocks + blockIdx.x] = fb_idx;
-            __threadfence();
-            last = atomicAdd(&counters[row], 1u) == kRaceBlocks - 1;
-        }
-    }
-    __syncthreads();
-    if (!last) {
-        return;
-    }
-    if (warp == 0) {
-        __threadfence();
-        best = lane < kRaceBlocks ? __ldcg(&partial_scores[row * kRaceBlocks + lane]) : -INFINITY;
-        best_idx = lane < kRaceBlocks ? __ldcg(&partial_idxs[row * kRaceBlocks + lane]) : INT_MAX;
-        fb_best = lane < kRaceBlocks ? __ldcg(&fb_scores[row * kRaceBlocks + lane]) : -INFINITY;
-        fb_idx = lane < kRaceBlocks ? __ldcg(&fb_idxs[row * kRaceBlocks + lane]) : INT_MAX;
-        warp_reduce();
-        if (lane == 0) {
-            const int chosen = best_idx != INT_MAX ? best_idx : (fb_idx != INT_MAX ? fb_idx : 0);
-            out[row] = chosen;
-            counters[row] = 0;
-        }
-    }
+    race_beta_common(logits, n, stride, cap, params[row], s, row, has_draft,
+                     has_draft ? cand + static_cast<size_t>(row) * kBetaCandK : nullptr,
+                     has_draft ? r_log + static_cast<size_t>(row) * kBetaCandK : nullptr,
+                     partial_scores, partial_idxs, fb_scores, fb_idxs, counters, out);
 }
 
 // -ln E_i of tokens 0..n of the draw with this seed and position, for tests of the host

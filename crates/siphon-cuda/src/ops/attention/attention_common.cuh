@@ -49,6 +49,8 @@
 #include "conv_step.cuh"
 #include "packed.cuh"
 #include "pdl.cuh"
+#include "ptx_common.cuh"
+#include "quant_common.cuh"
 
 namespace {
 
@@ -126,10 +128,9 @@ __device__ __forceinline__ void unpack_bf16x4(uint2 raw, float (&v)[4]) {
     v[3] = __uint_as_float(raw.y & 0xffff0000u);
 }
 
-// Two E4M3 values (the low byte is the first) as F32, exact: the hardware
-// converts E4M3 pairs to F16 pairs.
+// Two E4M3 values (the low byte is the first) as F32, exact.
 __device__ __forceinline__ float2 e4m3x2_to_float2(uint32_t pair) {
-    return __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3)));
+    return siphon_quant::e4m3x2_to_float2(pair);
 }
 
 __device__ __forceinline__ void unpack_e4m3x4(uint32_t raw, float (&v)[4]) {
@@ -525,6 +526,84 @@ __device__ __forceinline__ uint4 fp4_group32(const float (&x)[32], uint8_t& scal
     return make_uint4(pack_e2m1x8(q0), pack_e2m1x8(q1), pack_e2m1x8(q2), pack_e2m1x8(q3));
 }
 
+// Loads 16 or 32 BF16 values from `src` and quantizes them into one NVFP4 group + E4M3 scale.
+__device__ __forceinline__ uint2 pack_fp4_group16(const __nv_bfloat16* src, uint8_t& scale) {
+    float lo[8];
+    float hi[8];
+    float vals[16];
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(src), lo);
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(src + 8), hi);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        vals[i] = lo[i];
+        vals[8 + i] = hi[i];
+    }
+    return fp4_group(vals, scale);
+}
+
+__device__ __forceinline__ uint4 pack_fp4_group32(const __nv_bfloat16* src, uint8_t& scale) {
+    float vals[32];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        float tmp[8];
+        unpack_bf16x8(*reinterpret_cast<const uint4*>(src + 8 * q), tmp);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            vals[8 * q + j] = tmp[j];
+        }
+    }
+    return fp4_group32(vals, scale);
+}
+
+// Shared per-row KV store helpers for kv_append[_rows[_packed]]_{bf16,fp8,fp4,fp4_g32}.
+__device__ __forceinline__ void kv_store_row_bf16(const __nv_bfloat16* k, const __nv_bfloat16* v,
+                                                  __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
+                                                  size_t src_row, unsigned slot) {
+    const size_t i = threadIdx.x * 8;
+    const size_t src = src_row * kKvRow + i;
+    const size_t dst = size_t(slot) * kKvRow + i;
+    *reinterpret_cast<uint4*>(k_cache + dst) = *reinterpret_cast<const uint4*>(k + src);
+    *reinterpret_cast<uint4*>(v_cache + dst) = *reinterpret_cast<const uint4*>(v + src);
+}
+
+__device__ __forceinline__ void kv_store_row_fp8(const __nv_bfloat16* k, const __nv_bfloat16* v,
+                                                 uint8_t* k_cache, uint8_t* v_cache,
+                                                 size_t src_row, unsigned slot) {
+    const size_t i = threadIdx.x * 8;
+    const size_t src = src_row * kKvRow + i;
+    const size_t dst = size_t(slot) * kKvRow + i;
+    float x[8];
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(k + src), x);
+    *reinterpret_cast<uint2*>(k_cache + dst) =
+        make_uint2(pack_e4m3x4(x[0], x[1], x[2], x[3]), pack_e4m3x4(x[4], x[5], x[6], x[7]));
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(v + src), x);
+    *reinterpret_cast<uint2*>(v_cache + dst) =
+        make_uint2(pack_e4m3x4(x[0], x[1], x[2], x[3]), pack_e4m3x4(x[4], x[5], x[6], x[7]));
+}
+
+template <class F>
+__device__ __forceinline__ void kv_store_row_fp4(const __nv_bfloat16* k, const __nv_bfloat16* v,
+                                                 uint8_t* k_cache, uint8_t* v_cache,
+                                                 size_t src_row, unsigned slot) {
+    const int head = threadIdx.x / F::kFp4Scales;
+    const int group = threadIdx.x % F::kFp4Scales;
+    const size_t src = src_row * kKvRow + threadIdx.x * F::kFp4Group;
+#pragma unroll
+    for (int kv = 0; kv < 2; ++kv) {
+        const __nv_bfloat16* x = kv == 0 ? k : v;
+        uint8_t* cache = kv == 0 ? k_cache : v_cache;
+        uint8_t scale;
+        if constexpr (F::kFp4Group == 32) {
+            *reinterpret_cast<uint4*>(cache + fp4_data_f<F>(slot, head) + group * 16) =
+                pack_fp4_group32(x + src, scale);
+        } else {
+            *reinterpret_cast<uint2*>(cache + fp4_data_f<F>(slot, head) + group * 8) =
+                pack_fp4_group16(x + src, scale);
+        }
+        cache[fp4_scales_f<F>(slot, head) + group] = scale;
+    }
+}
+
 // The 32 elements of a 16-byte chunk times their two groups' scales, as F32.
 __device__ __forceinline__ void unpack_fp4x32(uint4 raw, uint8_t s0, uint8_t s1, float (&v)[32]) {
     const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
@@ -605,24 +684,15 @@ struct IsFp4Mma<Fp4G32MmaFormat> {
 
 // Streaming L2 eviction policy: KV cache slabs read once per step should evict first so
 // they do not displace reusable weights and activations from L2.
-__device__ __forceinline__ uint64_t l2_evict_first() {
-    uint64_t policy;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    return policy;
-}
+__device__ __forceinline__ uint64_t l2_evict_first() { return siphon_ptx::evict_first_policy(); }
 
-// Copies 4 bytes from global to shared memory without blocking, or writes 4 zero bytes
-// when `valid` is false.
+// Copies 4/8/16 bytes from global to shared memory without blocking, or zero-fills when invalid.
 __device__ __forceinline__ void copy_async4(void* dst, const void* src, bool valid) {
-    const auto shared = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(shared), "l"(src), "r"(valid ? 4 : 0));
+    siphon_ptx::cp_async4_ca_zfill(siphon_ptx::smem_addr(dst), src, valid ? 4 : 0);
 }
 
-// Copies 8 bytes from global to shared memory without blocking, or writes 8 zero bytes
-// when `valid` is false.
 __device__ __forceinline__ void copy_async8(void* dst, const void* src, bool valid) {
-    const auto shared = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(shared), "l"(src), "r"(valid ? 8 : 0));
+    siphon_ptx::cp_async8_ca_zfill(dst, src, valid ? 8 : 0);
 }
 
 template <int kBytes>
@@ -641,26 +711,16 @@ __device__ __forceinline__ unsigned atomic_add_acq_rel(unsigned* p, unsigned v) 
     return old;
 }
 
-// Copies 16 bytes from global to shared memory without blocking, or writes 16
-// zero bytes when `valid` is false.
 __device__ __forceinline__ void copy_async16(void* dst, const void* src, bool valid) {
-    const auto shared = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(shared), "l"(src), "r"(valid ? 16 : 0));
+    siphon_ptx::cp_async16_cg_zfill(siphon_ptx::smem_addr(dst), src, valid ? 16 : 0);
 }
 
 __device__ __forceinline__ void copy_async16_evict(void* dst, const void* src, bool valid, uint64_t policy) {
-    const auto shared = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;" ::"r"(shared), "l"(src),
-                 "r"(valid ? 16 : 0), "l"(policy));
+    siphon_ptx::cp_async16_cg_evict_zfill(siphon_ptx::smem_addr(dst), src, valid ? 16 : 0, policy);
 }
 
-__device__ __forceinline__ void copy_async_commit() {
-    asm volatile("cp.async.commit_group;");
-}
-
-__device__ __forceinline__ void copy_async_wait_all() {
-    asm volatile("cp.async.wait_group 0;" ::: "memory");
-}
+__device__ __forceinline__ void copy_async_commit() { siphon_ptx::cp_async_commit(); }
+__device__ __forceinline__ void copy_async_wait_all() { siphon_ptx::cp_async_wait<0>(); }
 
 #if SIPHON_SM89
 __device__ __forceinline__ void decode_mma_f16(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -672,9 +732,7 @@ __device__ __forceinline__ void decode_mma_f16(float (&c)[4], uint32_t a0, uint3
 }
 #endif
 
-__device__ __forceinline__ void copy_async_wait_one() {
-    asm volatile("cp.async.wait_group 1;" ::: "memory");
-}
+__device__ __forceinline__ void copy_async_wait_one() { siphon_ptx::cp_async_wait<1>(); }
 
 template <class F>
 struct alignas(16) DecodeShared {
@@ -824,25 +882,18 @@ constexpr float kPScaleLog2 = 15.f;
 constexpr float kPScale = 32768.f;
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* p) {
-    const auto a = static_cast<unsigned>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(a));
+    siphon_ptx::ldmatrix_x4(r, siphon_ptx::smem_addr(p));
 }
 
 __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* p) {
-    const auto a = static_cast<unsigned>(__cvta_generic_to_shared(p));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(a));
+                 : "r"(siphon_ptx::smem_addr(p)));
 }
 
 // c += a b for a 16x16 BF16 A fragment, a 16x8 BF16 B fragment and F32 c.
 __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
-        "{%0, %1, %2, %3};"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    siphon_ptx::mma_bf16_m16n8k16(c, a[0], a[1], a[2], a[3], b0, b1);
 }
 
 // 2^x, flushing subnormal results to zero; -inf gives 0.
@@ -884,8 +935,7 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t pair) {
 
 // Two E4M3 values (first in the low byte) as an F16 pair, exact.
 __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3);
-    return uint32_t(h.x) | uint32_t(h.y) << 16;
+    return siphon_quant::e4m3x2_to_f16x2(pair);
 }
 
 }  // namespace

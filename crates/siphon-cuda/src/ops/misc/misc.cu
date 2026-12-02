@@ -12,9 +12,14 @@
 
 #include "cluster_sm89.cuh"
 #include "pdl.cuh"
+#include "ptx_common.cuh"
+#include "quant_common.cuh"
 #include "quant_epilogue.cuh"
 
 namespace {
+
+using siphon_ptx::argmax_better;
+using siphon_quant::e4m3x2_to_float2;
 
 constexpr int kArgmaxThreads = 1024;
 constexpr int kArgmaxWideThreads = 256;
@@ -43,16 +48,6 @@ __device__ __forceinline__ float fmul(float a, float b) {
     return r;
 }
 #endif
-
-// True if (a, ia) should be the argmax over (b, ib).
-__device__ __forceinline__ bool argmax_better(float a, int ia, float b, int ib) {
-    const bool a_nan = isnan(a);
-    const bool b_nan = isnan(b);
-    if (a_nan || b_nan) {
-        return a_nan && (!b_nan || ia < ib);
-    }
-    return a > b || (a == b && ia < ib);
-}
 
 }  // namespace
 
@@ -352,12 +347,6 @@ struct GateWeights {
     const Elem* gain;
     const float* gain_scale;
 };
-
-// Two E4M3 values, widened exactly through F16.
-__device__ __forceinline__ float2 e4m3x2_to_float2(uint32_t pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3);
-    return __half22float2(__half2(h));
-}
 
 // 8 down weights of one (row, chunk) item: a uint4 of BF16 or a uint2 of E4M3.
 template <bool kFp8>
@@ -2497,23 +2486,18 @@ struct GateRowsArgs {
 static_assert(sizeof(Gate) == 104, "scripts/pdl_audit.py names the fields by offset");
 
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3);
-    const uint32_t u = uint32_t(h.x) | (uint32_t(h.y) << 16);
-    uint32_t r = ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-    __nv_bfloat162 v = *reinterpret_cast<__nv_bfloat162*>(&r);
-    v = __hmul2(v, __floats2bfloat162_rn(0x1p112f, 0x1p112f));
-    return *reinterpret_cast<uint32_t*>(&v);
+    return siphon_quant::e4m3x2_to_bf16x2(pair);
 }
 
 __device__ __forceinline__ void copy16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(gate_smem_addr(dst)), "l"(src) : "memory");
+    siphon_ptx::cp_async16_cg(dst, src);
 }
 
-__device__ __forceinline__ void commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void commit() { siphon_ptx::cp_async_commit(); }
 
 template <int N>
 __device__ __forceinline__ void wait_copies() {
-    asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+    siphon_ptx::cp_async_wait<N>();
 }
 
 // linear_rows.cu's slot layout.
@@ -2550,6 +2534,16 @@ constexpr size_t smem_bytes() {
     return size_t(kUnitsPerBlock) * kMaxStages<kFp8> * kSlotVecs * 16 + 2 * size_t(kCols) * kGateRank * 2;
 }
 
+// Shared mailbox layout for both `run` (BF16) and `run_fp8_reg` (FP8): placing `arrived`
+// first keeps the barrier offsets identical in `gate_rows_mail` on `!SIPHON_CLUSTER16`
+// builds so one kernel's data payload can never alias the other kernel's barrier words.
+struct MailSmem {
+    __align__(16) uint64_t arrived[3];                            // 24 B (padded to 32 B)
+    __align__(16) float parts[kSplits][kOwnedRows][kMaxRows];     // 1024 B
+    __align__(16) __nv_bfloat16 down_t[kGateRank][kMaxRows];      // 1024 B
+    __align__(16) float ss_cluster[kGateCluster][kMaxRows];       // 512 B
+};
+
 template <bool kFp8>
 __device__ __forceinline__ void run(const GateRowsArgs& a, uint4* ring) {
     constexpr int kBytes = kFp8 ? 1 : 2;
@@ -2558,12 +2552,12 @@ __device__ __forceinline__ void run(const GateRowsArgs& a, uint4* ring) {
     constexpr int kMS = kMaxStages<kFp8>;
     // Input vectors per lane per stage: one per BF16 chunk, two per FP8 chunk.
     constexpr int kXVecs = kChunks / 4 * (kFp8 ? 2 : 1);
-    __shared__ __align__(16) float parts[kSplits][kOwnedRows][kMaxRows];
-    // The BF16 down projection, [rank][row].
-    __shared__ __align__(16) __nv_bfloat16 down_t[kGateRank][kMaxRows];
+    __shared__ MailSmem mail;
     __shared__ __align__(16) __nv_bfloat16 owned[kOwnedRows][kMaxRows];
     __shared__ float vw[kNormVirtualWarps];
-    __shared__ __align__(8) uint64_t arrived[2];
+    auto& parts = mail.parts;
+    auto& down_t = mail.down_t;
+    auto& arrived = mail.arrived;
 
     const int gate = blockIdx.y;
     const int t = threadIdx.x;
@@ -2923,12 +2917,6 @@ __device__ __forceinline__ void run_fp8_reg(const GateRowsArgs& a, uint4* ring) 
     constexpr int kS = kStagesPerRow<true>;  // 18
     constexpr int kMS = kMaxStages<true>;    // 3
     constexpr int kXVecs = kChunks / 4 * 2;  // 8
-    struct MailSmem {
-        __align__(16) float parts[kSplits][kOwnedRows][kMaxRows];    // 1024 B
-        __align__(16) __nv_bfloat16 down_t[kGateRank][kMaxRows];     // 1024 B
-        __align__(16) float ss_cluster[kGateCluster][kMaxRows];      // 512 B
-        __align__(8) uint64_t arrived[3];                            // 24 B
-    };
     __shared__ MailSmem mail;
     __shared__ __align__(16) __nv_bfloat16 owned[kOwnedRows][kMaxRows];  // 64 B
     __shared__ float ss_warp[kGateWarps][kMaxRows];                      // 288 B

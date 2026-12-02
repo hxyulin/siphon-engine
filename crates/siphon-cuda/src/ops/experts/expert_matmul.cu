@@ -38,9 +38,37 @@
 #include "mlx_ops.cuh"
 #include "arch.cuh"
 #include "mxfp8.cuh"
+#include "ptx_common.cuh"
+#include "quant_common.cuh"
 #include "quant_epilogue.cuh"
 
 namespace {
+
+using siphon_ptx::cp_async16_cg_evict_zfill;
+using siphon_ptx::cp_async16_cg_zfill;
+using siphon_ptx::cp_async_commit;
+using siphon_ptx::cp_async_wait;
+using siphon_ptx::evict_first_policy;
+using siphon_ptx::ldmatrix_x4;
+using siphon_ptx::mma_bf16_m16n8k16;
+using siphon_ptx::smem_addr;
+using siphon_ptx::TensorMap;
+#if !SIPHON_SM89
+using siphon_ptx::mbar_arrive_expect_tx;
+using siphon_ptx::mbar_init;
+using siphon_ptx::mbar_wait;
+using siphon_ptx::tma_load_2d;
+#endif
+using siphon_quant::cvt_e2m1x2_val;
+using siphon_quant::e4m3_scale_field;
+using siphon_quant::e4m3x2_to_float2;
+using siphon_quant::prmt_b32;
+using siphon_quant::quantize_row_nvfp4;
+#if SIPHON_SM89
+using siphon_quant::sm89_decode_e2m1x8;
+using siphon_quant::sm89_fp4_table_entry;
+using siphon_quant::sm89_mma_fp8_f16_fma;
+#endif
 
 constexpr int kSlots = 8;
 // Output columns (weight rows) per CTA, 16 per warp.
@@ -62,10 +90,6 @@ constexpr int kGroupRounds = kMaxPairs / kGroupThreads;
 // `F8E4M3_MAX * F4E2M1_MAX`, as in experts.cu.
 constexpr float kNvfp4ScaleEnc = 448.f * 6.f;
 
-__device__ uint32_t smem_addr(const void* p) {
-    return uint32_t(__cvta_generic_to_shared(p));
-}
-
 // Copies 4 or 8 bytes.
 template <int kBytes>
 __device__ void cp_async_small(void* dst, const void* src) {
@@ -75,8 +99,7 @@ __device__ void cp_async_small(void* dst, const void* src) {
 
 // Copies `src_bytes` (0 or 16) and zero-fills the rest of 16 bytes.
 __device__ void cp_async16(void* dst, const void* src, int src_bytes) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem_addr(dst)), "l"(src),
-                 "r"(src_bytes));
+    cp_async16_cg_zfill(smem_addr(dst), src, src_bytes);
 }
 
 #if SIPHON_SM89
@@ -84,53 +107,11 @@ __device__ __forceinline__ void cp_async16_l2_128b(void* dst, const void* src, i
     asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;" ::"r"(smem_addr(dst)),
                  "l"(src), "r"(src_bytes));
 }
-#endif
 
-// 128-byte opaque CUtensorMap matching CUDA driver ABI (`alignas(128)`).
-struct alignas(128) TensorMap {
-    uint64_t opaque[16];
-};
-
-#if !SIPHON_SM89
-__device__ __forceinline__ void mbar_init(uint32_t bar, uint32_t count) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(bar), "r"(count) : "memory");
-}
-
-__device__ __forceinline__ void mbar_arrive_expect_tx(uint32_t bar, uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;" ::"r"(bar),
-                 "r"(bytes)
-                 : "memory");
-}
-
-__device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
-    asm volatile(
-        "{\n.reg .pred p;\n"
-        "wait_w_%=:\n"
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n"
-        "@!p bra wait_w_%=;\n}" ::"r"(bar),
-        "r"(parity)
-        : "memory");
-}
-
-__device__ __forceinline__ void tma_load_2d(uint32_t dst_smem, const TensorMap* tmap, int32_t c0,
-                                            int32_t c1, uint32_t bar_smem) {
-    asm volatile(
-        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
-        "[%0], [%1, {%2, %3}], [%4];" ::"r"(dst_smem),
-        "l"(tmap), "r"(c0), "r"(c1), "r"(bar_smem)
-        : "memory");
-}
-#endif
-
-#if SIPHON_SM89
 // Copies `src_bytes` (0 or 16) with L2 `evict_first` cache policy for single-tile experts
 // on Ada so streaming weights do not pollute L2.
 __device__ __forceinline__ void cp_async16_evict_first(void* dst, const void* src, int src_bytes) {
-    uint64_t policy;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;" ::"r"(
-                     smem_addr(dst)),
-                 "l"(src), "r"(src_bytes), "l"(policy));
+    cp_async16_cg_evict_zfill(smem_addr(dst), src, src_bytes, evict_first_policy());
 }
 #endif
 
@@ -145,15 +126,6 @@ __device__ void prefetch_l2_bulk(const void* src, uint32_t bytes) {
 #else
     asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"(bytes) : "memory");
 #endif
-}
-
-__device__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;");
-}
-
-template <int kPending>
-__device__ void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;" ::"n"(kPending));
 }
 
 __device__ uint32_t pack_bf16x2(float2 v) {
@@ -179,8 +151,7 @@ __device__ uint32_t decode_e2m1x2(uint32_t byte, __half2 scale) {
 
 // Two E4M3 values (low byte first) times an E8M0 scale, as BF16x2.
 __device__ uint32_t decode_e4m3x2(uint32_t bytes, float scale) {
-    const float2 w =
-        __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(uint16_t(bytes), __NV_E4M3)));
+    const float2 w = e4m3x2_to_float2(bytes);
     return pack_bf16x2(make_float2(w.x * scale, w.y * scale));
 }
 
@@ -191,10 +162,7 @@ __device__ float e8m0(uint32_t bits) {
 }
 
 __device__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
-        "{%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    mma_bf16_m16n8k16(c, a[0], a[1], a[2], a[3], b0, b1);
 }
 
 // Inclusive sum over the block's threads, for `kGroupThreads` threads.
@@ -376,23 +344,9 @@ __device__ __forceinline__ float fast_softcapped_swiglu_f32(float gate, float up
 }
 
 // Packs two F32 values to one E2M1 byte (`lo` in low nibble) and returns both
-// dequantized F32 values via `cvt.rn.f16x2.e2m1x2` for fast Four-Over-Six MAE selection.
+// dequantized F32 values for fast Four-Over-Six MAE selection.
 __device__ __forceinline__ uint32_t pack_e2m1x2_dq(float lo, float hi, float& lo_dq, float& hi_dq) {
-    uint32_t byte;
-    uint32_t halves;
-#if SIPHON_SM89
-    __trap();
-    byte = halves = 0u;
-#else
-    asm("{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, %3, %2; cvt.u32.u8 %0, b; "
-        "cvt.rn.f16x2.e2m1x2 %1, b; }"
-        : "=r"(byte), "=r"(halves)
-        : "f"(lo), "f"(hi));
-#endif
-    const __half2 h = *reinterpret_cast<const __half2*>(&halves);
-    lo_dq = __low2float(h);
-    hi_dq = __high2float(h);
-    return byte;
+    return cvt_e2m1x2_val(lo, hi, lo_dq, hi_dq);
 }
 
 // Fused softcapped SwiGLU + activation quantization epilogue from BF16 `staged`
@@ -959,118 +913,7 @@ __device__ void expert_gemm(const __nv_bfloat16* __restrict__ x, const uint8_t* 
 //
 // Values and scales are stored per row in natural order: k / 2 (NVFP4) or k
 // (MXFP8) value bytes, and k / 16 E4M3 or k / 32 UE8M0 scale bytes.
-
-constexpr float kFp32Max = 3.4028234663852886e38f;
-
-__device__ float e4m3_round(float x) {
-    const __nv_fp8_e4m3 q(x);  // cvt.rn.satfinite
-    return float(q);
-}
-
-// Two values rounded to E2M1 (cvt.rn.satfinite): the byte (`lo` in the low
-// nibble) and both rounded values.
-__device__ uint32_t e2m1x2(float lo, float hi, float& lo_value, float& hi_value) {
-    uint32_t byte;
-    uint32_t halves;
-#if SIPHON_SM89
-    __trap();
-    byte = halves = 0;
-#else
-    asm("{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, %3, %2; cvt.u32.u8 %0, b; "
-        "cvt.rn.f16x2.e2m1x2 %1, b; }"
-        : "=r"(byte), "=r"(halves)
-        : "f"(lo), "f"(hi));
-#endif
-    const __half2 h = *reinterpret_cast<const __half2*>(&halves);
-    lo_value = __low2float(h);
-    hi_value = __high2float(h);
-    return byte;
-}
-
-// One NVFP4 block candidate with block scale `scale` (an E4M3 value) and
-// `inverse`: its 8 bytes, and its error summed pairwise as vLLM's
-// `_block_error` does.
-__device__ float fp4_candidate(const float (&x)[16], float scale, float inverse, float outer,
-                               uint2& packed) {
-    float error[16];
-    uint32_t bytes[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        float lo, hi;
-        bytes[i] = e2m1x2(__fmul_rn(x[2 * i], inverse), __fmul_rn(x[2 * i + 1], inverse), lo, hi);
-        error[2 * i] = fabsf(__fsub_rn(__fmul_rn(__fmul_rn(lo, scale), outer), x[2 * i]));
-        error[2 * i + 1] = fabsf(__fsub_rn(__fmul_rn(__fmul_rn(hi, scale), outer), x[2 * i + 1]));
-    }
-    packed.x = bytes[0] | bytes[1] << 8 | bytes[2] << 16 | bytes[3] << 24;
-    packed.y = bytes[4] | bytes[5] << 8 | bytes[6] << 16 | bytes[7] << 24;
-#pragma unroll
-    for (int width = 8; width >= 1; width /= 2) {
-#pragma unroll
-        for (int i = 0; i < width; ++i) {
-            error[i] = __fadd_rn(error[2 * i], error[2 * i + 1]);
-        }
-    }
-    return error[0];
-}
-
-// Max |x| over a warp's row, every lane taking blocks of `kBlock` values.
-template <int kBlock>
-__device__ float row_amax(const __nv_bfloat16* row, int k) {
-    float amax = 0.f;
-    for (int b = threadIdx.x % 32; b < k / kBlock; b += 32) {
-#pragma unroll
-        for (int i = 0; i < kBlock; i += 8) {
-            float x[8];
-            load8(row + b * kBlock + i, x);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                amax = fmaxf(amax, fabsf(x[j]));
-            }
-        }
-    }
-#pragma unroll
-    for (int offset = 16; offset > 0; offset /= 2) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
-    }
-    return amax;
-}
-
-// NVFP4: one warp per row.
-__device__ void quantize_row_nvfp4(const __nv_bfloat16* __restrict__ row, int k,
-                                   uint8_t* __restrict__ values, uint8_t* __restrict__ scales,
-                                   float* __restrict__ outer) {
-    const float amax = row_amax<16>(row, k);
-    const float encoder = fminf(__fdiv_rn(1536.f, amax), kFp32Max);
-    const float decoder = __fdiv_rn(1.f, encoder);
-    const float outer_scale = __fmul_rn(amax, 1.f / 1536.f);
-    if (threadIdx.x % 32 == 0) {
-        *outer = outer_scale;
-    }
-    const float encoder6 = __fmul_rn(encoder, 1.f / 6.f);
-    const float encoder4 = __fmul_rn(encoder, 0.25f);
-    for (int b = threadIdx.x % 32; b < k / 16; b += 32) {
-        float x[16];
-        load8(row + b * 16, x);
-        load8(row + b * 16 + 8, x + 8);
-        float block_max = 0.f;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            block_max = fmaxf(block_max, fabsf(x[i]));
-        }
-        const float scale6 = e4m3_round(fminf(__fmul_rn(block_max, encoder6), 448.f));
-        const float scale4 = e4m3_round(fminf(__fmul_rn(block_max, encoder4), 448.f));
-        const float inverse6 = fminf(__fdiv_rn(1.f, __fmul_rn(scale6, decoder)), kFp32Max);
-        const float inverse4 = fminf(__fdiv_rn(1.f, __fmul_rn(scale4, decoder)), kFp32Max);
-        uint2 packed6, packed4;
-        const float error6 = fp4_candidate(x, scale6, inverse6, outer_scale, packed6);
-        const float error4 = fp4_candidate(x, scale4, inverse4, outer_scale, packed4);
-        const bool choose4 = error4 < error6;
-        const uint2 packed = choose4 ? packed4 : packed6;
-        const __nv_fp8_e4m3 scale(choose4 ? scale4 : scale6);
-        scales[b] = scale.__x;
-        *reinterpret_cast<uint2*>(values + b * 8) = packed;
-    }
-}
+// Four-Over-Six MAE row quantization is shared in `quant_common.cuh` (`quantize_row_nvfp4<false>`).
 
 // The quantized GEMM, structured like CUTLASS's sm_120 grouped block-scaled
 // GEMM: tiles of 128 pairs by 128 output columns, so that an expert's weights
@@ -1126,12 +969,6 @@ __device__ __forceinline__ int q_offset(int row, int u) {
     return row * kQRowBytes + ((u ^ (row >> 1 & 3)) << 4);
 }
 
-__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(addr));
-}
-
 // Block-scaled FP4 and FP8 MMAs with F32 accumulation (sm_120a), and unscaled
 // FP8 MMA (`m16n8k32.row.col.f32.e4m3.e4m3.f32`, 330 TFLOP/s) for Ada `sm_89`.
 // Lanes t = 0 and 1 of each quad pass the A scales of rows g and g + 8. The B
@@ -1155,18 +992,7 @@ __device__ __forceinline__ void mma_fp8_fma_sm89(float (&c)[4], const uint32_t (
 
 __device__ __forceinline__ void mma_fp8_f16_fma_sm89(float (&c)[4], const uint32_t (&a)[4],
                                                      uint32_t b0, uint32_t b1, float s0, float s1) {
-    uint32_t h0, h1;
-    const uint32_t zero = 0u;
-    asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
-        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%8};"
-        : "=r"(h0), "=r"(h1)
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(zero));
-    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
-    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
-    c[0] = __fmaf_rn(f0.x, s0, c[0]);
-    c[1] = __fmaf_rn(f0.y, s0, c[1]);
-    c[2] = __fmaf_rn(f1.x, s1, c[2]);
-    c[3] = __fmaf_rn(f1.y, s1, c[3]);
+    sm89_mma_fp8_f16_fma(c, a, b0, b1, s0, s1);
 }
 
 __device__ __forceinline__ void mma_fp8_f16_init_sm89(uint32_t& h0, uint32_t& h1,
@@ -1809,9 +1635,7 @@ __device__ __forceinline__ int q8_input_offset(int pair, int u) {
 }
 
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t selector) {
-    uint32_t d;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(selector));
-    return d;
+    return prmt_b32(a, b, selector);
 }
 
 // The decode table entry of significand M and gap d, as thread `M (kQ8MaxSpread
@@ -1822,9 +1646,9 @@ __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t select
 // d up to kQ8MaxSpread when M is 8 or more (a normal scale).
 template <bool kScale4 = false>
 __device__ void q8_table_entry(uint8_t* entry, int index) {
-    const float magnitudes[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
 #if SIPHON_SM89
     if constexpr (kScale4) {
+        const float magnitudes[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
         // Constant per-row scale_base path: gap in {0, 1, 2}, indexed as (d << 4) | m.
         // Scaled by 1/16 (|w| <= 22.5) so 2 K=32 steps (K=64 = 1 stage) stay
         // <= 63,360 < 65,504 in f16-acc FP8 MMA without per-step scaling.
@@ -1836,42 +1660,32 @@ __device__ void q8_table_entry(uint8_t* entry, int index) {
             entry[v] = __nv_fp8_e4m3(w).__x;
         }
         return;
+    } else {
+        sm89_fp4_table_entry(entry, index);
+        return;
     }
-#endif
+#else
+    const float magnitudes[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
     const int m = index / (kQ8MaxSpread + 1);
     const int d = index % (kQ8MaxSpread + 1);
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
-#if SIPHON_SM89
-        // Single-pass rounded E4M3 weight scaled by 1/8 (|w| <= 45.0) so
-        // 32 * |w| * |b| <= 32 * 45 * 44 = 63,360 < 65,504 (overflow-proof
-        // for Ada's 660 TFLOP/s f16-acc FP8 MMA).
-        const float w = magnitudes[v] * float(m) * exp2f(float(-1 - d));
-        entry[v] = __nv_fp8_e4m3(w).__x;
-#else
         const float w = magnitudes[v] * float(m) * exp2f(float(2 - d));
         // Truncated to 3 mantissa bits.
         const float hi = __uint_as_float(__float_as_uint(w) & 0xfff00000u);
         entry[v] = __nv_fp8_e4m3(hi).__x;
         entry[8 + v] = __nv_fp8_e4m3((w - hi) * 16.f).__x;
-#endif
     }
+#endif
 }
 
 // E4M3 exponent field of a scale byte, a subnormal taking field 1.
-__device__ __forceinline__ uint32_t scale_field(uint32_t byte) {
-    return max((byte & 0x7fu) >> 3, 1u);
-}
+__device__ __forceinline__ uint32_t scale_field(uint32_t byte) { return e4m3_scale_field(byte); }
 
 #if SIPHON_SM89
 // Single-pass E2M1x8 -> rounded E4M3x8 decode through the 8-byte table entry ({rn0, rn1}).
 __device__ __forceinline__ void decode_e2m1x8_sm89(uint32_t x, uint2 entry, uint32_t (&rn)[2]) {
-    const uint32_t magnitude = x & 0x77777777u;
-    const uint32_t up = x << 4;
-    const uint32_t sign0 = prmt(up, x, 0xd9c8u) & 0x80808080u;
-    const uint32_t sign1 = prmt(up, x, 0xfbeau) & 0x80808080u;
-    rn[0] = prmt(entry.x, entry.y, magnitude) | sign0;
-    rn[1] = prmt(entry.x, entry.y, magnitude >> 16) | sign1;
+    sm89_decode_e2m1x8(x, entry, rn);
 }
 #else
 // The 8 E2M1 weights of one lane's row (a word, low nibble first) through the
@@ -2710,8 +2524,8 @@ extern "C" __global__ void __launch_bounds__(256)
                         float* __restrict__ outer) {
     const int row = blockIdx.x * 8 + threadIdx.x / 32;
     if (row < rows) {
-        quantize_row_nvfp4(x + size_t(row) * k, k, values + size_t(row) * (k / 2),
-                           scales + size_t(row) * (k / 16), outer + row);
+        quantize_row_nvfp4<false>(x + size_t(row) * k, k, values + size_t(row) * (k / 2),
+                                  scales + size_t(row) * (k / 16), outer + row);
     }
 }
 

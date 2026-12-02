@@ -301,11 +301,13 @@ fn moe_router_rows_matches_single_row() -> anyhow::Result<()> {
     let weights = stream.clone_dtoh(&weights)?;
     for (row, (logits_want, indices_want, weights_want)) in want.iter().enumerate() {
         let label = format!("row {row}");
+        // `moe_router_step` sums across 16 cluster ranks while `moe_router_rows` sums within
+        // one block, so F32 logits differ by ~1.5e-5 on scale-4 inputs.
         assert_f32_within(
             &format!("{label}: logits"),
             &logits[row * EXPERTS..(row + 1) * EXPERTS],
             logits_want,
-            1e-5,
+            3e-5,
         );
         let range = row * TOP_K..(row + 1) * TOP_K;
         let got = pairs_by_expert(&indices[range.clone()], &weights[range]);

@@ -6070,27 +6070,19 @@ impl Ctx {
             }),
             batch,
         };
-        let nvfp4_group32 = match state.kv.format() {
-            attention::KvFormat::Nvfp4 => Some(false),
-            attention::KvFormat::Nvfp4G32 => Some(true),
-            _ => None,
-        };
-        let fused_kv_round_mode = if tree.is_none() && batch.is_none() && step {
-            match nvfp4_group32 {
-                Some(false) => 1,
-                Some(true) => 4,
-                None => 0,
-            }
-        } else {
-            0
+        let fused_kv_round_mode = match state.kv.format() {
+            attention::KvFormat::Nvfp4 => 1,
+            attention::KvFormat::Nvfp4G32 => 4,
+            _ => 0,
         };
         if let Some(tv) = &tree {
-            self.kernels.norm.attention_post_rows_tree(
+            self.kernels.norm.attention_post_rows_tree_rounded(
                 &self.stream,
                 post_args,
                 tv.conv_anc,
                 tv.depth,
                 m,
+                fused_kv_round_mode,
             )?;
         } else {
             self.kernels.norm.attention_post_rows_rounded(
@@ -6124,18 +6116,6 @@ impl Ctx {
                 &rows(&t.r, m, rel_dims),
                 &a.rel_table,
                 &mut rows_mut(&mut t.bias, m, heads * cfg.rel_extent),
-            )?;
-        }
-
-        if fused_kv_round_mode == 0
-            && let Some(group32) = nvfp4_group32
-        {
-            self.kernels.attention.round_rows(
-                &self.stream,
-                &mut rows_mut(&mut t.k, m, kv_dims),
-                &mut rows_mut(&mut t.v, m, kv_dims),
-                m,
-                group32,
             )?;
         }
         if let Some(batch) = batch {
@@ -7576,7 +7556,12 @@ impl Ctx {
                     v_static,
                 },
             };
-            self.kernels.norm.attention_post_rows_packed(
+            let packed_kv_round_mode = match slice_visits[0][index].kv.format() {
+                attention::KvFormat::Nvfp4 => 1,
+                attention::KvFormat::Nvfp4G32 => 4,
+                _ => 0,
+            };
+            self.kernels.norm.attention_post_rows_packed_rounded(
                 &self.stream,
                 AttentionPostRowsPacked {
                     k_raw: rows(&attn.k_raw, m, kv_dims),
@@ -7599,6 +7584,7 @@ impl Ctx {
                     packed: &packed_rows,
                 },
                 m,
+                packed_kv_round_mode,
             )?;
             // Shift K/V conv states immediately before Phase B2/C2 overwrites arena `k_raw`/`v_raw`.
             self.kernels.conv.shift_visit_states_packed(
@@ -7614,7 +7600,7 @@ impl Ctx {
             )?;
         }
 
-        // 3. Relative bias and optional KV rounding once across all `m` rows.
+        // 3. Relative bias once across all `m` rows (KV rounding is fused into attention_post).
         // Single-slice multi-row packed prefill uses the same fused relative-bias attention
         // path as `prefill_slot`, keeping it bit-for-bit identical and skipping the bias buffer.
         // Multi-slice packed prefill lazily allocates `packed.bias` (`p.rows * bias_w`).
@@ -7645,19 +7631,6 @@ impl Ctx {
                 &rows(&attn.r, m, rel_dims),
                 &attn_w.rel_table,
                 &mut rows_mut(packed_bias, m, bias_w),
-            )?;
-        }
-        if let Some(group32) = match slice_visits[0][index].kv.format() {
-            attention::KvFormat::Nvfp4 => Some(false),
-            attention::KvFormat::Nvfp4G32 => Some(true),
-            _ => None,
-        } {
-            self.kernels.attention.round_rows(
-                &self.stream,
-                &mut rows_mut(&mut attn.k, m, kv_dims),
-                &mut rows_mut(&mut attn.v, m, kv_dims),
-                m,
-                group32,
             )?;
         }
 
@@ -8305,6 +8278,11 @@ impl Ctx {
                 .context("the batch buffers are missing")?
                 .rows(index, batch_rows);
             let like_state = &slice_visits[0][index];
+            let mixed_kv_round_mode = match like_state.kv.format() {
+                attention::KvFormat::Nvfp4 => 1,
+                attention::KvFormat::Nvfp4G32 => 4,
+                _ => 0,
+            };
             let conv = match &attn_w.kv_conv {
                 KvConv::Static { k, v } => KvConvWeights::Static { k, v },
                 KvConv::Dynamic {
@@ -8316,7 +8294,7 @@ impl Ctx {
                     v_static,
                 },
             };
-            self.kernels.norm.attention_post_rows(
+            self.kernels.norm.attention_post_rows_rounded(
                 &self.stream,
                 AttentionPostRows {
                     k_raw: attn.k_raw.slice(..batch_rows * kv_dims),
@@ -8344,6 +8322,7 @@ impl Ctx {
                     batch: Some(&batch_rows_ref),
                 },
                 batch_rows,
+                mixed_kv_round_mode,
             )?;
             // Preserve rows `0..batch_rows` of `k_raw`/`v_raw` in persistent `batch_p` for Step 8a
             // before Phase B2/C2 overwrites arena `p.attention.{k_raw, v_raw}`.
@@ -8372,7 +8351,12 @@ impl Ctx {
                     v_static,
                 },
             };
-            self.kernels.norm.attention_post_rows(
+            let slice_kv_round_mode = match state.kv.format() {
+                attention::KvFormat::Nvfp4 => 1,
+                attention::KvFormat::Nvfp4G32 => 4,
+                _ => 0,
+            };
+            self.kernels.norm.attention_post_rows_rounded(
                 &self.stream,
                 AttentionPostRows {
                     k_raw: attn.k_raw.slice(off * kv_dims..(off + len) * kv_dims),
@@ -8400,6 +8384,7 @@ impl Ctx {
                     batch: None,
                 },
                 len,
+                slice_kv_round_mode,
             )?;
             let [k_state, v_state, ..] = &mut state.conv;
             self.kernels.conv.shift_state(
@@ -8418,28 +8403,15 @@ impl Ctx {
             )?;
         }
 
-        // 3. Relative bias for `0..batch_rows` (into `batch_p.attention.bias`) and optional KV
-        //    rounding across all `m` rows. Piggybacked prefill slices (`len > 1`) fuse relative
-        //    bias directly inside `prefill_attention_fused_bias`.
+        // 3. Relative bias for `0..batch_rows` (into `batch_p.attention.bias`). KV rounding is
+        //    fused into attention_post above, and piggybacked prefill slices (`len > 1`) fuse
+        //    relative bias directly inside `prefill_attention_fused_bias`.
         self.kernels.attention.relative_bias_rows(
             &self.stream,
             &attn.r.slice(..batch_rows * rel_dims),
             &attn_w.rel_table,
             &mut batch_p.attention.bias.slice_mut(..batch_rows * bias_w),
         )?;
-        if let Some(group32) = match slice_visits[0][index].kv.format() {
-            attention::KvFormat::Nvfp4 => Some(false),
-            attention::KvFormat::Nvfp4G32 => Some(true),
-            _ => None,
-        } {
-            self.kernels.attention.round_rows(
-                &self.stream,
-                &mut rows_mut(&mut attn.k, m, kv_dims),
-                &mut rows_mut(&mut attn.v, m, kv_dims),
-                m,
-                group32,
-            )?;
-        }
 
         // 4a. Batched decode/verify attention over rows `0..batch_rows` in one launch
         //     (ungated so Step 5 gates all `m` rows uniformly).

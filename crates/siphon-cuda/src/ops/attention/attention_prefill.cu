@@ -84,6 +84,9 @@ namespace {
 constexpr int kPrefillKeys = 64;
 // Most blocks of M rows per KV head: 4096 rows of 3 heads in blocks of 128.
 constexpr int kPrefillMaxBlocks = 96;
+// Upper bound on sum_s ceil(row_len[s] * 3 / 128) across S <= 64 packed slices totaling
+// <= 4096 rows: at most 64 + 95 = 159 blocks, rounded up to 192 (6 blocks per warp-0 lane).
+constexpr int kPrefillPackedMaxBlocks = 192;
 // 64 consecutive distances span at most 9 aligned chunks of 8 bias values.
 constexpr int kBiasChunks = kPrefillKeys / 8 + 1;
 constexpr int kBiasStride = kBiasChunks * 8;
@@ -118,9 +121,7 @@ __device__ __forceinline__ int vt_offset(int row, int unit) {
 }
 
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t selector) {
-    uint32_t d;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(selector));
-    return d;
+    return siphon_quant::prmt_b32(a, b, selector);
 }
 
 __device__ __forceinline__ uint32_t f16x4_to_e4m3x4(uint32_t h0, uint32_t h1) {
@@ -219,15 +220,26 @@ __device__ __forceinline__ void e4m3x16_to_bf16(uint4 raw, uint4& lo, uint4& hi)
                     e4m3x2_to_bf16x2(raw.w & 0xffffu), e4m3x2_to_bf16x2(raw.w >> 16));
 }
 
-template <class F, int kWarps>
+// Loads 16 BF16 values from `src` and packs them into 16 E4M3 bytes.
+__device__ __forceinline__ uint4 pack_fp8_16(const __nv_bfloat16* src) {
+    float a[8], b[8];
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(src), a);
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(src + 8), b);
+    return make_uint4(pack_e4m3x4(a[0], a[1], a[2], a[3]), pack_e4m3x4(a[4], a[5], a[6], a[7]),
+                      pack_e4m3x4(b[0], b[1], b[2], b[3]), pack_e4m3x4(b[4], b[5], b[6], b[7]));
+}
+
+template <class F, int kWarps, bool kPacked = false>
 struct alignas(16) PrefillShared {
     static constexpr bool kFp8 = sizeof(typename F::Elem) == 1;
+    static constexpr bool kMma8 = IsFp8Mma<F>::value;
     static constexpr int kRows = 16 * kWarps;
+    static constexpr int kMaxBlocks = kPacked ? kPrefillPackedMaxBlocks : kPrefillMaxBlocks;
     // BF16 key and value tiles, [64, 128] swizzled: two stages; for Fp8Format /
     // Fp4Format one tile that each staged tile is decoded into.
     static constexpr int kStages = kFp8 ? 1 : 2;
-    static constexpr int kKTile = kPrefillKeys * kHeadDim;
-    static constexpr int kVTile = kPrefillKeys * kHeadDim;
+    static constexpr int kKTile = kMma8 ? kPrefillKeys * kHeadDim / 2 : kPrefillKeys * kHeadDim;
+    static constexpr int kVTile = kMma8 ? 16 : kPrefillKeys * kHeadDim;
     __nv_bfloat16 k[kStages][kKTile];
     __nv_bfloat16 v[kStages][kVTile];
     // Raw cache staging tiles: [64, 128] for E4M3, [64, 64+scales] for NVFP4 (stub
@@ -241,7 +253,8 @@ struct alignas(16) PrefillShared {
     // and reads only its own 16 rows.
     __nv_bfloat16 bias[kRows * kBiasStride];
     // tiles[b]: work items of all KV heads of the blocks of M rows before b.
-    unsigned tiles[kPrefillMaxBlocks + 1];
+    unsigned tiles[kMaxBlocks + 1];
+    uint16_t block_desc[kPacked ? kPrefillPackedMaxBlocks : 1];
     bool last;
 };
 
@@ -283,79 +296,109 @@ struct PrefillSegment {
     int kv_head;
 };
 
-template <class F, int kWarps>
-__device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_in,
-                                                  const __nv_bfloat16* v_in, const typename F::Elem* k_cache,
-                                                  const typename F::Elem* v_cache, const __nv_bfloat16* bias,
-                                                  const __nv_bfloat16* sinks, float* partials, unsigned* counters, __nv_bfloat16* out,
-                                                  const unsigned* start_ptr, unsigned rows, unsigned slots,
-                                                  unsigned window, unsigned extent, unsigned input_keys, float scale,
-                                                  const __nv_bfloat16* rel_table_t = nullptr) {
-    using Shared = PrefillShared<F, kWarps>;
+// Extended segment carrying packed-slice metadata for `prefill_attention_impl`.
+struct PrefillSliceSegment : PrefillSegment {
+    unsigned row_start;
+    unsigned rows;
+    unsigned start;
+    unsigned state_idx;
+    int gblock;
+};
+
+__device__ __forceinline__ PrefillRange prefill_range_of(unsigned kv_start, unsigned rows, unsigned window,
+                                                         unsigned input_keys, int block_m, int k_rows) {
+    PrefillRange r;
+    const unsigned total_m = rows * kGroup;
+    const unsigned cache_end = input_keys ? kv_start : kv_start + rows;
+    const unsigned m0 = unsigned(block_m) * unsigned(k_rows);
+    r.r_lo = m0 / kGroup;
+    r.r_hi = (min(m0 + unsigned(k_rows), total_m) - 1) / kGroup;
+    r.hi = kv_start + r.r_hi + 1;
+    r.lo = window != 0 && kv_start + r.r_lo + 1 > window ? kv_start + r.r_lo + 1 - window : 0;
+    r.a_end = min(r.hi, cache_end);
+    r.a_tiles = r.a_end > r.lo ? (r.a_end - r.lo + kPrefillKeys - 1) / kPrefillKeys : 0;
+    r.b_lo = max(r.lo, cache_end);
+    const unsigned b_tiles = r.hi > r.b_lo ? (r.hi - r.b_lo + kPrefillKeys - 1) / kPrefillKeys : 0;
+    r.tiles = r.a_tiles + b_tiles;
+    return r;
+}
+
+// Unified Stream-K Flash Prefill for both single-slice (`kPacked = false`) and ragged
+// multi-slice (`kPacked = true`). Sharing one core loop keeps BF16/FP8/FP4/FP4-G32
+// bit-exact between single-slice and packed prefill.
+template <class F, int kWarps, bool kPacked>
+__device__ __forceinline__ void prefill_attention_impl(
+    const __nv_bfloat16* q, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    const typename F::Elem* k_cache, const typename F::Elem* v_cache,
+    const unsigned long long* states, const PackedSlice* slices, const uint32_t* block_descs,
+    const __nv_bfloat16* bias, const __nv_bfloat16* sinks, float* partials, unsigned* counters,
+    __nv_bfloat16* out, const unsigned* start_ptr, unsigned rows_or_blocks, unsigned slots,
+    unsigned window, unsigned extent, unsigned input_keys, float scale,
+    const __nv_bfloat16* rel_table_t) {
+    using Shared = PrefillShared<F, kWarps, kPacked>;
     constexpr int kThreads = kWarps * 32;
     constexpr int kRows = Shared::kRows;
     constexpr bool kFp8 = Shared::kFp8;
-    constexpr float kPLog2 = kPScaleLog2;
-    constexpr float kP = kPScale;
+    constexpr bool kMma8 = Shared::kMma8;
+    constexpr float kPLog2 = kMma8 ? kPScaleLog2Fp8 : kPScaleLog2;
+    constexpr float kP = kMma8 ? kPScaleFp8 : kPScale;
     // Floats of one partial slot: [kWarps, 16 n-tiles, 32 lanes] float4 of
     // output fragments, then the max and the sum of each M row.
     constexpr int kSlot = kRows * (kHeadDim + 2);
     extern __shared__ __align__(16) unsigned char prefill_smem[];
     Shared& sm = *reinterpret_cast<Shared*>(prefill_smem);
 
-    const unsigned start = *start_ptr;
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
-    const unsigned total_m = rows * kGroup;
-    const int blocks_m = int((total_m + kRows - 1) / kRows);
-    const unsigned cache_end = input_keys ? start : start + rows;
+    const unsigned single_start = kPacked ? 0u : *start_ptr;
+    const unsigned single_rows = kPacked ? 0u : rows_or_blocks;
+    const int total_blocks = kPacked ? int(rows_or_blocks) : int((single_rows * kGroup + kRows - 1) / kRows);
+    const bool use_rel = !kPacked && (rel_table_t != nullptr);
 
-    auto range_of = [&](int block_m) {
-        PrefillRange r;
-        const unsigned m0 = block_m * kRows;
-        r.r_lo = m0 / kGroup;
-        r.r_hi = (min(m0 + kRows, total_m) - 1) / kGroup;
-        r.hi = start + r.r_hi + 1;
-        r.lo = window != 0 && start + r.r_lo + 1 > window ? start + r.r_lo + 1 - window : 0;
-        r.a_end = min(r.hi, cache_end);
-        r.a_tiles = r.a_end > r.lo ? (r.a_end - r.lo + kPrefillKeys - 1) / kPrefillKeys : 0;
-        r.b_lo = max(r.lo, cache_end);
-        const unsigned b_tiles = r.hi > r.b_lo ? (r.hi - r.b_lo + kPrefillKeys - 1) / kPrefillKeys : 0;
-        r.tiles = r.a_tiles + b_tiles;
-        return r;
-    };
-
-    // sm.tiles[b] holds prefix sum * kKvHeads of range_of(0..b-1).tiles (Stream-K).
-    // Lane l of warp 0 counts 4 blocks (4l..4l+3, covering up to 128 >= kPrefillMaxBlocks)
-    // and the warp scans.
+    // Warp 0 scans tile counts across all blocks (4/lane for single-slice <= 96, 6/lane for
+    // packed <= 192) into `sm.tiles` (and `sm.block_desc` for packed).
     if (warp == 0) {
-        unsigned c[4] = {0, 0, 0, 0};
+        constexpr int kPerLane = kPacked ? 6 : 4;
+        unsigned c[kPerLane];
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int b = 4 * lane + k;
-            if (b < blocks_m) {
-                c[k] = range_of(b).tiles * kKvHeads;
+        for (int k = 0; k < kPerLane; ++k) {
+            c[k] = 0;
+            const int b = kPerLane * lane + k;
+            if (b < total_blocks) {
+                if constexpr (kPacked) {
+                    const uint32_t desc = block_descs[b];
+                    sm.block_desc[b] = uint16_t(desc);
+                    const PackedSlice sl = slices[int(desc & 0xffu)];
+                    c[k] = prefill_range_of(sl.kv_start, sl.row_len, window, input_keys, int(desc >> 8), kRows).tiles *
+                           kKvHeads;
+                } else {
+                    c[k] = prefill_range_of(single_start, single_rows, window, input_keys, b, kRows).tiles * kKvHeads;
+                }
             }
         }
-        const unsigned sum4 = c[0] + c[1] + c[2] + c[3];
-        unsigned inclusive = sum4;
+        unsigned sum = 0;
+#pragma unroll
+        for (int k = 0; k < kPerLane; ++k) {
+            sum += c[k];
+        }
+        unsigned inclusive = sum;
 #pragma unroll
         for (int offset = 1; offset < 32; offset *= 2) {
             const unsigned v = __shfl_up_sync(0xffffffffu, inclusive, offset);
             inclusive += lane >= offset ? v : 0;
         }
-        const unsigned exclusive = inclusive - sum4;
-        const unsigned p[4] = {
-            exclusive,
-            exclusive + c[0],
-            exclusive + c[0] + c[1],
-            exclusive + c[0] + c[1] + c[2],
-        };
+        unsigned running = inclusive - sum;
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int b = 4 * lane + k;
-            if (b <= blocks_m) {
-                sm.tiles[b] = p[k];
+        for (int k = 0; k < kPerLane; ++k) {
+            const int b = kPerLane * lane + k;
+            if (b <= total_blocks) {
+                sm.tiles[b] = running;
+            }
+            running += c[k];
+        }
+        if constexpr (kPacked) {
+            if (lane == 31 && total_blocks == kPrefillPackedMaxBlocks) {
+                sm.tiles[kPrefillPackedMaxBlocks] = inclusive;
             }
         }
     }
@@ -363,7 +406,7 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
 
     // Every block that takes part gets at least one item, so each segment's
     // block holds a piece of its unit.
-    const unsigned total = sm.tiles[blocks_m];
+    const unsigned total = sm.tiles[total_blocks];
     const unsigned grid = min(gridDim.x, total);
     if (blockIdx.x >= grid) {
         return;
@@ -375,41 +418,77 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
     const float score_scale = scale * kLog2e;
 
     // The Stream-K segment that starts at item x in [0, total).
-    int block_m = 0;
+    int gblock = 0;
     auto segment_at = [&](unsigned x) {
-        PrefillSegment g;
-        while (sm.tiles[block_m + 1] <= x) {
-            ++block_m;
+        PrefillSliceSegment g;
+        while (sm.tiles[gblock + 1] <= x) {
+            ++gblock;
         }
-        g.block_m = block_m;
-        g.range = range_of(block_m);
-        g.kv_head = int((x - sm.tiles[block_m]) / g.range.tiles);
-        g.unit_begin = sm.tiles[block_m] + g.kv_head * g.range.tiles;
+        g.gblock = gblock;
+        if constexpr (kPacked) {
+            const uint16_t desc = sm.block_desc[gblock];
+            const PackedSlice sl = slices[int(desc & 0xffu)];
+            g.block_m = int(desc >> 8);
+            g.row_start = sl.row_start;
+            g.rows = sl.row_len;
+            g.start = sl.kv_start;
+            g.state_idx = sl.state_idx;
+        } else {
+            g.block_m = gblock;
+            g.row_start = 0;
+            g.rows = single_rows;
+            g.start = single_start;
+            g.state_idx = 0;
+        }
+        g.range = prefill_range_of(g.start, g.rows, window, input_keys, g.block_m, kRows);
+        g.kv_head = int((x - sm.tiles[gblock]) / g.range.tiles);
+        g.unit_begin = sm.tiles[gblock] + g.kv_head * g.range.tiles;
         g.begin = x;
         g.t_begin = x - g.unit_begin;
         g.t_end = min(my_end, g.unit_begin + g.range.tiles) - g.unit_begin;
         return g;
     };
 
-    auto tile_at = [&](const PrefillSegment& g, unsigned t) {
+    auto tile_at = [&](const PrefillSliceSegment& g, unsigned t) {
         const PrefillRange& range = g.range;
         PrefillTile tile;
         tile.input = t >= range.a_tiles;
         tile.p0 = tile.input ? range.b_lo + (t - range.a_tiles) * kPrefillKeys : range.lo + t * kPrefillKeys;
         tile.end = tile.input ? range.hi : range.a_end;
         const unsigned last = tile.p0 + kPrefillKeys - 1;
-        tile.full = last < tile.end && last <= start + range.r_lo &&
-                    (window == 0 || start + range.r_hi - tile.p0 < window);
-        tile.biased = int(start + range.r_lo) - int(last) < int(extent);
-        tile.near = start + range.r_hi - tile.p0 < extent;
+        tile.full = last < tile.end && last <= g.start + range.r_lo &&
+                    (window == 0 || g.start + range.r_hi - tile.p0 < window);
+        tile.biased = int(g.start + range.r_lo) - int(last) < int(extent);
+        tile.near = g.start + range.r_hi - tile.p0 < extent;
         return tile;
+    };
+
+    auto k_cache_of = [&](const PrefillSliceSegment& g) -> const typename F::Elem* {
+        if constexpr (kPacked) {
+            return reinterpret_cast<const typename F::Elem*>(states[size_t(g.state_idx) * 6 + 0]);
+        } else {
+            return k_cache;
+        }
+    };
+    auto v_cache_of = [&](const PrefillSliceSegment& g) -> const typename F::Elem* {
+        if constexpr (kPacked) {
+            return reinterpret_cast<const typename F::Elem*>(states[size_t(g.state_idx) * 6 + 1]);
+        } else {
+            return v_cache;
+        }
+    };
+    auto k_in_of = [&](const PrefillSliceSegment& g) -> const __nv_bfloat16* {
+        return kPacked ? k_in + size_t(g.row_start) * kKvRow : k_in;
+    };
+    auto v_in_of = [&](const PrefillSliceSegment& g) -> const __nv_bfloat16* {
+        return kPacked ? v_in + size_t(g.row_start) * kKvRow : v_in;
     };
 
     // Copies one BF16 [64, 128] tile of keys or values from `src` into `dst`,
     // swizzled, as thread `thread` of `threads`.
-    auto copy_bf16 = [&](const PrefillSegment& g, const PrefillTile& tile, __nv_bfloat16* dst,
+    auto copy_bf16 = [&](const PrefillSliceSegment& g, const PrefillTile& tile, __nv_bfloat16* dst,
                          const __nv_bfloat16* src, int thread, int threads) {
-        const unsigned first = tile.input ? tile.p0 - start : tile.p0 % slots;
+        const unsigned first = tile.input ? tile.p0 - g.start : tile.p0 % slots;
         const unsigned wrap = tile.input ? 0xffffffffu : slots;
         constexpr int kChunks = kHeadDim / 8;
         const int chunk = thread % kChunks;
@@ -424,90 +503,42 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
     };
 
     // Starts copying a tile's keys and values into stage `stage`.
-    auto load = [&](const PrefillSegment& g, const PrefillTile& tile, int stage) {
-        // Source row of the tile's first key, and the ring size it wraps at.
-        // A tile has fewer keys than the ring has slots, so it wraps at most
-        // once.
-        const unsigned first = tile.input ? tile.p0 - start : tile.p0 % slots;
+    auto load = [&](const PrefillSliceSegment& g, const PrefillTile& tile, int stage) {
+        const unsigned first = tile.input ? tile.p0 - g.start : tile.p0 % slots;
         const unsigned wrap = tile.input ? 0xffffffffu : slots;
+        const typename F::Elem* kc = k_cache_of(g);
+        const typename F::Elem* vc = v_cache_of(g);
         if constexpr (F::kFp4) {
             constexpr int kScalesAt = kPrefillKeys * kFp4HeadBytes;
             if (tile.input) {
-                // For sliding rings (`tile.input`), pack the chunk's new BF16 keys/values
-                // into NVFP4 in shared memory so the ring is only updated after prefill
-                // attention finishes reading wrapped slots.
-                if constexpr (F::kFp4Group == 32) {
-                    auto pack_group32 = [](const __nv_bfloat16* src, uint8_t& scale) {
-                        float vals[32];
+                const __nv_bfloat16* kin = k_in_of(g);
+                const __nv_bfloat16* vin = v_in_of(g);
 #pragma unroll
-                        for (int q = 0; q < 4; ++q) {
-                            float tmp[8];
-                            unpack_bf16x8(*reinterpret_cast<const uint4*>(src + 8 * q), tmp);
-#pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                vals[8 * q + j] = tmp[j];
-                            }
-                        }
-                        return fp4_group32(vals, scale);
-                    };
-#pragma unroll
-                    for (int i = threadIdx.x; i < kPrefillKeys * F::kFp4Scales; i += kThreads) {
-                        const int row = i / F::kFp4Scales;
-                        const int group = i % F::kFp4Scales;
-                        const bool valid = tile.p0 + row < tile.end;
-                        uint4 kd = make_uint4(0, 0, 0, 0);
-                        uint4 vd = make_uint4(0, 0, 0, 0);
-                        uint8_t ks = 0;
-                        uint8_t vs = 0;
-                        if (valid) {
-                            const unsigned source = first + row;
-                            const size_t offset = size_t(source) * kKvRow + g.kv_head * kHeadDim + group * 32;
-                            kd = pack_group32(k_in + offset, ks);
-                            vd = pack_group32(v_in + offset, vs);
-                        }
+                for (int i = threadIdx.x; i < kPrefillKeys * F::kFp4Scales; i += kThreads) {
+                    const int row = i / F::kFp4Scales;
+                    const int group = i % F::kFp4Scales;
+                    const bool valid = tile.p0 + row < tile.end;
+                    uint8_t ks = 0;
+                    uint8_t vs = 0;
+                    const size_t offset =
+                        valid ? size_t(first + row) * kKvRow + g.kv_head * kHeadDim + group * F::kFp4Group : 0;
+                    if constexpr (F::kFp4Group == 32) {
+                        const uint4 kd = valid ? pack_fp4_group32(kin + offset, ks) : make_uint4(0, 0, 0, 0);
+                        const uint4 vd = valid ? pack_fp4_group32(vin + offset, vs) : make_uint4(0, 0, 0, 0);
                         const int dst_off = row * kFp4HeadBytes + group * 16;
                         *reinterpret_cast<uint4*>(&sm.k8[stage][dst_off]) = kd;
                         *reinterpret_cast<uint4*>(&sm.v8[stage][dst_off]) = vd;
-                        sm.k8[stage][kScalesAt + row * F::kFp4Scales + group] = ks;
-                        sm.v8[stage][kScalesAt + row * F::kFp4Scales + group] = vs;
-                    }
-                } else {
-                    auto pack_group = [](const __nv_bfloat16* src, uint8_t& scale) {
-                        float lo[8], hi[8], vals[16];
-                        unpack_bf16x8(*reinterpret_cast<const uint4*>(src), lo);
-                        unpack_bf16x8(*reinterpret_cast<const uint4*>(src + 8), hi);
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            vals[i] = lo[i];
-                            vals[8 + i] = hi[i];
-                        }
-                        return fp4_group(vals, scale);
-                    };
-#pragma unroll
-                    for (int i = threadIdx.x; i < kPrefillKeys * F::kFp4Scales; i += kThreads) {
-                        const int row = i / F::kFp4Scales;
-                        const int group = i % F::kFp4Scales;
-                        const bool valid = tile.p0 + row < tile.end;
-                        uint2 kd = make_uint2(0, 0);
-                        uint2 vd = make_uint2(0, 0);
-                        uint8_t ks = 0;
-                        uint8_t vs = 0;
-                        if (valid) {
-                            const unsigned source = first + row;
-                            const size_t offset = size_t(source) * kKvRow + g.kv_head * kHeadDim + group * 16;
-                            kd = pack_group(k_in + offset, ks);
-                            vd = pack_group(v_in + offset, vs);
-                        }
+                    } else {
+                        const uint2 kd = valid ? pack_fp4_group16(kin + offset, ks) : make_uint2(0, 0);
+                        const uint2 vd = valid ? pack_fp4_group16(vin + offset, vs) : make_uint2(0, 0);
                         const int dst_off = row * kFp4HeadBytes + group * 8;
                         *reinterpret_cast<uint2*>(&sm.k8[stage][dst_off]) = kd;
                         *reinterpret_cast<uint2*>(&sm.v8[stage][dst_off]) = vd;
-                        sm.k8[stage][kScalesAt + row * F::kFp4Scales + group] = ks;
-                        sm.v8[stage][kScalesAt + row * F::kFp4Scales + group] = vs;
                     }
+                    sm.k8[stage][kScalesAt + row * F::kFp4Scales + group] = ks;
+                    sm.v8[stage][kScalesAt + row * F::kFp4Scales + group] = vs;
                 }
             } else {
-                // 4 chunks of 32 E2M1 values per row (unswizzled for F16 decode), then the
-                // row's 4 or 8 scales after the tile's data.
                 constexpr int kChunks = kFp4HeadBytes / 16;
                 const int chunk = threadIdx.x % kChunks;
 #pragma unroll
@@ -518,62 +549,53 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
                     const unsigned slot = valid ? source : 0;
                     const size_t offset = fp4_data_f<F>(slot, g.kv_head) + chunk * 16;
                     const int dst_off = row * kFp4HeadBytes + chunk * 16;
-                    copy_async16(&sm.k8[stage][dst_off], k_cache + offset, valid);
-                    copy_async16(&sm.v8[stage][dst_off], v_cache + offset, valid);
+                    copy_async16(&sm.k8[stage][dst_off], kc + offset, valid);
+                    copy_async16(&sm.v8[stage][dst_off], vc + offset, valid);
                     if (chunk == 0) {
                         const size_t scales = fp4_scales_f<F>(slot, g.kv_head);
                         copy_async_scales<F::kFp4Scales>(&sm.k8[stage][kScalesAt + row * F::kFp4Scales],
-                                                         k_cache + scales, valid);
+                                                         kc + scales, valid);
                     } else if (chunk == 1) {
                         const size_t scales = fp4_scales_f<F>(slot, g.kv_head);
                         copy_async_scales<F::kFp4Scales>(&sm.v8[stage][kScalesAt + row * F::kFp4Scales],
-                                                         v_cache + scales, valid);
+                                                         vc + scales, valid);
                     }
                 }
             }
         } else if constexpr (kFp8) {
-            // 8 chunks of 16 E4M3 values per row. For sliding rings (`tile.input`):
-            // - `input_keys == 2`: `k_in`/`v_in` hold pre-packed E4M3 rows (`kv_pack_fp8_rows`),
-            //   loaded asynchronously via `cp.async` just like `k_cache`/`v_cache`.
-            // - `input_keys == 1`: fallback BF16 on-the-fly conversion into shared memory.
             constexpr int kChunks = kHeadDim / 16;
             const int chunk = threadIdx.x % kChunks;
-            const uint8_t* k_src = tile.input ? reinterpret_cast<const uint8_t*>(k_in) : k_cache;
-            const uint8_t* v_src = tile.input ? reinterpret_cast<const uint8_t*>(v_in) : v_cache;
+            const __nv_bfloat16* kin = k_in_of(g);
+            const __nv_bfloat16* vin = v_in_of(g);
+            const uint8_t* k_src = tile.input ? reinterpret_cast<const uint8_t*>(kin) : kc;
+            const uint8_t* v_src = tile.input ? reinterpret_cast<const uint8_t*>(vin) : vc;
 #pragma unroll
             for (int row = threadIdx.x / kChunks; row < kPrefillKeys; row += kThreads / kChunks) {
                 const bool valid = tile.p0 + row < tile.end;
                 unsigned source = first + row;
                 source = source >= wrap ? source - wrap : source;
+                const int k_dst = kMma8 ? k8_offset(row, chunk) : row * kHeadDim + chunk * 16;
+                const int v_dst = kMma8 ? v8_offset(row, chunk) : row * kHeadDim + chunk * 16;
                 if (tile.input && input_keys == 1) {
                     uint4 kk = make_uint4(0, 0, 0, 0);
                     uint4 vv = make_uint4(0, 0, 0, 0);
                     if (valid) {
                         const size_t offset = size_t(source) * kKvRow + g.kv_head * kHeadDim + chunk * 16;
-                        auto pack16 = [](const __nv_bfloat16* src) {
-                            float a[8], b[8];
-                            unpack_bf16x8(*reinterpret_cast<const uint4*>(src), a);
-                            unpack_bf16x8(*reinterpret_cast<const uint4*>(src + 8), b);
-                            return make_uint4(pack_e4m3x4(a[0], a[1], a[2], a[3]),
-                                              pack_e4m3x4(a[4], a[5], a[6], a[7]),
-                                              pack_e4m3x4(b[0], b[1], b[2], b[3]),
-                                              pack_e4m3x4(b[4], b[5], b[6], b[7]));
-                        };
-                        kk = pack16(k_in + offset);
-                        vv = pack16(v_in + offset);
+                        kk = pack_fp8_16(kin + offset);
+                        vv = pack_fp8_16(vin + offset);
                     }
-                    *reinterpret_cast<uint4*>(&sm.k8[stage][row * kHeadDim + chunk * 16]) = kk;
-                    *reinterpret_cast<uint4*>(&sm.v8[stage][row * kHeadDim + chunk * 16]) = vv;
+                    *reinterpret_cast<uint4*>(&sm.k8[stage][k_dst]) = kk;
+                    *reinterpret_cast<uint4*>(&sm.v8[stage][v_dst]) = vv;
                 } else {
                     const size_t offset = size_t(valid ? source : 0) * kKvRow + g.kv_head * kHeadDim + chunk * 16;
-                    copy_async16(&sm.k8[stage][row * kHeadDim + chunk * 16], k_src + offset, valid);
-                    copy_async16(&sm.v8[stage][row * kHeadDim + chunk * 16], v_src + offset, valid);
+                    copy_async16(&sm.k8[stage][k_dst], k_src + offset, valid);
+                    copy_async16(&sm.v8[stage][v_dst], v_src + offset, valid);
                 }
             }
         } else {
-            copy_bf16(g, tile, sm.k[stage], tile.input ? k_in : reinterpret_cast<const __nv_bfloat16*>(k_cache),
+            copy_bf16(g, tile, sm.k[stage], tile.input ? k_in_of(g) : reinterpret_cast<const __nv_bfloat16*>(kc),
                       threadIdx.x, kThreads);
-            copy_bf16(g, tile, sm.v[stage], tile.input ? v_in : reinterpret_cast<const __nv_bfloat16*>(v_cache),
+            copy_bf16(g, tile, sm.v[stage], tile.input ? v_in_of(g) : reinterpret_cast<const __nv_bfloat16*>(vc),
                       threadIdx.x, kThreads);
         }
         copy_async_commit();
@@ -581,7 +603,8 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
 
     // Starts copying the bias of this warp's 16 rows for a tile: lane l copies
     // chunks l, l + 32, ... of the rows' 9 chunks each.
-    auto load_bias = [&](const PrefillSegment& g, const PrefillTile& tile) {
+    auto load_bias = [&](const PrefillSliceSegment& g, const PrefillTile& tile) {
+        const unsigned total_m = g.rows * kGroup;
         const unsigned m0 = g.block_m * kRows;
         const int top = int(tile.p0) + kPrefillKeys - 1;
 #pragma unroll
@@ -590,82 +613,163 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
             const int c = i % kBiasChunks;
             const unsigned mg = m0 + row;
             const unsigned r = mg / kGroup;
-            const int chunk = ((int(start + r) - top) >> 3) + c;
+            const int chunk = ((int(g.start + r) - top) >> 3) + c;
             const bool valid = mg < total_m && chunk >= 0 && (chunk + 1) * 8 <= int(extent);
             const __nv_bfloat16* src =
-                bias + (size_t(r) * kHeads + g.kv_head * kGroup + mg % kGroup) * extent + chunk * 8;
+                bias + (size_t(g.row_start + r) * kHeads + g.kv_head * kGroup + mg % kGroup) * extent + chunk * 8;
             copy_async16(&sm.bias[row * kBiasStride + c * 8], valid ? src : bias, valid);
         }
         copy_async_commit();
     };
 
-    // Fused relative bias (`rel_table_t != nullptr`): `bias` holds `rel` ([rows, 24, 16]) and
-    // `rel_table_t` holds the transposed `[extent, 16]` table. Each warp keeps its 16x16 BF16
-    // `rel` fragment in 4 registers per lane and computes `sm.bias` for the tile's 72 distances
-    // via 9 `mma_bf16` instructions, eliminating `relative_bias_rows_bf16` and bias DRAM traffic.
+    // Fused relative bias (`use_rel`, single-slice only): `bias` holds `rel` ([rows, 24, 16])
+    // and `rel_table_t` holds the transposed `[extent, 16]` table.
     uint32_t ra[4];
-    auto load_rel = [&](const PrefillSegment& g) {
-        const int row_g = lane / 4;
-        const int col_t = lane % 4;
+    auto load_rel = [&](const PrefillSliceSegment& g) {
+        if constexpr (!kPacked) {
+            const unsigned total_m = g.rows * kGroup;
+            const int row_g = lane / 4;
+            const int col_t = lane % 4;
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const unsigned mg = g.block_m * kRows + warp * 16 + row_g + 8 * i;
-            const bool valid = mg < total_m;
-            const size_t head = size_t(valid ? mg / kGroup : 0) * kHeads + g.kv_head * kGroup + mg % kGroup;
-            const __nv_bfloat16* r_row = bias + head * kRelDim + 2 * col_t;
-            ra[i] = valid ? *reinterpret_cast<const uint32_t*>(r_row) : 0u;
-            ra[2 + i] = valid ? *reinterpret_cast<const uint32_t*>(r_row + 8) : 0u;
+            for (int i = 0; i < 2; ++i) {
+                const unsigned mg = g.block_m * kRows + warp * 16 + row_g + 8 * i;
+                const bool valid = mg < total_m;
+                const size_t head = size_t(valid ? mg / kGroup : 0) * kHeads + g.kv_head * kGroup + mg % kGroup;
+                const __nv_bfloat16* r_row = bias + head * kRelDim + 2 * col_t;
+                ra[i] = valid ? *reinterpret_cast<const uint32_t*>(r_row) : 0u;
+                ra[2 + i] = valid ? *reinterpret_cast<const uint32_t*>(r_row + 8) : 0u;
+            }
         }
     };
-    auto compute_bias = [&](const PrefillSegment& g, const PrefillTile& tile) {
-        const int row_g = lane / 4;
-        const int col_t = lane % 4;
-        const unsigned m0 = g.block_m * kRows;
-        const int d0 = int(start + (m0 + warp * 16) / kGroup) - int(tile.p0 + kPrefillKeys - 1);
+    auto compute_bias = [&](const PrefillSliceSegment& g, const PrefillTile& tile) {
+        if constexpr (!kPacked) {
+            const int row_g = lane / 4;
+            const int col_t = lane % 4;
+            const unsigned m0 = g.block_m * kRows;
+            const int d0 = int(g.start + (m0 + warp * 16) / kGroup) - int(tile.p0 + kPrefillKeys - 1);
 #pragma unroll
-        for (int c = 0; c < kBiasChunks; ++c) {
-            const int col = d0 + 8 * c + row_g;
-            const bool valid = col >= 0 && col < int(extent);
-            const __nv_bfloat16* t_row = rel_table_t + size_t(valid ? col : 0) * kRelDim + 2 * col_t;
-            const uint32_t b0 = valid ? *reinterpret_cast<const uint32_t*>(t_row) : 0u;
-            const uint32_t b1 = valid ? *reinterpret_cast<const uint32_t*>(t_row + 8) : 0u;
-            float bc[4] = {};
-            mma_bf16(bc, ra, b0, b1);
-            *reinterpret_cast<__nv_bfloat162*>(&sm.bias[(warp * 16 + row_g) * kBiasStride + 8 * c + 2 * col_t]) =
-                __floats2bfloat162_rn(bc[0], bc[1]);
-            *reinterpret_cast<__nv_bfloat162*>(&sm.bias[(warp * 16 + row_g + 8) * kBiasStride + 8 * c + 2 * col_t]) =
-                __floats2bfloat162_rn(bc[2], bc[3]);
+            for (int c = 0; c < kBiasChunks; ++c) {
+                const int col = d0 + 8 * c + row_g;
+                const bool valid = col >= 0 && col < int(extent);
+                const __nv_bfloat16* t_row = rel_table_t + size_t(valid ? col : 0) * kRelDim + 2 * col_t;
+                const uint32_t b0 = valid ? *reinterpret_cast<const uint32_t*>(t_row) : 0u;
+                const uint32_t b1 = valid ? *reinterpret_cast<const uint32_t*>(t_row + 8) : 0u;
+                float bc[4] = {};
+                mma_bf16(bc, ra, b0, b1);
+                *reinterpret_cast<__nv_bfloat162*>(&sm.bias[(warp * 16 + row_g) * kBiasStride + 8 * c + 2 * col_t]) =
+                    __floats2bfloat162_rn(bc[0], bc[1]);
+                *reinterpret_cast<__nv_bfloat162*>(
+                    &sm.bias[(warp * 16 + row_g + 8) * kBiasStride + 8 * c + 2 * col_t]) =
+                    __floats2bfloat162_rn(bc[2], bc[3]);
+            }
+            __syncwarp();
         }
-        __syncwarp();
     };
 
-    // Query A fragments of a segment: register j of k-step s holds row (j & 1),
-    // dims 16s + 2(lane % 4) + 8(j >> 1) and the next.
-    uint32_t qa[kHeadDim / 16][4];
-    auto load_q = [&](const PrefillSegment& g) {
+    // Query A fragments of a segment.
+    uint32_t qa[kMma8 ? 1 : kHeadDim / 16][4];
+    uint32_t qa8[kMma8 ? kHeadDim / 32 : 1][4];
+    uint32_t qs[kMma8 ? kHeadDim / 32 : 1];
+    float q_outer[2] = {1.f, 1.f};
+    auto load_q = [&](const PrefillSliceSegment& g) {
+        const unsigned total_m = g.rows * kGroup;
+        if constexpr (kMma8) {
+#if SIPHON_SM89
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const unsigned mg = g.block_m * kRows + warp * 16 + lane / 4 + 8 * i;
-            const bool valid = mg < total_m;
-            const size_t head = size_t(valid ? mg / kGroup : 0) * kHeads + g.kv_head * kGroup + mg % kGroup;
-            const __nv_bfloat16* row = q + head * kHeadDim + (lane % 4) * 2;
+            for (int i = 0; i < 2; ++i) {
+                const unsigned mg = g.block_m * kRows + warp * 16 + lane / 4 + 8 * i;
+                const bool valid = mg < total_m;
+                const size_t head =
+                    size_t(g.row_start + (valid ? mg / kGroup : 0)) * kHeads + g.kv_head * kGroup + mg % kGroup;
+                const __nv_bfloat16* row = q + head * kHeadDim + (lane % 4) * 4;
+                float x[kHeadDim / 32][8];
+                float amax = 0.f;
 #pragma unroll
-            for (int s = 0; s < kHeadDim / 16; ++s) {
-                uint32_t lo = valid ? *reinterpret_cast<const uint32_t*>(row + 16 * s) : 0;
-                uint32_t hi = valid ? *reinterpret_cast<const uint32_t*>(row + 16 * s + 8) : 0;
-                if constexpr (F::kFp4) {
-                    lo = bf16x2_to_f16x2(lo);
-                    hi = bf16x2_to_f16x2(hi);
+                for (int s = 0; s < kHeadDim / 32; ++s) {
+                    float lo4[4], hi4[4];
+                    unpack_bf16x4(valid ? *reinterpret_cast<const uint2*>(row + 32 * s) : make_uint2(0, 0), lo4);
+                    unpack_bf16x4(valid ? *reinterpret_cast<const uint2*>(row + 32 * s + 16) : make_uint2(0, 0), hi4);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        x[s][j] = lo4[j];
+                        x[s][4 + j] = hi4[j];
+                        amax = fmaxf(amax, fmaxf(fabsf(lo4[j]), fabsf(hi4[j])));
+                    }
                 }
-                qa[s][i] = lo;
-                qa[s][2 + i] = hi;
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                q_outer[i] = __fmul_rn(amax, 1.f / 448.f);
+                const float inv = amax > 0.f ? __fdiv_rn(448.f, amax) : 0.f;
+#pragma unroll
+                for (int s = 0; s < kHeadDim / 32; ++s) {
+                    qa8[s][i] = pack_e4m3x4(x[s][0] * inv, x[s][1] * inv, x[s][2] * inv, x[s][3] * inv);
+                    qa8[s][2 + i] = pack_e4m3x4(x[s][4] * inv, x[s][5] * inv, x[s][6] * inv, x[s][7] * inv);
+                }
+            }
+#pragma unroll
+            for (int s = 0; s < kHeadDim / 32; ++s) {
+                qs[s] = 0x7f7f7f7fu;
+            }
+#else
+            uint32_t scale_e[2][kHeadDim / 32];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const unsigned mg = g.block_m * kRows + warp * 16 + lane / 4 + 8 * i;
+                const bool valid = mg < total_m;
+                const size_t head =
+                    size_t(g.row_start + (valid ? mg / kGroup : 0)) * kHeads + g.kv_head * kGroup + mg % kGroup;
+                const __nv_bfloat16* row = q + head * kHeadDim + (lane % 4) * 4;
+#pragma unroll
+                for (int s = 0; s < kHeadDim / 32; ++s) {
+                    float x[8], lo4[4], hi4[4];
+                    unpack_bf16x4(valid ? *reinterpret_cast<const uint2*>(row + 32 * s) : make_uint2(0, 0), lo4);
+                    unpack_bf16x4(valid ? *reinterpret_cast<const uint2*>(row + 32 * s + 16) : make_uint2(0, 0), hi4);
+                    float amax = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        x[j] = lo4[j];
+                        x[4 + j] = hi4[j];
+                        amax = fmaxf(amax, fmaxf(fabsf(lo4[j]), fabsf(hi4[j])));
+                    }
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                    const float raw = __fmul_rn(amax, 1.f / 448.f);
+                    const int exponent = max(((__float_as_int(raw) + 0x007fffff) & 0x7f800000) >> 23, 1);
+                    const float inverse = __int_as_float((254 - exponent) << 23);
+                    scale_e[i][s] = unsigned(exponent);
+                    qa8[s][i] = pack_e4m3x4(x[0] * inverse, x[1] * inverse, x[2] * inverse, x[3] * inverse);
+                    qa8[s][2 + i] = pack_e4m3x4(x[4] * inverse, x[5] * inverse, x[6] * inverse, x[7] * inverse);
+                }
+            }
+#pragma unroll
+            for (int s = 0; s < kHeadDim / 32; ++s) {
+                qs[s] = lane & 1 ? scale_e[1][s] : scale_e[0][s];
+            }
+#endif
+        } else {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const unsigned mg = g.block_m * kRows + warp * 16 + lane / 4 + 8 * i;
+                const bool valid = mg < total_m;
+                const size_t head =
+                    size_t(g.row_start + (valid ? mg / kGroup : 0)) * kHeads + g.kv_head * kGroup + mg % kGroup;
+                const __nv_bfloat16* row = q + head * kHeadDim + (lane % 4) * 2;
+#pragma unroll
+                for (int s = 0; s < kHeadDim / 16; ++s) {
+                    uint32_t lo = valid ? *reinterpret_cast<const uint32_t*>(row + 16 * s) : 0;
+                    uint32_t hi = valid ? *reinterpret_cast<const uint32_t*>(row + 16 * s + 8) : 0;
+                    if constexpr (F::kFp4) {
+                        lo = bf16x2_to_f16x2(lo);
+                        hi = bf16x2_to_f16x2(hi);
+                    }
+                    qa[s][i] = lo;
+                    qa[s][2 + i] = hi;
+                }
             }
         }
     };
 
-    // O += P V in F16 for one tile, P as A fragments: k-step kk covers keys
-    // 16kk..16kk+15. BF16 values convert to F16 in registers; E4M3 values were
-    // decoded to F16.
+    // O += P V in F16 for one tile, P as A fragments.
     auto pv = [&](float (&o)[kHeadDim / 8][4], const uint32_t (&pa)[kPrefillKeys / 16][4],
                   const __nv_bfloat16* values) {
 #pragma unroll
@@ -686,10 +790,23 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
         }
     };
 
-    // BF16 blocks run the two halves of their warps half a tile apart: warps 4-7 ("late"
-    // warps) compute each tile's P V at the start of the next tile so one warp's scores
-    // and softmax run while the other's products keep the tensor cores busy. BF16 late
-    // warps read `sm.v[1 - stage]` directly, so they sync on barrier 1 before refilling it.
+    auto pv8 = [&](float (&o)[kHeadDim / 8][4], const uint32_t (&pa)[kPrefillKeys / 32][4]) {
+        if constexpr (kMma8) {
+#pragma unroll
+            for (int kk = 0; kk < kPrefillKeys / 32; ++kk) {
+#pragma unroll
+                for (int dp = 0; dp < kHeadDim / 16; ++dp) {
+                    uint32_t b[4];
+                    const int dim = dp * 16 + (lane & 7) + 8 * (lane >> 4);
+                    ldmatrix_x4(b, reinterpret_cast<const uint8_t*>(sm.k[0]) +
+                                       vt_offset(dim, 2 * kk + ((lane >> 3) & 1)));
+                    mma_fp8(o[2 * dp], pa[kk], b[0], b[1], 0x7f7f7f7fu);
+                    mma_fp8(o[2 * dp + 1], pa[kk], b[2], b[3], 0x7f7f7f7fu);
+                }
+            }
+        }
+    };
+
     constexpr bool kSkewBf16 = !kFp8;
     const bool late = kSkewBf16 && warp >= kWarps / 2;
     uint32_t pending[kPrefillKeys / 16][4];
@@ -697,12 +814,12 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
 
     // The first segment's first tile, bias and queries. Each later segment's
     // are copied during the last tile of the segment before it.
-    PrefillSegment seg = segment_at(my_begin);
+    PrefillSliceSegment seg = segment_at(my_begin);
     int stage = 0;
     {
         const PrefillTile first = tile_at(seg, seg.t_begin);
         load(seg, first, 0);
-        if (rel_table_t == nullptr && first.biased) {
+        if (!use_rel && first.biased) {
             load_bias(seg, first);
         }
         load_q(seg);
@@ -710,10 +827,11 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
 
     for (;;) {
         const bool has_next = seg.unit_begin + seg.t_end < my_end;
-        const PrefillSegment next_seg = segment_at(has_next ? seg.unit_begin + seg.t_end : seg.begin);
+        const PrefillSliceSegment next_seg = segment_at(has_next ? seg.unit_begin + seg.t_end : seg.begin);
+        const unsigned total_m = seg.rows * kGroup;
         const unsigned m0 = seg.block_m * kRows;
         const int kv_head = seg.kv_head;
-        if (rel_table_t != nullptr) {
+        if (use_rel) {
             load_rel(seg);
         }
 
@@ -728,8 +846,8 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
             const unsigned mg = m0 + local[i];
             valid_row[i] = mg < total_m;
             const unsigned r = valid_row[i] ? mg / kGroup : 0;
-            position[i] = start + r;
-            row_head[i] = size_t(r) * kHeads + kv_head * kGroup + mg % kGroup;
+            position[i] = seg.start + r;
+            row_head[i] = size_t(seg.row_start + r) * kHeads + kv_head * kGroup + mg % kGroup;
         }
 
         float m[2];
@@ -744,21 +862,26 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
             }
         }
         float o[kHeadDim / 8][4] = {};
+        constexpr bool kHasQOuter = SIPHON_SM89 && kMma8;
+        const float row_score_scale[2] = {
+            kHasQOuter ? score_scale * q_outer[0] : score_scale,
+            kHasQOuter ? score_scale * q_outer[1] : score_scale,
+        };
 
         for (unsigned t = seg.t_begin; t < seg.t_end; ++t) {
             const PrefillTile tile = tile_at(seg, t);
             copy_async_wait_all();
             __syncthreads();
-            // The next tile, of this segment or the next one.
             const bool last_tile = t + 1 == seg.t_end;
             const bool more = !last_tile || has_next;
-            const PrefillSegment& next_owner = last_tile ? next_seg : seg;
+            const PrefillSliceSegment& next_owner = last_tile ? next_seg : seg;
             const PrefillTile next = tile_at(next_owner, last_tile ? next_seg.t_begin : t + 1);
             if constexpr (kSkewBf16) {
                 if (more) {
                     copy_bf16(next_owner, next, sm.k[1 - stage],
-                              next.input ? k_in : reinterpret_cast<const __nv_bfloat16*>(k_cache), threadIdx.x,
-                              kThreads);
+                              next.input ? k_in_of(next_owner)
+                                         : reinterpret_cast<const __nv_bfloat16*>(k_cache_of(next_owner)),
+                              threadIdx.x, kThreads);
                     copy_async_commit();
                 }
                 if (late) {
@@ -766,11 +889,11 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
                         pv(o, pending, sm.v[1 - stage]);
                         has_pending = false;
                     }
-                    // Every late warp is done with the values in stage 1 - stage.
                     asm volatile("bar.sync 1, %0;" ::"r"(kThreads / 2) : "memory");
                     if (more) {
                         copy_bf16(next_owner, next, sm.v[1 - stage],
-                                  next.input ? v_in : reinterpret_cast<const __nv_bfloat16*>(v_cache),
+                                  next.input ? v_in_of(next_owner)
+                                             : reinterpret_cast<const __nv_bfloat16*>(v_cache_of(next_owner)),
                                   threadIdx.x - kThreads / 2, kThreads / 2);
                         copy_async_commit();
                     }
@@ -778,8 +901,35 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
             } else if (more) {
                 load(next_owner, next, 1 - stage);
             }
-            if constexpr (F::kFp4) {
-                // Each group of 16 elements decodes directly to two F16 chunks for both K and V.
+            if constexpr (kMma8) {
+                const int tt = lane % 4;
+                const int base_key = 32 * (lane / 8 % 2) + 16 * (lane / 4 % 2) + 2 * tt;
+                const int pos = 32 * (lane / 8 % 2) + 16 * (lane / 4 % 2) + 4 * tt;
+#pragma unroll
+                for (int it = 0; it < 2; ++it) {
+                    const int quad = 2 * (warp + kWarps * it) + lane / 16;
+                    uint32_t w[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int key = base_key + 8 * (j / 2) + j % 2;
+                        w[j] = *reinterpret_cast<const uint32_t*>(
+                            &sm.v8[stage][v8_offset(key, quad / 4) + 4 * (quad % 4)]);
+                    }
+                    const uint32_t t0 = prmt(w[0], w[1], 0x5140u);
+                    const uint32_t t1 = prmt(w[2], w[3], 0x5140u);
+                    const uint32_t t2 = prmt(w[0], w[1], 0x7362u);
+                    const uint32_t t3 = prmt(w[2], w[3], 0x7362u);
+                    const uint32_t out4[4] = {prmt(t0, t1, 0x5410u), prmt(t0, t1, 0x7632u),
+                                              prmt(t2, t3, 0x5410u), prmt(t2, t3, 0x7632u)};
+#pragma unroll
+                    for (int d = 0; d < 4; ++d) {
+                        const int dim = 4 * quad + d;
+                        *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(sm.k[0]) +
+                                                     vt_offset(dim, pos / 16) + pos % 16) = out4[d];
+                    }
+                }
+                __syncthreads();
+            } else if constexpr (F::kFp4) {
                 constexpr int kScalesAt = kPrefillKeys * kFp4HeadBytes;
                 for (int i = threadIdx.x; i < kPrefillKeys * kFp4HeadScales; i += kThreads) {
                     const int row = i / kFp4HeadScales;
@@ -790,9 +940,7 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
                         const uint8_t* staged = kv == 0 ? sm.k8[stage] : sm.v8[stage];
                         const uint2 raw = *reinterpret_cast<const uint2*>(&staged[row * kFp4HeadBytes + group * 8]);
                         const __half2 sc = e4m3_half2(staged[kScalesAt + row * F::kFp4Scales + s_group]);
-                        uint32_t h[8];
-                        uint32_t lo[4];
-                        uint32_t hi[4];
+                        uint32_t h[8], lo[4], hi[4];
                         e2m1x8_to_f16x8(raw.x, lo);
                         e2m1x8_to_f16x8(raw.y, hi);
 #pragma unroll
@@ -811,8 +959,7 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
                 for (int i = threadIdx.x; i < kPrefillKeys * 8; i += kThreads) {
                     const int row = i / 8;
                     const int chunk = i % 8;
-                    uint4 lo4;
-                    uint4 hi4;
+                    uint4 lo4, hi4;
                     e4m3x16_to_bf16(*reinterpret_cast<const uint4*>(&sm.k8[stage][row * kHeadDim + chunk * 16]), lo4,
                                     hi4);
                     *reinterpret_cast<uint4*>(&sm.k[0][swizzle(row, 2 * chunk)]) = lo4;
@@ -829,38 +976,49 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
 
             // S = Q K^T: n-tile n holds keys 8n..8n+7.
             float s[kPrefillKeys / 8][4] = {};
+            if constexpr (kMma8) {
+                const uint8_t* keys8 = sm.k8[stage];
 #pragma unroll
-            for (int ks = 0; ks < kHeadDim / 16; ++ks) {
+                for (int ks = 0; ks < kHeadDim / 32; ++ks) {
 #pragma unroll
-                for (int np = 0; np < kPrefillKeys / 16; ++np) {
-                    uint32_t b[4];
-                    ldmatrix_x4(b, keys + swizzle(np * 16 + (lane >> 4) * 8 + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
-                    if constexpr (F::kFp4) {
-                        mma_f16(s[2 * np], qa[ks], b[0], b[1]);
-                        mma_f16(s[2 * np + 1], qa[ks], b[2], b[3]);
-                    } else {
-                        mma_bf16(s[2 * np], qa[ks], b[0], b[1]);
-                        mma_bf16(s[2 * np + 1], qa[ks], b[2], b[3]);
+                    for (int np = 0; np < kPrefillKeys / 16; ++np) {
+                        uint32_t b[4];
+                        const int key = np * 16 + (lane & 7) + 8 * (lane >> 4);
+                        ldmatrix_x4(b, keys8 + k8_offset(key, 2 * ks + ((lane >> 3) & 1)));
+                        mma_fp8(s[2 * np], qa8[ks], b[0], b[1], qs[ks]);
+                        mma_fp8(s[2 * np + 1], qa8[ks], b[2], b[3], qs[ks]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int ks = 0; ks < kHeadDim / 16; ++ks) {
+#pragma unroll
+                    for (int np = 0; np < kPrefillKeys / 16; ++np) {
+                        uint32_t b[4];
+                        ldmatrix_x4(
+                            b, keys + swizzle(np * 16 + (lane >> 4) * 8 + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
+                        if constexpr (F::kFp4) {
+                            mma_f16(s[2 * np], qa[ks], b[0], b[1]);
+                            mma_f16(s[2 * np + 1], qa[ks], b[2], b[3]);
+                        } else {
+                            mma_bf16(s[2 * np], qa[ks], b[0], b[1]);
+                            mma_bf16(s[2 * np + 1], qa[ks], b[2], b[3]);
+                        }
                     }
                 }
             }
-            // The queries are spent after the segment's last Q K^T; start
-            // loading the next segment's.
             if (last_tile && has_next) {
                 load_q(next_seg);
             }
 
-            // Scores in the log2 domain, with bias and mask. Element e of n-tile n
-            // is row e / 2, key 8n + 2(lane % 4) + e % 2.
-            // Element (n, e) of row i has its bias at bias_base[i] - 8n - e % 2.
-            if (rel_table_t != nullptr && tile.biased) {
+            if (use_rel && tile.biased) {
                 compute_bias(seg, tile);
             }
             const __nv_bfloat16* bias_base[2];
-            const int warp_d0 = int(start + (m0 + warp * 16) / kGroup) - int(tile.p0 + kPrefillKeys - 1);
+            const int warp_d0 = int(seg.start + (m0 + warp * 16) / kGroup) - int(tile.p0 + kPrefillKeys - 1);
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                if (rel_table_t != nullptr) {
+                if (use_rel) {
                     const int off = valid_row[i] ? (int(position[i]) - int(tile.p0) - warp_d0) : (kPrefillKeys - 1);
                     bias_base[i] = sm.bias + local[i] * kBiasStride + off - (lane % 4) * 2;
                 } else {
@@ -876,7 +1034,7 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
 #pragma unroll
                         for (int e = 0; e < 4; ++e) {
                             const float b = __bfloat162float(bias_base[e / 2][-(n * 8 + e % 2)]);
-                            s[n][e] = fmaf(b, kLog2e, s[n][e] * score_scale);
+                            s[n][e] = fmaf(b, kLog2e, s[n][e] * row_score_scale[e / 2]);
                         }
                     }
                 } else {
@@ -889,7 +1047,7 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
                             const unsigned p = tile.p0 + j;
                             const unsigned distance = position[i] - p;
                             const bool visible = p < tile.end && p <= position[i] && (window == 0 || distance < window);
-                            float x = s[n][e] * score_scale;
+                            float x = s[n][e] * row_score_scale[i];
                             if (tile.biased && distance < extent) {
                                 x = fmaf(__bfloat162float(bias_base[i][-(n * 8 + e % 2)]), kLog2e, x);
                             }
@@ -899,9 +1057,7 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
                 }
             }
 
-            // This warp has read its bias rows; copy the next tile's while the
-            // softmax and P V run.
-            if (rel_table_t == nullptr && more && next.biased) {
+            if (!use_rel && more && next.biased) {
                 __syncwarp();
                 load_bias(next_owner, next);
             }
@@ -927,8 +1083,8 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
                 mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
                 mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
                 mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
-                const float nm0 = fmaxf(m[0], mx0 * score_scale);
-                const float nm1 = fmaxf(m[1], mx1 * score_scale);
+                const float nm0 = fmaxf(m[0], mx0 * row_score_scale[0]);
+                const float nm1 = fmaxf(m[1], mx1 * row_score_scale[1]);
                 factor[0] = exp2_ftz(m[0] - nm0);
                 factor[1] = exp2_ftz(m[1] - nm1);
                 m[0] = nm0;
@@ -945,15 +1101,13 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
                 m[0] = mx0;
                 m[1] = mx1;
             }
-            // Weights times kPScale, so that F16 keeps weights down to 2^-29 of the
-            // row's largest at full precision.
             const float offset[2] = {m[0] - kPLog2, m[1] - kPLog2};
             if (fast_unbiased) {
 #pragma unroll
                 for (int n = 0; n < kPrefillKeys / 8; ++n) {
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        s[n][e] = exp2_ftz(fmaf(s[n][e], score_scale, -offset[e / 2]));
+                        s[n][e] = exp2_ftz(fmaf(s[n][e], row_score_scale[e / 2], -offset[e / 2]));
                     }
                 }
             } else {
@@ -990,30 +1144,42 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
                 }
             }
 
-            uint32_t pa[kPrefillKeys / 16][4];
+            if constexpr (kMma8) {
+                uint32_t pa8[kPrefillKeys / 32][4];
 #pragma unroll
-            for (int kk = 0; kk < kPrefillKeys / 16; ++kk) {
-                pa[kk][0] = pack_f16x2(s[2 * kk][0], s[2 * kk][1]);
-                pa[kk][1] = pack_f16x2(s[2 * kk][2], s[2 * kk][3]);
-                pa[kk][2] = pack_f16x2(s[2 * kk + 1][0], s[2 * kk + 1][1]);
-                pa[kk][3] = pack_f16x2(s[2 * kk + 1][2], s[2 * kk + 1][3]);
-            }
-            if (late) {
+                for (int kk = 0; kk < kPrefillKeys / 32; ++kk) {
 #pragma unroll
-                for (int kk = 0; kk < kPrefillKeys / 16; ++kk) {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        pending[kk][i] = pa[kk][i];
+                    for (int j = 0; j < 4; ++j) {
+                        const int n = 4 * kk + 2 * (j / 2);
+                        const int e = 2 * (j % 2);
+                        pa8[kk][j] = pack_e4m3x4(s[n][e], s[n][e + 1], s[n + 1][e], s[n + 1][e + 1]);
                     }
                 }
-                has_pending = true;
+                pv8(o, pa8);
             } else {
-                pv(o, pa, values);
+                uint32_t pa[kPrefillKeys / 16][4];
+#pragma unroll
+                for (int kk = 0; kk < kPrefillKeys / 16; ++kk) {
+                    pa[kk][0] = pack_f16x2(s[2 * kk][0], s[2 * kk][1]);
+                    pa[kk][1] = pack_f16x2(s[2 * kk][2], s[2 * kk][3]);
+                    pa[kk][2] = pack_f16x2(s[2 * kk + 1][0], s[2 * kk + 1][1]);
+                    pa[kk][3] = pack_f16x2(s[2 * kk + 1][2], s[2 * kk + 1][3]);
+                }
+                if (late) {
+#pragma unroll
+                    for (int kk = 0; kk < kPrefillKeys / 16; ++kk) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            pending[kk][i] = pa[kk][i];
+                        }
+                    }
+                    has_pending = true;
+                } else {
+                    pv(o, pa, values);
+                }
             }
             stage ^= 1;
         }
-        // The late warps' last tile, whose values sit in the stage before the
-        // next segment's.
         if (has_pending) {
             pv(o, pending, sm.v[1 - stage]);
             has_pending = false;
@@ -1026,8 +1192,6 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
         }
 
         if (seg.t_begin != 0 || seg.t_end != seg.range.tiles) {
-            // A partial segment: store it, and continue with the next segment
-            // unless this is the unit's last to finish.
             float* slot = partials + size_t(2 * blockIdx.x + (seg.begin != my_begin)) * kSlot;
             float4* slot_o = reinterpret_cast<float4*>(slot) + warp * (kHeadDim / 8) * 32 + lane;
 #pragma unroll
@@ -1041,10 +1205,8 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
                     __stcg(slot + kRows * kHeadDim + kRows + local[i], l[i]);
                 }
             }
-            // The barrier orders every thread's stores before thread 0's
-            // release, and thread 0's acquire before every thread's loads.
             __syncthreads();
-            unsigned* counter = &counters[seg.block_m * kKvHeads + kv_head];
+            unsigned* counter = &counters[seg.gblock * kKvHeads + kv_head];
             const unsigned first_block = block_of(seg.unit_begin);
             const unsigned last_block = block_of(seg.unit_begin + seg.range.tiles - 1);
             if (threadIdx.x == 0) {
@@ -1055,11 +1217,9 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
             __syncthreads();
             const bool combine = sm.last;
             if (combine) {
-                // Fold the unit's partials in block order, this block's own read back
-                // like the others, so that the sum order does not depend on which
-                // block finishes last.
                 {
-                    const float* first = partials + size_t(2 * first_block + (seg.unit_begin > begin_of(first_block))) * kSlot;
+                    const float* first =
+                        partials + size_t(2 * first_block + (seg.unit_begin > begin_of(first_block))) * kSlot;
 #pragma unroll
                     for (int i = 0; i < 2; ++i) {
                         m[i] = __ldcg(first + kRows * kHeadDim + local[i]);
@@ -1077,8 +1237,7 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
                 }
                 for (unsigned b = first_block + 1; b <= last_block; ++b) {
                     const float* other = partials + size_t(2 * b + (seg.unit_begin > begin_of(b))) * kSlot;
-                    float own[2];
-                    float theirs[2];
+                    float own[2], theirs[2];
 #pragma unroll
                     for (int i = 0; i < 2; ++i) {
                         const float mo = __ldcg(other + kRows * kHeadDim + local[i]);
@@ -1104,7 +1263,6 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
                     *counter = 0;
                 }
             }
-            // sm.last is read; the next segment may set it again.
             __syncthreads();
             if (!combine) {
                 if (!has_next) {
@@ -1135,6 +1293,31 @@ __device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const 
     }
 }
 
+template <class F, int kWarps>
+__device__ __forceinline__ void prefill_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_in,
+                                                  const __nv_bfloat16* v_in, const typename F::Elem* k_cache,
+                                                  const typename F::Elem* v_cache, const __nv_bfloat16* bias,
+                                                  const __nv_bfloat16* sinks, float* partials, unsigned* counters,
+                                                  __nv_bfloat16* out, const unsigned* start_ptr, unsigned rows,
+                                                  unsigned slots, unsigned window, unsigned extent, unsigned input_keys,
+                                                  float scale, const __nv_bfloat16* rel_table_t = nullptr) {
+    prefill_attention_impl<F, kWarps, false>(q, k_in, v_in, k_cache, v_cache, nullptr, nullptr, nullptr, bias, sinks,
+                                             partials, counters, out, start_ptr, rows, slots, window, extent,
+                                             input_keys, scale, rel_table_t);
+}
+
+template <class F, int kWarps>
+__device__ __forceinline__ void prefill_attention_packed(
+    const __nv_bfloat16* q, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    const unsigned long long* states, const PackedSlice* slices, const uint32_t* block_descs,
+    const __nv_bfloat16* bias, const __nv_bfloat16* sinks, float* partials, unsigned* counters,
+    __nv_bfloat16* out, unsigned total_blocks_m, unsigned slots, unsigned window, unsigned extent,
+    unsigned input_keys, float scale) {
+    prefill_attention_impl<F, kWarps, true>(q, k_in, v_in, nullptr, nullptr, states, slices, block_descs, bias, sinks,
+                                            partials, counters, out, nullptr, total_blocks_m, slots, window, extent,
+                                            input_keys, scale, nullptr);
+}
+
 constexpr int kPrefillWarps = 8;
 
 // ============================================================================
@@ -1155,17 +1338,15 @@ constexpr int kWsThreads = kWsWarps * 32;
 
 #if !SIPHON_SM89
 __device__ __forceinline__ void mbar_init(uint64_t* bar, int count) {
-    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(bar));
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(addr), "r"(count) : "memory");
+    siphon_ptx::mbar_init(siphon_ptx::smem_addr(bar), uint32_t(count));
 }
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
-    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(bar));
-    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" :: "r"(addr) : "memory");
+    siphon_ptx::mbar_arrive(siphon_ptx::smem_addr(bar));
 }
 
 __device__ __forceinline__ void mbar_wait(uint64_t* bar, unsigned phase) {
-    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(bar));
+    const unsigned addr = siphon_ptx::smem_addr(bar);
     asm volatile(
         "{\n.reg .pred p;\n"
         "wait_ws_mbar_%=:\n"
@@ -1500,74 +1681,30 @@ __device__ __forceinline__ void prefill_ws_producer(const __nv_bfloat16* k_in, c
         if constexpr (F::kFp4) {
             constexpr int kScalesAt = kPrefillKeys * kFp4HeadBytes;
             if (tile.input) {
-                if constexpr (F::kFp4Group == 32) {
-                    auto pack_group32 = [](const __nv_bfloat16* src, uint8_t& scale) {
-                        float vals[32];
 #pragma unroll
-                        for (int q = 0; q < 4; ++q) {
-                            float tmp[8];
-                            unpack_bf16x8(*reinterpret_cast<const uint4*>(src + 8 * q), tmp);
-#pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                vals[8 * q + j] = tmp[j];
-                            }
-                        }
-                        return fp4_group32(vals, scale);
-                    };
-#pragma unroll
-                    for (int i = p_tid; i < kPrefillKeys * F::kFp4Scales; i += kPThreads) {
-                        const int row = i / F::kFp4Scales;
-                        const int group = i % F::kFp4Scales;
-                        const bool valid = tile.p0 + row < tile.end;
-                        uint4 kd = make_uint4(0, 0, 0, 0);
-                        uint4 vd = make_uint4(0, 0, 0, 0);
-                        uint8_t ks = 0;
-                        uint8_t vs = 0;
-                        if (valid) {
-                            const unsigned source = first + row;
-                            const size_t offset = size_t(source) * kKvRow + g.kv_head * kHeadDim + group * 32;
-                            kd = pack_group32(k_in + offset, ks);
-                            vd = pack_group32(v_in + offset, vs);
-                        }
+                for (int i = p_tid; i < kPrefillKeys * F::kFp4Scales; i += kPThreads) {
+                    const int row = i / F::kFp4Scales;
+                    const int group = i % F::kFp4Scales;
+                    const bool valid = tile.p0 + row < tile.end;
+                    uint8_t ks = 0;
+                    uint8_t vs = 0;
+                    const size_t offset =
+                        valid ? size_t(first + row) * kKvRow + g.kv_head * kHeadDim + group * F::kFp4Group : 0;
+                    if constexpr (F::kFp4Group == 32) {
+                        const uint4 kd = valid ? pack_fp4_group32(k_in + offset, ks) : make_uint4(0, 0, 0, 0);
+                        const uint4 vd = valid ? pack_fp4_group32(v_in + offset, vs) : make_uint4(0, 0, 0, 0);
                         const int dst_off = k4_offset(row, group);
                         *reinterpret_cast<uint4*>(&k_dst[dst_off]) = kd;
                         *reinterpret_cast<uint4*>(&v_dst[dst_off]) = vd;
-                        k_dst[kScalesAt + row * F::kFp4Scales + group] = ks;
-                        v_dst[kScalesAt + row * F::kFp4Scales + group] = vs;
-                    }
-                } else {
-                    auto pack_group = [](const __nv_bfloat16* src, uint8_t& scale) {
-                        float lo[8], hi[8], vals[16];
-                        unpack_bf16x8(*reinterpret_cast<const uint4*>(src), lo);
-                        unpack_bf16x8(*reinterpret_cast<const uint4*>(src + 8), hi);
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            vals[i] = lo[i];
-                            vals[8 + i] = hi[i];
-                        }
-                        return fp4_group(vals, scale);
-                    };
-#pragma unroll
-                    for (int i = p_tid; i < kPrefillKeys * F::kFp4Scales; i += kPThreads) {
-                        const int row = i / F::kFp4Scales;
-                        const int group = i % F::kFp4Scales;
-                        const bool valid = tile.p0 + row < tile.end;
-                        uint2 kd = make_uint2(0, 0);
-                        uint2 vd = make_uint2(0, 0);
-                        uint8_t ks = 0;
-                        uint8_t vs = 0;
-                        if (valid) {
-                            const unsigned source = first + row;
-                            const size_t offset = size_t(source) * kKvRow + g.kv_head * kHeadDim + group * 16;
-                            kd = pack_group(k_in + offset, ks);
-                            vd = pack_group(v_in + offset, vs);
-                        }
+                    } else {
+                        const uint2 kd = valid ? pack_fp4_group16(k_in + offset, ks) : make_uint2(0, 0);
+                        const uint2 vd = valid ? pack_fp4_group16(v_in + offset, vs) : make_uint2(0, 0);
                         const int dst_off = k4_offset(row, group / 2) + (group % 2) * 8;
                         *reinterpret_cast<uint2*>(&k_dst[dst_off]) = kd;
                         *reinterpret_cast<uint2*>(&v_dst[dst_off]) = vd;
-                        k_dst[kScalesAt + row * F::kFp4Scales + group] = ks;
-                        v_dst[kScalesAt + row * F::kFp4Scales + group] = vs;
                     }
+                    k_dst[kScalesAt + row * F::kFp4Scales + group] = ks;
+                    v_dst[kScalesAt + row * F::kFp4Scales + group] = vs;
                 }
             } else {
                 constexpr int kChunks = kFp4HeadBytes / 16;
@@ -3319,20 +3456,14 @@ __device__ __forceinline__ void prefill_attention_ws(const __nv_bfloat16* q, con
 }  // namespace
 
 // Writes `rows` = gridDim.x tokens' k and v ([rows, 8, 128] each) into the
-// caches at slots (*start + i) mod slots, as `rows` calls of kv_append_bf16
-// would: when rows exceeds slots, only the last `slots` rows, which those
-// calls leave behind. One block of 128 threads per token.
+// caches at slots (*start + i) mod slots, skipping overwritten rows when rows > slots.
 extern "C" __global__ void __launch_bounds__(128)
 kv_append_rows_bf16(const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat16* k_cache,
                     __nv_bfloat16* v_cache, const unsigned* start, unsigned slots) {
     if (blockIdx.x + slots < gridDim.x) {
         return;
     }
-    const size_t i = threadIdx.x * 8;
-    const size_t src = size_t(blockIdx.x) * kKvRow + i;
-    const size_t dst = size_t((*start + blockIdx.x) % slots) * kKvRow + i;
-    *reinterpret_cast<uint4*>(k_cache + dst) = *reinterpret_cast<const uint4*>(k + src);
-    *reinterpret_cast<uint4*>(v_cache + dst) = *reinterpret_cast<const uint4*>(v + src);
+    kv_store_row_bf16(k, v, k_cache, v_cache, blockIdx.x, (*start + blockIdx.x) % slots);
 }
 
 // Pre-packs `[rows, kKvRow]` BF16 keys and values into E4M3 once per sliding-window
@@ -3340,100 +3471,34 @@ kv_append_rows_bf16(const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat1
 // `cp.async` instead of re-converting every BF16 row on the fly for each Q-block.
 extern "C" __global__ void __launch_bounds__(128)
 kv_pack_fp8_rows(const __nv_bfloat16* k, const __nv_bfloat16* v, uint8_t* k8, uint8_t* v8) {
-    const size_t i = threadIdx.x * 8;
-    const size_t off = size_t(blockIdx.x) * kKvRow + i;
-    float x[8];
-    unpack_bf16x8(*reinterpret_cast<const uint4*>(k + off), x);
-    *reinterpret_cast<uint2*>(k8 + off) =
-        make_uint2(pack_e4m3x4(x[0], x[1], x[2], x[3]), pack_e4m3x4(x[4], x[5], x[6], x[7]));
-    unpack_bf16x8(*reinterpret_cast<const uint4*>(v + off), x);
-    *reinterpret_cast<uint2*>(v8 + off) =
-        make_uint2(pack_e4m3x4(x[0], x[1], x[2], x[3]), pack_e4m3x4(x[4], x[5], x[6], x[7]));
+    kv_store_row_fp8(k, v, k8, v8, blockIdx.x, blockIdx.x);
 }
 
-// The FP8 variant of `kv_append_rows_bf16`, rounding as `kv_append_fp8`.
 extern "C" __global__ void __launch_bounds__(128)
 kv_append_rows_fp8(const __nv_bfloat16* k, const __nv_bfloat16* v, uint8_t* k_cache, uint8_t* v_cache,
                    const unsigned* start, unsigned slots) {
     if (blockIdx.x + slots < gridDim.x) {
         return;
     }
-    const size_t i = threadIdx.x * 8;
-    const size_t src = size_t(blockIdx.x) * kKvRow + i;
-    const size_t dst = size_t((*start + blockIdx.x) % slots) * kKvRow + i;
-    float x[8];
-    unpack_bf16x8(*reinterpret_cast<const uint4*>(k + src), x);
-    *reinterpret_cast<uint2*>(k_cache + dst) =
-        make_uint2(pack_e4m3x4(x[0], x[1], x[2], x[3]), pack_e4m3x4(x[4], x[5], x[6], x[7]));
-    unpack_bf16x8(*reinterpret_cast<const uint4*>(v + src), x);
-    *reinterpret_cast<uint2*>(v_cache + dst) =
-        make_uint2(pack_e4m3x4(x[0], x[1], x[2], x[3]), pack_e4m3x4(x[4], x[5], x[6], x[7]));
+    kv_store_row_fp8(k, v, k_cache, v_cache, blockIdx.x, (*start + blockIdx.x) % slots);
 }
 
-// The NVFP4 variant of `kv_append_rows_bf16`: thread i of a row's 64 rounds group i
-// (16 elements of head i / 8) of its key and value as kv_round_bf16's NVFP4 mode does.
 extern "C" __global__ void __launch_bounds__(64)
 kv_append_rows_fp4(const __nv_bfloat16* k, const __nv_bfloat16* v, uint8_t* k_cache, uint8_t* v_cache,
                    const unsigned* start, unsigned slots) {
     if (blockIdx.x + slots < gridDim.x) {
         return;
     }
-    const int head = threadIdx.x / kFp4HeadScales;
-    const int group = threadIdx.x % kFp4HeadScales;
-    const size_t src = size_t(blockIdx.x) * kKvRow + threadIdx.x * 16;
-    const unsigned slot = (*start + blockIdx.x) % slots;
-#pragma unroll
-    for (int kv = 0; kv < 2; ++kv) {
-        const __nv_bfloat16* x = kv == 0 ? k : v;
-        float lo[8];
-        float hi[8];
-        unpack_bf16x8(*reinterpret_cast<const uint4*>(x + src), lo);
-        unpack_bf16x8(*reinterpret_cast<const uint4*>(x + src + 8), hi);
-        float vals[16];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            vals[i] = lo[i];
-            vals[8 + i] = hi[i];
-        }
-        uint8_t scale;
-        const uint2 data = fp4_group(vals, scale);
-        uint8_t* cache = kv == 0 ? k_cache : v_cache;
-        *reinterpret_cast<uint2*>(cache + fp4_data(slot, head) + group * 8) = data;
-        cache[fp4_scales(slot, head) + group] = scale;
-    }
+    kv_store_row_fp4<Fp4Format>(k, v, k_cache, v_cache, blockIdx.x, (*start + blockIdx.x) % slots);
 }
 
-// Group-32 NVFP4 variant of `kv_append_rows_fp4` (544 B/slot): 32 threads per row
-// (8 heads x 4 groups of 32 elements).
 extern "C" __global__ void __launch_bounds__(32)
 kv_append_rows_fp4_g32(const __nv_bfloat16* k, const __nv_bfloat16* v, uint8_t* k_cache, uint8_t* v_cache,
                        const unsigned* start, unsigned slots) {
     if (blockIdx.x + slots < gridDim.x) {
         return;
     }
-    const int head = threadIdx.x / kFp4G32HeadScales;
-    const int group = threadIdx.x % kFp4G32HeadScales;
-    const size_t src = size_t(blockIdx.x) * kKvRow + threadIdx.x * 32;
-    const unsigned slot = (*start + blockIdx.x) % slots;
-#pragma unroll
-    for (int kv = 0; kv < 2; ++kv) {
-        const __nv_bfloat16* x = kv == 0 ? k : v;
-        float vals[32];
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            float tmp[8];
-            unpack_bf16x8(*reinterpret_cast<const uint4*>(x + src + 8 * q), tmp);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                vals[8 * q + j] = tmp[j];
-            }
-        }
-        uint8_t scale;
-        const uint4 data = fp4_group32(vals, scale);
-        uint8_t* cache = kv == 0 ? k_cache : v_cache;
-        *reinterpret_cast<uint4*>(cache + fp4_data_f<Fp4G32Format>(slot, head) + group * 16) = data;
-        cache[fp4_scales_f<Fp4G32Format>(slot, head) + group] = scale;
-    }
+    kv_store_row_fp4<Fp4G32Format>(k, v, k_cache, v_cache, blockIdx.x, (*start + blockIdx.x) % slots);
 }
 
 // `prefill_attention_bf16` over NVFP4 caches (global and sliding rings with `input_keys == 1`).
@@ -3541,1065 +3606,57 @@ static_assert(kPrefillKeys * (kFp4HeadBytes + kFp4G32HeadScales) <= PrefillShare
 
 namespace {
 
-// Upper bound on sum_s ceil(row_len[s] * 3 / 128) across S <= 64 slices totaling <= 4096
-// rows: at most 64 + 95 = 159 blocks, rounded up to 192 (6 blocks per warp-0 lane).
-constexpr int kPrefillPackedMaxBlocks = 192;
-
-template <class F, int kWarps>
-struct alignas(16) PrefillPackedShared {
-    static constexpr bool kFp8 = sizeof(typename F::Elem) == 1;
-    static constexpr bool kMma8 = IsFp8Mma<F>::value;
-    static constexpr int kRows = 16 * kWarps;
-    static constexpr int kStages = kFp8 ? 1 : 2;
-    static constexpr int kKTile = kMma8 ? kPrefillKeys * kHeadDim / 2 : kPrefillKeys * kHeadDim;
-    static constexpr int kVTile = kMma8 ? 16 : kPrefillKeys * kHeadDim;
-    __nv_bfloat16 k[kStages][kKTile];
-    __nv_bfloat16 v[kStages][kVTile];
-    static constexpr int kStaged = kFp8 ? kPrefillKeys * kHeadDim : 16;
-    uint8_t k8[2][kStaged];
-    uint8_t v8[2][kStaged];
-    __nv_bfloat16 bias[kRows * kBiasStride];
-    unsigned tiles[kPrefillPackedMaxBlocks + 1];
-    uint16_t block_desc[kPrefillPackedMaxBlocks];
-    bool last;
-};
-
-struct PrefillPackedSegment {
-    PrefillRange range;
-    unsigned begin;
-    unsigned unit_begin;
-    unsigned t_begin;
-    unsigned t_end;
-    unsigned row_start;
-    unsigned rows;
-    unsigned start;
-    unsigned state_idx;
-    int gblock;
-    int block_m;
-    int kv_head;
-};
-
-template <class F, int kWarps>
-__device__ __forceinline__ void prefill_attention_packed(
-    const __nv_bfloat16* q, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
-    const unsigned long long* states, const PackedSlice* slices, const uint32_t* block_descs,
-    const __nv_bfloat16* bias, const __nv_bfloat16* sinks, float* partials, unsigned* counters,
-    __nv_bfloat16* out, unsigned total_blocks_m, unsigned slots, unsigned window, unsigned extent,
-    unsigned input_keys, float scale) {
-    using Shared = PrefillPackedShared<F, kWarps>;
-    constexpr int kThreads = kWarps * 32;
-    constexpr int kRows = Shared::kRows;
-    constexpr bool kFp8 = Shared::kFp8;
-    constexpr bool kMma8 = Shared::kMma8;
-    constexpr float kPLog2 = kMma8 ? kPScaleLog2Fp8 : kPScaleLog2;
-    constexpr float kP = kMma8 ? kPScaleFp8 : kPScale;
-    constexpr int kSlot = kRows * (kHeadDim + 2);
-    extern __shared__ __align__(16) unsigned char prefill_packed_smem[];
-    Shared& sm = *reinterpret_cast<Shared*>(prefill_packed_smem);
-
-    const int warp = threadIdx.x / 32;
-    const int lane = threadIdx.x % 32;
-
-    auto range_of = [&](const PackedSlice& sl, int block_m) {
-        PrefillRange r;
-        const unsigned total_m = sl.row_len * kGroup;
-        const unsigned cache_end = input_keys ? sl.kv_start : sl.kv_start + sl.row_len;
-        const unsigned m0 = unsigned(block_m) * kRows;
-        r.r_lo = m0 / kGroup;
-        r.r_hi = (min(m0 + kRows, total_m) - 1) / kGroup;
-        r.hi = sl.kv_start + r.r_hi + 1;
-        r.lo = window != 0 && sl.kv_start + r.r_lo + 1 > window
-                   ? sl.kv_start + r.r_lo + 1 - window
-                   : 0;
-        r.a_end = min(r.hi, cache_end);
-        r.a_tiles = r.a_end > r.lo ? (r.a_end - r.lo + kPrefillKeys - 1) / kPrefillKeys : 0;
-        r.b_lo = max(r.lo, cache_end);
-        const unsigned b_tiles = r.hi > r.b_lo ? (r.hi - r.b_lo + kPrefillKeys - 1) / kPrefillKeys : 0;
-        r.tiles = r.a_tiles + b_tiles;
-        return r;
-    };
-
-    // Warp 0 scans the tile counts across all `total_blocks_m <= 192` global blocks
-    // (6 blocks per lane), storing prefix sums in `sm.tiles` and descriptors in `sm.block_desc`.
-    if (warp == 0) {
-        unsigned c[6] = {0, 0, 0, 0, 0, 0};
-#pragma unroll
-        for (int k = 0; k < 6; ++k) {
-            const int gb = 6 * lane + k;
-            if (gb < int(total_blocks_m)) {
-                const uint32_t desc = block_descs[gb];
-                sm.block_desc[gb] = uint16_t(desc);
-                const int si = int(desc & 0xffu);
-                const int bm = int(desc >> 8);
-                c[k] = range_of(slices[si], bm).tiles * kKvHeads;
-            }
-        }
-        const unsigned sum6 = c[0] + c[1] + c[2] + c[3] + c[4] + c[5];
-        unsigned inclusive = sum6;
-#pragma unroll
-        for (int offset = 1; offset < 32; offset *= 2) {
-            const unsigned v = __shfl_up_sync(0xffffffffu, inclusive, offset);
-            inclusive += lane >= offset ? v : 0;
-        }
-        const unsigned exclusive = inclusive - sum6;
-        unsigned running = exclusive;
-#pragma unroll
-        for (int k = 0; k < 6; ++k) {
-            const int gb = 6 * lane + k;
-            if (gb <= int(total_blocks_m)) {
-                sm.tiles[gb] = running;
-            }
-            running += c[k];
-        }
-        if (lane == 31 && total_blocks_m == kPrefillPackedMaxBlocks) {
-            sm.tiles[kPrefillPackedMaxBlocks] = inclusive;
-        }
-    }
-    __syncthreads();
-
-    const unsigned total = sm.tiles[total_blocks_m];
-    const unsigned grid = min(gridDim.x, total);
-    if (blockIdx.x >= grid) {
+template <class F>
+__device__ __forceinline__ void kv_append_rows_packed_impl(const __nv_bfloat16* k, const __nv_bfloat16* v,
+                                                           const unsigned long long* states,
+                                                           const PackedSlice* slices, int num_slices,
+                                                           unsigned slots) {
+    const uint32_t row = blockIdx.x;
+    const PackedSlice sl = slices[find_packed_slice(slices, num_slices, row)];
+    const uint32_t local = row - sl.row_start;
+    if (local + slots < sl.row_len) {
         return;
     }
-    auto begin_of = [&](unsigned b) { return unsigned((unsigned long long)b * total / grid); };
-    auto block_of = [&](unsigned x) { return unsigned(((unsigned long long)(x + 1) * grid - 1) / total); };
-    const unsigned my_begin = begin_of(blockIdx.x);
-    const unsigned my_end = begin_of(blockIdx.x + 1);
-    const float score_scale = scale * kLog2e;
-
-    int gblock = 0;
-    auto segment_at = [&](unsigned x) {
-        PrefillPackedSegment g;
-        while (sm.tiles[gblock + 1] <= x) {
-            ++gblock;
-        }
-        const uint16_t desc = sm.block_desc[gblock];
-        const int si = int(desc & 0xffu);
-        const int bm = int(desc >> 8);
-        const PackedSlice sl = slices[si];
-        g.gblock = gblock;
-        g.block_m = bm;
-        g.row_start = sl.row_start;
-        g.rows = sl.row_len;
-        g.start = sl.kv_start;
-        g.state_idx = sl.state_idx;
-        g.range = range_of(sl, bm);
-        g.kv_head = int((x - sm.tiles[gblock]) / g.range.tiles);
-        g.unit_begin = sm.tiles[gblock] + g.kv_head * g.range.tiles;
-        g.begin = x;
-        g.t_begin = x - g.unit_begin;
-        g.t_end = min(my_end, g.unit_begin + g.range.tiles) - g.unit_begin;
-        return g;
-    };
-
-    auto tile_at = [&](const PrefillPackedSegment& g, unsigned t) {
-        const PrefillRange& range = g.range;
-        PrefillTile tile;
-        tile.input = t >= range.a_tiles;
-        tile.p0 = tile.input ? range.b_lo + (t - range.a_tiles) * kPrefillKeys : range.lo + t * kPrefillKeys;
-        tile.end = tile.input ? range.hi : range.a_end;
-        const unsigned last = tile.p0 + kPrefillKeys - 1;
-        tile.full = last < tile.end && last <= g.start + range.r_lo &&
-                    (window == 0 || g.start + range.r_hi - tile.p0 < window);
-        tile.biased = int(g.start + range.r_lo) - int(last) < int(extent);
-        tile.near = g.start + range.r_hi - tile.p0 < extent;
-        return tile;
-    };
-
-    auto k_cache_of = [&](const PrefillPackedSegment& g) {
-        return reinterpret_cast<const typename F::Elem*>(states[size_t(g.state_idx) * 6 + 0]);
-    };
-    auto v_cache_of = [&](const PrefillPackedSegment& g) {
-        return reinterpret_cast<const typename F::Elem*>(states[size_t(g.state_idx) * 6 + 1]);
-    };
-    auto k_in_of = [&](const PrefillPackedSegment& g) { return k_in + size_t(g.row_start) * kKvRow; };
-    auto v_in_of = [&](const PrefillPackedSegment& g) { return v_in + size_t(g.row_start) * kKvRow; };
-
-    auto copy_bf16 = [&](const PrefillPackedSegment& g, const PrefillTile& tile, __nv_bfloat16* dst,
-                         const __nv_bfloat16* src, int thread, int threads) {
-        const unsigned first = tile.input ? tile.p0 - g.start : tile.p0 % slots;
-        const unsigned wrap = tile.input ? 0xffffffffu : slots;
-        constexpr int kChunks = kHeadDim / 8;
-        const int chunk = thread % kChunks;
-#pragma unroll 4
-        for (int row = thread / kChunks; row < kPrefillKeys; row += threads / kChunks) {
-            const bool valid = tile.p0 + row < tile.end;
-            unsigned source = first + row;
-            source = source >= wrap ? source - wrap : source;
-            const size_t offset = size_t(valid ? source : 0) * kKvRow + g.kv_head * kHeadDim + chunk * 8;
-            copy_async16(&dst[swizzle(row, chunk)], src + offset, valid);
-        }
-    };
-
-    auto load = [&](const PrefillPackedSegment& g, const PrefillTile& tile, int stage) {
-        const unsigned first = tile.input ? tile.p0 - g.start : tile.p0 % slots;
-        const unsigned wrap = tile.input ? 0xffffffffu : slots;
-        const typename F::Elem* kc = k_cache_of(g);
-        const typename F::Elem* vc = v_cache_of(g);
-        if constexpr (F::kFp4) {
-            constexpr int kScalesAt = kPrefillKeys * kFp4HeadBytes;
-            if (tile.input) {
-                const __nv_bfloat16* kin = k_in_of(g);
-                const __nv_bfloat16* vin = v_in_of(g);
-                if constexpr (F::kFp4Group == 32) {
-                    auto pack_group32 = [](const __nv_bfloat16* src, uint8_t& scale) {
-                        float vals[32];
-#pragma unroll
-                        for (int q = 0; q < 4; ++q) {
-                            float tmp[8];
-                            unpack_bf16x8(*reinterpret_cast<const uint4*>(src + 8 * q), tmp);
-#pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                vals[8 * q + j] = tmp[j];
-                            }
-                        }
-                        return fp4_group32(vals, scale);
-                    };
-#pragma unroll
-                    for (int i = threadIdx.x; i < kPrefillKeys * F::kFp4Scales; i += kThreads) {
-                        const int row = i / F::kFp4Scales;
-                        const int group = i % F::kFp4Scales;
-                        const bool valid = tile.p0 + row < tile.end;
-                        uint4 kd = make_uint4(0, 0, 0, 0);
-                        uint4 vd = make_uint4(0, 0, 0, 0);
-                        uint8_t ks = 0;
-                        uint8_t vs = 0;
-                        if (valid) {
-                            const unsigned source = first + row;
-                            const size_t offset = size_t(source) * kKvRow + g.kv_head * kHeadDim + group * 32;
-                            kd = pack_group32(kin + offset, ks);
-                            vd = pack_group32(vin + offset, vs);
-                        }
-                        *reinterpret_cast<uint4*>(&sm.k8[stage][row * kFp4HeadBytes + group * 16]) = kd;
-                        *reinterpret_cast<uint4*>(&sm.v8[stage][row * kFp4HeadBytes + group * 16]) = vd;
-                        sm.k8[stage][kScalesAt + row * F::kFp4Scales + group] = ks;
-                        sm.v8[stage][kScalesAt + row * F::kFp4Scales + group] = vs;
-                    }
-                } else {
-                    auto pack_group = [](const __nv_bfloat16* src, uint8_t& scale) {
-                        float lo[8], hi[8], vals[16];
-                        unpack_bf16x8(*reinterpret_cast<const uint4*>(src), lo);
-                        unpack_bf16x8(*reinterpret_cast<const uint4*>(src + 8), hi);
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            vals[i] = lo[i];
-                            vals[8 + i] = hi[i];
-                        }
-                        return fp4_group(vals, scale);
-                    };
-#pragma unroll
-                    for (int i = threadIdx.x; i < kPrefillKeys * F::kFp4Scales; i += kThreads) {
-                        const int row = i / F::kFp4Scales;
-                        const int group = i % F::kFp4Scales;
-                        const bool valid = tile.p0 + row < tile.end;
-                        uint2 kd = make_uint2(0, 0);
-                        uint2 vd = make_uint2(0, 0);
-                        uint8_t ks = 0;
-                        uint8_t vs = 0;
-                        if (valid) {
-                            const unsigned source = first + row;
-                            const size_t offset = size_t(source) * kKvRow + g.kv_head * kHeadDim + group * 16;
-                            kd = pack_group(kin + offset, ks);
-                            vd = pack_group(vin + offset, vs);
-                        }
-                        *reinterpret_cast<uint2*>(&sm.k8[stage][row * kFp4HeadBytes + group * 8]) = kd;
-                        *reinterpret_cast<uint2*>(&sm.v8[stage][row * kFp4HeadBytes + group * 8]) = vd;
-                        sm.k8[stage][kScalesAt + row * F::kFp4Scales + group] = ks;
-                        sm.v8[stage][kScalesAt + row * F::kFp4Scales + group] = vs;
-                    }
-                }
-            } else {
-                constexpr int kChunks = kFp4HeadBytes / 16;
-                const int chunk = threadIdx.x % kChunks;
-#pragma unroll
-                for (int row = threadIdx.x / kChunks; row < kPrefillKeys; row += kThreads / kChunks) {
-                    const bool valid = tile.p0 + row < tile.end;
-                    unsigned source = first + row;
-                    source = source >= wrap ? source - wrap : source;
-                    const unsigned slot = valid ? source : 0;
-                    const size_t offset = fp4_data_f<F>(slot, g.kv_head) + chunk * 16;
-                    copy_async16(&sm.k8[stage][row * kFp4HeadBytes + chunk * 16], kc + offset, valid);
-                    copy_async16(&sm.v8[stage][row * kFp4HeadBytes + chunk * 16], vc + offset, valid);
-                    if (chunk == 0) {
-                        const size_t scales = fp4_scales_f<F>(slot, g.kv_head);
-                        copy_async_scales<F::kFp4Scales>(&sm.k8[stage][kScalesAt + row * F::kFp4Scales],
-                                                         kc + scales, valid);
-                        copy_async_scales<F::kFp4Scales>(&sm.v8[stage][kScalesAt + row * F::kFp4Scales],
-                                                         vc + scales, valid);
-                    }
-                }
-            }
-        } else if constexpr (kFp8) {
-            constexpr int kChunks = kHeadDim / 16;
-            const int chunk = threadIdx.x % kChunks;
-            const __nv_bfloat16* kin = k_in_of(g);
-            const __nv_bfloat16* vin = v_in_of(g);
-#pragma unroll
-            for (int row = threadIdx.x / kChunks; row < kPrefillKeys; row += kThreads / kChunks) {
-                const bool valid = tile.p0 + row < tile.end;
-                unsigned source = first + row;
-                source = source >= wrap ? source - wrap : source;
-                if (tile.input) {
-                    uint4 kk = make_uint4(0, 0, 0, 0);
-                    uint4 vv = make_uint4(0, 0, 0, 0);
-                    if (valid) {
-                        const size_t offset = size_t(source) * kKvRow + g.kv_head * kHeadDim + chunk * 16;
-                        auto pack16 = [](const __nv_bfloat16* src) {
-                            float a[8], b[8];
-                            unpack_bf16x8(*reinterpret_cast<const uint4*>(src), a);
-                            unpack_bf16x8(*reinterpret_cast<const uint4*>(src + 8), b);
-                            return make_uint4(pack_e4m3x4(a[0], a[1], a[2], a[3]),
-                                              pack_e4m3x4(a[4], a[5], a[6], a[7]),
-                                              pack_e4m3x4(b[0], b[1], b[2], b[3]),
-                                              pack_e4m3x4(b[4], b[5], b[6], b[7]));
-                        };
-                        kk = pack16(kin + offset);
-                        vv = pack16(vin + offset);
-                    }
-                    if constexpr (kMma8) {
-                        *reinterpret_cast<uint4*>(&sm.k8[stage][k8_offset(row, chunk)]) = kk;
-                        *reinterpret_cast<uint4*>(&sm.v8[stage][v8_offset(row, chunk)]) = vv;
-                    } else {
-                        *reinterpret_cast<uint4*>(&sm.k8[stage][row * kHeadDim + chunk * 16]) = kk;
-                        *reinterpret_cast<uint4*>(&sm.v8[stage][row * kHeadDim + chunk * 16]) = vv;
-                    }
-                } else {
-                    const size_t offset = size_t(valid ? source : 0) * kKvRow + g.kv_head * kHeadDim + chunk * 16;
-                    if constexpr (kMma8) {
-                        copy_async16(&sm.k8[stage][k8_offset(row, chunk)], kc + offset, valid);
-                        copy_async16(&sm.v8[stage][v8_offset(row, chunk)], vc + offset, valid);
-                    } else {
-                        copy_async16(&sm.k8[stage][row * kHeadDim + chunk * 16], kc + offset, valid);
-                        copy_async16(&sm.v8[stage][row * kHeadDim + chunk * 16], vc + offset, valid);
-                    }
-                }
-            }
-        } else {
-            copy_bf16(g, tile, sm.k[stage], tile.input ? k_in_of(g) : reinterpret_cast<const __nv_bfloat16*>(kc),
-                      threadIdx.x, kThreads);
-            copy_bf16(g, tile, sm.v[stage], tile.input ? v_in_of(g) : reinterpret_cast<const __nv_bfloat16*>(vc),
-                      threadIdx.x, kThreads);
-        }
-        copy_async_commit();
-    };
-
-    auto load_bias = [&](const PrefillPackedSegment& g, const PrefillTile& tile) {
-        const unsigned total_m = g.rows * kGroup;
-        const unsigned m0 = g.block_m * kRows;
-        const int top = int(tile.p0) + kPrefillKeys - 1;
-#pragma unroll
-        for (int i = lane; i < 16 * kBiasChunks; i += 32) {
-            const int row = warp * 16 + i / kBiasChunks;
-            const int c = i % kBiasChunks;
-            const unsigned mg = m0 + row;
-            const unsigned r = mg / kGroup;
-            const int chunk = ((int(g.start + r) - top) >> 3) + c;
-            const bool valid = mg < total_m && chunk >= 0 && (chunk + 1) * 8 <= int(extent);
-            const __nv_bfloat16* src =
-                bias + (size_t(g.row_start + r) * kHeads + g.kv_head * kGroup + mg % kGroup) * extent + chunk * 8;
-            copy_async16(&sm.bias[row * kBiasStride + c * 8], valid ? src : bias, valid);
-        }
-        copy_async_commit();
-    };
-
-    uint32_t qa[kMma8 ? 1 : kHeadDim / 16][4];
-    uint32_t qa8[kMma8 ? kHeadDim / 32 : 1][4];
-    uint32_t qs[kMma8 ? kHeadDim / 32 : 1];
-    float q_outer[2] = {1.f, 1.f};
-    auto load_q8 = [&](const PrefillPackedSegment& g) {
-        const unsigned total_m = g.rows * kGroup;
-#if SIPHON_SM89
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const unsigned mg = g.block_m * kRows + warp * 16 + lane / 4 + 8 * i;
-            const bool valid = mg < total_m;
-            const size_t head =
-                size_t(g.row_start + (valid ? mg / kGroup : 0)) * kHeads + g.kv_head * kGroup + mg % kGroup;
-            const __nv_bfloat16* row = q + head * kHeadDim + (lane % 4) * 4;
-            float x[kHeadDim / 32][8];
-            float amax = 0.f;
-#pragma unroll
-            for (int s = 0; s < kHeadDim / 32; ++s) {
-                float lo4[4];
-                float hi4[4];
-                unpack_bf16x4(valid ? *reinterpret_cast<const uint2*>(row + 32 * s) : make_uint2(0, 0), lo4);
-                unpack_bf16x4(valid ? *reinterpret_cast<const uint2*>(row + 32 * s + 16) : make_uint2(0, 0), hi4);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    x[s][j] = lo4[j];
-                    x[s][4 + j] = hi4[j];
-                    amax = fmaxf(amax, fmaxf(fabsf(lo4[j]), fabsf(hi4[j])));
-                }
-            }
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-            const float sc = __fmul_rn(amax, 1.f / 448.f);
-            const float inv = amax > 0.f ? __fdiv_rn(448.f, amax) : 0.f;
-            q_outer[i] = sc;
-#pragma unroll
-            for (int s = 0; s < kHeadDim / 32; ++s) {
-                qa8[s][i] = pack_e4m3x4(x[s][0] * inv, x[s][1] * inv, x[s][2] * inv, x[s][3] * inv);
-                qa8[s][2 + i] = pack_e4m3x4(x[s][4] * inv, x[s][5] * inv, x[s][6] * inv, x[s][7] * inv);
-            }
-        }
-#pragma unroll
-        for (int s = 0; s < kHeadDim / 32; ++s) {
-            qs[s] = 0x7f7f7f7fu;
-        }
-#else
-        uint32_t scale[2][kHeadDim / 32];
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const unsigned mg = g.block_m * kRows + warp * 16 + lane / 4 + 8 * i;
-            const bool valid = mg < total_m;
-            const size_t head =
-                size_t(g.row_start + (valid ? mg / kGroup : 0)) * kHeads + g.kv_head * kGroup + mg % kGroup;
-            const __nv_bfloat16* row = q + head * kHeadDim + (lane % 4) * 4;
-#pragma unroll
-            for (int s = 0; s < kHeadDim / 32; ++s) {
-                float x[8];
-                float lo4[4];
-                float hi4[4];
-                unpack_bf16x4(valid ? *reinterpret_cast<const uint2*>(row + 32 * s) : make_uint2(0, 0), lo4);
-                unpack_bf16x4(valid ? *reinterpret_cast<const uint2*>(row + 32 * s + 16) : make_uint2(0, 0), hi4);
-                float amax = 0.f;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    x[j] = lo4[j];
-                    x[4 + j] = hi4[j];
-                    amax = fmaxf(amax, fmaxf(fabsf(lo4[j]), fabsf(hi4[j])));
-                }
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                const float raw = __fmul_rn(amax, 1.f / 448.f);
-                const int exponent = max(((__float_as_int(raw) + 0x007fffff) & 0x7f800000) >> 23, 1);
-                const float inverse = __int_as_float((254 - exponent) << 23);
-                scale[i][s] = unsigned(exponent);
-                qa8[s][i] = pack_e4m3x4(x[0] * inverse, x[1] * inverse, x[2] * inverse, x[3] * inverse);
-                qa8[s][2 + i] = pack_e4m3x4(x[4] * inverse, x[5] * inverse, x[6] * inverse, x[7] * inverse);
-            }
-        }
-#pragma unroll
-        for (int s = 0; s < kHeadDim / 32; ++s) {
-            qs[s] = lane & 1 ? scale[1][s] : scale[0][s];
-        }
-#endif
-    };
-    auto load_q = [&](const PrefillPackedSegment& g) {
-        if constexpr (kMma8) {
-            load_q8(g);
-        } else {
-            const unsigned total_m = g.rows * kGroup;
-#pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const unsigned mg = g.block_m * kRows + warp * 16 + lane / 4 + 8 * i;
-                const bool valid = mg < total_m;
-                const size_t head =
-                    size_t(g.row_start + (valid ? mg / kGroup : 0)) * kHeads + g.kv_head * kGroup + mg % kGroup;
-                const __nv_bfloat16* row = q + head * kHeadDim + (lane % 4) * 2;
-#pragma unroll
-                for (int s = 0; s < kHeadDim / 16; ++s) {
-                    uint32_t lo = valid ? *reinterpret_cast<const uint32_t*>(row + 16 * s) : 0;
-                    uint32_t hi = valid ? *reinterpret_cast<const uint32_t*>(row + 16 * s + 8) : 0;
-                    if constexpr (F::kFp4) {
-                        lo = bf16x2_to_f16x2(lo);
-                        hi = bf16x2_to_f16x2(hi);
-                    }
-                    qa[s][i] = lo;
-                    qa[s][2 + i] = hi;
-                }
-            }
-        }
-    };
-
-    auto pv = [&](float (&o)[kHeadDim / 8][4], const uint32_t (&pa)[kPrefillKeys / 16][4],
-                  const __nv_bfloat16* values) {
-#pragma unroll
-        for (int kk = 0; kk < kPrefillKeys / 16; ++kk) {
-#pragma unroll
-            for (int dp = 0; dp < kHeadDim / 16; ++dp) {
-                uint32_t b[4];
-                ldmatrix_x4_trans(b, values + swizzle(kk * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), 2 * dp + (lane >> 4)));
-                if constexpr (!kFp8) {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        b[i] = bf16x2_to_f16x2(b[i]);
-                    }
-                }
-                mma_f16(o[2 * dp], pa[kk], b[0], b[1]);
-                mma_f16(o[2 * dp + 1], pa[kk], b[2], b[3]);
-            }
-        }
-    };
-
-    auto pv8 = [&](float (&o)[kHeadDim / 8][4], const uint32_t (&pa)[kPrefillKeys / 32][4]) {
-#pragma unroll
-        for (int kk = 0; kk < kPrefillKeys / 32; ++kk) {
-#pragma unroll
-            for (int dp = 0; dp < kHeadDim / 16; ++dp) {
-                uint32_t b[4];
-                const int dim = dp * 16 + (lane & 7) + 8 * (lane >> 4);
-                ldmatrix_x4(b, reinterpret_cast<const uint8_t*>(sm.k[0]) + vt_offset(dim, 2 * kk + ((lane >> 3) & 1)));
-                mma_fp8(o[2 * dp], pa[kk], b[0], b[1], 0x7f7f7f7fu);
-                mma_fp8(o[2 * dp + 1], pa[kk], b[2], b[3], 0x7f7f7f7fu);
-            }
-        }
-    };
-
-    constexpr bool kSkew = !kFp8;
-    const bool late = kSkew && warp >= kWarps / 2;
-    uint32_t pending[kPrefillKeys / 16][4];
-    bool has_pending = false;
-
-    PrefillPackedSegment seg = segment_at(my_begin);
-    int stage = 0;
-    {
-        const PrefillTile first = tile_at(seg, seg.t_begin);
-        load(seg, first, 0);
-        if (first.biased) {
-            load_bias(seg, first);
-        }
-        load_q(seg);
-    }
-
-    for (;;) {
-        const bool has_next = seg.unit_begin + seg.t_end < my_end;
-        const PrefillPackedSegment next_seg = segment_at(has_next ? seg.unit_begin + seg.t_end : seg.begin);
-        const unsigned total_m = seg.rows * kGroup;
-        const unsigned m0 = seg.block_m * kRows;
-        const int kv_head = seg.kv_head;
-
-        int local[2];
-        bool valid_row[2];
-        unsigned position[2];
-        size_t row_head[2];
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            local[i] = warp * 16 + lane / 4 + 8 * i;
-            const unsigned mg = m0 + local[i];
-            valid_row[i] = mg < total_m;
-            const unsigned r = valid_row[i] ? mg / kGroup : 0;
-            position[i] = seg.start + r;
-            row_head[i] = size_t(seg.row_start + r) * kHeads + kv_head * kGroup + mg % kGroup;
-        }
-
-        float m[2];
-        float l[2];
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            m[i] = -FLT_MAX;
-            l[i] = 0.f;
-            if (seg.t_begin == 0) {
-                m[i] = valid_row[i] ? __bfloat162float(sinks[row_head[i]]) * kLog2e : 0.f;
-                l[i] = lane % 4 == 0 ? kP : 0.f;
-            }
-        }
-        float o[kHeadDim / 8][4] = {};
-        constexpr bool kHasQOuter = SIPHON_SM89 && kMma8;
-        const float row_score_scale[2] = {
-            kHasQOuter ? score_scale * q_outer[0] : score_scale,
-            kHasQOuter ? score_scale * q_outer[1] : score_scale,
-        };
-
-        for (unsigned t = seg.t_begin; t < seg.t_end; ++t) {
-            const PrefillTile tile = tile_at(seg, t);
-            copy_async_wait_all();
-            __syncthreads();
-            const bool last_tile = t + 1 == seg.t_end;
-            const bool more = !last_tile || has_next;
-            const PrefillPackedSegment& next_owner = last_tile ? next_seg : seg;
-            const PrefillTile next = tile_at(next_owner, last_tile ? next_seg.t_begin : t + 1);
-            if constexpr (kSkew) {
-                if (more) {
-                    copy_bf16(next_owner, next, sm.k[1 - stage],
-                              next.input ? k_in_of(next_owner)
-                                         : reinterpret_cast<const __nv_bfloat16*>(k_cache_of(next_owner)),
-                              threadIdx.x, kThreads);
-                    copy_async_commit();
-                }
-                if (late) {
-                    if (has_pending) {
-                        pv(o, pending, sm.v[1 - stage]);
-                        has_pending = false;
-                    }
-                    asm volatile("bar.sync 1, %0;" ::"r"(kThreads / 2) : "memory");
-                    if (more) {
-                        copy_bf16(next_owner, next, sm.v[1 - stage],
-                                  next.input ? v_in_of(next_owner)
-                                             : reinterpret_cast<const __nv_bfloat16*>(v_cache_of(next_owner)),
-                                  threadIdx.x - kThreads / 2, kThreads / 2);
-                        copy_async_commit();
-                    }
-                }
-            } else if (more) {
-                load(next_owner, next, 1 - stage);
-            }
-            if constexpr (kMma8) {
-                const int tt = lane % 4;
-                const int base_key = 32 * (lane / 8 % 2) + 16 * (lane / 4 % 2) + 2 * tt;
-                const int pos = 32 * (lane / 8 % 2) + 16 * (lane / 4 % 2) + 4 * tt;
-#pragma unroll
-                for (int it = 0; it < 2; ++it) {
-                    const int quad = 2 * (warp + kWarps * it) + lane / 16;
-                    uint32_t w[4];
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int key = base_key + 8 * (j / 2) + j % 2;
-                        w[j] = *reinterpret_cast<const uint32_t*>(&sm.v8[stage][v8_offset(key, quad / 4) + 4 * (quad % 4)]);
-                    }
-                    const uint32_t t0 = prmt(w[0], w[1], 0x5140u);
-                    const uint32_t t1 = prmt(w[2], w[3], 0x5140u);
-                    const uint32_t t2 = prmt(w[0], w[1], 0x7362u);
-                    const uint32_t t3 = prmt(w[2], w[3], 0x7362u);
-                    const uint32_t out4[4] = {prmt(t0, t1, 0x5410u), prmt(t0, t1, 0x7632u), prmt(t2, t3, 0x5410u),
-                                              prmt(t2, t3, 0x7632u)};
-#pragma unroll
-                    for (int d = 0; d < 4; ++d) {
-                        const int dim = 4 * quad + d;
-                        *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(sm.k[0]) + vt_offset(dim, pos / 16) +
-                                                     pos % 16) = out4[d];
-                    }
-                }
-                __syncthreads();
-            } else if constexpr (F::kFp4) {
-                constexpr int kScalesAt = kPrefillKeys * kFp4HeadBytes;
-                for (int i = threadIdx.x; i < kPrefillKeys * kFp4HeadScales; i += kThreads) {
-                    const int row = i / kFp4HeadScales;
-                    const int group = i % kFp4HeadScales;
-                    const int s_group = group / (F::kFp4Group / 16);
-#pragma unroll
-                    for (int kv = 0; kv < 2; ++kv) {
-                        const uint8_t* staged = kv == 0 ? sm.k8[stage] : sm.v8[stage];
-                        const uint2 raw = *reinterpret_cast<const uint2*>(&staged[row * kFp4HeadBytes + group * 8]);
-                        const __half2 sc = e4m3_half2(staged[kScalesAt + row * F::kFp4Scales + s_group]);
-                        uint32_t h[8];
-                        uint32_t lo[4];
-                        uint32_t hi[4];
-                        e2m1x8_to_f16x8(raw.x, lo);
-                        e2m1x8_to_f16x8(raw.y, hi);
-#pragma unroll
-                        for (int w = 0; w < 4; ++w) {
-                            h[w] = hmul2_bits(lo[w], sc);
-                            h[4 + w] = hmul2_bits(hi[w], sc);
-                        }
-                        __nv_bfloat16* dst = kv == 0 ? sm.k[0] : sm.v[0];
-                        *reinterpret_cast<uint4*>(&dst[swizzle(row, 2 * group)]) = make_uint4(h[0], h[1], h[2], h[3]);
-                        *reinterpret_cast<uint4*>(&dst[swizzle(row, 2 * group + 1)]) =
-                            make_uint4(h[4], h[5], h[6], h[7]);
-                    }
-                }
-                __syncthreads();
-            } else if constexpr (kFp8) {
-                for (int i = threadIdx.x; i < kPrefillKeys * 8; i += kThreads) {
-                    const int row = i / 8;
-                    const int chunk = i % 8;
-                    uint4 lo4;
-                    uint4 hi4;
-                    e4m3x16_to_bf16(*reinterpret_cast<const uint4*>(&sm.k8[stage][row * kHeadDim + chunk * 16]), lo4,
-                                    hi4);
-                    *reinterpret_cast<uint4*>(&sm.k[0][swizzle(row, 2 * chunk)]) = lo4;
-                    *reinterpret_cast<uint4*>(&sm.k[0][swizzle(row, 2 * chunk + 1)]) = hi4;
-                    e4m3x16_to_f16(*reinterpret_cast<const uint4*>(&sm.v8[stage][row * kHeadDim + chunk * 16]), lo4,
-                                   hi4);
-                    *reinterpret_cast<uint4*>(&sm.v[0][swizzle(row, 2 * chunk)]) = lo4;
-                    *reinterpret_cast<uint4*>(&sm.v[0][swizzle(row, 2 * chunk + 1)]) = hi4;
-                }
-                __syncthreads();
-            }
-            const __nv_bfloat16* keys = sm.k[kFp8 ? 0 : stage];
-            const __nv_bfloat16* values = sm.v[kFp8 ? 0 : stage];
-
-            float s[kPrefillKeys / 8][4] = {};
-            if constexpr (kMma8) {
-                const uint8_t* keys8 = sm.k8[stage];
-#pragma unroll
-                for (int ks = 0; ks < kHeadDim / 32; ++ks) {
-#pragma unroll
-                    for (int np = 0; np < kPrefillKeys / 16; ++np) {
-                        uint32_t b[4];
-                        const int key = np * 16 + (lane & 7) + 8 * (lane >> 4);
-                        ldmatrix_x4(b, keys8 + k8_offset(key, 2 * ks + ((lane >> 3) & 1)));
-                        mma_fp8(s[2 * np], qa8[ks], b[0], b[1], qs[ks]);
-                        mma_fp8(s[2 * np + 1], qa8[ks], b[2], b[3], qs[ks]);
-                    }
-                }
-            }
-#pragma unroll
-            for (int ks = 0; ks < (kMma8 ? 0 : kHeadDim / 16); ++ks) {
-#pragma unroll
-                for (int np = 0; np < kPrefillKeys / 16; ++np) {
-                    uint32_t b[4];
-                    ldmatrix_x4(b, keys + swizzle(np * 16 + (lane >> 4) * 8 + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
-                    if constexpr (F::kFp4) {
-                        mma_f16(s[2 * np], qa[ks], b[0], b[1]);
-                        mma_f16(s[2 * np + 1], qa[ks], b[2], b[3]);
-                    } else {
-                        mma_bf16(s[2 * np], qa[ks], b[0], b[1]);
-                        mma_bf16(s[2 * np + 1], qa[ks], b[2], b[3]);
-                    }
-                }
-            }
-            if (last_tile && has_next) {
-                load_q(next_seg);
-            }
-
-            const __nv_bfloat16* bias_base[2];
-#pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const int first = int(position[i]) - int(tile.p0 + kPrefillKeys - 1);
-                bias_base[i] = sm.bias + local[i] * kBiasStride + (first & 7) + kPrefillKeys - 1 - (lane % 4) * 2;
-            }
-            if (tile.full && !tile.biased) {
-#pragma unroll
-                for (int n = 0; n < kPrefillKeys / 8; ++n) {
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        s[n][e] *= row_score_scale[e / 2];
-                    }
-                }
-            } else if (tile.full && tile.near) {
-#pragma unroll
-                for (int n = 0; n < kPrefillKeys / 8; ++n) {
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const float b = __bfloat162float(bias_base[e / 2][-(n * 8 + e % 2)]);
-                        s[n][e] = fmaf(b, kLog2e, s[n][e] * row_score_scale[e / 2]);
-                    }
-                }
-            } else {
-#pragma unroll
-                for (int n = 0; n < kPrefillKeys / 8; ++n) {
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const int i = e / 2;
-                        const int j = n * 8 + (lane % 4) * 2 + e % 2;
-                        const unsigned p = tile.p0 + j;
-                        const unsigned distance = position[i] - p;
-                        const bool visible = p < tile.end && p <= position[i] && (window == 0 || distance < window);
-                        float x = s[n][e] * row_score_scale[i];
-                        if (tile.biased && distance < extent) {
-                            x = fmaf(__bfloat162float(bias_base[i][-(n * 8 + e % 2)]), kLog2e, x);
-                        }
-                        s[n][e] = visible ? x : -INFINITY;
-                    }
-                }
-            }
-
-            if (more && next.biased) {
-                __syncwarp();
-                load_bias(next_owner, next);
-            }
-
-            float factor[2];
-#pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                float mx = m[i];
-#pragma unroll
-                for (int n = 0; n < kPrefillKeys / 8; ++n) {
-                    mx = fmaxf(mx, fmaxf(s[n][2 * i], s[n][2 * i + 1]));
-                }
-                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-                factor[i] = exp2_ftz(m[i] - mx);
-                m[i] = mx;
-            }
-            const float offset[2] = {m[0] - kPLog2, m[1] - kPLog2};
-            float sum[2] = {0.f, 0.f};
-#pragma unroll
-            for (int n = 0; n < kPrefillKeys / 8; ++n) {
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    s[n][e] = exp2_ftz(s[n][e] - offset[e / 2]);
-                    sum[e / 2] += s[n][e];
-                }
-            }
-#pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                l[i] = fmaf(l[i], factor[i], sum[i]);
-            }
-#pragma unroll
-            for (int n = 0; n < kHeadDim / 8; ++n) {
-                o[n][0] *= factor[0];
-                o[n][1] *= factor[0];
-                o[n][2] *= factor[1];
-                o[n][3] *= factor[1];
-            }
-
-            if constexpr (kMma8) {
-                uint32_t pa8[kPrefillKeys / 32][4];
-#pragma unroll
-                for (int kk = 0; kk < kPrefillKeys / 32; ++kk) {
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int n = 4 * kk + 2 * (j / 2);
-                        const int e = 2 * (j % 2);
-                        pa8[kk][j] = pack_e4m3x4(s[n][e], s[n][e + 1], s[n + 1][e], s[n + 1][e + 1]);
-                    }
-                }
-                pv8(o, pa8);
-            } else {
-                uint32_t pa[kPrefillKeys / 16][4];
-#pragma unroll
-                for (int kk = 0; kk < kPrefillKeys / 16; ++kk) {
-                    pa[kk][0] = pack_f16x2(s[2 * kk][0], s[2 * kk][1]);
-                    pa[kk][1] = pack_f16x2(s[2 * kk][2], s[2 * kk][3]);
-                    pa[kk][2] = pack_f16x2(s[2 * kk + 1][0], s[2 * kk + 1][1]);
-                    pa[kk][3] = pack_f16x2(s[2 * kk + 1][2], s[2 * kk + 1][3]);
-                }
-                if (late) {
-#pragma unroll
-                    for (int kk = 0; kk < kPrefillKeys / 16; ++kk) {
-#pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            pending[kk][i] = pa[kk][i];
-                        }
-                    }
-                    has_pending = true;
-                } else {
-                    pv(o, pa, values);
-                }
-            }
-            stage ^= 1;
-        }
-        if (has_pending) {
-            pv(o, pending, sm.v[1 - stage]);
-            has_pending = false;
-        }
-
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
-            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
-        }
-
-        if (seg.t_begin != 0 || seg.t_end != seg.range.tiles) {
-            float* slot = partials + size_t(2 * blockIdx.x + (seg.begin != my_begin)) * kSlot;
-            float4* slot_o = reinterpret_cast<float4*>(slot) + warp * (kHeadDim / 8) * 32 + lane;
-#pragma unroll
-            for (int n = 0; n < kHeadDim / 8; ++n) {
-                __stcg(slot_o + n * 32, make_float4(o[n][0], o[n][1], o[n][2], o[n][3]));
-            }
-            if (lane % 4 == 0) {
-#pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    __stcg(slot + kRows * kHeadDim + local[i], m[i]);
-                    __stcg(slot + kRows * kHeadDim + kRows + local[i], l[i]);
-                }
-            }
-            __syncthreads();
-            unsigned* counter = &counters[seg.gblock * kKvHeads + kv_head];
-            const unsigned first_block = block_of(seg.unit_begin);
-            const unsigned last_block = block_of(seg.unit_begin + seg.range.tiles - 1);
-            if (threadIdx.x == 0) {
-                __threadfence();
-                sm.last = atomicAdd(counter, 1u) == last_block - first_block;
-                __threadfence();
-            }
-            __syncthreads();
-            const bool combine = sm.last;
-            if (combine) {
-                {
-                    const float* first =
-                        partials + size_t(2 * first_block + (seg.unit_begin > begin_of(first_block))) * kSlot;
-#pragma unroll
-                    for (int i = 0; i < 2; ++i) {
-                        m[i] = __ldcg(first + kRows * kHeadDim + local[i]);
-                        l[i] = __ldcg(first + kRows * kHeadDim + kRows + local[i]);
-                    }
-                    const float4* first_o = reinterpret_cast<const float4*>(first) + warp * (kHeadDim / 8) * 32 + lane;
-#pragma unroll
-                    for (int n = 0; n < kHeadDim / 8; ++n) {
-                        const float4 p = __ldcg(first_o + n * 32);
-                        o[n][0] = p.x;
-                        o[n][1] = p.y;
-                        o[n][2] = p.z;
-                        o[n][3] = p.w;
-                    }
-                }
-                for (unsigned b = first_block + 1; b <= last_block; ++b) {
-                    const float* other = partials + size_t(2 * b + (seg.unit_begin > begin_of(b))) * kSlot;
-                    float own[2];
-                    float theirs[2];
-#pragma unroll
-                    for (int i = 0; i < 2; ++i) {
-                        const float mo = __ldcg(other + kRows * kHeadDim + local[i]);
-                        const float lo = __ldcg(other + kRows * kHeadDim + kRows + local[i]);
-                        const float mx = fmaxf(m[i], mo);
-                        own[i] = exp2_ftz(m[i] - mx);
-                        theirs[i] = exp2_ftz(mo - mx);
-                        m[i] = mx;
-                        l[i] = fmaf(l[i], own[i], lo * theirs[i]);
-                    }
-                    const float4* other_o =
-                        reinterpret_cast<const float4*>(other) + warp * (kHeadDim / 8) * 32 + lane;
-#pragma unroll
-                    for (int n = 0; n < kHeadDim / 8; ++n) {
-                        const float4 p = __ldcg(other_o + n * 32);
-                        o[n][0] = fmaf(o[n][0], own[0], p.x * theirs[0]);
-                        o[n][1] = fmaf(o[n][1], own[0], p.y * theirs[0]);
-                        o[n][2] = fmaf(o[n][2], own[1], p.z * theirs[1]);
-                        o[n][3] = fmaf(o[n][3], own[1], p.w * theirs[1]);
-                    }
-                }
-                if (threadIdx.x == 0) {
-                    *counter = 0;
-                }
-            }
-            __syncthreads();
-            if (!combine) {
-                if (!has_next) {
-                    break;
-                }
-                seg = next_seg;
-                continue;
-            }
-        }
-
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            if (!valid_row[i]) {
-                continue;
-            }
-            const float inv = 1.f / l[i];
-            __nv_bfloat16* dst = out + row_head[i] * kHeadDim + (lane % 4) * 2;
-#pragma unroll
-            for (int n = 0; n < kHeadDim / 8; ++n) {
-                *reinterpret_cast<__nv_bfloat162*>(dst + 8 * n) =
-                    __floats2bfloat162_rn(o[n][2 * i] * inv, o[n][2 * i + 1] * inv);
-            }
-        }
-        if (!has_next) {
-            break;
-        }
-        seg = next_seg;
+    auto* k_cache = reinterpret_cast<typename F::Elem*>(states[size_t(sl.state_idx) * 6 + 0]);
+    auto* v_cache = reinterpret_cast<typename F::Elem*>(states[size_t(sl.state_idx) * 6 + 1]);
+    const unsigned slot = (sl.kv_start + local) % slots;
+    if constexpr (F::kFp4) {
+        kv_store_row_fp4<F>(k, v, k_cache, v_cache, row, slot);
+    } else if constexpr (sizeof(typename F::Elem) == 1) {
+        kv_store_row_fp8(k, v, k_cache, v_cache, row, slot);
+    } else {
+        kv_store_row_bf16(k, v, k_cache, v_cache, row, slot);
     }
 }
 
 }  // namespace
 
-// Ragged packed multi-slice KV append across all `m = gridDim.x` rows: each row appends
-// into its own slice's KV cache (words 0 and 1 of `states`) at `(kv_start + local) % slots`,
-// skipping overwritten rows when a slice's length exceeds `slots`.
 extern "C" __global__ void __launch_bounds__(128)
 kv_append_rows_packed_bf16(const __nv_bfloat16* k, const __nv_bfloat16* v,
                            const unsigned long long* states, const PackedSlice* slices,
                            int num_slices, unsigned slots) {
-    const uint32_t row = blockIdx.x;
-    const int si = find_packed_slice(slices, num_slices, row);
-    const PackedSlice sl = slices[si];
-    const uint32_t local = row - sl.row_start;
-    if (local + slots < sl.row_len) {
-        return;
-    }
-    __nv_bfloat16* k_cache = reinterpret_cast<__nv_bfloat16*>(states[size_t(sl.state_idx) * 6 + 0]);
-    __nv_bfloat16* v_cache = reinterpret_cast<__nv_bfloat16*>(states[size_t(sl.state_idx) * 6 + 1]);
-    const size_t i = threadIdx.x * 8;
-    const size_t src = size_t(row) * kKvRow + i;
-    const size_t dst = size_t((sl.kv_start + local) % slots) * kKvRow + i;
-    *reinterpret_cast<uint4*>(k_cache + dst) = *reinterpret_cast<const uint4*>(k + src);
-    *reinterpret_cast<uint4*>(v_cache + dst) = *reinterpret_cast<const uint4*>(v + src);
+    kv_append_rows_packed_impl<Bf16Format>(k, v, states, slices, num_slices, slots);
 }
 
 extern "C" __global__ void __launch_bounds__(128)
 kv_append_rows_packed_fp8(const __nv_bfloat16* k, const __nv_bfloat16* v,
                           const unsigned long long* states, const PackedSlice* slices,
                           int num_slices, unsigned slots) {
-    const uint32_t row = blockIdx.x;
-    const int si = find_packed_slice(slices, num_slices, row);
-    const PackedSlice sl = slices[si];
-    const uint32_t local = row - sl.row_start;
-    if (local + slots < sl.row_len) {
-        return;
-    }
-    uint8_t* k_cache = reinterpret_cast<uint8_t*>(states[size_t(sl.state_idx) * 6 + 0]);
-    uint8_t* v_cache = reinterpret_cast<uint8_t*>(states[size_t(sl.state_idx) * 6 + 1]);
-    const size_t i = threadIdx.x * 8;
-    const size_t src = size_t(row) * kKvRow + i;
-    const size_t dst = size_t((sl.kv_start + local) % slots) * kKvRow + i;
-    float x[8];
-    unpack_bf16x8(*reinterpret_cast<const uint4*>(k + src), x);
-    *reinterpret_cast<uint2*>(k_cache + dst) =
-        make_uint2(pack_e4m3x4(x[0], x[1], x[2], x[3]), pack_e4m3x4(x[4], x[5], x[6], x[7]));
-    unpack_bf16x8(*reinterpret_cast<const uint4*>(v + src), x);
-    *reinterpret_cast<uint2*>(v_cache + dst) =
-        make_uint2(pack_e4m3x4(x[0], x[1], x[2], x[3]), pack_e4m3x4(x[4], x[5], x[6], x[7]));
+    kv_append_rows_packed_impl<Fp8Format>(k, v, states, slices, num_slices, slots);
 }
 
 extern "C" __global__ void __launch_bounds__(64)
 kv_append_rows_packed_fp4(const __nv_bfloat16* k, const __nv_bfloat16* v,
                           const unsigned long long* states, const PackedSlice* slices,
                           int num_slices, unsigned slots) {
-    const uint32_t row = blockIdx.x;
-    const int si = find_packed_slice(slices, num_slices, row);
-    const PackedSlice sl = slices[si];
-    const uint32_t local = row - sl.row_start;
-    if (local + slots < sl.row_len) {
-        return;
-    }
-    uint8_t* k_cache = reinterpret_cast<uint8_t*>(states[size_t(sl.state_idx) * 6 + 0]);
-    uint8_t* v_cache = reinterpret_cast<uint8_t*>(states[size_t(sl.state_idx) * 6 + 1]);
-    const int head = threadIdx.x / kFp4HeadScales;
-    const int group = threadIdx.x % kFp4HeadScales;
-    const size_t src = size_t(row) * kKvRow + threadIdx.x * 16;
-    const unsigned slot = (sl.kv_start + local) % slots;
-#pragma unroll
-    for (int kv = 0; kv < 2; ++kv) {
-        const __nv_bfloat16* x = kv == 0 ? k : v;
-        float lo[8];
-        float hi[8];
-        unpack_bf16x8(*reinterpret_cast<const uint4*>(x + src), lo);
-        unpack_bf16x8(*reinterpret_cast<const uint4*>(x + src + 8), hi);
-        float vals[16];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            vals[i] = lo[i];
-            vals[8 + i] = hi[i];
-        }
-        uint8_t scale;
-        const uint2 data = fp4_group(vals, scale);
-        uint8_t* cache = kv == 0 ? k_cache : v_cache;
-        *reinterpret_cast<uint2*>(cache + fp4_data(slot, head) + group * 8) = data;
-        cache[fp4_scales(slot, head) + group] = scale;
-    }
+    kv_append_rows_packed_impl<Fp4Format>(k, v, states, slices, num_slices, slots);
 }
 
 extern "C" __global__ void __launch_bounds__(32)
 kv_append_rows_packed_fp4_g32(const __nv_bfloat16* k, const __nv_bfloat16* v,
                               const unsigned long long* states, const PackedSlice* slices,
                               int num_slices, unsigned slots) {
-    const uint32_t row = blockIdx.x;
-    const int si = find_packed_slice(slices, num_slices, row);
-    const PackedSlice sl = slices[si];
-    const uint32_t local = row - sl.row_start;
-    if (local + slots < sl.row_len) {
-        return;
-    }
-    uint8_t* k_cache = reinterpret_cast<uint8_t*>(states[size_t(sl.state_idx) * 6 + 0]);
-    uint8_t* v_cache = reinterpret_cast<uint8_t*>(states[size_t(sl.state_idx) * 6 + 1]);
-    const int head = threadIdx.x / kFp4G32HeadScales;
-    const int group = threadIdx.x % kFp4G32HeadScales;
-    const size_t src = size_t(row) * kKvRow + threadIdx.x * 32;
-    const unsigned slot = (sl.kv_start + local) % slots;
-#pragma unroll
-    for (int kv = 0; kv < 2; ++kv) {
-        const __nv_bfloat16* x = kv == 0 ? k : v;
-        float vals[32];
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            float tmp[8];
-            unpack_bf16x8(*reinterpret_cast<const uint4*>(x + src + 8 * q), tmp);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                vals[8 * q + j] = tmp[j];
-            }
-        }
-        uint8_t scale;
-        const uint4 data = fp4_group32(vals, scale);
-        uint8_t* cache = kv == 0 ? k_cache : v_cache;
-        *reinterpret_cast<uint4*>(cache + fp4_data_f<Fp4G32Format>(slot, head) + group * 16) = data;
-        cache[fp4_scales_f<Fp4G32Format>(slot, head) + group] = scale;
-    }
+    kv_append_rows_packed_impl<Fp4G32Format>(k, v, states, slices, num_slices, slots);
 }
 
 extern "C" __global__ void __launch_bounds__(kPrefillWarps * 32)
@@ -4668,9 +3725,9 @@ prefill_attention_packed_fp8_mma(const __nv_bfloat16* q, const __nv_bfloat16* k_
 }
 
 // The launcher passes PREFILL_PACKED_SHARED_BYTES of dynamic shared memory.
-static_assert(sizeof(PrefillPackedShared<Bf16Format, kPrefillWarps>) <= 85248);
-static_assert(sizeof(PrefillPackedShared<Fp8Format, kPrefillWarps>) <= 85248);
-static_assert(sizeof(PrefillPackedShared<Fp8MmaFormat, kPrefillWarps>) <= 85248);
-static_assert(sizeof(PrefillPackedShared<Fp4Format, kPrefillWarps>) <= 85248);
+static_assert(sizeof(PrefillShared<Bf16Format, kPrefillWarps, true>) <= 85248);
+static_assert(sizeof(PrefillShared<Fp8Format, kPrefillWarps, true>) <= 85248);
+static_assert(sizeof(PrefillShared<Fp8MmaFormat, kPrefillWarps, true>) <= 85248);
+static_assert(sizeof(PrefillShared<Fp4Format, kPrefillWarps, true>) <= 85248);
 static_assert(kPrefillKeys * (kFp4HeadBytes + kFp4HeadScales) <=
-              PrefillPackedShared<Fp4Format, kPrefillWarps>::kStaged);
+              PrefillShared<Fp4Format, kPrefillWarps, true>::kStaged);

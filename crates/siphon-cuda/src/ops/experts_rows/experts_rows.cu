@@ -48,8 +48,23 @@
 #include "arch.cuh"
 #include "mlx_ops.cuh"
 #include "pdl.cuh"
+#include "ptx_common.cuh"
+#include "quant_common.cuh"
 
 namespace {
+
+using siphon_ptx::cp_async16_cg_evict;
+using siphon_ptx::cp_async_commit;
+using siphon_ptx::cp_async_wait;
+using siphon_ptx::evict_first_policy;
+using siphon_ptx::mma_bf16_m16n8k16;
+using siphon_ptx::smem_addr;
+using siphon_quant::bf16x2_mul;
+using siphon_quant::e2m1x2_to_scaled_bf16x2;
+using siphon_quant::e4m3x2_scale_pairs;
+using siphon_quant::e4m3x2_to_f16x2;
+using siphon_quant::e8m0_scale_pair;
+using siphon_quant::f16x2_to_scaled_bf16x2;
 
 constexpr int kSingleMaxRows = 8;
 constexpr int kWideMaxRows = 512;
@@ -108,43 +123,9 @@ constexpr int kSlotWeightVecs = 16 * kStageBytes / 16;
 constexpr int kSlotVecs = kSlotWeightVecs + 16;
 constexpr int kTileScaleVecs = 16 * (kK13 / 32) / 16;
 
-template <bool kScale4>
-__device__ constexpr bool use_smem_scale4() {
-    return kScale4;
-}
-
-__device__ constexpr bool use_smem_scales_slot() {
-    return true;
-}
-
 template <bool kScale4, int kRing>
 __device__ constexpr int warp_ring_vecs() {
-    return use_smem_scale4<kScale4>() ? (kRing * kSlotWeightVecs + kTileScaleVecs)
-                                      : (kRing * kSlotVecs);
-}
-
-[[maybe_unused]] __device__ __forceinline__ uint32_t ld_scale_u32(const void* p) {
-    uint32_t v;
-    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
-    return v;
-}
-
-[[maybe_unused]] __device__ __forceinline__ uint32_t ld_scale_u16(const void* p) {
-    uint32_t v;
-    asm volatile("ld.global.u16 %0, [%1];" : "=r"(v) : "l"(p));
-    return v;
-}
-
-[[maybe_unused]] __device__ __forceinline__ uint32_t ld_scale_u8(const void* p) {
-    uint32_t v;
-    asm volatile("ld.global.u8 %0, [%1];" : "=r"(v) : "l"(p));
-    return v;
-}
-
-__device__ __forceinline__ uint64_t evict_first_policy() {
-    uint64_t policy;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    return policy;
+    return kScale4 ? (kRing * kSlotWeightVecs + kTileScaleVecs) : (kRing * kSlotVecs);
 }
 
 // 16 weight bytes via global load bypassing L1 and evicting first from L2.
@@ -162,26 +143,23 @@ __device__ __forceinline__ uint4 load_host_v4(const void* p, uint64_t policy) {
 
 // 16 weight bytes to shared memory, past L1, first out of L2: expert weights are read once.
 __device__ __forceinline__ void copy16(void* dst, const void* src, uint64_t policy) {
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" ::"r"(
-                     static_cast<uint32_t>(__cvta_generic_to_shared(dst))),
-                 "l"(src), "l"(policy)
-                 : "memory");
+    cp_async16_cg_evict(dst, src, policy);
 }
 
 // N = 4, 8 or 16 bytes of block scales to shared memory, first out of L2.
 template <int N>
 __device__ __forceinline__ void copy_scales(void* dst, const void* src, uint64_t policy) {
     asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], %2, %3;" ::"r"(
-                     static_cast<uint32_t>(__cvta_generic_to_shared(dst))),
+                     smem_addr(dst)),
                  "l"(src), "n"(N), "l"(policy)
                  : "memory");
 }
 
-__device__ __forceinline__ void commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void commit() { cp_async_commit(); }
 
 template <int N>
 __device__ __forceinline__ void wait_copies() {
-    asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+    cp_async_wait<N>();
 }
 
 __device__ __forceinline__ uint32_t load_relaxed(const uint32_t* p) {
@@ -230,40 +208,7 @@ __device__ __forceinline__ void atomic_inc_relaxed(uint32_t* p) {
 
 __device__ __forceinline__ void mma(float* c, uint32_t a0, uint32_t a1, uint32_t a2,
                                     uint32_t a3, uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, "
-        "{%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
-// Two F16 values whose low 7 mantissa bits are zero, as E2M1 and E4M3 values are, as two
-// BF16 values 2^-112 times as large: the exponent and mantissa move right by 3 bits.
-__device__ __forceinline__ uint32_t f16x2_to_scaled_bf16x2(uint32_t u) {
-    return ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-}
-
-// a * b on two BF16 pairs; exact for the weight and scale products here.
-__device__ __forceinline__ uint32_t bf16x2_mul(uint32_t a, uint32_t b) {
-    __nv_bfloat162 r = __hmul2(*reinterpret_cast<__nv_bfloat162*>(&a),
-                               *reinterpret_cast<__nv_bfloat162*>(&b));
-    return *reinterpret_cast<uint32_t*>(&r);
-}
-
-// Two E2M1 values (low byte of `byte`, low nibble first) as scaled BF16x2 (2^-112 times the
-// values), exactly. On sm_89 this fuses `f16x2_to_scaled_bf16x2(e2m1x2_to_f16x2_sm89(byte))`:
-// `prmt.b32` produces F16 magnitudes with zero sign bits and zero low bytes, so shifting right
-// by 3 and ORing the sign bits directly avoids masking off the sign bits it just inserted.
-[[maybe_unused]] __device__ __forceinline__ uint32_t e2m1x2_to_scaled_bf16x2(uint32_t byte) {
-#if SIPHON_SM89
-    const uint32_t select = ((byte & 0x7u) << 4) | ((byte & 0x70u) << 8);
-    uint32_t h;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(select));
-    return (h >> 3) | ((byte & 0x8u) << 12) | ((byte & 0x80u) << 24);
-#else
-    const __half2_raw h = __nv_cvt_fp4x2_to_halfraw2(uint8_t(byte), __NV_E2M1);
-    return f16x2_to_scaled_bf16x2(uint32_t(h.x) | (uint32_t(h.y) << 16));
-#endif
+    mma_bf16_m16n8k16(c, a0, a1, a2, a3, b0, b1);
 }
 
 #if SIPHON_SM89
@@ -295,34 +240,6 @@ struct E2m1WordSm89 {
 };
 #endif
 
-// Two E4M3 values (low byte first) as F16, exactly.
-__device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t bits) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(bits), __NV_E4M3);
-    return uint32_t(h.x) | (uint32_t(h.y) << 16);
-}
-
-// Two E4M3 scales (low byte, high byte) each multiplied by 2^112 and duplicated into a
-// BF16x2 pair: bit-identical to `scale_pair(e4m3(...))` for all 254 finite E4M3 values
-// (including +/-0 and all subnormals). `0x7780` is BF16 2^112, so two exact BF16 muls lift
-// `scale * 2^-112` to `scale * 2^+112` while keeping zeros exact.
-__device__ __forceinline__ void e4m3x2_scale_pairs(uint32_t bits, uint32_t& lo_pair,
-                                                   uint32_t& hi_pair) {
-    const uint32_t scaled = f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(bits));
-    const uint32_t lifted = bf16x2_mul(bf16x2_mul(scaled, 0x77807780u), 0x77807780u);
-    const uint32_t lo = lifted & 0xffffu;
-    const uint32_t hi = lifted >> 16;
-    lo_pair = lo | (lo << 16);
-    hi_pair = hi | (hi << 16);
-}
-
-// MLX's `fp8_e8m0` (`2^(bits - 127)`, with 0 mapped to `2^-127`) times `2^112` duplicated
-// into a BF16x2 pair: exact for all 256 E8M0 byte values with zero FP conversions.
-__device__ __forceinline__ uint32_t e8m0_scale_pair(uint32_t bits) {
-    const uint32_t exp = bits == 0 ? 112u : min(bits + 112u, 255u);
-    const uint32_t b = exp << 7;
-    return b | (b << 16);
-}
-
 // Reconstructs two E4M3 block scales (packed in uint16_t) from one packed byte of 4-bit
 // offsets subtracted from `base_pair = base | (base << 8)` (`base >= off_i` by construction,
 // so subtracting both lanes in one 32-bit sub never borrows across byte boundaries).
@@ -344,6 +261,187 @@ __device__ __forceinline__ int slot_index(int r, int c) {
     }
 }
 
+// Issues one cp.async stage of a 16-row weight tile (plus SMEM block scales) into `ring`.
+template <typename G, bool kScale4, int kRing, int kEffRing, int kEffWeightVecs, int kEffSlotVecs>
+__device__ __forceinline__ void issue_tile_stage(uint4* ring, const uint8_t* w_base,
+                                                 const uint8_t* s_base, int i, int lane,
+                                                 uint64_t policy) {
+    constexpr int kTileScalesVecs = (16 * G::kRowScaleBytes) / 16;
+    static_assert(!kScale4 || ((16 * G::kRowScaleBytes) % 16 == 0 && kTileScalesVecs <= kTileScaleVecs),
+                  "4-bit tile scales are 16-byte aligned and fit tail buffer");
+    if (i < G::kStages) {
+        uint4* slot = ring + (i % kEffRing) * kEffSlotVecs;
+        const uint8_t* const ws = w_base + i * G::kStageBytes;
+#pragma unroll
+        for (int q = 0; q < 16 * G::kChunks / 32; ++q) {
+            const int idx = q * 32 + lane;
+            const int r = idx / G::kChunks;
+            const int c = idx % G::kChunks;
+            copy16(slot + slot_index<G::kChunks>(r, c), ws + r * G::kRowBytes + c * 16, policy);
+        }
+        if constexpr (kScale4) {
+            if (i == 0) {
+                uint4* const tile_s = ring + kRing * kSlotWeightVecs;
+                const uint4* const src_s = reinterpret_cast<const uint4*>(s_base);
+#pragma unroll
+                for (int v = lane; v < kTileScalesVecs; v += 32) {
+                    copy16(tile_s + v, src_s + v, policy);
+                }
+            }
+        } else {
+            if (lane < 16) {
+                copy_scales<G::kStageScaleBytes>(
+                    slot + kEffWeightVecs + lane,
+                    s_base + lane * G::kRowScaleBytes + i * G::kStageScaleBytes, policy);
+            }
+        }
+    }
+    commit();
+}
+
+// Loads the raw block-scale words for rows `g` and `g + 8` at stage `i`, chunk `c`.
+template <bool kFp4, typename G, bool kScale4, bool kHostLayout>
+__device__ __forceinline__ void load_chunk_scales(const uint8_t* tile_scales,
+                                                  const uint8_t* slot_scales, int i, int g, int c,
+                                                  uint32_t base_a, uint32_t base_b, uint32_t& sa,
+                                                  uint32_t& sb) {
+    if constexpr (kScale4) {
+        sa = unpack_scale4_pair(
+            tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_a);
+        sb = unpack_scale4_pair(
+            tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_b);
+    } else if constexpr (kHostLayout) {
+        if constexpr (kFp4) {
+            sa = *reinterpret_cast<const uint16_t*>(
+                tile_scales + g * G::kRowScaleBytes + i * G::kStageScaleBytes + c * 2);
+            sb = *reinterpret_cast<const uint16_t*>(
+                tile_scales + (g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c * 2);
+        } else {
+            sa = tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + (c >> 1)];
+            sb = tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + (c >> 1)];
+        }
+    } else {
+        const int sc = c * G::kValues / G::kGroup;
+        sa = kFp4 ? *reinterpret_cast<const uint16_t*>(slot_scales + g * 16 + sc)
+                  : slot_scales[g * 16 + sc];
+        sb = kFp4 ? *reinterpret_cast<const uint16_t*>(slot_scales + (g + 8) * 16 + sc)
+                  : slot_scales[(g + 8) * 16 + sc];
+    }
+}
+
+// Streams one 32-bit NVFP4 weight word pair (8 E2M1 weights per row -> 2 BF16 MMAs).
+__device__ __forceinline__ void stream_mma_word_fp4(uint32_t aw_w, uint32_t bw_w, uint32_t sa_w,
+                                                    uint32_t sb_w, uint4 xv_w, float* acc) {
+#if SIPHON_SM89
+    const E2m1WordSm89 ad(aw_w);
+    const uint32_t a0 = bf16x2_mul(ad.pair<0>(), sa_w);
+    const uint32_t a1 = bf16x2_mul(ad.pair<1>(), sa_w);
+    const uint32_t a2 = bf16x2_mul(ad.pair<2>(), sa_w);
+    const uint32_t a3 = bf16x2_mul(ad.pair<3>(), sa_w);
+    const E2m1WordSm89 bd(bw_w);
+    const uint32_t b0 = bf16x2_mul(bd.pair<0>(), sb_w);
+    const uint32_t b1 = bf16x2_mul(bd.pair<1>(), sb_w);
+    mma(acc, a0, b0, a1, b1, xv_w.x, xv_w.y);
+    const uint32_t b2 = bf16x2_mul(bd.pair<2>(), sb_w);
+    const uint32_t b3 = bf16x2_mul(bd.pair<3>(), sb_w);
+    mma(acc, a2, b2, a3, b3, xv_w.z, xv_w.w);
+#else
+    const uint32_t a0 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw_w), sa_w);
+    const uint32_t b0 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw_w), sb_w);
+    const uint32_t a1 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw_w >> 8), sa_w);
+    const uint32_t b1 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw_w >> 8), sb_w);
+    mma(acc, a0, b0, a1, b1, xv_w.x, xv_w.y);
+    const uint32_t a2 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw_w >> 16), sa_w);
+    const uint32_t b2 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw_w >> 16), sb_w);
+    const uint32_t a3 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw_w >> 24), sa_w);
+    const uint32_t b3 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw_w >> 24), sb_w);
+    mma(acc, a2, b2, a3, b3, xv_w.z, xv_w.w);
+#endif
+}
+
+// Streams one 32-bit MXFP8 weight word pair (4 E4M3 weights per row -> 1 BF16 MMA).
+__device__ __forceinline__ void stream_mma_word_mxfp8(uint32_t aw_w, uint32_t bw_w,
+                                                      uint32_t scale_a, uint32_t scale_b,
+                                                      uint32_t x0, uint32_t x1, float* acc) {
+    const uint32_t a0 = bf16x2_mul(f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(aw_w & 0xffffu)), scale_a);
+    const uint32_t b0 = bf16x2_mul(f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(bw_w & 0xffffu)), scale_b);
+    const uint32_t a1 = bf16x2_mul(f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(aw_w >> 16)), scale_a);
+    const uint32_t b1 = bf16x2_mul(f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(bw_w >> 16)), scale_b);
+    mma(acc, a0, b0, a1, b1, x0, x1);
+}
+
+// Decodes a 16-byte weight chunk (`aw`, `bw`) into BF16x2 arrays for multi-group reuse.
+template <bool kFp4, typename G>
+__device__ __forceinline__ void decode_weight_chunk(const uint32_t (&aw)[4],
+                                                    const uint32_t (&bw)[4], uint32_t sa,
+                                                    uint32_t sb, uint32_t (&a)[G::kValues / 2],
+                                                    uint32_t (&b)[G::kValues / 2]) {
+    if constexpr (kFp4) {
+        uint32_t scale_a[2];
+        uint32_t scale_b[2];
+        e4m3x2_scale_pairs(sa, scale_a[0], scale_a[1]);
+        e4m3x2_scale_pairs(sb, scale_b[0], scale_b[1]);
+#pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+            const uint32_t sa_w = scale_a[wi / 2];
+            const uint32_t sb_w = scale_b[wi / 2];
+#if SIPHON_SM89
+            const E2m1WordSm89 ad(aw[wi]);
+            a[4 * wi + 0] = bf16x2_mul(ad.pair<0>(), sa_w);
+            a[4 * wi + 1] = bf16x2_mul(ad.pair<1>(), sa_w);
+            a[4 * wi + 2] = bf16x2_mul(ad.pair<2>(), sa_w);
+            a[4 * wi + 3] = bf16x2_mul(ad.pair<3>(), sa_w);
+            const E2m1WordSm89 bd(bw[wi]);
+            b[4 * wi + 0] = bf16x2_mul(bd.pair<0>(), sb_w);
+            b[4 * wi + 1] = bf16x2_mul(bd.pair<1>(), sb_w);
+            b[4 * wi + 2] = bf16x2_mul(bd.pair<2>(), sb_w);
+            b[4 * wi + 3] = bf16x2_mul(bd.pair<3>(), sb_w);
+#else
+#pragma unroll
+            for (int byte = 0; byte < 4; ++byte) {
+                a[4 * wi + byte] =
+                    bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[wi] >> (8 * byte)), sa_w);
+                b[4 * wi + byte] =
+                    bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi] >> (8 * byte)), sb_w);
+            }
+#endif
+        }
+    } else {
+        const uint32_t scale_a = e8m0_scale_pair(sa);
+        const uint32_t scale_b = e8m0_scale_pair(sb);
+#pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                a[2 * wi + h] = bf16x2_mul(
+                    f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2((aw[wi] >> (16 * h)) & 0xffffu)),
+                    scale_a);
+                b[2 * wi + h] = bf16x2_mul(
+                    f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2((bw[wi] >> (16 * h)) & 0xffffu)),
+                    scale_b);
+            }
+        }
+    }
+}
+
+template <typename G>
+__device__ __forceinline__ void run_chunk_mma(const uint32_t (&a)[G::kValues / 2],
+                                              const uint32_t (&b)[G::kValues / 2],
+                                              const uint4 (&xv)[G::kValues / 8], float (&c)[4]) {
+    uint32_t xw[G::kValues / 2];
+#pragma unroll
+    for (int h = 0; h < G::kValues / 8; ++h) {
+        xw[4 * h] = xv[h].x;
+        xw[4 * h + 1] = xv[h].y;
+        xw[4 * h + 2] = xv[h].z;
+        xw[4 * h + 3] = xv[h].w;
+    }
+#pragma unroll
+    for (int q = 0; q < G::kValues / 4; ++q) {
+        mma(c, a[2 * q], b[2 * q], a[2 * q + 1], b[2 * q + 1], xw[2 * q], xw[2 * q + 1]);
+    }
+}
+
 // The product of weight rows `row0 .. row0 + 16` of one expert (`w`, `s` at the expert's
 // first row) with the input of this lane's column, `x` (K values, or null for no pair),
 // into the accumulators of the m16n8 fragment: acc[0], acc[1] are row g and columns 2t,
@@ -356,55 +454,21 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
                                              const __nv_bfloat16* x, uint4* ring, int lane,
                                              uint64_t policy, float* acc, Ready ready) {
     using G = Geometry<kFp4, K, kScale4, kStageBytesOverride>;
-    constexpr bool kSmemS4 = use_smem_scale4<kScale4>();
-    constexpr bool kSmemSlotScales = !kScale4 && use_smem_scales_slot();
-    constexpr int kTileScalesVecs = (16 * G::kRowScaleBytes) / 16;
-    static_assert(!kSmemS4 || ((16 * G::kRowScaleBytes) % 16 == 0 && kTileScalesVecs <= kTileScaleVecs),
-                  "4-bit tile scales are 16-byte aligned and fit tail buffer");
     constexpr int kJ = G::kChunks / 4;
     constexpr int kXVecs = G::kValues / 8;
     constexpr int kEffWeightVecs = 16 * G::kChunks;
-    constexpr int kEffSlotVecs = kEffWeightVecs + (kSmemSlotScales ? 16 : 0);
-    constexpr int kBaseRingVecs = kSmemS4 ? (kRing * kSlotWeightVecs) : (kRing * kSlotVecs);
+    constexpr int kEffSlotVecs = kEffWeightVecs + (kScale4 ? 0 : 16);
+    constexpr int kBaseRingVecs = kScale4 ? (kRing * kSlotWeightVecs) : (kRing * kSlotVecs);
     constexpr int kEffRing = kBaseRingVecs / kEffSlotVecs;
     const int g = lane / 4;
     const int t = lane % 4;
     const uint8_t* const w_base = w + size_t(row0) * G::kRowBytes;
     const uint8_t* const s_base = s + size_t(row0) * G::kRowScaleBytes;
 
-    auto issue = [&](int i) {
-        if (i < G::kStages) {
-            uint4* slot = ring + (i % kEffRing) * kEffSlotVecs;
-            const uint8_t* const ws = w_base + i * G::kStageBytes;
-#pragma unroll
-            for (int q = 0; q < 16 * G::kChunks / 32; ++q) {
-                const int idx = q * 32 + lane;
-                const int r = idx / G::kChunks;
-                const int c = idx % G::kChunks;
-                copy16(slot + slot_index<G::kChunks>(r, c), ws + r * G::kRowBytes + c * 16, policy);
-            }
-            if constexpr (kSmemS4) {
-                if (i == 0) {
-                    uint4* const tile_s = ring + kRing * kSlotWeightVecs;
-                    const uint4* const src_s = reinterpret_cast<const uint4*>(s_base);
-#pragma unroll
-                    for (int v = lane; v < kTileScalesVecs; v += 32) {
-                        copy16(tile_s + v, src_s + v, policy);
-                    }
-                }
-            } else if constexpr (kSmemSlotScales) {
-                if (lane < 16) {
-                    copy_scales<G::kStageScaleBytes>(
-                        slot + kEffWeightVecs + lane,
-                        s_base + lane * G::kRowScaleBytes + i * G::kStageScaleBytes, policy);
-                }
-            }
-        }
-        commit();
-    };
 #pragma unroll
     for (int q = 0; q < kEffRing - 1; ++q) {
-        issue(q);
+        issue_tile_stage<G, kScale4, kRing, kEffRing, kEffWeightVecs, kEffSlotVecs>(
+            ring, w_base, s_base, q, lane, policy);
     }
     ready();
     uint32_t base_a = 0u;
@@ -415,36 +479,9 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
     }
     const auto* const tile_scales =
         reinterpret_cast<const uint8_t*>(ring + kRing * kSlotWeightVecs);
-    const uint8_t* const s_row_a = s_base + size_t(g) * G::kRowScaleBytes;
-    const uint8_t* const s_row_b = s_base + size_t(g + 8) * G::kRowScaleBytes;
     for (int i = 0; i < G::kStages; ++i) {
-        issue(i + kEffRing - 1);
-        // Load the stage's block scales (coalesced across t = 0..3) and inputs while weights
-        // arrive via cp.async.
-        uint32_t sa_stage = 0u;
-        uint32_t sb_stage = 0u;
-        if constexpr (!kSmemS4 && !kSmemSlotScales) {
-            if constexpr (kFp4 && !kScale4) {
-                if constexpr (G::kChunks == 8) {
-                    sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes + t * 4);
-                    sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes + t * 4);
-                } else {
-                    sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
-                    sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
-                }
-            } else if constexpr (kScale4) {
-                if constexpr (G::kChunks == 8) {
-                    sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
-                    sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
-                } else {
-                    sa_stage = ld_scale_u8(s_row_a + i * G::kStageScaleBytes + t);
-                    sb_stage = ld_scale_u8(s_row_b + i * G::kStageScaleBytes + t);
-                }
-            } else {
-                sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes);
-                sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes);
-            }
-        }
+        issue_tile_stage<G, kScale4, kRing, kEffRing, kEffWeightVecs, kEffSlotVecs>(
+            ring, w_base, s_base, i + kEffRing - 1, lane, policy);
 #if SIPHON_SM89
         // On sm_89, stream `xv` one `j` chunk at a time (16 regs instead of 32 for w13):
         // preload j = 0 before `wait_copies`, then overwrite each `xv[h]` with j + 1's load
@@ -478,105 +515,39 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
 #pragma unroll
         for (int j = 0; j < kJ; ++j) {
             const int c = 4 * j + t;
-            uint32_t sa;
-            uint32_t sb;
-            if constexpr (kSmemS4) {
-                sa = unpack_scale4_pair(
-                    tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_a);
-                sb = unpack_scale4_pair(
-                    tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_b);
-            } else if constexpr (kSmemSlotScales) {
-                const int sc = c * G::kValues / G::kGroup;
-                sa = kFp4 ? *reinterpret_cast<const uint16_t*>(slot_scales + g * 16 + sc)
-                          : slot_scales[g * 16 + sc];
-                sb = kFp4 ? *reinterpret_cast<const uint16_t*>(slot_scales + (g + 8) * 16 + sc)
-                          : slot_scales[(g + 8) * 16 + sc];
-            } else if constexpr (kFp4 && !kScale4) {
-                if constexpr (G::kChunks == 8) {
-                    const int src_lane = g * 4 + 2 * j + (t >> 1);
-                    const int shift = (t & 1) * 16;
-                    sa = (__shfl_sync(0xffffffffu, sa_stage, src_lane) >> shift) & 0xffffu;
-                    sb = (__shfl_sync(0xffffffffu, sb_stage, src_lane) >> shift) & 0xffffu;
-                } else {
-                    sa = sa_stage;
-                    sb = sb_stage;
-                }
-            } else if constexpr (kScale4) {
-                if constexpr (G::kChunks == 8) {
-                    const int src_lane = g * 4 + 2 * j + (t >> 1);
-                    const int shift = (t & 1) * 8;
-                    sa = unpack_scale4_pair(
-                        (__shfl_sync(0xffffffffu, sa_stage, src_lane) >> shift) & 0xffu, base_a);
-                    sb = unpack_scale4_pair(
-                        (__shfl_sync(0xffffffffu, sb_stage, src_lane) >> shift) & 0xffu, base_b);
-                } else {
-                    sa = unpack_scale4_pair(sa_stage, base_a);
-                    sb = unpack_scale4_pair(sb_stage, base_b);
-                }
-            } else {
-                const int sc = 2 * j + (t >> 1);
-                sa = (sa_stage >> (8 * sc)) & 0xffu;
-                sb = (sb_stage >> (8 * sc)) & 0xffu;
-            }
+            uint32_t sa, sb;
+            load_chunk_scales<kFp4, G, kScale4, false>(tile_scales, slot_scales, i, g, c, base_a,
+                                                       base_b, sa, sb);
             const uint4 av = slot[slot_index<G::kChunks>(g, c)];
             const uint4 bv = slot[slot_index<G::kChunks>(g + 8, c)];
             const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
             const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
-            // Stream-unpack each 32-bit weight word into BF16 pairs and issue its MMA(s)
-            // immediately, in exact k order, keeping peak live weight registers to 4.
+#if SIPHON_SM89
+            const int k_next = i * G::kKPerStage + (4 * (j + 1) + t) * G::kValues;
+#endif
             if constexpr (kFp4) {
-                uint32_t scale_a[2];
-                uint32_t scale_b[2];
+                uint32_t scale_a[2], scale_b[2];
                 e4m3x2_scale_pairs(sa, scale_a[0], scale_a[1]);
                 e4m3x2_scale_pairs(sb, scale_b[0], scale_b[1]);
-#if SIPHON_SM89
-                const int k_next = i * G::kKPerStage + (4 * (j + 1) + t) * G::kValues;
 #pragma unroll
                 for (int wi = 0; wi < 4; ++wi) {
-                    const uint32_t sa_w = scale_a[wi / 2];
-                    const uint32_t sb_w = scale_b[wi / 2];
-                    const E2m1WordSm89 ad(aw[wi]);
-                    const uint32_t a0 = bf16x2_mul(ad.pair<0>(), sa_w);
-                    const uint32_t a1 = bf16x2_mul(ad.pair<1>(), sa_w);
-                    const uint32_t a2 = bf16x2_mul(ad.pair<2>(), sa_w);
-                    const uint32_t a3 = bf16x2_mul(ad.pair<3>(), sa_w);
-                    const E2m1WordSm89 bd(bw[wi]);
-                    const uint32_t b0 = bf16x2_mul(bd.pair<0>(), sb_w);
-                    const uint32_t b1 = bf16x2_mul(bd.pair<1>(), sb_w);
-                    mma(acc, a0, b0, a1, b1, xv[wi].x, xv[wi].y);
-                    const uint32_t b2 = bf16x2_mul(bd.pair<2>(), sb_w);
-                    const uint32_t b3 = bf16x2_mul(bd.pair<3>(), sb_w);
-                    mma(acc, a2, b2, a3, b3, xv[wi].z, xv[wi].w);
+#if SIPHON_SM89
+                    stream_mma_word_fp4(aw[wi], bw[wi], scale_a[wi / 2], scale_b[wi / 2], xv[wi],
+                                        acc);
                     if constexpr (kJ > 1) {
                         if (j + 1 < kJ) {
                             xv[wi] = x != nullptr ? reinterpret_cast<const uint4*>(x + k_next)[wi]
                                                   : make_uint4(0, 0, 0, 0);
                         }
                     }
-                }
 #else
-#pragma unroll
-                for (int wi = 0; wi < 4; ++wi) {
-                    const uint32_t sa_w = scale_a[wi / 2];
-                    const uint32_t sb_w = scale_b[wi / 2];
-                    const uint32_t a0 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[wi]), sa_w);
-                    const uint32_t b0 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi]), sb_w);
-                    const uint32_t a1 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[wi] >> 8), sa_w);
-                    const uint32_t b1 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi] >> 8), sb_w);
-                    mma(acc, a0, b0, a1, b1, xv[j][wi].x, xv[j][wi].y);
-                    const uint32_t a2 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[wi] >> 16), sa_w);
-                    const uint32_t b2 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi] >> 16), sb_w);
-                    const uint32_t a3 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[wi] >> 24), sa_w);
-                    const uint32_t b3 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi] >> 24), sb_w);
-                    mma(acc, a2, b2, a3, b3, xv[j][wi].z, xv[j][wi].w);
-                }
+                    stream_mma_word_fp4(aw[wi], bw[wi], scale_a[wi / 2], scale_b[wi / 2],
+                                        xv[j][wi], acc);
 #endif
+                }
             } else {
                 const uint32_t scale_a = e8m0_scale_pair(sa);
                 const uint32_t scale_b = e8m0_scale_pair(sb);
-#if SIPHON_SM89
-                const int k_next = i * G::kKPerStage + (4 * (j + 1) + t) * G::kValues;
-#endif
 #pragma unroll
                 for (int wi = 0; wi < 4; ++wi) {
 #if SIPHON_SM89
@@ -586,15 +557,7 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
                     const uint32_t x0 = (wi & 1) == 0 ? xv[j][wi >> 1].x : xv[j][wi >> 1].z;
                     const uint32_t x1 = (wi & 1) == 0 ? xv[j][wi >> 1].y : xv[j][wi >> 1].w;
 #endif
-                    const uint32_t a0 = bf16x2_mul(
-                        f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(aw[wi] & 0xffffu)), scale_a);
-                    const uint32_t b0 = bf16x2_mul(
-                        f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(bw[wi] & 0xffffu)), scale_b);
-                    const uint32_t a1 =
-                        bf16x2_mul(f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(aw[wi] >> 16)), scale_a);
-                    const uint32_t b1 =
-                        bf16x2_mul(f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(bw[wi] >> 16)), scale_b);
-                    mma(acc, a0, b0, a1, b1, x0, x1);
+                    stream_mma_word_mxfp8(aw[wi], bw[wi], scale_a, scale_b, x0, x1, acc);
 #if SIPHON_SM89
                     if constexpr (kJ > 1) {
                         if (j + 1 < kJ && (wi & 1) == 1) {
@@ -612,18 +575,205 @@ __device__ __forceinline__ void tile_product(const uint8_t* w, const uint8_t* s,
     }
 }
 
-// HostMapped (PCIe) version of `tile_product`: stages weights and scales through a single
-// shared-memory slot (`ring[0..128)`) plus a per-tile scale buffer (`ring[128..128+tile_s)`)
-// using `ld.global.nc` instead of `cp.async`, avoiding the `LDGSTS` + `LDS` PCIe pipeline stall
-// while executing the exact same BF16 tensor-core arithmetic in exact k order.
-template <bool kFp4, int K, bool kScale4 = false>
+// Multi-group form of `tile_product` for `expert_mlp_rows_wide` (`ng = 1..=kMaxGroups`):
+// processes `ng` column groups of 8 pairs (up to 8 * kMaxGroups pairs) against a single
+// 128 B/stage DRAM load and dequantization of the 16-row weight tile, software-pipelining
+// `x_ptrs[u+1]`'s 4 x LDG.E.128 ahead of `u`'s 8 BF16 MMAs so L2 latency is hidden.
+template <bool kFp4, int K, int kRing, bool kScale4 = false, int kMaxGroups = 4, typename Ready>
+__device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_t* s,
+                                                  const uint8_t* s_row_base, int row0,
+                                                  const __nv_bfloat16* const x_ptrs[kMaxGroups],
+                                                  int ng, uint4* ring, int lane, uint64_t policy,
+                                                  float acc[kMaxGroups][4], Ready ready) {
+    using G = Geometry<kFp4, K, kScale4>;
+    constexpr int kJ = G::kChunks / 4;
+    constexpr int kXVecs = G::kValues / 8;
+    constexpr int kEffWeightVecs = 16 * G::kChunks;
+    constexpr int kEffSlotVecs = kEffWeightVecs + (kScale4 ? 0 : 16);
+    constexpr int kBaseRingVecs = kScale4 ? (kRing * kSlotWeightVecs) : (kRing * kSlotVecs);
+    constexpr int kEffRing = kBaseRingVecs / kEffSlotVecs;
+    const int g = lane / 4;
+    const int t = lane % 4;
+    const uint8_t* const w_base = w + size_t(row0) * G::kRowBytes;
+    const uint8_t* const s_base = s + size_t(row0) * G::kRowScaleBytes;
+
+#pragma unroll
+    for (int q = 0; q < kEffRing - 1; ++q) {
+        issue_tile_stage<G, kScale4, kRing, kEffRing, kEffWeightVecs, kEffSlotVecs>(
+            ring, w_base, s_base, q, lane, policy);
+    }
+    ready();
+    uint32_t base_a = 0u;
+    uint32_t base_b = 0u;
+    if constexpr (kScale4) {
+        base_a = uint32_t(s_row_base[row0 + g]) * 0x101u;
+        base_b = uint32_t(s_row_base[row0 + g + 8]) * 0x101u;
+    }
+    const auto* const tile_scales =
+        reinterpret_cast<const uint8_t*>(ring + kRing * kSlotWeightVecs);
+    auto load_x = [&](const __nv_bfloat16* xp, int k, uint4 (&dst)[kXVecs]) {
+#pragma unroll
+        for (int h = 0; h < kXVecs; ++h) {
+            dst[h] = xp != nullptr ? reinterpret_cast<const uint4*>(xp + k)[h]
+                                   : make_uint4(0, 0, 0, 0);
+        }
+    };
+    for (int i = 0; i < G::kStages; ++i) {
+        issue_tile_stage<G, kScale4, kRing, kEffRing, kEffWeightVecs, kEffSlotVecs>(
+            ring, w_base, s_base, i + kEffRing - 1, lane, policy);
+        // Input buffering strategy per register budget:
+        // - kMaxGroups <= 4 (wide, 128-reg budget -> 16 warps/SM): two ping-pong buffers
+        //   xv_a/xv_b (32 regs total) avoid spills; j=1's x0 hides behind j=0's last u group.
+        // - kMaxGroups > 4 (wide64): on sm_120a (168-reg budget), full xv0[kJ] preload avoids
+        //   branch/copy overhead; on sm_89, software E2M1 decode needs extra registers so
+        //   kCompactX = true saves 16 regs and enables higher warp occupancy without spills.
+#if SIPHON_SM89
+        constexpr bool kCompactX = true;
+#else
+        constexpr bool kCompactX = (kMaxGroups <= 4);
+#endif
+        uint4 xv_a[kXVecs];
+        uint4 xv_b[kXVecs];
+        uint4 xv0_full[kCompactX ? 1 : kJ][kXVecs];
+        const __nv_bfloat16* const x0 = x_ptrs[0];
+        if constexpr (kCompactX) {
+            load_x(x0, i * G::kKPerStage + t * G::kValues, xv_a);
+            if constexpr (kJ == 2) {
+                if (ng == 1) {
+                    load_x(x0, i * G::kKPerStage + (4 + t) * G::kValues, xv_b);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < kJ; ++j) {
+                const int k = i * G::kKPerStage + (4 * j + t) * G::kValues;
+                load_x(x0, k, xv0_full[j]);
+            }
+        }
+        wait_copies<kEffRing - 1>();
+        __syncwarp();
+        const uint4* slot = ring + (i % kEffRing) * kEffSlotVecs;
+        const auto* slot_scales = reinterpret_cast<const uint8_t*>(slot + kEffWeightVecs);
+#pragma unroll
+        for (int j = 0; j < kJ; ++j) {
+            const int c = 4 * j + t;
+            const int k = i * G::kKPerStage + c * G::kValues;
+            uint32_t sa, sb;
+            load_chunk_scales<kFp4, G, kScale4, false>(tile_scales, slot_scales, i, g, c, base_a,
+                                                       base_b, sa, sb);
+            const uint4 av = slot[slot_index<G::kChunks>(g, c)];
+            const uint4 bv = slot[slot_index<G::kChunks>(g + 8, c)];
+            const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
+            const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
+            if (ng == 1) {
+                // Fast stream-unpack path for chunks with <= 8 pairs: decodes weights on the fly
+                // without materializing 32-reg a[16], b[16], keeping wide_nvfp4_3 at 0 spills.
+                const uint4 (&xv_cur)[kXVecs] =
+                    (kCompactX && kJ <= 2) ? ((j == 0) ? xv_a : xv_b)
+                                           : (kCompactX ? xv_a : xv0_full[kCompactX ? 0 : j]);
+                const int k_next = i * G::kKPerStage + (4 * (j + 1) + t) * G::kValues;
+                if constexpr (kFp4) {
+                    uint32_t scale_a[2], scale_b[2];
+                    e4m3x2_scale_pairs(sa, scale_a[0], scale_a[1]);
+                    e4m3x2_scale_pairs(sb, scale_b[0], scale_b[1]);
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) {
+                        stream_mma_word_fp4(aw[h], bw[h], scale_a[h / 2], scale_b[h / 2], xv_cur[h],
+                                            acc[0]);
+                        if constexpr (kCompactX && kJ > 2) {
+                            if (j + 1 < kJ) {
+                                xv_a[h] = x0 != nullptr
+                                              ? reinterpret_cast<const uint4*>(x0 + k_next)[h]
+                                              : make_uint4(0, 0, 0, 0);
+                            }
+                        }
+                    }
+                } else {
+                    const uint32_t scale_a = e8m0_scale_pair(sa);
+                    const uint32_t scale_b = e8m0_scale_pair(sb);
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        stream_mma_word_mxfp8(aw[2 * h], bw[2 * h], scale_a, scale_b, xv_cur[h].x,
+                                              xv_cur[h].y, acc[0]);
+                        stream_mma_word_mxfp8(aw[2 * h + 1], bw[2 * h + 1], scale_a, scale_b,
+                                              xv_cur[h].z, xv_cur[h].w, acc[0]);
+                    }
+                }
+                continue;
+            }
+            if constexpr (!kCompactX) {
+                // Issue u = 1 inputs before weight decode so LDG hides behind decode + u = 0 MMAs.
+                load_x(x_ptrs[1], k, xv_b);
+            }
+            uint32_t a[G::kValues / 2];
+            uint32_t b[G::kValues / 2];
+            decode_weight_chunk<kFp4, G>(aw, bw, sa, sb, a, b);
+            if constexpr (kCompactX) {
+                // If j > 0 and ng was odd, j - 1's last u group preloaded x0(k) into xv_b.
+                // Move it into xv_a after weight decode (so its LDG latency has fully elapsed).
+                if constexpr (kJ > 1) {
+                    if (j > 0 && (ng & 1) == 1) {
+#pragma unroll
+                        for (int h = 0; h < kXVecs; ++h) {
+                            xv_a[h] = xv_b[h];
+                        }
+                    }
+                }
+                load_x(x_ptrs[1], k, xv_b);
+                run_chunk_mma<G>(a, b, xv_a, acc[0]);
+                const int k_next = i * G::kKPerStage + (4 * (j + 1) + t) * G::kValues;
+#pragma unroll
+                for (int u = 1; u < kMaxGroups; ++u) {
+                    if (u < ng) {
+                        uint4 (&cur_xv)[kXVecs] = (u & 1) ? xv_b : xv_a;
+                        uint4 (&nxt_xv)[kXVecs] = (u & 1) ? xv_a : xv_b;
+                        if (u + 1 < kMaxGroups && u + 1 < ng) {
+                            load_x(x_ptrs[u + 1], k, nxt_xv);
+                        } else if constexpr (kJ > 1) {
+                            if (j + 1 < kJ) {
+                                load_x(x0, k_next, nxt_xv);
+                            }
+                        }
+                        run_chunk_mma<G>(a, b, cur_xv, acc[u]);
+                    }
+                }
+            } else {
+                // u = 0 (xv0_full[j] preloaded; xv_b already in flight for u = 1).
+                run_chunk_mma<G>(a, b, xv0_full[j], acc[0]);
+#pragma unroll
+                for (int u = 1; u < kMaxGroups; ++u) {
+                    if (u < ng) {
+                        uint4 (&cur_xv)[kXVecs] = (u & 1) ? xv_b : xv0_full[j];
+                        uint4 (&nxt_xv)[kXVecs] = (u & 1) ? xv0_full[j] : xv_b;
+                        if (u + 1 < kMaxGroups && u + 1 < ng) {
+                            load_x(x_ptrs[u + 1], k, nxt_xv);
+                        }
+                        run_chunk_mma<G>(a, b, cur_xv, acc[u]);
+                    }
+                }
+            }
+        }
+        __syncwarp();
+    }
+    if (ng > 1) {
+        wait_copies<0>();
+        __syncwarp();
+    }
+}
+
+// HostMapped (PCIe) tile product for 1..=kMaxGroups column groups: reads weights/scales via
+// `ld.global.L1::no_allocate` into a single shared-memory slot (`ring[0..128)`) + tile scales
+// (`ring[128..)`), avoiding the `LDGSTS` + `LDS` PCIe stall while preserving exact k order.
+template <bool kFp4, int K, bool kScale4 = false, int kMaxGroups = 1>
 __device__ __forceinline__ void tile_product_host(const uint8_t* w, const uint8_t* s,
                                                   const uint8_t* s_row_base, int row0,
-                                                  const __nv_bfloat16* x, uint4* ring, int lane,
-                                                  uint64_t policy, float* acc) {
+                                                  const __nv_bfloat16* const x_ptrs[kMaxGroups],
+                                                  int ng, uint4* ring, int lane, uint64_t policy,
+                                                  float acc[kMaxGroups][4]) {
     using G = Geometry<kFp4, K, kScale4>;
     constexpr int kJ = G::kChunks / 4;
     constexpr int kQ = 16 * G::kChunks / 32;
+    constexpr int kXVecs = G::kValues / 8;
     constexpr int kTileScalesVecs = (16 * G::kRowScaleBytes) / 16;
     static_assert((16 * G::kRowScaleBytes) % 16 == 0 && 128 + kTileScalesVecs <= 3 * kSlotWeightVecs,
                   "host tile slot and scales fit inside ring=3");
@@ -665,620 +815,55 @@ __device__ __forceinline__ void tile_product_host(const uint8_t* w, const uint8_
 #pragma unroll
         for (int j = 0; j < kJ; ++j) {
             const int c = 4 * j + t;
-            uint32_t sa;
-            uint32_t sb;
-            if constexpr (kScale4) {
-                sa = unpack_scale4_pair(
-                    tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_a);
-                sb = unpack_scale4_pair(
-                    tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_b);
-            } else if constexpr (kFp4) {
-                sa = *reinterpret_cast<const uint16_t*>(
-                    tile_scales + g * G::kRowScaleBytes + i * G::kStageScaleBytes + c * 2);
-                sb = *reinterpret_cast<const uint16_t*>(
-                    tile_scales + (g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c * 2);
-            } else {
-                sa = tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + (c >> 1)];
-                sb = tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + (c >> 1)];
-            }
+            const int k0 = i * G::kKPerStage + c * G::kValues;
+            uint32_t sa, sb;
+            load_chunk_scales<kFp4, G, kScale4, true>(tile_scales, nullptr, i, g, c, base_a,
+                                                      base_b, sa, sb);
             const uint4 av = ring[slot_index<G::kChunks>(g, c)];
             const uint4 bv = ring[slot_index<G::kChunks>(g + 8, c)];
             const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
             const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
-            const int k0 = i * G::kKPerStage + c * G::kValues;
-            if constexpr (kFp4) {
-                uint32_t scale_a[2];
-                uint32_t scale_b[2];
-                e4m3x2_scale_pairs(sa, scale_a[0], scale_a[1]);
-                e4m3x2_scale_pairs(sb, scale_b[0], scale_b[1]);
-#pragma unroll
-                for (int wi = 0; wi < 4; ++wi) {
-                    const uint4 xv = x != nullptr ? reinterpret_cast<const uint4*>(x + k0)[wi]
-                                                  : make_uint4(0, 0, 0, 0);
-                    const uint32_t sa_w = scale_a[wi / 2];
-                    const uint32_t sb_w = scale_b[wi / 2];
-#if SIPHON_SM89
-                    const E2m1WordSm89 ad(aw[wi]);
-                    const uint32_t a0 = bf16x2_mul(ad.pair<0>(), sa_w);
-                    const uint32_t a1 = bf16x2_mul(ad.pair<1>(), sa_w);
-                    const uint32_t a2 = bf16x2_mul(ad.pair<2>(), sa_w);
-                    const uint32_t a3 = bf16x2_mul(ad.pair<3>(), sa_w);
-                    const E2m1WordSm89 bd(bw[wi]);
-                    const uint32_t b0 = bf16x2_mul(bd.pair<0>(), sb_w);
-                    const uint32_t b1 = bf16x2_mul(bd.pair<1>(), sb_w);
-                    mma(acc, a0, b0, a1, b1, xv.x, xv.y);
-                    const uint32_t b2 = bf16x2_mul(bd.pair<2>(), sb_w);
-                    const uint32_t b3 = bf16x2_mul(bd.pair<3>(), sb_w);
-                    mma(acc, a2, b2, a3, b3, xv.z, xv.w);
-#else
-                    const uint32_t a0 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[wi]), sa_w);
-                    const uint32_t b0 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi]), sb_w);
-                    const uint32_t a1 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[wi] >> 8), sa_w);
-                    const uint32_t b1 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi] >> 8), sb_w);
-                    mma(acc, a0, b0, a1, b1, xv.x, xv.y);
-                    const uint32_t a2 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[wi] >> 16), sa_w);
-                    const uint32_t b2 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi] >> 16), sb_w);
-                    const uint32_t a3 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[wi] >> 24), sa_w);
-                    const uint32_t b3 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[wi] >> 24), sb_w);
-                    mma(acc, a2, b2, a3, b3, xv.z, xv.w);
-#endif
-                }
-            } else {
-                const uint32_t scale_a = e8m0_scale_pair(sa);
-                const uint32_t scale_b = e8m0_scale_pair(sb);
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const uint4 xv = x != nullptr ? reinterpret_cast<const uint4*>(x + k0)[h]
-                                                  : make_uint4(0, 0, 0, 0);
-                    const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
-#pragma unroll
-                    for (int q = 0; q < 2; ++q) {
-                        const int wi = 2 * h + q;
-                        const uint32_t a0 = bf16x2_mul(
-                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(aw[wi] & 0xffffu)), scale_a);
-                        const uint32_t b0 = bf16x2_mul(
-                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(bw[wi] & 0xffffu)), scale_b);
-                        const uint32_t a1 = bf16x2_mul(
-                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(aw[wi] >> 16)), scale_a);
-                        const uint32_t b1 = bf16x2_mul(
-                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(bw[wi] >> 16)), scale_b);
-                        mma(acc, a0, b0, a1, b1, xw[2 * q], xw[2 * q + 1]);
-                    }
-                }
-            }
-        }
-        __syncwarp();
-    }
-}
-
-// Multi-group form of `tile_product` for `expert_mlp_rows_wide` (`ng = 2..=kMaxGroups`):
-// processes `ng` column groups of 8 pairs (up to 8 * kMaxGroups pairs) against a single
-// 128 B/stage DRAM load and dequantization of the 16-row weight tile, software-pipelining
-// `x_ptrs[u+1]`'s 4 x LDG.E.128 ahead of `u`'s 8 BF16 MMAs so L2 latency is hidden.
-template <bool kFp4, int K, int kRing, bool kScale4 = false, int kMaxGroups = 4, typename Ready>
-__device__ __forceinline__ void tile_product_wide(const uint8_t* w, const uint8_t* s,
-                                                  const uint8_t* s_row_base, int row0,
-                                                  const __nv_bfloat16* const x_ptrs[kMaxGroups],
-                                                  int ng, uint4* ring, int lane, uint64_t policy,
-                                                  float acc[kMaxGroups][4], Ready ready) {
-    using G = Geometry<kFp4, K, kScale4>;
-    constexpr bool kSmemS4 = use_smem_scale4<kScale4>();
-    constexpr bool kSmemSlotScales = !kScale4 && use_smem_scales_slot();
-    constexpr int kTileScalesVecs = (16 * G::kRowScaleBytes) / 16;
-    constexpr int kJ = G::kChunks / 4;
-    constexpr int kXVecs = G::kValues / 8;
-    constexpr int kEffWeightVecs = 16 * G::kChunks;
-    constexpr int kEffSlotVecs = kEffWeightVecs + (kSmemSlotScales ? 16 : 0);
-    constexpr int kBaseRingVecs = kSmemS4 ? (kRing * kSlotWeightVecs) : (kRing * kSlotVecs);
-    constexpr int kEffRing = kBaseRingVecs / kEffSlotVecs;
-    const int g = lane / 4;
-    const int t = lane % 4;
-    const uint8_t* const s_base = s + size_t(row0) * G::kRowScaleBytes;
-
-    auto issue = [&](int i) {
-        if (i < G::kStages) {
-            uint4* slot = ring + (i % kEffRing) * kEffSlotVecs;
-#pragma unroll
-            for (int q = 0; q < 16 * G::kChunks / 32; ++q) {
-                const int idx = q * 32 + lane;
-                const int r = idx / G::kChunks;
-                const int c = idx % G::kChunks;
-                copy16(slot + slot_index<G::kChunks>(r, c),
-                       w + size_t(row0 + r) * G::kRowBytes + i * G::kStageBytes + c * 16, policy);
-            }
-            if constexpr (kSmemS4) {
-                if (i == 0) {
-                    uint4* const tile_s = ring + kRing * kSlotWeightVecs;
-                    const uint4* const src_s = reinterpret_cast<const uint4*>(s_base);
-#pragma unroll
-                    for (int v = lane; v < kTileScalesVecs; v += 32) {
-                        copy16(tile_s + v, src_s + v, policy);
-                    }
-                }
-            } else if constexpr (kSmemSlotScales) {
-                if (lane < 16) {
-                    copy_scales<G::kStageScaleBytes>(
-                        slot + kEffWeightVecs + lane,
-                        s_base + lane * G::kRowScaleBytes + i * G::kStageScaleBytes, policy);
-                }
-            }
-        }
-        commit();
-    };
-#pragma unroll
-    for (int q = 0; q < kEffRing - 1; ++q) {
-        issue(q);
-    }
-    ready();
-    uint32_t base_a = 0u;
-    uint32_t base_b = 0u;
-    if constexpr (kScale4) {
-        base_a = uint32_t(s_row_base[row0 + g]) * 0x101u;
-        base_b = uint32_t(s_row_base[row0 + g + 8]) * 0x101u;
-    }
-    const auto* const tile_scales =
-        reinterpret_cast<const uint8_t*>(ring + kRing * kSlotWeightVecs);
-    const uint8_t* const s_row_a = s + size_t(row0 + g) * G::kRowScaleBytes;
-    const uint8_t* const s_row_b = s + size_t(row0 + g + 8) * G::kRowScaleBytes;
-    auto load_x = [&](const __nv_bfloat16* xp, int k, uint4 (&dst)[kXVecs]) {
-#pragma unroll
-        for (int h = 0; h < kXVecs; ++h) {
-            dst[h] = xp != nullptr ? reinterpret_cast<const uint4*>(xp + k)[h]
-                                   : make_uint4(0, 0, 0, 0);
-        }
-    };
-    auto run_mma = [&](const uint32_t (&a)[G::kValues / 2], const uint32_t (&b)[G::kValues / 2],
-                       const uint4 (&xv)[kXVecs], float (&c)[4]) {
-        uint32_t xw[G::kValues / 2];
-#pragma unroll
-        for (int h = 0; h < kXVecs; ++h) {
-            xw[4 * h] = xv[h].x;
-            xw[4 * h + 1] = xv[h].y;
-            xw[4 * h + 2] = xv[h].z;
-            xw[4 * h + 3] = xv[h].w;
-        }
-#pragma unroll
-        for (int q = 0; q < G::kValues / 4; ++q) {
-            mma(c, a[2 * q], b[2 * q], a[2 * q + 1], b[2 * q + 1], xw[2 * q], xw[2 * q + 1]);
-        }
-    };
-    for (int i = 0; i < G::kStages; ++i) {
-        issue(i + kEffRing - 1);
-        uint32_t sa_stage = 0u;
-        uint32_t sb_stage = 0u;
-        if constexpr (!kSmemS4 && !kSmemSlotScales) {
-            if constexpr (kFp4 && !kScale4) {
-                if constexpr (G::kChunks == 8) {
-                    sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes + t * 4);
-                    sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes + t * 4);
-                } else {
-                    sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
-                    sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
-                }
-            } else if constexpr (kScale4) {
-                if constexpr (G::kChunks == 8) {
-                    sa_stage = ld_scale_u16(s_row_a + i * G::kStageScaleBytes + t * 2);
-                    sb_stage = ld_scale_u16(s_row_b + i * G::kStageScaleBytes + t * 2);
-                } else {
-                    sa_stage = ld_scale_u8(s_row_a + i * G::kStageScaleBytes + t);
-                    sb_stage = ld_scale_u8(s_row_b + i * G::kStageScaleBytes + t);
-                }
-            } else {
-                sa_stage = ld_scale_u32(s_row_a + i * G::kStageScaleBytes);
-                sb_stage = ld_scale_u32(s_row_b + i * G::kStageScaleBytes);
-            }
-        }
-        // Input buffering strategy per register budget:
-        // - kMaxGroups <= 4 (wide, 128-reg budget -> 16 warps/SM): two ping-pong buffers
-        //   xv_a/xv_b (32 regs total) avoid spills; j=1's x0 hides behind j=0's last u group.
-        // - kMaxGroups > 4 (wide64): on sm_120a (168-reg budget), full xv0[kJ] preload avoids
-        //   branch/copy overhead; on sm_89, software E2M1 decode needs extra registers so
-        //   kCompactX = true saves 16 regs and enables higher warp occupancy without spills.
-#if SIPHON_SM89
-        constexpr bool kCompactX = true;
-#else
-        constexpr bool kCompactX = (kMaxGroups <= 4);
-#endif
-        uint4 xv_a[kXVecs];
-        uint4 xv_b[kXVecs];
-        uint4 xv0_full[kCompactX ? 1 : kJ][kXVecs];
-        const __nv_bfloat16* const x0 = x_ptrs[0];
-        if constexpr (kCompactX) {
-            load_x(x0, i * G::kKPerStage + t * G::kValues, xv_a);
-            if constexpr (kJ == 2) {
-                if (ng == 1) {
-                    load_x(x0, i * G::kKPerStage + (4 + t) * G::kValues, xv_b);
-                }
-            }
-        } else {
-#pragma unroll
-            for (int j = 0; j < kJ; ++j) {
-                const int k = i * G::kKPerStage + (4 * j + t) * G::kValues;
-                load_x(x0, k, xv0_full[j]);
-            }
-        }
-        wait_copies<kEffRing - 1>();
-        __syncwarp();
-        const uint4* slot = ring + (i % kEffRing) * kEffSlotVecs;
-        const auto* slot_scales = reinterpret_cast<const uint8_t*>(slot + kEffWeightVecs);
-#pragma unroll
-        for (int j = 0; j < kJ; ++j) {
-            const int c = 4 * j + t;
-            const int k = i * G::kKPerStage + c * G::kValues;
-            uint32_t sa;
-            uint32_t sb;
-            if constexpr (kSmemS4) {
-                sa = unpack_scale4_pair(
-                    tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_a);
-                sb = unpack_scale4_pair(
-                    tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_b);
-            } else if constexpr (kSmemSlotScales) {
-                const int sc = c * G::kValues / G::kGroup;
-                sa = kFp4 ? *reinterpret_cast<const uint16_t*>(slot_scales + g * 16 + sc)
-                          : slot_scales[g * 16 + sc];
-                sb = kFp4 ? *reinterpret_cast<const uint16_t*>(slot_scales + (g + 8) * 16 + sc)
-                          : slot_scales[(g + 8) * 16 + sc];
-            } else if constexpr (kFp4 && !kScale4) {
-                if constexpr (G::kChunks == 8) {
-                    const int src_lane = g * 4 + 2 * j + (t >> 1);
-                    const int shift = (t & 1) * 16;
-                    sa = (__shfl_sync(0xffffffffu, sa_stage, src_lane) >> shift) & 0xffffu;
-                    sb = (__shfl_sync(0xffffffffu, sb_stage, src_lane) >> shift) & 0xffffu;
-                } else {
-                    sa = sa_stage;
-                    sb = sb_stage;
-                }
-            } else if constexpr (kScale4) {
-                if constexpr (G::kChunks == 8) {
-                    const int src_lane = g * 4 + 2 * j + (t >> 1);
-                    const int shift = (t & 1) * 8;
-                    sa = unpack_scale4_pair(
-                        (__shfl_sync(0xffffffffu, sa_stage, src_lane) >> shift) & 0xffu, base_a);
-                    sb = unpack_scale4_pair(
-                        (__shfl_sync(0xffffffffu, sb_stage, src_lane) >> shift) & 0xffu, base_b);
-                } else {
-                    sa = unpack_scale4_pair(sa_stage, base_a);
-                    sb = unpack_scale4_pair(sb_stage, base_b);
-                }
-            } else {
-                const int sc = 2 * j + (t >> 1);
-                sa = (sa_stage >> (8 * sc)) & 0xffu;
-                sb = (sb_stage >> (8 * sc)) & 0xffu;
-            }
-            const uint4 av = slot[slot_index<G::kChunks>(g, c)];
-            const uint4 bv = slot[slot_index<G::kChunks>(g + 8, c)];
-            const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
-            const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
-            if (ng == 1) {
-                // Fast stream-unpack path for chunks with <= 8 pairs: decodes weights on the fly
-                // without materializing 32-reg a[16], b[16], keeping wide_nvfp4_3 at 0 spills.
-                const uint4 (&xv_cur)[kXVecs] =
-                    (kCompactX && kJ <= 2) ? ((j == 0) ? xv_a : xv_b)
-                                           : (kCompactX ? xv_a : xv0_full[kCompactX ? 0 : j]);
-                const int k_next = i * G::kKPerStage + (4 * (j + 1) + t) * G::kValues;
+            if constexpr (kMaxGroups == 1) {
+                const __nv_bfloat16* const x = x_ptrs[0];
                 if constexpr (kFp4) {
-                    uint32_t scale_a[2];
-                    uint32_t scale_b[2];
+                    uint32_t scale_a[2], scale_b[2];
                     e4m3x2_scale_pairs(sa, scale_a[0], scale_a[1]);
                     e4m3x2_scale_pairs(sb, scale_b[0], scale_b[1]);
 #pragma unroll
-                    for (int h = 0; h < 4; ++h) {
-                        const uint32_t xw[4] = {xv_cur[h].x, xv_cur[h].y, xv_cur[h].z, xv_cur[h].w};
-                        const uint32_t s_a = scale_a[h / 2];
-                        const uint32_t s_b = scale_b[h / 2];
-#if SIPHON_SM89
-                        const E2m1WordSm89 ad(aw[h]);
-                        const uint32_t a0 = bf16x2_mul(ad.pair<0>(), s_a);
-                        const uint32_t a1 = bf16x2_mul(ad.pair<1>(), s_a);
-                        const uint32_t a2 = bf16x2_mul(ad.pair<2>(), s_a);
-                        const uint32_t a3 = bf16x2_mul(ad.pair<3>(), s_a);
-                        const E2m1WordSm89 bd(bw[h]);
-                        const uint32_t b0 = bf16x2_mul(bd.pair<0>(), s_b);
-                        const uint32_t b1 = bf16x2_mul(bd.pair<1>(), s_b);
-                        mma(acc[0], a0, b0, a1, b1, xw[0], xw[1]);
-                        const uint32_t b2 = bf16x2_mul(bd.pair<2>(), s_b);
-                        const uint32_t b3 = bf16x2_mul(bd.pair<3>(), s_b);
-                        mma(acc[0], a2, b2, a3, b3, xw[2], xw[3]);
-#else
-                        const uint32_t a0 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[h]), s_a);
-                        const uint32_t b0 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[h]), s_b);
-                        const uint32_t a1 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[h] >> 8), s_a);
-                        const uint32_t b1 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[h] >> 8), s_b);
-                        mma(acc[0], a0, b0, a1, b1, xw[0], xw[1]);
-                        const uint32_t a2 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[h] >> 16), s_a);
-                        const uint32_t b2 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[h] >> 16), s_b);
-                        const uint32_t a3 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(aw[h] >> 24), s_a);
-                        const uint32_t b3 = bf16x2_mul(e2m1x2_to_scaled_bf16x2(bw[h] >> 24), s_b);
-                        mma(acc[0], a2, b2, a3, b3, xw[2], xw[3]);
-#endif
-                        if constexpr (kCompactX && kJ > 2) {
-                            if (j + 1 < kJ) {
-                                xv_a[h] = x0 != nullptr
-                                              ? reinterpret_cast<const uint4*>(x0 + k_next)[h]
-                                              : make_uint4(0, 0, 0, 0);
-                            }
-                        }
+                    for (int wi = 0; wi < 4; ++wi) {
+                        const uint4 xv = x != nullptr ? reinterpret_cast<const uint4*>(x + k0)[wi]
+                                                      : make_uint4(0, 0, 0, 0);
+                        stream_mma_word_fp4(aw[wi], bw[wi], scale_a[wi / 2], scale_b[wi / 2], xv,
+                                            acc[0]);
                     }
                 } else {
                     const uint32_t scale_a = e8m0_scale_pair(sa);
                     const uint32_t scale_b = e8m0_scale_pair(sb);
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
-                        const uint32_t xw[4] = {xv_cur[h].x, xv_cur[h].y, xv_cur[h].z, xv_cur[h].w};
-#pragma unroll
-                        for (int q = 0; q < 2; ++q) {
-                            const int wi = 2 * h + q;
-                            const uint32_t a0 = bf16x2_mul(
-                                f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(aw[wi] & 0xffffu)), scale_a);
-                            const uint32_t b0 = bf16x2_mul(
-                                f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(bw[wi] & 0xffffu)), scale_b);
-                            const uint32_t a1 = bf16x2_mul(
-                                f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(aw[wi] >> 16)), scale_a);
-                            const uint32_t b1 = bf16x2_mul(
-                                f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(bw[wi] >> 16)), scale_b);
-                            mma(acc[0], a0, b0, a1, b1, xw[2 * q], xw[2 * q + 1]);
-                        }
+                        const uint4 xv = x != nullptr ? reinterpret_cast<const uint4*>(x + k0)[h]
+                                                      : make_uint4(0, 0, 0, 0);
+                        stream_mma_word_mxfp8(aw[2 * h], bw[2 * h], scale_a, scale_b, xv.x, xv.y,
+                                              acc[0]);
+                        stream_mma_word_mxfp8(aw[2 * h + 1], bw[2 * h + 1], scale_a, scale_b, xv.z,
+                                              xv.w, acc[0]);
                     }
-                }
-                continue;
-            }
-            if constexpr (!kCompactX) {
-                // Issue u = 1 inputs before weight decode so LDG hides behind decode + u = 0 MMAs.
-                load_x(x_ptrs[1], k, xv_b);
-            }
-            uint32_t a[G::kValues / 2];
-            uint32_t b[G::kValues / 2];
-            if constexpr (kFp4) {
-                uint32_t scale_a[2];
-                uint32_t scale_b[2];
-                e4m3x2_scale_pairs(sa, scale_a[0], scale_a[1]);
-                e4m3x2_scale_pairs(sb, scale_b[0], scale_b[1]);
-#pragma unroll
-                for (int wi = 0; wi < 4; ++wi) {
-#if SIPHON_SM89
-                    const E2m1WordSm89 ad(aw[wi]);
-                    const uint32_t sa_w = scale_a[wi / 2];
-                    a[4 * wi + 0] = bf16x2_mul(ad.pair<0>(), sa_w);
-                    a[4 * wi + 1] = bf16x2_mul(ad.pair<1>(), sa_w);
-                    a[4 * wi + 2] = bf16x2_mul(ad.pair<2>(), sa_w);
-                    a[4 * wi + 3] = bf16x2_mul(ad.pair<3>(), sa_w);
-                    const E2m1WordSm89 bd(bw[wi]);
-                    const uint32_t sb_w = scale_b[wi / 2];
-                    b[4 * wi + 0] = bf16x2_mul(bd.pair<0>(), sb_w);
-                    b[4 * wi + 1] = bf16x2_mul(bd.pair<1>(), sb_w);
-                    b[4 * wi + 2] = bf16x2_mul(bd.pair<2>(), sb_w);
-                    b[4 * wi + 3] = bf16x2_mul(bd.pair<3>(), sb_w);
-#else
-#pragma unroll
-                    for (int byte = 0; byte < 4; ++byte) {
-                        a[4 * wi + byte] = bf16x2_mul(
-                            e2m1x2_to_scaled_bf16x2(aw[wi] >> (8 * byte)), scale_a[wi / 2]);
-                        b[4 * wi + byte] = bf16x2_mul(
-                            e2m1x2_to_scaled_bf16x2(bw[wi] >> (8 * byte)), scale_b[wi / 2]);
-                    }
-#endif
                 }
             } else {
-                const uint32_t scale_a = e8m0_scale_pair(sa);
-                const uint32_t scale_b = e8m0_scale_pair(sb);
+                uint32_t a[G::kValues / 2];
+                uint32_t b[G::kValues / 2];
+                decode_weight_chunk<kFp4, G>(aw, bw, sa, sb, a, b);
 #pragma unroll
-                for (int wi = 0; wi < 4; ++wi) {
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        a[2 * wi + h] = bf16x2_mul(
-                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2((aw[wi] >> (16 * h)) & 0xffff)),
-                            scale_a);
-                        b[2 * wi + h] = bf16x2_mul(
-                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2((bw[wi] >> (16 * h)) & 0xffff)),
-                            scale_b);
-                    }
-                }
-            }
-            if constexpr (kCompactX) {
-                // If j > 0 and ng was odd, j - 1's last u group preloaded x0(k) into xv_b.
-                // Move it into xv_a after weight decode (so its LDG latency has fully elapsed).
-                if constexpr (kJ > 1) {
-                    if (j > 0 && (ng & 1) == 1) {
+                for (int u = 0; u < kMaxGroups; ++u) {
+                    if (u < ng) {
+                        const __nv_bfloat16* const xu = x_ptrs[u];
+                        uint4 xv[kXVecs];
 #pragma unroll
                         for (int h = 0; h < kXVecs; ++h) {
-                            xv_a[h] = xv_b[h];
+                            xv[h] = xu != nullptr ? reinterpret_cast<const uint4*>(xu + k0)[h]
+                                                  : make_uint4(0, 0, 0, 0);
                         }
-                    }
-                }
-                load_x(x_ptrs[1], k, xv_b);
-                run_mma(a, b, xv_a, acc[0]);
-                const int k_next = i * G::kKPerStage + (4 * (j + 1) + t) * G::kValues;
-#pragma unroll
-                for (int u = 1; u < kMaxGroups; ++u) {
-                    if (u < ng) {
-                        if ((u & 1) == 1) {
-                            if (u + 1 < kMaxGroups && u + 1 < ng) {
-                                load_x(x_ptrs[u + 1], k, xv_a);
-                            } else if constexpr (kJ > 1) {
-                                if (j + 1 < kJ) {
-                                    load_x(x0, k_next, xv_a);
-                                }
-                            }
-                            run_mma(a, b, xv_b, acc[u]);
-                        } else {
-                            if (u + 1 < kMaxGroups && u + 1 < ng) {
-                                load_x(x_ptrs[u + 1], k, xv_b);
-                            } else if constexpr (kJ > 1) {
-                                if (j + 1 < kJ) {
-                                    load_x(x0, k_next, xv_b);
-                                }
-                            }
-                            run_mma(a, b, xv_a, acc[u]);
-                        }
-                    }
-                }
-            } else {
-                // u = 0 (xv0_full[j] preloaded; xv_b already in flight for u = 1).
-                run_mma(a, b, xv0_full[j], acc[0]);
-#pragma unroll
-                for (int u = 1; u < kMaxGroups; ++u) {
-                    if (u < ng) {
-                        if ((u & 1) == 1) {
-                            if (u + 1 < kMaxGroups && u + 1 < ng) {
-                                load_x(x_ptrs[u + 1], k, xv0_full[j]);
-                            }
-                            run_mma(a, b, xv_b, acc[u]);
-                        } else {
-                            if (u + 1 < kMaxGroups && u + 1 < ng) {
-                                load_x(x_ptrs[u + 1], k, xv_b);
-                            }
-                            run_mma(a, b, xv0_full[j], acc[u]);
-                        }
-                    }
-                }
-            }
-        }
-        __syncwarp();
-    }
-    if (ng > 1) {
-        wait_copies<0>();
-        __syncwarp();
-    }
-}
-
-// HostMapped (PCIe) version of `tile_product_wide`: reads weights/scales via `ld.global.nc`
-// into a single shared-memory slot (`ring[0..128)`) + tile scales (`ring[128..)`), reusing the
-// dequantized weights across `ng = 1..=kMaxGroups` column groups (up to 32 pairs/chunk).
-template <bool kFp4, int K, bool kScale4 = false, int kMaxGroups = 4>
-__device__ __forceinline__ void tile_product_wide_host(
-    const uint8_t* w, const uint8_t* s, const uint8_t* s_row_base, int row0,
-    const __nv_bfloat16* const x_ptrs[kMaxGroups], int ng, uint4* ring, int lane, uint64_t policy,
-    float acc[kMaxGroups][4]) {
-    using G = Geometry<kFp4, K, kScale4>;
-    constexpr int kJ = G::kChunks / 4;
-    constexpr int kQ = 16 * G::kChunks / 32;
-    constexpr int kXVecs = G::kValues / 8;
-    constexpr int kTileScalesVecs = (16 * G::kRowScaleBytes) / 16;
-    const int g = lane / 4;
-    const int t = lane % 4;
-    const uint8_t* const w_base = w + size_t(row0) * G::kRowBytes;
-    const uint8_t* const s_base = s + size_t(row0) * G::kRowScaleBytes;
-
-    uint32_t base_a = 0u;
-    uint32_t base_b = 0u;
-    if constexpr (kScale4) {
-        base_a = uint32_t(s_row_base[row0 + g]) * 0x101u;
-        base_b = uint32_t(s_row_base[row0 + g + 8]) * 0x101u;
-    }
-    uint4* const tile_s = ring + 128;
-    for (int v = lane; v < kTileScalesVecs; v += 32) {
-        tile_s[v] = load_host_v4(s_base + v * 16, policy);
-    }
-    const auto* const tile_scales = reinterpret_cast<const uint8_t*>(tile_s);
-
-    for (int i = 0; i < G::kStages; ++i) {
-        const uint8_t* const ws = w_base + i * G::kStageBytes;
-        uint4 tmp[kQ];
-#pragma unroll
-        for (int q = 0; q < kQ; ++q) {
-            const int idx = q * 32 + lane;
-            const int r = idx / G::kChunks;
-            const int c = idx % G::kChunks;
-            tmp[q] = load_host_v4(ws + r * G::kRowBytes + c * 16, policy);
-        }
-#pragma unroll
-        for (int q = 0; q < kQ; ++q) {
-            const int idx = q * 32 + lane;
-            const int r = idx / G::kChunks;
-            const int c = idx % G::kChunks;
-            ring[slot_index<G::kChunks>(r, c)] = tmp[q];
-        }
-        __syncwarp();
-#pragma unroll
-        for (int j = 0; j < kJ; ++j) {
-            const int c = 4 * j + t;
-            const int k0 = i * G::kKPerStage + c * G::kValues;
-            uint32_t sa;
-            uint32_t sb;
-            if constexpr (kScale4) {
-                sa = unpack_scale4_pair(
-                    tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_a);
-                sb = unpack_scale4_pair(
-                    tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c], base_b);
-            } else if constexpr (kFp4) {
-                sa = *reinterpret_cast<const uint16_t*>(
-                    tile_scales + g * G::kRowScaleBytes + i * G::kStageScaleBytes + c * 2);
-                sb = *reinterpret_cast<const uint16_t*>(
-                    tile_scales + (g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + c * 2);
-            } else {
-                sa = tile_scales[g * G::kRowScaleBytes + i * G::kStageScaleBytes + (c >> 1)];
-                sb = tile_scales[(g + 8) * G::kRowScaleBytes + i * G::kStageScaleBytes + (c >> 1)];
-            }
-            const uint4 av = ring[slot_index<G::kChunks>(g, c)];
-            const uint4 bv = ring[slot_index<G::kChunks>(g + 8, c)];
-            const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
-            const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
-            uint32_t a[G::kValues / 2];
-            uint32_t b[G::kValues / 2];
-            if constexpr (kFp4) {
-                uint32_t scale_a[2];
-                uint32_t scale_b[2];
-                e4m3x2_scale_pairs(sa, scale_a[0], scale_a[1]);
-                e4m3x2_scale_pairs(sb, scale_b[0], scale_b[1]);
-#pragma unroll
-                for (int wi = 0; wi < 4; ++wi) {
-                    const uint32_t sa_w = scale_a[wi / 2];
-                    const uint32_t sb_w = scale_b[wi / 2];
-#if SIPHON_SM89
-                    const E2m1WordSm89 ad(aw[wi]);
-                    a[4 * wi + 0] = bf16x2_mul(ad.pair<0>(), sa_w);
-                    a[4 * wi + 1] = bf16x2_mul(ad.pair<1>(), sa_w);
-                    a[4 * wi + 2] = bf16x2_mul(ad.pair<2>(), sa_w);
-                    a[4 * wi + 3] = bf16x2_mul(ad.pair<3>(), sa_w);
-                    const E2m1WordSm89 bd(bw[wi]);
-                    b[4 * wi + 0] = bf16x2_mul(bd.pair<0>(), sb_w);
-                    b[4 * wi + 1] = bf16x2_mul(bd.pair<1>(), sb_w);
-                    b[4 * wi + 2] = bf16x2_mul(bd.pair<2>(), sb_w);
-                    b[4 * wi + 3] = bf16x2_mul(bd.pair<3>(), sb_w);
-#else
-#pragma unroll
-                    for (int byte = 0; byte < 4; ++byte) {
-                        a[4 * wi + byte] = bf16x2_mul(
-                            e2m1x2_to_scaled_bf16x2(aw[wi] >> (8 * byte)), sa_w);
-                        b[4 * wi + byte] = bf16x2_mul(
-                            e2m1x2_to_scaled_bf16x2(bw[wi] >> (8 * byte)), sb_w);
-                    }
-#endif
-                }
-            } else {
-                const uint32_t scale_a = e8m0_scale_pair(sa);
-                const uint32_t scale_b = e8m0_scale_pair(sb);
-#pragma unroll
-                for (int wi = 0; wi < 4; ++wi) {
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        a[2 * wi + h] = bf16x2_mul(
-                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2((aw[wi] >> (16 * h)) & 0xffff)),
-                            scale_a);
-                        b[2 * wi + h] = bf16x2_mul(
-                            f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2((bw[wi] >> (16 * h)) & 0xffff)),
-                            scale_b);
-                    }
-                }
-            }
-#pragma unroll
-            for (int u = 0; u < kMaxGroups; ++u) {
-                if (u < ng) {
-                    const __nv_bfloat16* const xu = x_ptrs[u];
-                    uint32_t xw[G::kValues / 2];
-#pragma unroll
-                    for (int h = 0; h < kXVecs; ++h) {
-                        const uint4 v = xu != nullptr ? reinterpret_cast<const uint4*>(xu + k0)[h]
-                                                      : make_uint4(0, 0, 0, 0);
-                        xw[4 * h + 0] = v.x;
-                        xw[4 * h + 1] = v.y;
-                        xw[4 * h + 2] = v.z;
-                        xw[4 * h + 3] = v.w;
-                    }
-#pragma unroll
-                    for (int q = 0; q < G::kValues / 4; ++q) {
-                        mma(acc[u], a[2 * q], b[2 * q], a[2 * q + 1], b[2 * q + 1], xw[2 * q],
-                            xw[2 * q + 1]);
+                        run_chunk_mma<G>(a, b, xv, acc[u]);
                     }
                 }
             }
@@ -1557,64 +1142,64 @@ __device__ __forceinline__ void expert_mlp_rows(
 #endif
         const int count = int(expert_count[ordinal]);
         const int mine = g < count ? int(pairs_of[g]) : -1;
-        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        float acc[1][4] = {{0.f, 0.f, 0.f, 0.f}};
         if (up_proj) {
+            const __nv_bfloat16* const xp = mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr;
             if constexpr (kSplit) {
                 if (e >= gpu_experts) {
                     const int phys = e - gpu_experts;
-                    tile_product_host<kFp4, kK13, kScale4>(
+                    const __nv_bfloat16* const x_arr[1] = {xp};
+                    tile_product_host<kFp4, kK13, kScale4, 1>(
                         w13_host + size_t(phys) * kN13 * G13::kRowBytes,
                         s13_host + size_t(phys) * kN13 * G13::kRowScaleBytes,
-                        kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0,
-                        mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc);
+                        kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0, x_arr, 1, ring,
+                        lane, policy, acc);
                 } else {
                     tile_product<kFp4, kK13, kRing, kScale4>(
                         w13 + size_t(e) * kN13 * G13::kRowBytes,
                         s13 + size_t(e) * kN13 * G13::kRowScaleBytes,
-                        kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0,
-                        mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc,
-                        [] {});
+                        kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0, xp, ring, lane,
+                        policy, acc[0], [] {});
                 }
             } else {
                 tile_product<kFp4, kK13, kRing, kScale4>(
                     w13 + size_t(e) * kN13 * G13::kRowBytes,
                     s13 + size_t(e) * kN13 * G13::kRowScaleBytes,
-                    kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0,
-                    mine >= 0 ? x + size_t(mine / 8) * kK13 : nullptr, ring, lane, policy, acc,
-                    [] {});
+                    kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0, xp, ring, lane, policy,
+                    acc[0], [] {});
             }
             const float scale = kFp4 ? __fdiv_rn(g13[e], kNvfp4ScaleEnc) : 1.f;
-            store_act_single(acc, scale, count, pairs_of, row0, gate_softcap, up_softcap, act,
+            store_act_single(acc[0], scale, count, pairs_of, row0, gate_softcap, up_softcap, act,
                              lane, g, t, &sync[2 + ordinal]);
         } else {
+            const __nv_bfloat16* const xp = mine >= 0 ? act + size_t(mine) * kK2 : nullptr;
             if constexpr (kSplit) {
                 if (e >= gpu_experts) {
                     const int phys = e - gpu_experts;
+                    const __nv_bfloat16* const x_arr[1] = {xp};
                     wait_sync_tiles(&sync[2 + ordinal], lane);
-                    tile_product_host<kFp4, kK2, kScale4>(
+                    tile_product_host<kFp4, kK2, kScale4, 1>(
                         w2_host + size_t(phys) * kN2 * G2Host::kRowBytes,
                         s2_host + size_t(phys) * kN2 * G2Host::kRowScaleBytes,
-                        kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0,
-                        mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc);
+                        kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0, x_arr, 1, ring, lane,
+                        policy, acc);
                 } else {
-                    const uint8_t* const w2e = w2 + size_t(e) * kN2 * G2::kRowBytes;
                     tile_product<kFp4, kK2, kRing, kScale4, kW2StageOverride>(
-                        w2e, s2 + size_t(e) * kN2 * G2::kRowScaleBytes,
-                        kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0,
-                        mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc,
-                        [&] { wait_sync_tiles(&sync[2 + ordinal], lane); });
+                        w2 + size_t(e) * kN2 * G2::kRowBytes,
+                        s2 + size_t(e) * kN2 * G2::kRowScaleBytes,
+                        kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0, xp, ring, lane,
+                        policy, acc[0], [&] { wait_sync_tiles(&sync[2 + ordinal], lane); });
                 }
             } else {
-                const uint8_t* const w2e = w2 + size_t(e) * kN2 * G2::kRowBytes;
                 // Overlap the first `kEffRing - 1` weight stages with any wait for w13 activations.
                 tile_product<kFp4, kK2, kRing, kScale4, kW2StageOverride>(
-                    w2e, s2 + size_t(e) * kN2 * G2::kRowScaleBytes,
-                    kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0,
-                    mine >= 0 ? act + size_t(mine) * kK2 : nullptr, ring, lane, policy, acc,
-                    [&] { wait_sync_tiles(&sync[2 + ordinal], lane); });
+                    w2 + size_t(e) * kN2 * G2::kRowBytes,
+                    s2 + size_t(e) * kN2 * G2::kRowScaleBytes,
+                    kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0, xp, ring, lane, policy,
+                    acc[0], [&] { wait_sync_tiles(&sync[2 + ordinal], lane); });
             }
             const float scale = kFp4 ? __fdiv_rn(g2[e], kNvfp4ScaleEnc) : 1.f;
-            store_out_single(acc, scale, count, pairs_of, row0, out, g, t);
+            store_out_single(acc[0], scale, count, pairs_of, row0, out, g, t);
         }
     }
 
@@ -1730,7 +1315,7 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
             if constexpr (kSplit) {
                 if (e >= gpu_experts) {
                     const int phys = e - gpu_experts;
-                    tile_product_wide_host<kFp4, kK13, kScale4, kMaxGroups>(
+                    tile_product_host<kFp4, kK13, kScale4, kMaxGroups>(
                         w13_host + size_t(phys) * kN13 * G13::kRowBytes,
                         s13_host + size_t(phys) * kN13 * G13::kRowScaleBytes,
                         kScale4 ? s13_base + size_t(e) * kN13 : nullptr, row0, x_ptrs, ng, ring,
@@ -1790,7 +1375,7 @@ __device__ __forceinline__ void expert_mlp_rows_wide(
                 if (e >= gpu_experts) {
                     const int phys = e - gpu_experts;
                     wait_sync_tiles(&sync[2 + chunk], lane);
-                    tile_product_wide_host<kFp4, kK2, kScale4, kMaxGroups>(
+                    tile_product_host<kFp4, kK2, kScale4, kMaxGroups>(
                         w2_host + size_t(phys) * kN2 * G2::kRowBytes,
                         s2_host + size_t(phys) * kN2 * G2::kRowScaleBytes,
                         kScale4 ? s2_base + size_t(e) * kN2 : nullptr, row0, x_ptrs, ng, ring, lane,

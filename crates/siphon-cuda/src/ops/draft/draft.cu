@@ -2992,152 +2992,56 @@ __device__ __forceinline__ float select_filter_16(const float* score, const race
 // projection hp[e] (BF16 [steps, 256]). Its predecessor t is the anchor (control[2]) for
 // e = 0, else the token picked at e - 1. Candidate c scores
 //   s = softcap tanh((unary[e, c] + bf16(sum_r bf16(pred[t, r] hp[e, r]) succ[c, r])) / softcap)
-// with F32 sums; the walk picks the largest, ties to the earlier candidate, and its
-// softmax probability over the 16 scores is the draft's confidence. Writes draft_ids and
-// confidence [steps], and optionally normalized filtered probabilities q_probs [steps, 16].
-// When the request samples (`race`, see DraftRace), warp 0 filters the 16 candidates by
-// (top_k, top_p, min_p) at T_draft = temperature * temp_scale before the coupled Gumbel-Max
-// race, while confidence remains the largest probability under softmax(s) at T=1.
-extern "C" __global__ void __launch_bounds__(kSelectWarps * 32)
-draft_select(const int32_t* cand, const float* unary, const __nv_bfloat16* hp,
-             const __nv_bfloat16* predecessor, const __nv_bfloat16* successor, int32_t vocab,
-             const int32_t* control, int32_t steps, float softcap, int32_t* draft_ids,
-             float* confidence, float* q_probs, const race::DraftRace* race) {
-    __shared__ float product[kRank];
-    __shared__ float score[kTopK];
-    __shared__ float boost[kTopK];
-    __shared__ float q_sh[kTopK];
-    __shared__ int32_t chosen;
-    pdl_trigger();
-    pdl_wait();
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const uint4 zero = make_uint4(0, 0, 0, 0);
-    auto row = [&](const __nv_bfloat16* table, int32_t id) {
-        return id >= 0 && id < vocab
-                   ? *reinterpret_cast<const uint4*>(table + size_t(id) * kRank + lane * 8)
-                   : zero;
-    };
-    uint4 succ[kSelectSteps], pred[kSelectSteps];
+namespace {
+
+__device__ __forceinline__ void select_store_product(const __nv_bfloat16* hp_row, uint4 pred_row,
+                                                     int lane, float* product) {
+    const uint4 h = *reinterpret_cast<const uint4*>(hp_row + lane * 8);
+    const uint32_t hw[4] = {h.x, h.y, h.z, h.w};
+    const uint32_t aw[4] = {pred_row.x, pred_row.y, pred_row.z, pred_row.w};
 #pragma unroll
-    for (int e = 0; e < kSelectSteps; ++e) {
-        succ[e] = e < steps ? row(successor, cand[e * kTopK + warp]) : zero;
-        pred[e] = e == 0     ? (warp == 0 ? row(predecessor, control[2]) : zero)
-                  : e < steps ? row(predecessor, cand[(e - 1) * kTopK + warp])
-                              : zero;
-    }
-    if (threadIdx.x == 0) {
-        chosen = 0;
-    }
-    __syncthreads();
-#pragma unroll
-    for (int e = 0; e < kSelectSteps; ++e) {
-        if (e >= steps) {
-            break;
-        }
-        // The predecessor's row times the hidden projection, rounded to BF16.
-        if (warp == chosen) {
-            const uint4 h = *reinterpret_cast<const uint4*>(hp + size_t(e) * kRank + lane * 8);
-            const uint32_t hw[4] = {h.x, h.y, h.z, h.w};
-            const uint32_t aw[4] = {pred[e].x, pred[e].y, pred[e].z, pred[e].w};
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                product[lane * 8 + 2 * k] = round_bf16(__fmul_rn(bf_lo(aw[k]), bf_lo(hw[k])));
-                product[lane * 8 + 2 * k + 1] = round_bf16(__fmul_rn(bf_hi(aw[k]), bf_hi(hw[k])));
-            }
-        }
-        __syncthreads();
-        const uint32_t sw[4] = {succ[e].x, succ[e].y, succ[e].z, succ[e].w};
-        float dot = 0.f;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            dot = fmaf(product[lane * 8 + 2 * k], bf_lo(sw[k]), dot);
-            dot = fmaf(product[lane * 8 + 2 * k + 1], bf_hi(sw[k]), dot);
-        }
-        dot = warp_sum(dot);
-        const StepRace r = step_race(race, control, e);
-        if (lane == 0) {
-            const int32_t id = cand[e * kTopK + warp];
-            const float s = __fadd_rn(unary[e * kTopK + warp], round_bf16(dot));
-            const bool valid = id >= 0 && id < vocab;
-            score[warp] = valid ? __fmul_rn(softcap, tanhf(__fdiv_rn(s, softcap))) : -INFINITY;
-            if (r.on) {
-                boost[warp] = valid ? race::race_boost(r.key, id) : -INFINITY;
-            }
-        }
-        __syncthreads();
-        if (warp == 0 && r.on) {
-            const float inv_t = select_filter_16(score, *race, q_sh);
-            const float s = lane < kTopK ? score[lane] : -INFINITY;
-            const float qp = lane < kTopK ? q_sh[lane] : 0.f;
-            float bv = (lane < kTopK && qp > 0.f)
-                           ? __fadd_rn(__fmul_rn(s, inv_t), boost[lane])
-                           : -INFINITY;
-            int32_t bi = lane;
-            float top = s;
-#pragma unroll
-            for (int offset = 16; offset > 0; offset /= 2) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
-                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, offset);
-                if (better(ov, oi, bv, bi)) {
-                    bv = ov;
-                    bi = oi;
-                }
-                top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, offset));
-            }
-            const float sum = warp_sum(
-                lane < kTopK && s != -INFINITY ? expf(s - top) : 0.f);
-            if (q_probs != nullptr && lane < kTopK) {
-                q_probs[e * kTopK + lane] = qp;
-            }
-            if (lane == 0) {
-                draft_ids[e] = cand[e * kTopK + bi];
-                confidence[e] = 1.f / sum;
-                chosen = bi;
-            }
-        } else if (warp == 0) {
-            const float s = lane < kTopK ? score[lane] : -INFINITY;
-            float bv = s;
-            int32_t bi = lane;
-#pragma unroll
-            for (int offset = 16; offset > 0; offset /= 2) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
-                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, offset);
-                if (better(ov, oi, bv, bi)) {
-                    bv = ov;
-                    bi = oi;
-                }
-            }
-            const float sum = warp_sum(lane < kTopK && s != -INFINITY ? expf(s - bv) : 0.f);
-            if (q_probs != nullptr && lane < kTopK) {
-                q_probs[e * kTopK + lane] = (lane == bi) ? 1.f : 0.f;
-            }
-            if (lane == 0) {
-                draft_ids[e] = cand[e * kTopK + bi];
-                confidence[e] = 1.f / sum;
-                chosen = bi;
-            }
-        }
-        __syncthreads();
+    for (int k = 0; k < 4; ++k) {
+        product[lane * 8 + 2 * k] = round_bf16(__fmul_rn(bf_lo(aw[k]), bf_lo(hw[k])));
+        product[lane * 8 + 2 * k + 1] = round_bf16(__fmul_rn(bf_hi(aw[k]), bf_hi(hw[k])));
     }
 }
 
-// Tree-aware variant of draft_select: identical primary greedy/coupled walk over `steps`
-// rows, plus records the runner-up candidate `alt_ids[e]` (distinct from `draft_ids[e]`),
-// its softmax probability `alt_conf[e]` over the 16 candidates, and optional normalized
-// filtered probabilities `q_probs[e, 0..16]` at every step e.
-extern "C" __global__ void __launch_bounds__(kSelectWarps * 32)
-draft_select_top2(const int32_t* cand, const float* unary, const __nv_bfloat16* hp,
-                  const __nv_bfloat16* predecessor, const __nv_bfloat16* successor, int32_t vocab,
-                  const int32_t* control, int32_t steps, float softcap, int32_t* draft_ids,
-                  float* confidence, int32_t* alt_ids, float* alt_conf, float* q_probs,
-                  const race::DraftRace* race) {
+__device__ __forceinline__ void select_score_warp(const float* product, uint4 succ_row, int32_t id,
+                                                  float unary_val, int32_t vocab, float softcap,
+                                                  StepRace r, int warp, int lane, float* score,
+                                                  float* boost) {
+    const uint32_t sw[4] = {succ_row.x, succ_row.y, succ_row.z, succ_row.w};
+    float dot = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        dot = fmaf(product[lane * 8 + 2 * k], bf_lo(sw[k]), dot);
+        dot = fmaf(product[lane * 8 + 2 * k + 1], bf_hi(sw[k]), dot);
+    }
+    dot = warp_sum(dot);
+    if (lane == 0) {
+        const float s = __fadd_rn(unary_val, round_bf16(dot));
+        const bool valid = id >= 0 && id < vocab;
+        score[warp] = valid ? __fmul_rn(softcap, tanhf(__fdiv_rn(s, softcap))) : -INFINITY;
+        if (r.on) {
+            boost[warp] = valid ? race::race_boost(r.key, id) : -INFINITY;
+        }
+    }
+}
+
+// Unified DFlash 2 selector walk shared by `draft_select`, `draft_select_top2`, and
+// `draft_select_batch`.
+template <bool kTop2, bool kWriteVerify>
+__device__ __forceinline__ void draft_select_walk(
+    const int32_t* cand, const float* unary, const __nv_bfloat16* hp,
+    const __nv_bfloat16* predecessor, const __nv_bfloat16* successor, int32_t vocab,
+    const int32_t* control, int32_t steps, float softcap, int32_t* draft_ids, float* confidence,
+    int32_t* alt_ids, float* alt_conf, float* q_probs, int32_t* verify_tokens,
+    const race::DraftRace* race) {
     __shared__ float product[kRank];
     __shared__ float score[kTopK];
     __shared__ float boost[kTopK];
     __shared__ float q_sh[kTopK];
     __shared__ int32_t chosen;
-    pdl_trigger();
-    pdl_wait();
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const uint4 zero = make_uint4(0, 0, 0, 0);
     auto row = [&](const __nv_bfloat16* table, int32_t id) {
@@ -3155,6 +3059,11 @@ draft_select_top2(const int32_t* cand, const float* unary, const __nv_bfloat16* 
     }
     if (threadIdx.x == 0) {
         chosen = 0;
+        if constexpr (kWriteVerify) {
+            if (verify_tokens != nullptr) {
+                verify_tokens[0] = control[2];
+            }
+        }
     }
     __syncthreads();
 #pragma unroll
@@ -3163,34 +3072,12 @@ draft_select_top2(const int32_t* cand, const float* unary, const __nv_bfloat16* 
             break;
         }
         if (warp == chosen) {
-            const uint4 h = *reinterpret_cast<const uint4*>(hp + size_t(e) * kRank + lane * 8);
-            const uint32_t hw[4] = {h.x, h.y, h.z, h.w};
-            const uint32_t aw[4] = {pred[e].x, pred[e].y, pred[e].z, pred[e].w};
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                product[lane * 8 + 2 * k] = round_bf16(__fmul_rn(bf_lo(aw[k]), bf_lo(hw[k])));
-                product[lane * 8 + 2 * k + 1] = round_bf16(__fmul_rn(bf_hi(aw[k]), bf_hi(hw[k])));
-            }
+            select_store_product(hp + size_t(e) * kRank, pred[e], lane, product);
         }
         __syncthreads();
-        const uint32_t sw[4] = {succ[e].x, succ[e].y, succ[e].z, succ[e].w};
-        float dot = 0.f;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            dot = fmaf(product[lane * 8 + 2 * k], bf_lo(sw[k]), dot);
-            dot = fmaf(product[lane * 8 + 2 * k + 1], bf_hi(sw[k]), dot);
-        }
-        dot = warp_sum(dot);
         const StepRace r = step_race(race, control, e);
-        if (lane == 0) {
-            const int32_t id = cand[e * kTopK + warp];
-            const float s = __fadd_rn(unary[e * kTopK + warp], round_bf16(dot));
-            const bool valid = id >= 0 && id < vocab;
-            score[warp] = valid ? __fmul_rn(softcap, tanhf(__fdiv_rn(s, softcap))) : -INFINITY;
-            if (r.on) {
-                boost[warp] = valid ? race::race_boost(r.key, id) : -INFINITY;
-            }
-        }
+        select_score_warp(product, succ[e], cand[e * kTopK + warp], unary[e * kTopK + warp], vocab,
+                          softcap, r, warp, lane, score, boost);
         __syncthreads();
         if (warp == 0) {
             const float s = lane < kTopK ? score[lane] : -INFINITY;
@@ -3217,42 +3104,51 @@ draft_select_top2(const int32_t* cand, const float* unary, const __nv_bfloat16* 
                 }
                 top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, offset));
             }
-            const float sum = warp_sum(
-                lane < kTopK && s != -INFINITY ? expf(s - top) : 0.f);
-            // Second-best kept candidate excluding `bi`, falling back to unfiltered runner-up.
-            float bv2 = (lane < kTopK && lane != bi) ? key : -INFINITY;
-            int32_t bi2 = (lane < kTopK && lane != bi && isfinite(key)) ? lane : kTopK;
-            float fb2 = (lane < kTopK && lane != bi) ? key_all : -INFINITY;
-            int32_t fbi2 = (lane < kTopK && lane != bi && isfinite(key_all)) ? lane : kTopK;
+            const float sum = warp_sum(lane < kTopK && s != -INFINITY ? expf(s - top) : 0.f);
+            int32_t bi2 = kTopK;
+            if constexpr (kTop2) {
+                float bv2 = (lane < kTopK && lane != bi) ? key : -INFINITY;
+                bi2 = (lane < kTopK && lane != bi && isfinite(key)) ? lane : kTopK;
+                float fb2 = (lane < kTopK && lane != bi) ? key_all : -INFINITY;
+                int32_t fbi2 = (lane < kTopK && lane != bi && isfinite(key_all)) ? lane : kTopK;
 #pragma unroll
-            for (int offset = 16; offset > 0; offset /= 2) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv2, offset);
-                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi2, offset);
-                if (better(ov, oi, bv2, bi2)) {
-                    bv2 = ov;
-                    bi2 = oi;
+                for (int offset = 16; offset > 0; offset /= 2) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv2, offset);
+                    const int32_t oi = __shfl_xor_sync(0xffffffffu, bi2, offset);
+                    if (better(ov, oi, bv2, bi2)) {
+                        bv2 = ov;
+                        bi2 = oi;
+                    }
+                    const float fov = __shfl_xor_sync(0xffffffffu, fb2, offset);
+                    const int32_t foi = __shfl_xor_sync(0xffffffffu, fbi2, offset);
+                    if (better(fov, foi, fb2, fbi2)) {
+                        fb2 = fov;
+                        fbi2 = foi;
+                    }
                 }
-                const float fov = __shfl_xor_sync(0xffffffffu, fb2, offset);
-                const int32_t foi = __shfl_xor_sync(0xffffffffu, fbi2, offset);
-                if (better(fov, foi, fb2, fbi2)) {
-                    fb2 = fov;
-                    fbi2 = foi;
+                if (bi2 >= kTopK) {
+                    bi2 = fbi2;
                 }
-            }
-            if (bi2 >= kTopK) {
-                bi2 = fbi2;
             }
             if (q_probs != nullptr && lane < kTopK) {
                 q_probs[e * kTopK + lane] = r.on ? q_sh[lane] : ((lane == bi) ? 1.f : 0.f);
             }
             if (lane == 0) {
                 const int32_t id1 = cand[e * kTopK + bi];
-                const int32_t id2 = bi2 < kTopK ? cand[e * kTopK + bi2] : id1;
                 draft_ids[e] = id1;
-                confidence[e] = sum > 0.f ? 1.f / sum : 0.f;
-                alt_ids[e] = id2;
-                const float s2 = bi2 < kTopK ? score[bi2] : -INFINITY;
-                alt_conf[e] = (sum > 0.f && s2 != -INFINITY) ? expf(s2 - top) / sum : 0.f;
+                if constexpr (kTop2) {
+                    confidence[e] = sum > 0.f ? 1.f / sum : 0.f;
+                    alt_ids[e] = bi2 < kTopK ? cand[e * kTopK + bi2] : id1;
+                    const float s2 = bi2 < kTopK ? score[bi2] : -INFINITY;
+                    alt_conf[e] = (sum > 0.f && s2 != -INFINITY) ? expf(s2 - top) / sum : 0.f;
+                } else {
+                    confidence[e] = 1.f / sum;
+                }
+                if constexpr (kWriteVerify) {
+                    if (verify_tokens != nullptr) {
+                        verify_tokens[e + 1] = id1;
+                    }
+                }
                 chosen = bi;
             }
         }
@@ -3260,11 +3156,39 @@ draft_select_top2(const int32_t* cand, const float* unary, const __nv_bfloat16* 
     }
 }
 
+}  // namespace
+
+// Primary greedy/coupled walk over `steps` rows, writing `draft_ids`, `confidence`, and
+// optional normalized filtered probabilities `q_probs [steps, 16]`.
+extern "C" __global__ void __launch_bounds__(kSelectWarps * 32)
+draft_select(const int32_t* cand, const float* unary, const __nv_bfloat16* hp,
+             const __nv_bfloat16* predecessor, const __nv_bfloat16* successor, int32_t vocab,
+             const int32_t* control, int32_t steps, float softcap, int32_t* draft_ids,
+             float* confidence, float* q_probs, const race::DraftRace* race) {
+    pdl_trigger();
+    pdl_wait();
+    draft_select_walk<false, false>(cand, unary, hp, predecessor, successor, vocab, control, steps,
+                                    softcap, draft_ids, confidence, nullptr, nullptr, q_probs,
+                                    nullptr, race);
+}
+
+// Tree-aware variant of draft_select recording runner-up `alt_ids` and `alt_conf`.
+extern "C" __global__ void __launch_bounds__(kSelectWarps * 32)
+draft_select_top2(const int32_t* cand, const float* unary, const __nv_bfloat16* hp,
+                  const __nv_bfloat16* predecessor, const __nv_bfloat16* successor, int32_t vocab,
+                  const int32_t* control, int32_t steps, float softcap, int32_t* draft_ids,
+                  float* confidence, int32_t* alt_ids, float* alt_conf, float* q_probs,
+                  const race::DraftRace* race) {
+    pdl_trigger();
+    pdl_wait();
+    draft_select_walk<true, false>(cand, unary, hp, predecessor, successor, vocab, control, steps,
+                                   softcap, draft_ids, confidence, alt_ids, alt_conf, q_probs,
+                                   nullptr, race);
+}
+
 // Rolls out the secondary branch of length `k2` starting at `branch_step` (0..steps-1)
 // with first secondary token `alt_first` (already chosen at `branch_step`), producing
-// conditioned continuation tokens `branch_ids[0..k2]` (where `branch_ids[0] = alt_first`)
-// and optional normalized filtered probabilities `branch_q_probs[t, 0..16]` for `t = 1..k2`
-// using DFlash 2's bigram selector over the already-computed `cand`, `unary` and `hp`.
+// conditioned continuation tokens `branch_ids[0..k2]` and optional `branch_q_probs[t, 0..16]`.
 extern "C" __global__ void __launch_bounds__(kSelectWarps * 32)
 draft_select_branch(const int32_t* cand, const float* unary, const __nv_bfloat16* hp,
                     const __nv_bfloat16* predecessor, const __nv_bfloat16* successor, int32_t vocab,
@@ -3296,36 +3220,13 @@ draft_select_branch(const int32_t* cand, const float* unary, const __nv_bfloat16
             break;
         }
         if (warp == 0) {
-            const uint4 h = *reinterpret_cast<const uint4*>(hp + size_t(e) * kRank + lane * 8);
-            const uint4 a = row(predecessor, cur_token);
-            const uint32_t hw[4] = {h.x, h.y, h.z, h.w};
-            const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                product[lane * 8 + 2 * k] = round_bf16(__fmul_rn(bf_lo(aw[k]), bf_lo(hw[k])));
-                product[lane * 8 + 2 * k + 1] = round_bf16(__fmul_rn(bf_hi(aw[k]), bf_hi(hw[k])));
-            }
+            select_store_product(hp + size_t(e) * kRank, row(predecessor, cur_token), lane, product);
         }
         __syncthreads();
         const int32_t cid = cand[e * kTopK + warp];
-        const uint4 srow = row(successor, cid);
-        const uint32_t sw[4] = {srow.x, srow.y, srow.z, srow.w};
-        float dot = 0.f;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            dot = fmaf(product[lane * 8 + 2 * k], bf_lo(sw[k]), dot);
-            dot = fmaf(product[lane * 8 + 2 * k + 1], bf_hi(sw[k]), dot);
-        }
-        dot = warp_sum(dot);
         const StepRace r = step_race(race, control, e);
-        if (lane == 0) {
-            const float s = __fadd_rn(unary[e * kTopK + warp], round_bf16(dot));
-            const bool valid = cid >= 0 && cid < vocab;
-            score[warp] = valid ? __fmul_rn(softcap, tanhf(__fdiv_rn(s, softcap))) : -INFINITY;
-            if (r.on) {
-                boost[warp] = valid ? race::race_boost(r.key, cid) : -INFINITY;
-            }
-        }
+        select_score_warp(product, row(successor, cid), cid, unary[e * kTopK + warp], vocab,
+                          softcap, r, warp, lane, score, boost);
         __syncthreads();
         if (warp == 0) {
             const float s = lane < kTopK ? score[lane] : -INFINITY;
@@ -3664,9 +3565,6 @@ draft_gather_mask_rows(const __nv_bfloat16* y, __nv_bfloat16* out, int32_t steps
 }
 
 // Batched DFlash 2 selector walk over seqs sequences, each with `steps` (1..7) draft rows.
-// Writes draft_ids [seqs, steps], confidence [seqs, steps], optionally normalized filtered
-// probabilities q_probs [seqs, steps, 16], and (if non-null) verify_tokens [seqs, steps + 1]
-// with each sequence's anchor at column 0 and drafts at columns 1..=steps.
 // Grid: (seqs, 1, 1), 512 threads (16 warps).
 extern "C" __global__ void __launch_bounds__(kSelectWarps * 32)
 draft_select_batch(const int32_t* cand, const float* unary, const __nv_bfloat16* hp,
@@ -3674,140 +3572,14 @@ draft_select_batch(const int32_t* cand, const float* unary, const __nv_bfloat16*
                    const int32_t* controls, int32_t steps, float softcap, int32_t* draft_ids,
                    float* confidence, float* q_probs, int32_t* verify_tokens,
                    const race::DraftRace* races) {
-    __shared__ float product[kRank];
-    __shared__ float score[kTopK];
-    __shared__ float boost[kTopK];
-    __shared__ float q_sh[kTopK];
-    __shared__ int32_t chosen;
     pdl_trigger();
     pdl_wait();
     const int seq = blockIdx.x;
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int32_t* seq_cand = cand + size_t(seq) * steps * kTopK;
-    const float* seq_unary = unary + size_t(seq) * steps * kTopK;
-    const __nv_bfloat16* seq_hp = hp + size_t(seq) * steps * kRank;
-    const int32_t* ctrl = controls + size_t(seq) * 3;
-    const race::DraftRace* seq_race = races != nullptr ? races + seq : nullptr;
-    int32_t* seq_ids = draft_ids + size_t(seq) * steps;
-    float* seq_conf = confidence + size_t(seq) * steps;
-    float* seq_q = q_probs != nullptr ? q_probs + size_t(seq) * steps * kTopK : nullptr;
-    int32_t* seq_vtoks = verify_tokens != nullptr ? verify_tokens + size_t(seq) * (steps + 1) : nullptr;
-    const uint4 zero = make_uint4(0, 0, 0, 0);
-    auto row = [&](const __nv_bfloat16* table, int32_t id) {
-        return id >= 0 && id < vocab
-                   ? *reinterpret_cast<const uint4*>(table + size_t(id) * kRank + lane * 8)
-                   : zero;
-    };
-    uint4 succ[kSelectSteps], pred[kSelectSteps];
-#pragma unroll
-    for (int e = 0; e < kSelectSteps; ++e) {
-        succ[e] = e < steps ? row(successor, seq_cand[e * kTopK + warp]) : zero;
-        pred[e] = e == 0     ? (warp == 0 ? row(predecessor, ctrl[2]) : zero)
-                  : e < steps ? row(predecessor, seq_cand[(e - 1) * kTopK + warp])
-                              : zero;
-    }
-    if (threadIdx.x == 0) {
-        chosen = 0;
-        if (seq_vtoks != nullptr) {
-            seq_vtoks[0] = ctrl[2];
-        }
-    }
-    __syncthreads();
-#pragma unroll
-    for (int e = 0; e < kSelectSteps; ++e) {
-        if (e >= steps) {
-            break;
-        }
-        if (warp == chosen) {
-            const uint4 h = *reinterpret_cast<const uint4*>(seq_hp + size_t(e) * kRank + lane * 8);
-            const uint32_t hw[4] = {h.x, h.y, h.z, h.w};
-            const uint32_t aw[4] = {pred[e].x, pred[e].y, pred[e].z, pred[e].w};
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                product[lane * 8 + 2 * k] = round_bf16(__fmul_rn(bf_lo(aw[k]), bf_lo(hw[k])));
-                product[lane * 8 + 2 * k + 1] = round_bf16(__fmul_rn(bf_hi(aw[k]), bf_hi(hw[k])));
-            }
-        }
-        __syncthreads();
-        const uint32_t sw[4] = {succ[e].x, succ[e].y, succ[e].z, succ[e].w};
-        float dot = 0.f;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            dot = fmaf(product[lane * 8 + 2 * k], bf_lo(sw[k]), dot);
-            dot = fmaf(product[lane * 8 + 2 * k + 1], bf_hi(sw[k]), dot);
-        }
-        dot = warp_sum(dot);
-        const StepRace r = step_race(seq_race, ctrl, e);
-        if (lane == 0) {
-            const int32_t id = seq_cand[e * kTopK + warp];
-            const float s = __fadd_rn(seq_unary[e * kTopK + warp], round_bf16(dot));
-            const bool valid = id >= 0 && id < vocab;
-            score[warp] = valid ? __fmul_rn(softcap, tanhf(__fdiv_rn(s, softcap))) : -INFINITY;
-            if (r.on) {
-                boost[warp] = valid ? race::race_boost(r.key, id) : -INFINITY;
-            }
-        }
-        __syncthreads();
-        if (warp == 0 && r.on) {
-            const float inv_t = select_filter_16(score, *seq_race, q_sh);
-            const float s = lane < kTopK ? score[lane] : -INFINITY;
-            const float qp = lane < kTopK ? q_sh[lane] : 0.f;
-            float bv = (lane < kTopK && qp > 0.f)
-                           ? __fadd_rn(__fmul_rn(s, inv_t), boost[lane])
-                           : -INFINITY;
-            int32_t bi = lane;
-            float top = s;
-#pragma unroll
-            for (int offset = 16; offset > 0; offset /= 2) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
-                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, offset);
-                if (better(ov, oi, bv, bi)) {
-                    bv = ov;
-                    bi = oi;
-                }
-                top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, offset));
-            }
-            const float sum = warp_sum(
-                lane < kTopK && s != -INFINITY ? expf(s - top) : 0.f);
-            if (seq_q != nullptr && lane < kTopK) {
-                seq_q[e * kTopK + lane] = qp;
-            }
-            if (lane == 0) {
-                const int32_t picked = seq_cand[e * kTopK + bi];
-                seq_ids[e] = picked;
-                seq_conf[e] = 1.f / sum;
-                if (seq_vtoks != nullptr) {
-                    seq_vtoks[e + 1] = picked;
-                }
-                chosen = bi;
-            }
-        } else if (warp == 0) {
-            const float s = lane < kTopK ? score[lane] : -INFINITY;
-            float bv = s;
-            int32_t bi = lane;
-#pragma unroll
-            for (int offset = 16; offset > 0; offset /= 2) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
-                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, offset);
-                if (better(ov, oi, bv, bi)) {
-                    bv = ov;
-                    bi = oi;
-                }
-            }
-            const float sum = warp_sum(lane < kTopK && s != -INFINITY ? expf(s - bv) : 0.f);
-            if (seq_q != nullptr && lane < kTopK) {
-                seq_q[e * kTopK + lane] = (lane == bi) ? 1.f : 0.f;
-            }
-            if (lane == 0) {
-                const int32_t picked = seq_cand[e * kTopK + bi];
-                seq_ids[e] = picked;
-                seq_conf[e] = 1.f / sum;
-                if (seq_vtoks != nullptr) {
-                    seq_vtoks[e + 1] = picked;
-                }
-                chosen = bi;
-            }
-        }
-        __syncthreads();
-    }
+    draft_select_walk<false, true>(
+        cand + size_t(seq) * steps * kTopK, unary + size_t(seq) * steps * kTopK,
+        hp + size_t(seq) * steps * kRank, predecessor, successor, vocab, controls + size_t(seq) * 3,
+        steps, softcap, draft_ids + size_t(seq) * steps, confidence + size_t(seq) * steps, nullptr,
+        nullptr, q_probs != nullptr ? q_probs + size_t(seq) * steps * kTopK : nullptr,
+        verify_tokens != nullptr ? verify_tokens + size_t(seq) * (steps + 1) : nullptr,
+        races != nullptr ? races + seq : nullptr);
 }
