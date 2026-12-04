@@ -20,6 +20,8 @@ const BLOCK_128: u32 = 128;
 #[derive(Debug)]
 pub struct Qwen4Ops {
     embed_repeat: CudaFunction,
+    embed_only: CudaFunction,
+    mtp_fuse_add: CudaFunction,
     rms_norm_1p: CudaFunction,
     hc_silu_div: CudaFunction,
     hc_mix: CudaFunction,
@@ -28,12 +30,16 @@ pub struct Qwen4Ops {
     ple_update_hist: CudaFunction,
     ple_gate: CudaFunction,
     ple_dilated_conv_add: CudaFunction,
+    ple_dilated_conv_add_verify: CudaFunction,
     gdn_conv1d_silu: CudaFunction,
+    gdn_conv1d_silu_verify: CudaFunction,
     gdn_recurrence: CudaFunction,
+    gdn_recurrence_verify: CudaFunction,
     rms_norm_gated: CudaFunction,
     qsa_prep_kv: CudaFunction,
     qsa_indexer_prep_q: CudaFunction,
     qsa_indexer_update_k: CudaFunction,
+    qsa_indexer_update_k_verify: CudaFunction,
     qsa_indexer_select: CudaFunction,
     qsa_attention: CudaFunction,
     moe_router: CudaFunction,
@@ -42,10 +48,15 @@ pub struct Qwen4Ops {
     experts_down_combine_decode: CudaFunction,
     experts_gate_up_rows: CudaFunction,
     experts_down_combine_rows: CudaFunction,
+    mtp_experts_gate_up_fp8: CudaFunction,
+    mtp_experts_down_combine_fp8: CudaFunction,
     argmax_bf16: CudaFunction,
+    argmax_bf16_rows: CudaFunction,
     add_i32: CudaFunction,
     quantize_fp8_rows: CudaFunction,
     gemv_fp8: CudaFunction,
+    gemv_fp8_rows: CudaFunction,
+    tiny_gemv_bf16_rows: CudaFunction,
 }
 
 impl Qwen4Ops {
@@ -67,6 +78,8 @@ impl Qwen4Ops {
         };
         Ok(Self {
             embed_repeat: get("qwen4_embed_repeat")?,
+            embed_only: get("qwen4_embed_only")?,
+            mtp_fuse_add: get("qwen4_mtp_fuse_add")?,
             rms_norm_1p: get("qwen4_rms_norm_1p")?,
             hc_silu_div: get("qwen4_hc_silu_div")?,
             hc_mix: get("qwen4_hc_mix")?,
@@ -75,12 +88,16 @@ impl Qwen4Ops {
             ple_update_hist: get("qwen4_ple_update_hist")?,
             ple_gate: get("qwen4_ple_gate")?,
             ple_dilated_conv_add: get("qwen4_ple_dilated_conv_add")?,
+            ple_dilated_conv_add_verify: get("qwen4_ple_dilated_conv_add_verify")?,
             gdn_conv1d_silu: get("qwen4_gdn_conv1d_silu")?,
+            gdn_conv1d_silu_verify: get("qwen4_gdn_conv1d_silu_verify")?,
             gdn_recurrence: get("qwen4_gdn_recurrence")?,
+            gdn_recurrence_verify: get("qwen4_gdn_recurrence_verify")?,
             rms_norm_gated: get("qwen4_rms_norm_gated")?,
             qsa_prep_kv: get("qwen4_qsa_prep_kv")?,
             qsa_indexer_prep_q: get("qwen4_qsa_indexer_prep_q")?,
             qsa_indexer_update_k: get("qwen4_qsa_indexer_update_k")?,
+            qsa_indexer_update_k_verify: get("qwen4_qsa_indexer_update_k_verify")?,
             qsa_indexer_select: get("qwen4_qsa_indexer_select")?,
             qsa_attention: get("qwen4_qsa_attention")?,
             moe_router: get("qwen4_moe_router")?,
@@ -89,10 +106,15 @@ impl Qwen4Ops {
             experts_down_combine_decode: get("qwen4_experts_down_combine_nvfp4_decode")?,
             experts_gate_up_rows: get("qwen4_experts_gate_up_nvfp4_rows")?,
             experts_down_combine_rows: get("qwen4_experts_down_combine_nvfp4_rows")?,
+            mtp_experts_gate_up_fp8: get("qwen4_mtp_experts_gate_up_fp8")?,
+            mtp_experts_down_combine_fp8: get("qwen4_mtp_experts_down_combine_fp8")?,
             argmax_bf16: get("qwen4_argmax_bf16")?,
+            argmax_bf16_rows: get("qwen4_argmax_bf16_rows")?,
             add_i32: get("qwen4_add_i32")?,
             quantize_fp8_rows: get("qwen4_quantize_fp8_rows")?,
             gemv_fp8: get("qwen4_gemv_fp8")?,
+            gemv_fp8_rows: get("qwen4_gemv_fp8_rows")?,
+            tiny_gemv_bf16_rows: get("qwen4_tiny_gemv_bf16_rows")?,
         })
     }
 
@@ -1140,6 +1162,569 @@ impl Qwen4Ops {
                     block_dim: (block_dim, 1, 1),
                     shared_mem_bytes: smem,
                 })?;
+        }
+        Ok(())
+    }
+
+    /// Small-batch (`rows` in `2..=8`) FP8-E4M3 GEMV: `out[r, n] = bf16(scale[n] * dot(w[n, :], x[r, :]))`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn gemv_fp8_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u8>,
+        scale: &CudaSlice<f32>,
+        x: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        n: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let mut out = out.view_mut();
+        ensure!(
+            (2..=8).contains(&rows),
+            "gemv_fp8_rows requires 2..=8 rows, got {rows}"
+        );
+        ensure!(k > 0 && k.is_multiple_of(16));
+        ensure!(
+            w.len() == n * k && scale.len() == n && x.len() == rows * k && out.len() == rows * n
+        );
+        let rows_i = i32::try_from(rows)?;
+        let n_i = i32::try_from(n)?;
+        let k_i = i32::try_from(k)?;
+        let (block_dim, warps) = if n <= 1024 {
+            (32u32, 1usize)
+        } else {
+            (BLOCK_128, 4usize)
+        };
+        // SAFETY: dimensions validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.gemv_fp8_rows)
+                .arg(w)
+                .arg(scale)
+                .arg(&x)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&n_i)
+                .arg(&k_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(n.div_ceil(warps))?, 1, 1),
+                    block_dim: (block_dim, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Small-N (`n <= 64`), small-batch (`rows in 1..=8`) BF16 GEMV with bit-exact reduction
+    /// order across `rows = 1..=8`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn tiny_gemv_bf16_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<bf16>,
+        x: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        n: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let mut out = out.view_mut();
+        ensure!(
+            (1..=8).contains(&rows),
+            "tiny_gemv_bf16_rows requires 1..=8 rows, got {rows}"
+        );
+        ensure!(k > 0 && k.is_multiple_of(8));
+        ensure!(w.len() == n * k && x.len() == rows * k && out.len() == rows * n);
+        let rows_i = i32::try_from(rows)?;
+        let n_i = i32::try_from(n)?;
+        let k_i = i32::try_from(k)?;
+        // SAFETY: dimensions validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.tiny_gemv_bf16_rows)
+                .arg(w)
+                .arg(&x)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&n_i)
+                .arg(&k_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(n)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Gathers token embeddings from `embed` without HC expansion (`[rows, hidden]`).
+    pub fn embed_only(
+        &self,
+        stream: &Arc<CudaStream>,
+        embed: &impl DeviceIn<bf16>,
+        token_ids: &impl DeviceIn<u32>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        hidden: usize,
+    ) -> anyhow::Result<()> {
+        let embed = embed.view();
+        let token_ids = token_ids.view();
+        let mut out = out.view_mut();
+        ensure!(out.len() >= rows * hidden);
+        let rows_i = i32::try_from(rows)?;
+        let hidden_i = i32::try_from(hidden)?;
+        // SAFETY: shapes validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.embed_only)
+                .arg(&embed)
+                .arg(&token_ids)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&hidden_i)
+                .launch(LaunchConfig {
+                    grid_dim: (
+                        u32::try_from(rows)?,
+                        u32::try_from(hidden.div_ceil(BLOCK_256 as usize))?,
+                        1,
+                    ),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Fuses MTP projected hidden streams (`[rows, hc_count, hidden]`) + projected embedding (`[rows, hidden]`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn mtp_fuse_add(
+        &self,
+        stream: &Arc<CudaStream>,
+        h_proj: &impl DeviceIn<bf16>,
+        e_proj: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        hidden: usize,
+        hc_count: usize,
+    ) -> anyhow::Result<()> {
+        let h_proj = h_proj.view();
+        let e_proj = e_proj.view();
+        let mut out = out.view_mut();
+        let hc_hidden = hc_count * hidden;
+        let rows_i = i32::try_from(rows)?;
+        let hidden_i = i32::try_from(hidden)?;
+        let hc_i = i32::try_from(hc_count)?;
+        // SAFETY: shapes checked by caller.
+        unsafe {
+            stream
+                .launch_builder(&self.mtp_fuse_add)
+                .arg(&h_proj)
+                .arg(&e_proj)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&hidden_i)
+                .arg(&hc_i)
+                .launch(LaunchConfig {
+                    grid_dim: (
+                        u32::try_from(rows)?,
+                        u32::try_from(hc_hidden.div_ceil(BLOCK_256 as usize))?,
+                        1,
+                    ),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Per-row FP8 routed experts + shared expert fusion for MTP (`rows >= 1`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the MTP expert kernel arguments"
+    )]
+    pub fn mtp_experts_fp8(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        topk_ids: &CudaSlice<i32>,
+        topk_weights: &CudaSlice<f32>,
+        gate_q: &CudaSlice<u8>,
+        gate_s: &CudaSlice<f32>,
+        up_q: &CudaSlice<u8>,
+        up_s: &CudaSlice<f32>,
+        down_q: &CudaSlice<u8>,
+        down_s: &CudaSlice<f32>,
+        mid: &mut CudaSlice<bf16>,
+        shared_out: &impl DeviceIn<bf16>,
+        shared_gate: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        top_k: usize,
+        inter: usize,
+        hidden: usize,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let shared_out = shared_out.view();
+        let shared_gate = shared_gate.view();
+        let mut out = out.view_mut();
+        let rows_i = i32::try_from(rows)?;
+        let tk_i = i32::try_from(top_k)?;
+        let inter_i = i32::try_from(inter)?;
+        let hidden_i = i32::try_from(hidden)?;
+        // SAFETY: shapes validated by MTP loader/model allocation.
+        unsafe {
+            stream
+                .launch_builder(&self.mtp_experts_gate_up_fp8)
+                .arg(&x)
+                .arg(topk_ids)
+                .arg(gate_q)
+                .arg(gate_s)
+                .arg(up_q)
+                .arg(up_s)
+                .arg(&mut *mid)
+                .arg(&rows_i)
+                .arg(&tk_i)
+                .arg(&inter_i)
+                .arg(&hidden_i)
+                .launch(LaunchConfig {
+                    grid_dim: (
+                        u32::try_from(rows * top_k)?,
+                        u32::try_from(inter.div_ceil(4))?,
+                        1,
+                    ),
+                    block_dim: (BLOCK_128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            stream
+                .launch_builder(&self.mtp_experts_down_combine_fp8)
+                .arg(&*mid)
+                .arg(topk_ids)
+                .arg(topk_weights)
+                .arg(down_q)
+                .arg(down_s)
+                .arg(&shared_out)
+                .arg(&shared_gate)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&tk_i)
+                .arg(&inter_i)
+                .arg(&hidden_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, u32::try_from(hidden.div_ceil(4))?, 1),
+                    block_dim: (BLOCK_128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Batched greedy argmax over `[rows, vocab]` BF16 logits into `out_ids[rows]`.
+    pub fn argmax_bf16_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        logits: &impl DeviceIn<bf16>,
+        out_ids: &mut impl DeviceOut<u32>,
+        rows: usize,
+        vocab: usize,
+    ) -> anyhow::Result<()> {
+        let logits = logits.view();
+        let mut out_ids = out_ids.view_mut();
+        let rows_i = i32::try_from(rows)?;
+        let vocab_i = i32::try_from(vocab)?;
+        // SAFETY: `logits` has `rows * vocab` elements and `out_ids` has >= `rows`.
+        unsafe {
+            stream
+                .launch_builder(&self.argmax_bf16_rows)
+                .arg(&logits)
+                .arg(&mut out_ids)
+                .arg(&rows_i)
+                .arg(&vocab_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Read-only PLE gather (does NOT mutate `token_hist`; used during speculative verify).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn ple_gather_fp8_readonly(
+        &self,
+        stream: &Arc<CudaStream>,
+        ple_table: &impl DeviceIn<u8>,
+        ple_weight_scale: f32,
+        token_ids: &impl DeviceIn<u32>,
+        token_hist: &CudaSlice<i64>,
+        multipliers: &CudaSlice<i64>,
+        head_vocab_sizes: &CudaSlice<i64>,
+        head_offsets: &CudaSlice<i64>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        heads_per_ngram: usize,
+        ple_head_dim: usize,
+        eos_id: i64,
+    ) -> anyhow::Result<()> {
+        let ple_table = ple_table.view();
+        let token_ids = token_ids.view();
+        let mut out = out.view_mut();
+        let ngram_heads = 2 * heads_per_ngram;
+        let rows_i = i32::try_from(rows)?;
+        let hpn_i = i32::try_from(heads_per_ngram)?;
+        let phd_i = i32::try_from(ple_head_dim)?;
+        // SAFETY: UVA host-mapped table and device buffers are valid for `stream`.
+        unsafe {
+            stream
+                .launch_builder(&self.ple_gather_fp8)
+                .arg(&ple_table)
+                .arg(&ple_weight_scale)
+                .arg(&token_ids)
+                .arg(token_hist)
+                .arg(multipliers)
+                .arg(head_vocab_sizes)
+                .arg(head_offsets)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&hpn_i)
+                .arg(&phd_i)
+                .arg(&eos_id)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, u32::try_from(ngram_heads)?, 1),
+                    block_dim: (u32::try_from(ple_head_dim)?, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Read-only verify variant of PLE dilated causal conv1d + residual add.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn ple_dilated_conv_add_verify(
+        &self,
+        stream: &Arc<CudaStream>,
+        hidden_states: &mut impl DeviceOut<bf16>,
+        gated_value: &impl DeviceIn<bf16>,
+        x_normed: &impl DeviceIn<bf16>,
+        weight: &CudaSlice<bf16>,
+        conv_in: &CudaSlice<bf16>,
+        conv_hist: &mut CudaSlice<bf16>,
+        rows: usize,
+        channels: usize,
+    ) -> anyhow::Result<()> {
+        let mut hidden_states = hidden_states.view_mut();
+        let gated_value = gated_value.view();
+        let x_normed = x_normed.view();
+        let rows_i = i32::try_from(rows)?;
+        let ch_i = i32::try_from(channels)?;
+        // SAFETY: buffer shapes validated by model allocation.
+        unsafe {
+            stream
+                .launch_builder(&self.ple_dilated_conv_add_verify)
+                .arg(&mut hidden_states)
+                .arg(&gated_value)
+                .arg(&x_normed)
+                .arg(weight)
+                .arg(conv_in)
+                .arg(conv_hist)
+                .arg(&rows_i)
+                .arg(&ch_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(channels.div_ceil(BLOCK_256 as usize))?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Read-only verify variant of GDN conv1d + SiLU, saving post-token conv states to `conv_hist`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn gdn_conv1d_silu_verify(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        weight: &CudaSlice<bf16>,
+        conv_in: &CudaSlice<bf16>,
+        conv_hist: &mut CudaSlice<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        channels: usize,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let mut out = out.view_mut();
+        let rows_i = i32::try_from(rows)?;
+        let ch_i = i32::try_from(channels)?;
+        // SAFETY: buffer shapes validated by model allocation.
+        unsafe {
+            stream
+                .launch_builder(&self.gdn_conv1d_silu_verify)
+                .arg(&x)
+                .arg(weight)
+                .arg(conv_in)
+                .arg(conv_hist)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&ch_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(channels.div_ceil(BLOCK_256 as usize))?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Read-only verify variant of GDN recurrence, saving post-token states to `state_hist`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn gdn_recurrence_verify(
+        &self,
+        stream: &Arc<CudaStream>,
+        conv_qkv: &impl DeviceIn<bf16>,
+        b_in: &impl DeviceIn<bf16>,
+        a_in: &impl DeviceIn<bf16>,
+        a_log: &CudaSlice<f32>,
+        dt_bias: &CudaSlice<f32>,
+        state_in: &CudaSlice<f32>,
+        state_hist: &mut CudaSlice<f32>,
+        core_out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        key_heads: usize,
+        value_heads: usize,
+    ) -> anyhow::Result<()> {
+        let conv_qkv = conv_qkv.view();
+        let b_in = b_in.view();
+        let a_in = a_in.view();
+        let mut core_out = core_out.view_mut();
+        let rows_i = i32::try_from(rows)?;
+        let key_heads_i = i32::try_from(key_heads)?;
+        let value_heads_i = i32::try_from(value_heads)?;
+        // SAFETY: buffer shapes validated by model allocation.
+        unsafe {
+            stream
+                .launch_builder(&self.gdn_recurrence_verify)
+                .arg(&conv_qkv)
+                .arg(&b_in)
+                .arg(&a_in)
+                .arg(a_log)
+                .arg(dt_bias)
+                .arg(state_in)
+                .arg(state_hist)
+                .arg(&mut core_out)
+                .arg(&rows_i)
+                .arg(&key_heads_i)
+                .arg(&value_heads_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(value_heads * 4)?, 1, 1),
+                    block_dim: (BLOCK_128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Read-only verify variant of QSA indexer (saves post-token `idx_tail` snapshots).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the QSA indexer kernel arguments"
+    )]
+    pub fn qsa_indexer_verify(
+        &self,
+        stream: &Arc<CudaStream>,
+        idx_qk: &impl DeviceIn<bf16>,
+        q_ln_w: &CudaSlice<bf16>,
+        k_ln_w: &CudaSlice<bf16>,
+        q_idx: &mut CudaSlice<bf16>,
+        idx_tail_in: &CudaSlice<bf16>,
+        idx_tail_hist: &mut CudaSlice<bf16>,
+        k_comp_cache: &mut CudaSlice<bf16>,
+        selected_groups: &mut CudaSlice<i32>,
+        score_scratch: &mut CudaSlice<f32>,
+        start_pos_dev: &CudaSlice<i32>,
+        rows: usize,
+        group_budget: usize,
+        max_groups: usize,
+        eps: f32,
+        rope_theta: f32,
+        run_select: bool,
+    ) -> anyhow::Result<()> {
+        let idx_qk = idx_qk.view();
+        let rows_i = i32::try_from(rows)?;
+        let gb_i = i32::try_from(group_budget)?;
+        let mg_i = i32::try_from(max_groups)?;
+        // SAFETY: shapes validated by model allocation.
+        unsafe {
+            stream
+                .launch_builder(&self.qsa_indexer_prep_q)
+                .arg(&idx_qk)
+                .arg(q_ln_w)
+                .arg(&mut *q_idx)
+                .arg(start_pos_dev)
+                .arg(&rows_i)
+                .arg(&eps)
+                .arg(&rope_theta)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows * 4)?, 1, 1),
+                    block_dim: (BLOCK_128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            stream
+                .launch_builder(&self.qsa_indexer_update_k_verify)
+                .arg(&idx_qk)
+                .arg(k_ln_w)
+                .arg(idx_tail_in)
+                .arg(idx_tail_hist)
+                .arg(&mut *k_comp_cache)
+                .arg(start_pos_dev)
+                .arg(&rows_i)
+                .arg(&eps)
+                .arg(&rope_theta)
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (BLOCK_128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            if run_select {
+                stream
+                    .launch_builder(&self.qsa_indexer_select)
+                    .arg(&*q_idx)
+                    .arg(&*k_comp_cache)
+                    .arg(selected_groups)
+                    .arg(score_scratch)
+                    .arg(start_pos_dev)
+                    .arg(&rows_i)
+                    .arg(&gb_i)
+                    .arg(&mg_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(rows)?, 1, 1),
+                        block_dim: (BLOCK_256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
         }
         Ok(())
     }

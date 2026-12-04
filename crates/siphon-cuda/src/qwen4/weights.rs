@@ -57,6 +57,67 @@ pub struct Qwen4Weights {
     pub lm_head: Option<CudaSlice<bf16>>,
     /// Optional per-row FP8 copy of `lm_head` for faster decode.
     pub lm_head_fp8: Option<Qwen4Fp8Matrix>,
+    /// Optional bundled 1-layer Multi-Token Prediction (MTP) drafter weights (`mtp.*`).
+    pub mtp: Option<Qwen4MtpWeights>,
+}
+
+/// Stacked per-row FP8 routed experts + BF16 shared expert for the bundled MTP layer.
+#[derive(Debug)]
+pub struct Qwen4MtpMoeWeights {
+    /// Router projection, BF16 `[num_experts, hidden]`.
+    pub gate: CudaSlice<bf16>,
+    /// Shared expert gate projection, BF16 `[shared_inter, hidden]`.
+    pub shared_gate_proj: CudaSlice<bf16>,
+    /// Shared expert up projection, BF16 `[shared_inter, hidden]`.
+    pub shared_up_proj: CudaSlice<bf16>,
+    /// Shared expert down projection, BF16 `[hidden, shared_inter]`.
+    pub shared_down_proj: CudaSlice<bf16>,
+    /// Shared expert scalar gate, BF16 `[1, hidden]`.
+    pub shared_expert_gate: CudaSlice<bf16>,
+    /// Per-row FP8 routed gate weights, U8 `[num_experts, inter, hidden]`.
+    pub gate_q: CudaSlice<u8>,
+    /// Per-row F32 gate scales, `[num_experts, inter]`.
+    pub gate_s: CudaSlice<f32>,
+    /// Per-row FP8 routed up weights, U8 `[num_experts, inter, hidden]`.
+    pub up_q: CudaSlice<u8>,
+    /// Per-row F32 up scales, `[num_experts, inter]`.
+    pub up_s: CudaSlice<f32>,
+    /// Per-row FP8 routed down weights, U8 `[num_experts, hidden, inter]`.
+    pub down_q: CudaSlice<u8>,
+    /// Per-row F32 down scales, `[num_experts, hidden]`.
+    pub down_s: CudaSlice<f32>,
+    /// Optional FP8 decode copies of `(gate, shared_gate_proj, shared_up_proj, shared_down_proj)`.
+    pub fp8: Option<(
+        Qwen4Fp8Matrix,
+        Qwen4Fp8Matrix,
+        Qwen4Fp8Matrix,
+        Qwen4Fp8Matrix,
+    )>,
+}
+
+/// Bundled 1-layer Qwen 4 Multi-Token Prediction (MTP) drafter weights (`mtp.*`).
+#[derive(Debug)]
+pub struct Qwen4MtpWeights {
+    /// 1-centered RMSNorm on incoming token embedding, BF16 `[hidden]`.
+    pub pre_fc_norm_embedding: CudaSlice<bf16>,
+    /// Grouped 1-centered RMSNorm on incoming 4-stream hidden states, BF16 `[hc_count * hidden]`.
+    pub pre_fc_norm_hidden: CudaSlice<bf16>,
+    /// Embedding fusion projection, BF16 `[hidden, hidden]`.
+    pub fc_embedding: CudaSlice<bf16>,
+    /// Shared per-stream hidden fusion projection, BF16 `[hidden, hidden]`.
+    pub fc_hidden: CudaSlice<bf16>,
+    /// Optional FP8 decode copies of `(fc_embedding, fc_hidden)`.
+    pub fc_fp8: Option<(Qwen4Fp8Matrix, Qwen4Fp8Matrix)>,
+    /// Attention hyper-connection for `mtp.layers.0`.
+    pub attn_hc: HyperConnectionWeights,
+    /// Full QSA attention weights for `mtp.layers.0`.
+    pub attn: QsaWeights,
+    /// MLP hyper-connection for `mtp.layers.0`.
+    pub mlp_hc: HyperConnectionWeights,
+    /// MoE block for `mtp.layers.0` (routed experts quantized to per-row FP8).
+    pub moe: Qwen4MtpMoeWeights,
+    /// Final 4-stream hyper-connection mixer before shared `lm_head`.
+    pub final_hc: HyperConnectionWeights,
 }
 
 /// 4-stream Gated Residual Hyper-Connection weights.
@@ -101,6 +162,8 @@ pub struct PleWeights {
     pub norm_conv: CudaSlice<bf16>,
     /// Dilated depthwise conv1d weight, BF16 `[hc_hidden, ple_conv_kernel_size]`.
     pub conv1d: CudaSlice<bf16>,
+    /// Optional FP8 decode/verify copies of `(key_proj, value_proj)`.
+    pub fp8: Option<(Qwen4Fp8Matrix, Qwen4Fp8Matrix)>,
 }
 
 /// Gated DeltaNet linear-attention layer weights.
@@ -435,6 +498,7 @@ impl Loader<'_> {
             norm_query,
             norm_conv,
             conv1d,
+            fp8: None,
         })
     }
 
@@ -585,6 +649,191 @@ impl Loader<'_> {
             fp8: None,
         })
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "streams and quantizes stacked BF16 MTP experts in chunks to cap peak VRAM"
+    )]
+    fn load_mtp_moe(
+        &self,
+        prefix: &str,
+        cfg: &Qwen4Config,
+        ops: &Qwen4Ops,
+    ) -> anyhow::Result<Qwen4MtpMoeWeights> {
+        let h = cfg.hidden_size;
+        let inter = cfg.moe_intermediate_size;
+        let s_inter = cfg.shared_expert_intermediate_size;
+        let ne = cfg.num_experts;
+
+        let gate = self.bf16(&format!("{prefix}.gate.weight"), &[ne, h])?;
+        let shared_gate_proj = self.bf16(
+            &format!("{prefix}.shared_expert.gate_proj.weight"),
+            &[s_inter, h],
+        )?;
+        let shared_up_proj = self.bf16(
+            &format!("{prefix}.shared_expert.up_proj.weight"),
+            &[s_inter, h],
+        )?;
+        let shared_down_proj = self.bf16(
+            &format!("{prefix}.shared_expert.down_proj.weight"),
+            &[h, s_inter],
+        )?;
+        let shared_expert_gate =
+            self.bf16(&format!("{prefix}.shared_expert_gate.weight"), &[1, h])?;
+
+        // Stream & quantize stacked BF16 `gate_up_proj [ne, 2*inter, h]` and `down_proj [ne, h, inter]`
+        // in 16-expert chunks so peak VRAM stays tiny (~0.75 GiB final).
+        let (gu_dt, gu_sh, gu_bytes) = self.raw(&format!("{prefix}.experts.gate_up_proj"))?;
+        ensure!(
+            gu_dt == Dtype::BF16 && gu_sh == [ne, 2 * inter, h],
+            "{prefix}.experts.gate_up_proj has {gu_dt:?} {gu_sh:?}, expected BF16 [{ne}, {}, {h}]",
+            2 * inter
+        );
+        let (dn_dt, dn_sh, dn_bytes) = self.raw(&format!("{prefix}.experts.down_proj"))?;
+        ensure!(
+            dn_dt == Dtype::BF16 && dn_sh == [ne, h, inter],
+            "{prefix}.experts.down_proj has {dn_dt:?} {dn_sh:?}, expected BF16 [{ne}, {h}, {inter}]"
+        );
+
+        let mut gate_q = self.stream.alloc_zeros::<u8>(ne * inter * h)?;
+        let mut gate_s = self.stream.alloc_zeros::<f32>(ne * inter)?;
+        let mut up_q = self.stream.alloc_zeros::<u8>(ne * inter * h)?;
+        let mut up_s = self.stream.alloc_zeros::<f32>(ne * inter)?;
+        let mut down_q = self.stream.alloc_zeros::<u8>(ne * h * inter)?;
+        let mut down_s = self.stream.alloc_zeros::<f32>(ne * h)?;
+
+        let chunk = 16usize;
+        let mut host_g = vec![bf16::ZERO; chunk * inter * h];
+        let mut host_u = vec![bf16::ZERO; chunk * inter * h];
+        let mut host_d = vec![bf16::ZERO; chunk * h * inter];
+        let mut dev_gu = self.stream.alloc_zeros::<bf16>(chunk * inter * h)?;
+        let mut dev_dn = self.stream.alloc_zeros::<bf16>(chunk * h * inter)?;
+        let mut gu_quant = self.stream.alloc_zeros::<u8>(chunk * inter * h)?;
+        let mut gu_scales = self.stream.alloc_zeros::<f32>(chunk * inter)?;
+        let mut down_quant = self.stream.alloc_zeros::<u8>(chunk * h * inter)?;
+        let mut down_scales = self.stream.alloc_zeros::<f32>(chunk * h)?;
+
+        let gu_e_bytes = 2 * inter * h * 2;
+        let dn_e_bytes = h * inter * 2;
+
+        for e0 in (0..ne).step_by(chunk) {
+            let cnt = (ne - e0).min(chunk);
+            for local in 0..cnt {
+                let e = e0 + local;
+                let e_gu = &gu_bytes[e * gu_e_bytes..(e + 1) * gu_e_bytes];
+                let half = inter * h * 2;
+                let dst_g = &mut host_g[local * inter * h..(local + 1) * inter * h];
+                for (dst, &c) in dst_g.iter_mut().zip(e_gu[..half].as_chunks::<2>().0) {
+                    *dst = bf16::from_le_bytes(c);
+                }
+                let dst_u = &mut host_u[local * inter * h..(local + 1) * inter * h];
+                for (dst, &c) in dst_u.iter_mut().zip(e_gu[half..].as_chunks::<2>().0) {
+                    *dst = bf16::from_le_bytes(c);
+                }
+                let e_dn = &dn_bytes[e * dn_e_bytes..(e + 1) * dn_e_bytes];
+                let dst_d = &mut host_d[local * h * inter..(local + 1) * h * inter];
+                for (dst, &c) in dst_d.iter_mut().zip(e_dn.as_chunks::<2>().0) {
+                    *dst = bf16::from_le_bytes(c);
+                }
+            }
+
+            let rows_gu = cnt * inter;
+            let elems_gu = rows_gu * h;
+            let mut dev_gu_v = dev_gu.slice_mut(..elems_gu);
+            self.stream
+                .memcpy_htod(&host_g[..elems_gu], &mut dev_gu_v)?;
+            ops.quantize_fp8_rows(
+                self.stream,
+                &dev_gu_v,
+                &mut gu_quant,
+                &mut gu_scales,
+                rows_gu,
+                h,
+            )?;
+            self.stream.memcpy_dtod(
+                &gu_quant.slice(..elems_gu),
+                &mut gate_q.slice_mut(e0 * inter * h..(e0 + cnt) * inter * h),
+            )?;
+            self.stream.memcpy_dtod(
+                &gu_scales.slice(..rows_gu),
+                &mut gate_s.slice_mut(e0 * inter..(e0 + cnt) * inter),
+            )?;
+
+            self.stream
+                .memcpy_htod(&host_u[..elems_gu], &mut dev_gu_v)?;
+            ops.quantize_fp8_rows(
+                self.stream,
+                &dev_gu_v,
+                &mut gu_quant,
+                &mut gu_scales,
+                rows_gu,
+                h,
+            )?;
+            self.stream.memcpy_dtod(
+                &gu_quant.slice(..elems_gu),
+                &mut up_q.slice_mut(e0 * inter * h..(e0 + cnt) * inter * h),
+            )?;
+            self.stream.memcpy_dtod(
+                &gu_scales.slice(..rows_gu),
+                &mut up_s.slice_mut(e0 * inter..(e0 + cnt) * inter),
+            )?;
+
+            let rows_dn = cnt * h;
+            let elems_dn = rows_dn * inter;
+            let mut dev_dn_v = dev_dn.slice_mut(..elems_dn);
+            self.stream
+                .memcpy_htod(&host_d[..elems_dn], &mut dev_dn_v)?;
+            ops.quantize_fp8_rows(
+                self.stream,
+                &dev_dn_v,
+                &mut down_quant,
+                &mut down_scales,
+                rows_dn,
+                inter,
+            )?;
+            self.stream.memcpy_dtod(
+                &down_quant.slice(..elems_dn),
+                &mut down_q.slice_mut(e0 * h * inter..(e0 + cnt) * h * inter),
+            )?;
+            self.stream.memcpy_dtod(
+                &down_scales.slice(..rows_dn),
+                &mut down_s.slice_mut(e0 * h..(e0 + cnt) * h),
+            )?;
+        }
+        self.stream.synchronize()?;
+
+        Ok(Qwen4MtpMoeWeights {
+            gate,
+            shared_gate_proj,
+            shared_up_proj,
+            shared_down_proj,
+            shared_expert_gate,
+            gate_q,
+            gate_s,
+            up_q,
+            up_s,
+            down_q,
+            down_s,
+            fp8: None,
+        })
+    }
+
+    fn load_mtp(&self, cfg: &Qwen4Config, ops: &Qwen4Ops) -> anyhow::Result<Qwen4MtpWeights> {
+        let h = cfg.hidden_size;
+        let hc_h = cfg.hc_hidden_size();
+        Ok(Qwen4MtpWeights {
+            pre_fc_norm_embedding: self.bf16("mtp.pre_fc_norm_embedding.weight", &[h])?,
+            pre_fc_norm_hidden: self.bf16("mtp.pre_fc_norm_hidden.weight", &[hc_h])?,
+            fc_embedding: self.bf16("mtp.fc_embedding.weight", &[h, h])?,
+            fc_hidden: self.bf16("mtp.fc_hidden.weight", &[h, h])?,
+            fc_fp8: None,
+            attn_hc: self.load_hc("mtp.layers.0.attn_hyper_connection", cfg, true)?,
+            attn: self.load_qsa("mtp.layers.0.self_attn", cfg)?,
+            mlp_hc: self.load_hc("mtp.layers.0.mlp_hyper_connection", cfg, true)?,
+            moe: self.load_mtp_moe("mtp.layers.0.mlp", cfg, ops)?,
+            final_hc: self.load_hc("mtp.hyper_connection_mixer", cfg, false)?,
+        })
+    }
 }
 
 impl Qwen4Weights {
@@ -646,7 +895,30 @@ impl Qwen4Weights {
             final_hc,
             lm_head: Some(lm_head),
             lm_head_fp8: None,
+            mtp: None,
         })
+    }
+
+    /// Loads the bundled 1-layer Qwen 4 MTP drafter (`mtp.*`) if present in `checkpoint`,
+    /// quantizing its stacked BF16 routed experts to per-row FP8 (~0.83 GiB total VRAM).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `mtp.*` weights are present but fail validation or GPU upload.
+    pub fn load_mtp(
+        &mut self,
+        checkpoint: &Checkpoint,
+        config: &Qwen4Config,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+    ) -> anyhow::Result<bool> {
+        if config.mtp_num_hidden_layers == 0 || checkpoint.get("mtp.fc_embedding.weight").is_none()
+        {
+            return Ok(false);
+        }
+        let loader = Loader { checkpoint, stream };
+        self.mtp = Some(loader.load_mtp(config, ops)?);
+        Ok(true)
     }
 
     /// Creates per-row E4M3 FP8 copies of all large dense decode projections and `lm_head`
@@ -679,6 +951,12 @@ impl Qwen4Weights {
         };
 
         for lw in &mut self.layers {
+            if let Some(ple) = &mut lw.ple {
+                ple.fp8 = Some((
+                    Qwen4Fp8Matrix::from_bf16(ops, stream, &ple.key_proj, hc_h, config.ple_dim())?,
+                    Qwen4Fp8Matrix::from_bf16(ops, stream, &ple.value_proj, h, config.ple_dim())?,
+                ));
+            }
             quant_hc(&mut lw.attn_hc)?;
             quant_hc(&mut lw.mlp_hc)?;
             match &mut lw.attn {
@@ -707,6 +985,28 @@ impl Qwen4Weights {
             ));
         }
         quant_hc(&mut self.final_hc)?;
+        if let Some(mtp) = &mut self.mtp {
+            mtp.fc_fp8 = Some((
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &mtp.fc_embedding, h, h)?,
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &mtp.fc_hidden, h, h)?,
+            ));
+            quant_hc(&mut mtp.attn_hc)?;
+            quant_hc(&mut mtp.mlp_hc)?;
+            quant_hc(&mut mtp.final_hc)?;
+            mtp.attn.fp8 = Some((
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &mtp.attn.q_proj, q_dim * 2, h)?,
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &mtp.attn.k_proj, kv_dim, h)?,
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &mtp.attn.v_proj, kv_dim, h)?,
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &mtp.attn.o_proj, h, q_dim)?,
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &mtp.attn.idx_qk_proj, idx_dim, h)?,
+            ));
+            mtp.moe.fp8 = Some((
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &mtp.moe.gate, config.num_experts, h)?,
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &mtp.moe.shared_gate_proj, s_inter, h)?,
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &mtp.moe.shared_up_proj, s_inter, h)?,
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &mtp.moe.shared_down_proj, h, s_inter)?,
+            ));
+        }
         if let Some(lm_head) = self.lm_head.take() {
             self.lm_head_fp8 = Some(Qwen4Fp8Matrix::from_bf16(
                 ops,

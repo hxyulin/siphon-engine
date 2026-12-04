@@ -890,17 +890,43 @@ mod cuda {
         let config = Qwen4Config::load(&options.model_dir)?;
         let checkpoint = Checkpoint::open(&options.model_dir)?;
         let mut weights = Qwen4Weights::load(&checkpoint, &config, gpu.stream())?;
-        if formats(options)?.0 == WeightFormat::Fp8 {
-            let ops = siphon_cuda::ops::qwen4::Qwen4Ops::load(gpu.context())?;
-            weights.quantize_fp8_decode(&config, &ops, gpu.stream())?;
+        let use_fp8 = formats(options)?.0 == WeightFormat::Fp8;
+        let want_mtp = !options.fallback
+            && !options.draft.eq_ignore_ascii_case("off")
+            && !options.draft.eq_ignore_ascii_case("none");
+        let ops = if use_fp8 || want_mtp {
+            Some(siphon_cuda::ops::qwen4::Qwen4Ops::load(gpu.context())?)
+        } else {
+            None
+        };
+        let has_mtp = if want_mtp {
+            weights.load_mtp(
+                &checkpoint,
+                &config,
+                ops.as_ref().expect("ops loaded"),
+                gpu.stream(),
+            )?
+        } else {
+            false
+        };
+        if use_fp8 {
+            weights.quantize_fp8_decode(
+                &config,
+                ops.as_ref().expect("ops loaded"),
+                gpu.stream(),
+            )?;
         }
         gpu.stream().synchronize()?;
         let mem = gpu.memory()?;
         let margin = options.margin.unwrap_or(DEFAULT_MARGIN);
-        let scratch_reserve = 384usize << 20;
+        let scratch_reserve = if has_mtp {
+            768usize << 20
+        } else {
+            384usize << 20
+        };
         let avail = mem.free.saturating_sub(margin + scratch_reserve);
-        // Each QSA layer stores K+V (2 * num_kv_heads * head_dim * 2B) + compressed key (128 * 2B / 4).
-        let qsa_layers = config.num_full_attention_layers();
+        // Each QSA layer (plus MTP layer 0 when loaded) stores K+V + compressed indexer keys.
+        let qsa_layers = config.num_full_attention_layers() + usize::from(has_mtp);
         let bytes_per_pos = qsa_layers
             * (2 * config.num_key_value_heads * config.head_dim * 2
                 + (config.indexer_head_dim * 2) / config.indexer_compress_ratio);
@@ -910,13 +936,23 @@ mod cuda {
             .map_or_else(|| max_affordable.min(131_072), |c| c.min(max_affordable));
         let capacity = target_cap.clamp(2048, config.max_position_embeddings);
         let mut model = Qwen4Model::new(&gpu, config, weights, capacity)?;
-        // Warm up dense decode CUDA graph once before serving requests.
+        // Warm up dense decode (and MTP draft + verify) CUDA graphs once before serving.
         let tok = model.prefill(&[1])?;
         let _ = model.step(tok)?;
+        if model.has_mtp() {
+            model.reset()?;
+            let tok = model.prefill(&[1, 2])?;
+            let _ = model.spec_step(
+                tok,
+                siphon_cuda::qwen4::DEFAULT_QWEN4_DRAFT,
+                ModelSampling::GREEDY,
+            )?;
+        }
         model.reset()?;
         let after = gpu.memory()?;
         log!(
-            "loaded Qwen4-35B-A3B-NVFP4 in {:.1} s: capacity {capacity} tokens, {}/{} GiB VRAM free",
+            "loaded Qwen4-35B-A3B-NVFP4{} in {:.1} s: capacity {capacity} tokens, {}/{} GiB VRAM free",
+            if model.has_mtp() { " + MTP" } else { "" },
             t0.elapsed().as_secs_f64(),
             gib(after.free),
             gib(after.total),
@@ -924,6 +960,10 @@ mod cuda {
         Ok((model, capacity))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles queue polling, prefill, and MTP/plain decode loops in one worker entrypoint"
+    )]
     fn run_qwen4(
         mut model: Qwen4Model,
         queue: &Receiver<Vec<Job>>,
@@ -978,6 +1018,24 @@ mod cuda {
                 }
                 let mut tok = model.prefill_sampled(&job.prompt, sampling)?;
                 let mut produced = 0usize;
+                if job.events.is_closed() {
+                    return Ok(Finish::Stop);
+                }
+                if job.cancelled() {
+                    anyhow::bail!("{CANCELLED}");
+                }
+                if !job.ignore_eos && stop.contains(&tok) {
+                    return Ok(Finish::Stop);
+                }
+                if job.events.send(Event::from_tokens(&[tok])).is_err() {
+                    return Ok(Finish::Stop);
+                }
+                produced += 1;
+                if produced >= job.max_tokens || model.position() >= model.capacity() {
+                    return Ok(Finish::Length);
+                }
+
+                let use_mtp = model.has_mtp();
                 loop {
                     if job.events.is_closed() {
                         return Ok(Finish::Stop);
@@ -985,17 +1043,53 @@ mod cuda {
                     if job.cancelled() {
                         anyhow::bail!("{CANCELLED}");
                     }
-                    if !job.ignore_eos && stop.contains(&tok) {
-                        return Ok(Finish::Stop);
+                    if use_mtp {
+                        let remain = job.max_tokens.saturating_sub(produced);
+                        let draft_k =
+                            siphon_cuda::qwen4::DEFAULT_QWEN4_DRAFT.min(remain.saturating_sub(1));
+                        let res = model.spec_step(tok, draft_k, sampling)?;
+                        if res.drafted > 0 && job.events.send(Event::Round).is_err() {
+                            return Ok(Finish::Stop);
+                        }
+                        let mut emit = Vec::with_capacity(res.tokens.len());
+                        let mut hit_stop = false;
+                        for &t in &res.tokens {
+                            if !job.ignore_eos && stop.contains(&t) {
+                                hit_stop = true;
+                                break;
+                            }
+                            emit.push(t);
+                            produced += 1;
+                            if produced >= job.max_tokens {
+                                break;
+                            }
+                        }
+                        if !emit.is_empty() && job.events.send(Event::from_tokens(&emit)).is_err() {
+                            return Ok(Finish::Stop);
+                        }
+                        if hit_stop {
+                            return Ok(Finish::Stop);
+                        }
+                        if produced >= job.max_tokens || model.position() >= model.capacity() {
+                            return Ok(Finish::Length);
+                        }
+                        tok = *res
+                            .tokens
+                            .last()
+                            .expect("spec_step emits at least one token");
+                    } else {
+                        tok = model.step_sampled(tok, sampling)?;
+                        if !job.ignore_eos && stop.contains(&tok) {
+                            return Ok(Finish::Stop);
+                        }
+                        if job.events.send(Event::from_tokens(&[tok])).is_err() {
+                            return Ok(Finish::Stop);
+                        }
+                        produced += 1;
+                        if produced >= job.max_tokens || model.position() >= model.capacity() {
+                            return Ok(Finish::Length);
+                        }
                     }
-                    if job.events.send(Event::from_tokens(&[tok])).is_err() {
-                        return Ok(Finish::Stop);
-                    }
-                    produced += 1;
-                    if produced >= job.max_tokens || model.position() >= model.capacity() {
-                        return Ok(Finish::Length);
-                    }
-                    tok = model.step_sampled(tok, sampling)?;
                 }
             })();
             match result {

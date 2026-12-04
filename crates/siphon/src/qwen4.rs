@@ -217,6 +217,11 @@ pub struct Qwen4Config {
     /// Seed for deterministic hash multipliers (`1234`).
     #[serde(default = "default_seed")]
     pub seed: u64,
+
+    // -- Bundled Multi-Token Prediction (MTP) drafter --
+    /// Number of bundled MTP layers (`1` for Qwen4-35B-A3B, `0` if absent).
+    #[serde(default)]
+    pub mtp_num_hidden_layers: usize,
 }
 
 #[derive(Deserialize)]

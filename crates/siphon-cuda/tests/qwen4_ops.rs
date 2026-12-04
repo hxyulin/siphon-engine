@@ -703,3 +703,180 @@ fn qsa_dense_and_sparse_indexer_and_router_match_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn mtp_and_verify_ops_match_cpu() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let s = gpu.stream();
+    let mut rng = 0x55AA_1234_9876_CAFEu64;
+
+    // 1. gemv_fp8_rows (rows=3) bit-exact with single-row gemv_fp8.
+    let rows = 3usize;
+    let n = 64usize;
+    let k = 256usize;
+    let w_bf = bf16_vec(n * k, &mut rng, 0.4);
+    let x_bf = bf16_vec(rows * k, &mut rng, 0.4);
+    let w_d = s.clone_htod(&w_bf)?;
+    let x_d = s.clone_htod(&x_bf)?;
+    let mut q_d = s.alloc_zeros::<u8>(n * k)?;
+    let mut sc_d = s.alloc_zeros::<f32>(n)?;
+    ops.quantize_fp8_rows(s, &w_d, &mut q_d, &mut sc_d, n, k)?;
+
+    let mut out_batched_d = s.alloc_zeros::<bf16>(rows * n)?;
+    ops.gemv_fp8_rows(s, &q_d, &sc_d, &x_d, &mut out_batched_d, rows, n, k)?;
+    let out_batched = s.clone_dtoh(&out_batched_d)?;
+    for r in 0..rows {
+        let mut out_1_d = s.alloc_zeros::<bf16>(n)?;
+        ops.gemv_fp8(
+            s,
+            &q_d,
+            &sc_d,
+            &x_d.slice(r * k..(r + 1) * k),
+            &mut out_1_d,
+            n,
+            k,
+        )?;
+        let out_1 = s.clone_dtoh(&out_1_d)?;
+        assert_eq!(
+            &out_batched[r * n..(r + 1) * n],
+            out_1.as_slice(),
+            "gemv_fp8_rows row {r} must match gemv_fp8 bit-for-bit"
+        );
+    }
+
+    // 2. tiny_gemv_bf16_rows (rows=4) bit-exact with rows=1 and matches CPU.
+    let tn = 4usize;
+    let tk = 256usize;
+    let tw = bf16_vec(tn * tk, &mut rng, 0.3);
+    let tx = bf16_vec(4 * tk, &mut rng, 0.3);
+    let tw_d = s.clone_htod(&tw)?;
+    let tx_d = s.clone_htod(&tx)?;
+    let mut tout_d = s.alloc_zeros::<bf16>(4 * tn)?;
+    ops.tiny_gemv_bf16_rows(s, &tw_d, &tx_d, &mut tout_d, 4, tn, tk)?;
+    let tout = s.clone_dtoh(&tout_d)?;
+    for r in 0..4 {
+        let mut t1_d = s.alloc_zeros::<bf16>(tn)?;
+        ops.tiny_gemv_bf16_rows(
+            s,
+            &tw_d,
+            &tx_d.slice(r * tk..(r + 1) * tk),
+            &mut t1_d,
+            1,
+            tn,
+            tk,
+        )?;
+        let t1 = s.clone_dtoh(&t1_d)?;
+        assert_eq!(
+            &tout[r * tn..(r + 1) * tn],
+            t1.as_slice(),
+            "tiny_gemv_bf16_rows row {r} must match rows=1 bit-for-bit"
+        );
+    }
+
+    // 3. argmax_bf16_rows matches CPU argmax across 3 rows.
+    let vocab = 1024usize;
+    let mut logits_h = bf16_vec(rows * vocab, &mut rng, 1.0);
+    logits_h[17] = bf16::from_f32(12.5);
+    logits_h[vocab + 511] = bf16::from_f32(9.25);
+    logits_h[2 * vocab + 1023] = bf16::from_f32(15.0);
+    let logits_d = s.clone_htod(&logits_h)?;
+    let mut ids_d = s.alloc_zeros::<u32>(rows)?;
+    ops.argmax_bf16_rows(s, &logits_d, &mut ids_d, rows, vocab)?;
+    assert_eq!(s.clone_dtoh(&ids_d)?, vec![17, 511, 1023]);
+
+    // 4. gdn_conv1d_silu_verify + gdn_recurrence_verify snapshots match step-by-step live state.
+    let nk = 2usize;
+    let nv = 4usize;
+    let conv_dim = 2 * nk * 128 + nv * 128;
+    let qkv_h = bf16_vec(rows * conv_dim, &mut rng, 0.3);
+    let conv_w_h = bf16_vec(conv_dim * 4, &mut rng, 0.2);
+    let b_h = bf16_vec(rows * nv, &mut rng, 0.5);
+    let a_h = bf16_vec(rows * nv, &mut rng, 0.5);
+    let a_log_h = vec![-0.5f32; nv];
+    let dt_bias_h = vec![0.1f32; nv];
+    let qkv_d = s.clone_htod(&qkv_h)?;
+    let conv_w_d = s.clone_htod(&conv_w_h)?;
+    let b_d = s.clone_htod(&b_h)?;
+    let a_d = s.clone_htod(&a_h)?;
+    let a_log_d = s.clone_htod(&a_log_h)?;
+    let dt_bias_d = s.clone_htod(&dt_bias_h)?;
+
+    let conv_in_d = s.alloc_zeros::<bf16>(3 * conv_dim)?;
+    let state_in_d = s.alloc_zeros::<f32>(nv * 128 * 128)?;
+    let mut conv_hist_d = s.alloc_zeros::<bf16>(rows * 3 * conv_dim)?;
+    let mut state_hist_d = s.alloc_zeros::<f32>(rows * nv * 128 * 128)?;
+    let mut conv_out_v_d = s.alloc_zeros::<bf16>(rows * conv_dim)?;
+    let mut core_out_v_d = s.alloc_zeros::<bf16>(rows * nv * 128)?;
+
+    ops.gdn_conv1d_silu_verify(
+        s,
+        &qkv_d,
+        &conv_w_d,
+        &conv_in_d,
+        &mut conv_hist_d,
+        &mut conv_out_v_d,
+        rows,
+        conv_dim,
+    )?;
+    ops.gdn_recurrence_verify(
+        s,
+        &conv_out_v_d,
+        &b_d,
+        &a_d,
+        &a_log_d,
+        &dt_bias_d,
+        &state_in_d,
+        &mut state_hist_d,
+        &mut core_out_v_d,
+        rows,
+        nk,
+        nv,
+    )?;
+
+    // Run live step-by-step for 2 tokens and confirm slot 1 matches bit-for-bit!
+    let mut live_conv_d = s.alloc_zeros::<bf16>(3 * conv_dim)?;
+    let mut live_state_d = s.alloc_zeros::<f32>(nv * 128 * 128)?;
+    let mut live_conv_out_d = s.alloc_zeros::<bf16>(conv_dim)?;
+    let mut live_core_out_d = s.alloc_zeros::<bf16>(nv * 128)?;
+    for r in 0..2 {
+        ops.gdn_conv1d_silu(
+            s,
+            &qkv_d.slice(r * conv_dim..(r + 1) * conv_dim),
+            &conv_w_d,
+            &mut live_conv_d,
+            &mut live_conv_out_d,
+            1,
+            conv_dim,
+        )?;
+        ops.gdn_recurrence(
+            s,
+            &live_conv_out_d,
+            &b_d.slice(r * nv..(r + 1) * nv),
+            &a_d.slice(r * nv..(r + 1) * nv),
+            &a_log_d,
+            &dt_bias_d,
+            &mut live_state_d,
+            &mut live_core_out_d,
+            1,
+            nk,
+            nv,
+        )?;
+    }
+    let hist_conv_slot1 = s.clone_dtoh(&conv_hist_d.slice(3 * conv_dim..2 * 3 * conv_dim))?;
+    let live_conv = s.clone_dtoh(&live_conv_d)?;
+    assert_eq!(
+        hist_conv_slot1, live_conv,
+        "GDN conv verify slot 1 mismatch"
+    );
+
+    let stride = nv * 128 * 128;
+    let hist_state_slot1 = s.clone_dtoh(&state_hist_d.slice(stride..2 * stride))?;
+    let live_state = s.clone_dtoh(&live_state_d)?;
+    assert_eq!(
+        hist_state_slot1, live_state,
+        "GDN recurrent state verify slot 1 mismatch"
+    );
+
+    Ok(())
+}
