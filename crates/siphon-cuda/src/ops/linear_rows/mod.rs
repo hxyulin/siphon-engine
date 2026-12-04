@@ -438,6 +438,12 @@ impl LinearRows {
             (WeightKind::Fp8, 6912, "rows_fp8_k6912"),
             (WeightKind::Bf16, 9216, "rows_bf16_k9216"),
             (WeightKind::Fp8, 9216, "rows_fp8_k9216"),
+            (WeightKind::Bf16, 256, "rows_bf16_k256"),
+            (WeightKind::Bf16, 512, "rows_bf16_k512"),
+            (WeightKind::Bf16, 2048, "rows_bf16_k2048"),
+            (WeightKind::Bf16, 6144, "rows_bf16_k6144"),
+            (WeightKind::Bf16, 8192, "rows_bf16_k8192"),
+            (WeightKind::Bf16, 10240, "rows_bf16_k10240"),
         ] {
             entries.push(Entry::load(&module, kind, k, WARP_SMEM, name)?);
         }

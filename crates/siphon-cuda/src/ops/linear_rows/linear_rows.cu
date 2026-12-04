@@ -575,3 +575,10 @@ ROWS_ENTRY(rows_fp8_k6912, WeightKind::Fp8, 6912)
 // DFlash 2 context fusion projection (4 taps x 2304).
 ROWS_ENTRY(rows_bf16_k9216, WeightKind::Bf16, 9216)
 ROWS_ENTRY(rows_fp8_k9216, WeightKind::Fp8, 9216)
+// Qwen 4 MoE + DFlash 2 BF16 dense projections (K = 4096 is already defined above).
+ROWS_ENTRY(rows_bf16_k256, WeightKind::Bf16, 256)
+ROWS_ENTRY(rows_bf16_k512, WeightKind::Bf16, 512)
+ROWS_ENTRY(rows_bf16_k2048, WeightKind::Bf16, 2048)
+ROWS_ENTRY(rows_bf16_k6144, WeightKind::Bf16, 6144)
+ROWS_ENTRY(rows_bf16_k8192, WeightKind::Bf16, 8192)
+ROWS_ENTRY(rows_bf16_k10240, WeightKind::Bf16, 10240)

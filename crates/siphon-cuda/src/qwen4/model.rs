@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context as _, ensure};
-use cudarc::driver::{CudaSlice, CudaStream};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, CudaView, CudaViewMut};
 use half::bf16;
 use siphon::Qwen4Config;
 
@@ -17,8 +17,9 @@ use crate::{
     DeviceIn, DeviceOut, Gpu,
     gpu::{Cubins, GraphCache, capture_graph},
     ops::{
-        linear::{Gemm, Linear},
-        qwen4::Qwen4Ops,
+        linear::{Gemm, Gemv, Linear, Start},
+        linear_rows::{LinearRows, RowsProduct},
+        qwen4::{Qwen4ExpertGroupScratch, Qwen4Ops},
         sample::{Sample, SampleBuffers, Sampling},
     },
     qwen4::{
@@ -40,8 +41,8 @@ const EVAL_CHUNK_BF16: usize = 32;
 /// executes on the exact `gemv_fp8_rows` decode path.
 const EVAL_CHUNK_FP8_DENSE: usize = 8;
 
-/// Default chunk size for Qwen 4 prompt prefill.
-pub const DEFAULT_QWEN4_CHUNK: usize = 256;
+/// Default chunk size for Qwen 4 prompt prefill (1024 amortizes all 256 experts in 1 load).
+pub const DEFAULT_QWEN4_CHUNK: usize = 1024;
 
 /// Maximum speculative MTP draft tokens per round.
 pub const MAX_QWEN4_DRAFT: usize = 4;
@@ -177,6 +178,8 @@ struct VerifyRuntime {
     verify_sample_out: CudaSlice<i32>,
     /// Captured CUDA graphs for `W`-token target verify passes, keyed on `(w, sparse)`.
     verify_graphs: GraphCache<(usize, bool)>,
+    /// Captured CUDA graphs for post-verify state commits (`71` D2D copies), keyed on `slot`.
+    commit_graphs: GraphCache<usize>,
 }
 
 impl VerifyRuntime {
@@ -219,6 +222,7 @@ impl VerifyRuntime {
             verify_preds: stream.alloc_zeros::<u32>(MAX_QWEN4_VERIFY)?,
             verify_sample_out: stream.alloc_zeros::<i32>(MAX_QWEN4_VERIFY)?,
             verify_graphs: GraphCache::default(),
+            commit_graphs: GraphCache::default(),
         })
     }
 }
@@ -341,6 +345,7 @@ struct Scratch {
     shared_out: CudaSlice<bf16>,
     shared_gate: CudaSlice<bf16>,
     expert_mid: CudaSlice<bf16>,
+    expert_group: Qwen4ExpertGroupScratch,
     // Output logits for the last row (`[vocab_size]`)
     logits: CudaSlice<bf16>,
     sample_out: CudaSlice<i32>,
@@ -409,20 +414,97 @@ impl Scratch {
             expert_mid: stream.alloc_zeros::<bf16>(
                 max_chunk * cfg.num_experts_per_tok * cfg.moe_intermediate_size,
             )?,
+            expert_group: Qwen4ExpertGroupScratch::new(
+                stream,
+                max_chunk,
+                cfg.num_experts_per_tok,
+                cfg.num_experts,
+                h,
+            )?,
             logits: stream.alloc_zeros::<bf16>(cfg.vocab_size)?,
             sample_out: stream.alloc_zeros::<i32>(1)?,
         })
     }
 }
 
+/// Single BF16 projection `(w, x, out)` dispatched through [`DenseLinear`].
+pub(crate) struct Bf16Proj<'a> {
+    w: CudaView<'a, bf16>,
+    x: CudaView<'a, bf16>,
+    out: CudaViewMut<'a, bf16>,
+}
+
+impl<'a> Bf16Proj<'a> {
+    pub(crate) fn new(
+        w: &'a impl DeviceIn<bf16>,
+        x: &'a impl DeviceIn<bf16>,
+        out: &'a mut impl DeviceOut<bf16>,
+    ) -> Self {
+        Self {
+            w: w.view(),
+            x: x.view(),
+            out: out.view_mut(),
+        }
+    }
+}
+
+/// Combined BF16 dense dispatcher: PDL [`Linear::gemv_bf16`] for `m == 1`, PDL [`LinearRows`]
+/// (`m16n8k16` streaming Tensor Core) for `2..=32` on supported `k`, and [`Linear::gemm_bf16`]
+/// for larger prefill chunks.
+#[derive(Debug)]
+pub(crate) struct DenseLinear {
+    linear: Linear,
+    rows: LinearRows,
+}
+
+impl DenseLinear {
+    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        Ok(Self {
+            linear: Linear::load_with(ctx, cubins)?,
+            rows: LinearRows::load_with(ctx, cubins)?,
+        })
+    }
+
+    pub(crate) fn gemm_bf16(
+        &self,
+        stream: &CudaStream,
+        products: &mut [Bf16Proj<'_>],
+        m: usize,
+    ) -> anyhow::Result<()> {
+        if m == 1 {
+            let mut gemvs: Vec<Gemv<'_, bf16>> = products
+                .iter_mut()
+                .map(|p| Gemv::new(&p.w, &p.x, &mut p.out))
+                .collect();
+            return self.linear.gemv_bf16(stream, &mut gemvs, Start::Early);
+        }
+        if (2..=32).contains(&m)
+            && !products.is_empty()
+            && products[0].x.len().is_multiple_of(m)
+            && self.rows.supports(products[0].x.len() / m)
+        {
+            let mut rps: Vec<RowsProduct<'_>> = products
+                .iter_mut()
+                .map(|p| RowsProduct::bf16(&p.w, &p.x, &mut p.out))
+                .collect();
+            return self.rows.run(stream, &mut rps, m, Start::Early);
+        }
+        let mut gemms: Vec<Gemm<'_, bf16>> = products
+            .iter_mut()
+            .map(|p| Gemm::new(&p.w, &p.x, &mut p.out))
+            .collect();
+        self.linear.gemm_bf16(stream, &mut gemms, m)
+    }
+}
+
 /// Dense projection dispatch: uses FP8 GEMV for `rows == 1`, batched FP8 GEMV for `2..=8`
-/// (verify & MTP fusion), and BF16 GEMM otherwise.
+/// (verify & MTP fusion), and [`DenseLinear`] otherwise.
 #[expect(
     clippy::too_many_arguments,
     reason = "shared dispatch helper for BF16 and FP8 dense projections"
 )]
 fn dense_proj(
-    linear: &Linear,
+    linear: &DenseLinear,
     ops: &Qwen4Ops,
     stream: &Arc<CudaStream>,
     bf16_w: &CudaSlice<bf16>,
@@ -443,7 +525,7 @@ fn dense_proj(
     }
     let xv = x.view();
     let mut ov = out.view_mut();
-    linear.gemm_bf16(stream, &mut [Gemm::new(bf16_w, &xv, &mut ov)], rows)
+    linear.gemm_bf16(stream, &mut [Bf16Proj::new(bf16_w, &xv, &mut ov)], rows)
 }
 
 #[expect(
@@ -552,6 +634,7 @@ fn run_ple_gather_readonly(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "dispatches routed MoE experts across NVFP4, FP8-b128, and BF16"
 )]
 fn run_routed_experts(
@@ -562,11 +645,13 @@ fn run_routed_experts(
     topk_ids: &CudaSlice<i32>,
     topk_weights: &CudaSlice<f32>,
     mid: &mut CudaSlice<bf16>,
+    group_scratch: &mut Qwen4ExpertGroupScratch,
     shared_out: &impl DeviceIn<bf16>,
     shared_gate: &impl DeviceIn<bf16>,
     out: &mut impl DeviceOut<bf16>,
     rows: usize,
     top_k: usize,
+    num_experts: usize,
     inter: usize,
     hidden: usize,
 ) -> anyhow::Result<()> {
@@ -581,29 +666,59 @@ fn run_routed_experts(
             down_w,
             down_s,
             down_s2,
-        } => ops.experts_nvfp4(
-            stream,
-            x,
-            topk_ids,
-            topk_weights,
-            gate_w,
-            gate_s,
-            gate_s2,
-            up_w,
-            up_s,
-            up_s2,
-            down_w,
-            down_s,
-            down_s2,
-            mid,
-            shared_out,
-            shared_gate,
-            out,
-            rows,
-            top_k,
-            inter,
-            hidden,
-        ),
+        } => {
+            if rows > MAX_QWEN4_VERIFY && inter.is_multiple_of(64) && hidden.is_multiple_of(64) {
+                ops.experts_nvfp4_grouped(
+                    stream,
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    down_s2,
+                    mid,
+                    group_scratch,
+                    shared_out,
+                    shared_gate,
+                    out,
+                    rows,
+                    top_k,
+                    num_experts,
+                    inter,
+                    hidden,
+                )
+            } else {
+                ops.experts_nvfp4(
+                    stream,
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    down_s2,
+                    mid,
+                    shared_out,
+                    shared_gate,
+                    out,
+                    rows,
+                    top_k,
+                    inter,
+                    hidden,
+                )
+            }
+        }
         Qwen4RoutedExperts::Fp8Block128 {
             gate_w,
             gate_s,
@@ -611,26 +726,53 @@ fn run_routed_experts(
             up_s,
             down_w,
             down_s,
-        } => ops.experts_fp8_b128(
-            stream,
-            x,
-            topk_ids,
-            topk_weights,
-            gate_w,
-            gate_s,
-            up_w,
-            up_s,
-            down_w,
-            down_s,
-            mid,
-            shared_out,
-            shared_gate,
-            out,
-            rows,
-            top_k,
-            inter,
-            hidden,
-        ),
+        } => {
+            if rows > MAX_QWEN4_VERIFY && inter.is_multiple_of(64) && hidden.is_multiple_of(64) {
+                ops.experts_fp8_b128_grouped(
+                    stream,
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    gate_w,
+                    gate_s,
+                    up_w,
+                    up_s,
+                    down_w,
+                    down_s,
+                    mid,
+                    group_scratch,
+                    shared_out,
+                    shared_gate,
+                    out,
+                    rows,
+                    top_k,
+                    num_experts,
+                    inter,
+                    hidden,
+                )
+            } else {
+                ops.experts_fp8_b128(
+                    stream,
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    gate_w,
+                    gate_s,
+                    up_w,
+                    up_s,
+                    down_w,
+                    down_s,
+                    mid,
+                    shared_out,
+                    shared_gate,
+                    out,
+                    rows,
+                    top_k,
+                    inter,
+                    hidden,
+                )
+            }
+        }
         Qwen4RoutedExperts::Bf16 { gate_up_w, down_w } => ops.experts_bf16(
             stream,
             x,
@@ -773,7 +915,7 @@ pub struct Qwen4Model {
     stream: Arc<CudaStream>,
     config: Qwen4Config,
     weights: Qwen4Weights,
-    linear: Linear,
+    linear: DenseLinear,
     ops: Qwen4Ops,
     sample: Sample,
     sample_bufs: SampleBuffers,
@@ -815,7 +957,7 @@ impl Qwen4Model {
         ensure!(capacity > 0, "capacity must be positive");
         let stream = Arc::clone(gpu.stream());
         let cubins = Cubins::default();
-        let linear = Linear::load_with(gpu.context(), &cubins)?;
+        let linear = DenseLinear::load_with(gpu.context(), &cubins)?;
         let ops = Qwen4Ops::load_with(gpu.context(), &cubins)?;
         let sample = Sample::load_with(gpu.context(), &cubins)?;
         let sample_bufs = SampleBuffers::new(&stream, MAX_QWEN4_VERIFY)?;
@@ -858,7 +1000,12 @@ impl Qwen4Model {
             ple_states.push(ple);
         }
 
-        let max_chunk = DEFAULT_QWEN4_CHUNK.min(capacity).max(MAX_QWEN4_VERIFY);
+        let chunk_cap = if capacity > 32_768 {
+            512
+        } else {
+            DEFAULT_QWEN4_CHUNK
+        };
+        let max_chunk = chunk_cap.min(capacity).max(MAX_QWEN4_VERIFY);
         let scratch = Scratch::new(&stream, &config, max_chunk, max_groups)?;
         let (verify, mtp) = if weights.mtp.is_some() {
             (
@@ -1642,45 +1789,66 @@ impl Qwen4Model {
 
         let verify = self
             .verify
-            .as_ref()
+            .as_mut()
             .expect("verify requires verify runtime");
-        let mut gdn_idx = 0usize;
-        let mut qsa_idx = 0usize;
-        for state in &mut self.layers {
-            match state {
-                LayerState::Linear(g) => {
-                    let c_src = &verify.gdn_conv_hist[gdn_idx];
-                    self.stream.memcpy_dtod(
-                        &c_src.slice(slot * gdn_conv_stride..(slot + 1) * gdn_conv_stride),
-                        &mut g.conv,
-                    )?;
-                    let s_src = &verify.gdn_state_hist[gdn_idx];
-                    self.stream.memcpy_dtod(
-                        &s_src.slice(slot * gdn_state_stride..(slot + 1) * gdn_state_stride),
-                        &mut g.recurrent,
-                    )?;
-                    gdn_idx += 1;
+        let stream = &self.stream;
+        let layers = &mut self.layers;
+        let ple_states = &mut self.ple_states;
+        let gdn_conv_hist = &verify.gdn_conv_hist;
+        let gdn_state_hist = &verify.gdn_state_hist;
+        let qsa_idx_tail_hist = &verify.qsa_idx_tail_hist;
+        let ple_conv_hist = &verify.ple_conv_hist;
+
+        let has_ple_hist = verify.ple_conv_hist.is_some();
+        if !verify.commit_graphs.contains_key(&slot) {
+            let graph = capture_graph(stream, "qwen4 commit_verify_slot", || {
+                let mut gdn_idx = 0usize;
+                let mut qsa_idx = 0usize;
+                for state in layers.iter_mut() {
+                    match state {
+                        LayerState::Linear(g) => {
+                            let c_src = &gdn_conv_hist[gdn_idx];
+                            stream.memcpy_dtod(
+                                &c_src.slice(slot * gdn_conv_stride..(slot + 1) * gdn_conv_stride),
+                                &mut g.conv,
+                            )?;
+                            let s_src = &gdn_state_hist[gdn_idx];
+                            stream.memcpy_dtod(
+                                &s_src
+                                    .slice(slot * gdn_state_stride..(slot + 1) * gdn_state_stride),
+                                &mut g.recurrent,
+                            )?;
+                            gdn_idx += 1;
+                        }
+                        LayerState::Full(q) => {
+                            let t_src = &qsa_idx_tail_hist[qsa_idx];
+                            stream.memcpy_dtod(
+                                &t_src.slice(slot * qsa_tail_stride..(slot + 1) * qsa_tail_stride),
+                                &mut q.idx_tail,
+                            )?;
+                            qsa_idx += 1;
+                        }
+                    }
                 }
-                LayerState::Full(q) => {
-                    let t_src = &verify.qsa_idx_tail_hist[qsa_idx];
-                    self.stream.memcpy_dtod(
-                        &t_src.slice(slot * qsa_tail_stride..(slot + 1) * qsa_tail_stride),
-                        &mut q.idx_tail,
-                    )?;
-                    qsa_idx += 1;
+                if let Some(ple_hist) = ple_conv_hist {
+                    for ple in ple_states.iter_mut().flatten() {
+                        stream.memcpy_dtod(
+                            &ple_hist.slice(slot * ple_conv_stride..(slot + 1) * ple_conv_stride),
+                            &mut ple.conv,
+                        )?;
+                    }
                 }
-            }
+                Ok(())
+            })?;
+            verify.commit_graphs.insert(slot, graph);
         }
+        verify.commit_graphs.launch(&slot)?;
 
         for &t in committed_tokens {
             self.ple_hist_host = [self.ple_hist_host[1], i64::from(t)];
         }
-        if let Some(ple_hist) = &verify.ple_conv_hist {
+        if has_ple_hist {
             for ple in self.ple_states.iter_mut().flatten() {
-                self.stream.memcpy_dtod(
-                    &ple_hist.slice(slot * ple_conv_stride..(slot + 1) * ple_conv_stride),
-                    &mut ple.conv,
-                )?;
                 self.stream
                     .memcpy_htod(&self.ple_hist_host, &mut ple.token_hist)?;
             }
@@ -1882,7 +2050,7 @@ impl Qwen4Model {
                 let mut logits_all = logits_dev.slice_mut(..rows * vocab);
                 self.linear.gemm_bf16(
                     &self.stream,
-                    &mut [Gemm::new(lm_head, &hidden_all, &mut logits_all)],
+                    &mut [Bf16Proj::new(lm_head, &hidden_all, &mut logits_all)],
                     rows,
                 )?;
             } else if let Some(lm_fp8) = &self.weights.lm_head_fp8 {
@@ -2286,10 +2454,10 @@ impl Qwen4Model {
                 self.linear.gemm_bf16(
                     &self.stream,
                     &mut [
-                        Gemm::new(&qsa.q_proj, &x, &mut qp_out),
-                        Gemm::new(&qsa.k_proj, &x, &mut kp_out),
-                        Gemm::new(&qsa.v_proj, &x, &mut vp_out),
-                        Gemm::new(&qsa.idx_qk_proj, &x, &mut iq_out),
+                        Bf16Proj::new(&qsa.q_proj, &x, &mut qp_out),
+                        Bf16Proj::new(&qsa.k_proj, &x, &mut kp_out),
+                        Bf16Proj::new(&qsa.v_proj, &x, &mut vp_out),
+                        Bf16Proj::new(&qsa.idx_qk_proj, &x, &mut iq_out),
                     ],
                     rows,
                 )?;
@@ -2443,10 +2611,10 @@ impl Qwen4Model {
                 self.linear.gemm_bf16(
                     &self.stream,
                     &mut [
-                        Gemm::new(&moe.gate, &x, &mut router_out),
-                        Gemm::new(&moe.shared_gate_proj, &x, &mut gate_out),
-                        Gemm::new(&moe.shared_up_proj, &x, &mut up_out),
-                        Gemm::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
+                        Bf16Proj::new(&moe.gate, &x, &mut router_out),
+                        Bf16Proj::new(&moe.shared_gate_proj, &x, &mut gate_out),
+                        Bf16Proj::new(&moe.shared_up_proj, &x, &mut up_out),
+                        Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
                     ],
                     rows,
                 )?;
@@ -2539,7 +2707,11 @@ impl Qwen4Model {
             } else if let Some(lm_head) = &self.weights.lm_head {
                 self.linear.gemm_bf16(
                     &self.stream,
-                    &mut [Gemm::new(lm_head, &last_hidden, &mut self.scratch.logits)],
+                    &mut [Bf16Proj::new(
+                        lm_head,
+                        &last_hidden,
+                        &mut self.scratch.logits,
+                    )],
                     1,
                 )?;
             }
@@ -2555,31 +2727,86 @@ impl Qwen4Model {
     }
 
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "handles both BF16 and FP8 small-batch paths for hyper-connections inline"
     )]
-    fn run_hc(
-        linear: &Linear,
+    fn run_hc_inner(
+        linear: &DenseLinear,
         ops: &Qwen4Ops,
         stream: &Arc<CudaStream>,
         cfg: &Qwen4Config,
         hc: &HyperConnectionWeights,
         scratch: &mut Scratch,
         rows: usize,
+        skip_norm: bool,
     ) -> anyhow::Result<()> {
         let h = cfg.hidden_size;
         let hc_h = cfg.hc_hidden_size();
         let lr = cfg.hc_lowrank;
 
-        ops.rms_norm_1p(
-            stream,
-            &scratch.hyper.slice(..rows * hc_h),
-            &hc.hc_norm,
-            &mut scratch.hyper_normed.slice_mut(..rows * hc_h),
-            rows * cfg.hc_count,
-            h,
-            cfg.rms_norm_eps,
-        )?;
+        if !skip_norm {
+            ops.rms_norm_1p(
+                stream,
+                &scratch.hyper.slice(..rows * hc_h),
+                &hc.hc_norm,
+                &mut scratch.hyper_normed.slice_mut(..rows * hc_h),
+                rows * cfg.hc_count,
+                h,
+                cfg.rms_norm_eps,
+            )?;
+        }
+
+        // Fast fused path for BF16 HC decode (`rows == 1`, `hc_count = 4`, `hc_lowrank = 256`):
+        // collapses `hc_silu_div + input_mix_up + hc_mix` into 1 PDL kernel. For `rows >= 2`,
+        // `LinearRows` Tensor Core MMA (`rows_bf16_k256`) + vectorized `hc_mix` is faster.
+        if hc.fp8.is_none() && rows == 1 && cfg.hc_count == 4 && lr == 256 {
+            let hn = scratch.hyper_normed.slice(..rows * hc_h);
+            if let Some(inject) = &hc.block_inject {
+                let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
+                let mut inj_v = scratch.hc_inj_logits.slice_mut(..rows * cfg.hc_count);
+                linear.gemm_bf16(
+                    stream,
+                    &mut [
+                        Bf16Proj::new(&hc.input_mix_down, &hn, &mut down_v),
+                        Bf16Proj::new(inject, &hn, &mut inj_v),
+                    ],
+                    rows,
+                )?;
+                ops.hc_up_mix_bf16(
+                    stream,
+                    &hc.input_mix_up,
+                    &scratch.hc_down.slice(..rows * lr),
+                    Some(&scratch.hc_inj_logits),
+                    &scratch.hyper_normed.slice(..rows * hc_h),
+                    Some(&mut scratch.hc_inj_w),
+                    &mut scratch.mixed.slice_mut(..rows * h),
+                    rows,
+                    h,
+                    true,
+                )?;
+            } else {
+                let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
+                linear.gemm_bf16(
+                    stream,
+                    &mut [Bf16Proj::new(&hc.input_mix_down, &hn, &mut down_v)],
+                    rows,
+                )?;
+                ops.hc_up_mix_bf16(
+                    stream,
+                    &hc.input_mix_up,
+                    &scratch.hc_down.slice(..rows * lr),
+                    None,
+                    &scratch.hyper_normed.slice(..rows * hc_h),
+                    None,
+                    &mut scratch.mixed.slice_mut(..rows * h),
+                    rows,
+                    h,
+                    true,
+                )?;
+            }
+            return Ok(());
+        }
 
         let hn = scratch.hyper_normed.slice(..rows * hc_h);
         if rows <= 8
@@ -2626,8 +2853,8 @@ impl Qwen4Model {
             linear.gemm_bf16(
                 stream,
                 &mut [
-                    Gemm::new(&hc.input_mix_down, &hn, &mut down_v),
-                    Gemm::new(inject, &hn, &mut inj_v),
+                    Bf16Proj::new(&hc.input_mix_down, &hn, &mut down_v),
+                    Bf16Proj::new(inject, &hn, &mut inj_v),
                 ],
                 rows,
             )?;
@@ -2644,7 +2871,7 @@ impl Qwen4Model {
             let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
             linear.gemm_bf16(
                 stream,
-                &mut [Gemm::new(&hc.input_mix_down, &hn, &mut down_v)],
+                &mut [Bf16Proj::new(&hc.input_mix_down, &hn, &mut down_v)],
                 rows,
             )?;
             ops.hc_silu_div(
@@ -2683,6 +2910,18 @@ impl Qwen4Model {
             cfg.hc_count,
         )?;
         Ok(())
+    }
+
+    fn run_hc(
+        linear: &DenseLinear,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+        cfg: &Qwen4Config,
+        hc: &HyperConnectionWeights,
+        scratch: &mut Scratch,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        Self::run_hc_inner(linear, ops, stream, cfg, hc, scratch, rows, false)
     }
 
     /// Read-only target verify forward pass over `rows` (`2..=MAX_QWEN4_VERIFY`) tokens:
@@ -2730,6 +2969,7 @@ impl Qwen4Model {
 
         let mut gdn_idx = 0usize;
         let mut qsa_idx = 0usize;
+        let mut hyper_normed_ready = false;
         for l in 0..cfg.num_hidden_layers {
             let lw = &self.weights.layers[l];
 
@@ -2785,8 +3025,8 @@ impl Qwen4Model {
                     self.linear.gemm_bf16(
                         &self.stream,
                         &mut [
-                            Gemm::new(&ple_w.key_proj, &ple_in, &mut key_out),
-                            Gemm::new(&ple_w.value_proj, &ple_in, &mut val_out),
+                            Bf16Proj::new(&ple_w.key_proj, &ple_in, &mut key_out),
+                            Bf16Proj::new(&ple_w.value_proj, &ple_in, &mut val_out),
                         ],
                         rows,
                     )?;
@@ -2839,9 +3079,10 @@ impl Qwen4Model {
                     rows,
                     hc_h,
                 )?;
+                hyper_normed_ready = false;
             }
 
-            Self::run_hc(
+            Self::run_hc_inner(
                 &self.linear,
                 &self.ops,
                 &self.stream,
@@ -2849,6 +3090,7 @@ impl Qwen4Model {
                 &lw.attn_hc,
                 &mut self.scratch,
                 rows,
+                hyper_normed_ready,
             )?;
 
             match (&lw.attn, &mut self.layers[l]) {
@@ -2905,10 +3147,10 @@ impl Qwen4Model {
                         self.linear.gemm_bf16(
                             &self.stream,
                             &mut [
-                                Gemm::new(&gdn.in_proj_qkv, &x, &mut qkv_out),
-                                Gemm::new(&gdn.in_proj_z, &x, &mut z_out),
-                                Gemm::new(&gdn.in_proj_b, &x, &mut b_out),
-                                Gemm::new(&gdn.in_proj_a, &x, &mut a_out),
+                                Bf16Proj::new(&gdn.in_proj_qkv, &x, &mut qkv_out),
+                                Bf16Proj::new(&gdn.in_proj_z, &x, &mut z_out),
+                                Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
+                                Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
                             ],
                             rows,
                         )?;
@@ -3022,10 +3264,10 @@ impl Qwen4Model {
                         self.linear.gemm_bf16(
                             &self.stream,
                             &mut [
-                                Gemm::new(&qsa.q_proj, &x, &mut qp_out),
-                                Gemm::new(&qsa.k_proj, &x, &mut kp_out),
-                                Gemm::new(&qsa.v_proj, &x, &mut vp_out),
-                                Gemm::new(&qsa.idx_qk_proj, &x, &mut iq_out),
+                                Bf16Proj::new(&qsa.q_proj, &x, &mut qp_out),
+                                Bf16Proj::new(&qsa.k_proj, &x, &mut kp_out),
+                                Bf16Proj::new(&qsa.v_proj, &x, &mut vp_out),
+                                Bf16Proj::new(&qsa.idx_qk_proj, &x, &mut iq_out),
                             ],
                             rows,
                         )?;
@@ -3100,17 +3342,20 @@ impl Qwen4Model {
                 _ => unreachable!("layer weight and state types always match"),
             }
 
-            self.ops.hc_inject(
+            self.ops.hc_inject_rms_norm_1p(
                 &self.stream,
                 &mut self.scratch.hyper.slice_mut(..rows * hc_h),
                 &self.scratch.block_out.slice(..rows * h),
                 &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                &lw.mlp_hc.hc_norm,
+                &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
                 rows,
                 h,
                 cfg.hc_count,
+                eps,
             )?;
 
-            Self::run_hc(
+            Self::run_hc_inner(
                 &self.linear,
                 &self.ops,
                 &self.stream,
@@ -3118,6 +3363,7 @@ impl Qwen4Model {
                 &lw.mlp_hc,
                 &mut self.scratch,
                 rows,
+                true,
             )?;
 
             let moe = &lw.moe;
@@ -3180,10 +3426,10 @@ impl Qwen4Model {
                     self.linear.gemm_bf16(
                         &self.stream,
                         &mut [
-                            Gemm::new(&moe.gate, &x, &mut router_out),
-                            Gemm::new(&moe.shared_gate_proj, &x, &mut gate_out),
-                            Gemm::new(&moe.shared_up_proj, &x, &mut up_out),
-                            Gemm::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
+                            Bf16Proj::new(&moe.gate, &x, &mut router_out),
+                            Bf16Proj::new(&moe.shared_gate_proj, &x, &mut gate_out),
+                            Bf16Proj::new(&moe.shared_up_proj, &x, &mut up_out),
+                            Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
                         ],
                         rows,
                     )?;
@@ -3227,23 +3473,51 @@ impl Qwen4Model {
                 &self.scratch.topk_ids,
                 &self.scratch.topk_weights,
                 &mut self.scratch.expert_mid,
+                &mut self.scratch.expert_group,
                 &self.scratch.shared_out.slice(..rows * h),
                 &self.scratch.shared_gate.slice(..rows),
                 &mut self.scratch.block_out.slice_mut(..rows * h),
                 rows,
                 cfg.num_experts_per_tok,
+                cfg.num_experts,
                 cfg.moe_intermediate_size,
                 h,
             )?;
-            self.ops.hc_inject(
-                &self.stream,
-                &mut self.scratch.hyper.slice_mut(..rows * hc_h),
-                &self.scratch.block_out.slice(..rows * h),
-                &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
-                rows,
-                h,
-                cfg.hc_count,
-            )?;
+            let next_norm = if l + 1 < self.weights.layers.len() {
+                if self.weights.layers[l + 1].ple.is_none() {
+                    Some(&self.weights.layers[l + 1].attn_hc.hc_norm)
+                } else {
+                    None
+                }
+            } else {
+                Some(&self.weights.final_hc.hc_norm)
+            };
+            if let Some(norm_w) = next_norm {
+                self.ops.hc_inject_rms_norm_1p(
+                    &self.stream,
+                    &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                    &self.scratch.block_out.slice(..rows * h),
+                    &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                    norm_w,
+                    &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
+                    rows,
+                    h,
+                    cfg.hc_count,
+                    eps,
+                )?;
+                hyper_normed_ready = true;
+            } else {
+                self.ops.hc_inject(
+                    &self.stream,
+                    &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                    &self.scratch.block_out.slice(..rows * h),
+                    &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                    rows,
+                    h,
+                    cfg.hc_count,
+                )?;
+                hyper_normed_ready = false;
+            }
 
             if let Some(dflash2) = &mut self.dflash2
                 && let Some(tap_idx) = dflash2.tap_index(l)
@@ -3271,7 +3545,7 @@ impl Qwen4Model {
         }
 
         // Final HC mixer + batched `lm_head` + batched argmax for all `rows`.
-        Self::run_hc(
+        Self::run_hc_inner(
             &self.linear,
             &self.ops,
             &self.stream,
@@ -3279,6 +3553,7 @@ impl Qwen4Model {
             &self.weights.final_hc,
             &mut self.scratch,
             rows,
+            hyper_normed_ready,
         )?;
         let hidden_all = self.scratch.mixed.slice(..rows * h);
         let mut logits_all = verify.verify_logits.slice_mut(..rows * cfg.vocab_size);
@@ -3296,7 +3571,7 @@ impl Qwen4Model {
         } else if let Some(lm_head) = &self.weights.lm_head {
             self.linear.gemm_bf16(
                 &self.stream,
-                &mut [Gemm::new(lm_head, &hidden_all, &mut logits_all)],
+                &mut [Bf16Proj::new(lm_head, &hidden_all, &mut logits_all)],
                 rows,
             )?;
         }
@@ -3351,6 +3626,7 @@ impl Qwen4Model {
         )?;
 
         // 2. 40 decoder layers.
+        let mut hyper_normed_ready = false;
         for l in 0..cfg.num_hidden_layers {
             let lw = &self.weights.layers[l];
 
@@ -3406,8 +3682,8 @@ impl Qwen4Model {
                     self.linear.gemm_bf16(
                         &self.stream,
                         &mut [
-                            Gemm::new(&ple_w.key_proj, &ple_in, &mut key_out),
-                            Gemm::new(&ple_w.value_proj, &ple_in, &mut val_out),
+                            Bf16Proj::new(&ple_w.key_proj, &ple_in, &mut key_out),
+                            Bf16Proj::new(&ple_w.value_proj, &ple_in, &mut val_out),
                         ],
                         rows,
                     )?;
@@ -3460,10 +3736,11 @@ impl Qwen4Model {
                     rows,
                     hc_h,
                 )?;
+                hyper_normed_ready = false;
             }
 
             // Attention Hyper-Connection pre-mix.
-            Self::run_hc(
+            Self::run_hc_inner(
                 &self.linear,
                 &self.ops,
                 &self.stream,
@@ -3471,6 +3748,7 @@ impl Qwen4Model {
                 &lw.attn_hc,
                 &mut self.scratch,
                 rows,
+                hyper_normed_ready,
             )?;
 
             // Attention block: Gated DeltaNet or Qwen Sparse Attention.
@@ -3530,10 +3808,10 @@ impl Qwen4Model {
                         self.linear.gemm_bf16(
                             &self.stream,
                             &mut [
-                                Gemm::new(&gdn.in_proj_qkv, &x, &mut qkv_out),
-                                Gemm::new(&gdn.in_proj_z, &x, &mut z_out),
-                                Gemm::new(&gdn.in_proj_b, &x, &mut b_out),
-                                Gemm::new(&gdn.in_proj_a, &x, &mut a_out),
+                                Bf16Proj::new(&gdn.in_proj_qkv, &x, &mut qkv_out),
+                                Bf16Proj::new(&gdn.in_proj_z, &x, &mut z_out),
+                                Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
+                                Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
                             ],
                             rows,
                         )?;
@@ -3645,10 +3923,10 @@ impl Qwen4Model {
                         self.linear.gemm_bf16(
                             &self.stream,
                             &mut [
-                                Gemm::new(&qsa.q_proj, &x, &mut qp_out),
-                                Gemm::new(&qsa.k_proj, &x, &mut kp_out),
-                                Gemm::new(&qsa.v_proj, &x, &mut vp_out),
-                                Gemm::new(&qsa.idx_qk_proj, &x, &mut iq_out),
+                                Bf16Proj::new(&qsa.q_proj, &x, &mut qp_out),
+                                Bf16Proj::new(&qsa.k_proj, &x, &mut kp_out),
+                                Bf16Proj::new(&qsa.v_proj, &x, &mut vp_out),
+                                Bf16Proj::new(&qsa.idx_qk_proj, &x, &mut iq_out),
                             ],
                             rows,
                         )?;
@@ -3720,19 +3998,22 @@ impl Qwen4Model {
                 _ => unreachable!("layer weight and state types always match"),
             }
 
-            // Attention Hyper-Connection residual injection.
-            self.ops.hc_inject(
+            // Fused Attention Hyper-Connection residual injection + MLP HC RMSNorm.
+            self.ops.hc_inject_rms_norm_1p(
                 &self.stream,
                 &mut self.scratch.hyper.slice_mut(..rows * hc_h),
                 &self.scratch.block_out.slice(..rows * h),
                 &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                &lw.mlp_hc.hc_norm,
+                &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
                 rows,
                 h,
                 cfg.hc_count,
+                eps,
             )?;
 
-            // MLP Hyper-Connection pre-mix.
-            Self::run_hc(
+            // MLP Hyper-Connection pre-mix (norm already computed above).
+            Self::run_hc_inner(
                 &self.linear,
                 &self.ops,
                 &self.stream,
@@ -3740,6 +4021,7 @@ impl Qwen4Model {
                 &lw.mlp_hc,
                 &mut self.scratch,
                 rows,
+                true,
             )?;
 
             // MoE: router + shared expert + NVFP4 routed experts.
@@ -3805,10 +4087,10 @@ impl Qwen4Model {
                     self.linear.gemm_bf16(
                         &self.stream,
                         &mut [
-                            Gemm::new(&moe.gate, &x, &mut router_out),
-                            Gemm::new(&moe.shared_gate_proj, &x, &mut gate_out),
-                            Gemm::new(&moe.shared_up_proj, &x, &mut up_out),
-                            Gemm::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
+                            Bf16Proj::new(&moe.gate, &x, &mut router_out),
+                            Bf16Proj::new(&moe.shared_gate_proj, &x, &mut gate_out),
+                            Bf16Proj::new(&moe.shared_up_proj, &x, &mut up_out),
+                            Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
                         ],
                         rows,
                     )?;
@@ -3852,25 +4134,55 @@ impl Qwen4Model {
                 &self.scratch.topk_ids,
                 &self.scratch.topk_weights,
                 &mut self.scratch.expert_mid,
+                &mut self.scratch.expert_group,
                 &self.scratch.shared_out.slice(..rows * h),
                 &self.scratch.shared_gate.slice(..rows),
                 &mut self.scratch.block_out.slice_mut(..rows * h),
                 rows,
                 cfg.num_experts_per_tok,
+                cfg.num_experts,
                 cfg.moe_intermediate_size,
                 h,
             )?;
 
-            // MLP Hyper-Connection residual injection.
-            self.ops.hc_inject(
-                &self.stream,
-                &mut self.scratch.hyper.slice_mut(..rows * hc_h),
-                &self.scratch.block_out.slice(..rows * h),
-                &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
-                rows,
-                h,
-                cfg.hc_count,
-            )?;
+            // MLP Hyper-Connection residual injection (fused with next sublayer norm when possible).
+            let next_norm = if l + 1 < self.weights.layers.len() {
+                if self.weights.layers[l + 1].ple.is_none() {
+                    Some(&self.weights.layers[l + 1].attn_hc.hc_norm)
+                } else {
+                    None
+                }
+            } else if compute_logits {
+                Some(&self.weights.final_hc.hc_norm)
+            } else {
+                None
+            };
+            if let Some(norm_w) = next_norm {
+                self.ops.hc_inject_rms_norm_1p(
+                    &self.stream,
+                    &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                    &self.scratch.block_out.slice(..rows * h),
+                    &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                    norm_w,
+                    &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
+                    rows,
+                    h,
+                    cfg.hc_count,
+                    eps,
+                )?;
+                hyper_normed_ready = true;
+            } else {
+                self.ops.hc_inject(
+                    &self.stream,
+                    &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                    &self.scratch.block_out.slice(..rows * h),
+                    &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                    rows,
+                    h,
+                    cfg.hc_count,
+                )?;
+                hyper_normed_ready = false;
+            }
 
             if let Some(dflash2) = &mut self.dflash2
                 && let Some(tap_idx) = dflash2.tap_index(l)
@@ -3891,7 +4203,7 @@ impl Qwen4Model {
 
         // 3. Final hyper-connection mixer + LM head on the last row when requested.
         if compute_logits {
-            Self::run_hc(
+            Self::run_hc_inner(
                 &self.linear,
                 &self.ops,
                 &self.stream,
@@ -3899,6 +4211,7 @@ impl Qwen4Model {
                 &self.weights.final_hc,
                 &mut self.scratch,
                 rows,
+                hyper_normed_ready,
             )?;
             let last_start = (rows - 1) * h;
             let last_hidden = self.scratch.mixed.slice(last_start..last_start + h);
@@ -3915,7 +4228,11 @@ impl Qwen4Model {
             } else if let Some(lm_head) = &self.weights.lm_head {
                 self.linear.gemm_bf16(
                     &self.stream,
-                    &mut [Gemm::new(lm_head, &last_hidden, &mut self.scratch.logits)],
+                    &mut [Bf16Proj::new(
+                        lm_head,
+                        &last_hidden,
+                        &mut self.scratch.logits,
+                    )],
                     1,
                 )?;
             }

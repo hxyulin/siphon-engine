@@ -33,11 +33,13 @@ use crate::{
             CONTROL, DEFAULT_DRAFT_TEMP_SCALE, DraftKernels, RACE_WORDS, TOP_K, TopkScratch,
             race_words_sampling,
         },
-        linear::{Gemm, Linear},
         qwen4::Qwen4Ops,
         sample::Sampling,
     },
-    qwen4::{model::MAX_QWEN4_VERIFY, weights::Qwen4Fp8Matrix},
+    qwen4::{
+        model::{Bf16Proj, DenseLinear, MAX_QWEN4_VERIFY},
+        weights::Qwen4Fp8Matrix,
+    },
 };
 
 /// Block size of Qwen 4 DFlash 2 (1 anchor row + 7 mask rows).
@@ -586,7 +588,7 @@ impl Qwen4Dflash2Weights {
     reason = "shared dispatch helper for DFlash 2 BF16 and FP8 dense projections"
 )]
 fn dflash2_proj(
-    linear: &Linear,
+    linear: &DenseLinear,
     ops: &Qwen4Ops,
     stream: &Arc<CudaStream>,
     bf16_w: Option<&CudaSlice<bf16>>,
@@ -608,7 +610,7 @@ fn dflash2_proj(
     let w = bf16_w.context("DFlash 2 BF16 projection weight unavailable for rows > 8")?;
     let xv = x.view();
     let mut ov = out.view_mut();
-    linear.gemm_bf16(stream, &mut [Gemm::new(w, &xv, &mut ov)], rows)
+    linear.gemm_bf16(stream, &mut [Bf16Proj::new(w, &xv, &mut ov)], rows)
 }
 
 /// Device buffers, sliding KV rings, and captured CUDA graphs for Qwen 4 DFlash 2 drafting.
@@ -767,7 +769,7 @@ impl Qwen4Dflash2Runtime {
     pub(crate) fn commit_prefill_taps(
         &mut self,
         stream: &Arc<CudaStream>,
-        linear: &Linear,
+        linear: &DenseLinear,
         ops: &Qwen4Ops,
         row_offset: usize,
         rows: usize,
@@ -805,7 +807,7 @@ impl Qwen4Dflash2Runtime {
     pub(crate) fn commit_verify_taps(
         &mut self,
         stream: &Arc<CudaStream>,
-        linear: &Linear,
+        linear: &DenseLinear,
         ops: &Qwen4Ops,
         keep: usize,
         start_pos: usize,
@@ -851,7 +853,7 @@ impl Qwen4Dflash2Runtime {
     )]
     fn commit_taps_body(
         stream: &Arc<CudaStream>,
-        linear: &Linear,
+        linear: &DenseLinear,
         ops: &Qwen4Ops,
         weights: &Qwen4Dflash2Weights,
         inv_freq: &CudaSlice<f32>,
@@ -928,8 +930,8 @@ impl Qwen4Dflash2Runtime {
                 linear.gemm_bf16(
                     stream,
                     &mut [
-                        Gemm::new(&lw.k_proj, &normed, &mut k_out),
-                        Gemm::new(&lw.v_proj, &normed, &mut v_out),
+                        Bf16Proj::new(&lw.k_proj, &normed, &mut k_out),
+                        Bf16Proj::new(&lw.v_proj, &normed, &mut v_out),
                     ],
                     rows,
                 )?;
@@ -964,7 +966,7 @@ impl Qwen4Dflash2Runtime {
     pub(crate) fn draft_round(
         &mut self,
         stream: &Arc<CudaStream>,
-        linear: &Linear,
+        linear: &DenseLinear,
         ops: &Qwen4Ops,
         embed: &HostMapped<bf16>,
         lm_head: Option<&CudaSlice<bf16>>,
@@ -1019,7 +1021,7 @@ impl Qwen4Dflash2Runtime {
     fn draft_forward(
         &mut self,
         stream: &Arc<CudaStream>,
-        linear: &Linear,
+        linear: &DenseLinear,
         ops: &Qwen4Ops,
         embed: &HostMapped<bf16>,
         lm_head: Option<&CudaSlice<bf16>>,
@@ -1146,9 +1148,9 @@ impl Qwen4Dflash2Runtime {
                 linear.gemm_bf16(
                     stream,
                     &mut [
-                        Gemm::new(q_proj, &x_in, &mut q_out),
-                        Gemm::new(&lw.k_proj, &x_in, &mut k_out),
-                        Gemm::new(&lw.v_proj, &x_in, &mut v_out),
+                        Bf16Proj::new(q_proj, &x_in, &mut q_out),
+                        Bf16Proj::new(&lw.k_proj, &x_in, &mut k_out),
+                        Bf16Proj::new(&lw.v_proj, &x_in, &mut v_out),
                     ],
                     DFLASH2_BLOCK,
                 )?;
@@ -1277,8 +1279,8 @@ impl Qwen4Dflash2Runtime {
                 linear.gemm_bf16(
                     stream,
                     &mut [
-                        Gemm::new(gate_proj, &x_in, &mut gate_out),
-                        Gemm::new(up_proj, &x_in, &mut up_out),
+                        Bf16Proj::new(gate_proj, &x_in, &mut gate_out),
+                        Bf16Proj::new(up_proj, &x_in, &mut up_out),
                     ],
                     DFLASH2_BLOCK,
                 )?;

@@ -16,6 +16,7 @@ megakernel/megakernel.cu
 misc/misc.cu
 norm/norm.cu
 qwen4/qwen4.cu
+qwen4/qwen4_experts.cu
 routing/routing.cu
 sample/sample.cu
 spec/spec.cu
