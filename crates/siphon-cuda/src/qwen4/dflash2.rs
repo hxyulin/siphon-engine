@@ -25,7 +25,7 @@ use serde_json::Value;
 use siphon::{Checkpoint, Qwen4Config};
 
 use crate::{
-    DeviceIn, DeviceOut, Gpu,
+    Gpu,
     draft::rope_inv_freq_theta,
     gpu::{GraphCache, HostMapped, capture_graph},
     ops::{
@@ -33,12 +33,13 @@ use crate::{
             CONTROL, DEFAULT_DRAFT_TEMP_SCALE, DraftKernels, RACE_WORDS, TOP_K, TopkScratch,
             race_words_sampling,
         },
+        linear_fp8::Fp8Rows,
         qwen4::Qwen4Ops,
         sample::Sampling,
     },
     qwen4::{
-        model::{Bf16Proj, DenseLinear, MAX_QWEN4_VERIFY},
-        weights::Qwen4Fp8Matrix,
+        model::{DenseLinear, DenseProj, MAX_QWEN4_VERIFY},
+        weights::Qwen4DenseMatrix,
     },
 };
 
@@ -76,29 +77,8 @@ const _: () = assert!(DFLASH2_SELECTOR_TOP_K == TOP_K);
 pub struct Qwen4Dflash2ConvWeights {
     /// Base convolution kernel, BF16 `[2, 2, hidden]` (`[side, tap, channel]`).
     pub base_kernel: CudaSlice<bf16>,
-    /// Coefficient projection, BF16 `[conv_coeffs, hidden]` (dropped when quantized to FP8).
-    pub kernel_projection: Option<CudaSlice<bf16>>,
-    /// Optional per-row FP8 copy of `kernel_projection`.
-    pub kernel_projection_fp8: Option<Qwen4Fp8Matrix>,
-}
-
-/// Optional per-row FP8 decode copies of a DFlash 2 layer's 7 dense projections.
-#[derive(Debug)]
-pub struct Qwen4Dflash2LayerFp8 {
-    /// FP8 `q_proj` (`[q_dim, hidden]`).
-    pub q: Qwen4Fp8Matrix,
-    /// FP8 `k_proj` (`[kv_dim, hidden]`).
-    pub k: Qwen4Fp8Matrix,
-    /// FP8 `v_proj` (`[kv_dim, hidden]`).
-    pub v: Qwen4Fp8Matrix,
-    /// FP8 `o_proj` (`[hidden, q_dim]`).
-    pub o: Qwen4Fp8Matrix,
-    /// FP8 `gate_proj` (`[inter, hidden]`).
-    pub gate: Qwen4Fp8Matrix,
-    /// FP8 `up_proj` (`[inter, hidden]`).
-    pub up: Qwen4Fp8Matrix,
-    /// FP8 `down_proj` (`[hidden, inter]`).
-    pub down: Qwen4Fp8Matrix,
+    /// Coefficient projection, `[conv_coeffs, hidden]` (BF16 or per-row FP8).
+    pub kernel_projection: Qwen4DenseMatrix,
 }
 
 /// One decoder layer of Qwen 4 DFlash 2.
@@ -112,26 +92,24 @@ pub struct Qwen4Dflash2LayerWeights {
     pub attention_conv: Qwen4Dflash2ConvWeights,
     /// Dynamic convolution around MLP.
     pub mlp_conv: Qwen4Dflash2ConvWeights,
-    /// Query projection, BF16 `[q_dim, hidden]` (dropped when quantized to FP8).
-    pub q_proj: Option<CudaSlice<bf16>>,
-    /// Key projection, BF16 `[kv_dim, hidden]` (retained for chunked prefill commit).
-    pub k_proj: CudaSlice<bf16>,
-    /// Value projection, BF16 `[kv_dim, hidden]` (retained for chunked prefill commit).
-    pub v_proj: CudaSlice<bf16>,
-    /// Output projection, BF16 `[hidden, q_dim]` (dropped when quantized to FP8).
-    pub o_proj: Option<CudaSlice<bf16>>,
+    /// Query projection, `[q_dim, hidden]`.
+    pub q_proj: Qwen4DenseMatrix,
+    /// Key projection, `[kv_dim, hidden]`.
+    pub k_proj: Qwen4DenseMatrix,
+    /// Value projection, `[kv_dim, hidden]`.
+    pub v_proj: Qwen4DenseMatrix,
+    /// Output projection, `[hidden, q_dim]`.
+    pub o_proj: Qwen4DenseMatrix,
     /// Per-head standard RMSNorm for queries, BF16 `[128]`.
     pub q_norm: CudaSlice<bf16>,
     /// Per-head standard RMSNorm for keys, BF16 `[128]`.
     pub k_norm: CudaSlice<bf16>,
-    /// MLP gate projection, BF16 `[inter, hidden]` (dropped when quantized to FP8).
-    pub gate_proj: Option<CudaSlice<bf16>>,
-    /// MLP up projection, BF16 `[inter, hidden]` (dropped when quantized to FP8).
-    pub up_proj: Option<CudaSlice<bf16>>,
-    /// MLP down projection, BF16 `[hidden, inter]` (dropped when quantized to FP8).
-    pub down_proj: Option<CudaSlice<bf16>>,
-    /// Optional per-row FP8 copies of all 7 projections.
-    pub fp8: Option<Qwen4Dflash2LayerFp8>,
+    /// MLP gate projection, `[inter, hidden]`.
+    pub gate_proj: Qwen4DenseMatrix,
+    /// MLP up projection, `[inter, hidden]`.
+    pub up_proj: Qwen4DenseMatrix,
+    /// MLP down projection, `[hidden, inter]`.
+    pub down_proj: Qwen4DenseMatrix,
 }
 
 /// Loaded weights for `RadixArk/Qwen4-35B-A3B-Dflash2`.
@@ -161,20 +139,16 @@ pub struct Qwen4Dflash2Weights {
     pub rms_norm_eps: f32,
     /// Whether the drafter was trained with causal within-block attention (`is_causal` in config).
     pub is_causal: bool,
-    /// Context tap projection, BF16 `[hidden, num_taps * hidden]`.
-    pub fc: CudaSlice<bf16>,
-    /// Optional per-row FP8 copy of `fc` (used for `rows in 1..=8` commits).
-    pub fc_fp8: Option<Qwen4Fp8Matrix>,
+    /// Context tap projection, `[hidden, num_taps * hidden]`.
+    pub fc: Qwen4DenseMatrix,
     /// Standard RMSNorm after `fc`, BF16 `[hidden]`.
     pub hidden_norm: CudaSlice<bf16>,
     /// Final standard RMSNorm of the draft decoder, BF16 `[hidden]`.
     pub norm: CudaSlice<bf16>,
     /// Draft decoder layers (`len == 5`).
     pub layers: Vec<Qwen4Dflash2LayerWeights>,
-    /// Selector hidden projection, BF16 `[256, hidden]` (dropped when quantized to FP8).
-    pub selector_hidden_proj: Option<CudaSlice<bf16>>,
-    /// Optional per-row FP8 copy of `selector_hidden_proj`.
-    pub selector_hidden_proj_fp8: Option<Qwen4Fp8Matrix>,
+    /// Selector hidden projection, `[256, hidden]`.
+    pub selector_hidden_proj: Qwen4DenseMatrix,
     /// Predecessor codebook, BF16 `[vocab_size, 256]` in pinned mapped host RAM (0 VRAM).
     pub selector_predecessor: HostMapped<bf16>,
     /// Successor codebook, BF16 `[vocab_size, 256]` in pinned mapped host RAM (0 VRAM).
@@ -396,7 +370,11 @@ impl Qwen4Dflash2Weights {
         let kv_dim = num_key_value_heads * head_dim;
         let conv_coeffs = 2 * DFLASH2_CONV_TAPS * (hidden_size / DFLASH2_CONV_GROUP);
 
-        let fc = loader.bf16("fc.weight", &[hidden_size, num_taps * hidden_size])?;
+        let fc = Qwen4DenseMatrix::bf16(
+            loader.bf16("fc.weight", &[hidden_size, num_taps * hidden_size])?,
+            hidden_size,
+            num_taps * hidden_size,
+        );
         let hidden_norm = loader.bf16("hidden_norm.weight", &[hidden_size])?;
         let norm = loader.bf16("norm.weight", &[hidden_size])?;
 
@@ -410,11 +388,14 @@ impl Qwen4Dflash2Weights {
                         &format!("{p}{name}.base_kernel"),
                         &[2, DFLASH2_CONV_TAPS, hidden_size],
                     )?,
-                    kernel_projection: Some(loader.bf16(
-                        &format!("{p}{name}.kernel_projection.weight"),
-                        &[conv_coeffs, hidden_size],
-                    )?),
-                    kernel_projection_fp8: None,
+                    kernel_projection: Qwen4DenseMatrix::bf16(
+                        loader.bf16(
+                            &format!("{p}{name}.kernel_projection.weight"),
+                            &[conv_coeffs, hidden_size],
+                        )?,
+                        conv_coeffs,
+                        hidden_size,
+                    ),
                 })
             };
             layers.push(Qwen4Dflash2LayerWeights {
@@ -426,32 +407,63 @@ impl Qwen4Dflash2Weights {
                 )?,
                 attention_conv: load_conv("attention_conv")?,
                 mlp_conv: load_conv("mlp_conv")?,
-                q_proj: Some(loader.bf16(&format!("{attn}q_proj.weight"), &[q_dim, hidden_size])?),
-                k_proj: loader.bf16(&format!("{attn}k_proj.weight"), &[kv_dim, hidden_size])?,
-                v_proj: loader.bf16(&format!("{attn}v_proj.weight"), &[kv_dim, hidden_size])?,
-                o_proj: Some(loader.bf16(&format!("{attn}o_proj.weight"), &[hidden_size, q_dim])?),
+                q_proj: Qwen4DenseMatrix::bf16(
+                    loader.bf16(&format!("{attn}q_proj.weight"), &[q_dim, hidden_size])?,
+                    q_dim,
+                    hidden_size,
+                ),
+                k_proj: Qwen4DenseMatrix::bf16(
+                    loader.bf16(&format!("{attn}k_proj.weight"), &[kv_dim, hidden_size])?,
+                    kv_dim,
+                    hidden_size,
+                ),
+                v_proj: Qwen4DenseMatrix::bf16(
+                    loader.bf16(&format!("{attn}v_proj.weight"), &[kv_dim, hidden_size])?,
+                    kv_dim,
+                    hidden_size,
+                ),
+                o_proj: Qwen4DenseMatrix::bf16(
+                    loader.bf16(&format!("{attn}o_proj.weight"), &[hidden_size, q_dim])?,
+                    hidden_size,
+                    q_dim,
+                ),
                 q_norm: loader.bf16(&format!("{attn}q_norm.weight"), &[head_dim])?,
                 k_norm: loader.bf16(&format!("{attn}k_norm.weight"), &[head_dim])?,
-                gate_proj: Some(loader.bf16(
-                    &format!("{p}mlp.gate_proj.weight"),
-                    &[intermediate_size, hidden_size],
-                )?),
-                up_proj: Some(loader.bf16(
-                    &format!("{p}mlp.up_proj.weight"),
-                    &[intermediate_size, hidden_size],
-                )?),
-                down_proj: Some(loader.bf16(
-                    &format!("{p}mlp.down_proj.weight"),
-                    &[hidden_size, intermediate_size],
-                )?),
-                fp8: None,
+                gate_proj: Qwen4DenseMatrix::bf16(
+                    loader.bf16(
+                        &format!("{p}mlp.gate_proj.weight"),
+                        &[intermediate_size, hidden_size],
+                    )?,
+                    intermediate_size,
+                    hidden_size,
+                ),
+                up_proj: Qwen4DenseMatrix::bf16(
+                    loader.bf16(
+                        &format!("{p}mlp.up_proj.weight"),
+                        &[intermediate_size, hidden_size],
+                    )?,
+                    intermediate_size,
+                    hidden_size,
+                ),
+                down_proj: Qwen4DenseMatrix::bf16(
+                    loader.bf16(
+                        &format!("{p}mlp.down_proj.weight"),
+                        &[hidden_size, intermediate_size],
+                    )?,
+                    hidden_size,
+                    intermediate_size,
+                ),
             });
         }
 
-        let selector_hidden_proj = Some(loader.bf16(
-            "candidate_selector.hidden_projection.weight",
-            &[DFLASH2_SELECTOR_RANK, hidden_size],
-        )?);
+        let selector_hidden_proj = Qwen4DenseMatrix::bf16(
+            loader.bf16(
+                "candidate_selector.hidden_projection.weight",
+                &[DFLASH2_SELECTOR_RANK, hidden_size],
+            )?,
+            DFLASH2_SELECTOR_RANK,
+            hidden_size,
+        );
         let selector_predecessor = loader.bf16_mapped(
             "candidate_selector.predecessor_codebook",
             &[vocab_size, DFLASH2_SELECTOR_RANK],
@@ -475,23 +487,17 @@ impl Qwen4Dflash2Weights {
             rms_norm_eps,
             is_causal,
             fc,
-            fc_fp8: None,
             hidden_norm,
             norm,
             layers,
             selector_hidden_proj,
-            selector_hidden_proj_fp8: None,
             selector_predecessor,
             selector_successor,
         })
     }
 
-    /// Quantizes DFlash 2's dense weights (`fc`, layer projections, conv projections, and
-    /// selector `hidden_projection`) to per-row FP8-E4M3 for fast `rows <= 8` draft & commit.
-    ///
-    /// Retains BF16 copies only for `fc`, `k_proj`, and `v_proj` (needed when committing
-    /// long prompt chunks with `rows > 8`), dropping BF16 copies of block-only projections to
-    /// save VRAM.
+    /// Quantizes all DFlash 2 dense projections in-place to per-row FP8-E4M3 and drops their
+    /// BF16 buffers immediately to save ~320 MiB VRAM while running on `LinearRows` / `LinearFp8`.
     ///
     /// # Errors
     ///
@@ -501,77 +507,30 @@ impl Qwen4Dflash2Weights {
         ops: &Qwen4Ops,
         stream: &Arc<CudaStream>,
     ) -> anyhow::Result<()> {
-        let h = self.hidden_size;
-        let inter = self.intermediate_size;
-        let q_dim = self.num_attention_heads * self.head_dim;
-        let kv_dim = self.num_key_value_heads * self.head_dim;
-        let fc_k = self.target_layer_ids.len() * h;
-        let conv_coeffs = 2 * DFLASH2_CONV_TAPS * (h / DFLASH2_CONV_GROUP);
-
-        self.fc_fp8 = Some(Qwen4Fp8Matrix::from_bf16(ops, stream, &self.fc, h, fc_k)?);
-
-        let mut to_drop: Vec<CudaSlice<bf16>> = Vec::new();
+        self.fc.quantize_in_place(ops, stream)?;
         for lw in &mut self.layers {
-            if let Some(proj) = lw.attention_conv.kernel_projection.take() {
-                lw.attention_conv.kernel_projection_fp8 = Some(Qwen4Fp8Matrix::from_bf16(
-                    ops,
-                    stream,
-                    &proj,
-                    conv_coeffs,
-                    h,
-                )?);
-                to_drop.push(proj);
-            }
-            if let Some(proj) = lw.mlp_conv.kernel_projection.take() {
-                lw.mlp_conv.kernel_projection_fp8 = Some(Qwen4Fp8Matrix::from_bf16(
-                    ops,
-                    stream,
-                    &proj,
-                    conv_coeffs,
-                    h,
-                )?);
-                to_drop.push(proj);
-            }
-            if let (Some(q_proj), Some(o_proj), Some(gate_proj), Some(up_proj), Some(down_proj)) = (
-                lw.q_proj.take(),
-                lw.o_proj.take(),
-                lw.gate_proj.take(),
-                lw.up_proj.take(),
-                lw.down_proj.take(),
-            ) {
-                lw.fp8 = Some(Qwen4Dflash2LayerFp8 {
-                    q: Qwen4Fp8Matrix::from_bf16(ops, stream, &q_proj, q_dim, h)?,
-                    k: Qwen4Fp8Matrix::from_bf16(ops, stream, &lw.k_proj, kv_dim, h)?,
-                    v: Qwen4Fp8Matrix::from_bf16(ops, stream, &lw.v_proj, kv_dim, h)?,
-                    o: Qwen4Fp8Matrix::from_bf16(ops, stream, &o_proj, h, q_dim)?,
-                    gate: Qwen4Fp8Matrix::from_bf16(ops, stream, &gate_proj, inter, h)?,
-                    up: Qwen4Fp8Matrix::from_bf16(ops, stream, &up_proj, inter, h)?,
-                    down: Qwen4Fp8Matrix::from_bf16(ops, stream, &down_proj, h, inter)?,
-                });
-                to_drop.extend([q_proj, o_proj, gate_proj, up_proj, down_proj]);
-            }
+            lw.attention_conv
+                .kernel_projection
+                .quantize_in_place(ops, stream)?;
+            lw.mlp_conv
+                .kernel_projection
+                .quantize_in_place(ops, stream)?;
+            lw.q_proj.quantize_in_place(ops, stream)?;
+            lw.k_proj.quantize_in_place(ops, stream)?;
+            lw.v_proj.quantize_in_place(ops, stream)?;
+            lw.o_proj.quantize_in_place(ops, stream)?;
+            lw.gate_proj.quantize_in_place(ops, stream)?;
+            lw.up_proj.quantize_in_place(ops, stream)?;
+            lw.down_proj.quantize_in_place(ops, stream)?;
         }
-        if let Some(hp) = self.selector_hidden_proj.take() {
-            self.selector_hidden_proj_fp8 = Some(Qwen4Fp8Matrix::from_bf16(
-                ops,
-                stream,
-                &hp,
-                DFLASH2_SELECTOR_RANK,
-                h,
-            )?);
-            to_drop.push(hp);
-        }
-
-        // Wait for quantization kernels to complete before releasing replaced BF16 buffers.
-        stream.synchronize()?;
-        drop(to_drop);
+        self.selector_hidden_proj.quantize_in_place(ops, stream)?;
         Ok(())
     }
 
     /// Whether dense weights have been quantized to per-row FP8.
     #[must_use]
     pub const fn has_fp8_dense(&self) -> bool {
-        self.fc_fp8.is_some()
+        self.fc.is_fp8()
     }
 
     /// Ring slots per layer (`sliding_window + DFLASH2_BLOCK`).
@@ -579,38 +538,6 @@ impl Qwen4Dflash2Weights {
     pub const fn ring_slots(&self) -> usize {
         self.sliding_window + DFLASH2_BLOCK
     }
-}
-
-/// Dense projection helper for DFlash 2: uses FP8 GEMV (`gemv_fp8` for `rows == 1, k <= 8192`,
-/// `gemv_fp8_rows` for `rows in 1..=8`) when FP8 weights exist, falling back to cuBLAS BF16 GEMM.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared dispatch helper for DFlash 2 BF16 and FP8 dense projections"
-)]
-fn dflash2_proj(
-    linear: &DenseLinear,
-    ops: &Qwen4Ops,
-    stream: &Arc<CudaStream>,
-    bf16_w: Option<&CudaSlice<bf16>>,
-    fp8_w: Option<&Qwen4Fp8Matrix>,
-    x: &impl DeviceIn<bf16>,
-    out: &mut impl DeviceOut<bf16>,
-    rows: usize,
-    n: usize,
-    k: usize,
-) -> anyhow::Result<()> {
-    if let Some(f) = fp8_w {
-        if rows == 1 && k <= 8192 {
-            return ops.gemv_fp8(stream, &f.q, &f.scale, x, out, n, k);
-        }
-        if (1..=8).contains(&rows) {
-            return ops.gemv_fp8_rows(stream, &f.q, &f.scale, x, out, rows, n, k);
-        }
-    }
-    let w = bf16_w.context("DFlash 2 BF16 projection weight unavailable for rows > 8")?;
-    let xv = x.view();
-    let mut ov = out.view_mut();
-    linear.gemm_bf16(stream, &mut [Bf16Proj::new(w, &xv, &mut ov)], rows)
 }
 
 /// Device buffers, sliding KV rings, and captured CUDA graphs for Qwen 4 DFlash 2 drafting.
@@ -766,11 +693,16 @@ impl Qwen4Dflash2Runtime {
 
     /// Commits `rows` target tap rows starting at global position `start_pos` from `self.prefill_taps`
     /// starting at row `row_offset` into all 5 layers' sliding KV rings.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "takes prefill tap range and shared FP8 GEMM scratch"
+    )]
     pub(crate) fn commit_prefill_taps(
         &mut self,
         stream: &Arc<CudaStream>,
         linear: &DenseLinear,
         ops: &Qwen4Ops,
+        fp8_scratch: &mut Fp8Rows,
         row_offset: usize,
         rows: usize,
         start_pos: usize,
@@ -788,6 +720,7 @@ impl Qwen4Dflash2Runtime {
             stream,
             linear,
             ops,
+            fp8_scratch,
             &self.weights,
             &self.inv_freq,
             &self.commit_pos_dev,
@@ -809,6 +742,7 @@ impl Qwen4Dflash2Runtime {
         stream: &Arc<CudaStream>,
         linear: &DenseLinear,
         ops: &Qwen4Ops,
+        fp8_scratch: &mut Fp8Rows,
         keep: usize,
         start_pos: usize,
     ) -> anyhow::Result<()> {
@@ -828,6 +762,7 @@ impl Qwen4Dflash2Runtime {
                     &s,
                     linear,
                     ops,
+                    fp8_scratch,
                     &self.weights,
                     &self.inv_freq,
                     &self.commit_pos_dev,
@@ -855,6 +790,7 @@ impl Qwen4Dflash2Runtime {
         stream: &Arc<CudaStream>,
         linear: &DenseLinear,
         ops: &Qwen4Ops,
+        fp8_scratch: &mut Fp8Rows,
         weights: &Qwen4Dflash2Weights,
         inv_freq: &CudaSlice<f32>,
         commit_pos_dev: &CudaSlice<i32>,
@@ -868,23 +804,20 @@ impl Qwen4Dflash2Runtime {
         rows: usize,
     ) -> anyhow::Result<()> {
         let h = weights.hidden_size;
-        let fc_k = weights.target_layer_ids.len() * h;
         let kv_dim = weights.num_key_value_heads * weights.head_dim;
         let ring_slots = weights.ring_slots();
         let eps = weights.rms_norm_eps;
 
-        dflash2_proj(
-            linear,
-            ops,
-            stream,
-            Some(&weights.fc),
-            weights.fc_fp8.as_ref(),
-            taps,
-            &mut commit_raw.slice_mut(..rows * h),
-            rows,
-            h,
-            fc_k,
-        )?;
+        {
+            let mut raw_out = commit_raw.slice_mut(..rows * h);
+            linear.run(
+                stream,
+                ops,
+                &mut [DenseProj::new(&weights.fc, taps, &mut raw_out)],
+                rows,
+                fp8_scratch,
+            )?;
+        }
         ops.dflash2_rms_norm(
             stream,
             &commit_raw.slice(..rows * h),
@@ -897,43 +830,18 @@ impl Qwen4Dflash2Runtime {
 
         let normed = commit_normed.slice(..rows * h);
         for (l, lw) in weights.layers.iter().enumerate() {
-            let mut k_out = commit_k.slice_mut(..rows * kv_dim);
-            let mut v_out = commit_v.slice_mut(..rows * kv_dim);
-            if rows <= 8
-                && let Some(fp8) = &lw.fp8
             {
-                dflash2_proj(
-                    linear,
+                let mut k_out = commit_k.slice_mut(..rows * kv_dim);
+                let mut v_out = commit_v.slice_mut(..rows * kv_dim);
+                linear.run(
+                    stream,
                     ops,
-                    stream,
-                    Some(&lw.k_proj),
-                    Some(&fp8.k),
-                    &normed,
-                    &mut k_out,
-                    rows,
-                    kv_dim,
-                    h,
-                )?;
-                dflash2_proj(
-                    linear,
-                    ops,
-                    stream,
-                    Some(&lw.v_proj),
-                    Some(&fp8.v),
-                    &normed,
-                    &mut v_out,
-                    rows,
-                    kv_dim,
-                    h,
-                )?;
-            } else {
-                linear.gemm_bf16(
-                    stream,
                     &mut [
-                        Bf16Proj::new(&lw.k_proj, &normed, &mut k_out),
-                        Bf16Proj::new(&lw.v_proj, &normed, &mut v_out),
+                        DenseProj::new(&lw.k_proj, &normed, &mut k_out),
+                        DenseProj::new(&lw.v_proj, &normed, &mut v_out),
                     ],
                     rows,
+                    fp8_scratch,
                 )?;
             }
             ops.dflash2_rope_store(
@@ -957,25 +865,26 @@ impl Qwen4Dflash2Runtime {
         Ok(())
     }
 
-    /// Runs one captured DFlash 2 block draft anchored at `(anchor_pos, root_token)` and returns
-    /// `steps` (`1..=7`) proposed draft tokens.
+    /// Launches one captured DFlash 2 block draft anchored at `(anchor_pos, root_token)` onto
+    /// `stream` without host synchronization. Drafted token IDs (`i32`) are written to
+    /// [`Self::draft_ids`].
     #[expect(
         clippy::too_many_arguments,
         reason = "takes target shared embed and lm_head without coupling runtime to Qwen4Weights"
     )]
-    pub(crate) fn draft_round(
+    pub(crate) fn draft_round_async(
         &mut self,
         stream: &Arc<CudaStream>,
         linear: &DenseLinear,
         ops: &Qwen4Ops,
+        fp8_scratch: &mut Fp8Rows,
         embed: &HostMapped<bf16>,
-        lm_head: Option<&CudaSlice<bf16>>,
-        lm_head_fp8: Option<&Qwen4Fp8Matrix>,
+        lm_head: &Qwen4DenseMatrix,
         anchor_pos: usize,
         root_token: u32,
         steps: usize,
         sampling: Sampling,
-    ) -> anyhow::Result<[u32; MAX_QWEN4_DFLASH2_DRAFT]> {
+    ) -> anyhow::Result<()> {
         ensure!(
             (1..=MAX_QWEN4_DFLASH2_DRAFT).contains(&steps),
             "DFlash 2 draft steps={steps} out of range 1..={MAX_QWEN4_DFLASH2_DRAFT}"
@@ -996,21 +905,19 @@ impl Qwen4Dflash2Runtime {
             let label = format!("qwen4_dflash2_draft_k{steps}_c{}", usize::from(key.1));
             let s = Arc::clone(stream);
             let graph = capture_graph(&s, &label, || {
-                self.draft_forward(&s, linear, ops, embed, lm_head, lm_head_fp8, steps)
+                self.draft_forward(&s, linear, ops, fp8_scratch, embed, lm_head, steps)
             })
             .with_context(|| format!("capturing {label}"))?;
             self.draft_graphs.insert(key, graph);
         }
         self.draft_graphs.launch(&key)?;
+        Ok(())
+    }
 
-        let mut raw = [0i32; MAX_QWEN4_DFLASH2_DRAFT];
-        stream.memcpy_dtoh(&self.draft_ids.slice(..steps), &mut raw[..steps])?;
-        stream.synchronize()?;
-        let mut out = [0u32; MAX_QWEN4_DFLASH2_DRAFT];
-        for (dst, &src) in out.iter_mut().zip(&raw[..steps]) {
-            *dst = u32::try_from(src)?;
-        }
-        Ok(out)
+    /// Device buffer holding the `i32` draft token IDs produced by [`Self::draft_round_async`].
+    #[must_use]
+    pub(crate) const fn draft_ids(&self) -> &CudaSlice<i32> {
+        &self.draft_ids
     }
 
     #[expect(
@@ -1023,9 +930,9 @@ impl Qwen4Dflash2Runtime {
         stream: &Arc<CudaStream>,
         linear: &DenseLinear,
         ops: &Qwen4Ops,
+        fp8_scratch: &mut Fp8Rows,
         embed: &HostMapped<bf16>,
-        lm_head: Option<&CudaSlice<bf16>>,
-        lm_head_fp8: Option<&Qwen4Fp8Matrix>,
+        lm_head: &Qwen4DenseMatrix,
         steps: usize,
     ) -> anyhow::Result<()> {
         let w = &self.weights;
@@ -1033,9 +940,6 @@ impl Qwen4Dflash2Runtime {
         let inter = w.intermediate_size;
         let q_heads = w.num_attention_heads;
         let kv_heads = w.num_key_value_heads;
-        let q_dim = q_heads * w.head_dim;
-        let kv_dim = kv_heads * w.head_dim;
-        let conv_coeffs = 2 * DFLASH2_CONV_TAPS * (h / DFLASH2_CONV_GROUP);
         let vocab = w.vocab_size;
         let ring_slots = w.ring_slots();
         let eps = w.rms_norm_eps;
@@ -1083,18 +987,21 @@ impl Qwen4Dflash2Runtime {
             let lw = &w.layers[l];
 
             // Attention input conv (side 0)
-            dflash2_proj(
-                linear,
-                ops,
-                stream,
-                lw.attention_conv.kernel_projection.as_ref(),
-                lw.attention_conv.kernel_projection_fp8.as_ref(),
-                &self.h,
-                &mut self.conv_coef_attn,
-                DFLASH2_BLOCK,
-                conv_coeffs,
-                h,
-            )?;
+            {
+                let x_in = self.h.slice(..);
+                let mut coef_out = self.conv_coef_attn.slice_mut(..);
+                linear.run(
+                    stream,
+                    ops,
+                    &mut [DenseProj::new(
+                        &lw.attention_conv.kernel_projection,
+                        &x_in,
+                        &mut coef_out,
+                    )],
+                    DFLASH2_BLOCK,
+                    fp8_scratch,
+                )?;
+            }
             ops.dflash2_conv(
                 stream,
                 &self.h,
@@ -1107,52 +1014,22 @@ impl Qwen4Dflash2Runtime {
                 DFLASH2_CONV_GROUP,
             )?;
 
-            // Q, K, V projections
-            if let Some(fp8) = &lw.fp8 {
-                ops.gemv_fp8_rows(
-                    stream,
-                    &fp8.q.q,
-                    &fp8.q.scale,
-                    &self.conv_in,
-                    &mut self.q,
-                    DFLASH2_BLOCK,
-                    q_dim,
-                    h,
-                )?;
-                ops.gemv_fp8_rows(
-                    stream,
-                    &fp8.k.q,
-                    &fp8.k.scale,
-                    &self.conv_in,
-                    &mut self.k,
-                    DFLASH2_BLOCK,
-                    kv_dim,
-                    h,
-                )?;
-                ops.gemv_fp8_rows(
-                    stream,
-                    &fp8.v.q,
-                    &fp8.v.scale,
-                    &self.conv_in,
-                    &mut self.v,
-                    DFLASH2_BLOCK,
-                    kv_dim,
-                    h,
-                )?;
-            } else {
-                let q_proj = lw.q_proj.as_ref().context("DFlash 2 q_proj missing")?;
+            // Q, K, V projections (batched into 1 LinearRows launch for both BF16 and FP8)
+            {
                 let x_in = self.conv_in.slice(..);
                 let mut q_out = self.q.slice_mut(..);
                 let mut k_out = self.k.slice_mut(..);
                 let mut v_out = self.v.slice_mut(..);
-                linear.gemm_bf16(
+                linear.run(
                     stream,
+                    ops,
                     &mut [
-                        Bf16Proj::new(q_proj, &x_in, &mut q_out),
-                        Bf16Proj::new(&lw.k_proj, &x_in, &mut k_out),
-                        Bf16Proj::new(&lw.v_proj, &x_in, &mut v_out),
+                        DenseProj::new(&lw.q_proj, &x_in, &mut q_out),
+                        DenseProj::new(&lw.k_proj, &x_in, &mut k_out),
+                        DenseProj::new(&lw.v_proj, &x_in, &mut v_out),
                     ],
                     DFLASH2_BLOCK,
+                    fp8_scratch,
                 )?;
             }
 
@@ -1192,18 +1069,17 @@ impl Qwen4Dflash2Runtime {
             )?;
 
             // Output projection
-            dflash2_proj(
-                linear,
-                ops,
-                stream,
-                lw.o_proj.as_ref(),
-                lw.fp8.as_ref().map(|f| &f.o),
-                &self.attn,
-                &mut self.o,
-                DFLASH2_BLOCK,
-                h,
-                q_dim,
-            )?;
+            {
+                let x_in = self.attn.slice(..);
+                let mut o_out = self.o.slice_mut(..);
+                linear.run(
+                    stream,
+                    ops,
+                    &mut [DenseProj::new(&lw.o_proj, &x_in, &mut o_out)],
+                    DFLASH2_BLOCK,
+                    fp8_scratch,
+                )?;
+            }
 
             // Attention output conv (side 1) + residual add + post_attention_layernorm
             ops.dflash2_conv_add_rms_norm(
@@ -1221,18 +1097,21 @@ impl Qwen4Dflash2Runtime {
             )?;
 
             // MLP input conv (side 0)
-            dflash2_proj(
-                linear,
-                ops,
-                stream,
-                lw.mlp_conv.kernel_projection.as_ref(),
-                lw.mlp_conv.kernel_projection_fp8.as_ref(),
-                &self.h,
-                &mut self.conv_coef_mlp,
-                DFLASH2_BLOCK,
-                conv_coeffs,
-                h,
-            )?;
+            {
+                let x_in = self.h.slice(..);
+                let mut coef_out = self.conv_coef_mlp.slice_mut(..);
+                linear.run(
+                    stream,
+                    ops,
+                    &mut [DenseProj::new(
+                        &lw.mlp_conv.kernel_projection,
+                        &x_in,
+                        &mut coef_out,
+                    )],
+                    DFLASH2_BLOCK,
+                    fp8_scratch,
+                )?;
+            }
             ops.dflash2_conv(
                 stream,
                 &self.h,
@@ -1245,44 +1124,20 @@ impl Qwen4Dflash2Runtime {
                 DFLASH2_CONV_GROUP,
             )?;
 
-            // MLP gate + up
-            if let Some(fp8) = &lw.fp8 {
-                ops.gemv_fp8_rows(
-                    stream,
-                    &fp8.gate.q,
-                    &fp8.gate.scale,
-                    &self.conv_in,
-                    &mut self.gate,
-                    DFLASH2_BLOCK,
-                    inter,
-                    h,
-                )?;
-                ops.gemv_fp8_rows(
-                    stream,
-                    &fp8.up.q,
-                    &fp8.up.scale,
-                    &self.conv_in,
-                    &mut self.up,
-                    DFLASH2_BLOCK,
-                    inter,
-                    h,
-                )?;
-            } else {
-                let gate_proj = lw
-                    .gate_proj
-                    .as_ref()
-                    .context("DFlash 2 gate_proj missing")?;
-                let up_proj = lw.up_proj.as_ref().context("DFlash 2 up_proj missing")?;
+            // MLP gate + up (batched into 1 LinearRows launch for both BF16 and FP8)
+            {
                 let x_in = self.conv_in.slice(..);
                 let mut gate_out = self.gate.slice_mut(..);
                 let mut up_out = self.up.slice_mut(..);
-                linear.gemm_bf16(
+                linear.run(
                     stream,
+                    ops,
                     &mut [
-                        Bf16Proj::new(gate_proj, &x_in, &mut gate_out),
-                        Bf16Proj::new(up_proj, &x_in, &mut up_out),
+                        DenseProj::new(&lw.gate_proj, &x_in, &mut gate_out),
+                        DenseProj::new(&lw.up_proj, &x_in, &mut up_out),
                     ],
                     DFLASH2_BLOCK,
+                    fp8_scratch,
                 )?;
             }
             ops.swiglu(
@@ -1292,18 +1147,17 @@ impl Qwen4Dflash2Runtime {
                 &mut self.act,
                 DFLASH2_BLOCK * inter,
             )?;
-            dflash2_proj(
-                linear,
-                ops,
-                stream,
-                lw.down_proj.as_ref(),
-                lw.fp8.as_ref().map(|f| &f.down),
-                &self.act,
-                &mut self.mlp,
-                DFLASH2_BLOCK,
-                h,
-                inter,
-            )?;
+            {
+                let x_in = self.act.slice(..);
+                let mut mlp_out = self.mlp.slice_mut(..);
+                linear.run(
+                    stream,
+                    ops,
+                    &mut [DenseProj::new(&lw.down_proj, &x_in, &mut mlp_out)],
+                    DFLASH2_BLOCK,
+                    fp8_scratch,
+                )?;
+            }
         }
 
         // 3. Final layer MLP output conv (side 1) + residual add + final norm -> `y`.
@@ -1321,21 +1175,44 @@ impl Qwen4Dflash2Runtime {
             eps,
         )?;
 
-        // 4. Target LM head on block rows `1..1 + steps` -> top-16 candidates per step.
+        // 4. Target LM head + selector hidden projection on block rows `1..1 + steps`.
+        // Batch both when they share format (both BF16 or both FP8) to read `y_draft` once.
         let y_draft = self.y.slice(h..(steps + 1) * h);
-        let mut logits_out = self.draft_logits.slice_mut(..steps * vocab);
-        dflash2_proj(
-            linear,
-            ops,
-            stream,
-            lm_head,
-            lm_head_fp8,
-            &y_draft,
-            &mut logits_out,
-            steps,
-            vocab,
-            h,
-        )?;
+        {
+            let mut logits_out = self.draft_logits.slice_mut(..steps * vocab);
+            let mut hp_out = self.hp.slice_mut(..steps * DFLASH2_SELECTOR_RANK);
+            if lm_head.is_fp8() == w.selector_hidden_proj.is_fp8() {
+                linear.run(
+                    stream,
+                    ops,
+                    &mut [
+                        DenseProj::new(lm_head, &y_draft, &mut logits_out),
+                        DenseProj::new(&w.selector_hidden_proj, &y_draft, &mut hp_out),
+                    ],
+                    steps,
+                    fp8_scratch,
+                )?;
+            } else {
+                linear.run(
+                    stream,
+                    ops,
+                    &mut [DenseProj::new(lm_head, &y_draft, &mut logits_out)],
+                    steps,
+                    fp8_scratch,
+                )?;
+                linear.run(
+                    stream,
+                    ops,
+                    &mut [DenseProj::new(
+                        &w.selector_hidden_proj,
+                        &y_draft,
+                        &mut hp_out,
+                    )],
+                    steps,
+                    fp8_scratch,
+                )?;
+            }
+        }
         self.draft_kernels.topk(
             stream,
             &self.draft_logits.slice(..steps * vocab),
@@ -1349,19 +1226,7 @@ impl Qwen4Dflash2Runtime {
             &mut self.cand,
         )?;
 
-        // 5. Selector hidden projection + greedy/coupled walk (`softcap = 0.0`).
-        dflash2_proj(
-            linear,
-            ops,
-            stream,
-            w.selector_hidden_proj.as_ref(),
-            w.selector_hidden_proj_fp8.as_ref(),
-            &y_draft,
-            &mut self.hp.slice_mut(..steps * DFLASH2_SELECTOR_RANK),
-            steps,
-            DFLASH2_SELECTOR_RANK,
-            h,
-        )?;
+        // 5. Selector greedy/coupled walk (`softcap = 0.0`).
         self.draft_kernels.select(
             stream,
             &self.cand,

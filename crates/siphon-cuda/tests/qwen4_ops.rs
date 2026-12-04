@@ -140,6 +140,95 @@ fn rms_norm_1p_and_hc_ops_match_cpu() -> anyhow::Result<()> {
         "hc_mix max diff {}",
         max_abs_diff(&mixed_gpu, &mixed_cpu)
     );
+
+    // Test fused hc_down_fp8_rows for rows = 1 and rows = 8
+    // (both with and without block_inject) against CPU F32 reference + row-invariance.
+    let lr = 256;
+    let down_bf_h = bf16_vec(lr * hc_h, &mut rng, 0.1);
+    let inj_w_h = bf16_vec(hc * hc_h, &mut rng, 0.1);
+    let down_bf_d = s.clone_htod(&down_bf_h)?;
+    let inj_w_d = s.clone_htod(&inj_w_h)?;
+    let mut down_q_d = s.alloc_zeros::<u8>(lr * hc_h)?;
+    let mut down_s_d = s.alloc_zeros::<f32>(lr)?;
+    ops.quantize_fp8_rows(s, &down_bf_d, &mut down_q_d, &mut down_s_d, lr, hc_h)?;
+    let down_q_h = s.clone_dtoh(&down_q_d)?;
+    let down_s_h = s.clone_dtoh(&down_s_d)?;
+
+    let hn8_h = bf16_vec(8 * hc_h, &mut rng, 0.5);
+    let hn8_d = s.clone_htod(&hn8_h)?;
+
+    let mut down_fp8_8_d = s.alloc_zeros::<bf16>(8 * lr)?;
+    let mut inj_fp8_8_d = s.alloc_zeros::<f32>(8 * hc)?;
+    ops.hc_down_fp8_rows(
+        s,
+        &down_q_d,
+        &down_s_d,
+        Some(&inj_w_d),
+        &hn8_d,
+        &mut down_fp8_8_d,
+        Some(&mut inj_fp8_8_d),
+        8,
+        lr,
+        hc,
+        hc_h,
+    )?;
+    let down_fp8_8_gpu = s.clone_dtoh(&down_fp8_8_d)?;
+    let inj_fp8_8_gpu = s.clone_dtoh(&inj_fp8_8_d)?;
+
+    // Row-invariance check: rows == 1 (without inject) must be bit-identical to row 0 of rows == 8.
+    let mut down_fp8_1_d = s.alloc_zeros::<bf16>(lr)?;
+    ops.hc_down_fp8_rows(
+        s,
+        &down_q_d,
+        &down_s_d,
+        None,
+        &hn8_d.slice(..hc_h),
+        &mut down_fp8_1_d,
+        None,
+        1,
+        lr,
+        hc,
+        hc_h,
+    )?;
+    let down_fp8_1_gpu = s.clone_dtoh(&down_fp8_1_d)?;
+    assert_eq!(
+        down_fp8_1_gpu,
+        &down_fp8_8_gpu[..lr],
+        "hc_down_fp8_rows must be bit-exact row-invariant between rows=1 and rows=8"
+    );
+
+    // CPU reference check for row 0 and row 7.
+    let inv_hc = 1.0f32 / (hc as f32);
+    for r in [0usize, 7] {
+        let mut ref_fp8 = vec![bf16::ZERO; lr];
+        for o in 0..lr {
+            let mut acc_fp8 = 0.0f32;
+            for k in 0..hc_h {
+                let x = hn8_h[r * hc_h + k].to_f32();
+                acc_fp8 += x * e4m3_decode(down_q_h[o * hc_h + k]);
+            }
+            let v_fp8 = bf16::from_f32(acc_fp8 * down_s_h[o]).to_f32();
+            ref_fp8[o] = bf16::from_f32(silu(v_fp8 * inv_hc));
+        }
+        assert!(
+            max_abs_diff(&down_fp8_8_gpu[r * lr..(r + 1) * lr], &ref_fp8) <= 3e-2,
+            "hc_down_fp8_rows row {r} diff {}",
+            max_abs_diff(&down_fp8_8_gpu[r * lr..(r + 1) * lr], &ref_fp8)
+        );
+        for c in 0..hc {
+            let mut acc = 0.0f32;
+            for k in 0..hc_h {
+                acc += hn8_h[r * hc_h + k].to_f32() * inj_w_h[c * hc_h + k].to_f32();
+            }
+            let v = bf16::from_f32(acc).to_f32();
+            let expected = 2.0 * sigmoid(v * inv_hc);
+            assert!(
+                (inj_fp8_8_gpu[r * hc + c] - expected).abs() <= 5e-3,
+                "hc_down_fp8_rows inj row {r} c {c}: {} vs {expected}",
+                inj_fp8_8_gpu[r * hc + c]
+            );
+        }
+    }
     Ok(())
 }
 
@@ -2780,7 +2869,7 @@ fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> 
     let scale_dim = num_kv_heads * (head_dim / 32);
     let idx_dim = 5 * 128usize;
     let group_budget = 8usize;
-    let seq_len = 60usize; // 15 complete groups (> group_budget=8, exercises sparse mode)
+    let seq_len = 72usize; // 18 complete groups (> group_budget=8, exercises sparse mode + GQA-8)
     let max_groups = seq_len.div_ceil(4);
     let eps = 1e-6f32;
     let rope_theta = 10_000_000.0f32;
@@ -2962,8 +3051,10 @@ fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> 
         "HostMapped FP8 KV output must be bit-exact with GPU FP8 KV output"
     );
 
-    // 2b. Staged GPU-L2 HostMapped FP8 KV across all 60 rows (dense + boundary + sparse tiles)
-    let mut host_stage = QsaHostStage::new(s, num_kv_heads, head_dim)?;
+    // 2b. Staged GPU-L2 HostMapped FP8 KV across all 72 rows (GQA-8 single-pass),
+    // plus sparse-tail slices exercising wide epoch-stamped dedup + GQA-4 (32 rows)
+    // and stateless SMEM dedup + decode staged attention (4 rows).
+    let mut host_stage = QsaHostStage::new(s, num_kv_heads, head_dim, seq_len, max_groups)?;
     let mut out_fp8_staged_d = s.alloc_zeros::<bf16>(seq_len * q_dim)?;
     ops.qsa_attention_fp8_host_staged(
         s,
@@ -2977,6 +3068,7 @@ fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> 
         &mut host_stage,
         &mut out_fp8_staged_d,
         &pos0_d,
+        Some(0),
         seq_len,
         num_q_heads,
         num_kv_heads,
@@ -2988,6 +3080,70 @@ fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> 
         out_fp8_gpu, out_fp8_staged,
         "Staged HostMapped FP8 KV output must be bit-exact with GPU FP8 KV output"
     );
+
+    // 2c. Sparse-tail 32-row slice (pos = 40..72 -> 10..18 groups > budget=8):
+    // exercises wide epoch-stamped dedup + GQA-4 staged attention.
+    let tail32_start = 40usize;
+    let tail32_rows = seq_len - tail32_start;
+    let tail32_pos_d = s.clone_htod(&[i32::try_from(tail32_start)?])?;
+    let mut out_tail32_d = s.alloc_zeros::<bf16>(tail32_rows * q_dim)?;
+    ops.qsa_attention_fp8_host_staged(
+        s,
+        &q_fp8_d.slice(tail32_start * q_dim..seq_len * q_dim),
+        &gate_fp8_d.slice(tail32_start * q_dim..seq_len * q_dim),
+        k_q_host.slice(),
+        k_s_host.slice(),
+        v_q_host.slice(),
+        v_s_host.slice(),
+        &sel_d.slice(tail32_start * group_budget..seq_len * group_budget),
+        &mut host_stage,
+        &mut out_tail32_d,
+        &tail32_pos_d,
+        None,
+        tail32_rows,
+        num_q_heads,
+        num_kv_heads,
+        group_budget,
+        false,
+    )?;
+    let out_tail32 = s.clone_dtoh(&out_tail32_d)?;
+    let diff_gqa4 = max_abs_diff(&out_fp8_gpu[tail32_start * q_dim..], &out_tail32);
+    assert!(
+        diff_gqa4 <= 2e-2,
+        "GQA-4 wide-dedup staged FP8 max diff vs GQA-8 too high: {diff_gqa4}"
+    );
+
+    // 2d. Sparse-tail 4-row slice (pos = 68..72): exercises SMEM dedup + decode staged attention.
+    let tail4_start = 68usize;
+    let tail4_rows = seq_len - tail4_start;
+    let tail4_pos_d = s.clone_htod(&[i32::try_from(tail4_start)?])?;
+    let mut out_tail4_d = s.alloc_zeros::<bf16>(tail4_rows * q_dim)?;
+    ops.qsa_attention_fp8_host_staged(
+        s,
+        &q_fp8_d.slice(tail4_start * q_dim..seq_len * q_dim),
+        &gate_fp8_d.slice(tail4_start * q_dim..seq_len * q_dim),
+        k_q_host.slice(),
+        k_s_host.slice(),
+        v_q_host.slice(),
+        v_s_host.slice(),
+        &sel_d.slice(tail4_start * group_budget..seq_len * group_budget),
+        &mut host_stage,
+        &mut out_tail4_d,
+        &tail4_pos_d,
+        None,
+        tail4_rows,
+        num_q_heads,
+        num_kv_heads,
+        group_budget,
+        false,
+    )?;
+    let out_tail4 = s.clone_dtoh(&out_tail4_d)?;
+    let diff_dec = max_abs_diff(&out_fp8_gpu[tail4_start * q_dim..], &out_tail4);
+    assert!(
+        diff_dec <= 2e-2,
+        "SMEM-dedup decode staged FP8 max diff vs GQA-8 too high: {diff_dec}"
+    );
+
     let diff = max_abs_diff(&out_bf16, &out_fp8_gpu);
     assert!(
         diff <= 5e-2,

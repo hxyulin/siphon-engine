@@ -473,6 +473,128 @@ extern "C" __global__ void qwen4_hc_silu_div(__nv_bfloat16* __restrict__ down,
     }
 }
 
+namespace {
+
+template <int R>
+__device__ __forceinline__ void hc_down_fp8_rows_impl(
+    const uint8_t* __restrict__ down_q, const float* __restrict__ down_s,
+    const __nv_bfloat16* __restrict__ inject_w, const __nv_bfloat16* __restrict__ hn,
+    __nv_bfloat16* __restrict__ down_out, float* __restrict__ inj_w_out, int lr, int hc_count,
+    int hc_h, float (&s_red)[8][8]) {
+    pdl_trigger();
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const bool is_inj = row >= lr;
+    if (is_inj && (inject_w == nullptr || (row - lr) >= hc_count)) return;
+
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+
+    const int k_vec8 = hc_h >> 3;
+    const uint4* hn_v4 = reinterpret_cast<const uint4*>(hn);
+
+    if (is_inj) {
+        const uint4* w_v4 =
+            reinterpret_cast<const uint4*>(inject_w + static_cast<uint64_t>(row - lr) * hc_h);
+        for (int v = tid; v < k_vec8; v += 256) {
+            const uint4 wv = load_weight_u4(w_v4 + v);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint4 xv = __ldg(&hn_v4[static_cast<uint64_t>(r) * k_vec8 + v]);
+                acc[r] = dot8_bf16_u4(xv, wv, acc[r]);
+            }
+        }
+    } else {
+        const int k_vec16 = hc_h >> 4;
+        const uint4* w_v4 =
+            reinterpret_cast<const uint4*>(down_q + static_cast<uint64_t>(row) * hc_h);
+        for (int v = tid; v < k_vec16; v += 256) {
+            const uint4 wv = load_weight_u4(w_v4 + v);
+            const float2 w00 = e4m3x2_to_float2(wv.x & 0xffffu);
+            const float2 w01 = e4m3x2_to_float2(wv.x >> 16);
+            const float2 w10 = e4m3x2_to_float2(wv.y & 0xffffu);
+            const float2 w11 = e4m3x2_to_float2(wv.y >> 16);
+            const float2 w20 = e4m3x2_to_float2(wv.z & 0xffffu);
+            const float2 w21 = e4m3x2_to_float2(wv.z >> 16);
+            const float2 w30 = e4m3x2_to_float2(wv.w & 0xffffu);
+            const float2 w31 = e4m3x2_to_float2(wv.w >> 16);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint64_t xoff = static_cast<uint64_t>(r) * k_vec8 + static_cast<uint64_t>(v) * 2;
+                const uint4 xa = __ldg(&hn_v4[xoff]);
+                const uint4 xb = __ldg(&hn_v4[xoff + 1]);
+                float a = acc[r];
+                a = fmaf(bf16_lo(xa.x), w00.x, a);
+                a = fmaf(bf16_hi(xa.x), w00.y, a);
+                a = fmaf(bf16_lo(xa.y), w01.x, a);
+                a = fmaf(bf16_hi(xa.y), w01.y, a);
+                a = fmaf(bf16_lo(xa.z), w10.x, a);
+                a = fmaf(bf16_hi(xa.z), w10.y, a);
+                a = fmaf(bf16_lo(xa.w), w11.x, a);
+                a = fmaf(bf16_hi(xa.w), w11.y, a);
+                a = fmaf(bf16_lo(xb.x), w20.x, a);
+                a = fmaf(bf16_hi(xb.x), w20.y, a);
+                a = fmaf(bf16_lo(xb.y), w21.x, a);
+                a = fmaf(bf16_hi(xb.y), w21.y, a);
+                a = fmaf(bf16_lo(xb.z), w30.x, a);
+                a = fmaf(bf16_hi(xb.z), w30.y, a);
+                a = fmaf(bf16_lo(xb.w), w31.x, a);
+                a = fmaf(bf16_hi(xb.w), w31.y, a);
+                acc[r] = a;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float ws = warp_sum(acc[r]);
+        if (lane == 0) s_red[r][warp] = ws;
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < R) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += s_red[lane][w];
+        const float inv_hc = 1.0f / static_cast<float>(hc_count);
+        if (is_inj) {
+            const float v = bf16_to_f32(f32_to_bf16(sum));
+            inj_w_out[lane * hc_count + (row - lr)] = 2.0f * sigmoidf_fast(v * inv_hc);
+        } else {
+            const float v = bf16_to_f32(f32_to_bf16(sum * down_s[row]));
+            down_out[lane * lr + row] = f32_to_bf16(siluf(v * inv_hc));
+        }
+    }
+}
+
+}  // namespace
+
+// Fused HC down projection (FP8 `[lr, hc_h]`) + optional BF16 `block_inject` (`[hc_count, hc_h]`)
+// + `hc_silu_div` for small batches (`rows` in 1..=8).
+// Launches `lr + hc_count` (= 260) CTAs of 256 threads at 3 CTAs/SM (66 regs, 256 B SMEM).
+// Grid: lr + (inject_w ? hc_count : 0), Block: 256.
+extern "C" __global__ void qwen4_hc_down_fp8_rows(
+    const uint8_t* __restrict__ down_q, const float* __restrict__ down_s,
+    const __nv_bfloat16* __restrict__ inject_w, const __nv_bfloat16* __restrict__ hn,
+    __nv_bfloat16* __restrict__ down_out, float* __restrict__ inj_w_out, int rows, int lr,
+    int hc_count, int hc_h) {
+    __shared__ float s_red[8][8];
+    switch (rows) {
+        case 1: hc_down_fp8_rows_impl<1>(down_q, down_s, inject_w, hn, down_out, inj_w_out, lr, hc_count, hc_h, s_red); break;
+        case 2: hc_down_fp8_rows_impl<2>(down_q, down_s, inject_w, hn, down_out, inj_w_out, lr, hc_count, hc_h, s_red); break;
+        case 3: hc_down_fp8_rows_impl<3>(down_q, down_s, inject_w, hn, down_out, inj_w_out, lr, hc_count, hc_h, s_red); break;
+        case 4: hc_down_fp8_rows_impl<4>(down_q, down_s, inject_w, hn, down_out, inj_w_out, lr, hc_count, hc_h, s_red); break;
+        case 5: hc_down_fp8_rows_impl<5>(down_q, down_s, inject_w, hn, down_out, inj_w_out, lr, hc_count, hc_h, s_red); break;
+        case 6: hc_down_fp8_rows_impl<6>(down_q, down_s, inject_w, hn, down_out, inj_w_out, lr, hc_count, hc_h, s_red); break;
+        case 7: hc_down_fp8_rows_impl<7>(down_q, down_s, inject_w, hn, down_out, inj_w_out, lr, hc_count, hc_h, s_red); break;
+        case 8: hc_down_fp8_rows_impl<8>(down_q, down_s, inject_w, hn, down_out, inj_w_out, lr, hc_count, hc_h, s_red); break;
+        default: break;
+    }
+}
+
 // Fuses `sigmoid(up)` and mean across `hc_count` streams:
 // `mixed[r, d] = bf16(mean_{s=0..hc_count-1}(sigmoid(up[r, s, d]) * hyper_normed[r, s, d]))`.
 // Vectorized `uint4` (8 dims/thread) when `hidden % 8 == 0`.
@@ -2015,6 +2137,45 @@ extern "C" __global__ void qwen4_qsa_stage_dedup_groups(
     if (tid == 0) num_unique_out[0] = s_count;
 }
 
+// Wide lock-free epoch-stamped group deduplication for prefill (`rows` up to 256, `rows * 512`
+// up to 131,072 entries). Uses `epoch_stamp[max_groups]` + `group_to_slot[max_groups]` in device
+// memory so there is no 48 KiB SMEM hash-table limit and no per-tile memset.
+// Grid: 1, Block: 1024.
+extern "C" __global__ __launch_bounds__(1024, 1) void qwen4_qsa_stage_dedup_groups_wide(
+    const int32_t* __restrict__ selected_groups, int32_t* __restrict__ unique_groups,
+    int32_t* __restrict__ remapped_sel, int32_t* __restrict__ num_unique_out,
+    uint32_t* __restrict__ epoch_stamp, int32_t* __restrict__ group_to_slot,
+    const int32_t* __restrict__ start_pos_ptr, int row_offset, int rows, int group_budget,
+    uint32_t epoch) {
+    const int tid = threadIdx.x;
+    const int start_pos = start_pos_ptr[0] + row_offset;
+    const int min_complete = (start_pos + 1) >> 2;
+    if (min_complete <= group_budget) {
+        if (tid == 0) num_unique_out[0] = 0;
+        return;
+    }
+
+    __shared__ int32_t s_count;
+    if (tid == 0) s_count = 0;
+    __syncthreads();
+
+    const int total = rows * group_budget;
+    for (int idx = tid; idx < total; idx += 1024) {
+        const int g = selected_groups[idx];
+        if (atomicExch(&epoch_stamp[g], epoch) != epoch) {
+            const int u = atomicAdd(&s_count, 1);
+            unique_groups[u] = g;
+            group_to_slot[g] = u;
+        }
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < total; idx += 1024) {
+        remapped_sel[idx] = group_to_slot[selected_groups[idx]];
+    }
+    if (tid == 0) num_unique_out[0] = s_count;
+}
+
 // Copies active FP8-g32 K/V tokens from `HostMapped` pinned host RAM into a small reusable GPU
 // staging buffer so `qwen4_qsa_attention_fp8_staged` hits GPU L2 across all Q heads and rows.
 // Requires `num_kv_heads == 2, head_dim == 256` (512 B = 32 uint4 per token; 32 B = 2 uint4 scales).
@@ -2212,6 +2373,202 @@ extern "C" __global__ void qwen4_qsa_attention_fp8_staged(
         (l_all > 0.0f ? (o_all / l_all) : 0.0f) * sigmoidf_fast(bf16_to_f32(gate[q_off]));
     attn_out[q_off] = f32_to_bf16(out_val);
     pdl_trigger();
+}
+
+namespace {
+
+template <int kGqaHeads>
+__device__ __forceinline__ void qsa_attention_fp8_gqa_impl(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ gate,
+    const uint8_t* __restrict__ k_q_buf, const __nv_bfloat16* __restrict__ k_s_buf,
+    const uint8_t* __restrict__ v_q_buf, const __nv_bfloat16* __restrict__ v_s_buf,
+    const int32_t* __restrict__ selected_groups, const int32_t* __restrict__ remapped_sel,
+    const int32_t* __restrict__ num_unique_dev, __nv_bfloat16* __restrict__ attn_out,
+    const int32_t* __restrict__ start_pos_ptr, int row_offset, int rows, int num_q_heads,
+    int num_kv_heads, int group_budget) {
+    constexpr int kHeadDim = 256;
+    constexpr float kScale = 0.0625f;  // 1 / sqrt(256)
+    const int r = static_cast<int>(blockIdx.x);
+    const int q_group = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    if (r >= rows) return;
+
+    const int q_per_kv = num_q_heads / num_kv_heads;
+    const int groups_per_kv = q_per_kv / kGqaHeads;
+    const int kh = q_group / groups_per_kv;
+    const int qh = q_group * kGqaHeads + warp;
+    if (qh >= num_q_heads) return;
+
+    const int start_pos = start_pos_ptr[0] + row_offset;
+    const int min_complete = (start_pos + 1) >> 2;
+    const bool staged_sparse = (num_unique_dev != nullptr) && (min_complete > group_budget);
+    const int pos = start_pos + r;
+    const int num_complete = (pos + 1) >> 2;
+    const bool sparse = num_complete > group_budget;
+    const int total_keys = sparse ? (group_budget * 4 + ((pos + 1) & 3)) : (pos + 1);
+    const int32_t* sel =
+        sparse ? ((staged_sparse ? remapped_sel : selected_groups) +
+                  static_cast<uint64_t>(r) * group_budget)
+               : nullptr;
+    const int tail_stage_base =
+        staged_sparse ? (num_unique_dev[0] * 4 + (num_complete - min_complete) * 4)
+                      : (num_complete * 4);
+
+    const uint64_t q_row_base = (static_cast<uint64_t>(r) * num_q_heads + qh) * kHeadDim;
+    const uint4 q_vec = reinterpret_cast<const uint4*>(q + q_row_base)[lane];
+    const float q_r[8] = {
+        bf16_lo(q_vec.x) * kScale, bf16_hi(q_vec.x) * kScale,
+        bf16_lo(q_vec.y) * kScale, bf16_hi(q_vec.y) * kScale,
+        bf16_lo(q_vec.z) * kScale, bf16_hi(q_vec.z) * kScale,
+        bf16_lo(q_vec.w) * kScale, bf16_hi(q_vec.w) * kScale,
+    };
+
+    // Bank-conflict-free transposed SMEM tile: [token][elem_in_lane][lane].
+    __shared__ float s_k[kGqaHeads][8][32];
+    __shared__ float s_v[kGqaHeads][8][32];
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+    float o_r[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int base = 0; base < total_keys; base += kGqaHeads) {
+        const int idx = base + warp;
+        if (idx < total_keys) {
+            int k_pos;
+            if (!sparse) {
+                k_pos = idx;
+            } else if (idx < group_budget * 4) {
+                k_pos = sel[idx >> 2] * 4 + (idx & 3);
+            } else {
+                k_pos = tail_stage_base + (idx - group_budget * 4);
+            }
+            const uint64_t head_idx = static_cast<uint64_t>(k_pos) * num_kv_heads + kh;
+            const uint64_t kv_base = head_idx * kHeadDim;
+            const uint64_t s_off = head_idx * 8 + grp;
+
+            const uint2 kq = reinterpret_cast<const uint2*>(k_q_buf + kv_base)[lane];
+            const float ks = bf16_to_f32(k_s_buf[s_off]);
+            const float2 k0 = e4m3x2_to_float2(kq.x & 0xffffu);
+            const float2 k1 = e4m3x2_to_float2(kq.x >> 16);
+            const float2 k2 = e4m3x2_to_float2(kq.y & 0xffffu);
+            const float2 k3 = e4m3x2_to_float2(kq.y >> 16);
+            s_k[warp][0][lane] = k0.x * ks;
+            s_k[warp][1][lane] = k0.y * ks;
+            s_k[warp][2][lane] = k1.x * ks;
+            s_k[warp][3][lane] = k1.y * ks;
+            s_k[warp][4][lane] = k2.x * ks;
+            s_k[warp][5][lane] = k2.y * ks;
+            s_k[warp][6][lane] = k3.x * ks;
+            s_k[warp][7][lane] = k3.y * ks;
+
+            const uint2 vq = reinterpret_cast<const uint2*>(v_q_buf + kv_base)[lane];
+            const float vs = bf16_to_f32(v_s_buf[s_off]);
+            const float2 v0 = e4m3x2_to_float2(vq.x & 0xffffu);
+            const float2 v1 = e4m3x2_to_float2(vq.x >> 16);
+            const float2 v2 = e4m3x2_to_float2(vq.y & 0xffffu);
+            const float2 v3 = e4m3x2_to_float2(vq.y >> 16);
+            s_v[warp][0][lane] = v0.x * vs;
+            s_v[warp][1][lane] = v0.y * vs;
+            s_v[warp][2][lane] = v1.x * vs;
+            s_v[warp][3][lane] = v1.y * vs;
+            s_v[warp][4][lane] = v2.x * vs;
+            s_v[warp][5][lane] = v2.y * vs;
+            s_v[warp][6][lane] = v3.x * vs;
+            s_v[warp][7][lane] = v3.y * vs;
+        }
+        __syncthreads();
+
+        const int valid = min(kGqaHeads, total_keys - base);
+        float dots[kGqaHeads];
+        float m_new = m_i;
+#pragma unroll
+        for (int t = 0; t < kGqaHeads; ++t) {
+            if (t < valid) {
+                float dot = q_r[0] * s_k[t][0][lane];
+                dot = fmaf(q_r[1], s_k[t][1][lane], dot);
+                dot = fmaf(q_r[2], s_k[t][2][lane], dot);
+                dot = fmaf(q_r[3], s_k[t][3][lane], dot);
+                dot = fmaf(q_r[4], s_k[t][4][lane], dot);
+                dot = fmaf(q_r[5], s_k[t][5][lane], dot);
+                dot = fmaf(q_r[6], s_k[t][6][lane], dot);
+                dot = fmaf(q_r[7], s_k[t][7][lane], dot);
+                dot = warp_sum(dot);
+                dots[t] = dot;
+                m_new = fmaxf(m_new, dot);
+            }
+        }
+        const float alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - m_new);
+        l_i *= alpha;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o_r[j] *= alpha;
+#pragma unroll
+        for (int t = 0; t < kGqaHeads; ++t) {
+            if (t < valid) {
+                const float p = expf(dots[t] - m_new);
+                l_i += p;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    o_r[j] = fmaf(p, s_v[t][j][lane], o_r[j]);
+                }
+            }
+        }
+        m_i = m_new;
+        __syncthreads();
+    }
+
+    const float inv_l = l_i > 0.0f ? (1.0f / l_i) : 0.0f;
+    const uint4 g_vec = reinterpret_cast<const uint4*>(gate + q_row_base)[lane];
+    auto pack2 = [inv_l](float a, float b, uint32_t gpair) -> uint32_t {
+        const __nv_bfloat16 ba = f32_to_bf16((a * inv_l) * sigmoidf_fast(bf16_lo(gpair)));
+        const __nv_bfloat16 bb = f32_to_bf16((b * inv_l) * sigmoidf_fast(bf16_hi(gpair)));
+        const uint16_t ua = *reinterpret_cast<const uint16_t*>(&ba);
+        const uint16_t ub = *reinterpret_cast<const uint16_t*>(&bb);
+        return static_cast<uint32_t>(ua) | (static_cast<uint32_t>(ub) << 16);
+    };
+    uint4 out_vec;
+    out_vec.x = pack2(o_r[0], o_r[1], g_vec.x);
+    out_vec.y = pack2(o_r[2], o_r[3], g_vec.y);
+    out_vec.z = pack2(o_r[4], o_r[5], g_vec.z);
+    out_vec.w = pack2(o_r[6], o_r[7], g_vec.w);
+    reinterpret_cast<uint4*>(attn_out + q_row_base)[lane] = out_vec;
+    pdl_trigger();
+}
+
+}  // namespace
+
+// GQA-4 shared-KV FP8 QSA attention (4 Q-heads per CTA sharing dequantized K/V tiles in SMEM).
+// Works for both staged host KV (`num_unique_dev != nullptr`) and direct GPU FP8 KV (`nullptr`).
+// Grid: (rows, num_q_heads / 4), Block: 128.
+extern "C" __global__ __launch_bounds__(128) void qwen4_qsa_attention_fp8_staged_gqa4(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ gate,
+    const uint8_t* __restrict__ k_q_buf, const __nv_bfloat16* __restrict__ k_s_buf,
+    const uint8_t* __restrict__ v_q_buf, const __nv_bfloat16* __restrict__ v_s_buf,
+    const int32_t* __restrict__ selected_groups, const int32_t* __restrict__ remapped_sel,
+    const int32_t* __restrict__ num_unique_dev, __nv_bfloat16* __restrict__ attn_out,
+    const int32_t* __restrict__ start_pos_ptr, int row_offset, int rows, int num_q_heads,
+    int num_kv_heads, int group_budget) {
+    qsa_attention_fp8_gqa_impl<4>(q, gate, k_q_buf, k_s_buf, v_q_buf, v_s_buf, selected_groups,
+                                  remapped_sel, num_unique_dev, attn_out, start_pos_ptr, row_offset,
+                                  rows, num_q_heads, num_kv_heads, group_budget);
+}
+
+// GQA-8 shared-KV FP8 QSA attention (8 Q-heads per CTA sharing dequantized K/V tiles in SMEM).
+// Works for both staged host KV (`num_unique_dev != nullptr`) and direct GPU FP8 KV (`nullptr`).
+// Grid: (rows, num_q_heads / 8), Block: 256.
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention_fp8_staged_gqa8(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ gate,
+    const uint8_t* __restrict__ k_q_buf, const __nv_bfloat16* __restrict__ k_s_buf,
+    const uint8_t* __restrict__ v_q_buf, const __nv_bfloat16* __restrict__ v_s_buf,
+    const int32_t* __restrict__ selected_groups, const int32_t* __restrict__ remapped_sel,
+    const int32_t* __restrict__ num_unique_dev, __nv_bfloat16* __restrict__ attn_out,
+    const int32_t* __restrict__ start_pos_ptr, int row_offset, int rows, int num_q_heads,
+    int num_kv_heads, int group_budget) {
+    qsa_attention_fp8_gqa_impl<8>(q, gate, k_q_buf, k_s_buf, v_q_buf, v_s_buf, selected_groups,
+                                  remapped_sel, num_unique_dev, attn_out, start_pos_ptr, row_offset,
+                                  rows, num_q_heads, num_kv_heads, group_budget);
 }
 
 // ---------------------------------------------------------------------------
@@ -2612,6 +2969,24 @@ extern "C" __global__ void qwen4_experts_down_combine_nvfp4_rows(
         topk_weights + r * top_k, down_w, down_s, down_s2,
         shared_out + static_cast<uint64_t>(r) * hidden, shared_gate[r],
         out + static_cast<uint64_t>(r) * hidden, d, top_k, inter, hidden);
+}
+
+// Packs `verify_tokens = [root_token, draft_ids[0..k]]` and writes `pos_dev[0] = start_pos`
+// directly on GPU so DFlash 2 draft and target verify CUDA graphs run back-to-back with zero
+// mid-round CPU synchronization.
+// Grid: 1, Block: 32.
+extern "C" __global__ void qwen4_pack_verify_tokens(uint32_t root_token,
+                                                    const int32_t* __restrict__ draft_ids,
+                                                    uint32_t* __restrict__ verify_tokens,
+                                                    int32_t* __restrict__ pos_dev,
+                                                    int32_t start_pos, int k) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        verify_tokens[0] = root_token;
+        pos_dev[0] = start_pos;
+    } else if (tid <= k) {
+        verify_tokens[tid] = static_cast<uint32_t>(draft_ids[tid - 1]);
+    }
 }
 
 // Vectorized device argmax over `[vocab]` BF16 logits into `out_id[0]` (for greedy decode).

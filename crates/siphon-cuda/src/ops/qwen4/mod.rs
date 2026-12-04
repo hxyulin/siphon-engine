@@ -22,12 +22,12 @@ const GROUP_TILE_T: usize = 64;
 const GROUP_FP8_SMEM: usize = 3 * (128 * 64 + 64 * 64 * 2); // 49_152 B
 const GROUP_NVFP4_SMEM: usize = 3 * (128 * 32 + 64 * 64 * 2) + 2 * (128 * 8); // 38_912 B
 
-/// Reusable ~17 MiB GPU staging buffer for `HostMapped` FP8-g32 QSA KV caches.
+/// Reusable ~69 MiB GPU staging buffer for `HostMapped` FP8-g32 QSA KV caches.
 ///
-/// Because UVA system memory bypasses GPU L2, staging the active selected groups (at most
-/// `8 * 512 = 4096` groups = `16,384` tokens, typically `~550–700` unique groups) once into GPU
-/// VRAM lets all 16 GQA query heads and verify rows hit GPU L2 instead of multiplying PCIe reads
-/// by 64×–2048×.
+/// Because UVA system memory bypasses GPU L2, staging the active selected groups once into GPU
+/// VRAM lets all 16 GQA query heads and rows hit GPU L2 instead of multiplying PCIe reads.
+/// Supports both CUDA-graph-safe `<= 8`-row SMEM dedup (decode/verify) and wide epoch-stamped
+/// dedup (up to `256`-row prefill chunks below 64K context and `32`-row tiles at 64K–512K+).
 #[derive(Debug)]
 pub struct QsaHostStage {
     k_q: CudaSlice<u8>,
@@ -37,15 +37,20 @@ pub struct QsaHostStage {
     unique_groups: CudaSlice<i32>,
     remapped_sel: CudaSlice<i32>,
     num_unique_dev: CudaSlice<i32>,
+    epoch_stamp: CudaSlice<u32>,
+    group_to_slot: CudaSlice<i32>,
+    epoch: u32,
 }
 
 impl QsaHostStage {
-    /// Maximum unique groups staged per 8-row tile (`8 * 512`).
-    const MAX_STAGE_GROUPS: usize = 4096;
-    /// Maximum tokens in the staging buffer (`4096 * 4` group tokens + `16` tail tokens).
-    const MAX_STAGE_TOKENS: usize = Self::MAX_STAGE_GROUPS * 4 + 16;
+    /// Maximum unique groups staged per tile (`16,384` groups = `65,536` tokens = ~68 MiB KV).
+    /// Guarantees zero overflow for `32`-row sparse tiles at any context (`32 * 512 = 16,384`) and
+    /// whole-chunk single-pass staging up to 64K tokens (`65,536 / 4 = 16,384` total groups).
+    const MAX_STAGE_GROUPS: usize = 16_384;
+    /// Maximum tokens in the staging buffer (`16,384 * 4` group tokens + up to `1028` tail tokens).
+    const MAX_STAGE_TOKENS: usize = Self::MAX_STAGE_GROUPS * 4 + 1028;
 
-    /// Allocates the shared QSA host-KV staging buffer on `stream` (~17 MiB VRAM).
+    /// Allocates the shared QSA host-KV staging buffer on `stream` (~69 MiB VRAM).
     ///
     /// # Errors
     ///
@@ -54,17 +59,24 @@ impl QsaHostStage {
         stream: &Arc<CudaStream>,
         num_kv_heads: usize,
         head_dim: usize,
+        max_chunk: usize,
+        max_groups: usize,
     ) -> anyhow::Result<Self> {
         let kv_dim = num_kv_heads * head_dim;
         let scale_dim = num_kv_heads * (head_dim / 32);
+        let remapped_len = max_chunk.max(8) * 512;
+        let map_len = max_groups.max(1);
         Ok(Self {
             k_q: stream.alloc_zeros::<u8>(Self::MAX_STAGE_TOKENS * kv_dim)?,
             k_s: stream.alloc_zeros::<bf16>(Self::MAX_STAGE_TOKENS * scale_dim)?,
             v_q: stream.alloc_zeros::<u8>(Self::MAX_STAGE_TOKENS * kv_dim)?,
             v_s: stream.alloc_zeros::<bf16>(Self::MAX_STAGE_TOKENS * scale_dim)?,
             unique_groups: stream.alloc_zeros::<i32>(Self::MAX_STAGE_GROUPS)?,
-            remapped_sel: stream.alloc_zeros::<i32>(Self::MAX_STAGE_GROUPS)?,
+            remapped_sel: stream.alloc_zeros::<i32>(remapped_len)?,
             num_unique_dev: stream.alloc_zeros::<i32>(1)?,
+            epoch_stamp: stream.alloc_zeros::<u32>(map_len)?,
+            group_to_slot: stream.alloc_zeros::<i32>(map_len)?,
+            epoch: 0,
         })
     }
 }
@@ -124,6 +136,7 @@ pub struct Qwen4Ops {
     mtp_fuse_add: CudaFunction,
     rms_norm_1p: CudaFunction,
     hc_silu_div: CudaFunction,
+    hc_down_fp8_rows: CudaFunction,
     hc_mix: CudaFunction,
     hc_inject: CudaFunction,
     hc_inject_rms_norm_1p: CudaFunction,
@@ -153,8 +166,11 @@ pub struct Qwen4Ops {
     qsa_attention: CudaFunction,
     qsa_attention_fp8: CudaFunction,
     qsa_stage_dedup_groups: CudaFunction,
+    qsa_stage_dedup_groups_wide: CudaFunction,
     qsa_stage_kv_fp8: CudaFunction,
     qsa_attention_fp8_staged: CudaFunction,
+    qsa_attention_fp8_staged_gqa4: CudaFunction,
+    qsa_attention_fp8_staged_gqa8: CudaFunction,
     moe_router: CudaFunction,
     moe_router_256: CudaFunction,
     swiglu: CudaFunction,
@@ -162,6 +178,7 @@ pub struct Qwen4Ops {
     experts_down_combine_decode: CudaFunction,
     experts_gate_up_rows: CudaFunction,
     experts_down_combine_rows: CudaFunction,
+    pack_verify_tokens: CudaFunction,
     experts_gate_up_bf16_decode: CudaFunction,
     experts_down_combine_bf16_decode: CudaFunction,
     experts_gate_up_bf16_rows: CudaFunction,
@@ -207,6 +224,10 @@ impl Qwen4Ops {
         Self::load_with(ctx, &Cubins::default())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "resolves all Qwen 4 kernel symbols from embedded cubins in one constructor"
+    )]
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let module = cubins.load(ctx, "qwen4", cubin!("qwen4"))?;
         let experts_module = cubins.load(ctx, "qwen4_experts", cubin!("qwen4_experts"))?;
@@ -234,6 +255,7 @@ impl Qwen4Ops {
             mtp_fuse_add: get("qwen4_mtp_fuse_add")?,
             rms_norm_1p: get("qwen4_rms_norm_1p")?,
             hc_silu_div: get("qwen4_hc_silu_div")?,
+            hc_down_fp8_rows: get("qwen4_hc_down_fp8_rows")?,
             hc_mix: get("qwen4_hc_mix")?,
             hc_inject: get("qwen4_hc_inject")?,
             hc_inject_rms_norm_1p: get("qwen4_hc_inject_rms_norm_1p")?,
@@ -263,8 +285,11 @@ impl Qwen4Ops {
             qsa_attention: get("qwen4_qsa_attention")?,
             qsa_attention_fp8: get("qwen4_qsa_attention_fp8")?,
             qsa_stage_dedup_groups: get("qwen4_qsa_stage_dedup_groups")?,
+            qsa_stage_dedup_groups_wide: get("qwen4_qsa_stage_dedup_groups_wide")?,
             qsa_stage_kv_fp8: get("qwen4_qsa_stage_kv_fp8")?,
             qsa_attention_fp8_staged: get("qwen4_qsa_attention_fp8_staged")?,
+            qsa_attention_fp8_staged_gqa4: get("qwen4_qsa_attention_fp8_staged_gqa4")?,
+            qsa_attention_fp8_staged_gqa8: get("qwen4_qsa_attention_fp8_staged_gqa8")?,
             moe_router: get("qwen4_moe_router")?,
             moe_router_256: get("qwen4_moe_router_256")?,
             swiglu: get("qwen4_swiglu")?,
@@ -272,6 +297,7 @@ impl Qwen4Ops {
             experts_down_combine_decode: get("qwen4_experts_down_combine_nvfp4_decode")?,
             experts_gate_up_rows: get("qwen4_experts_gate_up_nvfp4_rows")?,
             experts_down_combine_rows: get("qwen4_experts_down_combine_nvfp4_rows")?,
+            pack_verify_tokens: get("qwen4_pack_verify_tokens")?,
             experts_gate_up_bf16_decode: get("qwen4_experts_gate_up_bf16_decode")?,
             experts_down_combine_bf16_decode: get("qwen4_experts_down_combine_bf16_decode")?,
             experts_gate_up_bf16_rows: get("qwen4_experts_gate_up_bf16_rows")?,
@@ -447,6 +473,84 @@ impl Qwen4Ops {
                 }
             }
             b.arg(&rows_i).arg(&lr_i).arg(&hc_i).launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Fused HC down projection (FP8 `[lr, hc_h]`) + optional BF16 `block_inject`
+    /// (`[hc_count, hc_h]`) + `hc_silu_div` for small batches (`rows` in `1..=8`).
+    ///
+    /// Launches `lr + (inject_w ? hc_count : 0)` CTAs of 256 threads so `k = 8192` saturates all
+    /// SMs while eliminating both `tiny_gemv_bf16_rows` and `hc_silu_div`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or the CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the fused CUDA kernel signature"
+    )]
+    pub fn hc_down_fp8_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        down_q: &impl DeviceIn<u8>,
+        down_s: &impl DeviceIn<f32>,
+        inject_w: Option<&CudaSlice<bf16>>,
+        hn: &impl DeviceIn<bf16>,
+        down_out: &mut impl DeviceOut<bf16>,
+        inj_w_out: Option<&mut CudaSlice<f32>>,
+        rows: usize,
+        lr: usize,
+        hc_count: usize,
+        hc_h: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            (1..=8).contains(&rows),
+            "hc_down_fp8_rows requires 1..=8 rows"
+        );
+        ensure!(
+            hc_h.is_multiple_of(16),
+            "hc_down_fp8_rows requires hc_h % 16 == 0"
+        );
+        let down_q = down_q.view();
+        let down_s = down_s.view();
+        let hn = hn.view();
+        let mut down_out = down_out.view_mut();
+        ensure!(down_q.len() >= lr * hc_h);
+        ensure!(down_s.len() >= lr);
+        ensure!(hn.len() >= rows * hc_h);
+        ensure!(down_out.len() >= rows * lr);
+        let has_inj = inject_w.is_some() && inj_w_out.is_some();
+        let grid_x = lr + if has_inj { hc_count } else { 0 };
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(grid_x)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let rows_i = i32::try_from(rows)?;
+        let lr_i = i32::try_from(lr)?;
+        let hc_i = i32::try_from(hc_count)?;
+        let width_i = i32::try_from(hc_h)?;
+        let null_ptr: u64 = 0;
+        // SAFETY: buffer shapes validated above; null pointers guarded in CUDA.
+        unsafe {
+            let mut b = stream.launch_builder(&self.hc_down_fp8_rows);
+            b.arg(&down_q).arg(&down_s);
+            match (inject_w, inj_w_out) {
+                (Some(iw), Some(io)) => {
+                    ensure!(iw.len() >= hc_count * hc_h);
+                    ensure!(io.len() >= rows * hc_count);
+                    b.arg(iw).arg(&hn).arg(&mut down_out).arg(io);
+                }
+                _ => {
+                    b.arg(&null_ptr).arg(&hn).arg(&mut down_out).arg(&null_ptr);
+                }
+            }
+            b.arg(&rows_i)
+                .arg(&lr_i)
+                .arg(&hc_i)
+                .arg(&width_i)
+                .launch(cfg)?;
         }
         Ok(())
     }
@@ -1356,45 +1460,99 @@ impl Qwen4Ops {
         let q = q.view();
         let gate = gate.view();
         let mut attn_out = attn_out.view_mut();
-        let cfg = LaunchConfig {
-            grid_dim: (u32::try_from(rows)?, u32::try_from(num_q_heads)?, 1),
-            block_dim: (BLOCK_256, 1, 1),
-            shared_mem_bytes: 0,
-        };
         let rows_i = i32::try_from(rows)?;
         let nq_i = i32::try_from(num_q_heads)?;
         let nkv_i = i32::try_from(num_kv_heads)?;
         let gb_i = i32::try_from(group_budget)?;
+        let zero_off_i = 0i32;
+        let null_ptr = 0u64;
         // SAFETY: FP8 KV caches are sized for capacity >= pos + rows.
         unsafe {
-            stream
-                .launch_builder(&self.qsa_attention_fp8)
-                .arg(&q)
-                .arg(&gate)
-                .arg(k_quant)
-                .arg(k_scales)
-                .arg(v_quant)
-                .arg(v_scales)
-                .arg(selected_groups)
-                .arg(&mut attn_out)
-                .arg(start_pos_ptr)
-                .arg(&rows_i)
-                .arg(&nq_i)
-                .arg(&nkv_i)
-                .arg(&gb_i)
-                .launch(cfg)?;
+            if rows >= 64 && num_q_heads == num_kv_heads * 8 {
+                stream
+                    .launch_builder(&self.qsa_attention_fp8_staged_gqa8)
+                    .arg(&q)
+                    .arg(&gate)
+                    .arg(k_quant)
+                    .arg(k_scales)
+                    .arg(v_quant)
+                    .arg(v_scales)
+                    .arg(selected_groups)
+                    .arg(selected_groups)
+                    .arg(&null_ptr)
+                    .arg(&mut attn_out)
+                    .arg(start_pos_ptr)
+                    .arg(&zero_off_i)
+                    .arg(&rows_i)
+                    .arg(&nq_i)
+                    .arg(&nkv_i)
+                    .arg(&gb_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(rows)?, u32::try_from(num_kv_heads)?, 1),
+                        block_dim: (BLOCK_256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            } else if rows >= 16 && num_q_heads == num_kv_heads * 8 {
+                stream
+                    .launch_builder(&self.qsa_attention_fp8_staged_gqa4)
+                    .arg(&q)
+                    .arg(&gate)
+                    .arg(k_quant)
+                    .arg(k_scales)
+                    .arg(v_quant)
+                    .arg(v_scales)
+                    .arg(selected_groups)
+                    .arg(selected_groups)
+                    .arg(&null_ptr)
+                    .arg(&mut attn_out)
+                    .arg(start_pos_ptr)
+                    .arg(&zero_off_i)
+                    .arg(&rows_i)
+                    .arg(&nq_i)
+                    .arg(&nkv_i)
+                    .arg(&gb_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(rows)?, u32::try_from(num_kv_heads * 2)?, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            } else {
+                let cfg = LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, u32::try_from(num_q_heads)?, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                stream
+                    .launch_builder(&self.qsa_attention_fp8)
+                    .arg(&q)
+                    .arg(&gate)
+                    .arg(k_quant)
+                    .arg(k_scales)
+                    .arg(v_quant)
+                    .arg(v_scales)
+                    .arg(selected_groups)
+                    .arg(&mut attn_out)
+                    .arg(start_pos_ptr)
+                    .arg(&rows_i)
+                    .arg(&nq_i)
+                    .arg(&nkv_i)
+                    .arg(&gb_i)
+                    .launch(cfg)?;
+            }
         }
         Ok(())
     }
 
     /// Staged GPU-L2 QSA attention for `HostMapped` FP8-g32 KV caches.
     ///
-    /// Deduplicates the active selected groups into `stage` (once per tile of `<= 8` rows, or
-    /// once for the whole chunk when `dense_chunk` is true) so each selected KV token crosses PCIe
-    /// once instead of once per Q head × verify row. 100% CUDA-graph safe for `rows <= 8`.
+    /// Deduplicates the active selected groups into `stage` so each selected KV token crosses PCIe
+    /// once instead of once per Q head × row. Uses stateless SMEM dedup for `rows <= 8` (100%
+    /// CUDA-graph safe for decode/verify) and wide epoch-stamped dedup + GQA-4/GQA-8 shared-KV
+    /// attention for prefill chunks (`rows > 8`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors the staged QSA CUDA kernel arguments"
+        clippy::too_many_lines,
+        reason = "mirrors the staged QSA CUDA kernel arguments and tile/dedup dispatch"
     )]
     pub fn qsa_attention_fp8_host_staged(
         &self,
@@ -1405,10 +1563,11 @@ impl Qwen4Ops {
         k_scales_host: &CudaSlice<bf16>,
         v_quant_host: &CudaSlice<u8>,
         v_scales_host: &CudaSlice<bf16>,
-        selected_groups: &CudaSlice<i32>,
+        selected_groups: &impl DeviceIn<i32>,
         stage: &mut QsaHostStage,
         attn_out: &mut impl DeviceOut<bf16>,
         start_pos_ptr: &CudaSlice<i32>,
+        start_pos_hint: Option<usize>,
         rows: usize,
         num_q_heads: usize,
         num_kv_heads: usize,
@@ -1421,13 +1580,27 @@ impl Qwen4Ops {
         );
         let q_view = q.view();
         let gate_view = gate.view();
+        let sel_view = selected_groups.view();
         let mut out_view = attn_out.view_mut();
         let q_dim = num_q_heads * 256;
         let nq_i = i32::try_from(num_q_heads)?;
         let nkv_i = i32::try_from(num_kv_heads)?;
         let gb_i = i32::try_from(group_budget)?;
 
-        let tile_size = if dense_chunk { rows } else { 8 };
+        let max_remap_rows = (stage.remapped_sel.len() / group_budget.max(1)).max(8);
+        let tile_size = if dense_chunk || rows <= 8 {
+            rows
+        } else if let Some(sp) = start_pos_hint
+            && (sp + rows) <= QsaHostStage::MAX_STAGE_GROUPS * 4
+        {
+            // Below 64K total tokens, total existing groups <= MAX_STAGE_GROUPS so the entire
+            // prefill chunk fits in one single staging pass with zero overflow risk.
+            rows.min(max_remap_rows)
+        } else {
+            (QsaHostStage::MAX_STAGE_GROUPS / group_budget.max(1))
+                .max(8)
+                .min(max_remap_rows)
+        };
         let mut r0 = 0usize;
         while r0 < rows {
             let tile = (rows - r0).min(tile_size);
@@ -1435,28 +1608,57 @@ impl Qwen4Ops {
             let tile_i = i32::try_from(tile)?;
             let q_slice = q_view.slice(r0 * q_dim..(r0 + tile) * q_dim);
             let gate_slice = gate_view.slice(r0 * q_dim..(r0 + tile) * q_dim);
-            let sel_slice = selected_groups.slice(r0 * group_budget..(r0 + tile) * group_budget);
+            let sel_slice = sel_view.slice(r0 * group_budget..(r0 + tile) * group_budget);
             let mut out_slice = out_view.slice_mut(r0 * q_dim..(r0 + tile) * q_dim);
 
-            // SAFETY: `tile <= 8` in sparse mode guarantees `tile * group_budget <= 4096` fits in
-            // `QsaHostStage`; in dense mode `start_pos + rows <= 2048 << MAX_STAGE_TOKENS`.
+            // SAFETY: `tile <= 8` uses the stateless SMEM hash table (`<= 4096` entries);
+            // `tile > 8` uses epoch-stamped global dedup with `unique_groups` bounded by
+            // `MAX_STAGE_GROUPS` (`16,384`); in dense mode `start_pos + rows <= 2048 + max_chunk`.
             unsafe {
                 if !dense_chunk {
-                    stream
-                        .launch_builder(&self.qsa_stage_dedup_groups)
-                        .arg(&sel_slice)
-                        .arg(&mut stage.unique_groups)
-                        .arg(&mut stage.remapped_sel)
-                        .arg(&mut stage.num_unique_dev)
-                        .arg(start_pos_ptr)
-                        .arg(&row_off_i)
-                        .arg(&tile_i)
-                        .arg(&gb_i)
-                        .launch(LaunchConfig {
-                            grid_dim: (1, 1, 1),
-                            block_dim: (BLOCK_256, 1, 1),
-                            shared_mem_bytes: 0,
-                        })?;
+                    if tile <= 8 {
+                        stream
+                            .launch_builder(&self.qsa_stage_dedup_groups)
+                            .arg(&sel_slice)
+                            .arg(&mut stage.unique_groups)
+                            .arg(&mut stage.remapped_sel)
+                            .arg(&mut stage.num_unique_dev)
+                            .arg(start_pos_ptr)
+                            .arg(&row_off_i)
+                            .arg(&tile_i)
+                            .arg(&gb_i)
+                            .launch(LaunchConfig {
+                                grid_dim: (1, 1, 1),
+                                block_dim: (BLOCK_256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    } else {
+                        if stage.epoch == u32::MAX {
+                            stream.memset_zeros(&mut stage.epoch_stamp)?;
+                            stage.epoch = 1;
+                        } else {
+                            stage.epoch += 1;
+                        }
+                        let epoch = stage.epoch;
+                        stream
+                            .launch_builder(&self.qsa_stage_dedup_groups_wide)
+                            .arg(&sel_slice)
+                            .arg(&mut stage.unique_groups)
+                            .arg(&mut stage.remapped_sel)
+                            .arg(&mut stage.num_unique_dev)
+                            .arg(&mut stage.epoch_stamp)
+                            .arg(&mut stage.group_to_slot)
+                            .arg(start_pos_ptr)
+                            .arg(&row_off_i)
+                            .arg(&tile_i)
+                            .arg(&gb_i)
+                            .arg(&epoch)
+                            .launch(LaunchConfig {
+                                grid_dim: (1, 1, 1),
+                                block_dim: (1024, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    }
                 }
                 stream
                     .launch_builder(&self.qsa_stage_kv_fp8)
@@ -1479,29 +1681,79 @@ impl Qwen4Ops {
                         block_dim: (BLOCK_256, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
-                stream
-                    .launch_builder(&self.qsa_attention_fp8_staged)
-                    .arg(&q_slice)
-                    .arg(&gate_slice)
-                    .arg(&stage.k_q)
-                    .arg(&stage.k_s)
-                    .arg(&stage.v_q)
-                    .arg(&stage.v_s)
-                    .arg(&sel_slice)
-                    .arg(&stage.remapped_sel)
-                    .arg(&stage.num_unique_dev)
-                    .arg(&mut out_slice)
-                    .arg(start_pos_ptr)
-                    .arg(&row_off_i)
-                    .arg(&tile_i)
-                    .arg(&nq_i)
-                    .arg(&nkv_i)
-                    .arg(&gb_i)
-                    .launch(LaunchConfig {
-                        grid_dim: (u32::try_from(tile)?, u32::try_from(num_q_heads)?, 1),
-                        block_dim: (BLOCK_256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
+                if tile >= 64 && num_q_heads == num_kv_heads * 8 {
+                    stream
+                        .launch_builder(&self.qsa_attention_fp8_staged_gqa8)
+                        .arg(&q_slice)
+                        .arg(&gate_slice)
+                        .arg(&stage.k_q)
+                        .arg(&stage.k_s)
+                        .arg(&stage.v_q)
+                        .arg(&stage.v_s)
+                        .arg(&sel_slice)
+                        .arg(&stage.remapped_sel)
+                        .arg(&stage.num_unique_dev)
+                        .arg(&mut out_slice)
+                        .arg(start_pos_ptr)
+                        .arg(&row_off_i)
+                        .arg(&tile_i)
+                        .arg(&nq_i)
+                        .arg(&nkv_i)
+                        .arg(&gb_i)
+                        .launch(LaunchConfig {
+                            grid_dim: (u32::try_from(tile)?, u32::try_from(num_kv_heads)?, 1),
+                            block_dim: (BLOCK_256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                } else if tile >= 16 && num_q_heads == num_kv_heads * 8 {
+                    stream
+                        .launch_builder(&self.qsa_attention_fp8_staged_gqa4)
+                        .arg(&q_slice)
+                        .arg(&gate_slice)
+                        .arg(&stage.k_q)
+                        .arg(&stage.k_s)
+                        .arg(&stage.v_q)
+                        .arg(&stage.v_s)
+                        .arg(&sel_slice)
+                        .arg(&stage.remapped_sel)
+                        .arg(&stage.num_unique_dev)
+                        .arg(&mut out_slice)
+                        .arg(start_pos_ptr)
+                        .arg(&row_off_i)
+                        .arg(&tile_i)
+                        .arg(&nq_i)
+                        .arg(&nkv_i)
+                        .arg(&gb_i)
+                        .launch(LaunchConfig {
+                            grid_dim: (u32::try_from(tile)?, u32::try_from(num_kv_heads * 2)?, 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                } else {
+                    stream
+                        .launch_builder(&self.qsa_attention_fp8_staged)
+                        .arg(&q_slice)
+                        .arg(&gate_slice)
+                        .arg(&stage.k_q)
+                        .arg(&stage.k_s)
+                        .arg(&stage.v_q)
+                        .arg(&stage.v_s)
+                        .arg(&sel_slice)
+                        .arg(&stage.remapped_sel)
+                        .arg(&stage.num_unique_dev)
+                        .arg(&mut out_slice)
+                        .arg(start_pos_ptr)
+                        .arg(&row_off_i)
+                        .arg(&tile_i)
+                        .arg(&nq_i)
+                        .arg(&nkv_i)
+                        .arg(&gb_i)
+                        .launch(LaunchConfig {
+                            grid_dim: (u32::try_from(tile)?, u32::try_from(num_q_heads)?, 1),
+                            block_dim: (BLOCK_256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
             }
             r0 += tile;
         }
@@ -1734,6 +1986,45 @@ impl Qwen4Ops {
                         shared_mem_bytes: 0,
                     })?;
             }
+        }
+        Ok(())
+    }
+
+    /// Packs `verify_tokens = [root_token, draft_ids[0..k]]` and sets `pos_dev[0] = start_pos`
+    /// on GPU so DFlash 2 draft and target verify CUDA graphs execute back-to-back without
+    /// a mid-round host synchronization.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the qwen4_pack_verify_tokens CUDA kernel signature"
+    )]
+    pub fn pack_verify_tokens(
+        &self,
+        stream: &Arc<CudaStream>,
+        root_token: u32,
+        draft_ids: &CudaSlice<i32>,
+        verify_tokens: &mut CudaSlice<u32>,
+        pos_dev: &mut CudaSlice<i32>,
+        start_pos: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(k <= 31, "pack_verify_tokens supports k <= 31, got {k}");
+        let start_pos_i = i32::try_from(start_pos)?;
+        let k_i = i32::try_from(k)?;
+        // SAFETY: `verify_tokens` has >= `k + 1` elements, `draft_ids` >= `k`, `pos_dev` >= 1.
+        unsafe {
+            stream
+                .launch_builder(&self.pack_verify_tokens)
+                .arg(&root_token)
+                .arg(draft_ids)
+                .arg(verify_tokens)
+                .arg(pos_dev)
+                .arg(&start_pos_i)
+                .arg(&k_i)
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
         }
         Ok(())
     }

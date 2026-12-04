@@ -18,6 +18,7 @@ use crate::{
     gpu::{Cubins, GraphCache, HostMapped, capture_graph},
     ops::{
         linear::{Gemm, Gemv, Linear, Start},
+        linear_fp8::{Fp8RawGemm, Fp8Rows, LinearFp8},
         linear_rows::{LinearRows, RowsProduct},
         qwen4::{QsaHostStage, Qwen4ExpertGroupScratch, Qwen4Ops},
         sample::{Sample, SampleBuffers, Sampling},
@@ -26,7 +27,7 @@ use crate::{
         dflash2::{MAX_QWEN4_DFLASH2_DRAFT, Qwen4Dflash2Runtime, Qwen4Dflash2Weights},
         weights::{
             HyperConnectionWeights, PleNgramTable, Qwen4Abliteration, Qwen4AttnWeights,
-            Qwen4Fp8Matrix, Qwen4MtpRoutedExperts, Qwen4MtpWeights, Qwen4RoutedExperts,
+            Qwen4DenseMatrix, Qwen4MtpRoutedExperts, Qwen4MtpWeights, Qwen4RoutedExperts,
             Qwen4Weights,
         },
     },
@@ -35,12 +36,9 @@ use crate::{
 /// Binary file header magic for streamed F32 full-vocabulary reference log-probs.
 const LOGPROBS_MAGIC: [u8; 8] = *b"Q4LOGP01";
 
-/// Default chunk size for teacher-forcing perplexity / KL evaluation (BF16 dense).
-const EVAL_CHUNK_BF16: usize = 32;
-
-/// Chunk size for teacher-forcing evaluation when `--fp8-dense` is enabled so every layer
-/// executes on the exact `gemv_fp8_rows` decode path.
-const EVAL_CHUNK_FP8_DENSE: usize = 8;
+/// Default chunk size for teacher-forcing perplexity / KL evaluation (`<= 32` stays on
+/// `LinearRows` Tensor Core path for both BF16 and FP8 dense weights).
+const EVAL_CHUNK: usize = 32;
 
 /// Default chunk size for Qwen 4 prompt prefill (1024 amortizes all 256 experts in 1 load).
 pub const DEFAULT_QWEN4_CHUNK: usize = 1024;
@@ -321,6 +319,7 @@ impl QsaKvCache {
         host_stage: Option<&mut QsaHostStage>,
         attn_out: &mut impl DeviceOut<bf16>,
         start_pos_ptr: &CudaSlice<i32>,
+        start_pos_hint: Option<usize>,
         rows: usize,
         num_q_heads: usize,
         num_kv_heads: usize,
@@ -372,6 +371,7 @@ impl QsaKvCache {
                         stage,
                         attn_out,
                         start_pos_ptr,
+                        start_pos_hint,
                         rows,
                         num_q_heads,
                         num_kv_heads,
@@ -682,6 +682,8 @@ impl Scratch {
                     stream,
                     cfg.num_key_value_heads,
                     cfg.head_dim,
+                    max_chunk,
+                    max_groups,
                 )?)
             } else {
                 None
@@ -715,7 +717,7 @@ impl Scratch {
     }
 }
 
-/// Single BF16 projection `(w, x, out)` dispatched through [`DenseLinear`].
+/// Single BF16 projection `(w, x, out)` dispatched through [`DenseLinear::gemm_bf16`].
 pub(crate) struct Bf16Proj<'a> {
     w: CudaView<'a, bf16>,
     x: CudaView<'a, bf16>,
@@ -736,12 +738,37 @@ impl<'a> Bf16Proj<'a> {
     }
 }
 
-/// Combined BF16 dense dispatcher: PDL [`Linear::gemv_bf16`] for `m == 1`, PDL [`LinearRows`]
-/// (`m16n8k16` streaming Tensor Core) for `2..=32` on supported `k`, and [`Linear::gemm_bf16`]
-/// for larger prefill chunks.
+/// Single dense projection `(w, x, out)` where `w` is either BF16 or per-row FP8
+/// ([`Qwen4DenseMatrix`]), dispatched through [`DenseLinear::run`].
+pub(crate) struct DenseProj<'a> {
+    w: &'a Qwen4DenseMatrix,
+    x: CudaView<'a, bf16>,
+    out: CudaViewMut<'a, bf16>,
+}
+
+impl<'a> DenseProj<'a> {
+    pub(crate) fn new(
+        w: &'a Qwen4DenseMatrix,
+        x: &'a impl DeviceIn<bf16>,
+        out: &'a mut impl DeviceOut<bf16>,
+    ) -> Self {
+        Self {
+            w,
+            x: x.view(),
+            out: out.view_mut(),
+        }
+    }
+}
+
+/// Combined BF16 / FP8 dense dispatcher:
+/// - BF16: PDL [`Linear::gemv_bf16`] (`m == 1`), PDL [`LinearRows`] (`2..=32`), [`Linear::gemm_bf16`] (`m > 32`).
+/// - FP8: PDL [`LinearRows`] FP8 (`1..=32` on supported `k`), native FP8 Tensor Core
+///   [`LinearFp8::gemm_raw`] (`m > 32` or `k % 128 == 0` fallback), and `qwen4_gemv_fp8*` for
+///   small-`m` unsupported `k` (e.g., PLE `k = 1024`).
 #[derive(Debug)]
 pub(crate) struct DenseLinear {
     linear: Linear,
+    linear_fp8: LinearFp8,
     rows: LinearRows,
 }
 
@@ -749,6 +776,7 @@ impl DenseLinear {
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         Ok(Self {
             linear: Linear::load_with(ctx, cubins)?,
+            linear_fp8: LinearFp8::load_with(ctx, cubins)?,
             rows: LinearRows::load_with(ctx, cubins)?,
         })
     }
@@ -760,6 +788,21 @@ impl DenseLinear {
         m: usize,
     ) -> anyhow::Result<()> {
         if m == 1 {
+            // Keep tiny k=2048 BF16 projections (router + shared_gate <= 257, GDN a/b = 64) on
+            // `LinearRows` so `m == 1` is bit-identical to `m == 2..=8` in `--fp8-dense` parity,
+            // without altering BF16 HC down (`k = 8192`).
+            let total_out: usize = products.iter().map(|p| p.out.len()).sum();
+            if total_out <= 260
+                && !products.is_empty()
+                && products[0].x.len() == 2048
+                && self.rows.supports(2048)
+            {
+                let mut rps: Vec<RowsProduct<'_>> = products
+                    .iter_mut()
+                    .map(|p| RowsProduct::bf16(&p.w, &p.x, &mut p.out))
+                    .collect();
+                return self.rows.run(stream, &mut rps, 1, Start::Early);
+            }
             let mut gemvs: Vec<Gemv<'_, bf16>> = products
                 .iter_mut()
                 .map(|p| Gemv::new(&p.w, &p.x, &mut p.out))
@@ -783,37 +826,83 @@ impl DenseLinear {
             .collect();
         self.linear.gemm_bf16(stream, &mut gemms, m)
     }
-}
 
-/// Dense projection dispatch: uses FP8 GEMV for `rows == 1`, batched FP8 GEMV for `2..=8`
-/// (verify & MTP fusion), and [`DenseLinear`] otherwise.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared dispatch helper for BF16 and FP8 dense projections"
-)]
-fn dense_proj(
-    linear: &DenseLinear,
-    ops: &Qwen4Ops,
-    stream: &Arc<CudaStream>,
-    bf16_w: &CudaSlice<bf16>,
-    fp8_w: Option<&Qwen4Fp8Matrix>,
-    x: &impl DeviceIn<bf16>,
-    out: &mut impl DeviceOut<bf16>,
-    rows: usize,
-    n: usize,
-    k: usize,
-) -> anyhow::Result<()> {
-    if let Some(f) = fp8_w {
-        if rows == 1 && k <= 8192 {
-            return ops.gemv_fp8(stream, &f.q, &f.scale, x, out, n, k);
+    /// Runs a homogeneous batch of BF16 or FP8 projections sharing `k` and `m`.
+    pub(crate) fn run(
+        &self,
+        stream: &Arc<CudaStream>,
+        ops: &Qwen4Ops,
+        products: &mut [DenseProj<'_>],
+        m: usize,
+        fp8_scratch: &mut Fp8Rows,
+    ) -> anyhow::Result<()> {
+        if products.is_empty() {
+            return Ok(());
         }
-        if (1..=8).contains(&rows) {
-            return ops.gemv_fp8_rows(stream, &f.q, &f.scale, x, out, rows, n, k);
+        let is_fp8 = products[0].w.is_fp8();
+        let k = products[0].w.k();
+        if !is_fp8 {
+            let mut bf16s: Vec<Bf16Proj<'_>> = products
+                .iter_mut()
+                .map(|p| match p.w {
+                    Qwen4DenseMatrix::Bf16 { w, .. } => Bf16Proj::new(w, &p.x, &mut p.out),
+                    Qwen4DenseMatrix::Fp8(_) => {
+                        unreachable!("DenseLinear::run requires homogeneous BF16/FP8 batch")
+                    }
+                })
+                .collect();
+            return self.gemm_bf16(stream, &mut bf16s, m);
         }
+
+        if (1..=32).contains(&m) && self.rows.supports(k) {
+            let mut rps: Vec<RowsProduct<'_>> = products
+                .iter_mut()
+                .map(|p| match p.w {
+                    Qwen4DenseMatrix::Fp8(f) => RowsProduct::fp8_raw(
+                        f.q.slice(..),
+                        f.scale.slice(..),
+                        f.rows,
+                        f.k,
+                        &p.x,
+                        &mut p.out,
+                    ),
+                    Qwen4DenseMatrix::Bf16 { .. } => {
+                        unreachable!("DenseLinear::run requires homogeneous BF16/FP8 batch")
+                    }
+                })
+                .collect();
+            return self.rows.run(stream, &mut rps, m, Start::Early);
+        }
+
+        if m <= 8 && !self.rows.supports(k) {
+            for p in products.iter_mut() {
+                let Qwen4DenseMatrix::Fp8(f) = p.w else {
+                    unreachable!("DenseLinear::run requires homogeneous BF16/FP8 batch");
+                };
+                ops.gemv_fp8_rows(stream, &f.q, &f.scale, &p.x, &mut p.out, m, f.rows, f.k)?;
+            }
+            return Ok(());
+        }
+
+        // Prefill (`m > 32`) or non-LinearRows `k` (`m > 8`): native Ada/Blackwell FP8 Tensor Cores.
+        let mut raw: Vec<Fp8RawGemm<'_>> = products
+            .iter_mut()
+            .map(|p| match p.w {
+                Qwen4DenseMatrix::Fp8(f) => Fp8RawGemm {
+                    values: f.q.slice(..),
+                    scales: f.scale.slice(..),
+                    rows: f.rows,
+                    k: f.k,
+                    x: p.x.slice(..),
+                    out: p.out.slice_mut(..),
+                },
+                Qwen4DenseMatrix::Bf16 { .. } => {
+                    unreachable!("DenseLinear::run requires homogeneous BF16/FP8 batch")
+                }
+            })
+            .collect();
+        self.linear_fp8.gemm_raw(stream, &mut raw, m, fp8_scratch)
     }
-    let xv = x.view();
-    let mut ov = out.view_mut();
-    linear.gemm_bf16(stream, &mut [Bf16Proj::new(bf16_w, &xv, &mut ov)], rows)
 }
 
 #[expect(
@@ -1205,6 +1294,7 @@ pub struct Qwen4Model {
     weights: Qwen4Weights,
     linear: DenseLinear,
     ops: Qwen4Ops,
+    fp8_scratch: Fp8Rows,
     sample: Sample,
     sample_bufs: SampleBuffers,
     layers: Vec<LayerState>,
@@ -1313,6 +1403,12 @@ impl Qwen4Model {
             DEFAULT_QWEN4_CHUNK
         };
         let max_chunk = chunk_cap.min(capacity).max(MAX_QWEN4_VERIFY);
+        let fp8_scratch_vals = if weights.has_fp8_dense() {
+            max_chunk * config.hidden_size * 5
+        } else {
+            1
+        };
+        let fp8_scratch = Fp8Rows::new(&stream, fp8_scratch_vals)?;
         let scratch = Scratch::new(&stream, &config, max_chunk, max_groups, kv_mode)?;
         let (verify, mtp) = if weights.mtp.is_some() {
             (
@@ -1331,6 +1427,7 @@ impl Qwen4Model {
             weights,
             linear,
             ops,
+            fp8_scratch,
             sample,
             sample_bufs,
             layers,
@@ -1374,6 +1471,10 @@ impl Qwen4Model {
         );
         if self.verify.is_none() {
             self.verify = Some(VerifyRuntime::new(&self.stream, &self.config)?);
+        }
+        let need_fp8_vals = self.scratch.max_chunk * self.config.hidden_size * 5;
+        if weights.has_fp8_dense() && self.fp8_scratch.values().len() < need_fp8_vals {
+            self.fp8_scratch = Fp8Rows::new(&self.stream, need_fp8_vals)?;
         }
         let runtime = Qwen4Dflash2Runtime::new(gpu, weights, self.scratch.max_chunk, causal_block)?;
         self.dflash2 = Some(runtime);
@@ -1563,6 +1664,7 @@ impl Qwen4Model {
                         &self.stream,
                         &self.linear,
                         &self.ops,
+                        &mut self.fp8_scratch,
                         skip,
                         slice.len() - skip,
                         self.pos + skip,
@@ -1733,7 +1835,15 @@ impl Qwen4Model {
         }
 
         if let Some(dflash2) = &mut self.dflash2 {
-            dflash2.commit_prefill_taps(&self.stream, &self.linear, &self.ops, 0, 1, self.pos)?;
+            dflash2.commit_prefill_taps(
+                &self.stream,
+                &self.linear,
+                &self.ops,
+                &mut self.fp8_scratch,
+                0,
+                1,
+                self.pos,
+            )?;
         }
 
         self.pos += 1;
@@ -1942,7 +2052,14 @@ impl Qwen4Model {
 
         self.commit_verify_slot(slot, &verify_tokens[..keep])?;
         if let Some(dflash2) = &mut self.dflash2 {
-            dflash2.commit_verify_taps(&self.stream, &self.linear, &self.ops, keep, old_pos)?;
+            dflash2.commit_verify_taps(
+                &self.stream,
+                &self.linear,
+                &self.ops,
+                &mut self.fp8_scratch,
+                keep,
+                old_pos,
+            )?;
         }
         self.pos = old_pos + keep;
 
@@ -2018,37 +2135,33 @@ impl Qwen4Model {
         let old_pos = self.pos;
 
         // ------------------------------------------------------------------
-        // Phase A: Draft `k` tokens in ONE captured DFlash 2 CUDA graph
+        // Phase A + B: Launch DFlash 2 draft graph, pack verify tokens on GPU,
+        // and launch target verify graph back-to-back with ZERO mid-round sync.
         // ------------------------------------------------------------------
-        let draft = {
+        {
             let dflash2 = self.dflash2.as_mut().expect("checked is_some");
-            dflash2.draft_round(
+            dflash2.draft_round_async(
                 &self.stream,
                 &self.linear,
                 &self.ops,
+                &mut self.fp8_scratch,
                 &self.weights.embed,
-                self.weights.lm_head.as_ref(),
-                self.weights.lm_head_fp8.as_ref(),
+                &self.weights.lm_head,
                 old_pos,
                 root_token,
                 k,
                 sampling,
-            )?
-        };
-
-        // ------------------------------------------------------------------
-        // Phase B: Target verify `w = k + 1` tokens in ONE captured CUDA graph
-        // ------------------------------------------------------------------
-        let mut verify_tokens = [0u32; MAX_QWEN4_VERIFY];
-        verify_tokens[0] = root_token;
-        verify_tokens[1..w].copy_from_slice(&draft[..k]);
-
-        let mut tok_view = self.scratch.token_ids.slice_mut(..w);
-        self.stream
-            .memcpy_htod(&verify_tokens[..w], &mut tok_view)?;
-        let pos_i32 = i32::try_from(old_pos)?;
-        self.stream
-            .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
+            )?;
+            self.ops.pack_verify_tokens(
+                &self.stream,
+                root_token,
+                dflash2.draft_ids(),
+                &mut self.scratch.token_ids,
+                &mut self.scratch.pos_dev,
+                old_pos,
+                k,
+            )?;
+        }
 
         let sparse_verify = (old_pos + w) > self.config.indexer_budget;
         let vkey = (w, sparse_verify);
@@ -2075,15 +2188,20 @@ impl Qwen4Model {
             .verify_graphs
             .launch(&vkey)?;
 
+        let mut raw_draft = [0i32; MAX_QWEN4_DFLASH2_DRAFT];
         let mut target_preds = [0u32; MAX_QWEN4_VERIFY];
         if sampling.is_greedy() {
+            let dflash2 = self.dflash2.as_ref().expect("checked is_some");
             let verify = self.verify.as_ref().expect("verify runtime present");
+            self.stream
+                .memcpy_dtoh(&dflash2.draft_ids().slice(..k), &mut raw_draft[..k])?;
             self.stream
                 .memcpy_dtoh(&verify.verify_preds.slice(..w), &mut target_preds[..w])?;
             self.stream.synchronize()?;
         } else {
             let pairs: Vec<(Sampling, usize)> = (0..w).map(|r| (sampling, old_pos + r)).collect();
             self.sample_bufs.upload(&self.stream, &pairs)?;
+            let dflash2 = self.dflash2.as_ref().expect("checked is_some");
             let verify = self.verify.as_mut().expect("verify runtime present");
             self.sample.run_bf16(
                 &self.stream,
@@ -2096,12 +2214,22 @@ impl Qwen4Model {
             )?;
             let mut raw = [0i32; MAX_QWEN4_VERIFY];
             self.stream
+                .memcpy_dtoh(&dflash2.draft_ids().slice(..k), &mut raw_draft[..k])?;
+            self.stream
                 .memcpy_dtoh(&verify.verify_sample_out.slice(..w), &mut raw[..w])?;
             self.stream.synchronize()?;
             for r in 0..w {
                 target_preds[r] = u32::try_from(raw[r])?;
             }
         }
+
+        let mut draft = [0u32; MAX_QWEN4_DFLASH2_DRAFT];
+        for (dst, &src) in draft.iter_mut().zip(&raw_draft[..k]) {
+            *dst = u32::try_from(src)?;
+        }
+        let mut verify_tokens = [0u32; MAX_QWEN4_VERIFY];
+        verify_tokens[0] = root_token;
+        verify_tokens[1..w].copy_from_slice(&draft[..k]);
 
         // ------------------------------------------------------------------
         // Phase C: Exact acceptance check, target commit, & DFlash 2 KV commit
@@ -2115,7 +2243,14 @@ impl Qwen4Model {
 
         self.commit_verify_slot(slot, &verify_tokens[..keep])?;
         if let Some(dflash2) = &mut self.dflash2 {
-            dflash2.commit_verify_taps(&self.stream, &self.linear, &self.ops, keep, old_pos)?;
+            dflash2.commit_verify_taps(
+                &self.stream,
+                &self.linear,
+                &self.ops,
+                &mut self.fp8_scratch,
+                keep,
+                old_pos,
+            )?;
         }
         self.pos = old_pos + keep;
 
@@ -2252,13 +2387,7 @@ impl Qwen4Model {
 
         let vocab = self.config.vocab_size;
         let h = self.config.hidden_size;
-        let eval_chunk = if self.weights.has_fp8_dense() {
-            EVAL_CHUNK_FP8_DENSE
-        } else {
-            EVAL_CHUNK_BF16
-        }
-        .min(self.scratch.max_chunk)
-        .min(num_positions);
+        let eval_chunk = EVAL_CHUNK.min(self.scratch.max_chunk).min(num_positions);
 
         let mut logits_dev = self.stream.alloc_zeros::<bf16>(eval_chunk * vocab)?;
         let mut targets_dev = self.stream.alloc_zeros::<u32>(eval_chunk)?;
@@ -2386,6 +2515,7 @@ impl Qwen4Model {
             Self::run_hc(
                 &self.linear,
                 &self.ops,
+                &mut self.fp8_scratch,
                 &self.stream,
                 &self.config,
                 &self.weights.final_hc,
@@ -2394,42 +2524,20 @@ impl Qwen4Model {
             )?;
 
             // Project `mixed[..rows * h]` -> `logits_dev[..rows * vocab]`.
-            if let Some(lm_head) = &self.weights.lm_head {
+            {
                 let hidden_all = self.scratch.mixed.slice(..rows * h);
                 let mut logits_all = logits_dev.slice_mut(..rows * vocab);
-                self.linear.gemm_bf16(
+                self.linear.run(
                     &self.stream,
-                    &mut [Bf16Proj::new(lm_head, &hidden_all, &mut logits_all)],
+                    &self.ops,
+                    &mut [DenseProj::new(
+                        &self.weights.lm_head,
+                        &hidden_all,
+                        &mut logits_all,
+                    )],
                     rows,
+                    &mut self.fp8_scratch,
                 )?;
-            } else if let Some(lm_fp8) = &self.weights.lm_head_fp8 {
-                for r0 in (0..rows).step_by(8) {
-                    let sub = (rows - r0).min(8);
-                    let x_sub = self.scratch.mixed.slice(r0 * h..(r0 + sub) * h);
-                    let mut out_sub = logits_dev.slice_mut(r0 * vocab..(r0 + sub) * vocab);
-                    if sub == 1 {
-                        self.ops.gemv_fp8(
-                            &self.stream,
-                            &lm_fp8.q,
-                            &lm_fp8.scale,
-                            &x_sub,
-                            &mut out_sub,
-                            vocab,
-                            h,
-                        )?;
-                    } else {
-                        self.ops.gemv_fp8_rows(
-                            &self.stream,
-                            &lm_fp8.q,
-                            &lm_fp8.scale,
-                            &x_sub,
-                            &mut out_sub,
-                            sub,
-                            vocab,
-                            h,
-                        )?;
-                    }
-                }
             }
 
             self.stream
@@ -2692,34 +2800,26 @@ impl Qwen4Model {
             eps,
         )?;
 
-        let (embed_fc_fp8, hidden_fc_fp8) = mtp_w
-            .fc_fp8
-            .as_ref()
-            .map_or((None, None), |(e, hf)| (Some(e), Some(hf)));
-        dense_proj(
-            &self.linear,
-            &self.ops,
-            &self.stream,
-            &mtp_w.fc_embedding,
-            embed_fc_fp8,
-            &mtp.embed_norm.slice(..rows * h),
-            &mut mtp.embed_proj.slice_mut(..rows * h),
-            rows,
-            h,
-            h,
-        )?;
-        dense_proj(
-            &self.linear,
-            &self.ops,
-            &self.stream,
-            &mtp_w.fc_hidden,
-            hidden_fc_fp8,
-            &mtp.hyper_norm.slice(..rows * hc_h),
-            &mut mtp.hyper_proj.slice_mut(..rows * hc_h),
-            rows * cfg.hc_count,
-            h,
-            h,
-        )?;
+        {
+            let e_in = mtp.embed_norm.slice(..rows * h);
+            let mut e_out = mtp.embed_proj.slice_mut(..rows * h);
+            self.linear.run(
+                &self.stream,
+                &self.ops,
+                &mut [DenseProj::new(&mtp_w.fc_embedding, &e_in, &mut e_out)],
+                rows,
+                &mut self.fp8_scratch,
+            )?;
+            let h_in = mtp.hyper_norm.slice(..rows * hc_h);
+            let mut h_out = mtp.hyper_proj.slice_mut(..rows * hc_h);
+            self.linear.run(
+                &self.stream,
+                &self.ops,
+                &mut [DenseProj::new(&mtp_w.fc_hidden, &h_in, &mut h_out)],
+                rows * cfg.hc_count,
+                &mut self.fp8_scratch,
+            )?;
+        }
         self.ops.mtp_fuse_add(
             &self.stream,
             &mtp.hyper_proj.slice(..rows * hc_h),
@@ -2734,6 +2834,7 @@ impl Qwen4Model {
         Self::run_hc(
             &self.linear,
             &self.ops,
+            &mut self.fp8_scratch,
             &self.stream,
             cfg,
             &mtp_w.attn_hc,
@@ -2748,69 +2849,18 @@ impl Qwen4Model {
             let mut kp_out = self.scratch.k_proj.slice_mut(..rows * kv_dim);
             let mut vp_out = self.scratch.v_proj.slice_mut(..rows * kv_dim);
             let mut iq_out = self.scratch.idx_qk.slice_mut(..rows * idx_dim);
-            if rows <= 8
-                && let Some((qf, kf, vf, _, iqf)) = &qsa.fp8
-            {
-                dense_proj(
-                    &self.linear,
-                    &self.ops,
-                    &self.stream,
-                    &qsa.q_proj,
-                    Some(qf),
-                    &x,
-                    &mut qp_out,
-                    rows,
-                    q_dim * 2,
-                    h,
-                )?;
-                dense_proj(
-                    &self.linear,
-                    &self.ops,
-                    &self.stream,
-                    &qsa.k_proj,
-                    Some(kf),
-                    &x,
-                    &mut kp_out,
-                    rows,
-                    kv_dim,
-                    h,
-                )?;
-                dense_proj(
-                    &self.linear,
-                    &self.ops,
-                    &self.stream,
-                    &qsa.v_proj,
-                    Some(vf),
-                    &x,
-                    &mut vp_out,
-                    rows,
-                    kv_dim,
-                    h,
-                )?;
-                dense_proj(
-                    &self.linear,
-                    &self.ops,
-                    &self.stream,
-                    &qsa.idx_qk_proj,
-                    Some(iqf),
-                    &x,
-                    &mut iq_out,
-                    rows,
-                    idx_dim,
-                    h,
-                )?;
-            } else {
-                self.linear.gemm_bf16(
-                    &self.stream,
-                    &mut [
-                        Bf16Proj::new(&qsa.q_proj, &x, &mut qp_out),
-                        Bf16Proj::new(&qsa.k_proj, &x, &mut kp_out),
-                        Bf16Proj::new(&qsa.v_proj, &x, &mut vp_out),
-                        Bf16Proj::new(&qsa.idx_qk_proj, &x, &mut iq_out),
-                    ],
-                    rows,
-                )?;
-            }
+            self.linear.run(
+                &self.stream,
+                &self.ops,
+                &mut [
+                    DenseProj::new(&qsa.q_proj, &x, &mut qp_out),
+                    DenseProj::new(&qsa.k_proj, &x, &mut kp_out),
+                    DenseProj::new(&qsa.v_proj, &x, &mut vp_out),
+                    DenseProj::new(&qsa.idx_qk_proj, &x, &mut iq_out),
+                ],
+                rows,
+                &mut self.fp8_scratch,
+            )?;
         }
 
         mtp.state.kv.prep_kv(
@@ -2857,6 +2907,7 @@ impl Qwen4Model {
             self.scratch.qsa_host_stage.as_mut(),
             &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
             &mtp.pos_dev,
+            None,
             rows,
             cfg.num_attention_heads,
             cfg.num_key_value_heads,
@@ -2864,18 +2915,17 @@ impl Qwen4Model {
             !run_select,
         )?;
 
-        dense_proj(
-            &self.linear,
-            &self.ops,
-            &self.stream,
-            &qsa.o_proj,
-            qsa.fp8.as_ref().map(|t| &t.3),
-            &self.scratch.normed_or_attn.slice(..rows * q_dim),
-            &mut self.scratch.block_out.slice_mut(..rows * h),
-            rows,
-            h,
-            q_dim,
-        )?;
+        {
+            let x_o = self.scratch.normed_or_attn.slice(..rows * q_dim);
+            let mut out_o = self.scratch.block_out.slice_mut(..rows * h);
+            self.linear.run(
+                &self.stream,
+                &self.ops,
+                &mut [DenseProj::new(&qsa.o_proj, &x_o, &mut out_o)],
+                rows,
+                &mut self.fp8_scratch,
+            )?;
+        }
 
         self.ops.hc_inject(
             &self.stream,
@@ -2891,6 +2941,7 @@ impl Qwen4Model {
         Self::run_hc(
             &self.linear,
             &self.ops,
+            &mut self.fp8_scratch,
             &self.stream,
             cfg,
             &mtp_w.mlp_hc,
@@ -2908,64 +2959,37 @@ impl Qwen4Model {
             let mut gate_out = self.scratch.shared_gate_proj.slice_mut(..rows * s_inter);
             let mut up_out = self.scratch.shared_up_proj.slice_mut(..rows * s_inter);
             let mut scalar_gate_out = self.scratch.shared_gate.slice_mut(..rows);
-            if rows <= 8
-                && let Some((rf, sgf, suf, _)) = &moe.fp8
+            if let (Some(sg_bf), Some(su_bf)) =
+                (moe.shared_gate_proj.as_bf16(), moe.shared_up_proj.as_bf16())
             {
-                dense_proj(
-                    &self.linear,
-                    &self.ops,
+                self.linear.gemm_bf16(
                     &self.stream,
-                    &moe.gate,
-                    Some(rf),
-                    &x,
-                    &mut router_out,
+                    &mut [
+                        Bf16Proj::new(&moe.gate, &x, &mut router_out),
+                        Bf16Proj::new(sg_bf, &x, &mut gate_out),
+                        Bf16Proj::new(su_bf, &x, &mut up_out),
+                        Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
+                    ],
                     rows,
-                    cfg.num_experts,
-                    h,
-                )?;
-                dense_proj(
-                    &self.linear,
-                    &self.ops,
-                    &self.stream,
-                    &moe.shared_gate_proj,
-                    Some(sgf),
-                    &x,
-                    &mut gate_out,
-                    rows,
-                    s_inter,
-                    h,
-                )?;
-                dense_proj(
-                    &self.linear,
-                    &self.ops,
-                    &self.stream,
-                    &moe.shared_up_proj,
-                    Some(suf),
-                    &x,
-                    &mut up_out,
-                    rows,
-                    s_inter,
-                    h,
-                )?;
-                self.ops.tiny_gemv_bf16_rows(
-                    &self.stream,
-                    &moe.shared_expert_gate,
-                    &x,
-                    &mut scalar_gate_out,
-                    rows,
-                    1,
-                    h,
                 )?;
             } else {
                 self.linear.gemm_bf16(
                     &self.stream,
                     &mut [
                         Bf16Proj::new(&moe.gate, &x, &mut router_out),
-                        Bf16Proj::new(&moe.shared_gate_proj, &x, &mut gate_out),
-                        Bf16Proj::new(&moe.shared_up_proj, &x, &mut up_out),
                         Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
                     ],
                     rows,
+                )?;
+                self.linear.run(
+                    &self.stream,
+                    &self.ops,
+                    &mut [
+                        DenseProj::new(&moe.shared_gate_proj, &x, &mut gate_out),
+                        DenseProj::new(&moe.shared_up_proj, &x, &mut up_out),
+                    ],
+                    rows,
+                    &mut self.fp8_scratch,
                 )?;
             }
         }
@@ -2987,18 +3011,17 @@ impl Qwen4Model {
             &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
             rows * s_inter,
         )?;
-        dense_proj(
-            &self.linear,
-            &self.ops,
-            &self.stream,
-            &moe.shared_down_proj,
-            moe.fp8.as_ref().map(|t| &t.3),
-            &self.scratch.shared_act.slice(..rows * s_inter),
-            &mut self.scratch.shared_out.slice_mut(..rows * h),
-            rows,
-            h,
-            s_inter,
-        )?;
+        {
+            let x_sd = self.scratch.shared_act.slice(..rows * s_inter);
+            let mut out_sd = self.scratch.shared_out.slice_mut(..rows * h);
+            self.linear.run(
+                &self.stream,
+                &self.ops,
+                &mut [DenseProj::new(&moe.shared_down_proj, &x_sd, &mut out_sd)],
+                rows,
+                &mut self.fp8_scratch,
+            )?;
+        }
         run_mtp_routed_experts(
             &self.ops,
             &self.stream,
@@ -3035,6 +3058,7 @@ impl Qwen4Model {
             Self::run_hc(
                 &self.linear,
                 &self.ops,
+                &mut self.fp8_scratch,
                 &self.stream,
                 cfg,
                 &mtp_w.final_hc,
@@ -3043,27 +3067,17 @@ impl Qwen4Model {
             )?;
             let last_start = (rows - 1) * h;
             let last_hidden = self.scratch.mixed.slice(last_start..last_start + h);
-            if let Some(lm_fp8) = &self.weights.lm_head_fp8 {
-                self.ops.gemv_fp8(
-                    &self.stream,
-                    &lm_fp8.q,
-                    &lm_fp8.scale,
+            self.linear.run(
+                &self.stream,
+                &self.ops,
+                &mut [DenseProj::new(
+                    &self.weights.lm_head,
                     &last_hidden,
                     &mut self.scratch.logits,
-                    cfg.vocab_size,
-                    h,
-                )?;
-            } else if let Some(lm_head) = &self.weights.lm_head {
-                self.linear.gemm_bf16(
-                    &self.stream,
-                    &mut [Bf16Proj::new(
-                        lm_head,
-                        &last_hidden,
-                        &mut self.scratch.logits,
-                    )],
-                    1,
-                )?;
-            }
+                )],
+                1,
+                &mut self.fp8_scratch,
+            )?;
             self.ops.argmax_bf16(
                 &self.stream,
                 &self.scratch.logits,
@@ -3083,6 +3097,7 @@ impl Qwen4Model {
     fn run_hc_inner(
         linear: &DenseLinear,
         ops: &Qwen4Ops,
+        fp8_scratch: &mut Fp8Rows,
         stream: &Arc<CudaStream>,
         cfg: &Qwen4Config,
         hc: &HyperConnectionWeights,
@@ -3109,7 +3124,12 @@ impl Qwen4Model {
         // Fast fused path for BF16 HC decode (`rows == 1`, `hc_count = 4`, `hc_lowrank = 256`):
         // collapses `hc_silu_div + input_mix_up + hc_mix` into 1 PDL kernel. For `rows >= 2`,
         // `LinearRows` Tensor Core MMA (`rows_bf16_k256`) + vectorized `hc_mix` is faster.
-        if hc.fp8.is_none() && rows == 1 && cfg.hc_count == 4 && lr == 256 {
+        if let (Some(down_bf), Some(up_bf)) =
+            (hc.input_mix_down.as_bf16(), hc.input_mix_up.as_bf16())
+            && rows == 1
+            && cfg.hc_count == 4
+            && lr == 256
+        {
             let hn = scratch.hyper_normed.slice(..rows * hc_h);
             if let Some(inject) = &hc.block_inject {
                 let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
@@ -3117,14 +3137,14 @@ impl Qwen4Model {
                 linear.gemm_bf16(
                     stream,
                     &mut [
-                        Bf16Proj::new(&hc.input_mix_down, &hn, &mut down_v),
+                        Bf16Proj::new(down_bf, &hn, &mut down_v),
                         Bf16Proj::new(inject, &hn, &mut inj_v),
                     ],
                     rows,
                 )?;
                 ops.hc_up_mix_bf16(
                     stream,
-                    &hc.input_mix_up,
+                    up_bf,
                     &scratch.hc_down.slice(..rows * lr),
                     Some(&scratch.hc_inj_logits),
                     &scratch.hyper_normed.slice(..rows * hc_h),
@@ -3138,12 +3158,12 @@ impl Qwen4Model {
                 let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
                 linear.gemm_bf16(
                     stream,
-                    &mut [Bf16Proj::new(&hc.input_mix_down, &hn, &mut down_v)],
+                    &mut [Bf16Proj::new(down_bf, &hn, &mut down_v)],
                     rows,
                 )?;
                 ops.hc_up_mix_bf16(
                     stream,
-                    &hc.input_mix_up,
+                    up_bf,
                     &scratch.hc_down.slice(..rows * lr),
                     None,
                     &scratch.hyper_normed.slice(..rows * hc_h),
@@ -3158,24 +3178,100 @@ impl Qwen4Model {
         }
 
         let hn = scratch.hyper_normed.slice(..rows * hc_h);
-        if rows <= 8
-            && let Some((down_fp8, _)) = &hc.fp8
-        {
-            dense_proj(
-                linear,
-                ops,
-                stream,
-                &hc.input_mix_down,
-                Some(down_fp8),
-                &hn,
-                &mut scratch.hc_down.slice_mut(..rows * lr),
-                rows,
-                lr,
-                hc_h,
-            )?;
-            if let Some(inject) = &hc.block_inject {
-                let mut inj_v = scratch.hc_inj_logits.slice_mut(..rows * cfg.hc_count);
-                ops.tiny_gemv_bf16_rows(stream, inject, &hn, &mut inj_v, rows, cfg.hc_count, hc_h)?;
+        let mut did_silu_div = false;
+        match &hc.input_mix_down {
+            Qwen4DenseMatrix::Fp8(down_fp8)
+                if (1..=8).contains(&rows) && hc_h.is_multiple_of(16) =>
+            {
+                let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
+                if let Some(inject) = &hc.block_inject {
+                    ops.hc_down_fp8_rows(
+                        stream,
+                        &down_fp8.q,
+                        &down_fp8.scale,
+                        Some(inject),
+                        &hn,
+                        &mut down_v,
+                        Some(&mut scratch.hc_inj_w),
+                        rows,
+                        lr,
+                        cfg.hc_count,
+                        hc_h,
+                    )?;
+                } else {
+                    ops.hc_down_fp8_rows(
+                        stream,
+                        &down_fp8.q,
+                        &down_fp8.scale,
+                        None,
+                        &hn,
+                        &mut down_v,
+                        None,
+                        rows,
+                        lr,
+                        cfg.hc_count,
+                        hc_h,
+                    )?;
+                }
+                did_silu_div = true;
+            }
+            Qwen4DenseMatrix::Bf16 { w: down_bf, .. } => {
+                if let Some(inject) = &hc.block_inject {
+                    let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
+                    let mut inj_v = scratch.hc_inj_logits.slice_mut(..rows * cfg.hc_count);
+                    linear.gemm_bf16(
+                        stream,
+                        &mut [
+                            Bf16Proj::new(down_bf, &hn, &mut down_v),
+                            Bf16Proj::new(inject, &hn, &mut inj_v),
+                        ],
+                        rows,
+                    )?;
+                } else {
+                    let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
+                    linear.gemm_bf16(
+                        stream,
+                        &mut [Bf16Proj::new(down_bf, &hn, &mut down_v)],
+                        rows,
+                    )?;
+                }
+            }
+            Qwen4DenseMatrix::Fp8(_) => {
+                {
+                    let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
+                    linear.run(
+                        stream,
+                        ops,
+                        &mut [DenseProj::new(&hc.input_mix_down, &hn, &mut down_v)],
+                        rows,
+                        fp8_scratch,
+                    )?;
+                }
+                if let Some(inject) = &hc.block_inject {
+                    let mut inj_v = scratch.hc_inj_logits.slice_mut(..rows * cfg.hc_count);
+                    if rows <= 8 {
+                        ops.tiny_gemv_bf16_rows(
+                            stream,
+                            inject,
+                            &hn,
+                            &mut inj_v,
+                            rows,
+                            cfg.hc_count,
+                            hc_h,
+                        )?;
+                    } else {
+                        linear.gemm_bf16(
+                            stream,
+                            &mut [Bf16Proj::new(inject, &hn, &mut inj_v)],
+                            rows,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        if !did_silu_div {
+            if hc.block_inject.is_some() {
                 ops.hc_silu_div(
                     stream,
                     &mut scratch.hc_down.slice_mut(..rows * lr),
@@ -3196,58 +3292,19 @@ impl Qwen4Model {
                     cfg.hc_count,
                 )?;
             }
-        } else if let Some(inject) = &hc.block_inject {
-            let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
-            let mut inj_v = scratch.hc_inj_logits.slice_mut(..rows * cfg.hc_count);
-            linear.gemm_bf16(
-                stream,
-                &mut [
-                    Bf16Proj::new(&hc.input_mix_down, &hn, &mut down_v),
-                    Bf16Proj::new(inject, &hn, &mut inj_v),
-                ],
-                rows,
-            )?;
-            ops.hc_silu_div(
-                stream,
-                &mut scratch.hc_down.slice_mut(..rows * lr),
-                Some(&scratch.hc_inj_logits),
-                Some(&mut scratch.hc_inj_w),
-                rows,
-                lr,
-                cfg.hc_count,
-            )?;
-        } else {
-            let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
-            linear.gemm_bf16(
-                stream,
-                &mut [Bf16Proj::new(&hc.input_mix_down, &hn, &mut down_v)],
-                rows,
-            )?;
-            ops.hc_silu_div(
-                stream,
-                &mut scratch.hc_down.slice_mut(..rows * lr),
-                None,
-                None,
-                rows,
-                lr,
-                cfg.hc_count,
-            )?;
         }
 
-        let down_in = scratch.hc_down.slice(..rows * lr);
-        let mut up_out = scratch.hc_up.slice_mut(..rows * hc_h);
-        dense_proj(
-            linear,
-            ops,
-            stream,
-            &hc.input_mix_up,
-            hc.fp8.as_ref().map(|(_, u)| u),
-            &down_in,
-            &mut up_out,
-            rows,
-            hc_h,
-            lr,
-        )?;
+        {
+            let down_in = scratch.hc_down.slice(..rows * lr);
+            let mut up_out = scratch.hc_up.slice_mut(..rows * hc_h);
+            linear.run(
+                stream,
+                ops,
+                &mut [DenseProj::new(&hc.input_mix_up, &down_in, &mut up_out)],
+                rows,
+                fp8_scratch,
+            )?;
+        }
 
         ops.hc_mix(
             stream,
@@ -3261,16 +3318,31 @@ impl Qwen4Model {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thin wrapper forwarding shared linear/ops/fp8 scratch"
+    )]
     fn run_hc(
         linear: &DenseLinear,
         ops: &Qwen4Ops,
+        fp8_scratch: &mut Fp8Rows,
         stream: &Arc<CudaStream>,
         cfg: &Qwen4Config,
         hc: &HyperConnectionWeights,
         scratch: &mut Scratch,
         rows: usize,
     ) -> anyhow::Result<()> {
-        Self::run_hc_inner(linear, ops, stream, cfg, hc, scratch, rows, false)
+        Self::run_hc_inner(
+            linear,
+            ops,
+            fp8_scratch,
+            stream,
+            cfg,
+            hc,
+            scratch,
+            rows,
+            false,
+        )
     }
 
     /// Read-only target verify forward pass over `rows` (`2..=MAX_QWEN4_VERIFY`) tokens:
@@ -3340,44 +3412,19 @@ impl Qwen4Model {
                     cfg.ple_head_dim(),
                     eos_i64,
                 )?;
-                let ple_in = self.scratch.ple_embed.slice(..rows * cfg.ple_dim());
-                let mut key_out = self.scratch.qkv.slice_mut(..rows * hc_h);
-                let mut val_out = self.scratch.ple_val.slice_mut(..rows * h);
-                if rows <= 8
-                    && let Some((kf, vf)) = &ple_w.fp8
                 {
-                    dense_proj(
-                        &self.linear,
+                    let ple_in = self.scratch.ple_embed.slice(..rows * cfg.ple_dim());
+                    let mut key_out = self.scratch.qkv.slice_mut(..rows * hc_h);
+                    let mut val_out = self.scratch.ple_val.slice_mut(..rows * h);
+                    self.linear.run(
+                        &self.stream,
                         &self.ops,
-                        &self.stream,
-                        &ple_w.key_proj,
-                        Some(kf),
-                        &ple_in,
-                        &mut key_out,
-                        rows,
-                        hc_h,
-                        cfg.ple_dim(),
-                    )?;
-                    dense_proj(
-                        &self.linear,
-                        &self.ops,
-                        &self.stream,
-                        &ple_w.value_proj,
-                        Some(vf),
-                        &ple_in,
-                        &mut val_out,
-                        rows,
-                        h,
-                        cfg.ple_dim(),
-                    )?;
-                } else {
-                    self.linear.gemm_bf16(
-                        &self.stream,
                         &mut [
-                            Bf16Proj::new(&ple_w.key_proj, &ple_in, &mut key_out),
-                            Bf16Proj::new(&ple_w.value_proj, &ple_in, &mut val_out),
+                            DenseProj::new(&ple_w.key_proj, &ple_in, &mut key_out),
+                            DenseProj::new(&ple_w.value_proj, &ple_in, &mut val_out),
                         ],
                         rows,
+                        &mut self.fp8_scratch,
                     )?;
                 }
                 self.ops.rms_norm_1p(
@@ -3434,6 +3481,7 @@ impl Qwen4Model {
             Self::run_hc_inner(
                 &self.linear,
                 &self.ops,
+                &mut self.fp8_scratch,
                 &self.stream,
                 cfg,
                 &lw.attn_hc,
@@ -3444,65 +3492,45 @@ impl Qwen4Model {
 
             match (&lw.attn, &mut self.layers[l]) {
                 (Qwen4AttnWeights::Linear(gdn), LayerState::Linear(st)) => {
-                    let x = self.scratch.mixed.slice(..rows * h);
-                    let mut qkv_out = self.scratch.qkv.slice_mut(..rows * conv_dim);
-                    let mut z_out = self.scratch.z_or_q.slice_mut(..rows * v_dim);
-                    let mut b_out = self.scratch.b_in.slice_mut(..rows * nv);
-                    let mut a_out = self.scratch.a_in.slice_mut(..rows * nv);
-                    if let Some((qkv_f, z_f, _)) = &gdn.fp8 {
-                        dense_proj(
-                            &self.linear,
-                            &self.ops,
-                            &self.stream,
-                            &gdn.in_proj_qkv,
-                            Some(qkv_f),
-                            &x,
-                            &mut qkv_out,
-                            rows,
-                            conv_dim,
-                            h,
-                        )?;
-                        dense_proj(
-                            &self.linear,
-                            &self.ops,
-                            &self.stream,
-                            &gdn.in_proj_z,
-                            Some(z_f),
-                            &x,
-                            &mut z_out,
-                            rows,
-                            v_dim,
-                            h,
-                        )?;
-                        self.ops.tiny_gemv_bf16_rows(
-                            &self.stream,
-                            &gdn.in_proj_b,
-                            &x,
-                            &mut b_out,
-                            rows,
-                            nv,
-                            h,
-                        )?;
-                        self.ops.tiny_gemv_bf16_rows(
-                            &self.stream,
-                            &gdn.in_proj_a,
-                            &x,
-                            &mut a_out,
-                            rows,
-                            nv,
-                            h,
-                        )?;
-                    } else {
-                        self.linear.gemm_bf16(
-                            &self.stream,
-                            &mut [
-                                Bf16Proj::new(&gdn.in_proj_qkv, &x, &mut qkv_out),
-                                Bf16Proj::new(&gdn.in_proj_z, &x, &mut z_out),
-                                Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
-                                Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
-                            ],
-                            rows,
-                        )?;
+                    {
+                        let x = self.scratch.mixed.slice(..rows * h);
+                        let mut qkv_out = self.scratch.qkv.slice_mut(..rows * conv_dim);
+                        let mut z_out = self.scratch.z_or_q.slice_mut(..rows * v_dim);
+                        let mut b_out = self.scratch.b_in.slice_mut(..rows * nv);
+                        let mut a_out = self.scratch.a_in.slice_mut(..rows * nv);
+                        if let (Some(qkv_bf), Some(z_bf)) =
+                            (gdn.in_proj_qkv.as_bf16(), gdn.in_proj_z.as_bf16())
+                        {
+                            self.linear.gemm_bf16(
+                                &self.stream,
+                                &mut [
+                                    Bf16Proj::new(qkv_bf, &x, &mut qkv_out),
+                                    Bf16Proj::new(z_bf, &x, &mut z_out),
+                                    Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
+                                    Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
+                                ],
+                                rows,
+                            )?;
+                        } else {
+                            self.linear.run(
+                                &self.stream,
+                                &self.ops,
+                                &mut [
+                                    DenseProj::new(&gdn.in_proj_qkv, &x, &mut qkv_out),
+                                    DenseProj::new(&gdn.in_proj_z, &x, &mut z_out),
+                                ],
+                                rows,
+                                &mut self.fp8_scratch,
+                            )?;
+                            self.linear.gemm_bf16(
+                                &self.stream,
+                                &mut [
+                                    Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
+                                    Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
+                                ],
+                                rows,
+                            )?;
+                        }
                     }
 
                     self.ops.gdn_conv1d_silu_verify(
@@ -3541,84 +3569,36 @@ impl Qwen4Model {
                         eps,
                         cfg.linear_gate_is_sigmoid(),
                     )?;
-                    dense_proj(
-                        &self.linear,
-                        &self.ops,
-                        &self.stream,
-                        &gdn.out_proj,
-                        gdn.fp8.as_ref().map(|t| &t.2),
-                        &self.scratch.normed_or_attn.slice(..rows * v_dim),
-                        &mut self.scratch.block_out.slice_mut(..rows * h),
-                        rows,
-                        h,
-                        v_dim,
-                    )?;
+                    {
+                        let x_out = self.scratch.normed_or_attn.slice(..rows * v_dim);
+                        let mut out_b = self.scratch.block_out.slice_mut(..rows * h);
+                        self.linear.run(
+                            &self.stream,
+                            &self.ops,
+                            &mut [DenseProj::new(&gdn.out_proj, &x_out, &mut out_b)],
+                            rows,
+                            &mut self.fp8_scratch,
+                        )?;
+                    }
                 }
                 (Qwen4AttnWeights::Full(qsa), LayerState::Full(st)) => {
-                    let x = self.scratch.mixed.slice(..rows * h);
-                    let mut qp_out = self.scratch.qkv.slice_mut(..rows * q_dim * 2);
-                    let mut kp_out = self.scratch.k_proj.slice_mut(..rows * kv_dim);
-                    let mut vp_out = self.scratch.v_proj.slice_mut(..rows * kv_dim);
-                    let mut iq_out = self.scratch.idx_qk.slice_mut(..rows * idx_dim);
-                    if let Some((qf, kf, vf, _, iqf)) = &qsa.fp8 {
-                        dense_proj(
-                            &self.linear,
+                    {
+                        let x = self.scratch.mixed.slice(..rows * h);
+                        let mut qp_out = self.scratch.qkv.slice_mut(..rows * q_dim * 2);
+                        let mut kp_out = self.scratch.k_proj.slice_mut(..rows * kv_dim);
+                        let mut vp_out = self.scratch.v_proj.slice_mut(..rows * kv_dim);
+                        let mut iq_out = self.scratch.idx_qk.slice_mut(..rows * idx_dim);
+                        self.linear.run(
+                            &self.stream,
                             &self.ops,
-                            &self.stream,
-                            &qsa.q_proj,
-                            Some(qf),
-                            &x,
-                            &mut qp_out,
-                            rows,
-                            q_dim * 2,
-                            h,
-                        )?;
-                        dense_proj(
-                            &self.linear,
-                            &self.ops,
-                            &self.stream,
-                            &qsa.k_proj,
-                            Some(kf),
-                            &x,
-                            &mut kp_out,
-                            rows,
-                            kv_dim,
-                            h,
-                        )?;
-                        dense_proj(
-                            &self.linear,
-                            &self.ops,
-                            &self.stream,
-                            &qsa.v_proj,
-                            Some(vf),
-                            &x,
-                            &mut vp_out,
-                            rows,
-                            kv_dim,
-                            h,
-                        )?;
-                        dense_proj(
-                            &self.linear,
-                            &self.ops,
-                            &self.stream,
-                            &qsa.idx_qk_proj,
-                            Some(iqf),
-                            &x,
-                            &mut iq_out,
-                            rows,
-                            idx_dim,
-                            h,
-                        )?;
-                    } else {
-                        self.linear.gemm_bf16(
-                            &self.stream,
                             &mut [
-                                Bf16Proj::new(&qsa.q_proj, &x, &mut qp_out),
-                                Bf16Proj::new(&qsa.k_proj, &x, &mut kp_out),
-                                Bf16Proj::new(&qsa.v_proj, &x, &mut vp_out),
-                                Bf16Proj::new(&qsa.idx_qk_proj, &x, &mut iq_out),
+                                DenseProj::new(&qsa.q_proj, &x, &mut qp_out),
+                                DenseProj::new(&qsa.k_proj, &x, &mut kp_out),
+                                DenseProj::new(&qsa.v_proj, &x, &mut vp_out),
+                                DenseProj::new(&qsa.idx_qk_proj, &x, &mut iq_out),
                             ],
                             rows,
+                            &mut self.fp8_scratch,
                         )?;
                     }
 
@@ -3669,24 +3649,24 @@ impl Qwen4Model {
                         self.scratch.qsa_host_stage.as_mut(),
                         &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
                         &self.scratch.pos_dev,
+                        None,
                         rows,
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
                         group_budget,
                         !run_select,
                     )?;
-                    dense_proj(
-                        &self.linear,
-                        &self.ops,
-                        &self.stream,
-                        &qsa.o_proj,
-                        qsa.fp8.as_ref().map(|t| &t.3),
-                        &self.scratch.normed_or_attn.slice(..rows * q_dim),
-                        &mut self.scratch.block_out.slice_mut(..rows * h),
-                        rows,
-                        h,
-                        q_dim,
-                    )?;
+                    {
+                        let x_o = self.scratch.normed_or_attn.slice(..rows * q_dim);
+                        let mut out_o = self.scratch.block_out.slice_mut(..rows * h);
+                        self.linear.run(
+                            &self.stream,
+                            &self.ops,
+                            &mut [DenseProj::new(&qsa.o_proj, &x_o, &mut out_o)],
+                            rows,
+                            &mut self.fp8_scratch,
+                        )?;
+                    }
                 }
                 _ => unreachable!("layer weight and state types always match"),
             }
@@ -3723,6 +3703,7 @@ impl Qwen4Model {
             Self::run_hc_inner(
                 &self.linear,
                 &self.ops,
+                &mut self.fp8_scratch,
                 &self.stream,
                 cfg,
                 &lw.mlp_hc,
@@ -3741,62 +3722,37 @@ impl Qwen4Model {
                 let mut gate_out = self.scratch.shared_gate_proj.slice_mut(..rows * s_inter);
                 let mut up_out = self.scratch.shared_up_proj.slice_mut(..rows * s_inter);
                 let mut scalar_gate_out = self.scratch.shared_gate.slice_mut(..rows);
-                if let Some((rf, sgf, suf, _)) = &moe.fp8 {
-                    dense_proj(
-                        &self.linear,
-                        &self.ops,
+                if let (Some(sg_bf), Some(su_bf)) =
+                    (moe.shared_gate_proj.as_bf16(), moe.shared_up_proj.as_bf16())
+                {
+                    self.linear.gemm_bf16(
                         &self.stream,
-                        &moe.gate,
-                        Some(rf),
-                        &x,
-                        &mut router_out,
+                        &mut [
+                            Bf16Proj::new(&moe.gate, &x, &mut router_out),
+                            Bf16Proj::new(sg_bf, &x, &mut gate_out),
+                            Bf16Proj::new(su_bf, &x, &mut up_out),
+                            Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
+                        ],
                         rows,
-                        cfg.num_experts,
-                        h,
-                    )?;
-                    dense_proj(
-                        &self.linear,
-                        &self.ops,
-                        &self.stream,
-                        &moe.shared_gate_proj,
-                        Some(sgf),
-                        &x,
-                        &mut gate_out,
-                        rows,
-                        s_inter,
-                        h,
-                    )?;
-                    dense_proj(
-                        &self.linear,
-                        &self.ops,
-                        &self.stream,
-                        &moe.shared_up_proj,
-                        Some(suf),
-                        &x,
-                        &mut up_out,
-                        rows,
-                        s_inter,
-                        h,
-                    )?;
-                    self.ops.tiny_gemv_bf16_rows(
-                        &self.stream,
-                        &moe.shared_expert_gate,
-                        &x,
-                        &mut scalar_gate_out,
-                        rows,
-                        1,
-                        h,
                     )?;
                 } else {
                     self.linear.gemm_bf16(
                         &self.stream,
                         &mut [
                             Bf16Proj::new(&moe.gate, &x, &mut router_out),
-                            Bf16Proj::new(&moe.shared_gate_proj, &x, &mut gate_out),
-                            Bf16Proj::new(&moe.shared_up_proj, &x, &mut up_out),
                             Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
                         ],
                         rows,
+                    )?;
+                    self.linear.run(
+                        &self.stream,
+                        &self.ops,
+                        &mut [
+                            DenseProj::new(&moe.shared_gate_proj, &x, &mut gate_out),
+                            DenseProj::new(&moe.shared_up_proj, &x, &mut up_out),
+                        ],
+                        rows,
+                        &mut self.fp8_scratch,
                     )?;
                 }
             }
@@ -3818,18 +3774,17 @@ impl Qwen4Model {
                 &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
                 rows * s_inter,
             )?;
-            dense_proj(
-                &self.linear,
-                &self.ops,
-                &self.stream,
-                &moe.shared_down_proj,
-                moe.fp8.as_ref().map(|t| &t.3),
-                &self.scratch.shared_act.slice(..rows * s_inter),
-                &mut self.scratch.shared_out.slice_mut(..rows * h),
-                rows,
-                h,
-                s_inter,
-            )?;
+            {
+                let x_sd = self.scratch.shared_act.slice(..rows * s_inter);
+                let mut out_sd = self.scratch.shared_out.slice_mut(..rows * h);
+                self.linear.run(
+                    &self.stream,
+                    &self.ops,
+                    &mut [DenseProj::new(&moe.shared_down_proj, &x_sd, &mut out_sd)],
+                    rows,
+                    &mut self.fp8_scratch,
+                )?;
+            }
             if let Some(edit) = self
                 .abliteration
                 .as_ref()
@@ -3943,6 +3898,7 @@ impl Qwen4Model {
         Self::run_hc_inner(
             &self.linear,
             &self.ops,
+            &mut self.fp8_scratch,
             &self.stream,
             cfg,
             &self.weights.final_hc,
@@ -3950,24 +3906,19 @@ impl Qwen4Model {
             rows,
             hyper_normed_ready,
         )?;
-        let hidden_all = self.scratch.mixed.slice(..rows * h);
-        let mut logits_all = verify.verify_logits.slice_mut(..rows * cfg.vocab_size);
-        if let Some(lm_fp8) = &self.weights.lm_head_fp8 {
-            self.ops.gemv_fp8_rows(
+        {
+            let hidden_all = self.scratch.mixed.slice(..rows * h);
+            let mut logits_all = verify.verify_logits.slice_mut(..rows * cfg.vocab_size);
+            self.linear.run(
                 &self.stream,
-                &lm_fp8.q,
-                &lm_fp8.scale,
-                &hidden_all,
-                &mut logits_all,
+                &self.ops,
+                &mut [DenseProj::new(
+                    &self.weights.lm_head,
+                    &hidden_all,
+                    &mut logits_all,
+                )],
                 rows,
-                cfg.vocab_size,
-                h,
-            )?;
-        } else if let Some(lm_head) = &self.weights.lm_head {
-            self.linear.gemm_bf16(
-                &self.stream,
-                &mut [Bf16Proj::new(lm_head, &hidden_all, &mut logits_all)],
-                rows,
+                &mut self.fp8_scratch,
             )?;
         }
         self.ops.argmax_bf16_rows(
@@ -4043,44 +3994,19 @@ impl Qwen4Model {
                     eos_i64,
                 )?;
 
-                let ple_in = self.scratch.ple_embed.slice(..rows * cfg.ple_dim());
-                let mut key_out = self.scratch.qkv.slice_mut(..rows * hc_h);
-                let mut val_out = self.scratch.ple_val.slice_mut(..rows * h);
-                if rows <= 8
-                    && let Some((kf, vf)) = &ple_w.fp8
                 {
-                    dense_proj(
-                        &self.linear,
+                    let ple_in = self.scratch.ple_embed.slice(..rows * cfg.ple_dim());
+                    let mut key_out = self.scratch.qkv.slice_mut(..rows * hc_h);
+                    let mut val_out = self.scratch.ple_val.slice_mut(..rows * h);
+                    self.linear.run(
+                        &self.stream,
                         &self.ops,
-                        &self.stream,
-                        &ple_w.key_proj,
-                        Some(kf),
-                        &ple_in,
-                        &mut key_out,
-                        rows,
-                        hc_h,
-                        cfg.ple_dim(),
-                    )?;
-                    dense_proj(
-                        &self.linear,
-                        &self.ops,
-                        &self.stream,
-                        &ple_w.value_proj,
-                        Some(vf),
-                        &ple_in,
-                        &mut val_out,
-                        rows,
-                        h,
-                        cfg.ple_dim(),
-                    )?;
-                } else {
-                    self.linear.gemm_bf16(
-                        &self.stream,
                         &mut [
-                            Bf16Proj::new(&ple_w.key_proj, &ple_in, &mut key_out),
-                            Bf16Proj::new(&ple_w.value_proj, &ple_in, &mut val_out),
+                            DenseProj::new(&ple_w.key_proj, &ple_in, &mut key_out),
+                            DenseProj::new(&ple_w.value_proj, &ple_in, &mut val_out),
                         ],
                         rows,
+                        &mut self.fp8_scratch,
                     )?;
                 }
 
@@ -4138,6 +4064,7 @@ impl Qwen4Model {
             Self::run_hc_inner(
                 &self.linear,
                 &self.ops,
+                &mut self.fp8_scratch,
                 &self.stream,
                 cfg,
                 &lw.attn_hc,
@@ -4149,67 +4076,45 @@ impl Qwen4Model {
             // Attention block: Gated DeltaNet or Qwen Sparse Attention.
             match (&lw.attn, &mut self.layers[l]) {
                 (Qwen4AttnWeights::Linear(gdn), LayerState::Linear(st)) => {
-                    let x = self.scratch.mixed.slice(..rows * h);
-                    let mut qkv_out = self.scratch.qkv.slice_mut(..rows * conv_dim);
-                    let mut z_out = self.scratch.z_or_q.slice_mut(..rows * v_dim);
-                    let mut b_out = self.scratch.b_in.slice_mut(..rows * nv);
-                    let mut a_out = self.scratch.a_in.slice_mut(..rows * nv);
-                    if rows <= 8
-                        && let Some((qkv_f, z_f, _)) = &gdn.fp8
                     {
-                        dense_proj(
-                            &self.linear,
-                            &self.ops,
-                            &self.stream,
-                            &gdn.in_proj_qkv,
-                            Some(qkv_f),
-                            &x,
-                            &mut qkv_out,
-                            rows,
-                            conv_dim,
-                            h,
-                        )?;
-                        dense_proj(
-                            &self.linear,
-                            &self.ops,
-                            &self.stream,
-                            &gdn.in_proj_z,
-                            Some(z_f),
-                            &x,
-                            &mut z_out,
-                            rows,
-                            v_dim,
-                            h,
-                        )?;
-                        self.ops.tiny_gemv_bf16_rows(
-                            &self.stream,
-                            &gdn.in_proj_b,
-                            &x,
-                            &mut b_out,
-                            rows,
-                            nv,
-                            h,
-                        )?;
-                        self.ops.tiny_gemv_bf16_rows(
-                            &self.stream,
-                            &gdn.in_proj_a,
-                            &x,
-                            &mut a_out,
-                            rows,
-                            nv,
-                            h,
-                        )?;
-                    } else {
-                        self.linear.gemm_bf16(
-                            &self.stream,
-                            &mut [
-                                Bf16Proj::new(&gdn.in_proj_qkv, &x, &mut qkv_out),
-                                Bf16Proj::new(&gdn.in_proj_z, &x, &mut z_out),
-                                Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
-                                Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
-                            ],
-                            rows,
-                        )?;
+                        let x = self.scratch.mixed.slice(..rows * h);
+                        let mut qkv_out = self.scratch.qkv.slice_mut(..rows * conv_dim);
+                        let mut z_out = self.scratch.z_or_q.slice_mut(..rows * v_dim);
+                        let mut b_out = self.scratch.b_in.slice_mut(..rows * nv);
+                        let mut a_out = self.scratch.a_in.slice_mut(..rows * nv);
+                        if let (Some(qkv_bf), Some(z_bf)) =
+                            (gdn.in_proj_qkv.as_bf16(), gdn.in_proj_z.as_bf16())
+                        {
+                            self.linear.gemm_bf16(
+                                &self.stream,
+                                &mut [
+                                    Bf16Proj::new(qkv_bf, &x, &mut qkv_out),
+                                    Bf16Proj::new(z_bf, &x, &mut z_out),
+                                    Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
+                                    Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
+                                ],
+                                rows,
+                            )?;
+                        } else {
+                            self.linear.run(
+                                &self.stream,
+                                &self.ops,
+                                &mut [
+                                    DenseProj::new(&gdn.in_proj_qkv, &x, &mut qkv_out),
+                                    DenseProj::new(&gdn.in_proj_z, &x, &mut z_out),
+                                ],
+                                rows,
+                                &mut self.fp8_scratch,
+                            )?;
+                            self.linear.gemm_bf16(
+                                &self.stream,
+                                &mut [
+                                    Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
+                                    Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
+                                ],
+                                rows,
+                            )?;
+                        }
                     }
 
                     self.ops.gdn_conv1d_silu(
@@ -4244,86 +4149,36 @@ impl Qwen4Model {
                         eps,
                         cfg.linear_gate_is_sigmoid(),
                     )?;
-                    dense_proj(
-                        &self.linear,
-                        &self.ops,
-                        &self.stream,
-                        &gdn.out_proj,
-                        gdn.fp8.as_ref().map(|t| &t.2),
-                        &self.scratch.normed_or_attn.slice(..rows * v_dim),
-                        &mut self.scratch.block_out.slice_mut(..rows * h),
-                        rows,
-                        h,
-                        v_dim,
-                    )?;
+                    {
+                        let x_out = self.scratch.normed_or_attn.slice(..rows * v_dim);
+                        let mut out_b = self.scratch.block_out.slice_mut(..rows * h);
+                        self.linear.run(
+                            &self.stream,
+                            &self.ops,
+                            &mut [DenseProj::new(&gdn.out_proj, &x_out, &mut out_b)],
+                            rows,
+                            &mut self.fp8_scratch,
+                        )?;
+                    }
                 }
                 (Qwen4AttnWeights::Full(qsa), LayerState::Full(st)) => {
-                    let x = self.scratch.mixed.slice(..rows * h);
-                    let mut qp_out = self.scratch.qkv.slice_mut(..rows * q_dim * 2);
-                    let mut kp_out = self.scratch.k_proj.slice_mut(..rows * kv_dim);
-                    let mut vp_out = self.scratch.v_proj.slice_mut(..rows * kv_dim);
-                    let mut iq_out = self.scratch.idx_qk.slice_mut(..rows * idx_dim);
-                    if rows <= 8
-                        && let Some((qf, kf, vf, _, iqf)) = &qsa.fp8
                     {
-                        dense_proj(
-                            &self.linear,
+                        let x = self.scratch.mixed.slice(..rows * h);
+                        let mut qp_out = self.scratch.qkv.slice_mut(..rows * q_dim * 2);
+                        let mut kp_out = self.scratch.k_proj.slice_mut(..rows * kv_dim);
+                        let mut vp_out = self.scratch.v_proj.slice_mut(..rows * kv_dim);
+                        let mut iq_out = self.scratch.idx_qk.slice_mut(..rows * idx_dim);
+                        self.linear.run(
+                            &self.stream,
                             &self.ops,
-                            &self.stream,
-                            &qsa.q_proj,
-                            Some(qf),
-                            &x,
-                            &mut qp_out,
-                            rows,
-                            q_dim * 2,
-                            h,
-                        )?;
-                        dense_proj(
-                            &self.linear,
-                            &self.ops,
-                            &self.stream,
-                            &qsa.k_proj,
-                            Some(kf),
-                            &x,
-                            &mut kp_out,
-                            rows,
-                            kv_dim,
-                            h,
-                        )?;
-                        dense_proj(
-                            &self.linear,
-                            &self.ops,
-                            &self.stream,
-                            &qsa.v_proj,
-                            Some(vf),
-                            &x,
-                            &mut vp_out,
-                            rows,
-                            kv_dim,
-                            h,
-                        )?;
-                        dense_proj(
-                            &self.linear,
-                            &self.ops,
-                            &self.stream,
-                            &qsa.idx_qk_proj,
-                            Some(iqf),
-                            &x,
-                            &mut iq_out,
-                            rows,
-                            idx_dim,
-                            h,
-                        )?;
-                    } else {
-                        self.linear.gemm_bf16(
-                            &self.stream,
                             &mut [
-                                Bf16Proj::new(&qsa.q_proj, &x, &mut qp_out),
-                                Bf16Proj::new(&qsa.k_proj, &x, &mut kp_out),
-                                Bf16Proj::new(&qsa.v_proj, &x, &mut vp_out),
-                                Bf16Proj::new(&qsa.idx_qk_proj, &x, &mut iq_out),
+                                DenseProj::new(&qsa.q_proj, &x, &mut qp_out),
+                                DenseProj::new(&qsa.k_proj, &x, &mut kp_out),
+                                DenseProj::new(&qsa.v_proj, &x, &mut vp_out),
+                                DenseProj::new(&qsa.idx_qk_proj, &x, &mut iq_out),
                             ],
                             rows,
+                            &mut self.fp8_scratch,
                         )?;
                     }
 
@@ -4371,24 +4226,24 @@ impl Qwen4Model {
                         self.scratch.qsa_host_stage.as_mut(),
                         &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
                         &self.scratch.pos_dev,
+                        (rows > 8).then_some(self.pos),
                         rows,
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
                         group_budget,
                         !run_select,
                     )?;
-                    dense_proj(
-                        &self.linear,
-                        &self.ops,
-                        &self.stream,
-                        &qsa.o_proj,
-                        qsa.fp8.as_ref().map(|t| &t.3),
-                        &self.scratch.normed_or_attn.slice(..rows * q_dim),
-                        &mut self.scratch.block_out.slice_mut(..rows * h),
-                        rows,
-                        h,
-                        q_dim,
-                    )?;
+                    {
+                        let x_o = self.scratch.normed_or_attn.slice(..rows * q_dim);
+                        let mut out_o = self.scratch.block_out.slice_mut(..rows * h);
+                        self.linear.run(
+                            &self.stream,
+                            &self.ops,
+                            &mut [DenseProj::new(&qsa.o_proj, &x_o, &mut out_o)],
+                            rows,
+                            &mut self.fp8_scratch,
+                        )?;
+                    }
                 }
                 _ => unreachable!("layer weight and state types always match"),
             }
@@ -4427,6 +4282,7 @@ impl Qwen4Model {
             Self::run_hc_inner(
                 &self.linear,
                 &self.ops,
+                &mut self.fp8_scratch,
                 &self.stream,
                 cfg,
                 &lw.mlp_hc,
@@ -4446,64 +4302,37 @@ impl Qwen4Model {
                 let mut gate_out = self.scratch.shared_gate_proj.slice_mut(..rows * s_inter);
                 let mut up_out = self.scratch.shared_up_proj.slice_mut(..rows * s_inter);
                 let mut scalar_gate_out = self.scratch.shared_gate.slice_mut(..rows);
-                if rows <= 8
-                    && let Some((rf, sgf, suf, _)) = &moe.fp8
+                if let (Some(sg_bf), Some(su_bf)) =
+                    (moe.shared_gate_proj.as_bf16(), moe.shared_up_proj.as_bf16())
                 {
-                    dense_proj(
-                        &self.linear,
-                        &self.ops,
+                    self.linear.gemm_bf16(
                         &self.stream,
-                        &moe.gate,
-                        Some(rf),
-                        &x,
-                        &mut router_out,
+                        &mut [
+                            Bf16Proj::new(&moe.gate, &x, &mut router_out),
+                            Bf16Proj::new(sg_bf, &x, &mut gate_out),
+                            Bf16Proj::new(su_bf, &x, &mut up_out),
+                            Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
+                        ],
                         rows,
-                        cfg.num_experts,
-                        h,
-                    )?;
-                    dense_proj(
-                        &self.linear,
-                        &self.ops,
-                        &self.stream,
-                        &moe.shared_gate_proj,
-                        Some(sgf),
-                        &x,
-                        &mut gate_out,
-                        rows,
-                        s_inter,
-                        h,
-                    )?;
-                    dense_proj(
-                        &self.linear,
-                        &self.ops,
-                        &self.stream,
-                        &moe.shared_up_proj,
-                        Some(suf),
-                        &x,
-                        &mut up_out,
-                        rows,
-                        s_inter,
-                        h,
-                    )?;
-                    self.ops.tiny_gemv_bf16_rows(
-                        &self.stream,
-                        &moe.shared_expert_gate,
-                        &x,
-                        &mut scalar_gate_out,
-                        rows,
-                        1,
-                        h,
                     )?;
                 } else {
                     self.linear.gemm_bf16(
                         &self.stream,
                         &mut [
                             Bf16Proj::new(&moe.gate, &x, &mut router_out),
-                            Bf16Proj::new(&moe.shared_gate_proj, &x, &mut gate_out),
-                            Bf16Proj::new(&moe.shared_up_proj, &x, &mut up_out),
                             Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
                         ],
                         rows,
+                    )?;
+                    self.linear.run(
+                        &self.stream,
+                        &self.ops,
+                        &mut [
+                            DenseProj::new(&moe.shared_gate_proj, &x, &mut gate_out),
+                            DenseProj::new(&moe.shared_up_proj, &x, &mut up_out),
+                        ],
+                        rows,
+                        &mut self.fp8_scratch,
                     )?;
                 }
             }
@@ -4525,18 +4354,17 @@ impl Qwen4Model {
                 &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
                 rows * s_inter,
             )?;
-            dense_proj(
-                &self.linear,
-                &self.ops,
-                &self.stream,
-                &moe.shared_down_proj,
-                moe.fp8.as_ref().map(|t| &t.3),
-                &self.scratch.shared_act.slice(..rows * s_inter),
-                &mut self.scratch.shared_out.slice_mut(..rows * h),
-                rows,
-                h,
-                s_inter,
-            )?;
+            {
+                let x_sd = self.scratch.shared_act.slice(..rows * s_inter);
+                let mut out_sd = self.scratch.shared_out.slice_mut(..rows * h);
+                self.linear.run(
+                    &self.stream,
+                    &self.ops,
+                    &mut [DenseProj::new(&moe.shared_down_proj, &x_sd, &mut out_sd)],
+                    rows,
+                    &mut self.fp8_scratch,
+                )?;
+            }
             if let Some(edit) = self
                 .abliteration
                 .as_ref()
@@ -4647,6 +4475,7 @@ impl Qwen4Model {
             Self::run_hc_inner(
                 &self.linear,
                 &self.ops,
+                &mut self.fp8_scratch,
                 &self.stream,
                 cfg,
                 &self.weights.final_hc,
@@ -4656,27 +4485,17 @@ impl Qwen4Model {
             )?;
             let last_start = (rows - 1) * h;
             let last_hidden = self.scratch.mixed.slice(last_start..last_start + h);
-            if let Some(lm_fp8) = &self.weights.lm_head_fp8 {
-                self.ops.gemv_fp8(
-                    &self.stream,
-                    &lm_fp8.q,
-                    &lm_fp8.scale,
+            self.linear.run(
+                &self.stream,
+                &self.ops,
+                &mut [DenseProj::new(
+                    &self.weights.lm_head,
                     &last_hidden,
                     &mut self.scratch.logits,
-                    cfg.vocab_size,
-                    h,
-                )?;
-            } else if let Some(lm_head) = &self.weights.lm_head {
-                self.linear.gemm_bf16(
-                    &self.stream,
-                    &mut [Bf16Proj::new(
-                        lm_head,
-                        &last_hidden,
-                        &mut self.scratch.logits,
-                    )],
-                    1,
-                )?;
-            }
+                )],
+                1,
+                &mut self.fp8_scratch,
+            )?;
             self.ops.argmax_bf16(
                 &self.stream,
                 &self.scratch.logits,

@@ -439,11 +439,17 @@ impl LinearRows {
             (WeightKind::Bf16, 9216, "rows_bf16_k9216"),
             (WeightKind::Fp8, 9216, "rows_fp8_k9216"),
             (WeightKind::Bf16, 256, "rows_bf16_k256"),
+            (WeightKind::Fp8, 256, "rows_fp8_k256"),
             (WeightKind::Bf16, 512, "rows_bf16_k512"),
+            (WeightKind::Fp8, 512, "rows_fp8_k512"),
             (WeightKind::Bf16, 2048, "rows_bf16_k2048"),
+            (WeightKind::Fp8, 2048, "rows_fp8_k2048"),
             (WeightKind::Bf16, 6144, "rows_bf16_k6144"),
+            (WeightKind::Fp8, 6144, "rows_fp8_k6144"),
             (WeightKind::Bf16, 8192, "rows_bf16_k8192"),
+            (WeightKind::Fp8, 8192, "rows_fp8_k8192"),
             (WeightKind::Bf16, 10240, "rows_bf16_k10240"),
+            (WeightKind::Fp8, 10240, "rows_fp8_k10240"),
         ] {
             entries.push(Entry::load(&module, kind, k, WARP_SMEM, name)?);
         }
@@ -462,6 +468,20 @@ impl LinearRows {
                 2304,
                 WARP_SMEM,
                 "rows_fp8_k2304_argmax",
+            )?,
+            Entry::load(
+                &module,
+                WeightKind::Bf16,
+                2048,
+                WARP_SMEM,
+                "rows_bf16_k2048_argmax",
+            )?,
+            Entry::load(
+                &module,
+                WeightKind::Fp8,
+                2048,
+                WARP_SMEM,
+                "rows_fp8_k2048_argmax",
             )?,
             nvfp4_argmax,
         ];
