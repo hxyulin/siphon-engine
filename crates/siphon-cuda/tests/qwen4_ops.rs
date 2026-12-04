@@ -464,6 +464,71 @@ fn gdn_recurrence_matches_cpu_and_prefill_equals_step() -> anyhow::Result<()> {
             );
         }
     }
+
+    // Verify chunkwise parallel Tensor Core GDN prefill (`rows = 70`: 2 full C=32 chunks + 6-row
+    // tail) matches sequential step-by-step F32 recurrence on both outputs and final state.
+    let seq_long = 70usize;
+    let qkv_l = bf16_vec(seq_long * qkv_stride, &mut rng, 0.5);
+    let b_l = bf16_vec(seq_long * nv, &mut rng, 1.0);
+    let a_l = bf16_vec(seq_long * nv, &mut rng, 1.0);
+    let qkv_ld = s.clone_htod(&qkv_l)?;
+    let b_ld = s.clone_htod(&b_l)?;
+    let a_ld = s.clone_htod(&a_l)?;
+
+    let mut state_chunk = s.alloc_zeros::<f32>(nv * d * d)?;
+    let mut out_chunk = s.alloc_zeros::<bf16>(seq_long * nv * d)?;
+    ops.gdn_recurrence(
+        s,
+        &qkv_ld,
+        &b_ld,
+        &a_ld,
+        &a_log_d,
+        &dt_bias_d,
+        &mut state_chunk,
+        &mut out_chunk,
+        seq_long,
+        nk,
+        nv,
+    )?;
+    let out_chunk_h = s.clone_dtoh(&out_chunk)?;
+    let state_chunk_h = s.clone_dtoh(&state_chunk)?;
+
+    let mut state_ref = s.alloc_zeros::<f32>(nv * d * d)?;
+    let mut out_ref_all = Vec::with_capacity(out_chunk_h.len());
+    for t in 0..seq_long {
+        let qt = s.clone_htod(&qkv_l[t * qkv_stride..(t + 1) * qkv_stride])?;
+        let bt = s.clone_htod(&b_l[t * nv..(t + 1) * nv])?;
+        let at = s.clone_htod(&a_l[t * nv..(t + 1) * nv])?;
+        ops.gdn_recurrence(
+            s,
+            &qt,
+            &bt,
+            &at,
+            &a_log_d,
+            &dt_bias_d,
+            &mut state_ref,
+            &mut one_out,
+            1,
+            nk,
+            nv,
+        )?;
+        out_ref_all.extend_from_slice(&s.clone_dtoh(&one_out)?);
+    }
+    let state_ref_h = s.clone_dtoh(&state_ref)?;
+    let out_diff = max_abs_diff(&out_chunk_h, &out_ref_all);
+    let state_diff = state_chunk_h
+        .iter()
+        .zip(state_ref_h.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        out_diff <= 2e-2,
+        "chunkwise GDN output max diff {out_diff} > 2e-2"
+    );
+    assert!(
+        state_diff <= 3e-2,
+        "chunkwise GDN final state max diff {state_diff} > 3e-2"
+    );
     Ok(())
 }
 

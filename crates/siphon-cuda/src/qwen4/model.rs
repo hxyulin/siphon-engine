@@ -40,6 +40,10 @@ const LOGPROBS_MAGIC: [u8; 8] = *b"Q4LOGP01";
 /// `LinearRows` Tensor Core path for both BF16 and FP8 dense weights).
 const EVAL_CHUNK: usize = 32;
 
+/// Row tile width for QSA indexer score scratch (`64 * 131,072 * 4 B = 32 MiB` at 512K),
+/// decoupling `idx_scores` VRAM from `max_chunk` so 1024-token prefill chunks fit at 512K.
+const IDX_SCORE_TILE: usize = 64;
+
 /// Default chunk size for Qwen 4 prompt prefill (1024 amortizes all 256 experts in 1 load).
 pub const DEFAULT_QWEN4_CHUNK: usize = 1024;
 
@@ -676,7 +680,8 @@ impl Scratch {
             q_idx: stream
                 .alloc_zeros::<bf16>(max_chunk * cfg.indexer_n_heads * cfg.indexer_head_dim)?,
             selected_groups: stream.alloc_zeros::<i32>(max_chunk * group_budget)?,
-            idx_scores: stream.alloc_zeros::<f32>(max_chunk * max_groups.max(1))?,
+            idx_scores: stream
+                .alloc_zeros::<f32>(max_chunk.min(IDX_SCORE_TILE) * max_groups.max(1))?,
             qsa_host_stage: if kv_mode == Qwen4KvMode::Fp8Host {
                 Some(QsaHostStage::new(
                     stream,
@@ -1395,12 +1400,12 @@ impl Qwen4Model {
             ple_states.push(ple);
         }
 
-        let chunk_cap = if capacity > 131_072 {
-            256
-        } else if capacity > 32_768 {
-            512
-        } else {
+        let chunk_cap = if kv_mode == Qwen4KvMode::Fp8Host || capacity <= 65_536 {
             DEFAULT_QWEN4_CHUNK
+        } else if capacity > 131_072 {
+            256
+        } else {
+            512
         };
         let max_chunk = chunk_cap.min(capacity).max(MAX_QWEN4_VERIFY);
         let fp8_scratch_vals = if weights.has_fp8_dense() {
