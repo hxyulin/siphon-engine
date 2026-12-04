@@ -1,7 +1,12 @@
 //! Single-stream prefill, CUDA-graph decode, and bundled MTP speculative decoding runner
 //! for Qwen 4 MoE (`qwen4_moe`).
 
-use std::sync::Arc;
+use std::{
+    fs::File,
+    io::{BufReader, BufWriter, Read, Write},
+    path::Path,
+    sync::Arc,
+};
 
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{CudaSlice, CudaStream};
@@ -16,10 +21,24 @@ use crate::{
         qwen4::Qwen4Ops,
         sample::{Sample, SampleBuffers, Sampling},
     },
-    qwen4::weights::{
-        HyperConnectionWeights, Qwen4AttnWeights, Qwen4Fp8Matrix, Qwen4MtpWeights, Qwen4Weights,
+    qwen4::{
+        dflash2::{MAX_QWEN4_DFLASH2_DRAFT, Qwen4Dflash2Runtime, Qwen4Dflash2Weights},
+        weights::{
+            HyperConnectionWeights, PleNgramTable, Qwen4AttnWeights, Qwen4Fp8Matrix,
+            Qwen4MtpRoutedExperts, Qwen4MtpWeights, Qwen4RoutedExperts, Qwen4Weights,
+        },
     },
 };
+
+/// Binary file header magic for streamed F32 full-vocabulary reference log-probs.
+const LOGPROBS_MAGIC: [u8; 8] = *b"Q4LOGP01";
+
+/// Default chunk size for teacher-forcing perplexity / KL evaluation (BF16 dense).
+const EVAL_CHUNK_BF16: usize = 32;
+
+/// Chunk size for teacher-forcing evaluation when `--fp8-dense` is enabled so every layer
+/// executes on the exact `gemv_fp8_rows` decode path.
+const EVAL_CHUNK_FP8_DENSE: usize = 8;
 
 /// Default chunk size for Qwen 4 prompt prefill.
 pub const DEFAULT_QWEN4_CHUNK: usize = 256;
@@ -27,8 +46,9 @@ pub const DEFAULT_QWEN4_CHUNK: usize = 256;
 /// Maximum speculative MTP draft tokens per round.
 pub const MAX_QWEN4_DRAFT: usize = 4;
 
-/// Maximum target tokens verified in one speculative round (`MAX_QWEN4_DRAFT + 1`).
-pub const MAX_QWEN4_VERIFY: usize = MAX_QWEN4_DRAFT + 1;
+/// Maximum target tokens verified in one speculative round (`MAX_QWEN4_DFLASH2_DRAFT + 1 = 8`,
+/// covering both 4-step bundled MTP and 7-step DFlash 2).
+pub const MAX_QWEN4_VERIFY: usize = MAX_QWEN4_DFLASH2_DRAFT + 1;
 
 /// Default speculative MTP draft tokens per round (optimal for 1-layer Qwen 4 MTP).
 pub const DEFAULT_QWEN4_DRAFT: usize = 2;
@@ -43,6 +63,65 @@ pub struct SpecStepResult {
     pub drafted: usize,
     /// Number of proposed draft tokens accepted by the target model (`0..=drafted`).
     pub accepted: usize,
+}
+
+/// Options for teacher-forcing perplexity and KL-divergence evaluation
+/// ([`Qwen4Model::eval_sequence`]).
+#[derive(Debug, Default, Clone)]
+pub struct EvalOptions<'a> {
+    /// Optional output path to stream exact F32 full-vocabulary log-probs (`[T-1, vocab]`).
+    pub save_ref_logprobs: Option<&'a Path>,
+    /// Optional input path to a saved reference F32 log-probs file for exact full-vocab
+    /// KL / reverse-KL / JSD / agreement comparison.
+    pub compare_ref_logprobs: Option<&'a Path>,
+}
+
+/// Exact full-vocabulary divergence metrics comparing a test checkpoint against a reference.
+#[derive(Debug, Clone)]
+pub struct LogprobComparison {
+    /// Reference model mean NLL (`-mean_t log P_ref(target_t)`).
+    pub ref_mean_nll: f64,
+    /// Reference model perplexity (`exp(ref_mean_nll)`).
+    pub ref_ppl: f64,
+    /// `test_ppl - ref_ppl`.
+    pub delta_ppl: f64,
+    /// `test_mean_nll - ref_mean_nll`.
+    pub delta_nll: f64,
+    /// Reference model mean Shannon entropy (nats).
+    pub ref_mean_entropy: f64,
+    /// Exact full-vocab forward KL divergence `mean_t KL(P_ref || P_test)` (nats).
+    pub kl_fwd: f64,
+    /// Exact full-vocab reverse KL divergence `mean_t KL(P_test || P_ref)` (nats).
+    pub kl_rev: f64,
+    /// Exact full-vocab Jensen-Shannon divergence `mean_t JSD(P_ref || P_test)` (nats).
+    pub jsd: f64,
+    /// Fraction of positions where `argmax(P_test) == argmax(P_ref)`.
+    pub top1_agree: f64,
+    /// Fraction of positions where `argmax(P_ref)` lies in top-5 of `P_test`.
+    pub top5_hit: f64,
+    /// Mean `|log P_ref(target) - log P_test(target)|`.
+    pub mean_abs_nll_diff: f64,
+    /// 95th-percentile `|log P_ref(target) - log P_test(target)|`.
+    pub p95_abs_nll_diff: f64,
+    /// Maximum `|log P_ref(target) - log P_test(target)|`.
+    pub max_abs_nll_diff: f64,
+}
+
+/// Per-sequence teacher-forcing perplexity, entropy, and optional KL comparison results.
+#[derive(Debug, Clone)]
+pub struct SequenceEval {
+    /// Number of evaluated next-token predictions (`tokens.len() - 1`).
+    pub num_positions: usize,
+    /// Mean negative log-likelihood (`-mean_t log P(target_t)`).
+    pub mean_nll: f64,
+    /// Perplexity (`exp(mean_nll)`).
+    pub ppl: f64,
+    /// Mean Shannon entropy (`mean_t H(P_t)`) over the full vocabulary, in nats.
+    pub mean_entropy: f64,
+    /// Fraction of positions where `argmax(P_t) == target_t`.
+    pub top1_acc: f64,
+    /// Optional full-vocabulary comparison against a saved reference log-probs file.
+    pub comparison: Option<LogprobComparison>,
 }
 
 #[derive(Debug)]
@@ -79,34 +158,9 @@ enum LayerState {
     Full(QsaState),
 }
 
-/// Device buffers and CUDA graphs for bundled 1-layer MTP speculative decoding & verify rollback.
-struct MtpRuntime {
-    /// MTP layer 0 QSA KV cache + indexer state.
-    state: QsaState,
-    /// Post-step-0 `idx_tail` snapshot (`[4, indexer_head_dim]`) for exact MTP rollback.
-    idx_tail_post0: CudaSlice<bf16>,
-    /// Device position counter for MTP layer 0.
-    pos_dev: CudaSlice<i32>,
-    /// Logical number of `(H_i, x_{i+1})` pairs currently in MTP's KV cache.
-    pos: usize,
-    /// Pre-final-mixer 4-stream hidden state of the last committed target token (`[hc_h]`).
-    last_target_hyper: CudaSlice<bf16>,
-    /// Saved pre-mixer 4-stream hidden states for all verify rows (`[MAX_QWEN4_VERIFY, hc_h]`).
-    verify_hyper: CudaSlice<bf16>,
-    /// MTP input token embeddings (`[max_chunk, hidden]`).
-    embed_in: CudaSlice<bf16>,
-    /// Normalized MTP token embeddings (`[max_chunk, hidden]`).
-    embed_norm: CudaSlice<bf16>,
-    /// Projected MTP token embeddings (`[max_chunk, hidden]`).
-    embed_proj: CudaSlice<bf16>,
-    /// MTP input 4-stream hidden buffer (`[max_chunk, hc_h]`).
-    hyper_in: CudaSlice<bf16>,
-    /// Normalized MTP 4-stream hidden buffer (`[max_chunk, hc_h]`).
-    hyper_norm: CudaSlice<bf16>,
-    /// Projected MTP 4-stream hidden buffer (`[max_chunk, hc_h]`).
-    hyper_proj: CudaSlice<bf16>,
-    /// Output 4-stream hidden buffer of a 1-token MTP draft step (`[hc_h]`).
-    hyper_out: CudaSlice<bf16>,
+/// Shared speculative-verify rollback snapshots, verify logits/predictions, and captured
+/// target verify CUDA graphs (used by both bundled MTP and external DFlash 2 drafters).
+struct VerifyRuntime {
     /// Per-layer GDN conv rollback snapshots (`[MAX_QWEN4_VERIFY, 3, conv_dim]`).
     gdn_conv_hist: Vec<CudaSlice<bf16>>,
     /// Per-layer GDN recurrent rollback snapshots (`[MAX_QWEN4_VERIFY, nv, 128, 128]`).
@@ -121,23 +175,13 @@ struct MtpRuntime {
     verify_preds: CudaSlice<u32>,
     /// Verify sampled predictions (`[MAX_QWEN4_VERIFY]`).
     verify_sample_out: CudaSlice<i32>,
-    /// Captured CUDA graphs for 1-token MTP draft steps, keyed on `sparse`.
-    draft_graphs: GraphCache<bool>,
     /// Captured CUDA graphs for `W`-token target verify passes, keyed on `(w, sparse)`.
     verify_graphs: GraphCache<(usize, bool)>,
 }
 
-impl MtpRuntime {
-    fn new(
-        stream: &Arc<CudaStream>,
-        cfg: &Qwen4Config,
-        capacity: usize,
-        max_chunk: usize,
-        max_groups: usize,
-    ) -> anyhow::Result<Self> {
-        let h = cfg.hidden_size;
+impl VerifyRuntime {
+    fn new(stream: &Arc<CudaStream>, cfg: &Qwen4Config) -> anyhow::Result<Self> {
         let hc_h = cfg.hc_hidden_size();
-        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let conv_dim = cfg.linear_conv_dim();
         let nv = cfg.linear_num_value_heads;
         let has_ple = (0..cfg.num_hidden_layers).any(|l| cfg.has_ple(l));
@@ -167,6 +211,63 @@ impl MtpRuntime {
         };
 
         Ok(Self {
+            gdn_conv_hist,
+            gdn_state_hist,
+            ple_conv_hist,
+            qsa_idx_tail_hist,
+            verify_logits: stream.alloc_zeros::<bf16>(MAX_QWEN4_VERIFY * cfg.vocab_size)?,
+            verify_preds: stream.alloc_zeros::<u32>(MAX_QWEN4_VERIFY)?,
+            verify_sample_out: stream.alloc_zeros::<i32>(MAX_QWEN4_VERIFY)?,
+            verify_graphs: GraphCache::default(),
+        })
+    }
+}
+
+/// Device buffers and CUDA graphs for bundled 1-layer MTP speculative decoding.
+struct MtpRuntime {
+    /// MTP layer 0 QSA KV cache + indexer state.
+    state: QsaState,
+    /// Post-step-0 `idx_tail` snapshot (`[4, indexer_head_dim]`) for exact MTP rollback.
+    idx_tail_post0: CudaSlice<bf16>,
+    /// Device position counter for MTP layer 0.
+    pos_dev: CudaSlice<i32>,
+    /// Logical number of `(H_i, x_{i+1})` pairs currently in MTP's KV cache.
+    pos: usize,
+    /// Pre-final-mixer 4-stream hidden state of the last committed target token (`[hc_h]`).
+    last_target_hyper: CudaSlice<bf16>,
+    /// Saved pre-mixer 4-stream hidden states for all verify rows (`[MAX_QWEN4_VERIFY, hc_h]`).
+    verify_hyper: CudaSlice<bf16>,
+    /// MTP input token embeddings (`[max_chunk, hidden]`).
+    embed_in: CudaSlice<bf16>,
+    /// Normalized MTP token embeddings (`[max_chunk, hidden]`).
+    embed_norm: CudaSlice<bf16>,
+    /// Projected MTP token embeddings (`[max_chunk, hidden]`).
+    embed_proj: CudaSlice<bf16>,
+    /// MTP input 4-stream hidden buffer (`[max_chunk, hc_h]`).
+    hyper_in: CudaSlice<bf16>,
+    /// Normalized MTP 4-stream hidden buffer (`[max_chunk, hc_h]`).
+    hyper_norm: CudaSlice<bf16>,
+    /// Projected MTP 4-stream hidden buffer (`[max_chunk, hc_h]`).
+    hyper_proj: CudaSlice<bf16>,
+    /// Output 4-stream hidden buffer of a 1-token MTP draft step (`[hc_h]`).
+    hyper_out: CudaSlice<bf16>,
+    /// Captured CUDA graphs for 1-token MTP draft steps, keyed on `sparse`.
+    draft_graphs: GraphCache<bool>,
+}
+
+impl MtpRuntime {
+    fn new(
+        stream: &Arc<CudaStream>,
+        cfg: &Qwen4Config,
+        capacity: usize,
+        max_chunk: usize,
+        max_groups: usize,
+    ) -> anyhow::Result<Self> {
+        let h = cfg.hidden_size;
+        let hc_h = cfg.hc_hidden_size();
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+
+        Ok(Self {
             state: QsaState {
                 k_cache: stream.alloc_zeros::<bf16>(capacity * kv_dim)?,
                 v_cache: stream.alloc_zeros::<bf16>(capacity * kv_dim)?,
@@ -186,15 +287,7 @@ impl MtpRuntime {
             hyper_norm: stream.alloc_zeros::<bf16>(max_chunk * hc_h)?,
             hyper_proj: stream.alloc_zeros::<bf16>(max_chunk * hc_h)?,
             hyper_out: stream.alloc_zeros::<bf16>(hc_h)?,
-            gdn_conv_hist,
-            gdn_state_hist,
-            ple_conv_hist,
-            qsa_idx_tail_hist,
-            verify_logits: stream.alloc_zeros::<bf16>(MAX_QWEN4_VERIFY * cfg.vocab_size)?,
-            verify_preds: stream.alloc_zeros::<u32>(MAX_QWEN4_VERIFY)?,
-            verify_sample_out: stream.alloc_zeros::<i32>(MAX_QWEN4_VERIFY)?,
             draft_graphs: GraphCache::default(),
-            verify_graphs: GraphCache::default(),
         })
     }
 
@@ -341,10 +434,10 @@ fn dense_proj(
     k: usize,
 ) -> anyhow::Result<()> {
     if let Some(f) = fp8_w {
-        if rows == 1 {
+        if rows == 1 && k <= 8192 {
             return ops.gemv_fp8(stream, &f.q, &f.scale, x, out, n, k);
         }
-        if (2..=8).contains(&rows) {
+        if (1..=8).contains(&rows) {
             return ops.gemv_fp8_rows(stream, &f.q, &f.scale, x, out, rows, n, k);
         }
     }
@@ -353,7 +446,329 @@ fn dense_proj(
     linear.gemm_bf16(stream, &mut [Gemm::new(bf16_w, &xv, &mut ov)], rows)
 }
 
-/// Single-stream Qwen 4 MoE inference model on CUDA (with optional bundled MTP drafter).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches PLE gather across FP8 and BF16 host-mapped tables"
+)]
+fn run_ple_gather(
+    ops: &Qwen4Ops,
+    stream: &Arc<CudaStream>,
+    table: &PleNgramTable,
+    token_ids: &impl DeviceIn<u32>,
+    token_hist: &mut CudaSlice<i64>,
+    multipliers: &CudaSlice<i64>,
+    head_vocab_sizes: &CudaSlice<i64>,
+    head_offsets: &CudaSlice<i64>,
+    out: &mut impl DeviceOut<bf16>,
+    rows: usize,
+    heads_per_ngram: usize,
+    ple_head_dim: usize,
+    eos_id: i64,
+) -> anyhow::Result<()> {
+    match table {
+        PleNgramTable::Fp8 { data, weight_scale } => ops.ple_gather_fp8(
+            stream,
+            data.slice(),
+            *weight_scale,
+            token_ids,
+            token_hist,
+            multipliers,
+            head_vocab_sizes,
+            head_offsets,
+            out,
+            rows,
+            heads_per_ngram,
+            ple_head_dim,
+            eos_id,
+        ),
+        PleNgramTable::Bf16 { data } => ops.ple_gather_bf16(
+            stream,
+            data.slice(),
+            token_ids,
+            token_hist,
+            multipliers,
+            head_vocab_sizes,
+            head_offsets,
+            out,
+            rows,
+            heads_per_ngram,
+            ple_head_dim,
+            eos_id,
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches read-only PLE gather across FP8 and BF16 host-mapped tables"
+)]
+fn run_ple_gather_readonly(
+    ops: &Qwen4Ops,
+    stream: &Arc<CudaStream>,
+    table: &PleNgramTable,
+    token_ids: &impl DeviceIn<u32>,
+    token_hist: &CudaSlice<i64>,
+    multipliers: &CudaSlice<i64>,
+    head_vocab_sizes: &CudaSlice<i64>,
+    head_offsets: &CudaSlice<i64>,
+    out: &mut impl DeviceOut<bf16>,
+    rows: usize,
+    heads_per_ngram: usize,
+    ple_head_dim: usize,
+    eos_id: i64,
+) -> anyhow::Result<()> {
+    match table {
+        PleNgramTable::Fp8 { data, weight_scale } => ops.ple_gather_fp8_readonly(
+            stream,
+            data.slice(),
+            *weight_scale,
+            token_ids,
+            token_hist,
+            multipliers,
+            head_vocab_sizes,
+            head_offsets,
+            out,
+            rows,
+            heads_per_ngram,
+            ple_head_dim,
+            eos_id,
+        ),
+        PleNgramTable::Bf16 { data } => ops.ple_gather_bf16_readonly(
+            stream,
+            data.slice(),
+            token_ids,
+            token_hist,
+            multipliers,
+            head_vocab_sizes,
+            head_offsets,
+            out,
+            rows,
+            heads_per_ngram,
+            ple_head_dim,
+            eos_id,
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches routed MoE experts across NVFP4, FP8-b128, and BF16"
+)]
+fn run_routed_experts(
+    ops: &Qwen4Ops,
+    stream: &Arc<CudaStream>,
+    routed: &Qwen4RoutedExperts,
+    x: &impl DeviceIn<bf16>,
+    topk_ids: &CudaSlice<i32>,
+    topk_weights: &CudaSlice<f32>,
+    mid: &mut CudaSlice<bf16>,
+    shared_out: &impl DeviceIn<bf16>,
+    shared_gate: &impl DeviceIn<bf16>,
+    out: &mut impl DeviceOut<bf16>,
+    rows: usize,
+    top_k: usize,
+    inter: usize,
+    hidden: usize,
+) -> anyhow::Result<()> {
+    match routed {
+        Qwen4RoutedExperts::Nvfp4 {
+            gate_w,
+            gate_s,
+            gate_s2,
+            up_w,
+            up_s,
+            up_s2,
+            down_w,
+            down_s,
+            down_s2,
+        } => ops.experts_nvfp4(
+            stream,
+            x,
+            topk_ids,
+            topk_weights,
+            gate_w,
+            gate_s,
+            gate_s2,
+            up_w,
+            up_s,
+            up_s2,
+            down_w,
+            down_s,
+            down_s2,
+            mid,
+            shared_out,
+            shared_gate,
+            out,
+            rows,
+            top_k,
+            inter,
+            hidden,
+        ),
+        Qwen4RoutedExperts::Fp8Block128 {
+            gate_w,
+            gate_s,
+            up_w,
+            up_s,
+            down_w,
+            down_s,
+        } => ops.experts_fp8_b128(
+            stream,
+            x,
+            topk_ids,
+            topk_weights,
+            gate_w,
+            gate_s,
+            up_w,
+            up_s,
+            down_w,
+            down_s,
+            mid,
+            shared_out,
+            shared_gate,
+            out,
+            rows,
+            top_k,
+            inter,
+            hidden,
+        ),
+        Qwen4RoutedExperts::Bf16 { gate_up_w, down_w } => ops.experts_bf16(
+            stream,
+            x,
+            topk_ids,
+            topk_weights,
+            gate_up_w,
+            down_w,
+            mid,
+            shared_out,
+            shared_gate,
+            out,
+            rows,
+            top_k,
+            inter,
+            hidden,
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches MTP routed experts across per-row FP8 and block-128 FP8"
+)]
+fn run_mtp_routed_experts(
+    ops: &Qwen4Ops,
+    stream: &Arc<CudaStream>,
+    routed: &Qwen4MtpRoutedExperts,
+    x: &impl DeviceIn<bf16>,
+    topk_ids: &CudaSlice<i32>,
+    topk_weights: &CudaSlice<f32>,
+    mid: &mut CudaSlice<bf16>,
+    shared_out: &impl DeviceIn<bf16>,
+    shared_gate: &impl DeviceIn<bf16>,
+    out: &mut impl DeviceOut<bf16>,
+    rows: usize,
+    top_k: usize,
+    inter: usize,
+    hidden: usize,
+) -> anyhow::Result<()> {
+    match routed {
+        Qwen4MtpRoutedExperts::PerRowFp8 {
+            gate_q,
+            gate_s,
+            up_q,
+            up_s,
+            down_q,
+            down_s,
+        } => ops.mtp_experts_fp8(
+            stream,
+            x,
+            topk_ids,
+            topk_weights,
+            gate_q,
+            gate_s,
+            up_q,
+            up_s,
+            down_q,
+            down_s,
+            mid,
+            shared_out,
+            shared_gate,
+            out,
+            rows,
+            top_k,
+            inter,
+            hidden,
+        ),
+        Qwen4MtpRoutedExperts::Fp8Block128 {
+            gate_w,
+            gate_s,
+            up_w,
+            up_s,
+            down_w,
+            down_s,
+        } => ops.experts_fp8_b128(
+            stream,
+            x,
+            topk_ids,
+            topk_weights,
+            gate_w,
+            gate_s,
+            up_w,
+            up_s,
+            down_w,
+            down_s,
+            mid,
+            shared_out,
+            shared_gate,
+            out,
+            rows,
+            top_k,
+            inter,
+            hidden,
+        ),
+    }
+}
+
+fn write_f32_le_slice(writer: &mut impl Write, data: &[f32]) -> anyhow::Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `f32` is plain 4-byte data with no padding; little-endian matches wire format.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data))
+        };
+        writer.write_all(bytes)?;
+    }
+    #[cfg(not(target_endian = "little"))]
+    for &v in data {
+        writer.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn read_f32_le_slice(reader: &mut impl Read, dst: &mut [f32]) -> anyhow::Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `f32` is plain 4-byte data with no padding; little-endian matches wire format.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                dst.as_mut_ptr().cast::<u8>(),
+                std::mem::size_of_val(dst),
+            )
+        };
+        reader.read_exact(bytes)?;
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut buf = [0u8; 4];
+        for out in dst.iter_mut() {
+            reader.read_exact(&mut buf)?;
+            *out = f32::from_le_bytes(buf);
+        }
+    }
+    Ok(())
+}
+
+/// Single-stream Qwen 4 MoE inference model on CUDA (with optional bundled MTP or external
+/// DFlash 2 speculative drafter).
 pub struct Qwen4Model {
     stream: Arc<CudaStream>,
     config: Qwen4Config,
@@ -366,7 +781,9 @@ pub struct Qwen4Model {
     ple_states: Vec<Option<PleState>>,
     ple_hist_host: [i64; 2],
     scratch: Scratch,
+    verify: Option<VerifyRuntime>,
     mtp: Option<MtpRuntime>,
+    dflash2: Option<Qwen4Dflash2Runtime>,
     capacity: usize,
     pos: usize,
     decode_graphs: GraphCache<bool>,
@@ -378,6 +795,7 @@ impl std::fmt::Debug for Qwen4Model {
             .field("capacity", &self.capacity)
             .field("pos", &self.pos)
             .field("has_mtp", &self.mtp.is_some())
+            .field("has_dflash2", &self.dflash2.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -442,12 +860,15 @@ impl Qwen4Model {
 
         let max_chunk = DEFAULT_QWEN4_CHUNK.min(capacity).max(MAX_QWEN4_VERIFY);
         let scratch = Scratch::new(&stream, &config, max_chunk, max_groups)?;
-        let mtp = if weights.mtp.is_some() {
-            Some(MtpRuntime::new(
-                &stream, &config, capacity, max_chunk, max_groups,
-            )?)
+        let (verify, mtp) = if weights.mtp.is_some() {
+            (
+                Some(VerifyRuntime::new(&stream, &config)?),
+                Some(MtpRuntime::new(
+                    &stream, &config, capacity, max_chunk, max_groups,
+                )?),
+            )
         } else {
-            None
+            (None, None)
         };
 
         Ok(Self {
@@ -462,11 +883,49 @@ impl Qwen4Model {
             ple_states,
             ple_hist_host: [eos, eos],
             scratch,
+            verify,
             mtp,
+            dflash2: None,
             capacity,
             pos: 0,
             decode_graphs: GraphCache::default(),
         })
+    }
+
+    /// Attaches an external DFlash 2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) to this model.
+    ///
+    /// Lazily allocates shared speculative-verify rollback buffers if not already present (so
+    /// DFlash 2 works without loading bundled MTP) and clears cached decode/verify CUDA graphs
+    /// so target hidden-state tapping at `target_layer_ids` is captured cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the drafter dimensions mismatch or CUDA allocation fails.
+    pub fn attach_dflash2(
+        &mut self,
+        gpu: &Gpu,
+        weights: Qwen4Dflash2Weights,
+        causal_block: bool,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            weights.hidden_size == self.config.hidden_size
+                && weights.vocab_size == self.config.vocab_size,
+            "DFlash 2 weights (hidden={}, vocab={}) do not match target (hidden={}, vocab={})",
+            weights.hidden_size,
+            weights.vocab_size,
+            self.config.hidden_size,
+            self.config.vocab_size
+        );
+        if self.verify.is_none() {
+            self.verify = Some(VerifyRuntime::new(&self.stream, &self.config)?);
+        }
+        let runtime = Qwen4Dflash2Runtime::new(gpu, weights, self.scratch.max_chunk, causal_block)?;
+        self.dflash2 = Some(runtime);
+        self.decode_graphs.clear();
+        if let Some(verify) = &mut self.verify {
+            verify.verify_graphs.clear();
+        }
+        Ok(())
     }
 
     /// Model configuration.
@@ -491,6 +950,37 @@ impl Qwen4Model {
     #[must_use]
     pub const fn has_mtp(&self) -> bool {
         self.mtp.is_some()
+    }
+
+    /// Whether an external DFlash 2 drafter is attached and ready for speculative decode.
+    #[must_use]
+    pub const fn has_dflash2(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    /// Whether the attached DFlash 2 drafter uses causal attention within its 8-token block.
+    #[must_use]
+    pub fn dflash2_causal_block(&self) -> bool {
+        self.dflash2.as_ref().is_some_and(|d| d.causal_block)
+    }
+
+    /// Updates whether the attached DFlash 2 drafter uses causal block attention.
+    pub fn set_dflash2_causal_block(&mut self, causal_block: bool) {
+        if let Some(dflash2) = &mut self.dflash2 {
+            dflash2.causal_block = causal_block;
+        }
+    }
+
+    /// Checkpoint weight format label (`"BF16"`, `"FP8-b128"`, or `"NVFP4"`).
+    #[must_use]
+    pub fn format_label(&self) -> &'static str {
+        self.weights.format_label()
+    }
+
+    /// Whether dense decode projections and `lm_head` are quantized to per-row FP8.
+    #[must_use]
+    pub const fn has_fp8_dense(&self) -> bool {
+        self.weights.has_fp8_dense()
     }
 
     /// Resets all recurrent, conv, PLE, KV, and MTP states back to position 0.
@@ -520,6 +1010,9 @@ impl Qwen4Model {
         if let Some(mtp) = &mut self.mtp {
             mtp.reset(&self.stream)?;
         }
+        if let Some(dflash2) = &mut self.dflash2 {
+            dflash2.reset(&self.stream)?;
+        }
         self.pos = 0;
         Ok(())
     }
@@ -540,7 +1033,6 @@ impl Qwen4Model {
         );
 
         let chunk = self.scratch.max_chunk;
-        let hc_h = self.config.hc_hidden_size();
         let total_chunks = tokens.len().div_ceil(chunk);
         let initial_pos = self.pos;
 
@@ -559,74 +1051,26 @@ impl Qwen4Model {
                 self.ple_hist_host = [self.ple_hist_host[1], i64::from(t)];
             }
 
-            // Synchronize MTP KV cache with `(H_i, x_{i+1})` pairs from this chunk.
-            // Copy chunk's target hyper states BEFORE calling `mtp_forward` (which reuses `scratch.hyper`).
             if self.mtp.is_some() {
-                let last_off = (slice.len() - 1) * hc_h;
-                let need_bridge = ci > 0 || initial_pos > 0;
-                if need_bridge {
-                    // Save chunk's `hyper[..slice.len()]`? We only need `hyper[0..slice.len()-1]`
-                    // after bridging `last_target_hyper` with `slice[0]`, so stage `hyper[..slice.len()]`
-                    // into `scratch.hyper_normed` (unused by `mtp_sync_one_from_last_hyper`? No,
-                    // `run_hc` inside MTP uses `scratch.hyper_normed`!). Instead, copy `hyper[0..last_off]`
-                    // directly into `mtp.hyper_in` AFTER bridging? No: copy `hyper[0..hc_h]` is overwritten
-                    // by `mtp_forward(1)`, so save `hyper[last_off..last_off+hc_h]` and run bridge on a
-                    // saved `prev_hyper` -> even cleaner: swap `last_target_hyper` after saving `hyper[..]`
-                    // into `mtp.hyper_in[..]` (Wait: `mtp_sync_one_from_last_hyper` writes to `mtp.hyper_in[..hc_h]`,
-                    // so copy `slice` hyper `[0..slice.len()-1]` into `mtp.hyper_in[hc_h..slice.len()*hc_h]`!).
-                    if slice.len() > 1
-                        && let Some(mtp) = &mut self.mtp
-                    {
-                        // Note `max_chunk` has room for `slice.len()` rows, so `1..slice.len()` fits!
-                        self.stream.memcpy_dtod(
-                            &self.scratch.hyper.slice(..last_off),
-                            &mut mtp.hyper_in.slice_mut(hc_h..slice.len() * hc_h),
-                        )?;
-                    }
-                    // Also save the chunk's final row before `mtp_forward` overwrites `scratch.hyper[..hc_h]`.
-                    // (For `slice.len() == 1`, `last_off == 0`, so `scratch.hyper[..hc_h]` WOULD be overwritten!)
-                    if let Some(mtp) = &mut self.mtp {
-                        self.stream.memcpy_dtod(
-                            &self.scratch.hyper.slice(last_off..last_off + hc_h),
-                            &mut mtp.hyper_out,
-                        )?;
-                    }
-                    self.mtp_sync_one_from_last_hyper(slice[0])?;
-                    if slice.len() > 1 {
-                        let mtp_rows = slice.len() - 1;
-                        if let Some(mtp) = &mut self.mtp {
-                            self.stream.memcpy_dtod(
-                                &mtp.hyper_in.slice(hc_h..slice.len() * hc_h),
-                                &mut mtp.hyper_proj.slice_mut(..mtp_rows * hc_h),
-                            )?;
-                            self.stream.memcpy_dtod(
-                                &mtp.hyper_proj.slice(..mtp_rows * hc_h),
-                                &mut mtp.hyper_in.slice_mut(..mtp_rows * hc_h),
-                            )?;
-                        }
-                        self.mtp_sync_from_hyper_in(&slice[1..])?;
-                    }
-                    if let Some(mtp) = &mut self.mtp {
-                        self.stream
-                            .memcpy_dtod(&mtp.hyper_out, &mut mtp.last_target_hyper)?;
-                    }
-                } else {
-                    if let Some(mtp) = &mut self.mtp {
-                        self.stream.memcpy_dtod(
-                            &self.scratch.hyper.slice(last_off..last_off + hc_h),
-                            &mut mtp.last_target_hyper,
-                        )?;
-                    }
-                    if slice.len() > 1 {
-                        let mtp_rows = slice.len() - 1;
-                        if let Some(mtp) = &mut self.mtp {
-                            self.stream.memcpy_dtod(
-                                &self.scratch.hyper.slice(..mtp_rows * hc_h),
-                                &mut mtp.hyper_in.slice_mut(..mtp_rows * hc_h),
-                            )?;
-                        }
-                        self.mtp_sync_from_hyper_in(&slice[1..])?;
-                    }
+                self.sync_mtp_prefill_chunk(slice, ci > 0 || initial_pos > 0)?;
+            }
+
+            // Commit target taps into DFlash 2 sliding KV rings (skipping prompt prefix
+            // positions that no future block's sliding window can reach).
+            if let Some(dflash2) = &mut self.dflash2 {
+                let final_pos = initial_pos + tokens.len();
+                let commit_min =
+                    final_pos.saturating_sub(dflash2.weights.sliding_window.saturating_sub(1));
+                let skip = commit_min.saturating_sub(self.pos).min(slice.len());
+                if skip < slice.len() {
+                    dflash2.commit_prefill_taps(
+                        &self.stream,
+                        &self.linear,
+                        &self.ops,
+                        skip,
+                        slice.len() - skip,
+                        self.pos + skip,
+                    )?;
                 }
             }
 
@@ -637,6 +1081,65 @@ impl Qwen4Model {
             .memcpy_dtoh(&self.scratch.next_token, &mut out)?;
         self.stream.synchronize()?;
         Ok(out[0])
+    }
+
+    /// Synchronizes bundled MTP's KV cache with `(H_i, x_{i+1})` pairs from a prefill chunk.
+    fn sync_mtp_prefill_chunk(&mut self, slice: &[u32], need_bridge: bool) -> anyhow::Result<()> {
+        let hc_h = self.config.hc_hidden_size();
+        let last_off = (slice.len() - 1) * hc_h;
+        if need_bridge {
+            if slice.len() > 1
+                && let Some(mtp) = &mut self.mtp
+            {
+                self.stream.memcpy_dtod(
+                    &self.scratch.hyper.slice(..last_off),
+                    &mut mtp.hyper_in.slice_mut(hc_h..slice.len() * hc_h),
+                )?;
+            }
+            if let Some(mtp) = &mut self.mtp {
+                self.stream.memcpy_dtod(
+                    &self.scratch.hyper.slice(last_off..last_off + hc_h),
+                    &mut mtp.hyper_out,
+                )?;
+            }
+            self.mtp_sync_one_from_last_hyper(slice[0])?;
+            if slice.len() > 1 {
+                let mtp_rows = slice.len() - 1;
+                if let Some(mtp) = &mut self.mtp {
+                    self.stream.memcpy_dtod(
+                        &mtp.hyper_in.slice(hc_h..slice.len() * hc_h),
+                        &mut mtp.hyper_proj.slice_mut(..mtp_rows * hc_h),
+                    )?;
+                    self.stream.memcpy_dtod(
+                        &mtp.hyper_proj.slice(..mtp_rows * hc_h),
+                        &mut mtp.hyper_in.slice_mut(..mtp_rows * hc_h),
+                    )?;
+                }
+                self.mtp_sync_from_hyper_in(&slice[1..])?;
+            }
+            if let Some(mtp) = &mut self.mtp {
+                self.stream
+                    .memcpy_dtod(&mtp.hyper_out, &mut mtp.last_target_hyper)?;
+            }
+        } else {
+            if let Some(mtp) = &mut self.mtp {
+                self.stream.memcpy_dtod(
+                    &self.scratch.hyper.slice(last_off..last_off + hc_h),
+                    &mut mtp.last_target_hyper,
+                )?;
+            }
+            if slice.len() > 1 {
+                let mtp_rows = slice.len() - 1;
+                if let Some(mtp) = &mut self.mtp {
+                    self.stream.memcpy_dtod(
+                        &self.scratch.hyper.slice(..mtp_rows * hc_h),
+                        &mut mtp.hyper_in.slice_mut(..mtp_rows * hc_h),
+                    )?;
+                }
+                self.mtp_sync_from_hyper_in(&slice[1..])?;
+            }
+        }
+        Ok(())
     }
 
     /// Prefills `tokens` in chunks and draws the first next token using `sampling`.
@@ -731,6 +1234,10 @@ impl Qwen4Model {
                     &mut mtp.last_target_hyper,
                 )?;
             }
+        }
+
+        if let Some(dflash2) = &mut self.dflash2 {
+            dflash2.commit_prefill_taps(&self.stream, &self.linear, &self.ops, 0, 1, self.pos)?;
         }
 
         self.pos += 1;
@@ -877,9 +1384,9 @@ impl Qwen4Model {
         let sparse_verify = (old_pos + w) > self.config.indexer_budget;
         let vkey = (w, sparse_verify);
         let need_vcapture = !self
-            .mtp
+            .verify
             .as_ref()
-            .expect("checked is_some")
+            .expect("verify runtime present")
             .verify_graphs
             .contains_key(&vkey);
         if need_vcapture {
@@ -887,40 +1394,40 @@ impl Qwen4Model {
             let stream = Arc::clone(&self.stream);
             let graph = capture_graph(&stream, &label, || self.forward_verify(w, sparse_verify))
                 .with_context(|| format!("capturing {label}"))?;
-            self.mtp
+            self.verify
                 .as_mut()
-                .expect("checked is_some")
+                .expect("verify runtime present")
                 .verify_graphs
                 .insert(vkey, graph);
         }
-        self.mtp
+        self.verify
             .as_ref()
-            .expect("checked is_some")
+            .expect("verify runtime present")
             .verify_graphs
             .launch(&vkey)?;
 
         let mut target_preds = [0u32; MAX_QWEN4_VERIFY];
         if sampling.is_greedy() {
-            let mtp = self.mtp.as_ref().expect("checked is_some");
+            let verify = self.verify.as_ref().expect("verify runtime present");
             self.stream
-                .memcpy_dtoh(&mtp.verify_preds.slice(..w), &mut target_preds[..w])?;
+                .memcpy_dtoh(&verify.verify_preds.slice(..w), &mut target_preds[..w])?;
             self.stream.synchronize()?;
         } else {
             let pairs: Vec<(Sampling, usize)> = (0..w).map(|r| (sampling, old_pos + r)).collect();
             self.sample_bufs.upload(&self.stream, &pairs)?;
-            let mtp = self.mtp.as_mut().expect("checked is_some");
+            let verify = self.verify.as_mut().expect("verify runtime present");
             self.sample.run_bf16(
                 &self.stream,
-                &mtp.verify_logits.slice(..w * vocab),
+                &verify.verify_logits.slice(..w * vocab),
                 vocab,
                 vocab,
                 0.0,
                 &mut self.sample_bufs,
-                &mut mtp.verify_sample_out.slice_mut(..w),
+                &mut verify.verify_sample_out.slice_mut(..w),
             )?;
             let mut raw = [0i32; MAX_QWEN4_VERIFY];
             self.stream
-                .memcpy_dtoh(&mtp.verify_sample_out.slice(..w), &mut raw[..w])?;
+                .memcpy_dtoh(&verify.verify_sample_out.slice(..w), &mut raw[..w])?;
             self.stream.synchronize()?;
             for r in 0..w {
                 target_preds[r] = u32::try_from(raw[r])?;
@@ -938,6 +1445,9 @@ impl Qwen4Model {
         let slot = keep - 1;
 
         self.commit_verify_slot(slot, &verify_tokens[..keep])?;
+        if let Some(dflash2) = &mut self.dflash2 {
+            dflash2.commit_verify_taps(&self.stream, &self.linear, &self.ops, keep, old_pos)?;
+        }
         self.pos = old_pos + keep;
 
         // Synchronize MTP state cleanly with real target hidden states.
@@ -971,6 +1481,158 @@ impl Qwen4Model {
         })
     }
 
+    /// Runs one external DFlash 2 speculative decode round, drafting `draft_steps` tokens
+    /// (`1..=7`) in a single captured 8-row block pass and verifying all `draft_steps + 1`
+    /// tokens in one captured target verify pass with exact Gumbel-max coupled sampling.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if sequence capacity is exceeded or any CUDA kernel/graph fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps DFlash 2 draft, target verify, and KV/hybrid-state commit explicit"
+    )]
+    pub fn spec_step_dflash2(
+        &mut self,
+        root_token: u32,
+        draft_steps: usize,
+        sampling: Sampling,
+    ) -> anyhow::Result<SpecStepResult> {
+        ensure!(
+            self.pos < self.capacity,
+            "sequence position {} reached capacity {}",
+            self.pos,
+            self.capacity
+        );
+
+        let k = draft_steps
+            .min(MAX_QWEN4_DFLASH2_DRAFT)
+            .min(self.capacity.saturating_sub(self.pos + 1));
+        if k == 0 || self.dflash2.is_none() || self.pos == 0 {
+            let tok = self.step_sampled(root_token, sampling)?;
+            return Ok(SpecStepResult {
+                tokens: vec![tok],
+                drafted: 0,
+                accepted: 0,
+            });
+        }
+
+        let w = k + 1;
+        let vocab = self.config.vocab_size;
+        let old_pos = self.pos;
+
+        // ------------------------------------------------------------------
+        // Phase A: Draft `k` tokens in ONE captured DFlash 2 CUDA graph
+        // ------------------------------------------------------------------
+        let draft = {
+            let dflash2 = self.dflash2.as_mut().expect("checked is_some");
+            dflash2.draft_round(
+                &self.stream,
+                &self.linear,
+                &self.ops,
+                &self.weights.embed,
+                self.weights.lm_head.as_ref(),
+                self.weights.lm_head_fp8.as_ref(),
+                old_pos,
+                root_token,
+                k,
+                sampling,
+            )?
+        };
+
+        // ------------------------------------------------------------------
+        // Phase B: Target verify `w = k + 1` tokens in ONE captured CUDA graph
+        // ------------------------------------------------------------------
+        let mut verify_tokens = [0u32; MAX_QWEN4_VERIFY];
+        verify_tokens[0] = root_token;
+        verify_tokens[1..w].copy_from_slice(&draft[..k]);
+
+        let mut tok_view = self.scratch.token_ids.slice_mut(..w);
+        self.stream
+            .memcpy_htod(&verify_tokens[..w], &mut tok_view)?;
+        let pos_i32 = i32::try_from(old_pos)?;
+        self.stream
+            .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
+
+        let sparse_verify = (old_pos + w) > self.config.indexer_budget;
+        let vkey = (w, sparse_verify);
+        let need_vcapture = !self
+            .verify
+            .as_ref()
+            .expect("verify runtime present")
+            .verify_graphs
+            .contains_key(&vkey);
+        if need_vcapture {
+            let label = format!("qwen4_verify_w{w}_{sparse_verify}");
+            let stream = Arc::clone(&self.stream);
+            let graph = capture_graph(&stream, &label, || self.forward_verify(w, sparse_verify))
+                .with_context(|| format!("capturing {label}"))?;
+            self.verify
+                .as_mut()
+                .expect("verify runtime present")
+                .verify_graphs
+                .insert(vkey, graph);
+        }
+        self.verify
+            .as_ref()
+            .expect("verify runtime present")
+            .verify_graphs
+            .launch(&vkey)?;
+
+        let mut target_preds = [0u32; MAX_QWEN4_VERIFY];
+        if sampling.is_greedy() {
+            let verify = self.verify.as_ref().expect("verify runtime present");
+            self.stream
+                .memcpy_dtoh(&verify.verify_preds.slice(..w), &mut target_preds[..w])?;
+            self.stream.synchronize()?;
+        } else {
+            let pairs: Vec<(Sampling, usize)> = (0..w).map(|r| (sampling, old_pos + r)).collect();
+            self.sample_bufs.upload(&self.stream, &pairs)?;
+            let verify = self.verify.as_mut().expect("verify runtime present");
+            self.sample.run_bf16(
+                &self.stream,
+                &verify.verify_logits.slice(..w * vocab),
+                vocab,
+                vocab,
+                0.0,
+                &mut self.sample_bufs,
+                &mut verify.verify_sample_out.slice_mut(..w),
+            )?;
+            let mut raw = [0i32; MAX_QWEN4_VERIFY];
+            self.stream
+                .memcpy_dtoh(&verify.verify_sample_out.slice(..w), &mut raw[..w])?;
+            self.stream.synchronize()?;
+            for r in 0..w {
+                target_preds[r] = u32::try_from(raw[r])?;
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Phase C: Exact acceptance check, target commit, & DFlash 2 KV commit
+        // ------------------------------------------------------------------
+        let mut accepted = 0usize;
+        while accepted < k && target_preds[accepted] == draft[accepted] {
+            accepted += 1;
+        }
+        let keep = accepted + 1;
+        let slot = keep - 1;
+
+        self.commit_verify_slot(slot, &verify_tokens[..keep])?;
+        if let Some(dflash2) = &mut self.dflash2 {
+            dflash2.commit_verify_taps(&self.stream, &self.linear, &self.ops, keep, old_pos)?;
+        }
+        self.pos = old_pos + keep;
+
+        let mut tokens = Vec::with_capacity(keep);
+        tokens.extend_from_slice(&draft[..accepted]);
+        tokens.push(target_preds[accepted]);
+        Ok(SpecStepResult {
+            tokens,
+            drafted: k,
+            accepted,
+        })
+    }
+
     fn commit_verify_slot(&mut self, slot: usize, committed_tokens: &[u32]) -> anyhow::Result<()> {
         let conv_dim = self.config.linear_conv_dim();
         let gdn_conv_stride = 3 * conv_dim;
@@ -978,18 +1640,21 @@ impl Qwen4Model {
         let qsa_tail_stride = 4 * self.config.indexer_head_dim;
         let ple_conv_stride = 9 * self.config.hc_hidden_size();
 
-        let mtp = self.mtp.as_ref().expect("verify requires mtp runtime");
+        let verify = self
+            .verify
+            .as_ref()
+            .expect("verify requires verify runtime");
         let mut gdn_idx = 0usize;
         let mut qsa_idx = 0usize;
         for state in &mut self.layers {
             match state {
                 LayerState::Linear(g) => {
-                    let c_src = &mtp.gdn_conv_hist[gdn_idx];
+                    let c_src = &verify.gdn_conv_hist[gdn_idx];
                     self.stream.memcpy_dtod(
                         &c_src.slice(slot * gdn_conv_stride..(slot + 1) * gdn_conv_stride),
                         &mut g.conv,
                     )?;
-                    let s_src = &mtp.gdn_state_hist[gdn_idx];
+                    let s_src = &verify.gdn_state_hist[gdn_idx];
                     self.stream.memcpy_dtod(
                         &s_src.slice(slot * gdn_state_stride..(slot + 1) * gdn_state_stride),
                         &mut g.recurrent,
@@ -997,7 +1662,7 @@ impl Qwen4Model {
                     gdn_idx += 1;
                 }
                 LayerState::Full(q) => {
-                    let t_src = &mtp.qsa_idx_tail_hist[qsa_idx];
+                    let t_src = &verify.qsa_idx_tail_hist[qsa_idx];
                     self.stream.memcpy_dtod(
                         &t_src.slice(slot * qsa_tail_stride..(slot + 1) * qsa_tail_stride),
                         &mut q.idx_tail,
@@ -1010,7 +1675,7 @@ impl Qwen4Model {
         for &t in committed_tokens {
             self.ple_hist_host = [self.ple_hist_host[1], i64::from(t)];
         }
-        if let Some(ple_hist) = &mtp.ple_conv_hist {
+        if let Some(ple_hist) = &verify.ple_conv_hist {
             for ple in self.ple_states.iter_mut().flatten() {
                 self.stream.memcpy_dtod(
                     &ple_hist.slice(slot * ple_conv_stride..(slot + 1) * ple_conv_stride),
@@ -1031,6 +1696,389 @@ impl Qwen4Model {
     pub fn logits_f32(&self) -> anyhow::Result<Vec<f32>> {
         let raw = self.stream.clone_dtoh(&self.scratch.logits)?;
         Ok(raw.into_iter().map(bf16::to_f32).collect())
+    }
+
+    /// Runs exact teacher-forcing evaluation over `tokens[0..T-1]` predicting `tokens[1..T]`,
+    /// returning exact full-vocabulary perplexity, Shannon entropy, top-1 accuracy, and
+    /// optionally saving/comparing exact F32 full-vocabulary log-probs on GPU.
+    ///
+    /// Lazily allocates a small chunk-sized logits scratch buffer (`~15-45 MiB`) so normal
+    /// serving incurs zero extra VRAM overhead. When `--fp8-dense` is active, evaluates in
+    /// 8-token chunks so every dense projection runs on the exact `gemv_fp8_rows` decode path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `tokens.len() < 2`, exceeds model capacity, I/O fails, or any CUDA
+    /// kernel fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "chunked teacher-forcing eval with optional streaming save and exact GPU KL compare"
+    )]
+    pub fn eval_sequence(
+        &mut self,
+        tokens: &[u32],
+        opts: &EvalOptions<'_>,
+    ) -> anyhow::Result<SequenceEval> {
+        ensure!(
+            tokens.len() >= 2,
+            "eval_sequence requires at least 2 tokens, got {}",
+            tokens.len()
+        );
+        let num_positions = tokens.len() - 1;
+        ensure!(
+            num_positions <= self.capacity,
+            "eval sequence length {num_positions} exceeds capacity {}",
+            self.capacity
+        );
+
+        self.reset()?;
+
+        let vocab = self.config.vocab_size;
+        let h = self.config.hidden_size;
+        let eval_chunk = if self.weights.has_fp8_dense() {
+            EVAL_CHUNK_FP8_DENSE
+        } else {
+            EVAL_CHUNK_BF16
+        }
+        .min(self.scratch.max_chunk)
+        .min(num_positions);
+
+        let mut logits_dev = self.stream.alloc_zeros::<bf16>(eval_chunk * vocab)?;
+        let mut targets_dev = self.stream.alloc_zeros::<u32>(eval_chunk)?;
+        let mut target_logp_dev = self.stream.alloc_zeros::<f32>(eval_chunk)?;
+        let mut entropy_dev = self.stream.alloc_zeros::<f32>(eval_chunk)?;
+        let mut top1_id_dev = self.stream.alloc_zeros::<u32>(eval_chunk)?;
+        let mut top1_logp_dev = self.stream.alloc_zeros::<f32>(eval_chunk)?;
+
+        let need_logp_buf = opts.save_ref_logprobs.is_some() || opts.compare_ref_logprobs.is_some();
+        let mut logp_f32_dev = if need_logp_buf {
+            Some(self.stream.alloc_zeros::<f32>(eval_chunk * vocab)?)
+        } else {
+            None
+        };
+        let mut logp_host = if need_logp_buf {
+            vec![0.0f32; eval_chunk * vocab]
+        } else {
+            Vec::new()
+        };
+
+        let mut save_writer = if let Some(path) = opts.save_ref_logprobs {
+            let file = File::create(path)
+                .with_context(|| format!("creating ref logprobs file {}", path.display()))?;
+            let mut w = BufWriter::with_capacity(8 * 1024 * 1024, file);
+            w.write_all(&LOGPROBS_MAGIC)?;
+            w.write_all(&(num_positions as u64).to_le_bytes())?;
+            w.write_all(&(vocab as u64).to_le_bytes())?;
+            Some(w)
+        } else {
+            None
+        };
+
+        let mut ref_reader = if let Some(path) = opts.compare_ref_logprobs {
+            let file = File::open(path)
+                .with_context(|| format!("opening ref logprobs file {}", path.display()))?;
+            let mut r = BufReader::with_capacity(8 * 1024 * 1024, file);
+            let mut magic = [0u8; 8];
+            r.read_exact(&mut magic)?;
+            ensure!(
+                magic == LOGPROBS_MAGIC,
+                "{}: invalid logprobs magic {magic:?}",
+                path.display()
+            );
+            let mut u64_buf = [0u8; 8];
+            r.read_exact(&mut u64_buf)?;
+            let file_positions = u64::from_le_bytes(u64_buf);
+            r.read_exact(&mut u64_buf)?;
+            let file_vocab = u64::from_le_bytes(u64_buf);
+            ensure!(
+                file_positions == num_positions as u64,
+                "{}: ref has {file_positions} positions, current sequence has {num_positions}",
+                path.display()
+            );
+            ensure!(
+                file_vocab == vocab as u64,
+                "{}: ref has vocab {file_vocab}, model has vocab {vocab}",
+                path.display()
+            );
+            Some(r)
+        } else {
+            None
+        };
+
+        let mut cmp_bufs = if ref_reader.is_some() {
+            Some((
+                self.stream.alloc_zeros::<f32>(eval_chunk)?, // ref_target_logp
+                self.stream.alloc_zeros::<f32>(eval_chunk)?, // ref_entropy
+                self.stream.alloc_zeros::<f32>(eval_chunk)?, // kl_fwd
+                self.stream.alloc_zeros::<f32>(eval_chunk)?, // kl_rev
+                self.stream.alloc_zeros::<f32>(eval_chunk)?, // jsd
+                self.stream.alloc_zeros::<u32>(eval_chunk)?, // top1_agree
+                self.stream.alloc_zeros::<u32>(eval_chunk)?, // top5_hit
+            ))
+        } else {
+            None
+        };
+
+        let mut sum_nll = 0.0f64;
+        let mut sum_entropy = 0.0f64;
+        let mut top1_correct = 0usize;
+
+        let mut sum_ref_nll = 0.0f64;
+        let mut sum_ref_entropy = 0.0f64;
+        let mut sum_kl_fwd = 0.0f64;
+        let mut sum_kl_rev = 0.0f64;
+        let mut sum_jsd = 0.0f64;
+        let mut sum_top1_agree = 0usize;
+        let mut sum_top5_hit = 0usize;
+        let mut abs_nll_diffs = if ref_reader.is_some() {
+            Vec::with_capacity(num_positions)
+        } else {
+            Vec::new()
+        };
+
+        let mut tgt_lp_h = vec![0.0f32; eval_chunk];
+        let mut ent_h = vec![0.0f32; eval_chunk];
+        let mut top1_h = vec![0u32; eval_chunk];
+        let mut ref_tgt_lp_h = vec![0.0f32; eval_chunk];
+        let mut ref_ent_h = vec![0.0f32; eval_chunk];
+        let mut kl_fwd_h = vec![0.0f32; eval_chunk];
+        let mut kl_rev_h = vec![0.0f32; eval_chunk];
+        let mut jsd_h = vec![0.0f32; eval_chunk];
+        let mut agree_h = vec![0u32; eval_chunk];
+        let mut top5_h = vec![0u32; eval_chunk];
+
+        for chunk_start in (0..num_positions).step_by(eval_chunk) {
+            let rows = (num_positions - chunk_start).min(eval_chunk);
+            let in_slice = &tokens[chunk_start..chunk_start + rows];
+            let tgt_slice = &tokens[chunk_start + 1..chunk_start + 1 + rows];
+
+            self.stream
+                .memcpy_htod(in_slice, &mut self.scratch.token_ids.slice_mut(..rows))?;
+            let pos_i32 = i32::try_from(self.pos)?;
+            self.stream
+                .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
+            let run_select = (self.pos + rows) > self.config.indexer_budget;
+            self.forward_chunk(rows, false, run_select)?;
+
+            for &t in in_slice {
+                self.ple_hist_host = [self.ple_hist_host[1], i64::from(t)];
+            }
+            self.pos += rows;
+
+            // Final HC mixer on all `rows` tokens.
+            Self::run_hc(
+                &self.linear,
+                &self.ops,
+                &self.stream,
+                &self.config,
+                &self.weights.final_hc,
+                &mut self.scratch,
+                rows,
+            )?;
+
+            // Project `mixed[..rows * h]` -> `logits_dev[..rows * vocab]`.
+            if let Some(lm_head) = &self.weights.lm_head {
+                let hidden_all = self.scratch.mixed.slice(..rows * h);
+                let mut logits_all = logits_dev.slice_mut(..rows * vocab);
+                self.linear.gemm_bf16(
+                    &self.stream,
+                    &mut [Gemm::new(lm_head, &hidden_all, &mut logits_all)],
+                    rows,
+                )?;
+            } else if let Some(lm_fp8) = &self.weights.lm_head_fp8 {
+                for r0 in (0..rows).step_by(8) {
+                    let sub = (rows - r0).min(8);
+                    let x_sub = self.scratch.mixed.slice(r0 * h..(r0 + sub) * h);
+                    let mut out_sub = logits_dev.slice_mut(r0 * vocab..(r0 + sub) * vocab);
+                    if sub == 1 {
+                        self.ops.gemv_fp8(
+                            &self.stream,
+                            &lm_fp8.q,
+                            &lm_fp8.scale,
+                            &x_sub,
+                            &mut out_sub,
+                            vocab,
+                            h,
+                        )?;
+                    } else {
+                        self.ops.gemv_fp8_rows(
+                            &self.stream,
+                            &lm_fp8.q,
+                            &lm_fp8.scale,
+                            &x_sub,
+                            &mut out_sub,
+                            sub,
+                            vocab,
+                            h,
+                        )?;
+                    }
+                }
+            }
+
+            self.stream
+                .memcpy_htod(tgt_slice, &mut targets_dev.slice_mut(..rows))?;
+
+            if save_writer.is_some() || ref_reader.is_none() {
+                let out_lp = if save_writer.is_some() {
+                    logp_f32_dev.as_mut()
+                } else {
+                    None
+                };
+                self.ops.log_softmax_eval(
+                    &self.stream,
+                    &logits_dev.slice(..rows * vocab),
+                    &targets_dev.slice(..rows),
+                    out_lp,
+                    &mut target_logp_dev.slice_mut(..rows),
+                    &mut entropy_dev.slice_mut(..rows),
+                    &mut top1_id_dev.slice_mut(..rows),
+                    &mut top1_logp_dev.slice_mut(..rows),
+                    rows,
+                    vocab,
+                )?;
+                if let Some(writer) = &mut save_writer {
+                    let lp_dev = logp_f32_dev.as_ref().expect("allocated for save");
+                    self.stream.memcpy_dtoh(
+                        &lp_dev.slice(..rows * vocab),
+                        &mut logp_host[..rows * vocab],
+                    )?;
+                    self.stream.synchronize()?;
+                    write_f32_le_slice(writer, &logp_host[..rows * vocab])?;
+                }
+                if ref_reader.is_none() {
+                    self.stream
+                        .memcpy_dtoh(&target_logp_dev.slice(..rows), &mut tgt_lp_h[..rows])?;
+                    self.stream
+                        .memcpy_dtoh(&entropy_dev.slice(..rows), &mut ent_h[..rows])?;
+                    self.stream
+                        .memcpy_dtoh(&top1_id_dev.slice(..rows), &mut top1_h[..rows])?;
+                    self.stream.synchronize()?;
+                    for i in 0..rows {
+                        sum_nll -= f64::from(tgt_lp_h[i]);
+                        sum_entropy += f64::from(ent_h[i]);
+                        if top1_h[i] == tgt_slice[i] {
+                            top1_correct += 1;
+                        }
+                    }
+                }
+            }
+
+            if let (
+                Some(reader),
+                Some(lp_dev),
+                Some((ref_tgt_d, ref_ent_d, kl_fwd_d, kl_rev_d, jsd_d, agree_d, top5_d)),
+            ) = (&mut ref_reader, &mut logp_f32_dev, &mut cmp_bufs)
+            {
+                read_f32_le_slice(reader, &mut logp_host[..rows * vocab])?;
+                self.stream.memcpy_htod(
+                    &logp_host[..rows * vocab],
+                    &mut lp_dev.slice_mut(..rows * vocab),
+                )?;
+                self.ops.compare_logprobs_f32(
+                    &self.stream,
+                    &lp_dev.slice(..rows * vocab),
+                    &logits_dev.slice(..rows * vocab),
+                    &targets_dev.slice(..rows),
+                    &mut ref_tgt_d.slice_mut(..rows),
+                    &mut target_logp_dev.slice_mut(..rows),
+                    &mut ref_ent_d.slice_mut(..rows),
+                    &mut entropy_dev.slice_mut(..rows),
+                    &mut kl_fwd_d.slice_mut(..rows),
+                    &mut kl_rev_d.slice_mut(..rows),
+                    &mut jsd_d.slice_mut(..rows),
+                    &mut agree_d.slice_mut(..rows),
+                    &mut top5_d.slice_mut(..rows),
+                    &mut top1_id_dev.slice_mut(..rows),
+                    rows,
+                    vocab,
+                )?;
+                self.stream
+                    .memcpy_dtoh(&ref_tgt_d.slice(..rows), &mut ref_tgt_lp_h[..rows])?;
+                self.stream
+                    .memcpy_dtoh(&target_logp_dev.slice(..rows), &mut tgt_lp_h[..rows])?;
+                self.stream
+                    .memcpy_dtoh(&ref_ent_d.slice(..rows), &mut ref_ent_h[..rows])?;
+                self.stream
+                    .memcpy_dtoh(&entropy_dev.slice(..rows), &mut ent_h[..rows])?;
+                self.stream
+                    .memcpy_dtoh(&kl_fwd_d.slice(..rows), &mut kl_fwd_h[..rows])?;
+                self.stream
+                    .memcpy_dtoh(&kl_rev_d.slice(..rows), &mut kl_rev_h[..rows])?;
+                self.stream
+                    .memcpy_dtoh(&jsd_d.slice(..rows), &mut jsd_h[..rows])?;
+                self.stream
+                    .memcpy_dtoh(&agree_d.slice(..rows), &mut agree_h[..rows])?;
+                self.stream
+                    .memcpy_dtoh(&top5_d.slice(..rows), &mut top5_h[..rows])?;
+                self.stream
+                    .memcpy_dtoh(&top1_id_dev.slice(..rows), &mut top1_h[..rows])?;
+                self.stream.synchronize()?;
+
+                for i in 0..rows {
+                    let test_logp = f64::from(tgt_lp_h[i]);
+                    let ref_logp = f64::from(ref_tgt_lp_h[i]);
+                    sum_nll -= test_logp;
+                    sum_entropy += f64::from(ent_h[i]);
+                    if top1_h[i] == tgt_slice[i] {
+                        top1_correct += 1;
+                    }
+                    sum_ref_nll -= ref_logp;
+                    sum_ref_entropy += f64::from(ref_ent_h[i]);
+                    sum_kl_fwd += f64::from(kl_fwd_h[i]);
+                    sum_kl_rev += f64::from(kl_rev_h[i]);
+                    sum_jsd += f64::from(jsd_h[i]);
+                    sum_top1_agree += agree_h[i] as usize;
+                    sum_top5_hit += top5_h[i] as usize;
+                    abs_nll_diffs.push((ref_logp - test_logp).abs());
+                }
+            }
+        }
+
+        if let Some(mut writer) = save_writer {
+            writer.flush()?;
+        }
+
+        let n = num_positions as f64;
+        let mean_nll = sum_nll / n;
+        let ppl = mean_nll.exp();
+        let mean_entropy = sum_entropy / n;
+        let top1_acc = (top1_correct as f64) / n;
+
+        let comparison = if ref_reader.is_some() {
+            let ref_mean_nll = sum_ref_nll / n;
+            let ref_ppl = ref_mean_nll.exp();
+            abs_nll_diffs.sort_by(f64::total_cmp);
+            let mean_abs_nll_diff = abs_nll_diffs.iter().sum::<f64>() / n;
+            let p95_idx = ((abs_nll_diffs.len() * 95) / 100).min(abs_nll_diffs.len() - 1);
+            let p95_abs_nll_diff = abs_nll_diffs[p95_idx];
+            let max_abs_nll_diff = abs_nll_diffs.last().copied().unwrap_or(0.0);
+            Some(LogprobComparison {
+                ref_mean_nll,
+                ref_ppl,
+                delta_ppl: ppl - ref_ppl,
+                delta_nll: mean_nll - ref_mean_nll,
+                ref_mean_entropy: sum_ref_entropy / n,
+                kl_fwd: sum_kl_fwd / n,
+                kl_rev: sum_kl_rev / n,
+                jsd: sum_jsd / n,
+                top1_agree: (sum_top1_agree as f64) / n,
+                top5_hit: (sum_top5_hit as f64) / n,
+                mean_abs_nll_diff,
+                p95_abs_nll_diff,
+                max_abs_nll_diff,
+            })
+        } else {
+            None
+        };
+
+        Ok(SequenceEval {
+            num_positions,
+            mean_nll,
+            ppl,
+            mean_entropy,
+            top1_acc,
+            comparison,
+        })
     }
 
     fn mtp_sync_one_from_last_hyper(&mut self, token: u32) -> anyhow::Result<()> {
@@ -1434,17 +2482,13 @@ impl Qwen4Model {
             h,
             s_inter,
         )?;
-        self.ops.mtp_experts_fp8(
+        run_mtp_routed_experts(
+            &self.ops,
             &self.stream,
+            &moe.routed,
             &self.scratch.mixed.slice(..rows * h),
             &self.scratch.topk_ids,
             &self.scratch.topk_weights,
-            &moe.gate_q,
-            &moe.gate_s,
-            &moe.up_q,
-            &moe.up_s,
-            &moe.down_q,
-            &moe.down_s,
             &mut self.scratch.expert_mid,
             &self.scratch.shared_out.slice(..rows * h),
             &self.scratch.shared_gate.slice(..rows),
@@ -1642,9 +2686,10 @@ impl Qwen4Model {
     }
 
     /// Read-only target verify forward pass over `rows` (`2..=MAX_QWEN4_VERIFY`) tokens:
-    /// leaves live GDN/PLE/QSA-tail states untouched, saves per-token snapshots into `mtp.*_hist`,
-    /// saves pre-mixer 4-stream hidden states to `mtp.verify_hyper`, and computes logits + argmax
-    /// for every verify row.
+    /// leaves live GDN/PLE/QSA-tail states untouched, saves per-token snapshots into `verify.*_hist`,
+    /// saves pre-mixer 4-stream hidden states to `mtp.verify_hyper` (when MTP is loaded), records
+    /// mean-pooled layer taps into `dflash2.verify_taps` (when DFlash 2 is attached), and computes
+    /// logits + argmax for every verify row.
     #[expect(
         clippy::too_many_lines,
         reason = "single-pass verify layer sequence keeps CUDA graph capture order explicit"
@@ -1668,10 +2713,10 @@ impl Qwen4Model {
         let idx_dim = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
         let s_inter = cfg.shared_expert_intermediate_size;
         let eos_i64 = i64::from(cfg.primary_eos_id());
-        let mtp = self
-            .mtp
+        let verify = self
+            .verify
             .as_mut()
-            .context("MTP runtime required for verify")?;
+            .context("verify runtime required for verify")?;
 
         self.ops.embed_repeat(
             &self.stream,
@@ -1689,12 +2734,12 @@ impl Qwen4Model {
             let lw = &self.weights.layers[l];
 
             if let (Some(ple_w), Some(ple_s), Some(ple_hist)) =
-                (&lw.ple, &self.ple_states[l], &mut mtp.ple_conv_hist)
+                (&lw.ple, &self.ple_states[l], &mut verify.ple_conv_hist)
             {
-                self.ops.ple_gather_fp8_readonly(
+                run_ple_gather_readonly(
+                    &self.ops,
                     &self.stream,
-                    ple_w.ngram_table.slice(),
-                    ple_w.weight_scale,
+                    &ple_w.ngram_table,
                     &self.scratch.token_ids.slice(..rows),
                     &ple_s.token_hist,
                     &ple_w.layer_multipliers,
@@ -1874,7 +2919,7 @@ impl Qwen4Model {
                         &self.scratch.qkv.slice(..rows * conv_dim),
                         &gdn.conv1d,
                         &st.conv,
-                        &mut mtp.gdn_conv_hist[gdn_idx],
+                        &mut verify.gdn_conv_hist[gdn_idx],
                         &mut self.scratch.conv_qkv.slice_mut(..rows * conv_dim),
                         rows,
                         conv_dim,
@@ -1887,7 +2932,7 @@ impl Qwen4Model {
                         &gdn.a_log,
                         &gdn.dt_bias,
                         &st.recurrent,
-                        &mut mtp.gdn_state_hist[gdn_idx],
+                        &mut verify.gdn_state_hist[gdn_idx],
                         &mut self.scratch.core_or_gate.slice_mut(..rows * v_dim),
                         rows,
                         cfg.linear_num_key_heads,
@@ -2011,7 +3056,7 @@ impl Qwen4Model {
                         &qsa.idx_k_norm,
                         &mut self.scratch.q_idx,
                         &st.idx_tail,
-                        &mut mtp.qsa_idx_tail_hist[qsa_idx],
+                        &mut verify.qsa_idx_tail_hist[qsa_idx],
                         &mut st.k_comp_cache,
                         &mut self.scratch.selected_groups,
                         &mut self.scratch.idx_scores,
@@ -2174,20 +3219,13 @@ impl Qwen4Model {
                 h,
                 s_inter,
             )?;
-            self.ops.experts_nvfp4(
+            run_routed_experts(
+                &self.ops,
                 &self.stream,
+                &moe.routed,
                 &self.scratch.mixed.slice(..rows * h),
                 &self.scratch.topk_ids,
                 &self.scratch.topk_weights,
-                &moe.gate_w,
-                &moe.gate_s,
-                &moe.gate_s2,
-                &moe.up_w,
-                &moe.up_s,
-                &moe.up_s2,
-                &moe.down_w,
-                &moe.down_s,
-                &moe.down_s2,
                 &mut self.scratch.expert_mid,
                 &self.scratch.shared_out.slice(..rows * h),
                 &self.scratch.shared_gate.slice(..rows),
@@ -2206,13 +3244,31 @@ impl Qwen4Model {
                 h,
                 cfg.hc_count,
             )?;
+
+            if let Some(dflash2) = &mut self.dflash2
+                && let Some(tap_idx) = dflash2.tap_index(l)
+            {
+                let num_taps = dflash2.weights.target_layer_ids.len();
+                self.ops.hc_mean_tap(
+                    &self.stream,
+                    &self.scratch.hyper.slice(..rows * hc_h),
+                    &mut dflash2.verify_taps,
+                    rows,
+                    h,
+                    cfg.hc_count,
+                    num_taps,
+                    tap_idx,
+                )?;
+            }
         }
 
         // Save pre-mixer 4-stream hidden states for MTP sync after acceptance.
-        self.stream.memcpy_dtod(
-            &self.scratch.hyper.slice(..rows * hc_h),
-            &mut mtp.verify_hyper.slice_mut(..rows * hc_h),
-        )?;
+        if let Some(mtp) = &mut self.mtp {
+            self.stream.memcpy_dtod(
+                &self.scratch.hyper.slice(..rows * hc_h),
+                &mut mtp.verify_hyper.slice_mut(..rows * hc_h),
+            )?;
+        }
 
         // Final HC mixer + batched `lm_head` + batched argmax for all `rows`.
         Self::run_hc(
@@ -2225,7 +3281,7 @@ impl Qwen4Model {
             rows,
         )?;
         let hidden_all = self.scratch.mixed.slice(..rows * h);
-        let mut logits_all = mtp.verify_logits.slice_mut(..rows * cfg.vocab_size);
+        let mut logits_all = verify.verify_logits.slice_mut(..rows * cfg.vocab_size);
         if let Some(lm_fp8) = &self.weights.lm_head_fp8 {
             self.ops.gemv_fp8_rows(
                 &self.stream,
@@ -2246,8 +3302,8 @@ impl Qwen4Model {
         }
         self.ops.argmax_bf16_rows(
             &self.stream,
-            &mtp.verify_logits.slice(..rows * cfg.vocab_size),
-            &mut mtp.verify_preds.slice_mut(..rows),
+            &verify.verify_logits.slice(..rows * cfg.vocab_size),
+            &mut verify.verify_preds.slice_mut(..rows),
             rows,
             cfg.vocab_size,
         )?;
@@ -2300,10 +3356,10 @@ impl Qwen4Model {
 
             // Optional PLE layer (layer 1).
             if let (Some(ple_w), Some(ple_s)) = (&lw.ple, &mut self.ple_states[l]) {
-                self.ops.ple_gather_fp8(
+                run_ple_gather(
+                    &self.ops,
                     &self.stream,
-                    ple_w.ngram_table.slice(),
-                    ple_w.weight_scale,
+                    &ple_w.ngram_table,
                     &self.scratch.token_ids.slice(..rows),
                     &mut ple_s.token_hist,
                     &ple_w.layer_multipliers,
@@ -2788,20 +3844,13 @@ impl Qwen4Model {
                 h,
                 s_inter,
             )?;
-            self.ops.experts_nvfp4(
+            run_routed_experts(
+                &self.ops,
                 &self.stream,
+                &moe.routed,
                 &self.scratch.mixed.slice(..rows * h),
                 &self.scratch.topk_ids,
                 &self.scratch.topk_weights,
-                &moe.gate_w,
-                &moe.gate_s,
-                &moe.gate_s2,
-                &moe.up_w,
-                &moe.up_s,
-                &moe.up_s2,
-                &moe.down_w,
-                &moe.down_s,
-                &moe.down_s2,
                 &mut self.scratch.expert_mid,
                 &self.scratch.shared_out.slice(..rows * h),
                 &self.scratch.shared_gate.slice(..rows),
@@ -2822,6 +3871,22 @@ impl Qwen4Model {
                 h,
                 cfg.hc_count,
             )?;
+
+            if let Some(dflash2) = &mut self.dflash2
+                && let Some(tap_idx) = dflash2.tap_index(l)
+            {
+                let num_taps = dflash2.weights.target_layer_ids.len();
+                self.ops.hc_mean_tap(
+                    &self.stream,
+                    &self.scratch.hyper.slice(..rows * hc_h),
+                    &mut dflash2.prefill_taps,
+                    rows,
+                    h,
+                    cfg.hc_count,
+                    num_taps,
+                    tap_idx,
+                )?;
+            }
         }
 
         // 3. Final hyper-connection mixer + LM head on the last row when requested.

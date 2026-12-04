@@ -880,3 +880,1053 @@ fn mtp_and_verify_ops_match_cpu() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn ple_gather_bf16_matches_cpu() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let s = gpu.stream();
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let mut rng = 0x1234_ABCD_EF01_5678u64;
+
+    let heads_per_ngram = 8usize;
+    let ngram_heads = 16usize;
+    let head_dim = 128usize;
+    let eos = 248_044i64;
+
+    let head_sizes: Vec<i64> = (0..ngram_heads).map(|i| 29 + (i as i64) * 2).collect();
+    let mut head_offsets = Vec::with_capacity(ngram_heads);
+    let mut total_rows = 0i64;
+    for &sz in &head_sizes {
+        head_offsets.push(total_rows);
+        total_rows += sz;
+    }
+    let table_h = bf16_vec(total_rows as usize * head_dim, &mut rng, 1.25);
+    let table_mapped = HostMapped::new(s, &table_h)?;
+
+    let mults = [
+        3_000_000_000_000_001i64,
+        -5_000_000_000_000_003i64,
+        7_000_000_000_000_007i64,
+    ];
+    let mults_d = s.clone_htod(&mults)?;
+    let sizes_d = s.clone_htod(&head_sizes)?;
+    let offsets_d = s.clone_htod(&head_offsets)?;
+
+    let prompt: Vec<u32> = vec![11, 22, 248_044, 33, 44, 55];
+    let rows = prompt.len();
+    let tok_d = s.clone_htod(&prompt)?;
+
+    // Prefill gather
+    let mut hist_pre = s.clone_htod(&[eos, eos])?;
+    let mut out_pre = s.alloc_zeros::<bf16>(rows * ngram_heads * head_dim)?;
+    ops.ple_gather_bf16(
+        s,
+        table_mapped.slice(),
+        &tok_d,
+        &mut hist_pre,
+        &mults_d,
+        &sizes_d,
+        &offsets_d,
+        &mut out_pre,
+        rows,
+        heads_per_ngram,
+        head_dim,
+        eos,
+    )?;
+    let pre_gpu = s.clone_dtoh(&out_pre)?;
+    let hist_after_pre = s.clone_dtoh(&hist_pre)?;
+    assert_eq!(hist_after_pre, vec![44i64, 55i64]);
+
+    // Readonly gather must produce identical output without mutating token_hist.
+    let hist_ro = s.clone_htod(&[eos, eos])?;
+    let mut out_ro = s.alloc_zeros::<bf16>(rows * ngram_heads * head_dim)?;
+    ops.ple_gather_bf16_readonly(
+        s,
+        table_mapped.slice(),
+        &tok_d,
+        &hist_ro,
+        &mults_d,
+        &sizes_d,
+        &offsets_d,
+        &mut out_ro,
+        rows,
+        heads_per_ngram,
+        head_dim,
+        eos,
+    )?;
+    assert_eq!(pre_gpu, s.clone_dtoh(&out_ro)?);
+    assert_eq!(s.clone_dtoh(&hist_ro)?, vec![eos, eos]);
+
+    // Step-by-step gather and exact CPU reference check.
+    let mut hist_step = s.clone_htod(&[eos, eos])?;
+    let mut out_step_all = Vec::with_capacity(pre_gpu.len());
+    let mut one_out = s.alloc_zeros::<bf16>(ngram_heads * head_dim)?;
+    for &tok in &prompt {
+        let one_tok = s.clone_htod(&[tok])?;
+        ops.ple_gather_bf16(
+            s,
+            table_mapped.slice(),
+            &one_tok,
+            &mut hist_step,
+            &mults_d,
+            &sizes_d,
+            &offsets_d,
+            &mut one_out,
+            1,
+            heads_per_ngram,
+            head_dim,
+            eos,
+        )?;
+        out_step_all.extend_from_slice(&s.clone_dtoh(&one_out)?);
+    }
+    assert_eq!(pre_gpu, out_step_all);
+
+    let mut full_hist = vec![eos, eos];
+    full_hist.extend(prompt.iter().map(|&t| i64::from(t)));
+    let mut cpu_out = vec![bf16::ZERO; rows * ngram_heads * head_dim];
+    for r in 0..rows {
+        let p = r + 2;
+        let t0 = full_hist[p];
+        let t1 = full_hist[p - 1];
+        let t2 = if t1 == eos { eos } else { full_hist[p - 2] };
+        for h in 0..ngram_heads {
+            let mut mixed = t0.wrapping_mul(mults[0]) ^ t1.wrapping_mul(mults[1]);
+            if h >= heads_per_ngram {
+                mixed ^= t2.wrapping_mul(mults[2]);
+            }
+            let rem = mixed.rem_euclid(head_sizes[h]);
+            let row_id = (rem + head_offsets[h]) as usize;
+            let dst_base = (r * ngram_heads + h) * head_dim;
+            let src_base = row_id * head_dim;
+            cpu_out[dst_base..dst_base + head_dim]
+                .copy_from_slice(&table_h[src_base..src_base + head_dim]);
+        }
+    }
+    assert_eq!(pre_gpu, cpu_out, "PLE BF16 gather != exact CPU reference");
+    Ok(())
+}
+
+#[test]
+fn experts_bf16_and_fp8_b128_match_cpu() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let s = gpu.stream();
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let mut rng = 0xCAFE_BABE_1337_4242u64;
+
+    let num_experts = 8usize;
+    let top_k = 4usize;
+    let rows = 3usize;
+    let hidden = 512usize;
+    let inter = 256usize;
+
+    let x_h = bf16_vec(rows * hidden, &mut rng, 0.4);
+    let topk_ids_h: Vec<i32> = vec![0, 2, 5, 7, 1, 3, 4, 6, 7, 5, 2, 0];
+    let topk_w_h: Vec<f32> = vec![
+        0.4, 0.3, 0.2, 0.1, // row 0
+        0.25, 0.25, 0.25, 0.25, // row 1
+        0.5, 0.2, 0.2, 0.1, // row 2
+    ];
+    let shared_out_h = bf16_vec(rows * hidden, &mut rng, 0.3);
+    let shared_gate_h = bf16_vec(rows, &mut rng, 1.0);
+
+    let x_d = s.clone_htod(&x_h)?;
+    let ids_d = s.clone_htod(&topk_ids_h)?;
+    let ws_d = s.clone_htod(&topk_w_h)?;
+    let sh_out_d = s.clone_htod(&shared_out_h)?;
+    let sh_gate_d = s.clone_htod(&shared_gate_h)?;
+
+    // --- Part 1: Stacked BF16 routed experts (`decode` and `rows`) ---
+    let gu_bf_h = bf16_vec(num_experts * 2 * inter * hidden, &mut rng, 0.2);
+    let dn_bf_h = bf16_vec(num_experts * hidden * inter, &mut rng, 0.2);
+    let gu_bf_d = s.clone_htod(&gu_bf_h)?;
+    let dn_bf_d = s.clone_htod(&dn_bf_h)?;
+    let mut mid_d = s.alloc_zeros::<bf16>(rows * top_k * inter)?;
+    let mut out_rows_d = s.alloc_zeros::<bf16>(rows * hidden)?;
+
+    ops.experts_bf16(
+        s,
+        &x_d,
+        &ids_d,
+        &ws_d,
+        &gu_bf_d,
+        &dn_bf_d,
+        &mut mid_d,
+        &sh_out_d,
+        &sh_gate_d,
+        &mut out_rows_d,
+        rows,
+        top_k,
+        inter,
+        hidden,
+    )?;
+    let bf_rows_gpu = s.clone_dtoh(&out_rows_d)?;
+
+    // Decode (rows=1) per row must match rows=3 bit-for-bit.
+    let mut mid1_d = s.alloc_zeros::<bf16>(top_k * inter)?;
+    let mut out1_d = s.alloc_zeros::<bf16>(hidden)?;
+    for r in 0..rows {
+        let xr = s.clone_htod(&x_h[r * hidden..(r + 1) * hidden])?;
+        let idsr = s.clone_htod(&topk_ids_h[r * top_k..(r + 1) * top_k])?;
+        let wsr = s.clone_htod(&topk_w_h[r * top_k..(r + 1) * top_k])?;
+        let shor = s.clone_htod(&shared_out_h[r * hidden..(r + 1) * hidden])?;
+        let shgr = s.clone_htod(&shared_gate_h[r..=r])?;
+        ops.experts_bf16(
+            s,
+            &xr,
+            &idsr,
+            &wsr,
+            &gu_bf_d,
+            &dn_bf_d,
+            &mut mid1_d,
+            &shor,
+            &shgr,
+            &mut out1_d,
+            1,
+            top_k,
+            inter,
+            hidden,
+        )?;
+        let out1 = s.clone_dtoh(&out1_d)?;
+        assert_eq!(
+            &bf_rows_gpu[r * hidden..(r + 1) * hidden],
+            out1.as_slice(),
+            "BF16 experts decode != rows at r={r}"
+        );
+    }
+
+    // Exact CPU reference check for BF16 experts on row 0 (first 16 dims).
+    let mut mid_cpu = vec![vec![0.0f32; inter]; top_k];
+    for slot in 0..top_k {
+        let e = topk_ids_h[slot] as usize;
+        for (n, mid_slot) in mid_cpu[slot].iter_mut().enumerate().take(inter) {
+            let mut g_acc = 0.0f32;
+            let mut u_acc = 0.0f32;
+            let g_base = (e * 2 * inter + n) * hidden;
+            let u_base = (e * 2 * inter + inter + n) * hidden;
+            for k in 0..hidden {
+                let xv = x_h[k].to_f32();
+                g_acc += xv * gu_bf_h[g_base + k].to_f32();
+                u_acc += xv * gu_bf_h[u_base + k].to_f32();
+            }
+            let g_bf = bf16::from_f32(g_acc).to_f32();
+            let u_bf = bf16::from_f32(u_acc).to_f32();
+            *mid_slot = bf16::from_f32(silu(g_bf) * u_bf).to_f32();
+        }
+    }
+    let sg0 = sigmoid(shared_gate_h[0].to_f32());
+    for d in 0..16 {
+        let mut total = 0.0f32;
+        for slot in 0..top_k {
+            let e = topk_ids_h[slot] as usize;
+            let d_base = (e * hidden + d) * inter;
+            let mut acc = 0.0f32;
+            for k in 0..inter {
+                acc += mid_cpu[slot][k] * dn_bf_h[d_base + k].to_f32();
+            }
+            let exp_bf = bf16::from_f32(acc).to_f32();
+            total += exp_bf * topk_w_h[slot];
+        }
+        let expected = bf16::from_f32(total + sg0 * shared_out_h[d].to_f32()).to_f32();
+        let got = bf_rows_gpu[d].to_f32();
+        assert!(
+            (got - expected).abs() <= 3e-2,
+            "BF16 expert mismatch at d={d}: got={got} expected={expected}"
+        );
+    }
+
+    // --- Part 2: Official block-128x128 FP8-E4M3 routed experts (`decode` and `rows`) ---
+    let rand_fp8 = |rng: &mut u64, n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                let sign = if lcg(rng) < 0.0 { 0x80u8 } else { 0x00u8 };
+                let mag = ((lcg(rng).abs() * 110.0) as u8) & 0x7f;
+                sign | mag
+            })
+            .collect()
+    };
+    let rand_scales = |rng: &mut u64, n: usize| -> Vec<f32> {
+        (0..n).map(|_| 0.02 + 0.05 * lcg(rng).abs()).collect()
+    };
+
+    let nb_inter = inter / 128;
+    let nb_hidden = hidden / 128;
+    let gw_h = rand_fp8(&mut rng, num_experts * inter * hidden);
+    let gs_h = rand_scales(&mut rng, num_experts * nb_inter * nb_hidden);
+    let uw_h = rand_fp8(&mut rng, num_experts * inter * hidden);
+    let us_h = rand_scales(&mut rng, num_experts * nb_inter * nb_hidden);
+    let dw_h = rand_fp8(&mut rng, num_experts * hidden * inter);
+    let ds_h = rand_scales(&mut rng, num_experts * nb_hidden * nb_inter);
+
+    let gw_d = s.clone_htod(&gw_h)?;
+    let gs_d = s.clone_htod(&gs_h)?;
+    let uw_d = s.clone_htod(&uw_h)?;
+    let us_d = s.clone_htod(&us_h)?;
+    let dw_d = s.clone_htod(&dw_h)?;
+    let ds_d = s.clone_htod(&ds_h)?;
+
+    ops.experts_fp8_b128(
+        s,
+        &x_d,
+        &ids_d,
+        &ws_d,
+        &gw_d,
+        &gs_d,
+        &uw_d,
+        &us_d,
+        &dw_d,
+        &ds_d,
+        &mut mid_d,
+        &sh_out_d,
+        &sh_gate_d,
+        &mut out_rows_d,
+        rows,
+        top_k,
+        inter,
+        hidden,
+    )?;
+    let fp8_rows_gpu = s.clone_dtoh(&out_rows_d)?;
+
+    // Decode (rows=1) per row must match rows=3 bit-for-bit.
+    for r in 0..rows {
+        let xr = s.clone_htod(&x_h[r * hidden..(r + 1) * hidden])?;
+        let idsr = s.clone_htod(&topk_ids_h[r * top_k..(r + 1) * top_k])?;
+        let wsr = s.clone_htod(&topk_w_h[r * top_k..(r + 1) * top_k])?;
+        let shor = s.clone_htod(&shared_out_h[r * hidden..(r + 1) * hidden])?;
+        let shgr = s.clone_htod(&shared_gate_h[r..=r])?;
+        ops.experts_fp8_b128(
+            s,
+            &xr,
+            &idsr,
+            &wsr,
+            &gw_d,
+            &gs_d,
+            &uw_d,
+            &us_d,
+            &dw_d,
+            &ds_d,
+            &mut mid1_d,
+            &shor,
+            &shgr,
+            &mut out1_d,
+            1,
+            top_k,
+            inter,
+            hidden,
+        )?;
+        let out1 = s.clone_dtoh(&out1_d)?;
+        assert_eq!(
+            &fp8_rows_gpu[r * hidden..(r + 1) * hidden],
+            out1.as_slice(),
+            "FP8-b128 experts decode != rows at r={r}"
+        );
+    }
+
+    // Exact CPU reference for FP8-b128 on row 0 across all 128-row blocks (dims 0..4 and 128..132).
+    let mut mid_fp8_cpu = vec![vec![0.0f32; inter]; top_k];
+    for slot in 0..top_k {
+        let e = topk_ids_h[slot] as usize;
+        for n in 0..inter {
+            let mut g_acc = 0.0f32;
+            let mut u_acc = 0.0f32;
+            let r_blk = n / 128;
+            for k in 0..hidden {
+                let k_blk = k / 128;
+                let gs = gs_h[(e * nb_inter + r_blk) * nb_hidden + k_blk];
+                let us = us_h[(e * nb_inter + r_blk) * nb_hidden + k_blk];
+                let xv = x_h[k].to_f32();
+                g_acc += xv * e4m3_decode(gw_h[(e * inter + n) * hidden + k]) * gs;
+                u_acc += xv * e4m3_decode(uw_h[(e * inter + n) * hidden + k]) * us;
+            }
+            let g_bf = bf16::from_f32(g_acc).to_f32();
+            let u_bf = bf16::from_f32(u_acc).to_f32();
+            mid_fp8_cpu[slot][n] = bf16::from_f32(silu(g_bf) * u_bf).to_f32();
+        }
+    }
+    for d in [0usize, 1, 2, 3, 128, 129, 256, 384] {
+        let mut total = 0.0f32;
+        let r_blk = d / 128;
+        for slot in 0..top_k {
+            let e = topk_ids_h[slot] as usize;
+            let mut acc = 0.0f32;
+            for k in 0..inter {
+                let k_blk = k / 128;
+                let ds = ds_h[(e * nb_hidden + r_blk) * nb_inter + k_blk];
+                acc += mid_fp8_cpu[slot][k] * e4m3_decode(dw_h[(e * hidden + d) * inter + k]) * ds;
+            }
+            let exp_bf = bf16::from_f32(acc).to_f32();
+            total += exp_bf * topk_w_h[slot];
+        }
+        let expected = bf16::from_f32(total + sg0 * shared_out_h[d].to_f32()).to_f32();
+        let got = fp8_rows_gpu[d].to_f32();
+        assert!(
+            (got - expected).abs() <= 5e-2,
+            "FP8-b128 expert mismatch at d={d}: got={got} expected={expected}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn log_softmax_eval_and_kl_match_cpu() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let s = gpu.stream();
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let mut rng = 0xDEAD_BEEF_9988_7766u64;
+
+    for &vocab in &[2048usize, 517usize] {
+        let rows = 3usize;
+        let mut ref_logits_h = bf16_vec(rows * vocab, &mut rng, 2.5);
+        // Set clear top-1 peaks so top-1 / top-5 rank tests are deterministic.
+        ref_logits_h[42] = bf16::from_f32(9.5);
+        ref_logits_h[vocab + 100] = bf16::from_f32(10.0);
+        ref_logits_h[2 * vocab + 200] = bf16::from_f32(11.0);
+
+        let targets_h: Vec<u32> = vec![42, 7, 200];
+
+        let ref_logits_d = s.clone_htod(&ref_logits_h)?;
+        let targets_d = s.clone_htod(&targets_h)?;
+        let mut ref_logp_d = s.alloc_zeros::<f32>(rows * vocab)?;
+        let mut tgt_lp_d = s.alloc_zeros::<f32>(rows)?;
+        let mut ent_d = s.alloc_zeros::<f32>(rows)?;
+        let mut top1_id_d = s.alloc_zeros::<u32>(rows)?;
+        let mut top1_lp_d = s.alloc_zeros::<f32>(rows)?;
+
+        ops.log_softmax_eval(
+            s,
+            &ref_logits_d,
+            &targets_d,
+            Some(&mut ref_logp_d),
+            &mut tgt_lp_d,
+            &mut ent_d,
+            &mut top1_id_d,
+            &mut top1_lp_d,
+            rows,
+            vocab,
+        )?;
+        let ref_logp_gpu = s.clone_dtoh(&ref_logp_d)?;
+        let tgt_lp_gpu = s.clone_dtoh(&tgt_lp_d)?;
+        let ent_gpu = s.clone_dtoh(&ent_d)?;
+        let top1_id_gpu = s.clone_dtoh(&top1_id_d)?;
+        let top1_lp_gpu = s.clone_dtoh(&top1_lp_d)?;
+
+        // Also test `out_logp = None` produces identical summary outputs.
+        let mut tgt_lp2_d = s.alloc_zeros::<f32>(rows)?;
+        let mut ent2_d = s.alloc_zeros::<f32>(rows)?;
+        let mut top1_id2_d = s.alloc_zeros::<u32>(rows)?;
+        let mut top1_lp2_d = s.alloc_zeros::<f32>(rows)?;
+        ops.log_softmax_eval(
+            s,
+            &ref_logits_d,
+            &targets_d,
+            None,
+            &mut tgt_lp2_d,
+            &mut ent2_d,
+            &mut top1_id2_d,
+            &mut top1_lp2_d,
+            rows,
+            vocab,
+        )?;
+        assert_eq!(tgt_lp_gpu, s.clone_dtoh(&tgt_lp2_d)?);
+        assert_eq!(ent_gpu, s.clone_dtoh(&ent2_d)?);
+        assert_eq!(top1_id_gpu, s.clone_dtoh(&top1_id2_d)?);
+        assert_eq!(top1_lp_gpu, s.clone_dtoh(&top1_lp2_d)?);
+
+        // Verify against F64 CPU reference.
+        let cpu_log_softmax = |row: &[bf16]| -> (Vec<f64>, f64, usize) {
+            let mut max_v = f64::NEG_INFINITY;
+            let mut best_i = 0usize;
+            for (i, &v) in row.iter().enumerate() {
+                let x = f64::from(v.to_f32());
+                if x > max_v {
+                    max_v = x;
+                    best_i = i;
+                }
+            }
+            let sum_e: f64 = row
+                .iter()
+                .map(|v| (f64::from(v.to_f32()) - max_v).exp())
+                .sum();
+            let lse = max_v + sum_e.ln();
+            let lp: Vec<f64> = row.iter().map(|v| f64::from(v.to_f32()) - lse).collect();
+            let ent: f64 = lp.iter().map(|&l| -l.exp() * l).sum();
+            (lp, ent, best_i)
+        };
+
+        let mut ref_lp_cpu_rows = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let (lp, ent, best_i) = cpu_log_softmax(&ref_logits_h[r * vocab..(r + 1) * vocab]);
+            assert_eq!(top1_id_gpu[r] as usize, best_i);
+            assert!((f64::from(tgt_lp_gpu[r]) - lp[targets_h[r] as usize]).abs() < 1e-4);
+            assert!((f64::from(top1_lp_gpu[r]) - lp[best_i]).abs() < 1e-4);
+            assert!((f64::from(ent_gpu[r]) - ent).abs() < 1e-3);
+            for v in [0usize, 42, vocab / 2, vocab - 1] {
+                assert!((f64::from(ref_logp_gpu[r * vocab + v]) - lp[v]).abs() < 1e-4);
+            }
+            ref_lp_cpu_rows.push(lp);
+        }
+
+        // Construct test logits:
+        // - row 0: identical to ref -> KL=0, JSD=0, top1_agree=1, top5_hit=1
+        // - row 1: ref top1 (100) demoted to rank 3 (3 tokens strictly above it) -> top1_agree=0, top5_hit=1
+        // - row 2: ref top1 (200) demoted to rank 6 (6 tokens strictly above it) -> top1_agree=0, top5_hit=0
+        let mut test_logits_h = ref_logits_h.clone();
+        // Perturb row 1
+        for i in 0..vocab {
+            let v = test_logits_h[vocab + i].to_f32() + 0.15 * lcg(&mut rng);
+            test_logits_h[vocab + i] = bf16::from_f32(v);
+        }
+        test_logits_h[vocab + 100] = bf16::from_f32(8.0);
+        test_logits_h[vocab + 10] = bf16::from_f32(11.0);
+        test_logits_h[vocab + 11] = bf16::from_f32(10.0);
+        test_logits_h[vocab + 12] = bf16::from_f32(9.0);
+        // Perturb row 2
+        for i in 0..vocab {
+            let v = test_logits_h[2 * vocab + i].to_f32() + 0.25 * lcg(&mut rng);
+            test_logits_h[2 * vocab + i] = bf16::from_f32(v);
+        }
+        test_logits_h[2 * vocab + 200] = bf16::from_f32(6.0);
+        for k in 0..6 {
+            test_logits_h[2 * vocab + 20 + k] = bf16::from_f32(12.0 - k as f32 * 0.5);
+        }
+
+        let test_logits_d = s.clone_htod(&test_logits_h)?;
+        let mut r_tgt_d = s.alloc_zeros::<f32>(rows)?;
+        let mut t_tgt_d = s.alloc_zeros::<f32>(rows)?;
+        let mut r_ent_d = s.alloc_zeros::<f32>(rows)?;
+        let mut t_ent_d = s.alloc_zeros::<f32>(rows)?;
+        let mut kl_fwd_d = s.alloc_zeros::<f32>(rows)?;
+        let mut kl_rev_d = s.alloc_zeros::<f32>(rows)?;
+        let mut jsd_d = s.alloc_zeros::<f32>(rows)?;
+        let mut agree_d = s.alloc_zeros::<u32>(rows)?;
+        let mut top5_d = s.alloc_zeros::<u32>(rows)?;
+        let mut t_top1_d = s.alloc_zeros::<u32>(rows)?;
+
+        ops.compare_logprobs_f32(
+            s,
+            &ref_logp_d,
+            &test_logits_d,
+            &targets_d,
+            &mut r_tgt_d,
+            &mut t_tgt_d,
+            &mut r_ent_d,
+            &mut t_ent_d,
+            &mut kl_fwd_d,
+            &mut kl_rev_d,
+            &mut jsd_d,
+            &mut agree_d,
+            &mut top5_d,
+            &mut t_top1_d,
+            rows,
+            vocab,
+        )?;
+
+        let r_tgt = s.clone_dtoh(&r_tgt_d)?;
+        let t_tgt = s.clone_dtoh(&t_tgt_d)?;
+        let r_ent = s.clone_dtoh(&r_ent_d)?;
+        let t_ent = s.clone_dtoh(&t_ent_d)?;
+        let kl_fwd = s.clone_dtoh(&kl_fwd_d)?;
+        let kl_rev = s.clone_dtoh(&kl_rev_d)?;
+        let jsd = s.clone_dtoh(&jsd_d)?;
+        let agree = s.clone_dtoh(&agree_d)?;
+        let top5 = s.clone_dtoh(&top5_d)?;
+        let t_top1 = s.clone_dtoh(&t_top1_d)?;
+
+        assert_eq!(
+            agree,
+            vec![1, 0, 0],
+            "top1_agree mismatch for vocab={vocab}"
+        );
+        assert_eq!(top5, vec![1, 1, 0], "top5_hit mismatch for vocab={vocab}");
+        assert_eq!(t_top1, vec![42, 10, 20]);
+
+        for r in 0..rows {
+            let lp_r = &ref_lp_cpu_rows[r];
+            let (lp_t, ent_t, _) = cpu_log_softmax(&test_logits_h[r * vocab..(r + 1) * vocab]);
+            let mut cpu_kl_fwd = 0.0f64;
+            let mut cpu_kl_rev = 0.0f64;
+            let mut cpu_jsd = 0.0f64;
+            let mut cpu_ent_r = 0.0f64;
+            for v in 0..vocab {
+                let pr = lp_r[v].exp();
+                let pt = lp_t[v].exp();
+                cpu_kl_fwd += pr * (lp_r[v] - lp_t[v]);
+                cpu_kl_rev += pt * (lp_t[v] - lp_r[v]);
+                cpu_ent_r -= pr * lp_r[v];
+                let m = f64::midpoint(pr, pt);
+                if m > 1e-30 {
+                    let lm = m.ln();
+                    cpu_jsd += f64::midpoint(pr * (lp_r[v] - lm), pt * (lp_t[v] - lm));
+                }
+            }
+            let tgt = targets_h[r] as usize;
+            assert!((f64::from(r_tgt[r]) - lp_r[tgt]).abs() < 1e-4);
+            assert!((f64::from(t_tgt[r]) - lp_t[tgt]).abs() < 1e-4);
+            assert!((f64::from(r_ent[r]) - cpu_ent_r).abs() < 1e-3);
+            assert!((f64::from(t_ent[r]) - ent_t).abs() < 1e-3);
+            assert!(
+                (f64::from(kl_fwd[r]) - cpu_kl_fwd.max(0.0)).abs() < 2e-3,
+                "vocab={vocab} r={r} kl_fwd gpu={} cpu={cpu_kl_fwd}",
+                kl_fwd[r]
+            );
+            assert!(
+                (f64::from(kl_rev[r]) - cpu_kl_rev.max(0.0)).abs() < 2e-3,
+                "vocab={vocab} r={r} kl_rev gpu={} cpu={cpu_kl_rev}",
+                kl_rev[r]
+            );
+            assert!(
+                (f64::from(jsd[r]) - cpu_jsd.max(0.0)).abs() < 2e-3,
+                "vocab={vocab} r={r} jsd gpu={} cpu={cpu_jsd}",
+                jsd[r]
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn dflash2_tap_norm_block_input_and_conv_match_cpu() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let s = gpu.stream();
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let mut rng = 0xD1F2_0001u64;
+
+    let hidden = 2048usize;
+    let hc = 4usize;
+    let num_taps = 5usize;
+    let rows = 8usize;
+    let conv_group = 16usize;
+    let conv_groups = hidden / conv_group;
+    let conv_coeffs = 4 * conv_groups;
+    let eps = 1e-6f32;
+
+    // 1. `hc_mean_tap`
+    let hyper_h = bf16_vec(rows * hc * hidden, &mut rng, 1.5);
+    let hyper_d = s.clone_htod(&hyper_h)?;
+    let mut taps_d = s.alloc_zeros::<bf16>(rows * num_taps * hidden)?;
+    let tap_idx = 3usize;
+    ops.hc_mean_tap(
+        s,
+        &hyper_d,
+        &mut taps_d,
+        rows,
+        hidden,
+        hc,
+        num_taps,
+        tap_idx,
+    )?;
+    let taps_gpu = s.clone_dtoh(&taps_d)?;
+    let mut taps_cpu = vec![bf16::ZERO; rows * num_taps * hidden];
+    for r in 0..rows {
+        for d in 0..hidden {
+            let mut sum = 0.0f32;
+            for st in 0..hc {
+                sum += hyper_h[(r * hc + st) * hidden + d].to_f32();
+            }
+            taps_cpu[(r * num_taps + tap_idx) * hidden + d] = bf16::from_f32(sum * 0.25);
+        }
+    }
+    assert!(
+        max_abs_diff(&taps_gpu, &taps_cpu) <= 1e-3,
+        "hc_mean_tap max diff {}",
+        max_abs_diff(&taps_gpu, &taps_cpu)
+    );
+
+    // 2. `dflash2_rms_norm` (standard x * inv_rms * w, NO +1)
+    let x_h = bf16_vec(rows * hidden, &mut rng, 1.25);
+    let w_h = bf16_vec(hidden, &mut rng, 1.0);
+    let x_d = s.clone_htod(&x_h)?;
+    let w_d = s.clone_htod(&w_h)?;
+    let mut norm_d = s.alloc_zeros::<bf16>(rows * hidden)?;
+    ops.dflash2_rms_norm(s, &x_d, &w_d, &mut norm_d, rows, hidden, eps)?;
+    let norm_gpu = s.clone_dtoh(&norm_d)?;
+    let mut norm_cpu = vec![bf16::ZERO; rows * hidden];
+    for r in 0..rows {
+        let base = r * hidden;
+        let mean_sq: f32 = x_h[base..base + hidden]
+            .iter()
+            .map(|v| v.to_f32() * v.to_f32())
+            .sum::<f32>()
+            / (hidden as f32);
+        let inv = 1.0 / (mean_sq + eps).sqrt();
+        for d in 0..hidden {
+            norm_cpu[base + d] = bf16::from_f32(x_h[base + d].to_f32() * inv * w_h[d].to_f32());
+        }
+    }
+    assert!(
+        max_abs_diff(&norm_gpu, &norm_cpu) <= 2e-2,
+        "dflash2_rms_norm max diff {}",
+        max_abs_diff(&norm_gpu, &norm_cpu)
+    );
+
+    // 3. `dflash2_block_input`
+    let vocab = 64usize;
+    let embed_h = bf16_vec(vocab * hidden, &mut rng, 1.0);
+    let embed_host = HostMapped::new(s, &embed_h)?;
+    let anchor_id = 17i32;
+    let mask_id = 42usize;
+    let anchor_d = s.clone_htod(&[anchor_id])?;
+    let mut block_in_d = s.alloc_zeros::<bf16>(rows * hidden)?;
+    ops.dflash2_block_input(
+        s,
+        &anchor_d,
+        embed_host.slice(),
+        vocab,
+        mask_id,
+        &mut block_in_d,
+        rows,
+        hidden,
+    )?;
+    let block_in_gpu = s.clone_dtoh(&block_in_d)?;
+    for r in 0..rows {
+        let tok = if r == 0 { anchor_id as usize } else { mask_id };
+        assert_eq!(
+            &block_in_gpu[r * hidden..(r + 1) * hidden],
+            &embed_h[tok * hidden..(tok + 1) * hidden],
+            "dflash2_block_input row {r} mismatch"
+        );
+    }
+
+    // 4. `dflash2_conv` (side 0 and side 1) + `dflash2_conv_add_rms_norm`
+    let coef_h = bf16_vec(rows * conv_coeffs, &mut rng, 0.5);
+    let base_k_h = bf16_vec(4 * hidden, &mut rng, 0.5);
+    let coef_d = s.clone_htod(&coef_h)?;
+    let base_k_d = s.clone_htod(&base_k_h)?;
+    let mut conv_out_d = s.alloc_zeros::<bf16>(rows * hidden)?;
+
+    let cpu_conv = |side: usize| -> Vec<bf16> {
+        let mut out = vec![bf16::ZERO; rows * hidden];
+        for r in 0..rows {
+            for c in 0..hidden {
+                let g = c / conv_group;
+                let d0 = coef_h[r * conv_coeffs + side * 2 * conv_groups + g].to_f32();
+                let b0 = base_k_h[side * 2 * hidden + c].to_f32();
+                let mut val = (b0 + d0) * x_h[r * hidden + c].to_f32();
+                if r > 0 {
+                    let d1 =
+                        coef_h[r * conv_coeffs + side * 2 * conv_groups + conv_groups + g].to_f32();
+                    let b1 = base_k_h[side * 2 * hidden + hidden + c].to_f32();
+                    val += (b1 + d1) * x_h[(r - 1) * hidden + c].to_f32();
+                }
+                out[r * hidden + c] = bf16::from_f32(val);
+            }
+        }
+        out
+    };
+
+    for side in 0..2 {
+        ops.dflash2_conv(
+            s,
+            &x_d,
+            &coef_d,
+            side,
+            &base_k_d,
+            &mut conv_out_d,
+            rows,
+            hidden,
+            conv_group,
+        )?;
+        let gpu_out = s.clone_dtoh(&conv_out_d)?;
+        let ref_out = cpu_conv(side);
+        assert!(
+            max_abs_diff(&gpu_out, &ref_out) <= 1e-2,
+            "dflash2_conv side={side} max diff {}",
+            max_abs_diff(&gpu_out, &ref_out)
+        );
+    }
+
+    let res_init = bf16_vec(rows * hidden, &mut rng, 1.0);
+    let mut res_d = s.clone_htod(&res_init)?;
+    let mut fused_out_d = s.alloc_zeros::<bf16>(rows * hidden)?;
+    ops.dflash2_conv_add_rms_norm(
+        s,
+        &x_d,
+        &coef_d,
+        &base_k_d,
+        &mut res_d,
+        &w_d,
+        &mut fused_out_d,
+        rows,
+        hidden,
+        conv_group,
+        eps,
+    )?;
+    let res_gpu = s.clone_dtoh(&res_d)?;
+    let fused_gpu = s.clone_dtoh(&fused_out_d)?;
+    let conv1_ref = cpu_conv(1);
+    let mut res_cpu = vec![bf16::ZERO; rows * hidden];
+    let mut fused_cpu = vec![bf16::ZERO; rows * hidden];
+    for r in 0..rows {
+        let base = r * hidden;
+        let mut sum_f32 = vec![0.0f32; hidden];
+        let mut sq = 0.0f32;
+        for c in 0..hidden {
+            let v = res_init[base + c].to_f32() + conv1_ref[base + c].to_f32();
+            sum_f32[c] = v;
+            res_cpu[base + c] = bf16::from_f32(v);
+            sq += v * v;
+        }
+        let inv = 1.0 / (sq / (hidden as f32) + eps).sqrt();
+        for c in 0..hidden {
+            fused_cpu[base + c] = bf16::from_f32(sum_f32[c] * inv * w_h[c].to_f32());
+        }
+    }
+    assert!(
+        max_abs_diff(&res_gpu, &res_cpu) <= 1e-2,
+        "dflash2_conv_add_rms_norm residual max diff {}",
+        max_abs_diff(&res_gpu, &res_cpu)
+    );
+    assert!(
+        max_abs_diff(&fused_gpu, &fused_cpu) <= 2e-2,
+        "dflash2_conv_add_rms_norm out max diff {}",
+        max_abs_diff(&fused_gpu, &fused_cpu)
+    );
+
+    // 5. `gemv_fp8_rows` with `rows = 1, k = 10240` (exact DFlash 2 `fc` shape)
+    let fc_n = 64usize;
+    let fc_k = 10_240usize;
+    let fc_w_h = bf16_vec(fc_n * fc_k, &mut rng, 0.25);
+    let fc_x_h = bf16_vec(fc_k, &mut rng, 0.5);
+    let fc_w_d = s.clone_htod(&fc_w_h)?;
+    let fc_x_d = s.clone_htod(&fc_x_h)?;
+    let mut fc_q_d = s.alloc_zeros::<u8>(fc_n * fc_k)?;
+    let mut fc_s_d = s.alloc_zeros::<f32>(fc_n)?;
+    ops.quantize_fp8_rows(s, &fc_w_d, &mut fc_q_d, &mut fc_s_d, fc_n, fc_k)?;
+    let mut fc_out_d = s.alloc_zeros::<bf16>(fc_n)?;
+    ops.gemv_fp8_rows(s, &fc_q_d, &fc_s_d, &fc_x_d, &mut fc_out_d, 1, fc_n, fc_k)?;
+    let fc_out_gpu = s.clone_dtoh(&fc_out_d)?;
+    let fc_q_h = s.clone_dtoh(&fc_q_d)?;
+    let fc_s_h = s.clone_dtoh(&fc_s_d)?;
+    for row in 0..fc_n {
+        let mut dot = 0.0f32;
+        for c in 0..fc_k {
+            dot += e4m3_decode(fc_q_h[row * fc_k + c]) * fc_x_h[c].to_f32();
+        }
+        let expected = bf16::from_f32(dot * fc_s_h[row]).to_f32();
+        let got = fc_out_gpu[row].to_f32();
+        assert!(
+            (got - expected).abs() <= 0.15,
+            "gemv_fp8_rows(rows=1, k=10240) mismatch at row {row}: got={got} expected={expected}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn dflash2_rope_store_and_attention_match_cpu() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let s = gpu.stream();
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let mut rng = 0xD1F2_0002u64;
+
+    let q_heads = 16usize;
+    let kv_heads = 2usize;
+    let head_dim = 128usize;
+    let half = head_dim / 2;
+    let block_size = 8usize;
+    let window = 32usize;
+    let ring_slots = window + block_size; // 40 (small enough to exercise wrap-around cleanly)
+    let eps = 1e-6f32;
+    let inv_freq_h = siphon_cuda::draft::rope_inv_freq_theta(10_000_000.0);
+    let inv_freq_d = s.clone_htod(&inv_freq_h)?;
+
+    let q_norm_h = bf16_vec(head_dim, &mut rng, 1.0);
+    let k_norm_h = bf16_vec(head_dim, &mut rng, 1.0);
+    let q_norm_d = s.clone_htod(&q_norm_h)?;
+    let k_norm_d = s.clone_htod(&k_norm_h)?;
+
+    let mut k_ring_d = s.alloc_zeros::<bf16>(ring_slots * kv_heads * head_dim)?;
+    let mut v_ring_d = s.alloc_zeros::<bf16>(ring_slots * kv_heads * head_dim)?;
+
+    let cpu_norm_rope = |inp: &[bf16], w: &[bf16], pos: usize| -> Vec<bf16> {
+        let mean_sq: f32 =
+            inp.iter().map(|v| v.to_f32() * v.to_f32()).sum::<f32>() / (head_dim as f32);
+        let inv = 1.0 / (mean_sq + eps).sqrt();
+        let mut out = vec![bf16::ZERO; head_dim];
+        for i in 0..half {
+            let n1 = bf16::from_f32(inp[i].to_f32() * inv * w[i].to_f32()).to_f32();
+            let n2 = bf16::from_f32(inp[i + half].to_f32() * inv * w[i + half].to_f32()).to_f32();
+            let angle = (pos as f32) * inv_freq_h[i];
+            let s_bf = bf16::from_f32(angle.sin()).to_f32();
+            let c_bf = bf16::from_f32(angle.cos()).to_f32();
+            let o1 = bf16::from_f32(n1 * c_bf).to_f32() - bf16::from_f32(n2 * s_bf).to_f32();
+            let o2 = bf16::from_f32(n2 * c_bf).to_f32() + bf16::from_f32(n1 * s_bf).to_f32();
+            out[i] = bf16::from_f32(o1);
+            out[i + half] = bf16::from_f32(o2);
+        }
+        out
+    };
+
+    // Commit 55 context positions (wraps the 40-slot ring!), then draft block at anchor = 55.
+    let ctx_len = 55usize;
+    let ctx_k_h = bf16_vec(ctx_len * kv_heads * head_dim, &mut rng, 1.0);
+    let ctx_v_h = bf16_vec(ctx_len * kv_heads * head_dim, &mut rng, 1.0);
+    let ctx_k_d = s.clone_htod(&ctx_k_h)?;
+    let ctx_v_d = s.clone_htod(&ctx_v_h)?;
+    let ctx_pos_d = s.clone_htod(&[0i32])?;
+
+    ops.dflash2_rope_store(
+        s,
+        None,
+        &ctx_k_d,
+        &ctx_v_d,
+        None,
+        &k_norm_d,
+        &inv_freq_d,
+        &mut k_ring_d,
+        &mut v_ring_d,
+        &ctx_pos_d,
+        ctx_len,
+        0,
+        kv_heads,
+        ring_slots,
+        eps,
+    )?;
+
+    let mut k_ring_cpu = vec![bf16::ZERO; ring_slots * kv_heads * head_dim];
+    let mut v_ring_cpu = vec![bf16::ZERO; ring_slots * kv_heads * head_dim];
+    for pos in 0..ctx_len {
+        let slot = pos % ring_slots;
+        for kh in 0..kv_heads {
+            let src_off = (pos * kv_heads + kh) * head_dim;
+            let dst_off = (slot * kv_heads + kh) * head_dim;
+            let rot = cpu_norm_rope(&ctx_k_h[src_off..src_off + head_dim], &k_norm_h, pos);
+            k_ring_cpu[dst_off..dst_off + head_dim].copy_from_slice(&rot);
+            v_ring_cpu[dst_off..dst_off + head_dim]
+                .copy_from_slice(&ctx_v_h[src_off..src_off + head_dim]);
+        }
+    }
+
+    // Block draft at anchor_pos = 55 (writes slots 55..63 mod 40 = 15..23).
+    let anchor_pos = ctx_len;
+    let q_h = bf16_vec(block_size * q_heads * head_dim, &mut rng, 1.0);
+    let blk_k_h = bf16_vec(block_size * kv_heads * head_dim, &mut rng, 1.0);
+    let blk_v_h = bf16_vec(block_size * kv_heads * head_dim, &mut rng, 1.0);
+    let mut q_d = s.clone_htod(&q_h)?;
+    let blk_k_d = s.clone_htod(&blk_k_h)?;
+    let blk_v_d = s.clone_htod(&blk_v_h)?;
+    let anchor_pos_d = s.clone_htod(&[anchor_pos as i32])?;
+
+    ops.dflash2_rope_store(
+        s,
+        Some(&mut q_d),
+        &blk_k_d,
+        &blk_v_d,
+        Some(&q_norm_d),
+        &k_norm_d,
+        &inv_freq_d,
+        &mut k_ring_d,
+        &mut v_ring_d,
+        &anchor_pos_d,
+        block_size,
+        q_heads,
+        kv_heads,
+        ring_slots,
+        eps,
+    )?;
+
+    let mut q_rot_cpu = vec![bf16::ZERO; block_size * q_heads * head_dim];
+    for r in 0..block_size {
+        let pos = anchor_pos + r;
+        for qh in 0..q_heads {
+            let off = (r * q_heads + qh) * head_dim;
+            let rot = cpu_norm_rope(&q_h[off..off + head_dim], &q_norm_h, pos);
+            q_rot_cpu[off..off + head_dim].copy_from_slice(&rot);
+        }
+        let slot = pos % ring_slots;
+        for kh in 0..kv_heads {
+            let src_off = (r * kv_heads + kh) * head_dim;
+            let dst_off = (slot * kv_heads + kh) * head_dim;
+            let rot = cpu_norm_rope(&blk_k_h[src_off..src_off + head_dim], &k_norm_h, pos);
+            k_ring_cpu[dst_off..dst_off + head_dim].copy_from_slice(&rot);
+            v_ring_cpu[dst_off..dst_off + head_dim]
+                .copy_from_slice(&blk_v_h[src_off..src_off + head_dim]);
+        }
+    }
+
+    let q_gpu = s.clone_dtoh(&q_d)?;
+    let k_ring_gpu = s.clone_dtoh(&k_ring_d)?;
+    let v_ring_gpu = s.clone_dtoh(&v_ring_d)?;
+    assert!(
+        max_abs_diff(&q_gpu, &q_rot_cpu) <= 2e-2,
+        "dflash2_rope_store Q max diff {}",
+        max_abs_diff(&q_gpu, &q_rot_cpu)
+    );
+    assert!(
+        max_abs_diff(&k_ring_gpu, &k_ring_cpu) <= 2e-2,
+        "dflash2_rope_store K ring max diff {}",
+        max_abs_diff(&k_ring_gpu, &k_ring_cpu)
+    );
+    assert_eq!(v_ring_gpu, v_ring_cpu, "dflash2_rope_store V ring mismatch");
+
+    // Verify `dflash2_attention` for both bidirectional (`causal_block = false`) and causal (`true`).
+    let mut attn_out_d = s.alloc_zeros::<bf16>(block_size * q_heads * head_dim)?;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    for causal_block in [false, true] {
+        ops.dflash2_attention(
+            s,
+            &q_d,
+            &k_ring_d,
+            &v_ring_d,
+            &mut attn_out_d,
+            &anchor_pos_d,
+            block_size,
+            q_heads,
+            kv_heads,
+            window,
+            ring_slots,
+            causal_block,
+        )?;
+        let attn_gpu = s.clone_dtoh(&attn_out_d)?;
+
+        let mut attn_cpu = vec![bf16::ZERO; block_size * q_heads * head_dim];
+        for r in 0..block_size {
+            let q_pos = anchor_pos + r;
+            let k_start = q_pos.saturating_sub(window - 1);
+            let k_end = if causal_block {
+                q_pos + 1
+            } else {
+                anchor_pos + block_size
+            };
+            for qh in 0..q_heads {
+                let kh = qh / (q_heads / kv_heads);
+                let q_base = (r * q_heads + qh) * head_dim;
+                let mut scores = Vec::with_capacity(k_end - k_start);
+                let mut max_s = f32::NEG_INFINITY;
+                for k_pos in k_start..k_end {
+                    let slot = k_pos % ring_slots;
+                    let kv_base = (slot * kv_heads + kh) * head_dim;
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q_gpu[q_base + d].to_f32() * k_ring_gpu[kv_base + d].to_f32();
+                    }
+                    let sc = dot * scale;
+                    max_s = max_s.max(sc);
+                    scores.push((slot, sc));
+                }
+                let mut sum_e = 0.0f32;
+                let mut acc = vec![0.0f32; head_dim];
+                for (slot, sc) in scores {
+                    let p = (sc - max_s).exp();
+                    sum_e += p;
+                    let kv_base = (slot * kv_heads + kh) * head_dim;
+                    for d in 0..head_dim {
+                        acc[d] += p * v_ring_gpu[kv_base + d].to_f32();
+                    }
+                }
+                for d in 0..head_dim {
+                    attn_cpu[q_base + d] = bf16::from_f32(acc[d] / sum_e);
+                }
+            }
+        }
+        assert!(
+            max_abs_diff(&attn_gpu, &attn_cpu) <= 2e-2,
+            "dflash2_attention (causal={causal_block}) max diff {}",
+            max_abs_diff(&attn_gpu, &attn_cpu)
+        );
+    }
+
+    Ok(())
+}

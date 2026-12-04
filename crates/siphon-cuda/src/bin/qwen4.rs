@@ -1,4 +1,5 @@
-//! CLI runner and benchmark for Qwen 4 MoE NVFP4 checkpoints.
+//! CLI runner, benchmark, and perplexity/KL evaluator for Qwen 4 MoE checkpoints
+//! (official BF16, official FP8-b128, and RadixArk NVFP4).
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -12,25 +13,55 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::{env, path::PathBuf, time::Instant};
+    use std::{
+        env, fs,
+        path::{Path, PathBuf},
+        time::Instant,
+    };
 
     use anyhow::{Context as _, bail, ensure};
     use siphon::{Checkpoint, Qwen4Config};
     use siphon_cuda::{
         Gpu,
         ops::{qwen4::Qwen4Ops, sample::Sampling},
-        qwen4::{DEFAULT_QWEN4_DRAFT, Qwen4Model, Qwen4Weights},
+        qwen4::{
+            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, Qwen4Dflash2Weights,
+            Qwen4Model, Qwen4Weights,
+        },
     };
+
+    fn parse_tokens_file(path: &Path) -> anyhow::Result<Vec<u32>> {
+        let text =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let trimmed = text.trim();
+        if trimmed.starts_with('[') {
+            serde_json::from_str::<Vec<u32>>(trimmed)
+                .with_context(|| format!("parsing JSON token array from {}", path.display()))
+        } else {
+            trimmed
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    p.parse::<u32>()
+                        .with_context(|| format!("parsing token {p:?} from {}", path.display()))
+                })
+                .collect()
+        }
+    }
 
     #[expect(
         clippy::too_many_lines,
-        reason = "CLI argument parsing and benchmark loop in one entrypoint"
+        reason = "CLI argument parsing, eval mode, and benchmark loop in one entrypoint"
     )]
     pub(super) fn run() -> anyhow::Result<()> {
         let mut args = env::args().skip(1);
         let Some(model_dir) = args.next().map(PathBuf::from) else {
             bail!(
-                "usage: qwen4 <model-dir> [--tokens 1,2,3] [--steps 64] [--capacity 4096] [--dump-logits <path>]"
+                "usage: qwen4 <model-dir> [--tokens 1,2,3 | --tokens-file <path>] [--steps 64] \
+                 [--capacity 4096] [--fp8-dense] [--mtp | --no-mtp] [--mtp-steps 2] \
+                 [--dflash <dir>] [--dflash-steps 7] [--dflash-causal] \
+                 [--check-parity] [--dump-logits <path>] [--eval-ppl] \
+                 [--save-ref-logprobs <path>] [--compare-ref-logprobs <path>] [--json-out <path>]"
             );
         };
 
@@ -40,12 +71,19 @@ mod linux {
             198, 248_068,
         ];
         let mut steps: usize = 32;
-        let mut capacity: usize = 4096;
+        let mut capacity_opt: Option<usize> = None;
         let mut dump_logits: Option<PathBuf> = None;
         let mut fp8_dense = false;
         let mut use_mtp = false;
         let mut mtp_steps: usize = DEFAULT_QWEN4_DRAFT;
+        let mut dflash_dir: Option<PathBuf> = None;
+        let mut dflash_steps: usize = DEFAULT_QWEN4_DFLASH2_DRAFT;
+        let mut dflash_causal: Option<bool> = None;
         let mut check_parity = false;
+        let mut eval_ppl = false;
+        let mut save_ref_logprobs: Option<PathBuf> = None;
+        let mut compare_ref_logprobs: Option<PathBuf> = None;
+        let mut json_out: Option<PathBuf> = None;
 
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -62,14 +100,19 @@ mod linux {
                         })
                         .collect::<Result<_, _>>()?;
                 }
+                "--tokens-file" => {
+                    let p = PathBuf::from(args.next().context("--tokens-file requires a path")?);
+                    prompt = parse_tokens_file(&p)?;
+                }
                 "--steps" => {
                     steps = args.next().context("--steps requires a number")?.parse()?;
                 }
                 "--capacity" => {
-                    capacity = args
-                        .next()
-                        .context("--capacity requires a number")?
-                        .parse()?;
+                    capacity_opt = Some(
+                        args.next()
+                            .context("--capacity requires a number")?
+                            .parse()?,
+                    );
                 }
                 "--dump-logits" => {
                     dump_logits = Some(PathBuf::from(
@@ -82,6 +125,9 @@ mod linux {
                 "--mtp" => {
                     use_mtp = true;
                 }
+                "--no-mtp" => {
+                    use_mtp = false;
+                }
                 "--mtp-steps" => {
                     use_mtp = true;
                     mtp_steps = args
@@ -89,14 +135,62 @@ mod linux {
                         .context("--mtp-steps requires a number")?
                         .parse()?;
                 }
+                "--dflash" => {
+                    dflash_dir = Some(PathBuf::from(
+                        args.next().context("--dflash requires a directory path")?,
+                    ));
+                }
+                "--dflash-steps" => {
+                    dflash_steps = args
+                        .next()
+                        .context("--dflash-steps requires a number")?
+                        .parse()?;
+                }
+                "--dflash-causal" => {
+                    dflash_causal = Some(true);
+                }
+                "--dflash-bidir" => {
+                    dflash_causal = Some(false);
+                }
                 "--check-parity" => {
-                    use_mtp = true;
                     check_parity = true;
+                }
+                "--eval-ppl" => {
+                    eval_ppl = true;
+                }
+                "--save-ref-logprobs" => {
+                    eval_ppl = true;
+                    save_ref_logprobs = Some(PathBuf::from(
+                        args.next().context("--save-ref-logprobs requires a path")?,
+                    ));
+                }
+                "--compare-ref-logprobs" => {
+                    eval_ppl = true;
+                    compare_ref_logprobs = Some(PathBuf::from(
+                        args.next()
+                            .context("--compare-ref-logprobs requires a path")?,
+                    ));
+                }
+                "--json-out" => {
+                    json_out = Some(PathBuf::from(
+                        args.next().context("--json-out requires a path")?,
+                    ));
                 }
                 other => bail!("unknown flag {other:?}"),
             }
         }
         ensure!(!prompt.is_empty(), "prompt cannot be empty");
+        let capacity = capacity_opt.unwrap_or_else(|| 4096.max(prompt.len()));
+        if check_parity && dflash_dir.is_none() {
+            use_mtp = true;
+        }
+        if dflash_dir.is_some() {
+            use_mtp = false;
+        }
+        if eval_ppl {
+            use_mtp = false;
+            dflash_dir = None;
+        }
 
         let gpu = Gpu::new(0)?;
         let config = Qwen4Config::load(&model_dir)?;
@@ -117,25 +211,47 @@ mod linux {
             )?;
             ensure!(loaded, "checkpoint does not contain bundled MTP weights");
         }
+        let mut dflash_weights = if let Some(dir) = &dflash_dir {
+            Some(Qwen4Dflash2Weights::load(dir, &config, gpu.stream())?)
+        } else {
+            None
+        };
         if fp8_dense {
-            weights.quantize_fp8_decode(
-                &config,
-                ops.as_ref().expect("ops loaded"),
-                gpu.stream(),
-            )?;
+            let ops_ref = ops.as_ref().expect("ops loaded");
+            weights.quantize_fp8_decode(&config, ops_ref, gpu.stream())?;
+            if let Some(dfw) = &mut dflash_weights {
+                dfw.quantize_fp8_decode(ops_ref, gpu.stream())?;
+            }
         }
         gpu.stream().synchronize()?;
         let load_s = t0.elapsed().as_secs_f64();
+        let format_label = weights.format_label();
+        let resolved_dflash_causal = dflash_causal
+            .unwrap_or_else(|| dflash_weights.as_ref().is_some_and(|dfw| dfw.is_causal));
+        let draft_tag = if dflash_weights.is_some() {
+            if resolved_dflash_causal {
+                "+DFlash2(causal)"
+            } else {
+                "+DFlash2"
+            }
+        } else if use_mtp {
+            "+MTP"
+        } else {
+            ""
+        };
         let mem = gpu.memory()?;
         eprintln!(
-            "loaded Qwen4-35B-A3B-NVFP4{} in {load_s:.2}s | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
-            if use_mtp { " + MTP" } else { "" },
+            "loaded Qwen4-35B-A3B [{format_label}{}{draft_tag}] in {load_s:.2}s | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
+            if fp8_dense { "+fp8-dense" } else { "" },
             mem.free as f64 / (1024.0 * 1024.0 * 1024.0),
             mem.total as f64 / (1024.0 * 1024.0 * 1024.0),
             mem.pool_used as f64 / (1024.0 * 1024.0 * 1024.0),
         );
 
         let mut model = Qwen4Model::new(&gpu, config, weights, capacity)?;
+        if let Some(dfw) = dflash_weights {
+            model.attach_dflash2(&gpu, dfw, resolved_dflash_causal)?;
+        }
         let mem2 = gpu.memory()?;
         eprintln!(
             "allocated model state (cap={capacity}) | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
@@ -144,7 +260,95 @@ mod linux {
             mem2.pool_used as f64 / (1024.0 * 1024.0 * 1024.0),
         );
 
+        if eval_ppl {
+            let eval_opts = EvalOptions {
+                save_ref_logprobs: save_ref_logprobs.as_deref(),
+                compare_ref_logprobs: compare_ref_logprobs.as_deref(),
+            };
+            let t_eval = Instant::now();
+            let res = model.eval_sequence(&prompt, &eval_opts)?;
+            let eval_ms = t_eval.elapsed().as_secs_f64() * 1e3;
+            let tok_per_s = (res.num_positions as f64) / (eval_ms * 1e-3);
+
+            eprintln!(
+                "eval [{format_label}{}]: {} positions in {eval_ms:.2} ms ({tok_per_s:.1} tok/s) | \
+                 NLL={:.6} PPL={:.6} H={:.6} top1_acc={:.2}%",
+                if fp8_dense { "+fp8-dense" } else { "" },
+                res.num_positions,
+                res.mean_nll,
+                res.ppl,
+                res.mean_entropy,
+                res.top1_acc * 100.0,
+            );
+            if let Some(cmp) = &res.comparison {
+                eprintln!(
+                    "  vs ref: PPL_ref={:.6} PPL_test={:.6} delta_PPL={:+.6} delta_NLL={:+.6} | \
+                     KL(ref||test)={:.6} KL(test||ref)={:.6} JSD={:.6} | \
+                     top1_agree={:.2}% top5_hit={:.2}% | |dNLL| mean={:.5} p95={:.5} max={:.5}",
+                    cmp.ref_ppl,
+                    res.ppl,
+                    cmp.delta_ppl,
+                    cmp.delta_nll,
+                    cmp.kl_fwd,
+                    cmp.kl_rev,
+                    cmp.jsd,
+                    cmp.top1_agree * 100.0,
+                    cmp.top5_hit * 100.0,
+                    cmp.mean_abs_nll_diff,
+                    cmp.p95_abs_nll_diff,
+                    cmp.max_abs_nll_diff,
+                );
+            }
+
+            let comparison_json = res.comparison.as_ref().map(|cmp| {
+                serde_json::json!({
+                    "ref_mean_nll": cmp.ref_mean_nll,
+                    "ref_ppl": cmp.ref_ppl,
+                    "delta_ppl": cmp.delta_ppl,
+                    "delta_nll": cmp.delta_nll,
+                    "ref_mean_entropy": cmp.ref_mean_entropy,
+                    "kl_fwd": cmp.kl_fwd,
+                    "kl_rev": cmp.kl_rev,
+                    "jsd": cmp.jsd,
+                    "top1_agree": cmp.top1_agree,
+                    "top5_hit": cmp.top5_hit,
+                    "mean_abs_nll_diff": cmp.mean_abs_nll_diff,
+                    "p95_abs_nll_diff": cmp.p95_abs_nll_diff,
+                    "max_abs_nll_diff": cmp.max_abs_nll_diff,
+                })
+            });
+            let report = serde_json::json!({
+                "model_dir": model_dir.display().to_string(),
+                "format": format_label,
+                "fp8_dense": fp8_dense,
+                "tokens": prompt.len(),
+                "num_positions": res.num_positions,
+                "mean_nll": res.mean_nll,
+                "ppl": res.ppl,
+                "mean_entropy": res.mean_entropy,
+                "top1_acc": res.top1_acc,
+                "eval_ms": eval_ms,
+                "tok_per_s": tok_per_s,
+                "comparison": comparison_json,
+            });
+            let pretty = serde_json::to_string_pretty(&report)?;
+            println!("{pretty}");
+            if let Some(path) = json_out {
+                fs::write(&path, format!("{pretty}\n"))
+                    .with_context(|| format!("writing JSON report to {}", path.display()))?;
+            }
+            return Ok(());
+        }
+
         if check_parity {
+            let check_dflash = model.has_dflash2();
+            let draft_k = if check_dflash {
+                dflash_steps
+            } else {
+                mtp_steps
+            };
+            let kind = if check_dflash { "DFlash2" } else { "MTP" };
+
             let mut plain = Vec::with_capacity(steps);
             let mut tok = model.prefill(&prompt)?;
             plain.push(tok);
@@ -160,7 +364,11 @@ mod linux {
             let mut total_accepted = 0usize;
             let mut rounds = 0usize;
             while spec.len() < steps {
-                let res = model.spec_step(tok, mtp_steps, Sampling::GREEDY)?;
+                let res = if check_dflash {
+                    model.spec_step_dflash2(tok, draft_k, Sampling::GREEDY)?
+                } else {
+                    model.spec_step(tok, draft_k, Sampling::GREEDY)?
+                };
                 total_drafted += res.drafted;
                 total_accepted += res.accepted;
                 rounds += 1;
@@ -170,20 +378,68 @@ mod linux {
             spec.truncate(steps);
             let mismatch = plain.iter().zip(spec.iter()).position(|(a, b)| a != b);
             eprintln!(
-                "parity check ({steps} tokens, K={mtp_steps}): rounds={rounds}, accepted={total_accepted}/{total_drafted} ({:.1}%), tok/round={:.2}",
+                "{kind} greedy parity ({steps} tokens, K={draft_k}): rounds={rounds}, accepted={total_accepted}/{total_drafted} ({:.1}%), tok/round={:.2}",
                 100.0 * (total_accepted as f64) / (total_drafted.max(1) as f64),
                 ((steps - 1) as f64) / (rounds.max(1) as f64),
             );
             if let Some(pos) = mismatch {
                 bail!(
-                    "MTP greedy mismatch at token {pos}: plain={} vs spec={}\nplain={:?}\nspec={:?}",
+                    "{kind} greedy mismatch at token {pos}: plain={} vs spec={}\nplain={:?}\nspec={:?}",
                     plain[pos],
                     spec[pos],
                     &plain[..plain.len().min(pos + 8)],
                     &spec[..spec.len().min(pos + 8)],
                 );
             }
-            eprintln!("PARITY OK: 100% bit-exact match across all {steps} tokens!");
+            eprintln!("GREEDY PARITY OK: 100% bit-exact match across all {steps} tokens!");
+
+            // Also verify coupled Gumbel-max sampling parity when DFlash 2 is active.
+            if check_dflash {
+                let sample_steps = steps.min(32);
+                let sampling = Sampling::new(0.7, 20, 0.95, 0.0, 42)?;
+                model.reset()?;
+                let mut plain_s = Vec::with_capacity(sample_steps);
+                let mut tok = model.prefill_sampled(&prompt, sampling)?;
+                plain_s.push(tok);
+                for _ in 1..sample_steps {
+                    tok = model.step_sampled(tok, sampling)?;
+                    plain_s.push(tok);
+                }
+                model.reset()?;
+                let mut spec_s = Vec::with_capacity(sample_steps);
+                let mut tok = model.prefill_sampled(&prompt, sampling)?;
+                spec_s.push(tok);
+                let mut s_drafted = 0usize;
+                let mut s_accepted = 0usize;
+                let mut s_rounds = 0usize;
+                while spec_s.len() < sample_steps {
+                    let res = model.spec_step_dflash2(tok, draft_k, sampling)?;
+                    s_drafted += res.drafted;
+                    s_accepted += res.accepted;
+                    s_rounds += 1;
+                    tok = *res.tokens.last().expect("non-empty spec tokens");
+                    spec_s.extend_from_slice(&res.tokens);
+                }
+                spec_s.truncate(sample_steps);
+                let smismatch = plain_s.iter().zip(spec_s.iter()).position(|(a, b)| a != b);
+                eprintln!(
+                    "DFlash2 coupled-sampling parity ({sample_steps} tokens, K={draft_k}, T=0.7): rounds={s_rounds}, accepted={s_accepted}/{s_drafted} ({:.1}%), tok/round={:.2}",
+                    100.0 * (s_accepted as f64) / (s_drafted.max(1) as f64),
+                    ((sample_steps - 1) as f64) / (s_rounds.max(1) as f64),
+                );
+                if let Some(pos) = smismatch {
+                    bail!(
+                        "DFlash2 coupled-sampling mismatch at token {pos}: plain={} vs spec={}\nplain={:?}\nspec={:?}",
+                        plain_s[pos],
+                        spec_s[pos],
+                        &plain_s[..plain_s.len().min(pos + 8)],
+                        &spec_s[..spec_s.len().min(pos + 8)],
+                    );
+                }
+                eprintln!(
+                    "COUPLED SAMPLING PARITY OK: 100% bit-exact match across all {sample_steps} tokens!"
+                );
+            }
             model.reset()?;
         }
 
@@ -213,7 +469,40 @@ mod linux {
         let mut generated = Vec::with_capacity(steps);
         generated.push(next);
 
-        if use_mtp {
+        if model.has_dflash2() {
+            // Warmup 1 speculative round (captures DFlash 2 draft, target verify, & commit graphs).
+            if generated.len() < steps {
+                let res = model.spec_step_dflash2(next, dflash_steps, Sampling::GREEDY)?;
+                next = *res.tokens.last().expect("non-empty spec tokens");
+                generated.extend_from_slice(&res.tokens);
+            }
+            let start_len = generated.len();
+            let t_dec = Instant::now();
+            let mut total_drafted = 0usize;
+            let mut total_accepted = 0usize;
+            let mut rounds = 0usize;
+            while generated.len() < steps {
+                let res = model.spec_step_dflash2(next, dflash_steps, Sampling::GREEDY)?;
+                total_drafted += res.drafted;
+                total_accepted += res.accepted;
+                rounds += 1;
+                next = *res.tokens.last().expect("non-empty spec tokens");
+                generated.extend_from_slice(&res.tokens);
+            }
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            let timed_toks = generated.len().saturating_sub(start_len);
+            if timed_toks > 0 {
+                eprintln!(
+                    "DFlash2 decode (K={dflash_steps}, causal={resolved_dflash_causal}): {timed_toks} toks in {:.2} ms ({:.1} tok/s, {:.2} ms/tok) | rounds={rounds}, accepted={total_accepted}/{total_drafted} ({:.1}%), avg={:.2} tok/round",
+                    dec_s * 1e3,
+                    (timed_toks as f64) / dec_s,
+                    (dec_s * 1e3) / (timed_toks as f64),
+                    100.0 * (total_accepted as f64) / (total_drafted.max(1) as f64),
+                    (timed_toks as f64) / (rounds.max(1) as f64),
+                );
+            }
+            generated.truncate(steps);
+        } else if use_mtp {
             // Warmup 1 speculative round (captures MTP draft & target verify CUDA graphs).
             if generated.len() < steps {
                 let res = model.spec_step(next, mtp_steps, Sampling::GREEDY)?;

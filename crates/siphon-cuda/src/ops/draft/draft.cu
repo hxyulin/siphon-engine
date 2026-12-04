@@ -3021,7 +3021,9 @@ __device__ __forceinline__ void select_score_warp(const float* product, uint4 su
     if (lane == 0) {
         const float s = __fadd_rn(unary_val, round_bf16(dot));
         const bool valid = id >= 0 && id < vocab;
-        score[warp] = valid ? __fmul_rn(softcap, tanhf(__fdiv_rn(s, softcap))) : -INFINITY;
+        const float capped =
+            softcap > 0.f ? __fmul_rn(softcap, tanhf(__fdiv_rn(s, softcap))) : s;
+        score[warp] = valid ? capped : -INFINITY;
         if (r.on) {
             boost[warp] = valid ? race::race_boost(r.key, id) : -INFINITY;
         }

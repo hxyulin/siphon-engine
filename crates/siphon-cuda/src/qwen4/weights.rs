@@ -1,5 +1,6 @@
-//! Device and host-mapped weight loader for Qwen 4 MoE NVFP4 checkpoints
-//! (`RadixArk/Qwen4-35B-A3B-NVFP4` and compatible ModelOpt NVFP4 builds).
+//! Device and host-mapped weight loader for Qwen 4 MoE checkpoints
+//! (official BF16 `Qwen/Qwen4-35B-A3B`, official block-128×128 FP8 `Qwen/Qwen4-35B-A3B-FP8`,
+//! and ModelOpt / RadixArk NVFP4 `RadixArk/Qwen4-35B-A3B-NVFP4`).
 
 use std::sync::Arc;
 
@@ -61,7 +62,70 @@ pub struct Qwen4Weights {
     pub mtp: Option<Qwen4MtpWeights>,
 }
 
-/// Stacked per-row FP8 routed experts + BF16 shared expert for the bundled MTP layer.
+/// Precision format of routed MoE expert weights in a Qwen 4 checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Qwen4ExpertFormat {
+    /// Official stacked BF16 experts (`gate_up_proj`, `down_proj`).
+    Bf16,
+    /// Official block-128×128 FP8-E4M3 experts (`weight` + `weight_scale_inv`).
+    Fp8Block128,
+    /// ModelOpt / RadixArk NVFP4 experts (`weight` + `weight_scale` + `weight_scale_2`).
+    Nvfp4,
+}
+
+/// Host-mapped PLE n-gram embedding table (either FP8-E4M3 + scalar scale or BF16).
+#[derive(Debug)]
+pub enum PleNgramTable {
+    /// Quantized FP8-E4M3 table (`[total_ngram_vocab, ple_head_dim]`) with scalar scale.
+    Fp8 {
+        /// Concatenated 128-shard E4M3 bytes in pinned, device-mapped host RAM.
+        data: HostMapped<u8>,
+        /// Scalar FP8 dequantization multiplier (`ngram_embedding.weight_scale`).
+        weight_scale: f32,
+    },
+    /// Full BF16 table (`[total_ngram_vocab, ple_head_dim]`).
+    Bf16 {
+        /// Concatenated 128-shard BF16 elements in pinned, device-mapped host RAM.
+        data: HostMapped<bf16>,
+    },
+}
+
+/// Routed expert weight storage for the bundled MTP layer.
+#[derive(Debug)]
+pub enum Qwen4MtpRoutedExperts {
+    /// Per-row FP8-E4M3 experts quantized on load from stacked BF16 `gate_up_proj`/`down_proj`.
+    PerRowFp8 {
+        /// Per-row FP8 routed gate weights, U8 `[num_experts, inter, hidden]`.
+        gate_q: CudaSlice<u8>,
+        /// Per-row F32 gate scales, `[num_experts, inter]`.
+        gate_s: CudaSlice<f32>,
+        /// Per-row FP8 routed up weights, U8 `[num_experts, inter, hidden]`.
+        up_q: CudaSlice<u8>,
+        /// Per-row F32 up scales, `[num_experts, inter]`.
+        up_s: CudaSlice<f32>,
+        /// Per-row FP8 routed down weights, U8 `[num_experts, hidden, inter]`.
+        down_q: CudaSlice<u8>,
+        /// Per-row F32 down scales, `[num_experts, hidden]`.
+        down_s: CudaSlice<f32>,
+    },
+    /// Native block-128×128 FP8-E4M3 experts (used by Official FP8 checkpoints).
+    Fp8Block128 {
+        /// Stacked FP8-E4M3 routed gate weights, U8 `[num_experts, inter, hidden]`.
+        gate_w: CudaSlice<u8>,
+        /// Block-128×128 F32 gate inverse scales, `[num_experts, inter/128, hidden/128]`.
+        gate_s: CudaSlice<f32>,
+        /// Stacked FP8-E4M3 routed up weights, U8 `[num_experts, inter, hidden]`.
+        up_w: CudaSlice<u8>,
+        /// Block-128×128 F32 up inverse scales, `[num_experts, inter/128, hidden/128]`.
+        up_s: CudaSlice<f32>,
+        /// Stacked FP8-E4M3 routed down weights, U8 `[num_experts, hidden, inter]`.
+        down_w: CudaSlice<u8>,
+        /// Block-128×128 F32 down inverse scales, `[num_experts, hidden/128, inter/128]`.
+        down_s: CudaSlice<f32>,
+    },
+}
+
+/// Routed experts + BF16 shared expert for the bundled MTP layer.
 #[derive(Debug)]
 pub struct Qwen4MtpMoeWeights {
     /// Router projection, BF16 `[num_experts, hidden]`.
@@ -74,18 +138,8 @@ pub struct Qwen4MtpMoeWeights {
     pub shared_down_proj: CudaSlice<bf16>,
     /// Shared expert scalar gate, BF16 `[1, hidden]`.
     pub shared_expert_gate: CudaSlice<bf16>,
-    /// Per-row FP8 routed gate weights, U8 `[num_experts, inter, hidden]`.
-    pub gate_q: CudaSlice<u8>,
-    /// Per-row F32 gate scales, `[num_experts, inter]`.
-    pub gate_s: CudaSlice<f32>,
-    /// Per-row FP8 routed up weights, U8 `[num_experts, inter, hidden]`.
-    pub up_q: CudaSlice<u8>,
-    /// Per-row F32 up scales, `[num_experts, inter]`.
-    pub up_s: CudaSlice<f32>,
-    /// Per-row FP8 routed down weights, U8 `[num_experts, hidden, inter]`.
-    pub down_q: CudaSlice<u8>,
-    /// Per-row F32 down scales, `[num_experts, hidden]`.
-    pub down_s: CudaSlice<f32>,
+    /// Routed expert weights (per-row FP8 or native block-128×128 FP8).
+    pub routed: Qwen4MtpRoutedExperts,
     /// Optional FP8 decode copies of `(gate, shared_gate_proj, shared_up_proj, shared_down_proj)`.
     pub fp8: Option<(
         Qwen4Fp8Matrix,
@@ -139,11 +193,9 @@ pub struct HyperConnectionWeights {
 /// Per-Layer N-gram Embedding (PLE) weights (present on layer 1 for Qwen4-35B-A3B).
 #[derive(Debug)]
 pub struct PleWeights {
-    /// Concatenated 128-shard FP8-E4M3 n-gram table in pinned mapped host RAM
+    /// Concatenated 128-shard FP8-E4M3 or BF16 n-gram table in pinned mapped host RAM
     /// (`[total_ngram_vocab, ple_head_dim]`).
-    pub ngram_table: HostMapped<u8>,
-    /// Scalar FP8 dequantization multiplier (`ngram_embedding.weight_scale`).
-    pub weight_scale: f32,
+    pub ngram_table: PleNgramTable,
     /// Hash multipliers `I64 [ngram_size]` (`[3]`).
     pub layer_multipliers: CudaSlice<i64>,
     /// Prime vocab sizes per head `I64 [ngram_heads]` (`[16]`).
@@ -235,7 +287,55 @@ pub enum Qwen4AttnWeights {
     Full(QsaWeights),
 }
 
-/// Stacked ModelOpt NVFP4 routed experts + BF16 shared expert for one layer.
+/// Device storage for one decoder layer's routed MoE experts.
+#[derive(Debug)]
+pub enum Qwen4RoutedExperts {
+    /// Stacked ModelOpt NVFP4 routed experts (`weight` + `weight_scale` + `weight_scale_2`).
+    Nvfp4 {
+        /// Stacked NVFP4 routed gate weights, U8 `[num_experts, inter, hidden / 2]`.
+        gate_w: CudaSlice<u8>,
+        /// Stacked FP8-E4M3 block scales, U8 `[num_experts, inter, hidden / 16]`.
+        gate_s: CudaSlice<u8>,
+        /// Per-expert F32 outer scales (`weight_scale_2`), F32 `[num_experts]`.
+        gate_s2: CudaSlice<f32>,
+        /// Stacked NVFP4 routed up weights, U8 `[num_experts, inter, hidden / 2]`.
+        up_w: CudaSlice<u8>,
+        /// Stacked FP8-E4M3 block scales, U8 `[num_experts, inter, hidden / 16]`.
+        up_s: CudaSlice<u8>,
+        /// Per-expert F32 outer scales (`weight_scale_2`), F32 `[num_experts]`.
+        up_s2: CudaSlice<f32>,
+        /// Stacked NVFP4 routed down weights, U8 `[num_experts, hidden, inter / 2]`.
+        down_w: CudaSlice<u8>,
+        /// Stacked FP8-E4M3 block scales, U8 `[num_experts, hidden, inter / 16]`.
+        down_s: CudaSlice<u8>,
+        /// Per-expert F32 outer scales (`weight_scale_2`), F32 `[num_experts]`.
+        down_s2: CudaSlice<f32>,
+    },
+    /// Official block-128×128 FP8-E4M3 routed experts (`weight` + `weight_scale_inv`).
+    Fp8Block128 {
+        /// Stacked FP8-E4M3 routed gate weights, U8 `[num_experts, inter, hidden]`.
+        gate_w: CudaSlice<u8>,
+        /// Block-128×128 F32 gate inverse scales, `[num_experts, inter/128, hidden/128]`.
+        gate_s: CudaSlice<f32>,
+        /// Stacked FP8-E4M3 routed up weights, U8 `[num_experts, inter, hidden]`.
+        up_w: CudaSlice<u8>,
+        /// Block-128×128 F32 up inverse scales, `[num_experts, inter/128, hidden/128]`.
+        up_s: CudaSlice<f32>,
+        /// Stacked FP8-E4M3 routed down weights, U8 `[num_experts, hidden, inter]`.
+        down_w: CudaSlice<u8>,
+        /// Block-128×128 F32 down inverse scales, `[num_experts, hidden/128, inter/128]`.
+        down_s: CudaSlice<f32>,
+    },
+    /// Official stacked BF16 routed experts (`gate_up_proj`, `down_proj`).
+    Bf16 {
+        /// Stacked gate+up weights, BF16 `[num_experts, 2 * inter, hidden]`.
+        gate_up_w: CudaSlice<bf16>,
+        /// Stacked down weights, BF16 `[num_experts, hidden, inter]`.
+        down_w: CudaSlice<bf16>,
+    },
+}
+
+/// Routed experts + BF16 shared expert for one layer.
 #[derive(Debug)]
 pub struct Qwen4MoeWeights {
     /// Router projection, BF16 `[num_experts, hidden]`.
@@ -248,24 +348,8 @@ pub struct Qwen4MoeWeights {
     pub shared_down_proj: CudaSlice<bf16>,
     /// Shared expert scalar gate, BF16 `[1, hidden]`.
     pub shared_expert_gate: CudaSlice<bf16>,
-    /// Stacked NVFP4 routed gate weights, U8 `[num_experts, inter, hidden / 2]`.
-    pub gate_w: CudaSlice<u8>,
-    /// Stacked FP8-E4M3 block scales, U8 `[num_experts, inter, hidden / 16]`.
-    pub gate_s: CudaSlice<u8>,
-    /// Per-expert F32 outer scales (`weight_scale_2`), F32 `[num_experts]`.
-    pub gate_s2: CudaSlice<f32>,
-    /// Stacked NVFP4 routed up weights, U8 `[num_experts, inter, hidden / 2]`.
-    pub up_w: CudaSlice<u8>,
-    /// Stacked FP8-E4M3 block scales, U8 `[num_experts, inter, hidden / 16]`.
-    pub up_s: CudaSlice<u8>,
-    /// Per-expert F32 outer scales (`weight_scale_2`), F32 `[num_experts]`.
-    pub up_s2: CudaSlice<f32>,
-    /// Stacked NVFP4 routed down weights, U8 `[num_experts, hidden, inter / 2]`.
-    pub down_w: CudaSlice<u8>,
-    /// Stacked FP8-E4M3 block scales, U8 `[num_experts, hidden, inter / 16]`.
-    pub down_s: CudaSlice<u8>,
-    /// Per-expert F32 outer scales (`weight_scale_2`), F32 `[num_experts]`.
-    pub down_s2: CudaSlice<f32>,
+    /// Routed expert weights (BF16, block-128×128 FP8, or NVFP4).
+    pub routed: Qwen4RoutedExperts,
     /// Optional FP8 decode copies of `(gate, shared_gate_proj, shared_up_proj, shared_down_proj)`.
     pub fp8: Option<(
         Qwen4Fp8Matrix,
@@ -288,6 +372,22 @@ pub struct Qwen4LayerWeights {
     pub mlp_hc: HyperConnectionWeights,
     /// MoE block (256 NVFP4 routed experts + BF16 shared expert).
     pub moe: Qwen4MoeWeights,
+}
+
+/// Copies little-endian BF16 bytes into a `bf16` destination slice using fast bulk copy on
+/// little-endian hosts.
+fn copy_le_bf16_bytes(bytes: &[u8], dst: &mut [bf16]) {
+    debug_assert_eq!(bytes.len(), dst.len() * 2);
+    #[cfg(target_endian = "little")]
+    // SAFETY: `bf16` is `#[repr(transparent)]` over `u16` (2 bytes, little-endian matching
+    // safetensors BF16); `bytes.len() == dst.len() * 2` and `dst` is uniquely borrowed.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_mut_ptr().cast::<u8>(), bytes.len());
+    }
+    #[cfg(not(target_endian = "little"))]
+    for (out, &chunk) in dst.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        *out = bf16::from_le_bytes(chunk);
+    }
 }
 
 struct Loader<'a> {
@@ -328,6 +428,49 @@ impl Loader<'_> {
         self.stream
             .clone_htod(&values)
             .with_context(|| format!("uploading {name}"))
+    }
+
+    /// Streams a large BF16 tensor directly to device memory in bounded host chunks to avoid
+    /// multi-GiB temporary heap allocations.
+    fn bf16_chunked(
+        &self,
+        name: &str,
+        expected_shape: &[usize],
+    ) -> anyhow::Result<CudaSlice<bf16>> {
+        let (dtype, shape, bytes) = self.raw(name)?;
+        ensure!(
+            dtype == Dtype::BF16,
+            "{name} has dtype {dtype:?}, expected BF16"
+        );
+        ensure!(
+            shape == expected_shape,
+            "{name} has shape {shape:?}, expected {expected_shape:?}"
+        );
+        let total_elems: usize = expected_shape.iter().product();
+        ensure!(
+            bytes.len() == total_elems * 2,
+            "{name} byte length {} != expected {}",
+            bytes.len(),
+            total_elems * 2
+        );
+        let mut dev = self
+            .stream
+            .alloc_zeros::<bf16>(total_elems)
+            .with_context(|| format!("allocating {name} ({total_elems} bf16)"))?;
+        // 32M bf16 = 64 MiB staging buffer per chunk.
+        let chunk_elems = (32 * 1024 * 1024usize).min(total_elems.max(1));
+        let mut staging = vec![bf16::ZERO; chunk_elems];
+        let mut offset = 0usize;
+        while offset < total_elems {
+            let n = (total_elems - offset).min(chunk_elems);
+            copy_le_bf16_bytes(&bytes[offset * 2..(offset + n) * 2], &mut staging[..n]);
+            self.stream
+                .memcpy_htod(&staging[..n], &mut dev.slice_mut(offset..offset + n))
+                .with_context(|| format!("uploading {name} chunk at {offset}"))?;
+            offset += n;
+        }
+        self.stream.synchronize()?;
+        Ok(dev)
     }
 
     fn f32_vec(&self, name: &str, expected_len: usize) -> anyhow::Result<Vec<f32>> {
@@ -421,43 +564,95 @@ impl Loader<'_> {
         })
     }
 
-    fn load_ple(&self, prefix: &str, cfg: &Qwen4Config) -> anyhow::Result<PleWeights> {
+    fn load_ple_ngram_table(
+        &self,
+        prefix: &str,
+        cfg: &Qwen4Config,
+    ) -> anyhow::Result<PleNgramTable> {
         let head_dim = cfg.ple_head_dim();
-        let ngram_heads = cfg.ple_ngram_heads();
         let parts = cfg.split_ngram_parts;
+        ensure!(parts > 0, "split_ngram_parts must be positive");
 
-        // Calculate exact total byte length across all 128 FP8 shards.
-        let mut total_bytes = 0usize;
+        let shard0_name = format!("{prefix}.ple_embedding.ngram_embedding.shard_0.weight");
+        let (first_dtype, _, _) = self.raw(&shard0_name)?;
+
         let mut shard_names = Vec::with_capacity(parts);
-        for s in 0..parts {
-            let name = format!("{prefix}.ple_embedding.ngram_embedding.shard_{s}.weight");
-            let (dtype, shape, bytes) = self.raw(&name)?;
-            ensure!(
-                dtype == Dtype::F8_E4M3 || dtype == Dtype::U8,
-                "{name} has dtype {dtype:?}, expected F8_E4M3 or U8"
-            );
-            ensure!(
-                shape.len() == 2 && shape[1] == head_dim,
-                "{name} has shape {shape:?}, expected [*, {head_dim}]"
-            );
-            total_bytes += bytes.len();
-            shard_names.push(name);
-        }
-
-        let ngram_table = HostMapped::from_writer(self.stream, total_bytes, |dst| {
-            let mut offset = 0usize;
-            for name in &shard_names {
-                let (_, _, bytes) = self.raw(name)?;
-                dst[offset..offset + bytes.len()].copy_from_slice(bytes);
-                offset += bytes.len();
+        match first_dtype {
+            Dtype::F8_E4M3 | Dtype::U8 => {
+                let mut total_bytes = 0usize;
+                for s in 0..parts {
+                    let name = format!("{prefix}.ple_embedding.ngram_embedding.shard_{s}.weight");
+                    let (dtype, shape, bytes) = self.raw(&name)?;
+                    ensure!(
+                        dtype == Dtype::F8_E4M3 || dtype == Dtype::U8,
+                        "{name} has dtype {dtype:?}, expected F8_E4M3 or U8"
+                    );
+                    ensure!(
+                        shape.len() == 2 && shape[1] == head_dim,
+                        "{name} has shape {shape:?}, expected [*, {head_dim}]"
+                    );
+                    total_bytes += bytes.len();
+                    shard_names.push(name);
+                }
+                let data = HostMapped::from_writer(self.stream, total_bytes, |dst| {
+                    let mut offset = 0usize;
+                    for name in &shard_names {
+                        let (_, _, bytes) = self.raw(name)?;
+                        dst[offset..offset + bytes.len()].copy_from_slice(bytes);
+                        offset += bytes.len();
+                    }
+                    Ok(())
+                })
+                .context("loading 128-shard FP8 PLE n-gram table into pinned host memory")?;
+                let weight_scale = self.f32_scalar(&format!(
+                    "{prefix}.ple_embedding.ngram_embedding.weight_scale"
+                ))?;
+                Ok(PleNgramTable::Fp8 { data, weight_scale })
             }
-            Ok(())
-        })
-        .context("loading 128-shard FP8 PLE n-gram table into pinned host memory")?;
+            Dtype::BF16 => {
+                let mut total_elems = 0usize;
+                for s in 0..parts {
+                    let name = format!("{prefix}.ple_embedding.ngram_embedding.shard_{s}.weight");
+                    let (dtype, shape, bytes) = self.raw(&name)?;
+                    ensure!(
+                        dtype == Dtype::BF16,
+                        "{name} has dtype {dtype:?}, expected BF16"
+                    );
+                    ensure!(
+                        shape.len() == 2 && shape[1] == head_dim,
+                        "{name} has shape {shape:?}, expected [*, {head_dim}]"
+                    );
+                    let elems = shape[0] * shape[1];
+                    ensure!(
+                        bytes.len() == elems * 2,
+                        "{name} byte length {} != expected {}",
+                        bytes.len(),
+                        elems * 2
+                    );
+                    total_elems += elems;
+                    shard_names.push(name);
+                }
+                let data = HostMapped::from_writer(self.stream, total_elems, |dst| {
+                    let mut offset = 0usize;
+                    for name in &shard_names {
+                        let (_, shape, bytes) = self.raw(name)?;
+                        let elems = shape[0] * shape[1];
+                        copy_le_bf16_bytes(bytes, &mut dst[offset..offset + elems]);
+                        offset += elems;
+                    }
+                    Ok(())
+                })
+                .context("loading 128-shard BF16 PLE n-gram table into pinned host memory")?;
+                Ok(PleNgramTable::Bf16 { data })
+            }
+            other => bail!("{shard0_name} has unsupported PLE dtype {other:?}"),
+        }
+    }
 
-        let weight_scale = self.f32_scalar(&format!(
-            "{prefix}.ple_embedding.ngram_embedding.weight_scale"
-        ))?;
+    fn load_ple(&self, prefix: &str, cfg: &Qwen4Config) -> anyhow::Result<PleWeights> {
+        let ngram_heads = cfg.ple_ngram_heads();
+        let ngram_table = self.load_ple_ngram_table(prefix, cfg)?;
+
         let layer_multipliers = self.i64_slice(
             &format!("{prefix}.ple_embedding.layer_multipliers"),
             cfg.ngram_size,
@@ -488,7 +683,6 @@ impl Loader<'_> {
 
         Ok(PleWeights {
             ngram_table,
-            weight_scale,
             layer_multipliers,
             head_vocab_sizes,
             head_offsets,
@@ -605,6 +799,51 @@ impl Loader<'_> {
         Ok((dev_w, dev_s, dev_s2))
     }
 
+    fn stack_fp8_b128_proj(
+        &self,
+        mlp_prefix: &str,
+        proj: &str,
+        num_experts: usize,
+        rows: usize,
+        cols: usize,
+    ) -> anyhow::Result<(CudaSlice<u8>, CudaSlice<f32>)> {
+        let w_bytes_each = rows * cols;
+        let s_rows = rows.div_ceil(128);
+        let s_cols = cols.div_ceil(128);
+        let s_elems_each = s_rows * s_cols;
+        let mut all_w = vec![0u8; num_experts * w_bytes_each];
+        let mut all_s = Vec::with_capacity(num_experts * s_elems_each);
+
+        for e in 0..num_experts {
+            let base = format!("{mlp_prefix}.experts.{e}.{proj}");
+            let (wd, ws, wb) = self.raw(&format!("{base}.weight"))?;
+            ensure!(
+                (wd == Dtype::F8_E4M3 || wd == Dtype::U8) && ws == [rows, cols],
+                "{base}.weight has {wd:?} {ws:?}, expected F8_E4M3 [{rows}, {cols}]"
+            );
+            all_w[e * w_bytes_each..(e + 1) * w_bytes_each].copy_from_slice(wb);
+
+            let scale_name = format!("{base}.weight_scale_inv");
+            let (_, ss, _) = self.raw(&scale_name)?;
+            ensure!(
+                ss == [s_rows, s_cols],
+                "{scale_name} has shape {ss:?}, expected [{s_rows}, {s_cols}]"
+            );
+            let sv = self.f32_vec(&scale_name, s_elems_each)?;
+            all_s.extend_from_slice(&sv);
+        }
+
+        let dev_w = self
+            .stream
+            .clone_htod(&all_w)
+            .with_context(|| format!("uploading {mlp_prefix}.{proj}.weight (FP8-b128)"))?;
+        let dev_s = self
+            .stream
+            .clone_htod(&all_s)
+            .with_context(|| format!("uploading {mlp_prefix}.{proj}.weight_scale_inv"))?;
+        Ok((dev_w, dev_s))
+    }
+
     fn load_moe(&self, prefix: &str, cfg: &Qwen4Config) -> anyhow::Result<Qwen4MoeWeights> {
         let h = cfg.hidden_size;
         let inter = cfg.moe_intermediate_size;
@@ -627,9 +866,58 @@ impl Loader<'_> {
         let shared_expert_gate =
             self.bf16(&format!("{prefix}.shared_expert_gate.weight"), &[1, h])?;
 
-        let (gate_w, gate_s, gate_s2) = self.stack_nvfp4_proj(prefix, "gate_proj", ne, inter, h)?;
-        let (up_w, up_s, up_s2) = self.stack_nvfp4_proj(prefix, "up_proj", ne, inter, h)?;
-        let (down_w, down_s, down_s2) = self.stack_nvfp4_proj(prefix, "down_proj", ne, h, inter)?;
+        let routed = if self
+            .checkpoint
+            .get(&format!("{prefix}.experts.gate_up_proj"))
+            .is_some()
+        {
+            let gate_up_w = self.bf16_chunked(
+                &format!("{prefix}.experts.gate_up_proj"),
+                &[ne, 2 * inter, h],
+            )?;
+            let down_w =
+                self.bf16_chunked(&format!("{prefix}.experts.down_proj"), &[ne, h, inter])?;
+            Qwen4RoutedExperts::Bf16 { gate_up_w, down_w }
+        } else if self
+            .checkpoint
+            .get(&format!("{prefix}.experts.0.gate_proj.weight_scale_inv"))
+            .is_some()
+        {
+            let (gate_w, gate_s) = self.stack_fp8_b128_proj(prefix, "gate_proj", ne, inter, h)?;
+            let (up_w, up_s) = self.stack_fp8_b128_proj(prefix, "up_proj", ne, inter, h)?;
+            let (down_w, down_s) = self.stack_fp8_b128_proj(prefix, "down_proj", ne, h, inter)?;
+            Qwen4RoutedExperts::Fp8Block128 {
+                gate_w,
+                gate_s,
+                up_w,
+                up_s,
+                down_w,
+                down_s,
+            }
+        } else if self
+            .checkpoint
+            .get(&format!("{prefix}.experts.0.gate_proj.weight_scale_2"))
+            .is_some()
+        {
+            let (gate_w, gate_s, gate_s2) =
+                self.stack_nvfp4_proj(prefix, "gate_proj", ne, inter, h)?;
+            let (up_w, up_s, up_s2) = self.stack_nvfp4_proj(prefix, "up_proj", ne, inter, h)?;
+            let (down_w, down_s, down_s2) =
+                self.stack_nvfp4_proj(prefix, "down_proj", ne, h, inter)?;
+            Qwen4RoutedExperts::Nvfp4 {
+                gate_w,
+                gate_s,
+                gate_s2,
+                up_w,
+                up_s,
+                up_s2,
+                down_w,
+                down_s,
+                down_s2,
+            }
+        } else {
+            bail!("unrecognized routed MoE expert format under {prefix}.experts");
+        };
 
         Ok(Qwen4MoeWeights {
             gate,
@@ -637,22 +925,14 @@ impl Loader<'_> {
             shared_up_proj,
             shared_down_proj,
             shared_expert_gate,
-            gate_w,
-            gate_s,
-            gate_s2,
-            up_w,
-            up_s,
-            up_s2,
-            down_w,
-            down_s,
-            down_s2,
+            routed,
             fp8: None,
         })
     }
 
     #[expect(
         clippy::too_many_lines,
-        reason = "streams and quantizes stacked BF16 MTP experts in chunks to cap peak VRAM"
+        reason = "streams and quantizes stacked BF16 MTP experts in chunks or loads native FP8-b128"
     )]
     fn load_mtp_moe(
         &self,
@@ -681,126 +961,153 @@ impl Loader<'_> {
         let shared_expert_gate =
             self.bf16(&format!("{prefix}.shared_expert_gate.weight"), &[1, h])?;
 
-        // Stream & quantize stacked BF16 `gate_up_proj [ne, 2*inter, h]` and `down_proj [ne, h, inter]`
-        // in 16-expert chunks so peak VRAM stays tiny (~0.75 GiB final).
-        let (gu_dt, gu_sh, gu_bytes) = self.raw(&format!("{prefix}.experts.gate_up_proj"))?;
-        ensure!(
-            gu_dt == Dtype::BF16 && gu_sh == [ne, 2 * inter, h],
-            "{prefix}.experts.gate_up_proj has {gu_dt:?} {gu_sh:?}, expected BF16 [{ne}, {}, {h}]",
-            2 * inter
-        );
-        let (dn_dt, dn_sh, dn_bytes) = self.raw(&format!("{prefix}.experts.down_proj"))?;
-        ensure!(
-            dn_dt == Dtype::BF16 && dn_sh == [ne, h, inter],
-            "{prefix}.experts.down_proj has {dn_dt:?} {dn_sh:?}, expected BF16 [{ne}, {h}, {inter}]"
-        );
+        let routed = if self
+            .checkpoint
+            .get(&format!("{prefix}.experts.gate_up_proj"))
+            .is_some()
+        {
+            // Stream & quantize stacked BF16 `gate_up_proj [ne, 2*inter, h]` and `down_proj [ne, h, inter]`
+            // in 16-expert chunks so peak VRAM stays tiny (~0.75 GiB final).
+            let (gu_dt, gu_sh, gu_bytes) = self.raw(&format!("{prefix}.experts.gate_up_proj"))?;
+            ensure!(
+                gu_dt == Dtype::BF16 && gu_sh == [ne, 2 * inter, h],
+                "{prefix}.experts.gate_up_proj has {gu_dt:?} {gu_sh:?}, expected BF16 [{ne}, {}, {h}]",
+                2 * inter
+            );
+            let (dn_dt, dn_sh, dn_bytes) = self.raw(&format!("{prefix}.experts.down_proj"))?;
+            ensure!(
+                dn_dt == Dtype::BF16 && dn_sh == [ne, h, inter],
+                "{prefix}.experts.down_proj has {dn_dt:?} {dn_sh:?}, expected BF16 [{ne}, {h}, {inter}]"
+            );
 
-        let mut gate_q = self.stream.alloc_zeros::<u8>(ne * inter * h)?;
-        let mut gate_s = self.stream.alloc_zeros::<f32>(ne * inter)?;
-        let mut up_q = self.stream.alloc_zeros::<u8>(ne * inter * h)?;
-        let mut up_s = self.stream.alloc_zeros::<f32>(ne * inter)?;
-        let mut down_q = self.stream.alloc_zeros::<u8>(ne * h * inter)?;
-        let mut down_s = self.stream.alloc_zeros::<f32>(ne * h)?;
+            let mut gate_q = self.stream.alloc_zeros::<u8>(ne * inter * h)?;
+            let mut gate_s = self.stream.alloc_zeros::<f32>(ne * inter)?;
+            let mut up_q = self.stream.alloc_zeros::<u8>(ne * inter * h)?;
+            let mut up_s = self.stream.alloc_zeros::<f32>(ne * inter)?;
+            let mut down_q = self.stream.alloc_zeros::<u8>(ne * h * inter)?;
+            let mut down_s = self.stream.alloc_zeros::<f32>(ne * h)?;
 
-        let chunk = 16usize;
-        let mut host_g = vec![bf16::ZERO; chunk * inter * h];
-        let mut host_u = vec![bf16::ZERO; chunk * inter * h];
-        let mut host_d = vec![bf16::ZERO; chunk * h * inter];
-        let mut dev_gu = self.stream.alloc_zeros::<bf16>(chunk * inter * h)?;
-        let mut dev_dn = self.stream.alloc_zeros::<bf16>(chunk * h * inter)?;
-        let mut gu_quant = self.stream.alloc_zeros::<u8>(chunk * inter * h)?;
-        let mut gu_scales = self.stream.alloc_zeros::<f32>(chunk * inter)?;
-        let mut down_quant = self.stream.alloc_zeros::<u8>(chunk * h * inter)?;
-        let mut down_scales = self.stream.alloc_zeros::<f32>(chunk * h)?;
+            let chunk = 16usize;
+            let mut host_g = vec![bf16::ZERO; chunk * inter * h];
+            let mut host_u = vec![bf16::ZERO; chunk * inter * h];
+            let mut host_d = vec![bf16::ZERO; chunk * h * inter];
+            let mut dev_gu = self.stream.alloc_zeros::<bf16>(chunk * inter * h)?;
+            let mut dev_dn = self.stream.alloc_zeros::<bf16>(chunk * h * inter)?;
+            let mut gu_quant = self.stream.alloc_zeros::<u8>(chunk * inter * h)?;
+            let mut gu_scales = self.stream.alloc_zeros::<f32>(chunk * inter)?;
+            let mut down_quant = self.stream.alloc_zeros::<u8>(chunk * h * inter)?;
+            let mut down_scales = self.stream.alloc_zeros::<f32>(chunk * h)?;
 
-        let gu_e_bytes = 2 * inter * h * 2;
-        let dn_e_bytes = h * inter * 2;
+            let gu_e_bytes = 2 * inter * h * 2;
+            let dn_e_bytes = h * inter * 2;
 
-        for e0 in (0..ne).step_by(chunk) {
-            let cnt = (ne - e0).min(chunk);
-            for local in 0..cnt {
-                let e = e0 + local;
-                let e_gu = &gu_bytes[e * gu_e_bytes..(e + 1) * gu_e_bytes];
-                let half = inter * h * 2;
-                let dst_g = &mut host_g[local * inter * h..(local + 1) * inter * h];
-                for (dst, &c) in dst_g.iter_mut().zip(e_gu[..half].as_chunks::<2>().0) {
-                    *dst = bf16::from_le_bytes(c);
+            for e0 in (0..ne).step_by(chunk) {
+                let cnt = (ne - e0).min(chunk);
+                for local in 0..cnt {
+                    let e = e0 + local;
+                    let e_gu = &gu_bytes[e * gu_e_bytes..(e + 1) * gu_e_bytes];
+                    let half = inter * h * 2;
+                    let dst_g = &mut host_g[local * inter * h..(local + 1) * inter * h];
+                    copy_le_bf16_bytes(&e_gu[..half], dst_g);
+                    let dst_u = &mut host_u[local * inter * h..(local + 1) * inter * h];
+                    copy_le_bf16_bytes(&e_gu[half..], dst_u);
+                    let e_dn = &dn_bytes[e * dn_e_bytes..(e + 1) * dn_e_bytes];
+                    let dst_d = &mut host_d[local * h * inter..(local + 1) * h * inter];
+                    copy_le_bf16_bytes(e_dn, dst_d);
                 }
-                let dst_u = &mut host_u[local * inter * h..(local + 1) * inter * h];
-                for (dst, &c) in dst_u.iter_mut().zip(e_gu[half..].as_chunks::<2>().0) {
-                    *dst = bf16::from_le_bytes(c);
-                }
-                let e_dn = &dn_bytes[e * dn_e_bytes..(e + 1) * dn_e_bytes];
-                let dst_d = &mut host_d[local * h * inter..(local + 1) * h * inter];
-                for (dst, &c) in dst_d.iter_mut().zip(e_dn.as_chunks::<2>().0) {
-                    *dst = bf16::from_le_bytes(c);
-                }
+
+                let rows_gu = cnt * inter;
+                let elems_gu = rows_gu * h;
+                let mut dev_gu_v = dev_gu.slice_mut(..elems_gu);
+                self.stream
+                    .memcpy_htod(&host_g[..elems_gu], &mut dev_gu_v)?;
+                ops.quantize_fp8_rows(
+                    self.stream,
+                    &dev_gu_v,
+                    &mut gu_quant,
+                    &mut gu_scales,
+                    rows_gu,
+                    h,
+                )?;
+                self.stream.memcpy_dtod(
+                    &gu_quant.slice(..elems_gu),
+                    &mut gate_q.slice_mut(e0 * inter * h..(e0 + cnt) * inter * h),
+                )?;
+                self.stream.memcpy_dtod(
+                    &gu_scales.slice(..rows_gu),
+                    &mut gate_s.slice_mut(e0 * inter..(e0 + cnt) * inter),
+                )?;
+
+                self.stream
+                    .memcpy_htod(&host_u[..elems_gu], &mut dev_gu_v)?;
+                ops.quantize_fp8_rows(
+                    self.stream,
+                    &dev_gu_v,
+                    &mut gu_quant,
+                    &mut gu_scales,
+                    rows_gu,
+                    h,
+                )?;
+                self.stream.memcpy_dtod(
+                    &gu_quant.slice(..elems_gu),
+                    &mut up_q.slice_mut(e0 * inter * h..(e0 + cnt) * inter * h),
+                )?;
+                self.stream.memcpy_dtod(
+                    &gu_scales.slice(..rows_gu),
+                    &mut up_s.slice_mut(e0 * inter..(e0 + cnt) * inter),
+                )?;
+
+                let rows_dn = cnt * h;
+                let elems_dn = rows_dn * inter;
+                let mut dev_dn_v = dev_dn.slice_mut(..elems_dn);
+                self.stream
+                    .memcpy_htod(&host_d[..elems_dn], &mut dev_dn_v)?;
+                ops.quantize_fp8_rows(
+                    self.stream,
+                    &dev_dn_v,
+                    &mut down_quant,
+                    &mut down_scales,
+                    rows_dn,
+                    inter,
+                )?;
+                self.stream.memcpy_dtod(
+                    &down_quant.slice(..elems_dn),
+                    &mut down_q.slice_mut(e0 * h * inter..(e0 + cnt) * h * inter),
+                )?;
+                self.stream.memcpy_dtod(
+                    &down_scales.slice(..rows_dn),
+                    &mut down_s.slice_mut(e0 * h..(e0 + cnt) * h),
+                )?;
             }
+            self.stream.synchronize()?;
 
-            let rows_gu = cnt * inter;
-            let elems_gu = rows_gu * h;
-            let mut dev_gu_v = dev_gu.slice_mut(..elems_gu);
-            self.stream
-                .memcpy_htod(&host_g[..elems_gu], &mut dev_gu_v)?;
-            ops.quantize_fp8_rows(
-                self.stream,
-                &dev_gu_v,
-                &mut gu_quant,
-                &mut gu_scales,
-                rows_gu,
-                h,
-            )?;
-            self.stream.memcpy_dtod(
-                &gu_quant.slice(..elems_gu),
-                &mut gate_q.slice_mut(e0 * inter * h..(e0 + cnt) * inter * h),
-            )?;
-            self.stream.memcpy_dtod(
-                &gu_scales.slice(..rows_gu),
-                &mut gate_s.slice_mut(e0 * inter..(e0 + cnt) * inter),
-            )?;
-
-            self.stream
-                .memcpy_htod(&host_u[..elems_gu], &mut dev_gu_v)?;
-            ops.quantize_fp8_rows(
-                self.stream,
-                &dev_gu_v,
-                &mut gu_quant,
-                &mut gu_scales,
-                rows_gu,
-                h,
-            )?;
-            self.stream.memcpy_dtod(
-                &gu_quant.slice(..elems_gu),
-                &mut up_q.slice_mut(e0 * inter * h..(e0 + cnt) * inter * h),
-            )?;
-            self.stream.memcpy_dtod(
-                &gu_scales.slice(..rows_gu),
-                &mut up_s.slice_mut(e0 * inter..(e0 + cnt) * inter),
-            )?;
-
-            let rows_dn = cnt * h;
-            let elems_dn = rows_dn * inter;
-            let mut dev_dn_v = dev_dn.slice_mut(..elems_dn);
-            self.stream
-                .memcpy_htod(&host_d[..elems_dn], &mut dev_dn_v)?;
-            ops.quantize_fp8_rows(
-                self.stream,
-                &dev_dn_v,
-                &mut down_quant,
-                &mut down_scales,
-                rows_dn,
-                inter,
-            )?;
-            self.stream.memcpy_dtod(
-                &down_quant.slice(..elems_dn),
-                &mut down_q.slice_mut(e0 * h * inter..(e0 + cnt) * h * inter),
-            )?;
-            self.stream.memcpy_dtod(
-                &down_scales.slice(..rows_dn),
-                &mut down_s.slice_mut(e0 * h..(e0 + cnt) * h),
-            )?;
-        }
-        self.stream.synchronize()?;
+            Qwen4MtpRoutedExperts::PerRowFp8 {
+                gate_q,
+                gate_s,
+                up_q,
+                up_s,
+                down_q,
+                down_s,
+            }
+        } else if self
+            .checkpoint
+            .get(&format!("{prefix}.experts.0.gate_proj.weight_scale_inv"))
+            .is_some()
+        {
+            let (gate_w, gate_s) = self.stack_fp8_b128_proj(prefix, "gate_proj", ne, inter, h)?;
+            let (up_w, up_s) = self.stack_fp8_b128_proj(prefix, "up_proj", ne, inter, h)?;
+            let (down_w, down_s) = self.stack_fp8_b128_proj(prefix, "down_proj", ne, h, inter)?;
+            Qwen4MtpRoutedExperts::Fp8Block128 {
+                gate_w,
+                gate_s,
+                up_w,
+                up_s,
+                down_w,
+                down_s,
+            }
+        } else {
+            bail!("unrecognized MTP routed MoE expert format under {prefix}.experts");
+        };
 
         Ok(Qwen4MtpMoeWeights {
             gate,
@@ -808,12 +1115,7 @@ impl Loader<'_> {
             shared_up_proj,
             shared_down_proj,
             shared_expert_gate,
-            gate_q,
-            gate_s,
-            up_q,
-            up_s,
-            down_q,
-            down_s,
+            routed,
             fp8: None,
         })
     }
@@ -837,8 +1139,34 @@ impl Loader<'_> {
 }
 
 impl Qwen4Weights {
-    /// Loads a Qwen 4 MoE NVFP4 checkpoint onto `stream` (with `embed_tokens` and the FP8 PLE
-    /// table placed in page-locked, device-mapped host RAM).
+    /// Precision format of this checkpoint's routed MoE experts.
+    #[must_use]
+    pub fn expert_format(&self) -> Qwen4ExpertFormat {
+        match self.layers.first().map(|l| &l.moe.routed) {
+            Some(Qwen4RoutedExperts::Bf16 { .. }) => Qwen4ExpertFormat::Bf16,
+            Some(Qwen4RoutedExperts::Fp8Block128 { .. }) => Qwen4ExpertFormat::Fp8Block128,
+            Some(Qwen4RoutedExperts::Nvfp4 { .. }) | None => Qwen4ExpertFormat::Nvfp4,
+        }
+    }
+
+    /// Human-readable checkpoint format label (`"BF16"`, `"FP8-b128"`, or `"NVFP4"`).
+    #[must_use]
+    pub fn format_label(&self) -> &'static str {
+        match self.expert_format() {
+            Qwen4ExpertFormat::Bf16 => "BF16",
+            Qwen4ExpertFormat::Fp8Block128 => "FP8-b128",
+            Qwen4ExpertFormat::Nvfp4 => "NVFP4",
+        }
+    }
+
+    /// Whether dense decode projections and `lm_head` have been quantized to per-row FP8.
+    #[must_use]
+    pub const fn has_fp8_dense(&self) -> bool {
+        self.lm_head_fp8.is_some()
+    }
+
+    /// Loads a Qwen 4 MoE checkpoint (BF16, official FP8-b128, or NVFP4) onto `stream`,
+    /// placing `embed_tokens` and the 128-shard PLE table in page-locked, device-mapped host RAM.
     ///
     /// # Errors
     ///

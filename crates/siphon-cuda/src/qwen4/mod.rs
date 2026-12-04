@@ -1,10 +1,17 @@
 //! Qwen 4 MoE (`qwen4_moe`) weight loading and CUDA inference runner.
 
+pub mod dflash2;
 pub mod model;
 pub mod weights;
 
-pub use model::{
-    DEFAULT_QWEN4_CHUNK, DEFAULT_QWEN4_DRAFT, MAX_QWEN4_DRAFT, MAX_QWEN4_VERIFY, Qwen4Model,
-    SpecStepResult,
+pub use dflash2::{
+    DEFAULT_QWEN4_DFLASH2_DRAFT, DFLASH2_BLOCK, MAX_QWEN4_DFLASH2_DRAFT, Qwen4Dflash2ConvWeights,
+    Qwen4Dflash2LayerWeights, Qwen4Dflash2Weights,
 };
-pub use weights::Qwen4Weights;
+pub use model::{
+    DEFAULT_QWEN4_CHUNK, DEFAULT_QWEN4_DRAFT, EvalOptions, LogprobComparison, MAX_QWEN4_DRAFT,
+    MAX_QWEN4_VERIFY, Qwen4Model, SequenceEval, SpecStepResult,
+};
+pub use weights::{
+    PleNgramTable, Qwen4ExpertFormat, Qwen4MtpRoutedExperts, Qwen4RoutedExperts, Qwen4Weights,
+};

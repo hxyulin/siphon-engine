@@ -669,7 +669,10 @@ mod cuda {
             Model, MoePruning, PackedPrefill, Sampling as ModelSampling,
         },
         ops::{attention::KvFormat, spec::VERIFY_ROWS},
-        qwen4::{Qwen4Model, Qwen4Weights},
+        qwen4::{
+            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, Qwen4Dflash2Weights, Qwen4Model,
+            Qwen4Weights,
+        },
         spec::{
             DiskLoaded, DiskTierConfig, DraftSource, Drafts, HOST_CHUNK_POSITIONS, PrefixTier,
             Prompt, Rebuild, Speculator, Width, WidthPolicy, load_draft, price,
@@ -890,8 +893,14 @@ mod cuda {
         let config = Qwen4Config::load(&options.model_dir)?;
         let checkpoint = Checkpoint::open(&options.model_dir)?;
         let mut weights = Qwen4Weights::load(&checkpoint, &config, gpu.stream())?;
-        let use_fp8 = formats(options)?.0 == WeightFormat::Fp8;
+        let dflash_dir = (!options.fallback)
+            .then_some(options.drafter.as_deref())
+            .flatten();
+        // With DFlash 2 (W=8 verify), keeping dense layers in BF16 uses Tensor Cores and avoids
+        // FP8 acceptance/KL loss (~+30% faster AND lower KL AND ~1 GiB less VRAM).
+        let use_fp8 = dflash_dir.is_none() && formats(options)?.0 == WeightFormat::Fp8;
         let want_mtp = !options.fallback
+            && dflash_dir.is_none()
             && !options.draft.eq_ignore_ascii_case("off")
             && !options.draft.eq_ignore_ascii_case("none");
         let ops = if use_fp8 || want_mtp {
@@ -909,23 +918,30 @@ mod cuda {
         } else {
             false
         };
+        let mut dflash_weights = if let Some(dir) = dflash_dir {
+            Some(Qwen4Dflash2Weights::load(dir, &config, gpu.stream())?)
+        } else {
+            None
+        };
         if use_fp8 {
-            weights.quantize_fp8_decode(
-                &config,
-                ops.as_ref().expect("ops loaded"),
-                gpu.stream(),
-            )?;
+            let ops_ref = ops.as_ref().expect("ops loaded");
+            weights.quantize_fp8_decode(&config, ops_ref, gpu.stream())?;
+            if let Some(dfw) = &mut dflash_weights {
+                dfw.quantize_fp8_decode(ops_ref, gpu.stream())?;
+            }
         }
         gpu.stream().synchronize()?;
         let mem = gpu.memory()?;
         let margin = options.margin.unwrap_or(DEFAULT_MARGIN);
-        let scratch_reserve = if has_mtp {
+        let has_spec = has_mtp || dflash_weights.is_some();
+        let scratch_reserve = if has_spec {
             768usize << 20
         } else {
             384usize << 20
         };
         let avail = mem.free.saturating_sub(margin + scratch_reserve);
         // Each QSA layer (plus MTP layer 0 when loaded) stores K+V + compressed indexer keys.
+        // DFlash 2 uses fixed 2056-slot sliding rings (~10.5 MiB total, covered by scratch_reserve).
         let qsa_layers = config.num_full_attention_layers() + usize::from(has_mtp);
         let bytes_per_pos = qsa_layers
             * (2 * config.num_key_value_heads * config.head_dim * 2
@@ -936,23 +952,35 @@ mod cuda {
             .map_or_else(|| max_affordable.min(131_072), |c| c.min(max_affordable));
         let capacity = target_cap.clamp(2048, config.max_position_embeddings);
         let mut model = Qwen4Model::new(&gpu, config, weights, capacity)?;
-        // Warm up dense decode (and MTP draft + verify) CUDA graphs once before serving.
+        if let Some(dfw) = dflash_weights {
+            let causal = dfw.is_causal;
+            model.attach_dflash2(&gpu, dfw, causal)?;
+        }
+        // Warm up dense decode (and DFlash 2 or MTP draft + verify) CUDA graphs once before serving.
         let tok = model.prefill(&[1])?;
         let _ = model.step(tok)?;
-        if model.has_mtp() {
+        if model.has_dflash2() {
             model.reset()?;
             let tok = model.prefill(&[1, 2])?;
-            let _ = model.spec_step(
-                tok,
-                siphon_cuda::qwen4::DEFAULT_QWEN4_DRAFT,
-                ModelSampling::GREEDY,
-            )?;
+            let _ =
+                model.spec_step_dflash2(tok, DEFAULT_QWEN4_DFLASH2_DRAFT, ModelSampling::GREEDY)?;
+        } else if model.has_mtp() {
+            model.reset()?;
+            let tok = model.prefill(&[1, 2])?;
+            let _ = model.spec_step(tok, DEFAULT_QWEN4_DRAFT, ModelSampling::GREEDY)?;
         }
         model.reset()?;
         let after = gpu.memory()?;
+        let draft_tag = if model.has_dflash2() {
+            " + DFlash2"
+        } else if model.has_mtp() {
+            " + MTP"
+        } else {
+            ""
+        };
         log!(
-            "loaded Qwen4-35B-A3B-NVFP4{} in {:.1} s: capacity {capacity} tokens, {}/{} GiB VRAM free",
-            if model.has_mtp() { " + MTP" } else { "" },
+            "loaded Qwen4-35B-A3B [{}]{draft_tag} in {:.1} s: capacity {capacity} tokens, {}/{} GiB VRAM free",
+            model.format_label(),
             t0.elapsed().as_secs_f64(),
             gib(after.free),
             gib(after.total),
@@ -1035,7 +1063,8 @@ mod cuda {
                     return Ok(Finish::Length);
                 }
 
-                let use_mtp = model.has_mtp();
+                let use_dflash2 = model.has_dflash2();
+                let use_mtp = !use_dflash2 && model.has_mtp();
                 loop {
                     if job.events.is_closed() {
                         return Ok(Finish::Stop);
@@ -1043,11 +1072,15 @@ mod cuda {
                     if job.cancelled() {
                         anyhow::bail!("{CANCELLED}");
                     }
-                    if use_mtp {
+                    if use_dflash2 || use_mtp {
                         let remain = job.max_tokens.saturating_sub(produced);
-                        let draft_k =
-                            siphon_cuda::qwen4::DEFAULT_QWEN4_DRAFT.min(remain.saturating_sub(1));
-                        let res = model.spec_step(tok, draft_k, sampling)?;
+                        let res = if use_dflash2 {
+                            let draft_k = DEFAULT_QWEN4_DFLASH2_DRAFT.min(remain.saturating_sub(1));
+                            model.spec_step_dflash2(tok, draft_k, sampling)?
+                        } else {
+                            let draft_k = DEFAULT_QWEN4_DRAFT.min(remain.saturating_sub(1));
+                            model.spec_step(tok, draft_k, sampling)?
+                        };
                         if res.drafted > 0 && job.events.send(Event::Round).is_err() {
                             return Ok(Finish::Stop);
                         }

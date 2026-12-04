@@ -27,6 +27,7 @@ pub struct Qwen4Ops {
     hc_mix: CudaFunction,
     hc_inject: CudaFunction,
     ple_gather_fp8: CudaFunction,
+    ple_gather_bf16: CudaFunction,
     ple_update_hist: CudaFunction,
     ple_gate: CudaFunction,
     ple_dilated_conv_add: CudaFunction,
@@ -48,6 +49,14 @@ pub struct Qwen4Ops {
     experts_down_combine_decode: CudaFunction,
     experts_gate_up_rows: CudaFunction,
     experts_down_combine_rows: CudaFunction,
+    experts_gate_up_bf16_decode: CudaFunction,
+    experts_down_combine_bf16_decode: CudaFunction,
+    experts_gate_up_bf16_rows: CudaFunction,
+    experts_down_combine_bf16_rows: CudaFunction,
+    experts_gate_up_fp8_b128_decode: CudaFunction,
+    experts_down_combine_fp8_b128_decode: CudaFunction,
+    experts_gate_up_fp8_b128_rows: CudaFunction,
+    experts_down_combine_fp8_b128_rows: CudaFunction,
     mtp_experts_gate_up_fp8: CudaFunction,
     mtp_experts_down_combine_fp8: CudaFunction,
     argmax_bf16: CudaFunction,
@@ -57,6 +66,15 @@ pub struct Qwen4Ops {
     gemv_fp8: CudaFunction,
     gemv_fp8_rows: CudaFunction,
     tiny_gemv_bf16_rows: CudaFunction,
+    log_softmax_eval: CudaFunction,
+    compare_logprobs_f32: CudaFunction,
+    hc_mean_tap: CudaFunction,
+    dflash2_rms_norm: CudaFunction,
+    dflash2_block_input: CudaFunction,
+    dflash2_conv: CudaFunction,
+    dflash2_conv_add_rms_norm: CudaFunction,
+    dflash2_rope_store: CudaFunction,
+    dflash2_attention: CudaFunction,
 }
 
 impl Qwen4Ops {
@@ -85,6 +103,7 @@ impl Qwen4Ops {
             hc_mix: get("qwen4_hc_mix")?,
             hc_inject: get("qwen4_hc_inject")?,
             ple_gather_fp8: get("qwen4_ple_gather_fp8")?,
+            ple_gather_bf16: get("qwen4_ple_gather_bf16")?,
             ple_update_hist: get("qwen4_ple_update_hist")?,
             ple_gate: get("qwen4_ple_gate")?,
             ple_dilated_conv_add: get("qwen4_ple_dilated_conv_add")?,
@@ -106,6 +125,16 @@ impl Qwen4Ops {
             experts_down_combine_decode: get("qwen4_experts_down_combine_nvfp4_decode")?,
             experts_gate_up_rows: get("qwen4_experts_gate_up_nvfp4_rows")?,
             experts_down_combine_rows: get("qwen4_experts_down_combine_nvfp4_rows")?,
+            experts_gate_up_bf16_decode: get("qwen4_experts_gate_up_bf16_decode")?,
+            experts_down_combine_bf16_decode: get("qwen4_experts_down_combine_bf16_decode")?,
+            experts_gate_up_bf16_rows: get("qwen4_experts_gate_up_bf16_rows")?,
+            experts_down_combine_bf16_rows: get("qwen4_experts_down_combine_bf16_rows")?,
+            experts_gate_up_fp8_b128_decode: get("qwen4_experts_gate_up_fp8_b128_decode")?,
+            experts_down_combine_fp8_b128_decode: get(
+                "qwen4_experts_down_combine_fp8_b128_decode",
+            )?,
+            experts_gate_up_fp8_b128_rows: get("qwen4_experts_gate_up_fp8_b128_rows")?,
+            experts_down_combine_fp8_b128_rows: get("qwen4_experts_down_combine_fp8_b128_rows")?,
             mtp_experts_gate_up_fp8: get("qwen4_mtp_experts_gate_up_fp8")?,
             mtp_experts_down_combine_fp8: get("qwen4_mtp_experts_down_combine_fp8")?,
             argmax_bf16: get("qwen4_argmax_bf16")?,
@@ -115,6 +144,15 @@ impl Qwen4Ops {
             gemv_fp8: get("qwen4_gemv_fp8")?,
             gemv_fp8_rows: get("qwen4_gemv_fp8_rows")?,
             tiny_gemv_bf16_rows: get("qwen4_tiny_gemv_bf16_rows")?,
+            log_softmax_eval: get("qwen4_log_softmax_eval")?,
+            compare_logprobs_f32: get("qwen4_compare_logprobs_f32")?,
+            hc_mean_tap: get("qwen4_hc_mean_tap")?,
+            dflash2_rms_norm: get("qwen4_dflash2_rms_norm")?,
+            dflash2_block_input: get("qwen4_dflash2_block_input")?,
+            dflash2_conv: get("qwen4_dflash2_conv")?,
+            dflash2_conv_add_rms_norm: get("qwen4_dflash2_conv_add_rms_norm")?,
+            dflash2_rope_store: get("qwen4_dflash2_rope_store")?,
+            dflash2_attention: get("qwen4_dflash2_attention")?,
         })
     }
 
@@ -1185,8 +1223,8 @@ impl Qwen4Ops {
         let x = x.view();
         let mut out = out.view_mut();
         ensure!(
-            (2..=8).contains(&rows),
-            "gemv_fp8_rows requires 2..=8 rows, got {rows}"
+            (1..=8).contains(&rows),
+            "gemv_fp8_rows requires 1..=8 rows, got {rows}"
         );
         ensure!(k > 0 && k.is_multiple_of(16));
         ensure!(
@@ -1725,6 +1763,912 @@ impl Qwen4Ops {
                         shared_mem_bytes: 0,
                     })?;
             }
+        }
+        Ok(())
+    }
+
+    /// Gathers hashed n-gram embeddings from host-mapped BF16 table and updates 2-token history.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn ple_gather_bf16(
+        &self,
+        stream: &Arc<CudaStream>,
+        ple_table: &impl DeviceIn<bf16>,
+        token_ids: &impl DeviceIn<u32>,
+        token_hist: &mut CudaSlice<i64>,
+        multipliers: &CudaSlice<i64>,
+        head_vocab_sizes: &CudaSlice<i64>,
+        head_offsets: &CudaSlice<i64>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        heads_per_ngram: usize,
+        ple_head_dim: usize,
+        eos_id: i64,
+    ) -> anyhow::Result<()> {
+        let ple_table = ple_table.view();
+        let token_ids = token_ids.view();
+        let mut out = out.view_mut();
+        let ngram_heads = 2 * heads_per_ngram;
+        let rows_i = i32::try_from(rows)?;
+        let hpn_i = i32::try_from(heads_per_ngram)?;
+        let phd_i = i32::try_from(ple_head_dim)?;
+        // SAFETY: UVA host-mapped table and device buffers are valid for `stream`.
+        unsafe {
+            stream
+                .launch_builder(&self.ple_gather_bf16)
+                .arg(&ple_table)
+                .arg(&token_ids)
+                .arg(&*token_hist)
+                .arg(multipliers)
+                .arg(head_vocab_sizes)
+                .arg(head_offsets)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&hpn_i)
+                .arg(&phd_i)
+                .arg(&eos_id)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, u32::try_from(ngram_heads)?, 1),
+                    block_dim: (u32::try_from(ple_head_dim)?, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            stream
+                .launch_builder(&self.ple_update_hist)
+                .arg(&token_ids)
+                .arg(token_hist)
+                .arg(&rows_i)
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (1, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Read-only BF16 PLE gather (does NOT mutate `token_hist`; used during speculative verify).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn ple_gather_bf16_readonly(
+        &self,
+        stream: &Arc<CudaStream>,
+        ple_table: &impl DeviceIn<bf16>,
+        token_ids: &impl DeviceIn<u32>,
+        token_hist: &CudaSlice<i64>,
+        multipliers: &CudaSlice<i64>,
+        head_vocab_sizes: &CudaSlice<i64>,
+        head_offsets: &CudaSlice<i64>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        heads_per_ngram: usize,
+        ple_head_dim: usize,
+        eos_id: i64,
+    ) -> anyhow::Result<()> {
+        let ple_table = ple_table.view();
+        let token_ids = token_ids.view();
+        let mut out = out.view_mut();
+        let ngram_heads = 2 * heads_per_ngram;
+        let rows_i = i32::try_from(rows)?;
+        let hpn_i = i32::try_from(heads_per_ngram)?;
+        let phd_i = i32::try_from(ple_head_dim)?;
+        // SAFETY: UVA host-mapped table and device buffers are valid for `stream`.
+        unsafe {
+            stream
+                .launch_builder(&self.ple_gather_bf16)
+                .arg(&ple_table)
+                .arg(&token_ids)
+                .arg(token_hist)
+                .arg(multipliers)
+                .arg(head_vocab_sizes)
+                .arg(head_offsets)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&hpn_i)
+                .arg(&phd_i)
+                .arg(&eos_id)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, u32::try_from(ngram_heads)?, 1),
+                    block_dim: (u32::try_from(ple_head_dim)?, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Official stacked BF16 routed expert MLP + fused `+ sigmoid(shared_gate) * shared_out`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the two BF16 expert MLP CUDA kernels"
+    )]
+    pub fn experts_bf16(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        topk_ids: &CudaSlice<i32>,
+        topk_weights: &CudaSlice<f32>,
+        gate_up_w: &CudaSlice<bf16>,
+        down_w: &CudaSlice<bf16>,
+        mid: &mut CudaSlice<bf16>,
+        shared_out: &impl DeviceIn<bf16>,
+        shared_gate: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        top_k: usize,
+        inter: usize,
+        hidden: usize,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let shared_out = shared_out.view();
+        let shared_gate = shared_gate.view();
+        let mut out = out.view_mut();
+        ensure!(hidden.is_multiple_of(8) && hidden <= 2048);
+        ensure!(inter.is_multiple_of(8) && top_k * inter <= 4096);
+        let rows_i = i32::try_from(rows)?;
+        let tk_i = i32::try_from(top_k)?;
+        let inter_i = i32::try_from(inter)?;
+        let hidden_i = i32::try_from(hidden)?;
+
+        if rows == 1 {
+            // SAFETY: decode-specialized launch with verified dimensions.
+            unsafe {
+                stream
+                    .launch_builder(&self.experts_gate_up_bf16_decode)
+                    .arg(&x)
+                    .arg(topk_ids)
+                    .arg(gate_up_w)
+                    .arg(&mut *mid)
+                    .arg(&inter_i)
+                    .arg(&hidden_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(top_k)?, u32::try_from(inter.div_ceil(4))?, 1),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+                stream
+                    .launch_builder(&self.experts_down_combine_bf16_decode)
+                    .arg(&*mid)
+                    .arg(topk_ids)
+                    .arg(topk_weights)
+                    .arg(down_w)
+                    .arg(&shared_out)
+                    .arg(&shared_gate)
+                    .arg(&mut out)
+                    .arg(&tk_i)
+                    .arg(&inter_i)
+                    .arg(&hidden_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(hidden.div_ceil(4))?, 1, 1),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        } else {
+            // SAFETY: multi-row launch with verified dimensions.
+            unsafe {
+                stream
+                    .launch_builder(&self.experts_gate_up_bf16_rows)
+                    .arg(&x)
+                    .arg(topk_ids)
+                    .arg(gate_up_w)
+                    .arg(&mut *mid)
+                    .arg(&rows_i)
+                    .arg(&tk_i)
+                    .arg(&inter_i)
+                    .arg(&hidden_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (
+                            u32::try_from(rows * top_k)?,
+                            u32::try_from(inter.div_ceil(4))?,
+                            1,
+                        ),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+                stream
+                    .launch_builder(&self.experts_down_combine_bf16_rows)
+                    .arg(&*mid)
+                    .arg(topk_ids)
+                    .arg(topk_weights)
+                    .arg(down_w)
+                    .arg(&shared_out)
+                    .arg(&shared_gate)
+                    .arg(&mut out)
+                    .arg(&rows_i)
+                    .arg(&tk_i)
+                    .arg(&inter_i)
+                    .arg(&hidden_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(rows)?, u32::try_from(hidden.div_ceil(4))?, 1),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Official block-128×128 FP8-E4M3 routed expert MLP + fused `+ sigmoid(shared_gate) * shared_out`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the two FP8 block-128 expert MLP CUDA kernels"
+    )]
+    pub fn experts_fp8_b128(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        topk_ids: &CudaSlice<i32>,
+        topk_weights: &CudaSlice<f32>,
+        gate_w: &CudaSlice<u8>,
+        gate_s: &CudaSlice<f32>,
+        up_w: &CudaSlice<u8>,
+        up_s: &CudaSlice<f32>,
+        down_w: &CudaSlice<u8>,
+        down_s: &CudaSlice<f32>,
+        mid: &mut CudaSlice<bf16>,
+        shared_out: &impl DeviceIn<bf16>,
+        shared_gate: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        top_k: usize,
+        inter: usize,
+        hidden: usize,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let shared_out = shared_out.view();
+        let shared_gate = shared_gate.view();
+        let mut out = out.view_mut();
+        ensure!(hidden.is_multiple_of(16) && hidden <= 2048);
+        ensure!(inter.is_multiple_of(16) && top_k * inter <= 4096);
+        let rows_i = i32::try_from(rows)?;
+        let tk_i = i32::try_from(top_k)?;
+        let inter_i = i32::try_from(inter)?;
+        let hidden_i = i32::try_from(hidden)?;
+
+        if rows == 1 {
+            // SAFETY: decode-specialized launch with verified dimensions.
+            unsafe {
+                stream
+                    .launch_builder(&self.experts_gate_up_fp8_b128_decode)
+                    .arg(&x)
+                    .arg(topk_ids)
+                    .arg(gate_w)
+                    .arg(gate_s)
+                    .arg(up_w)
+                    .arg(up_s)
+                    .arg(&mut *mid)
+                    .arg(&inter_i)
+                    .arg(&hidden_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(top_k)?, u32::try_from(inter.div_ceil(4))?, 1),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+                stream
+                    .launch_builder(&self.experts_down_combine_fp8_b128_decode)
+                    .arg(&*mid)
+                    .arg(topk_ids)
+                    .arg(topk_weights)
+                    .arg(down_w)
+                    .arg(down_s)
+                    .arg(&shared_out)
+                    .arg(&shared_gate)
+                    .arg(&mut out)
+                    .arg(&tk_i)
+                    .arg(&inter_i)
+                    .arg(&hidden_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(hidden.div_ceil(4))?, 1, 1),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        } else {
+            // SAFETY: multi-row launch with verified dimensions.
+            unsafe {
+                stream
+                    .launch_builder(&self.experts_gate_up_fp8_b128_rows)
+                    .arg(&x)
+                    .arg(topk_ids)
+                    .arg(gate_w)
+                    .arg(gate_s)
+                    .arg(up_w)
+                    .arg(up_s)
+                    .arg(&mut *mid)
+                    .arg(&rows_i)
+                    .arg(&tk_i)
+                    .arg(&inter_i)
+                    .arg(&hidden_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (
+                            u32::try_from(rows * top_k)?,
+                            u32::try_from(inter.div_ceil(4))?,
+                            1,
+                        ),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+                stream
+                    .launch_builder(&self.experts_down_combine_fp8_b128_rows)
+                    .arg(&*mid)
+                    .arg(topk_ids)
+                    .arg(topk_weights)
+                    .arg(down_w)
+                    .arg(down_s)
+                    .arg(&shared_out)
+                    .arg(&shared_gate)
+                    .arg(&mut out)
+                    .arg(&rows_i)
+                    .arg(&tk_i)
+                    .arg(&inter_i)
+                    .arg(&hidden_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(rows)?, u32::try_from(hidden.div_ceil(4))?, 1),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact full-vocab log-softmax evaluation over `[rows, vocab]` BF16 logits.
+    /// When `out_logp` is `Some`, writes exact F32 log-probs `[rows, vocab]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA evaluation kernel signature"
+    )]
+    pub fn log_softmax_eval(
+        &self,
+        stream: &Arc<CudaStream>,
+        logits: &impl DeviceIn<bf16>,
+        targets: &impl DeviceIn<u32>,
+        out_logp: Option<&mut CudaSlice<f32>>,
+        out_target_logp: &mut impl DeviceOut<f32>,
+        out_entropy: &mut impl DeviceOut<f32>,
+        out_top1_id: &mut impl DeviceOut<u32>,
+        out_top1_logp: &mut impl DeviceOut<f32>,
+        rows: usize,
+        vocab: usize,
+    ) -> anyhow::Result<()> {
+        let logits = logits.view();
+        let targets = targets.view();
+        let mut out_target_logp = out_target_logp.view_mut();
+        let mut out_entropy = out_entropy.view_mut();
+        let mut out_top1_id = out_top1_id.view_mut();
+        let mut out_top1_logp = out_top1_logp.view_mut();
+        ensure!(logits.len() >= rows * vocab && targets.len() >= rows);
+        ensure!(
+            out_target_logp.len() >= rows
+                && out_entropy.len() >= rows
+                && out_top1_id.len() >= rows
+                && out_top1_logp.len() >= rows
+        );
+        if let Some(lp) = &out_logp {
+            ensure!(lp.len() >= rows * vocab);
+        }
+        let rows_i = i32::try_from(rows)?;
+        let vocab_i = i32::try_from(vocab)?;
+        let null_ptr: u64 = 0;
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, 1, 1),
+            block_dim: (1024, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: buffer lengths validated above; null pointer guarded in CUDA kernel.
+        unsafe {
+            let mut b = stream.launch_builder(&self.log_softmax_eval);
+            b.arg(&logits).arg(&targets);
+            if let Some(lp) = out_logp {
+                b.arg(lp);
+            } else {
+                b.arg(&null_ptr);
+            }
+            b.arg(&mut out_target_logp)
+                .arg(&mut out_entropy)
+                .arg(&mut out_top1_id)
+                .arg(&mut out_top1_logp)
+                .arg(&rows_i)
+                .arg(&vocab_i)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Exact full-vocab comparison of saved F32 reference log-probs `[rows, vocab]` against
+    /// BF16 test logits `[rows, vocab]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA log-prob comparison kernel signature"
+    )]
+    pub fn compare_logprobs_f32(
+        &self,
+        stream: &Arc<CudaStream>,
+        ref_logp: &impl DeviceIn<f32>,
+        test_logits: &impl DeviceIn<bf16>,
+        targets: &impl DeviceIn<u32>,
+        out_ref_target_logp: &mut impl DeviceOut<f32>,
+        out_test_target_logp: &mut impl DeviceOut<f32>,
+        out_ref_entropy: &mut impl DeviceOut<f32>,
+        out_test_entropy: &mut impl DeviceOut<f32>,
+        out_kl_fwd: &mut impl DeviceOut<f32>,
+        out_kl_rev: &mut impl DeviceOut<f32>,
+        out_jsd: &mut impl DeviceOut<f32>,
+        out_top1_agree: &mut impl DeviceOut<u32>,
+        out_top5_hit: &mut impl DeviceOut<u32>,
+        out_test_top1_id: &mut impl DeviceOut<u32>,
+        rows: usize,
+        vocab: usize,
+    ) -> anyhow::Result<()> {
+        let ref_logp = ref_logp.view();
+        let test_logits = test_logits.view();
+        let targets = targets.view();
+        let mut out_ref_target_logp = out_ref_target_logp.view_mut();
+        let mut out_test_target_logp = out_test_target_logp.view_mut();
+        let mut out_ref_entropy = out_ref_entropy.view_mut();
+        let mut out_test_entropy = out_test_entropy.view_mut();
+        let mut out_kl_fwd = out_kl_fwd.view_mut();
+        let mut out_kl_rev = out_kl_rev.view_mut();
+        let mut out_jsd = out_jsd.view_mut();
+        let mut out_top1_agree = out_top1_agree.view_mut();
+        let mut out_top5_hit = out_top5_hit.view_mut();
+        let mut out_test_top1_id = out_test_top1_id.view_mut();
+        ensure!(
+            ref_logp.len() >= rows * vocab
+                && test_logits.len() >= rows * vocab
+                && targets.len() >= rows
+        );
+        let rows_i = i32::try_from(rows)?;
+        let vocab_i = i32::try_from(vocab)?;
+        // SAFETY: buffer lengths validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.compare_logprobs_f32)
+                .arg(&ref_logp)
+                .arg(&test_logits)
+                .arg(&targets)
+                .arg(&mut out_ref_target_logp)
+                .arg(&mut out_test_target_logp)
+                .arg(&mut out_ref_entropy)
+                .arg(&mut out_test_entropy)
+                .arg(&mut out_kl_fwd)
+                .arg(&mut out_kl_rev)
+                .arg(&mut out_jsd)
+                .arg(&mut out_top1_agree)
+                .arg(&mut out_top5_hit)
+                .arg(&mut out_test_top1_id)
+                .arg(&rows_i)
+                .arg(&vocab_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Collapses `[rows, hc_count, hidden]` hyper-connection hidden states via unweighted F32
+    /// arithmetic mean into tap slot `tap_idx` of `taps [rows, num_taps, hidden]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn hc_mean_tap(
+        &self,
+        stream: &Arc<CudaStream>,
+        hyper: &impl DeviceIn<bf16>,
+        taps: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        hidden: usize,
+        hc_count: usize,
+        num_taps: usize,
+        tap_idx: usize,
+    ) -> anyhow::Result<()> {
+        let hyper = hyper.view();
+        let mut taps = taps.view_mut();
+        ensure!(rows > 0 && hidden > 0 && hc_count > 0 && tap_idx < num_taps);
+        ensure!(hyper.len() >= rows * hc_count * hidden);
+        ensure!(taps.len() >= rows * num_taps * hidden);
+        let rows_i = i32::try_from(rows)?;
+        let hidden_i = i32::try_from(hidden)?;
+        let hc_i = i32::try_from(hc_count)?;
+        let num_taps_i = i32::try_from(num_taps)?;
+        let tap_idx_i = i32::try_from(tap_idx)?;
+        // SAFETY: buffer shapes validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.hc_mean_tap)
+                .arg(&hyper)
+                .arg(&mut taps)
+                .arg(&rows_i)
+                .arg(&hidden_i)
+                .arg(&hc_i)
+                .arg(&num_taps_i)
+                .arg(&tap_idx_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Standard RMSNorm for DFlash 2: `out = bf16((x / rms) * w)` (NO `+ 1.0`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn dflash2_rms_norm(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        w: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let w = w.view();
+        let mut out = out.view_mut();
+        ensure!(rows > 0 && hidden > 0);
+        ensure!(x.len() >= rows * hidden && w.len() >= hidden && out.len() >= rows * hidden);
+        let rows_i = i32::try_from(rows)?;
+        let hidden_i = i32::try_from(hidden)?;
+        // SAFETY: buffer shapes validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.dflash2_rms_norm)
+                .arg(&x)
+                .arg(&w)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&hidden_i)
+                .arg(&eps)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Builds DFlash 2 block input `[block_size, hidden]`: row 0 is raw `embed[*anchor_ptr]`
+    /// (NO embed norm) and rows `1..block_size` are raw `embed[mask_token_id]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn dflash2_block_input(
+        &self,
+        stream: &Arc<CudaStream>,
+        anchor_ptr: &impl DeviceIn<i32>,
+        embed: &impl DeviceIn<bf16>,
+        vocab: usize,
+        mask_token_id: usize,
+        out: &mut impl DeviceOut<bf16>,
+        block_size: usize,
+        hidden: usize,
+    ) -> anyhow::Result<()> {
+        let anchor_ptr = anchor_ptr.view();
+        let embed = embed.view();
+        let mut out = out.view_mut();
+        ensure!(!anchor_ptr.is_empty() && block_size > 0 && hidden > 0);
+        ensure!(mask_token_id < vocab && embed.len() >= vocab * hidden);
+        ensure!(out.len() >= block_size * hidden);
+        let vocab_i = i32::try_from(vocab)?;
+        let mask_i = i32::try_from(mask_token_id)?;
+        let block_i = i32::try_from(block_size)?;
+        let hidden_i = i32::try_from(hidden)?;
+        // SAFETY: buffer shapes validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.dflash2_block_input)
+                .arg(&anchor_ptr)
+                .arg(&embed)
+                .arg(&vocab_i)
+                .arg(&mask_i)
+                .arg(&mut out)
+                .arg(&block_i)
+                .arg(&hidden_i)
+                .launch(LaunchConfig {
+                    grid_dim: (
+                        u32::try_from(block_size)?,
+                        u32::try_from(hidden.div_ceil(BLOCK_256 as usize))?,
+                        1,
+                    ),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// DFlash 2 2-tap grouped dynamic convolution for `side` (`0` = input mix, `1` = output mix).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn dflash2_conv(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        coef: &impl DeviceIn<bf16>,
+        side: usize,
+        base_kernel: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        hidden: usize,
+        conv_group: usize,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let coef = coef.view();
+        let base_kernel = base_kernel.view();
+        let mut out = out.view_mut();
+        ensure!(
+            rows > 0
+                && side <= 1
+                && hidden > 0
+                && hidden.is_multiple_of(8)
+                && conv_group > 0
+                && conv_group.is_multiple_of(8)
+                && hidden.is_multiple_of(conv_group)
+        );
+        let coeffs_per_row = 4 * (hidden / conv_group);
+        ensure!(
+            x.len() >= rows * hidden
+                && coef.len() >= rows * coeffs_per_row
+                && base_kernel.len() >= 4 * hidden
+                && out.len() >= rows * hidden
+        );
+        let side_i = i32::try_from(side)?;
+        let rows_i = i32::try_from(rows)?;
+        let hidden_i = i32::try_from(hidden)?;
+        let group_i = i32::try_from(conv_group)?;
+        // SAFETY: buffer shapes and alignments validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.dflash2_conv)
+                .arg(&x)
+                .arg(&coef)
+                .arg(&side_i)
+                .arg(&base_kernel)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&hidden_i)
+                .arg(&group_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// DFlash 2 fused side-1 output convolution + residual add + standard RMSNorm (NO `+ 1.0`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn dflash2_conv_add_rms_norm(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        coef: &impl DeviceIn<bf16>,
+        base_kernel: &impl DeviceIn<bf16>,
+        residual: &mut impl DeviceOut<bf16>,
+        norm_w: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        hidden: usize,
+        conv_group: usize,
+        eps: f32,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let coef = coef.view();
+        let base_kernel = base_kernel.view();
+        let mut residual = residual.view_mut();
+        let norm_w = norm_w.view();
+        let mut out = out.view_mut();
+        ensure!(
+            rows > 0
+                && hidden > 0
+                && hidden.is_multiple_of(8)
+                && conv_group > 0
+                && conv_group.is_multiple_of(8)
+                && hidden.is_multiple_of(conv_group)
+        );
+        let coeffs_per_row = 4 * (hidden / conv_group);
+        ensure!(
+            x.len() >= rows * hidden
+                && coef.len() >= rows * coeffs_per_row
+                && base_kernel.len() >= 4 * hidden
+                && residual.len() >= rows * hidden
+                && norm_w.len() >= hidden
+                && out.len() >= rows * hidden
+        );
+        let rows_i = i32::try_from(rows)?;
+        let hidden_i = i32::try_from(hidden)?;
+        let group_i = i32::try_from(conv_group)?;
+        // SAFETY: buffer shapes and alignments validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.dflash2_conv_add_rms_norm)
+                .arg(&x)
+                .arg(&coef)
+                .arg(&base_kernel)
+                .arg(&mut residual)
+                .arg(&norm_w)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&hidden_i)
+                .arg(&group_i)
+                .arg(&eps)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// DFlash 2 per-head standard RMSNorm + NeoX RoPE (`head_dim = 128`) + sliding KV ring store.
+    /// Pass `q = Some(...)` and `q_norm = Some(...)` during block draft, or `None` during context
+    /// commit.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn dflash2_rope_store(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: Option<&mut CudaSlice<bf16>>,
+        k: &impl DeviceIn<bf16>,
+        v: &impl DeviceIn<bf16>,
+        q_norm: Option<&CudaSlice<bf16>>,
+        k_norm: &CudaSlice<bf16>,
+        inv_freq: &CudaSlice<f32>,
+        k_ring: &mut CudaSlice<bf16>,
+        v_ring: &mut CudaSlice<bf16>,
+        start_pos_dev: &CudaSlice<i32>,
+        rows: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        ring_slots: usize,
+        eps: f32,
+    ) -> anyhow::Result<()> {
+        const HEAD_DIM: usize = 128;
+        let k = k.view();
+        let v = v.view();
+        ensure!(rows > 0 && kv_heads > 0 && ring_slots > 0);
+        ensure!(k.len() >= rows * kv_heads * HEAD_DIM && v.len() >= rows * kv_heads * HEAD_DIM);
+        ensure!(k_norm.len() >= HEAD_DIM && inv_freq.len() >= HEAD_DIM / 2);
+        ensure!(
+            k_ring.len() >= ring_slots * kv_heads * HEAD_DIM
+                && v_ring.len() >= ring_slots * kv_heads * HEAD_DIM
+        );
+        ensure!(start_pos_dev.len() >= 1);
+        let active_q = if let (Some(qv), Some(qn)) = (q.as_deref(), q_norm) {
+            ensure!(q_heads > 0 && qv.len() >= rows * q_heads * HEAD_DIM && qn.len() >= HEAD_DIM);
+            q_heads
+        } else {
+            ensure!(
+                q.is_none() && q_norm.is_none(),
+                "q and q_norm must both be Some or both be None"
+            );
+            0
+        };
+        let rows_i = i32::try_from(rows)?;
+        let qh_i = i32::try_from(q_heads)?;
+        let kvh_i = i32::try_from(kv_heads)?;
+        let slots_i = i32::try_from(ring_slots)?;
+        let null_ptr: u64 = 0;
+        // SAFETY: buffer shapes validated above; null pointers guarded in CUDA kernel.
+        unsafe {
+            let mut b = stream.launch_builder(&self.dflash2_rope_store);
+            if let Some(qv) = q {
+                b.arg(qv);
+            } else {
+                b.arg(&null_ptr);
+            }
+            b.arg(&k).arg(&v);
+            if let Some(qn) = q_norm {
+                b.arg(qn);
+            } else {
+                b.arg(&null_ptr);
+            }
+            b.arg(k_norm)
+                .arg(inv_freq)
+                .arg(k_ring)
+                .arg(v_ring)
+                .arg(start_pos_dev)
+                .arg(&rows_i)
+                .arg(&qh_i)
+                .arg(&kvh_i)
+                .arg(&slots_i)
+                .arg(&eps)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, u32::try_from(active_q + kv_heads)?, 1),
+                    block_dim: (64, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// DFlash 2 sliding-window GQA block attention (`head_dim = 128`, bidirectional when
+    /// `causal_block == false`, causal within block when `causal_block == true`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn dflash2_attention(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &impl DeviceIn<bf16>,
+        k_ring: &CudaSlice<bf16>,
+        v_ring: &CudaSlice<bf16>,
+        attn_out: &mut impl DeviceOut<bf16>,
+        start_pos_dev: &CudaSlice<i32>,
+        rows: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        sliding_window: usize,
+        ring_slots: usize,
+        causal_block: bool,
+    ) -> anyhow::Result<()> {
+        const HEAD_DIM: usize = 128;
+        let q = q.view();
+        let mut attn_out = attn_out.view_mut();
+        ensure!(
+            rows > 0
+                && q_heads > 0
+                && kv_heads > 0
+                && q_heads.is_multiple_of(kv_heads)
+                && sliding_window > 0
+                && ring_slots >= sliding_window + rows
+        );
+        ensure!(
+            q.len() >= rows * q_heads * HEAD_DIM
+                && attn_out.len() >= rows * q_heads * HEAD_DIM
+                && k_ring.len() >= ring_slots * kv_heads * HEAD_DIM
+                && v_ring.len() >= ring_slots * kv_heads * HEAD_DIM
+                && !start_pos_dev.is_empty()
+        );
+        let rows_i = i32::try_from(rows)?;
+        let qh_i = i32::try_from(q_heads)?;
+        let kvh_i = i32::try_from(kv_heads)?;
+        let win_i = i32::try_from(sliding_window)?;
+        let slots_i = i32::try_from(ring_slots)?;
+        let causal_i: i32 = i32::from(causal_block);
+        // SAFETY: buffer shapes validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.dflash2_attention)
+                .arg(&q)
+                .arg(k_ring)
+                .arg(v_ring)
+                .arg(&mut attn_out)
+                .arg(start_pos_dev)
+                .arg(&rows_i)
+                .arg(&qh_i)
+                .arg(&kvh_i)
+                .arg(&win_i)
+                .arg(&slots_i)
+                .arg(&causal_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, u32::try_from(q_heads)?, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
         }
         Ok(())
     }
