@@ -1,0 +1,725 @@
+//! Device and host-mapped weight loader for Qwen 4 MoE NVFP4 checkpoints
+//! (`RadixArk/Qwen4-35B-A3B-NVFP4` and compatible ModelOpt NVFP4 builds).
+
+use std::sync::Arc;
+
+use anyhow::{Context as _, bail, ensure};
+use cudarc::driver::{CudaSlice, CudaStream};
+use half::bf16;
+use safetensors::Dtype;
+use siphon::{Checkpoint, Qwen4Config, Qwen4LayerType};
+
+use crate::{gpu::HostMapped, ops::qwen4::Qwen4Ops};
+
+/// Per-row FP8-E4M3 quantized copy of a dense `[rows, k]` matrix for fast decode GEMV.
+#[derive(Debug)]
+pub struct Qwen4Fp8Matrix {
+    /// Row-major E4M3 bytes, `[rows, k]`.
+    pub q: CudaSlice<u8>,
+    /// Per-row F32 dequantization scale (`amax / 448.0`), `[rows]`.
+    pub scale: CudaSlice<f32>,
+    /// Number of output rows.
+    pub rows: usize,
+    /// Input width (multiple of 16).
+    pub k: usize,
+}
+
+impl Qwen4Fp8Matrix {
+    /// Quantizes a BF16 `[rows, k]` device matrix to per-row E4M3 FP8.
+    pub fn from_bf16(
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+        src: &CudaSlice<bf16>,
+        rows: usize,
+        k: usize,
+    ) -> anyhow::Result<Self> {
+        let mut q = stream.alloc_zeros::<u8>(rows * k)?;
+        let mut scale = stream.alloc_zeros::<f32>(rows)?;
+        ops.quantize_fp8_rows(stream, src, &mut q, &mut scale, rows, k)?;
+        Ok(Self { q, scale, rows, k })
+    }
+}
+
+/// Loaded Qwen 4 MoE text-model weights.
+///
+/// The token embedding table (`~0.95 GiB`) and 128-shard FP8 PLE n-gram table (`~19.1 GiB`)
+/// reside in pinned, device-mapped host RAM ([`HostMapped`]) so only `~20.6 GiB` of weights
+/// occupy GPU VRAM on a 32 GB RTX 5090.
+#[derive(Debug)]
+pub struct Qwen4Weights {
+    /// `[vocab_size, hidden_size]` BF16 in mapped host RAM.
+    pub embed: HostMapped<bf16>,
+    /// Per-layer weights (`len == config.num_hidden_layers`).
+    pub layers: Vec<Qwen4LayerWeights>,
+    /// Final 4-stream hyper-connection mixer before `lm_head`.
+    pub final_hc: HyperConnectionWeights,
+    /// `[vocab_size, hidden_size]` BF16 language-model head on GPU (dropped when quantized to FP8).
+    pub lm_head: Option<CudaSlice<bf16>>,
+    /// Optional per-row FP8 copy of `lm_head` for faster decode.
+    pub lm_head_fp8: Option<Qwen4Fp8Matrix>,
+}
+
+/// 4-stream Gated Residual Hyper-Connection weights.
+#[derive(Debug)]
+pub struct HyperConnectionWeights {
+    /// Grouped 1-centered RMSNorm weights, BF16 `[hc_count * hidden]`.
+    pub hc_norm: CudaSlice<bf16>,
+    /// Down projection, BF16 `[hc_lowrank, hc_count * hidden]`.
+    pub input_mix_down: CudaSlice<bf16>,
+    /// Up projection, BF16 `[hc_count * hidden, hc_lowrank]`.
+    pub input_mix_up: CudaSlice<bf16>,
+    /// Residual broadcast injection weights, BF16 `[hc_count, hc_count * hidden]`
+    /// (`None` for the final `hyper_connection_mixer`).
+    pub block_inject: Option<CudaSlice<bf16>>,
+    /// Optional FP8 copies of `(input_mix_down, input_mix_up)` for decode.
+    pub fp8: Option<(Qwen4Fp8Matrix, Qwen4Fp8Matrix)>,
+}
+
+/// Per-Layer N-gram Embedding (PLE) weights (present on layer 1 for Qwen4-35B-A3B).
+#[derive(Debug)]
+pub struct PleWeights {
+    /// Concatenated 128-shard FP8-E4M3 n-gram table in pinned mapped host RAM
+    /// (`[total_ngram_vocab, ple_head_dim]`).
+    pub ngram_table: HostMapped<u8>,
+    /// Scalar FP8 dequantization multiplier (`ngram_embedding.weight_scale`).
+    pub weight_scale: f32,
+    /// Hash multipliers `I64 [ngram_size]` (`[3]`).
+    pub layer_multipliers: CudaSlice<i64>,
+    /// Prime vocab sizes per head `I64 [ngram_heads]` (`[16]`).
+    pub head_vocab_sizes: CudaSlice<i64>,
+    /// Row offsets per head `I64 [ngram_heads]` (`[16]`).
+    pub head_offsets: CudaSlice<i64>,
+    /// Key projection, BF16 `[hc_hidden, ple_dim]`.
+    pub key_proj: CudaSlice<bf16>,
+    /// Value projection, BF16 `[hidden, ple_dim]`.
+    pub value_proj: CudaSlice<bf16>,
+    /// Grouped 1-centered RMSNorm on keys, BF16 `[hc_hidden]`.
+    pub norm_key: CudaSlice<bf16>,
+    /// Grouped 1-centered RMSNorm on queries (`hidden_states`), BF16 `[hc_hidden]`.
+    pub norm_query: CudaSlice<bf16>,
+    /// Grouped 1-centered RMSNorm before dilated conv, BF16 `[hc_hidden]`.
+    pub norm_conv: CudaSlice<bf16>,
+    /// Dilated depthwise conv1d weight, BF16 `[hc_hidden, ple_conv_kernel_size]`.
+    pub conv1d: CudaSlice<bf16>,
+}
+
+/// Gated DeltaNet linear-attention layer weights.
+#[derive(Debug)]
+pub struct GatedDeltaNetWeights {
+    /// BF16 `[conv_dim, hidden]`.
+    pub in_proj_qkv: CudaSlice<bf16>,
+    /// BF16 `[value_dim, hidden]`.
+    pub in_proj_z: CudaSlice<bf16>,
+    /// BF16 `[num_v_heads, hidden]`.
+    pub in_proj_b: CudaSlice<bf16>,
+    /// BF16 `[num_v_heads, hidden]`.
+    pub in_proj_a: CudaSlice<bf16>,
+    /// BF16 `[conv_dim, linear_conv_kernel_dim]`.
+    pub conv1d: CudaSlice<bf16>,
+    /// F32 `[num_v_heads]`.
+    pub a_log: CudaSlice<f32>,
+    /// F32 `[num_v_heads]`.
+    pub dt_bias: CudaSlice<f32>,
+    /// Gated RMSNorm weight (1-initialized, NOT `+1`), BF16 `[head_v_dim]`.
+    pub norm: CudaSlice<bf16>,
+    /// BF16 `[hidden, value_dim]`.
+    pub out_proj: CudaSlice<bf16>,
+    /// Optional FP8 decode copies of `(in_proj_qkv, in_proj_z, out_proj)`.
+    pub fp8: Option<(Qwen4Fp8Matrix, Qwen4Fp8Matrix, Qwen4Fp8Matrix)>,
+}
+
+/// Qwen Sparse Attention (QSA) full-attention layer weights.
+#[derive(Debug)]
+pub struct QsaWeights {
+    /// Combined query + gate projection, BF16 `[num_q_heads * head_dim * 2, hidden]`.
+    pub q_proj: CudaSlice<bf16>,
+    /// BF16 `[num_kv_heads * head_dim, hidden]`.
+    pub k_proj: CudaSlice<bf16>,
+    /// BF16 `[num_kv_heads * head_dim, hidden]`.
+    pub v_proj: CudaSlice<bf16>,
+    /// BF16 `[hidden, num_q_heads * head_dim]`.
+    pub o_proj: CudaSlice<bf16>,
+    /// 1-centered RMSNorm on Q heads, BF16 `[head_dim]`.
+    pub q_norm: CudaSlice<bf16>,
+    /// 1-centered RMSNorm on K heads, BF16 `[head_dim]`.
+    pub k_norm: CudaSlice<bf16>,
+    /// QSA indexer QK projection, BF16 `[(indexer_n_heads + indexer_kv_heads) * indexer_head_dim, hidden]`.
+    pub idx_qk_proj: CudaSlice<bf16>,
+    /// 1-centered RMSNorm on indexer queries, BF16 `[indexer_head_dim]`.
+    pub idx_q_norm: CudaSlice<bf16>,
+    /// 1-centered RMSNorm on compressed indexer keys, BF16 `[indexer_head_dim]`.
+    pub idx_k_norm: CudaSlice<bf16>,
+    /// Optional FP8 decode copies of `(q_proj, k_proj, v_proj, o_proj, idx_qk_proj)`.
+    pub fp8: Option<(
+        Qwen4Fp8Matrix,
+        Qwen4Fp8Matrix,
+        Qwen4Fp8Matrix,
+        Qwen4Fp8Matrix,
+        Qwen4Fp8Matrix,
+    )>,
+}
+
+/// Attention block weights for one Qwen 4 decoder layer.
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "only 40 layer entries exist for the lifetime of the model"
+)]
+pub enum Qwen4AttnWeights {
+    /// Gated DeltaNet linear attention.
+    Linear(GatedDeltaNetWeights),
+    /// Qwen Sparse Attention (QSA) + indexer.
+    Full(QsaWeights),
+}
+
+/// Stacked ModelOpt NVFP4 routed experts + BF16 shared expert for one layer.
+#[derive(Debug)]
+pub struct Qwen4MoeWeights {
+    /// Router projection, BF16 `[num_experts, hidden]`.
+    pub gate: CudaSlice<bf16>,
+    /// Shared expert gate projection, BF16 `[shared_inter, hidden]`.
+    pub shared_gate_proj: CudaSlice<bf16>,
+    /// Shared expert up projection, BF16 `[shared_inter, hidden]`.
+    pub shared_up_proj: CudaSlice<bf16>,
+    /// Shared expert down projection, BF16 `[hidden, shared_inter]`.
+    pub shared_down_proj: CudaSlice<bf16>,
+    /// Shared expert scalar gate, BF16 `[1, hidden]`.
+    pub shared_expert_gate: CudaSlice<bf16>,
+    /// Stacked NVFP4 routed gate weights, U8 `[num_experts, inter, hidden / 2]`.
+    pub gate_w: CudaSlice<u8>,
+    /// Stacked FP8-E4M3 block scales, U8 `[num_experts, inter, hidden / 16]`.
+    pub gate_s: CudaSlice<u8>,
+    /// Per-expert F32 outer scales (`weight_scale_2`), F32 `[num_experts]`.
+    pub gate_s2: CudaSlice<f32>,
+    /// Stacked NVFP4 routed up weights, U8 `[num_experts, inter, hidden / 2]`.
+    pub up_w: CudaSlice<u8>,
+    /// Stacked FP8-E4M3 block scales, U8 `[num_experts, inter, hidden / 16]`.
+    pub up_s: CudaSlice<u8>,
+    /// Per-expert F32 outer scales (`weight_scale_2`), F32 `[num_experts]`.
+    pub up_s2: CudaSlice<f32>,
+    /// Stacked NVFP4 routed down weights, U8 `[num_experts, hidden, inter / 2]`.
+    pub down_w: CudaSlice<u8>,
+    /// Stacked FP8-E4M3 block scales, U8 `[num_experts, hidden, inter / 16]`.
+    pub down_s: CudaSlice<u8>,
+    /// Per-expert F32 outer scales (`weight_scale_2`), F32 `[num_experts]`.
+    pub down_s2: CudaSlice<f32>,
+    /// Optional FP8 decode copies of `(gate, shared_gate_proj, shared_up_proj, shared_down_proj)`.
+    pub fp8: Option<(
+        Qwen4Fp8Matrix,
+        Qwen4Fp8Matrix,
+        Qwen4Fp8Matrix,
+        Qwen4Fp8Matrix,
+    )>,
+}
+
+/// All weights for one Qwen 4 decoder layer.
+#[derive(Debug)]
+pub struct Qwen4LayerWeights {
+    /// Optional Per-Layer N-gram Embedding (layer 1).
+    pub ple: Option<PleWeights>,
+    /// Hyper-connection before/after attention.
+    pub attn_hc: HyperConnectionWeights,
+    /// Attention block (linear or full QSA).
+    pub attn: Qwen4AttnWeights,
+    /// Hyper-connection before/after MoE.
+    pub mlp_hc: HyperConnectionWeights,
+    /// MoE block (256 NVFP4 routed experts + BF16 shared expert).
+    pub moe: Qwen4MoeWeights,
+}
+
+struct Loader<'a> {
+    checkpoint: &'a Checkpoint,
+    stream: &'a Arc<CudaStream>,
+}
+
+impl Loader<'_> {
+    fn raw(&self, name: &str) -> anyhow::Result<(Dtype, &[usize], &[u8])> {
+        let entry = self
+            .checkpoint
+            .get(name)
+            .with_context(|| format!("{name} missing from checkpoint"))?;
+        Ok((entry.dtype, &entry.shape, self.checkpoint.bytes(entry)))
+    }
+
+    fn bf16_host(&self, name: &str, expected_shape: &[usize]) -> anyhow::Result<Vec<bf16>> {
+        let (dtype, shape, bytes) = self.raw(name)?;
+        ensure!(
+            dtype == Dtype::BF16,
+            "{name} has dtype {dtype:?}, expected BF16"
+        );
+        ensure!(
+            shape == expected_shape,
+            "{name} has shape {shape:?}, expected {expected_shape:?}"
+        );
+        let values: Vec<bf16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16::from_le_bytes(c))
+            .collect();
+        Ok(values)
+    }
+
+    fn bf16(&self, name: &str, expected_shape: &[usize]) -> anyhow::Result<CudaSlice<bf16>> {
+        let values = self.bf16_host(name, expected_shape)?;
+        self.stream
+            .clone_htod(&values)
+            .with_context(|| format!("uploading {name}"))
+    }
+
+    fn f32_vec(&self, name: &str, expected_len: usize) -> anyhow::Result<Vec<f32>> {
+        let (dtype, shape, bytes) = self.raw(name)?;
+        let len: usize = shape.iter().product();
+        ensure!(
+            len == expected_len,
+            "{name} has {len} elements ({shape:?}), expected {expected_len}"
+        );
+        match dtype {
+            Dtype::F32 => Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()),
+            Dtype::BF16 => Ok(bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16::from_le_bytes(c).to_f32())
+                .collect()),
+            other => bail!("{name} has unsupported scalar/vector dtype {other:?}"),
+        }
+    }
+
+    fn f32_scalar(&self, name: &str) -> anyhow::Result<f32> {
+        let vals = self.f32_vec(name, 1)?;
+        Ok(vals[0])
+    }
+
+    fn f32_slice(&self, name: &str, expected_len: usize) -> anyhow::Result<CudaSlice<f32>> {
+        let vals = self.f32_vec(name, expected_len)?;
+        self.stream
+            .clone_htod(&vals)
+            .with_context(|| format!("uploading {name}"))
+    }
+
+    fn i64_slice(&self, name: &str, expected_len: usize) -> anyhow::Result<CudaSlice<i64>> {
+        let (dtype, shape, bytes) = self.raw(name)?;
+        ensure!(
+            dtype == Dtype::I64,
+            "{name} has dtype {dtype:?}, expected I64"
+        );
+        let len: usize = shape.iter().product();
+        ensure!(
+            len == expected_len,
+            "{name} has {len} elements ({shape:?}), expected {expected_len}"
+        );
+        let vals: Vec<i64> = bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| i64::from_le_bytes(c))
+            .collect();
+        self.stream
+            .clone_htod(&vals)
+            .with_context(|| format!("uploading {name}"))
+    }
+
+    fn load_hc(
+        &self,
+        prefix: &str,
+        cfg: &Qwen4Config,
+        has_inject: bool,
+    ) -> anyhow::Result<HyperConnectionWeights> {
+        let hc_h = cfg.hc_hidden_size();
+        let hc_norm = self.bf16(&format!("{prefix}.hc_norm.weight"), &[hc_h])?;
+        let input_mix_down = self.bf16(
+            &format!("{prefix}.input_mix_weight_down.weight"),
+            &[cfg.hc_lowrank, hc_h],
+        )?;
+        let input_mix_up = self.bf16(
+            &format!("{prefix}.input_mix_weight_up.weight"),
+            &[hc_h, cfg.hc_lowrank],
+        )?;
+        let block_inject = if has_inject {
+            Some(self.bf16(
+                &format!("{prefix}.block_inject_weight.weight"),
+                &[cfg.hc_count, hc_h],
+            )?)
+        } else {
+            None
+        };
+        Ok(HyperConnectionWeights {
+            hc_norm,
+            input_mix_down,
+            input_mix_up,
+            block_inject,
+            fp8: None,
+        })
+    }
+
+    fn load_ple(&self, prefix: &str, cfg: &Qwen4Config) -> anyhow::Result<PleWeights> {
+        let head_dim = cfg.ple_head_dim();
+        let ngram_heads = cfg.ple_ngram_heads();
+        let parts = cfg.split_ngram_parts;
+
+        // Calculate exact total byte length across all 128 FP8 shards.
+        let mut total_bytes = 0usize;
+        let mut shard_names = Vec::with_capacity(parts);
+        for s in 0..parts {
+            let name = format!("{prefix}.ple_embedding.ngram_embedding.shard_{s}.weight");
+            let (dtype, shape, bytes) = self.raw(&name)?;
+            ensure!(
+                dtype == Dtype::F8_E4M3 || dtype == Dtype::U8,
+                "{name} has dtype {dtype:?}, expected F8_E4M3 or U8"
+            );
+            ensure!(
+                shape.len() == 2 && shape[1] == head_dim,
+                "{name} has shape {shape:?}, expected [*, {head_dim}]"
+            );
+            total_bytes += bytes.len();
+            shard_names.push(name);
+        }
+
+        let ngram_table = HostMapped::from_writer(self.stream, total_bytes, |dst| {
+            let mut offset = 0usize;
+            for name in &shard_names {
+                let (_, _, bytes) = self.raw(name)?;
+                dst[offset..offset + bytes.len()].copy_from_slice(bytes);
+                offset += bytes.len();
+            }
+            Ok(())
+        })
+        .context("loading 128-shard FP8 PLE n-gram table into pinned host memory")?;
+
+        let weight_scale = self.f32_scalar(&format!(
+            "{prefix}.ple_embedding.ngram_embedding.weight_scale"
+        ))?;
+        let layer_multipliers = self.i64_slice(
+            &format!("{prefix}.ple_embedding.layer_multipliers"),
+            cfg.ngram_size,
+        )?;
+        let head_vocab_sizes = self.i64_slice(
+            &format!("{prefix}.ple_embedding.ngram_heads_vocab_sizes"),
+            ngram_heads,
+        )?;
+        let head_offsets = self.i64_slice(
+            &format!("{prefix}.ple_embedding.ngram_heads_offsets"),
+            ngram_heads,
+        )?;
+
+        let hc_h = cfg.hc_hidden_size();
+        let ple_dim = cfg.ple_dim();
+        let key_proj = self.bf16(&format!("{prefix}.key_proj.weight"), &[hc_h, ple_dim])?;
+        let value_proj = self.bf16(
+            &format!("{prefix}.value_proj.weight"),
+            &[cfg.hidden_size, ple_dim],
+        )?;
+        let norm_key = self.bf16(&format!("{prefix}.norm_key.weight"), &[hc_h])?;
+        let norm_query = self.bf16(&format!("{prefix}.norm_query.weight"), &[hc_h])?;
+        let norm_conv = self.bf16(&format!("{prefix}.norm_conv.weight"), &[hc_h])?;
+        let conv1d = self.bf16(
+            &format!("{prefix}.conv1d.weight"),
+            &[hc_h, 1, cfg.ple_conv_kernel_size],
+        )?;
+
+        Ok(PleWeights {
+            ngram_table,
+            weight_scale,
+            layer_multipliers,
+            head_vocab_sizes,
+            head_offsets,
+            key_proj,
+            value_proj,
+            norm_key,
+            norm_query,
+            norm_conv,
+            conv1d,
+        })
+    }
+
+    fn load_gdn(&self, prefix: &str, cfg: &Qwen4Config) -> anyhow::Result<GatedDeltaNetWeights> {
+        let h = cfg.hidden_size;
+        let conv_dim = cfg.linear_conv_dim();
+        let v_dim = cfg.linear_value_dim();
+        let nv = cfg.linear_num_value_heads;
+        Ok(GatedDeltaNetWeights {
+            in_proj_qkv: self.bf16(&format!("{prefix}.in_proj_qkv.weight"), &[conv_dim, h])?,
+            in_proj_z: self.bf16(&format!("{prefix}.in_proj_z.weight"), &[v_dim, h])?,
+            in_proj_b: self.bf16(&format!("{prefix}.in_proj_b.weight"), &[nv, h])?,
+            in_proj_a: self.bf16(&format!("{prefix}.in_proj_a.weight"), &[nv, h])?,
+            conv1d: self.bf16(
+                &format!("{prefix}.conv1d.weight"),
+                &[conv_dim, 1, cfg.linear_conv_kernel_dim],
+            )?,
+            a_log: self.f32_slice(&format!("{prefix}.A_log"), nv)?,
+            dt_bias: self.f32_slice(&format!("{prefix}.dt_bias"), nv)?,
+            norm: self.bf16(
+                &format!("{prefix}.norm.weight"),
+                &[cfg.linear_value_head_dim],
+            )?,
+            out_proj: self.bf16(&format!("{prefix}.out_proj.weight"), &[h, v_dim])?,
+            fp8: None,
+        })
+    }
+
+    fn load_qsa(&self, prefix: &str, cfg: &Qwen4Config) -> anyhow::Result<QsaWeights> {
+        let h = cfg.hidden_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let idx_dim = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
+        Ok(QsaWeights {
+            q_proj: self.bf16(&format!("{prefix}.q_proj.weight"), &[q_dim * 2, h])?,
+            k_proj: self.bf16(&format!("{prefix}.k_proj.weight"), &[kv_dim, h])?,
+            v_proj: self.bf16(&format!("{prefix}.v_proj.weight"), &[kv_dim, h])?,
+            o_proj: self.bf16(&format!("{prefix}.o_proj.weight"), &[h, q_dim])?,
+            q_norm: self.bf16(&format!("{prefix}.q_norm.weight"), &[cfg.head_dim])?,
+            k_norm: self.bf16(&format!("{prefix}.k_norm.weight"), &[cfg.head_dim])?,
+            idx_qk_proj: self.bf16(
+                &format!("{prefix}.indexer.index_qk_proj.weight"),
+                &[idx_dim, h],
+            )?,
+            idx_q_norm: self.bf16(
+                &format!("{prefix}.indexer.q_layernorm.weight"),
+                &[cfg.indexer_head_dim],
+            )?,
+            idx_k_norm: self.bf16(
+                &format!("{prefix}.indexer.k_layernorm.weight"),
+                &[cfg.indexer_head_dim],
+            )?,
+            fp8: None,
+        })
+    }
+
+    fn stack_nvfp4_proj(
+        &self,
+        mlp_prefix: &str,
+        proj: &str,
+        num_experts: usize,
+        rows: usize,
+        cols: usize,
+    ) -> anyhow::Result<(CudaSlice<u8>, CudaSlice<u8>, CudaSlice<f32>)> {
+        let w_bytes_each = rows * (cols / 2);
+        let s_bytes_each = rows * (cols / 16);
+        let mut all_w = vec![0u8; num_experts * w_bytes_each];
+        let mut all_s = vec![0u8; num_experts * s_bytes_each];
+        let mut all_s2 = Vec::with_capacity(num_experts);
+
+        for e in 0..num_experts {
+            let base = format!("{mlp_prefix}.experts.{e}.{proj}");
+            let (wd, ws, wb) = self.raw(&format!("{base}.weight"))?;
+            ensure!(
+                wd == Dtype::U8 && ws == [rows, cols / 2],
+                "{base}.weight has {wd:?} {ws:?}, expected U8 [{rows}, {}]",
+                cols / 2
+            );
+            all_w[e * w_bytes_each..(e + 1) * w_bytes_each].copy_from_slice(wb);
+
+            let (sd, ss, sb) = self.raw(&format!("{base}.weight_scale"))?;
+            ensure!(
+                (sd == Dtype::F8_E4M3 || sd == Dtype::U8) && ss == [rows, cols / 16],
+                "{base}.weight_scale has {sd:?} {ss:?}, expected F8_E4M3 [{rows}, {}]",
+                cols / 16
+            );
+            all_s[e * s_bytes_each..(e + 1) * s_bytes_each].copy_from_slice(sb);
+
+            all_s2.push(self.f32_scalar(&format!("{base}.weight_scale_2"))?);
+        }
+
+        let dev_w = self
+            .stream
+            .clone_htod(&all_w)
+            .with_context(|| format!("uploading {mlp_prefix}.{proj}.weight"))?;
+        let dev_s = self
+            .stream
+            .clone_htod(&all_s)
+            .with_context(|| format!("uploading {mlp_prefix}.{proj}.weight_scale"))?;
+        let dev_s2 = self
+            .stream
+            .clone_htod(&all_s2)
+            .with_context(|| format!("uploading {mlp_prefix}.{proj}.weight_scale_2"))?;
+        Ok((dev_w, dev_s, dev_s2))
+    }
+
+    fn load_moe(&self, prefix: &str, cfg: &Qwen4Config) -> anyhow::Result<Qwen4MoeWeights> {
+        let h = cfg.hidden_size;
+        let inter = cfg.moe_intermediate_size;
+        let s_inter = cfg.shared_expert_intermediate_size;
+        let ne = cfg.num_experts;
+
+        let gate = self.bf16(&format!("{prefix}.gate.weight"), &[ne, h])?;
+        let shared_gate_proj = self.bf16(
+            &format!("{prefix}.shared_expert.gate_proj.weight"),
+            &[s_inter, h],
+        )?;
+        let shared_up_proj = self.bf16(
+            &format!("{prefix}.shared_expert.up_proj.weight"),
+            &[s_inter, h],
+        )?;
+        let shared_down_proj = self.bf16(
+            &format!("{prefix}.shared_expert.down_proj.weight"),
+            &[h, s_inter],
+        )?;
+        let shared_expert_gate =
+            self.bf16(&format!("{prefix}.shared_expert_gate.weight"), &[1, h])?;
+
+        let (gate_w, gate_s, gate_s2) = self.stack_nvfp4_proj(prefix, "gate_proj", ne, inter, h)?;
+        let (up_w, up_s, up_s2) = self.stack_nvfp4_proj(prefix, "up_proj", ne, inter, h)?;
+        let (down_w, down_s, down_s2) = self.stack_nvfp4_proj(prefix, "down_proj", ne, h, inter)?;
+
+        Ok(Qwen4MoeWeights {
+            gate,
+            shared_gate_proj,
+            shared_up_proj,
+            shared_down_proj,
+            shared_expert_gate,
+            gate_w,
+            gate_s,
+            gate_s2,
+            up_w,
+            up_s,
+            up_s2,
+            down_w,
+            down_s,
+            down_s2,
+            fp8: None,
+        })
+    }
+}
+
+impl Qwen4Weights {
+    /// Loads a Qwen 4 MoE NVFP4 checkpoint onto `stream` (with `embed_tokens` and the FP8 PLE
+    /// table placed in page-locked, device-mapped host RAM).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any required tensor is missing, has an unexpected shape/dtype, or
+    /// fails to allocate or upload.
+    pub fn load(
+        checkpoint: &Checkpoint,
+        config: &Qwen4Config,
+        stream: &Arc<CudaStream>,
+    ) -> anyhow::Result<Self> {
+        let loader = Loader { checkpoint, stream };
+
+        let embed_host = loader.bf16_host(
+            "model.language_model.embed_tokens.weight",
+            &[config.vocab_size, config.hidden_size],
+        )?;
+        let embed = HostMapped::new(stream, &embed_host)?;
+
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for l in 0..config.num_hidden_layers {
+            let p = format!("model.language_model.layers.{l}");
+            let ple = if config.has_ple(l) {
+                Some(loader.load_ple(&format!("{p}.ple"), config)?)
+            } else {
+                None
+            };
+            let attn_hc = loader.load_hc(&format!("{p}.attn_hyper_connection"), config, true)?;
+            let attn = match config.layer_types[l] {
+                Qwen4LayerType::LinearAttention => {
+                    Qwen4AttnWeights::Linear(loader.load_gdn(&format!("{p}.linear_attn"), config)?)
+                }
+                Qwen4LayerType::FullAttention => {
+                    Qwen4AttnWeights::Full(loader.load_qsa(&format!("{p}.self_attn"), config)?)
+                }
+            };
+            let mlp_hc = loader.load_hc(&format!("{p}.mlp_hyper_connection"), config, true)?;
+            let moe = loader.load_moe(&format!("{p}.mlp"), config)?;
+            layers.push(Qwen4LayerWeights {
+                ple,
+                attn_hc,
+                attn,
+                mlp_hc,
+                moe,
+            });
+        }
+
+        let final_hc =
+            loader.load_hc("model.language_model.hyper_connection_mixer", config, false)?;
+        let lm_head = loader.bf16("lm_head.weight", &[config.vocab_size, config.hidden_size])?;
+
+        Ok(Self {
+            embed,
+            layers,
+            final_hc,
+            lm_head: Some(lm_head),
+            lm_head_fp8: None,
+        })
+    }
+
+    /// Creates per-row E4M3 FP8 copies of all large dense decode projections and `lm_head`
+    /// to roughly halve single-token decode memory traffic on GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if GPU allocation or FP8 quantization fails.
+    pub fn quantize_fp8_decode(
+        &mut self,
+        config: &Qwen4Config,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+    ) -> anyhow::Result<()> {
+        let h = config.hidden_size;
+        let hc_h = config.hc_hidden_size();
+        let lr = config.hc_lowrank;
+        let conv_dim = config.linear_conv_dim();
+        let v_dim = config.linear_value_dim();
+        let q_dim = config.num_attention_heads * config.head_dim;
+        let kv_dim = config.num_key_value_heads * config.head_dim;
+        let idx_dim = (config.indexer_n_heads + config.indexer_kv_heads) * config.indexer_head_dim;
+        let s_inter = config.shared_expert_intermediate_size;
+
+        let quant_hc = |hc: &mut HyperConnectionWeights| -> anyhow::Result<()> {
+            let down = Qwen4Fp8Matrix::from_bf16(ops, stream, &hc.input_mix_down, lr, hc_h)?;
+            let up = Qwen4Fp8Matrix::from_bf16(ops, stream, &hc.input_mix_up, hc_h, lr)?;
+            hc.fp8 = Some((down, up));
+            Ok(())
+        };
+
+        for lw in &mut self.layers {
+            quant_hc(&mut lw.attn_hc)?;
+            quant_hc(&mut lw.mlp_hc)?;
+            match &mut lw.attn {
+                Qwen4AttnWeights::Linear(gdn) => {
+                    gdn.fp8 = Some((
+                        Qwen4Fp8Matrix::from_bf16(ops, stream, &gdn.in_proj_qkv, conv_dim, h)?,
+                        Qwen4Fp8Matrix::from_bf16(ops, stream, &gdn.in_proj_z, v_dim, h)?,
+                        Qwen4Fp8Matrix::from_bf16(ops, stream, &gdn.out_proj, h, v_dim)?,
+                    ));
+                }
+                Qwen4AttnWeights::Full(qsa) => {
+                    qsa.fp8 = Some((
+                        Qwen4Fp8Matrix::from_bf16(ops, stream, &qsa.q_proj, q_dim * 2, h)?,
+                        Qwen4Fp8Matrix::from_bf16(ops, stream, &qsa.k_proj, kv_dim, h)?,
+                        Qwen4Fp8Matrix::from_bf16(ops, stream, &qsa.v_proj, kv_dim, h)?,
+                        Qwen4Fp8Matrix::from_bf16(ops, stream, &qsa.o_proj, h, q_dim)?,
+                        Qwen4Fp8Matrix::from_bf16(ops, stream, &qsa.idx_qk_proj, idx_dim, h)?,
+                    ));
+                }
+            }
+            lw.moe.fp8 = Some((
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &lw.moe.gate, config.num_experts, h)?,
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &lw.moe.shared_gate_proj, s_inter, h)?,
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &lw.moe.shared_up_proj, s_inter, h)?,
+                Qwen4Fp8Matrix::from_bf16(ops, stream, &lw.moe.shared_down_proj, h, s_inter)?,
+            ));
+        }
+        quant_hc(&mut self.final_hc)?;
+        if let Some(lm_head) = self.lm_head.take() {
+            self.lm_head_fp8 = Some(Qwen4Fp8Matrix::from_bf16(
+                ops,
+                stream,
+                &lm_head,
+                config.vocab_size,
+                h,
+            )?);
+            stream.synchronize()?;
+            drop(lm_head);
+        } else {
+            stream.synchronize()?;
+        }
+        Ok(())
+    }
+}

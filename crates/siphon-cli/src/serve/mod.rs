@@ -202,6 +202,11 @@ fn serve(args: Args, process_started: SystemTime) -> anyhow::Result<()> {
     );
     let api_key = env::var("SIPHON_API_KEY").ok().filter(|k| !k.is_empty());
     let mut vocab = chat::Vocab::load(&args.model_dir)?;
+    let model_name = if vocab.qwen4.is_some() && args.name == "inkling-2-mini" {
+        "qwen4-35b-a3b".to_owned()
+    } else {
+        args.name
+    };
     if let Some(options) = &args.engine.vision {
         vocab.set_vision(Some(load_vision(
             &args.model_dir,
@@ -236,8 +241,8 @@ fn serve(args: Args, process_started: SystemTime) -> anyhow::Result<()> {
     let app = Arc::new(openai::App {
         vocab,
         engine,
-        metrics: Arc::new(metrics::Metrics::new(&args.name)),
-        name: args.name,
+        metrics: Arc::new(metrics::Metrics::new(&model_name)),
+        name: model_name,
         api_key,
         started: openai::started(),
         process_started,

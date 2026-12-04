@@ -14,7 +14,7 @@
 
 use serde_json::Value;
 
-use crate::serve::chat::{Ending, Special, Vocab};
+use crate::serve::chat::{Ending, Qwen4Special, Special, Vocab};
 
 /// One tool call the model made.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +100,7 @@ enum Scan {
 #[derive(Clone)]
 pub struct Parser {
     special: Special,
+    qwen4: Option<Qwen4Special>,
     state: State,
     header: Vec<u32>,
     tool: Vec<u32>,
@@ -120,14 +121,24 @@ pub struct Parser {
 impl Parser {
     /// A parser for ids generated after a prompt that ends as `ending` says.
     pub fn new(vocab: &Vocab, ending: &Ending<'_>) -> Self {
-        let (state, tool_name) = match ending {
-            Ending::Generate | Ending::Answer | Ending::Bare => (State::Header, Vec::new()),
-            Ending::AnyCall => (State::Tool, Vec::new()),
-            Ending::Continue => (State::Text, Vec::new()),
-            Ending::Call(name) => (State::Tool, vocab.encode(name)),
+        let (state, tool_name) = if vocab.qwen4.is_some() {
+            match ending {
+                Ending::Generate | Ending::Bare => (State::Thinking, Vec::new()),
+                Ending::Answer | Ending::Continue => (State::Text, Vec::new()),
+                Ending::AnyCall => (State::Tool, Vec::new()),
+                Ending::Call(name) => (State::Tool, vocab.encode(name)),
+            }
+        } else {
+            match ending {
+                Ending::Generate | Ending::Answer | Ending::Bare => (State::Header, Vec::new()),
+                Ending::AnyCall => (State::Tool, Vec::new()),
+                Ending::Continue => (State::Text, Vec::new()),
+                Ending::Call(name) => (State::Tool, vocab.encode(name)),
+            }
         };
         Self {
             special: vocab.special,
+            qwen4: vocab.qwen4,
             state,
             header: Vec::new(),
             tool: Vec::new(),
@@ -159,6 +170,10 @@ impl Parser {
 
     /// Parses `ids`, appending directly into `delta` to avoid per-token allocations.
     pub fn push_into(&mut self, vocab: &Vocab, ids: &[u32], delta: &mut Delta) {
+        if let Some(q) = self.qwen4 {
+            self.push_qwen4(q, vocab, ids, delta);
+            return;
+        }
         let s = self.special;
         for &id in ids {
             if id == s.message_model {
@@ -200,6 +215,41 @@ impl Parser {
                             self.scan(&scratch, delta);
                         }
                         self.tool_scratch = scratch;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Parses Qwen 4 `<think>` / `<tool_call>` / `<|im_end|>` token streams.
+    fn push_qwen4(&mut self, q: Qwen4Special, vocab: &Vocab, ids: &[u32], delta: &mut Delta) {
+        for &id in ids {
+            if id == q.think_start {
+                self.end_tool(vocab, delta);
+                self.state = State::Thinking;
+            } else if id == q.think_end {
+                self.end_tool(vocab, delta);
+                self.state = State::Text;
+            } else if id == q.tool_call_start {
+                self.end_tool(vocab, delta);
+                self.state = State::Tool;
+                self.tool_name.clear();
+            } else if id == q.tool_call_end || id == q.im_end || id == q.endoftext {
+                self.end_tool(vocab, delta);
+                self.state = State::Text;
+            } else if vocab.is_special(id) {
+                // Other special markers carry no text.
+            } else {
+                match self.state {
+                    State::Header | State::Text => {
+                        self.content.push_into(vocab, id, &mut delta.content);
+                    }
+                    State::Thinking => {
+                        self.reasoning_tokens += 1;
+                        self.reasoning.push_into(vocab, id, &mut delta.reasoning);
+                    }
+                    State::Tool => {
+                        self.tool.push(id);
                     }
                 }
             }
@@ -331,8 +381,12 @@ impl Parser {
                     Some(Value::String(name)) => name,
                     _ => header,
                 };
-                let arguments = match payload.remove("args") {
+                let arguments = match payload
+                    .remove("args")
+                    .or_else(|| payload.remove("arguments"))
+                {
                     Some(args @ Value::Object(_)) => args.to_string(),
+                    Some(Value::String(s)) => s,
                     _ => "{}".to_owned(),
                 };
                 delta.tool_part(ToolPart::Start(name.clone()));
@@ -770,5 +824,87 @@ mod tests {
         // Streamed arguments are kept as written, and text after them is dropped.
         let all = run(r#"{"name":"g","args":{ "a" : [1, "}"] } }"#);
         assert_eq!(all.tool_calls[0].arguments, r#"{ "a" : [1, "}"] }"#);
+    }
+
+    #[test]
+    fn qwen4_chat_render_and_parse_roundtrip() {
+        use serde_json::json;
+        use tokenizers::Tokenizer;
+
+        let tok_json = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 20, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 21, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 22, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 23, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 24, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 25, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 26, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 27, "content": "<tool_response>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 28, "content": "</tool_response>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "<unk>",
+                "vocab": {
+                    "<unk>": 0,
+                    "system": 1,
+                    "user": 2,
+                    "assistant": 3,
+                    "Hello": 4,
+                    "thinking": 5,
+                    "answer": 6,
+                    "Reasoning": 7,
+                    "effort": 8,
+                    "is": 9,
+                    "set": 10,
+                    "to": 11,
+                    "high.": 12,
+                    "{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}": 13
+                }
+            }
+        });
+        let tok = Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
+        let vocab = Vocab::from_tokenizer(tok).expect("load synthetic Qwen4 vocab");
+        let q = vocab.qwen4.expect("detected Qwen4 protocol");
+        assert_eq!(vocab.stop_ids(), vec![q.im_end, q.endoftext]);
+
+        let rendered = vocab
+            .render_to(
+                &[json!({"role": "user", "content": "Hello"})],
+                &[],
+                0.9,
+                &Ending::Generate,
+            )
+            .expect("render Qwen4 prompt");
+        assert_eq!(rendered.first().copied(), Some(q.im_start));
+        assert_eq!(rendered.last().copied(), Some(q.think_start));
+
+        // Parse thinking -> answer -> tool_call -> im_end.
+        let mut parser = Parser::new(&vocab, &Ending::Generate);
+        let mut seq = Vec::new();
+        seq.extend(vocab.encode("thinking"));
+        seq.push(q.think_end);
+        seq.extend(vocab.encode("answer"));
+        seq.push(q.tool_call_start);
+        seq.extend(vocab.encode(r#"{"name":"get_weather","arguments":{"city":"Paris"}}"#));
+        seq.push(q.tool_call_end);
+        seq.push(q.im_end);
+
+        let mut delta = Delta::default();
+        parser.push_into(&vocab, &seq, &mut delta);
+        parser.finish_into(&vocab, &mut delta);
+        assert_eq!(delta.reasoning, "thinking");
+        assert_eq!(delta.content, "answer");
+        assert_eq!(delta.tool_calls.len(), 1);
+        assert_eq!(delta.tool_calls[0].name, "get_weather");
+        assert_eq!(delta.tool_calls[0].arguments, r#"{"city":"Paris"}"#);
     }
 }

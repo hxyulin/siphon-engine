@@ -253,6 +253,49 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
         })
     }
 
+    /// Allocates `len` elements of page-locked, write-combined host memory mapped into the
+    /// device's address space, letting `init` populate the buffer directly without a second
+    /// host copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocation, initialization, or CUDA address mapping fails.
+    pub fn from_writer(
+        stream: &Arc<CudaStream>,
+        len: usize,
+        init: impl FnOnce(&mut [T]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let ctx = stream.context();
+        // SAFETY: `init` populates the buffer before any kernel reads it.
+        let mut host = unsafe {
+            ctx.alloc_pinned_with_flags::<T>(
+                len.max(1),
+                sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_WRITECOMBINED,
+            )
+        }
+        .context("allocating mapped host memory")?;
+        if len > 0 {
+            init(&mut host.as_mut_slice()?[..len])?;
+        }
+        let mut address: sys::CUdeviceptr = 0;
+        // SAFETY: `host` was allocated with CU_MEMHOSTALLOC_DEVICEMAP in this context.
+        unsafe {
+            sys::cuMemHostGetDevicePointer_v2(
+                &raw mut address,
+                host.as_mut_ptr()?.cast::<c_void>(),
+                0,
+            )
+        }
+        .result()
+        .context("mapping host memory")?;
+        // SAFETY: `address` maps the `len` elements of `host`, which outlives the slice.
+        let device = unsafe { stream.upgrade_device_ptr::<T>(address, len) };
+        Ok(Self {
+            device: ManuallyDrop::new(device),
+            host,
+        })
+    }
+
     /// Copies a device buffer into new page-locked, write-combined host memory mapped into
     /// the device's address space, synchronizing `stream` so the copy completes before return.
     ///

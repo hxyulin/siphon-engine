@@ -15,6 +15,7 @@ linear_rows/linear_rows.cu
 megakernel/megakernel.cu
 misc/misc.cu
 norm/norm.cu
+qwen4/qwen4.cu
 routing/routing.cu
 sample/sample.cu
 spec/spec.cu

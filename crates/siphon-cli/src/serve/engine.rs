@@ -653,7 +653,7 @@ mod cuda {
     use cudarc::driver::{CudaEvent, CudaSlice, sys::CUevent_flags};
     use half::bf16;
     use siphon::{
-        Checkpoint, TextConfig,
+        Checkpoint, ModelArch, Qwen4Config, TextConfig, detect_model_arch,
         memory::{
             self, CONTEXT_BYTES, DEFAULT_MARGIN, DraftChoice, PlanInputs, Planner, VisionInputs,
             gib,
@@ -669,6 +669,7 @@ mod cuda {
             Model, MoePruning, PackedPrefill, Sampling as ModelSampling,
         },
         ops::{attention::KvFormat, spec::VERIFY_ROWS},
+        qwen4::{Qwen4Model, Qwen4Weights},
         spec::{
             DiskLoaded, DiskTierConfig, DraftSource, Drafts, HOST_CHUNK_POSITIONS, PrefixTier,
             Prompt, Rebuild, Speculator, Width, WidthPolicy, load_draft, price,
@@ -804,6 +805,9 @@ mod cuda {
         warmup: Vec<u32>,
         calibrate: Vec<u32>,
     ) -> anyhow::Result<Engine> {
+        if detect_model_arch(&options.model_dir)? == ModelArch::Qwen4Moe {
+            return start_qwen4(options, stop);
+        }
         anyhow::ensure!(warmup.len() >= 32, "the warmup prompt is too short");
         // Each submission holds at least one job, so the channel never holds more
         // submissions than `Load::reserve` lets wait.
@@ -847,6 +851,162 @@ mod cuda {
             streams,
             control,
         })
+    }
+
+    fn start_qwen4(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
+        let (jobs, queue) = sync_channel(options.queue + 1);
+        let (ready, loaded) = sync_channel(1);
+        let queue_len = options.queue;
+        let options = options.clone();
+        let control = std::sync::Arc::new(Control::default());
+        let engine_control = std::sync::Arc::clone(&control);
+        thread::Builder::new()
+            .name("qwen4-engine".to_owned())
+            .spawn(move || match load_qwen4(&options) {
+                Ok((model, capacity)) => {
+                    let _ = ready.send(Ok(capacity));
+                    run_qwen4(model, &queue, &stop, &engine_control);
+                }
+                Err(e) => {
+                    let _ = ready.send(Err(e));
+                }
+            })?;
+        let capacity = loaded
+            .recv()
+            .context("the Qwen4 engine thread died while loading")??;
+        Ok(Engine {
+            jobs,
+            max_context: capacity.saturating_sub(1),
+            load: std::sync::Arc::default(),
+            queue: queue_len,
+            streams: 1,
+            control,
+        })
+    }
+
+    fn load_qwen4(options: &Options) -> anyhow::Result<(Qwen4Model, usize)> {
+        let t0 = Instant::now();
+        let gpu = Gpu::new(0)?;
+        let config = Qwen4Config::load(&options.model_dir)?;
+        let checkpoint = Checkpoint::open(&options.model_dir)?;
+        let mut weights = Qwen4Weights::load(&checkpoint, &config, gpu.stream())?;
+        if formats(options)?.0 == WeightFormat::Fp8 {
+            let ops = siphon_cuda::ops::qwen4::Qwen4Ops::load(gpu.context())?;
+            weights.quantize_fp8_decode(&config, &ops, gpu.stream())?;
+        }
+        gpu.stream().synchronize()?;
+        let mem = gpu.memory()?;
+        let margin = options.margin.unwrap_or(DEFAULT_MARGIN);
+        let scratch_reserve = 384usize << 20;
+        let avail = mem.free.saturating_sub(margin + scratch_reserve);
+        // Each QSA layer stores K+V (2 * num_kv_heads * head_dim * 2B) + compressed key (128 * 2B / 4).
+        let qsa_layers = config.num_full_attention_layers();
+        let bytes_per_pos = qsa_layers
+            * (2 * config.num_key_value_heads * config.head_dim * 2
+                + (config.indexer_head_dim * 2) / config.indexer_compress_ratio);
+        let max_affordable = avail / bytes_per_pos.max(1);
+        let target_cap = options
+            .capacity
+            .map_or_else(|| max_affordable.min(131_072), |c| c.min(max_affordable));
+        let capacity = target_cap.clamp(2048, config.max_position_embeddings);
+        let mut model = Qwen4Model::new(&gpu, config, weights, capacity)?;
+        // Warm up dense decode CUDA graph once before serving requests.
+        let tok = model.prefill(&[1])?;
+        let _ = model.step(tok)?;
+        model.reset()?;
+        let after = gpu.memory()?;
+        log!(
+            "loaded Qwen4-35B-A3B-NVFP4 in {:.1} s: capacity {capacity} tokens, {}/{} GiB VRAM free",
+            t0.elapsed().as_secs_f64(),
+            gib(after.free),
+            gib(after.total),
+        );
+        Ok((model, capacity))
+    }
+
+    fn run_qwen4(
+        mut model: Qwen4Model,
+        queue: &Receiver<Vec<Job>>,
+        stop: &[u32],
+        control: &Control,
+    ) {
+        let mut pending: VecDeque<Job> = VecDeque::new();
+        loop {
+            while let Ok(batch) = queue.try_recv() {
+                pending.extend(batch);
+            }
+            if pending.is_empty() {
+                if let Some(tx) = control.stopped.lock().unwrap().take() {
+                    let _ = tx.send("qwen4 engine stopped".to_owned());
+                    return;
+                }
+                match queue.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(batch) => pending.extend(batch),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            let Some(mut job) = pending.pop_front() else {
+                continue;
+            };
+            if job.events.is_closed() {
+                continue;
+            }
+            if job.cancelled() {
+                let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
+                continue;
+            }
+            job.start();
+            let _ = job.events.send(Event::Started);
+            let sampling = match ModelSampling::new(
+                job.sampling.temperature,
+                job.sampling.top_k,
+                job.sampling.top_p,
+                job.sampling.min_p,
+                job.sampling.seed,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                    continue;
+                }
+            };
+            let result: anyhow::Result<Finish> = (|| {
+                model.reset()?;
+                if job.max_tokens == 0 {
+                    return Ok(Finish::Length);
+                }
+                let mut tok = model.prefill_sampled(&job.prompt, sampling)?;
+                let mut produced = 0usize;
+                loop {
+                    if job.events.is_closed() {
+                        return Ok(Finish::Stop);
+                    }
+                    if job.cancelled() {
+                        anyhow::bail!("{CANCELLED}");
+                    }
+                    if !job.ignore_eos && stop.contains(&tok) {
+                        return Ok(Finish::Stop);
+                    }
+                    if job.events.send(Event::from_tokens(&[tok])).is_err() {
+                        return Ok(Finish::Stop);
+                    }
+                    produced += 1;
+                    if produced >= job.max_tokens || model.position() >= model.capacity() {
+                        return Ok(Finish::Length);
+                    }
+                    tok = model.step_sampled(tok, sampling)?;
+                }
+            })();
+            match result {
+                Ok(finish) => {
+                    let _ = job.events.send(Event::Done(finish));
+                }
+                Err(e) => {
+                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                }
+            }
+        }
     }
 
     /// Plans the GPU memory and picks the capacity, before loading anything: the one

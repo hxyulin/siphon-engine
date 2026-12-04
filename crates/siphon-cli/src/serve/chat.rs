@@ -20,8 +20,20 @@ use crate::serve::{
 /// The roles a chat message may have.
 const ROLES: [&str; 5] = ["system", "developer", "user", "assistant", "tool"];
 
-/// Ids of the special tokens that frame Inkling messages.
+/// Ids of the special tokens that frame Qwen 4 messages.
 #[derive(Clone, Copy, Debug)]
+pub struct Qwen4Special {
+    pub endoftext: u32,
+    pub im_start: u32,
+    pub im_end: u32,
+    pub think_start: u32,
+    pub think_end: u32,
+    pub tool_call_start: u32,
+    pub tool_call_end: u32,
+}
+
+/// Ids of the special tokens that frame Inkling messages.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Special {
     pub endoftext: u32,
     pub message_user: u32,
@@ -141,6 +153,8 @@ fn byte_level_inverse() -> [u16; 512] {
 pub struct Vocab {
     tokenizer: Tokenizer,
     pub special: Special,
+    /// Present when loaded from a Qwen 4 checkpoint (`<|im_start|>` / `<think>` protocol).
+    pub qwen4: Option<Qwen4Special>,
     /// Every special token's id, sorted.
     specials: Vec<u32>,
     /// Inclusive bounds of `specials`, for O(1) rejection of non-special ids.
@@ -211,9 +225,16 @@ impl Thinking {
 }
 
 impl Vocab {
-    /// Loads `tokenizer.json` from the checkpoint folder `dir`.
+    /// Loads `tokenizer.json` (or `tokenizer-compat/tokenizer.json` for Qwen 4 checkpoints)
+    /// from the checkpoint folder `dir`.
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
-        let path = dir.join("tokenizer.json");
+        let primary = dir.join("tokenizer.json");
+        let path = if primary.exists() {
+            primary
+        } else {
+            let compat = dir.join("tokenizer-compat").join("tokenizer.json");
+            if compat.exists() { compat } else { primary }
+        };
         let tokenizer = Tokenizer::from_file(&path)
             .map_err(|e| anyhow::anyhow!("{e}"))
             .with_context(|| format!("loading {}", path.display()))?;
@@ -229,20 +250,39 @@ impl Vocab {
                 .find_map(|name| tokenizer.token_to_id(name))
                 .with_context(|| format!("the tokenizer has no {}", names[0]))
         };
-        let special = Special {
-            endoftext: id(&["<|endoftext|>"])?,
-            message_user: id(&["<|message_user|>"])?,
-            message_model: id(&["<|message_model|>"])?,
-            message_system: id(&["<|message_system|>"])?,
-            message_tool: id(&["<|message_tool|>"])?,
-            content_text: id(&["<|content_text|>"])?,
-            content_thinking: id(&["<|content_thinking|>"])?,
-            content_xml: id(&["<|content_xml|>", "<|unused_200024|>"])?,
-            content_invoke_tool_json: id(&["<|content_invoke_tool_json|>"])?,
-            content_invoke_tool_text: id(&["<|content_invoke_tool_text|>"])?,
-            content_tool_error: id(&["<|content_tool_error|>"])?,
-            content_model_end_sampling: id(&["<|content_model_end_sampling|>"])?,
-            end_message: id(&["<|end_message|>"])?,
+        let (special, qwen4) = if tokenizer.token_to_id("<|message_model|>").is_some() {
+            let special = Special {
+                endoftext: id(&["<|endoftext|>"])?,
+                message_user: id(&["<|message_user|>"])?,
+                message_model: id(&["<|message_model|>"])?,
+                message_system: id(&["<|message_system|>"])?,
+                message_tool: id(&["<|message_tool|>"])?,
+                content_text: id(&["<|content_text|>"])?,
+                content_thinking: id(&["<|content_thinking|>"])?,
+                content_xml: id(&["<|content_xml|>", "<|unused_200024|>"])?,
+                content_invoke_tool_json: id(&["<|content_invoke_tool_json|>"])?,
+                content_invoke_tool_text: id(&["<|content_invoke_tool_text|>"])?,
+                content_tool_error: id(&["<|content_tool_error|>"])?,
+                content_model_end_sampling: id(&["<|content_model_end_sampling|>"])?,
+                end_message: id(&["<|end_message|>"])?,
+            };
+            (special, None)
+        } else {
+            let q = Qwen4Special {
+                endoftext: id(&["<|endoftext|>"])?,
+                im_start: id(&["<|im_start|>"])?,
+                im_end: id(&["<|im_end|>"])?,
+                think_start: id(&["<think>"])?,
+                think_end: id(&["</think>"])?,
+                tool_call_start: id(&["<tool_call>"])?,
+                tool_call_end: id(&["</tool_call>"])?,
+            };
+            let special = Special {
+                endoftext: q.endoftext,
+                content_model_end_sampling: q.im_end,
+                ..Special::default()
+            };
+            (special, Some(q))
         };
         let mut specials: Vec<u32> = tokenizer
             .get_added_tokens_decoder()
@@ -257,6 +297,7 @@ impl Vocab {
         Ok(Self {
             tokenizer,
             special,
+            qwen4,
             specials,
             special_min,
             special_max,
@@ -338,10 +379,20 @@ impl Vocab {
 
     /// The ids that end a turn.
     pub fn stop_ids(&self) -> Vec<u32> {
-        vec![
-            self.special.content_model_end_sampling,
-            self.special.endoftext,
-        ]
+        if let Some(q) = self.qwen4 {
+            vec![q.im_end, q.endoftext]
+        } else {
+            vec![
+                self.special.content_model_end_sampling,
+                self.special.endoftext,
+            ]
+        }
+    }
+
+    /// The primary end-of-turn token id for this vocabulary.
+    pub fn end_turn_id(&self) -> u32 {
+        self.qwen4
+            .map_or(self.special.content_model_end_sampling, |q| q.im_end)
     }
 
     /// Renders `messages` and `tools` (OpenAI chat format) with the thinking effort
@@ -381,6 +432,9 @@ impl Vocab {
         effort: f64,
         ending: &Ending<'_>,
     ) -> Result<Rendered, InvalidRequest> {
+        if let Some(q) = self.qwen4 {
+            return self.render_qwen4(q, messages, tools, effort, ending);
+        }
         let s = self.special;
         let mut images = Collector::new(self.vision.as_ref());
         let continuing = matches!(ending, Ending::Continue);
@@ -670,6 +724,209 @@ impl Vocab {
         );
         Ok(())
     }
+
+    /// Renders OpenAI chat messages using the Qwen 4 `<|im_start|>` / `<think>` protocol.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mirrors the Qwen 4 chat template in one linear pass"
+    )]
+    fn render_qwen4(
+        &self,
+        q: Qwen4Special,
+        messages: &[Value],
+        tools: &[Value],
+        effort: f64,
+        ending: &Ending<'_>,
+    ) -> Result<Rendered, InvalidRequest> {
+        let continuing = matches!(ending, Ending::Continue);
+        if continuing
+            && messages
+                .last()
+                .and_then(|m| m.get("role"))
+                .and_then(Value::as_str)
+                != Some("assistant")
+        {
+            let last = messages
+                .last()
+                .and_then(|m| m.get("role"))
+                .map_or_else(|| "no message".to_owned(), crate::serve::invalid::describe);
+            return Err(InvalidRequest::field(
+                "continue_final_message",
+                format!("needs an assistant message last, but the last role is {last}"),
+            ));
+        }
+
+        let mut ids = Vec::with_capacity(messages.len().saturating_mul(32).max(64));
+        let effort_label = if matches!(ending, Ending::Answer) || effort <= 0.0 {
+            "off"
+        } else if effort <= 0.35 {
+            "low"
+        } else if effort <= 0.95 {
+            "high"
+        } else {
+            "xhigh"
+        };
+
+        // Qwen 4 puts reasoning effort (and optional tools) in the leading system turn.
+        ids.push(q.im_start);
+        self.encode_into("system\n", &mut ids);
+        self.encode_into(
+            &format!("Reasoning effort is set to {effort_label}."),
+            &mut ids,
+        );
+        if !tools.is_empty() {
+            let mut tool_text = String::from(
+                "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\
+                 You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+            );
+            for t in tools {
+                tool_text.push_str(&t.to_string());
+                tool_text.push('\n');
+            }
+            tool_text.push_str(
+                "</tools>\n\nFor each function call, return a json object with function name and \
+                 arguments within <tool_call></tool_call> XML tags:\n\
+                 <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+            );
+            self.encode_into(&tool_text, &mut ids);
+        }
+        ids.push(q.im_end);
+        self.encode_into("\n", &mut ids);
+
+        for (i, message) in messages.iter().enumerate() {
+            let open = continuing && i + 1 == messages.len();
+            let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+            let role_value = message.get("role").unwrap_or(&Value::Null);
+            let bad_role = || {
+                at(InvalidRequest::expected(
+                    "role",
+                    &one_of(&ROLES),
+                    role_value,
+                ))
+            };
+            let role = role_value.as_str().ok_or_else(bad_role)?;
+            let mut text = String::new();
+            match message.get("content") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) => text.push_str(s),
+                Some(Value::Array(parts)) => {
+                    for part in parts {
+                        if let Some(s) = part.get("text").and_then(Value::as_str) {
+                            text.push_str(s);
+                        }
+                    }
+                }
+                Some(other) => {
+                    return Err(at(InvalidRequest::expected(
+                        "content",
+                        "a string or array of content parts",
+                        other,
+                    )));
+                }
+            }
+
+            match role {
+                "system" | "developer" => {
+                    ids.push(q.im_start);
+                    self.encode_into("system\n", &mut ids);
+                    self.encode_into(&text, &mut ids);
+                    ids.push(q.im_end);
+                    self.encode_into("\n", &mut ids);
+                }
+                "user" => {
+                    ids.push(q.im_start);
+                    self.encode_into("user\n", &mut ids);
+                    self.encode_into(&text, &mut ids);
+                    ids.push(q.im_end);
+                    self.encode_into("\n", &mut ids);
+                }
+                "tool" => {
+                    ids.push(q.im_start);
+                    self.encode_into("tool\n", &mut ids);
+                    self.encode_into(&text, &mut ids);
+                    self.encode_into("\n", &mut ids);
+                    ids.push(q.im_end);
+                    self.encode_into("\n", &mut ids);
+                }
+                "assistant" => {
+                    ids.push(q.im_start);
+                    self.encode_into("assistant\n", &mut ids);
+                    ids.push(q.think_start);
+                    if let Some(rc) = message
+                        .get("reasoning_content")
+                        .or_else(|| message.get("reasoning"))
+                        .and_then(Value::as_str)
+                    {
+                        let trimmed = rc.trim();
+                        if !trimmed.is_empty() {
+                            self.encode_into(trimmed, &mut ids);
+                        }
+                    }
+                    ids.push(q.think_end);
+                    self.encode_into(text.trim(), &mut ids);
+                    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                        for (k, call) in calls.iter().enumerate() {
+                            let (name, args) = tool_call(call)
+                                .map_err(|e| at(e.within(format_args!("tool_calls[{k}]"))))?;
+                            self.encode_into("\n", &mut ids);
+                            ids.push(q.tool_call_start);
+                            self.encode_into("\n", &mut ids);
+                            let mut payload = Vec::with_capacity(64);
+                            payload.extend_from_slice(br#"{"name":"#);
+                            let _ = serde_json::to_writer(&mut payload, name);
+                            payload.extend_from_slice(br#","arguments":"#);
+                            write_canonical_map(&args, &mut payload);
+                            payload.push(b'}');
+                            let payload =
+                                String::from_utf8(payload).expect("serde_json emits valid UTF-8");
+                            self.encode_into(&payload, &mut ids);
+                            self.encode_into("\n", &mut ids);
+                            ids.push(q.tool_call_end);
+                        }
+                    }
+                    if !open {
+                        ids.push(q.im_end);
+                        self.encode_into("\n", &mut ids);
+                    }
+                }
+                _ => return Err(bad_role()),
+            }
+        }
+
+        match ending {
+            Ending::Generate => {
+                ids.push(q.im_start);
+                self.encode_into("assistant\n", &mut ids);
+                ids.push(q.think_start);
+            }
+            Ending::Answer => {
+                ids.push(q.im_start);
+                self.encode_into("assistant\n", &mut ids);
+                ids.push(q.think_start);
+                ids.push(q.think_end);
+            }
+            Ending::Bare | Ending::Continue => {}
+            Ending::Call(name) => {
+                ids.push(q.im_start);
+                self.encode_into("assistant\n", &mut ids);
+                ids.push(q.tool_call_start);
+                self.encode_into("\n{\"name\":", &mut ids);
+                let quoted = serde_json::to_string(name).expect("string JSON encodes");
+                self.encode_into(&quoted, &mut ids);
+                self.encode_into(",\"arguments\":", &mut ids);
+            }
+            Ending::AnyCall => {
+                ids.push(q.im_start);
+                self.encode_into("assistant\n", &mut ids);
+                ids.push(q.tool_call_start);
+                self.encode_into("\n", &mut ids);
+            }
+        }
+        Ok(Rendered {
+            ids,
+            images: Vec::new(),
+        })
+    }
 }
 
 /// The thinking of a chat request: its `reasoning_effort`, else
@@ -695,7 +952,7 @@ pub fn request_thinking(
         ),
     };
     match value {
-        Some(Value::String(name)) if name.trim() == "none" => Ok(Thinking::Off),
+        Some(Value::String(name)) if matches!(name.trim(), "none" | "off") => Ok(Thinking::Off),
         Some(named) => effort(param, Some(named)).map(Thinking::Effort),
         None => match kwarg("enable_thinking") {
             None | Some(Value::Bool(true)) => Ok(Thinking::Effort(DEFAULT_EFFORT)),

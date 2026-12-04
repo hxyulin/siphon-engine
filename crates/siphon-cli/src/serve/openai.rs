@@ -1435,7 +1435,7 @@ impl Output {
         }
         self.end(vocab, &mut out);
         if !self.done && finish == Finish::Stop {
-            self.ids.push(vocab.special.content_model_end_sampling);
+            self.ids.push(vocab.end_turn_id());
         }
         out
     }

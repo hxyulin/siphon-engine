@@ -46,6 +46,7 @@ pub mod draft;
 mod gpu;
 pub mod model;
 pub mod ops;
+pub mod qwen4;
 pub mod spec;
 pub mod vision;
 pub mod vmm;

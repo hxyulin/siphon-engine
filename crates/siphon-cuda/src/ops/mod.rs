@@ -19,6 +19,7 @@ pub mod linear_rows;
 pub mod megakernel;
 pub mod misc;
 pub mod norm;
+pub mod qwen4;
 pub mod routing;
 pub mod sample;
 pub mod spec;
