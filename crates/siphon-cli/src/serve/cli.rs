@@ -131,6 +131,18 @@ pub(super) struct Cli {
     #[arg(long, value_name = "FRACTION", default_value_t = 0.0, value_parser = moe_prune,
           allow_negative_numbers = true, help_heading = "Experimental options")]
     moe_prune: f32,
+    /// Runtime output-space directional ablation file (`edit.safetensors`, Qwen 4 only).
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath,
+          help_heading = "Experimental options")]
+    abliterate: Option<PathBuf>,
+    /// Multiplier applied to `--abliterate` per-tensor strengths (default `1.0`).
+    #[arg(
+        long,
+        value_name = "SCALE",
+        default_value_t = 1.0,
+        help_heading = "Experimental options"
+    )]
+    abliterate_scale: f32,
 }
 
 #[derive(clap::Args)]
@@ -433,6 +445,8 @@ impl Cli {
                 moe_top_k: self.moe_top_k,
                 moe_min_k,
                 moe_prune: self.moe_prune,
+                abliterate: self.abliterate,
+                abliterate_scale: self.abliterate_scale,
             },
             max_images: self.max_images,
             model_dir,

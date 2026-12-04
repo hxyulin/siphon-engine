@@ -25,8 +25,9 @@ use crate::{
     qwen4::{
         dflash2::{MAX_QWEN4_DFLASH2_DRAFT, Qwen4Dflash2Runtime, Qwen4Dflash2Weights},
         weights::{
-            HyperConnectionWeights, PleNgramTable, Qwen4AttnWeights, Qwen4Fp8Matrix,
-            Qwen4MtpRoutedExperts, Qwen4MtpWeights, Qwen4RoutedExperts, Qwen4Weights,
+            HyperConnectionWeights, PleNgramTable, Qwen4Abliteration, Qwen4AttnWeights,
+            Qwen4Fp8Matrix, Qwen4MtpRoutedExperts, Qwen4MtpWeights, Qwen4RoutedExperts,
+            Qwen4Weights,
         },
     },
 };
@@ -926,6 +927,7 @@ pub struct Qwen4Model {
     verify: Option<VerifyRuntime>,
     mtp: Option<MtpRuntime>,
     dflash2: Option<Qwen4Dflash2Runtime>,
+    abliteration: Option<Qwen4Abliteration>,
     capacity: usize,
     pos: usize,
     decode_graphs: GraphCache<bool>,
@@ -1033,6 +1035,7 @@ impl Qwen4Model {
             verify,
             mtp,
             dflash2: None,
+            abliteration: None,
             capacity,
             pos: 0,
             decode_graphs: GraphCache::default(),
@@ -1073,6 +1076,40 @@ impl Qwen4Model {
             verify.verify_graphs.clear();
         }
         Ok(())
+    }
+
+    /// Attaches or clears a runtime output-space directional ablation (`edit.safetensors`).
+    ///
+    /// Clears cached decode and verify CUDA graphs so the projection kernels are captured
+    /// cleanly on the next step.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the edit's dimensions do not match this model.
+    pub fn attach_abliteration(&mut self, edit: Option<Qwen4Abliteration>) -> anyhow::Result<()> {
+        if let Some(ref e) = edit {
+            ensure!(
+                e.hidden_size == self.config.hidden_size
+                    && e.layers.len() == self.config.num_hidden_layers,
+                "abliteration edit (layers={}, hidden={}) does not match model (layers={}, hidden={})",
+                e.layers.len(),
+                e.hidden_size,
+                self.config.num_hidden_layers,
+                self.config.hidden_size
+            );
+        }
+        self.abliteration = edit;
+        self.decode_graphs.clear();
+        if let Some(verify) = &mut self.verify {
+            verify.verify_graphs.clear();
+        }
+        Ok(())
+    }
+
+    /// Whether a runtime abliteration edit is currently attached.
+    #[must_use]
+    pub const fn has_abliteration(&self) -> bool {
+        self.abliteration.is_some()
     }
 
     /// Model configuration.
@@ -3342,6 +3379,22 @@ impl Qwen4Model {
                 _ => unreachable!("layer weight and state types always match"),
             }
 
+            if let Some(edit) = self
+                .abliteration
+                .as_ref()
+                .and_then(|a| a.layers[l].attn.as_ref())
+            {
+                self.ops.project_out_basis(
+                    &self.stream,
+                    &mut self.scratch.block_out.slice_mut(..rows * h),
+                    &edit.basis,
+                    rows,
+                    h,
+                    edit.rank,
+                    edit.strength,
+                )?;
+            }
+
             self.ops.hc_inject_rms_norm_1p(
                 &self.stream,
                 &mut self.scratch.hyper.slice_mut(..rows * hc_h),
@@ -3465,6 +3518,21 @@ impl Qwen4Model {
                 h,
                 s_inter,
             )?;
+            if let Some(edit) = self
+                .abliteration
+                .as_ref()
+                .and_then(|a| a.layers[l].mlp_shared_only.as_ref())
+            {
+                self.ops.project_out_basis(
+                    &self.stream,
+                    &mut self.scratch.shared_out.slice_mut(..rows * h),
+                    &edit.basis,
+                    rows,
+                    h,
+                    edit.rank,
+                    edit.strength,
+                )?;
+            }
             run_routed_experts(
                 &self.ops,
                 &self.stream,
@@ -3483,6 +3551,21 @@ impl Qwen4Model {
                 cfg.moe_intermediate_size,
                 h,
             )?;
+            if let Some(edit) = self
+                .abliteration
+                .as_ref()
+                .and_then(|a| a.layers[l].mlp_combined.as_ref())
+            {
+                self.ops.project_out_basis(
+                    &self.stream,
+                    &mut self.scratch.block_out.slice_mut(..rows * h),
+                    &edit.basis,
+                    rows,
+                    h,
+                    edit.rank,
+                    edit.strength,
+                )?;
+            }
             let next_norm = if l + 1 < self.weights.layers.len() {
                 if self.weights.layers[l + 1].ple.is_none() {
                     Some(&self.weights.layers[l + 1].attn_hc.hc_norm)
@@ -3998,6 +4081,22 @@ impl Qwen4Model {
                 _ => unreachable!("layer weight and state types always match"),
             }
 
+            if let Some(edit) = self
+                .abliteration
+                .as_ref()
+                .and_then(|a| a.layers[l].attn.as_ref())
+            {
+                self.ops.project_out_basis(
+                    &self.stream,
+                    &mut self.scratch.block_out.slice_mut(..rows * h),
+                    &edit.basis,
+                    rows,
+                    h,
+                    edit.rank,
+                    edit.strength,
+                )?;
+            }
+
             // Fused Attention Hyper-Connection residual injection + MLP HC RMSNorm.
             self.ops.hc_inject_rms_norm_1p(
                 &self.stream,
@@ -4126,6 +4225,21 @@ impl Qwen4Model {
                 h,
                 s_inter,
             )?;
+            if let Some(edit) = self
+                .abliteration
+                .as_ref()
+                .and_then(|a| a.layers[l].mlp_shared_only.as_ref())
+            {
+                self.ops.project_out_basis(
+                    &self.stream,
+                    &mut self.scratch.shared_out.slice_mut(..rows * h),
+                    &edit.basis,
+                    rows,
+                    h,
+                    edit.rank,
+                    edit.strength,
+                )?;
+            }
             run_routed_experts(
                 &self.ops,
                 &self.stream,
@@ -4144,6 +4258,21 @@ impl Qwen4Model {
                 cfg.moe_intermediate_size,
                 h,
             )?;
+            if let Some(edit) = self
+                .abliteration
+                .as_ref()
+                .and_then(|a| a.layers[l].mlp_combined.as_ref())
+            {
+                self.ops.project_out_basis(
+                    &self.stream,
+                    &mut self.scratch.block_out.slice_mut(..rows * h),
+                    &edit.basis,
+                    rows,
+                    h,
+                    edit.rank,
+                    edit.strength,
+                )?;
+            }
 
             // MLP Hyper-Connection residual injection (fused with next sublayer norm when possible).
             let next_norm = if l + 1 < self.weights.layers.len() {

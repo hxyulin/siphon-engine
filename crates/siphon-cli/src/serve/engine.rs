@@ -468,6 +468,10 @@ pub struct Options {
     pub moe_min_k: usize,
     /// Probability share threshold for MoE expert pruning (`0.0..=1.0`, `--moe-prune`).
     pub moe_prune: f32,
+    /// Optional runtime output-space directional ablation file (`--abliterate`, Qwen 4 only).
+    pub abliterate: Option<PathBuf>,
+    /// Scale multiplier for `--abliterate` (`--abliterate-scale`, default `1.0`).
+    pub abliterate_scale: f32,
 }
 
 /// `--vision`'s tower, which runs in BF16: its FP8 products drift 3 to 5 times further
@@ -670,8 +674,8 @@ mod cuda {
         },
         ops::{attention::KvFormat, spec::VERIFY_ROWS},
         qwen4::{
-            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, Qwen4Dflash2Weights, Qwen4Model,
-            Qwen4Weights,
+            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, Qwen4Abliteration,
+            Qwen4Dflash2Weights, Qwen4Model, Qwen4Weights,
         },
         spec::{
             DiskLoaded, DiskTierConfig, DraftSource, Drafts, HOST_CHUNK_POSITIONS, PrefixTier,
@@ -887,6 +891,10 @@ mod cuda {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads Qwen 4 weights, optional drafter/abliteration, sizes capacity, and warms graphs"
+    )]
     fn load_qwen4(options: &Options) -> anyhow::Result<(Qwen4Model, usize)> {
         let t0 = Instant::now();
         let gpu = Gpu::new(0)?;
@@ -951,10 +959,26 @@ mod cuda {
             .capacity
             .map_or_else(|| max_affordable.min(131_072), |c| c.min(max_affordable));
         let capacity = target_cap.clamp(2048, config.max_position_embeddings);
+        let abliteration = if let Some(path) = &options.abliterate {
+            Some(Qwen4Abliteration::load(
+                gpu.stream(),
+                path,
+                &config,
+                options.abliterate_scale,
+            )?)
+        } else {
+            None
+        };
         let mut model = Qwen4Model::new(&gpu, config, weights, capacity)?;
         if let Some(dfw) = dflash_weights {
             let causal = dfw.is_causal;
             model.attach_dflash2(&gpu, dfw, causal)?;
+        }
+        if let Some(edit) = abliteration {
+            let active = edit.active_layers;
+            let sc = edit.scale;
+            model.attach_abliteration(Some(edit))?;
+            log!("attached Qwen4 abliteration edit ({active} layers, scale={sc:.3})");
         }
         // Warm up dense decode (and DFlash 2 or MTP draft + verify) CUDA graphs once before serving.
         let tok = model.prefill(&[1])?;
@@ -978,8 +1002,13 @@ mod cuda {
         } else {
             ""
         };
+        let ablit_tag = if model.has_abliteration() {
+            " + abliterate"
+        } else {
+            ""
+        };
         log!(
-            "loaded Qwen4-35B-A3B [{}]{draft_tag} in {:.1} s: capacity {capacity} tokens, {}/{} GiB VRAM free",
+            "loaded Qwen4-35B-A3B [{}]{draft_tag}{ablit_tag} in {:.1} s: capacity {capacity} tokens, {}/{} GiB VRAM free",
             model.format_label(),
             t0.elapsed().as_secs_f64(),
             gib(after.free),

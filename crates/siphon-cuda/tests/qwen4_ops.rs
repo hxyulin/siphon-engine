@@ -2690,3 +2690,77 @@ fn fused_hc_inject_norm_up_mix_and_warp_router_match_unfused() -> anyhow::Result
 
     Ok(())
 }
+
+#[test]
+fn project_out_basis_matches_cpu() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let s = gpu.stream();
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let mut rng = 0xAB11_7E4Au64;
+
+    // Test both the vectorized hidden=2048 fast path and the general fallback (hidden=192),
+    // with rows=1 and rows=8, rank=2 (orthonormal) and rank=4 (non-orthonormal).
+    for &(rows, hidden, rank, strength, orthonormal) in &[
+        (1usize, 2048usize, 2usize, 1.5f32, true),
+        (8usize, 2048usize, 4usize, 1.0f32, false),
+        (5usize, 192usize, 3usize, 1.5f32, false),
+    ] {
+        let y_orig = bf16_vec(rows * hidden, &mut rng, 1.5);
+        // Build `[rank, hidden]` F32 basis.
+        let mut basis = vec![0.0f32; rank * hidden];
+        for r in 0..rank {
+            for d in 0..hidden {
+                basis[r * hidden + d] = lcg(&mut rng);
+            }
+            if orthonormal {
+                for prev in 0..r {
+                    let dot: f32 = (0..hidden)
+                        .map(|d| basis[r * hidden + d] * basis[prev * hidden + d])
+                        .sum();
+                    for d in 0..hidden {
+                        basis[r * hidden + d] -= dot * basis[prev * hidden + d];
+                    }
+                }
+            }
+            let norm = (0..hidden)
+                .map(|d| basis[r * hidden + d] * basis[r * hidden + d])
+                .sum::<f32>()
+                .sqrt();
+            for d in 0..hidden {
+                basis[r * hidden + d] /= norm;
+            }
+        }
+
+        let mut y_d = s.clone_htod(&y_orig)?;
+        let basis_d = s.clone_htod(&basis)?;
+        ops.project_out_basis(s, &mut y_d, &basis_d, rows, hidden, rank, strength)?;
+        let y_gpu = s.clone_dtoh(&y_d)?;
+
+        // CPU reference: y' = y - strength * sum_r (b_r . y) * b_r (all dots against original y).
+        let mut y_cpu = vec![bf16::ZERO; rows * hidden];
+        for row in 0..rows {
+            let y_row = &y_orig[row * hidden..(row + 1) * hidden];
+            let mut dots = vec![0.0f32; rank];
+            for r in 0..rank {
+                dots[r] = (0..hidden)
+                    .map(|d| y_row[d].to_f32() * basis[r * hidden + d])
+                    .sum();
+            }
+            for d in 0..hidden {
+                let mut v = y_row[d].to_f32();
+                for r in 0..rank {
+                    v -= strength * dots[r] * basis[r * hidden + d];
+                }
+                y_cpu[row * hidden + d] = bf16::from_f32(v);
+            }
+        }
+
+        let diff = max_abs_diff(&y_gpu, &y_cpu);
+        assert!(
+            diff <= 2e-2,
+            "project_out_basis(rows={rows}, hidden={hidden}, rank={rank}, orth={orthonormal}) max diff {diff}"
+        );
+    }
+
+    Ok(())
+}

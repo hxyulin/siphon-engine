@@ -4003,3 +4003,95 @@ extern "C" __global__ void qwen4_dflash2_attention(
     }
     pdl_trigger();
 }
+
+// In-place output-space directional projection (abliteration):
+//   y[row] <- y[row] - strength * sum_{r=0..rank-1} (b_r . y[row]) * b_r
+// where `y` is `[rows, hidden]` BF16 and `basis` is `[rank, hidden]` F32 (row-major).
+// Computing every dot product against the original `y[row]` guarantees exact
+// `y - s * B (B^T y)` even if `B` is not strictly orthonormal.
+// Grid: (rows, 1, 1), Block: 256.
+extern "C" __global__ void qwen4_project_out_basis(__nv_bfloat16* __restrict__ y,
+                                                   const float* __restrict__ basis, int rows,
+                                                   int hidden, int rank, float strength) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows || rank <= 0 || strength == 0.0f) {
+        pdl_trigger();
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ float smem[8];
+
+    if (hidden == 2048) {
+        uint4* y_v4 = reinterpret_cast<uint4*>(y + static_cast<uint64_t>(row) * 2048);
+        const uint4 y_raw = y_v4[tid];
+        const float orig[8] = {
+            bf16_lo(y_raw.x), bf16_hi(y_raw.x), bf16_lo(y_raw.y), bf16_hi(y_raw.y),
+            bf16_lo(y_raw.z), bf16_hi(y_raw.z), bf16_lo(y_raw.w), bf16_hi(y_raw.w),
+        };
+        float acc[8] = {orig[0], orig[1], orig[2], orig[3], orig[4], orig[5], orig[6], orig[7]};
+
+        for (int r = 0; r < rank; ++r) {
+            const float4* b_v4 =
+                reinterpret_cast<const float4*>(basis + static_cast<uint64_t>(r) * 2048);
+            const float4 b0 = b_v4[tid * 2];
+            const float4 b1 = b_v4[tid * 2 + 1];
+            float partial = orig[0] * b0.x;
+            partial = fmaf(orig[1], b0.y, partial);
+            partial = fmaf(orig[2], b0.z, partial);
+            partial = fmaf(orig[3], b0.w, partial);
+            partial = fmaf(orig[4], b1.x, partial);
+            partial = fmaf(orig[5], b1.y, partial);
+            partial = fmaf(orig[6], b1.z, partial);
+            partial = fmaf(orig[7], b1.w, partial);
+            const float dot = block_sum_256(partial, smem);
+            __syncthreads();
+            const float coeff = -strength * dot;
+            acc[0] = fmaf(coeff, b0.x, acc[0]);
+            acc[1] = fmaf(coeff, b0.y, acc[1]);
+            acc[2] = fmaf(coeff, b0.z, acc[2]);
+            acc[3] = fmaf(coeff, b0.w, acc[3]);
+            acc[4] = fmaf(coeff, b1.x, acc[4]);
+            acc[5] = fmaf(coeff, b1.y, acc[5]);
+            acc[6] = fmaf(coeff, b1.z, acc[6]);
+            acc[7] = fmaf(coeff, b1.w, acc[7]);
+        }
+
+        auto pack2 = [](float a, float b) -> uint32_t {
+            const __nv_bfloat162 p = __floats2bfloat162_rn(a, b);
+            return *reinterpret_cast<const uint32_t*>(&p);
+        };
+        uint4 out_v4;
+        out_v4.x = pack2(acc[0], acc[1]);
+        out_v4.y = pack2(acc[2], acc[3]);
+        out_v4.z = pack2(acc[4], acc[5]);
+        out_v4.w = pack2(acc[6], acc[7]);
+        y_v4[tid] = out_v4;
+        pdl_trigger();
+        return;
+    }
+
+    // General fallback for arbitrary hidden sizes (rank <= 32).
+    __shared__ float s_coeffs[32];
+    __nv_bfloat16* y_row = y + static_cast<uint64_t>(row) * hidden;
+    const int capped_rank = rank < 32 ? rank : 32;
+    for (int r = 0; r < capped_rank; ++r) {
+        const float* b_row = basis + static_cast<uint64_t>(r) * hidden;
+        float partial = 0.0f;
+        for (int d = tid; d < hidden; d += 256) {
+            partial = fmaf(bf16_to_f32(y_row[d]), b_row[d], partial);
+        }
+        const float dot = block_sum_256(partial, smem);
+        if (tid == 0) {
+            s_coeffs[r] = -strength * dot;
+        }
+        __syncthreads();
+    }
+    for (int d = tid; d < hidden; d += 256) {
+        float val = bf16_to_f32(y_row[d]);
+        for (int r = 0; r < capped_rank; ++r) {
+            val = fmaf(s_coeffs[r], basis[static_cast<uint64_t>(r) * hidden + d], val);
+        }
+        y_row[d] = f32_to_bf16(val);
+    }
+    pdl_trigger();
+}

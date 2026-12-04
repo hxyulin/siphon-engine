@@ -25,8 +25,8 @@ mod linux {
         Gpu,
         ops::{qwen4::Qwen4Ops, sample::Sampling},
         qwen4::{
-            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, Qwen4Dflash2Weights,
-            Qwen4Model, Qwen4Weights,
+            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, Qwen4Abliteration,
+            Qwen4Dflash2Weights, Qwen4Model, Qwen4Weights,
         },
     };
 
@@ -60,6 +60,7 @@ mod linux {
                 "usage: qwen4 <model-dir> [--tokens 1,2,3 | --tokens-file <path>] [--steps 64] \
                  [--capacity 4096] [--fp8-dense] [--mtp | --no-mtp] [--mtp-steps 2] \
                  [--dflash <dir>] [--dflash-steps 7] [--dflash-causal] \
+                 [--abliterate <edit.safetensors>] [--abliterate-scale 1.0] \
                  [--check-parity] [--dump-logits <path>] [--eval-ppl] \
                  [--save-ref-logprobs <path>] [--compare-ref-logprobs <path>] [--json-out <path>]"
             );
@@ -79,6 +80,8 @@ mod linux {
         let mut dflash_dir: Option<PathBuf> = None;
         let mut dflash_steps: usize = DEFAULT_QWEN4_DFLASH2_DRAFT;
         let mut dflash_causal: Option<bool> = None;
+        let mut abliterate_path: Option<PathBuf> = None;
+        let mut abliterate_scale: f32 = 1.0;
         let mut check_parity = false;
         let mut eval_ppl = false;
         let mut save_ref_logprobs: Option<PathBuf> = None;
@@ -151,6 +154,18 @@ mod linux {
                 }
                 "--dflash-bidir" => {
                     dflash_causal = Some(false);
+                }
+                "--abliterate" => {
+                    abliterate_path = Some(PathBuf::from(
+                        args.next()
+                            .context("--abliterate requires a path to edit.safetensors")?,
+                    ));
+                }
+                "--abliterate-scale" => {
+                    abliterate_scale = args
+                        .next()
+                        .context("--abliterate-scale requires a float")?
+                        .parse()?;
                 }
                 "--check-parity" => {
                     check_parity = true;
@@ -248,9 +263,26 @@ mod linux {
             mem.pool_used as f64 / (1024.0 * 1024.0 * 1024.0),
         );
 
+        let abliteration = if let Some(path) = &abliterate_path {
+            Some(Qwen4Abliteration::load(
+                gpu.stream(),
+                path,
+                &config,
+                abliterate_scale,
+            )?)
+        } else {
+            None
+        };
         let mut model = Qwen4Model::new(&gpu, config, weights, capacity)?;
         if let Some(dfw) = dflash_weights {
             model.attach_dflash2(&gpu, dfw, resolved_dflash_causal)?;
+        }
+        if let Some(edit) = abliteration {
+            let active = edit.active_layers;
+            let kb = edit.device_bytes() as f64 / 1024.0;
+            let sc = edit.scale;
+            model.attach_abliteration(Some(edit))?;
+            eprintln!("attached abliteration edit: {active} layers, scale={sc:.3} ({kb:.1} KiB)");
         }
         let mem2 = gpu.memory()?;
         eprintln!(

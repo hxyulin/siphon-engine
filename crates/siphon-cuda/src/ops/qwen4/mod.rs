@@ -140,6 +140,7 @@ pub struct Qwen4Ops {
     experts_gate_up_nvfp4_grouped: CudaFunction,
     experts_down_nvfp4_grouped: CudaFunction,
     experts_combine_shared: CudaFunction,
+    project_out_basis: CudaFunction,
 }
 
 impl Qwen4Ops {
@@ -245,6 +246,7 @@ impl Qwen4Ops {
             experts_gate_up_nvfp4_grouped,
             experts_down_nvfp4_grouped,
             experts_combine_shared: get_exp("qwen4_experts_combine_shared")?,
+            project_out_basis: get("qwen4_project_out_basis")?,
         })
     }
 
@@ -3225,6 +3227,65 @@ impl Qwen4Ops {
                 .arg(&rows_i)
                 .arg(&tk_i)
                 .arg(&hidden_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// In-place rank-`k` output-space directional projection:
+    /// `y[row] <- y[row] - strength * B (B^T y[row])`.
+    ///
+    /// `y` is `[rows, hidden]` BF16 and `basis` is `[rank, hidden]` F32 (row-major).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if dimensions are inconsistent, `rank > 32`, or the launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn project_out_basis(
+        &self,
+        stream: &Arc<CudaStream>,
+        y: &mut impl DeviceOut<bf16>,
+        basis: &impl DeviceIn<f32>,
+        rows: usize,
+        hidden: usize,
+        rank: usize,
+        strength: f32,
+    ) -> anyhow::Result<()> {
+        if rows == 0 || rank == 0 || strength == 0.0 {
+            return Ok(());
+        }
+        let mut y = y.view_mut();
+        let basis = basis.view();
+        ensure!(
+            rank <= 32,
+            "project_out_basis supports rank <= 32, got {rank}"
+        );
+        ensure!(
+            y.len() >= rows * hidden && basis.len() == rank * hidden,
+            "project_out_basis shape mismatch: y={} basis={} rows={rows} hidden={hidden} rank={rank}",
+            y.len(),
+            basis.len()
+        );
+        let rows_i = i32::try_from(rows)?;
+        let hidden_i = i32::try_from(hidden)?;
+        let rank_i = i32::try_from(rank)?;
+        // SAFETY: buffer lengths and rank bounds validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.project_out_basis)
+                .arg(&mut y)
+                .arg(&basis)
+                .arg(&rows_i)
+                .arg(&hidden_i)
+                .arg(&rank_i)
+                .arg(&strength)
                 .launch(LaunchConfig {
                     grid_dim: (u32::try_from(rows)?, 1, 1),
                     block_dim: (BLOCK_256, 1, 1),
