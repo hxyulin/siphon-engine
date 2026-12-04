@@ -1084,7 +1084,10 @@ impl LinearFp8 {
                 GEMM_SMALL_THREADS,
                 family.narrow_shared,
             )
-        } else if m > GEMM_SMALL_TILE && tiles_128 >= self.sms {
+        } else if m > GEMM_SMALL_TILE
+            && (tiles_128 >= self.sms
+                || (!cfg!(sm89) && allow_tma && tiles_128 * 4 >= self.sms * 3))
+        {
             let sms = self.sms.max(1);
             let tiles_med = m.div_ceil(GEMM_MED_M) * n_tiles_128;
             let eff_128 = tiles_128 as f64 / (tiles_128.div_ceil(sms) * sms) as f64;
@@ -1137,11 +1140,11 @@ impl LinearFp8 {
             let n_tiles_64: usize = ns.iter().map(|&n| n.div_ceil(GEMM_SMALL_TILE)).sum();
             let tiles_64 = m.div_ceil(GEMM_SMALL_TILE) * n_tiles_64;
             // `64x64` drops to 1 CTA/SM (50.9 KiB SMEM) and has no split-K. Very low-tile
-            // projections (`tiles_64 <= 48`, e.g. `message_gate_down` in batched verify and
-            // small-chunk prefill) leave most SMs idle on both Ada and Blackwell; `64x32` +
-            // split-K (38 KiB SMEM, 2 CTAs/SM) increases active CTAs by 6-12x without doubling
-            // `x` loads on wide-N projections (`W_o`, QKV, DFlash 2 `O`/`Down`).
-            if tiles_64 <= 48 {
+            // projections (`tiles_64 <= 64`, e.g. `message_gate_down` in batched verify and
+            // `hc.down` in 1024-tok prefill) leave most SMs idle on both Ada and Blackwell;
+            // `64x32` + split-K (38 KiB SMEM, 2 CTAs/SM) increases active CTAs by 4-12x without
+            // doubling `x` loads on wide-N projections (`W_o`, QKV, DFlash 2 `O`/`Down`).
+            if tiles_64 <= 64 {
                 GemmTile::std(
                     &family.narrow,
                     GEMM_NARROW_M,

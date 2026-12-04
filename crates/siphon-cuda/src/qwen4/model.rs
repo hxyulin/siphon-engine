@@ -20,7 +20,7 @@ use crate::{
         linear::{Gemm, Gemv, Linear, Start},
         linear_fp8::{Fp8RawGemm, Fp8Rows, LinearFp8},
         linear_rows::{LinearRows, RowsProduct},
-        qwen4::{QsaHostStage, Qwen4ExpertGroupScratch, Qwen4Ops},
+        qwen4::{QsaHostStage, QsaSplitScratch, Qwen4ExpertGroupScratch, Qwen4Ops},
         sample::{Sample, SampleBuffers, Sampling},
     },
     qwen4::{
@@ -321,6 +321,7 @@ impl QsaKvCache {
         gate: &impl DeviceIn<bf16>,
         selected_groups: &CudaSlice<i32>,
         host_stage: Option<&mut QsaHostStage>,
+        split_scratch: Option<&mut QsaSplitScratch>,
         attn_out: &mut impl DeviceOut<bf16>,
         start_pos_ptr: &CudaSlice<i32>,
         start_pos_hint: Option<usize>,
@@ -345,22 +346,47 @@ impl QsaKvCache {
                 num_kv_heads,
                 group_budget,
             ),
-            Self::Fp8Gpu { k_q, k_s, v_q, v_s } => ops.qsa_attention_fp8(
-                stream,
-                q,
-                gate,
-                k_q,
-                k_s,
-                v_q,
-                v_s,
-                selected_groups,
-                attn_out,
-                start_pos_ptr,
-                rows,
-                num_q_heads,
-                num_kv_heads,
-                group_budget,
-            ),
+            Self::Fp8Gpu { k_q, k_s, v_q, v_s } => {
+                if let Some(split) = split_scratch
+                    && rows <= MAX_QWEN4_VERIFY
+                    && num_q_heads == num_kv_heads * 8
+                {
+                    ops.qsa_attention_fp8_split(
+                        stream,
+                        q,
+                        gate,
+                        k_q,
+                        k_s,
+                        v_q,
+                        v_s,
+                        selected_groups,
+                        split,
+                        attn_out,
+                        start_pos_ptr,
+                        rows,
+                        num_q_heads,
+                        num_kv_heads,
+                        group_budget,
+                    )
+                } else {
+                    ops.qsa_attention_fp8(
+                        stream,
+                        q,
+                        gate,
+                        k_q,
+                        k_s,
+                        v_q,
+                        v_s,
+                        selected_groups,
+                        attn_out,
+                        start_pos_ptr,
+                        rows,
+                        num_q_heads,
+                        num_kv_heads,
+                        group_budget,
+                    )
+                }
+            }
             Self::Fp8Host { k_q, k_s, v_q, v_s } => {
                 if let Some(stage) = host_stage {
                     ops.qsa_attention_fp8_host_staged(
@@ -615,6 +641,7 @@ struct Scratch {
     selected_groups: CudaSlice<i32>,
     idx_scores: CudaSlice<f32>,
     qsa_host_stage: Option<QsaHostStage>,
+    qsa_split: Option<QsaSplitScratch>,
     ple_embed: CudaSlice<bf16>,
     ple_val: CudaSlice<bf16>,
     // MoE scratch
@@ -689,6 +716,16 @@ impl Scratch {
                     cfg.head_dim,
                     max_chunk,
                     max_groups,
+                )?)
+            } else {
+                None
+            },
+            qsa_split: if kv_mode == Qwen4KvMode::Fp8 {
+                Some(QsaSplitScratch::new(
+                    stream,
+                    MAX_QWEN4_VERIFY,
+                    cfg.num_attention_heads,
+                    cfg.head_dim,
                 )?)
             } else {
                 None
@@ -1400,14 +1437,9 @@ impl Qwen4Model {
             ple_states.push(ple);
         }
 
-        let chunk_cap = if kv_mode == Qwen4KvMode::Fp8Host || capacity <= 65_536 {
-            DEFAULT_QWEN4_CHUNK
-        } else if capacity > 131_072 {
-            256
-        } else {
-            512
-        };
-        let max_chunk = chunk_cap.min(capacity).max(MAX_QWEN4_VERIFY);
+        // `Scratch::idx_scores` is tiled to `IDX_SCORE_TILE` (64) rows regardless of `max_chunk`,
+        // so all KV modes and capacities safely use the full 1024-token prefill chunk.
+        let max_chunk = DEFAULT_QWEN4_CHUNK.min(capacity).max(MAX_QWEN4_VERIFY);
         let fp8_scratch_vals = if weights.has_fp8_dense() {
             max_chunk * config.hidden_size * 5
         } else {
@@ -2910,6 +2942,7 @@ impl Qwen4Model {
             &self.scratch.core_or_gate.slice(..rows * q_dim),
             &self.scratch.selected_groups,
             self.scratch.qsa_host_stage.as_mut(),
+            self.scratch.qsa_split.as_mut(),
             &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
             &mtp.pos_dev,
             None,
@@ -3652,6 +3685,7 @@ impl Qwen4Model {
                         &self.scratch.core_or_gate.slice(..rows * q_dim),
                         &self.scratch.selected_groups,
                         self.scratch.qsa_host_stage.as_mut(),
+                        self.scratch.qsa_split.as_mut(),
                         &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
                         &self.scratch.pos_dev,
                         None,
@@ -4229,6 +4263,7 @@ impl Qwen4Model {
                         &self.scratch.core_or_gate.slice(..rows * q_dim),
                         &self.scratch.selected_groups,
                         self.scratch.qsa_host_stage.as_mut(),
+                        self.scratch.qsa_split.as_mut(),
                         &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
                         &self.scratch.pos_dev,
                         (rows > 8).then_some(self.pos),

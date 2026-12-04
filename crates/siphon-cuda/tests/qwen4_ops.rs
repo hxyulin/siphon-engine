@@ -18,7 +18,7 @@ use siphon_cuda::{
     Gpu, HostMapped,
     ops::{
         linear::{Gemm, Linear},
-        qwen4::{QsaHostStage, Qwen4ExpertGroupScratch, Qwen4Ops},
+        qwen4::{QsaHostStage, QsaSplitScratch, Qwen4ExpertGroupScratch, Qwen4Ops},
     },
 };
 
@@ -3208,6 +3208,60 @@ fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> 
         diff_dec <= 2e-2,
         "SMEM-dedup decode staged FP8 max diff vs GQA-8 too high: {diff_dec}"
     );
+
+    // 2e. Direct GPU split-KV GQA-8 decode/verify check: verifies accuracy vs GQA-8 and
+    // 100% bit-exact row invariance (`rows = 1` vs `rows = 4`) across sparse tail positions.
+    let mut split_scratch = QsaSplitScratch::new(s, 8, num_q_heads, head_dim)?;
+    let mut out_split4_d = s.alloc_zeros::<bf16>(tail4_rows * q_dim)?;
+    ops.qsa_attention_fp8_split(
+        s,
+        &q_fp8_d.slice(tail4_start * q_dim..seq_len * q_dim),
+        &gate_fp8_d.slice(tail4_start * q_dim..seq_len * q_dim),
+        &k_q_gpu,
+        &k_s_gpu,
+        &v_q_gpu,
+        &v_s_gpu,
+        &sel_d.slice(tail4_start * group_budget..seq_len * group_budget),
+        &mut split_scratch,
+        &mut out_split4_d,
+        &tail4_pos_d,
+        tail4_rows,
+        num_q_heads,
+        num_kv_heads,
+        group_budget,
+    )?;
+    let out_split4 = s.clone_dtoh(&out_split4_d)?;
+    assert_eq!(
+        out_split4, out_tail4,
+        "Direct GPU split-KV GQA-8 must be bit-exact with staged split-KV GQA-8"
+    );
+    let mut out_split1_d = s.alloc_zeros::<bf16>(q_dim)?;
+    for r in 0..tail4_rows {
+        let r_pos_d = s.clone_htod(&[i32::try_from(tail4_start + r)?])?;
+        ops.qsa_attention_fp8_split(
+            s,
+            &q_fp8_d.slice((tail4_start + r) * q_dim..(tail4_start + r + 1) * q_dim),
+            &gate_fp8_d.slice((tail4_start + r) * q_dim..(tail4_start + r + 1) * q_dim),
+            &k_q_gpu,
+            &k_s_gpu,
+            &v_q_gpu,
+            &v_s_gpu,
+            &sel_d.slice((tail4_start + r) * group_budget..(tail4_start + r + 1) * group_budget),
+            &mut split_scratch,
+            &mut out_split1_d,
+            &r_pos_d,
+            1,
+            num_q_heads,
+            num_kv_heads,
+            group_budget,
+        )?;
+        let out_split1 = s.clone_dtoh(&out_split1_d)?;
+        assert_eq!(
+            out_split1,
+            &out_split4[r * q_dim..(r + 1) * q_dim],
+            "split-KV GQA-8 row invariance failed at row {r}"
+        );
+    }
 
     let diff = max_abs_diff(&out_bf16, &out_fp8_gpu);
     assert!(

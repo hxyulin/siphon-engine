@@ -62,6 +62,7 @@ READ_ONLY = {
                           "gain_scale", "down_scale") for i in range(3)),
 }
 READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
+    "qwen4_hc_down_fp8_rows": {"down_q", "down_s", "inject_w"},
     # The FP8 gate's down projection weights; `down` there is the output.
     "message_gate_step_fp8_2304": {"down0", "down1", "down2"},
     # The draft's FP8 copy of the fold, its row scales and error bounds, made at load.

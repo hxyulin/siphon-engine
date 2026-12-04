@@ -904,9 +904,9 @@ mod cuda {
         let dflash_dir = (!options.fallback)
             .then_some(options.drafter.as_deref())
             .flatten();
-        // With DFlash 2 (W=8 verify), keeping dense layers in BF16 uses Tensor Cores and avoids
-        // FP8 acceptance/KL loss (~+30% faster AND lower KL AND ~1 GiB less VRAM).
-        let use_fp8 = dflash_dir.is_none() && formats(options)?.0 == WeightFormat::Fp8;
+        // Dense FP8 quantizes weights in-place (dropping BF16 immediately for -2.37 GiB VRAM),
+        // uses FP8 LinearRows / native FP8 Tensor Cores, and preserves DFlash 2 acceptance/PPL.
+        let use_fp8 = formats(options)?.0 == WeightFormat::Fp8;
         let want_mtp = !options.fallback
             && dflash_dir.is_none()
             && !options.draft.eq_ignore_ascii_case("off")
@@ -954,13 +954,9 @@ mod cuda {
         };
         let avail = mem.free.saturating_sub(margin + scratch_reserve);
         // Each QSA layer (plus MTP layer 0 when loaded) stores K+V (on GPU or HostMapped) plus
-        // GPU compressed indexer keys, and `Scratch::idx_scores` adds `max_chunk` bytes/pos.
+        // GPU compressed indexer keys, and tiled `Scratch::idx_scores` adds `64` bytes/pos.
         let qsa_layers = config.num_full_attention_layers() + usize::from(has_mtp);
-        let idx_score_per_pos = if kv_mode == Qwen4KvMode::Fp8Host {
-            256
-        } else {
-            512
-        };
+        let idx_score_per_pos = 64;
         let bytes_per_pos =
             qsa_layers * kv_mode.vram_bytes_per_pos_per_layer(&config) + idx_score_per_pos;
         let max_affordable = avail / bytes_per_pos.max(1);
