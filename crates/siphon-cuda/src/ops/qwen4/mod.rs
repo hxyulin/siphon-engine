@@ -15,11 +15,59 @@ use crate::{
     ops::set_max_dynamic_smem,
 };
 
+const BLOCK_1024: u32 = 1024;
 const BLOCK_256: u32 = 256;
 const BLOCK_128: u32 = 128;
 const GROUP_TILE_T: usize = 64;
 const GROUP_FP8_SMEM: usize = 3 * (128 * 64 + 64 * 64 * 2); // 49_152 B
 const GROUP_NVFP4_SMEM: usize = 3 * (128 * 32 + 64 * 64 * 2) + 2 * (128 * 8); // 38_912 B
+
+/// Reusable ~17 MiB GPU staging buffer for `HostMapped` FP8-g32 QSA KV caches.
+///
+/// Because UVA system memory bypasses GPU L2, staging the active selected groups (at most
+/// `8 * 512 = 4096` groups = `16,384` tokens, typically `~550–700` unique groups) once into GPU
+/// VRAM lets all 16 GQA query heads and verify rows hit GPU L2 instead of multiplying PCIe reads
+/// by 64×–2048×.
+#[derive(Debug)]
+pub struct QsaHostStage {
+    k_q: CudaSlice<u8>,
+    k_s: CudaSlice<bf16>,
+    v_q: CudaSlice<u8>,
+    v_s: CudaSlice<bf16>,
+    unique_groups: CudaSlice<i32>,
+    remapped_sel: CudaSlice<i32>,
+    num_unique_dev: CudaSlice<i32>,
+}
+
+impl QsaHostStage {
+    /// Maximum unique groups staged per 8-row tile (`8 * 512`).
+    const MAX_STAGE_GROUPS: usize = 4096;
+    /// Maximum tokens in the staging buffer (`4096 * 4` group tokens + `16` tail tokens).
+    const MAX_STAGE_TOKENS: usize = Self::MAX_STAGE_GROUPS * 4 + 16;
+
+    /// Allocates the shared QSA host-KV staging buffer on `stream` (~17 MiB VRAM).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA allocation fails.
+    pub fn new(
+        stream: &Arc<CudaStream>,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> anyhow::Result<Self> {
+        let kv_dim = num_kv_heads * head_dim;
+        let scale_dim = num_kv_heads * (head_dim / 32);
+        Ok(Self {
+            k_q: stream.alloc_zeros::<u8>(Self::MAX_STAGE_TOKENS * kv_dim)?,
+            k_s: stream.alloc_zeros::<bf16>(Self::MAX_STAGE_TOKENS * scale_dim)?,
+            v_q: stream.alloc_zeros::<u8>(Self::MAX_STAGE_TOKENS * kv_dim)?,
+            v_s: stream.alloc_zeros::<bf16>(Self::MAX_STAGE_TOKENS * scale_dim)?,
+            unique_groups: stream.alloc_zeros::<i32>(Self::MAX_STAGE_GROUPS)?,
+            remapped_sel: stream.alloc_zeros::<i32>(Self::MAX_STAGE_GROUPS)?,
+            num_unique_dev: stream.alloc_zeros::<i32>(1)?,
+        })
+    }
+}
 
 /// Reusable device scratch buffers for expert-grouped Tensor Core MoE execution.
 #[derive(Debug)]
@@ -94,13 +142,19 @@ pub struct Qwen4Ops {
     gdn_recurrence_verify: CudaFunction,
     rms_norm_gated: CudaFunction,
     qsa_prep_kv: CudaFunction,
+    qsa_prep_kv_fp8: CudaFunction,
     qsa_indexer_prep_q: CudaFunction,
     qsa_indexer_update_k: CudaFunction,
     qsa_indexer_update_k_groups: CudaFunction,
     qsa_indexer_update_tail: CudaFunction,
     qsa_indexer_update_k_verify: CudaFunction,
-    qsa_indexer_select: CudaFunction,
+    qsa_indexer_score: CudaFunction,
+    qsa_indexer_topk: CudaFunction,
     qsa_attention: CudaFunction,
+    qsa_attention_fp8: CudaFunction,
+    qsa_stage_dedup_groups: CudaFunction,
+    qsa_stage_kv_fp8: CudaFunction,
+    qsa_attention_fp8_staged: CudaFunction,
     moe_router: CudaFunction,
     moe_router_256: CudaFunction,
     swiglu: CudaFunction,
@@ -198,13 +252,19 @@ impl Qwen4Ops {
             gdn_recurrence_verify: get("qwen4_gdn_recurrence_verify")?,
             rms_norm_gated: get("qwen4_rms_norm_gated")?,
             qsa_prep_kv: get("qwen4_qsa_prep_kv")?,
+            qsa_prep_kv_fp8: get("qwen4_qsa_prep_kv_fp8")?,
             qsa_indexer_prep_q: get("qwen4_qsa_indexer_prep_q")?,
             qsa_indexer_update_k: get("qwen4_qsa_indexer_update_k")?,
             qsa_indexer_update_k_groups: get("qwen4_qsa_indexer_update_k_groups")?,
             qsa_indexer_update_tail: get("qwen4_qsa_indexer_update_tail")?,
             qsa_indexer_update_k_verify: get("qwen4_qsa_indexer_update_k_verify")?,
-            qsa_indexer_select: get("qwen4_qsa_indexer_select")?,
+            qsa_indexer_score: get("qwen4_qsa_indexer_score")?,
+            qsa_indexer_topk: get("qwen4_qsa_indexer_topk")?,
             qsa_attention: get("qwen4_qsa_attention")?,
+            qsa_attention_fp8: get("qwen4_qsa_attention_fp8")?,
+            qsa_stage_dedup_groups: get("qwen4_qsa_stage_dedup_groups")?,
+            qsa_stage_kv_fp8: get("qwen4_qsa_stage_kv_fp8")?,
+            qsa_attention_fp8_staged: get("qwen4_qsa_attention_fp8_staged")?,
             moe_router: get("qwen4_moe_router")?,
             moe_router_256: get("qwen4_moe_router_256")?,
             swiglu: get("qwen4_swiglu")?,
@@ -1012,8 +1072,6 @@ impl Qwen4Ops {
     ) -> anyhow::Result<()> {
         let idx_qk = idx_qk.view();
         let rows_i = i32::try_from(rows)?;
-        let gb_i = i32::try_from(group_budget)?;
-        let mg_i = i32::try_from(max_groups)?;
         // SAFETY: buffers sized for `rows` and `max_groups`.
         unsafe {
             stream
@@ -1076,22 +1134,145 @@ impl Qwen4Ops {
                     })?;
             }
             if run_select {
-                stream
-                    .launch_builder(&self.qsa_indexer_select)
-                    .arg(&*q_idx_out)
-                    .arg(&*k_comp_cache)
-                    .arg(selected_groups)
-                    .arg(score_scratch)
-                    .arg(start_pos_ptr)
-                    .arg(&rows_i)
-                    .arg(&gb_i)
-                    .arg(&mg_i)
-                    .launch(LaunchConfig {
-                        grid_dim: (u32::try_from(rows)?, 1, 1),
-                        block_dim: (BLOCK_256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
+                self.launch_qsa_indexer_select(
+                    stream,
+                    q_idx_out,
+                    k_comp_cache,
+                    selected_groups,
+                    score_scratch,
+                    start_pos_ptr,
+                    rows,
+                    group_budget,
+                    max_groups,
+                )?;
             }
+        }
+        Ok(())
+    }
+
+    /// Launches the 2-stage parallel QSA indexer scorer + 1024-thread radix top-k selector.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    fn launch_qsa_indexer_select(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_idx: &CudaSlice<bf16>,
+        k_comp_cache: &CudaSlice<bf16>,
+        selected_groups: &mut CudaSlice<i32>,
+        score_scratch: &mut CudaSlice<f32>,
+        start_pos_ptr: &CudaSlice<i32>,
+        rows: usize,
+        group_budget: usize,
+        max_groups: usize,
+    ) -> anyhow::Result<()> {
+        let rows_i = i32::try_from(rows)?;
+        let gb_i = i32::try_from(group_budget)?;
+        let mg_i = i32::try_from(max_groups)?;
+        let g_blocks = u32::try_from(max_groups.div_ceil(16).clamp(1, 1024))?;
+        let y_blocks = u32::try_from(rows.div_ceil(8))?;
+        // SAFETY: `score_scratch` holds `[rows, max_groups]`, `selected_groups` holds
+        // `[rows, group_budget]`, and `k_comp_cache` holds `[max_groups, 128]`.
+        unsafe {
+            stream
+                .launch_builder(&self.qsa_indexer_score)
+                .arg(q_idx)
+                .arg(k_comp_cache)
+                .arg(&mut *score_scratch)
+                .arg(start_pos_ptr)
+                .arg(&rows_i)
+                .arg(&gb_i)
+                .arg(&mg_i)
+                .launch(LaunchConfig {
+                    grid_dim: (g_blocks, y_blocks, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            stream
+                .launch_builder(&self.qsa_indexer_topk)
+                .arg(&*score_scratch)
+                .arg(selected_groups)
+                .arg(start_pos_ptr)
+                .arg(&rows_i)
+                .arg(&gb_i)
+                .arg(&mg_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, 1, 1),
+                    block_dim: (BLOCK_1024, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// QSA Q/gate split + QK norm + partial RoPE + per-32-element group FP8-E4M3 KV store.
+    ///
+    /// Works identically on GPU VRAM and [`crate::gpu::HostMapped`] pinned host RAM.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn qsa_prep_kv_fp8(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        k_quant: &mut CudaSlice<u8>,
+        k_scales: &mut CudaSlice<bf16>,
+        v_quant: &mut CudaSlice<u8>,
+        v_scales: &mut CudaSlice<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
+        let q_proj_out = q_proj_out.view();
+        let k_proj_out = k_proj_out.view();
+        let v_proj_out = v_proj_out.view();
+        let mut q_out = q_out.view_mut();
+        let mut gate_out = gate_out.view_mut();
+        let cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(rows)?,
+                u32::try_from(num_q_heads + num_kv_heads)?,
+                1,
+            ),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let rows_i = i32::try_from(rows)?;
+        let nq_i = i32::try_from(num_q_heads)?;
+        let nkv_i = i32::try_from(num_kv_heads)?;
+        // SAFETY: FP8 KV caches are sized for capacity >= pos + rows.
+        unsafe {
+            stream
+                .launch_builder(&self.qsa_prep_kv_fp8)
+                .arg(&q_proj_out)
+                .arg(&k_proj_out)
+                .arg(&v_proj_out)
+                .arg(q_norm_w)
+                .arg(k_norm_w)
+                .arg(&mut q_out)
+                .arg(&mut gate_out)
+                .arg(k_quant)
+                .arg(k_scales)
+                .arg(v_quant)
+                .arg(v_scales)
+                .arg(start_pos_ptr)
+                .arg(&rows_i)
+                .arg(&nq_i)
+                .arg(&nkv_i)
+                .arg(&eps)
+                .arg(&rope_theta)
+                .launch(cfg)?;
         }
         Ok(())
     }
@@ -1144,6 +1325,185 @@ impl Qwen4Ops {
                 .arg(&nkv_i)
                 .arg(&gb_i)
                 .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// QSA causal GQA + fused `* sigmoid(gate)` over per-32-element group FP8-E4M3 KV caches.
+    ///
+    /// Works identically on GPU VRAM and [`crate::gpu::HostMapped`] pinned host RAM.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn qsa_attention_fp8(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &impl DeviceIn<bf16>,
+        gate: &impl DeviceIn<bf16>,
+        k_quant: &CudaSlice<u8>,
+        k_scales: &CudaSlice<bf16>,
+        v_quant: &CudaSlice<u8>,
+        v_scales: &CudaSlice<bf16>,
+        selected_groups: &CudaSlice<i32>,
+        attn_out: &mut impl DeviceOut<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        group_budget: usize,
+    ) -> anyhow::Result<()> {
+        let q = q.view();
+        let gate = gate.view();
+        let mut attn_out = attn_out.view_mut();
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, u32::try_from(num_q_heads)?, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let rows_i = i32::try_from(rows)?;
+        let nq_i = i32::try_from(num_q_heads)?;
+        let nkv_i = i32::try_from(num_kv_heads)?;
+        let gb_i = i32::try_from(group_budget)?;
+        // SAFETY: FP8 KV caches are sized for capacity >= pos + rows.
+        unsafe {
+            stream
+                .launch_builder(&self.qsa_attention_fp8)
+                .arg(&q)
+                .arg(&gate)
+                .arg(k_quant)
+                .arg(k_scales)
+                .arg(v_quant)
+                .arg(v_scales)
+                .arg(selected_groups)
+                .arg(&mut attn_out)
+                .arg(start_pos_ptr)
+                .arg(&rows_i)
+                .arg(&nq_i)
+                .arg(&nkv_i)
+                .arg(&gb_i)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Staged GPU-L2 QSA attention for `HostMapped` FP8-g32 KV caches.
+    ///
+    /// Deduplicates the active selected groups into `stage` (once per tile of `<= 8` rows, or
+    /// once for the whole chunk when `dense_chunk` is true) so each selected KV token crosses PCIe
+    /// once instead of once per Q head × verify row. 100% CUDA-graph safe for `rows <= 8`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the staged QSA CUDA kernel arguments"
+    )]
+    pub fn qsa_attention_fp8_host_staged(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &impl DeviceIn<bf16>,
+        gate: &impl DeviceIn<bf16>,
+        k_quant_host: &CudaSlice<u8>,
+        k_scales_host: &CudaSlice<bf16>,
+        v_quant_host: &CudaSlice<u8>,
+        v_scales_host: &CudaSlice<bf16>,
+        selected_groups: &CudaSlice<i32>,
+        stage: &mut QsaHostStage,
+        attn_out: &mut impl DeviceOut<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        group_budget: usize,
+        dense_chunk: bool,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            num_kv_heads == 2 && group_budget <= 512,
+            "staged FP8 host KV requires num_kv_heads=2 and group_budget<=512"
+        );
+        let q_view = q.view();
+        let gate_view = gate.view();
+        let mut out_view = attn_out.view_mut();
+        let q_dim = num_q_heads * 256;
+        let nq_i = i32::try_from(num_q_heads)?;
+        let nkv_i = i32::try_from(num_kv_heads)?;
+        let gb_i = i32::try_from(group_budget)?;
+
+        let tile_size = if dense_chunk { rows } else { 8 };
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let tile = (rows - r0).min(tile_size);
+            let row_off_i = i32::try_from(r0)?;
+            let tile_i = i32::try_from(tile)?;
+            let q_slice = q_view.slice(r0 * q_dim..(r0 + tile) * q_dim);
+            let gate_slice = gate_view.slice(r0 * q_dim..(r0 + tile) * q_dim);
+            let sel_slice = selected_groups.slice(r0 * group_budget..(r0 + tile) * group_budget);
+            let mut out_slice = out_view.slice_mut(r0 * q_dim..(r0 + tile) * q_dim);
+
+            // SAFETY: `tile <= 8` in sparse mode guarantees `tile * group_budget <= 4096` fits in
+            // `QsaHostStage`; in dense mode `start_pos + rows <= 2048 << MAX_STAGE_TOKENS`.
+            unsafe {
+                if !dense_chunk {
+                    stream
+                        .launch_builder(&self.qsa_stage_dedup_groups)
+                        .arg(&sel_slice)
+                        .arg(&mut stage.unique_groups)
+                        .arg(&mut stage.remapped_sel)
+                        .arg(&mut stage.num_unique_dev)
+                        .arg(start_pos_ptr)
+                        .arg(&row_off_i)
+                        .arg(&tile_i)
+                        .arg(&gb_i)
+                        .launch(LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (BLOCK_256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
+                stream
+                    .launch_builder(&self.qsa_stage_kv_fp8)
+                    .arg(k_quant_host)
+                    .arg(k_scales_host)
+                    .arg(v_quant_host)
+                    .arg(v_scales_host)
+                    .arg(&mut stage.k_q)
+                    .arg(&mut stage.k_s)
+                    .arg(&mut stage.v_q)
+                    .arg(&mut stage.v_s)
+                    .arg(&stage.unique_groups)
+                    .arg(&stage.num_unique_dev)
+                    .arg(start_pos_ptr)
+                    .arg(&row_off_i)
+                    .arg(&tile_i)
+                    .arg(&gb_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (256, 1, 1),
+                        block_dim: (BLOCK_256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+                stream
+                    .launch_builder(&self.qsa_attention_fp8_staged)
+                    .arg(&q_slice)
+                    .arg(&gate_slice)
+                    .arg(&stage.k_q)
+                    .arg(&stage.k_s)
+                    .arg(&stage.v_q)
+                    .arg(&stage.v_s)
+                    .arg(&sel_slice)
+                    .arg(&stage.remapped_sel)
+                    .arg(&stage.num_unique_dev)
+                    .arg(&mut out_slice)
+                    .arg(start_pos_ptr)
+                    .arg(&row_off_i)
+                    .arg(&tile_i)
+                    .arg(&nq_i)
+                    .arg(&nkv_i)
+                    .arg(&gb_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(tile)?, u32::try_from(num_q_heads)?, 1),
+                        block_dim: (BLOCK_256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+            r0 += tile;
         }
         Ok(())
     }
@@ -2019,8 +2379,6 @@ impl Qwen4Ops {
     ) -> anyhow::Result<()> {
         let idx_qk = idx_qk.view();
         let rows_i = i32::try_from(rows)?;
-        let gb_i = i32::try_from(group_budget)?;
-        let mg_i = i32::try_from(max_groups)?;
         // SAFETY: shapes validated by model allocation.
         unsafe {
             stream
@@ -2054,21 +2412,17 @@ impl Qwen4Ops {
                     shared_mem_bytes: 0,
                 })?;
             if run_select {
-                stream
-                    .launch_builder(&self.qsa_indexer_select)
-                    .arg(&*q_idx)
-                    .arg(&*k_comp_cache)
-                    .arg(selected_groups)
-                    .arg(score_scratch)
-                    .arg(start_pos_dev)
-                    .arg(&rows_i)
-                    .arg(&gb_i)
-                    .arg(&mg_i)
-                    .launch(LaunchConfig {
-                        grid_dim: (u32::try_from(rows)?, 1, 1),
-                        block_dim: (BLOCK_256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
+                self.launch_qsa_indexer_select(
+                    stream,
+                    q_idx,
+                    k_comp_cache,
+                    selected_groups,
+                    score_scratch,
+                    start_pos_dev,
+                    rows,
+                    group_budget,
+                    max_groups,
+                )?;
             }
         }
         Ok(())

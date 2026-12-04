@@ -296,6 +296,44 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
         })
     }
 
+    /// Allocates `len` zero-initialized elements of page-locked host memory mapped into the
+    /// device's address space for GPU read/write access (such as offloaded QSA KV caches).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocation or CUDA address mapping fails.
+    pub fn alloc_zeros(stream: &Arc<CudaStream>, len: usize) -> anyhow::Result<Self> {
+        let ctx = stream.context();
+        // SAFETY: zeroed via `write_bytes` below before any kernel reads it.
+        let mut host =
+            unsafe { ctx.alloc_pinned_with_flags::<T>(len.max(1), sys::CU_MEMHOSTALLOC_DEVICEMAP) }
+                .context("allocating zeroed mapped host memory")?;
+        if len > 0 {
+            let ptr = host.as_mut_ptr()?;
+            // SAFETY: `T: ValidAsZeroBits` and `host` owns at least `len` elements of `T`.
+            unsafe {
+                ptr::write_bytes(ptr, 0, len);
+            }
+        }
+        let mut address: sys::CUdeviceptr = 0;
+        // SAFETY: `host` was allocated with CU_MEMHOSTALLOC_DEVICEMAP in this context.
+        unsafe {
+            sys::cuMemHostGetDevicePointer_v2(
+                &raw mut address,
+                host.as_mut_ptr()?.cast::<c_void>(),
+                0,
+            )
+        }
+        .result()
+        .context("mapping host memory")?;
+        // SAFETY: `address` maps the `len` elements of `host`, which outlives the slice.
+        let device = unsafe { stream.upgrade_device_ptr::<T>(address, len) };
+        Ok(Self {
+            device: ManuallyDrop::new(device),
+            host,
+        })
+    }
+
     /// Copies a device buffer into new page-locked, write-combined host memory mapped into
     /// the device's address space, synchronizing `stream` so the copy completes before return.
     ///
@@ -392,9 +430,9 @@ impl<T> HostMapped<T> {
     }
 
     /// Mutable view of the mapped host buffer as a device slice, for in-place UVA updates
-    /// (such as swapping cold/hot MoE experts during offload calibration).
+    /// (such as offloaded QSA KV caches or swapping cold/hot MoE experts during offload).
     #[must_use]
-    pub(crate) fn slice_mut(&mut self) -> &mut CudaSlice<T> {
+    pub fn slice_mut(&mut self) -> &mut CudaSlice<T> {
         &mut self.device
     }
 

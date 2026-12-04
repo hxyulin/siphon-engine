@@ -26,7 +26,7 @@ mod linux {
         ops::{qwen4::Qwen4Ops, sample::Sampling},
         qwen4::{
             DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, Qwen4Abliteration,
-            Qwen4Dflash2Weights, Qwen4Model, Qwen4Weights,
+            Qwen4Dflash2Weights, Qwen4KvMode, Qwen4Model, Qwen4Weights,
         },
     };
 
@@ -58,8 +58,8 @@ mod linux {
         let Some(model_dir) = args.next().map(PathBuf::from) else {
             bail!(
                 "usage: qwen4 <model-dir> [--tokens 1,2,3 | --tokens-file <path>] [--steps 64] \
-                 [--capacity 4096] [--fp8-dense] [--mtp | --no-mtp] [--mtp-steps 2] \
-                 [--dflash <dir>] [--dflash-steps 7] [--dflash-causal] \
+                 [--capacity 4096] [--kv bf16|fp8|fp8-host] [--fp8-dense] [--mtp | --no-mtp] \
+                 [--mtp-steps 2] [--dflash <dir>] [--dflash-steps 7] [--dflash-causal] \
                  [--abliterate <edit.safetensors>] [--abliterate-scale 1.0] \
                  [--check-parity] [--dump-logits <path>] [--eval-ppl] \
                  [--save-ref-logprobs <path>] [--compare-ref-logprobs <path>] [--json-out <path>]"
@@ -73,6 +73,7 @@ mod linux {
         ];
         let mut steps: usize = 32;
         let mut capacity_opt: Option<usize> = None;
+        let mut kv_mode = Qwen4KvMode::Bf16;
         let mut dump_logits: Option<PathBuf> = None;
         let mut fp8_dense = false;
         let mut use_mtp = false;
@@ -116,6 +117,19 @@ mod linux {
                             .context("--capacity requires a number")?
                             .parse()?,
                     );
+                }
+                "--kv" => {
+                    let s = args
+                        .next()
+                        .context("--kv requires bf16, fp8, or fp8-host")?;
+                    kv_mode = match s.as_str() {
+                        "bf16" => Qwen4KvMode::Bf16,
+                        "fp8" => Qwen4KvMode::Fp8,
+                        "fp8-host" => Qwen4KvMode::Fp8Host,
+                        other => {
+                            bail!("unknown --kv format {other:?} (expected bf16, fp8, or fp8-host)")
+                        }
+                    };
                 }
                 "--dump-logits" => {
                     dump_logits = Some(PathBuf::from(
@@ -273,7 +287,7 @@ mod linux {
         } else {
             None
         };
-        let mut model = Qwen4Model::new(&gpu, config, weights, capacity)?;
+        let mut model = Qwen4Model::new_with_kv(&gpu, config, weights, capacity, kv_mode)?;
         if let Some(dfw) = dflash_weights {
             model.attach_dflash2(&gpu, dfw, resolved_dflash_causal)?;
         }
@@ -286,7 +300,8 @@ mod linux {
         }
         let mem2 = gpu.memory()?;
         eprintln!(
-            "allocated model state (cap={capacity}) | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
+            "allocated model state (cap={capacity}, kv={}) | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
+            kv_mode.label(),
             mem2.free as f64 / (1024.0 * 1024.0 * 1024.0),
             mem2.total as f64 / (1024.0 * 1024.0 * 1024.0),
             mem2.pool_used as f64 / (1024.0 * 1024.0 * 1024.0),

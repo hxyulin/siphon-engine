@@ -15,11 +15,11 @@ use siphon::Qwen4Config;
 
 use crate::{
     DeviceIn, DeviceOut, Gpu,
-    gpu::{Cubins, GraphCache, capture_graph},
+    gpu::{Cubins, GraphCache, HostMapped, capture_graph},
     ops::{
         linear::{Gemm, Gemv, Linear, Start},
         linear_rows::{LinearRows, RowsProduct},
-        qwen4::{Qwen4ExpertGroupScratch, Qwen4Ops},
+        qwen4::{QsaHostStage, Qwen4ExpertGroupScratch, Qwen4Ops},
         sample::{Sample, SampleBuffers, Sampling},
     },
     qwen4::{
@@ -126,6 +126,281 @@ pub struct SequenceEval {
     pub comparison: Option<LogprobComparison>,
 }
 
+/// Storage format and residency for Qwen 4 QSA key/value caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Qwen4KvMode {
+    /// Unquantized BF16 K/V caches in GPU VRAM (`20.0 KiB/tok` across 10 QSA layers).
+    #[default]
+    Bf16,
+    /// Per-32-element group FP8-E4M3 K/V caches in GPU VRAM (`10.625 KiB/tok` across 10 layers).
+    Fp8,
+    /// Per-32-element group FP8-E4M3 K/V caches in page-locked, device-mapped host RAM
+    /// (`0` GPU VRAM for K/V; only the compressed indexer cache stays on GPU at `0.625 KiB/tok`).
+    /// Because QSA sparse attention attends only to 2,048 selected tokens/layer, decode reads
+    /// ~21 MiB over PCIe 4.0 even at 512K context.
+    Fp8Host,
+}
+
+impl Qwen4KvMode {
+    /// Short human-readable label for logs and benchmarks.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Fp8 => "fp8",
+            Self::Fp8Host => "fp8-host",
+        }
+    }
+
+    /// GPU VRAM bytes consumed per sequence position per QSA layer (including compressed indexer keys).
+    #[must_use]
+    pub const fn vram_bytes_per_pos_per_layer(self, cfg: &Qwen4Config) -> usize {
+        let idx = (cfg.indexer_head_dim * 2) / cfg.indexer_compress_ratio;
+        let kv = match self {
+            Self::Bf16 => 2 * cfg.num_key_value_heads * cfg.head_dim * 2,
+            Self::Fp8 => 2 * cfg.num_key_value_heads * (cfg.head_dim + (cfg.head_dim / 32) * 2),
+            Self::Fp8Host => 0,
+        };
+        kv + idx
+    }
+
+    /// Pinned host RAM bytes consumed per sequence position per QSA layer.
+    #[must_use]
+    pub const fn host_bytes_per_pos_per_layer(self, cfg: &Qwen4Config) -> usize {
+        match self {
+            Self::Bf16 | Self::Fp8 => 0,
+            Self::Fp8Host => 2 * cfg.num_key_value_heads * (cfg.head_dim + (cfg.head_dim / 32) * 2),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum QsaKvCache {
+    Bf16 {
+        k: CudaSlice<bf16>,
+        v: CudaSlice<bf16>,
+    },
+    Fp8Gpu {
+        k_q: CudaSlice<u8>,
+        k_s: CudaSlice<bf16>,
+        v_q: CudaSlice<u8>,
+        v_s: CudaSlice<bf16>,
+    },
+    Fp8Host {
+        k_q: HostMapped<u8>,
+        k_s: HostMapped<bf16>,
+        v_q: HostMapped<u8>,
+        v_s: HostMapped<bf16>,
+    },
+}
+
+impl QsaKvCache {
+    fn alloc(
+        stream: &Arc<CudaStream>,
+        capacity: usize,
+        cfg: &Qwen4Config,
+        mode: Qwen4KvMode,
+    ) -> anyhow::Result<Self> {
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let scale_dim = cfg.num_key_value_heads * (cfg.head_dim / 32);
+        match mode {
+            Qwen4KvMode::Bf16 => Ok(Self::Bf16 {
+                k: stream.alloc_zeros::<bf16>(capacity * kv_dim)?,
+                v: stream.alloc_zeros::<bf16>(capacity * kv_dim)?,
+            }),
+            Qwen4KvMode::Fp8 => Ok(Self::Fp8Gpu {
+                k_q: stream.alloc_zeros::<u8>(capacity * kv_dim)?,
+                k_s: stream.alloc_zeros::<bf16>(capacity * scale_dim)?,
+                v_q: stream.alloc_zeros::<u8>(capacity * kv_dim)?,
+                v_s: stream.alloc_zeros::<bf16>(capacity * scale_dim)?,
+            }),
+            Qwen4KvMode::Fp8Host => Ok(Self::Fp8Host {
+                k_q: HostMapped::alloc_zeros(stream, capacity * kv_dim)?,
+                k_s: HostMapped::alloc_zeros(stream, capacity * scale_dim)?,
+                v_q: HostMapped::alloc_zeros(stream, capacity * kv_dim)?,
+                v_s: HostMapped::alloc_zeros(stream, capacity * scale_dim)?,
+            }),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches BF16 or FP8 QSA KV preparation uniformly"
+    )]
+    fn prep_kv(
+        &mut self,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Bf16 { k, v } => ops.qsa_prep_kv(
+                stream,
+                q_proj_out,
+                k_proj_out,
+                v_proj_out,
+                q_norm_w,
+                k_norm_w,
+                q_out,
+                gate_out,
+                k,
+                v,
+                start_pos_ptr,
+                rows,
+                num_q_heads,
+                num_kv_heads,
+                eps,
+                rope_theta,
+            ),
+            Self::Fp8Gpu { k_q, k_s, v_q, v_s } => ops.qsa_prep_kv_fp8(
+                stream,
+                q_proj_out,
+                k_proj_out,
+                v_proj_out,
+                q_norm_w,
+                k_norm_w,
+                q_out,
+                gate_out,
+                k_q,
+                k_s,
+                v_q,
+                v_s,
+                start_pos_ptr,
+                rows,
+                num_q_heads,
+                num_kv_heads,
+                eps,
+                rope_theta,
+            ),
+            Self::Fp8Host { k_q, k_s, v_q, v_s } => ops.qsa_prep_kv_fp8(
+                stream,
+                q_proj_out,
+                k_proj_out,
+                v_proj_out,
+                q_norm_w,
+                k_norm_w,
+                q_out,
+                gate_out,
+                k_q.slice_mut(),
+                k_s.slice_mut(),
+                v_q.slice_mut(),
+                v_s.slice_mut(),
+                start_pos_ptr,
+                rows,
+                num_q_heads,
+                num_kv_heads,
+                eps,
+                rope_theta,
+            ),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches BF16 or FP8 QSA attention uniformly"
+    )]
+    fn attention(
+        &self,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+        q: &impl DeviceIn<bf16>,
+        gate: &impl DeviceIn<bf16>,
+        selected_groups: &CudaSlice<i32>,
+        host_stage: Option<&mut QsaHostStage>,
+        attn_out: &mut impl DeviceOut<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        group_budget: usize,
+        dense_chunk: bool,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Bf16 { k, v } => ops.qsa_attention(
+                stream,
+                q,
+                gate,
+                k,
+                v,
+                selected_groups,
+                attn_out,
+                start_pos_ptr,
+                rows,
+                num_q_heads,
+                num_kv_heads,
+                group_budget,
+            ),
+            Self::Fp8Gpu { k_q, k_s, v_q, v_s } => ops.qsa_attention_fp8(
+                stream,
+                q,
+                gate,
+                k_q,
+                k_s,
+                v_q,
+                v_s,
+                selected_groups,
+                attn_out,
+                start_pos_ptr,
+                rows,
+                num_q_heads,
+                num_kv_heads,
+                group_budget,
+            ),
+            Self::Fp8Host { k_q, k_s, v_q, v_s } => {
+                if let Some(stage) = host_stage {
+                    ops.qsa_attention_fp8_host_staged(
+                        stream,
+                        q,
+                        gate,
+                        k_q.slice(),
+                        k_s.slice(),
+                        v_q.slice(),
+                        v_s.slice(),
+                        selected_groups,
+                        stage,
+                        attn_out,
+                        start_pos_ptr,
+                        rows,
+                        num_q_heads,
+                        num_kv_heads,
+                        group_budget,
+                        dense_chunk,
+                    )
+                } else {
+                    ops.qsa_attention_fp8(
+                        stream,
+                        q,
+                        gate,
+                        k_q.slice(),
+                        k_s.slice(),
+                        v_q.slice(),
+                        v_s.slice(),
+                        selected_groups,
+                        attn_out,
+                        start_pos_ptr,
+                        rows,
+                        num_q_heads,
+                        num_kv_heads,
+                        group_budget,
+                    )
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct GdnState {
     /// `[3, conv_dim]` BF16 causal depthwise conv1d history.
@@ -136,10 +411,8 @@ struct GdnState {
 
 #[derive(Debug)]
 struct QsaState {
-    /// `[capacity, num_kv_heads, head_dim]` BF16 keys.
-    k_cache: CudaSlice<bf16>,
-    /// `[capacity, num_kv_heads, head_dim]` BF16 values.
-    v_cache: CudaSlice<bf16>,
+    /// Key/value cache storage (BF16 on GPU, FP8-g32 on GPU, or FP8-g32 in host-mapped RAM).
+    kv: QsaKvCache,
     /// `[4, indexer_head_dim]` BF16 incomplete compression group tail.
     idx_tail: CudaSlice<bf16>,
     /// `[max_groups, indexer_head_dim]` BF16 compressed indexer keys.
@@ -155,6 +428,10 @@ struct PleState {
 }
 
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "only 40 layer entries exist for the lifetime of the model"
+)]
 enum LayerState {
     Linear(GdnState),
     Full(QsaState),
@@ -267,15 +544,14 @@ impl MtpRuntime {
         capacity: usize,
         max_chunk: usize,
         max_groups: usize,
+        kv_mode: Qwen4KvMode,
     ) -> anyhow::Result<Self> {
         let h = cfg.hidden_size;
         let hc_h = cfg.hc_hidden_size();
-        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
 
         Ok(Self {
             state: QsaState {
-                k_cache: stream.alloc_zeros::<bf16>(capacity * kv_dim)?,
-                v_cache: stream.alloc_zeros::<bf16>(capacity * kv_dim)?,
+                kv: QsaKvCache::alloc(stream, capacity, cfg, kv_mode)?,
                 idx_tail: stream.alloc_zeros::<bf16>(4 * cfg.indexer_head_dim)?,
                 k_comp_cache: stream
                     .alloc_zeros::<bf16>(max_groups.max(1) * cfg.indexer_head_dim)?,
@@ -334,6 +610,7 @@ struct Scratch {
     q_idx: CudaSlice<bf16>,
     selected_groups: CudaSlice<i32>,
     idx_scores: CudaSlice<f32>,
+    qsa_host_stage: Option<QsaHostStage>,
     ple_embed: CudaSlice<bf16>,
     ple_val: CudaSlice<bf16>,
     // MoE scratch
@@ -358,6 +635,7 @@ impl Scratch {
         cfg: &Qwen4Config,
         max_chunk: usize,
         max_groups: usize,
+        kv_mode: Qwen4KvMode,
     ) -> anyhow::Result<Self> {
         let h = cfg.hidden_size;
         let hc_h = cfg.hc_hidden_size();
@@ -399,6 +677,15 @@ impl Scratch {
                 .alloc_zeros::<bf16>(max_chunk * cfg.indexer_n_heads * cfg.indexer_head_dim)?,
             selected_groups: stream.alloc_zeros::<i32>(max_chunk * group_budget)?,
             idx_scores: stream.alloc_zeros::<f32>(max_chunk * max_groups.max(1))?,
+            qsa_host_stage: if kv_mode == Qwen4KvMode::Fp8Host {
+                Some(QsaHostStage::new(
+                    stream,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                )?)
+            } else {
+                None
+            },
             ple_embed: stream.alloc_zeros::<bf16>(max_chunk * cfg.ple_dim())?,
             ple_val: stream.alloc_zeros::<bf16>(max_chunk * h)?,
             router_logits: stream.alloc_zeros::<bf16>(max_chunk * cfg.num_experts)?,
@@ -928,6 +1215,7 @@ pub struct Qwen4Model {
     mtp: Option<MtpRuntime>,
     dflash2: Option<Qwen4Dflash2Runtime>,
     abliteration: Option<Qwen4Abliteration>,
+    kv_mode: Qwen4KvMode,
     capacity: usize,
     pos: usize,
     decode_graphs: GraphCache<bool>,
@@ -945,7 +1233,8 @@ impl std::fmt::Debug for Qwen4Model {
 }
 
 impl Qwen4Model {
-    /// Allocates caches and scratch buffers for a Qwen 4 MoE model up to `capacity` tokens.
+    /// Allocates caches and scratch buffers for a Qwen 4 MoE model up to `capacity` tokens
+    /// with default BF16 GPU KV caches.
     ///
     /// # Errors
     ///
@@ -956,6 +1245,22 @@ impl Qwen4Model {
         weights: Qwen4Weights,
         capacity: usize,
     ) -> anyhow::Result<Self> {
+        Self::new_with_kv(gpu, config, weights, capacity, Qwen4KvMode::Bf16)
+    }
+
+    /// Allocates caches and scratch buffers for a Qwen 4 MoE model up to `capacity` tokens
+    /// using the selected [`Qwen4KvMode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA kernels fail to load or device/host allocations fail.
+    pub fn new_with_kv(
+        gpu: &Gpu,
+        config: Qwen4Config,
+        weights: Qwen4Weights,
+        capacity: usize,
+        kv_mode: Qwen4KvMode,
+    ) -> anyhow::Result<Self> {
         ensure!(capacity > 0, "capacity must be positive");
         let stream = Arc::clone(gpu.stream());
         let cubins = Cubins::default();
@@ -965,7 +1270,6 @@ impl Qwen4Model {
         let sample_bufs = SampleBuffers::new(&stream, MAX_QWEN4_VERIFY)?;
 
         let max_groups = capacity.div_ceil(config.indexer_compress_ratio);
-        let kv_dim = config.num_key_value_heads * config.head_dim;
         let conv_dim = config.linear_conv_dim();
         let nv = config.linear_num_value_heads;
         let hc_h = config.hc_hidden_size();
@@ -980,8 +1284,7 @@ impl Qwen4Model {
                     recurrent: stream.alloc_zeros::<f32>(nv * 128 * 128)?,
                 }),
                 Qwen4AttnWeights::Full(_) => LayerState::Full(QsaState {
-                    k_cache: stream.alloc_zeros::<bf16>(capacity * kv_dim)?,
-                    v_cache: stream.alloc_zeros::<bf16>(capacity * kv_dim)?,
+                    kv: QsaKvCache::alloc(&stream, capacity, &config, kv_mode)?,
                     idx_tail: stream.alloc_zeros::<bf16>(4 * config.indexer_head_dim)?,
                     k_comp_cache: stream
                         .alloc_zeros::<bf16>(max_groups.max(1) * config.indexer_head_dim)?,
@@ -1002,18 +1305,20 @@ impl Qwen4Model {
             ple_states.push(ple);
         }
 
-        let chunk_cap = if capacity > 32_768 {
+        let chunk_cap = if capacity > 131_072 {
+            256
+        } else if capacity > 32_768 {
             512
         } else {
             DEFAULT_QWEN4_CHUNK
         };
         let max_chunk = chunk_cap.min(capacity).max(MAX_QWEN4_VERIFY);
-        let scratch = Scratch::new(&stream, &config, max_chunk, max_groups)?;
+        let scratch = Scratch::new(&stream, &config, max_chunk, max_groups, kv_mode)?;
         let (verify, mtp) = if weights.mtp.is_some() {
             (
                 Some(VerifyRuntime::new(&stream, &config)?),
                 Some(MtpRuntime::new(
-                    &stream, &config, capacity, max_chunk, max_groups,
+                    &stream, &config, capacity, max_chunk, max_groups, kv_mode,
                 )?),
             )
         } else {
@@ -1036,6 +1341,7 @@ impl Qwen4Model {
             mtp,
             dflash2: None,
             abliteration: None,
+            kv_mode,
             capacity,
             pos: 0,
             decode_graphs: GraphCache::default(),
@@ -1165,6 +1471,12 @@ impl Qwen4Model {
     #[must_use]
     pub const fn has_fp8_dense(&self) -> bool {
         self.weights.has_fp8_dense()
+    }
+
+    /// Active QSA KV cache format and residency mode.
+    #[must_use]
+    pub const fn kv_mode(&self) -> Qwen4KvMode {
+        self.kv_mode
     }
 
     /// Resets all recurrent, conv, PLE, KV, and MTP states back to position 0.
@@ -2501,7 +2813,8 @@ impl Qwen4Model {
             }
         }
 
-        self.ops.qsa_prep_kv(
+        mtp.state.kv.prep_kv(
+            &self.ops,
             &self.stream,
             &self.scratch.qkv.slice(..rows * q_dim * 2),
             &self.scratch.k_proj.slice(..rows * kv_dim),
@@ -2510,8 +2823,6 @@ impl Qwen4Model {
             &qsa.k_norm,
             &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
             &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
-            &mut mtp.state.k_cache,
-            &mut mtp.state.v_cache,
             &mtp.pos_dev,
             rows,
             cfg.num_attention_heads,
@@ -2537,19 +2848,20 @@ impl Qwen4Model {
             rope_theta,
             run_select,
         )?;
-        self.ops.qsa_attention(
+        mtp.state.kv.attention(
+            &self.ops,
             &self.stream,
             &self.scratch.z_or_q.slice(..rows * q_dim),
             &self.scratch.core_or_gate.slice(..rows * q_dim),
-            &mtp.state.k_cache,
-            &mtp.state.v_cache,
             &self.scratch.selected_groups,
+            self.scratch.qsa_host_stage.as_mut(),
             &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
             &mtp.pos_dev,
             rows,
             cfg.num_attention_heads,
             cfg.num_key_value_heads,
             group_budget,
+            !run_select,
         )?;
 
         dense_proj(
@@ -3310,7 +3622,8 @@ impl Qwen4Model {
                         )?;
                     }
 
-                    self.ops.qsa_prep_kv(
+                    st.kv.prep_kv(
+                        &self.ops,
                         &self.stream,
                         &self.scratch.qkv.slice(..rows * q_dim * 2),
                         &self.scratch.k_proj.slice(..rows * kv_dim),
@@ -3319,8 +3632,6 @@ impl Qwen4Model {
                         &qsa.k_norm,
                         &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
                         &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
-                        &mut st.k_cache,
-                        &mut st.v_cache,
                         &self.scratch.pos_dev,
                         rows,
                         cfg.num_attention_heads,
@@ -3349,19 +3660,20 @@ impl Qwen4Model {
                     )?;
                     qsa_idx += 1;
 
-                    self.ops.qsa_attention(
+                    st.kv.attention(
+                        &self.ops,
                         &self.stream,
                         &self.scratch.z_or_q.slice(..rows * q_dim),
                         &self.scratch.core_or_gate.slice(..rows * q_dim),
-                        &st.k_cache,
-                        &st.v_cache,
                         &self.scratch.selected_groups,
+                        self.scratch.qsa_host_stage.as_mut(),
                         &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
                         &self.scratch.pos_dev,
                         rows,
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
                         group_budget,
+                        !run_select,
                     )?;
                     dense_proj(
                         &self.linear,
@@ -4015,7 +4327,8 @@ impl Qwen4Model {
                         )?;
                     }
 
-                    self.ops.qsa_prep_kv(
+                    st.kv.prep_kv(
+                        &self.ops,
                         &self.stream,
                         &self.scratch.qkv.slice(..rows * q_dim * 2),
                         &self.scratch.k_proj.slice(..rows * kv_dim),
@@ -4024,8 +4337,6 @@ impl Qwen4Model {
                         &qsa.k_norm,
                         &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
                         &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
-                        &mut st.k_cache,
-                        &mut st.v_cache,
                         &self.scratch.pos_dev,
                         rows,
                         cfg.num_attention_heads,
@@ -4051,19 +4362,20 @@ impl Qwen4Model {
                         rope_theta,
                         run_select,
                     )?;
-                    self.ops.qsa_attention(
+                    st.kv.attention(
+                        &self.ops,
                         &self.stream,
                         &self.scratch.z_or_q.slice(..rows * q_dim),
                         &self.scratch.core_or_gate.slice(..rows * q_dim),
-                        &st.k_cache,
-                        &st.v_cache,
                         &self.scratch.selected_groups,
+                        self.scratch.qsa_host_stage.as_mut(),
                         &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
                         &self.scratch.pos_dev,
                         rows,
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
                         group_budget,
+                        !run_select,
                     )?;
                     dense_proj(
                         &self.linear,

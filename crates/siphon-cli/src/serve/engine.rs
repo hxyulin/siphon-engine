@@ -675,7 +675,7 @@ mod cuda {
         ops::{attention::KvFormat, spec::VERIFY_ROWS},
         qwen4::{
             DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, Qwen4Abliteration,
-            Qwen4Dflash2Weights, Qwen4Model, Qwen4Weights,
+            Qwen4Dflash2Weights, Qwen4KvMode, Qwen4Model, Qwen4Weights,
         },
         spec::{
             DiskLoaded, DiskTierConfig, DraftSource, Drafts, HOST_CHUNK_POSITIONS, PrefixTier,
@@ -939,25 +939,40 @@ mod cuda {
             }
         }
         gpu.stream().synchronize()?;
+        let kv_mode = match options.kv.as_str() {
+            "bf16" => Qwen4KvMode::Bf16,
+            "fp8-host" => Qwen4KvMode::Fp8Host,
+            _ => Qwen4KvMode::Fp8,
+        };
         let mem = gpu.memory()?;
         let margin = options.margin.unwrap_or(DEFAULT_MARGIN);
         let has_spec = has_mtp || dflash_weights.is_some();
         let scratch_reserve = if has_spec {
-            768usize << 20
+            640usize << 20
         } else {
-            384usize << 20
+            256usize << 20
         };
         let avail = mem.free.saturating_sub(margin + scratch_reserve);
-        // Each QSA layer (plus MTP layer 0 when loaded) stores K+V + compressed indexer keys.
-        // DFlash 2 uses fixed 2056-slot sliding rings (~10.5 MiB total, covered by scratch_reserve).
+        // Each QSA layer (plus MTP layer 0 when loaded) stores K+V (on GPU or HostMapped) plus
+        // GPU compressed indexer keys, and `Scratch::idx_scores` adds `max_chunk` bytes/pos.
         let qsa_layers = config.num_full_attention_layers() + usize::from(has_mtp);
-        let bytes_per_pos = qsa_layers
-            * (2 * config.num_key_value_heads * config.head_dim * 2
-                + (config.indexer_head_dim * 2) / config.indexer_compress_ratio);
+        let idx_score_per_pos = if kv_mode == Qwen4KvMode::Fp8Host {
+            256
+        } else {
+            512
+        };
+        let bytes_per_pos =
+            qsa_layers * kv_mode.vram_bytes_per_pos_per_layer(&config) + idx_score_per_pos;
         let max_affordable = avail / bytes_per_pos.max(1);
-        let target_cap = options
-            .capacity
-            .map_or_else(|| max_affordable.min(131_072), |c| c.min(max_affordable));
+        let default_cap_limit = if kv_mode == Qwen4KvMode::Fp8Host {
+            524_288
+        } else {
+            131_072
+        };
+        let target_cap = options.capacity.map_or_else(
+            || max_affordable.min(default_cap_limit),
+            |c| c.min(max_affordable),
+        );
         let capacity = target_cap.clamp(2048, config.max_position_embeddings);
         let abliteration = if let Some(path) = &options.abliterate {
             Some(Qwen4Abliteration::load(
@@ -969,7 +984,7 @@ mod cuda {
         } else {
             None
         };
-        let mut model = Qwen4Model::new(&gpu, config, weights, capacity)?;
+        let mut model = Qwen4Model::new_with_kv(&gpu, config, weights, capacity, kv_mode)?;
         if let Some(dfw) = dflash_weights {
             let causal = dfw.is_causal;
             model.attach_dflash2(&gpu, dfw, causal)?;
@@ -1008,8 +1023,9 @@ mod cuda {
             ""
         };
         log!(
-            "loaded Qwen4-35B-A3B [{}]{draft_tag}{ablit_tag} in {:.1} s: capacity {capacity} tokens, {}/{} GiB VRAM free",
+            "loaded Qwen4-35B-A3B [{}]{draft_tag}{ablit_tag} (kv={}) in {:.1} s: capacity {capacity} tokens, {}/{} GiB VRAM free",
             model.format_label(),
+            model.kv_mode().label(),
             t0.elapsed().as_secs_f64(),
             gib(after.free),
             gib(after.total),

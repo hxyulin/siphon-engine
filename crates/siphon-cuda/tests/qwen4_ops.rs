@@ -18,7 +18,7 @@ use siphon_cuda::{
     Gpu, HostMapped,
     ops::{
         linear::{Gemm, Linear},
-        qwen4::{Qwen4ExpertGroupScratch, Qwen4Ops},
+        qwen4::{QsaHostStage, Qwen4ExpertGroupScratch, Qwen4Ops},
     },
 };
 
@@ -2760,6 +2760,314 @@ fn project_out_basis_matches_cpu() -> anyhow::Result<()> {
             diff <= 2e-2,
             "project_out_basis(rows={rows}, hidden={hidden}, rank={rank}, orth={orthonormal}) max diff {diff}"
         );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let s = gpu.stream();
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let mut rng = 0x500_000_007u64;
+
+    let num_q_heads = 16usize;
+    let num_kv_heads = 2usize;
+    let head_dim = 256usize;
+    let q_dim = num_q_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+    let scale_dim = num_kv_heads * (head_dim / 32);
+    let idx_dim = 5 * 128usize;
+    let group_budget = 8usize;
+    let seq_len = 60usize; // 15 complete groups (> group_budget=8, exercises sparse mode)
+    let max_groups = seq_len.div_ceil(4);
+    let eps = 1e-6f32;
+    let rope_theta = 10_000_000.0f32;
+
+    let q_proj_h = bf16_vec(seq_len * q_dim * 2, &mut rng, 0.8);
+    let k_proj_h = bf16_vec(seq_len * kv_dim, &mut rng, 0.8);
+    let v_proj_h = bf16_vec(seq_len * kv_dim, &mut rng, 0.8);
+    let q_norm_h = bf16_vec(head_dim, &mut rng, 0.2);
+    let k_norm_h = bf16_vec(head_dim, &mut rng, 0.2);
+    let idx_qk_h = bf16_vec(seq_len * idx_dim, &mut rng, 0.8);
+    let idx_qn_h = bf16_vec(128, &mut rng, 0.2);
+    let idx_kn_h = bf16_vec(128, &mut rng, 0.2);
+
+    let q_proj_d = s.clone_htod(&q_proj_h)?;
+    let k_proj_d = s.clone_htod(&k_proj_h)?;
+    let v_proj_d = s.clone_htod(&v_proj_h)?;
+    let q_norm_d = s.clone_htod(&q_norm_h)?;
+    let k_norm_d = s.clone_htod(&k_norm_h)?;
+    let idx_qk_d = s.clone_htod(&idx_qk_h)?;
+    let idx_qn_d = s.clone_htod(&idx_qn_h)?;
+    let idx_kn_d = s.clone_htod(&idx_kn_h)?;
+    let pos0_d = s.clone_htod(&[0i32])?;
+
+    let mut q_bf16_d = s.alloc_zeros::<bf16>(seq_len * q_dim)?;
+    let mut gate_bf16_d = s.alloc_zeros::<bf16>(seq_len * q_dim)?;
+    let mut k_bf16_d = s.alloc_zeros::<bf16>(seq_len * kv_dim)?;
+    let mut v_bf16_d = s.alloc_zeros::<bf16>(seq_len * kv_dim)?;
+    let mut q_idx_d = s.alloc_zeros::<bf16>(seq_len * 4 * 128)?;
+    let mut idx_tail_d = s.alloc_zeros::<bf16>(4 * 128)?;
+    let mut k_comp_d = s.alloc_zeros::<bf16>(max_groups * 128)?;
+    let mut sel_d = s.alloc_zeros::<i32>(seq_len * group_budget)?;
+    let mut scores_d = s.alloc_zeros::<f32>(seq_len * max_groups)?;
+    let mut out_bf16_d = s.alloc_zeros::<bf16>(seq_len * q_dim)?;
+
+    ops.qsa_prep_kv(
+        s,
+        &q_proj_d,
+        &k_proj_d,
+        &v_proj_d,
+        &q_norm_d,
+        &k_norm_d,
+        &mut q_bf16_d,
+        &mut gate_bf16_d,
+        &mut k_bf16_d,
+        &mut v_bf16_d,
+        &pos0_d,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        eps,
+        rope_theta,
+    )?;
+    ops.qsa_indexer(
+        s,
+        &idx_qk_d,
+        &idx_qn_d,
+        &idx_kn_d,
+        &mut q_idx_d,
+        &mut idx_tail_d,
+        &mut k_comp_d,
+        &mut sel_d,
+        &mut scores_d,
+        &pos0_d,
+        seq_len,
+        group_budget,
+        max_groups,
+        eps,
+        rope_theta,
+        true,
+    )?;
+    ops.qsa_attention(
+        s,
+        &q_bf16_d,
+        &gate_bf16_d,
+        &k_bf16_d,
+        &v_bf16_d,
+        &sel_d,
+        &mut out_bf16_d,
+        &pos0_d,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        group_budget,
+    )?;
+    let out_bf16 = s.clone_dtoh(&out_bf16_d)?;
+
+    // 1. GPU FP8-g32 KV cache
+    let mut q_fp8_d = s.alloc_zeros::<bf16>(seq_len * q_dim)?;
+    let mut gate_fp8_d = s.alloc_zeros::<bf16>(seq_len * q_dim)?;
+    let mut k_q_gpu = s.alloc_zeros::<u8>(seq_len * kv_dim)?;
+    let mut k_s_gpu = s.alloc_zeros::<bf16>(seq_len * scale_dim)?;
+    let mut v_q_gpu = s.alloc_zeros::<u8>(seq_len * kv_dim)?;
+    let mut v_s_gpu = s.alloc_zeros::<bf16>(seq_len * scale_dim)?;
+    let mut out_fp8_gpu_d = s.alloc_zeros::<bf16>(seq_len * q_dim)?;
+    ops.qsa_prep_kv_fp8(
+        s,
+        &q_proj_d,
+        &k_proj_d,
+        &v_proj_d,
+        &q_norm_d,
+        &k_norm_d,
+        &mut q_fp8_d,
+        &mut gate_fp8_d,
+        &mut k_q_gpu,
+        &mut k_s_gpu,
+        &mut v_q_gpu,
+        &mut v_s_gpu,
+        &pos0_d,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        eps,
+        rope_theta,
+    )?;
+    ops.qsa_attention_fp8(
+        s,
+        &q_fp8_d,
+        &gate_fp8_d,
+        &k_q_gpu,
+        &k_s_gpu,
+        &v_q_gpu,
+        &v_s_gpu,
+        &sel_d,
+        &mut out_fp8_gpu_d,
+        &pos0_d,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        group_budget,
+    )?;
+    let out_fp8_gpu = s.clone_dtoh(&out_fp8_gpu_d)?;
+
+    // 2. HostMapped FP8-g32 KV cache (GPU write + GPU read over PCIe UVA)
+    let mut k_q_host = HostMapped::<u8>::alloc_zeros(s, seq_len * kv_dim)?;
+    let mut k_s_host = HostMapped::<bf16>::alloc_zeros(s, seq_len * scale_dim)?;
+    let mut v_q_host = HostMapped::<u8>::alloc_zeros(s, seq_len * kv_dim)?;
+    let mut v_s_host = HostMapped::<bf16>::alloc_zeros(s, seq_len * scale_dim)?;
+    let mut out_fp8_host_d = s.alloc_zeros::<bf16>(seq_len * q_dim)?;
+    ops.qsa_prep_kv_fp8(
+        s,
+        &q_proj_d,
+        &k_proj_d,
+        &v_proj_d,
+        &q_norm_d,
+        &k_norm_d,
+        &mut q_fp8_d,
+        &mut gate_fp8_d,
+        k_q_host.slice_mut(),
+        k_s_host.slice_mut(),
+        v_q_host.slice_mut(),
+        v_s_host.slice_mut(),
+        &pos0_d,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        eps,
+        rope_theta,
+    )?;
+    ops.qsa_attention_fp8(
+        s,
+        &q_fp8_d,
+        &gate_fp8_d,
+        k_q_host.slice(),
+        k_s_host.slice(),
+        v_q_host.slice(),
+        v_s_host.slice(),
+        &sel_d,
+        &mut out_fp8_host_d,
+        &pos0_d,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        group_budget,
+    )?;
+    let out_fp8_host = s.clone_dtoh(&out_fp8_host_d)?;
+
+    assert_eq!(
+        out_fp8_gpu, out_fp8_host,
+        "HostMapped FP8 KV output must be bit-exact with GPU FP8 KV output"
+    );
+
+    // 2b. Staged GPU-L2 HostMapped FP8 KV across all 60 rows (dense + boundary + sparse tiles)
+    let mut host_stage = QsaHostStage::new(s, num_kv_heads, head_dim)?;
+    let mut out_fp8_staged_d = s.alloc_zeros::<bf16>(seq_len * q_dim)?;
+    ops.qsa_attention_fp8_host_staged(
+        s,
+        &q_fp8_d,
+        &gate_fp8_d,
+        k_q_host.slice(),
+        k_s_host.slice(),
+        v_q_host.slice(),
+        v_s_host.slice(),
+        &sel_d,
+        &mut host_stage,
+        &mut out_fp8_staged_d,
+        &pos0_d,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        group_budget,
+        false,
+    )?;
+    let out_fp8_staged = s.clone_dtoh(&out_fp8_staged_d)?;
+    assert_eq!(
+        out_fp8_gpu, out_fp8_staged,
+        "Staged HostMapped FP8 KV output must be bit-exact with GPU FP8 KV output"
+    );
+    let diff = max_abs_diff(&out_bf16, &out_fp8_gpu);
+    assert!(
+        diff <= 5e-2,
+        "FP8-g32 QSA attention max diff vs BF16 too high: {diff}"
+    );
+
+    // 3. Large-context parallel indexer check (1200 groups, 11 rows spanning 2 row-tiles)
+    let big_groups = 1200usize;
+    let big_rows = 11usize;
+    let big_budget = 64usize;
+    let big_k_comp = bf16_vec(big_groups * 128, &mut rng, 0.5);
+    let big_idx_qk = bf16_vec(big_rows * idx_dim, &mut rng, 0.5);
+    let mut big_k_comp_d = s.clone_htod(&big_k_comp)?;
+    let big_idx_qk_d = s.clone_htod(&big_idx_qk)?;
+    let mut big_q_idx_d = s.alloc_zeros::<bf16>(big_rows * 4 * 128)?;
+    let mut big_tail_d = s.alloc_zeros::<bf16>(4 * 128)?;
+    let mut big_sel_d = s.alloc_zeros::<i32>(big_rows * big_budget)?;
+    let mut big_scores_d = s.alloc_zeros::<f32>(big_rows * big_groups)?;
+    // Anchor at group 1190 (pos = 4760) so all 11 rows see 1190..1193 complete groups.
+    let anchor_pos = 1190i32 * 4;
+    let big_pos_d = s.clone_htod(&[anchor_pos])?;
+    ops.qsa_indexer(
+        s,
+        &big_idx_qk_d,
+        &idx_qn_d,
+        &idx_kn_d,
+        &mut big_q_idx_d,
+        &mut big_tail_d,
+        &mut big_k_comp_d,
+        &mut big_sel_d,
+        &mut big_scores_d,
+        &big_pos_d,
+        big_rows,
+        big_budget,
+        big_groups,
+        eps,
+        rope_theta,
+        true,
+    )?;
+    let big_q_idx = s.clone_dtoh(&big_q_idx_d)?;
+    let big_k_comp_after = s.clone_dtoh(&big_k_comp_d)?;
+    let big_sel = s.clone_dtoh(&big_sel_d)?;
+    let big_scores_gpu = s.clone_dtoh(&big_scores_d)?;
+    let inv_sqrt_128 = 1.0f32 / 128.0f32.sqrt();
+    for r in 0..big_rows {
+        let num_complete = ((anchor_pos as usize + r) + 1) / 4;
+        let mut cpu_scores = Vec::with_capacity(num_complete);
+        for g in 0..num_complete {
+            let mut sum = 0.0f32;
+            for h in 0..4 {
+                let mut dot = 0.0f32;
+                for d in 0..128 {
+                    dot += big_q_idx[(r * 4 + h) * 128 + d].to_f32()
+                        * big_k_comp_after[g * 128 + d].to_f32();
+                }
+                sum += dot.max(0.0);
+            }
+            let sc = sum * inv_sqrt_128;
+            let gpu_sc = big_scores_gpu[r * big_groups + g];
+            assert!(
+                (sc - gpu_sc).abs() <= 1e-4,
+                "parallel indexer score mismatch at r={r} g={g}: cpu={sc} gpu={gpu_sc}"
+            );
+            cpu_scores.push((sc, g as i32));
+        }
+        cpu_scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let kth_score = cpu_scores[big_budget - 1].0;
+        let row_sel = &big_sel[r * big_budget..(r + 1) * big_budget];
+        let mut uniq = std::collections::HashSet::new();
+        for &g in row_sel {
+            assert!(
+                g >= 0 && (g as usize) < num_complete && uniq.insert(g),
+                "invalid or duplicate selected group {g} at row {r}"
+            );
+            let sc = big_scores_gpu[r * big_groups + g as usize];
+            assert!(
+                sc >= kth_score - 1e-4,
+                "selected group {g} score {sc} below kth threshold {kth_score} at row {r}"
+            );
+        }
     }
 
     Ok(())
