@@ -185,6 +185,8 @@ pub struct Qwen4Ops {
     rms_norm_1p: CudaFunction,
     hc_silu_div: CudaFunction,
     hc_down_fp8_rows: CudaFunction,
+    hc_down_splitk_fp8_rows: CudaFunction,
+    hc_up_mix_fp8_rows: CudaFunction,
     hc_mix: CudaFunction,
     hc_inject: CudaFunction,
     hc_inject_rms_norm_1p: CudaFunction,
@@ -202,6 +204,8 @@ pub struct Qwen4Ops {
     gdn_recurrence: CudaFunction,
     gdn_prefill_chunk32: CudaFunction,
     gdn_recurrence_verify: CudaFunction,
+    gdn_recurrence_verify_record: CudaFunction,
+    gdn_commit_replay: CudaFunction,
     rms_norm_gated: CudaFunction,
     qsa_prep_kv: CudaFunction,
     qsa_prep_kv_fp8: CudaFunction,
@@ -224,9 +228,18 @@ pub struct Qwen4Ops {
     qsa_attention_fp8_split_reduce: CudaFunction,
     moe_router: CudaFunction,
     moe_router_256: CudaFunction,
+    moe_router_dedup_256: CudaFunction,
+    small_bf16_k2048_rows: CudaFunction,
+    shared_gate_up_swiglu_fp8_rows: CudaFunction,
+    linear_fp8_k512_warp_rows: CudaFunction,
+    linear_fp8_k2048_warp_rows: CudaFunction,
+    linear_fp8_k4096_warp_rows: CudaFunction,
     swiglu: CudaFunction,
     experts_gate_up_decode: CudaFunction,
     experts_down_combine_decode: CudaFunction,
+    experts_gate_up_dedup: CudaFunction,
+    experts_down_dedup: CudaFunction,
+    experts_reduce_shared: CudaFunction,
     experts_gate_up_rows: CudaFunction,
     experts_down_combine_rows: CudaFunction,
     pack_verify_tokens: CudaFunction,
@@ -307,6 +320,8 @@ impl Qwen4Ops {
             rms_norm_1p: get("qwen4_rms_norm_1p")?,
             hc_silu_div: get("qwen4_hc_silu_div")?,
             hc_down_fp8_rows: get("qwen4_hc_down_fp8_rows")?,
+            hc_down_splitk_fp8_rows: get("qwen4_hc_down_splitk_fp8_rows")?,
+            hc_up_mix_fp8_rows: get("qwen4_hc_up_mix_fp8_rows")?,
             hc_mix: get("qwen4_hc_mix")?,
             hc_inject: get("qwen4_hc_inject")?,
             hc_inject_rms_norm_1p: get("qwen4_hc_inject_rms_norm_1p")?,
@@ -324,6 +339,8 @@ impl Qwen4Ops {
             gdn_recurrence: get("qwen4_gdn_recurrence")?,
             gdn_prefill_chunk32: get("qwen4_gdn_prefill_chunk32")?,
             gdn_recurrence_verify: get("qwen4_gdn_recurrence_verify")?,
+            gdn_recurrence_verify_record: get("qwen4_gdn_recurrence_verify_record")?,
+            gdn_commit_replay: get("qwen4_gdn_commit_replay")?,
             rms_norm_gated: get("qwen4_rms_norm_gated")?,
             qsa_prep_kv: get("qwen4_qsa_prep_kv")?,
             qsa_prep_kv_fp8: get("qwen4_qsa_prep_kv_fp8")?,
@@ -346,9 +363,18 @@ impl Qwen4Ops {
             qsa_attention_fp8_split_reduce: get("qwen4_qsa_attention_fp8_split_reduce")?,
             moe_router: get("qwen4_moe_router")?,
             moe_router_256: get("qwen4_moe_router_256")?,
+            moe_router_dedup_256: get("qwen4_moe_router_dedup_256")?,
+            small_bf16_k2048_rows: get("qwen4_small_bf16_k2048_rows")?,
+            shared_gate_up_swiglu_fp8_rows: get("qwen4_shared_gate_up_swiglu_fp8_rows")?,
+            linear_fp8_k512_warp_rows: get("qwen4_linear_fp8_k512_warp_rows")?,
+            linear_fp8_k2048_warp_rows: get("qwen4_linear_fp8_k2048_warp_rows")?,
+            linear_fp8_k4096_warp_rows: get("qwen4_linear_fp8_k4096_warp_rows")?,
             swiglu: get("qwen4_swiglu")?,
             experts_gate_up_decode: get("qwen4_experts_gate_up_nvfp4_decode")?,
             experts_down_combine_decode: get("qwen4_experts_down_combine_nvfp4_decode")?,
+            experts_gate_up_dedup: get("qwen4_experts_gate_up_nvfp4_dedup")?,
+            experts_down_dedup: get("qwen4_experts_down_nvfp4_dedup")?,
+            experts_reduce_shared: get("qwen4_experts_reduce_shared")?,
             experts_gate_up_rows: get("qwen4_experts_gate_up_nvfp4_rows")?,
             experts_down_combine_rows: get("qwen4_experts_down_combine_nvfp4_rows")?,
             pack_verify_tokens: get("qwen4_pack_verify_tokens")?,
@@ -603,6 +629,108 @@ impl Qwen4Ops {
         // SAFETY: buffer shapes validated above; kernel reads only read-only weights before `pdl_wait()`.
         unsafe {
             args.launch_pdl(stream, &self.hc_down_fp8_rows, cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Two-kernel PDL-overlapped Tensor Core FP8 HC pre-mix for `hidden = 2048, hc_count = 4,
+    /// lr = 256, rows = 1..=8`:
+    /// 1. `qwen4_hc_down_splitk_fp8_rows`: 8-way split-K MMA projection of `down` + optional
+    ///    `block_inject` into `partials`.
+    /// 2. `qwen4_hc_up_mix_fp8_rows`: reduces `partials`, applies `hc_silu_div` + `input_mix_up`
+    ///    MMA + `hc_mix` directly into `mixed` (and optional `inj_w_out`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or either CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the fused two-stage HC CUDA kernel signatures"
+    )]
+    pub fn hc_fp8_fused_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        down_q: &impl DeviceIn<u8>,
+        down_s: &impl DeviceIn<f32>,
+        up_q: &impl DeviceIn<u8>,
+        up_s: &impl DeviceIn<f32>,
+        inject_w: Option<&CudaSlice<bf16>>,
+        hn: &impl DeviceIn<bf16>,
+        partials: &mut CudaSlice<f32>,
+        mixed: &mut impl DeviceOut<bf16>,
+        inj_w_out: Option<&mut CudaSlice<f32>>,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        const HIDDEN: usize = 2048;
+        const HC_COUNT: usize = 4;
+        const HC_H: usize = HIDDEN * HC_COUNT;
+        const LR: usize = 256;
+        const SPLITS: usize = 8;
+
+        ensure!(
+            (1..=8).contains(&rows),
+            "hc_fp8_fused_rows requires 1..=8 rows"
+        );
+        let down_q = down_q.view();
+        let down_s = down_s.view();
+        let up_q = up_q.view();
+        let up_s = up_s.view();
+        let hn = hn.view();
+        let mut mixed = mixed.view_mut();
+        ensure!(down_q.len() >= LR * HC_H && down_s.len() >= LR);
+        ensure!(up_q.len() >= HC_H * LR && up_s.len() >= HC_H);
+        ensure!(hn.len() >= rows * HC_H && mixed.len() >= rows * HIDDEN);
+
+        let has_inj = inject_w.is_some() && inj_w_out.is_some();
+        let stride = LR + if has_inj { HC_COUNT } else { 0 };
+        ensure!(partials.len() >= SPLITS * rows * stride);
+
+        let (inj_w_ptr, inj_out_ptr) = match (inject_w, inj_w_out) {
+            (Some(iw), Some(io)) => {
+                ensure!(iw.len() >= HC_COUNT * HC_H);
+                ensure!(io.len() >= rows * HC_COUNT);
+                (iw.device_ptr(stream).0, io.device_ptr_mut(stream).0)
+            }
+            _ => (0u64, 0u64),
+        };
+
+        let down_cfg = LaunchConfig {
+            grid_dim: (16 + u32::from(has_inj), SPLITS as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut down_args = KernelArgs::default();
+        down_args
+            .ptr(&down_q, stream)
+            .u64(inj_w_ptr)
+            .ptr(&hn, stream)
+            .ptr_mut(partials, stream)
+            .i32(i32::try_from(rows)?)
+            .i32(i32::try_from(stride)?);
+        // SAFETY: buffer shapes validated above; only read-only weights are preloaded before `pdl_wait()`.
+        unsafe {
+            down_args.launch_pdl(stream, &self.hc_down_splitk_fp8_rows, down_cfg)?;
+        }
+
+        let up_cfg = LaunchConfig {
+            grid_dim: ((HIDDEN / 16) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut up_args = KernelArgs::default();
+        up_args
+            .ptr(&up_q, stream)
+            .ptr(&up_s, stream)
+            .ptr(&down_s, stream)
+            .ptr(partials, stream)
+            .ptr(&hn, stream)
+            .ptr_mut(&mut mixed, stream)
+            .u64(inj_out_ptr)
+            .i32(i32::try_from(rows)?)
+            .i32(i32::try_from(stride)?);
+        // SAFETY: buffer shapes validated above; only read-only weights/scales are preloaded before `pdl_wait()`.
+        unsafe {
+            up_args.launch_pdl(stream, &self.hc_up_mix_fp8_rows, up_cfg)?;
         }
         Ok(())
     }
@@ -1067,14 +1195,14 @@ impl Qwen4Ops {
         let b_in = b_in.view();
         let a_in = a_in.view();
         let mut core_out = core_out.view_mut();
-        let (kernel, grid_mult) = if rows >= 32 {
-            (&self.gdn_prefill_chunk32, 8usize)
+        let (kernel, grid_mult, block_dim) = if rows >= 32 {
+            (&self.gdn_prefill_chunk32, 8usize, BLOCK_128)
         } else {
-            (&self.gdn_recurrence, 4usize)
+            (&self.gdn_recurrence, 4usize, BLOCK_256)
         };
         let cfg = LaunchConfig {
             grid_dim: (u32::try_from(value_heads * grid_mult)?, 1, 1),
-            block_dim: (BLOCK_128, 1, 1),
+            block_dim: (block_dim, 1, 1),
             shared_mem_bytes: 0,
         };
         let rows_i = i32::try_from(rows)?;
@@ -2104,6 +2232,7 @@ impl Qwen4Ops {
         let inter_i = i32::try_from(inter)?;
         let hidden_i = i32::try_from(hidden)?;
 
+        let down_tiles = hidden.div_ceil(4);
         if rows == 1 {
             // SAFETY: decode-specialized launch with verified dimensions.
             unsafe {
@@ -2140,7 +2269,7 @@ impl Qwen4Ops {
                     .arg(&inter_i)
                     .arg(&hidden_i)
                     .launch(LaunchConfig {
-                        grid_dim: (u32::try_from(hidden.div_ceil(4))?, 1, 1),
+                        grid_dim: (u32::try_from(down_tiles)?, 1, 1),
                         block_dim: (BLOCK_128, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
@@ -2188,11 +2317,165 @@ impl Qwen4Ops {
                     .arg(&inter_i)
                     .arg(&hidden_i)
                     .launch(LaunchConfig {
-                        grid_dim: (u32::try_from(rows)?, u32::try_from(hidden.div_ceil(4))?, 1),
+                        grid_dim: (u32::try_from(rows)?, u32::try_from(down_tiles)?, 1),
                         block_dim: (BLOCK_128, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
             }
+        }
+        Ok(())
+    }
+
+    /// Fused multi-row (`rows = 2..=8`, `num_experts = 256`, `top_k = 8`) softmax top-k router +
+    /// ascending-ID expert deduplication for [`Self::experts_nvfp4_dedup`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or the CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the fused router + dedup CUDA kernel signature"
+    )]
+    pub fn moe_router_dedup_256(
+        &self,
+        stream: &Arc<CudaStream>,
+        logits: &impl DeviceIn<bf16>,
+        topk_ids: &mut CudaSlice<i32>,
+        topk_weights: &mut CudaSlice<f32>,
+        dedup_meta: &mut CudaSlice<u32>,
+        dedup_count: &mut CudaSlice<i32>,
+        rows: usize,
+        norm_topk: bool,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            (2..=8).contains(&rows),
+            "moe_router_dedup_256 requires rows in 2..=8"
+        );
+        let logits = logits.view();
+        ensure!(logits.len() >= rows * 256);
+        ensure!(topk_ids.len() >= rows * 8 && topk_weights.len() >= rows * 8);
+        ensure!(dedup_meta.len() >= rows * 8 * 2 && !dedup_count.is_empty());
+        let rows_i = i32::try_from(rows)?;
+        let norm_i = i32::from(norm_topk);
+        // SAFETY: buffer shapes validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.moe_router_dedup_256)
+                .arg(&logits)
+                .arg(topk_ids)
+                .arg(topk_weights)
+                .arg(dedup_meta)
+                .arg(dedup_count)
+                .arg(&rows_i)
+                .arg(&norm_i)
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Deduplicated multi-row (`rows = 2..=8`, `hidden = 2048`, `inter = 512`, `top_k = 8`) NVFP4
+    /// routed expert MLP + deterministic slot-order combine + fused shared expert add.
+    /// Bit-exact match with `rows == 1` [`Self::experts_nvfp4`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or any CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the three deduplicated expert MLP CUDA kernels"
+    )]
+    pub fn experts_nvfp4_dedup(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        dedup_meta: &CudaSlice<u32>,
+        dedup_count: &CudaSlice<i32>,
+        topk_weights: &CudaSlice<f32>,
+        gate_w: &CudaSlice<u8>,
+        gate_s: &CudaSlice<u8>,
+        gate_s2: &CudaSlice<f32>,
+        up_w: &CudaSlice<u8>,
+        up_s: &CudaSlice<u8>,
+        up_s2: &CudaSlice<f32>,
+        down_w: &CudaSlice<u8>,
+        down_s: &CudaSlice<u8>,
+        down_s2: &CudaSlice<f32>,
+        mid: &mut CudaSlice<bf16>,
+        down_part: &mut CudaSlice<bf16>,
+        shared_out: &impl DeviceIn<bf16>,
+        shared_gate: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        inter: usize,
+        hidden: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            (2..=8).contains(&rows) && hidden == 2048 && inter == 512,
+            "experts_nvfp4_dedup requires rows in 2..=8, hidden=2048, inter=512"
+        );
+        let x = x.view();
+        let shared_out = shared_out.view();
+        let shared_gate = shared_gate.view();
+        let mut out = out.view_mut();
+        let max_unique = u32::try_from(rows * 8)?;
+        let rows_i = i32::try_from(rows)?;
+        let inter_i = i32::try_from(inter)?;
+        let hidden_i = i32::try_from(hidden)?;
+        // SAFETY: buffer shapes validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.experts_gate_up_dedup)
+                .arg(&x)
+                .arg(dedup_meta)
+                .arg(dedup_count)
+                .arg(gate_w)
+                .arg(gate_s)
+                .arg(gate_s2)
+                .arg(up_w)
+                .arg(up_s)
+                .arg(up_s2)
+                .arg(&mut *mid)
+                .arg(&inter_i)
+                .arg(&hidden_i)
+                .launch(LaunchConfig {
+                    grid_dim: (max_unique, u32::try_from(inter / 4)?, 1),
+                    block_dim: (BLOCK_128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            stream
+                .launch_builder(&self.experts_down_dedup)
+                .arg(&*mid)
+                .arg(dedup_meta)
+                .arg(dedup_count)
+                .arg(down_w)
+                .arg(down_s)
+                .arg(down_s2)
+                .arg(&mut *down_part)
+                .arg(&inter_i)
+                .arg(&hidden_i)
+                .launch(LaunchConfig {
+                    grid_dim: (max_unique, u32::try_from(hidden / 16)?, 1),
+                    block_dim: (BLOCK_128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            stream
+                .launch_builder(&self.experts_reduce_shared)
+                .arg(&*down_part)
+                .arg(topk_weights)
+                .arg(&shared_out)
+                .arg(&shared_gate)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&hidden_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, u32::try_from(hidden / 256)?, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
         }
         Ok(())
     }
@@ -2843,9 +3126,277 @@ impl Qwen4Ops {
                 .arg(&value_heads_i)
                 .launch(LaunchConfig {
                     grid_dim: (u32::try_from(value_heads * 4)?, 1, 1),
-                    block_dim: (BLOCK_128, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
+        }
+        Ok(())
+    }
+
+    /// Zero-snapshot read-only verify variant of GDN recurrence: runs all `rows` steps in
+    /// registers without mutating `state_in` and records only `(k, v, decay, beta)` for
+    /// [`Self::gdn_commit_replay`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or the CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn gdn_recurrence_verify_record(
+        &self,
+        stream: &Arc<CudaStream>,
+        conv_qkv: &impl DeviceIn<bf16>,
+        b_in: &impl DeviceIn<bf16>,
+        a_in: &impl DeviceIn<bf16>,
+        a_log: &CudaSlice<f32>,
+        dt_bias: &CudaSlice<f32>,
+        state_in: &CudaSlice<f32>,
+        rec_k: &mut CudaSlice<f32>,
+        rec_v: &mut CudaSlice<f32>,
+        rec_db: &mut CudaSlice<f32>,
+        core_out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        key_heads: usize,
+        value_heads: usize,
+    ) -> anyhow::Result<()> {
+        let conv_qkv = conv_qkv.view();
+        let b_in = b_in.view();
+        let a_in = a_in.view();
+        let mut core_out = core_out.view_mut();
+        let rows_i = i32::try_from(rows)?;
+        let key_heads_i = i32::try_from(key_heads)?;
+        let value_heads_i = i32::try_from(value_heads)?;
+        // SAFETY: buffer shapes validated by model allocation.
+        unsafe {
+            stream
+                .launch_builder(&self.gdn_recurrence_verify_record)
+                .arg(&conv_qkv)
+                .arg(&b_in)
+                .arg(&a_in)
+                .arg(a_log)
+                .arg(dt_bias)
+                .arg(state_in)
+                .arg(rec_k)
+                .arg(rec_v)
+                .arg(rec_db)
+                .arg(&mut core_out)
+                .arg(&rows_i)
+                .arg(&key_heads_i)
+                .arg(&value_heads_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(value_heads * 4)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Replays `keep` (`1..=8`) recorded GDN updates onto `state` in-place AND fuses the `conv`
+    /// rollback copy (`conv_src -> conv_dst`) after verify commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or the CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn gdn_commit_replay(
+        &self,
+        stream: &Arc<CudaStream>,
+        rec_k: &CudaSlice<f32>,
+        rec_v: &CudaSlice<f32>,
+        rec_db: &CudaSlice<f32>,
+        state: &mut CudaSlice<f32>,
+        conv_src: &impl DeviceIn<bf16>,
+        conv_dst: &mut CudaSlice<bf16>,
+        keep: usize,
+        key_heads: usize,
+        value_heads: usize,
+    ) -> anyhow::Result<()> {
+        let conv_src = conv_src.view();
+        let conv_elems = i32::try_from(conv_dst.len())?;
+        let keep_i = i32::try_from(keep)?;
+        let key_heads_i = i32::try_from(key_heads)?;
+        let value_heads_i = i32::try_from(value_heads)?;
+        // SAFETY: buffer shapes validated by model allocation.
+        unsafe {
+            stream
+                .launch_builder(&self.gdn_commit_replay)
+                .arg(rec_k)
+                .arg(rec_v)
+                .arg(rec_db)
+                .arg(state)
+                .arg(&conv_src)
+                .arg(conv_dst)
+                .arg(&conv_elems)
+                .arg(&keep_i)
+                .arg(&key_heads_i)
+                .arg(&value_heads_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(value_heads * 4)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// High-occupancy PDL paired BF16 projection (`w0[n0, 2048]` + `w1[n1, 2048]`, `rows` in `1..=8`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or the CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the paired BF16 projection CUDA kernel signature"
+    )]
+    pub fn small_bf16_k2048_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        w0: &impl DeviceIn<bf16>,
+        w1: &impl DeviceIn<bf16>,
+        x: &impl DeviceIn<bf16>,
+        out0: &mut impl DeviceOut<bf16>,
+        out1: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        n0: usize,
+        n1: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            (1..=8).contains(&rows),
+            "small_bf16_k2048_rows requires 1..=8 rows"
+        );
+        let w0 = w0.view();
+        let w1 = w1.view();
+        let x = x.view();
+        let mut out0 = out0.view_mut();
+        let mut out1 = out1.view_mut();
+        ensure!(w0.len() >= n0 * 2048 && w1.len() >= n1 * 2048 && x.len() >= rows * 2048);
+        ensure!(out0.len() >= rows * n0 && out1.len() >= rows * n1);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from((n0 + n1).div_ceil(8))?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = KernelArgs::default();
+        args.ptr(&w0, stream)
+            .ptr(&w1, stream)
+            .ptr(&x, stream)
+            .ptr_mut(&mut out0, stream)
+            .ptr_mut(&mut out1, stream)
+            .i32(i32::try_from(rows)?)
+            .i32(i32::try_from(n0)?)
+            .i32(i32::try_from(n1)?);
+        // SAFETY: buffer shapes validated above; kernel preloads read-only weights before `pdl_wait()`.
+        unsafe {
+            args.launch_pdl(stream, &self.small_bf16_k2048_rows, cfg)?;
+        }
+        Ok(())
+    }
+
+    /// High-occupancy PDL fused shared-expert `gate_proj` + `up_proj` (FP8 `[inter, 2048]`) +
+    /// SwiGLU (`rows` in `1..=8`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or the CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the fused shared-expert SwiGLU CUDA kernel signature"
+    )]
+    pub fn shared_gate_up_swiglu_fp8_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        gate_q: &impl DeviceIn<u8>,
+        gate_s: &impl DeviceIn<f32>,
+        up_q: &impl DeviceIn<u8>,
+        up_s: &impl DeviceIn<f32>,
+        x: &impl DeviceIn<bf16>,
+        act_out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        inter: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            (1..=8).contains(&rows),
+            "shared_gate_up_swiglu_fp8_rows requires 1..=8 rows"
+        );
+        let gate_q = gate_q.view();
+        let gate_s = gate_s.view();
+        let up_q = up_q.view();
+        let up_s = up_s.view();
+        let x = x.view();
+        let mut act_out = act_out.view_mut();
+        ensure!(gate_q.len() >= inter * 2048 && gate_s.len() >= inter);
+        ensure!(up_q.len() >= inter * 2048 && up_s.len() >= inter);
+        ensure!(x.len() >= rows * 2048 && act_out.len() >= rows * inter);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(inter.div_ceil(8))?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = KernelArgs::default();
+        args.ptr(&gate_q, stream)
+            .ptr(&gate_s, stream)
+            .ptr(&up_q, stream)
+            .ptr(&up_s, stream)
+            .ptr(&x, stream)
+            .ptr_mut(&mut act_out, stream)
+            .i32(i32::try_from(rows)?)
+            .i32(i32::try_from(inter)?);
+        // SAFETY: buffer shapes validated above; kernel preloads read-only weights/scales before `pdl_wait()`.
+        unsafe {
+            args.launch_pdl(stream, &self.shared_gate_up_swiglu_fp8_rows, cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Zero-SMEM, zero-barrier PDL FP8 warp-per-row projection for `k in {512, 2048, 4096}`,
+    /// `rows in 1..=8`, up to 4 batched outputs sharing `x`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or the CUDA launch fails.
+    pub fn linear_fp8_warp_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        segs: &[(u64, u64, u64, usize)],
+        x_ptr: u64,
+        rows: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            (1..=8).contains(&rows) && (1..=4).contains(&segs.len()),
+            "linear_fp8_warp_rows requires 1..=8 rows and 1..=4 segments"
+        );
+        let (func, block_dim, tile_rows) = match k {
+            512 => (&self.linear_fp8_k512_warp_rows, 64u32, 8usize),
+            2048 => (&self.linear_fp8_k2048_warp_rows, 64u32, 16usize),
+            4096 => (&self.linear_fp8_k4096_warp_rows, BLOCK_128, 8usize),
+            _ => anyhow::bail!("linear_fp8_warp_rows unsupported k={k}"),
+        };
+        let total_n: usize = segs.iter().map(|s| s.3).sum();
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(total_n.div_ceil(tile_rows))?, 1, 1),
+            block_dim: (block_dim, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = KernelArgs::default();
+        for i in 0..4 {
+            let (w_ptr, s_ptr, o_ptr, out_rows) = segs.get(i).copied().unwrap_or((0, 0, 0, 0));
+            args.u64(w_ptr)
+                .u64(s_ptr)
+                .u64(o_ptr)
+                .i32(i32::try_from(out_rows)?);
+        }
+        args.u64(x_ptr).i32(i32::try_from(rows)?);
+        // SAFETY: callers validate all segment device pointers and sizes; kernel preloads only
+        // read-only weights/scales before `pdl_wait()`.
+        unsafe {
+            args.launch_pdl(stream, func, cfg)?;
         }
         Ok(())
     }
@@ -4128,21 +4679,22 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let hidden_i = i32::try_from(hidden)?;
         let rank_i = i32::try_from(rank)?;
-        // SAFETY: buffer lengths and rank bounds validated above.
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = KernelArgs::default();
+        args.ptr_mut(&mut y, stream)
+            .ptr(&basis, stream)
+            .i32(rows_i)
+            .i32(hidden_i)
+            .i32(rank_i)
+            .f32(strength);
+        // SAFETY: buffer lengths and rank bounds validated above; kernel preloads read-only `basis`
+        // before `pdl_wait()`.
         unsafe {
-            stream
-                .launch_builder(&self.project_out_basis)
-                .arg(&mut y)
-                .arg(&basis)
-                .arg(&rows_i)
-                .arg(&hidden_i)
-                .arg(&rank_i)
-                .arg(&strength)
-                .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(rows)?, 1, 1),
-                    block_dim: (BLOCK_256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+            args.launch_pdl(stream, &self.project_out_basis, cfg)?;
         }
         Ok(())
     }

@@ -9,7 +9,9 @@ use std::{
 };
 
 use anyhow::{Context as _, ensure};
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, CudaView, CudaViewMut};
+use cudarc::driver::{
+    CudaContext, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _, DevicePtrMut as _,
+};
 use half::bf16;
 use siphon::Qwen4Config;
 
@@ -46,6 +48,12 @@ const IDX_SCORE_TILE: usize = 64;
 
 /// Default chunk size for Qwen 4 prompt prefill (1024 amortizes all 256 experts in 1 load).
 pub const DEFAULT_QWEN4_CHUNK: usize = 1024;
+
+/// High-headroom prefill chunk size (2048 fills `kTileT = 64` per NVFP4 expert tile on 32 GiB GPUs).
+const HIGH_HEADROOM_QWEN4_CHUNK: usize = 2048;
+
+/// Minimum free VRAM (after KV cache allocation) required to auto-select [`HIGH_HEADROOM_QWEN4_CHUNK`].
+const HIGH_HEADROOM_MIN_FREE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 /// Maximum speculative MTP draft tokens per round.
 pub const MAX_QWEN4_DRAFT: usize = 4;
@@ -472,8 +480,12 @@ enum LayerState {
 struct VerifyRuntime {
     /// Per-layer GDN conv rollback snapshots (`[MAX_QWEN4_VERIFY, 3, conv_dim]`).
     gdn_conv_hist: Vec<CudaSlice<bf16>>,
-    /// Per-layer GDN recurrent rollback snapshots (`[MAX_QWEN4_VERIFY, nv, 128, 128]`).
-    gdn_state_hist: Vec<CudaSlice<f32>>,
+    /// Per-layer recorded normalized GDN keys (`[MAX_QWEN4_VERIFY, nk * 128]`).
+    gdn_rec_k: Vec<CudaSlice<f32>>,
+    /// Per-layer recorded GDN values (`[MAX_QWEN4_VERIFY, nv * 128]`).
+    gdn_rec_v: Vec<CudaSlice<f32>>,
+    /// Per-layer recorded GDN `(decay, beta)` pairs (`[MAX_QWEN4_VERIFY, nv * 2]`).
+    gdn_rec_db: Vec<CudaSlice<f32>>,
     /// PLE dilated conv rollback snapshots (`[MAX_QWEN4_VERIFY, 9, hc_h]`).
     ple_conv_hist: Option<CudaSlice<bf16>>,
     /// Per-layer QSA `idx_tail` rollback snapshots (`[MAX_QWEN4_VERIFY, 4, idx_head_dim]`).
@@ -494,19 +506,23 @@ impl VerifyRuntime {
     fn new(stream: &Arc<CudaStream>, cfg: &Qwen4Config) -> anyhow::Result<Self> {
         let hc_h = cfg.hc_hidden_size();
         let conv_dim = cfg.linear_conv_dim();
+        let nk = cfg.linear_num_key_heads;
         let nv = cfg.linear_num_value_heads;
         let has_ple = (0..cfg.num_hidden_layers).any(|l| cfg.has_ple(l));
 
         let mut gdn_conv_hist = Vec::new();
-        let mut gdn_state_hist = Vec::new();
+        let mut gdn_rec_k = Vec::new();
+        let mut gdn_rec_v = Vec::new();
+        let mut gdn_rec_db = Vec::new();
         let mut qsa_idx_tail_hist = Vec::new();
         for lt in &cfg.layer_types {
             match lt {
                 siphon::Qwen4LayerType::LinearAttention => {
                     gdn_conv_hist
                         .push(stream.alloc_zeros::<bf16>(MAX_QWEN4_VERIFY * 3 * conv_dim)?);
-                    gdn_state_hist
-                        .push(stream.alloc_zeros::<f32>(MAX_QWEN4_VERIFY * nv * 128 * 128)?);
+                    gdn_rec_k.push(stream.alloc_zeros::<f32>(MAX_QWEN4_VERIFY * nk * 128)?);
+                    gdn_rec_v.push(stream.alloc_zeros::<f32>(MAX_QWEN4_VERIFY * nv * 128)?);
+                    gdn_rec_db.push(stream.alloc_zeros::<f32>(MAX_QWEN4_VERIFY * nv * 2)?);
                 }
                 siphon::Qwen4LayerType::FullAttention => {
                     qsa_idx_tail_hist.push(
@@ -523,7 +539,9 @@ impl VerifyRuntime {
 
         Ok(Self {
             gdn_conv_hist,
-            gdn_state_hist,
+            gdn_rec_k,
+            gdn_rec_v,
+            gdn_rec_db,
             ple_conv_hist,
             qsa_idx_tail_hist,
             verify_logits: stream.alloc_zeros::<bf16>(MAX_QWEN4_VERIFY * cfg.vocab_size)?,
@@ -621,6 +639,7 @@ struct Scratch {
     hyper: CudaSlice<bf16>,
     hyper_normed: CudaSlice<bf16>,
     hc_down: CudaSlice<bf16>,
+    hc_down_partials: CudaSlice<f32>,
     hc_up: CudaSlice<bf16>,
     hc_inj_logits: CudaSlice<bf16>,
     hc_inj_w: CudaSlice<f32>,
@@ -648,6 +667,9 @@ struct Scratch {
     router_logits: CudaSlice<bf16>,
     topk_ids: CudaSlice<i32>,
     topk_weights: CudaSlice<f32>,
+    moe_dedup_meta: CudaSlice<u32>,
+    moe_dedup_count: CudaSlice<i32>,
+    moe_down_part: CudaSlice<bf16>,
     shared_gate_proj: CudaSlice<bf16>,
     shared_up_proj: CudaSlice<bf16>,
     shared_act: CudaSlice<bf16>,
@@ -689,6 +711,8 @@ impl Scratch {
             hyper: stream.alloc_zeros::<bf16>(max_chunk * hc_h)?,
             hyper_normed: stream.alloc_zeros::<bf16>(max_chunk * hc_h)?,
             hc_down: stream.alloc_zeros::<bf16>(max_chunk * cfg.hc_lowrank)?,
+            hc_down_partials: stream
+                .alloc_zeros::<f32>(8 * MAX_QWEN4_VERIFY * (cfg.hc_lowrank + cfg.hc_count))?,
             hc_up: stream.alloc_zeros::<bf16>(max_chunk * hc_h)?,
             hc_inj_logits: stream.alloc_zeros::<bf16>(max_chunk * cfg.hc_count)?,
             hc_inj_w: stream.alloc_zeros::<f32>(max_chunk * cfg.hc_count)?,
@@ -735,6 +759,11 @@ impl Scratch {
             router_logits: stream.alloc_zeros::<bf16>(max_chunk * cfg.num_experts)?,
             topk_ids: stream.alloc_zeros::<i32>(max_chunk * cfg.num_experts_per_tok)?,
             topk_weights: stream.alloc_zeros::<f32>(max_chunk * cfg.num_experts_per_tok)?,
+            moe_dedup_meta: stream
+                .alloc_zeros::<u32>(MAX_QWEN4_VERIFY * cfg.num_experts_per_tok * 2)?,
+            moe_dedup_count: stream.alloc_zeros::<i32>(1)?,
+            moe_down_part: stream
+                .alloc_zeros::<bf16>(MAX_QWEN4_VERIFY * cfg.num_experts_per_tok * h)?,
             shared_gate_proj: stream
                 .alloc_zeros::<bf16>(max_chunk * cfg.shared_expert_intermediate_size)?,
             shared_up_proj: stream
@@ -894,6 +923,33 @@ impl DenseLinear {
                 })
                 .collect();
             return self.gemm_bf16(stream, &mut bf16s, m);
+        }
+
+        if (1..=8).contains(&m) && products.len() <= 4 && matches!(k, 512 | 2048 | 4096) {
+            let x_ptr = products[0].x.device_ptr(stream).0;
+            let same_x = products
+                .iter()
+                .all(|p| p.x.device_ptr(stream).0 == x_ptr && p.x.len() >= m * k);
+            let total_n: usize = products.iter().map(|p| p.w.rows()).sum();
+            // Route dense projections (`total_n <= 32768`) to our zero-SMEM, evict-first PDL
+            // warp-per-row kernel (`100%` SM utilization on `N=2048` and `GDN/QSA`, bit-exact
+            // `m=1 == m=2..=8`), keeping full 248K `lm_head` on `LinearRows` (which already hits
+            // 97% DRAM BW with 15,520 tiles).
+            if same_x && total_n <= 32_768 {
+                let mut segs = [(0u64, 0u64, 0u64, 0usize); 4];
+                for (i, p) in products.iter_mut().enumerate() {
+                    let Qwen4DenseMatrix::Fp8(f) = p.w else {
+                        unreachable!("DenseLinear::run requires homogeneous BF16/FP8 batch");
+                    };
+                    segs[i] = (
+                        f.q.device_ptr(stream).0,
+                        f.scale.device_ptr(stream).0,
+                        p.out.device_ptr_mut(stream).0,
+                        f.rows,
+                    );
+                }
+                return ops.linear_fp8_warp_rows(stream, &segs[..products.len()], x_ptr, m, k);
+            }
         }
 
         if (1..=32).contains(&m) && self.rows.supports(k) {
@@ -1438,8 +1494,24 @@ impl Qwen4Model {
         }
 
         // `Scratch::idx_scores` is tiled to `IDX_SCORE_TILE` (64) rows regardless of `max_chunk`,
-        // so all KV modes and capacities safely use the full 1024-token prefill chunk.
-        let max_chunk = DEFAULT_QWEN4_CHUNK.min(capacity).max(MAX_QWEN4_VERIFY);
+        // so scratch scales linearly (~190 MiB per 1024 tokens). When VRAM headroom permits
+        // (>= 2 GiB free after KV cache allocation, e.g., RTX 5090 32 GiB even at 512K), raise
+        // prefill chunk size to 2048 so grouped NVFP4 experts hit full `kTileT = 64` tiles
+        // (`2048 * 8 / 256 = 64` tokens/expert) and halve MoE/dense weight reloads across long prompts.
+        let default_chunk = if gpu
+            .memory()
+            .is_ok_and(|m| m.free >= HIGH_HEADROOM_MIN_FREE_BYTES)
+        {
+            HIGH_HEADROOM_QWEN4_CHUNK
+        } else {
+            DEFAULT_QWEN4_CHUNK
+        };
+        let requested_chunk = std::env::var("SIPHON_QWEN4_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= MAX_QWEN4_VERIFY)
+            .unwrap_or(default_chunk);
+        let max_chunk = requested_chunk.min(capacity).max(MAX_QWEN4_VERIFY);
         let fp8_scratch_vals = if weights.has_fp8_dense() {
             max_chunk * config.hidden_size * 5
         } else {
@@ -1513,7 +1585,13 @@ impl Qwen4Model {
         if weights.has_fp8_dense() && self.fp8_scratch.values().len() < need_fp8_vals {
             self.fp8_scratch = Fp8Rows::new(&self.stream, need_fp8_vals)?;
         }
-        let runtime = Qwen4Dflash2Runtime::new(gpu, weights, self.scratch.max_chunk, causal_block)?;
+        let runtime = Qwen4Dflash2Runtime::new(
+            gpu,
+            weights,
+            &self.weights.lm_head,
+            self.scratch.max_chunk,
+            causal_block,
+        )?;
         self.dflash2 = Some(runtime);
         self.decode_graphs.clear();
         if let Some(verify) = &mut self.verify {
@@ -1645,7 +1723,7 @@ impl Qwen4Model {
             mtp.reset(&self.stream)?;
         }
         if let Some(dflash2) = &mut self.dflash2 {
-            dflash2.reset(&self.stream)?;
+            dflash2.reset(&self.stream, &self.weights.lm_head)?;
         }
         self.pos = 0;
         Ok(())
@@ -1666,6 +1744,9 @@ impl Qwen4Model {
             self.capacity
         );
 
+        if let Some(dflash2) = &mut self.dflash2 {
+            dflash2.note_tokens(&self.stream, &self.weights.lm_head, tokens)?;
+        }
         let chunk = self.scratch.max_chunk;
         let total_chunks = tokens.len().div_ceil(chunk);
         let initial_pos = self.pos;
@@ -2097,6 +2178,11 @@ impl Qwen4Model {
                 keep,
                 old_pos,
             )?;
+            dflash2.note_tokens(
+                &self.stream,
+                &self.weights.lm_head,
+                &[target_preds[accepted]],
+            )?;
         }
         self.pos = old_pos + keep;
 
@@ -2288,6 +2374,11 @@ impl Qwen4Model {
                 keep,
                 old_pos,
             )?;
+            dflash2.note_tokens(
+                &self.stream,
+                &self.weights.lm_head,
+                &[target_preds[accepted]],
+            )?;
         }
         self.pos = old_pos + keep;
 
@@ -2304,19 +2395,24 @@ impl Qwen4Model {
     fn commit_verify_slot(&mut self, slot: usize, committed_tokens: &[u32]) -> anyhow::Result<()> {
         let conv_dim = self.config.linear_conv_dim();
         let gdn_conv_stride = 3 * conv_dim;
-        let gdn_state_stride = self.config.linear_num_value_heads * 128 * 128;
+        let nk = self.config.linear_num_key_heads;
+        let nv = self.config.linear_num_value_heads;
         let qsa_tail_stride = 4 * self.config.indexer_head_dim;
         let ple_conv_stride = 9 * self.config.hc_hidden_size();
+        let keep = slot + 1;
 
         let verify = self
             .verify
             .as_mut()
             .expect("verify requires verify runtime");
         let stream = &self.stream;
+        let ops = &self.ops;
         let layers = &mut self.layers;
         let ple_states = &mut self.ple_states;
         let gdn_conv_hist = &verify.gdn_conv_hist;
-        let gdn_state_hist = &verify.gdn_state_hist;
+        let gdn_rec_k = &verify.gdn_rec_k;
+        let gdn_rec_v = &verify.gdn_rec_v;
+        let gdn_rec_db = &verify.gdn_rec_db;
         let qsa_idx_tail_hist = &verify.qsa_idx_tail_hist;
         let ple_conv_hist = &verify.ple_conv_hist;
 
@@ -2328,16 +2424,19 @@ impl Qwen4Model {
                 for state in layers.iter_mut() {
                     match state {
                         LayerState::Linear(g) => {
-                            let c_src = &gdn_conv_hist[gdn_idx];
-                            stream.memcpy_dtod(
-                                &c_src.slice(slot * gdn_conv_stride..(slot + 1) * gdn_conv_stride),
-                                &mut g.conv,
-                            )?;
-                            let s_src = &gdn_state_hist[gdn_idx];
-                            stream.memcpy_dtod(
-                                &s_src
-                                    .slice(slot * gdn_state_stride..(slot + 1) * gdn_state_stride),
+                            let c_src = gdn_conv_hist[gdn_idx]
+                                .slice(slot * gdn_conv_stride..(slot + 1) * gdn_conv_stride);
+                            ops.gdn_commit_replay(
+                                stream,
+                                &gdn_rec_k[gdn_idx],
+                                &gdn_rec_v[gdn_idx],
+                                &gdn_rec_db[gdn_idx],
                                 &mut g.recurrent,
+                                &c_src,
+                                &mut g.conv,
+                                keep,
+                                nk,
+                                nv,
                             )?;
                             gdn_idx += 1;
                         }
@@ -3215,6 +3314,39 @@ impl Qwen4Model {
             return Ok(());
         }
 
+        // Fast fused 2-kernel PDL Tensor Core path for FP8 HC decode/verify (`rows = 1..=8`,
+        // `hidden = 2048`, `hc_count = 4`, `lr = 256`): collapses `hc_down + block_inject +
+        // hc_silu_div + input_mix_up + hc_mix` into 2 PDL kernels with 0 `hc_down`/`hc_up` DRAM
+        // round-trips and 100% bit-exact row invariance (`rows = 1` == `rows = 2..=8`).
+        if let (Qwen4DenseMatrix::Fp8(down_fp8), Qwen4DenseMatrix::Fp8(up_fp8)) =
+            (&hc.input_mix_down, &hc.input_mix_up)
+            && (1..=8).contains(&rows)
+            && h == 2048
+            && cfg.hc_count == 4
+            && lr == 256
+        {
+            let hn = scratch.hyper_normed.slice(..rows * hc_h);
+            let mut mixed = scratch.mixed.slice_mut(..rows * h);
+            let (inj_w, inj_out) = if let Some(inject) = &hc.block_inject {
+                (Some(inject), Some(&mut scratch.hc_inj_w))
+            } else {
+                (None, None)
+            };
+            return ops.hc_fp8_fused_rows(
+                stream,
+                &down_fp8.q,
+                &down_fp8.scale,
+                &up_fp8.q,
+                &up_fp8.scale,
+                inj_w,
+                &hn,
+                &mut scratch.hc_down_partials,
+                &mut mixed,
+                inj_out,
+                rows,
+            );
+        }
+
         let hn = scratch.hyper_normed.slice(..rows * hc_h);
         let mut did_silu_div = false;
         match &hc.input_mix_down {
@@ -3560,14 +3692,28 @@ impl Qwen4Model {
                                 rows,
                                 &mut self.fp8_scratch,
                             )?;
-                            self.linear.gemm_bf16(
-                                &self.stream,
-                                &mut [
-                                    Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
-                                    Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
-                                ],
-                                rows,
-                            )?;
+                            if (1..=8).contains(&rows) && h == 2048 {
+                                self.ops.small_bf16_k2048_rows(
+                                    &self.stream,
+                                    &gdn.in_proj_b,
+                                    &gdn.in_proj_a,
+                                    &x,
+                                    &mut b_out,
+                                    &mut a_out,
+                                    rows,
+                                    nv,
+                                    nv,
+                                )?;
+                            } else {
+                                self.linear.gemm_bf16(
+                                    &self.stream,
+                                    &mut [
+                                        Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
+                                        Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
+                                    ],
+                                    rows,
+                                )?;
+                            }
                         }
                     }
 
@@ -3581,7 +3727,7 @@ impl Qwen4Model {
                         rows,
                         conv_dim,
                     )?;
-                    self.ops.gdn_recurrence_verify(
+                    self.ops.gdn_recurrence_verify_record(
                         &self.stream,
                         &self.scratch.conv_qkv.slice(..rows * conv_dim),
                         &self.scratch.b_in.slice(..rows * nv),
@@ -3589,7 +3735,9 @@ impl Qwen4Model {
                         &gdn.a_log,
                         &gdn.dt_bias,
                         &st.recurrent,
-                        &mut verify.gdn_state_hist[gdn_idx],
+                        &mut verify.gdn_rec_k[gdn_idx],
+                        &mut verify.gdn_rec_v[gdn_idx],
+                        &mut verify.gdn_rec_db[gdn_idx],
                         &mut self.scratch.core_or_gate.slice_mut(..rows * v_dim),
                         rows,
                         cfg.linear_num_key_heads,
@@ -3752,6 +3900,7 @@ impl Qwen4Model {
             )?;
 
             let moe = &lw.moe;
+            let mut fused_shared_swiglu = false;
             {
                 let x = self.scratch.mixed.slice(..rows * h);
                 let mut router_out = self
@@ -3775,44 +3924,98 @@ impl Qwen4Model {
                         rows,
                     )?;
                 } else {
-                    self.linear.gemm_bf16(
-                        &self.stream,
-                        &mut [
-                            Bf16Proj::new(&moe.gate, &x, &mut router_out),
-                            Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
-                        ],
-                        rows,
-                    )?;
-                    self.linear.run(
-                        &self.stream,
-                        &self.ops,
-                        &mut [
-                            DenseProj::new(&moe.shared_gate_proj, &x, &mut gate_out),
-                            DenseProj::new(&moe.shared_up_proj, &x, &mut up_out),
-                        ],
-                        rows,
-                        &mut self.fp8_scratch,
-                    )?;
+                    if (1..=8).contains(&rows) && h == 2048 {
+                        self.ops.small_bf16_k2048_rows(
+                            &self.stream,
+                            &moe.gate,
+                            &moe.shared_expert_gate,
+                            &x,
+                            &mut router_out,
+                            &mut scalar_gate_out,
+                            rows,
+                            cfg.num_experts,
+                            1,
+                        )?;
+                    } else {
+                        self.linear.gemm_bf16(
+                            &self.stream,
+                            &mut [
+                                Bf16Proj::new(&moe.gate, &x, &mut router_out),
+                                Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
+                            ],
+                            rows,
+                        )?;
+                    }
+                    if let (Qwen4DenseMatrix::Fp8(sg_f), Qwen4DenseMatrix::Fp8(su_f)) =
+                        (&moe.shared_gate_proj, &moe.shared_up_proj)
+                        && (1..=8).contains(&rows)
+                        && h == 2048
+                    {
+                        self.ops.shared_gate_up_swiglu_fp8_rows(
+                            &self.stream,
+                            &sg_f.q,
+                            &sg_f.scale,
+                            &su_f.q,
+                            &su_f.scale,
+                            &x,
+                            &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
+                            rows,
+                            s_inter,
+                        )?;
+                        fused_shared_swiglu = true;
+                    } else {
+                        self.linear.run(
+                            &self.stream,
+                            &self.ops,
+                            &mut [
+                                DenseProj::new(&moe.shared_gate_proj, &x, &mut gate_out),
+                                DenseProj::new(&moe.shared_up_proj, &x, &mut up_out),
+                            ],
+                            rows,
+                            &mut self.fp8_scratch,
+                        )?;
+                    }
                 }
             }
 
-            self.ops.moe_router(
-                &self.stream,
-                &self.scratch.router_logits.slice(..rows * cfg.num_experts),
-                &mut self.scratch.topk_ids,
-                &mut self.scratch.topk_weights,
-                rows,
-                cfg.num_experts,
-                cfg.num_experts_per_tok,
-                cfg.norm_topk_prob,
-            )?;
-            self.ops.swiglu(
-                &self.stream,
-                &self.scratch.shared_gate_proj.slice(..rows * s_inter),
-                &self.scratch.shared_up_proj.slice(..rows * s_inter),
-                &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
-                rows * s_inter,
-            )?;
+            let use_nvfp4_dedup = matches!(moe.routed, Qwen4RoutedExperts::Nvfp4 { .. })
+                && (2..=MAX_QWEN4_VERIFY).contains(&rows)
+                && cfg.num_experts == 256
+                && cfg.num_experts_per_tok == 8
+                && cfg.moe_intermediate_size == 512
+                && h == 2048;
+            if use_nvfp4_dedup {
+                self.ops.moe_router_dedup_256(
+                    &self.stream,
+                    &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                    &mut self.scratch.topk_ids,
+                    &mut self.scratch.topk_weights,
+                    &mut self.scratch.moe_dedup_meta,
+                    &mut self.scratch.moe_dedup_count,
+                    rows,
+                    cfg.norm_topk_prob,
+                )?;
+            } else {
+                self.ops.moe_router(
+                    &self.stream,
+                    &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                    &mut self.scratch.topk_ids,
+                    &mut self.scratch.topk_weights,
+                    rows,
+                    cfg.num_experts,
+                    cfg.num_experts_per_tok,
+                    cfg.norm_topk_prob,
+                )?;
+            }
+            if !fused_shared_swiglu {
+                self.ops.swiglu(
+                    &self.stream,
+                    &self.scratch.shared_gate_proj.slice(..rows * s_inter),
+                    &self.scratch.shared_up_proj.slice(..rows * s_inter),
+                    &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
+                    rows * s_inter,
+                )?;
+            }
             {
                 let x_sd = self.scratch.shared_act.slice(..rows * s_inter);
                 let mut out_sd = self.scratch.shared_out.slice_mut(..rows * h);
@@ -3839,24 +4042,63 @@ impl Qwen4Model {
                     edit.strength,
                 )?;
             }
-            run_routed_experts(
-                &self.ops,
-                &self.stream,
-                &moe.routed,
-                &self.scratch.mixed.slice(..rows * h),
-                &self.scratch.topk_ids,
-                &self.scratch.topk_weights,
-                &mut self.scratch.expert_mid,
-                &mut self.scratch.expert_group,
-                &self.scratch.shared_out.slice(..rows * h),
-                &self.scratch.shared_gate.slice(..rows),
-                &mut self.scratch.block_out.slice_mut(..rows * h),
-                rows,
-                cfg.num_experts_per_tok,
-                cfg.num_experts,
-                cfg.moe_intermediate_size,
-                h,
-            )?;
+            if use_nvfp4_dedup
+                && let Qwen4RoutedExperts::Nvfp4 {
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    down_s2,
+                } = &moe.routed
+            {
+                self.ops.experts_nvfp4_dedup(
+                    &self.stream,
+                    &self.scratch.mixed.slice(..rows * h),
+                    &self.scratch.moe_dedup_meta,
+                    &self.scratch.moe_dedup_count,
+                    &self.scratch.topk_weights,
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    down_s2,
+                    &mut self.scratch.expert_mid,
+                    &mut self.scratch.moe_down_part,
+                    &self.scratch.shared_out.slice(..rows * h),
+                    &self.scratch.shared_gate.slice(..rows),
+                    &mut self.scratch.block_out.slice_mut(..rows * h),
+                    rows,
+                    cfg.moe_intermediate_size,
+                    h,
+                )?;
+            } else {
+                run_routed_experts(
+                    &self.ops,
+                    &self.stream,
+                    &moe.routed,
+                    &self.scratch.mixed.slice(..rows * h),
+                    &self.scratch.topk_ids,
+                    &self.scratch.topk_weights,
+                    &mut self.scratch.expert_mid,
+                    &mut self.scratch.expert_group,
+                    &self.scratch.shared_out.slice(..rows * h),
+                    &self.scratch.shared_gate.slice(..rows),
+                    &mut self.scratch.block_out.slice_mut(..rows * h),
+                    rows,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                    cfg.moe_intermediate_size,
+                    h,
+                )?;
+            }
             if let Some(edit) = self
                 .abliteration
                 .as_ref()
@@ -4145,14 +4387,28 @@ impl Qwen4Model {
                                 rows,
                                 &mut self.fp8_scratch,
                             )?;
-                            self.linear.gemm_bf16(
-                                &self.stream,
-                                &mut [
-                                    Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
-                                    Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
-                                ],
-                                rows,
-                            )?;
+                            if (1..=8).contains(&rows) && h == 2048 {
+                                self.ops.small_bf16_k2048_rows(
+                                    &self.stream,
+                                    &gdn.in_proj_b,
+                                    &gdn.in_proj_a,
+                                    &x,
+                                    &mut b_out,
+                                    &mut a_out,
+                                    rows,
+                                    nv,
+                                    nv,
+                                )?;
+                            } else {
+                                self.linear.gemm_bf16(
+                                    &self.stream,
+                                    &mut [
+                                        Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
+                                        Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
+                                    ],
+                                    rows,
+                                )?;
+                            }
                         }
                     }
 
@@ -4333,6 +4589,7 @@ impl Qwen4Model {
 
             // MoE: router + shared expert + NVFP4 routed experts.
             let moe = &lw.moe;
+            let mut fused_shared_swiglu = false;
             {
                 let x = self.scratch.mixed.slice(..rows * h);
                 let mut router_out = self
@@ -4356,44 +4613,98 @@ impl Qwen4Model {
                         rows,
                     )?;
                 } else {
-                    self.linear.gemm_bf16(
-                        &self.stream,
-                        &mut [
-                            Bf16Proj::new(&moe.gate, &x, &mut router_out),
-                            Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
-                        ],
-                        rows,
-                    )?;
-                    self.linear.run(
-                        &self.stream,
-                        &self.ops,
-                        &mut [
-                            DenseProj::new(&moe.shared_gate_proj, &x, &mut gate_out),
-                            DenseProj::new(&moe.shared_up_proj, &x, &mut up_out),
-                        ],
-                        rows,
-                        &mut self.fp8_scratch,
-                    )?;
+                    if (1..=8).contains(&rows) && h == 2048 {
+                        self.ops.small_bf16_k2048_rows(
+                            &self.stream,
+                            &moe.gate,
+                            &moe.shared_expert_gate,
+                            &x,
+                            &mut router_out,
+                            &mut scalar_gate_out,
+                            rows,
+                            cfg.num_experts,
+                            1,
+                        )?;
+                    } else {
+                        self.linear.gemm_bf16(
+                            &self.stream,
+                            &mut [
+                                Bf16Proj::new(&moe.gate, &x, &mut router_out),
+                                Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
+                            ],
+                            rows,
+                        )?;
+                    }
+                    if let (Qwen4DenseMatrix::Fp8(sg_f), Qwen4DenseMatrix::Fp8(su_f)) =
+                        (&moe.shared_gate_proj, &moe.shared_up_proj)
+                        && (1..=8).contains(&rows)
+                        && h == 2048
+                    {
+                        self.ops.shared_gate_up_swiglu_fp8_rows(
+                            &self.stream,
+                            &sg_f.q,
+                            &sg_f.scale,
+                            &su_f.q,
+                            &su_f.scale,
+                            &x,
+                            &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
+                            rows,
+                            s_inter,
+                        )?;
+                        fused_shared_swiglu = true;
+                    } else {
+                        self.linear.run(
+                            &self.stream,
+                            &self.ops,
+                            &mut [
+                                DenseProj::new(&moe.shared_gate_proj, &x, &mut gate_out),
+                                DenseProj::new(&moe.shared_up_proj, &x, &mut up_out),
+                            ],
+                            rows,
+                            &mut self.fp8_scratch,
+                        )?;
+                    }
                 }
             }
 
-            self.ops.moe_router(
-                &self.stream,
-                &self.scratch.router_logits.slice(..rows * cfg.num_experts),
-                &mut self.scratch.topk_ids,
-                &mut self.scratch.topk_weights,
-                rows,
-                cfg.num_experts,
-                cfg.num_experts_per_tok,
-                cfg.norm_topk_prob,
-            )?;
-            self.ops.swiglu(
-                &self.stream,
-                &self.scratch.shared_gate_proj.slice(..rows * s_inter),
-                &self.scratch.shared_up_proj.slice(..rows * s_inter),
-                &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
-                rows * s_inter,
-            )?;
+            let use_nvfp4_dedup = matches!(moe.routed, Qwen4RoutedExperts::Nvfp4 { .. })
+                && (2..=MAX_QWEN4_VERIFY).contains(&rows)
+                && cfg.num_experts == 256
+                && cfg.num_experts_per_tok == 8
+                && cfg.moe_intermediate_size == 512
+                && h == 2048;
+            if use_nvfp4_dedup {
+                self.ops.moe_router_dedup_256(
+                    &self.stream,
+                    &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                    &mut self.scratch.topk_ids,
+                    &mut self.scratch.topk_weights,
+                    &mut self.scratch.moe_dedup_meta,
+                    &mut self.scratch.moe_dedup_count,
+                    rows,
+                    cfg.norm_topk_prob,
+                )?;
+            } else {
+                self.ops.moe_router(
+                    &self.stream,
+                    &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                    &mut self.scratch.topk_ids,
+                    &mut self.scratch.topk_weights,
+                    rows,
+                    cfg.num_experts,
+                    cfg.num_experts_per_tok,
+                    cfg.norm_topk_prob,
+                )?;
+            }
+            if !fused_shared_swiglu {
+                self.ops.swiglu(
+                    &self.stream,
+                    &self.scratch.shared_gate_proj.slice(..rows * s_inter),
+                    &self.scratch.shared_up_proj.slice(..rows * s_inter),
+                    &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
+                    rows * s_inter,
+                )?;
+            }
             {
                 let x_sd = self.scratch.shared_act.slice(..rows * s_inter);
                 let mut out_sd = self.scratch.shared_out.slice_mut(..rows * h);
@@ -4420,24 +4731,63 @@ impl Qwen4Model {
                     edit.strength,
                 )?;
             }
-            run_routed_experts(
-                &self.ops,
-                &self.stream,
-                &moe.routed,
-                &self.scratch.mixed.slice(..rows * h),
-                &self.scratch.topk_ids,
-                &self.scratch.topk_weights,
-                &mut self.scratch.expert_mid,
-                &mut self.scratch.expert_group,
-                &self.scratch.shared_out.slice(..rows * h),
-                &self.scratch.shared_gate.slice(..rows),
-                &mut self.scratch.block_out.slice_mut(..rows * h),
-                rows,
-                cfg.num_experts_per_tok,
-                cfg.num_experts,
-                cfg.moe_intermediate_size,
-                h,
-            )?;
+            if use_nvfp4_dedup
+                && let Qwen4RoutedExperts::Nvfp4 {
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    down_s2,
+                } = &moe.routed
+            {
+                self.ops.experts_nvfp4_dedup(
+                    &self.stream,
+                    &self.scratch.mixed.slice(..rows * h),
+                    &self.scratch.moe_dedup_meta,
+                    &self.scratch.moe_dedup_count,
+                    &self.scratch.topk_weights,
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    down_s2,
+                    &mut self.scratch.expert_mid,
+                    &mut self.scratch.moe_down_part,
+                    &self.scratch.shared_out.slice(..rows * h),
+                    &self.scratch.shared_gate.slice(..rows),
+                    &mut self.scratch.block_out.slice_mut(..rows * h),
+                    rows,
+                    cfg.moe_intermediate_size,
+                    h,
+                )?;
+            } else {
+                run_routed_experts(
+                    &self.ops,
+                    &self.stream,
+                    &moe.routed,
+                    &self.scratch.mixed.slice(..rows * h),
+                    &self.scratch.topk_ids,
+                    &self.scratch.topk_weights,
+                    &mut self.scratch.expert_mid,
+                    &mut self.scratch.expert_group,
+                    &self.scratch.shared_out.slice(..rows * h),
+                    &self.scratch.shared_gate.slice(..rows),
+                    &mut self.scratch.block_out.slice_mut(..rows * h),
+                    rows,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                    cfg.moe_intermediate_size,
+                    h,
+                )?;
+            }
             if let Some(edit) = self
                 .abliteration
                 .as_ref()

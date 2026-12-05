@@ -63,6 +63,14 @@ READ_ONLY = {
 }
 READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     "qwen4_hc_down_fp8_rows": {"down_q", "down_s", "inject_w"},
+    "qwen4_hc_down_splitk_fp8_rows": {"down_q", "inject_w"},
+    "qwen4_hc_up_mix_fp8_rows": {"up_q", "up_s", "down_s"},
+    "qwen4_small_bf16_k2048_rows": {"w0", "w1"},
+    "qwen4_shared_gate_up_swiglu_fp8_rows": {"gate_q", "gate_s", "up_q", "up_s"},
+    "qwen4_linear_fp8_k512_warp_rows": {"w0", "s0", "w1", "s1", "w2", "s2", "w3", "s3"},
+    "qwen4_linear_fp8_k2048_warp_rows": {"w0", "s0", "w1", "s1", "w2", "s2", "w3", "s3"},
+    "qwen4_linear_fp8_k4096_warp_rows": {"w0", "s0", "w1", "s1", "w2", "s2", "w3", "s3"},
+    "qwen4_project_out_basis": {"basis"},
     # The FP8 gate's down projection weights; `down` there is the output.
     "message_gate_step_fp8_2304": {"down0", "down1", "down2"},
     # The draft's FP8 copy of the fold, its row scales and error bounds, made at load.
