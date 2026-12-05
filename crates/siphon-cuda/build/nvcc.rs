@@ -10,6 +10,7 @@ pub(super) fn path() -> PathBuf {
 }
 
 pub(super) fn flags(arch: &str, cluster16: bool, fast_math: bool) -> Vec<String> {
+    let sm89 = arch != "sm_120a";
     let mut flags = [
         "-cubin",
         "-O3",
@@ -21,6 +22,7 @@ pub(super) fn flags(arch: &str, cluster16: bool, fast_math: bool) -> Vec<String>
     .map(str::to_owned)
     .to_vec();
     flags.push(format!("-arch={arch}"));
+    flags.push(format!("-DSIPHON_SM89={}", u8::from(sm89)));
     flags.push(format!("-DSIPHON_CLUSTER16={}", u8::from(cluster16)));
     if fast_math {
         flags.extend([

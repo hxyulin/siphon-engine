@@ -19,6 +19,7 @@ use crate::{
     DeviceIn, DeviceOut, Gpu,
     gpu::{Cubins, GraphCache, HostMapped, capture_graph},
     ops::{
+        cublaslt::CublasLt,
         linear::{Gemm, Gemv, Linear, Start},
         linear_fp8::{Fp8RawGemm, Fp8Rows, LinearFp8},
         linear_rows::{LinearRows, RowsProduct},
@@ -841,15 +842,39 @@ pub(crate) struct DenseLinear {
     linear: Linear,
     linear_fp8: LinearFp8,
     rows: LinearRows,
+    cublaslt: Option<CublasLt>,
 }
 
 impl DenseLinear {
-    pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+    pub(crate) fn load_with(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        cubins: &Cubins<'_>,
+    ) -> anyhow::Result<Self> {
+        let cublaslt = if CublasLt::should_use() {
+            Some(CublasLt::new(stream)?)
+        } else {
+            None
+        };
         Ok(Self {
             linear: Linear::load_with(ctx, cubins)?,
             linear_fp8: LinearFp8::load_with(ctx, cubins)?,
             rows: LinearRows::load_with(ctx, cubins)?,
+            cublaslt,
         })
+    }
+
+    pub(crate) fn reserve_cublaslt_scratch(
+        &self,
+        stream: &Arc<CudaStream>,
+        max_rows: usize,
+        max_k: usize,
+        max_out_elems: usize,
+    ) -> anyhow::Result<()> {
+        if let Some(lt) = &self.cublaslt {
+            lt.reserve_fp8_scratch(stream, max_rows * max_k, max_rows, max_out_elems)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn gemm_bf16(
@@ -858,6 +883,14 @@ impl DenseLinear {
         products: &mut [Bf16Proj<'_>],
         m: usize,
     ) -> anyhow::Result<()> {
+        if let Some(lt) = &self.cublaslt {
+            for p in products.iter_mut() {
+                let k = p.x.len() / m;
+                let n = p.out.len() / m;
+                lt.gemm_bf16(stream, &p.w, &p.x, &mut p.out, m, n, k)?;
+            }
+            return Ok(());
+        }
         if m == 1 {
             // Keep tiny k=2048 BF16 projections (router + shared_gate <= 257, GDN a/b = 64) on
             // `LinearRows` so `m == 1` is bit-identical to `m == 2..=8` in `--fp8-dense` parity,
@@ -925,6 +958,15 @@ impl DenseLinear {
             return self.gemm_bf16(stream, &mut bf16s, m);
         }
 
+        if let Some(lt) = &self.cublaslt
+            && lt.supports_fp8()
+            && k.is_multiple_of(16)
+            && products.iter().all(|p| p.w.rows().is_multiple_of(16))
+        {
+            let mut raw = Self::as_fp8_raw_gemms(products);
+            return lt.gemm_fp8_raw_batch(stream, ops, &mut raw, m);
+        }
+
         if (1..=8).contains(&m) && products.len() <= 4 && matches!(k, 512 | 2048 | 4096) {
             let x_ptr = products[0].x.device_ptr(stream).0;
             let same_x = products
@@ -983,7 +1025,12 @@ impl DenseLinear {
         }
 
         // Prefill (`m > 32`) or non-LinearRows `k` (`m > 8`): native Ada/Blackwell FP8 Tensor Cores.
-        let mut raw: Vec<Fp8RawGemm<'_>> = products
+        let mut raw = Self::as_fp8_raw_gemms(products);
+        self.linear_fp8.gemm_raw(stream, &mut raw, m, fp8_scratch)
+    }
+
+    fn as_fp8_raw_gemms<'b>(products: &'b mut [DenseProj<'_>]) -> Vec<Fp8RawGemm<'b>> {
+        products
             .iter_mut()
             .map(|p| match p.w {
                 Qwen4DenseMatrix::Fp8(f) => Fp8RawGemm {
@@ -998,8 +1045,7 @@ impl DenseLinear {
                     unreachable!("DenseLinear::run requires homogeneous BF16/FP8 batch")
                 }
             })
-            .collect();
-        self.linear_fp8.gemm_raw(stream, &mut raw, m, fp8_scratch)
+            .collect()
     }
 }
 
@@ -1452,7 +1498,7 @@ impl Qwen4Model {
         ensure!(capacity > 0, "capacity must be positive");
         let stream = Arc::clone(gpu.stream());
         let cubins = Cubins::default();
-        let linear = DenseLinear::load_with(gpu.context(), &cubins)?;
+        let linear = DenseLinear::load_with(gpu.context(), &stream, &cubins)?;
         let ops = Qwen4Ops::load_with(gpu.context(), &cubins)?;
         let sample = Sample::load_with(gpu.context(), &cubins)?;
         let sample_bufs = SampleBuffers::new(&stream, MAX_QWEN4_VERIFY)?;
@@ -1512,6 +1558,9 @@ impl Qwen4Model {
             .filter(|&n| n >= MAX_QWEN4_VERIFY)
             .unwrap_or(default_chunk);
         let max_chunk = requested_chunk.min(capacity).max(MAX_QWEN4_VERIFY);
+        let max_out_elems =
+            (max_chunk * conv_dim.max(hc_h)).max(MAX_QWEN4_VERIFY * config.vocab_size);
+        linear.reserve_cublaslt_scratch(&stream, max_chunk, hc_h, max_out_elems)?;
         let fp8_scratch_vals = if weights.has_fp8_dense() {
             max_chunk * config.hidden_size * 5
         } else {

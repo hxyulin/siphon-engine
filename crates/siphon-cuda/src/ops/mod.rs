@@ -8,6 +8,7 @@
 
 pub mod attention;
 pub mod conv;
+pub mod cublaslt;
 pub mod draft;
 pub mod elementwise;
 pub mod experts;

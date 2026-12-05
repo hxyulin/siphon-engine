@@ -40,9 +40,9 @@ fn gpu_supports_cluster16(name: &str) -> bool {
     name.contains("RTX 5090") || name.contains("RTX PRO 6000")
 }
 
-/// Resolves `(arch, sm89, cluster16, fast_math)` from environment overrides and local GPU
-/// detection (when targeting Linux outside docs.rs).
-fn resolve_target(target_linux: bool) -> (String, bool, bool, bool) {
+/// Resolves `(arch, sm89, cublas_fallback, cluster16, fast_math)` from environment overrides and
+/// local GPU detection (when targeting Linux outside docs.rs).
+fn resolve_target(target_linux: bool) -> (String, bool, bool, bool, bool) {
     let detected = if target_linux && env::var_os("DOCS_RS").is_none() {
         detect_local_gpu()
     } else {
@@ -51,9 +51,11 @@ fn resolve_target(target_linux: bool) -> (String, bool, bool, bool) {
     let arch = env::var("SIPHON_CUDA_ARCH").unwrap_or_else(|_| match detected.as_ref() {
         Some((cc, _)) if cc == "8.9" => "sm_89".to_owned(),
         Some((cc, _)) if cc == "12.0" => "sm_120a".to_owned(),
-        _ => "sm_120a".to_owned(),
+        Some((cc, _)) => format!("sm_{}", cc.replace('.', "")),
+        None => "sm_120a".to_owned(),
     });
-    let sm89 = arch == "sm_89";
+    let cublas_fallback = !matches!(arch.as_str(), "sm_120a" | "sm_89");
+    let sm89 = arch != "sm_120a";
     let cluster16 = if sm89 {
         false
     } else {
@@ -68,7 +70,7 @@ fn resolve_target(target_linux: bool) -> (String, bool, bool, bool) {
         }
     };
     let fast_math = env::var("SIPHON_FAST_MATH").as_deref() == Ok("1");
-    (arch, sm89, cluster16, fast_math)
+    (arch, sm89, cublas_fallback, cluster16, fast_math)
 }
 
 fn main() {
@@ -84,14 +86,18 @@ fn main() {
         println!("cargo::rerun-if-env-changed={var}");
     }
     let target_linux = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
-    let (arch, sm89, cluster16, fast_math) = resolve_target(target_linux);
+    let (arch, sm89, cublas_fallback, cluster16, fast_math) = resolve_target(target_linux);
     println!("cargo::rustc-env=SIPHON_CUDA_ARCH={arch}");
     println!("cargo::rustc-env=SIPHON_CLUSTER16={}", u8::from(cluster16));
     println!("cargo::rustc-check-cfg=cfg(sm89)");
+    println!("cargo::rustc-check-cfg=cfg(cublas_fallback)");
     println!("cargo::rustc-check-cfg=cfg(cluster16)");
     println!("cargo::rustc-check-cfg=cfg(fast_math)");
     if sm89 {
         println!("cargo::rustc-cfg=sm89");
+    }
+    if cublas_fallback {
+        println!("cargo::rustc-cfg=cublas_fallback");
     }
     if cluster16 {
         println!("cargo::rustc-cfg=cluster16");

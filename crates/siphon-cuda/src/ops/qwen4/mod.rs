@@ -257,6 +257,7 @@ pub struct Qwen4Ops {
     argmax_bf16_rows: CudaFunction,
     add_i32: CudaFunction,
     quantize_fp8_rows: CudaFunction,
+    scale_f32_to_bf16: CudaFunction,
     gemv_fp8: CudaFunction,
     gemv_fp8_rows: CudaFunction,
     tiny_gemv_bf16_rows: CudaFunction,
@@ -394,6 +395,7 @@ impl Qwen4Ops {
             argmax_bf16_rows: get("qwen4_argmax_bf16_rows")?,
             add_i32: get("qwen4_add_i32")?,
             quantize_fp8_rows: get("qwen4_quantize_fp8_rows")?,
+            scale_f32_to_bf16: get("qwen4_scale_f32_to_bf16")?,
             gemv_fp8: get("qwen4_gemv_fp8")?,
             gemv_fp8_rows: get("qwen4_gemv_fp8_rows")?,
             tiny_gemv_bf16_rows: get("qwen4_tiny_gemv_bf16_rows")?,
@@ -2572,12 +2574,14 @@ impl Qwen4Ops {
         &self,
         stream: &Arc<CudaStream>,
         src: &impl DeviceIn<bf16>,
-        dst_q: &mut CudaSlice<u8>,
-        dst_scale: &mut CudaSlice<f32>,
+        dst_q: &mut impl DeviceOut<u8>,
+        dst_scale: &mut impl DeviceOut<f32>,
         rows: usize,
         k: usize,
     ) -> anyhow::Result<()> {
         let src = src.view();
+        let mut dst_q = dst_q.view_mut();
+        let mut dst_scale = dst_scale.view_mut();
         ensure!(
             k > 0 && k.is_multiple_of(16),
             "FP8 GEMV requires k % 16 == 0, got {k}"
@@ -2590,12 +2594,61 @@ impl Qwen4Ops {
             stream
                 .launch_builder(&self.quantize_fp8_rows)
                 .arg(&src)
-                .arg(dst_q)
-                .arg(dst_scale)
+                .arg(&mut dst_q)
+                .arg(&mut dst_scale)
                 .arg(&rows_i)
                 .arg(&k_i)
                 .launch(LaunchConfig {
                     grid_dim: (u32::try_from(rows)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Applies per-row input scales and per-column weight scales to an F32 GEMM buffer:
+    /// `out[r, c] = bf16(raw[r, c] * x_scale[r] * w_scale[c])`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn scale_f32_to_bf16(
+        &self,
+        stream: &Arc<CudaStream>,
+        raw: &impl DeviceIn<f32>,
+        x_scale: &impl DeviceIn<f32>,
+        w_scale: &impl DeviceIn<f32>,
+        out: &mut impl DeviceOut<bf16>,
+        m: usize,
+        n: usize,
+    ) -> anyhow::Result<()> {
+        let raw = raw.view();
+        let x_scale = x_scale.view();
+        let w_scale = w_scale.view();
+        let mut out = out.view_mut();
+        ensure!(
+            raw.len() >= m * n && x_scale.len() >= m && w_scale.len() >= n && out.len() >= m * n
+        );
+        let total = m * n;
+        if total == 0 {
+            return Ok(());
+        }
+        let m_i = i32::try_from(m)?;
+        let n_i = i32::try_from(n)?;
+        let grid = u32::try_from(total.div_ceil(BLOCK_256 as usize))?;
+        // SAFETY: buffer lengths validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.scale_f32_to_bf16)
+                .arg(&raw)
+                .arg(&x_scale)
+                .arg(&w_scale)
+                .arg(&mut out)
+                .arg(&m_i)
+                .arg(&n_i)
+                .launch(LaunchConfig {
+                    grid_dim: (grid, 1, 1),
                     block_dim: (BLOCK_256, 1, 1),
                     shared_mem_bytes: 0,
                 })?;

@@ -13,10 +13,12 @@
 
 #pragma once
 
+#if !defined(SIPHON_SM89)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
 #define SIPHON_SM89 1
 #else
 #define SIPHON_SM89 0
+#endif
 #endif
 
 #if SIPHON_SM89

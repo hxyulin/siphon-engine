@@ -54,7 +54,9 @@ impl Gpu {
             CudaContext::new(ordinal).with_context(|| format!("opening CUDA device {ordinal}"))?;
         let (major, minor) = ctx.compute_capability()?;
         let device = format!("sm_{major}{minor}");
-        let runs = if cfg!(sm89) {
+        let runs = if cfg!(cublas_fallback) {
+            "portable cuBLASLt fallback GPUs"
+        } else if cfg!(sm89) {
             "RTX 40-series (Ada, sm_89) GPUs"
         } else {
             "RTX 50-series and RTX PRO Blackwell (sm_120) GPUs"

@@ -7724,3 +7724,20 @@ extern "C" __global__ void qwen4_project_out_basis(__nv_bfloat16* y,
     }
     pdl_trigger();
 }
+
+// Applies per-row input scales and per-column weight scales to an unscaled F32 GEMM output
+// (`out[r, c] = bf16(raw[r, c] * x_scale[r] * w_scale[c])`), used by the portable cuBLASLt FP8
+// fallback on architectures without hardware `OUTER_VEC_32F` epilogue scaling.
+// Grid: ceil(m * n / 256), Block: 256.
+extern "C" __global__ void qwen4_scale_f32_to_bf16(const float* __restrict__ raw,
+                                                   const float* __restrict__ x_scale,
+                                                   const float* __restrict__ w_scale,
+                                                   __nv_bfloat16* __restrict__ out, int m, int n) {
+    const uint64_t idx =
+        static_cast<uint64_t>(blockIdx.x) * blockDim.x + static_cast<uint64_t>(threadIdx.x);
+    const uint64_t total = static_cast<uint64_t>(m) * static_cast<uint64_t>(n);
+    if (idx >= total) return;
+    const int r = static_cast<int>(idx / static_cast<uint64_t>(n));
+    const int c = static_cast<int>(idx - static_cast<uint64_t>(r) * static_cast<uint64_t>(n));
+    out[idx] = f32_to_bf16(raw[idx] * (x_scale[r] * w_scale[c]));
+}
