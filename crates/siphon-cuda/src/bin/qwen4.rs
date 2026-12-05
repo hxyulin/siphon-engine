@@ -61,6 +61,7 @@ mod linux {
                  [--capacity 4096] [--kv bf16|fp8|fp8-host] [--fp8-dense] [--mtp | --no-mtp] \
                  [--mtp-steps 2] [--dflash <dir>] [--dflash-steps 7] [--dflash-causal] \
                  [--abliterate <edit.safetensors>] [--abliterate-scale 1.0] \
+                 [--batch <N>] [--check-batch-parity] \
                  [--check-parity] [--dump-logits <path>] [--eval-ppl] \
                  [--save-ref-logprobs <path>] [--compare-ref-logprobs <path>] [--json-out <path>]"
             );
@@ -84,6 +85,8 @@ mod linux {
         let mut abliterate_path: Option<PathBuf> = None;
         let mut abliterate_scale: f32 = 1.0;
         let mut check_parity = false;
+        let mut batch_size: usize = 1;
+        let mut check_batch_parity = false;
         let mut eval_ppl = false;
         let mut save_ref_logprobs: Option<PathBuf> = None;
         let mut compare_ref_logprobs: Option<PathBuf> = None;
@@ -183,6 +186,12 @@ mod linux {
                 }
                 "--check-parity" => {
                     check_parity = true;
+                }
+                "--batch" => {
+                    batch_size = args.next().context("--batch requires a number")?.parse()?;
+                }
+                "--check-batch-parity" => {
+                    check_batch_parity = true;
                 }
                 "--eval-ppl" => {
                     eval_ppl = true;
@@ -486,6 +495,103 @@ mod linux {
                 eprintln!(
                     "COUPLED SAMPLING PARITY OK: 100% bit-exact match across all {sample_steps} tokens!"
                 );
+            }
+            model.reset()?;
+        }
+
+        if check_batch_parity || batch_size > 1 {
+            let b = batch_size.max(2);
+            model.reserve_batch(b)?;
+            let mut slot_prompts: Vec<Vec<u32>> = Vec::with_capacity(b);
+            for s in 0..b {
+                // Give every slot a distinct prompt suffix & length so PLE, GDN, QSA positions,
+                // and MoE routing exercise genuinely heterogeneous multi-stream decoding.
+                let mut p = prompt.clone();
+                for k in 0..=s {
+                    p.push(1000 + u32::try_from((s * 37 + k * 13) % 4096)?);
+                }
+                slot_prompts.push(p);
+            }
+
+            if check_batch_parity {
+                let parity_steps = steps.min(32);
+                let mut refs: Vec<Vec<u32>> = Vec::with_capacity(b);
+                for p in &slot_prompts {
+                    model.reset()?;
+                    let mut seq = Vec::with_capacity(parity_steps);
+                    let mut tok = model.prefill(p)?;
+                    seq.push(tok);
+                    for _ in 1..parity_steps {
+                        tok = model.step(tok)?;
+                        seq.push(tok);
+                    }
+                    refs.push(seq);
+                }
+
+                let slots: Vec<usize> = (0..b).collect();
+                let samplings = vec![Sampling::GREEDY; b];
+                let mut cur = Vec::with_capacity(b);
+                let mut got: Vec<Vec<u32>> =
+                    (0..b).map(|_| Vec::with_capacity(parity_steps)).collect();
+                for (s, p) in slot_prompts.iter().enumerate() {
+                    let first = model.prefill_slot(s, p, Sampling::GREEDY)?;
+                    cur.push(first);
+                    got[s].push(first);
+                }
+                for _ in 1..parity_steps {
+                    cur = model.step_batch(&slots, &cur, &samplings)?;
+                    for (s, &tok) in cur.iter().enumerate() {
+                        got[s].push(tok);
+                    }
+                }
+                for s in 0..b {
+                    ensure!(
+                        got[s] == refs[s],
+                        "batch parity mismatch on slot {s}/{b}:\n  got={:?}\n  ref={:?}",
+                        got[s],
+                        refs[s]
+                    );
+                }
+                eprintln!(
+                    "batch parity PASS: B={b} x {parity_steps} steps (heterogeneous prompts) 100% bit-exact"
+                );
+            }
+
+            if batch_size > 1 {
+                let slots: Vec<usize> = (0..b).collect();
+                let samplings = vec![Sampling::GREEDY; b];
+                let t_pre = Instant::now();
+                let mut cur = Vec::with_capacity(b);
+                for (s, p) in slot_prompts.iter().enumerate() {
+                    cur.push(model.prefill_slot(s, p, Sampling::GREEDY)?);
+                }
+                let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+                let total_pre_toks: usize = slot_prompts.iter().map(Vec::len).sum();
+                eprintln!(
+                    "batch prefill B={b} ({total_pre_toks} tokens) in {pre_ms:.2} ms ({:.1} tok/s)",
+                    (total_pre_toks as f64) / (pre_ms * 1e-3),
+                );
+                // Warmup 1 batched step (captures CUDA graph for batch size B).
+                if steps > 1 {
+                    cur = model.step_batch(&slots, &cur, &samplings)?;
+                }
+                let timed_steps = steps.saturating_sub(2);
+                let t_dec = Instant::now();
+                for _ in 0..timed_steps {
+                    cur = model.step_batch(&slots, &cur, &samplings)?;
+                }
+                let dec_s = t_dec.elapsed().as_secs_f64();
+                if timed_steps > 0 {
+                    let total_toks = timed_steps * b;
+                    let ms_per_step = (dec_s * 1e3) / (timed_steps as f64);
+                    eprintln!(
+                        "batch decode B={b}: {timed_steps} steps ({total_toks} toks) in {:.2} ms ({:.1} tok/s total, {:.1} tok/s/stream, {ms_per_step:.2} ms/step)",
+                        dec_s * 1e3,
+                        (total_toks as f64) / dec_s,
+                        (timed_steps as f64) / dec_s,
+                    );
+                }
+                return Ok(());
             }
             model.reset()?;
         }

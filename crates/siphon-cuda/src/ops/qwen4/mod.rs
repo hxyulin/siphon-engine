@@ -202,8 +202,10 @@ pub struct Qwen4Ops {
     hc_silu_div: CudaFunction,
     hc_down_fp8_rows: CudaFunction,
     hc_down_splitk_fp8_rows: CudaFunction,
+    hc_down_splitk_fp8_rows16: CudaFunction,
     hc_down_reduce_silu: CudaFunction,
     hc_up_mix_fp8_rows: CudaFunction,
+    hc_up_mix_fp8_rows16: CudaFunction,
     hc_mix: CudaFunction,
     hc_inject: CudaFunction,
     hc_inject_rms_norm_1p: CudaFunction,
@@ -248,10 +250,15 @@ pub struct Qwen4Ops {
     moe_router_256: CudaFunction,
     moe_router_dedup_256: CudaFunction,
     small_bf16_k2048_rows: CudaFunction,
+    small_bf16_k2048_rows16: CudaFunction,
     shared_gate_up_swiglu_fp8_rows: CudaFunction,
+    shared_gate_up_swiglu_fp8_rows16: CudaFunction,
     linear_fp8_k512_warp_rows: CudaFunction,
+    linear_fp8_k512_warp_rows16: CudaFunction,
     linear_fp8_k2048_warp_rows: CudaFunction,
+    linear_fp8_k2048_warp_rows16: CudaFunction,
     linear_fp8_k4096_warp_rows: CudaFunction,
+    linear_fp8_k4096_warp_rows16: CudaFunction,
     swiglu: CudaFunction,
     experts_gate_up_decode: CudaFunction,
     experts_down_combine_decode: CudaFunction,
@@ -299,6 +306,20 @@ pub struct Qwen4Ops {
     experts_down_nvfp4_tc: CudaFunction,
     experts_combine_shared: CudaFunction,
     project_out_basis: CudaFunction,
+    ple_gather_fp8_batch: CudaFunction,
+    ple_gather_bf16_batch: CudaFunction,
+    ple_update_hist_batch: CudaFunction,
+    ple_dilated_conv_add_batch: CudaFunction,
+    gdn_conv1d_silu_batch: CudaFunction,
+    gdn_recurrence_batch: CudaFunction,
+    qsa_prep_kv_batch: CudaFunction,
+    qsa_prep_kv_fp8_batch: CudaFunction,
+    qsa_indexer_prep_q_batch: CudaFunction,
+    qsa_indexer_update_k_batch: CudaFunction,
+    qsa_indexer_score_batch: CudaFunction,
+    qsa_indexer_topk_batch: CudaFunction,
+    qsa_attention_batch: CudaFunction,
+    qsa_attention_fp8_split_gqa8_batch: CudaFunction,
 }
 
 impl Qwen4Ops {
@@ -351,8 +372,10 @@ impl Qwen4Ops {
             hc_silu_div: get("qwen4_hc_silu_div")?,
             hc_down_fp8_rows: get("qwen4_hc_down_fp8_rows")?,
             hc_down_splitk_fp8_rows: get("qwen4_hc_down_splitk_fp8_rows")?,
+            hc_down_splitk_fp8_rows16: get("qwen4_hc_down_splitk_fp8_rows16")?,
             hc_down_reduce_silu: get("qwen4_hc_down_reduce_silu")?,
             hc_up_mix_fp8_rows: get("qwen4_hc_up_mix_fp8_rows")?,
+            hc_up_mix_fp8_rows16: get("qwen4_hc_up_mix_fp8_rows16")?,
             hc_mix: get("qwen4_hc_mix")?,
             hc_inject: get("qwen4_hc_inject")?,
             hc_inject_rms_norm_1p: get("qwen4_hc_inject_rms_norm_1p")?,
@@ -397,10 +420,15 @@ impl Qwen4Ops {
             moe_router_256: get("qwen4_moe_router_256")?,
             moe_router_dedup_256: get("qwen4_moe_router_dedup_256")?,
             small_bf16_k2048_rows: get("qwen4_small_bf16_k2048_rows")?,
+            small_bf16_k2048_rows16: get("qwen4_small_bf16_k2048_rows16")?,
             shared_gate_up_swiglu_fp8_rows: get("qwen4_shared_gate_up_swiglu_fp8_rows")?,
+            shared_gate_up_swiglu_fp8_rows16: get("qwen4_shared_gate_up_swiglu_fp8_rows16")?,
             linear_fp8_k512_warp_rows: get("qwen4_linear_fp8_k512_warp_rows")?,
+            linear_fp8_k512_warp_rows16: get("qwen4_linear_fp8_k512_warp_rows16")?,
             linear_fp8_k2048_warp_rows: get("qwen4_linear_fp8_k2048_warp_rows")?,
+            linear_fp8_k2048_warp_rows16: get("qwen4_linear_fp8_k2048_warp_rows16")?,
             linear_fp8_k4096_warp_rows: get("qwen4_linear_fp8_k4096_warp_rows")?,
+            linear_fp8_k4096_warp_rows16: get("qwen4_linear_fp8_k4096_warp_rows16")?,
             swiglu: get("qwen4_swiglu")?,
             experts_gate_up_decode: get("qwen4_experts_gate_up_nvfp4_decode")?,
             experts_down_combine_decode: get("qwen4_experts_down_combine_nvfp4_decode")?,
@@ -450,6 +478,20 @@ impl Qwen4Ops {
             experts_down_nvfp4_tc,
             experts_combine_shared: get_exp("qwen4_experts_combine_shared")?,
             project_out_basis: get("qwen4_project_out_basis")?,
+            ple_gather_fp8_batch: get("qwen4_ple_gather_fp8_batch")?,
+            ple_gather_bf16_batch: get("qwen4_ple_gather_bf16_batch")?,
+            ple_update_hist_batch: get("qwen4_ple_update_hist_batch")?,
+            ple_dilated_conv_add_batch: get("qwen4_ple_dilated_conv_add_batch")?,
+            gdn_conv1d_silu_batch: get("qwen4_gdn_conv1d_silu_batch")?,
+            gdn_recurrence_batch: get("qwen4_gdn_recurrence_batch")?,
+            qsa_prep_kv_batch: get("qwen4_qsa_prep_kv_batch")?,
+            qsa_prep_kv_fp8_batch: get("qwen4_qsa_prep_kv_fp8_batch")?,
+            qsa_indexer_prep_q_batch: get("qwen4_qsa_indexer_prep_q_batch")?,
+            qsa_indexer_update_k_batch: get("qwen4_qsa_indexer_update_k_batch")?,
+            qsa_indexer_score_batch: get("qwen4_qsa_indexer_score_batch")?,
+            qsa_indexer_topk_batch: get("qwen4_qsa_indexer_topk_batch")?,
+            qsa_attention_batch: get("qwen4_qsa_attention_batch")?,
+            qsa_attention_fp8_split_gqa8_batch: get("qwen4_qsa_attention_fp8_split_gqa8_batch")?,
         })
     }
 
@@ -706,8 +748,8 @@ impl Qwen4Ops {
         const SPLITS: usize = 8;
 
         ensure!(
-            (1..=8).contains(&rows),
-            "hc_fp8_fused_rows requires 1..=8 rows"
+            (1..=16).contains(&rows),
+            "hc_fp8_fused_rows requires 1..=16 rows"
         );
         let down_q = down_q.view();
         let down_s = down_s.view();
@@ -748,9 +790,14 @@ impl Qwen4Ops {
             .ptr_mut(partials, stream)
             .i32(rows_i)
             .i32(stride_i);
+        let down_fn = if rows <= 8 {
+            &self.hc_down_splitk_fp8_rows
+        } else {
+            &self.hc_down_splitk_fp8_rows16
+        };
         // SAFETY: buffer shapes validated above; only read-only weights are preloaded before `pdl_wait()`.
         unsafe {
-            down_args.launch_pdl(stream, &self.hc_down_splitk_fp8_rows, down_cfg)?;
+            down_args.launch_pdl(stream, down_fn, down_cfg)?;
         }
 
         // For `rows >= 2`, reduce `partials` once (`rows` CTAs) instead of 256x redundantly inside `hc_up_mix`.
@@ -794,9 +841,14 @@ impl Qwen4Ops {
             .u64(inj_out_ptr)
             .i32(rows_i)
             .i32(stride_i);
+        let up_fn = if rows <= 8 {
+            &self.hc_up_mix_fp8_rows
+        } else {
+            &self.hc_up_mix_fp8_rows16
+        };
         // SAFETY: buffer shapes validated above; only read-only weights/scales are preloaded before `pdl_wait()`.
         unsafe {
-            up_args.launch_pdl(stream, &self.hc_up_mix_fp8_rows, up_cfg)?;
+            up_args.launch_pdl(stream, up_fn, up_cfg)?;
         }
         Ok(())
     }
@@ -2505,13 +2557,13 @@ impl Qwen4Ops {
         norm_topk: bool,
     ) -> anyhow::Result<()> {
         ensure!(
-            (2..=8).contains(&rows),
-            "moe_router_dedup_256 requires rows in 2..=8"
+            (2..=16).contains(&rows),
+            "moe_router_dedup_256 requires rows in 2..=16"
         );
         let logits = logits.view();
         ensure!(logits.len() >= rows * 256);
         ensure!(topk_ids.len() >= rows * 8 && topk_weights.len() >= rows * 8);
-        ensure!(dedup_meta.len() >= rows * 8 * 2 && !dedup_count.is_empty());
+        ensure!(dedup_meta.len() >= rows * 8 * 3 && !dedup_count.is_empty());
         let rows_i = i32::try_from(rows)?;
         let norm_i = i32::from(norm_topk);
         let cfg = LaunchConfig {
@@ -2634,8 +2686,8 @@ impl Qwen4Ops {
         shared_ready: Option<&CudaEvent>,
     ) -> anyhow::Result<()> {
         ensure!(
-            (2..=8).contains(&rows) && hidden == 2048 && inter == 512,
-            "experts_nvfp4_dedup requires rows in 2..=8, hidden=2048, inter=512"
+            (2..=16).contains(&rows) && hidden == 2048 && inter == 512,
+            "experts_nvfp4_dedup requires rows in 2..=16, hidden=2048, inter=512"
         );
         let x = x.view();
         let shared_out = shared_out.view();
@@ -3639,8 +3691,8 @@ impl Qwen4Ops {
         n1: usize,
     ) -> anyhow::Result<()> {
         ensure!(
-            (1..=8).contains(&rows),
-            "small_bf16_k2048_rows requires 1..=8 rows"
+            (1..=16).contains(&rows),
+            "small_bf16_k2048_rows requires 1..=16 rows"
         );
         let w0 = w0.view();
         let w1 = w1.view();
@@ -3663,9 +3715,14 @@ impl Qwen4Ops {
             .i32(i32::try_from(rows)?)
             .i32(i32::try_from(n0)?)
             .i32(i32::try_from(n1)?);
+        let func = if rows <= 8 {
+            &self.small_bf16_k2048_rows
+        } else {
+            &self.small_bf16_k2048_rows16
+        };
         // SAFETY: buffer shapes validated above; kernel preloads read-only weights before `pdl_wait()`.
         unsafe {
-            args.launch_pdl(stream, &self.small_bf16_k2048_rows, cfg)?;
+            args.launch_pdl(stream, func, cfg)?;
         }
         Ok(())
     }
@@ -3693,8 +3750,8 @@ impl Qwen4Ops {
         inter: usize,
     ) -> anyhow::Result<()> {
         ensure!(
-            (1..=8).contains(&rows),
-            "shared_gate_up_swiglu_fp8_rows requires 1..=8 rows"
+            (1..=16).contains(&rows),
+            "shared_gate_up_swiglu_fp8_rows requires 1..=16 rows"
         );
         let gate_q = gate_q.view();
         let gate_s = gate_s.view();
@@ -3719,9 +3776,14 @@ impl Qwen4Ops {
             .ptr_mut(&mut act_out, stream)
             .i32(i32::try_from(rows)?)
             .i32(i32::try_from(inter)?);
+        let func = if rows <= 8 {
+            &self.shared_gate_up_swiglu_fp8_rows
+        } else {
+            &self.shared_gate_up_swiglu_fp8_rows16
+        };
         // SAFETY: buffer shapes validated above; kernel preloads read-only weights/scales before `pdl_wait()`.
         unsafe {
-            args.launch_pdl(stream, &self.shared_gate_up_swiglu_fp8_rows, cfg)?;
+            args.launch_pdl(stream, func, cfg)?;
         }
         Ok(())
     }
@@ -3741,13 +3803,17 @@ impl Qwen4Ops {
         k: usize,
     ) -> anyhow::Result<()> {
         ensure!(
-            (1..=8).contains(&rows) && (1..=4).contains(&segs.len()),
-            "linear_fp8_warp_rows requires 1..=8 rows and 1..=4 segments"
+            (1..=16).contains(&rows) && (1..=4).contains(&segs.len()),
+            "linear_fp8_warp_rows requires 1..=16 rows and 1..=4 segments"
         );
-        let (func, block_dim, tile_rows) = match k {
-            512 => (&self.linear_fp8_k512_warp_rows, 64u32, 8usize),
-            2048 => (&self.linear_fp8_k2048_warp_rows, 64u32, 16usize),
-            4096 => (&self.linear_fp8_k4096_warp_rows, BLOCK_128, 8usize),
+        let wide = rows > 8;
+        let (func, block_dim, tile_rows) = match (k, wide) {
+            (512, false) => (&self.linear_fp8_k512_warp_rows, 64u32, 8usize),
+            (512, true) => (&self.linear_fp8_k512_warp_rows16, 64u32, 8usize),
+            (2048, false) => (&self.linear_fp8_k2048_warp_rows, 64u32, 16usize),
+            (2048, true) => (&self.linear_fp8_k2048_warp_rows16, 64u32, 16usize),
+            (4096, false) => (&self.linear_fp8_k4096_warp_rows, BLOCK_128, 8usize),
+            (4096, true) => (&self.linear_fp8_k4096_warp_rows16, BLOCK_128, 8usize),
             _ => anyhow::bail!("linear_fp8_warp_rows unsupported k={k}"),
         };
         let total_n: usize = segs.iter().map(|s| s.3).sum();
@@ -5148,6 +5214,661 @@ impl Qwen4Ops {
         // before `pdl_wait()`.
         unsafe {
             args.launch_pdl(stream, &self.project_out_basis, cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Multi-slot batched PLE gather (FP8) + history update across `batch` independent sequences.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the batched PLE gather + update CUDA kernel signatures"
+    )]
+    pub fn ple_gather_fp8_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        ple_table: &impl DeviceIn<u8>,
+        ple_weight_scale: f32,
+        token_ids: &impl DeviceIn<u32>,
+        hist_ptrs: &CudaSlice<u64>,
+        slot_ids: &CudaSlice<i32>,
+        multipliers: &CudaSlice<i64>,
+        head_vocab_sizes: &CudaSlice<i64>,
+        head_offsets: &CudaSlice<i64>,
+        out: &mut impl DeviceOut<bf16>,
+        batch: usize,
+        heads_per_ngram: usize,
+        ple_head_dim: usize,
+        eos_id: i64,
+    ) -> anyhow::Result<()> {
+        let ple_table = ple_table.view();
+        let token_ids = token_ids.view();
+        let mut out = out.view_mut();
+        let ngram_heads = 2 * heads_per_ngram;
+        let batch_i = i32::try_from(batch)?;
+        let hpn_i = i32::try_from(heads_per_ngram)?;
+        let hd_i = i32::try_from(ple_head_dim)?;
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(batch)?, u32::try_from(ngram_heads)?, 1),
+            block_dim: (u32::try_from(ple_head_dim)?, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `ple_table` is UVA host-mapped, `hist_ptrs` holds valid per-slot device pointers.
+        unsafe {
+            stream
+                .launch_builder(&self.ple_gather_fp8_batch)
+                .arg(&ple_table)
+                .arg(&ple_weight_scale)
+                .arg(&token_ids)
+                .arg(hist_ptrs)
+                .arg(slot_ids)
+                .arg(multipliers)
+                .arg(head_vocab_sizes)
+                .arg(head_offsets)
+                .arg(&mut out)
+                .arg(&batch_i)
+                .arg(&hpn_i)
+                .arg(&hd_i)
+                .arg(&eos_id)
+                .launch(cfg)?;
+            stream
+                .launch_builder(&self.ple_update_hist_batch)
+                .arg(&token_ids)
+                .arg(hist_ptrs)
+                .arg(slot_ids)
+                .arg(&batch_i)
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Multi-slot batched PLE gather (BF16) + history update across `batch` independent sequences.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the batched PLE gather + update CUDA kernel signatures"
+    )]
+    pub fn ple_gather_bf16_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        ple_table: &impl DeviceIn<bf16>,
+        token_ids: &impl DeviceIn<u32>,
+        hist_ptrs: &CudaSlice<u64>,
+        slot_ids: &CudaSlice<i32>,
+        multipliers: &CudaSlice<i64>,
+        head_vocab_sizes: &CudaSlice<i64>,
+        head_offsets: &CudaSlice<i64>,
+        out: &mut impl DeviceOut<bf16>,
+        batch: usize,
+        heads_per_ngram: usize,
+        ple_head_dim: usize,
+        eos_id: i64,
+    ) -> anyhow::Result<()> {
+        let ple_table = ple_table.view();
+        let token_ids = token_ids.view();
+        let mut out = out.view_mut();
+        let ngram_heads = 2 * heads_per_ngram;
+        let batch_i = i32::try_from(batch)?;
+        let hpn_i = i32::try_from(heads_per_ngram)?;
+        let hd_i = i32::try_from(ple_head_dim)?;
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(batch)?, u32::try_from(ngram_heads)?, 1),
+            block_dim: (u32::try_from(ple_head_dim)?, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `ple_table` is UVA host-mapped, `hist_ptrs` holds valid per-slot device pointers.
+        unsafe {
+            stream
+                .launch_builder(&self.ple_gather_bf16_batch)
+                .arg(&ple_table)
+                .arg(&token_ids)
+                .arg(hist_ptrs)
+                .arg(slot_ids)
+                .arg(multipliers)
+                .arg(head_vocab_sizes)
+                .arg(head_offsets)
+                .arg(&mut out)
+                .arg(&batch_i)
+                .arg(&hpn_i)
+                .arg(&hd_i)
+                .arg(&eos_id)
+                .launch(cfg)?;
+            stream
+                .launch_builder(&self.ple_update_hist_batch)
+                .arg(&token_ids)
+                .arg(hist_ptrs)
+                .arg(slot_ids)
+                .arg(&batch_i)
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Multi-slot batched PLE dilated depthwise conv1d + SiLU + residual add.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the batched PLE dilated conv CUDA kernel signature"
+    )]
+    pub fn ple_dilated_conv_add_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        hidden_states: &mut impl DeviceOut<bf16>,
+        gated_value: &impl DeviceIn<bf16>,
+        x_normed: &impl DeviceIn<bf16>,
+        weight: &CudaSlice<bf16>,
+        conv_ptrs: &CudaSlice<u64>,
+        slot_ids: &CudaSlice<i32>,
+        batch: usize,
+        channels: usize,
+    ) -> anyhow::Result<()> {
+        let mut hidden_states = hidden_states.view_mut();
+        let gated_value = gated_value.view();
+        let x_normed = x_normed.view();
+        let batch_i = i32::try_from(batch)?;
+        let ch_i = i32::try_from(channels)?;
+        let cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(batch)?,
+                u32::try_from(channels.div_ceil(BLOCK_256 as usize))?,
+                1,
+            ),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: per-slot conv buffers sized `[9, channels]`.
+        unsafe {
+            stream
+                .launch_builder(&self.ple_dilated_conv_add_batch)
+                .arg(&mut hidden_states)
+                .arg(&gated_value)
+                .arg(&x_normed)
+                .arg(weight)
+                .arg(conv_ptrs)
+                .arg(slot_ids)
+                .arg(&batch_i)
+                .arg(&ch_i)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Multi-slot batched Gated DeltaNet depthwise conv1d + SiLU (PDL).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the batched GDN conv CUDA kernel signature"
+    )]
+    pub fn gdn_conv1d_silu_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        weight: &CudaSlice<bf16>,
+        conv_ptrs: &CudaSlice<u64>,
+        slot_ids: &CudaSlice<i32>,
+        out: &mut impl DeviceOut<bf16>,
+        batch: usize,
+        channels: usize,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let mut out = out.view_mut();
+        let cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(channels.div_ceil(BLOCK_256 as usize))?,
+                u32::try_from(batch)?,
+                1,
+            ),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = KernelArgs::default();
+        args.ptr(&x, stream)
+            .ptr(weight, stream)
+            .ptr(conv_ptrs, stream)
+            .ptr(slot_ids, stream)
+            .ptr_mut(&mut out, stream)
+            .i32(i32::try_from(batch)?)
+            .i32(i32::try_from(channels)?);
+        // SAFETY: per-slot conv buffers sized `[3, channels]`; only read-only weight preloaded before `pdl_wait()`.
+        unsafe {
+            args.launch_pdl(stream, &self.gdn_conv1d_silu_batch, cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Multi-slot batched Gated DeltaNet exact F32 recurrence (1 step per slot, PDL, bit-exact with B=1).
+    #[expect(
+        clippy::similar_names,
+        clippy::too_many_arguments,
+        reason = "mirrors the batched GDN recurrence CUDA kernel signature"
+    )]
+    pub fn gdn_recurrence_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        conv_qkv: &impl DeviceIn<bf16>,
+        b_in: &impl DeviceIn<bf16>,
+        a_in: &impl DeviceIn<bf16>,
+        a_log: &CudaSlice<f32>,
+        dt_bias: &CudaSlice<f32>,
+        state_ptrs: &CudaSlice<u64>,
+        slot_ids: &CudaSlice<i32>,
+        core_out: &mut impl DeviceOut<bf16>,
+        batch: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+    ) -> anyhow::Result<()> {
+        let conv_qkv = conv_qkv.view();
+        let b_in = b_in.view();
+        let a_in = a_in.view();
+        let mut core_out = core_out.view_mut();
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(num_v_heads * 4)?, u32::try_from(batch)?, 1),
+            block_dim: (BLOCK_128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = KernelArgs::default();
+        args.ptr(&conv_qkv, stream)
+            .ptr(&b_in, stream)
+            .ptr(&a_in, stream)
+            .ptr(a_log, stream)
+            .ptr(dt_bias, stream)
+            .ptr(state_ptrs, stream)
+            .ptr(slot_ids, stream)
+            .ptr_mut(&mut core_out, stream)
+            .i32(i32::try_from(batch)?)
+            .i32(i32::try_from(num_k_heads)?)
+            .i32(i32::try_from(num_v_heads)?);
+        // SAFETY: per-slot states sized `[num_v_heads, 128, 128]`; only read-only `a_log`/`dt_bias`
+        // are preloaded before `pdl_wait()`.
+        unsafe {
+            args.launch_pdl(stream, &self.gdn_recurrence_batch, cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Multi-slot batched QSA KV prep (BF16 KV cache).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the batched QSA KV prep CUDA kernel signature"
+    )]
+    pub fn qsa_prep_kv_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        k_ptrs: &CudaSlice<u64>,
+        v_ptrs: &CudaSlice<u64>,
+        slot_ids: &CudaSlice<i32>,
+        positions: &CudaSlice<i32>,
+        batch: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
+        let q_proj_out = q_proj_out.view();
+        let k_proj_out = k_proj_out.view();
+        let v_proj_out = v_proj_out.view();
+        let mut q_out = q_out.view_mut();
+        let mut gate_out = gate_out.view_mut();
+        let cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(batch)?,
+                u32::try_from(num_q_heads + num_kv_heads)?,
+                1,
+            ),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let batch_i = i32::try_from(batch)?;
+        let nq_i = i32::try_from(num_q_heads)?;
+        let nkv_i = i32::try_from(num_kv_heads)?;
+        // SAFETY: per-slot KV caches have capacity > `positions[r]`.
+        unsafe {
+            stream
+                .launch_builder(&self.qsa_prep_kv_batch)
+                .arg(&q_proj_out)
+                .arg(&k_proj_out)
+                .arg(&v_proj_out)
+                .arg(q_norm_w)
+                .arg(k_norm_w)
+                .arg(&mut q_out)
+                .arg(&mut gate_out)
+                .arg(k_ptrs)
+                .arg(v_ptrs)
+                .arg(slot_ids)
+                .arg(positions)
+                .arg(&batch_i)
+                .arg(&nq_i)
+                .arg(&nkv_i)
+                .arg(&eps)
+                .arg(&rope_theta)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Multi-slot batched QSA KV prep (FP8 KV cache).
+    #[expect(
+        clippy::similar_names,
+        clippy::too_many_arguments,
+        reason = "mirrors the batched QSA FP8 KV prep CUDA kernel signature"
+    )]
+    pub fn qsa_prep_kv_fp8_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        k_q_ptrs: &CudaSlice<u64>,
+        k_s_ptrs: &CudaSlice<u64>,
+        v_q_ptrs: &CudaSlice<u64>,
+        v_s_ptrs: &CudaSlice<u64>,
+        slot_ids: &CudaSlice<i32>,
+        positions: &CudaSlice<i32>,
+        batch: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
+        let q_proj_out = q_proj_out.view();
+        let k_proj_out = k_proj_out.view();
+        let v_proj_out = v_proj_out.view();
+        let mut q_out = q_out.view_mut();
+        let mut gate_out = gate_out.view_mut();
+        let cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(batch)?,
+                u32::try_from(num_q_heads + num_kv_heads)?,
+                1,
+            ),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let batch_i = i32::try_from(batch)?;
+        let nq_i = i32::try_from(num_q_heads)?;
+        let nkv_i = i32::try_from(num_kv_heads)?;
+        // SAFETY: per-slot FP8 KV caches have capacity > `positions[r]`.
+        unsafe {
+            stream
+                .launch_builder(&self.qsa_prep_kv_fp8_batch)
+                .arg(&q_proj_out)
+                .arg(&k_proj_out)
+                .arg(&v_proj_out)
+                .arg(q_norm_w)
+                .arg(k_norm_w)
+                .arg(&mut q_out)
+                .arg(&mut gate_out)
+                .arg(k_q_ptrs)
+                .arg(k_s_ptrs)
+                .arg(v_q_ptrs)
+                .arg(v_s_ptrs)
+                .arg(slot_ids)
+                .arg(positions)
+                .arg(&batch_i)
+                .arg(&nq_i)
+                .arg(&nkv_i)
+                .arg(&eps)
+                .arg(&rope_theta)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Multi-slot batched QSA indexer (query prep + key tail/group compression + optional top-k).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the batched QSA indexer CUDA kernels"
+    )]
+    pub fn qsa_indexer_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        idx_qk: &impl DeviceIn<bf16>,
+        q_ln_w: &CudaSlice<bf16>,
+        k_ln_w: &CudaSlice<bf16>,
+        q_idx: &mut CudaSlice<bf16>,
+        tail_ptrs: &CudaSlice<u64>,
+        k_comp_ptrs: &CudaSlice<u64>,
+        selected_groups: &mut CudaSlice<i32>,
+        score_scratch: &mut CudaSlice<f32>,
+        slot_ids: &CudaSlice<i32>,
+        positions: &CudaSlice<i32>,
+        batch: usize,
+        group_budget: usize,
+        max_groups: usize,
+        eps: f32,
+        rope_theta: f32,
+        run_select: bool,
+    ) -> anyhow::Result<()> {
+        let idx_qk = idx_qk.view();
+        let batch_i = i32::try_from(batch)?;
+        let gb_i = i32::try_from(group_budget)?;
+        let mg_i = i32::try_from(max_groups)?;
+        // SAFETY: per-slot indexer caches sized for `max_groups`.
+        unsafe {
+            let mut uk_args = KernelArgs::default();
+            uk_args
+                .ptr(&idx_qk, stream)
+                .ptr(k_ln_w, stream)
+                .ptr(tail_ptrs, stream)
+                .ptr(k_comp_ptrs, stream)
+                .ptr(slot_ids, stream)
+                .ptr(positions, stream)
+                .i32(batch_i)
+                .f32(eps)
+                .f32(rope_theta);
+            uk_args.launch_pdl(
+                stream,
+                &self.qsa_indexer_update_k_batch,
+                LaunchConfig {
+                    grid_dim: (u32::try_from(batch)?, 1, 1),
+                    block_dim: (BLOCK_128, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            )?;
+            if run_select {
+                let mut pq_args = KernelArgs::default();
+                pq_args
+                    .ptr(&idx_qk, stream)
+                    .ptr(q_ln_w, stream)
+                    .ptr_mut(&mut *q_idx, stream)
+                    .ptr(positions, stream)
+                    .i32(batch_i)
+                    .f32(eps)
+                    .f32(rope_theta);
+                pq_args.launch_pdl(
+                    stream,
+                    &self.qsa_indexer_prep_q_batch,
+                    LaunchConfig {
+                        grid_dim: (u32::try_from(batch * 4)?, 1, 1),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                )?;
+                let g_blocks = max_groups.div_ceil(16).clamp(1, 256);
+                stream
+                    .launch_builder(&self.qsa_indexer_score_batch)
+                    .arg(&*q_idx)
+                    .arg(k_comp_ptrs)
+                    .arg(&mut *score_scratch)
+                    .arg(slot_ids)
+                    .arg(positions)
+                    .arg(&batch_i)
+                    .arg(&gb_i)
+                    .arg(&mg_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(g_blocks)?, u32::try_from(batch)?, 1),
+                        block_dim: (BLOCK_256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+                stream
+                    .launch_builder(&self.qsa_indexer_topk_batch)
+                    .arg(&*score_scratch)
+                    .arg(&mut *selected_groups)
+                    .arg(positions)
+                    .arg(&batch_i)
+                    .arg(&gb_i)
+                    .arg(&mg_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(batch)?, 1, 1),
+                        block_dim: (1024, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Multi-slot batched BF16 QSA attention (bit-exact with `qsa_attention`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the batched BF16 QSA attention CUDA kernel signature"
+    )]
+    pub fn qsa_attention_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &impl DeviceIn<bf16>,
+        gate: &impl DeviceIn<bf16>,
+        k_ptrs: &CudaSlice<u64>,
+        v_ptrs: &CudaSlice<u64>,
+        selected_groups: &CudaSlice<i32>,
+        attn_out: &mut impl DeviceOut<bf16>,
+        slot_ids: &CudaSlice<i32>,
+        positions: &CudaSlice<i32>,
+        batch: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        group_budget: usize,
+    ) -> anyhow::Result<()> {
+        let q = q.view();
+        let gate = gate.view();
+        let mut attn_out = attn_out.view_mut();
+        let batch_i = i32::try_from(batch)?;
+        let nq_i = i32::try_from(num_q_heads)?;
+        let nkv_i = i32::try_from(num_kv_heads)?;
+        let gb_i = i32::try_from(group_budget)?;
+        // SAFETY: per-slot BF16 KV caches have capacity > `positions[r]`.
+        unsafe {
+            stream
+                .launch_builder(&self.qsa_attention_batch)
+                .arg(&q)
+                .arg(&gate)
+                .arg(k_ptrs)
+                .arg(v_ptrs)
+                .arg(selected_groups)
+                .arg(&mut attn_out)
+                .arg(slot_ids)
+                .arg(positions)
+                .arg(&batch_i)
+                .arg(&nq_i)
+                .arg(&nkv_i)
+                .arg(&gb_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(batch)?, u32::try_from(num_q_heads)?, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Multi-slot batched FP8 split-KV GQA8 QSA attention + deterministic split-reduce (bit-exact with B=1).
+    #[expect(
+        clippy::similar_names,
+        clippy::too_many_arguments,
+        reason = "mirrors the batched split-KV FP8 QSA attention CUDA kernel signatures"
+    )]
+    pub fn qsa_attention_fp8_split_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &impl DeviceIn<bf16>,
+        gate: &impl DeviceIn<bf16>,
+        k_q_ptrs: &CudaSlice<u64>,
+        k_s_ptrs: &CudaSlice<u64>,
+        v_q_ptrs: &CudaSlice<u64>,
+        v_s_ptrs: &CudaSlice<u64>,
+        selected_groups: &CudaSlice<i32>,
+        split: &mut QsaSplitScratch,
+        attn_out: &mut impl DeviceOut<bf16>,
+        slot_ids: &CudaSlice<i32>,
+        positions: &CudaSlice<i32>,
+        batch: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        group_budget: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            batch <= split.max_rows,
+            "qsa_attention_fp8_split_batch batch={batch} exceeds split.max_rows={}",
+            split.max_rows
+        );
+        ensure!(
+            num_kv_heads > 0 && num_q_heads == num_kv_heads * 8,
+            "qsa_attention_fp8_split_batch requires GQA ratio 8"
+        );
+        let q = q.view();
+        let gate = gate.view();
+        let mut attn_out = attn_out.view_mut();
+        let batch_i = i32::try_from(batch)?;
+        let nq_i = i32::try_from(num_q_heads)?;
+        let nkv_i = i32::try_from(num_kv_heads)?;
+        let gb_i = i32::try_from(group_budget)?;
+        // SAFETY: per-slot FP8 KV caches have capacity > `positions[r]` and `split` sized for `batch`.
+        unsafe {
+            stream
+                .launch_builder(&self.qsa_attention_fp8_split_gqa8_batch)
+                .arg(&q)
+                .arg(k_q_ptrs)
+                .arg(k_s_ptrs)
+                .arg(v_q_ptrs)
+                .arg(v_s_ptrs)
+                .arg(selected_groups)
+                .arg(&mut split.part_m)
+                .arg(&mut split.part_l)
+                .arg(&mut split.part_o)
+                .arg(slot_ids)
+                .arg(positions)
+                .arg(&batch_i)
+                .arg(&nq_i)
+                .arg(&nkv_i)
+                .arg(&gb_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(batch)?, u32::try_from(num_kv_heads)?, 64),
+                    block_dim: (64, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            let mut red_args = KernelArgs::default();
+            red_args
+                .ptr(&split.part_m, stream)
+                .ptr(&split.part_l, stream)
+                .ptr(&split.part_o, stream)
+                .ptr(&gate, stream)
+                .ptr_mut(&mut attn_out, stream)
+                .i32(batch_i)
+                .i32(nq_i);
+            red_args.launch_pdl(
+                stream,
+                &self.qsa_attention_fp8_split_reduce,
+                LaunchConfig {
+                    grid_dim: (u32::try_from(batch)?, u32::try_from(num_q_heads)?, 4),
+                    block_dim: (64, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            )?;
         }
         Ok(())
     }

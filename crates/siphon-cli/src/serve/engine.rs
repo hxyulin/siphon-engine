@@ -674,7 +674,7 @@ mod cuda {
         },
         ops::{attention::KvFormat, spec::VERIFY_ROWS},
         qwen4::{
-            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, Qwen4Abliteration,
+            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, MAX_QWEN4_BATCH, Qwen4Abliteration,
             Qwen4Dflash2Weights, Qwen4KvMode, Qwen4Model, Qwen4Weights,
         },
         spec::{
@@ -870,15 +870,15 @@ mod cuda {
         thread::Builder::new()
             .name("qwen4-engine".to_owned())
             .spawn(move || match load_qwen4(&options) {
-                Ok((model, capacity)) => {
-                    let _ = ready.send(Ok(capacity));
+                Ok((model, capacity, streams)) => {
+                    let _ = ready.send(Ok((capacity, streams)));
                     run_qwen4(model, &queue, &stop, &engine_control);
                 }
                 Err(e) => {
                     let _ = ready.send(Err(e));
                 }
             })?;
-        let capacity = loaded
+        let (capacity, active_streams) = loaded
             .recv()
             .context("the Qwen4 engine thread died while loading")??;
         Ok(Engine {
@@ -886,16 +886,16 @@ mod cuda {
             max_context: capacity.saturating_sub(1),
             load: std::sync::Arc::default(),
             queue: queue_len,
-            streams: 1,
+            streams: active_streams,
             control,
         })
     }
 
     #[expect(
         clippy::too_many_lines,
-        reason = "loads Qwen 4 weights, optional drafter/abliteration, sizes capacity, and warms graphs"
+        reason = "loads Qwen 4 weights, optional drafter/abliteration, sizes capacity & batch slots, and warms graphs"
     )]
-    fn load_qwen4(options: &Options) -> anyhow::Result<(Qwen4Model, usize)> {
+    fn load_qwen4(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         let t0 = Instant::now();
         let gpu = Gpu::new(0)?;
         let config = Qwen4Config::load(&options.model_dir)?;
@@ -953,13 +953,30 @@ mod cuda {
             256usize << 20
         };
         let avail = mem.free.saturating_sub(margin + scratch_reserve);
-        // Each QSA layer (plus MTP layer 0 when loaded) stores K+V (on GPU or HostMapped) plus
-        // GPU compressed indexer keys, and tiled `Scratch::idx_scores` adds `64` bytes/pos.
-        let qsa_layers = config.num_full_attention_layers() + usize::from(has_mtp);
-        let idx_score_per_pos = 64;
-        let bytes_per_pos =
-            qsa_layers * kv_mode.vram_bytes_per_pos_per_layer(&config) + idx_score_per_pos;
-        let max_affordable = avail / bytes_per_pos.max(1);
+        // Fixed per-slot state (GDN conv + F32 recurrent state + PLE conv) is ~64.4 MiB/slot;
+        // variable per-slot QSA KV + indexer scales with `capacity`.
+        let gdn_layers = config.num_hidden_layers - config.num_full_attention_layers();
+        let fixed_per_slot = gdn_layers
+            * (3 * config.linear_conv_dim() * 2 + config.linear_num_value_heads * 128 * 128 * 4)
+            + 9 * config.hc_hidden_size() * 2;
+        let qsa_layers = config.num_full_attention_layers();
+        let qsa_bytes_per_pos = qsa_layers * kv_mode.vram_bytes_per_pos_per_layer(&config);
+        let shared_bytes_per_pos =
+            usize::from(has_mtp) * kv_mode.vram_bytes_per_pos_per_layer(&config) + 64;
+        let requested_streams = options.streams.clamp(1, MAX_QWEN4_BATCH);
+        let min_cap = options.capacity.map_or(2048, |c| c.clamp(2048, 8192));
+        let mut streams = requested_streams;
+        while streams > 1 {
+            let need = fixed_per_slot * streams
+                + (qsa_bytes_per_pos * streams + shared_bytes_per_pos) * min_cap;
+            if need <= avail {
+                break;
+            }
+            streams -= 1;
+        }
+        let avail_for_kv = avail.saturating_sub(fixed_per_slot * streams.saturating_sub(1));
+        let bytes_per_pos = qsa_bytes_per_pos * streams + shared_bytes_per_pos;
+        let max_affordable = avail_for_kv / bytes_per_pos.max(1);
         let default_cap_limit = if kv_mode == Qwen4KvMode::Fp8Host {
             524_288
         } else {
@@ -981,6 +998,9 @@ mod cuda {
             None
         };
         let mut model = Qwen4Model::new_with_kv(&gpu, config, weights, capacity, kv_mode)?;
+        if streams > 1 {
+            model.reserve_batch(streams)?;
+        }
         if let Some(dfw) = dflash_weights {
             let causal = dfw.is_causal;
             model.attach_dflash2(&gpu, dfw, causal)?;
@@ -1019,19 +1039,28 @@ mod cuda {
             ""
         };
         log!(
-            "loaded Qwen4-35B-A3B [{}]{draft_tag}{ablit_tag} (kv={}) in {:.1} s: capacity {capacity} tokens, {}/{} GiB VRAM free",
+            "loaded Qwen4-35B-A3B [{}]{draft_tag}{ablit_tag} (kv={}, streams={streams}) in {:.1} s: capacity {capacity} tokens, {}/{} GiB VRAM free",
             model.format_label(),
             model.kv_mode().label(),
             t0.elapsed().as_secs_f64(),
             gib(after.free),
             gib(after.total),
         );
-        Ok((model, capacity))
+        Ok((model, capacity, streams))
+    }
+
+    struct ActiveQwen4Job {
+        job: Job,
+        sampling: ModelSampling,
+        next_tok: u32,
+        produced: usize,
+        /// Whether slot 0's drafter (DFlash 2 / MTP) state is still synchronized with this job.
+        spec_synced: bool,
     }
 
     #[expect(
         clippy::too_many_lines,
-        reason = "handles queue polling, prefill, and MTP/plain decode loops in one worker entrypoint"
+        reason = "continuous batching loop manages slot admission, solo speculation, and batched decode in one worker"
     )]
     fn run_qwen4(
         mut model: Qwen4Model,
@@ -1039,12 +1068,18 @@ mod cuda {
         stop: &[u32],
         control: &Control,
     ) {
+        let max_batch = model.max_batch();
+        let use_dflash2 = model.has_dflash2();
+        let use_mtp = !use_dflash2 && model.has_mtp();
         let mut pending: VecDeque<Job> = VecDeque::new();
+        let mut active: Vec<Option<ActiveQwen4Job>> = (0..max_batch).map(|_| None).collect();
+
         loop {
             while let Ok(batch) = queue.try_recv() {
                 pending.extend(batch);
             }
-            if pending.is_empty() {
+            let live_count = active.iter().filter(|s| s.is_some()).count();
+            if live_count == 0 && pending.is_empty() {
                 if let Some(tx) = control.stopped.lock().unwrap().take() {
                     let _ = tx.send("qwen4 engine stopped".to_owned());
                     return;
@@ -1055,123 +1090,212 @@ mod cuda {
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             }
-            let Some(mut job) = pending.pop_front() else {
-                continue;
-            };
-            if job.events.is_closed() {
-                continue;
-            }
-            if job.cancelled() {
-                let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
-                continue;
-            }
-            job.start();
-            let _ = job.events.send(Event::Started);
-            let sampling = match ModelSampling::new(
-                job.sampling.temperature,
-                job.sampling.top_k,
-                job.sampling.top_p,
-                job.sampling.min_p,
-                job.sampling.seed,
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
+
+            // Admit queued jobs into any free slots (`0..max_batch`).
+            for (slot, entry) in active.iter_mut().enumerate() {
+                if entry.is_some() {
                     continue;
                 }
-            };
-            let result: anyhow::Result<Finish> = (|| {
-                model.reset()?;
-                if job.max_tokens == 0 {
-                    return Ok(Finish::Length);
-                }
-                let mut tok = model.prefill_sampled(&job.prompt, sampling)?;
-                let mut produced = 0usize;
+                let Some(mut job) = pending.pop_front() else {
+                    break;
+                };
                 if job.events.is_closed() {
-                    return Ok(Finish::Stop);
+                    continue;
                 }
                 if job.cancelled() {
-                    anyhow::bail!("{CANCELLED}");
+                    let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
+                    continue;
                 }
-                if !job.ignore_eos && stop.contains(&tok) {
-                    return Ok(Finish::Stop);
+                job.start();
+                let _ = job.events.send(Event::Started);
+                let sampling = match ModelSampling::new(
+                    job.sampling.temperature,
+                    job.sampling.top_k,
+                    job.sampling.top_p,
+                    job.sampling.min_p,
+                    job.sampling.seed,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        continue;
+                    }
+                };
+                if job.max_tokens == 0 {
+                    let _ = job.events.send(Event::Done(Finish::Length));
+                    continue;
                 }
-                if job.events.send(Event::from_tokens(&[tok])).is_err() {
-                    return Ok(Finish::Stop);
+                let first_tok = match model.prefill_slot(slot, &job.prompt, sampling) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        continue;
+                    }
+                };
+                if job.events.is_closed() {
+                    let _ = job.events.send(Event::Done(Finish::Stop));
+                    continue;
                 }
-                produced += 1;
-                if produced >= job.max_tokens || model.position() >= model.capacity() {
-                    return Ok(Finish::Length);
+                if job.cancelled() {
+                    let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
+                    continue;
                 }
+                if !job.ignore_eos && stop.contains(&first_tok) {
+                    let _ = job.events.send(Event::Done(Finish::Stop));
+                    continue;
+                }
+                if job.events.send(Event::from_tokens(&[first_tok])).is_err() {
+                    let _ = job.events.send(Event::Done(Finish::Stop));
+                    continue;
+                }
+                if 1 >= job.max_tokens || model.slot_position(slot) >= model.capacity() {
+                    let _ = job.events.send(Event::Done(Finish::Length));
+                    continue;
+                }
+                *entry = Some(ActiveQwen4Job {
+                    job,
+                    sampling,
+                    next_tok: first_tok,
+                    produced: 1,
+                    spec_synced: slot == 0 && (use_dflash2 || use_mtp),
+                });
+            }
 
-                let use_dflash2 = model.has_dflash2();
-                let use_mtp = !use_dflash2 && model.has_mtp();
-                loop {
-                    if job.events.is_closed() {
-                        return Ok(Finish::Stop);
+            // Retire any active jobs whose client closed or was cancelled before stepping.
+            for entry in &mut active {
+                if let Some(a) = entry.as_ref() {
+                    if a.job.events.is_closed() {
+                        let finished = entry.take().expect("checked");
+                        let _ = finished.job.events.send(Event::Done(Finish::Stop));
+                    } else if a.job.cancelled() {
+                        let finished = entry.take().expect("checked");
+                        let _ = finished
+                            .job
+                            .events
+                            .send(Event::Failed(CANCELLED.to_owned()));
                     }
-                    if job.cancelled() {
-                        anyhow::bail!("{CANCELLED}");
-                    }
-                    if use_dflash2 || use_mtp {
-                        let remain = job.max_tokens.saturating_sub(produced);
-                        let res = if use_dflash2 {
-                            let draft_k = DEFAULT_QWEN4_DFLASH2_DRAFT.min(remain.saturating_sub(1));
-                            model.spec_step_dflash2(tok, draft_k, sampling)?
-                        } else {
-                            let draft_k = DEFAULT_QWEN4_DRAFT.min(remain.saturating_sub(1));
-                            model.spec_step(tok, draft_k, sampling)?
-                        };
-                        if res.drafted > 0 && job.events.send(Event::Round).is_err() {
-                            return Ok(Finish::Stop);
+                }
+            }
+
+            let active_slots: Vec<usize> = active
+                .iter()
+                .enumerate()
+                .filter_map(|(s, e)| e.is_some().then_some(s))
+                .collect();
+            if active_slots.is_empty() {
+                continue;
+            }
+
+            // Solo request in slot 0 with synchronized drafter & no waiting queue -> speculate!
+            if active_slots.len() == 1
+                && active_slots[0] == 0
+                && pending.is_empty()
+                && active[0].as_ref().is_some_and(|a| a.spec_synced)
+            {
+                let a = active[0].as_mut().expect("checked");
+                let remain = a.job.max_tokens.saturating_sub(a.produced);
+                let step_res = if use_dflash2 {
+                    let draft_k = DEFAULT_QWEN4_DFLASH2_DRAFT.min(remain.saturating_sub(1));
+                    model.spec_step_dflash2(a.next_tok, draft_k, a.sampling)
+                } else {
+                    let draft_k = DEFAULT_QWEN4_DRAFT.min(remain.saturating_sub(1));
+                    model.spec_step(a.next_tok, draft_k, a.sampling)
+                };
+                match step_res {
+                    Ok(res) => {
+                        if res.drafted > 0 && a.job.events.send(Event::Round).is_err() {
+                            let fin = active[0].take().expect("checked");
+                            let _ = fin.job.events.send(Event::Done(Finish::Stop));
+                            continue;
                         }
                         let mut emit = Vec::with_capacity(res.tokens.len());
                         let mut hit_stop = false;
                         for &t in &res.tokens {
-                            if !job.ignore_eos && stop.contains(&t) {
+                            if !a.job.ignore_eos && stop.contains(&t) {
                                 hit_stop = true;
                                 break;
                             }
                             emit.push(t);
-                            produced += 1;
-                            if produced >= job.max_tokens {
+                            a.produced += 1;
+                            if a.produced >= a.job.max_tokens {
                                 break;
                             }
                         }
-                        if !emit.is_empty() && job.events.send(Event::from_tokens(&emit)).is_err() {
-                            return Ok(Finish::Stop);
+                        if !emit.is_empty() && a.job.events.send(Event::from_tokens(&emit)).is_err()
+                        {
+                            let fin = active[0].take().expect("checked");
+                            let _ = fin.job.events.send(Event::Done(Finish::Stop));
+                            continue;
                         }
                         if hit_stop {
-                            return Ok(Finish::Stop);
+                            let fin = active[0].take().expect("checked");
+                            let _ = fin.job.events.send(Event::Done(Finish::Stop));
+                        } else if a.produced >= a.job.max_tokens
+                            || model.slot_position(0) >= model.capacity()
+                        {
+                            let fin = active[0].take().expect("checked");
+                            let _ = fin.job.events.send(Event::Done(Finish::Length));
+                        } else {
+                            a.next_tok = *res
+                                .tokens
+                                .last()
+                                .expect("spec_step emits at least one token");
                         }
-                        if produced >= job.max_tokens || model.position() >= model.capacity() {
-                            return Ok(Finish::Length);
+                    }
+                    Err(e) => {
+                        let fin = active[0].take().expect("checked");
+                        let _ = fin.job.events.send(Event::Failed(format!("{e:#}")));
+                    }
+                }
+                continue;
+            }
+
+            // Batched decode across all active slots (`B = 1..=max_batch`).
+            let tokens: Vec<u32> = active_slots
+                .iter()
+                .map(|&s| active[s].as_ref().expect("active").next_tok)
+                .collect();
+            let samplings: Vec<ModelSampling> = active_slots
+                .iter()
+                .map(|&s| active[s].as_ref().expect("active").sampling)
+                .collect();
+            // Stepping slot 0 via `step_batch` bypasses drafter sync, so disable further spec on it.
+            if active_slots.len() > 1
+                && let Some(a0) = active[0].as_mut()
+            {
+                a0.spec_synced = false;
+            }
+            match model.step_batch(&active_slots, &tokens, &samplings) {
+                Ok(next_ids) => {
+                    for (&slot, tok) in active_slots.iter().zip(next_ids) {
+                        let a = active[slot].as_mut().expect("active");
+                        if !a.job.ignore_eos && stop.contains(&tok) {
+                            let fin = active[slot].take().expect("active");
+                            let _ = fin.job.events.send(Event::Done(Finish::Stop));
+                            continue;
                         }
-                        tok = *res
-                            .tokens
-                            .last()
-                            .expect("spec_step emits at least one token");
-                    } else {
-                        tok = model.step_sampled(tok, sampling)?;
-                        if !job.ignore_eos && stop.contains(&tok) {
-                            return Ok(Finish::Stop);
+                        if a.job.events.send(Event::from_tokens(&[tok])).is_err() {
+                            let fin = active[slot].take().expect("active");
+                            let _ = fin.job.events.send(Event::Done(Finish::Stop));
+                            continue;
                         }
-                        if job.events.send(Event::from_tokens(&[tok])).is_err() {
-                            return Ok(Finish::Stop);
-                        }
-                        produced += 1;
-                        if produced >= job.max_tokens || model.position() >= model.capacity() {
-                            return Ok(Finish::Length);
+                        a.produced += 1;
+                        a.next_tok = tok;
+                        if a.produced >= a.job.max_tokens
+                            || model.slot_position(slot) >= model.capacity()
+                        {
+                            let fin = active[slot].take().expect("active");
+                            let _ = fin.job.events.send(Event::Done(Finish::Length));
                         }
                     }
                 }
-            })();
-            match result {
-                Ok(finish) => {
-                    let _ = job.events.send(Event::Done(finish));
-                }
                 Err(e) => {
-                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                    let msg = format!("{e:#}");
+                    for &slot in &active_slots {
+                        if let Some(fin) = active[slot].take() {
+                            let _ = fin.job.events.send(Event::Failed(msg.clone()));
+                        }
+                    }
                 }
             }
         }

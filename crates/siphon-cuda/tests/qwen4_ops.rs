@@ -13,6 +13,7 @@
     reason = "numeric test fixtures use concise mathematical variable names and small bounded indices"
 )]
 
+use cudarc::driver::{DevicePtr as _, DevicePtrMut as _};
 use half::bf16;
 use siphon_cuda::{
     Gpu, HostMapped,
@@ -3473,6 +3474,347 @@ fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> 
             );
         }
     }
+
+    Ok(())
+}
+
+#[test]
+fn batched_decode_kernels_match_single_row_bit_exact() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let s = gpu.stream();
+    let mut rng = 0x51a7_bacc_u64;
+
+    // 1. Multi-row `kNT = 2` (`rows = 13`) stateless kernels vs 13 single-row launches (0-ULP bit-exact).
+    let rows = 13usize;
+    let hidden = 2048usize;
+    let hc_h = 8192usize;
+    let lr = 256usize;
+    let inter = 512usize;
+
+    let w0_h = bf16_vec(32 * hidden, &mut rng, 0.5);
+    let w1_h = bf16_vec(32 * hidden, &mut rng, 0.5);
+    let x_h = bf16_vec(rows * hidden, &mut rng, 0.5);
+    let w0_d = s.clone_htod(&w0_h)?;
+    let w1_d = s.clone_htod(&w1_h)?;
+    let x_d = s.clone_htod(&x_h)?;
+    let mut o0_batch = s.alloc_zeros::<bf16>(rows * 32)?;
+    let mut o1_batch = s.alloc_zeros::<bf16>(rows * 32)?;
+    ops.small_bf16_k2048_rows(
+        s,
+        &w0_d,
+        &w1_d,
+        &x_d,
+        &mut o0_batch,
+        &mut o1_batch,
+        rows,
+        32,
+        32,
+    )?;
+    let o0_b = s.clone_dtoh(&o0_batch)?;
+    let o1_b = s.clone_dtoh(&o1_batch)?;
+    let mut o0_one = s.alloc_zeros::<bf16>(32)?;
+    let mut o1_one = s.alloc_zeros::<bf16>(32)?;
+    for r in 0..rows {
+        let xr = x_d.slice(r * hidden..(r + 1) * hidden);
+        ops.small_bf16_k2048_rows(s, &w0_d, &w1_d, &xr, &mut o0_one, &mut o1_one, 1, 32, 32)?;
+        assert_eq!(
+            &o0_b[r * 32..(r + 1) * 32],
+            &s.clone_dtoh(&o0_one)?[..],
+            "small_bf16_k2048_rows16 o0 row {r}"
+        );
+        assert_eq!(
+            &o1_b[r * 32..(r + 1) * 32],
+            &s.clone_dtoh(&o1_one)?[..],
+            "small_bf16_k2048_rows16 o1 row {r}"
+        );
+    }
+
+    let sg_q: Vec<u8> = (0..inter * hidden)
+        .map(|i| ((i * 29 + 7) % 120) as u8)
+        .collect();
+    let su_q: Vec<u8> = (0..inter * hidden)
+        .map(|i| ((i * 17 + 3) % 120) as u8)
+        .collect();
+    let sg_s: Vec<f32> = (0..inter)
+        .map(|_| 0.01 + lcg(&mut rng).abs() * 0.05)
+        .collect();
+    let su_s: Vec<f32> = (0..inter)
+        .map(|_| 0.01 + lcg(&mut rng).abs() * 0.05)
+        .collect();
+    let sg_qd = s.clone_htod(&sg_q)?;
+    let su_qd = s.clone_htod(&su_q)?;
+    let sg_sd = s.clone_htod(&sg_s)?;
+    let su_sd = s.clone_htod(&su_s)?;
+    let mut act_b = s.alloc_zeros::<bf16>(rows * inter)?;
+    ops.shared_gate_up_swiglu_fp8_rows(
+        s, &sg_qd, &sg_sd, &su_qd, &su_sd, &x_d, &mut act_b, rows, inter,
+    )?;
+    let act_b_h = s.clone_dtoh(&act_b)?;
+    let mut act_one = s.alloc_zeros::<bf16>(inter)?;
+    for r in 0..rows {
+        let xr = x_d.slice(r * hidden..(r + 1) * hidden);
+        ops.shared_gate_up_swiglu_fp8_rows(
+            s,
+            &sg_qd,
+            &sg_sd,
+            &su_qd,
+            &su_sd,
+            &xr,
+            &mut act_one,
+            1,
+            inter,
+        )?;
+        assert_eq!(
+            &act_b_h[r * inter..(r + 1) * inter],
+            &s.clone_dtoh(&act_one)?[..],
+            "shared_gate_up_swiglu_fp8_rows16 row {r}"
+        );
+    }
+
+    for k in [512usize, 2048, 4096] {
+        let n = 64usize;
+        let xk_h = bf16_vec(rows * k, &mut rng, 0.5);
+        let wk_q: Vec<u8> = (0..n * k).map(|i| ((i * 31 + 11) % 120) as u8).collect();
+        let wk_s: Vec<f32> = (0..n).map(|_| 0.01 + lcg(&mut rng).abs() * 0.05).collect();
+        let xk_d = s.clone_htod(&xk_h)?;
+        let wk_qd = s.clone_htod(&wk_q)?;
+        let wk_sd = s.clone_htod(&wk_s)?;
+        let mut out_b = s.alloc_zeros::<bf16>(rows * n)?;
+        let seg_b = [(
+            wk_qd.device_ptr(s).0,
+            wk_sd.device_ptr(s).0,
+            out_b.device_ptr_mut(s).0,
+            n,
+        )];
+        ops.linear_fp8_warp_rows(s, &seg_b, xk_d.device_ptr(s).0, rows, k)?;
+        let out_b_h = s.clone_dtoh(&out_b)?;
+        let mut out_one = s.alloc_zeros::<bf16>(n)?;
+        for r in 0..rows {
+            let xr = xk_d.slice(r * k..(r + 1) * k);
+            let seg_1 = [(
+                wk_qd.device_ptr(s).0,
+                wk_sd.device_ptr(s).0,
+                out_one.device_ptr_mut(s).0,
+                n,
+            )];
+            ops.linear_fp8_warp_rows(s, &seg_1, xr.device_ptr(s).0, 1, k)?;
+            assert_eq!(
+                &out_b_h[r * n..(r + 1) * n],
+                &s.clone_dtoh(&out_one)?[..],
+                "linear_fp8_warp_rows16 k={k} row {r}"
+            );
+        }
+    }
+
+    let down_q: Vec<u8> = (0..lr * hc_h).map(|i| ((i * 19 + 5) % 120) as u8).collect();
+    let down_s: Vec<f32> = (0..lr).map(|_| 0.01 + lcg(&mut rng).abs() * 0.05).collect();
+    let up_q: Vec<u8> = (0..hc_h * lr)
+        .map(|i| ((i * 23 + 13) % 120) as u8)
+        .collect();
+    let up_s: Vec<f32> = (0..hc_h)
+        .map(|_| 0.01 + lcg(&mut rng).abs() * 0.05)
+        .collect();
+    let inj_w = bf16_vec(4 * hc_h, &mut rng, 0.25);
+    let hn_h = bf16_vec(rows * hc_h, &mut rng, 0.5);
+    let down_qd = s.clone_htod(&down_q)?;
+    let down_sd = s.clone_htod(&down_s)?;
+    let up_qd = s.clone_htod(&up_q)?;
+    let up_sd = s.clone_htod(&up_s)?;
+    let inj_wd = s.clone_htod(&inj_w)?;
+    let hn_d = s.clone_htod(&hn_h)?;
+    let mut partials = s.alloc_zeros::<f32>(8 * rows * (lr + 4))?;
+    let mut pre_down = s.alloc_zeros::<bf16>(rows * lr)?;
+    let mut mixed_b = s.alloc_zeros::<bf16>(rows * hidden)?;
+    let mut inj_b = s.alloc_zeros::<f32>(rows * 4)?;
+    ops.hc_fp8_fused_rows(
+        s,
+        &down_qd,
+        &down_sd,
+        &up_qd,
+        &up_sd,
+        Some(&inj_wd),
+        &hn_d,
+        &mut partials,
+        &mut pre_down,
+        &mut mixed_b,
+        Some(&mut inj_b),
+        rows,
+    )?;
+    let mixed_b_h = s.clone_dtoh(&mixed_b)?;
+    let inj_b_h = s.clone_dtoh(&inj_b)?;
+    let mut mixed_1 = s.alloc_zeros::<bf16>(hidden)?;
+    let mut inj_1 = s.alloc_zeros::<f32>(4)?;
+    for r in 0..rows {
+        let hnr = hn_d.slice(r * hc_h..(r + 1) * hc_h);
+        ops.hc_fp8_fused_rows(
+            s,
+            &down_qd,
+            &down_sd,
+            &up_qd,
+            &up_sd,
+            Some(&inj_wd),
+            &hnr,
+            &mut partials,
+            &mut pre_down,
+            &mut mixed_1,
+            Some(&mut inj_1),
+            1,
+        )?;
+        assert_eq!(
+            &mixed_b_h[r * hidden..(r + 1) * hidden],
+            &s.clone_dtoh(&mixed_1)?[..],
+            "hc_fp8_fused_rows16 mixed row {r}"
+        );
+        assert_eq!(
+            &inj_b_h[r * 4..(r + 1) * 4],
+            &s.clone_dtoh(&inj_1)?[..],
+            "hc_fp8_fused_rows16 inj row {r}"
+        );
+    }
+
+    // 2. Multi-slot batched GDN conv + recurrence (`B = 4` independent permuted slots) vs single-slot.
+    let batch = 4usize;
+    let nk = 16usize;
+    let nv = 32usize;
+    let conv_dim = 2 * nk * 128 + nv * 128;
+    let v_dim = nv * 128;
+    let qkv_h = bf16_vec(batch * conv_dim, &mut rng, 0.5);
+    let b_h = bf16_vec(batch * nv, &mut rng, 0.5);
+    let a_h = bf16_vec(batch * nv, &mut rng, 0.5);
+    let cw_h = bf16_vec(conv_dim * 4, &mut rng, 0.3);
+    let a_log_h: Vec<f32> = (0..nv).map(|_| lcg(&mut rng) * 0.5).collect();
+    let dt_bias_h: Vec<f32> = (0..nv).map(|_| lcg(&mut rng) * 0.5).collect();
+    let qkv_d = s.clone_htod(&qkv_h)?;
+    let b_d = s.clone_htod(&b_h)?;
+    let a_d = s.clone_htod(&a_h)?;
+    let cw_d = s.clone_htod(&cw_h)?;
+    let a_log_d = s.clone_htod(&a_log_h)?;
+    let dt_bias_d = s.clone_htod(&dt_bias_h)?;
+
+    let mut conv_batch = Vec::new();
+    let mut conv_single = Vec::new();
+    let mut rec_batch = Vec::new();
+    let mut rec_single = Vec::new();
+    let mut conv_ptrs_h = Vec::new();
+    let mut rec_ptrs_h = Vec::new();
+    for _ in 0..batch {
+        let cs = bf16_vec(3 * conv_dim, &mut rng, 0.4);
+        let rs: Vec<f32> = (0..nv * 128 * 128).map(|_| lcg(&mut rng) * 0.2).collect();
+        let cb = s.clone_htod(&cs)?;
+        let rb = s.clone_htod(&rs)?;
+        conv_ptrs_h.push(cb.device_ptr(s).0);
+        rec_ptrs_h.push(rb.device_ptr(s).0);
+        conv_batch.push(cb);
+        conv_single.push(s.clone_htod(&cs)?);
+        rec_batch.push(rb);
+        rec_single.push(s.clone_htod(&rs)?);
+    }
+    let conv_ptrs_d = s.clone_htod(&conv_ptrs_h)?;
+    let rec_ptrs_d = s.clone_htod(&rec_ptrs_h)?;
+    let perm = [2i32, 0, 3, 1];
+    let slot_ids_d = s.clone_htod(&perm)?;
+    let mut conv_out_b = s.alloc_zeros::<bf16>(batch * conv_dim)?;
+    let mut core_out_b = s.alloc_zeros::<bf16>(batch * v_dim)?;
+    ops.gdn_conv1d_silu_batch(
+        s,
+        &qkv_d,
+        &cw_d,
+        &conv_ptrs_d,
+        &slot_ids_d,
+        &mut conv_out_b,
+        batch,
+        conv_dim,
+    )?;
+    ops.gdn_recurrence_batch(
+        s,
+        &conv_out_b,
+        &b_d,
+        &a_d,
+        &a_log_d,
+        &dt_bias_d,
+        &rec_ptrs_d,
+        &slot_ids_d,
+        &mut core_out_b,
+        batch,
+        nk,
+        nv,
+    )?;
+    let core_out_bh = s.clone_dtoh(&core_out_b)?;
+    let mut conv_out_1 = s.alloc_zeros::<bf16>(conv_dim)?;
+    let mut core_out_1 = s.alloc_zeros::<bf16>(v_dim)?;
+    for (r, &slot_i) in perm.iter().enumerate() {
+        let slot = slot_i as usize;
+        let qr = qkv_d.slice(r * conv_dim..(r + 1) * conv_dim);
+        let br = b_d.slice(r * nv..(r + 1) * nv);
+        let ar = a_d.slice(r * nv..(r + 1) * nv);
+        ops.gdn_conv1d_silu(
+            s,
+            &qr,
+            &cw_d,
+            &mut conv_single[slot],
+            &mut conv_out_1,
+            1,
+            conv_dim,
+        )?;
+        ops.gdn_recurrence(
+            s,
+            &conv_out_1,
+            &br,
+            &ar,
+            &a_log_d,
+            &dt_bias_d,
+            &mut rec_single[slot],
+            &mut core_out_1,
+            1,
+            nk,
+            nv,
+        )?;
+        assert_eq!(
+            &core_out_bh[r * v_dim..(r + 1) * v_dim],
+            &s.clone_dtoh(&core_out_1)?[..],
+            "gdn_recurrence_batch row {r} (slot {slot}) output mismatch"
+        );
+        assert_eq!(
+            s.clone_dtoh(&rec_batch[slot])?,
+            s.clone_dtoh(&rec_single[slot])?,
+            "gdn_recurrence_batch slot {slot} state mismatch"
+        );
+    }
+
+    // 3. `argmax_partials` (4 rows x 1025 partials)
+    let stride = 1025usize;
+    let mut pvals = vec![0.0f32; batch * stride];
+    let mut pidxs = vec![0i32; batch * stride];
+    let mut expected = vec![0u32; batch];
+    for r in 0..batch {
+        let mut best_v = f32::NEG_INFINITY;
+        let mut best_i = i32::MAX;
+        for j in 0..stride {
+            let v = lcg(&mut rng) * 10.0;
+            let idx = (j * 16 + (r + j) % 16) as i32;
+            pvals[r * stride + j] = v;
+            pidxs[r * stride + j] = idx;
+            if v > best_v || (v.to_bits() == best_v.to_bits() && idx < best_i) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+        expected[r] = best_i as u32;
+    }
+    let pvals_d = s.clone_htod(&pvals)?;
+    let pidxs_d = s.clone_htod(&pidxs)?;
+    let mut argmax_out = s.alloc_zeros::<u32>(batch)?;
+    ops.argmax_partials(
+        s,
+        &pvals_d,
+        &pidxs_d,
+        &mut argmax_out,
+        batch,
+        stride,
+        stride,
+    )?;
+    assert_eq!(s.clone_dtoh(&argmax_out)?, expected);
 
     Ok(())
 }

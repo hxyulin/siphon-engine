@@ -480,6 +480,244 @@ enum LayerState {
     Full(QsaState),
 }
 
+/// Independent sequence state for batched decode slots `1..max_batch` (slot `0` lives directly
+/// on [`Qwen4Model`] so single-stream decode incurs zero indirection or extra VRAM).
+struct ExtraSlotState {
+    layers: Vec<LayerState>,
+    ple_states: Vec<Option<PleState>>,
+    ple_hist_host: [i64; 2],
+    pos: usize,
+}
+
+impl ExtraSlotState {
+    fn alloc(
+        stream: &Arc<CudaStream>,
+        cfg: &Qwen4Config,
+        weights: &Qwen4Weights,
+        capacity: usize,
+        kv_mode: Qwen4KvMode,
+    ) -> anyhow::Result<Self> {
+        let conv_dim = cfg.linear_conv_dim();
+        let nv = cfg.linear_num_value_heads;
+        let hc_h = cfg.hc_hidden_size();
+        let max_groups = capacity / cfg.indexer_compress_ratio;
+        let eos = i64::from(cfg.primary_eos_id());
+
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut ple_states = Vec::with_capacity(cfg.num_hidden_layers);
+        for lw in &weights.layers {
+            let state = match &lw.attn {
+                Qwen4AttnWeights::Linear(_) => LayerState::Linear(GdnState {
+                    conv: stream.alloc_zeros::<bf16>(3 * conv_dim)?,
+                    recurrent: stream.alloc_zeros::<f32>(nv * 128 * 128)?,
+                }),
+                Qwen4AttnWeights::Full(_) => LayerState::Full(QsaState {
+                    kv: QsaKvCache::alloc(stream, capacity, cfg, kv_mode)?,
+                    idx_tail: stream.alloc_zeros::<bf16>(4 * cfg.indexer_head_dim)?,
+                    k_comp_cache: stream
+                        .alloc_zeros::<bf16>(max_groups.max(1) * cfg.indexer_head_dim)?,
+                }),
+            };
+            layers.push(state);
+            let ple = if lw.ple.is_some() {
+                Some(PleState {
+                    token_hist: stream.clone_htod(&[eos, eos])?,
+                    conv: stream.alloc_zeros::<bf16>(9 * hc_h)?,
+                })
+            } else {
+                None
+            };
+            ple_states.push(ple);
+        }
+        Ok(Self {
+            layers,
+            ple_states,
+            ple_hist_host: [eos, eos],
+            pos: 0,
+        })
+    }
+}
+
+enum QsaKvBatchPtrs {
+    Bf16 {
+        k_ptrs: CudaSlice<u64>,
+        v_ptrs: CudaSlice<u64>,
+    },
+    Fp8 {
+        k_q_ptrs: CudaSlice<u64>,
+        k_s_ptrs: CudaSlice<u64>,
+        v_q_ptrs: CudaSlice<u64>,
+        v_s_ptrs: CudaSlice<u64>,
+    },
+}
+
+struct QsaBatchPtrs {
+    kv: QsaKvBatchPtrs,
+    idx_tail_ptrs: CudaSlice<u64>,
+    k_comp_ptrs: CudaSlice<u64>,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "only 40 layer entries exist for the lifetime of the batch runtime"
+)]
+enum LayerBatchPtrs {
+    Linear {
+        conv_ptrs: CudaSlice<u64>,
+        rec_ptrs: CudaSlice<u64>,
+    },
+    Full(QsaBatchPtrs),
+}
+
+struct BatchPtrTables {
+    layers: Vec<LayerBatchPtrs>,
+    ple_hist: Vec<Option<CudaSlice<u64>>>,
+    ple_conv: Vec<Option<CudaSlice<u64>>>,
+}
+
+/// Multi-slot batched decode runtime (`1..=MAX_QWEN4_BATCH` concurrent sequences) with static
+/// per-layer device pointer tables and CUDA graphs keyed on `(batch, any_sparse, fused_argmax)`.
+struct BatchRuntime {
+    max_batch: usize,
+    extra_slots: Vec<ExtraSlotState>,
+    slot_ids_dev: CudaSlice<i32>,
+    positions_dev: CudaSlice<i32>,
+    next_tokens_dev: CudaSlice<u32>,
+    batch_logits: Option<CudaSlice<bf16>>,
+    batch_sample_out: CudaSlice<i32>,
+    layer_ptrs: Vec<LayerBatchPtrs>,
+    ple_hist_ptrs: Vec<Option<CudaSlice<u64>>>,
+    ple_conv_ptrs: Vec<Option<CudaSlice<u64>>>,
+    graphs: GraphCache<(usize, bool, bool)>,
+}
+
+impl BatchRuntime {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds static per-layer GDN, QSA, and PLE device pointer tables in one pass"
+    )]
+    fn build_ptr_tables(
+        stream: &Arc<CudaStream>,
+        slot0_layers: &[LayerState],
+        slot0_ple: &[Option<PleState>],
+        extra_slots: &[ExtraSlotState],
+    ) -> anyhow::Result<BatchPtrTables> {
+        let max_batch = 1 + extra_slots.len();
+        let num_layers = slot0_layers.len();
+        let mut layer_ptrs = Vec::with_capacity(num_layers);
+        let mut ple_hist_ptrs = Vec::with_capacity(num_layers);
+        let mut ple_conv_ptrs = Vec::with_capacity(num_layers);
+
+        for l in 0..num_layers {
+            let entry = match &slot0_layers[l] {
+                LayerState::Linear(_) => {
+                    let mut convs = Vec::with_capacity(max_batch);
+                    let mut recs = Vec::with_capacity(max_batch);
+                    for s in 0..max_batch {
+                        let st = if s == 0 {
+                            &slot0_layers[l]
+                        } else {
+                            &extra_slots[s - 1].layers[l]
+                        };
+                        let LayerState::Linear(g) = st else {
+                            unreachable!("layer types match across slots");
+                        };
+                        convs.push(g.conv.device_ptr(stream).0);
+                        recs.push(g.recurrent.device_ptr(stream).0);
+                    }
+                    LayerBatchPtrs::Linear {
+                        conv_ptrs: stream.clone_htod(&convs)?,
+                        rec_ptrs: stream.clone_htod(&recs)?,
+                    }
+                }
+                LayerState::Full(q0) => {
+                    let is_bf16 = matches!(q0.kv, QsaKvCache::Bf16 { .. });
+                    let mut tails = Vec::with_capacity(max_batch);
+                    let mut kcomps = Vec::with_capacity(max_batch);
+                    let mut k_or_kq = Vec::with_capacity(max_batch);
+                    let mut v_or_ks = Vec::with_capacity(max_batch);
+                    let mut v_quant_ptrs = Vec::with_capacity(max_batch);
+                    let mut v_scale_ptrs = Vec::with_capacity(max_batch);
+                    for s in 0..max_batch {
+                        let st = if s == 0 {
+                            &slot0_layers[l]
+                        } else {
+                            &extra_slots[s - 1].layers[l]
+                        };
+                        let LayerState::Full(q) = st else {
+                            unreachable!("layer types match across slots");
+                        };
+                        tails.push(q.idx_tail.device_ptr(stream).0);
+                        kcomps.push(q.k_comp_cache.device_ptr(stream).0);
+                        match &q.kv {
+                            QsaKvCache::Bf16 { k, v } => {
+                                k_or_kq.push(k.device_ptr(stream).0);
+                                v_or_ks.push(v.device_ptr(stream).0);
+                            }
+                            QsaKvCache::Fp8Gpu { k_q, k_s, v_q, v_s } => {
+                                k_or_kq.push(k_q.device_ptr(stream).0);
+                                v_or_ks.push(k_s.device_ptr(stream).0);
+                                v_quant_ptrs.push(v_q.device_ptr(stream).0);
+                                v_scale_ptrs.push(v_s.device_ptr(stream).0);
+                            }
+                            QsaKvCache::Fp8Host { k_q, k_s, v_q, v_s } => {
+                                k_or_kq.push(k_q.slice().device_ptr(stream).0);
+                                v_or_ks.push(k_s.slice().device_ptr(stream).0);
+                                v_quant_ptrs.push(v_q.slice().device_ptr(stream).0);
+                                v_scale_ptrs.push(v_s.slice().device_ptr(stream).0);
+                            }
+                        }
+                    }
+                    let kv = if is_bf16 {
+                        QsaKvBatchPtrs::Bf16 {
+                            k_ptrs: stream.clone_htod(&k_or_kq)?,
+                            v_ptrs: stream.clone_htod(&v_or_ks)?,
+                        }
+                    } else {
+                        QsaKvBatchPtrs::Fp8 {
+                            k_q_ptrs: stream.clone_htod(&k_or_kq)?,
+                            k_s_ptrs: stream.clone_htod(&v_or_ks)?,
+                            v_q_ptrs: stream.clone_htod(&v_quant_ptrs)?,
+                            v_s_ptrs: stream.clone_htod(&v_scale_ptrs)?,
+                        }
+                    };
+                    LayerBatchPtrs::Full(QsaBatchPtrs {
+                        kv,
+                        idx_tail_ptrs: stream.clone_htod(&tails)?,
+                        k_comp_ptrs: stream.clone_htod(&kcomps)?,
+                    })
+                }
+            };
+            layer_ptrs.push(entry);
+
+            if slot0_ple[l].is_some() {
+                let mut hists = Vec::with_capacity(max_batch);
+                let mut convs = Vec::with_capacity(max_batch);
+                for s in 0..max_batch {
+                    let ple = if s == 0 {
+                        slot0_ple[l].as_ref()
+                    } else {
+                        extra_slots[s - 1].ple_states[l].as_ref()
+                    };
+                    let p = ple.expect("PLE layer present across all slots");
+                    hists.push(p.token_hist.device_ptr(stream).0);
+                    convs.push(p.conv.device_ptr(stream).0);
+                }
+                ple_hist_ptrs.push(Some(stream.clone_htod(&hists)?));
+                ple_conv_ptrs.push(Some(stream.clone_htod(&convs)?));
+            } else {
+                ple_hist_ptrs.push(None);
+                ple_conv_ptrs.push(None);
+            }
+        }
+        Ok(BatchPtrTables {
+            layers: layer_ptrs,
+            ple_hist: ple_hist_ptrs,
+            ple_conv: ple_conv_ptrs,
+        })
+    }
+}
+
 /// Shared speculative-verify rollback snapshots, verify logits/predictions, and captured
 /// target verify CUDA graphs (used by both bundled MTP and external DFlash 2 drafters).
 struct VerifyRuntime {
@@ -723,7 +961,7 @@ impl Scratch {
             hyper_normed: stream.alloc_zeros::<bf16>(max_chunk * hc_h)?,
             hc_down: stream.alloc_zeros::<bf16>(max_chunk * cfg.hc_lowrank)?,
             hc_down_partials: stream
-                .alloc_zeros::<f32>(8 * MAX_QWEN4_VERIFY * (cfg.hc_lowrank + cfg.hc_count))?,
+                .alloc_zeros::<f32>(8 * MAX_QWEN4_BATCH * (cfg.hc_lowrank + cfg.hc_count))?,
             hc_up: stream.alloc_zeros::<bf16>(max_chunk * hc_h)?,
             hc_inj_logits: stream.alloc_zeros::<bf16>(max_chunk * cfg.hc_count)?,
             hc_inj_w: stream.alloc_zeros::<f32>(max_chunk * cfg.hc_count)?,
@@ -758,7 +996,7 @@ impl Scratch {
             qsa_split: if kv_mode == Qwen4KvMode::Fp8 {
                 Some(QsaSplitScratch::new(
                     stream,
-                    MAX_QWEN4_VERIFY,
+                    MAX_QWEN4_BATCH,
                     cfg.num_attention_heads,
                     cfg.head_dim,
                 )?)
@@ -771,10 +1009,10 @@ impl Scratch {
             topk_ids: stream.alloc_zeros::<i32>(max_chunk * cfg.num_experts_per_tok)?,
             topk_weights: stream.alloc_zeros::<f32>(max_chunk * cfg.num_experts_per_tok)?,
             moe_dedup_meta: stream
-                .alloc_zeros::<u32>(MAX_QWEN4_VERIFY * cfg.num_experts_per_tok * 2)?,
+                .alloc_zeros::<u32>(MAX_QWEN4_BATCH * cfg.num_experts_per_tok * 3)?,
             moe_dedup_count: stream.alloc_zeros::<i32>(1)?,
             moe_down_part: stream
-                .alloc_zeros::<bf16>(MAX_QWEN4_VERIFY * cfg.num_experts_per_tok * h)?,
+                .alloc_zeros::<bf16>(MAX_QWEN4_BATCH * cfg.num_experts_per_tok * h)?,
             shared_gate_proj: stream
                 .alloc_zeros::<bf16>(max_chunk * cfg.shared_expert_intermediate_size)?,
             shared_up_proj: stream
@@ -1001,16 +1239,18 @@ impl DenseLinear {
             return lt.gemm_fp8_raw_batch(stream, ops, &mut raw, m);
         }
 
-        if (1..=8).contains(&m) && products.len() <= 4 && matches!(k, 512 | 2048 | 4096) {
+        if (1..=MAX_QWEN4_BATCH).contains(&m)
+            && products.len() <= 4
+            && matches!(k, 512 | 2048 | 4096)
+        {
             let x_ptr = products[0].x.device_ptr(stream).0;
             let same_x = products
                 .iter()
                 .all(|p| p.x.device_ptr(stream).0 == x_ptr && p.x.len() >= m * k);
             let total_n: usize = products.iter().map(|p| p.w.rows()).sum();
-            // Route dense projections (`total_n <= 32768`) to our zero-SMEM, evict-first PDL
-            // warp-per-row kernel (`100%` SM utilization on `N=2048` and `GDN/QSA`, bit-exact
-            // `m=1 == m=2..=8`), keeping full 248K `lm_head` on `LinearRows` (which already hits
-            // 97% DRAM BW with 15,520 tiles).
+            // Route dense projections (`total_n <= 32768`) to our evict-first PDL Tensor Core
+            // kernel (`100%` SM utilization on `N=2048` and `GDN/QSA`, bit-exact `m=1 == m=2..=16`),
+            // keeping full 248K `lm_head` on `LinearRows`.
             if same_x && total_n <= 32_768 {
                 let mut segs = [(0u64, 0u64, 0u64, 0usize); 4];
                 for (i, p) in products.iter_mut().enumerate() {
@@ -1048,12 +1288,28 @@ impl DenseLinear {
             return self.rows.run(stream, &mut rps, m, Start::Early);
         }
 
-        if m <= 8 && !self.rows.supports(k) {
+        if m <= MAX_QWEN4_BATCH && !self.rows.supports(k) {
             for p in products.iter_mut() {
                 let Qwen4DenseMatrix::Fp8(f) = p.w else {
                     unreachable!("DenseLinear::run requires homogeneous BF16/FP8 batch");
                 };
-                ops.gemv_fp8_rows(stream, &f.q, &f.scale, &p.x, &mut p.out, m, f.rows, f.k)?;
+                let mut r0 = 0usize;
+                while r0 < m {
+                    let sub = (m - r0).min(8);
+                    let x_sub = p.x.slice(r0 * f.k..(r0 + sub) * f.k);
+                    let mut out_sub = p.out.slice_mut(r0 * f.rows..(r0 + sub) * f.rows);
+                    ops.gemv_fp8_rows(
+                        stream,
+                        &f.q,
+                        &f.scale,
+                        &x_sub,
+                        &mut out_sub,
+                        sub,
+                        f.rows,
+                        f.k,
+                    )?;
+                    r0 += sub;
+                }
             }
             return Ok(());
         }
@@ -1557,6 +1813,7 @@ pub struct Qwen4Model {
     capacity: usize,
     pos: usize,
     decode_graphs: GraphCache<(bool, bool)>,
+    batch: Option<BatchRuntime>,
 }
 
 impl std::fmt::Debug for Qwen4Model {
@@ -1612,7 +1869,7 @@ impl Qwen4Model {
         let linear = DenseLinear::load_with(gpu.context(), &stream, &cubins)?;
         let ops = Qwen4Ops::load_with(gpu.context(), &cubins)?;
         let sample = Sample::load_with(gpu.context(), &cubins)?;
-        let sample_bufs = SampleBuffers::new(&stream, MAX_QWEN4_VERIFY)?;
+        let sample_bufs = SampleBuffers::new(&stream, MAX_QWEN4_BATCH)?;
 
         let max_groups = capacity.div_ceil(config.indexer_compress_ratio);
         let conv_dim = config.linear_conv_dim();
@@ -1668,7 +1925,7 @@ impl Qwen4Model {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n >= MAX_QWEN4_VERIFY)
             .unwrap_or(default_chunk);
-        let max_chunk = requested_chunk.min(capacity).max(MAX_QWEN4_VERIFY);
+        let max_chunk = requested_chunk.min(capacity).max(MAX_QWEN4_BATCH);
         let max_out_elems =
             (max_chunk * conv_dim.max(hc_h)).max(MAX_QWEN4_VERIFY * config.vocab_size);
         linear.reserve_cublaslt_scratch(&stream, max_chunk, hc_h, max_out_elems)?;
@@ -1714,6 +1971,7 @@ impl Qwen4Model {
             capacity,
             pos: 0,
             decode_graphs: GraphCache::default(),
+            batch: None,
         })
     }
 
@@ -1760,6 +2018,9 @@ impl Qwen4Model {
         if let Some(verify) = &mut self.verify {
             verify.verify_graphs.clear();
         }
+        if let Some(batch) = &mut self.batch {
+            batch.graphs.clear();
+        }
         Ok(())
     }
 
@@ -1787,6 +2048,9 @@ impl Qwen4Model {
         self.decode_graphs.clear();
         if let Some(verify) = &mut self.verify {
             verify.verify_graphs.clear();
+        }
+        if let Some(batch) = &mut self.batch {
+            batch.graphs.clear();
         }
         Ok(())
     }
@@ -3518,7 +3782,7 @@ impl Qwen4Model {
         // round-trips and 100% bit-exact row invariance (`rows = 1` == `rows = 2..=8`).
         if let (Qwen4DenseMatrix::Fp8(down_fp8), Qwen4DenseMatrix::Fp8(up_fp8)) =
             (&hc.input_mix_down, &hc.input_mix_up)
-            && (1..=8).contains(&rows)
+            && (1..=MAX_QWEN4_BATCH).contains(&rows)
             && h == 2048
             && cfg.hc_count == 4
             && lr == 256
@@ -5653,6 +5917,1275 @@ impl Qwen4Model {
             &mut self.scratch.pos_dev,
             i32::try_from(rows)?,
         )?;
+        Ok(())
+    }
+
+    /// Reserves multi-slot KV/GDN/PLE caches and device pointer tables for concurrent batched
+    /// decoding up to `max_batch` sequences (`1..=MAX_QWEN4_BATCH`).
+    ///
+    /// Slot `0` reuses the primary model state; extra slots `1..max_batch` are allocated lazily
+    /// so single-stream runs incur zero extra VRAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `max_batch` is out of `1..=MAX_QWEN4_BATCH` or CUDA allocations fail.
+    pub fn reserve_batch(&mut self, max_batch: usize) -> anyhow::Result<()> {
+        ensure!(
+            (1..=MAX_QWEN4_BATCH).contains(&max_batch),
+            "reserve_batch requires max_batch in 1..={MAX_QWEN4_BATCH}, got {max_batch}"
+        );
+        if self
+            .batch
+            .as_ref()
+            .is_some_and(|b| b.max_batch >= max_batch)
+        {
+            return Ok(());
+        }
+        if self.scratch.qsa_split.is_none() && self.kv_mode != Qwen4KvMode::Bf16 {
+            self.scratch.qsa_split = Some(QsaSplitScratch::new(
+                &self.stream,
+                MAX_QWEN4_BATCH,
+                self.config.num_attention_heads,
+                self.config.head_dim,
+            )?);
+        }
+        let mut extra_slots = self.batch.take().map(|b| b.extra_slots).unwrap_or_default();
+        while 1 + extra_slots.len() < max_batch {
+            extra_slots.push(ExtraSlotState::alloc(
+                &self.stream,
+                &self.config,
+                &self.weights,
+                self.capacity,
+                self.kv_mode,
+            )?);
+        }
+        let tables = BatchRuntime::build_ptr_tables(
+            &self.stream,
+            &self.layers,
+            &self.ple_states,
+            &extra_slots,
+        )?;
+        self.batch = Some(BatchRuntime {
+            max_batch,
+            extra_slots,
+            slot_ids_dev: self.stream.alloc_zeros::<i32>(MAX_QWEN4_BATCH)?,
+            positions_dev: self.stream.alloc_zeros::<i32>(MAX_QWEN4_BATCH)?,
+            next_tokens_dev: self.stream.alloc_zeros::<u32>(MAX_QWEN4_BATCH)?,
+            batch_logits: None,
+            batch_sample_out: self.stream.alloc_zeros::<i32>(MAX_QWEN4_BATCH)?,
+            layer_ptrs: tables.layers,
+            ple_hist_ptrs: tables.ple_hist,
+            ple_conv_ptrs: tables.ple_conv,
+            graphs: GraphCache::default(),
+        });
+        Ok(())
+    }
+
+    /// Maximum concurrent sequences currently reserved for batched decoding (`1` if unreserved).
+    #[must_use]
+    pub fn max_batch(&self) -> usize {
+        self.batch.as_ref().map_or(1, |b| b.max_batch)
+    }
+
+    /// Current token position of batch slot `slot` (`0..self.max_batch()`).
+    #[must_use]
+    pub fn slot_position(&self, slot: usize) -> usize {
+        if slot == 0 {
+            self.pos
+        } else {
+            self.batch
+                .as_ref()
+                .and_then(|b| b.extra_slots.get(slot - 1))
+                .map_or(0, |s| s.pos)
+        }
+    }
+
+    fn reset_active_slot_layers(&mut self) -> anyhow::Result<()> {
+        let eos = i64::from(self.config.primary_eos_id());
+        self.stream.memset_zeros(&mut self.scratch.pos_dev)?;
+        for state in &mut self.layers {
+            match state {
+                LayerState::Linear(g) => {
+                    self.stream.memset_zeros(&mut g.conv)?;
+                    self.stream.memset_zeros(&mut g.recurrent)?;
+                }
+                LayerState::Full(q) => {
+                    self.stream.memset_zeros(&mut q.idx_tail)?;
+                }
+            }
+        }
+        for ple in self.ple_states.iter_mut().flatten() {
+            self.stream.memcpy_htod(&[eos, eos], &mut ple.token_hist)?;
+            self.stream.memset_zeros(&mut ple.conv)?;
+        }
+        self.ple_hist_host = [eos, eos];
+        self.pos = 0;
+        Ok(())
+    }
+
+    /// Resets KV/GDN/PLE state of `slot` to position 0 without affecting other slots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `slot >= self.max_batch()` or any CUDA memset fails.
+    pub fn reset_slot(&mut self, slot: usize) -> anyhow::Result<()> {
+        if slot == 0 {
+            return self.reset();
+        }
+        let mut batch_rt = self.batch.take().context("batch runtime not reserved")?;
+        let res = (|| -> anyhow::Result<()> {
+            let extra = batch_rt
+                .extra_slots
+                .get_mut(slot - 1)
+                .with_context(|| format!("slot {slot} out of range"))?;
+            std::mem::swap(&mut self.layers, &mut extra.layers);
+            std::mem::swap(&mut self.ple_states, &mut extra.ple_states);
+            std::mem::swap(&mut self.ple_hist_host, &mut extra.ple_hist_host);
+            std::mem::swap(&mut self.pos, &mut extra.pos);
+            let r = self.reset_active_slot_layers();
+            std::mem::swap(&mut self.layers, &mut extra.layers);
+            std::mem::swap(&mut self.ple_states, &mut extra.ple_states);
+            std::mem::swap(&mut self.ple_hist_host, &mut extra.ple_hist_host);
+            std::mem::swap(&mut self.pos, &mut extra.pos);
+            r
+        })();
+        self.batch = Some(batch_rt);
+        res
+    }
+
+    /// Resets `slot`, prefills `tokens` using the full prefill pipeline, and returns the first
+    /// generated token drawn with `sampling`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `slot >= self.max_batch()`, `tokens` is empty or exceeds capacity, or
+    /// any CUDA kernel fails.
+    pub fn prefill_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        sampling: Sampling,
+    ) -> anyhow::Result<u32> {
+        if slot == 0 {
+            self.reset()?;
+            return self.prefill_sampled(tokens, sampling);
+        }
+        ensure!(!tokens.is_empty(), "prefill requires at least one token");
+        ensure!(
+            tokens.len() <= self.capacity,
+            "prompt length {} exceeds capacity {}",
+            tokens.len(),
+            self.capacity
+        );
+        let mut batch_rt = self.batch.take().context("batch runtime not reserved")?;
+        let saved_mtp = self.mtp.take();
+        let saved_dflash2 = self.dflash2.take();
+        let res = (|| -> anyhow::Result<u32> {
+            let extra = batch_rt
+                .extra_slots
+                .get_mut(slot - 1)
+                .with_context(|| format!("slot {slot} out of range"))?;
+            std::mem::swap(&mut self.layers, &mut extra.layers);
+            std::mem::swap(&mut self.ple_states, &mut extra.ple_states);
+            std::mem::swap(&mut self.ple_hist_host, &mut extra.ple_hist_host);
+            std::mem::swap(&mut self.pos, &mut extra.pos);
+            let r = (|| -> anyhow::Result<u32> {
+                self.reset_active_slot_layers()?;
+                self.prefill_sampled(tokens, sampling)
+            })();
+            std::mem::swap(&mut self.layers, &mut extra.layers);
+            std::mem::swap(&mut self.ple_states, &mut extra.ple_states);
+            std::mem::swap(&mut self.ple_hist_host, &mut extra.ple_hist_host);
+            std::mem::swap(&mut self.pos, &mut extra.pos);
+            r
+        })();
+        self.mtp = saved_mtp;
+        self.dflash2 = saved_dflash2;
+        self.batch = Some(batch_rt);
+        res
+    }
+
+    /// Runs one batched decode step across `slots` (`1..=max_batch` distinct active slots), using
+    /// a captured per-batch-size CUDA graph, and returns the next token ID for each slot.
+    ///
+    /// Guarantees 100% bit-exact parity with single-stream [`Self::step`] / [`Self::step_sampled`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `slots`, `tokens`, and `samplings` lengths differ, any slot is
+    /// duplicated or out of range, capacity is exceeded, or any CUDA operation fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates slots, uploads compact metadata, replays captured graph, and samples all batch rows"
+    )]
+    pub fn step_batch(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        samplings: &[Sampling],
+    ) -> anyhow::Result<Vec<u32>> {
+        let batch = slots.len();
+        ensure!(
+            (1..=MAX_QWEN4_BATCH).contains(&batch),
+            "step_batch requires 1..={MAX_QWEN4_BATCH} slots, got {batch}"
+        );
+        ensure!(
+            tokens.len() == batch && samplings.len() == batch,
+            "step_batch length mismatch: slots={batch}, tokens={}, samplings={}",
+            tokens.len(),
+            samplings.len()
+        );
+        if batch == 1 && slots[0] == 0 {
+            return Ok(vec![self.step_sampled(tokens[0], samplings[0])?]);
+        }
+
+        let mut batch_rt = self.batch.take().context("batch runtime not reserved")?;
+        let res = (|| -> anyhow::Result<Vec<u32>> {
+            ensure!(
+                batch <= batch_rt.max_batch,
+                "step_batch batch={batch} exceeds reserved max_batch={}",
+                batch_rt.max_batch
+            );
+            let mut seen_mask = 0u32;
+            let mut slot_ids_h = [0i32; MAX_QWEN4_BATCH];
+            let mut positions_h = [0i32; MAX_QWEN4_BATCH];
+            let mut any_sparse = false;
+            for (i, &s) in slots.iter().enumerate() {
+                ensure!(
+                    s < batch_rt.max_batch,
+                    "slot {s} out of range (max_batch={})",
+                    batch_rt.max_batch
+                );
+                let bit = 1u32 << s;
+                ensure!((seen_mask & bit) == 0, "duplicate slot {s} in step_batch");
+                seen_mask |= bit;
+                let pos = if s == 0 {
+                    self.pos
+                } else {
+                    batch_rt.extra_slots[s - 1].pos
+                };
+                ensure!(
+                    pos < self.capacity,
+                    "slot {s} position {pos} reached capacity {}",
+                    self.capacity
+                );
+                if (pos + 1) > self.config.indexer_budget {
+                    any_sparse = true;
+                }
+                slot_ids_h[i] = i32::try_from(s)?;
+                positions_h[i] = i32::try_from(pos)?;
+            }
+
+            let all_greedy = samplings.iter().all(Sampling::is_greedy);
+            let need_logits =
+                !all_greedy || self.linear.cublaslt.is_some() || self.weights.lm_head.k() != 2048;
+            if need_logits && batch_rt.batch_logits.is_none() {
+                batch_rt.batch_logits = Some(
+                    self.stream
+                        .alloc_zeros::<bf16>(MAX_QWEN4_BATCH * self.config.vocab_size)?,
+                );
+            }
+
+            let mut tok_view = self.scratch.token_ids.slice_mut(..batch);
+            self.stream.memcpy_htod(tokens, &mut tok_view)?;
+            let mut slot_view = batch_rt.slot_ids_dev.slice_mut(..batch);
+            self.stream
+                .memcpy_htod(&slot_ids_h[..batch], &mut slot_view)?;
+            let mut pos_view = batch_rt.positions_dev.slice_mut(..batch);
+            self.stream
+                .memcpy_htod(&positions_h[..batch], &mut pos_view)?;
+
+            let gkey = (batch, any_sparse, all_greedy);
+            if !batch_rt.graphs.contains_key(&gkey) {
+                let label = format!("qwen4_batch_b{batch}_{any_sparse}_{all_greedy}");
+                let stream = Arc::clone(&self.stream);
+                let graph = capture_graph(&stream, &label, || {
+                    self.forward_batch_with(&mut batch_rt, batch, any_sparse, all_greedy)
+                })
+                .with_context(|| format!("capturing {label}"))?;
+                batch_rt.graphs.insert(gkey, graph);
+            }
+            batch_rt.graphs.launch(&gkey)?;
+
+            // Advance host-side positions and PLE token history trackers.
+            for (i, &s) in slots.iter().enumerate() {
+                if s == 0 {
+                    self.pos += 1;
+                    self.ple_hist_host = [self.ple_hist_host[1], i64::from(tokens[i])];
+                } else {
+                    let ex = &mut batch_rt.extra_slots[s - 1];
+                    ex.pos += 1;
+                    ex.ple_hist_host = [ex.ple_hist_host[1], i64::from(tokens[i])];
+                }
+            }
+
+            if all_greedy {
+                let mut out = vec![0u32; batch];
+                self.stream
+                    .memcpy_dtoh(&batch_rt.next_tokens_dev.slice(..batch), &mut out)?;
+                self.stream.synchronize()?;
+                Ok(out)
+            } else {
+                let pairs: Vec<(Sampling, usize)> = (0..batch)
+                    .map(|i| (samplings[i], usize::try_from(positions_h[i]).unwrap_or(0)))
+                    .collect();
+                self.sample_bufs.upload(&self.stream, &pairs)?;
+                let logits = batch_rt
+                    .batch_logits
+                    .as_ref()
+                    .expect("batch_logits allocated above");
+                self.sample.run_bf16(
+                    &self.stream,
+                    &logits.slice(..batch * self.config.vocab_size),
+                    self.config.vocab_size,
+                    self.config.vocab_size,
+                    0.0,
+                    &mut self.sample_bufs,
+                    &mut batch_rt.batch_sample_out.slice_mut(..batch),
+                )?;
+                let mut raw = vec![0i32; batch];
+                self.stream
+                    .memcpy_dtoh(&batch_rt.batch_sample_out.slice(..batch), &mut raw)?;
+                self.stream.synchronize()?;
+                raw.into_iter().map(|v| Ok(u32::try_from(v)?)).collect()
+            }
+        })();
+        self.batch = Some(batch_rt);
+        res
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-pass batched layer sequence keeps CUDA graph capture order explicit"
+    )]
+    fn forward_batch_with(
+        &mut self,
+        batch_rt: &mut BatchRuntime,
+        rows: usize,
+        run_select: bool,
+        fused_argmax: bool,
+    ) -> anyhow::Result<()> {
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let hc_h = cfg.hc_hidden_size();
+        let eps = cfg.rms_norm_eps;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "rope_theta (1e7) fits cleanly in f32"
+        )]
+        let rope_theta = cfg.rope_parameters.rope_theta as f32;
+        let group_budget = cfg.indexer_budget / cfg.indexer_compress_ratio;
+        let conv_dim = cfg.linear_conv_dim();
+        let v_dim = cfg.linear_value_dim();
+        let nv = cfg.linear_num_value_heads;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let idx_dim = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
+        let s_inter = cfg.shared_expert_intermediate_size;
+        let eos_i64 = i64::from(cfg.primary_eos_id());
+
+        self.ops.embed_repeat(
+            &self.stream,
+            self.weights.embed.slice(),
+            &self.scratch.token_ids.slice(..rows),
+            &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+            rows,
+            h,
+            cfg.hc_count,
+        )?;
+
+        let mut hyper_normed_ready = false;
+        let mut prefetch_active = false;
+        let prefetch_rate: f32 = 0.85;
+        let enable_prefetch = !cfg!(sm89) && rows <= 2;
+
+        for l in 0..cfg.num_hidden_layers {
+            let lw = &self.weights.layers[l];
+
+            // Optional PLE layer (layer 1).
+            if let (Some(ple_w), Some(hist_ptrs), Some(conv_ptrs)) = (
+                &lw.ple,
+                batch_rt.ple_hist_ptrs[l].as_ref(),
+                batch_rt.ple_conv_ptrs[l].as_ref(),
+            ) {
+                match &ple_w.ngram_table {
+                    PleNgramTable::Fp8 { data, weight_scale } => {
+                        self.ops.ple_gather_fp8_batch(
+                            &self.stream,
+                            data.slice(),
+                            *weight_scale,
+                            &self.scratch.token_ids.slice(..rows),
+                            hist_ptrs,
+                            &batch_rt.slot_ids_dev,
+                            &ple_w.layer_multipliers,
+                            &ple_w.head_vocab_sizes,
+                            &ple_w.head_offsets,
+                            &mut self.scratch.ple_embed.slice_mut(..rows * cfg.ple_dim()),
+                            rows,
+                            cfg.heads_per_ngram,
+                            cfg.ple_head_dim(),
+                            eos_i64,
+                        )?;
+                    }
+                    PleNgramTable::Bf16 { data } => {
+                        self.ops.ple_gather_bf16_batch(
+                            &self.stream,
+                            data.slice(),
+                            &self.scratch.token_ids.slice(..rows),
+                            hist_ptrs,
+                            &batch_rt.slot_ids_dev,
+                            &ple_w.layer_multipliers,
+                            &ple_w.head_vocab_sizes,
+                            &ple_w.head_offsets,
+                            &mut self.scratch.ple_embed.slice_mut(..rows * cfg.ple_dim()),
+                            rows,
+                            cfg.heads_per_ngram,
+                            cfg.ple_head_dim(),
+                            eos_i64,
+                        )?;
+                    }
+                }
+                {
+                    let ple_in = self.scratch.ple_embed.slice(..rows * cfg.ple_dim());
+                    let mut key_out = self.scratch.qkv.slice_mut(..rows * hc_h);
+                    let mut val_out = self.scratch.ple_val.slice_mut(..rows * h);
+                    self.linear.run(
+                        &self.stream,
+                        &self.ops,
+                        &mut [
+                            DenseProj::new(&ple_w.key_proj, &ple_in, &mut key_out),
+                            DenseProj::new(&ple_w.value_proj, &ple_in, &mut val_out),
+                        ],
+                        rows,
+                        &mut self.fp8_scratch,
+                    )?;
+                }
+                self.ops.rms_norm_1p(
+                    &self.stream,
+                    &self.scratch.qkv.slice(..rows * hc_h),
+                    &ple_w.norm_key,
+                    &mut self.scratch.hc_up.slice_mut(..rows * hc_h),
+                    rows * cfg.hc_count,
+                    h,
+                    eps,
+                )?;
+                self.ops.rms_norm_1p(
+                    &self.stream,
+                    &self.scratch.hyper.slice(..rows * hc_h),
+                    &ple_w.norm_query,
+                    &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
+                    rows * cfg.hc_count,
+                    h,
+                    eps,
+                )?;
+                self.ops.ple_gate(
+                    &self.stream,
+                    &self.scratch.hc_up.slice(..rows * hc_h),
+                    &self.scratch.hyper_normed.slice(..rows * hc_h),
+                    &self.scratch.ple_val.slice(..rows * h),
+                    &mut self.scratch.conv_qkv.slice_mut(..rows * hc_h),
+                    rows,
+                    h,
+                    cfg.hc_count,
+                )?;
+                self.ops.rms_norm_1p(
+                    &self.stream,
+                    &self.scratch.conv_qkv.slice(..rows * hc_h),
+                    &ple_w.norm_conv,
+                    &mut self.scratch.hc_up.slice_mut(..rows * hc_h),
+                    rows * cfg.hc_count,
+                    h,
+                    eps,
+                )?;
+                self.ops.ple_dilated_conv_add_batch(
+                    &self.stream,
+                    &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                    &self.scratch.conv_qkv.slice(..rows * hc_h),
+                    &self.scratch.hc_up.slice(..rows * hc_h),
+                    &ple_w.conv1d,
+                    conv_ptrs,
+                    &batch_rt.slot_ids_dev,
+                    rows,
+                    hc_h,
+                )?;
+                hyper_normed_ready = false;
+            }
+
+            Self::run_hc_inner(
+                &self.linear,
+                &self.ops,
+                &mut self.fp8_scratch,
+                &self.stream,
+                cfg,
+                &lw.attn_hc,
+                &mut self.scratch,
+                rows,
+                hyper_normed_ready,
+            )?;
+
+            match (&lw.attn, &batch_rt.layer_ptrs[l]) {
+                (
+                    Qwen4AttnWeights::Linear(gdn),
+                    LayerBatchPtrs::Linear {
+                        conv_ptrs,
+                        rec_ptrs,
+                    },
+                ) => {
+                    let gdn_ab_forked = {
+                        let x = self.scratch.mixed.slice(..rows * h);
+                        let mut qkv_out = self.scratch.qkv.slice_mut(..rows * conv_dim);
+                        let mut z_out = self.scratch.z_or_q.slice_mut(..rows * v_dim);
+                        let mut b_out = self.scratch.b_in.slice_mut(..rows * nv);
+                        let mut a_out = self.scratch.a_in.slice_mut(..rows * nv);
+                        let mut gdn_ab_forked = false;
+                        if let (Some(qkv_bf), Some(z_bf)) =
+                            (gdn.in_proj_qkv.as_bf16(), gdn.in_proj_z.as_bf16())
+                        {
+                            self.linear.gemm_bf16(
+                                &self.stream,
+                                &mut [
+                                    Bf16Proj::new(qkv_bf, &x, &mut qkv_out),
+                                    Bf16Proj::new(z_bf, &x, &mut z_out),
+                                    Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
+                                    Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
+                                ],
+                                rows,
+                            )?;
+                        } else {
+                            if h == 2048 {
+                                self.fork_event.record(&self.stream)?;
+                                self.aux_stream.wait(&self.fork_event)?;
+                                self.ops.small_bf16_k2048_rows(
+                                    &self.aux_stream,
+                                    &gdn.in_proj_b,
+                                    &gdn.in_proj_a,
+                                    &x,
+                                    &mut b_out,
+                                    &mut a_out,
+                                    rows,
+                                    nv,
+                                    nv,
+                                )?;
+                                self.join_event.record(&self.aux_stream)?;
+                                gdn_ab_forked = true;
+                            }
+                            self.linear.run(
+                                &self.stream,
+                                &self.ops,
+                                &mut [
+                                    DenseProj::new(&gdn.in_proj_qkv, &x, &mut qkv_out),
+                                    DenseProj::new(&gdn.in_proj_z, &x, &mut z_out),
+                                ],
+                                rows,
+                                &mut self.fp8_scratch,
+                            )?;
+                            if !gdn_ab_forked {
+                                self.linear.gemm_bf16(
+                                    &self.stream,
+                                    &mut [
+                                        Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
+                                        Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
+                                    ],
+                                    rows,
+                                )?;
+                            }
+                        }
+                        gdn_ab_forked
+                    };
+
+                    if enable_prefetch {
+                        if prefetch_active {
+                            self.linear.linear.join_prefetch(&self.stream)?;
+                        }
+                        self.linear.linear.prefetch(
+                            &self.stream,
+                            &[
+                                dense_prefetch(&gdn.out_proj),
+                                dense_prefetch(&lw.mlp_hc.input_mix_down),
+                                dense_prefetch(&lw.mlp_hc.input_mix_up),
+                            ],
+                            Pace::Rate(prefetch_rate),
+                        )?;
+                        prefetch_active = true;
+                    }
+
+                    self.ops.gdn_conv1d_silu_batch(
+                        &self.stream,
+                        &self.scratch.qkv.slice(..rows * conv_dim),
+                        &gdn.conv1d,
+                        conv_ptrs,
+                        &batch_rt.slot_ids_dev,
+                        &mut self.scratch.conv_qkv.slice_mut(..rows * conv_dim),
+                        rows,
+                        conv_dim,
+                    )?;
+                    if gdn_ab_forked {
+                        self.stream.wait(&self.join_event)?;
+                    }
+                    self.ops.gdn_recurrence_batch(
+                        &self.stream,
+                        &self.scratch.conv_qkv.slice(..rows * conv_dim),
+                        &self.scratch.b_in.slice(..rows * nv),
+                        &self.scratch.a_in.slice(..rows * nv),
+                        &gdn.a_log,
+                        &gdn.dt_bias,
+                        rec_ptrs,
+                        &batch_rt.slot_ids_dev,
+                        &mut self.scratch.core_or_gate.slice_mut(..rows * v_dim),
+                        rows,
+                        cfg.linear_num_key_heads,
+                        nv,
+                    )?;
+                    self.ops.rms_norm_gated(
+                        &self.stream,
+                        &self.scratch.core_or_gate.slice(..rows * v_dim),
+                        &self.scratch.z_or_q.slice(..rows * v_dim),
+                        &gdn.norm,
+                        &mut self.scratch.normed_or_attn.slice_mut(..rows * v_dim),
+                        rows * nv,
+                        eps,
+                        cfg.linear_gate_is_sigmoid(),
+                    )?;
+                    {
+                        let x_out = self.scratch.normed_or_attn.slice(..rows * v_dim);
+                        let mut out_b = self.scratch.block_out.slice_mut(..rows * h);
+                        self.linear.run(
+                            &self.stream,
+                            &self.ops,
+                            &mut [DenseProj::new(&gdn.out_proj, &x_out, &mut out_b)],
+                            rows,
+                            &mut self.fp8_scratch,
+                        )?;
+                    }
+                }
+                (Qwen4AttnWeights::Full(qsa), LayerBatchPtrs::Full(qsa_ptrs)) => {
+                    {
+                        let x = self.scratch.mixed.slice(..rows * h);
+                        let mut qp_out = self.scratch.qkv.slice_mut(..rows * q_dim * 2);
+                        let mut kp_out = self.scratch.k_proj.slice_mut(..rows * kv_dim);
+                        let mut vp_out = self.scratch.v_proj.slice_mut(..rows * kv_dim);
+                        let mut iq_out = self.scratch.idx_qk.slice_mut(..rows * idx_dim);
+                        self.linear.run(
+                            &self.stream,
+                            &self.ops,
+                            &mut [
+                                DenseProj::new(&qsa.q_proj, &x, &mut qp_out),
+                                DenseProj::new(&qsa.k_proj, &x, &mut kp_out),
+                                DenseProj::new(&qsa.v_proj, &x, &mut vp_out),
+                                DenseProj::new(&qsa.idx_qk_proj, &x, &mut iq_out),
+                            ],
+                            rows,
+                            &mut self.fp8_scratch,
+                        )?;
+                    }
+
+                    if enable_prefetch {
+                        if prefetch_active {
+                            self.linear.linear.join_prefetch(&self.stream)?;
+                        }
+                        self.linear.linear.prefetch(
+                            &self.stream,
+                            &[
+                                dense_prefetch(&qsa.o_proj),
+                                dense_prefetch(&lw.mlp_hc.input_mix_down),
+                                dense_prefetch(&lw.mlp_hc.input_mix_up),
+                            ],
+                            Pace::Rate(prefetch_rate),
+                        )?;
+                        prefetch_active = true;
+                    }
+
+                    self.fork_event.record(&self.stream)?;
+                    self.aux_stream.wait(&self.fork_event)?;
+                    self.ops.qsa_indexer_batch(
+                        &self.aux_stream,
+                        &self.scratch.idx_qk.slice(..rows * idx_dim),
+                        &qsa.idx_q_norm,
+                        &qsa.idx_k_norm,
+                        &mut self.scratch.q_idx,
+                        &qsa_ptrs.idx_tail_ptrs,
+                        &qsa_ptrs.k_comp_ptrs,
+                        &mut self.scratch.selected_groups,
+                        &mut self.scratch.idx_scores,
+                        &batch_rt.slot_ids_dev,
+                        &batch_rt.positions_dev,
+                        rows,
+                        group_budget,
+                        self.scratch.max_groups,
+                        eps,
+                        rope_theta,
+                        run_select,
+                    )?;
+                    self.join_event.record(&self.aux_stream)?;
+
+                    match &qsa_ptrs.kv {
+                        QsaKvBatchPtrs::Bf16 { k_ptrs, v_ptrs } => {
+                            self.ops.qsa_prep_kv_batch(
+                                &self.stream,
+                                &self.scratch.qkv.slice(..rows * q_dim * 2),
+                                &self.scratch.k_proj.slice(..rows * kv_dim),
+                                &self.scratch.v_proj.slice(..rows * kv_dim),
+                                &qsa.q_norm,
+                                &qsa.k_norm,
+                                &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
+                                &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
+                                k_ptrs,
+                                v_ptrs,
+                                &batch_rt.slot_ids_dev,
+                                &batch_rt.positions_dev,
+                                rows,
+                                cfg.num_attention_heads,
+                                cfg.num_key_value_heads,
+                                eps,
+                                rope_theta,
+                            )?;
+                            self.stream.wait(&self.join_event)?;
+                            self.ops.qsa_attention_batch(
+                                &self.stream,
+                                &self.scratch.z_or_q.slice(..rows * q_dim),
+                                &self.scratch.core_or_gate.slice(..rows * q_dim),
+                                k_ptrs,
+                                v_ptrs,
+                                &self.scratch.selected_groups,
+                                &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
+                                &batch_rt.slot_ids_dev,
+                                &batch_rt.positions_dev,
+                                rows,
+                                cfg.num_attention_heads,
+                                cfg.num_key_value_heads,
+                                group_budget,
+                            )?;
+                        }
+                        QsaKvBatchPtrs::Fp8 {
+                            k_q_ptrs,
+                            k_s_ptrs,
+                            v_q_ptrs,
+                            v_s_ptrs,
+                        } => {
+                            self.ops.qsa_prep_kv_fp8_batch(
+                                &self.stream,
+                                &self.scratch.qkv.slice(..rows * q_dim * 2),
+                                &self.scratch.k_proj.slice(..rows * kv_dim),
+                                &self.scratch.v_proj.slice(..rows * kv_dim),
+                                &qsa.q_norm,
+                                &qsa.k_norm,
+                                &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
+                                &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
+                                k_q_ptrs,
+                                k_s_ptrs,
+                                v_q_ptrs,
+                                v_s_ptrs,
+                                &batch_rt.slot_ids_dev,
+                                &batch_rt.positions_dev,
+                                rows,
+                                cfg.num_attention_heads,
+                                cfg.num_key_value_heads,
+                                eps,
+                                rope_theta,
+                            )?;
+                            self.stream.wait(&self.join_event)?;
+                            let split = self
+                                .scratch
+                                .qsa_split
+                                .as_mut()
+                                .context("qsa_split scratch required for FP8 batched decode")?;
+                            self.ops.qsa_attention_fp8_split_batch(
+                                &self.stream,
+                                &self.scratch.z_or_q.slice(..rows * q_dim),
+                                &self.scratch.core_or_gate.slice(..rows * q_dim),
+                                k_q_ptrs,
+                                k_s_ptrs,
+                                v_q_ptrs,
+                                v_s_ptrs,
+                                &self.scratch.selected_groups,
+                                split,
+                                &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
+                                &batch_rt.slot_ids_dev,
+                                &batch_rt.positions_dev,
+                                rows,
+                                cfg.num_attention_heads,
+                                cfg.num_key_value_heads,
+                                group_budget,
+                            )?;
+                        }
+                    }
+
+                    {
+                        let x_o = self.scratch.normed_or_attn.slice(..rows * q_dim);
+                        let mut out_o = self.scratch.block_out.slice_mut(..rows * h);
+                        self.linear.run(
+                            &self.stream,
+                            &self.ops,
+                            &mut [DenseProj::new(&qsa.o_proj, &x_o, &mut out_o)],
+                            rows,
+                            &mut self.fp8_scratch,
+                        )?;
+                    }
+                }
+                _ => unreachable!("layer weight and batch pointer types always match"),
+            }
+
+            if let Some(edit) = self
+                .abliteration
+                .as_ref()
+                .and_then(|a| a.layers[l].attn.as_ref())
+            {
+                self.ops.project_out_basis(
+                    &self.stream,
+                    &mut self.scratch.block_out.slice_mut(..rows * h),
+                    &edit.basis,
+                    rows,
+                    h,
+                    edit.rank,
+                    edit.strength,
+                )?;
+            }
+
+            self.ops.hc_inject_rms_norm_1p(
+                &self.stream,
+                &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                &self.scratch.block_out.slice(..rows * h),
+                &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                &lw.mlp_hc.hc_norm,
+                &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
+                rows,
+                h,
+                cfg.hc_count,
+                eps,
+            )?;
+
+            Self::run_hc_inner(
+                &self.linear,
+                &self.ops,
+                &mut self.fp8_scratch,
+                &self.stream,
+                cfg,
+                &lw.mlp_hc,
+                &mut self.scratch,
+                rows,
+                true,
+            )?;
+
+            if enable_prefetch {
+                if prefetch_active {
+                    self.linear.linear.join_prefetch(&self.stream)?;
+                }
+                if l + 1 < cfg.num_hidden_layers {
+                    let next_lw = &self.weights.layers[l + 1];
+                    self.linear.linear.prefetch(
+                        &self.stream,
+                        &[
+                            dense_prefetch(&next_lw.attn_hc.input_mix_down),
+                            dense_prefetch(&next_lw.attn_hc.input_mix_up),
+                        ],
+                        Pace::Rate(prefetch_rate * 0.8),
+                    )?;
+                } else {
+                    let lm_prefix = PrefetchPrefix {
+                        inner: dense_prefetch(&self.weights.lm_head),
+                        bytes: 24 << 20,
+                    };
+                    self.linear.linear.prefetch(
+                        &self.stream,
+                        &[
+                            dense_prefetch(&self.weights.final_hc.input_mix_down),
+                            dense_prefetch(&self.weights.final_hc.input_mix_up),
+                            &lm_prefix,
+                        ],
+                        Pace::Rate(prefetch_rate),
+                    )?;
+                }
+                prefetch_active = true;
+            }
+
+            let moe = &lw.moe;
+            let use_nvfp4_dedup = matches!(moe.routed, Qwen4RoutedExperts::Nvfp4 { .. })
+                && (2..=MAX_QWEN4_BATCH).contains(&rows)
+                && cfg.num_experts == 256
+                && cfg.num_experts_per_tok == 8
+                && cfg.moe_intermediate_size == 512
+                && h == 2048;
+            let mut fused_shared_swiglu = false;
+            let mut shared_forked = false;
+            let mut did_router = false;
+            {
+                let x = self.scratch.mixed.slice(..rows * h);
+                let mut router_out = self
+                    .scratch
+                    .router_logits
+                    .slice_mut(..rows * cfg.num_experts);
+                let mut gate_out = self.scratch.shared_gate_proj.slice_mut(..rows * s_inter);
+                let mut up_out = self.scratch.shared_up_proj.slice_mut(..rows * s_inter);
+                let mut scalar_gate_out = self.scratch.shared_gate.slice_mut(..rows);
+                if let (Some(sg_bf), Some(su_bf)) =
+                    (moe.shared_gate_proj.as_bf16(), moe.shared_up_proj.as_bf16())
+                {
+                    self.linear.gemm_bf16(
+                        &self.stream,
+                        &mut [
+                            Bf16Proj::new(&moe.gate, &x, &mut router_out),
+                            Bf16Proj::new(sg_bf, &x, &mut gate_out),
+                            Bf16Proj::new(su_bf, &x, &mut up_out),
+                            Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
+                        ],
+                        rows,
+                    )?;
+                } else if let (
+                    Qwen4DenseMatrix::Fp8(sg_f),
+                    Qwen4DenseMatrix::Fp8(su_f),
+                    Qwen4DenseMatrix::Fp8(sd_f),
+                ) = (
+                    &moe.shared_gate_proj,
+                    &moe.shared_up_proj,
+                    &moe.shared_down_proj,
+                ) && h == 2048
+                    && s_inter == 512
+                {
+                    self.fork_event.record(&self.stream)?;
+                    self.aux_stream.wait(&self.fork_event)?;
+                    {
+                        let mut sh_act = self.scratch.shared_act.slice_mut(..rows * s_inter);
+                        self.ops.shared_gate_up_swiglu_fp8_rows(
+                            &self.aux_stream,
+                            &sg_f.q,
+                            &sg_f.scale,
+                            &su_f.q,
+                            &su_f.scale,
+                            &x,
+                            &mut sh_act,
+                            rows,
+                            s_inter,
+                        )?;
+                    }
+                    {
+                        let x_sd = self.scratch.shared_act.slice(..rows * s_inter);
+                        let mut out_sd = self.scratch.shared_out.slice_mut(..rows * h);
+                        let seg = [(
+                            sd_f.q.device_ptr(&self.aux_stream).0,
+                            sd_f.scale.device_ptr(&self.aux_stream).0,
+                            out_sd.device_ptr_mut(&self.aux_stream).0,
+                            h,
+                        )];
+                        self.ops.linear_fp8_warp_rows(
+                            &self.aux_stream,
+                            &seg,
+                            x_sd.device_ptr(&self.aux_stream).0,
+                            rows,
+                            s_inter,
+                        )?;
+                    }
+                    self.join_event.record(&self.aux_stream)?;
+                    shared_forked = true;
+                    fused_shared_swiglu = true;
+
+                    self.ops.small_bf16_k2048_rows(
+                        &self.stream,
+                        &moe.gate,
+                        &moe.shared_expert_gate,
+                        &x,
+                        &mut router_out,
+                        &mut scalar_gate_out,
+                        rows,
+                        cfg.num_experts,
+                        1,
+                    )?;
+                    if use_nvfp4_dedup {
+                        self.ops.moe_router_dedup_256(
+                            &self.stream,
+                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                            &mut self.scratch.topk_ids,
+                            &mut self.scratch.topk_weights,
+                            &mut self.scratch.moe_dedup_meta,
+                            &mut self.scratch.moe_dedup_count,
+                            rows,
+                            cfg.norm_topk_prob,
+                        )?;
+                    } else {
+                        self.ops.moe_router(
+                            &self.stream,
+                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                            &mut self.scratch.topk_ids,
+                            &mut self.scratch.topk_weights,
+                            rows,
+                            cfg.num_experts,
+                            cfg.num_experts_per_tok,
+                            cfg.norm_topk_prob,
+                        )?;
+                    }
+                    did_router = true;
+                } else {
+                    if h == 2048 {
+                        self.ops.small_bf16_k2048_rows(
+                            &self.stream,
+                            &moe.gate,
+                            &moe.shared_expert_gate,
+                            &x,
+                            &mut router_out,
+                            &mut scalar_gate_out,
+                            rows,
+                            cfg.num_experts,
+                            1,
+                        )?;
+                    } else {
+                        self.linear.gemm_bf16(
+                            &self.stream,
+                            &mut [
+                                Bf16Proj::new(&moe.gate, &x, &mut router_out),
+                                Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
+                            ],
+                            rows,
+                        )?;
+                    }
+                    self.linear.run(
+                        &self.stream,
+                        &self.ops,
+                        &mut [
+                            DenseProj::new(&moe.shared_gate_proj, &x, &mut gate_out),
+                            DenseProj::new(&moe.shared_up_proj, &x, &mut up_out),
+                        ],
+                        rows,
+                        &mut self.fp8_scratch,
+                    )?;
+                }
+            }
+
+            if !did_router {
+                if use_nvfp4_dedup {
+                    self.ops.moe_router_dedup_256(
+                        &self.stream,
+                        &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                        &mut self.scratch.topk_ids,
+                        &mut self.scratch.topk_weights,
+                        &mut self.scratch.moe_dedup_meta,
+                        &mut self.scratch.moe_dedup_count,
+                        rows,
+                        cfg.norm_topk_prob,
+                    )?;
+                } else {
+                    self.ops.moe_router(
+                        &self.stream,
+                        &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                        &mut self.scratch.topk_ids,
+                        &mut self.scratch.topk_weights,
+                        rows,
+                        cfg.num_experts,
+                        cfg.num_experts_per_tok,
+                        cfg.norm_topk_prob,
+                    )?;
+                }
+            }
+            if !fused_shared_swiglu {
+                self.ops.swiglu(
+                    &self.stream,
+                    &self.scratch.shared_gate_proj.slice(..rows * s_inter),
+                    &self.scratch.shared_up_proj.slice(..rows * s_inter),
+                    &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
+                    rows * s_inter,
+                )?;
+            }
+            if !shared_forked {
+                let x_sd = self.scratch.shared_act.slice(..rows * s_inter);
+                let mut out_sd = self.scratch.shared_out.slice_mut(..rows * h);
+                self.linear.run(
+                    &self.stream,
+                    &self.ops,
+                    &mut [DenseProj::new(&moe.shared_down_proj, &x_sd, &mut out_sd)],
+                    rows,
+                    &mut self.fp8_scratch,
+                )?;
+            }
+            let mut shared_ready = shared_forked.then_some(&self.join_event);
+            if let Some(edit) = self
+                .abliteration
+                .as_ref()
+                .and_then(|a| a.layers[l].mlp_shared_only.as_ref())
+            {
+                if let Some(ev) = shared_ready.take() {
+                    self.stream.wait(ev)?;
+                }
+                self.ops.project_out_basis(
+                    &self.stream,
+                    &mut self.scratch.shared_out.slice_mut(..rows * h),
+                    &edit.basis,
+                    rows,
+                    h,
+                    edit.rank,
+                    edit.strength,
+                )?;
+            }
+            if use_nvfp4_dedup
+                && let Qwen4RoutedExperts::Nvfp4 {
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    down_s2,
+                } = &moe.routed
+            {
+                self.ops.experts_nvfp4_dedup_with_wait(
+                    &self.stream,
+                    &self.scratch.mixed.slice(..rows * h),
+                    &self.scratch.moe_dedup_meta,
+                    &self.scratch.moe_dedup_count,
+                    &self.scratch.topk_weights,
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    down_s2,
+                    &mut self.scratch.expert_mid,
+                    &mut self.scratch.moe_down_part,
+                    &self.scratch.shared_out.slice(..rows * h),
+                    &self.scratch.shared_gate.slice(..rows),
+                    &mut self.scratch.block_out.slice_mut(..rows * h),
+                    rows,
+                    cfg.moe_intermediate_size,
+                    h,
+                    shared_ready,
+                )?;
+            } else {
+                run_routed_experts(
+                    &self.ops,
+                    &self.stream,
+                    &moe.routed,
+                    &self.scratch.mixed.slice(..rows * h),
+                    &self.scratch.topk_ids,
+                    &self.scratch.topk_weights,
+                    &mut self.scratch.expert_mid,
+                    &mut self.scratch.expert_group,
+                    &self.scratch.shared_out.slice(..rows * h),
+                    &self.scratch.shared_gate.slice(..rows),
+                    &mut self.scratch.block_out.slice_mut(..rows * h),
+                    rows,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                    cfg.moe_intermediate_size,
+                    h,
+                    shared_ready,
+                )?;
+            }
+            if let Some(edit) = self
+                .abliteration
+                .as_ref()
+                .and_then(|a| a.layers[l].mlp_combined.as_ref())
+            {
+                self.ops.project_out_basis(
+                    &self.stream,
+                    &mut self.scratch.block_out.slice_mut(..rows * h),
+                    &edit.basis,
+                    rows,
+                    h,
+                    edit.rank,
+                    edit.strength,
+                )?;
+            }
+
+            let next_norm = if l + 1 < self.weights.layers.len() {
+                if self.weights.layers[l + 1].ple.is_none() {
+                    Some(&self.weights.layers[l + 1].attn_hc.hc_norm)
+                } else {
+                    None
+                }
+            } else {
+                Some(&self.weights.final_hc.hc_norm)
+            };
+            if let Some(norm_w) = next_norm {
+                self.ops.hc_inject_rms_norm_1p(
+                    &self.stream,
+                    &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                    &self.scratch.block_out.slice(..rows * h),
+                    &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                    norm_w,
+                    &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
+                    rows,
+                    h,
+                    cfg.hc_count,
+                    eps,
+                )?;
+                hyper_normed_ready = true;
+            } else {
+                self.ops.hc_inject(
+                    &self.stream,
+                    &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                    &self.scratch.block_out.slice(..rows * h),
+                    &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                    rows,
+                    h,
+                    cfg.hc_count,
+                )?;
+                hyper_normed_ready = false;
+            }
+        }
+        if prefetch_active {
+            self.linear.linear.join_prefetch(&self.stream)?;
+        }
+
+        // Final HC mixer + batched LM head (+ fused argmax when all_greedy).
+        Self::run_hc_inner(
+            &self.linear,
+            &self.ops,
+            &mut self.fp8_scratch,
+            &self.stream,
+            cfg,
+            &self.weights.final_hc,
+            &mut self.scratch,
+            rows,
+            hyper_normed_ready,
+        )?;
+        let did_fused = if fused_argmax {
+            let hidden_all = self.scratch.mixed.slice(..rows * h);
+            let mut out_ids = batch_rt.next_tokens_dev.slice_mut(..rows);
+            self.linear.lm_head_argmax(
+                &self.stream,
+                &self.ops,
+                &self.weights.lm_head,
+                &hidden_all,
+                &mut self.scratch.argmax_vals,
+                &mut self.scratch.argmax_idxs,
+                &mut out_ids,
+                rows,
+            )?
+        } else {
+            false
+        };
+        if !did_fused {
+            let logits = batch_rt
+                .batch_logits
+                .as_mut()
+                .context("batch_logits must be allocated for non-fused LM head")?;
+            {
+                let hidden_all = self.scratch.mixed.slice(..rows * h);
+                let mut logits_all = logits.slice_mut(..rows * cfg.vocab_size);
+                self.linear.run(
+                    &self.stream,
+                    &self.ops,
+                    &mut [DenseProj::new(
+                        &self.weights.lm_head,
+                        &hidden_all,
+                        &mut logits_all,
+                    )],
+                    rows,
+                    &mut self.fp8_scratch,
+                )?;
+            }
+            if fused_argmax {
+                self.ops.argmax_bf16_rows(
+                    &self.stream,
+                    &logits.slice(..rows * cfg.vocab_size),
+                    &mut batch_rt.next_tokens_dev.slice_mut(..rows),
+                    rows,
+                    cfg.vocab_size,
+                )?;
+            }
+        }
         Ok(())
     }
 }
