@@ -41,17 +41,21 @@
 
 namespace {
 
+using siphon_ptx::cp_async16_ca_zfill;
 using siphon_ptx::cp_async16_cg_evict_zfill;
 using siphon_ptx::cp_async16_cg_zfill;
+using siphon_ptx::cp_async8_ca_zfill;
 using siphon_ptx::cp_async_commit;
 using siphon_ptx::cp_async_wait;
 using siphon_ptx::evict_first_policy;
+using siphon_ptx::ldmatrix_x4;
 using siphon_ptx::mma_bf16_m16n8k16;
 using siphon_ptx::smem_addr;
 using siphon_quant::bf16x2_mul;
 using siphon_quant::e2m1x2_to_scaled_bf16x2;
 using siphon_quant::e4m3x2_scale_pairs;
 using siphon_quant::e4m3x2_to_bf16x2;
+using siphon_quant::quantize_row_nvfp4;
 
 constexpr int kTileN = 128;       // Weight rows per CTA (64 gate + 64 up, or 128 down)
 constexpr int kGateUpOutN = 64;   // Output columns per CTA for fused gate+up
@@ -724,6 +728,340 @@ __device__ void experts_nvfp4_grouped_impl(
     }
 }
 
+#if !SIPHON_SM89
+// ---------------------------------------------------------------------------
+// Native Blackwell Block-Scaled NVFP4 (`mxf4nvf4`, 838 TFLOPS) Grouped GEMM
+// ---------------------------------------------------------------------------
+//
+// Each CTA computes `kTileN = 128` weight rows (`64` gate + `64` up for fused
+// gate+up, or `128` down) across up to `kTileT = 64` pairs using 8 warps
+// (each warp owns 16 weight rows x all 64 pairs = 32 accumulator registers).
+// Each pipeline stage holds `kQRowBytes = 64` bytes (`128` E2M1 values = 2
+// `m16n8k64` MMA steps) with XOR-swizzled 16B banks for bank-conflict-free
+// `ldmatrix.x4`. 3 stages + 2 scale slots = 43,008 B dynamic SMEM -> 2 CTAs/SM.
+constexpr int kQRowBytes = 64;
+constexpr int kQRows = kTileN + kTileT;  // 192
+constexpr int kQStages = 3;
+constexpr int kQSlots = 2;
+constexpr int kQSlotRow = 16;  // 16 E4M3 scales = 4 m16n8k64 steps (256 K)
+constexpr int kQStageBytes = kQRows * kQRowBytes;  // 12,288 B
+constexpr int kQSlotBytes = kQRows * kQSlotRow;    // 3,072 B
+constexpr int kQSharedBytes = kQStages * kQStageBytes + kQSlots * kQSlotBytes;  // 43,008 B
+
+static_assert(kTileT * kGateUpOutStride * 2 * 2 <= kQSharedBytes, "gate_up epilogue fits");
+static_assert(kTileT * kDownOutStride * 2 <= kQSharedBytes, "down epilogue fits");
+
+__device__ __forceinline__ int q_offset(int row, int u) {
+    return row * kQRowBytes + ((u ^ ((row >> 1) & 3)) << 4);
+}
+
+template <int kThreadB>
+__device__ __forceinline__ void mma_fp4(float (&c)[4], const uint32_t (&a)[4], uint32_t b0,
+                                        uint32_t b1, uint32_t scale_a, uint32_t scale_b) {
+    asm("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1."
+        "e2m1.f32.ue4m3 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, "
+        "{%13}, {%14,%15};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(scale_a),
+          "h"(uint16_t(0)), "h"(uint16_t(0)), "r"(scale_b), "h"(uint16_t(0)),
+          "h"(uint16_t(kThreadB)));
+}
+
+template <bool kGateUp>
+__device__ void experts_nvfp4_tc_impl(
+    const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xq_s,
+    const float* __restrict__ xq_outer, const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ s0, const float* __restrict__ s2_0,
+    const uint8_t* __restrict__ w1, const uint8_t* __restrict__ s1,
+    const float* __restrict__ s2_1, __nv_bfloat16* __restrict__ out,
+    const int32_t* __restrict__ perm, const int4* __restrict__ tiles,
+    const int32_t* __restrict__ group_counts, int n, int k, int top_k) {
+    const int tile_count = group_counts[0];
+    if (static_cast<int>(blockIdx.y) >= tile_count) return;
+
+    const int4 tile = tiles[blockIdx.y];
+    const int expert = tile.x;
+    const int start = tile.y;
+    const int count = tile.z;
+    const int n0 = static_cast<int>(blockIdx.x) * (kGateUp ? kGateUpOutN : kTileN);
+
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint8_t* const slots = smem + kQStages * kQStageBytes;
+    __shared__ float pair_outer[kTileT];
+    const uint32_t smem0 = smem_addr(smem);
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int copy_row = tid >> 2;  // 0..63
+    const int copy_unit = tid & 3;  // 0..3
+    const uint32_t w_dst0 = static_cast<uint32_t>(q_offset(copy_row, copy_unit));
+    const uint32_t x_dst0 = static_cast<uint32_t>(q_offset(kTileN + copy_row, copy_unit));
+
+    const size_t row_bytes = static_cast<size_t>(k >> 1);
+    const size_t scale_row_bytes = static_cast<size_t>(k >> 4);
+    const bool scale_vec16 = (scale_row_bytes & 15) == 0;
+    const int stages = static_cast<int>(row_bytes) / kQRowBytes;
+
+    // Weight cp.async source pointers: 512 uint4 units / 256 threads = 2 units/thread.
+    const uint8_t* weight_src[2];
+    uint32_t weight_valid_mask = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int row_in_cta = copy_row + 64 * i;
+        if constexpr (kGateUp) {
+            const bool is_up = row_in_cta >= kGateUpOutN;
+            const int r = is_up ? (row_in_cta - kGateUpOutN) : row_in_cta;
+            const bool valid = (n0 + r) < n;
+            weight_valid_mask |= static_cast<uint32_t>(valid) << i;
+            const uint8_t* w_base = is_up ? w1 : w0;
+            weight_src[i] = valid ? (w_base + (static_cast<size_t>(expert) * n + n0 + r) * row_bytes +
+                                     copy_unit * 16)
+                                  : w_base;
+        } else {
+            const bool valid = (n0 + row_in_cta) < n;
+            weight_valid_mask |= static_cast<uint32_t>(valid) << i;
+            weight_src[i] =
+                valid ? (w0 + (static_cast<size_t>(expert) * n + n0 + row_in_cta) * row_bytes +
+                         copy_unit * 16)
+                      : w0;
+        }
+    }
+
+    auto input_of = [&](int pair) {
+        const int entry = perm[start + (pair < count ? pair : 0)];
+        return kGateUp ? (entry / top_k) : entry;
+    };
+
+    const int fragments = (count + 7) >> 3;
+    const int active_pairs = fragments * 8;
+    const uint8_t* input_src =
+        xq + static_cast<size_t>(input_of(copy_row)) * row_bytes + copy_unit * 16;
+    const bool input_load = copy_row < active_pairs;
+    const int input_bytes = (copy_row < count) ? 16 : 0;
+
+    // Scale cp.async source pointers: tid 0..127 -> weights, tid 128..191 -> input pairs.
+    bool scale_load = false;
+    const uint8_t* scale_src = s0;
+    if (tid < kTileN) {
+        if constexpr (kGateUp) {
+            const bool is_up = tid >= kGateUpOutN;
+            const int r = is_up ? (tid - kGateUpOutN) : tid;
+            scale_load = (n0 + r) < n;
+            const uint8_t* s_base = is_up ? s1 : s0;
+            scale_src = scale_load
+                            ? (s_base + (static_cast<size_t>(expert) * n + n0 + r) * scale_row_bytes)
+                            : s_base;
+        } else {
+            scale_load = (n0 + tid) < n;
+            scale_src = scale_load
+                            ? (s0 + (static_cast<size_t>(expert) * n + n0 + tid) * scale_row_bytes)
+                            : s0;
+        }
+    } else if (tid < kQRows) {
+        const int pair = tid - kTileN;
+        scale_load = pair < active_pairs;
+        scale_src = xq_s + static_cast<size_t>(input_of(pair)) * scale_row_bytes;
+    }
+    if (tid < kTileT) {
+        pair_outer[tid] = xq_outer[input_of(tid)];
+    }
+
+    auto load_stage = [&](int index, int stage) {
+        const uint32_t base = smem0 + stage * kQStageBytes;
+        const int off = index * kQRowBytes;
+        if (scale_load) {
+            uint8_t* slot_row =
+                slots + ((index >> 1) % kQSlots) * kQSlotBytes + tid * kQSlotRow;
+            if (scale_vec16) {
+                if ((index & 1) == 0) {
+                    cp_async16_ca_zfill(slot_row, scale_src + (index >> 1) * 16, 16);
+                }
+            } else {
+                cp_async8_ca_zfill(slot_row + (index & 1) * 8, scale_src + index * 8, 8);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int bytes = ((weight_valid_mask >> i) & 1u) ? 16 : 0;
+            cp_async16_cg_zfill(base + w_dst0 + i * 4096, weight_src[i] + off, bytes);
+        }
+        if (input_load) {
+            cp_async16_cg_zfill(base + x_dst0, input_src + off, input_bytes);
+        }
+    };
+
+    const bool warp_active = kGateUp ? (n0 + (warp & 3) * 16 < n) : (n0 + warp * 16 < n);
+    const bool first_tile = (blockIdx.y == 0) || (tiles[blockIdx.y - 1].x != expert);
+    if (first_tile && warp_active && lane == 0) {
+        const uint8_t* w_base = (kGateUp && warp >= 4) ? w1 : w0;
+        const uint8_t* s_base = (kGateUp && warp >= 4) ? s1 : s0;
+        const int w_r0 = n0 + (kGateUp ? (warp & 3) : warp) * 16;
+        const uint32_t rows_w = static_cast<uint32_t>(min(16, n - w_r0));
+        prefetch_l2_bulk(w_base + (static_cast<size_t>(expert) * n + w_r0) * row_bytes,
+                         rows_w * static_cast<uint32_t>(row_bytes));
+        prefetch_l2_bulk(s_base + (static_cast<size_t>(expert) * n + w_r0) * scale_row_bytes,
+                         rows_w * static_cast<uint32_t>(scale_row_bytes));
+    }
+
+    float acc[kTileT / 8][4];
+#pragma unroll
+    for (int j = 0; j < kTileT / 8; ++j) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
+    }
+
+#pragma unroll
+    for (int s = 0; s < kQStages - 1; ++s) {
+        if (s < stages) load_stage(s, s);
+        cp_async_commit();
+    }
+
+    const int a_row = warp * 16 + (lane & 7) + 8 * ((lane >> 3) & 1);
+    const int b_pair = kTileN + (lane & 7) + 8 * (lane >> 4);
+    const int scale_row = warp * 16 + g + 8 * (t & 1);
+
+    auto compute_stage = [&]<int kFragments, int kSub0, int kSub1>(int index, int stage) {
+        const uint32_t base = smem0 + stage * kQStageBytes;
+        const uint8_t* slot = slots + ((index >> 1) % kQSlots) * kQSlotBytes;
+        uint32_t sb[8];
+        {
+            uint32_t r[4];
+            ldmatrix_x4(r, smem_addr(slot) + (kTileN + lane) * kQSlotRow);
+            sb[0] = r[0];
+            sb[1] = r[1];
+            sb[2] = r[2];
+            sb[3] = r[3];
+            if constexpr (kFragments > 4) {
+                ldmatrix_x4(r, smem_addr(slot) + (kTileN + 32 + lane) * kQSlotRow);
+                sb[4] = r[0];
+                sb[5] = r[1];
+                sb[6] = r[2];
+                sb[7] = r[3];
+            }
+        }
+        auto run_sub = [&]<int kSub>(int sub) {
+            uint32_t a[4];
+            ldmatrix_x4(a, base + q_offset(a_row, 2 * sub + (lane >> 4)));
+            const uint32_t sa =
+                *reinterpret_cast<const uint32_t*>(slot + scale_row * kQSlotRow + 4 * kSub);
+            constexpr int kQCount = (kFragments + 1) / 2;
+            uint32_t b[2][4];
+            ldmatrix_x4(b[0], base + q_offset(b_pair, 2 * sub + ((lane >> 3) & 1)));
+#pragma unroll
+            for (int q = 0; q < kQCount; ++q) {
+                const int cur = q & 1;
+                if (q + 1 < kQCount) {
+                    ldmatrix_x4(b[cur ^ 1],
+                                base + q_offset(b_pair + 16 * (q + 1),
+                                                2 * sub + ((lane >> 3) & 1)));
+                }
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int j = 2 * q + h;
+                    if (j < kFragments) {
+                        mma_fp4<kSub>(acc[j], a, b[cur][2 * h], b[cur][2 * h + 1], sa, sb[j]);
+                    }
+                }
+            }
+        };
+        run_sub.template operator()<kSub0>(0);
+        run_sub.template operator()<kSub1>(1);
+    };
+
+    auto main_loop = [&]<int kFragments>() {
+        int st = 0;
+        for (int index0 = 0; index0 < stages; index0 += 2) {
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int index = index0 + u;
+                if (index < stages) {
+                    const int cur_st = st;
+                    const int next_st = (cur_st == 0) ? 2 : (cur_st - 1);
+                    if (++st == 3) st = 0;
+                    cp_async_wait<kQStages - 2>();
+                    __syncthreads();
+                    const int next = index + kQStages - 1;
+                    if (next < stages) {
+                        load_stage(next, next_st);
+                    }
+                    cp_async_commit();
+                    if (warp_active) {
+                        if (u == 0) {
+                            compute_stage.template operator()<kFragments, 0, 1>(index, cur_st);
+                        } else {
+                            compute_stage.template operator()<kFragments, 2, 3>(index, cur_st);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if (fragments <= 1) {
+        main_loop.template operator()<1>();
+    } else if (fragments <= 2) {
+        main_loop.template operator()<2>();
+    } else if (fragments <= 3) {
+        main_loop.template operator()<3>();
+    } else if (fragments <= 4) {
+        main_loop.template operator()<4>();
+    } else if (fragments <= 6) {
+        main_loop.template operator()<6>();
+    } else {
+        main_loop.template operator()<8>();
+    }
+
+    cp_async_wait<0>();
+    __syncthreads();
+
+    if constexpr (kGateUp) {
+        const float w_scale = (warp >= 4) ? s2_1[expert] : s2_0[expert];
+        __nv_bfloat16* staged_gate = reinterpret_cast<__nv_bfloat16*>(smem);
+        __nv_bfloat16* staged_up = staged_gate + kTileT * kGateUpOutStride;
+        __nv_bfloat16* my_staged = (warp >= 4) ? staged_up : staged_gate;
+        const int local_row0 = (warp & 3) * 16 + g;
+        if (warp_active) {
+#pragma unroll
+            for (int j = 0; j < kTileT / 8; ++j) {
+                const int pair = j * 8 + 2 * t;
+                const float s0_p = __fmul_rn(pair_outer[pair], w_scale);
+                const float s1_p = __fmul_rn(pair_outer[pair + 1], w_scale);
+                my_staged[pair * kGateUpOutStride + local_row0] = f32_to_bf16(acc[j][0] * s0_p);
+                my_staged[(pair + 1) * kGateUpOutStride + local_row0] =
+                    f32_to_bf16(acc[j][1] * s1_p);
+                my_staged[pair * kGateUpOutStride + local_row0 + 8] =
+                    f32_to_bf16(acc[j][2] * s0_p);
+                my_staged[(pair + 1) * kGateUpOutStride + local_row0 + 8] =
+                    f32_to_bf16(acc[j][3] * s1_p);
+            }
+        }
+        __syncthreads();
+        write_gate_up_swiglu(staged_gate, staged_up, out, perm + start, count, n, n0);
+    } else {
+        const float w_scale = s2_0[expert];
+        __nv_bfloat16* staged = reinterpret_cast<__nv_bfloat16*>(smem);
+        const int row0 = warp * 16 + g;
+        if (warp_active) {
+#pragma unroll
+            for (int j = 0; j < kTileT / 8; ++j) {
+                const int pair = j * 8 + 2 * t;
+                const float s0_p = __fmul_rn(pair_outer[pair], w_scale);
+                const float s1_p = __fmul_rn(pair_outer[pair + 1], w_scale);
+                staged[pair * kDownOutStride + row0] = f32_to_bf16(acc[j][0] * s0_p);
+                staged[(pair + 1) * kDownOutStride + row0] = f32_to_bf16(acc[j][1] * s1_p);
+                staged[pair * kDownOutStride + row0 + 8] = f32_to_bf16(acc[j][2] * s0_p);
+                staged[(pair + 1) * kDownOutStride + row0 + 8] = f32_to_bf16(acc[j][3] * s1_p);
+            }
+        }
+        __syncthreads();
+        write_down_tile(staged, out, perm + start, count, n, n0);
+    }
+}
+#endif
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -834,6 +1172,64 @@ extern "C" __global__ void __launch_bounds__(kThreads, 2)
         int inter, int top_k) {
     experts_nvfp4_grouped_impl<false>(mid, down_w, down_s, down_s2, nullptr, nullptr, nullptr,
                                       down_pair, perm, tiles, group_counts, hidden, inter, top_k);
+}
+
+// Four-Over-Six MAE NVFP4 row quantization for prefill expert activations (`[rows, k]`).
+// One warp per row, 8 rows per block of 256 threads. `k` must be a multiple of 32.
+extern "C" __global__ void __launch_bounds__(kThreads)
+    qwen4_quantize_rows_nvfp4(const __nv_bfloat16* __restrict__ x, int rows, int k,
+                              uint8_t* __restrict__ values, uint8_t* __restrict__ scales,
+                              float* __restrict__ outer) {
+    const int row = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (row < rows) {
+        quantize_row_nvfp4<false>(x + static_cast<size_t>(row) * k, k,
+                                  values + static_cast<size_t>(row) * (k >> 1),
+                                  scales + static_cast<size_t>(row) * (k >> 4), outer + row);
+    }
+}
+
+// Native Blackwell `mxf4nvf4` grouped NVFP4 gate+up+SwiGLU Tensor Core GEMM.
+// Grid: (ceil(inter / 64), max_tiles), Block: 256, Dynamic SMEM: 43008 B.
+extern "C" __global__ void __launch_bounds__(kThreads, 2)
+    qwen4_experts_gate_up_nvfp4_tc(
+        const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xq_s,
+        const float* __restrict__ xq_outer, const uint8_t* __restrict__ gate_w,
+        const uint8_t* __restrict__ gate_s, const float* __restrict__ gate_s2,
+        const uint8_t* __restrict__ up_w, const uint8_t* __restrict__ up_s,
+        const float* __restrict__ up_s2, __nv_bfloat16* __restrict__ mid,
+        const int32_t* __restrict__ perm, const int4* __restrict__ tiles,
+        const int32_t* __restrict__ group_counts, int inter, int hidden, int top_k) {
+#if !SIPHON_SM89
+    experts_nvfp4_tc_impl<true>(xq, xq_s, xq_outer, gate_w, gate_s, gate_s2, up_w, up_s, up_s2, mid,
+                                perm, tiles, group_counts, inter, hidden, top_k);
+#else
+    (void)xq; (void)xq_s; (void)xq_outer; (void)gate_w; (void)gate_s; (void)gate_s2;
+    (void)up_w; (void)up_s; (void)up_s2; (void)mid; (void)perm; (void)tiles; (void)group_counts;
+    (void)inter; (void)hidden; (void)top_k;
+    __trap();
+#endif
+}
+
+// Native Blackwell `mxf4nvf4` grouped NVFP4 down Tensor Core GEMM -> `down_pair[pair, hidden]`.
+// Grid: (ceil(hidden / 128), max_tiles), Block: 256, Dynamic SMEM: 43008 B.
+extern "C" __global__ void __launch_bounds__(kThreads, 2)
+    qwen4_experts_down_nvfp4_tc(
+        const uint8_t* __restrict__ mid_q, const uint8_t* __restrict__ mid_s,
+        const float* __restrict__ mid_outer, const uint8_t* __restrict__ down_w,
+        const uint8_t* __restrict__ down_s, const float* __restrict__ down_s2,
+        __nv_bfloat16* __restrict__ down_pair, const int32_t* __restrict__ perm,
+        const int4* __restrict__ tiles, const int32_t* __restrict__ group_counts, int hidden,
+        int inter, int top_k) {
+#if !SIPHON_SM89
+    experts_nvfp4_tc_impl<false>(mid_q, mid_s, mid_outer, down_w, down_s, down_s2, nullptr, nullptr,
+                                 nullptr, down_pair, perm, tiles, group_counts, hidden, inter,
+                                 top_k);
+#else
+    (void)mid_q; (void)mid_s; (void)mid_outer; (void)down_w; (void)down_s; (void)down_s2;
+    (void)down_pair; (void)perm; (void)tiles; (void)group_counts; (void)hidden; (void)inter;
+    (void)top_k;
+    __trap();
+#endif
 }
 
 // Deterministic slot-order combine of `down_pair[rows, top_k, hidden]` with `topk_weights`

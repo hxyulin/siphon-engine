@@ -501,6 +501,8 @@ struct VerifyRuntime {
     verify_graphs: GraphCache<(usize, bool)>,
     /// Captured CUDA graphs for post-verify state commits (`71` D2D copies), keyed on `slot`.
     commit_graphs: GraphCache<usize>,
+    /// Pre-uploaded device pointer table (`6 * num_gdn_layers` u64s) for single-launch batched GDN commit.
+    gdn_commit_ptrs: Option<CudaSlice<u64>>,
 }
 
 impl VerifyRuntime {
@@ -550,6 +552,7 @@ impl VerifyRuntime {
             verify_sample_out: stream.alloc_zeros::<i32>(MAX_QWEN4_VERIFY)?,
             verify_graphs: GraphCache::default(),
             commit_graphs: GraphCache::default(),
+            gdn_commit_ptrs: None,
         })
     }
 }
@@ -2466,37 +2469,46 @@ impl Qwen4Model {
         let ple_conv_hist = &verify.ple_conv_hist;
 
         let has_ple_hist = verify.ple_conv_hist.is_some();
+        if verify.gdn_commit_ptrs.is_none() && !gdn_rec_k.is_empty() {
+            let mut ptrs = Vec::with_capacity(gdn_rec_k.len() * 6);
+            let mut gdn_idx = 0usize;
+            for state in layers.iter_mut() {
+                if let LayerState::Linear(g) = state {
+                    ptrs.push(gdn_rec_k[gdn_idx].device_ptr(stream).0);
+                    ptrs.push(gdn_rec_v[gdn_idx].device_ptr(stream).0);
+                    ptrs.push(gdn_rec_db[gdn_idx].device_ptr(stream).0);
+                    ptrs.push(g.recurrent.device_ptr_mut(stream).0);
+                    ptrs.push(gdn_conv_hist[gdn_idx].device_ptr(stream).0);
+                    ptrs.push(g.conv.device_ptr_mut(stream).0);
+                    gdn_idx += 1;
+                }
+            }
+            verify.gdn_commit_ptrs = Some(stream.clone_htod(&ptrs)?);
+        }
+        let gdn_commit_ptrs = verify.gdn_commit_ptrs.as_ref();
         if !verify.commit_graphs.contains_key(&slot) {
             let graph = capture_graph(stream, "qwen4 commit_verify_slot", || {
-                let mut gdn_idx = 0usize;
+                if let Some(ptrs) = gdn_commit_ptrs {
+                    ops.gdn_commit_replay_batch(
+                        stream,
+                        ptrs,
+                        gdn_rec_k.len(),
+                        slot,
+                        gdn_conv_stride,
+                        keep,
+                        nk,
+                        nv,
+                    )?;
+                }
                 let mut qsa_idx = 0usize;
                 for state in layers.iter_mut() {
-                    match state {
-                        LayerState::Linear(g) => {
-                            let c_src = gdn_conv_hist[gdn_idx]
-                                .slice(slot * gdn_conv_stride..(slot + 1) * gdn_conv_stride);
-                            ops.gdn_commit_replay(
-                                stream,
-                                &gdn_rec_k[gdn_idx],
-                                &gdn_rec_v[gdn_idx],
-                                &gdn_rec_db[gdn_idx],
-                                &mut g.recurrent,
-                                &c_src,
-                                &mut g.conv,
-                                keep,
-                                nk,
-                                nv,
-                            )?;
-                            gdn_idx += 1;
-                        }
-                        LayerState::Full(q) => {
-                            let t_src = &qsa_idx_tail_hist[qsa_idx];
-                            stream.memcpy_dtod(
-                                &t_src.slice(slot * qsa_tail_stride..(slot + 1) * qsa_tail_stride),
-                                &mut q.idx_tail,
-                            )?;
-                            qsa_idx += 1;
-                        }
+                    if let LayerState::Full(q) = state {
+                        let t_src = &qsa_idx_tail_hist[qsa_idx];
+                        stream.memcpy_dtod(
+                            &t_src.slice(slot * qsa_tail_stride..(slot + 1) * qsa_tail_stride),
+                            &mut q.idx_tail,
+                        )?;
+                        qsa_idx += 1;
                     }
                 }
                 if let Some(ple_hist) = ple_conv_hist {
@@ -3390,6 +3402,7 @@ impl Qwen4Model {
                 inj_w,
                 &hn,
                 &mut scratch.hc_down_partials,
+                &mut scratch.hc_down,
                 &mut mixed,
                 inj_out,
                 rows,
@@ -3949,7 +3962,14 @@ impl Qwen4Model {
             )?;
 
             let moe = &lw.moe;
+            let use_nvfp4_dedup = matches!(moe.routed, Qwen4RoutedExperts::Nvfp4 { .. })
+                && (2..=MAX_QWEN4_VERIFY).contains(&rows)
+                && cfg.num_experts == 256
+                && cfg.num_experts_per_tok == 8
+                && cfg.moe_intermediate_size == 512
+                && h == 2048;
             let mut fused_shared_swiglu = false;
+            let mut did_router = false;
             {
                 let x = self.scratch.mixed.slice(..rows * h);
                 let mut router_out = self
@@ -3995,6 +4015,33 @@ impl Qwen4Model {
                             rows,
                         )?;
                     }
+                    // Launch the 1-CTA router right after `small_bf16_k2048_rows` so
+                    // `shared_gate_up_swiglu_fp8_rows` (which only depends on `x`) overlaps it via
+                    // PDL, and `shared_down` immediately follows `shared_gate_up_swiglu` via PDL.
+                    if use_nvfp4_dedup {
+                        self.ops.moe_router_dedup_256(
+                            &self.stream,
+                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                            &mut self.scratch.topk_ids,
+                            &mut self.scratch.topk_weights,
+                            &mut self.scratch.moe_dedup_meta,
+                            &mut self.scratch.moe_dedup_count,
+                            rows,
+                            cfg.norm_topk_prob,
+                        )?;
+                    } else {
+                        self.ops.moe_router(
+                            &self.stream,
+                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                            &mut self.scratch.topk_ids,
+                            &mut self.scratch.topk_weights,
+                            rows,
+                            cfg.num_experts,
+                            cfg.num_experts_per_tok,
+                            cfg.norm_topk_prob,
+                        )?;
+                    }
+                    did_router = true;
                     if let (Qwen4DenseMatrix::Fp8(sg_f), Qwen4DenseMatrix::Fp8(su_f)) =
                         (&moe.shared_gate_proj, &moe.shared_up_proj)
                         && (1..=8).contains(&rows)
@@ -4027,34 +4074,30 @@ impl Qwen4Model {
                 }
             }
 
-            let use_nvfp4_dedup = matches!(moe.routed, Qwen4RoutedExperts::Nvfp4 { .. })
-                && (2..=MAX_QWEN4_VERIFY).contains(&rows)
-                && cfg.num_experts == 256
-                && cfg.num_experts_per_tok == 8
-                && cfg.moe_intermediate_size == 512
-                && h == 2048;
-            if use_nvfp4_dedup {
-                self.ops.moe_router_dedup_256(
-                    &self.stream,
-                    &self.scratch.router_logits.slice(..rows * cfg.num_experts),
-                    &mut self.scratch.topk_ids,
-                    &mut self.scratch.topk_weights,
-                    &mut self.scratch.moe_dedup_meta,
-                    &mut self.scratch.moe_dedup_count,
-                    rows,
-                    cfg.norm_topk_prob,
-                )?;
-            } else {
-                self.ops.moe_router(
-                    &self.stream,
-                    &self.scratch.router_logits.slice(..rows * cfg.num_experts),
-                    &mut self.scratch.topk_ids,
-                    &mut self.scratch.topk_weights,
-                    rows,
-                    cfg.num_experts,
-                    cfg.num_experts_per_tok,
-                    cfg.norm_topk_prob,
-                )?;
+            if !did_router {
+                if use_nvfp4_dedup {
+                    self.ops.moe_router_dedup_256(
+                        &self.stream,
+                        &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                        &mut self.scratch.topk_ids,
+                        &mut self.scratch.topk_weights,
+                        &mut self.scratch.moe_dedup_meta,
+                        &mut self.scratch.moe_dedup_count,
+                        rows,
+                        cfg.norm_topk_prob,
+                    )?;
+                } else {
+                    self.ops.moe_router(
+                        &self.stream,
+                        &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                        &mut self.scratch.topk_ids,
+                        &mut self.scratch.topk_weights,
+                        rows,
+                        cfg.num_experts,
+                        cfg.num_experts_per_tok,
+                        cfg.norm_topk_prob,
+                    )?;
+                }
             }
             if !fused_shared_swiglu {
                 self.ops.swiglu(
@@ -4643,7 +4686,14 @@ impl Qwen4Model {
 
             // MoE: router + shared expert + NVFP4 routed experts.
             let moe = &lw.moe;
+            let use_nvfp4_dedup = matches!(moe.routed, Qwen4RoutedExperts::Nvfp4 { .. })
+                && (2..=MAX_QWEN4_VERIFY).contains(&rows)
+                && cfg.num_experts == 256
+                && cfg.num_experts_per_tok == 8
+                && cfg.moe_intermediate_size == 512
+                && h == 2048;
             let mut fused_shared_swiglu = false;
+            let mut did_router = false;
             {
                 let x = self.scratch.mixed.slice(..rows * h);
                 let mut router_out = self
@@ -4689,6 +4739,33 @@ impl Qwen4Model {
                             rows,
                         )?;
                     }
+                    // Launch the 1-CTA router right after `small_bf16_k2048_rows` so
+                    // `shared_gate_up_swiglu_fp8_rows` (which only depends on `x`) overlaps it via
+                    // PDL, and `shared_down` immediately follows `shared_gate_up_swiglu` via PDL.
+                    if use_nvfp4_dedup {
+                        self.ops.moe_router_dedup_256(
+                            &self.stream,
+                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                            &mut self.scratch.topk_ids,
+                            &mut self.scratch.topk_weights,
+                            &mut self.scratch.moe_dedup_meta,
+                            &mut self.scratch.moe_dedup_count,
+                            rows,
+                            cfg.norm_topk_prob,
+                        )?;
+                    } else {
+                        self.ops.moe_router(
+                            &self.stream,
+                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                            &mut self.scratch.topk_ids,
+                            &mut self.scratch.topk_weights,
+                            rows,
+                            cfg.num_experts,
+                            cfg.num_experts_per_tok,
+                            cfg.norm_topk_prob,
+                        )?;
+                    }
+                    did_router = true;
                     if let (Qwen4DenseMatrix::Fp8(sg_f), Qwen4DenseMatrix::Fp8(su_f)) =
                         (&moe.shared_gate_proj, &moe.shared_up_proj)
                         && (1..=8).contains(&rows)
@@ -4721,34 +4798,30 @@ impl Qwen4Model {
                 }
             }
 
-            let use_nvfp4_dedup = matches!(moe.routed, Qwen4RoutedExperts::Nvfp4 { .. })
-                && (2..=MAX_QWEN4_VERIFY).contains(&rows)
-                && cfg.num_experts == 256
-                && cfg.num_experts_per_tok == 8
-                && cfg.moe_intermediate_size == 512
-                && h == 2048;
-            if use_nvfp4_dedup {
-                self.ops.moe_router_dedup_256(
-                    &self.stream,
-                    &self.scratch.router_logits.slice(..rows * cfg.num_experts),
-                    &mut self.scratch.topk_ids,
-                    &mut self.scratch.topk_weights,
-                    &mut self.scratch.moe_dedup_meta,
-                    &mut self.scratch.moe_dedup_count,
-                    rows,
-                    cfg.norm_topk_prob,
-                )?;
-            } else {
-                self.ops.moe_router(
-                    &self.stream,
-                    &self.scratch.router_logits.slice(..rows * cfg.num_experts),
-                    &mut self.scratch.topk_ids,
-                    &mut self.scratch.topk_weights,
-                    rows,
-                    cfg.num_experts,
-                    cfg.num_experts_per_tok,
-                    cfg.norm_topk_prob,
-                )?;
+            if !did_router {
+                if use_nvfp4_dedup {
+                    self.ops.moe_router_dedup_256(
+                        &self.stream,
+                        &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                        &mut self.scratch.topk_ids,
+                        &mut self.scratch.topk_weights,
+                        &mut self.scratch.moe_dedup_meta,
+                        &mut self.scratch.moe_dedup_count,
+                        rows,
+                        cfg.norm_topk_prob,
+                    )?;
+                } else {
+                    self.ops.moe_router(
+                        &self.stream,
+                        &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                        &mut self.scratch.topk_ids,
+                        &mut self.scratch.topk_weights,
+                        rows,
+                        cfg.num_experts,
+                        cfg.num_experts_per_tok,
+                        cfg.norm_topk_prob,
+                    )?;
+                }
             }
             if !fused_shared_swiglu {
                 self.ops.swiglu(

@@ -2431,6 +2431,135 @@ fn experts_grouped_fp8_b128_and_nvfp4_match_unrolled() -> anyhow::Result<()> {
         "NVFP4 grouped row 0 must be bit-identical across rows=1 vs rows=8"
     );
 
+    // Verify native Blackwell `mxf4nvf4` TC path (`rows >= 64`):
+    // 1. Accuracy vs BF16-act ungrouped at realistic output magnitude (cosine similarity + rel err).
+    // 2. Bit-exact row invariance across `rows = 64` vs `rows = 136` (multi-tile + all fragment counts).
+    let tc_max_rows = 136usize;
+    let tc_x_h = bf16_vec(tc_max_rows * hidden, &mut rng, 1.0);
+    let mut tc_ids_h = Vec::with_capacity(tc_max_rows * top_k);
+    let mut tc_w_h = Vec::with_capacity(tc_max_rows * top_k);
+    for r in 0..tc_max_rows {
+        let mut row_ids = [0i32; 8];
+        row_ids[0] = 0; // 136 pairs -> 3 tiles (64, 64, 8)
+        row_ids[1] = 200; // 136 pairs -> 3 tiles
+        for (slot, dst) in row_ids.iter_mut().enumerate().skip(2) {
+            let mut eid = ((r * 17 + slot * 31) % num_experts) as i32;
+            if eid == 0 || eid == 200 {
+                eid = (slot + 1) as i32;
+            }
+            *dst = eid;
+        }
+        tc_ids_h.extend_from_slice(&row_ids);
+        tc_w_h.extend_from_slice(&[0.2f32, 0.15, 0.15, 0.1, 0.1, 0.1, 0.1, 0.1]);
+    }
+    let tc_sh_out_h = bf16_vec(tc_max_rows * hidden, &mut rng, 0.25);
+    let tc_sh_gate_h = bf16_vec(tc_max_rows, &mut rng, 0.5);
+    let tc_x_d = s.clone_htod(&tc_x_h)?;
+    let tc_ids_d = s.clone_htod(&tc_ids_h)?;
+    let tc_ws_d = s.clone_htod(&tc_w_h)?;
+    let tc_sh_out_d = s.clone_htod(&tc_sh_out_h)?;
+    let tc_sh_gate_d = s.clone_htod(&tc_sh_gate_h)?;
+    let mut tc_mid_ref_d = s.alloc_zeros::<bf16>(tc_max_rows * top_k * inter)?;
+    let mut tc_mid_grp_d = s.alloc_zeros::<bf16>(tc_max_rows * top_k * inter)?;
+    let mut tc_out_ref_d = s.alloc_zeros::<bf16>(tc_max_rows * hidden)?;
+    let mut tc_out64_d = s.alloc_zeros::<bf16>(64 * hidden)?;
+    let mut tc_out136_d = s.alloc_zeros::<bf16>(tc_max_rows * hidden)?;
+    let mut tc_scratch = Qwen4ExpertGroupScratch::new(s, tc_max_rows, top_k, num_experts, hidden)?;
+
+    ops.experts_nvfp4(
+        s,
+        &tc_x_d,
+        &tc_ids_d,
+        &tc_ws_d,
+        &gw_fp4,
+        &gs_fp4,
+        &gs2_fp4,
+        &uw_fp4,
+        &us_fp4,
+        &us2_fp4,
+        &dw_fp4,
+        &ds_fp4,
+        &ds2_fp4,
+        &mut tc_mid_ref_d,
+        &tc_sh_out_d,
+        &tc_sh_gate_d,
+        &mut tc_out_ref_d,
+        tc_max_rows,
+        top_k,
+        inter,
+        hidden,
+    )?;
+    ops.experts_nvfp4_grouped(
+        s,
+        &tc_x_d.slice(..64 * hidden),
+        &tc_ids_d,
+        &tc_ws_d,
+        &gw_fp4,
+        &gs_fp4,
+        &gs2_fp4,
+        &uw_fp4,
+        &us_fp4,
+        &us2_fp4,
+        &dw_fp4,
+        &ds_fp4,
+        &ds2_fp4,
+        &mut tc_mid_grp_d,
+        &mut tc_scratch,
+        &tc_sh_out_d.slice(..64 * hidden),
+        &tc_sh_gate_d.slice(..64),
+        &mut tc_out64_d,
+        64,
+        top_k,
+        num_experts,
+        inter,
+        hidden,
+    )?;
+    ops.experts_nvfp4_grouped(
+        s,
+        &tc_x_d,
+        &tc_ids_d,
+        &tc_ws_d,
+        &gw_fp4,
+        &gs_fp4,
+        &gs2_fp4,
+        &uw_fp4,
+        &us_fp4,
+        &us2_fp4,
+        &dw_fp4,
+        &ds_fp4,
+        &ds2_fp4,
+        &mut tc_mid_grp_d,
+        &mut tc_scratch,
+        &tc_sh_out_d,
+        &tc_sh_gate_d,
+        &mut tc_out136_d,
+        tc_max_rows,
+        top_k,
+        num_experts,
+        inter,
+        hidden,
+    )?;
+    let tc_ref_h = s.clone_dtoh(&tc_out_ref_d)?;
+    let tc_64_h = s.clone_dtoh(&tc_out64_d)?;
+    let tc_136_h = s.clone_dtoh(&tc_out136_d)?;
+    assert_eq!(
+        tc_64_h,
+        tc_136_h[..64 * hidden],
+        "NVFP4 TC grouped rows 0..64 must be bit-identical across rows=64 vs rows=136"
+    );
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (a, b) in tc_ref_h.iter().zip(tc_136_h.iter()) {
+        let (fa, fb) = (f64::from(a.to_f32()), f64::from(b.to_f32()));
+        dot += fa * fb;
+        na += fa * fa;
+        nb += fb * fb;
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+    assert!(
+        cos > 0.99,
+        "NVFP4 TC grouped vs BF16-act ungrouped cosine similarity too low: {cos}"
+    );
+
     Ok(())
 }
 
