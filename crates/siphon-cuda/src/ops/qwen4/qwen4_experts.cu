@@ -78,7 +78,12 @@ __device__ __forceinline__ uint32_t pack_bf16x2_f32(float lo, float hi) {
 
 __device__ __forceinline__ void cp_async16_w(void* dst, const void* src, int src_bytes,
                                              uint64_t policy) {
+#if SIPHON_SM89
     cp_async16_cg_evict_zfill(smem_addr(dst), src, src_bytes, policy);
+#else
+    (void)policy;
+    cp_async16_cg_zfill(smem_addr(dst), src, src_bytes);
+#endif
 }
 
 __device__ __forceinline__ void cp_async16_x(void* dst, const void* src, int src_bytes) {

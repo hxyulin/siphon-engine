@@ -4494,6 +4494,11 @@ impl Qwen4Model {
                         eps,
                         rope_theta,
                     )?;
+                    let score_groups = if rows > 8 {
+                        ((self.pos + rows) / 4).clamp(1, self.scratch.max_groups)
+                    } else {
+                        self.scratch.max_groups
+                    };
                     self.ops.qsa_indexer(
                         &self.stream,
                         &self.scratch.idx_qk.slice(..rows * idx_dim),
@@ -4507,7 +4512,7 @@ impl Qwen4Model {
                         &self.scratch.pos_dev,
                         rows,
                         group_budget,
-                        self.scratch.max_groups,
+                        score_groups,
                         eps,
                         rope_theta,
                         run_select,

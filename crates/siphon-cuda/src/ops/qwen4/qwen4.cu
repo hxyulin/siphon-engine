@@ -1617,12 +1617,12 @@ extern "C" __global__ void qwen4_gdn_recurrence(
 }
 
 // Chunkwise parallel Tensor Core (`mma.sync.aligned.m16n8k16`) Gated DeltaNet prefill (`C = 32`).
-// Keeps the F32 `[128, 16]` state tile resident in warp MMA accumulator registers across all
-// 32-token chunks (`Grid = num_v_heads * 8 = 256` CTAs for full 170-SM utilization on sm_120a),
-// replacing serial per-token / per-row WY loops with 3 Tensor Core GEMMs + 4-warp parallel
-// block-8 exact F32 triangular inversion (`T = (I + M)^-1`, 7 register-only serial steps).
-// Grid: num_v_heads * 8 (= 256), Block: 128 (4 warps).
-extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
+// Keeps the F32 `[128, 32]` state tile resident in warp MMA accumulator registers across all
+// 32-token chunks (`Grid = num_v_heads * 4 = 128` CTAs: 1.0 wave on both sm_89 and sm_120a,
+// halving redundant Q/K/M/P/T work vs 256 CTAs), using 8 warps for 2x parallel GEMM/WY work,
+// coalesced `uint2` Q/K/V loads, and precomputed per-chunk `s_exp_tail`.
+// Grid: num_v_heads * 4 (= 128), Block: 256 (8 warps).
+extern "C" __global__ __launch_bounds__(256, 1) void qwen4_gdn_prefill_chunk32(
     const __nv_bfloat16* __restrict__ conv_qkv, const __nv_bfloat16* __restrict__ b_in,
     const __nv_bfloat16* __restrict__ a_in, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, float* __restrict__ state,
@@ -1636,16 +1636,16 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
 
     constexpr int kHeadDim = 128;
     constexpr int kChunk = 32;
-    constexpr int kVTile = 16;
+    constexpr int kVTile = 32;
     constexpr float kQScale = 0.08838834764831845f;  // 1 / sqrt(128)
     constexpr float kLog2E = 1.4426950408889634f;
 
-    const int h = static_cast<int>(blockIdx.x) >> 3;
-    const int v_tile = static_cast<int>(blockIdx.x) & 7;
+    const int h = static_cast<int>(blockIdx.x) >> 2;
+    const int v_tile = static_cast<int>(blockIdx.x) & 3;
     if (h >= num_v_heads) return;
 
     const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
+    const int warp = tid >> 5;  // 0..7
     const int lane = tid & 31;
     const int g = lane >> 2;  // 0..7
     const int t = lane & 3;   // 0..3
@@ -1658,41 +1658,47 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
     const float neg_a = -expf(a_log[h]);
     const float dt_b = dt_bias[h];
 
-    // Static SMEM <= 42 KiB (fits 2 CTAs/SM on both sm_89 and sm_120a without dynamic opt-in).
+    // Static SMEM = 47,616 B (< 48 KiB, fits every arch without dynamic SMEM opt-in).
     __shared__ __align__(16) __nv_bfloat16 s_q[kChunk][136];
     __shared__ __align__(16) __nv_bfloat16 s_k[kChunk][136];
     __shared__ __align__(16) union {
-        __nv_bfloat16 sbf[kHeadDim][24];
+        __nv_bfloat16 sbf[kHeadDim][40];
         struct {
-            float m[kChunk][36];
-            float p[kChunk][36];
+            float m[kChunk][33];
+            float p[kChunk][33];
         } mp;
     } s_work;
-    __shared__ float s_t[kChunk][36];
-    __shared__ float s_tmp[16][20];
-    __shared__ float s_v[kChunk][20];
-    __shared__ float s_y[kChunk][20];
-    __shared__ float s_qs[kChunk][20];
-    __shared__ __align__(16) __nv_bfloat16 s_u[kChunk][24];
+    __shared__ float s_t[kChunk][33];
+    __shared__ __align__(16) union {
+        float tmp[16][17];
+        __nv_bfloat16 u[kChunk][40];
+    } s_tu;
+    __shared__ float s_v[kChunk][33];
+    __shared__ float s_y[kChunk][33];
+    __shared__ float s_qs[kChunk][33];
     __shared__ float s_beta[kChunk];
     __shared__ float s_gamma[kChunk];
     __shared__ float s_exp_g[kChunk];
+    __shared__ float s_exp_tail[kChunk];
 
-    // Load warp's F32 [32, 16] block of state S into MMA accumulator layout s_reg[2][2][4].
+    auto pack_bf16x2_f = [](float lo, float hi) -> uint32_t {
+        const uint16_t a = __bfloat16_as_ushort(f32_to_bf16(lo));
+        const uint16_t b = __bfloat16_as_ushort(f32_to_bf16(hi));
+        return static_cast<uint32_t>(a) | (static_cast<uint32_t>(b) << 16);
+    };
+
+    // Load warp's F32 [16, 32] block of state S into MMA accumulator layout s_reg[4][4].
     float* s_head = state + static_cast<uint64_t>(h) * (kHeadDim * kHeadDim);
-    float s_reg[2][2][4];
+    float s_reg[4][4];
+    const int s_kr0 = warp * 16 + g;
+    const int s_kr1 = s_kr0 + 8;
 #pragma unroll
-    for (int m = 0; m < 2; ++m) {
-        const int kr0 = warp * 32 + m * 16 + g;
-        const int kr1 = kr0 + 8;
-#pragma unroll
-        for (int n = 0; n < 2; ++n) {
-            const int vc = v_col_base + n * 8 + 2 * t;
-            s_reg[m][n][0] = s_head[kr0 * kHeadDim + vc];
-            s_reg[m][n][1] = s_head[kr0 * kHeadDim + vc + 1];
-            s_reg[m][n][2] = s_head[kr1 * kHeadDim + vc];
-            s_reg[m][n][3] = s_head[kr1 * kHeadDim + vc + 1];
-        }
+    for (int n = 0; n < 4; ++n) {
+        const int vc = v_col_base + n * 8 + 2 * t;
+        s_reg[n][0] = s_head[s_kr0 * kHeadDim + vc];
+        s_reg[n][1] = s_head[s_kr0 * kHeadDim + vc + 1];
+        s_reg[n][2] = s_head[s_kr1 * kHeadDim + vc];
+        s_reg[n][3] = s_head[s_kr1 * kHeadDim + vc + 1];
     }
 
     const int ldm_row = lane & 15;
@@ -1705,51 +1711,57 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
     for (int r_base = 0; r_base < rows; r_base += kChunk) {
         const int c_len = min(kChunk, rows - r_base);
 
-        // 1. Load & L2-normalize Q[32, 128], K[32, 128], V[32, 16], beta[32], gamma[32],
-        //    and stage BF16 copy of current state S into s_work.sbf[128][24].
-        for (int sub = 0; sub < 8; ++sub) {
-            const int r = warp * 8 + sub;
+        // 1. Coalesced load & L2-normalize Q[32, 128], K[32, 128], V[32, 32], beta/gamma/exp_tail,
+        //    and stage BF16 copy of current state S into s_work.sbf[128][40].
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const int r = warp * 4 + sub;
+            const int d0 = lane * 4;
             if (r < c_len) {
                 const __nv_bfloat16* row_qkv =
                     conv_qkv + static_cast<uint64_t>(r_base + r) * qkv_stride;
-                const __nv_bfloat16* qp = row_qkv + kh * kHeadDim;
-                const __nv_bfloat16* kp = row_qkv + key_dim + kh * kHeadDim;
-                float qv[4], kv[4];
-                float q_sq = 0.0f, k_sq = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int d = lane + j * 32;
-                    qv[j] = bf16_to_f32(qp[d]);
-                    kv[j] = bf16_to_f32(kp[d]);
-                    q_sq = fmaf(qv[j], qv[j], q_sq);
-                    k_sq = fmaf(kv[j], kv[j], k_sq);
-                }
+                const uint2 qraw = *reinterpret_cast<const uint2*>(row_qkv + kh * kHeadDim + d0);
+                const uint2 kraw =
+                    *reinterpret_cast<const uint2*>(row_qkv + key_dim + kh * kHeadDim + d0);
+                const float q0 = bf16_lo(qraw.x), q1 = bf16_hi(qraw.x);
+                const float q2 = bf16_lo(qraw.y), q3 = bf16_hi(qraw.y);
+                const float k0 = bf16_lo(kraw.x), k1 = bf16_hi(kraw.x);
+                const float k2 = bf16_lo(kraw.y), k3 = bf16_hi(kraw.y);
+                const float q_sq = fmaf(q3, q3, fmaf(q2, q2, fmaf(q1, q1, q0 * q0)));
+                const float k_sq = fmaf(k3, k3, fmaf(k2, k2, fmaf(k1, k1, k0 * k0)));
                 const float q_inv = rsqrtf(warp_sum(q_sq) + 1e-6f) * kQScale;
                 const float k_inv = rsqrtf(warp_sum(k_sq) + 1e-6f);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int d = lane + j * 32;
-                    s_q[r][d] = f32_to_bf16(qv[j] * q_inv);
-                    s_k[r][d] = f32_to_bf16(kv[j] * k_inv);
-                }
+                *reinterpret_cast<uint2*>(&s_q[r][d0]) =
+                    make_uint2(pack_bf16x2_f(q0 * q_inv, q1 * q_inv),
+                               pack_bf16x2_f(q2 * q_inv, q3 * q_inv));
+                *reinterpret_cast<uint2*>(&s_k[r][d0]) =
+                    make_uint2(pack_bf16x2_f(k0 * k_inv, k1 * k_inv),
+                               pack_bf16x2_f(k2 * k_inv, k3 * k_inv));
             } else {
-                const __nv_bfloat16 z = __ushort_as_bfloat16(0u);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int d = lane + j * 32;
-                    s_q[r][d] = z;
-                    s_k[r][d] = z;
-                }
+                const uint2 z = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(&s_q[r][d0]) = z;
+                *reinterpret_cast<uint2*>(&s_k[r][d0]) = z;
             }
         }
 
-        for (int idx = tid; idx < kChunk * kVTile; idx += 128) {
-            const int r = idx >> 4;
-            const int c = idx & 15;
-            s_v[r][c] = (r < c_len)
-                            ? bf16_to_f32(conv_qkv[static_cast<uint64_t>(r_base + r) * qkv_stride +
-                                                   2 * key_dim + h * kHeadDim + v_col_base + c])
-                            : 0.0f;
+        // Load V[32, 32] with coalesced uint2 (4 bf16/thread, 256 threads = 1024 elems).
+        {
+            const int r = tid >> 3;         // 0..31
+            const int c0 = (tid & 7) << 2;  // 0, 4, ..., 28
+            if (r < c_len) {
+                const uint2 vraw = *reinterpret_cast<const uint2*>(
+                    conv_qkv + static_cast<uint64_t>(r_base + r) * qkv_stride + 2 * key_dim +
+                    h * kHeadDim + v_col_base + c0);
+                s_v[r][c0 + 0] = bf16_lo(vraw.x);
+                s_v[r][c0 + 1] = bf16_hi(vraw.x);
+                s_v[r][c0 + 2] = bf16_lo(vraw.y);
+                s_v[r][c0 + 3] = bf16_hi(vraw.y);
+            } else {
+                s_v[r][c0 + 0] = 0.0f;
+                s_v[r][c0 + 1] = 0.0f;
+                s_v[r][c0 + 2] = 0.0f;
+                s_v[r][c0 + 3] = 0.0f;
+            }
         }
 
         if (warp == 0) {
@@ -1767,29 +1779,28 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
                 const float other = __shfl_up_sync(0xffffffffu, gam, off);
                 if (lane >= off) gam += other;
             }
+            const float gam_last = __shfl_sync(0xffffffffu, gam, c_len - 1);
             s_gamma[lane] = gam;
             s_exp_g[lane] = (lane < c_len) ? exp2f(gam * kLog2E) : 0.0f;
+            s_exp_tail[lane] = (lane < c_len) ? exp2f((gam_last - gam) * kLog2E) : 0.0f;
         }
 
 #pragma unroll
-        for (int m = 0; m < 2; ++m) {
-            const int kr0 = warp * 32 + m * 16 + g;
-            const int kr1 = kr0 + 8;
-#pragma unroll
-            for (int n = 0; n < 2; ++n) {
-                const int vc = n * 8 + 2 * t;
-                s_work.sbf[kr0][vc] = f32_to_bf16(s_reg[m][n][0]);
-                s_work.sbf[kr0][vc + 1] = f32_to_bf16(s_reg[m][n][1]);
-                s_work.sbf[kr1][vc] = f32_to_bf16(s_reg[m][n][2]);
-                s_work.sbf[kr1][vc + 1] = f32_to_bf16(s_reg[m][n][3]);
-            }
+        for (int n = 0; n < 4; ++n) {
+            const int vc = n * 8 + 2 * t;
+            s_work.sbf[s_kr0][vc] = f32_to_bf16(s_reg[n][0]);
+            s_work.sbf[s_kr0][vc + 1] = f32_to_bf16(s_reg[n][1]);
+            s_work.sbf[s_kr1][vc] = f32_to_bf16(s_reg[n][2]);
+            s_work.sbf[s_kr1][vc + 1] = f32_to_bf16(s_reg[n][3]);
         }
         __syncthreads();
 
-        // 2. Tensor Core GEMM: warps 0..1 compute Y = K * S, warps 2..3 compute QS = Q * S.
+        // 2. Tensor Core GEMM: warps 0..3 compute Y[32,32] = K * S, warps 4..7 compute QS = Q * S.
         {
-            const bool is_q = warp >= 2;
-            const int r_tile = (warp & 1) * 16;
+            const bool is_q = warp >= 4;
+            const int w4 = warp & 3;
+            const int r_tile = (w4 >> 1) * 16;
+            const int n_base = (w4 & 1) * 2;
             const auto& src = is_q ? s_q : s_k;
             auto& dst = is_q ? s_qs : s_y;
             float acc[2][4];
@@ -1807,13 +1818,14 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
 #pragma unroll
                 for (int n = 0; n < 2; ++n) {
                     uint32_t b[2];
-                    ldmatrix_x2_trans(b, smem_addr(&s_work.sbf[kk * 16 + (lane & 15)][n * 8]));
+                    ldmatrix_x2_trans(
+                        b, smem_addr(&s_work.sbf[kk * 16 + (lane & 15)][(n_base + n) * 8]));
                     mma_bf16_m16n8k16(acc[n], a[0], a[1], a[2], a[3], b[0], b[1]);
                 }
             }
 #pragma unroll
             for (int n = 0; n < 2; ++n) {
-                const int c0 = n * 8 + 2 * t;
+                const int c0 = (n_base + n) * 8 + 2 * t;
                 dst[r_tile + g][c0] = acc[n][0];
                 dst[r_tile + g][c0 + 1] = acc[n][1];
                 dst[r_tile + g + 8][c0] = acc[n][2];
@@ -1822,15 +1834,17 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
         }
         __syncthreads();
 
-        // 3. Tensor Core GEMM: warps 0..1 compute M = tril(K*K^T)*beta*Gamma,
-        //    warps 2..3 compute P = tril(Q*K^T)*Gamma (reusing s_work SMEM).
+        // 3. Tensor Core GEMM: warps 0..3 compute M = tril(K*K^T)*beta*Gamma,
+        //    warps 4..7 compute P = tril(Q*K^T)*Gamma (2x faster per warp than 4-warp version).
         {
-            const bool is_p = warp >= 2;
-            const int r_tile = (warp & 1) * 16;
+            const bool is_p = warp >= 4;
+            const int w4 = warp & 3;
+            const int r_tile = (w4 >> 1) * 16;
+            const int n_base = (w4 & 1) * 2;
             const auto& src = is_p ? s_q : s_k;
-            float acc[4][4];
+            float acc[2][4];
 #pragma unroll
-            for (int n = 0; n < 4; ++n) {
+            for (int n = 0; n < 2; ++n) {
                 acc[n][0] = 0.0f;
                 acc[n][1] = 0.0f;
                 acc[n][2] = 0.0f;
@@ -1841,9 +1855,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
                 uint32_t a[4];
                 ldmatrix_x4(a, smem_addr(&src[r_tile + ldm_row][kk * 16 + ldm_col]));
 #pragma unroll
-                for (int n = 0; n < 4; ++n) {
+                for (int n = 0; n < 2; ++n) {
                     uint32_t b[2];
-                    ldmatrix_x2(b, smem_addr(&s_k[n * 8 + ldm_b_row][kk * 16 + ldm_b_col]));
+                    ldmatrix_x2(
+                        b, smem_addr(&s_k[(n_base + n) * 8 + ldm_b_row][kk * 16 + ldm_b_col]));
                     mma_bf16_m16n8k16(acc[n], a[0], a[1], a[2], a[3], b[0], b[1]);
                 }
             }
@@ -1855,8 +1870,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
             const float sc_row1 = is_p ? 1.0f : s_beta[row1];
             auto& out_mp = is_p ? s_work.mp.p : s_work.mp.m;
 #pragma unroll
-            for (int n = 0; n < 4; ++n) {
-                const int col0 = n * 8 + 2 * t;
+            for (int n = 0; n < 2; ++n) {
+                const int col0 = (n_base + n) * 8 + 2 * t;
                 const int col1 = col0 + 1;
                 float v00 = 0.0f, v01 = 0.0f, v10 = 0.0f, v11 = 0.0f;
                 if (is_p ? (col0 <= row0) : (col0 < row0)) {
@@ -1879,15 +1894,14 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
         }
         __syncthreads();
 
-        // 4. 4-warp parallel exact F32 block-8 WY inversion `T = (I + M)^-1`,
-        //    then parallel `U = T * rhs`, `O = exp(gamma) * QS + P * U`, and `K -> Khat`.
-        // 4a. Prepare rhs in `s_v` and invert the four 8x8 diagonal blocks in parallel registers.
-        for (int idx = tid; idx < kChunk * kVTile; idx += 128) {
-            const int r = idx >> 4;
-            const int c = idx & 15;
+        // 4. Exact F32 block-8 WY inversion `T = (I + M)^-1`, then 256-thread parallel
+        //    `U = T * rhs`, `O = exp(gamma) * QS + P * U`, and vectorized `K -> Khat`.
+        for (int idx = tid; idx < kChunk * kVTile; idx += 256) {
+            const int r = idx >> 5;
+            const int c = idx & 31;
             s_v[r][c] = (r < c_len) ? (s_beta[r] * (s_v[r][c] - s_exp_g[r] * s_y[r][c])) : 0.0f;
         }
-        if (lane < 8) {
+        if (warp < 4 && lane < 8) {
             const int b0 = warp * 8;
             const int c = lane;
             const float t0 = (c == 0) ? 1.0f : 0.0f;
@@ -1938,7 +1952,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
         __syncthreads();
 
         // 4b. Off-diagonal 8x8 blocks: T_{10} = -T_{11} M_{10} T_{00} and T_{32} = -T_{33} M_{32} T_{22}.
-        {
+        if (tid < 128) {
             const int blk = tid >> 6;
             const int local = tid & 63;
             const int r = local >> 3;
@@ -1949,18 +1963,26 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
             for (int k = c; k < 8; ++k) {
                 w = fmaf(s_work.mp.m[r_hi + r][c_lo + k], s_t[c_lo + k][c_lo + c], w);
             }
-            s_tmp[blk * 8 + r][c] = w;
-            __syncthreads();
+            s_tu.tmp[blk * 8 + r][c] = w;
+        }
+        __syncthreads();
+        if (tid < 128) {
+            const int blk = tid >> 6;
+            const int local = tid & 63;
+            const int r = local >> 3;
+            const int c = local & 7;
+            const int r_hi = (blk * 2 + 1) * 8;
+            const int c_lo = (blk * 2) * 8;
             float val = 0.0f;
             for (int k = 0; k <= r; ++k) {
-                val = fmaf(-s_t[r_hi + r][r_hi + k], s_tmp[blk * 8 + k][c], val);
+                val = fmaf(-s_t[r_hi + r][r_hi + k], s_tu.tmp[blk * 8 + k][c], val);
             }
             s_t[r_hi + r][c_lo + c] = val;
         }
         __syncthreads();
 
         // 4c. Bottom-left 16x16 block: T_{HL} = -T_{HH} M_{HL} T_{LL}.
-        {
+        if (tid < 128) {
             const int r0 = tid >> 4;
             const int c = tid & 15;
             float w0 = 0.0f, w1 = 0.0f;
@@ -1969,27 +1991,30 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
                 w0 = fmaf(s_work.mp.m[16 + r0][k], tk, w0);
                 w1 = fmaf(s_work.mp.m[24 + r0][k], tk, w1);
             }
-            s_tmp[r0][c] = w0;
-            s_tmp[r0 + 8][c] = w1;
-            __syncthreads();
+            s_tu.tmp[r0][c] = w0;
+            s_tu.tmp[r0 + 8][c] = w1;
+        }
+        __syncthreads();
+        if (tid < 128) {
+            const int r0 = tid >> 4;
+            const int c = tid & 15;
             float v0 = 0.0f, v1 = 0.0f;
             for (int k = 0; k <= r0; ++k) {
-                v0 = fmaf(-s_t[16 + r0][16 + k], s_tmp[k][c], v0);
+                v0 = fmaf(-s_t[16 + r0][16 + k], s_tu.tmp[k][c], v0);
             }
             for (int k = 0; k <= r0 + 8; ++k) {
-                v1 = fmaf(-s_t[24 + r0][16 + k], s_tmp[k][c], v1);
+                v1 = fmaf(-s_t[24 + r0][16 + k], s_tu.tmp[k][c], v1);
             }
             s_t[16 + r0][c] = v0;
             s_t[24 + r0][c] = v1;
         }
         __syncthreads();
 
-        // 4d. All 128 threads compute U = T * rhs, O = exp(gamma) * QS + P * U, and scale K -> Khat.
-        const float gamma_last = s_gamma[c_len - 1];
-        const float decay_chunk = exp2f(gamma_last * kLog2E);
+        // 4d. All 256 threads compute U = T * rhs, O = exp(gamma) * QS + P * U, and K -> Khat.
+        const float decay_chunk = s_exp_g[c_len - 1];
         {
-            const int r_off = tid >> 4;
-            const int c = tid & 15;
+            const int r_off = tid >> 5;  // 0..7
+            const int c = tid & 31;      // 0..31
 #pragma unroll
             for (int pass = 0; pass < 4; ++pass) {
                 const int r = pass * 8 + r_off;
@@ -1998,13 +2023,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
                     u_val = fmaf(s_t[r][s], s_v[s][c], u_val);
                 }
                 s_y[r][c] = u_val;
-                s_u[r][c] = (r < c_len) ? f32_to_bf16(u_val) : __ushort_as_bfloat16(0u);
+                s_tu.u[r][c] = (r < c_len) ? f32_to_bf16(u_val) : __ushort_as_bfloat16(0u);
             }
         }
         __syncthreads();
         {
-            const int r_off = tid >> 4;
-            const int c = tid & 15;
+            const int r_off = tid >> 5;  // 0..7
+            const int c = tid & 31;      // 0..31
 #pragma unroll
             for (int pass = 0; pass < 4; ++pass) {
                 const int r = pass * 8 + r_off;
@@ -2018,65 +2043,53 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_gdn_prefill_chunk32(
                 }
             }
         }
-        for (int idx = tid; idx < kChunk * kHeadDim; idx += 128) {
-            const int r = idx >> 7;
-            const int d = idx & 127;
+        // Vectorized K -> Khat scaling using precomputed s_exp_tail[r] (zero exp2f in loop).
+        for (int idx = tid; idx < kChunk * 32; idx += 256) {
+            const int r = idx >> 5;
+            const int d0 = (idx & 31) << 2;
             if (r < c_len) {
-                const float sc = exp2f((gamma_last - s_gamma[r]) * kLog2E);
-                s_k[r][d] = f32_to_bf16(bf16_to_f32(s_k[r][d]) * sc);
+                const float sc = s_exp_tail[r];
+                const uint2 kv = *reinterpret_cast<const uint2*>(&s_k[r][d0]);
+                *reinterpret_cast<uint2*>(&s_k[r][d0]) = make_uint2(
+                    pack_bf16x2_f(bf16_lo(kv.x) * sc, bf16_hi(kv.x) * sc),
+                    pack_bf16x2_f(bf16_lo(kv.y) * sc, bf16_hi(kv.y) * sc));
             } else {
-                s_k[r][d] = __ushort_as_bfloat16(0u);
+                *reinterpret_cast<uint2*>(&s_k[r][d0]) = make_uint2(0u, 0u);
             }
         }
 #pragma unroll
-        for (int m = 0; m < 2; ++m) {
-#pragma unroll
-            for (int n = 0; n < 2; ++n) {
-                s_reg[m][n][0] *= decay_chunk;
-                s_reg[m][n][1] *= decay_chunk;
-                s_reg[m][n][2] *= decay_chunk;
-                s_reg[m][n][3] *= decay_chunk;
-            }
+        for (int n = 0; n < 4; ++n) {
+            s_reg[n][0] *= decay_chunk;
+            s_reg[n][1] *= decay_chunk;
+            s_reg[n][2] *= decay_chunk;
+            s_reg[n][3] *= decay_chunk;
         }
         __syncthreads();
 
-        // 5. Update F32 state in registers: S += Khat^T[128, 32] * U[32, 16].
+        // 5. Update F32 state in registers: S[128, 32] += Khat^T[128, 32] * U[32, 32].
+        const int k_row_base = warp * 16;
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
             const int tok_base = kk * 16;
-            uint32_t b_tile[2][2];
+            uint32_t a[4];
+            ldmatrix_x4_trans(a, smem_addr(&s_k[tok_base + ldm_tr_tok][k_row_base + ldm_tr_dim]));
 #pragma unroll
-            for (int n = 0; n < 2; ++n) {
-                ldmatrix_x2_trans(b_tile[n], smem_addr(&s_u[tok_base + (lane & 15)][n * 8]));
-            }
-#pragma unroll
-            for (int m = 0; m < 2; ++m) {
-                const int k_row_base = warp * 32 + m * 16;
-                uint32_t a[4];
-                ldmatrix_x4_trans(
-                    a, smem_addr(&s_k[tok_base + ldm_tr_tok][k_row_base + ldm_tr_dim]));
-#pragma unroll
-                for (int n = 0; n < 2; ++n) {
-                    mma_bf16_m16n8k16(s_reg[m][n], a[0], a[1], a[2], a[3], b_tile[n][0],
-                                      b_tile[n][1]);
-                }
+            for (int n = 0; n < 4; ++n) {
+                uint32_t b[2];
+                ldmatrix_x2_trans(b, smem_addr(&s_tu.u[tok_base + (lane & 15)][n * 8]));
+                mma_bf16_m16n8k16(s_reg[n], a[0], a[1], a[2], a[3], b[0], b[1]);
             }
         }
         __syncthreads();
     }
 
 #pragma unroll
-    for (int m = 0; m < 2; ++m) {
-        const int kr0 = warp * 32 + m * 16 + g;
-        const int kr1 = kr0 + 8;
-#pragma unroll
-        for (int n = 0; n < 2; ++n) {
-            const int vc = v_col_base + n * 8 + 2 * t;
-            s_head[kr0 * kHeadDim + vc] = s_reg[m][n][0];
-            s_head[kr0 * kHeadDim + vc + 1] = s_reg[m][n][1];
-            s_head[kr1 * kHeadDim + vc] = s_reg[m][n][2];
-            s_head[kr1 * kHeadDim + vc + 1] = s_reg[m][n][3];
-        }
+    for (int n = 0; n < 4; ++n) {
+        const int vc = v_col_base + n * 8 + 2 * t;
+        s_head[s_kr0 * kHeadDim + vc] = s_reg[n][0];
+        s_head[s_kr0 * kHeadDim + vc + 1] = s_reg[n][1];
+        s_head[s_kr1 * kHeadDim + vc] = s_reg[n][2];
+        s_head[s_kr1 * kHeadDim + vc + 1] = s_reg[n][3];
     }
 }
 
@@ -3429,7 +3442,7 @@ extern "C" __global__ __launch_bounds__(128) void qwen4_qsa_attention_fp8_staged
 // loop. Both `K[16, 256] x Q[8, 256]^T` and `V^T[256, 16] x P^T[16, 8]` fill 100% of `m16n8k16`.
 // Works for both staged host KV (`num_unique_dev != nullptr`) and direct GPU FP8 KV (`nullptr`).
 // Grid: (rows, num_kv_heads), Block: 128 (4 warps).
-extern "C" __global__ __launch_bounds__(128, 2) void qwen4_qsa_attention_fp8_staged_gqa8(
+extern "C" __global__ __launch_bounds__(128, 4) void qwen4_qsa_attention_fp8_staged_gqa8(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ gate,
     const uint8_t* __restrict__ k_q_buf, const __nv_bfloat16* __restrict__ k_s_buf,
     const uint8_t* __restrict__ v_q_buf, const __nv_bfloat16* __restrict__ v_s_buf,
@@ -3445,7 +3458,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_qsa_attention_fp8_sta
     using siphon_quant::e4m3x2_to_bf16x2;
 
     constexpr int kHeadDim = 256;
-    constexpr float kScale = 0.0625f;  // 1 / sqrt(256)
+    constexpr float kLog2E = 1.4426950408889634f;
+    constexpr float kScaleLog2E = 0.0625f * kLog2E;  // (1 / sqrt(256)) * log2(e)
     const int r = static_cast<int>(blockIdx.x);
     const int kh = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -3592,10 +3606,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_qsa_attention_fp8_sta
         // 2. Online softmax across 16 tokens for heads (2*t, 2*t + 1) using g-stride shuffles.
         const int tok0 = s_kpos[warp][g];
         const int tok1 = s_kpos[warp][g + 8];
-        const float sc0 = tok0 >= 0 ? (s_acc[0] * kScale) : -FLT_MAX;
-        const float sc1 = tok0 >= 0 ? (s_acc[1] * kScale) : -FLT_MAX;
-        const float sc2 = tok1 >= 0 ? (s_acc[2] * kScale) : -FLT_MAX;
-        const float sc3 = tok1 >= 0 ? (s_acc[3] * kScale) : -FLT_MAX;
+        const float sc0 = tok0 >= 0 ? (s_acc[0] * kScaleLog2E) : -FLT_MAX;
+        const float sc1 = tok0 >= 0 ? (s_acc[1] * kScaleLog2E) : -FLT_MAX;
+        const float sc2 = tok1 >= 0 ? (s_acc[2] * kScaleLog2E) : -FLT_MAX;
+        const float sc3 = tok1 >= 0 ? (s_acc[3] * kScaleLog2E) : -FLT_MAX;
 
         float m_tile0 = fmaxf(sc0, sc2);
         float m_tile1 = fmaxf(sc1, sc3);
@@ -3608,8 +3622,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_qsa_attention_fp8_sta
 
         const float m_new0 = fmaxf(m_h[0], m_tile0);
         const float m_new1 = fmaxf(m_h[1], m_tile1);
-        const float alpha0 = (m_h[0] == -FLT_MAX) ? 0.0f : expf(m_h[0] - m_new0);
-        const float alpha1 = (m_h[1] == -FLT_MAX) ? 0.0f : expf(m_h[1] - m_new1);
+        const float alpha0 = (m_h[0] == -FLT_MAX) ? 0.0f : exp2f(m_h[0] - m_new0);
+        const float alpha1 = (m_h[1] == -FLT_MAX) ? 0.0f : exp2f(m_h[1] - m_new1);
 #pragma unroll
         for (int dk = 0; dk < 16; ++dk) {
             o_acc[dk][0] *= alpha0;
@@ -3618,10 +3632,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_qsa_attention_fp8_sta
             o_acc[dk][3] *= alpha1;
         }
 
-        const float p0 = tok0 >= 0 ? expf(sc0 - m_new0) : 0.0f;
-        const float p1 = tok0 >= 0 ? expf(sc1 - m_new1) : 0.0f;
-        const float p2 = tok1 >= 0 ? expf(sc2 - m_new0) : 0.0f;
-        const float p3 = tok1 >= 0 ? expf(sc3 - m_new1) : 0.0f;
+        const float p0 = tok0 >= 0 ? exp2f(sc0 - m_new0) : 0.0f;
+        const float p1 = tok0 >= 0 ? exp2f(sc1 - m_new1) : 0.0f;
+        const float p2 = tok1 >= 0 ? exp2f(sc2 - m_new0) : 0.0f;
+        const float p3 = tok1 >= 0 ? exp2f(sc3 - m_new1) : 0.0f;
 
         float sum_p0 = p0 + p2;
         float sum_p1 = p1 + p3;
@@ -3698,7 +3712,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_qsa_attention_fp8_sta
         float w_sc[4];
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
-            w_sc[w] = (s_merge_l[w] > 0.0f) ? expf(s_merge_m[w] - m_all) : 0.0f;
+            w_sc[w] = (s_merge_l[w] > 0.0f) ? exp2f(s_merge_m[w] - m_all) : 0.0f;
             l_all = fmaf(s_merge_l[w], w_sc[w], l_all);
         }
         const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;

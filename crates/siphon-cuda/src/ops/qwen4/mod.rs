@@ -1196,7 +1196,7 @@ impl Qwen4Ops {
         let a_in = a_in.view();
         let mut core_out = core_out.view_mut();
         let (kernel, grid_mult, block_dim) = if rows >= 32 {
-            (&self.gdn_prefill_chunk32, 8usize, BLOCK_128)
+            (&self.gdn_prefill_chunk32, 4usize, BLOCK_256)
         } else {
             (&self.gdn_recurrence, 4usize, BLOCK_256)
         };
