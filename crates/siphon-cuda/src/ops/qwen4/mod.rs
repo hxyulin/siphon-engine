@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr as _, DevicePtrMut as _,
+    CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr as _, DevicePtrMut as _,
     LaunchConfig, PushKernelArg as _,
 };
 use half::bf16;
@@ -273,6 +273,7 @@ pub struct Qwen4Ops {
     mtp_experts_down_combine_fp8: CudaFunction,
     argmax_bf16: CudaFunction,
     argmax_bf16_rows: CudaFunction,
+    argmax_partials: CudaFunction,
     add_i32: CudaFunction,
     quantize_fp8_rows: CudaFunction,
     scale_f32_to_bf16: CudaFunction,
@@ -423,6 +424,7 @@ impl Qwen4Ops {
             mtp_experts_down_combine_fp8: get("qwen4_mtp_experts_down_combine_fp8")?,
             argmax_bf16: get("qwen4_argmax_bf16")?,
             argmax_bf16_rows: get("qwen4_argmax_bf16_rows")?,
+            argmax_partials: get("qwen4_argmax_partials")?,
             add_i32: get("qwen4_add_i32")?,
             quantize_fp8_rows: get("qwen4_quantize_fp8_rows")?,
             scale_f32_to_bf16: get("qwen4_scale_f32_to_bf16")?,
@@ -777,7 +779,7 @@ impl Qwen4Ops {
 
         let up_cfg = LaunchConfig {
             grid_dim: ((HIDDEN / 16) as u32, 1, 1),
-            block_dim: (128, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
             shared_mem_bytes: 0,
         };
         let mut up_args = KernelArgs::default();
@@ -2304,6 +2306,65 @@ impl Qwen4Ops {
         inter: usize,
         hidden: usize,
     ) -> anyhow::Result<()> {
+        self.experts_nvfp4_with_wait(
+            stream,
+            x,
+            topk_ids,
+            topk_weights,
+            gate_w,
+            gate_s,
+            gate_s2,
+            up_w,
+            up_s,
+            up_s2,
+            down_w,
+            down_s,
+            down_s2,
+            mid,
+            shared_out,
+            shared_gate,
+            out,
+            rows,
+            top_k,
+            inter,
+            hidden,
+            None,
+        )
+    }
+
+    /// ModelOpt NVFP4 routed expert MLP + fused `+ sigmoid(shared_gate) * shared_out`, optionally
+    /// waiting on `shared_ready` right before the down+combine kernel reads `shared_out` so the
+    /// independent shared expert can run concurrently on an auxiliary stream during `gate_up`.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "mirrors the two expert MLP CUDA kernels plus optional side-stream sync event"
+    )]
+    pub fn experts_nvfp4_with_wait(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        topk_ids: &CudaSlice<i32>,
+        topk_weights: &CudaSlice<f32>,
+        gate_w: &CudaSlice<u8>,
+        gate_s: &CudaSlice<u8>,
+        gate_s2: &CudaSlice<f32>,
+        up_w: &CudaSlice<u8>,
+        up_s: &CudaSlice<u8>,
+        up_s2: &CudaSlice<f32>,
+        down_w: &CudaSlice<u8>,
+        down_s: &CudaSlice<u8>,
+        down_s2: &CudaSlice<f32>,
+        mid: &mut CudaSlice<bf16>,
+        shared_out: &impl DeviceIn<bf16>,
+        shared_gate: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        top_k: usize,
+        inter: usize,
+        hidden: usize,
+        shared_ready: Option<&CudaEvent>,
+    ) -> anyhow::Result<()> {
         let x = x.view();
         let shared_out = shared_out.view();
         let shared_gate = shared_gate.view();
@@ -2356,6 +2417,12 @@ impl Qwen4Ops {
             // SAFETY: decode-specialized PDL launches with verified dimensions; no pre-wait global loads.
             unsafe {
                 gu_args.launch_pdl(stream, &self.experts_gate_up_decode, gu_cfg)?;
+            }
+            if let Some(ev) = shared_ready {
+                stream.wait(ev)?;
+            }
+            // SAFETY: `shared_out` is visible after optional `stream.wait(ev)`.
+            unsafe {
                 dn_args.launch_pdl(stream, &self.experts_down_combine_decode, dn_cfg)?;
             }
         } else {
@@ -2385,6 +2452,12 @@ impl Qwen4Ops {
                         block_dim: (BLOCK_128, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
+            }
+            if let Some(ev) = shared_ready {
+                stream.wait(ev)?;
+            }
+            // SAFETY: multi-row launch with verified dimensions.
+            unsafe {
                 stream
                     .launch_builder(&self.experts_down_combine_rows)
                     .arg(&*mid)
@@ -2497,6 +2570,69 @@ impl Qwen4Ops {
         inter: usize,
         hidden: usize,
     ) -> anyhow::Result<()> {
+        self.experts_nvfp4_dedup_with_wait(
+            stream,
+            x,
+            dedup_meta,
+            dedup_count,
+            topk_weights,
+            gate_w,
+            gate_s,
+            gate_s2,
+            up_w,
+            up_s,
+            up_s2,
+            down_w,
+            down_s,
+            down_s2,
+            mid,
+            down_part,
+            shared_out,
+            shared_gate,
+            out,
+            rows,
+            inter,
+            hidden,
+            None,
+        )
+    }
+
+    /// Deduplicated multi-row NVFP4 routed expert MLP with optional `shared_ready` wait right
+    /// before `experts_reduce_shared` reads `shared_out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or any CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the three deduplicated expert MLP CUDA kernels plus optional sync event"
+    )]
+    pub fn experts_nvfp4_dedup_with_wait(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        dedup_meta: &CudaSlice<u32>,
+        dedup_count: &CudaSlice<i32>,
+        topk_weights: &CudaSlice<f32>,
+        gate_w: &CudaSlice<u8>,
+        gate_s: &CudaSlice<u8>,
+        gate_s2: &CudaSlice<f32>,
+        up_w: &CudaSlice<u8>,
+        up_s: &CudaSlice<u8>,
+        up_s2: &CudaSlice<f32>,
+        down_w: &CudaSlice<u8>,
+        down_s: &CudaSlice<u8>,
+        down_s2: &CudaSlice<f32>,
+        mid: &mut CudaSlice<bf16>,
+        down_part: &mut CudaSlice<bf16>,
+        shared_out: &impl DeviceIn<bf16>,
+        shared_gate: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        inter: usize,
+        hidden: usize,
+        shared_ready: Option<&CudaEvent>,
+    ) -> anyhow::Result<()> {
         ensure!(
             (2..=8).contains(&rows) && hidden == 2048 && inter == 512,
             "experts_nvfp4_dedup requires rows in 2..=8, hidden=2048, inter=512"
@@ -2564,6 +2700,12 @@ impl Qwen4Ops {
         unsafe {
             gu_args.launch_pdl(stream, &self.experts_gate_up_dedup, gu_cfg)?;
             dn_args.launch_pdl(stream, &self.experts_down_dedup, dn_cfg)?;
+        }
+        if let Some(ev) = shared_ready {
+            stream.wait(ev)?;
+        }
+        // SAFETY: `shared_out` is visible after optional `stream.wait(ev)`.
+        unsafe {
             red_args.launch_pdl(stream, &self.experts_reduce_shared, red_cfg)?;
         }
         Ok(())
@@ -3082,6 +3224,45 @@ impl Qwen4Ops {
                     block_dim: (1024, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
+        }
+        Ok(())
+    }
+
+    /// PDL reduction of `[rows, stride]` (val, idx) partials from `LinearRows::run_argmax` into
+    /// `out_ids[rows]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn argmax_partials(
+        &self,
+        stream: &Arc<CudaStream>,
+        vals: &impl DeviceIn<f32>,
+        idxs: &impl DeviceIn<i32>,
+        out_ids: &mut impl DeviceOut<u32>,
+        rows: usize,
+        count: usize,
+        stride: usize,
+    ) -> anyhow::Result<()> {
+        let vals = vals.view();
+        let idxs = idxs.view();
+        let mut out_ids = out_ids.view_mut();
+        let mut args = KernelArgs::default();
+        args.ptr(&vals, stream)
+            .ptr(&idxs, stream)
+            .ptr_mut(&mut out_ids, stream)
+            .i32(i32::try_from(rows)?)
+            .i32(i32::try_from(count)?)
+            .i32(i32::try_from(stride)?);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `vals` and `idxs` hold `rows * stride` elements (`count <= stride`), and
+        // `out_ids` has `>= rows` elements.
+        unsafe {
+            args.launch_pdl(stream, &self.argmax_partials, cfg)?;
         }
         Ok(())
     }

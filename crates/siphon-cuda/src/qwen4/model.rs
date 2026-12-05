@@ -10,19 +10,20 @@ use std::{
 
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
-    CudaContext, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _, DevicePtrMut as _,
+    CudaContext, CudaEvent, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _,
+    DevicePtrMut as _,
 };
 use half::bf16;
 use siphon::Qwen4Config;
 
 use crate::{
     DeviceIn, DeviceOut, Gpu,
-    gpu::{Cubins, GraphCache, HostMapped, capture_graph},
+    gpu::{Cubins, GraphCache, HostMapped, capture_graph, sync_event},
     ops::{
         cublaslt::CublasLt,
-        linear::{Gemm, Gemv, Linear, Start},
+        linear::{Gemm, Gemv, Linear, Pace, Prefetch, Start},
         linear_fp8::{Fp8RawGemm, Fp8Rows, LinearFp8},
-        linear_rows::{LinearRows, RowsProduct},
+        linear_rows::{LinearRows, RowsProduct, RowsWeight},
         qwen4::{QsaHostStage, QsaSplitScratch, Qwen4ExpertGroupScratch, Qwen4Ops},
         sample::{Sample, SampleBuffers, Sampling},
     },
@@ -62,6 +63,9 @@ pub const MAX_QWEN4_DRAFT: usize = 4;
 /// Maximum target tokens verified in one speculative round (`MAX_QWEN4_DFLASH2_DRAFT + 1 = 8`,
 /// covering both 4-step bundled MTP and 7-step DFlash 2).
 pub const MAX_QWEN4_VERIFY: usize = MAX_QWEN4_DFLASH2_DRAFT + 1;
+
+/// Maximum concurrent sequences supported by batched decoding (`step_batch`).
+pub const MAX_QWEN4_BATCH: usize = 16;
 
 /// Default speculative MTP draft tokens per round (optimal for 1-layer Qwen 4 MTP).
 pub const DEFAULT_QWEN4_DRAFT: usize = 2;
@@ -497,8 +501,8 @@ struct VerifyRuntime {
     verify_preds: CudaSlice<u32>,
     /// Verify sampled predictions (`[MAX_QWEN4_VERIFY]`).
     verify_sample_out: CudaSlice<i32>,
-    /// Captured CUDA graphs for `W`-token target verify passes, keyed on `(w, sparse)`.
-    verify_graphs: GraphCache<(usize, bool)>,
+    /// Captured CUDA graphs for `W`-token target verify passes, keyed on `(w, sparse, fused_argmax)`.
+    verify_graphs: GraphCache<(usize, bool, bool)>,
     /// Captured CUDA graphs for post-verify state commits (`71` D2D copies), keyed on `slot`.
     commit_graphs: GraphCache<usize>,
     /// Pre-uploaded device pointer table (`6 * num_gdn_layers` u64s) for single-launch batched GDN commit.
@@ -683,6 +687,9 @@ struct Scratch {
     expert_group: Qwen4ExpertGroupScratch,
     // Output logits for the last row (`[vocab_size]`)
     logits: CudaSlice<bf16>,
+    // Fused LM-head tile-argmax partials (`[MAX_QWEN4_BATCH, ceil(vocab_size / 16)]`)
+    argmax_vals: CudaSlice<f32>,
+    argmax_idxs: CudaSlice<i32>,
     sample_out: CudaSlice<i32>,
 }
 
@@ -787,6 +794,10 @@ impl Scratch {
                 h,
             )?,
             logits: stream.alloc_zeros::<bf16>(cfg.vocab_size)?,
+            argmax_vals: stream
+                .alloc_zeros::<f32>(MAX_QWEN4_BATCH * cfg.vocab_size.div_ceil(16))?,
+            argmax_idxs: stream
+                .alloc_zeros::<i32>(MAX_QWEN4_BATCH * cfg.vocab_size.div_ceil(16))?,
             sample_out: stream.alloc_zeros::<i32>(1)?,
         })
     }
@@ -832,6 +843,26 @@ impl<'a> DenseProj<'a> {
             x: x.view(),
             out: out.view_mut(),
         }
+    }
+}
+
+/// Prefetches the leading `bytes` of an underlying [`Prefetch`] buffer into L2.
+struct PrefetchPrefix<'a> {
+    inner: &'a dyn Prefetch,
+    bytes: usize,
+}
+
+impl Prefetch for PrefetchPrefix<'_> {
+    fn device_bytes(&self, stream: &CudaStream) -> (u64, usize) {
+        let (ptr, total) = self.inner.device_bytes(stream);
+        (ptr, total.min(self.bytes))
+    }
+}
+
+fn dense_prefetch(m: &Qwen4DenseMatrix) -> &dyn Prefetch {
+    match m {
+        Qwen4DenseMatrix::Bf16 { w, .. } => w,
+        Qwen4DenseMatrix::Fp8(fp8) => &fp8.q,
     }
 }
 
@@ -1032,6 +1063,60 @@ impl DenseLinear {
         self.linear_fp8.gemm_raw(stream, &mut raw, m, fp8_scratch)
     }
 
+    /// Runs a fused LM-head projection + tile-argmax + partial reduction directly into
+    /// `out_ids[m]` without materializing `[m, vocab]` logits in DRAM. Returns `Ok(true)` if
+    /// the fused path ran, or `Ok(false)` when `lm_head` shape/backend requires the standard
+    /// logits + argmax fallback.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "takes LM-head weight, input, partial buffers, and output token IDs"
+    )]
+    pub(crate) fn lm_head_argmax(
+        &self,
+        stream: &Arc<CudaStream>,
+        ops: &Qwen4Ops,
+        lm_head: &Qwen4DenseMatrix,
+        x: &impl DeviceIn<bf16>,
+        partial_vals: &mut CudaSlice<f32>,
+        partial_idxs: &mut CudaSlice<i32>,
+        out_ids: &mut impl DeviceOut<u32>,
+        m: usize,
+    ) -> anyhow::Result<bool> {
+        if self.cublaslt.is_some() || !(1..=32).contains(&m) || lm_head.k() != 2048 {
+            return Ok(false);
+        }
+        let vocab = lm_head.rows();
+        let weight = match lm_head {
+            Qwen4DenseMatrix::Bf16 { w, .. } => RowsWeight::Bf16(w.slice(..)),
+            Qwen4DenseMatrix::Fp8(f) => RowsWeight::Fp8Raw {
+                values: f.q.slice(..),
+                scales: f.scale.slice(..),
+                rows: f.rows,
+                k: f.k,
+            },
+        };
+        let stride = self.rows.run_argmax(
+            stream,
+            &weight,
+            x,
+            vocab,
+            partial_vals,
+            partial_idxs,
+            m,
+            Start::Early,
+        )?;
+        ops.argmax_partials(
+            stream,
+            partial_vals,
+            partial_idxs,
+            out_ids,
+            m,
+            stride,
+            stride,
+        )?;
+        Ok(true)
+    }
+
     fn as_fp8_raw_gemms<'b>(products: &'b mut [DenseProj<'_>]) -> Vec<Fp8RawGemm<'b>> {
         products
             .iter_mut()
@@ -1178,6 +1263,7 @@ fn run_routed_experts(
     num_experts: usize,
     inter: usize,
     hidden: usize,
+    shared_ready: Option<&CudaEvent>,
 ) -> anyhow::Result<()> {
     match routed {
         Qwen4RoutedExperts::Nvfp4 {
@@ -1192,6 +1278,9 @@ fn run_routed_experts(
             down_s2,
         } => {
             if rows > MAX_QWEN4_VERIFY && inter.is_multiple_of(64) && hidden.is_multiple_of(64) {
+                if let Some(ev) = shared_ready {
+                    stream.wait(ev)?;
+                }
                 ops.experts_nvfp4_grouped(
                     stream,
                     x,
@@ -1218,7 +1307,7 @@ fn run_routed_experts(
                     hidden,
                 )
             } else {
-                ops.experts_nvfp4(
+                ops.experts_nvfp4_with_wait(
                     stream,
                     x,
                     topk_ids,
@@ -1240,6 +1329,7 @@ fn run_routed_experts(
                     top_k,
                     inter,
                     hidden,
+                    shared_ready,
                 )
             }
         }
@@ -1251,6 +1341,9 @@ fn run_routed_experts(
             down_w,
             down_s,
         } => {
+            if let Some(ev) = shared_ready {
+                stream.wait(ev)?;
+            }
             if rows > MAX_QWEN4_VERIFY && inter.is_multiple_of(64) && hidden.is_multiple_of(64) {
                 ops.experts_fp8_b128_grouped(
                     stream,
@@ -1297,22 +1390,27 @@ fn run_routed_experts(
                 )
             }
         }
-        Qwen4RoutedExperts::Bf16 { gate_up_w, down_w } => ops.experts_bf16(
-            stream,
-            x,
-            topk_ids,
-            topk_weights,
-            gate_up_w,
-            down_w,
-            mid,
-            shared_out,
-            shared_gate,
-            out,
-            rows,
-            top_k,
-            inter,
-            hidden,
-        ),
+        Qwen4RoutedExperts::Bf16 { gate_up_w, down_w } => {
+            if let Some(ev) = shared_ready {
+                stream.wait(ev)?;
+            }
+            ops.experts_bf16(
+                stream,
+                x,
+                topk_ids,
+                topk_weights,
+                gate_up_w,
+                down_w,
+                mid,
+                shared_out,
+                shared_gate,
+                out,
+                rows,
+                top_k,
+                inter,
+                hidden,
+            )
+        }
     }
 }
 
@@ -1437,6 +1535,9 @@ fn read_f32_le_slice(reader: &mut impl Read, dst: &mut [f32]) -> anyhow::Result<
 /// DFlash 2 speculative drafter).
 pub struct Qwen4Model {
     stream: Arc<CudaStream>,
+    aux_stream: Arc<CudaStream>,
+    fork_event: CudaEvent,
+    join_event: CudaEvent,
     config: Qwen4Config,
     weights: Qwen4Weights,
     linear: DenseLinear,
@@ -1455,7 +1556,7 @@ pub struct Qwen4Model {
     kv_mode: Qwen4KvMode,
     capacity: usize,
     pos: usize,
-    decode_graphs: GraphCache<bool>,
+    decode_graphs: GraphCache<(bool, bool)>,
 }
 
 impl std::fmt::Debug for Qwen4Model {
@@ -1491,6 +1592,10 @@ impl Qwen4Model {
     /// # Errors
     ///
     /// Returns an error if CUDA kernels fail to load or device/host allocations fail.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "initializes CUDA streams, ops, layer caches, scratch buffers, and optional MTP runtime"
+    )]
     pub fn new_with_kv(
         gpu: &Gpu,
         config: Qwen4Config,
@@ -1500,6 +1605,9 @@ impl Qwen4Model {
     ) -> anyhow::Result<Self> {
         ensure!(capacity > 0, "capacity must be positive");
         let stream = Arc::clone(gpu.stream());
+        let aux_stream = gpu.context().new_stream()?;
+        let fork_event = sync_event(&stream)?;
+        let join_event = sync_event(&aux_stream)?;
         let cubins = Cubins::default();
         let linear = DenseLinear::load_with(gpu.context(), &stream, &cubins)?;
         let ops = Qwen4Ops::load_with(gpu.context(), &cubins)?;
@@ -1584,6 +1692,9 @@ impl Qwen4Model {
 
         Ok(Self {
             stream,
+            aux_stream,
+            fork_event,
+            join_event,
             config,
             weights,
             linear,
@@ -1811,7 +1922,7 @@ impl Qwen4Model {
             self.stream
                 .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
             let run_select = (self.pos + slice.len()) > self.config.indexer_budget;
-            self.forward_chunk(slice.len(), is_last, run_select)?;
+            self.forward_chunk(slice.len(), is_last, run_select, false)?;
 
             // Keep host mirror of PLE's 2-token history updated.
             for &t in slice {
@@ -1930,10 +2041,10 @@ impl Qwen4Model {
     ///
     /// Returns an error if sequence capacity is exceeded or any CUDA kernel fails.
     pub fn step_sampled(&mut self, token: u32, sampling: Sampling) -> anyhow::Result<u32> {
-        let greedy = self.step(token)?;
         if sampling.is_greedy() {
-            return Ok(greedy);
+            return self.step(token);
         }
+        let _ = self.step_internal(token, false)?;
         self.draw_from_logits(sampling, self.pos.saturating_sub(1))
     }
 
@@ -1963,6 +2074,10 @@ impl Qwen4Model {
     ///
     /// Returns an error if sequence capacity is exceeded or graph capture/launch fails.
     pub fn step(&mut self, token: u32) -> anyhow::Result<u32> {
+        self.step_internal(token, true)
+    }
+
+    fn step_internal(&mut self, token: u32, fused_argmax: bool) -> anyhow::Result<u32> {
         ensure!(
             self.pos < self.capacity,
             "sequence position {} reached capacity {}",
@@ -1977,18 +2092,22 @@ impl Qwen4Model {
         self.stream
             .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
 
-        if !self.decode_graphs.contains_key(&sparse) {
-            let label = if sparse {
-                "qwen4_decode_sparse"
-            } else {
-                "qwen4_decode_dense"
+        let gkey = (sparse, fused_argmax);
+        if !self.decode_graphs.contains_key(&gkey) {
+            let label = match gkey {
+                (true, true) => "qwen4_decode_sparse_argmax",
+                (false, true) => "qwen4_decode_dense_argmax",
+                (true, false) => "qwen4_decode_sparse_logits",
+                (false, false) => "qwen4_decode_dense_logits",
             };
             let stream = Arc::clone(&self.stream);
-            let graph = capture_graph(&stream, label, || self.forward_chunk(1, true, sparse))
-                .with_context(|| format!("capturing {label}"))?;
-            self.decode_graphs.insert(sparse, graph);
+            let graph = capture_graph(&stream, label, || {
+                self.forward_chunk(1, true, sparse, fused_argmax)
+            })
+            .with_context(|| format!("capturing {label}"))?;
+            self.decode_graphs.insert(gkey, graph);
         }
-        self.decode_graphs.launch(&sparse)?;
+        self.decode_graphs.launch(&gkey)?;
 
         self.ple_hist_host = [self.ple_hist_host[1], i64::from(token)];
         if self.mtp.is_some() {
@@ -2158,7 +2277,8 @@ impl Qwen4Model {
             .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
 
         let sparse_verify = (old_pos + w) > self.config.indexer_budget;
-        let vkey = (w, sparse_verify);
+        let fused_argmax = sampling.is_greedy();
+        let vkey = (w, sparse_verify, fused_argmax);
         let need_vcapture = !self
             .verify
             .as_ref()
@@ -2166,10 +2286,12 @@ impl Qwen4Model {
             .verify_graphs
             .contains_key(&vkey);
         if need_vcapture {
-            let label = format!("qwen4_verify_w{w}_{sparse_verify}");
+            let label = format!("qwen4_verify_w{w}_{sparse_verify}_{fused_argmax}");
             let stream = Arc::clone(&self.stream);
-            let graph = capture_graph(&stream, &label, || self.forward_verify(w, sparse_verify))
-                .with_context(|| format!("capturing {label}"))?;
+            let graph = capture_graph(&stream, &label, || {
+                self.forward_verify(w, sparse_verify, fused_argmax)
+            })
+            .with_context(|| format!("capturing {label}"))?;
             self.verify
                 .as_mut()
                 .expect("verify runtime present")
@@ -2339,7 +2461,8 @@ impl Qwen4Model {
         }
 
         let sparse_verify = (old_pos + w) > self.config.indexer_budget;
-        let vkey = (w, sparse_verify);
+        let fused_argmax = sampling.is_greedy();
+        let vkey = (w, sparse_verify, fused_argmax);
         let need_vcapture = !self
             .verify
             .as_ref()
@@ -2347,10 +2470,12 @@ impl Qwen4Model {
             .verify_graphs
             .contains_key(&vkey);
         if need_vcapture {
-            let label = format!("qwen4_verify_w{w}_{sparse_verify}");
+            let label = format!("qwen4_verify_w{w}_{sparse_verify}_{fused_argmax}");
             let stream = Arc::clone(&self.stream);
-            let graph = capture_graph(&stream, &label, || self.forward_verify(w, sparse_verify))
-                .with_context(|| format!("capturing {label}"))?;
+            let graph = capture_graph(&stream, &label, || {
+                self.forward_verify(w, sparse_verify, fused_argmax)
+            })
+            .with_context(|| format!("capturing {label}"))?;
             self.verify
                 .as_mut()
                 .expect("verify runtime present")
@@ -2701,7 +2826,7 @@ impl Qwen4Model {
             self.stream
                 .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
             let run_select = (self.pos + rows) > self.config.indexer_budget;
-            self.forward_chunk(rows, false, run_select)?;
+            self.forward_chunk(rows, false, run_select, false)?;
 
             for &t in in_slice {
                 self.ple_hist_host = [self.ple_hist_host[1], i64::from(t)];
@@ -3265,23 +3390,35 @@ impl Qwen4Model {
             )?;
             let last_start = (rows - 1) * h;
             let last_hidden = self.scratch.mixed.slice(last_start..last_start + h);
-            self.linear.run(
+            let did_fused = self.linear.lm_head_argmax(
                 &self.stream,
                 &self.ops,
-                &mut [DenseProj::new(
-                    &self.weights.lm_head,
-                    &last_hidden,
-                    &mut self.scratch.logits,
-                )],
-                1,
-                &mut self.fp8_scratch,
-            )?;
-            self.ops.argmax_bf16(
-                &self.stream,
-                &self.scratch.logits,
+                &self.weights.lm_head,
+                &last_hidden,
+                &mut self.scratch.argmax_vals,
+                &mut self.scratch.argmax_idxs,
                 &mut self.scratch.next_token,
-                cfg.vocab_size,
+                1,
             )?;
+            if !did_fused {
+                self.linear.run(
+                    &self.stream,
+                    &self.ops,
+                    &mut [DenseProj::new(
+                        &self.weights.lm_head,
+                        &last_hidden,
+                        &mut self.scratch.logits,
+                    )],
+                    1,
+                    &mut self.fp8_scratch,
+                )?;
+                self.ops.argmax_bf16(
+                    &self.stream,
+                    &self.scratch.logits,
+                    &mut self.scratch.next_token,
+                    cfg.vocab_size,
+                )?;
+            }
         }
 
         Ok(())
@@ -3586,7 +3723,12 @@ impl Qwen4Model {
         clippy::too_many_lines,
         reason = "single-pass verify layer sequence keeps CUDA graph capture order explicit"
     )]
-    fn forward_verify(&mut self, rows: usize, run_select: bool) -> anyhow::Result<()> {
+    fn forward_verify(
+        &mut self,
+        rows: usize,
+        run_select: bool,
+        fused_argmax: bool,
+    ) -> anyhow::Result<()> {
         let cfg = &self.config;
         let h = cfg.hidden_size;
         let hc_h = cfg.hc_hidden_size();
@@ -3623,6 +3765,9 @@ impl Qwen4Model {
         let mut gdn_idx = 0usize;
         let mut qsa_idx = 0usize;
         let mut hyper_normed_ready = false;
+        let mut prefetch_active = false;
+        let prefetch_rate: f32 = if rows == 1 { 1.0 } else { 0.8 };
+        let enable_prefetch = !cfg!(sm89) && (1..=8).contains(&rows);
         for l in 0..cfg.num_hidden_layers {
             let lw = &self.weights.layers[l];
 
@@ -3724,12 +3869,13 @@ impl Qwen4Model {
 
             match (&lw.attn, &mut self.layers[l]) {
                 (Qwen4AttnWeights::Linear(gdn), LayerState::Linear(st)) => {
-                    {
+                    let gdn_ab_forked = {
                         let x = self.scratch.mixed.slice(..rows * h);
                         let mut qkv_out = self.scratch.qkv.slice_mut(..rows * conv_dim);
                         let mut z_out = self.scratch.z_or_q.slice_mut(..rows * v_dim);
                         let mut b_out = self.scratch.b_in.slice_mut(..rows * nv);
                         let mut a_out = self.scratch.a_in.slice_mut(..rows * nv);
+                        let mut gdn_ab_forked = false;
                         if let (Some(qkv_bf), Some(z_bf)) =
                             (gdn.in_proj_qkv.as_bf16(), gdn.in_proj_z.as_bf16())
                         {
@@ -3744,6 +3890,23 @@ impl Qwen4Model {
                                 rows,
                             )?;
                         } else {
+                            if (1..=8).contains(&rows) && h == 2048 {
+                                self.fork_event.record(&self.stream)?;
+                                self.aux_stream.wait(&self.fork_event)?;
+                                self.ops.small_bf16_k2048_rows(
+                                    &self.aux_stream,
+                                    &gdn.in_proj_b,
+                                    &gdn.in_proj_a,
+                                    &x,
+                                    &mut b_out,
+                                    &mut a_out,
+                                    rows,
+                                    nv,
+                                    nv,
+                                )?;
+                                self.join_event.record(&self.aux_stream)?;
+                                gdn_ab_forked = true;
+                            }
                             self.linear.run(
                                 &self.stream,
                                 &self.ops,
@@ -3754,19 +3917,7 @@ impl Qwen4Model {
                                 rows,
                                 &mut self.fp8_scratch,
                             )?;
-                            if (1..=8).contains(&rows) && h == 2048 {
-                                self.ops.small_bf16_k2048_rows(
-                                    &self.stream,
-                                    &gdn.in_proj_b,
-                                    &gdn.in_proj_a,
-                                    &x,
-                                    &mut b_out,
-                                    &mut a_out,
-                                    rows,
-                                    nv,
-                                    nv,
-                                )?;
-                            } else {
+                            if !gdn_ab_forked {
                                 self.linear.gemm_bf16(
                                     &self.stream,
                                     &mut [
@@ -3777,6 +3928,23 @@ impl Qwen4Model {
                                 )?;
                             }
                         }
+                        gdn_ab_forked
+                    };
+
+                    if enable_prefetch {
+                        if prefetch_active {
+                            self.linear.linear.join_prefetch(&self.stream)?;
+                        }
+                        self.linear.linear.prefetch(
+                            &self.stream,
+                            &[
+                                dense_prefetch(&gdn.out_proj),
+                                dense_prefetch(&lw.mlp_hc.input_mix_down),
+                                dense_prefetch(&lw.mlp_hc.input_mix_up),
+                            ],
+                            Pace::Rate(prefetch_rate),
+                        )?;
+                        prefetch_active = true;
                     }
 
                     self.ops.gdn_conv1d_silu_verify(
@@ -3789,6 +3957,9 @@ impl Qwen4Model {
                         rows,
                         conv_dim,
                     )?;
+                    if gdn_ab_forked {
+                        self.stream.wait(&self.join_event)?;
+                    }
                     self.ops.gdn_recurrence_verify_record(
                         &self.stream,
                         &self.scratch.conv_qkv.slice(..rows * conv_dim),
@@ -3850,6 +4021,46 @@ impl Qwen4Model {
                         )?;
                     }
 
+                    if enable_prefetch {
+                        if prefetch_active {
+                            self.linear.linear.join_prefetch(&self.stream)?;
+                        }
+                        self.linear.linear.prefetch(
+                            &self.stream,
+                            &[
+                                dense_prefetch(&qsa.o_proj),
+                                dense_prefetch(&lw.mlp_hc.input_mix_down),
+                                dense_prefetch(&lw.mlp_hc.input_mix_up),
+                            ],
+                            Pace::Rate(prefetch_rate),
+                        )?;
+                        prefetch_active = true;
+                    }
+                    let qsa_forked = (1..=8).contains(&rows);
+                    if qsa_forked {
+                        self.fork_event.record(&self.stream)?;
+                        self.aux_stream.wait(&self.fork_event)?;
+                        self.ops.qsa_indexer_verify(
+                            &self.aux_stream,
+                            &self.scratch.idx_qk.slice(..rows * idx_dim),
+                            &qsa.idx_q_norm,
+                            &qsa.idx_k_norm,
+                            &mut self.scratch.q_idx,
+                            &st.idx_tail,
+                            &mut verify.qsa_idx_tail_hist[qsa_idx],
+                            &mut st.k_comp_cache,
+                            &mut self.scratch.selected_groups,
+                            &mut self.scratch.idx_scores,
+                            &self.scratch.pos_dev,
+                            rows,
+                            group_budget,
+                            self.scratch.max_groups,
+                            eps,
+                            rope_theta,
+                            run_select,
+                        )?;
+                        self.join_event.record(&self.aux_stream)?;
+                    }
                     st.kv.prep_kv(
                         &self.ops,
                         &self.stream,
@@ -3867,25 +4078,29 @@ impl Qwen4Model {
                         eps,
                         rope_theta,
                     )?;
-                    self.ops.qsa_indexer_verify(
-                        &self.stream,
-                        &self.scratch.idx_qk.slice(..rows * idx_dim),
-                        &qsa.idx_q_norm,
-                        &qsa.idx_k_norm,
-                        &mut self.scratch.q_idx,
-                        &st.idx_tail,
-                        &mut verify.qsa_idx_tail_hist[qsa_idx],
-                        &mut st.k_comp_cache,
-                        &mut self.scratch.selected_groups,
-                        &mut self.scratch.idx_scores,
-                        &self.scratch.pos_dev,
-                        rows,
-                        group_budget,
-                        self.scratch.max_groups,
-                        eps,
-                        rope_theta,
-                        run_select,
-                    )?;
+                    if qsa_forked {
+                        self.stream.wait(&self.join_event)?;
+                    } else {
+                        self.ops.qsa_indexer_verify(
+                            &self.stream,
+                            &self.scratch.idx_qk.slice(..rows * idx_dim),
+                            &qsa.idx_q_norm,
+                            &qsa.idx_k_norm,
+                            &mut self.scratch.q_idx,
+                            &st.idx_tail,
+                            &mut verify.qsa_idx_tail_hist[qsa_idx],
+                            &mut st.k_comp_cache,
+                            &mut self.scratch.selected_groups,
+                            &mut self.scratch.idx_scores,
+                            &self.scratch.pos_dev,
+                            rows,
+                            group_budget,
+                            self.scratch.max_groups,
+                            eps,
+                            rope_theta,
+                            run_select,
+                        )?;
+                    }
                     qsa_idx += 1;
 
                     st.kv.attention(
@@ -3960,6 +4175,64 @@ impl Qwen4Model {
                 rows,
                 true,
             )?;
+            if enable_prefetch {
+                if prefetch_active {
+                    self.linear.linear.join_prefetch(&self.stream)?;
+                }
+                if l + 1 < cfg.num_hidden_layers {
+                    let next_lw = &self.weights.layers[l + 1];
+                    if rows == 1 {
+                        match &next_lw.attn {
+                            Qwen4AttnWeights::Linear(g) => {
+                                self.linear.linear.prefetch(
+                                    &self.stream,
+                                    &[
+                                        dense_prefetch(&next_lw.attn_hc.input_mix_down),
+                                        dense_prefetch(&next_lw.attn_hc.input_mix_up),
+                                        dense_prefetch(&g.in_proj_qkv),
+                                    ],
+                                    Pace::Rate(prefetch_rate * 0.85),
+                                )?;
+                            }
+                            Qwen4AttnWeights::Full(q) => {
+                                self.linear.linear.prefetch(
+                                    &self.stream,
+                                    &[
+                                        dense_prefetch(&next_lw.attn_hc.input_mix_down),
+                                        dense_prefetch(&next_lw.attn_hc.input_mix_up),
+                                        dense_prefetch(&q.q_proj),
+                                    ],
+                                    Pace::Rate(prefetch_rate * 0.85),
+                                )?;
+                            }
+                        }
+                    } else {
+                        self.linear.linear.prefetch(
+                            &self.stream,
+                            &[
+                                dense_prefetch(&next_lw.attn_hc.input_mix_down),
+                                dense_prefetch(&next_lw.attn_hc.input_mix_up),
+                            ],
+                            Pace::Rate(prefetch_rate * 0.75),
+                        )?;
+                    }
+                } else {
+                    let lm_prefix = PrefetchPrefix {
+                        inner: dense_prefetch(&self.weights.lm_head),
+                        bytes: 24 << 20,
+                    };
+                    self.linear.linear.prefetch(
+                        &self.stream,
+                        &[
+                            dense_prefetch(&self.weights.final_hc.input_mix_down),
+                            dense_prefetch(&self.weights.final_hc.input_mix_up),
+                            &lm_prefix,
+                        ],
+                        Pace::Rate(prefetch_rate),
+                    )?;
+                }
+                prefetch_active = true;
+            }
 
             let moe = &lw.moe;
             let use_nvfp4_dedup = matches!(moe.routed, Qwen4RoutedExperts::Nvfp4 { .. })
@@ -3969,6 +4242,7 @@ impl Qwen4Model {
                 && cfg.moe_intermediate_size == 512
                 && h == 2048;
             let mut fused_shared_swiglu = false;
+            let mut shared_forked = false;
             let mut did_router = false;
             {
                 let x = self.scratch.mixed.slice(..rows * h);
@@ -3992,6 +4266,93 @@ impl Qwen4Model {
                         ],
                         rows,
                     )?;
+                } else if let (
+                    Qwen4DenseMatrix::Fp8(sg_f),
+                    Qwen4DenseMatrix::Fp8(su_f),
+                    Qwen4DenseMatrix::Fp8(sd_f),
+                ) = (
+                    &moe.shared_gate_proj,
+                    &moe.shared_up_proj,
+                    &moe.shared_down_proj,
+                ) && (1..=8).contains(&rows)
+                    && h == 2048
+                    && s_inter == 512
+                {
+                    // Fork the independent FP8 shared expert (`gate_up_swiglu` + `down`) onto
+                    // `aux_stream` so it executes concurrently with `router_proj` + `moe_router`
+                    // + routed `experts_gate_up` (+ `experts_down_dedup` in T=8).
+                    self.fork_event.record(&self.stream)?;
+                    self.aux_stream.wait(&self.fork_event)?;
+                    {
+                        let mut sh_act = self.scratch.shared_act.slice_mut(..rows * s_inter);
+                        self.ops.shared_gate_up_swiglu_fp8_rows(
+                            &self.aux_stream,
+                            &sg_f.q,
+                            &sg_f.scale,
+                            &su_f.q,
+                            &su_f.scale,
+                            &x,
+                            &mut sh_act,
+                            rows,
+                            s_inter,
+                        )?;
+                    }
+                    {
+                        let x_sd = self.scratch.shared_act.slice(..rows * s_inter);
+                        let mut out_sd = self.scratch.shared_out.slice_mut(..rows * h);
+                        let seg = [(
+                            sd_f.q.device_ptr(&self.aux_stream).0,
+                            sd_f.scale.device_ptr(&self.aux_stream).0,
+                            out_sd.device_ptr_mut(&self.aux_stream).0,
+                            h,
+                        )];
+                        self.ops.linear_fp8_warp_rows(
+                            &self.aux_stream,
+                            &seg,
+                            x_sd.device_ptr(&self.aux_stream).0,
+                            rows,
+                            s_inter,
+                        )?;
+                    }
+                    self.join_event.record(&self.aux_stream)?;
+                    shared_forked = true;
+                    fused_shared_swiglu = true;
+
+                    self.ops.small_bf16_k2048_rows(
+                        &self.stream,
+                        &moe.gate,
+                        &moe.shared_expert_gate,
+                        &x,
+                        &mut router_out,
+                        &mut scalar_gate_out,
+                        rows,
+                        cfg.num_experts,
+                        1,
+                    )?;
+                    if use_nvfp4_dedup {
+                        self.ops.moe_router_dedup_256(
+                            &self.stream,
+                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                            &mut self.scratch.topk_ids,
+                            &mut self.scratch.topk_weights,
+                            &mut self.scratch.moe_dedup_meta,
+                            &mut self.scratch.moe_dedup_count,
+                            rows,
+                            cfg.norm_topk_prob,
+                        )?;
+                    } else {
+                        self.ops.moe_router(
+                            &self.stream,
+                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                            &mut self.scratch.topk_ids,
+                            &mut self.scratch.topk_weights,
+                            rows,
+                            cfg.num_experts,
+                            cfg.num_experts_per_tok,
+                            cfg.norm_topk_prob,
+                        )?;
+                    }
+                    did_router = true;
                 } else {
                     if (1..=8).contains(&rows) && h == 2048 {
                         self.ops.small_bf16_k2048_rows(
@@ -4015,9 +4376,6 @@ impl Qwen4Model {
                             rows,
                         )?;
                     }
-                    // Launch the 1-CTA router right after `small_bf16_k2048_rows` so
-                    // `shared_gate_up_swiglu_fp8_rows` (which only depends on `x`) overlaps it via
-                    // PDL, and `shared_down` immediately follows `shared_gate_up_swiglu` via PDL.
                     if use_nvfp4_dedup {
                         self.ops.moe_router_dedup_256(
                             &self.stream,
@@ -4108,7 +4466,7 @@ impl Qwen4Model {
                     rows * s_inter,
                 )?;
             }
-            {
+            if !shared_forked {
                 let x_sd = self.scratch.shared_act.slice(..rows * s_inter);
                 let mut out_sd = self.scratch.shared_out.slice_mut(..rows * h);
                 self.linear.run(
@@ -4119,11 +4477,15 @@ impl Qwen4Model {
                     &mut self.fp8_scratch,
                 )?;
             }
+            let mut shared_ready = shared_forked.then_some(&self.join_event);
             if let Some(edit) = self
                 .abliteration
                 .as_ref()
                 .and_then(|a| a.layers[l].mlp_shared_only.as_ref())
             {
+                if let Some(ev) = shared_ready.take() {
+                    self.stream.wait(ev)?;
+                }
                 self.ops.project_out_basis(
                     &self.stream,
                     &mut self.scratch.shared_out.slice_mut(..rows * h),
@@ -4147,7 +4509,7 @@ impl Qwen4Model {
                     down_s2,
                 } = &moe.routed
             {
-                self.ops.experts_nvfp4_dedup(
+                self.ops.experts_nvfp4_dedup_with_wait(
                     &self.stream,
                     &self.scratch.mixed.slice(..rows * h),
                     &self.scratch.moe_dedup_meta,
@@ -4170,6 +4532,7 @@ impl Qwen4Model {
                     rows,
                     cfg.moe_intermediate_size,
                     h,
+                    shared_ready,
                 )?;
             } else {
                 run_routed_experts(
@@ -4189,6 +4552,7 @@ impl Qwen4Model {
                     cfg.num_experts,
                     cfg.moe_intermediate_size,
                     h,
+                    shared_ready,
                 )?;
             }
             if let Some(edit) = self
@@ -4258,6 +4622,9 @@ impl Qwen4Model {
                 )?;
             }
         }
+        if prefetch_active {
+            self.linear.linear.join_prefetch(&self.stream)?;
+        }
 
         // Save pre-mixer 4-stream hidden states for MTP sync after acceptance.
         if let Some(mtp) = &mut self.mtp {
@@ -4279,28 +4646,46 @@ impl Qwen4Model {
             rows,
             hyper_normed_ready,
         )?;
-        {
+        let did_fused = if fused_argmax {
             let hidden_all = self.scratch.mixed.slice(..rows * h);
-            let mut logits_all = verify.verify_logits.slice_mut(..rows * cfg.vocab_size);
-            self.linear.run(
+            let mut preds = verify.verify_preds.slice_mut(..rows);
+            self.linear.lm_head_argmax(
                 &self.stream,
                 &self.ops,
-                &mut [DenseProj::new(
-                    &self.weights.lm_head,
-                    &hidden_all,
-                    &mut logits_all,
-                )],
+                &self.weights.lm_head,
+                &hidden_all,
+                &mut self.scratch.argmax_vals,
+                &mut self.scratch.argmax_idxs,
+                &mut preds,
                 rows,
-                &mut self.fp8_scratch,
+            )?
+        } else {
+            false
+        };
+        if !did_fused {
+            {
+                let hidden_all = self.scratch.mixed.slice(..rows * h);
+                let mut logits_all = verify.verify_logits.slice_mut(..rows * cfg.vocab_size);
+                self.linear.run(
+                    &self.stream,
+                    &self.ops,
+                    &mut [DenseProj::new(
+                        &self.weights.lm_head,
+                        &hidden_all,
+                        &mut logits_all,
+                    )],
+                    rows,
+                    &mut self.fp8_scratch,
+                )?;
+            }
+            self.ops.argmax_bf16_rows(
+                &self.stream,
+                &verify.verify_logits.slice(..rows * cfg.vocab_size),
+                &mut verify.verify_preds.slice_mut(..rows),
+                rows,
+                cfg.vocab_size,
             )?;
         }
-        self.ops.argmax_bf16_rows(
-            &self.stream,
-            &verify.verify_logits.slice(..rows * cfg.vocab_size),
-            &mut verify.verify_preds.slice_mut(..rows),
-            rows,
-            cfg.vocab_size,
-        )?;
         Ok(())
     }
 
@@ -4313,6 +4698,7 @@ impl Qwen4Model {
         rows: usize,
         compute_logits: bool,
         run_select: bool,
+        fused_argmax: bool,
     ) -> anyhow::Result<()> {
         let cfg = &self.config;
         let h = cfg.hidden_size;
@@ -4346,6 +4732,9 @@ impl Qwen4Model {
 
         // 2. 40 decoder layers.
         let mut hyper_normed_ready = false;
+        let mut prefetch_active = false;
+        let prefetch_rate: f32 = if rows == 1 { 1.0 } else { 0.8 };
+        let enable_prefetch = !cfg!(sm89) && (1..=8).contains(&rows);
         for l in 0..cfg.num_hidden_layers {
             let lw = &self.weights.layers[l];
 
@@ -4449,12 +4838,13 @@ impl Qwen4Model {
             // Attention block: Gated DeltaNet or Qwen Sparse Attention.
             match (&lw.attn, &mut self.layers[l]) {
                 (Qwen4AttnWeights::Linear(gdn), LayerState::Linear(st)) => {
-                    {
+                    let gdn_ab_forked = {
                         let x = self.scratch.mixed.slice(..rows * h);
                         let mut qkv_out = self.scratch.qkv.slice_mut(..rows * conv_dim);
                         let mut z_out = self.scratch.z_or_q.slice_mut(..rows * v_dim);
                         let mut b_out = self.scratch.b_in.slice_mut(..rows * nv);
                         let mut a_out = self.scratch.a_in.slice_mut(..rows * nv);
+                        let mut gdn_ab_forked = false;
                         if let (Some(qkv_bf), Some(z_bf)) =
                             (gdn.in_proj_qkv.as_bf16(), gdn.in_proj_z.as_bf16())
                         {
@@ -4469,6 +4859,23 @@ impl Qwen4Model {
                                 rows,
                             )?;
                         } else {
+                            if (1..=8).contains(&rows) && h == 2048 {
+                                self.fork_event.record(&self.stream)?;
+                                self.aux_stream.wait(&self.fork_event)?;
+                                self.ops.small_bf16_k2048_rows(
+                                    &self.aux_stream,
+                                    &gdn.in_proj_b,
+                                    &gdn.in_proj_a,
+                                    &x,
+                                    &mut b_out,
+                                    &mut a_out,
+                                    rows,
+                                    nv,
+                                    nv,
+                                )?;
+                                self.join_event.record(&self.aux_stream)?;
+                                gdn_ab_forked = true;
+                            }
                             self.linear.run(
                                 &self.stream,
                                 &self.ops,
@@ -4479,19 +4886,7 @@ impl Qwen4Model {
                                 rows,
                                 &mut self.fp8_scratch,
                             )?;
-                            if (1..=8).contains(&rows) && h == 2048 {
-                                self.ops.small_bf16_k2048_rows(
-                                    &self.stream,
-                                    &gdn.in_proj_b,
-                                    &gdn.in_proj_a,
-                                    &x,
-                                    &mut b_out,
-                                    &mut a_out,
-                                    rows,
-                                    nv,
-                                    nv,
-                                )?;
-                            } else {
+                            if !gdn_ab_forked {
                                 self.linear.gemm_bf16(
                                     &self.stream,
                                     &mut [
@@ -4502,6 +4897,23 @@ impl Qwen4Model {
                                 )?;
                             }
                         }
+                        gdn_ab_forked
+                    };
+
+                    if enable_prefetch {
+                        if prefetch_active {
+                            self.linear.linear.join_prefetch(&self.stream)?;
+                        }
+                        self.linear.linear.prefetch(
+                            &self.stream,
+                            &[
+                                dense_prefetch(&gdn.out_proj),
+                                dense_prefetch(&lw.mlp_hc.input_mix_down),
+                                dense_prefetch(&lw.mlp_hc.input_mix_up),
+                            ],
+                            Pace::Rate(prefetch_rate),
+                        )?;
+                        prefetch_active = true;
                     }
 
                     self.ops.gdn_conv1d_silu(
@@ -4513,6 +4925,9 @@ impl Qwen4Model {
                         rows,
                         conv_dim,
                     )?;
+                    if gdn_ab_forked {
+                        self.stream.wait(&self.join_event)?;
+                    }
                     self.ops.gdn_recurrence(
                         &self.stream,
                         &self.scratch.conv_qkv.slice(..rows * conv_dim),
@@ -4569,6 +4984,50 @@ impl Qwen4Model {
                         )?;
                     }
 
+                    if enable_prefetch {
+                        if prefetch_active {
+                            self.linear.linear.join_prefetch(&self.stream)?;
+                        }
+                        self.linear.linear.prefetch(
+                            &self.stream,
+                            &[
+                                dense_prefetch(&qsa.o_proj),
+                                dense_prefetch(&lw.mlp_hc.input_mix_down),
+                                dense_prefetch(&lw.mlp_hc.input_mix_up),
+                            ],
+                            Pace::Rate(prefetch_rate),
+                        )?;
+                        prefetch_active = true;
+                    }
+                    let score_groups = if rows > 8 {
+                        ((self.pos + rows) / 4).clamp(1, self.scratch.max_groups)
+                    } else {
+                        self.scratch.max_groups
+                    };
+                    let qsa_forked = (1..=8).contains(&rows);
+                    if qsa_forked {
+                        self.fork_event.record(&self.stream)?;
+                        self.aux_stream.wait(&self.fork_event)?;
+                        self.ops.qsa_indexer(
+                            &self.aux_stream,
+                            &self.scratch.idx_qk.slice(..rows * idx_dim),
+                            &qsa.idx_q_norm,
+                            &qsa.idx_k_norm,
+                            &mut self.scratch.q_idx,
+                            &mut st.idx_tail,
+                            &mut st.k_comp_cache,
+                            &mut self.scratch.selected_groups,
+                            &mut self.scratch.idx_scores,
+                            &self.scratch.pos_dev,
+                            rows,
+                            group_budget,
+                            score_groups,
+                            eps,
+                            rope_theta,
+                            run_select,
+                        )?;
+                        self.join_event.record(&self.aux_stream)?;
+                    }
                     st.kv.prep_kv(
                         &self.ops,
                         &self.stream,
@@ -4586,29 +5045,28 @@ impl Qwen4Model {
                         eps,
                         rope_theta,
                     )?;
-                    let score_groups = if rows > 8 {
-                        ((self.pos + rows) / 4).clamp(1, self.scratch.max_groups)
+                    if qsa_forked {
+                        self.stream.wait(&self.join_event)?;
                     } else {
-                        self.scratch.max_groups
-                    };
-                    self.ops.qsa_indexer(
-                        &self.stream,
-                        &self.scratch.idx_qk.slice(..rows * idx_dim),
-                        &qsa.idx_q_norm,
-                        &qsa.idx_k_norm,
-                        &mut self.scratch.q_idx,
-                        &mut st.idx_tail,
-                        &mut st.k_comp_cache,
-                        &mut self.scratch.selected_groups,
-                        &mut self.scratch.idx_scores,
-                        &self.scratch.pos_dev,
-                        rows,
-                        group_budget,
-                        score_groups,
-                        eps,
-                        rope_theta,
-                        run_select,
-                    )?;
+                        self.ops.qsa_indexer(
+                            &self.stream,
+                            &self.scratch.idx_qk.slice(..rows * idx_dim),
+                            &qsa.idx_q_norm,
+                            &qsa.idx_k_norm,
+                            &mut self.scratch.q_idx,
+                            &mut st.idx_tail,
+                            &mut st.k_comp_cache,
+                            &mut self.scratch.selected_groups,
+                            &mut self.scratch.idx_scores,
+                            &self.scratch.pos_dev,
+                            rows,
+                            group_budget,
+                            score_groups,
+                            eps,
+                            rope_theta,
+                            run_select,
+                        )?;
+                    }
                     st.kv.attention(
                         &self.ops,
                         &self.stream,
@@ -4683,6 +5141,64 @@ impl Qwen4Model {
                 rows,
                 true,
             )?;
+            if enable_prefetch {
+                if prefetch_active {
+                    self.linear.linear.join_prefetch(&self.stream)?;
+                }
+                if l + 1 < cfg.num_hidden_layers {
+                    let next_lw = &self.weights.layers[l + 1];
+                    if rows == 1 {
+                        match &next_lw.attn {
+                            Qwen4AttnWeights::Linear(g) => {
+                                self.linear.linear.prefetch(
+                                    &self.stream,
+                                    &[
+                                        dense_prefetch(&next_lw.attn_hc.input_mix_down),
+                                        dense_prefetch(&next_lw.attn_hc.input_mix_up),
+                                        dense_prefetch(&g.in_proj_qkv),
+                                    ],
+                                    Pace::Rate(prefetch_rate * 0.85),
+                                )?;
+                            }
+                            Qwen4AttnWeights::Full(q) => {
+                                self.linear.linear.prefetch(
+                                    &self.stream,
+                                    &[
+                                        dense_prefetch(&next_lw.attn_hc.input_mix_down),
+                                        dense_prefetch(&next_lw.attn_hc.input_mix_up),
+                                        dense_prefetch(&q.q_proj),
+                                    ],
+                                    Pace::Rate(prefetch_rate * 0.85),
+                                )?;
+                            }
+                        }
+                    } else {
+                        self.linear.linear.prefetch(
+                            &self.stream,
+                            &[
+                                dense_prefetch(&next_lw.attn_hc.input_mix_down),
+                                dense_prefetch(&next_lw.attn_hc.input_mix_up),
+                            ],
+                            Pace::Rate(prefetch_rate * 0.75),
+                        )?;
+                    }
+                } else {
+                    let lm_prefix = PrefetchPrefix {
+                        inner: dense_prefetch(&self.weights.lm_head),
+                        bytes: 24 << 20,
+                    };
+                    self.linear.linear.prefetch(
+                        &self.stream,
+                        &[
+                            dense_prefetch(&self.weights.final_hc.input_mix_down),
+                            dense_prefetch(&self.weights.final_hc.input_mix_up),
+                            &lm_prefix,
+                        ],
+                        Pace::Rate(prefetch_rate),
+                    )?;
+                }
+                prefetch_active = true;
+            }
 
             // MoE: router + shared expert + NVFP4 routed experts.
             let moe = &lw.moe;
@@ -4693,6 +5209,7 @@ impl Qwen4Model {
                 && cfg.moe_intermediate_size == 512
                 && h == 2048;
             let mut fused_shared_swiglu = false;
+            let mut shared_forked = false;
             let mut did_router = false;
             {
                 let x = self.scratch.mixed.slice(..rows * h);
@@ -4716,6 +5233,93 @@ impl Qwen4Model {
                         ],
                         rows,
                     )?;
+                } else if let (
+                    Qwen4DenseMatrix::Fp8(sg_f),
+                    Qwen4DenseMatrix::Fp8(su_f),
+                    Qwen4DenseMatrix::Fp8(sd_f),
+                ) = (
+                    &moe.shared_gate_proj,
+                    &moe.shared_up_proj,
+                    &moe.shared_down_proj,
+                ) && (1..=8).contains(&rows)
+                    && h == 2048
+                    && s_inter == 512
+                {
+                    // Fork the independent FP8 shared expert (`gate_up_swiglu` + `down`) onto
+                    // `aux_stream` so it executes concurrently with `router_proj` + `moe_router`
+                    // + routed `experts_gate_up` (+ `experts_down_dedup` in T=8).
+                    self.fork_event.record(&self.stream)?;
+                    self.aux_stream.wait(&self.fork_event)?;
+                    {
+                        let mut sh_act = self.scratch.shared_act.slice_mut(..rows * s_inter);
+                        self.ops.shared_gate_up_swiglu_fp8_rows(
+                            &self.aux_stream,
+                            &sg_f.q,
+                            &sg_f.scale,
+                            &su_f.q,
+                            &su_f.scale,
+                            &x,
+                            &mut sh_act,
+                            rows,
+                            s_inter,
+                        )?;
+                    }
+                    {
+                        let x_sd = self.scratch.shared_act.slice(..rows * s_inter);
+                        let mut out_sd = self.scratch.shared_out.slice_mut(..rows * h);
+                        let seg = [(
+                            sd_f.q.device_ptr(&self.aux_stream).0,
+                            sd_f.scale.device_ptr(&self.aux_stream).0,
+                            out_sd.device_ptr_mut(&self.aux_stream).0,
+                            h,
+                        )];
+                        self.ops.linear_fp8_warp_rows(
+                            &self.aux_stream,
+                            &seg,
+                            x_sd.device_ptr(&self.aux_stream).0,
+                            rows,
+                            s_inter,
+                        )?;
+                    }
+                    self.join_event.record(&self.aux_stream)?;
+                    shared_forked = true;
+                    fused_shared_swiglu = true;
+
+                    self.ops.small_bf16_k2048_rows(
+                        &self.stream,
+                        &moe.gate,
+                        &moe.shared_expert_gate,
+                        &x,
+                        &mut router_out,
+                        &mut scalar_gate_out,
+                        rows,
+                        cfg.num_experts,
+                        1,
+                    )?;
+                    if use_nvfp4_dedup {
+                        self.ops.moe_router_dedup_256(
+                            &self.stream,
+                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                            &mut self.scratch.topk_ids,
+                            &mut self.scratch.topk_weights,
+                            &mut self.scratch.moe_dedup_meta,
+                            &mut self.scratch.moe_dedup_count,
+                            rows,
+                            cfg.norm_topk_prob,
+                        )?;
+                    } else {
+                        self.ops.moe_router(
+                            &self.stream,
+                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                            &mut self.scratch.topk_ids,
+                            &mut self.scratch.topk_weights,
+                            rows,
+                            cfg.num_experts,
+                            cfg.num_experts_per_tok,
+                            cfg.norm_topk_prob,
+                        )?;
+                    }
+                    did_router = true;
                 } else {
                     if (1..=8).contains(&rows) && h == 2048 {
                         self.ops.small_bf16_k2048_rows(
@@ -4739,9 +5343,6 @@ impl Qwen4Model {
                             rows,
                         )?;
                     }
-                    // Launch the 1-CTA router right after `small_bf16_k2048_rows` so
-                    // `shared_gate_up_swiglu_fp8_rows` (which only depends on `x`) overlaps it via
-                    // PDL, and `shared_down` immediately follows `shared_gate_up_swiglu` via PDL.
                     if use_nvfp4_dedup {
                         self.ops.moe_router_dedup_256(
                             &self.stream,
@@ -4832,7 +5433,7 @@ impl Qwen4Model {
                     rows * s_inter,
                 )?;
             }
-            {
+            if !shared_forked {
                 let x_sd = self.scratch.shared_act.slice(..rows * s_inter);
                 let mut out_sd = self.scratch.shared_out.slice_mut(..rows * h);
                 self.linear.run(
@@ -4843,11 +5444,15 @@ impl Qwen4Model {
                     &mut self.fp8_scratch,
                 )?;
             }
+            let mut shared_ready = shared_forked.then_some(&self.join_event);
             if let Some(edit) = self
                 .abliteration
                 .as_ref()
                 .and_then(|a| a.layers[l].mlp_shared_only.as_ref())
             {
+                if let Some(ev) = shared_ready.take() {
+                    self.stream.wait(ev)?;
+                }
                 self.ops.project_out_basis(
                     &self.stream,
                     &mut self.scratch.shared_out.slice_mut(..rows * h),
@@ -4871,7 +5476,7 @@ impl Qwen4Model {
                     down_s2,
                 } = &moe.routed
             {
-                self.ops.experts_nvfp4_dedup(
+                self.ops.experts_nvfp4_dedup_with_wait(
                     &self.stream,
                     &self.scratch.mixed.slice(..rows * h),
                     &self.scratch.moe_dedup_meta,
@@ -4894,6 +5499,7 @@ impl Qwen4Model {
                     rows,
                     cfg.moe_intermediate_size,
                     h,
+                    shared_ready,
                 )?;
             } else {
                 run_routed_experts(
@@ -4913,6 +5519,7 @@ impl Qwen4Model {
                     cfg.num_experts,
                     cfg.moe_intermediate_size,
                     h,
+                    shared_ready,
                 )?;
             }
             if let Some(edit) = self
@@ -4986,6 +5593,9 @@ impl Qwen4Model {
                 )?;
             }
         }
+        if prefetch_active {
+            self.linear.linear.join_prefetch(&self.stream)?;
+        }
 
         // 3. Final hyper-connection mixer + LM head on the last row when requested.
         if compute_logits {
@@ -5002,23 +5612,39 @@ impl Qwen4Model {
             )?;
             let last_start = (rows - 1) * h;
             let last_hidden = self.scratch.mixed.slice(last_start..last_start + h);
-            self.linear.run(
-                &self.stream,
-                &self.ops,
-                &mut [DenseProj::new(
+            let did_fused = if fused_argmax {
+                self.linear.lm_head_argmax(
+                    &self.stream,
+                    &self.ops,
                     &self.weights.lm_head,
                     &last_hidden,
-                    &mut self.scratch.logits,
-                )],
-                1,
-                &mut self.fp8_scratch,
-            )?;
-            self.ops.argmax_bf16(
-                &self.stream,
-                &self.scratch.logits,
-                &mut self.scratch.next_token,
-                cfg.vocab_size,
-            )?;
+                    &mut self.scratch.argmax_vals,
+                    &mut self.scratch.argmax_idxs,
+                    &mut self.scratch.next_token,
+                    1,
+                )?
+            } else {
+                false
+            };
+            if !did_fused {
+                self.linear.run(
+                    &self.stream,
+                    &self.ops,
+                    &mut [DenseProj::new(
+                        &self.weights.lm_head,
+                        &last_hidden,
+                        &mut self.scratch.logits,
+                    )],
+                    1,
+                    &mut self.fp8_scratch,
+                )?;
+                self.ops.argmax_bf16(
+                    &self.stream,
+                    &self.scratch.logits,
+                    &mut self.scratch.next_token,
+                    cfg.vocab_size,
+                )?;
+            }
         }
 
         // Advance device position counter.
