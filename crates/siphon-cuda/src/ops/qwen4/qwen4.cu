@@ -5994,6 +5994,349 @@ extern "C" __global__ void qwen4_quantize_fp8_rows(const __nv_bfloat16* __restri
     }
 }
 
+namespace {
+
+template <bool kL2Error>
+__device__ __forceinline__ void quantize_block_nvfp4_f32(const float (&x)[16], float encoder6,
+                                                         float encoder4, float decoder,
+                                                         float outer_scale, uint8_t* dst_v,
+                                                         uint8_t* dst_s) {
+    float block_max = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        block_max = fmaxf(block_max, fabsf(x[i]));
+    }
+    const float scale6 = siphon_quant::e4m3_round(fminf(__fmul_rn(block_max, encoder6), 448.f));
+    const float scale4 = siphon_quant::e4m3_round(fminf(__fmul_rn(block_max, encoder4), 448.f));
+    const float inverse6 = fminf(__fdiv_rn(1.f, __fmul_rn(scale6, decoder)), siphon_quant::kFp32Max);
+    const float inverse4 = fminf(__fdiv_rn(1.f, __fmul_rn(scale4, decoder)), siphon_quant::kFp32Max);
+    uint2 packed6, packed4;
+    const float error6 =
+        siphon_quant::fp4_candidate<kL2Error>(x, scale6, inverse6, outer_scale, packed6);
+    const float error4 =
+        siphon_quant::fp4_candidate<kL2Error>(x, scale4, inverse4, outer_scale, packed4);
+    const bool choose4 = error4 < error6;
+    const uint2 packed = choose4 ? packed4 : packed6;
+    const __nv_fp8_e4m3 scale(choose4 ? scale4 : scale6);
+    *dst_s = scale.__x;
+    *reinterpret_cast<uint2*>(dst_v) = packed;
+}
+
+}  // namespace
+
+// Quantizes BF16 routed experts `[experts, rows_per_expert, k]` into ModelOpt NVFP4 format
+// (Four-Over-Six L2-optimal E2M1 pairs + E4M3 group-16 scales + per-expert F32 outer scale `s2`).
+// Grid: experts, Block: 256.
+extern "C" __global__ void qwen4_quantize_nvfp4_experts(const __nv_bfloat16* __restrict__ src,
+                                                        uint8_t* __restrict__ dst_w,
+                                                        uint8_t* __restrict__ dst_s,
+                                                        float* __restrict__ dst_s2, int experts,
+                                                        int rows_per_expert, int k) {
+    const int e = static_cast<int>(blockIdx.x);
+    if (e >= experts) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_max[8];
+    const uint64_t e_elems = static_cast<uint64_t>(rows_per_expert) * k;
+    const __nv_bfloat16* e_src = src + static_cast<uint64_t>(e) * e_elems;
+    const uint4* src_v4 = reinterpret_cast<const uint4*>(e_src);
+    const uint64_t total_v4 = e_elems >> 3;
+
+    float amax = 0.0f;
+    for (uint64_t i = tid; i < total_v4; i += 256) {
+        const uint4 v = src_v4[i];
+        amax = fmaxf(amax, fabsf(bf16_lo(v.x)));
+        amax = fmaxf(amax, fabsf(bf16_hi(v.x)));
+        amax = fmaxf(amax, fabsf(bf16_lo(v.y)));
+        amax = fmaxf(amax, fabsf(bf16_hi(v.y)));
+        amax = fmaxf(amax, fabsf(bf16_lo(v.z)));
+        amax = fmaxf(amax, fabsf(bf16_hi(v.z)));
+        amax = fmaxf(amax, fabsf(bf16_lo(v.w)));
+        amax = fmaxf(amax, fabsf(bf16_hi(v.w)));
+    }
+    amax = warp_max(amax);
+    if (lane == 0) s_max[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = lane < 8 ? s_max[lane] : 0.0f;
+        m = warp_max(m);
+        if (lane == 0) s_max[0] = m;
+    }
+    __syncthreads();
+
+    const float e_amax = s_max[0];
+    const float encoder =
+        e_amax > 0.0f ? fminf(__fdiv_rn(1536.f, e_amax), siphon_quant::kFp32Max) : 0.0f;
+    const float decoder = e_amax > 0.0f ? __fdiv_rn(1.f, encoder) : 0.0f;
+    const float outer_scale = __fmul_rn(e_amax, 1.f / 1536.f);
+    if (tid == 0) dst_s2[e] = outer_scale;
+
+    const float encoder6 = __fmul_rn(encoder, 1.f / 6.f);
+    const float encoder4 = __fmul_rn(encoder, 0.25f);
+    const uint64_t total_blocks = e_elems >> 4;
+    uint8_t* e_w = dst_w + static_cast<uint64_t>(e) * (e_elems >> 1);
+    uint8_t* e_s = dst_s + static_cast<uint64_t>(e) * total_blocks;
+    for (uint64_t b = tid; b < total_blocks; b += 256) {
+        siphon_quant::quantize_block_nvfp4<true>(e_src + b * 16, encoder6, encoder4, decoder,
+                                                 outer_scale, e_w + b * 8, e_s + b);
+    }
+}
+
+// Quantizes BF16 rows `[rows, k]` (`k % 16 == 0`) into per-row Four-Over-Six NVFP4.
+// Grid: ceil(rows / 4), Block: 128 (4 warps, 1 warp per row).
+extern "C" __global__ void qwen4_quantize_nvfp4_rows_bf16(const __nv_bfloat16* __restrict__ src,
+                                                          uint8_t* __restrict__ dst_w,
+                                                          uint8_t* __restrict__ dst_s,
+                                                          float* __restrict__ dst_s2, int rows,
+                                                          int k) {
+    const int r = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
+    if (r >= rows) return;
+    siphon_quant::quantize_row_nvfp4<true>(
+        src + static_cast<uint64_t>(r) * k, k, dst_w + static_cast<uint64_t>(r) * (k >> 1),
+        dst_s + static_cast<uint64_t>(r) * (k >> 4), dst_s2 + r);
+}
+
+// Quantizes per-row FP8-E4M3 rows `[rows, k]` (`k % 16 == 0`) into per-row Four-Over-Six NVFP4.
+// Grid: ceil(rows / 4), Block: 128 (4 warps, 1 warp per row).
+extern "C" __global__ void qwen4_quantize_nvfp4_rows_fp8(const uint8_t* __restrict__ src_q,
+                                                         const float* __restrict__ src_s,
+                                                         uint8_t* __restrict__ dst_w,
+                                                         uint8_t* __restrict__ dst_s,
+                                                         float* __restrict__ dst_s2, int rows,
+                                                         int k) {
+    const int r = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
+    if (r >= rows) return;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int blocks = k >> 4;
+    const float rscale = __ldg(src_s + r);
+    const uint4* row_v4 = reinterpret_cast<const uint4*>(src_q + static_cast<uint64_t>(r) * k);
+
+    float amax = 0.0f;
+    for (int b = lane; b < blocks; b += 32) {
+        const uint4 qv = row_v4[b];
+        const uint32_t words[4] = {qv.x, qv.y, qv.z, qv.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f0 = e4m3x2_to_float2(words[j] & 0xffffu);
+            const float2 f1 = e4m3x2_to_float2(words[j] >> 16);
+            amax = fmaxf(amax, fabsf(f0.x * rscale));
+            amax = fmaxf(amax, fabsf(f0.y * rscale));
+            amax = fmaxf(amax, fabsf(f1.x * rscale));
+            amax = fmaxf(amax, fabsf(f1.y * rscale));
+        }
+    }
+    amax = warp_max(amax);
+    const float encoder =
+        amax > 0.0f ? fminf(__fdiv_rn(1536.f, amax), siphon_quant::kFp32Max) : 0.0f;
+    const float decoder = amax > 0.0f ? __fdiv_rn(1.f, encoder) : 0.0f;
+    const float outer_scale = __fmul_rn(amax, 1.f / 1536.f);
+    if (lane == 0) dst_s2[r] = outer_scale;
+
+    const float encoder6 = __fmul_rn(encoder, 1.f / 6.f);
+    const float encoder4 = __fmul_rn(encoder, 0.25f);
+    uint8_t* w_out = dst_w + static_cast<uint64_t>(r) * (k >> 1);
+    uint8_t* s_out = dst_s + static_cast<uint64_t>(r) * blocks;
+    for (int b = lane; b < blocks; b += 32) {
+        const uint4 qv = row_v4[b];
+        const uint32_t words[4] = {qv.x, qv.y, qv.z, qv.w};
+        float x[16];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f0 = e4m3x2_to_float2(words[j] & 0xffffu);
+            const float2 f1 = e4m3x2_to_float2(words[j] >> 16);
+            x[j * 4 + 0] = f0.x * rscale;
+            x[j * 4 + 1] = f0.y * rscale;
+            x[j * 4 + 2] = f1.x * rscale;
+            x[j * 4 + 3] = f1.y * rscale;
+        }
+        quantize_block_nvfp4_f32<true>(x, encoder6, encoder4, decoder, outer_scale, w_out + b * 8,
+                                       s_out + b);
+    }
+}
+
+// High-bandwidth PDL 1-row NVFP4 draft LM head (`K = 2048`) emitting per-16-row tile
+// `(max_logit, argmax_idx, sum_exp)` partials for exact full-vocab argmax + softmax confidence.
+// Grid: ceil(vocab / 16), Block: 256 (8 warps x 2 rows/warp = 16 rows/CTA, 4x uint4 DRAM MLP).
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_argmax_1row(
+    const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
+    const float* __restrict__ s2, const __nv_bfloat16* x, float* __restrict__ partial_vals,
+    int* __restrict__ partial_idxs, float* __restrict__ partial_sum_exp, int vocab) {
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int r0 = tile * 16 + warp * 2;
+    const int r1 = r0 + 1;
+    const uint64_t c0 = static_cast<uint64_t>(min(r0, vocab - 1));
+    const uint64_t c1 = static_cast<uint64_t>(min(r1, vocab - 1));
+
+    // Preload all 4 uint4 evict-first weight chunks + scales before `pdl_wait()` (read-only).
+    const uint64_t pol = siphon_ptx::evict_first_policy();
+    const uint4* w0p = reinterpret_cast<const uint4*>(weight + c0 * 1024);
+    const uint4* w1p = reinterpret_cast<const uint4*>(weight + c1 * 1024);
+    const uint16_t* s0p = reinterpret_cast<const uint16_t*>(scales + c0 * 128);
+    const uint16_t* s1p = reinterpret_cast<const uint16_t*>(scales + c1 * 128);
+
+    const uint4 w0a = load_weight_u4_evict(w0p + lane, pol);
+    const uint4 w0b = load_weight_u4_evict(w0p + lane + 32, pol);
+    const uint4 w1a = load_weight_u4_evict(w1p + lane, pol);
+    const uint4 w1b = load_weight_u4_evict(w1p + lane + 32, pol);
+    const uint16_t sc0a = __ldg(s0p + lane);
+    const uint16_t sc0b = __ldg(s0p + lane + 32);
+    const uint16_t sc1a = __ldg(s1p + lane);
+    const uint16_t sc1b = __ldg(s1p + lane + 32);
+    const float s2_0 = __ldg(s2 + c0);
+    const float s2_1 = __ldg(s2 + c1);
+    asm volatile("" : : "r"(w0a.x), "r"(w0b.x), "r"(w1a.x), "r"(w1b.x), "f"(s2_0), "f"(s2_1));
+
+    pdl_wait();
+    pdl_trigger();
+
+    __shared__ __align__(16) uint32_t sx[1024];  // 2048 bf16 = 4 KiB
+    __shared__ float s_logit[16];
+    reinterpret_cast<uint4*>(sx)[tid] = reinterpret_cast<const uint4*>(x)[tid];
+    __syncthreads();
+
+    const int g0 = lane * 2;
+    const int g1 = (lane + 32) * 2;
+    float acc0 = fmaf(dot16_e2m1_bf16(&sx[g0 * 8], w0a.x, w0a.y), e4m3_to_f32(sc0a & 0xffu), 0.0f);
+    acc0 = fmaf(dot16_e2m1_bf16(&sx[(g0 + 1) * 8], w0a.z, w0a.w), e4m3_to_f32(sc0a >> 8), acc0);
+    acc0 = fmaf(dot16_e2m1_bf16(&sx[g1 * 8], w0b.x, w0b.y), e4m3_to_f32(sc0b & 0xffu), acc0);
+    acc0 = fmaf(dot16_e2m1_bf16(&sx[(g1 + 1) * 8], w0b.z, w0b.w), e4m3_to_f32(sc0b >> 8), acc0);
+
+    float acc1 = fmaf(dot16_e2m1_bf16(&sx[g0 * 8], w1a.x, w1a.y), e4m3_to_f32(sc1a & 0xffu), 0.0f);
+    acc1 = fmaf(dot16_e2m1_bf16(&sx[(g0 + 1) * 8], w1a.z, w1a.w), e4m3_to_f32(sc1a >> 8), acc1);
+    acc1 = fmaf(dot16_e2m1_bf16(&sx[g1 * 8], w1b.x, w1b.y), e4m3_to_f32(sc1b & 0xffu), acc1);
+    acc1 = fmaf(dot16_e2m1_bf16(&sx[(g1 + 1) * 8], w1b.z, w1b.w), e4m3_to_f32(sc1b >> 8), acc1);
+
+    const float v0 = (r0 < vocab) ? (warp_sum(acc0) * s2_0) : -INFINITY;
+    const float v1 = (r1 < vocab) ? (warp_sum(acc1) * s2_1) : -INFINITY;
+    if (lane == 0) {
+        s_logit[warp * 2] = v0;
+        s_logit[warp * 2 + 1] = v1;
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < 16) {
+        const float lv = s_logit[lane];
+        const int idx = tile * 16 + lane;
+        float bv = lv;
+        int bi = (idx < vocab) ? idx : INT_MAX;
+#pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffu, bv, offset);
+            const int oi = __shfl_xor_sync(0xffffu, bi, offset);
+            if (siphon_ptx::argmax_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        const float tile_max = __shfl_sync(0xffffu, bv, 0);
+        float se = (idx < vocab) ? expf(lv - tile_max) : 0.0f;
+#pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            se += __shfl_xor_sync(0xffffu, se, offset);
+        }
+        if (lane == 0) {
+            partial_vals[tile] = tile_max;
+            partial_idxs[tile] = bi;
+            partial_sum_exp[tile] = se;
+        }
+    }
+}
+
+// PDL reduction of `[count]` tile `(max, argmax, sum_exp)` partials into `(out_id[0], out_conf[0])`,
+// where `out_conf[0] = 1 / sum_j exp(logit[j] - max_logit)` is the exact full-vocab top-1 probability.
+// Grid: 1, Block: 256.
+extern "C" __global__ void qwen4_argmax_partials_conf(const float* vals, const int* idxs,
+                                                      const float* sum_exp,
+                                                      uint32_t* __restrict__ out_id,
+                                                      float* __restrict__ out_conf, int count) {
+    __shared__ float s_val[8];
+    __shared__ int s_idx[8];
+    __shared__ float s_gmax;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    pdl_wait();
+    pdl_trigger();
+
+    float best_v = -INFINITY;
+    int best_i = INT_MAX;
+    auto consider = [&](float v, int idx) {
+        if (siphon_ptx::argmax_better(v, idx, best_v, best_i)) {
+            best_v = v;
+            best_i = idx;
+        }
+    };
+    const int nvecs = count >> 2;
+    const float4* vv = reinterpret_cast<const float4*>(vals);
+    const int4* iv = reinterpret_cast<const int4*>(idxs);
+    for (int v = tid; v < nvecs; v += 256) {
+        const float4 fq = vv[v];
+        const int4 iq = iv[v];
+        consider(fq.x, iq.x);
+        consider(fq.y, iq.y);
+        consider(fq.z, iq.z);
+        consider(fq.w, iq.w);
+    }
+    const int tail = (nvecs << 2) + tid;
+    if (tail < count) consider(vals[tail], idxs[tail]);
+
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+        const int oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
+        consider(ov, oi);
+    }
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_idx[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float bv = (lane < 8) ? s_val[lane] : -INFINITY;
+        int bi = (lane < 8) ? s_idx[lane] : INT_MAX;
+#pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, offset);
+            if (siphon_ptx::argmax_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            out_id[0] = static_cast<uint32_t>(bi);
+            s_gmax = bv;
+        }
+    }
+    __syncthreads();
+
+    const float gmax = s_gmax;
+    float local_se = 0.0f;
+    const float4* sv = reinterpret_cast<const float4*>(sum_exp);
+    for (int v = tid; v < nvecs; v += 256) {
+        const float4 fq = vv[v];
+        const float4 sq = sv[v];
+        local_se = fmaf(sq.x, expf(fq.x - gmax), local_se);
+        local_se = fmaf(sq.y, expf(fq.y - gmax), local_se);
+        local_se = fmaf(sq.z, expf(fq.z - gmax), local_se);
+        local_se = fmaf(sq.w, expf(fq.w - gmax), local_se);
+    }
+    if (tail < count) {
+        local_se = fmaf(sum_exp[tail], expf(vals[tail] - gmax), local_se);
+    }
+    const float total_se = block_sum_256(local_se, s_val);
+    if (tid == 0) {
+        out_conf[0] = (total_se > 0.0f) ? (1.0f / total_se) : 0.0f;
+    }
+}
+
 // High-bandwidth decode (B=1) FP8-E4M3 GEMV: `out[n] = bf16(scale[n] * dot(w[n, :], x[:]))`.
 // Supports any `k` multiple of 16 up to 8192 (16 KiB dynamic SMEM for `x`).
 // Launch configuration adapts to matrix shape:

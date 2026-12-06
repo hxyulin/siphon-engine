@@ -170,6 +170,27 @@ pub enum PleNgramTable {
 /// Routed expert weight storage for the bundled MTP layer.
 #[derive(Debug)]
 pub enum Qwen4MtpRoutedExperts {
+    /// Four-Over-Six NVFP4 experts quantized on load from stacked BF16 `gate_up_proj`/`down_proj`.
+    Nvfp4 {
+        /// Packed E2M1 gate weights, U8 `[num_experts, inter, hidden/2]`.
+        gate_w: CudaSlice<u8>,
+        /// Group-16 E4M3 gate scales, U8 `[num_experts, inter, hidden/16]`.
+        gate_s: CudaSlice<u8>,
+        /// Per-expert F32 gate outer scales, `[num_experts]`.
+        gate_s2: CudaSlice<f32>,
+        /// Packed E2M1 up weights, U8 `[num_experts, inter, hidden/2]`.
+        up_w: CudaSlice<u8>,
+        /// Group-16 E4M3 up scales, U8 `[num_experts, inter, hidden/16]`.
+        up_s: CudaSlice<u8>,
+        /// Per-expert F32 up outer scales, `[num_experts]`.
+        up_s2: CudaSlice<f32>,
+        /// Packed E2M1 down weights, U8 `[num_experts, hidden, inter/2]`.
+        down_w: CudaSlice<u8>,
+        /// Group-16 E4M3 down scales, U8 `[num_experts, hidden, inter/16]`.
+        down_s: CudaSlice<u8>,
+        /// Per-expert F32 down outer scales, `[num_experts]`.
+        down_s2: CudaSlice<f32>,
+    },
     /// Per-row FP8-E4M3 experts quantized on load from stacked BF16 `gate_up_proj`/`down_proj`.
     PerRowFp8 {
         /// Per-row FP8 routed gate weights, U8 `[num_experts, inter, hidden]`.
@@ -1090,114 +1111,203 @@ impl Loader<'_> {
                 "{prefix}.experts.down_proj has {dn_dt:?} {dn_sh:?}, expected BF16 [{ne}, {h}, {inter}]"
             );
 
-            let mut gate_q = self.stream.alloc_zeros::<u8>(ne * inter * h)?;
-            let mut gate_s = self.stream.alloc_zeros::<f32>(ne * inter)?;
-            let mut up_q = self.stream.alloc_zeros::<u8>(ne * inter * h)?;
-            let mut up_s = self.stream.alloc_zeros::<f32>(ne * inter)?;
-            let mut down_q = self.stream.alloc_zeros::<u8>(ne * h * inter)?;
-            let mut down_s = self.stream.alloc_zeros::<f32>(ne * h)?;
-
             let chunk = 16usize;
             let mut host_g = vec![bf16::ZERO; chunk * inter * h];
             let mut host_u = vec![bf16::ZERO; chunk * inter * h];
             let mut host_d = vec![bf16::ZERO; chunk * h * inter];
             let mut dev_gu = self.stream.alloc_zeros::<bf16>(chunk * inter * h)?;
             let mut dev_dn = self.stream.alloc_zeros::<bf16>(chunk * h * inter)?;
-            let mut gu_quant = self.stream.alloc_zeros::<u8>(chunk * inter * h)?;
-            let mut gu_scales = self.stream.alloc_zeros::<f32>(chunk * inter)?;
-            let mut down_quant = self.stream.alloc_zeros::<u8>(chunk * h * inter)?;
-            let mut down_scales = self.stream.alloc_zeros::<f32>(chunk * h)?;
 
             let gu_e_bytes = 2 * inter * h * 2;
             let dn_e_bytes = h * inter * 2;
 
-            for e0 in (0..ne).step_by(chunk) {
-                let cnt = (ne - e0).min(chunk);
-                for local in 0..cnt {
-                    let e = e0 + local;
-                    let e_gu = &gu_bytes[e * gu_e_bytes..(e + 1) * gu_e_bytes];
-                    let half = inter * h * 2;
-                    let dst_g = &mut host_g[local * inter * h..(local + 1) * inter * h];
-                    copy_le_bf16_bytes(&e_gu[..half], dst_g);
-                    let dst_u = &mut host_u[local * inter * h..(local + 1) * inter * h];
-                    copy_le_bf16_bytes(&e_gu[half..], dst_u);
-                    let e_dn = &dn_bytes[e * dn_e_bytes..(e + 1) * dn_e_bytes];
-                    let dst_d = &mut host_d[local * h * inter..(local + 1) * h * inter];
-                    copy_le_bf16_bytes(e_dn, dst_d);
+            if h.is_multiple_of(16) && inter.is_multiple_of(16) {
+                let gu_weight_stride = inter * (h / 2);
+                let gu_scale_stride = inter * (h / 16);
+                let dn_weight_stride = h * (inter / 2);
+                let dn_scale_stride = h * (inter / 16);
+
+                let mut gate_w = self.stream.alloc_zeros::<u8>(ne * gu_weight_stride)?;
+                let mut gate_s = self.stream.alloc_zeros::<u8>(ne * gu_scale_stride)?;
+                let mut gate_s2 = self.stream.alloc_zeros::<f32>(ne)?;
+                let mut up_w = self.stream.alloc_zeros::<u8>(ne * gu_weight_stride)?;
+                let mut up_s = self.stream.alloc_zeros::<u8>(ne * gu_scale_stride)?;
+                let mut up_s2 = self.stream.alloc_zeros::<f32>(ne)?;
+                let mut down_w = self.stream.alloc_zeros::<u8>(ne * dn_weight_stride)?;
+                let mut down_s = self.stream.alloc_zeros::<u8>(ne * dn_scale_stride)?;
+                let mut down_s2 = self.stream.alloc_zeros::<f32>(ne)?;
+
+                for e0 in (0..ne).step_by(chunk) {
+                    let cnt = (ne - e0).min(chunk);
+                    for local in 0..cnt {
+                        let e = e0 + local;
+                        let e_gu = &gu_bytes[e * gu_e_bytes..(e + 1) * gu_e_bytes];
+                        let half = inter * h * 2;
+                        let dst_g = &mut host_g[local * inter * h..(local + 1) * inter * h];
+                        copy_le_bf16_bytes(&e_gu[..half], dst_g);
+                        let dst_u = &mut host_u[local * inter * h..(local + 1) * inter * h];
+                        copy_le_bf16_bytes(&e_gu[half..], dst_u);
+                        let e_dn = &dn_bytes[e * dn_e_bytes..(e + 1) * dn_e_bytes];
+                        let dst_d = &mut host_d[local * h * inter..(local + 1) * h * inter];
+                        copy_le_bf16_bytes(e_dn, dst_d);
+                    }
+
+                    let elems_gu = cnt * inter * h;
+                    let mut dev_gu_v = dev_gu.slice_mut(..elems_gu);
+                    self.stream
+                        .memcpy_htod(&host_g[..elems_gu], &mut dev_gu_v)?;
+                    ops.quantize_nvfp4_experts(
+                        self.stream,
+                        &dev_gu_v,
+                        &mut gate_w.slice_mut(e0 * gu_weight_stride..(e0 + cnt) * gu_weight_stride),
+                        &mut gate_s.slice_mut(e0 * gu_scale_stride..(e0 + cnt) * gu_scale_stride),
+                        &mut gate_s2.slice_mut(e0..e0 + cnt),
+                        cnt,
+                        inter,
+                        h,
+                    )?;
+
+                    self.stream
+                        .memcpy_htod(&host_u[..elems_gu], &mut dev_gu_v)?;
+                    ops.quantize_nvfp4_experts(
+                        self.stream,
+                        &dev_gu_v,
+                        &mut up_w.slice_mut(e0 * gu_weight_stride..(e0 + cnt) * gu_weight_stride),
+                        &mut up_s.slice_mut(e0 * gu_scale_stride..(e0 + cnt) * gu_scale_stride),
+                        &mut up_s2.slice_mut(e0..e0 + cnt),
+                        cnt,
+                        inter,
+                        h,
+                    )?;
+
+                    let elems_dn = cnt * h * inter;
+                    let mut dev_dn_v = dev_dn.slice_mut(..elems_dn);
+                    self.stream
+                        .memcpy_htod(&host_d[..elems_dn], &mut dev_dn_v)?;
+                    ops.quantize_nvfp4_experts(
+                        self.stream,
+                        &dev_dn_v,
+                        &mut down_w.slice_mut(e0 * dn_weight_stride..(e0 + cnt) * dn_weight_stride),
+                        &mut down_s.slice_mut(e0 * dn_scale_stride..(e0 + cnt) * dn_scale_stride),
+                        &mut down_s2.slice_mut(e0..e0 + cnt),
+                        cnt,
+                        h,
+                        inter,
+                    )?;
                 }
+                self.stream.synchronize()?;
 
-                let rows_gu = cnt * inter;
-                let elems_gu = rows_gu * h;
-                let mut dev_gu_v = dev_gu.slice_mut(..elems_gu);
-                self.stream
-                    .memcpy_htod(&host_g[..elems_gu], &mut dev_gu_v)?;
-                ops.quantize_fp8_rows(
-                    self.stream,
-                    &dev_gu_v,
-                    &mut gu_quant,
-                    &mut gu_scales,
-                    rows_gu,
-                    h,
-                )?;
-                self.stream.memcpy_dtod(
-                    &gu_quant.slice(..elems_gu),
-                    &mut gate_q.slice_mut(e0 * inter * h..(e0 + cnt) * inter * h),
-                )?;
-                self.stream.memcpy_dtod(
-                    &gu_scales.slice(..rows_gu),
-                    &mut gate_s.slice_mut(e0 * inter..(e0 + cnt) * inter),
-                )?;
+                Qwen4MtpRoutedExperts::Nvfp4 {
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    down_s2,
+                }
+            } else {
+                let mut gate_q = self.stream.alloc_zeros::<u8>(ne * inter * h)?;
+                let mut gate_s = self.stream.alloc_zeros::<f32>(ne * inter)?;
+                let mut up_q = self.stream.alloc_zeros::<u8>(ne * inter * h)?;
+                let mut up_s = self.stream.alloc_zeros::<f32>(ne * inter)?;
+                let mut down_q = self.stream.alloc_zeros::<u8>(ne * h * inter)?;
+                let mut down_s = self.stream.alloc_zeros::<f32>(ne * h)?;
+                let mut gu_quant = self.stream.alloc_zeros::<u8>(chunk * inter * h)?;
+                let mut gu_scales = self.stream.alloc_zeros::<f32>(chunk * inter)?;
+                let mut down_quant = self.stream.alloc_zeros::<u8>(chunk * h * inter)?;
+                let mut down_scales = self.stream.alloc_zeros::<f32>(chunk * h)?;
 
-                self.stream
-                    .memcpy_htod(&host_u[..elems_gu], &mut dev_gu_v)?;
-                ops.quantize_fp8_rows(
-                    self.stream,
-                    &dev_gu_v,
-                    &mut gu_quant,
-                    &mut gu_scales,
-                    rows_gu,
-                    h,
-                )?;
-                self.stream.memcpy_dtod(
-                    &gu_quant.slice(..elems_gu),
-                    &mut up_q.slice_mut(e0 * inter * h..(e0 + cnt) * inter * h),
-                )?;
-                self.stream.memcpy_dtod(
-                    &gu_scales.slice(..rows_gu),
-                    &mut up_s.slice_mut(e0 * inter..(e0 + cnt) * inter),
-                )?;
+                for e0 in (0..ne).step_by(chunk) {
+                    let cnt = (ne - e0).min(chunk);
+                    for local in 0..cnt {
+                        let e = e0 + local;
+                        let e_gu = &gu_bytes[e * gu_e_bytes..(e + 1) * gu_e_bytes];
+                        let half = inter * h * 2;
+                        let dst_g = &mut host_g[local * inter * h..(local + 1) * inter * h];
+                        copy_le_bf16_bytes(&e_gu[..half], dst_g);
+                        let dst_u = &mut host_u[local * inter * h..(local + 1) * inter * h];
+                        copy_le_bf16_bytes(&e_gu[half..], dst_u);
+                        let e_dn = &dn_bytes[e * dn_e_bytes..(e + 1) * dn_e_bytes];
+                        let dst_d = &mut host_d[local * h * inter..(local + 1) * h * inter];
+                        copy_le_bf16_bytes(e_dn, dst_d);
+                    }
 
-                let rows_dn = cnt * h;
-                let elems_dn = rows_dn * inter;
-                let mut dev_dn_v = dev_dn.slice_mut(..elems_dn);
-                self.stream
-                    .memcpy_htod(&host_d[..elems_dn], &mut dev_dn_v)?;
-                ops.quantize_fp8_rows(
-                    self.stream,
-                    &dev_dn_v,
-                    &mut down_quant,
-                    &mut down_scales,
-                    rows_dn,
-                    inter,
-                )?;
-                self.stream.memcpy_dtod(
-                    &down_quant.slice(..elems_dn),
-                    &mut down_q.slice_mut(e0 * h * inter..(e0 + cnt) * h * inter),
-                )?;
-                self.stream.memcpy_dtod(
-                    &down_scales.slice(..rows_dn),
-                    &mut down_s.slice_mut(e0 * h..(e0 + cnt) * h),
-                )?;
-            }
-            self.stream.synchronize()?;
+                    let rows_gu = cnt * inter;
+                    let elems_gu = rows_gu * h;
+                    let mut dev_gu_v = dev_gu.slice_mut(..elems_gu);
+                    self.stream
+                        .memcpy_htod(&host_g[..elems_gu], &mut dev_gu_v)?;
+                    ops.quantize_fp8_rows(
+                        self.stream,
+                        &dev_gu_v,
+                        &mut gu_quant,
+                        &mut gu_scales,
+                        rows_gu,
+                        h,
+                    )?;
+                    self.stream.memcpy_dtod(
+                        &gu_quant.slice(..elems_gu),
+                        &mut gate_q.slice_mut(e0 * inter * h..(e0 + cnt) * inter * h),
+                    )?;
+                    self.stream.memcpy_dtod(
+                        &gu_scales.slice(..rows_gu),
+                        &mut gate_s.slice_mut(e0 * inter..(e0 + cnt) * inter),
+                    )?;
 
-            Qwen4MtpRoutedExperts::PerRowFp8 {
-                gate_q,
-                gate_s,
-                up_q,
-                up_s,
-                down_q,
-                down_s,
+                    self.stream
+                        .memcpy_htod(&host_u[..elems_gu], &mut dev_gu_v)?;
+                    ops.quantize_fp8_rows(
+                        self.stream,
+                        &dev_gu_v,
+                        &mut gu_quant,
+                        &mut gu_scales,
+                        rows_gu,
+                        h,
+                    )?;
+                    self.stream.memcpy_dtod(
+                        &gu_quant.slice(..elems_gu),
+                        &mut up_q.slice_mut(e0 * inter * h..(e0 + cnt) * inter * h),
+                    )?;
+                    self.stream.memcpy_dtod(
+                        &gu_scales.slice(..rows_gu),
+                        &mut up_s.slice_mut(e0 * inter..(e0 + cnt) * inter),
+                    )?;
+
+                    let rows_dn = cnt * h;
+                    let elems_dn = rows_dn * inter;
+                    let mut dev_dn_v = dev_dn.slice_mut(..elems_dn);
+                    self.stream
+                        .memcpy_htod(&host_d[..elems_dn], &mut dev_dn_v)?;
+                    ops.quantize_fp8_rows(
+                        self.stream,
+                        &dev_dn_v,
+                        &mut down_quant,
+                        &mut down_scales,
+                        rows_dn,
+                        inter,
+                    )?;
+                    self.stream.memcpy_dtod(
+                        &down_quant.slice(..elems_dn),
+                        &mut down_q.slice_mut(e0 * h * inter..(e0 + cnt) * h * inter),
+                    )?;
+                    self.stream.memcpy_dtod(
+                        &down_scales.slice(..rows_dn),
+                        &mut down_s.slice_mut(e0 * h..(e0 + cnt) * h),
+                    )?;
+                }
+                self.stream.synchronize()?;
+
+                Qwen4MtpRoutedExperts::PerRowFp8 {
+                    gate_q,
+                    gate_s,
+                    up_q,
+                    up_s,
+                    down_q,
+                    down_s,
+                }
             }
         } else if self
             .checkpoint

@@ -1524,6 +1524,12 @@ impl Qwen4Dflash2Runtime {
         &self.draft_ids
     }
 
+    /// Device buffer holding per-step `f32` draft softmax confidences (`[MAX_QWEN4_DFLASH2_DRAFT]`).
+    #[must_use]
+    pub(crate) const fn confidence(&self) -> &CudaSlice<f32> {
+        &self.confidence
+    }
+
     /// Device buffer holding the DMTP `T1` token ID (`u32[1]`) staged for GPU packing/readback.
     #[must_use]
     pub(crate) fn dmtp_t1_dev(&self) -> Option<&CudaSlice<u32>> {

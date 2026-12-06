@@ -814,6 +814,45 @@ struct PendingMtpT1 {
     greedy_only: bool,
 }
 
+/// Draft-only Four-Over-Six NVFP4 copy of `lm_head` (`[vocab, 2048]`, ~286 MiB) used by MTP
+/// greedy drafting to cut 1-row LM-head bandwidth by ~1.8x while preserving 100% full-vocab
+/// coverage and exact top-1 softmax confidence. Target verify always uses exact FP8/BF16 `lm_head`.
+struct MtpNvfp4LmHead {
+    w: CudaSlice<u8>,
+    s: CudaSlice<u8>,
+    s2: CudaSlice<f32>,
+    vocab: usize,
+}
+
+impl MtpNvfp4LmHead {
+    fn from_lm_head(
+        stream: &Arc<CudaStream>,
+        ops: &Qwen4Ops,
+        lm_head: &Qwen4DenseMatrix,
+    ) -> anyhow::Result<Option<Self>> {
+        if lm_head.k() != 2048 {
+            return Ok(None);
+        }
+        let vocab = lm_head.rows();
+        let k = lm_head.k();
+        let mut w = stream.alloc_zeros::<u8>(vocab * (k / 2))?;
+        let mut s = stream.alloc_zeros::<u8>(vocab * (k / 16))?;
+        let mut s2 = stream.alloc_zeros::<f32>(vocab)?;
+        match lm_head {
+            Qwen4DenseMatrix::Bf16 { w: src, .. } => {
+                ops.quantize_nvfp4_rows_bf16(stream, src, &mut w, &mut s, &mut s2, vocab, k)?;
+            }
+            Qwen4DenseMatrix::Fp8(fp8) => {
+                ops.quantize_nvfp4_rows_fp8(
+                    stream, &fp8.q, &fp8.scale, &mut w, &mut s, &mut s2, vocab, k,
+                )?;
+            }
+        }
+        stream.synchronize()?;
+        Ok(Some(Self { w, s, s2, vocab }))
+    }
+}
+
 /// Device buffers and CUDA graphs for bundled 1-layer MTP speculative decoding.
 struct MtpRuntime {
     /// MTP layer 0 QSA KV cache + indexer state.
@@ -844,8 +883,14 @@ struct MtpRuntime {
     hyper_out: CudaSlice<bf16>,
     /// Post-final-HC single-stream hidden state (`[hidden]`) right before `lm_head` (for DMTP T1).
     last_h_mtp: CudaSlice<bf16>,
+    /// Draft-only NVFP4 copy of `lm_head` for fast full-vocab MTP greedy + confidence.
+    nvfp4_lm_head: Option<MtpNvfp4LmHead>,
+    /// Per-16-row tile `sum_exp` partials (`[ceil(vocab / 16)]`) for exact full-vocab `T1` confidence.
+    argmax_sum_exp: CudaSlice<f32>,
     /// Device token ID (`u32[1]`) of the most recent MTP `T1` proposal.
     pending_t1_tok: CudaSlice<u32>,
+    /// Device top-1 softmax probability (`f32[1]`) of the most recent MTP `T1` proposal.
+    pending_t1_conf: CudaSlice<f32>,
     /// Metadata when a fused DMTP post-verify pass has already computed next round's `T1` + `h_mtp`.
     pending_t1: Option<PendingMtpT1>,
     /// Captured CUDA graphs for 1-token MTP draft steps, keyed on `(sparse, fused_argmax)`.
@@ -859,8 +904,14 @@ struct MtpRuntime {
 }
 
 impl MtpRuntime {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "initializes MTP KV/scratch buffers and quantizes draft-only NVFP4 lm_head"
+    )]
     fn new(
         stream: &Arc<CudaStream>,
+        ops: &Qwen4Ops,
+        lm_head: &Qwen4DenseMatrix,
         cfg: &Qwen4Config,
         capacity: usize,
         max_chunk: usize,
@@ -869,6 +920,8 @@ impl MtpRuntime {
     ) -> anyhow::Result<Self> {
         let h = cfg.hidden_size;
         let hc_h = cfg.hc_hidden_size();
+        let nvfp4_lm_head = MtpNvfp4LmHead::from_lm_head(stream, ops, lm_head)?;
+        let tiles = cfg.vocab_size.div_ceil(16);
 
         Ok(Self {
             state: QsaState {
@@ -890,7 +943,10 @@ impl MtpRuntime {
             hyper_proj: stream.alloc_zeros::<bf16>(max_chunk * hc_h)?,
             hyper_out: stream.alloc_zeros::<bf16>(hc_h)?,
             last_h_mtp: stream.alloc_zeros::<bf16>(h)?,
+            nvfp4_lm_head,
+            argmax_sum_exp: stream.alloc_zeros::<f32>(tiles)?,
             pending_t1_tok: stream.alloc_zeros::<u32>(1)?,
+            pending_t1_conf: stream.alloc_zeros::<f32>(1)?,
             pending_t1: None,
             draft_graphs: GraphCache::default(),
             sync_graphs: GraphCache::default(),
@@ -1705,7 +1761,8 @@ fn run_routed_experts(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatches MTP routed experts across per-row FP8 and block-128 FP8"
+    clippy::too_many_lines,
+    reason = "dispatches MTP routed experts across NVFP4, per-row FP8, and block-128 FP8"
 )]
 fn run_mtp_routed_experts(
     ops: &Qwen4Ops,
@@ -1715,15 +1772,81 @@ fn run_mtp_routed_experts(
     topk_ids: &CudaSlice<i32>,
     topk_weights: &CudaSlice<f32>,
     mid: &mut CudaSlice<bf16>,
+    group_scratch: &mut Qwen4ExpertGroupScratch,
     shared_out: &impl DeviceIn<bf16>,
     shared_gate: &impl DeviceIn<bf16>,
     out: &mut impl DeviceOut<bf16>,
     rows: usize,
     top_k: usize,
+    num_experts: usize,
     inter: usize,
     hidden: usize,
 ) -> anyhow::Result<()> {
     match routed {
+        Qwen4MtpRoutedExperts::Nvfp4 {
+            gate_w,
+            gate_s,
+            gate_s2,
+            up_w,
+            up_s,
+            up_s2,
+            down_w,
+            down_s,
+            down_s2,
+        } => {
+            if rows > MAX_QWEN4_VERIFY && inter.is_multiple_of(64) && hidden.is_multiple_of(64) {
+                ops.experts_nvfp4_grouped(
+                    stream,
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    down_s2,
+                    mid,
+                    group_scratch,
+                    shared_out,
+                    shared_gate,
+                    out,
+                    rows,
+                    top_k,
+                    num_experts,
+                    inter,
+                    hidden,
+                )
+            } else {
+                ops.experts_nvfp4_with_wait(
+                    stream,
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    down_s2,
+                    mid,
+                    shared_out,
+                    shared_gate,
+                    out,
+                    rows,
+                    top_k,
+                    inter,
+                    hidden,
+                    None,
+                )
+            }
+        }
         Qwen4MtpRoutedExperts::PerRowFp8 {
             gate_q,
             gate_s,
@@ -1779,6 +1902,38 @@ fn run_mtp_routed_experts(
             hidden,
         ),
     }
+}
+
+/// Picks the throughput-optimal DMTP verify width `w` in `{2, 4, 6, 8}` (capped at `max_w`)
+/// using MTP's exact full-vocab `T1` probability `t1_conf` and DMTP's per-step softmax
+/// confidences `tail_conf`.
+fn choose_dmtp_verify_width(max_w: usize, t1_conf: f32, tail_conf: &[f32]) -> usize {
+    // Steady-state DMTP round times (ms) for verify widths 1..=8 (ratios govern width choice and
+    // follow Qwen 4's unique-expert growth curve across widths).
+    const ROUND_MS: [f64; MAX_QWEN4_VERIFY] = [2.45, 3.85, 4.10, 4.33, 4.55, 4.75, 4.93, 5.10];
+
+    let mut best_w = 2usize;
+    let mut best_rate = f64::NEG_INFINITY;
+    let mut survival = 1.0_f64;
+    let mut expected_toks = 1.0_f64;
+
+    for w in 2..=max_w {
+        let p = if w == 2 {
+            f64::from(t1_conf.clamp(0.0, 1.0))
+        } else {
+            f64::from(tail_conf.get(w - 3).copied().unwrap_or(0.0).clamp(0.0, 1.0))
+        };
+        survival *= p;
+        expected_toks += survival;
+        if w.is_multiple_of(2) || w == max_w {
+            let rate = expected_toks / ROUND_MS[w - 1];
+            if rate > best_rate {
+                best_rate = rate;
+                best_w = w;
+            }
+        }
+    }
+    best_w
 }
 
 fn write_f32_le_slice(writer: &mut impl Write, data: &[f32]) -> anyhow::Result<()> {
@@ -1973,7 +2128,14 @@ impl Qwen4Model {
             (
                 Some(VerifyRuntime::new(&stream, &config)?),
                 Some(MtpRuntime::new(
-                    &stream, &config, capacity, max_chunk, max_groups, kv_mode,
+                    &stream,
+                    &ops,
+                    &weights.lm_head,
+                    &config,
+                    capacity,
+                    max_chunk,
+                    max_groups,
+                    kv_mode,
                 )?),
             )
         } else {
@@ -2895,12 +3057,13 @@ impl Qwen4Model {
         })
     }
 
-    /// Runs one DMTP speculative decode round: native MTP proposes `T1` (+ `h_mtp`), DMTP
-    /// drafts `tail_k = k - 1` continuation tokens (`1..=6`) in one captured 8-row block pass,
-    /// and target verifies all `k + 1` tokens back-to-back with zero mid-round CPU sync (greedy).
+    /// Runs one DMTP speculative decode round: native MTP proposes `T1` (+ `h_mtp` + exact
+    /// full-vocab `T1` confidence), DMTP drafts continuation tokens conditioned on `(T1, h_mtp)`
+    /// (skipped on very low-confidence `T1` rounds), and target verifies the throughput-optimal
+    /// width `w` in `{2, 4, 6, 8}` (capped at `k + 1`).
     #[expect(
         clippy::too_many_lines,
-        reason = "keeps MTP T1, DMTP continuation, target verify, and dual state commit explicit"
+        reason = "keeps MTP T1, adaptive DMTP continuation, target verify, and dual commit explicit"
     )]
     fn spec_step_dmtp(
         &mut self,
@@ -2937,18 +3100,17 @@ impl Qwen4Model {
             return self.spec_step(root_token, 1, sampling);
         }
 
-        let tail_k = (k - 1).min(DFLASH2_BLOCK - 2);
-        let total_draft = 1 + tail_k;
-        let w = total_draft + 1;
+        let max_tail = (k - 1).min(DFLASH2_BLOCK - 2);
+        let max_w = max_tail + 2;
         let hc_h = self.config.hc_hidden_size();
         let vocab = self.config.vocab_size;
         let old_pos = self.pos;
 
         // ------------------------------------------------------------------
-        // Phase A1: Native MTP proposes T1 + h_mtp.
+        // Phase A1: Native MTP proposes T1 + h_mtp (+ full-vocab T1 confidence).
         // After round 0, the previous round's fused post-verify MTP pass has
-        // already computed `(pending_t1_tok, last_h_mtp)` and advanced `mtp.pos`,
-        // so Phase A1 is 0 kernels on steady-state rounds.
+        // already computed `(pending_t1_tok, pending_t1_conf, last_h_mtp)` and
+        // advanced `mtp.pos`, so Phase A1 is 0 kernels on steady-state rounds.
         // ------------------------------------------------------------------
         let pending = self
             .mtp
@@ -3033,38 +3195,89 @@ impl Qwen4Model {
         }
 
         // ------------------------------------------------------------------
-        // Phase A2 + B: Launch DMTP continuation graph, pack verify tokens
-        // [A, T1, T2..T_{1+tail_k}] on GPU, and launch target verify graph.
+        // Phase A2 + B: Confidence-adaptive DMTP continuation + target verify.
         // ------------------------------------------------------------------
-        {
+        let use_adaptive = sampling.is_greedy()
+            && max_w >= 4
+            && self
+                .mtp
+                .as_ref()
+                .expect("checked is_some")
+                .nvfp4_lm_head
+                .is_some();
+        let mut t1_conf = 1.0_f32;
+        if use_adaptive {
+            let mut c_host = [1.0_f32; 1];
             let mtp = self.mtp.as_ref().expect("checked is_some");
-            let dflash2 = self.dflash2.as_mut().expect("checked is_some");
-            dflash2.draft_dmtp_round_async(
-                &self.stream,
-                &self.linear,
-                &self.ops,
-                &mut self.fp8_scratch,
-                &self.weights.embed,
-                &self.weights.lm_head,
-                old_pos,
-                root_token,
-                &mtp.pending_t1_tok,
-                &mtp.last_h_mtp,
-                tail_k,
-                sampling,
-            )?;
-            let t1_dev = dflash2.dmtp_t1_dev().expect("DMTP scratch present");
+            self.stream.memcpy_dtoh(&mtp.pending_t1_conf, &mut c_host)?;
+            self.stream.synchronize()?;
+            t1_conf = c_host[0];
+        }
+
+        let skip_dmtp = use_adaptive && t1_conf < 0.22;
+        let (w, active_tail, active_draft) = if skip_dmtp {
+            let mtp = self.mtp.as_ref().expect("checked is_some");
+            let dflash2 = self.dflash2.as_ref().expect("checked is_some");
             self.ops.pack_dmtp_verify_tokens(
                 &self.stream,
                 root_token,
-                t1_dev,
+                &mtp.pending_t1_tok,
                 dflash2.draft_ids(),
                 &mut self.scratch.token_ids,
                 &mut self.scratch.pos_dev,
                 old_pos,
-                tail_k,
+                0,
             )?;
-        }
+            (2usize, 0usize, 1usize)
+        } else {
+            {
+                let mtp = self.mtp.as_ref().expect("checked is_some");
+                let dflash2 = self.dflash2.as_mut().expect("checked is_some");
+                dflash2.draft_dmtp_round_async(
+                    &self.stream,
+                    &self.linear,
+                    &self.ops,
+                    &mut self.fp8_scratch,
+                    &self.weights.embed,
+                    &self.weights.lm_head,
+                    old_pos,
+                    root_token,
+                    &mtp.pending_t1_tok,
+                    &mtp.last_h_mtp,
+                    max_tail,
+                    sampling,
+                )?;
+            }
+            let chosen_w = if use_adaptive {
+                let mut tail_conf = [0.0_f32; DFLASH2_BLOCK - 2];
+                let dflash2 = self.dflash2.as_ref().expect("checked is_some");
+                self.stream.memcpy_dtoh(
+                    &dflash2.confidence().slice(..max_tail),
+                    &mut tail_conf[..max_tail],
+                )?;
+                self.stream.synchronize()?;
+                choose_dmtp_verify_width(max_w, t1_conf, &tail_conf[..max_tail])
+            } else {
+                max_w
+            };
+            let active_tail = chosen_w - 2;
+            let active_draft = chosen_w - 1;
+            {
+                let dflash2 = self.dflash2.as_ref().expect("checked is_some");
+                let t1_dev = dflash2.dmtp_t1_dev().expect("DMTP scratch present");
+                self.ops.pack_dmtp_verify_tokens(
+                    &self.stream,
+                    root_token,
+                    t1_dev,
+                    dflash2.draft_ids(),
+                    &mut self.scratch.token_ids,
+                    &mut self.scratch.pos_dev,
+                    old_pos,
+                    active_tail,
+                )?;
+            }
+            (chosen_w, active_tail, active_draft)
+        };
 
         let sparse_verify = (old_pos + w) > self.config.indexer_budget;
         let fused_argmax = sampling.is_greedy();
@@ -3098,14 +3311,21 @@ impl Qwen4Model {
         let mut raw_tail = [0i32; MAX_QWEN4_DFLASH2_DRAFT];
         let mut target_preds = [0u32; MAX_QWEN4_VERIFY];
         if sampling.is_greedy() {
+            let mtp = self.mtp.as_ref().expect("checked is_some");
             let dflash2 = self.dflash2.as_ref().expect("checked is_some");
-            let t1_dev = dflash2.dmtp_t1_dev().expect("DMTP scratch present");
+            let t1_dev = if skip_dmtp {
+                &mtp.pending_t1_tok
+            } else {
+                dflash2.dmtp_t1_dev().expect("DMTP scratch present")
+            };
             let verify = self.verify.as_ref().expect("verify runtime present");
             self.stream.memcpy_dtoh(t1_dev, &mut t1_host)?;
-            self.stream.memcpy_dtoh(
-                &dflash2.draft_ids().slice(..tail_k),
-                &mut raw_tail[..tail_k],
-            )?;
+            if active_tail > 0 {
+                self.stream.memcpy_dtoh(
+                    &dflash2.draft_ids().slice(..active_tail),
+                    &mut raw_tail[..active_tail],
+                )?;
+            }
             self.stream
                 .memcpy_dtoh(&verify.verify_preds.slice(..w), &mut target_preds[..w])?;
             self.stream.synchronize()?;
@@ -3126,10 +3346,12 @@ impl Qwen4Model {
             )?;
             let mut raw = [0i32; MAX_QWEN4_VERIFY];
             self.stream.memcpy_dtoh(t1_dev, &mut t1_host)?;
-            self.stream.memcpy_dtoh(
-                &dflash2.draft_ids().slice(..tail_k),
-                &mut raw_tail[..tail_k],
-            )?;
+            if active_tail > 0 {
+                self.stream.memcpy_dtoh(
+                    &dflash2.draft_ids().slice(..active_tail),
+                    &mut raw_tail[..active_tail],
+                )?;
+            }
             self.stream
                 .memcpy_dtoh(&verify.verify_sample_out.slice(..w), &mut raw[..w])?;
             self.stream.synchronize()?;
@@ -3140,19 +3362,22 @@ impl Qwen4Model {
 
         let mut draft = [0u32; MAX_QWEN4_DFLASH2_DRAFT];
         draft[0] = t1_host[0];
-        for (dst, &src) in draft[1..total_draft].iter_mut().zip(&raw_tail[..tail_k]) {
+        for (dst, &src) in draft[1..active_draft]
+            .iter_mut()
+            .zip(&raw_tail[..active_tail])
+        {
             *dst = u32::try_from(src)?;
         }
         let mut verify_tokens = [0u32; MAX_QWEN4_VERIFY];
         verify_tokens[0] = root_token;
-        verify_tokens[1..w].copy_from_slice(&draft[..total_draft]);
+        verify_tokens[1..w].copy_from_slice(&draft[..active_draft]);
 
         // ------------------------------------------------------------------
         // Phase C: Exact acceptance check, overlapped target + DMTP commit on
         // `aux_stream`, and fused MTP sync + next-round `T1` proposal on `stream`.
         // ------------------------------------------------------------------
         let mut accepted = 0usize;
-        while accepted < total_draft && target_preds[accepted] == draft[accepted] {
+        while accepted < active_draft && target_preds[accepted] == draft[accepted] {
             accepted += 1;
         }
         let keep = accepted + 1;
@@ -3256,7 +3481,7 @@ impl Qwen4Model {
 
         Ok(SpecStepResult {
             tokens,
-            drafted: total_draft,
+            drafted: active_draft,
             accepted,
         })
     }
@@ -4005,6 +4230,13 @@ impl Qwen4Model {
         )?;
 
         let moe = &mtp_w.moe;
+        let use_nvfp4_dedup = matches!(moe.routed, Qwen4MtpRoutedExperts::Nvfp4 { .. })
+            && (2..=MAX_QWEN4_BATCH).contains(&rows)
+            && cfg.num_experts == 256
+            && cfg.num_experts_per_tok == 8
+            && cfg.moe_intermediate_size == 512
+            && h == 2048;
+        let mut fused_shared_swiglu = false;
         {
             let x = self.scratch.mixed.slice(..rows * h);
             let mut router_out = self
@@ -4028,44 +4260,92 @@ impl Qwen4Model {
                     rows,
                 )?;
             } else {
-                self.linear.gemm_bf16(
-                    &self.stream,
-                    &mut [
-                        Bf16Proj::new(&moe.gate, &x, &mut router_out),
-                        Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
-                    ],
-                    rows,
-                )?;
-                self.linear.run(
-                    &self.stream,
-                    &self.ops,
-                    &mut [
-                        DenseProj::new(&moe.shared_gate_proj, &x, &mut gate_out),
-                        DenseProj::new(&moe.shared_up_proj, &x, &mut up_out),
-                    ],
-                    rows,
-                    &mut self.fp8_scratch,
-                )?;
+                if (1..=8).contains(&rows) && h == 2048 {
+                    self.ops.small_bf16_k2048_rows(
+                        &self.stream,
+                        &moe.gate,
+                        &moe.shared_expert_gate,
+                        &x,
+                        &mut router_out,
+                        &mut scalar_gate_out,
+                        rows,
+                        cfg.num_experts,
+                        1,
+                    )?;
+                } else {
+                    self.linear.gemm_bf16(
+                        &self.stream,
+                        &mut [
+                            Bf16Proj::new(&moe.gate, &x, &mut router_out),
+                            Bf16Proj::new(&moe.shared_expert_gate, &x, &mut scalar_gate_out),
+                        ],
+                        rows,
+                    )?;
+                }
+                if let (Qwen4DenseMatrix::Fp8(sg_f), Qwen4DenseMatrix::Fp8(su_f)) =
+                    (&moe.shared_gate_proj, &moe.shared_up_proj)
+                    && (1..=8).contains(&rows)
+                    && h == 2048
+                {
+                    self.ops.shared_gate_up_swiglu_fp8_rows(
+                        &self.stream,
+                        &sg_f.q,
+                        &sg_f.scale,
+                        &su_f.q,
+                        &su_f.scale,
+                        &x,
+                        &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
+                        rows,
+                        s_inter,
+                    )?;
+                    fused_shared_swiglu = true;
+                } else {
+                    self.linear.run(
+                        &self.stream,
+                        &self.ops,
+                        &mut [
+                            DenseProj::new(&moe.shared_gate_proj, &x, &mut gate_out),
+                            DenseProj::new(&moe.shared_up_proj, &x, &mut up_out),
+                        ],
+                        rows,
+                        &mut self.fp8_scratch,
+                    )?;
+                }
             }
         }
 
-        self.ops.moe_router(
-            &self.stream,
-            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
-            &mut self.scratch.topk_ids,
-            &mut self.scratch.topk_weights,
-            rows,
-            cfg.num_experts,
-            cfg.num_experts_per_tok,
-            cfg.norm_topk_prob,
-        )?;
-        self.ops.swiglu(
-            &self.stream,
-            &self.scratch.shared_gate_proj.slice(..rows * s_inter),
-            &self.scratch.shared_up_proj.slice(..rows * s_inter),
-            &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
-            rows * s_inter,
-        )?;
+        if use_nvfp4_dedup {
+            self.ops.moe_router_dedup_256(
+                &self.stream,
+                &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                &mut self.scratch.topk_ids,
+                &mut self.scratch.topk_weights,
+                &mut self.scratch.moe_dedup_meta,
+                &mut self.scratch.moe_dedup_count,
+                rows,
+                cfg.norm_topk_prob,
+            )?;
+        } else {
+            self.ops.moe_router(
+                &self.stream,
+                &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                &mut self.scratch.topk_ids,
+                &mut self.scratch.topk_weights,
+                rows,
+                cfg.num_experts,
+                cfg.num_experts_per_tok,
+                cfg.norm_topk_prob,
+            )?;
+        }
+        if !fused_shared_swiglu {
+            self.ops.swiglu(
+                &self.stream,
+                &self.scratch.shared_gate_proj.slice(..rows * s_inter),
+                &self.scratch.shared_up_proj.slice(..rows * s_inter),
+                &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
+                rows * s_inter,
+            )?;
+        }
         {
             let x_sd = self.scratch.shared_act.slice(..rows * s_inter);
             let mut out_sd = self.scratch.shared_out.slice_mut(..rows * h);
@@ -4077,22 +4357,64 @@ impl Qwen4Model {
                 &mut self.fp8_scratch,
             )?;
         }
-        run_mtp_routed_experts(
-            &self.ops,
-            &self.stream,
-            &moe.routed,
-            &self.scratch.mixed.slice(..rows * h),
-            &self.scratch.topk_ids,
-            &self.scratch.topk_weights,
-            &mut self.scratch.expert_mid,
-            &self.scratch.shared_out.slice(..rows * h),
-            &self.scratch.shared_gate.slice(..rows),
-            &mut self.scratch.block_out.slice_mut(..rows * h),
-            rows,
-            cfg.num_experts_per_tok,
-            cfg.moe_intermediate_size,
-            h,
-        )?;
+        if use_nvfp4_dedup
+            && let Qwen4MtpRoutedExperts::Nvfp4 {
+                gate_w,
+                gate_s,
+                gate_s2,
+                up_w,
+                up_s,
+                up_s2,
+                down_w,
+                down_s,
+                down_s2,
+            } = &moe.routed
+        {
+            self.ops.experts_nvfp4_dedup_with_wait(
+                &self.stream,
+                &self.scratch.mixed.slice(..rows * h),
+                &self.scratch.moe_dedup_meta,
+                &self.scratch.moe_dedup_count,
+                &self.scratch.topk_weights,
+                gate_w,
+                gate_s,
+                gate_s2,
+                up_w,
+                up_s,
+                up_s2,
+                down_w,
+                down_s,
+                down_s2,
+                &mut self.scratch.expert_mid,
+                &mut self.scratch.moe_down_part,
+                &self.scratch.shared_out.slice(..rows * h),
+                &self.scratch.shared_gate.slice(..rows),
+                &mut self.scratch.block_out.slice_mut(..rows * h),
+                rows,
+                cfg.moe_intermediate_size,
+                h,
+                None,
+            )?;
+        } else {
+            run_mtp_routed_experts(
+                &self.ops,
+                &self.stream,
+                &moe.routed,
+                &self.scratch.mixed.slice(..rows * h),
+                &self.scratch.topk_ids,
+                &self.scratch.topk_weights,
+                &mut self.scratch.expert_mid,
+                &mut self.scratch.expert_group,
+                &self.scratch.shared_out.slice(..rows * h),
+                &self.scratch.shared_gate.slice(..rows),
+                &mut self.scratch.block_out.slice_mut(..rows * h),
+                rows,
+                cfg.num_experts_per_tok,
+                cfg.num_experts,
+                cfg.moe_intermediate_size,
+                h,
+            )?;
+        }
         self.ops.hc_inject(
             &self.stream,
             &mut self.scratch.hyper.slice_mut(..rows * hc_h),
@@ -4135,16 +4457,33 @@ impl Qwen4Model {
             let last_hidden = self.scratch.mixed.slice(..h);
             self.stream.memcpy_dtod(&last_hidden, &mut mtp.last_h_mtp)?;
             let did_fused = if fused_argmax {
-                self.linear.lm_head_argmax(
-                    &self.stream,
-                    &self.ops,
-                    &self.weights.lm_head,
-                    &last_hidden,
-                    &mut self.scratch.argmax_vals,
-                    &mut self.scratch.argmax_idxs,
-                    &mut self.scratch.next_token,
-                    1,
-                )?
+                if let Some(nv_head) = &mtp.nvfp4_lm_head {
+                    self.ops.lm_head_nvfp4_argmax_1row_conf(
+                        &self.stream,
+                        &nv_head.w,
+                        &nv_head.s,
+                        &nv_head.s2,
+                        &last_hidden,
+                        &mut self.scratch.argmax_vals,
+                        &mut self.scratch.argmax_idxs,
+                        &mut mtp.argmax_sum_exp,
+                        &mut self.scratch.next_token,
+                        &mut mtp.pending_t1_conf,
+                        nv_head.vocab,
+                    )?;
+                    true
+                } else {
+                    self.linear.lm_head_argmax(
+                        &self.stream,
+                        &self.ops,
+                        &self.weights.lm_head,
+                        &last_hidden,
+                        &mut self.scratch.argmax_vals,
+                        &mut self.scratch.argmax_idxs,
+                        &mut self.scratch.next_token,
+                        1,
+                    )?
+                }
             } else {
                 false
             };

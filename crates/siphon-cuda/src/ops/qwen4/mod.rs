@@ -282,8 +282,13 @@ pub struct Qwen4Ops {
     argmax_bf16: CudaFunction,
     argmax_bf16_rows: CudaFunction,
     argmax_partials: CudaFunction,
+    argmax_partials_conf: CudaFunction,
     add_i32: CudaFunction,
     quantize_fp8_rows: CudaFunction,
+    quantize_nvfp4_experts: CudaFunction,
+    quantize_nvfp4_rows_bf16: CudaFunction,
+    quantize_nvfp4_rows_fp8: CudaFunction,
+    lm_head_nvfp4_argmax_1row: CudaFunction,
     scale_f32_to_bf16: CudaFunction,
     gemv_fp8: CudaFunction,
     gemv_fp8_rows: CudaFunction,
@@ -459,8 +464,13 @@ impl Qwen4Ops {
             argmax_bf16: get("qwen4_argmax_bf16")?,
             argmax_bf16_rows: get("qwen4_argmax_bf16_rows")?,
             argmax_partials: get("qwen4_argmax_partials")?,
+            argmax_partials_conf: get("qwen4_argmax_partials_conf")?,
             add_i32: get("qwen4_add_i32")?,
             quantize_fp8_rows: get("qwen4_quantize_fp8_rows")?,
+            quantize_nvfp4_experts: get("qwen4_quantize_nvfp4_experts")?,
+            quantize_nvfp4_rows_bf16: get("qwen4_quantize_nvfp4_rows_bf16")?,
+            quantize_nvfp4_rows_fp8: get("qwen4_quantize_nvfp4_rows_fp8")?,
+            lm_head_nvfp4_argmax_1row: get("qwen4_lm_head_nvfp4_argmax_1row")?,
             scale_f32_to_bf16: get("qwen4_scale_f32_to_bf16")?,
             gemv_fp8: get("qwen4_gemv_fp8")?,
             gemv_fp8_rows: get("qwen4_gemv_fp8_rows")?,
@@ -3368,6 +3378,212 @@ impl Qwen4Ops {
         // `out_ids` has `>= rows` elements.
         unsafe {
             args.launch_pdl(stream, &self.argmax_partials, cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Quantizes BF16 routed experts `[experts, rows_per_expert, k]` into ModelOpt Four-Over-Six
+    /// NVFP4 (`dst_w[experts, rows, k/2]`, `dst_s[experts, rows, k/16]`, `dst_s2[experts]`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn quantize_nvfp4_experts(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &impl DeviceIn<bf16>,
+        dst_w: &mut impl DeviceOut<u8>,
+        dst_s: &mut impl DeviceOut<u8>,
+        dst_s2: &mut impl DeviceOut<f32>,
+        experts: usize,
+        rows_per_expert: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            k.is_multiple_of(16),
+            "quantize_nvfp4_experts k={k} must be a multiple of 16"
+        );
+        let src = src.view();
+        let mut dst_w = dst_w.view_mut();
+        let mut dst_s = dst_s.view_mut();
+        let mut dst_s2 = dst_s2.view_mut();
+        let e_i = i32::try_from(experts)?;
+        let r_i = i32::try_from(rows_per_expert)?;
+        let k_i = i32::try_from(k)?;
+        let mut b = stream.launch_builder(&self.quantize_nvfp4_experts);
+        b.arg(&src)
+            .arg(&mut dst_w)
+            .arg(&mut dst_s)
+            .arg(&mut dst_s2)
+            .arg(&e_i)
+            .arg(&r_i)
+            .arg(&k_i);
+        // SAFETY: callers size all output buffers for `[experts, rows_per_expert, k]`.
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (u32::try_from(experts)?, 1, 1),
+                block_dim: (BLOCK_256, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Quantizes BF16 rows `[rows, k]` (`k % 16 == 0`) into per-row Four-Over-Six NVFP4.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn quantize_nvfp4_rows_bf16(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &impl DeviceIn<bf16>,
+        dst_w: &mut impl DeviceOut<u8>,
+        dst_s: &mut impl DeviceOut<u8>,
+        dst_s2: &mut impl DeviceOut<f32>,
+        rows: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            k.is_multiple_of(16),
+            "quantize_nvfp4_rows_bf16 k={k} must be a multiple of 16"
+        );
+        let src = src.view();
+        let mut dst_w = dst_w.view_mut();
+        let mut dst_s = dst_s.view_mut();
+        let mut dst_s2 = dst_s2.view_mut();
+        let r_i = i32::try_from(rows)?;
+        let k_i = i32::try_from(k)?;
+        let mut b = stream.launch_builder(&self.quantize_nvfp4_rows_bf16);
+        b.arg(&src)
+            .arg(&mut dst_w)
+            .arg(&mut dst_s)
+            .arg(&mut dst_s2)
+            .arg(&r_i)
+            .arg(&k_i);
+        // SAFETY: callers size all output buffers for `[rows, k]`.
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (u32::try_from(rows.div_ceil(4))?, 1, 1),
+                block_dim: (BLOCK_128, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Quantizes per-row FP8-E4M3 rows `[rows, k]` (`k % 16 == 0`) into per-row Four-Over-Six NVFP4.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn quantize_nvfp4_rows_fp8(
+        &self,
+        stream: &Arc<CudaStream>,
+        src_q: &impl DeviceIn<u8>,
+        src_s: &impl DeviceIn<f32>,
+        dst_w: &mut impl DeviceOut<u8>,
+        dst_s: &mut impl DeviceOut<u8>,
+        dst_s2: &mut impl DeviceOut<f32>,
+        rows: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            k.is_multiple_of(16),
+            "quantize_nvfp4_rows_fp8 k={k} must be a multiple of 16"
+        );
+        let src_q = src_q.view();
+        let src_s = src_s.view();
+        let mut dst_w = dst_w.view_mut();
+        let mut dst_s = dst_s.view_mut();
+        let mut dst_s2 = dst_s2.view_mut();
+        let r_i = i32::try_from(rows)?;
+        let k_i = i32::try_from(k)?;
+        let mut b = stream.launch_builder(&self.quantize_nvfp4_rows_fp8);
+        b.arg(&src_q)
+            .arg(&src_s)
+            .arg(&mut dst_w)
+            .arg(&mut dst_s)
+            .arg(&mut dst_s2)
+            .arg(&r_i)
+            .arg(&k_i);
+        // SAFETY: callers size all output buffers for `[rows, k]`.
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (u32::try_from(rows.div_ceil(4))?, 1, 1),
+                block_dim: (BLOCK_128, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Fused PDL 1-row NVFP4 draft LM head (`K = 2048`) + exact full-vocab argmax and top-1
+    /// softmax probability (`out_conf[0]`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the two PDL CUDA kernel signatures"
+    )]
+    pub fn lm_head_nvfp4_argmax_1row_conf(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u8>,
+        s: &CudaSlice<u8>,
+        s2: &CudaSlice<f32>,
+        x: &impl DeviceIn<bf16>,
+        partial_vals: &mut CudaSlice<f32>,
+        partial_idxs: &mut CudaSlice<i32>,
+        partial_sum_exp: &mut CudaSlice<f32>,
+        out_id: &mut impl DeviceOut<u32>,
+        out_conf: &mut CudaSlice<f32>,
+        vocab: usize,
+    ) -> anyhow::Result<()> {
+        let tiles = vocab.div_ceil(16);
+        let x = x.view();
+        let mut out_id = out_id.view_mut();
+        ensure!(x.len() >= 2048, "lm_head_nvfp4_argmax_1row requires K=2048");
+        ensure!(
+            partial_vals.len() >= tiles
+                && partial_idxs.len() >= tiles
+                && partial_sum_exp.len() >= tiles
+        );
+
+        let mut head_args = KernelArgs::default();
+        head_args
+            .ptr(w, stream)
+            .ptr(s, stream)
+            .ptr(s2, stream)
+            .ptr(&x, stream)
+            .ptr_mut(&mut *partial_vals, stream)
+            .ptr_mut(&mut *partial_idxs, stream)
+            .ptr_mut(&mut *partial_sum_exp, stream)
+            .i32(i32::try_from(vocab)?);
+        let head_cfg = LaunchConfig {
+            grid_dim: (u32::try_from(tiles)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: only read-only weights `(w, s, s2)` are preloaded before `pdl_wait()`.
+        unsafe {
+            head_args.launch_pdl(stream, &self.lm_head_nvfp4_argmax_1row, head_cfg)?;
+        }
+
+        let mut red_args = KernelArgs::default();
+        red_args
+            .ptr(&*partial_vals, stream)
+            .ptr(&*partial_idxs, stream)
+            .ptr(&*partial_sum_exp, stream)
+            .ptr_mut(&mut out_id, stream)
+            .ptr_mut(out_conf, stream)
+            .i32(i32::try_from(tiles)?);
+        let red_cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: partials hold `tiles` elements written by the preceding PDL kernel.
+        unsafe {
+            red_args.launch_pdl(stream, &self.argmax_partials_conf, red_cfg)?;
         }
         Ok(())
     }
