@@ -58,7 +58,8 @@ mod linux {
         let Some(model_dir) = args.next().map(PathBuf::from) else {
             bail!(
                 "usage: qwen4 <model-dir> [--tokens 1,2,3 | --tokens-file <path>] [--steps 64] \
-                 [--capacity 4096] [--kv bf16|fp8|fp8-host] [--fp8-dense] [--mtp | --no-mtp] \
+                 [--capacity 4096] [--kv bf16|fp8|fp8-host] [--fp8-dense] \
+                 [--lm-head bf16|fp8|nvfp4] [--mtp | --no-mtp] \
                  [--mtp-steps 2] [--dflash <dir>] [--dflash-steps 7] [--dflash-causal] \
                  [--abliterate <edit.safetensors>] [--abliterate-scale 1.0] \
                  [--batch <N>] [--check-batch-parity] \
@@ -77,6 +78,7 @@ mod linux {
         let mut kv_mode = Qwen4KvMode::Bf16;
         let mut dump_logits: Option<PathBuf> = None;
         let mut fp8_dense = false;
+        let mut lm_head_mode: Option<String> = None;
         let mut use_mtp = false;
         let mut mtp_steps: usize = DEFAULT_QWEN4_DRAFT;
         let mut dflash_dir: Option<PathBuf> = None;
@@ -141,6 +143,16 @@ mod linux {
                 }
                 "--fp8-dense" => {
                     fp8_dense = true;
+                }
+                "--lm-head" => {
+                    let s = args
+                        .next()
+                        .context("--lm-head requires bf16, fp8, or nvfp4")?;
+                    ensure!(
+                        matches!(s.as_str(), "bf16" | "fp8" | "nvfp4"),
+                        "unknown --lm-head format {s:?} (expected bf16, fp8, or nvfp4)"
+                    );
+                    lm_head_mode = Some(s);
                 }
                 "--mtp" => {
                     use_mtp = true;
@@ -244,7 +256,9 @@ mod linux {
             .as_ref()
             .is_some_and(Qwen4Dflash2Weights::is_dmtp);
         let load_mtp = use_mtp || is_dmtp;
-        let ops = if fp8_dense || load_mtp {
+        let lm_head_nvfp4 = lm_head_mode.as_deref() == Some("nvfp4");
+        let lm_head_fp8_only = lm_head_mode.as_deref() == Some("fp8");
+        let ops = if fp8_dense || load_mtp || lm_head_nvfp4 || lm_head_fp8_only {
             Some(Qwen4Ops::load(gpu.context())?)
         } else {
             None
@@ -258,12 +272,27 @@ mod linux {
             )?;
             ensure!(loaded, "checkpoint does not contain bundled MTP weights");
         }
+        // Quantize `lm_head` directly from BF16 -> NVFP4 before `quantize_fp8_decode` so it
+        // avoids BF16 -> FP8 -> NVFP4 double quantization and drops the BF16 buffer immediately.
+        if lm_head_nvfp4 {
+            let ops_ref = ops.as_ref().expect("ops loaded");
+            weights.quantize_lm_head_nvfp4(ops_ref, gpu.stream())?;
+        }
         if fp8_dense {
             let ops_ref = ops.as_ref().expect("ops loaded");
-            weights.quantize_fp8_decode(&config, ops_ref, gpu.stream())?;
+            let quantize_lm_head = lm_head_mode.as_deref() != Some("bf16");
+            weights.quantize_fp8_decode_with_lm_head(
+                &config,
+                ops_ref,
+                gpu.stream(),
+                quantize_lm_head,
+            )?;
             if let Some(dfw) = &mut dflash_weights {
                 dfw.quantize_fp8_decode(ops_ref, gpu.stream())?;
             }
+        } else if lm_head_fp8_only {
+            let ops_ref = ops.as_ref().expect("ops loaded");
+            weights.lm_head.quantize_in_place(ops_ref, gpu.stream())?;
         }
         gpu.stream().synchronize()?;
         let load_s = t0.elapsed().as_secs_f64();
@@ -287,9 +316,21 @@ mod linux {
         } else {
             ""
         };
+        let lm_head_label = if weights.has_nvfp4_lm_head() {
+            "nvfp4"
+        } else if weights.lm_head.is_fp8() {
+            "fp8"
+        } else {
+            "bf16"
+        };
+        let lm_head_tag = if weights.has_nvfp4_lm_head() {
+            "+lm-head-nvfp4"
+        } else {
+            ""
+        };
         let mem = gpu.memory()?;
         eprintln!(
-            "loaded Qwen4-35B-A3B [{format_label}{}{draft_tag}] in {load_s:.2}s | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
+            "loaded Qwen4-35B-A3B [{format_label}{}{lm_head_tag}{draft_tag}] in {load_s:.2}s | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
             if fp8_dense { "+fp8-dense" } else { "" },
             mem.free as f64 / (1024.0 * 1024.0 * 1024.0),
             mem.total as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -387,6 +428,7 @@ mod linux {
                 "model_dir": model_dir.display().to_string(),
                 "format": format_label,
                 "fp8_dense": fp8_dense,
+                "lm_head": lm_head_label,
                 "tokens": prompt.len(),
                 "num_positions": res.num_positions,
                 "mean_nll": res.mean_nll,

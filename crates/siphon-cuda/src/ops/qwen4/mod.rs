@@ -230,6 +230,7 @@ pub struct Qwen4Ops {
     qsa_prep_kv: CudaFunction,
     qsa_prep_kv_fp8: CudaFunction,
     qsa_indexer_prep_q: CudaFunction,
+    qsa_indexer_prep_q_update_k: CudaFunction,
     qsa_indexer_update_k: CudaFunction,
     qsa_indexer_update_k_groups: CudaFunction,
     qsa_indexer_update_tail: CudaFunction,
@@ -289,6 +290,7 @@ pub struct Qwen4Ops {
     quantize_nvfp4_rows_bf16: CudaFunction,
     quantize_nvfp4_rows_fp8: CudaFunction,
     lm_head_nvfp4_argmax_1row: CudaFunction,
+    lm_head_nvfp4_rows: CudaFunction,
     scale_f32_to_bf16: CudaFunction,
     gemv_fp8: CudaFunction,
     gemv_fp8_rows: CudaFunction,
@@ -410,6 +412,7 @@ impl Qwen4Ops {
             qsa_prep_kv: get("qwen4_qsa_prep_kv")?,
             qsa_prep_kv_fp8: get("qwen4_qsa_prep_kv_fp8")?,
             qsa_indexer_prep_q: get("qwen4_qsa_indexer_prep_q")?,
+            qsa_indexer_prep_q_update_k: get("qwen4_qsa_indexer_prep_q_update_k")?,
             qsa_indexer_update_k: get("qwen4_qsa_indexer_update_k")?,
             qsa_indexer_update_k_groups: get("qwen4_qsa_indexer_update_k_groups")?,
             qsa_indexer_update_tail: get("qwen4_qsa_indexer_update_tail")?,
@@ -471,6 +474,7 @@ impl Qwen4Ops {
             quantize_nvfp4_rows_bf16: get("qwen4_quantize_nvfp4_rows_bf16")?,
             quantize_nvfp4_rows_fp8: get("qwen4_quantize_nvfp4_rows_fp8")?,
             lm_head_nvfp4_argmax_1row: get("qwen4_lm_head_nvfp4_argmax_1row")?,
+            lm_head_nvfp4_rows: get("qwen4_lm_head_nvfp4_rows")?,
             scale_f32_to_bf16: get("qwen4_scale_f32_to_bf16")?,
             gemv_fp8: get("qwen4_gemv_fp8")?,
             gemv_fp8_rows: get("qwen4_gemv_fp8_rows")?,
@@ -1516,21 +1520,127 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         // SAFETY: buffers sized for `rows` and `max_groups`.
         unsafe {
-            let prep_cfg = LaunchConfig {
-                grid_dim: (u32::try_from(rows * 4)?, 1, 1),
-                block_dim: (BLOCK_128, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut prep_args = KernelArgs::default();
-            prep_args
-                .ptr(&idx_qk, stream)
-                .ptr(q_ln_w, stream)
-                .ptr_mut(&mut *q_idx_out, stream)
-                .ptr(start_pos_ptr, stream)
-                .i32(rows_i)
-                .f32(eps)
-                .f32(rope_theta);
-            prep_args.launch_pdl(stream, &self.qsa_indexer_prep_q, prep_cfg)?;
+            if run_select && rows < 4 {
+                let fused_cfg = LaunchConfig {
+                    grid_dim: (u32::try_from(rows * 4 + 1)?, 1, 1),
+                    block_dim: (BLOCK_128, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut fused_args = KernelArgs::default();
+                fused_args
+                    .ptr(&idx_qk, stream)
+                    .ptr(q_ln_w, stream)
+                    .ptr(k_ln_w, stream)
+                    .ptr_mut(&mut *q_idx_out, stream)
+                    .ptr_mut(idx_tail, stream)
+                    .ptr_mut(&mut *k_comp_cache, stream)
+                    .ptr(start_pos_ptr, stream)
+                    .i32(rows_i)
+                    .f32(eps)
+                    .f32(rope_theta);
+                fused_args.launch_pdl(stream, &self.qsa_indexer_prep_q_update_k, fused_cfg)?;
+            } else {
+                let prep_cfg = LaunchConfig {
+                    grid_dim: (u32::try_from(rows * 4)?, 1, 1),
+                    block_dim: (BLOCK_128, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut prep_args = KernelArgs::default();
+                prep_args
+                    .ptr(&idx_qk, stream)
+                    .ptr(q_ln_w, stream)
+                    .ptr_mut(&mut *q_idx_out, stream)
+                    .ptr(start_pos_ptr, stream)
+                    .i32(rows_i)
+                    .f32(eps)
+                    .f32(rope_theta);
+                prep_args.launch_pdl(stream, &self.qsa_indexer_prep_q, prep_cfg)?;
+                if rows >= 4 {
+                    let max_groups_in_chunk = u32::try_from(rows.div_ceil(4) + 1)?;
+                    stream
+                        .launch_builder(&self.qsa_indexer_update_k_groups)
+                        .arg(&idx_qk)
+                        .arg(k_ln_w)
+                        .arg(&*idx_tail)
+                        .arg(&mut *k_comp_cache)
+                        .arg(start_pos_ptr)
+                        .arg(&rows_i)
+                        .arg(&eps)
+                        .arg(&rope_theta)
+                        .launch(LaunchConfig {
+                            grid_dim: (max_groups_in_chunk, 1, 1),
+                            block_dim: (BLOCK_128, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                    stream
+                        .launch_builder(&self.qsa_indexer_update_tail)
+                        .arg(&idx_qk)
+                        .arg(idx_tail)
+                        .arg(start_pos_ptr)
+                        .arg(&rows_i)
+                        .launch(LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (BLOCK_128, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                } else {
+                    let upd_cfg = LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut upd_args = KernelArgs::default();
+                    upd_args
+                        .ptr(&idx_qk, stream)
+                        .ptr(k_ln_w, stream)
+                        .ptr_mut(idx_tail, stream)
+                        .ptr_mut(&mut *k_comp_cache, stream)
+                        .ptr(start_pos_ptr, stream)
+                        .i32(rows_i)
+                        .f32(eps)
+                        .f32(rope_theta);
+                    upd_args.launch_pdl(stream, &self.qsa_indexer_update_k, upd_cfg)?;
+                }
+            }
+            if run_select {
+                self.launch_qsa_indexer_select(
+                    stream,
+                    q_idx_out,
+                    k_comp_cache,
+                    selected_groups,
+                    score_scratch,
+                    start_pos_ptr,
+                    rows,
+                    group_budget,
+                    max_groups,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates QSA indexer compressed keys only (skips `qsa_indexer_prep_q` when in dense mode
+    /// `pos + rows <= indexer_budget` where top-k group selection does not run).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn qsa_indexer_update_k_only(
+        &self,
+        stream: &Arc<CudaStream>,
+        idx_qk: &impl DeviceIn<bf16>,
+        k_ln_w: &CudaSlice<bf16>,
+        idx_tail: &mut CudaSlice<bf16>,
+        k_comp_cache: &mut CudaSlice<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        rows: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
+        let idx_qk = idx_qk.view();
+        let rows_i = i32::try_from(rows)?;
+        // SAFETY: buffers sized for `rows` and `max_groups`.
+        unsafe {
             if rows >= 4 {
                 let max_groups_in_chunk = u32::try_from(rows.div_ceil(4) + 1)?;
                 stream
@@ -1577,19 +1687,6 @@ impl Qwen4Ops {
                     .f32(rope_theta);
                 upd_args.launch_pdl(stream, &self.qsa_indexer_update_k, upd_cfg)?;
             }
-            if run_select {
-                self.launch_qsa_indexer_select(
-                    stream,
-                    q_idx_out,
-                    k_comp_cache,
-                    selected_groups,
-                    score_scratch,
-                    start_pos_ptr,
-                    rows,
-                    group_budget,
-                    max_groups,
-                )?;
-            }
         }
         Ok(())
     }
@@ -1628,35 +1725,43 @@ impl Qwen4Ops {
             // `[tile, 512]`, `sel_tile` holds `[tile, group_budget]`, and `k_comp_cache` holds
             // `[max_groups, 128]`.
             unsafe {
-                stream
-                    .launch_builder(&self.qsa_indexer_score)
-                    .arg(&q_tile)
-                    .arg(k_comp_cache)
-                    .arg(&mut *score_scratch)
-                    .arg(start_pos_ptr)
-                    .arg(&row_off_i)
-                    .arg(&tile_i)
-                    .arg(&gb_i)
-                    .arg(&mg_i)
-                    .launch(LaunchConfig {
+                let mut score_args = KernelArgs::default();
+                score_args
+                    .ptr(&q_tile, stream)
+                    .ptr(k_comp_cache, stream)
+                    .ptr_mut(&mut *score_scratch, stream)
+                    .ptr(start_pos_ptr, stream)
+                    .i32(row_off_i)
+                    .i32(tile_i)
+                    .i32(gb_i)
+                    .i32(mg_i);
+                score_args.launch_pdl(
+                    stream,
+                    &self.qsa_indexer_score,
+                    LaunchConfig {
                         grid_dim: (g_blocks, y_blocks, 1),
                         block_dim: (BLOCK_256, 1, 1),
                         shared_mem_bytes: 0,
-                    })?;
-                stream
-                    .launch_builder(&self.qsa_indexer_topk)
-                    .arg(&*score_scratch)
-                    .arg(&mut sel_tile)
-                    .arg(start_pos_ptr)
-                    .arg(&row_off_i)
-                    .arg(&tile_i)
-                    .arg(&gb_i)
-                    .arg(&mg_i)
-                    .launch(LaunchConfig {
+                    },
+                )?;
+                let mut topk_args = KernelArgs::default();
+                topk_args
+                    .ptr(&*score_scratch, stream)
+                    .ptr_mut(&mut sel_tile, stream)
+                    .ptr(start_pos_ptr, stream)
+                    .i32(row_off_i)
+                    .i32(tile_i)
+                    .i32(gb_i)
+                    .i32(mg_i);
+                topk_args.launch_pdl(
+                    stream,
+                    &self.qsa_indexer_topk,
+                    LaunchConfig {
                         grid_dim: (u32::try_from(tile)?, 1, 1),
                         block_dim: (BLOCK_1024, 1, 1),
                         shared_mem_bytes: 0,
-                    })?;
+                    },
+                )?;
             }
             r0 += tile;
         }
@@ -1710,26 +1815,25 @@ impl Qwen4Ops {
         let nkv_i = i32::try_from(num_kv_heads)?;
         // SAFETY: FP8 KV caches are sized for capacity >= pos + rows.
         unsafe {
-            stream
-                .launch_builder(&self.qsa_prep_kv_fp8)
-                .arg(&q_proj_out)
-                .arg(&k_proj_out)
-                .arg(&v_proj_out)
-                .arg(q_norm_w)
-                .arg(k_norm_w)
-                .arg(&mut q_out)
-                .arg(&mut gate_out)
-                .arg(k_quant)
-                .arg(k_scales)
-                .arg(v_quant)
-                .arg(v_scales)
-                .arg(start_pos_ptr)
-                .arg(&rows_i)
-                .arg(&nq_i)
-                .arg(&nkv_i)
-                .arg(&eps)
-                .arg(&rope_theta)
-                .launch(cfg)?;
+            let mut args = KernelArgs::default();
+            args.ptr(&q_proj_out, stream)
+                .ptr(&k_proj_out, stream)
+                .ptr(&v_proj_out, stream)
+                .ptr(q_norm_w, stream)
+                .ptr(k_norm_w, stream)
+                .ptr_mut(&mut q_out, stream)
+                .ptr_mut(&mut gate_out, stream)
+                .ptr_mut(k_quant, stream)
+                .ptr_mut(k_scales, stream)
+                .ptr_mut(v_quant, stream)
+                .ptr_mut(v_scales, stream)
+                .ptr(start_pos_ptr, stream)
+                .i32(rows_i)
+                .i32(nq_i)
+                .i32(nkv_i)
+                .f32(eps)
+                .f32(rope_theta);
+            args.launch_pdl(stream, &self.qsa_prep_kv_fp8, cfg)?;
         }
         Ok(())
     }
@@ -1939,28 +2043,31 @@ impl Qwen4Ops {
         let gb_i = i32::try_from(group_budget)?;
         let zero_off_i = 0i32;
         let null_ptr = 0u64;
-        // SAFETY: `split` buffers hold `[max_rows, num_q_heads, 32]` partials; KV caches cover `pos + rows`.
+        // SAFETY: `split` buffers hold `[max_rows, num_q_heads, 64]` partials; KV caches cover `pos + rows`.
         unsafe {
-            stream
-                .launch_builder(&self.qsa_attention_fp8_split_gqa8)
-                .arg(&q)
-                .arg(k_quant)
-                .arg(k_scales)
-                .arg(v_quant)
-                .arg(v_scales)
-                .arg(&selected_groups)
-                .arg(&selected_groups)
-                .arg(&null_ptr)
-                .arg(&mut split.part_m)
-                .arg(&mut split.part_l)
-                .arg(&mut split.part_o)
-                .arg(start_pos_ptr)
-                .arg(&zero_off_i)
-                .arg(&rows_i)
-                .arg(&nq_i)
-                .arg(&nkv_i)
-                .arg(&gb_i)
-                .launch(LaunchConfig {
+            let mut split_args = KernelArgs::default();
+            split_args
+                .ptr(&q, stream)
+                .ptr(k_quant, stream)
+                .ptr(k_scales, stream)
+                .ptr(v_quant, stream)
+                .ptr(v_scales, stream)
+                .ptr(&selected_groups, stream)
+                .ptr(&selected_groups, stream)
+                .u64(null_ptr)
+                .ptr_mut(&mut split.part_m, stream)
+                .ptr_mut(&mut split.part_l, stream)
+                .ptr_mut(&mut split.part_o, stream)
+                .ptr(start_pos_ptr, stream)
+                .i32(zero_off_i)
+                .i32(rows_i)
+                .i32(nq_i)
+                .i32(nkv_i)
+                .i32(gb_i);
+            split_args.launch_pdl(
+                stream,
+                &self.qsa_attention_fp8_split_gqa8,
+                LaunchConfig {
                     grid_dim: (
                         u32::try_from(rows)?,
                         u32::try_from(num_kv_heads)?,
@@ -1968,10 +2075,11 @@ impl Qwen4Ops {
                     ),
                     block_dim: (64, 1, 1),
                     shared_mem_bytes: 0,
-                })?;
+                },
+            )?;
             let red_cfg = LaunchConfig {
-                grid_dim: (u32::try_from(rows)?, u32::try_from(num_q_heads)?, 4),
-                block_dim: (64, 1, 1),
+                grid_dim: (u32::try_from(rows)?, u32::try_from(num_q_heads)?, 8),
+                block_dim: (32, 1, 1),
                 shared_mem_bytes: 0,
             };
             let mut red_args = KernelArgs::default();
@@ -2216,8 +2324,8 @@ impl Qwen4Ops {
                         .arg(&tile_i)
                         .arg(&nq_i)
                         .launch(LaunchConfig {
-                            grid_dim: (u32::try_from(tile)?, u32::try_from(num_q_heads)?, 4),
-                            block_dim: (64, 1, 1),
+                            grid_dim: (u32::try_from(tile)?, u32::try_from(num_q_heads)?, 8),
+                            block_dim: (32, 1, 1),
                             shared_mem_bytes: 0,
                         })?;
                 } else {
@@ -2240,8 +2348,8 @@ impl Qwen4Ops {
                         .arg(&nkv_i)
                         .arg(&gb_i)
                         .launch(LaunchConfig {
-                            grid_dim: (u32::try_from(tile)?, u32::try_from(num_q_heads)?, 4),
-                            block_dim: (64, 1, 1),
+                            grid_dim: (u32::try_from(tile)?, u32::try_from(num_q_heads)?, 8),
+                            block_dim: (32, 1, 1),
                             shared_mem_bytes: 0,
                         })?;
                 }
@@ -3584,6 +3692,98 @@ impl Qwen4Ops {
         // SAFETY: partials hold `tiles` elements written by the preceding PDL kernel.
         unsafe {
             red_args.launch_pdl(stream, &self.argmax_partials_conf, red_cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Fused PDL 1-row NVFP4 target LM head (`K = 2048`) + full-vocab greedy argmax (skips
+    /// `sum_exp` computation).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the two PDL CUDA kernel signatures"
+    )]
+    pub fn lm_head_nvfp4_argmax_1row(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u8>,
+        s: &CudaSlice<u8>,
+        s2: &CudaSlice<f32>,
+        x: &impl DeviceIn<bf16>,
+        partial_vals: &mut CudaSlice<f32>,
+        partial_idxs: &mut CudaSlice<i32>,
+        out_id: &mut impl DeviceOut<u32>,
+        vocab: usize,
+    ) -> anyhow::Result<()> {
+        let tiles = vocab.div_ceil(16);
+        let x = x.view();
+        ensure!(x.len() >= 2048, "lm_head_nvfp4_argmax_1row requires K=2048");
+        ensure!(partial_vals.len() >= tiles && partial_idxs.len() >= tiles);
+
+        let null_ptr = 0u64;
+        let mut head_args = KernelArgs::default();
+        head_args
+            .ptr(w, stream)
+            .ptr(s, stream)
+            .ptr(s2, stream)
+            .ptr(&x, stream)
+            .ptr_mut(&mut *partial_vals, stream)
+            .ptr_mut(&mut *partial_idxs, stream)
+            .u64(null_ptr)
+            .i32(i32::try_from(vocab)?);
+        let head_cfg = LaunchConfig {
+            grid_dim: (u32::try_from(tiles)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: only read-only weights `(w, s, s2)` are preloaded before `pdl_wait()`.
+        unsafe {
+            head_args.launch_pdl(stream, &self.lm_head_nvfp4_argmax_1row, head_cfg)?;
+        }
+        self.argmax_partials(stream, partial_vals, partial_idxs, out_id, 1, tiles, tiles)
+    }
+
+    /// Multi-row NVFP4 LM head (`K = 2048`) producing BF16 logits `[rows, vocab]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn lm_head_nvfp4_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        weight: &CudaSlice<u8>,
+        scales: &CudaSlice<u8>,
+        s2: &CudaSlice<f32>,
+        input: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        vocab: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(k == 2048, "lm_head_nvfp4_rows requires K=2048, got {k}");
+        let input = input.view();
+        let mut out = out.view_mut();
+        let rows_i = i32::try_from(rows)?;
+        let vocab_i = i32::try_from(vocab)?;
+        let mut builder = stream.launch_builder(&self.lm_head_nvfp4_rows);
+        builder
+            .arg(weight)
+            .arg(scales)
+            .arg(s2)
+            .arg(&input)
+            .arg(&mut out)
+            .arg(&rows_i)
+            .arg(&vocab_i);
+        // SAFETY: callers size `input` for `[rows, 2048]` and `out` for `[rows, vocab]`.
+        unsafe {
+            builder.launch(LaunchConfig {
+                grid_dim: (
+                    u32::try_from(vocab.div_ceil(8))?,
+                    u32::try_from(rows.div_ceil(8))?,
+                    1,
+                ),
+                block_dim: (BLOCK_256, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
         }
         Ok(())
     }
@@ -6439,8 +6639,8 @@ impl Qwen4Ops {
                 stream,
                 &self.qsa_attention_fp8_split_reduce,
                 LaunchConfig {
-                    grid_dim: (u32::try_from(batch)?, u32::try_from(num_q_heads)?, 4),
-                    block_dim: (64, 1, 1),
+                    grid_dim: (u32::try_from(batch)?, u32::try_from(num_q_heads)?, 8),
+                    block_dim: (32, 1, 1),
                     shared_mem_bytes: 0,
                 },
             )?;

@@ -847,6 +847,10 @@ impl MtpNvfp4LmHead {
                     stream, &fp8.q, &fp8.scale, &mut w, &mut s, &mut s2, vocab, k,
                 )?;
             }
+            Qwen4DenseMatrix::Nvfp4(_) => {
+                // Target `lm_head` is already NVFP4; reuse it directly without duplicating ~274 MiB.
+                return Ok(None);
+            }
         }
         stream.synchronize()?;
         Ok(Some(Self { w, s, s2, vocab }))
@@ -1190,6 +1194,7 @@ fn dense_prefetch(m: &Qwen4DenseMatrix) -> &dyn Prefetch {
     match m {
         Qwen4DenseMatrix::Bf16 { w, .. } => w,
         Qwen4DenseMatrix::Fp8(fp8) => &fp8.q,
+        Qwen4DenseMatrix::Nvfp4(nv) => &nv.w,
     }
 }
 
@@ -1292,7 +1297,11 @@ impl DenseLinear {
         self.linear.gemm_bf16(stream, &mut gemms, m)
     }
 
-    /// Runs a homogeneous batch of BF16 or FP8 projections sharing `k` and `m`.
+    /// Runs a homogeneous batch of BF16, FP8, or NVFP4 projections sharing `k` and `m`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches BF16, FP8, and NVFP4 linear paths across row shapes"
+    )]
     pub(crate) fn run(
         &self,
         stream: &Arc<CudaStream>,
@@ -1304,6 +1313,17 @@ impl DenseLinear {
         if products.is_empty() {
             return Ok(());
         }
+        if products[0].w.is_nvfp4() {
+            for p in products.iter_mut() {
+                let Qwen4DenseMatrix::Nvfp4(nv) = p.w else {
+                    unreachable!("DenseLinear::run requires homogeneous BF16/FP8/NVFP4 batch");
+                };
+                ops.lm_head_nvfp4_rows(
+                    stream, &nv.w, &nv.s, &nv.s2, &p.x, &mut p.out, m, nv.rows, nv.k,
+                )?;
+            }
+            return Ok(());
+        }
         let is_fp8 = products[0].w.is_fp8();
         let k = products[0].w.k();
         if !is_fp8 {
@@ -1311,8 +1331,8 @@ impl DenseLinear {
                 .iter_mut()
                 .map(|p| match p.w {
                     Qwen4DenseMatrix::Bf16 { w, .. } => Bf16Proj::new(w, &p.x, &mut p.out),
-                    Qwen4DenseMatrix::Fp8(_) => {
-                        unreachable!("DenseLinear::run requires homogeneous BF16/FP8 batch")
+                    Qwen4DenseMatrix::Fp8(_) | Qwen4DenseMatrix::Nvfp4(_) => {
+                        unreachable!("DenseLinear::run requires homogeneous BF16/FP8/NVFP4 batch")
                     }
                 })
                 .collect();
@@ -1369,8 +1389,8 @@ impl DenseLinear {
                         &p.x,
                         &mut p.out,
                     ),
-                    Qwen4DenseMatrix::Bf16 { .. } => {
-                        unreachable!("DenseLinear::run requires homogeneous BF16/FP8 batch")
+                    Qwen4DenseMatrix::Bf16 { .. } | Qwen4DenseMatrix::Nvfp4(_) => {
+                        unreachable!("DenseLinear::run requires homogeneous BF16/FP8/NVFP4 batch")
                     }
                 })
                 .collect();
@@ -1427,6 +1447,23 @@ impl DenseLinear {
         out_ids: &mut impl DeviceOut<u32>,
         m: usize,
     ) -> anyhow::Result<bool> {
+        if let Qwen4DenseMatrix::Nvfp4(nv) = lm_head {
+            if m == 1 && nv.k == 2048 {
+                ops.lm_head_nvfp4_argmax_1row(
+                    stream,
+                    &nv.w,
+                    &nv.s,
+                    &nv.s2,
+                    x,
+                    partial_vals,
+                    partial_idxs,
+                    out_ids,
+                    nv.rows,
+                )?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         if self.cublaslt.is_some() || !(1..=32).contains(&m) || lm_head.k() != 2048 {
             return Ok(false);
         }
@@ -1439,6 +1476,7 @@ impl DenseLinear {
                 rows: f.rows,
                 k: f.k,
             },
+            Qwen4DenseMatrix::Nvfp4(_) => unreachable!("handled above"),
         };
         let stride = self.rows.run_argmax(
             stream,
@@ -1474,7 +1512,7 @@ impl DenseLinear {
                     x: p.x.slice(..),
                     out: p.out.slice_mut(..),
                 },
-                Qwen4DenseMatrix::Bf16 { .. } => {
+                Qwen4DenseMatrix::Bf16 { .. } | Qwen4DenseMatrix::Nvfp4(_) => {
                     unreachable!("DenseLinear::run requires homogeneous BF16/FP8 batch")
                 }
             })
@@ -4472,6 +4510,23 @@ impl Qwen4Model {
                         nv_head.vocab,
                     )?;
                     true
+                } else if let Qwen4DenseMatrix::Nvfp4(nv_head) = &self.weights.lm_head
+                    && nv_head.k == 2048
+                {
+                    self.ops.lm_head_nvfp4_argmax_1row_conf(
+                        &self.stream,
+                        &nv_head.w,
+                        &nv_head.s,
+                        &nv_head.s2,
+                        &last_hidden,
+                        &mut self.scratch.argmax_vals,
+                        &mut self.scratch.argmax_idxs,
+                        &mut mtp.argmax_sum_exp,
+                        &mut self.scratch.next_token,
+                        &mut mtp.pending_t1_conf,
+                        nv_head.rows,
+                    )?;
+                    true
                 } else {
                     self.linear.lm_head_argmax(
                         &self.stream,
@@ -4694,7 +4749,7 @@ impl Qwen4Model {
                     )?;
                 }
             }
-            Qwen4DenseMatrix::Fp8(_) => {
+            Qwen4DenseMatrix::Fp8(_) | Qwen4DenseMatrix::Nvfp4(_) => {
                 {
                     let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
                     linear.run(
@@ -6145,24 +6200,38 @@ impl Qwen4Model {
                     if qsa_forked {
                         self.fork_event.record(&self.stream)?;
                         self.aux_stream.wait(&self.fork_event)?;
-                        self.ops.qsa_indexer(
-                            &self.aux_stream,
-                            &self.scratch.idx_qk.slice(..rows * idx_dim),
-                            &qsa.idx_q_norm,
-                            &qsa.idx_k_norm,
-                            &mut self.scratch.q_idx,
-                            &mut st.idx_tail,
-                            &mut st.k_comp_cache,
-                            &mut self.scratch.selected_groups,
-                            &mut self.scratch.idx_scores,
-                            &self.scratch.pos_dev,
-                            rows,
-                            group_budget,
-                            score_groups,
-                            eps,
-                            rope_theta,
-                            run_select,
-                        )?;
+                        if run_select {
+                            self.ops.qsa_indexer(
+                                &self.aux_stream,
+                                &self.scratch.idx_qk.slice(..rows * idx_dim),
+                                &qsa.idx_q_norm,
+                                &qsa.idx_k_norm,
+                                &mut self.scratch.q_idx,
+                                &mut st.idx_tail,
+                                &mut st.k_comp_cache,
+                                &mut self.scratch.selected_groups,
+                                &mut self.scratch.idx_scores,
+                                &self.scratch.pos_dev,
+                                rows,
+                                group_budget,
+                                score_groups,
+                                eps,
+                                rope_theta,
+                                true,
+                            )?;
+                        } else {
+                            self.ops.qsa_indexer_update_k_only(
+                                &self.aux_stream,
+                                &self.scratch.idx_qk.slice(..rows * idx_dim),
+                                &qsa.idx_k_norm,
+                                &mut st.idx_tail,
+                                &mut st.k_comp_cache,
+                                &self.scratch.pos_dev,
+                                rows,
+                                eps,
+                                rope_theta,
+                            )?;
+                        }
                         self.join_event.record(&self.aux_stream)?;
                     }
                     st.kv.prep_kv(
@@ -6184,7 +6253,7 @@ impl Qwen4Model {
                     )?;
                     if qsa_forked {
                         self.stream.wait(&self.join_event)?;
-                    } else {
+                    } else if run_select {
                         self.ops.qsa_indexer(
                             &self.stream,
                             &self.scratch.idx_qk.slice(..rows * idx_dim),
@@ -6201,7 +6270,19 @@ impl Qwen4Model {
                             score_groups,
                             eps,
                             rope_theta,
-                            run_select,
+                            true,
+                        )?;
+                    } else {
+                        self.ops.qsa_indexer_update_k_only(
+                            &self.stream,
+                            &self.scratch.idx_qk.slice(..rows * idx_dim),
+                            &qsa.idx_k_norm,
+                            &mut st.idx_tail,
+                            &mut st.k_comp_cache,
+                            &self.scratch.pos_dev,
+                            rows,
+                            eps,
+                            rope_theta,
                         )?;
                     }
                     st.kv.attention(

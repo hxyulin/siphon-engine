@@ -76,6 +76,7 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     "qwen4_rms_norm_gated": {"weight"},
     "qwen4_qsa_prep_kv_fp8": {"q_norm_w", "k_norm_w"},
     "qwen4_qsa_indexer_prep_q": {"q_ln_w"},
+    "qwen4_qsa_indexer_prep_q_update_k": {"q_ln_w", "k_ln_w"},
     "qwen4_qsa_indexer_prep_q_batch": {"q_ln_w", "positions"},
     "qwen4_qsa_indexer_update_k": {"k_ln_w"},
     "qwen4_qsa_indexer_update_k_batch": {"k_ln_w", "tail_ptrs", "k_comp_ptrs", "slot_ids", "positions"},
@@ -90,7 +91,9 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     "qwen4_linear_fp8_k4096_warp_rows": {"w0", "s0", "w1", "s1", "w2", "s2", "w3", "s3"},
     "qwen4_linear_fp8_k4096_warp_rows16": {"w0", "s0", "w1", "s1", "w2", "s2", "w3", "s3"},
     "qwen4_experts_gate_up_nvfp4_decode": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
-    "qwen4_experts_down_combine_nvfp4_decode": {"down_w", "down_s", "down_s2"},
+    # `topk_ids`/`topk_weights` are written by `moe_router_256`, which completes strictly before
+    # `experts_gate_up_nvfp4_decode`'s `pdl_wait() -> pdl_trigger()` launches `down_combine`.
+    "qwen4_experts_down_combine_nvfp4_decode": {"down_w", "down_s", "down_s2", "topk_ids", "topk_weights"},
     "qwen4_experts_gate_up_nvfp4_dedup": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
     "qwen4_experts_down_nvfp4_dedup": {"down_w", "down_s", "down_s2"},
     "qwen4_project_out_basis": {"basis"},

@@ -41,7 +41,60 @@ impl Qwen4Fp8Matrix {
     }
 }
 
-/// Dense linear projection matrix stored in either BF16 or per-row E4M3 FP8.
+/// Per-row Four-Over-Six NVFP4 quantized copy of a `[rows, k]` matrix (`k % 16 == 0`).
+#[derive(Debug)]
+pub struct Qwen4Nvfp4Matrix {
+    /// Packed E2M1 nibble pairs, U8 `[rows, k / 2]`.
+    pub w: CudaSlice<u8>,
+    /// Group-16 E4M3 block scales, U8 `[rows, k / 16]`.
+    pub s: CudaSlice<u8>,
+    /// Per-row F32 outer scales (`amax / 1536`), `[rows]`.
+    pub s2: CudaSlice<f32>,
+    /// Number of output rows.
+    pub rows: usize,
+    /// Input width (multiple of 16).
+    pub k: usize,
+}
+
+impl Qwen4Nvfp4Matrix {
+    /// Quantizes a BF16 `[rows, k]` device matrix to per-row Four-Over-Six NVFP4.
+    pub fn from_bf16(
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+        src: &CudaSlice<bf16>,
+        rows: usize,
+        k: usize,
+    ) -> anyhow::Result<Self> {
+        let mut w = stream.alloc_zeros::<u8>(rows * (k / 2))?;
+        let mut s = stream.alloc_zeros::<u8>(rows * (k / 16))?;
+        let mut s2 = stream.alloc_zeros::<f32>(rows)?;
+        ops.quantize_nvfp4_rows_bf16(stream, src, &mut w, &mut s, &mut s2, rows, k)?;
+        Ok(Self { w, s, s2, rows, k })
+    }
+
+    /// Quantizes a per-row FP8 `[rows, k]` device matrix to per-row Four-Over-Six NVFP4.
+    pub fn from_fp8(
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+        src: &Qwen4Fp8Matrix,
+    ) -> anyhow::Result<Self> {
+        let mut w = stream.alloc_zeros::<u8>(src.rows * (src.k / 2))?;
+        let mut s = stream.alloc_zeros::<u8>(src.rows * (src.k / 16))?;
+        let mut s2 = stream.alloc_zeros::<f32>(src.rows)?;
+        ops.quantize_nvfp4_rows_fp8(
+            stream, &src.q, &src.scale, &mut w, &mut s, &mut s2, src.rows, src.k,
+        )?;
+        Ok(Self {
+            w,
+            s,
+            s2,
+            rows: src.rows,
+            k: src.k,
+        })
+    }
+}
+
+/// Dense linear projection matrix stored in BF16, per-row E4M3 FP8, or Four-Over-Six NVFP4.
 ///
 /// Converting in-place via [`Self::quantize_in_place`] drops the BF16 buffer immediately,
 /// reducing VRAM by ~2.3 GiB on Qwen 4 35B-A3B while halving dense decode/verify traffic
@@ -59,6 +112,8 @@ pub enum Qwen4DenseMatrix {
     },
     /// Per-row E4M3 FP8 `[rows, k]` + F32 scales `[rows]`.
     Fp8(Qwen4Fp8Matrix),
+    /// Per-row Four-Over-Six NVFP4 `[rows, k]` (opt-in for `lm_head`, boxed to keep enum small).
+    Nvfp4(Box<Qwen4Nvfp4Matrix>),
 }
 
 impl Qwen4DenseMatrix {
@@ -70,19 +125,21 @@ impl Qwen4DenseMatrix {
 
     /// Output rows of this matrix.
     #[must_use]
-    pub const fn rows(&self) -> usize {
+    pub fn rows(&self) -> usize {
         match self {
             Self::Bf16 { rows, .. } => *rows,
             Self::Fp8(m) => m.rows,
+            Self::Nvfp4(m) => m.rows,
         }
     }
 
     /// Input width of this matrix.
     #[must_use]
-    pub const fn k(&self) -> usize {
+    pub fn k(&self) -> usize {
         match self {
             Self::Bf16 { k, .. } => *k,
             Self::Fp8(m) => m.k,
+            Self::Nvfp4(m) => m.k,
         }
     }
 
@@ -92,12 +149,18 @@ impl Qwen4DenseMatrix {
         matches!(self, Self::Fp8(_))
     }
 
+    /// Whether this matrix is stored in per-row Four-Over-Six NVFP4.
+    #[must_use]
+    pub const fn is_nvfp4(&self) -> bool {
+        matches!(self, Self::Nvfp4(_))
+    }
+
     /// Returns the BF16 device slice if unquantized.
     #[must_use]
     pub const fn as_bf16(&self) -> Option<&CudaSlice<bf16>> {
         match self {
             Self::Bf16 { w, .. } => Some(w),
-            Self::Fp8(_) => None,
+            Self::Fp8(_) | Self::Nvfp4(_) => None,
         }
     }
 
@@ -116,6 +179,26 @@ impl Qwen4DenseMatrix {
             stream.synchronize()?;
             *self = Self::Fp8(fp8);
         }
+        Ok(())
+    }
+
+    /// Quantizes a BF16 or FP8 matrix in-place to Four-Over-Six NVFP4 and drops the source buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if GPU allocation, quantization, or synchronization fails.
+    pub fn quantize_nvfp4_in_place(
+        &mut self,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+    ) -> anyhow::Result<()> {
+        let nv = match self {
+            Self::Bf16 { w, rows, k } => Qwen4Nvfp4Matrix::from_bf16(ops, stream, w, *rows, *k)?,
+            Self::Fp8(fp8) => Qwen4Nvfp4Matrix::from_fp8(ops, stream, fp8)?,
+            Self::Nvfp4(_) => return Ok(()),
+        };
+        stream.synchronize()?;
+        *self = Self::Nvfp4(Box::new(nv));
         Ok(())
     }
 }
@@ -1381,10 +1464,30 @@ impl Qwen4Weights {
         }
     }
 
-    /// Whether dense projections and `lm_head` have been quantized to per-row FP8.
+    /// Whether dense projections have been quantized to per-row FP8.
     #[must_use]
     pub const fn has_fp8_dense(&self) -> bool {
-        self.lm_head.is_fp8()
+        self.final_hc.input_mix_down.is_fp8()
+    }
+
+    /// Whether `lm_head` has been quantized to Four-Over-Six NVFP4.
+    #[must_use]
+    pub const fn has_nvfp4_lm_head(&self) -> bool {
+        self.lm_head.is_nvfp4()
+    }
+
+    /// Quantizes `lm_head` in-place to per-row Four-Over-Six NVFP4 and drops the BF16/FP8 copy,
+    /// saving ~212 MiB VRAM vs FP8 (~700 MiB vs BF16) and cutting `B=1` LM-head bandwidth ~1.8x.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if quantization or GPU synchronization fails.
+    pub fn quantize_lm_head_nvfp4(
+        &mut self,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+    ) -> anyhow::Result<()> {
+        self.lm_head.quantize_nvfp4_in_place(ops, stream)
     }
 
     /// Loads a Qwen 4 MoE checkpoint (BF16, official FP8-b128, or NVFP4) onto `stream`,
@@ -1485,9 +1588,25 @@ impl Qwen4Weights {
     /// Returns an error if GPU allocation or FP8 quantization fails.
     pub fn quantize_fp8_decode(
         &mut self,
+        config: &Qwen4Config,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+    ) -> anyhow::Result<()> {
+        self.quantize_fp8_decode_with_lm_head(config, ops, stream, true)
+    }
+
+    /// Like [`Self::quantize_fp8_decode`], optionally leaving `lm_head` untouched (e.g., when
+    /// keeping `lm_head` in BF16 or using opt-in NVFP4).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if GPU allocation or FP8 quantization fails.
+    pub fn quantize_fp8_decode_with_lm_head(
+        &mut self,
         _config: &Qwen4Config,
         ops: &Qwen4Ops,
         stream: &Arc<CudaStream>,
+        quantize_lm_head: bool,
     ) -> anyhow::Result<()> {
         let quant_hc = |hc: &mut HyperConnectionWeights| -> anyhow::Result<()> {
             hc.input_mix_down.quantize_in_place(ops, stream)?;
@@ -1536,7 +1655,9 @@ impl Qwen4Weights {
             mtp.moe.shared_up_proj.quantize_in_place(ops, stream)?;
             mtp.moe.shared_down_proj.quantize_in_place(ops, stream)?;
         }
-        self.lm_head.quantize_in_place(ops, stream)?;
+        if quantize_lm_head {
+            self.lm_head.quantize_in_place(ops, stream)?;
+        }
         Ok(())
     }
 }
