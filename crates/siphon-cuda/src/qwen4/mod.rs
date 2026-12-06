@@ -14,5 +14,5 @@ pub use model::{
 };
 pub use weights::{
     PleNgramTable, Qwen4Abliteration, Qwen4BasisEdit, Qwen4ExpertFormat, Qwen4LayerEdit,
-    Qwen4MtpRoutedExperts, Qwen4RoutedExperts, Qwen4Weights,
+    Qwen4LmHeadPrecision, Qwen4MtpRoutedExperts, Qwen4RoutedExperts, Qwen4Weights,
 };

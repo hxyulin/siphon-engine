@@ -26,7 +26,7 @@ mod linux {
         ops::{qwen4::Qwen4Ops, sample::Sampling},
         qwen4::{
             DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, Qwen4Abliteration,
-            Qwen4Dflash2Weights, Qwen4KvMode, Qwen4Model, Qwen4Weights,
+            Qwen4Dflash2Weights, Qwen4KvMode, Qwen4LmHeadPrecision, Qwen4Model, Qwen4Weights,
         },
     };
 
@@ -246,7 +246,30 @@ mod linux {
         let config = Qwen4Config::load(&model_dir)?;
         let t0 = Instant::now();
         let checkpoint = Checkpoint::open(&model_dir)?;
-        let mut weights = Qwen4Weights::load(&checkpoint, &config, gpu.stream())?;
+        let lm_head_precision = match lm_head_mode.as_deref() {
+            Some("nvfp4") => Qwen4LmHeadPrecision::Nvfp4,
+            Some("fp8") => Qwen4LmHeadPrecision::Fp8,
+            Some("bf16") => Qwen4LmHeadPrecision::Bf16,
+            _ if fp8_dense => Qwen4LmHeadPrecision::Fp8,
+            _ => Qwen4LmHeadPrecision::Bf16,
+        };
+        let need_ops_for_load = fp8_dense
+            || lm_head_precision != Qwen4LmHeadPrecision::Bf16
+            || use_mtp
+            || dflash_dir.is_some();
+        let ops = if need_ops_for_load {
+            Some(Qwen4Ops::load(gpu.context())?)
+        } else {
+            None
+        };
+        let mut weights = Qwen4Weights::load_with_options(
+            &checkpoint,
+            &config,
+            gpu.stream(),
+            ops.as_ref(),
+            fp8_dense,
+            lm_head_precision,
+        )?;
         let mut dflash_weights = if let Some(dir) = &dflash_dir {
             Some(Qwen4Dflash2Weights::load(dir, &config, gpu.stream())?)
         } else {
@@ -256,13 +279,6 @@ mod linux {
             .as_ref()
             .is_some_and(Qwen4Dflash2Weights::is_dmtp);
         let load_mtp = use_mtp || is_dmtp;
-        let lm_head_nvfp4 = lm_head_mode.as_deref() == Some("nvfp4");
-        let lm_head_fp8_only = lm_head_mode.as_deref() == Some("fp8");
-        let ops = if fp8_dense || load_mtp || lm_head_nvfp4 || lm_head_fp8_only {
-            Some(Qwen4Ops::load(gpu.context())?)
-        } else {
-            None
-        };
         if load_mtp {
             let loaded = weights.load_mtp(
                 &checkpoint,
@@ -272,27 +288,14 @@ mod linux {
             )?;
             ensure!(loaded, "checkpoint does not contain bundled MTP weights");
         }
-        // Quantize `lm_head` directly from BF16 -> NVFP4 before `quantize_fp8_decode` so it
-        // avoids BF16 -> FP8 -> NVFP4 double quantization and drops the BF16 buffer immediately.
-        if lm_head_nvfp4 {
-            let ops_ref = ops.as_ref().expect("ops loaded");
-            weights.quantize_lm_head_nvfp4(ops_ref, gpu.stream())?;
-        }
         if fp8_dense {
             let ops_ref = ops.as_ref().expect("ops loaded");
-            let quantize_lm_head = lm_head_mode.as_deref() != Some("bf16");
-            weights.quantize_fp8_decode_with_lm_head(
-                &config,
-                ops_ref,
-                gpu.stream(),
-                quantize_lm_head,
-            )?;
+            if load_mtp {
+                weights.quantize_fp8_decode_with_lm_head(&config, ops_ref, gpu.stream(), false)?;
+            }
             if let Some(dfw) = &mut dflash_weights {
                 dfw.quantize_fp8_decode(ops_ref, gpu.stream())?;
             }
-        } else if lm_head_fp8_only {
-            let ops_ref = ops.as_ref().expect("ops loaded");
-            weights.lm_head.quantize_in_place(ops_ref, gpu.stream())?;
         }
         gpu.stream().synchronize()?;
         let load_s = t0.elapsed().as_secs_f64();
