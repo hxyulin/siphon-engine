@@ -21,7 +21,12 @@ const BLOCK_128: u32 = 128;
 const GROUP_TILE_T: usize = 64;
 const GROUP_FP8_SMEM: usize = 3 * (128 * 64 + 64 * 64 * 2); // 49_152 B
 const GROUP_NVFP4_SMEM: usize = 3 * (128 * 32 + 64 * 64 * 2) + 2 * (128 * 8); // 38_912 B
-const GROUP_NVFP4_TC_SMEM: usize = 3 * (192 * 64) + 2 * (192 * 16); // 43_008 B
+const GROUP_NVFP4_TC_SMEM: usize = if cfg!(sm89) {
+    // 3 * (128 * 32 + 64 * 64) + 2 * (128 * 16) + 176 * 8 = 30_080 B
+    3 * (128 * 32 + 64 * 64) + 2 * (128 * 16) + 176 * 8
+} else {
+    3 * (192 * 64) + 2 * (192 * 16) // 43_008 B
+};
 
 /// Reusable ~69 MiB GPU staging buffer for `HostMapped` FP8-g32 QSA KV caches.
 ///
@@ -217,7 +222,11 @@ impl Qwen4ExpertGroupScratch {
         let max_pairs = (max_rows * top_k).max(1);
         let max_tiles = Self::max_tiles_for(max_pairs, num_experts).max(1);
         let (q_val_len, q_scales_len, q_outer_len) = if cfg!(sm89) {
-            (1, 1, 1)
+            (
+                (max_rows * hidden).max(max_pairs * (hidden / 2)).max(1),
+                1,
+                max_pairs,
+            )
         } else {
             (
                 (max_pairs * (hidden / 2)).max(1),
@@ -435,10 +444,8 @@ impl Qwen4Ops {
         let quantize_rows_nvfp4 = get_exp("qwen4_quantize_rows_nvfp4")?;
         let experts_gate_up_nvfp4_tc = get_exp("qwen4_experts_gate_up_nvfp4_tc")?;
         let experts_down_nvfp4_tc = get_exp("qwen4_experts_down_nvfp4_tc")?;
-        if !cfg!(sm89) {
-            set_max_dynamic_smem(&experts_gate_up_nvfp4_tc, GROUP_NVFP4_TC_SMEM)?;
-            set_max_dynamic_smem(&experts_down_nvfp4_tc, GROUP_NVFP4_TC_SMEM)?;
-        }
+        set_max_dynamic_smem(&experts_gate_up_nvfp4_tc, GROUP_NVFP4_TC_SMEM)?;
+        set_max_dynamic_smem(&experts_down_nvfp4_tc, GROUP_NVFP4_TC_SMEM)?;
         let gdn_chunk64_wy = get("qwen4_gdn_chunk64_wy")?;
         set_max_dynamic_smem(&gdn_chunk64_wy, 50_176)?;
         Ok(Self {
@@ -6237,13 +6244,20 @@ impl Qwen4Ops {
         let hidden_i = i32::try_from(hidden)?;
         let max_tiles_u = u32::try_from(max_tiles)?;
 
-        let use_nvfp4_tc = !cfg!(sm89)
-            && rows >= 64
-            && hidden.is_multiple_of(128)
-            && inter.is_multiple_of(128)
-            && scratch.q_val.len() >= (pairs * (inter / 2)).max(rows * (hidden / 2))
-            && scratch.q_scales.len() >= (pairs * (inter / 16)).max(rows * (hidden / 16))
-            && scratch.q_outer.len() >= pairs;
+        let use_nvfp4_tc = if cfg!(sm89) {
+            rows >= 64
+                && hidden.is_multiple_of(64)
+                && inter.is_multiple_of(64)
+                && scratch.q_val.len() >= (pairs * inter).max(rows * hidden)
+                && scratch.q_outer.len() >= pairs
+        } else {
+            rows >= 64
+                && hidden.is_multiple_of(128)
+                && inter.is_multiple_of(128)
+                && scratch.q_val.len() >= (pairs * (inter / 2)).max(rows * (hidden / 2))
+                && scratch.q_scales.len() >= (pairs * (inter / 16)).max(rows * (hidden / 16))
+                && scratch.q_outer.len() >= pairs
+        };
 
         // SAFETY: buffer dimensions and dynamic SMEM bounds validated above.
         unsafe {

@@ -254,12 +254,54 @@ __device__ __forceinline__ void apply_partial_rope_64(float* x_rot, int pos, flo
     }
 }
 
+#if SIPHON_SM89
+__device__ __forceinline__ uint4 e2m1x8_to_bf16x8_sm89(uint32_t w) {
+    // Bit-exact E2M1x8 -> BF16x8 (top 16 bits of IEEE-754 F32) using full-rate INT32 PRMT/LOP3
+    // with ZERO slow F2F.F32.F16 conversion instructions on Ada.
+    // Magnitudes {0, 0.5, 1, 1.5, 2, 3, 4, 6} -> BF16 hi bytes {00,3f,3f,3f,40,40,40,40}
+    // and lo bytes {00,00,80,c0,00,40,80,c0}.
+    using siphon_quant::prmt_b32;
+    const uint32_t mag = w & 0x77777777u;
+    const uint32_t up = w << 4;
+    const uint32_t sign0 = prmt_b32(up, w, 0xd9c8u) & 0x80808080u;
+    const uint32_t sign1 = prmt_b32(up, w, 0xfbeau) & 0x80808080u;
+    const uint32_t hi0 = prmt_b32(0x3f3f3f00u, 0x40404040u, mag) | sign0;
+    const uint32_t lo0 = prmt_b32(0xc0800000u, 0xc0804000u, mag);
+    const uint32_t hi1 = prmt_b32(0x3f3f3f00u, 0x40404040u, mag >> 16) | sign1;
+    const uint32_t lo1 = prmt_b32(0xc0800000u, 0xc0804000u, mag >> 16);
+    return make_uint4(prmt_b32(lo0, hi0, 0x5140u), prmt_b32(lo0, hi0, 0x7362u),
+                      prmt_b32(lo1, hi1, 0x5140u), prmt_b32(lo1, hi1, 0x7362u));
+}
+#endif
+
 __device__ __forceinline__ float dot16_e2m1_bf16(const uint32_t* x_bf16x2, const uint32_t w0,
                                                  const uint32_t w1) {
     // 16 values = 8 packed E2M1 bytes (w0, w1) dotted with 16 BF16 values (2 x LDS.128 uint4)
     // using 4-way ILP accumulators (4x shorter FMA latency chain vs single serial chain).
     const uint4 x0 = reinterpret_cast<const uint4*>(x_bf16x2)[0];
     const uint4 x1 = reinterpret_cast<const uint4*>(x_bf16x2)[1];
+#if SIPHON_SM89
+    const uint4 bw0 = e2m1x8_to_bf16x8_sm89(w0);
+    float a0 = fmaf(bf16_lo(x0.x), bf16_lo(bw0.x), 0.0f);
+    float a1 = fmaf(bf16_hi(x0.x), bf16_hi(bw0.x), 0.0f);
+    float a2 = fmaf(bf16_lo(x0.y), bf16_lo(bw0.y), 0.0f);
+    float a3 = fmaf(bf16_hi(x0.y), bf16_hi(bw0.y), 0.0f);
+    a0 = fmaf(bf16_lo(x0.z), bf16_lo(bw0.z), a0);
+    a1 = fmaf(bf16_hi(x0.z), bf16_hi(bw0.z), a1);
+    a2 = fmaf(bf16_lo(x0.w), bf16_lo(bw0.w), a2);
+    a3 = fmaf(bf16_hi(x0.w), bf16_hi(bw0.w), a3);
+
+    const uint4 bw1 = e2m1x8_to_bf16x8_sm89(w1);
+    a0 = fmaf(bf16_lo(x1.x), bf16_lo(bw1.x), a0);
+    a1 = fmaf(bf16_hi(x1.x), bf16_hi(bw1.x), a1);
+    a2 = fmaf(bf16_lo(x1.y), bf16_lo(bw1.y), a2);
+    a3 = fmaf(bf16_hi(x1.y), bf16_hi(bw1.y), a3);
+    a0 = fmaf(bf16_lo(x1.z), bf16_lo(bw1.z), a0);
+    a1 = fmaf(bf16_hi(x1.z), bf16_hi(bw1.z), a1);
+    a2 = fmaf(bf16_lo(x1.w), bf16_lo(bw1.w), a2);
+    a3 = fmaf(bf16_hi(x1.w), bf16_hi(bw1.w), a3);
+    return (a0 + a1) + (a2 + a3);
+#else
     const float2 w00 = e2m1x2_to_float2(w0 & 0xffu);
     const float2 w01 = e2m1x2_to_float2((w0 >> 8) & 0xffu);
     const float2 w02 = e2m1x2_to_float2((w0 >> 16) & 0xffu);
@@ -286,6 +328,7 @@ __device__ __forceinline__ float dot16_e2m1_bf16(const uint32_t* x_bf16x2, const
     a2 = fmaf(bf16_lo(x1.w), w13.x, a2);
     a3 = fmaf(bf16_hi(x1.w), w13.y, a3);
     return (a0 + a1) + (a2 + a3);
+#endif
 }
 
 }  // namespace
@@ -1540,6 +1583,7 @@ extern "C" __global__ void qwen4_hc_inject_rms_norm_1p_prefill_mxfp8(
         return pack_bf16x2(bf16_lo(xp) * inv_rms * (1.0f + bf16_lo(wp)),
                            bf16_hi(xp) * inv_rms * (1.0f + bf16_hi(wp)));
     };
+#if !SIPHON_SM89
     auto pack_fp8x4 = [](float a, float b, float c, float d, float inv) -> uint32_t {
         float v0 = __fmul_rn(a, inv), v1 = __fmul_rn(b, inv);
         float v2 = __fmul_rn(c, inv), v3 = __fmul_rn(d, inv);
@@ -1553,6 +1597,7 @@ extern "C" __global__ void qwen4_hc_inject_rms_norm_1p_prefill_mxfp8(
             __nv_cvt_float2_to_fp8x2(make_float2(v2, v3), __NV_SATFINITE, __NV_E4M3));
         return lo2 | (hi2 << 16);
     };
+#endif
 
     // Load `block_out[r, :]` ONCE for all 4 streams.
     const uint4 bq =
@@ -1564,6 +1609,10 @@ extern "C" __global__ void qwen4_hc_inject_rms_norm_1p_prefill_mxfp8(
 
     float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint64_t row_hc_base = static_cast<uint64_t>(r) * kHcHidden;
+#if SIPHON_SM89
+    uint4 res_s[kHc];
+    float row_amax = 0.0f;
+#endif
 
 #pragma unroll
     for (int s = 0; s < kHc; ++s) {
@@ -1606,15 +1655,21 @@ extern "C" __global__ void qwen4_hc_inject_rms_norm_1p_prefill_mxfp8(
         res.w = pack_norm(nh.w, ww.w, inv_rms);
         ov[tid] = res;
 
-        // Unpack BF16-rounded values so MXFP8 quantization and block_inject match standalone ops.
+        // Unpack BF16-rounded values so FP8/MXFP8 quantization and block_inject match standalone ops.
         const float f0 = bf16_lo(res.x), f1 = bf16_hi(res.x);
         const float f2 = bf16_lo(res.y), f3 = bf16_hi(res.y);
         const float f4 = bf16_lo(res.z), f5 = bf16_hi(res.z);
         const float f6 = bf16_lo(res.w), f7 = bf16_hi(res.w);
 
         if (x_q != nullptr) {
-            float amax = fmaxf(fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))),
-                               fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7))));
+            const float local_amax =
+                fmaxf(fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))),
+                      fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7))));
+#if SIPHON_SM89
+            res_s[s] = res;
+            row_amax = fmaxf(row_amax, local_amax);
+#else
+            float amax = local_amax;
             // 4 consecutive threads x 8 elems = 32 contiguous elements = 1 MXFP8 block.
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
@@ -1634,6 +1689,7 @@ extern "C" __global__ void qwen4_hc_inject_rms_norm_1p_prefill_mxfp8(
             if ((tid & 3) == 0) {
                 x_s[(h_base >> 5) + (tid >> 2)] = static_cast<uint8_t>(exponent);
             }
+#endif
         }
 
         if (block_inject_w != nullptr) {
@@ -1655,6 +1711,51 @@ extern "C" __global__ void qwen4_hc_inject_rms_norm_1p_prefill_mxfp8(
             }
         }
     }
+
+#if SIPHON_SM89
+    if (x_q != nullptr) {
+        // Per-row E4M3 quantization matching `linear_fp8.cu::quantize_row_fp8_dense`
+        // (`kSm89DenseMax = 1.125f`, 1 F32 scale per row in `reinterpret_cast<float*>(x_s)[r]`).
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            row_amax = fmaxf(row_amax, __shfl_xor_sync(0xffffffffu, row_amax, off));
+        }
+        if (lane == 0) smem[warp] = row_amax;
+        __syncthreads();
+        if (warp == 0) {
+            float m = (lane < 8) ? smem[lane] : 0.0f;
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            if (lane == 0) smem[0] = m;
+        }
+        __syncthreads();
+        const float amax = smem[0];
+        constexpr float kSm89DenseMax = 1.125f;
+        if (tid == 0) {
+            reinterpret_cast<float*>(x_s)[r] = amax / kSm89DenseMax;
+        }
+        const float inv = (amax > 0.0f) ? __fdiv_rn(kSm89DenseMax, amax) : 0.0f;
+        auto pack4_sm89 = [](uint32_t p0, uint32_t p1, float s_inv) -> uint32_t {
+            const float2 f0 = make_float2(bf16_lo(p0) * s_inv, bf16_hi(p0) * s_inv);
+            const float2 f1 = make_float2(bf16_lo(p1) * s_inv, bf16_hi(p1) * s_inv);
+            const uint32_t lo2 =
+                static_cast<uint32_t>(__nv_cvt_float2_to_fp8x2(f0, __NV_SATFINITE, __NV_E4M3));
+            const uint32_t hi2 =
+                static_cast<uint32_t>(__nv_cvt_float2_to_fp8x2(f1, __NV_SATFINITE, __NV_E4M3));
+            return lo2 | (hi2 << 16);
+        };
+#pragma unroll
+        for (int s = 0; s < kHc; ++s) {
+            const uint64_t h_base = row_hc_base + static_cast<uint64_t>(s) * kHidden;
+            const uint4 rs = res_s[s];
+            reinterpret_cast<uint2*>(x_q + h_base)[tid] =
+                make_uint2(pack4_sm89(rs.x, rs.y, inv), pack4_sm89(rs.z, rs.w, inv));
+        }
+    }
+#endif
 
     if (block_inject_w != nullptr) {
         const int warp = tid >> 5;
@@ -8826,13 +8927,31 @@ extern "C" __global__ void qwen4_experts_down_combine_nvfp4_decode(
                                     shared_out, shared_gate[0], out, d, top_k, inter, hidden);
 }
 
+#if SIPHON_SM89
+__device__ __forceinline__ float dot16_e2m1_bf16_dedup(const uint32_t* x_bf16x2, uint32_t w0,
+                                                       uint32_t w1) {
+    // Prevent nvcc LICM from hoisting decoded E2M1 floats out of the active-token loop on Ada.
+    asm volatile("" : "+r"(w0), "+r"(w1));
+    return dot16_e2m1_bf16(x_bf16x2, w0, w1);
+}
+#else
+__device__ __forceinline__ float dot16_e2m1_bf16_dedup(const uint32_t* x_bf16x2, uint32_t w0,
+                                                       uint32_t w1) {
+    return dot16_e2m1_bf16(x_bf16x2, w0, w1);
+}
+#endif
+
 // Deduplicated multi-row (`rows = 2..16`, `hidden = 2048`, `inter = 512`, `top_k = 8`) NVFP4
 // routed expert gate + up + SwiGLU: 8 warps x 1 row/warp = 8 rows/CTA (`Block = 256`, 0 spills),
 // 4x `uint4` DRAM MLP loaded ONCE per unique expert, 2x fewer `sx` SMEM fills & barriers (1 `uint4`
 // load per thread), empty `u >= dedup_count[0]` CTAs packed at grid tail (`u = blockIdx.y`),
 // 100% bit-exact with `T=1` `decode`.
 // Grid: (inter / 8 = 64, max_unique <= 128), Block: 256 (8 warps).
-extern "C" __global__ void qwen4_experts_gate_up_nvfp4_dedup(
+extern "C" __global__
+#if SIPHON_SM89
+    __launch_bounds__(256, 2)
+#endif
+    void qwen4_experts_gate_up_nvfp4_dedup(
     const __nv_bfloat16* x, const uint32_t* dedup_meta,
     const int32_t* dedup_count, const uint8_t* __restrict__ gate_w,
     const uint8_t* __restrict__ gate_s, const float* __restrict__ gate_s2,
@@ -8905,30 +9024,30 @@ extern "C" __global__ void qwen4_experts_gate_up_nvfp4_dedup(
         __syncthreads();
 
         if (n < inter) {
-            float g_acc =
-                fmaf(dot16_e2m1_bf16(&sx[g0 * 8], gw0.x, gw0.y), e4m3_to_f32(gsc0 & 0xffu), 0.0f);
+            float g_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[g0 * 8], gw0.x, gw0.y),
+                               e4m3_to_f32(gsc0 & 0xffu), 0.0f);
             asm volatile("" : "+f"(g_acc));
-            g_acc = fmaf(dot16_e2m1_bf16(&sx[(g0 + 1) * 8], gw0.z, gw0.w), e4m3_to_f32(gsc0 >> 8),
-                         g_acc);
+            g_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[(g0 + 1) * 8], gw0.z, gw0.w),
+                         e4m3_to_f32(gsc0 >> 8), g_acc);
             asm volatile("" : "+f"(g_acc));
-            g_acc = fmaf(dot16_e2m1_bf16(&sx[g1 * 8], gw1.x, gw1.y), e4m3_to_f32(gsc1 & 0xffu),
-                         g_acc);
+            g_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[g1 * 8], gw1.x, gw1.y),
+                         e4m3_to_f32(gsc1 & 0xffu), g_acc);
             asm volatile("" : "+f"(g_acc));
-            g_acc = fmaf(dot16_e2m1_bf16(&sx[(g1 + 1) * 8], gw1.z, gw1.w), e4m3_to_f32(gsc1 >> 8),
-                         g_acc);
+            g_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[(g1 + 1) * 8], gw1.z, gw1.w),
+                         e4m3_to_f32(gsc1 >> 8), g_acc);
             asm volatile("" : "+f"(g_acc));
 
-            float u_acc =
-                fmaf(dot16_e2m1_bf16(&sx[g0 * 8], uw0.x, uw0.y), e4m3_to_f32(usc0 & 0xffu), 0.0f);
+            float u_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[g0 * 8], uw0.x, uw0.y),
+                               e4m3_to_f32(usc0 & 0xffu), 0.0f);
             asm volatile("" : "+f"(u_acc));
-            u_acc = fmaf(dot16_e2m1_bf16(&sx[(g0 + 1) * 8], uw0.z, uw0.w), e4m3_to_f32(usc0 >> 8),
-                         u_acc);
+            u_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[(g0 + 1) * 8], uw0.z, uw0.w),
+                         e4m3_to_f32(usc0 >> 8), u_acc);
             asm volatile("" : "+f"(u_acc));
-            u_acc = fmaf(dot16_e2m1_bf16(&sx[g1 * 8], uw1.x, uw1.y), e4m3_to_f32(usc1 & 0xffu),
-                         u_acc);
+            u_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[g1 * 8], uw1.x, uw1.y),
+                         e4m3_to_f32(usc1 & 0xffu), u_acc);
             asm volatile("" : "+f"(u_acc));
-            u_acc = fmaf(dot16_e2m1_bf16(&sx[(g1 + 1) * 8], uw1.z, uw1.w), e4m3_to_f32(usc1 >> 8),
-                         u_acc);
+            u_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[(g1 + 1) * 8], uw1.z, uw1.w),
+                         e4m3_to_f32(usc1 >> 8), u_acc);
 
             g_acc = warp_sum(g_acc) * g_s2;
             u_acc = warp_sum(u_acc) * u_s2;
@@ -9022,7 +9141,15 @@ extern "C" __global__ __launch_bounds__(128, 4) void qwen4_experts_down_nvfp4_de
                 float out8[8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
+#if SIPHON_SM89
+                    // Prevent nvcc LICM from hoisting 128 decoded floats out of the `ca` loop
+                    // (which caused 264B stack / 442B spill loads per iteration on Ada).
+                    uint2 dwj = dw[j];
+                    asm volatile("" : "+r"(dwj.x), "+r"(dwj.y));
+                    const float dot = dot16_e2m1_bf16(mp, dwj.x, dwj.y);
+#else
                     const float dot = dot16_e2m1_bf16(mp, dw[j].x, dw[j].y);
+#endif
                     out8[j] = warp_sum(dot * e4m3_to_f32(ds[j])) * s2;
                 }
                 if (lane == 0) {

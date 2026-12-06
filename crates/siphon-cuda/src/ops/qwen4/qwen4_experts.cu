@@ -53,9 +53,17 @@ using siphon_ptx::mma_bf16_m16n8k16;
 using siphon_ptx::smem_addr;
 using siphon_quant::bf16x2_mul;
 using siphon_quant::e2m1x2_to_scaled_bf16x2;
+using siphon_quant::e4m3_scale_field;
 using siphon_quant::e4m3x2_scale_pairs;
 using siphon_quant::e4m3x2_to_bf16x2;
 using siphon_quant::quantize_row_nvfp4;
+#if SIPHON_SM89
+using siphon_quant::kSm89Fp4MaxSpread;
+using siphon_quant::kSm89Fp4TableEntries;
+using siphon_quant::sm89_decode_e2m1x8;
+using siphon_quant::sm89_fp4_table_entry;
+using siphon_quant::sm89_mma_fp8_f16_fma;
+#endif
 
 constexpr int kTileN = 128;       // Weight rows per CTA (64 gate + 64 up, or 128 down)
 constexpr int kGateUpOutN = 64;   // Output columns per CTA for fused gate+up
@@ -1060,6 +1068,412 @@ __device__ void experts_nvfp4_tc_impl(
         write_down_tile(staged, out, perm + start, count, n, n0);
     }
 }
+#else
+// ---------------------------------------------------------------------------
+// Ada `sm_89` 660 TFLOP/s FP8-E4M3 (`f16`-acc) Grouped NVFP4 GEMM
+// ---------------------------------------------------------------------------
+//
+// Each CTA computes `kTileN = 128` weight rows (`64` gate + `64` up for fused
+// gate+up, or `128` down) across up to `kTileT = 64` pairs using 8 warps.
+// Activations are per-row E4M3 quantized in paired word order with `kMaxFp8 = 44.f`
+// so `32 * 45 * 44 = 63,360 < 65,504` is overflow-proof in `f16`-acc FP8 MMA
+// (`mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16`). E2M1 weights are decoded
+// on the fly through a 176-entry 8-byte SMEM LUT (`1,408 B`).
+// Dynamic SMEM: `3 * 8,192 + 2 * 2,048 + 1,408 = 30,080 B` (+ 256 B static) -> 2 CTAs/SM.
+constexpr int kQ8WeightRow = 32;
+constexpr int kQ8InputRow = 64;
+constexpr int kQ8Weights = kTileN * kQ8WeightRow;                   // 4,096 B
+constexpr int kQ8StageBytes = kQ8Weights + kTileT * kQ8InputRow;    // 8,192 B
+constexpr int kQ8Stages = 3;
+constexpr int kQ8Slots = 2;
+constexpr int kQ8SlotRow = 16;                                      // 16 E4M3 scales = 256 K
+constexpr int kQ8SlotBytes = kTileN * kQ8SlotRow;                   // 2,048 B
+constexpr int kQ8TableOff = kQ8Stages * kQ8StageBytes + kQ8Slots * kQ8SlotBytes;  // 28,672 B
+constexpr int kQ8SharedBytes = kQ8TableOff + kSm89Fp4TableEntries * 8;            // 30,080 B
+
+static_assert(kTileT * kGateUpOutStride * 2 * 2 <= kQ8TableOff, "sm89 gate_up epilogue fits");
+static_assert(kTileT * kDownOutStride * 2 <= kQ8TableOff, "sm89 down epilogue fits");
+
+__device__ __forceinline__ int q8_weight_offset(int row, int u) {
+    return row * kQ8WeightRow + ((u ^ ((row >> 2) & 1)) << 4);
+}
+
+__device__ __forceinline__ int q8_input_offset(int pair, int u) {
+    return kQ8Weights + pair * kQ8InputRow + ((u ^ ((pair >> 1) & 3)) << 4);
+}
+
+__device__ __forceinline__ uint32_t pack4_bf16_to_e4m3_sm89(uint32_t p0, uint32_t p1, float inv) {
+    const float2 f0 = make_float2(bf16_lo(p0) * inv, bf16_hi(p0) * inv);
+    const float2 f1 = make_float2(bf16_lo(p1) * inv, bf16_hi(p1) * inv);
+    const uint32_t lo2 = static_cast<uint32_t>(__nv_cvt_float2_to_fp8x2(f0, __NV_SATFINITE, __NV_E4M3));
+    const uint32_t hi2 = static_cast<uint32_t>(__nv_cvt_float2_to_fp8x2(f1, __NV_SATFINITE, __NV_E4M3));
+    return lo2 | (hi2 << 16);
+}
+
+__device__ void quantize_row_fp8_paired_sm89(const __nv_bfloat16* __restrict__ row, int k,
+                                             uint8_t* __restrict__ values,
+                                             float* __restrict__ outer) {
+    const int lane = threadIdx.x & 31;
+    const int blocks = k >> 5;
+    constexpr float kMaxFp8 = 44.f;
+    if (blocks <= 96) {
+        uint4 buf[3][4];
+        float amax = 0.f;
+#pragma unroll
+        for (int it = 0; it < 3; ++it) {
+            const int b = lane + 32 * it;
+            if (b < blocks) {
+                const uint4* src = reinterpret_cast<const uint4*>(row + b * 32);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint4 v = src[q];
+                    buf[it][q] = v;
+                    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        amax = fmaxf(amax, fabsf(bf16_lo(w[j])));
+                        amax = fmaxf(amax, fabsf(bf16_hi(w[j])));
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        }
+        const float scale = amax > 0.f ? __fmul_rn(amax, 1.f / kMaxFp8) : 0.f;
+        const float inv = amax > 0.f ? __fdiv_rn(kMaxFp8, amax) : 0.f;
+        if (lane == 0) *outer = scale;
+#pragma unroll
+        for (int it = 0; it < 3; ++it) {
+            const int b = lane + 32 * it;
+            if (b < blocks) {
+                uint32_t words[8];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint4 v = buf[it][q];
+                    words[2 * q] = pack4_bf16_to_e4m3_sm89(v.x, v.y, inv);
+                    words[2 * q + 1] = pack4_bf16_to_e4m3_sm89(v.z, v.w, inv);
+                }
+                uint4* dst = reinterpret_cast<uint4*>(values + b * 32);
+                dst[0] = make_uint4(words[0], words[2], words[4], words[6]);
+                dst[1] = make_uint4(words[1], words[3], words[5], words[7]);
+            }
+        }
+        return;
+    }
+
+    float amax = 0.f;
+    for (int b = lane; b < blocks; b += 32) {
+        const uint4* src = reinterpret_cast<const uint4*>(row + b * 32);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint4 v = src[q];
+            const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                amax = fmaxf(amax, fabsf(bf16_lo(w[j])));
+                amax = fmaxf(amax, fabsf(bf16_hi(w[j])));
+            }
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float scale = amax > 0.f ? __fmul_rn(amax, 1.f / kMaxFp8) : 0.f;
+    const float inv = amax > 0.f ? __fdiv_rn(kMaxFp8, amax) : 0.f;
+    if (lane == 0) *outer = scale;
+    for (int b = lane; b < blocks; b += 32) {
+        const uint4* src = reinterpret_cast<const uint4*>(row + b * 32);
+        uint32_t words[8];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint4 v = src[q];
+            words[2 * q] = pack4_bf16_to_e4m3_sm89(v.x, v.y, inv);
+            words[2 * q + 1] = pack4_bf16_to_e4m3_sm89(v.z, v.w, inv);
+        }
+        uint4* dst = reinterpret_cast<uint4*>(values + b * 32);
+        dst[0] = make_uint4(words[0], words[2], words[4], words[6]);
+        dst[1] = make_uint4(words[1], words[3], words[5], words[7]);
+    }
+}
+
+template <bool kGateUp>
+__device__ void experts_nvfp4_sm89_tc_impl(
+    const uint8_t* __restrict__ xq, const float* __restrict__ xq_outer,
+    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ s0,
+    const float* __restrict__ s2_0, const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ s1, const float* __restrict__ s2_1,
+    __nv_bfloat16* __restrict__ out, const int32_t* __restrict__ perm,
+    const int4* __restrict__ tiles, const int32_t* __restrict__ group_counts, int n, int k,
+    int top_k) {
+    const int tile_count = group_counts[0];
+    if (static_cast<int>(blockIdx.y) >= tile_count) return;
+
+    const int4 tile = tiles[blockIdx.y];
+    const int expert = tile.x;
+    const int start = tile.y;
+    const int count = tile.z;
+    const int n0 = static_cast<int>(blockIdx.x) * (kGateUp ? kGateUpOutN : kTileN);
+
+    extern __shared__ __align__(16) uint8_t smem[];
+    uint8_t* const slots = smem + kQ8Stages * kQ8StageBytes;
+    const uint2* const table = reinterpret_cast<const uint2*>(smem + kQ8TableOff);
+    __shared__ float pair_outer[kTileT];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const uint64_t policy = evict_first_policy();
+
+    if (tid < kSm89Fp4TableEntries) {
+        sm89_fp4_table_entry(smem + kQ8TableOff + tid * 8, tid);
+    }
+
+    auto input_of = [&](int pair) -> int {
+        const int entry = perm[start + (pair < count ? pair : 0)];
+        return kGateUp ? (entry / top_k) : entry;
+    };
+    if (tid < kTileT) {
+        pair_outer[tid] = xq_outer[input_of(tid)];
+    }
+
+    const size_t w_row_bytes = static_cast<size_t>(k >> 1);
+    const size_t s_row_bytes = static_cast<size_t>(k >> 4);
+    const int w_row = tid >> 1;  // 0..127
+    const int w_u = tid & 1;     // 0..1
+    const uint8_t* weight_src;
+    bool weight_valid;
+    if constexpr (kGateUp) {
+        const bool is_up = w_row >= kGateUpOutN;
+        const int r = is_up ? (w_row - kGateUpOutN) : w_row;
+        weight_valid = (n0 + r) < n;
+        const uint8_t* w_base = is_up ? w1 : w0;
+        weight_src = weight_valid
+                         ? (w_base + (static_cast<size_t>(expert) * n + n0 + r) * w_row_bytes +
+                            w_u * 16)
+                         : w_base;
+    } else {
+        weight_valid = (n0 + w_row) < n;
+        weight_src =
+            weight_valid
+                ? (w0 + (static_cast<size_t>(expert) * n + n0 + w_row) * w_row_bytes + w_u * 16)
+                : w0;
+    }
+    const int weight_dst = q8_weight_offset(w_row, w_u);
+
+    bool scale_load = false;
+    const uint8_t* scale_src = s0;
+    if (tid < kTileN) {
+        if constexpr (kGateUp) {
+            const bool is_up = tid >= kGateUpOutN;
+            const int r = is_up ? (tid - kGateUpOutN) : tid;
+            scale_load = (n0 + r) < n;
+            const uint8_t* s_base = is_up ? s1 : s0;
+            scale_src = scale_load
+                            ? (s_base + (static_cast<size_t>(expert) * n + n0 + r) * s_row_bytes)
+                            : s_base;
+        } else {
+            scale_load = (n0 + tid) < n;
+            scale_src = scale_load
+                            ? (s0 + (static_cast<size_t>(expert) * n + n0 + tid) * s_row_bytes)
+                            : s0;
+        }
+    }
+
+    const int fragments = (count + 7) >> 3;
+    const int active_frags = (fragments + 1) & ~1;
+    const int active_pairs = min(active_frags * 8, kTileT);
+    const int in_pair = tid >> 2;  // 0..63
+    const int in_u = tid & 3;      // 0..3
+    const bool in_load = in_pair < active_pairs;
+    const bool in_valid = in_pair < count;
+    const uint8_t* input_src = xq + static_cast<size_t>(input_of(in_pair)) * k + in_u * 16;
+    const int input_dst = q8_input_offset(in_pair, in_u);
+
+    const bool first_tile = (blockIdx.y == 0) || (tiles[blockIdx.y - 1].x != expert);
+    const bool last_tile =
+        (static_cast<int>(blockIdx.y) + 1 >= tile_count) || (tiles[blockIdx.y + 1].x != expert);
+    const bool promote_l2 = first_tile && (w_u == 0) && weight_valid;
+    const bool single_tile = first_tile && last_tile;
+
+    const int stages = k / kTileK;
+    auto load_stage = [&](int index, int stage) {
+        uint8_t* base = smem + stage * kQ8StageBytes;
+        if ((index & 1) == 0 && scale_load) {
+            const int slot = (index >> 2) % kQ8Slots;
+            const int half = (index >> 1) & 1;
+            const int src_off = (index >> 1) * 8;
+            const int rem = min(8, static_cast<int>(s_row_bytes) - src_off);
+            cp_async_scale<8>(slots + slot * kQ8SlotBytes + tid * kQ8SlotRow + 8 * half,
+                              scale_src + src_off, max(rem, 0));
+        }
+        if (promote_l2 && (index & 3) == 0) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(weight_src + index * kQ8WeightRow)
+                         : "memory");
+        }
+        const int w_bytes = weight_valid ? 16 : 0;
+        if (single_tile && (index & 3) == 3) {
+            cp_async16_cg_evict_zfill(smem_addr(base + weight_dst),
+                                      weight_src + index * kQ8WeightRow, w_bytes, policy);
+        } else {
+            cp_async16_cg_zfill(smem_addr(base + weight_dst), weight_src + index * kQ8WeightRow,
+                                w_bytes);
+        }
+        if (in_load) {
+            cp_async16_x(base + input_dst, input_src + index * kQ8InputRow, in_valid ? 16 : 0);
+        }
+    };
+
+    const bool warp_active = kGateUp ? (n0 + (warp & 3) * 16 < n) : (n0 + warp * 16 < n);
+    float acc[kTileT / 8][4];
+#pragma unroll
+    for (int j = 0; j < kTileT / 8; ++j) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
+    }
+
+#pragma unroll
+    for (int s = 0; s < kQ8Stages - 1; ++s) {
+        if (s < stages) load_stage(s, s);
+        cp_async_commit();
+    }
+
+    const uint32_t smem0 = smem_addr(smem);
+    const int col0 = warp * 16;
+    const int a_row = col0 + (lane & 7) + 8 * ((lane >> 3) & 1);
+    const int b_pair = (lane & 7) + 8 * (lane >> 4);
+    const int group_shift = (t < 2) ? 0 : 8;
+    const int b_u_half = (lane >> 3) & 1;
+
+    auto compute_stage = [&]<int kFragments>(int index, int stage) {
+        const uint32_t base = smem0 + stage * kQ8StageBytes;
+        const uint8_t* slot = slots + ((index >> 2) % kQ8Slots) * kQ8SlotBytes;
+        uint32_t r[4];
+        ldmatrix_x4(r, base + q8_weight_offset(a_row, lane >> 4));
+        const uint32_t scale_words[2] = {
+            *reinterpret_cast<const uint32_t*>(slot + (col0 + g) * kQ8SlotRow + (index & 3) * 4),
+            *reinterpret_cast<const uint32_t*>(slot + (col0 + g + 8) * kQ8SlotRow +
+                                               (index & 3) * 4),
+        };
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            uint32_t a_rn[4];
+            float row_scale[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t pair = scale_words[h] >> (16 * s);
+                const uint32_t field =
+                    max(e4m3_scale_field(pair & 0xffu), e4m3_scale_field((pair >> 8) & 0xffu));
+                const uint32_t sc = (pair >> group_shift) & 0x7fu;
+                const uint32_t m_sig = (sc & 7u) | (sc >= 8u ? 8u : 0u);
+                const uint32_t gap =
+                    min(field - e4m3_scale_field(sc), static_cast<uint32_t>(kSm89Fp4MaxSpread));
+                uint32_t rn[2];
+                sm89_decode_e2m1x8(r[2 * s + h], table[m_sig * (kSm89Fp4MaxSpread + 1) + gap], rn);
+                a_rn[h] = rn[0];
+                a_rn[2 + h] = rn[1];
+                row_scale[h] = __uint_as_float((field + 127u - 9u) << 23);
+            }
+            constexpr int kQCount = kFragments / 2;
+            uint32_t b[2][4];
+            ldmatrix_x4(b[0], base + q8_input_offset(b_pair, 2 * s + b_u_half));
+#pragma unroll
+            for (int q = 0; q < kQCount; ++q) {
+                const int cur = q & 1;
+                if (q + 1 < kQCount) {
+                    ldmatrix_x4(b[cur ^ 1],
+                                base + q8_input_offset(b_pair + 16 * (q + 1), 2 * s + b_u_half));
+                }
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    sm89_mma_fp8_f16_fma(acc[2 * q + h], a_rn, b[cur][2 * h], b[cur][2 * h + 1],
+                                         row_scale[0], row_scale[1]);
+                }
+            }
+        }
+    };
+
+    auto main_loop = [&]<int kFragments>() {
+        for (int index0 = 0; index0 < stages; index0 += kQ8Stages) {
+#pragma unroll
+            for (int stage = 0; stage < kQ8Stages; ++stage) {
+                const int index = index0 + stage;
+                if (index < stages) {
+                    cp_async_wait<kQ8Stages - 2>();
+                    __syncthreads();
+                    const int next = index + kQ8Stages - 1;
+                    if (next < stages) {
+                        load_stage(next, (stage + kQ8Stages - 1) % kQ8Stages);
+                    }
+                    cp_async_commit();
+                    if (warp_active) {
+                        compute_stage.template operator()<kFragments>(index, stage);
+                    }
+                }
+            }
+        }
+    };
+
+    if (active_frags <= 2) {
+        main_loop.template operator()<2>();
+    } else if (active_frags <= 4) {
+        main_loop.template operator()<4>();
+    } else if (active_frags <= 6) {
+        main_loop.template operator()<6>();
+    } else {
+        main_loop.template operator()<8>();
+    }
+
+    cp_async_wait<0>();
+    __syncthreads();
+
+    if constexpr (kGateUp) {
+        const float w_scale = (warp >= 4) ? s2_1[expert] : s2_0[expert];
+        __nv_bfloat16* staged_gate = reinterpret_cast<__nv_bfloat16*>(smem);
+        __nv_bfloat16* staged_up = staged_gate + kTileT * kGateUpOutStride;
+        __nv_bfloat16* my_staged = (warp >= 4) ? staged_up : staged_gate;
+        const int local_row0 = (warp & 3) * 16 + g;
+        if (warp_active) {
+#pragma unroll
+            for (int j = 0; j < kTileT / 8; ++j) {
+                const int pair = j * 8 + 2 * t;
+                const float s0_p = __fmul_rn(pair_outer[pair], w_scale);
+                const float s1_p = __fmul_rn(pair_outer[pair + 1], w_scale);
+                my_staged[pair * kGateUpOutStride + local_row0] = f32_to_bf16(acc[j][0] * s0_p);
+                my_staged[(pair + 1) * kGateUpOutStride + local_row0] =
+                    f32_to_bf16(acc[j][1] * s1_p);
+                my_staged[pair * kGateUpOutStride + local_row0 + 8] =
+                    f32_to_bf16(acc[j][2] * s0_p);
+                my_staged[(pair + 1) * kGateUpOutStride + local_row0 + 8] =
+                    f32_to_bf16(acc[j][3] * s1_p);
+            }
+        }
+        __syncthreads();
+        write_gate_up_swiglu(staged_gate, staged_up, out, perm + start, count, n, n0);
+    } else {
+        const float w_scale = s2_0[expert];
+        __nv_bfloat16* staged = reinterpret_cast<__nv_bfloat16*>(smem);
+        const int row0 = warp * 16 + g;
+        if (warp_active) {
+#pragma unroll
+            for (int j = 0; j < kTileT / 8; ++j) {
+                const int pair = j * 8 + 2 * t;
+                const float s0_p = __fmul_rn(pair_outer[pair], w_scale);
+                const float s1_p = __fmul_rn(pair_outer[pair + 1], w_scale);
+                staged[pair * kDownOutStride + row0] = f32_to_bf16(acc[j][0] * s0_p);
+                staged[(pair + 1) * kDownOutStride + row0] = f32_to_bf16(acc[j][1] * s1_p);
+                staged[pair * kDownOutStride + row0 + 8] = f32_to_bf16(acc[j][2] * s0_p);
+                staged[(pair + 1) * kDownOutStride + row0 + 8] = f32_to_bf16(acc[j][3] * s1_p);
+            }
+        }
+        __syncthreads();
+        write_down_tile(staged, out, perm + start, count, n, n0);
+    }
+}
 #endif
 
 }  // namespace
@@ -1174,7 +1588,9 @@ extern "C" __global__ void __launch_bounds__(kThreads, 2)
                                       down_pair, perm, tiles, group_counts, hidden, inter, top_k);
 }
 
-// Four-Over-Six MAE NVFP4 row quantization for prefill expert activations (`[rows, k]`).
+// Row quantization for prefill NVFP4 TC expert activations (`[rows, k]`):
+// - Blackwell (`sm_120a`): Four-Over-Six MAE NVFP4 (`values[rows, k/2]`, `scales[rows, k/16]`).
+// - Ada (`sm_89`): paired-order per-row E4M3 (`kMaxFp8 = 44.f`, `values[rows, k]`, `outer[rows]`).
 // One warp per row, 8 rows per block of 256 threads. `k` must be a multiple of 32.
 extern "C" __global__ void __launch_bounds__(kThreads)
     qwen4_quantize_rows_nvfp4(const __nv_bfloat16* __restrict__ x, int rows, int k,
@@ -1182,14 +1598,22 @@ extern "C" __global__ void __launch_bounds__(kThreads)
                               float* __restrict__ outer) {
     const int row = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
     if (row < rows) {
+#if SIPHON_SM89
+        (void)scales;
+        quantize_row_fp8_paired_sm89(x + static_cast<size_t>(row) * k, k,
+                                     values + static_cast<size_t>(row) * k, outer + row);
+#else
         quantize_row_nvfp4<false>(x + static_cast<size_t>(row) * k, k,
                                   values + static_cast<size_t>(row) * (k >> 1),
                                   scales + static_cast<size_t>(row) * (k >> 4), outer + row);
+#endif
     }
 }
 
-// Native Blackwell `mxf4nvf4` grouped NVFP4 gate+up+SwiGLU Tensor Core GEMM.
-// Grid: (ceil(inter / 64), max_tiles), Block: 256, Dynamic SMEM: 43008 B.
+// Grouped NVFP4 gate+up+SwiGLU Tensor Core GEMM:
+// - Blackwell (`sm_120a`): native `mxf4nvf4` (43,008 B dynamic SMEM).
+// - Ada (`sm_89`): 660 TFLOP/s FP8-E4M3 `f16`-acc MMA + SMEM LUT decode (30,080 B dynamic SMEM).
+// Grid: (ceil(inter / 64), max_tiles), Block: 256.
 extern "C" __global__ void __launch_bounds__(kThreads, 2)
     qwen4_experts_gate_up_nvfp4_tc(
         const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xq_s,
@@ -1203,15 +1627,14 @@ extern "C" __global__ void __launch_bounds__(kThreads, 2)
     experts_nvfp4_tc_impl<true>(xq, xq_s, xq_outer, gate_w, gate_s, gate_s2, up_w, up_s, up_s2, mid,
                                 perm, tiles, group_counts, inter, hidden, top_k);
 #else
-    (void)xq; (void)xq_s; (void)xq_outer; (void)gate_w; (void)gate_s; (void)gate_s2;
-    (void)up_w; (void)up_s; (void)up_s2; (void)mid; (void)perm; (void)tiles; (void)group_counts;
-    (void)inter; (void)hidden; (void)top_k;
-    __trap();
+    (void)xq_s;
+    experts_nvfp4_sm89_tc_impl<true>(xq, xq_outer, gate_w, gate_s, gate_s2, up_w, up_s, up_s2, mid,
+                                     perm, tiles, group_counts, inter, hidden, top_k);
 #endif
 }
 
-// Native Blackwell `mxf4nvf4` grouped NVFP4 down Tensor Core GEMM -> `down_pair[pair, hidden]`.
-// Grid: (ceil(hidden / 128), max_tiles), Block: 256, Dynamic SMEM: 43008 B.
+// Grouped NVFP4 down Tensor Core GEMM -> `down_pair[pair, hidden]`.
+// Grid: (ceil(hidden / 128), max_tiles), Block: 256.
 extern "C" __global__ void __launch_bounds__(kThreads, 2)
     qwen4_experts_down_nvfp4_tc(
         const uint8_t* __restrict__ mid_q, const uint8_t* __restrict__ mid_s,
@@ -1225,10 +1648,10 @@ extern "C" __global__ void __launch_bounds__(kThreads, 2)
                                  nullptr, down_pair, perm, tiles, group_counts, hidden, inter,
                                  top_k);
 #else
-    (void)mid_q; (void)mid_s; (void)mid_outer; (void)down_w; (void)down_s; (void)down_s2;
-    (void)down_pair; (void)perm; (void)tiles; (void)group_counts; (void)hidden; (void)inter;
-    (void)top_k;
-    __trap();
+    (void)mid_s;
+    experts_nvfp4_sm89_tc_impl<false>(mid_q, mid_outer, down_w, down_s, down_s2, nullptr, nullptr,
+                                      nullptr, down_pair, perm, tiles, group_counts, hidden, inter,
+                                      top_k);
 #endif
 }
 

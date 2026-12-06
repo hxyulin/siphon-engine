@@ -4284,6 +4284,29 @@ fn prefill_qsa_prep_and_hc_norm_match_reference() -> anyhow::Result<()> {
     );
 
     let bi_out_h = s.clone_dtoh(&bi_out_d)?;
+    #[cfg(sm89)]
+    {
+        let xs_h = s.clone_dtoh(&xs_d)?;
+        let xq_h = s.clone_dtoh(&xq_d)?;
+        for r in 0..hc_rows {
+            let row = &hn_f_h[r * hc_h..(r + 1) * hc_h];
+            let amax = row.iter().map(|v| v.to_f32().abs()).fold(0.0f32, f32::max);
+            let expected_s = amax / 1.125f32;
+            let got_s = f32::from_le_bytes(xs_h[r * 4..(r + 1) * 4].try_into().unwrap());
+            assert!(
+                (got_s - expected_s).abs() <= 1e-6 * expected_s.abs() + 1e-7,
+                "sm89 hc_inject prequant scale[{r}] got={got_s} expected={expected_s}"
+            );
+            let nonzero = xq_h[r * hc_h..(r + 1) * hc_h]
+                .iter()
+                .filter(|&&b| b != 0)
+                .count();
+            assert!(
+                nonzero > hc_h / 2,
+                "sm89 hc_inject prequant row {r} mostly zero"
+            );
+        }
+    }
     for r in 0..hc_rows {
         for c in 0..4 {
             let mut acc = 0.0f32;

@@ -1466,10 +1466,10 @@ impl DenseLinear {
         self.linear_fp8.gemm_raw(stream, &mut raw, m, fp8_scratch)
     }
 
-    /// Whether pre-quantized MXFP8 epilogues can feed `linear_fp8.gemm_raw_quantized` directly.
+    /// Whether pre-quantized FP8/MXFP8 epilogues can feed `linear_fp8.gemm_raw_quantized` directly.
     #[must_use]
     pub(crate) fn supports_mxfp8_prequant(&self) -> bool {
-        !cfg!(sm89) && self.cublaslt.is_none()
+        self.cublaslt.is_none()
     }
 
     /// Runs a single prefill FP8 projection (`m > 32`) directly from pre-quantized MXFP8
@@ -6304,7 +6304,11 @@ impl Qwen4Model {
                             nv,
                         )?;
                     }
-                    if rows > 32 && self.linear.supports_mxfp8_prequant() && gdn.out_proj.is_fp8() {
+                    if !cfg!(sm89)
+                        && rows > 32
+                        && self.linear.supports_mxfp8_prequant()
+                        && gdn.out_proj.is_fp8()
+                    {
                         let mut slots = self.fp8_scratch.split_slots_mut(rows, v_dim, 1)?;
                         let (xq, xs) = &mut slots[0];
                         self.ops.rms_norm_gated_mxfp8(
