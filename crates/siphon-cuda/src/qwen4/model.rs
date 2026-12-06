@@ -1351,7 +1351,52 @@ impl DenseLinear {
         if products.is_empty() {
             return Ok(());
         }
-        if products[0].w.is_nvfp4() {
+        // Handle heterogeneous BF16 + FP8 batches (e.g. QSA `q_proj` in FP8 with `k/v/idx_qk`
+        // kept in BF16 under `Qwen4DensePrecision::Fp8KeepSensitive`) without duplicating call
+        // sites. The common homogeneous case skips allocation completely.
+        let first_fp8 = products[0].w.is_fp8();
+        let first_nvfp4 = products[0].w.is_nvfp4();
+        let homogeneous = products
+            .iter()
+            .all(|p| p.w.is_fp8() == first_fp8 && p.w.is_nvfp4() == first_nvfp4);
+        if !homogeneous {
+            let mut bf16s = Vec::new();
+            let mut fp8s = Vec::new();
+            for p in products.iter_mut() {
+                let x = p.x.slice(..);
+                let out = p.out.slice_mut(..);
+                match p.w {
+                    Qwen4DenseMatrix::Bf16 { w, .. } => bf16s.push(Bf16Proj {
+                        w: w.view(),
+                        x,
+                        out,
+                    }),
+                    Qwen4DenseMatrix::Fp8(_) => fp8s.push(DenseProj { w: p.w, x, out }),
+                    Qwen4DenseMatrix::Nvfp4(nv) => {
+                        let mut out_mut = out;
+                        ops.lm_head_nvfp4_rows(
+                            stream,
+                            &nv.w,
+                            &nv.s,
+                            &nv.s2,
+                            &x,
+                            &mut out_mut,
+                            m,
+                            nv.rows,
+                            nv.k,
+                        )?;
+                    }
+                }
+            }
+            if !fp8s.is_empty() {
+                self.run(stream, ops, &mut fp8s, m, fp8_scratch)?;
+            }
+            if !bf16s.is_empty() {
+                self.gemm_bf16(stream, &mut bf16s, m)?;
+            }
+            return Ok(());
+        }
+        if first_nvfp4 {
             for p in products.iter_mut() {
                 let Qwen4DenseMatrix::Nvfp4(nv) = p.w else {
                     unreachable!("DenseLinear::run requires homogeneous BF16/FP8/NVFP4 batch");
@@ -1517,19 +1562,36 @@ impl DenseLinear {
         m: usize,
     ) -> anyhow::Result<bool> {
         if let Qwen4DenseMatrix::Nvfp4(nv) = lm_head {
-            if m == 1 && nv.k == 2048 {
-                ops.lm_head_nvfp4_argmax_1row(
-                    stream,
-                    &nv.w,
-                    &nv.s,
-                    &nv.s2,
-                    x,
-                    partial_vals,
-                    partial_idxs,
-                    out_ids,
-                    nv.rows,
-                )?;
-                return Ok(true);
+            if nv.k == 2048 {
+                if m == 1 {
+                    ops.lm_head_nvfp4_argmax_1row(
+                        stream,
+                        &nv.w,
+                        &nv.s,
+                        &nv.s2,
+                        x,
+                        partial_vals,
+                        partial_idxs,
+                        out_ids,
+                        nv.rows,
+                    )?;
+                    return Ok(true);
+                }
+                if (2..=MAX_QWEN4_BATCH).contains(&m) {
+                    ops.lm_head_nvfp4_argmax_rows(
+                        stream,
+                        &nv.w,
+                        &nv.s,
+                        &nv.s2,
+                        x,
+                        partial_vals,
+                        partial_idxs,
+                        out_ids,
+                        m,
+                        nv.rows,
+                    )?;
+                    return Ok(true);
+                }
             }
             return Ok(false);
         }

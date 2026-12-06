@@ -9658,6 +9658,116 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_argmax_
     }
 }
 
+// Multi-row (`rows = 1..=16`) fused PDL NVFP4 LM head (`K = 2048`) + per-16-row tile argmax.
+// Reads each NVFP4 vocab weight row ONCE across all `rows` (eliminating `[rows, vocab]` BF16
+// logit materialization + second argmax pass for batched decode `B=2..16` and speculative verify
+// `W=2..8`). Uses identical `dot16_e2m1_bf16` math to `qwen4_lm_head_nvfp4_argmax_1row` so
+// `rows = 1` and `rows = 2..16` are 100% bit-exact.
+// Grid: ceil(vocab / 16), Block: 256 (8 warps x 2 vocab rows/warp = 16 vocab rows/CTA).
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_argmax_rows(
+    const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
+    const float* __restrict__ s2, const __nv_bfloat16* x, float* __restrict__ partial_vals,
+    int* __restrict__ partial_idxs, int rows, int vocab) {
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tiles = static_cast<int>(gridDim.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int r0 = tile * 16 + warp * 2;
+    const int r1 = r0 + 1;
+    const uint64_t c0 = static_cast<uint64_t>(min(r0, vocab - 1));
+    const uint64_t c1 = static_cast<uint64_t>(min(r1, vocab - 1));
+
+    // Preload all 4 uint4 evict-first weight chunks + scales before `pdl_wait()` (read-only).
+    const uint64_t pol = siphon_ptx::evict_first_policy();
+    const uint4* w0p = reinterpret_cast<const uint4*>(weight + c0 * 1024);
+    const uint4* w1p = reinterpret_cast<const uint4*>(weight + c1 * 1024);
+    const uint16_t* s0p = reinterpret_cast<const uint16_t*>(scales + c0 * 128);
+    const uint16_t* s1p = reinterpret_cast<const uint16_t*>(scales + c1 * 128);
+
+    const uint4 w0a = load_weight_u4_evict(w0p + lane, pol);
+    const uint4 w0b = load_weight_u4_evict(w0p + lane + 32, pol);
+    const uint4 w1a = load_weight_u4_evict(w1p + lane, pol);
+    const uint4 w1b = load_weight_u4_evict(w1p + lane + 32, pol);
+    const uint16_t sc0a = __ldg(s0p + lane);
+    const uint16_t sc0b = __ldg(s0p + lane + 32);
+    const uint16_t sc1a = __ldg(s1p + lane);
+    const uint16_t sc1b = __ldg(s1p + lane + 32);
+    const float s2_0 = __ldg(s2 + c0);
+    const float s2_1 = __ldg(s2 + c1);
+    asm volatile("" : : "r"(w0a.x), "r"(w0b.x), "r"(w1a.x), "r"(w1b.x), "f"(s2_0), "f"(s2_1));
+
+    pdl_wait();
+    pdl_trigger();
+
+    __shared__ __align__(16) uint32_t sx[1024];  // 2048 bf16 = 4 KiB
+    __shared__ float s_logit[16][16];            // up to 16 rows x 16 vocab slots = 1 KiB
+    const int g0 = lane * 2;
+    const int g1 = (lane + 32) * 2;
+
+    for (int rr = 0; rr < rows; ++rr) {
+        const __nv_bfloat16* x_row = x + static_cast<uint64_t>(rr) * 2048;
+        reinterpret_cast<uint4*>(sx)[tid] = reinterpret_cast<const uint4*>(x_row)[tid];
+        __syncthreads();
+
+        // Prevent nvcc LICM from hoisting decoded E2M1 floats out of the `rr` loop on both
+        // Ada (`sm_89`) and Blackwell (`sm_120a`), keeping 0 register spills.
+        auto dot_nolicm = [](const uint32_t* xp, uint32_t w0, uint32_t w1) -> float {
+            asm volatile("" : "+r"(w0), "+r"(w1));
+            return dot16_e2m1_bf16(xp, w0, w1);
+        };
+
+        float acc0 = fmaf(dot_nolicm(&sx[g0 * 8], w0a.x, w0a.y),
+                          e4m3_to_f32(sc0a & 0xffu), 0.0f);
+        acc0 = fmaf(dot_nolicm(&sx[(g0 + 1) * 8], w0a.z, w0a.w),
+                    e4m3_to_f32(sc0a >> 8), acc0);
+        acc0 = fmaf(dot_nolicm(&sx[g1 * 8], w0b.x, w0b.y),
+                    e4m3_to_f32(sc0b & 0xffu), acc0);
+        acc0 = fmaf(dot_nolicm(&sx[(g1 + 1) * 8], w0b.z, w0b.w),
+                    e4m3_to_f32(sc0b >> 8), acc0);
+
+        float acc1 = fmaf(dot_nolicm(&sx[g0 * 8], w1a.x, w1a.y),
+                          e4m3_to_f32(sc1a & 0xffu), 0.0f);
+        acc1 = fmaf(dot_nolicm(&sx[(g0 + 1) * 8], w1a.z, w1a.w),
+                    e4m3_to_f32(sc1a >> 8), acc1);
+        acc1 = fmaf(dot_nolicm(&sx[g1 * 8], w1b.x, w1b.y),
+                    e4m3_to_f32(sc1b & 0xffu), acc1);
+        acc1 = fmaf(dot_nolicm(&sx[(g1 + 1) * 8], w1b.z, w1b.w),
+                    e4m3_to_f32(sc1b >> 8), acc1);
+
+        const float v0 = (r0 < vocab) ? (warp_sum(acc0) * s2_0) : -INFINITY;
+        const float v1 = (r1 < vocab) ? (warp_sum(acc1) * s2_1) : -INFINITY;
+        if (lane == 0) {
+            s_logit[rr][warp * 2] = v0;
+            s_logit[rr][warp * 2 + 1] = v1;
+        }
+        __syncthreads();
+    }
+
+    for (int rr = warp; rr < rows; rr += 8) {
+        if (lane < 16) {
+            const int idx = tile * 16 + lane;
+            float bv = s_logit[rr][lane];
+            int bi = (idx < vocab) ? idx : INT_MAX;
+#pragma unroll
+            for (int offset = 8; offset > 0; offset >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffu, bv, offset);
+                const int oi = __shfl_xor_sync(0xffffu, bi, offset);
+                if (siphon_ptx::argmax_better(ov, oi, bv, bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                const uint64_t out_off = static_cast<uint64_t>(rr) * tiles + tile;
+                partial_vals[out_off] = bv;
+                partial_idxs[out_off] = bi;
+            }
+        }
+    }
+}
+
 // Multi-row NVFP4 LM head (`K = 2048`) emitting BF16 logits `[rows, vocab]` with identical
 // `dot16_e2m1_bf16` math to `qwen4_lm_head_nvfp4_argmax_1row`. Amortizes weight HBM traffic
 // across up to 8 input rows per CTA (`eval_sequence`, prefill, sampled decode, verify).
@@ -10162,21 +10272,27 @@ extern "C" __global__ void qwen4_argmax_bf16_rows(const __nv_bfloat16* __restric
     };
 
     const int vec8 = vocab >> 3;
-    const uint4* lv = reinterpret_cast<const uint4*>(row_logits);
-    for (int i = tid; i < vec8; i += blockDim.x) {
-        const uint4 q = lv[i];
-        const uint32_t base = static_cast<uint32_t>(i << 3);
-        consider(bf16_lo(q.x), base + 0);
-        consider(bf16_hi(q.x), base + 1);
-        consider(bf16_lo(q.y), base + 2);
-        consider(bf16_hi(q.y), base + 3);
-        consider(bf16_lo(q.z), base + 4);
-        consider(bf16_hi(q.z), base + 5);
-        consider(bf16_lo(q.w), base + 6);
-        consider(bf16_hi(q.w), base + 7);
-    }
-    for (int i = (vec8 << 3) + tid; i < vocab; i += blockDim.x) {
-        consider(bf16_to_f32(row_logits[i]), static_cast<uint32_t>(i));
+    if ((reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0) {
+        const uint4* lv = reinterpret_cast<const uint4*>(row_logits);
+        for (int i = tid; i < vec8; i += blockDim.x) {
+            const uint4 q = lv[i];
+            const uint32_t base = static_cast<uint32_t>(i << 3);
+            consider(bf16_lo(q.x), base + 0);
+            consider(bf16_hi(q.x), base + 1);
+            consider(bf16_lo(q.y), base + 2);
+            consider(bf16_hi(q.y), base + 3);
+            consider(bf16_lo(q.z), base + 4);
+            consider(bf16_hi(q.z), base + 5);
+            consider(bf16_lo(q.w), base + 6);
+            consider(bf16_hi(q.w), base + 7);
+        }
+        for (int i = (vec8 << 3) + tid; i < vocab; i += blockDim.x) {
+            consider(bf16_to_f32(row_logits[i]), static_cast<uint32_t>(i));
+        }
+    } else {
+        for (int i = tid; i < vocab; i += blockDim.x) {
+            consider(bf16_to_f32(row_logits[i]), static_cast<uint32_t>(i));
+        }
     }
 
 #pragma unroll

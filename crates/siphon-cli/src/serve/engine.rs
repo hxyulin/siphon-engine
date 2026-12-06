@@ -911,22 +911,35 @@ mod cuda {
             && dflash_dir.is_none()
             && !options.draft.eq_ignore_ascii_case("off")
             && !options.draft.eq_ignore_ascii_case("none");
-        let ops = if use_fp8 || want_mtp_non_dmtp || dflash_dir.is_some() {
+        let lm_head_precision = match options.lm_head.as_deref() {
+            Some(s) => match s.parse::<siphon::LmHeadFormat>()? {
+                siphon::LmHeadFormat::Bf16 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16,
+                siphon::LmHeadFormat::Fp8 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Fp8,
+                siphon::LmHeadFormat::Nvfp4 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Nvfp4,
+            },
+            None if use_fp8 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Fp8,
+            None => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16,
+        };
+        let dense_precision = if use_fp8 {
+            siphon_cuda::qwen4::Qwen4DensePrecision::Fp8All
+        } else {
+            siphon_cuda::qwen4::Qwen4DensePrecision::Bf16
+        };
+        let ops = if use_fp8
+            || lm_head_precision != siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16
+            || want_mtp_non_dmtp
+            || dflash_dir.is_some()
+        {
             Some(siphon_cuda::ops::qwen4::Qwen4Ops::load(gpu.context())?)
         } else {
             None
-        };
-        let lm_head_precision = if use_fp8 {
-            siphon_cuda::qwen4::Qwen4LmHeadPrecision::Fp8
-        } else {
-            siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16
         };
         let mut weights = Qwen4Weights::load_with_options(
             &checkpoint,
             &config,
             gpu.stream(),
             ops.as_ref(),
-            use_fp8,
+            dense_precision,
             lm_head_precision,
         )?;
         let mut dflash_weights = if let Some(dir) = dflash_dir {
@@ -951,7 +964,7 @@ mod cuda {
         if use_fp8 {
             let ops_ref = ops.as_ref().expect("ops loaded");
             if has_mtp {
-                weights.quantize_fp8_decode_with_lm_head(&config, ops_ref, gpu.stream(), false)?;
+                weights.quantize_mtp_fp8_decode(ops_ref, gpu.stream())?;
             }
             if let Some(dfw) = &mut dflash_weights {
                 dfw.quantize_fp8_decode(ops_ref, gpu.stream())?;

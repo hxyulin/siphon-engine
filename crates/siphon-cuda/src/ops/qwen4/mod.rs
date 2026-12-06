@@ -362,6 +362,7 @@ pub struct Qwen4Ops {
     quantize_nvfp4_rows_bf16: CudaFunction,
     quantize_nvfp4_rows_fp8: CudaFunction,
     lm_head_nvfp4_argmax_1row: CudaFunction,
+    lm_head_nvfp4_argmax_rows: CudaFunction,
     lm_head_nvfp4_rows: CudaFunction,
     scale_f32_to_bf16: CudaFunction,
     gemv_fp8: CudaFunction,
@@ -561,6 +562,7 @@ impl Qwen4Ops {
             quantize_nvfp4_rows_bf16: get("qwen4_quantize_nvfp4_rows_bf16")?,
             quantize_nvfp4_rows_fp8: get("qwen4_quantize_nvfp4_rows_fp8")?,
             lm_head_nvfp4_argmax_1row: get("qwen4_lm_head_nvfp4_argmax_1row")?,
+            lm_head_nvfp4_argmax_rows: get("qwen4_lm_head_nvfp4_argmax_rows")?,
             lm_head_nvfp4_rows: get("qwen4_lm_head_nvfp4_rows")?,
             scale_f32_to_bf16: get("qwen4_scale_f32_to_bf16")?,
             gemv_fp8: get("qwen4_gemv_fp8")?,
@@ -4202,6 +4204,78 @@ impl Qwen4Ops {
             head_args.launch_pdl(stream, &self.lm_head_nvfp4_argmax_1row, head_cfg)?;
         }
         self.argmax_partials(stream, partial_vals, partial_idxs, out_id, 1, tiles, tiles)
+    }
+
+    /// Fused PDL multi-row (`rows = 1..=16`) NVFP4 target LM head (`K = 2048`) + full-vocab
+    /// greedy argmax without materializing `[rows, vocab]` BF16 logits in DRAM.
+    ///
+    /// Uses the exact same `dot16_e2m1_bf16` math as [`Self::lm_head_nvfp4_argmax_1row`],
+    /// guaranteeing bit-exact `rows == 1` vs `rows == 2..=16` parity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `rows` is outside `1..=16`, buffer lengths are insufficient, or the
+    /// CUDA kernel launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the two PDL CUDA kernel signatures"
+    )]
+    pub fn lm_head_nvfp4_argmax_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u8>,
+        s: &CudaSlice<u8>,
+        s2: &CudaSlice<f32>,
+        x: &impl DeviceIn<bf16>,
+        partial_vals: &mut CudaSlice<f32>,
+        partial_idxs: &mut CudaSlice<i32>,
+        out_ids: &mut impl DeviceOut<u32>,
+        rows: usize,
+        vocab: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            (1..=16).contains(&rows),
+            "lm_head_nvfp4_argmax_rows requires rows in 1..=16, got {rows}"
+        );
+        let tiles = vocab.div_ceil(16);
+        let x = x.view();
+        ensure!(
+            x.len() >= rows * 2048,
+            "lm_head_nvfp4_argmax_rows requires K=2048 for {rows} rows"
+        );
+        ensure!(
+            partial_vals.len() >= rows * tiles && partial_idxs.len() >= rows * tiles,
+            "lm_head_nvfp4_argmax_rows partials too small for {rows} x {tiles}"
+        );
+
+        let mut head_args = KernelArgs::default();
+        head_args
+            .ptr(w, stream)
+            .ptr(s, stream)
+            .ptr(s2, stream)
+            .ptr(&x, stream)
+            .ptr_mut(&mut *partial_vals, stream)
+            .ptr_mut(&mut *partial_idxs, stream)
+            .i32(i32::try_from(rows)?)
+            .i32(i32::try_from(vocab)?);
+        let head_cfg = LaunchConfig {
+            grid_dim: (u32::try_from(tiles)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: only read-only weights `(w, s, s2)` are preloaded before `pdl_wait()`.
+        unsafe {
+            head_args.launch_pdl(stream, &self.lm_head_nvfp4_argmax_rows, head_cfg)?;
+        }
+        self.argmax_partials(
+            stream,
+            partial_vals,
+            partial_idxs,
+            out_ids,
+            rows,
+            tiles,
+            tiles,
+        )
     }
 
     /// Multi-row NVFP4 LM head (`K = 2048`) producing BF16 logits `[rows, vocab]`.

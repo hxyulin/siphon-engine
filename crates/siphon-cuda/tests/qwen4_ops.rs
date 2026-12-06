@@ -4487,3 +4487,95 @@ fn prefill_qsa_prep_and_hc_norm_match_reference() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn lm_head_nvfp4_argmax_rows_matches_1row_and_logits() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let s = gpu.stream();
+    let mut rng = 0x4f60_cafe_1234_5678u64;
+
+    // Non-multiple-of-16 vocab to also test tail masking.
+    let vocab = 4109usize;
+    let k = 2048usize;
+    let w_bf16_h = bf16_vec(vocab * k, &mut rng, 0.25);
+    let w_bf16_d = s.clone_htod(&w_bf16_h)?;
+    let mut w_nv_d = s.alloc_zeros::<u8>(vocab * (k / 2))?;
+    let mut s_nv_d = s.alloc_zeros::<u8>(vocab * (k / 16))?;
+    let mut s2_nv_d = s.alloc_zeros::<f32>(vocab)?;
+    ops.quantize_nvfp4_rows_bf16(
+        s,
+        &w_bf16_d,
+        &mut w_nv_d,
+        &mut s_nv_d,
+        &mut s2_nv_d,
+        vocab,
+        k,
+    )?;
+
+    let tiles = vocab.div_ceil(16);
+    for &rows in &[1usize, 2, 4, 8, 16] {
+        let x_h = bf16_vec(rows * k, &mut rng, 0.5);
+        let x_d = s.clone_htod(&x_h)?;
+        let mut p_vals = s.alloc_zeros::<f32>(rows * tiles)?;
+        let mut p_idxs = s.alloc_zeros::<i32>(rows * tiles)?;
+        let mut out_multi = s.alloc_zeros::<u32>(rows)?;
+        ops.lm_head_nvfp4_argmax_rows(
+            s,
+            &w_nv_d,
+            &s_nv_d,
+            &s2_nv_d,
+            &x_d,
+            &mut p_vals,
+            &mut p_idxs,
+            &mut out_multi,
+            rows,
+            vocab,
+        )?;
+        let multi_ids = s.clone_dtoh(&out_multi)?;
+
+        // Bit-exact against `lm_head_nvfp4_argmax_1row` for every row.
+        let mut out_one = s.alloc_zeros::<u32>(1)?;
+        for (r, &multi_id) in multi_ids.iter().enumerate() {
+            ops.lm_head_nvfp4_argmax_1row(
+                s,
+                &w_nv_d,
+                &s_nv_d,
+                &s2_nv_d,
+                &x_d.slice(r * k..(r + 1) * k),
+                &mut p_vals,
+                &mut p_idxs,
+                &mut out_one,
+                vocab,
+            )?;
+            let one_id = s.clone_dtoh(&out_one)?[0];
+            assert_eq!(
+                multi_id, one_id,
+                "lm_head_nvfp4_argmax_rows rows={rows} row={r} mismatch vs 1row"
+            );
+        }
+
+        // Also match materialized `lm_head_nvfp4_rows` + `argmax_bf16_rows`.
+        let mut logits_d = s.alloc_zeros::<bf16>(rows * vocab)?;
+        ops.lm_head_nvfp4_rows(
+            s,
+            &w_nv_d,
+            &s_nv_d,
+            &s2_nv_d,
+            &x_d,
+            &mut logits_d,
+            rows,
+            vocab,
+            k,
+        )?;
+        let mut out_ref = s.alloc_zeros::<u32>(rows)?;
+        ops.argmax_bf16_rows(s, &logits_d, &mut out_ref, rows, vocab)?;
+        let ref_ids = s.clone_dtoh(&out_ref)?;
+        assert_eq!(
+            multi_ids, ref_ids,
+            "lm_head_nvfp4_argmax_rows rows={rows} mismatch vs lm_head_nvfp4_rows+argmax_bf16_rows"
+        );
+    }
+
+    Ok(())
+}

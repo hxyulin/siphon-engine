@@ -233,6 +233,19 @@ pub enum Qwen4LmHeadPrecision {
     Nvfp4,
 }
 
+/// Target precision policy for dense projections during [`Qwen4Weights::load_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Qwen4DensePrecision {
+    /// Keep all dense projections in BF16.
+    Bf16,
+    /// Quantize all large dense projections to per-row E4M3 FP8 (~2.3 GiB VRAM savings).
+    Fp8All,
+    /// Quantize large dense projections to FP8 while keeping RCO's tiny sensitive projections
+    /// (`ple.{key,value}_proj` and QSA `k_proj`, `v_proj`, `idx_qk_proj`, ~36 MiB extra VRAM)
+    /// in BF16.
+    Fp8KeepSensitive,
+}
+
 /// Precision format of routed MoE expert weights in a Qwen 4 checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Qwen4ExpertFormat {
@@ -1582,7 +1595,7 @@ impl Qwen4Weights {
             config,
             stream,
             None,
-            false,
+            Qwen4DensePrecision::Bf16,
             Qwen4LmHeadPrecision::Bf16,
         )
     }
@@ -1592,7 +1605,7 @@ impl Qwen4Weights {
     ///
     /// Loading `lm_head` first and quantizing dense weights layer-by-layer avoids keeping all 40
     /// BF16 dense layers + BF16 `lm_head` resident at once, cutting peak load VRAM by ~2.8 GiB
-    /// when `fp8_dense` is enabled (critical on 24 GB RTX 4090 GPUs).
+    /// when FP8 dense quantization is enabled (critical on 24 GB RTX 4090 GPUs).
     ///
     /// # Errors
     ///
@@ -1603,9 +1616,11 @@ impl Qwen4Weights {
         config: &Qwen4Config,
         stream: &Arc<CudaStream>,
         ops: Option<&Qwen4Ops>,
-        fp8_dense: bool,
+        dense_precision: Qwen4DensePrecision,
         lm_head_precision: Qwen4LmHeadPrecision,
     ) -> anyhow::Result<Self> {
+        let fp8_dense = dense_precision != Qwen4DensePrecision::Bf16;
+        let keep_sensitive_bf16 = dense_precision == Qwen4DensePrecision::Fp8KeepSensitive;
         let needs_ops = fp8_dense || lm_head_precision != Qwen4LmHeadPrecision::Bf16;
         if needs_ops {
             ensure!(
@@ -1668,7 +1683,7 @@ impl Qwen4Weights {
                 moe,
             };
             if fp8_dense && let Some(ops_ref) = ops {
-                Self::quantize_layer_fp8(&mut lw, ops_ref, stream)?;
+                Self::quantize_layer_fp8(&mut lw, ops_ref, stream, keep_sensitive_bf16)?;
             }
             layers.push(lw);
         }
@@ -1696,8 +1711,9 @@ impl Qwen4Weights {
         lw: &mut Qwen4LayerWeights,
         ops: &Qwen4Ops,
         stream: &Arc<CudaStream>,
+        keep_sensitive_bf16: bool,
     ) -> anyhow::Result<()> {
-        if let Some(ple) = &mut lw.ple {
+        if !keep_sensitive_bf16 && let Some(ple) = &mut lw.ple {
             ple.key_proj.quantize_in_place(ops, stream)?;
             ple.value_proj.quantize_in_place(ops, stream)?;
         }
@@ -1711,10 +1727,12 @@ impl Qwen4Weights {
             }
             Qwen4AttnWeights::Full(qsa) => {
                 qsa.q_proj.quantize_in_place(ops, stream)?;
-                qsa.k_proj.quantize_in_place(ops, stream)?;
-                qsa.v_proj.quantize_in_place(ops, stream)?;
                 qsa.o_proj.quantize_in_place(ops, stream)?;
-                qsa.idx_qk_proj.quantize_in_place(ops, stream)?;
+                if !keep_sensitive_bf16 {
+                    qsa.k_proj.quantize_in_place(ops, stream)?;
+                    qsa.v_proj.quantize_in_place(ops, stream)?;
+                    qsa.idx_qk_proj.quantize_in_place(ops, stream)?;
+                }
             }
         }
         lw.moe.shared_gate_proj.quantize_in_place(ops, stream)?;
@@ -1777,27 +1795,54 @@ impl Qwen4Weights {
         quantize_lm_head: bool,
     ) -> anyhow::Result<()> {
         for lw in &mut self.layers {
-            Self::quantize_layer_fp8(lw, ops, stream)?;
+            Self::quantize_layer_fp8(lw, ops, stream, false)?;
         }
         Self::quantize_hc_fp8(&mut self.final_hc, ops, stream)?;
         if let Some(mtp) = &mut self.mtp {
-            mtp.fc_embedding.quantize_in_place(ops, stream)?;
-            mtp.fc_hidden.quantize_in_place(ops, stream)?;
-            Self::quantize_hc_fp8(&mut mtp.attn_hc, ops, stream)?;
-            Self::quantize_hc_fp8(&mut mtp.mlp_hc, ops, stream)?;
-            Self::quantize_hc_fp8(&mut mtp.final_hc, ops, stream)?;
-            mtp.attn.q_proj.quantize_in_place(ops, stream)?;
-            mtp.attn.k_proj.quantize_in_place(ops, stream)?;
-            mtp.attn.v_proj.quantize_in_place(ops, stream)?;
-            mtp.attn.o_proj.quantize_in_place(ops, stream)?;
-            mtp.attn.idx_qk_proj.quantize_in_place(ops, stream)?;
-            mtp.moe.shared_gate_proj.quantize_in_place(ops, stream)?;
-            mtp.moe.shared_up_proj.quantize_in_place(ops, stream)?;
-            mtp.moe.shared_down_proj.quantize_in_place(ops, stream)?;
+            Self::quantize_mtp_fp8(mtp, ops, stream)?;
         }
         if quantize_lm_head {
             self.lm_head.quantize_in_place(ops, stream)?;
         }
+        Ok(())
+    }
+
+    /// Quantizes only the bundled MTP drafter dense projections to per-row FP8 (used after
+    /// streaming [`Self::load_with_options`] + [`Self::load_mtp`] so sensitive BF16 layers on
+    /// the target model are not overwritten).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if GPU allocation or FP8 quantization fails.
+    pub fn quantize_mtp_fp8_decode(
+        &mut self,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+    ) -> anyhow::Result<()> {
+        if let Some(mtp) = &mut self.mtp {
+            Self::quantize_mtp_fp8(mtp, ops, stream)?;
+        }
+        Ok(())
+    }
+
+    fn quantize_mtp_fp8(
+        mtp: &mut Qwen4MtpWeights,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+    ) -> anyhow::Result<()> {
+        mtp.fc_embedding.quantize_in_place(ops, stream)?;
+        mtp.fc_hidden.quantize_in_place(ops, stream)?;
+        Self::quantize_hc_fp8(&mut mtp.attn_hc, ops, stream)?;
+        Self::quantize_hc_fp8(&mut mtp.mlp_hc, ops, stream)?;
+        Self::quantize_hc_fp8(&mut mtp.final_hc, ops, stream)?;
+        mtp.attn.q_proj.quantize_in_place(ops, stream)?;
+        mtp.attn.k_proj.quantize_in_place(ops, stream)?;
+        mtp.attn.v_proj.quantize_in_place(ops, stream)?;
+        mtp.attn.o_proj.quantize_in_place(ops, stream)?;
+        mtp.attn.idx_qk_proj.quantize_in_place(ops, stream)?;
+        mtp.moe.shared_gate_proj.quantize_in_place(ops, stream)?;
+        mtp.moe.shared_up_proj.quantize_in_place(ops, stream)?;
+        mtp.moe.shared_down_proj.quantize_in_place(ops, stream)?;
         Ok(())
     }
 }

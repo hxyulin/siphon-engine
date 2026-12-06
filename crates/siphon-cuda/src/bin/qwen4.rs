@@ -26,7 +26,8 @@ mod linux {
         ops::{qwen4::Qwen4Ops, sample::Sampling},
         qwen4::{
             DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, Qwen4Abliteration,
-            Qwen4Dflash2Weights, Qwen4KvMode, Qwen4LmHeadPrecision, Qwen4Model, Qwen4Weights,
+            Qwen4DensePrecision, Qwen4Dflash2Weights, Qwen4KvMode, Qwen4LmHeadPrecision,
+            Qwen4Model, Qwen4Weights,
         },
     };
 
@@ -59,7 +60,7 @@ mod linux {
             bail!(
                 "usage: qwen4 <model-dir> [--tokens 1,2,3 | --tokens-file <path>] [--steps 64] \
                  [--capacity 4096] [--kv bf16|fp8|fp8-host] [--fp8-dense] \
-                 [--lm-head bf16|fp8|nvfp4] [--mtp | --no-mtp] \
+                 [--keep-sensitive-bf16] [--lm-head bf16|fp8|nvfp4] [--mtp | --no-mtp] \
                  [--mtp-steps 2] [--dflash <dir>] [--dflash-steps 7] [--dflash-causal] \
                  [--abliterate <edit.safetensors>] [--abliterate-scale 1.0] \
                  [--batch <N>] [--check-batch-parity] \
@@ -78,6 +79,7 @@ mod linux {
         let mut kv_mode = Qwen4KvMode::Bf16;
         let mut dump_logits: Option<PathBuf> = None;
         let mut fp8_dense = false;
+        let mut keep_sensitive_bf16 = false;
         let mut lm_head_mode: Option<String> = None;
         let mut use_mtp = false;
         let mut mtp_steps: usize = DEFAULT_QWEN4_DRAFT;
@@ -143,6 +145,10 @@ mod linux {
                 }
                 "--fp8-dense" => {
                     fp8_dense = true;
+                }
+                "--keep-sensitive-bf16" => {
+                    fp8_dense = true;
+                    keep_sensitive_bf16 = true;
                 }
                 "--lm-head" => {
                     let s = args
@@ -262,12 +268,19 @@ mod linux {
         } else {
             None
         };
+        let dense_precision = if !fp8_dense {
+            Qwen4DensePrecision::Bf16
+        } else if keep_sensitive_bf16 {
+            Qwen4DensePrecision::Fp8KeepSensitive
+        } else {
+            Qwen4DensePrecision::Fp8All
+        };
         let mut weights = Qwen4Weights::load_with_options(
             &checkpoint,
             &config,
             gpu.stream(),
             ops.as_ref(),
-            fp8_dense,
+            dense_precision,
             lm_head_precision,
         )?;
         let mut dflash_weights = if let Some(dir) = &dflash_dir {
@@ -291,7 +304,7 @@ mod linux {
         if fp8_dense {
             let ops_ref = ops.as_ref().expect("ops loaded");
             if load_mtp {
-                weights.quantize_fp8_decode_with_lm_head(&config, ops_ref, gpu.stream(), false)?;
+                weights.quantize_mtp_fp8_decode(ops_ref, gpu.stream())?;
             }
             if let Some(dfw) = &mut dflash_weights {
                 dfw.quantize_fp8_decode(ops_ref, gpu.stream())?;
