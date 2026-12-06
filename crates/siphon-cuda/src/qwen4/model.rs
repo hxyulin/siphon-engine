@@ -22,9 +22,11 @@ use crate::{
     ops::{
         cublaslt::CublasLt,
         linear::{Gemm, Gemv, Linear, Pace, Prefetch, Start},
-        linear_fp8::{Fp8RawGemm, Fp8Rows, LinearFp8},
+        linear_fp8::{Fp8RawGemm, Fp8RawGemmQuantized, Fp8Rows, LinearFp8},
         linear_rows::{LinearRows, RowsProduct, RowsWeight},
-        qwen4::{QsaHostStage, QsaSplitScratch, Qwen4ExpertGroupScratch, Qwen4Ops},
+        qwen4::{
+            GdnChunkScratch, QsaHostStage, QsaSplitScratch, Qwen4ExpertGroupScratch, Qwen4Ops,
+        },
         sample::{Sample, SampleBuffers, Sampling},
     },
     qwen4::{
@@ -49,7 +51,11 @@ const EVAL_CHUNK: usize = 32;
 
 /// Row tile width for QSA indexer score scratch (`64 * 131,072 * 4 B = 32 MiB` at 512K),
 /// decoupling `idx_scores` VRAM from `max_chunk` so 1024-token prefill chunks fit at 512K.
+/// Minimum query rows tiled per indexer score/top-k launch; dynamically grown up to a 4 MiB
+/// (`1 << 20` floats) budget so `qsa_indexer_score_tc` and `qsa_indexer_topk` saturate all SMs
+/// without blowing up VRAM at 128K+ context.
 const IDX_SCORE_TILE: usize = 64;
+const IDX_SCORE_MAX_FLOATS: usize = 1 << 20;
 
 /// Default chunk size for Qwen 4 prompt prefill (1024 amortizes all 256 experts in 1 load).
 pub const DEFAULT_QWEN4_CHUNK: usize = 1024;
@@ -327,7 +333,8 @@ impl QsaKvCache {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "dispatches BF16 or FP8 QSA attention uniformly"
+        clippy::too_many_lines,
+        reason = "dispatches BF16, dense/sparse FP8 GPU, and staged host-mapped QSA attention uniformly"
     )]
     fn attention(
         &self,
@@ -383,6 +390,21 @@ impl QsaKvCache {
                         num_q_heads,
                         num_kv_heads,
                         group_budget,
+                    )
+                } else if dense_chunk && rows >= 128 && num_q_heads == num_kv_heads * 8 {
+                    ops.qsa_attention_fp8_dense(
+                        stream,
+                        q,
+                        gate,
+                        k_q,
+                        k_s,
+                        v_q,
+                        v_s,
+                        attn_out,
+                        start_pos_ptr,
+                        rows,
+                        num_q_heads,
+                        num_kv_heads,
                     )
                 } else {
                     ops.qsa_attention_fp8(
@@ -1000,6 +1022,7 @@ struct Scratch {
     idx_scores: CudaSlice<f32>,
     qsa_host_stage: Option<QsaHostStage>,
     qsa_split: Option<QsaSplitScratch>,
+    gdn_chunk: GdnChunkScratch,
     ple_embed: CudaSlice<bf16>,
     ple_val: CudaSlice<bf16>,
     // MoE scratch
@@ -1025,6 +1048,10 @@ struct Scratch {
 }
 
 impl Scratch {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "allocates all Qwen 4 activation, GDN chunk, QSA, PLE, and MoE scratch buffers in one place"
+    )]
     fn new(
         stream: &Arc<CudaStream>,
         cfg: &Qwen4Config,
@@ -1073,8 +1100,13 @@ impl Scratch {
             q_idx: stream
                 .alloc_zeros::<bf16>(max_chunk * cfg.indexer_n_heads * cfg.indexer_head_dim)?,
             selected_groups: stream.alloc_zeros::<i32>(max_chunk * group_budget)?,
-            idx_scores: stream
-                .alloc_zeros::<f32>(max_chunk.min(IDX_SCORE_TILE) * max_groups.max(1))?,
+            idx_scores: {
+                let mg = max_groups.max(1);
+                let score_rows = (IDX_SCORE_MAX_FLOATS / mg)
+                    .max(IDX_SCORE_TILE)
+                    .min(max_chunk);
+                stream.alloc_zeros::<f32>(score_rows * mg)?
+            },
             qsa_host_stage: if kv_mode == Qwen4KvMode::Fp8Host {
                 Some(QsaHostStage::new(
                     stream,
@@ -1096,6 +1128,12 @@ impl Scratch {
             } else {
                 None
             },
+            gdn_chunk: GdnChunkScratch::new(
+                stream,
+                max_chunk,
+                cfg.linear_num_key_heads,
+                cfg.linear_num_value_heads,
+            )?,
             ple_embed: stream.alloc_zeros::<bf16>(max_chunk * cfg.ple_dim())?,
             ple_val: stream.alloc_zeros::<bf16>(max_chunk * h)?,
             router_logits: stream.alloc_zeros::<bf16>(max_chunk * cfg.num_experts)?,
@@ -1426,6 +1464,37 @@ impl DenseLinear {
         // Prefill (`m > 32`) or non-LinearRows `k` (`m > 8`): native Ada/Blackwell FP8 Tensor Cores.
         let mut raw = Self::as_fp8_raw_gemms(products);
         self.linear_fp8.gemm_raw(stream, &mut raw, m, fp8_scratch)
+    }
+
+    /// Whether pre-quantized MXFP8 epilogues can feed `linear_fp8.gemm_raw_quantized` directly.
+    #[must_use]
+    pub(crate) fn supports_mxfp8_prequant(&self) -> bool {
+        !cfg!(sm89) && self.cublaslt.is_none()
+    }
+
+    /// Runs a single prefill FP8 projection (`m > 32`) directly from pre-quantized MXFP8
+    /// activations already written at offset 0 of `fp8_scratch`.
+    pub(crate) fn run_quantized(
+        &self,
+        stream: &Arc<CudaStream>,
+        weight: &Qwen4DenseMatrix,
+        out: &mut CudaViewMut<'_, bf16>,
+        m: usize,
+        fp8_scratch: &Fp8Rows,
+    ) -> anyhow::Result<()> {
+        let Qwen4DenseMatrix::Fp8(f) = weight else {
+            anyhow::bail!("run_quantized requires an FP8 dense weight");
+        };
+        let mut raw = [Fp8RawGemmQuantized {
+            values: f.q.slice(..),
+            scales: f.scale.slice(..),
+            rows: f.rows,
+            k: f.k,
+            x_offset: 0,
+            out: out.slice_mut(..),
+        }];
+        self.linear_fp8
+            .gemm_raw_quantized(stream, &mut raw, m, fp8_scratch)
     }
 
     /// Runs a fused LM-head projection + tile-argmax + partial reduction directly into
@@ -4570,8 +4639,7 @@ impl Qwen4Model {
 
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "handles both BF16 and FP8 small-batch paths for hyper-connections inline"
+        reason = "forwards hyper-connection pre-mix arguments with default un-prequantized state"
     )]
     fn run_hc_inner(
         linear: &DenseLinear,
@@ -4583,6 +4651,39 @@ impl Qwen4Model {
         scratch: &mut Scratch,
         rows: usize,
         skip_norm: bool,
+    ) -> anyhow::Result<()> {
+        Self::run_hc_inner_with_state(
+            linear,
+            ops,
+            fp8_scratch,
+            stream,
+            cfg,
+            hc,
+            scratch,
+            rows,
+            skip_norm,
+            false,
+            false,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "handles BF16, FP8 small-batch, and pre-quantized prefill hyper-connection paths inline"
+    )]
+    fn run_hc_inner_with_state(
+        linear: &DenseLinear,
+        ops: &Qwen4Ops,
+        fp8_scratch: &mut Fp8Rows,
+        stream: &Arc<CudaStream>,
+        cfg: &Qwen4Config,
+        hc: &HyperConnectionWeights,
+        scratch: &mut Scratch,
+        rows: usize,
+        skip_norm: bool,
+        prequant_ready: bool,
+        inj_ready: bool,
     ) -> anyhow::Result<()> {
         let h = cfg.hidden_size;
         let hc_h = cfg.hc_hidden_size();
@@ -4752,15 +4853,25 @@ impl Qwen4Model {
             Qwen4DenseMatrix::Fp8(_) | Qwen4DenseMatrix::Nvfp4(_) => {
                 {
                     let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
-                    linear.run(
-                        stream,
-                        ops,
-                        &mut [DenseProj::new(&hc.input_mix_down, &hn, &mut down_v)],
-                        rows,
-                        fp8_scratch,
-                    )?;
+                    if prequant_ready && rows > 32 && linear.supports_mxfp8_prequant() {
+                        linear.run_quantized(
+                            stream,
+                            &hc.input_mix_down,
+                            &mut down_v,
+                            rows,
+                            fp8_scratch,
+                        )?;
+                    } else {
+                        linear.run(
+                            stream,
+                            ops,
+                            &mut [DenseProj::new(&hc.input_mix_down, &hn, &mut down_v)],
+                            rows,
+                            fp8_scratch,
+                        )?;
+                    }
                 }
-                if let Some(inject) = &hc.block_inject {
+                if !inj_ready && let Some(inject) = &hc.block_inject {
                     let mut inj_v = scratch.hc_inj_logits.slice_mut(..rows * cfg.hc_count);
                     if rows <= 8 {
                         ops.tiny_gemv_bf16_rows(
@@ -5895,6 +6006,38 @@ impl Qwen4Model {
         let s_inter = cfg.shared_expert_intermediate_size;
         let eos_i64 = i64::from(cfg.primary_eos_id());
 
+        // Overlap host-mapped PLE gather on `aux_stream` during layer 0 in prefill (`rows > 8`),
+        // hiding PCIe gather latency completely behind layer 0 (`aux_stream` is unused for `rows > 8`).
+        let mut ple_forked_layer: Option<usize> = None;
+        if rows > 8 {
+            for l in 1..cfg.num_hidden_layers {
+                if let (Some(ple_w), Some(ple_s)) =
+                    (&self.weights.layers[l].ple, &mut self.ple_states[l])
+                {
+                    self.fork_event.record(&self.stream)?;
+                    self.aux_stream.wait(&self.fork_event)?;
+                    run_ple_gather(
+                        &self.ops,
+                        &self.aux_stream,
+                        &ple_w.ngram_table,
+                        &self.scratch.token_ids.slice(..rows),
+                        &mut ple_s.token_hist,
+                        &ple_w.layer_multipliers,
+                        &ple_w.head_vocab_sizes,
+                        &ple_w.head_offsets,
+                        &mut self.scratch.ple_embed.slice_mut(..rows * cfg.ple_dim()),
+                        rows,
+                        cfg.heads_per_ngram,
+                        cfg.ple_head_dim(),
+                        eos_i64,
+                    )?;
+                    self.join_event.record(&self.aux_stream)?;
+                    ple_forked_layer = Some(l);
+                    break;
+                }
+            }
+        }
+
         // 1. Token embedding + 4-stream expansion into `scratch.hyper`.
         self.ops.embed_repeat(
             &self.stream,
@@ -5908,6 +6051,9 @@ impl Qwen4Model {
 
         // 2. 40 decoder layers.
         let mut hyper_normed_ready = false;
+        let mut hyper_prequant_ready = false;
+        let mut hyper_inj_ready = false;
+        let fuse_hc_prefill = rows > 32 && h == 2048 && cfg.hc_count == 4;
         let mut prefetch_active = false;
         let prefetch_rate: f32 = if rows == 1 { 1.0 } else { 0.8 };
         let enable_prefetch = !cfg!(sm89) && (1..=8).contains(&rows);
@@ -5916,21 +6062,25 @@ impl Qwen4Model {
 
             // Optional PLE layer (layer 1).
             if let (Some(ple_w), Some(ple_s)) = (&lw.ple, &mut self.ple_states[l]) {
-                run_ple_gather(
-                    &self.ops,
-                    &self.stream,
-                    &ple_w.ngram_table,
-                    &self.scratch.token_ids.slice(..rows),
-                    &mut ple_s.token_hist,
-                    &ple_w.layer_multipliers,
-                    &ple_w.head_vocab_sizes,
-                    &ple_w.head_offsets,
-                    &mut self.scratch.ple_embed.slice_mut(..rows * cfg.ple_dim()),
-                    rows,
-                    cfg.heads_per_ngram,
-                    cfg.ple_head_dim(),
-                    eos_i64,
-                )?;
+                if ple_forked_layer == Some(l) {
+                    self.stream.wait(&self.join_event)?;
+                } else {
+                    run_ple_gather(
+                        &self.ops,
+                        &self.stream,
+                        &ple_w.ngram_table,
+                        &self.scratch.token_ids.slice(..rows),
+                        &mut ple_s.token_hist,
+                        &ple_w.layer_multipliers,
+                        &ple_w.head_vocab_sizes,
+                        &ple_w.head_offsets,
+                        &mut self.scratch.ple_embed.slice_mut(..rows * cfg.ple_dim()),
+                        rows,
+                        cfg.heads_per_ngram,
+                        cfg.ple_head_dim(),
+                        eos_i64,
+                    )?;
+                }
 
                 {
                     let ple_in = self.scratch.ple_embed.slice(..rows * cfg.ple_dim());
@@ -5996,10 +6146,12 @@ impl Qwen4Model {
                     hc_h,
                 )?;
                 hyper_normed_ready = false;
+                hyper_prequant_ready = false;
+                hyper_inj_ready = false;
             }
 
             // Attention Hyper-Connection pre-mix.
-            Self::run_hc_inner(
+            Self::run_hc_inner_with_state(
                 &self.linear,
                 &self.ops,
                 &mut self.fp8_scratch,
@@ -6009,6 +6161,8 @@ impl Qwen4Model {
                 &mut self.scratch,
                 rows,
                 hyper_normed_ready,
+                hyper_prequant_ready,
+                hyper_inj_ready,
             )?;
             if l > 0
                 && let Some(dflash2) = &mut self.dflash2
@@ -6120,39 +6274,81 @@ impl Qwen4Model {
                     if gdn_ab_forked {
                         self.stream.wait(&self.join_event)?;
                     }
-                    self.ops.gdn_recurrence(
-                        &self.stream,
-                        &self.scratch.conv_qkv.slice(..rows * conv_dim),
-                        &self.scratch.b_in.slice(..rows * nv),
-                        &self.scratch.a_in.slice(..rows * nv),
-                        &gdn.a_log,
-                        &gdn.dt_bias,
-                        &mut st.recurrent,
-                        &mut self.scratch.core_or_gate.slice_mut(..rows * v_dim),
-                        rows,
-                        cfg.linear_num_key_heads,
-                        nv,
-                    )?;
-                    self.ops.rms_norm_gated(
-                        &self.stream,
-                        &self.scratch.core_or_gate.slice(..rows * v_dim),
-                        &self.scratch.z_or_q.slice(..rows * v_dim),
-                        &gdn.norm,
-                        &mut self.scratch.normed_or_attn.slice_mut(..rows * v_dim),
-                        rows * nv,
-                        eps,
-                        cfg.linear_gate_is_sigmoid(),
-                    )?;
-                    {
-                        let x_out = self.scratch.normed_or_attn.slice(..rows * v_dim);
-                        let mut out_b = self.scratch.block_out.slice_mut(..rows * h);
-                        self.linear.run(
+                    if rows >= 64 {
+                        self.ops.gdn_prefill_chunk64(
                             &self.stream,
-                            &self.ops,
-                            &mut [DenseProj::new(&gdn.out_proj, &x_out, &mut out_b)],
+                            &self.scratch.conv_qkv.slice(..rows * conv_dim),
+                            &self.scratch.b_in.slice(..rows * nv),
+                            &self.scratch.a_in.slice(..rows * nv),
+                            &gdn.a_log,
+                            &gdn.dt_bias,
+                            &mut st.recurrent,
+                            &mut self.scratch.core_or_gate.slice_mut(..rows * v_dim),
+                            &mut self.scratch.gdn_chunk,
                             rows,
-                            &mut self.fp8_scratch,
+                            cfg.linear_num_key_heads,
+                            nv,
                         )?;
+                    } else {
+                        self.ops.gdn_recurrence(
+                            &self.stream,
+                            &self.scratch.conv_qkv.slice(..rows * conv_dim),
+                            &self.scratch.b_in.slice(..rows * nv),
+                            &self.scratch.a_in.slice(..rows * nv),
+                            &gdn.a_log,
+                            &gdn.dt_bias,
+                            &mut st.recurrent,
+                            &mut self.scratch.core_or_gate.slice_mut(..rows * v_dim),
+                            rows,
+                            cfg.linear_num_key_heads,
+                            nv,
+                        )?;
+                    }
+                    if rows > 32 && self.linear.supports_mxfp8_prequant() && gdn.out_proj.is_fp8() {
+                        let mut slots = self.fp8_scratch.split_slots_mut(rows, v_dim, 1)?;
+                        let (xq, xs) = &mut slots[0];
+                        self.ops.rms_norm_gated_mxfp8(
+                            &self.stream,
+                            &self.scratch.core_or_gate.slice(..rows * v_dim),
+                            &self.scratch.z_or_q.slice(..rows * v_dim),
+                            &gdn.norm,
+                            xq,
+                            xs,
+                            rows * nv,
+                            eps,
+                            cfg.linear_gate_is_sigmoid(),
+                        )?;
+                        drop(slots);
+                        let mut out_b = self.scratch.block_out.slice_mut(..rows * h);
+                        self.linear.run_quantized(
+                            &self.stream,
+                            &gdn.out_proj,
+                            &mut out_b,
+                            rows,
+                            &self.fp8_scratch,
+                        )?;
+                    } else {
+                        self.ops.rms_norm_gated(
+                            &self.stream,
+                            &self.scratch.core_or_gate.slice(..rows * v_dim),
+                            &self.scratch.z_or_q.slice(..rows * v_dim),
+                            &gdn.norm,
+                            &mut self.scratch.normed_or_attn.slice_mut(..rows * v_dim),
+                            rows * nv,
+                            eps,
+                            cfg.linear_gate_is_sigmoid(),
+                        )?;
+                        {
+                            let x_out = self.scratch.normed_or_attn.slice(..rows * v_dim);
+                            let mut out_b = self.scratch.block_out.slice_mut(..rows * h);
+                            self.linear.run(
+                                &self.stream,
+                                &self.ops,
+                                &mut [DenseProj::new(&gdn.out_proj, &x_out, &mut out_b)],
+                                rows,
+                                &mut self.fp8_scratch,
+                            )?;
+                        }
                     }
                 }
                 (Qwen4AttnWeights::Full(qsa), LayerState::Full(st)) => {
@@ -6333,22 +6529,70 @@ impl Qwen4Model {
                 )?;
             }
 
-            // Fused Attention Hyper-Connection residual injection + MLP HC RMSNorm.
-            self.ops.hc_inject_rms_norm_1p(
-                &self.stream,
-                &mut self.scratch.hyper.slice_mut(..rows * hc_h),
-                &self.scratch.block_out.slice(..rows * h),
-                &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
-                &lw.mlp_hc.hc_norm,
-                &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
-                rows,
-                h,
-                cfg.hc_count,
-                eps,
-            )?;
+            // Fused Attention Hyper-Connection residual injection + MLP HC RMSNorm
+            // (+ MXFP8 quant + block_inject in prefill when `rows > 32`).
+            let (mlp_prequant, mlp_inj_ready) = if fuse_hc_prefill {
+                let want_quant =
+                    self.linear.supports_mxfp8_prequant() && lw.mlp_hc.input_mix_down.is_fp8();
+                if want_quant {
+                    let mut slots = self.fp8_scratch.split_slots_mut(rows, hc_h, 1)?;
+                    let (xq, xs) = &mut slots[0];
+                    let inj = lw
+                        .mlp_hc
+                        .block_inject
+                        .as_ref()
+                        .map(|w| (w, &mut self.scratch.hc_inj_logits));
+                    self.ops.hc_inject_rms_norm_1p_prefill_mxfp8(
+                        &self.stream,
+                        &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                        &self.scratch.block_out.slice(..rows * h),
+                        &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                        &lw.mlp_hc.hc_norm,
+                        &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
+                        Some((xq, xs)),
+                        inj,
+                        rows,
+                        eps,
+                    )?;
+                    (true, lw.mlp_hc.block_inject.is_some())
+                } else {
+                    let inj = lw
+                        .mlp_hc
+                        .block_inject
+                        .as_ref()
+                        .map(|w| (w, &mut self.scratch.hc_inj_logits));
+                    self.ops.hc_inject_rms_norm_1p_prefill_mxfp8(
+                        &self.stream,
+                        &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                        &self.scratch.block_out.slice(..rows * h),
+                        &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                        &lw.mlp_hc.hc_norm,
+                        &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
+                        None,
+                        inj,
+                        rows,
+                        eps,
+                    )?;
+                    (false, lw.mlp_hc.block_inject.is_some())
+                }
+            } else {
+                self.ops.hc_inject_rms_norm_1p(
+                    &self.stream,
+                    &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                    &self.scratch.block_out.slice(..rows * h),
+                    &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                    &lw.mlp_hc.hc_norm,
+                    &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
+                    rows,
+                    h,
+                    cfg.hc_count,
+                    eps,
+                )?;
+                (false, false)
+            };
 
             // MLP Hyper-Connection pre-mix (norm already computed above).
-            Self::run_hc_inner(
+            Self::run_hc_inner_with_state(
                 &self.linear,
                 &self.ops,
                 &mut self.fp8_scratch,
@@ -6358,6 +6602,8 @@ impl Qwen4Model {
                 &mut self.scratch,
                 rows,
                 true,
+                mlp_prequant,
+                mlp_inj_ready,
             )?;
             if enable_prefetch {
                 if prefetch_active {
@@ -6756,31 +7002,75 @@ impl Qwen4Model {
                 )?;
             }
 
-            // MLP Hyper-Connection residual injection (fused with next sublayer norm when possible).
-            let next_norm = if l + 1 < self.weights.layers.len() {
+            // MLP Hyper-Connection residual injection (fused with next sublayer norm + prefill
+            // MXFP8 quant + block_inject when possible).
+            let next_hc = if l + 1 < self.weights.layers.len() {
                 if self.weights.layers[l + 1].ple.is_none() {
-                    Some(&self.weights.layers[l + 1].attn_hc.hc_norm)
+                    Some(&self.weights.layers[l + 1].attn_hc)
                 } else {
                     None
                 }
             } else if compute_logits {
-                Some(&self.weights.final_hc.hc_norm)
+                Some(&self.weights.final_hc)
             } else {
                 None
             };
-            if let Some(norm_w) = next_norm {
-                self.ops.hc_inject_rms_norm_1p(
-                    &self.stream,
-                    &mut self.scratch.hyper.slice_mut(..rows * hc_h),
-                    &self.scratch.block_out.slice(..rows * h),
-                    &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
-                    norm_w,
-                    &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
-                    rows,
-                    h,
-                    cfg.hc_count,
-                    eps,
-                )?;
+            if let Some(nhc) = next_hc {
+                if fuse_hc_prefill {
+                    let want_quant =
+                        self.linear.supports_mxfp8_prequant() && nhc.input_mix_down.is_fp8();
+                    let inj = nhc
+                        .block_inject
+                        .as_ref()
+                        .map(|w| (w, &mut self.scratch.hc_inj_logits));
+                    if want_quant {
+                        let mut slots = self.fp8_scratch.split_slots_mut(rows, hc_h, 1)?;
+                        let (xq, xs) = &mut slots[0];
+                        self.ops.hc_inject_rms_norm_1p_prefill_mxfp8(
+                            &self.stream,
+                            &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                            &self.scratch.block_out.slice(..rows * h),
+                            &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                            &nhc.hc_norm,
+                            &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
+                            Some((xq, xs)),
+                            inj,
+                            rows,
+                            eps,
+                        )?;
+                        hyper_prequant_ready = true;
+                    } else {
+                        self.ops.hc_inject_rms_norm_1p_prefill_mxfp8(
+                            &self.stream,
+                            &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                            &self.scratch.block_out.slice(..rows * h),
+                            &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                            &nhc.hc_norm,
+                            &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
+                            None,
+                            inj,
+                            rows,
+                            eps,
+                        )?;
+                        hyper_prequant_ready = false;
+                    }
+                    hyper_inj_ready = nhc.block_inject.is_some();
+                } else {
+                    self.ops.hc_inject_rms_norm_1p(
+                        &self.stream,
+                        &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                        &self.scratch.block_out.slice(..rows * h),
+                        &self.scratch.hc_inj_w.slice(..rows * cfg.hc_count),
+                        &nhc.hc_norm,
+                        &mut self.scratch.hyper_normed.slice_mut(..rows * hc_h),
+                        rows,
+                        h,
+                        cfg.hc_count,
+                        eps,
+                    )?;
+                    hyper_prequant_ready = false;
+                    hyper_inj_ready = false;
+                }
                 hyper_normed_ready = true;
             } else {
                 self.ops.hc_inject(
@@ -6793,6 +7083,8 @@ impl Qwen4Model {
                     cfg.hc_count,
                 )?;
                 hyper_normed_ready = false;
+                hyper_prequant_ready = false;
+                hyper_inj_ready = false;
             }
 
             if let Some(dflash2) = &mut self.dflash2
@@ -6824,7 +7116,7 @@ impl Qwen4Model {
 
         // 3. Final hyper-connection mixer + LM head on the last row when requested.
         if compute_logits || final_tap_idx.is_some() {
-            Self::run_hc_inner(
+            Self::run_hc_inner_with_state(
                 &self.linear,
                 &self.ops,
                 &mut self.fp8_scratch,
@@ -6834,6 +7126,8 @@ impl Qwen4Model {
                 &mut self.scratch,
                 rows,
                 hyper_normed_ready,
+                hyper_prequant_ready,
+                hyper_inj_ready,
             )?;
             if let Some(tap_idx) = final_tap_idx
                 && let Some(dflash2) = &mut self.dflash2

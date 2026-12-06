@@ -530,6 +530,42 @@ fn gdn_recurrence_matches_cpu_and_prefill_equals_step() -> anyhow::Result<()> {
         state_diff <= 3e-2,
         "chunkwise GDN final state max diff {state_diff} > 3e-2"
     );
+
+    // Also verify 3-stage Chunk-64 Tensor Core prefill (`seq_long = 70` has 1 full 64-token chunk +
+    // 6-token partial tail) against step-by-step exact F32 recurrence.
+    let mut gdn_scratch = siphon_cuda::ops::qwen4::GdnChunkScratch::new(s, seq_long, nk, nv)?;
+    let mut state_c64 = s.alloc_zeros::<f32>(nv * d * d)?;
+    let mut out_c64 = s.alloc_zeros::<bf16>(seq_long * nv * d)?;
+    ops.gdn_prefill_chunk64(
+        s,
+        &qkv_ld,
+        &b_ld,
+        &a_ld,
+        &a_log_d,
+        &dt_bias_d,
+        &mut state_c64,
+        &mut out_c64,
+        &mut gdn_scratch,
+        seq_long,
+        nk,
+        nv,
+    )?;
+    let out_c64_h = s.clone_dtoh(&out_c64)?;
+    let state_c64_h = s.clone_dtoh(&state_c64)?;
+    let out_c64_diff = max_abs_diff(&out_c64_h, &out_ref_all);
+    let state_c64_diff = state_c64_h
+        .iter()
+        .zip(state_ref_h.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        out_c64_diff <= 2e-2,
+        "chunk64 GDN output max diff {out_c64_diff} > 2e-2"
+    );
+    assert!(
+        state_c64_diff <= 3e-2,
+        "chunk64 GDN final state max diff {state_c64_diff} > 3e-2"
+    );
     Ok(())
 }
 
@@ -3815,6 +3851,502 @@ fn batched_decode_kernels_match_single_row_bit_exact() -> anyhow::Result<()> {
         stride,
     )?;
     assert_eq!(s.clone_dtoh(&argmax_out)?, expected);
+
+    Ok(())
+}
+
+#[test]
+fn prefill_qsa_prep_and_hc_norm_match_reference() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let s = gpu.stream();
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let mut rng = 0x51a7_9901u64;
+
+    // 1. qsa_prep_kv_fp8 (rows=32 prefill kernel) vs rows=1 scalar reference.
+    let rows = 32usize;
+    let nq = 16usize;
+    let nkv = 2usize;
+    let hd = 256usize;
+    let start_pos = 137i32;
+    let cap = start_pos as usize + rows + 4;
+    let eps = 1e-6f32;
+    let rope_theta = 10_000_000.0f32;
+
+    let q_proj_h = bf16_vec(rows * nq * 2 * hd, &mut rng, 0.5);
+    let k_proj_h = bf16_vec(rows * nkv * hd, &mut rng, 0.5);
+    let v_proj_h = bf16_vec(rows * nkv * hd, &mut rng, 0.5);
+    let qw_h = bf16_vec(hd, &mut rng, 0.2);
+    let kw_h = bf16_vec(hd, &mut rng, 0.2);
+
+    let q_proj_d = s.clone_htod(&q_proj_h)?;
+    let k_proj_d = s.clone_htod(&k_proj_h)?;
+    let v_proj_d = s.clone_htod(&v_proj_h)?;
+    let qw_d = s.clone_htod(&qw_h)?;
+    let kw_d = s.clone_htod(&kw_h)?;
+    let sp_d = s.clone_htod(&[start_pos])?;
+
+    let mut q_fast = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let mut g_fast = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let mut kq_fast = s.alloc_zeros::<u8>(cap * nkv * hd)?;
+    let mut ks_fast = s.alloc_zeros::<bf16>(cap * nkv * 8)?;
+    let mut vq_fast = s.alloc_zeros::<u8>(cap * nkv * hd)?;
+    let mut vs_fast = s.alloc_zeros::<bf16>(cap * nkv * 8)?;
+    ops.qsa_prep_kv_fp8(
+        s,
+        &q_proj_d,
+        &k_proj_d,
+        &v_proj_d,
+        &qw_d,
+        &kw_d,
+        &mut q_fast,
+        &mut g_fast,
+        &mut kq_fast,
+        &mut ks_fast,
+        &mut vq_fast,
+        &mut vs_fast,
+        &sp_d,
+        rows,
+        nq,
+        nkv,
+        eps,
+        rope_theta,
+    )?;
+
+    let mut q_ref = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let mut g_ref = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let mut kq_ref = s.alloc_zeros::<u8>(cap * nkv * hd)?;
+    let mut ks_ref = s.alloc_zeros::<bf16>(cap * nkv * 8)?;
+    let mut vq_ref = s.alloc_zeros::<u8>(cap * nkv * hd)?;
+    let mut vs_ref = s.alloc_zeros::<bf16>(cap * nkv * 8)?;
+    for r in 0..rows {
+        let sp_r = s.clone_htod(&[start_pos + r as i32])?;
+        ops.qsa_prep_kv_fp8(
+            s,
+            &q_proj_d.slice(r * nq * 2 * hd..(r + 1) * nq * 2 * hd),
+            &k_proj_d.slice(r * nkv * hd..(r + 1) * nkv * hd),
+            &v_proj_d.slice(r * nkv * hd..(r + 1) * nkv * hd),
+            &qw_d,
+            &kw_d,
+            &mut q_ref.slice_mut(r * nq * hd..(r + 1) * nq * hd),
+            &mut g_ref.slice_mut(r * nq * hd..(r + 1) * nq * hd),
+            &mut kq_ref,
+            &mut ks_ref,
+            &mut vq_ref,
+            &mut vs_ref,
+            &sp_r,
+            1,
+            nq,
+            nkv,
+            eps,
+            rope_theta,
+        )?;
+    }
+
+    assert_eq!(
+        s.clone_dtoh(&g_fast)?,
+        s.clone_dtoh(&g_ref)?,
+        "gate_out mismatch"
+    );
+    let q_f_h = s.clone_dtoh(&q_fast)?;
+    let q_r_h = s.clone_dtoh(&q_ref)?;
+    let q_max_diff = q_f_h
+        .iter()
+        .zip(&q_r_h)
+        .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    assert!(q_max_diff <= 2e-2, "q_out max diff {q_max_diff} too large");
+
+    let ks_f_h = s.clone_dtoh(&ks_fast)?;
+    let ks_r_h = s.clone_dtoh(&ks_ref)?;
+    let vs_f_h = s.clone_dtoh(&vs_fast)?;
+    let vs_r_h = s.clone_dtoh(&vs_ref)?;
+    assert_eq!(vs_f_h, vs_r_h, "v_s_cache mismatch");
+    let ks_max_diff = ks_f_h
+        .iter()
+        .zip(&ks_r_h)
+        .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        ks_max_diff <= 1e-3,
+        "k_s_cache max diff {ks_max_diff} too large"
+    );
+
+    let kq_f_h = s.clone_dtoh(&kq_fast)?;
+    let kq_r_h = s.clone_dtoh(&kq_ref)?;
+    let vq_f_h = s.clone_dtoh(&vq_fast)?;
+    let vq_r_h = s.clone_dtoh(&vq_ref)?;
+    let kq_mismatches = kq_f_h.iter().zip(&kq_r_h).filter(|(a, b)| a != b).count();
+    let vq_mismatches = vq_f_h.iter().zip(&vq_r_h).filter(|(a, b)| a != b).count();
+    let q_mismatches = q_f_h.iter().zip(&q_r_h).filter(|(a, b)| a != b).count();
+    let qi_mismatches = 0usize;
+    let _ = qi_mismatches;
+    eprintln!(
+        "qsa_prep_kv_fp8_prefill: q_max_diff={q_max_diff:.6} q_mismatches={q_mismatches} ks_max_diff={ks_max_diff:.6} kq_mismatches={kq_mismatches} vq_mismatches={vq_mismatches}"
+    );
+    assert!(
+        kq_mismatches <= rows * nkv * hd / 200,
+        "k_q_cache too many mismatches: {kq_mismatches}"
+    );
+    assert!(
+        vq_mismatches <= rows * nkv * hd / 200,
+        "v_q_cache too many mismatches: {vq_mismatches}"
+    );
+
+    // 2. qsa_indexer_prep_q (rows=32 prefill) vs rows=1 reference.
+    let idx_qk_h = bf16_vec(rows * 5 * 128, &mut rng, 0.5);
+    let q_ln_h = bf16_vec(128, &mut rng, 0.2);
+    let k_ln_h = bf16_vec(128, &mut rng, 0.2);
+    let idx_qk_d = s.clone_htod(&idx_qk_h)?;
+    let q_ln_d = s.clone_htod(&q_ln_h)?;
+    let k_ln_d = s.clone_htod(&k_ln_h)?;
+    let mut qi_fast = s.alloc_zeros::<bf16>(rows * 4 * 128)?;
+    let mut tail_fast = s.alloc_zeros::<bf16>(4 * 128)?;
+    let mut kcomp_fast = s.alloc_zeros::<bf16>(cap / 4 * 128)?;
+    let mut sel_fast = s.alloc_zeros::<i32>(rows * 16)?;
+    let mut score_fast = s.alloc_zeros::<f32>(rows * (cap / 4))?;
+    ops.qsa_indexer(
+        s,
+        &idx_qk_d,
+        &q_ln_d,
+        &k_ln_d,
+        &mut qi_fast,
+        &mut tail_fast,
+        &mut kcomp_fast,
+        &mut sel_fast,
+        &mut score_fast,
+        &sp_d,
+        rows,
+        16,
+        cap / 4,
+        eps,
+        rope_theta,
+        false,
+    )?;
+
+    let mut qi_ref = s.alloc_zeros::<bf16>(rows * 4 * 128)?;
+    let mut tail_ref = s.alloc_zeros::<bf16>(4 * 128)?;
+    let mut kcomp_ref = s.alloc_zeros::<bf16>(cap / 4 * 128)?;
+    for r in 0..rows {
+        let sp_r = s.clone_htod(&[start_pos + r as i32])?;
+        let mut qi_1 = s.alloc_zeros::<bf16>(4 * 128)?;
+        ops.qsa_indexer(
+            s,
+            &idx_qk_d.slice(r * 5 * 128..(r + 1) * 5 * 128),
+            &q_ln_d,
+            &k_ln_d,
+            &mut qi_1,
+            &mut tail_ref,
+            &mut kcomp_ref,
+            &mut sel_fast,
+            &mut score_fast,
+            &sp_r,
+            1,
+            16,
+            cap / 4,
+            eps,
+            rope_theta,
+            false,
+        )?;
+        s.memcpy_dtod(&qi_1, &mut qi_ref.slice_mut(r * 4 * 128..(r + 1) * 4 * 128))?;
+    }
+    let qi_f_h = s.clone_dtoh(&qi_fast)?;
+    let qi_r_h = s.clone_dtoh(&qi_ref)?;
+    let qi_max_diff = qi_f_h
+        .iter()
+        .zip(&qi_r_h)
+        .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    let qi_mismatches = qi_f_h.iter().zip(&qi_r_h).filter(|(a, b)| a != b).count();
+    eprintln!(
+        "qsa_indexer_prep_q_prefill: qi_max_diff={qi_max_diff:.6} qi_mismatches={qi_mismatches}"
+    );
+    assert!(
+        qi_max_diff <= 2e-2,
+        "q_idx_out max diff {qi_max_diff} too large"
+    );
+
+    // 2b. qsa_indexer_score_tc (rows=200, multi-tile score_rows=103, sparse) vs rows=1 scalar.
+    let tc_rows = 200usize;
+    let mg_tc = 1024usize;
+    let gb_tc = 512usize;
+    let sp_tc: i32 = 600 * 4; // num_complete = 600..650 > gb_tc=512
+    let sp_tc_d = s.clone_htod(&[sp_tc])?;
+    let idx_qk_tc_h = bf16_vec(tc_rows * 5 * 128, &mut rng, 0.5);
+    let idx_qk_tc_d = s.clone_htod(&idx_qk_tc_h)?;
+    let kcomp_tc_h = bf16_vec(mg_tc * 128, &mut rng, 0.5);
+    let mut kcomp_tc_fast = s.clone_htod(&kcomp_tc_h)?;
+    let mut kcomp_tc_ref = s.clone_htod(&kcomp_tc_h)?;
+    let mut sel_tc_fast = s.alloc_zeros::<i32>(tc_rows * gb_tc)?;
+    let mut sel_tc_ref = s.alloc_zeros::<i32>(tc_rows * gb_tc)?;
+    let mut score_tc_d = s.alloc_zeros::<f32>(103 * mg_tc)?;
+    let mut tail_tc_fast = s.alloc_zeros::<bf16>(4 * 128)?;
+    let mut tail_tc_ref = s.alloc_zeros::<bf16>(4 * 128)?;
+    let mut qi_tc_fast = s.alloc_zeros::<bf16>(tc_rows * 4 * 128)?;
+    ops.qsa_indexer(
+        s,
+        &idx_qk_tc_d,
+        &q_ln_d,
+        &k_ln_d,
+        &mut qi_tc_fast,
+        &mut tail_tc_fast,
+        &mut kcomp_tc_fast,
+        &mut sel_tc_fast,
+        &mut score_tc_d,
+        &sp_tc_d,
+        tc_rows,
+        gb_tc,
+        mg_tc,
+        eps,
+        rope_theta,
+        true,
+    )?;
+    for r in 0..tc_rows {
+        let sp_r = s.clone_htod(&[sp_tc + r as i32])?;
+        let mut qi_1 = s.alloc_zeros::<bf16>(4 * 128)?;
+        let mut sel_1 = s.alloc_zeros::<i32>(gb_tc)?;
+        let mut sc_1 = s.alloc_zeros::<f32>(mg_tc)?;
+        ops.qsa_indexer(
+            s,
+            &idx_qk_tc_d.slice(r * 5 * 128..(r + 1) * 5 * 128),
+            &q_ln_d,
+            &k_ln_d,
+            &mut qi_1,
+            &mut tail_tc_ref,
+            &mut kcomp_tc_ref,
+            &mut sel_1,
+            &mut sc_1,
+            &sp_r,
+            1,
+            gb_tc,
+            mg_tc,
+            eps,
+            rope_theta,
+            true,
+        )?;
+        s.memcpy_dtod(
+            &sel_1,
+            &mut sel_tc_ref.slice_mut(r * gb_tc..(r + 1) * gb_tc),
+        )?;
+    }
+    let sel_f_h = s.clone_dtoh(&sel_tc_fast)?;
+    let sel_r_h = s.clone_dtoh(&sel_tc_ref)?;
+    let mut sel_diff = 0usize;
+    for r in 0..tc_rows {
+        let mut a = sel_f_h[r * gb_tc..(r + 1) * gb_tc].to_vec();
+        let mut b = sel_r_h[r * gb_tc..(r + 1) * gb_tc].to_vec();
+        a.sort_unstable();
+        b.sort_unstable();
+        if a != b {
+            sel_diff += 1;
+        }
+    }
+    assert_eq!(
+        sel_diff, 0,
+        "qsa_indexer_score_tc selected groups differed from scalar on {sel_diff}/{tc_rows} rows"
+    );
+
+    // 3. qsa_attention_fp8_dense (rows=32, causal) vs qsa_attention_fp8.
+    let mut attn_dense = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let mut attn_ref = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let sp0 = s.clone_htod(&[0i32])?;
+    let mut kq_0 = s.alloc_zeros::<u8>(rows * nkv * hd)?;
+    let mut ks_0 = s.alloc_zeros::<bf16>(rows * nkv * 8)?;
+    let mut vq_0 = s.alloc_zeros::<u8>(rows * nkv * hd)?;
+    let mut vs_0 = s.alloc_zeros::<bf16>(rows * nkv * 8)?;
+    ops.qsa_prep_kv_fp8(
+        s,
+        &q_proj_d,
+        &k_proj_d,
+        &v_proj_d,
+        &qw_d,
+        &kw_d,
+        &mut q_fast,
+        &mut g_fast,
+        &mut kq_0,
+        &mut ks_0,
+        &mut vq_0,
+        &mut vs_0,
+        &sp0,
+        rows,
+        nq,
+        nkv,
+        eps,
+        rope_theta,
+    )?;
+    ops.qsa_attention_fp8_dense(
+        s,
+        &q_fast,
+        &g_fast,
+        &kq_0,
+        &ks_0,
+        &vq_0,
+        &vs_0,
+        &mut attn_dense,
+        &sp0,
+        rows,
+        nq,
+        nkv,
+    )?;
+    ops.qsa_attention_fp8(
+        s,
+        &q_fast,
+        &g_fast,
+        &kq_0,
+        &ks_0,
+        &vq_0,
+        &vs_0,
+        &sel_fast,
+        &mut attn_ref,
+        &sp0,
+        rows,
+        nq,
+        nkv,
+        512,
+    )?;
+    let ad_h = s.clone_dtoh(&attn_dense)?;
+    let ar_h = s.clone_dtoh(&attn_ref)?;
+    let attn_max_diff = ad_h
+        .iter()
+        .zip(&ar_h)
+        .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        attn_max_diff <= 2e-2,
+        "qsa_attention_fp8_dense max diff {attn_max_diff} too large"
+    );
+
+    // 4. hc_inject_rms_norm_1p_prefill_mxfp8 vs hc_inject_rms_norm_1p + CPU block_inject.
+    let hc_rows = 32usize;
+    let h = 2048usize;
+    let hc_h = 8192usize;
+    let hyper_h = bf16_vec(hc_rows * hc_h, &mut rng, 0.4);
+    let bout_h = bf16_vec(hc_rows * h, &mut rng, 0.4);
+    let inj_w_h: Vec<f32> = (0..hc_rows * 4)
+        .map(|_| lcg(&mut rng) * 0.5 + 0.5)
+        .collect();
+    let norm_w_h = bf16_vec(h, &mut rng, 0.2);
+    let bi_w_h = bf16_vec(4 * hc_h, &mut rng, 0.1);
+
+    let mut hyper_fast = s.clone_htod(&hyper_h)?;
+    let mut hyper_ref = s.clone_htod(&hyper_h)?;
+    let bout_d = s.clone_htod(&bout_h)?;
+    let inj_w_d = s.clone_htod(&inj_w_h)?;
+    let norm_w_d = s.clone_htod(&norm_w_h)?;
+    let bi_w_d = s.clone_htod(&bi_w_h)?;
+    let mut hn_fast = s.alloc_zeros::<bf16>(hc_rows * hc_h)?;
+    let mut hn_ref = s.alloc_zeros::<bf16>(hc_rows * hc_h)?;
+    let mut xq_d = s.alloc_zeros::<u8>(hc_rows * hc_h)?;
+    let mut xs_d = s.alloc_zeros::<u8>(hc_rows * (hc_h / 32))?;
+    let mut bi_out_d = s.alloc_zeros::<bf16>(hc_rows * 4)?;
+    {
+        let mut xq_v = xq_d.slice_mut(..);
+        let mut xs_v = xs_d.slice_mut(..);
+        ops.hc_inject_rms_norm_1p_prefill_mxfp8(
+            s,
+            &mut hyper_fast,
+            &bout_d,
+            &inj_w_d,
+            &norm_w_d,
+            &mut hn_fast,
+            Some((&mut xq_v, &mut xs_v)),
+            Some((&bi_w_d, &mut bi_out_d)),
+            hc_rows,
+            eps,
+        )?;
+    }
+    ops.hc_inject_rms_norm_1p(
+        s,
+        &mut hyper_ref,
+        &bout_d,
+        &inj_w_d,
+        &norm_w_d,
+        &mut hn_ref,
+        hc_rows,
+        h,
+        4,
+        eps,
+    )?;
+    assert_eq!(
+        s.clone_dtoh(&hyper_fast)?,
+        s.clone_dtoh(&hyper_ref)?,
+        "hyper mismatch"
+    );
+    let hn_f_h = s.clone_dtoh(&hn_fast)?;
+    let hn_r_h = s.clone_dtoh(&hn_ref)?;
+    let hn_max_diff = hn_f_h
+        .iter()
+        .zip(&hn_r_h)
+        .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        hn_max_diff <= 1e-2,
+        "hyper_normed max diff {hn_max_diff} too large"
+    );
+
+    let bi_out_h = s.clone_dtoh(&bi_out_d)?;
+    for r in 0..hc_rows {
+        for c in 0..4 {
+            let mut acc = 0.0f32;
+            for k in 0..hc_h {
+                acc += hn_f_h[r * hc_h + k].to_f32() * bi_w_h[c * hc_h + k].to_f32();
+            }
+            let expected_bf16 = bf16::from_f32(acc).to_f32();
+            let diff = (bi_out_h[r * 4 + c].to_f32() - expected_bf16).abs();
+            let tol = expected_bf16.abs() * 0.01 + 1e-2;
+            assert!(
+                diff <= tol,
+                "block_inject[{r},{c}] got={} expected={expected_bf16} diff={diff}",
+                bi_out_h[r * 4 + c].to_f32()
+            );
+        }
+    }
+
+    // 5. rms_norm_gated_vec4 (total_heads=1024) vs scalar rms_norm_gated (total_heads=64 loop).
+    let ng_heads = 1024usize;
+    let ng_x_h = bf16_vec(ng_heads * 128, &mut rng, 0.5);
+    let ng_g_h = bf16_vec(ng_heads * 128, &mut rng, 0.5);
+    let ng_w_h = bf16_vec(128, &mut rng, 0.3);
+    let ng_x_d = s.clone_htod(&ng_x_h)?;
+    let ng_g_d = s.clone_htod(&ng_g_h)?;
+    let ng_w_d = s.clone_htod(&ng_w_h)?;
+    let mut ng_fast_d = s.alloc_zeros::<bf16>(ng_heads * 128)?;
+    let mut ng_ref_d = s.alloc_zeros::<bf16>(ng_heads * 128)?;
+    ops.rms_norm_gated(
+        s,
+        &ng_x_d,
+        &ng_g_d,
+        &ng_w_d,
+        &mut ng_fast_d,
+        ng_heads,
+        eps,
+        false,
+    )?;
+    for chunk in 0..(ng_heads / 64) {
+        let off = chunk * 64 * 128;
+        ops.rms_norm_gated(
+            s,
+            &ng_x_d.slice(off..off + 64 * 128),
+            &ng_g_d.slice(off..off + 64 * 128),
+            &ng_w_d,
+            &mut ng_ref_d.slice_mut(off..off + 64 * 128),
+            64,
+            eps,
+            false,
+        )?;
+    }
+    let ng_f_h = s.clone_dtoh(&ng_fast_d)?;
+    let ng_r_h = s.clone_dtoh(&ng_ref_d)?;
+    let ng_mismatches = ng_f_h.iter().zip(&ng_r_h).filter(|(a, b)| a != b).count();
+    let ng_max_diff = ng_f_h
+        .iter()
+        .zip(&ng_r_h)
+        .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("rms_norm_gated_vec4: max_diff={ng_max_diff:.6} mismatches={ng_mismatches}");
+    assert!(
+        ng_max_diff <= 1e-2,
+        "rms_norm_gated_vec4 max diff {ng_max_diff} too large"
+    );
 
     Ok(())
 }

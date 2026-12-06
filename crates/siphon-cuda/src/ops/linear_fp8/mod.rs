@@ -477,6 +477,23 @@ pub struct Mxfp8GemmQuantized<'a> {
     pub out: CudaViewMut<'a, bf16>,
 }
 
+/// One product `out [m, n] = x_q [m, k] @ weight [n, k]^T` of [`LinearFp8::gemm_raw_quantized`]
+/// with separate E4M3 values + per-row F32 scales and an MXFP8 input already stored in [`Fp8Rows`].
+pub struct Fp8RawGemmQuantized<'a> {
+    /// Row-major E4M3 weights, `[rows, k]`.
+    pub values: CudaView<'a, u8>,
+    /// One F32 scale per weight row.
+    pub scales: CudaView<'a, f32>,
+    /// Number of weight rows and output columns.
+    pub rows: usize,
+    /// Number of weight columns and input columns.
+    pub k: usize,
+    /// Offset into the activation's value buffer in bytes, a multiple of 32.
+    pub x_offset: usize,
+    /// Row-major BF16 output, `[m, n]`.
+    pub out: CudaViewMut<'a, bf16>,
+}
+
 /// One product `out [m, n] = x [m, k] @ weight [n, k]^T` with separate E4M3 values and
 /// per-row F32 scales (e.g. draft weights in `ops::draft::Fp8Rows`).
 pub struct Fp8RawGemm<'a> {
@@ -1390,6 +1407,43 @@ impl LinearFp8 {
             .map(|p| {
                 Ok(RawQuantizedProduct {
                     w: p.weight.weight_slice(stream)?,
+                    x_offset: p.x_offset,
+                    out: p.out.slice_mut(..),
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        self.launch_gemm_quantized(&self.gemm, stream, &mut raw, m, 0, scratch)
+    }
+
+    /// [`Self::gemm_quantized`] for separate E4M3 weight values `[rows, k]` and per-row F32
+    /// scales `[rows]` (`Qwen4` FP8 dense projections), reading pre-quantized MXFP8 activations
+    /// directly from `scratch`.
+    pub fn gemm_raw_quantized(
+        &self,
+        stream: &CudaStream,
+        products: &mut [Fp8RawGemmQuantized<'_>],
+        m: usize,
+        scratch: &Fp8Rows,
+    ) -> anyhow::Result<()> {
+        let mut raw: Vec<RawQuantizedProduct<'_>> = products
+            .iter_mut()
+            .enumerate()
+            .map(|(i, p)| {
+                ensure!(
+                    p.values.len() >= p.rows * p.k && p.scales.len() >= p.rows,
+                    "product {i}: FP8 raw buffers too short for {} x {}",
+                    p.rows,
+                    p.k
+                );
+                let (w_ptr, _) = p.values.device_ptr(stream);
+                let (w_scale_ptr, _) = p.scales.device_ptr(stream);
+                Ok(RawQuantizedProduct {
+                    w: WeightSlice {
+                        w_ptr,
+                        w_scale_ptr,
+                        rows: p.rows,
+                        k: p.k,
+                    },
                     x_offset: p.x_offset,
                     out: p.out.slice_mut(..),
                 })
