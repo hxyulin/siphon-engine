@@ -315,6 +315,7 @@ pub struct Qwen4Ops {
     qsa_attention_fp8_staged: CudaFunction,
     qsa_attention_fp8_staged_gqa4: CudaFunction,
     qsa_attention_fp8_staged_gqa8: CudaFunction,
+    qsa_attention_fp8_sparse_q8_gqa8: CudaFunction,
     qsa_attention_fp8_dense_gqa8: CudaFunction,
     qsa_attention_fp8_split_gqa8: CudaFunction,
     qsa_attention_fp8_split_reduce: CudaFunction,
@@ -515,6 +516,7 @@ impl Qwen4Ops {
             qsa_attention_fp8_staged: get("qwen4_qsa_attention_fp8_staged")?,
             qsa_attention_fp8_staged_gqa4: get("qwen4_qsa_attention_fp8_staged_gqa4")?,
             qsa_attention_fp8_staged_gqa8: get("qwen4_qsa_attention_fp8_staged_gqa8")?,
+            qsa_attention_fp8_sparse_q8_gqa8: get("qwen4_qsa_attention_fp8_sparse_q8_gqa8")?,
             qsa_attention_fp8_dense_gqa8: get("qwen4_qsa_attention_fp8_dense_gqa8")?,
             qsa_attention_fp8_split_gqa8: get("qwen4_qsa_attention_fp8_split_gqa8")?,
             qsa_attention_fp8_split_reduce: get("qwen4_qsa_attention_fp8_split_reduce")?,
@@ -2442,9 +2444,41 @@ impl Qwen4Ops {
         let null_ptr = 0u64;
         // SAFETY: FP8 KV caches are sized for capacity >= pos + rows.
         unsafe {
-            if rows >= 32 && num_q_heads == num_kv_heads * 8 {
+            if rows >= 16 && num_q_heads == num_kv_heads * 8 {
+                let (func, cfg) = if rows >= 32 && group_budget > 0 {
+                    (
+                        &self.qsa_attention_fp8_sparse_q8_gqa8,
+                        LaunchConfig {
+                            grid_dim: (
+                                u32::try_from(rows.div_ceil(8))?,
+                                u32::try_from(num_kv_heads)?,
+                                1,
+                            ),
+                            block_dim: (BLOCK_256, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                    )
+                } else if rows >= 32 {
+                    (
+                        &self.qsa_attention_fp8_staged_gqa8,
+                        LaunchConfig {
+                            grid_dim: (u32::try_from(rows)?, u32::try_from(num_kv_heads)?, 1),
+                            block_dim: (BLOCK_128, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                    )
+                } else {
+                    (
+                        &self.qsa_attention_fp8_staged_gqa4,
+                        LaunchConfig {
+                            grid_dim: (u32::try_from(rows)?, u32::try_from(num_kv_heads * 2)?, 1),
+                            block_dim: (BLOCK_128, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                    )
+                };
                 stream
-                    .launch_builder(&self.qsa_attention_fp8_staged_gqa8)
+                    .launch_builder(func)
                     .arg(&q)
                     .arg(&gate)
                     .arg(k_quant)
@@ -2461,35 +2495,7 @@ impl Qwen4Ops {
                     .arg(&nq_i)
                     .arg(&nkv_i)
                     .arg(&gb_i)
-                    .launch(LaunchConfig {
-                        grid_dim: (u32::try_from(rows)?, u32::try_from(num_kv_heads)?, 1),
-                        block_dim: (BLOCK_128, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
-            } else if rows >= 16 && num_q_heads == num_kv_heads * 8 {
-                stream
-                    .launch_builder(&self.qsa_attention_fp8_staged_gqa4)
-                    .arg(&q)
-                    .arg(&gate)
-                    .arg(k_quant)
-                    .arg(k_scales)
-                    .arg(v_quant)
-                    .arg(v_scales)
-                    .arg(selected_groups)
-                    .arg(selected_groups)
-                    .arg(&null_ptr)
-                    .arg(&mut attn_out)
-                    .arg(start_pos_ptr)
-                    .arg(&zero_off_i)
-                    .arg(&rows_i)
-                    .arg(&nq_i)
-                    .arg(&nkv_i)
-                    .arg(&gb_i)
-                    .launch(LaunchConfig {
-                        grid_dim: (u32::try_from(rows)?, u32::try_from(num_kv_heads * 2)?, 1),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
+                    .launch(cfg)?;
             } else {
                 let cfg = LaunchConfig {
                     grid_dim: (u32::try_from(rows)?, u32::try_from(num_q_heads)?, 1),
@@ -2812,9 +2818,9 @@ impl Qwen4Ops {
                         block_dim: (BLOCK_256, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
-                if tile >= 32 && num_q_heads == num_kv_heads * 8 {
+                if tile >= 32 && num_q_heads == num_kv_heads * 8 && group_budget > 0 {
                     stream
-                        .launch_builder(&self.qsa_attention_fp8_staged_gqa8)
+                        .launch_builder(&self.qsa_attention_fp8_sparse_q8_gqa8)
                         .arg(&q_slice)
                         .arg(&gate_slice)
                         .arg(&stage.k_q)
@@ -2832,8 +2838,12 @@ impl Qwen4Ops {
                         .arg(&nkv_i)
                         .arg(&gb_i)
                         .launch(LaunchConfig {
-                            grid_dim: (u32::try_from(tile)?, u32::try_from(num_kv_heads)?, 1),
-                            block_dim: (BLOCK_128, 1, 1),
+                            grid_dim: (
+                                u32::try_from(tile.div_ceil(8))?,
+                                u32::try_from(num_kv_heads)?,
+                                1,
+                            ),
+                            block_dim: (BLOCK_256, 1, 1),
                             shared_mem_bytes: 0,
                         })?;
                 } else if tile >= 16 && num_q_heads == num_kv_heads * 8 {
@@ -4943,6 +4953,7 @@ impl Qwen4Ops {
             (512, 2..=8) => (&self.linear_fp8_k512_warp_rows_b8, 64u32, 16usize),
             (512, 9..=16) => (&self.linear_fp8_k512_warp_rows16, BLOCK_128, 16usize),
             (2048, 1) => (&self.linear_fp8_k2048_warp_rows, 64u32, 16usize),
+            (2048, 2..=8) if !cfg!(sm89) => (&self.linear_fp8_k2048_warp_rows, 64u32, 16usize),
             (2048, 2..=8) => (&self.linear_fp8_k2048_warp_rows_b8, 64u32, 32usize),
             (2048, 9..=16) => (&self.linear_fp8_k2048_warp_rows16, BLOCK_128, 32usize),
             (4096, 1) => (&self.linear_fp8_k4096_warp_rows, BLOCK_128, 8usize),

@@ -936,7 +936,11 @@ struct MtpRuntime {
 }
 
 /// Top-64K BPE merge head + Qwen 4 special-token tail (`[248000..vocab)`) for fast MTP drafting.
-const MTP_SHORTLIST_HEAD: usize = 65_536;
+/// Adaptive MTP draft LM-head shortlist: covers `[0..96_000) U [248_000..vocab)` (~96.3K of
+/// 248.3K tokens, 2.58x less NVFP4 LM-head bandwidth per draft step). Qwen4's tiktoken vocabulary
+/// is >95% ASCII/English/code through token 94,336 with a sharp CJK cliff at ~96,000, so 96K
+/// avoids false English cooldowns while flipping to full-vocab mode within 1-2 rounds on CJK.
+const MTP_SHORTLIST_HEAD: usize = 96_000;
 const MTP_SHORTLIST_TAIL: usize = 248_000;
 const MTP_SHORTLIST_COOLDOWN: u32 = 16;
 
@@ -5214,8 +5218,9 @@ impl Qwen4Model {
             }
         }
 
-        // Fast fused sm_89 prefill path: combines `hc_silu_div + quantize_fp8 + input_mix_up +
+        // Fast fused sm_89 prefill path: combines `hc_silu_div + FP8 quant + input_mix_up +
         // hc_mix`, eliminating `up_logits [rows, 8192]` DRAM write/read traffic (5.56 GB at L=2048).
+        // On sm_120a, TMA `gemm_fp8_tma_128x192` + L2-hot `hc_mix` (96 MB L2) is already ~2x faster.
         if cfg!(sm89)
             && !did_silu_div
             && rows > 32

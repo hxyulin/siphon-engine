@@ -4649,9 +4649,6 @@ fn lm_head_nvfp4_argmax_rows_matches_1row_and_logits() -> anyhow::Result<()> {
 fn prefill_hc_up_mix_fp8_sm89_matches_unfused() -> anyhow::Result<()> {
     use siphon_cuda::ops::linear_fp8::{Fp8RawGemm, Fp8Rows, LinearFp8};
 
-    if !cfg!(sm89) {
-        return Ok(());
-    }
     let gpu = Gpu::new(0)?;
     let ops = Qwen4Ops::load(gpu.context())?;
     let linear_fp8 = LinearFp8::load(gpu.context())?;
@@ -4751,5 +4748,192 @@ fn prefill_hc_up_mix_fp8_sm89_matches_unfused() -> anyhow::Result<()> {
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn qsa_sparse_q8_multi_window_matches_bf16_reference() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let s = gpu.stream();
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let mut rng = 0x9988_7766_5544_3322u64;
+
+    let num_q_heads = 16usize;
+    let num_kv_heads = 2usize;
+    let head_dim = 256usize;
+    let q_dim = num_q_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+    let scale_dim = num_kv_heads * (head_dim / 32);
+    // `start_pos = 2100, rows = 41` -> 535 complete groups (> 512-group window boundary!),
+    // non-multiple-of-8 rows, and tail tokens 0..3.
+    let start_pos = 2100usize;
+    let rows = 41usize;
+    let total_len = start_pos + rows;
+    let group_budget = 64usize;
+    let eps = 1e-6f32;
+    let rope_theta = 10_000_000.0f32;
+
+    let q_proj_h = bf16_vec(rows * q_dim * 2, &mut rng, 0.5);
+    let k_proj_h = bf16_vec(total_len * kv_dim, &mut rng, 0.5);
+    let v_proj_h = bf16_vec(total_len * kv_dim, &mut rng, 0.5);
+    let q_norm_h = bf16_vec(head_dim, &mut rng, 0.2);
+    let k_norm_h = bf16_vec(head_dim, &mut rng, 0.2);
+
+    let q_proj_d = s.clone_htod(&q_proj_h)?;
+    let k_proj_d = s.clone_htod(&k_proj_h)?;
+    let v_proj_d = s.clone_htod(&v_proj_h)?;
+    let q_norm_d = s.clone_htod(&q_norm_h)?;
+    let k_norm_d = s.clone_htod(&k_norm_h)?;
+    let pos0_d = s.clone_htod(&[0i32])?;
+    let start_pos_d = s.clone_htod(&[i32::try_from(start_pos)?])?;
+
+    // Populate full BF16 and FP8 KV caches for all `total_len` tokens.
+    let dummy_q_proj_d = s.alloc_zeros::<bf16>(total_len * q_dim * 2)?;
+    let mut dummy_q_d = s.alloc_zeros::<bf16>(total_len * q_dim)?;
+    let mut dummy_gate_d = s.alloc_zeros::<bf16>(total_len * q_dim)?;
+    let mut k_bf16_d = s.alloc_zeros::<bf16>(total_len * kv_dim)?;
+    let mut v_bf16_d = s.alloc_zeros::<bf16>(total_len * kv_dim)?;
+    ops.qsa_prep_kv(
+        s,
+        &dummy_q_proj_d,
+        &k_proj_d,
+        &v_proj_d,
+        &q_norm_d,
+        &k_norm_d,
+        &mut dummy_q_d,
+        &mut dummy_gate_d,
+        &mut k_bf16_d,
+        &mut v_bf16_d,
+        &pos0_d,
+        total_len,
+        num_q_heads,
+        num_kv_heads,
+        eps,
+        rope_theta,
+    )?;
+
+    let mut k_q_d = s.alloc_zeros::<u8>(total_len * kv_dim)?;
+    let mut k_s_d = s.alloc_zeros::<bf16>(total_len * scale_dim)?;
+    let mut v_q_d = s.alloc_zeros::<u8>(total_len * kv_dim)?;
+    let mut v_s_d = s.alloc_zeros::<bf16>(total_len * scale_dim)?;
+    ops.qsa_prep_kv_fp8(
+        s,
+        &dummy_q_proj_d,
+        &k_proj_d,
+        &v_proj_d,
+        &q_norm_d,
+        &k_norm_d,
+        &mut dummy_q_d,
+        &mut dummy_gate_d,
+        &mut k_q_d,
+        &mut k_s_d,
+        &mut v_q_d,
+        &mut v_s_d,
+        &pos0_d,
+        total_len,
+        num_q_heads,
+        num_kv_heads,
+        eps,
+        rope_theta,
+    )?;
+
+    // Prepare the 41 query rows at `start_pos`.
+    let mut q_d = s.alloc_zeros::<bf16>(rows * q_dim)?;
+    let mut gate_d = s.alloc_zeros::<bf16>(rows * q_dim)?;
+    let k_tail_d = k_proj_d.slice(start_pos * kv_dim..);
+    let v_tail_d = v_proj_d.slice(start_pos * kv_dim..);
+    ops.qsa_prep_kv(
+        s,
+        &q_proj_d,
+        &k_tail_d,
+        &v_tail_d,
+        &q_norm_d,
+        &k_norm_d,
+        &mut q_d,
+        &mut gate_d,
+        &mut k_bf16_d,
+        &mut v_bf16_d,
+        &start_pos_d,
+        rows,
+        num_q_heads,
+        num_kv_heads,
+        eps,
+        rope_theta,
+    )?;
+
+    // Construct distinct per-row top-64 selections spanning BOTH windows (`0..512` and `512..535`),
+    // with partial overlap across adjacent rows.
+    let mut sel_h = vec![0i32; rows * group_budget];
+    for r in 0..rows {
+        let num_complete = (start_pos + r + 1) / 4;
+        // Pick 32 shared groups across window 0 & window 1, plus 32 row-specific groups.
+        let mut chosen = Vec::with_capacity(group_budget);
+        for g in 0..16 {
+            chosen.push(g);
+        }
+        for g in (num_complete - 16)..num_complete {
+            chosen.push(g);
+        }
+        let mut cur = 20 + (r * 7) % 200;
+        while chosen.len() < group_budget {
+            if !chosen.contains(&cur) && cur < num_complete {
+                chosen.push(cur);
+            }
+            cur = (cur + 13) % num_complete;
+        }
+        for (i, &g) in chosen.iter().enumerate() {
+            sel_h[r * group_budget + i] = i32::try_from(g)?;
+        }
+    }
+    let sel_d = s.clone_htod(&sel_h)?;
+
+    let mut out_ref_d = s.alloc_zeros::<bf16>(rows * q_dim)?;
+    ops.qsa_attention(
+        s,
+        &q_d,
+        &gate_d,
+        &k_bf16_d,
+        &v_bf16_d,
+        &sel_d,
+        &mut out_ref_d,
+        &start_pos_d,
+        rows,
+        num_q_heads,
+        num_kv_heads,
+        group_budget,
+    )?;
+
+    let mut out_fp8_d = s.alloc_zeros::<bf16>(rows * q_dim)?;
+    ops.qsa_attention_fp8(
+        s,
+        &q_d,
+        &gate_d,
+        &k_q_d,
+        &k_s_d,
+        &v_q_d,
+        &v_s_d,
+        &sel_d,
+        &mut out_fp8_d,
+        &start_pos_d,
+        rows,
+        num_q_heads,
+        num_kv_heads,
+        group_budget,
+    )?;
+
+    let ref_h = s.clone_dtoh(&out_ref_d)?;
+    let fp8_h = s.clone_dtoh(&out_fp8_d)?;
+    let mut max_diff = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    for (a, b) in ref_h.iter().zip(fp8_h.iter()) {
+        let d = (a.to_f32() - b.to_f32()).abs();
+        max_diff = max_diff.max(d);
+        sum_sq += f64::from(d) * f64::from(d);
+    }
+    let rms = (sum_sq / ref_h.len() as f64).sqrt();
+    assert!(
+        max_diff <= 0.05 && rms <= 0.005,
+        "sparse_q8 multi-window mismatch vs bf16 ref: max_diff={max_diff}, rms={rms}"
+    );
     Ok(())
 }
