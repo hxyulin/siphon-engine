@@ -6185,6 +6185,344 @@ impl Qwen4Ops {
         Ok(())
     }
 
+    /// Asymmetric mixed-precision routed experts: NVFP4 `gate_proj`/`up_proj` +
+    /// block-128×128 FP8 `down_proj` + fused `+ sigmoid(shared_gate) * shared_out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or a CUDA kernel launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "mirrors the mixed NVFP4 gate/up + FP8-b128 down CUDA kernel launches"
+    )]
+    pub fn experts_nvfp4_gate_up_fp8_b128_down_with_wait(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        topk_ids: &CudaSlice<i32>,
+        topk_weights: &CudaSlice<f32>,
+        gate_w: &CudaSlice<u8>,
+        gate_s: &CudaSlice<u8>,
+        gate_s2: &CudaSlice<f32>,
+        up_w: &CudaSlice<u8>,
+        up_s: &CudaSlice<u8>,
+        up_s2: &CudaSlice<f32>,
+        down_w: &CudaSlice<u8>,
+        down_s: &CudaSlice<f32>,
+        mid: &mut CudaSlice<bf16>,
+        shared_out: &impl DeviceIn<bf16>,
+        shared_gate: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        top_k: usize,
+        inter: usize,
+        hidden: usize,
+        shared_ready: Option<&CudaEvent>,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let shared_out = shared_out.view();
+        let shared_gate = shared_gate.view();
+        let mut out = out.view_mut();
+        ensure!(hidden.is_multiple_of(16) && hidden <= 2048);
+        ensure!(inter.is_multiple_of(16) && top_k * inter <= 4096);
+        let rows_i = i32::try_from(rows)?;
+        let tk_i = i32::try_from(top_k)?;
+        let inter_i = i32::try_from(inter)?;
+        let hidden_i = i32::try_from(hidden)?;
+
+        if rows == 1 {
+            let gu_cfg = LaunchConfig {
+                grid_dim: (u32::try_from(top_k)?, u32::try_from(inter.div_ceil(8))?, 1),
+                block_dim: (BLOCK_256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut gu_args = KernelArgs::default();
+            gu_args
+                .ptr(&x, stream)
+                .ptr(topk_ids, stream)
+                .ptr(gate_w, stream)
+                .ptr(gate_s, stream)
+                .ptr(gate_s2, stream)
+                .ptr(up_w, stream)
+                .ptr(up_s, stream)
+                .ptr(up_s2, stream)
+                .ptr_mut(&mut *mid, stream)
+                .i32(inter_i)
+                .i32(hidden_i);
+            // SAFETY: decode-specialized PDL launch with verified dimensions.
+            unsafe {
+                gu_args.launch_pdl(stream, &self.experts_gate_up_decode, gu_cfg)?;
+            }
+            if let Some(ev) = shared_ready {
+                stream.wait(ev)?;
+            }
+            // SAFETY: `shared_out` is visible after optional `stream.wait(ev)`.
+            unsafe {
+                stream
+                    .launch_builder(&self.experts_down_combine_fp8_b128_decode)
+                    .arg(&*mid)
+                    .arg(topk_ids)
+                    .arg(topk_weights)
+                    .arg(down_w)
+                    .arg(down_s)
+                    .arg(&shared_out)
+                    .arg(&shared_gate)
+                    .arg(&mut out)
+                    .arg(&tk_i)
+                    .arg(&inter_i)
+                    .arg(&hidden_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(hidden.div_ceil(4))?, 1, 1),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        } else {
+            // SAFETY: multi-row launch with verified dimensions.
+            unsafe {
+                stream
+                    .launch_builder(&self.experts_gate_up_rows)
+                    .arg(&x)
+                    .arg(topk_ids)
+                    .arg(gate_w)
+                    .arg(gate_s)
+                    .arg(gate_s2)
+                    .arg(up_w)
+                    .arg(up_s)
+                    .arg(up_s2)
+                    .arg(&mut *mid)
+                    .arg(&rows_i)
+                    .arg(&tk_i)
+                    .arg(&inter_i)
+                    .arg(&hidden_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (
+                            u32::try_from(rows * top_k)?,
+                            u32::try_from(inter.div_ceil(4))?,
+                            1,
+                        ),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+            if let Some(ev) = shared_ready {
+                stream.wait(ev)?;
+            }
+            // SAFETY: `shared_out` is visible after optional `stream.wait(ev)`.
+            unsafe {
+                stream
+                    .launch_builder(&self.experts_down_combine_fp8_b128_rows)
+                    .arg(&*mid)
+                    .arg(topk_ids)
+                    .arg(topk_weights)
+                    .arg(down_w)
+                    .arg(down_s)
+                    .arg(&shared_out)
+                    .arg(&shared_gate)
+                    .arg(&mut out)
+                    .arg(&rows_i)
+                    .arg(&tk_i)
+                    .arg(&inter_i)
+                    .arg(&hidden_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(rows)?, u32::try_from(hidden.div_ceil(4))?, 1),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Expert-grouped Tensor Core MMA asymmetric routed experts: NVFP4 `gate_proj`/`up_proj` +
+    /// block-128×128 FP8 `down_proj` + deterministic combine + fused shared expert.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or a CUDA kernel launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "mirrors the grouped NVFP4 gate/up + FP8-b128 down pipeline arguments"
+    )]
+    pub fn experts_nvfp4_gate_up_fp8_b128_down_grouped(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        topk_ids: &CudaSlice<i32>,
+        topk_weights: &CudaSlice<f32>,
+        gate_w: &CudaSlice<u8>,
+        gate_s: &CudaSlice<u8>,
+        gate_s2: &CudaSlice<f32>,
+        up_w: &CudaSlice<u8>,
+        up_s: &CudaSlice<u8>,
+        up_s2: &CudaSlice<f32>,
+        down_w: &CudaSlice<u8>,
+        down_s: &CudaSlice<f32>,
+        mid: &mut CudaSlice<bf16>,
+        scratch: &mut Qwen4ExpertGroupScratch,
+        shared_out: &impl DeviceIn<bf16>,
+        shared_gate: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        top_k: usize,
+        num_experts: usize,
+        inter: usize,
+        hidden: usize,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let shared_out = shared_out.view();
+        let shared_gate = shared_gate.view();
+        let mut out = out.view_mut();
+        let pairs = rows * top_k;
+        let max_tiles = Qwen4ExpertGroupScratch::max_tiles_for(pairs, num_experts);
+        ensure!(
+            rows > 0
+                && top_k > 0
+                && num_experts > 0
+                && num_experts <= 1024
+                && inter.is_multiple_of(64)
+                && hidden.is_multiple_of(64)
+                && scratch.max_pairs >= pairs
+                && scratch.max_tiles >= max_tiles
+                && scratch.hidden == hidden
+                && mid.len() >= pairs * inter
+        );
+        let pairs_i = i32::try_from(pairs)?;
+        let ne_i = i32::try_from(num_experts)?;
+        let rows_i = i32::try_from(rows)?;
+        let tk_i = i32::try_from(top_k)?;
+        let inter_i = i32::try_from(inter)?;
+        let hidden_i = i32::try_from(hidden)?;
+        let max_tiles_u = u32::try_from(max_tiles)?;
+
+        let use_nvfp4_tc = if cfg!(sm89) {
+            rows >= 64
+                && hidden.is_multiple_of(64)
+                && inter.is_multiple_of(64)
+                && scratch.q_val.len() >= rows * hidden
+                && scratch.q_outer.len() >= rows
+        } else {
+            rows >= 64
+                && hidden.is_multiple_of(128)
+                && inter.is_multiple_of(128)
+                && scratch.q_val.len() >= rows * (hidden / 2)
+                && scratch.q_scales.len() >= rows * (hidden / 16)
+                && scratch.q_outer.len() >= rows
+        };
+
+        // SAFETY: buffer dimensions and dynamic SMEM bounds validated above.
+        unsafe {
+            stream
+                .launch_builder(&self.expert_group)
+                .arg(topk_ids)
+                .arg(&mut scratch.perm)
+                .arg(&mut scratch.tiles)
+                .arg(&mut scratch.group_counts)
+                .arg(&pairs_i)
+                .arg(&ne_i)
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            if use_nvfp4_tc {
+                stream
+                    .launch_builder(&self.quantize_rows_nvfp4)
+                    .arg(&x)
+                    .arg(&rows_i)
+                    .arg(&hidden_i)
+                    .arg(&mut scratch.q_val)
+                    .arg(&mut scratch.q_scales)
+                    .arg(&mut scratch.q_outer)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(rows.div_ceil(8))?, 1, 1),
+                        block_dim: (BLOCK_256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+                stream
+                    .launch_builder(&self.experts_gate_up_nvfp4_tc)
+                    .arg(&scratch.q_val)
+                    .arg(&scratch.q_scales)
+                    .arg(&scratch.q_outer)
+                    .arg(gate_w)
+                    .arg(gate_s)
+                    .arg(gate_s2)
+                    .arg(up_w)
+                    .arg(up_s)
+                    .arg(up_s2)
+                    .arg(&mut *mid)
+                    .arg(&scratch.perm)
+                    .arg(&scratch.tiles)
+                    .arg(&scratch.group_counts)
+                    .arg(&inter_i)
+                    .arg(&hidden_i)
+                    .arg(&tk_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(inter.div_ceil(64))?, max_tiles_u, 1),
+                        block_dim: (BLOCK_256, 1, 1),
+                        shared_mem_bytes: u32::try_from(GROUP_NVFP4_TC_SMEM)?,
+                    })?;
+            } else {
+                stream
+                    .launch_builder(&self.experts_gate_up_nvfp4_grouped)
+                    .arg(&x)
+                    .arg(gate_w)
+                    .arg(gate_s)
+                    .arg(gate_s2)
+                    .arg(up_w)
+                    .arg(up_s)
+                    .arg(up_s2)
+                    .arg(&mut *mid)
+                    .arg(&scratch.perm)
+                    .arg(&scratch.tiles)
+                    .arg(&scratch.group_counts)
+                    .arg(&inter_i)
+                    .arg(&hidden_i)
+                    .arg(&tk_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(inter.div_ceil(64))?, max_tiles_u, 1),
+                        block_dim: (BLOCK_256, 1, 1),
+                        shared_mem_bytes: u32::try_from(GROUP_NVFP4_SMEM)?,
+                    })?;
+            }
+            stream
+                .launch_builder(&self.experts_down_fp8_b128_grouped)
+                .arg(&*mid)
+                .arg(down_w)
+                .arg(down_s)
+                .arg(&mut scratch.down_pair)
+                .arg(&scratch.perm)
+                .arg(&scratch.tiles)
+                .arg(&scratch.group_counts)
+                .arg(&hidden_i)
+                .arg(&inter_i)
+                .arg(&tk_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(hidden.div_ceil(128))?, max_tiles_u, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: u32::try_from(GROUP_FP8_SMEM)?,
+                })?;
+            stream
+                .launch_builder(&self.experts_combine_shared)
+                .arg(&scratch.down_pair)
+                .arg(topk_weights)
+                .arg(&shared_out)
+                .arg(&shared_gate)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&tk_i)
+                .arg(&hidden_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
     /// Expert-grouped Tensor Core MMA ModelOpt NVFP4 routed expert MLP + deterministic
     /// combine + fused `+ sigmoid(shared_gate) * shared_out`.
     #[expect(

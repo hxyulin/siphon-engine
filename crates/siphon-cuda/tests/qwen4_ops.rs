@@ -2468,6 +2468,120 @@ fn experts_grouped_fp8_b128_and_nvfp4_match_unrolled() -> anyhow::Result<()> {
         "NVFP4 grouped row 0 must be bit-identical across rows=1 vs rows=8"
     );
 
+    // --- 3. Asymmetric NVFP4 gate/up + FP8-b128 down (decode/rows vs grouped) ---
+    for &rows in &[1usize, 8, 72] {
+        ops.experts_nvfp4_gate_up_fp8_b128_down_with_wait(
+            s,
+            &x_d.slice(..rows * hidden),
+            &ids_d,
+            &ws_d,
+            &gw_fp4,
+            &gs_fp4,
+            &gs2_fp4,
+            &uw_fp4,
+            &us_fp4,
+            &us2_fp4,
+            &dw_fp8,
+            &ds_fp8,
+            &mut mid_ref_d,
+            &sh_out_d.slice(..rows * hidden),
+            &sh_gate_d.slice(..rows),
+            &mut out_ref_d.slice_mut(..rows * hidden),
+            rows,
+            top_k,
+            inter,
+            hidden,
+            None,
+        )?;
+        ops.experts_nvfp4_gate_up_fp8_b128_down_grouped(
+            s,
+            &x_d.slice(..rows * hidden),
+            &ids_d,
+            &ws_d,
+            &gw_fp4,
+            &gs_fp4,
+            &gs2_fp4,
+            &uw_fp4,
+            &us_fp4,
+            &us2_fp4,
+            &dw_fp8,
+            &ds_fp8,
+            &mut mid_grp_d,
+            &mut scratch,
+            &sh_out_d.slice(..rows * hidden),
+            &sh_gate_d.slice(..rows),
+            &mut out_grp_d.slice_mut(..rows * hidden),
+            rows,
+            top_k,
+            num_experts,
+            inter,
+            hidden,
+        )?;
+        let ref_h = s.clone_dtoh(&out_ref_d.slice(..rows * hidden))?;
+        let grp_h = s.clone_dtoh(&out_grp_d.slice(..rows * hidden))?;
+        let max_rel = ref_h
+            .iter()
+            .zip(grp_h.iter())
+            .map(|(a, b)| (a.to_f32() - b.to_f32()).abs() / a.to_f32().abs().max(1.0))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_rel <= 4e-2,
+            "NVFP4-gate/up + FP8-down grouped vs ungrouped (rows={rows}) max rel diff {max_rel} (abs {})",
+            max_abs_diff(&ref_h, &grp_h)
+        );
+    }
+    ops.experts_nvfp4_gate_up_fp8_b128_down_with_wait(
+        s,
+        &x_d.slice(..hidden),
+        &ids_d,
+        &ws_d,
+        &gw_fp4,
+        &gs_fp4,
+        &gs2_fp4,
+        &uw_fp4,
+        &us_fp4,
+        &us2_fp4,
+        &dw_fp8,
+        &ds_fp8,
+        &mut mid_ref_d,
+        &sh_out_d.slice(..hidden),
+        &sh_gate_d.slice(..1),
+        &mut out1_d,
+        1,
+        top_k,
+        inter,
+        hidden,
+        None,
+    )?;
+    ops.experts_nvfp4_gate_up_fp8_b128_down_with_wait(
+        s,
+        &x_d.slice(..8 * hidden),
+        &ids_d,
+        &ws_d,
+        &gw_fp4,
+        &gs_fp4,
+        &gs2_fp4,
+        &uw_fp4,
+        &us_fp4,
+        &us2_fp4,
+        &dw_fp8,
+        &ds_fp8,
+        &mut mid_ref_d,
+        &sh_out_d.slice(..8 * hidden),
+        &sh_gate_d.slice(..8),
+        &mut out8_d,
+        8,
+        top_k,
+        inter,
+        hidden,
+        None,
+    )?;
+    assert_eq!(
+        s.clone_dtoh(&out1_d)?,
+        s.clone_dtoh(&out8_d.slice(..hidden))?,
+        "NVFP4-gate/up + FP8-down row 0 must be bit-identical across rows=1 vs rows=8"
+    );
+
     // Verify native Blackwell `mxf4nvf4` TC path (`rows >= 64`):
     // 1. Accuracy vs BF16-act ungrouped at realistic output magnitude (cosine similarity + rel err).
     // 2. Bit-exact row invariance across `rows = 64` vs `rows = 136` (multi-tile + all fragment counts).

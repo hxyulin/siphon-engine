@@ -67,14 +67,56 @@ QWEN4_EXPERT_PARAMS_PER_LAYER = (
 # Exact per-layer VRAM footprint of routed experts in Siphon:
 #   - NVFP4: 0.5 B/param (packed U8) + 1/16 B/param (FP8 block-16 scale) = 0.5625 B/param -> 0.422 GiB/layer
 #   - FP8:   1.0 B/param (E4M3) + tiny block/row scales (~0.0005 B/param)                 -> 0.750 GiB/layer
+# `gate_proj + up_proj` = 2/3 of each layer's routed params; `down_proj` = 1/3.
 NVFP4_EXPERT_GIB_PER_LAYER = (QWEN4_EXPERT_PARAMS_PER_LAYER * 0.5625) / (1024**3)
 FP8_EXPERT_GIB_PER_LAYER = (QWEN4_EXPERT_PARAMS_PER_LAYER * 1.0005) / (1024**3)
+NVFP4_GU_GIB_PER_LAYER = NVFP4_EXPERT_GIB_PER_LAYER * (2.0 / 3.0)
+NVFP4_DOWN_GIB_PER_LAYER = NVFP4_EXPERT_GIB_PER_LAYER * (1.0 / 3.0)
+FP8_GU_GIB_PER_LAYER = FP8_EXPERT_GIB_PER_LAYER * (2.0 / 3.0)
+FP8_DOWN_GIB_PER_LAYER = FP8_EXPERT_GIB_PER_LAYER * (1.0 / 3.0)
 BF16_DENSE_GIB = 3.72       # GDN + QSA + 4-stream HC + PLE projs + routers + shared experts + lm_head
 FP8_DENSE_GIB = 2.15        # With Siphon `--fp8-dense`
 MTP_FP8_GIB = 0.83          # Bundled 1-layer MTP drafter (FP8 routed experts in Siphon)
 HOST_EMBED_GIB = 0.95       # embed_tokens in pinned host RAM
 HOST_PLE_FP8_GIB = 19.10    # 128-shard FP8 PLE n-gram table in pinned host RAM
 HOST_PLE_BF16_GIB = 38.20   # Unquantized BF16 PLE n-gram table
+
+# Empirically derived from ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF per-tensor RCO allocations
+# (`tensor-allocation/Qwen4-35B-A3B-GSQ-RCO-{IQ2_S,IQ3_XXS,IQ3_S}.rco-allocation.txt`).
+# Note: early layers L00-L02 (including PLE layer L01) are the LEAST sensitive routed experts,
+# while mid/late layers and `down_proj` are the MOST sensitive.
+RCO_PRESETS: dict[str, tuple[list[int], list[int], str]] = {
+    "w4a16_all": (
+        [],
+        [],
+        "All 40 layers W4A16 Four-Over-Six+MSE NVFP4 (no W4A4 clamping; ~19.1 GiB w/ --fp8-dense)",
+    ),
+    "rco_down8": (
+        [],
+        [3, 15, 19, 20, 30, 33, 35, 39],
+        "Top-8 RCO `down_proj` in FP8-b128 + all `gate/up` NVFP4 (~19.9 GiB w/ --fp8-dense; 4090-friendly)",
+    ),
+    "rco_top3": (
+        [20, 33, 39],
+        [20, 33, 39],
+        "Top-3 RCO full layers (20,33,39) in FP8-b128 + rest NVFP4 (~20.1 GiB w/ --fp8-dense; 4090-friendly)",
+    ),
+    "rco_down16": (
+        [],
+        [3, 8, 10, 15, 17, 19, 20, 21, 24, 25, 29, 30, 33, 35, 37, 39],
+        "All 16 RCO-hot `down_proj` in FP8-b128 + all `gate/up` NVFP4 (~20.8 GiB w/ --fp8-dense; 4090 w/ nvfp4 head or 5090)",
+    ),
+    "rco_top7": (
+        [16, 20, 32, 33, 36, 38, 39],
+        [16, 20, 32, 33, 36, 38, 39],
+        "Top-7 RCO full layers (16,20,32,33,36,38,39) in FP8-b128 (~21.4 GiB w/ --fp8-dense; 5090)",
+    ),
+    "rco_down16_gu7": (
+        [16, 20, 32, 33, 36, 38, 39],
+        [3, 8, 10, 15, 17, 19, 20, 21, 24, 25, 29, 30, 33, 35, 37, 39],
+        "16 RCO-hot `down_proj` + 7 RCO-hot `gate/up` in FP8-b128 (~22.4 GiB w/ --fp8-dense; 5090 max quality)",
+    ),
+}
 
 MIN_MODELOPT_VERSION = (0, 48)
 
@@ -96,15 +138,19 @@ COPY_DIRS = ("tokenizer-compat",)
 
 @dataclass(frozen=True)
 class VramEstimate:
-    num_nvfp4_layers: int
-    num_fp8_layers: int
+    num_nvfp4_gu: int
+    num_fp8_gu: int
+    num_nvfp4_down: int
+    num_fp8_down: int
     experts_gib: float
     dense_bf16_gib: float
     dense_fp8_gib: float
     mtp_gib: float
     total_bf16_dense_gib: float
     total_fp8_dense_gib: float
+    total_fp8_dense_no_mtp_gib: float
     host_pinned_gib: float
+    fits_24gb_fp8_dense: bool
     fits_32gb_bf16_dense: bool
     fits_32gb_fp8_dense: bool
 
@@ -130,47 +176,85 @@ def parse_layer_list(spec: str, num_layers: int = QWEN4_NUM_LAYERS) -> list[int]
     return sorted(layers)
 
 
+def resolve_fp8_layer_sets(args: argparse.Namespace) -> tuple[list[int], list[int]]:
+    """Return `(fp8_gate_up_layers, fp8_down_layers)` honoring `--rco-preset` and explicit overrides."""
+    if args.rco_preset is not None:
+        gu, dn, _desc = RCO_PRESETS[args.rco_preset]
+        return list(gu), list(dn)
+    if args.fp8_gate_up_layers is not None or args.fp8_down_layers is not None:
+        gu = parse_layer_list(args.fp8_gate_up_layers or "", QWEN4_NUM_LAYERS)
+        dn = parse_layer_list(args.fp8_down_layers or "", QWEN4_NUM_LAYERS)
+        if not set(gu).issubset(set(dn)):
+            raise ValueError(
+                "Siphon supports full-layer FP8 or asymmetric NVFP4-gate/up + FP8-down; "
+                f"every --fp8-gate-up-layers entry must also be in --fp8-down-layers (extra: {sorted(set(gu) - set(dn))})"
+            )
+        return gu, dn
+    if args.recipe == "nvfp4_mixed_fp8_sensitive":
+        both = parse_layer_list(args.fp8_layers, QWEN4_NUM_LAYERS)
+        return both, both
+    return [], []
+
+
 def estimate_vram(
-    recipe: str,
-    fp8_layers: list[int],
+    fp8_gu_layers: list[int],
+    fp8_down_layers: list[int],
     keep_mtp: bool,
     ple_fp8: bool,
     num_layers: int = QWEN4_NUM_LAYERS,
 ) -> VramEstimate:
-    n_fp8 = len(fp8_layers) if recipe == "nvfp4_mixed_fp8_sensitive" else 0
-    n_nvfp4 = num_layers - n_fp8
-    experts_gib = n_nvfp4 * NVFP4_EXPERT_GIB_PER_LAYER + n_fp8 * FP8_EXPERT_GIB_PER_LAYER
+    n_fp8_gu = len(fp8_gu_layers)
+    n_fp8_dn = len(fp8_down_layers)
+    n_nvfp4_gu = num_layers - n_fp8_gu
+    n_nvfp4_dn = num_layers - n_fp8_dn
+    experts_gib = (
+        n_nvfp4_gu * NVFP4_GU_GIB_PER_LAYER
+        + n_fp8_gu * FP8_GU_GIB_PER_LAYER
+        + n_nvfp4_dn * NVFP4_DOWN_GIB_PER_LAYER
+        + n_fp8_dn * FP8_DOWN_GIB_PER_LAYER
+    )
     mtp_gib = MTP_FP8_GIB if keep_mtp else 0.0
     total_bf16 = experts_gib + BF16_DENSE_GIB + mtp_gib
     total_fp8 = experts_gib + FP8_DENSE_GIB + mtp_gib
+    total_fp8_no_mtp = experts_gib + FP8_DENSE_GIB
     host_gib = HOST_EMBED_GIB + (HOST_PLE_FP8_GIB if ple_fp8 else HOST_PLE_BF16_GIB)
-    # Leave >= 4.0 GiB on a 31.84 GiB RTX 5090 for KV cache + CUDA graphs + scratch.
     return VramEstimate(
-        num_nvfp4_layers=n_nvfp4,
-        num_fp8_layers=n_fp8,
+        num_nvfp4_gu=n_nvfp4_gu,
+        num_fp8_gu=n_fp8_gu,
+        num_nvfp4_down=n_nvfp4_dn,
+        num_fp8_down=n_fp8_dn,
         experts_gib=experts_gib,
         dense_bf16_gib=BF16_DENSE_GIB,
         dense_fp8_gib=FP8_DENSE_GIB,
         mtp_gib=mtp_gib,
         total_bf16_dense_gib=total_bf16,
         total_fp8_dense_gib=total_fp8,
+        total_fp8_dense_no_mtp_gib=total_fp8_no_mtp,
         host_pinned_gib=host_gib,
+        fits_24gb_fp8_dense=(total_fp8_no_mtp <= 21.0),
         fits_32gb_bf16_dense=(total_bf16 <= 27.8),
         fits_32gb_fp8_dense=(total_fp8 <= 27.8),
     )
 
 
-def print_plan(args: argparse.Namespace, fp8_layers: list[int], est: VramEstimate) -> None:
-    effective_fp8 = fp8_layers if args.recipe == "nvfp4_mixed_fp8_sensitive" else []
+def print_plan(
+    args: argparse.Namespace,
+    fp8_gu_layers: list[int],
+    fp8_down_layers: list[int],
+    est: VramEstimate,
+) -> None:
     print("=== Qwen4-35B-A3B Custom Quantization Plan ===")
-    print(f"  Source model   : {args.model_dir}")
+    print(f"  Source model   : {args.hf_repo or args.model_dir}")
     print(f"  Output dir     : {args.output_dir}")
     print(f"  Backend        : {args.backend}")
-    print(f"  Recipe         : {args.recipe}")
-    print(f"  NVFP4 layers   : {est.num_nvfp4_layers}/{QWEN4_NUM_LAYERS} routed-expert layers")
-    print(f"  FP8 layers     : {effective_fp8 or 'none'} ({args.fp8_format})")
+    print(f"  Recipe/Preset  : {args.rco_preset or args.recipe}")
+    print(f"  FP8 gate/up    : {fp8_gu_layers or 'none'} ({est.num_fp8_gu}/{QWEN4_NUM_LAYERS}, {args.fp8_format})")
+    print(f"  FP8 down_proj  : {fp8_down_layers or 'none'} ({est.num_fp8_down}/{QWEN4_NUM_LAYERS}, {args.fp8_format})")
     print(f"  Dense/Attn/HC  : BF16 (runtime `--fp8-dense` optional in Siphon)")
-    print(f"  PLE 128-shard  : {'FP8 E4M3 + scalar weight_scale' if args.ple_fp8 else 'BF16 (verbatim)'}")
+    if args.reuse_ple_from is not None:
+        print(f"  PLE 128-shard  : REUSED FP8 E4M3 from {args.reuse_ple_from}")
+    else:
+        print(f"  PLE 128-shard  : {'FP8 E4M3 + scalar weight_scale' if args.ple_fp8 else 'BF16 (verbatim)'}")
     print(f"  Bundled MTP    : {'preserved (BF16 on disk -> ~0.83 GiB FP8 in Siphon)' if args.keep_mtp else 'omitted'}")
     if args.backend == "modelopt":
         print(
@@ -178,13 +262,19 @@ def print_plan(args: argparse.Namespace, fp8_layers: list[int], est: VramEstimat
             f"(sources={args.calib_sources}, algo={args.calib_algo})"
         )
     else:
-        print(f"  Direct NVFP4   : W4A16 MSE-optimal block-16 grid search ({args.mse_grid_steps} alpha steps)")
-    print("  --- Siphon Memory Budget (RTX 5090 = 31.84 GiB usable VRAM) ---")
-    print(f"  Routed experts : {est.experts_gib:5.2f} GiB VRAM")
-    print(f"  Total (BF16 dense + MTP): {est.total_bf16_dense_gib:5.2f} GiB VRAM "
-          f"({'OK <= 32 GB' if est.fits_32gb_bf16_dense else 'TIGHT/EXCEEDS 32 GB'})")
+        mode = "Four-Over-Six + MSE" if args.four_over_six else "MSE"
+        print(
+            f"  Direct NVFP4   : W4A16 {mode} block-16 grid search "
+            f"({args.mse_grid_steps} clip steps, batch={args.expert_batch})"
+        )
+    print("  --- Siphon Memory Budget (RTX 4090 = 23.56 GiB, RTX 5090 = 31.84 GiB) ---")
+    print(f"  Routed experts          : {est.experts_gib:5.2f} GiB VRAM")
+    print(f"  Total (--fp8-dense)     : {est.total_fp8_dense_no_mtp_gib:5.2f} GiB VRAM "
+          f"({'OK <= 24 GB 4090' if est.fits_24gb_fp8_dense else 'NEEDS 32 GB 5090'})")
     print(f"  Total (--fp8-dense+ MTP): {est.total_fp8_dense_gib:5.2f} GiB VRAM "
           f"({'OK <= 32 GB' if est.fits_32gb_fp8_dense else 'TIGHT/EXCEEDS 32 GB'})")
+    print(f"  Total (BF16 dense + MTP): {est.total_bf16_dense_gib:5.2f} GiB VRAM "
+          f"({'OK <= 32 GB' if est.fits_32gb_bf16_dense else 'TIGHT/EXCEEDS 32 GB'})")
     print(f"  Pinned host RAM         : {est.host_pinned_gib:5.2f} GiB (embed_tokens + PLE n-gram table)")
 
 
@@ -360,7 +450,8 @@ def _parse_version_tuple(ver_str: str) -> tuple[int, ...]:
 def build_modelopt_quant_cfg(
     mtq: Any,
     recipe: str,
-    fp8_layers: list[int],
+    fp8_gu_layers: list[int],
+    fp8_down_layers: list[int],
     calib_algo: str,
 ) -> dict[str, Any]:
     """Construct an explicit ModelOpt NVFP4 / mixed FP8+NVFP4 `quant_cfg` for Qwen4-35B-A3B.
@@ -406,13 +497,18 @@ def build_modelopt_quant_cfg(
         "*visual*": {"enable": False},
     }
 
-    # Mixed-precision override: keep sensitive layers' routed experts in FP8 E4M3.
-    if recipe == "nvfp4_mixed_fp8_sensitive":
-        for layer_idx in fp8_layers:
-            quant_cfg[f"*layers.{layer_idx}.mlp.experts*weight_quantizer"] = copy.deepcopy(
+    # Mixed-precision overrides: keep sensitive layers/projections' routed experts in FP8 E4M3.
+    for layer_idx in fp8_gu_layers:
+        for proj in ("gate_proj", "up_proj"):
+            quant_cfg[f"*layers.{layer_idx}.mlp.experts*{proj}*weight_quantizer"] = copy.deepcopy(
                 fp8_weight_spec
             )
-            quant_cfg[f"*layers.{layer_idx}.mlp.experts*input_quantizer"] = {"enable": False}
+            quant_cfg[f"*layers.{layer_idx}.mlp.experts*{proj}*input_quantizer"] = {"enable": False}
+    for layer_idx in fp8_down_layers:
+        quant_cfg[f"*layers.{layer_idx}.mlp.experts*down_proj*weight_quantizer"] = copy.deepcopy(
+            fp8_weight_spec
+        )
+        quant_cfg[f"*layers.{layer_idx}.mlp.experts*down_proj*input_quantizer"] = {"enable": False}
 
     algorithm: Any = calib_algo
     if calib_algo == "awq_lite":
@@ -430,7 +526,12 @@ def build_modelopt_quant_cfg(
     return {"quant_cfg": quant_cfg, "algorithm": algorithm}
 
 
-def run_modelopt_backend(args: argparse.Namespace, fp8_layers: list[int], repo_root: Path) -> None:
+def run_modelopt_backend(
+    args: argparse.Namespace,
+    fp8_gu_layers: list[int],
+    fp8_down_layers: list[int],
+    repo_root: Path,
+) -> None:
     import modelopt  # type: ignore[import-not-found]
     import modelopt.torch.quantization as mtq  # type: ignore[import-not-found]
     import torch  # type: ignore[import-not-found]
@@ -471,7 +572,7 @@ def run_modelopt_backend(args: argparse.Namespace, fp8_layers: list[int], repo_r
         repo_root=repo_root,
     )
 
-    quant_cfg = build_modelopt_quant_cfg(mtq, args.recipe, fp8_layers, args.calib_algo)
+    quant_cfg = build_modelopt_quant_cfg(mtq, args.recipe, fp8_gu_layers, fp8_down_layers, args.calib_algo)
 
     def forward_loop(m: Any) -> None:
         dev = next(m.parameters()).device
@@ -517,47 +618,49 @@ def run_modelopt_backend(args: argparse.Namespace, fp8_layers: list[int], repo_r
 # Backend 2: Direct Safetensors Streaming GPU Quantizer (MSE-optimal W4A16)
 # ---------------------------------------------------------------------------
 
-def _e2m1_quantize_nvfp4_w4a16(
-    weight_bf16: Any,
+def _e2m1_quantize_nvfp4_w4a16_batch(
+    weights_bf16: Any,
     mse_grid_steps: int = 11,
+    four_over_six: bool = True,
 ) -> tuple[Any, Any, Any]:
-    """Quantize a 2D weight tensor `[rows, cols]` to exact ModelOpt/Siphon NVFP4.
+    """Quantize a 3D batch `[B, rows, cols]` of BF16 weights to exact ModelOpt/Siphon NVFP4.
 
     Packing matches `crates/siphon-cuda/src/ops/qwen4/qwen4.cu` and `quant_common.cuh`:
       - `W_hat = e2m1(w) * e4m3(weight_scale) * weight_scale_2`
-      - `weight`: `uint8 [rows, cols // 2]` (low nibble = even col, high nibble = odd col)
-      - `weight_scale`: `float8_e4m3fn [rows, cols // 16]`
-      - `weight_scale_2`: `float32` scalar
+      - `weight`: `uint8 [B, rows, cols // 2]` (low nibble = even col, high nibble = odd col)
+      - `weight_scale`: `float8_e4m3fn [B, rows, cols // 16]`
+      - `weight_scale_2`: `float32 [B]`
 
-    When `mse_grid_steps > 1`, performs vectorized per-block alpha grid search
-    over `alpha in [0.75, 1.00]` to minimize block reconstruction MSE
-    `||W_blk - W_hat_blk||_2^2` without any W4A4 activation clamping.
+    Evaluates Four-Over-Six adaptive block scaling (`amax / 4.0` vs `amax / 6.0`, i.e.
+    `alpha = 1.5` vs `alpha = 1.0`) plus optional MSE alpha grid search over
+    `[0.75..1.00]` (and intermediate `[1.125, 1.25, 1.375, 1.5]` when `four_over_six=True`)
+    to minimize per-16-element block reconstruction MSE without W4A4 activation clamping.
     """
     import torch  # type: ignore[import-not-found]
 
-    rows, cols = weight_bf16.shape
+    batch, rows, cols = weights_bf16.shape
     if cols % 16 != 0:
-        raise ValueError(f"NVFP4 requires cols % 16 == 0, got shape {(rows, cols)}")
+        raise ValueError(f"NVFP4 requires cols % 16 == 0, got shape {(batch, rows, cols)}")
 
-    w = weight_bf16.to(torch.float32)
+    w = weights_bf16.to(torch.float32)
     dev = w.device
-    w_blocks = w.view(rows, cols // 16, 16)
+    w_blocks = w.view(batch, rows, cols // 16, 16)
 
-    # Global tensor scale_2 maps max representable value to 448.0 * 6.0 (E4M3_max * E2M1_max).
-    global_amax = w.abs().amax().clamp(min=1e-12)
-    scale2 = (global_amax / (448.0 * 6.0)).to(torch.float32)
+    # Per-expert global tensor scale_2 maps max representable value to 448.0 * 6.0.
+    global_amax = w.abs().amax(dim=(-2, -1)).clamp(min=1e-12)  # [B]
+    scale2 = (global_amax / (448.0 * 6.0)).to(torch.float32)   # [B]
+    scale2_3d = scale2.view(batch, 1, 1)
 
     # Per-16-element block absmax.
-    block_amax = w_blocks.abs().amax(dim=-1).clamp(min=1e-12)
-    base_blk_scale = block_amax / (6.0 * scale2)
+    block_amax = w_blocks.abs().amax(dim=-1).clamp(min=1e-12)  # [B, rows, cols // 16]
+    base_blk_scale = block_amax / (6.0 * scale2_3d)
 
-    # Positive E2M1 levels (codes 0..7) and midpoints for exact round-to-nearest-even.
     levels = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=dev, dtype=torch.float32)
     midpoints = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=dev, dtype=torch.float32)
 
     def quant_dequant_with_scale(blk_scale_f32: Any) -> tuple[Any, Any, Any]:
         s_fp8 = blk_scale_f32.clamp(min=1e-12, max=448.0).to(torch.float8_e4m3fn)
-        s_eff = s_fp8.to(torch.float32) * scale2  # [rows, cols // 16]
+        s_eff = s_fp8.to(torch.float32) * scale2_3d
         normed = w_blocks / s_eff.unsqueeze(-1).clamp(min=1e-12)
         mag = normed.abs()
         codes = torch.bucketize(mag, midpoints)  # 0..7
@@ -568,46 +671,69 @@ def _e2m1_quantize_nvfp4_w4a16(
         return s_fp8, codes.to(torch.uint8) | (signs.to(torch.uint8) << 3), mse
 
     if mse_grid_steps <= 1:
-        best_s_fp8, best_nibbles, _ = quant_dequant_with_scale(base_blk_scale)
+        alphas: list[float] = [1.0, 1.5] if four_over_six else [1.0]
     else:
-        alphas = torch.linspace(0.75, 1.0, steps=mse_grid_steps, device=dev, dtype=torch.float32)
-        best_s_fp8, best_nibbles, best_mse = quant_dequant_with_scale(base_blk_scale)
-        for alpha in alphas[:-1]:
-            cand_s, cand_nib, cand_mse = quant_dequant_with_scale(base_blk_scale * alpha)
-            better = cand_mse < best_mse
-            best_mse = torch.where(better, cand_mse, best_mse)
-            best_s_fp8 = torch.where(better, cand_s, best_s_fp8)
-            best_nibbles = torch.where(better.unsqueeze(-1), cand_nib, best_nibbles)
+        step = (1.0 - 0.75) / max(1, mse_grid_steps - 1)
+        alphas = [1.0] + [0.75 + i * step for i in range(mse_grid_steps - 1)]
+        if four_over_six:
+            alphas.extend([1.125, 1.25, 1.375, 1.5])
 
-    # Pack two 4-bit E2M1 nibbles per byte: lo = even col, hi = odd col.
-    nib_flat = best_nibbles.view(rows, cols // 2, 2)
+    best_s_fp8, best_nibbles, best_mse = quant_dequant_with_scale(base_blk_scale * alphas[0])
+    for alpha in alphas[1:]:
+        cand_s, cand_nib, cand_mse = quant_dequant_with_scale(base_blk_scale * alpha)
+        better = cand_mse < best_mse
+        best_mse = torch.where(better, cand_mse, best_mse)
+        best_s_fp8 = torch.where(better, cand_s, best_s_fp8)
+        best_nibbles = torch.where(better.unsqueeze(-1), cand_nib, best_nibbles)
+
+    nib_flat = best_nibbles.view(batch, rows, cols // 2, 2)
     packed = (nib_flat[..., 0] & 0x0F) | ((nib_flat[..., 1] & 0x0F) << 4)
-    return packed.contiguous(), best_s_fp8.contiguous(), scale2
+    return packed.contiguous(), best_s_fp8.contiguous(), scale2.contiguous()
+
+
+def _e2m1_quantize_nvfp4_w4a16(
+    weight_bf16: Any,
+    mse_grid_steps: int = 11,
+    four_over_six: bool = True,
+) -> tuple[Any, Any, Any]:
+    packed, s_fp8, s2 = _e2m1_quantize_nvfp4_w4a16_batch(
+        weight_bf16.unsqueeze(0),
+        mse_grid_steps=mse_grid_steps,
+        four_over_six=four_over_six,
+    )
+    return packed[0], s_fp8[0], s2[0]
+
+
+def _quantize_fp8_batch(
+    weights_bf16: Any,
+    fp8_format: str = "block128",
+) -> tuple[Any, Any, str]:
+    """Quantize a 3D batch `[B, rows, cols]` to FP8 E4M3 (`block128` or `per_row`)."""
+    import torch  # type: ignore[import-not-found]
+
+    batch, rows, cols = weights_bf16.shape
+    w = weights_bf16.to(torch.float32)
+    if fp8_format == "block128" and rows % 128 == 0 and cols % 128 == 0:
+        br, bc = rows // 128, cols // 128
+        blocks = w.view(batch, br, 128, bc, 128).permute(0, 1, 3, 2, 4)  # [B, br, bc, 128, 128]
+        amax = blocks.abs().amax(dim=(-2, -1)).clamp(min=1e-12)
+        scale_inv = (amax / 448.0).to(torch.float32)  # [B, br, bc]
+        q = (blocks / scale_inv.unsqueeze(-1).unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        q = q.permute(0, 1, 3, 2, 4).contiguous().view(batch, rows, cols)
+        return q, scale_inv.contiguous(), "weight_scale_inv"
+
+    amax = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+    scale = (amax / 448.0).to(torch.float32)
+    q = (w / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return q.contiguous(), scale.squeeze(-1).contiguous(), "weight_scale"
 
 
 def _quantize_fp8_matrix(
     weight_bf16: Any,
     fp8_format: str = "block128",
 ) -> tuple[Any, Any, str]:
-    """Quantize a 2D weight matrix to FP8 E4M3 (`block128` or `per_row`)."""
-    import torch  # type: ignore[import-not-found]
-
-    rows, cols = weight_bf16.shape
-    w = weight_bf16.to(torch.float32)
-    if fp8_format == "block128" and rows % 128 == 0 and cols % 128 == 0:
-        br, bc = rows // 128, cols // 128
-        blocks = w.view(br, 128, bc, 128).permute(0, 2, 1, 3)  # [br, bc, 128, 128]
-        amax = blocks.abs().amax(dim=(-2, -1)).clamp(min=1e-12)
-        scale_inv = (amax / 448.0).to(torch.float32)  # [br, bc]
-        q = (blocks / scale_inv.unsqueeze(-1).unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-        q = q.permute(0, 2, 1, 3).contiguous().view(rows, cols)
-        return q, scale_inv.contiguous(), "weight_scale_inv"
-
-    # Per-row FP8 E4M3 fallback.
-    amax = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
-    scale = (amax / 448.0).to(torch.float32)  # [rows, 1]
-    q = (w / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    return q.contiguous(), scale.squeeze(-1).contiguous(), "weight_scale"
+    q, s, suffix = _quantize_fp8_batch(weight_bf16.unsqueeze(0), fp8_format=fp8_format)
+    return q[0], s[0], suffix
 
 
 def _load_safetensors_index(model_dir: Path) -> tuple[dict[str, Path], list[Path]]:
@@ -637,6 +763,7 @@ class ShardedSafetensorsWriter:
         self._buf: dict[str, Any] = {}
         self._buf_bytes = 0
         self._shard_records: list[tuple[Path, list[str]]] = []
+        self._linked_shards: list[tuple[str, list[str]]] = []
         self._total_bytes = 0
 
     def add(self, name: str, tensor: Any) -> None:
@@ -647,6 +774,15 @@ class ShardedSafetensorsWriter:
         self._buf[name] = t
         self._buf_bytes += nbytes
         self._total_bytes += nbytes
+
+    def link_external_shard(self, src_path: Path, keys: list[str], link_name: str) -> None:
+        """Symlink an immutable external shard (e.g. reused FP8 PLE) with zero disk copy."""
+        dst_path = self.out_dir / link_name
+        if dst_path.exists() or dst_path.is_symlink():
+            dst_path.unlink()
+        dst_path.symlink_to(src_path.resolve())
+        self._linked_shards.append((link_name, list(keys)))
+        self._total_bytes += src_path.stat().st_size
 
     def _flush(self) -> None:
         from safetensors.torch import save_file  # type: ignore[import-not-found]
@@ -669,6 +805,9 @@ class ShardedSafetensorsWriter:
             tmp_path.rename(final_path)
             for k in keys:
                 weight_map[k] = final_name
+        for link_name, keys in self._linked_shards:
+            for k in keys:
+                weight_map[k] = link_name
         index_obj = {
             "metadata": {"total_size": self._total_bytes},
             "weight_map": weight_map,
@@ -750,40 +889,160 @@ def _postprocess_ple_and_mtp(
             idx_path.write_text(json.dumps(idx, indent=2) + "\n", encoding="utf-8")
 
 
-def run_direct_backend(args: argparse.Namespace, fp8_layers: list[int]) -> None:
+def _reuse_fp8_ple_from_checkpoint(
+    reuse_dir: Path,
+    writer: ShardedSafetensorsWriter,
+    ple_prefix: str,
+) -> set[str]:
+    """Reuse 128-shard FP8 PLE n-gram table + `weight_scale` from an existing checkpoint.
+
+    PLE-only shards are symlinked directly (zero disk duplication); any PLE tensors residing
+    in a mixed shard are copied into the writer's output stream. Returns the set of PLE keys
+    already populated so the BF16 source stream can skip them completely.
+    """
+    from safetensors import safe_open  # type: ignore[import-not-found]
+
+    src_map, _ = _load_safetensors_index(reuse_dir)
+    ple_scale_key = f"{ple_prefix}.weight_scale"
+    if ple_scale_key not in src_map:
+        raise ValueError(f"--reuse-ple-from {reuse_dir} is missing {ple_scale_key}")
+
+    by_shard: dict[Path, list[str]] = {}
+    for k, shard_path in src_map.items():
+        by_shard.setdefault(shard_path, []).append(k)
+
+    reused_keys: set[str] = set()
+    link_idx = 0
+    for shard_path, keys in sorted(by_shard.items()):
+        ple_keys = [k for k in keys if k == ple_scale_key or k.startswith(f"{ple_prefix}.shard_")]
+        if not ple_keys:
+            continue
+        if len(ple_keys) == len(keys):
+            link_idx += 1
+            writer.link_external_shard(shard_path, ple_keys, f"ple-fp8-reuse-{link_idx:03d}.safetensors")
+            reused_keys.update(ple_keys)
+        else:
+            with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+                for k in ple_keys:
+                    writer.add(k, f.get_tensor(k))
+                    reused_keys.add(k)
+
+    print(
+        f"[direct] reused {len(reused_keys)} FP8 PLE tensors from {reuse_dir} "
+        f"({link_idx} symlinked shards, 0 GiB copied for pure PLE shards)",
+        flush=True,
+    )
+    return reused_keys
+
+
+def _copy_hf_supporting_files(repo_id: str, dst_dir: Path, cache_dir: Path | None) -> list[str]:
+    from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    for fname in COPY_FILES:
+        try:
+            local = hf_hub_download(
+                repo_id=repo_id,
+                filename=fname,
+                cache_dir=str(cache_dir) if cache_dir else None,
+            )
+            shutil.copy2(local, dst_dir / fname)
+            copied.append(fname)
+        except Exception:
+            continue
+    return copied
+
+
+def run_direct_backend(
+    args: argparse.Namespace,
+    fp8_gu_layers: list[int],
+    fp8_down_layers: list[int],
+) -> None:
     """Stream `Qwen/Qwen4-35B-A3B` safetensors on GPU into Siphon-native NVFP4/FP8 shards."""
     import torch  # type: ignore[import-not-found]
     from safetensors import safe_open  # type: ignore[import-not-found]
 
     dev = torch.device(args.device if torch.cuda.is_available() else "cpu")
-    print(f"[direct] streaming from {args.model_dir} on device={dev}", flush=True)
-
-    weight_map, shards = _load_safetensors_index(args.model_dir)
-    fp8_layer_set = set(fp8_layers) if args.recipe == "nvfp4_mixed_fp8_sensitive" else set()
+    fp8_gu_set = set(fp8_gu_layers)
+    fp8_down_set = set(fp8_down_layers)
     writer = ShardedSafetensorsWriter(args.output_dir)
 
     ple_prefix = f"model.language_model.layers.{QWEN4_PLE_LAYER_IDX}.ple.ple_embedding.ngram_embedding"
     ple_scale_key = f"{ple_prefix}.weight_scale"
-    ple_shard_keys = [
-        f"{ple_prefix}.shard_{s}.weight"
-        for s in range(QWEN4_PLE_SHARDS)
-        if f"{ple_prefix}.shard_{s}.weight" in weight_map
-    ]
 
-    # Pass 1: if PLE shards are BF16 and `--ple-fp8` is enabled, compute global PLE scale once.
-    ple_global_scale: float | None = None
-    if args.ple_fp8 and ple_shard_keys and ple_scale_key not in weight_map:
-        print(f"[direct] scanning {len(ple_shard_keys)} PLE shards for global FP8 scale...", flush=True)
-        amax = 0.0
-        for k in ple_shard_keys:
-            with safe_open(str(weight_map[k]), framework="pt", device="cpu") as f:
-                t = f.get_tensor(k)
-                amax = max(amax, float(t.abs().max().item()))
-        ple_global_scale = max(amax / 448.0, 1e-12)
-        writer.add(ple_scale_key, torch.tensor(ple_global_scale, dtype=torch.float32))
-        print(f"[direct] PLE global amax={amax:.6f}, weight_scale={ple_global_scale:.8e}", flush=True)
+    reused_ple_keys: set[str] = set()
+    if args.reuse_ple_from is not None:
+        reused_ple_keys = _reuse_fp8_ple_from_checkpoint(args.reuse_ple_from, writer, ple_prefix)
 
-    # Regexes for routed experts (both stacked 3D BF16 and unfused 2D per-expert layouts).
+    # Resolve shard list from either local `--model-dir` or streaming `--hf-repo`.
+    hf_shard_names: list[str] = []
+    local_shards: list[Path] = []
+    if args.hf_repo:
+        from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+        print(f"[direct] streaming from HF repo {args.hf_repo} on device={dev}", flush=True)
+        idx_file = hf_hub_download(
+            repo_id=args.hf_repo,
+            filename="model.safetensors.index.json",
+            cache_dir=str(args.hf_cache_dir) if args.hf_cache_dir else None,
+        )
+        idx_json = json.loads(Path(idx_file).read_text(encoding="utf-8"))
+        wm_raw: dict[str, str] = idx_json["weight_map"]
+        by_shard_name: dict[str, list[str]] = {}
+        for k, sname in wm_raw.items():
+            by_shard_name.setdefault(sname, []).append(k)
+        for sname, keys in sorted(by_shard_name.items()):
+            # Skip pure PLE shards if PLE is already reused, and skip pure MTP shards if dropped.
+            needed = [
+                k
+                for k in keys
+                if k not in reused_ple_keys and (args.keep_mtp or not k.startswith("mtp."))
+            ]
+            if needed:
+                hf_shard_names.append(sname)
+        print(
+            f"[direct] {len(hf_shard_names)}/{len(by_shard_name)} HF shards needed "
+            f"(skipped {len(by_shard_name) - len(hf_shard_names)} pure-PLE/omitted shards)",
+            flush=True,
+        )
+        ple_global_scale: float | None = None
+        if args.ple_fp8 and not reused_ple_keys and ple_scale_key not in wm_raw:
+            raise RuntimeError(
+                "Quantizing BF16 PLE shards requires --reuse-ple-from <existing-fp8-ple-dir> "
+                "or a local --model-dir so PLE global amax can be scanned in two passes."
+            )
+    else:
+        print(f"[direct] streaming from {args.model_dir} on device={dev}", flush=True)
+        weight_map, all_shards = _load_safetensors_index(args.model_dir)
+        by_shard_path: dict[Path, list[str]] = {}
+        for k, sp in weight_map.items():
+            by_shard_path.setdefault(sp, []).append(k)
+        for sp in all_shards:
+            needed = [
+                k
+                for k in by_shard_path.get(sp, [])
+                if k not in reused_ple_keys and (args.keep_mtp or not k.startswith("mtp."))
+            ]
+            if needed:
+                local_shards.append(sp)
+        ple_shard_keys = [
+            f"{ple_prefix}.shard_{s}.weight"
+            for s in range(QWEN4_PLE_SHARDS)
+            if f"{ple_prefix}.shard_{s}.weight" in weight_map
+        ]
+        ple_global_scale = None
+        if args.ple_fp8 and not reused_ple_keys and ple_shard_keys and ple_scale_key not in weight_map:
+            print(f"[direct] scanning {len(ple_shard_keys)} PLE shards for global FP8 scale...", flush=True)
+            amax = 0.0
+            for k in ple_shard_keys:
+                with safe_open(str(weight_map[k]), framework="pt", device="cpu") as f:
+                    t = f.get_tensor(k)
+                    amax = max(amax, float(t.abs().max().item()))
+            ple_global_scale = max(amax / 448.0, 1e-12)
+            writer.add(ple_scale_key, torch.tensor(ple_global_scale, dtype=torch.float32))
+            print(f"[direct] PLE global amax={amax:.6f}, weight_scale={ple_global_scale:.8e}", flush=True)
+
     re_stacked_gu = re.compile(
         r"^(model\.language_model\.layers\.(\d+)\.mlp)\.experts\.gate_up_proj$"
     )
@@ -794,81 +1053,146 @@ def run_direct_backend(args: argparse.Namespace, fp8_layers: list[int]) -> None:
         r"^(model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj))\.weight$"
     )
 
-    def emit_expert_2d(base_name: str, layer_idx: int, w2d: Any) -> None:
+    def emit_expert_batch(
+        mlp_prefix: str,
+        proj: str,
+        layer_idx: int,
+        w3d: Any,
+        use_fp8: bool,
+    ) -> None:
+        ne = w3d.shape[0]
+        bs = max(1, args.expert_batch)
+        for start in range(0, ne, bs):
+            end = min(ne, start + bs)
+            chunk = w3d[start:end].to(device=dev, dtype=torch.bfloat16)
+            if use_fp8:
+                q, s, scale_suffix = _quantize_fp8_batch(chunk, fp8_format=args.fp8_format)
+                q_cpu, s_cpu = q.cpu(), s.cpu()
+                for i in range(end - start):
+                    base = f"{mlp_prefix}.experts.{start + i}.{proj}"
+                    writer.add(f"{base}.weight", q_cpu[i])
+                    writer.add(f"{base}.{scale_suffix}", s_cpu[i])
+            else:
+                packed, s_blk, s2 = _e2m1_quantize_nvfp4_w4a16_batch(
+                    chunk,
+                    mse_grid_steps=args.mse_grid_steps,
+                    four_over_six=args.four_over_six,
+                )
+                p_cpu, sb_cpu, s2_cpu = packed.cpu(), s_blk.cpu(), s2.cpu()
+                for i in range(end - start):
+                    base = f"{mlp_prefix}.experts.{start + i}.{proj}"
+                    writer.add(f"{base}.weight", p_cpu[i])
+                    writer.add(f"{base}.weight_scale", sb_cpu[i])
+                    writer.add(f"{base}.weight_scale_2", s2_cpu[i])
+
+    def emit_expert_2d(base_name: str, proj: str, layer_idx: int, w2d: Any) -> None:
+        use_fp8 = layer_idx in (fp8_down_set if proj == "down_proj" else fp8_gu_set)
         w_gpu = w2d.to(device=dev, dtype=torch.bfloat16)
-        if layer_idx in fp8_layer_set:
+        if use_fp8:
             q, s, scale_suffix = _quantize_fp8_matrix(w_gpu, fp8_format=args.fp8_format)
             writer.add(f"{base_name}.weight", q)
             writer.add(f"{base_name}.{scale_suffix}", s)
         else:
-            packed, s_blk, s2 = _e2m1_quantize_nvfp4_w4a16(w_gpu, mse_grid_steps=args.mse_grid_steps)
+            packed, s_blk, s2 = _e2m1_quantize_nvfp4_w4a16(
+                w_gpu,
+                mse_grid_steps=args.mse_grid_steps,
+                four_over_six=args.four_over_six,
+            )
             writer.add(f"{base_name}.weight", packed)
             writer.add(f"{base_name}.weight_scale", s_blk)
             writer.add(f"{base_name}.weight_scale_2", s2)
 
-    t0 = time.monotonic()
-    for shard_idx, shard_path in enumerate(shards, start=1):
-        print(f"[direct] shard {shard_idx}/{len(shards)}: {shard_path.name}", flush=True)
+    def process_shard(shard_path: Path, label: str) -> None:
+        print(f"[direct] {label}: {shard_path.name}", flush=True)
         with safe_open(str(shard_path), framework="pt", device="cpu") as f:
             for key in f.keys():
+                if key in reused_ple_keys:
+                    continue
                 if not args.keep_mtp and key.startswith("mtp."):
                     continue
 
-                # Case A: PLE n-gram shard -> FP8 E4M3 if requested and currently BF16.
                 if ple_global_scale is not None and key.startswith(f"{ple_prefix}.shard_"):
                     t = f.get_tensor(key).to(device=dev, dtype=torch.float32)
                     q = (t / ple_global_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
                     writer.add(key, q)
                     continue
 
-                # Case B: Stacked 3D BF16 `experts.gate_up_proj [ne, 2*inter, hidden]`.
                 m_gu = re_stacked_gu.match(key)
                 if m_gu is not None:
                     mlp_prefix, layer_idx = m_gu.group(1), int(m_gu.group(2))
                     t = f.get_tensor(key)
-                    ne, two_inter, _h = t.shape
-                    inter = two_inter // 2
-                    for e in range(ne):
-                        emit_expert_2d(f"{mlp_prefix}.experts.{e}.gate_proj", layer_idx, t[e, :inter, :])
-                        emit_expert_2d(f"{mlp_prefix}.experts.{e}.up_proj", layer_idx, t[e, inter:, :])
+                    inter = t.shape[1] // 2
+                    use_fp8 = layer_idx in fp8_gu_set
+                    emit_expert_batch(mlp_prefix, "gate_proj", layer_idx, t[:, :inter, :], use_fp8)
+                    emit_expert_batch(mlp_prefix, "up_proj", layer_idx, t[:, inter:, :], use_fp8)
                     continue
 
-                # Case C: Stacked 3D BF16 `experts.down_proj [ne, hidden, inter]`.
                 m_dn = re_stacked_dn.match(key)
                 if m_dn is not None:
                     mlp_prefix, layer_idx = m_dn.group(1), int(m_dn.group(2))
                     t = f.get_tensor(key)
-                    for e in range(t.shape[0]):
-                        emit_expert_2d(f"{mlp_prefix}.experts.{e}.down_proj", layer_idx, t[e])
+                    use_fp8 = layer_idx in fp8_down_set
+                    emit_expert_batch(mlp_prefix, "down_proj", layer_idx, t, use_fp8)
                     continue
 
-                # Case D: Already unfused 2D per-expert BF16 weight.
                 m_uf = re_unfused.match(key)
                 if m_uf is not None:
-                    base_name, layer_idx = m_uf.group(1), int(m_uf.group(2))
+                    base_name, layer_idx, proj = m_uf.group(1), int(m_uf.group(2)), m_uf.group(4)
                     t = f.get_tensor(key)
                     if t.dtype in (torch.bfloat16, torch.float16, torch.float32):
-                        emit_expert_2d(base_name, layer_idx, t)
+                        emit_expert_2d(base_name, proj, layer_idx, t)
                     else:
                         writer.add(key, t)
                     continue
 
-                # Case E: Dense, attention, HC, PLE projections, router, shared expert, MTP, embed, lm_head.
                 writer.add(key, f.get_tensor(key))
 
-    idx_obj = writer.finalize()
-    copy_supporting_files(args.model_dir, args.output_dir)
+    t0 = time.monotonic()
+    if args.hf_repo:
+        from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
 
-    # Emit ModelOpt-compatible `hf_quant_config.json` describing the exact mixed recipe.
+        for idx, sname in enumerate(hf_shard_names, start=1):
+            local_str = hf_hub_download(
+                repo_id=args.hf_repo,
+                filename=sname,
+                cache_dir=str(args.hf_cache_dir) if args.hf_cache_dir else None,
+            )
+            local_p = Path(local_str)
+            process_shard(local_p, f"HF shard {idx}/{len(hf_shard_names)}")
+            if args.delete_downloaded_shards:
+                real_p = local_p.resolve()
+                if local_p.is_symlink():
+                    local_p.unlink(missing_ok=True)
+                real_p.unlink(missing_ok=True)
+    else:
+        for idx, sp in enumerate(local_shards, start=1):
+            process_shard(sp, f"shard {idx}/{len(local_shards)}")
+
+    idx_obj = writer.finalize()
+    if args.hf_repo:
+        _copy_hf_supporting_files(args.hf_repo, args.output_dir, args.hf_cache_dir)
+        if args.reuse_ple_from is not None and (args.reuse_ple_from / "tokenizer-compat").is_dir():
+            dst_tc = args.output_dir / "tokenizer-compat"
+            if dst_tc.exists():
+                shutil.rmtree(dst_tc)
+            shutil.copytree(args.reuse_ple_from / "tokenizer-compat", dst_tc)
+    else:
+        copy_supporting_files(args.model_dir, args.output_dir)
+
+    has_fp8 = bool(fp8_gu_set or fp8_down_set)
     hf_quant_cfg = {
-        "producer": {"name": "siphon_qwen4_custom_quant", "version": "1.0"},
+        "producer": {"name": "siphon_qwen4_custom_quant", "version": "2.0"},
         "quantization": {
-            "quant_algo": "MIXED_PRECISION" if fp8_layer_set else "NVFP4",
+            "quant_algo": "MIXED_PRECISION" if has_fp8 else "NVFP4",
             "group_size": 16,
             "weight_only_w4a16": True,
-            "fp8_expert_layers": sorted(fp8_layer_set),
-            "fp8_format": args.fp8_format if fp8_layer_set else None,
-            "ple_fp8": bool(args.ple_fp8),
+            "four_over_six": bool(args.four_over_six),
+            "mse_grid_steps": int(args.mse_grid_steps),
+            "rco_preset": args.rco_preset,
+            "fp8_gate_up_layers": sorted(fp8_gu_set),
+            "fp8_down_layers": sorted(fp8_down_set),
+            "fp8_format": args.fp8_format if has_fp8 else None,
+            "ple_fp8": bool(args.ple_fp8 or args.reuse_ple_from is not None),
             "exclude_modules": [
                 "*embed_tokens*",
                 "*lm_head*",
@@ -933,10 +1257,67 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--hf-repo",
+        type=str,
+        default=None,
+        help="Stream BF16 shards directly from a HuggingFace repo (e.g. `Qwen/Qwen4-35B-A3B`) in `--backend direct`.",
+    )
+    parser.add_argument(
+        "--hf-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional HuggingFace Hub cache directory when streaming via `--hf-repo`.",
+    )
+    parser.add_argument(
+        "--delete-downloaded-shards",
+        action="store_true",
+        help="Delete each downloaded HF shard immediately after quantizing it (minimizes disk usage).",
+    )
+    parser.add_argument(
+        "--reuse-ple-from",
+        type=Path,
+        default=None,
+        help="Reuse existing FP8 128-shard PLE n-gram table + scale from a local checkpoint (zero-copy symlinks).",
+    )
+    parser.add_argument(
+        "--rco-preset",
+        choices=tuple(RCO_PRESETS.keys()),
+        default=None,
+        help=(
+            "ISTA-DASLab RCO-sensitivity mixed-precision preset: "
+            + "; ".join(f"`{k}` ({v[2]})" for k, v in RCO_PRESETS.items())
+        ),
+    )
+    parser.add_argument(
         "--fp8-layers",
         type=str,
-        default="0,1,38,39",
-        help="Comma/range list of sensitive layers kept in FP8 for `nvfp4_mixed_fp8_sensitive` (default: 0,1,38,39).",
+        default="20,33,39",
+        help="Comma/range list of full layers kept in FP8 for `nvfp4_mixed_fp8_sensitive` (default: RCO top-3 20,33,39).",
+    )
+    parser.add_argument(
+        "--fp8-gate-up-layers",
+        type=str,
+        default=None,
+        help="Explicit layers whose `gate_proj` and `up_proj` stay FP8 (must be a subset of `--fp8-down-layers`).",
+    )
+    parser.add_argument(
+        "--fp8-down-layers",
+        type=str,
+        default=None,
+        help="Explicit layers whose `down_proj` stays FP8 (enables asymmetric NVFP4 gate/up + FP8 down in Siphon).",
+    )
+    parser.add_argument(
+        "--no-four-over-six",
+        dest="four_over_six",
+        action="store_false",
+        default=True,
+        help="Disable Four-Over-Six (`amax / 4.0` vs `amax / 6.0`) adaptive block scaling in `--backend direct`.",
+    )
+    parser.add_argument(
+        "--expert-batch",
+        type=int,
+        default=32,
+        help="Number of experts quantized per GPU batch in `--backend direct` (default: 32; <1 GiB VRAM).",
     )
     parser.add_argument(
         "--fp8-format",
@@ -996,44 +1377,56 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     repo_root = Path(__file__).resolve().parents[2]
-    fp8_layers = parse_layer_list(args.fp8_layers, QWEN4_NUM_LAYERS)
+    fp8_gu_layers, fp8_down_layers = resolve_fp8_layer_sets(args)
     est = estimate_vram(
-        recipe=args.recipe,
-        fp8_layers=fp8_layers,
+        fp8_gu_layers=fp8_gu_layers,
+        fp8_down_layers=fp8_down_layers,
         keep_mtp=args.keep_mtp,
-        ple_fp8=args.ple_fp8,
+        ple_fp8=bool(args.ple_fp8 or args.reuse_ple_from is not None),
     )
-    print_plan(args, fp8_layers, est)
+    print_plan(args, fp8_gu_layers, fp8_down_layers, est)
 
     if args.plan_only:
         return 0
 
-    if not args.model_dir.is_dir():
+    if not args.hf_repo and not args.model_dir.is_dir():
         print(f"Error: --model-dir does not exist: {args.model_dir}", file=sys.stderr)
         return 2
 
     if args.backend == "modelopt":
-        run_modelopt_backend(args, fp8_layers, repo_root)
+        if args.hf_repo:
+            print("Error: --hf-repo streaming is only supported with --backend direct", file=sys.stderr)
+            return 2
+        run_modelopt_backend(args, fp8_gu_layers, fp8_down_layers, repo_root)
     else:
-        run_direct_backend(args, fp8_layers)
+        run_direct_backend(args, fp8_gu_layers, fp8_down_layers)
 
     recipe_meta = {
-        "schema_version": 1,
+        "schema_version": 2,
         "created_utc": datetime.now(timezone.utc).isoformat(),
-        "source_model": str(args.model_dir),
+        "source_model": str(args.hf_repo or args.model_dir),
         "backend": args.backend,
-        "recipe": args.recipe,
-        "fp8_layers": fp8_layers if args.recipe == "nvfp4_mixed_fp8_sensitive" else [],
+        "recipe": args.rco_preset or args.recipe,
+        "rco_preset": args.rco_preset,
+        "fp8_gate_up_layers": fp8_gu_layers,
+        "fp8_down_layers": fp8_down_layers,
         "fp8_format": args.fp8_format,
-        "ple_fp8": args.ple_fp8,
+        "four_over_six": bool(args.four_over_six),
+        "ple_fp8": bool(args.ple_fp8 or args.reuse_ple_from is not None),
+        "reused_ple_from": str(args.reuse_ple_from) if args.reuse_ple_from else None,
         "keep_mtp": args.keep_mtp,
         "calib_samples": args.calib_samples if args.backend == "modelopt" else None,
         "calib_sources": args.calib_sources if args.backend == "modelopt" else None,
-        "calib_algo": args.calib_algo if args.backend == "modelopt" else f"direct_mse_grid_{args.mse_grid_steps}",
+        "calib_algo": (
+            args.calib_algo
+            if args.backend == "modelopt"
+            else f"direct_{'4o6_' if args.four_over_six else ''}mse_grid_{args.mse_grid_steps}"
+        ),
         "vram_estimate_gib": {
             "experts": round(est.experts_gib, 3),
-            "total_bf16_dense_with_mtp": round(est.total_bf16_dense_gib, 3),
+            "total_fp8_dense": round(est.total_fp8_dense_no_mtp_gib, 3),
             "total_fp8_dense_with_mtp": round(est.total_fp8_dense_gib, 3),
+            "total_bf16_dense_with_mtp": round(est.total_bf16_dense_gib, 3),
             "host_pinned": round(est.host_pinned_gib, 3),
         },
     }

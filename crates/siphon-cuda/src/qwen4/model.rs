@@ -1785,6 +1785,70 @@ fn run_routed_experts(
                 )
             }
         }
+        Qwen4RoutedExperts::Nvfp4GateUpFp8Down {
+            gate_w,
+            gate_s,
+            gate_s2,
+            up_w,
+            up_s,
+            up_s2,
+            down_w,
+            down_s,
+        } => {
+            if rows > MAX_QWEN4_VERIFY && inter.is_multiple_of(64) && hidden.is_multiple_of(64) {
+                if let Some(ev) = shared_ready {
+                    stream.wait(ev)?;
+                }
+                ops.experts_nvfp4_gate_up_fp8_b128_down_grouped(
+                    stream,
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    mid,
+                    group_scratch,
+                    shared_out,
+                    shared_gate,
+                    out,
+                    rows,
+                    top_k,
+                    num_experts,
+                    inter,
+                    hidden,
+                )
+            } else {
+                ops.experts_nvfp4_gate_up_fp8_b128_down_with_wait(
+                    stream,
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    mid,
+                    shared_out,
+                    shared_gate,
+                    out,
+                    rows,
+                    top_k,
+                    inter,
+                    hidden,
+                    shared_ready,
+                )
+            }
+        }
         Qwen4RoutedExperts::Fp8Block128 {
             gate_w,
             gate_s,

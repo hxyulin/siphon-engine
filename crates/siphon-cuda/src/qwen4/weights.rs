@@ -231,6 +231,8 @@ pub enum Qwen4ExpertFormat {
     Fp8Block128,
     /// ModelOpt / RadixArk NVFP4 experts (`weight` + `weight_scale` + `weight_scale_2`).
     Nvfp4,
+    /// Mixed per-layer or per-projection precision (e.g., RCO-guided NVFP4 + FP8-b128).
+    Mixed,
 }
 
 /// Host-mapped PLE n-gram embedding table (either FP8-E4M3 + scalar scale or BF16).
@@ -464,6 +466,27 @@ pub enum Qwen4RoutedExperts {
         down_s: CudaSlice<u8>,
         /// Per-expert F32 outer scales (`weight_scale_2`), F32 `[num_experts]`.
         down_s2: CudaSlice<f32>,
+    },
+    /// Asymmetric mixed-precision experts: NVFP4 `gate_proj`/`up_proj` + block-128×128 FP8
+    /// `down_proj` (matches RCO sensitivity where `down_proj` is significantly more sensitive
+    /// than `gate`/`up` while occupying only 1/3 of routed-expert bytes).
+    Nvfp4GateUpFp8Down {
+        /// Stacked NVFP4 routed gate weights, U8 `[num_experts, inter, hidden / 2]`.
+        gate_w: CudaSlice<u8>,
+        /// Stacked FP8-E4M3 block scales, U8 `[num_experts, inter, hidden / 16]`.
+        gate_s: CudaSlice<u8>,
+        /// Per-expert F32 outer scales (`weight_scale_2`), F32 `[num_experts]`.
+        gate_s2: CudaSlice<f32>,
+        /// Stacked NVFP4 routed up weights, U8 `[num_experts, inter, hidden / 2]`.
+        up_w: CudaSlice<u8>,
+        /// Stacked FP8-E4M3 block scales, U8 `[num_experts, inter, hidden / 16]`.
+        up_s: CudaSlice<u8>,
+        /// Per-expert F32 outer scales (`weight_scale_2`), F32 `[num_experts]`.
+        up_s2: CudaSlice<f32>,
+        /// Stacked FP8-E4M3 routed down weights, U8 `[num_experts, hidden, inter]`.
+        down_w: CudaSlice<u8>,
+        /// Block-128×128 F32 down inverse scales, `[num_experts, hidden/128, inter/128]`.
+        down_s: CudaSlice<f32>,
     },
     /// Official block-128×128 FP8-E4M3 routed experts (`weight` + `weight_scale_inv`).
     Fp8Block128 {
@@ -1035,6 +1058,86 @@ impl Loader<'_> {
         Ok((dev_w, dev_s))
     }
 
+    fn load_routed_experts(
+        &self,
+        prefix: &str,
+        ne: usize,
+        inter: usize,
+        h: usize,
+    ) -> anyhow::Result<Qwen4RoutedExperts> {
+        if self
+            .checkpoint
+            .get(&format!("{prefix}.experts.gate_up_proj"))
+            .is_some()
+        {
+            let gate_up_w = self.bf16_chunked(
+                &format!("{prefix}.experts.gate_up_proj"),
+                &[ne, 2 * inter, h],
+            )?;
+            let down_w =
+                self.bf16_chunked(&format!("{prefix}.experts.down_proj"), &[ne, h, inter])?;
+            Ok(Qwen4RoutedExperts::Bf16 { gate_up_w, down_w })
+        } else if self
+            .checkpoint
+            .get(&format!("{prefix}.experts.0.gate_proj.weight_scale_inv"))
+            .is_some()
+        {
+            let (gate_w, gate_s) = self.stack_fp8_b128_proj(prefix, "gate_proj", ne, inter, h)?;
+            let (up_w, up_s) = self.stack_fp8_b128_proj(prefix, "up_proj", ne, inter, h)?;
+            let (down_w, down_s) = self.stack_fp8_b128_proj(prefix, "down_proj", ne, h, inter)?;
+            Ok(Qwen4RoutedExperts::Fp8Block128 {
+                gate_w,
+                gate_s,
+                up_w,
+                up_s,
+                down_w,
+                down_s,
+            })
+        } else if self
+            .checkpoint
+            .get(&format!("{prefix}.experts.0.gate_proj.weight_scale_2"))
+            .is_some()
+        {
+            let (gate_w, gate_s, gate_s2) =
+                self.stack_nvfp4_proj(prefix, "gate_proj", ne, inter, h)?;
+            let (up_w, up_s, up_s2) = self.stack_nvfp4_proj(prefix, "up_proj", ne, inter, h)?;
+            if self
+                .checkpoint
+                .get(&format!("{prefix}.experts.0.down_proj.weight_scale_inv"))
+                .is_some()
+            {
+                let (down_w, down_s) =
+                    self.stack_fp8_b128_proj(prefix, "down_proj", ne, h, inter)?;
+                Ok(Qwen4RoutedExperts::Nvfp4GateUpFp8Down {
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                })
+            } else {
+                let (down_w, down_s, down_s2) =
+                    self.stack_nvfp4_proj(prefix, "down_proj", ne, h, inter)?;
+                Ok(Qwen4RoutedExperts::Nvfp4 {
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    down_s2,
+                })
+            }
+        } else {
+            bail!("unrecognized routed MoE expert format under {prefix}.experts");
+        }
+    }
+
     fn load_moe(&self, prefix: &str, cfg: &Qwen4Config) -> anyhow::Result<Qwen4MoeWeights> {
         let h = cfg.hidden_size;
         let inter = cfg.moe_intermediate_size;
@@ -1068,59 +1171,7 @@ impl Loader<'_> {
         );
         let shared_expert_gate =
             self.bf16(&format!("{prefix}.shared_expert_gate.weight"), &[1, h])?;
-
-        let routed = if self
-            .checkpoint
-            .get(&format!("{prefix}.experts.gate_up_proj"))
-            .is_some()
-        {
-            let gate_up_w = self.bf16_chunked(
-                &format!("{prefix}.experts.gate_up_proj"),
-                &[ne, 2 * inter, h],
-            )?;
-            let down_w =
-                self.bf16_chunked(&format!("{prefix}.experts.down_proj"), &[ne, h, inter])?;
-            Qwen4RoutedExperts::Bf16 { gate_up_w, down_w }
-        } else if self
-            .checkpoint
-            .get(&format!("{prefix}.experts.0.gate_proj.weight_scale_inv"))
-            .is_some()
-        {
-            let (gate_w, gate_s) = self.stack_fp8_b128_proj(prefix, "gate_proj", ne, inter, h)?;
-            let (up_w, up_s) = self.stack_fp8_b128_proj(prefix, "up_proj", ne, inter, h)?;
-            let (down_w, down_s) = self.stack_fp8_b128_proj(prefix, "down_proj", ne, h, inter)?;
-            Qwen4RoutedExperts::Fp8Block128 {
-                gate_w,
-                gate_s,
-                up_w,
-                up_s,
-                down_w,
-                down_s,
-            }
-        } else if self
-            .checkpoint
-            .get(&format!("{prefix}.experts.0.gate_proj.weight_scale_2"))
-            .is_some()
-        {
-            let (gate_w, gate_s, gate_s2) =
-                self.stack_nvfp4_proj(prefix, "gate_proj", ne, inter, h)?;
-            let (up_w, up_s, up_s2) = self.stack_nvfp4_proj(prefix, "up_proj", ne, inter, h)?;
-            let (down_w, down_s, down_s2) =
-                self.stack_nvfp4_proj(prefix, "down_proj", ne, h, inter)?;
-            Qwen4RoutedExperts::Nvfp4 {
-                gate_w,
-                gate_s,
-                gate_s2,
-                up_w,
-                up_s,
-                up_s2,
-                down_w,
-                down_s,
-                down_s2,
-            }
-        } else {
-            bail!("unrecognized routed MoE expert format under {prefix}.experts");
-        };
+        let routed = self.load_routed_experts(prefix, ne, inter, h)?;
 
         Ok(Qwen4MoeWeights {
             gate,
@@ -1447,20 +1498,33 @@ impl Qwen4Weights {
     /// Precision format of this checkpoint's routed MoE experts.
     #[must_use]
     pub fn expert_format(&self) -> Qwen4ExpertFormat {
-        match self.layers.first().map(|l| &l.moe.routed) {
-            Some(Qwen4RoutedExperts::Bf16 { .. }) => Qwen4ExpertFormat::Bf16,
-            Some(Qwen4RoutedExperts::Fp8Block128 { .. }) => Qwen4ExpertFormat::Fp8Block128,
-            Some(Qwen4RoutedExperts::Nvfp4 { .. }) | None => Qwen4ExpertFormat::Nvfp4,
+        let mut seen: Option<Qwen4ExpertFormat> = None;
+        for layer in &self.layers {
+            let fmt = match &layer.moe.routed {
+                Qwen4RoutedExperts::Bf16 { .. } => Qwen4ExpertFormat::Bf16,
+                Qwen4RoutedExperts::Fp8Block128 { .. } => Qwen4ExpertFormat::Fp8Block128,
+                Qwen4RoutedExperts::Nvfp4 { .. } => Qwen4ExpertFormat::Nvfp4,
+                Qwen4RoutedExperts::Nvfp4GateUpFp8Down { .. } => return Qwen4ExpertFormat::Mixed,
+            };
+            if let Some(prev) = seen {
+                if prev != fmt {
+                    return Qwen4ExpertFormat::Mixed;
+                }
+            } else {
+                seen = Some(fmt);
+            }
         }
+        seen.unwrap_or(Qwen4ExpertFormat::Nvfp4)
     }
 
-    /// Human-readable checkpoint format label (`"BF16"`, `"FP8-b128"`, or `"NVFP4"`).
+    /// Human-readable checkpoint format label (`"BF16"`, `"FP8-b128"`, `"NVFP4"`, or `"NVFP4+FP8"`).
     #[must_use]
     pub fn format_label(&self) -> &'static str {
         match self.expert_format() {
             Qwen4ExpertFormat::Bf16 => "BF16",
             Qwen4ExpertFormat::Fp8Block128 => "FP8-b128",
             Qwen4ExpertFormat::Nvfp4 => "NVFP4",
+            Qwen4ExpertFormat::Mixed => "NVFP4+FP8",
         }
     }
 
