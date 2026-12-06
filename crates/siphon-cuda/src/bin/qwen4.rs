@@ -235,12 +235,21 @@ mod linux {
         let t0 = Instant::now();
         let checkpoint = Checkpoint::open(&model_dir)?;
         let mut weights = Qwen4Weights::load(&checkpoint, &config, gpu.stream())?;
-        let ops = if fp8_dense || use_mtp {
+        let mut dflash_weights = if let Some(dir) = &dflash_dir {
+            Some(Qwen4Dflash2Weights::load(dir, &config, gpu.stream())?)
+        } else {
+            None
+        };
+        let is_dmtp = dflash_weights
+            .as_ref()
+            .is_some_and(Qwen4Dflash2Weights::is_dmtp);
+        let load_mtp = use_mtp || is_dmtp;
+        let ops = if fp8_dense || load_mtp {
             Some(Qwen4Ops::load(gpu.context())?)
         } else {
             None
         };
-        if use_mtp {
+        if load_mtp {
             let loaded = weights.load_mtp(
                 &checkpoint,
                 &config,
@@ -249,11 +258,6 @@ mod linux {
             )?;
             ensure!(loaded, "checkpoint does not contain bundled MTP weights");
         }
-        let mut dflash_weights = if let Some(dir) = &dflash_dir {
-            Some(Qwen4Dflash2Weights::load(dir, &config, gpu.stream())?)
-        } else {
-            None
-        };
         if fp8_dense {
             let ops_ref = ops.as_ref().expect("ops loaded");
             weights.quantize_fp8_decode(&config, ops_ref, gpu.stream())?;
@@ -266,7 +270,13 @@ mod linux {
         let format_label = weights.format_label();
         let resolved_dflash_causal = dflash_causal
             .unwrap_or_else(|| dflash_weights.as_ref().is_some_and(|dfw| dfw.is_causal));
-        let draft_tag = if dflash_weights.is_some() {
+        let draft_tag = if is_dmtp {
+            if resolved_dflash_causal {
+                "+DMTP(causal)"
+            } else {
+                "+DMTP"
+            }
+        } else if dflash_weights.is_some() {
             if resolved_dflash_causal {
                 "+DFlash2(causal)"
             } else {

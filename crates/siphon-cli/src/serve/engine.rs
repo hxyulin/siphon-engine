@@ -904,13 +904,22 @@ mod cuda {
         let dflash_dir = (!options.fallback)
             .then_some(options.drafter.as_deref())
             .flatten();
+        let mut dflash_weights = if let Some(dir) = dflash_dir {
+            Some(Qwen4Dflash2Weights::load(dir, &config, gpu.stream())?)
+        } else {
+            None
+        };
+        let is_dmtp = dflash_weights
+            .as_ref()
+            .is_some_and(siphon_cuda::qwen4::Qwen4Dflash2Weights::is_dmtp);
         // Dense FP8 quantizes weights in-place (dropping BF16 immediately for -2.37 GiB VRAM),
         // uses FP8 LinearRows / native FP8 Tensor Cores, and preserves DFlash 2 acceptance/PPL.
         let use_fp8 = formats(options)?.0 == WeightFormat::Fp8;
-        let want_mtp = !options.fallback
-            && dflash_dir.is_none()
-            && !options.draft.eq_ignore_ascii_case("off")
-            && !options.draft.eq_ignore_ascii_case("none");
+        let want_mtp = is_dmtp
+            || (!options.fallback
+                && dflash_dir.is_none()
+                && !options.draft.eq_ignore_ascii_case("off")
+                && !options.draft.eq_ignore_ascii_case("none"));
         let ops = if use_fp8 || want_mtp {
             Some(siphon_cuda::ops::qwen4::Qwen4Ops::load(gpu.context())?)
         } else {
@@ -925,11 +934,6 @@ mod cuda {
             )?
         } else {
             false
-        };
-        let mut dflash_weights = if let Some(dir) = dflash_dir {
-            Some(Qwen4Dflash2Weights::load(dir, &config, gpu.stream())?)
-        } else {
-            None
         };
         if use_fp8 {
             let ops_ref = ops.as_ref().expect("ops loaded");
