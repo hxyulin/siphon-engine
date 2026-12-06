@@ -7429,6 +7429,20 @@ impl Qwen4Model {
                                 rows,
                             )?;
                         } else {
+                            // Keep an unbroken PDL chain `hc_up_mix -> linear_fp8_k2048 (qkv+z)`
+                            // on `self.stream`, then fork tiny 8-CTA `a/b` (`256 KB`) onto
+                            // `aux_stream` to overlap with `gdn_conv1d_silu_batch` (`mixed` stays
+                            // live until the next `run_hc_inner`).
+                            self.linear.run(
+                                &self.stream,
+                                &self.ops,
+                                &mut [
+                                    DenseProj::new(&gdn.in_proj_qkv, &x, &mut qkv_out),
+                                    DenseProj::new(&gdn.in_proj_z, &x, &mut z_out),
+                                ],
+                                rows,
+                                &mut self.fp8_scratch,
+                            )?;
                             if h == 2048 {
                                 self.fork_event.record(&self.stream)?;
                                 self.aux_stream.wait(&self.fork_event)?;
@@ -7445,18 +7459,7 @@ impl Qwen4Model {
                                 )?;
                                 self.join_event.record(&self.aux_stream)?;
                                 gdn_ab_forked = true;
-                            }
-                            self.linear.run(
-                                &self.stream,
-                                &self.ops,
-                                &mut [
-                                    DenseProj::new(&gdn.in_proj_qkv, &x, &mut qkv_out),
-                                    DenseProj::new(&gdn.in_proj_z, &x, &mut z_out),
-                                ],
-                                rows,
-                                &mut self.fp8_scratch,
-                            )?;
-                            if !gdn_ab_forked {
+                            } else {
                                 self.linear.gemm_bf16(
                                     &self.stream,
                                     &mut [
@@ -7818,8 +7821,47 @@ impl Qwen4Model {
                 ) && h == 2048
                     && s_inter == 512
                 {
+                    // Run critical-path router logits first with full GPU bandwidth (no contention
+                    // from 128-CTA shared expert), then fork shared gate+up+down on `aux_stream`
+                    // to overlap with `moe_router_dedup_256` + `experts_gate_up` + `experts_down`.
+                    self.ops.small_bf16_k2048_rows(
+                        &self.stream,
+                        &moe.gate,
+                        &moe.shared_expert_gate,
+                        &x,
+                        &mut router_out,
+                        &mut scalar_gate_out,
+                        rows,
+                        cfg.num_experts,
+                        1,
+                    )?;
                     self.fork_event.record(&self.stream)?;
                     self.aux_stream.wait(&self.fork_event)?;
+                    if use_nvfp4_dedup {
+                        self.ops.moe_router_dedup_256(
+                            &self.stream,
+                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                            &mut self.scratch.topk_ids,
+                            &mut self.scratch.topk_weights,
+                            &mut self.scratch.moe_dedup_meta,
+                            &mut self.scratch.moe_dedup_count,
+                            rows,
+                            cfg.norm_topk_prob,
+                        )?;
+                    } else {
+                        self.ops.moe_router(
+                            &self.stream,
+                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
+                            &mut self.scratch.topk_ids,
+                            &mut self.scratch.topk_weights,
+                            rows,
+                            cfg.num_experts,
+                            cfg.num_experts_per_tok,
+                            cfg.norm_topk_prob,
+                        )?;
+                    }
+                    did_router = true;
+
                     {
                         let mut sh_act = self.scratch.shared_act.slice_mut(..rows * s_inter);
                         self.ops.shared_gate_up_swiglu_fp8_rows(
@@ -7854,42 +7896,6 @@ impl Qwen4Model {
                     self.join_event.record(&self.aux_stream)?;
                     shared_forked = true;
                     fused_shared_swiglu = true;
-
-                    self.ops.small_bf16_k2048_rows(
-                        &self.stream,
-                        &moe.gate,
-                        &moe.shared_expert_gate,
-                        &x,
-                        &mut router_out,
-                        &mut scalar_gate_out,
-                        rows,
-                        cfg.num_experts,
-                        1,
-                    )?;
-                    if use_nvfp4_dedup {
-                        self.ops.moe_router_dedup_256(
-                            &self.stream,
-                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
-                            &mut self.scratch.topk_ids,
-                            &mut self.scratch.topk_weights,
-                            &mut self.scratch.moe_dedup_meta,
-                            &mut self.scratch.moe_dedup_count,
-                            rows,
-                            cfg.norm_topk_prob,
-                        )?;
-                    } else {
-                        self.ops.moe_router(
-                            &self.stream,
-                            &self.scratch.router_logits.slice(..rows * cfg.num_experts),
-                            &mut self.scratch.topk_ids,
-                            &mut self.scratch.topk_weights,
-                            rows,
-                            cfg.num_experts,
-                            cfg.num_experts_per_tok,
-                            cfg.norm_topk_prob,
-                        )?;
-                    }
-                    did_router = true;
                 } else {
                     if h == 2048 {
                         self.ops.small_bf16_k2048_rows(

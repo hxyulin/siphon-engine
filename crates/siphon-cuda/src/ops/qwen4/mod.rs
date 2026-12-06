@@ -255,10 +255,13 @@ pub struct Qwen4Ops {
     shared_gate_up_swiglu_fp8_rows: CudaFunction,
     shared_gate_up_swiglu_fp8_rows16: CudaFunction,
     linear_fp8_k512_warp_rows: CudaFunction,
+    linear_fp8_k512_warp_rows_b8: CudaFunction,
     linear_fp8_k512_warp_rows16: CudaFunction,
     linear_fp8_k2048_warp_rows: CudaFunction,
+    linear_fp8_k2048_warp_rows_b8: CudaFunction,
     linear_fp8_k2048_warp_rows16: CudaFunction,
     linear_fp8_k4096_warp_rows: CudaFunction,
+    linear_fp8_k4096_warp_rows_b8: CudaFunction,
     linear_fp8_k4096_warp_rows16: CudaFunction,
     swiglu: CudaFunction,
     experts_gate_up_decode: CudaFunction,
@@ -437,10 +440,13 @@ impl Qwen4Ops {
             shared_gate_up_swiglu_fp8_rows: get("qwen4_shared_gate_up_swiglu_fp8_rows")?,
             shared_gate_up_swiglu_fp8_rows16: get("qwen4_shared_gate_up_swiglu_fp8_rows16")?,
             linear_fp8_k512_warp_rows: get("qwen4_linear_fp8_k512_warp_rows")?,
+            linear_fp8_k512_warp_rows_b8: get("qwen4_linear_fp8_k512_warp_rows_b8")?,
             linear_fp8_k512_warp_rows16: get("qwen4_linear_fp8_k512_warp_rows16")?,
             linear_fp8_k2048_warp_rows: get("qwen4_linear_fp8_k2048_warp_rows")?,
+            linear_fp8_k2048_warp_rows_b8: get("qwen4_linear_fp8_k2048_warp_rows_b8")?,
             linear_fp8_k2048_warp_rows16: get("qwen4_linear_fp8_k2048_warp_rows16")?,
             linear_fp8_k4096_warp_rows: get("qwen4_linear_fp8_k4096_warp_rows")?,
+            linear_fp8_k4096_warp_rows_b8: get("qwen4_linear_fp8_k4096_warp_rows_b8")?,
             linear_fp8_k4096_warp_rows16: get("qwen4_linear_fp8_k4096_warp_rows16")?,
             swiglu: get("qwen4_swiglu")?,
             experts_gate_up_decode: get("qwen4_experts_gate_up_nvfp4_decode")?,
@@ -750,6 +756,10 @@ impl Qwen4Ops {
         clippy::too_many_arguments,
         reason = "mirrors the fused two-stage HC CUDA kernel signatures"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches fused HC down/reduce/up CUDA kernels across rows<=8 and rows>8 paths"
+    )]
     pub fn hc_fp8_fused_rows(
         &self,
         stream: &Arc<CudaStream>,
@@ -801,8 +811,13 @@ impl Qwen4Ops {
 
         let rows_i = i32::try_from(rows)?;
         let stride_i = i32::try_from(stride)?;
+        let (down_fn, down_tiles) = if rows <= 8 {
+            (&self.hc_down_splitk_fp8_rows, 32u32)
+        } else {
+            (&self.hc_down_splitk_fp8_rows16, 16u32)
+        };
         let down_cfg = LaunchConfig {
-            grid_dim: (32 + u32::from(has_inj), SPLITS as u32, 1),
+            grid_dim: (down_tiles + u32::from(has_inj), SPLITS as u32, 1),
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -814,11 +829,6 @@ impl Qwen4Ops {
             .ptr_mut(partials, stream)
             .i32(rows_i)
             .i32(stride_i);
-        let down_fn = if rows <= 8 {
-            &self.hc_down_splitk_fp8_rows
-        } else {
-            &self.hc_down_splitk_fp8_rows16
-        };
         // SAFETY: buffer shapes validated above; only read-only weights are preloaded before `pdl_wait()`.
         unsafe {
             down_args.launch_pdl(stream, down_fn, down_cfg)?;
@@ -854,21 +864,25 @@ impl Qwen4Ops {
             shared_mem_bytes: 0,
         };
         let mut up_args = KernelArgs::default();
-        up_args
-            .ptr(&up_q, stream)
-            .ptr(&up_s, stream)
-            .ptr(&down_s, stream)
-            .ptr(partials, stream)
-            .u64(pre_down_ptr)
-            .ptr(&hn, stream)
-            .ptr_mut(&mut mixed, stream)
-            .u64(inj_out_ptr)
-            .i32(rows_i)
-            .i32(stride_i);
-        let up_fn = if rows <= 8 {
-            &self.hc_up_mix_fp8_rows
-        } else {
+        up_args.ptr(&up_q, stream).ptr(&up_s, stream);
+        let up_fn = if rows > 8 {
+            up_args
+                .ptr(pre_down_buf, stream)
+                .ptr(&hn, stream)
+                .ptr_mut(&mut mixed, stream)
+                .i32(rows_i);
             &self.hc_up_mix_fp8_rows16
+        } else {
+            up_args
+                .ptr(&down_s, stream)
+                .ptr(partials, stream)
+                .u64(pre_down_ptr)
+                .ptr(&hn, stream)
+                .ptr_mut(&mut mixed, stream)
+                .u64(inj_out_ptr)
+                .i32(rows_i)
+                .i32(stride_i);
+            &self.hc_up_mix_fp8_rows
         };
         // SAFETY: buffer shapes validated above; only read-only weights/scales are preloaded before `pdl_wait()`.
         unsafe {
@@ -2694,9 +2708,10 @@ impl Qwen4Ops {
         ensure!(dedup_meta.len() >= rows * 8 * 3 && !dedup_count.is_empty());
         let rows_i = i32::try_from(rows)?;
         let norm_i = i32::from(norm_topk);
+        let block_threads = u32::try_from(rows.max(8) * 32)?;
         let cfg = LaunchConfig {
             grid_dim: (1, 1, 1),
-            block_dim: (BLOCK_256, 1, 1),
+            block_dim: (block_threads, 1, 1),
             shared_mem_bytes: 0,
         };
         let mut args = KernelArgs::default();
@@ -4170,6 +4185,11 @@ impl Qwen4Ops {
         let mut out1 = out1.view_mut();
         ensure!(w0.len() >= n0 * 2048 && w1.len() >= n1 * 2048 && x.len() >= rows * 2048);
         ensure!(out0.len() >= rows * n0 && out1.len() >= rows * n1);
+        let func = if rows <= 8 {
+            &self.small_bf16_k2048_rows
+        } else {
+            &self.small_bf16_k2048_rows16
+        };
         let cfg = LaunchConfig {
             grid_dim: (u32::try_from((n0 + n1).div_ceil(8))?, 1, 1),
             block_dim: (BLOCK_256, 1, 1),
@@ -4184,11 +4204,6 @@ impl Qwen4Ops {
             .i32(i32::try_from(rows)?)
             .i32(i32::try_from(n0)?)
             .i32(i32::try_from(n1)?);
-        let func = if rows <= 8 {
-            &self.small_bf16_k2048_rows
-        } else {
-            &self.small_bf16_k2048_rows16
-        };
         // SAFETY: buffer shapes validated above; kernel preloads read-only weights before `pdl_wait()`.
         unsafe {
             args.launch_pdl(stream, func, cfg)?;
@@ -4275,14 +4290,16 @@ impl Qwen4Ops {
             (1..=16).contains(&rows) && (1..=4).contains(&segs.len()),
             "linear_fp8_warp_rows requires 1..=16 rows and 1..=4 segments"
         );
-        let wide = rows > 8;
-        let (func, block_dim, tile_rows) = match (k, wide) {
-            (512, false) => (&self.linear_fp8_k512_warp_rows, 64u32, 8usize),
-            (512, true) => (&self.linear_fp8_k512_warp_rows16, 64u32, 8usize),
-            (2048, false) => (&self.linear_fp8_k2048_warp_rows, 64u32, 16usize),
-            (2048, true) => (&self.linear_fp8_k2048_warp_rows16, 64u32, 16usize),
-            (4096, false) => (&self.linear_fp8_k4096_warp_rows, BLOCK_128, 8usize),
-            (4096, true) => (&self.linear_fp8_k4096_warp_rows16, BLOCK_128, 8usize),
+        let (func, block_dim, tile_rows) = match (k, rows) {
+            (512, 1) => (&self.linear_fp8_k512_warp_rows, 64u32, 8usize),
+            (512, 2..=8) => (&self.linear_fp8_k512_warp_rows_b8, 64u32, 16usize),
+            (512, 9..=16) => (&self.linear_fp8_k512_warp_rows16, BLOCK_128, 16usize),
+            (2048, 1) => (&self.linear_fp8_k2048_warp_rows, 64u32, 16usize),
+            (2048, 2..=8) => (&self.linear_fp8_k2048_warp_rows_b8, 64u32, 32usize),
+            (2048, 9..=16) => (&self.linear_fp8_k2048_warp_rows16, BLOCK_128, 32usize),
+            (4096, 1) => (&self.linear_fp8_k4096_warp_rows, BLOCK_128, 8usize),
+            (4096, 2..=8) => (&self.linear_fp8_k4096_warp_rows_b8, BLOCK_128, 16usize),
+            (4096, 9..=16) => (&self.linear_fp8_k4096_warp_rows16, BLOCK_256, 16usize),
             _ => anyhow::bail!("linear_fp8_warp_rows unsupported k={k}"),
         };
         let total_n: usize = segs.iter().map(|s| s.3).sum();
