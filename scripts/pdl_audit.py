@@ -68,11 +68,19 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     "qwen4_hc_down_reduce_silu": {"down_s"},
     "qwen4_hc_up_mix_fp8_rows": {"up_q", "up_s", "down_s"},
     "qwen4_hc_up_mix_fp8_rows16": {"up_q", "up_s"},
+    "qwen4_hc_down_splitk_nvfp4_rows": {"down_w", "down_s", "inject_w"},
+    "qwen4_hc_down_splitk_nvfp4_rows16": {"down_w", "down_s", "inject_w"},
+    "qwen4_hc_up_mix_nvfp4_rows": {"up_w", "up_s", "up_s2", "down_s2"},
+    "qwen4_hc_up_mix_nvfp4_rows16": {"up_w", "up_s", "up_s2"},
     "qwen4_hc_inject_rms_norm_1p": {"norm_w"},
     "qwen4_gdn_conv1d_silu": {"weight"},
     "qwen4_gdn_conv1d_silu_batch": {"weight", "conv_ptrs", "slot_ids"},
     "qwen4_gdn_recurrence": {"a_log", "dt_bias"},
+    "qwen4_gdn_recurrence_fp16": {"a_log", "dt_bias"},
+    "qwen4_gdn_recurrence_bf16": {"a_log", "dt_bias"},
     "qwen4_gdn_recurrence_batch": {"a_log", "dt_bias", "state_ptrs", "slot_ids"},
+    "qwen4_gdn_recurrence_batch_fp16": {"a_log", "dt_bias", "state_ptrs", "slot_ids"},
+    "qwen4_gdn_recurrence_batch_bf16": {"a_log", "dt_bias", "state_ptrs", "slot_ids"},
     "qwen4_rms_norm_gated": {"weight"},
     "qwen4_qsa_prep_kv_fp8": {"q_norm_w", "k_norm_w"},
     "qwen4_qsa_indexer_prep_q": {"q_ln_w"},
@@ -84,6 +92,12 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     "qwen4_small_bf16_k2048_rows16": {"w0", "w1"},
     "qwen4_shared_gate_up_swiglu_fp8_rows": {"gate_q", "gate_s", "up_q", "up_s"},
     "qwen4_shared_gate_up_swiglu_fp8_rows16": {"gate_q", "gate_s", "up_q", "up_s"},
+    "qwen4_shared_gate_up_swiglu_nvfp4_rows": {
+        "gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2",
+    },
+    "qwen4_shared_gate_up_swiglu_nvfp4_rows16": {
+        "gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2",
+    },
     "qwen4_linear_fp8_k512_warp_rows": {"w0", "s0", "w1", "s1", "w2", "s2", "w3", "s3"},
     "qwen4_linear_fp8_k512_warp_rows_b8": {"w0", "s0", "w1", "s1", "w2", "s2", "w3", "s3"},
     "qwen4_linear_fp8_k512_warp_rows16": {"w0", "s0", "w1", "s1", "w2", "s2", "w3", "s3"},
@@ -93,6 +107,18 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     "qwen4_linear_fp8_k4096_warp_rows": {"w0", "s0", "w1", "s1", "w2", "s2", "w3", "s3"},
     "qwen4_linear_fp8_k4096_warp_rows_b8": {"w0", "s0", "w1", "s1", "w2", "s2", "w3", "s3"},
     "qwen4_linear_fp8_k4096_warp_rows16": {"w0", "s0", "w1", "s1", "w2", "s2", "w3", "s3"},
+    **{
+        f"qwen4_linear_nvfp4_{name}": {
+            "w0", "s0", "s2_0", "w1", "s1", "s2_1", "w2", "s2", "s2_2", "w3", "s3", "s2_3",
+        }
+        for name in (
+            "k256_rows", "k256_rows16",
+            "k512_rows", "k512_rows16",
+            "k2048_rows", "k2048_rows16",
+            "k4096_rows", "k4096_rows16",
+            "k8192_rows16",
+        )
+    },
     "qwen4_experts_gate_up_nvfp4_decode": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
     # `topk_ids`/`topk_weights` are written by `moe_router_256`, which completes strictly before
     # `experts_gate_up_nvfp4_decode`'s `pdl_wait() -> pdl_trigger()` launches `down_combine`.

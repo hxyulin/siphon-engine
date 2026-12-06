@@ -1055,6 +1055,7 @@ mod cuda {
             model.reset()?;
             let tok = model.prefill(&[1, 2])?;
             let _ = model.spec_step(tok, DEFAULT_QWEN4_DRAFT, ModelSampling::GREEDY)?;
+            model.warmup_mtp_graphs(DEFAULT_QWEN4_DRAFT, ModelSampling::GREEDY)?;
         }
         model.reset()?;
         let after = gpu.memory()?;

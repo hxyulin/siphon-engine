@@ -244,6 +244,15 @@ pub enum Qwen4DensePrecision {
     /// (`ple.{key,value}_proj` and QSA `k_proj`, `v_proj`, `idx_qk_proj`, ~36 MiB extra VRAM)
     /// in BF16.
     Fp8KeepSensitive,
+    /// Tier A (Safe): Quantize large attention & shared-expert dense projections
+    /// (`GDN in_proj_qkv/z/out_proj`, `QSA q/k/v/o_proj`, `shared_expert gate/up/down`) to
+    /// per-row Four-Over-Six NVFP4 while keeping `HC input_mix_down/up`, `PLE`, and QSA
+    /// `idx_qk_proj` in per-row FP8 (and `moe.gate`, `gdn a/b`, `shared_expert_gate`,
+    /// `block_inject` in BF16).
+    Nvfp4,
+    /// Tier B (Aggressive): Tier A plus Four-Over-Six NVFP4 on all hyper-connection
+    /// `input_mix_down/up` projections (including `final_hc`).
+    Nvfp4All,
 }
 
 /// Precision format of routed MoE expert weights in a Qwen 4 checkpoint.
@@ -1552,10 +1561,18 @@ impl Qwen4Weights {
         }
     }
 
-    /// Whether dense projections have been quantized to per-row FP8.
+    /// Whether dense projections have been quantized to per-row FP8 (or mixed NVFP4 + FP8).
     #[must_use]
     pub const fn has_fp8_dense(&self) -> bool {
-        self.final_hc.input_mix_down.is_fp8()
+        self.final_hc.input_mix_down.is_fp8() || self.final_hc.input_mix_down.is_nvfp4()
+    }
+
+    /// Whether dense attention/shared-expert projections have been quantized to Four-Over-Six NVFP4.
+    #[must_use]
+    pub fn has_nvfp4_dense(&self) -> bool {
+        self.layers
+            .first()
+            .is_some_and(|l| l.moe.shared_gate_proj.is_nvfp4())
     }
 
     /// Whether `lm_head` has been quantized to Four-Over-Six NVFP4.
@@ -1619,9 +1636,8 @@ impl Qwen4Weights {
         dense_precision: Qwen4DensePrecision,
         lm_head_precision: Qwen4LmHeadPrecision,
     ) -> anyhow::Result<Self> {
-        let fp8_dense = dense_precision != Qwen4DensePrecision::Bf16;
-        let keep_sensitive_bf16 = dense_precision == Qwen4DensePrecision::Fp8KeepSensitive;
-        let needs_ops = fp8_dense || lm_head_precision != Qwen4LmHeadPrecision::Bf16;
+        let quantize_dense = dense_precision != Qwen4DensePrecision::Bf16;
+        let needs_ops = quantize_dense || lm_head_precision != Qwen4LmHeadPrecision::Bf16;
         if needs_ops {
             ensure!(
                 ops.is_some(),
@@ -1646,8 +1662,16 @@ impl Qwen4Weights {
             config.hidden_size,
         );
         if let Some(ops_ref) = ops {
-            if fp8_dense {
-                Self::quantize_hc_fp8(&mut final_hc, ops_ref, stream)?;
+            match dense_precision {
+                Qwen4DensePrecision::Bf16 => {}
+                Qwen4DensePrecision::Fp8All
+                | Qwen4DensePrecision::Fp8KeepSensitive
+                | Qwen4DensePrecision::Nvfp4 => {
+                    Self::quantize_hc_fp8(&mut final_hc, ops_ref, stream)?;
+                }
+                Qwen4DensePrecision::Nvfp4All => {
+                    Self::quantize_hc_nvfp4(&mut final_hc, ops_ref, stream)?;
+                }
             }
             match lm_head_precision {
                 Qwen4LmHeadPrecision::Bf16 => {}
@@ -1682,8 +1706,22 @@ impl Qwen4Weights {
                 mlp_hc,
                 moe,
             };
-            if fp8_dense && let Some(ops_ref) = ops {
-                Self::quantize_layer_fp8(&mut lw, ops_ref, stream, keep_sensitive_bf16)?;
+            if let Some(ops_ref) = ops {
+                match dense_precision {
+                    Qwen4DensePrecision::Bf16 => {}
+                    Qwen4DensePrecision::Fp8All => {
+                        Self::quantize_layer_fp8(&mut lw, ops_ref, stream, false)?;
+                    }
+                    Qwen4DensePrecision::Fp8KeepSensitive => {
+                        Self::quantize_layer_fp8(&mut lw, ops_ref, stream, true)?;
+                    }
+                    Qwen4DensePrecision::Nvfp4 => {
+                        Self::quantize_layer_nvfp4(&mut lw, ops_ref, stream, false)?;
+                    }
+                    Qwen4DensePrecision::Nvfp4All => {
+                        Self::quantize_layer_nvfp4(&mut lw, ops_ref, stream, true)?;
+                    }
+                }
             }
             layers.push(lw);
         }
@@ -1704,6 +1742,57 @@ impl Qwen4Weights {
     ) -> anyhow::Result<()> {
         hc.input_mix_down.quantize_in_place(ops, stream)?;
         hc.input_mix_up.quantize_in_place(ops, stream)?;
+        Ok(())
+    }
+
+    fn quantize_hc_nvfp4(
+        hc: &mut HyperConnectionWeights,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+    ) -> anyhow::Result<()> {
+        hc.input_mix_down.quantize_nvfp4_in_place(ops, stream)?;
+        hc.input_mix_up.quantize_nvfp4_in_place(ops, stream)?;
+        Ok(())
+    }
+
+    fn quantize_layer_nvfp4(
+        lw: &mut Qwen4LayerWeights,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+        quantize_hc: bool,
+    ) -> anyhow::Result<()> {
+        if let Some(ple) = &mut lw.ple {
+            ple.key_proj.quantize_in_place(ops, stream)?;
+            ple.value_proj.quantize_in_place(ops, stream)?;
+        }
+        if quantize_hc {
+            Self::quantize_hc_nvfp4(&mut lw.attn_hc, ops, stream)?;
+            Self::quantize_hc_nvfp4(&mut lw.mlp_hc, ops, stream)?;
+        } else {
+            Self::quantize_hc_fp8(&mut lw.attn_hc, ops, stream)?;
+            Self::quantize_hc_fp8(&mut lw.mlp_hc, ops, stream)?;
+        }
+        match &mut lw.attn {
+            Qwen4AttnWeights::Linear(gdn) => {
+                gdn.in_proj_qkv.quantize_nvfp4_in_place(ops, stream)?;
+                gdn.in_proj_z.quantize_nvfp4_in_place(ops, stream)?;
+                gdn.out_proj.quantize_nvfp4_in_place(ops, stream)?;
+            }
+            Qwen4AttnWeights::Full(qsa) => {
+                qsa.q_proj.quantize_nvfp4_in_place(ops, stream)?;
+                qsa.k_proj.quantize_nvfp4_in_place(ops, stream)?;
+                qsa.v_proj.quantize_nvfp4_in_place(ops, stream)?;
+                qsa.o_proj.quantize_nvfp4_in_place(ops, stream)?;
+                qsa.idx_qk_proj.quantize_in_place(ops, stream)?;
+            }
+        }
+        lw.moe
+            .shared_gate_proj
+            .quantize_nvfp4_in_place(ops, stream)?;
+        lw.moe.shared_up_proj.quantize_nvfp4_in_place(ops, stream)?;
+        lw.moe
+            .shared_down_proj
+            .quantize_nvfp4_in_place(ops, stream)?;
         Ok(())
     }
 

@@ -25,9 +25,9 @@ mod linux {
         Gpu,
         ops::{qwen4::Qwen4Ops, sample::Sampling},
         qwen4::{
-            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, Qwen4Abliteration,
-            Qwen4DensePrecision, Qwen4Dflash2Weights, Qwen4KvMode, Qwen4LmHeadPrecision,
-            Qwen4Model, Qwen4Weights,
+            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, MAX_QWEN4_DRAFT,
+            Qwen4Abliteration, Qwen4DensePrecision, Qwen4Dflash2Weights, Qwen4GdnStateMode,
+            Qwen4KvMode, Qwen4LmHeadPrecision, Qwen4Model, Qwen4Weights,
         },
     };
 
@@ -59,9 +59,11 @@ mod linux {
         let Some(model_dir) = args.next().map(PathBuf::from) else {
             bail!(
                 "usage: qwen4 <model-dir> [--tokens 1,2,3 | --tokens-file <path>] [--steps 64] \
-                 [--capacity 4096] [--kv bf16|fp8|fp8-host] [--fp8-dense] \
+                 [--capacity 4096] [--kv bf16|fp8|fp8-host] [--gdn-state f32|fp16|bf16] \
+                 [--fp8-dense | --nvfp4-dense | --nvfp4-dense-all] \
                  [--keep-sensitive-bf16] [--lm-head bf16|fp8|nvfp4] [--mtp | --no-mtp] \
-                 [--mtp-steps 2] [--dflash <dir>] [--dflash-steps 7] [--dflash-causal] \
+                 [--mtp-steps 5] [--mtp-adaptive | --mtp-fixed] [--dflash <dir>] \
+                 [--dflash-steps 7] [--dflash-causal] \
                  [--abliterate <edit.safetensors>] [--abliterate-scale 1.0] \
                  [--batch <N>] [--check-batch-parity] \
                  [--check-parity] [--dump-logits <path>] [--eval-ppl] \
@@ -77,12 +79,16 @@ mod linux {
         let mut steps: usize = 32;
         let mut capacity_opt: Option<usize> = None;
         let mut kv_mode = Qwen4KvMode::Bf16;
+        let mut gdn_state_mode = Qwen4GdnStateMode::default();
         let mut dump_logits: Option<PathBuf> = None;
         let mut fp8_dense = false;
+        let mut nvfp4_dense = false;
+        let mut nvfp4_dense_all = false;
         let mut keep_sensitive_bf16 = false;
         let mut lm_head_mode: Option<String> = None;
         let mut use_mtp = false;
         let mut mtp_steps: usize = DEFAULT_QWEN4_DRAFT;
+        let mut mtp_adaptive = true;
         let mut dflash_dir: Option<PathBuf> = None;
         let mut dflash_steps: usize = DEFAULT_QWEN4_DFLASH2_DRAFT;
         let mut dflash_causal: Option<bool> = None;
@@ -138,6 +144,21 @@ mod linux {
                         }
                     };
                 }
+                "--gdn-state" => {
+                    let s = args
+                        .next()
+                        .context("--gdn-state requires f32, fp16, or bf16")?;
+                    gdn_state_mode = match s.as_str() {
+                        "f32" => Qwen4GdnStateMode::F32,
+                        "fp16" => Qwen4GdnStateMode::Fp16,
+                        "bf16" => Qwen4GdnStateMode::Bf16,
+                        other => {
+                            bail!(
+                                "unknown --gdn-state format {other:?} (expected f32, fp16, or bf16)"
+                            )
+                        }
+                    };
+                }
                 "--dump-logits" => {
                     dump_logits = Some(PathBuf::from(
                         args.next().context("--dump-logits requires a path")?,
@@ -145,6 +166,13 @@ mod linux {
                 }
                 "--fp8-dense" => {
                     fp8_dense = true;
+                }
+                "--nvfp4-dense" => {
+                    nvfp4_dense = true;
+                }
+                "--nvfp4-dense-all" => {
+                    nvfp4_dense = true;
+                    nvfp4_dense_all = true;
                 }
                 "--keep-sensitive-bf16" => {
                     fp8_dense = true;
@@ -172,6 +200,14 @@ mod linux {
                         .next()
                         .context("--mtp-steps requires a number")?
                         .parse()?;
+                }
+                "--mtp-adaptive" => {
+                    use_mtp = true;
+                    mtp_adaptive = true;
+                }
+                "--mtp-fixed" | "--no-mtp-adaptive" => {
+                    use_mtp = true;
+                    mtp_adaptive = false;
                 }
                 "--dflash" => {
                     dflash_dir = Some(PathBuf::from(
@@ -252,14 +288,15 @@ mod linux {
         let config = Qwen4Config::load(&model_dir)?;
         let t0 = Instant::now();
         let checkpoint = Checkpoint::open(&model_dir)?;
+        let quant_dense = fp8_dense || nvfp4_dense;
         let lm_head_precision = match lm_head_mode.as_deref() {
             Some("nvfp4") => Qwen4LmHeadPrecision::Nvfp4,
             Some("fp8") => Qwen4LmHeadPrecision::Fp8,
             Some("bf16") => Qwen4LmHeadPrecision::Bf16,
-            _ if fp8_dense => Qwen4LmHeadPrecision::Fp8,
+            _ if quant_dense => Qwen4LmHeadPrecision::Fp8,
             _ => Qwen4LmHeadPrecision::Bf16,
         };
-        let need_ops_for_load = fp8_dense
+        let need_ops_for_load = quant_dense
             || lm_head_precision != Qwen4LmHeadPrecision::Bf16
             || use_mtp
             || dflash_dir.is_some();
@@ -268,12 +305,23 @@ mod linux {
         } else {
             None
         };
-        let dense_precision = if !fp8_dense {
+        let dense_precision = if nvfp4_dense_all {
+            Qwen4DensePrecision::Nvfp4All
+        } else if nvfp4_dense {
+            Qwen4DensePrecision::Nvfp4
+        } else if !fp8_dense {
             Qwen4DensePrecision::Bf16
         } else if keep_sensitive_bf16 {
             Qwen4DensePrecision::Fp8KeepSensitive
         } else {
             Qwen4DensePrecision::Fp8All
+        };
+        let dense_tag = match dense_precision {
+            Qwen4DensePrecision::Bf16 => "",
+            Qwen4DensePrecision::Fp8All => "+fp8-dense",
+            Qwen4DensePrecision::Fp8KeepSensitive => "+fp8-dense-safe",
+            Qwen4DensePrecision::Nvfp4 => "+nvfp4-dense",
+            Qwen4DensePrecision::Nvfp4All => "+nvfp4-dense-all",
         };
         let mut weights = Qwen4Weights::load_with_options(
             &checkpoint,
@@ -301,7 +349,7 @@ mod linux {
             )?;
             ensure!(loaded, "checkpoint does not contain bundled MTP weights");
         }
-        if fp8_dense {
+        if quant_dense {
             let ops_ref = ops.as_ref().expect("ops loaded");
             if load_mtp {
                 weights.quantize_mtp_fp8_decode(ops_ref, gpu.stream())?;
@@ -346,8 +394,7 @@ mod linux {
         };
         let mem = gpu.memory()?;
         eprintln!(
-            "loaded Qwen4-35B-A3B [{format_label}{}{lm_head_tag}{draft_tag}] in {load_s:.2}s | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
-            if fp8_dense { "+fp8-dense" } else { "" },
+            "loaded Qwen4-35B-A3B [{format_label}{dense_tag}{lm_head_tag}{draft_tag}] in {load_s:.2}s | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
             mem.free as f64 / (1024.0 * 1024.0 * 1024.0),
             mem.total as f64 / (1024.0 * 1024.0 * 1024.0),
             mem.pool_used as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -363,7 +410,11 @@ mod linux {
         } else {
             None
         };
-        let mut model = Qwen4Model::new_with_kv(&gpu, config, weights, capacity, kv_mode)?;
+        let mut model =
+            Qwen4Model::new_with_options(&gpu, config, weights, capacity, kv_mode, gdn_state_mode)?;
+        if use_mtp {
+            model.set_mtp_adaptive(mtp_adaptive);
+        }
         if let Some(dfw) = dflash_weights {
             model.attach_dflash2(&gpu, dfw, resolved_dflash_causal)?;
         }
@@ -376,8 +427,9 @@ mod linux {
         }
         let mem2 = gpu.memory()?;
         eprintln!(
-            "allocated model state (cap={capacity}, kv={}) | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
+            "allocated model state (cap={capacity}, kv={}, gdn={}) | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
             kv_mode.label(),
+            gdn_state_mode.label(),
             mem2.free as f64 / (1024.0 * 1024.0 * 1024.0),
             mem2.total as f64 / (1024.0 * 1024.0 * 1024.0),
             mem2.pool_used as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -394,9 +446,9 @@ mod linux {
             let tok_per_s = (res.num_positions as f64) / (eval_ms * 1e-3);
 
             eprintln!(
-                "eval [{format_label}{}]: {} positions in {eval_ms:.2} ms ({tok_per_s:.1} tok/s) | \
+                "eval [{format_label}{dense_tag} gdn={}]: {} positions in {eval_ms:.2} ms ({tok_per_s:.1} tok/s) | \
                  NLL={:.6} PPL={:.6} H={:.6} top1_acc={:.2}%",
-                if fp8_dense { "+fp8-dense" } else { "" },
+                gdn_state_mode.label(),
                 res.num_positions,
                 res.mean_nll,
                 res.ppl,
@@ -444,6 +496,9 @@ mod linux {
                 "model_dir": model_dir.display().to_string(),
                 "format": format_label,
                 "fp8_dense": fp8_dense,
+                "nvfp4_dense": nvfp4_dense,
+                "nvfp4_dense_all": nvfp4_dense_all,
+                "gdn_state": gdn_state_mode.label(),
                 "lm_head": lm_head_label,
                 "tokens": prompt.len(),
                 "num_positions": res.num_positions,
@@ -517,8 +572,8 @@ mod linux {
             }
             eprintln!("GREEDY PARITY OK: 100% bit-exact match across all {steps} tokens!");
 
-            // Also verify coupled Gumbel-max sampling parity when DFlash 2 is active.
-            if check_dflash {
+            // Also verify coupled Gumbel-max sampling parity for both DFlash 2 and bundled MTP.
+            {
                 let sample_steps = steps.min(32);
                 let sampling = Sampling::new(0.7, 20, 0.95, 0.0, 42)?;
                 model.reset()?;
@@ -537,7 +592,11 @@ mod linux {
                 let mut s_accepted = 0usize;
                 let mut s_rounds = 0usize;
                 while spec_s.len() < sample_steps {
-                    let res = model.spec_step_dflash2(tok, draft_k, sampling)?;
+                    let res = if check_dflash {
+                        model.spec_step_dflash2(tok, draft_k, sampling)?
+                    } else {
+                        model.spec_step(tok, draft_k, sampling)?
+                    };
                     s_drafted += res.drafted;
                     s_accepted += res.accepted;
                     s_rounds += 1;
@@ -547,13 +606,13 @@ mod linux {
                 spec_s.truncate(sample_steps);
                 let smismatch = plain_s.iter().zip(spec_s.iter()).position(|(a, b)| a != b);
                 eprintln!(
-                    "DFlash2 coupled-sampling parity ({sample_steps} tokens, K={draft_k}, T=0.7): rounds={s_rounds}, accepted={s_accepted}/{s_drafted} ({:.1}%), tok/round={:.2}",
+                    "{kind} coupled-sampling parity ({sample_steps} tokens, K={draft_k}, T=0.7): rounds={s_rounds}, accepted={s_accepted}/{s_drafted} ({:.1}%), tok/round={:.2}",
                     100.0 * (s_accepted as f64) / (s_drafted.max(1) as f64),
                     ((sample_steps - 1) as f64) / (s_rounds.max(1) as f64),
                 );
                 if let Some(pos) = smismatch {
                     bail!(
-                        "DFlash2 coupled-sampling mismatch at token {pos}: plain={} vs spec={}\nplain={:?}\nspec={:?}",
+                        "{kind} coupled-sampling mismatch at token {pos}: plain={} vs spec={}\nplain={:?}\nspec={:?}",
                         plain_s[pos],
                         spec_s[pos],
                         &plain_s[..plain_s.len().min(pos + 8)],
@@ -724,7 +783,10 @@ mod linux {
             }
             generated.truncate(steps);
         } else if use_mtp {
-            // Warmup 1 speculative round (captures MTP draft & target verify CUDA graphs).
+            // Pre-capture draft, verify (all adaptive widths), commit, and fused MTP CUDA graphs
+            // before timing so dynamic-K width changes never stall inside the timed decode loop.
+            model.warmup_mtp_graphs(mtp_steps, Sampling::GREEDY)?;
+            // Warmup 1 speculative round (primes fused pending T1 and online GPU timing model).
             if generated.len() < steps {
                 let res = model.spec_step(next, mtp_steps, Sampling::GREEDY)?;
                 next = *res.tokens.last().expect("non-empty spec tokens");
@@ -735,10 +797,12 @@ mod linux {
             let mut total_drafted = 0usize;
             let mut total_accepted = 0usize;
             let mut rounds = 0usize;
+            let mut k_hist = [0usize; MAX_QWEN4_DRAFT + 1];
             while generated.len() < steps {
                 let res = model.spec_step(next, mtp_steps, Sampling::GREEDY)?;
                 total_drafted += res.drafted;
                 total_accepted += res.accepted;
+                k_hist[res.drafted.min(MAX_QWEN4_DRAFT)] += 1;
                 rounds += 1;
                 next = *res.tokens.last().expect("non-empty spec tokens");
                 generated.extend_from_slice(&res.tokens);
@@ -746,14 +810,35 @@ mod linux {
             let dec_s = t_dec.elapsed().as_secs_f64();
             let timed_toks = generated.len().saturating_sub(start_len);
             if timed_toks > 0 {
+                let mode_tag = if mtp_adaptive { "adaptive" } else { "fixed" };
                 eprintln!(
-                    "MTP decode (K={mtp_steps}): {timed_toks} toks in {:.2} ms ({:.1} tok/s, {:.2} ms/tok) | rounds={rounds}, accepted={total_accepted}/{total_drafted} ({:.1}%), avg={:.2} tok/round",
+                    "MTP decode (K_max={mtp_steps}, {mode_tag}): {timed_toks} toks in {:.2} ms ({:.1} tok/s, {:.2} ms/tok) | rounds={rounds}, accepted={total_accepted}/{total_drafted} ({:.1}%), avg_k={:.2}, avg={:.2} tok/round",
                     dec_s * 1e3,
                     (timed_toks as f64) / dec_s,
                     (dec_s * 1e3) / (timed_toks as f64),
                     100.0 * (total_accepted as f64) / (total_drafted.max(1) as f64),
+                    (total_drafted as f64) / (rounds.max(1) as f64),
                     (timed_toks as f64) / (rounds.max(1) as f64),
                 );
+                if mtp_adaptive && let Some(st) = model.mtp_adaptive_stats() {
+                    let hist_str = k_hist
+                        .iter()
+                        .enumerate()
+                        .take(mtp_steps.min(MAX_QWEN4_DRAFT) + 1)
+                        .filter(|&(_, &c)| c > 0)
+                        .map(|(k, &c)| format!("{k}:{c}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    eprintln!(
+                        "  MTP adaptive: k_hist=[{hist_str}] | timing(ms): dec1={:.2} v2={:.2} slope={:.2} draft={:.2} commit={:.2} | rate={:.3} tok/ms",
+                        st.t_decode_1_ms,
+                        st.t_verify_base_ms,
+                        st.t_verify_slope_ms,
+                        st.t_draft_ms,
+                        st.t_phase_c_ms,
+                        st.global_tok_per_ms,
+                    );
+                }
             }
             generated.truncate(steps);
         } else {

@@ -2,6 +2,7 @@
 
 pub mod dflash2;
 pub mod model;
+mod mtp_adaptive;
 pub mod weights;
 
 pub use dflash2::{
@@ -10,7 +11,8 @@ pub use dflash2::{
 };
 pub use model::{
     DEFAULT_QWEN4_CHUNK, DEFAULT_QWEN4_DRAFT, EvalOptions, LogprobComparison, MAX_QWEN4_BATCH,
-    MAX_QWEN4_DRAFT, MAX_QWEN4_VERIFY, Qwen4KvMode, Qwen4Model, SequenceEval, SpecStepResult,
+    MAX_QWEN4_DRAFT, MAX_QWEN4_VERIFY, MtpAdaptiveStats, Qwen4GdnStateMode, Qwen4KvMode,
+    Qwen4Model, SequenceEval, SpecStepResult,
 };
 pub use weights::{
     PleNgramTable, Qwen4Abliteration, Qwen4BasisEdit, Qwen4DensePrecision, Qwen4ExpertFormat,
