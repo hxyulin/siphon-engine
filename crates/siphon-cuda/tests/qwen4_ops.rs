@@ -4577,5 +4577,179 @@ fn lm_head_nvfp4_argmax_rows_matches_1row_and_logits() -> anyhow::Result<()> {
         );
     }
 
+    // Shortlist `(head_limit, tail_start)` argmax + confidence must match exact subset argmax over
+    // `[0..head_limit) U [tail_start..vocab)` even when the global max lies in the excluded middle.
+    let head_limit = 1024usize;
+    let tail_start = 3840usize;
+    let x_h = bf16_vec(k, &mut rng, 0.5);
+    let x_d = s.clone_htod(&x_h)?;
+    let mut logits_d = s.alloc_zeros::<bf16>(vocab)?;
+    ops.lm_head_nvfp4_rows(
+        s,
+        &w_nv_d,
+        &s_nv_d,
+        &s2_nv_d,
+        &x_d,
+        &mut logits_d,
+        1,
+        vocab,
+        k,
+    )?;
+    let logits_h: Vec<f32> = s
+        .clone_dtoh(&logits_d)?
+        .into_iter()
+        .map(bf16::to_f32)
+        .collect();
+    let (exp_id, exp_val) = logits_h
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i < head_limit || i >= tail_start)
+        .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+            if v > bv { (i, v) } else { (bi, bv) }
+        });
+    let exp_sum: f32 = logits_h
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i < head_limit || i >= tail_start)
+        .map(|(_, &v)| (v - exp_val).exp())
+        .sum();
+    let exp_conf = 1.0f32 / exp_sum;
+
+    let mut p_vals = s.alloc_zeros::<f32>(tiles)?;
+    let mut p_idxs = s.alloc_zeros::<i32>(tiles)?;
+    let mut p_sums = s.alloc_zeros::<f32>(tiles)?;
+    let mut out_tok = s.alloc_zeros::<u32>(1)?;
+    let mut out_conf = s.alloc_zeros::<f32>(1)?;
+    ops.lm_head_nvfp4_argmax_1row_conf(
+        s,
+        &w_nv_d,
+        &s_nv_d,
+        &s2_nv_d,
+        &x_d,
+        &mut p_vals,
+        &mut p_idxs,
+        &mut p_sums,
+        &mut out_tok,
+        &mut out_conf,
+        vocab,
+        Some((head_limit, tail_start)),
+    )?;
+    let got_tok = s.clone_dtoh(&out_tok)?[0] as usize;
+    let got_conf = s.clone_dtoh(&out_conf)?[0];
+    assert_eq!(got_tok, exp_id, "shortlist argmax token mismatch");
+    assert!(
+        (got_conf - exp_conf).abs() < 1e-3,
+        "shortlist conf mismatch: got {got_conf}, expected {exp_conf}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn prefill_hc_up_mix_fp8_sm89_matches_unfused() -> anyhow::Result<()> {
+    use siphon_cuda::ops::linear_fp8::{Fp8RawGemm, Fp8Rows, LinearFp8};
+
+    if !cfg!(sm89) {
+        return Ok(());
+    }
+    let gpu = Gpu::new(0)?;
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let linear_fp8 = LinearFp8::load(gpu.context())?;
+    let s = gpu.stream();
+    let mut rng = 0x51a0_beef_9876_5432u64;
+
+    let hidden = 2048usize;
+    let hc_count = 4usize;
+    let hc_h = hc_count * hidden;
+    let lr = 256usize;
+
+    let up_bf16_h = bf16_vec(hc_h * lr, &mut rng, 0.35);
+    let up_bf16_d = s.clone_htod(&up_bf16_h)?;
+    let mut up_q_d = s.alloc_zeros::<u8>(hc_h * lr)?;
+    let mut up_s_d = s.alloc_zeros::<f32>(hc_h)?;
+    ops.quantize_fp8_rows(s, &up_bf16_d, &mut up_q_d, &mut up_s_d, hc_h, lr)?;
+
+    for &rows in &[77usize, 128usize] {
+        let down_h = bf16_vec(rows * lr, &mut rng, 0.8);
+        let inj_h = bf16_vec(rows * hc_count, &mut rng, 0.8);
+        let hn_h = bf16_vec(rows * hc_h, &mut rng, 0.6);
+
+        let down_d_ref = s.clone_htod(&down_h)?;
+        let mut down_d_ref_mut = down_d_ref.clone();
+        let inj_d = s.clone_htod(&inj_h)?;
+        let hn_d = s.clone_htod(&hn_h)?;
+
+        // Unfused reference: hc_silu_div + LinearFp8::gemm_raw + hc_mix.
+        let mut inj_w_ref = s.alloc_zeros::<f32>(rows * hc_count)?;
+        ops.hc_silu_div(
+            s,
+            &mut down_d_ref_mut,
+            Some(&inj_d),
+            Some(&mut inj_w_ref),
+            rows,
+            lr,
+            hc_count,
+        )?;
+        let mut fp8_scratch = Fp8Rows::new(s, rows * lr)?;
+        let mut up_logits_ref = s.alloc_zeros::<bf16>(rows * hc_h)?;
+        linear_fp8.gemm_raw(
+            s,
+            &mut [Fp8RawGemm {
+                values: up_q_d.slice(..),
+                scales: up_s_d.slice(..),
+                rows: hc_h,
+                k: lr,
+                x: down_d_ref_mut.slice(..),
+                out: up_logits_ref.slice_mut(..),
+            }],
+            rows,
+            &mut fp8_scratch,
+        )?;
+        let mut mixed_ref = s.alloc_zeros::<bf16>(rows * hidden)?;
+        ops.hc_mix(
+            s,
+            &up_logits_ref,
+            &hn_d,
+            &mut mixed_ref,
+            rows,
+            hidden,
+            hc_count,
+        )?;
+
+        // Fused sm_89 path: hc_up_mix_prefill_fp8_sm89.
+        let mut slots = fp8_scratch.split_slots_mut(rows, lr, 1)?;
+        let (mut x_q, mut x_s) = slots.remove(0);
+        let mut inj_w_got = s.alloc_zeros::<f32>(rows * hc_count)?;
+        let mut mixed_got = s.alloc_zeros::<bf16>(rows * hidden)?;
+        ops.hc_up_mix_prefill_fp8_sm89(
+            s,
+            &down_d_ref,
+            Some(&inj_d),
+            &mut x_q,
+            &mut x_s,
+            Some(&mut inj_w_got),
+            &up_q_d,
+            &up_s_d,
+            &hn_d,
+            &mut mixed_got,
+            rows,
+        )?;
+
+        let ref_inj = s.clone_dtoh(&inj_w_ref)?;
+        let got_inj = s.clone_dtoh(&inj_w_got)?;
+        assert_eq!(got_inj, ref_inj, "rows={rows} inj_w mismatch");
+
+        let ref_mix = s.clone_dtoh(&mixed_ref)?;
+        let got_mix = s.clone_dtoh(&mixed_got)?;
+        let mut max_diff = 0.0f32;
+        for (a, b) in ref_mix.iter().zip(got_mix.iter()) {
+            max_diff = max_diff.max((a.to_f32() - b.to_f32()).abs());
+        }
+        assert!(
+            max_diff <= 1e-2,
+            "rows={rows} hc_up_mix_prefill_fp8_sm89 max_diff={max_diff} vs unfused"
+        );
+    }
+
     Ok(())
 }

@@ -257,6 +257,8 @@ pub struct Qwen4Ops {
     mtp_fuse_add: CudaFunction,
     rms_norm_1p: CudaFunction,
     hc_silu_div: CudaFunction,
+    hc_silu_div_fp8_sm89: CudaFunction,
+    hc_up_mix_prefill_fp8: CudaFunction,
     hc_down_fp8_rows: CudaFunction,
     hc_down_splitk_fp8_rows: CudaFunction,
     hc_down_splitk_fp8_rows16: CudaFunction,
@@ -455,6 +457,8 @@ impl Qwen4Ops {
             mtp_fuse_add: get("qwen4_mtp_fuse_add")?,
             rms_norm_1p: get("qwen4_rms_norm_1p")?,
             hc_silu_div: get("qwen4_hc_silu_div")?,
+            hc_silu_div_fp8_sm89: get("qwen4_hc_silu_div_fp8_sm89")?,
+            hc_up_mix_prefill_fp8: get("qwen4_hc_up_mix_prefill_fp8")?,
             hc_down_fp8_rows: get("qwen4_hc_down_fp8_rows")?,
             hc_down_splitk_fp8_rows: get("qwen4_hc_down_splitk_fp8_rows")?,
             hc_down_splitk_fp8_rows16: get("qwen4_hc_down_splitk_fp8_rows16")?,
@@ -749,6 +753,107 @@ impl Qwen4Ops {
         Ok(())
     }
 
+    /// Fused `sm_89` prefill FP8 HC `silu_div` + Ada per-row FP8 quantization + `input_mix_up`
+    /// (`[rows, 256] @ [8192, 256]^T`) + `hc_mix` for `hidden = 2048, hc_count = 4, lr = 256`.
+    ///
+    /// Eliminates `up_logits [rows, 8192]` DRAM traffic entirely (`5.56 GB` saved at `L = 2048`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if buffer dimensions are invalid or CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fuses hc_silu_div + FP8 quant + input_mix_up + hc_mix into two launches"
+    )]
+    pub fn hc_up_mix_prefill_fp8_sm89(
+        &self,
+        stream: &Arc<CudaStream>,
+        down: &impl DeviceIn<bf16>,
+        inj_logits: Option<&CudaSlice<bf16>>,
+        x_q: &mut impl DeviceOut<u8>,
+        x_s_bytes: &mut impl DeviceOut<u8>,
+        inj_w: Option<&mut CudaSlice<f32>>,
+        up_q: &impl DeviceIn<u8>,
+        up_s: &impl DeviceIn<f32>,
+        hyper_normed: &impl DeviceIn<bf16>,
+        mixed: &mut impl DeviceOut<bf16>,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        const LR: usize = 256;
+        const HIDDEN: usize = 2048;
+        const HC_COUNT: usize = 4;
+        const HC_H: usize = HC_COUNT * HIDDEN;
+        ensure!(rows > 0, "hc_up_mix_prefill_fp8_sm89 requires rows > 0");
+        let down = down.view();
+        let mut x_q = x_q.view_mut();
+        let mut x_s = x_s_bytes.view_mut();
+        let up_q = up_q.view();
+        let up_s = up_s.view();
+        let hyper_normed = hyper_normed.view();
+        let mut mixed = mixed.view_mut();
+        ensure!(down.len() >= rows * LR);
+        ensure!(x_q.len() >= rows * LR);
+        ensure!(x_s.len() >= rows * 4);
+        ensure!(up_q.len() >= HC_H * LR);
+        ensure!(up_s.len() >= HC_H);
+        ensure!(hyper_normed.len() >= rows * HC_H);
+        ensure!(mixed.len() >= rows * HIDDEN);
+
+        let rows_i = i32::try_from(rows)?;
+        let null_ptr: u64 = 0;
+
+        let q_cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: validated buffer sizes; null pointers are guarded in CUDA.
+        unsafe {
+            let mut b = stream.launch_builder(&self.hc_silu_div_fp8_sm89);
+            b.arg(&down);
+            match inj_logits {
+                Some(il) => {
+                    b.arg(il);
+                }
+                None => {
+                    b.arg(&null_ptr);
+                }
+            }
+            b.arg(&mut x_q).arg(&mut x_s);
+            match (inj_logits, inj_w) {
+                (Some(_), Some(iw)) => {
+                    b.arg(iw);
+                }
+                _ => {
+                    b.arg(&null_ptr);
+                }
+            }
+            b.arg(&rows_i).launch(q_cfg)?;
+        }
+
+        let up_cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows.div_ceil(64))?, 32, 1),
+            block_dim: (BLOCK_128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let quant_vals = x_q.as_view();
+        let quant_scales = x_s.as_view();
+        // SAFETY: `x_q` and `x_s` are written on the same stream by `hc_silu_div_fp8_sm89` above.
+        unsafe {
+            stream
+                .launch_builder(&self.hc_up_mix_prefill_fp8)
+                .arg(&quant_vals)
+                .arg(&quant_scales)
+                .arg(&up_q)
+                .arg(&up_s)
+                .arg(&hyper_normed)
+                .arg(&mut mixed)
+                .arg(&rows_i)
+                .launch(up_cfg)?;
+        }
+        Ok(())
+    }
+
     /// Fused HC down projection (FP8 `[lr, hc_h]`) + optional BF16 `block_inject`
     /// (`[hc_count, hc_h]`) + `hc_silu_div` for small batches (`rows` in `1..=8`).
     ///
@@ -917,8 +1022,10 @@ impl Qwen4Ops {
             down_args.launch_pdl(stream, down_fn, down_cfg)?;
         }
 
-        // For `rows >= 2`, reduce `partials` once (`rows` CTAs) instead of 128x redundantly inside `hc_up_mix`.
-        let pre_down_ptr = if rows >= 2 {
+        // Reduce `partials` once in a separate launch for larger batches (`rows >= 4` on sm_89
+        // to avoid extra non-PDL kernel barriers in MTP K=2, `rows >= 2` on sm_120a where PDL hides it).
+        let use_separate_reduce = if cfg!(sm89) { rows >= 4 } else { rows >= 2 };
+        let pre_down_ptr = if use_separate_reduce {
             let red_cfg = LaunchConfig {
                 grid_dim: (u32::try_from(rows)?, 1, 1),
                 block_dim: (BLOCK_256, 1, 1),
@@ -941,10 +1048,18 @@ impl Qwen4Ops {
             0u64
         };
 
-        let up_cfg = LaunchConfig {
-            grid_dim: ((HIDDEN / 16) as u32, 1, 1),
-            block_dim: (BLOCK_256, 1, 1),
-            shared_mem_bytes: 0,
+        let up_cfg = if rows > 8 {
+            LaunchConfig {
+                grid_dim: ((HIDDEN / 16) as u32, 1, 1),
+                block_dim: (BLOCK_256, 1, 1),
+                shared_mem_bytes: 0,
+            }
+        } else {
+            LaunchConfig {
+                grid_dim: ((HIDDEN / 8) as u32, 1, 1),
+                block_dim: (BLOCK_128, 1, 1),
+                shared_mem_bytes: 0,
+            }
         };
         let mut up_args = KernelArgs::default();
         up_args.ptr(&up_q, stream).ptr(&up_s, stream);
@@ -4109,8 +4224,15 @@ impl Qwen4Ops {
         out_id: &mut impl DeviceOut<u32>,
         out_conf: &mut CudaSlice<f32>,
         vocab: usize,
+        shortlist: Option<(usize, usize)>,
     ) -> anyhow::Result<()> {
-        let tiles = vocab.div_ceil(16);
+        let (head_limit, tail_start) = match shortlist {
+            Some((h_lim, t_start)) if h_lim < vocab && t_start <= vocab && h_lim <= t_start => {
+                (h_lim, t_start)
+            }
+            _ => (vocab, vocab),
+        };
+        let tiles = head_limit.div_ceil(16) + (vocab - tail_start).div_ceil(16);
         let x = x.view();
         let mut out_id = out_id.view_mut();
         ensure!(x.len() >= 2048, "lm_head_nvfp4_argmax_1row requires K=2048");
@@ -4129,7 +4251,9 @@ impl Qwen4Ops {
             .ptr_mut(&mut *partial_vals, stream)
             .ptr_mut(&mut *partial_idxs, stream)
             .ptr_mut(&mut *partial_sum_exp, stream)
-            .i32(i32::try_from(vocab)?);
+            .i32(i32::try_from(vocab)?)
+            .i32(i32::try_from(head_limit)?)
+            .i32(i32::try_from(tail_start)?);
         let head_cfg = LaunchConfig {
             grid_dim: (u32::try_from(tiles)?, 1, 1),
             block_dim: (BLOCK_256, 1, 1),
@@ -4184,6 +4308,7 @@ impl Qwen4Ops {
         ensure!(partial_vals.len() >= tiles && partial_idxs.len() >= tiles);
 
         let null_ptr = 0u64;
+        let vocab_i = i32::try_from(vocab)?;
         let mut head_args = KernelArgs::default();
         head_args
             .ptr(w, stream)
@@ -4193,7 +4318,9 @@ impl Qwen4Ops {
             .ptr_mut(&mut *partial_vals, stream)
             .ptr_mut(&mut *partial_idxs, stream)
             .u64(null_ptr)
-            .i32(i32::try_from(vocab)?);
+            .i32(vocab_i)
+            .i32(vocab_i)
+            .i32(vocab_i);
         let head_cfg = LaunchConfig {
             grid_dim: (u32::try_from(tiles)?, 1, 1),
             block_dim: (BLOCK_256, 1, 1),
@@ -4706,13 +4833,13 @@ impl Qwen4Ops {
         let mut out1 = out1.view_mut();
         ensure!(w0.len() >= n0 * 2048 && w1.len() >= n1 * 2048 && x.len() >= rows * 2048);
         ensure!(out0.len() >= rows * n0 && out1.len() >= rows * n1);
-        let func = if rows <= 8 {
-            &self.small_bf16_k2048_rows
+        let (func, tile_rows) = if rows <= 8 {
+            (&self.small_bf16_k2048_rows, 4usize)
         } else {
-            &self.small_bf16_k2048_rows16
+            (&self.small_bf16_k2048_rows16, 8usize)
         };
         let cfg = LaunchConfig {
-            grid_dim: (u32::try_from((n0 + n1).div_ceil(8))?, 1, 1),
+            grid_dim: (u32::try_from((n0 + n1).div_ceil(tile_rows))?, 1, 1),
             block_dim: (BLOCK_256, 1, 1),
             shared_mem_bytes: 0,
         };

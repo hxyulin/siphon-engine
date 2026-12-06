@@ -917,19 +917,70 @@ struct MtpRuntime {
     pending_t1_tok: CudaSlice<u32>,
     /// Device top-1 softmax probability (`f32[1]`) of the most recent MTP `T1` proposal.
     pending_t1_conf: CudaSlice<f32>,
-    /// Metadata when a fused DMTP post-verify pass has already computed next round's `T1` + `h_mtp`.
+    /// Metadata when a fused post-verify MTP pass has already computed next round's `T1` + `h_mtp`.
     pending_t1: Option<PendingMtpT1>,
-    /// Captured CUDA graphs for 1-token MTP draft steps, keyed on `(sparse, fused_argmax)`.
-    draft_graphs: GraphCache<(bool, bool)>,
+    /// Cooldown rounds remaining before re-enabling the fast 64K+special MTP draft vocab shortlist
+    /// (set to 16 after 2+ rare tokens in one round or 2 consecutive rounds seeing a rare token
+    /// in `[65536..248000)`, e.g. CJK/multilingual generation).
+    shortlist_cooldown: u32,
+    /// Consecutive rounds that emitted a token in `[65536..248000)`.
+    rare_streak: u8,
+    /// Captured CUDA graphs for 1-token MTP draft steps, keyed on `(sparse, fused_argmax, shortlist)`.
+    draft_graphs: GraphCache<(bool, bool, bool)>,
     /// Captured CUDA graphs for post-verify MTP KV sync (`1..=MAX_QWEN4_VERIFY` rows),
     /// keyed on `(sync_rows, sparse)`.
     sync_graphs: GraphCache<(usize, bool)>,
-    /// Captured CUDA graphs for fused DMTP post-verify MTP sync + next-round `T1` proposal,
-    /// keyed on `(keep_rows, sparse, fused_argmax)`.
-    fused_graphs: GraphCache<(usize, bool, bool)>,
+    /// Captured CUDA graphs for fused post-verify MTP sync + next-round `T1` proposal,
+    /// keyed on `(keep_rows, sparse, fused_argmax, shortlist)`.
+    fused_graphs: GraphCache<(usize, bool, bool, bool)>,
 }
 
+/// Top-64K BPE merge head + Qwen 4 special-token tail (`[248000..vocab)`) for fast MTP drafting.
+const MTP_SHORTLIST_HEAD: usize = 65_536;
+const MTP_SHORTLIST_TAIL: usize = 248_000;
+const MTP_SHORTLIST_COOLDOWN: u32 = 16;
+
 impl MtpRuntime {
+    /// Returns the draft LM-head shortlist `(head_limit, tail_start)` when active for `vocab`.
+    #[must_use]
+    const fn active_shortlist(&self, vocab: usize) -> Option<(usize, usize)> {
+        if self.shortlist_cooldown == 0
+            && vocab > MTP_SHORTLIST_TAIL
+            && MTP_SHORTLIST_HEAD < MTP_SHORTLIST_TAIL
+        {
+            Some((MTP_SHORTLIST_HEAD, MTP_SHORTLIST_TAIL))
+        } else {
+            None
+        }
+    }
+
+    /// Updates adaptive shortlist cooldown from target-emitted tokens so multilingual/CJK
+    /// generation automatically falls back to full-vocab drafting with zero acceptance loss,
+    /// while isolated rare English/code/math tokens (~2%) keep the 3.8x faster 64K shortlist active.
+    fn note_emitted_tokens(&mut self, tokens: &[u32], vocab: usize) {
+        if vocab <= MTP_SHORTLIST_TAIL {
+            return;
+        }
+        let rare_count = tokens
+            .iter()
+            .filter(|&&t| (MTP_SHORTLIST_HEAD..MTP_SHORTLIST_TAIL).contains(&(t as usize)))
+            .count();
+        if rare_count >= 2 {
+            self.rare_streak = 2;
+            self.shortlist_cooldown = MTP_SHORTLIST_COOLDOWN;
+        } else if rare_count == 1 {
+            self.rare_streak = self.rare_streak.saturating_add(1);
+            if self.rare_streak >= 2 {
+                self.shortlist_cooldown = MTP_SHORTLIST_COOLDOWN;
+            } else {
+                self.shortlist_cooldown = self.shortlist_cooldown.saturating_sub(1);
+            }
+        } else {
+            self.rare_streak = 0;
+            self.shortlist_cooldown = self.shortlist_cooldown.saturating_sub(1);
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "initializes MTP KV/scratch buffers and quantizes draft-only NVFP4 lm_head"
@@ -974,6 +1025,8 @@ impl MtpRuntime {
             pending_t1_tok: stream.alloc_zeros::<u32>(1)?,
             pending_t1_conf: stream.alloc_zeros::<f32>(1)?,
             pending_t1: None,
+            shortlist_cooldown: 0,
+            rare_streak: 0,
             draft_graphs: GraphCache::default(),
             sync_graphs: GraphCache::default(),
             fused_graphs: GraphCache::default(),
@@ -986,6 +1039,8 @@ impl MtpRuntime {
         stream.memset_zeros(&mut self.idx_tail_post0)?;
         self.pos = 0;
         self.pending_t1 = None;
+        self.shortlist_cooldown = 0;
+        self.rare_streak = 0;
         Ok(())
     }
 }
@@ -2900,19 +2955,61 @@ impl Qwen4Model {
         let hc_h = self.config.hc_hidden_size();
         let vocab = self.config.vocab_size;
         let old_pos = self.pos;
-        let base_mtp_pos = self.mtp.as_ref().expect("checked is_some").pos;
 
         // ------------------------------------------------------------------
-        // Phase A: Draft `k` tokens recursively with MTP (captured 1-tok graph)
+        // Phase A: Draft `k` tokens recursively with MTP (captured 1-tok graph).
+        // When the previous round's fused post-verify pass already computed `T1`
+        // + `mtp.hyper_out` + `mtp.idx_tail_post0` for `(old_pos, root_token)`,
+        // Phase A skips `step_i = 0` completely (saving 1 full MTP layer + LM head).
         // ------------------------------------------------------------------
-        if let Some(mtp) = &mut self.mtp {
-            self.stream
-                .memcpy_dtod(&mtp.last_target_hyper, &mut mtp.hyper_in.slice_mut(..hc_h))?;
-        }
         let mut draft = [0u32; MAX_QWEN4_DRAFT];
         let mut cur_tok = root_token;
-        for (step_i, draft_slot) in draft.iter_mut().enumerate().take(k) {
-            let cur_mtp_pos = base_mtp_pos + step_i;
+        let pending = self
+            .mtp
+            .as_mut()
+            .expect("checked is_some")
+            .pending_t1
+            .take();
+        let (start_step, post0_mtp_pos) = if let Some(p) = pending
+            && p.pos == old_pos
+            && p.root_token == root_token
+            && sampling.is_greedy()
+        {
+            let mut out = [0u32; 1];
+            let mtp = self.mtp.as_ref().expect("checked is_some");
+            self.stream.memcpy_dtoh(&mtp.pending_t1_tok, &mut out)?;
+            self.stream.synchronize()?;
+            draft[0] = out[0];
+            let p0_pos = mtp.pos;
+            if k > 1
+                && let Some(mtp) = &mut self.mtp
+            {
+                self.stream
+                    .memcpy_dtod(&mtp.hyper_out, &mut mtp.hyper_in.slice_mut(..hc_h))?;
+                cur_tok = draft[0];
+            }
+            (1usize, p0_pos)
+        } else {
+            let base_mtp_pos = self.mtp.as_ref().expect("checked is_some").pos;
+            if let Some(mtp) = &mut self.mtp {
+                self.stream
+                    .memcpy_dtod(&mtp.last_target_hyper, &mut mtp.hyper_in.slice_mut(..hc_h))?;
+            }
+            (0usize, base_mtp_pos + 1)
+        };
+
+        let shortlist = if sampling.is_greedy() {
+            self.mtp
+                .as_ref()
+                .expect("checked is_some")
+                .active_shortlist(vocab)
+        } else {
+            None
+        };
+        let use_shortlist = shortlist.is_some();
+
+        for (step_i, draft_slot) in draft.iter_mut().enumerate().take(k).skip(start_step) {
+            let cur_mtp_pos = post0_mtp_pos - 1 + step_i;
             let sparse_mtp = (cur_mtp_pos + 1) > self.config.indexer_budget;
 
             let mut tok_view = self.scratch.token_ids.slice_mut(..1);
@@ -2922,7 +3019,7 @@ impl Qwen4Model {
                 self.stream.memcpy_htod(&[pos_i32], &mut mtp.pos_dev)?;
             }
 
-            let mtp_key = (sparse_mtp, sampling.is_greedy());
+            let mtp_key = (sparse_mtp, sampling.is_greedy(), use_shortlist);
             let need_capture = !self
                 .mtp
                 .as_ref()
@@ -2931,13 +3028,14 @@ impl Qwen4Model {
                 .contains_key(&mtp_key);
             if need_capture {
                 let label = format!(
-                    "qwen4_mtp_draft_s{}_a{}",
+                    "qwen4_mtp_draft_s{}_a{}_v{}",
                     usize::from(mtp_key.0),
-                    usize::from(mtp_key.1)
+                    usize::from(mtp_key.1),
+                    usize::from(mtp_key.2)
                 );
                 let stream = Arc::clone(&self.stream);
                 let graph = capture_graph(&stream, &label, || {
-                    self.mtp_forward(1, true, mtp_key.0, true, mtp_key.1)
+                    self.mtp_forward(1, true, mtp_key.0, true, mtp_key.1, shortlist)
                 })
                 .with_context(|| format!("capturing {label}"))?;
                 self.mtp
@@ -3060,48 +3158,141 @@ impl Qwen4Model {
         let keep = accepted + 1;
         let slot = keep - 1;
 
-        self.commit_verify_slot(slot, &verify_tokens[..keep], false)?;
-        if let Some(dflash2) = &mut self.dflash2 {
-            dflash2.commit_verify_taps(
-                &self.stream,
-                &self.linear,
-                &self.ops,
-                keep,
-                old_pos,
-                false,
-            )?;
-            dflash2.note_tokens(
-                &self.stream,
-                &self.weights.lm_head,
-                &[target_preds[accepted]],
-            )?;
-        }
-        self.pos = old_pos + keep;
-
-        // Synchronize MTP state cleanly with real target hidden states.
-        if let Some(mtp) = &mut self.mtp {
-            self.stream.memcpy_dtod(
-                &mtp.verify_hyper.slice(slot * hc_h..(slot + 1) * hc_h),
-                &mut mtp.last_target_hyper,
-            )?;
-            self.stream
-                .memcpy_dtod(&mtp.idx_tail_post0, &mut mtp.state.idx_tail)?;
-            mtp.pos = base_mtp_pos + 1;
-            if keep > 1 {
-                let sync_rows = keep - 1;
-                self.stream.memcpy_dtod(
-                    &mtp.verify_hyper.slice(..sync_rows * hc_h),
-                    &mut mtp.hyper_in.slice_mut(..sync_rows * hc_h),
-                )?;
-            }
-        }
-        if keep > 1 {
-            self.mtp_sync_from_hyper_in(&verify_tokens[1..keep])?;
-        }
-
         let mut tokens = Vec::with_capacity(keep);
         tokens.extend_from_slice(&draft[..accepted]);
         tokens.push(target_preds[accepted]);
+
+        // Fuse post-verify MTP sync + next-round `T1` proposal while overlapping target state
+        // commit on `aux_stream` (greedy mode with remaining capacity).
+        let can_fuse_next_t1 = sampling.is_greedy()
+            && self.dflash2.is_none()
+            && (old_pos + keep) < self.capacity
+            && (post0_mtp_pos + keep) <= self.capacity;
+        if can_fuse_next_t1 {
+            let overlap_aux = self.linear.cublaslt.is_none();
+            if overlap_aux {
+                self.fork_event.record(&self.stream)?;
+                self.aux_stream.wait(&self.fork_event)?;
+            }
+            self.commit_verify_slot(slot, &verify_tokens[..keep], overlap_aux)?;
+            if overlap_aux {
+                self.join_event.record(&self.aux_stream)?;
+            }
+            self.pos = old_pos + keep;
+
+            if let Some(mtp) = &mut self.mtp {
+                mtp.note_emitted_tokens(&tokens, vocab);
+            }
+            let next_shortlist = self
+                .mtp
+                .as_ref()
+                .expect("checked is_some")
+                .active_shortlist(vocab);
+            let next_use_shortlist = next_shortlist.is_some();
+            let cur_mtp_pos = post0_mtp_pos;
+            let sparse_mtp = (cur_mtp_pos + keep) > self.config.indexer_budget;
+            {
+                let mut tok_view = self.scratch.token_ids.slice_mut(..keep);
+                self.stream.memcpy_htod(&tokens, &mut tok_view)?;
+                let pos_i32 = i32::try_from(cur_mtp_pos)?;
+                if let Some(mtp) = &mut self.mtp {
+                    self.stream
+                        .memcpy_dtod(&mtp.idx_tail_post0, &mut mtp.state.idx_tail)?;
+                    self.stream.memcpy_dtod(
+                        &mtp.verify_hyper.slice(slot * hc_h..(slot + 1) * hc_h),
+                        &mut mtp.last_target_hyper,
+                    )?;
+                    self.stream.memcpy_dtod(
+                        &mtp.verify_hyper.slice(..keep * hc_h),
+                        &mut mtp.hyper_in.slice_mut(..keep * hc_h),
+                    )?;
+                    self.stream.memcpy_htod(&[pos_i32], &mut mtp.pos_dev)?;
+                }
+            }
+            let fkey = (keep, sparse_mtp, true, next_use_shortlist);
+            let need_fused_capture = !self
+                .mtp
+                .as_ref()
+                .expect("checked is_some")
+                .fused_graphs
+                .contains_key(&fkey);
+            if need_fused_capture {
+                let label = format!(
+                    "qwen4_mtp_fused_r{keep}_s{}_a1_v{}",
+                    usize::from(sparse_mtp),
+                    usize::from(next_use_shortlist)
+                );
+                let stream = Arc::clone(&self.stream);
+                let graph = capture_graph(&stream, &label, || {
+                    self.mtp_forward(keep, true, sparse_mtp, true, true, next_shortlist)
+                })
+                .with_context(|| format!("capturing {label}"))?;
+                self.mtp
+                    .as_mut()
+                    .expect("checked is_some")
+                    .fused_graphs
+                    .insert(fkey, graph);
+            }
+            self.mtp
+                .as_ref()
+                .expect("checked is_some")
+                .fused_graphs
+                .launch(&fkey)?;
+            if let Some(mtp) = &mut self.mtp {
+                self.stream
+                    .memcpy_dtod(&mtp.state.idx_tail, &mut mtp.idx_tail_post0)?;
+                mtp.pos = cur_mtp_pos + keep;
+                mtp.pending_t1 = Some(PendingMtpT1 {
+                    pos: self.pos,
+                    root_token: tokens[keep - 1],
+                    greedy_only: true,
+                });
+            }
+            if overlap_aux {
+                self.stream.wait(&self.join_event)?;
+            }
+        } else {
+            self.commit_verify_slot(slot, &verify_tokens[..keep], false)?;
+            if let Some(dflash2) = &mut self.dflash2 {
+                dflash2.commit_verify_taps(
+                    &self.stream,
+                    &self.linear,
+                    &self.ops,
+                    keep,
+                    old_pos,
+                    false,
+                )?;
+                dflash2.note_tokens(
+                    &self.stream,
+                    &self.weights.lm_head,
+                    &[target_preds[accepted]],
+                )?;
+            }
+            self.pos = old_pos + keep;
+
+            // Synchronize MTP state cleanly with real target hidden states.
+            if let Some(mtp) = &mut self.mtp {
+                mtp.note_emitted_tokens(&tokens, vocab);
+                self.stream.memcpy_dtod(
+                    &mtp.verify_hyper.slice(slot * hc_h..(slot + 1) * hc_h),
+                    &mut mtp.last_target_hyper,
+                )?;
+                self.stream
+                    .memcpy_dtod(&mtp.idx_tail_post0, &mut mtp.state.idx_tail)?;
+                mtp.pos = post0_mtp_pos;
+                if keep > 1 {
+                    let sync_rows = keep - 1;
+                    self.stream.memcpy_dtod(
+                        &mtp.verify_hyper.slice(..sync_rows * hc_h),
+                        &mut mtp.hyper_in.slice_mut(..sync_rows * hc_h),
+                    )?;
+                }
+            }
+            if keep > 1 {
+                self.mtp_sync_from_hyper_in(&verify_tokens[1..keep])?;
+            }
+        }
+
         Ok(SpecStepResult {
             tokens,
             drafted: k,
@@ -3388,7 +3579,7 @@ impl Qwen4Model {
                 }
             }
             let sparse_mtp = (base_mtp_pos + 1) > self.config.indexer_budget;
-            let mtp_key = (sparse_mtp, sampling.is_greedy());
+            let mtp_key = (sparse_mtp, sampling.is_greedy(), false);
             let need_mtp_capture = !self
                 .mtp
                 .as_ref()
@@ -3397,13 +3588,13 @@ impl Qwen4Model {
                 .contains_key(&mtp_key);
             if need_mtp_capture {
                 let label = format!(
-                    "qwen4_mtp_draft_s{}_a{}",
+                    "qwen4_mtp_draft_s{}_a{}_v0",
                     usize::from(mtp_key.0),
                     usize::from(mtp_key.1)
                 );
                 let stream = Arc::clone(&self.stream);
                 let graph = capture_graph(&stream, &label, || {
-                    self.mtp_forward(1, true, mtp_key.0, true, mtp_key.1)
+                    self.mtp_forward(1, true, mtp_key.0, true, mtp_key.1, None)
                 })
                 .with_context(|| format!("capturing {label}"))?;
                 self.mtp
@@ -3667,7 +3858,7 @@ impl Qwen4Model {
                 self.stream.memcpy_htod(&[pos_i32], &mut mtp.pos_dev)?;
             }
         }
-        let fkey = (keep, sparse_mtp, mtp_greedy);
+        let fkey = (keep, sparse_mtp, mtp_greedy, false);
         let need_fused_capture = !self
             .mtp
             .as_ref()
@@ -3676,13 +3867,13 @@ impl Qwen4Model {
             .contains_key(&fkey);
         if need_fused_capture {
             let label = format!(
-                "qwen4_mtp_fused_r{keep}_s{}_a{}",
+                "qwen4_mtp_fused_r{keep}_s{}_a{}_v0",
                 usize::from(sparse_mtp),
                 usize::from(mtp_greedy)
             );
             let stream = Arc::clone(&self.stream);
             let graph = capture_graph(&stream, &label, || {
-                self.mtp_forward(keep, true, sparse_mtp, false, mtp_greedy)
+                self.mtp_forward(keep, true, sparse_mtp, true, mtp_greedy, None)
             })
             .with_context(|| format!("capturing {label}"))?;
             self.mtp
@@ -4222,7 +4413,7 @@ impl Qwen4Model {
                 let label = format!("qwen4_mtp_sync_r{rows}_s{}", usize::from(run_select));
                 let stream = Arc::clone(&self.stream);
                 let graph = capture_graph(&stream, &label, || {
-                    self.mtp_forward(rows, false, run_select, false, false)
+                    self.mtp_forward(rows, false, run_select, false, false, None)
                 })
                 .with_context(|| format!("capturing {label}"))?;
                 self.mtp
@@ -4237,7 +4428,7 @@ impl Qwen4Model {
                 .sync_graphs
                 .launch(&skey)?;
         } else {
-            self.mtp_forward(rows, false, run_select, false, false)?;
+            self.mtp_forward(rows, false, run_select, false, false, None)?;
         }
         if let Some(mtp) = &mut self.mtp {
             mtp.pos += rows;
@@ -4258,6 +4449,7 @@ impl Qwen4Model {
         run_select: bool,
         save_hyper_out: bool,
         fused_argmax: bool,
+        shortlist: Option<(usize, usize)>,
     ) -> anyhow::Result<()> {
         let cfg = &self.config;
         let h = cfg.hidden_size;
@@ -4658,7 +4850,7 @@ impl Qwen4Model {
             cfg.hc_count,
         )?;
 
-        if save_hyper_out {
+        if save_hyper_out && !(rows > 1 && compute_logits) {
             self.stream
                 .memcpy_dtod(&self.scratch.hyper.slice(..hc_h), &mut mtp.hyper_out)?;
         }
@@ -4703,6 +4895,7 @@ impl Qwen4Model {
                         &mut self.scratch.next_token,
                         &mut mtp.pending_t1_conf,
                         nv_head.vocab,
+                        shortlist,
                     )?;
                     true
                 } else if let Qwen4DenseMatrix::Nvfp4(nv_head) = &self.weights.lm_head
@@ -4720,6 +4913,7 @@ impl Qwen4Model {
                         &mut self.scratch.next_token,
                         &mut mtp.pending_t1_conf,
                         nv_head.rows,
+                        shortlist,
                     )?;
                     true
                 } else {
@@ -5018,6 +5212,40 @@ impl Qwen4Model {
                     }
                 }
             }
+        }
+
+        // Fast fused sm_89 prefill path: combines `hc_silu_div + quantize_fp8 + input_mix_up +
+        // hc_mix`, eliminating `up_logits [rows, 8192]` DRAM write/read traffic (5.56 GB at L=2048).
+        if cfg!(sm89)
+            && !did_silu_div
+            && rows > 32
+            && h == 2048
+            && cfg.hc_count == 4
+            && lr == 256
+            && let Qwen4DenseMatrix::Fp8(up_fp8) = &hc.input_mix_up
+        {
+            let mut slots = fp8_scratch.split_slots_mut(rows, lr, 1)?;
+            let (mut x_q, mut x_s) = slots.remove(0);
+            let down_in = scratch.hc_down.slice(..rows * lr);
+            let mut mixed = scratch.mixed.slice_mut(..rows * h);
+            let (inj_logits, inj_w) = if hc.block_inject.is_some() {
+                (Some(&scratch.hc_inj_logits), Some(&mut scratch.hc_inj_w))
+            } else {
+                (None, None)
+            };
+            return ops.hc_up_mix_prefill_fp8_sm89(
+                stream,
+                &down_in,
+                inj_logits,
+                &mut x_q,
+                &mut x_s,
+                inj_w,
+                &up_fp8.q,
+                &up_fp8.scale,
+                &hn,
+                &mut mixed,
+                rows,
+            );
         }
 
         if !did_silu_div {
