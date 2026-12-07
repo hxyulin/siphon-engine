@@ -32,11 +32,13 @@ const fn build_u_curve() -> [f64; MAX_QWEN4_DRAFT] {
 }
 
 /// Prior conditional acceptance rates by draft depth `0..MAX_QWEN4_DRAFT`.
-const PRIOR_HIT: [f64; MAX_QWEN4_DRAFT] = [0.76, 0.70, 0.64, 0.58, 0.54, 0.50, 0.46];
+/// Depths `0..=1` stay high (depth 0 uses the target's exact hidden state); depths `>= 2`
+/// taper slightly faster to reflect 1-layer recursive MTP drift before online data arrives.
+const PRIOR_HIT: [f64; MAX_QWEN4_DRAFT] = [0.76, 0.70, 0.56, 0.48, 0.42, 0.38, 0.34];
 
 /// Prior raw MTP top-1 softmax confidences by draft depth `0..MAX_QWEN4_DRAFT`.
-/// Ratios `PRIOR_HIT / PRIOR_CONF` start conservatively (`0.95` at depth 0 tapering to `0.62`
-/// at depth 6) to account for 1-layer recursive hidden-state drift before online data arrives.
+/// Ratios `PRIOR_HIT / PRIOR_CONF` start conservatively (`0.95` at depth 0 tapering down at
+/// deeper recursive depths) to account for 1-layer recursive hidden-state drift.
 const PRIOR_CONF: [f64; MAX_QWEN4_DRAFT] = [0.80, 0.82, 0.82, 0.80, 0.78, 0.76, 0.74];
 
 /// Pseudo-count weight for the depth calibration prior.
@@ -186,35 +188,45 @@ impl MtpTimingModel {
             return false;
         }
 
-        if self.w_cnt[idx] == 0 {
+        self.w_cnt[idx] = self.w_cnt[idx].saturating_add(1);
+        let a_w = (1.0 / f64::from(self.w_cnt[idx])).max(0.20);
+        if self.w_cnt[idx] == 1 {
             self.w_ema[idx] = ms;
         } else {
-            self.w_ema[idx] = 0.80 * self.w_ema[idx] + 0.20 * ms;
+            self.w_ema[idx] = (1.0 - a_w) * self.w_ema[idx] + a_w * ms;
         }
-        self.w_cnt[idx] = self.w_cnt[idx].saturating_add(1);
 
         let implied_base = (ms - self.t_verify_slope * u_curve(w)).max(0.20 * self.t_verify_base);
-        let alpha_base = if w == 2 { 0.18 } else { 0.10 };
+        let alpha_base = match w {
+            2 => 0.18,
+            3 => 0.10,
+            _ => 0.05,
+        };
         self.t_verify_base = (1.0 - alpha_base) * self.t_verify_base + alpha_base * implied_base;
 
-        // Refine slope from the widest-separated pair `(w, w_other)` with >= 2 clean samples.
-        let mut best_other: Option<usize> = None;
-        let mut best_span = 0usize;
-        for (o_idx, &cnt) in self.w_cnt.iter().enumerate() {
-            if o_idx != idx && cnt >= 2 {
-                let span = idx.abs_diff(o_idx);
-                if span > best_span {
-                    best_span = span;
-                    best_other = Some(o_idx);
+        // Refine slope from the widest-separated pair `(w, w_other)` once both widths have >= 2
+        // clean samples, preventing a single noisy first observation at a rare width from skewing
+        // the slope.
+        if self.w_cnt[idx] >= 2 {
+            let mut best_other: Option<usize> = None;
+            let mut best_span = 0usize;
+            for (o_idx, &cnt) in self.w_cnt.iter().enumerate() {
+                if o_idx != idx && cnt >= 2 {
+                    let span = idx.abs_diff(o_idx);
+                    if span > best_span {
+                        best_span = span;
+                        best_other = Some(o_idx);
+                    }
                 }
             }
-        }
-        if let Some(o_idx) = best_other {
-            let du = u_curve(w) - u_curve(o_idx + 2);
-            if du.abs() > 1e-6 {
-                let raw_slope = (self.w_ema[idx] - self.w_ema[o_idx]) / du;
-                let clamped = raw_slope.clamp(0.04 * self.t_verify_base, 0.50 * self.t_verify_base);
-                self.t_verify_slope = 0.88 * self.t_verify_slope + 0.12 * clamped;
+            if let Some(o_idx) = best_other {
+                let du = u_curve(w) - u_curve(o_idx + 2);
+                if du.abs() > 1e-6 {
+                    let raw_slope = (self.w_ema[idx] - self.w_ema[o_idx]) / du;
+                    let clamped =
+                        raw_slope.clamp(0.04 * self.t_verify_base, 0.50 * self.t_verify_base);
+                    self.t_verify_slope = 0.88 * self.t_verify_slope + 0.12 * clamped;
+                }
             }
         }
         false
@@ -318,15 +330,23 @@ impl MtpAdaptiveController {
     pub(crate) fn calibrate_conf(&self, depth: usize, raw_conf: f32) -> f64 {
         let d = depth.min(MAX_QWEN4_DRAFT - 1);
         let c = f64::from(raw_conf).clamp(0.0, 1.0);
-        let scale = (self.ema_hit[d] / self.ema_conf[d].max(0.05)).clamp(0.40, 1.05);
+        let scale = (self.ema_hit[d] / self.ema_conf[d].max(0.05)).clamp(0.35, 1.05);
         (c * scale).clamp(0.0, 0.995)
     }
 
     #[must_use]
     fn predict_next_accept(&self, next_depth: usize, prev_p: f64) -> f64 {
         let d = next_depth.min(MAX_QWEN4_DRAFT - 1);
-        let empirical = self.ema_hit[d].clamp(0.15, 0.95);
-        (0.55 * empirical + 0.45 * (prev_p * 0.92)).clamp(0.15, 0.95)
+        if d <= 1 {
+            let empirical = self.ema_hit[d].clamp(0.15, 0.95);
+            (0.55 * empirical + 0.45 * (prev_p * 0.92)).clamp(0.15, 0.95)
+        } else {
+            // Recursive depths `>= 2` weight the observed per-depth hit rate more heavily so
+            // low-depth-2 workloads (e.g. math reasoning) avoid over-drafting while high-accept
+            // code/boilerplate runs still draft deep.
+            let empirical = self.ema_hit[d].clamp(0.10, 0.95);
+            (0.65 * empirical + 0.35 * (prev_p * 0.85)).clamp(0.10, 0.95)
+        }
     }
 
     #[must_use]

@@ -77,7 +77,7 @@ pub const MAX_QWEN4_VERIFY: usize = MAX_QWEN4_DFLASH2_DRAFT + 1;
 const _: () = assert!(MAX_QWEN4_DRAFT == MAX_QWEN4_VERIFY - 1);
 
 /// Maximum concurrent sequences supported by batched decoding (`step_batch`).
-pub const MAX_QWEN4_BATCH: usize = 16;
+pub const MAX_QWEN4_BATCH: usize = 64;
 
 /// Result of one speculative MTP decode round.
 #[derive(Debug, Clone)]
@@ -1430,7 +1430,7 @@ impl Scratch {
             qsa_split: if kv_mode == Qwen4KvMode::Fp8 {
                 Some(QsaSplitScratch::new(
                     stream,
-                    MAX_QWEN4_BATCH,
+                    MAX_QWEN4_VERIFY,
                     cfg.num_attention_heads,
                     cfg.head_dim,
                 )?)
@@ -1448,9 +1448,8 @@ impl Scratch {
             router_logits: stream.alloc_zeros::<bf16>(max_chunk * cfg.num_experts)?,
             topk_ids: stream.alloc_zeros::<i32>(max_chunk * cfg.num_experts_per_tok)?,
             topk_weights: stream.alloc_zeros::<f32>(max_chunk * cfg.num_experts_per_tok)?,
-            moe_dedup_meta: stream
-                .alloc_zeros::<u32>(MAX_QWEN4_BATCH * cfg.num_experts_per_tok * 3)?,
-            moe_dedup_count: stream.alloc_zeros::<i32>(1)?,
+            moe_dedup_meta: stream.alloc_zeros::<u32>(cfg.num_experts * 12)?,
+            moe_dedup_count: stream.alloc_zeros::<i32>(2)?,
             moe_down_part: stream
                 .alloc_zeros::<bf16>(MAX_QWEN4_BATCH * cfg.num_experts_per_tok * h)?,
             shared_gate_proj: stream
@@ -1473,9 +1472,9 @@ impl Scratch {
             )?,
             logits: stream.alloc_zeros::<bf16>(cfg.vocab_size)?,
             argmax_vals: stream
-                .alloc_zeros::<f32>(MAX_QWEN4_BATCH * cfg.vocab_size.div_ceil(16))?,
+                .alloc_zeros::<f32>(MAX_QWEN4_VERIFY * cfg.vocab_size.div_ceil(16))?,
             argmax_idxs: stream
-                .alloc_zeros::<i32>(MAX_QWEN4_BATCH * cfg.vocab_size.div_ceil(16))?,
+                .alloc_zeros::<i32>(MAX_QWEN4_VERIFY * cfg.vocab_size.div_ceil(16))?,
             sample_out: stream.alloc_zeros::<i32>(1)?,
         })
     }
@@ -1542,6 +1541,62 @@ fn dense_prefetch(m: &Qwen4DenseMatrix) -> &dyn Prefetch {
         Qwen4DenseMatrix::Bf16 { w, .. } => w,
         Qwen4DenseMatrix::Fp8(fp8) => &fp8.q,
         Qwen4DenseMatrix::Nvfp4(nv) => &nv.w,
+    }
+}
+
+fn push_dense_prefetch<'a>(out: &mut Vec<&'a dyn Prefetch>, m: &'a Qwen4DenseMatrix) {
+    match m {
+        Qwen4DenseMatrix::Bf16 { w, .. } => out.push(w),
+        Qwen4DenseMatrix::Fp8(fp8) => out.push(&fp8.q),
+        Qwen4DenseMatrix::Nvfp4(nv) => {
+            out.push(&nv.w);
+            out.push(&nv.s);
+        }
+    }
+}
+
+fn prefetch_dense_list(
+    linear: &Linear,
+    stream: &CudaStream,
+    mats: &[&Qwen4DenseMatrix],
+    pace: Pace,
+) -> anyhow::Result<()> {
+    let mut items: Vec<&dyn Prefetch> = Vec::with_capacity(mats.len() * 2);
+    for &m in mats {
+        push_dense_prefetch(&mut items, m);
+    }
+    linear.prefetch(stream, &items, pace)
+}
+
+fn prefetch_final_hc_and_lm_head(
+    linear: &Linear,
+    stream: &CudaStream,
+    final_hc: &HyperConnectionWeights,
+    lm_head: &Qwen4DenseMatrix,
+    pace: Pace,
+) -> anyhow::Result<()> {
+    let mut items: Vec<&dyn Prefetch> = Vec::with_capacity(6);
+    push_dense_prefetch(&mut items, &final_hc.input_mix_down);
+    push_dense_prefetch(&mut items, &final_hc.input_mix_up);
+    if let Qwen4DenseMatrix::Nvfp4(nv) = lm_head {
+        let w_prefix = PrefetchPrefix {
+            inner: &nv.w,
+            bytes: 21 << 20,
+        };
+        let s_prefix = PrefetchPrefix {
+            inner: &nv.s,
+            bytes: 3 << 20,
+        };
+        items.push(&w_prefix);
+        items.push(&s_prefix);
+        linear.prefetch(stream, &items, pace)
+    } else {
+        let lm_prefix = PrefetchPrefix {
+            inner: dense_prefetch(lm_head),
+            bytes: 24 << 20,
+        };
+        items.push(&lm_prefix);
+        linear.prefetch(stream, &items, pace)
     }
 }
 
@@ -1755,18 +1810,16 @@ impl DenseLinear {
             return lt.gemm_fp8_raw_batch(stream, ops, &mut raw, m);
         }
 
-        if (1..=MAX_QWEN4_BATCH).contains(&m)
-            && products.len() <= 4
-            && matches!(k, 512 | 2048 | 4096)
-        {
+        if (1..=16).contains(&m) && products.len() <= 4 && matches!(k, 512 | 2048 | 4096) {
             let x_ptr = products[0].x.device_ptr(stream).0;
             let same_x = products
                 .iter()
                 .all(|p| p.x.device_ptr(stream).0 == x_ptr && p.x.len() >= m * k);
             let total_n: usize = products.iter().map(|p| p.w.rows()).sum();
-            // Route dense projections (`total_n <= 32768`) to our evict-first PDL Tensor Core
-            // kernel (`100%` SM utilization on `N=2048` and `GDN/QSA`, bit-exact `m=1 == m=2..=16`),
-            // keeping full 248K `lm_head` on `LinearRows`.
+            // Route dense projections (`total_n <= 32768`, `m <= 16`) to our evict-first PDL
+            // Tensor Core kernel (reads weights ONCE, bit-exact `m=1 == m=2..=16`), keeping
+            // full 248K `lm_head` on `LinearRows` and `m > 16` dense projections on native FP8
+            // Tensor Core GEMM (`gemm_raw`, single weight read across `m = 32/64`).
             if same_x && total_n <= 32_768 {
                 let mut segs = [(0u64, 0u64, 0u64, 0usize); 4];
                 for (i, p) in products.iter_mut().enumerate() {
@@ -1784,7 +1837,10 @@ impl DenseLinear {
             }
         }
 
-        if (1..=32).contains(&m) && self.rows.supports(k) {
+        let total_n: usize = products.iter().map(|p| p.w.rows()).sum();
+        if ((1..=16).contains(&m) || ((1..=32).contains(&m) && total_n > 32_768))
+            && self.rows.supports(k)
+        {
             let mut rps: Vec<RowsProduct<'_>> = products
                 .iter_mut()
                 .map(|p| match p.w {
@@ -6400,12 +6456,13 @@ impl Qwen4Model {
                         if prefetch_active {
                             self.linear.linear.join_prefetch(&self.stream)?;
                         }
-                        self.linear.linear.prefetch(
+                        prefetch_dense_list(
+                            &self.linear.linear,
                             &self.stream,
                             &[
-                                dense_prefetch(&gdn.out_proj),
-                                dense_prefetch(&lw.mlp_hc.input_mix_down),
-                                dense_prefetch(&lw.mlp_hc.input_mix_up),
+                                &gdn.out_proj,
+                                &lw.mlp_hc.input_mix_down,
+                                &lw.mlp_hc.input_mix_up,
                             ],
                             Pace::Rate(prefetch_rate),
                         )?;
@@ -6490,12 +6547,13 @@ impl Qwen4Model {
                         if prefetch_active {
                             self.linear.linear.join_prefetch(&self.stream)?;
                         }
-                        self.linear.linear.prefetch(
+                        prefetch_dense_list(
+                            &self.linear.linear,
                             &self.stream,
                             &[
-                                dense_prefetch(&qsa.o_proj),
-                                dense_prefetch(&lw.mlp_hc.input_mix_down),
-                                dense_prefetch(&lw.mlp_hc.input_mix_up),
+                                &qsa.o_proj,
+                                &lw.mlp_hc.input_mix_down,
+                                &lw.mlp_hc.input_mix_up,
                             ],
                             Pace::Rate(prefetch_rate),
                         )?;
@@ -6649,50 +6707,76 @@ impl Qwen4Model {
                     if rows == 1 {
                         match &next_lw.attn {
                             Qwen4AttnWeights::Linear(g) => {
-                                self.linear.linear.prefetch(
-                                    &self.stream,
-                                    &[
-                                        dense_prefetch(&next_lw.attn_hc.input_mix_down),
-                                        dense_prefetch(&next_lw.attn_hc.input_mix_up),
-                                        dense_prefetch(&g.in_proj_qkv),
-                                    ],
-                                    Pace::Rate(prefetch_rate * 0.85),
-                                )?;
+                                if g.in_proj_qkv.is_nvfp4() {
+                                    prefetch_dense_list(
+                                        &self.linear.linear,
+                                        &self.stream,
+                                        &[
+                                            &next_lw.attn_hc.input_mix_down,
+                                            &next_lw.attn_hc.input_mix_up,
+                                            &g.in_proj_qkv,
+                                            &g.in_proj_z,
+                                        ],
+                                        Pace::Rate(prefetch_rate * 0.85),
+                                    )?;
+                                } else {
+                                    prefetch_dense_list(
+                                        &self.linear.linear,
+                                        &self.stream,
+                                        &[
+                                            &next_lw.attn_hc.input_mix_down,
+                                            &next_lw.attn_hc.input_mix_up,
+                                            &g.in_proj_qkv,
+                                        ],
+                                        Pace::Rate(prefetch_rate * 0.85),
+                                    )?;
+                                }
                             }
                             Qwen4AttnWeights::Full(q) => {
-                                self.linear.linear.prefetch(
-                                    &self.stream,
-                                    &[
-                                        dense_prefetch(&next_lw.attn_hc.input_mix_down),
-                                        dense_prefetch(&next_lw.attn_hc.input_mix_up),
-                                        dense_prefetch(&q.q_proj),
-                                    ],
-                                    Pace::Rate(prefetch_rate * 0.85),
-                                )?;
+                                if q.q_proj.is_nvfp4() {
+                                    prefetch_dense_list(
+                                        &self.linear.linear,
+                                        &self.stream,
+                                        &[
+                                            &next_lw.attn_hc.input_mix_down,
+                                            &next_lw.attn_hc.input_mix_up,
+                                            &q.q_proj,
+                                            &q.k_proj,
+                                            &q.v_proj,
+                                        ],
+                                        Pace::Rate(prefetch_rate * 0.85),
+                                    )?;
+                                } else {
+                                    prefetch_dense_list(
+                                        &self.linear.linear,
+                                        &self.stream,
+                                        &[
+                                            &next_lw.attn_hc.input_mix_down,
+                                            &next_lw.attn_hc.input_mix_up,
+                                            &q.q_proj,
+                                        ],
+                                        Pace::Rate(prefetch_rate * 0.85),
+                                    )?;
+                                }
                             }
                         }
                     } else {
-                        self.linear.linear.prefetch(
+                        prefetch_dense_list(
+                            &self.linear.linear,
                             &self.stream,
                             &[
-                                dense_prefetch(&next_lw.attn_hc.input_mix_down),
-                                dense_prefetch(&next_lw.attn_hc.input_mix_up),
+                                &next_lw.attn_hc.input_mix_down,
+                                &next_lw.attn_hc.input_mix_up,
                             ],
                             Pace::Rate(prefetch_rate * 0.75),
                         )?;
                     }
                 } else {
-                    let lm_prefix = PrefetchPrefix {
-                        inner: dense_prefetch(&self.weights.lm_head),
-                        bytes: 24 << 20,
-                    };
-                    self.linear.linear.prefetch(
+                    prefetch_final_hc_and_lm_head(
+                        &self.linear.linear,
                         &self.stream,
-                        &[
-                            dense_prefetch(&self.weights.final_hc.input_mix_down),
-                            dense_prefetch(&self.weights.final_hc.input_mix_up),
-                            &lm_prefix,
-                        ],
+                        &self.weights.final_hc,
+                        &self.weights.lm_head,
                         Pace::Rate(prefetch_rate),
                     )?;
                 }
@@ -7533,12 +7617,13 @@ impl Qwen4Model {
                         if prefetch_active {
                             self.linear.linear.join_prefetch(&self.stream)?;
                         }
-                        self.linear.linear.prefetch(
+                        prefetch_dense_list(
+                            &self.linear.linear,
                             &self.stream,
                             &[
-                                dense_prefetch(&gdn.out_proj),
-                                dense_prefetch(&lw.mlp_hc.input_mix_down),
-                                dense_prefetch(&lw.mlp_hc.input_mix_up),
+                                &gdn.out_proj,
+                                &lw.mlp_hc.input_mix_down,
+                                &lw.mlp_hc.input_mix_up,
                             ],
                             Pace::Rate(prefetch_rate),
                         )?;
@@ -7663,12 +7748,13 @@ impl Qwen4Model {
                         if prefetch_active {
                             self.linear.linear.join_prefetch(&self.stream)?;
                         }
-                        self.linear.linear.prefetch(
+                        prefetch_dense_list(
+                            &self.linear.linear,
                             &self.stream,
                             &[
-                                dense_prefetch(&qsa.o_proj),
-                                dense_prefetch(&lw.mlp_hc.input_mix_down),
-                                dense_prefetch(&lw.mlp_hc.input_mix_up),
+                                &qsa.o_proj,
+                                &lw.mlp_hc.input_mix_down,
+                                &lw.mlp_hc.input_mix_up,
                             ],
                             Pace::Rate(prefetch_rate),
                         )?;
@@ -7901,50 +7987,76 @@ impl Qwen4Model {
                     if rows == 1 {
                         match &next_lw.attn {
                             Qwen4AttnWeights::Linear(g) => {
-                                self.linear.linear.prefetch(
-                                    &self.stream,
-                                    &[
-                                        dense_prefetch(&next_lw.attn_hc.input_mix_down),
-                                        dense_prefetch(&next_lw.attn_hc.input_mix_up),
-                                        dense_prefetch(&g.in_proj_qkv),
-                                    ],
-                                    Pace::Rate(prefetch_rate * 0.85),
-                                )?;
+                                if g.in_proj_qkv.is_nvfp4() {
+                                    prefetch_dense_list(
+                                        &self.linear.linear,
+                                        &self.stream,
+                                        &[
+                                            &next_lw.attn_hc.input_mix_down,
+                                            &next_lw.attn_hc.input_mix_up,
+                                            &g.in_proj_qkv,
+                                            &g.in_proj_z,
+                                        ],
+                                        Pace::Rate(prefetch_rate * 0.85),
+                                    )?;
+                                } else {
+                                    prefetch_dense_list(
+                                        &self.linear.linear,
+                                        &self.stream,
+                                        &[
+                                            &next_lw.attn_hc.input_mix_down,
+                                            &next_lw.attn_hc.input_mix_up,
+                                            &g.in_proj_qkv,
+                                        ],
+                                        Pace::Rate(prefetch_rate * 0.85),
+                                    )?;
+                                }
                             }
                             Qwen4AttnWeights::Full(q) => {
-                                self.linear.linear.prefetch(
-                                    &self.stream,
-                                    &[
-                                        dense_prefetch(&next_lw.attn_hc.input_mix_down),
-                                        dense_prefetch(&next_lw.attn_hc.input_mix_up),
-                                        dense_prefetch(&q.q_proj),
-                                    ],
-                                    Pace::Rate(prefetch_rate * 0.85),
-                                )?;
+                                if q.q_proj.is_nvfp4() {
+                                    prefetch_dense_list(
+                                        &self.linear.linear,
+                                        &self.stream,
+                                        &[
+                                            &next_lw.attn_hc.input_mix_down,
+                                            &next_lw.attn_hc.input_mix_up,
+                                            &q.q_proj,
+                                            &q.k_proj,
+                                            &q.v_proj,
+                                        ],
+                                        Pace::Rate(prefetch_rate * 0.85),
+                                    )?;
+                                } else {
+                                    prefetch_dense_list(
+                                        &self.linear.linear,
+                                        &self.stream,
+                                        &[
+                                            &next_lw.attn_hc.input_mix_down,
+                                            &next_lw.attn_hc.input_mix_up,
+                                            &q.q_proj,
+                                        ],
+                                        Pace::Rate(prefetch_rate * 0.85),
+                                    )?;
+                                }
                             }
                         }
                     } else {
-                        self.linear.linear.prefetch(
+                        prefetch_dense_list(
+                            &self.linear.linear,
                             &self.stream,
                             &[
-                                dense_prefetch(&next_lw.attn_hc.input_mix_down),
-                                dense_prefetch(&next_lw.attn_hc.input_mix_up),
+                                &next_lw.attn_hc.input_mix_down,
+                                &next_lw.attn_hc.input_mix_up,
                             ],
                             Pace::Rate(prefetch_rate * 0.75),
                         )?;
                     }
                 } else {
-                    let lm_prefix = PrefetchPrefix {
-                        inner: dense_prefetch(&self.weights.lm_head),
-                        bytes: 24 << 20,
-                    };
-                    self.linear.linear.prefetch(
+                    prefetch_final_hc_and_lm_head(
+                        &self.linear.linear,
                         &self.stream,
-                        &[
-                            dense_prefetch(&self.weights.final_hc.input_mix_down),
-                            dense_prefetch(&self.weights.final_hc.input_mix_up),
-                            &lm_prefix,
-                        ],
+                        &self.weights.final_hc,
+                        &self.weights.lm_head,
                         Pace::Rate(prefetch_rate),
                     )?;
                 }
@@ -8588,13 +8700,25 @@ impl Qwen4Model {
         {
             return Ok(());
         }
-        if self.scratch.qsa_split.is_none() && self.kv_mode != Qwen4KvMode::Bf16 {
+        let need_rows = max_batch.max(MAX_QWEN4_VERIFY);
+        if self.kv_mode != Qwen4KvMode::Bf16
+            && self
+                .scratch
+                .qsa_split
+                .as_ref()
+                .is_none_or(|s| s.max_rows() < need_rows)
+        {
             self.scratch.qsa_split = Some(QsaSplitScratch::new(
                 &self.stream,
-                MAX_QWEN4_BATCH,
+                need_rows,
                 self.config.num_attention_heads,
                 self.config.head_dim,
             )?);
+        }
+        let argmax_need = need_rows * self.config.vocab_size.div_ceil(16);
+        if self.scratch.argmax_vals.len() < argmax_need {
+            self.scratch.argmax_vals = self.stream.alloc_zeros::<f32>(argmax_need)?;
+            self.scratch.argmax_idxs = self.stream.alloc_zeros::<i32>(argmax_need)?;
         }
         let mut extra_slots = self.batch.take().map(|b| b.extra_slots).unwrap_or_default();
         while 1 + extra_slots.len() < max_batch {
@@ -8794,7 +8918,7 @@ impl Qwen4Model {
                 "step_batch batch={batch} exceeds reserved max_batch={}",
                 batch_rt.max_batch
             );
-            let mut seen_mask = 0u32;
+            let mut seen_mask = 0u64;
             let mut slot_ids_h = [0i32; MAX_QWEN4_BATCH];
             let mut positions_h = [0i32; MAX_QWEN4_BATCH];
             let mut any_sparse = false;
@@ -8804,7 +8928,7 @@ impl Qwen4Model {
                     "slot {s} out of range (max_batch={})",
                     batch_rt.max_batch
                 );
-                let bit = 1u32 << s;
+                let bit = 1u64 << s;
                 ensure!((seen_mask & bit) == 0, "duplicate slot {s} in step_batch");
                 seen_mask |= bit;
                 let pos = if s == 0 {
@@ -8825,12 +8949,19 @@ impl Qwen4Model {
             }
 
             let all_greedy = samplings.iter().all(Sampling::is_greedy);
-            let need_logits =
-                !all_greedy || self.linear.cublaslt.is_some() || self.weights.lm_head.k() != 2048;
-            if need_logits && batch_rt.batch_logits.is_none() {
+            let need_logits = !all_greedy
+                || self.linear.cublaslt.is_some()
+                || self.weights.lm_head.k() != 2048
+                || (batch > 32 && !self.weights.lm_head.is_nvfp4());
+            if need_logits
+                && batch_rt
+                    .batch_logits
+                    .as_ref()
+                    .is_none_or(|b| b.len() < batch * self.config.vocab_size)
+            {
                 batch_rt.batch_logits = Some(
                     self.stream
-                        .alloc_zeros::<bf16>(MAX_QWEN4_BATCH * self.config.vocab_size)?,
+                        .alloc_zeros::<bf16>(batch_rt.max_batch * self.config.vocab_size)?,
                 );
             }
 
@@ -9148,12 +9279,13 @@ impl Qwen4Model {
                         if prefetch_active {
                             self.linear.linear.join_prefetch(&self.stream)?;
                         }
-                        self.linear.linear.prefetch(
+                        prefetch_dense_list(
+                            &self.linear.linear,
                             &self.stream,
                             &[
-                                dense_prefetch(&gdn.out_proj),
-                                dense_prefetch(&lw.mlp_hc.input_mix_down),
-                                dense_prefetch(&lw.mlp_hc.input_mix_up),
+                                &gdn.out_proj,
+                                &lw.mlp_hc.input_mix_down,
+                                &lw.mlp_hc.input_mix_up,
                             ],
                             Pace::Rate(prefetch_rate),
                         )?;
@@ -9253,12 +9385,13 @@ impl Qwen4Model {
                         if prefetch_active {
                             self.linear.linear.join_prefetch(&self.stream)?;
                         }
-                        self.linear.linear.prefetch(
+                        prefetch_dense_list(
+                            &self.linear.linear,
                             &self.stream,
                             &[
-                                dense_prefetch(&qsa.o_proj),
-                                dense_prefetch(&lw.mlp_hc.input_mix_down),
-                                dense_prefetch(&lw.mlp_hc.input_mix_up),
+                                &qsa.o_proj,
+                                &lw.mlp_hc.input_mix_down,
+                                &lw.mlp_hc.input_mix_up,
                             ],
                             Pace::Rate(prefetch_rate),
                         )?;
@@ -9442,26 +9575,21 @@ impl Qwen4Model {
                 }
                 if l + 1 < cfg.num_hidden_layers {
                     let next_lw = &self.weights.layers[l + 1];
-                    self.linear.linear.prefetch(
+                    prefetch_dense_list(
+                        &self.linear.linear,
                         &self.stream,
                         &[
-                            dense_prefetch(&next_lw.attn_hc.input_mix_down),
-                            dense_prefetch(&next_lw.attn_hc.input_mix_up),
+                            &next_lw.attn_hc.input_mix_down,
+                            &next_lw.attn_hc.input_mix_up,
                         ],
                         Pace::Rate(prefetch_rate * 0.8),
                     )?;
                 } else {
-                    let lm_prefix = PrefetchPrefix {
-                        inner: dense_prefetch(&self.weights.lm_head),
-                        bytes: 24 << 20,
-                    };
-                    self.linear.linear.prefetch(
+                    prefetch_final_hc_and_lm_head(
+                        &self.linear.linear,
                         &self.stream,
-                        &[
-                            dense_prefetch(&self.weights.final_hc.input_mix_down),
-                            dense_prefetch(&self.weights.final_hc.input_mix_up),
-                            &lm_prefix,
-                        ],
+                        &self.weights.final_hc,
+                        &self.weights.lm_head,
                         Pace::Rate(prefetch_rate),
                     )?;
                 }

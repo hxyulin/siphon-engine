@@ -116,6 +116,12 @@ impl QsaSplitScratch {
             part_o: stream.alloc_zeros::<f32>(ml_elems * head_dim)?,
         })
     }
+
+    /// Maximum rows currently backed by this split-KV scratch buffer.
+    #[must_use]
+    pub const fn max_rows(&self) -> usize {
+        self.max_rows
+    }
 }
 
 /// dedup (up to `256`-row prefill chunks below 64K context and `32`-row tiles at 64K–512K+).
@@ -363,6 +369,12 @@ pub struct Qwen4Ops {
     experts_down_combine_decode: CudaFunction,
     experts_gate_up_dedup: CudaFunction,
     experts_down_dedup: CudaFunction,
+    experts_gate_up_dedup_mma16: CudaFunction,
+    experts_gate_up_dedup_mma32: CudaFunction,
+    experts_gate_up_dedup_mma64: CudaFunction,
+    experts_down_dedup_mma16: CudaFunction,
+    experts_down_dedup_mma32: CudaFunction,
+    experts_down_dedup_mma64: CudaFunction,
     experts_reduce_shared: CudaFunction,
     experts_gate_up_rows: CudaFunction,
     experts_down_combine_rows: CudaFunction,
@@ -390,6 +402,8 @@ pub struct Qwen4Ops {
     lm_head_nvfp4_argmax_1row: CudaFunction,
     lm_head_nvfp4_argmax_rows: CudaFunction,
     lm_head_nvfp4_argmax_rows16: CudaFunction,
+    lm_head_nvfp4_argmax_rows32: CudaFunction,
+    lm_head_nvfp4_argmax_rows64: CudaFunction,
     lm_head_nvfp4_rows: CudaFunction,
     scale_f32_to_bf16: CudaFunction,
     gemv_fp8: CudaFunction,
@@ -590,6 +604,12 @@ impl Qwen4Ops {
             experts_down_combine_decode: get("qwen4_experts_down_combine_nvfp4_decode")?,
             experts_gate_up_dedup: get("qwen4_experts_gate_up_nvfp4_dedup")?,
             experts_down_dedup: get("qwen4_experts_down_nvfp4_dedup")?,
+            experts_gate_up_dedup_mma16: get("qwen4_experts_gate_up_nvfp4_dedup_mma16")?,
+            experts_gate_up_dedup_mma32: get("qwen4_experts_gate_up_nvfp4_dedup_mma32")?,
+            experts_gate_up_dedup_mma64: get("qwen4_experts_gate_up_nvfp4_dedup_mma64")?,
+            experts_down_dedup_mma16: get("qwen4_experts_down_nvfp4_dedup_mma16")?,
+            experts_down_dedup_mma32: get("qwen4_experts_down_nvfp4_dedup_mma32")?,
+            experts_down_dedup_mma64: get("qwen4_experts_down_nvfp4_dedup_mma64")?,
             experts_reduce_shared: get("qwen4_experts_reduce_shared")?,
             experts_gate_up_rows: get("qwen4_experts_gate_up_nvfp4_rows")?,
             experts_down_combine_rows: get("qwen4_experts_down_combine_nvfp4_rows")?,
@@ -619,6 +639,8 @@ impl Qwen4Ops {
             lm_head_nvfp4_argmax_1row: get("qwen4_lm_head_nvfp4_argmax_1row")?,
             lm_head_nvfp4_argmax_rows: get("qwen4_lm_head_nvfp4_argmax_rows")?,
             lm_head_nvfp4_argmax_rows16: get("qwen4_lm_head_nvfp4_argmax_rows16")?,
+            lm_head_nvfp4_argmax_rows32: get("qwen4_lm_head_nvfp4_argmax_rows32")?,
+            lm_head_nvfp4_argmax_rows64: get("qwen4_lm_head_nvfp4_argmax_rows64")?,
             lm_head_nvfp4_rows: get("qwen4_lm_head_nvfp4_rows")?,
             scale_f32_to_bf16: get("qwen4_scale_f32_to_bf16")?,
             gemv_fp8: get("qwen4_gemv_fp8")?,
@@ -1024,8 +1046,8 @@ impl Qwen4Ops {
         const SPLITS: usize = 8;
 
         ensure!(
-            (1..=16).contains(&rows),
-            "hc_fp8_fused_rows requires 1..=16 rows"
+            (1..=64).contains(&rows),
+            "hc_fp8_fused_rows requires 1..=64 rows"
         );
         let down_q = down_q.view();
         let down_s = down_s.view();
@@ -1053,13 +1075,17 @@ impl Qwen4Ops {
 
         let rows_i = i32::try_from(rows)?;
         let stride_i = i32::try_from(stride)?;
-        let (down_fn, down_tiles) = if rows <= 8 {
-            (&self.hc_down_splitk_fp8_rows, 32u32)
+        let (down_fn, down_tiles, row_tiles) = if rows <= 8 {
+            (&self.hc_down_splitk_fp8_rows, 32u32, 1u32)
         } else {
-            (&self.hc_down_splitk_fp8_rows16, 16u32)
+            (
+                &self.hc_down_splitk_fp8_rows16,
+                16u32,
+                u32::try_from(rows.div_ceil(16))?,
+            )
         };
         let down_cfg = LaunchConfig {
-            grid_dim: (down_tiles + u32::from(has_inj), SPLITS as u32, 1),
+            grid_dim: (down_tiles + u32::from(has_inj), SPLITS as u32, row_tiles),
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -1104,7 +1130,7 @@ impl Qwen4Ops {
 
         let up_cfg = if rows > 8 {
             LaunchConfig {
-                grid_dim: ((HIDDEN / 16) as u32, 1, 1),
+                grid_dim: ((HIDDEN / 16) as u32, row_tiles, 1),
                 block_dim: (BLOCK_256, 1, 1),
                 shared_mem_bytes: 0,
             }
@@ -3333,16 +3359,17 @@ impl Qwen4Ops {
         norm_topk: bool,
     ) -> anyhow::Result<()> {
         ensure!(
-            (2..=16).contains(&rows),
-            "moe_router_dedup_256 requires rows in 2..=16"
+            (2..=64).contains(&rows),
+            "moe_router_dedup_256 requires rows in 2..=64"
         );
         let logits = logits.view();
         ensure!(logits.len() >= rows * 256);
         ensure!(topk_ids.len() >= rows * 8 && topk_weights.len() >= rows * 8);
-        ensure!(dedup_meta.len() >= rows * 8 * 3 && !dedup_count.is_empty());
+        let max_unique = (rows * 8).min(256);
+        ensure!(dedup_meta.len() >= max_unique * 12 && dedup_count.len() >= 2);
         let rows_i = i32::try_from(rows)?;
         let norm_i = i32::from(norm_topk);
-        let block_threads = u32::try_from(rows.max(8) * 32)?;
+        let block_threads = u32::try_from(rows.clamp(8, 32) * 32)?;
         let cfg = LaunchConfig {
             grid_dim: (1, 1, 1),
             block_dim: (block_threads, 1, 1),
@@ -3434,7 +3461,8 @@ impl Qwen4Ops {
     /// Returns an error if shapes are invalid or any CUDA launch fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors the three deduplicated expert MLP CUDA kernels plus optional sync event"
+        clippy::too_many_lines,
+        reason = "mirrors the three deduplicated expert MLP CUDA kernels plus SIMT/MMA dispatch and optional sync event"
     )]
     pub fn experts_nvfp4_dedup_with_wait(
         &self,
@@ -3463,22 +3491,68 @@ impl Qwen4Ops {
         shared_ready: Option<&CudaEvent>,
     ) -> anyhow::Result<()> {
         ensure!(
-            (2..=16).contains(&rows) && hidden == 2048 && inter == 512,
-            "experts_nvfp4_dedup requires rows in 2..=16, hidden=2048, inter=512"
+            (2..=64).contains(&rows) && hidden == 2048 && inter == 512,
+            "experts_nvfp4_dedup requires rows in 2..=64, hidden=2048, inter=512"
         );
+        ensure!(dedup_count.len() >= 2, "dedup_count requires >= 2 entries");
         let x = x.view();
         let shared_out = shared_out.view();
         let shared_gate = shared_gate.view();
         let mut out = out.view_mut();
-        let max_unique = u32::try_from(rows * 8)?;
+        let max_unique = u32::try_from((rows * 8).min(256))?;
         let rows_i = i32::try_from(rows)?;
         let inter_i = i32::try_from(inter)?;
         let hidden_i = i32::try_from(hidden)?;
-        let gu_cfg = LaunchConfig {
-            grid_dim: (u32::try_from(inter / 8)?, max_unique, 1),
-            block_dim: (BLOCK_256, 1, 1),
-            shared_mem_bytes: 0,
+
+        let (gu_fn, gu_cfg, dn_fn, dn_cfg) = if rows <= 8 {
+            // Keep `rows <= 8` (including MTP/DFlash2 verify) on pure SIMT for 100% 0-ULP parity.
+            (
+                &self.experts_gate_up_dedup,
+                LaunchConfig {
+                    grid_dim: (u32::try_from(inter / 8)?, max_unique, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &self.experts_down_dedup,
+                LaunchConfig {
+                    grid_dim: (u32::try_from(hidden / 32)?, max_unique, 1),
+                    block_dim: (BLOCK_128, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            )
+        } else {
+            let (gf, df) = if rows <= 16 {
+                (
+                    &self.experts_gate_up_dedup_mma16,
+                    &self.experts_down_dedup_mma16,
+                )
+            } else if rows <= 32 {
+                (
+                    &self.experts_gate_up_dedup_mma32,
+                    &self.experts_down_dedup_mma32,
+                )
+            } else {
+                (
+                    &self.experts_gate_up_dedup_mma64,
+                    &self.experts_down_dedup_mma64,
+                )
+            };
+            (
+                gf,
+                LaunchConfig {
+                    grid_dim: (u32::try_from(inter / 32)?, max_unique, 1),
+                    block_dim: (BLOCK_128, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                df,
+                LaunchConfig {
+                    grid_dim: (u32::try_from(hidden / 32)?, max_unique, 1),
+                    block_dim: (64, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            )
         };
+
         let mut gu_args = KernelArgs::default();
         gu_args
             .ptr(&x, stream)
@@ -3494,11 +3568,6 @@ impl Qwen4Ops {
             .i32(inter_i)
             .i32(hidden_i);
 
-        let dn_cfg = LaunchConfig {
-            grid_dim: (u32::try_from(hidden / 32)?, max_unique, 1),
-            block_dim: (BLOCK_128, 1, 1),
-            shared_mem_bytes: 0,
-        };
         let mut dn_args = KernelArgs::default();
         dn_args
             .ptr(&*mid, stream)
@@ -3527,8 +3596,8 @@ impl Qwen4Ops {
             .i32(hidden_i);
         // SAFETY: buffer shapes validated above; no pre-wait global loads.
         unsafe {
-            gu_args.launch_pdl(stream, &self.experts_gate_up_dedup, gu_cfg)?;
-            dn_args.launch_pdl(stream, &self.experts_down_dedup, dn_cfg)?;
+            gu_args.launch_pdl(stream, gu_fn, gu_cfg)?;
+            dn_args.launch_pdl(stream, dn_fn, dn_cfg)?;
         }
         if let Some(ev) = shared_ready {
             stream.wait(ev)?;
@@ -4431,8 +4500,8 @@ impl Qwen4Ops {
         vocab: usize,
     ) -> anyhow::Result<()> {
         ensure!(
-            (1..=16).contains(&rows),
-            "lm_head_nvfp4_argmax_rows requires rows in 1..=16, got {rows}"
+            (1..=64).contains(&rows),
+            "lm_head_nvfp4_argmax_rows requires rows in 1..=64, got {rows}"
         );
         let cta_tiles = vocab.div_ceil(128);
         let x = x.view();
@@ -4462,8 +4531,12 @@ impl Qwen4Ops {
         };
         let func = if rows <= 8 {
             &self.lm_head_nvfp4_argmax_rows
-        } else {
+        } else if rows <= 16 {
             &self.lm_head_nvfp4_argmax_rows16
+        } else if rows <= 32 {
+            &self.lm_head_nvfp4_argmax_rows32
+        } else {
+            &self.lm_head_nvfp4_argmax_rows64
         };
         // SAFETY: only read-only weights `(w, s, s2)` are preloaded before `pdl_wait()`.
         unsafe {
@@ -4898,8 +4971,8 @@ impl Qwen4Ops {
         n1: usize,
     ) -> anyhow::Result<()> {
         ensure!(
-            (1..=16).contains(&rows),
-            "small_bf16_k2048_rows requires 1..=16 rows"
+            (1..=64).contains(&rows),
+            "small_bf16_k2048_rows requires 1..=64 rows"
         );
         let w0 = w0.view();
         let w1 = w1.view();
@@ -4908,13 +4981,17 @@ impl Qwen4Ops {
         let mut out1 = out1.view_mut();
         ensure!(w0.len() >= n0 * 2048 && w1.len() >= n1 * 2048 && x.len() >= rows * 2048);
         ensure!(out0.len() >= rows * n0 && out1.len() >= rows * n1);
-        let (func, tile_rows) = if rows <= 8 {
-            (&self.small_bf16_k2048_rows, 4usize)
+        let (func, tile_rows, row_tiles) = if rows <= 8 {
+            (&self.small_bf16_k2048_rows, 4usize, 1u32)
         } else {
-            (&self.small_bf16_k2048_rows16, 8usize)
+            (
+                &self.small_bf16_k2048_rows16,
+                8usize,
+                u32::try_from(rows.div_ceil(16))?,
+            )
         };
         let cfg = LaunchConfig {
-            grid_dim: (u32::try_from((n0 + n1).div_ceil(tile_rows))?, 1, 1),
+            grid_dim: (u32::try_from((n0 + n1).div_ceil(tile_rows))?, row_tiles, 1),
             block_dim: (BLOCK_256, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -4957,8 +5034,8 @@ impl Qwen4Ops {
         inter: usize,
     ) -> anyhow::Result<()> {
         ensure!(
-            (1..=16).contains(&rows),
-            "shared_gate_up_swiglu_fp8_rows requires 1..=16 rows"
+            (1..=64).contains(&rows),
+            "shared_gate_up_swiglu_fp8_rows requires 1..=64 rows"
         );
         let gate_q = gate_q.view();
         let gate_s = gate_s.view();
@@ -4969,8 +5046,16 @@ impl Qwen4Ops {
         ensure!(gate_q.len() >= inter * 2048 && gate_s.len() >= inter);
         ensure!(up_q.len() >= inter * 2048 && up_s.len() >= inter);
         ensure!(x.len() >= rows * 2048 && act_out.len() >= rows * inter);
+        let (func, row_tiles) = if rows <= 8 {
+            (&self.shared_gate_up_swiglu_fp8_rows, 1u32)
+        } else {
+            (
+                &self.shared_gate_up_swiglu_fp8_rows16,
+                u32::try_from(rows.div_ceil(16))?,
+            )
+        };
         let cfg = LaunchConfig {
-            grid_dim: (u32::try_from(inter.div_ceil(4))?, 1, 1),
+            grid_dim: (u32::try_from(inter.div_ceil(4))?, row_tiles, 1),
             block_dim: (BLOCK_256, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -4983,11 +5068,6 @@ impl Qwen4Ops {
             .ptr_mut(&mut act_out, stream)
             .i32(i32::try_from(rows)?)
             .i32(i32::try_from(inter)?);
-        let func = if rows <= 8 {
-            &self.shared_gate_up_swiglu_fp8_rows
-        } else {
-            &self.shared_gate_up_swiglu_fp8_rows16
-        };
         // SAFETY: buffer shapes validated above; kernel preloads read-only weights/scales before `pdl_wait()`.
         unsafe {
             args.launch_pdl(stream, func, cfg)?;
@@ -5010,25 +5090,47 @@ impl Qwen4Ops {
         k: usize,
     ) -> anyhow::Result<()> {
         ensure!(
-            (1..=16).contains(&rows) && (1..=4).contains(&segs.len()),
-            "linear_fp8_warp_rows requires 1..=16 rows and 1..=4 segments"
+            (1..=64).contains(&rows) && (1..=4).contains(&segs.len()),
+            "linear_fp8_warp_rows requires 1..=64 rows and 1..=4 segments"
         );
-        let (func, block_dim, tile_rows) = match (k, rows) {
-            (512, 1) => (&self.linear_fp8_k512_warp_rows, 64u32, 8usize),
-            (512, 2..=8) => (&self.linear_fp8_k512_warp_rows_b8, 64u32, 16usize),
-            (512, 9..=16) => (&self.linear_fp8_k512_warp_rows16, BLOCK_128, 16usize),
-            (2048, 1) => (&self.linear_fp8_k2048_warp_rows, 64u32, 16usize),
-            (2048, 2..=8) if !cfg!(sm89) => (&self.linear_fp8_k2048_warp_rows, 64u32, 16usize),
-            (2048, 2..=8) => (&self.linear_fp8_k2048_warp_rows_b8, 64u32, 32usize),
-            (2048, 9..=16) => (&self.linear_fp8_k2048_warp_rows16, BLOCK_128, 32usize),
-            (4096, 1) => (&self.linear_fp8_k4096_warp_rows, BLOCK_128, 8usize),
-            (4096, 2..=8) => (&self.linear_fp8_k4096_warp_rows_b8, BLOCK_128, 16usize),
-            (4096, 9..=16) => (&self.linear_fp8_k4096_warp_rows16, BLOCK_256, 16usize),
+        let (func, block_dim, tile_rows, row_tiles) = match (k, rows) {
+            (512, 1) => (&self.linear_fp8_k512_warp_rows, 64u32, 8usize, 1u32),
+            (512, 2..=8) => (&self.linear_fp8_k512_warp_rows_b8, 64u32, 16usize, 1u32),
+            (512, 9..=64) => (
+                &self.linear_fp8_k512_warp_rows16,
+                BLOCK_128,
+                16usize,
+                u32::try_from(rows.div_ceil(16))?,
+            ),
+            (2048, 1) => (&self.linear_fp8_k2048_warp_rows, 64u32, 16usize, 1u32),
+            (2048, 2..=8) if !cfg!(sm89) => {
+                (&self.linear_fp8_k2048_warp_rows, 64u32, 16usize, 1u32)
+            }
+            (2048, 2..=8) => (&self.linear_fp8_k2048_warp_rows_b8, 64u32, 32usize, 1u32),
+            (2048, 9..=64) => (
+                &self.linear_fp8_k2048_warp_rows16,
+                BLOCK_128,
+                32usize,
+                u32::try_from(rows.div_ceil(16))?,
+            ),
+            (4096, 1) => (&self.linear_fp8_k4096_warp_rows, BLOCK_128, 8usize, 1u32),
+            (4096, 2..=8) => (
+                &self.linear_fp8_k4096_warp_rows_b8,
+                BLOCK_128,
+                16usize,
+                1u32,
+            ),
+            (4096, 9..=64) => (
+                &self.linear_fp8_k4096_warp_rows16,
+                BLOCK_256,
+                16usize,
+                u32::try_from(rows.div_ceil(16))?,
+            ),
             _ => anyhow::bail!("linear_fp8_warp_rows unsupported k={k}"),
         };
         let total_n: usize = segs.iter().map(|s| s.3).sum();
         let cfg = LaunchConfig {
-            grid_dim: (u32::try_from(total_n.div_ceil(tile_rows))?, 1, 1),
+            grid_dim: (u32::try_from(total_n.div_ceil(tile_rows))?, row_tiles, 1),
             block_dim: (block_dim, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -7139,7 +7241,7 @@ impl Qwen4Ops {
                 .arg(&batch_i)
                 .launch(LaunchConfig {
                     grid_dim: (1, 1, 1),
-                    block_dim: (32, 1, 1),
+                    block_dim: (u32::try_from(batch.next_multiple_of(32).min(256))?, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
         }
@@ -7204,7 +7306,7 @@ impl Qwen4Ops {
                 .arg(&batch_i)
                 .launch(LaunchConfig {
                     grid_dim: (1, 1, 1),
-                    block_dim: (32, 1, 1),
+                    block_dim: (u32::try_from(batch.next_multiple_of(32).min(256))?, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
         }
@@ -7770,8 +7872,8 @@ impl Qwen4Ops {
             (256, _) => (&self.linear_nvfp4_k256_rows16, 32u32, 16usize, 16usize),
             (512, 1..=8) => (&self.linear_nvfp4_k512_rows, 64u32, 8usize, 8usize),
             (512, _) => (&self.linear_nvfp4_k512_rows16, BLOCK_128, 16usize, 16usize),
-            (2048, 1..=8) => (&self.linear_nvfp4_k2048_rows, 64u32, 16usize, 8usize),
-            (2048, _) => (&self.linear_nvfp4_k2048_rows16, BLOCK_128, 16usize, 16usize),
+            (2048, 1..=8) => (&self.linear_nvfp4_k2048_rows, BLOCK_128, 16usize, 8usize),
+            (2048, _) => (&self.linear_nvfp4_k2048_rows16, BLOCK_256, 16usize, 16usize),
             (4096, 1..=8) => (&self.linear_nvfp4_k4096_rows, BLOCK_128, 8usize, 8usize),
             (4096, _) => (&self.linear_nvfp4_k4096_rows16, BLOCK_256, 16usize, 16usize),
             (8192, _) => (&self.linear_nvfp4_k8192_rows16, BLOCK_256, 16usize, 16usize),
@@ -7831,8 +7933,8 @@ impl Qwen4Ops {
         inter: usize,
     ) -> anyhow::Result<()> {
         ensure!(
-            (1..=16).contains(&rows),
-            "shared_gate_up_swiglu_nvfp4_rows requires 1..=16 rows"
+            (1..=64).contains(&rows),
+            "shared_gate_up_swiglu_nvfp4_rows requires 1..=64 rows"
         );
         let gate_w = gate_w.view();
         let gate_s = gate_s.view();
@@ -7847,9 +7949,17 @@ impl Qwen4Ops {
         );
         ensure!(up_w.len() >= inter * 1024 && up_s.len() >= inter * 128 && up_s2.len() >= inter);
         ensure!(x.len() >= rows * 2048 && act_out.len() >= rows * inter);
+        let (func, row_tiles) = if rows <= 8 {
+            (&self.shared_gate_up_swiglu_nvfp4_rows, 1u32)
+        } else {
+            (
+                &self.shared_gate_up_swiglu_nvfp4_rows16,
+                u32::try_from(rows.div_ceil(16))?,
+            )
+        };
         let cfg = LaunchConfig {
-            grid_dim: (u32::try_from(inter.div_ceil(4))?, 1, 1),
-            block_dim: (BLOCK_256, 1, 1),
+            grid_dim: (u32::try_from(inter.div_ceil(4))?, row_tiles, 1),
+            block_dim: (BLOCK_128, 1, 1),
             shared_mem_bytes: 0,
         };
         let mut args = KernelArgs::default();
@@ -7863,11 +7973,6 @@ impl Qwen4Ops {
             .ptr_mut(&mut act_out, stream)
             .i32(i32::try_from(rows)?)
             .i32(i32::try_from(inter)?);
-        let func = if rows <= 8 {
-            &self.shared_gate_up_swiglu_nvfp4_rows
-        } else {
-            &self.shared_gate_up_swiglu_nvfp4_rows16
-        };
         // SAFETY: buffer shapes validated above; kernel preloads read-only weights/scales before `pdl_wait()`.
         unsafe {
             args.launch_pdl(stream, func, cfg)?;
@@ -7911,8 +8016,8 @@ impl Qwen4Ops {
         const SPLITS: usize = 8;
 
         ensure!(
-            (1..=16).contains(&rows),
-            "hc_nvfp4_fused_rows requires 1..=16 rows"
+            (1..=64).contains(&rows),
+            "hc_nvfp4_fused_rows requires 1..=64 rows"
         );
         let down_w = down_w.view();
         let down_s = down_s.view();
@@ -7948,13 +8053,17 @@ impl Qwen4Ops {
 
         let rows_i = i32::try_from(rows)?;
         let stride_i = i32::try_from(stride)?;
-        let (down_fn, down_tiles) = if rows <= 8 {
-            (&self.hc_down_splitk_nvfp4_rows, 32u32)
+        let (down_fn, down_tiles, row_tiles) = if rows <= 8 {
+            (&self.hc_down_splitk_nvfp4_rows, 32u32, 1u32)
         } else {
-            (&self.hc_down_splitk_nvfp4_rows16, 16u32)
+            (
+                &self.hc_down_splitk_nvfp4_rows16,
+                16u32,
+                u32::try_from(rows.div_ceil(16))?,
+            )
         };
         let down_cfg = LaunchConfig {
-            grid_dim: (down_tiles + u32::from(has_inj), SPLITS as u32, 1),
+            grid_dim: (down_tiles + u32::from(has_inj), SPLITS as u32, row_tiles),
             block_dim: (BLOCK_128, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -7998,7 +8107,7 @@ impl Qwen4Ops {
 
         let up_cfg = if rows > 8 {
             LaunchConfig {
-                grid_dim: ((HIDDEN / 16) as u32, 1, 1),
+                grid_dim: ((HIDDEN / 16) as u32, row_tiles, 1),
                 block_dim: (BLOCK_256, 1, 1),
                 shared_mem_bytes: 0,
             }

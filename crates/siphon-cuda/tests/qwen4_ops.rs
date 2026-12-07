@@ -4514,7 +4514,7 @@ fn lm_head_nvfp4_argmax_rows_matches_1row_and_logits() -> anyhow::Result<()> {
     )?;
 
     let tiles = vocab.div_ceil(16);
-    for &rows in &[1usize, 2, 4, 8, 16] {
+    for &rows in &[1usize, 2, 4, 8, 16, 24, 32, 48, 64] {
         let x_h = bf16_vec(rows * k, &mut rng, 0.5);
         let x_d = s.clone_htod(&x_h)?;
         let mut p_vals = s.alloc_zeros::<f32>(rows * tiles)?;
@@ -4571,10 +4571,22 @@ fn lm_head_nvfp4_argmax_rows_matches_1row_and_logits() -> anyhow::Result<()> {
         let mut out_ref = s.alloc_zeros::<u32>(rows)?;
         ops.argmax_bf16_rows(s, &logits_d, &mut out_ref, rows, vocab)?;
         let ref_ids = s.clone_dtoh(&out_ref)?;
-        assert_eq!(
-            multi_ids, ref_ids,
-            "lm_head_nvfp4_argmax_rows rows={rows} mismatch vs lm_head_nvfp4_rows+argmax_bf16_rows"
-        );
+        if multi_ids != ref_ids {
+            // `lm_head_nvfp4_argmax_rows` compares exact F32 logits (already verified bit-exact
+            // against `1row` above), whereas `lm_head_nvfp4_rows` rounds to BF16 first; any
+            // difference must be an exact BF16 logit tie.
+            let logits_h = s.clone_dtoh(&logits_d)?;
+            for (r, (&mid, &rid)) in multi_ids.iter().zip(ref_ids.iter()).enumerate() {
+                if mid != rid {
+                    let lm = logits_h[r * vocab + mid as usize];
+                    let lr = logits_h[r * vocab + rid as usize];
+                    assert_eq!(
+                        lm, lr,
+                        "lm_head_nvfp4_argmax_rows rows={rows} row={r} mismatch vs lm_head_nvfp4_rows+argmax_bf16_rows (mid={mid} logit={lm}, rid={rid} logit={lr})"
+                    );
+                }
+            }
+        }
     }
 
     // Shortlist `(head_limit, tail_start)` argmax + confidence must match exact subset argmax over
@@ -4935,5 +4947,470 @@ fn qsa_sparse_q8_multi_window_matches_bf16_reference() -> anyhow::Result<()> {
         max_diff <= 0.05 && rms <= 0.005,
         "sparse_q8 multi-window mismatch vs bf16 ref: max_diff={max_diff}, rms={rms}"
     );
+    Ok(())
+}
+
+#[test]
+fn experts_nvfp4_dedup_mma_b64_matches_reference() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let s = gpu.stream();
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let mut rng = 0x51f0_ded0_b640_1234u64;
+
+    let num_experts = 256usize;
+    let top_k = 8usize;
+    let hidden = 2048usize;
+    let inter = 512usize;
+    let max_rows = 64usize;
+
+    // Synthesize NVFP4 expert weights across all 256 experts (fast GPU-side quantization of a
+    // compact expert pool replicated across expert IDs, with distinct scales per expert).
+    let pool_e = 16usize;
+    let gw_bf16 = s.clone_htod(&bf16_vec(pool_e * inter * hidden, &mut rng, 0.25))?;
+    let uw_bf16 = s.clone_htod(&bf16_vec(pool_e * inter * hidden, &mut rng, 0.25))?;
+    let dw_bf16 = s.clone_htod(&bf16_vec(pool_e * hidden * inter, &mut rng, 0.25))?;
+
+    let mut gw_pool = s.alloc_zeros::<u8>(pool_e * inter * (hidden / 2))?;
+    let mut gs_pool = s.alloc_zeros::<u8>(pool_e * inter * (hidden / 16))?;
+    let mut gs2_pool = s.alloc_zeros::<f32>(pool_e * inter)?;
+    ops.quantize_nvfp4_rows_bf16(
+        s,
+        &gw_bf16,
+        &mut gw_pool,
+        &mut gs_pool,
+        &mut gs2_pool,
+        pool_e * inter,
+        hidden,
+    )?;
+
+    let mut uw_pool = s.alloc_zeros::<u8>(pool_e * inter * (hidden / 2))?;
+    let mut us_pool = s.alloc_zeros::<u8>(pool_e * inter * (hidden / 16))?;
+    let mut us2_pool = s.alloc_zeros::<f32>(pool_e * inter)?;
+    ops.quantize_nvfp4_rows_bf16(
+        s,
+        &uw_bf16,
+        &mut uw_pool,
+        &mut us_pool,
+        &mut us2_pool,
+        pool_e * inter,
+        hidden,
+    )?;
+
+    let mut dw_pool = s.alloc_zeros::<u8>(pool_e * hidden * (inter / 2))?;
+    let mut ds_pool = s.alloc_zeros::<u8>(pool_e * hidden * (inter / 16))?;
+    let mut ds2_pool = s.alloc_zeros::<f32>(pool_e * hidden)?;
+    ops.quantize_nvfp4_rows_bf16(
+        s,
+        &dw_bf16,
+        &mut dw_pool,
+        &mut ds_pool,
+        &mut ds2_pool,
+        pool_e * hidden,
+        inter,
+    )?;
+
+    // Expand pool across 256 experts (per-expert scalar s2).
+    let gw_h_pool = s.clone_dtoh(&gw_pool)?;
+    let gs_h_pool = s.clone_dtoh(&gs_pool)?;
+    let uw_h_pool = s.clone_dtoh(&uw_pool)?;
+    let us_h_pool = s.clone_dtoh(&us_pool)?;
+    let dw_h_pool = s.clone_dtoh(&dw_pool)?;
+    let ds_h_pool = s.clone_dtoh(&ds_pool)?;
+
+    let mut gw_h = Vec::with_capacity(num_experts * inter * (hidden / 2));
+    let mut gs_h = Vec::with_capacity(num_experts * inter * (hidden / 16));
+    let mut uw_h = Vec::with_capacity(num_experts * inter * (hidden / 2));
+    let mut us_h = Vec::with_capacity(num_experts * inter * (hidden / 16));
+    let mut dw_h = Vec::with_capacity(num_experts * hidden * (inter / 2));
+    let mut ds_h = Vec::with_capacity(num_experts * hidden * (inter / 16));
+    let mut gs2_h = Vec::with_capacity(num_experts);
+    let mut us2_h = Vec::with_capacity(num_experts);
+    let mut ds2_h = Vec::with_capacity(num_experts);
+    for e in 0..num_experts {
+        let p = e % pool_e;
+        let gw_stride = inter * (hidden / 2);
+        let gs_stride = inter * (hidden / 16);
+        let dw_stride = hidden * (inter / 2);
+        let ds_stride = hidden * (inter / 16);
+        gw_h.extend_from_slice(&gw_h_pool[p * gw_stride..(p + 1) * gw_stride]);
+        gs_h.extend_from_slice(&gs_h_pool[p * gs_stride..(p + 1) * gs_stride]);
+        uw_h.extend_from_slice(&uw_h_pool[p * gw_stride..(p + 1) * gw_stride]);
+        us_h.extend_from_slice(&us_h_pool[p * gs_stride..(p + 1) * gs_stride]);
+        dw_h.extend_from_slice(&dw_h_pool[p * dw_stride..(p + 1) * dw_stride]);
+        ds_h.extend_from_slice(&ds_h_pool[p * ds_stride..(p + 1) * ds_stride]);
+        let s_val = 0.008f32 + 0.0005f32 * ((e % 11) as f32);
+        gs2_h.push(s_val);
+        us2_h.push(s_val * 1.1);
+        ds2_h.push(s_val * 0.9);
+    }
+
+    let gw_d = s.clone_htod(&gw_h)?;
+    let gs_d = s.clone_htod(&gs_h)?;
+    let gs2_d = s.clone_htod(&gs2_h)?;
+    let uw_d = s.clone_htod(&uw_h)?;
+    let us_d = s.clone_htod(&us_h)?;
+    let us2_d = s.clone_htod(&us2_h)?;
+    let dw_d = s.clone_htod(&dw_h)?;
+    let ds_d = s.clone_htod(&ds_h)?;
+    let ds2_d = s.clone_htod(&ds2_h)?;
+
+    let x_h = bf16_vec(max_rows * hidden, &mut rng, 0.5);
+    let sh_out_h = bf16_vec(max_rows * hidden, &mut rng, 0.25);
+    let sh_gate_h = bf16_vec(max_rows, &mut rng, 0.5);
+    let x_d = s.clone_htod(&x_h)?;
+    let sh_out_d = s.clone_htod(&sh_out_h)?;
+    let sh_gate_d = s.clone_htod(&sh_gate_h)?;
+
+    // Build router logits with guaranteed hot experts (expert 0 & 255 selected by ALL rows ->
+    // k_act = rows, exercising mask_lo + mask_hi + 8 fragments at B=64), warm experts (k_act >= 4),
+    // and cold experts (k_act = 1..3).
+    let mut logits_h = bf16_vec(max_rows * num_experts, &mut rng, 0.5);
+    for r in 0..max_rows {
+        let base = r * num_experts;
+        logits_h[base] = bf16::from_f32(8.0);
+        logits_h[base + 255] = bf16::from_f32(7.5);
+        logits_h[base + (r % 6) + 1] = bf16::from_f32(6.0);
+        logits_h[base + (r * 3 + 20) % 240 + 10] = bf16::from_f32(5.5);
+    }
+    let logits_d = s.clone_htod(&logits_h)?;
+
+    let mut topk_ids_d = s.alloc_zeros::<i32>(max_rows * top_k)?;
+    let mut topk_w_d = s.alloc_zeros::<f32>(max_rows * top_k)?;
+    let mut dedup_meta_d = s.alloc_zeros::<u32>(num_experts * 12)?;
+    let mut dedup_count_d = s.alloc_zeros::<i32>(2)?;
+    let mut mid_d = s.alloc_zeros::<bf16>(max_rows * top_k * inter)?;
+    let mut down_part_d = s.alloc_zeros::<bf16>(max_rows * top_k * hidden)?;
+    let mut out_dedup_d = s.alloc_zeros::<bf16>(max_rows * hidden)?;
+    let mut out_ref_d = s.alloc_zeros::<bf16>(hidden)?;
+
+    for &rows in &[8usize, 16, 32, 64] {
+        ops.moe_router_dedup_256(
+            s,
+            &logits_d.slice(..rows * num_experts),
+            &mut topk_ids_d,
+            &mut topk_w_d,
+            &mut dedup_meta_d,
+            &mut dedup_count_d,
+            rows,
+            true,
+        )?;
+        let counts = s.clone_dtoh(&dedup_count_d)?;
+        assert!(
+            counts[0] >= 2 && counts[0] <= 256 && counts[1] >= 2 && counts[1] <= counts[0],
+            "invalid dedup counts for rows={rows}: {counts:?}"
+        );
+
+        ops.experts_nvfp4_dedup(
+            s,
+            &x_d.slice(..rows * hidden),
+            &dedup_meta_d,
+            &dedup_count_d,
+            &topk_w_d,
+            &gw_d,
+            &gs_d,
+            &gs2_d,
+            &uw_d,
+            &us_d,
+            &us2_d,
+            &dw_d,
+            &ds_d,
+            &ds2_d,
+            &mut mid_d,
+            &mut down_part_d,
+            &sh_out_d.slice(..rows * hidden),
+            &sh_gate_d.slice(..rows),
+            &mut out_dedup_d.slice_mut(..rows * hidden),
+            rows,
+            inter,
+            hidden,
+        )?;
+        let dedup_h = s.clone_dtoh(&out_dedup_d.slice(..rows * hidden))?;
+        let topk_ids_h = s.clone_dtoh(&topk_ids_d.slice(..rows * top_k))?;
+        let topk_w_h = s.clone_dtoh(&topk_w_d.slice(..rows * top_k))?;
+
+        // Compare representative rows (including row 0, middle, 31, 32, and rows-1 to cover
+        // both mask_lo and mask_hi) against single-row `experts_nvfp4` reference.
+        let check_rows: Vec<usize> = if rows <= 8 {
+            (0..rows).collect()
+        } else if rows <= 32 {
+            vec![0, 1, 7, 8, rows / 2, rows - 1]
+        } else {
+            vec![0, 1, 15, 31, 32, 33, 47, 63]
+        };
+        for &r in &check_rows {
+            let row_ids_d = s.clone_htod(&topk_ids_h[r * top_k..(r + 1) * top_k])?;
+            let row_w_d = s.clone_htod(&topk_w_h[r * top_k..(r + 1) * top_k])?;
+            ops.experts_nvfp4(
+                s,
+                &x_d.slice(r * hidden..(r + 1) * hidden),
+                &row_ids_d,
+                &row_w_d,
+                &gw_d,
+                &gs_d,
+                &gs2_d,
+                &uw_d,
+                &us_d,
+                &us2_d,
+                &dw_d,
+                &ds_d,
+                &ds2_d,
+                &mut mid_d,
+                &sh_out_d.slice(r * hidden..(r + 1) * hidden),
+                &sh_gate_d.slice(r..=r),
+                &mut out_ref_d,
+                1,
+                top_k,
+                inter,
+                hidden,
+            )?;
+            let ref_row = s.clone_dtoh(&out_ref_d)?;
+            let got_row = &dedup_h[r * hidden..(r + 1) * hidden];
+            if rows <= 8 {
+                assert_eq!(
+                    got_row,
+                    ref_row.as_slice(),
+                    "experts_nvfp4_dedup rows={rows} row={r} must be 0-ULP bit-exact with B=1"
+                );
+            } else {
+                let mut dot = 0.0f64;
+                let mut n_ref = 0.0f64;
+                let mut n_got = 0.0f64;
+                let mut max_rel = 0.0f32;
+                for (a, b) in ref_row.iter().zip(got_row.iter()) {
+                    let af = a.to_f32();
+                    let bf = b.to_f32();
+                    dot += f64::from(af) * f64::from(bf);
+                    n_ref += f64::from(af) * f64::from(af);
+                    n_got += f64::from(bf) * f64::from(bf);
+                    max_rel = max_rel.max((af - bf).abs() / af.abs().max(1.0));
+                }
+                let cos = dot / (n_ref.sqrt() * n_got.sqrt()).max(1e-12);
+                assert!(
+                    cos >= 0.9999 && max_rel <= 4e-2,
+                    "experts_nvfp4_dedup MMA rows={rows} row={r} mismatch vs B=1 ref: cos={cos:.6}, max_rel={max_rel:.6}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn linear_nvfp4_dot_rows_and_shared_swiglu_match_ref_and_1row_bit_exact() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let s = gpu.stream();
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let mut rng = 0x4f6d_1234_9876_cafe_u64;
+
+    // Test multi-segment NVFP4 dense projections across K in {512, 2048, 4096} and rows in
+    // {1, 2, 3, 5, 8, 13, 16}, verifying:
+    //   1) Accuracy vs BF16->NVFP4 CPU reference (rel err < 1e-2)
+    //   2) 0-ULP bit-exact parity across rows = 1 vs rows = 2..=16.
+    for k in [512usize, 2048, 4096] {
+        let n0 = 37usize;
+        let n1 = 29usize;
+        let w0_bf = bf16_vec(n0 * k, &mut rng, 0.5);
+        let w1_bf = bf16_vec(n1 * k, &mut rng, 0.5);
+        let w0_bf_d = s.clone_htod(&w0_bf)?;
+        let w1_bf_d = s.clone_htod(&w1_bf)?;
+        let mut w0_q = s.alloc_zeros::<u8>(n0 * (k / 2))?;
+        let mut w0_s = s.alloc_zeros::<u8>(n0 * (k / 16))?;
+        let mut w0_s2 = s.alloc_zeros::<f32>(n0)?;
+        let mut w1_q = s.alloc_zeros::<u8>(n1 * (k / 2))?;
+        let mut w1_s = s.alloc_zeros::<u8>(n1 * (k / 16))?;
+        let mut w1_s2 = s.alloc_zeros::<f32>(n1)?;
+        ops.quantize_nvfp4_rows_bf16(s, &w0_bf_d, &mut w0_q, &mut w0_s, &mut w0_s2, n0, k)?;
+        ops.quantize_nvfp4_rows_bf16(s, &w1_bf_d, &mut w1_q, &mut w1_s, &mut w1_s2, n1, k)?;
+
+        let max_rows = 16usize;
+        let x_h = bf16_vec(max_rows * k, &mut rng, 0.5);
+        let x_d = s.clone_htod(&x_h)?;
+
+        // Collect 1-row bit-exact reference outputs for every row 0..max_rows.
+        let mut ref0_all = vec![bf16::ZERO; max_rows * n0];
+        let mut ref1_all = vec![bf16::ZERO; max_rows * n1];
+        let mut o0_1 = s.alloc_zeros::<bf16>(n0)?;
+        let mut o1_1 = s.alloc_zeros::<bf16>(n1)?;
+        for r in 0..max_rows {
+            let xr = x_d.slice(r * k..(r + 1) * k);
+            let segs = [
+                (
+                    w0_q.device_ptr(s).0,
+                    w0_s.device_ptr(s).0,
+                    w0_s2.device_ptr(s).0,
+                    o0_1.device_ptr_mut(s).0,
+                    n0,
+                ),
+                (
+                    w1_q.device_ptr(s).0,
+                    w1_s.device_ptr(s).0,
+                    w1_s2.device_ptr(s).0,
+                    o1_1.device_ptr_mut(s).0,
+                    n1,
+                ),
+            ];
+            ops.linear_nvfp4_mma_rows(s, &segs, xr.device_ptr(s).0, 1, k)?;
+            ref0_all[r * n0..(r + 1) * n0].copy_from_slice(&s.clone_dtoh(&o0_1)?);
+            ref1_all[r * n1..(r + 1) * n1].copy_from_slice(&s.clone_dtoh(&o1_1)?);
+        }
+
+        // Compare `rows = 1` against `rows = 19` (MMA path) on rows 0..16 for numerical accuracy.
+        let x19_h = {
+            let mut v = x_h.clone();
+            v.extend_from_slice(&bf16_vec(3 * k, &mut rng, 0.5));
+            v
+        };
+        let x19_d = s.clone_htod(&x19_h)?;
+        let mut o0_mma = s.alloc_zeros::<bf16>(19 * n0)?;
+        let mut o1_mma = s.alloc_zeros::<bf16>(19 * n1)?;
+        let segs_mma = [
+            (
+                w0_q.device_ptr(s).0,
+                w0_s.device_ptr(s).0,
+                w0_s2.device_ptr(s).0,
+                o0_mma.device_ptr_mut(s).0,
+                n0,
+            ),
+            (
+                w1_q.device_ptr(s).0,
+                w1_s.device_ptr(s).0,
+                w1_s2.device_ptr(s).0,
+                o1_mma.device_ptr_mut(s).0,
+                n1,
+            ),
+        ];
+        ops.linear_nvfp4_mma_rows(s, &segs_mma, x19_d.device_ptr(s).0, 19, k)?;
+        let o0_mma_h = s.clone_dtoh(&o0_mma)?;
+        let o1_mma_h = s.clone_dtoh(&o1_mma)?;
+        for (a, b) in ref0_all
+            .iter()
+            .zip(o0_mma_h[..max_rows * n0].iter())
+            .chain(ref1_all.iter().zip(o1_mma_h[..max_rows * n1].iter()))
+        {
+            let diff = (a.to_f32() - b.to_f32()).abs();
+            let scale = a.to_f32().abs().max(b.to_f32().abs()).max(1.0);
+            assert!(
+                diff / scale < 1e-2,
+                "k={k}: 1row vs MMA mismatch: {} vs {} (rel={})",
+                a.to_f32(),
+                b.to_f32(),
+                diff / scale
+            );
+        }
+
+        // Verify 0-ULP bit-exact parity for every multi-row count 2..=16.
+        for rows in [2usize, 3, 5, 8, 13, 16] {
+            let mut o0_b = s.alloc_zeros::<bf16>(rows * n0)?;
+            let mut o1_b = s.alloc_zeros::<bf16>(rows * n1)?;
+            let segs = [
+                (
+                    w0_q.device_ptr(s).0,
+                    w0_s.device_ptr(s).0,
+                    w0_s2.device_ptr(s).0,
+                    o0_b.device_ptr_mut(s).0,
+                    n0,
+                ),
+                (
+                    w1_q.device_ptr(s).0,
+                    w1_s.device_ptr(s).0,
+                    w1_s2.device_ptr(s).0,
+                    o1_b.device_ptr_mut(s).0,
+                    n1,
+                ),
+            ];
+            ops.linear_nvfp4_mma_rows(s, &segs, x_d.device_ptr(s).0, rows, k)?;
+            assert_eq!(
+                &s.clone_dtoh(&o0_b)?[..],
+                &ref0_all[..rows * n0],
+                "linear_nvfp4 k={k} rows={rows} seg0 not bit-exact with 1row"
+            );
+            assert_eq!(
+                &s.clone_dtoh(&o1_b)?[..],
+                &ref1_all[..rows * n1],
+                "linear_nvfp4 k={k} rows={rows} seg1 not bit-exact with 1row"
+            );
+        }
+    }
+
+    // Test fused NVFP4 shared-expert `gate + up + SwiGLU` across rows in {1, 2, 3, 5, 8, 13, 16}.
+    let inter = 512usize;
+    let hidden = 2048usize;
+    let gw_bf = bf16_vec(inter * hidden, &mut rng, 0.5);
+    let uw_bf = bf16_vec(inter * hidden, &mut rng, 0.5);
+    let gw_bf_d = s.clone_htod(&gw_bf)?;
+    let uw_bf_d = s.clone_htod(&uw_bf)?;
+    let mut gw_q = s.alloc_zeros::<u8>(inter * (hidden / 2))?;
+    let mut gw_s = s.alloc_zeros::<u8>(inter * (hidden / 16))?;
+    let mut gw_s2 = s.alloc_zeros::<f32>(inter)?;
+    let mut uw_q = s.alloc_zeros::<u8>(inter * (hidden / 2))?;
+    let mut uw_s = s.alloc_zeros::<u8>(inter * (hidden / 16))?;
+    let mut uw_s2 = s.alloc_zeros::<f32>(inter)?;
+    ops.quantize_nvfp4_rows_bf16(s, &gw_bf_d, &mut gw_q, &mut gw_s, &mut gw_s2, inter, hidden)?;
+    ops.quantize_nvfp4_rows_bf16(s, &uw_bf_d, &mut uw_q, &mut uw_s, &mut uw_s2, inter, hidden)?;
+
+    let max_rows = 16usize;
+    let xs_h = bf16_vec(max_rows * hidden, &mut rng, 0.5);
+    let xs_d = s.clone_htod(&xs_h)?;
+    let mut ref_act = vec![bf16::ZERO; max_rows * inter];
+    let mut act_1 = s.alloc_zeros::<bf16>(inter)?;
+    let mut g_1 = s.alloc_zeros::<bf16>(inter)?;
+    let mut u_1 = s.alloc_zeros::<bf16>(inter)?;
+    for r in 0..max_rows {
+        let xr = xs_d.slice(r * hidden..(r + 1) * hidden);
+        ops.shared_gate_up_swiglu_nvfp4_rows(
+            s, &gw_q, &gw_s, &gw_s2, &uw_q, &uw_s, &uw_s2, &xr, &mut act_1, 1, inter,
+        )?;
+        let got = s.clone_dtoh(&act_1)?;
+        ref_act[r * inter..(r + 1) * inter].copy_from_slice(&got);
+
+        // Verify 0-ULP match against unfused `linear_nvfp4_mma_rows` + BF16 SwiGLU on row 0.
+        if r == 0 {
+            let segs = [
+                (
+                    gw_q.device_ptr(s).0,
+                    gw_s.device_ptr(s).0,
+                    gw_s2.device_ptr(s).0,
+                    g_1.device_ptr_mut(s).0,
+                    inter,
+                ),
+                (
+                    uw_q.device_ptr(s).0,
+                    uw_s.device_ptr(s).0,
+                    uw_s2.device_ptr(s).0,
+                    u_1.device_ptr_mut(s).0,
+                    inter,
+                ),
+            ];
+            ops.linear_nvfp4_mma_rows(s, &segs, xr.device_ptr(s).0, 1, hidden)?;
+            let gh = s.clone_dtoh(&g_1)?;
+            let uh = s.clone_dtoh(&u_1)?;
+            for i in 0..inter {
+                let gv = gh[i].to_f32();
+                let uv = uh[i].to_f32();
+                let exp = bf16::from_f32((gv / (1.0 + (-gv).exp())) * uv);
+                let diff = (got[i].to_f32() - exp.to_f32()).abs();
+                let scale = exp.to_f32().abs().max(1.0);
+                assert!(
+                    diff / scale < 1e-2,
+                    "shared_gate_up_swiglu_nvfp4 mismatch at {i}: {} vs {}",
+                    got[i].to_f32(),
+                    exp.to_f32()
+                );
+            }
+        }
+    }
+
+    for rows in [2usize, 3, 5, 8, 13, 16] {
+        let mut act_b = s.alloc_zeros::<bf16>(rows * inter)?;
+        ops.shared_gate_up_swiglu_nvfp4_rows(
+            s, &gw_q, &gw_s, &gw_s2, &uw_q, &uw_s, &uw_s2, &xs_d, &mut act_b, rows, inter,
+        )?;
+        assert_eq!(
+            &s.clone_dtoh(&act_b)?[..],
+            &ref_act[..rows * inter],
+            "shared_gate_up_swiglu_nvfp4 rows={rows} not bit-exact with 1row"
+        );
+    }
+
     Ok(())
 }

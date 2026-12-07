@@ -629,6 +629,13 @@ mod linux {
         if check_batch_parity || batch_size > 1 {
             let b = batch_size.max(2);
             model.reserve_batch(b)?;
+            let mem_b = gpu.memory()?;
+            eprintln!(
+                "reserved batch B={b} | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
+                mem_b.free as f64 / (1024.0 * 1024.0 * 1024.0),
+                mem_b.total as f64 / (1024.0 * 1024.0 * 1024.0),
+                mem_b.pool_used as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
             let mut slot_prompts: Vec<Vec<u32>> = Vec::with_capacity(b);
             for s in 0..b {
                 // Give every slot a distinct prompt suffix & length so PLE, GDN, QSA positions,

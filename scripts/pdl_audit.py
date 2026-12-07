@@ -125,6 +125,12 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     "qwen4_experts_down_combine_nvfp4_decode": {"down_w", "down_s", "down_s2", "topk_ids", "topk_weights"},
     "qwen4_experts_gate_up_nvfp4_dedup": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
     "qwen4_experts_down_nvfp4_dedup": {"down_w", "down_s", "down_s2"},
+    "qwen4_experts_gate_up_nvfp4_dedup_mma16": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
+    "qwen4_experts_gate_up_nvfp4_dedup_mma32": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
+    "qwen4_experts_gate_up_nvfp4_dedup_mma64": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
+    "qwen4_experts_down_nvfp4_dedup_mma16": {"down_w", "down_s", "down_s2"},
+    "qwen4_experts_down_nvfp4_dedup_mma32": {"down_w", "down_s", "down_s2"},
+    "qwen4_experts_down_nvfp4_dedup_mma64": {"down_w", "down_s", "down_s2"},
     "qwen4_project_out_basis": {"basis"},
     # The FP8 gate's down projection weights; `down` there is the output.
     "message_gate_step_fp8_2304": {"down0", "down1", "down2"},
