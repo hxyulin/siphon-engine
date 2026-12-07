@@ -5,7 +5,7 @@ use std::{fmt, fs, path::Path};
 use anyhow::Context as _;
 use serde::Deserialize;
 
-use crate::{Qwen4Config, TextConfig};
+use crate::{Qwen4Config, TextConfig, models::transformer::TransformerConfig};
 
 /// Model architecture family detected from a checkpoint's `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -14,7 +14,13 @@ pub enum ModelArch {
     Inkling2,
     /// Alibaba Qwen 4 MoE (`qwen4_moe`: hybrid Gated DeltaNet + QSA + 4-stream HC + PLE).
     Qwen4Moe,
-    /// Any other Hugging Face checkpoint architecture without a dedicated CUDA backend yet.
+    /// Meta Llama family (`llama` / `mllama` standard GQA dense transformer).
+    Llama,
+    /// Alibaba Qwen 2.5 / Qwen 3 dense transformer (`qwen2` / `qwen3`).
+    Qwen3,
+    /// Alibaba Qwen 3 MoE (`qwen3_moe`).
+    Qwen3Moe,
+    /// Any other Hugging Face checkpoint architecture without a dedicated schema yet.
     Other,
 }
 
@@ -25,6 +31,9 @@ impl ModelArch {
         match self {
             Self::Inkling2 => "inkling2",
             Self::Qwen4Moe => "qwen4_moe",
+            Self::Llama => "llama",
+            Self::Qwen3 => "qwen3",
+            Self::Qwen3Moe => "qwen3_moe",
             Self::Other => "generic",
         }
     }
@@ -35,7 +44,7 @@ impl ModelArch {
         match self {
             Self::Inkling2 => Some("inkling-2-mini"),
             Self::Qwen4Moe => Some("qwen4-35b-a3b"),
-            Self::Other => None,
+            Self::Llama | Self::Qwen3 | Self::Qwen3Moe | Self::Other => None,
         }
     }
 
@@ -65,9 +74,9 @@ impl ModelArch {
                 abliterate: true,
                 bundled_draft: true,
                 dflash2: true,
-                max_batch: 64,
+                max_batch: crate::models::qwen4::MAX_QWEN4_STREAMS,
             },
-            Self::Other => ModelCapabilities {
+            Self::Llama | Self::Qwen3 | Self::Qwen3Moe | Self::Other => ModelCapabilities {
                 serve_cuda: false,
                 serve_mlx: true,
                 plan: false,
@@ -182,6 +191,36 @@ pub fn detect_model_arch_str(text: &str) -> anyhow::Result<ModelArch> {
             .is_some_and(|t| t.loop_config.is_some())
     {
         return Ok(ModelArch::Inkling2);
+    }
+
+    if top_type == Some("qwen3_moe")
+        || nested_type == Some("qwen3_moe")
+        || probe
+            .architectures
+            .iter()
+            .any(|a| a.starts_with("Qwen3Moe"))
+    {
+        return Ok(ModelArch::Qwen3Moe);
+    }
+
+    if matches!(top_type, Some("qwen3" | "qwen2"))
+        || matches!(nested_type, Some("qwen3" | "qwen2"))
+        || probe
+            .architectures
+            .iter()
+            .any(|a| a.starts_with("Qwen3For") || a.starts_with("Qwen2For"))
+    {
+        return Ok(ModelArch::Qwen3);
+    }
+
+    if matches!(top_type, Some("llama" | "mllama"))
+        || matches!(nested_type, Some("llama" | "mllama"))
+        || probe
+            .architectures
+            .iter()
+            .any(|a| a.starts_with("LlamaFor") || a.starts_with("MllamaFor"))
+    {
+        return Ok(ModelArch::Llama);
     }
 
     Ok(ModelArch::Other)
@@ -313,6 +352,8 @@ pub enum ModelConfig {
     Inkling2(Box<TextConfig>),
     /// Alibaba Qwen 4 MoE (`qwen4_moe`).
     Qwen4Moe(Box<Qwen4Config>),
+    /// Standard decoder-only GQA dense or MoE transformer (`Llama`, `Qwen3`, `Qwen3Moe`).
+    Transformer(ModelArch, Box<TransformerConfig>),
     /// Generic Hugging Face checkpoint metadata.
     Other(Box<GenericConfig>),
 }
@@ -357,6 +398,10 @@ impl ModelConfig {
                 file.text_config.validate()?;
                 Ok(Self::Qwen4Moe(Box::new(file.text_config)))
             }
+            arch @ (ModelArch::Llama | ModelArch::Qwen3 | ModelArch::Qwen3Moe) => {
+                let cfg = TransformerConfig::from_json_str(text)?;
+                Ok(Self::Transformer(arch, Box::new(cfg)))
+            }
             ModelArch::Other => Ok(Self::Other(Box::new(GenericConfig::from_json_str(text)?))),
         }
     }
@@ -367,6 +412,7 @@ impl ModelConfig {
         match self {
             Self::Inkling2(_) => ModelArch::Inkling2,
             Self::Qwen4Moe(_) => ModelArch::Qwen4Moe,
+            Self::Transformer(arch, _) => *arch,
             Self::Other(_) => ModelArch::Other,
         }
     }
@@ -391,6 +437,13 @@ impl ModelConfig {
             return dir_name.to_owned();
         }
         match self {
+            Self::Transformer(arch, t) => {
+                if t.model_type.is_empty() {
+                    arch.label().to_owned()
+                } else {
+                    t.model_type.clone()
+                }
+            }
             Self::Other(g) => g
                 .model_type
                 .clone()
@@ -405,6 +458,7 @@ impl ModelConfig {
         match self {
             Self::Inkling2(c) => Some(c.hidden_size),
             Self::Qwen4Moe(c) => Some(c.hidden_size),
+            Self::Transformer(_, c) => Some(c.hidden_size),
             Self::Other(c) => c.hidden_size,
         }
     }
@@ -415,6 +469,7 @@ impl ModelConfig {
         match self {
             Self::Inkling2(c) => Some(c.num_hidden_layers),
             Self::Qwen4Moe(c) => Some(c.num_hidden_layers),
+            Self::Transformer(_, c) => Some(c.num_hidden_layers),
             Self::Other(c) => c.num_hidden_layers,
         }
     }
@@ -425,6 +480,7 @@ impl ModelConfig {
         match self {
             Self::Inkling2(c) => Some(c.vocab_size),
             Self::Qwen4Moe(c) => Some(c.vocab_size),
+            Self::Transformer(_, c) => Some(c.vocab_size),
             Self::Other(c) => c.vocab_size,
         }
     }
@@ -435,6 +491,7 @@ impl ModelConfig {
         match self {
             Self::Inkling2(c) => Some(c.model_max_length),
             Self::Qwen4Moe(c) => Some(c.max_position_embeddings),
+            Self::Transformer(_, c) => Some(c.max_position_embeddings),
             Self::Other(c) => c.max_position_embeddings,
         }
     }
@@ -465,6 +522,7 @@ impl ModelConfig {
                 c.moe_intermediate_size,
                 c.vocab_size,
             ),
+            Self::Transformer(arch, c) => c.summary_line(*arch),
             Self::Other(c) => {
                 let mut parts = Vec::new();
                 let label = c
@@ -505,7 +563,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_inkling2_qwen4_and_generic_architectures() {
+    fn detects_inkling2_qwen4_llama_qwen3_and_generic_architectures() {
         let inkling = r#"{
             "model_type": "inkling2",
             "architectures": ["Inkling2ForConditionalGeneration"],
@@ -524,44 +582,72 @@ mod tests {
             "architectures": ["LlamaForCausalLM"],
             "hidden_size": 4096,
             "num_hidden_layers": 32,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
             "intermediate_size": 14336,
             "vocab_size": 128256,
             "max_position_embeddings": 131072
         }"#;
-        assert_eq!(detect_model_arch_str(llama).unwrap(), ModelArch::Other);
+        assert_eq!(detect_model_arch_str(llama).unwrap(), ModelArch::Llama);
         let cfg = ModelConfig::from_json_str(llama).unwrap();
-        assert_eq!(cfg.arch(), ModelArch::Other);
+        assert_eq!(cfg.arch(), ModelArch::Llama);
         assert_eq!(cfg.hidden_size(), Some(4096));
         assert_eq!(cfg.num_hidden_layers(), Some(32));
         assert_eq!(cfg.vocab_size(), Some(128_256));
         assert_eq!(cfg.max_position_embeddings(), Some(131_072));
         assert_eq!(
             cfg.summary_line(),
-            "arch llama | hidden 4096 | layers 32 | ffn 14336 | vocab 128256 | max_ctx 131072"
+            "arch llama | hidden 4096 | layers 32 (32q/8kv x 128) | ffn 14336 | vocab 128256 | max_ctx 131072"
         );
         assert_eq!(
             cfg.default_model_name(Path::new("/models/Llama-3.1-8B-Instruct")),
             "Llama-3.1-8B-Instruct"
         );
+
+        let deepseek = r#"{
+            "model_type": "deepseek_v3",
+            "architectures": ["DeepseekV3ForCausalLM"],
+            "hidden_size": 7168,
+            "num_hidden_layers": 61,
+            "n_routed_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 2048,
+            "vocab_size": 129280
+        }"#;
+        let ds_cfg = ModelConfig::from_json_str(deepseek).unwrap();
+        assert_eq!(ds_cfg.arch(), ModelArch::Other);
+        assert_eq!(
+            ds_cfg.summary_line(),
+            "arch deepseek_v3 | hidden 7168 | layers 61 | experts 256 top-8 width 2048 | vocab 129280"
+        );
     }
 
     #[test]
-    fn parses_generic_moe_config_and_nested_text_config() {
+    fn parses_qwen3_moe_transformer_and_kv_sizing() {
         let qwen3_moe = r#"{
             "model_type": "qwen3_moe",
             "architectures": ["Qwen3MoeForCausalLM"],
             "hidden_size": 2048,
             "num_hidden_layers": 48,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
             "num_experts": 128,
             "num_experts_per_tok": 8,
             "moe_intermediate_size": 768,
-            "vocab_size": 151936
+            "vocab_size": 151936,
+            "max_position_embeddings": 40960
         }"#;
         let cfg = ModelConfig::from_json_str(qwen3_moe).unwrap();
-        assert_eq!(cfg.arch(), ModelArch::Other);
+        assert_eq!(cfg.arch(), ModelArch::Qwen3Moe);
         assert_eq!(
             cfg.summary_line(),
-            "arch qwen3_moe | hidden 2048 | layers 48 | experts 128 top-8 width 768 | vocab 151936"
+            "arch qwen3_moe | hidden 2048 | layers 48 (32q/4kv x 128) | experts 128 top-8 width 768 | vocab 151936 | max_ctx 40960"
         );
+        let ModelConfig::Transformer(_, t) = cfg else {
+            panic!("expected Transformer variant");
+        };
+        // 48 layers * 2 (K+V) * 4 kv_heads * 128 head_dim * 1 byte (FP8) = 49,152 B/pos.
+        assert_eq!(t.kv_bytes_per_pos(1), 49_152);
     }
 }

@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-description = "Serve, inspect, and plan inference for Inkling 2 Mini"
+description = "Serve, inspect, and plan LLM inference checkpoints"
 
 [[bin]]
 name = "siphon"

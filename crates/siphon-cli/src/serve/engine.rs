@@ -246,17 +246,8 @@ impl Drop for Ticket {
     }
 }
 
-/// How a request picks its tokens, as vLLM's sampling parameters: temperature 0 is greedy,
-/// and the filters apply in the order temperature, top-k, top-p, min-p.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Sampling {
-    pub temperature: f32,
-    /// 0 keeps every token.
-    pub top_k: u32,
-    pub top_p: f32,
-    pub min_p: f32,
-    pub seed: u64,
-}
+/// How a request picks its tokens (shared across backends via [`siphon::SamplingParams`]).
+pub use siphon::SamplingParams as Sampling;
 
 /// Why generation ended.
 #[cfg_attr(
@@ -814,9 +805,9 @@ mod cuda {
         match detect_model_arch(&options.model_dir)? {
             ModelArch::Qwen4Moe => return super::qwen4::start(options, stop),
             ModelArch::Inkling2 => {}
-            ModelArch::Other => {
+            arch => {
                 anyhow::bail!(
-                    "unsupported CUDA model architecture in {}; supported CUDA architectures: inkling2, qwen4_moe",
+                    "unsupported CUDA model architecture '{arch}' in {}; supported CUDA architectures: inkling2, qwen4_moe",
                     options.model_dir.display()
                 );
             }

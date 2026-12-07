@@ -1,7 +1,7 @@
 //! Architecture-agnostic continuous-batching and solo-speculation worker loop.
 //!
 //! Model backends (such as Qwen 4 MoE or future transformer/hybrid architectures) implement
-//! [`ContinuousBatchBackend`] and plug directly into [`start_continuous_batch`] to get
+//! [`siphon::BatchModel`] and plug directly into [`start_continuous_batch`] to get
 //! multi-slot admission, solo speculative decoding, batched plain decode, client disconnect
 //! cleanup, and graceful server drain.
 
@@ -16,68 +16,11 @@ use std::{
 };
 
 use anyhow::Context as _;
+use siphon::BatchModel;
 
-use super::{CANCELLED, Control, Engine, Event, Finish, Job, Sampling};
+use super::{CANCELLED, Control, Engine, Event, Finish, Job};
 
-/// Result of one speculative decode round from a [`ContinuousBatchBackend`].
-#[derive(Debug, Clone)]
-pub(super) struct SpecStepOutput {
-    /// Target-verified tokens emitted this round (always at least one).
-    pub(super) tokens: Vec<u32>,
-    /// Number of candidate tokens drafted before verification.
-    pub(super) drafted: usize,
-}
-
-/// Model-agnostic continuous-batching and solo-speculation backend interface.
-pub(super) trait ContinuousBatchBackend {
-    /// Backend-specific compiled sampling parameters for one request.
-    type Sampling: Copy;
-
-    /// Short label used in shutdown log reports (e.g. `"qwen4"`).
-    fn name(&self) -> &'static str;
-
-    /// Maximum number of concurrent slots allocated on the device.
-    fn max_batch(&self) -> usize;
-
-    /// Per-slot context length capacity in tokens.
-    fn capacity(&self) -> usize;
-
-    /// Whether slot 0 has an attached speculative drafter (MTP, DFlash 2, etc.).
-    fn has_spec(&self) -> bool;
-
-    /// Converts request-level [`Sampling`] into backend sampling parameters.
-    fn make_sampling(&self, sampling: &Sampling) -> anyhow::Result<Self::Sampling>;
-
-    /// Prefills `prompt` into `slot` and returns its first generated token ID.
-    fn prefill_slot(
-        &mut self,
-        slot: usize,
-        prompt: &[u32],
-        sampling: Self::Sampling,
-    ) -> anyhow::Result<u32>;
-
-    /// Current sequence length (in tokens) stored in `slot`.
-    fn slot_position(&self, slot: usize) -> usize;
-
-    /// Runs one speculative decode step on slot 0 when running solo with a synced drafter.
-    fn spec_step_slot0(
-        &mut self,
-        token: u32,
-        max_remaining: usize,
-        sampling: Self::Sampling,
-    ) -> anyhow::Result<SpecStepOutput>;
-
-    /// Runs one batched plain decode step across `slots` (aligned 1-to-1 with `tokens` and
-    /// `samplings`), returning one next token ID per slot.
-    fn step_batch(
-        &mut self,
-        slots: &[usize],
-        tokens: &[u32],
-        samplings: &[Self::Sampling],
-    ) -> anyhow::Result<Vec<u32>>;
-}
-
-/// Spawns a dedicated worker thread that loads a [`ContinuousBatchBackend`] and serves
+/// Spawns a dedicated worker thread that loads a [`BatchModel`] and serves
 /// requests through [`run_continuous_batch`].
 #[cfg_attr(
     all(not(target_os = "linux"), not(test)),
@@ -93,7 +36,7 @@ pub(super) fn start_continuous_batch<B, F>(
     load: F,
 ) -> anyhow::Result<Engine>
 where
-    B: ContinuousBatchBackend,
+    B: BatchModel,
     F: FnOnce() -> anyhow::Result<(B, usize, usize)> + Send + 'static,
 {
     let (jobs, queue) = sync_channel(queue_len + 1);
@@ -134,12 +77,12 @@ struct ActiveSlotJob<S> {
     spec_synced: bool,
 }
 
-/// Runs the continuous-batching worker loop for any [`ContinuousBatchBackend`].
+/// Runs the continuous-batching worker loop for any [`BatchModel`].
 #[expect(
     clippy::too_many_lines,
     reason = "manages slot admission, solo speculation, batched decode, and drain in one event loop"
 )]
-pub(super) fn run_continuous_batch<B: ContinuousBatchBackend>(
+pub(super) fn run_continuous_batch<B: BatchModel>(
     mut model: B,
     queue: &Receiver<Vec<Job>>,
     stop: &[u32],
@@ -190,7 +133,7 @@ pub(super) fn run_continuous_batch<B: ContinuousBatchBackend>(
             }
             job.start();
             let _ = job.events.send(Event::Started);
-            let sampling = match model.make_sampling(&job.sampling) {
+            let sampling = match model.make_sampling(job.sampling) {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = job.events.send(Event::Failed(format!("{e:#}")));
@@ -370,6 +313,7 @@ pub(super) fn run_continuous_batch<B: ContinuousBatchBackend>(
 mod tests {
     use std::sync::Arc;
 
+    use siphon::{SamplingParams, SpecStepOutput};
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
@@ -398,7 +342,7 @@ mod tests {
         }
     }
 
-    impl ContinuousBatchBackend for MockBackend {
+    impl BatchModel for MockBackend {
         type Sampling = u64;
 
         fn name(&self) -> &'static str {
@@ -417,7 +361,7 @@ mod tests {
             self.has_spec
         }
 
-        fn make_sampling(&self, sampling: &Sampling) -> anyhow::Result<Self::Sampling> {
+        fn make_sampling(&self, sampling: SamplingParams) -> anyhow::Result<Self::Sampling> {
             Ok(sampling.seed)
         }
 
@@ -471,14 +415,8 @@ mod tests {
         }
     }
 
-    fn greedy_sampling() -> Sampling {
-        Sampling {
-            temperature: 0.0,
-            top_k: 0,
-            top_p: 1.0,
-            min_p: 0.0,
-            seed: 0,
-        }
+    fn greedy_sampling() -> SamplingParams {
+        SamplingParams::GREEDY
     }
 
     fn collect_tokens(

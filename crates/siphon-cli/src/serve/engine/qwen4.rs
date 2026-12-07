@@ -3,22 +3,20 @@
 use std::time::Instant;
 
 use siphon::{
-    Checkpoint, Qwen4Config,
+    BatchModel, Checkpoint, Qwen4Config, SamplingParams, SpecStepOutput,
     memory::{DEFAULT_MARGIN, gib},
+    models::qwen4::{DEFAULT_GDN_STATE_ELEM_BYTES, Qwen4CapacityPlan, Qwen4PlanInputs},
 };
 use siphon_cuda::{
     Gpu,
     model::Sampling as ModelSampling,
     qwen4::{
-        DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, MAX_QWEN4_BATCH, Qwen4Abliteration,
-        Qwen4Dflash2Weights, Qwen4KvMode, Qwen4Model, Qwen4Weights,
+        DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, Qwen4Abliteration, Qwen4Dflash2Weights,
+        Qwen4KvMode, Qwen4Model, Qwen4Weights,
     },
 };
 
-use super::{
-    Engine, Options, Sampling,
-    batch::{ContinuousBatchBackend, SpecStepOutput, start_continuous_batch},
-};
+use super::{Engine, Options, batch::start_continuous_batch};
 use crate::serve::log::log;
 
 pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
@@ -120,41 +118,26 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         256usize << 20
     };
-    let avail = mem.free.saturating_sub(margin + scratch_reserve);
-    // Fixed per-slot state (GDN conv + default FP16 recurrent state + PLE conv) is ~31.7 MiB/slot;
-    // variable per-slot QSA KV + indexer scales with `capacity`.
-    let gdn_layers = config.num_linear_attention_layers();
-    let fixed_per_slot = gdn_layers
-        * (3 * config.linear_conv_dim() * 2 + config.linear_num_value_heads * 128 * 128 * 2)
-        + 9 * config.hc_hidden_size() * 2;
-    let qsa_layers = config.num_full_attention_layers();
-    let qsa_bytes_per_pos = qsa_layers * kv_mode.vram_bytes_per_pos_per_layer(&config);
-    let shared_bytes_per_pos =
-        usize::from(has_mtp) * kv_mode.vram_bytes_per_pos_per_layer(&config) + 64;
-    let requested_streams = options.streams.clamp(1, MAX_QWEN4_BATCH);
-    let min_cap = options.capacity.map_or(2048, |c| c.clamp(2048, 8192));
-    let mut streams = requested_streams;
-    while streams > 1 {
-        let need = fixed_per_slot * streams
-            + (qsa_bytes_per_pos * streams + shared_bytes_per_pos) * min_cap;
-        if need <= avail {
-            break;
-        }
-        streams -= 1;
-    }
-    let avail_for_kv = avail.saturating_sub(fixed_per_slot * streams.saturating_sub(1));
-    let bytes_per_pos = qsa_bytes_per_pos * streams + shared_bytes_per_pos;
-    let max_affordable = avail_for_kv / bytes_per_pos.max(1);
     let default_cap_limit = if kv_mode == Qwen4KvMode::Fp8Host {
         524_288
     } else {
         131_072
     };
-    let target_cap = options.capacity.map_or_else(
-        || max_affordable.min(default_cap_limit),
-        |c| c.min(max_affordable),
+    let plan = Qwen4CapacityPlan::estimate(
+        &config,
+        &Qwen4PlanInputs {
+            available_vram: mem.free,
+            margin,
+            scratch_reserve,
+            requested_streams: options.streams,
+            requested_capacity: options.capacity,
+            has_mtp,
+            kv_vram_bytes_per_pos_per_layer: kv_mode.vram_bytes_per_pos_per_layer(&config),
+            default_cap_limit,
+            gdn_state_elem_bytes: DEFAULT_GDN_STATE_ELEM_BYTES,
+        },
     );
-    let capacity = target_cap.clamp(2048, config.max_position_embeddings);
+    let (streams, capacity) = (plan.streams, plan.capacity);
     let abliteration = if let Some(path) = &options.abliterate {
         Some(Qwen4Abliteration::load(
             gpu.stream(),
@@ -218,7 +201,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     Ok((model, capacity, streams))
 }
 
-impl ContinuousBatchBackend for Qwen4Model {
+impl BatchModel for Qwen4Model {
     type Sampling = ModelSampling;
 
     fn name(&self) -> &'static str {
@@ -237,7 +220,7 @@ impl ContinuousBatchBackend for Qwen4Model {
         self.has_dflash2() || self.has_mtp()
     }
 
-    fn make_sampling(&self, sampling: &Sampling) -> anyhow::Result<Self::Sampling> {
+    fn make_sampling(&self, sampling: SamplingParams) -> anyhow::Result<Self::Sampling> {
         ModelSampling::new(
             sampling.temperature,
             sampling.top_k,

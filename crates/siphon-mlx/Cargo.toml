@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-description = "MLX text inference backend for Inkling 2 Mini on Apple Silicon"
+description = "MLX text inference backend for Siphon on Apple Silicon"
 
 [dependencies]
 serde.workspace = true

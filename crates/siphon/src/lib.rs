@@ -27,9 +27,11 @@ mod checkpoint;
 mod config;
 mod format;
 pub mod memory;
+pub mod models;
 pub mod prefix_hash;
 pub mod qwen4;
 pub mod race;
+pub mod runtime;
 pub mod tree;
 pub mod vision;
 
@@ -43,4 +45,6 @@ pub use format::{
     KvFormat, LmHeadFormat, MIXED_FP8_VISITS, Mxfp8ExpertFormat, Nvfp4ScaleFormat,
     OutputProjection, VisionFormat, WeightFormat,
 };
+pub use models::transformer::TransformerConfig;
 pub use qwen4::{Qwen4Config, Qwen4LayerType, Qwen4RopeParameters, TokenIdOrList};
+pub use runtime::{BackendKind, BatchModel, SamplingParams, SpecStepOutput};

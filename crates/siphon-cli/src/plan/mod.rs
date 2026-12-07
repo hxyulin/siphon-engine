@@ -31,8 +31,9 @@ use ratatui::{
 };
 
 use siphon::{
-    Checkpoint, KvFormat, ModelConfig, Qwen4Config, VisionFormat, WeightFormat,
+    Checkpoint, KvFormat, ModelConfig, Qwen4Config, TransformerConfig, VisionFormat, WeightFormat,
     memory::{self, VisionInputs},
+    models::qwen4::{DEFAULT_GDN_STATE_ELEM_BYTES, Qwen4CapacityPlan, Qwen4PlanInputs},
 };
 
 use crate::plan::{
@@ -264,8 +265,14 @@ fn print_arch_summary(args: &Args, model_config: &ModelConfig) -> anyhow::Result
         memory::gib(host_bytes),
     )?;
 
-    if let ModelConfig::Qwen4Moe(cfg) = model_config {
-        write_qwen4_plan_summary(&mut out, args, cfg, gpu_ckpt_bytes, budget)?;
+    match model_config {
+        ModelConfig::Qwen4Moe(cfg) => {
+            write_qwen4_plan_summary(&mut out, args, cfg, gpu_ckpt_bytes, budget)?;
+        }
+        ModelConfig::Transformer(_, cfg) => {
+            write_transformer_plan_summary(&mut out, args, cfg, gpu_ckpt_bytes, budget)?;
+        }
+        ModelConfig::Inkling2(_) | ModelConfig::Other(_) => {}
     }
     Ok(())
 }
@@ -281,33 +288,64 @@ fn write_qwen4_plan_summary(
     gpu_ckpt_bytes: usize,
     budget: usize,
 ) -> io::Result<()> {
-    let gdn_layers = cfg.num_linear_attention_layers();
-    let qsa_layers = cfg.num_full_attention_layers();
-    // Default FP16 GDN recurrent state [v_heads, 128, 128] + BF16 conv state + PLE conv.
-    let fixed_per_slot = gdn_layers
-        * (3 * cfg.linear_conv_dim() * 2 + cfg.linear_num_value_heads * 128 * 128 * 2)
-        + 9 * cfg.hc_hidden_size() * 2;
-    let kv_bytes_per_elem = usize::from(args.kv == KvFormat::Bf16) + 1;
-    let qsa_bytes_per_pos =
-        qsa_layers * (2 * cfg.num_key_value_heads * cfg.head_dim * kv_bytes_per_elem + 256);
+    let kv_elem_bytes = usize::from(args.kv == KvFormat::Bf16) + 1;
+    let kv_per_layer = Qwen4CapacityPlan::approx_kv_bytes_per_pos_per_layer(cfg, kv_elem_bytes);
     let scratch_reserve = if args.drafter.is_some() {
         640usize << 20
     } else {
         256usize << 20
     };
-    let streams = args.streams.clamp(1, 64);
-    let fixed_total = gpu_ckpt_bytes + scratch_reserve + fixed_per_slot * streams;
-    let avail_kv = budget.saturating_sub(fixed_total);
-    let max_ctx = avail_kv
-        .checked_div(qsa_bytes_per_pos * streams)
-        .unwrap_or(0)
-        .min(cfg.max_position_embeddings);
+    let plan = Qwen4CapacityPlan::estimate(
+        cfg,
+        &Qwen4PlanInputs {
+            available_vram: budget.saturating_sub(gpu_ckpt_bytes),
+            margin: 0,
+            scratch_reserve,
+            requested_streams: args.streams,
+            requested_capacity: args.context,
+            has_mtp: cfg.mtp_num_hidden_layers > 0 && args.drafter.is_none(),
+            kv_vram_bytes_per_pos_per_layer: kv_per_layer,
+            default_cap_limit: cfg.max_position_embeddings,
+            gdn_state_elem_bytes: DEFAULT_GDN_STATE_ELEM_BYTES,
+        },
+    );
     writeln!(
         out,
-        "qwen4 estimate (streams={streams}, kv={}, fp16 GDN state): fixed state {} MiB/slot | QSA KV {} KiB/pos/slot | est. max context: {max_ctx} tokens",
+        "qwen4 estimate (streams={}, kv={}, fp16 GDN state): fixed state {} MiB/slot | QSA KV {:.1} KiB/pos/slot | est. max context: {} tokens",
+        plan.streams,
         args.kv,
-        fixed_per_slot >> 20,
-        (qsa_bytes_per_pos as f64) / 1024.0,
+        plan.fixed_per_slot >> 20,
+        (plan.qsa_bytes_per_pos as f64) / 1024.0,
+        plan.capacity,
+    )
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "per-position KV byte count fits well within f64 mantissa"
+)]
+fn write_transformer_plan_summary(
+    out: &mut impl io::Write,
+    args: &Args,
+    cfg: &TransformerConfig,
+    gpu_ckpt_bytes: usize,
+    budget: usize,
+) -> io::Result<()> {
+    let kv_elem_bytes = usize::from(args.kv == KvFormat::Bf16) + 1;
+    let per_pos = cfg.kv_bytes_per_pos(kv_elem_bytes);
+    let streams = args.streams.max(1);
+    let max_ctx = cfg.estimate_max_context(
+        budget,
+        gpu_ckpt_bytes,
+        256usize << 20,
+        streams,
+        kv_elem_bytes,
+    );
+    writeln!(
+        out,
+        "transformer estimate (streams={streams}, kv={}): KV {:.1} KiB/pos/slot | est. max context: {max_ctx} tokens",
+        args.kv,
+        (per_pos as f64) / 1024.0,
     )
 }
 

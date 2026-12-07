@@ -1,7 +1,9 @@
-//! Baseline token generation for Inkling 2 Mini on Apple Silicon.
+//! Text generation on Apple Silicon via MLX-LM.
 //!
-//! [`Model`] runs a persistent Python worker using MLX-LM with Inkling 2 support.
-//! Callers supply token IDs and handle tokenization, end-of-turn tokens, and decoding.
+//! [`Model`] runs a persistent Python worker using MLX-LM for any checkpoint supported by
+//! `mlx_lm.utils.load_model` (Inkling 2, Qwen 4, Qwen 3, Llama 3, etc.), reusing trimmable
+//! KV caches across shared prompt prefixes. Callers supply token IDs and handle tokenization,
+//! end-of-turn tokens, and decoding.
 
 use std::{
     ffi::OsStr,
@@ -79,7 +81,7 @@ enum Failure {
     Invalid(&'static str),
 }
 
-/// A loaded Inkling 2 Mini model that generates one sequence at a time on Metal.
+/// A loaded MLX-LM model that generates one sequence at a time on Metal.
 #[derive(Debug)]
 pub struct Model {
     worker: Option<Worker>,

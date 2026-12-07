@@ -1,0 +1,131 @@
+//! Shared, backend-agnostic inference runtime contracts.
+//!
+//! Backends (`siphon-cuda`, `siphon-mlx`, or a future `siphon-metal`) implement [`BatchModel`]
+//! so the HTTP server and continuous-batching scheduler in `siphon-cli` do not need
+//! per-architecture or per-backend event loops.
+
+/// Hardware execution backend kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BackendKind {
+    /// NVIDIA CUDA on Linux (`siphon-cuda`).
+    Cuda,
+    /// Apple Silicon MLX-LM (`siphon-mlx`).
+    Mlx,
+    /// Future native Apple Silicon Metal backend (`siphon-metal`).
+    Metal,
+}
+
+impl BackendKind {
+    /// Human-readable backend name.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cuda => "CUDA",
+            Self::Mlx => "MLX",
+            Self::Metal => "Metal",
+        }
+    }
+}
+
+/// Request-level sampling parameters shared across backends.
+///
+/// `temperature == 0.0` selects greedy decoding. Otherwise filters apply in the order
+/// temperature, top-k, top-p, min-p, seeded deterministically by `seed`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SamplingParams {
+    /// Softmax temperature (`0.0` for greedy argmax).
+    pub temperature: f32,
+    /// Keep at most this many highest-probability tokens (`0` disables top-k).
+    pub top_k: u32,
+    /// Nucleus cumulative probability threshold in `(0, 1]`.
+    pub top_p: f32,
+    /// Minimum probability relative to the top token in `[0, 1]`.
+    pub min_p: f32,
+    /// Per-request RNG seed for deterministic sampling across batching/speculation.
+    pub seed: u64,
+}
+
+impl SamplingParams {
+    /// Greedy decoding (`temperature = 0`).
+    pub const GREEDY: Self = Self {
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        seed: 0,
+    };
+
+    /// Whether these parameters select greedy argmax decoding.
+    #[must_use]
+    pub fn is_greedy(self) -> bool {
+        self.temperature <= 0.0
+    }
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self::GREEDY
+    }
+}
+
+/// Result of one speculative decode round from a [`BatchModel`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecStepOutput {
+    /// Target-verified tokens emitted this round (always at least one).
+    pub tokens: Vec<u32>,
+    /// Number of candidate tokens drafted before verification.
+    pub drafted: usize,
+}
+
+/// Architecture- and backend-agnostic continuous-batching + solo-speculation model interface.
+///
+/// Any loaded model (Qwen 4 MoE, future Llama / Qwen 3 / DeepSeek CUDA or Metal models, or
+/// mock backends in unit tests) can implement this trait and plug directly into Siphon's
+/// continuous batching scheduler, solo speculative decoding, graceful drain, and cancellation.
+pub trait BatchModel {
+    /// Backend-specific compiled sampling parameters for one request.
+    type Sampling: Copy;
+
+    /// Short label used in logs and shutdown reports (e.g. `"qwen4"`, `"llama"`).
+    fn name(&self) -> &'static str;
+
+    /// Maximum number of concurrent request slots allocated on the device.
+    fn max_batch(&self) -> usize;
+
+    /// Per-slot context length capacity in tokens.
+    fn capacity(&self) -> usize;
+
+    /// Whether slot 0 has an attached speculative drafter (MTP, DFlash 2, etc.).
+    fn has_spec(&self) -> bool;
+
+    /// Validates and converts request-level [`SamplingParams`] into backend parameters.
+    fn make_sampling(&self, sampling: SamplingParams) -> anyhow::Result<Self::Sampling>;
+
+    /// Prefills `prompt` into `slot` and returns its first generated token ID.
+    fn prefill_slot(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        sampling: Self::Sampling,
+    ) -> anyhow::Result<u32>;
+
+    /// Current sequence length (in tokens) stored in `slot`.
+    fn slot_position(&self, slot: usize) -> usize;
+
+    /// Runs one speculative decode step on slot 0 when running solo with a synced drafter.
+    fn spec_step_slot0(
+        &mut self,
+        token: u32,
+        max_remaining: usize,
+        sampling: Self::Sampling,
+    ) -> anyhow::Result<SpecStepOutput>;
+
+    /// Runs one batched plain decode step across `slots` (aligned 1-to-1 with `tokens` and
+    /// `samplings`), returning one next token ID per slot.
+    fn step_batch(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        samplings: &[Self::Sampling],
+    ) -> anyhow::Result<Vec<u32>>;
+}

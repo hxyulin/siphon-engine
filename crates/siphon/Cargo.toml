@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-description = "Checkpoint loading, memory planning, and inference primitives for Inkling 2 Mini"
+description = "Checkpoint loading, architecture configs, memory planning, and runtime traits for Siphon"
 
 [dependencies]
 anyhow.workspace = true

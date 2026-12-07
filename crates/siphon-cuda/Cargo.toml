@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-description = "CUDA inference backend for Inkling 2 Mini"
+description = "CUDA inference backend for Siphon"
 # The CUDA integration tests use large fixtures from the repository checkout.
 exclude = ["/tests/"]
 
