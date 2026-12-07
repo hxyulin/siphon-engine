@@ -404,6 +404,8 @@ pub struct Qwen4Ops {
     quantize_nvfp4_rows_bf16: CudaFunction,
     quantize_nvfp4_rows_fp8: CudaFunction,
     lm_head_nvfp4_argmax_1row: CudaFunction,
+    lm_head_nvfp4_logits_1row: CudaFunction,
+    sample_compact_1row: CudaFunction,
     lm_head_nvfp4_argmax_rows: CudaFunction,
     lm_head_nvfp4_argmax_rows16: CudaFunction,
     lm_head_nvfp4_argmax_rows32: CudaFunction,
@@ -645,6 +647,8 @@ impl Qwen4Ops {
             quantize_nvfp4_rows_bf16: get("qwen4_quantize_nvfp4_rows_bf16")?,
             quantize_nvfp4_rows_fp8: get("qwen4_quantize_nvfp4_rows_fp8")?,
             lm_head_nvfp4_argmax_1row: get("qwen4_lm_head_nvfp4_argmax_1row")?,
+            lm_head_nvfp4_logits_1row: get("qwen4_lm_head_nvfp4_logits_1row")?,
+            sample_compact_1row: get("qwen4_sample_compact_1row")?,
             lm_head_nvfp4_argmax_rows: get("qwen4_lm_head_nvfp4_argmax_rows")?,
             lm_head_nvfp4_argmax_rows16: get("qwen4_lm_head_nvfp4_argmax_rows16")?,
             lm_head_nvfp4_argmax_rows32: get("qwen4_lm_head_nvfp4_argmax_rows32")?,
@@ -4508,6 +4512,109 @@ impl Qwen4Ops {
         // SAFETY: partials hold `tiles` elements written by the preceding PDL kernel.
         unsafe {
             red_args.launch_pdl(stream, &self.argmax_partials_conf, red_cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Fused PDL 1-row NVFP4 draft LM head (`K = 2048`) + single-CTA coupled Gumbel-max
+    /// sampler (`temperature`, `top_k`, `top_p`, `min_p`, `seed`, `sample_pos_dev[0]`).
+    ///
+    /// Supports either a static two-range shortlist (`shortlist = Some((head_limit, tail_start))`)
+    /// or full vocabulary (`shortlist = None`), or an optional dynamic candidate ID buffer
+    /// (`cand_ids = Some((buf, count))`) for clustered draft heads (FlashHead).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the two PDL CUDA kernel signatures for fused sampled LM head"
+    )]
+    pub fn lm_head_nvfp4_sample_1row(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u8>,
+        s: &CudaSlice<u8>,
+        s2: &CudaSlice<f32>,
+        x: &impl DeviceIn<bf16>,
+        cand_ids: Option<(&CudaSlice<i32>, usize)>,
+        compact_logits: &mut CudaSlice<bf16>,
+        partial_vals: &mut CudaSlice<f32>,
+        race_cfg: &CudaSlice<u32>,
+        sample_pos_dev: &CudaSlice<i32>,
+        out_id: &mut impl DeviceOut<u32>,
+        out_conf: &mut CudaSlice<f32>,
+        vocab: usize,
+        shortlist: Option<(usize, usize)>,
+    ) -> anyhow::Result<()> {
+        let (head_limit, tail_start, cand_count, tiles) = if let Some((buf, count)) = cand_ids {
+            ensure!(count > 0 && buf.len() >= count, "invalid cand_ids buffer");
+            (vocab, vocab, count, count.div_ceil(16))
+        } else {
+            let (h_lim, t_start) = match shortlist {
+                Some((h_lim, t_start)) if h_lim < vocab && t_start <= vocab && h_lim <= t_start => {
+                    (h_lim, t_start)
+                }
+                _ => (vocab, vocab),
+            };
+            let tiles = h_lim.div_ceil(16) + (vocab - t_start).div_ceil(16);
+            (h_lim, t_start, 0, tiles)
+        };
+        let x = x.view();
+        let mut out_id = out_id.view_mut();
+        ensure!(x.len() >= 2048, "lm_head_nvfp4_sample_1row requires K=2048");
+        ensure!(
+            compact_logits.len() >= tiles * 16 && partial_vals.len() >= tiles,
+            "compact_logits ({}) / partial_vals ({}) too small for {tiles} tiles",
+            compact_logits.len(),
+            partial_vals.len()
+        );
+        ensure!(race_cfg.len() >= 8, "race_cfg requires 8 u32 words");
+
+        let mut head_args = KernelArgs::default();
+        head_args
+            .ptr(w, stream)
+            .ptr(s, stream)
+            .ptr(s2, stream)
+            .ptr(&x, stream)
+            .ptr_mut(&mut *compact_logits, stream)
+            .ptr_mut(&mut *partial_vals, stream)
+            .i32(i32::try_from(vocab)?)
+            .i32(i32::try_from(head_limit)?)
+            .i32(i32::try_from(tail_start)?);
+        let head_cfg = LaunchConfig {
+            grid_dim: (u32::try_from(tiles)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: only read-only weights `(w, s, s2)` are preloaded before `pdl_wait()`.
+        unsafe {
+            head_args.launch_pdl(stream, &self.lm_head_nvfp4_logits_1row, head_cfg)?;
+        }
+
+        let mut samp_args = KernelArgs::default();
+        samp_args
+            .ptr(&*compact_logits, stream)
+            .ptr(&*partial_vals, stream);
+        if let Some((buf, _)) = cand_ids {
+            samp_args.ptr(buf, stream);
+        } else {
+            samp_args.u64(0);
+        }
+        samp_args
+            .ptr(race_cfg, stream)
+            .ptr(sample_pos_dev, stream)
+            .ptr_mut(&mut out_id, stream)
+            .ptr_mut(out_conf, stream)
+            .i32(i32::try_from(tiles)?)
+            .i32(i32::try_from(vocab)?)
+            .i32(i32::try_from(head_limit)?)
+            .i32(i32::try_from(tail_start)?)
+            .i32(i32::try_from(cand_count)?);
+        let samp_cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (512, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `qwen4_sample_compact_1row` executes `pdl_wait()` before all global loads.
+        unsafe {
+            samp_args.launch_pdl(stream, &self.sample_compact_1row, samp_cfg)?;
         }
         Ok(())
     }

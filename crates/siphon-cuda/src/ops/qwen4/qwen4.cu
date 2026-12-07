@@ -23,6 +23,7 @@
 #include "pdl.cuh"
 #include "ptx_common.cuh"
 #include "quant_common.cuh"
+#include "race.cuh"
 
 namespace {
 
@@ -11826,6 +11827,321 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_argmax_
         } else if (lane == 0) {
             partial_vals[tile] = tile_max;
             partial_idxs[tile] = bi;
+        }
+    }
+}
+
+// Fused PDL 1-row NVFP4 draft LM head (`K = 2048`) writing L2-resident compact BF16 logits
+// (`[tiles * 16]`) and per-16-row tile maxima (`partial_vals[tile]`) for single-CTA coupled
+// Gumbel-max sampling (`qwen4_sample_compact_1row`). Supports full vocab (`head_limit == vocab`)
+// or two-range shortlist `[0..head_limit) U [tail_start..vocab)`.
+// Grid: ceil(head_limit / 16) + ceil((vocab - tail_start) / 16), Block: 256.
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_logits_1row(
+    const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
+    const float* __restrict__ s2, const __nv_bfloat16* x,
+    __nv_bfloat16* __restrict__ compact_logits, float* __restrict__ partial_vals, int vocab,
+    int head_limit, int tail_start) {
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int head_tiles = (head_limit + 15) >> 4;
+    const bool in_head = tile < head_tiles;
+    const int row_base = in_head ? (tile * 16) : (tail_start + (tile - head_tiles) * 16);
+    const int row_end = in_head ? head_limit : vocab;
+    const int r0 = row_base + warp * 2;
+    const int r1 = r0 + 1;
+    const bool valid0 = r0 < row_end;
+    const bool valid1 = r1 < row_end;
+    const uint64_t c0 = static_cast<uint64_t>(min(r0, row_end - 1));
+    const uint64_t c1 = static_cast<uint64_t>(min(r1, row_end - 1));
+
+    // Preload all 4 uint4 evict-first weight chunks + scales before `pdl_wait()` (read-only).
+    const uint64_t pol = siphon_ptx::evict_first_policy();
+    const uint4* w0p = reinterpret_cast<const uint4*>(weight + c0 * 1024);
+    const uint4* w1p = reinterpret_cast<const uint4*>(weight + c1 * 1024);
+    const uint16_t* s0p = reinterpret_cast<const uint16_t*>(scales + c0 * 128);
+    const uint16_t* s1p = reinterpret_cast<const uint16_t*>(scales + c1 * 128);
+
+    const uint4 w0a = load_weight_u4_evict(w0p + lane, pol);
+    const uint4 w0b = load_weight_u4_evict(w0p + lane + 32, pol);
+    const uint4 w1a = load_weight_u4_evict(w1p + lane, pol);
+    const uint4 w1b = load_weight_u4_evict(w1p + lane + 32, pol);
+    const uint16_t sc0a = __ldg(s0p + lane);
+    const uint16_t sc0b = __ldg(s0p + lane + 32);
+    const uint16_t sc1a = __ldg(s1p + lane);
+    const uint16_t sc1b = __ldg(s1p + lane + 32);
+    const float s2_0 = __ldg(s2 + c0);
+    const float s2_1 = __ldg(s2 + c1);
+    asm volatile("" : : "r"(w0a.x), "r"(w0b.x), "r"(w1a.x), "r"(w1b.x), "f"(s2_0), "f"(s2_1));
+
+    pdl_wait();
+    pdl_trigger();
+
+    __shared__ __align__(16) uint32_t sx[1024];  // 2048 bf16 = 4 KiB
+    __shared__ float s_logit[16];
+    reinterpret_cast<uint4*>(sx)[tid] = reinterpret_cast<const uint4*>(x)[tid];
+    __syncthreads();
+
+    const int g0 = lane * 2;
+    const int g1 = (lane + 32) * 2;
+    float acc0 = fmaf(dot16_e2m1_bf16(&sx[g0 * 8], w0a.x, w0a.y), e4m3_to_f32(sc0a & 0xffu), 0.0f);
+    acc0 = fmaf(dot16_e2m1_bf16(&sx[(g0 + 1) * 8], w0a.z, w0a.w), e4m3_to_f32(sc0a >> 8), acc0);
+    acc0 = fmaf(dot16_e2m1_bf16(&sx[g1 * 8], w0b.x, w0b.y), e4m3_to_f32(sc0b & 0xffu), acc0);
+    acc0 = fmaf(dot16_e2m1_bf16(&sx[(g1 + 1) * 8], w0b.z, w0b.w), e4m3_to_f32(sc0b >> 8), acc0);
+
+    float acc1 = fmaf(dot16_e2m1_bf16(&sx[g0 * 8], w1a.x, w1a.y), e4m3_to_f32(sc1a & 0xffu), 0.0f);
+    acc1 = fmaf(dot16_e2m1_bf16(&sx[(g0 + 1) * 8], w1a.z, w1a.w), e4m3_to_f32(sc1a >> 8), acc1);
+    acc1 = fmaf(dot16_e2m1_bf16(&sx[g1 * 8], w1b.x, w1b.y), e4m3_to_f32(sc1b & 0xffu), acc1);
+    acc1 = fmaf(dot16_e2m1_bf16(&sx[(g1 + 1) * 8], w1b.z, w1b.w), e4m3_to_f32(sc1b >> 8), acc1);
+
+    const float v0 = valid0 ? (warp_sum(acc0) * s2_0) : -INFINITY;
+    const float v1 = valid1 ? (warp_sum(acc1) * s2_1) : -INFINITY;
+    if (lane == 0) {
+        s_logit[warp * 2] = v0;
+        s_logit[warp * 2 + 1] = v1;
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < 16) {
+        const float lv = s_logit[lane];
+        compact_logits[tile * 16 + lane] = f32_to_bf16(lv);
+        float bv = lv;
+#pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            bv = fmaxf(bv, __shfl_xor_sync(0xffffu, bv, offset));
+        }
+        if (lane == 0) {
+            partial_vals[tile] = bv;
+        }
+    }
+}
+
+// Single-CTA PDL coupled Gumbel-max sampler over compact L2-resident BF16 logits emitted by
+// `qwen4_lm_head_nvfp4_logits_1row`. Prunes >98.5% of tiles using `partial_vals[tile]`, runs
+// an in-SMEM 2048-bin histogram for `temperature / top_k / top_p / min_p`, and draws using the
+// exact `race.cuh` exponential race (`x_i / T - ln E_i`) coupled to `sample_pos_dev[0]`.
+// Grid: 1, Block: 512.
+extern "C" __global__ __launch_bounds__(512, 1) void qwen4_sample_compact_1row(
+    const __nv_bfloat16* compact_logits, const float* partial_vals,
+    const int* cand_ids, const race::DraftRace* race_cfg, const int* sample_pos_dev,
+    uint32_t* __restrict__ out_id, float* __restrict__ out_conf, int tiles, int vocab,
+    int head_limit, int tail_start, int cand_count) {
+    constexpr int kBins = 2048;
+    constexpr float kMaxDist = 16.0f;
+    constexpr float kBinScale = 128.0f;  // 2048 / 16.0
+    constexpr int kMaxSurvTiles = 1024;
+
+    __shared__ uint32_t s_count[kBins];
+    __shared__ float s_prob[kBins];
+    __shared__ int s_tiles[kMaxSurvTiles];
+    __shared__ float s_warp_f[16];
+    __shared__ int s_warp_i[16];
+    __shared__ float s_warp_l[16];
+    __shared__ float s_gmax;
+    __shared__ float s_total_se;
+    __shared__ int s_n_tiles;
+    __shared__ int s_cutoff_bin;
+    __shared__ race::DraftRace s_race;
+    __shared__ unsigned s_pos;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    pdl_wait();
+    pdl_trigger();
+
+    if (tid == 0) {
+        s_race = *race_cfg;
+        s_pos = static_cast<unsigned>(max(sample_pos_dev[0], 0));
+        s_n_tiles = 0;
+    }
+    for (int b = tid; b < kBins; b += 512) {
+        s_count[b] = 0u;
+        s_prob[b] = 0.0f;
+    }
+
+    // Pass 1: global max across tile maxima (`partial_vals[0..tiles)`).
+    float tmax = -INFINITY;
+    for (int t = tid; t < tiles; t += 512) {
+        tmax = fmaxf(tmax, partial_vals[t]);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, offset));
+    }
+    if (lane == 0) s_warp_f[warp] = tmax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < 16) ? s_warp_f[lane] : -INFINITY;
+#pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
+        }
+        if (lane == 0) s_gmax = m;
+    }
+    __syncthreads();
+
+    const float gmax = s_gmax;
+    const float temp = fmaxf(s_race.temperature, 1e-5f);
+    const float inv_t = 1.0f / temp;
+    float cut = gmax - kMaxDist * temp;
+    if (s_race.min_p > 0.0f) {
+        cut = fmaxf(cut, gmax + temp * logf(s_race.min_p));
+    }
+
+    // Pass 2: gather tiles whose max logit reaches `cut`.
+    for (int t = tid; t < tiles; t += 512) {
+        if (partial_vals[t] >= cut) {
+            const int slot = atomicAdd(&s_n_tiles, 1);
+            if (slot < kMaxSurvTiles) {
+                s_tiles[slot] = t;
+            }
+        }
+    }
+    __syncthreads();
+
+    const bool use_tile_list = (s_n_tiles <= kMaxSurvTiles);
+    const int active_tiles = use_tile_list ? s_n_tiles : tiles;
+    const int head_tiles = (head_limit + 15) >> 4;
+    const int total_slots = active_tiles * 16;
+
+    auto resolve_id = [&](int tile_idx, int sub) -> int {
+        if (cand_ids != nullptr) {
+            const int pos = tile_idx * 16 + sub;
+            if (pos >= cand_count) return -1;
+            const int id = cand_ids[pos];
+            return (id >= 0 && id < vocab) ? id : -1;
+        }
+        const bool in_head = tile_idx < head_tiles;
+        const int id =
+            in_head ? (tile_idx * 16 + sub) : (tail_start + (tile_idx - head_tiles) * 16 + sub);
+        const int row_end = in_head ? head_limit : vocab;
+        return (id < row_end) ? id : -1;
+    };
+
+    // Pass 3: build 2048-bin histogram over surviving tokens + exact total `sum_exp`.
+    float local_se = 0.0f;
+    for (int s = tid; s < total_slots; s += 512) {
+        const int tile_idx = use_tile_list ? s_tiles[s >> 4] : (s >> 4);
+        const int sub = s & 15;
+        const int orig_id = resolve_id(tile_idx, sub);
+        if (orig_id < 0) continue;
+        const float lv = bf16_to_f32(compact_logits[tile_idx * 16 + sub]);
+        if (lv >= cut && isfinite(lv)) {
+            const float dist = fmaxf((gmax - lv) * inv_t, 0.0f);
+            const float w = expf(-dist);
+            local_se += w;
+            const int bin = min(static_cast<int>(dist * kBinScale), kBins - 1);
+            atomicAdd(&s_count[bin], 1u);
+            atomicAdd(&s_prob[bin], w);
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_se += __shfl_xor_sync(0xffffffffu, local_se, offset);
+    }
+    if (lane == 0) s_warp_f[warp] = local_se;
+    __syncthreads();
+    if (warp == 0) {
+        float se = (lane < 16) ? s_warp_f[lane] : 0.0f;
+#pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            se += __shfl_xor_sync(0xffffffffu, se, offset);
+        }
+        if (lane == 0) {
+            const float total_se = fmaxf(se, 1e-30f);
+            s_total_se = total_se;
+
+            // Prefix-scan 2048 bins on lane 0 (2048 L1-SMEM reads, ~2 us) to find the strictest
+            // inclusive cutoff bin satisfying both `top_k` and `top_p`.
+            const uint32_t tk = (s_race.top_k > 0) ? static_cast<uint32_t>(s_race.top_k) : 0u;
+            const bool use_tp = (s_race.top_p > 0.0f && s_race.top_p < 1.0f);
+            const float tp_target = s_race.top_p * total_se;
+            int cut_bin = kBins - 1;
+            uint32_t cum_c = 0u;
+            float cum_p = 0.0f;
+            for (int b = 0; b < kBins; ++b) {
+                cum_c += s_count[b];
+                cum_p += s_prob[b];
+                if ((tk > 0u && cum_c >= tk) || (use_tp && cum_p >= tp_target)) {
+                    cut_bin = b;
+                    break;
+                }
+            }
+            s_cutoff_bin = cut_bin;
+        }
+    }
+    __syncthreads();
+
+    // Pass 4: coupled Gumbel-max exponential race over filtered survivors.
+    const int cutoff_bin = s_cutoff_bin;
+    const unsigned long long key = race::draw_key(s_race.seed_lo, s_race.seed_hi, s_pos);
+    float best_score = -INFINITY;
+    int best_id = INT_MAX;
+    float best_logit = -INFINITY;
+
+    for (int s = tid; s < total_slots; s += 512) {
+        const int tile_idx = use_tile_list ? s_tiles[s >> 4] : (s >> 4);
+        const int sub = s & 15;
+        const int orig_id = resolve_id(tile_idx, sub);
+        if (orig_id < 0) continue;
+        const float lv = bf16_to_f32(compact_logits[tile_idx * 16 + sub]);
+        if (lv >= cut && isfinite(lv)) {
+            const float dist = fmaxf((gmax - lv) * inv_t, 0.0f);
+            const int bin = min(static_cast<int>(dist * kBinScale), kBins - 1);
+            if (bin <= cutoff_bin) {
+                const float score = lv * inv_t + race::race_boost(key, orig_id);
+                if (siphon_ptx::argmax_better(score, orig_id, best_score, best_id)) {
+                    best_score = score;
+                    best_id = orig_id;
+                    best_logit = lv;
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float os = __shfl_xor_sync(0xffffffffu, best_score, offset);
+        const int oi = __shfl_xor_sync(0xffffffffu, best_id, offset);
+        const float ol = __shfl_xor_sync(0xffffffffu, best_logit, offset);
+        if (siphon_ptx::argmax_better(os, oi, best_score, best_id)) {
+            best_score = os;
+            best_id = oi;
+            best_logit = ol;
+        }
+    }
+    if (lane == 0) {
+        s_warp_f[warp] = best_score;
+        s_warp_i[warp] = best_id;
+        s_warp_l[warp] = best_logit;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float bs = (lane < 16) ? s_warp_f[lane] : -INFINITY;
+        int bi = (lane < 16) ? s_warp_i[lane] : INT_MAX;
+        float bl = (lane < 16) ? s_warp_l[lane] : -INFINITY;
+#pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            const float os = __shfl_xor_sync(0xffffffffu, bs, offset);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, offset);
+            const float ol = __shfl_xor_sync(0xffffffffu, bl, offset);
+            if (siphon_ptx::argmax_better(os, oi, bs, bi)) {
+                bs = os;
+                bi = oi;
+                bl = ol;
+            }
+        }
+        if (lane == 0) {
+            out_id[0] = (bi == INT_MAX) ? 0u : static_cast<uint32_t>(bi);
+            if (out_conf != nullptr) {
+                const float prob =
+                    isfinite(bl) ? (expf(-fmaxf((gmax - bl) * inv_t, 0.0f)) / s_total_se) : 0.0f;
+                out_conf[0] = prob;
+            }
         }
     }
 }
