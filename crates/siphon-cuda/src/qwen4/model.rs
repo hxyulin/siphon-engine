@@ -35,6 +35,7 @@ use crate::{
             DEFAULT_QWEN4_DFLASH2_DRAFT, DFLASH2_BLOCK, Dflash2FeatureSource,
             MAX_QWEN4_DFLASH2_DRAFT, Qwen4Dflash2Runtime, Qwen4Dflash2Weights,
         },
+        flashhead::MtpFlashHead,
         mtp_adaptive::{MAX_SAMPLED_ADAPTIVE_DRAFT, MtpAdaptiveController},
         weights::{
             HyperConnectionWeights, PleNgramTable, Qwen4Abliteration, Qwen4AttnWeights,
@@ -1181,6 +1182,9 @@ struct MtpRuntime {
     last_h_mtp: CudaSlice<bf16>,
     /// Draft-only NVFP4 copy of `lm_head` for fast full-vocab MTP greedy + confidence.
     nvfp4_lm_head: Option<MtpNvfp4LmHead>,
+    /// Semantic spherical K-means FlashHead cluster index (`~3.5 MiB`) for fast language-agnostic
+    /// draft LM-head evaluation (`budget_tiles * 16` tokens instead of 96K-248K).
+    flashhead: Option<MtpFlashHead>,
     /// Per-16-row tile `sum_exp` partials (`[ceil(vocab / 16)]`) for exact full-vocab `T1` confidence.
     argmax_sum_exp: CudaSlice<f32>,
     /// Device token ID (`u32[1]`) of the most recent MTP `T1` proposal.
@@ -1229,7 +1233,10 @@ const MTP_SHORTLIST_TAIL: usize = 248_000;
 const MTP_SHORTLIST_COOLDOWN: u32 = 16;
 
 impl MtpRuntime {
-    /// Returns the draft LM-head shortlist `(head_limit, tail_start)` when active for `vocab`.
+    /// Returns the static draft LM-head shortlist `(head_limit, tail_start)` when cooldown is 0.
+    /// When cooldown is non-zero (e.g., CJK/multilingual tokens outside `[0..96K)`), returns `None`
+    /// so `mtp_forward` automatically engages FlashHead semantic clusters instead of slow full-vocab
+    /// evaluation.
     #[must_use]
     const fn active_shortlist(&self, vocab: usize) -> Option<(usize, usize)> {
         if self.shortlist_cooldown == 0
@@ -1275,6 +1282,7 @@ impl MtpRuntime {
     )]
     fn new(
         stream: &Arc<CudaStream>,
+        linear: &DenseLinear,
         ops: &Qwen4Ops,
         lm_head: &Qwen4DenseMatrix,
         cfg: &Qwen4Config,
@@ -1286,6 +1294,15 @@ impl MtpRuntime {
         let h = cfg.hidden_size;
         let hc_h = cfg.hc_hidden_size();
         let nvfp4_lm_head = MtpNvfp4LmHead::from_lm_head(stream, ops, lm_head)?;
+        let flashhead = if let Some(nv) = &nvfp4_lm_head {
+            MtpFlashHead::build_or_load(stream, linear, ops, &nv.w, &nv.s, &nv.s2, nv.vocab)?
+        } else if let Qwen4DenseMatrix::Nvfp4(nv) = lm_head
+            && nv.k == 2048
+        {
+            MtpFlashHead::build_or_load(stream, linear, ops, &nv.w, &nv.s, &nv.s2, nv.rows)?
+        } else {
+            None
+        };
         let tiles = cfg.vocab_size.div_ceil(16);
 
         Ok(Self {
@@ -1309,6 +1326,7 @@ impl MtpRuntime {
             hyper_out: stream.alloc_zeros::<bf16>(hc_h)?,
             last_h_mtp: stream.alloc_zeros::<bf16>(h)?,
             nvfp4_lm_head,
+            flashhead,
             argmax_sum_exp: stream.alloc_zeros::<f32>(tiles)?,
             pending_t1_tok: stream.alloc_zeros::<u32>(1)?,
             pending_t1_conf: stream.alloc_zeros::<f32>(1)?,
@@ -2818,6 +2836,7 @@ impl Qwen4Model {
                 Some(VerifyRuntime::new(&stream, &config)?),
                 Some(MtpRuntime::new(
                     &stream,
+                    &linear,
                     &ops,
                     &weights.lm_head,
                     &config,
@@ -6079,9 +6098,46 @@ impl Qwen4Model {
             )?;
             let last_hidden = self.scratch.mixed.slice(..h);
             self.stream.memcpy_dtod(&last_hidden, &mut mtp.last_h_mtp)?;
+            // Use FlashHead semantic clusters whenever static 96K shortlist is inactive (CJK /
+            // multilingual cooldown) so draft LM-head stays fast across all languages without
+            // sacrificing English/code top-20 recall.
+            let use_fh = self.dflash2.is_none() && shortlist.is_none();
             let did_fused = match head_mode {
                 MtpHeadMode::Greedy => {
-                    if let Some(nv_head) = &mtp.nvfp4_lm_head {
+                    if use_fh && let Some(fh) = &mut mtp.flashhead {
+                        let (w, s, s2, vocab_n) = if let Some(nv) = &mtp.nvfp4_lm_head {
+                            (&nv.w, &nv.s, &nv.s2, nv.vocab)
+                        } else if let Qwen4DenseMatrix::Nvfp4(nv) = &self.weights.lm_head
+                            && nv.k == 2048
+                        {
+                            (&nv.w, &nv.s, &nv.s2, nv.rows)
+                        } else {
+                            unreachable!("FlashHead only built when NVFP4 lm_head is present")
+                        };
+                        self.ops.lm_head_nvfp4_flashhead_argmax_1row_conf(
+                            &self.stream,
+                            &fh.centroids_q,
+                            &fh.centroids_s,
+                            &fh.cluster_tile_start,
+                            &fh.cluster_tile_count,
+                            &fh.vocab_id_perm,
+                            &mut fh.centroid_scores,
+                            &mut fh.active_tiles,
+                            w,
+                            s,
+                            s2,
+                            &last_hidden,
+                            &mut self.scratch.argmax_vals,
+                            &mut self.scratch.argmax_idxs,
+                            &mut mtp.argmax_sum_exp,
+                            &mut self.scratch.next_token,
+                            &mut mtp.pending_t1_conf,
+                            fh.num_clusters,
+                            fh.budget_tiles,
+                            vocab_n,
+                        )?;
+                        true
+                    } else if let Some(nv_head) = &mtp.nvfp4_lm_head {
                         self.ops.lm_head_nvfp4_argmax_1row_conf(
                             &self.stream,
                             &nv_head.w,
@@ -6129,7 +6185,42 @@ impl Qwen4Model {
                     }
                 }
                 MtpHeadMode::FusedSampled => {
-                    if let Some(nv_head) = &mtp.nvfp4_lm_head {
+                    if use_fh && let Some(fh) = &mut mtp.flashhead {
+                        let (w, s, s2, vocab_n) = if let Some(nv) = &mtp.nvfp4_lm_head {
+                            (&nv.w, &nv.s, &nv.s2, nv.vocab)
+                        } else if let Qwen4DenseMatrix::Nvfp4(nv) = &self.weights.lm_head
+                            && nv.k == 2048
+                        {
+                            (&nv.w, &nv.s, &nv.s2, nv.rows)
+                        } else {
+                            unreachable!("FlashHead only built when NVFP4 lm_head is present")
+                        };
+                        self.ops.lm_head_nvfp4_flashhead_sample_1row(
+                            &self.stream,
+                            &fh.centroids_q,
+                            &fh.centroids_s,
+                            &fh.cluster_tile_start,
+                            &fh.cluster_tile_count,
+                            &fh.vocab_id_perm,
+                            &mut fh.centroid_scores,
+                            &mut fh.active_tiles,
+                            &mut fh.cand_ids_scratch,
+                            w,
+                            s,
+                            s2,
+                            &last_hidden,
+                            &mut self.scratch.logits,
+                            &mut self.scratch.argmax_vals,
+                            &mtp.draft_race_dev,
+                            &mtp.sample_pos_dev,
+                            &mut self.scratch.next_token,
+                            &mut mtp.pending_t1_conf,
+                            fh.num_clusters,
+                            fh.budget_tiles,
+                            vocab_n,
+                        )?;
+                        true
+                    } else if let Some(nv_head) = &mtp.nvfp4_lm_head {
                         self.ops.lm_head_nvfp4_sample_1row(
                             &self.stream,
                             &nv_head.w,

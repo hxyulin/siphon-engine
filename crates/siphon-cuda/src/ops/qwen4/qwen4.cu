@@ -12146,6 +12146,497 @@ extern "C" __global__ __launch_bounds__(512, 1) void qwen4_sample_compact_1row(
     }
 }
 
+// ============================================================================
+// FlashHead: clustered draft LM head (spherical K-means tile selection +
+// coalesced 16-row NVFP4 GEMV over top-scored semantic clusters).
+// ============================================================================
+
+// Load-time helper: dequantizes NVFP4 `[rows, 2048]` rows into unit-L2-normalized BF16 rows
+// for GPU spherical K-means clustering. Grid: `rows`, Block: 256.
+extern "C" __global__ void qwen4_dequant_nvfp4_unit_rows(
+    const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
+    const float* __restrict__ s2, __nv_bfloat16* __restrict__ out_unit, int rows) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // 2048 elements = 128 NVFP4 blocks of 16. 256 threads -> each thread handles 8 elements
+    // (half a block: 4 bytes = 1 uint32_t).
+    const int block_idx = tid >> 1;  // 0..127
+    const int half_sel = tid & 1;    // 0: elems 0..7, 1: elems 8..15
+    const uint64_t r64 = static_cast<uint64_t>(row);
+    const uint32_t packed =
+        reinterpret_cast<const uint32_t*>(weight + r64 * 1024 + block_idx * 8)[half_sel];
+    const uint8_t sc_byte = scales[r64 * 128 + block_idx];
+    const float scale = e4m3_to_f32(sc_byte) * s2[row];
+
+    float vals[8];
+    float sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint8_t b = static_cast<uint8_t>((packed >> (j * 8)) & 0xffu);
+        const float2 p = e2m1x2_to_float2(b);
+        vals[j * 2] = p.x * scale;
+        vals[j * 2 + 1] = p.y * scale;
+        sq = fmaf(vals[j * 2], vals[j * 2], sq);
+        sq = fmaf(vals[j * 2 + 1], vals[j * 2 + 1], sq);
+    }
+
+    __shared__ float s_sq[8];
+    sq = warp_sum(sq);
+    if (lane == 0) s_sq[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? s_sq[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            tot += __shfl_xor_sync(0xffu, tot, off);
+        }
+        if (lane == 0) s_sq[0] = rsqrtf(fmaxf(tot, 1e-12f));
+    }
+    __syncthreads();
+
+    const float inv_norm = s_sq[0];
+    __nv_bfloat16* dst = out_unit + r64 * 2048 + tid * 8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        dst[j] = f32_to_bf16(vals[j] * inv_norm);
+    }
+}
+
+// Load-time helper: L2-normalizes BF16 `[rows, 2048]` rows into unit-norm BF16 rows.
+// Grid: `rows`, Block: 256.
+extern "C" __global__ void qwen4_unit_norm_bf16_rows(const __nv_bfloat16* __restrict__ src,
+                                                     __nv_bfloat16* __restrict__ out_unit,
+                                                     int rows) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint64_t r64 = static_cast<uint64_t>(row);
+
+    const uint4 raw = reinterpret_cast<const uint4*>(src + r64 * 2048)[tid];
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+    float vals[8];
+    float sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        vals[j * 2] = bf16_lo(words[j]);
+        vals[j * 2 + 1] = bf16_hi(words[j]);
+        sq = fmaf(vals[j * 2], vals[j * 2], sq);
+        sq = fmaf(vals[j * 2 + 1], vals[j * 2 + 1], sq);
+    }
+    __shared__ float s_sq[8];
+    sq = warp_sum(sq);
+    if (lane == 0) s_sq[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? s_sq[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            tot += __shfl_xor_sync(0xffu, tot, off);
+        }
+        if (lane == 0) s_sq[0] = rsqrtf(fmaxf(tot, 1e-12f));
+    }
+    __syncthreads();
+    const float inv_norm = s_sq[0];
+    uint4 out_v;
+    out_v.x = pack_bf16x2_f32(vals[0] * inv_norm, vals[1] * inv_norm);
+    out_v.y = pack_bf16x2_f32(vals[2] * inv_norm, vals[3] * inv_norm);
+    out_v.z = pack_bf16x2_f32(vals[4] * inv_norm, vals[5] * inv_norm);
+    out_v.w = pack_bf16x2_f32(vals[6] * inv_norm, vals[7] * inv_norm);
+    reinterpret_cast<uint4*>(out_unit + r64 * 2048)[tid] = out_v;
+}
+
+// Single-CTA PDL cluster selector for FlashHead: sorts `num_clusters <= 2048` centroid dot
+// products descending via in-SMEM bitonic sort and emits physical tile indices into
+// `active_tiles[0..budget_tiles)` until the fixed tile budget is filled.
+// Grid: 1, Block: 256.
+extern "C" __global__ __launch_bounds__(256, 1) void qwen4_flashhead_pick_tiles(
+    const __nv_bfloat16* centroid_scores, const int* cluster_tile_start,
+    const int* cluster_tile_count, int* __restrict__ active_tiles, int num_clusters,
+    int budget_tiles) {
+    constexpr int kN = 2048;
+    __shared__ float s_val[kN];
+    __shared__ int s_cid[kN];
+    __shared__ int s_out_start[kN];
+    __shared__ int s_out_cnt[kN];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    pdl_wait();
+    pdl_trigger();
+
+    for (int i = tid; i < kN; i += 256) {
+        if (i < num_clusters) {
+            const float v = bf16_to_f32(centroid_scores[i]);
+            s_val[i] = isfinite(v) ? v : -INFINITY;
+            s_cid[i] = i;
+        } else {
+            s_val[i] = -INFINITY;
+            s_cid[i] = -1;
+        }
+    }
+    __syncthreads();
+
+    // In-SMEM bitonic sort (descending by `s_val`, tie-break smaller `s_cid`).
+    for (int k = 2; k <= kN; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int pair = tid; pair < (kN >> 1); pair += 256) {
+                const int lo = pair & (j - 1);
+                const int hi = (pair - lo) << 1;
+                const int i1 = hi + lo;
+                const int i2 = i1 + j;
+                const bool desc = (i1 & k) == 0;
+                const float v1 = s_val[i1];
+                const float v2 = s_val[i2];
+                const int c1 = s_cid[i1];
+                const int c2 = s_cid[i2];
+                const bool gt = (v1 > v2) || (v1 == v2 && c1 < c2);
+                if (desc ? !gt : gt) {
+                    s_val[i1] = v2;
+                    s_val[i2] = v1;
+                    s_cid[i1] = c2;
+                    s_cid[i2] = c1;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Lane 0 computes prefix offsets of selected clusters until `budget_tiles` is reached
+    // (typically ~80-140 clusters = <1 us in SMEM), then all 256 threads fill `active_tiles`.
+    __shared__ int s_picked_clusters;
+    if (tid == 0) {
+        int acc = 0;
+        int picked = 0;
+        for (int i = 0; i < num_clusters && acc < budget_tiles; ++i) {
+            const int cid = s_cid[i];
+            if (cid < 0) break;
+            const int cnt = cluster_tile_count[cid];
+            const int take = min(cnt, budget_tiles - acc);
+            s_out_start[picked] = acc;
+            s_out_cnt[picked] = take;
+            s_cid[picked] = cluster_tile_start[cid];
+            acc += take;
+            picked += 1;
+        }
+        s_picked_clusters = picked;
+    }
+    __syncthreads();
+
+    const int picked = s_picked_clusters;
+    for (int t = tid; t < budget_tiles; t += 256) {
+        // Binary search `s_out_start[0..picked)` for the cluster owning output slot `t`.
+        int lo = 0;
+        int hi = picked - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) >> 1;
+            if (s_out_start[mid] <= t) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        const int offset = t - s_out_start[lo];
+        active_tiles[t] = (lo < picked && offset < s_out_cnt[lo]) ? (s_cid[lo] + offset) : -1;
+    }
+}
+
+// Fused PDL 1-row NVFP4 FlashHead LM head (`K = 2048`) + per-16-row tile argmax + `sum_exp`.
+// Each CTA reads one selected cluster tile `phys_tile = active_tiles[blockIdx.x]`, looks up the
+// 16 original vocab row IDs in `vocab_id_perm[phys_tile * 16 .. +16)`, and executes coalesced
+// 512-byte warp loads against the unpermuted NVFP4 `lm_head`.
+// Grid: `budget_tiles`, Block: 256.
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_flashhead_argmax_1row(
+    const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
+    const float* __restrict__ s2, const __nv_bfloat16* x, const int* active_tiles,
+    const int* vocab_id_perm, float* __restrict__ partial_vals,
+    int* __restrict__ partial_idxs, float* __restrict__ partial_sum_exp, int vocab) {
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    pdl_wait();
+    pdl_trigger();
+
+    const int phys_tile = active_tiles[tile];
+    if (phys_tile < 0) {
+        if (tid == 0) {
+            partial_vals[tile] = -INFINITY;
+            partial_idxs[tile] = INT_MAX;
+            if (partial_sum_exp != nullptr) partial_sum_exp[tile] = 0.0f;
+        }
+        return;
+    }
+
+    const int perm_base = phys_tile * 16;
+    const int r0 = vocab_id_perm[perm_base + warp * 2];
+    const int r1 = vocab_id_perm[perm_base + warp * 2 + 1];
+    const bool valid0 = (r0 >= 0 && r0 < vocab);
+    const bool valid1 = (r1 >= 0 && r1 < vocab);
+    const uint64_t c0 = static_cast<uint64_t>(valid0 ? r0 : 0);
+    const uint64_t c1 = static_cast<uint64_t>(valid1 ? r1 : 0);
+
+    __shared__ __align__(16) uint32_t sx[1024];  // 2048 bf16 = 4 KiB
+    __shared__ float s_logit[16];
+    __shared__ int s_id[16];
+    reinterpret_cast<uint4*>(sx)[tid] = reinterpret_cast<const uint4*>(x)[tid];
+    __syncthreads();
+
+    const uint64_t pol = siphon_ptx::evict_first_policy();
+    const uint4* w0p = reinterpret_cast<const uint4*>(weight + c0 * 1024);
+    const uint4* w1p = reinterpret_cast<const uint4*>(weight + c1 * 1024);
+    const uint16_t* s0p = reinterpret_cast<const uint16_t*>(scales + c0 * 128);
+    const uint16_t* s1p = reinterpret_cast<const uint16_t*>(scales + c1 * 128);
+
+    const uint4 w0a = load_weight_u4_evict(w0p + lane, pol);
+    const uint4 w0b = load_weight_u4_evict(w0p + lane + 32, pol);
+    const uint4 w1a = load_weight_u4_evict(w1p + lane, pol);
+    const uint4 w1b = load_weight_u4_evict(w1p + lane + 32, pol);
+    const uint16_t sc0a = __ldg(s0p + lane);
+    const uint16_t sc0b = __ldg(s0p + lane + 32);
+    const uint16_t sc1a = __ldg(s1p + lane);
+    const uint16_t sc1b = __ldg(s1p + lane + 32);
+    const float s2_0 = __ldg(s2 + c0);
+    const float s2_1 = __ldg(s2 + c1);
+
+    const int g0 = lane * 2;
+    const int g1 = (lane + 32) * 2;
+    float acc0 = fmaf(dot16_e2m1_bf16(&sx[g0 * 8], w0a.x, w0a.y), e4m3_to_f32(sc0a & 0xffu), 0.0f);
+    acc0 = fmaf(dot16_e2m1_bf16(&sx[(g0 + 1) * 8], w0a.z, w0a.w), e4m3_to_f32(sc0a >> 8), acc0);
+    acc0 = fmaf(dot16_e2m1_bf16(&sx[g1 * 8], w0b.x, w0b.y), e4m3_to_f32(sc0b & 0xffu), acc0);
+    acc0 = fmaf(dot16_e2m1_bf16(&sx[(g1 + 1) * 8], w0b.z, w0b.w), e4m3_to_f32(sc0b >> 8), acc0);
+
+    float acc1 = fmaf(dot16_e2m1_bf16(&sx[g0 * 8], w1a.x, w1a.y), e4m3_to_f32(sc1a & 0xffu), 0.0f);
+    acc1 = fmaf(dot16_e2m1_bf16(&sx[(g0 + 1) * 8], w1a.z, w1a.w), e4m3_to_f32(sc1a >> 8), acc1);
+    acc1 = fmaf(dot16_e2m1_bf16(&sx[g1 * 8], w1b.x, w1b.y), e4m3_to_f32(sc1b & 0xffu), acc1);
+    acc1 = fmaf(dot16_e2m1_bf16(&sx[(g1 + 1) * 8], w1b.z, w1b.w), e4m3_to_f32(sc1b >> 8), acc1);
+
+    const float v0 = valid0 ? (warp_sum(acc0) * s2_0) : -INFINITY;
+    const float v1 = valid1 ? (warp_sum(acc1) * s2_1) : -INFINITY;
+    if (lane == 0) {
+        s_logit[warp * 2] = v0;
+        s_logit[warp * 2 + 1] = v1;
+        s_id[warp * 2] = valid0 ? r0 : INT_MAX;
+        s_id[warp * 2 + 1] = valid1 ? r1 : INT_MAX;
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < 16) {
+        const float lv = s_logit[lane];
+        const int idx = s_id[lane];
+        float bv = lv;
+        int bi = idx;
+#pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffu, bv, offset);
+            const int oi = __shfl_xor_sync(0xffffu, bi, offset);
+            if (siphon_ptx::argmax_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        const float tile_max = __shfl_sync(0xffffu, bv, 0);
+        if (partial_sum_exp != nullptr) {
+            float se = (idx != INT_MAX) ? expf(lv - tile_max) : 0.0f;
+#pragma unroll
+            for (int offset = 8; offset > 0; offset >>= 1) {
+                se += __shfl_xor_sync(0xffffu, se, offset);
+            }
+            if (lane == 0) {
+                partial_vals[tile] = tile_max;
+                partial_idxs[tile] = bi;
+                partial_sum_exp[tile] = se;
+            }
+        } else if (lane == 0) {
+            partial_vals[tile] = tile_max;
+            partial_idxs[tile] = bi;
+        }
+    }
+}
+
+// Fused PDL 1-row NVFP4 FlashHead LM head (`K = 2048`) writing compact BF16 logits +
+// original vocab IDs (`cand_ids`) + per-tile max (`partial_vals`) for `qwen4_sample_compact_1row`.
+// Grid: `budget_tiles`, Block: 256.
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_flashhead_logits_1row(
+    const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
+    const float* __restrict__ s2, const __nv_bfloat16* x, const int* active_tiles,
+    const int* vocab_id_perm, __nv_bfloat16* __restrict__ compact_logits,
+    int* __restrict__ cand_ids, float* __restrict__ partial_vals, int vocab) {
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    pdl_wait();
+    pdl_trigger();
+
+    const int phys_tile = active_tiles[tile];
+    if (phys_tile < 0) {
+        if (warp == 0 && lane < 16) {
+            compact_logits[tile * 16 + lane] = f32_to_bf16(-INFINITY);
+            cand_ids[tile * 16 + lane] = -1;
+            if (lane == 0) partial_vals[tile] = -INFINITY;
+        }
+        return;
+    }
+
+    const int perm_base = phys_tile * 16;
+    const int r0 = vocab_id_perm[perm_base + warp * 2];
+    const int r1 = vocab_id_perm[perm_base + warp * 2 + 1];
+    const bool valid0 = (r0 >= 0 && r0 < vocab);
+    const bool valid1 = (r1 >= 0 && r1 < vocab);
+    const uint64_t c0 = static_cast<uint64_t>(valid0 ? r0 : 0);
+    const uint64_t c1 = static_cast<uint64_t>(valid1 ? r1 : 0);
+
+    __shared__ __align__(16) uint32_t sx[1024];
+    __shared__ float s_logit[16];
+    __shared__ int s_id[16];
+    reinterpret_cast<uint4*>(sx)[tid] = reinterpret_cast<const uint4*>(x)[tid];
+    __syncthreads();
+
+    const uint64_t pol = siphon_ptx::evict_first_policy();
+    const uint4* w0p = reinterpret_cast<const uint4*>(weight + c0 * 1024);
+    const uint4* w1p = reinterpret_cast<const uint4*>(weight + c1 * 1024);
+    const uint16_t* s0p = reinterpret_cast<const uint16_t*>(scales + c0 * 128);
+    const uint16_t* s1p = reinterpret_cast<const uint16_t*>(scales + c1 * 128);
+
+    const uint4 w0a = load_weight_u4_evict(w0p + lane, pol);
+    const uint4 w0b = load_weight_u4_evict(w0p + lane + 32, pol);
+    const uint4 w1a = load_weight_u4_evict(w1p + lane, pol);
+    const uint4 w1b = load_weight_u4_evict(w1p + lane + 32, pol);
+    const uint16_t sc0a = __ldg(s0p + lane);
+    const uint16_t sc0b = __ldg(s0p + lane + 32);
+    const uint16_t sc1a = __ldg(s1p + lane);
+    const uint16_t sc1b = __ldg(s1p + lane + 32);
+    const float s2_0 = __ldg(s2 + c0);
+    const float s2_1 = __ldg(s2 + c1);
+
+    const int g0 = lane * 2;
+    const int g1 = (lane + 32) * 2;
+    float acc0 = fmaf(dot16_e2m1_bf16(&sx[g0 * 8], w0a.x, w0a.y), e4m3_to_f32(sc0a & 0xffu), 0.0f);
+    acc0 = fmaf(dot16_e2m1_bf16(&sx[(g0 + 1) * 8], w0a.z, w0a.w), e4m3_to_f32(sc0a >> 8), acc0);
+    acc0 = fmaf(dot16_e2m1_bf16(&sx[g1 * 8], w0b.x, w0b.y), e4m3_to_f32(sc0b & 0xffu), acc0);
+    acc0 = fmaf(dot16_e2m1_bf16(&sx[(g1 + 1) * 8], w0b.z, w0b.w), e4m3_to_f32(sc0b >> 8), acc0);
+
+    float acc1 = fmaf(dot16_e2m1_bf16(&sx[g0 * 8], w1a.x, w1a.y), e4m3_to_f32(sc1a & 0xffu), 0.0f);
+    acc1 = fmaf(dot16_e2m1_bf16(&sx[(g0 + 1) * 8], w1a.z, w1a.w), e4m3_to_f32(sc1a >> 8), acc1);
+    acc1 = fmaf(dot16_e2m1_bf16(&sx[g1 * 8], w1b.x, w1b.y), e4m3_to_f32(sc1b & 0xffu), acc1);
+    acc1 = fmaf(dot16_e2m1_bf16(&sx[(g1 + 1) * 8], w1b.z, w1b.w), e4m3_to_f32(sc1b >> 8), acc1);
+
+    const float v0 = valid0 ? (warp_sum(acc0) * s2_0) : -INFINITY;
+    const float v1 = valid1 ? (warp_sum(acc1) * s2_1) : -INFINITY;
+    if (lane == 0) {
+        s_logit[warp * 2] = v0;
+        s_logit[warp * 2 + 1] = v1;
+        s_id[warp * 2] = valid0 ? r0 : -1;
+        s_id[warp * 2 + 1] = valid1 ? r1 : -1;
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < 16) {
+        const float lv = s_logit[lane];
+        compact_logits[tile * 16 + lane] = f32_to_bf16(lv);
+        cand_ids[tile * 16 + lane] = s_id[lane];
+        float bv = lv;
+#pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            bv = fmaxf(bv, __shfl_xor_sync(0xffffu, bv, offset));
+        }
+        if (lane == 0) {
+            partial_vals[tile] = bv;
+        }
+    }
+}
+
+// Load-time helper: gathers `n` BF16 rows of width 2048 from `src` by `row_ids[0..n)`.
+// Grid: `n`, Block: 256.
+extern "C" __global__ void qwen4_gather_bf16_rows(const __nv_bfloat16* __restrict__ src,
+                                                  const uint32_t* __restrict__ row_ids,
+                                                  __nv_bfloat16* __restrict__ dst, int n) {
+    const int i = static_cast<int>(blockIdx.x);
+    if (i >= n) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const uint64_t r = static_cast<uint64_t>(row_ids[i]);
+    reinterpret_cast<uint4*>(dst + static_cast<uint64_t>(i) * 2048)[tid] =
+        reinterpret_cast<const uint4*>(src + r * 2048)[tid];
+}
+
+// Load-time helper: accumulates BF16 `[n, 2048]` rows into F32 `centroids_f32[assign[i], :]`
+// and increments `counts[assign[i]]`. Grid: `n`, Block: 256.
+extern "C" __global__ void qwen4_flashhead_accum_centroids(const __nv_bfloat16* __restrict__ rows,
+                                                           const uint32_t* __restrict__ assign,
+                                                           float* __restrict__ centroids_f32,
+                                                           uint32_t* __restrict__ counts, int n,
+                                                           int k) {
+    const int i = static_cast<int>(blockIdx.x);
+    if (i >= n) return;
+    const int c = static_cast<int>(assign[i]);
+    if (c < 0 || c >= k) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) atomicAdd(&counts[c], 1u);
+    const uint4 raw = reinterpret_cast<const uint4*>(rows + static_cast<uint64_t>(i) * 2048)[tid];
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+    float* dst = centroids_f32 + static_cast<uint64_t>(c) * 2048 + tid * 8;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        atomicAdd(&dst[j * 2], bf16_lo(words[j]));
+        atomicAdd(&dst[j * 2 + 1], bf16_hi(words[j]));
+    }
+}
+
+// Load-time helper: L2-normalizes F32 `centroids_f32[k, 2048]` into BF16 `centroids_bf16[k, 2048]`.
+// Empty clusters (`counts[c] == 0`) copy fallback row `rows[c % n]`. Grid: `k`, Block: 256.
+extern "C" __global__ void qwen4_flashhead_norm_centroids(const float* __restrict__ centroids_f32,
+                                                          const uint32_t* __restrict__ counts,
+                                                          const __nv_bfloat16* __restrict__ rows,
+                                                          __nv_bfloat16* __restrict__ centroids_bf16,
+                                                          int k, int n) {
+    const int c = static_cast<int>(blockIdx.x);
+    if (c >= k) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (counts[c] == 0u) {
+        const uint64_t fb = static_cast<uint64_t>((c * 1315423911u) % static_cast<uint32_t>(n));
+        reinterpret_cast<uint4*>(centroids_bf16 + static_cast<uint64_t>(c) * 2048)[tid] =
+            reinterpret_cast<const uint4*>(rows + fb * 2048)[tid];
+        return;
+    }
+    const float* src = centroids_f32 + static_cast<uint64_t>(c) * 2048 + tid * 8;
+    float vals[8];
+    float sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        vals[j] = src[j];
+        sq = fmaf(vals[j], vals[j], sq);
+    }
+    __shared__ float s_sq[8];
+    sq = warp_sum(sq);
+    if (lane == 0) s_sq[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? s_sq[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            tot += __shfl_xor_sync(0xffu, tot, off);
+        }
+        if (lane == 0) s_sq[0] = rsqrtf(fmaxf(tot, 1e-12f));
+    }
+    __syncthreads();
+    const float inv_norm = s_sq[0];
+    uint4 out_v;
+    out_v.x = pack_bf16x2_f32(vals[0] * inv_norm, vals[1] * inv_norm);
+    out_v.y = pack_bf16x2_f32(vals[2] * inv_norm, vals[3] * inv_norm);
+    out_v.z = pack_bf16x2_f32(vals[4] * inv_norm, vals[5] * inv_norm);
+    out_v.w = pack_bf16x2_f32(vals[6] * inv_norm, vals[7] * inv_norm);
+    reinterpret_cast<uint4*>(centroids_bf16 + static_cast<uint64_t>(c) * 2048)[tid] = out_v;
+}
+
 // Multi-row (`rows = 1..=16`) fused PDL NVFP4 LM head (`K = 2048`) + per-16-row tile argmax
 // using Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (both `sm_120a` and
 // `sm_89`). Each CTA processes `128` vocab rows (8 warps x 16 vocab rows/warp, 1,940 CTAs total),

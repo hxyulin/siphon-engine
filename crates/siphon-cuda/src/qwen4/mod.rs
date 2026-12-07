@@ -1,6 +1,7 @@
 //! Qwen 4 MoE (`qwen4_moe`) weight loading and CUDA inference runner.
 
 pub mod dflash2;
+mod flashhead;
 pub mod model;
 mod mtp_adaptive;
 pub mod weights;

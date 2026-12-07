@@ -406,6 +406,14 @@ pub struct Qwen4Ops {
     lm_head_nvfp4_argmax_1row: CudaFunction,
     lm_head_nvfp4_logits_1row: CudaFunction,
     sample_compact_1row: CudaFunction,
+    dequant_nvfp4_unit_rows: CudaFunction,
+    unit_norm_bf16_rows: CudaFunction,
+    flashhead_pick_tiles: CudaFunction,
+    lm_head_nvfp4_flashhead_argmax_1row: CudaFunction,
+    lm_head_nvfp4_flashhead_logits_1row: CudaFunction,
+    gather_bf16_rows: CudaFunction,
+    flashhead_accum_centroids: CudaFunction,
+    flashhead_norm_centroids: CudaFunction,
     lm_head_nvfp4_argmax_rows: CudaFunction,
     lm_head_nvfp4_argmax_rows16: CudaFunction,
     lm_head_nvfp4_argmax_rows32: CudaFunction,
@@ -649,6 +657,14 @@ impl Qwen4Ops {
             lm_head_nvfp4_argmax_1row: get("qwen4_lm_head_nvfp4_argmax_1row")?,
             lm_head_nvfp4_logits_1row: get("qwen4_lm_head_nvfp4_logits_1row")?,
             sample_compact_1row: get("qwen4_sample_compact_1row")?,
+            dequant_nvfp4_unit_rows: get("qwen4_dequant_nvfp4_unit_rows")?,
+            unit_norm_bf16_rows: get("qwen4_unit_norm_bf16_rows")?,
+            flashhead_pick_tiles: get("qwen4_flashhead_pick_tiles")?,
+            lm_head_nvfp4_flashhead_argmax_1row: get("qwen4_lm_head_nvfp4_flashhead_argmax_1row")?,
+            lm_head_nvfp4_flashhead_logits_1row: get("qwen4_lm_head_nvfp4_flashhead_logits_1row")?,
+            gather_bf16_rows: get("qwen4_gather_bf16_rows")?,
+            flashhead_accum_centroids: get("qwen4_flashhead_accum_centroids")?,
+            flashhead_norm_centroids: get("qwen4_flashhead_norm_centroids")?,
             lm_head_nvfp4_argmax_rows: get("qwen4_lm_head_nvfp4_argmax_rows")?,
             lm_head_nvfp4_argmax_rows16: get("qwen4_lm_head_nvfp4_argmax_rows16")?,
             lm_head_nvfp4_argmax_rows32: get("qwen4_lm_head_nvfp4_argmax_rows32")?,
@@ -4613,6 +4629,399 @@ impl Qwen4Ops {
             shared_mem_bytes: 0,
         };
         // SAFETY: `qwen4_sample_compact_1row` executes `pdl_wait()` before all global loads.
+        unsafe {
+            samp_args.launch_pdl(stream, &self.sample_compact_1row, samp_cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Dequantizes NVFP4 `[rows, 2048]` rows into unit-L2-normalized BF16 rows on GPU.
+    pub fn dequant_nvfp4_unit_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u8>,
+        s: &CudaSlice<u8>,
+        s2: &CudaSlice<f32>,
+        out_unit: &mut CudaSlice<bf16>,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(out_unit.len() >= rows * 2048);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let rows_i32 = i32::try_from(rows)?;
+        let mut launch = stream.launch_builder(&self.dequant_nvfp4_unit_rows);
+        launch.arg(w).arg(s).arg(s2).arg(out_unit).arg(&rows_i32);
+        // SAFETY: buffer sizes validated for `[rows, 2048]`.
+        unsafe {
+            launch.launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// L2-normalizes BF16 `[rows, 2048]` rows into unit-norm BF16 rows on GPU.
+    pub fn unit_norm_bf16_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &CudaSlice<bf16>,
+        out_unit: &mut CudaSlice<bf16>,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(src.len() >= rows * 2048 && out_unit.len() >= rows * 2048);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let rows_i32 = i32::try_from(rows)?;
+        let mut launch = stream.launch_builder(&self.unit_norm_bf16_rows);
+        launch.arg(src).arg(out_unit).arg(&rows_i32);
+        // SAFETY: buffer sizes validated for `[rows, 2048]`.
+        unsafe {
+            launch.launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Gathers `n` BF16 rows of width 2048 from `src` by `row_ids[0..n)`.
+    pub fn gather_bf16_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &CudaSlice<bf16>,
+        row_ids: &impl DeviceIn<u32>,
+        dst: &mut impl DeviceOut<bf16>,
+        n: usize,
+    ) -> anyhow::Result<()> {
+        let row_ids = row_ids.view();
+        let mut dst = dst.view_mut();
+        ensure!(row_ids.len() >= n && dst.len() >= n * 2048);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(n)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let n_i32 = i32::try_from(n)?;
+        let mut launch = stream.launch_builder(&self.gather_bf16_rows);
+        launch.arg(src).arg(&row_ids).arg(&mut dst).arg(&n_i32);
+        // SAFETY: buffer sizes validated.
+        unsafe {
+            launch.launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Accumulates BF16 `[n, 2048]` rows into F32 `centroids_f32[k, 2048]` and normalizes into
+    /// unit BF16 `centroids_bf16[k, 2048]` on GPU.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors spherical K-means accumulate + normalize kernel arguments"
+    )]
+    pub fn flashhead_update_centroids(
+        &self,
+        stream: &Arc<CudaStream>,
+        rows: &impl DeviceIn<bf16>,
+        assign: &impl DeviceIn<u32>,
+        centroids_f32: &mut impl DeviceOut<f32>,
+        counts: &mut impl DeviceOut<u32>,
+        centroids_bf16: &mut impl DeviceOut<bf16>,
+        n: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        let rows = rows.view();
+        let assign = assign.view();
+        let mut centroids_f32 = centroids_f32.view_mut();
+        let mut counts = counts.view_mut();
+        let mut centroids_bf16 = centroids_bf16.view_mut();
+        ensure!(
+            rows.len() >= n * 2048
+                && assign.len() >= n
+                && centroids_f32.len() >= k * 2048
+                && counts.len() >= k
+                && centroids_bf16.len() >= k * 2048
+        );
+        stream.memset_zeros(&mut centroids_f32)?;
+        stream.memset_zeros(&mut counts)?;
+        let n_i32 = i32::try_from(n)?;
+        let k_i32 = i32::try_from(k)?;
+        let acc_cfg = LaunchConfig {
+            grid_dim: (u32::try_from(n)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut acc_launch = stream.launch_builder(&self.flashhead_accum_centroids);
+        acc_launch
+            .arg(&rows)
+            .arg(&assign)
+            .arg(&mut centroids_f32)
+            .arg(&mut counts)
+            .arg(&n_i32)
+            .arg(&k_i32);
+        // SAFETY: validated buffer sizes.
+        unsafe {
+            acc_launch.launch(acc_cfg)?;
+        }
+        let norm_cfg = LaunchConfig {
+            grid_dim: (u32::try_from(k)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let c_f32_ro = centroids_f32.as_view();
+        let cnt_ro = counts.as_view();
+        let mut norm_launch = stream.launch_builder(&self.flashhead_norm_centroids);
+        norm_launch
+            .arg(&c_f32_ro)
+            .arg(&cnt_ro)
+            .arg(&rows)
+            .arg(&mut centroids_bf16)
+            .arg(&k_i32)
+            .arg(&n_i32);
+        // SAFETY: validated buffer sizes.
+        unsafe {
+            norm_launch.launch(norm_cfg)?;
+        }
+        Ok(())
+    }
+
+    /// FlashHead PDL 1-row NVFP4 greedy argmax + confidence over `budget_tiles` top-scored
+    /// semantic clusters (`centroids_fp8` GEMV -> `flashhead_pick_tiles` ->
+    /// `lm_head_nvfp4_flashhead_argmax_1row` -> `argmax_partials_conf`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "chains centroid scoring, tile selection, NVFP4 FlashHead GEMV, and partial reduce"
+    )]
+    pub fn lm_head_nvfp4_flashhead_argmax_1row_conf(
+        &self,
+        stream: &Arc<CudaStream>,
+        centroids_q: &CudaSlice<u8>,
+        centroids_s: &CudaSlice<f32>,
+        cluster_tile_start: &CudaSlice<i32>,
+        cluster_tile_count: &CudaSlice<i32>,
+        vocab_id_perm: &CudaSlice<i32>,
+        centroid_scores: &mut CudaSlice<bf16>,
+        active_tiles: &mut CudaSlice<i32>,
+        w: &CudaSlice<u8>,
+        s: &CudaSlice<u8>,
+        s2: &CudaSlice<f32>,
+        x: &impl DeviceIn<bf16>,
+        partial_vals: &mut CudaSlice<f32>,
+        partial_idxs: &mut CudaSlice<i32>,
+        partial_sum_exp: &mut CudaSlice<f32>,
+        out_id: &mut impl DeviceOut<u32>,
+        out_conf: &mut CudaSlice<f32>,
+        num_clusters: usize,
+        budget_tiles: usize,
+        vocab: usize,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let mut out_id = out_id.view_mut();
+        ensure!(
+            num_clusters > 0 && num_clusters <= 2048,
+            "FlashHead supports 1..=2048 clusters, got {num_clusters}"
+        );
+        ensure!(
+            x.len() >= 2048
+                && centroid_scores.len() >= num_clusters
+                && active_tiles.len() >= budget_tiles
+                && partial_vals.len() >= budget_tiles
+                && partial_idxs.len() >= budget_tiles
+                && partial_sum_exp.len() >= budget_tiles
+        );
+
+        // 1. Score all `num_clusters` centroids (`[C, 2048]` FP8, ~2.3 MiB L2-resident).
+        self.gemv_fp8(
+            stream,
+            centroids_q,
+            centroids_s,
+            &x,
+            &mut centroid_scores.slice_mut(..num_clusters),
+            num_clusters,
+            2048,
+        )?;
+
+        // 2. Single-CTA PDL bitonic sort + tile-budget fill into `active_tiles[0..budget_tiles)`.
+        let mut pick_args = KernelArgs::default();
+        pick_args
+            .ptr(&*centroid_scores, stream)
+            .ptr(cluster_tile_start, stream)
+            .ptr(cluster_tile_count, stream)
+            .ptr_mut(&mut *active_tiles, stream)
+            .i32(i32::try_from(num_clusters)?)
+            .i32(i32::try_from(budget_tiles)?);
+        let pick_cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `qwen4_flashhead_pick_tiles` waits on PDL before all global loads.
+        unsafe {
+            pick_args.launch_pdl(stream, &self.flashhead_pick_tiles, pick_cfg)?;
+        }
+
+        // 3. Coalesced 16-row NVFP4 GEMV over `active_tiles[0..budget_tiles)`.
+        let mut head_args = KernelArgs::default();
+        head_args
+            .ptr(w, stream)
+            .ptr(s, stream)
+            .ptr(s2, stream)
+            .ptr(&x, stream)
+            .ptr(&*active_tiles, stream)
+            .ptr(vocab_id_perm, stream)
+            .ptr_mut(&mut *partial_vals, stream)
+            .ptr_mut(&mut *partial_idxs, stream)
+            .ptr_mut(&mut *partial_sum_exp, stream)
+            .i32(i32::try_from(vocab)?);
+        let head_cfg = LaunchConfig {
+            grid_dim: (u32::try_from(budget_tiles)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `qwen4_lm_head_nvfp4_flashhead_argmax_1row` waits on PDL before all loads.
+        unsafe {
+            head_args.launch_pdl(stream, &self.lm_head_nvfp4_flashhead_argmax_1row, head_cfg)?;
+        }
+
+        // 4. Reduce `budget_tiles` partials into `(out_id[0], out_conf[0])`.
+        let mut red_args = KernelArgs::default();
+        red_args
+            .ptr(&*partial_vals, stream)
+            .ptr(&*partial_idxs, stream)
+            .ptr(&*partial_sum_exp, stream)
+            .ptr_mut(&mut out_id, stream)
+            .ptr_mut(out_conf, stream)
+            .i32(i32::try_from(budget_tiles)?);
+        let red_cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: partials hold `budget_tiles` elements written by step 3.
+        unsafe {
+            red_args.launch_pdl(stream, &self.argmax_partials_conf, red_cfg)?;
+        }
+        Ok(())
+    }
+
+    /// FlashHead PDL 1-row NVFP4 coupled Gumbel-max sampler over `budget_tiles` top-scored
+    /// semantic clusters (`centroids_fp8` GEMV -> `flashhead_pick_tiles` ->
+    /// `lm_head_nvfp4_flashhead_logits_1row` -> `sample_compact_1row`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "chains centroid scoring, tile selection, NVFP4 FlashHead GEMV, and compact sampler"
+    )]
+    pub fn lm_head_nvfp4_flashhead_sample_1row(
+        &self,
+        stream: &Arc<CudaStream>,
+        centroids_q: &CudaSlice<u8>,
+        centroids_s: &CudaSlice<f32>,
+        cluster_tile_start: &CudaSlice<i32>,
+        cluster_tile_count: &CudaSlice<i32>,
+        vocab_id_perm: &CudaSlice<i32>,
+        centroid_scores: &mut CudaSlice<bf16>,
+        active_tiles: &mut CudaSlice<i32>,
+        cand_ids: &mut CudaSlice<i32>,
+        w: &CudaSlice<u8>,
+        s: &CudaSlice<u8>,
+        s2: &CudaSlice<f32>,
+        x: &impl DeviceIn<bf16>,
+        compact_logits: &mut CudaSlice<bf16>,
+        partial_vals: &mut CudaSlice<f32>,
+        race_cfg: &CudaSlice<u32>,
+        sample_pos_dev: &CudaSlice<i32>,
+        out_id: &mut impl DeviceOut<u32>,
+        out_conf: &mut CudaSlice<f32>,
+        num_clusters: usize,
+        budget_tiles: usize,
+        vocab: usize,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let mut out_id = out_id.view_mut();
+        let cand_count = budget_tiles * 16;
+        ensure!(
+            num_clusters > 0 && num_clusters <= 2048,
+            "FlashHead supports 1..=2048 clusters, got {num_clusters}"
+        );
+        ensure!(
+            x.len() >= 2048
+                && centroid_scores.len() >= num_clusters
+                && active_tiles.len() >= budget_tiles
+                && cand_ids.len() >= cand_count
+                && compact_logits.len() >= cand_count
+                && partial_vals.len() >= budget_tiles
+                && race_cfg.len() >= 8
+        );
+
+        self.gemv_fp8(
+            stream,
+            centroids_q,
+            centroids_s,
+            &x,
+            &mut centroid_scores.slice_mut(..num_clusters),
+            num_clusters,
+            2048,
+        )?;
+
+        let mut pick_args = KernelArgs::default();
+        pick_args
+            .ptr(&*centroid_scores, stream)
+            .ptr(cluster_tile_start, stream)
+            .ptr(cluster_tile_count, stream)
+            .ptr_mut(&mut *active_tiles, stream)
+            .i32(i32::try_from(num_clusters)?)
+            .i32(i32::try_from(budget_tiles)?);
+        let pick_cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `qwen4_flashhead_pick_tiles` waits on PDL before all global loads.
+        unsafe {
+            pick_args.launch_pdl(stream, &self.flashhead_pick_tiles, pick_cfg)?;
+        }
+
+        let mut head_args = KernelArgs::default();
+        head_args
+            .ptr(w, stream)
+            .ptr(s, stream)
+            .ptr(s2, stream)
+            .ptr(&x, stream)
+            .ptr(&*active_tiles, stream)
+            .ptr(vocab_id_perm, stream)
+            .ptr_mut(&mut *compact_logits, stream)
+            .ptr_mut(&mut *cand_ids, stream)
+            .ptr_mut(&mut *partial_vals, stream)
+            .i32(i32::try_from(vocab)?);
+        let head_cfg = LaunchConfig {
+            grid_dim: (u32::try_from(budget_tiles)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `qwen4_lm_head_nvfp4_flashhead_logits_1row` waits on PDL before all loads.
+        unsafe {
+            head_args.launch_pdl(stream, &self.lm_head_nvfp4_flashhead_logits_1row, head_cfg)?;
+        }
+
+        let mut samp_args = KernelArgs::default();
+        samp_args
+            .ptr(&*compact_logits, stream)
+            .ptr(&*partial_vals, stream)
+            .ptr(&*cand_ids, stream)
+            .ptr(race_cfg, stream)
+            .ptr(sample_pos_dev, stream)
+            .ptr_mut(&mut out_id, stream)
+            .ptr_mut(out_conf, stream)
+            .i32(i32::try_from(budget_tiles)?)
+            .i32(i32::try_from(vocab)?)
+            .i32(i32::try_from(vocab)?)
+            .i32(i32::try_from(vocab)?)
+            .i32(i32::try_from(cand_count)?);
+        let samp_cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (512, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `qwen4_sample_compact_1row` waits on PDL before all global loads.
         unsafe {
             samp_args.launch_pdl(stream, &self.sample_compact_1row, samp_cfg)?;
         }
