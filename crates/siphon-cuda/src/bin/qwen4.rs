@@ -886,6 +886,14 @@ mod linux {
                         100.0 * (lu.accepted as f64) / (lu.drafted.max(1) as f64),
                     );
                 }
+                if let Some((branched, wins)) = model.mtp_tree_stats()
+                    && branched > 0
+                {
+                    eprintln!(
+                        "  Tree leaf: branched={branched}, leaf_wins={wins} ({:.1}%)",
+                        100.0 * (wins as f64) / (branched as f64),
+                    );
+                }
             }
             generated.truncate(steps);
         } else {

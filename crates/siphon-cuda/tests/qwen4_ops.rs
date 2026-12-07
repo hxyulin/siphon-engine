@@ -739,6 +739,7 @@ fn qsa_dense_and_sparse_indexer_and_router_match_cpu() -> anyhow::Result<()> {
         &mut k_cache_d,
         &mut v_cache_d,
         &pos_d,
+        None,
         seq,
         num_q,
         num_kv,
@@ -1013,6 +1014,7 @@ fn mtp_and_verify_ops_match_cpu() -> anyhow::Result<()> {
         &conv_in_d,
         &mut conv_hist_d,
         &mut conv_out_v_d,
+        None,
         rows,
         conv_dim,
     )?;
@@ -1146,6 +1148,7 @@ fn ple_gather_bf16_matches_cpu() -> anyhow::Result<()> {
         &sizes_d,
         &offsets_d,
         &mut out_ro,
+        None,
         rows,
         heads_per_ngram,
         head_dim,
@@ -3261,6 +3264,7 @@ fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> 
         &mut k_bf16_d,
         &mut v_bf16_d,
         &pos0_d,
+        None,
         seq_len,
         num_q_heads,
         num_kv_heads,
@@ -3323,6 +3327,7 @@ fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> 
         &mut v_q_gpu,
         &mut v_s_gpu,
         &pos0_d,
+        None,
         seq_len,
         num_q_heads,
         num_kv_heads,
@@ -3367,6 +3372,7 @@ fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> 
         v_q_host.slice_mut(),
         v_s_host.slice_mut(),
         &pos0_d,
+        None,
         seq_len,
         num_q_heads,
         num_kv_heads,
@@ -3505,6 +3511,7 @@ fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> 
         &mut split_scratch,
         &mut out_split4_d,
         &tail4_pos_d,
+        None,
         tail4_rows,
         num_q_heads,
         num_kv_heads,
@@ -3530,6 +3537,7 @@ fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> 
             &mut split_scratch,
             &mut out_split1_d,
             &r_pos_d,
+            None,
             1,
             num_q_heads,
             num_kv_heads,
@@ -4019,6 +4027,7 @@ fn prefill_qsa_prep_and_hc_norm_match_reference() -> anyhow::Result<()> {
         &mut vq_fast,
         &mut vs_fast,
         &sp_d,
+        None,
         rows,
         nq,
         nkv,
@@ -4048,6 +4057,7 @@ fn prefill_qsa_prep_and_hc_norm_match_reference() -> anyhow::Result<()> {
             &mut vq_ref,
             &mut vs_ref,
             &sp_r,
+            None,
             1,
             nq,
             nkv,
@@ -4281,6 +4291,7 @@ fn prefill_qsa_prep_and_hc_norm_match_reference() -> anyhow::Result<()> {
         &mut vq_0,
         &mut vs_0,
         &sp0,
+        None,
         rows,
         nq,
         nkv,
@@ -4629,9 +4640,12 @@ fn lm_head_nvfp4_argmax_rows_matches_1row_and_logits() -> anyhow::Result<()> {
 
     let mut p_vals = s.alloc_zeros::<f32>(tiles)?;
     let mut p_idxs = s.alloc_zeros::<i32>(tiles)?;
+    let mut p_vals2 = s.alloc_zeros::<f32>(tiles)?;
+    let mut p_idxs2 = s.alloc_zeros::<i32>(tiles)?;
     let mut p_sums = s.alloc_zeros::<f32>(tiles)?;
     let mut out_tok = s.alloc_zeros::<u32>(1)?;
     let mut out_conf = s.alloc_zeros::<f32>(1)?;
+    let mut out_meta = s.alloc_zeros::<u32>(4)?;
     ops.lm_head_nvfp4_argmax_1row_conf(
         s,
         &w_nv_d,
@@ -4640,15 +4654,24 @@ fn lm_head_nvfp4_argmax_rows_matches_1row_and_logits() -> anyhow::Result<()> {
         &x_d,
         &mut p_vals,
         &mut p_idxs,
+        &mut p_vals2,
+        &mut p_idxs2,
         &mut p_sums,
         &mut out_tok,
         &mut out_conf,
+        &mut out_meta,
         vocab,
         Some((head_limit, tail_start)),
     )?;
     let got_tok = s.clone_dtoh(&out_tok)?[0] as usize;
     let got_conf = s.clone_dtoh(&out_conf)?[0];
+    let got_meta = s.clone_dtoh(&out_meta)?;
     assert_eq!(got_tok, exp_id, "shortlist argmax token mismatch");
+    assert_eq!(got_meta[0] as usize, exp_id, "packed meta top1 mismatch");
+    assert_ne!(
+        got_meta[2] as usize, exp_id,
+        "packed meta top2 must differ from top1"
+    );
     assert!(
         (got_conf - exp_conf).abs() < 1e-3,
         "shortlist conf mismatch: got {got_conf}, expected {exp_conf}"
@@ -4817,6 +4840,7 @@ fn qsa_sparse_q8_multi_window_matches_bf16_reference() -> anyhow::Result<()> {
         &mut k_bf16_d,
         &mut v_bf16_d,
         &pos0_d,
+        None,
         total_len,
         num_q_heads,
         num_kv_heads,
@@ -4842,6 +4866,7 @@ fn qsa_sparse_q8_multi_window_matches_bf16_reference() -> anyhow::Result<()> {
         &mut v_q_d,
         &mut v_s_d,
         &pos0_d,
+        None,
         total_len,
         num_q_heads,
         num_kv_heads,
@@ -4866,6 +4891,7 @@ fn qsa_sparse_q8_multi_window_matches_bf16_reference() -> anyhow::Result<()> {
         &mut k_bf16_d,
         &mut v_bf16_d,
         &start_pos_d,
+        None,
         rows,
         num_q_heads,
         num_kv_heads,
@@ -5698,6 +5724,7 @@ fn fused_b1_fp8_decode_kernels_match_unfused_bit_exact() -> anyhow::Result<()> {
                 &mut vq_ref,
                 &mut vs_ref,
                 &pos_d,
+                None,
                 rows,
                 nq,
                 nkv,

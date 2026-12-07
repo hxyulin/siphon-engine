@@ -250,6 +250,65 @@ impl QsaKvCache {
         }
     }
 
+    fn copy_slot(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        src_pos: usize,
+        dst_pos: usize,
+        cfg: &Qwen4Config,
+    ) -> anyhow::Result<()> {
+        if src_pos == dst_pos {
+            return Ok(());
+        }
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let scale_dim = cfg.num_key_value_heads * (cfg.head_dim / 32);
+        match self {
+            Self::Bf16 { k, v } => {
+                let (k_src, k_dst) = (
+                    src_pos * kv_dim..(src_pos + 1) * kv_dim,
+                    dst_pos * kv_dim..(dst_pos + 1) * kv_dim,
+                );
+                let mut tmp = stream.alloc_zeros::<bf16>(kv_dim)?;
+                stream.memcpy_dtod(&k.slice(k_src.clone()), &mut tmp)?;
+                stream.memcpy_dtod(&tmp, &mut k.slice_mut(k_dst.clone()))?;
+                stream.memcpy_dtod(&v.slice(k_src), &mut tmp)?;
+                stream.memcpy_dtod(&tmp, &mut v.slice_mut(k_dst))?;
+            }
+            Self::Fp8Gpu { k_q, k_s, v_q, v_s } => {
+                // `src_pos != dst_pos` guarantees non-overlapping slices!
+                let src_kv = src_pos * kv_dim..(src_pos + 1) * kv_dim;
+                let dst_kv = dst_pos * kv_dim..(dst_pos + 1) * kv_dim;
+                let src_sc = src_pos * scale_dim..(src_pos + 1) * scale_dim;
+                let dst_sc = dst_pos * scale_dim..(dst_pos + 1) * scale_dim;
+                if src_pos < dst_pos {
+                    let (a, mut b) = k_q.split_at_mut(dst_kv.start);
+                    stream.memcpy_dtod(&a.slice(src_kv.clone()), &mut b.slice_mut(..kv_dim))?;
+                    let (sa, mut sb) = k_s.split_at_mut(dst_sc.start);
+                    stream
+                        .memcpy_dtod(&sa.slice(src_sc.clone()), &mut sb.slice_mut(..scale_dim))?;
+                    let (va, mut vb) = v_q.split_at_mut(dst_kv.start);
+                    stream.memcpy_dtod(&va.slice(src_kv), &mut vb.slice_mut(..kv_dim))?;
+                    let (vsa, mut vsb) = v_s.split_at_mut(dst_sc.start);
+                    stream.memcpy_dtod(&vsa.slice(src_sc), &mut vsb.slice_mut(..scale_dim))?;
+                } else {
+                    let (mut a, b) = k_q.split_at_mut(src_kv.start);
+                    stream.memcpy_dtod(&b.slice(..kv_dim), &mut a.slice_mut(dst_kv.clone()))?;
+                    let (mut sa, sb) = k_s.split_at_mut(src_sc.start);
+                    stream
+                        .memcpy_dtod(&sb.slice(..scale_dim), &mut sa.slice_mut(dst_sc.clone()))?;
+                    let (mut va, vb) = v_q.split_at_mut(src_kv.start);
+                    stream.memcpy_dtod(&vb.slice(..kv_dim), &mut va.slice_mut(dst_kv))?;
+                    let (mut vsa, vsb) = v_s.split_at_mut(src_sc.start);
+                    stream.memcpy_dtod(&vsb.slice(..scale_dim), &mut vsa.slice_mut(dst_sc))?;
+                }
+            }
+            Self::Fp8Host { .. } => {
+                anyhow::bail!("tree leaf copy_slot is only supported for GPU KV caches");
+            }
+        }
+        Ok(())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "dispatches BF16 or FP8 QSA KV preparation uniformly"
@@ -266,6 +325,7 @@ impl QsaKvCache {
         q_out: &mut impl DeviceOut<bf16>,
         gate_out: &mut impl DeviceOut<bf16>,
         start_pos_ptr: &CudaSlice<i32>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
         rows: usize,
         num_q_heads: usize,
         num_kv_heads: usize,
@@ -285,6 +345,7 @@ impl QsaKvCache {
                 k,
                 v,
                 start_pos_ptr,
+                branch_parent_ptr,
                 rows,
                 num_q_heads,
                 num_kv_heads,
@@ -305,6 +366,7 @@ impl QsaKvCache {
                 v_q,
                 v_s,
                 start_pos_ptr,
+                branch_parent_ptr,
                 rows,
                 num_q_heads,
                 num_kv_heads,
@@ -325,6 +387,7 @@ impl QsaKvCache {
                 v_q.slice_mut(),
                 v_s.slice_mut(),
                 start_pos_ptr,
+                branch_parent_ptr,
                 rows,
                 num_q_heads,
                 num_kv_heads,
@@ -350,6 +413,7 @@ impl QsaKvCache {
         split_scratch: Option<&mut QsaSplitScratch>,
         attn_out: &mut impl DeviceOut<bf16>,
         start_pos_ptr: &CudaSlice<i32>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
         start_pos_hint: Option<usize>,
         rows: usize,
         num_q_heads: usize,
@@ -389,6 +453,7 @@ impl QsaKvCache {
                         split,
                         attn_out,
                         start_pos_ptr,
+                        branch_parent_ptr,
                         rows,
                         num_q_heads,
                         num_kv_heads,
@@ -661,6 +726,7 @@ impl GdnRecurrentBuf {
         rec_v: &mut CudaSlice<f32>,
         rec_db: &mut CudaSlice<f32>,
         core_out: &mut impl DeviceOut<bf16>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
         rows: usize,
         key_heads: usize,
         value_heads: usize,
@@ -678,6 +744,7 @@ impl GdnRecurrentBuf {
                 rec_v,
                 rec_db,
                 core_out,
+                branch_parent_ptr,
                 rows,
                 key_heads,
                 value_heads,
@@ -694,6 +761,7 @@ impl GdnRecurrentBuf {
                 rec_v,
                 rec_db,
                 core_out,
+                branch_parent_ptr,
                 rows,
                 key_heads,
                 value_heads,
@@ -993,6 +1061,15 @@ struct VerifyRuntime {
     ple_conv_hist: Option<CudaSlice<bf16>>,
     /// Per-layer QSA `idx_tail` rollback snapshots (`[MAX_QWEN4_VERIFY, 4, idx_head_dim]`).
     qsa_idx_tail_hist: Vec<CudaSlice<bf16>>,
+    /// Per-layer QSA compressed group key staging for 1-leaf tree verify (`[idx_head_dim]`).
+    qsa_leaf_k_comp: Vec<CudaSlice<bf16>>,
+    /// Device parent row index (`0..=w-2`, where `w-2` = linear chain) for 1-leaf 2-branch tree verify.
+    branch_parent_dev: CudaSlice<i32>,
+    /// Whether confidence-gated 1-leaf 2-branch tree verification is enabled (`SIPHON_MTP_TREE=0` disables).
+    tree_enabled: bool,
+    /// Cumulative `(branched_rounds, leaf_wins)` counters for the current sequence.
+    tree_branched_rounds: usize,
+    tree_leaf_wins: usize,
     /// Verify logits for all `W` rows (`[MAX_QWEN4_VERIFY, vocab_size]`).
     verify_logits: CudaSlice<bf16>,
     /// Verify greedy argmax predictions (`[MAX_QWEN4_VERIFY]`).
@@ -1020,6 +1097,7 @@ impl VerifyRuntime {
         let mut gdn_rec_v = Vec::new();
         let mut gdn_rec_db = Vec::new();
         let mut qsa_idx_tail_hist = Vec::new();
+        let mut qsa_leaf_k_comp = Vec::new();
         for lt in &cfg.layer_types {
             match lt {
                 siphon::Qwen4LayerType::LinearAttention => {
@@ -1033,6 +1111,7 @@ impl VerifyRuntime {
                     qsa_idx_tail_hist.push(
                         stream.alloc_zeros::<bf16>(MAX_QWEN4_VERIFY * 4 * cfg.indexer_head_dim)?,
                     );
+                    qsa_leaf_k_comp.push(stream.alloc_zeros::<bf16>(cfg.indexer_head_dim)?);
                 }
             }
         }
@@ -1041,6 +1120,7 @@ impl VerifyRuntime {
         } else {
             None
         };
+        let tree_enabled = std::env::var("SIPHON_MTP_TREE").ok().as_deref() != Some("0");
 
         Ok(Self {
             gdn_conv_hist,
@@ -1049,6 +1129,11 @@ impl VerifyRuntime {
             gdn_rec_db,
             ple_conv_hist,
             qsa_idx_tail_hist,
+            qsa_leaf_k_comp,
+            branch_parent_dev: stream.alloc_zeros::<i32>(1)?,
+            tree_enabled,
+            tree_branched_rounds: 0,
+            tree_leaf_wins: 0,
             verify_logits: stream.alloc_zeros::<bf16>(MAX_QWEN4_VERIFY * cfg.vocab_size)?,
             verify_preds: stream.alloc_zeros::<u32>(MAX_QWEN4_VERIFY)?,
             verify_sample_out: stream.alloc_zeros::<i32>(MAX_QWEN4_VERIFY)?,
@@ -1189,10 +1274,17 @@ struct MtpRuntime {
     flashhead: Option<MtpFlashHead>,
     /// Per-16-row tile `sum_exp` partials (`[ceil(vocab / 16)]`) for exact full-vocab `T1` confidence.
     argmax_sum_exp: CudaSlice<f32>,
+    /// Per-16-row tile 2nd-best logit partials (`[ceil(vocab / 16)]`) for exact global top-2 extraction.
+    argmax_vals2: CudaSlice<f32>,
+    /// Per-16-row tile 2nd-best vocab ID partials (`[ceil(vocab / 16)]`) for exact global top-2 extraction.
+    argmax_idxs2: CudaSlice<i32>,
     /// Device token ID (`u32[1]`) of the most recent MTP `T1` proposal.
     pending_t1_tok: CudaSlice<u32>,
     /// Device top-1 softmax probability (`f32[1]`) of the most recent MTP `T1` proposal.
     pending_t1_conf: CudaSlice<f32>,
+    /// Packed 16-byte device metadata (`[top1_tok, conf1_bits, top2_tok, conf2_bits]`) for
+    /// single-transfer D2H readback during adaptive greedy + 1-leaf tree drafting.
+    pending_t1_meta: CudaSlice<u32>,
     /// Device staging buffer (`u32[MAX_QWEN4_DRAFT]`) for sync-free D2D draft chaining into verify.
     draft_tokens_dev: CudaSlice<u32>,
     /// Device `race::DraftRace` words (`u32[8]`) for fused coupled Gumbel-max sampled drafting.
@@ -1334,8 +1426,11 @@ impl MtpRuntime {
             nvfp4_lm_head,
             flashhead,
             argmax_sum_exp: stream.alloc_zeros::<f32>(tiles)?,
+            argmax_vals2: stream.alloc_zeros::<f32>(tiles)?,
+            argmax_idxs2: stream.alloc_zeros::<i32>(tiles)?,
             pending_t1_tok: stream.alloc_zeros::<u32>(1)?,
             pending_t1_conf: stream.alloc_zeros::<f32>(1)?,
+            pending_t1_meta: stream.alloc_zeros::<u32>(4)?,
             draft_tokens_dev: stream.alloc_zeros::<u32>(MAX_QWEN4_DRAFT)?,
             draft_race_dev: stream.alloc_zeros::<u32>(8)?,
             sample_pos_dev: stream.alloc_zeros::<i32>(1)?,
@@ -2174,6 +2269,7 @@ fn run_ple_gather_readonly(
     head_vocab_sizes: &CudaSlice<i64>,
     head_offsets: &CudaSlice<i64>,
     out: &mut impl DeviceOut<bf16>,
+    branch_parent_ptr: Option<&CudaSlice<i32>>,
     rows: usize,
     heads_per_ngram: usize,
     ple_head_dim: usize,
@@ -2190,6 +2286,7 @@ fn run_ple_gather_readonly(
             head_vocab_sizes,
             head_offsets,
             out,
+            branch_parent_ptr,
             rows,
             heads_per_ngram,
             ple_head_dim,
@@ -2204,6 +2301,7 @@ fn run_ple_gather_readonly(
             head_vocab_sizes,
             head_offsets,
             out,
+            branch_parent_ptr,
             rows,
             heads_per_ngram,
             ple_head_dim,
@@ -3045,6 +3143,14 @@ impl Qwen4Model {
         self.mtp.as_ref().map(|m| m.prompt_lookup.stats())
     }
 
+    /// Returns `(branched_rounds, leaf_wins)` for 1-leaf 2-branch tree verification.
+    #[must_use]
+    pub fn mtp_tree_stats(&self) -> Option<(usize, usize)> {
+        self.verify
+            .as_ref()
+            .map(|v| (v.tree_branched_rounds, v.tree_leaf_wins))
+    }
+
     /// Pre-captures CUDA graphs needed for bundled MTP speculative decoding up to `max_draft`
     /// tokens in the current dense/sparse context regime without executing any kernels or
     /// mutating model state. Eliminates mid-decode graph-capture stalls when adaptive-K
@@ -3365,6 +3471,10 @@ impl Qwen4Model {
         if let Some(mtp) = &mut self.mtp {
             mtp.reset(&self.stream)?;
         }
+        if let Some(verify) = &mut self.verify {
+            verify.tree_branched_rounds = 0;
+            verify.tree_leaf_wins = 0;
+        }
         if let Some(dflash2) = &mut self.dflash2 {
             dflash2.reset(&self.stream, &self.weights.lm_head)?;
         }
@@ -3598,20 +3708,25 @@ impl Qwen4Model {
 
         self.ple_hist_host = [self.ple_hist_host[1], i64::from(token)];
         if self.mtp.is_some() {
+            let hc_h = self.config.hc_hidden_size();
             let already_synced = self.mtp.as_mut().is_some_and(|mtp| {
                 mtp.pending_t1
                     .take()
                     .is_some_and(|p| p.pos == self.pos && p.root_token == token)
             });
-            if self.pos > 0 && !already_synced {
-                self.mtp_sync_one_from_last_hyper(token)?;
-            }
-            let hc_h = self.config.hc_hidden_size();
+            let need_sync = self.pos > 0 && !already_synced;
             if let Some(mtp) = &mut self.mtp {
+                if need_sync {
+                    self.stream
+                        .memcpy_dtod(&mtp.last_target_hyper, &mut mtp.hyper_in.slice_mut(..hc_h))?;
+                }
                 self.stream.memcpy_dtod(
                     &self.scratch.hyper.slice(..hc_h),
                     &mut mtp.last_target_hyper,
                 )?;
+            }
+            if need_sync {
+                self.mtp_sync_from_hyper_in(&[token])?;
             }
         }
 
@@ -3687,6 +3802,9 @@ impl Qwen4Model {
 
         let mut captured_any_graph = false;
         let mut raw_confs: [Option<f32>; MAX_QWEN4_DRAFT] = [None; MAX_QWEN4_DRAFT];
+        let mut top2_toks = [0u32; MAX_QWEN4_DRAFT];
+        let mut top2_confs = [0.0_f32; MAX_QWEN4_DRAFT];
+        let mut surv_before = [0.0_f64; MAX_QWEN4_DRAFT];
         let mut draft = [0u32; MAX_QWEN4_DRAFT];
         let mut used_lookup = false;
 
@@ -3743,15 +3861,16 @@ impl Qwen4Model {
                     .prompt_lookup
                     .has_candidate(old_pos, root_token, k_max, true);
                 if use_adaptive {
-                    let mut c_host = [1.0_f32; 1];
-                    let mut t1_tok_host = [0u32; 1];
+                    let mut meta_host = [0u32; 4];
                     let mtp = self.mtp.as_ref().expect("checked is_some");
-                    self.stream.memcpy_dtoh(&mtp.pending_t1_conf, &mut c_host)?;
-                    if has_lookup_cand {
-                        self.stream
-                            .memcpy_dtoh(&mtp.pending_t1_tok, &mut t1_tok_host)?;
-                    }
+                    self.stream
+                        .memcpy_dtoh(&mtp.pending_t1_meta, &mut meta_host)?;
                     self.stream.synchronize()?;
+                    let t1_tok = meta_host[0];
+                    let c0 = f32::from_bits(meta_host[1]);
+                    top2_toks[0] = meta_host[2];
+                    top2_confs[0] = f32::from_bits(meta_host[3]);
+                    surv_before[0] = 1.0;
                     let t_after_t1 = Instant::now();
                     synced_before_step = true;
 
@@ -3777,7 +3896,7 @@ impl Qwen4Model {
                             .as_ref()
                             .expect("checked is_some")
                             .prompt_lookup
-                            .propose(old_pos, root_token, Some(t1_tok_host[0]), k_max)
+                            .propose(old_pos, root_token, Some(t1_tok), k_max)
                     } else {
                         None
                     };
@@ -3787,10 +3906,10 @@ impl Qwen4Model {
                         used_lookup = true;
                         want_more = false;
                     } else {
-                        raw_confs[0] = Some(c_host[0]);
+                        raw_confs[0] = Some(c0);
                         let (p0, skip_plain, cont) = {
                             let mtp = self.mtp.as_ref().expect("checked is_some");
-                            let p0 = mtp.adaptive.calibrate_conf(0, c_host[0]);
+                            let p0 = mtp.adaptive.calibrate_conf(0, c0);
                             let skip_plain = self.dflash2.is_none()
                                 && mtp.adaptive.should_skip_to_plain_decode(p0);
                             let cont = mtp.adaptive.should_continue(1, p0, p0, k_max);
@@ -3952,10 +4071,12 @@ impl Qwen4Model {
                 drafted = step_i + 1;
 
                 if use_adaptive && drafted < k_max {
-                    let mut c_host = [1.0_f32; 1];
+                    let mut meta_host = [0u32; 4];
                     let mtp = self.mtp.as_ref().expect("checked is_some");
-                    self.stream.memcpy_dtoh(&mtp.pending_t1_conf, &mut c_host)?;
+                    self.stream
+                        .memcpy_dtoh(&mtp.pending_t1_meta, &mut meta_host)?;
                     self.stream.synchronize()?;
+                    let c_i = f32::from_bits(meta_host[1]);
                     let dt_step_ms = t_step_start.elapsed().as_secs_f64() * 1e3;
                     if synced_before_step && !need_capture {
                         self.mtp
@@ -3967,9 +4088,12 @@ impl Qwen4Model {
                     synced_before_step = true;
                     synced_before_verify = true;
                     t_mark = Instant::now();
-                    *raw_conf_slot = Some(c_host[0]);
+                    *raw_conf_slot = Some(c_i);
+                    top2_toks[step_i] = meta_host[2];
+                    top2_confs[step_i] = f32::from_bits(meta_host[3]);
+                    surv_before[step_i] = if step_i == 0 { 1.0 } else { survival };
                     let mtp = self.mtp.as_ref().expect("checked is_some");
-                    let p_i = mtp.adaptive.calibrate_conf(step_i, c_host[0]);
+                    let p_i = mtp.adaptive.calibrate_conf(step_i, c_i);
                     survival = if step_i == 0 { p_i } else { survival * p_i };
                     want_more = mtp.adaptive.should_continue(drafted, survival, p_i, k_max);
                 } else {
@@ -4246,9 +4370,43 @@ impl Qwen4Model {
         };
 
         // ------------------------------------------------------------------
-        // Phase B: Target verify `w = drafted + 1` tokens in ONE captured CUDA graph
+        // Phase B: Target verify `w` tokens (`drafted + 1`, or `drafted + 2` with a 0-draft-step
+        // top-2 secondary leaf attached to `branch_parent`) in ONE captured CUDA graph.
         // ------------------------------------------------------------------
-        let w = drafted + 1;
+        let tree_kv_ok = self.kv_mode == Qwen4KvMode::Fp8
+            && self.config.num_attention_heads == self.config.num_key_value_heads * 8;
+        let tree_enabled = self.verify.as_ref().is_some_and(|v| v.tree_enabled);
+        let leaf_branch: Option<(usize, u32)> = if use_adaptive
+            && !used_lookup
+            && tree_enabled
+            && tree_kv_ok
+            && self.dflash2.is_none()
+            && drafted < MAX_QWEN4_DRAFT
+            && (old_pos + drafted + 2) <= self.config.indexer_budget
+            && (old_pos + drafted + 2) <= self.capacity
+        {
+            let known_depths = drafted.saturating_sub(usize::from(last_conf_unread)).min(4);
+            let rate = self
+                .mtp
+                .as_ref()
+                .expect("checked is_some")
+                .adaptive
+                .stats()
+                .global_tok_per_ms;
+            let thresh = (rate * 0.25).clamp(0.15, 0.27);
+            let mut best: Option<(usize, f64)> = None;
+            for d in 0..known_depths {
+                let score = surv_before[d] * f64::from(top2_confs[d]);
+                if score >= thresh && best.is_none_or(|(_, bs)| score > bs) {
+                    best = Some((d, score));
+                }
+            }
+            best.map(|(bp, _)| (bp, top2_toks[bp]))
+        } else {
+            None
+        };
+
+        let w = drafted + 1 + usize::from(leaf_branch.is_some());
         if !used_lookup && (is_greedy || use_fused_sampled) {
             {
                 let mut tok0 = self.scratch.token_ids.slice_mut(..1);
@@ -4257,13 +4415,20 @@ impl Qwen4Model {
             if let Some(mtp) = &self.mtp {
                 self.stream.memcpy_dtod(
                     &mtp.draft_tokens_dev.slice(..drafted),
-                    &mut self.scratch.token_ids.slice_mut(1..w),
+                    &mut self.scratch.token_ids.slice_mut(1..=drafted),
                 )?;
+            }
+            if let Some((_, leaf_tok)) = leaf_branch {
+                let mut leaf_slot = self.scratch.token_ids.slice_mut(w - 1..w);
+                self.stream.memcpy_htod(&[leaf_tok], &mut leaf_slot)?;
             }
         } else {
             let mut verify_tokens_init = [0u32; MAX_QWEN4_VERIFY];
             verify_tokens_init[0] = root_token;
-            verify_tokens_init[1..w].copy_from_slice(&draft[..drafted]);
+            verify_tokens_init[1..=drafted].copy_from_slice(&draft[..drafted]);
+            if let Some((_, leaf_tok)) = leaf_branch {
+                verify_tokens_init[w - 1] = leaf_tok;
+            }
             let mut tok_view = self.scratch.token_ids.slice_mut(..w);
             self.stream
                 .memcpy_htod(&verify_tokens_init[..w], &mut tok_view)?;
@@ -4271,6 +4436,11 @@ impl Qwen4Model {
         let pos_i32 = i32::try_from(old_pos)?;
         self.stream
             .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
+        let bp_i32 = i32::try_from(leaf_branch.map_or(w - 2, |(bp, _)| bp))?;
+        if let Some(verify) = &mut self.verify {
+            self.stream
+                .memcpy_htod(&[bp_i32], &mut verify.branch_parent_dev)?;
+        }
 
         let sparse_verify = (old_pos + w) > self.config.indexer_budget;
         let fused_argmax = is_greedy;
@@ -4387,16 +4557,48 @@ impl Qwen4Model {
         // ------------------------------------------------------------------
         // Phase C: Exact acceptance check & hybrid state commit (`keep = accepted + 1`)
         // ------------------------------------------------------------------
-        let mut verify_tokens = [0u32; MAX_QWEN4_VERIFY];
-        verify_tokens[0] = root_token;
-        verify_tokens[1..w].copy_from_slice(&draft[..drafted]);
-
-        let mut accepted = 0usize;
-        while accepted < drafted && target_preds[accepted] == draft[accepted] {
-            accepted += 1;
+        let mut primary_accepted = 0usize;
+        while primary_accepted < drafted
+            && target_preds[primary_accepted] == draft[primary_accepted]
+        {
+            primary_accepted += 1;
         }
-        let keep = accepted + 1;
-        let slot = keep - 1;
+        let leaf_won = leaf_branch
+            .is_some_and(|(bp, leaf_tok)| primary_accepted == bp && target_preds[bp] == leaf_tok);
+        if let Some(verify) = &mut self.verify
+            && leaf_branch.is_some()
+        {
+            verify.tree_branched_rounds += 1;
+            if leaf_won {
+                verify.tree_leaf_wins += 1;
+            }
+        }
+
+        let (accepted, keep, slot, verify_tokens, tokens) = if let Some((bp, leaf_tok)) =
+            leaf_branch
+            && leaf_won
+        {
+            let leaf_row = w - 1;
+            let k_leaf = bp + 2;
+            let mut vt = [0u32; MAX_QWEN4_VERIFY];
+            vt[0] = root_token;
+            vt[1..=bp].copy_from_slice(&draft[..bp]);
+            vt[bp + 1] = leaf_tok;
+            let mut toks = Vec::with_capacity(k_leaf);
+            toks.extend_from_slice(&draft[..bp]);
+            toks.push(leaf_tok);
+            toks.push(target_preds[leaf_row]);
+            (bp + 1, k_leaf, k_leaf - 1, vt, toks)
+        } else {
+            let k_lin = primary_accepted + 1;
+            let mut vt = [0u32; MAX_QWEN4_VERIFY];
+            vt[0] = root_token;
+            vt[1..=drafted].copy_from_slice(&draft[..drafted]);
+            let mut toks = Vec::with_capacity(k_lin);
+            toks.extend_from_slice(&draft[..primary_accepted]);
+            toks.push(target_preds[primary_accepted]);
+            (primary_accepted, k_lin, k_lin - 1, vt, toks)
+        };
 
         if used_lookup {
             if let Some(mtp) = &mut self.mtp {
@@ -4405,17 +4607,23 @@ impl Qwen4Model {
         } else if let Some(mtp) = &mut self.mtp {
             mtp.prompt_lookup.record_mtp_round();
             if use_adaptive {
+                // Keep linear timing model unbiased when a secondary leaf adds 1 extra verify row.
+                let lin_verify_ms = if leaf_branch.is_some() {
+                    None
+                } else {
+                    verify_ms_clean
+                };
                 mtp.adaptive.record_round(
                     drafted,
-                    accepted,
+                    primary_accepted,
                     &raw_confs[..drafted],
-                    verify_ms_clean,
+                    lin_verify_ms,
                     sparse_verify,
                 );
             } else if use_adaptive_sampled {
                 mtp.adaptive.record_sampled_round(
                     drafted,
-                    accepted,
+                    primary_accepted,
                     verify_ms_clean,
                     sparse_verify,
                 );
@@ -4424,10 +4632,17 @@ impl Qwen4Model {
         if let Some(mtp) = &mut self.mtp {
             mtp.prompt_lookup.observe_slice(&verify_tokens[..keep]);
         }
-
-        let mut tokens = Vec::with_capacity(keep);
-        tokens.extend_from_slice(&draft[..accepted]);
-        tokens.push(target_preds[accepted]);
+        if leaf_won
+            && let Some((bp, _)) = leaf_branch
+            && let Some(mtp) = &mut self.mtp
+        {
+            let leaf_row = w - 1;
+            let (mut lo, hi) = mtp.verify_hyper.split_at_mut(leaf_row * hc_h);
+            self.stream.memcpy_dtod(
+                &hi.slice(..hc_h),
+                &mut lo.slice_mut((bp + 1) * hc_h..(bp + 2) * hc_h),
+            )?;
+        }
 
         // Fuse post-verify MTP sync + next-round `T1` proposal while overlapping target state
         // commit on `aux_stream` (greedy and fused-sampled modes with remaining capacity).
@@ -4437,17 +4652,22 @@ impl Qwen4Model {
             && (post0_mtp_pos + keep) <= self.capacity;
         if can_fuse_next_t1 {
             let overlap_aux = self.linear.cublaslt.is_none();
-            let had_commit_graph = self
-                .verify
-                .as_ref()
-                .expect("verify runtime present")
-                .commit_graphs
-                .contains_key(&(slot, overlap_aux));
+            let had_commit_graph = !leaf_won
+                && self
+                    .verify
+                    .as_ref()
+                    .expect("verify runtime present")
+                    .commit_graphs
+                    .contains_key(&(slot, overlap_aux));
             if overlap_aux {
                 self.fork_event.record(&self.stream)?;
                 self.aux_stream.wait(&self.fork_event)?;
             }
-            self.commit_verify_slot(slot, &verify_tokens[..keep], overlap_aux)?;
+            if leaf_won && let Some((bp, _)) = leaf_branch {
+                self.commit_verify_leaf(bp, w - 1, old_pos, &verify_tokens[..keep], overlap_aux)?;
+            } else {
+                self.commit_verify_slot(slot, &verify_tokens[..keep], overlap_aux)?;
+            }
             if overlap_aux {
                 self.join_event.record(&self.aux_stream)?;
             }
@@ -4539,7 +4759,11 @@ impl Qwen4Model {
                 self.stream.wait(&self.join_event)?;
             }
         } else {
-            self.commit_verify_slot(slot, &verify_tokens[..keep], false)?;
+            if leaf_won && let Some((bp, _)) = leaf_branch {
+                self.commit_verify_leaf(bp, w - 1, old_pos, &verify_tokens[..keep], false)?;
+            } else {
+                self.commit_verify_slot(slot, &verify_tokens[..keep], false)?;
+            }
             if let Some(dflash2) = &mut self.dflash2 {
                 dflash2.commit_verify_taps(
                     &self.stream,
@@ -4584,7 +4808,7 @@ impl Qwen4Model {
 
         Ok(SpecStepResult {
             tokens,
-            drafted,
+            drafted: drafted + usize::from(leaf_branch.is_some()),
             accepted,
         })
     }
@@ -4661,6 +4885,11 @@ impl Qwen4Model {
             )?;
         }
 
+        let bp_i32 = i32::try_from(w - 2)?;
+        if let Some(verify) = &mut self.verify {
+            self.stream
+                .memcpy_htod(&[bp_i32], &mut verify.branch_parent_dev)?;
+        }
         let sparse_verify = (old_pos + w) > self.config.indexer_budget;
         let fused_argmax = sampling.is_greedy();
         let vkey = (w, sparse_verify, fused_argmax);
@@ -4999,6 +5228,11 @@ impl Qwen4Model {
             (chosen_w, active_tail, active_draft)
         };
 
+        let bp_i32 = i32::try_from(w - 2)?;
+        if let Some(verify) = &mut self.verify {
+            self.stream
+                .memcpy_htod(&[bp_i32], &mut verify.branch_parent_dev)?;
+        }
         let sparse_verify = (old_pos + w) > self.config.indexer_budget;
         let fused_argmax = sampling.is_greedy();
         let vkey = (w, sparse_verify, fused_argmax);
@@ -5276,6 +5510,7 @@ impl Qwen4Model {
                         slot,
                         gdn_conv_stride,
                         keep,
+                        None,
                         nk,
                         nv,
                     )?,
@@ -5287,6 +5522,7 @@ impl Qwen4Model {
                             slot,
                             gdn_conv_stride,
                             keep,
+                            None,
                             nk,
                             nv,
                             gdn_state_mode == Qwen4GdnStateMode::Bf16,
@@ -5342,6 +5578,107 @@ impl Qwen4Model {
             self.ple_hist_host = [self.ple_hist_host[1], i64::from(t)];
         }
         if has_ple_hist {
+            for ple in self.ple_states.iter_mut().flatten() {
+                stream.memcpy_htod(&self.ple_hist_host, &mut ple.token_hist)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Commits a winning 1-leaf 2-branch tree path `[0..=branch_parent, leaf_row]` (`keep = branch_parent + 2`):
+    /// replays GDN along `[0..=bp, leaf_row]`, copies the single leaf QSA KV slot from
+    /// `old_pos + leaf_row` into `old_pos + bp + 1`, restores `idx_tail` + optional leaf group key,
+    /// and commits PLE conv/history state.
+    fn commit_verify_leaf(
+        &mut self,
+        branch_parent: usize,
+        leaf_row: usize,
+        old_pos: usize,
+        committed_tokens: &[u32],
+        use_aux: bool,
+    ) -> anyhow::Result<()> {
+        // Ensure `gdn_commit_ptrs` is initialized.
+        let _ = self.ensure_commit_graph(0, use_aux)?;
+        let conv_dim = self.config.linear_conv_dim();
+        let gdn_conv_stride = 3 * conv_dim;
+        let nk = self.config.linear_num_key_heads;
+        let nv = self.config.linear_num_value_heads;
+        let qsa_tail_stride = 4 * self.config.indexer_head_dim;
+        let idx_dim = self.config.indexer_head_dim;
+        let ple_conv_stride = 9 * self.config.hc_hidden_size();
+        let keep = branch_parent + 2;
+        let leaf_pos = old_pos + branch_parent + 1;
+        let src_kv_pos = old_pos + leaf_row;
+        let stream = if use_aux {
+            &self.aux_stream
+        } else {
+            &self.stream
+        };
+
+        let verify = self
+            .verify
+            .as_ref()
+            .expect("verify requires verify runtime");
+        if let Some(ptrs) = verify.gdn_commit_ptrs.as_ref() {
+            match self.gdn_state_mode {
+                Qwen4GdnStateMode::F32 => self.ops.gdn_commit_replay_batch(
+                    stream,
+                    ptrs,
+                    verify.gdn_rec_k.len(),
+                    leaf_row,
+                    gdn_conv_stride,
+                    keep,
+                    Some(leaf_row),
+                    nk,
+                    nv,
+                )?,
+                Qwen4GdnStateMode::Fp16 | Qwen4GdnStateMode::Bf16 => {
+                    self.ops.gdn_commit_replay_batch_u16(
+                        stream,
+                        ptrs,
+                        verify.gdn_rec_k.len(),
+                        leaf_row,
+                        gdn_conv_stride,
+                        keep,
+                        Some(leaf_row),
+                        nk,
+                        nv,
+                        self.gdn_state_mode == Qwen4GdnStateMode::Bf16,
+                    )?;
+                }
+            }
+        }
+        let mut qsa_idx = 0usize;
+        for state in &mut self.layers {
+            if let LayerState::Full(q) = state {
+                q.kv.copy_slot(stream, src_kv_pos, leaf_pos, &self.config)?;
+                let t_src = &verify.qsa_idx_tail_hist[qsa_idx];
+                stream.memcpy_dtod(
+                    &t_src.slice(leaf_row * qsa_tail_stride..(leaf_row + 1) * qsa_tail_stride),
+                    &mut q.idx_tail,
+                )?;
+                if (leaf_pos & 3) == 3 {
+                    let g = leaf_pos >> 2;
+                    stream.memcpy_dtod(
+                        &verify.qsa_leaf_k_comp[qsa_idx],
+                        &mut q.k_comp_cache.slice_mut(g * idx_dim..(g + 1) * idx_dim),
+                    )?;
+                }
+                qsa_idx += 1;
+            }
+        }
+        if let Some(ple_hist) = &verify.ple_conv_hist {
+            for ple in self.ple_states.iter_mut().flatten() {
+                stream.memcpy_dtod(
+                    &ple_hist.slice(leaf_row * ple_conv_stride..(leaf_row + 1) * ple_conv_stride),
+                    &mut ple.conv,
+                )?;
+            }
+        }
+        for &t in committed_tokens {
+            self.ple_hist_host = [self.ple_hist_host[1], i64::from(t)];
+        }
+        if verify.ple_conv_hist.is_some() {
             for ple in self.ple_states.iter_mut().flatten() {
                 stream.memcpy_htod(&self.ple_hist_host, &mut ple.token_hist)?;
             }
@@ -5927,6 +6264,7 @@ impl Qwen4Model {
             &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
             &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
             &mtp.pos_dev,
+            None,
             rows,
             cfg.num_attention_heads,
             cfg.num_key_value_heads,
@@ -5961,6 +6299,7 @@ impl Qwen4Model {
             self.scratch.qsa_split.as_mut(),
             &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
             &mtp.pos_dev,
+            None,
             None,
             rows,
             cfg.num_attention_heads,
@@ -6261,9 +6600,12 @@ impl Qwen4Model {
                             &last_hidden,
                             &mut self.scratch.argmax_vals,
                             &mut self.scratch.argmax_idxs,
+                            &mut mtp.argmax_vals2,
+                            &mut mtp.argmax_idxs2,
                             &mut mtp.argmax_sum_exp,
                             &mut self.scratch.next_token,
                             &mut mtp.pending_t1_conf,
+                            &mut mtp.pending_t1_meta,
                             fh.num_clusters,
                             fh.budget_tiles,
                             vocab_n,
@@ -6278,9 +6620,12 @@ impl Qwen4Model {
                             &last_hidden,
                             &mut self.scratch.argmax_vals,
                             &mut self.scratch.argmax_idxs,
+                            &mut mtp.argmax_vals2,
+                            &mut mtp.argmax_idxs2,
                             &mut mtp.argmax_sum_exp,
                             &mut self.scratch.next_token,
                             &mut mtp.pending_t1_conf,
+                            &mut mtp.pending_t1_meta,
                             nv_head.vocab,
                             shortlist,
                         )?;
@@ -6296,9 +6641,12 @@ impl Qwen4Model {
                             &last_hidden,
                             &mut self.scratch.argmax_vals,
                             &mut self.scratch.argmax_idxs,
+                            &mut mtp.argmax_vals2,
+                            &mut mtp.argmax_idxs2,
                             &mut mtp.argmax_sum_exp,
                             &mut self.scratch.next_token,
                             &mut mtp.pending_t1_conf,
+                            &mut mtp.pending_t1_meta,
                             nv_head.rows,
                             shortlist,
                         )?;
@@ -6912,6 +7260,7 @@ impl Qwen4Model {
                     &ple_w.head_vocab_sizes,
                     &ple_w.head_offsets,
                     &mut self.scratch.ple_embed.slice_mut(..rows * cfg.ple_dim()),
+                    Some(&verify.branch_parent_dev),
                     rows,
                     cfg.heads_per_ngram,
                     cfg.ple_head_dim(),
@@ -6977,6 +7326,7 @@ impl Qwen4Model {
                     &ple_w.conv1d,
                     &ple_s.conv,
                     ple_hist,
+                    Some(&verify.branch_parent_dev),
                     rows,
                     hc_h,
                 )?;
@@ -7096,6 +7446,7 @@ impl Qwen4Model {
                         &st.conv,
                         &mut verify.gdn_conv_hist[gdn_idx],
                         &mut self.scratch.conv_qkv.slice_mut(..rows * conv_dim),
+                        Some(&verify.branch_parent_dev),
                         rows,
                         conv_dim,
                     )?;
@@ -7114,6 +7465,7 @@ impl Qwen4Model {
                         &mut verify.gdn_rec_v[gdn_idx],
                         &mut verify.gdn_rec_db[gdn_idx],
                         &mut self.scratch.core_or_gate.slice_mut(..rows * v_dim),
+                        Some(&verify.branch_parent_dev),
                         rows,
                         cfg.linear_num_key_heads,
                         nv,
@@ -7189,9 +7541,11 @@ impl Qwen4Model {
                             &st.idx_tail,
                             &mut verify.qsa_idx_tail_hist[qsa_idx],
                             &mut st.k_comp_cache,
+                            Some(&mut verify.qsa_leaf_k_comp[qsa_idx]),
                             &mut self.scratch.selected_groups,
                             &mut self.scratch.idx_scores,
                             &self.scratch.pos_dev,
+                            Some(&verify.branch_parent_dev),
                             rows,
                             group_budget,
                             self.scratch.max_groups,
@@ -7212,6 +7566,7 @@ impl Qwen4Model {
                         &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
                         &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
                         &self.scratch.pos_dev,
+                        Some(&verify.branch_parent_dev),
                         rows,
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
@@ -7230,9 +7585,11 @@ impl Qwen4Model {
                             &st.idx_tail,
                             &mut verify.qsa_idx_tail_hist[qsa_idx],
                             &mut st.k_comp_cache,
+                            Some(&mut verify.qsa_leaf_k_comp[qsa_idx]),
                             &mut self.scratch.selected_groups,
                             &mut self.scratch.idx_scores,
                             &self.scratch.pos_dev,
+                            Some(&verify.branch_parent_dev),
                             rows,
                             group_budget,
                             self.scratch.max_groups,
@@ -7253,6 +7610,7 @@ impl Qwen4Model {
                         self.scratch.qsa_split.as_mut(),
                         &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
                         &self.scratch.pos_dev,
+                        Some(&verify.branch_parent_dev),
                         None,
                         rows,
                         cfg.num_attention_heads,
@@ -8540,6 +8898,7 @@ impl Qwen4Model {
                             &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
                             &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
                             &self.scratch.pos_dev,
+                            None,
                             rows,
                             cfg.num_attention_heads,
                             cfg.num_key_value_heads,
@@ -8591,6 +8950,7 @@ impl Qwen4Model {
                         self.scratch.qsa_split.as_mut(),
                         &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
                         &self.scratch.pos_dev,
+                        None,
                         (rows > 8).then_some(self.pos),
                         rows,
                         cfg.num_attention_heads,

@@ -2383,8 +2383,9 @@ extern "C" __global__ void qwen4_ple_gather_fp8(
     const uint8_t* __restrict__ ple_table, float ple_weight_scale,
     const uint32_t* __restrict__ token_ids, const int64_t* __restrict__ token_hist,
     const int64_t* __restrict__ multipliers, const int64_t* __restrict__ head_vocab_sizes,
-    const int64_t* __restrict__ head_offsets, __nv_bfloat16* __restrict__ out, int rows,
-    int heads_per_ngram, int ple_head_dim, int64_t eos_id) {
+    const int64_t* __restrict__ head_offsets, __nv_bfloat16* __restrict__ out,
+    const int32_t* branch_parent_ptr, int rows, int heads_per_ngram, int ple_head_dim,
+    int64_t eos_id) {
     const int r = blockIdx.x;
     const int h = blockIdx.y;
     const int d = threadIdx.x;
@@ -2397,8 +2398,16 @@ extern "C" __global__ void qwen4_ple_gather_fp8(
     };
     const int p = r + 2;
     const int64_t t0 = hist_at(p);
-    const int64_t t1 = hist_at(p - 1);
-    const int64_t t2 = (t1 == eos_id) ? eos_id : hist_at(p - 2);
+    int64_t t1;
+    int64_t t2;
+    if (branch_parent_ptr != nullptr && r == rows - 1) {
+        const int bp = branch_parent_ptr[0];
+        t1 = hist_at(bp + 2);
+        t2 = (t1 == eos_id) ? eos_id : hist_at(bp + 1);
+    } else {
+        t1 = hist_at(p - 1);
+        t2 = (t1 == eos_id) ? eos_id : hist_at(p - 2);
+    }
 
     const int64_t m0 = multipliers[0];
     const int64_t m1 = multipliers[1];
@@ -2492,8 +2501,8 @@ extern "C" __global__ void qwen4_ple_gather_bf16(
     const __nv_bfloat16* __restrict__ ple_table, const uint32_t* __restrict__ token_ids,
     const int64_t* __restrict__ token_hist, const int64_t* __restrict__ multipliers,
     const int64_t* __restrict__ head_vocab_sizes, const int64_t* __restrict__ head_offsets,
-    __nv_bfloat16* __restrict__ out, int rows, int heads_per_ngram, int ple_head_dim,
-    int64_t eos_id) {
+    __nv_bfloat16* __restrict__ out, const int32_t* branch_parent_ptr, int rows,
+    int heads_per_ngram, int ple_head_dim, int64_t eos_id) {
     const int r = blockIdx.x;
     const int h = blockIdx.y;
     const int d = threadIdx.x;
@@ -2505,8 +2514,16 @@ extern "C" __global__ void qwen4_ple_gather_bf16(
     };
     const int p = r + 2;
     const int64_t t0 = hist_at(p);
-    const int64_t t1 = hist_at(p - 1);
-    const int64_t t2 = (t1 == eos_id) ? eos_id : hist_at(p - 2);
+    int64_t t1;
+    int64_t t2;
+    if (branch_parent_ptr != nullptr && r == rows - 1) {
+        const int bp = branch_parent_ptr[0];
+        t1 = hist_at(bp + 2);
+        t2 = (t1 == eos_id) ? eos_id : hist_at(bp + 1);
+    } else {
+        t1 = hist_at(p - 1);
+        t2 = (t1 == eos_id) ? eos_id : hist_at(p - 2);
+    }
 
     const int64_t m0 = multipliers[0];
     const int64_t m1 = multipliers[1];
@@ -4570,8 +4587,9 @@ extern "C" __global__ void qwen4_qsa_prep_kv(
     const __nv_bfloat16* __restrict__ v_proj_out, const __nv_bfloat16* __restrict__ q_norm_w,
     const __nv_bfloat16* __restrict__ k_norm_w, __nv_bfloat16* __restrict__ q_out,
     __nv_bfloat16* __restrict__ gate_out, __nv_bfloat16* __restrict__ k_cache,
-    __nv_bfloat16* __restrict__ v_cache, const int32_t* __restrict__ start_pos_ptr, int rows,
-    int num_q_heads, int num_kv_heads, float eps, float rope_theta) {
+    __nv_bfloat16* __restrict__ v_cache, const int32_t* __restrict__ start_pos_ptr,
+    const int32_t* branch_parent_ptr, int rows, int num_q_heads, int num_kv_heads, float eps,
+    float rope_theta) {
     constexpr int kHeadDim = 256;
     const int r = blockIdx.x;
     const int bh = blockIdx.y;
@@ -4580,7 +4598,11 @@ extern "C" __global__ void qwen4_qsa_prep_kv(
 
     __shared__ float smem[8];
     __shared__ float rot_buf[64];
-    const int pos = start_pos_ptr[0] + r;
+    const int start_pos = start_pos_ptr[0];
+    const int pos = start_pos + r;
+    const int rope_pos =
+        (branch_parent_ptr != nullptr && r == rows - 1) ? (start_pos + branch_parent_ptr[0] + 1)
+                                                        : pos;
 
     if (bh < num_q_heads) {
         const uint64_t in_base =
@@ -4594,7 +4616,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv(
         const float qn = bf16_to_f32(f32_to_bf16(qv * inv_rms * (1.0f + bf16_to_f32(q_norm_w[d]))));
         if (d < 64) rot_buf[d] = qn;
         __syncthreads();
-        apply_partial_rope_64(rot_buf, pos, rope_theta);
+        apply_partial_rope_64(rot_buf, rope_pos, rope_theta);
         __syncthreads();
         q_out[out_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : qn);
     } else {
@@ -4611,7 +4633,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv(
         const float kn = bf16_to_f32(f32_to_bf16(kv * inv_rms * (1.0f + bf16_to_f32(k_norm_w[d]))));
         if (d < 64) rot_buf[d] = kn;
         __syncthreads();
-        apply_partial_rope_64(rot_buf, pos, rope_theta);
+        apply_partial_rope_64(rot_buf, rope_pos, rope_theta);
         __syncthreads();
         k_cache[cache_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : kn);
     }
@@ -4627,8 +4649,9 @@ extern "C" __global__ void qwen4_qsa_prep_kv_fp8(
     const __nv_bfloat16* __restrict__ k_norm_w, __nv_bfloat16* __restrict__ q_out,
     __nv_bfloat16* __restrict__ gate_out, uint8_t* __restrict__ k_q_cache,
     __nv_bfloat16* __restrict__ k_s_cache, uint8_t* __restrict__ v_q_cache,
-    __nv_bfloat16* __restrict__ v_s_cache, const int32_t* start_pos_ptr, int rows,
-    int num_q_heads, int num_kv_heads, float eps, float rope_theta) {
+    __nv_bfloat16* __restrict__ v_s_cache, const int32_t* start_pos_ptr,
+    const int32_t* branch_parent_ptr, int rows, int num_q_heads, int num_kv_heads, float eps,
+    float rope_theta) {
     constexpr int kHeadDim = 256;
     const int r = blockIdx.x;
     const int bh = blockIdx.y;
@@ -4647,12 +4670,16 @@ extern "C" __global__ void qwen4_qsa_prep_kv_fp8(
     pdl_trigger();
     __shared__ float smem[8];
     __shared__ float rot_buf[64];
-    const int pos = start_pos_ptr[0] + r;
+    const int start_pos = start_pos_ptr[0];
+    const int pos = start_pos + r;
+    const int rope_pos =
+        (branch_parent_ptr != nullptr && r == rows - 1) ? (start_pos + branch_parent_ptr[0] + 1)
+                                                        : pos;
     float rope_s = 0.0f;
     float rope_c = 1.0f;
     if (d < 32) {
         double sd, cd;
-        sincos(static_cast<double>(pos) * inv_freq, &sd, &cd);
+        sincos(static_cast<double>(rope_pos) * inv_freq, &sd, &cd);
         rope_s = static_cast<float>(sd);
         rope_c = static_cast<float>(cd);
     }
@@ -7784,7 +7811,7 @@ __device__ __forceinline__ void qsa_attention_fp8_split_gqa8_body(
     const __nv_bfloat16* __restrict__ v_s_buf, const int32_t* __restrict__ sel,
     float* __restrict__ part_m, float* __restrict__ part_l, float* __restrict__ part_o, int r,
     int kh, int split, int pos, bool sparse, int tail_stage_base, int num_q_heads,
-    int num_kv_heads, int group_budget) {
+    int num_kv_heads, int group_budget, int leaf_self_idx = -1, int leaf_self_slot = -1) {
     using siphon_ptx::ldmatrix_x4;
     using siphon_ptx::ldmatrix_x4_trans;
     using siphon_ptx::mma_bf16_m16n8k16;
@@ -7887,7 +7914,7 @@ __device__ __forceinline__ void qsa_attention_fp8_split_gqa8_body(
             int kp = -1;
             if (idx < total_keys) {
                 if (!sparse) {
-                    kp = idx;
+                    kp = (idx == leaf_self_idx) ? leaf_self_slot : idx;
                 } else if (idx < group_budget * 4) {
                     kp = sel[idx >> 2] * 4 + (idx & 3);
                 } else {
@@ -8100,8 +8127,8 @@ extern "C" __global__ __launch_bounds__(64, 8) void qwen4_qsa_attention_fp8_spli
     const __nv_bfloat16* v_s_buf, const int32_t* selected_groups,
     const int32_t* remapped_sel, const int32_t* num_unique_dev,
     float* __restrict__ part_m, float* __restrict__ part_l, float* __restrict__ part_o,
-    const int32_t* start_pos_ptr, int row_offset, int rows, int num_q_heads,
-    int num_kv_heads, int group_budget) {
+    const int32_t* start_pos_ptr, const int32_t* branch_parent_ptr, int row_offset, int rows,
+    int num_q_heads, int num_kv_heads, int group_budget) {
     pdl_wait();
     pdl_trigger();
     const int r = static_cast<int>(blockIdx.x);
@@ -8112,9 +8139,19 @@ extern "C" __global__ __launch_bounds__(64, 8) void qwen4_qsa_attention_fp8_spli
     const int start_pos = start_pos_ptr[0] + row_offset;
     const int min_complete = (start_pos + 1) >> 2;
     const bool staged_sparse = (num_unique_dev != nullptr) && (min_complete > group_budget);
-    const int pos = start_pos + r;
+    int pos = start_pos + r;
     const int num_complete = (pos + 1) >> 2;
     const bool sparse = num_complete > group_budget;
+    int leaf_self_idx = -1;
+    int leaf_self_slot = -1;
+    if (!sparse && branch_parent_ptr != nullptr && r == rows - 1) {
+        const int bp = branch_parent_ptr[0];
+        if (bp < rows - 2) {
+            pos = start_pos + bp + 1;
+            leaf_self_idx = pos;
+            leaf_self_slot = start_pos + rows - 1;
+        }
+    }
     const int32_t* sel =
         sparse ? ((staged_sparse ? remapped_sel : selected_groups) +
                   static_cast<uint64_t>(r) * group_budget)
@@ -8125,7 +8162,8 @@ extern "C" __global__ __launch_bounds__(64, 8) void qwen4_qsa_attention_fp8_spli
 
     qsa_attention_fp8_split_gqa8_body(q, k_q_buf, k_s_buf, v_q_buf, v_s_buf, sel, part_m, part_l,
                                       part_o, r, kh, split, pos, sparse, tail_stage_base,
-                                      num_q_heads, num_kv_heads, group_budget);
+                                      num_q_heads, num_kv_heads, group_budget, leaf_self_idx,
+                                      leaf_self_slot);
 }
 
 // Multi-slot batched variant of `qwen4_qsa_attention_fp8_split_gqa8` (100% bit-exact with B=1).
@@ -11735,7 +11773,8 @@ extern "C" __global__ void qwen4_quantize_nvfp4_rows_fp8(const uint8_t* __restri
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_argmax_1row(
     const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
     const float* __restrict__ s2, const __nv_bfloat16* x, float* __restrict__ partial_vals,
-    int* __restrict__ partial_idxs, float* __restrict__ partial_sum_exp, int vocab,
+    int* __restrict__ partial_idxs, float* __restrict__ partial_vals2,
+    int* __restrict__ partial_idxs2, float* __restrict__ partial_sum_exp, int vocab,
     int head_limit, int tail_start) {
     const int tile = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -11813,6 +11852,24 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_argmax_
             }
         }
         const float tile_max = __shfl_sync(0xffffu, bv, 0);
+        const int best_i = __shfl_sync(0xffffu, bi, 0);
+        if (partial_vals2 != nullptr) {
+            float bv2 = (idx != best_i && idx < row_end) ? lv : -INFINITY;
+            int bi2 = (idx != best_i && idx < row_end) ? idx : INT_MAX;
+#pragma unroll
+            for (int offset = 8; offset > 0; offset >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffu, bv2, offset);
+                const int oi = __shfl_xor_sync(0xffffu, bi2, offset);
+                if (siphon_ptx::argmax_better(ov, oi, bv2, bi2)) {
+                    bv2 = ov;
+                    bi2 = oi;
+                }
+            }
+            if (lane == 0) {
+                partial_vals2[tile] = bv2;
+                partial_idxs2[tile] = bi2;
+            }
+        }
         if (partial_sum_exp != nullptr) {
             float se = (idx < row_end) ? expf(lv - tile_max) : 0.0f;
 #pragma unroll
@@ -12354,7 +12411,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_flashhe
     const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
     const float* __restrict__ s2, const __nv_bfloat16* x, const int* active_tiles,
     const int* vocab_id_perm, float* __restrict__ partial_vals,
-    int* __restrict__ partial_idxs, float* __restrict__ partial_sum_exp, int vocab) {
+    int* __restrict__ partial_idxs, float* __restrict__ partial_vals2,
+    int* __restrict__ partial_idxs2, float* __restrict__ partial_sum_exp, int vocab) {
     const int tile = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -12368,6 +12426,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_flashhe
         if (tid == 0) {
             partial_vals[tile] = -INFINITY;
             partial_idxs[tile] = INT_MAX;
+            if (partial_vals2 != nullptr) {
+                partial_vals2[tile] = -INFINITY;
+                partial_idxs2[tile] = INT_MAX;
+            }
             if (partial_sum_exp != nullptr) partial_sum_exp[tile] = 0.0f;
         }
         return;
@@ -12441,6 +12503,24 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_flashhe
             }
         }
         const float tile_max = __shfl_sync(0xffffu, bv, 0);
+        const int best_i = __shfl_sync(0xffffu, bi, 0);
+        if (partial_vals2 != nullptr) {
+            float bv2 = (idx != best_i && idx != INT_MAX) ? lv : -INFINITY;
+            int bi2 = (idx != best_i && idx != INT_MAX) ? idx : INT_MAX;
+#pragma unroll
+            for (int offset = 8; offset > 0; offset >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffu, bv2, offset);
+                const int oi = __shfl_xor_sync(0xffffu, bi2, offset);
+                if (siphon_ptx::argmax_better(ov, oi, bv2, bi2)) {
+                    bv2 = ov;
+                    bi2 = oi;
+                }
+            }
+            if (lane == 0) {
+                partial_vals2[tile] = bv2;
+                partial_idxs2[tile] = bi2;
+            }
+        }
         if (partial_sum_exp != nullptr) {
             float se = (idx != INT_MAX) ? expf(lv - tile_max) : 0.0f;
 #pragma unroll
@@ -13147,13 +13227,17 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_rows(
 // PDL reduction of `[count]` tile `(max, argmax, sum_exp)` partials into `(out_id[0], out_conf[0])`,
 // where `out_conf[0] = 1 / sum_j exp(logit[j] - max_logit)` is the exact full-vocab top-1 probability.
 // Grid: 1, Block: 256.
-extern "C" __global__ void qwen4_argmax_partials_conf(const float* vals, const int* idxs,
-                                                      const float* sum_exp,
-                                                      uint32_t* __restrict__ out_id,
-                                                      float* __restrict__ out_conf, int count) {
+extern "C" __global__ void qwen4_argmax_partials_conf(
+    const float* vals, const int* idxs, const float* vals2, const int* idxs2,
+    const float* sum_exp, uint32_t* __restrict__ out_id, float* __restrict__ out_conf,
+    uint32_t* __restrict__ out_meta, int count) {
     __shared__ float s_val[8];
     __shared__ int s_idx[8];
+    __shared__ float s_val2[8];
+    __shared__ int s_idx2[8];
     __shared__ float s_gmax;
+    __shared__ float s_gmax2;
+    __shared__ int s_gidx2;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -13163,10 +13247,20 @@ extern "C" __global__ void qwen4_argmax_partials_conf(const float* vals, const i
 
     float best_v = -INFINITY;
     int best_i = INT_MAX;
+    float sec_v = -INFINITY;
+    int sec_i = INT_MAX;
     auto consider = [&](float v, int idx) {
+        if (idx == INT_MAX) return;
         if (siphon_ptx::argmax_better(v, idx, best_v, best_i)) {
+            if (best_i != idx) {
+                sec_v = best_v;
+                sec_i = best_i;
+            }
             best_v = v;
             best_i = idx;
+        } else if (idx != best_i && siphon_ptx::argmax_better(v, idx, sec_v, sec_i)) {
+            sec_v = v;
+            sec_i = idx;
         }
     };
     const int nvecs = count >> 2;
@@ -13182,33 +13276,55 @@ extern "C" __global__ void qwen4_argmax_partials_conf(const float* vals, const i
     }
     const int tail = (nvecs << 2) + tid;
     if (tail < count) consider(vals[tail], idxs[tail]);
+    if (vals2 != nullptr) {
+        const float4* vv2 = reinterpret_cast<const float4*>(vals2);
+        const int4* iv2 = reinterpret_cast<const int4*>(idxs2);
+        for (int v = tid; v < nvecs; v += 256) {
+            const float4 fq = vv2[v];
+            const int4 iq = iv2[v];
+            consider(fq.x, iq.x);
+            consider(fq.y, iq.y);
+            consider(fq.z, iq.z);
+            consider(fq.w, iq.w);
+        }
+        if (tail < count) consider(vals2[tail], idxs2[tail]);
+    }
 
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
-        const int oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
-        consider(ov, oi);
+        const float ov1 = __shfl_xor_sync(0xffffffffu, best_v, offset);
+        const int oi1 = __shfl_xor_sync(0xffffffffu, best_i, offset);
+        const float ov2 = __shfl_xor_sync(0xffffffffu, sec_v, offset);
+        const int oi2 = __shfl_xor_sync(0xffffffffu, sec_i, offset);
+        consider(ov1, oi1);
+        consider(ov2, oi2);
     }
     if (lane == 0) {
         s_val[warp] = best_v;
         s_idx[warp] = best_i;
+        s_val2[warp] = sec_v;
+        s_idx2[warp] = sec_i;
     }
     __syncthreads();
     if (warp == 0) {
-        float bv = (lane < 8) ? s_val[lane] : -INFINITY;
-        int bi = (lane < 8) ? s_idx[lane] : INT_MAX;
+        best_v = (lane < 8) ? s_val[lane] : -INFINITY;
+        best_i = (lane < 8) ? s_idx[lane] : INT_MAX;
+        sec_v = (lane < 8) ? s_val2[lane] : -INFINITY;
+        sec_i = (lane < 8) ? s_idx2[lane] : INT_MAX;
 #pragma unroll
         for (int offset = 4; offset > 0; offset >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, offset);
-            if (siphon_ptx::argmax_better(ov, oi, bv, bi)) {
-                bv = ov;
-                bi = oi;
-            }
+            const float ov1 = __shfl_xor_sync(0xffffffffu, best_v, offset);
+            const int oi1 = __shfl_xor_sync(0xffffffffu, best_i, offset);
+            const float ov2 = __shfl_xor_sync(0xffffffffu, sec_v, offset);
+            const int oi2 = __shfl_xor_sync(0xffffffffu, sec_i, offset);
+            consider(ov1, oi1);
+            consider(ov2, oi2);
         }
         if (lane == 0) {
-            out_id[0] = static_cast<uint32_t>(bi);
-            s_gmax = bv;
+            out_id[0] = static_cast<uint32_t>(best_i);
+            s_gmax = best_v;
+            s_gmax2 = sec_v;
+            s_gidx2 = sec_i;
         }
     }
     __syncthreads();
@@ -13229,7 +13345,17 @@ extern "C" __global__ void qwen4_argmax_partials_conf(const float* vals, const i
     }
     const float total_se = block_sum_256(local_se, s_val);
     if (tid == 0) {
-        out_conf[0] = (total_se > 0.0f) ? (1.0f / total_se) : 0.0f;
+        const float inv_se = (total_se > 0.0f) ? (1.0f / total_se) : 0.0f;
+        out_conf[0] = inv_se;
+        if (out_meta != nullptr) {
+            const uint32_t t1 = out_id[0];
+            const uint32_t t2 = (s_gidx2 != INT_MAX) ? static_cast<uint32_t>(s_gidx2) : t1;
+            const float c2 = (s_gidx2 != INT_MAX && total_se > 0.0f)
+                                 ? (expf(s_gmax2 - gmax) * inv_se)
+                                 : 0.0f;
+            *reinterpret_cast<uint4*>(out_meta) =
+                make_uint4(t1, __float_as_uint(inv_se), t2, __float_as_uint(c2));
+        }
     }
 }
 
@@ -13725,8 +13851,8 @@ extern "C" __global__ void qwen4_argmax_partials(const float* vals,
 extern "C" __global__ void qwen4_ple_dilated_conv_add_verify(
     __nv_bfloat16* __restrict__ hidden_states, const __nv_bfloat16* __restrict__ gated_value,
     const __nv_bfloat16* __restrict__ x_normed, const __nv_bfloat16* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ conv_in, __nv_bfloat16* __restrict__ conv_hist, int rows,
-    int channels) {
+    const __nv_bfloat16* __restrict__ conv_in, __nv_bfloat16* __restrict__ conv_hist,
+    const int32_t* branch_parent_ptr, int rows, int channels) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
 
@@ -13735,7 +13861,10 @@ extern "C" __global__ void qwen4_ple_dilated_conv_add_verify(
     const float w2 = bf16_to_f32(weight[c * 4 + 2]);
     const float w3 = bf16_to_f32(weight[c * 4 + 3]);
 
+    const int bp = (branch_parent_ptr != nullptr) ? branch_parent_ptr[0] : (rows - 2);
+    const bool has_branch = (bp >= 0 && bp < rows - 2);
     float s[9];
+    float s_bp[9];
 #pragma unroll
     for (int i = 0; i < 9; ++i) {
         s[i] = bf16_to_f32(conv_in[static_cast<uint64_t>(i) * channels + c]);
@@ -13743,6 +13872,12 @@ extern "C" __global__ void qwen4_ple_dilated_conv_add_verify(
 
     const uint64_t stride = 9ull * channels;
     for (int r = 0; r < rows; ++r) {
+        if (has_branch && r == rows - 1) {
+#pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                s[i] = s_bp[i];
+            }
+        }
         const uint64_t off = static_cast<uint64_t>(r) * channels + c;
         const float x_cur = bf16_to_f32(x_normed[off]);
         const float acc = fmaf(w0, s[0], fmaf(w1, s[3], fmaf(w2, s[6], w3 * x_cur)));
@@ -13756,6 +13891,12 @@ extern "C" __global__ void qwen4_ple_dilated_conv_add_verify(
             s[i] = s[i + 1];
         }
         s[8] = x_cur;
+        if (has_branch && r == bp) {
+#pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                s_bp[i] = s[i];
+            }
+        }
 
         __nv_bfloat16* dst = conv_hist + static_cast<uint64_t>(r) * stride;
 #pragma unroll
@@ -13770,7 +13911,7 @@ extern "C" __global__ void qwen4_ple_dilated_conv_add_verify(
 extern "C" __global__ void qwen4_gdn_conv1d_silu_verify(
     const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ weight,
     const __nv_bfloat16* conv_in, __nv_bfloat16* __restrict__ conv_hist,
-    __nv_bfloat16* __restrict__ out, int rows, int channels) {
+    __nv_bfloat16* __restrict__ out, const int32_t* branch_parent_ptr, int rows, int channels) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
 
@@ -13782,12 +13923,20 @@ extern "C" __global__ void qwen4_gdn_conv1d_silu_verify(
     pdl_wait();
     pdl_trigger();
 
+    const int bp = (branch_parent_ptr != nullptr) ? branch_parent_ptr[0] : (rows - 2);
+    const bool has_branch = (bp >= 0 && bp < rows - 2);
     float s0 = bf16_to_f32(conv_in[0 * static_cast<uint64_t>(channels) + c]);
     float s1 = bf16_to_f32(conv_in[1 * static_cast<uint64_t>(channels) + c]);
     float s2 = bf16_to_f32(conv_in[2 * static_cast<uint64_t>(channels) + c]);
+    float s0_bp = s0, s1_bp = s1, s2_bp = s2;
 
     const uint64_t stride = 3ull * channels;
     for (int r = 0; r < rows; ++r) {
+        if (has_branch && r == rows - 1) {
+            s0 = s0_bp;
+            s1 = s1_bp;
+            s2 = s2_bp;
+        }
         const uint64_t off = static_cast<uint64_t>(r) * channels + c;
         const float x_cur = bf16_to_f32(x[off]);
         const float acc = fmaf(w0, s0, fmaf(w1, s1, fmaf(w2, s2, w3 * x_cur)));
@@ -13795,6 +13944,11 @@ extern "C" __global__ void qwen4_gdn_conv1d_silu_verify(
         s0 = s1;
         s1 = s2;
         s2 = x_cur;
+        if (has_branch && r == bp) {
+            s0_bp = s0;
+            s1_bp = s1;
+            s2_bp = s2;
+        }
         __nv_bfloat16* dst = conv_hist + static_cast<uint64_t>(r) * stride;
         dst[0 * static_cast<uint64_t>(channels) + c] = f32_to_bf16(s0);
         dst[1 * static_cast<uint64_t>(channels) + c] = f32_to_bf16(s1);
@@ -13930,7 +14084,8 @@ extern "C" __global__ void qwen4_gdn_recurrence_verify_record(
     const __nv_bfloat16* __restrict__ a_in, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, const float* __restrict__ state_in,
     float* __restrict__ rec_k, float* __restrict__ rec_v, float* __restrict__ rec_db,
-    __nv_bfloat16* __restrict__ core_out, int rows, int num_k_heads, int num_v_heads) {
+    __nv_bfloat16* __restrict__ core_out, const int32_t* branch_parent_ptr, int rows,
+    int num_k_heads, int num_v_heads) {
     pdl_trigger();
     constexpr int kHeadDim = 128;
     const int h = static_cast<int>(blockIdx.x) >> 2;
@@ -13954,6 +14109,9 @@ extern "C" __global__ void qwen4_gdn_recurrence_verify_record(
     __shared__ float smem_beta[8];
     __shared__ float smem_red_kv[8][32];
     __shared__ float smem_red_out[8][32];
+    __shared__ float smem_s_bp[256][16];
+    const int bp = (branch_parent_ptr != nullptr) ? branch_parent_ptr[0] : (rows - 2);
+    const bool has_branch = (bp >= 0 && bp < rows - 2);
 
     const float neg_a = -expf(a_log[h]);
     const float dt_b = dt_bias[h];
@@ -14073,6 +14231,18 @@ extern "C" __global__ void qwen4_gdn_recurrence_verify_record(
             core_out[static_cast<uint64_t>(r) * value_dim + h * kHeadDim + v_col] =
                 f32_to_bf16(out_val);
         }
+        if (has_branch && r == bp) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                smem_s_bp[tid][j] = s_reg[j];
+            }
+        }
+        if (has_branch && r + 1 == rows - 1) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                s_reg[j] = smem_s_bp[tid][j];
+            }
+        }
     }
 }
 
@@ -14161,8 +14331,8 @@ extern "C" __global__ void qwen4_gdn_commit_replay(
 //   [0]=rec_k, [1]=rec_v, [2]=rec_db, [3]=state, [4]=conv_hist_base, [5]=conv_dst.
 // Grid: (num_v_heads * 8, num_layers), Block: 128 (4 warps = 8 k-groups x 16 v-cols).
 extern "C" __global__ void qwen4_gdn_commit_replay_batch(
-    const uint64_t* __restrict__ layer_ptrs, int slot, int conv_elems, int keep, int num_k_heads,
-    int num_v_heads) {
+    const uint64_t* __restrict__ layer_ptrs, int slot, int conv_elems, int keep, int leaf_row,
+    int num_k_heads, int num_v_heads) {
     pdl_trigger();
     constexpr int kHeadDim = 128;
     const int layer = static_cast<int>(blockIdx.y);
@@ -14176,8 +14346,9 @@ extern "C" __global__ void qwen4_gdn_commit_replay_batch(
 
     const int b = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
+    const int conv_slot = (leaf_row >= 0) ? leaf_row : slot;
     if (conv_hist != nullptr && conv_dst != nullptr) {
-        const __nv_bfloat16* conv_src = conv_hist + static_cast<uint64_t>(slot) * conv_elems;
+        const __nv_bfloat16* conv_src = conv_hist + static_cast<uint64_t>(conv_slot) * conv_elems;
         const int vec8 = conv_elems >> 3;
         const int gtid = b * 128 + tid;
         const int stride = static_cast<int>(gridDim.x) * 128;
@@ -14210,9 +14381,11 @@ extern "C" __global__ void qwen4_gdn_commit_replay_batch(
     }
 
     for (int r = 0; r < keep; ++r) {
-        smem_k[tid] = rec_k[(static_cast<uint64_t>(r) * num_k_heads + kh) * kHeadDim + tid];
-        const float v_val = rec_v[(static_cast<uint64_t>(r) * num_v_heads + h) * kHeadDim + v_col];
-        const uint64_t db_off = (static_cast<uint64_t>(r) * num_v_heads + h) * 2;
+        const int r_idx = (leaf_row >= 0 && r == keep - 1) ? leaf_row : r;
+        smem_k[tid] = rec_k[(static_cast<uint64_t>(r_idx) * num_k_heads + kh) * kHeadDim + tid];
+        const float v_val =
+            rec_v[(static_cast<uint64_t>(r_idx) * num_v_heads + h) * kHeadDim + v_col];
+        const uint64_t db_off = (static_cast<uint64_t>(r_idx) * num_v_heads + h) * 2;
         const float decay = rec_db[db_off];
         const float beta = rec_db[db_off + 1];
         __syncthreads();
@@ -14248,7 +14421,8 @@ extern "C" __global__ void qwen4_gdn_commit_replay_batch(
 extern "C" __global__ void qwen4_qsa_indexer_update_k_verify(
     const __nv_bfloat16* __restrict__ idx_qk, const __nv_bfloat16* __restrict__ k_ln_w,
     const __nv_bfloat16* __restrict__ idx_tail_in, __nv_bfloat16* __restrict__ idx_tail_hist,
-    __nv_bfloat16* __restrict__ k_comp_cache, const int32_t* __restrict__ start_pos_ptr, int rows,
+    __nv_bfloat16* __restrict__ k_comp_cache, __nv_bfloat16* __restrict__ leaf_k_comp_out,
+    const int32_t* __restrict__ start_pos_ptr, const int32_t* branch_parent_ptr, int rows,
     float eps, float rope_theta) {
     constexpr int kDim = 128;
     const int d = threadIdx.x;
@@ -14257,17 +14431,27 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_verify(
     __shared__ float smem[4];
     __shared__ float rot_buf[64];
     const int start_pos = start_pos_ptr[0];
+    const int bp = (branch_parent_ptr != nullptr) ? branch_parent_ptr[0] : (rows - 2);
+    const bool has_branch = (bp >= 0 && bp < rows - 2);
     const int warp = d >> 5;
     const int lane = d & 31;
 
     __nv_bfloat16 t[4];
+    __nv_bfloat16 t_bp[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         t[i] = idx_tail_in[i * kDim + d];
     }
 
     for (int r = 0; r < rows; ++r) {
-        const int pos = start_pos + r;
+        const bool is_leaf = has_branch && (r == rows - 1);
+        if (is_leaf) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                t[i] = t_bp[i];
+            }
+        }
+        const int pos = is_leaf ? (start_pos + bp + 1) : (start_pos + r);
         const int slot = pos & 3;
         t[slot] = idx_qk[static_cast<uint64_t>(r) * (5 * kDim) + 4 * kDim + d];
         if (slot == 3) {
@@ -14286,9 +14470,19 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_verify(
             const int g = pos >> 2;
             apply_partial_rope_64(rot_buf, g * 4, rope_theta);
             __syncthreads();
-            k_comp_cache[static_cast<uint64_t>(g) * kDim + d] =
-                f32_to_bf16(d < 64 ? rot_buf[d] : kn);
+            const __nv_bfloat16 out_k = f32_to_bf16(d < 64 ? rot_buf[d] : kn);
+            if (is_leaf) {
+                if (leaf_k_comp_out != nullptr) leaf_k_comp_out[d] = out_k;
+            } else {
+                k_comp_cache[static_cast<uint64_t>(g) * kDim + d] = out_k;
+            }
             __syncthreads();
+        }
+        if (has_branch && r == bp) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                t_bp[i] = t[i];
+            }
         }
         __nv_bfloat16* dst = idx_tail_hist + static_cast<uint64_t>(r) * (4 * kDim);
 #pragma unroll
@@ -18561,7 +18755,8 @@ __device__ __forceinline__ void gdn_recurrence_verify_record_u16_impl(
     const __nv_bfloat16* a_in, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, const uint16_t* state_in,
     float* __restrict__ rec_k, float* __restrict__ rec_v, float* __restrict__ rec_db,
-    __nv_bfloat16* __restrict__ core_out, int rows, int num_k_heads, int num_v_heads) {
+    __nv_bfloat16* __restrict__ core_out, const int32_t* branch_parent_ptr, int rows,
+    int num_k_heads, int num_v_heads) {
     constexpr int kHeadDim = 128;
     const int h = static_cast<int>(blockIdx.x) >> 2;
     const int v_tile = static_cast<int>(blockIdx.x) & 3;
@@ -18587,12 +18782,15 @@ __device__ __forceinline__ void gdn_recurrence_verify_record_u16_impl(
     __shared__ float smem_beta[8];
     __shared__ float smem_red_kv[8][32];
     __shared__ float smem_red_out[8][32];
+    __shared__ uint32_t smem_s_bp[128][16];
 
     // Preload read-only per-head parameters before `pdl_wait()`.
     const float neg_a = -expf(a_log[h]);
     const float dt_b = dt_bias[h];
     pdl_wait();
     pdl_trigger();
+    const int bp = (branch_parent_ptr != nullptr) ? branch_parent_ptr[0] : (rows - 2);
+    const bool has_branch = (bp >= 0 && bp < rows - 2);
 
     // Issue all 16 vectorized uint32 state_in loads first so warp-parallel Q/K/V prep overlaps them.
     const uint64_t head_elems = static_cast<uint64_t>(kHeadDim * kHeadDim);
@@ -18734,9 +18932,20 @@ __device__ __forceinline__ void gdn_recurrence_verify_record_u16_impl(
             dst[1] = f32_to_bf16(out_val1);
         }
         if (r + 1 < rows) {
+            const bool save_bp = has_branch && (r == bp);
+            const bool load_bp = has_branch && (r + 1 == rows - 1);
+            if (load_bp) {
 #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                s_reg[j] = unpack_state2<kBf16>(pack_state2<kBf16>(s_reg[j].x, s_reg[j].y));
+                for (int j = 0; j < 16; ++j) {
+                    s_reg[j] = unpack_state2<kBf16>(smem_s_bp[tid][j]);
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const uint32_t packed = pack_state2<kBf16>(s_reg[j].x, s_reg[j].y);
+                    if (save_bp) smem_s_bp[tid][j] = packed;
+                    s_reg[j] = unpack_state2<kBf16>(packed);
+                }
             }
         }
     }
@@ -18746,8 +18955,8 @@ __device__ __forceinline__ void gdn_recurrence_verify_record_u16_impl(
 // Grid: (num_v_heads * 4, num_layers), Block: 128.
 template <bool kBf16>
 __device__ __forceinline__ void gdn_commit_replay_batch_u16_impl(
-    const uint64_t* __restrict__ layer_ptrs, int slot, int conv_elems, int keep, int num_k_heads,
-    int num_v_heads) {
+    const uint64_t* __restrict__ layer_ptrs, int slot, int conv_elems, int keep, int leaf_row,
+    int num_k_heads, int num_v_heads) {
     pdl_trigger();
     constexpr int kHeadDim = 128;
     const int layer = static_cast<int>(blockIdx.y);
@@ -18761,8 +18970,9 @@ __device__ __forceinline__ void gdn_commit_replay_batch_u16_impl(
 
     const int b = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
+    const int conv_slot = (leaf_row >= 0) ? leaf_row : slot;
     if (conv_hist != nullptr && conv_dst != nullptr) {
-        const __nv_bfloat16* conv_src = conv_hist + static_cast<uint64_t>(slot) * conv_elems;
+        const __nv_bfloat16* conv_src = conv_hist + static_cast<uint64_t>(conv_slot) * conv_elems;
         const int vec8 = conv_elems >> 3;
         const int gtid = b * 128 + tid;
         const int stride = static_cast<int>(gridDim.x) * 128;
@@ -18795,11 +19005,13 @@ __device__ __forceinline__ void gdn_commit_replay_batch_u16_impl(
     }
 
     for (int r = 0; r < keep; ++r) {
-        smem_k[tid] = rec_k[(static_cast<uint64_t>(r) * num_k_heads + kh) * kHeadDim + tid];
-        const float* rv = rec_v + (static_cast<uint64_t>(r) * num_v_heads + h) * kHeadDim + v_col0;
+        const int r_idx = (leaf_row >= 0 && r == keep - 1) ? leaf_row : r;
+        smem_k[tid] = rec_k[(static_cast<uint64_t>(r_idx) * num_k_heads + kh) * kHeadDim + tid];
+        const float* rv =
+            rec_v + (static_cast<uint64_t>(r_idx) * num_v_heads + h) * kHeadDim + v_col0;
         const float v_val0 = rv[0];
         const float v_val1 = rv[1];
-        const uint64_t db_off = (static_cast<uint64_t>(r) * num_v_heads + h) * 2;
+        const uint64_t db_off = (static_cast<uint64_t>(r_idx) * num_v_heads + h) * 2;
         const float decay = rec_db[db_off];
         const float beta = rec_db[db_off + 1];
         __syncthreads();
@@ -19273,10 +19485,11 @@ extern "C" __global__ void qwen4_gdn_recurrence_verify_record_fp16(
     const __nv_bfloat16* a_in, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, const uint16_t* state_in,
     float* __restrict__ rec_k, float* __restrict__ rec_v, float* __restrict__ rec_db,
-    __nv_bfloat16* __restrict__ core_out, int rows, int num_k_heads, int num_v_heads) {
+    __nv_bfloat16* __restrict__ core_out, const int32_t* branch_parent_ptr, int rows,
+    int num_k_heads, int num_v_heads) {
     gdn_recurrence_verify_record_u16_impl<false>(conv_qkv, b_in, a_in, a_log, dt_bias, state_in,
-                                                 rec_k, rec_v, rec_db, core_out, rows, num_k_heads,
-                                                 num_v_heads);
+                                                 rec_k, rec_v, rec_db, core_out, branch_parent_ptr,
+                                                 rows, num_k_heads, num_v_heads);
 }
 
 extern "C" __global__ void qwen4_gdn_recurrence_verify_record_bf16(
@@ -19284,24 +19497,25 @@ extern "C" __global__ void qwen4_gdn_recurrence_verify_record_bf16(
     const __nv_bfloat16* a_in, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, const uint16_t* state_in,
     float* __restrict__ rec_k, float* __restrict__ rec_v, float* __restrict__ rec_db,
-    __nv_bfloat16* __restrict__ core_out, int rows, int num_k_heads, int num_v_heads) {
+    __nv_bfloat16* __restrict__ core_out, const int32_t* branch_parent_ptr, int rows,
+    int num_k_heads, int num_v_heads) {
     gdn_recurrence_verify_record_u16_impl<true>(conv_qkv, b_in, a_in, a_log, dt_bias, state_in,
-                                                rec_k, rec_v, rec_db, core_out, rows, num_k_heads,
-                                                num_v_heads);
+                                                rec_k, rec_v, rec_db, core_out, branch_parent_ptr,
+                                                rows, num_k_heads, num_v_heads);
 }
 
 extern "C" __global__ void qwen4_gdn_commit_replay_batch_fp16(
-    const uint64_t* __restrict__ layer_ptrs, int slot, int conv_elems, int keep, int num_k_heads,
-    int num_v_heads) {
-    gdn_commit_replay_batch_u16_impl<false>(layer_ptrs, slot, conv_elems, keep, num_k_heads,
-                                            num_v_heads);
+    const uint64_t* __restrict__ layer_ptrs, int slot, int conv_elems, int keep, int leaf_row,
+    int num_k_heads, int num_v_heads) {
+    gdn_commit_replay_batch_u16_impl<false>(layer_ptrs, slot, conv_elems, keep, leaf_row,
+                                            num_k_heads, num_v_heads);
 }
 
 extern "C" __global__ void qwen4_gdn_commit_replay_batch_bf16(
-    const uint64_t* __restrict__ layer_ptrs, int slot, int conv_elems, int keep, int num_k_heads,
-    int num_v_heads) {
-    gdn_commit_replay_batch_u16_impl<true>(layer_ptrs, slot, conv_elems, keep, num_k_heads,
-                                           num_v_heads);
+    const uint64_t* __restrict__ layer_ptrs, int slot, int conv_elems, int keep, int leaf_row,
+    int num_k_heads, int num_v_heads) {
+    gdn_commit_replay_batch_u16_impl<true>(layer_ptrs, slot, conv_elems, keep, leaf_row,
+                                           num_k_heads, num_v_heads);
 }
 
 extern "C" __global__ void qwen4_gdn_recurrence_batch_fp16(

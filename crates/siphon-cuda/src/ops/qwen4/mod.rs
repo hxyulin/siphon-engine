@@ -1530,6 +1530,7 @@ impl Qwen4Ops {
                     .arg(&eos_id)
                     .launch(vec_cfg)?;
             } else {
+                let null_ptr = 0u64;
                 stream
                     .launch_builder(&self.ple_gather_fp8)
                     .arg(&ple_table)
@@ -1540,6 +1541,7 @@ impl Qwen4Ops {
                     .arg(head_vocab_sizes)
                     .arg(head_offsets)
                     .arg(&mut out)
+                    .arg(&null_ptr)
                     .arg(&rows_i)
                     .arg(&hpn_i)
                     .arg(&phd_i)
@@ -2065,6 +2067,7 @@ impl Qwen4Ops {
         k_cache: &mut CudaSlice<bf16>,
         v_cache: &mut CudaSlice<bf16>,
         start_pos_ptr: &CudaSlice<i32>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
         rows: usize,
         num_q_heads: usize,
         num_kv_heads: usize,
@@ -2088,6 +2091,7 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let nq_i = i32::try_from(num_q_heads)?;
         let nkv_i = i32::try_from(num_kv_heads)?;
+        let bp_addr = branch_parent_ptr.map_or(0u64, |b| b.device_ptr(stream).0);
         // SAFETY: KV caches are sized for capacity >= pos + rows.
         unsafe {
             stream
@@ -2102,6 +2106,7 @@ impl Qwen4Ops {
                 .arg(k_cache)
                 .arg(v_cache)
                 .arg(start_pos_ptr)
+                .arg(&bp_addr)
                 .arg(&rows_i)
                 .arg(&nq_i)
                 .arg(&nkv_i)
@@ -2405,6 +2410,7 @@ impl Qwen4Ops {
         v_quant: &mut CudaSlice<u8>,
         v_scales: &mut CudaSlice<bf16>,
         start_pos_ptr: &CudaSlice<i32>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
         rows: usize,
         num_q_heads: usize,
         num_kv_heads: usize,
@@ -2456,8 +2462,15 @@ impl Qwen4Ops {
                 .ptr_mut(k_scales, stream)
                 .ptr_mut(v_quant, stream)
                 .ptr_mut(v_scales, stream)
-                .ptr(start_pos_ptr, stream)
-                .i32(rows_i)
+                .ptr(start_pos_ptr, stream);
+            if rows <= 16 {
+                if let Some(bp) = branch_parent_ptr {
+                    args.ptr(bp, stream);
+                } else {
+                    args.u64(0u64);
+                }
+            }
+            args.i32(rows_i)
                 .i32(nq_i)
                 .i32(nkv_i)
                 .f32(eps)
@@ -2800,6 +2813,7 @@ impl Qwen4Ops {
         split: &mut QsaSplitScratch,
         attn_out: &mut impl DeviceOut<bf16>,
         start_pos_ptr: &CudaSlice<i32>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
         rows: usize,
         num_q_heads: usize,
         num_kv_heads: usize,
@@ -2838,7 +2852,13 @@ impl Qwen4Ops {
                 .ptr_mut(&mut split.part_m, stream)
                 .ptr_mut(&mut split.part_l, stream)
                 .ptr_mut(&mut split.part_o, stream)
-                .ptr(start_pos_ptr, stream)
+                .ptr(start_pos_ptr, stream);
+            if let Some(bp) = branch_parent_ptr {
+                split_args.ptr(bp, stream);
+            } else {
+                split_args.u64(null_ptr);
+            }
+            split_args
                 .i32(zero_off_i)
                 .i32(rows_i)
                 .i32(nq_i)
@@ -3070,6 +3090,7 @@ impl Qwen4Ops {
                     && num_q_heads == stage.split.num_q_heads
                     && num_q_heads == num_kv_heads * 8
                 {
+                    let null_ptr = 0u64;
                     stream
                         .launch_builder(&self.qsa_attention_fp8_split_gqa8)
                         .arg(&q_slice)
@@ -3084,6 +3105,7 @@ impl Qwen4Ops {
                         .arg(&mut stage.split.part_l)
                         .arg(&mut stage.split.part_o)
                         .arg(start_pos_ptr)
+                        .arg(&null_ptr)
                         .arg(&row_off_i)
                         .arg(&tile_i)
                         .arg(&nq_i)
@@ -4468,9 +4490,12 @@ impl Qwen4Ops {
         x: &impl DeviceIn<bf16>,
         partial_vals: &mut CudaSlice<f32>,
         partial_idxs: &mut CudaSlice<i32>,
+        partial_vals2: &mut CudaSlice<f32>,
+        partial_idxs2: &mut CudaSlice<i32>,
         partial_sum_exp: &mut CudaSlice<f32>,
         out_id: &mut impl DeviceOut<u32>,
         out_conf: &mut CudaSlice<f32>,
+        out_meta: &mut CudaSlice<u32>,
         vocab: usize,
         shortlist: Option<(usize, usize)>,
     ) -> anyhow::Result<()> {
@@ -4487,7 +4512,10 @@ impl Qwen4Ops {
         ensure!(
             partial_vals.len() >= tiles
                 && partial_idxs.len() >= tiles
+                && partial_vals2.len() >= tiles
+                && partial_idxs2.len() >= tiles
                 && partial_sum_exp.len() >= tiles
+                && out_meta.len() >= 4
         );
 
         let mut head_args = KernelArgs::default();
@@ -4498,6 +4526,8 @@ impl Qwen4Ops {
             .ptr(&x, stream)
             .ptr_mut(&mut *partial_vals, stream)
             .ptr_mut(&mut *partial_idxs, stream)
+            .ptr_mut(&mut *partial_vals2, stream)
+            .ptr_mut(&mut *partial_idxs2, stream)
             .ptr_mut(&mut *partial_sum_exp, stream)
             .i32(i32::try_from(vocab)?)
             .i32(i32::try_from(head_limit)?)
@@ -4516,9 +4546,12 @@ impl Qwen4Ops {
         red_args
             .ptr(&*partial_vals, stream)
             .ptr(&*partial_idxs, stream)
+            .ptr(&*partial_vals2, stream)
+            .ptr(&*partial_idxs2, stream)
             .ptr(&*partial_sum_exp, stream)
             .ptr_mut(&mut out_id, stream)
             .ptr_mut(out_conf, stream)
+            .ptr_mut(out_meta, stream)
             .i32(i32::try_from(tiles)?);
         let red_cfg = LaunchConfig {
             grid_dim: (1, 1, 1),
@@ -4807,9 +4840,12 @@ impl Qwen4Ops {
         x: &impl DeviceIn<bf16>,
         partial_vals: &mut CudaSlice<f32>,
         partial_idxs: &mut CudaSlice<i32>,
+        partial_vals2: &mut CudaSlice<f32>,
+        partial_idxs2: &mut CudaSlice<i32>,
         partial_sum_exp: &mut CudaSlice<f32>,
         out_id: &mut impl DeviceOut<u32>,
         out_conf: &mut CudaSlice<f32>,
+        out_meta: &mut CudaSlice<u32>,
         num_clusters: usize,
         budget_tiles: usize,
         vocab: usize,
@@ -4826,7 +4862,10 @@ impl Qwen4Ops {
                 && active_tiles.len() >= budget_tiles
                 && partial_vals.len() >= budget_tiles
                 && partial_idxs.len() >= budget_tiles
+                && partial_vals2.len() >= budget_tiles
+                && partial_idxs2.len() >= budget_tiles
                 && partial_sum_exp.len() >= budget_tiles
+                && out_meta.len() >= 4
         );
 
         // 1. Score all `num_clusters` centroids (`[C, 2048]` FP8, ~2.3 MiB L2-resident).
@@ -4870,6 +4909,8 @@ impl Qwen4Ops {
             .ptr(vocab_id_perm, stream)
             .ptr_mut(&mut *partial_vals, stream)
             .ptr_mut(&mut *partial_idxs, stream)
+            .ptr_mut(&mut *partial_vals2, stream)
+            .ptr_mut(&mut *partial_idxs2, stream)
             .ptr_mut(&mut *partial_sum_exp, stream)
             .i32(i32::try_from(vocab)?);
         let head_cfg = LaunchConfig {
@@ -4882,14 +4923,17 @@ impl Qwen4Ops {
             head_args.launch_pdl(stream, &self.lm_head_nvfp4_flashhead_argmax_1row, head_cfg)?;
         }
 
-        // 4. Reduce `budget_tiles` partials into `(out_id[0], out_conf[0])`.
+        // 4. Reduce `budget_tiles` partials into top-1 & top-2 `(id, conf)` + 16-byte packed meta.
         let mut red_args = KernelArgs::default();
         red_args
             .ptr(&*partial_vals, stream)
             .ptr(&*partial_idxs, stream)
+            .ptr(&*partial_vals2, stream)
+            .ptr(&*partial_idxs2, stream)
             .ptr(&*partial_sum_exp, stream)
             .ptr_mut(&mut out_id, stream)
             .ptr_mut(out_conf, stream)
+            .ptr_mut(out_meta, stream)
             .i32(i32::try_from(budget_tiles)?);
         let red_cfg = LaunchConfig {
             grid_dim: (1, 1, 1),
@@ -5062,6 +5106,8 @@ impl Qwen4Ops {
             .ptr_mut(&mut *partial_vals, stream)
             .ptr_mut(&mut *partial_idxs, stream)
             .u64(null_ptr)
+            .u64(null_ptr)
+            .u64(null_ptr)
             .i32(vocab_i)
             .i32(vocab_i)
             .i32(vocab_i);
@@ -5224,6 +5270,7 @@ impl Qwen4Ops {
         head_vocab_sizes: &CudaSlice<i64>,
         head_offsets: &CudaSlice<i64>,
         out: &mut impl DeviceOut<bf16>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
         rows: usize,
         heads_per_ngram: usize,
         ple_head_dim: usize,
@@ -5236,6 +5283,7 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let hpn_i = i32::try_from(heads_per_ngram)?;
         let phd_i = i32::try_from(ple_head_dim)?;
+        let bp_addr = branch_parent_ptr.map_or(0u64, |b| b.device_ptr(stream).0);
         // SAFETY: UVA host-mapped table and device buffers are valid for `stream`.
         unsafe {
             stream
@@ -5248,6 +5296,7 @@ impl Qwen4Ops {
                 .arg(head_vocab_sizes)
                 .arg(head_offsets)
                 .arg(&mut out)
+                .arg(&bp_addr)
                 .arg(&rows_i)
                 .arg(&hpn_i)
                 .arg(&phd_i)
@@ -5275,6 +5324,7 @@ impl Qwen4Ops {
         weight: &CudaSlice<bf16>,
         conv_in: &CudaSlice<bf16>,
         conv_hist: &mut CudaSlice<bf16>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
         rows: usize,
         channels: usize,
     ) -> anyhow::Result<()> {
@@ -5283,6 +5333,7 @@ impl Qwen4Ops {
         let x_normed = x_normed.view();
         let rows_i = i32::try_from(rows)?;
         let ch_i = i32::try_from(channels)?;
+        let bp_addr = branch_parent_ptr.map_or(0u64, |b| b.device_ptr(stream).0);
         // SAFETY: buffer shapes validated by model allocation.
         unsafe {
             stream
@@ -5293,6 +5344,7 @@ impl Qwen4Ops {
                 .arg(weight)
                 .arg(conv_in)
                 .arg(conv_hist)
+                .arg(&bp_addr)
                 .arg(&rows_i)
                 .arg(&ch_i)
                 .launch(LaunchConfig {
@@ -5317,6 +5369,7 @@ impl Qwen4Ops {
         conv_in: &CudaSlice<bf16>,
         conv_hist: &mut CudaSlice<bf16>,
         out: &mut impl DeviceOut<bf16>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
         rows: usize,
         channels: usize,
     ) -> anyhow::Result<()> {
@@ -5329,9 +5382,13 @@ impl Qwen4Ops {
             .ptr(weight, stream)
             .ptr(conv_in, stream)
             .ptr_mut(conv_hist, stream)
-            .ptr_mut(&mut out, stream)
-            .i32(rows_i)
-            .i32(ch_i);
+            .ptr_mut(&mut out, stream);
+        if let Some(bp) = branch_parent_ptr {
+            args.ptr(bp, stream);
+        } else {
+            args.u64(0u64);
+        }
+        args.i32(rows_i).i32(ch_i);
         let cfg = LaunchConfig {
             grid_dim: (u32::try_from(channels.div_ceil(BLOCK_256 as usize))?, 1, 1),
             block_dim: (BLOCK_256, 1, 1),
@@ -5419,6 +5476,7 @@ impl Qwen4Ops {
         rec_v: &mut CudaSlice<f32>,
         rec_db: &mut CudaSlice<f32>,
         core_out: &mut impl DeviceOut<bf16>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
         rows: usize,
         key_heads: usize,
         value_heads: usize,
@@ -5430,6 +5488,7 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let key_heads_i = i32::try_from(key_heads)?;
         let value_heads_i = i32::try_from(value_heads)?;
+        let bp_addr = branch_parent_ptr.map_or(0u64, |b| b.device_ptr(stream).0);
         // SAFETY: buffer shapes validated by model allocation.
         unsafe {
             stream
@@ -5444,6 +5503,7 @@ impl Qwen4Ops {
                 .arg(rec_v)
                 .arg(rec_db)
                 .arg(&mut core_out)
+                .arg(&bp_addr)
                 .arg(&rows_i)
                 .arg(&key_heads_i)
                 .arg(&value_heads_i)
@@ -5525,6 +5585,7 @@ impl Qwen4Ops {
         slot: usize,
         conv_elems: usize,
         keep: usize,
+        leaf_row: Option<usize>,
         key_heads: usize,
         value_heads: usize,
     ) -> anyhow::Result<()> {
@@ -5535,6 +5596,10 @@ impl Qwen4Ops {
         let slot_i = i32::try_from(slot)?;
         let conv_i = i32::try_from(conv_elems)?;
         let keep_i = i32::try_from(keep)?;
+        let leaf_i = match leaf_row {
+            Some(r) => i32::try_from(r)?,
+            None => -1,
+        };
         let key_heads_i = i32::try_from(key_heads)?;
         let value_heads_i = i32::try_from(value_heads)?;
         // SAFETY: `layer_ptrs` device addresses validated when constructed from live layer states.
@@ -5545,6 +5610,7 @@ impl Qwen4Ops {
                 .arg(&slot_i)
                 .arg(&conv_i)
                 .arg(&keep_i)
+                .arg(&leaf_i)
                 .arg(&key_heads_i)
                 .arg(&value_heads_i)
                 .launch(LaunchConfig {
@@ -5842,9 +5908,11 @@ impl Qwen4Ops {
         idx_tail_in: &CudaSlice<bf16>,
         idx_tail_hist: &mut CudaSlice<bf16>,
         k_comp_cache: &mut CudaSlice<bf16>,
+        leaf_k_comp_out: Option<&mut CudaSlice<bf16>>,
         selected_groups: &mut CudaSlice<i32>,
         score_scratch: &mut CudaSlice<f32>,
         start_pos_dev: &CudaSlice<i32>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
         rows: usize,
         group_budget: usize,
         max_groups: usize,
@@ -5854,6 +5922,8 @@ impl Qwen4Ops {
     ) -> anyhow::Result<()> {
         let idx_qk = idx_qk.view();
         let rows_i = i32::try_from(rows)?;
+        let leaf_k_addr = leaf_k_comp_out.map_or(0u64, |b| b.device_ptr_mut(stream).0);
+        let bp_addr = branch_parent_ptr.map_or(0u64, |b| b.device_ptr(stream).0);
         // SAFETY: shapes validated by model allocation.
         unsafe {
             stream
@@ -5877,7 +5947,9 @@ impl Qwen4Ops {
                 .arg(idx_tail_in)
                 .arg(idx_tail_hist)
                 .arg(&mut *k_comp_cache)
+                .arg(&leaf_k_addr)
                 .arg(start_pos_dev)
+                .arg(&bp_addr)
                 .arg(&rows_i)
                 .arg(&eps)
                 .arg(&rope_theta)
@@ -5930,6 +6002,7 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let hpn_i = i32::try_from(heads_per_ngram)?;
         let phd_i = i32::try_from(ple_head_dim)?;
+        let null_ptr = 0u64;
         // SAFETY: UVA host-mapped table and device buffers are valid for `stream`.
         unsafe {
             stream
@@ -5941,6 +6014,7 @@ impl Qwen4Ops {
                 .arg(head_vocab_sizes)
                 .arg(head_offsets)
                 .arg(&mut out)
+                .arg(&null_ptr)
                 .arg(&rows_i)
                 .arg(&hpn_i)
                 .arg(&phd_i)
@@ -5979,6 +6053,7 @@ impl Qwen4Ops {
         head_vocab_sizes: &CudaSlice<i64>,
         head_offsets: &CudaSlice<i64>,
         out: &mut impl DeviceOut<bf16>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
         rows: usize,
         heads_per_ngram: usize,
         ple_head_dim: usize,
@@ -5991,6 +6066,7 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let hpn_i = i32::try_from(heads_per_ngram)?;
         let phd_i = i32::try_from(ple_head_dim)?;
+        let bp_addr = branch_parent_ptr.map_or(0u64, |b| b.device_ptr(stream).0);
         // SAFETY: UVA host-mapped table and device buffers are valid for `stream`.
         unsafe {
             stream
@@ -6002,6 +6078,7 @@ impl Qwen4Ops {
                 .arg(head_vocab_sizes)
                 .arg(head_offsets)
                 .arg(&mut out)
+                .arg(&bp_addr)
                 .arg(&rows_i)
                 .arg(&hpn_i)
                 .arg(&phd_i)
@@ -9098,6 +9175,7 @@ impl Qwen4Ops {
         rec_v: &mut CudaSlice<f32>,
         rec_db: &mut CudaSlice<f32>,
         core_out: &mut impl DeviceOut<bf16>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
         rows: usize,
         key_heads: usize,
         value_heads: usize,
@@ -9129,10 +9207,13 @@ impl Qwen4Ops {
             .ptr_mut(rec_k, stream)
             .ptr_mut(rec_v, stream)
             .ptr_mut(rec_db, stream)
-            .ptr_mut(&mut core_out, stream)
-            .i32(rows_i)
-            .i32(key_heads_i)
-            .i32(value_heads_i);
+            .ptr_mut(&mut core_out, stream);
+        if let Some(bp) = branch_parent_ptr {
+            args.ptr(bp, stream);
+        } else {
+            args.u64(0u64);
+        }
+        args.i32(rows_i).i32(key_heads_i).i32(value_heads_i);
         let cfg = LaunchConfig {
             grid_dim: (u32::try_from(value_heads * 4)?, 1, 1),
             block_dim: (BLOCK_128, 1, 1),
@@ -9163,6 +9244,7 @@ impl Qwen4Ops {
         slot: usize,
         conv_elems: usize,
         keep: usize,
+        leaf_row: Option<usize>,
         key_heads: usize,
         value_heads: usize,
         is_bf16: bool,
@@ -9174,6 +9256,10 @@ impl Qwen4Ops {
         let slot_i = i32::try_from(slot)?;
         let conv_i = i32::try_from(conv_elems)?;
         let keep_i = i32::try_from(keep)?;
+        let leaf_i = match leaf_row {
+            Some(r) => i32::try_from(r)?,
+            None => -1,
+        };
         let key_heads_i = i32::try_from(key_heads)?;
         let value_heads_i = i32::try_from(value_heads)?;
         let func = if is_bf16 {
@@ -9189,6 +9275,7 @@ impl Qwen4Ops {
                 .arg(&slot_i)
                 .arg(&conv_i)
                 .arg(&keep_i)
+                .arg(&leaf_i)
                 .arg(&key_heads_i)
                 .arg(&value_heads_i)
                 .launch(LaunchConfig {
