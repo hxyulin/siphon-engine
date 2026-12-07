@@ -12,13 +12,13 @@ use std::{
 
 use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
 use clap_complete::{Generator as _, Shell};
-use siphon::{Checkpoint, TextConfig};
+use siphon::{Checkpoint, ModelConfig};
 
 fn command() -> Command {
     Command::new("siphon")
         .bin_name("siphon")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("Serve, plan, and inspect Inkling 2 Mini model checkpoints")
+        .about("Serve, plan, and inspect LLM checkpoints")
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommands([
@@ -113,17 +113,8 @@ enum Listing {
 }
 
 fn inspect(dir: &Path, listing: Listing) -> anyhow::Result<()> {
-    let config = TextConfig::load(dir)?;
-    println!(
-        "hidden {} | layers {} ({} visits per token) | experts {} top-{} width {} | vocab {}",
-        config.hidden_size,
-        config.num_hidden_layers,
-        config.layer_visits(),
-        config.n_routed_experts,
-        config.num_experts_per_tok,
-        config.intermediate_size,
-        config.vocab_size,
-    );
+    let config = ModelConfig::load(dir)?;
+    println!("{}", config.summary_line());
 
     let checkpoint = Checkpoint::open(dir)?;
     let mut total = 0;

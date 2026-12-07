@@ -1,7 +1,8 @@
-//! Generated Inkling ids to OpenAI message parts.
+//! Generated token ids to OpenAI message parts across supported chat protocols
+//! (Inkling 2, ChatML / Qwen 3 & 4, and Llama 3 Instruct).
 //!
-//! The model writes blocks, each opened by `<|message_model|>`, an optional name, and a
-//! content-kind token, and closed by `<|end_message|>`:
+//! For Inkling, the model writes blocks opened by `<|message_model|>`, an optional name,
+//! and a content-kind token, and closed by `<|end_message|>`:
 //!
 //! ```text
 //! <|message_model|><|content_thinking|>reasoning<|end_message|>
@@ -10,11 +11,11 @@
 //! ```
 //!
 //! Every marker is one special token, so the parser switches state on ids and decodes
-//! only the text between them. This follows vLLM's Inkling parser.
+//! only the text between them.
 
 use serde_json::Value;
 
-use crate::serve::chat::{Ending, Qwen4Special, Special, Vocab};
+use crate::serve::chat::{ChatMlSpecial, ChatProtocol, Ending, Llama3Special, Special, Vocab};
 
 /// One tool call the model made.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,8 +100,7 @@ enum Scan {
 /// Parses one generation, fed a few ids at a time.
 #[derive(Clone)]
 pub struct Parser {
-    special: Special,
-    qwen4: Option<Qwen4Special>,
+    protocol: ChatProtocol,
     state: State,
     header: Vec<u32>,
     tool: Vec<u32>,
@@ -121,24 +121,39 @@ pub struct Parser {
 impl Parser {
     /// A parser for ids generated after a prompt that ends as `ending` says.
     pub fn new(vocab: &Vocab, ending: &Ending<'_>) -> Self {
-        let (state, tool_name) = if vocab.qwen4.is_some() {
-            match ending {
-                Ending::Generate | Ending::Bare => (State::Thinking, Vec::new()),
-                Ending::Answer | Ending::Continue => (State::Text, Vec::new()),
-                Ending::AnyCall => (State::Tool, Vec::new()),
-                Ending::Call(name) => (State::Tool, vocab.encode(name)),
-            }
-        } else {
-            match ending {
+        let (state, tool_name) = match vocab.protocol {
+            ChatProtocol::Inkling(_) => match ending {
                 Ending::Generate | Ending::Answer | Ending::Bare => (State::Header, Vec::new()),
                 Ending::AnyCall => (State::Tool, Vec::new()),
                 Ending::Continue => (State::Text, Vec::new()),
                 Ending::Call(name) => (State::Tool, vocab.encode(name)),
+            },
+            ChatProtocol::ChatMl(c) => {
+                let starts_thinking = c.think_start.is_some();
+                match ending {
+                    Ending::Generate | Ending::Bare => (
+                        if starts_thinking {
+                            State::Thinking
+                        } else {
+                            State::Text
+                        },
+                        Vec::new(),
+                    ),
+                    Ending::Answer | Ending::Continue => (State::Text, Vec::new()),
+                    Ending::AnyCall => (State::Tool, Vec::new()),
+                    Ending::Call(name) => (State::Tool, vocab.encode(name)),
+                }
             }
+            ChatProtocol::Llama3(_) => match ending {
+                Ending::Generate | Ending::Answer | Ending::Bare | Ending::Continue => {
+                    (State::Text, Vec::new())
+                }
+                Ending::AnyCall => (State::Tool, Vec::new()),
+                Ending::Call(name) => (State::Tool, vocab.encode(name)),
+            },
         };
         Self {
-            special: vocab.special,
-            qwen4: vocab.qwen4,
+            protocol: vocab.protocol,
             state,
             header: Vec::new(),
             tool: Vec::new(),
@@ -170,11 +185,14 @@ impl Parser {
 
     /// Parses `ids`, appending directly into `delta` to avoid per-token allocations.
     pub fn push_into(&mut self, vocab: &Vocab, ids: &[u32], delta: &mut Delta) {
-        if let Some(q) = self.qwen4 {
-            self.push_qwen4(q, vocab, ids, delta);
-            return;
+        match self.protocol {
+            ChatProtocol::Inkling(s) => self.push_inkling(s, vocab, ids, delta),
+            ChatProtocol::ChatMl(c) => self.push_chatml(c, vocab, ids, delta),
+            ChatProtocol::Llama3(l) => self.push_llama3(l, vocab, ids, delta),
         }
-        let s = self.special;
+    }
+
+    fn push_inkling(&mut self, s: Special, vocab: &Vocab, ids: &[u32], delta: &mut Delta) {
         for &id in ids {
             if id == s.message_model {
                 self.end_tool(vocab, delta);
@@ -221,24 +239,49 @@ impl Parser {
         }
     }
 
-    /// Parses Qwen 4 `<think>` / `<tool_call>` / `<|im_end|>` token streams.
-    fn push_qwen4(&mut self, q: Qwen4Special, vocab: &Vocab, ids: &[u32], delta: &mut Delta) {
+    /// Parses ChatML (`<|im_end|>`, optional `<think>` / `<tool_call>`) token streams.
+    fn push_chatml(&mut self, q: ChatMlSpecial, vocab: &Vocab, ids: &[u32], delta: &mut Delta) {
         for &id in ids {
-            if id == q.think_start {
+            if q.think_start == Some(id) {
                 self.end_tool(vocab, delta);
                 self.state = State::Thinking;
-            } else if id == q.think_end {
+            } else if q.think_end == Some(id) {
                 self.end_tool(vocab, delta);
                 self.state = State::Text;
-            } else if id == q.tool_call_start {
+            } else if q.tool_call_start == Some(id) {
                 self.end_tool(vocab, delta);
                 self.state = State::Tool;
                 self.tool_name.clear();
-            } else if id == q.tool_call_end || id == q.im_end || id == q.endoftext {
+            } else if q.tool_call_end == Some(id) || id == q.im_end || q.endoftext == Some(id) {
                 self.end_tool(vocab, delta);
                 self.state = State::Text;
             } else if vocab.is_special(id) {
                 // Other special markers carry no text.
+            } else {
+                match self.state {
+                    State::Header | State::Text => {
+                        self.content.push_into(vocab, id, &mut delta.content);
+                    }
+                    State::Thinking => {
+                        self.reasoning_tokens += 1;
+                        self.reasoning.push_into(vocab, id, &mut delta.reasoning);
+                    }
+                    State::Tool => {
+                        self.tool.push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Parses Llama 3 Instruct (`<|eot_id|>`, `<|end_of_text|>`) token streams.
+    fn push_llama3(&mut self, l: Llama3Special, vocab: &Vocab, ids: &[u32], delta: &mut Delta) {
+        for &id in ids {
+            if id == l.eot_id || l.end_of_text == Some(id) {
+                self.end_tool(vocab, delta);
+                self.state = State::Text;
+            } else if vocab.is_special(id) {
+                // Header / control markers carry no text.
             } else {
                 match self.state {
                     State::Header | State::Text => {
@@ -873,8 +916,10 @@ mod tests {
         });
         let tok = Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
         let vocab = Vocab::from_tokenizer(tok).expect("load synthetic Qwen4 vocab");
-        let q = vocab.qwen4.expect("detected Qwen4 protocol");
-        assert_eq!(vocab.stop_ids(), vec![q.im_end, q.endoftext]);
+        let ChatProtocol::ChatMl(q) = vocab.protocol else {
+            panic!("expected ChatML protocol, got {:?}", vocab.protocol);
+        };
+        assert_eq!(vocab.stop_ids(), vec![q.im_end, q.endoftext.unwrap()]);
 
         let rendered = vocab
             .render_to(
@@ -885,17 +930,17 @@ mod tests {
             )
             .expect("render Qwen4 prompt");
         assert_eq!(rendered.first().copied(), Some(q.im_start));
-        assert_eq!(rendered.last().copied(), Some(q.think_start));
+        assert_eq!(rendered.last().copied(), q.think_start);
 
         // Parse thinking -> answer -> tool_call -> im_end.
         let mut parser = Parser::new(&vocab, &Ending::Generate);
         let mut seq = Vec::new();
         seq.extend(vocab.encode("thinking"));
-        seq.push(q.think_end);
+        seq.push(q.think_end.unwrap());
         seq.extend(vocab.encode("answer"));
-        seq.push(q.tool_call_start);
+        seq.push(q.tool_call_start.unwrap());
         seq.extend(vocab.encode(r#"{"name":"get_weather","arguments":{"city":"Paris"}}"#));
-        seq.push(q.tool_call_end);
+        seq.push(q.tool_call_end.unwrap());
         seq.push(q.im_end);
 
         let mut delta = Delta::default();
@@ -906,5 +951,96 @@ mod tests {
         assert_eq!(delta.tool_calls.len(), 1);
         assert_eq!(delta.tool_calls[0].name, "get_weather");
         assert_eq!(delta.tool_calls[0].arguments, r#"{"city":"Paris"}"#);
+    }
+
+    #[test]
+    fn plain_chatml_without_think_and_llama3_roundtrip() {
+        use serde_json::json;
+        use tokenizers::Tokenizer;
+
+        // 1. Plain ChatML (e.g. Qwen 2.5 Instruct without <think> or <tool_call> tokens).
+        let chatml_json = json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 10, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 11, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 12, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "<unk>",
+                "vocab": {"<unk>": 0, "user": 1, "assistant": 2, "Hi": 3, "Hello": 4}
+            }
+        });
+        let vocab = Vocab::from_tokenizer(
+            Tokenizer::from_bytes(chatml_json.to_string().as_bytes()).unwrap(),
+        )
+        .expect("load plain ChatML vocab");
+        let ChatProtocol::ChatMl(c) = vocab.protocol else {
+            panic!("expected ChatML protocol");
+        };
+        assert!(c.think_start.is_none());
+        let rendered = vocab
+            .render_to(
+                &[json!({"role": "user", "content": "Hi"})],
+                &[],
+                0.9,
+                &Ending::Generate,
+            )
+            .expect("render plain ChatML prompt");
+        assert_eq!(rendered.first().copied(), Some(c.im_start));
+        let mut parser = Parser::new(&vocab, &Ending::Generate);
+        let mut seq = vocab.encode("Hello");
+        seq.push(c.im_end);
+        let mut delta = Delta::default();
+        parser.push_into(&vocab, &seq, &mut delta);
+        parser.finish_into(&vocab, &mut delta);
+        assert_eq!(delta.reasoning, "");
+        assert_eq!(delta.content, "Hello");
+
+        // 2. Llama 3 Instruct protocol.
+        let llama3_json = json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 10, "content": "<|begin_of_text|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 11, "content": "<|end_of_text|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 12, "content": "<|start_header_id|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 13, "content": "<|end_header_id|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 14, "content": "<|eot_id|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "<unk>",
+                "vocab": {"<unk>": 0, "user": 1, "assistant": 2, "Hi": 3, "Hello": 4}
+            }
+        });
+        let vocab = Vocab::from_tokenizer(
+            Tokenizer::from_bytes(llama3_json.to_string().as_bytes()).unwrap(),
+        )
+        .expect("load Llama 3 vocab");
+        let ChatProtocol::Llama3(l) = vocab.protocol else {
+            panic!("expected Llama3 protocol");
+        };
+        assert_eq!(vocab.stop_ids(), vec![l.eot_id, l.end_of_text.unwrap()]);
+        assert_eq!(vocab.end_turn_id(), l.eot_id);
+        let rendered = vocab
+            .render_to(
+                &[json!({"role": "user", "content": "Hi"})],
+                &[],
+                0.9,
+                &Ending::Generate,
+            )
+            .expect("render Llama 3 prompt");
+        assert_eq!(rendered.first().copied(), Some(l.begin_of_text));
+        assert_eq!(rendered.last().copied(), Some(l.end_header_id));
+        let mut parser = Parser::new(&vocab, &Ending::Generate);
+        let mut seq = vocab.encode("Hello");
+        seq.push(l.eot_id);
+        let mut delta = Delta::default();
+        parser.push_into(&vocab, &seq, &mut delta);
+        parser.finish_into(&vocab, &mut delta);
+        assert_eq!(delta.content, "Hello");
     }
 }

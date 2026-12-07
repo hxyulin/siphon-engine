@@ -26,7 +26,7 @@ pub(in crate::serve) fn start(
     let (jobs, queue) = sync_channel(queue_len.checked_add(1).context("queue is too large")?);
     let python = env::var_os("SIPHON_MLX_PYTHON").unwrap_or_else(|| "python3".into());
     let mut model = Model::load(&options.model_dir, python).context(
-        "loading MLX model (set SIPHON_MLX_PYTHON to a Python executable with Inkling 2 MLX-LM support)",
+        "loading MLX model (set SIPHON_MLX_PYTHON to a Python executable with MLX-LM support)",
     )?;
     let max_context = options
         .capacity

@@ -31,7 +31,7 @@ use ratatui::{
 };
 
 use siphon::{
-    KvFormat, VisionFormat, WeightFormat,
+    Checkpoint, KvFormat, ModelConfig, Qwen4Config, VisionFormat, WeightFormat,
     memory::{self, VisionInputs},
 };
 
@@ -178,6 +178,15 @@ pub fn command() -> Command {
 /// Returns an error if loading the checkpoint, planning its memory, or displaying the plan fails.
 pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     let args = Args::from_arg_matches_mut(&mut matches)?;
+    let model_config = ModelConfig::load(&args.model)?;
+    if !model_config.capabilities().plan {
+        ensure!(
+            !args.interactive,
+            "--interactive planning is only supported for inkling2 checkpoints; omit --interactive for a {} summary",
+            model_config.arch()
+        );
+        return print_arch_summary(&args, &model_config);
+    }
     ensure!(
         !args.interactive || (io::stdin().is_terminal() && io::stdout().is_terminal()),
         "--interactive requires a terminal for both input and output"
@@ -216,6 +225,90 @@ pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
         writeln!(io::stdout().lock(), "{}", serve_command(&args, &app)?)?;
     }
     Ok(())
+}
+
+fn print_arch_summary(args: &Args, model_config: &ModelConfig) -> anyhow::Result<()> {
+    let device = Device::detect(args.free)?;
+    let checkpoint = Checkpoint::open(&args.model)?;
+    let total_bytes: usize = checkpoint.tensors().map(|(_, t)| t.byte_len()).sum();
+    let host_bytes: usize = checkpoint
+        .tensors()
+        .filter(|(name, _)| {
+            name.contains("embed_tokens")
+                || name.contains("ngram_embedding")
+                || name.contains("visual.")
+        })
+        .map(|(_, t)| t.byte_len())
+        .sum();
+    let gpu_ckpt_bytes = total_bytes.saturating_sub(host_bytes);
+    let margin = args.margin.unwrap_or(memory::DEFAULT_MARGIN);
+    let budget = args
+        .memory
+        .map_or(device.free, |limit| limit.saturating_sub(device.context))
+        .saturating_sub(margin);
+
+    let mut out = io::stdout().lock();
+    writeln!(out, "{}", model_config.summary_line())?;
+    writeln!(
+        out,
+        "device: {} | usable VRAM budget: {} GiB (total {} GiB)",
+        device.name,
+        memory::gib(budget),
+        memory::gib(device.total),
+    )?;
+    writeln!(
+        out,
+        "checkpoint: {} GiB total ({} GiB GPU-resident, {} GiB host-mapped/vision)",
+        memory::gib(total_bytes),
+        memory::gib(gpu_ckpt_bytes),
+        memory::gib(host_bytes),
+    )?;
+
+    if let ModelConfig::Qwen4Moe(cfg) = model_config {
+        write_qwen4_plan_summary(&mut out, args, cfg, gpu_ckpt_bytes, budget)?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "per-position KV byte count fits well within f64 mantissa"
+)]
+fn write_qwen4_plan_summary(
+    out: &mut impl io::Write,
+    args: &Args,
+    cfg: &Qwen4Config,
+    gpu_ckpt_bytes: usize,
+    budget: usize,
+) -> io::Result<()> {
+    let gdn_layers = cfg.num_linear_attention_layers();
+    let qsa_layers = cfg.num_full_attention_layers();
+    // Default FP16 GDN recurrent state [v_heads, 128, 128] + BF16 conv state + PLE conv.
+    let fixed_per_slot = gdn_layers
+        * (3 * cfg.linear_conv_dim() * 2 + cfg.linear_num_value_heads * 128 * 128 * 2)
+        + 9 * cfg.hc_hidden_size() * 2;
+    let kv_bytes_per_elem = usize::from(args.kv == KvFormat::Bf16) + 1;
+    let qsa_bytes_per_pos =
+        qsa_layers * (2 * cfg.num_key_value_heads * cfg.head_dim * kv_bytes_per_elem + 256);
+    let scratch_reserve = if args.drafter.is_some() {
+        640usize << 20
+    } else {
+        256usize << 20
+    };
+    let streams = args.streams.clamp(1, 64);
+    let fixed_total = gpu_ckpt_bytes + scratch_reserve + fixed_per_slot * streams;
+    let avail_kv = budget.saturating_sub(fixed_total);
+    let max_ctx = avail_kv
+        .checked_div(qsa_bytes_per_pos * streams)
+        .unwrap_or(0)
+        .min(cfg.max_position_embeddings);
+    writeln!(
+        out,
+        "qwen4 estimate (streams={streams}, kv={}, fp16 GDN state): fixed state {} MiB/slot | QSA KV {} KiB/pos/slot | est. max context: {max_ctx} tokens",
+        args.kv,
+        fixed_per_slot >> 20,
+        (qsa_bytes_per_pos as f64) / 1024.0,
+    )
 }
 
 fn serve_command(args: &Args, app: &App) -> anyhow::Result<String> {

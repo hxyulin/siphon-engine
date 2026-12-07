@@ -1,10 +1,10 @@
-//! Inkling chat prompts: OpenAI-style messages to token ids.
+//! Chat prompt rendering: OpenAI-style messages to token ids across supported protocols
+//! (Inkling 2, ChatML / Qwen 3 & 4, and Llama 3 Instruct).
 //!
-//! The rendering follows the checkpoint's `chat_template.jinja`, with two changes from
-//! vLLM's Inkling renderer: the `developer` role is a system message, and a tool call's
-//! `arguments` may be a JSON string, as OpenAI clients send them. Text is encoded with
-//! special tokens disabled and every marker is pushed as its id, so a message that
-//! contains `<|end_message|>` cannot end its block.
+//! For Inkling checkpoints, rendering follows `chat_template.jinja`, with two adjustments:
+//! the `developer` role maps to a system message, and a tool call's `arguments` may be a
+//! JSON string as OpenAI clients send them. Text is encoded with special tokens disabled
+//! and every marker is pushed as its id, so user text cannot forge structural delimiters.
 
 use std::{collections::HashMap, path::Path};
 
@@ -20,16 +20,38 @@ use crate::serve::{
 /// The roles a chat message may have.
 const ROLES: [&str; 5] = ["system", "developer", "user", "assistant", "tool"];
 
-/// Ids of the special tokens that frame Qwen 4 messages.
+/// Special tokens for ChatML-family models (`<|im_start|>` / `<|im_end|>`, with optional
+/// `<think>` and `<tool_call>` tags — covers Qwen 2.5, Qwen 3, Qwen 4, and generic ChatML).
 #[derive(Clone, Copy, Debug)]
-pub struct Qwen4Special {
-    pub endoftext: u32,
+pub struct ChatMlSpecial {
+    pub endoftext: Option<u32>,
     pub im_start: u32,
     pub im_end: u32,
-    pub think_start: u32,
-    pub think_end: u32,
-    pub tool_call_start: u32,
-    pub tool_call_end: u32,
+    pub think_start: Option<u32>,
+    pub think_end: Option<u32>,
+    pub tool_call_start: Option<u32>,
+    pub tool_call_end: Option<u32>,
+}
+
+/// Special tokens for Meta Llama 3 / 3.1 / 3.2 / 3.3 Instruct models.
+#[derive(Clone, Copy, Debug)]
+pub struct Llama3Special {
+    pub begin_of_text: u32,
+    pub start_header_id: u32,
+    pub end_header_id: u32,
+    pub eot_id: u32,
+    pub end_of_text: Option<u32>,
+}
+
+/// Detected chat framing and output-parsing protocol for a checkpoint's tokenizer.
+#[derive(Clone, Copy, Debug)]
+pub enum ChatProtocol {
+    /// Thinking Machines Lab Inkling 2 (`<|message_model|>`, `<|content_*|>`, `<|end_message|>`).
+    Inkling(Special),
+    /// ChatML (`<|im_start|>` / `<|im_end|>`) with optional `<think>` and `<tool_call>` markers.
+    ChatMl(ChatMlSpecial),
+    /// Meta Llama 3 Instruct (`<|begin_of_text|>` / `<|start_header_id|>` / `<|eot_id|>`).
+    Llama3(Llama3Special),
 }
 
 /// Ids of the special tokens that frame Inkling messages.
@@ -152,9 +174,11 @@ fn byte_level_inverse() -> [u16; 512] {
 /// The checkpoint's tokenizer and its special tokens.
 pub struct Vocab {
     tokenizer: Tokenizer,
+    /// Detected chat framing and output-parsing protocol.
+    pub protocol: ChatProtocol,
+    /// Inkling special tokens (populated for Inkling tokenizers; kept for unit tests).
+    #[cfg(test)]
     pub special: Special,
-    /// Present when loaded from a Qwen 4 checkpoint (`<|im_start|>` / `<think>` protocol).
-    pub qwen4: Option<Qwen4Special>,
     /// Every special token's id, sorted.
     specials: Vec<u32>,
     /// Inclusive bounds of `specials`, for O(1) rejection of non-special ids.
@@ -244,14 +268,12 @@ impl Vocab {
     /// Builds a [`Vocab`] from an already-loaded HuggingFace [`Tokenizer`].
     pub fn from_tokenizer(mut tokenizer: Tokenizer) -> anyhow::Result<Self> {
         tokenizer.set_encode_special_tokens(true);
+        let opt_id = |names: &[&str]| names.iter().find_map(|name| tokenizer.token_to_id(name));
         let id = |names: &[&str]| {
-            names
-                .iter()
-                .find_map(|name| tokenizer.token_to_id(name))
-                .with_context(|| format!("the tokenizer has no {}", names[0]))
+            opt_id(names).with_context(|| format!("the tokenizer has no {}", names[0]))
         };
-        let (special, qwen4) = if tokenizer.token_to_id("<|message_model|>").is_some() {
-            let special = Special {
+        let protocol = if tokenizer.token_to_id("<|message_model|>").is_some() {
+            ChatProtocol::Inkling(Special {
                 endoftext: id(&["<|endoftext|>"])?,
                 message_user: id(&["<|message_user|>"])?,
                 message_model: id(&["<|message_model|>"])?,
@@ -265,24 +287,44 @@ impl Vocab {
                 content_tool_error: id(&["<|content_tool_error|>"])?,
                 content_model_end_sampling: id(&["<|content_model_end_sampling|>"])?,
                 end_message: id(&["<|end_message|>"])?,
-            };
-            (special, None)
-        } else {
-            let q = Qwen4Special {
-                endoftext: id(&["<|endoftext|>"])?,
+            })
+        } else if tokenizer.token_to_id("<|im_start|>").is_some() {
+            ChatProtocol::ChatMl(ChatMlSpecial {
+                endoftext: opt_id(&["<|endoftext|>", "<|end_of_text|>"]),
                 im_start: id(&["<|im_start|>"])?,
                 im_end: id(&["<|im_end|>"])?,
-                think_start: id(&["<think>"])?,
-                think_end: id(&["</think>"])?,
-                tool_call_start: id(&["<tool_call>"])?,
-                tool_call_end: id(&["</tool_call>"])?,
-            };
-            let special = Special {
-                endoftext: q.endoftext,
-                content_model_end_sampling: q.im_end,
+                think_start: opt_id(&["<think>"]),
+                think_end: opt_id(&["</think>"]),
+                tool_call_start: opt_id(&["<tool_call>"]),
+                tool_call_end: opt_id(&["</tool_call>"]),
+            })
+        } else if tokenizer.token_to_id("<|start_header_id|>").is_some() {
+            ChatProtocol::Llama3(Llama3Special {
+                begin_of_text: id(&["<|begin_of_text|>"])?,
+                start_header_id: id(&["<|start_header_id|>"])?,
+                end_header_id: id(&["<|end_header_id|>"])?,
+                eot_id: id(&["<|eot_id|>"])?,
+                end_of_text: opt_id(&["<|end_of_text|>"]),
+            })
+        } else {
+            anyhow::bail!(
+                "unsupported chat tokenizer: expected Inkling (<|message_model|>), \
+                 ChatML (<|im_start|>), or Llama 3 (<|start_header_id|>) special tokens"
+            );
+        };
+        #[cfg(test)]
+        let special = match protocol {
+            ChatProtocol::Inkling(s) => s,
+            ChatProtocol::ChatMl(c) => Special {
+                endoftext: c.endoftext.unwrap_or(0),
+                content_model_end_sampling: c.im_end,
                 ..Special::default()
-            };
-            (special, Some(q))
+            },
+            ChatProtocol::Llama3(l) => Special {
+                endoftext: l.end_of_text.unwrap_or(0),
+                content_model_end_sampling: l.eot_id,
+                ..Special::default()
+            },
         };
         let mut specials: Vec<u32> = tokenizer
             .get_added_tokens_decoder()
@@ -296,8 +338,9 @@ impl Vocab {
         let byte_table = ByteTable::from_tokenizer(&tokenizer);
         Ok(Self {
             tokenizer,
+            protocol,
+            #[cfg(test)]
             special,
-            qwen4,
             specials,
             special_min,
             special_max,
@@ -379,20 +422,36 @@ impl Vocab {
 
     /// The ids that end a turn.
     pub fn stop_ids(&self) -> Vec<u32> {
-        if let Some(q) = self.qwen4 {
-            vec![q.im_end, q.endoftext]
-        } else {
-            vec![
-                self.special.content_model_end_sampling,
-                self.special.endoftext,
-            ]
+        match self.protocol {
+            ChatProtocol::Inkling(s) => vec![s.content_model_end_sampling, s.endoftext],
+            ChatProtocol::ChatMl(c) => {
+                let mut out = vec![c.im_end];
+                if let Some(eot) = c.endoftext
+                    && eot != c.im_end
+                {
+                    out.push(eot);
+                }
+                out
+            }
+            ChatProtocol::Llama3(l) => {
+                let mut out = vec![l.eot_id];
+                if let Some(eot) = l.end_of_text
+                    && eot != l.eot_id
+                {
+                    out.push(eot);
+                }
+                out
+            }
         }
     }
 
     /// The primary end-of-turn token id for this vocabulary.
     pub fn end_turn_id(&self) -> u32 {
-        self.qwen4
-            .map_or(self.special.content_model_end_sampling, |q| q.im_end)
+        match self.protocol {
+            ChatProtocol::Inkling(s) => s.content_model_end_sampling,
+            ChatProtocol::ChatMl(c) => c.im_end,
+            ChatProtocol::Llama3(l) => l.eot_id,
+        }
     }
 
     /// Renders `messages` and `tools` (OpenAI chat format) with the thinking effort
@@ -432,10 +491,15 @@ impl Vocab {
         effort: f64,
         ending: &Ending<'_>,
     ) -> Result<Rendered, InvalidRequest> {
-        if let Some(q) = self.qwen4 {
-            return self.render_qwen4(q, messages, tools, effort, ending);
-        }
-        let s = self.special;
+        let s = match self.protocol {
+            ChatProtocol::Inkling(s) => s,
+            ChatProtocol::ChatMl(c) => {
+                return self.render_chatml(c, messages, tools, effort, ending);
+            }
+            ChatProtocol::Llama3(l) => {
+                return self.render_llama3(l, messages, tools, ending);
+            }
+        };
         let mut images = Collector::new(self.vision.as_ref());
         let continuing = matches!(ending, Ending::Continue);
         if continuing
@@ -459,10 +523,10 @@ impl Vocab {
         // Lazily indexed tool_call_id -> function name map, avoiding O(messages^2) scans.
         let mut tool_names: HashMap<&str, &str> = HashMap::new();
         let block = |ids: &mut Vec<u32>, header: &[u32], kind: u32, text: &str| {
-            self.block(ids, header, kind, text);
+            self.block(s, ids, header, kind, text);
         };
         if !tools.is_empty() {
-            self.declare_tools(&mut ids, tools)?;
+            self.declare_tools(s, &mut ids, tools)?;
         }
         let effort_block = format!("Thinking effort level: {}", effort_text(effort));
         let mut effort_done = false;
@@ -593,7 +657,7 @@ impl Vocab {
                 continue;
             }
             for (k, call) in tool_calls.iter().enumerate() {
-                self.tool_call_block(&mut ids, message, k, call)
+                self.tool_call_block(s, &mut ids, message, k, call)
                     .map_err(at)?;
             }
             if assistant {
@@ -603,7 +667,7 @@ impl Vocab {
         if !effort_done {
             block(&mut ids, &[s.message_system], s.content_text, &effort_block);
         }
-        self.end(&mut ids, tools, ending)?;
+        self.end(s, &mut ids, tools, ending)?;
         Ok(Rendered {
             ids,
             images: images.images,
@@ -612,40 +676,45 @@ impl Vocab {
 }
 
 impl Vocab {
-    /// Appends one block: `header`, the content kind `kind`, `text` and the end marker.
-    fn block(&self, ids: &mut Vec<u32>, header: &[u32], kind: u32, text: &str) {
+    /// Appends one Inkling block: `header`, the content kind `kind`, `text` and the end marker.
+    fn block(&self, s: Special, ids: &mut Vec<u32>, header: &[u32], kind: u32, text: &str) {
         ids.extend_from_slice(header);
         ids.push(kind);
         self.encode_into(text, ids);
-        ids.push(self.special.end_message);
+        ids.push(s.end_message);
     }
 
     /// Appends the system block that declares `tools`.
-    fn declare_tools(&self, ids: &mut Vec<u32>, tools: &[Value]) -> Result<(), InvalidRequest> {
+    fn declare_tools(
+        &self,
+        s: Special,
+        ids: &mut Vec<u32>,
+        tools: &[Value],
+    ) -> Result<(), InvalidRequest> {
         let specs: Vec<Value> = tools
             .iter()
             .enumerate()
             .map(|(k, tool)| tool_spec(tool).map_err(|e| e.within(format_args!("tools[{k}]"))))
             .collect::<Result<_, _>>()?;
-        let mut header = vec![self.special.message_system];
+        let mut header = vec![s.message_system];
         self.encode_into("tool_declare", &mut header);
         let specs = canonical_json(&Value::Array(specs));
-        self.block(ids, &header, self.special.content_xml, &specs);
+        self.block(s, ids, &header, s.content_xml, &specs);
         Ok(())
     }
 
     /// Appends what `ending` adds after the messages.
     fn end(
         &self,
+        s: Special,
         ids: &mut Vec<u32>,
         tools: &[Value],
         ending: &Ending<'_>,
     ) -> Result<(), InvalidRequest> {
-        let s = self.special;
         match *ending {
             Ending::Generate => ids.push(s.message_model),
             Ending::Answer => {
-                self.block(ids, &[s.message_model], s.content_thinking, OFF_THOUGHT);
+                self.block(s, ids, &[s.message_model], s.content_thinking, OFF_THOUGHT);
                 ids.push(s.message_model);
             }
             Ending::Bare | Ending::Continue => {}
@@ -688,6 +757,7 @@ impl Vocab {
     /// Appends the block of tool call `k` that the assistant `message` made.
     fn tool_call_block(
         &self,
+        s: Special,
         ids: &mut Vec<u32>,
         message: &Value,
         k: usize,
@@ -707,7 +777,7 @@ impl Vocab {
                 ),
             ));
         }
-        let mut header = vec![self.special.message_model];
+        let mut header = vec![s.message_model];
         self.encode_into(name, &mut header);
         let mut payload = Vec::with_capacity(64);
         payload.extend_from_slice(br#"{"name":"#);
@@ -716,23 +786,19 @@ impl Vocab {
         write_canonical_map(&args, &mut payload);
         payload.push(b'}');
         let payload = String::from_utf8(payload).expect("serde_json emits valid UTF-8");
-        self.block(
-            ids,
-            &header,
-            self.special.content_invoke_tool_json,
-            &payload,
-        );
+        self.block(s, ids, &header, s.content_invoke_tool_json, &payload);
         Ok(())
     }
 
-    /// Renders OpenAI chat messages using the Qwen 4 `<|im_start|>` / `<think>` protocol.
+    /// Renders OpenAI chat messages using the ChatML `<|im_start|>` / `<|im_end|>` protocol
+    /// (with optional `<think>` reasoning and `<tool_call>` framing for Qwen 3 / Qwen 4).
     #[expect(
         clippy::too_many_lines,
-        reason = "mirrors the Qwen 4 chat template in one linear pass"
+        reason = "mirrors the ChatML / Qwen chat template in one linear pass"
     )]
-    fn render_qwen4(
+    fn render_chatml(
         &self,
-        q: Qwen4Special,
+        q: ChatMlSpecial,
         messages: &[Value],
         tools: &[Value],
         effort: f64,
@@ -756,6 +822,7 @@ impl Vocab {
             ));
         }
 
+        let has_thinking = q.think_start.is_some() && q.think_end.is_some();
         let mut ids = Vec::with_capacity(messages.len().saturating_mul(32).max(64));
         let effort_label = if matches!(ending, Ending::Answer) || effort <= 0.0 {
             "off"
@@ -767,31 +834,36 @@ impl Vocab {
             "xhigh"
         };
 
-        // Qwen 4 puts reasoning effort (and optional tools) in the leading system turn.
-        ids.push(q.im_start);
-        self.encode_into("system\n", &mut ids);
-        self.encode_into(
-            &format!("Reasoning effort is set to {effort_label}."),
-            &mut ids,
-        );
-        if !tools.is_empty() {
-            let mut tool_text = String::from(
-                "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\
-                 You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
-            );
-            for t in tools {
-                tool_text.push_str(&t.to_string());
-                tool_text.push('\n');
+        // Emit leading system turn for reasoning effort (thinking models) and/or tools.
+        if has_thinking || !tools.is_empty() {
+            ids.push(q.im_start);
+            self.encode_into("system\n", &mut ids);
+            if has_thinking {
+                self.encode_into(
+                    &format!("Reasoning effort is set to {effort_label}."),
+                    &mut ids,
+                );
             }
-            tool_text.push_str(
-                "</tools>\n\nFor each function call, return a json object with function name and \
-                 arguments within <tool_call></tool_call> XML tags:\n\
-                 <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
-            );
-            self.encode_into(&tool_text, &mut ids);
+            if !tools.is_empty() {
+                let prefix = if has_thinking { "\n\n" } else { "" };
+                let mut tool_text = format!(
+                    "{prefix}# Tools\n\nYou may call one or more functions to assist with the user query.\n\
+                     You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+                );
+                for t in tools {
+                    tool_text.push_str(&t.to_string());
+                    tool_text.push('\n');
+                }
+                tool_text.push_str(
+                    "</tools>\n\nFor each function call, return a json object with function name and \
+                     arguments within <tool_call></tool_call> XML tags:\n\
+                     <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+                );
+                self.encode_into(&tool_text, &mut ids);
+            }
+            ids.push(q.im_end);
+            self.encode_into("\n", &mut ids);
         }
-        ids.push(q.im_end);
-        self.encode_into("\n", &mut ids);
 
         for (i, message) in messages.iter().enumerate() {
             let open = continuing && i + 1 == messages.len();
@@ -805,25 +877,7 @@ impl Vocab {
                 ))
             };
             let role = role_value.as_str().ok_or_else(bad_role)?;
-            let mut text = String::new();
-            match message.get("content") {
-                None | Some(Value::Null) => {}
-                Some(Value::String(s)) => text.push_str(s),
-                Some(Value::Array(parts)) => {
-                    for part in parts {
-                        if let Some(s) = part.get("text").and_then(Value::as_str) {
-                            text.push_str(s);
-                        }
-                    }
-                }
-                Some(other) => {
-                    return Err(at(InvalidRequest::expected(
-                        "content",
-                        "a string or array of content parts",
-                        other,
-                    )));
-                }
-            }
+            let text = extract_text_content(message).map_err(at)?;
 
             match role {
                 "system" | "developer" => {
@@ -851,25 +905,31 @@ impl Vocab {
                 "assistant" => {
                     ids.push(q.im_start);
                     self.encode_into("assistant\n", &mut ids);
-                    ids.push(q.think_start);
-                    if let Some(rc) = message
-                        .get("reasoning_content")
-                        .or_else(|| message.get("reasoning"))
-                        .and_then(Value::as_str)
-                    {
-                        let trimmed = rc.trim();
-                        if !trimmed.is_empty() {
-                            self.encode_into(trimmed, &mut ids);
+                    if let (Some(ts), Some(te)) = (q.think_start, q.think_end) {
+                        ids.push(ts);
+                        if let Some(rc) = message
+                            .get("reasoning_content")
+                            .or_else(|| message.get("reasoning"))
+                            .and_then(Value::as_str)
+                        {
+                            let trimmed = rc.trim();
+                            if !trimmed.is_empty() {
+                                self.encode_into(trimmed, &mut ids);
+                            }
                         }
+                        ids.push(te);
                     }
-                    ids.push(q.think_end);
                     self.encode_into(text.trim(), &mut ids);
                     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
                         for (k, call) in calls.iter().enumerate() {
                             let (name, args) = tool_call(call)
                                 .map_err(|e| at(e.within(format_args!("tool_calls[{k}]"))))?;
                             self.encode_into("\n", &mut ids);
-                            ids.push(q.tool_call_start);
+                            if let Some(tc_start) = q.tool_call_start {
+                                ids.push(tc_start);
+                            } else {
+                                self.encode_into("<tool_call>", &mut ids);
+                            }
                             self.encode_into("\n", &mut ids);
                             let mut payload = Vec::with_capacity(64);
                             payload.extend_from_slice(br#"{"name":"#);
@@ -881,7 +941,11 @@ impl Vocab {
                                 String::from_utf8(payload).expect("serde_json emits valid UTF-8");
                             self.encode_into(&payload, &mut ids);
                             self.encode_into("\n", &mut ids);
-                            ids.push(q.tool_call_end);
+                            if let Some(tc_end) = q.tool_call_end {
+                                ids.push(tc_end);
+                            } else {
+                                self.encode_into("</tool_call>", &mut ids);
+                            }
                         }
                     }
                     if !open {
@@ -897,19 +961,27 @@ impl Vocab {
             Ending::Generate => {
                 ids.push(q.im_start);
                 self.encode_into("assistant\n", &mut ids);
-                ids.push(q.think_start);
+                if let Some(ts) = q.think_start {
+                    ids.push(ts);
+                }
             }
             Ending::Answer => {
                 ids.push(q.im_start);
                 self.encode_into("assistant\n", &mut ids);
-                ids.push(q.think_start);
-                ids.push(q.think_end);
+                if let (Some(ts), Some(te)) = (q.think_start, q.think_end) {
+                    ids.push(ts);
+                    ids.push(te);
+                }
             }
             Ending::Bare | Ending::Continue => {}
             Ending::Call(name) => {
                 ids.push(q.im_start);
                 self.encode_into("assistant\n", &mut ids);
-                ids.push(q.tool_call_start);
+                if let Some(tc_start) = q.tool_call_start {
+                    ids.push(tc_start);
+                } else {
+                    self.encode_into("<tool_call>", &mut ids);
+                }
                 self.encode_into("\n{\"name\":", &mut ids);
                 let quoted = serde_json::to_string(name).expect("string JSON encodes");
                 self.encode_into(&quoted, &mut ids);
@@ -918,7 +990,11 @@ impl Vocab {
             Ending::AnyCall => {
                 ids.push(q.im_start);
                 self.encode_into("assistant\n", &mut ids);
-                ids.push(q.tool_call_start);
+                if let Some(tc_start) = q.tool_call_start {
+                    ids.push(tc_start);
+                } else {
+                    self.encode_into("<tool_call>", &mut ids);
+                }
                 self.encode_into("\n", &mut ids);
             }
         }
@@ -927,6 +1003,127 @@ impl Vocab {
             images: Vec::new(),
         })
     }
+
+    /// Renders OpenAI chat messages using the Llama 3 Instruct header/EOT protocol.
+    fn render_llama3(
+        &self,
+        l: Llama3Special,
+        messages: &[Value],
+        tools: &[Value],
+        ending: &Ending<'_>,
+    ) -> Result<Rendered, InvalidRequest> {
+        let continuing = matches!(ending, Ending::Continue);
+        if continuing
+            && messages
+                .last()
+                .and_then(|m| m.get("role"))
+                .and_then(Value::as_str)
+                != Some("assistant")
+        {
+            let last = messages
+                .last()
+                .and_then(|m| m.get("role"))
+                .map_or_else(|| "no message".to_owned(), crate::serve::invalid::describe);
+            return Err(InvalidRequest::field(
+                "continue_final_message",
+                format!("needs an assistant message last, but the last role is {last}"),
+            ));
+        }
+
+        let mut ids = Vec::with_capacity(messages.len().saturating_mul(32).max(64));
+        ids.push(l.begin_of_text);
+
+        if !tools.is_empty() {
+            ids.push(l.start_header_id);
+            self.encode_into("system", &mut ids);
+            ids.push(l.end_header_id);
+            self.encode_into("\n\nAvailable functions:\n", &mut ids);
+            for t in tools {
+                self.encode_into(&t.to_string(), &mut ids);
+                self.encode_into("\n", &mut ids);
+            }
+            ids.push(l.eot_id);
+        }
+
+        for (i, message) in messages.iter().enumerate() {
+            let open = continuing && i + 1 == messages.len();
+            let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+            let role_value = message.get("role").unwrap_or(&Value::Null);
+            let bad_role = || {
+                at(InvalidRequest::expected(
+                    "role",
+                    &one_of(&ROLES),
+                    role_value,
+                ))
+            };
+            let role = role_value.as_str().ok_or_else(bad_role)?;
+            let header_role = match role {
+                "system" | "developer" => "system",
+                "user" => "user",
+                "assistant" => "assistant",
+                "tool" => "ipython",
+                _ => return Err(bad_role()),
+            };
+            let text = extract_text_content(message).map_err(at)?;
+
+            ids.push(l.start_header_id);
+            self.encode_into(header_role, &mut ids);
+            ids.push(l.end_header_id);
+            self.encode_into("\n\n", &mut ids);
+            self.encode_into(&text, &mut ids);
+            if !open {
+                ids.push(l.eot_id);
+            }
+        }
+
+        match ending {
+            Ending::Generate | Ending::Answer | Ending::AnyCall => {
+                ids.push(l.start_header_id);
+                self.encode_into("assistant", &mut ids);
+                ids.push(l.end_header_id);
+                self.encode_into("\n\n", &mut ids);
+            }
+            Ending::Call(name) => {
+                ids.push(l.start_header_id);
+                self.encode_into("assistant", &mut ids);
+                ids.push(l.end_header_id);
+                self.encode_into("\n\n{\"name\":", &mut ids);
+                let quoted = serde_json::to_string(name).expect("string JSON encodes");
+                self.encode_into(&quoted, &mut ids);
+                self.encode_into(",\"arguments\":", &mut ids);
+            }
+            Ending::Bare | Ending::Continue => {}
+        }
+
+        Ok(Rendered {
+            ids,
+            images: Vec::new(),
+        })
+    }
+}
+
+/// Extracts concatenated plain text from an OpenAI message's `content` field.
+fn extract_text_content(message: &Value) -> Result<String, InvalidRequest> {
+    let mut text = String::new();
+    match message.get("content") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => text.push_str(s),
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                if let Some(s) = part.get("text").and_then(Value::as_str) {
+                    text.push_str(s);
+                }
+            }
+        }
+        Some(other) => {
+            return Err(InvalidRequest::expected(
+                "content",
+                "a string or array of content parts",
+                other,
+            ));
+        }
+    }
+    Ok(text)
 }
 
 /// The thinking of a chat request: its `reasoning_effort`, else
@@ -1084,7 +1281,7 @@ fn content_part(part: &Value) -> Result<Part<'_>, InvalidRequest> {
         Some("image" | "input_image" | "image_url") => Ok(Part::Image(part)),
         Some(audio @ ("audio" | "input_audio" | "audio_url")) => Err(InvalidRequest::field(
             "type",
-            format!("{audio:?} is not supported: Inkling 2 reads text and images, not audio"),
+            format!("{audio:?} is not supported: this server reads text and images, not audio"),
         )),
         _ => Err(InvalidRequest::expected("type", &one_of(&PART_TYPES), kind)),
     }

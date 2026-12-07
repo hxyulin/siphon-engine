@@ -1,4 +1,4 @@
-//! `siphon serve`: an OpenAI-compatible chat server for Inkling 2 Mini on one GPU.
+//! `siphon serve`: an OpenAI-compatible chat server for supported LLM checkpoints on one GPU.
 
 mod anthropic;
 mod chat;
@@ -193,6 +193,30 @@ fn nodelay_listener(
     })
 }
 
+fn validate_arch_options(args: &Args, model_config: &siphon::ModelConfig) -> anyhow::Result<()> {
+    let caps = model_config.capabilities();
+    if args.backend == Backend::Cuda && !caps.serve_cuda {
+        anyhow::bail!(
+            "architecture '{}' does not have a native CUDA backend yet \
+             (supported CUDA architectures: inkling2, qwen4_moe; try --backend mlx on Apple Silicon)",
+            model_config.arch()
+        );
+    }
+    if args.engine.vision.is_some() && !caps.vision {
+        anyhow::bail!(
+            "--vision is not supported for architecture '{}'",
+            model_config.arch()
+        );
+    }
+    if args.engine.abliterate.is_some() && !caps.abliterate {
+        anyhow::bail!(
+            "--abliterate is not supported for architecture '{}'",
+            model_config.arch()
+        );
+    }
+    Ok(())
+}
+
 fn serve(args: Args, process_started: SystemTime) -> anyhow::Result<()> {
     log!(
         "siphon serve {} (commit {COMMIT}) starting with {} on {}",
@@ -201,12 +225,12 @@ fn serve(args: Args, process_started: SystemTime) -> anyhow::Result<()> {
         args.backend.name(),
     );
     let api_key = env::var("SIPHON_API_KEY").ok().filter(|k| !k.is_empty());
+    let model_config = siphon::ModelConfig::load(&args.model_dir)?;
+    validate_arch_options(&args, &model_config)?;
     let mut vocab = chat::Vocab::load(&args.model_dir)?;
-    let model_name = if vocab.qwen4.is_some() && args.name == "inkling-2-mini" {
-        "qwen4-35b-a3b".to_owned()
-    } else {
-        args.name
-    };
+    let model_name = args
+        .name
+        .unwrap_or_else(|| model_config.default_model_name(&args.model_dir));
     if let Some(options) = &args.engine.vision {
         vocab.set_vision(Some(load_vision(
             &args.model_dir,

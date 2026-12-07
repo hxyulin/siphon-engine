@@ -44,7 +44,7 @@ impl Backend {
     }
 }
 
-/// Serve Inkling 2 Mini over HTTP on one GPU.
+/// Serve a model checkpoint over HTTP on one GPU.
 #[derive(Parser)]
 #[command(
     name = "serve",
@@ -153,9 +153,9 @@ struct ServerOptions {
     /// TCP port to listen on.
     #[arg(long, value_name = "PORT", default_value_t = 8000)]
     port: u16,
-    /// Model ID reported by the API.
-    #[arg(long, default_value = "inkling-2-mini")]
-    name: String,
+    /// Model ID reported by the API (defaults to the checkpoint architecture name).
+    #[arg(long)]
+    name: Option<String>,
     /// Allow this many requests to wait once all streams are busy.
     #[arg(long, value_name = "COUNT", default_value_t = 8)]
     queue: usize,
@@ -289,7 +289,7 @@ pub(super) struct Args {
     pub(super) model_dir: PathBuf,
     pub(super) backend: Backend,
     pub(super) address: SocketAddr,
-    pub(super) name: String,
+    pub(super) name: Option<String>,
     pub(super) engine: engine::Options,
     pub(super) drain_timeout: Duration,
     pub(super) keepalive_after: Duration,

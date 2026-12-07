@@ -1,25 +1,28 @@
-//! Loads Inkling 2 Mini checkpoint metadata and plans inference memory on the host.
+//! Loads checkpoint metadata and plans inference memory on the host across supported model
+//! architectures (Inkling 2 Mini, Qwen 4 MoE, and generic Hugging Face checkpoints).
 //!
-//! Use [`TextConfig`] for decoder dimensions, [`Checkpoint`] for tensor metadata and
-//! bytes, and [`memory::Planner`] to size the GPU allocation. The [`vision`] module
-//! prepares image patches and their prompt tokens on the CPU.
+//! Use [`ModelConfig`] (or architecture-specific [`TextConfig`] / [`Qwen4Config`]) for
+//! decoder dimensions, [`Checkpoint`] for tensor metadata and bytes, and [`memory::Planner`]
+//! to size GPU allocations. The [`vision`] module prepares image patches and their prompt
+//! tokens on the CPU.
 //!
 //! # Example
 //!
 //! Inspect the vocabulary and tensor count before loading any weights onto a GPU.
 //!
 //! ```no_run
-//! use siphon_engine::{Checkpoint, TextConfig};
+//! use siphon_engine::{Checkpoint, ModelConfig};
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let model_dir = "/path/to/inkling-2-mini";
-//! let config = TextConfig::load(model_dir)?;
+//! let model_dir = "/path/to/checkpoint";
+//! let config = ModelConfig::load(model_dir)?;
 //! let checkpoint = Checkpoint::open(model_dir)?;
-//! println!("Vocabulary entries: {}", config.unpadded_vocab_size);
+//! println!("{}", config.summary_line());
 //! println!("Stored tensors: {}", checkpoint.tensors().count());
 //! # Ok(())
 //! # }
 //! ```
 
+pub mod arch;
 mod checkpoint;
 mod config;
 mod format;
@@ -30,12 +33,14 @@ pub mod race;
 pub mod tree;
 pub mod vision;
 
+pub use arch::{
+    GenericConfig, ModelArch, ModelCapabilities, ModelConfig, detect_model_arch,
+    detect_model_arch_str,
+};
 pub use checkpoint::{Checkpoint, TensorEntry};
 pub use config::{LoopConfig, TextConfig};
 pub use format::{
     KvFormat, LmHeadFormat, MIXED_FP8_VISITS, Mxfp8ExpertFormat, Nvfp4ScaleFormat,
     OutputProjection, VisionFormat, WeightFormat,
 };
-pub use qwen4::{
-    ModelArch, Qwen4Config, Qwen4LayerType, Qwen4RopeParameters, TokenIdOrList, detect_model_arch,
-};
+pub use qwen4::{Qwen4Config, Qwen4LayerType, Qwen4RopeParameters, TokenIdOrList};

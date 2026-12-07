@@ -1,0 +1,567 @@
+//! Model architecture detection, unified checkpoint config, and per-architecture capabilities.
+
+use std::{fmt, fs, path::Path};
+
+use anyhow::Context as _;
+use serde::Deserialize;
+
+use crate::{Qwen4Config, TextConfig};
+
+/// Model architecture family detected from a checkpoint's `config.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelArch {
+    /// Thinking Machines Lab Inkling 2 Mini (looped MoE transformer).
+    Inkling2,
+    /// Alibaba Qwen 4 MoE (`qwen4_moe`: hybrid Gated DeltaNet + QSA + 4-stream HC + PLE).
+    Qwen4Moe,
+    /// Any other Hugging Face checkpoint architecture without a dedicated CUDA backend yet.
+    Other,
+}
+
+impl ModelArch {
+    /// Human-readable architecture label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Inkling2 => "inkling2",
+            Self::Qwen4Moe => "qwen4_moe",
+            Self::Other => "generic",
+        }
+    }
+
+    /// Default API model name reported by `siphon serve` when `--name` is not supplied.
+    #[must_use]
+    pub const fn default_model_name(self) -> Option<&'static str> {
+        match self {
+            Self::Inkling2 => Some("inkling-2-mini"),
+            Self::Qwen4Moe => Some("qwen4-35b-a3b"),
+            Self::Other => None,
+        }
+    }
+
+    /// Static runtime capability matrix for this architecture.
+    #[must_use]
+    pub const fn capabilities(self) -> ModelCapabilities {
+        match self {
+            Self::Inkling2 => ModelCapabilities {
+                serve_cuda: true,
+                serve_mlx: true,
+                plan: true,
+                vision: true,
+                prefix_cache: true,
+                host_cache: true,
+                abliterate: false,
+                bundled_draft: true,
+                dflash2: true,
+                max_batch: crate::memory::BATCH_ROWS,
+            },
+            Self::Qwen4Moe => ModelCapabilities {
+                serve_cuda: true,
+                serve_mlx: true,
+                plan: false,
+                vision: false,
+                prefix_cache: false,
+                host_cache: false,
+                abliterate: true,
+                bundled_draft: true,
+                dflash2: true,
+                max_batch: 64,
+            },
+            Self::Other => ModelCapabilities {
+                serve_cuda: false,
+                serve_mlx: true,
+                plan: false,
+                vision: false,
+                prefix_cache: false,
+                host_cache: false,
+                abliterate: false,
+                bundled_draft: false,
+                dflash2: false,
+                max_batch: 1,
+            },
+        }
+    }
+}
+
+impl fmt::Display for ModelArch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Capabilities supported by a model architecture in Siphon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat static capability flags matching architecture features"
+)]
+pub struct ModelCapabilities {
+    /// Whether `siphon serve --backend cuda` has a native CUDA implementation.
+    pub serve_cuda: bool,
+    /// Whether `siphon serve --backend mlx` can attempt to run this checkpoint via MLX-LM.
+    pub serve_mlx: bool,
+    /// Whether `siphon plan` has a full VRAM planner for this architecture.
+    pub plan: bool,
+    /// Whether multimodal image input (`--vision`) is implemented.
+    pub vision: bool,
+    /// Whether GPU prefix caching is implemented.
+    pub prefix_cache: bool,
+    /// Whether host/disk prefix cache tiers are implemented.
+    pub host_cache: bool,
+    /// Whether runtime output-space `--abliterate` is implemented.
+    pub abliterate: bool,
+    /// Whether a bundled drafter (`DSpark` or `MTP`) is supported.
+    pub bundled_draft: bool,
+    /// Whether external `DFlash 2` speculative drafting is supported.
+    pub dflash2: bool,
+    /// Maximum concurrent request batch size supported by the CUDA engine.
+    pub max_batch: usize,
+}
+
+#[derive(Deserialize)]
+struct ArchProbe {
+    #[serde(default)]
+    model_type: Option<String>,
+    #[serde(default)]
+    architectures: Vec<String>,
+    #[serde(default)]
+    text_config: Option<TextConfigProbe>,
+}
+
+#[derive(Deserialize)]
+struct TextConfigProbe {
+    #[serde(default)]
+    model_type: Option<String>,
+    #[serde(default)]
+    loop_config: Option<serde_json::Value>,
+}
+
+/// Detects the model architecture from `<model_dir>/config.json`.
+///
+/// # Errors
+///
+/// Returns an error if `config.json` cannot be read or parsed as JSON.
+pub fn detect_model_arch(model_dir: impl AsRef<Path>) -> anyhow::Result<ModelArch> {
+    let path = model_dir.as_ref().join("config.json");
+    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    detect_model_arch_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Detects the model architecture from raw `config.json` text.
+///
+/// # Errors
+///
+/// Returns an error if `text` is not valid JSON.
+pub fn detect_model_arch_str(text: &str) -> anyhow::Result<ModelArch> {
+    let probe: ArchProbe = serde_json::from_str(text)?;
+    let top_type = probe.model_type.as_deref();
+    let nested_type = probe
+        .text_config
+        .as_ref()
+        .and_then(|t| t.model_type.as_deref());
+
+    if top_type == Some("qwen4_moe")
+        || nested_type == Some("qwen4_moe_text")
+        || probe
+            .architectures
+            .iter()
+            .any(|a| a.starts_with("Qwen4Moe"))
+    {
+        return Ok(ModelArch::Qwen4Moe);
+    }
+
+    if top_type.is_some_and(|t| t.starts_with("inkling2"))
+        || nested_type.is_some_and(|t| t.starts_with("inkling2"))
+        || probe
+            .architectures
+            .iter()
+            .any(|a| a.starts_with("Inkling2"))
+        || probe
+            .text_config
+            .as_ref()
+            .is_some_and(|t| t.loop_config.is_some())
+    {
+        return Ok(ModelArch::Inkling2);
+    }
+
+    Ok(ModelArch::Other)
+}
+
+/// Generic Hugging Face transformer hyperparameters extracted from any `config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GenericConfig {
+    /// Top-level or nested `model_type` string, if present.
+    pub model_type: Option<String>,
+    /// Hugging Face `architectures` class names.
+    pub architectures: Vec<String>,
+    /// Hidden dimension (`hidden_size`).
+    pub hidden_size: Option<usize>,
+    /// Number of decoder layers (`num_hidden_layers`).
+    pub num_hidden_layers: Option<usize>,
+    /// Vocabulary size (`vocab_size`).
+    pub vocab_size: Option<usize>,
+    /// Query attention heads (`num_attention_heads`).
+    pub num_attention_heads: Option<usize>,
+    /// Key/value attention heads (`num_key_value_heads`).
+    pub num_key_value_heads: Option<usize>,
+    /// Per-head dimension (`head_dim`).
+    pub head_dim: Option<usize>,
+    /// Dense FFN or expert intermediate width (`intermediate_size` / `moe_intermediate_size`).
+    pub intermediate_size: Option<usize>,
+    /// Total routed experts (`num_experts` / `n_routed_experts` / `num_local_experts`).
+    pub num_experts: Option<usize>,
+    /// Active experts per token (`num_experts_per_tok`).
+    pub num_experts_per_tok: Option<usize>,
+    /// Maximum context length (`max_position_embeddings` / `model_max_length`).
+    pub max_position_embeddings: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawGenericFields {
+    #[serde(default)]
+    model_type: Option<String>,
+    #[serde(default)]
+    architectures: Vec<String>,
+    #[serde(default)]
+    hidden_size: Option<usize>,
+    #[serde(default)]
+    num_hidden_layers: Option<usize>,
+    #[serde(default)]
+    vocab_size: Option<usize>,
+    #[serde(default)]
+    num_attention_heads: Option<usize>,
+    #[serde(default)]
+    num_key_value_heads: Option<usize>,
+    #[serde(default)]
+    head_dim: Option<usize>,
+    #[serde(default)]
+    intermediate_size: Option<usize>,
+    #[serde(default)]
+    moe_intermediate_size: Option<usize>,
+    #[serde(default)]
+    num_experts: Option<usize>,
+    #[serde(default)]
+    n_routed_experts: Option<usize>,
+    #[serde(default)]
+    num_local_experts: Option<usize>,
+    #[serde(default)]
+    num_experts_per_tok: Option<usize>,
+    #[serde(default)]
+    max_position_embeddings: Option<usize>,
+    #[serde(default)]
+    model_max_length: Option<usize>,
+    #[serde(default)]
+    text_config: Option<Box<Self>>,
+}
+
+impl GenericConfig {
+    fn from_json_str(text: &str) -> anyhow::Result<Self> {
+        let top: RawGenericFields = serde_json::from_str(text)?;
+        let inner = top.text_config.as_deref();
+        let pick = |a: Option<usize>, b: Option<usize>| a.or(b);
+        Ok(Self {
+            model_type: top
+                .model_type
+                .or_else(|| inner.and_then(|t| t.model_type.clone())),
+            architectures: if top.architectures.is_empty() {
+                inner.map_or_else(Vec::new, |t| t.architectures.clone())
+            } else {
+                top.architectures
+            },
+            hidden_size: pick(top.hidden_size, inner.and_then(|t| t.hidden_size)),
+            num_hidden_layers: pick(
+                top.num_hidden_layers,
+                inner.and_then(|t| t.num_hidden_layers),
+            ),
+            vocab_size: pick(top.vocab_size, inner.and_then(|t| t.vocab_size)),
+            num_attention_heads: pick(
+                top.num_attention_heads,
+                inner.and_then(|t| t.num_attention_heads),
+            ),
+            num_key_value_heads: pick(
+                top.num_key_value_heads,
+                inner.and_then(|t| t.num_key_value_heads),
+            ),
+            head_dim: pick(top.head_dim, inner.and_then(|t| t.head_dim)),
+            intermediate_size: pick(
+                top.moe_intermediate_size.or(top.intermediate_size),
+                inner.and_then(|t| t.moe_intermediate_size.or(t.intermediate_size)),
+            ),
+            num_experts: top
+                .num_experts
+                .or(top.n_routed_experts)
+                .or(top.num_local_experts)
+                .or_else(|| {
+                    inner.and_then(|t| t.num_experts.or(t.n_routed_experts).or(t.num_local_experts))
+                }),
+            num_experts_per_tok: pick(
+                top.num_experts_per_tok,
+                inner.and_then(|t| t.num_experts_per_tok),
+            ),
+            max_position_embeddings: top
+                .max_position_embeddings
+                .or(top.model_max_length)
+                .or_else(|| inner.and_then(|t| t.max_position_embeddings.or(t.model_max_length))),
+        })
+    }
+}
+
+/// Parsed checkpoint configuration across all model architectures recognized by Siphon.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelConfig {
+    /// Thinking Machines Lab Inkling 2 Mini.
+    Inkling2(Box<TextConfig>),
+    /// Alibaba Qwen 4 MoE (`qwen4_moe`).
+    Qwen4Moe(Box<Qwen4Config>),
+    /// Generic Hugging Face checkpoint metadata.
+    Other(Box<GenericConfig>),
+}
+
+#[derive(Deserialize)]
+struct TextConfigWrapper {
+    text_config: TextConfig,
+}
+
+#[derive(Deserialize)]
+struct Qwen4ConfigWrapper {
+    text_config: Qwen4Config,
+}
+
+impl ModelConfig {
+    /// Loads and parses `<model_dir>/config.json` into the matching architecture variant.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `config.json` cannot be read or does not match its detected schema.
+    pub fn load(model_dir: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let path = model_dir.as_ref().join("config.json");
+        let text =
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        Self::from_json_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// Parses raw `config.json` text into the matching [`ModelConfig`] variant.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `text` is invalid JSON or fails schema validation for a known
+    /// architecture.
+    pub fn from_json_str(text: &str) -> anyhow::Result<Self> {
+        match detect_model_arch_str(text)? {
+            ModelArch::Inkling2 => {
+                let file: TextConfigWrapper = serde_json::from_str(text)?;
+                Ok(Self::Inkling2(Box::new(file.text_config)))
+            }
+            ModelArch::Qwen4Moe => {
+                let file: Qwen4ConfigWrapper = serde_json::from_str(text)?;
+                file.text_config.validate()?;
+                Ok(Self::Qwen4Moe(Box::new(file.text_config)))
+            }
+            ModelArch::Other => Ok(Self::Other(Box::new(GenericConfig::from_json_str(text)?))),
+        }
+    }
+
+    /// Architecture family of this configuration.
+    #[must_use]
+    pub const fn arch(&self) -> ModelArch {
+        match self {
+            Self::Inkling2(_) => ModelArch::Inkling2,
+            Self::Qwen4Moe(_) => ModelArch::Qwen4Moe,
+            Self::Other(_) => ModelArch::Other,
+        }
+    }
+
+    /// Runtime capabilities of this architecture.
+    #[must_use]
+    pub const fn capabilities(&self) -> ModelCapabilities {
+        self.arch().capabilities()
+    }
+
+    /// Default API model name when the user did not override `--name`.
+    #[must_use]
+    pub fn default_model_name(&self, model_dir: &Path) -> String {
+        if let Some(name) = self.arch().default_model_name() {
+            return name.to_owned();
+        }
+        if let Some(dir_name) = model_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+        {
+            return dir_name.to_owned();
+        }
+        match self {
+            Self::Other(g) => g
+                .model_type
+                .clone()
+                .unwrap_or_else(|| "unknown-model".to_owned()),
+            Self::Inkling2(_) | Self::Qwen4Moe(_) => unreachable!("handled above"),
+        }
+    }
+
+    /// Decoder hidden dimension, if known.
+    #[must_use]
+    pub const fn hidden_size(&self) -> Option<usize> {
+        match self {
+            Self::Inkling2(c) => Some(c.hidden_size),
+            Self::Qwen4Moe(c) => Some(c.hidden_size),
+            Self::Other(c) => c.hidden_size,
+        }
+    }
+
+    /// Number of decoder layers, if known.
+    #[must_use]
+    pub const fn num_hidden_layers(&self) -> Option<usize> {
+        match self {
+            Self::Inkling2(c) => Some(c.num_hidden_layers),
+            Self::Qwen4Moe(c) => Some(c.num_hidden_layers),
+            Self::Other(c) => c.num_hidden_layers,
+        }
+    }
+
+    /// Vocabulary size, if known.
+    #[must_use]
+    pub const fn vocab_size(&self) -> Option<usize> {
+        match self {
+            Self::Inkling2(c) => Some(c.vocab_size),
+            Self::Qwen4Moe(c) => Some(c.vocab_size),
+            Self::Other(c) => c.vocab_size,
+        }
+    }
+
+    /// Maximum supported sequence length, if known.
+    #[must_use]
+    pub const fn max_position_embeddings(&self) -> Option<usize> {
+        match self {
+            Self::Inkling2(c) => Some(c.model_max_length),
+            Self::Qwen4Moe(c) => Some(c.max_position_embeddings),
+            Self::Other(c) => c.max_position_embeddings,
+        }
+    }
+
+    /// Single-line human-readable configuration summary for `siphon inspect`.
+    #[must_use]
+    pub fn summary_line(&self) -> String {
+        match self {
+            Self::Inkling2(c) => format!(
+                "arch inkling2 | hidden {} | layers {} ({} visits per token) | experts {} top-{} width {} | vocab {}",
+                c.hidden_size,
+                c.num_hidden_layers,
+                c.layer_visits(),
+                c.n_routed_experts,
+                c.num_experts_per_tok,
+                c.intermediate_size,
+                c.vocab_size,
+            ),
+            Self::Qwen4Moe(c) => format!(
+                "arch qwen4_moe | hidden {} | layers {} ({} GDN + {} QSA, {}x HC) | experts {} top-{} width {} | vocab {}",
+                c.hidden_size,
+                c.num_hidden_layers,
+                c.num_linear_attention_layers(),
+                c.num_full_attention_layers(),
+                c.hc_count,
+                c.num_experts,
+                c.num_experts_per_tok,
+                c.moe_intermediate_size,
+                c.vocab_size,
+            ),
+            Self::Other(c) => {
+                let mut parts = Vec::new();
+                let label = c
+                    .model_type
+                    .as_deref()
+                    .or_else(|| c.architectures.first().map(String::as_str))
+                    .unwrap_or("unknown");
+                parts.push(format!("arch {label}"));
+                if let Some(h) = c.hidden_size {
+                    parts.push(format!("hidden {h}"));
+                }
+                if let Some(l) = c.num_hidden_layers {
+                    parts.push(format!("layers {l}"));
+                }
+                if let (Some(e), Some(k)) = (c.num_experts, c.num_experts_per_tok) {
+                    if let Some(w) = c.intermediate_size {
+                        parts.push(format!("experts {e} top-{k} width {w}"));
+                    } else {
+                        parts.push(format!("experts {e} top-{k}"));
+                    }
+                } else if let Some(w) = c.intermediate_size {
+                    parts.push(format!("ffn {w}"));
+                }
+                if let Some(v) = c.vocab_size {
+                    parts.push(format!("vocab {v}"));
+                }
+                if let Some(ctx) = c.max_position_embeddings {
+                    parts.push(format!("max_ctx {ctx}"));
+                }
+                parts.join(" | ")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_inkling2_qwen4_and_generic_architectures() {
+        let inkling = r#"{
+            "model_type": "inkling2",
+            "architectures": ["Inkling2ForConditionalGeneration"],
+            "text_config": {"model_type": "inkling2_loop_text"}
+        }"#;
+        assert_eq!(detect_model_arch_str(inkling).unwrap(), ModelArch::Inkling2);
+
+        let qwen4 = r#"{
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"]
+        }"#;
+        assert_eq!(detect_model_arch_str(qwen4).unwrap(), ModelArch::Qwen4Moe);
+
+        let llama = r#"{
+            "model_type": "llama",
+            "architectures": ["LlamaForCausalLM"],
+            "hidden_size": 4096,
+            "num_hidden_layers": 32,
+            "intermediate_size": 14336,
+            "vocab_size": 128256,
+            "max_position_embeddings": 131072
+        }"#;
+        assert_eq!(detect_model_arch_str(llama).unwrap(), ModelArch::Other);
+        let cfg = ModelConfig::from_json_str(llama).unwrap();
+        assert_eq!(cfg.arch(), ModelArch::Other);
+        assert_eq!(cfg.hidden_size(), Some(4096));
+        assert_eq!(cfg.num_hidden_layers(), Some(32));
+        assert_eq!(cfg.vocab_size(), Some(128_256));
+        assert_eq!(cfg.max_position_embeddings(), Some(131_072));
+        assert_eq!(
+            cfg.summary_line(),
+            "arch llama | hidden 4096 | layers 32 | ffn 14336 | vocab 128256 | max_ctx 131072"
+        );
+        assert_eq!(
+            cfg.default_model_name(Path::new("/models/Llama-3.1-8B-Instruct")),
+            "Llama-3.1-8B-Instruct"
+        );
+    }
+
+    #[test]
+    fn parses_generic_moe_config_and_nested_text_config() {
+        let qwen3_moe = r#"{
+            "model_type": "qwen3_moe",
+            "architectures": ["Qwen3MoeForCausalLM"],
+            "hidden_size": 2048,
+            "num_hidden_layers": 48,
+            "num_experts": 128,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 768,
+            "vocab_size": 151936
+        }"#;
+        let cfg = ModelConfig::from_json_str(qwen3_moe).unwrap();
+        assert_eq!(cfg.arch(), ModelArch::Other);
+        assert_eq!(
+            cfg.summary_line(),
+            "arch qwen3_moe | hidden 2048 | layers 48 | experts 128 top-8 width 768 | vocab 151936"
+        );
+    }
+}

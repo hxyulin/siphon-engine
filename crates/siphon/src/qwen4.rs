@@ -3,44 +3,7 @@ use std::{fs, path::Path};
 use anyhow::{Context as _, ensure};
 use serde::Deserialize;
 
-/// Supported model architectures detected from a checkpoint's `config.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModelArch {
-    /// Thinking Machines Lab Inkling 2 Mini (looped MoE transformer).
-    Inkling2,
-    /// Alibaba Qwen 4 MoE (`qwen4_moe`: hybrid Gated DeltaNet + QSA + 4-stream HC + PLE).
-    Qwen4Moe,
-}
-
-#[derive(Deserialize)]
-struct ArchProbe {
-    #[serde(default)]
-    model_type: Option<String>,
-    #[serde(default)]
-    architectures: Vec<String>,
-}
-
-/// Detects the model architecture from `<model_dir>/config.json`.
-///
-/// # Errors
-///
-/// Returns an error if `config.json` cannot be read or parsed as JSON.
-pub fn detect_model_arch(model_dir: impl AsRef<Path>) -> anyhow::Result<ModelArch> {
-    let path = model_dir.as_ref().join("config.json");
-    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let probe: ArchProbe =
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    if probe.model_type.as_deref() == Some("qwen4_moe")
-        || probe
-            .architectures
-            .iter()
-            .any(|a| a.starts_with("Qwen4Moe"))
-    {
-        Ok(ModelArch::Qwen4Moe)
-    } else {
-        Ok(ModelArch::Inkling2)
-    }
-}
+pub use crate::arch::{ModelArch, detect_model_arch};
 
 /// RoPE parameters for Qwen 4 text attention layers.
 #[derive(Debug, Clone, PartialEq, Deserialize)]

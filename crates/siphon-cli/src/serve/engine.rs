@@ -51,7 +51,6 @@ use crate::serve::{
 };
 
 /// Why a job that a drain gave up on failed.
-#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 const CANCELLED: &str = "the server stopped before the request finished";
 
 /// What a request asks the engine for.
@@ -633,6 +632,10 @@ pub fn start(
     anyhow::bail!("the engine requires Linux with CUDA or Apple Silicon macOS with MLX")
 }
 
+mod batch;
+#[cfg(target_os = "linux")]
+mod qwen4;
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod mlx;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -657,7 +660,7 @@ mod cuda {
     use cudarc::driver::{CudaEvent, CudaSlice, sys::CUevent_flags};
     use half::bf16;
     use siphon::{
-        Checkpoint, ModelArch, Qwen4Config, TextConfig, detect_model_arch,
+        Checkpoint, ModelArch, TextConfig, detect_model_arch,
         memory::{
             self, CONTEXT_BYTES, DEFAULT_MARGIN, DraftChoice, PlanInputs, Planner, VisionInputs,
             gib,
@@ -673,10 +676,6 @@ mod cuda {
             Model, MoePruning, PackedPrefill, Sampling as ModelSampling,
         },
         ops::{attention::KvFormat, spec::VERIFY_ROWS},
-        qwen4::{
-            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, MAX_QWEN4_BATCH, Qwen4Abliteration,
-            Qwen4Dflash2Weights, Qwen4KvMode, Qwen4Model, Qwen4Weights,
-        },
         spec::{
             DiskLoaded, DiskTierConfig, DraftSource, Drafts, HOST_CHUNK_POSITIONS, PrefixTier,
             Prompt, Rebuild, Speculator, Width, WidthPolicy, load_draft, price,
@@ -812,8 +811,15 @@ mod cuda {
         warmup: Vec<u32>,
         calibrate: Vec<u32>,
     ) -> anyhow::Result<Engine> {
-        if detect_model_arch(&options.model_dir)? == ModelArch::Qwen4Moe {
-            return start_qwen4(options, stop);
+        match detect_model_arch(&options.model_dir)? {
+            ModelArch::Qwen4Moe => return super::qwen4::start(options, stop),
+            ModelArch::Inkling2 => {}
+            ModelArch::Other => {
+                anyhow::bail!(
+                    "unsupported CUDA model architecture in {}; supported CUDA architectures: inkling2, qwen4_moe",
+                    options.model_dir.display()
+                );
+            }
         }
         anyhow::ensure!(warmup.len() >= 32, "the warmup prompt is too short");
         // Each submission holds at least one job, so the channel never holds more
@@ -858,480 +864,6 @@ mod cuda {
             streams,
             control,
         })
-    }
-
-    fn start_qwen4(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
-        let (jobs, queue) = sync_channel(options.queue + 1);
-        let (ready, loaded) = sync_channel(1);
-        let queue_len = options.queue;
-        let options = options.clone();
-        let control = std::sync::Arc::new(Control::default());
-        let engine_control = std::sync::Arc::clone(&control);
-        thread::Builder::new()
-            .name("qwen4-engine".to_owned())
-            .spawn(move || match load_qwen4(&options) {
-                Ok((model, capacity, streams)) => {
-                    let _ = ready.send(Ok((capacity, streams)));
-                    run_qwen4(model, &queue, &stop, &engine_control);
-                }
-                Err(e) => {
-                    let _ = ready.send(Err(e));
-                }
-            })?;
-        let (capacity, active_streams) = loaded
-            .recv()
-            .context("the Qwen4 engine thread died while loading")??;
-        Ok(Engine {
-            jobs,
-            max_context: capacity.saturating_sub(1),
-            load: std::sync::Arc::default(),
-            queue: queue_len,
-            streams: active_streams,
-            control,
-        })
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "loads Qwen 4 weights, optional drafter/abliteration, sizes capacity & batch slots, and warms graphs"
-    )]
-    fn load_qwen4(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
-        let t0 = Instant::now();
-        let gpu = Gpu::new(0)?;
-        let config = Qwen4Config::load(&options.model_dir)?;
-        let checkpoint = Checkpoint::open(&options.model_dir)?;
-        let dflash_dir = (!options.fallback)
-            .then_some(options.drafter.as_deref())
-            .flatten();
-        // Dense FP8 quantizes weights in-place layer-by-layer during load (cutting peak VRAM by
-        // ~2.8 GiB on 24 GB GPUs), uses FP8 LinearRows / native FP8 Tensor Cores, and preserves
-        // DFlash 2 acceptance/PPL.
-        let use_fp8 = formats(options)?.0 == WeightFormat::Fp8;
-        let want_mtp_non_dmtp = !options.fallback
-            && dflash_dir.is_none()
-            && !options.draft.eq_ignore_ascii_case("off")
-            && !options.draft.eq_ignore_ascii_case("none");
-        let lm_head_precision = match options.lm_head.as_deref() {
-            Some(s) => match s.parse::<siphon::LmHeadFormat>()? {
-                siphon::LmHeadFormat::Bf16 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16,
-                siphon::LmHeadFormat::Fp8 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Fp8,
-                siphon::LmHeadFormat::Nvfp4 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Nvfp4,
-            },
-            None if use_fp8 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Fp8,
-            None => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16,
-        };
-        let dense_precision = if use_fp8 {
-            siphon_cuda::qwen4::Qwen4DensePrecision::Fp8All
-        } else {
-            siphon_cuda::qwen4::Qwen4DensePrecision::Bf16
-        };
-        let ops = if use_fp8
-            || lm_head_precision != siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16
-            || want_mtp_non_dmtp
-            || dflash_dir.is_some()
-        {
-            Some(siphon_cuda::ops::qwen4::Qwen4Ops::load(gpu.context())?)
-        } else {
-            None
-        };
-        let mut weights = Qwen4Weights::load_with_options(
-            &checkpoint,
-            &config,
-            gpu.stream(),
-            ops.as_ref(),
-            dense_precision,
-            lm_head_precision,
-        )?;
-        let mut dflash_weights = if let Some(dir) = dflash_dir {
-            Some(Qwen4Dflash2Weights::load(dir, &config, gpu.stream())?)
-        } else {
-            None
-        };
-        let is_dmtp = dflash_weights
-            .as_ref()
-            .is_some_and(siphon_cuda::qwen4::Qwen4Dflash2Weights::is_dmtp);
-        let want_mtp = is_dmtp || want_mtp_non_dmtp;
-        let has_mtp = if want_mtp {
-            weights.load_mtp(
-                &checkpoint,
-                &config,
-                ops.as_ref().expect("ops loaded"),
-                gpu.stream(),
-            )?
-        } else {
-            false
-        };
-        if use_fp8 {
-            let ops_ref = ops.as_ref().expect("ops loaded");
-            if has_mtp {
-                weights.quantize_mtp_fp8_decode(ops_ref, gpu.stream())?;
-            }
-            if let Some(dfw) = &mut dflash_weights {
-                dfw.quantize_fp8_decode(ops_ref, gpu.stream())?;
-            }
-        }
-        gpu.stream().synchronize()?;
-        let kv_mode = match options.kv.as_str() {
-            "bf16" => Qwen4KvMode::Bf16,
-            "fp8-host" => Qwen4KvMode::Fp8Host,
-            _ => Qwen4KvMode::Fp8,
-        };
-        let mem = gpu.memory()?;
-        let margin = options.margin.unwrap_or(DEFAULT_MARGIN);
-        let has_spec = has_mtp || dflash_weights.is_some();
-        let scratch_reserve = if has_spec {
-            640usize << 20
-        } else {
-            256usize << 20
-        };
-        let avail = mem.free.saturating_sub(margin + scratch_reserve);
-        // Fixed per-slot state (GDN conv + F32 recurrent state + PLE conv) is ~64.4 MiB/slot;
-        // variable per-slot QSA KV + indexer scales with `capacity`.
-        let gdn_layers = config.num_hidden_layers - config.num_full_attention_layers();
-        let fixed_per_slot = gdn_layers
-            * (3 * config.linear_conv_dim() * 2 + config.linear_num_value_heads * 128 * 128 * 4)
-            + 9 * config.hc_hidden_size() * 2;
-        let qsa_layers = config.num_full_attention_layers();
-        let qsa_bytes_per_pos = qsa_layers * kv_mode.vram_bytes_per_pos_per_layer(&config);
-        let shared_bytes_per_pos =
-            usize::from(has_mtp) * kv_mode.vram_bytes_per_pos_per_layer(&config) + 64;
-        let requested_streams = options.streams.clamp(1, MAX_QWEN4_BATCH);
-        let min_cap = options.capacity.map_or(2048, |c| c.clamp(2048, 8192));
-        let mut streams = requested_streams;
-        while streams > 1 {
-            let need = fixed_per_slot * streams
-                + (qsa_bytes_per_pos * streams + shared_bytes_per_pos) * min_cap;
-            if need <= avail {
-                break;
-            }
-            streams -= 1;
-        }
-        let avail_for_kv = avail.saturating_sub(fixed_per_slot * streams.saturating_sub(1));
-        let bytes_per_pos = qsa_bytes_per_pos * streams + shared_bytes_per_pos;
-        let max_affordable = avail_for_kv / bytes_per_pos.max(1);
-        let default_cap_limit = if kv_mode == Qwen4KvMode::Fp8Host {
-            524_288
-        } else {
-            131_072
-        };
-        let target_cap = options.capacity.map_or_else(
-            || max_affordable.min(default_cap_limit),
-            |c| c.min(max_affordable),
-        );
-        let capacity = target_cap.clamp(2048, config.max_position_embeddings);
-        let abliteration = if let Some(path) = &options.abliterate {
-            Some(Qwen4Abliteration::load(
-                gpu.stream(),
-                path,
-                &config,
-                options.abliterate_scale,
-            )?)
-        } else {
-            None
-        };
-        let mut model = Qwen4Model::new_with_kv(&gpu, config, weights, capacity, kv_mode)?;
-        if streams > 1 {
-            model.reserve_batch(streams)?;
-        }
-        if let Some(dfw) = dflash_weights {
-            let causal = dfw.is_causal;
-            model.attach_dflash2(&gpu, dfw, causal)?;
-        }
-        if let Some(edit) = abliteration {
-            let active = edit.active_layers;
-            let sc = edit.scale;
-            model.attach_abliteration(Some(edit))?;
-            log!("attached Qwen4 abliteration edit ({active} layers, scale={sc:.3})");
-        }
-        // Warm up dense decode (and DFlash 2 or MTP draft + verify) CUDA graphs once before serving.
-        let tok = model.prefill(&[1])?;
-        let _ = model.step(tok)?;
-        if model.has_dflash2() {
-            model.reset()?;
-            let tok = model.prefill(&[1, 2])?;
-            let _ =
-                model.spec_step_dflash2(tok, DEFAULT_QWEN4_DFLASH2_DRAFT, ModelSampling::GREEDY)?;
-        } else if model.has_mtp() {
-            model.reset()?;
-            let tok = model.prefill(&[1, 2])?;
-            let _ = model.spec_step(tok, DEFAULT_QWEN4_DRAFT, ModelSampling::GREEDY)?;
-            model.warmup_mtp_graphs(DEFAULT_QWEN4_DRAFT, ModelSampling::GREEDY)?;
-        }
-        model.reset()?;
-        let after = gpu.memory()?;
-        let draft_tag = if model.has_dflash2() {
-            " + DFlash2"
-        } else if model.has_mtp() {
-            " + MTP"
-        } else {
-            ""
-        };
-        let ablit_tag = if model.has_abliteration() {
-            " + abliterate"
-        } else {
-            ""
-        };
-        log!(
-            "loaded Qwen4-35B-A3B [{}]{draft_tag}{ablit_tag} (kv={}, streams={streams}) in {:.1} s: capacity {capacity} tokens, {}/{} GiB VRAM free",
-            model.format_label(),
-            model.kv_mode().label(),
-            t0.elapsed().as_secs_f64(),
-            gib(after.free),
-            gib(after.total),
-        );
-        Ok((model, capacity, streams))
-    }
-
-    struct ActiveQwen4Job {
-        job: Job,
-        sampling: ModelSampling,
-        next_tok: u32,
-        produced: usize,
-        /// Whether slot 0's drafter (DFlash 2 / MTP) state is still synchronized with this job.
-        spec_synced: bool,
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "continuous batching loop manages slot admission, solo speculation, and batched decode in one worker"
-    )]
-    fn run_qwen4(
-        mut model: Qwen4Model,
-        queue: &Receiver<Vec<Job>>,
-        stop: &[u32],
-        control: &Control,
-    ) {
-        let max_batch = model.max_batch();
-        let use_dflash2 = model.has_dflash2();
-        let use_mtp = !use_dflash2 && model.has_mtp();
-        let mut pending: VecDeque<Job> = VecDeque::new();
-        let mut active: Vec<Option<ActiveQwen4Job>> = (0..max_batch).map(|_| None).collect();
-
-        loop {
-            while let Ok(batch) = queue.try_recv() {
-                pending.extend(batch);
-            }
-            let live_count = active.iter().filter(|s| s.is_some()).count();
-            if live_count == 0 && pending.is_empty() {
-                if let Some(tx) = control.stopped.lock().unwrap().take() {
-                    let _ = tx.send("qwen4 engine stopped".to_owned());
-                    return;
-                }
-                match queue.recv_timeout(std::time::Duration::from_millis(50)) {
-                    Ok(batch) => pending.extend(batch),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                }
-            }
-
-            // Admit queued jobs into any free slots (`0..max_batch`).
-            for (slot, entry) in active.iter_mut().enumerate() {
-                if entry.is_some() {
-                    continue;
-                }
-                let Some(mut job) = pending.pop_front() else {
-                    break;
-                };
-                if job.events.is_closed() {
-                    continue;
-                }
-                if job.cancelled() {
-                    let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
-                    continue;
-                }
-                job.start();
-                let _ = job.events.send(Event::Started);
-                let sampling = match ModelSampling::new(
-                    job.sampling.temperature,
-                    job.sampling.top_k,
-                    job.sampling.top_p,
-                    job.sampling.min_p,
-                    job.sampling.seed,
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                        continue;
-                    }
-                };
-                if job.max_tokens == 0 {
-                    let _ = job.events.send(Event::Done(Finish::Length));
-                    continue;
-                }
-                let first_tok = match model.prefill_slot(slot, &job.prompt, sampling) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                        continue;
-                    }
-                };
-                if job.events.is_closed() {
-                    let _ = job.events.send(Event::Done(Finish::Stop));
-                    continue;
-                }
-                if job.cancelled() {
-                    let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
-                    continue;
-                }
-                if !job.ignore_eos && stop.contains(&first_tok) {
-                    let _ = job.events.send(Event::Done(Finish::Stop));
-                    continue;
-                }
-                if job.events.send(Event::from_tokens(&[first_tok])).is_err() {
-                    let _ = job.events.send(Event::Done(Finish::Stop));
-                    continue;
-                }
-                if 1 >= job.max_tokens || model.slot_position(slot) >= model.capacity() {
-                    let _ = job.events.send(Event::Done(Finish::Length));
-                    continue;
-                }
-                *entry = Some(ActiveQwen4Job {
-                    job,
-                    sampling,
-                    next_tok: first_tok,
-                    produced: 1,
-                    spec_synced: slot == 0 && (use_dflash2 || use_mtp),
-                });
-            }
-
-            // Retire any active jobs whose client closed or was cancelled before stepping.
-            for entry in &mut active {
-                if let Some(a) = entry.as_ref() {
-                    if a.job.events.is_closed() {
-                        let finished = entry.take().expect("checked");
-                        let _ = finished.job.events.send(Event::Done(Finish::Stop));
-                    } else if a.job.cancelled() {
-                        let finished = entry.take().expect("checked");
-                        let _ = finished
-                            .job
-                            .events
-                            .send(Event::Failed(CANCELLED.to_owned()));
-                    }
-                }
-            }
-
-            let active_slots: Vec<usize> = active
-                .iter()
-                .enumerate()
-                .filter_map(|(s, e)| e.is_some().then_some(s))
-                .collect();
-            if active_slots.is_empty() {
-                continue;
-            }
-
-            // Solo request in slot 0 with synchronized drafter & no waiting queue -> speculate!
-            if active_slots.len() == 1
-                && active_slots[0] == 0
-                && pending.is_empty()
-                && active[0].as_ref().is_some_and(|a| a.spec_synced)
-            {
-                let a = active[0].as_mut().expect("checked");
-                let remain = a.job.max_tokens.saturating_sub(a.produced);
-                let step_res = if use_dflash2 {
-                    let draft_k = DEFAULT_QWEN4_DFLASH2_DRAFT.min(remain.saturating_sub(1));
-                    model.spec_step_dflash2(a.next_tok, draft_k, a.sampling)
-                } else {
-                    let draft_k = DEFAULT_QWEN4_DRAFT.min(remain.saturating_sub(1));
-                    model.spec_step(a.next_tok, draft_k, a.sampling)
-                };
-                match step_res {
-                    Ok(res) => {
-                        if res.drafted > 0 && a.job.events.send(Event::Round).is_err() {
-                            let fin = active[0].take().expect("checked");
-                            let _ = fin.job.events.send(Event::Done(Finish::Stop));
-                            continue;
-                        }
-                        let mut emit = Vec::with_capacity(res.tokens.len());
-                        let mut hit_stop = false;
-                        for &t in &res.tokens {
-                            if !a.job.ignore_eos && stop.contains(&t) {
-                                hit_stop = true;
-                                break;
-                            }
-                            emit.push(t);
-                            a.produced += 1;
-                            if a.produced >= a.job.max_tokens {
-                                break;
-                            }
-                        }
-                        if !emit.is_empty() && a.job.events.send(Event::from_tokens(&emit)).is_err()
-                        {
-                            let fin = active[0].take().expect("checked");
-                            let _ = fin.job.events.send(Event::Done(Finish::Stop));
-                            continue;
-                        }
-                        if hit_stop {
-                            let fin = active[0].take().expect("checked");
-                            let _ = fin.job.events.send(Event::Done(Finish::Stop));
-                        } else if a.produced >= a.job.max_tokens
-                            || model.slot_position(0) >= model.capacity()
-                        {
-                            let fin = active[0].take().expect("checked");
-                            let _ = fin.job.events.send(Event::Done(Finish::Length));
-                        } else {
-                            a.next_tok = *res
-                                .tokens
-                                .last()
-                                .expect("spec_step emits at least one token");
-                        }
-                    }
-                    Err(e) => {
-                        let fin = active[0].take().expect("checked");
-                        let _ = fin.job.events.send(Event::Failed(format!("{e:#}")));
-                    }
-                }
-                continue;
-            }
-
-            // Batched decode across all active slots (`B = 1..=max_batch`).
-            let tokens: Vec<u32> = active_slots
-                .iter()
-                .map(|&s| active[s].as_ref().expect("active").next_tok)
-                .collect();
-            let samplings: Vec<ModelSampling> = active_slots
-                .iter()
-                .map(|&s| active[s].as_ref().expect("active").sampling)
-                .collect();
-            // Stepping slot 0 via `step_batch` bypasses drafter sync, so disable further spec on it.
-            if active_slots.len() > 1
-                && let Some(a0) = active[0].as_mut()
-            {
-                a0.spec_synced = false;
-            }
-            match model.step_batch(&active_slots, &tokens, &samplings) {
-                Ok(next_ids) => {
-                    for (&slot, tok) in active_slots.iter().zip(next_ids) {
-                        let a = active[slot].as_mut().expect("active");
-                        if !a.job.ignore_eos && stop.contains(&tok) {
-                            let fin = active[slot].take().expect("active");
-                            let _ = fin.job.events.send(Event::Done(Finish::Stop));
-                            continue;
-                        }
-                        if a.job.events.send(Event::from_tokens(&[tok])).is_err() {
-                            let fin = active[slot].take().expect("active");
-                            let _ = fin.job.events.send(Event::Done(Finish::Stop));
-                            continue;
-                        }
-                        a.produced += 1;
-                        a.next_tok = tok;
-                        if a.produced >= a.job.max_tokens
-                            || model.slot_position(slot) >= model.capacity()
-                        {
-                            let fin = active[slot].take().expect("active");
-                            let _ = fin.job.events.send(Event::Done(Finish::Length));
-                        }
-                    }
-                }
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    for &slot in &active_slots {
-                        if let Some(fin) = active[slot].take() {
-                            let _ = fin.job.events.send(Event::Failed(msg.clone()));
-                        }
-                    }
-                }
-            }
-        }
     }
 
     /// Plans the GPU memory and picks the capacity, before loading anything: the one
