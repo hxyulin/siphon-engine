@@ -62,8 +62,9 @@ mod linux {
                  [--capacity 4096] [--kv bf16|fp8|fp8-host] [--gdn-state f32|fp16|bf16] \
                  [--fp8-dense | --nvfp4-dense | --nvfp4-dense-all] \
                  [--keep-sensitive-bf16] [--lm-head bf16|fp8|nvfp4] [--mtp | --no-mtp] \
-                 [--mtp-steps 5] [--mtp-adaptive | --mtp-fixed] [--dflash <dir>] \
+                 [--mtp-steps 7] [--mtp-adaptive | --mtp-fixed] [--dflash <dir>] \
                  [--dflash-steps 7] [--dflash-causal] \
+                 [--temp 0.0] [--top-p 0.95] [--top-k 20] [--seed 42] \
                  [--abliterate <edit.safetensors>] [--abliterate-scale 1.0] \
                  [--batch <N>] [--check-batch-parity] \
                  [--check-parity] [--dump-logits <path>] [--eval-ppl] \
@@ -92,6 +93,10 @@ mod linux {
         let mut dflash_dir: Option<PathBuf> = None;
         let mut dflash_steps: usize = DEFAULT_QWEN4_DFLASH2_DRAFT;
         let mut dflash_causal: Option<bool> = None;
+        let mut temperature: f32 = 0.0;
+        let mut top_p: f32 = 0.95;
+        let mut top_k: u32 = 20;
+        let mut seed: u64 = 42;
         let mut abliterate_path: Option<PathBuf> = None;
         let mut abliterate_scale: f32 = 1.0;
         let mut check_parity = false;
@@ -225,6 +230,18 @@ mod linux {
                 }
                 "--dflash-bidir" => {
                     dflash_causal = Some(false);
+                }
+                "--temp" | "--temperature" => {
+                    temperature = args.next().context("--temp requires a float")?.parse()?;
+                }
+                "--top-p" => {
+                    top_p = args.next().context("--top-p requires a float")?.parse()?;
+                }
+                "--top-k" => {
+                    top_k = args.next().context("--top-k requires a number")?.parse()?;
+                }
+                "--seed" => {
+                    seed = args.next().context("--seed requires a number")?.parse()?;
                 }
                 "--abliterate" => {
                     abliterate_path = Some(PathBuf::from(
@@ -730,8 +747,18 @@ mod linux {
             model.reset()?;
         }
 
+        let sampling = if temperature > 0.0 {
+            Sampling::new(temperature, top_k, top_p, 0.0, seed)?
+        } else {
+            Sampling::GREEDY
+        };
+
         let t_pre = Instant::now();
-        let mut next = model.prefill(&prompt)?;
+        let mut next = if sampling.is_greedy() {
+            model.prefill(&prompt)?
+        } else {
+            model.prefill_sampled(&prompt, sampling)?
+        };
         let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
         eprintln!(
             "prefill {} tokens in {pre_ms:.2} ms ({:.1} tok/s) -> first token {next}",
@@ -759,9 +786,9 @@ mod linux {
         if model.has_dflash2() {
             // Pre-capture verify & all commit graphs (`slot = 0..=K`, `keep = 1..=K + 1`), then
             // run 1 warmup round to capture the DFlash 2 draft graph before timing.
-            model.warmup_dflash2_graphs(dflash_steps, Sampling::GREEDY)?;
+            model.warmup_dflash2_graphs(dflash_steps, sampling)?;
             if generated.len() < steps {
-                let res = model.spec_step_dflash2(next, dflash_steps, Sampling::GREEDY)?;
+                let res = model.spec_step_dflash2(next, dflash_steps, sampling)?;
                 next = *res.tokens.last().expect("non-empty spec tokens");
                 generated.extend_from_slice(&res.tokens);
             }
@@ -771,7 +798,7 @@ mod linux {
             let mut total_accepted = 0usize;
             let mut rounds = 0usize;
             while generated.len() < steps {
-                let res = model.spec_step_dflash2(next, dflash_steps, Sampling::GREEDY)?;
+                let res = model.spec_step_dflash2(next, dflash_steps, sampling)?;
                 total_drafted += res.drafted;
                 total_accepted += res.accepted;
                 rounds += 1;
@@ -794,10 +821,10 @@ mod linux {
         } else if use_mtp {
             // Pre-capture draft, verify (all adaptive widths), commit, and fused MTP CUDA graphs
             // before timing so dynamic-K width changes never stall inside the timed decode loop.
-            model.warmup_mtp_graphs(mtp_steps, Sampling::GREEDY)?;
+            model.warmup_mtp_graphs(mtp_steps, sampling)?;
             // Warmup 1 speculative round (primes fused pending T1 and online GPU timing model).
             if generated.len() < steps {
-                let res = model.spec_step(next, mtp_steps, Sampling::GREEDY)?;
+                let res = model.spec_step(next, mtp_steps, sampling)?;
                 next = *res.tokens.last().expect("non-empty spec tokens");
                 generated.extend_from_slice(&res.tokens);
             }
@@ -808,7 +835,7 @@ mod linux {
             let mut rounds = 0usize;
             let mut k_hist = [0usize; MAX_QWEN4_DRAFT + 1];
             while generated.len() < steps {
-                let res = model.spec_step(next, mtp_steps, Sampling::GREEDY)?;
+                let res = model.spec_step(next, mtp_steps, sampling)?;
                 total_drafted += res.drafted;
                 total_accepted += res.accepted;
                 k_hist[res.drafted.min(MAX_QWEN4_DRAFT)] += 1;
@@ -853,13 +880,13 @@ mod linux {
         } else {
             // Warmup 1 step (captures CUDA graph)
             if steps > 1 {
-                next = model.step(next)?;
+                next = model.step_sampled(next, sampling)?;
                 generated.push(next);
             }
 
             let t_dec = Instant::now();
             for _ in 2..steps {
-                next = model.step(next)?;
+                next = model.step_sampled(next, sampling)?;
                 generated.push(next);
             }
             let dec_s = t_dec.elapsed().as_secs_f64();

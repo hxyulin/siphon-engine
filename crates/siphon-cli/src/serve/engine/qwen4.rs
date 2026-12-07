@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use siphon::{
-    BatchModel, Checkpoint, Qwen4Config, SamplingParams, SpecStepOutput,
+    Checkpoint, Qwen4Config,
     memory::{DEFAULT_MARGIN, gib},
     models::qwen4::{DEFAULT_GDN_STATE_ELEM_BYTES, Qwen4CapacityPlan, Qwen4PlanInputs},
 };
@@ -199,75 +199,4 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         gib(after.total),
     );
     Ok((model, capacity, streams))
-}
-
-impl BatchModel for Qwen4Model {
-    type Sampling = ModelSampling;
-
-    fn name(&self) -> &'static str {
-        "qwen4"
-    }
-
-    fn max_batch(&self) -> usize {
-        Qwen4Model::max_batch(self)
-    }
-
-    fn capacity(&self) -> usize {
-        Qwen4Model::capacity(self)
-    }
-
-    fn has_spec(&self) -> bool {
-        self.has_dflash2() || self.has_mtp()
-    }
-
-    fn make_sampling(&self, sampling: SamplingParams) -> anyhow::Result<Self::Sampling> {
-        ModelSampling::new(
-            sampling.temperature,
-            sampling.top_k,
-            sampling.top_p,
-            sampling.min_p,
-            sampling.seed,
-        )
-    }
-
-    fn prefill_slot(
-        &mut self,
-        slot: usize,
-        prompt: &[u32],
-        sampling: Self::Sampling,
-    ) -> anyhow::Result<u32> {
-        Qwen4Model::prefill_slot(self, slot, prompt, sampling)
-    }
-
-    fn slot_position(&self, slot: usize) -> usize {
-        Qwen4Model::slot_position(self, slot)
-    }
-
-    fn spec_step_slot0(
-        &mut self,
-        token: u32,
-        max_remaining: usize,
-        sampling: Self::Sampling,
-    ) -> anyhow::Result<SpecStepOutput> {
-        let res = if self.has_dflash2() {
-            let draft_k = DEFAULT_QWEN4_DFLASH2_DRAFT.min(max_remaining.saturating_sub(1));
-            self.spec_step_dflash2(token, draft_k, sampling)?
-        } else {
-            let draft_k = DEFAULT_QWEN4_DRAFT.min(max_remaining.saturating_sub(1));
-            self.spec_step(token, draft_k, sampling)?
-        };
-        Ok(SpecStepOutput {
-            tokens: res.tokens,
-            drafted: res.drafted,
-        })
-    }
-
-    fn step_batch(
-        &mut self,
-        slots: &[usize],
-        tokens: &[u32],
-        samplings: &[Self::Sampling],
-    ) -> anyhow::Result<Vec<u32>> {
-        Qwen4Model::step_batch(self, slots, tokens, samplings)
-    }
 }

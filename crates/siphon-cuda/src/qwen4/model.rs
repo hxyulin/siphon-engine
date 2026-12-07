@@ -32,10 +32,10 @@ use crate::{
     },
     qwen4::{
         dflash2::{
-            DFLASH2_BLOCK, Dflash2FeatureSource, MAX_QWEN4_DFLASH2_DRAFT, Qwen4Dflash2Runtime,
-            Qwen4Dflash2Weights,
+            DEFAULT_QWEN4_DFLASH2_DRAFT, DFLASH2_BLOCK, Dflash2FeatureSource,
+            MAX_QWEN4_DFLASH2_DRAFT, Qwen4Dflash2Runtime, Qwen4Dflash2Weights,
         },
-        mtp_adaptive::MtpAdaptiveController,
+        mtp_adaptive::{MAX_SAMPLED_ADAPTIVE_DRAFT, MtpAdaptiveController},
         weights::{
             HyperConnectionWeights, PleNgramTable, Qwen4Abliteration, Qwen4AttnWeights,
             Qwen4DenseMatrix, Qwen4MtpRoutedExperts, Qwen4MtpWeights, Qwen4RoutedExperts,
@@ -2998,7 +2998,9 @@ impl Qwen4Model {
 
         let fused_argmax = sampling.is_greedy();
         let vocab = self.config.vocab_size;
-        let use_adaptive = fused_argmax && k_max >= 2 && self.mtp_adaptive() && self.has_mtp_conf();
+        let use_adaptive_greedy =
+            fused_argmax && k_max >= 2 && self.mtp_adaptive() && self.has_mtp_conf();
+        let use_adaptive_sampled = !fused_argmax && k_max >= 2 && self.mtp_adaptive();
         let shortlist = if fused_argmax {
             self.mtp
                 .as_ref()
@@ -3038,9 +3040,16 @@ impl Qwen4Model {
                 .insert(dkey, graph);
         }
 
-        // 2. Target verify graphs (`w = 2..=k_max + 1` in adaptive mode, else `w = k_max + 1`).
-        let w_lo = if use_adaptive { 2 } else { k_max + 1 };
-        let w_hi = k_max + 1;
+        // 2. Target verify graphs (`w = 2..=k_max + 1` in greedy adaptive mode,
+        // `w = 2..=k_max.min(MAX_SAMPLED_ADAPTIVE_DRAFT) + 1` in sampled adaptive mode, else
+        // `w = k_max + 1`).
+        let (w_lo, w_hi) = if use_adaptive_greedy {
+            (2, k_max + 1)
+        } else if use_adaptive_sampled {
+            (2, k_max.min(MAX_SAMPLED_ADAPTIVE_DRAFT) + 1)
+        } else {
+            (k_max + 1, k_max + 1)
+        };
         for w in w_lo..=w_hi {
             let sparse_verify = (self.pos + w) > self.config.indexer_budget;
             let vkey = (w, sparse_verify, fused_argmax);
@@ -3066,7 +3075,7 @@ impl Qwen4Model {
         }
 
         // 3. Plain 1-token decode graph (for adaptive `k = 0` ultra-low-confidence skip).
-        if use_adaptive && self.dflash2.is_none() {
+        if use_adaptive_greedy && self.dflash2.is_none() {
             let sparse_dec = (self.pos + 1) > self.config.indexer_budget;
             let gkey = (sparse_dec, true);
             if !self.decode_graphs.contains_key(&gkey) {
@@ -3563,6 +3572,7 @@ impl Qwen4Model {
         let old_pos = self.pos;
         let is_greedy = sampling.is_greedy();
         let use_adaptive = is_greedy && k_max >= 2 && self.mtp_adaptive() && self.has_mtp_conf();
+        let use_adaptive_sampled = !is_greedy && k_max >= 2 && self.mtp_adaptive();
 
         let mut captured_any_graph = false;
         let mut raw_confs: [Option<f32>; MAX_QWEN4_DRAFT] = [None; MAX_QWEN4_DRAFT];
@@ -3818,11 +3828,16 @@ impl Qwen4Model {
             )
         } else {
             // Sampled mode: exact Gumbel-max coupled drafting. When adaptive mode is enabled,
-            // cap sampled depth at 2 (optimal for 1-layer MTP without per-step greedy confidence)
-            // so raising `DEFAULT_QWEN4_DRAFT` for adaptive greedy does not regress sampled serving;
+            // pick `k_sampled in 1..=k_max.min(MAX_SAMPLED_ADAPTIVE_DRAFT)` online from the
+            // learned per-depth conditional acceptance curve and GPU timing model so chain-tuned
+            // MTP weights stretch to `K=3..5` while older/harder runs fall back to `K=2`;
             // fixed mode (`set_mtp_adaptive(false)`) honors the full requested `k_max`.
-            let k_sampled = if self.mtp_adaptive() {
-                k_max.min(2)
+            let k_sampled = if use_adaptive_sampled {
+                self.mtp
+                    .as_ref()
+                    .expect("checked is_some")
+                    .adaptive
+                    .choose_sampled_k(k_max)
             } else {
                 k_max
             };
@@ -3873,6 +3888,7 @@ impl Qwen4Model {
                         .draft_graphs
                         .insert(mtp_key, graph);
                 }
+                let t_draft_step = Instant::now();
                 self.mtp
                     .as_ref()
                     .expect("checked is_some")
@@ -3888,6 +3904,13 @@ impl Qwen4Model {
 
                 // Couple with target verify row `step_i` (target position `old_pos + step_i`).
                 let next_draft = self.draw_from_logits(sampling, old_pos + step_i)?;
+                if use_adaptive_sampled
+                    && !need_capture
+                    && let Some(mtp) = &mut self.mtp
+                {
+                    mtp.adaptive
+                        .observe_draft_step(t_draft_step.elapsed().as_secs_f64() * 1e3);
+                }
                 *draft_slot = next_draft;
 
                 if step_i + 1 < k_sampled
@@ -3898,7 +3921,9 @@ impl Qwen4Model {
                     cur_tok = next_draft;
                 }
             }
-            (k_sampled, post0_mtp_pos, false, Instant::now(), false)
+            // `draw_from_logits` synchronized on the final sampled draft step, so `Instant::now()`
+            // accurately anchors verify launch latency.
+            (k_sampled, post0_mtp_pos, true, Instant::now(), false)
         };
 
         // ------------------------------------------------------------------
@@ -4005,7 +4030,7 @@ impl Qwen4Model {
         }
         let t_after_verify = Instant::now();
 
-        let verify_ms_clean = if use_adaptive && !captured_any_graph {
+        let verify_ms_clean = if (use_adaptive || use_adaptive_sampled) && !captured_any_graph {
             let elapsed_ms = t_after_verify
                 .saturating_duration_since(t_verify_launch)
                 .as_secs_f64()
@@ -4048,6 +4073,9 @@ impl Qwen4Model {
                 verify_ms_clean,
                 sparse_verify,
             );
+        } else if use_adaptive_sampled && let Some(mtp) = &mut self.mtp {
+            mtp.adaptive
+                .record_sampled_round(drafted, accepted, verify_ms_clean, sparse_verify);
         }
 
         let mut tokens = Vec::with_capacity(keep);
@@ -10286,5 +10314,76 @@ impl Qwen4Model {
             }
         }
         Ok(())
+    }
+}
+
+impl siphon::BatchModel for Qwen4Model {
+    type Sampling = Sampling;
+
+    fn name(&self) -> &'static str {
+        "qwen4"
+    }
+
+    fn max_batch(&self) -> usize {
+        Self::max_batch(self)
+    }
+
+    fn capacity(&self) -> usize {
+        Self::capacity(self)
+    }
+
+    fn has_spec(&self) -> bool {
+        self.has_dflash2() || self.has_mtp()
+    }
+
+    fn make_sampling(&self, sampling: siphon::SamplingParams) -> anyhow::Result<Self::Sampling> {
+        Sampling::new(
+            sampling.temperature,
+            sampling.top_k,
+            sampling.top_p,
+            sampling.min_p,
+            sampling.seed,
+        )
+    }
+
+    fn prefill_slot(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        sampling: Self::Sampling,
+    ) -> anyhow::Result<u32> {
+        Self::prefill_slot(self, slot, prompt, sampling)
+    }
+
+    fn slot_position(&self, slot: usize) -> usize {
+        Self::slot_position(self, slot)
+    }
+
+    fn spec_step_slot0(
+        &mut self,
+        token: u32,
+        max_remaining: usize,
+        sampling: Self::Sampling,
+    ) -> anyhow::Result<siphon::SpecStepOutput> {
+        let res = if self.has_dflash2() {
+            let draft_k = DEFAULT_QWEN4_DFLASH2_DRAFT.min(max_remaining.saturating_sub(1));
+            self.spec_step_dflash2(token, draft_k, sampling)?
+        } else {
+            let draft_k = DEFAULT_QWEN4_DRAFT.min(max_remaining.saturating_sub(1));
+            self.spec_step(token, draft_k, sampling)?
+        };
+        Ok(siphon::SpecStepOutput {
+            tokens: res.tokens,
+            drafted: res.drafted,
+        })
+    }
+
+    fn step_batch(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        samplings: &[Self::Sampling],
+    ) -> anyhow::Result<Vec<u32>> {
+        Self::step_batch(self, slots, tokens, samplings)
     }
 }

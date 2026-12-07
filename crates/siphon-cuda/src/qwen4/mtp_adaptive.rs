@@ -11,7 +11,15 @@
 pub const MAX_QWEN4_DRAFT: usize = 7;
 
 /// Default speculative MTP draft cap per round when adaptive early stopping is active.
-pub const DEFAULT_QWEN4_DRAFT: usize = 5;
+/// Set to `7` (`MAX_QWEN4_DRAFT`) so chain-tuned MTP weights (e.g., Dec 7 Qwen4-35B-A3B MTP)
+/// can stretch to `K=6..7` on high-acceptance math/code runs while online renewal-reward
+/// stopping keeps harder prose/branching prompts near `K=2..3`.
+pub const DEFAULT_QWEN4_DRAFT: usize = 7;
+
+/// Upper bound on adaptive draft depth in sampled (`temperature > 0`) mode, where per-step
+/// greedy top-1 confidence is unavailable and depth is chosen from the online per-depth
+/// acceptance curve and learned GPU timing model.
+pub(crate) const MAX_SAMPLED_ADAPTIVE_DRAFT: usize = 5;
 
 /// Normalized Qwen 4 unique-expert growth curve `u(w) = (1 - (31/32)^w) / (1 - (31/32)^2) - 1`
 /// for verify widths `w = 2..=8` (`index = w - 2`).
@@ -135,6 +143,13 @@ impl MtpTimingModel {
         } else {
             self.t_phase_c + ((k - 1) as f64) * self.t_draft + self.verify_ms(k + 1)
         }
+    }
+
+    /// Steady-state round latency (ms) in sampled mode (unfused commit + `k` sequential drafts
+    /// + `verify(k + 1)`).
+    #[must_use]
+    fn sampled_round_ms(&self, k: usize) -> f64 {
+        self.t_phase_c + (k as f64) * self.t_draft + self.verify_ms(k + 1)
     }
 
     /// Marginal steady-state round latency (ms) of drafting one additional token (`m -> m + 1`).
@@ -290,6 +305,8 @@ pub(crate) struct MtpAdaptiveController {
     ema_hit: [f64; MAX_QWEN4_DRAFT],
     ema_conf: [f64; MAX_QWEN4_DRAFT],
     depth_obs: [u32; MAX_QWEN4_DRAFT],
+    sampled_rounds: u32,
+    last_tested_round: [u32; MAX_QWEN4_DRAFT],
     ema_emitted_toks: f64,
     ema_round_ms: f64,
     k_hist: [usize; MAX_QWEN4_DRAFT + 1],
@@ -304,6 +321,8 @@ impl Default for MtpAdaptiveController {
             ema_hit: PRIOR_HIT,
             ema_conf: PRIOR_CONF,
             depth_obs: [0; MAX_QWEN4_DRAFT],
+            sampled_rounds: 0,
+            last_tested_round: [0; MAX_QWEN4_DRAFT],
             ema_emitted_toks: 2.25,
             ema_round_ms,
             k_hist: [0; MAX_QWEN4_DRAFT + 1],
@@ -319,6 +338,8 @@ impl MtpAdaptiveController {
         self.ema_hit = PRIOR_HIT;
         self.ema_conf = PRIOR_CONF;
         self.depth_obs = [0; MAX_QWEN4_DRAFT];
+        self.sampled_rounds = 0;
+        self.last_tested_round = [0; MAX_QWEN4_DRAFT];
         self.ema_emitted_toks = 2.25;
         self.ema_round_ms = self.timing.round_ms(2);
         self.k_hist = [0; MAX_QWEN4_DRAFT + 1];
@@ -385,6 +406,40 @@ impl MtpAdaptiveController {
         expected_gain > required_gain
     }
 
+    /// Selects the optimal draft depth `k in 1..=k_max.min(MAX_SAMPLED_ADAPTIVE_DRAFT)` for
+    /// sampled (`temperature > 0`) speculative rounds by maximizing expected renewal-reward
+    /// throughput `E[toks(k)] / sampled_round_ms(k)` using the online per-depth conditional
+    /// acceptance curve (with a small decaying exploration bonus on lightly observed depths).
+    #[must_use]
+    pub(crate) fn choose_sampled_k(&self, k_max: usize) -> usize {
+        let cap = k_max.min(MAX_SAMPLED_ADAPTIVE_DRAFT);
+        if cap <= 1 {
+            return cap;
+        }
+        let mut best_k = 1usize;
+        let mut best_rate = -1.0_f64;
+        let mut survival = 1.0_f64;
+        let mut expected_toks = 1.0_f64;
+        for d in 0..cap {
+            let stale = self
+                .sampled_rounds
+                .saturating_sub(self.last_tested_round[d]);
+            let bonus = (0.08 / (1.0 + f64::from(self.depth_obs[d])).sqrt()
+                + 0.03 * f64::from(stale).sqrt())
+            .min(0.28);
+            let p_d = (self.ema_hit[d] + bonus).clamp(0.05, 0.96);
+            survival *= p_d;
+            expected_toks += survival;
+            let k = d + 1;
+            let rate = expected_toks / self.timing.sampled_round_ms(k).max(0.1);
+            if rate > best_rate {
+                best_rate = rate;
+                best_k = k;
+            }
+        }
+        best_k
+    }
+
     pub(crate) fn observe_draft_step(&mut self, ms: f64) {
         self.timing.observe_draft_step(ms);
     }
@@ -443,6 +498,47 @@ impl MtpAdaptiveController {
 
         let keep = (accepted + 1) as f64;
         let round_ms = self.timing.round_ms(drafted);
+        if just_initialized {
+            self.ema_round_ms = round_ms;
+        } else {
+            let a = 0.12;
+            self.ema_emitted_toks = (1.0 - a) * self.ema_emitted_toks + a * keep;
+            self.ema_round_ms = (1.0 - a) * self.ema_round_ms + a * round_ms;
+        }
+    }
+
+    /// Records a completed sampled speculative round (`drafted >= 1`), updating the learned
+    /// timing model and empirical per-depth conditional acceptance rates without requiring
+    /// greedy top-1 confidence scores.
+    pub(crate) fn record_sampled_round(
+        &mut self,
+        drafted: usize,
+        accepted: usize,
+        verify_ms_clean: Option<f64>,
+        sparse_verify: bool,
+    ) {
+        let hist_idx = drafted.min(MAX_QWEN4_DRAFT);
+        self.k_hist[hist_idx] += 1;
+        self.sampled_rounds = self.sampled_rounds.saturating_add(1);
+
+        let mut just_initialized = false;
+        if let Some(v_ms) = verify_ms_clean {
+            just_initialized = self.timing.observe_verify(drafted + 1, v_ms, sparse_verify);
+        }
+
+        if drafted > 0 {
+            let max_tested = accepted.min(drafted - 1);
+            for d in 0..=max_tested {
+                let hit = if accepted > d { 1.0 } else { 0.0 };
+                self.depth_obs[d] = self.depth_obs[d].saturating_add(1);
+                self.last_tested_round[d] = self.sampled_rounds;
+                let a = (1.0 / (CALIB_PRIOR_WEIGHT + f64::from(self.depth_obs[d]))).max(0.05);
+                self.ema_hit[d] = (1.0 - a) * self.ema_hit[d] + a * hit;
+            }
+        }
+
+        let keep = (accepted + 1) as f64;
+        let round_ms = self.timing.sampled_round_ms(drafted);
         if just_initialized {
             self.ema_round_ms = round_ms;
         } else {
@@ -694,6 +790,52 @@ mod tests {
             "long context avg K ({:.2}) should exceed short context avg K ({:.2})",
             avg_k(&st_long.k_hist),
             avg_k(&st_short.k_hist),
+        );
+    }
+
+    #[test]
+    fn sampled_adaptive_k_tracks_old_and_chain_tuned_mtp_curves() {
+        let sim = GpuSim {
+            t_dec1: 2.14,
+            t_v2: 2.83,
+            slope: 0.47,
+            t_draft: 0.15,
+            t_phase_c: 0.23,
+        };
+        let run_curve = |probs: [f64; 5]| -> usize {
+            let mut ctrl = MtpAdaptiveController::default();
+            for r in 0..120usize {
+                let k = ctrl.choose_sampled_k(DEFAULT_QWEN4_DRAFT);
+                let mut accepted = 0usize;
+                let mut hash = (r as u64)
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(7);
+                for &p in probs.iter().take(k) {
+                    hash = hash
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let u = ((hash >> 11) as f64) / ((1u64 << 53) as f64);
+                    if u < p {
+                        accepted += 1;
+                    } else {
+                        break;
+                    }
+                }
+                ctrl.observe_draft_step(sim.t_draft);
+                ctrl.record_sampled_round(k, accepted, Some(sim.verify_ms(k + 1)), false);
+            }
+            ctrl.choose_sampled_k(DEFAULT_QWEN4_DRAFT)
+        };
+
+        // Old stock MTP: collapses at depth 2 -> controller should settle at K=2.
+        let k_old = run_curve([0.85, 0.48, 0.16, 0.12, 0.10]);
+        assert_eq!(k_old, 2, "old MTP curve should settle at K=2, got {k_old}");
+
+        // Dec 7 chain-tuned MTP: strong chained acceptance -> controller should stretch to K>=4.
+        let k_new = run_curve([0.88, 0.80, 0.72, 0.66, 0.60]);
+        assert!(
+            k_new >= 4,
+            "chain-tuned MTP curve should stretch to K>=4, got {k_new}"
         );
     }
 }
