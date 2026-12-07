@@ -875,6 +875,17 @@ mod linux {
                         st.global_tok_per_ms,
                     );
                 }
+                if let Some(lu) = model.prompt_lookup_stats()
+                    && lu.rounds > 0
+                {
+                    eprintln!(
+                        "  Prompt lookup: rounds={}, accepted={}/{} ({:.1}%)",
+                        lu.rounds,
+                        lu.accepted,
+                        lu.drafted,
+                        100.0 * (lu.accepted as f64) / (lu.drafted.max(1) as f64),
+                    );
+                }
             }
             generated.truncate(steps);
         } else {
