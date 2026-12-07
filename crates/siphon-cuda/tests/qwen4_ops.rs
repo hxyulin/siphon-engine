@@ -3345,6 +3345,7 @@ fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> 
         &sel_d,
         &mut out_fp8_gpu_d,
         &pos0_d,
+        Some(0),
         seq_len,
         num_q_heads,
         num_kv_heads,
@@ -3390,6 +3391,7 @@ fn qsa_fp8_host_kv_and_parallel_indexer_match_reference() -> anyhow::Result<()> 
         &sel_d,
         &mut out_fp8_host_d,
         &pos0_d,
+        Some(0),
         seq_len,
         num_q_heads,
         num_kv_heads,
@@ -4323,6 +4325,7 @@ fn prefill_qsa_prep_and_hc_norm_match_reference() -> anyhow::Result<()> {
         &sel_fast,
         &mut attn_ref,
         &sp0,
+        Some(0),
         rows,
         nq,
         nkv,
@@ -4942,37 +4945,40 @@ fn qsa_sparse_q8_multi_window_matches_bf16_reference() -> anyhow::Result<()> {
     )?;
 
     let mut out_fp8_d = s.alloc_zeros::<bf16>(rows * q_dim)?;
-    ops.qsa_attention_fp8(
-        s,
-        &q_d,
-        &gate_d,
-        &k_q_d,
-        &k_s_d,
-        &v_q_d,
-        &v_s_d,
-        &sel_d,
-        &mut out_fp8_d,
-        &start_pos_d,
-        rows,
-        num_q_heads,
-        num_kv_heads,
-        group_budget,
-    )?;
+    for (tag, hint) in [("sparse_q8", None), ("sparse_q4", Some(start_pos))] {
+        ops.qsa_attention_fp8(
+            s,
+            &q_d,
+            &gate_d,
+            &k_q_d,
+            &k_s_d,
+            &v_q_d,
+            &v_s_d,
+            &sel_d,
+            &mut out_fp8_d,
+            &start_pos_d,
+            hint,
+            rows,
+            num_q_heads,
+            num_kv_heads,
+            group_budget,
+        )?;
 
-    let ref_h = s.clone_dtoh(&out_ref_d)?;
-    let fp8_h = s.clone_dtoh(&out_fp8_d)?;
-    let mut max_diff = 0.0f32;
-    let mut sum_sq = 0.0f64;
-    for (a, b) in ref_h.iter().zip(fp8_h.iter()) {
-        let d = (a.to_f32() - b.to_f32()).abs();
-        max_diff = max_diff.max(d);
-        sum_sq += f64::from(d) * f64::from(d);
+        let ref_h = s.clone_dtoh(&out_ref_d)?;
+        let fp8_h = s.clone_dtoh(&out_fp8_d)?;
+        let mut max_diff = 0.0f32;
+        let mut sum_sq = 0.0f64;
+        for (a, b) in ref_h.iter().zip(fp8_h.iter()) {
+            let d = (a.to_f32() - b.to_f32()).abs();
+            max_diff = max_diff.max(d);
+            sum_sq += f64::from(d) * f64::from(d);
+        }
+        let rms = (sum_sq / ref_h.len() as f64).sqrt();
+        assert!(
+            max_diff <= 0.05 && rms <= 0.005,
+            "{tag} multi-window mismatch vs bf16 ref: max_diff={max_diff}, rms={rms}"
+        );
     }
-    let rms = (sum_sq / ref_h.len() as f64).sqrt();
-    assert!(
-        max_diff <= 0.05 && rms <= 0.005,
-        "sparse_q8 multi-window mismatch vs bf16 ref: max_diff={max_diff}, rms={rms}"
-    );
     Ok(())
 }
 

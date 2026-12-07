@@ -337,6 +337,7 @@ pub struct Qwen4Ops {
     qsa_attention_fp8_staged_gqa4: CudaFunction,
     qsa_attention_fp8_staged_gqa8: CudaFunction,
     qsa_attention_fp8_sparse_q8_gqa8: CudaFunction,
+    qsa_attention_fp8_sparse_q4_gqa8: CudaFunction,
     qsa_attention_fp8_dense_gqa8: CudaFunction,
     qsa_attention_fp8_split_gqa8: CudaFunction,
     qsa_attention_fp8_split_reduce: CudaFunction,
@@ -586,6 +587,7 @@ impl Qwen4Ops {
             qsa_attention_fp8_staged_gqa4: get("qwen4_qsa_attention_fp8_staged_gqa4")?,
             qsa_attention_fp8_staged_gqa8: get("qwen4_qsa_attention_fp8_staged_gqa8")?,
             qsa_attention_fp8_sparse_q8_gqa8: get("qwen4_qsa_attention_fp8_sparse_q8_gqa8")?,
+            qsa_attention_fp8_sparse_q4_gqa8: get("qwen4_qsa_attention_fp8_sparse_q4_gqa8")?,
             qsa_attention_fp8_dense_gqa8: get("qwen4_qsa_attention_fp8_dense_gqa8")?,
             qsa_attention_fp8_split_gqa8: get("qwen4_qsa_attention_fp8_split_gqa8")?,
             qsa_attention_fp8_split_reduce: get("qwen4_qsa_attention_fp8_split_reduce")?,
@@ -2618,6 +2620,31 @@ impl Qwen4Ops {
         Ok(())
     }
 
+    fn qsa_sparse_gqa8_launch(
+        &self,
+        rows: usize,
+        num_kv_heads: usize,
+        use_q4: bool,
+    ) -> anyhow::Result<(&CudaFunction, LaunchConfig)> {
+        let (func, br, block) = if use_q4 {
+            (&self.qsa_attention_fp8_sparse_q4_gqa8, 4usize, BLOCK_128)
+        } else {
+            (&self.qsa_attention_fp8_sparse_q8_gqa8, 8usize, BLOCK_256)
+        };
+        Ok((
+            func,
+            LaunchConfig {
+                grid_dim: (
+                    u32::try_from(rows.div_ceil(br))?,
+                    u32::try_from(num_kv_heads)?,
+                    1,
+                ),
+                block_dim: (block, 1, 1),
+                shared_mem_bytes: 0,
+            },
+        ))
+    }
+
     /// QSA causal GQA + fused `* sigmoid(gate)` over per-32-element group FP8-E4M3 KV caches.
     ///
     /// Works identically on GPU VRAM and [`crate::gpu::HostMapped`] pinned host RAM.
@@ -2637,6 +2664,7 @@ impl Qwen4Ops {
         selected_groups: &CudaSlice<i32>,
         attn_out: &mut impl DeviceOut<bf16>,
         start_pos_ptr: &CudaSlice<i32>,
+        start_pos_hint: Option<usize>,
         rows: usize,
         num_q_heads: usize,
         num_kv_heads: usize,
@@ -2654,19 +2682,12 @@ impl Qwen4Ops {
         // SAFETY: FP8 KV caches are sized for capacity >= pos + rows.
         unsafe {
             if rows >= 16 && num_q_heads == num_kv_heads * 8 {
+                // Past `2x` the sparse group budget (`pos > group_budget * 8`, e.g. > 4K tokens),
+                // `Br = 4` (`q4`) shrinks the per-CTA union of selected groups and boosts occupancy
+                // from 2 -> 3 CTAs/SM, cutting long-context sparse prefill attention latency.
+                let use_q4 = start_pos_hint.is_some_and(|p| p + rows > group_budget * 8);
                 let (func, cfg) = if rows >= 32 && group_budget > 0 {
-                    (
-                        &self.qsa_attention_fp8_sparse_q8_gqa8,
-                        LaunchConfig {
-                            grid_dim: (
-                                u32::try_from(rows.div_ceil(8))?,
-                                u32::try_from(num_kv_heads)?,
-                                1,
-                            ),
-                            block_dim: (BLOCK_256, 1, 1),
-                            shared_mem_bytes: 0,
-                        },
-                    )
+                    self.qsa_sparse_gqa8_launch(rows, num_kv_heads, use_q4)?
                 } else if rows >= 32 {
                     (
                         &self.qsa_attention_fp8_staged_gqa8,
@@ -3035,8 +3056,11 @@ impl Qwen4Ops {
                         shared_mem_bytes: 0,
                     })?;
                 if tile >= 32 && num_q_heads == num_kv_heads * 8 && group_budget > 0 {
+                    let use_q4 = start_pos_hint.is_some_and(|p| p + r0 + tile > group_budget * 8);
+                    let (qsa_fn, qsa_cfg) =
+                        self.qsa_sparse_gqa8_launch(tile, num_kv_heads, use_q4)?;
                     stream
-                        .launch_builder(&self.qsa_attention_fp8_sparse_q8_gqa8)
+                        .launch_builder(qsa_fn)
                         .arg(&q_slice)
                         .arg(&gate_slice)
                         .arg(&stage.k_q)
@@ -3053,15 +3077,7 @@ impl Qwen4Ops {
                         .arg(&nq_i)
                         .arg(&nkv_i)
                         .arg(&gb_i)
-                        .launch(LaunchConfig {
-                            grid_dim: (
-                                u32::try_from(tile.div_ceil(8))?,
-                                u32::try_from(num_kv_heads)?,
-                                1,
-                            ),
-                            block_dim: (BLOCK_256, 1, 1),
-                            shared_mem_bytes: 0,
-                        })?;
+                        .launch(qsa_cfg)?;
                 } else if tile >= 16 && num_q_heads == num_kv_heads * 8 {
                     stream
                         .launch_builder(&self.qsa_attention_fp8_staged_gqa4)
