@@ -20,6 +20,12 @@ pub enum ModelArch {
     Qwen3,
     /// Alibaba Qwen 3 MoE (`qwen3_moe`).
     Qwen3Moe,
+    /// Mistral / Mixtral GQA dense or MoE transformer (`mistral` / `mixtral`).
+    Mistral,
+    /// Google Gemma 2 / Gemma 3 transformer (`gemma` / `gemma2` / `gemma3`).
+    Gemma,
+    /// DeepSeek V2 / V3 / R1 MLA + MoE (`deepseek_v2` / `deepseek_v3`).
+    DeepSeek,
     /// Any other Hugging Face checkpoint architecture without a dedicated schema yet.
     Other,
 }
@@ -34,6 +40,9 @@ impl ModelArch {
             Self::Llama => "llama",
             Self::Qwen3 => "qwen3",
             Self::Qwen3Moe => "qwen3_moe",
+            Self::Mistral => "mistral",
+            Self::Gemma => "gemma",
+            Self::DeepSeek => "deepseek",
             Self::Other => "generic",
         }
     }
@@ -44,7 +53,13 @@ impl ModelArch {
         match self {
             Self::Inkling2 => Some("inkling-2-mini"),
             Self::Qwen4Moe => Some("qwen4-35b-a3b"),
-            Self::Llama | Self::Qwen3 | Self::Qwen3Moe | Self::Other => None,
+            Self::Llama
+            | Self::Qwen3
+            | Self::Qwen3Moe
+            | Self::Mistral
+            | Self::Gemma
+            | Self::DeepSeek
+            | Self::Other => None,
         }
     }
 
@@ -76,7 +91,13 @@ impl ModelArch {
                 dflash2: true,
                 max_batch: crate::models::qwen4::MAX_QWEN4_STREAMS,
             },
-            Self::Llama | Self::Qwen3 | Self::Qwen3Moe | Self::Other => ModelCapabilities {
+            Self::Llama
+            | Self::Qwen3
+            | Self::Qwen3Moe
+            | Self::Mistral
+            | Self::Gemma
+            | Self::DeepSeek
+            | Self::Other => ModelCapabilities {
                 serve_cuda: false,
                 serve_mlx: true,
                 plan: false,
@@ -221,6 +242,33 @@ pub fn detect_model_arch_str(text: &str) -> anyhow::Result<ModelArch> {
             .any(|a| a.starts_with("LlamaFor") || a.starts_with("MllamaFor"))
     {
         return Ok(ModelArch::Llama);
+    }
+
+    if matches!(top_type, Some("mistral" | "mixtral"))
+        || matches!(nested_type, Some("mistral" | "mixtral"))
+        || probe
+            .architectures
+            .iter()
+            .any(|a| a.starts_with("MistralFor") || a.starts_with("MixtralFor"))
+    {
+        return Ok(ModelArch::Mistral);
+    }
+
+    if top_type.is_some_and(|t| t.starts_with("gemma"))
+        || nested_type.is_some_and(|t| t.starts_with("gemma"))
+        || probe.architectures.iter().any(|a| a.starts_with("Gemma"))
+    {
+        return Ok(ModelArch::Gemma);
+    }
+
+    if top_type.is_some_and(|t| t.starts_with("deepseek"))
+        || nested_type.is_some_and(|t| t.starts_with("deepseek"))
+        || probe
+            .architectures
+            .iter()
+            .any(|a| a.starts_with("Deepseek"))
+    {
+        return Ok(ModelArch::DeepSeek);
     }
 
     Ok(ModelArch::Other)
@@ -398,28 +446,44 @@ impl ModelConfig {
                 file.text_config.validate()?;
                 Ok(Self::Qwen4Moe(Box::new(file.text_config)))
             }
-            arch @ (ModelArch::Llama | ModelArch::Qwen3 | ModelArch::Qwen3Moe) => {
+            arch @ (ModelArch::Llama
+            | ModelArch::Qwen3
+            | ModelArch::Qwen3Moe
+            | ModelArch::Mistral
+            | ModelArch::Gemma) => {
                 let cfg = TransformerConfig::from_json_str(text)?;
                 Ok(Self::Transformer(arch, Box::new(cfg)))
             }
-            ModelArch::Other => Ok(Self::Other(Box::new(GenericConfig::from_json_str(text)?))),
+            ModelArch::DeepSeek | ModelArch::Other => {
+                Ok(Self::Other(Box::new(GenericConfig::from_json_str(text)?)))
+            }
         }
     }
 
     /// Architecture family of this configuration.
     #[must_use]
-    pub const fn arch(&self) -> ModelArch {
+    pub fn arch(&self) -> ModelArch {
         match self {
             Self::Inkling2(_) => ModelArch::Inkling2,
             Self::Qwen4Moe(_) => ModelArch::Qwen4Moe,
             Self::Transformer(arch, _) => *arch,
-            Self::Other(_) => ModelArch::Other,
+            Self::Other(g) => {
+                if g.model_type
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("deepseek"))
+                    || g.architectures.iter().any(|a| a.starts_with("Deepseek"))
+                {
+                    ModelArch::DeepSeek
+                } else {
+                    ModelArch::Other
+                }
+            }
         }
     }
 
     /// Runtime capabilities of this architecture.
     #[must_use]
-    pub const fn capabilities(&self) -> ModelCapabilities {
+    pub fn capabilities(&self) -> ModelCapabilities {
         self.arch().capabilities()
     }
 
@@ -615,11 +679,26 @@ mod tests {
             "vocab_size": 129280
         }"#;
         let ds_cfg = ModelConfig::from_json_str(deepseek).unwrap();
-        assert_eq!(ds_cfg.arch(), ModelArch::Other);
+        assert_eq!(ds_cfg.arch(), ModelArch::DeepSeek);
         assert_eq!(
             ds_cfg.summary_line(),
             "arch deepseek_v3 | hidden 7168 | layers 61 | experts 256 top-8 width 2048 | vocab 129280"
         );
+
+        let gemma = r#"{
+            "model_type": "gemma3_text",
+            "architectures": ["Gemma3ForCausalLM"],
+            "hidden_size": 3840,
+            "num_hidden_layers": 48,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "head_dim": 256,
+            "intermediate_size": 15360,
+            "vocab_size": 262208
+        }"#;
+        let g_cfg = ModelConfig::from_json_str(gemma).unwrap();
+        assert_eq!(g_cfg.arch(), ModelArch::Gemma);
+        assert_eq!(g_cfg.hidden_size(), Some(3840));
     }
 
     #[test]

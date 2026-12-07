@@ -92,6 +92,7 @@ pub struct Job {
 }
 
 impl Job {
+    #[must_use]
     pub fn new(
         prompt: Vec<u32>,
         max_tokens: usize,
@@ -287,23 +288,9 @@ pub enum Event {
     /// The engine took the job from its queue.
     Started,
     /// Prompt tokens whose state came from the prefix cache.
-    #[cfg_attr(
-        not(any(target_os = "linux", test)),
-        expect(
-            dead_code,
-            reason = "only the CUDA backend and tests report cache hits"
-        )
-    )]
     Cached(usize),
     /// The next `Tokens` come from one speculation round, or from a plain step under
     /// `--fallback`.
-    #[cfg_attr(
-        not(any(target_os = "linux", test)),
-        expect(
-            dead_code,
-            reason = "only the CUDA backend and tests report speculation"
-        )
-    )]
     Round,
     /// Inline small token batch (`1..=SMALL_TOKENS_CAP`), avoiding per-step heap
     /// allocation on the GPU engine thread.
@@ -311,10 +298,6 @@ pub enum Event {
     Tokens(Vec<u32>),
     /// The vision tower's work on the prompt's images, after the prefill of a prompt with
     /// any, before the first tokens.
-    #[cfg_attr(
-        not(any(target_os = "linux", test)),
-        expect(dead_code, reason = "only the Linux engine runs jobs")
-    )]
     Images(ImageStats),
     Done(Finish),
     Failed(String),
@@ -357,10 +340,6 @@ pub(crate) fn starts_with_chained(first: &[u32], second: &[u32], prefix: &[u32])
 }
 
 /// How to load the model.
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(dead_code, reason = "only the Linux engine runs jobs")
-)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent switches from the command line"
@@ -472,6 +451,59 @@ pub struct VisionOptions {
     pub max_pixels: usize,
 }
 
+impl Options {
+    /// Sensible default engine options for loading `model_dir` from Rust code.
+    #[must_use]
+    pub fn for_model_dir(model_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            model_dir: model_dir.into(),
+            capacity: None,
+            memory: None,
+            margin: None,
+            prefill_chunk: None,
+            fp8_weights: true,
+            output_projection: siphon::OutputProjection::default(),
+            lm_head: None,
+            kv: "fp8".to_owned(),
+            widths: vec![2, 4, 8],
+            queue: 8,
+            streams: 1,
+            drafter: None,
+            draft: "auto".to_owned(),
+            draft_weights: "auto".to_owned(),
+            draft_shortlist: None,
+            draft_context_rows: None,
+            fallback: false,
+            spec_tree: false,
+            prefix_entries: 1,
+            prefix_ttl: std::time::Duration::from_secs(600),
+            host_cache: 0,
+            cache_dir: None,
+            disk_cache: 0,
+            disk_cache_ttl: std::time::Duration::from_secs(3600),
+            prefill_attention: "fp8".to_owned(),
+            prefill_dense: "bf16".to_owned(),
+            expert_activations: "bf16".to_owned(),
+            nvfp4_scales: siphon::Nvfp4ScaleFormat::default(),
+            mxfp8_experts: siphon::Mxfp8ExpertFormat::default(),
+            offload_experts: 0,
+            greedy: false,
+            decode_floor: 20.0,
+            piggyback_budget: None,
+            vision: None,
+            accept_margin: 0.0,
+            spec_beta: None,
+            draft_temp_scale: 0.85,
+            group_by_confidence: false,
+            moe_top_k: 8,
+            moe_min_k: 4,
+            moe_prune: 0.0,
+            abliterate: None,
+            abliterate_scale: 1.0,
+        }
+    }
+}
+
 /// Sends jobs to the engine thread.
 #[derive(Clone)]
 pub struct Engine {
@@ -485,7 +517,7 @@ pub struct Engine {
 }
 
 /// Why the engine did not take a job.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     Busy,
     /// The server drains before it stops ([`Engine::drain`]).
@@ -496,6 +528,7 @@ pub enum Refused {
 impl Refused {
     pub const ALL: [Self; 3] = [Self::Busy, Self::Draining, Self::Stopped];
 
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Busy => "queue_full",
@@ -507,6 +540,7 @@ impl Refused {
 
 impl Engine {
     /// Prompt and generated tokens that one job may hold together.
+    #[must_use]
     pub fn max_context(&self) -> usize {
         self.max_context
     }
@@ -525,6 +559,7 @@ impl Engine {
     }
 
     /// Jobs that one submission may hold: as many as run and wait at once.
+    #[must_use]
     pub fn max_jobs(&self) -> usize {
         self.queue + self.streams
     }
@@ -564,11 +599,13 @@ impl Engine {
         self.control.draining.store(true, Ordering::Relaxed);
     }
 
+    #[must_use]
     pub fn draining(&self) -> bool {
         self.control.draining.load(Ordering::Relaxed)
     }
 
     /// Jobs running and jobs waiting.
+    #[must_use]
     pub fn counts(&self) -> (usize, usize) {
         let counts = self.load.counts();
         (counts.running, counts.waiting)
@@ -599,6 +636,7 @@ impl Engine {
 #[cfg(test)]
 impl Engine {
     /// An engine without a GPU thread: its jobs arrive on the receiver, for tests.
+    #[must_use]
     pub fn fake(max_context: usize) -> (Self, mpsc::Receiver<Vec<Job>>) {
         let (jobs, receiver) = mpsc::sync_channel(8);
         let engine = Self {
@@ -624,13 +662,14 @@ pub fn start(
 }
 
 mod batch;
+pub use batch::start_continuous_batch as start_batch_model;
 #[cfg(target_os = "linux")]
 mod qwen4;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod mlx;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(super) use mlx::start;
+pub use mlx::start;
 
 #[cfg(target_os = "linux")]
 pub use cuda::start;

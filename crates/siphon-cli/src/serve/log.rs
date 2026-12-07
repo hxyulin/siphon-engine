@@ -164,10 +164,6 @@ impl RequestLog {
 
     /// The engine's summary of a job: the prefix cache tier its prompt came from, if any,
     /// and what it did.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only the Linux engine runs jobs")
-    )]
     pub fn engine(&self, tier: Option<&'static str>, summary: String) {
         let mut f = self.fields();
         f.tier = f.tier.or(tier);

@@ -68,6 +68,7 @@ impl InvalidRequest {
     }
 
     /// The field's path, if the error is about one field.
+    #[must_use]
     pub fn param(&self) -> Option<&str> {
         self.param.as_deref()
     }
@@ -146,6 +147,7 @@ const QUOTE_CHARS: usize = 60;
 
 /// A value and its JSON type, for an error message: `"0.9" (a string)`, `5 (a number)`,
 /// `an object`.
+#[must_use]
 pub fn describe(value: &Value) -> String {
     match value {
         Value::Null => "null".to_owned(),
@@ -158,6 +160,7 @@ pub fn describe(value: &Value) -> String {
 }
 
 /// `s` in JSON quotes, cut after [`QUOTE_CHARS`] characters.
+#[must_use]
 pub fn quote(s: &str) -> String {
     match s.char_indices().nth(QUOTE_CHARS) {
         Some((end, _)) => format!("{}...", Value::from(&s[..end])),
@@ -182,6 +185,7 @@ fn hint(accepted: &str, got: &Value) -> String {
 }
 
 /// One of `names`, quoted and joined for a message: `"a", "b" or "c"`.
+#[must_use]
 pub fn one_of(names: &[&str]) -> String {
     let quoted: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
     match quoted.split_last() {
@@ -194,6 +198,7 @@ pub fn one_of(names: &[&str]) -> String {
 /// A serde message from deserializing a request, such as `invalid type: string "0.7",
 /// expected f64 at line 1 column 35`, in the words of [`InvalidRequest::expected`]:
 /// `expected a number, got "0.7" (a string); send 0.7 as a JSON number, not a string`.
+#[must_use]
 pub fn serde_detail(message: &str) -> String {
     let message = match message.rfind(" at line ") {
         Some(at) if message[at..].contains(" column ") => &message[..at],

@@ -1,25 +1,25 @@
 //! `siphon serve`: an OpenAI-compatible chat server for supported LLM checkpoints on one GPU.
 
 mod anthropic;
-mod chat;
+pub mod chat;
 mod cli;
-mod engine;
-mod invalid;
+pub mod engine;
+pub mod invalid;
 mod keepalive;
 mod log;
 mod metrics;
 mod openai;
-mod parse;
+pub mod parse;
 mod piggyback;
-mod request;
+pub(crate) mod request;
 mod responses;
 #[cfg(test)]
 mod server_tests;
 mod sse;
-mod stop;
+pub mod stop;
 mod timings;
 mod tokenize;
-mod vision;
+pub mod vision;
 
 use std::{env, net::SocketAddr, process::ExitCode, sync::Arc, time::SystemTime};
 

@@ -22,14 +22,7 @@ use super::{CANCELLED, Control, Engine, Event, Finish, Job};
 
 /// Spawns a dedicated worker thread that loads a [`BatchModel`] and serves
 /// requests through [`run_continuous_batch`].
-#[cfg_attr(
-    all(not(target_os = "linux"), not(test)),
-    expect(
-        dead_code,
-        reason = "called by CUDA backends on Linux and by unit tests"
-    )
-)]
-pub(super) fn start_continuous_batch<B, F>(
+pub fn start_continuous_batch<B, F>(
     thread_name: &str,
     queue_len: usize,
     stop: Vec<u32>,

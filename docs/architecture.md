@@ -9,7 +9,25 @@ Siphon is structured so host-side checkpoint metadata, memory planning, and runt
 | `crates/siphon` | `siphon-engine` | Architecture detection (`arch::ModelArch`, `ModelConfig`, `ModelCapabilities`), safetensors mmap (`Checkpoint`), shared runtime traits (`runtime::{BatchModel, SamplingParams, SpecStepOutput, BackendKind}`), per-architecture configs & host memory planners (`models::{inkling2, qwen4, transformer}`), prefix hashing, coupled race & spec trees. | GPU driver bindings, HTTP/SSE serving, tokenizers. |
 | `crates/siphon-cuda` | `siphon-cuda` | Linux NVIDIA GPU runtime (`Gpu`, `vmm`), CUDA/PTX kernels (`ops/`), per-architecture CUDA model implementations (Inkling 2 Mini, Qwen 4 MoE, future architectures), speculative drafters (`DSpark`, `MTP`, `DFlash 2`), benchmark/parity binaries. | HTTP server, OpenAI/Anthropic protocol translation. |
 | `crates/siphon-mlx` | `siphon-mlx` | Apple Silicon MLX-LM worker (`worker.py`) for any checkpoint supported by `mlx_lm.utils.load_model`, with automatic trimmable KV prefix reuse across turns. | Model-specific chat formatting or HTTP routes. |
-| `crates/siphon-cli` | `siphon-cli` | `siphon` CLI (`inspect`, `plan`, `serve`, `archive`, `completions`), OpenAI / Anthropic / Responses HTTP APIs, chat protocols (`serve::chat::ChatProtocol`, `serve::parse::Parser`), and the shared continuous-batching worker loop (`serve::engine::batch`) driving any `siphon::BatchModel`. | Model weight formats or CUDA kernel details. |
+| `crates/siphon-cli` | `siphon-cli` | `siphon` CLI (`inspect`, `plan`, `serve`, `archive`, `completions`), public Rust SDK (`siphon_cli::{Siphon, ChatRequest, ChatMessage, chat, parse, stop, engine}`), OpenAI / Anthropic / Responses HTTP APIs, chat protocols (`ChatProtocol`: Inkling, ChatML, Llama 3, Gemma, DeepSeek, Generic), and the shared continuous-batching worker loop (`serve::engine::batch`) driving any `siphon::BatchModel`. | Model weight formats or CUDA kernel details. |
+
+## Rust Library API
+
+Siphon exposes both low-level and high-level Rust APIs:
+
+- **`siphon` (`siphon-engine`):** host-side `ModelConfig`, `ModelArch`, `ModelCapabilities`, `Checkpoint`, `BatchModel`, `SamplingParams`, `SpecStepOutput`, `Qwen4CapacityPlan`, and `TransformerConfig`.
+- **`siphon-cuda` / `siphon-mlx`:** direct backend model structs (`Model`, `Qwen4Model`, `siphon_mlx::Model`).
+- **`siphon-cli` (library + binary):**
+  - `siphon_cli::{Siphon, ChatRequest, ChatMessage, ChatResponse, EngineOptions}`: high-level chat & streaming SDK (`Siphon::load` for native CUDA/MLX, or `Siphon::from_batch_model` for any custom `BatchModel`).
+  - `siphon_cli::{chat::Vocab, parse::Parser, stop::Stops, SamplingDefaults}`: standalone tokenizer, chat template rendering, streaming `<think>` / `<tool_call>` parsing, and stop-string filtering.
+
+## CUDA Kernel Transferability Tiers
+
+When adding a new architecture on CUDA (`crates/siphon-cuda/src/ops/`), kernels fall into three tiers:
+
+1. **Directly reusable (arbitrary dimensions, zero tuning):** `ops::cublaslt` (BF16/FP8/NVFP4 GEMMs), `ops::linear_rows` (prefill/batched Tensor Core GEMMs), `ops::linear_{fp8,nvfp4}::quantize_any`, `ops::norm`, `ops::elementwise`, `ops::sample`, and `ops::spec`.
+2. **Template-instantiated (add a `K`/`D`/`GQA` instantiation, ~85–90% of peak):** warp-row FP8/NVFP4 GEMVs (`template<int K>`), GQA FlashAttention (`HEAD_DIM ∈ {64, 128, 256}`, `GQA ∈ {1, 2, 4, 8}`), and routed MoE GEMMs (`E`, `top_k`, `inter`).
+3. **Architecture-specific fusions & GPU wave/PDL tuning (final ~10–15% of `B=1` speed):** model-unique structures (Inkling looped AttnRes + short-conv; Qwen 4 4-stream HC + fused GDN + QSA sparse indexer + PLE) and SM-specific wave sizing / late-PDL / L2 prefetch pacing.
 
 ## Adding a New Model Architecture
 

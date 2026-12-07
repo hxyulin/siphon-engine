@@ -16,7 +16,7 @@ use crate::serve::{
 
 const DEFAULT_CONTEXT: usize = 8192;
 
-pub(in crate::serve) fn start(
+pub fn start(
     options: &Options,
     stop: Vec<u32>,
     _warmup: Vec<u32>,

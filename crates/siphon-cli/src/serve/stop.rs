@@ -15,6 +15,7 @@ pub struct Stops {
 
 impl Stops {
     /// Stop strings, none of them empty.
+    #[must_use]
     pub fn new(stops: Vec<String>) -> Self {
         debug_assert!(stops.iter().all(|s| !s.is_empty()));
         let mut max_len = 0;
@@ -36,6 +37,7 @@ impl Stops {
 
     /// Whether no stop strings are configured.
     #[inline]
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.strings.is_empty()
     }
@@ -47,7 +49,6 @@ impl Stops {
 
     /// Takes the next piece of text and returns what may be sent: the text before a stop
     /// string, less a tail that could be the start of one. Returns nothing after a match.
-    #[cfg_attr(not(test), expect(dead_code, reason = "kept for tests"))]
     pub fn push(&mut self, text: &str) -> String {
         let mut buf = text.to_owned();
         self.filter(&mut buf);
@@ -109,6 +110,7 @@ impl Stops {
     }
 
     /// The stop string that matched, if one did.
+    #[must_use]
     pub fn matched(&self) -> Option<&str> {
         self.matched.map(|i| self.strings[i].as_str())
     }

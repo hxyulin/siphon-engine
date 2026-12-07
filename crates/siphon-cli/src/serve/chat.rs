@@ -43,6 +43,35 @@ pub struct Llama3Special {
     pub end_of_text: Option<u32>,
 }
 
+/// Special tokens for Google Gemma 2 / Gemma 3 Instruct models.
+#[derive(Clone, Copy, Debug)]
+pub struct GemmaSpecial {
+    pub bos: Option<u32>,
+    pub eos: Option<u32>,
+    pub start_of_turn: u32,
+    pub end_of_turn: u32,
+}
+
+/// Special tokens for DeepSeek V2 / V3 / R1 chat models.
+#[derive(Clone, Copy, Debug)]
+pub struct DeepSeekSpecial {
+    pub bos: Option<u32>,
+    pub eos: u32,
+    pub user: u32,
+    pub assistant: u32,
+    pub think_start: Option<u32>,
+    pub think_end: Option<u32>,
+}
+
+/// Generic fallback special tokens for checkpoints without a recognized chat framing.
+#[derive(Clone, Copy, Debug)]
+pub struct GenericSpecial {
+    pub bos: Option<u32>,
+    pub eos: u32,
+    pub think_start: Option<u32>,
+    pub think_end: Option<u32>,
+}
+
 /// Detected chat framing and output-parsing protocol for a checkpoint's tokenizer.
 #[derive(Clone, Copy, Debug)]
 pub enum ChatProtocol {
@@ -52,6 +81,12 @@ pub enum ChatProtocol {
     ChatMl(ChatMlSpecial),
     /// Meta Llama 3 Instruct (`<|begin_of_text|>` / `<|start_header_id|>` / `<|eot_id|>`).
     Llama3(Llama3Special),
+    /// Google Gemma 2 / 3 Instruct (`<start_of_turn>` / `<end_of_turn>`).
+    Gemma(GemmaSpecial),
+    /// DeepSeek V2 / V3 / R1 (`<｜User｜>` / `<｜Assistant｜>` / `<｜end▁of▁sentence｜>`).
+    DeepSeek(DeepSeekSpecial),
+    /// Fallback plain text framing using the tokenizer's EOS token.
+    Generic(GenericSpecial),
 }
 
 /// Ids of the special tokens that frame Inkling messages.
@@ -229,6 +264,7 @@ pub enum Thinking {
 
 impl Thinking {
     /// The effort the system block states.
+    #[must_use]
     pub fn effort(self) -> f64 {
         match self {
             Self::Effort(effort) => effort,
@@ -240,6 +276,7 @@ impl Thinking {
     /// [`Ending::Generate`] becomes [`Ending::Answer`]. A request with tools keeps effort
     /// 0's own thinking, because the model decides on a tool call there: after the
     /// prompt's thought it answers in text instead of calling the tool.
+    #[must_use]
     pub fn ending<'a>(self, ending: Ending<'a>, tools: &[Value]) -> Ending<'a> {
         match (self, ending) {
             (Self::Off, Ending::Generate) if tools.is_empty() => Ending::Answer,
@@ -266,6 +303,10 @@ impl Vocab {
     }
 
     /// Builds a [`Vocab`] from an already-loaded HuggingFace [`Tokenizer`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "detects Inkling, ChatML, Llama 3, Gemma, DeepSeek, or Generic special-token tables"
+    )]
     pub fn from_tokenizer(mut tokenizer: Tokenizer) -> anyhow::Result<Self> {
         tokenizer.set_encode_special_tokens(true);
         let opt_id = |names: &[&str]| names.iter().find_map(|name| tokenizer.token_to_id(name));
@@ -306,11 +347,37 @@ impl Vocab {
                 eot_id: id(&["<|eot_id|>"])?,
                 end_of_text: opt_id(&["<|end_of_text|>"]),
             })
+        } else if tokenizer.token_to_id("<start_of_turn>").is_some() {
+            ChatProtocol::Gemma(GemmaSpecial {
+                bos: opt_id(&["<bos>", "<s>"]),
+                eos: opt_id(&["<eos>", "</s>"]),
+                start_of_turn: id(&["<start_of_turn>"])?,
+                end_of_turn: id(&["<end_of_turn>"])?,
+            })
+        } else if tokenizer.token_to_id("<｜User｜>").is_some() {
+            ChatProtocol::DeepSeek(DeepSeekSpecial {
+                bos: opt_id(&["<｜begin▁of▁sentence｜>", "<bos>", "<s>"]),
+                eos: id(&["<｜end▁of▁sentence｜>", "<|eos_token|>", "</s>"])?,
+                user: id(&["<｜User｜>"])?,
+                assistant: id(&["<｜Assistant｜>"])?,
+                think_start: opt_id(&["<think>"]),
+                think_end: opt_id(&["</think>"]),
+            })
+        } else if let Some(eos) = opt_id(&[
+            "</s>",
+            "<|endoftext|>",
+            "<|end_of_text|>",
+            "<eos>",
+            "<|eos_token|>",
+        ]) {
+            ChatProtocol::Generic(GenericSpecial {
+                bos: opt_id(&["<s>", "<bos>", "<|begin_of_text|>"]),
+                eos,
+                think_start: opt_id(&["<think>"]),
+                think_end: opt_id(&["</think>"]),
+            })
         } else {
-            anyhow::bail!(
-                "unsupported chat tokenizer: expected Inkling (<|message_model|>), \
-                 ChatML (<|im_start|>), or Llama 3 (<|start_header_id|>) special tokens"
-            );
+            anyhow::bail!("unsupported tokenizer: no recognized chat markers or EOS token found");
         };
         #[cfg(test)]
         let special = match protocol {
@@ -323,6 +390,21 @@ impl Vocab {
             ChatProtocol::Llama3(l) => Special {
                 endoftext: l.end_of_text.unwrap_or(0),
                 content_model_end_sampling: l.eot_id,
+                ..Special::default()
+            },
+            ChatProtocol::Gemma(g) => Special {
+                endoftext: g.eos.unwrap_or(g.end_of_turn),
+                content_model_end_sampling: g.end_of_turn,
+                ..Special::default()
+            },
+            ChatProtocol::DeepSeek(d) => Special {
+                endoftext: d.eos,
+                content_model_end_sampling: d.eos,
+                ..Special::default()
+            },
+            ChatProtocol::Generic(g) => Special {
+                endoftext: g.eos,
+                content_model_end_sampling: g.eos,
                 ..Special::default()
             },
         };
@@ -410,8 +492,15 @@ impl Vocab {
     }
 
     /// Ids in the vocabulary, special tokens included.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.tokenizer.get_vocab_size(true)
+    }
+
+    /// Whether the vocabulary has no tokens.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Whether `id` is a special token, which carries no text.
@@ -442,6 +531,17 @@ impl Vocab {
                 }
                 out
             }
+            ChatProtocol::Gemma(g) => {
+                let mut out = vec![g.end_of_turn];
+                if let Some(eos) = g.eos
+                    && eos != g.end_of_turn
+                {
+                    out.push(eos);
+                }
+                out
+            }
+            ChatProtocol::DeepSeek(d) => vec![d.eos],
+            ChatProtocol::Generic(g) => vec![g.eos],
         }
     }
 
@@ -451,6 +551,9 @@ impl Vocab {
             ChatProtocol::Inkling(s) => s.content_model_end_sampling,
             ChatProtocol::ChatMl(c) => c.im_end,
             ChatProtocol::Llama3(l) => l.eot_id,
+            ChatProtocol::Gemma(g) => g.end_of_turn,
+            ChatProtocol::DeepSeek(d) => d.eos,
+            ChatProtocol::Generic(g) => g.eos,
         }
     }
 
@@ -498,6 +601,15 @@ impl Vocab {
             }
             ChatProtocol::Llama3(l) => {
                 return self.render_llama3(l, messages, tools, ending);
+            }
+            ChatProtocol::Gemma(g) => {
+                return self.render_gemma(g, messages, tools, ending);
+            }
+            ChatProtocol::DeepSeek(d) => {
+                return self.render_deepseek(d, messages, tools, ending);
+            }
+            ChatProtocol::Generic(g) => {
+                return self.render_generic(g, messages, tools, ending);
             }
         };
         let mut images = Collector::new(self.vision.as_ref());
@@ -1100,6 +1212,261 @@ impl Vocab {
             images: Vec::new(),
         })
     }
+
+    /// Renders OpenAI chat messages using the Gemma `<start_of_turn>` / `<end_of_turn>` protocol.
+    fn render_gemma(
+        &self,
+        g: GemmaSpecial,
+        messages: &[Value],
+        tools: &[Value],
+        ending: &Ending<'_>,
+    ) -> Result<Rendered, InvalidRequest> {
+        let continuing = matches!(ending, Ending::Continue);
+        check_continue_last_assistant(continuing, messages)?;
+        let mut ids = Vec::with_capacity(messages.len().saturating_mul(32).max(64));
+        if let Some(bos) = g.bos {
+            ids.push(bos);
+        }
+        let mut system_prefix = String::new();
+        if !tools.is_empty() {
+            system_prefix.push_str("Available functions:\n");
+            for t in tools {
+                system_prefix.push_str(&t.to_string());
+                system_prefix.push('\n');
+            }
+            system_prefix.push('\n');
+        }
+        for (i, message) in messages.iter().enumerate() {
+            let open = continuing && i + 1 == messages.len();
+            let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+            let role = message_role(message).map_err(at)?;
+            let text = extract_text_content(message).map_err(at)?;
+            match role {
+                "system" | "developer" => {
+                    system_prefix.push_str(&text);
+                    system_prefix.push_str("\n\n");
+                }
+                "user" | "tool" => {
+                    ids.push(g.start_of_turn);
+                    self.encode_into("user\n", &mut ids);
+                    if !system_prefix.is_empty() {
+                        self.encode_into(&system_prefix, &mut ids);
+                        system_prefix.clear();
+                    }
+                    self.encode_into(&text, &mut ids);
+                    ids.push(g.end_of_turn);
+                    self.encode_into("\n", &mut ids);
+                }
+                "assistant" => {
+                    ids.push(g.start_of_turn);
+                    self.encode_into("model\n", &mut ids);
+                    self.encode_into(&text, &mut ids);
+                    if !open {
+                        ids.push(g.end_of_turn);
+                        self.encode_into("\n", &mut ids);
+                    }
+                }
+                _ => unreachable!("validated by message_role"),
+            }
+        }
+        if !system_prefix.is_empty() {
+            ids.push(g.start_of_turn);
+            self.encode_into("user\n", &mut ids);
+            self.encode_into(&system_prefix, &mut ids);
+            ids.push(g.end_of_turn);
+            self.encode_into("\n", &mut ids);
+        }
+        match ending {
+            Ending::Generate | Ending::Answer | Ending::AnyCall => {
+                ids.push(g.start_of_turn);
+                self.encode_into("model\n", &mut ids);
+            }
+            Ending::Call(name) => {
+                ids.push(g.start_of_turn);
+                self.encode_into("model\n{\"name\":", &mut ids);
+                let quoted = serde_json::to_string(name).expect("string JSON encodes");
+                self.encode_into(&quoted, &mut ids);
+                self.encode_into(",\"arguments\":", &mut ids);
+            }
+            Ending::Bare | Ending::Continue => {}
+        }
+        Ok(Rendered {
+            ids,
+            images: Vec::new(),
+        })
+    }
+
+    /// Renders OpenAI chat messages using the DeepSeek `<｜User｜>` / `<｜Assistant｜>` protocol.
+    fn render_deepseek(
+        &self,
+        d: DeepSeekSpecial,
+        messages: &[Value],
+        tools: &[Value],
+        ending: &Ending<'_>,
+    ) -> Result<Rendered, InvalidRequest> {
+        let continuing = matches!(ending, Ending::Continue);
+        check_continue_last_assistant(continuing, messages)?;
+        let mut ids = Vec::with_capacity(messages.len().saturating_mul(32).max(64));
+        if let Some(bos) = d.bos {
+            ids.push(bos);
+        }
+        if !tools.is_empty() {
+            self.encode_into("Available functions:\n", &mut ids);
+            for t in tools {
+                self.encode_into(&t.to_string(), &mut ids);
+                self.encode_into("\n", &mut ids);
+            }
+            self.encode_into("\n", &mut ids);
+        }
+        for (i, message) in messages.iter().enumerate() {
+            let open = continuing && i + 1 == messages.len();
+            let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+            let role = message_role(message).map_err(at)?;
+            let text = extract_text_content(message).map_err(at)?;
+            match role {
+                "system" | "developer" => {
+                    self.encode_into(&text, &mut ids);
+                    self.encode_into("\n", &mut ids);
+                }
+                "user" | "tool" => {
+                    ids.push(d.user);
+                    self.encode_into(&text, &mut ids);
+                }
+                "assistant" => {
+                    ids.push(d.assistant);
+                    self.encode_into(&text, &mut ids);
+                    if !open {
+                        ids.push(d.eos);
+                    }
+                }
+                _ => unreachable!("validated by message_role"),
+            }
+        }
+        match ending {
+            Ending::Generate => {
+                ids.push(d.assistant);
+                if let Some(ts) = d.think_start {
+                    ids.push(ts);
+                }
+            }
+            Ending::Answer | Ending::AnyCall => {
+                ids.push(d.assistant);
+                if let (Some(ts), Some(te)) = (d.think_start, d.think_end) {
+                    ids.push(ts);
+                    ids.push(te);
+                }
+            }
+            Ending::Call(name) => {
+                ids.push(d.assistant);
+                self.encode_into("{\"name\":", &mut ids);
+                let quoted = serde_json::to_string(name).expect("string JSON encodes");
+                self.encode_into(&quoted, &mut ids);
+                self.encode_into(",\"arguments\":", &mut ids);
+            }
+            Ending::Bare | Ending::Continue => {}
+        }
+        Ok(Rendered {
+            ids,
+            images: Vec::new(),
+        })
+    }
+
+    /// Fallback chat rendering for tokenizers without recognized chat control tokens.
+    fn render_generic(
+        &self,
+        g: GenericSpecial,
+        messages: &[Value],
+        tools: &[Value],
+        ending: &Ending<'_>,
+    ) -> Result<Rendered, InvalidRequest> {
+        let continuing = matches!(ending, Ending::Continue);
+        check_continue_last_assistant(continuing, messages)?;
+        let mut ids = Vec::with_capacity(messages.len().saturating_mul(32).max(64));
+        if let Some(bos) = g.bos {
+            ids.push(bos);
+        }
+        if !tools.is_empty() {
+            self.encode_into("System: Available functions:\n", &mut ids);
+            for t in tools {
+                self.encode_into(&t.to_string(), &mut ids);
+                self.encode_into("\n", &mut ids);
+            }
+        }
+        for (i, message) in messages.iter().enumerate() {
+            let open = continuing && i + 1 == messages.len();
+            let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+            let role = message_role(message).map_err(at)?;
+            let text = extract_text_content(message).map_err(at)?;
+            let label = match role {
+                "system" | "developer" => "System",
+                "user" => "User",
+                "assistant" => "Assistant",
+                "tool" => "Tool",
+                _ => unreachable!("validated by message_role"),
+            };
+            self.encode_into(label, &mut ids);
+            self.encode_into(": ", &mut ids);
+            self.encode_into(&text, &mut ids);
+            if !open {
+                self.encode_into("\n", &mut ids);
+            }
+        }
+        match ending {
+            Ending::Generate | Ending::Answer | Ending::AnyCall => {
+                self.encode_into("Assistant: ", &mut ids);
+            }
+            Ending::Call(name) => {
+                self.encode_into("Assistant: {\"name\":", &mut ids);
+                let quoted = serde_json::to_string(name).expect("string JSON encodes");
+                self.encode_into(&quoted, &mut ids);
+                self.encode_into(",\"arguments\":", &mut ids);
+            }
+            Ending::Bare | Ending::Continue => {}
+        }
+        Ok(Rendered {
+            ids,
+            images: Vec::new(),
+        })
+    }
+}
+
+fn check_continue_last_assistant(
+    continuing: bool,
+    messages: &[Value],
+) -> Result<(), InvalidRequest> {
+    if continuing
+        && messages
+            .last()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            != Some("assistant")
+    {
+        let last = messages
+            .last()
+            .and_then(|m| m.get("role"))
+            .map_or_else(|| "no message".to_owned(), crate::serve::invalid::describe);
+        return Err(InvalidRequest::field(
+            "continue_final_message",
+            format!("needs an assistant message last, but the last role is {last}"),
+        ));
+    }
+    Ok(())
+}
+
+fn message_role(message: &Value) -> Result<&str, InvalidRequest> {
+    let role_value = message.get("role").unwrap_or(&Value::Null);
+    let role = role_value
+        .as_str()
+        .ok_or_else(|| InvalidRequest::expected("role", &one_of(&ROLES), role_value))?;
+    if ROLES.contains(&role) {
+        Ok(role)
+    } else {
+        Err(InvalidRequest::expected(
+            "role",
+            &one_of(&ROLES),
+            role_value,
+        ))
+    }
 }
 
 /// Extracts concatenated plain text from an OpenAI message's `content` field.
@@ -1383,6 +1750,7 @@ fn tool_call(call: &Value) -> Result<(&str, Map<String, Value>), InvalidRequest>
 /// Compact JSON with every object's keys sorted, as the template's
 /// `tojson(sort_keys=true, separators=(",", ":"))` writes it, streaming directly into a
 /// byte buffer without cloning the JSON tree.
+#[must_use]
 pub fn canonical_json(value: &Value) -> String {
     let mut out = Vec::with_capacity(128);
     write_canonical(value, &mut out);

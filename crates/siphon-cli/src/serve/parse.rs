@@ -15,7 +15,7 @@
 
 use serde_json::Value;
 
-use crate::serve::chat::{ChatMlSpecial, ChatProtocol, Ending, Llama3Special, Special, Vocab};
+use crate::serve::chat::{ChatMlSpecial, ChatProtocol, Ending, Special, Vocab};
 
 /// One tool call the model made.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,13 +144,31 @@ impl Parser {
                     Ending::Call(name) => (State::Tool, vocab.encode(name)),
                 }
             }
-            ChatProtocol::Llama3(_) => match ending {
-                Ending::Generate | Ending::Answer | Ending::Bare | Ending::Continue => {
-                    (State::Text, Vec::new())
+            ChatProtocol::DeepSeek(d) => {
+                let starts_thinking = d.think_start.is_some();
+                match ending {
+                    Ending::Generate | Ending::Bare => (
+                        if starts_thinking {
+                            State::Thinking
+                        } else {
+                            State::Text
+                        },
+                        Vec::new(),
+                    ),
+                    Ending::Answer | Ending::Continue => (State::Text, Vec::new()),
+                    Ending::AnyCall => (State::Tool, Vec::new()),
+                    Ending::Call(name) => (State::Tool, vocab.encode(name)),
                 }
-                Ending::AnyCall => (State::Tool, Vec::new()),
-                Ending::Call(name) => (State::Tool, vocab.encode(name)),
-            },
+            }
+            ChatProtocol::Llama3(_) | ChatProtocol::Gemma(_) | ChatProtocol::Generic(_) => {
+                match ending {
+                    Ending::Generate | Ending::Answer | Ending::Bare | Ending::Continue => {
+                        (State::Text, Vec::new())
+                    }
+                    Ending::AnyCall => (State::Tool, Vec::new()),
+                    Ending::Call(name) => (State::Tool, vocab.encode(name)),
+                }
+            }
         };
         Self {
             protocol: vocab.protocol,
@@ -171,12 +189,12 @@ impl Parser {
     }
 
     /// Ids inside thinking blocks so far.
+    #[must_use]
     pub fn reasoning_tokens(&self) -> usize {
         self.reasoning_tokens
     }
 
     /// Parses `ids` and returns what they added.
-    #[cfg_attr(not(test), expect(dead_code, reason = "kept for tests"))]
     pub fn push(&mut self, vocab: &Vocab, ids: &[u32]) -> Delta {
         let mut delta = Delta::default();
         self.push_into(vocab, ids, &mut delta);
@@ -188,7 +206,18 @@ impl Parser {
         match self.protocol {
             ChatProtocol::Inkling(s) => self.push_inkling(s, vocab, ids, delta),
             ChatProtocol::ChatMl(c) => self.push_chatml(c, vocab, ids, delta),
-            ChatProtocol::Llama3(l) => self.push_llama3(l, vocab, ids, delta),
+            ChatProtocol::Llama3(l) => {
+                self.push_simple(l.eot_id, l.end_of_text, None, None, vocab, ids, delta);
+            }
+            ChatProtocol::Gemma(g) => {
+                self.push_simple(g.end_of_turn, g.eos, None, None, vocab, ids, delta);
+            }
+            ChatProtocol::DeepSeek(d) => {
+                self.push_simple(d.eos, None, d.think_start, d.think_end, vocab, ids, delta);
+            }
+            ChatProtocol::Generic(g) => {
+                self.push_simple(g.eos, None, g.think_start, g.think_end, vocab, ids, delta);
+            }
         }
     }
 
@@ -274,10 +303,27 @@ impl Parser {
         }
     }
 
-    /// Parses Llama 3 Instruct (`<|eot_id|>`, `<|end_of_text|>`) token streams.
-    fn push_llama3(&mut self, l: Llama3Special, vocab: &Vocab, ids: &[u32], delta: &mut Delta) {
+    /// Parses simple turn/EOS-delimited token streams (Llama 3, Gemma, DeepSeek, Generic)
+    /// with optional `<think>` / `</think>` markers.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "flat optional special token IDs avoid a temporary wrapper struct"
+    )]
+    fn push_simple(
+        &mut self,
+        end_turn: u32,
+        alt_eos: Option<u32>,
+        think_start: Option<u32>,
+        think_end: Option<u32>,
+        vocab: &Vocab,
+        ids: &[u32],
+        delta: &mut Delta,
+    ) {
         for &id in ids {
-            if id == l.eot_id || l.end_of_text == Some(id) {
+            if think_start == Some(id) {
+                self.end_tool(vocab, delta);
+                self.state = State::Thinking;
+            } else if think_end == Some(id) || id == end_turn || alt_eos == Some(id) {
                 self.end_tool(vocab, delta);
                 self.state = State::Text;
             } else if vocab.is_special(id) {
@@ -300,7 +346,6 @@ impl Parser {
     }
 
     /// Ends the generation: flushes held-back bytes and an unclosed tool call.
-    #[cfg_attr(not(test), expect(dead_code, reason = "kept for tests"))]
     pub fn finish(&mut self, vocab: &Vocab) -> Delta {
         let mut delta = Delta::default();
         self.finish_into(vocab, &mut delta);
@@ -516,7 +561,6 @@ pub struct Detokenizer {
 }
 
 impl Detokenizer {
-    #[cfg_attr(not(test), expect(dead_code, reason = "kept for tests"))]
     pub fn push(&mut self, vocab: &Vocab, id: u32) -> String {
         let mut out = String::new();
         self.push_into(vocab, id, &mut out);
