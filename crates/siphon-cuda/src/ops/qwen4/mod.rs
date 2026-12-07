@@ -296,6 +296,8 @@ pub struct Qwen4Ops {
     gdn_recurrence: CudaFunction,
     gdn_recurrence_fp16: CudaFunction,
     gdn_recurrence_bf16: CudaFunction,
+    gdn_fused_step_fp16: CudaFunction,
+    gdn_fused_step_bf16: CudaFunction,
     gdn_prefill_chunk32: CudaFunction,
     gdn_chunk64_wy: CudaFunction,
     gdn_chunk64_state: CudaFunction,
@@ -314,6 +316,7 @@ pub struct Qwen4Ops {
     rms_norm_gated_vec4: CudaFunction,
     qsa_prep_kv: CudaFunction,
     qsa_prep_kv_fp8: CudaFunction,
+    qsa_prep_kv_idx_k_fp8: CudaFunction,
     qsa_prep_kv_fp8_prefill: CudaFunction,
     qsa_indexer_prep_q: CudaFunction,
     qsa_indexer_prep_q_update_k: CudaFunction,
@@ -339,6 +342,7 @@ pub struct Qwen4Ops {
     qsa_attention_fp8_split_reduce: CudaFunction,
     moe_router: CudaFunction,
     moe_router_256: CudaFunction,
+    moe_router_gemv_top8_bf16: CudaFunction,
     moe_router_dedup_256: CudaFunction,
     small_bf16_k2048_rows: CudaFunction,
     small_bf16_k2048_rows16: CudaFunction,
@@ -531,6 +535,8 @@ impl Qwen4Ops {
             gdn_recurrence: get("qwen4_gdn_recurrence")?,
             gdn_recurrence_fp16: get("qwen4_gdn_recurrence_fp16")?,
             gdn_recurrence_bf16: get("qwen4_gdn_recurrence_bf16")?,
+            gdn_fused_step_fp16: get("qwen4_gdn_fused_step_fp16")?,
+            gdn_fused_step_bf16: get("qwen4_gdn_fused_step_bf16")?,
             gdn_prefill_chunk32: get("qwen4_gdn_prefill_chunk32")?,
             gdn_chunk64_wy,
             gdn_chunk64_state: get("qwen4_gdn_chunk64_state")?,
@@ -549,6 +555,7 @@ impl Qwen4Ops {
             rms_norm_gated_vec4: get("qwen4_rms_norm_gated_vec4")?,
             qsa_prep_kv: get("qwen4_qsa_prep_kv")?,
             qsa_prep_kv_fp8: get("qwen4_qsa_prep_kv_fp8")?,
+            qsa_prep_kv_idx_k_fp8: get("qwen4_qsa_prep_kv_idx_k_fp8")?,
             qsa_prep_kv_fp8_prefill: get("qwen4_qsa_prep_kv_fp8_prefill")?,
             qsa_indexer_prep_q: get("qwen4_qsa_indexer_prep_q")?,
             qsa_indexer_prep_q_update_k: get("qwen4_qsa_indexer_prep_q_update_k")?,
@@ -574,6 +581,7 @@ impl Qwen4Ops {
             qsa_attention_fp8_split_reduce: get("qwen4_qsa_attention_fp8_split_reduce")?,
             moe_router: get("qwen4_moe_router")?,
             moe_router_256: get("qwen4_moe_router_256")?,
+            moe_router_gemv_top8_bf16: get("qwen4_moe_router_gemv_top8_bf16")?,
             moe_router_dedup_256: get("qwen4_moe_router_dedup_256")?,
             small_bf16_k2048_rows: get("qwen4_small_bf16_k2048_rows")?,
             small_bf16_k2048_rows16: get("qwen4_small_bf16_k2048_rows16")?,
@@ -1076,7 +1084,7 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let stride_i = i32::try_from(stride)?;
         let (down_fn, down_tiles, row_tiles) = if rows <= 8 {
-            (&self.hc_down_splitk_fp8_rows, 32u32, 1u32)
+            (&self.hc_down_splitk_fp8_rows, 16u32, 1u32)
         } else {
             (
                 &self.hc_down_splitk_fp8_rows16,
@@ -1136,7 +1144,7 @@ impl Qwen4Ops {
             }
         } else {
             LaunchConfig {
-                grid_dim: ((HIDDEN / 8) as u32, 1, 1),
+                grid_dim: ((HIDDEN / 16) as u32, 1, 1),
                 block_dim: (BLOCK_128, 1, 1),
                 shared_mem_bytes: 0,
             }
@@ -2439,6 +2447,88 @@ impl Qwen4Ops {
             } else {
                 args.launch_pdl(stream, func, cfg)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Fused QSA `prep_kv_fp8` + `indexer_update_k` for small dense batches (`rows <= 16`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes overflow or the CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the fused QSA KV prep + indexer key update CUDA kernel signature"
+    )]
+    pub fn qsa_prep_kv_idx_k_fp8(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        idx_qk: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        idx_k_ln_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        k_quant: &mut CudaSlice<u8>,
+        k_scales: &mut CudaSlice<bf16>,
+        v_quant: &mut CudaSlice<u8>,
+        v_scales: &mut CudaSlice<bf16>,
+        idx_tail: &mut CudaSlice<bf16>,
+        k_comp_cache: &mut CudaSlice<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
+        let q_proj_out = q_proj_out.view();
+        let k_proj_out = k_proj_out.view();
+        let v_proj_out = v_proj_out.view();
+        let idx_qk = idx_qk.view();
+        let mut q_out = q_out.view_mut();
+        let mut gate_out = gate_out.view_mut();
+        let cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(rows)?,
+                u32::try_from(num_q_heads + num_kv_heads + 1)?,
+                1,
+            ),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let rows_i = i32::try_from(rows)?;
+        let nq_i = i32::try_from(num_q_heads)?;
+        let nkv_i = i32::try_from(num_kv_heads)?;
+        // SAFETY: FP8 KV and indexer buffers cover `pos + rows`; only read-only norm weights
+        // are loaded before `pdl_wait()`.
+        unsafe {
+            let mut args = KernelArgs::default();
+            args.ptr(&q_proj_out, stream)
+                .ptr(&k_proj_out, stream)
+                .ptr(&v_proj_out, stream)
+                .ptr(&idx_qk, stream)
+                .ptr(q_norm_w, stream)
+                .ptr(k_norm_w, stream)
+                .ptr(idx_k_ln_w, stream)
+                .ptr_mut(&mut q_out, stream)
+                .ptr_mut(&mut gate_out, stream)
+                .ptr_mut(k_quant, stream)
+                .ptr_mut(k_scales, stream)
+                .ptr_mut(v_quant, stream)
+                .ptr_mut(v_scales, stream)
+                .ptr_mut(idx_tail, stream)
+                .ptr_mut(k_comp_cache, stream)
+                .ptr(start_pos_ptr, stream)
+                .i32(rows_i)
+                .i32(nq_i)
+                .i32(nkv_i)
+                .f32(eps)
+                .f32(rope_theta);
+            args.launch_pdl(stream, &self.qsa_prep_kv_idx_k_fp8, cfg)?;
         }
         Ok(())
     }
@@ -5007,6 +5097,73 @@ impl Qwen4Ops {
         // SAFETY: buffer shapes validated above; kernel preloads read-only weights before `pdl_wait()`.
         unsafe {
             args.launch_pdl(stream, func, cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Fused MoE router BF16 GEMV (`[256, 2048]`) + `shared_expert_gate` (`[1, 2048]`) +
+    /// softmax/top-K selection (`rows` in `1..=8`, `num_experts == 256`, `top_k <= 16`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or the CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the fused MoE router GEMV + top-K CUDA kernel signature"
+    )]
+    pub fn moe_router_gemv_top8_bf16(
+        &self,
+        stream: &Arc<CudaStream>,
+        router_w: &impl DeviceIn<bf16>,
+        shared_gate_w: &impl DeviceIn<bf16>,
+        x: &impl DeviceIn<bf16>,
+        router_logits: &mut impl DeviceOut<bf16>,
+        shared_gate_out: &mut impl DeviceOut<bf16>,
+        topk_ids: &mut CudaSlice<i32>,
+        topk_weights: &mut CudaSlice<f32>,
+        done_counter: &mut CudaSlice<u32>,
+        rows: usize,
+        top_k: usize,
+        norm_topk: bool,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            (1..=8).contains(&rows),
+            "moe_router_gemv_top8_bf16 requires 1..=8 rows"
+        );
+        ensure!(
+            (1..=16).contains(&top_k),
+            "moe_router_gemv_top8_bf16 requires 1..=16 top_k"
+        );
+        let router_w = router_w.view();
+        let shared_gate_w = shared_gate_w.view();
+        let x = x.view();
+        let mut router_logits = router_logits.view_mut();
+        let mut shared_gate_out = shared_gate_out.view_mut();
+        ensure!(router_w.len() >= 256 * 2048 && shared_gate_w.len() >= 2048);
+        ensure!(x.len() >= rows * 2048 && router_logits.len() >= rows * 256);
+        ensure!(shared_gate_out.len() >= rows && !done_counter.is_empty());
+        ensure!(topk_ids.len() >= rows * top_k && topk_weights.len() >= rows * top_k);
+
+        let cfg = LaunchConfig {
+            grid_dim: (33, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = KernelArgs::default();
+        args.ptr(&router_w, stream)
+            .ptr(&shared_gate_w, stream)
+            .ptr(&x, stream)
+            .ptr_mut(&mut router_logits, stream)
+            .ptr_mut(&mut shared_gate_out, stream)
+            .ptr_mut(topk_ids, stream)
+            .ptr_mut(topk_weights, stream)
+            .ptr_mut(done_counter, stream)
+            .i32(i32::try_from(rows)?)
+            .i32(i32::try_from(top_k)?)
+            .i32(i32::from(norm_topk));
+        // SAFETY: buffer shapes validated above; kernel preloads read-only weights before `pdl_wait()`.
+        unsafe {
+            args.launch_pdl(stream, &self.moe_router_gemv_top8_bf16, cfg)?;
         }
         Ok(())
     }
@@ -8113,7 +8270,7 @@ impl Qwen4Ops {
             }
         } else {
             LaunchConfig {
-                grid_dim: ((HIDDEN / 8) as u32, 1, 1),
+                grid_dim: ((HIDDEN / 16) as u32, 1, 1),
                 block_dim: (BLOCK_128, 1, 1),
                 shared_mem_bytes: 0,
             }
@@ -8200,6 +8357,84 @@ impl Qwen4Ops {
             &self.gdn_recurrence_fp16
         };
         // SAFETY: state is `[value_heads, 128, 128]` U16; only read-only `a_log`/`dt_bias` preloaded before `pdl_wait()`.
+        unsafe {
+            args.launch_pdl(stream, func, cfg)?;
+        }
+        Ok(())
+    }
+
+    /// 3-in-1 single-token decode GDN step: fuses `gdn_conv1d_silu` + `gdn_recurrence_{fp16,bf16}`
+    /// + `rms_norm_gated` into one PDL kernel (0-ULP bit-exact with the 3-kernel path).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or the CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the fused 3-in-1 GDN decode CUDA kernel signature"
+    )]
+    pub fn gdn_fused_step_u16(
+        &self,
+        stream: &Arc<CudaStream>,
+        raw_qkv: &impl DeviceIn<bf16>,
+        conv_w: &CudaSlice<bf16>,
+        conv_state: &mut CudaSlice<bf16>,
+        b_in: &impl DeviceIn<bf16>,
+        a_in: &impl DeviceIn<bf16>,
+        a_log: &CudaSlice<f32>,
+        dt_bias: &CudaSlice<f32>,
+        z_in: &impl DeviceIn<bf16>,
+        norm_w: &CudaSlice<bf16>,
+        state: &mut CudaSlice<u16>,
+        core_out: &mut impl DeviceOut<bf16>,
+        normed_out: &mut impl DeviceOut<bf16>,
+        qk_done: &mut impl DeviceOut<u32>,
+        head_done: &mut impl DeviceOut<u32>,
+        key_heads: usize,
+        value_heads: usize,
+        eps: f32,
+        use_sigmoid: bool,
+        is_bf16: bool,
+    ) -> anyhow::Result<()> {
+        let raw_qkv = raw_qkv.view();
+        let b_in = b_in.view();
+        let a_in = a_in.view();
+        let z_in = z_in.view();
+        let mut core_out = core_out.view_mut();
+        let mut normed_out = normed_out.view_mut();
+        let mut qk_done = qk_done.view_mut();
+        let mut head_done = head_done.view_mut();
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(value_heads * 4)?, 1, 1),
+            block_dim: (BLOCK_128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = KernelArgs::default();
+        args.ptr(&raw_qkv, stream)
+            .ptr(conv_w, stream)
+            .ptr_mut(conv_state, stream)
+            .ptr(&b_in, stream)
+            .ptr(&a_in, stream)
+            .ptr(a_log, stream)
+            .ptr(dt_bias, stream)
+            .ptr(&z_in, stream)
+            .ptr(norm_w, stream)
+            .ptr_mut(state, stream)
+            .ptr_mut(&mut core_out, stream)
+            .ptr_mut(&mut normed_out, stream)
+            .ptr_mut(&mut qk_done, stream)
+            .ptr_mut(&mut head_done, stream)
+            .i32(i32::try_from(key_heads)?)
+            .i32(i32::try_from(value_heads)?)
+            .f32(eps)
+            .i32(i32::from(use_sigmoid));
+        let func = if is_bf16 {
+            &self.gdn_fused_step_bf16
+        } else {
+            &self.gdn_fused_step_fp16
+        };
+        // SAFETY: buffers validated by caller; only read-only weights (`conv_w`, `a_log`, `dt_bias`,
+        // `norm_w`) are loaded before `pdl_wait()`.
         unsafe {
             args.launch_pdl(stream, func, cfg)?;
         }

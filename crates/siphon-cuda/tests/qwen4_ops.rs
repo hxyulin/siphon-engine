@@ -5414,3 +5414,384 @@ fn linear_nvfp4_dot_rows_and_shared_swiglu_match_ref_and_1row_bit_exact() -> any
 
     Ok(())
 }
+
+#[test]
+fn fused_b1_fp8_decode_kernels_match_unfused_bit_exact() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let s = gpu.stream();
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let mut rng = 0xB1F8_DEC0_DE42_9001u64;
+
+    // 1. Fused MoE router GEMV + softmax top-8 (`moe_router_gemv_top8_bf16`) vs
+    //    `small_bf16_k2048_rows` + `moe_router` across `rows in {1, 3, 8}` (0-ULP bit-exact,
+    //    verifying self-resetting `done_counter` across repeated calls).
+    {
+        let hidden = 2048usize;
+        let num_experts = 256usize;
+        let top_k = 8usize;
+        let router_w_d = s.clone_htod(&bf16_vec(num_experts * hidden, &mut rng, 0.25))?;
+        let sh_gate_w_d = s.clone_htod(&bf16_vec(hidden, &mut rng, 0.25))?;
+        let mut done_d = s.alloc_zeros::<u32>(1)?;
+
+        for &rows in &[1usize, 3, 8, 1] {
+            let x_d = s.clone_htod(&bf16_vec(rows * hidden, &mut rng, 1.0))?;
+            let mut logits_ref = s.alloc_zeros::<bf16>(rows * num_experts)?;
+            let mut sh_ref = s.alloc_zeros::<bf16>(rows)?;
+            let mut ids_ref = s.alloc_zeros::<i32>(rows * top_k)?;
+            let mut ws_ref = s.alloc_zeros::<f32>(rows * top_k)?;
+
+            ops.small_bf16_k2048_rows(
+                s,
+                &router_w_d,
+                &sh_gate_w_d,
+                &x_d,
+                &mut logits_ref,
+                &mut sh_ref,
+                rows,
+                num_experts,
+                1,
+            )?;
+            ops.moe_router(
+                s,
+                &logits_ref,
+                &mut ids_ref,
+                &mut ws_ref,
+                rows,
+                num_experts,
+                top_k,
+                true,
+            )?;
+
+            let mut logits_fused = s.alloc_zeros::<bf16>(rows * num_experts)?;
+            let mut sh_fused = s.alloc_zeros::<bf16>(rows)?;
+            let mut ids_fused = s.alloc_zeros::<i32>(rows * top_k)?;
+            let mut ws_fused = s.alloc_zeros::<f32>(rows * top_k)?;
+
+            ops.moe_router_gemv_top8_bf16(
+                s,
+                &router_w_d,
+                &sh_gate_w_d,
+                &x_d,
+                &mut logits_fused,
+                &mut sh_fused,
+                &mut ids_fused,
+                &mut ws_fused,
+                &mut done_d,
+                rows,
+                top_k,
+                true,
+            )?;
+
+            assert_eq!(
+                s.clone_dtoh(&logits_fused)?,
+                s.clone_dtoh(&logits_ref)?,
+                "moe_router_gemv_top8_bf16 logits mismatch for rows={rows}"
+            );
+            assert_eq!(
+                s.clone_dtoh(&sh_fused)?,
+                s.clone_dtoh(&sh_ref)?,
+                "moe_router_gemv_top8_bf16 shared_gate mismatch for rows={rows}"
+            );
+            assert_eq!(
+                s.clone_dtoh(&ids_fused)?,
+                s.clone_dtoh(&ids_ref)?,
+                "moe_router_gemv_top8_bf16 topk_ids mismatch for rows={rows}"
+            );
+            assert_eq!(
+                s.clone_dtoh(&ws_fused)?,
+                s.clone_dtoh(&ws_ref)?,
+                "moe_router_gemv_top8_bf16 topk_weights mismatch for rows={rows}"
+            );
+            assert_eq!(
+                s.clone_dtoh(&done_d)?,
+                vec![0u32],
+                "moe_router_gemv_top8_bf16 done_counter failed to self-reset"
+            );
+        }
+    }
+
+    // 2. 3-in-1 fused GDN decode (`gdn_fused_step_u16`) vs `gdn_conv1d_silu` +
+    //    `gdn_recurrence_u16` + `rms_norm_gated` for both FP16 and BF16 state modes across
+    //    two consecutive decode steps (0-ULP bit-exact on all states and outputs).
+    {
+        let nk = 16usize;
+        let nv = 32usize;
+        let hd = 128usize;
+        let k_dim = nk * hd;
+        let v_dim = nv * hd;
+        let conv_dim = 2 * k_dim + v_dim;
+        let eps = 1e-6f32;
+
+        let conv_w_d = s.clone_htod(&bf16_vec(conv_dim * 4, &mut rng, 0.3))?;
+        let a_log_h: Vec<f32> = (0..nv).map(|_| lcg(&mut rng) * 0.5 - 1.0).collect();
+        let dt_bias_h: Vec<f32> = (0..nv).map(|_| lcg(&mut rng) * 0.5).collect();
+        let a_log_d = s.clone_htod(&a_log_h)?;
+        let dt_bias_d = s.clone_htod(&dt_bias_h)?;
+        let norm_w_d = s.clone_htod(&bf16_vec(hd, &mut rng, 0.5))?;
+        let mut qk_done_d = s.alloc_zeros::<u32>(nk)?;
+        let mut head_done_d = s.alloc_zeros::<u32>(nv)?;
+
+        for &(is_bf16, use_sigmoid) in &[(false, true), (true, false)] {
+            let conv0_h = bf16_vec(3 * conv_dim, &mut rng, 0.5);
+            let state0_h: Vec<u16> = (0..nv * hd * hd)
+                .map(|_| {
+                    let v = lcg(&mut rng) * 0.1;
+                    if is_bf16 {
+                        bf16::from_f32(v).to_bits()
+                    } else {
+                        half::f16::from_f32(v).to_bits()
+                    }
+                })
+                .collect();
+
+            let mut conv_ref = s.clone_htod(&conv0_h)?;
+            let mut conv_fused = s.clone_htod(&conv0_h)?;
+            let mut state_ref = s.clone_htod(&state0_h)?;
+            let mut state_fused = s.clone_htod(&state0_h)?;
+            let mut conv_qkv_ref = s.alloc_zeros::<bf16>(conv_dim)?;
+            let mut core_ref = s.alloc_zeros::<bf16>(v_dim)?;
+            let mut core_fused = s.alloc_zeros::<bf16>(v_dim)?;
+            let mut normed_ref = s.alloc_zeros::<bf16>(v_dim)?;
+            let mut normed_fused = s.alloc_zeros::<bf16>(v_dim)?;
+
+            for step in 0..2usize {
+                let raw_qkv_d = s.clone_htod(&bf16_vec(conv_dim, &mut rng, 0.5))?;
+                let b_in_d = s.clone_htod(&bf16_vec(nv, &mut rng, 0.5))?;
+                let a_in_d = s.clone_htod(&bf16_vec(nv, &mut rng, 0.5))?;
+                let z_in_d = s.clone_htod(&bf16_vec(v_dim, &mut rng, 0.8))?;
+
+                ops.gdn_conv1d_silu(
+                    s,
+                    &raw_qkv_d,
+                    &conv_w_d,
+                    &mut conv_ref,
+                    &mut conv_qkv_ref,
+                    1,
+                    conv_dim,
+                )?;
+                ops.gdn_recurrence_u16(
+                    s,
+                    &conv_qkv_ref,
+                    &b_in_d,
+                    &a_in_d,
+                    &a_log_d,
+                    &dt_bias_d,
+                    &mut state_ref,
+                    &mut core_ref,
+                    1,
+                    nk,
+                    nv,
+                    is_bf16,
+                )?;
+                ops.rms_norm_gated(
+                    s,
+                    &core_ref,
+                    &z_in_d,
+                    &norm_w_d,
+                    &mut normed_ref,
+                    nv,
+                    eps,
+                    use_sigmoid,
+                )?;
+
+                ops.gdn_fused_step_u16(
+                    s,
+                    &raw_qkv_d,
+                    &conv_w_d,
+                    &mut conv_fused,
+                    &b_in_d,
+                    &a_in_d,
+                    &a_log_d,
+                    &dt_bias_d,
+                    &z_in_d,
+                    &norm_w_d,
+                    &mut state_fused,
+                    &mut core_fused,
+                    &mut normed_fused,
+                    &mut qk_done_d,
+                    &mut head_done_d,
+                    nk,
+                    nv,
+                    eps,
+                    use_sigmoid,
+                    is_bf16,
+                )?;
+
+                assert_eq!(
+                    s.clone_dtoh(&conv_fused)?,
+                    s.clone_dtoh(&conv_ref)?,
+                    "gdn_fused_step_u16 conv_state mismatch (is_bf16={is_bf16}, step={step})"
+                );
+                assert_eq!(
+                    s.clone_dtoh(&state_fused)?,
+                    s.clone_dtoh(&state_ref)?,
+                    "gdn_fused_step_u16 state mismatch (is_bf16={is_bf16}, step={step})"
+                );
+                assert_eq!(
+                    s.clone_dtoh(&core_fused)?,
+                    s.clone_dtoh(&core_ref)?,
+                    "gdn_fused_step_u16 core_out mismatch (is_bf16={is_bf16}, step={step})"
+                );
+                assert_eq!(
+                    s.clone_dtoh(&normed_fused)?,
+                    s.clone_dtoh(&normed_ref)?,
+                    "gdn_fused_step_u16 normed_out mismatch (is_bf16={is_bf16}, step={step})"
+                );
+                assert_eq!(
+                    s.clone_dtoh(&qk_done_d)?,
+                    vec![0u32; nk],
+                    "gdn_fused_step_u16 qk_done failed to self-reset"
+                );
+                assert_eq!(
+                    s.clone_dtoh(&head_done_d)?,
+                    vec![0u32; nv],
+                    "gdn_fused_step_u16 head_done failed to self-reset"
+                );
+            }
+        }
+    }
+
+    // 3. Fused QSA `qsa_prep_kv_idx_k_fp8` vs `qsa_prep_kv_fp8` + `qsa_indexer_update_k_only`
+    //    across `rows=1` (landing on `slot=3` group flush) and `rows=6` (spanning two groups).
+    {
+        let nq = 16usize;
+        let nkv = 2usize;
+        let hd = 256usize;
+        let idx_dim = 128usize;
+        let cap = 32usize;
+        let max_groups = cap / 4;
+        let eps = 1e-6f32;
+        let rope_theta = 1e7f32;
+
+        let q_norm_d = s.clone_htod(&bf16_vec(hd, &mut rng, 0.25))?;
+        let k_norm_d = s.clone_htod(&bf16_vec(hd, &mut rng, 0.25))?;
+        let idx_k_ln_d = s.clone_htod(&bf16_vec(idx_dim, &mut rng, 0.25))?;
+
+        for &(rows, start_pos) in &[(1usize, 3i32), (6usize, 2i32)] {
+            let q_proj_d = s.clone_htod(&bf16_vec(rows * nq * 2 * hd, &mut rng, 1.0))?;
+            let k_proj_d = s.clone_htod(&bf16_vec(rows * nkv * hd, &mut rng, 1.0))?;
+            let v_proj_d = s.clone_htod(&bf16_vec(rows * nkv * hd, &mut rng, 1.0))?;
+            let idx_qk_d = s.clone_htod(&bf16_vec(rows * 5 * idx_dim, &mut rng, 1.0))?;
+            let pos_d = s.clone_htod(&[start_pos])?;
+            let tail0_h = bf16_vec(4 * idx_dim, &mut rng, 0.5);
+
+            let mut q_ref = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+            let mut gate_ref = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+            let mut kq_ref = s.alloc_zeros::<u8>(cap * nkv * hd)?;
+            let mut ks_ref = s.alloc_zeros::<bf16>(cap * nkv * 8)?;
+            let mut vq_ref = s.alloc_zeros::<u8>(cap * nkv * hd)?;
+            let mut vs_ref = s.alloc_zeros::<bf16>(cap * nkv * 8)?;
+            let mut tail_ref = s.clone_htod(&tail0_h)?;
+            let mut kcomp_ref = s.alloc_zeros::<bf16>(max_groups * idx_dim)?;
+
+            ops.qsa_prep_kv_fp8(
+                s,
+                &q_proj_d,
+                &k_proj_d,
+                &v_proj_d,
+                &q_norm_d,
+                &k_norm_d,
+                &mut q_ref,
+                &mut gate_ref,
+                &mut kq_ref,
+                &mut ks_ref,
+                &mut vq_ref,
+                &mut vs_ref,
+                &pos_d,
+                rows,
+                nq,
+                nkv,
+                eps,
+                rope_theta,
+            )?;
+            ops.qsa_indexer_update_k_only(
+                s,
+                &idx_qk_d,
+                &idx_k_ln_d,
+                &mut tail_ref,
+                &mut kcomp_ref,
+                &pos_d,
+                rows,
+                eps,
+                rope_theta,
+            )?;
+
+            let mut q_fused = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+            let mut gate_fused = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+            let mut kq_fused = s.alloc_zeros::<u8>(cap * nkv * hd)?;
+            let mut ks_fused = s.alloc_zeros::<bf16>(cap * nkv * 8)?;
+            let mut vq_fused = s.alloc_zeros::<u8>(cap * nkv * hd)?;
+            let mut vs_fused = s.alloc_zeros::<bf16>(cap * nkv * 8)?;
+            let mut tail_fused = s.clone_htod(&tail0_h)?;
+            let mut kcomp_fused = s.alloc_zeros::<bf16>(max_groups * idx_dim)?;
+
+            ops.qsa_prep_kv_idx_k_fp8(
+                s,
+                &q_proj_d,
+                &k_proj_d,
+                &v_proj_d,
+                &idx_qk_d,
+                &q_norm_d,
+                &k_norm_d,
+                &idx_k_ln_d,
+                &mut q_fused,
+                &mut gate_fused,
+                &mut kq_fused,
+                &mut ks_fused,
+                &mut vq_fused,
+                &mut vs_fused,
+                &mut tail_fused,
+                &mut kcomp_fused,
+                &pos_d,
+                rows,
+                nq,
+                nkv,
+                eps,
+                rope_theta,
+            )?;
+
+            assert_eq!(
+                s.clone_dtoh(&q_fused)?,
+                s.clone_dtoh(&q_ref)?,
+                "qsa_prep_kv_idx_k_fp8 q_out mismatch (rows={rows}, pos={start_pos})"
+            );
+            assert_eq!(
+                s.clone_dtoh(&gate_fused)?,
+                s.clone_dtoh(&gate_ref)?,
+                "qsa_prep_kv_idx_k_fp8 gate_out mismatch (rows={rows}, pos={start_pos})"
+            );
+            assert_eq!(
+                s.clone_dtoh(&kq_fused)?,
+                s.clone_dtoh(&kq_ref)?,
+                "qsa_prep_kv_idx_k_fp8 k_q mismatch (rows={rows}, pos={start_pos})"
+            );
+            assert_eq!(
+                s.clone_dtoh(&ks_fused)?,
+                s.clone_dtoh(&ks_ref)?,
+                "qsa_prep_kv_idx_k_fp8 k_s mismatch (rows={rows}, pos={start_pos})"
+            );
+            assert_eq!(
+                s.clone_dtoh(&vq_fused)?,
+                s.clone_dtoh(&vq_ref)?,
+                "qsa_prep_kv_idx_k_fp8 v_q mismatch (rows={rows}, pos={start_pos})"
+            );
+            assert_eq!(
+                s.clone_dtoh(&vs_fused)?,
+                s.clone_dtoh(&vs_ref)?,
+                "qsa_prep_kv_idx_k_fp8 v_s mismatch (rows={rows}, pos={start_pos})"
+            );
+            assert_eq!(
+                s.clone_dtoh(&tail_fused)?,
+                s.clone_dtoh(&tail_ref)?,
+                "qsa_prep_kv_idx_k_fp8 idx_tail mismatch (rows={rows}, pos={start_pos})"
+            );
+            assert_eq!(
+                s.clone_dtoh(&kcomp_fused)?,
+                s.clone_dtoh(&kcomp_ref)?,
+                "qsa_prep_kv_idx_k_fp8 k_comp_cache mismatch (rows={rows}, pos={start_pos})"
+            );
+        }
+    }
+
+    Ok(())
+}
