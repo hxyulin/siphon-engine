@@ -5926,20 +5926,24 @@ impl Qwen4Ops {
         let bp_addr = branch_parent_ptr.map_or(0u64, |b| b.device_ptr(stream).0);
         // SAFETY: shapes validated by model allocation.
         unsafe {
-            stream
-                .launch_builder(&self.qsa_indexer_prep_q)
-                .arg(&idx_qk)
-                .arg(q_ln_w)
-                .arg(&mut *q_idx)
-                .arg(start_pos_dev)
-                .arg(&rows_i)
-                .arg(&eps)
-                .arg(&rope_theta)
-                .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(rows * 4)?, 1, 1),
-                    block_dim: (BLOCK_128, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+            // Dense verify (`!run_select`) never reads `q_idx`; only update the compressed K cache
+            // and tail history so future sparse positions have exact state.
+            if run_select {
+                stream
+                    .launch_builder(&self.qsa_indexer_prep_q)
+                    .arg(&idx_qk)
+                    .arg(q_ln_w)
+                    .arg(&mut *q_idx)
+                    .arg(start_pos_dev)
+                    .arg(&rows_i)
+                    .arg(&eps)
+                    .arg(&rope_theta)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(rows * 4)?, 1, 1),
+                        block_dim: (BLOCK_128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
             stream
                 .launch_builder(&self.qsa_indexer_update_k_verify)
                 .arg(&idx_qk)

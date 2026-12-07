@@ -1965,13 +1965,15 @@ extern "C" __global__ void qwen4_hc_inject_rms_norm_1p(
         };
 
         if (vec8 == 256) {
-            // Preload read-only `norm_w` before `pdl_wait()` so this kernel overlaps with
-            // `o_proj` / `experts_down_combine` epilogue.
+            // Preload read-only `norm_w` plus previous-block `hyper` and earlier-computed `inj_w`
+            // before `pdl_wait()` so all three overlap with `o_proj` / `experts_down` epilogue
+            // (predecessor kernels only write `block_out`).
             const uint4 ww = wv[threadIdx.x];
-            pdl_wait();
-            pdl_trigger();
             const float iw = inj_w[r * hc_count + s];
             const uint4 hq = hv[threadIdx.x];
+            asm volatile("" : : "r"(hq.x), "f"(iw));
+            pdl_wait();
+            pdl_trigger();
             const uint4 bq = bv[threadIdx.x];
             uint4 nh;
             nh.x = pack_bf16x2(fmaf(bf16_lo(bq.x), iw, bf16_lo(hq.x)),
@@ -13986,19 +13988,21 @@ extern "C" __global__ void qwen4_gdn_conv1d_silu_verify(
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
 
-    // Preload read-only conv weights before `pdl_wait()`.
+    // Preload read-only conv weights, previous-step `conv_in`, and round-constant `branch_parent`
+    // before `pdl_wait()` so they overlap with `in_proj_qkv` / `in_proj_z`.
     const float w0 = bf16_to_f32(weight[c * 4 + 0]);
     const float w1 = bf16_to_f32(weight[c * 4 + 1]);
     const float w2 = bf16_to_f32(weight[c * 4 + 2]);
     const float w3 = bf16_to_f32(weight[c * 4 + 3]);
-    pdl_wait();
-    pdl_trigger();
-
     const int bp = (branch_parent_ptr != nullptr) ? branch_parent_ptr[0] : (rows - 2);
     const bool has_branch = (bp >= 0 && bp < rows - 2);
     float s0 = bf16_to_f32(conv_in[0 * static_cast<uint64_t>(channels) + c]);
     float s1 = bf16_to_f32(conv_in[1 * static_cast<uint64_t>(channels) + c]);
     float s2 = bf16_to_f32(conv_in[2 * static_cast<uint64_t>(channels) + c]);
+    asm volatile("" : : "f"(s0), "f"(s1), "f"(s2));
+    pdl_wait();
+    pdl_trigger();
+
     float s0_bp = s0, s1_bp = s1, s2_bp = s2;
 
     const uint64_t stride = 3ull * channels;
@@ -18855,15 +18859,12 @@ __device__ __forceinline__ void gdn_recurrence_verify_record_u16_impl(
     __shared__ float smem_red_out[8][32];
     __shared__ uint32_t smem_s_bp[128][16];
 
-    // Preload read-only per-head parameters before `pdl_wait()`.
+    // Preload read-only per-head parameters, round-constant `branch_parent`, and read-only
+    // `state_in` (1 MiB/layer) BEFORE `pdl_wait()` so state DRAM reads overlap `conv1d_silu_verify`.
     const float neg_a = -expf(a_log[h]);
     const float dt_b = dt_bias[h];
-    pdl_wait();
-    pdl_trigger();
     const int bp = (branch_parent_ptr != nullptr) ? branch_parent_ptr[0] : (rows - 2);
     const bool has_branch = (bp >= 0 && bp < rows - 2);
-
-    // Issue all 16 vectorized uint32 state_in loads first so warp-parallel Q/K/V prep overlaps them.
     const uint64_t head_elems = static_cast<uint64_t>(kHeadDim * kHeadDim);
     const uint16_t* s_in_head = state_in + static_cast<uint64_t>(h) * head_elems;
     float2 s_reg[16];
@@ -18872,6 +18873,11 @@ __device__ __forceinline__ void gdn_recurrence_verify_record_u16_impl(
         s_reg[j] =
             unpack_state2<kBf16>(ld_global_cs_u32(s_in_head + (k_base + j) * kHeadDim + v_col0));
     }
+    asm volatile(""
+                 :
+                 : "f"(s_reg[0].x), "f"(s_reg[4].x), "f"(s_reg[8].x), "f"(s_reg[12].x));
+    pdl_wait();
+    pdl_trigger();
 
     constexpr float kQScale = 0.08838834764831845f;
     const int v_col_lane = v_tile * 32 + lane;
@@ -19321,7 +19327,8 @@ __device__ __forceinline__ void gdn_fused_step_u16_impl(
     __shared__ int s_qk_last;
     __shared__ int s_head_last;
 
-    // Preload read-only weights before `pdl_wait()`.
+    // Preload read-only weights plus previous-step `state` (1 MiB/layer) and `conv_state`
+    // before `pdl_wait()` so state DRAM reads overlap `in_proj_qkv`/`in_proj_z`/`in_proj_ba`.
     const float neg_a = -expf(a_log[h]);
     const float dt_b = dt_bias[h];
     const int c_q = kh * kHeadDim + tid;
@@ -19334,19 +19341,29 @@ __device__ __forceinline__ void gdn_fused_step_u16_impl(
     const uint2 norm_wv =
         (warp == 0) ? reinterpret_cast<const uint2*>(norm_w)[lane] : make_uint2(0u, 0u);
 
-    pdl_wait();
-
     uint16_t* s_head = state + static_cast<uint64_t>(h) * (kHeadDim * kHeadDim);
     float2 s_reg[16];
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         s_reg[j] = unpack_state2<kBf16>(ld_global_cs_u32(s_head + (k_base + j) * kHeadDim + v_col0));
     }
-
     const uint64_t cstride = static_cast<uint64_t>(conv_dim);
     const __nv_bfloat16 qs0 = conv_state[0 * cstride + c_q];
     const __nv_bfloat16 qs1 = conv_state[1 * cstride + c_q];
     const __nv_bfloat16 qs2 = conv_state[2 * cstride + c_q];
+    const __nv_bfloat16 ks0 = conv_state[0 * cstride + c_k];
+    const __nv_bfloat16 ks1 = conv_state[1 * cstride + c_k];
+    const __nv_bfloat16 ks2 = conv_state[2 * cstride + c_k];
+    const __nv_bfloat16 vs0 = (tid < 32) ? conv_state[0 * cstride + c_v] : f32_to_bf16(0.0f);
+    const __nv_bfloat16 vs1 = (tid < 32) ? conv_state[1 * cstride + c_v] : f32_to_bf16(0.0f);
+    const __nv_bfloat16 vs2 = (tid < 32) ? conv_state[2 * cstride + c_v] : f32_to_bf16(0.0f);
+    asm volatile(""
+                 :
+                 : "f"(s_reg[0].x), "f"(s_reg[4].x), "f"(s_reg[8].x), "f"(s_reg[12].x),
+                   "h"(__bfloat16_as_ushort(qs0)), "h"(__bfloat16_as_ushort(ks0)));
+
+    pdl_wait();
+
     const __nv_bfloat16 qx = raw_qkv[c_q];
     const float q_acc = fmaf(bf16_lo(cw_q.x), bf16_to_f32(qs0),
                              fmaf(bf16_hi(cw_q.x), bf16_to_f32(qs1),
@@ -19354,9 +19371,6 @@ __device__ __forceinline__ void gdn_fused_step_u16_impl(
                                        bf16_hi(cw_q.y) * bf16_to_f32(qx))));
     const float q_raw = bf16_to_f32(f32_to_bf16(siluf(q_acc)));
 
-    const __nv_bfloat16 ks0 = conv_state[0 * cstride + c_k];
-    const __nv_bfloat16 ks1 = conv_state[1 * cstride + c_k];
-    const __nv_bfloat16 ks2 = conv_state[2 * cstride + c_k];
     const __nv_bfloat16 kx = raw_qkv[c_k];
     const float k_acc = fmaf(bf16_lo(cw_k.x), bf16_to_f32(ks0),
                              fmaf(bf16_hi(cw_k.x), bf16_to_f32(ks1),
@@ -19365,9 +19379,6 @@ __device__ __forceinline__ void gdn_fused_step_u16_impl(
     const float k_raw = bf16_to_f32(f32_to_bf16(siluf(k_acc)));
 
     if (tid < 32) {
-        const __nv_bfloat16 vs0 = conv_state[0 * cstride + c_v];
-        const __nv_bfloat16 vs1 = conv_state[1 * cstride + c_v];
-        const __nv_bfloat16 vs2 = conv_state[2 * cstride + c_v];
         const __nv_bfloat16 vx = raw_qkv[c_v];
         const float v_acc = fmaf(bf16_lo(cw_v.x), bf16_to_f32(vs0),
                                  fmaf(bf16_hi(cw_v.x), bf16_to_f32(vs1),
@@ -19479,13 +19490,8 @@ __device__ __forceinline__ void gdn_fused_step_u16_impl(
         dst[1] = f32_to_bf16(out_val1);
     }
 
-    pdl_trigger();
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        st_global_cs_u32(s_head + (k_base + j) * kHeadDim + v_col0,
-                         pack_state2<kBf16>(s_reg[j].x, s_reg[j].y));
-    }
-
+    // Fence ONLY the 256 B `core_out` slice in L2 before `atomicAdd(head_done)` so the last CTA
+    // starts `rms_norm_gated` immediately while the 1 MiB DRAM `s_head` writebacks stream out.
     __syncthreads();
     if (tid == 0) {
         __threadfence();
@@ -19499,6 +19505,7 @@ __device__ __forceinline__ void gdn_fused_step_u16_impl(
     }
     __syncthreads();
 
+    pdl_trigger();
     if (s_head_last && warp == 0) {
         const uint64_t head_base = static_cast<uint64_t>(h) * kHeadDim;
         const uint2* x_ptr = reinterpret_cast<const uint2*>(core_out + head_base) + lane;
@@ -19530,6 +19537,11 @@ __device__ __forceinline__ void gdn_fused_step_u16_impl(
         out_v.y = static_cast<uint32_t>(__bfloat16_as_ushort(o2)) |
                   (static_cast<uint32_t>(__bfloat16_as_ushort(o3)) << 16);
         reinterpret_cast<uint2*>(normed_out + head_base)[lane] = out_v;
+    }
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        st_global_cs_u32(s_head + (k_base + j) * kHeadDim + v_col0,
+                         pack_state2<kBf16>(s_reg[j].x, s_reg[j].y));
     }
 }
 

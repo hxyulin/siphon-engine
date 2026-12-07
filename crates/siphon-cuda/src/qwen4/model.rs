@@ -7573,9 +7573,13 @@ impl Qwen4Model {
                         eps,
                         rope_theta,
                     )?;
-                    if qsa_forked {
+                    // In dense QSA verify (`!run_select`), attention does not read `selected_groups`
+                    // or `k_comp_cache`, so defer joining `aux_stream` until after `o_proj` (before
+                    // MoE reuses `aux_stream`), hiding `qsa_indexer_update_k_verify` completely.
+                    let defer_qsa_join = qsa_forked && !run_select;
+                    if qsa_forked && !defer_qsa_join {
                         self.stream.wait(&self.join_event)?;
-                    } else {
+                    } else if !qsa_forked {
                         self.ops.qsa_indexer_verify(
                             &self.stream,
                             &self.scratch.idx_qk.slice(..rows * idx_dim),
@@ -7628,6 +7632,9 @@ impl Qwen4Model {
                             rows,
                             &mut self.fp8_scratch,
                         )?;
+                    }
+                    if defer_qsa_join {
+                        self.stream.wait(&self.join_event)?;
                     }
                 }
                 _ => unreachable!("layer weight and state types always match"),
