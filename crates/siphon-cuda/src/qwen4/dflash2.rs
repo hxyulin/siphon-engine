@@ -39,25 +39,27 @@ use crate::{
     },
     qwen4::{
         model::{DenseLinear, DenseProj, MAX_QWEN4_VERIFY},
-        weights::{HyperConnectionWeights, Qwen4DenseMatrix, Qwen4Fp8Matrix},
+        weights::{HyperConnectionWeights, Qwen4DenseMatrix, Qwen4Fp8Matrix, Qwen4Nvfp4Matrix},
     },
 };
 
-/// Base L2-resident vocabulary rows kept in the compact FP8 DFlash 2 draft head (64 MiB).
+/// Base L2-resident vocabulary rows kept in the compact DFlash 2 draft head
+/// (~64 MiB in FP8, ~36 MiB in NVFP4).
 const DFLASH2_BASE_VOCAB: usize = 32_768;
 
 /// Maximum per-sequence supplementary rows (`id >= DFLASH2_BASE_VOCAB`) appended to the compact
 /// draft head (special tokens + prompt/generated rare tokens).
 const DFLASH2_SUPP_MAX: usize = 512;
 
-/// Total rows allocated in the compact FP8 DFlash 2 draft head (`33,280` rows = 65 MiB).
+/// Total rows allocated in the compact DFlash 2 draft head (`33,280` rows: ~65 MiB FP8,
+/// ~36.7 MiB NVFP4).
 const DFLASH2_COMPACT_CAP: usize = DFLASH2_BASE_VOCAB + DFLASH2_SUPP_MAX;
 
 /// Qwen 4 special token ID range always seeded into the compact draft head supplement.
 const QWEN4_SPECIAL_START: u32 = 248_044;
 const QWEN4_SPECIAL_END: u32 = 248_078;
 
-/// L2-resident compact FP8 draft head (`32,768` base BPE tokens + up to `512` dynamic
+/// L2-resident compact FP8 or NVFP4 draft head (`32,768` base BPE tokens + up to `512` dynamic
 /// special/context tokens). Only used during drafting; target verify always evaluates the full
 /// exact vocabulary so target output distributions are 100% unchanged.
 struct CompactDraftHead {
@@ -72,24 +74,71 @@ struct CompactDraftHead {
 }
 
 impl CompactDraftHead {
-    fn new(
+    fn try_new(
         stream: &Arc<CudaStream>,
-        lm_head: &Qwen4Fp8Matrix,
+        lm_head: &Qwen4DenseMatrix,
         vocab_size: usize,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Option<Self>> {
         let base_vocab = DFLASH2_BASE_VOCAB;
         let cap = DFLASH2_COMPACT_CAP;
-        let k = lm_head.k;
-        let mut q = stream.alloc_zeros::<u8>(cap * k)?;
-        let mut scale = stream.alloc_zeros::<f32>(cap)?;
-        stream.memcpy_dtod(
-            &lm_head.q.slice(..base_vocab * k),
-            &mut q.slice_mut(..base_vocab * k),
-        )?;
-        stream.memcpy_dtod(
-            &lm_head.scale.slice(..base_vocab),
-            &mut scale.slice_mut(..base_vocab),
-        )?;
+        ensure!(
+            lm_head.rows() >= vocab_size,
+            "compact draft head lm_head.rows={} < vocab_size={vocab_size}",
+            lm_head.rows()
+        );
+        let head = match lm_head {
+            Qwen4DenseMatrix::Fp8(fp8_head) => {
+                let k = fp8_head.k;
+                let mut q = stream.alloc_zeros::<u8>(cap * k)?;
+                let mut scale = stream.alloc_zeros::<f32>(cap)?;
+                stream.memcpy_dtod(
+                    &fp8_head.q.slice(..base_vocab * k),
+                    &mut q.slice_mut(..base_vocab * k),
+                )?;
+                stream.memcpy_dtod(
+                    &fp8_head.scale.slice(..base_vocab),
+                    &mut scale.slice_mut(..base_vocab),
+                )?;
+                Qwen4DenseMatrix::Fp8(Qwen4Fp8Matrix {
+                    q,
+                    scale,
+                    rows: cap,
+                    k,
+                })
+            }
+            Qwen4DenseMatrix::Nvfp4(nv_head) => {
+                let k = nv_head.k;
+                ensure!(
+                    k.is_multiple_of(16),
+                    "NVFP4 compact draft head requires k % 16 == 0, got {k}"
+                );
+                let half_k = k / 2;
+                let scale_k = k / 16;
+                let mut w = stream.alloc_zeros::<u8>(cap * half_k)?;
+                let mut s = stream.alloc_zeros::<u8>(cap * scale_k)?;
+                let mut s2 = stream.alloc_zeros::<f32>(cap)?;
+                stream.memcpy_dtod(
+                    &nv_head.w.slice(..base_vocab * half_k),
+                    &mut w.slice_mut(..base_vocab * half_k),
+                )?;
+                stream.memcpy_dtod(
+                    &nv_head.s.slice(..base_vocab * scale_k),
+                    &mut s.slice_mut(..base_vocab * scale_k),
+                )?;
+                stream.memcpy_dtod(
+                    &nv_head.s2.slice(..base_vocab),
+                    &mut s2.slice_mut(..base_vocab),
+                )?;
+                Qwen4DenseMatrix::Nvfp4(Box::new(Qwen4Nvfp4Matrix {
+                    w,
+                    s,
+                    s2,
+                    rows: cap,
+                    k,
+                }))
+            }
+            Qwen4DenseMatrix::Bf16 { .. } => return Ok(None),
+        };
         let mut map_host = vec![0i32; cap];
         for (i, slot) in map_host.iter_mut().take(base_vocab).enumerate() {
             *slot = i32::try_from(i)?;
@@ -97,12 +146,7 @@ impl CompactDraftHead {
         let map_dev = stream.clone_htod(&map_host)?;
         let count_dev = stream.clone_htod(&[i32::try_from(base_vocab)?])?;
         let mut me = Self {
-            head: Qwen4DenseMatrix::Fp8(Qwen4Fp8Matrix {
-                q,
-                scale,
-                rows: cap,
-                k,
-            }),
+            head,
             map_dev,
             count_dev,
             supp_set: HashSet::with_capacity(DFLASH2_SUPP_MAX),
@@ -112,20 +156,24 @@ impl CompactDraftHead {
             vocab_size,
         };
         me.seed_specials(stream, lm_head)?;
-        Ok(me)
+        Ok(Some(me))
     }
 
     fn seed_specials(
         &mut self,
         stream: &Arc<CudaStream>,
-        lm_head: &Qwen4Fp8Matrix,
+        lm_head: &Qwen4DenseMatrix,
     ) -> anyhow::Result<()> {
         let end = QWEN4_SPECIAL_END.min(u32::try_from(self.vocab_size)?);
         let specials: Vec<u32> = (QWEN4_SPECIAL_START..end).collect();
         self.note_tokens(stream, lm_head, &specials)
     }
 
-    fn reset(&mut self, stream: &Arc<CudaStream>, lm_head: &Qwen4Fp8Matrix) -> anyhow::Result<()> {
+    fn reset(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        lm_head: &Qwen4DenseMatrix,
+    ) -> anyhow::Result<()> {
         self.supp_set.clear();
         self.supp_len = 0;
         stream.memcpy_htod(&[i32::try_from(self.base_vocab)?], &mut self.count_dev)?;
@@ -135,16 +183,19 @@ impl CompactDraftHead {
     fn note_tokens(
         &mut self,
         stream: &Arc<CudaStream>,
-        lm_head: &Qwen4Fp8Matrix,
+        lm_head: &Qwen4DenseMatrix,
         tokens: &[u32],
     ) -> anyhow::Result<()> {
         if self.supp_len >= DFLASH2_SUPP_MAX {
             return Ok(());
         }
-        let Qwen4DenseMatrix::Fp8(dst) = &mut self.head else {
+        if !matches!(
+            (&self.head, lm_head),
+            (Qwen4DenseMatrix::Fp8(_), Qwen4DenseMatrix::Fp8(_))
+                | (Qwen4DenseMatrix::Nvfp4(_), Qwen4DenseMatrix::Nvfp4(_))
+        ) {
             return Ok(());
-        };
-        let k = dst.k;
+        }
         let base_u32 = u32::try_from(self.base_vocab)?;
         let vocab_u32 = u32::try_from(self.vocab_size)?;
         let mut added = false;
@@ -160,14 +211,36 @@ impl CompactDraftHead {
             }
             let row = self.base_vocab + self.supp_len;
             let src_row = tok as usize;
-            stream.memcpy_dtod(
-                &lm_head.q.slice(src_row * k..(src_row + 1) * k),
-                &mut dst.q.slice_mut(row * k..(row + 1) * k),
-            )?;
-            stream.memcpy_dtod(
-                &lm_head.scale.slice(src_row..=src_row),
-                &mut dst.scale.slice_mut(row..=row),
-            )?;
+            match (&mut self.head, lm_head) {
+                (Qwen4DenseMatrix::Fp8(dst), Qwen4DenseMatrix::Fp8(src)) => {
+                    let k = dst.k;
+                    stream.memcpy_dtod(
+                        &src.q.slice(src_row * k..(src_row + 1) * k),
+                        &mut dst.q.slice_mut(row * k..(row + 1) * k),
+                    )?;
+                    stream.memcpy_dtod(
+                        &src.scale.slice(src_row..=src_row),
+                        &mut dst.scale.slice_mut(row..=row),
+                    )?;
+                }
+                (Qwen4DenseMatrix::Nvfp4(dst), Qwen4DenseMatrix::Nvfp4(src)) => {
+                    let half_k = dst.k / 2;
+                    let scale_k = dst.k / 16;
+                    stream.memcpy_dtod(
+                        &src.w.slice(src_row * half_k..(src_row + 1) * half_k),
+                        &mut dst.w.slice_mut(row * half_k..(row + 1) * half_k),
+                    )?;
+                    stream.memcpy_dtod(
+                        &src.s.slice(src_row * scale_k..(src_row + 1) * scale_k),
+                        &mut dst.s.slice_mut(row * scale_k..(row + 1) * scale_k),
+                    )?;
+                    stream.memcpy_dtod(
+                        &src.s2.slice(src_row..=src_row),
+                        &mut dst.s2.slice_mut(row..=row),
+                    )?;
+                }
+                _ => unreachable!("checked matching compact head format above"),
+            }
             let tok_i32 = i32::try_from(tok)?;
             stream.memcpy_htod(&[tok_i32], &mut self.map_dev.slice_mut(row..=row))?;
             self.supp_len += 1;
@@ -456,7 +529,7 @@ impl Qwen4Dflash2Weights {
         let is_causal = c
             .pointer("/is_causal")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(true);
         let use_hc = c
             .pointer("/dflash_config/use_hc")
             .and_then(Value::as_bool)
@@ -492,8 +565,8 @@ impl Qwen4Dflash2Weights {
             .or_else(|| c.pointer("/dflash_config/target_hidden_source"))
             .and_then(Value::as_str)
         {
-            Some("post_next_hc_mix") => Dflash2FeatureSource::PostNextHcMix,
-            _ => Dflash2FeatureSource::PostLayerHcMean,
+            Some("post_layer_hc_mean") => Dflash2FeatureSource::PostLayerHcMean,
+            _ => Dflash2FeatureSource::PostNextHcMix,
         };
         let is_dmtp = c
             .pointer("/dflash_config/mtp_t1_residual")
@@ -1082,13 +1155,10 @@ impl Qwen4Dflash2Runtime {
             None
         };
 
-        let compact_head = match lm_head {
-            Qwen4DenseMatrix::Fp8(fp8_head)
-                if weights.vocab_size > DFLASH2_COMPACT_CAP && fp8_head.k == h =>
-            {
-                Some(CompactDraftHead::new(stream, fp8_head, weights.vocab_size)?)
-            }
-            _ => None,
+        let compact_head = if weights.vocab_size > DFLASH2_COMPACT_CAP && lm_head.k() == h {
+            CompactDraftHead::try_new(stream, lm_head, weights.vocab_size)?
+        } else {
+            None
         };
         let logits_cols = match &compact_head {
             Some(ch) => ch.cap,
@@ -1159,8 +1229,8 @@ impl Qwen4Dflash2Runtime {
         for ring in &mut self.v_rings {
             stream.memset_zeros(ring)?;
         }
-        if let (Some(ch), Qwen4DenseMatrix::Fp8(fp8_head)) = (&mut self.compact_head, lm_head) {
-            ch.reset(stream, fp8_head)?;
+        if let Some(ch) = &mut self.compact_head {
+            ch.reset(stream, lm_head)?;
         }
         Ok(())
     }
@@ -1171,8 +1241,8 @@ impl Qwen4Dflash2Runtime {
         lm_head: &Qwen4DenseMatrix,
         tokens: &[u32],
     ) -> anyhow::Result<()> {
-        if let (Some(ch), Qwen4DenseMatrix::Fp8(fp8_head)) = (&mut self.compact_head, lm_head) {
-            ch.note_tokens(stream, fp8_head, tokens)?;
+        if let Some(ch) = &mut self.compact_head {
+            ch.note_tokens(stream, lm_head, tokens)?;
         }
         Ok(())
     }
@@ -1231,27 +1301,36 @@ impl Qwen4Dflash2Runtime {
         )
     }
 
-    /// Commits `keep` (`1..=MAX_QWEN4_VERIFY`) verified target tap rows from `self.verify_taps`
-    /// starting at global position `start_pos` using a captured CUDA graph.
-    ///
-    /// Uses `self.commit_fp8_scratch` (disjoint from the model's `fp8_scratch`) so this call
-    /// can execute concurrently on `aux_stream` (`on_aux = true`) alongside MTP forward on the
-    /// primary stream.
-    pub(crate) fn commit_verify_taps(
+    /// Pre-captures post-verify tap-commit CUDA graphs for `keep in 1..=max_keep` on `stream`
+    /// (`on_aux = true` when capturing on `aux_stream`, `false` on the primary stream) without
+    /// launching them or mutating device state.
+    pub(crate) fn warmup_commit_graphs(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        linear: &DenseLinear,
+        ops: &Qwen4Ops,
+        max_keep: usize,
+        on_aux: bool,
+    ) -> anyhow::Result<()> {
+        let hi = max_keep.min(MAX_QWEN4_VERIFY);
+        if hi == 0 {
+            return Ok(());
+        }
+        stream.synchronize()?;
+        for keep in 1..=hi {
+            self.ensure_commit_graph(stream, linear, ops, keep, on_aux)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_commit_graph(
         &mut self,
         stream: &Arc<CudaStream>,
         linear: &DenseLinear,
         ops: &Qwen4Ops,
         keep: usize,
-        start_pos: usize,
         on_aux: bool,
     ) -> anyhow::Result<()> {
-        ensure!(
-            (1..=MAX_QWEN4_VERIFY).contains(&keep),
-            "commit_verify_taps keep={keep} out of range 1..={MAX_QWEN4_VERIFY}"
-        );
-        let pos_i32 = i32::try_from(start_pos)?;
-        stream.memcpy_htod(&[pos_i32], &mut self.commit_pos_dev)?;
         let gkey = (keep, on_aux);
         if !self.commit_graphs.contains_key(&gkey) {
             let label = format!("qwen4_dflash2_commit_k{keep}_a{}", usize::from(on_aux));
@@ -1282,7 +1361,32 @@ impl Qwen4Dflash2Runtime {
             .with_context(|| format!("capturing {label}"))?;
             self.commit_graphs.insert(gkey, graph);
         }
-        self.commit_graphs.launch(&gkey)
+        Ok(())
+    }
+
+    /// Commits `keep` (`1..=MAX_QWEN4_VERIFY`) verified target tap rows from `self.verify_taps`
+    /// starting at global position `start_pos` using a captured CUDA graph.
+    ///
+    /// Uses `self.commit_fp8_scratch` (disjoint from the model's `fp8_scratch`) so this call
+    /// can execute concurrently on `aux_stream` (`on_aux = true`) alongside MTP forward on the
+    /// primary stream.
+    pub(crate) fn commit_verify_taps(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        linear: &DenseLinear,
+        ops: &Qwen4Ops,
+        keep: usize,
+        start_pos: usize,
+        on_aux: bool,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            (1..=MAX_QWEN4_VERIFY).contains(&keep),
+            "commit_verify_taps keep={keep} out of range 1..={MAX_QWEN4_VERIFY}"
+        );
+        let pos_i32 = i32::try_from(start_pos)?;
+        stream.memcpy_htod(&[pos_i32], &mut self.commit_pos_dev)?;
+        self.ensure_commit_graph(stream, linear, ops, keep, on_aux)?;
+        self.commit_graphs.launch(&(keep, on_aux))
     }
 
     #[expect(
@@ -2034,7 +2138,9 @@ impl Qwen4Dflash2Runtime {
         {
             let mut logits_out = self.draft_logits.slice_mut(..tail_steps * head_cols);
             let mut hp_out = self.hp.slice_mut(..tail_steps * DFLASH2_SELECTOR_RANK);
-            if active_head.is_fp8() == w.selector_hidden_proj.is_fp8() {
+            let same_format = active_head.is_fp8() == w.selector_hidden_proj.is_fp8()
+                && active_head.is_nvfp4() == w.selector_hidden_proj.is_nvfp4();
+            if same_format {
                 linear.run(
                     stream,
                     ops,
@@ -2374,7 +2480,9 @@ impl Qwen4Dflash2Runtime {
         {
             let mut logits_out = self.draft_logits.slice_mut(..steps * head_cols);
             let mut hp_out = self.hp.slice_mut(..steps * DFLASH2_SELECTOR_RANK);
-            if active_head.is_fp8() == w.selector_hidden_proj.is_fp8() {
+            let same_format = active_head.is_fp8() == w.selector_hidden_proj.is_fp8()
+                && active_head.is_nvfp4() == w.selector_hidden_proj.is_nvfp4();
+            if same_format {
                 linear.run(
                     stream,
                     ops,

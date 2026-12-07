@@ -1765,7 +1765,7 @@ impl DenseLinear {
                     .iter()
                     .all(|p| p.x.device_ptr(stream).0 == x_ptr && p.x.len() >= m * k);
                 let total_n: usize = products.iter().map(|p| p.w.rows()).sum();
-                if same_x && total_n <= 32_768 {
+                if same_x && total_n <= 36_864 {
                     let mut segs = [(0u64, 0u64, 0u64, 0u64, 0usize); 4];
                     for (i, p) in products.iter_mut().enumerate() {
                         let Qwen4DenseMatrix::Nvfp4(nv) = p.w else {
@@ -1822,11 +1822,12 @@ impl DenseLinear {
                 .iter()
                 .all(|p| p.x.device_ptr(stream).0 == x_ptr && p.x.len() >= m * k);
             let total_n: usize = products.iter().map(|p| p.w.rows()).sum();
-            // Route dense projections (`total_n <= 32768`, `m <= 16`) to our evict-first PDL
-            // Tensor Core kernel (reads weights ONCE, bit-exact `m=1 == m=2..=16`), keeping
-            // full 248K `lm_head` on `LinearRows` and `m > 16` dense projections on native FP8
-            // Tensor Core GEMM (`gemm_raw`, single weight read across `m = 32/64`).
-            if same_x && total_n <= 32_768 {
+            // Route dense projections and compact draft heads (`total_n <= 36864`, `m <= 16`)
+            // to our evict-first PDL Tensor Core kernel (reads weights ONCE, bit-exact
+            // `m=1 == m=2..=16`), keeping full 248K `lm_head` on `LinearRows` and `m > 16`
+            // dense projections on native FP8 Tensor Core GEMM (`gemm_raw`, single weight read
+            // across `m = 32/64`).
+            if same_x && total_n <= 36_864 {
                 let mut segs = [(0u64, 0u64, 0u64, 0usize); 4];
                 for (i, p) in products.iter_mut().enumerate() {
                     let Qwen4DenseMatrix::Fp8(f) = p.w else {
@@ -1844,7 +1845,7 @@ impl DenseLinear {
         }
 
         let total_n: usize = products.iter().map(|p| p.w.rows()).sum();
-        if ((1..=16).contains(&m) || ((1..=32).contains(&m) && total_n > 32_768))
+        if ((1..=16).contains(&m) || ((1..=32).contains(&m) && total_n > 36_864))
             && self.rows.supports(k)
         {
             let mut rps: Vec<RowsProduct<'_>> = products
@@ -3121,6 +3122,66 @@ impl Qwen4Model {
         Ok(())
     }
 
+    /// Pre-captures verify and all commit CUDA graphs (`slot = 0..=k`, `keep = 1..=k + 1`) for
+    /// DFlash 2 speculative decode so variable acceptance counts never trigger live CUDA graph
+    /// capture stalls inside the timed decode loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA graph capture fails.
+    pub fn warmup_dflash2_graphs(
+        &mut self,
+        max_draft: usize,
+        sampling: Sampling,
+    ) -> anyhow::Result<()> {
+        if self.dflash2.is_none() || self.verify.is_none() {
+            return Ok(());
+        }
+        let k = max_draft
+            .min(MAX_QWEN4_DFLASH2_DRAFT)
+            .min(self.capacity.saturating_sub(self.pos + 1));
+        if k == 0 {
+            return Ok(());
+        }
+        let w = k + 1;
+        self.stream.synchronize()?;
+
+        let fused_argmax = sampling.is_greedy();
+        let sparse_verify = (self.pos + w) > self.config.indexer_budget;
+        let vkey = (w, sparse_verify, fused_argmax);
+        if !self
+            .verify
+            .as_ref()
+            .expect("checked is_some")
+            .verify_graphs
+            .contains_key(&vkey)
+        {
+            let label = format!(
+                "qwen4_verify_r{w}_s{}_a{}",
+                usize::from(sparse_verify),
+                usize::from(fused_argmax)
+            );
+            let stream = Arc::clone(&self.stream);
+            let graph = capture_graph(&stream, &label, || {
+                self.forward_verify(w, sparse_verify, fused_argmax)
+            })
+            .with_context(|| format!("capturing {label}"))?;
+            self.verify
+                .as_mut()
+                .expect("checked is_some")
+                .verify_graphs
+                .insert(vkey, graph);
+        }
+
+        for slot in 0..=k {
+            let _ = self.ensure_commit_graph(slot, true)?;
+        }
+        if let Some(dflash2) = &mut self.dflash2 {
+            dflash2.warmup_commit_graphs(&self.stream, &self.linear, &self.ops, w, false)?;
+        }
+        Ok(())
+    }
+
     /// Whether an external DFlash 2 or DMTP drafter is attached and ready for speculative decode.
     #[must_use]
     pub const fn has_dflash2(&self) -> bool {
@@ -4294,7 +4355,12 @@ impl Qwen4Model {
         let keep = accepted + 1;
         let slot = keep - 1;
 
-        self.commit_verify_slot(slot, &verify_tokens[..keep], false)?;
+        // Overlap target GDN/QSA/PLE state commit (`aux_stream`) with DFlash 2 KV tap commit
+        // (`self.stream`) — their buffers are completely disjoint.
+        self.fork_event.record(&self.stream)?;
+        self.aux_stream.wait(&self.fork_event)?;
+        self.commit_verify_slot(slot, &verify_tokens[..keep], true)?;
+        self.join_event.record(&self.aux_stream)?;
         if let Some(dflash2) = &mut self.dflash2 {
             dflash2.commit_verify_taps(
                 &self.stream,
@@ -4310,6 +4376,7 @@ impl Qwen4Model {
                 &[target_preds[accepted]],
             )?;
         }
+        self.stream.wait(&self.join_event)?;
         self.pos = old_pos + keep;
 
         let mut tokens = Vec::with_capacity(keep);

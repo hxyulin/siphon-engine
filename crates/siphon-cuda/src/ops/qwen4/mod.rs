@@ -3208,15 +3208,14 @@ impl Qwen4Ops {
             shared_mem_bytes: 0,
         };
         let total_i = i32::try_from(total)?;
-        // SAFETY: buffers sized for `total`.
+        let mut args = KernelArgs::default();
+        args.ptr(&gate, stream)
+            .ptr(&up, stream)
+            .ptr_mut(&mut out, stream)
+            .i32(total_i);
+        // SAFETY: buffers sized for `total`; `pdl_wait()` precedes all memory reads.
         unsafe {
-            stream
-                .launch_builder(&self.swiglu)
-                .arg(&gate)
-                .arg(&up)
-                .arg(&mut out)
-                .arg(&total_i)
-                .launch(cfg)?;
+            args.launch_pdl(stream, &self.swiglu, cfg)?;
         }
         Ok(())
     }
@@ -4661,30 +4660,34 @@ impl Qwen4Ops {
         k: usize,
     ) -> anyhow::Result<()> {
         ensure!(k == 2048, "lm_head_nvfp4_rows requires K=2048, got {k}");
+        if rows == 0 || vocab == 0 {
+            return Ok(());
+        }
         let input = input.view();
         let mut out = out.view_mut();
         let rows_i = i32::try_from(rows)?;
         let vocab_i = i32::try_from(vocab)?;
-        let mut builder = stream.launch_builder(&self.lm_head_nvfp4_rows);
-        builder
-            .arg(weight)
-            .arg(scales)
-            .arg(s2)
-            .arg(&input)
-            .arg(&mut out)
-            .arg(&rows_i)
-            .arg(&vocab_i);
-        // SAFETY: callers size `input` for `[rows, 2048]` and `out` for `[rows, vocab]`.
+        let mut args = KernelArgs::default();
+        args.ptr(weight, stream)
+            .ptr(scales, stream)
+            .ptr(s2, stream)
+            .ptr(&input, stream)
+            .ptr_mut(&mut out, stream)
+            .i32(rows_i)
+            .i32(vocab_i);
+        let cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(vocab.div_ceil(128))?,
+                u32::try_from(rows.div_ceil(8))?,
+                1,
+            ),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: callers size `input` for `[rows, 2048]` and `out` for `[rows, vocab]`;
+        // only read-only weights `(weight, scales, s2)` are preloaded before `pdl_wait()`.
         unsafe {
-            builder.launch(LaunchConfig {
-                grid_dim: (
-                    u32::try_from(vocab.div_ceil(8))?,
-                    u32::try_from(rows.div_ceil(8))?,
-                    1,
-                ),
-                block_dim: (BLOCK_256, 1, 1),
-                shared_mem_bytes: 0,
-            })?;
+            args.launch_pdl(stream, &self.lm_head_nvfp4_rows, cfg)?;
         }
         Ok(())
     }
@@ -4805,22 +4808,22 @@ impl Qwen4Ops {
         let mut out = out.view_mut();
         let rows_i = i32::try_from(rows)?;
         let ch_i = i32::try_from(channels)?;
-        // SAFETY: buffer shapes validated by model allocation.
+        let mut args = KernelArgs::default();
+        args.ptr(&x, stream)
+            .ptr(weight, stream)
+            .ptr(conv_in, stream)
+            .ptr_mut(conv_hist, stream)
+            .ptr_mut(&mut out, stream)
+            .i32(rows_i)
+            .i32(ch_i);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(channels.div_ceil(BLOCK_256 as usize))?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: buffer shapes validated by model allocation; only read-only `weight` is preloaded before `pdl_wait()`.
         unsafe {
-            stream
-                .launch_builder(&self.gdn_conv1d_silu_verify)
-                .arg(&x)
-                .arg(weight)
-                .arg(conv_in)
-                .arg(conv_hist)
-                .arg(&mut out)
-                .arg(&rows_i)
-                .arg(&ch_i)
-                .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(channels.div_ceil(BLOCK_256 as usize))?, 1, 1),
-                    block_dim: (BLOCK_256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+            args.launch_pdl(stream, &self.gdn_conv1d_silu_verify, cfg)?;
         }
         Ok(())
     }
@@ -5981,21 +5984,21 @@ impl Qwen4Ops {
         ensure!(x.len() >= rows * hidden && w.len() >= hidden && out.len() >= rows * hidden);
         let rows_i = i32::try_from(rows)?;
         let hidden_i = i32::try_from(hidden)?;
-        // SAFETY: buffer shapes validated above.
+        let mut args = KernelArgs::default();
+        args.ptr(&x, stream)
+            .ptr(&w, stream)
+            .ptr_mut(&mut out, stream)
+            .i32(rows_i)
+            .i32(hidden_i)
+            .f32(eps);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: buffer shapes validated above; `pdl_wait()` precedes all memory reads.
         unsafe {
-            stream
-                .launch_builder(&self.dflash2_rms_norm)
-                .arg(&x)
-                .arg(&w)
-                .arg(&mut out)
-                .arg(&rows_i)
-                .arg(&hidden_i)
-                .arg(&eps)
-                .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(rows)?, 1, 1),
-                    block_dim: (BLOCK_256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+            args.launch_pdl(stream, &self.dflash2_rms_norm, cfg)?;
         }
         Ok(())
     }
@@ -6027,26 +6030,26 @@ impl Qwen4Ops {
         let mask_i = i32::try_from(mask_token_id)?;
         let block_i = i32::try_from(block_size)?;
         let hidden_i = i32::try_from(hidden)?;
-        // SAFETY: buffer shapes validated above.
+        let mut args = KernelArgs::default();
+        args.ptr(&anchor_ptr, stream)
+            .ptr(&embed, stream)
+            .i32(vocab_i)
+            .i32(mask_i)
+            .ptr_mut(&mut out, stream)
+            .i32(block_i)
+            .i32(hidden_i);
+        let cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(block_size)?,
+                u32::try_from(hidden.div_ceil(BLOCK_256 as usize))?,
+                1,
+            ),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: buffer shapes validated above; `pdl_wait()` precedes all memory reads.
         unsafe {
-            stream
-                .launch_builder(&self.dflash2_block_input)
-                .arg(&anchor_ptr)
-                .arg(&embed)
-                .arg(&vocab_i)
-                .arg(&mask_i)
-                .arg(&mut out)
-                .arg(&block_i)
-                .arg(&hidden_i)
-                .launch(LaunchConfig {
-                    grid_dim: (
-                        u32::try_from(block_size)?,
-                        u32::try_from(hidden.div_ceil(BLOCK_256 as usize))?,
-                        1,
-                    ),
-                    block_dim: (BLOCK_256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+            args.launch_pdl(stream, &self.dflash2_block_input, cfg)?;
         }
         Ok(())
     }
@@ -6189,24 +6192,24 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let hidden_i = i32::try_from(hidden)?;
         let group_i = i32::try_from(conv_group)?;
-        // SAFETY: buffer shapes and alignments validated above.
+        let mut args = KernelArgs::default();
+        args.ptr(&x, stream)
+            .ptr(&coef, stream)
+            .i32(side_i)
+            .ptr(&base_kernel, stream)
+            .ptr_mut(&mut out, stream)
+            .i32(rows_i)
+            .i32(hidden_i)
+            .i32(group_i)
+            .f32(clip_abs);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: buffer shapes and alignments validated above; `pdl_wait()` precedes all memory reads.
         unsafe {
-            stream
-                .launch_builder(&self.dflash2_conv)
-                .arg(&x)
-                .arg(&coef)
-                .arg(&side_i)
-                .arg(&base_kernel)
-                .arg(&mut out)
-                .arg(&rows_i)
-                .arg(&hidden_i)
-                .arg(&group_i)
-                .arg(&clip_abs)
-                .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(rows)?, 1, 1),
-                    block_dim: (BLOCK_256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+            args.launch_pdl(stream, &self.dflash2_conv, cfg)?;
         }
         Ok(())
     }
@@ -6256,25 +6259,26 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let hidden_i = i32::try_from(hidden)?;
         let group_i = i32::try_from(conv_group)?;
-        // SAFETY: buffer shapes and alignments validated above.
+        let mut args = KernelArgs::default();
+        args.ptr(&x, stream)
+            .ptr(&coef, stream)
+            .ptr(&base_kernel, stream)
+            .ptr_mut(&mut residual, stream)
+            .ptr(&norm_w, stream)
+            .ptr_mut(&mut out, stream)
+            .i32(rows_i)
+            .i32(hidden_i)
+            .i32(group_i)
+            .f32(eps);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: buffer shapes and alignments validated above; only read-only `base_kernel` and `norm_w`
+        // are preloaded before `pdl_wait()`.
         unsafe {
-            stream
-                .launch_builder(&self.dflash2_conv_add_rms_norm)
-                .arg(&x)
-                .arg(&coef)
-                .arg(&base_kernel)
-                .arg(&mut residual)
-                .arg(&norm_w)
-                .arg(&mut out)
-                .arg(&rows_i)
-                .arg(&hidden_i)
-                .arg(&group_i)
-                .arg(&eps)
-                .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(rows)?, 1, 1),
-                    block_dim: (BLOCK_256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+            args.launch_pdl(stream, &self.dflash2_conv_add_rms_norm, cfg)?;
         }
         Ok(())
     }
@@ -6329,36 +6333,30 @@ impl Qwen4Ops {
         let qh_i = i32::try_from(q_heads)?;
         let kvh_i = i32::try_from(kv_heads)?;
         let slots_i = i32::try_from(ring_slots)?;
-        let null_ptr: u64 = 0;
-        // SAFETY: buffer shapes validated above; null pointers guarded in CUDA kernel.
+        let mut args = KernelArgs::default();
+        args.opt_mut(q, stream)
+            .ptr(&k, stream)
+            .ptr(&v, stream)
+            .opt(q_norm, stream)
+            .ptr(k_norm, stream)
+            .ptr(inv_freq, stream)
+            .ptr_mut(k_ring, stream)
+            .ptr_mut(v_ring, stream)
+            .ptr(start_pos_dev, stream)
+            .i32(rows_i)
+            .i32(qh_i)
+            .i32(kvh_i)
+            .i32(slots_i)
+            .f32(eps);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, u32::try_from(active_q + kv_heads)?, 1),
+            block_dim: (64, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: buffer shapes validated above; null pointers guarded in CUDA kernel;
+        // `pdl_wait()` precedes all memory reads.
         unsafe {
-            let mut b = stream.launch_builder(&self.dflash2_rope_store);
-            if let Some(qv) = q {
-                b.arg(qv);
-            } else {
-                b.arg(&null_ptr);
-            }
-            b.arg(&k).arg(&v);
-            if let Some(qn) = q_norm {
-                b.arg(qn);
-            } else {
-                b.arg(&null_ptr);
-            }
-            b.arg(k_norm)
-                .arg(inv_freq)
-                .arg(k_ring)
-                .arg(v_ring)
-                .arg(start_pos_dev)
-                .arg(&rows_i)
-                .arg(&qh_i)
-                .arg(&kvh_i)
-                .arg(&slots_i)
-                .arg(&eps)
-                .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(rows)?, u32::try_from(active_q + kv_heads)?, 1),
-                    block_dim: (64, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+            args.launch_pdl(stream, &self.dflash2_rope_store, cfg)?;
         }
         Ok(())
     }
@@ -6408,26 +6406,26 @@ impl Qwen4Ops {
         let win_i = i32::try_from(sliding_window)?;
         let slots_i = i32::try_from(ring_slots)?;
         let causal_i: i32 = i32::from(causal_block);
-        // SAFETY: buffer shapes validated above.
+        let mut args = KernelArgs::default();
+        args.ptr(&q, stream)
+            .ptr(k_ring, stream)
+            .ptr(v_ring, stream)
+            .ptr_mut(&mut attn_out, stream)
+            .ptr(start_pos_dev, stream)
+            .i32(rows_i)
+            .i32(qh_i)
+            .i32(kvh_i)
+            .i32(win_i)
+            .i32(slots_i)
+            .i32(causal_i);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows.div_ceil(8))?, u32::try_from(q_heads)?, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: buffer shapes validated above; `pdl_wait()` precedes all memory reads.
         unsafe {
-            stream
-                .launch_builder(&self.dflash2_attention)
-                .arg(&q)
-                .arg(k_ring)
-                .arg(v_ring)
-                .arg(&mut attn_out)
-                .arg(start_pos_dev)
-                .arg(&rows_i)
-                .arg(&qh_i)
-                .arg(&kvh_i)
-                .arg(&win_i)
-                .arg(&slots_i)
-                .arg(&causal_i)
-                .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(rows)?, u32::try_from(q_heads)?, 1),
-                    block_dim: (BLOCK_256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+            args.launch_pdl(stream, &self.dflash2_attention, cfg)?;
         }
         Ok(())
     }
@@ -8589,6 +8587,10 @@ impl Qwen4Ops {
         value_heads: usize,
         is_bf16: bool,
     ) -> anyhow::Result<()> {
+        ensure!(
+            rows <= 8,
+            "gdn_recurrence_verify_record_u16 requires rows <= 8, got {rows}"
+        );
         let conv_qkv = conv_qkv.view();
         let b_in = b_in.view();
         let a_in = a_in.view();
@@ -8601,28 +8603,29 @@ impl Qwen4Ops {
         } else {
             &self.gdn_recurrence_verify_record_fp16
         };
-        // SAFETY: `state_in` is `[value_heads, 128, 128]` U16 and record buffers are sized for `rows`.
+        let mut args = KernelArgs::default();
+        args.ptr(&conv_qkv, stream)
+            .ptr(&b_in, stream)
+            .ptr(&a_in, stream)
+            .ptr(a_log, stream)
+            .ptr(dt_bias, stream)
+            .ptr(state_in, stream)
+            .ptr_mut(rec_k, stream)
+            .ptr_mut(rec_v, stream)
+            .ptr_mut(rec_db, stream)
+            .ptr_mut(&mut core_out, stream)
+            .i32(rows_i)
+            .i32(key_heads_i)
+            .i32(value_heads_i);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(value_heads * 4)?, 1, 1),
+            block_dim: (BLOCK_128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `state_in` is `[value_heads, 128, 128]` U16 and record buffers are sized for `rows`;
+        // only read-only `(a_log, dt_bias)` are preloaded before `pdl_wait()`.
         unsafe {
-            stream
-                .launch_builder(func)
-                .arg(&conv_qkv)
-                .arg(&b_in)
-                .arg(&a_in)
-                .arg(a_log)
-                .arg(dt_bias)
-                .arg(state_in)
-                .arg(rec_k)
-                .arg(rec_v)
-                .arg(rec_db)
-                .arg(&mut core_out)
-                .arg(&rows_i)
-                .arg(&key_heads_i)
-                .arg(&value_heads_i)
-                .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(value_heads * 4)?, 1, 1),
-                    block_dim: (BLOCK_256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+            args.launch_pdl(stream, func, cfg)?;
         }
         Ok(())
     }

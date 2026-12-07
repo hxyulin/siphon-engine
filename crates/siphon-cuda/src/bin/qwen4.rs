@@ -757,7 +757,9 @@ mod linux {
         generated.push(next);
 
         if model.has_dflash2() {
-            // Warmup 1 speculative round (captures DFlash 2 draft, target verify, & commit graphs).
+            // Pre-capture verify & all commit graphs (`slot = 0..=K`, `keep = 1..=K + 1`), then
+            // run 1 warmup round to capture the DFlash 2 draft graph before timing.
+            model.warmup_dflash2_graphs(dflash_steps, Sampling::GREEDY)?;
             if generated.len() < steps {
                 let res = model.spec_step_dflash2(next, dflash_steps, Sampling::GREEDY)?;
                 next = *res.tokens.last().expect("non-empty spec tokens");
