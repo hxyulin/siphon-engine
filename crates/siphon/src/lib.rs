@@ -39,7 +39,7 @@ pub use arch::{
     GenericConfig, ModelArch, ModelCapabilities, ModelConfig, detect_model_arch,
     detect_model_arch_str,
 };
-pub use checkpoint::{Checkpoint, TensorEntry};
+pub use checkpoint::{Checkpoint, MmapSlice, TensorEntry};
 pub use config::{LoopConfig, TextConfig};
 pub use format::{
     KvFormat, LmHeadFormat, MIXED_FP8_VISITS, Mxfp8ExpertFormat, Nvfp4ScaleFormat,

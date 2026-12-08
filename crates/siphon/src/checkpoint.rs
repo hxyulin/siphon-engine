@@ -3,6 +3,7 @@ use std::{
     fs::File,
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context as _, bail};
@@ -15,8 +16,49 @@ use safetensors::{Dtype, SafeTensors};
 /// such as the draft model's `mtp.safetensors`.
 #[derive(Debug)]
 pub struct Checkpoint {
-    files: Vec<(PathBuf, Mmap)>,
+    files: Vec<(PathBuf, Arc<Mmap>)>,
     tensors: BTreeMap<String, TensorEntry>,
+}
+
+/// Shared read-only view into one memory-mapped tensor slice in a `.safetensors` file.
+///
+/// Keeps only the underlying `Mmap` alive without pinning host RAM, so the OS page cache
+/// retains hot pages automatically and evicts cold pages back to storage under memory pressure.
+#[derive(Debug, Clone)]
+pub struct MmapSlice {
+    mmap: Arc<Mmap>,
+    range: Range<usize>,
+}
+
+impl MmapSlice {
+    /// Borrows the memory-mapped bytes of this tensor slice without copying or pinning.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.mmap[self.range.clone()]
+    }
+
+    /// Length of this tensor slice in bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.range.len()
+    }
+
+    /// Whether this tensor slice is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.range.is_empty()
+    }
+
+    /// Hints to the OS that accesses into this tensor slice are random (disabling large
+    /// sequential readahead on cold NVMe/SSD page faults).
+    pub fn advise_random(&self) {
+        #[cfg(unix)]
+        {
+            let _ =
+                self.mmap
+                    .advise_range(memmap2::Advice::Random, self.range.start, self.range.len());
+        }
+    }
 }
 
 /// Location and layout of one stored tensor.
@@ -82,7 +124,7 @@ impl Checkpoint {
                     bail!("tensor {name} appears in more than one file");
                 }
             }
-            files.push((path, map));
+            files.push((path, Arc::new(map)));
         }
         Ok(Self { files, tensors })
     }
@@ -108,6 +150,22 @@ impl Checkpoint {
     #[must_use]
     pub fn bytes(&self, entry: &TensorEntry) -> &[u8] {
         &self.files[entry.file].1[entry.bytes.clone()]
+    }
+
+    /// Returns a cloned shared memory-mapped view of an entry obtained from this checkpoint.
+    ///
+    /// Unlike copying into pinned RAM, this retains zero locked host memory and relies on the
+    /// OS page cache backed directly by the `.safetensors` file on disk.
+    ///
+    /// # Panics
+    ///
+    /// May panic if the entry came from a different checkpoint.
+    #[must_use]
+    pub fn mmap_slice(&self, entry: &TensorEntry) -> MmapSlice {
+        MmapSlice {
+            mmap: Arc::clone(&self.files[entry.file].1),
+            range: entry.bytes.clone(),
+        }
     }
 
     /// Returns the path that backs an entry obtained from this checkpoint.

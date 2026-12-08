@@ -85,13 +85,20 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         None
     };
-    let mut weights = Qwen4Weights::load_with_options(
+    let ple_residency = match options.ple_residency.as_str() {
+        "pinned" => siphon_cuda::qwen4::Qwen4PleResidency::Pinned,
+        "mmap" => siphon_cuda::qwen4::Qwen4PleResidency::Mmap,
+        _ => siphon_cuda::qwen4::Qwen4PleResidency::Auto,
+    };
+    let mut weights = Qwen4Weights::load_with_residency(
         &checkpoint,
         &config,
         gpu.stream(),
         ops.as_ref(),
         dense_precision,
         lm_head_precision,
+        ple_residency,
+        options.offload_experts,
     )?;
     let mut dflash_weights = if let Some(dir) = dflash_dir {
         Some(Qwen4Dflash2Weights::load(dir, &config, gpu.stream())?)
@@ -130,6 +137,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     let kv_mode = match options.kv.as_str() {
         "bf16" => Qwen4KvMode::Bf16,
         "fp8-host" => Qwen4KvMode::Fp8Host,
+        "nvfp4-host" => Qwen4KvMode::Nvfp4Host,
         _ => Qwen4KvMode::Fp8,
     };
     let mem = gpu.memory()?;
@@ -140,7 +148,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         256usize << 20
     };
-    let default_cap_limit = if kv_mode == Qwen4KvMode::Fp8Host {
+    let default_cap_limit = if matches!(kv_mode, Qwen4KvMode::Fp8Host | Qwen4KvMode::Nvfp4Host) {
         524_288
     } else {
         131_072
@@ -226,8 +234,18 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         String::new()
     };
+    let ple_tag = if model.has_mmap_ple() {
+        ", ple=mmap"
+    } else {
+        ", ple=pinned"
+    };
+    let offload_tag = if options.offload_experts > 0 {
+        format!(", offload={}L", options.offload_experts)
+    } else {
+        String::new()
+    };
     log!(
-        "loaded Qwen4-35B-A3B [{}]{draft_tag}{ablit_tag} (kv={}, streams={streams}) in {:.1} s: capacity {capacity} tokens{host_kv_tag}, {}/{} GiB VRAM free",
+        "loaded Qwen4-35B-A3B [{}]{draft_tag}{ablit_tag} (kv={}, streams={streams}{ple_tag}{offload_tag}) in {:.1} s: capacity {capacity} tokens{host_kv_tag}, {}/{} GiB VRAM free",
         model.format_label(),
         model.kv_mode().label(),
         t0.elapsed().as_secs_f64(),

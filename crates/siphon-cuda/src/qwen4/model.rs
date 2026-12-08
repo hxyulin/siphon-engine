@@ -9,7 +9,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context as _, ensure};
+use anyhow::{Context as _, bail, ensure};
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _,
     DevicePtrMut as _,
@@ -187,6 +187,10 @@ pub enum Qwen4KvMode {
     /// Because QSA sparse attention attends only to 2,048 selected tokens/layer, decode reads
     /// ~21 MiB over PCIe 4.0 even at 512K context.
     Fp8Host,
+    /// Per-32-element group NVFP4 (4-bit E2M1) K/V caches in page-locked, device-mapped host RAM
+    /// (`0` GPU VRAM for K/V; `5.625 KiB/tok` host RAM vs `10.625 KiB/tok` for FP8 — cutting both
+    /// host RAM and PCIe transfer traffic nearly in half on Gen4 x16 GPUs such as RTX 4090).
+    Nvfp4Host,
 }
 
 impl Qwen4KvMode {
@@ -197,6 +201,7 @@ impl Qwen4KvMode {
             Self::Bf16 => "bf16",
             Self::Fp8 => "fp8",
             Self::Fp8Host => "fp8-host",
+            Self::Nvfp4Host => "nvfp4-host",
         }
     }
 
@@ -207,7 +212,7 @@ impl Qwen4KvMode {
         let kv = match self {
             Self::Bf16 => 2 * cfg.num_key_value_heads * cfg.head_dim * 2,
             Self::Fp8 => 2 * cfg.num_key_value_heads * (cfg.head_dim + (cfg.head_dim / 32) * 2),
-            Self::Fp8Host => 0,
+            Self::Fp8Host | Self::Nvfp4Host => 0,
         };
         kv + idx
     }
@@ -218,6 +223,9 @@ impl Qwen4KvMode {
         match self {
             Self::Bf16 | Self::Fp8 => 0,
             Self::Fp8Host => 2 * cfg.num_key_value_heads * (cfg.head_dim + (cfg.head_dim / 32) * 2),
+            Self::Nvfp4Host => {
+                2 * cfg.num_key_value_heads * (cfg.head_dim / 2 + (cfg.head_dim / 32) * 2)
+            }
         }
     }
 }
@@ -235,6 +243,12 @@ enum QsaKvCache {
         v_s: CudaSlice<bf16>,
     },
     Fp8Host {
+        k_q: HostMapped<u8>,
+        k_s: HostMapped<bf16>,
+        v_q: HostMapped<u8>,
+        v_s: HostMapped<bf16>,
+    },
+    Nvfp4Host {
         k_q: HostMapped<u8>,
         k_s: HostMapped<bf16>,
         v_q: HostMapped<u8>,
@@ -266,6 +280,12 @@ impl QsaKvCache {
                 k_q: HostMapped::alloc_zeros(stream, capacity * kv_dim)?,
                 k_s: HostMapped::alloc_zeros(stream, capacity * scale_dim)?,
                 v_q: HostMapped::alloc_zeros(stream, capacity * kv_dim)?,
+                v_s: HostMapped::alloc_zeros(stream, capacity * scale_dim)?,
+            }),
+            Qwen4KvMode::Nvfp4Host => Ok(Self::Nvfp4Host {
+                k_q: HostMapped::alloc_zeros(stream, capacity * (kv_dim / 2))?,
+                k_s: HostMapped::alloc_zeros(stream, capacity * scale_dim)?,
+                v_q: HostMapped::alloc_zeros(stream, capacity * (kv_dim / 2))?,
                 v_s: HostMapped::alloc_zeros(stream, capacity * scale_dim)?,
             }),
         }
@@ -323,7 +343,7 @@ impl QsaKvCache {
                     stream.memcpy_dtod(&vsb.slice(..scale_dim), &mut vsa.slice_mut(dst_sc))?;
                 }
             }
-            Self::Fp8Host { .. } => {
+            Self::Fp8Host { .. } | Self::Nvfp4Host { .. } => {
                 anyhow::bail!("tree leaf copy_slot is only supported for GPU KV caches");
             }
         }
@@ -395,6 +415,27 @@ impl QsaKvCache {
                 rope_theta,
             ),
             Self::Fp8Host { k_q, k_s, v_q, v_s } => ops.qsa_prep_kv_fp8(
+                stream,
+                q_proj_out,
+                k_proj_out,
+                v_proj_out,
+                q_norm_w,
+                k_norm_w,
+                q_out,
+                gate_out,
+                k_q.slice_mut(),
+                k_s.slice_mut(),
+                v_q.slice_mut(),
+                v_s.slice_mut(),
+                start_pos_ptr,
+                branch_parent_ptr,
+                rows,
+                num_q_heads,
+                num_kv_heads,
+                eps,
+                rope_theta,
+            ),
+            Self::Nvfp4Host { k_q, k_s, v_q, v_s } => ops.qsa_prep_kv_nvfp4(
                 stream,
                 q_proj_out,
                 k_proj_out,
@@ -555,6 +596,29 @@ impl QsaKvCache {
                         group_budget,
                     )
                 }
+            }
+            Self::Nvfp4Host { k_q, k_s, v_q, v_s } => {
+                let stage = host_stage
+                    .context("QsaHostStage is required for NVFP4 host-mapped KV caches")?;
+                ops.qsa_attention_nvfp4_host_staged(
+                    stream,
+                    q,
+                    gate,
+                    k_q.slice(),
+                    k_s.slice(),
+                    v_q.slice(),
+                    v_s.slice(),
+                    selected_groups,
+                    stage,
+                    attn_out,
+                    start_pos_ptr,
+                    start_pos_hint,
+                    rows,
+                    num_q_heads,
+                    num_kv_heads,
+                    group_budget,
+                    dense_chunk,
+                )
             }
         }
     }
@@ -959,11 +1023,12 @@ enum QsaKvBatchPtrs {
         k_ptrs: CudaSlice<u64>,
         v_ptrs: CudaSlice<u64>,
     },
-    Fp8 {
+    Quant {
         k_q_ptrs: CudaSlice<u64>,
         k_s_ptrs: CudaSlice<u64>,
         v_q_ptrs: CudaSlice<u64>,
         v_s_ptrs: CudaSlice<u64>,
+        nvfp4: bool,
     },
 }
 
@@ -1105,6 +1170,7 @@ impl BatchRuntime {
                 }
                 LayerState::Full(q0) => {
                     let is_bf16 = matches!(q0.kv, QsaKvCache::Bf16 { .. });
+                    let is_nvfp4 = matches!(q0.kv, QsaKvCache::Nvfp4Host { .. });
                     let mut tails = Vec::with_capacity(max_batch);
                     let mut kcomps = Vec::with_capacity(max_batch);
                     let mut k_or_kq = Vec::with_capacity(max_batch);
@@ -1133,7 +1199,8 @@ impl BatchRuntime {
                                 v_quant_ptrs.push(v_q.device_ptr(stream).0);
                                 v_scale_ptrs.push(v_s.device_ptr(stream).0);
                             }
-                            QsaKvCache::Fp8Host { k_q, k_s, v_q, v_s } => {
+                            QsaKvCache::Fp8Host { k_q, k_s, v_q, v_s }
+                            | QsaKvCache::Nvfp4Host { k_q, k_s, v_q, v_s } => {
                                 k_or_kq.push(k_q.slice().device_ptr(stream).0);
                                 v_or_ks.push(k_s.slice().device_ptr(stream).0);
                                 v_quant_ptrs.push(v_q.slice().device_ptr(stream).0);
@@ -1147,11 +1214,12 @@ impl BatchRuntime {
                             v_ptrs: stream.clone_htod(&v_or_ks)?,
                         }
                     } else {
-                        QsaKvBatchPtrs::Fp8 {
+                        QsaKvBatchPtrs::Quant {
                             k_q_ptrs: stream.clone_htod(&k_or_kq)?,
                             k_s_ptrs: stream.clone_htod(&v_or_ks)?,
                             v_q_ptrs: stream.clone_htod(&v_quant_ptrs)?,
                             v_s_ptrs: stream.clone_htod(&v_scale_ptrs)?,
+                            nvfp4: is_nvfp4,
                         }
                     };
                     LayerBatchPtrs::Full(QsaBatchPtrs {
@@ -1762,7 +1830,7 @@ impl Scratch {
                 let score_rows = (max_floats / mg).max(min_tile).min(max_chunk);
                 stream.alloc_zeros::<f32>(score_rows * mg)?
             },
-            qsa_host_stage: if kv_mode == Qwen4KvMode::Fp8Host {
+            qsa_host_stage: if matches!(kv_mode, Qwen4KvMode::Fp8Host | Qwen4KvMode::Nvfp4Host) {
                 Some(QsaHostStage::new(
                     stream,
                     cfg.num_key_value_heads,
@@ -2548,14 +2616,63 @@ impl DenseLinear {
     }
 }
 
+/// Fixed-address pinned staging buffer for SSD-backed `mmap` PLE gather (`<= 5–10 MiB`),
+/// allowing CPU-gathered rows from unpinned OS page-cache `mmap` shards to feed directly into
+/// captured CUDA graphs with zero pinned RAM for the 19.1 GiB PLE table.
+#[derive(Debug)]
+enum PleStage {
+    Fp8(HostMapped<u8>),
+    Bf16(HostMapped<bf16>),
+}
+
+impl PleStage {
+    fn for_weights(
+        stream: &Arc<CudaStream>,
+        weights: &Qwen4Weights,
+        max_rows: usize,
+        ple_dim: usize,
+    ) -> anyhow::Result<Option<Self>> {
+        let total = max_rows * ple_dim;
+        for lw in &weights.layers {
+            if let Some(ple) = &lw.ple {
+                match &ple.ngram_table {
+                    PleNgramTable::MmapFp8 { .. } => {
+                        return Ok(Some(Self::Fp8(HostMapped::alloc_zeros(stream, total)?)));
+                    }
+                    PleNgramTable::MmapBf16 { .. } => {
+                        return Ok(Some(Self::Bf16(HostMapped::alloc_zeros(stream, total)?)));
+                    }
+                    PleNgramTable::Fp8 { .. } | PleNgramTable::Bf16 { .. } => {}
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn as_bytes_mut(&mut self) -> anyhow::Result<&mut [u8]> {
+        match self {
+            Self::Fp8(buf) => buf.as_host_mut_slice(),
+            Self::Bf16(buf) => {
+                let slice = buf.as_host_mut_slice()?;
+                let len = std::mem::size_of_val(slice);
+                // SAFETY: `bf16` is `#[repr(transparent)]` over `u16` (2 initialized bytes, no
+                // padding); mutably borrowing its backing bytes while `slice` is exclusively
+                // borrowed is valid on little-endian targets where checkpoint bytes match `bf16`.
+                Ok(unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), len) })
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatches PLE gather across FP8 and BF16 host-mapped tables"
+    reason = "dispatches PLE gather across pinned HostMapped and staged SSD-mmap tables"
 )]
 fn run_ple_gather(
     ops: &Qwen4Ops,
     stream: &Arc<CudaStream>,
     table: &PleNgramTable,
+    stage: Option<&PleStage>,
     token_ids: &impl DeviceIn<u32>,
     token_hist: &mut CudaSlice<i64>,
     multipliers: &CudaSlice<i64>,
@@ -2597,17 +2714,41 @@ fn run_ple_gather(
             ple_head_dim,
             eos_id,
         ),
+        PleNgramTable::MmapFp8 { weight_scale, .. } => {
+            let Some(PleStage::Fp8(buf)) = stage else {
+                bail!("missing FP8 PLE staging buffer for mmap PLE table");
+            };
+            ops.ple_dequant_staged_fp8(
+                stream,
+                buf.slice(),
+                *weight_scale,
+                out,
+                rows * 2 * heads_per_ngram * ple_head_dim,
+            )
+        }
+        PleNgramTable::MmapBf16 { .. } => {
+            let Some(PleStage::Bf16(buf)) = stage else {
+                bail!("missing BF16 PLE staging buffer for mmap PLE table");
+            };
+            ops.ple_copy_staged_bf16(
+                stream,
+                buf.slice(),
+                out,
+                rows * 2 * heads_per_ngram * ple_head_dim,
+            )
+        }
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatches read-only PLE gather across FP8 and BF16 host-mapped tables"
+    reason = "dispatches read-only PLE gather across pinned HostMapped and staged SSD-mmap tables"
 )]
 fn run_ple_gather_readonly(
     ops: &Qwen4Ops,
     stream: &Arc<CudaStream>,
     table: &PleNgramTable,
+    stage: Option<&PleStage>,
     token_ids: &impl DeviceIn<u32>,
     token_hist: &CudaSlice<i64>,
     multipliers: &CudaSlice<i64>,
@@ -2652,6 +2793,29 @@ fn run_ple_gather_readonly(
             ple_head_dim,
             eos_id,
         ),
+        PleNgramTable::MmapFp8 { weight_scale, .. } => {
+            let Some(PleStage::Fp8(buf)) = stage else {
+                bail!("missing FP8 PLE staging buffer for mmap PLE table");
+            };
+            ops.ple_dequant_staged_fp8(
+                stream,
+                buf.slice(),
+                *weight_scale,
+                out,
+                rows * 2 * heads_per_ngram * ple_head_dim,
+            )
+        }
+        PleNgramTable::MmapBf16 { .. } => {
+            let Some(PleStage::Bf16(buf)) = stage else {
+                bail!("missing BF16 PLE staging buffer for mmap PLE table");
+            };
+            ops.ple_copy_staged_bf16(
+                stream,
+                buf.slice(),
+                out,
+                rows * 2 * heads_per_ngram * ple_head_dim,
+            )
+        }
     }
 }
 
@@ -2697,14 +2861,14 @@ fn run_routed_experts(
                     x,
                     topk_ids,
                     topk_weights,
-                    gate_w,
-                    gate_s,
+                    gate_w.slice(),
+                    gate_s.slice(),
                     gate_s2,
-                    up_w,
-                    up_s,
+                    up_w.slice(),
+                    up_s.slice(),
                     up_s2,
-                    down_w,
-                    down_s,
+                    down_w.slice(),
+                    down_s.slice(),
                     down_s2,
                     mid,
                     group_scratch,
@@ -2724,14 +2888,14 @@ fn run_routed_experts(
                     x,
                     topk_ids,
                     topk_weights,
-                    gate_w,
-                    gate_s,
+                    gate_w.slice(),
+                    gate_s.slice(),
                     gate_s2,
-                    up_w,
-                    up_s,
+                    up_w.slice(),
+                    up_s.slice(),
                     up_s2,
-                    down_w,
-                    down_s,
+                    down_w.slice(),
+                    down_s.slice(),
                     down_s2,
                     mid,
                     shared_out,
@@ -2764,13 +2928,13 @@ fn run_routed_experts(
                     x,
                     topk_ids,
                     topk_weights,
-                    gate_w,
-                    gate_s,
+                    gate_w.slice(),
+                    gate_s.slice(),
                     gate_s2,
-                    up_w,
-                    up_s,
+                    up_w.slice(),
+                    up_s.slice(),
                     up_s2,
-                    down_w,
+                    down_w.slice(),
                     down_s,
                     mid,
                     group_scratch,
@@ -2789,13 +2953,13 @@ fn run_routed_experts(
                     x,
                     topk_ids,
                     topk_weights,
-                    gate_w,
-                    gate_s,
+                    gate_w.slice(),
+                    gate_s.slice(),
                     gate_s2,
-                    up_w,
-                    up_s,
+                    up_w.slice(),
+                    up_s.slice(),
                     up_s2,
-                    down_w,
+                    down_w.slice(),
                     down_s,
                     mid,
                     shared_out,
@@ -2826,11 +2990,11 @@ fn run_routed_experts(
                     x,
                     topk_ids,
                     topk_weights,
-                    gate_w,
+                    gate_w.slice(),
                     gate_s,
-                    up_w,
+                    up_w.slice(),
                     up_s,
-                    down_w,
+                    down_w.slice(),
                     down_s,
                     mid,
                     group_scratch,
@@ -2849,11 +3013,11 @@ fn run_routed_experts(
                     x,
                     topk_ids,
                     topk_weights,
-                    gate_w,
+                    gate_w.slice(),
                     gate_s,
-                    up_w,
+                    up_w.slice(),
                     up_s,
-                    down_w,
+                    down_w.slice(),
                     down_s,
                     mid,
                     shared_out,
@@ -2875,8 +3039,8 @@ fn run_routed_experts(
                 x,
                 topk_ids,
                 topk_weights,
-                gate_up_w,
-                down_w,
+                gate_up_w.slice(),
+                down_w.slice(),
                 mid,
                 shared_out,
                 shared_gate,
@@ -3136,6 +3300,7 @@ pub struct Qwen4Model {
     layers: Vec<LayerState>,
     ple_states: Vec<Option<PleState>>,
     ple_hist_host: [i64; 2],
+    ple_stage: Option<PleStage>,
     scratch: Scratch,
     verify: Option<VerifyRuntime>,
     mtp: Option<MtpRuntime>,
@@ -3357,6 +3522,13 @@ impl Qwen4Model {
             (None, None)
         };
 
+        let ple_stage = PleStage::for_weights(
+            &stream,
+            &weights,
+            max_chunk.max(MAX_QWEN4_BATCH * MAX_QWEN4_BATCH_VERIFY),
+            config.ple_dim(),
+        )?;
+
         Ok(Self {
             stream,
             aux_stream,
@@ -3372,6 +3544,7 @@ impl Qwen4Model {
             layers,
             ple_states,
             ple_hist_host: [eos, eos],
+            ple_stage,
             scratch,
             verify,
             mtp,
@@ -3883,6 +4056,109 @@ impl Qwen4Model {
         self.weights.has_fp8_dense()
     }
 
+    /// Returns `true` when the model's PLE n-gram table is SSD-backed (`mmap`) rather than
+    /// pinned in `HostMapped` RAM.
+    #[must_use]
+    pub const fn has_mmap_ple(&self) -> bool {
+        self.ple_stage.is_some()
+    }
+
+    fn stage_ple_single(
+        &mut self,
+        tokens: &[u32],
+        branch_parent: Option<usize>,
+    ) -> anyhow::Result<()> {
+        let Some(stage) = &mut self.ple_stage else {
+            return Ok(());
+        };
+        let Some(ple_w) = self.weights.layers.iter().find_map(|lw| lw.ple.as_ref()) else {
+            return Ok(());
+        };
+        let dst = stage.as_bytes_mut()?;
+        ple_w.gather_mmap_single_into(
+            tokens,
+            self.ple_hist_host,
+            branch_parent,
+            self.config.heads_per_ngram,
+            i64::from(self.config.primary_eos_id()),
+            dst,
+        );
+        Ok(())
+    }
+
+    fn stage_ple_single_from_dev(
+        &mut self,
+        rows: usize,
+        branch_parent: Option<usize>,
+    ) -> anyhow::Result<()> {
+        if self.ple_stage.is_none() {
+            return Ok(());
+        }
+        let mut toks = [0u32; MAX_QWEN4_VERIFY];
+        self.stream
+            .memcpy_dtoh(&self.scratch.token_ids.slice(..rows), &mut toks[..rows])?;
+        self.stream.synchronize()?;
+        self.stage_ple_single(&toks[..rows], branch_parent)
+    }
+
+    fn stage_ple_batch(&mut self, tokens: &[u32], slot_hists: &[[i64; 2]]) -> anyhow::Result<()> {
+        let Some(stage) = &mut self.ple_stage else {
+            return Ok(());
+        };
+        let Some(ple_w) = self.weights.layers.iter().find_map(|lw| lw.ple.as_ref()) else {
+            return Ok(());
+        };
+        let dst = stage.as_bytes_mut()?;
+        ple_w.gather_mmap_batch_into(
+            tokens,
+            slot_hists,
+            self.config.heads_per_ngram,
+            i64::from(self.config.primary_eos_id()),
+            dst,
+        );
+        Ok(())
+    }
+
+    fn stage_ple_batch_verify(
+        &mut self,
+        tokens: &[u32],
+        slot_hists: &[[i64; 2]],
+        w: usize,
+    ) -> anyhow::Result<()> {
+        let Some(stage) = &mut self.ple_stage else {
+            return Ok(());
+        };
+        let Some(ple_w) = self.weights.layers.iter().find_map(|lw| lw.ple.as_ref()) else {
+            return Ok(());
+        };
+        let dst = stage.as_bytes_mut()?;
+        ple_w.gather_mmap_batch_verify_into(
+            tokens,
+            slot_hists,
+            w,
+            self.config.heads_per_ngram,
+            i64::from(self.config.primary_eos_id()),
+            dst,
+        );
+        Ok(())
+    }
+
+    fn stage_ple_batch_verify_from_dev(
+        &mut self,
+        slot_hists: &[[i64; 2]],
+        w: usize,
+    ) -> anyhow::Result<()> {
+        if self.ple_stage.is_none() {
+            return Ok(());
+        }
+        let rows = slot_hists.len() * w;
+        let mut toks = vec![0u32; rows];
+        self.stream
+            .memcpy_dtoh(&self.scratch.token_ids.slice(..rows), &mut toks)?;
+        self.stream.synchronize()?;
+        self.stage_ple_batch_verify(&toks, slot_hists, w)
+    }
+
     /// Active QSA KV cache format and residency mode.
     #[must_use]
     pub const fn kv_mode(&self) -> Qwen4KvMode {
@@ -3963,6 +4239,10 @@ impl Qwen4Model {
 
         for (ci, slice) in tokens.chunks(chunk).enumerate() {
             let is_last = ci + 1 == total_chunks;
+            if ci > 0 && self.has_mmap_ple() {
+                self.stream.synchronize()?;
+            }
+            self.stage_ple_single(slice, None)?;
             let mut tok_view = self.scratch.token_ids.slice_mut(..slice.len());
             self.stream.memcpy_htod(slice, &mut tok_view)?;
             let pos_i32 = i32::try_from(self.pos)?;
@@ -4141,6 +4421,7 @@ impl Qwen4Model {
         );
         let sparse = (self.pos + 1) > self.config.indexer_budget;
 
+        self.stage_ple_single(&[token], None)?;
         let mut tok_view = self.scratch.token_ids.slice_mut(..1);
         self.stream.memcpy_htod(&[token], &mut tok_view)?;
         let pos_i32 = i32::try_from(self.pos)?;
@@ -4926,6 +5207,7 @@ impl Qwen4Model {
                 leaf_branch.map(|(_, tok)| tok),
                 bp_idx,
             )?;
+            self.stage_ple_single_from_dev(w, leaf_branch.map(|(bp, _)| bp))?;
         } else {
             let mut verify_tokens_init = [0u32; MAX_QWEN4_VERIFY];
             verify_tokens_init[0] = root_token;
@@ -4933,6 +5215,7 @@ impl Qwen4Model {
             if let Some((_, leaf_tok)) = leaf_branch {
                 verify_tokens_init[w - 1] = leaf_tok;
             }
+            self.stage_ple_single(&verify_tokens_init[..w], leaf_branch.map(|(bp, _)| bp))?;
             let mut tok_view = self.scratch.token_ids.slice_mut(..w);
             self.stream
                 .memcpy_htod(&verify_tokens_init[..w], &mut tok_view)?;
@@ -5404,6 +5687,7 @@ impl Qwen4Model {
                 k,
             )?;
         }
+        self.stage_ple_single_from_dev(w, None)?;
 
         let bp_i32 = i32::try_from(w - 2)?;
         if let Some(verify) = &mut self.verify {
@@ -5747,6 +6031,7 @@ impl Qwen4Model {
             }
             (chosen_w, active_tail, active_draft)
         };
+        self.stage_ple_single_from_dev(w, None)?;
 
         let bp_i32 = i32::try_from(w - 2)?;
         if let Some(verify) = &mut self.verify {
@@ -6401,6 +6686,7 @@ impl Qwen4Model {
             let in_slice = &tokens[chunk_start..chunk_start + rows];
             let tgt_slice = &tokens[chunk_start + 1..chunk_start + 1 + rows];
 
+            self.stage_ple_single(in_slice, None)?;
             self.stream
                 .memcpy_htod(in_slice, &mut self.scratch.token_ids.slice_mut(..rows))?;
             let pos_i32 = i32::try_from(self.pos)?;
@@ -7994,6 +8280,7 @@ impl Qwen4Model {
                     &self.ops,
                     &self.stream,
                     &ple_w.ngram_table,
+                    self.ple_stage.as_ref(),
                     &self.scratch.token_ids.slice(..rows),
                     &ple_s.token_hist,
                     &ple_w.layer_multipliers,
@@ -8985,14 +9272,14 @@ impl Qwen4Model {
                     &self.scratch.moe_dedup_meta,
                     &self.scratch.moe_dedup_count,
                     &self.scratch.topk_weights,
-                    gate_w,
-                    gate_s,
+                    gate_w.slice(),
+                    gate_s.slice(),
                     gate_s2,
-                    up_w,
-                    up_s,
+                    up_w.slice(),
+                    up_s.slice(),
                     up_s2,
-                    down_w,
-                    down_s,
+                    down_w.slice(),
+                    down_s.slice(),
                     down_s2,
                     &mut self.scratch.expert_mid,
                     &mut self.scratch.moe_down_part,
@@ -9209,7 +9496,7 @@ impl Qwen4Model {
         // (`rows > MAX_QWEN4_VERIFY`), hiding PCIe gather latency completely behind layer 0
         // (`aux_stream` is unused for `rows > MAX_QWEN4_VERIFY`).
         let mut ple_forked_layer: Option<usize> = None;
-        if rows > MAX_QWEN4_VERIFY {
+        if rows > MAX_QWEN4_VERIFY && !self.has_mmap_ple() {
             for l in 1..cfg.num_hidden_layers {
                 if let (Some(ple_w), Some(ple_s)) =
                     (&self.weights.layers[l].ple, &mut self.ple_states[l])
@@ -9220,6 +9507,7 @@ impl Qwen4Model {
                         &self.ops,
                         &self.aux_stream,
                         &ple_w.ngram_table,
+                        self.ple_stage.as_ref(),
                         &self.scratch.token_ids.slice(..rows),
                         &mut ple_s.token_hist,
                         &ple_w.layer_multipliers,
@@ -9283,6 +9571,7 @@ impl Qwen4Model {
                         &self.ops,
                         &self.stream,
                         &ple_w.ngram_table,
+                        self.ple_stage.as_ref(),
                         &self.scratch.token_ids.slice(..rows),
                         &mut ple_s.token_hist,
                         &ple_w.layer_multipliers,
@@ -10559,14 +10848,14 @@ impl Qwen4Model {
                     &self.scratch.moe_dedup_meta,
                     &self.scratch.moe_dedup_count,
                     &self.scratch.topk_weights,
-                    gate_w,
-                    gate_s,
+                    gate_w.slice(),
+                    gate_s.slice(),
                     gate_s2,
-                    up_w,
-                    up_s,
+                    up_w.slice(),
+                    up_s.slice(),
                     up_s2,
-                    down_w,
-                    down_s,
+                    down_w.slice(),
+                    down_s.slice(),
                     down_s2,
                     &mut self.scratch.expert_mid,
                     &mut self.scratch.moe_down_part,
@@ -11027,6 +11316,7 @@ impl Qwen4Model {
         // Build MTP QSA pointer table covering slot 0 (`self.mtp.state`) + `extra_mtp[0..]`.
         let mtp0 = self.mtp.as_ref().expect("checked is_some");
         let is_bf16 = matches!(mtp0.state.kv, QsaKvCache::Bf16 { .. });
+        let is_nvfp4 = matches!(mtp0.state.kv, QsaKvCache::Nvfp4Host { .. });
         let mut tails = Vec::with_capacity(max_batch);
         let mut tails_post0 = Vec::with_capacity(max_batch);
         let mut last_hypers = Vec::with_capacity(max_batch);
@@ -11065,7 +11355,8 @@ impl Qwen4Model {
                     v_quant_ptrs.push(v_q.device_ptr(&self.stream).0);
                     v_scale_ptrs.push(v_s.device_ptr(&self.stream).0);
                 }
-                QsaKvCache::Fp8Host { k_q, k_s, v_q, v_s } => {
+                QsaKvCache::Fp8Host { k_q, k_s, v_q, v_s }
+                | QsaKvCache::Nvfp4Host { k_q, k_s, v_q, v_s } => {
                     k_or_kq.push(k_q.slice().device_ptr(&self.stream).0);
                     v_or_ks.push(k_s.slice().device_ptr(&self.stream).0);
                     v_quant_ptrs.push(v_q.slice().device_ptr(&self.stream).0);
@@ -11085,11 +11376,12 @@ impl Qwen4Model {
                     v_ptrs: self.stream.clone_htod(&v_or_ks)?,
                 }
             } else {
-                QsaKvBatchPtrs::Fp8 {
+                QsaKvBatchPtrs::Quant {
                     k_q_ptrs: self.stream.clone_htod(&k_or_kq)?,
                     k_s_ptrs: self.stream.clone_htod(&v_or_ks)?,
                     v_q_ptrs: self.stream.clone_htod(&v_quant_ptrs)?,
                     v_s_ptrs: self.stream.clone_htod(&v_scale_ptrs)?,
+                    nvfp4: is_nvfp4,
                 }
             },
             idx_tail_ptrs: self.stream.clone_htod(&tails)?,
@@ -11451,6 +11743,19 @@ impl Qwen4Model {
                 );
             }
 
+            if self.has_mmap_ple() {
+                let slot_hists: Vec<[i64; 2]> = slots
+                    .iter()
+                    .map(|&s| {
+                        if s == 0 {
+                            self.ple_hist_host
+                        } else {
+                            batch_rt.extra_slots[s - 1].ple_hist_host
+                        }
+                    })
+                    .collect();
+                self.stage_ple_batch(tokens, &slot_hists)?;
+            }
             let mut tok_view = self.scratch.token_ids.slice_mut(..batch);
             self.stream.memcpy_htod(tokens, &mut tok_view)?;
             let mut slot_view = batch_rt.slot_ids_dev.slice_mut(..batch);
@@ -11656,6 +11961,29 @@ impl Qwen4Model {
                             cfg.heads_per_ngram,
                             cfg.ple_head_dim(),
                             eos_i64,
+                        )?;
+                    }
+                    (PleNgramTable::MmapFp8 { weight_scale, .. }, _) => {
+                        let Some(PleStage::Fp8(buf)) = &self.ple_stage else {
+                            bail!("missing FP8 PLE staging buffer for mmap PLE table");
+                        };
+                        self.ops.ple_dequant_staged_fp8(
+                            &self.stream,
+                            buf.slice(),
+                            *weight_scale,
+                            &mut self.scratch.ple_embed.slice_mut(..rows * cfg.ple_dim()),
+                            rows * cfg.ple_dim(),
+                        )?;
+                    }
+                    (PleNgramTable::MmapBf16 { .. }, _) => {
+                        let Some(PleStage::Bf16(buf)) = &self.ple_stage else {
+                            bail!("missing BF16 PLE staging buffer for mmap PLE table");
+                        };
+                        self.ops.ple_copy_staged_bf16(
+                            &self.stream,
+                            buf.slice(),
+                            &mut self.scratch.ple_embed.slice_mut(..rows * cfg.ple_dim()),
+                            rows * cfg.ple_dim(),
                         )?;
                     }
                 }
@@ -12125,59 +12453,103 @@ impl Qwen4Model {
                                 group_budget,
                             )?;
                         }
-                        QsaKvBatchPtrs::Fp8 {
+                        QsaKvBatchPtrs::Quant {
                             k_q_ptrs,
                             k_s_ptrs,
                             v_q_ptrs,
                             v_s_ptrs,
+                            nvfp4,
                         } => {
-                            self.ops.qsa_prep_kv_fp8_batch(
-                                &self.stream,
-                                &self.scratch.qkv.slice(..rows * q_dim * 2),
-                                &self.scratch.k_proj.slice(..rows * kv_dim),
-                                &self.scratch.v_proj.slice(..rows * kv_dim),
-                                &qsa.q_norm,
-                                &qsa.k_norm,
-                                &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
-                                &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
-                                k_q_ptrs,
-                                k_s_ptrs,
-                                v_q_ptrs,
-                                v_s_ptrs,
-                                row_slots_dev,
-                                row_pos_dev,
-                                rows,
-                                cfg.num_attention_heads,
-                                cfg.num_key_value_heads,
-                                eps,
-                                rope_theta,
-                            )?;
+                            if *nvfp4 {
+                                self.ops.qsa_prep_kv_nvfp4_batch(
+                                    &self.stream,
+                                    &self.scratch.qkv.slice(..rows * q_dim * 2),
+                                    &self.scratch.k_proj.slice(..rows * kv_dim),
+                                    &self.scratch.v_proj.slice(..rows * kv_dim),
+                                    &qsa.q_norm,
+                                    &qsa.k_norm,
+                                    &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
+                                    &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
+                                    k_q_ptrs,
+                                    k_s_ptrs,
+                                    v_q_ptrs,
+                                    v_s_ptrs,
+                                    row_slots_dev,
+                                    row_pos_dev,
+                                    rows,
+                                    cfg.num_attention_heads,
+                                    cfg.num_key_value_heads,
+                                    eps,
+                                    rope_theta,
+                                )?;
+                            } else {
+                                self.ops.qsa_prep_kv_fp8_batch(
+                                    &self.stream,
+                                    &self.scratch.qkv.slice(..rows * q_dim * 2),
+                                    &self.scratch.k_proj.slice(..rows * kv_dim),
+                                    &self.scratch.v_proj.slice(..rows * kv_dim),
+                                    &qsa.q_norm,
+                                    &qsa.k_norm,
+                                    &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
+                                    &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
+                                    k_q_ptrs,
+                                    k_s_ptrs,
+                                    v_q_ptrs,
+                                    v_s_ptrs,
+                                    row_slots_dev,
+                                    row_pos_dev,
+                                    rows,
+                                    cfg.num_attention_heads,
+                                    cfg.num_key_value_heads,
+                                    eps,
+                                    rope_theta,
+                                )?;
+                            }
                             if run_select {
                                 self.stream.wait(&self.join_event)?;
                             }
-                            let split = self
-                                .scratch
-                                .qsa_split
-                                .as_mut()
-                                .context("qsa_split scratch required for FP8 batched decode")?;
-                            self.ops.qsa_attention_fp8_split_batch(
-                                &self.stream,
-                                &self.scratch.z_or_q.slice(..rows * q_dim),
-                                &self.scratch.core_or_gate.slice(..rows * q_dim),
-                                k_q_ptrs,
-                                k_s_ptrs,
-                                v_q_ptrs,
-                                v_s_ptrs,
-                                &self.scratch.selected_groups,
-                                split,
-                                &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
-                                row_slots_dev,
-                                row_pos_dev,
-                                rows,
-                                cfg.num_attention_heads,
-                                cfg.num_key_value_heads,
-                                group_budget,
+                            let split = self.scratch.qsa_split.as_mut().context(
+                                "qsa_split scratch required for quantized batched decode",
                             )?;
+                            if *nvfp4 {
+                                self.ops.qsa_attention_nvfp4_split_batch(
+                                    &self.stream,
+                                    &self.scratch.z_or_q.slice(..rows * q_dim),
+                                    &self.scratch.core_or_gate.slice(..rows * q_dim),
+                                    k_q_ptrs,
+                                    k_s_ptrs,
+                                    v_q_ptrs,
+                                    v_s_ptrs,
+                                    &self.scratch.selected_groups,
+                                    split,
+                                    &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
+                                    row_slots_dev,
+                                    row_pos_dev,
+                                    rows,
+                                    cfg.num_attention_heads,
+                                    cfg.num_key_value_heads,
+                                    group_budget,
+                                )?;
+                            } else {
+                                self.ops.qsa_attention_fp8_split_batch(
+                                    &self.stream,
+                                    &self.scratch.z_or_q.slice(..rows * q_dim),
+                                    &self.scratch.core_or_gate.slice(..rows * q_dim),
+                                    k_q_ptrs,
+                                    k_s_ptrs,
+                                    v_q_ptrs,
+                                    v_s_ptrs,
+                                    &self.scratch.selected_groups,
+                                    split,
+                                    &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
+                                    row_slots_dev,
+                                    row_pos_dev,
+                                    rows,
+                                    cfg.num_attention_heads,
+                                    cfg.num_key_value_heads,
+                                    group_budget,
+                                )?;
+                            }
                         }
                     }
 
@@ -12638,14 +13010,14 @@ impl Qwen4Model {
                     &self.scratch.moe_dedup_meta,
                     &self.scratch.moe_dedup_count,
                     &self.scratch.topk_weights,
-                    gate_w,
-                    gate_s,
+                    gate_w.slice(),
+                    gate_s.slice(),
                     gate_s2,
-                    up_w,
-                    up_s,
+                    up_w.slice(),
+                    up_s.slice(),
                     up_s2,
-                    down_w,
-                    down_s,
+                    down_w.slice(),
+                    down_s.slice(),
                     down_s2,
                     &mut self.scratch.expert_mid,
                     &mut self.scratch.moe_down_part,
@@ -13106,57 +13478,103 @@ impl Qwen4Model {
                     )?;
                 }
             }
-            QsaKvBatchPtrs::Fp8 {
+            QsaKvBatchPtrs::Quant {
                 k_q_ptrs,
                 k_s_ptrs,
                 v_q_ptrs,
                 v_s_ptrs,
+                nvfp4,
             } => {
-                self.ops.qsa_prep_kv_fp8_batch(
-                    &self.stream,
-                    &self.scratch.qkv.slice(..rows * q_dim * 2),
-                    &self.scratch.k_proj.slice(..rows * kv_dim),
-                    &self.scratch.v_proj.slice(..rows * kv_dim),
-                    &qsa.q_norm,
-                    &qsa.k_norm,
-                    &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
-                    &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
-                    k_q_ptrs,
-                    k_s_ptrs,
-                    v_q_ptrs,
-                    v_s_ptrs,
-                    row_slots_dev,
-                    row_pos_dev,
-                    rows,
-                    cfg.num_attention_heads,
-                    cfg.num_key_value_heads,
-                    eps,
-                    rope_theta,
-                )?;
-                if compute_logits || save_hyper_out {
-                    let split = self
-                        .scratch
-                        .qsa_split
-                        .as_mut()
-                        .context("qsa_split scratch required for FP8 batched MTP")?;
-                    self.ops.qsa_attention_fp8_split_batch(
+                if *nvfp4 {
+                    self.ops.qsa_prep_kv_nvfp4_batch(
                         &self.stream,
-                        &self.scratch.z_or_q.slice(..rows * q_dim),
-                        &self.scratch.core_or_gate.slice(..rows * q_dim),
+                        &self.scratch.qkv.slice(..rows * q_dim * 2),
+                        &self.scratch.k_proj.slice(..rows * kv_dim),
+                        &self.scratch.v_proj.slice(..rows * kv_dim),
+                        &qsa.q_norm,
+                        &qsa.k_norm,
+                        &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
+                        &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
                         k_q_ptrs,
                         k_s_ptrs,
                         v_q_ptrs,
                         v_s_ptrs,
-                        &self.scratch.selected_groups,
-                        split,
-                        &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
                         row_slots_dev,
                         row_pos_dev,
                         rows,
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
-                        group_budget,
+                        eps,
+                        rope_theta,
                     )?;
+                } else {
+                    self.ops.qsa_prep_kv_fp8_batch(
+                        &self.stream,
+                        &self.scratch.qkv.slice(..rows * q_dim * 2),
+                        &self.scratch.k_proj.slice(..rows * kv_dim),
+                        &self.scratch.v_proj.slice(..rows * kv_dim),
+                        &qsa.q_norm,
+                        &qsa.k_norm,
+                        &mut self.scratch.z_or_q.slice_mut(..rows * q_dim),
+                        &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
+                        k_q_ptrs,
+                        k_s_ptrs,
+                        v_q_ptrs,
+                        v_s_ptrs,
+                        row_slots_dev,
+                        row_pos_dev,
+                        rows,
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        eps,
+                        rope_theta,
+                    )?;
+                }
+                if compute_logits || save_hyper_out {
+                    let split = self
+                        .scratch
+                        .qsa_split
+                        .as_mut()
+                        .context("qsa_split scratch required for quantized batched MTP")?;
+                    if *nvfp4 {
+                        self.ops.qsa_attention_nvfp4_split_batch(
+                            &self.stream,
+                            &self.scratch.z_or_q.slice(..rows * q_dim),
+                            &self.scratch.core_or_gate.slice(..rows * q_dim),
+                            k_q_ptrs,
+                            k_s_ptrs,
+                            v_q_ptrs,
+                            v_s_ptrs,
+                            &self.scratch.selected_groups,
+                            split,
+                            &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
+                            row_slots_dev,
+                            row_pos_dev,
+                            rows,
+                            cfg.num_attention_heads,
+                            cfg.num_key_value_heads,
+                            group_budget,
+                        )?;
+                    } else {
+                        self.ops.qsa_attention_fp8_split_batch(
+                            &self.stream,
+                            &self.scratch.z_or_q.slice(..rows * q_dim),
+                            &self.scratch.core_or_gate.slice(..rows * q_dim),
+                            k_q_ptrs,
+                            k_s_ptrs,
+                            v_q_ptrs,
+                            v_s_ptrs,
+                            &self.scratch.selected_groups,
+                            split,
+                            &mut self.scratch.normed_or_attn.slice_mut(..rows * q_dim),
+                            row_slots_dev,
+                            row_pos_dev,
+                            rows,
+                            cfg.num_attention_heads,
+                            cfg.num_key_value_heads,
+                            group_budget,
+                        )?;
+                    }
                 }
             }
         }
@@ -13945,6 +14363,23 @@ impl Qwen4Model {
                     &verify_tokens,
                     &mut self.scratch.token_ids.slice_mut(..verify_rows),
                 )?;
+            }
+            if self.has_mmap_ple() {
+                let slot_hists: Vec<[i64; 2]> = slots
+                    .iter()
+                    .map(|&s| {
+                        if s == 0 {
+                            self.ple_hist_host
+                        } else {
+                            batch_rt.extra_slots[s - 1].ple_hist_host
+                        }
+                    })
+                    .collect();
+                if zero_sync_greedy {
+                    self.stage_ple_batch_verify_from_dev(&slot_hists, w)?;
+                } else {
+                    self.stage_ple_batch_verify(&verify_tokens, &slot_hists, w)?;
+                }
             }
             self.stream.memcpy_htod(
                 &base_pos_h[..batch],

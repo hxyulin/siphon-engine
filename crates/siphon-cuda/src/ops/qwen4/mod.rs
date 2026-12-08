@@ -283,6 +283,8 @@ pub struct Qwen4Ops {
     hc_inject_rms_norm_1p_prefill_mxfp8: CudaFunction,
     hc_up_mix_bf16: CudaFunction,
     ple_gather_fp8: CudaFunction,
+    ple_dequant_staged_fp8: CudaFunction,
+    ple_copy_staged_bf16: CudaFunction,
     ple_gather_fp8_vec4: CudaFunction,
     ple_gather_bf16: CudaFunction,
     ple_update_hist: CudaFunction,
@@ -323,8 +325,10 @@ pub struct Qwen4Ops {
     rms_norm_gated_vec4: CudaFunction,
     qsa_prep_kv: CudaFunction,
     qsa_prep_kv_fp8: CudaFunction,
+    qsa_prep_kv_nvfp4: CudaFunction,
     qsa_prep_kv_idx_k_fp8: CudaFunction,
     qsa_prep_kv_fp8_prefill: CudaFunction,
+    qsa_prep_kv_nvfp4_prefill: CudaFunction,
     qsa_indexer_prep_q: CudaFunction,
     qsa_indexer_prep_q_update_k: CudaFunction,
     qsa_indexer_prep_q_prefill: CudaFunction,
@@ -340,6 +344,7 @@ pub struct Qwen4Ops {
     qsa_stage_dedup_groups: CudaFunction,
     qsa_stage_dedup_groups_wide: CudaFunction,
     qsa_stage_kv_fp8: CudaFunction,
+    qsa_stage_kv_nvfp4: CudaFunction,
     qsa_attention_fp8_staged: CudaFunction,
     qsa_attention_fp8_staged_gqa4: CudaFunction,
     qsa_attention_fp8_staged_gqa8: CudaFunction,
@@ -468,12 +473,14 @@ pub struct Qwen4Ops {
     gdn_recurrence_batch_fp8: CudaFunction,
     qsa_prep_kv_batch: CudaFunction,
     qsa_prep_kv_fp8_batch: CudaFunction,
+    qsa_prep_kv_nvfp4_batch: CudaFunction,
     qsa_indexer_prep_q_batch: CudaFunction,
     qsa_indexer_update_k_batch: CudaFunction,
     qsa_indexer_score_batch: CudaFunction,
     qsa_indexer_topk_batch: CudaFunction,
     qsa_attention_batch: CudaFunction,
     qsa_attention_fp8_split_gqa8_batch: CudaFunction,
+    qsa_attention_nvfp4_split_gqa8_batch: CudaFunction,
     qsa_attention_fp8_split_reduce_n: CudaFunction,
     ple_gather_fp8_batch_verify: CudaFunction,
     ple_gather_bf16_batch_verify: CudaFunction,
@@ -565,6 +572,8 @@ impl Qwen4Ops {
             hc_inject_rms_norm_1p_prefill_mxfp8: get("qwen4_hc_inject_rms_norm_1p_prefill_mxfp8")?,
             hc_up_mix_bf16: get("qwen4_hc_up_mix_bf16")?,
             ple_gather_fp8: get("qwen4_ple_gather_fp8")?,
+            ple_dequant_staged_fp8: get("qwen4_ple_dequant_staged_fp8")?,
+            ple_copy_staged_bf16: get("qwen4_ple_copy_staged_bf16")?,
             ple_gather_fp8_vec4: get("qwen4_ple_gather_fp8_vec4")?,
             ple_gather_bf16: get("qwen4_ple_gather_bf16")?,
             ple_update_hist: get("qwen4_ple_update_hist")?,
@@ -605,8 +614,10 @@ impl Qwen4Ops {
             rms_norm_gated_vec4: get("qwen4_rms_norm_gated_vec4")?,
             qsa_prep_kv: get("qwen4_qsa_prep_kv")?,
             qsa_prep_kv_fp8: get("qwen4_qsa_prep_kv_fp8")?,
+            qsa_prep_kv_nvfp4: get("qwen4_qsa_prep_kv_nvfp4")?,
             qsa_prep_kv_idx_k_fp8: get("qwen4_qsa_prep_kv_idx_k_fp8")?,
             qsa_prep_kv_fp8_prefill: get("qwen4_qsa_prep_kv_fp8_prefill")?,
+            qsa_prep_kv_nvfp4_prefill: get("qwen4_qsa_prep_kv_nvfp4_prefill")?,
             qsa_indexer_prep_q: get("qwen4_qsa_indexer_prep_q")?,
             qsa_indexer_prep_q_update_k: get("qwen4_qsa_indexer_prep_q_update_k")?,
             qsa_indexer_prep_q_prefill: get("qwen4_qsa_indexer_prep_q_prefill")?,
@@ -622,6 +633,7 @@ impl Qwen4Ops {
             qsa_stage_dedup_groups: get("qwen4_qsa_stage_dedup_groups")?,
             qsa_stage_dedup_groups_wide: get("qwen4_qsa_stage_dedup_groups_wide")?,
             qsa_stage_kv_fp8: get("qwen4_qsa_stage_kv_fp8")?,
+            qsa_stage_kv_nvfp4: get("qwen4_qsa_stage_kv_nvfp4")?,
             qsa_attention_fp8_staged: get("qwen4_qsa_attention_fp8_staged")?,
             qsa_attention_fp8_staged_gqa4: get("qwen4_qsa_attention_fp8_staged_gqa4")?,
             qsa_attention_fp8_staged_gqa8: get("qwen4_qsa_attention_fp8_staged_gqa8")?,
@@ -752,12 +764,16 @@ impl Qwen4Ops {
             gdn_recurrence_batch_fp8: get("qwen4_gdn_recurrence_batch_fp8")?,
             qsa_prep_kv_batch: get("qwen4_qsa_prep_kv_batch")?,
             qsa_prep_kv_fp8_batch: get("qwen4_qsa_prep_kv_fp8_batch")?,
+            qsa_prep_kv_nvfp4_batch: get("qwen4_qsa_prep_kv_nvfp4_batch")?,
             qsa_indexer_prep_q_batch: get("qwen4_qsa_indexer_prep_q_batch")?,
             qsa_indexer_update_k_batch: get("qwen4_qsa_indexer_update_k_batch")?,
             qsa_indexer_score_batch: get("qwen4_qsa_indexer_score_batch")?,
             qsa_indexer_topk_batch: get("qwen4_qsa_indexer_topk_batch")?,
             qsa_attention_batch: get("qwen4_qsa_attention_batch")?,
             qsa_attention_fp8_split_gqa8_batch: get("qwen4_qsa_attention_fp8_split_gqa8_batch")?,
+            qsa_attention_nvfp4_split_gqa8_batch: get(
+                "qwen4_qsa_attention_nvfp4_split_gqa8_batch",
+            )?,
             qsa_attention_fp8_split_reduce_n: get("qwen4_qsa_attention_fp8_split_reduce_n")?,
             ple_gather_fp8_batch_verify: get("qwen4_ple_gather_fp8_batch_verify")?,
             ple_gather_bf16_batch_verify: get("qwen4_ple_gather_bf16_batch_verify")?,
@@ -1609,6 +1625,80 @@ impl Qwen4Ops {
             } else {
                 args.launch(stream, &self.hc_up_mix_bf16, cfg)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Dequantizes CPU-staged FP8 PLE rows from a small pinned `HostMapped` buffer into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if kernel launch or dimension conversion fails.
+    pub fn ple_dequant_staged_fp8(
+        &self,
+        stream: &Arc<CudaStream>,
+        staged_fp8: &impl DeviceIn<u8>,
+        ple_weight_scale: f32,
+        out: &mut impl DeviceOut<bf16>,
+        total_elems: usize,
+    ) -> anyhow::Result<()> {
+        if total_elems == 0 {
+            return Ok(());
+        }
+        let staged = staged_fp8.view();
+        let mut out = out.view_mut();
+        let total_i = i32::try_from(total_elems)?;
+        let ctas = total_elems.div_ceil(4).div_ceil(256);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(ctas)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `staged` and `out` hold at least `total_elems` elements for `stream`.
+        unsafe {
+            stream
+                .launch_builder(&self.ple_dequant_staged_fp8)
+                .arg(&staged)
+                .arg(&ple_weight_scale)
+                .arg(&mut out)
+                .arg(&total_i)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Copies CPU-staged BF16 PLE rows from a small pinned `HostMapped` buffer into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if kernel launch or dimension conversion fails.
+    pub fn ple_copy_staged_bf16(
+        &self,
+        stream: &Arc<CudaStream>,
+        staged_bf16: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        total_elems: usize,
+    ) -> anyhow::Result<()> {
+        if total_elems == 0 {
+            return Ok(());
+        }
+        let staged = staged_bf16.view();
+        let mut out = out.view_mut();
+        let total_i = i32::try_from(total_elems)?;
+        let ctas = total_elems.div_ceil(8).div_ceil(256);
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(ctas)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `staged` and `out` hold at least `total_elems` elements for `stream`.
+        unsafe {
+            stream
+                .launch_builder(&self.ple_copy_staged_bf16)
+                .arg(&staged)
+                .arg(&mut out)
+                .arg(&total_i)
+                .launch(cfg)?;
         }
         Ok(())
     }
@@ -2564,6 +2654,109 @@ impl Qwen4Ops {
         eps: f32,
         rope_theta: f32,
     ) -> anyhow::Result<()> {
+        self.qsa_prep_kv_quant(
+            stream,
+            q_proj_out,
+            k_proj_out,
+            v_proj_out,
+            q_norm_w,
+            k_norm_w,
+            q_out,
+            gate_out,
+            k_quant,
+            k_scales,
+            v_quant,
+            v_scales,
+            start_pos_ptr,
+            branch_parent_ptr,
+            rows,
+            num_q_heads,
+            num_kv_heads,
+            eps,
+            rope_theta,
+            false,
+        )
+    }
+
+    /// Prepares QSA queries and quantizes K/V per-32-element group to packed NVFP4 (E2M1)
+    /// + BF16 scales (`128 B` packed per KV head, halving host RAM & PCIe traffic).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature"
+    )]
+    pub fn qsa_prep_kv_nvfp4(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        k_quant: &mut CudaSlice<u8>,
+        k_scales: &mut CudaSlice<bf16>,
+        v_quant: &mut CudaSlice<u8>,
+        v_scales: &mut CudaSlice<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
+        self.qsa_prep_kv_quant(
+            stream,
+            q_proj_out,
+            k_proj_out,
+            v_proj_out,
+            q_norm_w,
+            k_norm_w,
+            q_out,
+            gate_out,
+            k_quant,
+            k_scales,
+            v_quant,
+            v_scales,
+            start_pos_ptr,
+            branch_parent_ptr,
+            rows,
+            num_q_heads,
+            num_kv_heads,
+            eps,
+            rope_theta,
+            true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared launcher for FP8 and NVFP4 QSA KV prep"
+    )]
+    fn qsa_prep_kv_quant(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        k_quant: &mut CudaSlice<u8>,
+        k_scales: &mut CudaSlice<bf16>,
+        v_quant: &mut CudaSlice<u8>,
+        v_scales: &mut CudaSlice<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+        nvfp4: bool,
+    ) -> anyhow::Result<()> {
         let q_proj_out = q_proj_out.view();
         let k_proj_out = k_proj_out.view();
         let v_proj_out = v_proj_out.view();
@@ -2571,7 +2764,11 @@ impl Qwen4Ops {
         let mut gate_out = gate_out.view_mut();
         let (func, cfg) = if rows > 32 {
             (
-                &self.qsa_prep_kv_fp8_prefill,
+                if nvfp4 {
+                    &self.qsa_prep_kv_nvfp4_prefill
+                } else {
+                    &self.qsa_prep_kv_fp8_prefill
+                },
                 LaunchConfig {
                     grid_dim: (u32::try_from(rows)?, 1, 1),
                     block_dim: (BLOCK_256, 1, 1),
@@ -2580,7 +2777,11 @@ impl Qwen4Ops {
             )
         } else {
             (
-                &self.qsa_prep_kv_fp8,
+                if nvfp4 {
+                    &self.qsa_prep_kv_nvfp4
+                } else {
+                    &self.qsa_prep_kv_fp8
+                },
                 LaunchConfig {
                     grid_dim: (
                         u32::try_from(rows)?,
@@ -3070,7 +3271,6 @@ impl Qwen4Ops {
     /// attention for prefill chunks (`rows > 8`).
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "mirrors the staged QSA CUDA kernel arguments and tile/dedup dispatch"
     )]
     pub fn qsa_attention_fp8_host_staged(
@@ -3092,6 +3292,103 @@ impl Qwen4Ops {
         num_kv_heads: usize,
         group_budget: usize,
         dense_chunk: bool,
+    ) -> anyhow::Result<()> {
+        self.qsa_attention_host_staged_impl(
+            stream,
+            q,
+            gate,
+            k_quant_host,
+            k_scales_host,
+            v_quant_host,
+            v_scales_host,
+            selected_groups,
+            stage,
+            attn_out,
+            start_pos_ptr,
+            start_pos_hint,
+            rows,
+            num_q_heads,
+            num_kv_heads,
+            group_budget,
+            dense_chunk,
+            false,
+        )
+    }
+
+    /// Staged NVFP4 host-KV QSA attention: streams packed 4-bit E2M1 K/V from `HostMapped` RAM
+    /// at half PCIe bandwidth, unpacks E2M1 -> bit-exact E4M3 into `stage`, and runs the existing
+    /// FP8 GPU attention kernels.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the staged host-KV QSA attention pipeline"
+    )]
+    pub fn qsa_attention_nvfp4_host_staged(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &impl DeviceIn<bf16>,
+        gate: &impl DeviceIn<bf16>,
+        k_quant_host: &CudaSlice<u8>,
+        k_scales_host: &CudaSlice<bf16>,
+        v_quant_host: &CudaSlice<u8>,
+        v_scales_host: &CudaSlice<bf16>,
+        selected_groups: &impl DeviceIn<i32>,
+        stage: &mut QsaHostStage,
+        attn_out: &mut impl DeviceOut<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        start_pos_hint: Option<usize>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        group_budget: usize,
+        dense_chunk: bool,
+    ) -> anyhow::Result<()> {
+        self.qsa_attention_host_staged_impl(
+            stream,
+            q,
+            gate,
+            k_quant_host,
+            k_scales_host,
+            v_quant_host,
+            v_scales_host,
+            selected_groups,
+            stage,
+            attn_out,
+            start_pos_ptr,
+            start_pos_hint,
+            rows,
+            num_q_heads,
+            num_kv_heads,
+            group_budget,
+            dense_chunk,
+            true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "shared staged host-KV pipeline for FP8 and NVFP4"
+    )]
+    fn qsa_attention_host_staged_impl(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &impl DeviceIn<bf16>,
+        gate: &impl DeviceIn<bf16>,
+        k_quant_host: &CudaSlice<u8>,
+        k_scales_host: &CudaSlice<bf16>,
+        v_quant_host: &CudaSlice<u8>,
+        v_scales_host: &CudaSlice<bf16>,
+        selected_groups: &impl DeviceIn<i32>,
+        stage: &mut QsaHostStage,
+        attn_out: &mut impl DeviceOut<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        start_pos_hint: Option<usize>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        group_budget: usize,
+        dense_chunk: bool,
+        nvfp4: bool,
     ) -> anyhow::Result<()> {
         ensure!(
             num_kv_heads == 2 && group_budget <= 512,
@@ -3183,8 +3480,13 @@ impl Qwen4Ops {
                             })?;
                     }
                 }
+                let stage_fn = if nvfp4 {
+                    &self.qsa_stage_kv_nvfp4
+                } else {
+                    &self.qsa_stage_kv_fp8
+                };
                 stream
-                    .launch_builder(&self.qsa_stage_kv_fp8)
+                    .launch_builder(stage_fn)
                     .arg(k_quant_host)
                     .arg(k_scales_host)
                     .arg(v_quant_host)
@@ -8661,6 +8963,110 @@ impl Qwen4Ops {
         eps: f32,
         rope_theta: f32,
     ) -> anyhow::Result<()> {
+        self.qsa_prep_kv_quant_batch(
+            stream,
+            q_proj_out,
+            k_proj_out,
+            v_proj_out,
+            q_norm_w,
+            k_norm_w,
+            q_out,
+            gate_out,
+            k_q_ptrs,
+            k_s_ptrs,
+            v_q_ptrs,
+            v_s_ptrs,
+            slot_ids,
+            positions,
+            batch,
+            num_q_heads,
+            num_kv_heads,
+            eps,
+            rope_theta,
+            false,
+        )
+    }
+
+    /// Multi-slot batched QSA KV prep for per-32-element NVFP4 (E2M1) host/GPU caches.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::similar_names,
+        reason = "mirrors the batched QSA KV prep CUDA kernel signature"
+    )]
+    pub fn qsa_prep_kv_nvfp4_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        k_q_ptrs: &CudaSlice<u64>,
+        k_s_ptrs: &CudaSlice<u64>,
+        v_q_ptrs: &CudaSlice<u64>,
+        v_s_ptrs: &CudaSlice<u64>,
+        slot_ids: &CudaSlice<i32>,
+        positions: &CudaSlice<i32>,
+        batch: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
+        self.qsa_prep_kv_quant_batch(
+            stream,
+            q_proj_out,
+            k_proj_out,
+            v_proj_out,
+            q_norm_w,
+            k_norm_w,
+            q_out,
+            gate_out,
+            k_q_ptrs,
+            k_s_ptrs,
+            v_q_ptrs,
+            v_s_ptrs,
+            slot_ids,
+            positions,
+            batch,
+            num_q_heads,
+            num_kv_heads,
+            eps,
+            rope_theta,
+            true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::similar_names,
+        reason = "shared batched QSA KV prep launcher for FP8 and NVFP4"
+    )]
+    fn qsa_prep_kv_quant_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        k_q_ptrs: &CudaSlice<u64>,
+        k_s_ptrs: &CudaSlice<u64>,
+        v_q_ptrs: &CudaSlice<u64>,
+        v_s_ptrs: &CudaSlice<u64>,
+        slot_ids: &CudaSlice<i32>,
+        positions: &CudaSlice<i32>,
+        batch: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+        nvfp4: bool,
+    ) -> anyhow::Result<()> {
         let q_proj_out = q_proj_out.view();
         let k_proj_out = k_proj_out.view();
         let v_proj_out = v_proj_out.view();
@@ -8678,7 +9084,12 @@ impl Qwen4Ops {
         let batch_i = i32::try_from(batch)?;
         let nq_i = i32::try_from(num_q_heads)?;
         let nkv_i = i32::try_from(num_kv_heads)?;
-        // SAFETY: per-slot FP8 KV caches have capacity > `positions[r]`.
+        let func = if nvfp4 {
+            &self.qsa_prep_kv_nvfp4_batch
+        } else {
+            &self.qsa_prep_kv_fp8_batch
+        };
+        // SAFETY: per-slot quantized KV caches have capacity > `positions[r]`.
         unsafe {
             let mut args = KernelArgs::default();
             args.ptr(&q_proj_out, stream)
@@ -8699,7 +9110,7 @@ impl Qwen4Ops {
                 .i32(nkv_i)
                 .f32(eps)
                 .f32(rope_theta);
-            args.launch_pdl(stream, &self.qsa_prep_kv_fp8_batch, cfg)?;
+            args.launch_pdl(stream, func, cfg)?;
         }
         Ok(())
     }
@@ -9000,15 +9411,108 @@ impl Qwen4Ops {
         num_kv_heads: usize,
         group_budget: usize,
     ) -> anyhow::Result<()> {
+        self.qsa_attention_quant_split_batch(
+            stream,
+            q,
+            gate,
+            k_q_ptrs,
+            k_s_ptrs,
+            v_q_ptrs,
+            v_s_ptrs,
+            selected_groups,
+            split,
+            attn_out,
+            slot_ids,
+            positions,
+            batch,
+            num_q_heads,
+            num_kv_heads,
+            group_budget,
+            false,
+        )
+    }
+
+    /// Multi-slot batched split-KV NVFP4 (E2M1) QSA attention reading packed 4-bit KV at half
+    /// PCIe bandwidth with on-the-fly bit-exact E4M3 unpacking.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::similar_names,
+        reason = "mirrors the batched split-KV NVFP4 QSA attention CUDA kernel signatures"
+    )]
+    pub fn qsa_attention_nvfp4_split_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &impl DeviceIn<bf16>,
+        gate: &impl DeviceIn<bf16>,
+        k_q_ptrs: &CudaSlice<u64>,
+        k_s_ptrs: &CudaSlice<u64>,
+        v_q_ptrs: &CudaSlice<u64>,
+        v_s_ptrs: &CudaSlice<u64>,
+        selected_groups: &CudaSlice<i32>,
+        split: &mut QsaSplitScratch,
+        attn_out: &mut impl DeviceOut<bf16>,
+        slot_ids: &CudaSlice<i32>,
+        positions: &CudaSlice<i32>,
+        batch: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        group_budget: usize,
+    ) -> anyhow::Result<()> {
+        self.qsa_attention_quant_split_batch(
+            stream,
+            q,
+            gate,
+            k_q_ptrs,
+            k_s_ptrs,
+            v_q_ptrs,
+            v_s_ptrs,
+            selected_groups,
+            split,
+            attn_out,
+            slot_ids,
+            positions,
+            batch,
+            num_q_heads,
+            num_kv_heads,
+            group_budget,
+            true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::similar_names,
+        reason = "shared batched split-KV launcher for FP8 and NVFP4"
+    )]
+    fn qsa_attention_quant_split_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &impl DeviceIn<bf16>,
+        gate: &impl DeviceIn<bf16>,
+        k_q_ptrs: &CudaSlice<u64>,
+        k_s_ptrs: &CudaSlice<u64>,
+        v_q_ptrs: &CudaSlice<u64>,
+        v_s_ptrs: &CudaSlice<u64>,
+        selected_groups: &CudaSlice<i32>,
+        split: &mut QsaSplitScratch,
+        attn_out: &mut impl DeviceOut<bf16>,
+        slot_ids: &CudaSlice<i32>,
+        positions: &CudaSlice<i32>,
+        batch: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        group_budget: usize,
+        nvfp4: bool,
+    ) -> anyhow::Result<()> {
         let num_splits = Self::batch_qsa_splits(batch);
         let max_row_splits = split.max_rows * QsaSplitScratch::SPLITS;
         ensure!(
             batch * num_splits <= max_row_splits,
-            "qsa_attention_fp8_split_batch batch={batch} x splits={num_splits} exceeds scratch capacity {max_row_splits}"
+            "qsa_attention_quant_split_batch batch={batch} x splits={num_splits} exceeds scratch capacity {max_row_splits}"
         );
         ensure!(
             num_kv_heads > 0 && num_q_heads == num_kv_heads * 8,
-            "qsa_attention_fp8_split_batch requires GQA ratio 8"
+            "qsa_attention_quant_split_batch requires GQA ratio 8"
         );
         let q = q.view();
         let gate = gate.view();
@@ -9018,7 +9522,12 @@ impl Qwen4Ops {
         let nkv_i = i32::try_from(num_kv_heads)?;
         let gb_i = i32::try_from(group_budget)?;
         let ns_i = i32::try_from(num_splits)?;
-        // SAFETY: per-slot FP8 KV caches have capacity > `positions[r]` and `split` sized for `batch * num_splits`.
+        let attn_fn = if nvfp4 {
+            &self.qsa_attention_nvfp4_split_gqa8_batch
+        } else {
+            &self.qsa_attention_fp8_split_gqa8_batch
+        };
+        // SAFETY: per-slot quantized KV caches have capacity > `positions[r]` and `split` sized for `batch * num_splits`.
         unsafe {
             let mut attn_args = KernelArgs::default();
             attn_args
@@ -9040,7 +9549,7 @@ impl Qwen4Ops {
                 .i32(ns_i);
             attn_args.launch_pdl(
                 stream,
-                &self.qsa_attention_fp8_split_gqa8_batch,
+                attn_fn,
                 LaunchConfig {
                     grid_dim: (
                         u32::try_from(batch)?,

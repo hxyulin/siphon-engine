@@ -99,6 +99,8 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     "qwen4_rms_norm_gated": {"weight", "gate"},
     "qwen4_experts_reduce_shared": {"topk_weights", "shared_out", "shared_gate"},
     "qwen4_qsa_prep_kv_fp8": {"q_norm_w", "k_norm_w"},
+    "qwen4_qsa_prep_kv_nvfp4": {"q_norm_w", "k_norm_w"},
+    "qwen4_qsa_prep_kv_nvfp4_batch": {"q_norm_w", "k_norm_w"},
     "qwen4_qsa_prep_kv_idx_k_fp8": {"q_norm_w", "k_norm_w", "idx_k_ln_w"},
     "qwen4_qsa_indexer_prep_q": {"q_ln_w"},
     "qwen4_qsa_indexer_prep_q_update_k": {"q_ln_w", "k_ln_w"},

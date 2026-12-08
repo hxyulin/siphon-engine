@@ -213,10 +213,14 @@ struct FormatOptions {
     /// Set the LM head format. Defaults to the weight format.
     #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "nvfp4"])]
     lm_head: Option<String>,
-    /// Set the KV cache format. nvfp4-all compresses both global and sliding caches; nvfp4-g32 uses group-32 scales (544 B/slot); fp8-host offloads Qwen 4 QSA K/V to page-locked host RAM.
+    /// Set the KV cache format. nvfp4-all compresses both global and sliding caches; nvfp4-g32 uses group-32 scales (544 B/slot); fp8-host and nvfp4-host offload Qwen 4 QSA K/V to page-locked host RAM.
     #[arg(long, value_name = "FORMAT", default_value = "fp8",
-          value_parser = ["fp8", "fp8-host", "bf16", "nvfp4", "nvfp4-all", "nvfp4-g32", "nvfp4-g32-all", "mixed"])]
+          value_parser = ["fp8", "fp8-host", "nvfp4-host", "bf16", "nvfp4", "nvfp4-all", "nvfp4-g32", "nvfp4-g32-all", "mixed"])]
     kv: String,
+    /// Qwen 4 PLE n-gram table residency (auto, pinned, or mmap; auto uses zero-pinning SSD mmap below 48 GiB free RAM).
+    #[arg(long, value_name = "MODE", default_value = "auto",
+          value_parser = ["auto", "pinned", "mmap"])]
+    ple: String,
     /// Set global prefill attention precision. auto uses FP8 past 2048 keys.
     #[arg(long, value_name = "FORMAT", default_value = "auto",
           value_parser = ["auto", "bf16", "fp8", "fp4"])]
@@ -440,6 +444,7 @@ impl Cli {
                 nvfp4_scales: formats.nvfp4_scales,
                 mxfp8_experts: formats.mxfp8_experts,
                 offload_experts: formats.offload_experts,
+                ple_residency: formats.ple,
                 greedy: spec.greedy,
                 decode_floor: gpu.decode_floor,
                 piggyback_budget: gpu.piggyback_budget.filter(|&budget| budget > 0),
@@ -694,5 +699,24 @@ mod tests {
         assert_eq!(args.engine.gdn_state, "bf16");
         assert_eq!(args.engine.lm_head.as_deref(), Some("nvfp4"));
         assert_eq!(args.engine.streams, 128);
+    }
+
+    #[test]
+    fn qwen4_offload_and_nvfp4_host_serve_flags_parse_cleanly() {
+        let args = try_parse_from([
+            "model",
+            "--weights",
+            "nvfp4",
+            "--kv",
+            "nvfp4-host",
+            "--ple",
+            "mmap",
+            "--offload-experts",
+            "8",
+        ])
+        .unwrap_or_else(|error| panic!("Qwen4 offload serve flags were rejected: {error}"));
+        assert_eq!(args.engine.kv, "nvfp4-host");
+        assert_eq!(args.engine.ple_residency, "mmap");
+        assert_eq!(args.engine.offload_experts, 8);
     }
 }

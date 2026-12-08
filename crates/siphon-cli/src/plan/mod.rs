@@ -62,9 +62,9 @@ struct Args {
     #[arg(long, value_name = "FORMAT", default_value = "fp8",
           value_parser = ["fp8", "bf16", "nvfp4", "nvfp4-all"])]
     weights: String,
-    /// Set the KV cache format (fp8, fp8-host, bf16, nvfp4, nvfp4-all, nvfp4-g32, nvfp4-g32-all, mixed).
+    /// Set the KV cache format (fp8, fp8-host, nvfp4-host, bf16, nvfp4, nvfp4-all, nvfp4-g32, nvfp4-g32-all, mixed).
     #[arg(long, value_name = "FORMAT", default_value = "fp8",
-          value_parser = ["fp8", "fp8-host", "bf16", "nvfp4", "nvfp4-all", "nvfp4-g32", "nvfp4-g32-all", "mixed"])]
+          value_parser = ["fp8", "fp8-host", "nvfp4-host", "bf16", "nvfp4", "nvfp4-all", "nvfp4-g32", "nvfp4-g32-all", "mixed"])]
     kv: String,
     /// Set the Qwen 4 GDN recurrent state precision (fp16, bf16, fp8, or f32).
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
@@ -287,7 +287,7 @@ fn print_arch_summary(args: &Args, model_config: &ModelConfig) -> anyhow::Result
 
     match model_config {
         ModelConfig::Qwen4Moe(cfg) => {
-            let planned_gpu_bytes = estimate_qwen4_gpu_weight_bytes(&checkpoint, args);
+            let planned_gpu_bytes = estimate_qwen4_gpu_weight_bytes(&checkpoint, cfg, args);
             write_qwen4_plan_summary(&mut out, args, cfg, planned_gpu_bytes, budget)?;
         }
         ModelConfig::Transformer(_, cfg) => {
@@ -298,7 +298,11 @@ fn print_arch_summary(args: &Args, model_config: &ModelConfig) -> anyhow::Result
     Ok(())
 }
 
-fn estimate_qwen4_gpu_weight_bytes(checkpoint: &Checkpoint, args: &Args) -> usize {
+fn estimate_qwen4_gpu_weight_bytes(
+    checkpoint: &Checkpoint,
+    cfg: &Qwen4Config,
+    args: &Args,
+) -> usize {
     let use_nvfp4 = matches!(args.weights.as_str(), "nvfp4" | "nvfp4-all");
     let use_nvfp4_all = args.weights == "nvfp4-all";
     let use_fp8 = args.weights == "fp8";
@@ -309,6 +313,8 @@ fn estimate_qwen4_gpu_weight_bytes(checkpoint: &Checkpoint, args: &Args) -> usiz
     } else {
         siphon::LmHeadFormat::Bf16
     });
+    let offload_count = args.offload_experts.min(cfg.num_hidden_layers);
+    let first_offload_layer = cfg.num_hidden_layers - offload_count;
     let mut total = 0usize;
     for (name, tensor) in checkpoint.tensors() {
         if name.contains("embed_tokens")
@@ -318,6 +324,17 @@ fn estimate_qwen4_gpu_weight_bytes(checkpoint: &Checkpoint, args: &Args) -> usiz
             continue;
         }
         if args.no_mtp && name.starts_with("mtp.") {
+            continue;
+        }
+        if offload_count > 0
+            && name.contains(".mlp.experts.")
+            && let Some(rest) = name.strip_prefix("model.language_model.layers.")
+            && let Some((layer_str, _)) = rest.split_once('.')
+            && let Ok(layer_idx) = layer_str.parse::<usize>()
+            && layer_idx >= first_offload_layer
+            && !name.ends_with(".weight_scale_2")
+            && !name.ends_with(".weight_scale_inv")
+        {
             continue;
         }
         let raw = tensor.byte_len();
@@ -365,17 +382,23 @@ fn write_qwen4_plan_summary(
     gpu_ckpt_bytes: usize,
     budget: usize,
 ) -> io::Result<()> {
-    let is_host_kv = args.kv == "fp8-host";
+    let is_fp8_host = args.kv == "fp8-host";
+    let is_nvfp4_host = args.kv == "nvfp4-host";
+    let is_host_kv = is_fp8_host || is_nvfp4_host;
     let kv_elem_bytes = usize::from(args.kv == "bf16") + 1;
     let kv_vram_per_layer = if is_host_kv {
-        // Offloaded FP8 KV keeps only the 256 B/pos compressed indexer keys on GPU.
-        256
+        // Offloaded host KV keeps only compressed indexer keys on GPU (`64 B/pos/layer`).
+        (cfg.indexer_head_dim * 2) / cfg.indexer_compress_ratio
     } else {
         Qwen4CapacityPlan::approx_kv_bytes_per_pos_per_layer(cfg, kv_elem_bytes)
     };
-    let kv_host_per_layer = if is_host_kv {
+    let kv_host_per_layer = if is_fp8_host {
         // 2 KV heads * head_dim * 2 (K+V) * 1 B + per-32 BF16 group scales.
         2 * cfg.num_key_value_heads * cfg.head_dim
+            + 2 * cfg.num_key_value_heads * (cfg.head_dim / 32) * 2
+    } else if is_nvfp4_host {
+        // 2 KV heads * (head_dim / 2) * 2 (K+V) packed E2M1 + per-32 BF16 group scales.
+        2 * cfg.num_key_value_heads * (cfg.head_dim / 2)
             + 2 * cfg.num_key_value_heads * (cfg.head_dim / 32) * 2
     } else {
         0

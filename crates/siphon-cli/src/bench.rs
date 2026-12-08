@@ -28,10 +28,17 @@ struct Args {
     /// KV cache capacity in token positions per stream (defaults to max(4096, prompt_len)).
     #[arg(long, value_name = "POSITIONS")]
     capacity: Option<usize>,
-    /// KV cache format (bf16, fp8, or fp8-host).
+    /// KV cache format (bf16, fp8, fp8-host, or nvfp4-host).
     #[arg(long, value_name = "FORMAT", default_value = "bf16",
-          value_parser = ["bf16", "fp8", "fp8-host"])]
+          value_parser = ["bf16", "fp8", "fp8-host", "nvfp4-host"])]
     kv: String,
+    /// PLE n-gram table residency (auto, pinned, or mmap; auto uses zero-pinning SSD mmap below 48 GiB free RAM).
+    #[arg(long, value_name = "MODE", default_value = "auto",
+          value_parser = ["auto", "pinned", "mmap"])]
+    ple: String,
+    /// Offload this many tail decoder layers' routed MoE experts to pinned host RAM (0 = all GPU).
+    #[arg(long, value_name = "LAYERS", default_value_t = 0)]
+    offload_experts: usize,
     /// GDN recurrent state format (fp16, bf16, fp8, or f32).
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
           value_parser = ["f32", "fp16", "bf16", "fp8"])]
@@ -170,7 +177,8 @@ mod linux {
         qwen4::{
             DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, MAX_QWEN4_BATCH_VERIFY,
             MAX_QWEN4_VERIFY, Qwen4Abliteration, Qwen4DensePrecision, Qwen4Dflash2Weights,
-            Qwen4GdnStateMode, Qwen4KvMode, Qwen4LmHeadPrecision, Qwen4Model, Qwen4Weights,
+            Qwen4GdnStateMode, Qwen4KvMode, Qwen4LmHeadPrecision, Qwen4Model, Qwen4PleResidency,
+            Qwen4Weights,
         },
     };
 
@@ -226,7 +234,15 @@ mod linux {
             "bf16" => Qwen4KvMode::Bf16,
             "fp8" => Qwen4KvMode::Fp8,
             "fp8-host" => Qwen4KvMode::Fp8Host,
-            other => bail!("unknown --kv format {other:?} (expected bf16, fp8, or fp8-host)"),
+            "nvfp4-host" => Qwen4KvMode::Nvfp4Host,
+            other => {
+                bail!("unknown --kv format {other:?} (expected bf16, fp8, fp8-host, or nvfp4-host)")
+            }
+        };
+        let ple_residency = match args.ple.as_str() {
+            "pinned" => Qwen4PleResidency::Pinned,
+            "mmap" => Qwen4PleResidency::Mmap,
+            _ => Qwen4PleResidency::Auto,
         };
         let gdn_state_mode = match args.gdn_state.as_str() {
             "f32" => Qwen4GdnStateMode::F32,
@@ -310,13 +326,15 @@ mod linux {
             Qwen4DensePrecision::Nvfp4 => "+nvfp4-dense",
             Qwen4DensePrecision::Nvfp4All => "+nvfp4-dense-all",
         };
-        let mut weights = Qwen4Weights::load_with_options(
+        let mut weights = Qwen4Weights::load_with_residency(
             &checkpoint,
             &config,
             gpu.stream(),
             ops.as_ref(),
             dense_precision,
             lm_head_precision,
+            ple_residency,
+            args.offload_experts,
         )?;
         let mut dflash_weights = if let Some(dir) = &dflash_dir {
             Some(Qwen4Dflash2Weights::load(dir, &config, gpu.stream())?)
@@ -383,9 +401,18 @@ mod linux {
         } else {
             ""
         };
+        let ple_label = weights
+            .layers
+            .iter()
+            .find_map(|lw| lw.ple.as_ref().map(|p| p.ngram_table.label()))
+            .unwrap_or("none");
+        let offload_tag = match weights.offloaded_expert_layers() {
+            0 => String::new(),
+            n => format!("+offload-{n}L"),
+        };
         let mem = gpu.memory()?;
         eprintln!(
-            "loaded Qwen4-35B-A3B [{format_label}{dense_tag}{lm_head_tag}{draft_tag}] in {load_s:.2}s | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
+            "loaded Qwen4-35B-A3B [{format_label}{dense_tag}{lm_head_tag}{draft_tag}{offload_tag}, ple={ple_label}] in {load_s:.2}s | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
             mem.free as f64 / (1024.0 * 1024.0 * 1024.0),
             mem.total as f64 / (1024.0 * 1024.0 * 1024.0),
             mem.pool_used as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -1095,5 +1122,26 @@ mod tests {
         assert!(args.mtp);
         assert!(args.mtp_adaptive);
         assert_eq!(args.steps, 256);
+    }
+
+    #[test]
+    fn bench_parses_offload_and_nvfp4_host_flags() {
+        let mut cmd = command();
+        let matches = cmd
+            .try_get_matches_from_mut([
+                "bench",
+                "model-dir",
+                "--kv",
+                "nvfp4-host",
+                "--ple",
+                "mmap",
+                "--offload-experts",
+                "12",
+            ])
+            .unwrap_or_else(|e| panic!("offload bench flags rejected: {e}"));
+        let args = Args::from_arg_matches(&matches).expect("Args::from_arg_matches");
+        assert_eq!(args.kv, "nvfp4-host");
+        assert_eq!(args.ple, "mmap");
+        assert_eq!(args.offload_experts, 12);
     }
 }

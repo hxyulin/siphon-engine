@@ -17,6 +17,7 @@ pub use model::{
     Qwen4GdnStateMode, Qwen4KvMode, Qwen4Model, SequenceEval, SpecStepResult,
 };
 pub use weights::{
-    PleNgramTable, Qwen4Abliteration, Qwen4BasisEdit, Qwen4DensePrecision, Qwen4ExpertFormat,
-    Qwen4LayerEdit, Qwen4LmHeadPrecision, Qwen4MtpRoutedExperts, Qwen4RoutedExperts, Qwen4Weights,
+    DeviceOrHost, MmapPleShards, PleNgramTable, Qwen4Abliteration, Qwen4BasisEdit,
+    Qwen4DensePrecision, Qwen4ExpertFormat, Qwen4LayerEdit, Qwen4LmHeadPrecision,
+    Qwen4MtpRoutedExperts, Qwen4PleResidency, Qwen4RoutedExperts, Qwen4Weights,
 };

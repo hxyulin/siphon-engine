@@ -438,6 +438,22 @@ impl<T> HostMapped<T> {
         &mut self.device
     }
 
+    /// Mutable view of the underlying page-locked host buffer for CPU-side staging writes.
+    ///
+    /// Callers must ensure no queued GPU kernel is reading the buffer concurrently.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `cudarc` fails to expose the pinned slice mutably.
+    pub fn as_host_mut_slice(&mut self) -> anyhow::Result<&mut [T]>
+    where
+        T: DeviceRepr + ValidAsZeroBits,
+    {
+        self.host
+            .as_mut_slice()
+            .context("borrowing mapped host memory mutably")
+    }
+
     /// Bytes of host memory the buffer takes.
     #[must_use]
     pub fn bytes(&self) -> usize {

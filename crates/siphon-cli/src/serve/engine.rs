@@ -418,6 +418,8 @@ pub struct Options {
     pub mxfp8_experts: siphon::Mxfp8ExpertFormat,
     /// Number of decoder layers whose MoE expert weights are offloaded to mapped host RAM.
     pub offload_experts: usize,
+    /// Qwen 4 PLE n-gram table residency (`auto`, `pinned`, or `mmap`).
+    pub ple_residency: String,
     /// Whether every request decodes greedily, whatever it asks.
     pub greedy: bool,
     /// Tokens per second that each decoding request gets at least while another prefills,
@@ -496,6 +498,7 @@ impl Options {
             nvfp4_scales: siphon::Nvfp4ScaleFormat::default(),
             mxfp8_experts: siphon::Mxfp8ExpertFormat::default(),
             offload_experts: 0,
+            ple_residency: "auto".to_owned(),
             greedy: false,
             decode_floor: 20.0,
             piggyback_budget: None,
