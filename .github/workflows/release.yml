@@ -1,0 +1,154 @@
+# Builds prebuilt standalone `siphon` binaries (with embedded CUDA cubins on Linux) and publishes
+# them to GitHub Releases on `v*` tags. Linux binaries require only an NVIDIA driver at runtime
+# (zero CUDA Toolkit / nvcc needed).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (defaults to git ref name)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  RUST_VERSION: "1.100.0"
+
+jobs:
+  build-linux:
+    name: Build Linux (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:13.5.0-devel-ubuntu24.04@sha256:d3fa71793540a2b76ab227ee00016e754da2758b7a51b49bc8a72543af5a8bc2
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "Blackwell GB202 (RTX 5090 / PRO 6000)"
+            suffix: "x86_64-unknown-linux-gnu-sm120a-gb202"
+            cuda_arch: "sm_120a"
+            cluster16: "1"
+          - label: "Blackwell Portable (RTX 5080 / 5070 Ti / 5070)"
+            suffix: "x86_64-unknown-linux-gnu-sm120a-portable"
+            cuda_arch: "sm_120a"
+            cluster16: "0"
+          - label: "Ada (RTX 4090 / RTX 40-series)"
+            suffix: "x86_64-unknown-linux-gnu-sm89"
+            cuda_arch: "sm_89"
+            cluster16: "0"
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl gcc git libc6-dev tar xz-utils
+          rm -rf /var/lib/apt/lists/*
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build siphon binary
+        env:
+          NVCC: /usr/local/cuda/bin/nvcc
+          SIPHON_CUDA_ARCH: ${{ matrix.cuda_arch }}
+          SIPHON_CLUSTER16: ${{ matrix.cluster16 }}
+          SIPHON_COMMIT: ${{ github.sha }}
+        run: |
+          cargo build --release --locked -p siphon-cli --bin siphon
+          TAG="${{ inputs.tag || github.ref_name }}"
+          NAME="siphon-${TAG}-${{ matrix.suffix }}"
+          mkdir -p "dist/${NAME}"
+          cp target/release/siphon LICENSE-MIT LICENSE-APACHE README.md "dist/${NAME}/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.suffix }}
+          path: dist/*.tar.gz
+
+  build-macos:
+    name: Build macOS (Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Build siphon binary
+        env:
+          SIPHON_COMMIT: ${{ github.sha }}
+        run: |
+          cargo build --release --locked -p siphon-cli --bin siphon
+          TAG="${{ inputs.tag || github.ref_name }}"
+          NAME="siphon-${TAG}-aarch64-apple-darwin"
+          mkdir -p "dist/${NAME}"
+          cp target/release/siphon LICENSE-MIT LICENSE-APACHE README.md "dist/${NAME}/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-aarch64-apple-darwin
+          path: dist/*.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*.tar.gz
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          ## Prebuilt `siphon` Binaries
+
+          Linux binaries embed compiled CUDA cubins directly — **no CUDA Toolkit or `nvcc` required at runtime**, only a CUDA 13.5-compatible NVIDIA driver.
+
+          | Target | Binary Archive |
+          | --- | --- |
+          | **RTX 5090 / RTX PRO 6000** (Blackwell GB202, `sm_120a` + 16-CTA clusters) | `*-x86_64-unknown-linux-gnu-sm120a-gb202.tar.gz` |
+          | **RTX 5080 / 5070 Ti / 5070 / 5060 Ti** (Blackwell portable, `sm_120a`) | `*-x86_64-unknown-linux-gnu-sm120a-portable.tar.gz` |
+          | **RTX 4090 / RTX 40-series** (Ada, `sm_89`) | `*-x86_64-unknown-linux-gnu-sm89.tar.gz` |
+          | **Apple Silicon** (macOS `aarch64`, MLX backend) | `*-aarch64-apple-darwin.tar.gz` |
+
+          Or install from source via crates.io (requires Rust 1.89+ and CUDA 13.5 `nvcc` on Linux):
+          ```sh
+          cargo install siphon-cli
+          ```
+
+          Interactive engineering deep dive: https://hxyulin.github.io/siphon-engine/
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Siphon $TAG" \
+              --notes-file release-notes.md
+          fi

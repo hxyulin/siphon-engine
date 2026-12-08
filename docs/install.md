@@ -6,6 +6,18 @@ The Inkling 2 Mini commands use `$MODEL_DIR` for a local checkpoint directory. [
 
 Use an NVIDIA driver compatible with CUDA 13.5. Source builds auto-detect the local GPU via `nvidia-smi` (`sm_120a` on RTX 50-series / RTX PRO Blackwell, `sm_89` on RTX 40-series, and portable clusters `SIPHON_CLUSTER16=0` on non-GB202 Blackwell cards such as RTX 5080 / 5070 Ti). Container and headless builds default to GB202 Blackwell (`sm_120a`, `SIPHON_CLUSTER16=1`); override with `SIPHON_CUDA_ARCH=sm_89` or `SIPHON_CLUSTER16=0` when cross-compiling.
 
+### Prebuilt binaries (zero CUDA Toolkit needed)
+
+Download the archive matching your GPU from [GitHub Releases](https://github.com/hxyulin/siphon-engine/releases) (`sm120a-gb202` for RTX 5090 / RTX PRO 6000, `sm120a-portable` for RTX 5080 / 5070 Ti / 5070, or `sm89` for RTX 4090 / Ada). Because cubins are embedded in the single `siphon` binary, only the NVIDIA driver is needed at runtime.
+
+### Install from crates.io
+
+With Rust 1.89+ and CUDA 13.5 `nvcc` on `PATH` (or `CUDA_HOME` / `NVCC` set):
+
+```sh
+cargo install siphon-cli
+```
+
 ### Container
 
 Install the NVIDIA Container Toolkit, then build and run the image.

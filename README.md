@@ -34,7 +34,7 @@ See the [Qwen4 guide](docs/qwen4.md) for all workloads, memory estimates, and se
 
 ## Quick start
 
-Run either block from the repository root on Linux with a CUDA 13.5-compatible driver, Rust, `pixi`, and `hf` installed. Set `QWEN4_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4"` in your shell for the checkpoint download. [Installation and download details](docs/install.md#qwen4-on-linux).
+Download a prebuilt binary from [GitHub Releases](https://github.com/hxyulin/siphon-engine/releases) (no CUDA Toolkit required, only the NVIDIA driver), install via `cargo install siphon-cli` (with CUDA 13.5 `nvcc`), or build from the repository root with Rust, `pixi`, and `hf`. Set `QWEN4_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4"` in your shell for the checkpoint download. [Installation and download details](docs/install.md#qwen4-on-linux).
 
 ### Single user, 1M context with MTP
 
