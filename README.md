@@ -1,6 +1,8 @@
 # Siphon
 
-Siphon runs Qwen4-35B-A3B NVFP4 on a single RTX 5090. It fits a **1,048,576-token context in 32 GiB VRAM**, reaches **2,828 tok/s** lossless single-stream decode (adaptive MTP + 3-tier prompt lookup), prefills at **46.3K tok/s** (4K) / **36.0K tok/s** (128K) via Blackwell TMA Stream-K NVFP4 Tensor Cores, and reaches **6,845 tok/s** across 128 concurrent streams. With 128 GB of system RAM, pinned FP8 KV raises planned concurrent capacity to **about 8.4 million tokens**.
+Siphon runs Qwen4-35B-A3B NVFP4 on a single RTX 5090. It fits a **1,048,576-token context in 32 GiB VRAM**, reaches **2,820 tok/s** lossless single-stream decode (adaptive MTP + 3-tier prompt lookup), prefills at **46.3K tok/s** (4K) / **36.0K tok/s** (128K) via Blackwell TMA Stream-K NVFP4 Tensor Cores, and reaches **12,040 tok/s** (novel math) / **13,368 tok/s** (edit) with batched speculative decoding (`8,331 tok/s` at 2M aggregate Host-KV context). With 128 GB of system RAM, pinned FP8 KV raises planned concurrent capacity to **about 8.4 million tokens**.
+
+> **Interactive Engineering Deep Dive:** [12,000 tok/s and 2M-Token Context for Qwen4-35B-A3B on a Single RTX 5090](https://hxyulin.github.io/siphon-engine/) — interactive step-through kernel diagrams, live VRAM/Host-RAM planner, benchmark explorer, and GDN mantissa decay simulator (source in [`site/`](site/)).
 
 ![Siphon Qwen4-35B-A3B showcase on one RTX 5090](docs/img/siphon-qwen4-showcase.svg)
 

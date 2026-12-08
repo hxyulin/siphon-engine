@@ -1,0 +1,771 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7f5ee">
+  <title>12,000 tok/s and 2M-Token Context for Qwen4-35B-A3B on a Single RTX 5090 — Siphon</title>
+  <meta name="description" content="How Siphon serves Qwen4-35B-A3B at 12,040 tok/s batched speculative decode, 2,820 tok/s single-stream edit, 46,335 tok/s prefill, and 1M–2M context on a single 32 GiB RTX 5090 in pure Rust and handwritten Blackwell CUDA.">
+
+  <!-- Open Graph & Twitter -->
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="12,000 tok/s and 2M-Token Context for Qwen4-35B-A3B on a Single RTX 5090">
+  <meta property="og:description" content="Blackwell NVFP4 TMA Stream-K, statically audited PDL across 240 CUDA kernels, lossless batched speculative decoding, bounded 21.25 MiB/step PCIe Gen5 Host KV, and the FP8 GDN mantissa cliff.">
+  <meta property="og:url" content="https://hxyulin.github.io/siphon-engine/">
+  <meta property="og:image" content="https://hxyulin.github.io/siphon-engine/og-preview.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="12,000 tok/s and 2M-Token Context for Qwen4-35B-A3B on a Single RTX 5090">
+  <meta name="twitter:description" content="Zero-dependency Rust + handwritten Blackwell CUDA inference engineering for Qwen4-35B-A3B on one RTX 5090.">
+  <meta name="twitter:image" content="https://hxyulin.github.io/siphon-engine/og-preview.png">
+
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+
+  <!-- Anti-FOUC theme initialization -->
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('siphon-theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var theme = saved === 'dark' || saved === 'light' ? saved : (prefersDark ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#232321' : '#f7f5ee');
+      } catch (e) {
+        document.documentElement.dataset.theme = 'light';
+      }
+    })();
+  </script>
+
+  <!-- Editorial Typography -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400&family=Source+Sans+3:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="./css/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to article</a>
+  <div class="reading-progress" id="reading-progress" aria-hidden="true"></div>
+
+  <!-- Top Bar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="./" aria-label="Siphon Engine home">
+        <img class="brand-mark" src="./favicon.svg" alt="" width="24" height="24">
+        <span>Siphon</span>
+      </a>
+      <div class="topbar-actions">
+        <a class="nav-link nav-link--hide-sm" href="https://github.com/hxyulin/siphon-engine/blob/main/docs/qwen4.md" target="_blank" rel="noopener">
+          docs/qwen4.md
+        </a>
+        <a class="nav-link" href="https://github.com/hxyulin/siphon-engine" target="_blank" rel="noopener">
+          GitHub
+        </a>
+        <button
+          type="button"
+          class="theme-toggle"
+          id="theme-toggle"
+          aria-pressed="false"
+          aria-label="Switch to dark charcoal theme"
+        >
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z"/>
+          </svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <span class="theme-label">Dark</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Mobile Sticky Bar (< 1040px) -->
+  <div class="mobile-bar" role="region" aria-label="Section navigation">
+    <span class="mobile-section-label" id="mobile-section-label">Introduction</span>
+    <button type="button" class="toc-open-btn" id="toc-open-btn" aria-haspopup="dialog" aria-controls="toc-drawer">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+        <path d="M4 6h16M4 12h16M4 18h10"/>
+      </svg>
+      Contents
+    </button>
+  </div>
+
+  <!-- Mobile Slide-out TOC Drawer -->
+  <dialog id="toc-drawer" aria-labelledby="toc-drawer-title">
+    <div class="drawer-header">
+      <h2 class="drawer-title" id="toc-drawer-title">Contents</h2>
+      <button type="button" class="drawer-close" id="toc-close-btn" aria-label="Close table of contents">&times;</button>
+    </div>
+    <div class="drawer-body" id="toc-drawer-body"></div>
+  </dialog>
+
+  <!-- Two-Column Editorial Layout -->
+  <div class="page-shell">
+    <article class="essay" id="main-content">
+      <header class="essay-header">
+        <div class="eyebrow">Engineering Deep Dive &middot; Blackwell sm_120a</div>
+        <h1>12,000 tok/s and 2M-Token Context for Qwen4-35B-A3B on a Single RTX 5090</h1>
+        <p class="essay-meta">
+          <span>Siphon Engine</span>
+          <span aria-hidden="true">&middot;</span>
+          <span>RTX 5090 (32 GiB) + 128 GB RAM</span>
+          <span aria-hidden="true">&middot;</span>
+          <span>Verified hardware numbers</span>
+        </p>
+        <p class="essay-lead">
+          A single desktop NVIDIA RTX 5090 has 32 GiB of GDDR7, 1,792 GB/s of memory bandwidth, and a PCIe Gen5 x16 link into host RAM. By writing every layer of the inference stack from scratch in Rust and Blackwell CUDA &mdash; with zero Python, zero PyTorch, and zero external runtime frameworks beyond the NVIDIA driver &mdash; Siphon cold-loads <strong>Qwen4-35B-A3B</strong> in under 7 seconds, decodes single-stream edits at <strong>2,820 tok/s</strong>, scales lossless batched speculation to <strong>12,040 tok/s</strong> on novel math, and serves <strong>1M tokens all-on-GPU</strong> or <strong>2M aggregate tokens</strong> over Host KV.
+        </p>
+      </header>
+
+      <!-- Headline KPI Strip -->
+      <section aria-label="Headline performance metrics">
+        <div class="stat-strip">
+          <div class="stat-item">
+            <div class="stat-value stat-value--accent">12,040 tok/s</div>
+            <div class="stat-label">Batched speculative</div>
+            <div class="stat-sub">B=128 K=1 math &middot; 13,368 edit</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-value">2,820 tok/s</div>
+            <div class="stat-label">Single-stream proofread</div>
+            <div class="stat-sub">938&ndash;1,031 novel &middot; 100% lossless</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-value stat-value--teal">46,335 tok/s</div>
+            <div class="stat-label">NVFP4 TMA prefill (4K)</div>
+            <div class="stat-sub">36,004 tok/s at 128K filled</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-value">2M context</div>
+            <div class="stat-label">Host KV at B=128 &times; 16K</div>
+            <div class="stat-sub">8,331 tok/s spec &middot; 1M GPU @ 503</div>
+          </div>
+        </div>
+
+        <p>
+          Most LLM serving discussions treat single-GPU inference as a compromise between speed, batch concurrency, and context length. You can either run one stream fast, hold a long context slowly, or serve a large batch with short prompts. The underlying reason is rarely algorithmic; it is byte movement. A 35B-parameter sparse Mixture-of-Experts hybrid model activates roughly 3B parameters per token, so the gap between a naive runtime and the silicon roofline comes down to five concrete engineering problems: packing weights into native 4-bit Blackwell tiles, hiding kernel launch latency without introducing data races, amortizing weight reads across multiple verified tokens per forward pass, bounding PCIe transfers when KV spills to host memory, and knowing exactly where low-precision state quantization breaks down.
+        </p>
+        <p>
+          Every number in this essay was measured directly on one RTX 5090 (<code>sm_120a</code>, 32 GiB GDDR7, <code>1,792 GB/s</code> peak bandwidth) paired with 128 GB of system RAM running Siphon's single static Rust binary. Start by exploring the full verified benchmark matrix across single-stream decode, batched speculation, prefill, and long-context serving.
+        </p>
+
+        <!-- Widget 1: Interactive Hero Benchmark Explorer -->
+        <div id="widget-benchmarks"></div>
+      </section>
+
+      <!-- =================================================================
+           SECTION 1: Architecture & 32 GiB Memory Budget
+           ================================================================= -->
+      <section aria-labelledby="architecture">
+        <h2 id="architecture"><span class="sec-num">01</span>The Model &amp; Why 32 GiB Fits 1M Tokens</h2>
+        <p>
+          A dense 35B transformer with standard grouped-query attention cannot fit a 1,048,576-token KV cache into 32 GiB of VRAM even if the weights were free. <strong>Qwen4-35B-A3B</strong> changes the byte budget structurally by replacing three out of every four attention layers with constant-memory recurrence and compressing the remaining attention layers behind a lightweight learned indexer.
+        </p>
+
+        <h3 id="arch-anatomy">Hybrid 3:1 Recurrence, Hyper-Connections, and Sparse Indexing</h3>
+        <p>
+          The backbone comprises <strong>40 layers</strong> organized as <strong>10 repeating blocks</strong> of three Gated DeltaNet (GDN) layers followed by one Qwen Sparse Attention (QSA) layer &mdash; <strong>30 GDN</strong> and <strong>10 QSA</strong> layers in total. Rather than carrying a single residual stream of <code>hidden_size = 2048</code>, Qwen4 routes tokens through a <strong>4-stream Hyper-Connection</strong> residual bus (<code>hc_hidden = 8192</code>, mixed via low-rank <code>256</code> projections). Every layer feeds a Mixture-of-Experts MLP with <strong>256 routed experts</strong> (top-8 selected per token, <code>inter = 512</code> each) plus one always-active <strong>shared expert</strong> (<code>inter = 512</code>).
+        </p>
+        <ul>
+          <li><strong>30 Gated DeltaNet (GDN) layers:</strong> <code>16</code> key heads and <code>32</code> value heads with <code>dim = 128</code>, preceded by a causal depthwise convolution (<code>conv_k = 4</code>). Because GDN compresses history into a fixed <code>128 &times; 128</code> recurrent matrix per value head, its memory footprint is <em>O(1)</em> in sequence length.</li>
+          <li><strong>10 Qwen Sparse Attention (QSA) layers:</strong> <code>16</code> query heads over <code>2</code> KV heads (GQA-8) at <code>head_dim = 256</code>, with partial M-RoPE on the first <code>rotary_dim = 64</code> channels. Each QSA layer pairs its KV cache with a learned sparse indexer (<code>4</code> query heads, <code>1</code> key head, <code>dim = 128</code>) that compresses every 4 tokens into one group and selects at most <strong>512 groups (2,048 tokens)</strong> per decode step.</li>
+          <li><strong>Per-Layer n-gram Embedding (PLE) at layer 1:</strong> looks up bigram and trigram features across <code>16</code> hash heads &times; <code>128</code> dimensions from a host-mapped FP8 n-gram table, then mixes them through a dilated causal convolution (<code>k = 4, d = 3</code>), requiring a tiny <code>9 &times; 8192</code> ring state per stream.</li>
+          <li><strong>Bundled 1-layer Multi-Token Prediction (MTP):</strong> shares the <code>vocab = 248,320</code> <code>lm_head</code> with the target model, letting Siphon draft future tokens on-device with no second checkpoint.</li>
+        </ul>
+
+        <!-- Step-Through 1: Anatomy of One Decode Token -->
+        <div id="step-architecture"></div>
+
+        <h3 id="arch-memory-budget">Exact Byte Budget: 18.29 GiB Weights + 11.25 KiB/tok KV</h3>
+        <p>
+          Once you count the bytes, fitting 1,048,576 tokens onto a 32 GiB card stops looking magical and reduces to arithmetic. Quantizing both MoE experts and dense projections (including <code>lm_head</code>) to native Blackwell NVFP4 brings resident model weights down to <strong>18.29 GiB</strong> (saving ~0.57 GiB over the 18.86 GiB FP8-dense configuration).
+        </p>
+        <p>
+          Only the 10 QSA layers grow with context length. Storing K and V in block-32 FP8 (<code>FP8-g32</code>: 1 byte per element plus one FP16/scale per 32 elements across 2 KV heads &times; <code>256</code> dims &times; K and V) consumes <code>1,088 B/tok/layer</code>, or <strong>10.625 KiB/tok</strong> across all 10 QSA layers. The compressed 4-token sparse indexer adds just <strong>0.625 KiB/tok</strong> across all 10 layers, giving a total of <strong>11.25 KiB/tok</strong> on GPU.
+        </p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <caption>Exact memory accounting for Qwen4-35B-A3B on a 32 GiB RTX 5090</caption>
+            <thead>
+              <tr>
+                <th>Component</th>
+                <th class="num">Unit Footprint</th>
+                <th class="num">1M All-GPU (B=1)</th>
+                <th class="num">2M Host-KV (B=128&times;16K)</th>
+                <th>Residence</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>NVFP4 weights (backbone + shared + MTP)</td>
+                <td class="num">18.29 GiB</td>
+                <td class="num">18.29 GiB</td>
+                <td class="num">18.29 GiB</td>
+                <td>GPU VRAM</td>
+              </tr>
+              <tr>
+                <td>QSA FP8-g32 K/V (10 layers)</td>
+                <td class="num">10.625 KiB/tok</td>
+                <td class="num">10.625 GiB</td>
+                <td class="num">21.25 GiB (RAM)</td>
+                <td>GPU or Pinned RAM</td>
+              </tr>
+              <tr>
+                <td>QSA compressed indexer (10 layers)</td>
+                <td class="num">0.625 KiB/tok</td>
+                <td class="num">0.625 GiB</td>
+                <td class="num">1.25 GiB</td>
+                <td>Always GPU VRAM</td>
+              </tr>
+              <tr>
+                <td>Per-stream fixed state (GDN FP16 + conv + PLE)</td>
+                <td class="num">31.55 MiB/stream</td>
+                <td class="num">0.03 GiB</td>
+                <td class="num">3.94 GiB</td>
+                <td>GPU VRAM (17.02 MiB w/ FP8 GDN)</td>
+              </tr>
+              <tr class="row-highlight">
+                <td>Measured Free VRAM on 32 GiB RTX 5090</td>
+                <td class="num">&mdash;</td>
+                <td class="num">0.30 GiB free</td>
+                <td class="num">5.86&ndash;6.42 GiB free</td>
+                <td>After scratch &amp; CUDA pool</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          Multiply <code>1,048,576 tokens &times; 11.25 KiB/tok</code> and you get exactly <strong>11.25 GiB</strong> of KV + index. Add <code>18.29 GiB</code> of NVFP4 weights, <code>31.55 MiB</code> of fixed FP16 GDN + PLE state, and CUDA scratch activations, and Siphon lands at <code>29.73 GiB</code> in the CUDA pool with <strong>0.30 GiB free</strong> &mdash; decoding a short prompt inside that 1M-token allocation at <strong>503.2 tok/s</strong>. Switch to <code>--kv fp8-host</code> and the <code>10.625 KiB/tok</code> K/V payload moves to pinned host RAM while only the <code>0.625 KiB/tok</code> indexer stays on GPU. Use the planner below to explore any combination of streams, context length, KV residency, and GDN state precision.
+        </p>
+
+        <!-- Widget 2: Interactive VRAM, Host-RAM & Roofline Planner -->
+        <div id="widget-calculator"></div>
+      </section>
+
+      <!-- =================================================================
+           SECTION 2: Blackwell NVFP4, TMA Stream-K & Static PDL Auditing
+           ================================================================= -->
+      <section aria-labelledby="blackwell-nvfp4">
+        <h2 id="blackwell-nvfp4"><span class="sec-num">02</span>Breaking the Bandwidth Wall on Blackwell</h2>
+        <p>
+          At batch size <code>B = 1</code>, decoding a single Qwen4-35B-A3B token reads roughly 3.5 GB of active weights (the 8 routed experts per layer, shared experts, GDN/QSA projections, and <code>lm_head</code>) for a handful of FLOPs per byte. On an RTX 5090 rated at <strong>1,792 GB/s</strong>, the physical bandwidth floor sits right around <code>~1.95 ms/tok</code>. Siphon's plain <code>B = 1</code> decode reaches <strong>511.6 tok/s</strong> (<code>1.95 ms/tok</code>) &mdash; essentially pinned to GDDR7 memory speed.
+        </p>
+
+        <h3 id="nvfp4-tma">Native <code>mxf4nvf4</code> Tensor Cores &amp; Persistent TMA Stream-K</h3>
+        <p>
+          Historically, 4-bit weight quantization helped bandwidth-bound decode but penalized compute-bound prefill because dequantizing FP4 into FP16 or FP8 in registers burned ALU cycles. Blackwell (<code>sm_120a</code>) removes that penalty by exposing native block-scaled FP4 matrix multiply-accumulate directly in hardware. Siphon quantizes both dense projections and <code>lm_head</code> into NVFP4 (<strong>4-bit E2M1</strong> elements with <strong>UE4M3</strong> 16-element block scales, using Four-Over-Six quantization to preserve dynamic range) and issues the raw Blackwell MMA instruction directly in inline PTX:
+        </p>
+
+        <div class="code-wrap">
+          <span class="code-label">PTX &middot; sm_120a Native Block-Scaled FP4 MMA</span>
+          <button type="button" class="copy-btn" aria-label="Copy PTX instruction">Copy</button>
+          <pre class="code-block"><code>mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3</code></pre>
+        </div>
+
+        <p>
+          To saturate Blackwell's Tensor Cores across both tall prefill GEMMs and medium-<code>M</code> batched verify shapes without tail-wave quantization, Siphon dispatches three handwritten NVFP4 kernels in <code>linear_nvfp4.cu</code>:
+        </p>
+        <ul>
+          <li><code>gemm_nvfp4_tma_128x192</code>: persistent warp-specialized TMA Stream-K with <strong>12 consumer warps + 1 async TMA producer warp</strong>, a <strong>4-stage</strong> circular shared-memory pipeline, and <code>98,432 B</code> of SMEM per CTA.</li>
+          <li><code>gemm_nvfp4_tma_128x128</code>: persistent warp-specialized TMA Stream-K with <strong>16 consumer warps + 1 producer warp</strong>, a <strong>5-stage</strong> pipeline, and <code>100,480 B</code> of SMEM for shapes with narrower <code>N</code> or higher tile concurrency.</li>
+          <li><code>gemm_nvfp4_64x128_splitk</code>: deterministic, PDL-safe Split-K kernel selected for <code>64 &le; m &lt; 256</code> (such as batched decode and speculative verify rounds) where wave occupancy matters more than wide tiles.</li>
+        </ul>
+
+        <p>
+          The result flips the conventional wisdom on 4-bit prefill: NVFP4 TMA Stream-K beats FP8 dense at <em>every</em> prompt length from 4K to 128K while cutting resident weight memory by ~0.57 GiB (<code>18.29 GiB</code> vs <code>18.86 GiB</code>).
+        </p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <caption>Prefill throughput: FP8 dense vs Blackwell NVFP4 TMA Stream-K (RTX 5090)</caption>
+            <thead>
+              <tr>
+                <th class="num">Prompt Tokens</th>
+                <th class="num">FP8 Dense Time</th>
+                <th class="num">FP8 Dense tok/s</th>
+                <th class="num">NVFP4 TMA Time</th>
+                <th class="num">NVFP4 TMA tok/s</th>
+                <th class="num">Speedup</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="num">4,096</td>
+                <td class="num">91.36 ms</td>
+                <td class="num">44,832</td>
+                <td class="num">88.40 ms</td>
+                <td class="num"><strong>46,335</strong></td>
+                <td class="num">+3.4%</td>
+              </tr>
+              <tr>
+                <td class="num">16,384</td>
+                <td class="num">401.74 ms</td>
+                <td class="num">40,783</td>
+                <td class="num">387.51 ms</td>
+                <td class="num"><strong>42,280</strong></td>
+                <td class="num">+3.7%</td>
+              </tr>
+              <tr>
+                <td class="num">32,768</td>
+                <td class="num">834.97 ms</td>
+                <td class="num">39,245</td>
+                <td class="num">806.32 ms</td>
+                <td class="num"><strong>40,639</strong></td>
+                <td class="num">+3.6%</td>
+              </tr>
+              <tr class="row-highlight">
+                <td class="num">130,869</td>
+                <td class="num">3,762.87 ms</td>
+                <td class="num">34,779</td>
+                <td class="num">3,634.87 ms</td>
+                <td class="num">36,004</td>
+                <td class="num">+3.5%</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3 id="pdl-sass-audit">Programmatic Dependent Launch &amp; Static SASS Auditing</h3>
+        <p>
+          A 40-layer hybrid MoE decode step launches hundreds of small kernels in rapid succession. On Hopper and Blackwell, <strong>Programmatic Dependent Launch (PDL)</strong> lets a successor kernel begin executing its prologue (computing addresses, loading static weights, warming shared memory) while the predecessor kernel is still draining its epilogue. The predecessor signals completion via <code>griddepcontrol.launch_dependents</code>, and the successor stalls right before touching the predecessor's output buffer using <code>griddepcontrol.wait</code> &mdash; which compiles to Blackwell's <code>ACQBULK</code> SASS instruction.
+        </p>
+
+        <div class="callout callout--amber">
+          <div class="callout-title">Compiler Hazard: Why <code>__restrict__</code> Breaks PDL Ordering</div>
+          <p>
+            When you annotate a pointer parameter with <code>const T* __restrict__</code> in CUDA, you promise <code>ptxas</code> that the pointed-to memory is invariant for the entire lifetime of the kernel. The compiler is then free to emit <code>LDG.E.CONSTANT</code> (read-only texture-cache loads) and <strong>hoist them above <code>ACQBULK</code></strong> into the kernel prologue. Under PDL, that hoisted load executes <em>before</em> the predecessor kernel finishes writing the buffer &mdash; producing rare, non-deterministic silent corruption. Siphon deliberately omits <code>__restrict__</code> on every mutable activation or state buffer consumed across a PDL boundary.
+          </p>
+        </div>
+
+        <p>
+          Relying on code review to catch hoisted loads across 240 CUDA kernels is a losing bet. Instead, Siphon runs a static SASS verifier (<code>scripts/pdl_audit.py</code> on <code>cuobjdump</code> output) as a build-and-CI gate. It disassembles every kernel, traces register dataflow backward from every memory load instruction executed prior to <code>ACQBULK</code>, and flags any load whose base pointer originates from a mutable kernel argument rather than a constant weight tensor. Across all <strong>240 audited kernels</strong> (<code>229</code> in <code>qwen4.cu</code> + <code>11</code> in <code>linear_nvfp4.cu</code>), the audit reports <strong>0 PDL failures</strong> and <strong>zero register spills</strong> (<code>STACK:0 LOCAL:0</code>) on both <code>sm_120a</code> and <code>sm_89</code>.
+        </p>
+
+        <!-- Step-Through 2: Blackwell NVFP4 TMA Stream-K & Static PDL Auditing -->
+        <div id="step-blackwell-pdl"></div>
+      </section>
+
+      <!-- =================================================================
+           SECTION 3: Lossless Speculative Decoding (B=1 to B=128)
+           ================================================================= -->
+      <section aria-labelledby="speculative-decoding">
+        <h2 id="speculative-decoding"><span class="sec-num">03</span>Lossless Speculative Decoding: 2,820 to 13,368 tok/s</h2>
+        <p>
+          Plain <code>B = 1</code> decode is stuck at ~511 tok/s because you must stream 3.5 GB of weights across GDDR7 for every single output token. Speculative decoding breaks that 1-token-per-weight-read law: verifying <code>w</code> candidate tokens in parallel reads the exact same weight matrices once while turning bandwidth-bound GEMVs into higher-arithmetic-intensity GEMMs. The hard part is making speculation both <strong>100% lossless</strong> (identical output distribution, and in Siphon's case bit-exact parity) and fast all the way from <code>B = 1</code> to <code>B = 128</code> concurrent streams.
+        </p>
+
+        <h3 id="single-stream-spec">Adaptive MTP, 3-Tier PromptLookup &amp; Coupled Sampling</h3>
+        <p>
+          For single-stream decode, Siphon combines two complementary drafters inside one unified verification window of up to <code>MAX_QWEN4_VERIFY = 32</code> rows:
+        </p>
+        <ul>
+          <li><strong>Adaptive bundled MTP:</strong> drafts novel tokens dynamically using Qwen4's native 1-layer MTP head, adjusting draft depth to the live acceptance streak so uncertain tokens never waste verify rows.</li>
+          <li><strong>3-tier T1-gated PromptLookup (<code>7 &rarr; 15 &rarr; 31</code>):</strong> each stream maintains a <strong>256 KiB L2-resident 4-way trigram hash table</strong> indexing its prompt and recent output. When the latest trigram matches an earlier span, Siphon gates the lookup on MTP's top-1 token (T1) and ramps the draft length through 7, 15, and 31 tokens &mdash; letting a single target pass verify up to 32 tokens when editing or refactoring code.</li>
+        </ul>
+        <p>
+          To guarantee that speculation never silently drifts from plain decoding, Siphon implements <strong>coupled Gumbel-Max and residual sampling</strong> in <code>race.cuh</code>, driven by a deterministic <code>mix64</code> PRNG keyed strictly by <code>(seed, position, token_id)</code>. Because the draft verifier and plain target sample from the exact same per-position random field, both greedy decoding and stochastic sampling (<code>T = 0.7, top-p = 0.95, top-k = 20</code>) achieve <strong>100% bit-exact token parity</strong> with plain decode.
+        </p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <caption>Single-stream adaptive MTP + 3-tier PromptLookup (RTX 5090, 100% lossless parity)</caption>
+            <thead>
+              <tr>
+                <th>Workload</th>
+                <th class="num">Decode tok/s</th>
+                <th class="num">Speedup vs Plain</th>
+                <th>Primary Draft Regime</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Plain decode (baseline)</td>
+                <td class="num">511.6</td>
+                <td class="num">1.00&times;</td>
+                <td>No speculation (<code>~1.95 ms/tok</code>)</td>
+              </tr>
+              <tr>
+                <td>Novel prose</td>
+                <td class="num">752.7</td>
+                <td class="num">1.47&times;</td>
+                <td>Adaptive bundled MTP</td>
+              </tr>
+              <tr>
+                <td>Novel code</td>
+                <td class="num">938.3</td>
+                <td class="num">1.83&times;</td>
+                <td>Adaptive bundled MTP</td>
+              </tr>
+              <tr>
+                <td>Math reasoning</td>
+                <td class="num">1,030.7</td>
+                <td class="num">2.01&times;</td>
+                <td>Adaptive bundled MTP</td>
+              </tr>
+              <tr>
+                <td>Refactor source file</td>
+                <td class="num">1,963.2</td>
+                <td class="num">3.84&times;</td>
+                <td>3-tier T1-gated PromptLookup</td>
+              </tr>
+              <tr>
+                <td>Code edit</td>
+                <td class="num">2,777</td>
+                <td class="num">5.43&times;</td>
+                <td>PromptLookup ramp (<code>7 &rarr; 15 &rarr; 31</code>)</td>
+              </tr>
+              <tr class="row-highlight">
+                <td>Proofread document</td>
+                <td class="num">2,820</td>
+                <td class="num">5.51&times;</td>
+                <td>PromptLookup peak (<code>w = 32</code>)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3 id="batched-spec">Scaling to <code>B = 128</code>: Zero-Sync Drafting &amp; <code>commit_stream</code> Overlap</h3>
+        <p>
+          Naively porting single-stream speculation to <code>B = 64..128</code> concurrent requests collapses under host-device synchronization, per-slot kernel launch storms, and state rollback overhead. Siphon's batched speculative engine (<code>step_batch_spec</code>, supporting up to <code>MAX_QWEN4_BATCH_VERIFY = 256</code> verify rows across <code>B = 2..128</code> streams) attacks all three bottlenecks directly:
+        </p>
+        <ol>
+          <li><strong>Zero-sync greedy GPU drafting:</strong> <code>qwen4_pack_batch_verify_tokens</code> packs every stream's draft tokens and positions directly on the GPU, eliminating mid-round host readbacks so the entire verify + draft round requires <strong>only 1 host sync</strong>.</li>
+          <li><strong>Dedicated <code>commit_stream</code> overlap:</strong> committing accepted GDN recurrent states, QSA KV entries, and PLE ring buffers across 128 slots takes <code>0.8&ndash;1.65 ms</code>. Siphon offloads that state commit onto a dedicated CUDA stream (<code>commit_stream</code>) synchronized via a lightweight <code>commit_done</code> event, overlapping it with ragged MTP KV synchronization and the start of the next draft pass.</li>
+          <li><strong>Vectorized <code>uint4</code> batch-copy kernels:</strong> replacing <code>250&ndash;355</code> individual per-slot <code>memcpy_dtod</code> driver calls per round with 3 fused <code>uint4</code> batch-copy kernels eliminates CPU launch stalls entirely.</li>
+        </ol>
+
+        <p>
+          With the control-plane overhead gone, an illuminating tradeoff emerges between batch size <code>B</code> and draft depth <code>K</code>. At <code>B = 128</code>, setting <strong><code>K = 1</code></strong> (2 verify rows per stream = 256 total rows, fitting <code>MAX_QWEN4_BATCH_VERIFY = 256</code> cleanly) crushes deeper drafting on novel generation: you pay for only <strong>one</strong> MTP pass, incur <strong>zero</strong> <code>idx_tail</code> rollback restores, and harvest <strong>85&ndash;94% T1 acceptance</strong> for <strong>10,784 tok/s</strong> on novel code and <strong>12,040 tok/s</strong> on math reasoning. For lower-latency interactive serving, <strong><code>B = 32, K = 3</code></strong> hits the sweet spot at <strong>9,204 tok/s</strong> aggregate (<strong>287.6 tok/s per stream</strong>), while copy-heavy edit workloads at <strong><code>B = 32, K = 7</code></strong> with batched PromptLookup surge to <strong>13,368 tok/s</strong> (<strong>417.7 tok/s per stream</strong>).
+        </p>
+
+        <!-- Step-Through 3: Lossless Batched Speculative Decoding -->
+        <div id="step-batch-spec"></div>
+      </section>
+
+      <!-- =================================================================
+           SECTION 4: Serving 1M–2M Tokens Over PCIe Gen5 (--kv fp8-host)
+           ================================================================= -->
+      <section aria-labelledby="host-kv">
+        <h2 id="host-kv"><span class="sec-num">04</span>Serving 1M&ndash;2M Tokens Over PCIe Gen5</h2>
+        <p>
+          Offloading KV caches to CPU RAM is normally a throughput cliff: dense attention has to stream gigabytes per token across PCIe, throttling decode to single-digit tok/s. Qwen4's sparse QSA architecture turns that assumption upside down &mdash; if you keep the tiny compressed indexer on the GPU and only stream the selected K/V blocks across PCIe Gen5.
+        </p>
+
+        <h3 id="bounded-pcie">Why Sparse Indexing Caps PCIe Reads at 21.25 MiB/Step</h3>
+        <p>
+          Every QSA layer's GPU-resident indexer scores all compressed 4-token groups in VRAM and selects at most <strong>512 groups = 2,048 tokens</strong>. Even if a stream has filled all 1,048,576 positions, the attention kernel only ever needs those 2,048 tokens per layer:
+        </p>
+
+        <div class="callout callout--teal">
+          <div class="callout-title">Constant PCIe Payload Equation</div>
+          <p>
+            <code>2,048 selected tokens &times; 1,088 B/tok/layer (FP8-g32 K+V) &times; 10 QSA layers = 22,282,240 bytes = 21.25 MiB</code> per token per decode step &mdash; <strong>strictly constant from 8K all the way to 1M filled context</strong>.
+          </p>
+        </div>
+
+        <h3 id="staging-pdl-fix">Deduplicated Staging, Double-Buffered GQA-8 &amp; the Round 6 PDL Fix</h3>
+        <p>
+          When verifying multiple tokens in a speculative round or serving long shared prefixes, adjacent query rows frequently select overlapping 4-token groups. Instead of pulling duplicate bytes over PCIe, Siphon runs deduplicated staging (<code>qwen4_qsa_stage_dedup_groups</code> / <code>qwen4_qsa_stage_kv_fp8</code>) into a compact GPU staging slab (<code>QsaHostStage</code>), then feeds a double-buffered Tensor Core GQA-8 attention kernel (<code>qwen4_qsa_attention_fp8_split_gqa8_batch</code>) with ping-pong shared memory <code>s_kv[2][2][16][40]</code> and adaptive split counts (<code>64 &rarr; 16 &rarr; 8 &rarr; 4 &rarr; 2</code> across <code>B = 1..128</code>) to keep all SMs saturated without blowing up reduction overhead.
+        </p>
+        <p>
+          During profiling of 128-stream Host KV (<code>B = 128 &times; 16K = 2,097,152</code> aggregate tokens), we hit an unexpected bottleneck: plain Host KV decode was stuck at <code>4,814 tok/s</code> despite plenty of idle Tensor Core headroom. Nsight Systems exposed a subtle PDL timing bug: <code>qwen4_qsa_attention_fp8_split_gqa8_batch</code> was firing <code>pdl_trigger()</code> too early, waking the downstream <code>reduce_n</code> kernel while split CTAs were still waiting on PCIe DMA fetches. Moving <code>pdl_trigger()</code> to the <strong>end</strong> of the split-attention kernel stopped <code>reduce_n</code> from stalling PCIe traffic &mdash; jumping <code>B = 128</code> 2M-context Host KV from <code>4,814</code> to <strong>5,266 tok/s</strong> (plain FP16 GDN), <strong>5,832 tok/s</strong> (plain FP8 GDN), and <strong>8,331 tok/s</strong> with batched speculation while leaving <strong>6.42 GiB of free VRAM</strong>.
+        </p>
+
+        <!-- Step-Through 4: Bounded PCIe Gen5 Host KV -->
+        <div id="step-host-kv"></div>
+
+        <p>
+          With 128 GB of system RAM, Siphon reserves <code>max(25%, 4 GiB)</code> for the OS (~92 GiB usable for pinned K/V on a machine with ~123 GiB available), unlocking an <strong>~8.4 million aggregate token</strong> capacity envelope across 8 to 128 streams on one workstation:
+        </p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <caption>128 GB host RAM + 32 GiB RTX 5090 capacity envelope (~8,388,608 aggregate tokens)</caption>
+            <thead>
+              <tr>
+                <th>Concurrency &times; Context</th>
+                <th class="num">Aggregate Tokens</th>
+                <th class="num">Pinned Host K/V</th>
+                <th class="num">GPU Indexer</th>
+                <th class="num">Fixed GPU State (FP16)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>8 streams &times; 1,048,576</td>
+                <td class="num">8,388,608</td>
+                <td class="num">85 GiB</td>
+                <td class="num">5.00 GiB</td>
+                <td class="num">252 MiB</td>
+              </tr>
+              <tr>
+                <td>16 streams &times; 524,288</td>
+                <td class="num">8,388,608</td>
+                <td class="num">85 GiB</td>
+                <td class="num">5.00 GiB</td>
+                <td class="num">505 MiB</td>
+              </tr>
+              <tr>
+                <td>32 streams &times; 262,144</td>
+                <td class="num">8,388,608</td>
+                <td class="num">85 GiB</td>
+                <td class="num">5.00 GiB</td>
+                <td class="num">1.01 GiB</td>
+              </tr>
+              <tr>
+                <td>64 streams &times; 131,072</td>
+                <td class="num">8,388,608</td>
+                <td class="num">85 GiB</td>
+                <td class="num">5.00 GiB</td>
+                <td class="num">2.02 GiB</td>
+              </tr>
+              <tr>
+                <td>128 streams &times; 65,536</td>
+                <td class="num">8,388,608</td>
+                <td class="num">85 GiB</td>
+                <td class="num">5.00 GiB</td>
+                <td class="num">3.94 GiB</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- =================================================================
+           SECTION 5: War Story — FP8 GDN State & Mantissa Precision Cliff
+           ================================================================= -->
+      <section aria-labelledby="gdn-precision-cliff">
+        <h2 id="gdn-precision-cliff"><span class="sec-num">05</span>An Honest War Story: FP8 Recurrent State &amp; the Mantissa Precision Cliff</h2>
+        <p>
+          Not every kernel optimization that passes unit tests and boosts benchmark throughput belongs as the default. One of our most instructive surprises came from quantizing Gated DeltaNet's per-stream recurrent matrices from FP16 down to FP8.
+        </p>
+
+        <h3 id="fp8-gdn-design">Dynamic Per-Column E4M3 State: &minus;1.82 GiB &amp; +11&ndash;17% Speed</h3>
+        <p>
+          At <code>B = 128</code> concurrent streams, FP16 GDN recurrent state alone occupies nearly 3.8 GiB of VRAM (<code>31.55 MiB</code> fixed state per stream) and must be read and rewritten across all 30 GDN layers on every decode step. Shrinking the recurrent matrices to dynamic per-value-column <strong>E4M3 FP8</strong> (<code>16,896 B/head</code>, halving fixed per-stream state to <code>17.02 MiB</code>) looked like a clean win: across 8 specialized kernels with a subnormal guard (<code>gdn_fp8_col_scale &gt; 1e-30f</code>), it saved <strong>1.82 GiB of VRAM</strong> at <code>B = 128</code> and boosted decode throughput by <strong>+11&ndash;17%</strong> (e.g., lifting plain 2M-context Host KV from <code>5,266</code> to <code>5,832 tok/s</code>).
+        </p>
+        <p>
+          Even more encouragingly, all 6 FP8 decode kernels passed every operator unit test and matched <strong>128/128 output tokens bit-exact</strong> on our <code>edit</code> decode parity check. If we had stopped at short-horizon decode parity, we might have shipped FP8 GDN state as the default.
+        </p>
+
+        <h3 id="mantissa-cliff">Why 128/128 Token Parity Hid a Perplexity Cliff</h3>
+        <p>
+          Before flipping the default, we ran teacher-forcing perplexity evaluation (<code>--eval-ppl</code>) across <code>ctx4k</code> &mdash; forcing the GDN recurrence through <strong>4,095 consecutive per-step updates</strong> without chunked prefill resets. The numbers fell off a cliff:
+        </p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <caption>Teacher-forcing <code>--eval-ppl</code> on <code>ctx4k</code> (4,095 consecutive per-step GDN updates)</caption>
+            <thead>
+              <tr>
+                <th>GDN State Format</th>
+                <th class="num">Mantissa Bits</th>
+                <th class="num">ULP Step</th>
+                <th class="num">NLL (lower is better)</th>
+                <th class="num">Top-1 Acc</th>
+                <th>Status in Siphon</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>f32</code></td>
+                <td class="num">23 bits</td>
+                <td class="num">0.00001%</td>
+                <td class="num">5.1585</td>
+                <td class="num">46.98%</td>
+                <td>Reference (<code>--gdn-state f32</code>)</td>
+              </tr>
+              <tr class="row-highlight">
+                <td><code>fp16</code></td>
+                <td class="num">10 bits</td>
+                <td class="num">0.098%</td>
+                <td class="num">5.2577</td>
+                <td class="num">45.86%</td>
+                <td>Lossless default</td>
+              </tr>
+              <tr>
+                <td><code>bf16</code></td>
+                <td class="num">7 bits</td>
+                <td class="num">0.78%</td>
+                <td class="num">6.3019</td>
+                <td class="num">35.58%</td>
+                <td>Degrades over long steps</td>
+              </tr>
+              <tr>
+                <td><code>fp8</code> (E4M3)</td>
+                <td class="num">3 bits</td>
+                <td class="num">12.5%</td>
+                <td class="num">9.6967</td>
+                <td class="num">7.42%</td>
+                <td>Strictly opt-in (<code>--gdn-state fp8</code>)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          Why does a format that matches 128/128 tokens on an edit prompt collapse to <code>7.42%</code> top-1 accuracy under 4,095 per-step updates? Look at the mantissa spacing. Every GDN step applies an exponential forget gate <code>S<sub>t</sub> = &alpha; &middot; S<sub>t&minus;1</sub> + &Delta;</code>. In slow-decay memory heads where <code>&alpha; &gt; 0.94</code> (retaining long-range context), a single step nudges <code>S</code> downward by less than <code>6%</code>. In E4M3 FP8, a 3-bit mantissa spaces representable floats <strong>12.5% apart</strong> (half-ULP rounding threshold = <code>6.25%</code>). Because <code>(1 &minus; &alpha;) &lt; 6.25%</code>, round-to-nearest snaps <code>&alpha; &middot; S</code> <strong>right back to <code>S</code></strong> &mdash; freezing exponential decay completely! Even BF16's 7-bit mantissa (<code>0.78%</code> step, half-ULP <code>0.39%</code>) stalls ultra-slow heads with <code>&alpha; &gt; 0.996</code>, explaining its jump from <code>5.26</code> to <code>6.30</code> NLL.
+        </p>
+        <p>
+          Short-horizon decode tests hid this because chunked prefill computes the prompt in FP32 and only leaves 128 steps of FP8 quantization afterward. Over thousands of sequential decode steps, however, stalled decay saturates the recurrent memory. That is why <strong><code>fp16</code> remains Siphon's lossless default</strong> and <code>--gdn-state fp8</code> is strictly opt-in for high-concurrency workloads where users explicitly trade long-horizon recurrent precision for +11&ndash;17% throughput and 1.82 GiB of VRAM. Experiment with the live decay-stalling simulator below to see the exact mantissa threshold in action.
+        </p>
+
+        <!-- Widget 7: Interactive GDN Mantissa Precision Cliff Simulator -->
+        <div id="widget-gdn-mantissa"></div>
+      </section>
+
+      <!-- =================================================================
+           SECTION 6: Reproducing Every Number & Deploying Siphon
+           ================================================================= -->
+      <section aria-labelledby="reproduce-deploy">
+        <h2 id="reproduce-deploy"><span class="sec-num">06</span>Reproducing Every Number &amp; Deploying Siphon</h2>
+        <p>
+          Siphon compiles into one standalone Rust binary with embedded CUDA kernels for both Blackwell (<code>sm_120a</code>) and Ada (<code>sm_89</code>), exposing OpenAI-compatible and Anthropic-compatible endpoints (<code>/v1/chat/completions</code>, <code>/v1/messages</code>, tool calling, streaming) up to 128 concurrent streams. Every capacity plan, benchmark, and server profile below runs directly from the same CLI.
+        </p>
+
+        <h3 id="cli-presets">Planning, Benchmarking &amp; Serving Commands</h3>
+
+        <div class="code-wrap">
+          <span class="code-label">1 &middot; Dry-run VRAM &amp; pinned host RAM budget (128 streams &times; 16K = 2M aggregate context)</span>
+          <button type="button" class="copy-btn" aria-label="Copy siphon plan command">Copy</button>
+          <pre class="code-block"><code>target/release/siphon plan "$QWEN4_MODEL_DIR" \
+  --weights nvfp4 --lm-head nvfp4 --kv fp8-host --gdn-state fp16 \
+  --streams 128 --context 16384</code></pre>
+        </div>
+
+        <div class="code-wrap">
+          <span class="code-label">2 &middot; Benchmark 128K prefill + decode &amp; verify 100% greedy + coupled sampling parity</span>
+          <button type="button" class="copy-btn" aria-label="Copy siphon bench commands">Copy</button>
+          <pre class="code-block"><code># NVFP4 TMA Stream-K 128K prefill + plain decode
+target/release/siphon bench "$QWEN4_MODEL_DIR" \
+  --tokens-file prompt-128k.json --capacity 135168 \
+  --weights nvfp4 --kv fp8 --gdn-state fp16 --lm-head nvfp4 \
+  --no-mtp --steps 512
+
+# Lossless adaptive MTP + 3-tier PromptLookup parity check (greedy + T=0.7 coupled sampling)
+target/release/siphon bench "$QWEN4_MODEL_DIR" \
+  --tokens-file prompt-code.json --capacity 8192 \
+  --weights nvfp4 --kv fp8 --gdn-state fp16 --lm-head nvfp4 \
+  --mtp --mtp-adaptive --check-parity --steps 256</code></pre>
+        </div>
+
+        <div class="code-wrap">
+          <span class="code-label">3 &middot; Serve presets: Interactive coding agent &amp; 1M all-on-GPU</span>
+          <button type="button" class="copy-btn" aria-label="Copy single-stream serve commands">Copy</button>
+          <pre class="code-block"><code># Interactive coding agent (bundled adaptive MTP + 3-tier PromptLookup enabled by default)
+target/release/siphon serve "$QWEN4_MODEL_DIR" \
+  --weights nvfp4 --lm-head nvfp4 --kv fp8 --gdn-state fp16 \
+  --streams 1 --context 131072
+
+# 1,048,576-token context all-on-GPU (503.2 tok/s, 0.30 GiB free VRAM)
+target/release/siphon serve "$QWEN4_MODEL_DIR" \
+  --weights nvfp4 --lm-head nvfp4 --kv fp8 --gdn-state fp16 \
+  --streams 1 --context 1048576 --draft off</code></pre>
+        </div>
+
+        <div class="code-wrap">
+          <span class="code-label">4 &middot; Serve presets: 128-stream GPU KV &amp; 128-stream 2M-context Host KV</span>
+          <button type="button" class="copy-btn" aria-label="Copy 128-stream serve commands">Copy</button>
+          <pre class="code-block"><code># 128 concurrent streams on GPU FP8 KV (4K context/stream)
+target/release/siphon serve "$QWEN4_MODEL_DIR" \
+  --weights nvfp4 --lm-head nvfp4 --kv fp8 --gdn-state fp16 \
+  --streams 128 --context 4096 --queue 128
+
+# 128 concurrent streams &times; 16K = 2M aggregate context over Host KV (6.42 GiB free VRAM)
+target/release/siphon serve "$QWEN4_MODEL_DIR" \
+  --weights nvfp4 --lm-head nvfp4 --kv fp8-host --gdn-state fp16 \
+  --streams 128 --context 16384 --queue 128</code></pre>
+        </div>
+
+        <h3 id="verification-gates">Verification Checklist</h3>
+        <p>
+          Every kernel and runtime claim above is gated by automated static and hardware checks before anything merges:
+        </p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <caption>Automated verification gates for Siphon Qwen4-35B-A3B</caption>
+            <thead>
+              <tr>
+                <th>Gate</th>
+                <th>Scope</th>
+                <th>Verified Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Static PDL &amp; spill audit (<code>scripts/pdl_audit.py</code>)</td>
+                <td>229 kernels in <code>qwen4.cu</code> + 11 in <code>linear_nvfp4.cu</code></td>
+                <td><strong>240/240 pass</strong>, 0 PDL races, <code>STACK:0 LOCAL:0</code> on <code>sm_120a</code> &amp; <code>sm_89</code></td>
+              </tr>
+              <tr>
+                <td>CUDA operator parity (<code>qwen4_ops</code>)</td>
+                <td>GDN, QSA, PLE, MoE, NVFP4, staging &amp; batch-copy kernels</td>
+                <td><strong>25/25 pass</strong> against FP32 CPU/GPU references</td>
+              </tr>
+              <tr>
+                <td>Multi-target Clippy (<code>-D warnings</code>, pedantic)</td>
+                <td><code>sm_120a</code>, <code>sm_89</code>, and <code>SIPHON_CLUSTER16=0</code></td>
+                <td><strong>3/3 clean</strong> with zero warnings</td>
+              </tr>
+              <tr>
+                <td>End-to-end speculative parity</td>
+                <td>Greedy (256 tok) + coupled sampling (<code>T=0.7</code>, <code>seed=42</code>) + heterogeneous batch</td>
+                <td><strong>100% bit-exact</strong> token match vs plain decode</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </article>
+
+    <!-- Sticky Right-Hand Table of Contents -->
+    <aside class="toc-rail" aria-label="Table of contents">
+      <nav id="toc">
+        <p class="toc-heading">Contents</p>
+        <ol class="toc-list">
+          <li><a class="toc-link" href="#architecture">01. Model &amp; 32 GiB Fit</a></li>
+          <li><a class="toc-link toc-link--sub" href="#arch-anatomy">3:1 Hybrid &amp; Sparse Indexing</a></li>
+          <li><a class="toc-link toc-link--sub" href="#arch-memory-budget">Exact Byte Budget</a></li>
+          <li><a class="toc-link" href="#blackwell-nvfp4">02. Blackwell NVFP4 &amp; PDL</a></li>
+          <li><a class="toc-link toc-link--sub" href="#nvfp4-tma">Native mxf4nvf4 &amp; TMA Stream-K</a></li>
+          <li><a class="toc-link toc-link--sub" href="#pdl-sass-audit">PDL &amp; Static SASS Audit</a></li>
+          <li><a class="toc-link" href="#speculative-decoding">03. Lossless Speculation</a></li>
+          <li><a class="toc-link toc-link--sub" href="#single-stream-spec">MTP, PromptLookup &amp; Coupling</a></li>
+          <li><a class="toc-link toc-link--sub" href="#batched-spec">Scaling to B=128</a></li>
+          <li><a class="toc-link" href="#host-kv">04. 1M&ndash;2M Host KV</a></li>
+          <li><a class="toc-link toc-link--sub" href="#bounded-pcie">Bounded 21.25 MiB PCIe Reads</a></li>
+          <li><a class="toc-link toc-link--sub" href="#staging-pdl-fix">Staging &amp; Round 6 PDL Fix</a></li>
+          <li><a class="toc-link" href="#gdn-precision-cliff">05. FP8 GDN Precision Cliff</a></li>
+          <li><a class="toc-link toc-link--sub" href="#fp8-gdn-design">Per-Column E4M3 State</a></li>
+          <li><a class="toc-link toc-link--sub" href="#mantissa-cliff">The Mantissa Stalling Cliff</a></li>
+          <li><a class="toc-link" href="#reproduce-deploy">06. Reproduce &amp; Deploy</a></li>
+          <li><a class="toc-link toc-link--sub" href="#cli-presets">CLI Presets</a></li>
+          <li><a class="toc-link toc-link--sub" href="#verification-gates">Verification Gates</a></li>
+        </ol>
+      </nav>
+    </aside>
+  </div>
+
+  <!-- Footer -->
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span>Siphon Engine &middot; Pure Rust + Handwritten Blackwell CUDA &middot; Measured on RTX 5090 (32 GiB) + 128 GB RAM</span>
+      <div class="footer-links">
+        <a href="https://github.com/hxyulin/siphon-engine" target="_blank" rel="noopener">Repository</a>
+        <a href="https://github.com/hxyulin/siphon-engine/blob/main/docs/qwen4.md" target="_blank" rel="noopener">Qwen4 Docs</a>
+        <a href="#main-content">Back to top</a>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="./js/main.js"></script>
+  <script type="module" src="./js/widgets.js"></script>
+</body>
+</html>
