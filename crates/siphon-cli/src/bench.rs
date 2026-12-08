@@ -32,9 +32,9 @@ struct Args {
     #[arg(long, value_name = "FORMAT", default_value = "bf16",
           value_parser = ["bf16", "fp8", "fp8-host"])]
     kv: String,
-    /// GDN recurrent state format (fp16, bf16, or f32).
+    /// GDN recurrent state format (fp16, bf16, fp8, or f32).
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
-          value_parser = ["f32", "fp16", "bf16"])]
+          value_parser = ["f32", "fp16", "bf16", "fp8"])]
     gdn_state: String,
     /// Dense weight format (bf16, fp8, nvfp4, or nvfp4-all).
     #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "nvfp4", "nvfp4-all"])]
@@ -168,9 +168,9 @@ mod linux {
         Gpu,
         ops::{qwen4::Qwen4Ops, sample::Sampling},
         qwen4::{
-            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, MAX_QWEN4_VERIFY,
-            Qwen4Abliteration, Qwen4DensePrecision, Qwen4Dflash2Weights, Qwen4GdnStateMode,
-            Qwen4KvMode, Qwen4LmHeadPrecision, Qwen4Model, Qwen4Weights,
+            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, MAX_QWEN4_BATCH_VERIFY,
+            MAX_QWEN4_VERIFY, Qwen4Abliteration, Qwen4DensePrecision, Qwen4Dflash2Weights,
+            Qwen4GdnStateMode, Qwen4KvMode, Qwen4LmHeadPrecision, Qwen4Model, Qwen4Weights,
         },
     };
 
@@ -232,7 +232,10 @@ mod linux {
             "f32" => Qwen4GdnStateMode::F32,
             "fp16" => Qwen4GdnStateMode::Fp16,
             "bf16" => Qwen4GdnStateMode::Bf16,
-            other => bail!("unknown --gdn-state format {other:?} (expected f32, fp16, or bf16)"),
+            "fp8" => Qwen4GdnStateMode::Fp8,
+            other => {
+                bail!("unknown --gdn-state format {other:?} (expected f32, fp16, bf16, or fp8)")
+            }
         };
         let fp8_dense =
             args.fp8_dense || args.keep_sensitive_bf16 || args.weights.as_deref() == Some("fp8");
@@ -616,14 +619,43 @@ mod linux {
 
         if args.check_batch_parity || args.batch > 1 {
             let b = args.batch.max(2);
-            model.reserve_batch(b)?;
+            let batch_spec = use_mtp && model.has_mtp();
+            let batch_k = if batch_spec {
+                let max_k = (MAX_QWEN4_BATCH_VERIFY / b).saturating_sub(1);
+                ensure!(
+                    max_k >= 1,
+                    "batch B={b} exceeds MAX_QWEN4_BATCH_VERIFY/2 ({})",
+                    MAX_QWEN4_BATCH_VERIFY / 2
+                );
+                let k = args.mtp_steps.unwrap_or(3.min(max_k));
+                ensure!(
+                    b * (k + 1) <= MAX_QWEN4_BATCH_VERIFY,
+                    "batch B={b} x (K+1)={} exceeds MAX_QWEN4_BATCH_VERIFY ({MAX_QWEN4_BATCH_VERIFY})",
+                    k + 1
+                );
+                model.reserve_batch_spec(b, k)?;
+                k
+            } else {
+                model.reserve_batch(b)?;
+                0
+            };
             let mem_b = gpu.memory()?;
-            eprintln!(
-                "reserved batch B={b} | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
-                mem_b.free as f64 / (1024.0 * 1024.0 * 1024.0),
-                mem_b.total as f64 / (1024.0 * 1024.0 * 1024.0),
-                mem_b.pool_used as f64 / (1024.0 * 1024.0 * 1024.0),
-            );
+            if batch_spec {
+                eprintln!(
+                    "reserved batch-spec B={b} K={batch_k} (verify_rows={}) | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
+                    b * (batch_k + 1),
+                    mem_b.free as f64 / (1024.0 * 1024.0 * 1024.0),
+                    mem_b.total as f64 / (1024.0 * 1024.0 * 1024.0),
+                    mem_b.pool_used as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+            } else {
+                eprintln!(
+                    "reserved batch B={b} | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
+                    mem_b.free as f64 / (1024.0 * 1024.0 * 1024.0),
+                    mem_b.total as f64 / (1024.0 * 1024.0 * 1024.0),
+                    mem_b.pool_used as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+            }
             let mut slot_prompts: Vec<Vec<u32>> = Vec::with_capacity(b);
             for s in 0..b {
                 let mut p = prompt.clone();
@@ -658,57 +690,190 @@ mod linux {
                     cur.push(first);
                     got[s].push(first);
                 }
-                for _ in 1..parity_steps {
-                    cur = model.step_batch(&slots, &cur, &samplings)?;
-                    for (s, &tok) in cur.iter().enumerate() {
-                        got[s].push(tok);
+                if batch_spec {
+                    let mut total_drafted = 0usize;
+                    let mut total_accepted = 0usize;
+                    let mut rounds = 0usize;
+                    while got.iter().any(|g| g.len() < parity_steps) {
+                        let step_out = model.step_batch_spec(&slots, &cur, batch_k, &samplings)?;
+                        rounds += 1;
+                        for (s, r) in step_out.into_iter().enumerate() {
+                            total_drafted += r.drafted;
+                            total_accepted += r.accepted;
+                            cur[s] = *r.tokens.last().expect("non-empty spec tokens");
+                            got[s].extend_from_slice(&r.tokens);
+                        }
                     }
-                }
-                for s in 0..b {
-                    ensure!(
-                        got[s] == refs[s],
-                        "batch parity mismatch on slot {s}/{b}:\n  got={:?}\n  ref={:?}",
-                        got[s],
-                        refs[s]
+                    for s in 0..b {
+                        got[s].truncate(parity_steps);
+                        ensure!(
+                            got[s] == refs[s],
+                            "batch-spec greedy parity mismatch on slot {s}/{b}:\n  got={:?}\n  ref={:?}",
+                            got[s],
+                            refs[s]
+                        );
+                    }
+                    eprintln!(
+                        "batch-spec greedy parity PASS: B={b} K={batch_k} x {parity_steps} steps ({rounds} rounds, acc={total_accepted}/{total_drafted} = {:.1}%) 100% bit-exact",
+                        100.0 * (total_accepted as f64) / (total_drafted.max(1) as f64),
+                    );
+
+                    // Coupled sampling parity (T=0.7) for batched speculative decoding.
+                    let s_steps = parity_steps.min(24);
+                    let samp = Sampling::new(0.7, 20, 0.95, 0.0, 42)?;
+                    let mut refs_s: Vec<Vec<u32>> = Vec::with_capacity(b);
+                    for p in &slot_prompts {
+                        model.reset()?;
+                        let mut seq = Vec::with_capacity(s_steps);
+                        let mut tok = model.prefill_sampled(p, samp)?;
+                        seq.push(tok);
+                        for _ in 1..s_steps {
+                            tok = model.step_sampled(tok, samp)?;
+                            seq.push(tok);
+                        }
+                        refs_s.push(seq);
+                    }
+                    let samplings_s = vec![samp; b];
+                    let mut cur_s = Vec::with_capacity(b);
+                    let mut got_s: Vec<Vec<u32>> =
+                        (0..b).map(|_| Vec::with_capacity(s_steps)).collect();
+                    for (s, p) in slot_prompts.iter().enumerate() {
+                        let first = model.prefill_slot(s, p, samp)?;
+                        cur_s.push(first);
+                        got_s[s].push(first);
+                    }
+                    let mut s_drafted = 0usize;
+                    let mut s_accepted = 0usize;
+                    let mut s_rounds = 0usize;
+                    while got_s.iter().any(|g| g.len() < s_steps) {
+                        let step_out =
+                            model.step_batch_spec(&slots, &cur_s, batch_k, &samplings_s)?;
+                        s_rounds += 1;
+                        for (s, r) in step_out.into_iter().enumerate() {
+                            s_drafted += r.drafted;
+                            s_accepted += r.accepted;
+                            cur_s[s] = *r.tokens.last().expect("non-empty spec tokens");
+                            got_s[s].extend_from_slice(&r.tokens);
+                        }
+                    }
+                    for s in 0..b {
+                        got_s[s].truncate(s_steps);
+                        ensure!(
+                            got_s[s] == refs_s[s],
+                            "batch-spec coupled-sampling parity mismatch on slot {s}/{b}:\n  got={:?}\n  ref={:?}",
+                            got_s[s],
+                            refs_s[s]
+                        );
+                    }
+                    eprintln!(
+                        "batch-spec coupled-sampling parity PASS: B={b} K={batch_k} x {s_steps} steps T=0.7 ({s_rounds} rounds, acc={s_accepted}/{s_drafted} = {:.1}%) 100% bit-exact",
+                        100.0 * (s_accepted as f64) / (s_drafted.max(1) as f64),
+                    );
+                } else {
+                    for _ in 1..parity_steps {
+                        cur = model.step_batch(&slots, &cur, &samplings)?;
+                        for (s, &tok) in cur.iter().enumerate() {
+                            got[s].push(tok);
+                        }
+                    }
+                    for s in 0..b {
+                        ensure!(
+                            got[s] == refs[s],
+                            "batch parity mismatch on slot {s}/{b}:\n  got={:?}\n  ref={:?}",
+                            got[s],
+                            refs[s]
+                        );
+                    }
+                    eprintln!(
+                        "batch parity PASS: B={b} x {parity_steps} steps (heterogeneous prompts) 100% bit-exact"
                     );
                 }
-                eprintln!(
-                    "batch parity PASS: B={b} x {parity_steps} steps (heterogeneous prompts) 100% bit-exact"
-                );
             }
 
             if args.batch > 1 {
                 let slots: Vec<usize> = (0..b).collect();
-                let samplings = vec![Sampling::GREEDY; b];
+                let batch_sampling = if args.temp > 0.0 {
+                    Sampling::new(args.temp, args.top_k, args.top_p, 0.0, args.seed)?
+                } else {
+                    Sampling::GREEDY
+                };
+                let samplings = vec![batch_sampling; b];
+                // Keep real prompts intact for speculative throughput (appending random tokens
+                // after `<think>` breaks natural continuation and acceptance rates). Parity
+                // checks above still exercise fully heterogeneous per-slot prompt lengths.
+                let bench_prompts: Vec<&[u32]> = if batch_spec {
+                    vec![prompt.as_slice(); b]
+                } else {
+                    slot_prompts.iter().map(Vec::as_slice).collect()
+                };
                 let t_pre = Instant::now();
                 let mut cur = Vec::with_capacity(b);
-                for (s, p) in slot_prompts.iter().enumerate() {
-                    cur.push(model.prefill_slot(s, p, Sampling::GREEDY)?);
+                for (s, p) in bench_prompts.iter().enumerate() {
+                    cur.push(model.prefill_slot(s, p, batch_sampling)?);
                 }
                 let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
-                let total_pre_toks: usize = slot_prompts.iter().map(Vec::len).sum();
+                let total_pre_toks: usize = bench_prompts.iter().map(|p| p.len()).sum();
                 eprintln!(
                     "batch prefill B={b} ({total_pre_toks} tokens) in {pre_ms:.2} ms ({:.1} tok/s)",
                     (total_pre_toks as f64) / (pre_ms * 1e-3),
                 );
-                if steps > 1 {
-                    cur = model.step_batch(&slots, &cur, &samplings)?;
-                }
-                let timed_steps = steps.saturating_sub(2);
-                let t_dec = Instant::now();
-                for _ in 0..timed_steps {
-                    cur = model.step_batch(&slots, &cur, &samplings)?;
-                }
-                let dec_s = t_dec.elapsed().as_secs_f64();
-                if timed_steps > 0 {
-                    let total_toks = timed_steps * b;
-                    let ms_per_step = (dec_s * 1e3) / (timed_steps as f64);
-                    eprintln!(
-                        "batch decode B={b}: {timed_steps} steps ({total_toks} toks) in {:.2} ms ({:.1} tok/s total, {:.1} tok/s/stream, {ms_per_step:.2} ms/step)",
-                        dec_s * 1e3,
-                        (total_toks as f64) / dec_s,
-                        (timed_steps as f64) / dec_s,
-                    );
+                if batch_spec {
+                    if steps > 1 {
+                        // Warm up batched MTP + batched verify CUDA graphs.
+                        let res = model.step_batch_spec(&slots, &cur, batch_k, &samplings)?;
+                        for (s, r) in res.into_iter().enumerate() {
+                            cur[s] = *r.tokens.last().expect("non-empty spec tokens");
+                        }
+                    }
+                    let target_total = steps.saturating_sub(2) * b;
+                    let mut emitted_total = 0usize;
+                    let mut drafted_total = 0usize;
+                    let mut accepted_total = 0usize;
+                    let mut rounds = 0usize;
+                    let t_dec = Instant::now();
+                    while emitted_total < target_total {
+                        let res = model.step_batch_spec(&slots, &cur, batch_k, &samplings)?;
+                        rounds += 1;
+                        for (s, r) in res.into_iter().enumerate() {
+                            emitted_total += r.tokens.len();
+                            drafted_total += r.drafted;
+                            accepted_total += r.accepted;
+                            cur[s] = *r.tokens.last().expect("non-empty spec tokens");
+                        }
+                    }
+                    let dec_s = t_dec.elapsed().as_secs_f64();
+                    if rounds > 0 {
+                        let ms_per_round = (dec_s * 1e3) / (rounds as f64);
+                        let tok_per_round = (emitted_total as f64) / ((rounds * b) as f64);
+                        let acc_pct =
+                            100.0 * (accepted_total as f64) / (drafted_total.max(1) as f64);
+                        eprintln!(
+                            "batch spec decode B={b} K={batch_k}: {rounds} rounds ({emitted_total} toks, acc={accepted_total}/{drafted_total} {acc_pct:.1}%, {tok_per_round:.2} tok/round/stream) in {:.2} ms ({:.1} tok/s total, {:.1} tok/s/stream, {ms_per_round:.2} ms/round)",
+                            dec_s * 1e3,
+                            (emitted_total as f64) / dec_s,
+                            (emitted_total as f64) / (dec_s * (b as f64)),
+                        );
+                    }
+                } else {
+                    if steps > 1 {
+                        cur = model.step_batch(&slots, &cur, &samplings)?;
+                    }
+                    let timed_steps = steps.saturating_sub(2);
+                    let t_dec = Instant::now();
+                    for _ in 0..timed_steps {
+                        cur = model.step_batch(&slots, &cur, &samplings)?;
+                    }
+                    let dec_s = t_dec.elapsed().as_secs_f64();
+                    if timed_steps > 0 {
+                        let total_toks = timed_steps * b;
+                        let ms_per_step = (dec_s * 1e3) / (timed_steps as f64);
+                        eprintln!(
+                            "batch decode B={b}: {timed_steps} steps ({total_toks} toks) in {:.2} ms ({:.1} tok/s total, {:.1} tok/s/stream, {ms_per_step:.2} ms/step)",
+                            dec_s * 1e3,
+                            (total_toks as f64) / dec_s,
+                            (timed_steps as f64) / dec_s,
+                        );
+                    }
                 }
                 return Ok(());
             }

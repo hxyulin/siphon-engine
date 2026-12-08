@@ -203,9 +203,9 @@ struct FormatOptions {
     #[arg(long, value_name = "FORMAT", default_value = "fp8",
           value_parser = ["fp8", "bf16", "nvfp4", "nvfp4-all"])]
     weights: String,
-    /// Set the Qwen 4 GDN recurrent state precision (fp16, bf16, or f32).
+    /// Set the Qwen 4 GDN recurrent state precision (fp16, bf16, fp8, or f32).
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
-          value_parser = ["fp16", "bf16", "f32"])]
+          value_parser = ["fp16", "bf16", "fp8", "f32"])]
     gdn_state: String,
     /// Set the attention output projection format under FP8 weights (bf16, fp8, mxfp8).
     #[arg(long, value_name = "FORMAT", default_value_t)]

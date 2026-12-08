@@ -5833,3 +5833,441 @@ fn fused_b1_fp8_decode_kernels_match_unfused_bit_exact() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn gdn_fp8_state_and_batch_spec_helpers_match_ref() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let s = gpu.stream();
+    let mut rng = 0xfeed_cafe_0006u64;
+
+    let nk = 2usize;
+    let nv = 4usize;
+    let hd = 128usize;
+    let key_dim = nk * hd;
+    let val_dim = nv * hd;
+    let conv_dim = 2 * key_dim + val_dim;
+    let fp8_state_bytes = nv * (hd * hd + hd * 4);
+    let a_log_d = s.clone_htod(&(0..nv).map(|_| lcg(&mut rng) * 0.5).collect::<Vec<_>>())?;
+    let dt_bias_d = s.clone_htod(&(0..nv).map(|_| lcg(&mut rng) * 0.5).collect::<Vec<_>>())?;
+
+    // 1. Multi-row `gdn_recurrence_fp8` (`rows=6`) == 6x single-row bit-exact & close to F32.
+    {
+        let rows = 6usize;
+        let conv_qkv = bf16_vec(rows * conv_dim, &mut rng, 0.8);
+        let b_in = bf16_vec(rows * nv, &mut rng, 0.8);
+        let a_in = bf16_vec(rows * nv, &mut rng, 0.8);
+        let qkv_d = s.clone_htod(&conv_qkv)?;
+        let b_d = s.clone_htod(&b_in)?;
+        let a_d = s.clone_htod(&a_in)?;
+
+        let mut st_multi = s.alloc_zeros::<u8>(fp8_state_bytes)?;
+        let mut out_multi = s.alloc_zeros::<bf16>(rows * val_dim)?;
+        ops.gdn_recurrence_fp8(
+            s,
+            &qkv_d,
+            &b_d,
+            &a_d,
+            &a_log_d,
+            &dt_bias_d,
+            &mut st_multi,
+            &mut out_multi,
+            rows,
+            nk,
+            nv,
+        )?;
+
+        let mut st_step = s.alloc_zeros::<u8>(fp8_state_bytes)?;
+        let mut out_step = s.alloc_zeros::<bf16>(rows * val_dim)?;
+        for r in 0..rows {
+            ops.gdn_recurrence_fp8(
+                s,
+                &qkv_d.slice(r * conv_dim..(r + 1) * conv_dim),
+                &b_d.slice(r * nv..(r + 1) * nv),
+                &a_d.slice(r * nv..(r + 1) * nv),
+                &a_log_d,
+                &dt_bias_d,
+                &mut st_step,
+                &mut out_step.slice_mut(r * val_dim..(r + 1) * val_dim),
+                1,
+                nk,
+                nv,
+            )?;
+        }
+        assert_eq!(
+            s.clone_dtoh(&out_multi)?,
+            s.clone_dtoh(&out_step)?,
+            "gdn_recurrence_fp8 multi-row vs step output mismatch"
+        );
+        assert_eq!(
+            s.clone_dtoh(&st_multi)?,
+            s.clone_dtoh(&st_step)?,
+            "gdn_recurrence_fp8 multi-row vs step state mismatch"
+        );
+
+        // Verify F32 reference closeness.
+        let mut st_f32 = s.alloc_zeros::<f32>(nv * hd * hd)?;
+        let mut out_f32 = s.alloc_zeros::<bf16>(rows * val_dim)?;
+        ops.gdn_recurrence(
+            s,
+            &qkv_d,
+            &b_d,
+            &a_d,
+            &a_log_d,
+            &dt_bias_d,
+            &mut st_f32,
+            &mut out_f32,
+            rows,
+            nk,
+            nv,
+        )?;
+        let o_fp8 = s.clone_dtoh(&out_multi)?;
+        let o_f32 = s.clone_dtoh(&out_f32)?;
+        let max_err = o_fp8
+            .iter()
+            .zip(&o_f32)
+            .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 0.08,
+            "gdn_recurrence_fp8 vs f32 max_err={max_err} too large"
+        );
+
+        // 2. Verify-record + commit-replay matches `gdn_recurrence_fp8` bit-exact.
+        let mut st_ver = s.alloc_zeros::<u8>(fp8_state_bytes)?;
+        let mut rec_k = s.alloc_zeros::<f32>(rows * key_dim)?;
+        let mut rec_v = s.alloc_zeros::<f32>(rows * val_dim)?;
+        let mut rec_db = s.alloc_zeros::<f32>(rows * nv * 2)?;
+        let mut out_ver = s.alloc_zeros::<bf16>(rows * val_dim)?;
+        ops.gdn_recurrence_verify_record_fp8(
+            s,
+            &qkv_d,
+            &b_d,
+            &a_d,
+            &a_log_d,
+            &dt_bias_d,
+            &st_ver,
+            &mut rec_k,
+            &mut rec_v,
+            &mut rec_db,
+            &mut out_ver,
+            None,
+            rows,
+            nk,
+            nv,
+        )?;
+        assert_eq!(
+            s.clone_dtoh(&out_ver)?,
+            o_fp8,
+            "gdn_recurrence_verify_record_fp8 output mismatch"
+        );
+        let ptrs_h = [
+            rec_k.device_ptr(s).0,
+            rec_v.device_ptr(s).0,
+            rec_db.device_ptr(s).0,
+            st_ver.device_ptr_mut(s).0,
+            0u64,
+            0u64,
+        ];
+        let ptrs_d = s.clone_htod(&ptrs_h)?;
+        ops.gdn_commit_replay_batch_fp8(s, &ptrs_d, 1, rows - 1, 0, rows, None, nk, nv)?;
+        assert_eq!(
+            s.clone_dtoh(&st_ver)?,
+            s.clone_dtoh(&st_multi)?,
+            "gdn_commit_replay_batch_fp8 state mismatch"
+        );
+    }
+
+    // 3. `gdn_fused_step_fp8` == `gdn_conv1d_silu` + `gdn_recurrence_fp8` + `rms_norm_gated`.
+    {
+        let conv_w_d = s.clone_htod(&bf16_vec(conv_dim * 4, &mut rng, 0.3))?;
+        let norm_w_d = s.clone_htod(&bf16_vec(hd, &mut rng, 0.5))?;
+        let mut conv_ref = s.clone_htod(&bf16_vec(3 * conv_dim, &mut rng, 0.5))?;
+        let mut conv_fused = s.clone_htod(&s.clone_dtoh(&conv_ref)?)?;
+        let mut st_ref = s.alloc_zeros::<u8>(fp8_state_bytes)?;
+        let mut st_fused = s.alloc_zeros::<u8>(fp8_state_bytes)?;
+        let mut conv_out = s.alloc_zeros::<bf16>(conv_dim)?;
+        let mut core_ref = s.alloc_zeros::<bf16>(val_dim)?;
+        let mut core_fused = s.alloc_zeros::<bf16>(val_dim)?;
+        let mut norm_ref = s.alloc_zeros::<bf16>(val_dim)?;
+        let mut norm_fused = s.alloc_zeros::<bf16>(val_dim)?;
+        let mut qk_done = s.alloc_zeros::<u32>(nk)?;
+        let mut head_done = s.alloc_zeros::<u32>(nv)?;
+        for step in 0..4 {
+            let raw_qkv = s.clone_htod(&bf16_vec(conv_dim, &mut rng, 0.7))?;
+            let b_in = s.clone_htod(&bf16_vec(nv, &mut rng, 0.7))?;
+            let a_in = s.clone_htod(&bf16_vec(nv, &mut rng, 0.7))?;
+            let z_in = s.clone_htod(&bf16_vec(val_dim, &mut rng, 0.7))?;
+            ops.gdn_conv1d_silu(
+                s,
+                &raw_qkv,
+                &conv_w_d,
+                &mut conv_ref,
+                &mut conv_out,
+                1,
+                conv_dim,
+            )?;
+            ops.gdn_recurrence_fp8(
+                s,
+                &conv_out,
+                &b_in,
+                &a_in,
+                &a_log_d,
+                &dt_bias_d,
+                &mut st_ref,
+                &mut core_ref,
+                1,
+                nk,
+                nv,
+            )?;
+            ops.rms_norm_gated(
+                s,
+                &core_ref,
+                &z_in,
+                &norm_w_d,
+                &mut norm_ref,
+                nv,
+                1e-6,
+                false,
+            )?;
+            ops.gdn_fused_step_fp8(
+                s,
+                &raw_qkv,
+                &conv_w_d,
+                &mut conv_fused,
+                &b_in,
+                &a_in,
+                &a_log_d,
+                &dt_bias_d,
+                &z_in,
+                &norm_w_d,
+                &mut st_fused,
+                &mut core_fused,
+                &mut norm_fused,
+                &mut qk_done,
+                &mut head_done,
+                nk,
+                nv,
+                1e-6,
+                false,
+            )?;
+            assert_eq!(
+                s.clone_dtoh(&st_fused)?,
+                s.clone_dtoh(&st_ref)?,
+                "gdn_fused_step_fp8 state mismatch at step={step}"
+            );
+            assert_eq!(
+                s.clone_dtoh(&norm_fused)?,
+                s.clone_dtoh(&norm_ref)?,
+                "gdn_fused_step_fp8 normed_out mismatch at step={step}"
+            );
+        }
+    }
+
+    // 4. `gdn_recurrence_batch_fp8` matches per-slot `gdn_recurrence_fp8` bit-exact.
+    {
+        let batch = 3usize;
+        let qkv_d = s.clone_htod(&bf16_vec(batch * conv_dim, &mut rng, 0.7))?;
+        let b_d = s.clone_htod(&bf16_vec(batch * nv, &mut rng, 0.7))?;
+        let a_d = s.clone_htod(&bf16_vec(batch * nv, &mut rng, 0.7))?;
+        let mut st_batch: Vec<_> = (0..batch)
+            .map(|_| s.alloc_zeros::<u8>(fp8_state_bytes))
+            .collect::<Result<_, _>>()?;
+        let mut st_ref: Vec<_> = (0..batch)
+            .map(|_| s.alloc_zeros::<u8>(fp8_state_bytes))
+            .collect::<Result<_, _>>()?;
+        let mut out_batch = s.alloc_zeros::<bf16>(batch * val_dim)?;
+        let mut out_ref = s.alloc_zeros::<bf16>(batch * val_dim)?;
+
+        let ptrs_h: Vec<u64> = st_batch.iter_mut().map(|b| b.device_ptr_mut(s).0).collect();
+        let ptrs_d = s.clone_htod(&ptrs_h)?;
+        let slot_ids_d = s.clone_htod(&[2i32, 0i32, 1i32])?;
+        for _step in 0..2 {
+            ops.gdn_recurrence_batch_fp8(
+                s,
+                &qkv_d,
+                &b_d,
+                &a_d,
+                &a_log_d,
+                &dt_bias_d,
+                &ptrs_d,
+                &slot_ids_d,
+                &mut out_batch,
+                batch,
+                nk,
+                nv,
+            )?;
+            for (r, &slot) in [2usize, 0, 1].iter().enumerate() {
+                ops.gdn_recurrence_fp8(
+                    s,
+                    &qkv_d.slice(r * conv_dim..(r + 1) * conv_dim),
+                    &b_d.slice(r * nv..(r + 1) * nv),
+                    &a_d.slice(r * nv..(r + 1) * nv),
+                    &a_log_d,
+                    &dt_bias_d,
+                    &mut st_ref[slot],
+                    &mut out_ref.slice_mut(r * val_dim..(r + 1) * val_dim),
+                    1,
+                    nk,
+                    nv,
+                )?;
+            }
+        }
+        assert_eq!(
+            s.clone_dtoh(&out_batch)?,
+            s.clone_dtoh(&out_ref)?,
+            "gdn_recurrence_batch_fp8 output mismatch"
+        );
+        for slot in 0..batch {
+            assert_eq!(
+                s.clone_dtoh(&st_batch[slot])?,
+                s.clone_dtoh(&st_ref[slot])?,
+                "gdn_recurrence_batch_fp8 slot {slot} state mismatch"
+            );
+        }
+    }
+
+    // 5. `gdn_prefill_chunk64_fp8` (`rows=128`) vs `gdn_prefill_chunk64` (`f32`):
+    //    both run in FP32 across the 128-token call, so `core_out` is bit-exact and final decoded
+    //    FP8 state matches the F32 state within E4M3 quantization error.
+    {
+        let rows = 128usize;
+        let qkv_d = s.clone_htod(&bf16_vec(rows * conv_dim, &mut rng, 0.5))?;
+        let b_d = s.clone_htod(&bf16_vec(rows * nv, &mut rng, 0.5))?;
+        let a_d = s.clone_htod(&bf16_vec(rows * nv, &mut rng, 0.5))?;
+        let mut scratch = siphon_cuda::ops::qwen4::GdnChunkScratch::new(s, rows, nk, nv)?;
+        let mut st_f32 = s.alloc_zeros::<f32>(nv * hd * hd)?;
+        let mut out_f32 = s.alloc_zeros::<bf16>(rows * val_dim)?;
+        ops.gdn_prefill_chunk64(
+            s,
+            &qkv_d,
+            &b_d,
+            &a_d,
+            &a_log_d,
+            &dt_bias_d,
+            &mut st_f32,
+            &mut out_f32,
+            &mut scratch,
+            rows,
+            nk,
+            nv,
+        )?;
+        let mut st_fp8 = s.alloc_zeros::<u8>(fp8_state_bytes)?;
+        let mut out_fp8 = s.alloc_zeros::<bf16>(rows * val_dim)?;
+        ops.gdn_prefill_chunk64_fp8(
+            s,
+            &qkv_d,
+            &b_d,
+            &a_d,
+            &a_log_d,
+            &dt_bias_d,
+            &mut st_fp8,
+            &mut out_fp8,
+            &mut scratch,
+            rows,
+            nk,
+            nv,
+        )?;
+        assert_eq!(
+            s.clone_dtoh(&out_fp8)?,
+            s.clone_dtoh(&out_f32)?,
+            "gdn_prefill_chunk64_fp8 output mismatch on zero-init 128-row prefill"
+        );
+        // Decode FP8 state on host and compare against F32 final state.
+        let f32_h = s.clone_dtoh(&st_f32)?;
+        let fp8_h = s.clone_dtoh(&st_fp8)?;
+        let head_bytes = hd * hd + hd * 4;
+        let mut max_rel = 0.0f32;
+        for h in 0..nv {
+            let base = h * head_bytes;
+            let scales = &fp8_h[base + hd * hd..base + head_bytes];
+            for k in 0..hd {
+                for v in 0..hd {
+                    let sc = f32::from_le_bytes(
+                        scales[v * 4..(v + 1) * 4]
+                            .try_into()
+                            .expect("4-byte f32 scale"),
+                    );
+                    let got = e4m3_decode(fp8_h[base + k * hd + v]) * sc;
+                    let want = f32_h[h * hd * hd + k * hd + v];
+                    let err = (got - want).abs();
+                    let denom = want.abs().max(sc * 8.0).max(1e-4);
+                    max_rel = max_rel.max(err / denom);
+                }
+            }
+        }
+        assert!(
+            max_rel < 0.15,
+            "gdn_prefill_chunk64_fp8 decoded state max_rel={max_rel} too large"
+        );
+    }
+
+    // 6. Vectorized batch-spec copy helpers (`batch_gather_rows_bf16`, `batch_ptr_copy_bf16`,
+    //    `batch_ptr_pair_copy_bf16`).
+    {
+        let row_elems = 64usize;
+        let src_h = bf16_vec(5 * row_elems, &mut rng, 1.0);
+        let src_d = s.clone_htod(&src_h)?;
+        let rows_d = s.clone_htod(&[3i32, 1i32, 4i32])?;
+        let mut dst_d = s.alloc_zeros::<bf16>(3 * row_elems)?;
+        ops.batch_gather_rows_bf16(s, &src_d, &mut dst_d, &rows_d, 3, row_elems)?;
+        let dst_h = s.clone_dtoh(&dst_d)?;
+        for (i, &r) in [3usize, 1, 4].iter().enumerate() {
+            assert_eq!(
+                &dst_h[i * row_elems..(i + 1) * row_elems],
+                &src_h[r * row_elems..(r + 1) * row_elems],
+                "batch_gather_rows_bf16 mismatch at row {i}"
+            );
+        }
+
+        let mut slots_a: Vec<_> = (0..3)
+            .map(|_| s.alloc_zeros::<bf16>(row_elems))
+            .collect::<Result<_, _>>()?;
+        let mut slots_b: Vec<_> = (0..3)
+            .map(|_| s.alloc_zeros::<bf16>(row_elems))
+            .collect::<Result<_, _>>()?;
+        let ptrs_a_d = s.clone_htod(
+            &slots_a
+                .iter_mut()
+                .map(|b| b.device_ptr_mut(s).0)
+                .collect::<Vec<_>>(),
+        )?;
+        let ptrs_b_d = s.clone_htod(
+            &slots_b
+                .iter_mut()
+                .map(|b| b.device_ptr_mut(s).0)
+                .collect::<Vec<_>>(),
+        )?;
+        let slot_ids_d = s.clone_htod(&[2i32, 0i32, 1i32])?;
+        let packed_rows_d = s.clone_htod(&[0i32, 1i32, 2i32])?;
+        ops.batch_ptr_copy_bf16(
+            s,
+            &ptrs_a_d,
+            &slot_ids_d,
+            &mut dst_d,
+            &packed_rows_d,
+            3,
+            row_elems,
+            true,
+        )?;
+        ops.batch_ptr_pair_copy_bf16(s, &ptrs_a_d, &ptrs_b_d, &slot_ids_d, 3, row_elems)?;
+        let mut roundtrip = s.alloc_zeros::<bf16>(3 * row_elems)?;
+        ops.batch_ptr_copy_bf16(
+            s,
+            &ptrs_b_d,
+            &slot_ids_d,
+            &mut roundtrip,
+            &packed_rows_d,
+            3,
+            row_elems,
+            false,
+        )?;
+        assert_eq!(
+            s.clone_dtoh(&roundtrip)?,
+            dst_h,
+            "batch_ptr_copy_bf16 / batch_ptr_pair_copy_bf16 roundtrip mismatch"
+        );
+    }
+
+    Ok(())
+}

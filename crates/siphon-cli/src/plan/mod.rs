@@ -66,9 +66,9 @@ struct Args {
     #[arg(long, value_name = "FORMAT", default_value = "fp8",
           value_parser = ["fp8", "fp8-host", "bf16", "nvfp4", "nvfp4-all", "nvfp4-g32", "nvfp4-g32-all", "mixed"])]
     kv: String,
-    /// Set the Qwen 4 GDN recurrent state precision (fp16, bf16, or f32).
+    /// Set the Qwen 4 GDN recurrent state precision (fp16, bf16, fp8, or f32).
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
-          value_parser = ["fp16", "bf16", "f32"])]
+          value_parser = ["fp16", "bf16", "fp8", "f32"])]
     gdn_state: String,
     /// Exclude bundled MTP draft state when planning Qwen 4 capacity.
     #[arg(long)]
@@ -380,7 +380,11 @@ fn write_qwen4_plan_summary(
     } else {
         0
     };
-    let gdn_state_elem_bytes = if args.gdn_state == "f32" { 4 } else { 2 };
+    let gdn_state_elem_bytes = match args.gdn_state.as_str() {
+        "f32" => 4,
+        "fp8" => 1,
+        _ => 2,
+    };
     let has_mtp = !args.no_mtp && cfg.mtp_num_hidden_layers > 0 && args.drafter.is_none();
     let scratch_reserve = if has_mtp || args.drafter.is_some() {
         640usize << 20

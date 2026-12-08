@@ -68,12 +68,13 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     let gdn_state_mode = match options.gdn_state.as_str() {
         "f32" => Qwen4GdnStateMode::F32,
         "bf16" => Qwen4GdnStateMode::Bf16,
+        "fp8" => Qwen4GdnStateMode::Fp8,
         _ => Qwen4GdnStateMode::Fp16,
     };
-    let gdn_state_elem_bytes = if gdn_state_mode == Qwen4GdnStateMode::F32 {
-        4
-    } else {
-        2
+    let gdn_state_elem_bytes = match gdn_state_mode {
+        Qwen4GdnStateMode::F32 => 4,
+        Qwen4GdnStateMode::Fp8 => 1,
+        Qwen4GdnStateMode::Fp16 | Qwen4GdnStateMode::Bf16 => 2,
     };
     let ops = if quant_dense
         || lm_head_precision != siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16
