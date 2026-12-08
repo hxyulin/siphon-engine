@@ -1,6 +1,8 @@
 # Hardware Recipes
 
-Copy-pasteable `siphon serve` configurations for each supported GPU. All speeds below are measured on `inkling-2-mini` / [`hxyulin/Inkling-2-Mini-Fast-NVFP4`](https://huggingface.co/hxyulin/Inkling-2-Mini-Fast-NVFP4) with Inco AI's DFlash 2 drafter ([`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)).
+For Qwen4-35B-A3B NVFP4, see the [RTX 5090 deployment recipes](#qwen4-35b-a3b-on-rtx-5090).
+
+The Inkling 2 Mini recipes cover each supported GPU. Their speeds are measured on `inkling-2-mini` / [`hxyulin/Inkling-2-Mini-Fast-NVFP4`](https://huggingface.co/hxyulin/Inkling-2-Mini-Fast-NVFP4) with Inco AI's DFlash 2 drafter ([`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)).
 
 Before launching, you can inspect the exact VRAM breakdown and context ceiling for any machine with:
 
@@ -217,3 +219,39 @@ target/release/siphon serve <model-dir> \
 
 - **Context (12 GB budget):** **96,256** (`--offload-experts 8`, `11.43 / 11.48 GiB` used) or **196,608** (`--offload-experts 10`).
 - **Measured PCIe 5.0 x16 reference (RTX 5090, `--memory 12 --offload-experts 8`):** **301 tok/s** greedy code (`spec auto`, 1.72× over `175 tok/s` plain decode), **12,152 tok/s** prefill (4K).
+
+## Qwen4-35B-A3B on RTX 5090
+
+Set `QWEN4_MODEL_DIR` to the downloaded NVFP4 checkpoint and build the Linux `siphon` binary. [Download and build commands](install.md#qwen4-on-linux).
+
+### One interactive stream
+
+Start a local server with 128K positions and the checkpoint's bundled MTP + 3-tier prompt lookup (`w=32`). In `siphon bench`, adaptive MTP reaches **929 tok/s** on novel code, **1,025 tok/s** on math, and up to **2,828 tok/s** on copy-heavy edit/proofreading workloads.
+
+```sh
+target/release/siphon serve "$QWEN4_MODEL_DIR" --weights nvfp4 --lm-head nvfp4 --kv fp8 --gdn-state fp16 --streams 1 --context 131072
+```
+
+### 16 streams with GPU KV
+
+Use 4,096 positions per stream for short prompts (`2,868 tok/s` aggregate, `179 tok/s/stream` in `siphon bench`).
+
+```sh
+target/release/siphon serve "$QWEN4_MODEL_DIR" --weights nvfp4 --lm-head nvfp4 --kv fp8 --gdn-state fp16 --streams 16 --context 4096 --draft off --queue 16
+```
+
+### 16 streams with 512K host KV each
+
+On a 128 GB machine, this requests 8,388,608 positions in total and about 85 GiB of pinned K/V. Check `siphon plan` or the startup log for the admitted capacity and stream count.
+
+```sh
+target/release/siphon serve "$QWEN4_MODEL_DIR" --weights nvfp4 --lm-head nvfp4 --kv fp8-host --gdn-state fp16 --streams 16 --context 524288 --draft off --queue 16
+```
+
+### 128 streams max throughput
+
+```sh
+target/release/siphon serve "$QWEN4_MODEL_DIR" --weights nvfp4 --lm-head nvfp4 --kv fp8 --gdn-state fp16 --streams 128 --context 4096 --draft off --queue 128
+```
+
+The [Qwen4 guide](qwen4.md#deployment-presets) also covers the 1M all-on-GPU preset (`--kv fp8 --context 1048576 --draft off`), 128-stream 16K host-KV serving (`2.1M` total tokens), and `siphon bench` commands.

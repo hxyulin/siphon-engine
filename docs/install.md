@@ -1,6 +1,6 @@
 # Installation and CLI
 
-Use a local copy of the [official Inkling 2 Mini checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini). The commands below use `$MODEL_DIR` for its directory.
+The Inkling 2 Mini commands use `$MODEL_DIR` for a local checkpoint directory. [Official Inkling 2 Mini checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini).
 
 ## Linux with CUDA
 
@@ -37,6 +37,28 @@ target/iterate/bench "$MODEL_DIR" --contexts 0 --steps 20
 Cargo reuses Rust code across edits in this profile. The CUDA build reuses cubins per translation unit. A CUDA source edit rebuilds its own cubin, and a header edit rebuilds the cubins that include it. Use the release profile for final performance measurements.
 
 When cross-compiling without the target GPU attached, set `SIPHON_CUDA_ARCH=sm_89` for Ada (RTX 40-series) or `SIPHON_CLUSTER16=0` for non-GB202 Blackwell (RTX 5080 / 5070 Ti / 5070). See the [hardware recipes](recipes.md) for launch options and [the engine notes](engine.md#rtx-4090-sm_89) for kernel differences.
+
+### Qwen4 on Linux
+
+Use `hf` to download the full RadixArk NVFP4 checkpoint, about 47 GB including the `tokenizer-compat/` directory that Siphon can read. Build from the repository root with a CUDA 13.5-compatible driver, Rust, and `pixi`. [Checkpoint files](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/tree/main) · [Install the Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli).
+
+```sh
+export QWEN4_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4"
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir "$QWEN4_MODEL_DIR"
+pixi run cargo build --release -p siphon-cli --bin siphon
+target/release/siphon serve "$QWEN4_MODEL_DIR" --weights nvfp4 --lm-head nvfp4 --kv fp8
+```
+
+The server binds to `127.0.0.1:8000` and reports `qwen4-35b-a3b` in `/v1/models`. The Linux binary needs the NVIDIA driver and checkpoint at runtime. Pixi supplies the CUDA toolkit at build time.
+
+The same `siphon` binary also provides `siphon plan` (previewing GPU VRAM and pinned host RAM for `--kv fp8-host`) and `siphon bench` (direct throughput benchmarks, `--check-parity`, `--check-batch-parity`, and `--eval-ppl`).
+
+```sh
+target/release/siphon plan "$QWEN4_MODEL_DIR" --weights nvfp4 --kv fp8-host --streams 128 --context 16384
+target/release/siphon bench "$QWEN4_MODEL_DIR" --weights nvfp4 --kv fp8 --lm-head nvfp4 --mtp --mtp-adaptive --steps 256
+```
+
+Use `--context` and `--streams` (up to `128`) with `siphon serve`, or `--capacity` and `--batch` with `siphon bench`. [Qwen4 deployment presets](qwen4.md#deployment-presets).
 
 ### Remote CUDA development
 

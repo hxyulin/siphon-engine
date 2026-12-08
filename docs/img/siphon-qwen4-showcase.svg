@@ -1,0 +1,323 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>Siphon Engine: Qwen4-35B-A3B NVFP4 on one RTX 5090</title>
+<desc>2,828 tok/s single-stream lossless proofreading, 6,845 tok/s batched decode at B=128, 46.3K tok/s NVFP4 prefill, 1M-token context on GPU and about 8.4M with host KV, on one RTX 5090.</desc>
+<style>@keyframes fu{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}.fu{animation:fu .8s cubic-bezier(.22,1,.36,1) both}@keyframes gx{from{transform:scaleX(0)}to{transform:scaleX(1)}}.gx{transform-box:fill-box;transform-origin:left center;animation:gx 1s cubic-bezier(.22,1,.36,1) both}@keyframes gy{from{transform:scaleY(0)}to{transform:scaleY(1)}}.gy{transform-box:fill-box;transform-origin:center bottom;animation:gy 1s cubic-bezier(.22,1,.36,1) both}@keyframes ts{from{transform:translateX(0)}to{transform:translateX(var(--pw))}}.ts{animation:ts 3s linear infinite}@keyframes pr{0%{r:4px;opacity:.8}100%{r:12px;opacity:0}}.pr{animation:pr 1.8s ease-out infinite}@keyframes fl{from{opacity:0}to{opacity:1}}.fl{animation:fl .5s ease-out both}@media (prefers-reduced-motion:reduce){*{animation:none!important}}text{font-variant-numeric:tabular-nums}</style>
+<rect width="1200" height="675" fill="#0b1220"/>
+<defs><pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0H0V24" fill="none" stroke="#1e293b" stroke-width="0.6" opacity="0.55"/></pattern><radialGradient id="glow" cx="0.18" cy="0" r="0.9"><stop offset="0" stop-color="#1d4ed8" stop-opacity="0.22"/><stop offset="1" stop-color="#1d4ed8" stop-opacity="0"/></radialGradient><radialGradient id="glow2" cx="0.95" cy="1" r="0.7"><stop offset="0" stop-color="#7c3aed" stop-opacity="0.14"/><stop offset="1" stop-color="#7c3aed" stop-opacity="0"/></radialGradient></defs>
+<rect width="1200" height="675" fill="url(#grid)"/>
+<rect width="1200" height="675" fill="url(#glow)"/>
+<rect width="1200" height="675" fill="url(#glow2)"/>
+<g class="fu" style="animation-delay:0.00s">
+<text x="48.0" y="64.0" font-size="13" font-weight="700" fill="#34d399" letter-spacing="3">SIPHON ENGINE</text>
+<text x="48.0" y="106.0" font-size="34" font-weight="700" fill="#f8fafc" letter-spacing="-0.5">Qwen4-35B-A3B NVFP4 on a single RTX 5090</text>
+<text x="48.0" y="136.0" font-size="16" fill="#94a3b8">32 GiB VRAM  ·  sm_120a  ·  128 GB RAM  ·  pure Rust + handwritten CUDA</text>
+</g>
+<g class="fu" style="animation-delay:0.15s">
+<rect x="938" y="46" width="214" height="30" rx="15" fill="#052e2b" stroke="#065f46"/>
+<circle class="pr" cx="956" cy="61" r="4" fill="none" stroke="#34d399" stroke-width="1.5"/>
+<circle cx="956" cy="61" r="4" fill="#34d399"/>
+<text x="970.0" y="66.0" font-size="13" font-weight="600" fill="#a7f3d0">lossless · bit-exact output</text>
+</g>
+<defs><clipPath id="tsclip"><rect x="48" y="158" width="1104" height="8"/></clipPath><linearGradient id="tsclipf" x1="0" x2="1"><stop offset="0" stop-color="#0b1220" stop-opacity="1"/><stop offset="0.12" stop-color="#0b1220" stop-opacity="0"/><stop offset="0.88" stop-color="#0b1220" stop-opacity="0"/><stop offset="1" stop-color="#0b1220" stop-opacity="1"/></linearGradient></defs>
+<line x1="48" y1="162" x2="1152" y2="162" stroke="#1e293b" stroke-width="1"/>
+<g clip-path="url(#tsclip)">
+<g class="ts" style="--pw:284px">
+<rect x="-236" y="159.5" width="18" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="-211" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="-194" y="159.5" width="26" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="-161" y="159.5" width="14" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="-140" y="159.5" width="8" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="-125" y="159.5" width="22" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="-96" y="159.5" width="12" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="-77" y="159.5" width="30" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="-40" y="159.5" width="16" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="-17" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="0" y="159.5" width="20" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="27" y="159.5" width="14" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="48" y="159.5" width="18" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="73" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="90" y="159.5" width="26" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="123" y="159.5" width="14" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="144" y="159.5" width="8" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="159" y="159.5" width="22" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="188" y="159.5" width="12" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="207" y="159.5" width="30" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="244" y="159.5" width="16" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="267" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="284" y="159.5" width="20" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="311" y="159.5" width="14" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="332" y="159.5" width="18" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="357" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="374" y="159.5" width="26" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="407" y="159.5" width="14" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="428" y="159.5" width="8" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="443" y="159.5" width="22" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="472" y="159.5" width="12" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="491" y="159.5" width="30" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="528" y="159.5" width="16" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="551" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="568" y="159.5" width="20" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="595" y="159.5" width="14" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="616" y="159.5" width="18" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="641" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="658" y="159.5" width="26" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="691" y="159.5" width="14" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="712" y="159.5" width="8" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="727" y="159.5" width="22" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="756" y="159.5" width="12" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="775" y="159.5" width="30" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="812" y="159.5" width="16" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="835" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="852" y="159.5" width="20" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="879" y="159.5" width="14" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="900" y="159.5" width="18" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="925" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="942" y="159.5" width="26" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="975" y="159.5" width="14" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="996" y="159.5" width="8" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="1011" y="159.5" width="22" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="1040" y="159.5" width="12" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="1059" y="159.5" width="30" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="1096" y="159.5" width="16" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="1119" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="1136" y="159.5" width="20" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="1163" y="159.5" width="14" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="1184" y="159.5" width="18" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="1209" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="1226" y="159.5" width="26" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="1259" y="159.5" width="14" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="1280" y="159.5" width="8" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="1295" y="159.5" width="22" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="1324" y="159.5" width="12" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="1343" y="159.5" width="30" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="1380" y="159.5" width="16" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="1403" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="1420" y="159.5" width="20" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="1447" y="159.5" width="14" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="1468" y="159.5" width="18" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="1493" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="1510" y="159.5" width="26" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="1543" y="159.5" width="14" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="1564" y="159.5" width="8" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="1579" y="159.5" width="22" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="1608" y="159.5" width="12" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+<rect x="1627" y="159.5" width="30" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="1664" y="159.5" width="16" height="5" rx="2.5" fill="#34d399" opacity="0.85"/>
+<rect x="1687" y="159.5" width="10" height="5" rx="2.5" fill="#60a5fa" opacity="0.85"/>
+<rect x="1704" y="159.5" width="20" height="5" rx="2.5" fill="#a78bfa" opacity="0.85"/>
+<rect x="1731" y="159.5" width="14" height="5" rx="2.5" fill="#fbbf24" opacity="0.85"/>
+</g></g>
+<rect x="48" y="157" width="1104" height="10" fill="url(#tsclipf)"/>
+<g class="fu" style="animation-delay:0.35s">
+<rect x="48" y="184" width="258" height="312" rx="14" fill="#0f172a" fill-opacity="0.92" stroke="#1e293b"/>
+<path d="M62 184H292" stroke="#fbbf24" stroke-width="3" stroke-linecap="round"/>
+<text x="68.0" y="220.0" font-size="12" font-weight="700" fill="#fbbf24" letter-spacing="1.6">SINGLE STREAM</text>
+<text x="68.0" y="272.0" font-size="44" font-weight="800" fill="#f8fafc" letter-spacing="-1">2,828<tspan dx="8" font-size="18" font-weight="500" fill="#94a3b8" letter-spacing="0">tok/s</tspan></text>
+<text x="68.0" y="298.0" font-size="14" fill="#cbd5e1">proofreading, 0.35 ms/tok</text>
+<line x1="68" y1="316" x2="286" y2="316" stroke="#1e293b"/>
+</g>
+<g class="fu" style="animation-delay:0.53s">
+<rect x="330" y="184" width="258" height="312" rx="14" fill="#0f172a" fill-opacity="0.92" stroke="#1e293b"/>
+<path d="M344 184H574" stroke="#60a5fa" stroke-width="3" stroke-linecap="round"/>
+<text x="350.0" y="220.0" font-size="12" font-weight="700" fill="#60a5fa" letter-spacing="1.6">BATCHED DECODE</text>
+<text x="350.0" y="272.0" font-size="44" font-weight="800" fill="#f8fafc" letter-spacing="-1">6,845<tspan dx="8" font-size="18" font-weight="500" fill="#94a3b8" letter-spacing="0">tok/s</tspan></text>
+<text x="350.0" y="298.0" font-size="14" fill="#cbd5e1">B=128, 53.5 tok/s per stream</text>
+<line x1="350" y1="316" x2="568" y2="316" stroke="#1e293b"/>
+</g>
+<g class="fu" style="animation-delay:0.71s">
+<rect x="612" y="184" width="258" height="312" rx="14" fill="#0f172a" fill-opacity="0.92" stroke="#1e293b"/>
+<path d="M626 184H856" stroke="#34d399" stroke-width="3" stroke-linecap="round"/>
+<text x="632.0" y="220.0" font-size="12" font-weight="700" fill="#34d399" letter-spacing="1.6">PREFILL</text>
+<text x="632.0" y="272.0" font-size="44" font-weight="800" fill="#f8fafc" letter-spacing="-1">46.3K<tspan dx="8" font-size="18" font-weight="500" fill="#94a3b8" letter-spacing="0">tok/s</tspan></text>
+<text x="632.0" y="298.0" font-size="14" fill="#cbd5e1">4K-token prompt, NVFP4</text>
+<line x1="632" y1="316" x2="850" y2="316" stroke="#1e293b"/>
+</g>
+<g class="fu" style="animation-delay:0.89s">
+<rect x="894" y="184" width="258" height="312" rx="14" fill="#0f172a" fill-opacity="0.92" stroke="#1e293b"/>
+<path d="M908 184H1138" stroke="#a78bfa" stroke-width="3" stroke-linecap="round"/>
+<text x="914.0" y="220.0" font-size="12" font-weight="700" fill="#a78bfa" letter-spacing="1.6">CONTEXT</text>
+<text x="914.0" y="272.0" font-size="44" font-weight="800" fill="#f8fafc" letter-spacing="-1">1M<tspan dx="8" font-size="18" font-weight="500" fill="#94a3b8" letter-spacing="0">tokens</tspan></text>
+<text x="914.0" y="298.0" font-size="14" fill="#cbd5e1">all on GPU, no host offload</text>
+<line x1="914" y1="316" x2="1132" y2="316" stroke="#1e293b"/>
+</g>
+<g class="fu" style="animation-delay:0.80s">
+<text x="68.0" y="340.0" font-size="12" fill="#94a3b8">plain decode</text>
+<text x="286.0" y="340.0" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="end">505</text>
+<rect x="68" y="348" width="218" height="8" rx="4" fill="#1e293b"/>
+<text x="68.0" y="378.0" font-size="12" fill="#94a3b8">novel code, math</text>
+<text x="286.0" y="378.0" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="end">929–1,025</text>
+<rect x="68" y="386" width="218" height="8" rx="4" fill="#1e293b"/>
+<text x="68.0" y="416.0" font-size="12" fill="#94a3b8">code edit</text>
+<text x="286.0" y="416.0" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="end">2,781</text>
+<rect x="68" y="424" width="218" height="8" rx="4" fill="#1e293b"/>
+<text x="68.0" y="454.0" font-size="12" fill="#94a3b8">proofreading</text>
+<text x="286.0" y="454.0" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="end">2,828</text>
+<rect x="68" y="462" width="218" height="8" rx="4" fill="#1e293b"/>
+</g>
+<rect class="gx" style="animation-delay:0.90s;animation-duration:1.10s" x="68.0" y="348.0" width="36.7" height="8" rx="4.0" fill="#475569"/>
+<rect class="gx" style="animation-delay:1.02s;animation-duration:1.10s" x="68.0" y="386.0" width="74.5" height="8" rx="4.0" fill="#d97706" opacity="0.45"/>
+<rect class="gx" style="animation-delay:1.02s;animation-duration:1.10s" x="68.0" y="386.0" width="67.5" height="8" rx="4.0" fill="#d97706"/>
+<rect class="gx" style="animation-delay:1.14s;animation-duration:1.10s" x="68.0" y="424.0" width="202.1" height="8" rx="4.0" fill="#fbbf24"/>
+<rect class="gx" style="animation-delay:1.26s;animation-duration:1.10s" x="68.0" y="462.0" width="205.5" height="8" rx="4.0" fill="#fbbf24"/>
+<g class="fu" style="animation-delay:0.98s">
+<line x1="350" y1="462.5" x2="568" y2="462.5" stroke="#475569"/>
+<text x="377.2" y="480.0" font-size="12" fill="#94a3b8" text-anchor="middle">B=16</text>
+<text x="431.8" y="480.0" font-size="12" fill="#94a3b8" text-anchor="middle">B=32</text>
+<text x="486.2" y="480.0" font-size="12" fill="#94a3b8" text-anchor="middle">B=64</text>
+<text x="540.8" y="480.0" font-size="12" fill="#94a3b8" text-anchor="middle">B=128</text>
+</g>
+<rect class="gy" style="animation-delay:1.08s;animation-duration:1.10s" x="360.2" y="418.4" width="34" height="43.6" rx="3" fill="#3b82f6"/>
+<g class="fu" style="animation-delay:1.68s">
+<text x="377.2" y="411.4" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="middle">2,868</text>
+</g>
+<rect class="gy" style="animation-delay:1.20s;animation-duration:1.10s" x="414.8" y="400.1" width="34" height="61.9" rx="3" fill="#3b82f6"/>
+<g class="fu" style="animation-delay:1.80s">
+<text x="431.8" y="393.1" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="middle">4,074</text>
+</g>
+<rect class="gy" style="animation-delay:1.32s;animation-duration:1.10s" x="469.2" y="382.0" width="34" height="80.0" rx="3" fill="#3b82f6"/>
+<g class="fu" style="animation-delay:1.92s">
+<text x="486.2" y="375.0" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="middle">5,267</text>
+</g>
+<rect class="gy" style="animation-delay:1.44s;animation-duration:1.10s" x="523.8" y="358.0" width="34" height="104.0" rx="3" fill="#60a5fa"/>
+<g class="fu" style="animation-delay:2.04s">
+<text x="540.8" y="351.0" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="middle">6,845</text>
+</g>
+<g class="fu" style="animation-delay:1.16s">
+<rect x="632" y="331" width="10" height="6" rx="3" fill="#34d399"/>
+<text x="647.0" y="338.0" font-size="12" fill="#cbd5e1">NVFP4</text>
+<rect x="702" y="331" width="10" height="6" rx="3" fill="#475569"/>
+<text x="717.0" y="338.0" font-size="12" fill="#cbd5e1">FP8</text>
+<text x="632.0" y="369.0" font-size="12" fill="#94a3b8">4K</text>
+<text x="850.0" y="369.0" font-size="12" font-weight="600" fill="#34d399" text-anchor="end">46.3K</text>
+<text x="632.0" y="399.0" font-size="12" fill="#94a3b8">16K</text>
+<text x="850.0" y="399.0" font-size="12" font-weight="600" fill="#34d399" text-anchor="end">42.3K</text>
+<text x="632.0" y="429.0" font-size="12" fill="#94a3b8">32K</text>
+<text x="850.0" y="429.0" font-size="12" font-weight="600" fill="#34d399" text-anchor="end">40.6K</text>
+<text x="632.0" y="459.0" font-size="12" fill="#94a3b8">128K</text>
+<text x="850.0" y="459.0" font-size="12" font-weight="600" fill="#34d399" text-anchor="end">36.0K</text>
+</g>
+<rect class="gx" style="animation-delay:1.26s;animation-duration:1.10s" x="672.0" y="358.0" width="124.1" height="6" rx="3.0" fill="#34d399"/>
+<rect class="gx" style="animation-delay:1.34s;animation-duration:1.10s" x="672.0" y="366.0" width="120.1" height="6" rx="3.0" fill="#475569"/>
+<rect class="gx" style="animation-delay:1.36s;animation-duration:1.10s" x="672.0" y="388.0" width="113.4" height="6" rx="3.0" fill="#34d399"/>
+<rect class="gx" style="animation-delay:1.44s;animation-duration:1.10s" x="672.0" y="396.0" width="109.3" height="6" rx="3.0" fill="#475569"/>
+<rect class="gx" style="animation-delay:1.46s;animation-duration:1.10s" x="672.0" y="418.0" width="108.8" height="6" rx="3.0" fill="#34d399"/>
+<rect class="gx" style="animation-delay:1.54s;animation-duration:1.10s" x="672.0" y="426.0" width="105.1" height="6" rx="3.0" fill="#475569"/>
+<rect class="gx" style="animation-delay:1.56s;animation-duration:1.10s" x="672.0" y="448.0" width="96.5" height="6" rx="3.0" fill="#34d399"/>
+<rect class="gx" style="animation-delay:1.64s;animation-duration:1.10s" x="672.0" y="456.0" width="93.3" height="6" rx="3.0" fill="#475569"/>
+<g class="fu" style="animation-delay:2.16s">
+<text x="632.0" y="478.0" font-size="12" font-weight="500" fill="#a7f3d0">faster than FP8 at every length</text>
+</g>
+<g class="fu" style="animation-delay:1.34s">
+<text x="914.0" y="338.0" font-size="12" fill="#94a3b8">32 GiB VRAM</text>
+<text x="1132.0" y="338.0" font-size="12" font-weight="600" fill="#e2e8f0" text-anchor="end">503 tok/s</text>
+<rect x="914" y="346" width="218" height="30" rx="6" fill="#1e1b4b" stroke="#4c1d95"/>
+</g>
+<rect class="gx" style="animation-delay:1.44s;animation-duration:1.20s" x="917.0" y="349.0" width="212.0" height="24" rx="4" fill="#6d28d9" opacity="0.75"/>
+<g class="fu" style="animation-delay:1.94s">
+<text x="1023.0" y="366.0" font-size="13" font-weight="700" fill="#f5f3ff" text-anchor="middle">1,048,576 tokens</text>
+</g>
+<g class="fu" style="animation-delay:1.64s">
+<text x="914.0" y="402.0" font-size="12" fill="#94a3b8">128 GB RAM</text>
+<text x="1132.0" y="402.0" font-size="12" font-weight="600" fill="#a78bfa" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">--kv fp8-host</text>
+</g>
+<g class="fu" style="animation-delay:1.79s">
+<rect x="914.0" y="410" width="23.8" height="24" rx="4" fill="#4c1d95" stroke="#a78bfa" stroke-opacity="0.5"/>
+<rect x="918.5" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="922.4" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="926.4" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="930.3" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+</g>
+<g class="fu" style="animation-delay:1.87s">
+<rect x="941.8" y="410" width="23.8" height="24" rx="4" fill="#4c1d95" stroke="#a78bfa" stroke-opacity="0.5"/>
+<rect x="946.2" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="950.2" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="954.1" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="958.1" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+</g>
+<g class="fu" style="animation-delay:1.95s">
+<rect x="969.5" y="410" width="23.8" height="24" rx="4" fill="#4c1d95" stroke="#a78bfa" stroke-opacity="0.5"/>
+<rect x="974.0" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="977.9" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="981.9" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="985.8" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+</g>
+<g class="fu" style="animation-delay:2.03s">
+<rect x="997.2" y="410" width="23.8" height="24" rx="4" fill="#4c1d95" stroke="#a78bfa" stroke-opacity="0.5"/>
+<rect x="1001.8" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1005.7" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1009.6" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1013.6" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+</g>
+<g class="fu" style="animation-delay:2.11s">
+<rect x="1025.0" y="410" width="23.8" height="24" rx="4" fill="#4c1d95" stroke="#a78bfa" stroke-opacity="0.5"/>
+<rect x="1029.5" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1033.4" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1037.4" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1041.3" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+</g>
+<g class="fu" style="animation-delay:2.19s">
+<rect x="1052.8" y="410" width="23.8" height="24" rx="4" fill="#4c1d95" stroke="#a78bfa" stroke-opacity="0.5"/>
+<rect x="1057.2" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1061.2" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1065.1" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1069.1" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+</g>
+<g class="fu" style="animation-delay:2.27s">
+<rect x="1080.5" y="410" width="23.8" height="24" rx="4" fill="#4c1d95" stroke="#a78bfa" stroke-opacity="0.5"/>
+<rect x="1085.0" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1088.9" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1092.9" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1096.8" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+</g>
+<g class="fu" style="animation-delay:2.35s">
+<rect x="1108.2" y="410" width="23.8" height="24" rx="4" fill="#4c1d95" stroke="#a78bfa" stroke-opacity="0.5"/>
+<rect x="1112.8" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1116.7" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1120.6" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+<rect x="1124.6" y="416" width="2.9" height="12" rx="1" fill="#a78bfa" opacity="0.55"/>
+</g>
+<g class="fu" style="animation-delay:2.54s">
+<text x="914.0" y="470.0" font-size="24" font-weight="800" fill="#a78bfa" letter-spacing="-0.5">~8.4M<tspan dx="7" font-size="12" font-weight="400" fill="#cbd5e1" letter-spacing="0">tokens across streams</tspan></text>
+</g>
+<g class="fu" style="animation-delay:1.90s">
+<rect x="48" y="516" width="540" height="54" rx="12" fill="#0f172a" fill-opacity="0.8" stroke="#1e293b"/>
+<rect x="60" y="528.0" width="30" height="30" rx="8" fill="#fbbf24" fill-opacity="0.14"/>
+<circle cx="75" cy="543.0" r="4" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M81.50 543.00L84.00 543.00" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M79.60 547.60L81.36 549.36" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M75.00 549.50L75.00 552.00" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M70.40 547.60L68.64 549.36" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M68.50 543.00L66.00 543.00" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M70.40 538.40L68.64 536.64" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M75.00 536.50L75.00 534.00" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M79.60 538.40L81.36 536.64" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="102.0" y="539.0" font-size="14" font-weight="650" fill="#e2e8f0">Pure Rust + handwritten CUDA PTX/PDL</text>
+<text x="102.0" y="558.0" font-size="13" fill="#94a3b8">No Python, no PyTorch, under 7 s cold start</text>
+</g>
+<g class="fu" style="animation-delay:2.02s">
+<rect x="612" y="516" width="540" height="54" rx="12" fill="#0f172a" fill-opacity="0.8" stroke="#1e293b"/>
+<rect x="624" y="528.0" width="30" height="30" rx="8" fill="#34d399" fill-opacity="0.14"/>
+<path d="M633 543.5L637.5 548.0L646 538.0" fill="none" stroke="#34d399" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="666.0" y="539.0" font-size="14" font-weight="650" fill="#e2e8f0">Bit-exact lossless speculation</text>
+<text x="666.0" y="558.0" font-size="13" fill="#94a3b8">Greedy and T=0.7 coupled sampling</text>
+</g>
+<g class="fu" style="animation-delay:2.14s">
+<rect x="48" y="580" width="540" height="54" rx="12" fill="#0f172a" fill-opacity="0.8" stroke="#1e293b"/>
+<rect x="60" y="592.0" width="30" height="30" rx="8" fill="#60a5fa" fill-opacity="0.14"/>
+<rect x="69" y="601.0" width="12" height="12" rx="2" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M72 601.0V598.0M72 613.0V616.0M69 604.0H66M81 604.0H84" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M78 601.0V598.0M78 613.0V616.0M69 610.0H66M81 610.0H84" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="102.0" y="603.0" font-size="14" font-weight="650" fill="#e2e8f0">0 register spills · 213/213 PDL audit pass</text>
+<text x="102.0" y="622.0" font-size="13" fill="#94a3b8">Blackwell sm_120a and Ada sm_89</text>
+</g>
+<g class="fu" style="animation-delay:2.26s">
+<rect x="612" y="580" width="540" height="54" rx="12" fill="#0f172a" fill-opacity="0.8" stroke="#1e293b"/>
+<rect x="624" y="592.0" width="30" height="30" rx="8" fill="#a78bfa" fill-opacity="0.14"/>
+<path d="M636 601.0L631 607.0L636 613.0M642 601.0L647 607.0L642 613.0" fill="none" stroke="#a78bfa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="666.0" y="603.0" font-size="14" font-weight="650" fill="#e2e8f0">Drop-in OpenAI and Anthropic API</text>
+<text x="666.0" y="622.0" font-size="13" font-weight="500" fill="#a78bfa" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">siphon serve</text>
+</g>
+<g class="fu" style="animation-delay:2.50s">
+<text x="600.0" y="657.0" font-size="12" fill="#64748b" text-anchor="middle">All numbers measured on one RTX 5090 (32 GiB) with 128 GB RAM  ·  Qwen4-35B-A3B NVFP4</text>
+</g>
+</svg>

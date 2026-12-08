@@ -1,8 +1,27 @@
 # CUDA performance
 
+## Qwen4-35B-A3B NVFP4
+
+Engine benchmarks (`siphon bench`) on one RTX 5090 with 32 GiB of VRAM and 128 GB of system RAM using `--weights nvfp4 --kv fp8 --gdn-state fp16 --lm-head nvfp4` unless noted. Throughput is decode tokens per second except in the prefill rows.
+
+| Workload | Result |
+| --- | ---: |
+| Plain decode, one stream | 505.4 tok/s (1.98 ms/tok) |
+| Plain decode, 1,048,576 GPU KV positions reserved, short prompt | 503.2 tok/s (0.30 GiB VRAM free) |
+| Plain decode, 128K filled, GPU KV / host KV | 418.6 / 337.4 tok/s |
+| Adaptive MTP, 128K filled, host KV | 575.1 tok/s |
+| Adaptive MTP, novel code / unit tests / math | 928.7 / 937.2 / 1,024.9 tok/s |
+| Adaptive MTP + 3-tier prompt lookup (`w=32`), code edit / Markdown proofreading | 2,781.3 / 2,828.3 tok/s |
+| Prefill, NVFP4 TMA Stream-K, 4K / 32K / 128K | 46,335 / 40,639 / 36,004 tok/s |
+| Prefill, FP8 dense, 4K / 32K / 128K | 44,832 / 39,245 / 34,779 tok/s |
+| Plain batched decode, GPU KV, 128 streams × 4K | 6,845 tok/s aggregate (53.5 tok/s/stream) |
+| Plain batched decode, host KV, 128 streams × 16K | 4,814 tok/s aggregate (37.6 tok/s/stream) |
+
+FP8 host KV keeps the QSA index on the GPU and reads up to 21.25 MiB over PCIe per plain decode step across the ten QSA layers. It supports a planning target of 8,388,608 positions across streams with enough available host RAM. [Full Qwen4 measurements, capacity estimates, and server commands](qwen4.md).
+
 ## Supported GPUs
 
-The same kernels serve the RTX 5090 and the RTX PRO 6000 Blackwell (`sm_120a`). The RTX 4090 runs an `sm_89` build with native Ada FP8 Tensor Core prefill attention, dense GEMMs, and MoE grouped GEMMs. Decode reads the weights once per token, so it runs about as fast on the two Blackwell cards, which have the same memory bandwidth. The PRO 6000's 96 GB hold the model's full context and up to 32 speculative streams, and it prefills fastest. Headline numbers across the three cards (tok/s, fast FP8/MXFP8/NVFP4 profile with DFlash 2 where noted; default BF16 `W_o` numbers are in the sections below):
+For Inkling 2 Mini, the same kernels serve the RTX 5090 and the RTX PRO 6000 Blackwell (`sm_120a`). The RTX 4090 runs an `sm_89` build with native Ada FP8 Tensor Core prefill attention, dense GEMMs, and MoE grouped GEMMs. Decode reads the weights once per token, so it runs about as fast on the two Blackwell cards, which have the same memory bandwidth. The PRO 6000's 96 GB hold the model's full context and up to 32 speculative streams, and it prefills fastest. Headline numbers across the three cards (tok/s, fast FP8/MXFP8/NVFP4 profile with DFlash 2 where noted; default BF16 `W_o` numbers are in the sections below):
 
 | GPU | Memory & Arch | Speculative code<br>greedy · T=0.8 | Plain decode<br>ctx 0 · 32K | Prefill<br>4K · 16K | Batched steps<br>16 · 32 · 64 streams | Longest context<br>1 stream (FP8 · NVFP4) | Recipes |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
