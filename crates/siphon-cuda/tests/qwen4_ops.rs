@@ -2527,8 +2527,11 @@ fn experts_grouped_fp8_b128_and_nvfp4_match_unrolled() -> anyhow::Result<()> {
             .zip(grp_h.iter())
             .map(|(a, b)| (a.to_f32() - b.to_f32()).abs() / a.to_f32().abs().max(1.0))
             .fold(0.0f32, f32::max);
+        // `rows >= 64` dispatches to Blackwell W4A4 `mxf4nvf4` Tensor Cores (NVFP4 activation
+        // quantization, ~6-7% worst-case single-element rel diff vs W4A16 on synthetic Gaussian x).
+        let tol = if rows >= 64 { 8e-2 } else { 4e-2 };
         assert!(
-            max_rel <= 4e-2,
+            max_rel <= tol,
             "NVFP4-gate/up + FP8-down grouped vs ungrouped (rows={rows}) max rel diff {max_rel} (abs {})",
             max_abs_diff(&ref_h, &grp_h)
         );
@@ -4367,6 +4370,7 @@ fn prefill_qsa_prep_and_hc_norm_match_reference() -> anyhow::Result<()> {
     let mut xs_d = s.alloc_zeros::<u8>(hc_rows * (hc_h / 32))?;
     let mut bi_out_d = s.alloc_zeros::<bf16>(hc_rows * 4)?;
     {
+        let mut hn_v = hn_fast.slice_mut(..);
         let mut xq_v = xq_d.slice_mut(..);
         let mut xs_v = xs_d.slice_mut(..);
         ops.hc_inject_rms_norm_1p_prefill_mxfp8(
@@ -4375,7 +4379,8 @@ fn prefill_qsa_prep_and_hc_norm_match_reference() -> anyhow::Result<()> {
             &bout_d,
             &inj_w_d,
             &norm_w_d,
-            &mut hn_fast,
+            Some(&mut hn_v),
+            None,
             Some((&mut xq_v, &mut xs_v)),
             Some((&bi_w_d, &mut bi_out_d)),
             hc_rows,

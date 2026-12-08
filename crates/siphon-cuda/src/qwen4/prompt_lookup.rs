@@ -15,6 +15,13 @@
 
 use crate::qwen4::mtp_adaptive::MAX_QWEN4_DRAFT;
 
+/// Maximum draft tokens proposed by prompt lookup during a sustained copy streak
+/// (`MAX_QWEN4_VERIFY - 1 = 31`). Lookup cap ramps 3-tier `7 -> 15 -> 31` as consecutive
+/// copy rounds succeed.
+pub(crate) const MAX_QWEN4_LOOKUP_DRAFT: usize = 31;
+/// Intermediate copy-streak draft cap (tier 1) before escalating to `MAX_QWEN4_LOOKUP_DRAFT` (31).
+const MID_STREAK_LOOKUP_DRAFT: usize = 15;
+
 /// Power-of-two bucket count (`16_384 * 4 * 4 B = 256 KiB`, fits in CPU L2 cache).
 const TABLE_BUCKETS: usize = 16_384;
 /// Number of most-recent positions kept per trigram hash bucket.
@@ -65,7 +72,8 @@ pub(crate) struct PromptLookup {
     enabled: bool,
     history: Vec<u32>,
     table: Vec<[u32; BUCKET_WAYS]>,
-    copy_streak: bool,
+    /// 3-tier copy-streak ramp: `0` -> cap 7, `1` -> cap 15, `2` -> cap 31.
+    streak_level: u8,
     cooldown: u8,
     stats: PromptLookupStats,
 }
@@ -78,7 +86,7 @@ impl PromptLookup {
             enabled,
             history: Vec::with_capacity(4096),
             table: vec![[EMPTY; BUCKET_WAYS]; TABLE_BUCKETS],
-            copy_streak: false,
+            streak_level: 0,
             cooldown: 0,
             stats: PromptLookupStats::default(),
         }
@@ -100,7 +108,7 @@ impl PromptLookup {
     pub(crate) fn reset(&mut self) {
         self.history.clear();
         self.table.fill([EMPTY; BUCKET_WAYS]);
-        self.copy_streak = false;
+        self.streak_level = 0;
         self.cooldown = 0;
         self.stats = PromptLookupStats::default();
     }
@@ -138,7 +146,7 @@ impl PromptLookup {
 
     #[inline]
     fn min_ctx_with_hint(&self) -> usize {
-        if self.copy_streak {
+        if self.streak_level > 0 {
             STREAK_MIN_CTX
         } else {
             INITIAL_MIN_CTX
@@ -211,15 +219,21 @@ impl PromptLookup {
     /// Searches the 4-way trigram bucket for the strongest continuation of `root_token`,
     /// optionally disambiguated and verified by MTP's free Phase-C `T1` prediction (`t1_hint`).
     ///
-    /// Returns `Some((draft_tokens, len))` with `1 <= len <= k_max.min(MAX_QWEN4_DRAFT)`.
+    /// Returns `Some((draft_tokens, len))` with `1 <= len <= cap`, where `cap` ramps 3-tier
+    /// `7 -> 15 -> 31` (`MAX_QWEN4_LOOKUP_DRAFT`) as sustained copy streaks succeed.
     pub(crate) fn propose(
         &self,
         expected_pos: usize,
         root_token: u32,
         t1_hint: Option<u32>,
         k_max: usize,
-    ) -> Option<([u32; MAX_QWEN4_DRAFT], usize)> {
-        let cap = k_max.min(MAX_QWEN4_DRAFT);
+    ) -> Option<([u32; MAX_QWEN4_LOOKUP_DRAFT], usize)> {
+        let tier_cap = match self.streak_level {
+            0 => MAX_QWEN4_DRAFT,
+            1 => MID_STREAK_LOOKUP_DRAFT,
+            _ => MAX_QWEN4_LOOKUP_DRAFT,
+        };
+        let cap = k_max.min(tier_cap);
         if !self.enabled
             || self.cooldown > 0
             || cap < 2
@@ -269,11 +283,18 @@ impl PromptLookup {
         }
 
         let (_, p) = best?;
-        let avail = (n - 1 - p).min(cap);
-        if avail < min_avail {
+        let raw_avail = (n - 1 - p).min(cap);
+        if raw_avail < min_avail {
             return None;
         }
-        let mut out = [0u32; MAX_QWEN4_DRAFT];
+        // Snap wide partial matches (`16..31`) down to `15` so CUDA verify graphs stay focused on
+        // `{<=7, 15, 31}` without one-off capture stalls near end-of-history.
+        let avail = if raw_avail > MID_STREAK_LOOKUP_DRAFT && raw_avail < MAX_QWEN4_LOOKUP_DRAFT {
+            MID_STREAK_LOOKUP_DRAFT
+        } else {
+            raw_avail
+        };
+        let mut out = [0u32; MAX_QWEN4_LOOKUP_DRAFT];
         out[..avail].copy_from_slice(&self.history[p + 1..p + 1 + avail]);
         Some((out, avail))
     }
@@ -283,19 +304,23 @@ impl PromptLookup {
         self.stats.rounds += 1;
         self.stats.drafted += drafted;
         self.stats.accepted += accepted;
-        if accepted >= 4 || (drafted > 0 && accepted == drafted) {
-            self.copy_streak = true;
+        if (drafted >= 12 && accepted >= 10)
+            || (self.streak_level >= 2 && drafted > 0 && accepted == drafted)
+        {
+            self.streak_level = 2;
+        } else if accepted >= 4 || (drafted > 0 && accepted == drafted) {
+            self.streak_level = 1;
         } else if accepted <= 2 && drafted >= 4 {
-            self.copy_streak = false;
+            self.streak_level = 0;
             self.cooldown = MISS_COOLDOWN_ROUNDS;
         } else {
-            self.copy_streak = false;
+            self.streak_level = 0;
         }
     }
 
     /// Notes a non-lookup (MTP) round so cooldown decays and copy streak resets cleanly.
     pub(crate) fn record_mtp_round(&mut self) {
-        self.copy_streak = false;
+        self.streak_level = 0;
         self.cooldown = self.cooldown.saturating_sub(1);
     }
 }

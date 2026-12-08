@@ -63,6 +63,7 @@ READ_ONLY = {
 }
 READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     "qwen4_hc_down_fp8_rows": {"down_q", "down_s", "inject_w"},
+    "qwen4_hc_down_splitk_fp8_rows_t8": {"down_q", "inject_w"},
     "qwen4_hc_down_splitk_fp8_rows": {"down_q", "inject_w"},
     "qwen4_hc_down_splitk_fp8_rows16": {"down_q", "inject_w"},
     "qwen4_hc_down_reduce_silu": {"down_s"},
@@ -133,7 +134,9 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     # `experts_gate_up_nvfp4_decode`'s `pdl_wait() -> pdl_trigger()` launches `down_combine`.
     "qwen4_experts_down_combine_nvfp4_decode": {"down_w", "down_s", "down_s2", "topk_ids", "topk_weights"},
     "qwen4_experts_gate_up_nvfp4_dedup": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
-    "qwen4_experts_down_nvfp4_dedup": {"down_w", "down_s", "down_s2"},
+    # `dedup_meta`/`dedup_count` are written by `moe_router_dedup_256`, which completes strictly
+    # before `experts_gate_up_nvfp4_dedup`'s `pdl_wait() -> pdl_trigger()` launches `down`.
+    "qwen4_experts_down_nvfp4_dedup": {"down_w", "down_s", "down_s2", "dedup_meta", "dedup_count"},
     "qwen4_experts_gate_up_nvfp4_dedup_mma16": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
     "qwen4_experts_gate_up_nvfp4_dedup_mma32": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
     "qwen4_experts_gate_up_nvfp4_dedup_mma64": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
