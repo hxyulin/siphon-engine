@@ -966,7 +966,7 @@ impl LinearFp8 {
             k > 0 && k.is_multiple_of(GEMM_K),
             "the FP8 GEMM needs k a positive multiple of {GEMM_K}, not {k}"
         );
-        let tile = self.select_gemm_tile(family, m, n_rows, w_stride == 0);
+        let tile = self.select_gemm_tile(family, m, k, n_rows, w_stride == 0);
         let batch = GemmBatch {
             count: i32::try_from(n_rows.len())?,
             m: i32::try_from(m).context("too many rows")?,
@@ -1080,11 +1080,13 @@ impl LinearFp8 {
         &self,
         family: &'a GemmFamily,
         m: usize,
+        k: usize,
         ns: &[usize],
         allow_tma: bool,
     ) -> GemmTile<'a> {
         let n_tiles_128: usize = ns.iter().map(|&n| n.div_ceil(GEMM_TILE)).sum();
         let tiles_128 = m.div_ceil(GEMM_TILE) * n_tiles_128;
+        let k_iters = k / GEMM_K;
         if m <= GEMM_THIN_M {
             GemmTile::std(
                 &family.thin,
@@ -1103,7 +1105,10 @@ impl LinearFp8 {
             )
         } else if m > GEMM_SMALL_TILE
             && (tiles_128 >= self.sms
-                || (!cfg!(sm89) && allow_tma && tiles_128 * 4 >= self.sms * 3))
+                || (!cfg!(sm89)
+                    && allow_tma
+                    && (tiles_128 * 4 >= self.sms * 3
+                        || (tiles_128 >= 32 && tiles_128 * k_iters >= self.sms * 4))))
         {
             let sms = self.sms.max(1);
             let tiles_med = m.div_ceil(GEMM_MED_M) * n_tiles_128;
@@ -1269,13 +1274,20 @@ impl LinearFp8 {
         let m = usize::try_from(batch.m)?;
         let k = usize::try_from(batch.k)?;
         let k_iters = k / GEMM_K;
-        let num_ctas = self.sms.max(1).min(tiles).max(1);
+        let pure_streamk = tiles < self.sms && tiles >= 32 && tiles * k_iters >= self.sms * 4;
+        let num_ctas = if pure_streamk {
+            self.sms.max(1)
+        } else {
+            self.sms.max(1).min(tiles).max(1)
+        };
         let rem = tiles % num_ctas;
         let wave_eff = tiles as f64 / (tiles.div_ceil(num_ctas) * num_ctas) as f64;
         // Hybrid DP + Stream-K: run full waves with zero split overhead; Stream-K a moderate
-        // tail (`rem >= 32` -> at most ~3 helpers/owner) or last `1.x` waves when `wave_eff < 0.80`
-        // (at most 1 helper/owner, avoiding serial multi-helper reduction on tiny tails).
-        let dp_tiles = if rem == 0 {
+        // tail (`rem >= 32` -> at most ~3 helpers/owner), last `1.x` waves when `wave_eff < 0.80`,
+        // or pure Stream-K (`dp_tiles = 0`) for tall-K/narrow-N shapes (e.g. `4096x256x8192`).
+        let dp_tiles = if pure_streamk {
+            0
+        } else if rem == 0 {
             tiles
         } else if rem * k_iters >= num_ctas && rem >= 32 && rem <= num_ctas / 2 {
             tiles - rem
