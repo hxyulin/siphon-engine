@@ -4466,30 +4466,41 @@ extern "C" __global__ void qwen4_rms_norm_gated(const __nv_bfloat16* x,
     const int idx = static_cast<int>(blockIdx.x) * warps_per_cta + warp;
     if (idx >= total_heads) return;
 
-    // Preload read-only norm weight (4 BF16s/lane) before `pdl_wait()`.
+    // Preload read-only norm weight + earlier-stage `gate` (`z_in`, written by `in_proj_z` before
+    // `conv1d` and `gdn_recurrence`) and evaluate the activation (`silu`/`sigmoid`) before
+    // `pdl_wait()`, hiding both global reads and 4 `expf` calls behind the GDN recurrence.
+    const uint64_t head_base = static_cast<uint64_t>(idx) * 128;
     const uint2 wv = reinterpret_cast<const uint2*>(weight)[lane];
+    uint2 gv;
+    asm volatile("ld.global.v2.u32 {%0,%1}, [%2];"
+                 : "=r"(gv.x), "=r"(gv.y)
+                 : "l"(reinterpret_cast<const uint2*>(gate + head_base) + lane)
+                 : "memory");
+    const float g0 = bf16_lo(gv.x), g1 = bf16_hi(gv.x);
+    const float g2 = bf16_lo(gv.y), g3 = bf16_hi(gv.y);
+    const float act0 = use_sigmoid ? sigmoidf_fast(g0) : siluf(g0);
+    const float act1 = use_sigmoid ? sigmoidf_fast(g1) : siluf(g1);
+    const float act2 = use_sigmoid ? sigmoidf_fast(g2) : siluf(g2);
+    const float act3 = use_sigmoid ? sigmoidf_fast(g3) : siluf(g3);
     pdl_wait();
     pdl_trigger();
 
-    const uint64_t head_base = static_cast<uint64_t>(idx) * 128;
     const uint2 xv = reinterpret_cast<const uint2*>(x + head_base)[lane];
-    const uint2 gv = reinterpret_cast<const uint2*>(gate + head_base)[lane];
 
     const float x0 = bf16_lo(xv.x), x1 = bf16_hi(xv.x);
     const float x2 = bf16_lo(xv.y), x3 = bf16_hi(xv.y);
     const float sum_sq = warp_sum(fmaf(x3, x3, fmaf(x2, x2, fmaf(x1, x1, x0 * x0))));
     const float inv_rms = rsqrtf(sum_sq / 128.0f + eps);
 
-    auto norm_elem = [&](float xi, float wi, float gi) -> __nv_bfloat16 {
+    auto norm_elem = [&](float xi, float wi, float act) -> __nv_bfloat16 {
         const float n = bf16_to_f32(f32_to_bf16(xi * inv_rms));
         const float sc = bf16_to_f32(f32_to_bf16(wi * n));
-        const float act = use_sigmoid ? sigmoidf_fast(gi) : siluf(gi);
         return f32_to_bf16(sc * act);
     };
-    const __nv_bfloat16 o0 = norm_elem(x0, bf16_lo(wv.x), bf16_lo(gv.x));
-    const __nv_bfloat16 o1 = norm_elem(x1, bf16_hi(wv.x), bf16_hi(gv.x));
-    const __nv_bfloat16 o2 = norm_elem(x2, bf16_lo(wv.y), bf16_lo(gv.y));
-    const __nv_bfloat16 o3 = norm_elem(x3, bf16_hi(wv.y), bf16_hi(gv.y));
+    const __nv_bfloat16 o0 = norm_elem(x0, bf16_lo(wv.x), act0);
+    const __nv_bfloat16 o1 = norm_elem(x1, bf16_hi(wv.x), act1);
+    const __nv_bfloat16 o2 = norm_elem(x2, bf16_lo(wv.y), act2);
+    const __nv_bfloat16 o3 = norm_elem(x3, bf16_hi(wv.y), act3);
 
     uint2 out_v;
     out_v.x = static_cast<uint32_t>(__bfloat16_as_ushort(o0)) |
@@ -9497,6 +9508,13 @@ extern "C" __global__ void qwen4_small_bf16_k2048_rows(
     small_bf16_k2048_rows_impl<4, 1>(w0, w1, x, out0, out1, rows, n0, n1);
 }
 
+extern "C" __global__ void qwen4_small_bf16_k2048_rows_t8(
+    const __nv_bfloat16* __restrict__ w0, const __nv_bfloat16* __restrict__ w1,
+    const __nv_bfloat16* x, __nv_bfloat16* __restrict__ out0, __nv_bfloat16* __restrict__ out1,
+    int rows, int n0, int n1) {
+    small_bf16_k2048_rows_impl<8, 1>(w0, w1, x, out0, out1, rows, n0, n1);
+}
+
 extern "C" __global__ void qwen4_small_bf16_k2048_rows16(
     const __nv_bfloat16* __restrict__ w0, const __nv_bfloat16* __restrict__ w1,
     const __nv_bfloat16* x, __nv_bfloat16* __restrict__ out0, __nv_bfloat16* __restrict__ out1,
@@ -12073,16 +12091,43 @@ extern "C" __global__ void qwen4_experts_reduce_shared(
     const __nv_bfloat16* down_part, const float* topk_weights,
     const __nv_bfloat16* shared_out, const __nv_bfloat16* shared_gate,
     __nv_bfloat16* __restrict__ out, int rows, int hidden) {
-    pdl_wait();
-    pdl_trigger();
     const int r = static_cast<int>(blockIdx.x);
     if (r >= rows) return;
     const int v = static_cast<int>(blockIdx.y) * 32 + static_cast<int>(threadIdx.x);
     const int vec8 = hidden >> 3;
     if (v >= vec8) return;
 
+    // Preload `topk_weights`, `shared_gate`, and `shared_out` (all produced before `experts_down`)
+    // ahead of `pdl_wait()` using non-`.CONSTANT` global loads so PDL hides them behind `down`.
+    float4 tw_lo, tw_hi;
+    const float4* tw4 = reinterpret_cast<const float4*>(topk_weights + r * 8);
+    asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(tw_lo.x), "=f"(tw_lo.y), "=f"(tw_lo.z), "=f"(tw_lo.w)
+                 : "l"(tw4)
+                 : "memory");
+    asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(tw_hi.x), "=f"(tw_hi.y), "=f"(tw_hi.z), "=f"(tw_hi.w)
+                 : "l"(tw4 + 1)
+                 : "memory");
+    uint16_t sg_bits;
+    asm volatile("ld.global.u16 %0, [%1];"
+                 : "=h"(sg_bits)
+                 : "l"(reinterpret_cast<const uint16_t*>(shared_gate + r))
+                 : "memory");
+    uint4 sh;
+    asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(sh.x), "=r"(sh.y), "=r"(sh.z), "=r"(sh.w)
+                 : "l"(reinterpret_cast<const uint4*>(
+                           shared_out + static_cast<uint64_t>(r) * hidden) +
+                       v)
+                 : "memory");
+    const float sg = sigmoidf_fast(bf16_to_f32(__ushort_as_bfloat16(sg_bits)));
+
+    pdl_wait();
+    pdl_trigger();
+
+    const float tw[8] = {tw_lo.x, tw_lo.y, tw_lo.z, tw_lo.w, tw_hi.x, tw_hi.y, tw_hi.z, tw_hi.w};
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    const float* tw = topk_weights + r * 8;
 #pragma unroll
     for (int slot = 0; slot < 8; ++slot) {
         const float w = tw[slot];
@@ -12097,9 +12142,6 @@ extern "C" __global__ void qwen4_experts_reduce_shared(
         acc[6] = fmaf(bf16_lo(dp.w), w, acc[6]);
         acc[7] = fmaf(bf16_hi(dp.w), w, acc[7]);
     }
-    const float sg = sigmoidf_fast(bf16_to_f32(shared_gate[r]));
-    const uint4 sh = reinterpret_cast<const uint4*>(
-        shared_out + static_cast<uint64_t>(r) * hidden)[v];
     auto pack = [](float a, float b) -> uint32_t {
         const __nv_bfloat16 lo = f32_to_bf16(a);
         const __nv_bfloat16 hi = f32_to_bf16(b);
@@ -12146,6 +12188,29 @@ extern "C" __global__ void qwen4_experts_down_combine_nvfp4_rows(
         topk_weights + r * top_k, down_w, down_s, down_s2,
         shared_out + static_cast<uint64_t>(r) * hidden, shared_gate[r],
         out + static_cast<uint64_t>(r) * hidden, d, top_k, inter, hidden);
+}
+
+// Packs `verify_tokens = [root_token, draft_tokens[0..k], optional leaf_token]` and writes
+// `pos_dev[0] = start_pos` and `branch_parent_dev[0] = branch_parent` in ONE GPU kernel launch,
+// replacing 4 pageable H2D copies + 1 D2D copy between MTP draft and target verify.
+// Grid: 1, Block: 32.
+extern "C" __global__ void qwen4_pack_mtp_verify_tokens(
+    uint32_t root_token, const uint32_t* __restrict__ draft_tokens,
+    uint32_t* __restrict__ verify_tokens, int32_t* __restrict__ pos_dev,
+    int32_t* __restrict__ branch_parent_dev, int32_t start_pos, int k, int has_leaf,
+    uint32_t leaf_token, int32_t branch_parent) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        verify_tokens[0] = root_token;
+        pos_dev[0] = start_pos;
+        if (branch_parent_dev != nullptr) {
+            branch_parent_dev[0] = branch_parent;
+        }
+    } else if (tid <= k) {
+        verify_tokens[tid] = draft_tokens[tid - 1];
+    } else if (has_leaf && tid == k + 1) {
+        verify_tokens[tid] = leaf_token;
+    }
 }
 
 // Packs `verify_tokens = [root_token, draft_ids[0..k]]` and writes `pos_dev[0] = start_pos`

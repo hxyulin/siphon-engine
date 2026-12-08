@@ -67,11 +67,18 @@ const IDX_SCORE_MAX_FLOATS: usize = 1 << 20;
 /// Default chunk size for Qwen 4 prompt prefill (1024 amortizes all 256 experts in 1 load).
 pub const DEFAULT_QWEN4_CHUNK: usize = 1024;
 
-/// High-headroom prefill chunk size (2048 fills `kTileT = 64` per NVFP4 expert tile on 32 GiB GPUs).
+/// High-headroom prefill chunk size (2048 fills `kTileT = 64` per NVFP4 expert tile on 24–32 GiB GPUs).
 const HIGH_HEADROOM_QWEN4_CHUNK: usize = 2048;
+
+/// Ultra-headroom prefill chunk size (4096 halves MoE NVFP4 expert weight reloads across long
+/// prompts while `hc_up+hc_mix` and GDN sub-chunk at 2048 to stay inside Blackwell's 96 MiB L2).
+const ULTRA_HEADROOM_QWEN4_CHUNK: usize = 4096;
 
 /// Minimum free VRAM (after KV cache allocation) required to auto-select [`HIGH_HEADROOM_QWEN4_CHUNK`].
 const HIGH_HEADROOM_MIN_FREE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Minimum free VRAM (after KV cache allocation) required to auto-select [`ULTRA_HEADROOM_QWEN4_CHUNK`].
+const ULTRA_HEADROOM_MIN_FREE_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 /// Maximum target tokens verified in one speculative round (`MAX_QWEN4_DFLASH2_DRAFT + 1 = 8`,
 /// covering both bundled MTP up to `K = 7` and 7-step DFlash 2).
@@ -1609,7 +1616,7 @@ impl Scratch {
             },
             gdn_chunk: GdnChunkScratch::new(
                 stream,
-                max_chunk,
+                max_chunk.min(HIGH_HEADROOM_QWEN4_CHUNK),
                 cfg.linear_num_key_heads,
                 cfg.linear_num_value_heads,
             )?,
@@ -2915,13 +2922,10 @@ impl Qwen4Model {
         // (>= 2 GiB free after KV cache allocation, e.g., RTX 5090 32 GiB even at 512K), raise
         // prefill chunk size to 2048 so grouped NVFP4 experts hit full `kTileT = 64` tiles
         // (`2048 * 8 / 256 = 64` tokens/expert) and halve MoE/dense weight reloads across long prompts.
-        let default_chunk = if gpu
-            .memory()
-            .is_ok_and(|m| m.free >= HIGH_HEADROOM_MIN_FREE_BYTES)
-        {
-            HIGH_HEADROOM_QWEN4_CHUNK
-        } else {
-            DEFAULT_QWEN4_CHUNK
+        let default_chunk = match gpu.memory() {
+            Ok(m) if m.free >= ULTRA_HEADROOM_MIN_FREE_BYTES => ULTRA_HEADROOM_QWEN4_CHUNK,
+            Ok(m) if m.free >= HIGH_HEADROOM_MIN_FREE_BYTES => HIGH_HEADROOM_QWEN4_CHUNK,
+            _ => DEFAULT_QWEN4_CHUNK,
         };
         let requested_chunk = std::env::var("SIPHON_QWEN4_CHUNK")
             .ok()
@@ -4409,21 +4413,24 @@ impl Qwen4Model {
         };
 
         let w = drafted + 1 + usize::from(leaf_branch.is_some());
-        if !used_lookup && (is_greedy || use_fused_sampled) {
-            {
-                let mut tok0 = self.scratch.token_ids.slice_mut(..1);
-                self.stream.memcpy_htod(&[root_token], &mut tok0)?;
-            }
-            if let Some(mtp) = &self.mtp {
-                self.stream.memcpy_dtod(
-                    &mtp.draft_tokens_dev.slice(..drafted),
-                    &mut self.scratch.token_ids.slice_mut(1..=drafted),
-                )?;
-            }
-            if let Some((_, leaf_tok)) = leaf_branch {
-                let mut leaf_slot = self.scratch.token_ids.slice_mut(w - 1..w);
-                self.stream.memcpy_htod(&[leaf_tok], &mut leaf_slot)?;
-            }
+        let bp_idx = leaf_branch.map_or(w - 2, |(bp, _)| bp);
+        if !used_lookup
+            && (is_greedy || use_fused_sampled)
+            && let Some(mtp) = &self.mtp
+        {
+            let bp_dev = self.verify.as_mut().map(|v| &mut v.branch_parent_dev);
+            self.ops.pack_mtp_verify_tokens(
+                &self.stream,
+                root_token,
+                &mtp.draft_tokens_dev,
+                &mut self.scratch.token_ids,
+                &mut self.scratch.pos_dev,
+                bp_dev,
+                old_pos,
+                drafted,
+                leaf_branch.map(|(_, tok)| tok),
+                bp_idx,
+            )?;
         } else {
             let mut verify_tokens_init = [0u32; MAX_QWEN4_VERIFY];
             verify_tokens_init[0] = root_token;
@@ -4434,14 +4441,14 @@ impl Qwen4Model {
             let mut tok_view = self.scratch.token_ids.slice_mut(..w);
             self.stream
                 .memcpy_htod(&verify_tokens_init[..w], &mut tok_view)?;
-        }
-        let pos_i32 = i32::try_from(old_pos)?;
-        self.stream
-            .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
-        let bp_i32 = i32::try_from(leaf_branch.map_or(w - 2, |(bp, _)| bp))?;
-        if let Some(verify) = &mut self.verify {
+            let pos_i32 = i32::try_from(old_pos)?;
             self.stream
-                .memcpy_htod(&[bp_i32], &mut verify.branch_parent_dev)?;
+                .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
+            let bp_i32 = i32::try_from(bp_idx)?;
+            if let Some(verify) = &mut self.verify {
+                self.stream
+                    .memcpy_htod(&[bp_i32], &mut verify.branch_parent_dev)?;
+            }
         }
 
         let sparse_verify = (old_pos + w) > self.config.indexer_budget;
@@ -7128,27 +7135,37 @@ impl Qwen4Model {
             }
         }
 
-        {
-            let down_in = scratch.hc_down.slice(..rows * lr);
-            let mut up_out = scratch.hc_up.slice_mut(..rows * hc_h);
-            linear.run(
+        // Sub-chunk `input_mix_up` + `hc_mix` at 2048 rows when prefilling 4096-row chunks so
+        // `hc_up` (32 MiB) + `hyper_normed` (32 MiB) stay inside Blackwell's 96 MiB L2 instead
+        // of spilling 128 MiB to DRAM, while `input_mix_down` keeps full-chunk grid width.
+        let hc_sub = if rows > HIGH_HEADROOM_QWEN4_CHUNK {
+            HIGH_HEADROOM_QWEN4_CHUNK
+        } else {
+            rows
+        };
+        for r0 in (0..rows).step_by(hc_sub) {
+            let sub = (rows - r0).min(hc_sub);
+            {
+                let down_in = scratch.hc_down.slice(r0 * lr..(r0 + sub) * lr);
+                let mut up_out = scratch.hc_up.slice_mut(..sub * hc_h);
+                linear.run(
+                    stream,
+                    ops,
+                    &mut [DenseProj::new(&hc.input_mix_up, &down_in, &mut up_out)],
+                    sub,
+                    fp8_scratch,
+                )?;
+            }
+            ops.hc_mix(
                 stream,
-                ops,
-                &mut [DenseProj::new(&hc.input_mix_up, &down_in, &mut up_out)],
-                rows,
-                fp8_scratch,
+                &scratch.hc_up.slice(..sub * hc_h),
+                &scratch.hyper_normed.slice(r0 * hc_h..(r0 + sub) * hc_h),
+                &mut scratch.mixed.slice_mut(r0 * h..(r0 + sub) * h),
+                sub,
+                h,
+                cfg.hc_count,
             )?;
         }
-
-        ops.hc_mix(
-            stream,
-            &scratch.hc_up.slice(..rows * hc_h),
-            &scratch.hyper_normed.slice(..rows * hc_h),
-            &mut scratch.mixed.slice_mut(..rows * h),
-            rows,
-            h,
-            cfg.hc_count,
-        )?;
         Ok(())
     }
 
@@ -8697,47 +8714,67 @@ impl Qwen4Model {
                             &mut self.fp8_scratch,
                         )?;
                     } else {
-                        self.ops.gdn_conv1d_silu(
-                            &self.stream,
-                            &self.scratch.qkv.slice(..rows * conv_dim),
-                            &gdn.conv1d,
-                            &mut st.conv,
-                            &mut self.scratch.conv_qkv.slice_mut(..rows * conv_dim),
-                            rows,
-                            conv_dim,
-                        )?;
-                        if gdn_ab_forked {
-                            self.stream.wait(&self.join_event)?;
-                        }
-                        if rows >= 64 {
-                            st.recurrent.prefill_chunk64(
-                                &self.ops,
-                                &self.stream,
-                                &self.scratch.conv_qkv.slice(..rows * conv_dim),
-                                &self.scratch.b_in.slice(..rows * nv),
-                                &self.scratch.a_in.slice(..rows * nv),
-                                &gdn.a_log,
-                                &gdn.dt_bias,
-                                &mut self.scratch.core_or_gate.slice_mut(..rows * v_dim),
-                                &mut self.scratch.gdn_chunk,
-                                rows,
-                                cfg.linear_num_key_heads,
-                                nv,
-                            )?;
+                        // Sub-chunk `conv1d + gdn_chunk64` at 2048 rows when prefilling 4096-row
+                        // chunks so `conv_qkv` (32 MiB) and GDN chunk intermediates (~48 MiB)
+                        // remain L2-resident; `2048 % 64 == 0` preserves exact chunk-64 boundaries
+                        // and sequential `conv`/`recurrent` state carry.
+                        let gdn_sub = if rows > HIGH_HEADROOM_QWEN4_CHUNK {
+                            HIGH_HEADROOM_QWEN4_CHUNK
                         } else {
-                            st.recurrent.recurrence(
-                                &self.ops,
+                            rows
+                        };
+                        let mut waited_ab = false;
+                        for r0 in (0..rows).step_by(gdn_sub) {
+                            let sub = (rows - r0).min(gdn_sub);
+                            self.ops.gdn_conv1d_silu(
                                 &self.stream,
-                                &self.scratch.conv_qkv.slice(..rows * conv_dim),
-                                &self.scratch.b_in.slice(..rows * nv),
-                                &self.scratch.a_in.slice(..rows * nv),
-                                &gdn.a_log,
-                                &gdn.dt_bias,
-                                &mut self.scratch.core_or_gate.slice_mut(..rows * v_dim),
-                                rows,
-                                cfg.linear_num_key_heads,
-                                nv,
+                                &self.scratch.qkv.slice(r0 * conv_dim..(r0 + sub) * conv_dim),
+                                &gdn.conv1d,
+                                &mut st.conv,
+                                &mut self.scratch.conv_qkv.slice_mut(..sub * conv_dim),
+                                sub,
+                                conv_dim,
                             )?;
+                            if gdn_ab_forked && !waited_ab {
+                                self.stream.wait(&self.join_event)?;
+                                waited_ab = true;
+                            }
+                            if sub >= 64 {
+                                st.recurrent.prefill_chunk64(
+                                    &self.ops,
+                                    &self.stream,
+                                    &self.scratch.conv_qkv.slice(..sub * conv_dim),
+                                    &self.scratch.b_in.slice(r0 * nv..(r0 + sub) * nv),
+                                    &self.scratch.a_in.slice(r0 * nv..(r0 + sub) * nv),
+                                    &gdn.a_log,
+                                    &gdn.dt_bias,
+                                    &mut self
+                                        .scratch
+                                        .core_or_gate
+                                        .slice_mut(r0 * v_dim..(r0 + sub) * v_dim),
+                                    &mut self.scratch.gdn_chunk,
+                                    sub,
+                                    cfg.linear_num_key_heads,
+                                    nv,
+                                )?;
+                            } else {
+                                st.recurrent.recurrence(
+                                    &self.ops,
+                                    &self.stream,
+                                    &self.scratch.conv_qkv.slice(..sub * conv_dim),
+                                    &self.scratch.b_in.slice(r0 * nv..(r0 + sub) * nv),
+                                    &self.scratch.a_in.slice(r0 * nv..(r0 + sub) * nv),
+                                    &gdn.a_log,
+                                    &gdn.dt_bias,
+                                    &mut self
+                                        .scratch
+                                        .core_or_gate
+                                        .slice_mut(r0 * v_dim..(r0 + sub) * v_dim),
+                                    sub,
+                                    cfg.linear_num_key_heads,
+                                    nv,
+                                )?;
+                            }
                         }
                         if !cfg!(sm89)
                             && rows > 32

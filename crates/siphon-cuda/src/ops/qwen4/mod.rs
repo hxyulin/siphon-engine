@@ -346,6 +346,7 @@ pub struct Qwen4Ops {
     moe_router_gemv_top8_bf16: CudaFunction,
     moe_router_dedup_256: CudaFunction,
     small_bf16_k2048_rows: CudaFunction,
+    small_bf16_k2048_rows_t8: CudaFunction,
     small_bf16_k2048_rows16: CudaFunction,
     shared_gate_up_swiglu_fp8_rows: CudaFunction,
     shared_gate_up_swiglu_fp8_rows16: CudaFunction,
@@ -384,6 +385,7 @@ pub struct Qwen4Ops {
     experts_gate_up_rows: CudaFunction,
     experts_down_combine_rows: CudaFunction,
     pack_verify_tokens: CudaFunction,
+    pack_mtp_verify_tokens: CudaFunction,
     pack_dmtp_verify_tokens: CudaFunction,
     experts_gate_up_bf16_decode: CudaFunction,
     experts_down_combine_bf16_decode: CudaFunction,
@@ -596,6 +598,7 @@ impl Qwen4Ops {
             moe_router_gemv_top8_bf16: get("qwen4_moe_router_gemv_top8_bf16")?,
             moe_router_dedup_256: get("qwen4_moe_router_dedup_256")?,
             small_bf16_k2048_rows: get("qwen4_small_bf16_k2048_rows")?,
+            small_bf16_k2048_rows_t8: get("qwen4_small_bf16_k2048_rows_t8")?,
             small_bf16_k2048_rows16: get("qwen4_small_bf16_k2048_rows16")?,
             shared_gate_up_swiglu_fp8_rows: get("qwen4_shared_gate_up_swiglu_fp8_rows")?,
             shared_gate_up_swiglu_fp8_rows16: get("qwen4_shared_gate_up_swiglu_fp8_rows16")?,
@@ -634,6 +637,7 @@ impl Qwen4Ops {
             experts_gate_up_rows: get("qwen4_experts_gate_up_nvfp4_rows")?,
             experts_down_combine_rows: get("qwen4_experts_down_combine_nvfp4_rows")?,
             pack_verify_tokens: get("qwen4_pack_verify_tokens")?,
+            pack_mtp_verify_tokens: get("qwen4_pack_mtp_verify_tokens")?,
             pack_dmtp_verify_tokens: get("qwen4_pack_dmtp_verify_tokens")?,
             experts_gate_up_bf16_decode: get("qwen4_experts_gate_up_bf16_decode")?,
             experts_down_combine_bf16_decode: get("qwen4_experts_down_combine_bf16_decode")?,
@@ -3741,17 +3745,66 @@ impl Qwen4Ops {
             .ptr_mut(&mut out, stream)
             .i32(rows_i)
             .i32(hidden_i);
-        // SAFETY: buffer shapes validated above; no pre-wait global loads.
-        unsafe {
-            gu_args.launch_pdl(stream, gu_fn, gu_cfg)?;
-            dn_args.launch_pdl(stream, dn_fn, dn_cfg)?;
-        }
+        // Wait for forked `shared_out` BEFORE `experts_gate_up` (shared expert finishes ~4 us
+        // ahead of `moe_router_dedup`) so `gate_up -> down -> reduce_shared` forms an unbroken
+        // 3-kernel PDL chain and `reduce_shared` preloads `shared_out`/`topk_weights` behind `down`.
         if let Some(ev) = shared_ready {
             stream.wait(ev)?;
         }
-        // SAFETY: `shared_out` is visible after optional `stream.wait(ev)`.
+        // SAFETY: buffer shapes validated above; `shared_out` is visible after `stream.wait(ev)`.
         unsafe {
+            gu_args.launch_pdl(stream, gu_fn, gu_cfg)?;
+            dn_args.launch_pdl(stream, dn_fn, dn_cfg)?;
             red_args.launch_pdl(stream, &self.experts_reduce_shared, red_cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Packs `verify_tokens = [root_token, draft_tokens[0..k], optional leaf_token]` and writes
+    /// `pos_dev[0] = start_pos` and `branch_parent_dev[0] = branch_parent` in a single GPU launch.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the qwen4_pack_mtp_verify_tokens CUDA kernel signature"
+    )]
+    pub fn pack_mtp_verify_tokens(
+        &self,
+        stream: &Arc<CudaStream>,
+        root_token: u32,
+        draft_tokens: &CudaSlice<u32>,
+        verify_tokens: &mut CudaSlice<u32>,
+        pos_dev: &mut CudaSlice<i32>,
+        branch_parent_dev: Option<&mut CudaSlice<i32>>,
+        start_pos: usize,
+        k: usize,
+        leaf_token: Option<u32>,
+        branch_parent: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(k <= 30, "pack_mtp_verify_tokens supports k <= 30, got {k}");
+        let start_pos_i = i32::try_from(start_pos)?;
+        let k_i = i32::try_from(k)?;
+        let has_leaf_i = i32::from(leaf_token.is_some());
+        let leaf_tok = leaf_token.unwrap_or(0u32);
+        let bp_i = i32::try_from(branch_parent)?;
+        let bp_ptr = branch_parent_dev.map_or(0u64, |b| b.device_ptr_mut(stream).0);
+        // SAFETY: `verify_tokens` holds `>= k + 1 + has_leaf` elems, `draft_tokens >= k`, `pos_dev >= 1`.
+        unsafe {
+            stream
+                .launch_builder(&self.pack_mtp_verify_tokens)
+                .arg(&root_token)
+                .arg(draft_tokens)
+                .arg(verify_tokens)
+                .arg(pos_dev)
+                .arg(&bp_ptr)
+                .arg(&start_pos_i)
+                .arg(&k_i)
+                .arg(&has_leaf_i)
+                .arg(&leaf_tok)
+                .arg(&bp_i)
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
         }
         Ok(())
     }
@@ -5673,7 +5726,11 @@ impl Qwen4Ops {
         ensure!(w0.len() >= n0 * 2048 && w1.len() >= n1 * 2048 && x.len() >= rows * 2048);
         ensure!(out0.len() >= rows * n0 && out1.len() >= rows * n1);
         let (func, tile_rows, row_tiles) = if rows <= 8 {
-            (&self.small_bf16_k2048_rows, 4usize, 1u32)
+            if n0 + n1 > 128 {
+                (&self.small_bf16_k2048_rows_t8, 8usize, 1u32)
+            } else {
+                (&self.small_bf16_k2048_rows, 4usize, 1u32)
+            }
         } else {
             (
                 &self.small_bf16_k2048_rows16,
