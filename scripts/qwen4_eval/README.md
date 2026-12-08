@@ -9,7 +9,7 @@ custom 32 GB-VRAM-friendly mixed-precision quantizations in Siphon.
 | Script | Purpose |
 |---|---|
 | `prepare_corpora.py` | Generates 4 deterministic tokenized corpora (`wikitext2.json`, `code.json`, `math_reasoning.json`, `long_ctx_4k.json`) + `manifest.json` using Qwen 4's exact tokenizer (`tokenizer-compat/tokenizer.json`). |
-| `run_quant_suite.py` | Orchestrates `target/release/qwen4` across BF16 (reference F32 log-probs), official FP8, RadixArk NVFP4, `--fp8-dense`, and optional `--extra-model` quants; cleans up per-corpus temp `.bin` files (<4 GiB peak temp disk); benchmarks plain & MTP (`K=2`) throughput; writes `summary.json` and `summary.md`. |
+| `run_quant_suite.py` | Orchestrates `target/release/siphon bench` across BF16 (reference F32 log-probs), official FP8, RadixArk NVFP4, `--fp8-dense`, and optional `--extra-model` quants; cleans up per-corpus temp `.bin` files (<4 GiB peak temp disk); benchmarks plain & MTP (`K=2`) throughput; writes `summary.json` and `summary.md`. |
 | `quantize_qwen4_custom.py` | Produces custom 32 GB-friendly W4A16 NVFP4 or mixed FP8+NVFP4 checkpoints from BF16 `Qwen/Qwen4-35B-A3B` via NVIDIA ModelOpt (`>=0.48`) or direct streaming GPU MSE-optimal quantization. |
 
 ---
@@ -32,11 +32,11 @@ Outputs (each a JSON array of `u32` token IDs compatible with `qwen4 --tokens-fi
 
 ## 2. Run Quantization Quality & Throughput Suite
 
-Build Siphon's `qwen4` binary on the Linux GPU host (`pixi run cargo build --release -p siphon-cuda --bin qwen4`), then run:
+Build Siphon's `siphon` binary on the Linux GPU host (`pixi run cargo build --release -p siphon-cli --bin siphon`), then run:
 
 ```bash
 python3 scripts/qwen4_eval/run_quant_suite.py \
-  --qwen4-bin target/release/qwen4 \
+  --siphon-bin target/release/siphon \
   --corpora-dir /tmp/qwen4_corpora \
   --out-dir /tmp/qwen4_eval_results \
   --bf16-dir /models/Qwen4-35B-A3B \

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Orchestrate Qwen4-35B-A3B quantization quality & throughput benchmarks via Siphon.
 
-Evaluates Siphon's `target/release/qwen4` binary across:
+Evaluates Siphon's `target/release/siphon bench` subcommand across:
   1. `bf16`            - Qwen/Qwen4-35B-A3B (reference; writes F32 log-probs via --save-ref-logprobs)
   2. `fp8_official`    - Qwen/Qwen4-35B-A3B-FP8 (--compare-ref-logprobs)
   3. `nvfp4_bf16dense` - RadixArk/Qwen4-35B-A3B-NVFP4 (default BF16 dense + W4A16 NVFP4 experts)
@@ -102,7 +102,7 @@ class BenchMetrics:
 
 _FLOAT = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
 
-# Exact patterns from crates/siphon-cuda/src/bin/qwen4.rs:
+# Exact patterns from crates/siphon-cli/src/bench.rs:
 _RE_VRAM = re.compile(
     r"VRAM\s+free\s+" + _FLOAT + r"/" + _FLOAT + r"\s+GiB\s+\(pool\s+used\s+" + _FLOAT + r"\s+GiB\)"
 )
@@ -770,7 +770,7 @@ def prepare_bench_prompt(
     if chosen_path is not None:
         ids = json.loads(chosen_path.read_text(encoding="utf-8"))[:prompt_tokens]
     else:
-        # Fallback Qwen 4 default prompt from crates/siphon-cuda/src/bin/qwen4.rs.
+        # Fallback Qwen 4 default prompt from crates/siphon-cli/src/bench.rs.
         ids = [248045, 846, 198, 3838, 374, 220, 17, 488, 220, 17, 30, 248046, 198, 248045, 74455, 198, 248068]
 
     prompt_path = out_dir / "bench_prompt.json"
@@ -808,7 +808,7 @@ def run_throughput_benchmarks(
         bm = BenchMetrics(model=m.label)
 
         # 1. Plain decode run.
-        plain_cmd = [str(args.qwen4_bin), str(m.path)]
+        plain_cmd = [str(args.qwen4_bin), "bench", str(m.path)]
         if m.fp8_dense:
             plain_cmd.append("--fp8-dense")
         plain_cmd.extend(
@@ -841,7 +841,7 @@ def run_throughput_benchmarks(
         bm.plain_ms_tok = p.get("plain_ms_tok")
 
         # 2. MTP speculative decode run (gracefully skips if checkpoint lacks bundled MTP weights).
-        mtp_cmd = [str(args.qwen4_bin), str(m.path)]
+        mtp_cmd = [str(args.qwen4_bin), "bench", str(m.path)]
         if m.fp8_dense:
             mtp_cmd.append("--fp8-dense")
         mtp_cmd.extend(
@@ -946,10 +946,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Run Qwen4-35B-A3B quantization quality (PPL/KL/JSD) & throughput suite."
     )
     parser.add_argument(
+        "--siphon-bin",
         "--qwen4-bin",
+        dest="qwen4_bin",
         type=Path,
-        default=Path("target/release/qwen4"),
-        help="Path to Siphon's compiled `qwen4` binary.",
+        default=Path("target/release/siphon"),
+        help="Path to Siphon's compiled `siphon` binary (invoked with `bench`).",
     )
     parser.add_argument(
         "--corpora-dir",
@@ -1075,7 +1077,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run and not args.qwen4_bin.is_file():
         print(
             f"Siphon binary not found at {args.qwen4_bin}. Build it first with:\n"
-            "  pixi run cargo build --release -p siphon-cuda --bin qwen4",
+            "  pixi run cargo build --release -p siphon-cli --bin siphon",
             file=sys.stderr,
         )
         return 2
@@ -1135,7 +1137,7 @@ def main(argv: list[str] | None = None) -> int:
 
             try:
                 # 1a. Run BF16 reference model to produce exact F32 log-probs.
-                ref_cmd = [str(args.qwen4_bin), str(ref_model.path)]
+                ref_cmd = [str(args.qwen4_bin), "bench", str(ref_model.path)]
                 if ref_model.fp8_dense:
                     ref_cmd.append("--fp8-dense")
                 ref_cmd.extend(
@@ -1201,7 +1203,7 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"[skip/resume] {corpus_name} / {m.label}", flush=True)
                         continue
 
-                    cand_cmd = [str(args.qwen4_bin), str(m.path)]
+                    cand_cmd = [str(args.qwen4_bin), "bench", str(m.path)]
                     if m.fp8_dense:
                         cand_cmd.append("--fp8-dense")
                     cand_cmd.extend(

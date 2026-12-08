@@ -33,7 +33,9 @@ use ratatui::{
 use siphon::{
     Checkpoint, KvFormat, ModelConfig, Qwen4Config, TransformerConfig, VisionFormat, WeightFormat,
     memory::{self, VisionInputs},
-    models::qwen4::{DEFAULT_GDN_STATE_ELEM_BYTES, Qwen4CapacityPlan, Qwen4PlanInputs},
+    models::qwen4::{
+        MAX_QWEN4_STREAMS, Qwen4CapacityPlan, Qwen4PlanInputs, available_host_ram_bytes,
+    },
 };
 
 use crate::plan::{
@@ -56,12 +58,21 @@ struct Args {
     /// Plan for an external DFlash drafter alongside the bundled draft.
     #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
     drafter: Option<PathBuf>,
-    /// Set the dense weight format (fp8 or bf16).
-    #[arg(long, value_name = "FORMAT", default_value_t = WeightFormat::Fp8)]
-    weights: WeightFormat,
-    /// Set the KV cache format (fp8, bf16, nvfp4, nvfp4-all, nvfp4-g32, nvfp4-g32-all, mixed).
-    #[arg(long, value_name = "FORMAT", default_value_t = KvFormat::Fp8)]
-    kv: KvFormat,
+    /// Set the dense weight format (fp8, bf16, or Qwen 4 nvfp4 / nvfp4-all).
+    #[arg(long, value_name = "FORMAT", default_value = "fp8",
+          value_parser = ["fp8", "bf16", "nvfp4", "nvfp4-all"])]
+    weights: String,
+    /// Set the KV cache format (fp8, fp8-host, bf16, nvfp4, nvfp4-all, nvfp4-g32, nvfp4-g32-all, mixed).
+    #[arg(long, value_name = "FORMAT", default_value = "fp8",
+          value_parser = ["fp8", "fp8-host", "bf16", "nvfp4", "nvfp4-all", "nvfp4-g32", "nvfp4-g32-all", "mixed"])]
+    kv: String,
+    /// Set the Qwen 4 GDN recurrent state precision (fp16, bf16, or f32).
+    #[arg(long, value_name = "FORMAT", default_value = "fp16",
+          value_parser = ["fp16", "bf16", "f32"])]
+    gdn_state: String,
+    /// Exclude bundled MTP draft state when planning Qwen 4 capacity.
+    #[arg(long)]
+    no_mtp: bool,
     /// Cap GPU memory use, including the CUDA context.
     #[arg(long, value_name = "GIB", value_parser = gib_bytes::<false>, allow_negative_numbers = true)]
     memory: Option<usize>,
@@ -104,7 +115,7 @@ struct Args {
     context: Option<usize>,
     /// Plan for this many concurrent streams sharing the KV cache pool.
     #[arg(long, value_name = "COUNT", default_value_t = 1,
-          value_parser = RangedU64ValueParser::<usize>::new().range(1..=memory::BATCH_ROWS as u64))]
+          value_parser = RangedU64ValueParser::<usize>::new().range(1..=MAX_QWEN4_STREAMS as u64))]
     streams: usize,
     /// Include the vision tower and its buffers.
     #[arg(long)]
@@ -134,13 +145,22 @@ impl Args {
         } else {
             None
         };
+        let weights: WeightFormat = self.weights.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "--weights {} is only supported for Qwen 4 checkpoints",
+                self.weights
+            )
+        })?;
+        let kv: KvFormat = self.kv.parse().map_err(|_| {
+            anyhow::anyhow!("--kv {} is only supported for Qwen 4 checkpoints", self.kv)
+        })?;
         App::new(
             &self.model,
             self.drafter.as_deref(),
             device,
             &Settings {
-                weights: self.weights,
-                kv: self.kv,
+                weights,
+                kv,
                 limit: self.memory,
                 margin: self.margin.unwrap_or(memory::DEFAULT_MARGIN),
                 prefill_chunk: self.prefill_chunk,
@@ -267,7 +287,8 @@ fn print_arch_summary(args: &Args, model_config: &ModelConfig) -> anyhow::Result
 
     match model_config {
         ModelConfig::Qwen4Moe(cfg) => {
-            write_qwen4_plan_summary(&mut out, args, cfg, gpu_ckpt_bytes, budget)?;
+            let planned_gpu_bytes = estimate_qwen4_gpu_weight_bytes(&checkpoint, args);
+            write_qwen4_plan_summary(&mut out, args, cfg, planned_gpu_bytes, budget)?;
         }
         ModelConfig::Transformer(_, cfg) => {
             write_transformer_plan_summary(&mut out, args, cfg, gpu_ckpt_bytes, budget)?;
@@ -275,6 +296,62 @@ fn print_arch_summary(args: &Args, model_config: &ModelConfig) -> anyhow::Result
         ModelConfig::Inkling2(_) | ModelConfig::Other(_) => {}
     }
     Ok(())
+}
+
+fn estimate_qwen4_gpu_weight_bytes(checkpoint: &Checkpoint, args: &Args) -> usize {
+    let use_nvfp4 = matches!(args.weights.as_str(), "nvfp4" | "nvfp4-all");
+    let use_nvfp4_all = args.weights == "nvfp4-all";
+    let use_fp8 = args.weights == "fp8";
+    let lm_head = args.lm_head.unwrap_or(if use_nvfp4 {
+        siphon::LmHeadFormat::Nvfp4
+    } else if use_fp8 {
+        siphon::LmHeadFormat::Fp8
+    } else {
+        siphon::LmHeadFormat::Bf16
+    });
+    let mut total = 0usize;
+    for (name, tensor) in checkpoint.tensors() {
+        if name.contains("embed_tokens")
+            || name.contains("ngram_embedding")
+            || name.contains("visual.")
+        {
+            continue;
+        }
+        if args.no_mtp && name.starts_with("mtp.") {
+            continue;
+        }
+        let raw = tensor.byte_len();
+        let is_bf16 = tensor.dtype.bitsize() == 16;
+        let scaled = if is_bf16 && name.ends_with("lm_head.weight") {
+            match lm_head {
+                siphon::LmHeadFormat::Nvfp4 => raw.saturating_mul(9) / 32,
+                siphon::LmHeadFormat::Fp8 => raw / 2,
+                siphon::LmHeadFormat::Bf16 => raw,
+            }
+        } else if is_bf16
+            && tensor.shape.len() == 2
+            && tensor.shape[0] >= 256
+            && tensor.shape[1] >= 256
+            && !name.ends_with(".mlp.gate.weight")
+            && !name.contains("shared_expert_gate")
+            && !name.contains("block_inject")
+            && !name.contains("in_proj_a")
+            && !name.contains("in_proj_b")
+        {
+            let is_hc_or_mtp = name.contains("input_mix_") || name.starts_with("mtp.");
+            if use_nvfp4_all || (use_nvfp4 && !is_hc_or_mtp) {
+                raw.saturating_mul(9) / 32
+            } else if use_fp8 || use_nvfp4 {
+                raw / 2
+            } else {
+                raw
+            }
+        } else {
+            raw
+        };
+        total = total.saturating_add(scaled);
+    }
+    total
 }
 
 #[expect(
@@ -288,14 +365,34 @@ fn write_qwen4_plan_summary(
     gpu_ckpt_bytes: usize,
     budget: usize,
 ) -> io::Result<()> {
-    let kv_elem_bytes = usize::from(args.kv == KvFormat::Bf16) + 1;
-    let kv_per_layer = Qwen4CapacityPlan::approx_kv_bytes_per_pos_per_layer(cfg, kv_elem_bytes);
-    let scratch_reserve = if args.drafter.is_some() {
+    let is_host_kv = args.kv == "fp8-host";
+    let kv_elem_bytes = usize::from(args.kv == "bf16") + 1;
+    let kv_vram_per_layer = if is_host_kv {
+        // Offloaded FP8 KV keeps only the 256 B/pos compressed indexer keys on GPU.
+        256
+    } else {
+        Qwen4CapacityPlan::approx_kv_bytes_per_pos_per_layer(cfg, kv_elem_bytes)
+    };
+    let kv_host_per_layer = if is_host_kv {
+        // 2 KV heads * head_dim * 2 (K+V) * 1 B + per-32 BF16 group scales.
+        2 * cfg.num_key_value_heads * cfg.head_dim
+            + 2 * cfg.num_key_value_heads * (cfg.head_dim / 32) * 2
+    } else {
+        0
+    };
+    let gdn_state_elem_bytes = if args.gdn_state == "f32" { 4 } else { 2 };
+    let has_mtp = !args.no_mtp && cfg.mtp_num_hidden_layers > 0 && args.drafter.is_none();
+    let scratch_reserve = if has_mtp || args.drafter.is_some() {
         640usize << 20
     } else {
         256usize << 20
     };
-    let plan = Qwen4CapacityPlan::estimate(
+    let host_ram_budget = if is_host_kv {
+        available_host_ram_bytes().map(Qwen4CapacityPlan::default_host_kv_budget)
+    } else {
+        None
+    };
+    let plan = Qwen4CapacityPlan::estimate_with_host_budget(
         cfg,
         &Qwen4PlanInputs {
             available_vram: budget.saturating_sub(gpu_ckpt_bytes),
@@ -303,21 +400,43 @@ fn write_qwen4_plan_summary(
             scratch_reserve,
             requested_streams: args.streams,
             requested_capacity: args.context,
-            has_mtp: cfg.mtp_num_hidden_layers > 0 && args.drafter.is_none(),
-            kv_vram_bytes_per_pos_per_layer: kv_per_layer,
+            has_mtp,
+            kv_vram_bytes_per_pos_per_layer: kv_vram_per_layer,
             default_cap_limit: cfg.max_position_embeddings,
-            gdn_state_elem_bytes: DEFAULT_GDN_STATE_ELEM_BYTES,
+            gdn_state_elem_bytes,
         },
+        kv_host_per_layer,
+        host_ram_budget,
     );
-    writeln!(
-        out,
-        "qwen4 estimate (streams={}, kv={}, fp16 GDN state): fixed state {} MiB/slot | QSA KV {:.1} KiB/pos/slot | est. max context: {} tokens",
-        plan.streams,
-        args.kv,
-        plan.fixed_per_slot >> 20,
-        (plan.qsa_bytes_per_pos as f64) / 1024.0,
-        plan.capacity,
-    )
+    if plan.total_host_kv_bytes > 0 {
+        writeln!(
+            out,
+            "qwen4 estimate (weights={}, streams={}, kv={}, gdn={}): est. weights {} GiB | fixed state {} MiB/slot | QSA VRAM {:.1} KiB/pos/slot | pinned host KV {} GiB ({} MiB/slot) | est. max context: {} tokens",
+            args.weights,
+            plan.streams,
+            args.kv,
+            args.gdn_state,
+            memory::gib(gpu_ckpt_bytes),
+            plan.fixed_per_slot >> 20,
+            (plan.qsa_bytes_per_pos as f64) / 1024.0,
+            memory::gib(plan.total_host_kv_bytes),
+            plan.host_kv_bytes_per_stream >> 20,
+            plan.capacity,
+        )
+    } else {
+        writeln!(
+            out,
+            "qwen4 estimate (weights={}, streams={}, kv={}, gdn={}): est. weights {} GiB | fixed state {} MiB/slot | QSA KV {:.1} KiB/pos/slot | est. max context: {} tokens",
+            args.weights,
+            plan.streams,
+            args.kv,
+            args.gdn_state,
+            memory::gib(gpu_ckpt_bytes),
+            plan.fixed_per_slot >> 20,
+            (plan.qsa_bytes_per_pos as f64) / 1024.0,
+            plan.capacity,
+        )
+    }
 }
 
 #[expect(
@@ -331,7 +450,7 @@ fn write_transformer_plan_summary(
     gpu_ckpt_bytes: usize,
     budget: usize,
 ) -> io::Result<()> {
-    let kv_elem_bytes = usize::from(args.kv == KvFormat::Bf16) + 1;
+    let kv_elem_bytes = usize::from(args.kv == "bf16") + 1;
     let per_pos = cfg.kv_bytes_per_pos(kv_elem_bytes);
     let streams = args.streams.max(1);
     let max_ctx = cfg.estimate_max_context(

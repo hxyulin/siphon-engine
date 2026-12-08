@@ -358,6 +358,12 @@ pub struct Options {
     /// Rows of each prefill chunk; `None` runs `DEFAULT_PREFILL_CHUNK`.
     pub prefill_chunk: Option<usize>,
     pub fp8_weights: bool,
+    /// Quantize dense projections to NVFP4 (`Qwen4DensePrecision::Nvfp4`, Qwen 4 only).
+    pub nvfp4_weights: bool,
+    /// Quantize all dense projections including HC/QSA to NVFP4 (`Qwen4DensePrecision::Nvfp4All`, Qwen 4 only).
+    pub nvfp4_weights_all: bool,
+    /// GDN recurrent state precision (`fp16`, `bf16`, or `f32`, Qwen 4 only).
+    pub gdn_state: String,
     /// Format of the attention output projection decode reads under `--weights fp8`:
     /// `bf16` (default), `fp8` (per-row E4M3), or `mxfp8` (per-32 UE8M0 block-scaled E4M3).
     pub output_projection: siphon::OutputProjection,
@@ -462,6 +468,9 @@ impl Options {
             margin: None,
             prefill_chunk: None,
             fp8_weights: true,
+            nvfp4_weights: false,
+            nvfp4_weights_all: false,
+            gdn_state: "fp16".to_owned(),
             output_projection: siphon::OutputProjection::default(),
             lm_head: None,
             kv: "fp8".to_owned(),
@@ -1337,6 +1346,10 @@ mod cuda {
 
     /// The weight and KV cache formats `options` ask for.
     fn formats(options: &Options) -> anyhow::Result<(WeightFormat, KvFormat)> {
+        anyhow::ensure!(
+            !options.nvfp4_weights && !options.nvfp4_weights_all,
+            "--weights nvfp4/nvfp4-all is only supported for Qwen 4 checkpoints"
+        );
         let weights = if options.fp8_weights {
             WeightFormat::Fp8
         } else {

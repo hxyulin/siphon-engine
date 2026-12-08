@@ -1,23 +1,166 @@
-//! CLI runner, benchmark, and perplexity/KL evaluator for Qwen 4 MoE checkpoints
+//! `siphon bench`: benchmark, parity-check, and perplexity/KL evaluation for Qwen 4 MoE checkpoints
 //! (official BF16, official FP8-b128, and RadixArk NVFP4).
 
-#[cfg(not(target_os = "linux"))]
-fn main() {
-    eprintln!("qwen4 requires Linux with CUDA");
+use std::path::PathBuf;
+
+use clap::{ArgMatches, Command, CommandFactory, FromArgMatches, Parser, ValueHint};
+
+/// Benchmark decode/prefill throughput, speculative parity, or teacher-forcing perplexity.
+#[derive(Parser)]
+#[command(name = "bench", args_override_self = true)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent benchmark, precision, and parity CLI switches"
+)]
+struct Args {
+    /// Directory containing the model configuration and weights.
+    #[arg(value_name = "MODEL_DIR", value_hint = ValueHint::DirPath)]
+    model_dir: PathBuf,
+    /// Comma-separated prompt token IDs.
+    #[arg(long, value_name = "IDS")]
+    tokens: Option<String>,
+    /// File containing prompt token IDs (JSON array or whitespace/comma-separated integers).
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    tokens_file: Option<PathBuf>,
+    /// Number of tokens to generate (or decode steps per stream in `--batch` mode).
+    #[arg(long, value_name = "COUNT", default_value_t = 32)]
+    steps: usize,
+    /// KV cache capacity in token positions per stream (defaults to max(4096, prompt_len)).
+    #[arg(long, value_name = "POSITIONS")]
+    capacity: Option<usize>,
+    /// KV cache format (bf16, fp8, or fp8-host).
+    #[arg(long, value_name = "FORMAT", default_value = "bf16",
+          value_parser = ["bf16", "fp8", "fp8-host"])]
+    kv: String,
+    /// GDN recurrent state format (fp16, bf16, or f32).
+    #[arg(long, value_name = "FORMAT", default_value = "fp16",
+          value_parser = ["f32", "fp16", "bf16"])]
+    gdn_state: String,
+    /// Dense weight format (bf16, fp8, nvfp4, or nvfp4-all).
+    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "nvfp4", "nvfp4-all"])]
+    weights: Option<String>,
+    /// Shorthand for `--weights fp8`.
+    #[arg(long)]
+    fp8_dense: bool,
+    /// Shorthand for `--weights nvfp4`.
+    #[arg(long)]
+    nvfp4_dense: bool,
+    /// Shorthand for `--weights nvfp4-all`.
+    #[arg(long)]
+    nvfp4_dense_all: bool,
+    /// Quantize dense projections to FP8 while keeping sensitive HC/QSA weights in BF16.
+    #[arg(long)]
+    keep_sensitive_bf16: bool,
+    /// LM head precision override (bf16, fp8, or nvfp4).
+    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "nvfp4"])]
+    lm_head: Option<String>,
+    /// Enable bundled MTP speculative decoding.
+    #[arg(long, overrides_with = "no_mtp")]
+    mtp: bool,
+    /// Disable bundled MTP speculative decoding.
+    #[arg(long, overrides_with = "mtp")]
+    no_mtp: bool,
+    /// Maximum MTP draft steps per speculative round (implies `--mtp`).
+    #[arg(long, value_name = "STEPS")]
+    mtp_steps: Option<usize>,
+    /// Use adaptive MTP speculative draft width + prompt lookup (default when `--mtp` is set).
+    #[arg(long, overrides_with = "mtp_fixed")]
+    mtp_adaptive: bool,
+    /// Use fixed MTP speculative draft width without adaptive width control.
+    #[arg(
+        long,
+        visible_alias = "no-mtp-adaptive",
+        overrides_with = "mtp_adaptive"
+    )]
+    mtp_fixed: bool,
+    /// External DFlash 2 drafter directory.
+    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    dflash: Option<PathBuf>,
+    /// Number of DFlash 2 draft tokens per round.
+    #[arg(long, value_name = "STEPS")]
+    dflash_steps: Option<usize>,
+    /// Force causal attention for DFlash 2.
+    #[arg(long, overrides_with = "dflash_bidir")]
+    dflash_causal: bool,
+    /// Force bidirectional attention for DFlash 2.
+    #[arg(long, overrides_with = "dflash_causal")]
+    dflash_bidir: bool,
+    /// Sampling temperature (0.0 = greedy).
+    #[arg(
+        long,
+        visible_alias = "temperature",
+        value_name = "FLOAT",
+        default_value_t = 0.0
+    )]
+    temp: f32,
+    /// Nucleus sampling top-p.
+    #[arg(long, value_name = "FLOAT", default_value_t = 0.95)]
+    top_p: f32,
+    /// Top-k sampling cutoff.
+    #[arg(long, value_name = "COUNT", default_value_t = 20)]
+    top_k: u32,
+    /// RNG seed for stochastic sampling.
+    #[arg(long, value_name = "SEED", default_value_t = 42)]
+    seed: u64,
+    /// Runtime output-space directional ablation file (`edit.safetensors`).
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+    abliterate: Option<PathBuf>,
+    /// Multiplier applied to `--abliterate` per-tensor strengths.
+    #[arg(long, value_name = "SCALE", default_value_t = 1.0)]
+    abliterate_scale: f32,
+    /// Concurrent decode streams (`1` = single stream, `2..=128` = batched decode).
+    #[arg(long, value_name = "COUNT", default_value_t = 1)]
+    batch: usize,
+    /// Verify 100% bit-exact parity between batched decode and single-stream decode.
+    #[arg(long)]
+    check_batch_parity: bool,
+    /// Verify 100% bit-exact greedy and coupled-sampling parity between speculative and plain decode.
+    #[arg(long)]
+    check_parity: bool,
+    /// Dump prefill F32 logits to this binary file.
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    dump_logits: Option<PathBuf>,
+    /// Run teacher-forcing perplexity, entropy, and optional KL evaluation.
+    #[arg(long)]
+    eval_ppl: bool,
+    /// Stream exact F32 full-vocabulary log-probs to this file (implies `--eval-ppl`).
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    save_ref_logprobs: Option<PathBuf>,
+    /// Compare against a saved F32 full-vocabulary log-probs reference file (implies `--eval-ppl`).
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    compare_ref_logprobs: Option<PathBuf>,
+    /// Write JSON evaluation summary to this file.
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    json_out: Option<PathBuf>,
 }
 
-#[cfg(target_os = "linux")]
-fn main() -> anyhow::Result<()> {
-    linux::run()
+/// Defines the `siphon bench` subcommand.
+#[must_use]
+pub fn command() -> Command {
+    Args::command()
+}
+
+/// Runs `siphon bench` for arguments parsed by [`command`].
+///
+/// # Errors
+///
+/// Returns an error if arguments are invalid, CUDA is unavailable, or execution fails.
+pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
+    let args = Args::from_arg_matches_mut(&mut matches)?;
+    #[cfg(target_os = "linux")]
+    {
+        linux::run(args)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = args;
+        anyhow::bail!("siphon bench requires Linux with CUDA")
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::{
-        env, fs,
-        path::{Path, PathBuf},
-        time::Instant,
-    };
+    use std::{fs, path::Path, time::Instant};
 
     use anyhow::{Context as _, bail, ensure};
     use siphon::{Checkpoint, Qwen4Config};
@@ -25,11 +168,13 @@ mod linux {
         Gpu,
         ops::{qwen4::Qwen4Ops, sample::Sampling},
         qwen4::{
-            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, MAX_QWEN4_DRAFT,
+            DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, MAX_QWEN4_VERIFY,
             Qwen4Abliteration, Qwen4DensePrecision, Qwen4Dflash2Weights, Qwen4GdnStateMode,
             Qwen4KvMode, Qwen4LmHeadPrecision, Qwen4Model, Qwen4Weights,
         },
     };
+
+    use super::Args;
 
     fn parse_tokens_file(path: &Path) -> anyhow::Result<Vec<u32>> {
         let text =
@@ -51,246 +196,68 @@ mod linux {
     }
 
     #[expect(
+        clippy::cast_precision_loss,
         clippy::too_many_lines,
-        reason = "CLI argument parsing, eval mode, and benchmark loop in one entrypoint"
+        reason = "CLI benchmark, parity, and teacher-forcing evaluation loop in one entrypoint"
     )]
-    pub(super) fn run() -> anyhow::Result<()> {
-        let mut args = env::args().skip(1);
-        let Some(model_dir) = args.next().map(PathBuf::from) else {
-            bail!(
-                "usage: qwen4 <model-dir> [--tokens 1,2,3 | --tokens-file <path>] [--steps 64] \
-                 [--capacity 4096] [--kv bf16|fp8|fp8-host] [--gdn-state f32|fp16|bf16] \
-                 [--fp8-dense | --nvfp4-dense | --nvfp4-dense-all] \
-                 [--keep-sensitive-bf16] [--lm-head bf16|fp8|nvfp4] [--mtp | --no-mtp] \
-                 [--mtp-steps 7] [--mtp-adaptive | --mtp-fixed] [--dflash <dir>] \
-                 [--dflash-steps 7] [--dflash-causal] \
-                 [--temp 0.0] [--top-p 0.95] [--top-k 20] [--seed 42] \
-                 [--abliterate <edit.safetensors>] [--abliterate-scale 1.0] \
-                 [--batch <N>] [--check-batch-parity] \
-                 [--check-parity] [--dump-logits <path>] [--eval-ppl] \
-                 [--save-ref-logprobs <path>] [--compare-ref-logprobs <path>] [--json-out <path>]"
-            );
-        };
-
+    pub(super) fn run(args: Args) -> anyhow::Result<()> {
         // Default prompt: "<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n<think>"
-        let mut prompt: Vec<u32> = vec![
-            248_045, 846, 198, 3838, 374, 220, 17, 488, 220, 17, 30, 248_046, 198, 248_045, 74_455,
-            198, 248_068,
-        ];
-        let mut steps: usize = 32;
-        let mut capacity_opt: Option<usize> = None;
-        let mut kv_mode = Qwen4KvMode::Bf16;
-        let mut gdn_state_mode = Qwen4GdnStateMode::default();
-        let mut dump_logits: Option<PathBuf> = None;
-        let mut fp8_dense = false;
-        let mut nvfp4_dense = false;
-        let mut nvfp4_dense_all = false;
-        let mut keep_sensitive_bf16 = false;
-        let mut lm_head_mode: Option<String> = None;
-        let mut use_mtp = false;
-        let mut mtp_steps: usize = DEFAULT_QWEN4_DRAFT;
-        let mut mtp_adaptive = true;
-        let mut dflash_dir: Option<PathBuf> = None;
-        let mut dflash_steps: usize = DEFAULT_QWEN4_DFLASH2_DRAFT;
-        let mut dflash_causal: Option<bool> = None;
-        let mut temperature: f32 = 0.0;
-        let mut top_p: f32 = 0.95;
-        let mut top_k: u32 = 20;
-        let mut seed: u64 = 42;
-        let mut abliterate_path: Option<PathBuf> = None;
-        let mut abliterate_scale: f32 = 1.0;
-        let mut check_parity = false;
-        let mut batch_size: usize = 1;
-        let mut check_batch_parity = false;
-        let mut eval_ppl = false;
-        let mut save_ref_logprobs: Option<PathBuf> = None;
-        let mut compare_ref_logprobs: Option<PathBuf> = None;
-        let mut json_out: Option<PathBuf> = None;
-
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--tokens" => {
-                    let s = args
-                        .next()
-                        .context("--tokens requires a comma-separated list")?;
-                    prompt = s
-                        .split(',')
-                        .filter(|p| !p.is_empty())
-                        .map(|p| {
-                            p.parse::<u32>()
-                                .with_context(|| format!("parsing token {p:?}"))
-                        })
-                        .collect::<Result<_, _>>()?;
-                }
-                "--tokens-file" => {
-                    let p = PathBuf::from(args.next().context("--tokens-file requires a path")?);
-                    prompt = parse_tokens_file(&p)?;
-                }
-                "--steps" => {
-                    steps = args.next().context("--steps requires a number")?.parse()?;
-                }
-                "--capacity" => {
-                    capacity_opt = Some(
-                        args.next()
-                            .context("--capacity requires a number")?
-                            .parse()?,
-                    );
-                }
-                "--kv" => {
-                    let s = args
-                        .next()
-                        .context("--kv requires bf16, fp8, or fp8-host")?;
-                    kv_mode = match s.as_str() {
-                        "bf16" => Qwen4KvMode::Bf16,
-                        "fp8" => Qwen4KvMode::Fp8,
-                        "fp8-host" => Qwen4KvMode::Fp8Host,
-                        other => {
-                            bail!("unknown --kv format {other:?} (expected bf16, fp8, or fp8-host)")
-                        }
-                    };
-                }
-                "--gdn-state" => {
-                    let s = args
-                        .next()
-                        .context("--gdn-state requires f32, fp16, or bf16")?;
-                    gdn_state_mode = match s.as_str() {
-                        "f32" => Qwen4GdnStateMode::F32,
-                        "fp16" => Qwen4GdnStateMode::Fp16,
-                        "bf16" => Qwen4GdnStateMode::Bf16,
-                        other => {
-                            bail!(
-                                "unknown --gdn-state format {other:?} (expected f32, fp16, or bf16)"
-                            )
-                        }
-                    };
-                }
-                "--dump-logits" => {
-                    dump_logits = Some(PathBuf::from(
-                        args.next().context("--dump-logits requires a path")?,
-                    ));
-                }
-                "--fp8-dense" => {
-                    fp8_dense = true;
-                }
-                "--nvfp4-dense" => {
-                    nvfp4_dense = true;
-                }
-                "--nvfp4-dense-all" => {
-                    nvfp4_dense = true;
-                    nvfp4_dense_all = true;
-                }
-                "--keep-sensitive-bf16" => {
-                    fp8_dense = true;
-                    keep_sensitive_bf16 = true;
-                }
-                "--lm-head" => {
-                    let s = args
-                        .next()
-                        .context("--lm-head requires bf16, fp8, or nvfp4")?;
-                    ensure!(
-                        matches!(s.as_str(), "bf16" | "fp8" | "nvfp4"),
-                        "unknown --lm-head format {s:?} (expected bf16, fp8, or nvfp4)"
-                    );
-                    lm_head_mode = Some(s);
-                }
-                "--mtp" => {
-                    use_mtp = true;
-                }
-                "--no-mtp" => {
-                    use_mtp = false;
-                }
-                "--mtp-steps" => {
-                    use_mtp = true;
-                    mtp_steps = args
-                        .next()
-                        .context("--mtp-steps requires a number")?
-                        .parse()?;
-                }
-                "--mtp-adaptive" => {
-                    use_mtp = true;
-                    mtp_adaptive = true;
-                }
-                "--mtp-fixed" | "--no-mtp-adaptive" => {
-                    use_mtp = true;
-                    mtp_adaptive = false;
-                }
-                "--dflash" => {
-                    dflash_dir = Some(PathBuf::from(
-                        args.next().context("--dflash requires a directory path")?,
-                    ));
-                }
-                "--dflash-steps" => {
-                    dflash_steps = args
-                        .next()
-                        .context("--dflash-steps requires a number")?
-                        .parse()?;
-                }
-                "--dflash-causal" => {
-                    dflash_causal = Some(true);
-                }
-                "--dflash-bidir" => {
-                    dflash_causal = Some(false);
-                }
-                "--temp" | "--temperature" => {
-                    temperature = args.next().context("--temp requires a float")?.parse()?;
-                }
-                "--top-p" => {
-                    top_p = args.next().context("--top-p requires a float")?.parse()?;
-                }
-                "--top-k" => {
-                    top_k = args.next().context("--top-k requires a number")?.parse()?;
-                }
-                "--seed" => {
-                    seed = args.next().context("--seed requires a number")?.parse()?;
-                }
-                "--abliterate" => {
-                    abliterate_path = Some(PathBuf::from(
-                        args.next()
-                            .context("--abliterate requires a path to edit.safetensors")?,
-                    ));
-                }
-                "--abliterate-scale" => {
-                    abliterate_scale = args
-                        .next()
-                        .context("--abliterate-scale requires a float")?
-                        .parse()?;
-                }
-                "--check-parity" => {
-                    check_parity = true;
-                }
-                "--batch" => {
-                    batch_size = args.next().context("--batch requires a number")?.parse()?;
-                }
-                "--check-batch-parity" => {
-                    check_batch_parity = true;
-                }
-                "--eval-ppl" => {
-                    eval_ppl = true;
-                }
-                "--save-ref-logprobs" => {
-                    eval_ppl = true;
-                    save_ref_logprobs = Some(PathBuf::from(
-                        args.next().context("--save-ref-logprobs requires a path")?,
-                    ));
-                }
-                "--compare-ref-logprobs" => {
-                    eval_ppl = true;
-                    compare_ref_logprobs = Some(PathBuf::from(
-                        args.next()
-                            .context("--compare-ref-logprobs requires a path")?,
-                    ));
-                }
-                "--json-out" => {
-                    json_out = Some(PathBuf::from(
-                        args.next().context("--json-out requires a path")?,
-                    ));
-                }
-                other => bail!("unknown flag {other:?}"),
-            }
-        }
+        let prompt: Vec<u32> = if let Some(path) = &args.tokens_file {
+            parse_tokens_file(path)?
+        } else if let Some(raw) = &args.tokens {
+            raw.split(',')
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    p.parse::<u32>()
+                        .with_context(|| format!("parsing token {p:?}"))
+                })
+                .collect::<Result<_, _>>()?
+        } else {
+            vec![
+                248_045, 846, 198, 3838, 374, 220, 17, 488, 220, 17, 30, 248_046, 198, 248_045,
+                74_455, 198, 248_068,
+            ]
+        };
         ensure!(!prompt.is_empty(), "prompt cannot be empty");
-        let capacity = capacity_opt.unwrap_or_else(|| 4096.max(prompt.len()));
-        if check_parity && dflash_dir.is_none() {
+
+        let steps = args.steps;
+        let capacity = args.capacity.unwrap_or_else(|| 4096.max(prompt.len()));
+        let kv_mode = match args.kv.as_str() {
+            "bf16" => Qwen4KvMode::Bf16,
+            "fp8" => Qwen4KvMode::Fp8,
+            "fp8-host" => Qwen4KvMode::Fp8Host,
+            other => bail!("unknown --kv format {other:?} (expected bf16, fp8, or fp8-host)"),
+        };
+        let gdn_state_mode = match args.gdn_state.as_str() {
+            "f32" => Qwen4GdnStateMode::F32,
+            "fp16" => Qwen4GdnStateMode::Fp16,
+            "bf16" => Qwen4GdnStateMode::Bf16,
+            other => bail!("unknown --gdn-state format {other:?} (expected f32, fp16, or bf16)"),
+        };
+        let fp8_dense =
+            args.fp8_dense || args.keep_sensitive_bf16 || args.weights.as_deref() == Some("fp8");
+        let nvfp4_dense_all = args.nvfp4_dense_all || args.weights.as_deref() == Some("nvfp4-all");
+        let nvfp4_dense =
+            args.nvfp4_dense || nvfp4_dense_all || args.weights.as_deref() == Some("nvfp4");
+        let keep_sensitive_bf16 = args.keep_sensitive_bf16;
+
+        let mut dflash_dir = args.dflash;
+        let dflash_steps = args.dflash_steps.unwrap_or(DEFAULT_QWEN4_DFLASH2_DRAFT);
+        let dflash_causal = if args.dflash_causal {
+            Some(true)
+        } else if args.dflash_bidir {
+            Some(false)
+        } else {
+            None
+        };
+        let mtp_steps = args.mtp_steps.unwrap_or(DEFAULT_QWEN4_DRAFT);
+        let mtp_adaptive = !args.mtp_fixed;
+        let eval_ppl = args.eval_ppl
+            || args.save_ref_logprobs.is_some()
+            || args.compare_ref_logprobs.is_some();
+        let mut use_mtp = !args.no_mtp
+            && (args.mtp || args.mtp_steps.is_some() || args.mtp_adaptive || args.mtp_fixed);
+        if args.check_parity && dflash_dir.is_none() {
             use_mtp = true;
         }
         if dflash_dir.is_some() {
@@ -302,11 +269,11 @@ mod linux {
         }
 
         let gpu = Gpu::new(0)?;
-        let config = Qwen4Config::load(&model_dir)?;
+        let config = Qwen4Config::load(&args.model_dir)?;
         let t0 = Instant::now();
-        let checkpoint = Checkpoint::open(&model_dir)?;
+        let checkpoint = Checkpoint::open(&args.model_dir)?;
         let quant_dense = fp8_dense || nvfp4_dense;
-        let lm_head_precision = match lm_head_mode.as_deref() {
+        let lm_head_precision = match args.lm_head.as_deref() {
             Some("nvfp4") => Qwen4LmHeadPrecision::Nvfp4,
             Some("fp8") => Qwen4LmHeadPrecision::Fp8,
             Some("bf16") => Qwen4LmHeadPrecision::Bf16,
@@ -376,6 +343,10 @@ mod linux {
             }
         }
         gpu.stream().synchronize()?;
+        // Release load-time Qwen4Ops before Qwen4Model loads its own, and return temporary
+        // weight-quantization pool slabs (~970 MiB) to CUDA before allocating KV caches.
+        drop(ops);
+        gpu.trim_mem_pool()?;
         let load_s = t0.elapsed().as_secs_f64();
         let format_label = weights.format_label();
         let resolved_dflash_causal = dflash_causal
@@ -417,12 +388,12 @@ mod linux {
             mem.pool_used as f64 / (1024.0 * 1024.0 * 1024.0),
         );
 
-        let abliteration = if let Some(path) = &abliterate_path {
+        let abliteration = if let Some(path) = &args.abliterate {
             Some(Qwen4Abliteration::load(
                 gpu.stream(),
                 path,
                 &config,
-                abliterate_scale,
+                args.abliterate_scale,
             )?)
         } else {
             None
@@ -454,8 +425,8 @@ mod linux {
 
         if eval_ppl {
             let eval_opts = EvalOptions {
-                save_ref_logprobs: save_ref_logprobs.as_deref(),
-                compare_ref_logprobs: compare_ref_logprobs.as_deref(),
+                save_ref_logprobs: args.save_ref_logprobs.as_deref(),
+                compare_ref_logprobs: args.compare_ref_logprobs.as_deref(),
             };
             let t_eval = Instant::now();
             let res = model.eval_sequence(&prompt, &eval_opts)?;
@@ -510,7 +481,7 @@ mod linux {
                 })
             });
             let report = serde_json::json!({
-                "model_dir": model_dir.display().to_string(),
+                "model_dir": args.model_dir.display().to_string(),
                 "format": format_label,
                 "fp8_dense": fp8_dense,
                 "nvfp4_dense": nvfp4_dense,
@@ -529,14 +500,14 @@ mod linux {
             });
             let pretty = serde_json::to_string_pretty(&report)?;
             println!("{pretty}");
-            if let Some(path) = json_out {
+            if let Some(path) = args.json_out {
                 fs::write(&path, format!("{pretty}\n"))
                     .with_context(|| format!("writing JSON report to {}", path.display()))?;
             }
             return Ok(());
         }
 
-        if check_parity {
+        if args.check_parity {
             let check_dflash = model.has_dflash2();
             let draft_k = if check_dflash {
                 dflash_steps
@@ -643,8 +614,8 @@ mod linux {
             model.reset()?;
         }
 
-        if check_batch_parity || batch_size > 1 {
-            let b = batch_size.max(2);
+        if args.check_batch_parity || args.batch > 1 {
+            let b = args.batch.max(2);
             model.reserve_batch(b)?;
             let mem_b = gpu.memory()?;
             eprintln!(
@@ -655,8 +626,6 @@ mod linux {
             );
             let mut slot_prompts: Vec<Vec<u32>> = Vec::with_capacity(b);
             for s in 0..b {
-                // Give every slot a distinct prompt suffix & length so PLE, GDN, QSA positions,
-                // and MoE routing exercise genuinely heterogeneous multi-stream decoding.
                 let mut p = prompt.clone();
                 for k in 0..=s {
                     p.push(1000 + u32::try_from((s * 37 + k * 13) % 4096)?);
@@ -664,7 +633,7 @@ mod linux {
                 slot_prompts.push(p);
             }
 
-            if check_batch_parity {
+            if args.check_batch_parity {
                 let parity_steps = steps.min(32);
                 let mut refs: Vec<Vec<u32>> = Vec::with_capacity(b);
                 for p in &slot_prompts {
@@ -708,7 +677,7 @@ mod linux {
                 );
             }
 
-            if batch_size > 1 {
+            if args.batch > 1 {
                 let slots: Vec<usize> = (0..b).collect();
                 let samplings = vec![Sampling::GREEDY; b];
                 let t_pre = Instant::now();
@@ -722,7 +691,6 @@ mod linux {
                     "batch prefill B={b} ({total_pre_toks} tokens) in {pre_ms:.2} ms ({:.1} tok/s)",
                     (total_pre_toks as f64) / (pre_ms * 1e-3),
                 );
-                // Warmup 1 batched step (captures CUDA graph for batch size B).
                 if steps > 1 {
                     cur = model.step_batch(&slots, &cur, &samplings)?;
                 }
@@ -747,8 +715,8 @@ mod linux {
             model.reset()?;
         }
 
-        let sampling = if temperature > 0.0 {
-            Sampling::new(temperature, top_k, top_p, 0.0, seed)?
+        let sampling = if args.temp > 0.0 {
+            Sampling::new(args.temp, args.top_k, args.top_p, 0.0, args.seed)?
         } else {
             Sampling::GREEDY
         };
@@ -766,15 +734,14 @@ mod linux {
             (prompt.len() as f64) / (pre_ms * 1e-3),
         );
 
-        if let Some(path) = dump_logits {
+        if let Some(path) = args.dump_logits {
             let logits = model.logits_f32()?;
             let mut bytes = Vec::with_capacity(logits.len() * 4);
             for v in &logits {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
-            std::fs::write(&path, &bytes)
+            fs::write(&path, &bytes)
                 .with_context(|| format!("writing logits to {}", path.display()))?;
-            // Print top-5 logits for quick inspection.
             let mut indexed: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
             indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
             eprintln!("top-5 prefill logits: {:?}", &indexed[..5]);
@@ -784,8 +751,6 @@ mod linux {
         generated.push(next);
 
         if model.has_dflash2() {
-            // Pre-capture verify & all commit graphs (`slot = 0..=K`, `keep = 1..=K + 1`), then
-            // run 1 warmup round to capture the DFlash 2 draft graph before timing.
             model.warmup_dflash2_graphs(dflash_steps, sampling)?;
             if generated.len() < steps {
                 let res = model.spec_step_dflash2(next, dflash_steps, sampling)?;
@@ -819,10 +784,7 @@ mod linux {
             }
             generated.truncate(steps);
         } else if use_mtp {
-            // Pre-capture draft, verify (all adaptive widths), commit, and fused MTP CUDA graphs
-            // before timing so dynamic-K width changes never stall inside the timed decode loop.
             model.warmup_mtp_graphs(mtp_steps, sampling)?;
-            // Warmup 1 speculative round (primes fused pending T1 and online GPU timing model).
             if generated.len() < steps {
                 let res = model.spec_step(next, mtp_steps, sampling)?;
                 next = *res.tokens.last().expect("non-empty spec tokens");
@@ -833,12 +795,12 @@ mod linux {
             let mut total_drafted = 0usize;
             let mut total_accepted = 0usize;
             let mut rounds = 0usize;
-            let mut k_hist = [0usize; MAX_QWEN4_DRAFT + 1];
+            let mut k_hist = [0usize; MAX_QWEN4_VERIFY];
             while generated.len() < steps {
                 let res = model.spec_step(next, mtp_steps, sampling)?;
                 total_drafted += res.drafted;
                 total_accepted += res.accepted;
-                k_hist[res.drafted.min(MAX_QWEN4_DRAFT)] += 1;
+                k_hist[res.drafted.min(MAX_QWEN4_VERIFY - 1)] += 1;
                 rounds += 1;
                 next = *res.tokens.last().expect("non-empty spec tokens");
                 generated.extend_from_slice(&res.tokens);
@@ -860,7 +822,6 @@ mod linux {
                     let hist_str = k_hist
                         .iter()
                         .enumerate()
-                        .take(mtp_steps.min(MAX_QWEN4_DRAFT) + 1)
                         .filter(|&(_, &c)| c > 0)
                         .map(|(k, &c)| format!("{k}:{c}"))
                         .collect::<Vec<_>>()
@@ -897,7 +858,6 @@ mod linux {
             }
             generated.truncate(steps);
         } else {
-            // Warmup 1 step (captures CUDA graph)
             if steps > 1 {
                 next = model.step_sampled(next, sampling)?;
                 generated.push(next);
@@ -928,5 +888,47 @@ mod linux {
                 .join(",")
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bench_parses_all_qwen4_flags() {
+        let mut cmd = command();
+        let matches = cmd
+            .try_get_matches_from_mut([
+                "bench",
+                "model-dir",
+                "--batch",
+                "128",
+                "--capacity",
+                "4096",
+                "--weights",
+                "nvfp4",
+                "--kv",
+                "fp8-host",
+                "--gdn-state",
+                "fp16",
+                "--lm-head",
+                "nvfp4",
+                "--mtp",
+                "--mtp-adaptive",
+                "--steps",
+                "256",
+            ])
+            .unwrap_or_else(|e| panic!("bench flags rejected: {e}"));
+        let args = Args::from_arg_matches(&matches).expect("Args::from_arg_matches");
+        assert_eq!(args.batch, 128);
+        assert_eq!(args.capacity, Some(4096));
+        assert_eq!(args.weights.as_deref(), Some("nvfp4"));
+        assert_eq!(args.kv, "fp8-host");
+        assert_eq!(args.gdn_state, "fp16");
+        assert_eq!(args.lm_head.as_deref(), Some("nvfp4"));
+        assert!(args.mtp);
+        assert!(args.mtp_adaptive);
+        assert_eq!(args.steps, 256);
     }
 }

@@ -5,14 +5,14 @@ use std::time::Instant;
 use siphon::{
     Checkpoint, Qwen4Config,
     memory::{DEFAULT_MARGIN, gib},
-    models::qwen4::{DEFAULT_GDN_STATE_ELEM_BYTES, Qwen4CapacityPlan, Qwen4PlanInputs},
+    models::qwen4::{Qwen4CapacityPlan, Qwen4PlanInputs, available_host_ram_bytes},
 };
 use siphon_cuda::{
     Gpu,
     model::Sampling as ModelSampling,
     qwen4::{
         DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, Qwen4Abliteration, Qwen4Dflash2Weights,
-        Qwen4KvMode, Qwen4Model, Qwen4Weights,
+        Qwen4GdnStateMode, Qwen4KvMode, Qwen4Model, Qwen4Weights,
     },
 };
 
@@ -37,10 +37,11 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     let dflash_dir = (!options.fallback)
         .then_some(options.drafter.as_deref())
         .flatten();
-    // Dense FP8 quantizes weights in-place layer-by-layer during load (cutting peak VRAM by
-    // ~2.8 GiB on 24 GB GPUs), uses FP8 LinearRows / native FP8 Tensor Cores, and preserves
-    // DFlash 2 acceptance/PPL.
+    // Quantize dense weights in-place layer-by-layer during load (cutting peak VRAM by
+    // ~2.8 GiB for FP8 or ~4.2 GiB for NVFP4).
     let use_fp8 = options.fp8_weights;
+    let use_nvfp4 = options.nvfp4_weights || options.nvfp4_weights_all;
+    let quant_dense = use_fp8 || use_nvfp4;
     let want_mtp_non_dmtp = !options.fallback
         && dflash_dir.is_none()
         && !options.draft.eq_ignore_ascii_case("off")
@@ -51,15 +52,30 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
             siphon::LmHeadFormat::Fp8 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Fp8,
             siphon::LmHeadFormat::Nvfp4 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Nvfp4,
         },
+        None if use_nvfp4 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Nvfp4,
         None if use_fp8 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Fp8,
         None => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16,
     };
-    let dense_precision = if use_fp8 {
+    let dense_precision = if options.nvfp4_weights_all {
+        siphon_cuda::qwen4::Qwen4DensePrecision::Nvfp4All
+    } else if use_nvfp4 {
+        siphon_cuda::qwen4::Qwen4DensePrecision::Nvfp4
+    } else if use_fp8 {
         siphon_cuda::qwen4::Qwen4DensePrecision::Fp8All
     } else {
         siphon_cuda::qwen4::Qwen4DensePrecision::Bf16
     };
-    let ops = if use_fp8
+    let gdn_state_mode = match options.gdn_state.as_str() {
+        "f32" => Qwen4GdnStateMode::F32,
+        "bf16" => Qwen4GdnStateMode::Bf16,
+        _ => Qwen4GdnStateMode::Fp16,
+    };
+    let gdn_state_elem_bytes = if gdn_state_mode == Qwen4GdnStateMode::F32 {
+        4
+    } else {
+        2
+    };
+    let ops = if quant_dense
         || lm_head_precision != siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16
         || want_mtp_non_dmtp
         || dflash_dir.is_some()
@@ -95,7 +111,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         false
     };
-    if use_fp8 {
+    if quant_dense {
         let ops_ref = ops.as_ref().expect("ops loaded");
         if has_mtp {
             weights.quantize_mtp_fp8_decode(ops_ref, gpu.stream())?;
@@ -105,6 +121,11 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         }
     }
     gpu.stream().synchronize()?;
+    // Release load-time Qwen4Ops before Qwen4Model loads its own, and return temporary
+    // weight-quantization pool slabs (~970 MiB) to CUDA before measuring free VRAM and
+    // allocating KV caches.
+    drop(ops);
+    gpu.trim_mem_pool()?;
     let kv_mode = match options.kv.as_str() {
         "bf16" => Qwen4KvMode::Bf16,
         "fp8-host" => Qwen4KvMode::Fp8Host,
@@ -123,7 +144,13 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         131_072
     };
-    let plan = Qwen4CapacityPlan::estimate(
+    let kv_host_per_layer = kv_mode.host_bytes_per_pos_per_layer(&config);
+    let host_ram_budget = if kv_host_per_layer > 0 {
+        available_host_ram_bytes().map(Qwen4CapacityPlan::default_host_kv_budget)
+    } else {
+        None
+    };
+    let plan = Qwen4CapacityPlan::estimate_with_host_budget(
         &config,
         &Qwen4PlanInputs {
             available_vram: mem.free,
@@ -134,8 +161,10 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
             has_mtp,
             kv_vram_bytes_per_pos_per_layer: kv_mode.vram_bytes_per_pos_per_layer(&config),
             default_cap_limit,
-            gdn_state_elem_bytes: DEFAULT_GDN_STATE_ELEM_BYTES,
+            gdn_state_elem_bytes,
         },
+        kv_host_per_layer,
+        host_ram_budget,
     );
     let (streams, capacity) = (plan.streams, plan.capacity);
     let abliteration = if let Some(path) = &options.abliterate {
@@ -148,7 +177,8 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         None
     };
-    let mut model = Qwen4Model::new_with_kv(&gpu, config, weights, capacity, kv_mode)?;
+    let mut model =
+        Qwen4Model::new_with_options(&gpu, config, weights, capacity, kv_mode, gdn_state_mode)?;
     if streams > 1 {
         model.reserve_batch(streams)?;
     }
@@ -190,8 +220,13 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         ""
     };
+    let host_kv_tag = if plan.total_host_kv_bytes > 0 {
+        format!(", {} GiB pinned host KV", gib(plan.total_host_kv_bytes))
+    } else {
+        String::new()
+    };
     log!(
-        "loaded Qwen4-35B-A3B [{}]{draft_tag}{ablit_tag} (kv={}, streams={streams}) in {:.1} s: capacity {capacity} tokens, {}/{} GiB VRAM free",
+        "loaded Qwen4-35B-A3B [{}]{draft_tag}{ablit_tag} (kv={}, streams={streams}) in {:.1} s: capacity {capacity} tokens{host_kv_tag}, {}/{} GiB VRAM free",
         model.format_label(),
         model.kv_mode().label(),
         t0.elapsed().as_secs_f64(),

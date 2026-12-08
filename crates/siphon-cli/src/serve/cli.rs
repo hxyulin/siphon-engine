@@ -185,7 +185,7 @@ struct GpuOptions {
     prefill_chunk: Option<usize>,
     /// Set the maximum number of running requests sharing the KV cache pool.
     #[arg(long, value_name = "COUNT", default_value_t = 1,
-          value_parser = RangedU64ValueParser::<usize>::new().range(1..=memory::BATCH_ROWS as u64))]
+          value_parser = RangedU64ValueParser::<usize>::new().range(1..=siphon::models::qwen4::MAX_QWEN4_STREAMS as u64))]
     streams: usize,
     /// Target this decode rate per request during prefill. Zero runs one step per chunk.
     #[arg(long, value_name = "TOKENS_PER_SEC", default_value_t = DECODE_FLOOR,
@@ -199,9 +199,14 @@ struct GpuOptions {
 
 #[derive(clap::Args)]
 struct FormatOptions {
-    /// Set the dense weight format.
-    #[arg(long, value_name = "FORMAT", default_value = "fp8", value_parser = ["fp8", "bf16"])]
+    /// Set the dense weight format (fp8, bf16, or Qwen 4 nvfp4 / nvfp4-all).
+    #[arg(long, value_name = "FORMAT", default_value = "fp8",
+          value_parser = ["fp8", "bf16", "nvfp4", "nvfp4-all"])]
     weights: String,
+    /// Set the Qwen 4 GDN recurrent state precision (fp16, bf16, or f32).
+    #[arg(long, value_name = "FORMAT", default_value = "fp16",
+          value_parser = ["fp16", "bf16", "f32"])]
+    gdn_state: String,
     /// Set the attention output projection format under FP8 weights (bf16, fp8, mxfp8).
     #[arg(long, value_name = "FORMAT", default_value_t)]
     output_projection: OutputProjection,
@@ -407,6 +412,9 @@ impl Cli {
                 margin: gpu.margin,
                 prefill_chunk: gpu.prefill_chunk,
                 fp8_weights: formats.weights == "fp8",
+                nvfp4_weights: matches!(formats.weights.as_str(), "nvfp4" | "nvfp4-all"),
+                nvfp4_weights_all: formats.weights == "nvfp4-all",
+                gdn_state: formats.gdn_state,
                 output_projection: formats.output_projection,
                 lm_head: formats.lm_head,
                 kv: formats.kv,
@@ -661,5 +669,30 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("Usage: siphon serve"), "{message}");
+    }
+
+    #[test]
+    fn qwen4_serve_flags_parse_cleanly() {
+        let args = try_parse_from([
+            "model",
+            "--weights",
+            "nvfp4",
+            "--kv",
+            "fp8-host",
+            "--gdn-state",
+            "bf16",
+            "--lm-head",
+            "nvfp4",
+            "--streams",
+            "128",
+        ])
+        .unwrap_or_else(|error| panic!("Qwen4 serve flags were rejected: {error}"));
+        assert!(!args.engine.fp8_weights);
+        assert!(args.engine.nvfp4_weights);
+        assert!(!args.engine.nvfp4_weights_all);
+        assert_eq!(args.engine.kv, "fp8-host");
+        assert_eq!(args.engine.gdn_state, "bf16");
+        assert_eq!(args.engine.lm_head.as_deref(), Some("nvfp4"));
+        assert_eq!(args.engine.streams, 128);
     }
 }
