@@ -39,6 +39,9 @@ struct Args {
     /// Offload this many tail decoder layers' routed MoE experts to pinned host RAM (0 = all GPU).
     #[arg(long, value_name = "LAYERS", default_value_t = 0)]
     offload_experts: usize,
+    /// Back QSA KV and compressed indexer caches with shared CUDA VMM GPU/host page pools.
+    #[arg(long)]
+    pooled: bool,
     /// GDN recurrent state format (fp16, bf16, fp8, or f32).
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
           value_parser = ["f32", "fp16", "bf16", "fp8"])]
@@ -170,16 +173,22 @@ mod linux {
     use std::{fs, path::Path, time::Instant};
 
     use anyhow::{Context as _, bail, ensure};
-    use siphon::{Checkpoint, Qwen4Config};
+    use siphon::{
+        Checkpoint, Qwen4Config,
+        models::qwen4::{
+            Qwen4CapacityPlan, Qwen4PlanInputs, Qwen4PooledPlan, available_host_ram_bytes,
+        },
+    };
     use siphon_cuda::{
         Gpu,
         ops::{qwen4::Qwen4Ops, sample::Sampling},
         qwen4::{
             DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, MAX_QWEN4_BATCH_VERIFY,
             MAX_QWEN4_VERIFY, Qwen4Abliteration, Qwen4DensePrecision, Qwen4Dflash2Weights,
-            Qwen4GdnStateMode, Qwen4KvMode, Qwen4LmHeadPrecision, Qwen4Model, Qwen4PleResidency,
-            Qwen4Weights,
+            Qwen4GdnStateMode, Qwen4KvMode, Qwen4KvPools, Qwen4LmHeadPrecision, Qwen4Model,
+            Qwen4PleResidency, Qwen4Weights,
         },
+        vmm::{PagePool, granularity as vmm_granularity, host_granularity as vmm_host_granularity},
     };
 
     use super::Args;
@@ -428,8 +437,82 @@ mod linux {
         } else {
             None
         };
-        let mut model =
-            Qwen4Model::new_with_options(&gpu, config, weights, capacity, kv_mode, gdn_state_mode)?;
+        let kv_pools = if args.pooled {
+            let kv_host_per_layer = kv_mode.host_bytes_per_pos_per_layer(&config);
+            let kv_vram_per_layer = kv_mode.vram_bytes_per_pos_per_layer(&config);
+            let (gpu_page, _) = vmm_granularity(gpu.context())?;
+            let host_page = if kv_host_per_layer > 0 {
+                vmm_host_granularity(gpu.context())?.0
+            } else {
+                gpu_page
+            };
+            let host_budget = if kv_host_per_layer > 0 {
+                available_host_ram_bytes().map(Qwen4CapacityPlan::default_host_kv_budget)
+            } else {
+                None
+            };
+            let gdn_elem_bytes = match gdn_state_mode {
+                Qwen4GdnStateMode::F32 => 4,
+                Qwen4GdnStateMode::Fp8 => 1,
+                Qwen4GdnStateMode::Fp16 | Qwen4GdnStateMode::Bf16 => 2,
+            };
+            let plan = Qwen4PooledPlan::estimate(
+                &config,
+                &Qwen4PlanInputs {
+                    available_vram: mem.free,
+                    margin: 256usize << 20,
+                    scratch_reserve: if use_mtp || dflash_weights.is_some() {
+                        960usize << 20
+                    } else {
+                        512usize << 20
+                    },
+                    requested_streams: args.batch.max(1),
+                    requested_capacity: Some(capacity),
+                    has_mtp: use_mtp,
+                    kv_vram_bytes_per_pos_per_layer: kv_vram_per_layer,
+                    default_cap_limit: capacity,
+                    gdn_state_elem_bytes: gdn_elem_bytes,
+                },
+                kv_host_per_layer,
+                host_budget,
+                gpu_page,
+                host_page,
+            );
+            let gpu_pool = PagePool::new_device_lazy(gpu.context(), plan.gpu_pool_pages)?;
+            let host_pool = if kv_host_per_layer > 0 && plan.host_pool_pages > 0 {
+                Some(PagePool::new_host_lazy(
+                    gpu.context(),
+                    plan.host_pool_pages,
+                )?)
+            } else {
+                None
+            };
+            eprintln!(
+                "VMM KV pools: {} pooled tokens across {} streams (max {}/stream | GPU pool {:.2} GiB [{} pages], host pool {:.2} GiB lazy [{} pages])",
+                plan.pooled_tokens,
+                plan.streams,
+                plan.slot_capacity,
+                plan.gpu_pool_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                plan.gpu_pool_pages,
+                plan.host_pool_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                plan.host_pool_pages,
+            );
+            Some(Qwen4KvPools {
+                gpu: gpu_pool,
+                host: host_pool,
+            })
+        } else {
+            None
+        };
+        let mut model = Qwen4Model::new_with_pools(
+            &gpu,
+            config,
+            weights,
+            capacity,
+            kv_mode,
+            gdn_state_mode,
+            kv_pools,
+        )?;
         if use_mtp {
             model.set_mtp_adaptive(mtp_adaptive);
         }

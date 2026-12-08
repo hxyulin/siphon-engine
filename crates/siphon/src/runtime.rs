@@ -128,4 +128,13 @@ pub trait BatchModel {
         tokens: &[u32],
         samplings: &[Self::Sampling],
     ) -> anyhow::Result<Vec<u32>>;
+
+    /// Returns `true` if `slot` can currently be admitted with `prompt_tokens` tokens given
+    /// shared KV pool occupancy. Backends with static per-slot caches always return `true`.
+    fn can_admit(&self, _slot: usize, _prompt_tokens: usize) -> bool {
+        true
+    }
+
+    /// Releases any dynamically pooled KV/indexer pages held by `slot` after its request ends.
+    fn release_slot(&mut self, _slot: usize) {}
 }

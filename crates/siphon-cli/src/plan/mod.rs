@@ -34,7 +34,8 @@ use siphon::{
     Checkpoint, KvFormat, ModelConfig, Qwen4Config, TransformerConfig, VisionFormat, WeightFormat,
     memory::{self, VisionInputs},
     models::qwen4::{
-        MAX_QWEN4_STREAMS, Qwen4CapacityPlan, Qwen4PlanInputs, available_host_ram_bytes,
+        MAX_QWEN4_STREAMS, Qwen4CapacityPlan, Qwen4PlanInputs, Qwen4PooledPlan,
+        available_host_ram_bytes,
     },
 };
 
@@ -373,7 +374,8 @@ fn estimate_qwen4_gpu_weight_bytes(
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "per-position KV byte count fits well within f64 mantissa"
+    clippy::too_many_lines,
+    reason = "per-position KV byte count fits well within f64 mantissa and formats pooled vs single-stream Qwen4 plans"
 )]
 fn write_qwen4_plan_summary(
     out: &mut impl io::Write,
@@ -419,19 +421,65 @@ fn write_qwen4_plan_summary(
     } else {
         None
     };
+    let inputs = Qwen4PlanInputs {
+        available_vram: budget.saturating_sub(gpu_ckpt_bytes),
+        margin: 0,
+        scratch_reserve: if args.streams > 1 && (has_mtp || args.drafter.is_some()) {
+            960usize << 20
+        } else if args.streams > 1 {
+            512usize << 20
+        } else {
+            scratch_reserve
+        },
+        requested_streams: args.streams,
+        requested_capacity: args.context,
+        has_mtp,
+        kv_vram_bytes_per_pos_per_layer: kv_vram_per_layer,
+        default_cap_limit: cfg.max_position_embeddings,
+        gdn_state_elem_bytes,
+    };
+    if args.streams > 1 {
+        let pooled = Qwen4PooledPlan::estimate(
+            cfg,
+            &inputs,
+            kv_host_per_layer,
+            host_ram_budget,
+            Qwen4PooledPlan::DEFAULT_PAGE_BYTES,
+            Qwen4PooledPlan::DEFAULT_PAGE_BYTES,
+        );
+        if pooled.host_pool_bytes > 0 {
+            return writeln!(
+                out,
+                "qwen4 pooled estimate (weights={}, streams={}, kv={}, gdn={}): est. weights {} GiB | fixed state {} MiB/slot | GPU pool {} GiB | lazy host pool up to {} GiB | est. pooled capacity: {} tokens (max {} / stream)",
+                args.weights,
+                pooled.streams,
+                args.kv,
+                args.gdn_state,
+                memory::gib(gpu_ckpt_bytes),
+                pooled.fixed_per_slot >> 20,
+                memory::gib(pooled.gpu_pool_bytes),
+                memory::gib(pooled.host_pool_bytes),
+                pooled.pooled_tokens,
+                pooled.slot_capacity,
+            );
+        }
+        return writeln!(
+            out,
+            "qwen4 pooled estimate (weights={}, streams={}, kv={}, gdn={}): est. weights {} GiB | fixed state {} MiB/slot | GPU pool {} GiB | est. pooled capacity: {} tokens (max {} / stream)",
+            args.weights,
+            pooled.streams,
+            args.kv,
+            args.gdn_state,
+            memory::gib(gpu_ckpt_bytes),
+            pooled.fixed_per_slot >> 20,
+            memory::gib(pooled.gpu_pool_bytes),
+            pooled.pooled_tokens,
+            pooled.slot_capacity,
+        );
+    }
     let plan = Qwen4CapacityPlan::estimate_with_host_budget(
         cfg,
-        &Qwen4PlanInputs {
-            available_vram: budget.saturating_sub(gpu_ckpt_bytes),
-            margin: 0,
-            scratch_reserve,
-            requested_streams: args.streams,
-            requested_capacity: args.context,
-            has_mtp,
-            kv_vram_bytes_per_pos_per_layer: kv_vram_per_layer,
-            default_cap_limit: cfg.max_position_embeddings,
-            gdn_state_elem_bytes,
-        },
+        &inputs,
         kv_host_per_layer,
         host_ram_budget,
     );

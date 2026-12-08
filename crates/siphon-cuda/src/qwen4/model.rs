@@ -4,6 +4,8 @@
 use std::{
     fs::File,
     io::{BufReader, BufWriter, Read, Write},
+    mem::ManuallyDrop,
+    ops::{Deref, DerefMut},
     path::Path,
     sync::{Arc, Mutex},
     time::Instant,
@@ -12,7 +14,7 @@ use std::{
 use anyhow::{Context as _, bail, ensure};
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _,
-    DevicePtrMut as _,
+    DevicePtrMut as _, DeviceRepr, ValidAsZeroBits,
 };
 use half::bf16;
 use siphon::Qwen4Config;
@@ -44,6 +46,7 @@ use crate::{
             Qwen4Weights,
         },
     },
+    vmm::{PagePool, Pooled},
 };
 
 pub use crate::qwen4::mtp_adaptive::{DEFAULT_QWEN4_DRAFT, MAX_QWEN4_DRAFT, MtpAdaptiveStats};
@@ -230,29 +233,140 @@ impl Qwen4KvMode {
     }
 }
 
+/// Shared CUDA VMM page pools backing dynamically mapped Qwen 4 KV caches and compressed
+/// indexer keys across concurrent slots.
+#[derive(Debug, Clone)]
+pub struct Qwen4KvPools {
+    /// Device VRAM page pool backing `k_comp_cache` (and GPU-resident KV for `bf16` / `fp8`).
+    pub gpu: PagePool,
+    /// Optional host-pinned VMM page pool backing `fp8-host` / `nvfp4-host` KV caches.
+    pub host: Option<PagePool>,
+}
+
+/// Device, UVA host-mapped, or VMM-pooled buffer exposing a fixed [`CudaSlice`] view.
+#[derive(Debug)]
+enum KvBuf<T> {
+    Device(CudaSlice<T>),
+    Host(HostMapped<T>),
+    Pooled {
+        view: ManuallyDrop<CudaSlice<T>>,
+        pooled: Pooled,
+    },
+}
+
+impl<T> KvBuf<T> {
+    fn alloc_device(stream: &Arc<CudaStream>, len: usize) -> anyhow::Result<Self>
+    where
+        T: DeviceRepr + ValidAsZeroBits,
+    {
+        Ok(Self::Device(stream.alloc_zeros::<T>(len)?))
+    }
+
+    fn alloc_host(stream: &Arc<CudaStream>, len: usize) -> anyhow::Result<Self>
+    where
+        T: DeviceRepr + ValidAsZeroBits + Copy,
+    {
+        Ok(Self::Host(HostMapped::alloc_zeros(stream, len)?))
+    }
+
+    fn reserve_pooled(
+        stream: &Arc<CudaStream>,
+        pool: &PagePool,
+        len: usize,
+    ) -> anyhow::Result<Self> {
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .context("pooled KV buffer byte size overflow")?;
+        let pooled = Pooled::reserve(pool, bytes)?;
+        // SAFETY: `pooled.ptr()` starts a fixed VMM reservation of at least `bytes` that lives
+        // for the lifetime of `KvBuf::Pooled`. `ManuallyDrop` ensures `cudarc` never calls
+        // `cuMemFree` on it; callers map pages up to the active position before launching kernels.
+        let view = unsafe { stream.upgrade_device_ptr::<T>(pooled.ptr(), len) };
+        Ok(Self::Pooled {
+            view: ManuallyDrop::new(view),
+            pooled,
+        })
+    }
+
+    fn pages_to(&self, elem_count: usize) -> usize {
+        match self {
+            Self::Pooled { pooled, .. } => {
+                pooled.pages_to(elem_count.saturating_mul(std::mem::size_of::<T>()))
+            }
+            Self::Device(_) | Self::Host(_) => 0,
+        }
+    }
+
+    fn ensure_mapped(
+        &mut self,
+        elem_count: usize,
+        zero: bool,
+        stream: &CudaStream,
+    ) -> anyhow::Result<()> {
+        if let Self::Pooled { pooled, .. } = self {
+            let bytes = elem_count.saturating_mul(std::mem::size_of::<T>());
+            if zero {
+                pooled.map_to(bytes, stream)?;
+            } else {
+                let _ = pooled.map_to_uninit(bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn unmap_all(&mut self) -> anyhow::Result<()> {
+        if let Self::Pooled { pooled, .. } = self {
+            pooled.unmap_from(0)?;
+        }
+        Ok(())
+    }
+}
+
+impl<T> Deref for KvBuf<T> {
+    type Target = CudaSlice<T>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Device(s) => s,
+            Self::Host(h) => h.slice(),
+            Self::Pooled { view, .. } => view,
+        }
+    }
+}
+
+impl<T> DerefMut for KvBuf<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Device(s) => s,
+            Self::Host(h) => h.slice_mut(),
+            Self::Pooled { view, .. } => view,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum QsaKvCache {
     Bf16 {
-        k: CudaSlice<bf16>,
-        v: CudaSlice<bf16>,
+        k: KvBuf<bf16>,
+        v: KvBuf<bf16>,
     },
     Fp8Gpu {
-        k_q: CudaSlice<u8>,
-        k_s: CudaSlice<bf16>,
-        v_q: CudaSlice<u8>,
-        v_s: CudaSlice<bf16>,
+        k_q: KvBuf<u8>,
+        k_s: KvBuf<bf16>,
+        v_q: KvBuf<u8>,
+        v_s: KvBuf<bf16>,
     },
     Fp8Host {
-        k_q: HostMapped<u8>,
-        k_s: HostMapped<bf16>,
-        v_q: HostMapped<u8>,
-        v_s: HostMapped<bf16>,
+        k_q: KvBuf<u8>,
+        k_s: KvBuf<bf16>,
+        v_q: KvBuf<u8>,
+        v_s: KvBuf<bf16>,
     },
     Nvfp4Host {
-        k_q: HostMapped<u8>,
-        k_s: HostMapped<bf16>,
-        v_q: HostMapped<u8>,
-        v_s: HostMapped<bf16>,
+        k_q: KvBuf<u8>,
+        k_s: KvBuf<bf16>,
+        v_q: KvBuf<u8>,
+        v_s: KvBuf<bf16>,
     },
 }
 
@@ -262,33 +376,161 @@ impl QsaKvCache {
         capacity: usize,
         cfg: &Qwen4Config,
         mode: Qwen4KvMode,
+        pools: Option<&Qwen4KvPools>,
     ) -> anyhow::Result<Self> {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let scale_dim = cfg.num_key_value_heads * (cfg.head_dim / 32);
         match mode {
-            Qwen4KvMode::Bf16 => Ok(Self::Bf16 {
-                k: stream.alloc_zeros::<bf16>(capacity * kv_dim)?,
-                v: stream.alloc_zeros::<bf16>(capacity * kv_dim)?,
-            }),
-            Qwen4KvMode::Fp8 => Ok(Self::Fp8Gpu {
-                k_q: stream.alloc_zeros::<u8>(capacity * kv_dim)?,
-                k_s: stream.alloc_zeros::<bf16>(capacity * scale_dim)?,
-                v_q: stream.alloc_zeros::<u8>(capacity * kv_dim)?,
-                v_s: stream.alloc_zeros::<bf16>(capacity * scale_dim)?,
-            }),
-            Qwen4KvMode::Fp8Host => Ok(Self::Fp8Host {
-                k_q: HostMapped::alloc_zeros(stream, capacity * kv_dim)?,
-                k_s: HostMapped::alloc_zeros(stream, capacity * scale_dim)?,
-                v_q: HostMapped::alloc_zeros(stream, capacity * kv_dim)?,
-                v_s: HostMapped::alloc_zeros(stream, capacity * scale_dim)?,
-            }),
-            Qwen4KvMode::Nvfp4Host => Ok(Self::Nvfp4Host {
-                k_q: HostMapped::alloc_zeros(stream, capacity * (kv_dim / 2))?,
-                k_s: HostMapped::alloc_zeros(stream, capacity * scale_dim)?,
-                v_q: HostMapped::alloc_zeros(stream, capacity * (kv_dim / 2))?,
-                v_s: HostMapped::alloc_zeros(stream, capacity * scale_dim)?,
-            }),
+            Qwen4KvMode::Bf16 => {
+                if let Some(p) = pools {
+                    Ok(Self::Bf16 {
+                        k: KvBuf::reserve_pooled(stream, &p.gpu, capacity * kv_dim)?,
+                        v: KvBuf::reserve_pooled(stream, &p.gpu, capacity * kv_dim)?,
+                    })
+                } else {
+                    Ok(Self::Bf16 {
+                        k: KvBuf::alloc_device(stream, capacity * kv_dim)?,
+                        v: KvBuf::alloc_device(stream, capacity * kv_dim)?,
+                    })
+                }
+            }
+            Qwen4KvMode::Fp8 => {
+                if let Some(p) = pools {
+                    Ok(Self::Fp8Gpu {
+                        k_q: KvBuf::reserve_pooled(stream, &p.gpu, capacity * kv_dim)?,
+                        k_s: KvBuf::reserve_pooled(stream, &p.gpu, capacity * scale_dim)?,
+                        v_q: KvBuf::reserve_pooled(stream, &p.gpu, capacity * kv_dim)?,
+                        v_s: KvBuf::reserve_pooled(stream, &p.gpu, capacity * scale_dim)?,
+                    })
+                } else {
+                    Ok(Self::Fp8Gpu {
+                        k_q: KvBuf::alloc_device(stream, capacity * kv_dim)?,
+                        k_s: KvBuf::alloc_device(stream, capacity * scale_dim)?,
+                        v_q: KvBuf::alloc_device(stream, capacity * kv_dim)?,
+                        v_s: KvBuf::alloc_device(stream, capacity * scale_dim)?,
+                    })
+                }
+            }
+            Qwen4KvMode::Fp8Host => {
+                if let Some(hp) = pools.and_then(|p| p.host.as_ref()) {
+                    Ok(Self::Fp8Host {
+                        k_q: KvBuf::reserve_pooled(stream, hp, capacity * kv_dim)?,
+                        k_s: KvBuf::reserve_pooled(stream, hp, capacity * scale_dim)?,
+                        v_q: KvBuf::reserve_pooled(stream, hp, capacity * kv_dim)?,
+                        v_s: KvBuf::reserve_pooled(stream, hp, capacity * scale_dim)?,
+                    })
+                } else {
+                    Ok(Self::Fp8Host {
+                        k_q: KvBuf::alloc_host(stream, capacity * kv_dim)?,
+                        k_s: KvBuf::alloc_host(stream, capacity * scale_dim)?,
+                        v_q: KvBuf::alloc_host(stream, capacity * kv_dim)?,
+                        v_s: KvBuf::alloc_host(stream, capacity * scale_dim)?,
+                    })
+                }
+            }
+            Qwen4KvMode::Nvfp4Host => {
+                if let Some(hp) = pools.and_then(|p| p.host.as_ref()) {
+                    Ok(Self::Nvfp4Host {
+                        k_q: KvBuf::reserve_pooled(stream, hp, capacity * (kv_dim / 2))?,
+                        k_s: KvBuf::reserve_pooled(stream, hp, capacity * scale_dim)?,
+                        v_q: KvBuf::reserve_pooled(stream, hp, capacity * (kv_dim / 2))?,
+                        v_s: KvBuf::reserve_pooled(stream, hp, capacity * scale_dim)?,
+                    })
+                } else {
+                    Ok(Self::Nvfp4Host {
+                        k_q: KvBuf::alloc_host(stream, capacity * (kv_dim / 2))?,
+                        k_s: KvBuf::alloc_host(stream, capacity * scale_dim)?,
+                        v_q: KvBuf::alloc_host(stream, capacity * (kv_dim / 2))?,
+                        v_s: KvBuf::alloc_host(stream, capacity * scale_dim)?,
+                    })
+                }
+            }
         }
+    }
+
+    fn needed_pages(&self, positions: usize, cfg: &Qwen4Config) -> (usize, usize) {
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let scale_dim = cfg.num_key_value_heads * (cfg.head_dim / 32);
+        match self {
+            Self::Bf16 { k, v } => (
+                k.pages_to(positions * kv_dim) + v.pages_to(positions * kv_dim),
+                0,
+            ),
+            Self::Fp8Gpu { k_q, k_s, v_q, v_s } => (
+                k_q.pages_to(positions * kv_dim)
+                    + k_s.pages_to(positions * scale_dim)
+                    + v_q.pages_to(positions * kv_dim)
+                    + v_s.pages_to(positions * scale_dim),
+                0,
+            ),
+            Self::Fp8Host { k_q, k_s, v_q, v_s } => (
+                0,
+                k_q.pages_to(positions * kv_dim)
+                    + k_s.pages_to(positions * scale_dim)
+                    + v_q.pages_to(positions * kv_dim)
+                    + v_s.pages_to(positions * scale_dim),
+            ),
+            Self::Nvfp4Host { k_q, k_s, v_q, v_s } => (
+                0,
+                k_q.pages_to(positions * (kv_dim / 2))
+                    + k_s.pages_to(positions * scale_dim)
+                    + v_q.pages_to(positions * (kv_dim / 2))
+                    + v_s.pages_to(positions * scale_dim),
+            ),
+        }
+    }
+
+    fn ensure_mapped(
+        &mut self,
+        positions: usize,
+        cfg: &Qwen4Config,
+        stream: &CudaStream,
+    ) -> anyhow::Result<()> {
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let scale_dim = cfg.num_key_value_heads * (cfg.head_dim / 32);
+        match self {
+            Self::Bf16 { k, v } => {
+                k.ensure_mapped(positions * kv_dim, true, stream)?;
+                v.ensure_mapped(positions * kv_dim, true, stream)?;
+            }
+            Self::Fp8Gpu { k_q, k_s, v_q, v_s } => {
+                k_q.ensure_mapped(positions * kv_dim, true, stream)?;
+                k_s.ensure_mapped(positions * scale_dim, true, stream)?;
+                v_q.ensure_mapped(positions * kv_dim, true, stream)?;
+                v_s.ensure_mapped(positions * scale_dim, true, stream)?;
+            }
+            Self::Fp8Host { k_q, k_s, v_q, v_s } => {
+                k_q.ensure_mapped(positions * kv_dim, false, stream)?;
+                k_s.ensure_mapped(positions * scale_dim, false, stream)?;
+                v_q.ensure_mapped(positions * kv_dim, false, stream)?;
+                v_s.ensure_mapped(positions * scale_dim, false, stream)?;
+            }
+            Self::Nvfp4Host { k_q, k_s, v_q, v_s } => {
+                k_q.ensure_mapped(positions * (kv_dim / 2), false, stream)?;
+                k_s.ensure_mapped(positions * scale_dim, false, stream)?;
+                v_q.ensure_mapped(positions * (kv_dim / 2), false, stream)?;
+                v_s.ensure_mapped(positions * scale_dim, false, stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn unmap_all(&mut self) -> anyhow::Result<()> {
+        match self {
+            Self::Bf16 { k, v } => {
+                k.unmap_all()?;
+                v.unmap_all()?;
+            }
+            Self::Fp8Gpu { k_q, k_s, v_q, v_s }
+            | Self::Fp8Host { k_q, k_s, v_q, v_s }
+            | Self::Nvfp4Host { k_q, k_s, v_q, v_s } => {
+                k_q.unmap_all()?;
+                k_s.unmap_all()?;
+                v_q.unmap_all()?;
+                v_s.unmap_all()?;
+            }
+        }
+        Ok(())
     }
 
     fn copy_slot(
@@ -393,7 +635,29 @@ impl QsaKvCache {
                 eps,
                 rope_theta,
             ),
-            Self::Fp8Gpu { k_q, k_s, v_q, v_s } => ops.qsa_prep_kv_fp8(
+            Self::Fp8Gpu { k_q, k_s, v_q, v_s } | Self::Fp8Host { k_q, k_s, v_q, v_s } => ops
+                .qsa_prep_kv_fp8(
+                    stream,
+                    q_proj_out,
+                    k_proj_out,
+                    v_proj_out,
+                    q_norm_w,
+                    k_norm_w,
+                    q_out,
+                    gate_out,
+                    k_q,
+                    k_s,
+                    v_q,
+                    v_s,
+                    start_pos_ptr,
+                    branch_parent_ptr,
+                    rows,
+                    num_q_heads,
+                    num_kv_heads,
+                    eps,
+                    rope_theta,
+                ),
+            Self::Nvfp4Host { k_q, k_s, v_q, v_s } => ops.qsa_prep_kv_nvfp4(
                 stream,
                 q_proj_out,
                 k_proj_out,
@@ -406,48 +670,6 @@ impl QsaKvCache {
                 k_s,
                 v_q,
                 v_s,
-                start_pos_ptr,
-                branch_parent_ptr,
-                rows,
-                num_q_heads,
-                num_kv_heads,
-                eps,
-                rope_theta,
-            ),
-            Self::Fp8Host { k_q, k_s, v_q, v_s } => ops.qsa_prep_kv_fp8(
-                stream,
-                q_proj_out,
-                k_proj_out,
-                v_proj_out,
-                q_norm_w,
-                k_norm_w,
-                q_out,
-                gate_out,
-                k_q.slice_mut(),
-                k_s.slice_mut(),
-                v_q.slice_mut(),
-                v_s.slice_mut(),
-                start_pos_ptr,
-                branch_parent_ptr,
-                rows,
-                num_q_heads,
-                num_kv_heads,
-                eps,
-                rope_theta,
-            ),
-            Self::Nvfp4Host { k_q, k_s, v_q, v_s } => ops.qsa_prep_kv_nvfp4(
-                stream,
-                q_proj_out,
-                k_proj_out,
-                v_proj_out,
-                q_norm_w,
-                k_norm_w,
-                q_out,
-                gate_out,
-                k_q.slice_mut(),
-                k_s.slice_mut(),
-                v_q.slice_mut(),
-                v_s.slice_mut(),
                 start_pos_ptr,
                 branch_parent_ptr,
                 rows,
@@ -562,10 +784,10 @@ impl QsaKvCache {
                         stream,
                         q,
                         gate,
-                        k_q.slice(),
-                        k_s.slice(),
-                        v_q.slice(),
-                        v_s.slice(),
+                        k_q,
+                        k_s,
+                        v_q,
+                        v_s,
                         selected_groups,
                         stage,
                         attn_out,
@@ -582,10 +804,10 @@ impl QsaKvCache {
                         stream,
                         q,
                         gate,
-                        k_q.slice(),
-                        k_s.slice(),
-                        v_q.slice(),
-                        v_s.slice(),
+                        k_q,
+                        k_s,
+                        v_q,
+                        v_s,
                         selected_groups,
                         attn_out,
                         start_pos_ptr,
@@ -604,10 +826,10 @@ impl QsaKvCache {
                     stream,
                     q,
                     gate,
-                    k_q.slice(),
-                    k_s.slice(),
-                    v_q.slice(),
-                    v_s.slice(),
+                    k_q,
+                    k_s,
+                    v_q,
+                    v_s,
                     selected_groups,
                     stage,
                     attn_out,
@@ -933,12 +1155,61 @@ struct GdnState {
 
 #[derive(Debug)]
 struct QsaState {
-    /// Key/value cache storage (BF16 on GPU, FP8-g32 on GPU, or FP8-g32 in host-mapped RAM).
+    /// Key/value cache storage (BF16 on GPU, FP8-g32 on GPU, or FP8/NVFP4-g32 in host RAM).
     kv: QsaKvCache,
     /// `[4, indexer_head_dim]` BF16 incomplete compression group tail.
     idx_tail: CudaSlice<bf16>,
     /// `[max_groups, indexer_head_dim]` BF16 compressed indexer keys.
-    k_comp_cache: CudaSlice<bf16>,
+    k_comp_cache: KvBuf<bf16>,
+}
+
+impl QsaState {
+    fn alloc(
+        stream: &Arc<CudaStream>,
+        capacity: usize,
+        cfg: &Qwen4Config,
+        kv_mode: Qwen4KvMode,
+        pools: Option<&Qwen4KvPools>,
+    ) -> anyhow::Result<Self> {
+        let max_groups = capacity.div_ceil(cfg.indexer_compress_ratio);
+        let k_comp_elems = max_groups.max(1) * cfg.indexer_head_dim;
+        let k_comp_cache = if let Some(p) = pools {
+            KvBuf::reserve_pooled(stream, &p.gpu, k_comp_elems)?
+        } else {
+            KvBuf::alloc_device(stream, k_comp_elems)?
+        };
+        Ok(Self {
+            kv: QsaKvCache::alloc(stream, capacity, cfg, kv_mode, pools)?,
+            idx_tail: stream.alloc_zeros::<bf16>(4 * cfg.indexer_head_dim)?,
+            k_comp_cache,
+        })
+    }
+
+    fn needed_pages(&self, positions: usize, cfg: &Qwen4Config) -> (usize, usize) {
+        let groups = positions.div_ceil(cfg.indexer_compress_ratio);
+        let idx_pages = self
+            .k_comp_cache
+            .pages_to(groups.max(1) * cfg.indexer_head_dim);
+        let (kv_gpu, kv_host) = self.kv.needed_pages(positions, cfg);
+        (idx_pages + kv_gpu, kv_host)
+    }
+
+    fn ensure_mapped(
+        &mut self,
+        positions: usize,
+        cfg: &Qwen4Config,
+        stream: &CudaStream,
+    ) -> anyhow::Result<()> {
+        let groups = positions.div_ceil(cfg.indexer_compress_ratio);
+        self.k_comp_cache
+            .ensure_mapped(groups.max(1) * cfg.indexer_head_dim, true, stream)?;
+        self.kv.ensure_mapped(positions, cfg, stream)
+    }
+
+    fn unmap_all(&mut self) -> anyhow::Result<()> {
+        self.k_comp_cache.unmap_all()?;
+        self.kv.unmap_all()
+    }
 }
 
 #[derive(Debug)]
@@ -976,11 +1247,11 @@ impl ExtraSlotState {
         capacity: usize,
         kv_mode: Qwen4KvMode,
         gdn_state_mode: Qwen4GdnStateMode,
+        pools: Option<&Qwen4KvPools>,
     ) -> anyhow::Result<Self> {
         let conv_dim = cfg.linear_conv_dim();
         let nv = cfg.linear_num_value_heads;
         let hc_h = cfg.hc_hidden_size();
-        let max_groups = capacity.div_ceil(cfg.indexer_compress_ratio);
         let eos = i64::from(cfg.primary_eos_id());
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -991,12 +1262,9 @@ impl ExtraSlotState {
                     conv: stream.alloc_zeros::<bf16>(3 * conv_dim)?,
                     recurrent: GdnRecurrentBuf::alloc(stream, nv * 128 * 128, gdn_state_mode)?,
                 }),
-                Qwen4AttnWeights::Full(_) => LayerState::Full(QsaState {
-                    kv: QsaKvCache::alloc(stream, capacity, cfg, kv_mode)?,
-                    idx_tail: stream.alloc_zeros::<bf16>(4 * cfg.indexer_head_dim)?,
-                    k_comp_cache: stream
-                        .alloc_zeros::<bf16>(max_groups.max(1) * cfg.indexer_head_dim)?,
-                }),
+                Qwen4AttnWeights::Full(_) => {
+                    LayerState::Full(QsaState::alloc(stream, capacity, cfg, kv_mode, pools)?)
+                }
             };
             layers.push(state);
             let ple = if lw.ple.is_some() {
@@ -1193,18 +1461,13 @@ impl BatchRuntime {
                                 k_or_kq.push(k.device_ptr(stream).0);
                                 v_or_ks.push(v.device_ptr(stream).0);
                             }
-                            QsaKvCache::Fp8Gpu { k_q, k_s, v_q, v_s } => {
+                            QsaKvCache::Fp8Gpu { k_q, k_s, v_q, v_s }
+                            | QsaKvCache::Fp8Host { k_q, k_s, v_q, v_s }
+                            | QsaKvCache::Nvfp4Host { k_q, k_s, v_q, v_s } => {
                                 k_or_kq.push(k_q.device_ptr(stream).0);
                                 v_or_ks.push(k_s.device_ptr(stream).0);
                                 v_quant_ptrs.push(v_q.device_ptr(stream).0);
                                 v_scale_ptrs.push(v_s.device_ptr(stream).0);
-                            }
-                            QsaKvCache::Fp8Host { k_q, k_s, v_q, v_s }
-                            | QsaKvCache::Nvfp4Host { k_q, k_s, v_q, v_s } => {
-                                k_or_kq.push(k_q.slice().device_ptr(stream).0);
-                                v_or_ks.push(k_s.slice().device_ptr(stream).0);
-                                v_quant_ptrs.push(v_q.slice().device_ptr(stream).0);
-                                v_scale_ptrs.push(v_s.slice().device_ptr(stream).0);
                             }
                         }
                     }
@@ -1612,8 +1875,8 @@ impl MtpRuntime {
         cfg: &Qwen4Config,
         capacity: usize,
         max_chunk: usize,
-        max_groups: usize,
         kv_mode: Qwen4KvMode,
+        pools: Option<&Qwen4KvPools>,
     ) -> anyhow::Result<Self> {
         let h = cfg.hidden_size;
         let hc_h = cfg.hc_hidden_size();
@@ -1632,12 +1895,7 @@ impl MtpRuntime {
             std::env::var("SIPHON_PROMPT_LOOKUP").ok().as_deref() != Some("0");
 
         Ok(Self {
-            state: QsaState {
-                kv: QsaKvCache::alloc(stream, capacity, cfg, kv_mode)?,
-                idx_tail: stream.alloc_zeros::<bf16>(4 * cfg.indexer_head_dim)?,
-                k_comp_cache: stream
-                    .alloc_zeros::<bf16>(max_groups.max(1) * cfg.indexer_head_dim)?,
-            },
+            state: QsaState::alloc(stream, capacity, cfg, kv_mode, pools)?,
             idx_tail_post0: stream.alloc_zeros::<bf16>(4 * cfg.indexer_head_dim)?,
             pos_dev: stream.alloc_zeros::<i32>(1)?,
             pos: 0,
@@ -3307,6 +3565,7 @@ pub struct Qwen4Model {
     dflash2: Option<Qwen4Dflash2Runtime>,
     abliteration: Option<Qwen4Abliteration>,
     kv_mode: Qwen4KvMode,
+    kv_pools: Option<Qwen4KvPools>,
     gdn_state_mode: Qwen4GdnStateMode,
     capacity: usize,
     pos: usize,
@@ -3370,10 +3629,6 @@ impl Qwen4Model {
     /// # Errors
     ///
     /// Returns an error if CUDA kernels fail to load or device/host allocations fail.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "initializes CUDA streams, ops, layer caches, scratch buffers, and optional MTP runtime"
-    )]
     pub fn new_with_options(
         gpu: &Gpu,
         config: Qwen4Config,
@@ -3381,6 +3636,37 @@ impl Qwen4Model {
         capacity: usize,
         kv_mode: Qwen4KvMode,
         gdn_state_mode: Qwen4GdnStateMode,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_pools(
+            gpu,
+            config,
+            weights,
+            capacity,
+            kv_mode,
+            gdn_state_mode,
+            None,
+        )
+    }
+
+    /// Allocates caches and scratch buffers for a Qwen 4 MoE model up to `capacity` tokens per
+    /// slot, optionally backing QSA KV caches and compressed indexer keys with shared CUDA VMM
+    /// [`Qwen4KvPools`] so many concurrent slots dynamically share total GPU/host KV memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA kernels fail to load or device/host allocations fail.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "initializes CUDA streams, ops, layer caches, scratch buffers, and optional MTP runtime"
+    )]
+    pub fn new_with_pools(
+        gpu: &Gpu,
+        config: Qwen4Config,
+        weights: Qwen4Weights,
+        capacity: usize,
+        kv_mode: Qwen4KvMode,
+        gdn_state_mode: Qwen4GdnStateMode,
+        kv_pools: Option<Qwen4KvPools>,
     ) -> anyhow::Result<Self> {
         ensure!(capacity > 0, "capacity must be positive");
         let stream = Arc::clone(gpu.stream());
@@ -3407,12 +3693,13 @@ impl Qwen4Model {
                     conv: stream.alloc_zeros::<bf16>(3 * conv_dim)?,
                     recurrent: GdnRecurrentBuf::alloc(&stream, nv * 128 * 128, gdn_state_mode)?,
                 }),
-                Qwen4AttnWeights::Full(_) => LayerState::Full(QsaState {
-                    kv: QsaKvCache::alloc(&stream, capacity, &config, kv_mode)?,
-                    idx_tail: stream.alloc_zeros::<bf16>(4 * config.indexer_head_dim)?,
-                    k_comp_cache: stream
-                        .alloc_zeros::<bf16>(max_groups.max(1) * config.indexer_head_dim)?,
-                }),
+                Qwen4AttnWeights::Full(_) => LayerState::Full(QsaState::alloc(
+                    &stream,
+                    capacity,
+                    &config,
+                    kv_mode,
+                    kv_pools.as_ref(),
+                )?),
             };
             layers.push(state);
 
@@ -3434,7 +3721,16 @@ impl Qwen4Model {
         // (>= 2 GiB free after KV cache allocation, e.g., RTX 5090 32 GiB even at 512K), raise
         // prefill chunk size to 2048 so grouped NVFP4 experts hit full `kTileT = 64` tiles
         // (`2048 * 8 / 256 = 64` tokens/expert) and halve MoE/dense weight reloads across long prompts.
-        let free_after_kv = gpu.memory().map_or(0, |m| m.free);
+        // Subtract any uncreated lazy GPU VMM pool pages so scratch sizing respects the pool budget.
+        let planned_uncreated_gpu = kv_pools.as_ref().map_or(0, |p| {
+            p.gpu
+                .total_pages()
+                .saturating_sub(p.gpu.created_pages())
+                .saturating_mul(p.gpu.page_bytes())
+        });
+        let free_after_kv = gpu
+            .memory()
+            .map_or(0, |m| m.free.saturating_sub(planned_uncreated_gpu));
         let high_headroom = free_after_kv >= ULTRA_HEADROOM_MIN_FREE_BYTES;
         let low_headroom = free_after_kv > 0 && free_after_kv < LOW_HEADROOM_MIN_FREE_BYTES;
         let default_chunk = if high_headroom {
@@ -3514,8 +3810,8 @@ impl Qwen4Model {
                     &config,
                     capacity,
                     max_chunk,
-                    max_groups,
                     kv_mode,
+                    kv_pools.as_ref(),
                 )?),
             )
         } else {
@@ -3551,6 +3847,7 @@ impl Qwen4Model {
             dflash2: None,
             abliteration: None,
             kv_mode,
+            kv_pools,
             gdn_state_mode,
             capacity,
             pos: 0,
@@ -4215,6 +4512,268 @@ impl Qwen4Model {
         Ok(())
     }
 
+    /// Returns the shared CUDA VMM KV/indexer page pools if this model was constructed in pooled
+    /// mode via [`Self::new_with_pools`].
+    #[must_use]
+    pub fn kv_pools(&self) -> Option<&Qwen4KvPools> {
+        self.kv_pools.as_ref()
+    }
+
+    fn layers_needed_pages(
+        layers: &[LayerState],
+        mtp: Option<&QsaState>,
+        positions: usize,
+        cfg: &Qwen4Config,
+    ) -> (usize, usize) {
+        let mut gpu = 0usize;
+        let mut host = 0usize;
+        for state in layers {
+            if let LayerState::Full(q) = state {
+                let (g, h) = q.needed_pages(positions, cfg);
+                gpu += g;
+                host += h;
+            }
+        }
+        if let Some(m) = mtp {
+            let (g, h) = m.needed_pages(positions, cfg);
+            gpu += g;
+            host += h;
+        }
+        (gpu, host)
+    }
+
+    fn layers_ensure_mapped(
+        layers: &mut [LayerState],
+        mtp: Option<&mut QsaState>,
+        positions: usize,
+        cfg: &Qwen4Config,
+        stream: &CudaStream,
+    ) -> anyhow::Result<()> {
+        for state in layers {
+            if let LayerState::Full(q) = state {
+                q.ensure_mapped(positions, cfg, stream)?;
+            }
+        }
+        if let Some(m) = mtp {
+            m.ensure_mapped(positions, cfg, stream)?;
+        }
+        Ok(())
+    }
+
+    fn layers_unmap_all(
+        layers: &mut [LayerState],
+        mtp: Option<&mut QsaState>,
+    ) -> anyhow::Result<()> {
+        for state in layers {
+            if let LayerState::Full(q) = state {
+                q.unmap_all()?;
+            }
+        }
+        if let Some(m) = mtp {
+            m.unmap_all()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_active_mapped(&mut self, target_positions: usize) -> anyhow::Result<()> {
+        let Some(pools) = &self.kv_pools else {
+            return Ok(());
+        };
+        let target = target_positions.min(self.capacity);
+        let (need_gpu, need_host) = Self::layers_needed_pages(
+            &self.layers,
+            self.mtp.as_ref().map(|m| &m.state),
+            target,
+            &self.config,
+        );
+        if need_gpu == 0 && need_host == 0 {
+            return Ok(());
+        }
+        let free_gpu = pools.gpu.free_pages();
+        ensure!(
+            need_gpu <= free_gpu,
+            "Qwen4 GPU KV pool exhausted: need {need_gpu} pages for {target} tokens, {free_gpu} free of {}",
+            pools.gpu.total_pages()
+        );
+        if let Some(hp) = &pools.host {
+            let free_host = hp.free_pages();
+            ensure!(
+                need_host <= free_host,
+                "Qwen4 host KV pool exhausted: need {need_host} pages for {target} tokens, {free_host} free of {}",
+                hp.total_pages()
+            );
+        }
+        Self::layers_ensure_mapped(
+            &mut self.layers,
+            self.mtp.as_mut().map(|m| &mut m.state),
+            target,
+            &self.config,
+            &self.stream,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "validates and maps pooled KV pages across slot 0 and extra batch slots"
+    )]
+    fn ensure_batch_slots_mapped(
+        pools: Option<&Qwen4KvPools>,
+        cfg: &Qwen4Config,
+        stream: &CudaStream,
+        capacity: usize,
+        slot0_layers: &mut [LayerState],
+        slot0_pos: usize,
+        mut slot0_mtp: Option<&mut QsaState>,
+        extra_slots: &mut [ExtraSlotState],
+        mut extra_mtp: Option<&mut [ExtraMtpSlot]>,
+        slots: &[usize],
+        extra_tokens: usize,
+    ) -> anyhow::Result<()> {
+        let Some(pools) = pools else {
+            return Ok(());
+        };
+        let mut need_gpu = 0usize;
+        let mut need_host = 0usize;
+        for &s in slots {
+            let (g, h) = if s == 0 {
+                let target = (slot0_pos + extra_tokens).min(capacity);
+                Self::layers_needed_pages(slot0_layers, slot0_mtp.as_deref(), target, cfg)
+            } else {
+                let extra = &extra_slots[s - 1];
+                let target = (extra.pos + extra_tokens).min(capacity);
+                let em = extra_mtp.as_deref().map(|v| &v[s - 1].state);
+                Self::layers_needed_pages(&extra.layers, em, target, cfg)
+            };
+            need_gpu += g;
+            need_host += h;
+        }
+        if need_gpu == 0 && need_host == 0 {
+            return Ok(());
+        }
+        let free_gpu = pools.gpu.free_pages();
+        ensure!(
+            need_gpu <= free_gpu,
+            "Qwen4 GPU KV pool exhausted in batch step: need {need_gpu} pages, {free_gpu} free of {}",
+            pools.gpu.total_pages()
+        );
+        if let Some(hp) = &pools.host {
+            let free_host = hp.free_pages();
+            ensure!(
+                need_host <= free_host,
+                "Qwen4 host KV pool exhausted in batch step: need {need_host} pages, {free_host} free of {}",
+                hp.total_pages()
+            );
+        }
+        for &s in slots {
+            if s == 0 {
+                let target = (slot0_pos + extra_tokens).min(capacity);
+                Self::layers_ensure_mapped(
+                    slot0_layers,
+                    slot0_mtp.as_deref_mut(),
+                    target,
+                    cfg,
+                    stream,
+                )?;
+            } else {
+                let extra = &mut extra_slots[s - 1];
+                let target = (extra.pos + extra_tokens).min(capacity);
+                let em = extra_mtp.as_deref_mut().map(|v| &mut v[s - 1].state);
+                Self::layers_ensure_mapped(&mut extra.layers, em, target, cfg, stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when `slot` has enough free pooled GPU and host pages (if pooled) to hold
+    /// `target_positions` tokens.
+    #[must_use]
+    pub fn can_admit_slot(&self, slot: usize, target_positions: usize) -> bool {
+        if target_positions > self.capacity {
+            return false;
+        }
+        let Some(pools) = &self.kv_pools else {
+            return true;
+        };
+        let (need_gpu, need_host) = if slot == 0 {
+            Self::layers_needed_pages(
+                &self.layers,
+                self.mtp.as_ref().map(|m| &m.state),
+                target_positions,
+                &self.config,
+            )
+        } else {
+            let Some(batch_rt) = &self.batch else {
+                return false;
+            };
+            let Some(extra) = batch_rt.extra_slots.get(slot - 1) else {
+                return false;
+            };
+            let em = batch_rt
+                .spec
+                .as_ref()
+                .and_then(|sp| sp.extra_mtp.get(slot - 1))
+                .map(|m| &m.state);
+            Self::layers_needed_pages(&extra.layers, em, target_positions, &self.config)
+        };
+        if need_gpu > pools.gpu.free_pages() {
+            return false;
+        }
+        pools
+            .host
+            .as_ref()
+            .is_none_or(|hp| need_host <= hp.free_pages())
+    }
+
+    /// Synchronizes queued GPU work and unmaps all VMM KV/indexer pages held by `slot`,
+    /// returning them to the shared [`Qwen4KvPools`]. No-op when not in pooled mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `slot` is out of range or CUDA synchronization/unmapping fails.
+    pub fn release_slot(&mut self, slot: usize) -> anyhow::Result<()> {
+        if self.kv_pools.is_none() {
+            return Ok(());
+        }
+        self.wait_batch_spec_commit()?;
+        self.stream.synchronize()?;
+        if slot == 0 {
+            self.pos = 0;
+            if let Some(mtp) = &mut self.mtp {
+                mtp.pos = 0;
+                mtp.pending_t1 = None;
+            }
+            Self::layers_unmap_all(&mut self.layers, self.mtp.as_mut().map(|m| &mut m.state))?;
+            return Ok(());
+        }
+        let batch_rt = self.batch.as_mut().context("batch runtime not reserved")?;
+        let extra = batch_rt
+            .extra_slots
+            .get_mut(slot - 1)
+            .with_context(|| format!("slot {slot} out of range"))?;
+        extra.pos = 0;
+        let em = batch_rt
+            .spec
+            .as_mut()
+            .and_then(|sp| sp.extra_mtp.get_mut(slot - 1))
+            .map(|m| {
+                m.pos = 0;
+                &mut m.state
+            });
+        Self::layers_unmap_all(&mut extra.layers, em)
+    }
+
+    /// Releases VMM pages held by every slot (`0..max_batch`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA synchronization or unmapping fails.
+    pub fn release_all_slots(&mut self) -> anyhow::Result<()> {
+        for s in 0..self.max_batch() {
+            self.release_slot(s)?;
+        }
+        Ok(())
+    }
+
     /// Prefills `tokens` in chunks (and synchronizes MTP KV cache if loaded) and returns the
     /// greedy next token ID for the last position.
     ///
@@ -4229,6 +4788,7 @@ impl Qwen4Model {
             self.pos + tokens.len(),
             self.capacity
         );
+        self.ensure_active_mapped(self.pos + tokens.len())?;
 
         if let Some(dflash2) = &mut self.dflash2 {
             dflash2.note_tokens(&self.stream, &self.weights.lm_head, tokens)?;
@@ -4419,6 +4979,7 @@ impl Qwen4Model {
             self.pos,
             self.capacity
         );
+        self.ensure_active_mapped(self.pos + 1)?;
         let sparse = (self.pos + 1) > self.config.indexer_budget;
 
         self.stage_ple_single(&[token], None)?;
@@ -4532,6 +5093,7 @@ impl Qwen4Model {
                 accepted: 0,
             });
         }
+        self.ensure_active_mapped((self.pos + k_max.max(lookup_k_max) + 1).min(self.capacity))?;
 
         let hc_h = self.config.hc_hidden_size();
         let vocab = self.config.vocab_size;
@@ -5656,6 +6218,7 @@ impl Qwen4Model {
         }
 
         let w = k + 1;
+        self.ensure_active_mapped((self.pos + w).min(self.capacity))?;
         let vocab = self.config.vocab_size;
         let old_pos = self.pos;
 
@@ -5857,6 +6420,7 @@ impl Qwen4Model {
 
         let max_tail = (k - 1).min(DFLASH2_BLOCK - 2);
         let max_w = max_tail + 2;
+        self.ensure_active_mapped((self.pos + max_w).min(self.capacity))?;
         let hc_h = self.config.hc_hidden_size();
         let vocab = self.config.vocab_size;
         let old_pos = self.pos;
@@ -6572,6 +7136,7 @@ impl Qwen4Model {
         );
 
         self.reset()?;
+        self.ensure_active_mapped(num_positions)?;
 
         let vocab = self.config.vocab_size;
         let h = self.config.hidden_size;
@@ -11199,6 +11764,7 @@ impl Qwen4Model {
                 self.capacity,
                 self.kv_mode,
                 self.gdn_state_mode,
+                self.kv_pools.as_ref(),
             )?);
         }
         let tables = BatchRuntime::build_ptr_tables(
@@ -11290,7 +11856,6 @@ impl Qwen4Model {
         let conv_dim = cfg.linear_conv_dim();
         let nk = cfg.linear_num_key_heads;
         let nv = cfg.linear_num_value_heads;
-        let max_groups = self.capacity.div_ceil(cfg.indexer_compress_ratio);
         let lookup_enabled = self
             .mtp
             .as_ref()
@@ -11299,13 +11864,13 @@ impl Qwen4Model {
         let mut extra_mtp = Vec::with_capacity(max_batch.saturating_sub(1));
         for _ in 1..max_batch {
             extra_mtp.push(ExtraMtpSlot {
-                state: QsaState {
-                    kv: QsaKvCache::alloc(&self.stream, self.capacity, cfg, self.kv_mode)?,
-                    idx_tail: self.stream.alloc_zeros::<bf16>(4 * cfg.indexer_head_dim)?,
-                    k_comp_cache: self
-                        .stream
-                        .alloc_zeros::<bf16>(max_groups.max(1) * cfg.indexer_head_dim)?,
-                },
+                state: QsaState::alloc(
+                    &self.stream,
+                    self.capacity,
+                    cfg,
+                    self.kv_mode,
+                    self.kv_pools.as_ref(),
+                )?,
                 idx_tail_post0: self.stream.alloc_zeros::<bf16>(4 * cfg.indexer_head_dim)?,
                 last_target_hyper: self.stream.alloc_zeros::<bf16>(hc_h)?,
                 pos: 0,
@@ -11349,18 +11914,13 @@ impl Qwen4Model {
                     k_or_kq.push(k.device_ptr(&self.stream).0);
                     v_or_ks.push(v.device_ptr(&self.stream).0);
                 }
-                QsaKvCache::Fp8Gpu { k_q, k_s, v_q, v_s } => {
+                QsaKvCache::Fp8Gpu { k_q, k_s, v_q, v_s }
+                | QsaKvCache::Fp8Host { k_q, k_s, v_q, v_s }
+                | QsaKvCache::Nvfp4Host { k_q, k_s, v_q, v_s } => {
                     k_or_kq.push(k_q.device_ptr(&self.stream).0);
                     v_or_ks.push(k_s.device_ptr(&self.stream).0);
                     v_quant_ptrs.push(v_q.device_ptr(&self.stream).0);
                     v_scale_ptrs.push(v_s.device_ptr(&self.stream).0);
-                }
-                QsaKvCache::Fp8Host { k_q, k_s, v_q, v_s }
-                | QsaKvCache::Nvfp4Host { k_q, k_s, v_q, v_s } => {
-                    k_or_kq.push(k_q.slice().device_ptr(&self.stream).0);
-                    v_or_ks.push(k_s.slice().device_ptr(&self.stream).0);
-                    v_quant_ptrs.push(v_q.slice().device_ptr(&self.stream).0);
-                    v_scale_ptrs.push(v_s.slice().device_ptr(&self.stream).0);
                 }
             }
         }
@@ -11725,6 +12285,20 @@ impl Qwen4Model {
                 slot_ids_h[i] = i32::try_from(s)?;
                 positions_h[i] = i32::try_from(pos)?;
             }
+
+            Self::ensure_batch_slots_mapped(
+                self.kv_pools.as_ref(),
+                &self.config,
+                &self.stream,
+                self.capacity,
+                &mut self.layers,
+                self.pos,
+                None,
+                &mut batch_rt.extra_slots,
+                None,
+                slots,
+                1,
+            )?;
 
             let all_greedy = samplings.iter().all(Sampling::is_greedy);
             let need_logits = !all_greedy
@@ -13996,6 +14570,20 @@ impl Qwen4Model {
                 mtp_pos_h[i] = i32::try_from(mpos)?;
             }
 
+            Self::ensure_batch_slots_mapped(
+                self.kv_pools.as_ref(),
+                &self.config,
+                &self.stream,
+                self.capacity,
+                &mut self.layers,
+                self.pos,
+                self.mtp.as_mut().map(|m| &mut m.state),
+                &mut batch_rt.extra_slots,
+                batch_rt.spec.as_mut().map(|sp| sp.extra_mtp.as_mut_slice()),
+                slots,
+                w,
+            )?;
+
             let need_verify_logits = !all_greedy
                 || self.linear.cublaslt.is_some()
                 || self.weights.lm_head.k() != 2048
@@ -14816,5 +15404,13 @@ impl siphon::BatchModel for Qwen4Model {
         samplings: &[Self::Sampling],
     ) -> anyhow::Result<Vec<u32>> {
         Self::step_batch(self, slots, tokens, samplings)
+    }
+
+    fn can_admit(&self, slot: usize, prompt_tokens: usize) -> bool {
+        self.can_admit_slot(slot, prompt_tokens)
+    }
+
+    fn release_slot(&mut self, slot: usize) {
+        let _ = Self::release_slot(self, slot);
     }
 }

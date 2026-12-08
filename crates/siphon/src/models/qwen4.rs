@@ -196,6 +196,183 @@ impl Qwen4CapacityPlan {
     }
 }
 
+/// Computed stream count, per-slot max context, and shared GPU/host VMM page-pool sizes for
+/// a pooled multi-stream Qwen 4 deployment (`streams > 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen4PooledPlan {
+    /// Admitted concurrent stream count (`<= requested_streams`).
+    pub streams: usize,
+    /// Maximum context length per individual stream (up to `max_position_embeddings`).
+    pub slot_capacity: usize,
+    /// Total pooled KV capacity across all active streams combined (in tokens).
+    pub pooled_tokens: usize,
+    /// Fixed per-slot state VRAM (GDN conv + recurrent state + PLE conv) in bytes.
+    pub fixed_per_slot: usize,
+    /// Variable per-slot QSA VRAM bytes per token position (compressed indexer + optional GPU KV).
+    pub qsa_vram_bytes_per_pos: usize,
+    /// GPU VMM page pool budget in pages of `gpu_page_bytes`.
+    pub gpu_pool_pages: usize,
+    /// GPU VMM page pool budget in bytes (`gpu_pool_pages * gpu_page_bytes`).
+    pub gpu_pool_bytes: usize,
+    /// Host VMM page pool budget in pages of `host_page_bytes` (`0` for GPU-resident KV).
+    pub host_pool_pages: usize,
+    /// Host VMM page pool budget in bytes (`host_pool_pages * host_page_bytes`).
+    pub host_pool_bytes: usize,
+}
+
+impl Qwen4PooledPlan {
+    /// Default CUDA VMM allocation granularity (`2 MiB`) used by offline planning (`siphon plan`).
+    pub const DEFAULT_PAGE_BYTES: usize = 2 << 20;
+
+    fn tokens_in_budget(
+        budget_bytes: usize,
+        qsa_per_pos: usize,
+        mtp_per_pos: usize,
+        max_slot_cap: usize,
+        max_total_tokens: usize,
+    ) -> usize {
+        if qsa_per_pos == 0 {
+            return max_total_tokens;
+        }
+        let slot0_rate = qsa_per_pos.saturating_add(mtp_per_pos);
+        let slot0_full = max_slot_cap.saturating_mul(slot0_rate);
+        let tokens = if budget_bytes <= slot0_full {
+            budget_bytes / slot0_rate.max(1)
+        } else {
+            let mtp_bytes = max_slot_cap.saturating_mul(mtp_per_pos);
+            budget_bytes.saturating_sub(mtp_bytes) / qsa_per_pos
+        };
+        tokens.min(max_total_tokens)
+    }
+
+    /// Sizes concurrent streams, per-slot max context, and shared GPU/host VMM page pools.
+    ///
+    /// Unlike [`Qwen4CapacityPlan::estimate_with_host_budget`], physical KV and compressed-indexer
+    /// pages are shared dynamically across active slots, so any single stream can grow up to
+    /// `slot_capacity` (`<= 1M`) while total active tokens across all streams share
+    /// `pooled_tokens` (e.g., `8M+` tokens across 16–32 streams on 64–128 GiB host RAM).
+    #[must_use]
+    pub fn estimate(
+        config: &Qwen4Config,
+        inputs: &Qwen4PlanInputs,
+        kv_host_bytes_per_pos_per_layer: usize,
+        host_ram_budget: Option<usize>,
+        gpu_page_bytes: usize,
+        host_page_bytes: usize,
+    ) -> Self {
+        let gpu_page = gpu_page_bytes.max(1);
+        let host_page = host_page_bytes.max(1);
+        let avail_vram = inputs
+            .available_vram
+            .saturating_sub(inputs.margin.saturating_add(inputs.scratch_reserve));
+        let fixed_per_slot =
+            Qwen4CapacityPlan::fixed_per_slot_bytes(config, inputs.gdn_state_elem_bytes);
+        let qsa_layers = config.num_full_attention_layers();
+        let qsa_vram_bytes_per_pos =
+            qsa_layers.saturating_mul(inputs.kv_vram_bytes_per_pos_per_layer);
+        let mtp_vram_per_pos =
+            usize::from(inputs.has_mtp).saturating_mul(inputs.kv_vram_bytes_per_pos_per_layer);
+        let qsa_host_bytes_per_pos = qsa_layers.saturating_mul(kv_host_bytes_per_pos_per_layer);
+        let mtp_host_per_pos =
+            usize::from(inputs.has_mtp).saturating_mul(kv_host_bytes_per_pos_per_layer);
+
+        let requested_streams = inputs.requested_streams.clamp(1, MAX_QWEN4_STREAMS);
+        let requested_cap = inputs
+            .requested_capacity
+            .unwrap_or(config.max_position_embeddings)
+            .clamp(2048, config.max_position_embeddings);
+
+        // Minimum GPU pool needed to map at least 1 page per QSA (+ optional MTP) buffer:
+        // host-KV puts only `k_comp_cache` (1 buffer/layer) on GPU; GPU-resident KV adds up to
+        // 4 KV buffers/layer (`k_q`, `v_q`, `k_s`, `v_s`) for 5 buffers/layer total.
+        let gpu_bufs_per_layer = if qsa_host_bytes_per_pos > 0 { 1 } else { 5 };
+        let min_gpu_layers = qsa_layers.saturating_add(usize::from(inputs.has_mtp));
+        let min_gpu_pool = min_gpu_layers
+            .saturating_mul(gpu_bufs_per_layer)
+            .saturating_mul(gpu_page);
+
+        let mut streams = requested_streams;
+        while streams > 1 {
+            let need_vram = fixed_per_slot
+                .saturating_mul(streams)
+                .saturating_add(min_gpu_pool);
+            if need_vram <= avail_vram {
+                break;
+            }
+            streams -= 1;
+        }
+
+        let max_total_tokens = streams.saturating_mul(requested_cap);
+        let avail_for_gpu_pool = avail_vram.saturating_sub(fixed_per_slot.saturating_mul(streams));
+        let max_needed_gpu_bytes = qsa_vram_bytes_per_pos
+            .saturating_mul(max_total_tokens)
+            .saturating_add(mtp_vram_per_pos.saturating_mul(requested_cap))
+            .saturating_add(
+                // One page per GPU buffer per layer per stream rounding slack so active streams
+                // never starve on 2 MiB boundaries when near full utilization.
+                streams
+                    .saturating_mul(qsa_layers)
+                    .saturating_add(usize::from(inputs.has_mtp))
+                    .saturating_mul(gpu_bufs_per_layer)
+                    .saturating_mul(gpu_page),
+            );
+        let gpu_pool_pages = avail_for_gpu_pool.min(max_needed_gpu_bytes) / gpu_page;
+        let gpu_pool_bytes = gpu_pool_pages.saturating_mul(gpu_page);
+
+        let gpu_tokens = Self::tokens_in_budget(
+            gpu_pool_bytes,
+            qsa_vram_bytes_per_pos,
+            mtp_vram_per_pos,
+            requested_cap,
+            max_total_tokens,
+        );
+
+        let (host_pool_pages, host_pool_bytes, host_tokens) = if qsa_host_bytes_per_pos > 0 {
+            // Up to 4 buffers per QSA layer (k_q, v_q, k_s, v_s) page-alignment slack per stream.
+            let max_needed_host_bytes = qsa_host_bytes_per_pos
+                .saturating_mul(max_total_tokens)
+                .saturating_add(mtp_host_per_pos.saturating_mul(requested_cap))
+                .saturating_add(
+                    streams
+                        .saturating_mul(qsa_layers)
+                        .saturating_add(usize::from(inputs.has_mtp))
+                        .saturating_mul(4)
+                        .saturating_mul(host_page),
+                );
+            let budget = host_ram_budget.unwrap_or(max_needed_host_bytes);
+            let pages = budget.min(max_needed_host_bytes) / host_page;
+            let bytes = pages.saturating_mul(host_page);
+            let tokens = Self::tokens_in_budget(
+                bytes,
+                qsa_host_bytes_per_pos,
+                mtp_host_per_pos,
+                requested_cap,
+                max_total_tokens,
+            );
+            (pages, bytes, tokens)
+        } else {
+            (0, 0, max_total_tokens)
+        };
+
+        let pooled_tokens = gpu_tokens.min(host_tokens).min(max_total_tokens);
+        let slot_capacity = requested_cap
+            .min(pooled_tokens)
+            .clamp(2048, config.max_position_embeddings);
+
+        Self {
+            streams,
+            slot_capacity,
+            pooled_tokens,
+            fixed_per_slot,
+            qsa_vram_bytes_per_pos,
+            gpu_pool_pages,
+            gpu_pool_bytes,
+            host_pool_pages,
+            host_pool_bytes,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +522,75 @@ mod tests {
         assert_eq!(
             Qwen4CapacityPlan::default_host_kv_budget(8usize << 30),
             4usize << 30
+        );
+    }
+
+    #[test]
+    fn pooled_plan_reaches_8m_plus_tokens_on_32gb_gpu_and_64gb_ram() {
+        let cfg = test_qwen4_config();
+        let nvfp4_host_per_layer = 2 * cfg.num_key_value_heads * (cfg.head_dim / 2)
+            + 2 * cfg.num_key_value_heads * (cfg.head_dim / 32) * 2;
+        assert_eq!(nvfp4_host_per_layer, 576);
+        let inputs = Qwen4PlanInputs {
+            // RTX 5090 ~11.5 GiB free after weights
+            available_vram: (11usize << 30) + (512usize << 20),
+            margin: 256usize << 20,
+            scratch_reserve: 960usize << 20,
+            requested_streams: 32,
+            requested_capacity: None,
+            has_mtp: true,
+            kv_vram_bytes_per_pos_per_layer: 64,
+            default_cap_limit: 524_288,
+            gdn_state_elem_bytes: DEFAULT_GDN_STATE_ELEM_BYTES,
+        };
+        let plan = Qwen4PooledPlan::estimate(
+            &cfg,
+            &inputs,
+            nvfp4_host_per_layer,
+            Some(48usize << 30),
+            Qwen4PooledPlan::DEFAULT_PAGE_BYTES,
+            Qwen4PooledPlan::DEFAULT_PAGE_BYTES,
+        );
+        assert_eq!(plan.streams, 32);
+        assert_eq!(plan.slot_capacity, 1_048_576);
+        assert!(
+            plan.pooled_tokens > 8_200_000,
+            "expected >8.2M pooled tokens on 32 GiB GPU + 64 GiB RAM, got {}",
+            plan.pooled_tokens
+        );
+        assert!(plan.host_pool_bytes <= (48usize << 30));
+    }
+
+    #[test]
+    fn pooled_plan_allows_full_1m_solo_stream_within_24gb_gpu_multi_stream_pool() {
+        let cfg = test_qwen4_config();
+        let nvfp4_host_per_layer = 576;
+        let inputs = Qwen4PlanInputs {
+            // 24 GiB desktop GPU with ~3.5 GiB free after weights
+            available_vram: (3usize << 30) + (512usize << 20),
+            margin: 256usize << 20,
+            scratch_reserve: 512usize << 20,
+            requested_streams: 16,
+            requested_capacity: None,
+            has_mtp: false,
+            kv_vram_bytes_per_pos_per_layer: 64,
+            default_cap_limit: 524_288,
+            gdn_state_elem_bytes: DEFAULT_GDN_STATE_ELEM_BYTES,
+        };
+        let plan = Qwen4PooledPlan::estimate(
+            &cfg,
+            &inputs,
+            nvfp4_host_per_layer,
+            Some(22usize << 30),
+            Qwen4PooledPlan::DEFAULT_PAGE_BYTES,
+            Qwen4PooledPlan::DEFAULT_PAGE_BYTES,
+        );
+        assert_eq!(plan.streams, 16);
+        assert_eq!(plan.slot_capacity, 1_048_576);
+        assert!(
+            plan.pooled_tokens > 3_500_000,
+            "expected >3.5M pooled tokens on 24 GiB GPU + 32 GiB RAM, got {}",
+            plan.pooled_tokens
         );
     }
 }

@@ -5,24 +5,37 @@ use std::time::Instant;
 use siphon::{
     Checkpoint, Qwen4Config,
     memory::{DEFAULT_MARGIN, gib},
-    models::qwen4::{Qwen4CapacityPlan, Qwen4PlanInputs, available_host_ram_bytes},
+    models::qwen4::{
+        Qwen4CapacityPlan, Qwen4PlanInputs, Qwen4PooledPlan, available_host_ram_bytes,
+    },
 };
 use siphon_cuda::{
     Gpu,
     model::Sampling as ModelSampling,
     qwen4::{
         DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, Qwen4Abliteration, Qwen4Dflash2Weights,
-        Qwen4GdnStateMode, Qwen4KvMode, Qwen4Model, Qwen4Weights,
+        Qwen4GdnStateMode, Qwen4KvMode, Qwen4KvPools, Qwen4Model, Qwen4Weights,
     },
+    vmm::{PagePool, granularity as vmm_granularity, host_granularity as vmm_host_granularity},
 };
 
-use super::{Engine, Options, batch::start_continuous_batch};
+use super::{Engine, Options, batch::start_continuous_batch_with_hook};
 use crate::serve::log::log;
 
 pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
     let queue_len = options.queue;
     let options = options.clone();
-    start_continuous_batch("qwen4-engine", queue_len, stop, move || load(&options))
+    start_continuous_batch_with_hook(
+        "qwen4-engine",
+        queue_len,
+        stop,
+        move || load(&options),
+        |model, control| {
+            if let Some(pools) = model.kv_pools() {
+                let _ = control.kv_pool.set(pools.gpu.usage());
+            }
+        },
+    )
 }
 
 #[expect(
@@ -159,23 +172,90 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         None
     };
-    let plan = Qwen4CapacityPlan::estimate_with_host_budget(
-        &config,
-        &Qwen4PlanInputs {
-            available_vram: mem.free,
-            margin,
-            scratch_reserve,
-            requested_streams: options.streams,
-            requested_capacity: options.capacity,
-            has_mtp,
-            kv_vram_bytes_per_pos_per_layer: kv_mode.vram_bytes_per_pos_per_layer(&config),
-            default_cap_limit,
-            gdn_state_elem_bytes,
+    let kv_vram_per_layer = kv_mode.vram_bytes_per_pos_per_layer(&config);
+    let plan_inputs = Qwen4PlanInputs {
+        available_vram: mem.free,
+        margin,
+        scratch_reserve: if options.streams > 1 && has_spec {
+            960usize << 20
+        } else if options.streams > 1 {
+            512usize << 20
+        } else {
+            scratch_reserve
         },
-        kv_host_per_layer,
-        host_ram_budget,
-    );
-    let (streams, capacity) = (plan.streams, plan.capacity);
+        requested_streams: options.streams,
+        requested_capacity: options.capacity,
+        has_mtp,
+        kv_vram_bytes_per_pos_per_layer: kv_vram_per_layer,
+        default_cap_limit,
+        gdn_state_elem_bytes,
+    };
+
+    // For multi-stream serving (`streams > 1`), use shared CUDA VMM GPU + host page pools when
+    // supported so many concurrent slots dynamically share 8M+ total KV tokens while letting any
+    // individual stream grow up to `slot_capacity` (`<= 1M`).
+    let vmm_caps = if options.streams > 1 {
+        match vmm_granularity(gpu.context()) {
+            Ok((gpu_page, _)) => {
+                if kv_host_per_layer > 0 {
+                    vmm_host_granularity(gpu.context())
+                        .ok()
+                        .map(|(host_page, _)| (gpu_page, host_page))
+                } else {
+                    Some((gpu_page, gpu_page))
+                }
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let (streams, capacity, kv_pools, static_host_kv_bytes, pooled_plan_opt) =
+        if let Some((gpu_page, host_page)) = vmm_caps {
+            let pooled = Qwen4PooledPlan::estimate(
+                &config,
+                &plan_inputs,
+                kv_host_per_layer,
+                host_ram_budget,
+                gpu_page,
+                host_page,
+            );
+            let gpu_pool = PagePool::new_device_lazy(gpu.context(), pooled.gpu_pool_pages)?;
+            let host_pool = if kv_host_per_layer > 0 && pooled.host_pool_pages > 0 {
+                Some(PagePool::new_host_lazy(
+                    gpu.context(),
+                    pooled.host_pool_pages,
+                )?)
+            } else {
+                None
+            };
+            (
+                pooled.streams,
+                pooled.slot_capacity,
+                Some(Qwen4KvPools {
+                    gpu: gpu_pool,
+                    host: host_pool,
+                }),
+                0usize,
+                Some(pooled),
+            )
+        } else {
+            let plan = Qwen4CapacityPlan::estimate_with_host_budget(
+                &config,
+                &plan_inputs,
+                kv_host_per_layer,
+                host_ram_budget,
+            );
+            (
+                plan.streams,
+                plan.capacity,
+                None,
+                plan.total_host_kv_bytes,
+                None,
+            )
+        };
+
     let abliteration = if let Some(path) = &options.abliterate {
         Some(Qwen4Abliteration::load(
             gpu.stream(),
@@ -186,8 +266,15 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         None
     };
-    let mut model =
-        Qwen4Model::new_with_options(&gpu, config, weights, capacity, kv_mode, gdn_state_mode)?;
+    let mut model = Qwen4Model::new_with_pools(
+        &gpu,
+        config,
+        weights,
+        capacity,
+        kv_mode,
+        gdn_state_mode,
+        kv_pools,
+    )?;
     if streams > 1 {
         model.reserve_batch(streams)?;
     }
@@ -216,6 +303,22 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         model.warmup_mtp_graphs(DEFAULT_QWEN4_DRAFT, ModelSampling::GREEDY)?;
     }
     model.reset()?;
+    // Unmap warmup pages and lock down the exact remaining VRAM into the GPU VMM page pool
+    // (while keeping the host VMM pool lazy so idle servers pin 0 GiB of host KV RAM).
+    if let Some(pools) = model.kv_pools().cloned() {
+        model.release_all_slots()?;
+        gpu.trim_mem_pool()?;
+        let post_warm = gpu.memory()?;
+        let page = pools.gpu.page_bytes();
+        let avail_extra_pages = post_warm.free.saturating_sub(margin) / page;
+        let safe_gpu_pages = pools
+            .gpu
+            .created_pages()
+            .saturating_add(avail_extra_pages)
+            .min(pools.gpu.total_pages());
+        pools.gpu.set_max_pages(safe_gpu_pages);
+        pools.gpu.preallocate_all()?;
+    }
     let after = gpu.memory()?;
     let draft_tag = if model.has_dflash2() {
         " + DFlash2"
@@ -229,10 +332,30 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         ""
     };
-    let host_kv_tag = if plan.total_host_kv_bytes > 0 {
-        format!(", {} GiB pinned host KV", gib(plan.total_host_kv_bytes))
+    let kv_pool_tag = if let (Some(pools), Some(pp)) = (model.kv_pools(), pooled_plan_opt) {
+        let gpu_bytes = pools.gpu.total_pages() * pools.gpu.page_bytes();
+        if let Some(hp) = &pools.host {
+            let host_bytes = hp.total_pages() * hp.page_bytes();
+            format!(
+                "pooled {} tokens across {streams} streams (max {capacity}/stream, {} GiB GPU pool, up to {} GiB lazy host pool)",
+                pp.pooled_tokens,
+                gib(gpu_bytes),
+                gib(host_bytes),
+            )
+        } else {
+            format!(
+                "pooled {} tokens across {streams} streams (max {capacity}/stream, {} GiB GPU pool)",
+                pp.pooled_tokens,
+                gib(gpu_bytes),
+            )
+        }
+    } else if static_host_kv_bytes > 0 {
+        format!(
+            "capacity {capacity} tokens, {} GiB pinned host KV",
+            gib(static_host_kv_bytes)
+        )
     } else {
-        String::new()
+        format!("capacity {capacity} tokens")
     };
     let ple_tag = if model.has_mmap_ple() {
         ", ple=mmap"
@@ -245,7 +368,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         String::new()
     };
     log!(
-        "loaded Qwen4-35B-A3B [{}]{draft_tag}{ablit_tag} (kv={}, streams={streams}{ple_tag}{offload_tag}) in {:.1} s: capacity {capacity} tokens{host_kv_tag}, {}/{} GiB VRAM free",
+        "loaded Qwen4-35B-A3B [{}]{draft_tag}{ablit_tag} (kv={}, streams={streams}{ple_tag}{offload_tag}) in {:.1} s: {kv_pool_tag}, {}/{} GiB VRAM free",
         model.format_label(),
         model.kv_mode().label(),
         t0.elapsed().as_secs_f64(),
