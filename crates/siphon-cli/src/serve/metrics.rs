@@ -11,7 +11,7 @@
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -193,15 +193,9 @@ impl SchedulerState {
 
 impl SchedulerMetrics {
     fn state(&self) -> std::sync::MutexGuard<'_, SchedulerState> {
-        self.0.lock().expect("scheduler metrics lock poisoned")
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "windows",
-        all(target_os = "macos", target_arch = "aarch64"),
-        test
-    ))]
     pub fn start(self: &Arc<Self>) -> ActiveStream {
         let mut stream = ActiveStream {
             metrics: Arc::clone(self),
@@ -211,22 +205,10 @@ impl SchedulerMetrics {
         stream
     }
 
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "windows",
-        all(target_os = "macos", target_arch = "aarch64"),
-        test
-    ))]
     pub fn prefill(&self, tokens: usize) {
         self.state().prefill_tokens += tokens as u64;
     }
 
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "windows",
-        all(target_os = "macos", target_arch = "aarch64"),
-        test
-    ))]
     pub fn decode(&self, streams: usize, tokens: usize, elapsed: Duration) {
         let mut state = self.state();
         let (total_tokens, total_time) = state.decode.entry(streams).or_default();
@@ -246,7 +228,6 @@ impl SchedulerMetrics {
         *total_seconds += seconds;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows", test))]
     pub fn speculation(&self, proposed: usize, accepted: usize, fallback_steps: usize) {
         let mut state = self.state();
         state.proposed += proposed as u64;
@@ -345,12 +326,6 @@ impl SchedulerMetrics {
 }
 
 /// Where an admitted request is in the scheduler.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "windows",
-    all(target_os = "macos", target_arch = "aarch64"),
-    test
-))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StreamPhase {
     Prefill,
@@ -360,23 +335,11 @@ pub enum StreamPhase {
 }
 
 /// Removes a request from the phase gauges when it leaves the scheduler.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "windows",
-    all(target_os = "macos", target_arch = "aarch64"),
-    test
-))]
 pub struct ActiveStream {
     metrics: Arc<SchedulerMetrics>,
     phase: Option<StreamPhase>,
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "windows",
-    all(target_os = "macos", target_arch = "aarch64"),
-    test
-))]
 impl ActiveStream {
     pub fn set(&mut self, phase: Option<StreamPhase>) {
         if self.phase == phase {
@@ -398,12 +361,6 @@ impl ActiveStream {
     }
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "windows",
-    all(target_os = "macos", target_arch = "aarch64"),
-    test
-))]
 impl Drop for ActiveStream {
     fn drop(&mut self) {
         self.set(None);
@@ -443,7 +400,7 @@ impl Metrics {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().expect("metrics lock poisoned")
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Starts tracking a request of `prompt` tokens that the engine queued: 0 for every

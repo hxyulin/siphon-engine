@@ -105,6 +105,9 @@ pub struct Parser {
     header: Vec<u32>,
     tool: Vec<u32>,
     tool_name: Vec<u32>,
+    /// Forced function name from `Ending::Call(name)` on non-Inkling protocols whose prompts
+    /// prefill the function header before the generated tokens begin.
+    forced_tool: Option<String>,
     /// The open tool block's text, and the part of it before its arguments.
     tool_text: Detokenizer,
     tool_scratch: String,
@@ -170,12 +173,18 @@ impl Parser {
                 }
             }
         };
+        let forced_tool = match (vocab.protocol, ending) {
+            (ChatProtocol::Inkling(_), _) => None,
+            (_, Ending::Call(name)) => Some((*name).to_owned()),
+            _ => None,
+        };
         Self {
             protocol: vocab.protocol,
             state,
             header: Vec::new(),
             tool: Vec::new(),
             tool_name,
+            forced_tool,
             tool_text: Detokenizer::default(),
             tool_scratch: String::new(),
             tool_head: String::new(),
@@ -463,28 +472,140 @@ impl Parser {
         }
         let raw = vocab.decode(&ids);
         let header = vocab.decode(&self.tool_name);
+        let forced = self.forced_tool.take();
+        let xml_protocol = matches!(
+            self.protocol,
+            ChatProtocol::ChatMl(ChatMlSpecial {
+                xml_tool_calls: true,
+                ..
+            })
+        );
+
+        // Forced named tool call reconstruction on non-Inkling protocols.
+        if let Some(name) = forced {
+            if xml_protocol {
+                let prefixed = if raw.trim_start().starts_with("<function=") {
+                    raw.clone()
+                } else {
+                    format!("<function={name}>\n{raw}")
+                };
+                let calls = parse_xml_tool_calls(&prefixed);
+                if !calls.is_empty() {
+                    emit_tool_calls(calls, delta);
+                    return;
+                }
+            } else {
+                let quoted = serde_json::to_string(&name).expect("string JSON encodes");
+                let candidate = format!("{{\"name\":{quoted},\"arguments\":{raw}");
+                let parsed = serde_json::from_str::<Value>(&candidate).or_else(|_| {
+                    let closed = format!("{candidate}}}");
+                    serde_json::from_str::<Value>(&closed)
+                });
+                if let Ok(Value::Object(mut payload)) = parsed {
+                    let arguments = extract_json_arguments(&mut payload);
+                    emit_tool_calls(vec![ToolCall { name, arguments }], delta);
+                    return;
+                }
+            }
+        }
+
+        // Qwen 4 / Qwen3-Coder XML tool call blocks (`<function=name><parameter=k>v</parameter></function>`).
+        if raw.contains("<function=") {
+            let calls = parse_xml_tool_calls(&raw);
+            if !calls.is_empty() {
+                emit_tool_calls(calls, delta);
+                return;
+            }
+        }
+
         match serde_json::from_str::<Value>(&raw) {
             Ok(Value::Object(mut payload)) => {
                 let name = match payload.remove("name") {
                     Some(Value::String(name)) => name,
                     _ => header,
                 };
-                let arguments = match payload
-                    .remove("args")
-                    .or_else(|| payload.remove("arguments"))
-                {
-                    Some(args @ Value::Object(_)) => args.to_string(),
-                    Some(Value::String(s)) => s,
-                    _ => "{}".to_owned(),
-                };
-                delta.tool_part(ToolPart::Start(name.clone()));
-                delta.tool_part(ToolPart::Arguments(arguments.clone()));
-                delta.tool_part(ToolPart::End);
-                delta.tool_calls.push(ToolCall { name, arguments });
+                let arguments = extract_json_arguments(&mut payload);
+                emit_tool_calls(vec![ToolCall { name, arguments }], delta);
             }
             _ => delta.content += &raw,
         }
     }
+}
+
+fn emit_tool_calls(calls: Vec<ToolCall>, delta: &mut Delta) {
+    for call in calls {
+        delta.tool_part(ToolPart::Start(call.name.clone()));
+        delta.tool_part(ToolPart::Arguments(call.arguments.clone()));
+        delta.tool_part(ToolPart::End);
+        delta.tool_calls.push(call);
+    }
+}
+
+fn extract_json_arguments(payload: &mut serde_json::Map<String, Value>) -> String {
+    match payload
+        .remove("args")
+        .or_else(|| payload.remove("arguments"))
+    {
+        Some(args @ Value::Object(_)) => args.to_string(),
+        Some(Value::String(s)) => s,
+        _ => "{}".to_owned(),
+    }
+}
+
+/// Parses Qwen 4 XML tool call bodies (`<function=name>\n<parameter=k>\nv\n</parameter>\n</function>`).
+fn parse_xml_tool_calls(raw: &str) -> Vec<ToolCall> {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut calls = Vec::new();
+    let mut rest = normalized.as_str();
+    while let Some(fn_start) = rest.find("<function=") {
+        let after_open = &rest[fn_start + "<function=".len()..];
+        let Some(gt) = after_open.find('>') else {
+            break;
+        };
+        let name = after_open[..gt].trim();
+        let after_header = &after_open[gt + 1..];
+        let (body, next_rest) = if let Some(fn_end) = after_header.find("</function>") {
+            (
+                &after_header[..fn_end],
+                &after_header[fn_end + "</function>".len()..],
+            )
+        } else {
+            (after_header, "")
+        };
+        if !name.is_empty() {
+            let mut args = serde_json::Map::new();
+            let mut p_rest = body;
+            while let Some(p_start) = p_rest.find("<parameter=") {
+                let after_p = &p_rest[p_start + "<parameter=".len()..];
+                let Some(p_gt) = after_p.find('>') else {
+                    break;
+                };
+                let key = after_p[..p_gt].trim();
+                let mut val_area = &after_p[p_gt + 1..];
+                if let Some(stripped) = val_area.strip_prefix('\n') {
+                    val_area = stripped;
+                }
+                let Some(p_end) = val_area.find("</parameter>") else {
+                    break;
+                };
+                let val_raw = val_area[..p_end]
+                    .strip_suffix('\n')
+                    .unwrap_or(&val_area[..p_end]);
+                if !key.is_empty() {
+                    let parsed_val = serde_json::from_str::<Value>(val_raw)
+                        .unwrap_or_else(|_| Value::String(val_raw.to_owned()));
+                    args.insert(key.to_owned(), parsed_val);
+                }
+                p_rest = &val_area[p_end + "</parameter>".len()..];
+            }
+            calls.push(ToolCall {
+                name: name.to_owned(),
+                arguments: Value::Object(args).to_string(),
+            });
+        }
+        rest = next_rest;
+    }
+    calls
 }
 
 /// What the start of a tool payload says.
@@ -1086,5 +1207,75 @@ mod tests {
         parser.push_into(&vocab, &seq, &mut delta);
         parser.finish_into(&vocab, &mut delta);
         assert_eq!(delta.content, "Hello");
+    }
+
+    #[test]
+    fn parses_qwen4_xml_tool_calls_with_typed_parameters() {
+        let body = "\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n\
+                    <parameter=days>\n3\n</parameter>\n<parameter=metric>\ntrue\n</parameter>\n\
+                    </function>\n";
+        let calls = parse_xml_tool_calls(body);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        let args: Value = serde_json::from_str(&calls[0].arguments).expect("valid json");
+        assert_eq!(
+            args,
+            serde_json::json!({"city": "Tokyo", "days": 3, "metric": true})
+        );
+    }
+
+    #[test]
+    fn parses_qwen4_xml_forced_and_normal_tool_calls_in_parser() {
+        let qwen4_json = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 100, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 101, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 102, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 103, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 104, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 105, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 106, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 107, "content": "<tts_pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "<unk>",
+                "vocab": {
+                    "<unk>": 0, "user": 1, "assistant": 2, "system": 3, "Hi": 4,
+                    "<function=get_weather>\n<parameter=city>\nOsaka\n</parameter>\n</function>\n": 5,
+                    "<parameter=city>\nOsaka\n</parameter>\n</function>\n": 6
+                }
+            }
+        });
+        let vocab = Vocab::from_tokenizer(
+            tokenizers::Tokenizer::from_bytes(qwen4_json.to_string().as_bytes()).unwrap(),
+        )
+        .expect("load Qwen 4 vocab");
+        let ChatProtocol::ChatMl(c) = vocab.protocol else {
+            panic!("expected ChatML protocol");
+        };
+        assert!(c.xml_tool_calls);
+        let tc_start = c.tool_call_start.expect("tool_call_start");
+        let tc_end = c.tool_call_end.expect("tool_call_end");
+
+        // Normal XML tool call inside <tool_call>...</tool_call>.
+        let mut parser = Parser::new(&vocab, &Ending::Answer);
+        let mut delta = Delta::default();
+        parser.push_into(&vocab, &[tc_start, 5, tc_end, c.im_end], &mut delta);
+        parser.finish_into(&vocab, &mut delta);
+        assert_eq!(delta.tool_calls.len(), 1);
+        assert_eq!(delta.tool_calls[0].name, "get_weather");
+        assert_eq!(delta.tool_calls[0].arguments, r#"{"city":"Osaka"}"#);
+
+        // Forced named XML tool call (prompt already prefilled `<function=get_weather>\n`).
+        let mut forced = Parser::new(&vocab, &Ending::Call("get_weather"));
+        let mut forced_delta = Delta::default();
+        forced.push_into(&vocab, &[6, tc_end, c.im_end], &mut forced_delta);
+        forced.finish_into(&vocab, &mut forced_delta);
+        assert_eq!(forced_delta.tool_calls.len(), 1);
+        assert_eq!(forced_delta.tool_calls[0].name, "get_weather");
+        assert_eq!(forced_delta.tool_calls[0].arguments, r#"{"city":"Osaka"}"#);
     }
 }

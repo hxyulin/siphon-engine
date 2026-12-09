@@ -142,15 +142,26 @@ pub async fn count_tokens(
     request: Result<JsonBody<MessagesRequest>, ApiError>,
 ) -> Result<Json<Value>, Error> {
     let JsonBody(request) = request.map_err(Error)?;
-    let body = blocking(&app, move |app| count(&app.vocab, &request))
-        .await
-        .map_err(Error)?;
+    let body = blocking(&app, move |app| {
+        count_with_default(&app.vocab, &request, app.default_thinking)
+    })
+    .await
+    .map_err(Error)?;
     Ok(Json(body))
 }
 
 /// The body of a `count_tokens` reply: the tokens of the prompt the request would run.
+fn count_with_default(
+    vocab: &Vocab,
+    request: &MessagesRequest,
+    default_thinking: Thinking,
+) -> Result<Value, ApiError> {
+    Ok(json!({"input_tokens": render_with_default(vocab, request, default_thinking)?.0.ids.len()}))
+}
+
+#[cfg(test)]
 fn count(vocab: &Vocab, request: &MessagesRequest) -> Result<Value, ApiError> {
-    Ok(json!({"input_tokens": render(vocab, request)?.0.ids.len()}))
+    count_with_default(vocab, request, Thinking::Effort(chat::DEFAULT_EFFORT))
 }
 
 fn prepare(app: &App, request: &MessagesRequest) -> Result<Prepared, ApiError> {
@@ -171,7 +182,8 @@ fn prepare(app: &App, request: &MessagesRequest) -> Result<Prepared, ApiError> {
         },
         &app.sampling,
     )?;
-    let (rendered, parser, calls, thinking) = render(&app.vocab, request)?;
+    let (rendered, parser, calls, thinking) =
+        render_with_default(&app.vocab, request, app.default_thinking)?;
     let max_tokens = limit(app.engine.max_context(), rendered.ids.len(), requested)?;
     Ok(Prepared {
         prompt: rendered.ids,
@@ -218,9 +230,10 @@ fn limit(max_context: usize, prompt_len: usize, requested: u64) -> Result<usize,
 
 /// The prompt of a request, the parser for its output, the tool calls that end it, and its
 /// thinking.
-fn render(
+fn render_with_default(
     vocab: &Vocab,
     request: &MessagesRequest,
+    default_thinking: Thinking,
 ) -> Result<(Rendered, Parser, Calls, Thinking), ApiError> {
     let images = vocab.vision().is_some();
     let (messages, origins) = translate(request.system.as_ref(), &request.messages, images)?;
@@ -235,26 +248,84 @@ fn render(
     } else {
         Ending::Generate
     };
-    let thinking = thinking(request.thinking.as_ref(), request.output_config.as_ref());
-    let (ending, calls) = tool_ending(&choice, &tools, parallel, thinking.ending(ending, &tools))?;
+    let thinking = thinking_with_default(
+        request.thinking.as_ref(),
+        request.output_config.as_ref(),
+        default_thinking,
+    );
+    let (ending, calls) = tool_ending(
+        &choice,
+        &tools,
+        parallel,
+        thinking.ending_for(vocab.protocol, ending, &tools),
+    )?;
     let prompt = vocab
         .render_prompt(&messages, &tools, thinking.effort(), &ending)
         .map_err(|e| e.relocate(&origins))?;
     Ok((prompt, Parser::new(vocab, &ending), calls, thinking))
 }
 
+#[cfg(test)]
+fn render(
+    vocab: &Vocab,
+    request: &MessagesRequest,
+) -> Result<(Rendered, Parser, Calls, Thinking), ApiError> {
+    render_with_default(vocab, request, Thinking::Effort(chat::DEFAULT_EFFORT))
+}
+
 /// The request's thinking: off when `thinking` is disabled, else `output_config.effort`
-/// when it names one of the template's efforts, else the template's default.
-fn thinking(thinking: Option<&Value>, output_config: Option<&Value>) -> Thinking {
-    if thinking.and_then(|t| t.get("type")).and_then(Value::as_str) == Some("disabled") {
+/// when it names one of the template's efforts, else mapped from `thinking.budget_tokens`,
+/// else the server's default.
+fn thinking_with_default(
+    thinking: Option<&Value>,
+    output_config: Option<&Value>,
+    default: Thinking,
+) -> Thinking {
+    let kind = thinking.and_then(|t| t.get("type")).and_then(Value::as_str);
+    if kind == Some("disabled") {
         return Thinking::Off;
     }
-    let effort = output_config
+    if let Some(effort) = output_config
         .and_then(|c| c.get("effort"))
         .filter(|e| e.is_string())
         .and_then(|e| chat::effort("output_config.effort", Some(e)).ok())
-        .unwrap_or(chat::DEFAULT_EFFORT);
-    Thinking::Effort(effort)
+    {
+        return Thinking::Effort(effort);
+    }
+    if let Some(budget) = thinking
+        .and_then(|t| t.get("budget_tokens"))
+        .and_then(Value::as_u64)
+        && budget > 0
+    {
+        let mapped = if budget <= 256 {
+            0.1
+        } else if budget <= 1024 {
+            0.2
+        } else if budget <= 4096 {
+            0.7
+        } else if budget <= 16384 {
+            0.9
+        } else {
+            0.99
+        };
+        return Thinking::Effort(mapped);
+    }
+    if kind == Some("enabled") {
+        return match default {
+            Thinking::Off => Thinking::Effort(chat::DEFAULT_EFFORT),
+            other @ Thinking::Effort(_) => other,
+        };
+    }
+    default
+}
+
+#[cfg(test)]
+fn thinking(thinking: Option<&Value>, output_config: Option<&Value>) -> Thinking {
+    thinking_with_default(
+        thinking,
+        output_config,
+        Thinking::Effort(chat::DEFAULT_EFFORT),
+    )
 }
 
 /// Anthropic's `tool_choice` as ours, and whether the reply may make several calls.
@@ -462,15 +533,30 @@ fn user(
                 .unwrap_or("");
             let inner = block.get("content").unwrap_or(&Value::Null);
             let mut inner_paths = Vec::new();
+            let is_error = block.get("is_error") == Some(&Value::Bool(true));
             let content =
                 match content_blocks(inner).map_err(|e| e.within(format_args!("content[{k}]")))? {
-                    ContentBlocks::Empty => Value::String(String::new()),
+                    ContentBlocks::Empty => {
+                        if is_error {
+                            Value::String("[Tool error]".to_owned())
+                        } else {
+                            Value::String(String::new())
+                        }
+                    }
                     ContentBlocks::Text(text) => {
                         inner_paths.push(format!("{block_at}.content"));
-                        Value::Array(vec![text_part(text)])
+                        let text = if is_error {
+                            format!("[Tool error] {text}")
+                        } else {
+                            text.to_owned()
+                        };
+                        Value::Array(vec![text_part(&text)])
                     }
                     ContentBlocks::Array(items) => {
                         let mut texts = Vec::new();
+                        if is_error {
+                            texts.push(text_part("[Tool error] "));
+                        }
                         for (m, item) in items.iter().enumerate() {
                             if let Some(part) = block_part(item, images) {
                                 texts.push(part);
@@ -546,7 +632,7 @@ fn assistant(content: &Value, at: &str) -> Result<(Value, Origin), InvalidReques
                     }
                 };
                 let arguments = match block.get("input") {
-                    None => "{}".to_owned(),
+                    None | Some(Value::Null) => "{}".to_owned(),
                     Some(input @ Value::Object(_)) => input.to_string(),
                     Some(other) => {
                         return Err(InvalidRequest::expected(

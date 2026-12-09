@@ -219,6 +219,7 @@ pub(crate) async fn run<R: Reply>(
             loop {
                 tokio::select! {
                     event = results.next() => break event,
+                    () = frames.out.closed() => return None,
                     () = tokio::time::sleep_until(frames.last + R::QUIET) => {
                         let keep_alive = if started {
                             reply.keep_alive()

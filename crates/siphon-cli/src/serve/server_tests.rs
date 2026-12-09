@@ -82,6 +82,11 @@ impl Server {
             sampling: SamplingDefaults::default(),
             greedy: false,
             keepalive,
+            cors_origins: Vec::new(),
+            default_max_tokens: None,
+            default_thinking: crate::serve::chat::Thinking::Effort(
+                crate::serve::chat::DEFAULT_EFFORT,
+            ),
         });
         Self {
             router: openai::router(app),
@@ -108,6 +113,9 @@ async fn metrics_expose_stable_process_start_and_scheduler_capacity() {
         sampling: SamplingDefaults::default(),
         greedy: false,
         keepalive: None,
+        cors_origins: Vec::new(),
+        default_max_tokens: None,
+        default_thinking: crate::serve::chat::Thinking::Effort(crate::serve::chat::DEFAULT_EFFORT),
     }));
     for _ in 0..2 {
         let response = router

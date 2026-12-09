@@ -26,7 +26,7 @@ anstream = "1"
 anyhow.workspace = true
 axum = "0.8"
 base64 = "0.22"
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 clap_complete = "4.6"
 futures-util = { version = "0.3.34", default-features = false }
 http-body = "1.0.1"
@@ -41,7 +41,7 @@ tempfile = { version = "3", optional = true }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
 tokio-stream = "0.1.19"
-tower-http = { version = "0.6.11", default-features = false, features = ["compression-gzip", "decompression-gzip"] }
+tower-http = { version = "0.6.11", default-features = false, features = ["compression-gzip", "cors", "decompression-gzip"] }
 zstd = { version = "0.14", default-features = false, optional = true }
 
 [dev-dependencies]

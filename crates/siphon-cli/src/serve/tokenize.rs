@@ -69,7 +69,7 @@ pub fn encode(vocab: &Vocab, request: EncodeRequest) -> Result<Vec<u32>, Invalid
         &messages,
         &tools,
         thinking.effort(),
-        &thinking.ending(ending, &tools),
+        &thinking.ending_for(vocab.protocol, ending, &tools),
     )
 }
 

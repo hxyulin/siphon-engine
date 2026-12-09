@@ -31,6 +31,8 @@ pub struct ChatMlSpecial {
     pub think_end: Option<u32>,
     pub tool_call_start: Option<u32>,
     pub tool_call_end: Option<u32>,
+    /// True for Qwen 4 / Qwen3-Coder XML tool calls (`<function=name><parameter=k>v</parameter></function>`).
+    pub xml_tool_calls: bool,
 }
 
 /// Special tokens for Meta Llama 3 / 3.1 / 3.2 / 3.3 Instruct models.
@@ -272,10 +274,29 @@ impl Thinking {
         }
     }
 
-    /// `ending` for a request with `tools`: with thinking off and no tools,
-    /// [`Ending::Generate`] becomes [`Ending::Answer`]. A request with tools keeps effort
-    /// 0's own thinking, because the model decides on a tool call there: after the
-    /// prompt's thought it answers in text instead of calling the tool.
+    /// `ending` for a request with `tools` on `protocol`.
+    ///
+    /// On Inkling, a request with tools keeps effort 0's own thinking because Inkling
+    /// decides on a tool call there. On ChatML / Qwen 4 and other protocols, `Thinking::Off`
+    /// always maps `Ending::Generate` to `Ending::Answer` (`<think></think>`).
+    #[must_use]
+    pub fn ending_for<'a>(
+        self,
+        protocol: ChatProtocol,
+        ending: Ending<'a>,
+        tools: &[Value],
+    ) -> Ending<'a> {
+        match (self, ending) {
+            (Self::Off, Ending::Generate)
+                if !matches!(protocol, ChatProtocol::Inkling(_)) || tools.is_empty() =>
+            {
+                Ending::Answer
+            }
+            (_, ending) => ending,
+        }
+    }
+
+    /// `ending` for a request with `tools` (Inkling default helper).
     #[must_use]
     pub fn ending<'a>(self, ending: Ending<'a>, tools: &[Value]) -> Ending<'a> {
         match (self, ending) {
@@ -299,7 +320,16 @@ impl Vocab {
         let tokenizer = Tokenizer::from_file(&path)
             .map_err(|e| anyhow::anyhow!("{e}"))
             .with_context(|| format!("loading {}", path.display()))?;
-        Self::from_tokenizer(tokenizer)
+        let mut vocab = Self::from_tokenizer(tokenizer)?;
+        if let ChatProtocol::ChatMl(ref mut c) = vocab.protocol
+            && (dir.join("encoding_qwen4.py").exists()
+                || dir.join("qwen4_detector.py").exists()
+                || std::fs::read_to_string(dir.join("config.json"))
+                    .is_ok_and(|cfg| cfg.contains("\"qwen4")))
+        {
+            c.xml_tool_calls = true;
+        }
+        Ok(vocab)
     }
 
     /// Builds a [`Vocab`] from an already-loaded HuggingFace [`Tokenizer`].
@@ -338,6 +368,7 @@ impl Vocab {
                 think_end: opt_id(&["</think>"]),
                 tool_call_start: opt_id(&["<tool_call>"]),
                 tool_call_end: opt_id(&["</tool_call>"]),
+                xml_tool_calls: tokenizer.token_to_id("<tts_pad>").is_some(),
             })
         } else if tokenizer.token_to_id("<|start_header_id|>").is_some() {
             ChatProtocol::Llama3(Llama3Special {
@@ -594,6 +625,7 @@ impl Vocab {
         effort: f64,
         ending: &Ending<'_>,
     ) -> Result<Rendered, InvalidRequest> {
+        validate_tool_ending(tools, ending)?;
         let s = match self.protocol {
             ChatProtocol::Inkling(s) => s,
             ChatProtocol::ChatMl(c) => {
@@ -959,19 +991,57 @@ impl Vocab {
             if !tools.is_empty() {
                 let prefix = if has_thinking { "\n\n" } else { "" };
                 let mut tool_text = format!(
-                    "{prefix}# Tools\n\nYou may call one or more functions to assist with the user query.\n\
+                    "{prefix}# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
                      You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
                 );
                 for t in tools {
                     tool_text.push_str(&t.to_string());
                     tool_text.push('\n');
                 }
-                tool_text.push_str(
-                    "</tools>\n\nFor each function call, return a json object with function name and \
-                     arguments within <tool_call></tool_call> XML tags:\n\
-                     <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
-                );
-                self.encode_into(&tool_text, &mut ids);
+                if q.xml_tool_calls {
+                    tool_text.push_str(
+                        "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+                    );
+                    self.encode_into(&tool_text, &mut ids);
+                    if let Some(tc_start) = q.tool_call_start {
+                        ids.push(tc_start);
+                    } else {
+                        self.encode_into("<tool_call>", &mut ids);
+                    }
+                    self.encode_into(
+                        "\n<function={function-name}>\n\
+                         <parameter={parameter-name}>\n\
+                         {parameter-value}\n\
+                         </parameter>\n\
+                         </function>\n",
+                        &mut ids,
+                    );
+                    if let Some(tc_end) = q.tool_call_end {
+                        ids.push(tc_end);
+                    } else {
+                        self.encode_into("</tool_call>", &mut ids);
+                    }
+                } else {
+                    tool_text.push_str(
+                        "</tools>\n\nFor each function call, return a json object with function name and \
+                         arguments within <tool_call></tool_call> XML tags:\n",
+                    );
+                    self.encode_into(&tool_text, &mut ids);
+                    if let Some(tc_start) = q.tool_call_start {
+                        ids.push(tc_start);
+                    } else {
+                        self.encode_into("<tool_call>", &mut ids);
+                    }
+                    self.encode_into(
+                        "\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n",
+                        &mut ids,
+                    );
+                    if let Some(tc_end) = q.tool_call_end {
+                        ids.push(tc_end);
+                    } else {
+                        self.encode_into("</tool_call>", &mut ids);
+                    }
+                }
             }
             ids.push(q.im_end);
             self.encode_into("\n", &mut ids);
@@ -1031,32 +1101,49 @@ impl Vocab {
                         }
                         ids.push(te);
                     }
-                    self.encode_into(text.trim(), &mut ids);
+                    let rendered_text = if open { text.as_str() } else { text.trim() };
+                    self.encode_into(rendered_text, &mut ids);
                     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
                         for (k, call) in calls.iter().enumerate() {
                             let (name, args) = tool_call(call)
                                 .map_err(|e| at(e.within(format_args!("tool_calls[{k}]"))))?;
-                            self.encode_into("\n", &mut ids);
-                            if let Some(tc_start) = q.tool_call_start {
-                                ids.push(tc_start);
+                            if q.xml_tool_calls {
+                                if let Some(tc_start) = q.tool_call_start {
+                                    ids.push(tc_start);
+                                } else {
+                                    self.encode_into("<tool_call>", &mut ids);
+                                }
+                                self.encode_into("\n", &mut ids);
+                                let body = format_xml_tool_call(name, &args);
+                                self.encode_into(&body, &mut ids);
+                                if let Some(tc_end) = q.tool_call_end {
+                                    ids.push(tc_end);
+                                } else {
+                                    self.encode_into("</tool_call>", &mut ids);
+                                }
                             } else {
-                                self.encode_into("<tool_call>", &mut ids);
-                            }
-                            self.encode_into("\n", &mut ids);
-                            let mut payload = Vec::with_capacity(64);
-                            payload.extend_from_slice(br#"{"name":"#);
-                            let _ = serde_json::to_writer(&mut payload, name);
-                            payload.extend_from_slice(br#","arguments":"#);
-                            write_canonical_map(&args, &mut payload);
-                            payload.push(b'}');
-                            let payload =
-                                String::from_utf8(payload).expect("serde_json emits valid UTF-8");
-                            self.encode_into(&payload, &mut ids);
-                            self.encode_into("\n", &mut ids);
-                            if let Some(tc_end) = q.tool_call_end {
-                                ids.push(tc_end);
-                            } else {
-                                self.encode_into("</tool_call>", &mut ids);
+                                self.encode_into("\n", &mut ids);
+                                if let Some(tc_start) = q.tool_call_start {
+                                    ids.push(tc_start);
+                                } else {
+                                    self.encode_into("<tool_call>", &mut ids);
+                                }
+                                self.encode_into("\n", &mut ids);
+                                let mut payload = Vec::with_capacity(64);
+                                payload.extend_from_slice(br#"{"name":"#);
+                                let _ = serde_json::to_writer(&mut payload, name);
+                                payload.extend_from_slice(br#","arguments":"#);
+                                write_canonical_map(&args, &mut payload);
+                                payload.push(b'}');
+                                let payload = String::from_utf8(payload)
+                                    .expect("serde_json emits valid UTF-8");
+                                self.encode_into(&payload, &mut ids);
+                                self.encode_into("\n", &mut ids);
+                                if let Some(tc_end) = q.tool_call_end {
+                                    ids.push(tc_end);
+                                } else {
+                                    self.encode_into("</tool_call>", &mut ids);
+                                }
                             }
                         }
                     }
@@ -1089,19 +1176,31 @@ impl Vocab {
             Ending::Call(name) => {
                 ids.push(q.im_start);
                 self.encode_into("assistant\n", &mut ids);
+                if let (Some(ts), Some(te)) = (q.think_start, q.think_end) {
+                    ids.push(ts);
+                    ids.push(te);
+                }
                 if let Some(tc_start) = q.tool_call_start {
                     ids.push(tc_start);
                 } else {
                     self.encode_into("<tool_call>", &mut ids);
                 }
-                self.encode_into("\n{\"name\":", &mut ids);
-                let quoted = serde_json::to_string(name).expect("string JSON encodes");
-                self.encode_into(&quoted, &mut ids);
-                self.encode_into(",\"arguments\":", &mut ids);
+                if q.xml_tool_calls {
+                    self.encode_into(&format!("\n<function={name}>\n"), &mut ids);
+                } else {
+                    self.encode_into("\n{\"name\":", &mut ids);
+                    let quoted = serde_json::to_string(name).expect("string JSON encodes");
+                    self.encode_into(&quoted, &mut ids);
+                    self.encode_into(",\"arguments\":", &mut ids);
+                }
             }
             Ending::AnyCall => {
                 ids.push(q.im_start);
                 self.encode_into("assistant\n", &mut ids);
+                if let (Some(ts), Some(te)) = (q.think_start, q.think_end) {
+                    ids.push(ts);
+                    ids.push(te);
+                }
                 if let Some(tc_start) = q.tool_call_start {
                     ids.push(tc_start);
                 } else {
@@ -1503,6 +1602,22 @@ pub fn request_thinking(
     reasoning_effort: Option<&Value>,
     chat_template_kwargs: Option<&Value>,
 ) -> Result<Thinking, InvalidRequest> {
+    request_thinking_with_default(
+        effort_param,
+        reasoning_effort,
+        chat_template_kwargs,
+        Thinking::Effort(DEFAULT_EFFORT),
+    )
+}
+
+/// Like [`request_thinking`], falling back to `default` when the request specifies neither
+/// `reasoning_effort` nor `chat_template_kwargs.enable_thinking`.
+pub fn request_thinking_with_default(
+    effort_param: &str,
+    reasoning_effort: Option<&Value>,
+    chat_template_kwargs: Option<&Value>,
+    default: Thinking,
+) -> Result<Thinking, InvalidRequest> {
     let kwarg = |key| {
         chat_template_kwargs
             .and_then(|k| k.get(key))
@@ -1519,7 +1634,11 @@ pub fn request_thinking(
         Some(Value::String(name)) if matches!(name.trim(), "none" | "off") => Ok(Thinking::Off),
         Some(named) => effort(param, Some(named)).map(Thinking::Effort),
         None => match kwarg("enable_thinking") {
-            None | Some(Value::Bool(true)) => Ok(Thinking::Effort(DEFAULT_EFFORT)),
+            None => Ok(default),
+            Some(Value::Bool(true)) => Ok(match default {
+                Thinking::Off => Thinking::Effort(DEFAULT_EFFORT),
+                other @ Thinking::Effort(_) => other,
+            }),
             Some(Value::Bool(false)) => Ok(Thinking::Off),
             Some(other) => Err(InvalidRequest::expected(
                 "chat_template_kwargs.enable_thinking",
@@ -1652,6 +1771,58 @@ fn content_part(part: &Value) -> Result<Part<'_>, InvalidRequest> {
         )),
         _ => Err(InvalidRequest::expected("type", &one_of(&PART_TYPES), kind)),
     }
+}
+
+/// Validates forced tool-call endings (`Ending::Call`, `Ending::AnyCall`) against `tools`.
+fn validate_tool_ending(tools: &[Value], ending: &Ending<'_>) -> Result<(), InvalidRequest> {
+    match *ending {
+        Ending::Call(name) => {
+            if !tools
+                .iter()
+                .any(|tool| tool_function_name(tool) == Some(name))
+            {
+                let names: Vec<&str> = tools.iter().filter_map(tool_function_name).collect();
+                let declared = if names.is_empty() {
+                    "the request declares no tools".to_owned()
+                } else {
+                    format!("the request's tools are {}", one_of(&names))
+                };
+                return Err(InvalidRequest::field(
+                    "tool_choice",
+                    format!(
+                        "names the tool {}, which is not declared; {declared}",
+                        crate::serve::invalid::quote(name)
+                    ),
+                ));
+            }
+        }
+        Ending::AnyCall if tools.is_empty() => {
+            return Err(InvalidRequest::field(
+                "tool_choice",
+                "requires a tool call, but the request declares no tools",
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Formats a tool call body in Qwen 4 XML form (`<function=name>\n<parameter=k>\nv\n</parameter>\n</function>\n`).
+fn format_xml_tool_call(name: &str, args: &Map<String, Value>) -> String {
+    use std::fmt::Write as _;
+    let mut keys: Vec<&String> = args.keys().collect();
+    keys.sort();
+    let mut out = format!("<function={name}>\n");
+    for key in keys {
+        let val = &args[key];
+        let rendered = match val {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let _ = writeln!(out, "<parameter={key}>\n{rendered}\n</parameter>");
+    }
+    out.push_str("</function>\n");
+    out
 }
 
 /// The function name of a declared tool.

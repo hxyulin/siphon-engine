@@ -24,10 +24,12 @@ use crate::serve::log::log;
 
 pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
     let queue_len = options.queue;
+    let greedy = options.greedy;
     let options = options.clone();
     start_continuous_batch_with_hook(
         "qwen4-engine",
         queue_len,
+        greedy,
         stop,
         move || load(&options),
         |model, control| {
@@ -44,16 +46,29 @@ pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine>
 )]
 fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     let t0 = Instant::now();
-    let gpu = Gpu::new(0)?;
+    let gpu = Gpu::new(options.gpu_index)?;
     let config = Qwen4Config::load(&options.model_dir)?;
+    let (num_layers, num_experts) = (config.num_hidden_layers, config.num_experts);
     let checkpoint = Checkpoint::open(&options.model_dir)?;
     let dflash_dir = (!options.fallback)
         .then_some(options.drafter.as_deref())
         .flatten();
     // Quantize dense weights in-place layer-by-layer during load (cutting peak VRAM by
     // ~2.8 GiB for FP8 or ~4.2 GiB for NVFP4).
-    let use_fp8 = options.fp8_weights;
-    let use_nvfp4 = options.nvfp4_weights || options.nvfp4_weights_all;
+    let (use_fp8, use_nvfp4) = if options.auto_weights {
+        let is_nvfp4_ckpt = std::fs::read_to_string(options.model_dir.join("hf_quant_config.json"))
+            .is_ok_and(|s| s.contains("NVFP4") || s.contains("nvfp4"));
+        if is_nvfp4_ckpt {
+            (false, true)
+        } else {
+            (true, false)
+        }
+    } else {
+        (
+            options.fp8_weights,
+            options.nvfp4_weights || options.nvfp4_weights_all,
+        )
+    };
     let quant_dense = use_fp8 || use_nvfp4;
     let want_mtp_non_dmtp = !options.fallback
         && dflash_dir.is_none()
@@ -148,12 +163,31 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     drop(ops);
     gpu.trim_mem_pool()?;
     let kv_mode = match options.kv.as_str() {
+        "fp8" => Qwen4KvMode::Fp8,
         "bf16" => Qwen4KvMode::Bf16,
         "fp8-host" => Qwen4KvMode::Fp8Host,
         "nvfp4-host" => Qwen4KvMode::Nvfp4Host,
-        _ => Qwen4KvMode::Fp8,
+        "auto" => {
+            if options.streams > 1
+                && vmm_host_granularity(gpu.context()).is_ok()
+                && available_host_ram_bytes().is_some_and(|ram| ram >= (16usize << 30))
+            {
+                Qwen4KvMode::Nvfp4Host
+            } else {
+                Qwen4KvMode::Fp8
+            }
+        }
+        other => anyhow::bail!(
+            "unsupported Qwen 4 --kv format {other:?}; expected one of: auto, fp8, fp8-host, nvfp4-host, bf16"
+        ),
     };
     let mem = gpu.memory()?;
+    let available_vram = if let Some(cap_bytes) = options.memory {
+        let used = mem.total.saturating_sub(mem.free);
+        cap_bytes.saturating_sub(used).min(mem.free)
+    } else {
+        mem.free
+    };
     let margin = options.margin.unwrap_or(DEFAULT_MARGIN);
     let has_spec = has_mtp || dflash_weights.is_some();
     let scratch_reserve = if has_spec {
@@ -174,7 +208,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     };
     let kv_vram_per_layer = kv_mode.vram_bytes_per_pos_per_layer(&config);
     let plan_inputs = Qwen4PlanInputs {
-        available_vram: mem.free,
+        available_vram,
         margin,
         scratch_reserve: if options.streams > 1 && has_spec {
             960usize << 20
@@ -368,7 +402,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         String::new()
     };
     log!(
-        "loaded Qwen4-35B-A3B [{}]{draft_tag}{ablit_tag} (kv={}, streams={streams}{ple_tag}{offload_tag}) in {:.1} s: {kv_pool_tag}, {}/{} GiB VRAM free",
+        "loaded Qwen4 ({num_layers}L, {num_experts}E) [{}]{draft_tag}{ablit_tag} (kv={}, streams={streams}{ple_tag}{offload_tag}) in {:.1} s: {kv_pool_tag}, {}/{} GiB VRAM free",
         model.format_label(),
         model.kv_mode().label(),
         t0.elapsed().as_secs_f64(),

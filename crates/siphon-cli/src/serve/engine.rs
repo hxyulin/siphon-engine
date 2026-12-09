@@ -456,6 +456,10 @@ pub struct Options {
     pub moe_min_k: usize,
     /// Probability share threshold for MoE expert pruning (`0.0..=1.0`, `--moe-prune`).
     pub moe_prune: f32,
+    /// CUDA device ordinal (`--gpu`, default `0`).
+    pub gpu_index: usize,
+    /// Auto-select weight precision from checkpoint metadata (`--weights auto` or `--preset`).
+    pub auto_weights: bool,
     /// Optional runtime output-space directional ablation file (`--abliterate`, Qwen 4 only).
     pub abliterate: Option<PathBuf>,
     /// Scale multiplier for `--abliterate` (`--abliterate-scale`, default `1.0`).
@@ -491,7 +495,7 @@ impl Options {
             queue: 8,
             streams: 1,
             drafter: None,
-            draft: "auto".to_owned(),
+            draft: "fast".to_owned(),
             draft_weights: "auto".to_owned(),
             draft_shortlist: None,
             draft_context_rows: None,
@@ -521,6 +525,8 @@ impl Options {
             moe_top_k: 8,
             moe_min_k: 4,
             moe_prune: 0.0,
+            gpu_index: 0,
+            auto_weights: false,
             abliterate: None,
             abliterate_scale: 1.0,
         }
@@ -1081,7 +1087,7 @@ mod cuda {
         let started = Instant::now();
         let config = TextConfig::load(&options.model_dir)?;
         let passes = config.loop_config.num_passes;
-        let gpu = Gpu::new(0)?;
+        let gpu = Gpu::new(options.gpu_index)?;
         let (free, _) = gpu.context().mem_get_info()?;
         let checkpoint = Checkpoint::open(&options.model_dir)?;
         let (weight_format, kv) = formats(options)?;
@@ -1373,7 +1379,12 @@ mod cuda {
         } else {
             WeightFormat::Bf16
         };
-        Ok((weights, options.kv.parse()?))
+        let kv = if options.kv == "auto" {
+            "fp8"
+        } else {
+            options.kv.as_str()
+        };
+        Ok((weights, kv.parse()?))
     }
 
     /// Adds the prefix cache's host tier of `--host-cache` bytes, if any, and logs how long

@@ -12,13 +12,14 @@ use std::{
         mpsc::{Receiver, RecvTimeoutError, sync_channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
-use siphon::BatchModel;
+use siphon::{BatchModel, SamplingParams};
 
 use super::{CANCELLED, Control, Engine, Event, Finish, Job};
+use crate::serve::metrics::{ActiveStream, StreamPhase};
 
 /// Spawns a dedicated worker thread that loads a [`BatchModel`] and serves
 /// requests through [`run_continuous_batch`].
@@ -32,7 +33,7 @@ where
     B: BatchModel,
     F: FnOnce() -> anyhow::Result<(B, usize, usize)> + Send + 'static,
 {
-    start_continuous_batch_with_hook(thread_name, queue_len, stop, load, |_, _| {})
+    start_continuous_batch_with_hook(thread_name, queue_len, false, stop, load, |_, _| {})
 }
 
 /// Like [`start_continuous_batch`], invoking `on_loaded` once the model finishes loading so the
@@ -41,6 +42,7 @@ where
 pub(super) fn start_continuous_batch_with_hook<B, F, H>(
     thread_name: &str,
     queue_len: usize,
+    greedy: bool,
     stop: Vec<u32>,
     load: F,
     on_loaded: H,
@@ -50,7 +52,6 @@ where
     F: FnOnce() -> anyhow::Result<(B, usize, usize)> + Send + 'static,
     H: FnOnce(&B, &Control) + Send + 'static,
 {
-    let (jobs, queue) = sync_channel(queue_len + 1);
     let (ready, loaded) = sync_channel(1);
     let control = Arc::new(Control::default());
     let engine_control = Arc::clone(&control);
@@ -60,14 +61,16 @@ where
         .spawn(move || match load() {
             Ok((model, capacity, streams)) => {
                 on_loaded(&model, &engine_control);
-                let _ = ready.send(Ok((capacity, streams)));
-                run_continuous_batch(model, &queue, &stop, &engine_control);
+                let chan_cap = queue_len.saturating_add(streams.max(1)).max(1);
+                let (jobs, queue) = sync_channel(chan_cap);
+                let _ = ready.send(Ok((capacity, streams, jobs)));
+                run_continuous_batch(model, &queue, &stop, greedy, &engine_control);
             }
             Err(e) => {
                 let _ = ready.send(Err(e));
             }
         })?;
-    let (capacity, active_streams) = loaded
+    let (capacity, active_streams, jobs) = loaded
         .recv()
         .with_context(|| format!("the {thread_name} thread died while loading"))??;
     Ok(Engine {
@@ -87,6 +90,41 @@ struct ActiveSlotJob<S> {
     produced: usize,
     /// Whether slot 0's drafter state is still synchronized with this job.
     spec_synced: bool,
+    /// Active scheduler stream phase gauge handle (held for RAII drop).
+    _stream: ActiveStream,
+    /// Per-job telemetry for the engine summary log line.
+    prefill_s: f64,
+    decode_start: Instant,
+    spec_rounds: usize,
+    spec_accepted: usize,
+}
+
+impl<S> ActiveSlotJob<S> {
+    fn log_summary(&self) {
+        if let Some(log) = self.job.log.upgrade() {
+            let decode_s = self.decode_start.elapsed().as_secs_f64();
+            let summary = if self.spec_rounds > 0 {
+                format!(
+                    "prefill={} ({:.3}s) decode={} ({:.3}s) spec_rounds={} accepted={}",
+                    self.job.prompt.len(),
+                    self.prefill_s,
+                    self.produced,
+                    decode_s,
+                    self.spec_rounds,
+                    self.spec_accepted
+                )
+            } else {
+                format!(
+                    "prefill={} ({:.3}s) decode={} ({:.3}s)",
+                    self.job.prompt.len(),
+                    self.prefill_s,
+                    self.produced,
+                    decode_s,
+                )
+            };
+            log.engine(None, summary);
+        }
+    }
 }
 
 /// Runs the continuous-batching worker loop for any [`BatchModel`].
@@ -98,6 +136,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
     mut model: B,
     queue: &Receiver<Vec<Job>>,
     stop: &[u32],
+    greedy: bool,
     control: &Control,
 ) {
     let max_batch = model.max_batch().max(1);
@@ -166,7 +205,18 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
             }
             job.start();
             let _ = job.events.send(Event::Started);
-            let sampling = match model.make_sampling(job.sampling) {
+            let sampling_params = if greedy {
+                SamplingParams {
+                    temperature: 0.0,
+                    top_k: 0,
+                    top_p: 1.0,
+                    min_p: 0.0,
+                    seed: 0,
+                }
+            } else {
+                job.sampling
+            };
+            let sampling = match model.make_sampling(sampling_params) {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = job.events.send(Event::Failed(format!("{e:#}")));
@@ -177,6 +227,8 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 let _ = job.events.send(Event::Done(Finish::Length));
                 continue;
             }
+            let mut stream = control.metrics.start();
+            let prefill_t0 = Instant::now();
             let first_tok = match model.prefill_slot(slot, &job.prompt, sampling) {
                 Ok(t) => t,
                 Err(e) => {
@@ -185,6 +237,9 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                     continue;
                 }
             };
+            let prefill_s = prefill_t0.elapsed().as_secs_f64();
+            control.metrics.prefill(job.prompt.len());
+            stream.set(Some(StreamPhase::Decode));
             if job.events.is_closed() {
                 model.release_slot(slot);
                 let _ = job.events.send(Event::Done(Finish::Stop));
@@ -196,6 +251,12 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 continue;
             }
             if !job.ignore_eos && stop.contains(&first_tok) {
+                if let Some(log) = job.log.upgrade() {
+                    log.engine(
+                        None,
+                        format!("prefill={} ({prefill_s:.3}s) decode=0", job.prompt.len()),
+                    );
+                }
                 model.release_slot(slot);
                 let _ = job.events.send(Event::Done(Finish::Stop));
                 continue;
@@ -206,6 +267,12 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 continue;
             }
             if 1 >= job.max_tokens || model.slot_position(slot) >= model.capacity() {
+                if let Some(log) = job.log.upgrade() {
+                    log.engine(
+                        None,
+                        format!("prefill={} ({prefill_s:.3}s) decode=1", job.prompt.len()),
+                    );
+                }
                 model.release_slot(slot);
                 let _ = job.events.send(Event::Done(Finish::Length));
                 continue;
@@ -216,6 +283,11 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 next_tok: first_tok,
                 produced: 1,
                 spec_synced: slot == 0 && has_spec,
+                _stream: stream,
+                prefill_s,
+                decode_start: Instant::now(),
+                spec_rounds: 0,
+                spec_accepted: 0,
             });
             active_count += 1;
         }
@@ -255,10 +327,20 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
         {
             let a = active[0].as_mut().expect("checked");
             let remain = a.job.max_tokens.saturating_sub(a.produced);
+            let step_t0 = Instant::now();
             match model.spec_step_slot0(a.next_tok, remain, a.sampling) {
                 Ok(res) => {
+                    let step_elapsed = step_t0.elapsed();
+                    let accepted = res.tokens.len().saturating_sub(1).min(res.drafted);
+                    control.metrics.decode(1, res.tokens.len(), step_elapsed);
+                    if res.drafted > 0 {
+                        control.metrics.speculation(res.drafted, accepted, 0);
+                        a.spec_rounds += 1;
+                        a.spec_accepted += accepted;
+                    }
                     if res.drafted > 0 && a.job.events.send(Event::Round).is_err() {
                         let fin = active[0].take().expect("checked");
+                        fin.log_summary();
                         model.release_slot(0);
                         let _ = fin.job.events.send(Event::Done(Finish::Stop));
                         continue;
@@ -278,18 +360,21 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                     }
                     if !emit.is_empty() && a.job.events.send(Event::from_tokens(&emit)).is_err() {
                         let fin = active[0].take().expect("checked");
+                        fin.log_summary();
                         model.release_slot(0);
                         let _ = fin.job.events.send(Event::Done(Finish::Stop));
                         continue;
                     }
                     if hit_stop {
                         let fin = active[0].take().expect("checked");
+                        fin.log_summary();
                         model.release_slot(0);
                         let _ = fin.job.events.send(Event::Done(Finish::Stop));
                     } else if a.produced >= a.job.max_tokens
                         || model.slot_position(0) >= model.capacity()
                     {
                         let fin = active[0].take().expect("checked");
+                        fin.log_summary();
                         model.release_slot(0);
                         let _ = fin.job.events.send(Event::Done(Finish::Length));
                     } else if let Some(&last) = res.tokens.last() {
@@ -298,6 +383,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 }
                 Err(e) => {
                     let fin = active[0].take().expect("checked");
+                    fin.log_summary();
                     model.release_slot(0);
                     let _ = fin.job.events.send(Event::Failed(format!("{e:#}")));
                 }
@@ -320,18 +406,25 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
         {
             a0.spec_synced = false;
         }
+        let step_t0 = Instant::now();
         match model.step_batch(&active_slots, &tokens, &samplings) {
             Ok(next_ids) => {
+                control
+                    .metrics
+                    .decode(active_slots.len(), next_ids.len(), step_t0.elapsed());
+                control.metrics.speculation(0, 0, active_slots.len());
                 for (&slot, tok) in active_slots.iter().zip(next_ids) {
                     let a = active[slot].as_mut().expect("active");
                     if !a.job.ignore_eos && stop.contains(&tok) {
                         let fin = active[slot].take().expect("active");
+                        fin.log_summary();
                         model.release_slot(slot);
                         let _ = fin.job.events.send(Event::Done(Finish::Stop));
                         continue;
                     }
                     if a.job.events.send(Event::from_tokens(&[tok])).is_err() {
                         let fin = active[slot].take().expect("active");
+                        fin.log_summary();
                         model.release_slot(slot);
                         let _ = fin.job.events.send(Event::Done(Finish::Stop));
                         continue;
@@ -342,6 +435,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                         || model.slot_position(slot) >= model.capacity()
                     {
                         let fin = active[slot].take().expect("active");
+                        fin.log_summary();
                         model.release_slot(slot);
                         let _ = fin.job.events.send(Event::Done(Finish::Length));
                     }
@@ -351,6 +445,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 let msg = format!("{e:#}");
                 for &slot in &active_slots {
                     if let Some(fin) = active[slot].take() {
+                        fin.log_summary();
                         model.release_slot(slot);
                         let _ = fin.job.events.send(Event::Failed(msg.clone()));
                     }
@@ -602,6 +697,40 @@ mod tests {
         assert_eq!(t2, vec![21, 22]);
         assert_eq!(f1, Finish::Length);
         assert_eq!(f2, Finish::Length);
+        assert_eq!(engine.stop(), "mock engine stopped");
+    }
+
+    #[test]
+    fn burst_submissions_up_to_streams_plus_queue_do_not_overflow_channel() {
+        // 8 streams + 4 queue = 12 allowed submissions; previously sync_channel(queue + 1)
+        // would reject submissions past 5 with spurious QueueFull.
+        let engine = start_continuous_batch("mock-burst", 4, vec![999], || {
+            Ok((MockBackend::new(8, 128, false, 999), 128, 8))
+        })
+        .expect("start mock burst engine");
+
+        let mut receivers = Vec::new();
+        for i in 0..12u32 {
+            let (tx, rx) = unbounded_channel();
+            let job = Job::new(
+                vec![100 + i],
+                2,
+                false,
+                greedy_sampling(),
+                tx,
+                Arc::from(format!("burst-{i}")),
+            );
+            assert!(
+                engine.submit(vec![job]).is_ok(),
+                "submission {i} failed unexpectedly"
+            );
+            receivers.push((i, rx));
+        }
+        for (i, mut rx) in receivers {
+            let (tokens, _, finish) = collect_tokens(&mut rx);
+            assert_eq!(tokens, vec![101 + i, 102 + i]);
+            assert_eq!(finish, Finish::Length);
+        }
         assert_eq!(engine.stop(), "mock engine stopped");
     }
 }

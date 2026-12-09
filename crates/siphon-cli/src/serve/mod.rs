@@ -276,6 +276,9 @@ fn serve(args: Args, process_started: SystemTime) -> anyhow::Result<()> {
             after: args.keepalive_after,
             every: keepalive::EVERY,
         }),
+        cors_origins: args.cors_origins,
+        default_max_tokens: args.default_max_tokens,
+        default_thinking: args.default_thinking,
     });
     if app.api_key.is_none() && !args.address.ip().is_loopback() {
         log!(

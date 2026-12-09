@@ -65,6 +65,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{
     compression::{CompressionLayer, DefaultPredicate, Predicate as _},
+    cors::{AllowOrigin, Any, CorsLayer},
     decompression::RequestDecompressionLayer,
 };
 
@@ -101,6 +102,12 @@ pub struct App {
     pub greedy: bool,
     /// `--keepalive-after`: keep-alive bytes for replies that are not streamed.
     pub keepalive: Option<keepalive::KeepAlive>,
+    /// Allowed CORS origins (empty or containing `*` allows any origin).
+    pub cors_origins: Vec<String>,
+    /// Default completion token cap when a request omits `max_tokens`.
+    pub default_max_tokens: Option<usize>,
+    /// Default thinking mode when a request specifies neither `reasoning_effort` nor `enable_thinking`.
+    pub default_thinking: Thinking,
 }
 
 /// The sampling of each of a request's `n` choices. Under `--greedy` every choice would be
@@ -140,6 +147,7 @@ pub fn router(app: Arc<App>) -> Router {
     let compress = CompressionLayer::new();
     #[cfg(not(feature = "http-zstd"))]
     let (decompress, compress) = (decompress.no_zstd(), compress.no_zstd());
+    let cors = cors_layer(&app.cors_origins);
     Router::new()
         .route("/v1/models", get(models))
         .route("/v1/models/{*id}", get(model))
@@ -172,6 +180,22 @@ pub fn router(app: Arc<App>) -> Router {
                 extensions.get::<Uncompressed>().is_none()
             },
         )))
+        .layer(cors)
+}
+
+fn cors_layer(origins: &[String]) -> CorsLayer {
+    if origins.is_empty() || origins.iter().any(|o| o.trim() == "*") {
+        CorsLayer::permissive()
+    } else {
+        let parsed: Vec<header::HeaderValue> = origins
+            .iter()
+            .filter_map(|o| header::HeaderValue::from_str(o.trim()).ok())
+            .collect();
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(parsed))
+            .allow_methods(Any)
+            .allow_headers(Any)
+    }
 }
 
 /// A request's id: the client's `x-request-id` or `x-client-request-id` when valid, else
@@ -454,9 +478,19 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for JsonBody<T> {
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| {
-                let mime = v.split(';').next().unwrap_or("").trim();
+                let mime = v
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
                 mime.starts_with("application/") && mime.ends_with("json")
             });
+        if !json {
+            return Err(ApiError::bad_request(
+                "expected the header Content-Type: application/json",
+            ));
+        }
         let bytes = Bytes::from_request(request, state).await.map_err(|e| {
             let status = match e.status() {
                 StatusCode::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
@@ -464,11 +498,6 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for JsonBody<T> {
             };
             ApiError::new(status, e.body_text())
         })?;
-        if !json {
-            return Err(ApiError::bad_request(
-                "expected the header Content-Type: application/json",
-            ));
-        }
         match Json::<T>::from_bytes(&bytes) {
             Ok(Json(value)) => Ok(Self(value)),
             Err(e) => {
@@ -532,7 +561,10 @@ pub(crate) fn authorized(headers: &HeaderMap, key: &str) -> bool {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
+        .and_then(|v| {
+            let prefix = v.get(..7)?;
+            prefix.eq_ignore_ascii_case("bearer ").then(|| &v[7..])
+        });
     let api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
     [bearer, api_key]
         .into_iter()
@@ -706,6 +738,9 @@ pub(crate) struct Prepared {
 
 fn prepare_chat(app: &App, request: ChatRequest) -> Result<Prepared, ApiError> {
     request::refuse(&request.other)?;
+    if request.messages.is_empty() {
+        return Err(InvalidRequest::field("messages", "must contain at least one message").into());
+    }
     let n = request::choices(request.n)?;
     request::response_format(request.response_format.as_ref())?;
     let stops = request::stops("stop", request.stop.as_ref())?;
@@ -732,15 +767,25 @@ fn prepare_chat(app: &App, request: ChatRequest) -> Result<Prepared, ApiError> {
         tools.clear();
     }
     let parallel = request.parallel_tool_calls != Some(false);
-    let thinking = chat::request_thinking(
+    let thinking = chat::request_thinking_with_default(
         "reasoning_effort",
         request.reasoning_effort.as_ref(),
         request.chat_template_kwargs.as_ref(),
+        app.default_thinking,
     )?;
-    let (ending, calls) = tool_ending(&choice, &tools, parallel, thinking.ending(ending, &tools))?;
+    let (ending, calls) = tool_ending(
+        &choice,
+        &tools,
+        parallel,
+        thinking.ending_for(app.vocab.protocol, ending, &tools),
+    )?;
     let rendered =
         app.vocab
             .render_prompt(&request.messages, &tools, thinking.effort(), &ending)?;
+    let requested_max = request
+        .max_completion_tokens
+        .or(request.max_tokens)
+        .or_else(|| app.default_max_tokens.map(|n| n as u64));
     let max_tokens = max_tokens(
         app.engine.max_context(),
         rendered.ids.len(),
@@ -749,7 +794,7 @@ fn prepare_chat(app: &App, request: ChatRequest) -> Result<Prepared, ApiError> {
         } else {
             "max_tokens"
         },
-        request.max_completion_tokens.or(request.max_tokens),
+        requested_max,
     )?;
     Ok(Prepared {
         prompt: rendered.ids,
@@ -1142,7 +1187,9 @@ fn prepare_completion(app: &App, request: CompletionRequest) -> Result<Prepared,
         app.engine.max_context(),
         prompt.len(),
         "max_tokens",
-        request.max_tokens,
+        request
+            .max_tokens
+            .or_else(|| app.default_max_tokens.map(|n| n as u64)),
     )?;
     Ok(Prepared {
         prompt,
@@ -1472,10 +1519,13 @@ impl Output {
                 }
             }
             Calls::Only => {
-                if !delta.content.is_empty() || !delta.reasoning.is_empty() {
+                if !delta.content.trim().is_empty() || !delta.reasoning.trim().is_empty() {
                     delta.content.clear();
                     delta.reasoning.clear();
                     self.done = true;
+                } else {
+                    delta.content.clear();
+                    delta.reasoning.clear();
                 }
             }
         }
@@ -1868,7 +1918,10 @@ async fn stream(
     let mut delta = Delta::default();
     let mut formatted = Vec::new();
     while open > 0 {
-        let (i, event) = fanout.next().await;
+        let (i, event) = tokio::select! {
+            ev = fanout.next() => ev,
+            () = chunks.out.closed() => return,
+        };
         let output = &mut outputs[i];
         delta.clear();
         let finish = match event {

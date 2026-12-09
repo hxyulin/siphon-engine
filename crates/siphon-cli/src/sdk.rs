@@ -210,7 +210,7 @@ impl Siphon {
                 .render(
                     &[json!({
                         "role": "user",
-                        "content": "Explain how a hash map handles collisions in one paragraph."
+                        "content": "Explain, step by step, how a hash map handles collisions, and compare separate chaining with open addressing in terms of memory use, cache behaviour and worst-case lookup time."
                     })],
                     &[],
                     DEFAULT_EFFORT,
@@ -312,7 +312,10 @@ impl Siphon {
         mut on_delta: impl FnMut(&Delta) -> ControlFlow<()>,
     ) -> anyhow::Result<ChatResponse> {
         let raw_messages: Vec<Value> = request.messages.iter().map(ChatMessage::to_value).collect();
-        let ending = request.thinking.ending(Ending::Generate, &request.tools);
+        let ending =
+            request
+                .thinking
+                .ending_for(self.vocab.protocol, Ending::Generate, &request.tools);
         let rendered = self
             .vocab
             .render_prompt(
@@ -365,7 +368,7 @@ impl Siphon {
         let mut finish = Finish::Length;
         let mut stopped_early = false;
 
-        while let Some(event) = rx.blocking_recv() {
+        while let Some(event) = recv_event(&mut rx) {
             match event {
                 Event::Started | Event::Cached(_) | Event::Round | Event::Images(_) => {}
                 Event::SmallTokens(buf, n) => {
@@ -466,7 +469,7 @@ impl Siphon {
         self.engine
             .submit(vec![job])
             .map_err(|r| anyhow::anyhow!("engine refused job: {}", r.label()))?;
-        while let Some(event) = rx.blocking_recv() {
+        while let Some(event) = recv_event(&mut rx) {
             match event {
                 Event::Started | Event::Cached(_) | Event::Round | Event::Images(_) => {}
                 Event::SmallTokens(buf, n) => {
@@ -518,4 +521,14 @@ pub fn load_vocab_and_config(model_dir: impl AsRef<Path>) -> anyhow::Result<(Voc
     let vocab =
         Vocab::load(dir).with_context(|| format!("loading vocab from {}", dir.display()))?;
     Ok((vocab, config))
+}
+
+/// Receives the next engine event synchronously, safely handling calls from inside a
+/// multi-threaded Tokio runtime without panicking.
+fn recv_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>) -> Option<Event> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::block_in_place(|| rx.blocking_recv())
+    } else {
+        rx.blocking_recv()
+    }
 }

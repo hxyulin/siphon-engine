@@ -44,6 +44,19 @@ impl Backend {
     }
 }
 
+/// High-level serving preset for `siphon serve --preset`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(super) enum Preset {
+    /// Multi-stream serving (8 streams, auto weights & KV, 16K default max tokens).
+    Balanced,
+    /// High-concurrency batching (16 streams, 32 queue, auto weights & KV, 16K default max tokens).
+    Throughput,
+    /// Single-stream minimum latency (1 stream, VRAM FP8 KV, auto weights, 16K default max tokens).
+    Latency,
+    /// Constrained VRAM serving (4 streams, NVFP4 weights, host/NVFP4 KV, mmap PLE, 8K default max tokens).
+    LowVram,
+}
+
 /// Serve a model checkpoint over HTTP on one GPU.
 #[derive(Parser)]
 #[command(
@@ -56,7 +69,11 @@ pub(super) struct Cli {
     #[arg(value_name = "MODEL_DIR", value_hint = ValueHint::DirPath)]
     model_dir: PathBuf,
 
-    /// Select the GPU backend. Defaults to CUDA on Linux and MLX on Apple Silicon.
+    /// Apply a serving preset (balanced, throughput, latency, low-vram). Explicit flags override it.
+    #[arg(long, value_enum, env = "SIPHON_PRESET", help_heading = "Server")]
+    preset: Option<Preset>,
+
+    /// Select the GPU backend. Defaults to CUDA on Linux/Windows and MLX on Apple Silicon.
     #[arg(long, value_enum, help_heading = "Server")]
     backend: Option<Backend>,
 
@@ -148,16 +165,21 @@ pub(super) struct Cli {
 #[derive(clap::Args)]
 struct ServerOptions {
     /// IP address to listen on (use brackets for IPv6).
-    #[arg(long, value_name = "IP", default_value = "127.0.0.1")]
+    #[arg(
+        long,
+        value_name = "IP",
+        default_value = "127.0.0.1",
+        env = "SIPHON_HOST"
+    )]
     host: String,
     /// TCP port to listen on.
-    #[arg(long, value_name = "PORT", default_value_t = 8000)]
+    #[arg(long, value_name = "PORT", default_value_t = 8000, env = "SIPHON_PORT")]
     port: u16,
     /// Model ID reported by the API (defaults to the checkpoint architecture name).
-    #[arg(long)]
+    #[arg(long, env = "SIPHON_NAME")]
     name: Option<String>,
     /// Allow this many requests to wait once all streams are busy.
-    #[arg(long, value_name = "COUNT", default_value_t = 8)]
+    #[arg(long, value_name = "COUNT", default_value_t = 8, env = "SIPHON_QUEUE")]
     queue: usize,
     /// Give running and queued requests this long to finish after shutdown starts.
     #[arg(long, value_name = "SECONDS", default_value_t = 600)]
@@ -165,10 +187,32 @@ struct ServerOptions {
     /// Send keep-alive bytes for silent non-streaming replies after this long. Zero disables it.
     #[arg(long, value_name = "SECONDS", default_value_t = 20)]
     keepalive_after: u64,
+    /// Cap completion tokens when a request omits `max_tokens` (0 = full remaining context).
+    #[arg(long, value_name = "TOKENS", env = "SIPHON_DEFAULT_MAX_TOKENS")]
+    default_max_tokens: Option<usize>,
+    /// Default reasoning effort when a request specifies none (off, minimal, low, medium, high, xhigh).
+    #[arg(
+        long,
+        value_name = "EFFORT",
+        env = "SIPHON_DEFAULT_REASONING_EFFORT",
+        value_parser = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    )]
+    default_reasoning_effort: Option<String>,
+    /// Allowed CORS origins (comma-separated or repeated; defaults to permissive `*`).
+    #[arg(
+        long,
+        value_name = "ORIGIN",
+        value_delimiter = ',',
+        env = "SIPHON_CORS_ORIGIN"
+    )]
+    cors_origin: Vec<String>,
 }
 
 #[derive(clap::Args)]
 struct GpuOptions {
+    /// CUDA GPU device ordinal to run on.
+    #[arg(long, value_name = "INDEX", default_value_t = 0, env = "SIPHON_GPU")]
+    gpu: usize,
     /// Set the CUDA KV pool size or the MLX per-request context limit.
     /// Defaults to the largest CUDA pool that fits or 8192 positions in MLX.
     #[arg(long, value_name = "POSITIONS", value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
@@ -184,7 +228,7 @@ struct GpuOptions {
           value_parser = RangedU64ValueParser::<usize>::new().range(1..=memory::MAX_PREFILL_CHUNK as u64))]
     prefill_chunk: Option<usize>,
     /// Set the maximum number of running requests sharing the KV cache pool.
-    #[arg(long, value_name = "COUNT", default_value_t = 1,
+    #[arg(long, value_name = "COUNT", default_value_t = 1, env = "SIPHON_STREAMS",
           value_parser = RangedU64ValueParser::<usize>::new().range(1..=siphon::models::qwen4::MAX_QWEN4_STREAMS as u64))]
     streams: usize,
     /// Target this decode rate per request during prefill. Zero runs one step per chunk.
@@ -199,9 +243,9 @@ struct GpuOptions {
 
 #[derive(clap::Args)]
 struct FormatOptions {
-    /// Set the dense weight format (fp8, bf16, or Qwen 4 nvfp4 / nvfp4-all).
+    /// Set the dense weight format (auto, fp8, bf16, or Qwen 4 nvfp4 / nvfp4-all).
     #[arg(long, value_name = "FORMAT", default_value = "fp8",
-          value_parser = ["fp8", "bf16", "nvfp4", "nvfp4-all"])]
+          value_parser = ["auto", "fp8", "bf16", "nvfp4", "nvfp4-all"])]
     weights: String,
     /// Set the Qwen 4 GDN recurrent state precision (fp16, bf16, fp8, or f32).
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
@@ -213,9 +257,9 @@ struct FormatOptions {
     /// Set the LM head format. Defaults to the weight format.
     #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "nvfp4"])]
     lm_head: Option<String>,
-    /// Set the KV cache format. nvfp4-all compresses both global and sliding caches; nvfp4-g32 uses group-32 scales (544 B/slot); fp8-host and nvfp4-host offload Qwen 4 QSA K/V to page-locked host RAM.
+    /// Set the KV cache format. auto picks nvfp4-host on multi-stream Qwen 4 and fp8 otherwise; nvfp4-all compresses both global and sliding caches; nvfp4-g32 uses group-32 scales (544 B/slot); fp8-host and nvfp4-host offload Qwen 4 QSA K/V to page-locked host RAM.
     #[arg(long, value_name = "FORMAT", default_value = "fp8",
-          value_parser = ["fp8", "fp8-host", "nvfp4-host", "bf16", "nvfp4", "nvfp4-all", "nvfp4-g32", "nvfp4-g32-all", "mixed"])]
+          value_parser = ["auto", "fp8", "fp8-host", "nvfp4-host", "bf16", "nvfp4", "nvfp4-all", "nvfp4-g32", "nvfp4-g32-all", "mixed"])]
     kv: String,
     /// Qwen 4 PLE n-gram table residency (auto, pinned, or mmap; auto uses zero-pinning SSD mmap below 48 GiB free RAM).
     #[arg(long, value_name = "MODE", default_value = "auto",
@@ -303,6 +347,9 @@ pub(super) struct Args {
     pub(super) drain_timeout: Duration,
     pub(super) keepalive_after: Duration,
     pub(super) max_images: usize,
+    pub(super) cors_origins: Vec<String>,
+    pub(super) default_max_tokens: Option<usize>,
+    pub(super) default_thinking: crate::serve::chat::Thinking,
 }
 
 impl Args {
@@ -318,17 +365,17 @@ impl Args {
         matches: &ArgMatches,
         native: Option<Backend>,
     ) -> Result<Self, clap::Error> {
-        let cli = Cli::from_arg_matches(matches)?;
+        let mut cli = Cli::from_arg_matches(matches)?;
         let backend = cli.backend.or(native);
         let Some(backend) = backend else {
             return Err(command.error(
                 clap::error::ErrorKind::InvalidValue,
-                "serving requires Linux with CUDA or Apple Silicon macOS with MLX",
+                "serving requires Linux or Windows with CUDA, or Apple Silicon macOS with MLX",
             ));
         };
         if Some(backend) != native {
             let platform = match backend {
-                Backend::Cuda => "Linux with an NVIDIA GPU",
+                Backend::Cuda => "Linux or Windows with an NVIDIA GPU",
                 Backend::Mlx => "Apple Silicon macOS",
             };
             return Err(command.error(
@@ -348,6 +395,9 @@ impl Args {
                         | "queue"
                         | "drain-timeout"
                         | "keepalive-after"
+                        | "default-max-tokens"
+                        | "default-reasoning-effort"
+                        | "cors-origin"
                         | "context"
                         | "prefill-chunk"
                         | "greedy"
@@ -364,12 +414,101 @@ impl Args {
                 ));
             }
         }
+        if let Some(preset) = cli.preset {
+            cli.apply_preset(preset, matches);
+        }
         cli.into_args(backend)
             .map_err(|err| command.error(clap::error::ErrorKind::InvalidValue, format!("{err:#}")))
     }
 }
 
 impl Cli {
+    fn apply_preset(&mut self, preset: Preset, matches: &ArgMatches) {
+        let explicit = |id: &str| {
+            matches!(
+                matches.value_source(id),
+                Some(ValueSource::CommandLine | ValueSource::EnvVariable)
+            )
+        };
+        match preset {
+            Preset::Balanced => {
+                if !explicit("streams") {
+                    self.gpu.streams = 8;
+                }
+                if !explicit("queue") {
+                    self.server.queue = 16;
+                }
+                if !explicit("weights") {
+                    "auto".clone_into(&mut self.formats.weights);
+                }
+                if !explicit("kv") {
+                    "auto".clone_into(&mut self.formats.kv);
+                }
+                if !explicit("default_max_tokens") {
+                    self.server.default_max_tokens = Some(16_384);
+                }
+            }
+            Preset::Throughput => {
+                if !explicit("streams") {
+                    self.gpu.streams = 16;
+                }
+                if !explicit("queue") {
+                    self.server.queue = 32;
+                }
+                if !explicit("weights") {
+                    "auto".clone_into(&mut self.formats.weights);
+                }
+                if !explicit("kv") {
+                    "auto".clone_into(&mut self.formats.kv);
+                }
+                if !explicit("default_max_tokens") {
+                    self.server.default_max_tokens = Some(16_384);
+                }
+            }
+            Preset::Latency => {
+                if !explicit("streams") {
+                    self.gpu.streams = 1;
+                }
+                if !explicit("queue") {
+                    self.server.queue = 8;
+                }
+                if !explicit("weights") {
+                    "auto".clone_into(&mut self.formats.weights);
+                }
+                if !explicit("kv") {
+                    "fp8".clone_into(&mut self.formats.kv);
+                }
+                if !explicit("default_max_tokens") {
+                    self.server.default_max_tokens = Some(16_384);
+                }
+            }
+            Preset::LowVram => {
+                if !explicit("streams") {
+                    self.gpu.streams = 4;
+                }
+                if !explicit("queue") {
+                    self.server.queue = 8;
+                }
+                if !explicit("weights") {
+                    "nvfp4".clone_into(&mut self.formats.weights);
+                }
+                if !explicit("kv") {
+                    "auto".clone_into(&mut self.formats.kv);
+                }
+                if !explicit("ple") {
+                    "mmap".clone_into(&mut self.formats.ple);
+                }
+                if !explicit("default_max_tokens") {
+                    self.server.default_max_tokens = Some(8_192);
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "maps every validated CLI option into engine and server arguments"
+    )]
     fn into_args(self, backend: Backend) -> anyhow::Result<Args> {
         let Self {
             model_dir,
@@ -407,6 +546,21 @@ impl Cli {
             "--accept-margin and --spec-beta cannot both be enabled"
         );
 
+        let default_thinking = match server.default_reasoning_effort.as_deref() {
+            None => crate::serve::chat::Thinking::Effort(crate::serve::chat::DEFAULT_EFFORT),
+            Some("off" | "none") => crate::serve::chat::Thinking::Off,
+            Some(name) => {
+                let effort = crate::serve::chat::effort(
+                    "default_reasoning_effort",
+                    Some(&serde_json::Value::String(name.to_owned())),
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                crate::serve::chat::Thinking::Effort(effort)
+            }
+        };
+        let default_max_tokens = server.default_max_tokens.filter(|&n| n > 0);
+        let auto_weights = formats.weights == "auto";
+
         Ok(Args {
             backend,
             engine: engine::Options {
@@ -415,7 +569,7 @@ impl Cli {
                 memory: gpu.memory,
                 margin: gpu.margin,
                 prefill_chunk: gpu.prefill_chunk,
-                fp8_weights: formats.weights == "fp8",
+                fp8_weights: matches!(formats.weights.as_str(), "fp8" | "auto"),
                 nvfp4_weights: matches!(formats.weights.as_str(), "nvfp4" | "nvfp4-all"),
                 nvfp4_weights_all: formats.weights == "nvfp4-all",
                 gdn_state: formats.gdn_state,
@@ -458,6 +612,8 @@ impl Cli {
                 moe_top_k: self.moe_top_k,
                 moe_min_k,
                 moe_prune: self.moe_prune,
+                gpu_index: gpu.gpu,
+                auto_weights,
                 abliterate: self.abliterate,
                 abliterate_scale: self.abliterate_scale,
             },
@@ -467,6 +623,9 @@ impl Cli {
             name: server.name,
             drain_timeout: Duration::from_secs(server.drain_timeout),
             keepalive_after: Duration::from_secs(server.keepalive_after),
+            cors_origins: server.cors_origin,
+            default_max_tokens,
+            default_thinking,
         })
     }
 }
@@ -718,5 +877,43 @@ mod tests {
         assert_eq!(args.engine.kv, "nvfp4-host");
         assert_eq!(args.engine.ple_residency, "mmap");
         assert_eq!(args.engine.offload_experts, 8);
+    }
+
+    #[test]
+    fn serving_presets_apply_defaults_and_honor_explicit_overrides() {
+        let balanced = try_parse_from(["model", "--preset", "balanced"]).expect("balanced preset");
+        assert_eq!(balanced.engine.streams, 8);
+        assert_eq!(balanced.engine.queue, 16);
+        assert!(balanced.engine.auto_weights);
+        assert_eq!(balanced.engine.kv, "auto");
+        assert_eq!(balanced.default_max_tokens, Some(16_384));
+
+        let overridden = try_parse_from([
+            "model",
+            "--preset",
+            "balanced",
+            "--streams",
+            "4",
+            "--gpu",
+            "1",
+            "--default-max-tokens",
+            "0",
+            "--default-reasoning-effort",
+            "low",
+            "--cors-origin",
+            "http://localhost:3000,https://app.example.com",
+        ])
+        .expect("preset with overrides");
+        assert_eq!(overridden.engine.streams, 4);
+        assert_eq!(overridden.engine.gpu_index, 1);
+        assert_eq!(overridden.default_max_tokens, None);
+        assert_eq!(
+            overridden.default_thinking,
+            crate::serve::chat::Thinking::Effort(0.2)
+        );
+        assert_eq!(
+            overridden.cors_origins,
+            vec!["http://localhost:3000", "https://app.example.com"]
+        );
     }
 }

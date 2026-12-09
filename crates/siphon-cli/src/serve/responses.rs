@@ -121,12 +121,15 @@ fn prepare(app: &App, request: &ResponsesRequest) -> Result<(Prepared, Reply), A
         .map_err(|e| e.within("text"))?;
     let stops = request::stops("stop", request.stop.as_ref())?;
     let sampling = request::sampling(&request.sampling, &app.sampling)?;
-    let (rendered, parser, calls, thinking) = render(&app.vocab, request)?;
+    let (rendered, parser, calls, thinking) =
+        render_with_default(&app.vocab, request, app.default_thinking)?;
     let max_tokens = openai::max_tokens(
         app.engine.max_context(),
         rendered.ids.len(),
         "max_output_tokens",
-        request.max_output_tokens,
+        request
+            .max_output_tokens
+            .or_else(|| app.default_max_tokens.map(|n| n as u64)),
     )?;
     let encrypted = request
         .include
@@ -162,9 +165,10 @@ fn prepare(app: &App, request: &ResponsesRequest) -> Result<(Prepared, Reply), A
 
 /// The prompt of a request, the parser for its output, the tool calls that end it, and its
 /// thinking.
-fn render(
+fn render_with_default(
     vocab: &Vocab,
     request: &ResponsesRequest,
+    default_thinking: Thinking,
 ) -> Result<(Rendered, Parser, Calls, Thinking), ApiError> {
     let images = vocab.vision().is_some();
     let (messages, origins) = translate(
@@ -179,13 +183,22 @@ fn render(
     }
     let parallel = request.parallel_tool_calls != Some(false);
     let effort = request.reasoning.as_ref().and_then(|r| r.get("effort"));
-    let thinking = chat::request_thinking("reasoning.effort", effort, None)?;
-    let ending = thinking.ending(Ending::Generate, &tools);
+    let thinking =
+        chat::request_thinking_with_default("reasoning.effort", effort, None, default_thinking)?;
+    let ending = thinking.ending_for(vocab.protocol, Ending::Generate, &tools);
     let (ending, calls) = tool_ending(&choice, &tools, parallel, ending)?;
     let prompt = vocab
         .render_prompt(&messages, &tools, thinking.effort(), &ending)
         .map_err(|e| e.relocate(&origins))?;
     Ok((prompt, Parser::new(vocab, &ending), calls, thinking))
+}
+
+#[cfg(test)]
+fn render(
+    vocab: &Vocab,
+    request: &ResponsesRequest,
+) -> Result<(Rendered, Parser, Calls, Thinking), ApiError> {
+    render_with_default(vocab, request, Thinking::Effort(chat::DEFAULT_EFFORT))
 }
 
 /// The function tools among `tools`, in the Responses API's flat shape, which the chat
@@ -237,6 +250,12 @@ fn translate(
                 other,
             ));
         }
+    }
+    if out.is_empty() {
+        return Err(InvalidRequest::missing(
+            "input",
+            "a string or a non-empty array of input items",
+        ));
     }
     Ok((out, origins))
 }
