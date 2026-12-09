@@ -17,7 +17,7 @@ use cudarc::driver::{
     DevicePtrMut as _, DeviceRepr, ValidAsZeroBits,
 };
 use half::bf16;
-use siphon::Qwen4Config;
+use siphon::{BatchMedia, Qwen4Config, compute_mrope_positions};
 
 use crate::{
     DeviceIn, DeviceOut, Gpu,
@@ -29,7 +29,8 @@ use crate::{
         linear_nvfp4::{LinearNvfp4, Nvfp4Rows},
         linear_rows::{LinearRows, RowsProduct, RowsWeight},
         qwen4::{
-            GdnChunkScratch, QsaHostStage, QsaSplitScratch, Qwen4ExpertGroupScratch, Qwen4Ops,
+            GdnChunkScratch, MropeChunk, QsaHostStage, QsaSplitScratch, Qwen4ExpertGroupScratch,
+            Qwen4Ops,
         },
         sample::{Sample, SampleBuffers, Sampling},
     },
@@ -40,6 +41,7 @@ use crate::{
         },
         flashhead::MtpFlashHead,
         mtp_adaptive::{MAX_SAMPLED_ADAPTIVE_DRAFT, MtpAdaptiveController},
+        vision::Qwen4VisionTower,
         weights::{
             HyperConnectionWeights, PleNgramTable, Qwen4Abliteration, Qwen4AttnWeights,
             Qwen4DenseMatrix, Qwen4MtpRoutedExperts, Qwen4MtpWeights, Qwen4RoutedExperts,
@@ -594,7 +596,7 @@ impl QsaKvCache {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "dispatches BF16 or FP8 QSA KV preparation uniformly"
+        reason = "dispatches BF16, FP8, or NVFP4 QSA KV preparation uniformly"
     )]
     fn prep_kv(
         &mut self,
@@ -615,8 +617,53 @@ impl QsaKvCache {
         eps: f32,
         rope_theta: f32,
     ) -> anyhow::Result<()> {
+        self.prep_kv_mrope(
+            ops,
+            stream,
+            q_proj_out,
+            k_proj_out,
+            v_proj_out,
+            q_norm_w,
+            k_norm_w,
+            q_out,
+            gate_out,
+            start_pos_ptr,
+            branch_parent_ptr,
+            None,
+            rows,
+            num_q_heads,
+            num_kv_heads,
+            eps,
+            rope_theta,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches BF16, FP8, or NVFP4 QSA KV preparation with optional 3D M-RoPE"
+    )]
+    fn prep_kv_mrope(
+        &mut self,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
+        mrope: Option<MropeChunk<'_>>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
         match self {
-            Self::Bf16 { k, v } => ops.qsa_prep_kv(
+            Self::Bf16 { k, v } => ops.qsa_prep_kv_mrope(
                 stream,
                 q_proj_out,
                 k_proj_out,
@@ -629,6 +676,7 @@ impl QsaKvCache {
                 v,
                 start_pos_ptr,
                 branch_parent_ptr,
+                mrope,
                 rows,
                 num_q_heads,
                 num_kv_heads,
@@ -636,7 +684,7 @@ impl QsaKvCache {
                 rope_theta,
             ),
             Self::Fp8Gpu { k_q, k_s, v_q, v_s } | Self::Fp8Host { k_q, k_s, v_q, v_s } => ops
-                .qsa_prep_kv_fp8(
+                .qsa_prep_kv_fp8_mrope(
                     stream,
                     q_proj_out,
                     k_proj_out,
@@ -651,13 +699,14 @@ impl QsaKvCache {
                     v_s,
                     start_pos_ptr,
                     branch_parent_ptr,
+                    mrope,
                     rows,
                     num_q_heads,
                     num_kv_heads,
                     eps,
                     rope_theta,
                 ),
-            Self::Nvfp4Host { k_q, k_s, v_q, v_s } => ops.qsa_prep_kv_nvfp4(
+            Self::Nvfp4Host { k_q, k_s, v_q, v_s } => ops.qsa_prep_kv_nvfp4_mrope(
                 stream,
                 q_proj_out,
                 k_proj_out,
@@ -672,6 +721,7 @@ impl QsaKvCache {
                 v_s,
                 start_pos_ptr,
                 branch_parent_ptr,
+                mrope,
                 rows,
                 num_q_heads,
                 num_kv_heads,
@@ -1237,6 +1287,7 @@ struct ExtraSlotState {
     ple_states: Vec<Option<PleState>>,
     ple_hist_host: [i64; 2],
     pos: usize,
+    rope_delta: i32,
 }
 
 impl ExtraSlotState {
@@ -1282,6 +1333,7 @@ impl ExtraSlotState {
             ple_states,
             ple_hist_host: [eos, eos],
             pos: 0,
+            rope_delta: 0,
         })
     }
 }
@@ -1357,6 +1409,7 @@ struct BatchSpecRuntime {
     ple_x_hist: Option<CudaSlice<bf16>>,
     row_slot_ids_dev: CudaSlice<i32>,
     row_positions_dev: CudaSlice<i32>,
+    row_rope_deltas_dev: CudaSlice<i32>,
     row_src_dev: CudaSlice<i32>,
     keep_dev: CudaSlice<i32>,
     row_starts_dev: CudaSlice<i32>,
@@ -1387,6 +1440,7 @@ struct BatchRuntime {
     extra_slots: Vec<ExtraSlotState>,
     slot_ids_dev: CudaSlice<i32>,
     positions_dev: CudaSlice<i32>,
+    rope_deltas_dev: CudaSlice<i32>,
     next_tokens_dev: CudaSlice<u32>,
     batch_logits: Option<CudaSlice<bf16>>,
     batch_sample_out: CudaSlice<i32>,
@@ -1897,7 +1951,7 @@ impl MtpRuntime {
         Ok(Self {
             state: QsaState::alloc(stream, capacity, cfg, kv_mode, pools)?,
             idx_tail_post0: stream.alloc_zeros::<bf16>(4 * cfg.indexer_head_dim)?,
-            pos_dev: stream.alloc_zeros::<i32>(1)?,
+            pos_dev: stream.alloc_zeros::<i32>(2)?,
             pos: 0,
             last_target_hyper: stream.alloc_zeros::<bf16>(hc_h)?,
             verify_hyper: stream.alloc_zeros::<bf16>(MAX_QWEN4_VERIFY * hc_h)?,
@@ -1923,7 +1977,7 @@ impl MtpRuntime {
             draft_tokens_host: PinnedBuf::zeros(stream, MAX_QWEN4_DRAFT)?,
             draft_tokens_dev: stream.alloc_zeros::<u32>(MAX_QWEN4_DRAFT)?,
             draft_race_dev: stream.alloc_zeros::<u32>(8)?,
-            sample_pos_dev: stream.alloc_zeros::<i32>(1)?,
+            sample_pos_dev: stream.alloc_zeros::<i32>(2)?,
             pending_t1: None,
             adaptive_enabled: true,
             adaptive: MtpAdaptiveController::default(),
@@ -2048,7 +2102,7 @@ impl Scratch {
             max_groups,
             token_ids: stream.alloc_zeros::<u32>(max_chunk)?,
             next_token: stream.alloc_zeros::<u32>(1)?,
-            pos_dev: stream.alloc_zeros::<i32>(1)?,
+            pos_dev: stream.alloc_zeros::<i32>(2)?,
             hyper: stream.alloc_zeros::<bf16>(max_chunk * hc_h)?,
             hyper_normed: stream.alloc_zeros::<bf16>(max_chunk * hc_h)?,
             hc_down: stream.alloc_zeros::<bf16>(max_chunk * cfg.hc_lowrank)?,
@@ -3563,12 +3617,14 @@ pub struct Qwen4Model {
     verify: Option<VerifyRuntime>,
     mtp: Option<MtpRuntime>,
     dflash2: Option<Qwen4Dflash2Runtime>,
+    vision: Option<Qwen4VisionTower>,
     abliteration: Option<Qwen4Abliteration>,
     kv_mode: Qwen4KvMode,
     kv_pools: Option<Qwen4KvPools>,
     gdn_state_mode: Qwen4GdnStateMode,
     capacity: usize,
     pos: usize,
+    rope_delta: i32,
     decode_graphs: GraphCache<(bool, bool)>,
     batch: Option<BatchRuntime>,
 }
@@ -3845,15 +3901,28 @@ impl Qwen4Model {
             verify,
             mtp,
             dflash2: None,
+            vision: None,
             abliteration: None,
             kv_mode,
             kv_pools,
             gdn_state_mode,
             capacity,
             pos: 0,
+            rope_delta: 0,
             decode_graphs: GraphCache::default(),
             batch: None,
         })
+    }
+
+    /// Attaches Qwen 4's 27-layer CUDA vision tower to enable multimodal (`--vision`) prefill.
+    pub fn attach_vision(&mut self, vision: Qwen4VisionTower) {
+        self.vision = Some(vision);
+    }
+
+    /// Returns true if a vision tower is attached to this model.
+    #[must_use]
+    pub const fn has_vision(&self) -> bool {
+        self.vision.is_some()
     }
 
     /// Attaches an external DFlash 2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) to this model.
@@ -4084,7 +4153,7 @@ impl Qwen4Model {
             self.stream.memcpy_htod(&words, &mut mtp.draft_race_dev)?;
             let pos_i32 = i32::try_from(self.pos)?;
             self.stream
-                .memcpy_htod(&[pos_i32], &mut mtp.sample_pos_dev)?;
+                .memcpy_htod(&[pos_i32, self.rope_delta], &mut mtp.sample_pos_dev)?;
         }
         let use_adaptive_greedy =
             fused_argmax && k_max >= 2 && self.mtp_adaptive() && self.has_mtp_conf();
@@ -4509,6 +4578,7 @@ impl Qwen4Model {
             dflash2.reset(&self.stream, &self.weights.lm_head)?;
         }
         self.pos = 0;
+        self.rope_delta = 0;
         Ok(())
     }
 
@@ -4738,6 +4808,7 @@ impl Qwen4Model {
         self.stream.synchronize()?;
         if slot == 0 {
             self.pos = 0;
+            self.rope_delta = 0;
             if let Some(mtp) = &mut self.mtp {
                 mtp.pos = 0;
                 mtp.pending_t1 = None;
@@ -4751,6 +4822,7 @@ impl Qwen4Model {
             .get_mut(slot - 1)
             .with_context(|| format!("slot {slot} out of range"))?;
         extra.pos = 0;
+        extra.rope_delta = 0;
         let em = batch_rt
             .spec
             .as_mut()
@@ -4807,7 +4879,7 @@ impl Qwen4Model {
             self.stream.memcpy_htod(slice, &mut tok_view)?;
             let pos_i32 = i32::try_from(self.pos)?;
             self.stream
-                .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
+                .memcpy_htod(&[pos_i32, self.rope_delta], &mut self.scratch.pos_dev)?;
             let run_select = (self.pos + slice.len()) > self.config.indexer_budget;
             self.forward_chunk(slice.len(), is_last, run_select, false)?;
 
@@ -4928,6 +5000,340 @@ impl Qwen4Model {
         self.draw_from_logits(sampling, self.pos.saturating_sub(1))
     }
 
+    /// Prefills a multimodal prompt (`tokens` with visual `media` spans), encoding all images /
+    /// video temporal frames with the attached [`Qwen4VisionTower`], scattering their BF16
+    /// embeddings into Qwen 4's 4-stream hyper-connection residual (and MTP's `embed_in`), and
+    /// applying interleaved 3D M-RoPE (`mrope_section = [11, 11, 10]`).
+    ///
+    /// Returns `(first_token, vision_encode_seconds)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no vision tower is attached, any visual span is out of bounds,
+    /// `tokens` exceeds capacity, or any CUDA kernel fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "encodes media spans, computes 3D M-RoPE coordinates, and runs chunked multimodal prefill + MTP sync"
+    )]
+    pub fn prefill_sampled_multimodal(
+        &mut self,
+        tokens: &[u32],
+        media: &[BatchMedia<'_>],
+        sampling: Sampling,
+    ) -> anyhow::Result<(u32, f64)> {
+        if media.is_empty() {
+            return Ok((self.prefill_sampled(tokens, sampling)?, 0.0));
+        }
+        ensure!(!tokens.is_empty(), "prefill requires at least one token");
+        ensure!(
+            self.pos + tokens.len() <= self.capacity,
+            "prompt length {} exceeds capacity {}",
+            self.pos + tokens.len(),
+            self.capacity
+        );
+        self.ensure_active_mapped(self.pos + tokens.len())?;
+
+        // 1. Encode all visual items on the GPU and collect `(offset, grid, embeds)`.
+        let encode_t0 = Instant::now();
+        let mut encoded: Vec<(usize, [usize; 3], CudaSlice<bf16>)> =
+            Vec::with_capacity(media.len());
+        {
+            let tower = self
+                .vision
+                .as_mut()
+                .context("Qwen 4 vision tower not attached; pass --vision")?;
+            for item in media {
+                let tok_count = item.image.tokens();
+                ensure!(
+                    item.offset + tok_count <= tokens.len(),
+                    "visual span {}..{} exceeds prompt len {}",
+                    item.offset,
+                    item.offset + tok_count,
+                    tokens.len()
+                );
+                let emb = tower.encode(item.image)?;
+                encoded.push((item.offset, item.image.grid, emb));
+            }
+        }
+        self.stream.synchronize()?;
+        let encode_s = encode_t0.elapsed().as_secs_f64();
+
+        // 2. Compute interleaved 3D M-RoPE coordinates and post-prefill `rope_delta`.
+        let spans: Vec<(usize, [usize; 3])> = encoded.iter().map(|&(o, g, _)| (o, g)).collect();
+        let (mut pos_t, mut pos_h, mut pos_w, turn_rope_delta) =
+            compute_mrope_positions(tokens.len(), &spans);
+        let initial_pos = self.pos;
+        let prev_rope_delta = self.rope_delta;
+        let rope_base = i32::try_from(initial_pos)? + prev_rope_delta;
+        if rope_base != 0 {
+            for p in &mut pos_t {
+                *p += rope_base;
+            }
+            for p in &mut pos_h {
+                *p += rope_base;
+            }
+            for p in &mut pos_w {
+                *p += rope_base;
+            }
+        }
+        let mrope_time_dev = self.stream.clone_htod(&pos_t)?;
+        let mrope_height_dev = self.stream.clone_htod(&pos_h)?;
+        let mrope_width_dev = self.stream.clone_htod(&pos_w)?;
+
+        if let Some(dflash2) = &mut self.dflash2 {
+            dflash2.note_tokens(&self.stream, &self.weights.lm_head, tokens)?;
+        }
+
+        let h = self.config.hidden_size;
+        let chunk = self.scratch.max_chunk;
+        let total_chunks = tokens.len().div_ceil(chunk);
+
+        for (ci, slice) in tokens.chunks(chunk).enumerate() {
+            let chunk_off = ci * chunk;
+            let chunk_end = chunk_off + slice.len();
+            let is_last = ci + 1 == total_chunks;
+            if ci > 0 && self.has_mmap_ple() {
+                self.stream.synchronize()?;
+            }
+            self.stage_ple_single(slice, None)?;
+            let mut tok_view = self.scratch.token_ids.slice_mut(..slice.len());
+            self.stream.memcpy_htod(slice, &mut tok_view)?;
+            let pos_i32 = i32::try_from(self.pos)?;
+            self.stream
+                .memcpy_htod(&[pos_i32, prev_rope_delta], &mut self.scratch.pos_dev)?;
+            let run_select = (self.pos + slice.len()) > self.config.indexer_budget;
+
+            let mrope = MropeChunk {
+                full_t: &mrope_time_dev,
+                full_h: &mrope_height_dev,
+                full_w: &mrope_width_dev,
+                chunk_off,
+                base_pos: initial_pos,
+            };
+            let chunk_visuals: Vec<(usize, CudaView<'_, bf16>, usize)> = encoded
+                .iter()
+                .filter_map(|(off, grid, emb)| {
+                    let span_len = (grid[0] * grid[1] * grid[2]) / 4;
+                    let lo = (*off).max(chunk_off);
+                    let hi = (*off + span_len).min(chunk_end);
+                    if lo < hi {
+                        let src_row = lo - *off;
+                        let count = hi - lo;
+                        Some((
+                            lo - chunk_off,
+                            emb.slice(src_row * h..(src_row + count) * h),
+                            count,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            self.forward_chunk_mm(
+                slice.len(),
+                is_last,
+                run_select,
+                false,
+                &chunk_visuals,
+                Some(mrope),
+            )?;
+
+            for &t in slice {
+                self.ple_hist_host = [self.ple_hist_host[1], i64::from(t)];
+            }
+
+            if self.mtp.is_some() {
+                self.sync_mtp_prefill_chunk_mm(
+                    slice,
+                    ci > 0 || initial_pos > 0,
+                    chunk_off,
+                    initial_pos,
+                    &encoded,
+                    &mrope_time_dev,
+                    &mrope_height_dev,
+                    &mrope_width_dev,
+                )?;
+                if let Some(mtp) = &mut self.mtp {
+                    mtp.prompt_lookup.observe_slice(slice);
+                }
+            }
+
+            if let Some(dflash2) = &mut self.dflash2 {
+                let final_pos = initial_pos + tokens.len();
+                let commit_min = if dflash2.weights.has_full_attention() {
+                    0
+                } else {
+                    final_pos.saturating_sub(dflash2.weights.sliding_window.saturating_sub(1))
+                };
+                let skip = commit_min.saturating_sub(self.pos).min(slice.len());
+                if skip < slice.len() {
+                    dflash2.commit_prefill_taps(
+                        &self.stream,
+                        &self.linear,
+                        &self.ops,
+                        &mut self.fp8_scratch,
+                        skip,
+                        slice.len() - skip,
+                        self.pos + skip,
+                    )?;
+                }
+            }
+
+            self.pos += slice.len();
+        }
+
+        self.rope_delta = prev_rope_delta + turn_rope_delta;
+        let final_pos_i32 = i32::try_from(self.pos)?;
+        self.stream
+            .memcpy_htod(&[final_pos_i32, self.rope_delta], &mut self.scratch.pos_dev)?;
+        if let Some(mtp) = &mut self.mtp {
+            let mtp_pos_i32 = i32::try_from(mtp.pos)?;
+            self.stream
+                .memcpy_htod(&[mtp_pos_i32, self.rope_delta], &mut mtp.pos_dev)?;
+            self.stream
+                .memcpy_htod(&[final_pos_i32, self.rope_delta], &mut mtp.sample_pos_dev)?;
+        }
+
+        let mut out = [0u32; 1];
+        self.stream
+            .memcpy_dtoh(&self.scratch.next_token, &mut out)?;
+        self.stream.synchronize()?;
+        let tok = if sampling.is_greedy() {
+            out[0]
+        } else {
+            self.draw_from_logits(sampling, self.pos.saturating_sub(1))?
+        };
+        Ok((tok, encode_s))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "threads chunk visual embeddings and 3D M-RoPE into MTP prefill sync"
+    )]
+    fn sync_mtp_prefill_chunk_mm(
+        &mut self,
+        slice: &[u32],
+        need_bridge: bool,
+        chunk_off: usize,
+        initial_pos: usize,
+        encoded: &[(usize, [usize; 3], CudaSlice<bf16>)],
+        mrope_time_dev: &CudaSlice<i32>,
+        mrope_height_dev: &CudaSlice<i32>,
+        mrope_width_dev: &CudaSlice<i32>,
+    ) -> anyhow::Result<()> {
+        let hc_h = self.config.hc_hidden_size();
+        let h = self.config.hidden_size;
+        let last_off = (slice.len() - 1) * hc_h;
+        let collect_visuals =
+            |tok_start: usize, count: usize| -> Vec<(usize, CudaView<'_, bf16>, usize)> {
+                let tok_end = tok_start + count;
+                encoded
+                    .iter()
+                    .filter_map(|(off, grid, emb)| {
+                        let span_len = (grid[0] * grid[1] * grid[2]) / 4;
+                        let lo = (*off).max(tok_start);
+                        let hi = (*off + span_len).min(tok_end);
+                        if lo < hi {
+                            let src_row = lo - *off;
+                            let n = hi - lo;
+                            Some((lo - tok_start, emb.slice(src_row * h..(src_row + n) * h), n))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+        if need_bridge {
+            if slice.len() > 1
+                && let Some(mtp) = &mut self.mtp
+            {
+                self.stream.memcpy_dtod(
+                    &self.scratch.hyper.slice(..last_off),
+                    &mut mtp.hyper_in.slice_mut(hc_h..slice.len() * hc_h),
+                )?;
+            }
+            if let Some(mtp) = &mut self.mtp {
+                self.stream.memcpy_dtod(
+                    &self.scratch.hyper.slice(last_off..last_off + hc_h),
+                    &mut mtp.hyper_out,
+                )?;
+            }
+            // Bridge row: `(H_{chunk_off-1}, x_{chunk_off})` at MTP position `self.pos - 1`.
+            if let Some(mtp) = &mut self.mtp {
+                self.stream
+                    .memcpy_dtod(&mtp.last_target_hyper, &mut mtp.hyper_in.slice_mut(..hc_h))?;
+            }
+            let bridge_vis = collect_visuals(chunk_off, 1);
+            let bridge_mrope = if chunk_off > 0 {
+                Some(MropeChunk {
+                    full_t: mrope_time_dev,
+                    full_h: mrope_height_dev,
+                    full_w: mrope_width_dev,
+                    chunk_off: chunk_off - 1,
+                    base_pos: initial_pos,
+                })
+            } else {
+                None
+            };
+            self.mtp_sync_from_hyper_in_mm(&slice[..1], &bridge_vis, bridge_mrope)?;
+
+            if slice.len() > 1 {
+                let mtp_rows = slice.len() - 1;
+                if let Some(mtp) = &mut self.mtp {
+                    self.stream.memcpy_dtod(
+                        &mtp.hyper_in.slice(hc_h..slice.len() * hc_h),
+                        &mut mtp.hyper_proj.slice_mut(..mtp_rows * hc_h),
+                    )?;
+                    self.stream.memcpy_dtod(
+                        &mtp.hyper_proj.slice(..mtp_rows * hc_h),
+                        &mut mtp.hyper_in.slice_mut(..mtp_rows * hc_h),
+                    )?;
+                }
+                let vis = collect_visuals(chunk_off + 1, mtp_rows);
+                let mrope = MropeChunk {
+                    full_t: mrope_time_dev,
+                    full_h: mrope_height_dev,
+                    full_w: mrope_width_dev,
+                    chunk_off,
+                    base_pos: initial_pos,
+                };
+                self.mtp_sync_from_hyper_in_mm(&slice[1..], &vis, Some(mrope))?;
+            }
+            if let Some(mtp) = &mut self.mtp {
+                self.stream
+                    .memcpy_dtod(&mtp.hyper_out, &mut mtp.last_target_hyper)?;
+            }
+        } else {
+            if let Some(mtp) = &mut self.mtp {
+                self.stream.memcpy_dtod(
+                    &self.scratch.hyper.slice(last_off..last_off + hc_h),
+                    &mut mtp.last_target_hyper,
+                )?;
+            }
+            if slice.len() > 1 {
+                let mtp_rows = slice.len() - 1;
+                if let Some(mtp) = &mut self.mtp {
+                    self.stream.memcpy_dtod(
+                        &self.scratch.hyper.slice(..mtp_rows * hc_h),
+                        &mut mtp.hyper_in.slice_mut(..mtp_rows * hc_h),
+                    )?;
+                }
+                let vis = collect_visuals(chunk_off + 1, mtp_rows);
+                let mrope = MropeChunk {
+                    full_t: mrope_time_dev,
+                    full_h: mrope_height_dev,
+                    full_w: mrope_width_dev,
+                    chunk_off,
+                    base_pos: initial_pos,
+                };
+                self.mtp_sync_from_hyper_in_mm(&slice[1..], &vis, Some(mrope))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs one single-token decode step (using a captured CUDA graph) and draws the next
     /// token using `sampling`.
     ///
@@ -4987,7 +5393,7 @@ impl Qwen4Model {
         self.stream.memcpy_htod(&[token], &mut tok_view)?;
         let pos_i32 = i32::try_from(self.pos)?;
         self.stream
-            .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
+            .memcpy_htod(&[pos_i32, self.rope_delta], &mut self.scratch.pos_dev)?;
 
         let gkey = (sparse, fused_argmax);
         if !self.decode_graphs.contains_key(&gkey) {
@@ -5328,7 +5734,8 @@ impl Qwen4Model {
                 }
                 let pos_i32 = i32::try_from(cur_mtp_pos)?;
                 if let Some(mtp) = &mut self.mtp {
-                    self.stream.memcpy_htod(&[pos_i32], &mut mtp.pos_dev)?;
+                    self.stream
+                        .memcpy_htod(&[pos_i32, self.rope_delta], &mut mtp.pos_dev)?;
                 }
 
                 let prefer_fh = step_i >= 1
@@ -5547,9 +5954,12 @@ impl Qwen4Model {
                     let pos_i32 = i32::try_from(cur_mtp_pos)?;
                     let sample_pos_i32 = i32::try_from(old_pos + step_i)?;
                     if let Some(mtp) = &mut self.mtp {
-                        self.stream.memcpy_htod(&[pos_i32], &mut mtp.pos_dev)?;
                         self.stream
-                            .memcpy_htod(&[sample_pos_i32], &mut mtp.sample_pos_dev)?;
+                            .memcpy_htod(&[pos_i32, self.rope_delta], &mut mtp.pos_dev)?;
+                        self.stream.memcpy_htod(
+                            &[sample_pos_i32, self.rope_delta],
+                            &mut mtp.sample_pos_dev,
+                        )?;
                     }
 
                     let mtp_key = (sparse_mtp, MtpHeadMode::FusedSampled, use_shortlist, false);
@@ -5643,7 +6053,8 @@ impl Qwen4Model {
                 self.stream.memcpy_htod(&[cur_tok], &mut tok_view)?;
                 let pos_i32 = i32::try_from(cur_mtp_pos)?;
                 if let Some(mtp) = &mut self.mtp {
-                    self.stream.memcpy_htod(&[pos_i32], &mut mtp.pos_dev)?;
+                    self.stream
+                        .memcpy_htod(&[pos_i32, self.rope_delta], &mut mtp.pos_dev)?;
                 }
 
                 let mtp_key = (sparse_mtp, MtpHeadMode::FullLogits, false, false);
@@ -5783,7 +6194,7 @@ impl Qwen4Model {
                 .memcpy_htod(&verify_tokens_init[..w], &mut tok_view)?;
             let pos_i32 = i32::try_from(old_pos)?;
             self.stream
-                .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
+                .memcpy_htod(&[pos_i32, self.rope_delta], &mut self.scratch.pos_dev)?;
             let bp_i32 = i32::try_from(bp_idx)?;
             if let Some(verify) = &mut self.verify {
                 self.stream
@@ -6053,10 +6464,13 @@ impl Qwen4Model {
                         &mtp.verify_hyper.slice(..keep * hc_h),
                         &mut mtp.hyper_in.slice_mut(..keep * hc_h),
                     )?;
-                    self.stream.memcpy_htod(&[pos_i32], &mut mtp.pos_dev)?;
+                    self.stream
+                        .memcpy_htod(&[pos_i32, self.rope_delta], &mut mtp.pos_dev)?;
                     if use_fused_sampled {
-                        self.stream
-                            .memcpy_htod(&[next_sample_pos_i32], &mut mtp.sample_pos_dev)?;
+                        self.stream.memcpy_htod(
+                            &[next_sample_pos_i32, self.rope_delta],
+                            &mut mtp.sample_pos_dev,
+                        )?;
                     }
                 }
             }
@@ -6470,7 +6884,8 @@ impl Qwen4Model {
                 if let Some(mtp) = &mut self.mtp {
                     self.stream
                         .memcpy_dtod(&mtp.last_target_hyper, &mut mtp.hyper_in.slice_mut(..hc_h))?;
-                    self.stream.memcpy_htod(&[pos_i32], &mut mtp.pos_dev)?;
+                    self.stream
+                        .memcpy_htod(&[pos_i32, self.rope_delta], &mut mtp.pos_dev)?;
                 }
             }
             let sparse_mtp = (base_mtp_pos + 1) > self.config.indexer_budget;
@@ -6757,7 +7172,8 @@ impl Qwen4Model {
                     &mtp.verify_hyper.slice(..keep * hc_h),
                     &mut mtp.hyper_in.slice_mut(..keep * hc_h),
                 )?;
-                self.stream.memcpy_htod(&[pos_i32], &mut mtp.pos_dev)?;
+                self.stream
+                    .memcpy_htod(&[pos_i32, self.rope_delta], &mut mtp.pos_dev)?;
             }
         }
         let dmtp_fused_mode = if mtp_greedy {
@@ -7256,7 +7672,7 @@ impl Qwen4Model {
                 .memcpy_htod(in_slice, &mut self.scratch.token_ids.slice_mut(..rows))?;
             let pos_i32 = i32::try_from(self.pos)?;
             self.stream
-                .memcpy_htod(&[pos_i32], &mut self.scratch.pos_dev)?;
+                .memcpy_htod(&[pos_i32, self.rope_delta], &mut self.scratch.pos_dev)?;
             let run_select = (self.pos + rows) > self.config.indexer_budget;
             self.forward_chunk(rows, false, run_select, false)?;
 
@@ -7479,7 +7895,8 @@ impl Qwen4Model {
         let cur_pos = self.mtp.as_ref().expect("mtp present").pos;
         let pos_i32 = i32::try_from(cur_pos)?;
         if let Some(mtp) = &mut self.mtp {
-            self.stream.memcpy_htod(&[pos_i32], &mut mtp.pos_dev)?;
+            self.stream
+                .memcpy_htod(&[pos_i32, self.rope_delta], &mut mtp.pos_dev)?;
         }
         let run_select = (cur_pos + rows) > self.config.indexer_budget;
         if rows <= MAX_QWEN4_VERIFY {
@@ -7535,11 +7952,47 @@ impl Qwen4Model {
         Ok(())
     }
 
+    fn mtp_sync_from_hyper_in_mm(
+        &mut self,
+        tokens: &[u32],
+        visuals: &[(usize, CudaView<'_, bf16>, usize)],
+        mrope: Option<MropeChunk<'_>>,
+    ) -> anyhow::Result<()> {
+        let rows = tokens.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut tok_view = self.scratch.token_ids.slice_mut(..rows);
+        self.stream.memcpy_htod(tokens, &mut tok_view)?;
+        let cur_pos = self.mtp.as_ref().expect("mtp present").pos;
+        let pos_i32 = i32::try_from(cur_pos)?;
+        if let Some(mtp) = &mut self.mtp {
+            self.stream
+                .memcpy_htod(&[pos_i32, self.rope_delta], &mut mtp.pos_dev)?;
+        }
+        let run_select = (cur_pos + rows) > self.config.indexer_budget;
+        self.mtp_forward_mm(
+            rows,
+            false,
+            run_select,
+            false,
+            MtpHeadMode::FullLogits,
+            None,
+            false,
+            false,
+            visuals,
+            mrope,
+        )?;
+        if let Some(mtp) = &mut self.mtp {
+            mtp.pos += rows;
+        }
+        Ok(())
+    }
+
     /// Runs the bundled 1-layer MTP drafter on `mtp.hyper_in[..rows]` and `scratch.token_ids[..rows]`.
     #[expect(
         clippy::too_many_arguments,
         clippy::fn_params_excessive_bools,
-        clippy::too_many_lines,
         reason = "keeps MTP 1-layer forward and CUDA-graph capture flags explicit"
     )]
     fn mtp_forward(
@@ -7552,6 +8005,39 @@ impl Qwen4Model {
         shortlist: Option<(usize, usize)>,
         allow_aux_fork: bool,
         prefer_flashhead: bool,
+    ) -> anyhow::Result<()> {
+        self.mtp_forward_mm(
+            rows,
+            compute_logits,
+            run_select,
+            save_hyper_out,
+            head_mode,
+            shortlist,
+            allow_aux_fork,
+            prefer_flashhead,
+            &[],
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        clippy::too_many_lines,
+        reason = "keeps MTP 1-layer forward, visual scatter, 3D M-RoPE, and CUDA-graph capture flags explicit"
+    )]
+    fn mtp_forward_mm(
+        &mut self,
+        rows: usize,
+        compute_logits: bool,
+        run_select: bool,
+        save_hyper_out: bool,
+        head_mode: MtpHeadMode,
+        shortlist: Option<(usize, usize)>,
+        allow_aux_fork: bool,
+        prefer_flashhead: bool,
+        visuals: &[(usize, CudaView<'_, bf16>, usize)],
+        mrope: Option<MropeChunk<'_>>,
     ) -> anyhow::Result<()> {
         let cfg = &self.config;
         let h = cfg.hidden_size;
@@ -7587,6 +8073,17 @@ impl Qwen4Model {
             rows,
             h,
         )?;
+        for &(dst_row, ref emb, count) in visuals {
+            self.ops.scatter_hyper(
+                &self.stream,
+                emb,
+                &mut mtp.embed_in.slice_mut(..rows * h),
+                dst_row,
+                count,
+                h,
+                1,
+            )?;
+        }
         self.ops.rms_norm_1p(
             &self.stream,
             &mtp.embed_in.slice(..rows * h),
@@ -7669,7 +8166,7 @@ impl Qwen4Model {
             )?;
         }
 
-        let fused_prep_idx = !run_select && (1..=8).contains(&rows);
+        let fused_prep_idx = !run_select && (1..=8).contains(&rows) && mrope.is_none();
         if fused_prep_idx && let QsaKvCache::Fp8Gpu { k_q, k_s, v_q, v_s } = &mut mtp.state.kv {
             self.ops.qsa_prep_kv_idx_k_fp8(
                 &self.stream,
@@ -7696,7 +8193,7 @@ impl Qwen4Model {
                 rope_theta,
             )?;
         } else {
-            mtp.state.kv.prep_kv(
+            mtp.state.kv.prep_kv_mrope(
                 &self.ops,
                 &self.stream,
                 &self.scratch.qkv.slice(..rows * q_dim * 2),
@@ -7708,13 +8205,14 @@ impl Qwen4Model {
                 &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
                 &mtp.pos_dev,
                 None,
+                mrope,
                 rows,
                 cfg.num_attention_heads,
                 cfg.num_key_value_heads,
                 eps,
                 rope_theta,
             )?;
-            self.ops.qsa_indexer(
+            self.ops.qsa_indexer_mrope(
                 &self.stream,
                 &self.scratch.idx_qk.slice(..rows * idx_dim),
                 &qsa.idx_q_norm,
@@ -7725,6 +8223,7 @@ impl Qwen4Model {
                 &mut self.scratch.selected_groups,
                 &mut self.scratch.idx_scores,
                 &mtp.pos_dev,
+                mrope,
                 rows,
                 group_budget,
                 self.scratch.max_groups,
@@ -10027,16 +10526,28 @@ impl Qwen4Model {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "single-pass layer sequence keeps CUDA graph capture order explicit"
-    )]
     fn forward_chunk(
         &mut self,
         rows: usize,
         compute_logits: bool,
         run_select: bool,
         fused_argmax: bool,
+    ) -> anyhow::Result<()> {
+        self.forward_chunk_mm(rows, compute_logits, run_select, fused_argmax, &[], None)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-pass layer sequence keeps CUDA graph capture order explicit"
+    )]
+    fn forward_chunk_mm(
+        &mut self,
+        rows: usize,
+        compute_logits: bool,
+        run_select: bool,
+        fused_argmax: bool,
+        visuals: &[(usize, CudaView<'_, bf16>, usize)],
+        mrope: Option<MropeChunk<'_>>,
     ) -> anyhow::Result<()> {
         let cfg = &self.config;
         let h = cfg.hidden_size;
@@ -10091,7 +10602,7 @@ impl Qwen4Model {
             }
         }
 
-        // 1. Token embedding + 4-stream expansion into `scratch.hyper`.
+        // 1. Token embedding + 4-stream expansion into `scratch.hyper` (+ optional visual scatter).
         self.ops.embed_repeat(
             &self.stream,
             self.weights.embed.slice(),
@@ -10101,6 +10612,17 @@ impl Qwen4Model {
             h,
             cfg.hc_count,
         )?;
+        for &(dst_row, ref emb, count) in visuals {
+            self.ops.scatter_hyper(
+                &self.stream,
+                emb,
+                &mut self.scratch.hyper.slice_mut(..rows * hc_h),
+                dst_row,
+                count,
+                h,
+                cfg.hc_count,
+            )?;
+        }
 
         // 2. 40 decoder layers.
         let mut hyper_normed_ready = false;
@@ -10550,7 +11072,7 @@ impl Qwen4Model {
                             )?;
                         }
                         if run_select {
-                            self.ops.qsa_indexer(
+                            self.ops.qsa_indexer_mrope(
                                 &self.aux_stream,
                                 &self.scratch.idx_qk.slice(..rows * idx_dim),
                                 &qsa.idx_q_norm,
@@ -10561,6 +11083,7 @@ impl Qwen4Model {
                                 &mut self.scratch.selected_groups,
                                 &mut self.scratch.idx_scores,
                                 &self.scratch.pos_dev,
+                                mrope,
                                 rows,
                                 group_budget,
                                 score_groups,
@@ -10569,13 +11092,14 @@ impl Qwen4Model {
                                 true,
                             )?;
                         } else {
-                            self.ops.qsa_indexer_update_k_only(
+                            self.ops.qsa_indexer_update_k_only_mrope(
                                 &self.aux_stream,
                                 &self.scratch.idx_qk.slice(..rows * idx_dim),
                                 &qsa.idx_k_norm,
                                 &mut st.idx_tail,
                                 &mut st.k_comp_cache,
                                 &self.scratch.pos_dev,
+                                mrope,
                                 rows,
                                 eps,
                                 rope_theta,
@@ -10613,7 +11137,7 @@ impl Qwen4Model {
                             )?;
                             prefetch_active = true;
                         }
-                        st.kv.prep_kv(
+                        st.kv.prep_kv_mrope(
                             &self.ops,
                             &self.stream,
                             &self.scratch.qkv.slice(..rows * q_dim * 2),
@@ -10625,6 +11149,7 @@ impl Qwen4Model {
                             &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
                             &self.scratch.pos_dev,
                             None,
+                            mrope,
                             rows,
                             cfg.num_attention_heads,
                             cfg.num_key_value_heads,
@@ -10668,7 +11193,8 @@ impl Qwen4Model {
                             )?;
                             prefetch_active = true;
                         }
-                        let fused_prep_idx = !run_select && (1..=8).contains(&rows);
+                        let fused_prep_idx =
+                            !run_select && (1..=8).contains(&rows) && mrope.is_none();
                         if fused_prep_idx
                             && let QsaKvCache::Fp8Gpu { k_q, k_s, v_q, v_s } = &mut st.kv
                         {
@@ -10702,7 +11228,7 @@ impl Qwen4Model {
                                 self.fork_event.record(&self.stream)?;
                                 self.aux_stream.wait(&self.fork_event)?;
                                 if run_select {
-                                    self.ops.qsa_indexer(
+                                    self.ops.qsa_indexer_mrope(
                                         &self.aux_stream,
                                         &self.scratch.idx_qk.slice(..rows * idx_dim),
                                         &qsa.idx_q_norm,
@@ -10713,6 +11239,7 @@ impl Qwen4Model {
                                         &mut self.scratch.selected_groups,
                                         &mut self.scratch.idx_scores,
                                         &self.scratch.pos_dev,
+                                        mrope,
                                         rows,
                                         group_budget,
                                         score_groups,
@@ -10721,13 +11248,14 @@ impl Qwen4Model {
                                         true,
                                     )?;
                                 } else {
-                                    self.ops.qsa_indexer_update_k_only(
+                                    self.ops.qsa_indexer_update_k_only_mrope(
                                         &self.aux_stream,
                                         &self.scratch.idx_qk.slice(..rows * idx_dim),
                                         &qsa.idx_k_norm,
                                         &mut st.idx_tail,
                                         &mut st.k_comp_cache,
                                         &self.scratch.pos_dev,
+                                        mrope,
                                         rows,
                                         eps,
                                         rope_theta,
@@ -10736,7 +11264,7 @@ impl Qwen4Model {
                                 }
                                 self.join_event.record(&self.aux_stream)?;
                             }
-                            st.kv.prep_kv(
+                            st.kv.prep_kv_mrope(
                                 &self.ops,
                                 &self.stream,
                                 &self.scratch.qkv.slice(..rows * q_dim * 2),
@@ -10748,6 +11276,7 @@ impl Qwen4Model {
                                 &mut self.scratch.core_or_gate.slice_mut(..rows * q_dim),
                                 &self.scratch.pos_dev,
                                 None,
+                                mrope,
                                 rows,
                                 cfg.num_attention_heads,
                                 cfg.num_key_value_heads,
@@ -10757,7 +11286,7 @@ impl Qwen4Model {
                             if qsa_forked && !defer_qsa_join {
                                 self.stream.wait(&self.join_event)?;
                             } else if !qsa_forked && run_select {
-                                self.ops.qsa_indexer(
+                                self.ops.qsa_indexer_mrope(
                                     &self.stream,
                                     &self.scratch.idx_qk.slice(..rows * idx_dim),
                                     &qsa.idx_q_norm,
@@ -10768,6 +11297,7 @@ impl Qwen4Model {
                                     &mut self.scratch.selected_groups,
                                     &mut self.scratch.idx_scores,
                                     &self.scratch.pos_dev,
+                                    mrope,
                                     rows,
                                     group_budget,
                                     score_groups,
@@ -10776,13 +11306,14 @@ impl Qwen4Model {
                                     true,
                                 )?;
                             } else if !qsa_forked {
-                                self.ops.qsa_indexer_update_k_only(
+                                self.ops.qsa_indexer_update_k_only_mrope(
                                     &self.stream,
                                     &self.scratch.idx_qk.slice(..rows * idx_dim),
                                     &qsa.idx_k_norm,
                                     &mut st.idx_tail,
                                     &mut st.k_comp_cache,
                                     &self.scratch.pos_dev,
+                                    mrope,
                                     rows,
                                     eps,
                                     rope_theta,
@@ -11778,6 +12309,7 @@ impl Qwen4Model {
             extra_slots,
             slot_ids_dev: self.stream.alloc_zeros::<i32>(MAX_QWEN4_BATCH)?,
             positions_dev: self.stream.alloc_zeros::<i32>(MAX_QWEN4_BATCH)?,
+            rope_deltas_dev: self.stream.alloc_zeros::<i32>(MAX_QWEN4_BATCH)?,
             next_tokens_dev: self.stream.alloc_zeros::<u32>(MAX_QWEN4_BATCH)?,
             batch_logits: None,
             batch_sample_out: self.stream.alloc_zeros::<i32>(MAX_QWEN4_BATCH)?,
@@ -12025,6 +12557,7 @@ impl Qwen4Model {
             ple_x_hist,
             row_slot_ids_dev: self.stream.alloc_zeros::<i32>(max_verify_rows)?,
             row_positions_dev: self.stream.alloc_zeros::<i32>(max_verify_rows)?,
+            row_rope_deltas_dev: self.stream.alloc_zeros::<i32>(max_verify_rows)?,
             row_src_dev: self.stream.alloc_zeros::<i32>(max_verify_rows)?,
             keep_dev: self.stream.alloc_zeros::<i32>(MAX_QWEN4_BATCH)?,
             row_starts_dev: self.stream.alloc_zeros::<i32>(MAX_QWEN4_BATCH)?,
@@ -12091,6 +12624,7 @@ impl Qwen4Model {
         }
         self.ple_hist_host = [eos, eos];
         self.pos = 0;
+        self.rope_delta = 0;
         Ok(())
     }
 
@@ -12146,10 +12680,28 @@ impl Qwen4Model {
         tokens: &[u32],
         sampling: Sampling,
     ) -> anyhow::Result<u32> {
+        let (tok, _) = self.prefill_slot_multimodal(slot, tokens, &[], sampling)?;
+        Ok(tok)
+    }
+
+    /// Resets `slot`, prefills a multimodal prompt (`tokens` + `media`), and returns
+    /// `(first_token, vision_encode_seconds)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `slot >= self.max_batch()`, `tokens` is empty or exceeds capacity,
+    /// `media` is non-empty without an attached vision tower, or any CUDA kernel fails.
+    pub fn prefill_slot_multimodal(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        media: &[BatchMedia<'_>],
+        sampling: Sampling,
+    ) -> anyhow::Result<(u32, f64)> {
         self.wait_batch_spec_commit()?;
         if slot == 0 {
             self.reset()?;
-            return self.prefill_sampled(tokens, sampling);
+            return self.prefill_sampled_multimodal(tokens, media, sampling);
         }
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
         ensure!(
@@ -12162,7 +12714,7 @@ impl Qwen4Model {
         let swap_mtp = batch_rt.spec.is_some() && self.mtp.is_some();
         let saved_mtp = if swap_mtp { None } else { self.mtp.take() };
         let saved_dflash2 = self.dflash2.take();
-        let res = (|| -> anyhow::Result<u32> {
+        let res = (|| -> anyhow::Result<(u32, f64)> {
             let extra = batch_rt
                 .extra_slots
                 .get_mut(slot - 1)
@@ -12171,6 +12723,7 @@ impl Qwen4Model {
             std::mem::swap(&mut self.ple_states, &mut extra.ple_states);
             std::mem::swap(&mut self.ple_hist_host, &mut extra.ple_hist_host);
             std::mem::swap(&mut self.pos, &mut extra.pos);
+            std::mem::swap(&mut self.rope_delta, &mut extra.rope_delta);
             let mut saved_pending_t1 = None;
             if swap_mtp
                 && let (Some(mtp), Some(spec)) = (self.mtp.as_mut(), batch_rt.spec.as_mut())
@@ -12183,12 +12736,12 @@ impl Qwen4Model {
                 std::mem::swap(&mut mtp.pos, &mut emtp.pos);
                 std::mem::swap(&mut mtp.prompt_lookup, &mut emtp.prompt_lookup);
             }
-            let r = (|| -> anyhow::Result<u32> {
+            let r = (|| -> anyhow::Result<(u32, f64)> {
                 self.reset_active_slot_layers()?;
                 if swap_mtp && let Some(mtp) = self.mtp.as_mut() {
                     mtp.reset(&self.stream)?;
                 }
-                self.prefill_sampled(tokens, sampling)
+                self.prefill_sampled_multimodal(tokens, media, sampling)
             })();
             if swap_mtp
                 && let (Some(mtp), Some(spec)) = (self.mtp.as_mut(), batch_rt.spec.as_mut())
@@ -12205,6 +12758,7 @@ impl Qwen4Model {
             std::mem::swap(&mut self.ple_states, &mut extra.ple_states);
             std::mem::swap(&mut self.ple_hist_host, &mut extra.ple_hist_host);
             std::mem::swap(&mut self.pos, &mut extra.pos);
+            std::mem::swap(&mut self.rope_delta, &mut extra.rope_delta);
             r
         })();
         if !swap_mtp {
@@ -12260,6 +12814,7 @@ impl Qwen4Model {
             let mut seen = [false; MAX_QWEN4_BATCH];
             let mut slot_ids_h = [0i32; MAX_QWEN4_BATCH];
             let mut positions_h = [0i32; MAX_QWEN4_BATCH];
+            let mut rope_deltas_h = [0i32; MAX_QWEN4_BATCH];
             let mut any_sparse = false;
             for (i, &s) in slots.iter().enumerate() {
                 ensure!(
@@ -12269,10 +12824,13 @@ impl Qwen4Model {
                 );
                 ensure!(!seen[s], "duplicate slot {s} in step_batch");
                 seen[s] = true;
-                let pos = if s == 0 {
-                    self.pos
+                let (pos, rdelta) = if s == 0 {
+                    (self.pos, self.rope_delta)
                 } else {
-                    batch_rt.extra_slots[s - 1].pos
+                    (
+                        batch_rt.extra_slots[s - 1].pos,
+                        batch_rt.extra_slots[s - 1].rope_delta,
+                    )
                 };
                 ensure!(
                     pos < self.capacity,
@@ -12284,6 +12842,7 @@ impl Qwen4Model {
                 }
                 slot_ids_h[i] = i32::try_from(s)?;
                 positions_h[i] = i32::try_from(pos)?;
+                rope_deltas_h[i] = rdelta;
             }
 
             Self::ensure_batch_slots_mapped(
@@ -12338,6 +12897,9 @@ impl Qwen4Model {
             let mut pos_view = batch_rt.positions_dev.slice_mut(..batch);
             self.stream
                 .memcpy_htod(&positions_h[..batch], &mut pos_view)?;
+            let mut rd_view = batch_rt.rope_deltas_dev.slice_mut(..batch);
+            self.stream
+                .memcpy_htod(&rope_deltas_h[..batch], &mut rd_view)?;
 
             let gkey = (batch, any_sparse, all_greedy);
             if !batch_rt.graphs.contains_key(&gkey) {
@@ -12929,6 +13491,7 @@ impl Qwen4Model {
                             &qsa_ptrs.k_comp_ptrs,
                             &batch_rt.slot_ids_dev,
                             &batch_rt.positions_dev,
+                            Some(&batch_rt.rope_deltas_dev),
                             &mut spec.qsa_idx_k_hist[qsa_idx],
                             batch,
                             w,
@@ -12946,6 +13509,7 @@ impl Qwen4Model {
                                 &mut self.scratch.idx_scores,
                                 &spec.row_slot_ids_dev,
                                 &spec.row_positions_dev,
+                                Some(&spec.row_rope_deltas_dev),
                                 rows,
                                 group_budget,
                                 self.scratch.max_groups,
@@ -12966,6 +13530,7 @@ impl Qwen4Model {
                             &mut self.scratch.idx_scores,
                             &batch_rt.slot_ids_dev,
                             &batch_rt.positions_dev,
+                            Some(&batch_rt.rope_deltas_dev),
                             rows,
                             group_budget,
                             self.scratch.max_groups,
@@ -12977,14 +13542,22 @@ impl Qwen4Model {
                     self.join_event.record(&self.aux_stream)?;
                     qsa_idx += 1;
 
-                    let (row_slots_dev, row_pos_dev) = if verify_w.is_some() {
+                    let (row_slots_dev, row_pos_dev, row_rd_dev) = if verify_w.is_some() {
                         let spec = batch_rt
                             .spec
                             .as_ref()
                             .context("batch spec runtime missing")?;
-                        (&spec.row_slot_ids_dev, &spec.row_positions_dev)
+                        (
+                            &spec.row_slot_ids_dev,
+                            &spec.row_positions_dev,
+                            &spec.row_rope_deltas_dev,
+                        )
                     } else {
-                        (&batch_rt.slot_ids_dev, &batch_rt.positions_dev)
+                        (
+                            &batch_rt.slot_ids_dev,
+                            &batch_rt.positions_dev,
+                            &batch_rt.rope_deltas_dev,
+                        )
                     };
 
                     match &qsa_ptrs.kv {
@@ -13002,6 +13575,7 @@ impl Qwen4Model {
                                 v_ptrs,
                                 row_slots_dev,
                                 row_pos_dev,
+                                Some(row_rd_dev),
                                 rows,
                                 cfg.num_attention_heads,
                                 cfg.num_key_value_heads,
@@ -13050,6 +13624,7 @@ impl Qwen4Model {
                                     v_s_ptrs,
                                     row_slots_dev,
                                     row_pos_dev,
+                                    Some(row_rd_dev),
                                     rows,
                                     cfg.num_attention_heads,
                                     cfg.num_key_value_heads,
@@ -13072,6 +13647,7 @@ impl Qwen4Model {
                                     v_s_ptrs,
                                     row_slots_dev,
                                     row_pos_dev,
+                                    Some(row_rd_dev),
                                     rows,
                                     cfg.num_attention_heads,
                                     cfg.num_key_value_heads,
@@ -13953,10 +14529,18 @@ impl Qwen4Model {
             .spec
             .as_mut()
             .context("batch spec runtime missing")?;
-        let (row_slots_dev, row_pos_dev) = if is_ragged {
-            (&spec.row_slot_ids_dev, &spec.row_positions_dev)
+        let (row_slots_dev, row_pos_dev, row_rd_dev) = if is_ragged {
+            (
+                &spec.row_slot_ids_dev,
+                &spec.row_positions_dev,
+                &spec.row_rope_deltas_dev,
+            )
         } else {
-            (&batch_rt.slot_ids_dev, &batch_rt.positions_dev)
+            (
+                &batch_rt.slot_ids_dev,
+                &batch_rt.positions_dev,
+                &batch_rt.rope_deltas_dev,
+            )
         };
         if is_ragged {
             self.ops.qsa_indexer_update_k_ragged_batch(
@@ -13967,6 +14551,7 @@ impl Qwen4Model {
                 &spec.mtp_qsa_ptrs.k_comp_ptrs,
                 &batch_rt.slot_ids_dev,
                 &batch_rt.positions_dev,
+                Some(&batch_rt.rope_deltas_dev),
                 &spec.row_starts_dev,
                 &spec.row_counts_dev,
                 num_streams,
@@ -13984,6 +14569,7 @@ impl Qwen4Model {
                     &mut self.scratch.idx_scores,
                     row_slots_dev,
                     row_pos_dev,
+                    Some(row_rd_dev),
                     rows,
                     group_budget,
                     self.scratch.max_groups,
@@ -14004,6 +14590,7 @@ impl Qwen4Model {
                 &mut self.scratch.idx_scores,
                 row_slots_dev,
                 row_pos_dev,
+                Some(row_rd_dev),
                 rows,
                 group_budget,
                 self.scratch.max_groups,
@@ -14028,6 +14615,7 @@ impl Qwen4Model {
                     v_ptrs,
                     row_slots_dev,
                     row_pos_dev,
+                    Some(row_rd_dev),
                     rows,
                     cfg.num_attention_heads,
                     cfg.num_key_value_heads,
@@ -14075,6 +14663,7 @@ impl Qwen4Model {
                         v_s_ptrs,
                         row_slots_dev,
                         row_pos_dev,
+                        Some(row_rd_dev),
                         rows,
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
@@ -14097,6 +14686,7 @@ impl Qwen4Model {
                         v_s_ptrs,
                         row_slots_dev,
                         row_pos_dev,
+                        Some(row_rd_dev),
                         rows,
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
@@ -14537,6 +15127,7 @@ impl Qwen4Model {
             let mut slot_ids_h = [0i32; MAX_QWEN4_BATCH];
             let mut base_pos_h = [0i32; MAX_QWEN4_BATCH];
             let mut mtp_pos_h = [0i32; MAX_QWEN4_BATCH];
+            let mut rope_deltas_h = [0i32; MAX_QWEN4_BATCH];
             let mut any_sparse_verify = false;
             let mut any_sparse_mtp = false;
 
@@ -14544,10 +15135,13 @@ impl Qwen4Model {
                 ensure!(s < batch_rt.max_batch, "slot {s} out of range");
                 ensure!(!seen[s], "duplicate slot {s} in step_batch_spec");
                 seen[s] = true;
-                let pos = if s == 0 {
-                    self.pos
+                let (pos, rdelta) = if s == 0 {
+                    (self.pos, self.rope_delta)
                 } else {
-                    batch_rt.extra_slots[s - 1].pos
+                    (
+                        batch_rt.extra_slots[s - 1].pos,
+                        batch_rt.extra_slots[s - 1].rope_delta,
+                    )
                 };
                 ensure!(
                     pos + w <= self.capacity,
@@ -14568,6 +15162,7 @@ impl Qwen4Model {
                 slot_ids_h[i] = i32::try_from(s)?;
                 base_pos_h[i] = i32::try_from(pos)?;
                 mtp_pos_h[i] = i32::try_from(mpos)?;
+                rope_deltas_h[i] = rdelta;
             }
 
             Self::ensure_batch_slots_mapped(
@@ -14636,6 +15231,10 @@ impl Qwen4Model {
             self.stream.memcpy_htod(
                 &mtp_pos_h[..batch],
                 &mut batch_rt.positions_dev.slice_mut(..batch),
+            )?;
+            self.stream.memcpy_htod(
+                &rope_deltas_h[..batch],
+                &mut batch_rt.rope_deltas_dev.slice_mut(..batch),
             )?;
             self.stream
                 .memcpy_htod(root_tokens, &mut self.scratch.token_ids.slice_mut(..batch))?;
@@ -14935,6 +15534,7 @@ impl Qwen4Model {
             let mut verify_tokens = vec![0u32; verify_rows];
             let mut row_slot_ids_h = vec![0i32; verify_rows];
             let mut row_positions_h = vec![0i32; verify_rows];
+            let mut row_rope_deltas_h = vec![0i32; verify_rows];
             for i in 0..batch {
                 let r0 = i * w;
                 verify_tokens[r0] = root_tokens[i];
@@ -14944,6 +15544,7 @@ impl Qwen4Model {
                 for j in 0..w {
                     row_slot_ids_h[r0 + j] = slot_ids_h[i];
                     row_positions_h[r0 + j] = base_pos_h[i] + i32::try_from(j)?;
+                    row_rope_deltas_h[r0 + j] = rope_deltas_h[i];
                 }
             }
             if !zero_sync_greedy {
@@ -14982,6 +15583,10 @@ impl Qwen4Model {
                 self.stream.memcpy_htod(
                     &row_positions_h,
                     &mut spec.row_positions_dev.slice_mut(..verify_rows),
+                )?;
+                self.stream.memcpy_htod(
+                    &row_rope_deltas_h,
+                    &mut spec.row_rope_deltas_dev.slice_mut(..verify_rows),
                 )?;
                 if spec.commit_pending {
                     self.stream.wait(&spec.commit_done)?;
@@ -15218,6 +15823,32 @@ impl Qwen4Model {
                     &sync_stream_base_pos,
                     &mut batch_rt.positions_dev.slice_mut(..n_sync_streams),
                 )?;
+                let sync_stream_rd: Vec<i32> = sync_stream_slots
+                    .iter()
+                    .map(|&s| {
+                        let s = usize::try_from(s).unwrap_or(0);
+                        if s == 0 {
+                            self.rope_delta
+                        } else {
+                            batch_rt.extra_slots[s - 1].rope_delta
+                        }
+                    })
+                    .collect();
+                self.stream.memcpy_htod(
+                    &sync_stream_rd,
+                    &mut batch_rt.rope_deltas_dev.slice_mut(..n_sync_streams),
+                )?;
+                let sync_row_rd: Vec<i32> = sync_row_slots
+                    .iter()
+                    .map(|&s| {
+                        let s = usize::try_from(s).unwrap_or(0);
+                        if s == 0 {
+                            self.rope_delta
+                        } else {
+                            batch_rt.extra_slots[s - 1].rope_delta
+                        }
+                    })
+                    .collect();
                 {
                     let mtp = self.mtp.as_mut().expect("mtp");
                     let spec = batch_rt.spec.as_mut().expect("spec");
@@ -15228,6 +15859,10 @@ impl Qwen4Model {
                     self.stream.memcpy_htod(
                         &sync_row_pos,
                         &mut spec.row_positions_dev.slice_mut(..sync_total),
+                    )?;
+                    self.stream.memcpy_htod(
+                        &sync_row_rd,
+                        &mut spec.row_rope_deltas_dev.slice_mut(..sync_total),
                     )?;
                     self.stream.memcpy_htod(
                         &sync_stream_starts,
@@ -15372,6 +16007,16 @@ impl siphon::BatchModel for Qwen4Model {
         sampling: Self::Sampling,
     ) -> anyhow::Result<u32> {
         Self::prefill_slot(self, slot, prompt, sampling)
+    }
+
+    fn prefill_slot_multimodal(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        media: &[siphon::BatchMedia<'_>],
+        sampling: Self::Sampling,
+    ) -> anyhow::Result<(u32, f64)> {
+        Self::prefill_slot_multimodal(self, slot, prompt, media, sampling)
     }
 
     fn slot_position(&self, slot: usize) -> usize {

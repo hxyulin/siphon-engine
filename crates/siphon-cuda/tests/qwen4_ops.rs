@@ -6271,3 +6271,238 @@ fn gdn_fp8_state_and_batch_spec_helpers_match_ref() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn qwen4_multimodal_scatter_and_mrope_match_cpu() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let s = gpu.stream();
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let mut rng = 0x51a7_7e4d_u64;
+
+    // 1. `scatter_hyper` scatters visual rows into all 4 HC streams (and 1 stream for MTP).
+    let rows = 12usize;
+    let h = 2048usize;
+    let hc = 4usize;
+    let dst_row = 3usize;
+    let vis_count = 4usize;
+    let base_h = bf16_vec(rows * hc * h, &mut rng, 1.0);
+    let vis_h = bf16_vec(vis_count * h, &mut rng, 2.0);
+    let mut hyper_d = s.clone_htod(&base_h)?;
+    let vis_d = s.clone_htod(&vis_h)?;
+    ops.scatter_hyper(s, &vis_d, &mut hyper_d, dst_row, vis_count, h, hc)?;
+    let got_hyper = s.clone_dtoh(&hyper_d)?;
+    let mut want_hyper = base_h;
+    for r in 0..vis_count {
+        for st in 0..hc {
+            let dst = ((dst_row + r) * hc + st) * h;
+            want_hyper[dst..dst + h].copy_from_slice(&vis_h[r * h..(r + 1) * h]);
+        }
+    }
+    assert_eq!(got_hyper, want_hyper, "scatter_hyper hc=4 mismatch");
+
+    // 2. Interleaved 3D M-RoPE (`mrope_section = [11, 11, 10]`) on QSA prep_kv (BF16 & FP8) +
+    //    `rope_delta` offset on 2-element `start_pos_ptr = [kv_pos, rope_delta]`.
+    let nq = 16usize;
+    let nkv = 2usize;
+    let hd = 256usize;
+    let eps = 1e-6f32;
+    let theta = 10_000_000.0f32;
+    let q_proj_h = bf16_vec(rows * nq * 2 * hd, &mut rng, 0.8);
+    let k_proj_h = bf16_vec(rows * nkv * hd, &mut rng, 0.8);
+    let v_proj_h = bf16_vec(rows * nkv * hd, &mut rng, 0.8);
+    let q_norm_h = bf16_vec(hd, &mut rng, 0.2);
+    let k_norm_h = bf16_vec(hd, &mut rng, 0.2);
+
+    // 2x2 visual span at offset 2 (`grid = [1, 4, 4]` -> 4 visual tokens: llm_h=2, llm_w=2).
+    let (pos_t, pos_h, pos_w, rope_delta) =
+        siphon::compute_mrope_positions(rows, &[(2usize, [1, 4, 4])]);
+    assert_eq!(
+        rope_delta, -2,
+        "expected 4 visual tokens compressed to span 2 -> delta -2"
+    );
+
+    let q_proj_d = s.clone_htod(&q_proj_h)?;
+    let k_proj_d = s.clone_htod(&k_proj_h)?;
+    let v_proj_d = s.clone_htod(&v_proj_h)?;
+    let q_norm_d = s.clone_htod(&q_norm_h)?;
+    let k_norm_d = s.clone_htod(&k_norm_h)?;
+    let pt_d = s.clone_htod(&pos_t)?;
+    let ph_d = s.clone_htod(&pos_h)?;
+    let pw_d = s.clone_htod(&pos_w)?;
+    let start_pos_d = s.clone_htod(&[0i32, 0i32])?;
+
+    let mut q_bf16 = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let mut g_bf16 = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let mut k_bf16 = s.alloc_zeros::<bf16>(rows * nkv * hd)?;
+    let mut v_bf16 = s.alloc_zeros::<bf16>(rows * nkv * hd)?;
+    let mrope = siphon_cuda::ops::qwen4::MropeChunk {
+        full_t: &pt_d,
+        full_h: &ph_d,
+        full_w: &pw_d,
+        chunk_off: 0,
+        base_pos: 0,
+    };
+    ops.qsa_prep_kv_mrope(
+        s,
+        &q_proj_d,
+        &k_proj_d,
+        &v_proj_d,
+        &q_norm_d,
+        &k_norm_d,
+        &mut q_bf16,
+        &mut g_bf16,
+        &mut k_bf16,
+        &mut v_bf16,
+        &start_pos_d,
+        None,
+        Some(mrope),
+        rows,
+        nq,
+        nkv,
+        eps,
+        theta,
+    )?;
+
+    // FP8 prefill M-RoPE must match BF16 M-RoPE Q bit-for-bit!
+    let mut q_fp8 = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let mut g_fp8 = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let mut kq_d = s.alloc_zeros::<u8>(rows * nkv * hd)?;
+    let mut ks_d = s.alloc_zeros::<bf16>(rows * nkv * 8)?;
+    let mut vq_d = s.alloc_zeros::<u8>(rows * nkv * hd)?;
+    let mut vs_d = s.alloc_zeros::<bf16>(rows * nkv * 8)?;
+    ops.qsa_prep_kv_fp8_mrope(
+        s,
+        &q_proj_d,
+        &k_proj_d,
+        &v_proj_d,
+        &q_norm_d,
+        &k_norm_d,
+        &mut q_fp8,
+        &mut g_fp8,
+        &mut kq_d,
+        &mut ks_d,
+        &mut vq_d,
+        &mut vs_d,
+        &start_pos_d,
+        None,
+        Some(mrope),
+        rows,
+        nq,
+        nkv,
+        eps,
+        theta,
+    )?;
+    assert_eq!(
+        s.clone_dtoh(&q_bf16)?,
+        s.clone_dtoh(&q_fp8)?,
+        "qsa_prep_kv_fp8_mrope Q differed from BF16 M-RoPE"
+    );
+
+    // Verify 3D interleaved M-RoPE against CPU reference on visual token row 5 (`t=2, h=3, w=3`).
+    let got_q = s.clone_dtoh(&q_bf16)?;
+    let test_row = 5usize;
+    let (pt, ph, pw) = (pos_t[test_row], pos_h[test_row], pos_w[test_row]);
+    assert_eq!((pt, ph, pw), (2, 3, 3));
+    let mut q_head = vec![0.0f32; hd];
+    let in_base = test_row * nq * 2 * hd;
+    let sum_sq: f32 = (0..hd)
+        .map(|d| {
+            let v = q_proj_h[in_base + d].to_f32();
+            v * v
+        })
+        .sum();
+    let inv_rms = 1.0 / (sum_sq / hd as f32 + eps).sqrt();
+    for d in 0..hd {
+        q_head[d] =
+            bf16::from_f32(q_proj_h[in_base + d].to_f32() * inv_rms * (1.0 + q_norm_h[d].to_f32()))
+                .to_f32();
+    }
+    for i in 0..32 {
+        let p = match i % 3 {
+            1 => ph,
+            2 if i < 30 => pw,
+            _ => pt,
+        };
+        let inv_freq = f64::from(theta).powf(-f64::from(2 * i as i32) / 64.0);
+        let (sd, cd) = (f64::from(p) * inv_freq).sin_cos();
+        let (sv, cv) = (sd as f32, cd as f32);
+        let (x0, x1) = (q_head[i], q_head[i + 32]);
+        q_head[i] = x0.mul_add(cv, -x1 * sv);
+        q_head[i + 32] = x1.mul_add(cv, x0 * sv);
+    }
+    let out_base = test_row * nq * hd;
+    let max_diff = (0..hd)
+        .map(|d| (got_q[out_base + d].to_f32() - bf16::from_f32(q_head[d]).to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff <= 1e-2,
+        "3D M-RoPE row {test_row} CPU diff too large: {max_diff}"
+    );
+
+    // 3. `rope_delta` on 2-element `start_pos_ptr = [kv_pos=12, rope_delta=-2]` must produce
+    //    the exact same rotated Q as `[kv_pos=10, rope_delta=0]` while writing KV to slot 12!
+    let pos_shifted = s.clone_htod(&[12i32, -2i32])?;
+    let pos_direct = s.clone_htod(&[10i32, 0i32])?;
+    let mut q_shift = s.alloc_zeros::<bf16>(nq * hd)?;
+    let mut q_direct = s.alloc_zeros::<bf16>(nq * hd)?;
+    let mut g_tmp = s.alloc_zeros::<bf16>(nq * hd)?;
+    let mut k_cache_s = s.alloc_zeros::<u8>(16 * nkv * hd)?;
+    let mut ks_cache_s = s.alloc_zeros::<bf16>(16 * nkv * 8)?;
+    let mut v_cache_s = s.alloc_zeros::<u8>(16 * nkv * hd)?;
+    let mut vs_cache_s = s.alloc_zeros::<bf16>(16 * nkv * 8)?;
+    ops.qsa_prep_kv_fp8(
+        s,
+        &q_proj_d.slice(..nq * 2 * hd),
+        &k_proj_d.slice(..nkv * hd),
+        &v_proj_d.slice(..nkv * hd),
+        &q_norm_d,
+        &k_norm_d,
+        &mut q_shift,
+        &mut g_tmp,
+        &mut k_cache_s,
+        &mut ks_cache_s,
+        &mut v_cache_s,
+        &mut vs_cache_s,
+        &pos_shifted,
+        None,
+        1,
+        nq,
+        nkv,
+        eps,
+        theta,
+    )?;
+    ops.qsa_prep_kv_fp8(
+        s,
+        &q_proj_d.slice(..nq * 2 * hd),
+        &k_proj_d.slice(..nkv * hd),
+        &v_proj_d.slice(..nkv * hd),
+        &q_norm_d,
+        &k_norm_d,
+        &mut q_direct,
+        &mut g_tmp,
+        &mut k_cache_s,
+        &mut ks_cache_s,
+        &mut v_cache_s,
+        &mut vs_cache_s,
+        &pos_direct,
+        None,
+        1,
+        nq,
+        nkv,
+        eps,
+        theta,
+    )?;
+    assert_eq!(
+        s.clone_dtoh(&q_shift)?,
+        s.clone_dtoh(&q_direct)?,
+        "rope_delta=-2 at kv_pos=12 must match rope_delta=0 at kv_pos=10"
+    );
+    let ks_all = s.clone_dtoh(&ks_cache_s)?;
+    let ks_slot12 = &ks_all[12 * nkv * 8..13 * nkv * 8];
+    let ks_slot10 = &ks_all[10 * nkv * 8..11 * nkv * 8];
+    assert_eq!(
+        ks_slot12, ks_slot10,
+        "KV cache must be written to physical kv_pos=12 with identical rotated K as pos=10"
+    );
+    Ok(())
+}

@@ -762,8 +762,10 @@ impl Vocab {
                      a message with tool calls cannot be continued",
                 )));
             }
-            let image = parts.iter().position(|p| matches!(p, Part::Image(_)));
-            if let Some(j) = image
+            let media = parts
+                .iter()
+                .position(|p| matches!(p, Part::Image(_) | Part::Video(_)));
+            if let Some(j) = media
                 && self.vision.is_some()
                 && role != "user"
                 && role != "tool"
@@ -771,7 +773,7 @@ impl Vocab {
                 return Err(at(InvalidRequest::field(
                     format!("content[{j}]"),
                     format!(
-                        "images are accepted in user and tool messages, not in a {role} message"
+                        "images and video are accepted in user and tool messages, not in a {role} message"
                     ),
                 )));
             }
@@ -790,6 +792,14 @@ impl Vocab {
                             .image(image, position)
                             .map_err(|e| at(e.within(format_args!("content[{j}]"))))?;
                         ids.extend(image_ids);
+                    }
+                    Part::Video(video) => {
+                        ids.extend_from_slice(&header);
+                        let position = ids.len();
+                        let video_ids = images
+                            .video(video, position, &|t, out| self.encode_into(t, out))
+                            .map_err(|e| at(e.within(format_args!("content[{j}]"))))?;
+                        ids.extend(video_ids);
                     }
                 }
             }
@@ -968,6 +978,7 @@ impl Vocab {
 
         let has_thinking = q.think_start.is_some() && q.think_end.is_some();
         let mut ids = Vec::with_capacity(messages.len().saturating_mul(32).max(64));
+        let mut images = Collector::new(self.vision.as_ref());
         let effort_label = if matches!(ending, Ending::Answer) || effort <= 0.0 {
             "off"
         } else if effort <= 0.35 {
@@ -1059,10 +1070,10 @@ impl Vocab {
                 ))
             };
             let role = role_value.as_str().ok_or_else(bad_role)?;
-            let text = extract_text_content(message).map_err(at)?;
 
             match role {
                 "system" | "developer" => {
+                    let text = extract_text_content(message).map_err(at)?;
                     ids.push(q.im_start);
                     self.encode_into("system\n", &mut ids);
                     self.encode_into(&text, &mut ids);
@@ -1070,21 +1081,60 @@ impl Vocab {
                     self.encode_into("\n", &mut ids);
                 }
                 "user" => {
+                    let msg_parts = parts(message, false).map_err(at)?;
                     ids.push(q.im_start);
                     self.encode_into("user\n", &mut ids);
-                    self.encode_into(&text, &mut ids);
+                    for (j, part) in msg_parts.into_iter().enumerate() {
+                        match part {
+                            Part::Text(text) => self.encode_into(text, &mut ids),
+                            Part::Image(img) => {
+                                let pos = ids.len();
+                                let img_ids = images
+                                    .image(img, pos)
+                                    .map_err(|e| at(e.within(format_args!("content[{j}]"))))?;
+                                ids.extend_from_slice(&img_ids);
+                            }
+                            Part::Video(vid) => {
+                                let pos = ids.len();
+                                let vid_ids = images
+                                    .video(vid, pos, &|t, out| self.encode_into(t, out))
+                                    .map_err(|e| at(e.within(format_args!("content[{j}]"))))?;
+                                ids.extend_from_slice(&vid_ids);
+                            }
+                        }
+                    }
                     ids.push(q.im_end);
                     self.encode_into("\n", &mut ids);
                 }
                 "tool" => {
+                    let msg_parts = parts(message, false).map_err(at)?;
                     ids.push(q.im_start);
                     self.encode_into("tool\n", &mut ids);
-                    self.encode_into(&text, &mut ids);
+                    for (j, part) in msg_parts.into_iter().enumerate() {
+                        match part {
+                            Part::Text(text) => self.encode_into(text, &mut ids),
+                            Part::Image(img) => {
+                                let pos = ids.len();
+                                let img_ids = images
+                                    .image(img, pos)
+                                    .map_err(|e| at(e.within(format_args!("content[{j}]"))))?;
+                                ids.extend_from_slice(&img_ids);
+                            }
+                            Part::Video(vid) => {
+                                let pos = ids.len();
+                                let vid_ids = images
+                                    .video(vid, pos, &|t, out| self.encode_into(t, out))
+                                    .map_err(|e| at(e.within(format_args!("content[{j}]"))))?;
+                                ids.extend_from_slice(&vid_ids);
+                            }
+                        }
+                    }
                     self.encode_into("\n", &mut ids);
                     ids.push(q.im_end);
                     self.encode_into("\n", &mut ids);
                 }
                 "assistant" => {
+                    let text = extract_text_content(message).map_err(at)?;
                     ids.push(q.im_start);
                     self.encode_into("assistant\n", &mut ids);
                     if let (Some(ts), Some(te)) = (q.think_start, q.think_end) {
@@ -1211,7 +1261,7 @@ impl Vocab {
         }
         Ok(Rendered {
             ids,
-            images: Vec::new(),
+            images: images.images,
         })
     }
 
@@ -1726,6 +1776,7 @@ fn tool_name<'a>(messages: &'a [Value], id: &str) -> Option<&'a str> {
 enum Part<'a> {
     Text(&'a str),
     Image(&'a Value),
+    Video(&'a Value),
 }
 
 /// The parts of a message's content, a block each; an empty string is left out when
@@ -1749,9 +1800,18 @@ fn parts(message: &Value, skip_empty: bool) -> Result<Vec<Part<'_>>, InvalidRequ
 }
 
 /// The content part types a chat message takes.
-const PART_TYPES: [&str; 5] = ["text", "input_text", "image_url", "input_image", "image"];
+const PART_TYPES: [&str; 8] = [
+    "text",
+    "input_text",
+    "image_url",
+    "input_image",
+    "image",
+    "video",
+    "video_url",
+    "input_video",
+];
 
-/// One content part: text or an image; audio is refused.
+/// One content part: text, an image, or video; audio is refused.
 fn content_part(part: &Value) -> Result<Part<'_>, InvalidRequest> {
     if let Value::String(text) = part {
         return Ok(Part::Text(text));
@@ -1765,9 +1825,12 @@ fn content_part(part: &Value) -> Result<Part<'_>, InvalidRequest> {
             part.get("text").and_then(Value::as_str).unwrap_or(""),
         )),
         Some("image" | "input_image" | "image_url") => Ok(Part::Image(part)),
+        Some("video" | "video_url" | "input_video") => Ok(Part::Video(part)),
         Some(audio @ ("audio" | "input_audio" | "audio_url")) => Err(InvalidRequest::field(
             "type",
-            format!("{audio:?} is not supported: this server reads text and images, not audio"),
+            format!(
+                "{audio:?} is not supported: this server reads text, images, and video, not audio"
+            ),
         )),
         _ => Err(InvalidRequest::expected("type", &one_of(&PART_TYPES), kind)),
     }

@@ -17,6 +17,7 @@ misc/misc.cu
 norm/norm.cu
 qwen4/qwen4.cu
 qwen4/qwen4_experts.cu
+qwen4/qwen4_vision.cu
 routing/routing.cu
 sample/sample.cu
 spec/spec.cu

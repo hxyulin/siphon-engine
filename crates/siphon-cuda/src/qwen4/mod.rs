@@ -5,6 +5,7 @@ mod flashhead;
 pub mod model;
 mod mtp_adaptive;
 mod prompt_lookup;
+pub mod vision;
 pub mod weights;
 
 pub use dflash2::{
@@ -16,6 +17,7 @@ pub use model::{
     MAX_QWEN4_BATCH_VERIFY, MAX_QWEN4_DRAFT, MAX_QWEN4_VERIFY, MtpAdaptiveStats, PromptLookupStats,
     Qwen4GdnStateMode, Qwen4KvMode, Qwen4KvPools, Qwen4Model, SequenceEval, SpecStepResult,
 };
+pub use vision::Qwen4VisionTower;
 pub use weights::{
     DeviceOrHost, MmapPleShards, PleNgramTable, Qwen4Abliteration, Qwen4BasisEdit,
     Qwen4DensePrecision, Qwen4ExpertFormat, Qwen4LayerEdit, Qwen4LmHeadPrecision,

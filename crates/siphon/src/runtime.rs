@@ -77,6 +77,15 @@ pub struct SpecStepOutput {
     pub drafted: usize,
 }
 
+/// One preprocessed image or video temporal frame attached to a prompt for [`BatchModel`].
+#[derive(Debug, Clone, Copy)]
+pub struct BatchMedia<'a> {
+    /// Prompt token index of the first visual placeholder token (`<|image_pad|>` / `<|video_pad|>`).
+    pub offset: usize,
+    /// Preprocessed patch payload and `[frames, grid_h, grid_w]` dimensions.
+    pub image: &'a crate::vision::PreparedImage,
+}
+
 /// Architecture- and backend-agnostic continuous-batching + solo-speculation model interface.
 ///
 /// Any loaded model (Qwen 4 MoE, future Llama / Qwen 3 / DeepSeek CUDA or Metal models, or
@@ -108,6 +117,27 @@ pub trait BatchModel {
         prompt: &[u32],
         sampling: Self::Sampling,
     ) -> anyhow::Result<u32>;
+
+    /// Prefills a multimodal `prompt` with `media` spans into `slot`, returning the first
+    /// generated token ID and total vision-encoding wall time in seconds.
+    ///
+    /// Default implementation delegates to [`Self::prefill_slot`] when `media` is empty and
+    /// returns an error otherwise.
+    fn prefill_slot_multimodal(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        media: &[BatchMedia<'_>],
+        sampling: Self::Sampling,
+    ) -> anyhow::Result<(u32, f64)> {
+        if media.is_empty() {
+            return Ok((self.prefill_slot(slot, prompt, sampling)?, 0.0));
+        }
+        anyhow::bail!(
+            "multimodal inputs are not supported by the {} backend (restart with --vision if supported)",
+            self.name()
+        )
+    }
 
     /// Current sequence length (in tokens) stored in `slot`.
     fn slot_position(&self, slot: usize) -> usize;

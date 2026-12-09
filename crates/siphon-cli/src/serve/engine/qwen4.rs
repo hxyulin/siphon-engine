@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use siphon::{
-    Checkpoint, Qwen4Config,
+    Checkpoint, Qwen4Config, Qwen4VisionConfig,
     memory::{DEFAULT_MARGIN, gib},
     models::qwen4::{
         Qwen4CapacityPlan, Qwen4PlanInputs, Qwen4PooledPlan, available_host_ram_bytes,
@@ -14,7 +14,7 @@ use siphon_cuda::{
     model::Sampling as ModelSampling,
     qwen4::{
         DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, Qwen4Abliteration, Qwen4Dflash2Weights,
-        Qwen4GdnStateMode, Qwen4KvMode, Qwen4KvPools, Qwen4Model, Qwen4Weights,
+        Qwen4GdnStateMode, Qwen4KvMode, Qwen4KvPools, Qwen4Model, Qwen4VisionTower, Qwen4Weights,
     },
     vmm::{PagePool, granularity as vmm_granularity, host_granularity as vmm_host_granularity},
 };
@@ -54,11 +54,14 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         .then_some(options.drafter.as_deref())
         .flatten();
     // Quantize dense weights in-place layer-by-layer during load (cutting peak VRAM by
-    // ~2.8 GiB for FP8 or ~4.2 GiB for NVFP4).
+    // ~2.8 GiB for FP8 or ~4.2 GiB for NVFP4). On ModelOpt NVFP4 checkpoints the MoE experts
+    // are already native NVFP4 while dense projections stay BF16; with `--vision`, keep auto
+    // dense quantization at FP8 so outlier-heavy visual embeddings preserve full accuracy
+    // (explicit `--weights nvfp4` / `--preset low-vram` still overrides this).
     let (use_fp8, use_nvfp4) = if options.auto_weights {
         let is_nvfp4_ckpt = std::fs::read_to_string(options.model_dir.join("hf_quant_config.json"))
             .is_ok_and(|s| s.contains("NVFP4") || s.contains("nvfp4"));
-        if is_nvfp4_ckpt {
+        if is_nvfp4_ckpt && options.vision.is_none() {
             (false, true)
         } else {
             (true, false)
@@ -161,6 +164,15 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     // weight-quantization pool slabs (~970 MiB) to CUDA before measuring free VRAM and
     // allocating KV caches.
     drop(ops);
+    let vision_tower = if options.vision.is_some() {
+        let (vcfg, _) = Qwen4VisionConfig::load_with_tokens(&options.model_dir)?;
+        let mut tower = Qwen4VisionTower::load(&gpu, &checkpoint, &vcfg)?;
+        tower.warmup()?;
+        Some(tower)
+    } else {
+        None
+    };
+    gpu.stream().synchronize()?;
     gpu.trim_mem_pool()?;
     let kv_mode = match options.kv.as_str() {
         "fp8" => Qwen4KvMode::Fp8,
@@ -190,11 +202,16 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     };
     let margin = options.margin.unwrap_or(DEFAULT_MARGIN);
     let has_spec = has_mtp || dflash_weights.is_some();
+    let vision_scratch_reserve = if vision_tower.is_some() {
+        256usize << 20
+    } else {
+        0
+    };
     let scratch_reserve = if has_spec {
         640usize << 20
     } else {
         256usize << 20
-    };
+    } + vision_scratch_reserve;
     let default_cap_limit = if matches!(kv_mode, Qwen4KvMode::Fp8Host | Qwen4KvMode::Nvfp4Host) {
         524_288
     } else {
@@ -211,9 +228,9 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         available_vram,
         margin,
         scratch_reserve: if options.streams > 1 && has_spec {
-            960usize << 20
+            (960usize << 20) + vision_scratch_reserve
         } else if options.streams > 1 {
-            512usize << 20
+            (512usize << 20) + vision_scratch_reserve
         } else {
             scratch_reserve
         },
@@ -312,6 +329,9 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     if streams > 1 {
         model.reserve_batch(streams)?;
     }
+    if let Some(tower) = vision_tower {
+        model.attach_vision(tower);
+    }
     if let Some(dfw) = dflash_weights {
         let causal = dfw.is_causal;
         model.attach_dflash2(&gpu, dfw, causal)?;
@@ -366,6 +386,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         ""
     };
+    let vision_tag = if model.has_vision() { " + vision" } else { "" };
     let kv_pool_tag = if let (Some(pools), Some(pp)) = (model.kv_pools(), pooled_plan_opt) {
         let gpu_bytes = pools.gpu.total_pages() * pools.gpu.page_bytes();
         if let Some(hp) = &pools.host {
@@ -402,7 +423,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         String::new()
     };
     log!(
-        "loaded Qwen4 ({num_layers}L, {num_experts}E) [{}]{draft_tag}{ablit_tag} (kv={}, streams={streams}{ple_tag}{offload_tag}) in {:.1} s: {kv_pool_tag}, {}/{} GiB VRAM free",
+        "loaded Qwen4 ({num_layers}L, {num_experts}E) [{}]{draft_tag}{vision_tag}{ablit_tag} (kv={}, streams={streams}{ple_tag}{offload_tag}) in {:.1} s: {kv_pool_tag}, {}/{} GiB VRAM free",
         model.format_label(),
         model.kv_mode().label(),
         t0.elapsed().as_secs_f64(),

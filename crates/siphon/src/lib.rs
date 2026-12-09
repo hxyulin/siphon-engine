@@ -46,5 +46,8 @@ pub use format::{
     OutputProjection, VisionFormat, WeightFormat,
 };
 pub use models::transformer::TransformerConfig;
-pub use qwen4::{Qwen4Config, Qwen4LayerType, Qwen4RopeParameters, TokenIdOrList};
-pub use runtime::{BackendKind, BatchModel, SamplingParams, SpecStepOutput};
+pub use qwen4::{
+    Qwen4Config, Qwen4LayerType, Qwen4RopeParameters, Qwen4VisionConfig, Qwen4VisionTokens,
+    TokenIdOrList, compute_mrope_positions,
+};
+pub use runtime::{BackendKind, BatchMedia, BatchModel, SamplingParams, SpecStepOutput};

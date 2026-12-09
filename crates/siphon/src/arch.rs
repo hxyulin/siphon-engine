@@ -83,7 +83,7 @@ impl ModelArch {
                 serve_cuda: true,
                 serve_mlx: true,
                 plan: false,
-                vision: false,
+                vision: true,
                 prefix_cache: false,
                 host_cache: false,
                 abliterate: true,

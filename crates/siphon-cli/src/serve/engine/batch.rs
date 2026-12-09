@@ -19,7 +19,10 @@ use anyhow::Context as _;
 use siphon::{BatchModel, SamplingParams};
 
 use super::{CANCELLED, Control, Engine, Event, Finish, Job};
-use crate::serve::metrics::{ActiveStream, StreamPhase};
+use crate::serve::{
+    metrics::{ActiveStream, StreamPhase},
+    vision::ImageStats,
+};
 
 /// Spawns a dedicated worker thread that loads a [`BatchModel`] and serves
 /// requests through [`run_continuous_batch`].
@@ -229,15 +232,41 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
             }
             let mut stream = control.metrics.start();
             let prefill_t0 = Instant::now();
-            let first_tok = match model.prefill_slot(slot, &job.prompt, sampling) {
-                Ok(t) => t,
-                Err(e) => {
-                    model.release_slot(slot);
-                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                    continue;
+            let (first_tok, vision_s) = if job.images.is_empty() {
+                match model.prefill_slot(slot, &job.prompt, sampling) {
+                    Ok(t) => (t, 0.0),
+                    Err(e) => {
+                        model.release_slot(slot);
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        continue;
+                    }
+                }
+            } else {
+                let media: Vec<siphon::BatchMedia<'_>> = job
+                    .images
+                    .iter()
+                    .map(|img| siphon::BatchMedia {
+                        offset: img.offset,
+                        image: &img.image,
+                    })
+                    .collect();
+                match model.prefill_slot_multimodal(slot, &job.prompt, &media, sampling) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        model.release_slot(slot);
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        continue;
+                    }
                 }
             };
             let prefill_s = prefill_t0.elapsed().as_secs_f64();
+            if !job.images.is_empty() {
+                let _ = job.events.send(Event::Images(ImageStats {
+                    encoded: job.images.len(),
+                    ms: vision_s * 1000.0,
+                    cached: 0,
+                }));
+            }
             control.metrics.prefill(job.prompt.len());
             stream.set(Some(StreamPhase::Decode));
             if job.events.is_closed() {

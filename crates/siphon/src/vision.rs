@@ -285,6 +285,361 @@ pub fn prompt_tokens(cfg: &VisionConfig, image: &PreparedImage) -> Vec<u32> {
     ids
 }
 
+/// CPU image & video preprocessing for Qwen 4 / Qwen3-VL (`Qwen4VLProcessor`).
+///
+/// Follows `Qwen2VLImageProcessorFast`: EXIF-aware RGB decode, `smart_resize` to multiples of
+/// `patch_size * merge_size` (32 px) within `[min_pixels, max_pixels]`, Pillow bicubic resize,
+/// channel normalization `(v / 255 - mean) / std`, temporal pairing (`temporal_patch_size = 2`),
+/// and patch packing in `(bh, bw, mh, mw, c, dt, py, px)` merge-block order (`1536` floats/patch).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen4VisionProcessor {
+    pub patch_size: usize,
+    pub temporal_patch_size: usize,
+    pub merge_size: usize,
+    pub min_pixels: usize,
+    pub max_pixels: usize,
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+    pub vision_start_id: u32,
+    pub vision_end_id: u32,
+    pub image_token_id: u32,
+    pub video_token_id: u32,
+}
+
+#[derive(Deserialize)]
+struct Qwen4PreprocessorFile {
+    #[serde(default)]
+    size: Option<Qwen4PreprocessorSize>,
+    #[serde(default)]
+    patch_size: Option<usize>,
+    #[serde(default)]
+    temporal_patch_size: Option<usize>,
+    #[serde(default)]
+    merge_size: Option<usize>,
+    #[serde(default)]
+    image_mean: Option<[f32; 3]>,
+    #[serde(default)]
+    image_std: Option<[f32; 3]>,
+}
+
+#[derive(Deserialize)]
+struct Qwen4PreprocessorSize {
+    #[serde(default)]
+    shortest_edge: Option<usize>,
+    #[serde(default)]
+    longest_edge: Option<usize>,
+}
+
+impl Qwen4VisionProcessor {
+    /// Loads Qwen 4 image/video preprocessing parameters from `<dir>/config.json` and
+    /// `<dir>/preprocessor_config.json`, clamping `max_pixels` to `max_pixels_limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `config.json` has no `vision_config` or cannot be parsed.
+    pub fn load(dir: &Path, max_pixels_limit: usize) -> anyhow::Result<Self> {
+        let (vcfg, tokens) = crate::qwen4::Qwen4VisionConfig::load_with_tokens(dir)?;
+        let pre_path = dir.join("preprocessor_config.json");
+        let pre: Qwen4PreprocessorFile = if pre_path.exists() {
+            let text = fs::read_to_string(&pre_path)
+                .with_context(|| format!("reading {}", pre_path.display()))?;
+            serde_json::from_str(&text)
+                .with_context(|| format!("parsing {}", pre_path.display()))?
+        } else {
+            Qwen4PreprocessorFile {
+                size: None,
+                patch_size: None,
+                temporal_patch_size: None,
+                merge_size: None,
+                image_mean: None,
+                image_std: None,
+            }
+        };
+        let min_pixels = pre
+            .size
+            .as_ref()
+            .and_then(|s| s.shortest_edge)
+            .unwrap_or(65_536);
+        let cfg_max = pre
+            .size
+            .as_ref()
+            .and_then(|s| s.longest_edge)
+            .unwrap_or(16_777_216);
+        let max_pixels = max_pixels_limit.min(cfg_max).max(min_pixels);
+        Ok(Self {
+            patch_size: pre.patch_size.unwrap_or(vcfg.patch_size),
+            temporal_patch_size: pre.temporal_patch_size.unwrap_or(vcfg.temporal_patch_size),
+            merge_size: pre.merge_size.unwrap_or(vcfg.spatial_merge_size),
+            min_pixels,
+            max_pixels,
+            mean: pre.image_mean.unwrap_or([0.5, 0.5, 0.5]),
+            std: pre.image_std.unwrap_or([0.5, 0.5, 0.5]),
+            vision_start_id: tokens.vision_start_token_id,
+            vision_end_id: tokens.vision_end_token_id,
+            image_token_id: tokens.image_token_id,
+            video_token_id: tokens.video_token_id,
+        })
+    }
+
+    /// Pixels per merged visual token side (`patch_size * merge_size = 32`).
+    #[must_use]
+    pub const fn token_size(&self) -> usize {
+        self.patch_size * self.merge_size
+    }
+
+    /// Exact port of `Qwen2VLImageProcessorFast.smart_resize(height, width, factor, min, max)`.
+    ///
+    /// Returns `(new_width, new_height)` both divisible by `factor = patch_size * merge_size`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if dimensions are zero or aspect ratio exceeds 200:1.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "image dimensions are positive pixel counts"
+    )]
+    pub fn smart_resize(
+        width: usize,
+        height: usize,
+        factor: usize,
+        min_pixels: usize,
+        max_pixels: usize,
+    ) -> anyhow::Result<(usize, usize)> {
+        ensure!(width > 0 && height > 0, "image has zero dimension");
+        ensure!(factor > 0, "factor must be positive");
+        let max_side = width.max(height);
+        let min_side = width.min(height);
+        ensure!(
+            max_side <= min_side * 200,
+            "image aspect ratio ({max_side}:{min_side}) exceeds 200:1"
+        );
+        let f = factor as f64;
+        let mut h_bar = ((height as f64 / f).round() as usize * factor).max(factor);
+        let mut w_bar = ((width as f64 / f).round() as usize * factor).max(factor);
+        if h_bar * w_bar > max_pixels {
+            let beta = ((height * width) as f64 / max_pixels as f64).sqrt();
+            h_bar = (((height as f64 / beta / f).floor() as usize) * factor).max(factor);
+            w_bar = (((width as f64 / beta / f).floor() as usize) * factor).max(factor);
+            while h_bar * w_bar > max_pixels && (h_bar > factor || w_bar > factor) {
+                if h_bar >= w_bar && h_bar > factor {
+                    h_bar -= factor;
+                } else if w_bar > factor {
+                    w_bar -= factor;
+                } else {
+                    break;
+                }
+            }
+        } else if h_bar * w_bar < min_pixels {
+            let beta = (min_pixels as f64 / (height * width) as f64).sqrt();
+            h_bar = (((height as f64 * beta / f).ceil() as usize) * factor).max(factor);
+            w_bar = (((width as f64 * beta / f).ceil() as usize) * factor).max(factor);
+        }
+        Ok((w_bar, h_bar))
+    }
+
+    /// Prepares a single encoded image into a [`PreparedImage`] (`grid = [1, grid_h, grid_w]`,
+    /// `1536` floats per patch in merge-block order).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if decoding or resizing fails.
+    pub fn prepare_image(&self, bytes: &[u8]) -> anyhow::Result<PreparedImage> {
+        self.prepare_image_with_max_pixels(bytes, self.max_pixels)
+    }
+
+    /// Like [`Self::prepare_image`] with an explicit `max_pixels` limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if decoding or resizing fails.
+    pub fn prepare_image_with_max_pixels(
+        &self,
+        bytes: &[u8],
+        max_pixels: usize,
+    ) -> anyhow::Result<PreparedImage> {
+        let rgb = decode_rgb_plain(bytes)?;
+        let min_p = self.min_pixels.min(max_pixels);
+        let (nw, nh) = Self::smart_resize(
+            rgb.width() as usize,
+            rgb.height() as usize,
+            self.token_size(),
+            min_p,
+            max_pixels,
+        )?;
+        let resized = if nw == rgb.width() as usize && nh == rgb.height() as usize {
+            rgb
+        } else {
+            resize_bicubic(&rgb, nw, nh)
+        };
+        let (grid, patches) = self.patchify_pair(&resized, &resized);
+        Ok(PreparedImage {
+            grid,
+            patches,
+            hash: Sha256::digest(bytes).into(),
+        })
+    }
+
+    /// Prepares a sequence of encoded video frames into per-temporal-pair [`PreparedImage`]s
+    /// (pairing `(frame[2t], frame[2t+1])`, duplicating the last frame if odd), each with
+    /// `grid = [1, grid_h, grid_w]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `frames` is empty or any frame cannot be decoded.
+    pub fn prepare_video_frames(
+        &self,
+        frames: &[Vec<u8>],
+        max_pixels_per_frame: usize,
+    ) -> anyhow::Result<Vec<PreparedImage>> {
+        ensure!(!frames.is_empty(), "video has no frames");
+        let mut decoded = Vec::with_capacity(frames.len());
+        let first = decode_rgb_plain(&frames[0])?;
+        let min_p = self.min_pixels.min(max_pixels_per_frame);
+        let (nw, nh) = Self::smart_resize(
+            first.width() as usize,
+            first.height() as usize,
+            self.token_size(),
+            min_p,
+            max_pixels_per_frame,
+        )?;
+        let resize_to = |rgb: RgbImage| {
+            if rgb.width() as usize == nw && rgb.height() as usize == nh {
+                rgb
+            } else {
+                resize_bicubic(&rgb, nw, nh)
+            }
+        };
+        decoded.push(resize_to(first));
+        for frame_bytes in &frames[1..] {
+            decoded.push(resize_to(decode_rgb_plain(frame_bytes)?));
+        }
+        let pairs = decoded.len().div_ceil(self.temporal_patch_size.max(1));
+        let mut out = Vec::with_capacity(pairs);
+        for t in 0..pairs {
+            let i0 = t * self.temporal_patch_size;
+            let i1 = (i0 + 1).min(decoded.len() - 1);
+            let (grid, patches) = self.patchify_pair(&decoded[i0], &decoded[i1]);
+            let mut hasher = Sha256::new();
+            hasher.update(&frames[i0]);
+            hasher.update(&frames[i1]);
+            out.push(PreparedImage {
+                grid,
+                patches,
+                hash: hasher.finalize().into(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Placeholder token IDs for one Qwen 4 image:
+    /// `<|vision_start|>`, `tokens` × `<|image_pad|>`, `<|vision_end|>`.
+    #[must_use]
+    pub fn prompt_tokens(&self, image: &PreparedImage) -> Vec<u32> {
+        let mut ids = Vec::with_capacity(image.tokens() + 2);
+        ids.push(self.vision_start_id);
+        ids.extend(std::iter::repeat_n(self.image_token_id, image.tokens()));
+        ids.push(self.vision_end_id);
+        ids
+    }
+
+    /// Placeholder token IDs for one Qwen 4 video temporal frame:
+    /// `<|vision_start|>`, `tokens` × `<|video_pad|>`, `<|vision_end|>`.
+    #[must_use]
+    pub fn video_frame_tokens(&self, frame: &PreparedImage) -> Vec<u32> {
+        let mut ids = Vec::with_capacity(frame.tokens() + 2);
+        ids.push(self.vision_start_id);
+        ids.extend(std::iter::repeat_n(self.video_token_id, frame.tokens()));
+        ids.push(self.vision_end_id);
+        ids
+    }
+
+    /// Packs a temporal pair `(f0, f1)` of equal-sized RGB images into
+    /// `[grid_h * grid_w, 3 * 2 * patch_size * patch_size]` floats in merge-block order
+    /// `(bh, bw, mh, mw)` with per-patch layout `(c, dt, py, px)`.
+    fn patchify_pair(&self, f0: &RgbImage, f1: &RgbImage) -> ([usize; 3], Vec<f32>) {
+        let (w, h) = (f0.width() as usize, f0.height() as usize);
+        let p = self.patch_size;
+        let m = self.merge_size;
+        let grid_h = h / p;
+        let grid_w = w / p;
+        let blocks_h = grid_h / m;
+        let blocks_w = grid_w / m;
+        let mut lut = [[0.0f32; 256]; CHANNELS];
+        for c in 0..CHANNELS {
+            let mean = self.mean[c];
+            let inv_std = 1.0 / self.std[c];
+            for (v, slot) in lut[c].iter_mut().enumerate() {
+                #[expect(clippy::cast_precision_loss, reason = "u8 pixel value 0..=255")]
+                let norm = (v as f32 / 255.0 - mean) * inv_std;
+                *slot = norm;
+            }
+        }
+        let s0 = f0.as_raw();
+        let s1 = f1.as_raw();
+        let stride = w * CHANNELS;
+        let patch_vals = CHANNELS * 2 * p * p;
+        let mut out = Vec::with_capacity(grid_h * grid_w * patch_vals);
+        for bh in 0..blocks_h {
+            for bw in 0..blocks_w {
+                for mh in 0..m {
+                    let y0 = (bh * m + mh) * p;
+                    for mw in 0..m {
+                        let x0 = (bw * m + mw) * p;
+                        for (c, channel_lut) in lut.iter().enumerate() {
+                            for src in [s0, s1] {
+                                for py in 0..p {
+                                    let row = (y0 + py) * stride;
+                                    for px in 0..p {
+                                        let pixel = src[row + (x0 + px) * CHANNELS + c];
+                                        out.push(channel_lut[usize::from(pixel)]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ([1, grid_h, grid_w], out)
+    }
+}
+
+/// Decodes an image to 8-bit RGB (EXIF-oriented, white-composited alpha matching PIL `.convert("RGB")`).
+fn decode_rgb_plain(bytes: &[u8]) -> anyhow::Result<RgbImage> {
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .context("reading the image header")?;
+    match reader.format() {
+        Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif) => {}
+        Some(other) => bail!("unsupported image format {other:?}"),
+        None => bail!("unrecognized image format"),
+    }
+    let mut decoder = reader.into_decoder().context("decoding the image")?;
+    let orientation = decoder
+        .orientation()
+        .context("reading the image orientation")?;
+    let mut image = DynamicImage::from_decoder(decoder).context("decoding the image")?;
+    image.apply_orientation(orientation);
+    ensure!(
+        image.width() > 0 && image.height() > 0,
+        "the image has no pixels"
+    );
+    Ok(if image.color().has_alpha() {
+        let rgba = image.to_rgba8();
+        RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+            let p = rgba.get_pixel(x, y).0;
+            let a = u32::from(p[3]);
+            image::Rgb(
+                [0, 1, 2].map(|c| ((u32::from(p[c]) * a + 255 * (255 - a) + 127) / 255) as u8),
+            )
+        })
+    } else {
+        image.to_rgb8()
+    })
+}
+
 /// Decodes to 8-bit RGB the way the reference processor sees the image: upright, first
 /// frame, transparency composited onto the checkerboard.
 fn decode_rgb(bytes: &[u8]) -> anyhow::Result<RgbImage> {
@@ -736,5 +1091,102 @@ mod tests {
         bmp.resize(64, 0);
         let err = prepare(&cfg, &bmp).unwrap_err();
         assert!(err.to_string().contains("unsupported"), "{err}");
+    }
+
+    fn qwen4_proc() -> Qwen4VisionProcessor {
+        Qwen4VisionProcessor {
+            patch_size: 16,
+            temporal_patch_size: 2,
+            merge_size: 2,
+            min_pixels: 4096,
+            max_pixels: 1_048_576,
+            mean: [0.5, 0.5, 0.5],
+            std: [0.5, 0.5, 0.5],
+            vision_start_id: 248_053,
+            vision_end_id: 248_054,
+            image_token_id: 248_056,
+            video_token_id: 248_057,
+        }
+    }
+
+    fn encode_rgb_png(img: &RgbImage) -> Vec<u8> {
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+            .expect("encode png");
+        out
+    }
+
+    #[test]
+    fn qwen4_smart_resize_respects_bounds_and_factor() {
+        // Exact multiple of 32 within bounds stays unchanged.
+        assert_eq!(
+            Qwen4VisionProcessor::smart_resize(320, 320, 32, 65_536, 16_777_216).unwrap(),
+            (320, 320)
+        );
+        // Very small image scales up to at least min_pixels and multiples of 32.
+        let (w, h) = Qwen4VisionProcessor::smart_resize(32, 32, 32, 65_536, 16_777_216).unwrap();
+        assert_eq!(w % 32, 0);
+        assert_eq!(h % 32, 0);
+        assert!(w * h >= 65_536);
+        // Oversized image scales down to at most max_pixels and multiples of 32.
+        let (w, h) = Qwen4VisionProcessor::smart_resize(4000, 3000, 32, 4096, 1_048_576).unwrap();
+        assert_eq!(w % 32, 0);
+        assert_eq!(h % 32, 0);
+        assert!(w * h <= 1_048_576);
+        // Extreme aspect ratio (>200:1) is rejected.
+        assert!(Qwen4VisionProcessor::smart_resize(20_000, 10, 32, 4096, 1_048_576).is_err());
+    }
+
+    #[test]
+    fn qwen4_prepare_image_and_video_patch_layout() {
+        let proc = qwen4_proc();
+        // 64x64 image -> grid [1, 4, 4] (16 patches, 4 merged tokens).
+        let mut f0 = RgbImage::new(64, 64);
+        let mut f1 = RgbImage::new(64, 64);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                f0.put_pixel(x, y, image::Rgb([(x * 4) as u8, (y * 4) as u8, 128]));
+                f1.put_pixel(x, y, image::Rgb([255, 0, 64]));
+            }
+        }
+        let png0 = encode_rgb_png(&f0);
+        let png1 = encode_rgb_png(&f1);
+
+        let img = proc.prepare_image(&png0).unwrap();
+        assert_eq!(img.grid, [1, 4, 4]);
+        assert_eq!(img.tokens(), 4);
+        assert_eq!(img.patches.len(), 16 * 1536);
+        let ids = proc.prompt_tokens(&img);
+        assert_eq!(
+            ids,
+            vec![248_053, 248_056, 248_056, 248_056, 248_056, 248_054]
+        );
+
+        // Verify merge-block order (bh, bw, mh, mw) and per-patch (c, dt, py, px):
+        // patch index 5 = block (bh=0, bw=1), sub-patch (mh=0, mw=1) -> top-left pixel (x=48, y=0).
+        // Channel 0 (R), dt=0, py=0, px=0: pixel R = 48*4 = 192 -> (192/255 - 0.5) / 0.5.
+        let p5 = &img.patches[5 * 1536..(5 + 1) * 1536];
+        let want_r = (192.0f32 / 255.0 - 0.5) * 2.0;
+        assert!((p5[0] - want_r).abs() < 1e-6);
+        // For single image, dt=1 duplicates dt=0.
+        assert!((p5[256] - want_r).abs() < 1e-6);
+
+        // Video with 3 frames -> 2 temporal pairs: (f0, f1) and (f0, f0).
+        let frames = proc
+            .prepare_video_frames(&[png0.clone(), png1, png0], 65_536)
+            .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].grid, [1, 4, 4]);
+        let v_ids = proc.video_frame_tokens(&frames[0]);
+        assert_eq!(
+            v_ids,
+            vec![248_053, 248_057, 248_057, 248_057, 248_057, 248_054]
+        );
+        // In pair 0, dt=0 comes from f0 (R=192 at x=48,y=0) and dt=1 comes from f1 (R=255 -> 1.0).
+        let vp5 = &frames[0].patches[5 * 1536..(5 + 1) * 1536];
+        assert!((vp5[0] - want_r).abs() < 1e-6);
+        assert!((vp5[256] - 1.0).abs() < 1e-6);
+        // Channel 1 (G) of f1 is 0 -> -1.0 at offset c=1, dt=1 -> 1*512 + 256 = 768.
+        assert!((vp5[768] + 1.0).abs() < 1e-6);
     }
 }

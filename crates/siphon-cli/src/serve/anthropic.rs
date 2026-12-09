@@ -477,8 +477,9 @@ fn content_blocks(content: &Value) -> Result<ContentBlocks<'_>, InvalidRequest> 
 fn block_part(block: &Value, images: bool) -> Option<Value> {
     match block.get("type").and_then(Value::as_str) {
         Some("text") => block.get("text").and_then(Value::as_str).map(text_part),
-        Some("image") if images => Some(block.clone()),
+        Some("image" | "video" | "video_url") if images => Some(block.clone()),
         Some("image") => Some(text_part(NO_IMAGE)),
+        Some("video" | "video_url") => Some(text_part("[video omitted]")),
         Some("document") => Some(text_part(NO_DOCUMENT)),
         _ => None,
     }

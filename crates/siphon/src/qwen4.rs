@@ -187,9 +187,210 @@ pub struct Qwen4Config {
     pub mtp_num_hidden_layers: usize,
 }
 
+/// Vision-tower hyperparameters for Qwen 4 MoE (`qwen4_moe_vision`), read from `config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Qwen4VisionConfig {
+    /// Number of ViT encoder blocks (`27`).
+    pub depth: usize,
+    /// ViT hidden width (`1152`).
+    pub hidden_size: usize,
+    /// ViT attention head count (`16`, `head_dim = 72`).
+    pub num_heads: usize,
+    /// ViT MLP intermediate width (`4304`).
+    pub intermediate_size: usize,
+    /// Input color channels (`3`).
+    #[serde(default = "default_vision_in_channels")]
+    pub in_channels: usize,
+    /// Spatial patch size in pixels (`16`).
+    pub patch_size: usize,
+    /// Temporal patch depth (`2`).
+    #[serde(default = "default_temporal_patch_size")]
+    pub temporal_patch_size: usize,
+    /// Spatial merge side (`2` -> 2×2 patches merged per visual token).
+    pub spatial_merge_size: usize,
+    /// Number of learned 2D position embeddings (`2304` = `48 × 48`).
+    pub num_position_embeddings: usize,
+    /// Projected output hidden size matching text decoder (`2048`).
+    pub out_hidden_size: usize,
+    /// DeepStack visual layer indices (empty for Qwen4-35B-A3B).
+    #[serde(default)]
+    pub deepstack_visual_indexes: Vec<usize>,
+}
+
+const fn default_vision_in_channels() -> usize {
+    3
+}
+
+const fn default_temporal_patch_size() -> usize {
+    2
+}
+
+impl Qwen4VisionConfig {
+    /// Side of the learned 2D position embedding table (`48` for 2304 entries).
+    #[must_use]
+    pub fn pos_grid_side(&self) -> usize {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "num_position_embeddings is a small square integer (e.g. 2304)"
+        )]
+        {
+            (self.num_position_embeddings as f64).sqrt().round() as usize
+        }
+    }
+
+    /// Pixels per merged visual token side (`patch_size * spatial_merge_size = 32`).
+    #[must_use]
+    pub const fn token_size(&self) -> usize {
+        self.patch_size * self.spatial_merge_size
+    }
+
+    /// Values per raw input patch (`in_channels * temporal_patch_size * patch_size^2 = 1536`).
+    #[must_use]
+    pub const fn patch_values(&self) -> usize {
+        self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size
+    }
+
+    /// Loads `vision_config` and multimodal token IDs from `<model_dir>/config.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `config.json` cannot be read or contains no `vision_config`.
+    pub fn load_with_tokens(
+        model_dir: impl AsRef<Path>,
+    ) -> anyhow::Result<(Self, Qwen4VisionTokens)> {
+        let path = model_dir.as_ref().join("config.json");
+        let text =
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let file: Qwen4ConfigFile =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let vision = file
+            .vision_config
+            .context("config.json has no vision_config")?;
+        let tokens = Qwen4VisionTokens {
+            vision_start_token_id: file
+                .vision_start_token_id
+                .context("config.json missing vision_start_token_id")?,
+            vision_end_token_id: file
+                .vision_end_token_id
+                .context("config.json missing vision_end_token_id")?,
+            image_token_id: file
+                .image_token_id
+                .context("config.json missing image_token_id")?,
+            video_token_id: file
+                .video_token_id
+                .unwrap_or_else(|| file.image_token_id.unwrap_or(0)),
+        };
+        Ok((vision, tokens))
+    }
+}
+
+/// Multimodal delimiter and placeholder token IDs from Qwen 4 `config.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen4VisionTokens {
+    pub vision_start_token_id: u32,
+    pub vision_end_token_id: u32,
+    pub image_token_id: u32,
+    pub video_token_id: u32,
+}
+
+/// Computes 3D M-RoPE `(pos_t, pos_h, pos_w)` arrays of length `prompt_len` and the scalar
+/// `rope_delta = max_pos + 1 - prompt_len` for subsequent decode tokens, matching
+/// `Qwen3VLForConditionalGeneration._get_mrope_input_positions`.
+///
+/// Each span `(offset, grid)` describes one contiguous visual placeholder run starting at
+/// prompt index `offset` with raw patch grid `[frames, grid_h, grid_w]` and `merge_size = 2`
+/// (merged token count = `frames * (grid_h / 2) * (grid_w / 2)`). Spans must be sorted and
+/// non-overlapping.
+#[must_use]
+pub fn compute_mrope_positions(
+    prompt_len: usize,
+    spans: &[(usize, [usize; 3])],
+) -> (Vec<i32>, Vec<i32>, Vec<i32>, i32) {
+    let mut pos_t = Vec::with_capacity(prompt_len);
+    let mut pos_h = Vec::with_capacity(prompt_len);
+    let mut pos_w = Vec::with_capacity(prompt_len);
+    let mut st = 0usize;
+    let mut next_pos = 0i32;
+
+    for &(offset, grid) in spans {
+        let clamped_offset = offset.min(prompt_len);
+        if clamped_offset > st {
+            for _ in st..clamped_offset {
+                pos_t.push(next_pos);
+                pos_h.push(next_pos);
+                pos_w.push(next_pos);
+                next_pos += 1;
+            }
+        }
+        let llm_t = grid[0].max(1);
+        let llm_h = (grid[1] / 2).max(1);
+        let llm_w = (grid[2] / 2).max(1);
+        let span_tokens = (llm_t * llm_h * llm_w).min(prompt_len.saturating_sub(clamped_offset));
+        let mut emitted = 0usize;
+        'outer: for ti in 0..llm_t {
+            for hi in 0..llm_h {
+                for wi in 0..llm_w {
+                    if emitted >= span_tokens {
+                        break 'outer;
+                    }
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_possible_wrap,
+                        reason = "grid dimensions are small positive integers"
+                    )]
+                    {
+                        pos_t.push(next_pos + ti as i32);
+                        pos_h.push(next_pos + hi as i32);
+                        pos_w.push(next_pos + wi as i32);
+                    }
+                    emitted += 1;
+                }
+            }
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            reason = "grid dimensions are small positive integers"
+        )]
+        {
+            next_pos += llm_t.max(llm_h).max(llm_w) as i32;
+        }
+        st = clamped_offset + span_tokens;
+    }
+
+    if st < prompt_len {
+        for _ in st..prompt_len {
+            pos_t.push(next_pos);
+            pos_h.push(next_pos);
+            pos_w.push(next_pos);
+            next_pos += 1;
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "prompt length fits comfortably in i32"
+    )]
+    let rope_delta = next_pos - prompt_len as i32;
+    (pos_t, pos_h, pos_w, rope_delta)
+}
+
 #[derive(Deserialize)]
 struct Qwen4ConfigFile {
     text_config: Qwen4Config,
+    #[serde(default)]
+    vision_config: Option<Qwen4VisionConfig>,
+    #[serde(default)]
+    vision_start_token_id: Option<u32>,
+    #[serde(default)]
+    vision_end_token_id: Option<u32>,
+    #[serde(default)]
+    image_token_id: Option<u32>,
+    #[serde(default)]
+    video_token_id: Option<u32>,
 }
 
 impl Qwen4Config {
@@ -460,5 +661,38 @@ mod tests {
         assert!(cfg.norm_topk_prob);
         assert_eq!(cfg.num_linear_attention_layers(), 3);
         assert_eq!(cfg.num_full_attention_layers(), 1);
+    }
+
+    #[test]
+    fn mrope_positions_text_only_and_multimodal() {
+        // Text-only prompt: linear 0..N, rope_delta == 0.
+        let (t, h, w, delta) = compute_mrope_positions(5, &[]);
+        assert_eq!(t, vec![0, 1, 2, 3, 4]);
+        assert_eq!(h, vec![0, 1, 2, 3, 4]);
+        assert_eq!(w, vec![0, 1, 2, 3, 4]);
+        assert_eq!(delta, 0);
+
+        // Single image: 2 prefix tokens (e.g. role + <|vision_start|>),
+        // 2x3 merged visual tokens (grid = [1, 4, 6]), 2 suffix tokens.
+        // Prefix: pos 0, 1 -> next_pos = 2.
+        // Image (6 tokens): t=2, h in {2,3}, w in {2,3,4} -> max_pos = 4 -> next_pos = 5.
+        // Suffix (2 tokens): pos 5, 6 -> max_pos = 6 -> rope_delta = 6 + 1 - 10 = -3.
+        let (t, h, w, delta) = compute_mrope_positions(10, &[(2, [1, 4, 6])]);
+        assert_eq!(t, vec![0, 1, 2, 2, 2, 2, 2, 2, 5, 6]);
+        assert_eq!(h, vec![0, 1, 2, 2, 2, 3, 3, 3, 5, 6]);
+        assert_eq!(w, vec![0, 1, 2, 3, 4, 2, 3, 4, 5, 6]);
+        assert_eq!(delta, -3);
+
+        // Two images (or two video frames) with text between them:
+        // [text(1), img1(2x2 -> 4 tok), text(2), img2(2x2 -> 4 tok), text(1)] = 12 tokens.
+        // img1 starts at 1: t=1, h=1..3, w=1..3 -> next_pos = 3.
+        // mid text: pos 3, 4 -> next_pos = 5.
+        // img2 starts at 7: t=5, h=5..7, w=5..7 -> next_pos = 7.
+        // tail text: pos 7 -> max_pos = 7 -> delta = 7 + 1 - 12 = -4.
+        let (t, h, w, delta) = compute_mrope_positions(12, &[(1, [1, 4, 4]), (7, [1, 4, 4])]);
+        assert_eq!(t, vec![0, 1, 1, 1, 1, 3, 4, 5, 5, 5, 5, 7]);
+        assert_eq!(h, vec![0, 1, 1, 2, 2, 3, 4, 5, 5, 6, 6, 7]);
+        assert_eq!(w, vec![0, 1, 2, 1, 2, 3, 4, 5, 6, 5, 6, 7]);
+        assert_eq!(delta, -4);
     }
 }

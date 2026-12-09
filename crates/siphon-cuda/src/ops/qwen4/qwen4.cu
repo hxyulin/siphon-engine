@@ -382,6 +382,17 @@ __device__ __forceinline__ float block_sum_256(float v, float* smem) {
     return smem[0];
 }
 
+__device__ __forceinline__ int mrope_pair_pos(int i, int pt, int ph, int pw) {
+    // Qwen 4 interleaved 3D M-RoPE (`mrope_section = [11, 11, 10]`, rotary_dim = 64 -> 32 pairs):
+    //   H: i % 3 == 1             (11 pairs: 1, 4, ..., 31)
+    //   W: i % 3 == 2 && i < 30   (10 pairs: 2, 5, ..., 29)
+    //   T: otherwise              (11 pairs: 0, 3, ..., 30)
+    const int rem = i % 3;
+    if (rem == 1) return ph;
+    if (rem == 2 && i < 30) return pw;
+    return pt;
+}
+
 __device__ __forceinline__ void apply_partial_rope_64(float* x_rot, int pos, float rope_theta) {
     // Rotates indices [0..64): pair (i, i + 32) for i in 0..32 with inv_freq = theta^(-2i/64).
     // Uses F64 angle + sincos to preserve exact phase up to 1M+ token positions.
@@ -397,6 +408,45 @@ __device__ __forceinline__ void apply_partial_rope_64(float* x_rot, int pos, flo
         const float x1 = x_rot[i + 32];
         x_rot[i] = fmaf(x0, c, -x1 * s);
         x_rot[i + 32] = fmaf(x1, c, x0 * s);
+    }
+}
+
+__device__ __forceinline__ void apply_partial_mrope_64(float* x_rot, int pt, int ph, int pw,
+                                                       float rope_theta) {
+    const int i = threadIdx.x;
+    if (i < 32) {
+        const double inv_freq =
+            pow(static_cast<double>(rope_theta), -static_cast<double>(2 * i) / 64.0);
+        const int p = mrope_pair_pos(i, pt, ph, pw);
+        double sd, cd;
+        sincos(static_cast<double>(p) * inv_freq, &sd, &cd);
+        const float s = static_cast<float>(sd);
+        const float c = static_cast<float>(cd);
+        const float x0 = x_rot[i];
+        const float x1 = x_rot[i + 32];
+        x_rot[i] = fmaf(x0, c, -x1 * s);
+        x_rot[i + 32] = fmaf(x1, c, x0 * s);
+    }
+}
+
+// Scatters `[count, hidden]` BF16 visual embeddings into all `hc_count` hyper-connection streams
+// of `hyper[(dst_row..dst_row + count), 0..hc_count, hidden]` (or into a flat `[rows, hidden]`
+// buffer such as `mtp.embed_in` when `hc_count == 1`).
+// Grid: (count, 1, 1), Block: 256 (`hidden` must be a multiple of 8).
+extern "C" __global__ void qwen4_scatter_hyper(const __nv_bfloat16* __restrict__ src,
+                                               __nv_bfloat16* __restrict__ dst, int dst_row,
+                                               int count, int hidden, int hc_count) {
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= count) return;
+    const int vec8 = hidden >> 3;
+    const uint4* s_row = reinterpret_cast<const uint4*>(src + static_cast<uint64_t>(r) * hidden);
+    for (int i = static_cast<int>(threadIdx.x); i < vec8; i += static_cast<int>(blockDim.x)) {
+        const uint4 v = s_row[i];
+        for (int s = 0; s < hc_count; ++s) {
+            const uint64_t out_off =
+                (static_cast<uint64_t>(dst_row + r) * hc_count + s) * hidden;
+            reinterpret_cast<uint4*>(dst + out_off)[i] = v;
+        }
     }
 }
 
@@ -4934,8 +4984,9 @@ extern "C" __global__ void qwen4_qsa_prep_kv(
     const __nv_bfloat16* __restrict__ k_norm_w, __nv_bfloat16* __restrict__ q_out,
     __nv_bfloat16* __restrict__ gate_out, __nv_bfloat16* __restrict__ k_cache,
     __nv_bfloat16* __restrict__ v_cache, const int32_t* __restrict__ start_pos_ptr,
-    const int32_t* branch_parent_ptr, int rows, int num_q_heads, int num_kv_heads, float eps,
-    float rope_theta) {
+    const int32_t* branch_parent_ptr, const int32_t* rope_delta_ptr, const int32_t* mrope_t,
+    const int32_t* mrope_h, const int32_t* mrope_w, int rows, int num_q_heads, int num_kv_heads,
+    float eps, float rope_theta) {
     constexpr int kHeadDim = 256;
     const int r = blockIdx.x;
     const int bh = blockIdx.y;
@@ -4945,10 +4996,16 @@ extern "C" __global__ void qwen4_qsa_prep_kv(
     __shared__ float smem[8];
     __shared__ float rot_buf[64];
     const int start_pos = start_pos_ptr[0];
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
     const int pos = start_pos + r;
     const int rope_pos =
-        (branch_parent_ptr != nullptr && r == rows - 1) ? (start_pos + branch_parent_ptr[0] + 1)
-                                                        : pos;
+        ((branch_parent_ptr != nullptr && r == rows - 1) ? (start_pos + branch_parent_ptr[0] + 1)
+                                                        : pos) +
+        rope_delta;
+    const bool use_mrope = (mrope_t != nullptr);
+    const int pt = use_mrope ? mrope_t[r] : rope_pos;
+    const int ph = use_mrope ? mrope_h[r] : rope_pos;
+    const int pw = use_mrope ? mrope_w[r] : rope_pos;
 
     if (bh < num_q_heads) {
         const uint64_t in_base =
@@ -4962,7 +5019,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv(
         const float qn = bf16_to_f32(f32_to_bf16(qv * inv_rms * (1.0f + bf16_to_f32(q_norm_w[d]))));
         if (d < 64) rot_buf[d] = qn;
         __syncthreads();
-        apply_partial_rope_64(rot_buf, rope_pos, rope_theta);
+        apply_partial_mrope_64(rot_buf, pt, ph, pw, rope_theta);
         __syncthreads();
         q_out[out_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : qn);
     } else {
@@ -4979,7 +5036,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv(
         const float kn = bf16_to_f32(f32_to_bf16(kv * inv_rms * (1.0f + bf16_to_f32(k_norm_w[d]))));
         if (d < 64) rot_buf[d] = kn;
         __syncthreads();
-        apply_partial_rope_64(rot_buf, rope_pos, rope_theta);
+        apply_partial_mrope_64(rot_buf, pt, ph, pw, rope_theta);
         __syncthreads();
         k_cache[cache_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : kn);
     }
@@ -4996,8 +5053,8 @@ extern "C" __global__ void qwen4_qsa_prep_kv_fp8(
     __nv_bfloat16* __restrict__ gate_out, uint8_t* __restrict__ k_q_cache,
     __nv_bfloat16* __restrict__ k_s_cache, uint8_t* __restrict__ v_q_cache,
     __nv_bfloat16* __restrict__ v_s_cache, const int32_t* start_pos_ptr,
-    const int32_t* branch_parent_ptr, int rows, int num_q_heads, int num_kv_heads, float eps,
-    float rope_theta) {
+    const int32_t* branch_parent_ptr, const int32_t* rope_delta_ptr, int rows, int num_q_heads,
+    int num_kv_heads, float eps, float rope_theta) {
     constexpr int kHeadDim = 256;
     const int r = blockIdx.x;
     const int bh = blockIdx.y;
@@ -5017,10 +5074,12 @@ extern "C" __global__ void qwen4_qsa_prep_kv_fp8(
     __shared__ float smem[8];
     __shared__ float rot_buf[64];
     const int start_pos = start_pos_ptr[0];
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
     const int pos = start_pos + r;
     const int rope_pos =
-        (branch_parent_ptr != nullptr && r == rows - 1) ? (start_pos + branch_parent_ptr[0] + 1)
-                                                        : pos;
+        ((branch_parent_ptr != nullptr && r == rows - 1) ? (start_pos + branch_parent_ptr[0] + 1)
+                                                        : pos) +
+        rope_delta;
     float rope_s = 0.0f;
     float rope_c = 1.0f;
     if (d < 32) {
@@ -5102,8 +5161,8 @@ extern "C" __global__ void qwen4_qsa_prep_kv_nvfp4(
     __nv_bfloat16* __restrict__ gate_out, uint8_t* __restrict__ k_q_cache,
     __nv_bfloat16* __restrict__ k_s_cache, uint8_t* __restrict__ v_q_cache,
     __nv_bfloat16* __restrict__ v_s_cache, const int32_t* start_pos_ptr,
-    const int32_t* branch_parent_ptr, int rows, int num_q_heads, int num_kv_heads, float eps,
-    float rope_theta) {
+    const int32_t* branch_parent_ptr, const int32_t* rope_delta_ptr, int rows, int num_q_heads,
+    int num_kv_heads, float eps, float rope_theta) {
     constexpr int kHeadDim = 256;
     constexpr int kPackedDim = kHeadDim / 2;
     const int r = blockIdx.x;
@@ -5122,10 +5181,12 @@ extern "C" __global__ void qwen4_qsa_prep_kv_nvfp4(
     __shared__ float smem[8];
     __shared__ float rot_buf[64];
     const int start_pos = start_pos_ptr[0];
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
     const int pos = start_pos + r;
     const int rope_pos =
-        (branch_parent_ptr != nullptr && r == rows - 1) ? (start_pos + branch_parent_ptr[0] + 1)
-                                                        : pos;
+        ((branch_parent_ptr != nullptr && r == rows - 1) ? (start_pos + branch_parent_ptr[0] + 1)
+                                                        : pos) +
+        rope_delta;
     float rope_s = 0.0f;
     float rope_c = 1.0f;
     if (d < 32) {
@@ -5213,8 +5274,9 @@ extern "C" __global__ void qwen4_qsa_prep_kv_idx_k_fp8(
     __nv_bfloat16* __restrict__ gate_out, uint8_t* __restrict__ k_q_cache,
     __nv_bfloat16* __restrict__ k_s_cache, uint8_t* __restrict__ v_q_cache,
     __nv_bfloat16* __restrict__ v_s_cache, __nv_bfloat16* idx_tail,
-    __nv_bfloat16* __restrict__ k_comp_cache, const int32_t* start_pos_ptr, int rows,
-    int num_q_heads, int num_kv_heads, float eps, float rope_theta) {
+    __nv_bfloat16* __restrict__ k_comp_cache, const int32_t* start_pos_ptr,
+    const int32_t* rope_delta_ptr, int rows, int num_q_heads, int num_kv_heads, float eps,
+    float rope_theta) {
     constexpr int kHeadDim = 256;
     constexpr int kIdxDim = 128;
     const int r = blockIdx.x;
@@ -5239,6 +5301,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv_idx_k_fp8(
     __shared__ float smem[8];
     __shared__ float rot_buf[64];
     const int start_pos = start_pos_ptr[0];
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
 
     if (is_idx) {
         const int warp = d >> 5;
@@ -5273,7 +5336,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv_idx_k_fp8(
                 const int g = pos >> 2;
                 if (d < 32) {
                     double sd, cd;
-                    sincos(static_cast<double>(g * 4) * inv_freq, &sd, &cd);
+                    sincos(static_cast<double>(g * 4 + rope_delta) * inv_freq, &sd, &cd);
                     const float s = static_cast<float>(sd);
                     const float c = static_cast<float>(cd);
                     const float x0 = rot_buf[d];
@@ -5297,7 +5360,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv_idx_k_fp8(
     float rope_c = 1.0f;
     if (d < 32) {
         double sd, cd;
-        sincos(static_cast<double>(pos) * inv_freq, &sd, &cd);
+        sincos(static_cast<double>(pos + rope_delta) * inv_freq, &sd, &cd);
         rope_s = static_cast<float>(sd);
         rope_c = static_cast<float>(cd);
     }
@@ -5371,7 +5434,8 @@ extern "C" __global__ void qwen4_qsa_indexer_prep_q_update_k(
     const __nv_bfloat16* idx_qk, const __nv_bfloat16* __restrict__ q_ln_w,
     const __nv_bfloat16* __restrict__ k_ln_w, __nv_bfloat16* __restrict__ q_idx_out,
     __nv_bfloat16* idx_tail, __nv_bfloat16* __restrict__ k_comp_cache,
-    const int32_t* start_pos_ptr, int rows, float eps, float rope_theta) {
+    const int32_t* start_pos_ptr, const int32_t* rope_delta_ptr, int rows, float eps,
+    float rope_theta) {
     constexpr int kDim = 128;
     const int bid = blockIdx.x;
     const int d = threadIdx.x;
@@ -5388,6 +5452,7 @@ extern "C" __global__ void qwen4_qsa_indexer_prep_q_update_k(
     __shared__ float smem[4];
     __shared__ float rot_buf[64];
     const int start_pos = start_pos_ptr[0];
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
     const int warp = d >> 5;
     const int lane = d & 31;
 
@@ -5405,7 +5470,7 @@ extern "C" __global__ void qwen4_qsa_indexer_prep_q_update_k(
         __syncthreads();
         if (d < 32) {
             double sd, cd;
-            sincos(static_cast<double>(pos) * inv_freq, &sd, &cd);
+            sincos(static_cast<double>(pos + rope_delta) * inv_freq, &sd, &cd);
             const float rope_s = static_cast<float>(sd);
             const float rope_c = static_cast<float>(cd);
             const float x0 = rot_buf[d];
@@ -5438,7 +5503,7 @@ extern "C" __global__ void qwen4_qsa_indexer_prep_q_update_k(
                 const int g = pos >> 2;
                 if (d < 32) {
                     double sd, cd;
-                    sincos(static_cast<double>(g * 4) * inv_freq, &sd, &cd);
+                    sincos(static_cast<double>(g * 4 + rope_delta) * inv_freq, &sd, &cd);
                     const float s = static_cast<float>(sd);
                     const float c = static_cast<float>(cd);
                     const float x0 = rot_buf[d];
@@ -5465,8 +5530,10 @@ extern "C" __global__ void qwen4_qsa_prep_kv_fp8_prefill(
     const __nv_bfloat16* __restrict__ k_norm_w, __nv_bfloat16* __restrict__ q_out,
     __nv_bfloat16* __restrict__ gate_out, uint8_t* __restrict__ k_q_cache,
     __nv_bfloat16* __restrict__ k_s_cache, uint8_t* __restrict__ v_q_cache,
-    __nv_bfloat16* __restrict__ v_s_cache, const int32_t* __restrict__ start_pos_ptr, int rows,
-    int num_q_heads, int num_kv_heads, float eps, float rope_theta) {
+    __nv_bfloat16* __restrict__ v_s_cache, const int32_t* __restrict__ start_pos_ptr,
+    const int32_t* rope_delta_ptr, const int32_t* mrope_t, const int32_t* mrope_h,
+    const int32_t* mrope_w, int rows, int num_q_heads, int num_kv_heads, float eps,
+    float rope_theta) {
     constexpr int kHeadDim = 256;
     const int r = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -5475,6 +5542,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv_fp8_prefill(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int pos = start_pos_ptr[0] + r;
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
 
     __shared__ float s_sin[32];
     __shared__ float s_cos[32];
@@ -5486,10 +5554,13 @@ extern "C" __global__ void qwen4_qsa_prep_kv_fp8_prefill(
     } else if (warp == 1) {
         s_kw[lane] = reinterpret_cast<const uint4*>(k_norm_w)[lane];
     } else if (warp == 2) {
+        const int rpos = (mrope_t != nullptr)
+                             ? mrope_pair_pos(lane, mrope_t[r], mrope_h[r], mrope_w[r])
+                             : (pos + rope_delta);
         const double inv_freq =
             pow(static_cast<double>(rope_theta), -static_cast<double>(2 * lane) / 64.0);
         double sd, cd;
-        sincos(static_cast<double>(pos) * inv_freq, &sd, &cd);
+        sincos(static_cast<double>(rpos) * inv_freq, &sd, &cd);
         s_sin[lane] = static_cast<float>(sd);
         s_cos[lane] = static_cast<float>(cd);
     }
@@ -5626,8 +5697,10 @@ extern "C" __global__ void qwen4_qsa_prep_kv_nvfp4_prefill(
     const __nv_bfloat16* __restrict__ k_norm_w, __nv_bfloat16* __restrict__ q_out,
     __nv_bfloat16* __restrict__ gate_out, uint8_t* __restrict__ k_q_cache,
     __nv_bfloat16* __restrict__ k_s_cache, uint8_t* __restrict__ v_q_cache,
-    __nv_bfloat16* __restrict__ v_s_cache, const int32_t* __restrict__ start_pos_ptr, int rows,
-    int num_q_heads, int num_kv_heads, float eps, float rope_theta) {
+    __nv_bfloat16* __restrict__ v_s_cache, const int32_t* __restrict__ start_pos_ptr,
+    const int32_t* rope_delta_ptr, const int32_t* mrope_t, const int32_t* mrope_h,
+    const int32_t* mrope_w, int rows, int num_q_heads, int num_kv_heads, float eps,
+    float rope_theta) {
     constexpr int kHeadDim = 256;
     constexpr int kPackedDim = kHeadDim / 2;
     const int r = static_cast<int>(blockIdx.x);
@@ -5637,6 +5710,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv_nvfp4_prefill(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int pos = start_pos_ptr[0] + r;
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
 
     __shared__ float s_sin[32];
     __shared__ float s_cos[32];
@@ -5648,10 +5722,13 @@ extern "C" __global__ void qwen4_qsa_prep_kv_nvfp4_prefill(
     } else if (warp == 1) {
         s_kw[lane] = reinterpret_cast<const uint4*>(k_norm_w)[lane];
     } else if (warp == 2) {
+        const int rpos = (mrope_t != nullptr)
+                             ? mrope_pair_pos(lane, mrope_t[r], mrope_h[r], mrope_w[r])
+                             : (pos + rope_delta);
         const double inv_freq =
             pow(static_cast<double>(rope_theta), -static_cast<double>(2 * lane) / 64.0);
         double sd, cd;
-        sincos(static_cast<double>(pos) * inv_freq, &sd, &cd);
+        sincos(static_cast<double>(rpos) * inv_freq, &sd, &cd);
         s_sin[lane] = static_cast<float>(sd);
         s_cos[lane] = static_cast<float>(cd);
     }
@@ -5771,8 +5848,8 @@ extern "C" __global__ void qwen4_qsa_prep_kv_nvfp4_prefill(
 // Grid: rows * 4, Block: 128.
 extern "C" __global__ void qwen4_qsa_indexer_prep_q(
     const __nv_bfloat16* idx_qk, const __nv_bfloat16* __restrict__ q_ln_w,
-    __nv_bfloat16* __restrict__ q_idx_out, const int32_t* start_pos_ptr, int rows,
-    float eps, float rope_theta) {
+    __nv_bfloat16* __restrict__ q_idx_out, const int32_t* start_pos_ptr,
+    const int32_t* rope_delta_ptr, int rows, float eps, float rope_theta) {
     constexpr int kDim = 128;
     const int rh = blockIdx.x;
     const int d = threadIdx.x;
@@ -5781,7 +5858,8 @@ extern "C" __global__ void qwen4_qsa_indexer_prep_q(
     pdl_trigger();
     const int r = rh >> 2;
     const int h = rh & 3;
-    const int pos = start_pos_ptr[0] + r;
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
+    const int pos = start_pos_ptr[0] + r + rope_delta;
 
     __shared__ float smem[4];
     __shared__ float rot_buf[64];
@@ -5806,8 +5884,9 @@ extern "C" __global__ void qwen4_qsa_indexer_prep_q(
 // Grid: (rows, 1, 1), Block: 128.
 extern "C" __global__ void qwen4_qsa_indexer_prep_q_prefill(
     const __nv_bfloat16* __restrict__ idx_qk, const __nv_bfloat16* __restrict__ q_ln_w,
-    __nv_bfloat16* __restrict__ q_idx_out, const int32_t* __restrict__ start_pos_ptr, int rows,
-    float eps, float rope_theta) {
+    __nv_bfloat16* __restrict__ q_idx_out, const int32_t* __restrict__ start_pos_ptr,
+    const int32_t* rope_delta_ptr, const int32_t* mrope_t, const int32_t* mrope_h,
+    const int32_t* mrope_w, int rows, float eps, float rope_theta) {
     constexpr int kDim = 128;
     const int r = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -5815,6 +5894,7 @@ extern "C" __global__ void qwen4_qsa_indexer_prep_q_prefill(
     const int warp = tid >> 5;  // 0..3 = indexer head h
     const int lane = tid & 31;  // 0..31 -> 4 dims/lane = 128 dims
     const int pos = start_pos_ptr[0] + r;
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
 
     __shared__ float s_sin[32];
     __shared__ float s_cos[32];
@@ -5822,10 +5902,13 @@ extern "C" __global__ void qwen4_qsa_indexer_prep_q_prefill(
     if (warp == 0) {
         s_w[lane] = reinterpret_cast<const uint2*>(q_ln_w)[lane];
     } else if (warp == 1) {
+        const int rpos = (mrope_t != nullptr)
+                             ? mrope_pair_pos(lane, mrope_t[r], mrope_h[r], mrope_w[r])
+                             : (pos + rope_delta);
         const double inv_freq =
             pow(static_cast<double>(rope_theta), -static_cast<double>(2 * lane) / 64.0);
         double sd, cd;
-        sincos(static_cast<double>(pos) * inv_freq, &sd, &cd);
+        sincos(static_cast<double>(rpos) * inv_freq, &sd, &cd);
         s_sin[lane] = static_cast<float>(sd);
         s_cos[lane] = static_cast<float>(cd);
     }
@@ -5873,7 +5956,8 @@ extern "C" __global__ void qwen4_qsa_indexer_prep_q_prefill(
 extern "C" __global__ void qwen4_qsa_indexer_update_k(
     const __nv_bfloat16* idx_qk, const __nv_bfloat16* __restrict__ k_ln_w,
     __nv_bfloat16* idx_tail, __nv_bfloat16* __restrict__ k_comp_cache,
-    const int32_t* start_pos_ptr, int rows, float eps, float rope_theta) {
+    const int32_t* start_pos_ptr, const int32_t* rope_delta_ptr, int rows, float eps,
+    float rope_theta) {
     constexpr int kDim = 128;
     const int d = threadIdx.x;
     if (d >= kDim) return;
@@ -5886,6 +5970,7 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k(
     __shared__ float smem[4];
     __shared__ float rot_buf[64];
     const int start_pos = start_pos_ptr[0];
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
     const int warp = d >> 5;
     const int lane = d & 31;
 
@@ -5910,7 +5995,7 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k(
             const int g = pos >> 2;
             if (d < 32) {
                 double sd, cd;
-                sincos(static_cast<double>(g * 4) * inv_freq, &sd, &cd);
+                sincos(static_cast<double>(g * 4 + rope_delta) * inv_freq, &sd, &cd);
                 const float s = static_cast<float>(sd);
                 const float c = static_cast<float>(cd);
                 const float x0 = rot_buf[d];
@@ -5933,12 +6018,15 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k(
 extern "C" __global__ void qwen4_qsa_indexer_update_k_groups(
     const __nv_bfloat16* __restrict__ idx_qk, const __nv_bfloat16* __restrict__ k_ln_w,
     const __nv_bfloat16* __restrict__ idx_tail, __nv_bfloat16* __restrict__ k_comp_cache,
-    const int32_t* __restrict__ start_pos_ptr, int rows, float eps, float rope_theta) {
+    const int32_t* __restrict__ start_pos_ptr, const int32_t* rope_delta_ptr,
+    const int32_t* mrope_t, const int32_t* mrope_h, const int32_t* mrope_w, int mrope_base,
+    int rows, float eps, float rope_theta) {
     constexpr int kDim = 128;
     const int d = threadIdx.x;
     if (d >= kDim) return;
 
     const int start_pos = start_pos_ptr[0];
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
     const int g_start = start_pos >> 2;
     const int g_end = (start_pos + rows) >> 2;
     const int g = g_start + static_cast<int>(blockIdx.x);
@@ -5967,7 +6055,13 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_groups(
     const float kn = bf16_to_f32(f32_to_bf16(km * inv_rms * (1.0f + bf16_to_f32(k_ln_w[d]))));
     if (d < 64) rot_buf[d] = kn;
     __syncthreads();
-    apply_partial_rope_64(rot_buf, g * 4, rope_theta);
+    const int g_pos = g * 4;
+    if (mrope_t != nullptr && g_pos >= mrope_base) {
+        const int mi = g_pos - mrope_base;
+        apply_partial_mrope_64(rot_buf, mrope_t[mi], mrope_h[mi], mrope_w[mi], rope_theta);
+    } else {
+        apply_partial_rope_64(rot_buf, g_pos + rope_delta, rope_theta);
+    }
     __syncthreads();
     k_comp_cache[static_cast<uint64_t>(g) * kDim + d] = f32_to_bf16(d < 64 ? rot_buf[d] : kn);
 }
@@ -16027,8 +16121,8 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_verify(
     const __nv_bfloat16* __restrict__ idx_qk, const __nv_bfloat16* __restrict__ k_ln_w,
     const __nv_bfloat16* __restrict__ idx_tail_in, __nv_bfloat16* __restrict__ idx_tail_hist,
     __nv_bfloat16* __restrict__ k_comp_cache, __nv_bfloat16* __restrict__ leaf_k_comp_out,
-    const int32_t* __restrict__ start_pos_ptr, const int32_t* branch_parent_ptr, int rows,
-    float eps, float rope_theta) {
+    const int32_t* __restrict__ start_pos_ptr, const int32_t* branch_parent_ptr,
+    const int32_t* rope_delta_ptr, int rows, float eps, float rope_theta) {
     constexpr int kDim = 128;
     const int d = threadIdx.x;
     if (d >= kDim) return;
@@ -16036,6 +16130,7 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_verify(
     __shared__ float smem[4];
     __shared__ float rot_buf[64];
     const int start_pos = start_pos_ptr[0];
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
     const int bp = (branch_parent_ptr != nullptr) ? branch_parent_ptr[0] : (rows - 2);
     const bool has_branch = (bp >= 0 && bp < rows - 2);
     const int warp = d >> 5;
@@ -16073,7 +16168,7 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_verify(
             if (d < 64) rot_buf[d] = kn;
             __syncthreads();
             const int g = pos >> 2;
-            apply_partial_rope_64(rot_buf, g * 4, rope_theta);
+            apply_partial_rope_64(rot_buf, g * 4 + rope_delta, rope_theta);
             __syncthreads();
             const __nv_bfloat16 out_k = f32_to_bf16(d < 64 ? rot_buf[d] : kn);
             if (is_leaf) {
@@ -17613,8 +17708,9 @@ extern "C" __global__ void qwen4_dflash2_rope_store_256(
     __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v, const __nv_bfloat16* __restrict__ q_norm,
     const __nv_bfloat16* __restrict__ k_norm, __nv_bfloat16* __restrict__ k_ring,
-    __nv_bfloat16* __restrict__ v_ring, const int32_t* __restrict__ start_pos_ptr, int rows,
-    int q_heads, int kv_heads, int ring_slots, float eps, float rope_theta) {
+    __nv_bfloat16* __restrict__ v_ring, const int32_t* __restrict__ start_pos_ptr,
+    const int32_t* rope_delta_ptr, int rows, int q_heads, int kv_heads, int ring_slots, float eps,
+    float rope_theta) {
     constexpr int kHeadDim = 256;
     const int r = blockIdx.x;
     const int bh = blockIdx.y;
@@ -17624,6 +17720,7 @@ extern "C" __global__ void qwen4_dflash2_rope_store_256(
     __shared__ float s_red[8];
     __shared__ float s_x[kHeadDim];
     const int pos = start_pos_ptr[0] + r;
+    const int rope_pos = pos + ((rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0);
     const int active_q = (q != nullptr) ? q_heads : 0;
 
     if (bh < active_q) {
@@ -17633,7 +17730,7 @@ extern "C" __global__ void qwen4_dflash2_rope_store_256(
             rsqrtf(block_sum_256(xv * xv, s_red) / static_cast<float>(kHeadDim) + eps);
         s_x[d] = xv * inv * (1.0f + bf16_to_f32(q_norm[d]));
         __syncthreads();
-        apply_partial_rope_64(s_x, pos, rope_theta);
+        apply_partial_rope_64(s_x, rope_pos, rope_theta);
         __syncthreads();
         q_head[d] = f32_to_bf16(s_x[d]);
         return;
@@ -17649,7 +17746,7 @@ extern "C" __global__ void qwen4_dflash2_rope_store_256(
     const float inv = rsqrtf(block_sum_256(xv * xv, s_red) / static_cast<float>(kHeadDim) + eps);
     s_x[d] = xv * inv * (1.0f + bf16_to_f32(k_norm[d]));
     __syncthreads();
-    apply_partial_rope_64(s_x, pos, rope_theta);
+    apply_partial_rope_64(s_x, rope_pos, rope_theta);
     __syncthreads();
     k_ring[ring_off + d] = f32_to_bf16(s_x[d]);
     v_ring[ring_off + d] = v[in_off + d];
@@ -18231,19 +18328,18 @@ extern "C" __global__ void qwen4_qsa_prep_kv_batch(
     const __nv_bfloat16* k_norm_w, __nv_bfloat16* __restrict__ q_out,
     __nv_bfloat16* __restrict__ gate_out, const uint64_t* k_ptrs,
     const uint64_t* v_ptrs, const int32_t* slot_ids,
-    const int32_t* positions, int batch, int num_q_heads, int num_kv_heads, float eps,
-    float rope_theta) {
+    const int32_t* positions, const int32_t* rope_deltas, int batch, int num_q_heads,
+    int num_kv_heads, float eps, float rope_theta) {
     constexpr int kHeadDim = 256;
     const int r = static_cast<int>(blockIdx.x);
     const int bh = static_cast<int>(blockIdx.y);
     const int d = static_cast<int>(threadIdx.x);
     if (r >= batch || d >= kHeadDim) return;
 
-    pdl_wait();
-    pdl_trigger();
     __shared__ float smem[8];
     __shared__ float rot_buf[64];
     const int pos = positions[r];
+    const int rope_pos = pos + ((rope_deltas != nullptr) ? rope_deltas[r] : 0);
 
     if (bh < num_q_heads) {
         const uint64_t in_base = (static_cast<uint64_t>(r) * num_q_heads + bh) * (2 * kHeadDim);
@@ -18256,7 +18352,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv_batch(
         const float qn = bf16_to_f32(f32_to_bf16(qv * inv_rms * (1.0f + bf16_to_f32(q_norm_w[d]))));
         if (d < 64) rot_buf[d] = qn;
         __syncthreads();
-        apply_partial_rope_64(rot_buf, pos, rope_theta);
+        apply_partial_rope_64(rot_buf, rope_pos, rope_theta);
         __syncthreads();
         q_out[out_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : qn);
     } else {
@@ -18275,7 +18371,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv_batch(
         const float kn = bf16_to_f32(f32_to_bf16(kv * inv_rms * (1.0f + bf16_to_f32(k_norm_w[d]))));
         if (d < 64) rot_buf[d] = kn;
         __syncthreads();
-        apply_partial_rope_64(rot_buf, pos, rope_theta);
+        apply_partial_rope_64(rot_buf, rope_pos, rope_theta);
         __syncthreads();
         k_cache[cache_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : kn);
     }
@@ -18290,8 +18386,8 @@ extern "C" __global__ void qwen4_qsa_prep_kv_fp8_batch(
     __nv_bfloat16* __restrict__ gate_out, const uint64_t* k_q_ptrs,
     const uint64_t* k_s_ptrs, const uint64_t* v_q_ptrs,
     const uint64_t* v_s_ptrs, const int32_t* slot_ids,
-    const int32_t* positions, int batch, int num_q_heads, int num_kv_heads, float eps,
-    float rope_theta) {
+    const int32_t* positions, const int32_t* rope_deltas, int batch, int num_q_heads,
+    int num_kv_heads, float eps, float rope_theta) {
     constexpr int kHeadDim = 256;
     const int r = static_cast<int>(blockIdx.x);
     const int bh = static_cast<int>(blockIdx.y);
@@ -18303,6 +18399,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv_fp8_batch(
     __shared__ float smem[8];
     __shared__ float rot_buf[64];
     const int pos = positions[r];
+    const int rope_pos = pos + ((rope_deltas != nullptr) ? rope_deltas[r] : 0);
 
     if (bh < num_q_heads) {
         const uint64_t in_base = (static_cast<uint64_t>(r) * num_q_heads + bh) * (2 * kHeadDim);
@@ -18315,7 +18412,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv_fp8_batch(
         const float qn = bf16_to_f32(f32_to_bf16(qv * inv_rms * (1.0f + bf16_to_f32(q_norm_w[d]))));
         if (d < 64) rot_buf[d] = qn;
         __syncthreads();
-        apply_partial_rope_64(rot_buf, pos, rope_theta);
+        apply_partial_rope_64(rot_buf, rope_pos, rope_theta);
         __syncthreads();
         q_out[out_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : qn);
     } else {
@@ -18346,7 +18443,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv_fp8_batch(
         const float kn = bf16_to_f32(f32_to_bf16(kv * inv_rms * (1.0f + bf16_to_f32(k_norm_w[d]))));
         if (d < 64) rot_buf[d] = kn;
         __syncthreads();
-        apply_partial_rope_64(rot_buf, pos, rope_theta);
+        apply_partial_rope_64(rot_buf, rope_pos, rope_theta);
         __syncthreads();
         const float kf = d < 64 ? rot_buf[d] : kn;
         const float k_amax = warp_max(fabsf(kf));
@@ -18368,8 +18465,8 @@ extern "C" __global__ void qwen4_qsa_prep_kv_nvfp4_batch(
     __nv_bfloat16* __restrict__ gate_out, const uint64_t* k_q_ptrs,
     const uint64_t* k_s_ptrs, const uint64_t* v_q_ptrs,
     const uint64_t* v_s_ptrs, const int32_t* slot_ids,
-    const int32_t* positions, int batch, int num_q_heads, int num_kv_heads, float eps,
-    float rope_theta) {
+    const int32_t* positions, const int32_t* rope_deltas, int batch, int num_q_heads,
+    int num_kv_heads, float eps, float rope_theta) {
     constexpr int kHeadDim = 256;
     constexpr int kPackedDim = kHeadDim / 2;
     const int r = static_cast<int>(blockIdx.x);
@@ -18388,11 +18485,12 @@ extern "C" __global__ void qwen4_qsa_prep_kv_nvfp4_batch(
     __shared__ float smem[8];
     __shared__ float rot_buf[64];
     const int pos = positions[r];
+    const int rope_pos = pos + ((rope_deltas != nullptr) ? rope_deltas[r] : 0);
     float rope_s = 0.0f;
     float rope_c = 1.0f;
     if (d < 32) {
         double sd, cd;
-        sincos(static_cast<double>(pos) * inv_freq, &sd, &cd);
+        sincos(static_cast<double>(rope_pos) * inv_freq, &sd, &cd);
         rope_s = static_cast<float>(sd);
         rope_c = static_cast<float>(cd);
     }
@@ -18470,8 +18568,8 @@ extern "C" __global__ void qwen4_qsa_prep_kv_nvfp4_batch(
 // Grid: batch * 4, Block: 128.
 extern "C" __global__ void qwen4_qsa_indexer_prep_q_batch(
     const __nv_bfloat16* idx_qk, const __nv_bfloat16* __restrict__ q_ln_w,
-    __nv_bfloat16* __restrict__ q_idx_out, const int32_t* __restrict__ positions, int batch,
-    float eps, float rope_theta) {
+    __nv_bfloat16* __restrict__ q_idx_out, const int32_t* __restrict__ positions,
+    const int32_t* rope_deltas, int batch, float eps, float rope_theta) {
     constexpr int kDim = 128;
     const int rh = static_cast<int>(blockIdx.x);
     const int d = static_cast<int>(threadIdx.x);
@@ -18480,7 +18578,7 @@ extern "C" __global__ void qwen4_qsa_indexer_prep_q_batch(
     pdl_trigger();
     const int r = rh >> 2;
     const int h = rh & 3;
-    const int pos = positions[r];
+    const int pos = positions[r] + ((rope_deltas != nullptr) ? rope_deltas[r] : 0);
 
     __shared__ float smem[4];
     __shared__ float rot_buf[64];
@@ -18504,8 +18602,8 @@ extern "C" __global__ void qwen4_qsa_indexer_prep_q_batch(
 extern "C" __global__ void qwen4_qsa_indexer_update_k_batch(
     const __nv_bfloat16* idx_qk, const __nv_bfloat16* __restrict__ k_ln_w,
     const uint64_t* __restrict__ tail_ptrs, const uint64_t* __restrict__ k_comp_ptrs,
-    const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ positions, int batch,
-    float eps, float rope_theta) {
+    const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ positions,
+    const int32_t* rope_deltas, int batch, float eps, float rope_theta) {
     constexpr int kDim = 128;
     const int r = static_cast<int>(blockIdx.x);
     const int d = static_cast<int>(threadIdx.x);
@@ -18517,6 +18615,7 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_batch(
     __shared__ float rot_buf[64];
     const int slot = slot_ids[r];
     const int pos = positions[r];
+    const int rope_delta = (rope_deltas != nullptr) ? rope_deltas[r] : 0;
     __nv_bfloat16* idx_tail = reinterpret_cast<__nv_bfloat16*>(tail_ptrs[slot]);
     __nv_bfloat16* k_comp_cache = reinterpret_cast<__nv_bfloat16*>(k_comp_ptrs[slot]);
 
@@ -18538,7 +18637,7 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_batch(
         if (d < 64) rot_buf[d] = kn;
         __syncthreads();
         const int g = pos >> 2;
-        apply_partial_rope_64(rot_buf, g * 4, rope_theta);
+        apply_partial_rope_64(rot_buf, g * 4 + rope_delta, rope_theta);
         __syncthreads();
         k_comp_cache[static_cast<uint64_t>(g) * kDim + d] = f32_to_bf16(d < 64 ? rot_buf[d] : kn);
     }
@@ -23120,7 +23219,8 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_batch_verify(
     const __nv_bfloat16* idx_qk, const __nv_bfloat16* __restrict__ k_ln_w,
     const uint64_t* __restrict__ tail_ptrs, const uint64_t* __restrict__ k_comp_ptrs,
     const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ base_positions,
-    __nv_bfloat16* __restrict__ idx_k_hist, int batch, int w, float eps, float rope_theta) {
+    const int32_t* rope_deltas, __nv_bfloat16* __restrict__ idx_k_hist, int batch, int w, float eps,
+    float rope_theta) {
     constexpr int kDim = 128;
     const int b = static_cast<int>(blockIdx.x);
     const int d = static_cast<int>(threadIdx.x);
@@ -23133,6 +23233,7 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_batch_verify(
     __shared__ __nv_bfloat16 s_tail[4][kDim];
     const int slot = slot_ids[b];
     const int base_pos = base_positions[b];
+    const int rope_delta = (rope_deltas != nullptr) ? rope_deltas[b] : 0;
     const __nv_bfloat16* idx_tail = reinterpret_cast<const __nv_bfloat16*>(tail_ptrs[slot]);
     __nv_bfloat16* k_comp_cache = reinterpret_cast<__nv_bfloat16*>(k_comp_ptrs[slot]);
 
@@ -23163,7 +23264,7 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_batch_verify(
             if (d < 64) rot_buf[d] = kn;
             __syncthreads();
             const int g = pos >> 2;
-            apply_partial_rope_64(rot_buf, g * 4, rope_theta);
+            apply_partial_rope_64(rot_buf, g * 4 + rope_delta, rope_theta);
             __syncthreads();
             k_comp_cache[static_cast<uint64_t>(g) * kDim + d] =
                 f32_to_bf16(d < 64 ? rot_buf[d] : kn);
@@ -23202,8 +23303,8 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_ragged_batch(
     const __nv_bfloat16* idx_qk, const __nv_bfloat16* __restrict__ k_ln_w,
     const uint64_t* __restrict__ tail_ptrs, const uint64_t* __restrict__ k_comp_ptrs,
     const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ base_positions,
-    const int32_t* __restrict__ row_starts, const int32_t* __restrict__ row_counts, int batch,
-    float eps, float rope_theta) {
+    const int32_t* rope_deltas, const int32_t* __restrict__ row_starts,
+    const int32_t* __restrict__ row_counts, int batch, float eps, float rope_theta) {
     constexpr int kDim = 128;
     const int b = static_cast<int>(blockIdx.x);
     const int d = static_cast<int>(threadIdx.x);
@@ -23215,6 +23316,7 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_ragged_batch(
     __shared__ float rot_buf[64];
     const int slot = slot_ids[b];
     const int base_pos = base_positions[b];
+    const int rope_delta = (rope_deltas != nullptr) ? rope_deltas[b] : 0;
     const int r0 = row_starts[b];
     const int cnt = row_counts[b];
     __nv_bfloat16* idx_tail = reinterpret_cast<__nv_bfloat16*>(tail_ptrs[slot]);
@@ -23242,7 +23344,7 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_ragged_batch(
             if (d < 64) rot_buf[d] = kn;
             __syncthreads();
             const int g = pos >> 2;
-            apply_partial_rope_64(rot_buf, g * 4, rope_theta);
+            apply_partial_rope_64(rot_buf, g * 4 + rope_delta, rope_theta);
             __syncthreads();
             k_comp_cache[static_cast<uint64_t>(g) * kDim + d] =
                 f32_to_bf16(d < 64 ? rot_buf[d] : kn);

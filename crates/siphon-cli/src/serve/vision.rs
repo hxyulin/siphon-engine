@@ -20,11 +20,11 @@ use base64::{
     Engine as _, alphabet,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
 };
-use image::{ImageFormat, ImageReader};
+use image::{AnimationDecoder as _, ImageFormat, ImageReader, codecs::gif::GifDecoder};
 use serde_json::Value;
 use siphon::{
     memory,
-    vision::{self, PreparedImage, VisionConfig},
+    vision::{self, PreparedImage, Qwen4VisionProcessor, VisionConfig},
 };
 
 use crate::serve::invalid::InvalidRequest;
@@ -52,12 +52,24 @@ const BASE64: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
-/// What the server needs from image preprocessing: the checkpoint's, or a stand-in in
-/// tests.
+/// One prepared video temporal frame: `(prepared_patches, prompt_token_ids, first_placeholder_offset)`.
+pub type PreparedVideoFrame = (PreparedImage, Vec<u32>, usize);
+
+/// What the server needs from image (and optional video) preprocessing: the checkpoint's,
+/// or a stand-in in tests.
 pub trait Preprocess: Send + Sync {
     fn prepare(&self, bytes: &[u8]) -> anyhow::Result<PreparedImage>;
     /// The ids one image takes in a prompt, markers included.
     fn prompt_tokens(&self, image: &PreparedImage) -> Vec<u32>;
+    /// Preprocesses video frames into temporal frame pairs.
+    /// Returns `Ok(None)` for models that do not support video inputs.
+    fn prepare_video(
+        &self,
+        _frames: &[Vec<u8>],
+        _max_pixels_per_frame: usize,
+    ) -> anyhow::Result<Option<Vec<PreparedVideoFrame>>> {
+        Ok(None)
+    }
 }
 
 impl Preprocess for VisionConfig {
@@ -67,6 +79,32 @@ impl Preprocess for VisionConfig {
 
     fn prompt_tokens(&self, image: &PreparedImage) -> Vec<u32> {
         vision::prompt_tokens(self, image)
+    }
+}
+
+impl Preprocess for Qwen4VisionProcessor {
+    fn prepare(&self, bytes: &[u8]) -> anyhow::Result<PreparedImage> {
+        self.prepare_image(bytes)
+    }
+
+    fn prompt_tokens(&self, image: &PreparedImage) -> Vec<u32> {
+        Self::prompt_tokens(self, image)
+    }
+
+    fn prepare_video(
+        &self,
+        frames: &[Vec<u8>],
+        max_pixels_per_frame: usize,
+    ) -> anyhow::Result<Option<Vec<PreparedVideoFrame>>> {
+        let prepared = self.prepare_video_frames(frames, max_pixels_per_frame)?;
+        let out = prepared
+            .into_iter()
+            .map(|frame| {
+                let ids = self.video_frame_tokens(&frame);
+                (frame, ids, 1)
+            })
+            .collect();
+        Ok(Some(out))
     }
 }
 
@@ -258,6 +296,60 @@ impl<'a> Collector<'a> {
         });
         Ok(ids)
     }
+
+    /// The ids of a video content part (frame list or animated GIF) whose ids start at prompt
+    /// position `at`, emitting `<{t:.1} seconds>` timestamps before each temporal frame pair.
+    pub fn video(
+        &mut self,
+        part: &Value,
+        at: usize,
+        encode_text: &impl Fn(&str, &mut Vec<u32>),
+    ) -> Result<Vec<u32>, InvalidRequest> {
+        let Some(vision) = self.vision else {
+            return Err(InvalidRequest::new(
+                "video input is off on this server; start it with --vision to accept images and video",
+            ));
+        };
+        let (frames, fps) = video_frames(part)?;
+        if frames.is_empty() {
+            return Err(InvalidRequest::new("video contains no frames"));
+        }
+        let max_pairs = vision.max_images.saturating_sub(self.images.len());
+        let expected_pairs = frames.len().div_ceil(2);
+        if expected_pairs > max_pairs {
+            return Err(InvalidRequest::new(format!(
+                "the request's video produces {expected_pairs} temporal frame pairs, exceeding the \
+                 remaining image/frame limit of {max_pairs}; --max-images sets the limit"
+            )));
+        }
+        // Cap per-frame pixels so a multi-frame clip stays well within context and VRAM limits.
+        let per_frame_max = (vision.max_pixels / expected_pairs.max(1)).clamp(65_536, 262_144);
+        let prepared = vision
+            .preprocess
+            .prepare_video(&frames, per_frame_max)
+            .map_err(|e| InvalidRequest::new(format!("the video frames could not be read: {e:#}")))?
+            .ok_or_else(|| {
+                InvalidRequest::new(
+                    "video input is not supported by this model architecture; send images instead",
+                )
+            })?;
+        let mut ids = Vec::new();
+        for (idx, (frame, frame_ids, first)) in prepared.into_iter().enumerate() {
+            let t_sec = if fps > 0.0 {
+                (idx as f64 * 2.0 + 1.0) / fps
+            } else {
+                idx as f64
+            };
+            encode_text(&format!("<{t_sec:.1} seconds>"), &mut ids);
+            let offset = at + ids.len() + first;
+            ids.extend_from_slice(&frame_ids);
+            self.images.push(PromptImage {
+                offset,
+                image: frame,
+            });
+        }
+        Ok(ids)
+    }
 }
 
 /// A prompt's images, shared by the jobs of its choices.
@@ -357,6 +449,118 @@ fn decode(data: &str) -> Result<Vec<u8>, InvalidRequest> {
     BASE64
         .decode(data)
         .map_err(|e| InvalidRequest::new(format!("the image's base64 does not decode: {e}")))
+}
+
+/// Extracts video frame bytes and effective FPS from a `video`, `video_url`, or `input_video` part.
+///
+/// Accepts:
+/// - `{"type": "video", "frames": ["data:image/...", ...], "fps": 2.0}`
+/// - `{"type": "video", "video": ["data:image/...", ...], "fps": 2.0}`
+/// - `{"type": "video_url", "video_url": {"url": "data:image/gif;base64,..."}}` (animated GIF)
+fn video_frames(part: &Value) -> Result<(Vec<Vec<u8>>, f64), InvalidRequest> {
+    let fps = part
+        .get("fps")
+        .or_else(|| part.get("video_url").and_then(|v| v.get("fps")))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(2.0);
+
+    // 1. Frame list in `frames` or `video` (or `video_url.frames`).
+    let frame_list = part
+        .get("frames")
+        .and_then(Value::as_array)
+        .or_else(|| part.get("video").and_then(Value::as_array))
+        .or_else(|| {
+            part.get("video_url")
+                .and_then(|v| v.get("frames"))
+                .and_then(Value::as_array)
+        });
+    if let Some(list) = frame_list {
+        let mut out = Vec::with_capacity(list.len());
+        for (idx, item) in list.iter().enumerate() {
+            let bytes = match item {
+                Value::String(url) => data_url(url),
+                Value::Object(_) => image_bytes(item),
+                other => Err(InvalidRequest::expected(
+                    "frames[]",
+                    "a data:image/...;base64,... string or image object",
+                    other,
+                )),
+            }
+            .map_err(|e| e.within(format_args!("frames[{idx}]")))?;
+            let _ = image_size(&bytes).map_err(|e| e.within(format_args!("frames[{idx}]")))?;
+            out.push(bytes);
+        }
+        return Ok((out, fps));
+    }
+
+    // 2. Animated GIF via `video_url` / `video` / `url` data URL.
+    let url = ["video_url", "video", "url"]
+        .iter()
+        .find_map(|key| part.get(*key))
+        .map(|v| match v {
+            Value::Object(o) => o.get("url").unwrap_or(&Value::Null),
+            other => other,
+        })
+        .and_then(Value::as_str);
+    if let Some(url) = url {
+        if let Some(rest) = url.strip_prefix("data:") {
+            let (header, data) = rest
+                .split_once(',')
+                .ok_or_else(|| InvalidRequest::new("the video's data: URL has no comma"))?;
+            let Some(media_type) = header.strip_suffix(";base64") else {
+                return Err(InvalidRequest::new("the video's data: URL must be base64"));
+            };
+            if media_type == "image/gif" {
+                let bytes = decode(data)?;
+                let _ = image_size(&bytes)?;
+                let decoder = GifDecoder::new(Cursor::new(&bytes))
+                    .map_err(|e| InvalidRequest::new(format!("GIF could not be decoded: {e}")))?;
+                let frames_raw = decoder.into_frames().collect_frames().map_err(|e| {
+                    InvalidRequest::new(format!("GIF frames could not be read: {e}"))
+                })?;
+                let mut total_ms = 0.0f64;
+                let mut encoded_frames = Vec::with_capacity(frames_raw.len());
+                for frame in frames_raw {
+                    let (num, den) = frame.delay().numer_denom_ms();
+                    let ms = if den > 0 && num > 0 {
+                        f64::from(num) / f64::from(den)
+                    } else {
+                        100.0
+                    };
+                    total_ms += ms;
+                    let mut png_buf = Vec::new();
+                    image::DynamicImage::ImageRgba8(frame.into_buffer())
+                        .write_to(&mut Cursor::new(&mut png_buf), ImageFormat::Png)
+                        .map_err(|e| {
+                            InvalidRequest::new(format!("GIF frame encode failed: {e}"))
+                        })?;
+                    encoded_frames.push(png_buf);
+                }
+                let gif_fps = if total_ms > 0.0 && !encoded_frames.is_empty() {
+                    (encoded_frames.len() as f64) / (total_ms / 1000.0)
+                } else {
+                    fps
+                };
+                return Ok((encoded_frames, gif_fps));
+            }
+            return Err(InvalidRequest::new(format!(
+                "video container {media_type:?} is not decoded inline; send extracted frames as \
+                 {{\"type\": \"video\", \"frames\": [\"data:image/jpeg;base64,...\"], \"fps\": 2.0}} \
+                 or an animated data:image/gif;base64,... URL"
+            )));
+        }
+        return Err(InvalidRequest::new(format!(
+            "this server does not fetch remote video URLs (got {}); send extracted frames as \
+             {{\"type\": \"video\", \"frames\": [\"data:image/jpeg;base64,...\"], \"fps\": 2.0}}",
+            crate::serve::invalid::quote(url)
+        )));
+    }
+
+    Err(InvalidRequest::missing(
+        "frames",
+        "an array of data:image/...;base64,... frames (or a data:image/gif;base64,... video_url)",
+    ))
 }
 
 #[cfg(test)]
@@ -708,5 +912,105 @@ pub(crate) mod tests {
         let smaller = Vision::new(Box::new(Fake), 40, PLACEHOLDER, 800 * 800, 4);
         let c = smaller.cache_key(&prompt, &[image(5, 1)]).unwrap();
         assert!(a[5..15].iter().zip(&c[5..15]).all(|(x, y)| x != y));
+    }
+
+    #[test]
+    fn qwen4_video_frame_list_and_gif_collect_with_timestamps() {
+        use image::codecs::gif::{GifEncoder, Repeat};
+        use image::{Delay, Frame, Rgba, RgbaImage};
+        use siphon::vision::Qwen4VisionProcessor;
+
+        let proc = Qwen4VisionProcessor {
+            patch_size: 16,
+            temporal_patch_size: 2,
+            merge_size: 2,
+            min_pixels: 4096,
+            max_pixels: 262_144,
+            mean: [0.5, 0.5, 0.5],
+            std: [0.5, 0.5, 0.5],
+            vision_start_id: 248_053,
+            vision_end_id: 248_054,
+            image_token_id: 248_056,
+            video_token_id: 248_057,
+        };
+        let v = Vision::new(Box::new(proc), 32, 248_056, 262_144, 16);
+
+        // 1. Frame-list video with 4 PNG frames -> 2 temporal pairs with timestamps.
+        let mut png_bytes = Vec::new();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([10, 20, 30]))
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+        let f_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+        let part = json!({
+            "type": "video",
+            "video": [f_url, f_url, f_url, f_url],
+            "fps": 2.0
+        });
+        let mut collector = Collector::new(Some(&v));
+        let encoded_texts = std::cell::RefCell::new(Vec::new());
+        let ids = collector
+            .video(&part, 10, &|t, out| {
+                encoded_texts.borrow_mut().push(t.to_owned());
+                out.push(999);
+            })
+            .unwrap();
+        assert_eq!(collector.images.len(), 2);
+        assert_eq!(
+            *encoded_texts.borrow(),
+            vec!["<0.5 seconds>", "<1.5 seconds>"]
+        );
+        // Each frame expands to: 1 timestamp token + <|vision_start|> + 4 video_pad + <|vision_end|>.
+        assert_eq!(ids.len(), 2 * (1 + 6));
+        assert_eq!(collector.images[0].offset, 10 + 2);
+        assert_eq!(collector.images[1].offset, 10 + 7 + 2);
+        assert!(
+            ids[2..6].iter().all(|&id| id == 248_057) && ids[9..13].iter().all(|&id| id == 248_057)
+        );
+
+        // 2. Animated GIF video_url with 2 frames (500ms delay each).
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            enc.set_repeat(Repeat::Infinite).unwrap();
+            let red = RgbaImage::from_pixel(64, 64, Rgba([255, 0, 0, 255]));
+            let blue = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 255, 255]));
+            enc.encode_frame(Frame::from_parts(
+                red,
+                0,
+                0,
+                Delay::from_numer_denom_ms(500, 1),
+            ))
+            .unwrap();
+            enc.encode_frame(Frame::from_parts(
+                blue,
+                0,
+                0,
+                Delay::from_numer_denom_ms(500, 1),
+            ))
+            .unwrap();
+        }
+        let gif_part = json!({
+            "type": "video_url",
+            "video_url": {
+                "url": format!(
+                    "data:image/gif;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(&gif_bytes)
+                )
+            }
+        });
+        let mut gif_collector = Collector::new(Some(&v));
+        let gif_ts = std::cell::RefCell::new(Vec::new());
+        let gif_ids = gif_collector
+            .video(&gif_part, 0, &|t, out| {
+                gif_ts.borrow_mut().push(t.to_owned());
+                out.push(999);
+            })
+            .unwrap();
+        assert_eq!(gif_collector.images.len(), 1);
+        assert_eq!(*gif_ts.borrow(), vec!["<0.5 seconds>"]);
+        assert_eq!(gif_ids.len(), 7);
     }
 }

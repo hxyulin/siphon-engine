@@ -17,15 +17,22 @@
 
 #![cfg(any(target_os = "linux", target_os = "windows"))]
 
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, time::Instant};
 
 use anyhow::Context as _;
 use half::bf16;
 use safetensors::{Dtype, SafeTensors};
-use siphon::{Checkpoint, memory};
+use siphon::{Checkpoint, Qwen4VisionConfig, memory};
 use siphon_cuda::{
     Gpu,
-    ops::vision::{DIM, HEAD_DIM, HEADS, Vision},
+    ops::{
+        qwen4::vision::{
+            DIM as Q4_DIM, HEAD_DIM as Q4_HEAD_DIM, HEAD_DIM_PAD as Q4_HEAD_DIM_PAD,
+            HEADS as Q4_HEADS, OUT_DIM as Q4_OUT_DIM, Qwen4VisionOps,
+        },
+        vision::{DIM, HEAD_DIM, HEADS, Vision},
+    },
+    qwen4::Qwen4VisionTower,
     vision::{PreparedImage, VisionFormat, VisionTower},
 };
 
@@ -261,5 +268,220 @@ fn tower_matches_transformers() -> anyhow::Result<()> {
             mlx.rel_rms
         );
     }
+    Ok(())
+}
+
+/// F64 attention over head-major padded `[16, rows, 80]` inputs (`head_dim = 72`),
+/// producing row-major `[rows, 1152]`.
+fn qwen4_attention_f64(q_hm: &[bf16], k_hm: &[bf16], v_hm: &[bf16], rows: usize) -> Vec<f64> {
+    let mut out = vec![0.0; rows * Q4_DIM];
+    let mut scores = vec![0.0f64; rows];
+    for h in 0..Q4_HEADS {
+        let base = h * rows * Q4_HEAD_DIM_PAD;
+        for i in 0..rows {
+            let qi = &q_hm[base + i * Q4_HEAD_DIM_PAD..][..Q4_HEAD_DIM];
+            for (j, s) in scores.iter_mut().enumerate() {
+                let kj = &k_hm[base + j * Q4_HEAD_DIM_PAD..][..Q4_HEAD_DIM];
+                *s = qi
+                    .iter()
+                    .zip(kj)
+                    .map(|(a, b)| f64::from(a.to_f32()) * f64::from(b.to_f32()))
+                    .sum();
+            }
+            let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut total = 0.0;
+            for s in &mut scores {
+                *s = (*s - max).exp();
+                total += *s;
+            }
+            let o = &mut out[i * Q4_DIM + h * Q4_HEAD_DIM..][..Q4_HEAD_DIM];
+            for (j, s) in scores.iter().enumerate() {
+                let vj = &v_hm[base + j * Q4_HEAD_DIM_PAD..][..Q4_HEAD_DIM];
+                for (od, vd) in o.iter_mut().zip(vj) {
+                    *od += s / total * f64::from(vd.to_f32());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn padded_hm_values(seed: u64, rows: usize, scale: f32) -> Vec<bf16> {
+    let raw = values(seed, Q4_HEADS * rows * Q4_HEAD_DIM, scale);
+    let mut out = vec![bf16::ZERO; Q4_HEADS * rows * Q4_HEAD_DIM_PAD];
+    for h in 0..Q4_HEADS {
+        for r in 0..rows {
+            let src = &raw[(h * rows + r) * Q4_HEAD_DIM..][..Q4_HEAD_DIM];
+            let dst = &mut out[(h * rows + r) * Q4_HEAD_DIM_PAD..][..Q4_HEAD_DIM];
+            dst.copy_from_slice(src);
+        }
+    }
+    out
+}
+
+#[test]
+fn qwen4_vision_attention_matches_f64() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let stream = gpu.stream();
+    let ops = Qwen4VisionOps::load(gpu.context())?;
+    for (seed, rows) in [4usize, 60, 64, 68, 224, 576].into_iter().enumerate() {
+        let seed = 100 + seed as u64 * 3;
+        let q = padded_hm_values(seed + 1, rows, 0.25);
+        let k = padded_hm_values(seed + 2, rows, 2.0);
+        let v = padded_hm_values(seed + 3, rows, 2.0);
+        let qd = stream.clone_htod(&q)?;
+        let kd = stream.clone_htod(&k)?;
+        let vd = stream.clone_htod(&v)?;
+        let mut out = stream.alloc_zeros::<bf16>(rows * Q4_DIM)?;
+        ops.attention(
+            stream,
+            &qd.as_view(),
+            &kd.as_view(),
+            &vd.as_view(),
+            &mut out.as_view_mut(),
+            rows,
+        )?;
+        let got = stream.clone_dtoh(&out)?;
+        let want = qwen4_attention_f64(&q, &k, &v, rows);
+        let (mut max, mut sum) = (0.0f64, 0.0f64);
+        for (g, w) in got.iter().zip(&want) {
+            let e = (f64::from(g.to_f32()) - w).abs();
+            max = max.max(e);
+            sum += e;
+        }
+        let mean = sum / want.len() as f64;
+        println!("qwen4 rows {rows}: max {max:.3e}, mean {mean:.3e}");
+        assert!(
+            max < 8e-3 && mean < 2e-3,
+            "qwen4 rows {rows}: max {max}, mean {mean}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Qwen 4 checkpoint (SIPHON_MODEL) and PyTorch ref (SIPHON_QWEN4_VISION_REF)"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end PyTorch F32/BF16 parity, CUDA graph replay check, and latency benchmark"
+)]
+fn qwen4_vision_matches_pytorch() -> anyhow::Result<()> {
+    let model = env::var("SIPHON_MODEL").context("set SIPHON_MODEL")?;
+    let ref_path = env::var("SIPHON_QWEN4_VISION_REF")
+        .unwrap_or_else(|_| "/tmp/qwen4_vision_ref.safetensors".to_owned());
+    let checkpoint = Checkpoint::open(&model)?;
+    let (vcfg, _vtoks) = Qwen4VisionConfig::load_with_tokens(std::path::Path::new(&model))?;
+    let gpu = Gpu::new(0)?;
+    let before = gpu.memory()?.pool_used;
+    let mut tower = Qwen4VisionTower::load(&gpu, &checkpoint, &vcfg)?;
+    let weights = gpu.memory()?.pool_used - before;
+    println!(
+        "qwen4 vision weights: {:.2} MiB",
+        weights as f64 / (1024.0 * 1024.0)
+    );
+    tower.warmup()?;
+
+    let ref_bytes = fs::read(&ref_path).with_context(|| format!("reading {ref_path}"))?;
+    let ref_st = SafeTensors::deserialize(&ref_bytes)?;
+    let cases = [("small", [1usize, 14, 16]), ("med", [1usize, 32, 32])];
+    for (name, grid) in cases {
+        let p_view = ref_st.tensor(&format!("{name}_patches"))?;
+        anyhow::ensure!(p_view.dtype() == Dtype::F32);
+        let patches: Vec<f32> = p_view
+            .data()
+            .as_chunks()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        let o_view = ref_st.tensor(&format!("{name}_out_f32"))?;
+        anyhow::ensure!(o_view.dtype() == Dtype::F32);
+        let want: Vec<f64> = o_view
+            .data()
+            .as_chunks()
+            .0
+            .iter()
+            .map(|b| f64::from(f32::from_le_bytes(*b)))
+            .collect();
+        let bf_view = ref_st.tensor(&format!("{name}_out"))?;
+        anyhow::ensure!(bf_view.dtype() == Dtype::BF16);
+        let pt_bf16: Vec<f64> = bf_view
+            .data()
+            .as_chunks()
+            .0
+            .iter()
+            .map(|b| f64::from(bf16::from_le_bytes(*b).to_f32()))
+            .collect();
+        let image = PreparedImage {
+            grid,
+            patches,
+            hash: [0; 32],
+        };
+
+        // Run 1: primes cuBLASLt heuristics and captures the per-grid CUDA graph.
+        let out_first = tower.encode(&image)?;
+        let first_bits: Vec<u16> = gpu
+            .stream()
+            .clone_dtoh(&out_first)?
+            .iter()
+            .map(|x| x.to_bits())
+            .collect();
+        // Run 2: replays the captured CUDA graph — must be bit-identical to run 1.
+        let out_replay = tower.encode(&image)?;
+        let replay_raw = gpu.stream().clone_dtoh(&out_replay)?;
+        let replay_bits: Vec<u16> = replay_raw.iter().map(|x| x.to_bits()).collect();
+        assert_eq!(
+            first_bits, replay_bits,
+            "qwen4 {name}: CUDA graph replay differed from uncaptured priming pass"
+        );
+        let got: Vec<f64> = replay_raw.iter().map(|x| f64::from(x.to_f32())).collect();
+        assert_eq!(got.len(), want.len());
+        let err = compare(&got, &want, Q4_OUT_DIM);
+        let pt_err = compare(&pt_bf16, &want, Q4_OUT_DIM);
+
+        // Timed steady-state latency (10 runs)
+        for _ in 0..3 {
+            let _ = tower.encode(&image)?;
+        }
+        gpu.stream().synchronize()?;
+        let t0 = Instant::now();
+        let iters = 10;
+        for _ in 0..iters {
+            let _ = tower.encode(&image)?;
+        }
+        gpu.stream().synchronize()?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        println!(
+            "qwen4 {name} (grid={grid:?}, {} tokens): {err}, latency {ms:.2} ms",
+            image.tokens()
+        );
+        println!("  PyTorch BF16 vs F32: {pt_err}");
+        assert!(
+            err.cosine > 0.9995
+                && err.row_cosine >= pt_err.row_cosine
+                && err.rel_rms <= pt_err.rel_rms,
+            "qwen4 {name} parity vs F32: {err} (PyTorch BF16: {pt_err})"
+        );
+    }
+
+    // Also verify large 1024x1024 ([1, 64, 64], 1024 visual tokens) graph capture + latency.
+    let large = PreparedImage {
+        grid: [1, 64, 64],
+        patches: vec![0.1f32; 64 * 64 * 1536],
+        hash: [0; 32],
+    };
+    let large_first = gpu.stream().clone_dtoh(&tower.encode(&large)?)?;
+    let large_replay = gpu.stream().clone_dtoh(&tower.encode(&large)?)?;
+    assert_eq!(large_first, large_replay, "qwen4 large replay mismatch");
+    gpu.stream().synchronize()?;
+    let t0 = Instant::now();
+    for _ in 0..5 {
+        let _ = tower.encode(&large)?;
+    }
+    gpu.stream().synchronize()?;
+    println!(
+        "qwen4 large (grid=[1, 64, 64], 1024 tokens): latency {:.2} ms",
+        t0.elapsed().as_secs_f64() * 1000.0 / 5.0
+    );
     Ok(())
 }

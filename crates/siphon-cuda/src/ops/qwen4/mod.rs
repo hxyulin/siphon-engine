@@ -1,5 +1,7 @@
 //! CUDA operators for Qwen 4 MoE (`src/ops/qwen4/qwen4.cu`).
 
+pub mod vision;
+
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
@@ -255,11 +257,45 @@ impl Qwen4ExpertGroupScratch {
     }
 }
 
+/// Optional 3D interleaved M-RoPE coordinates for Qwen 4 multimodal prefill.
+#[derive(Clone, Copy)]
+pub struct MropeChunk<'a> {
+    /// Full-prompt temporal/height/width coordinates (`len == prompt_len`).
+    pub full_t: &'a CudaSlice<i32>,
+    pub full_h: &'a CudaSlice<i32>,
+    pub full_w: &'a CudaSlice<i32>,
+    /// Element offset of the current chunk within `full_{t,h,w}`.
+    pub chunk_off: usize,
+    /// Physical base KV position corresponding to index 0 of `full_{t,h,w}` (for 4-token
+    /// compressed indexer groups `g * 4`).
+    pub base_pos: usize,
+}
+
+impl MropeChunk<'_> {
+    fn chunk_addrs(&self, stream: &CudaStream) -> (u64, u64, u64) {
+        let byte_off = (self.chunk_off * std::mem::size_of::<i32>()) as u64;
+        (
+            self.full_t.device_ptr(stream).0 + byte_off,
+            self.full_h.device_ptr(stream).0 + byte_off,
+            self.full_w.device_ptr(stream).0 + byte_off,
+        )
+    }
+}
+
+fn rope_delta_addr(stream: &CudaStream, start_pos_ptr: &CudaSlice<i32>) -> u64 {
+    if start_pos_ptr.len() >= 2 {
+        start_pos_ptr.device_ptr(stream).0 + 4
+    } else {
+        0
+    }
+}
+
 /// Resolved CUDA kernels for Qwen 4 MoE layers.
 #[derive(Debug)]
 pub struct Qwen4Ops {
     embed_repeat: CudaFunction,
     embed_only: CudaFunction,
+    scatter_hyper: CudaFunction,
     mtp_fuse_add: CudaFunction,
     rms_norm_1p: CudaFunction,
     hc_silu_div: CudaFunction,
@@ -549,6 +585,7 @@ impl Qwen4Ops {
         Ok(Self {
             embed_repeat: get("qwen4_embed_repeat")?,
             embed_only: get("qwen4_embed_only")?,
+            scatter_hyper: get("qwen4_scatter_hyper")?,
             mtp_fuse_add: get("qwen4_mtp_fuse_add")?,
             rms_norm_1p: get("qwen4_rms_norm_1p")?,
             hc_silu_div: get("qwen4_hc_silu_div")?,
@@ -2286,6 +2323,53 @@ impl Qwen4Ops {
         Ok(())
     }
 
+    /// Scatters `[count, hidden]` BF16 visual embeddings into `dst[(dst_row..dst_row+count), 0..hc_count, hidden]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA scatter kernel signature"
+    )]
+    pub fn scatter_hyper(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &impl DeviceIn<bf16>,
+        dst: &mut impl DeviceOut<bf16>,
+        dst_row: usize,
+        count: usize,
+        hidden: usize,
+        hc_count: usize,
+    ) -> anyhow::Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        ensure!(hidden.is_multiple_of(8));
+        let src = src.view();
+        let mut dst = dst.view_mut();
+        ensure!(src.len() >= count * hidden);
+        ensure!(dst.len() >= (dst_row + count) * hc_count * hidden);
+        let dst_row_i = i32::try_from(dst_row)?;
+        let count_i = i32::try_from(count)?;
+        let hidden_i = i32::try_from(hidden)?;
+        let hc_i = i32::try_from(hc_count)?;
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(count)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: slice lengths validated above; hidden is a multiple of 8 for uint4 access.
+        unsafe {
+            stream
+                .launch_builder(&self.scatter_hyper)
+                .arg(&src)
+                .arg(&mut dst)
+                .arg(&dst_row_i)
+                .arg(&count_i)
+                .arg(&hidden_i)
+                .arg(&hc_i)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
     /// Splits Q/gate, applies QK norm + partial RoPE, and stores K & V into KV cache.
     #[expect(
         clippy::too_many_arguments,
@@ -2311,6 +2395,53 @@ impl Qwen4Ops {
         eps: f32,
         rope_theta: f32,
     ) -> anyhow::Result<()> {
+        self.qsa_prep_kv_mrope(
+            stream,
+            q_proj_out,
+            k_proj_out,
+            v_proj_out,
+            q_norm_w,
+            k_norm_w,
+            q_out,
+            gate_out,
+            k_cache,
+            v_cache,
+            start_pos_ptr,
+            branch_parent_ptr,
+            None,
+            rows,
+            num_q_heads,
+            num_kv_heads,
+            eps,
+            rope_theta,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature with optional 3D M-RoPE"
+    )]
+    pub fn qsa_prep_kv_mrope(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        k_cache: &mut CudaSlice<bf16>,
+        v_cache: &mut CudaSlice<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
+        mrope: Option<MropeChunk<'_>>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
         let q_proj_out = q_proj_out.view();
         let k_proj_out = k_proj_out.view();
         let v_proj_out = v_proj_out.view();
@@ -2329,6 +2460,8 @@ impl Qwen4Ops {
         let nq_i = i32::try_from(num_q_heads)?;
         let nkv_i = i32::try_from(num_kv_heads)?;
         let bp_addr = branch_parent_ptr.map_or(0u64, |b| b.device_ptr(stream).0);
+        let rd_addr = rope_delta_addr(stream, start_pos_ptr);
+        let (mt, mh, mw) = mrope.map_or((0u64, 0u64, 0u64), |m| m.chunk_addrs(stream));
         // SAFETY: KV caches are sized for capacity >= pos + rows.
         unsafe {
             stream
@@ -2344,6 +2477,10 @@ impl Qwen4Ops {
                 .arg(v_cache)
                 .arg(start_pos_ptr)
                 .arg(&bp_addr)
+                .arg(&rd_addr)
+                .arg(&mt)
+                .arg(&mh)
+                .arg(&mw)
                 .arg(&rows_i)
                 .arg(&nq_i)
                 .arg(&nkv_i)
@@ -2379,11 +2516,57 @@ impl Qwen4Ops {
         rope_theta: f32,
         run_select: bool,
     ) -> anyhow::Result<()> {
+        self.qsa_indexer_mrope(
+            stream,
+            idx_qk,
+            q_ln_w,
+            k_ln_w,
+            q_idx_out,
+            idx_tail,
+            k_comp_cache,
+            selected_groups,
+            score_scratch,
+            start_pos_ptr,
+            None,
+            rows,
+            group_budget,
+            max_groups,
+            eps,
+            rope_theta,
+            run_select,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature with optional 3D M-RoPE"
+    )]
+    pub fn qsa_indexer_mrope(
+        &self,
+        stream: &Arc<CudaStream>,
+        idx_qk: &impl DeviceIn<bf16>,
+        q_ln_w: &CudaSlice<bf16>,
+        k_ln_w: &CudaSlice<bf16>,
+        q_idx_out: &mut CudaSlice<bf16>,
+        idx_tail: &mut CudaSlice<bf16>,
+        k_comp_cache: &mut CudaSlice<bf16>,
+        selected_groups: &mut CudaSlice<i32>,
+        score_scratch: &mut CudaSlice<f32>,
+        start_pos_ptr: &CudaSlice<i32>,
+        mrope: Option<MropeChunk<'_>>,
+        rows: usize,
+        group_budget: usize,
+        max_groups: usize,
+        eps: f32,
+        rope_theta: f32,
+        run_select: bool,
+    ) -> anyhow::Result<()> {
         let idx_qk = idx_qk.view();
         let rows_i = i32::try_from(rows)?;
+        let rd_addr = rope_delta_addr(stream, start_pos_ptr);
         // SAFETY: buffers sized for `rows` and `max_groups`.
         unsafe {
-            if run_select && rows < 4 {
+            if run_select && rows < 4 && mrope.is_none() {
                 let fused_cfg = LaunchConfig {
                     grid_dim: (u32::try_from(rows * 4 + 1)?, 1, 1),
                     block_dim: (BLOCK_128, 1, 1),
@@ -2398,21 +2581,26 @@ impl Qwen4Ops {
                     .ptr_mut(idx_tail, stream)
                     .ptr_mut(&mut *k_comp_cache, stream)
                     .ptr(start_pos_ptr, stream)
+                    .u64(rd_addr)
                     .i32(rows_i)
                     .f32(eps)
                     .f32(rope_theta);
                 fused_args.launch_pdl(stream, &self.qsa_indexer_prep_q_update_k, fused_cfg)?;
             } else {
+                let use_prefill = rows > 16 || mrope.is_some();
                 let mut prep_args = KernelArgs::default();
                 prep_args
                     .ptr(&idx_qk, stream)
                     .ptr(q_ln_w, stream)
                     .ptr_mut(&mut *q_idx_out, stream)
                     .ptr(start_pos_ptr, stream)
-                    .i32(rows_i)
-                    .f32(eps)
-                    .f32(rope_theta);
-                if rows > 16 {
+                    .u64(rd_addr);
+                if use_prefill {
+                    let (mt, mh, mw) = mrope.map_or((0u64, 0u64, 0u64), |m| m.chunk_addrs(stream));
+                    prep_args.u64(mt).u64(mh).u64(mw);
+                }
+                prep_args.i32(rows_i).f32(eps).f32(rope_theta);
+                if use_prefill {
                     let prep_cfg = LaunchConfig {
                         grid_dim: (u32::try_from(rows)?, 1, 1),
                         block_dim: (BLOCK_128, 1, 1),
@@ -2427,13 +2615,14 @@ impl Qwen4Ops {
                     };
                     prep_args.launch_pdl(stream, &self.qsa_indexer_prep_q, prep_cfg)?;
                 }
-                self.qsa_indexer_update_k_only(
+                self.qsa_indexer_update_k_only_mrope(
                     stream,
                     &idx_qk,
                     k_ln_w,
                     idx_tail,
                     k_comp_cache,
                     start_pos_ptr,
+                    mrope,
                     rows,
                     eps,
                     rope_theta,
@@ -2474,11 +2663,53 @@ impl Qwen4Ops {
         eps: f32,
         rope_theta: f32,
     ) -> anyhow::Result<()> {
+        self.qsa_indexer_update_k_only_mrope(
+            stream,
+            idx_qk,
+            k_ln_w,
+            idx_tail,
+            k_comp_cache,
+            start_pos_ptr,
+            None,
+            rows,
+            eps,
+            rope_theta,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature with optional 3D M-RoPE"
+    )]
+    pub fn qsa_indexer_update_k_only_mrope(
+        &self,
+        stream: &Arc<CudaStream>,
+        idx_qk: &impl DeviceIn<bf16>,
+        k_ln_w: &CudaSlice<bf16>,
+        idx_tail: &mut CudaSlice<bf16>,
+        k_comp_cache: &mut CudaSlice<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        mrope: Option<MropeChunk<'_>>,
+        rows: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
         let idx_qk = idx_qk.view();
         let rows_i = i32::try_from(rows)?;
+        let rd_addr = rope_delta_addr(stream, start_pos_ptr);
         // SAFETY: buffers sized for `rows` and `max_groups`.
         unsafe {
-            if rows >= 4 {
+            if rows >= 4 || mrope.is_some() {
+                let (mt, mh, mw, base_i) = if let Some(m) = mrope {
+                    (
+                        m.full_t.device_ptr(stream).0,
+                        m.full_h.device_ptr(stream).0,
+                        m.full_w.device_ptr(stream).0,
+                        i32::try_from(m.base_pos)?,
+                    )
+                } else {
+                    (0u64, 0u64, 0u64, 0i32)
+                };
                 let max_groups_in_chunk = u32::try_from(rows.div_ceil(4) + 1)?;
                 stream
                     .launch_builder(&self.qsa_indexer_update_k_groups)
@@ -2487,6 +2718,11 @@ impl Qwen4Ops {
                     .arg(&*idx_tail)
                     .arg(&mut *k_comp_cache)
                     .arg(start_pos_ptr)
+                    .arg(&rd_addr)
+                    .arg(&mt)
+                    .arg(&mh)
+                    .arg(&mw)
+                    .arg(&base_i)
                     .arg(&rows_i)
                     .arg(&eps)
                     .arg(&rope_theta)
@@ -2519,6 +2755,7 @@ impl Qwen4Ops {
                     .ptr_mut(idx_tail, stream)
                     .ptr_mut(&mut *k_comp_cache, stream)
                     .ptr(start_pos_ptr, stream)
+                    .u64(rd_addr)
                     .i32(rows_i)
                     .f32(eps)
                     .f32(rope_theta);
@@ -2669,6 +2906,59 @@ impl Qwen4Ops {
             v_scales,
             start_pos_ptr,
             branch_parent_ptr,
+            None,
+            rows,
+            num_q_heads,
+            num_kv_heads,
+            eps,
+            rope_theta,
+            false,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature with optional 3D M-RoPE"
+    )]
+    pub fn qsa_prep_kv_fp8_mrope(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        k_quant: &mut CudaSlice<u8>,
+        k_scales: &mut CudaSlice<bf16>,
+        v_quant: &mut CudaSlice<u8>,
+        v_scales: &mut CudaSlice<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
+        mrope: Option<MropeChunk<'_>>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
+        self.qsa_prep_kv_quant(
+            stream,
+            q_proj_out,
+            k_proj_out,
+            v_proj_out,
+            q_norm_w,
+            k_norm_w,
+            q_out,
+            gate_out,
+            k_quant,
+            k_scales,
+            v_quant,
+            v_scales,
+            start_pos_ptr,
+            branch_parent_ptr,
+            mrope,
             rows,
             num_q_heads,
             num_kv_heads,
@@ -2721,6 +3011,59 @@ impl Qwen4Ops {
             v_scales,
             start_pos_ptr,
             branch_parent_ptr,
+            None,
+            rows,
+            num_q_heads,
+            num_kv_heads,
+            eps,
+            rope_theta,
+            true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature with optional 3D M-RoPE"
+    )]
+    pub fn qsa_prep_kv_nvfp4_mrope(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        k_quant: &mut CudaSlice<u8>,
+        k_scales: &mut CudaSlice<bf16>,
+        v_quant: &mut CudaSlice<u8>,
+        v_scales: &mut CudaSlice<bf16>,
+        start_pos_ptr: &CudaSlice<i32>,
+        branch_parent_ptr: Option<&CudaSlice<i32>>,
+        mrope: Option<MropeChunk<'_>>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
+        self.qsa_prep_kv_quant(
+            stream,
+            q_proj_out,
+            k_proj_out,
+            v_proj_out,
+            q_norm_w,
+            k_norm_w,
+            q_out,
+            gate_out,
+            k_quant,
+            k_scales,
+            v_quant,
+            v_scales,
+            start_pos_ptr,
+            branch_parent_ptr,
+            mrope,
             rows,
             num_q_heads,
             num_kv_heads,
@@ -2750,6 +3093,7 @@ impl Qwen4Ops {
         v_scales: &mut CudaSlice<bf16>,
         start_pos_ptr: &CudaSlice<i32>,
         branch_parent_ptr: Option<&CudaSlice<i32>>,
+        mrope: Option<MropeChunk<'_>>,
         rows: usize,
         num_q_heads: usize,
         num_kv_heads: usize,
@@ -2762,7 +3106,8 @@ impl Qwen4Ops {
         let v_proj_out = v_proj_out.view();
         let mut q_out = q_out.view_mut();
         let mut gate_out = gate_out.view_mut();
-        let (func, cfg) = if rows > 32 {
+        let use_prefill = rows > 32 || mrope.is_some();
+        let (func, cfg) = if use_prefill {
             (
                 if nvfp4 {
                     &self.qsa_prep_kv_nvfp4_prefill
@@ -2796,7 +3141,8 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let nq_i = i32::try_from(num_q_heads)?;
         let nkv_i = i32::try_from(num_kv_heads)?;
-        // SAFETY: FP8 KV caches are sized for capacity >= pos + rows.
+        let rd_addr = rope_delta_addr(stream, start_pos_ptr);
+        // SAFETY: FP8/NVFP4 KV caches are sized for capacity >= pos + rows.
         unsafe {
             let mut args = KernelArgs::default();
             args.ptr(&q_proj_out, stream)
@@ -2811,19 +3157,23 @@ impl Qwen4Ops {
                 .ptr_mut(v_quant, stream)
                 .ptr_mut(v_scales, stream)
                 .ptr(start_pos_ptr, stream);
-            if rows <= 32 {
+            if use_prefill {
+                let (mt, mh, mw) = mrope.map_or((0u64, 0u64, 0u64), |m| m.chunk_addrs(stream));
+                args.u64(rd_addr).u64(mt).u64(mh).u64(mw);
+            } else {
                 if let Some(bp) = branch_parent_ptr {
                     args.ptr(bp, stream);
                 } else {
                     args.u64(0u64);
                 }
+                args.u64(rd_addr);
             }
             args.i32(rows_i)
                 .i32(nq_i)
                 .i32(nkv_i)
                 .f32(eps)
                 .f32(rope_theta);
-            if rows > 32 {
+            if use_prefill {
                 args.launch(stream, func, cfg)?;
             } else {
                 args.launch_pdl(stream, func, cfg)?;
@@ -2884,6 +3234,7 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let nq_i = i32::try_from(num_q_heads)?;
         let nkv_i = i32::try_from(num_kv_heads)?;
+        let rd_addr = rope_delta_addr(stream, start_pos_ptr);
         // SAFETY: FP8 KV and indexer buffers cover `pos + rows`; only read-only norm weights
         // are loaded before `pdl_wait()`.
         unsafe {
@@ -2904,6 +3255,7 @@ impl Qwen4Ops {
                 .ptr_mut(idx_tail, stream)
                 .ptr_mut(k_comp_cache, stream)
                 .ptr(start_pos_ptr, stream)
+                .u64(rd_addr)
                 .i32(rows_i)
                 .i32(nq_i)
                 .i32(nkv_i)
@@ -6483,6 +6835,7 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let leaf_k_addr = leaf_k_comp_out.map_or(0u64, |b| b.device_ptr_mut(stream).0);
         let bp_addr = branch_parent_ptr.map_or(0u64, |b| b.device_ptr(stream).0);
+        let rd_addr = rope_delta_addr(stream, start_pos_dev);
         // SAFETY: shapes validated by model allocation.
         unsafe {
             // Dense verify (`!run_select`) never reads `q_idx`; only update the compressed K cache
@@ -6494,6 +6847,7 @@ impl Qwen4Ops {
                     .arg(q_ln_w)
                     .arg(&mut *q_idx)
                     .arg(start_pos_dev)
+                    .arg(&rd_addr)
                     .arg(&rows_i)
                     .arg(&eps)
                     .arg(&rope_theta)
@@ -6513,6 +6867,7 @@ impl Qwen4Ops {
                 .arg(&leaf_k_addr)
                 .arg(start_pos_dev)
                 .arg(&bp_addr)
+                .arg(&rd_addr)
                 .arg(&rows_i)
                 .arg(&eps)
                 .arg(&rope_theta)
@@ -7650,10 +8005,12 @@ impl Qwen4Ops {
             } else {
                 b.arg(&null_ptr);
             }
+            let rd_addr = rope_delta_addr(stream, start_pos_dev);
             b.arg(k_norm)
                 .arg(k_ring)
                 .arg(v_ring)
                 .arg(start_pos_dev)
+                .arg(&rd_addr)
                 .arg(&rows_i)
                 .arg(&qh_i)
                 .arg(&kvh_i)
@@ -8887,6 +9244,7 @@ impl Qwen4Ops {
         v_ptrs: &CudaSlice<u64>,
         slot_ids: &CudaSlice<i32>,
         positions: &CudaSlice<i32>,
+        rope_deltas: Option<&CudaSlice<i32>>,
         batch: usize,
         num_q_heads: usize,
         num_kv_heads: usize,
@@ -8910,6 +9268,7 @@ impl Qwen4Ops {
         let batch_i = i32::try_from(batch)?;
         let nq_i = i32::try_from(num_q_heads)?;
         let nkv_i = i32::try_from(num_kv_heads)?;
+        let rd_addr = rope_deltas.map_or(0u64, |r| r.device_ptr(stream).0);
         // SAFETY: per-slot KV caches have capacity > `positions[r]`.
         unsafe {
             stream
@@ -8925,6 +9284,7 @@ impl Qwen4Ops {
                 .arg(v_ptrs)
                 .arg(slot_ids)
                 .arg(positions)
+                .arg(&rd_addr)
                 .arg(&batch_i)
                 .arg(&nq_i)
                 .arg(&nkv_i)
@@ -8957,6 +9317,7 @@ impl Qwen4Ops {
         v_s_ptrs: &CudaSlice<u64>,
         slot_ids: &CudaSlice<i32>,
         positions: &CudaSlice<i32>,
+        rope_deltas: Option<&CudaSlice<i32>>,
         batch: usize,
         num_q_heads: usize,
         num_kv_heads: usize,
@@ -8978,6 +9339,7 @@ impl Qwen4Ops {
             v_s_ptrs,
             slot_ids,
             positions,
+            rope_deltas,
             batch,
             num_q_heads,
             num_kv_heads,
@@ -9009,6 +9371,7 @@ impl Qwen4Ops {
         v_s_ptrs: &CudaSlice<u64>,
         slot_ids: &CudaSlice<i32>,
         positions: &CudaSlice<i32>,
+        rope_deltas: Option<&CudaSlice<i32>>,
         batch: usize,
         num_q_heads: usize,
         num_kv_heads: usize,
@@ -9030,6 +9393,7 @@ impl Qwen4Ops {
             v_s_ptrs,
             slot_ids,
             positions,
+            rope_deltas,
             batch,
             num_q_heads,
             num_kv_heads,
@@ -9060,6 +9424,7 @@ impl Qwen4Ops {
         v_s_ptrs: &CudaSlice<u64>,
         slot_ids: &CudaSlice<i32>,
         positions: &CudaSlice<i32>,
+        rope_deltas: Option<&CudaSlice<i32>>,
         batch: usize,
         num_q_heads: usize,
         num_kv_heads: usize,
@@ -9089,6 +9454,7 @@ impl Qwen4Ops {
         } else {
             &self.qsa_prep_kv_fp8_batch
         };
+        let rd_addr = rope_deltas.map_or(0u64, |r| r.device_ptr(stream).0);
         // SAFETY: per-slot quantized KV caches have capacity > `positions[r]`.
         unsafe {
             let mut args = KernelArgs::default();
@@ -9105,6 +9471,7 @@ impl Qwen4Ops {
                 .ptr(v_s_ptrs, stream)
                 .ptr(slot_ids, stream)
                 .ptr(positions, stream)
+                .u64(rd_addr)
                 .i32(batch_i)
                 .i32(nq_i)
                 .i32(nkv_i)
@@ -9133,6 +9500,7 @@ impl Qwen4Ops {
         score_scratch: &mut CudaSlice<f32>,
         slot_ids: &CudaSlice<i32>,
         positions: &CudaSlice<i32>,
+        rope_deltas: Option<&CudaSlice<i32>>,
         batch: usize,
         group_budget: usize,
         max_groups: usize,
@@ -9144,6 +9512,7 @@ impl Qwen4Ops {
         let batch_i = i32::try_from(batch)?;
         let gb_i = i32::try_from(group_budget)?;
         let mg_i = i32::try_from(max_groups)?;
+        let rd_addr = rope_deltas.map_or(0u64, |r| r.device_ptr(stream).0);
         // SAFETY: per-slot indexer caches sized for `max_groups`.
         unsafe {
             let mut uk_args = KernelArgs::default();
@@ -9154,6 +9523,7 @@ impl Qwen4Ops {
                 .ptr(k_comp_ptrs, stream)
                 .ptr(slot_ids, stream)
                 .ptr(positions, stream)
+                .u64(rd_addr)
                 .i32(batch_i)
                 .f32(eps)
                 .f32(rope_theta);
@@ -9173,6 +9543,7 @@ impl Qwen4Ops {
                     .ptr(q_ln_w, stream)
                     .ptr_mut(&mut *q_idx, stream)
                     .ptr(positions, stream)
+                    .u64(rd_addr)
                     .i32(batch_i)
                     .f32(eps)
                     .f32(rope_theta);
@@ -9244,6 +9615,7 @@ impl Qwen4Ops {
         score_scratch: &mut CudaSlice<f32>,
         slot_ids: &CudaSlice<i32>,
         positions: &CudaSlice<i32>,
+        rope_deltas: Option<&CudaSlice<i32>>,
         rows: usize,
         group_budget: usize,
         max_groups: usize,
@@ -9254,6 +9626,7 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let gb_i = i32::try_from(group_budget)?;
         let mg_i = i32::try_from(max_groups)?;
+        let rd_addr = rope_deltas.map_or(0u64, |r| r.device_ptr(stream).0);
         // SAFETY: per-slot indexer caches sized for `max_groups`.
         unsafe {
             let mut pq_args = KernelArgs::default();
@@ -9262,6 +9635,7 @@ impl Qwen4Ops {
                 .ptr(q_ln_w, stream)
                 .ptr_mut(&mut *q_idx, stream)
                 .ptr(positions, stream)
+                .u64(rd_addr)
                 .i32(rows_i)
                 .f32(eps)
                 .f32(rope_theta);
@@ -11139,6 +11513,7 @@ impl Qwen4Ops {
         k_comp_ptrs: &CudaSlice<u64>,
         slot_ids: &CudaSlice<i32>,
         base_positions: &CudaSlice<i32>,
+        rope_deltas: Option<&CudaSlice<i32>>,
         idx_k_hist: &mut CudaSlice<bf16>,
         batch: usize,
         w: usize,
@@ -11151,6 +11526,7 @@ impl Qwen4Ops {
             block_dim: (BLOCK_128, 1, 1),
             shared_mem_bytes: 0,
         };
+        let rd_addr = rope_deltas.map_or(0u64, |r| r.device_ptr(stream).0);
         let mut args = KernelArgs::default();
         args.ptr(&idx_qk, stream)
             .ptr(k_ln_w, stream)
@@ -11158,6 +11534,7 @@ impl Qwen4Ops {
             .ptr(k_comp_ptrs, stream)
             .ptr(slot_ids, stream)
             .ptr(base_positions, stream)
+            .u64(rd_addr)
             .ptr_mut(idx_k_hist, stream)
             .i32(i32::try_from(batch)?)
             .i32(i32::try_from(w)?)
@@ -11225,6 +11602,7 @@ impl Qwen4Ops {
         k_comp_ptrs: &CudaSlice<u64>,
         slot_ids: &CudaSlice<i32>,
         base_positions: &CudaSlice<i32>,
+        rope_deltas: Option<&CudaSlice<i32>>,
         row_starts: &CudaSlice<i32>,
         row_counts: &CudaSlice<i32>,
         batch: usize,
@@ -11237,6 +11615,7 @@ impl Qwen4Ops {
             block_dim: (BLOCK_128, 1, 1),
             shared_mem_bytes: 0,
         };
+        let rd_addr = rope_deltas.map_or(0u64, |r| r.device_ptr(stream).0);
         let mut args = KernelArgs::default();
         args.ptr(&idx_qk, stream)
             .ptr(k_ln_w, stream)
@@ -11244,6 +11623,7 @@ impl Qwen4Ops {
             .ptr(k_comp_ptrs, stream)
             .ptr(slot_ids, stream)
             .ptr(base_positions, stream)
+            .u64(rd_addr)
             .ptr(row_starts, stream)
             .ptr(row_counts, stream)
             .i32(i32::try_from(batch)?)

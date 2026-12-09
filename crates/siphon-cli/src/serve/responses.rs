@@ -472,8 +472,9 @@ fn parts(
                 text(part.get("text").and_then(Value::as_str).unwrap_or(""))
             }
             Some("refusal") => text(part.get("refusal").and_then(Value::as_str).unwrap_or("")),
-            Some("input_image") if images => part.clone(),
+            Some("input_image" | "input_video" | "video" | "video_url") if images => part.clone(),
             Some("input_image") => text(NO_IMAGE),
+            Some("input_video" | "video" | "video_url") => text("[video omitted]"),
             Some("input_file") => text(NO_DOCUMENT),
             _ => continue,
         };

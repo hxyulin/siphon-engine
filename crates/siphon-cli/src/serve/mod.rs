@@ -130,12 +130,25 @@ async fn drain(engine: engine::Engine, timeout: std::time::Duration) {
     }
 }
 
-/// Image preprocessing for `--vision`, shrinking images to `--max-image-pixels`.
+/// Image (and video) preprocessing for `--vision`, shrinking images to `--max-image-pixels`.
 fn load_vision(
     dir: &std::path::Path,
+    arch: siphon::ModelArch,
     max_pixels: usize,
     max_images: usize,
 ) -> anyhow::Result<vision::Vision> {
+    if arch == siphon::ModelArch::Qwen4Moe {
+        let proc = siphon::vision::Qwen4VisionProcessor::load(dir, max_pixels)?;
+        let (side, placeholder, effective_max) =
+            (proc.token_size(), proc.image_token_id, proc.max_pixels);
+        return Ok(vision::Vision::new(
+            Box::new(proc),
+            side,
+            placeholder,
+            effective_max,
+            max_images,
+        ));
+    }
     let mut config = siphon::vision::VisionConfig::load(dir)?;
     config.max_pixels = max_pixels;
     let (side, placeholder) = (config.token_size(), config.image_token_id);
@@ -234,6 +247,7 @@ fn serve(args: Args, process_started: SystemTime) -> anyhow::Result<()> {
     if let Some(options) = &args.engine.vision {
         vocab.set_vision(Some(load_vision(
             &args.model_dir,
+            model_config.arch(),
             options.max_pixels,
             args.max_images,
         )?));
