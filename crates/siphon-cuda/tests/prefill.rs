@@ -32,7 +32,7 @@
 //! inputs (relative rounding up to 2^-4 per input) and are stored as E4M3 in the sliding
 //! ring (another 2^-4 step), so its state limit is 2^-3; the KL and top-1 limits stay.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{env, fs, path::PathBuf};
 

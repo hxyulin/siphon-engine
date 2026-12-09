@@ -12,18 +12,18 @@
 //! of the vocabulary into one outcome on each side, which only lowers it; with 256 tokens
 //! the remainder holds well under 1% of the probability at almost every position.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn main() -> anyhow::Result<()> {
     linux::main()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn main() {
     eprintln!("kvdiff needs the CUDA backend, which builds only on Linux");
     std::process::exit(1);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod linux {
     use std::{
         env, fs,

@@ -34,6 +34,7 @@ fn compile_candidate() -> anyhow::Result<Vec<u8>> {
             .join("attention_decode.cubin");
     let mut command = Command::new(nvcc::path());
     command
+        .envs(nvcc::host_env())
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(nvcc::flags(arch, cluster == "1", cfg!(fast_math)));
     let start = Instant::now();

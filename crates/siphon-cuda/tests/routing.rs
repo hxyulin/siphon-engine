@@ -1,7 +1,7 @@
 //! Routing and depth attention kernels against MLX outputs from
 //! `reference/fixtures/routing.py` and F64 host references.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

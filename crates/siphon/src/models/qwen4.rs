@@ -62,9 +62,9 @@ fn parse_meminfo_available_bytes(meminfo: &str) -> Option<usize> {
     None
 }
 
-/// Reads currently available host RAM (`MemAvailable`) from `/proc/meminfo` on Linux.
+/// Reads currently available host RAM (`MemAvailable` on Linux, `GlobalMemoryStatusEx` on Windows).
 ///
-/// Returns `None` on non-Linux hosts or if `/proc/meminfo` cannot be read.
+/// Returns `None` on unsupported platforms or if the OS query fails.
 #[must_use]
 pub fn available_host_ram_bytes() -> Option<usize> {
     #[cfg(target_os = "linux")]
@@ -72,7 +72,44 @@ pub fn available_host_ram_bytes() -> Option<usize> {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
         parse_meminfo_available_bytes(&text)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            dw_length: u32::try_from(size_of::<MemoryStatusEx>()).ok()?,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        // SAFETY: `status` is initialized with `dw_length == size_of::<MemoryStatusEx>()`,
+        // which is the sole precondition of Win32 `GlobalMemoryStatusEx`.
+        let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) };
+        if ok == 0 {
+            return None;
+        }
+        usize::try_from(status.ull_avail_phys).ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -592,5 +629,12 @@ mod tests {
             "expected >3.5M pooled tokens on 24 GiB GPU + 32 GiB RAM, got {}",
             plan.pooled_tokens
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn available_host_ram_reports_positive_bytes() {
+        let bytes = available_host_ram_bytes().expect("host RAM query should succeed");
+        assert!(bytes > (64usize << 20), "unexpectedly low RAM: {bytes}");
     }
 }

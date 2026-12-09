@@ -16,7 +16,7 @@
 //! - Exactness of the vectorized PDL `Elementwise::logit_softcap` (even `float4` and odd
 //!   `float2` rows) and `Misc::argmax_f32` (unaligned row strides, ties, NaN).
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

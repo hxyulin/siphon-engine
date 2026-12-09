@@ -76,18 +76,18 @@
 //! pass of each width from 1 to 8, each keeping one row, so the next starts one position
 //! later.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn main() -> anyhow::Result<()> {
     linux::main()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn main() {
     eprintln!("bench needs the CUDA backend, which builds only on Linux");
     std::process::exit(1);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod linux {
     use std::{
         collections::BTreeMap,

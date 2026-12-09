@@ -9,7 +9,7 @@
 //! - Against the decode GEMVs at one row and the prefill GEMM at m rows, which sum in
 //!   other orders: printed, and bounded by the reference bound of both.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

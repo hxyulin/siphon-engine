@@ -11,7 +11,7 @@
 //! `SIPHON_KV` passes its value as the server's `--kv`, to run the test with another cache
 //! format.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

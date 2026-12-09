@@ -25,7 +25,7 @@
 //!   enabled emits bit-identical tokens to single-row verify at both `T = 0` (greedy) and
 //!   `T = 0.8` (stochastic coupled race).
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{env, fs, path::PathBuf};
 

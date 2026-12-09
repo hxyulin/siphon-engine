@@ -24,7 +24,7 @@
 //!   reference's top-2 Markov logit gap at the first differing step must be at most 0.5,
 //!   four BF16 steps at the logits' magnitude.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{
     env, fs,

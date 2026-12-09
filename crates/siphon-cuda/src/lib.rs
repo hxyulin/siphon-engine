@@ -15,7 +15,7 @@
 //! feed the returned token into the next decode step.
 //!
 //! ```no_run
-//! # #[cfg(target_os = "linux")]
+//! # #[cfg(any(target_os = "linux", target_os = "windows"))]
 //! # mod linux {
 //! # use siphon as siphon_engine;
 //! use siphon_cuda::{
@@ -40,7 +40,7 @@
 //! # }
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 pub mod draft;
 mod gpu;

@@ -2,7 +2,7 @@
 //!
 //! The kernels copy MLX's summation order, so every comparison requires bit-exact output.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

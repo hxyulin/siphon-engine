@@ -25,18 +25,18 @@
 //! `draft::counted_ranking`, or by `--shortlist`, a token ranking of little-endian u32 ids,
 //! as Ingine's `draft_shortlist.bin`.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn main() -> anyhow::Result<()> {
     linux::main()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn main() {
     eprintln!("dspark needs the CUDA backend, which builds only on Linux");
     std::process::exit(1);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod linux {
     use std::{
         env, fs,

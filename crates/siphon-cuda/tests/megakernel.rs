@@ -8,7 +8,7 @@
 //!   cargo test --release -p siphon-cuda --test megakernel -- --ignored --test-threads=1 --nocapture
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{env, path::PathBuf};
 

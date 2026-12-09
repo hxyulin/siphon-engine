@@ -1,11 +1,11 @@
 //! Compiles the CUDA sources listed in `src/ops/cubins.txt` to cubins in `OUT_DIR`.
 //! The prefix cache records the resulting `SIPHON_KERNELS_HASH`.
 //!
-//! Only runs when targeting Linux. Finds `nvcc` through `NVCC`, then `CUDA_HOME`,
-//! then `PATH`. `SIPHON_CUDA_ARCH` overrides the target (`sm_120a` for Blackwell RTX 50-series
-//! and RTX PRO Blackwell; `sm_89` for Ada RTX 40-series, which sets `cfg(sm89)` and turns off
-//! Blackwell-only instructions). When `SIPHON_CUDA_ARCH` is unset on Linux, `build.rs` probes
-//! `nvidia-smi` for the local GPU's compute capability and falls back to `sm_120a`.
+//! Only runs when targeting Linux or Windows. Finds `nvcc` through `NVCC`, then `CUDA_HOME`,
+//! then `CUDA_PATH`, then `PATH`. `SIPHON_CUDA_ARCH` overrides the target (`sm_120a` for Blackwell
+//! RTX 50-series and RTX PRO Blackwell; `sm_89` for Ada RTX 40-series, which sets `cfg(sm89)` and
+//! turns off Blackwell-only instructions). When `SIPHON_CUDA_ARCH` is unset on Linux or Windows,
+//! `build.rs` probes `nvidia-smi` for the local GPU's compute capability and falls back to `sm_120a`.
 //!
 //! `SIPHON_CLUSTER16` (`1` or `0`) selects whether Blackwell `sm_120a` kernels use non-portable
 //! 16-block thread-block clusters (requiring 16 SMs/GPC, i.e. GB202: RTX 5090 and RTX PRO 6000)
@@ -41,9 +41,9 @@ fn gpu_supports_cluster16(name: &str) -> bool {
 }
 
 /// Resolves `(arch, sm89, cublas_fallback, cluster16, fast_math)` from environment overrides and
-/// local GPU detection (when targeting Linux outside docs.rs).
-fn resolve_target(target_linux: bool) -> (String, bool, bool, bool, bool) {
-    let detected = if target_linux && env::var_os("DOCS_RS").is_none() {
+/// local GPU detection (when targeting Linux or Windows outside docs.rs).
+fn resolve_target(target_cuda: bool) -> (String, bool, bool, bool, bool) {
+    let detected = if target_cuda && env::var_os("DOCS_RS").is_none() {
         detect_local_gpu()
     } else {
         None
@@ -85,8 +85,11 @@ fn main() {
     ] {
         println!("cargo::rerun-if-env-changed={var}");
     }
-    let target_linux = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
-    let (arch, sm89, cublas_fallback, cluster16, fast_math) = resolve_target(target_linux);
+    let target_cuda = matches!(
+        env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("linux" | "windows")
+    );
+    let (arch, sm89, cublas_fallback, cluster16, fast_math) = resolve_target(target_cuda);
     println!("cargo::rustc-env=SIPHON_CUDA_ARCH={arch}");
     println!("cargo::rustc-env=SIPHON_CLUSTER16={}", u8::from(cluster16));
     println!("cargo::rustc-check-cfg=cfg(sm89)");
@@ -105,7 +108,7 @@ fn main() {
     if fast_math {
         println!("cargo::rustc-cfg=fast_math");
     }
-    let hash = if target_linux {
+    let hash = if target_cuda {
         cubins::build(&arch, cluster16, fast_math)
     } else {
         "none".to_owned()

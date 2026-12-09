@@ -12,7 +12,7 @@
 //! The weights come from an integer hash that the fixture script and this file both
 //! implement, so full model shapes need no stored weights.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

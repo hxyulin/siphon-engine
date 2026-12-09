@@ -15,7 +15,7 @@
 //! The prompts are slices of the tokens of `reference/out/anyhow-chunked.safetensors` (or
 //! `SIPHON_CAPTURE`).
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{env, fs, ops::Range, path::PathBuf, sync::Arc, time::Duration};
 

@@ -14,7 +14,7 @@
 //!     --ignored --nocapture --test-threads 1
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

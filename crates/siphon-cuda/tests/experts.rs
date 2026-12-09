@@ -6,7 +6,7 @@
 //! bound described above `check_reference`, and the tests print how many differ from MLX.
 //! With the end of the MoE block, `expert_mlp` must equal `moe_conv_residual` bit for bit.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

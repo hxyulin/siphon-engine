@@ -11,7 +11,7 @@
 //! - the fold, summed in F64 before one rounding: bit-exact;
 //! - copies (the block's mask rows, the residual sum) and the Markov argmax: exact.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

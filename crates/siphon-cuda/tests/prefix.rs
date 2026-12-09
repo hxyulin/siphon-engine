@@ -18,7 +18,7 @@
 //! caches' format (`fp8` unless set, or `bf16`, `nvfp4`, `mixed`), and `SIPHON_KV_POOL_GIB`
 //! puts them in a page pool, as the server runs them.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{env, fs, path::PathBuf, thread, time::Duration};
 

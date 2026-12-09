@@ -7,7 +7,7 @@
 //! F32 sum once, adding half an F32 ulp, and the output rounds to BF16, adding half a
 //! BF16 ulp. The tests also print how far the FP8 products are from the BF16 ones.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::sync::OnceLock;
 

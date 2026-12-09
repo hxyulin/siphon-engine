@@ -21,7 +21,7 @@
 //! everything twice itself and compares. The child must finish first: two models do not
 //! fit the GPU at once.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{env, fs, path::PathBuf, process::Command};
 

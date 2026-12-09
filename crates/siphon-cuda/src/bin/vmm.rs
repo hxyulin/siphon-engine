@@ -5,12 +5,12 @@
 //! `vmm [--pages 2048] [--caches 16]`: maps chunks of one page in each of `--caches`
 //! buffers, as a 2,048-position chunk of FP8 global caches does.
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn main() {
     eprintln!("vmm needs Linux with an NVIDIA GPU");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[expect(clippy::too_many_lines, reason = "one measurement after another")]
 fn main() -> anyhow::Result<()> {
     use std::time::Instant;

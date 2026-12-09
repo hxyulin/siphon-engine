@@ -7,7 +7,7 @@
 //! cargo test --release -p siphon-cuda --test prefill_aux
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

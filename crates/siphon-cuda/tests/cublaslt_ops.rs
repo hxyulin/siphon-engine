@@ -1,5 +1,5 @@
 //! Correctness and CUDA-graph capture tests for the portable `cuBLASLt` GEMM backend.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use half::bf16;
 use siphon_cuda::{

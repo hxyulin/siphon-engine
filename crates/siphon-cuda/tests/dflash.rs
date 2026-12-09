@@ -36,7 +36,7 @@
 //! near-tie, a gap (or `kgap`) of at most `NEAR_TIE`. Later drafts follow another token
 //! and are not compared.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{collections::HashMap, env, fs, path::PathBuf, sync::Arc};
 

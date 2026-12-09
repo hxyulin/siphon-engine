@@ -168,7 +168,7 @@ pub fn run(
     process_started: SystemTime,
 ) -> Result<ExitCode, clap::Error> {
     let args = Args::from_matches(command, matches)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if env::var_os("CUDA_MODULE_LOADING").is_none() {
         // Include the loaded kernels in the CUDA memory check.
         // SAFETY: the CLI has not started any threads.

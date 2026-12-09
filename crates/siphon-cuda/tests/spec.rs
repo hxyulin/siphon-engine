@@ -23,7 +23,7 @@
 //! - `dflash_speculation_is_exact` (test C): test A's widths with Inco AI's DFlash 2
 //!   drafter in `SIPHON_DFLASH` (see `Dflash2Weights`).
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{
     env, fs,

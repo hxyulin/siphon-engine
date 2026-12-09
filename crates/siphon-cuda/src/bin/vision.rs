@@ -12,18 +12,18 @@
 //! so 1920x1080 is 96 x 54 patches. Times are the median of `--iters` encodes (default 20) after one warm-up,
 //! each measured from enqueue to stream synchronize.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn main() -> anyhow::Result<()> {
     linux::main()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn main() {
     eprintln!("vision needs the CUDA backend, which builds only on Linux");
     std::process::exit(1);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod linux {
     use std::{
         env, fs,

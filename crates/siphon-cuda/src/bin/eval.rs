@@ -29,18 +29,18 @@
 //! of WIDTH rows (1 to 8), each keeping every row, as speculative decoding verifies the
 //! anchor and drafts.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn main() -> anyhow::Result<()> {
     linux::main()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn main() {
     eprintln!("eval needs the CUDA backend, which builds only on Linux");
     std::process::exit(1);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod linux {
     use std::{env, fmt::Write as _, fs, path::PathBuf, time::Instant};
 

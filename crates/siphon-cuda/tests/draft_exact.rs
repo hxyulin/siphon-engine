@@ -16,7 +16,7 @@
 //! `<dir>/regex-readme-engine-draft.safetensors`. With `SIPHON_DSPARK_WRITE_GOLDEN=1` it
 //! writes that file instead.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{
     collections::HashMap,

@@ -14,7 +14,7 @@
 //! the cache differs. The tests also print the error against the reference on the BF16
 //! values, which is the quantization error.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 #[path = "attention/kernel_check.rs"]

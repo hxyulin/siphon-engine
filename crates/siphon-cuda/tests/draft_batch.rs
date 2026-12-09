@@ -10,7 +10,7 @@
 //!     cargo test --release -p siphon-cuda --test draft_batch -- --ignored --nocapture
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

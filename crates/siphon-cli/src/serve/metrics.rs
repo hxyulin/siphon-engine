@@ -198,6 +198,7 @@ impl SchedulerMetrics {
 
     #[cfg(any(
         target_os = "linux",
+        target_os = "windows",
         all(target_os = "macos", target_arch = "aarch64"),
         test
     ))]
@@ -212,6 +213,7 @@ impl SchedulerMetrics {
 
     #[cfg(any(
         target_os = "linux",
+        target_os = "windows",
         all(target_os = "macos", target_arch = "aarch64"),
         test
     ))]
@@ -221,6 +223,7 @@ impl SchedulerMetrics {
 
     #[cfg(any(
         target_os = "linux",
+        target_os = "windows",
         all(target_os = "macos", target_arch = "aarch64"),
         test
     ))]
@@ -231,7 +234,7 @@ impl SchedulerMetrics {
         *total_time += elapsed;
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn prefix_hit(&self, tier: siphon_cuda::spec::PrefixTier, tokens: usize, seconds: f64) {
         let index = match tier {
             siphon_cuda::spec::PrefixTier::Slot => 0,
@@ -243,7 +246,7 @@ impl SchedulerMetrics {
         *total_seconds += seconds;
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
     pub fn speculation(&self, proposed: usize, accepted: usize, fallback_steps: usize) {
         let mut state = self.state();
         state.proposed += proposed as u64;
@@ -344,6 +347,7 @@ impl SchedulerMetrics {
 /// Where an admitted request is in the scheduler.
 #[cfg(any(
     target_os = "linux",
+    target_os = "windows",
     all(target_os = "macos", target_arch = "aarch64"),
     test
 ))]
@@ -351,13 +355,14 @@ impl SchedulerMetrics {
 pub enum StreamPhase {
     Prefill,
     Decode,
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
     Parked,
 }
 
 /// Removes a request from the phase gauges when it leaves the scheduler.
 #[cfg(any(
     target_os = "linux",
+    target_os = "windows",
     all(target_os = "macos", target_arch = "aarch64"),
     test
 ))]
@@ -368,6 +373,7 @@ pub struct ActiveStream {
 
 #[cfg(any(
     target_os = "linux",
+    target_os = "windows",
     all(target_os = "macos", target_arch = "aarch64"),
     test
 ))]
@@ -386,7 +392,7 @@ impl ActiveStream {
         self.phase = phase;
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn metrics(&self) -> &SchedulerMetrics {
         &self.metrics
     }
@@ -394,6 +400,7 @@ impl ActiveStream {
 
 #[cfg(any(
     target_os = "linux",
+    target_os = "windows",
     all(target_os = "macos", target_arch = "aarch64"),
     test
 ))]

@@ -1,6 +1,6 @@
 //! Unit tests verifying every Qwen 4 MoE CUDA kernel in `ops::qwen4` against CPU F32 references.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 #![expect(
     clippy::cast_lossless,
     clippy::cast_possible_truncation,

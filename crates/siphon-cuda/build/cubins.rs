@@ -6,7 +6,9 @@ mod nvcc;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs, io,
+    env,
+    ffi::OsString,
+    fs, io,
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
@@ -18,6 +20,7 @@ const ROOT: &str = "src/ops";
 const COMPILER_ENV: &[&str] = &[
     "NVCC",
     "CUDA_HOME",
+    "CUDA_PATH",
     "NVCC_CCBIN",
     "NVCC_PREPEND_FLAGS",
     "NVCC_APPEND_FLAGS",
@@ -81,8 +84,9 @@ pub(super) fn build(arch: &str, cluster16: bool, fast_math: bool) -> String {
     }
 
     let nvcc = nvcc::path();
+    let host_env = nvcc::host_env();
     let flags = nvcc::flags(arch, cluster16, fast_math);
-    let settings = compiler_signature(&nvcc, &flags);
+    let settings = compiler_signature(&nvcc, &host_env, &flags);
     let mut dirty = units
         .values()
         .filter(|unit| !unit.is_fresh(&settings))
@@ -95,7 +99,7 @@ pub(super) fn build(arch: &str, cluster16: bool, fast_math: bool) -> String {
                 .len(),
         )
     });
-    compile(&dirty, &nvcc, &flags, &settings);
+    compile(&dirty, &nvcc, &host_env, &flags, &settings);
 
     let mut dependencies = BTreeSet::new();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -112,11 +116,21 @@ pub(super) fn build(arch: &str, cluster16: bool, fast_math: bool) -> String {
     format!("{hash:016x}")
 }
 
-fn compiler_signature(nvcc: &Path, flags: &[String]) -> [u8; 32] {
+fn compiler_signature(
+    nvcc: &Path,
+    host_env: &[(OsString, OsString)],
+    flags: &[String],
+) -> [u8; 32] {
     let version = Command::new(nvcc)
+        .envs(host_env.iter().map(|(k, v)| (k, v)))
         .arg("--version")
         .output()
-        .unwrap_or_else(|err| panic!("running {}: {err}; set NVCC or CUDA_HOME", nvcc.display()));
+        .unwrap_or_else(|err| {
+            panic!(
+                "running {}: {err}; set NVCC, CUDA_HOME, or CUDA_PATH",
+                nvcc.display()
+            )
+        });
     assert!(
         version.status.success(),
         "{} --version failed",
@@ -125,6 +139,12 @@ fn compiler_signature(nvcc: &Path, flags: &[String]) -> [u8; 32] {
     let mut settings = Sha256::new();
     settings.update(b"siphon cubin v1\0");
     settings.update(version.stdout);
+    for (key, value) in host_env {
+        settings.update(key.as_encoded_bytes());
+        settings.update([0]);
+        settings.update(value.as_encoded_bytes());
+        settings.update([0]);
+    }
     for flag in flags {
         settings.update(flag.as_bytes());
         settings.update([0]);
@@ -158,7 +178,13 @@ fn compiler_signature(nvcc: &Path, flags: &[String]) -> [u8; 32] {
     settings.finalize().into()
 }
 
-fn compile(units: &[&Unit], nvcc: &Path, flags: &[String], settings: &[u8]) {
+fn compile(
+    units: &[&Unit],
+    nvcc: &Path,
+    host_env: &[(OsString, OsString)],
+    flags: &[String],
+    settings: &[u8],
+) {
     if units.is_empty() {
         return;
     }
@@ -170,7 +196,7 @@ fn compile(units: &[&Unit], nvcc: &Path, flags: &[String], settings: &[u8]) {
     let worker = || loop {
         let unit = lock.lock().expect("lock CUDA compile queue").next();
         match unit {
-            Some(unit) => unit.compile(nvcc, flags, settings),
+            Some(unit) => unit.compile(nvcc, host_env, flags, settings),
             None => break,
         }
     };
@@ -200,11 +226,18 @@ impl Unit {
             })
     }
 
-    fn compile(&self, nvcc: &Path, flags: &[String], settings: &[u8]) {
+    fn compile(
+        &self,
+        nvcc: &Path,
+        host_env: &[(OsString, OsString)],
+        flags: &[String],
+        settings: &[u8],
+    ) {
         discard(&self.stamp);
         let started = SystemTime::now();
         eprintln!("nvcc {}", self.source.display());
         let status = Command::new(nvcc)
+            .envs(host_env.iter().map(|(k, v)| (k, v)))
             .args(flags)
             .args(["-MD", "-MT", "cubin", "-MF"])
             .arg(&self.deps)
@@ -265,7 +298,9 @@ fn read_dependencies(path: &Path) -> io::Result<Vec<PathBuf>> {
         match ch {
             '\\' => {
                 let next = chars.next().ok_or(io::ErrorKind::InvalidData)?;
-                if next != '\n' {
+                if next == '\r' {
+                    let _ = chars.next_if_eq(&'\n');
+                } else if next != '\n' {
                     word.push(next);
                 }
             }

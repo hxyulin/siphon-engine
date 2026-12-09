@@ -4,7 +4,7 @@
 //! bit for bit. The products are checked against an F64 reference over the dequantized
 //! weights, and the tests also print RMS distance from the BF16 products.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::sync::OnceLock;
 

@@ -157,19 +157,19 @@ pub fn command() -> Command {
 /// Returns an error if arguments are invalid, CUDA is unavailable, or execution fails.
 pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     let args = Args::from_arg_matches_mut(&mut matches)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
-        linux::run(args)
+        cuda::run(args)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = args;
-        anyhow::bail!("siphon bench requires Linux with CUDA")
+        anyhow::bail!("siphon bench requires Linux or Windows with CUDA")
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod cuda {
     use std::{fs, path::Path, time::Instant};
 
     use anyhow::{Context as _, bail, ensure};

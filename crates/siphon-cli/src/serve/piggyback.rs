@@ -13,8 +13,8 @@ use siphon::prefix_hash::prefix_boundary;
 
 /// Snapshot of one active request's scheduling metadata for piggyback planning.
 #[cfg_attr(
-    all(not(target_os = "linux"), not(test)),
-    expect(dead_code, reason = "used by the Linux engine and host unit tests")
+    all(not(any(target_os = "linux", target_os = "windows")), not(test)),
+    expect(dead_code, reason = "used by the CUDA engine and host unit tests")
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrefillCandidate {
@@ -41,8 +41,8 @@ pub struct PrefillCandidate {
 impl PrefillCandidate {
     /// Remaining prompt tokens for a live prefilling candidate.
     #[cfg_attr(
-        all(not(target_os = "linux"), not(test)),
-        expect(dead_code, reason = "used by the Linux engine and host unit tests")
+        all(not(any(target_os = "linux", target_os = "windows")), not(test)),
+        expect(dead_code, reason = "used by the CUDA engine and host unit tests")
     )]
     #[must_use]
     pub fn remaining(self) -> usize {
@@ -52,8 +52,8 @@ impl PrefillCandidate {
 
 /// One carved prefill slice chosen to piggyback onto an active decode/verify pass.
 #[cfg_attr(
-    all(not(target_os = "linux"), not(test)),
-    expect(dead_code, reason = "used by the Linux engine and host unit tests")
+    all(not(any(target_os = "linux", target_os = "windows")), not(test)),
+    expect(dead_code, reason = "used by the CUDA engine and host unit tests")
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PiggybackSlice {
@@ -83,8 +83,8 @@ impl PiggybackSlice {
 
 /// Scheduling decision for one turn of the batched engine loop.
 #[cfg_attr(
-    all(not(target_os = "linux"), not(test)),
-    expect(dead_code, reason = "used by the Linux engine and host unit tests")
+    all(not(any(target_os = "linux", target_os = "windows")), not(test)),
+    expect(dead_code, reason = "used by the CUDA engine and host unit tests")
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TurnPlan {
@@ -200,8 +200,8 @@ pub fn unpack_prefill_tokens(
 /// requests). If no eligible slice fits without parking, returns
 /// [`TurnPlan::ExclusivePrefill`] so `prefill_chunk` can invoke `room_for` to park victims.
 #[cfg_attr(
-    all(not(target_os = "linux"), not(test)),
-    expect(dead_code, reason = "used by the Linux engine and host unit tests")
+    all(not(any(target_os = "linux", target_os = "windows")), not(test)),
+    expect(dead_code, reason = "used by the CUDA engine and host unit tests")
 )]
 pub fn plan_piggyback(
     candidates: &[PrefillCandidate],

@@ -672,3 +672,40 @@ impl Drop for Pooled {
         let _ = unsafe { sys::cuMemAddressFree(self.base, self.reserved) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_and_host_vmm_probe() -> anyhow::Result<()> {
+        let gpu = crate::Gpu::new(0)?;
+        let ctx = gpu.context();
+        let stream = gpu.stream();
+        let (min, rec) = granularity(ctx)?;
+        assert!(min > 0 && rec >= min);
+
+        let dev_pool = PagePool::new_device_lazy(ctx, 2)?;
+        let mut dev_buf = Pooled::reserve(&dev_pool, 2 * min)?;
+        dev_buf.map_to(min, stream)?;
+        stream.synchronize()?;
+        dev_buf.unmap_from(0)?;
+
+        if host_vmm_supported(ctx) {
+            let (hmin, hrec) = host_granularity(ctx)?;
+            eprintln!(
+                "host VMM supported: min={} KiB, rec={} KiB",
+                hmin >> 10,
+                hrec >> 10
+            );
+            let host_pool = PagePool::new_host_lazy(ctx, 2)?;
+            let mut host_buf = Pooled::reserve(&host_pool, 2 * hmin)?;
+            host_buf.map_to(hmin, stream)?;
+            stream.synchronize()?;
+            host_buf.unmap_from(0)?;
+        } else {
+            eprintln!("host VMM not supported on this platform/driver (fallback active)");
+        }
+        Ok(())
+    }
+}

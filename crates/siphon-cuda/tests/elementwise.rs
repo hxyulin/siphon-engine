@@ -6,7 +6,7 @@
 //! The F32 logit softcap shows those differences directly; a BF16 result can land one
 //! ulp away, though none does in this fixture.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

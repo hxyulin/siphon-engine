@@ -55,8 +55,8 @@ const CANCELLED: &str = "the server stopped before the request finished";
 
 /// What a request asks the engine for.
 #[cfg_attr(
-    not(target_os = "linux"),
-    expect(dead_code, reason = "only the Linux engine runs jobs")
+    not(any(target_os = "linux", target_os = "windows")),
+    expect(dead_code, reason = "only the CUDA engine runs jobs")
 )]
 pub struct Job {
     pub prompt: Vec<u32>,
@@ -85,8 +85,8 @@ pub struct Job {
     control: Option<Arc<Control>>,
     /// When the job was made, for the queue's order.
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only the Linux engine runs jobs")
+        not(any(target_os = "linux", target_os = "windows")),
+        expect(dead_code, reason = "only the CUDA engine runs jobs")
     )]
     queued: std::time::Instant,
 }
@@ -136,8 +136,8 @@ impl Job {
 
     /// The key the prefix cache matches the prompt by.
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only the Linux engine runs jobs")
+        not(any(target_os = "linux", target_os = "windows")),
+        expect(dead_code, reason = "only the CUDA engine runs jobs")
     )]
     fn key(&self) -> &[u32] {
         self.key.as_deref().unwrap_or(&self.prompt)
@@ -145,7 +145,11 @@ impl Job {
 
     /// Whether a drain gave up on the job ([`Engine::cancel`]).
     #[cfg_attr(
-        not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+        not(any(
+            target_os = "linux",
+            target_os = "windows",
+            all(target_os = "macos", target_arch = "aarch64")
+        )),
         expect(dead_code, reason = "only GPU backends run jobs")
     )]
     fn cancelled(&self) -> bool {
@@ -156,7 +160,11 @@ impl Job {
 
     /// Counts the job as running rather than waiting.
     #[cfg_attr(
-        not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+        not(any(
+            target_os = "linux",
+            target_os = "windows",
+            all(target_os = "macos", target_arch = "aarch64")
+        )),
         expect(dead_code, reason = "only GPU backends run jobs")
     )]
     fn start(&mut self) {
@@ -199,7 +207,7 @@ impl Load {
 #[derive(Debug, Default)]
 struct Control {
     metrics: Arc<SchedulerMetrics>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     kv_pool: std::sync::OnceLock<siphon_cuda::vmm::PagePoolUsage>,
     /// New jobs are refused ([`Engine::drain`]).
     draining: AtomicBool,
@@ -254,6 +262,7 @@ pub use siphon::SamplingParams as Sampling;
 #[cfg_attr(
     not(any(
         target_os = "linux",
+        target_os = "windows",
         all(target_os = "macos", target_arch = "aarch64"),
         test
     )),
@@ -278,6 +287,7 @@ pub const SMALL_TOKENS_CAP: usize = 9;
 #[cfg_attr(
     not(any(
         target_os = "linux",
+        target_os = "windows",
         all(target_os = "macos", target_arch = "aarch64"),
         test
     )),
@@ -309,6 +319,7 @@ impl Event {
     #[cfg_attr(
         not(any(
             target_os = "linux",
+            target_os = "windows",
             all(target_os = "macos", target_arch = "aarch64"),
             test
         )),
@@ -328,8 +339,8 @@ impl Event {
 
 /// Whether the concatenation `first ++ second` starts with `prefix`, without allocating.
 #[cfg_attr(
-    all(not(target_os = "linux"), not(test)),
-    expect(dead_code, reason = "used by the Linux engine and tests")
+    all(not(any(target_os = "linux", target_os = "windows")), not(test)),
+    expect(dead_code, reason = "used by the CUDA engine and tests")
 )]
 pub(crate) fn starts_with_chained(first: &[u32], second: &[u32], prefix: &[u32]) -> bool {
     if prefix.len() > first.len() + second.len() {
@@ -559,13 +570,13 @@ impl Engine {
 
     /// Writes server-wide metrics from the scheduler.
     pub fn write_metrics(&self, out: &mut String) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         let pages = self
             .control
             .kv_pool
             .get()
             .and_then(siphon_cuda::vmm::PagePoolUsage::pages);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let pages = None;
         self.control.metrics.write(out, self.streams, pages);
     }
@@ -663,19 +674,23 @@ impl Engine {
     }
 }
 
-#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "windows",
+    all(target_os = "macos", target_arch = "aarch64")
+)))]
 pub fn start(
     _options: &Options,
     _stop: Vec<u32>,
     _warmup: Vec<u32>,
     _calibrate: Vec<u32>,
 ) -> anyhow::Result<Engine> {
-    anyhow::bail!("the engine requires Linux with CUDA or Apple Silicon macOS with MLX")
+    anyhow::bail!("the engine requires Linux/Windows with CUDA or Apple Silicon macOS with MLX")
 }
 
 mod batch;
 pub use batch::start_continuous_batch as start_batch_model;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod qwen4;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -683,10 +698,10 @@ mod mlx;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use mlx::start;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use cuda::start;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod cuda {
     use std::{
         collections::VecDeque,
@@ -4332,8 +4347,8 @@ mod cuda {
 /// (`>= 0.50`) and low (`< 0.50`) groups. Each chunk is canonicalized in ascending `slot`
 /// order so pre-drafted slot caches remain hits when group membership is unchanged.
 #[cfg_attr(
-    all(not(target_os = "linux"), not(test)),
-    expect(dead_code, reason = "only the Linux engine schedules micro-batches")
+    all(not(any(target_os = "linux", target_os = "windows")), not(test)),
+    expect(dead_code, reason = "only the CUDA engine schedules micro-batches")
 )]
 fn group_spec_chunks(
     items: &[(usize, usize, Option<f32>)],
@@ -4400,8 +4415,8 @@ fn group_spec_chunks(
 /// What `admit` may start next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
-    all(not(target_os = "linux"), not(test)),
-    expect(dead_code, reason = "only the Linux engine schedules admissions")
+    all(not(any(target_os = "linux", target_os = "windows")), not(test)),
+    expect(dead_code, reason = "only the CUDA engine schedules admissions")
 )]
 enum Pick {
     Waiting(usize),
@@ -4416,8 +4431,8 @@ enum Pick {
 ///    `age_limit`. Inside each group of waiting jobs older than the next parked request (or
 ///    after all parked requests), shorter prompts still go first.
 #[cfg_attr(
-    all(not(target_os = "linux"), not(test)),
-    expect(dead_code, reason = "only the Linux engine schedules admissions")
+    all(not(any(target_os = "linux", target_os = "windows")), not(test)),
+    expect(dead_code, reason = "only the CUDA engine schedules admissions")
 )]
 fn admit_order(
     now: std::time::Instant,

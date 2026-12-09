@@ -9,7 +9,7 @@
 //! Each case runs on sliding rings of 1024 and 1032 slots with a window of 1024, before,
 //! across and after the wrap, and on global caches in BF16 and FP8.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

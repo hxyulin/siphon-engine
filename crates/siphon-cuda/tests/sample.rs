@@ -8,7 +8,7 @@
 //! - The race's noise and draws match the host port, `siphon::race`, which the draft's
 //!   measurements use.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::sync::Arc;
 

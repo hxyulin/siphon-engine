@@ -24,7 +24,7 @@
 //! bundled draft; `speculation_returns_after_batch_dflash` does the same with the drafter
 //! in `SIPHON_DFLASH`, and passes without it.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{env, fs, path::PathBuf};
 

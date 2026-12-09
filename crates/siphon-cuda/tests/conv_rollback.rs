@@ -5,7 +5,7 @@
 //!
 //! Asserts 0-ULP bit-exact parity against a CPU reference across every `accepted` in `0..8`.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

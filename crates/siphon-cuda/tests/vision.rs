@@ -15,7 +15,7 @@
 //!     cargo test --release -p siphon-cuda --test vision -- --ignored --nocapture
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{env, fs, path::PathBuf};
 

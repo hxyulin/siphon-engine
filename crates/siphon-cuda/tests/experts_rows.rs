@@ -9,7 +9,7 @@
 //!   the tests print how many values differ and require the outputs' relative RMS
 //!   difference to stay below 2^-7, one BF16 rounding step.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

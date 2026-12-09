@@ -11,7 +11,7 @@ use crate::serve::{engine, vision};
 
 /// Granularity of --draft-shortlist and --draft-context-rows.
 const DRAFT_HEAD_BUCKET: usize = 1024;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 const _: () = assert!(DRAFT_HEAD_BUCKET == siphon_cuda::draft::HEAD_BUCKET);
 
 /// Tokens per second each decoding request gets at least while another prefills.
@@ -19,7 +19,7 @@ const DECODE_FLOOR: f64 = 20.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum Backend {
-    /// CUDA on NVIDIA GPUs under Linux.
+    /// CUDA on NVIDIA GPUs under Linux and Windows.
     Cuda,
     /// Baseline MLX-LM on Apple Silicon.
     Mlx,
@@ -27,7 +27,7 @@ pub(super) enum Backend {
 
 impl Backend {
     fn native() -> Option<Self> {
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "windows")) {
             Some(Self::Cuda)
         } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             Some(Self::Mlx)

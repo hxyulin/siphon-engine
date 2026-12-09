@@ -1,7 +1,7 @@
 //! Message gates, decode prologue, and argmax against MLX outputs from
 //! `reference/fixtures/misc.py` and F64 host references.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 mod common;
 

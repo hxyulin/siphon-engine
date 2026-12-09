@@ -26,7 +26,7 @@
 //!   for each shared row, bit for bit, and so do rows 0..=j when the rows after j change,
 //!   and 8 verifies of one row each.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{env, fs, path::PathBuf};
 

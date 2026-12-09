@@ -197,15 +197,15 @@ pub struct Siphon {
 }
 
 impl Siphon {
-    /// Loads a checkpoint directory using the native GPU backend (CUDA on Linux, MLX on Apple
-    /// Silicon), auto-detecting `ModelConfig`, `ChatProtocol`, and `generation_config.json`.
+    /// Loads a checkpoint directory using the native GPU backend (CUDA on Linux/Windows, MLX on
+    /// Apple Silicon), auto-detecting `ModelConfig`, `ChatProtocol`, and `generation_config.json`.
     pub fn load(model_dir: impl AsRef<Path>, options: &EngineOptions) -> anyhow::Result<Self> {
         let dir = model_dir.as_ref();
         let model_config = ModelConfig::load(dir)?;
         let vocab = Vocab::load(dir)?;
         let sampling_defaults = SamplingDefaults::load(dir)?;
         let model_name = model_config.default_model_name(dir);
-        let warmup = if cfg!(target_os = "linux") {
+        let warmup = if cfg!(any(target_os = "linux", target_os = "windows")) {
             vocab
                 .render(
                     &[json!({

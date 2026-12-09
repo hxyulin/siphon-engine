@@ -39,7 +39,7 @@
 //!
 //! `SIPHON_SAMPLING_SEEDS` sets the seeds per sample (default 1000).
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{
     collections::HashMap,
