@@ -50,4 +50,6 @@ pub use qwen4::{
     Qwen4Config, Qwen4LayerType, Qwen4RopeParameters, Qwen4VisionConfig, Qwen4VisionTokens,
     TokenIdOrList, compute_mrope_positions,
 };
-pub use runtime::{BackendKind, BatchMedia, BatchModel, SamplingParams, SpecStepOutput};
+pub use runtime::{
+    BackendKind, BatchMedia, BatchModel, BatchPrefillResult, SamplingParams, SpecStepOutput,
+};

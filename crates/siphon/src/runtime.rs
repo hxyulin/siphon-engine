@@ -86,6 +86,19 @@ pub struct BatchMedia<'a> {
     pub image: &'a crate::vision::PreparedImage,
 }
 
+/// Output of a prefix-cache-aware multimodal prefill into one [`BatchModel`] slot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatchPrefillResult {
+    /// First generated token ID sampled from the final prompt position.
+    pub first_token: u32,
+    /// Number of leading prompt tokens restored from prefix cache (`0` on miss).
+    pub cached_tokens: usize,
+    /// Wall time spent encoding uncached images/video frames on the GPU, in seconds.
+    pub vision_seconds: f64,
+    /// Number of media items satisfied from prefix cache or vision embedding cache.
+    pub vision_cached: usize,
+}
+
 /// Architecture- and backend-agnostic continuous-batching + solo-speculation model interface.
 ///
 /// Any loaded model (Qwen 4 MoE, future Llama / Qwen 3 / DeepSeek CUDA or Metal models, or
@@ -139,8 +152,43 @@ pub trait BatchModel {
         )
     }
 
+    /// Prefills `prompt` into `slot` using an optional prefix cache keyed by `key` (which
+    /// embeds image/video content hashes for multimodal prompts) and saves prefix snapshots at
+    /// `save_points`.
+    ///
+    /// Default implementation delegates to [`Self::prefill_slot_multimodal`] with zero cached tokens.
+    fn prefill_slot_cached(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        _key: &[u32],
+        media: &[BatchMedia<'_>],
+        _save_points: &[usize],
+        sampling: Self::Sampling,
+    ) -> anyhow::Result<BatchPrefillResult> {
+        let (first_token, vision_seconds, vision_cached) =
+            self.prefill_slot_multimodal(slot, prompt, media, sampling)?;
+        Ok(BatchPrefillResult {
+            first_token,
+            cached_tokens: 0,
+            vision_seconds,
+            vision_cached,
+        })
+    }
+
     /// Current sequence length (in tokens) stored in `slot`.
     fn slot_position(&self, slot: usize) -> usize;
+
+    /// Maximum draft tokens per stream supported by [`Self::step_batch_spec`] (`0` if batched
+    /// speculation is unavailable or unreserved).
+    fn max_batch_spec_draft(&self) -> usize {
+        0
+    }
+
+    /// Maximum total verification rows `batch * (k_draft + 1)` reserved for [`Self::step_batch_spec`].
+    fn max_batch_spec_verify_rows(&self) -> usize {
+        0
+    }
 
     /// Runs one speculative decode step on slot 0 when running solo with a synced drafter.
     fn spec_step_slot0(
@@ -149,6 +197,21 @@ pub trait BatchModel {
         max_remaining: usize,
         sampling: Self::Sampling,
     ) -> anyhow::Result<SpecStepOutput>;
+
+    /// Runs one batched speculative decode round across `slots` drafting `k_draft` tokens per
+    /// stream, returning one [`SpecStepOutput`] per slot.
+    fn step_batch_spec(
+        &mut self,
+        _slots: &[usize],
+        _tokens: &[u32],
+        _k_draft: usize,
+        _samplings: &[Self::Sampling],
+    ) -> anyhow::Result<Vec<SpecStepOutput>> {
+        anyhow::bail!(
+            "batched speculative decoding is not supported by the {} backend",
+            self.name()
+        )
+    }
 
     /// Runs one batched plain decode step across `slots` (aligned 1-to-1 with `tokens` and
     /// `samplings`), returning one next token ID per slot.

@@ -8,7 +8,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::Path,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, bail, ensure};
@@ -17,7 +17,7 @@ use cudarc::driver::{
     DevicePtrMut as _, DeviceRepr, ValidAsZeroBits,
 };
 use half::bf16;
-use siphon::{BatchMedia, Qwen4Config, compute_mrope_positions};
+use siphon::{BatchMedia, BatchPrefillResult, Qwen4Config, compute_mrope_positions};
 
 use crate::{
     DeviceIn, DeviceOut, Gpu,
@@ -41,6 +41,10 @@ use crate::{
         },
         flashhead::MtpFlashHead,
         mtp_adaptive::{MAX_SAMPLED_ADAPTIVE_DRAFT, MtpAdaptiveController},
+        prefix_cache::{
+            GdnRecSnapshot, MtpPrefixSnapshot, QsaKvSnapshot, QsaStateSnapshot, Qwen4PrefixCache,
+            Qwen4PrefixSnapshot,
+        },
         vision::Qwen4VisionTower,
         weights::{
             HyperConnectionWeights, PleNgramTable, Qwen4Abliteration, Qwen4AttnWeights,
@@ -107,6 +111,10 @@ pub const MAX_QWEN4_BATCH: usize = 128;
 /// Maximum total target verification rows (`B * (k + 1)`) in one batched speculative round
 /// (`step_batch_spec`), supporting e.g. `B = 64 x w = 4` or `B = 32 x w = 8`.
 pub const MAX_QWEN4_BATCH_VERIFY: usize = 256;
+
+/// Cap per-cache captured batched CUDA graphs so fluctuating batch sizes (`1..=64`) keep
+/// driver graph memory strictly bounded.
+const MAX_BATCH_GRAPHS: usize = 16;
 
 /// Result of one speculative MTP decode round.
 #[derive(Debug, Clone)]
@@ -448,6 +456,63 @@ impl QsaKvCache {
                 }
             }
         }
+    }
+
+    fn snapshot(
+        &self,
+        stream: &Arc<CudaStream>,
+        positions: usize,
+        cfg: &Qwen4Config,
+    ) -> anyhow::Result<QsaKvSnapshot> {
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let scale_dim = cfg.num_key_value_heads * (cfg.head_dim / 32);
+        match self {
+            Self::Bf16 { k, v } => Ok(QsaKvSnapshot::Bf16 {
+                k: stream.clone_dtoh(&k.slice(..positions * kv_dim))?,
+                v: stream.clone_dtoh(&v.slice(..positions * kv_dim))?,
+            }),
+            Self::Fp8Gpu { k_q, k_s, v_q, v_s } | Self::Fp8Host { k_q, k_s, v_q, v_s } => {
+                Ok(QsaKvSnapshot::Quant {
+                    k_q: stream.clone_dtoh(&k_q.slice(..positions * kv_dim))?,
+                    k_s: stream.clone_dtoh(&k_s.slice(..positions * scale_dim))?,
+                    v_q: stream.clone_dtoh(&v_q.slice(..positions * kv_dim))?,
+                    v_s: stream.clone_dtoh(&v_s.slice(..positions * scale_dim))?,
+                })
+            }
+            Self::Nvfp4Host { k_q, k_s, v_q, v_s } => Ok(QsaKvSnapshot::Quant {
+                k_q: stream.clone_dtoh(&k_q.slice(..positions * (kv_dim / 2)))?,
+                k_s: stream.clone_dtoh(&k_s.slice(..positions * scale_dim))?,
+                v_q: stream.clone_dtoh(&v_q.slice(..positions * (kv_dim / 2)))?,
+                v_s: stream.clone_dtoh(&v_s.slice(..positions * scale_dim))?,
+            }),
+        }
+    }
+
+    fn restore(&mut self, stream: &Arc<CudaStream>, snap: &QsaKvSnapshot) -> anyhow::Result<()> {
+        match (self, snap) {
+            (Self::Bf16 { k, v }, QsaKvSnapshot::Bf16 { k: sk, v: sv }) => {
+                stream.memcpy_htod(sk, &mut k.slice_mut(..sk.len()))?;
+                stream.memcpy_htod(sv, &mut v.slice_mut(..sv.len()))?;
+            }
+            (
+                Self::Fp8Gpu { k_q, k_s, v_q, v_s }
+                | Self::Fp8Host { k_q, k_s, v_q, v_s }
+                | Self::Nvfp4Host { k_q, k_s, v_q, v_s },
+                QsaKvSnapshot::Quant {
+                    k_q: skq,
+                    k_s: sks,
+                    v_q: svq,
+                    v_s: svs,
+                },
+            ) => {
+                stream.memcpy_htod(skq, &mut k_q.slice_mut(..skq.len()))?;
+                stream.memcpy_htod(sks, &mut k_s.slice_mut(..sks.len()))?;
+                stream.memcpy_htod(svq, &mut v_q.slice_mut(..svq.len()))?;
+                stream.memcpy_htod(svs, &mut v_s.slice_mut(..svs.len()))?;
+            }
+            _ => bail!("QSA KV snapshot format mismatch"),
+        }
+        Ok(())
     }
 
     fn needed_pages(&self, positions: usize, cfg: &Qwen4Config) -> (usize, usize) {
@@ -972,6 +1037,24 @@ impl GdnRecurrentBuf {
         Ok(())
     }
 
+    fn snapshot(&self, stream: &Arc<CudaStream>) -> anyhow::Result<GdnRecSnapshot> {
+        match self {
+            Self::F32(b) => Ok(GdnRecSnapshot::F32(stream.clone_dtoh(b)?)),
+            Self::U16 { buf, .. } => Ok(GdnRecSnapshot::U16(stream.clone_dtoh(buf)?)),
+            Self::Fp8(b) => Ok(GdnRecSnapshot::Fp8(stream.clone_dtoh(b)?)),
+        }
+    }
+
+    fn restore(&mut self, stream: &Arc<CudaStream>, snap: &GdnRecSnapshot) -> anyhow::Result<()> {
+        match (self, snap) {
+            (Self::F32(b), GdnRecSnapshot::F32(s)) => stream.memcpy_htod(s, b)?,
+            (Self::U16 { buf, .. }, GdnRecSnapshot::U16(s)) => stream.memcpy_htod(s, buf)?,
+            (Self::Fp8(b), GdnRecSnapshot::Fp8(s)) => stream.memcpy_htod(s, b)?,
+            _ => bail!("GDN recurrent state snapshot format mismatch"),
+        }
+        Ok(())
+    }
+
     fn device_ptr(&self, stream: &Arc<CudaStream>) -> u64 {
         match self {
             Self::F32(b) => b.device_ptr(stream).0,
@@ -1256,6 +1339,53 @@ impl QsaState {
         self.kv.ensure_mapped(positions, cfg, stream)
     }
 
+    fn snapshot(
+        &self,
+        stream: &Arc<CudaStream>,
+        positions: usize,
+        cfg: &Qwen4Config,
+    ) -> anyhow::Result<QsaStateSnapshot> {
+        let groups = positions.div_ceil(cfg.indexer_compress_ratio);
+        let k_comp_elems = groups * cfg.indexer_head_dim;
+        Ok(QsaStateSnapshot {
+            idx_tail: stream.clone_dtoh(&self.idx_tail)?,
+            k_comp: if k_comp_elems > 0 {
+                stream.clone_dtoh(&self.k_comp_cache.slice(..k_comp_elems))?
+            } else {
+                Vec::new()
+            },
+            kv: if positions > 0 {
+                self.kv.snapshot(stream, positions, cfg)?
+            } else {
+                match self.kv {
+                    QsaKvCache::Bf16 { .. } => QsaKvSnapshot::Bf16 {
+                        k: Vec::new(),
+                        v: Vec::new(),
+                    },
+                    QsaKvCache::Fp8Gpu { .. }
+                    | QsaKvCache::Fp8Host { .. }
+                    | QsaKvCache::Nvfp4Host { .. } => QsaKvSnapshot::Quant {
+                        k_q: Vec::new(),
+                        k_s: Vec::new(),
+                        v_q: Vec::new(),
+                        v_s: Vec::new(),
+                    },
+                }
+            },
+        })
+    }
+
+    fn restore(&mut self, stream: &Arc<CudaStream>, snap: &QsaStateSnapshot) -> anyhow::Result<()> {
+        stream.memcpy_htod(&snap.idx_tail, &mut self.idx_tail)?;
+        if !snap.k_comp.is_empty() {
+            stream.memcpy_htod(
+                &snap.k_comp,
+                &mut self.k_comp_cache.slice_mut(..snap.k_comp.len()),
+            )?;
+        }
+        self.kv.restore(stream, &snap.kv)
+    }
+
     fn unmap_all(&mut self) -> anyhow::Result<()> {
         self.k_comp_cache.unmap_all()?;
         self.kv.unmap_all()
@@ -1387,6 +1517,7 @@ struct ExtraMtpSlot {
 
 /// Multi-slot batched speculative verification + batched MTP drafting runtime.
 struct BatchSpecRuntime {
+    max_draft: usize,
     max_verify_rows: usize,
     extra_mtp: Vec<ExtraMtpSlot>,
     mtp_qsa_ptrs: QsaBatchPtrs,
@@ -3627,6 +3758,7 @@ pub struct Qwen4Model {
     rope_delta: i32,
     decode_graphs: GraphCache<(bool, bool)>,
     batch: Option<BatchRuntime>,
+    prefix_cache: Option<Qwen4PrefixCache>,
 }
 
 impl std::fmt::Debug for Qwen4Model {
@@ -3911,7 +4043,26 @@ impl Qwen4Model {
             rope_delta: 0,
             decode_graphs: GraphCache::default(),
             batch: None,
+            prefix_cache: None,
         })
+    }
+
+    /// Enables or disables the host-RAM LRU prefix cache (0 bytes GPU VRAM).
+    ///
+    /// Pass `max_entries == 0` to disable and free any cached prefix snapshots.
+    pub fn enable_prefix_cache(&mut self, max_entries: usize, max_bytes: usize, ttl: Duration) {
+        if max_entries == 0 || max_bytes == 0 {
+            self.prefix_cache = None;
+        } else {
+            self.prefix_cache = Some(Qwen4PrefixCache::new(max_entries, max_bytes, ttl));
+        }
+    }
+
+    /// Clears all cached prefix snapshots without disabling the prefix cache.
+    pub fn clear_prefix_cache(&mut self) {
+        if let Some(cache) = &mut self.prefix_cache {
+            cache.clear();
+        }
     }
 
     /// Attaches Qwen 4's 27-layer CUDA vision tower to enable multimodal (`--vision`) prefill.
@@ -4030,7 +4181,12 @@ impl Qwen4Model {
         }
         if let Some(batch) = &mut self.batch {
             batch.graphs.clear();
+            if let Some(spec) = &mut batch.spec {
+                spec.verify_graphs.clear();
+                spec.mtp_step_graphs.clear();
+            }
         }
+        self.clear_prefix_cache();
         Ok(())
     }
 
@@ -12539,6 +12695,7 @@ impl Qwen4Model {
         };
 
         batch_rt.spec = Some(BatchSpecRuntime {
+            max_draft,
             max_verify_rows,
             extra_mtp,
             mtp_qsa_ptrs,
@@ -12587,6 +12744,48 @@ impl Qwen4Model {
             mtp_step_graphs: GraphCache::default(),
         });
         Ok(())
+    }
+
+    /// Pre-allocates full-vocabulary BF16 logit buffers for non-greedy `step_batch_spec`
+    /// (`verify_logits` + `mtp_logits`) before VMM pool lock-down so runtime sampling never
+    /// competes for VRAM with the GPU KV pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA allocation fails.
+    pub fn preallocate_batch_spec_logits(&mut self) -> anyhow::Result<()> {
+        let vocab = self.config.vocab_size;
+        if let Some(batch_rt) = &mut self.batch {
+            let max_batch = batch_rt.max_batch;
+            if let Some(spec) = &mut batch_rt.spec {
+                let max_vrows = spec.max_verify_rows;
+                if spec.verify_logits.is_none() {
+                    spec.verify_logits = Some(self.stream.alloc_zeros::<bf16>(max_vrows * vocab)?);
+                }
+                if spec.mtp_logits.is_none() {
+                    spec.mtp_logits = Some(self.stream.alloc_zeros::<bf16>(max_batch * vocab)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Maximum draft tokens per stream reserved for [`Self::step_batch_spec`] (`0` if unreserved).
+    #[must_use]
+    pub fn max_batch_spec_draft(&self) -> usize {
+        self.batch
+            .as_ref()
+            .and_then(|b| b.spec.as_ref())
+            .map_or(0, |s| s.max_draft)
+    }
+
+    /// Maximum total verify rows `batch * (k_draft + 1)` reserved for [`Self::step_batch_spec`].
+    #[must_use]
+    pub fn max_batch_spec_verify_rows(&self) -> usize {
+        self.batch
+            .as_ref()
+            .and_then(|b| b.spec.as_ref())
+            .map_or(0, |s| s.max_verify_rows)
     }
 
     /// Maximum concurrent sequences currently reserved for batched decoding (`1` if unreserved).
@@ -12667,6 +12866,335 @@ impl Qwen4Model {
             }
             r
         })();
+        self.batch = Some(batch_rt);
+        res
+    }
+
+    /// Snapshots the currently active slot (slot 0, or a swapped-in extra slot) at `self.pos`
+    /// into host RAM for the prefix cache.
+    fn capture_active_prefix_snapshot(
+        &self,
+        key: &[u32],
+        raw_tokens: &[u32],
+    ) -> anyhow::Result<Qwen4PrefixSnapshot> {
+        let pos = self.pos;
+        ensure!(
+            pos > 0 && key.len() == pos && raw_tokens.len() == pos,
+            "prefix snapshot length mismatch (pos={pos}, key={}, raw={})",
+            key.len(),
+            raw_tokens.len()
+        );
+        let mut gdn_conv = Vec::new();
+        let mut gdn_rec = Vec::new();
+        let mut qsa = Vec::new();
+        for layer in &self.layers {
+            match layer {
+                LayerState::Linear(g) => {
+                    gdn_conv.push(self.stream.clone_dtoh(&g.conv)?);
+                    gdn_rec.push(g.recurrent.snapshot(&self.stream)?);
+                }
+                LayerState::Full(q) => {
+                    qsa.push(q.snapshot(&self.stream, pos, &self.config)?);
+                }
+            }
+        }
+        let mut ple_conv = Vec::with_capacity(self.ple_states.len());
+        for ple in &self.ple_states {
+            if let Some(p) = ple {
+                ple_conv.push(Some(self.stream.clone_dtoh(&p.conv)?));
+            } else {
+                ple_conv.push(None);
+            }
+        }
+        let mtp = if let Some(m) = &self.mtp {
+            Some(MtpPrefixSnapshot {
+                pos: m.pos,
+                state: m.state.snapshot(&self.stream, m.pos, &self.config)?,
+                last_target_hyper: self.stream.clone_dtoh(&m.last_target_hyper)?,
+            })
+        } else {
+            None
+        };
+        Ok(Qwen4PrefixSnapshot::new(
+            key.to_vec(),
+            raw_tokens.to_vec(),
+            pos,
+            self.rope_delta,
+            self.ple_hist_host,
+            ple_conv,
+            gdn_conv,
+            gdn_rec,
+            qsa,
+            mtp,
+        ))
+    }
+
+    /// Restores a host-RAM prefix snapshot into the currently active slot and maps VMM pages
+    /// up to `target_positions`.
+    fn restore_active_prefix_snapshot(
+        &mut self,
+        snap: &Qwen4PrefixSnapshot,
+        target_positions: usize,
+    ) -> anyhow::Result<()> {
+        self.ensure_active_mapped(target_positions)?;
+        let mut gdn_i = 0usize;
+        let mut qsa_i = 0usize;
+        for layer in &mut self.layers {
+            match layer {
+                LayerState::Linear(g) => {
+                    self.stream
+                        .memcpy_htod(&snap.gdn_conv[gdn_i], &mut g.conv)?;
+                    g.recurrent.restore(&self.stream, &snap.gdn_rec[gdn_i])?;
+                    gdn_i += 1;
+                }
+                LayerState::Full(q) => {
+                    q.restore(&self.stream, &snap.qsa[qsa_i])?;
+                    qsa_i += 1;
+                }
+            }
+        }
+        for (ple, saved_conv) in self.ple_states.iter_mut().zip(&snap.ple_conv) {
+            if let (Some(p), Some(conv)) = (ple.as_mut(), saved_conv.as_ref()) {
+                self.stream
+                    .memcpy_htod(&snap.ple_hist_host, &mut p.token_hist)?;
+                self.stream.memcpy_htod(conv, &mut p.conv)?;
+            }
+        }
+        self.ple_hist_host = snap.ple_hist_host;
+        self.pos = snap.pos;
+        self.rope_delta = snap.rope_delta;
+        let pos_i32 = i32::try_from(self.pos)?;
+        self.stream
+            .memcpy_htod(&[pos_i32, self.rope_delta], &mut self.scratch.pos_dev)?;
+        if let Some(m) = &mut self.mtp {
+            if let Some(msnap) = &snap.mtp {
+                m.state.restore(&self.stream, &msnap.state)?;
+                self.stream
+                    .memcpy_htod(&msnap.last_target_hyper, &mut m.last_target_hyper)?;
+                m.pos = msnap.pos;
+                m.pending_t1 = None;
+                m.prompt_lookup.reset();
+                m.prompt_lookup.observe_slice(&snap.raw_tokens);
+                let mtp_pos_i32 = i32::try_from(m.pos)?;
+                self.stream
+                    .memcpy_htod(&[mtp_pos_i32, self.rope_delta], &mut m.pos_dev)?;
+                self.stream
+                    .memcpy_htod(&[pos_i32, self.rope_delta], &mut m.sample_pos_dev)?;
+            } else {
+                m.reset(&self.stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Prefills the active slot (`slot 0` or a swapped-in extra slot) using `self.prefix_cache`
+    /// when available, restoring the longest matching prefix and capturing new snapshots at
+    /// `save_points` with zero extra token compute.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinates prefix cache restore, media rebasing, segmented prefill, and snapshot saves"
+    )]
+    fn prefill_active_cached(
+        &mut self,
+        tokens: &[u32],
+        key: &[u32],
+        media: &[BatchMedia<'_>],
+        save_points: &[usize],
+        sampling: Sampling,
+        reset_mtp: bool,
+    ) -> anyhow::Result<BatchPrefillResult> {
+        ensure!(!tokens.is_empty(), "prefill requires at least one token");
+        ensure!(
+            tokens.len() <= self.capacity,
+            "prompt length {} exceeds capacity {}",
+            tokens.len(),
+            self.capacity
+        );
+        // External DFlash 2 drafters maintain separate tap KV caches; bypass prefix cache there.
+        if self.prefix_cache.is_none() || self.dflash2.is_some() || key.len() != tokens.len() {
+            self.reset_active_slot_layers()?;
+            if reset_mtp && let Some(mtp) = self.mtp.as_mut() {
+                mtp.reset(&self.stream)?;
+            }
+            let (first_token, vision_seconds, vision_cached) =
+                self.prefill_sampled_multimodal(tokens, media, sampling)?;
+            return Ok(BatchPrefillResult {
+                first_token,
+                cached_tokens: 0,
+                vision_seconds,
+                vision_cached,
+            });
+        }
+
+        let straddles_media = |cut: usize| {
+            media
+                .iter()
+                .any(|m| m.offset < cut && cut < m.offset + m.image.tokens())
+        };
+
+        // 1. Look up longest cached prefix strictly shorter than `tokens.len()`.
+        let mut cached_len = 0usize;
+        let mut cache = self.prefix_cache.take();
+        if let Some(c) = cache.as_mut() {
+            let mut max_len = tokens.len().saturating_sub(1);
+            while max_len > 0 {
+                let Some(idx) = c.find_longest(key, max_len) else {
+                    break;
+                };
+                let candidate_len = c.get(idx).pos;
+                if straddles_media(candidate_len) {
+                    max_len = candidate_len.saturating_sub(1);
+                    continue;
+                }
+                // Check MTP presence compatibility (don't restore a non-MTP snapshot into an MTP slot).
+                if self.mtp.is_some() && c.get(idx).mtp.is_none() {
+                    max_len = candidate_len.saturating_sub(1);
+                    continue;
+                }
+                let snap = c.get(idx);
+                self.restore_active_prefix_snapshot(snap, tokens.len())?;
+                cached_len = candidate_len;
+                break;
+            }
+        }
+        self.prefix_cache = cache;
+
+        if cached_len == 0 {
+            self.reset_active_slot_layers()?;
+            if reset_mtp && let Some(mtp) = self.mtp.as_mut() {
+                mtp.reset(&self.stream)?;
+            }
+        }
+
+        // Media entirely inside `0..cached_len` need neither vision encoding nor prefill.
+        let mut vision_cached = media
+            .iter()
+            .filter(|m| m.offset + m.image.tokens() <= cached_len)
+            .count();
+
+        // 2. Collect sorted, valid save points strictly inside `cached_len..tokens.len()`.
+        let mut stops: Vec<usize> = save_points
+            .iter()
+            .copied()
+            .filter(|&p| p > cached_len && p < tokens.len() && !straddles_media(p))
+            .collect();
+        stops.sort_unstable();
+        stops.dedup();
+        stops.push(tokens.len());
+
+        let mut cur = cached_len;
+        let mut vision_seconds = 0.0f64;
+        let mut first_token = 0u32;
+        for (si, &end) in stops.iter().enumerate() {
+            let is_final = si + 1 == stops.len();
+            let seg_tokens = &tokens[cur..end];
+            let seg_media: Vec<BatchMedia<'_>> = media
+                .iter()
+                .filter(|m| m.offset >= cur && m.offset + m.image.tokens() <= end)
+                .map(|m| BatchMedia {
+                    offset: m.offset - cur,
+                    image: m.image,
+                })
+                .collect();
+            let seg_sampling = if is_final { sampling } else { Sampling::GREEDY };
+            let (tok, vis_s, vis_c) =
+                self.prefill_sampled_multimodal(seg_tokens, &seg_media, seg_sampling)?;
+            vision_seconds += vis_s;
+            vision_cached += vis_c;
+            first_token = tok;
+            cur = end;
+
+            if !is_final
+                && let Ok(snap) = self.capture_active_prefix_snapshot(&key[..end], &tokens[..end])
+                && let Some(c) = &mut self.prefix_cache
+            {
+                c.insert(snap);
+            }
+        }
+
+        Ok(BatchPrefillResult {
+            first_token,
+            cached_tokens: cached_len,
+            vision_seconds,
+            vision_cached,
+        })
+    }
+
+    /// Prefills `slot` with prefix-cache lookup and snapshot capture at `save_points`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `slot >= self.max_batch()`, `tokens` is empty or exceeds capacity,
+    /// `media` is non-empty without an attached vision tower, or any CUDA kernel fails.
+    pub fn prefill_slot_cached(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        key: &[u32],
+        media: &[BatchMedia<'_>],
+        save_points: &[usize],
+        sampling: Sampling,
+    ) -> anyhow::Result<BatchPrefillResult> {
+        self.wait_batch_spec_commit()?;
+        if slot == 0 {
+            return self.prefill_active_cached(tokens, key, media, save_points, sampling, true);
+        }
+        ensure!(!tokens.is_empty(), "prefill requires at least one token");
+        ensure!(
+            tokens.len() <= self.capacity,
+            "prompt length {} exceeds capacity {}",
+            tokens.len(),
+            self.capacity
+        );
+        let mut batch_rt = self.batch.take().context("batch runtime not reserved")?;
+        let swap_mtp = batch_rt.spec.is_some() && self.mtp.is_some();
+        let saved_mtp = if swap_mtp { None } else { self.mtp.take() };
+        let saved_dflash2 = self.dflash2.take();
+        let res = (|| -> anyhow::Result<BatchPrefillResult> {
+            let extra = batch_rt
+                .extra_slots
+                .get_mut(slot - 1)
+                .with_context(|| format!("slot {slot} out of range"))?;
+            std::mem::swap(&mut self.layers, &mut extra.layers);
+            std::mem::swap(&mut self.ple_states, &mut extra.ple_states);
+            std::mem::swap(&mut self.ple_hist_host, &mut extra.ple_hist_host);
+            std::mem::swap(&mut self.pos, &mut extra.pos);
+            std::mem::swap(&mut self.rope_delta, &mut extra.rope_delta);
+            let mut saved_pending_t1 = None;
+            if swap_mtp
+                && let (Some(mtp), Some(spec)) = (self.mtp.as_mut(), batch_rt.spec.as_mut())
+                && let Some(emtp) = spec.extra_mtp.get_mut(slot - 1)
+            {
+                saved_pending_t1 = mtp.pending_t1.take();
+                std::mem::swap(&mut mtp.state, &mut emtp.state);
+                std::mem::swap(&mut mtp.idx_tail_post0, &mut emtp.idx_tail_post0);
+                std::mem::swap(&mut mtp.last_target_hyper, &mut emtp.last_target_hyper);
+                std::mem::swap(&mut mtp.pos, &mut emtp.pos);
+                std::mem::swap(&mut mtp.prompt_lookup, &mut emtp.prompt_lookup);
+            }
+            let r = self.prefill_active_cached(tokens, key, media, save_points, sampling, swap_mtp);
+            if swap_mtp
+                && let (Some(mtp), Some(spec)) = (self.mtp.as_mut(), batch_rt.spec.as_mut())
+                && let Some(emtp) = spec.extra_mtp.get_mut(slot - 1)
+            {
+                std::mem::swap(&mut mtp.state, &mut emtp.state);
+                std::mem::swap(&mut mtp.idx_tail_post0, &mut emtp.idx_tail_post0);
+                std::mem::swap(&mut mtp.last_target_hyper, &mut emtp.last_target_hyper);
+                std::mem::swap(&mut mtp.pos, &mut emtp.pos);
+                std::mem::swap(&mut mtp.prompt_lookup, &mut emtp.prompt_lookup);
+                mtp.pending_t1 = saved_pending_t1;
+            }
+            std::mem::swap(&mut self.layers, &mut extra.layers);
+            std::mem::swap(&mut self.ple_states, &mut extra.ple_states);
+            std::mem::swap(&mut self.ple_hist_host, &mut extra.ple_hist_host);
+            std::mem::swap(&mut self.pos, &mut extra.pos);
+            std::mem::swap(&mut self.rope_delta, &mut extra.rope_delta);
+            r
+        })();
+        self.dflash2 = saved_dflash2;
+        if let Some(m) = saved_mtp {
+            self.mtp = Some(m);
+        }
         self.batch = Some(batch_rt);
         res
     }
@@ -12913,6 +13441,9 @@ impl Qwen4Model {
                     self.forward_batch_with(&mut batch_rt, batch, None, any_sparse, all_greedy)
                 })
                 .with_context(|| format!("capturing {label}"))?;
+                if batch_rt.graphs.len() >= MAX_BATCH_GRAPHS {
+                    batch_rt.graphs.clear();
+                }
                 batch_rt.graphs.insert(gkey, graph);
             }
             batch_rt.graphs.launch(&gkey)?;
@@ -15285,12 +15816,11 @@ impl Qwen4Model {
                     )
                 })
                 .with_context(|| format!("capturing {label}"))?;
-                batch_rt
-                    .spec
-                    .as_mut()
-                    .expect("spec")
-                    .mtp_step_graphs
-                    .insert(mkey, graph);
+                let graphs = &mut batch_rt.spec.as_mut().expect("spec").mtp_step_graphs;
+                if graphs.len() >= MAX_BATCH_GRAPHS {
+                    graphs.clear();
+                }
+                graphs.insert(mkey, graph);
             }
             batch_rt
                 .spec
@@ -15619,12 +16149,11 @@ impl Qwen4Model {
                     )
                 })
                 .with_context(|| format!("capturing {label}"))?;
-                batch_rt
-                    .spec
-                    .as_mut()
-                    .expect("spec")
-                    .verify_graphs
-                    .insert(vkey, graph);
+                let graphs = &mut batch_rt.spec.as_mut().expect("spec").verify_graphs;
+                if graphs.len() >= MAX_BATCH_GRAPHS {
+                    graphs.clear();
+                }
+                graphs.insert(vkey, graph);
             }
             batch_rt
                 .spec
@@ -16023,8 +16552,28 @@ impl siphon::BatchModel for Qwen4Model {
         Self::prefill_slot_multimodal(self, slot, prompt, media, sampling)
     }
 
+    fn prefill_slot_cached(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        key: &[u32],
+        media: &[siphon::BatchMedia<'_>],
+        save_points: &[usize],
+        sampling: Self::Sampling,
+    ) -> anyhow::Result<BatchPrefillResult> {
+        Self::prefill_slot_cached(self, slot, prompt, key, media, save_points, sampling)
+    }
+
     fn slot_position(&self, slot: usize) -> usize {
         Self::slot_position(self, slot)
+    }
+
+    fn max_batch_spec_draft(&self) -> usize {
+        Self::max_batch_spec_draft(self)
+    }
+
+    fn max_batch_spec_verify_rows(&self) -> usize {
+        Self::max_batch_spec_verify_rows(self)
     }
 
     fn spec_step_slot0(
@@ -16044,6 +16593,23 @@ impl siphon::BatchModel for Qwen4Model {
             tokens: res.tokens,
             drafted: res.drafted,
         })
+    }
+
+    fn step_batch_spec(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        k_draft: usize,
+        samplings: &[Self::Sampling],
+    ) -> anyhow::Result<Vec<siphon::SpecStepOutput>> {
+        let out = Self::step_batch_spec(self, slots, tokens, k_draft, samplings)?;
+        Ok(out
+            .into_iter()
+            .map(|r| siphon::SpecStepOutput {
+                tokens: r.tokens,
+                drafted: r.drafted,
+            })
+            .collect())
     }
 
     fn step_batch(

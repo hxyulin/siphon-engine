@@ -13,8 +13,9 @@ use siphon_cuda::{
     Gpu,
     model::Sampling as ModelSampling,
     qwen4::{
-        DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, Qwen4Abliteration, Qwen4Dflash2Weights,
-        Qwen4GdnStateMode, Qwen4KvMode, Qwen4KvPools, Qwen4Model, Qwen4VisionTower, Qwen4Weights,
+        DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, MAX_QWEN4_BATCH_VERIFY,
+        Qwen4Abliteration, Qwen4Dflash2Weights, Qwen4GdnStateMode, Qwen4KvMode, Qwen4KvPools,
+        Qwen4Model, Qwen4VisionTower, Qwen4Weights,
     },
     vmm::{PagePool, granularity as vmm_granularity, host_granularity as vmm_host_granularity},
 };
@@ -224,11 +225,30 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         None
     };
     let kv_vram_per_layer = kv_mode.vram_bytes_per_pos_per_layer(&config);
+    let planned_batch_spec_k = if options.streams > 1
+        && has_mtp
+        && dflash_weights.is_none()
+        && options.streams <= MAX_QWEN4_BATCH_VERIFY / 2
+    {
+        (MAX_QWEN4_BATCH_VERIFY / options.streams)
+            .saturating_sub(1)
+            .min(3)
+    } else {
+        0
+    };
+    let batch_spec_scratch = if planned_batch_spec_k > 0 {
+        let vrows = options.streams * (planned_batch_spec_k + 1);
+        // Rollback buffers + argmax (~1.6 MiB/row) + non-greedy BF16 verify/MTP logits (~0.6 MiB/row).
+        let per_row = if options.greedy { 1_700_000 } else { 2_300_000 };
+        vrows.saturating_mul(per_row)
+    } else {
+        0
+    };
     let plan_inputs = Qwen4PlanInputs {
         available_vram,
         margin,
         scratch_reserve: if options.streams > 1 && has_spec {
-            (960usize << 20) + vision_scratch_reserve
+            (960usize << 20) + vision_scratch_reserve + batch_spec_scratch
         } else if options.streams > 1 {
             (512usize << 20) + vision_scratch_reserve
         } else {
@@ -326,8 +346,24 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         gdn_state_mode,
         kv_pools,
     )?;
+    let batch_spec_k = if streams > 1
+        && model.has_mtp()
+        && dflash_weights.is_none()
+        && streams <= MAX_QWEN4_BATCH_VERIFY / 2
+    {
+        (MAX_QWEN4_BATCH_VERIFY / streams).saturating_sub(1).min(3)
+    } else {
+        0
+    };
     if streams > 1 {
-        model.reserve_batch(streams)?;
+        if batch_spec_k > 0 {
+            model.reserve_batch_spec(streams, batch_spec_k)?;
+            if !options.greedy {
+                model.preallocate_batch_spec_logits()?;
+            }
+        } else {
+            model.reserve_batch(streams)?;
+        }
     }
     if let Some(tower) = vision_tower {
         model.attach_vision(tower);
@@ -357,6 +393,19 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         model.warmup_mtp_graphs(DEFAULT_QWEN4_DRAFT, ModelSampling::GREEDY)?;
     }
     model.reset()?;
+    let prefix_cache_bytes = if options.prefix_entries > 0 && !model.has_dflash2() {
+        let budget = if options.host_cache > 0 {
+            options.host_cache
+        } else {
+            available_host_ram_bytes().map_or(2usize << 30, |ram| {
+                (ram / 8).clamp(512usize << 20, 8usize << 30)
+            })
+        };
+        model.enable_prefix_cache(options.prefix_entries, budget, options.prefix_ttl);
+        budget
+    } else {
+        0
+    };
     // Unmap warmup pages and lock down the exact remaining VRAM into the GPU VMM page pool
     // (while keeping the host VMM pool lazy so idle servers pin 0 GiB of host KV RAM).
     if let Some(pools) = model.kv_pools().cloned() {
@@ -375,11 +424,22 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     }
     let after = gpu.memory()?;
     let draft_tag = if model.has_dflash2() {
-        " + DFlash2"
+        " + DFlash2".to_owned()
+    } else if model.has_mtp() && batch_spec_k > 0 {
+        format!(" + MTP(batch K={batch_spec_k})")
     } else if model.has_mtp() {
-        " + MTP"
+        " + MTP".to_owned()
     } else {
-        ""
+        String::new()
+    };
+    let prefix_tag = if prefix_cache_bytes > 0 {
+        format!(
+            ", prefix_cache={} ({} GiB RAM)",
+            options.prefix_entries,
+            gib(prefix_cache_bytes)
+        )
+    } else {
+        String::new()
     };
     let ablit_tag = if model.has_abliteration() {
         " + abliterate"
@@ -423,7 +483,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         String::new()
     };
     log!(
-        "loaded Qwen4 ({num_layers}L, {num_experts}E) [{}]{draft_tag}{vision_tag}{ablit_tag} (kv={}, streams={streams}{ple_tag}{offload_tag}) in {:.1} s: {kv_pool_tag}, {}/{} GiB VRAM free",
+        "loaded Qwen4 ({num_layers}L, {num_experts}E) [{}]{draft_tag}{vision_tag}{ablit_tag} (kv={}, streams={streams}{ple_tag}{offload_tag}{prefix_tag}) in {:.1} s: {kv_pool_tag}, {}/{} GiB VRAM free",
         model.format_label(),
         model.kv_mode().label(),
         t0.elapsed().as_secs_f64(),

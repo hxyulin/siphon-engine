@@ -54,10 +54,6 @@ use crate::serve::{
 const CANCELLED: &str = "the server stopped before the request finished";
 
 /// What a request asks the engine for.
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "windows")),
-    expect(dead_code, reason = "only the CUDA engine runs jobs")
-)]
 pub struct Job {
     pub prompt: Vec<u32>,
     /// The prompt's images, in prompt order.
@@ -135,10 +131,6 @@ impl Job {
     }
 
     /// The key the prefix cache matches the prompt by.
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "windows")),
-        expect(dead_code, reason = "only the CUDA engine runs jobs")
-    )]
     fn key(&self) -> &[u32] {
         self.key.as_deref().unwrap_or(&self.prompt)
     }

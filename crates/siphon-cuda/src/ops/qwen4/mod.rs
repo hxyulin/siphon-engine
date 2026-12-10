@@ -3973,8 +3973,8 @@ impl Qwen4Ops {
                         .arg(&nkv_i)
                         .arg(&gb_i)
                         .launch(LaunchConfig {
-                            grid_dim: (u32::try_from(tile)?, u32::try_from(num_q_heads)?, 8),
-                            block_dim: (32, 1, 1),
+                            grid_dim: (u32::try_from(tile)?, u32::try_from(num_q_heads)?, 1),
+                            block_dim: (BLOCK_256, 1, 1),
                             shared_mem_bytes: 0,
                         })?;
                 }

@@ -96,6 +96,7 @@ struct ActiveSlotJob<S> {
     /// Active scheduler stream phase gauge handle (held for RAII drop).
     _stream: ActiveStream,
     /// Per-job telemetry for the engine summary log line.
+    cached_tokens: usize,
     prefill_s: f64,
     decode_start: Instant,
     spec_rounds: usize,
@@ -106,9 +107,14 @@ impl<S> ActiveSlotJob<S> {
     fn log_summary(&self) {
         if let Some(log) = self.job.log.upgrade() {
             let decode_s = self.decode_start.elapsed().as_secs_f64();
+            let cache_note = if self.cached_tokens > 0 {
+                format!(" cached={}", self.cached_tokens)
+            } else {
+                String::new()
+            };
             let summary = if self.spec_rounds > 0 {
                 format!(
-                    "prefill={} ({:.3}s) decode={} ({:.3}s) spec_rounds={} accepted={}",
+                    "prefill={}{cache_note} ({:.3}s) decode={} ({:.3}s) spec_rounds={} accepted={}",
                     self.job.prompt.len(),
                     self.prefill_s,
                     self.produced,
@@ -118,7 +124,7 @@ impl<S> ActiveSlotJob<S> {
                 )
             } else {
                 format!(
-                    "prefill={} ({:.3}s) decode={} ({:.3}s)",
+                    "prefill={}{cache_note} ({:.3}s) decode={} ({:.3}s)",
                     self.job.prompt.len(),
                     self.prefill_s,
                     self.produced,
@@ -128,6 +134,39 @@ impl<S> ActiveSlotJob<S> {
             log.engine(None, summary);
         }
     }
+}
+
+/// Computes prefix-cache snapshot boundaries for `prompt` using turn-ending `stop` tokens
+/// (typically `<|im_end|>`): saves the system/tools prefix (first turn boundary) and the full
+/// prompt up through the latest user turn (last turn boundary), or `prompt.len() - 1` for
+/// raw completion prompts.
+fn compute_prefix_save_points(prompt: &[u32], stop: &[u32]) -> Vec<usize> {
+    const MIN_PREFIX_SAVE: usize = 32;
+    let len = prompt.len();
+    if len <= MIN_PREFIX_SAVE {
+        return Vec::new();
+    }
+    let first_end = prompt
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| stop.contains(t).then_some(i + 1))
+        .find(|&p| p >= MIN_PREFIX_SAVE && p < len);
+    let last_end = prompt
+        .iter()
+        .rposition(|t| stop.contains(t))
+        .map(|i| i + 1)
+        .filter(|&p| p >= MIN_PREFIX_SAVE && p < len);
+    let mut points = Vec::with_capacity(2);
+    match (first_end, last_end) {
+        (Some(first), Some(last)) if first < last => {
+            points.push(first);
+            points.push(last);
+        }
+        (_, Some(last)) => points.push(last),
+        (Some(first), None) => points.push(first),
+        (None, None) => points.push(len - 1),
+    }
+    points
 }
 
 /// Runs the continuous-batching worker loop for any [`BatchModel`].
@@ -144,6 +183,8 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
 ) {
     let max_batch = model.max_batch().max(1);
     let has_spec = model.has_spec();
+    let batch_spec_k = model.max_batch_spec_draft();
+    let batch_spec_max_rows = model.max_batch_spec_verify_rows();
     let mut pending: VecDeque<Job> = VecDeque::new();
     let mut active: Vec<Option<ActiveSlotJob<B::Sampling>>> =
         (0..max_batch).map(|_| None).collect();
@@ -232,42 +273,45 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
             }
             let mut stream = control.metrics.start();
             let prefill_t0 = Instant::now();
-            let (first_tok, vision_s, vision_cached) = if job.images.is_empty() {
-                match model.prefill_slot(slot, &job.prompt, sampling) {
-                    Ok(t) => (t, 0.0, 0),
-                    Err(e) => {
-                        model.release_slot(slot);
-                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                        continue;
-                    }
-                }
-            } else {
-                let media: Vec<siphon::BatchMedia<'_>> = job
-                    .images
-                    .iter()
-                    .map(|img| siphon::BatchMedia {
-                        offset: img.offset,
-                        image: &img.image,
-                    })
-                    .collect();
-                match model.prefill_slot_multimodal(slot, &job.prompt, &media, sampling) {
-                    Ok(res) => res,
-                    Err(e) => {
-                        model.release_slot(slot);
-                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                        continue;
-                    }
+            let media: Vec<siphon::BatchMedia<'_>> = job
+                .images
+                .iter()
+                .map(|img| siphon::BatchMedia {
+                    offset: img.offset,
+                    image: &img.image,
+                })
+                .collect();
+            let save_points = compute_prefix_save_points(&job.prompt, stop);
+            let prefill_res = match model.prefill_slot_cached(
+                slot,
+                &job.prompt,
+                job.key(),
+                &media,
+                &save_points,
+                sampling,
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    model.release_slot(slot);
+                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                    continue;
                 }
             };
+            let first_tok = prefill_res.first_token;
             let prefill_s = prefill_t0.elapsed().as_secs_f64();
+            if prefill_res.cached_tokens > 0 {
+                let _ = job.events.send(Event::Cached(prefill_res.cached_tokens));
+            }
             if !job.images.is_empty() {
                 let _ = job.events.send(Event::Images(ImageStats {
-                    encoded: job.images.len().saturating_sub(vision_cached),
-                    ms: vision_s * 1000.0,
-                    cached: vision_cached,
+                    encoded: job.images.len().saturating_sub(prefill_res.vision_cached),
+                    ms: prefill_res.vision_seconds * 1000.0,
+                    cached: prefill_res.vision_cached,
                 }));
             }
-            control.metrics.prefill(job.prompt.len());
+            control
+                .metrics
+                .prefill(job.prompt.len().saturating_sub(prefill_res.cached_tokens));
             stream.set(Some(StreamPhase::Decode));
             if job.events.is_closed() {
                 model.release_slot(slot);
@@ -311,8 +355,9 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 sampling,
                 next_tok: first_tok,
                 produced: 1,
-                spec_synced: slot == 0 && has_spec,
+                spec_synced: batch_spec_k > 0 || (slot == 0 && has_spec),
                 _stream: stream,
+                cached_tokens: prefill_res.cached_tokens,
                 prefill_s,
                 decode_start: Instant::now(),
                 spec_rounds: 0,
@@ -420,29 +465,157 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
             continue;
         }
 
-        // Batched plain decode across all active slots (`B = 1..=max_batch`).
-        let tokens: Vec<u32> = active_slots
+        // Batched speculative decode across all active MTP-synced slots (`B = 1..=max_batch`).
+        if batch_spec_k > 0
+            && active_slots
+                .iter()
+                .all(|&s| active[s].as_ref().is_some_and(|a| a.spec_synced))
+        {
+            let cap = model.capacity();
+            let min_cap_remain = active_slots
+                .iter()
+                .map(|&s| cap.saturating_sub(model.slot_position(s)))
+                .min()
+                .unwrap_or(0);
+            let max_k_for_batch = (batch_spec_max_rows / active_slots.len()).saturating_sub(1);
+            if min_cap_remain >= 2 && max_k_for_batch >= 1 {
+                let k_draft = batch_spec_k.min(min_cap_remain - 1).min(max_k_for_batch);
+                let tokens: Vec<u32> = active_slots
+                    .iter()
+                    .map(|&s| active[s].as_ref().expect("active").next_tok)
+                    .collect();
+                let samplings: Vec<B::Sampling> = active_slots
+                    .iter()
+                    .map(|&s| active[s].as_ref().expect("active").sampling)
+                    .collect();
+                let step_t0 = Instant::now();
+                match model.step_batch_spec(&active_slots, &tokens, k_draft, &samplings) {
+                    Ok(outputs) => {
+                        let step_elapsed = step_t0.elapsed();
+                        let total_emitted: usize = outputs.iter().map(|o| o.tokens.len()).sum();
+                        let mut total_drafted = 0usize;
+                        let mut total_accepted = 0usize;
+                        for o in &outputs {
+                            if o.drafted > 0 {
+                                total_drafted += o.drafted;
+                                total_accepted += o.tokens.len().saturating_sub(1).min(o.drafted);
+                            }
+                        }
+                        control
+                            .metrics
+                            .decode(active_slots.len(), total_emitted, step_elapsed);
+                        if total_drafted > 0 {
+                            control
+                                .metrics
+                                .speculation(total_drafted, total_accepted, 0);
+                        }
+                        for (&slot, res) in active_slots.iter().zip(outputs) {
+                            let a = active[slot].as_mut().expect("active");
+                            let accepted = res.tokens.len().saturating_sub(1).min(res.drafted);
+                            if res.drafted > 0 {
+                                a.spec_rounds += 1;
+                                a.spec_accepted += accepted;
+                                if a.job.events.send(Event::Round).is_err() {
+                                    let fin = active[slot].take().expect("active");
+                                    fin.log_summary();
+                                    model.release_slot(slot);
+                                    let _ = fin.job.events.send(Event::Done(Finish::Stop));
+                                    continue;
+                                }
+                            }
+                            let mut emit = Vec::with_capacity(res.tokens.len());
+                            let mut hit_stop = false;
+                            for &t in &res.tokens {
+                                if !a.job.ignore_eos && stop.contains(&t) {
+                                    hit_stop = true;
+                                    break;
+                                }
+                                emit.push(t);
+                                a.produced += 1;
+                                if a.produced >= a.job.max_tokens {
+                                    break;
+                                }
+                            }
+                            if !emit.is_empty()
+                                && a.job.events.send(Event::from_tokens(&emit)).is_err()
+                            {
+                                let fin = active[slot].take().expect("active");
+                                fin.log_summary();
+                                model.release_slot(slot);
+                                let _ = fin.job.events.send(Event::Done(Finish::Stop));
+                                continue;
+                            }
+                            if hit_stop {
+                                let fin = active[slot].take().expect("active");
+                                fin.log_summary();
+                                model.release_slot(slot);
+                                let _ = fin.job.events.send(Event::Done(Finish::Stop));
+                            } else if a.produced >= a.job.max_tokens
+                                || model.slot_position(slot) >= cap
+                            {
+                                let fin = active[slot].take().expect("active");
+                                fin.log_summary();
+                                model.release_slot(slot);
+                                let _ = fin.job.events.send(Event::Done(Finish::Length));
+                            } else if let Some(&last) = res.tokens.last() {
+                                a.next_tok = last;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        for &slot in &active_slots {
+                            if let Some(fin) = active[slot].take() {
+                                fin.log_summary();
+                                model.release_slot(slot);
+                                let _ = fin.job.events.send(Event::Failed(msg.clone()));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Batched plain decode across active slots (or only slots at `capacity - 1` when other
+        // slots are MTP-synced so finishing slots retire without desyncing the rest).
+        let step_slots: Vec<usize> = if batch_spec_k > 0 {
+            let cap = model.capacity();
+            let near_cap: Vec<usize> = active_slots
+                .iter()
+                .copied()
+                .filter(|&s| cap.saturating_sub(model.slot_position(s)) < 2)
+                .collect();
+            if near_cap.is_empty() {
+                active_slots
+            } else {
+                near_cap
+            }
+        } else {
+            active_slots
+        };
+        let tokens: Vec<u32> = step_slots
             .iter()
             .map(|&s| active[s].as_ref().expect("active").next_tok)
             .collect();
-        let samplings: Vec<B::Sampling> = active_slots
+        let samplings: Vec<B::Sampling> = step_slots
             .iter()
             .map(|&s| active[s].as_ref().expect("active").sampling)
             .collect();
-        // Stepping slot 0 via `step_batch` bypasses drafter sync, so disable further spec on it.
-        if active_slots.len() > 1
-            && let Some(a0) = active[0].as_mut()
-        {
-            a0.spec_synced = false;
+        // Stepping a slot via plain `step_batch` bypasses drafter sync, so disable further spec on it.
+        for &s in &step_slots {
+            if let Some(a) = active[s].as_mut() {
+                a.spec_synced = false;
+            }
         }
         let step_t0 = Instant::now();
-        match model.step_batch(&active_slots, &tokens, &samplings) {
+        match model.step_batch(&step_slots, &tokens, &samplings) {
             Ok(next_ids) => {
                 control
                     .metrics
-                    .decode(active_slots.len(), next_ids.len(), step_t0.elapsed());
-                control.metrics.speculation(0, 0, active_slots.len());
-                for (&slot, tok) in active_slots.iter().zip(next_ids) {
+                    .decode(step_slots.len(), next_ids.len(), step_t0.elapsed());
+                control.metrics.speculation(0, 0, step_slots.len());
+                for (&slot, tok) in step_slots.iter().zip(next_ids) {
                     let a = active[slot].as_mut().expect("active");
                     if !a.job.ignore_eos && stop.contains(&tok) {
                         let fin = active[slot].take().expect("active");
@@ -472,7 +645,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                for &slot in &active_slots {
+                for &slot in &step_slots {
                     if let Some(fin) = active[slot].take() {
                         fin.log_summary();
                         model.release_slot(slot);
@@ -503,6 +676,8 @@ mod tests {
         batch_steps: usize,
         pool_budget: Option<usize>,
         released_slots: usize,
+        batch_spec_k: usize,
+        cached_prefixes: Vec<Vec<u32>>,
     }
 
     impl MockBackend {
@@ -517,11 +692,18 @@ mod tests {
                 batch_steps: 0,
                 pool_budget: None,
                 released_slots: 0,
+                batch_spec_k: 0,
+                cached_prefixes: Vec::new(),
             }
         }
 
         fn with_pool_budget(mut self, total_tokens: usize) -> Self {
             self.pool_budget = Some(total_tokens);
+            self
+        }
+
+        fn with_batch_spec(mut self, k: usize) -> Self {
+            self.batch_spec_k = k;
             self
         }
     }
@@ -559,8 +741,50 @@ mod tests {
             Ok(prompt.last().copied().unwrap_or(0) + 1)
         }
 
+        fn prefill_slot_cached(
+            &mut self,
+            slot: usize,
+            prompt: &[u32],
+            key: &[u32],
+            _media: &[siphon::BatchMedia<'_>],
+            save_points: &[usize],
+            _sampling: Self::Sampling,
+        ) -> anyhow::Result<siphon::BatchPrefillResult> {
+            let cached_tokens = self
+                .cached_prefixes
+                .iter()
+                .filter(|p| p.len() < prompt.len() && key.starts_with(p))
+                .map(Vec::len)
+                .max()
+                .unwrap_or(0);
+            for &p in save_points {
+                if p > 0 && p < key.len() {
+                    self.cached_prefixes.push(key[..p].to_vec());
+                }
+            }
+            self.positions[slot] = prompt.len();
+            Ok(siphon::BatchPrefillResult {
+                first_token: prompt.last().copied().unwrap_or(0) + 1,
+                cached_tokens,
+                vision_seconds: 0.0,
+                vision_cached: 0,
+            })
+        }
+
         fn slot_position(&self, slot: usize) -> usize {
             self.positions[slot]
+        }
+
+        fn max_batch_spec_draft(&self) -> usize {
+            self.batch_spec_k
+        }
+
+        fn max_batch_spec_verify_rows(&self) -> usize {
+            if self.batch_spec_k > 0 {
+                self.max_batch * (self.batch_spec_k + 1)
+            } else {
+                0
+            }
         }
 
         fn spec_step_slot0(
@@ -581,6 +805,33 @@ mod tests {
                 }
             }
             Ok(SpecStepOutput { tokens, drafted: 2 })
+        }
+
+        fn step_batch_spec(
+            &mut self,
+            slots: &[usize],
+            tokens: &[u32],
+            k_draft: usize,
+            _samplings: &[Self::Sampling],
+        ) -> anyhow::Result<Vec<SpecStepOutput>> {
+            self.spec_rounds += 1;
+            let mut out = Vec::with_capacity(slots.len());
+            for (&slot, &tok) in slots.iter().zip(tokens) {
+                let mut emitted = Vec::with_capacity(k_draft + 1);
+                for i in 1..=k_draft + 1 {
+                    self.positions[slot] += 1;
+                    let next = tok + u32::try_from(i).expect("small");
+                    emitted.push(next);
+                    if next == self.eos {
+                        break;
+                    }
+                }
+                out.push(SpecStepOutput {
+                    tokens: emitted,
+                    drafted: k_draft,
+                });
+            }
+            Ok(out)
         }
 
         fn step_batch(
@@ -761,5 +1012,110 @@ mod tests {
             assert_eq!(finish, Finish::Length);
         }
         assert_eq!(engine.stop(), "mock engine stopped");
+    }
+
+    #[test]
+    fn batched_spec_and_prefix_caching_emit_rounds_and_cached_events() {
+        // Verify save-point selection for ChatML-style prompts (stop = 999).
+        let mut p1: Vec<u32> = (1..=40).collect();
+        p1.push(999); // system end at len 41
+        p1.extend(50..130);
+        p1.push(999); // user turn end at len 122
+        p1.extend([200, 201]); // assistant header
+        assert_eq!(compute_prefix_save_points(&p1, &[999]), vec![41, 122]);
+
+        let engine = start_continuous_batch("mock-batch-spec", 4, vec![999], || {
+            Ok((
+                MockBackend::new(4, 256, true, 999).with_batch_spec(2),
+                256,
+                4,
+            ))
+        })
+        .expect("start mock batch spec engine");
+
+        // Turn 1: two concurrent jobs share the 41-token system prefix and use batched spec.
+        let mut p2 = p1[..41].to_vec();
+        p2.extend(300..310);
+        let (tx1, mut rx1) = unbounded_channel();
+        let (tx2, mut rx2) = unbounded_channel();
+        let j1 = Job::new(
+            p1.clone(),
+            5,
+            false,
+            greedy_sampling(),
+            tx1,
+            Arc::from("b1"),
+        );
+        let j2 = Job::new(p2, 4, false, greedy_sampling(), tx2, Arc::from("b2"));
+        assert!(engine.submit(vec![j1, j2]).is_ok());
+
+        let mut cached1 = 0usize;
+        let mut cached2 = 0usize;
+        let mut t1 = Vec::new();
+        let mut r1 = 0usize;
+        while let Some(ev) = rx1.blocking_recv() {
+            match ev {
+                Event::Cached(n) => cached1 = n,
+                Event::Round => r1 += 1,
+                Event::SmallTokens(buf, n) => t1.extend_from_slice(&buf[..usize::from(n)]),
+                Event::Tokens(ts) => t1.extend(ts),
+                Event::Done(_) => break,
+                _ => {}
+            }
+        }
+        let mut t2 = Vec::new();
+        let mut r2 = 0usize;
+        while let Some(ev) = rx2.blocking_recv() {
+            match ev {
+                Event::Cached(n) => cached2 = n,
+                Event::Round => r2 += 1,
+                Event::SmallTokens(buf, n) => t2.extend_from_slice(&buf[..usize::from(n)]),
+                Event::Tokens(ts) => t2.extend(ts),
+                Event::Done(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(cached1, 0);
+        assert_eq!(cached2, 41);
+        assert!(
+            r1 > 0 && r2 > 0,
+            "expected batched spec rounds: r1={r1}, r2={r2}"
+        );
+        assert_eq!(t1, vec![202, 203, 204, 205, 206]);
+        assert_eq!(t2, vec![310, 311, 312, 313]);
+
+        // Turn 2 continuing p1's user turn hits the full 122-token cached prefix.
+        let mut p1_turn2 = p1[..122].to_vec();
+        p1_turn2.extend([400, 401]);
+        let (tx3, mut rx3) = unbounded_channel();
+        let j3 = Job::new(p1_turn2, 2, false, greedy_sampling(), tx3, Arc::from("b3"));
+        assert!(engine.submit(vec![j3]).is_ok());
+        let mut cached3 = 0usize;
+        while let Some(ev) = rx3.blocking_recv() {
+            if let Event::Cached(n) = ev {
+                cached3 = n;
+            } else if matches!(ev, Event::Done(_)) {
+                break;
+            }
+        }
+        assert_eq!(cached3, 122);
+        assert_eq!(engine.stop(), "mock engine stopped");
+    }
+
+    #[test]
+    fn compute_prefix_save_points_skips_short_effort_header() {
+        let stop = [999u32];
+        // Turn 0: 11-token reasoning-effort header (< 32).
+        // Turn 1: 120-token system prompt (ends at index 131, boundary 132).
+        // Turn 2: 20-token user turn (ends at index 151, boundary 152).
+        // Assistant lead-in: 6 tokens (total len 158).
+        let mut prompt = vec![1u32; 10];
+        prompt.push(999);
+        prompt.extend(std::iter::repeat_n(2u32, 120));
+        prompt.push(999);
+        prompt.extend(std::iter::repeat_n(3u32, 19));
+        prompt.push(999);
+        prompt.extend(std::iter::repeat_n(4u32, 6));
+        assert_eq!(compute_prefix_save_points(&prompt, &stop), vec![132, 152]);
     }
 }

@@ -19,7 +19,7 @@ use siphon_cuda::{
     Gpu, HostMapped,
     ops::{
         linear::{Gemm, Linear},
-        qwen4::{QsaHostStage, QsaSplitScratch, Qwen4ExpertGroupScratch, Qwen4Ops},
+        qwen4::{MropeChunk, QsaHostStage, QsaSplitScratch, Qwen4ExpertGroupScratch, Qwen4Ops},
     },
 };
 
@@ -6504,5 +6504,335 @@ fn qwen4_multimodal_scatter_and_mrope_match_cpu() -> anyhow::Result<()> {
         ks_slot12, ks_slot10,
         "KV cache must be written to physical kv_pos=12 with identical rotated K as pos=10"
     );
+    Ok(())
+}
+
+#[test]
+fn qsa_prep_kv_nvfp4_matches_prefill_and_rope_delta() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let ops = Qwen4Ops::load(gpu.context())?;
+    let s = gpu.stream();
+    let mut rng = 0xfeed_face_4040u64;
+
+    let nq = 16usize;
+    let nkv = 2usize;
+    let hd = 256usize;
+    let packed = hd / 2;
+    let eps = 1e-6f32;
+    let theta = 10_000_000.0f32;
+    let rows = 6usize;
+    let start_pos = 18usize;
+    let rope_delta = -11i32;
+    let cap = 64usize;
+
+    let q_proj_d = s.clone_htod(&bf16_vec(rows * nq * 2 * hd, &mut rng, 0.8))?;
+    let k_proj_d = s.clone_htod(&bf16_vec(rows * nkv * hd, &mut rng, 0.8))?;
+    let v_proj_d = s.clone_htod(&bf16_vec(rows * nkv * hd, &mut rng, 0.8))?;
+    let q_norm_d = s.clone_htod(&bf16_vec(hd, &mut rng, 0.4))?;
+    let k_norm_d = s.clone_htod(&bf16_vec(hd, &mut rng, 0.4))?;
+
+    let pos_dev = s.clone_htod(&[i32::try_from(start_pos)?, rope_delta])?;
+    let mrope_pos: Vec<i32> = (0..rows)
+        .map(|r| i32::try_from(start_pos + r).expect("fits") + rope_delta)
+        .collect();
+    let mt_d = s.clone_htod(&mrope_pos)?;
+    let mh_d = s.clone_htod(&mrope_pos)?;
+    let mw_d = s.clone_htod(&mrope_pos)?;
+
+    let mut q_dec = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let mut g_dec = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let mut kq_dec = s.alloc_zeros::<u8>(cap * nkv * packed)?;
+    let mut ks_dec = s.alloc_zeros::<bf16>(cap * nkv * 8)?;
+    let mut vq_dec = s.alloc_zeros::<u8>(cap * nkv * packed)?;
+    let mut vs_dec = s.alloc_zeros::<bf16>(cap * nkv * 8)?;
+    ops.qsa_prep_kv_nvfp4(
+        s,
+        &q_proj_d,
+        &k_proj_d,
+        &v_proj_d,
+        &q_norm_d,
+        &k_norm_d,
+        &mut q_dec,
+        &mut g_dec,
+        &mut kq_dec,
+        &mut ks_dec,
+        &mut vq_dec,
+        &mut vs_dec,
+        &pos_dev,
+        None,
+        rows,
+        nq,
+        nkv,
+        eps,
+        theta,
+    )?;
+
+    let mut q_pre = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let mut g_pre = s.alloc_zeros::<bf16>(rows * nq * hd)?;
+    let mut kq_pre = s.alloc_zeros::<u8>(cap * nkv * packed)?;
+    let mut ks_pre = s.alloc_zeros::<bf16>(cap * nkv * 8)?;
+    let mut vq_pre = s.alloc_zeros::<u8>(cap * nkv * packed)?;
+    let mut vs_pre = s.alloc_zeros::<bf16>(cap * nkv * 8)?;
+    let mrope = MropeChunk {
+        full_t: &mt_d,
+        full_h: &mh_d,
+        full_w: &mw_d,
+        chunk_off: 0,
+        base_pos: start_pos,
+    };
+    ops.qsa_prep_kv_nvfp4_mrope(
+        s,
+        &q_proj_d,
+        &k_proj_d,
+        &v_proj_d,
+        &q_norm_d,
+        &k_norm_d,
+        &mut q_pre,
+        &mut g_pre,
+        &mut kq_pre,
+        &mut ks_pre,
+        &mut vq_pre,
+        &mut vs_pre,
+        &pos_dev,
+        None,
+        Some(mrope),
+        rows,
+        nq,
+        nkv,
+        eps,
+        theta,
+    )?;
+
+    assert_eq!(
+        s.clone_dtoh(&q_dec)?,
+        s.clone_dtoh(&q_pre)?,
+        "q_out mismatch"
+    );
+    assert_eq!(
+        s.clone_dtoh(&g_dec)?,
+        s.clone_dtoh(&g_pre)?,
+        "gate_out mismatch"
+    );
+    assert_eq!(
+        s.clone_dtoh(&ks_dec)?,
+        s.clone_dtoh(&ks_pre)?,
+        "k_s mismatch"
+    );
+    assert_eq!(
+        s.clone_dtoh(&vs_dec)?,
+        s.clone_dtoh(&vs_pre)?,
+        "v_s mismatch"
+    );
+    assert_eq!(
+        s.clone_dtoh(&kq_dec)?,
+        s.clone_dtoh(&kq_pre)?,
+        "k_q mismatch"
+    );
+    assert_eq!(
+        s.clone_dtoh(&vq_dec)?,
+        s.clone_dtoh(&vq_pre)?,
+        "v_q mismatch"
+    );
+
+    // Verify `qsa_attention_fp8_host_staged` on `rows = 12` (the `9..=15` fallback branch to
+    // `qwen4_qsa_attention_fp8_staged`) matches GPU `qsa_attention_fp8`.
+    let rows12 = 12usize;
+    let start12 = 16usize;
+    let total_pos = start12 + rows12;
+    let q12_d = s.clone_htod(&bf16_vec(rows12 * nq * hd, &mut rng, 0.5))?;
+    let gate12_d = s.clone_htod(&bf16_vec(rows12 * nq * hd, &mut rng, 0.5))?;
+    let kq_u8: Vec<u8> = (0..total_pos * nkv * hd)
+        .map(|i| ((i * 37) % 120) as u8)
+        .collect();
+    let vq_u8: Vec<u8> = (0..total_pos * nkv * hd)
+        .map(|i| ((i * 53) % 120) as u8)
+        .collect();
+    let ks_h = vec![bf16::from_f32(0.01); total_pos * nkv * 8];
+    let vs_h = vec![bf16::from_f32(0.01); total_pos * nkv * 8];
+    let kq12_d = s.clone_htod(&kq_u8)?;
+    let vq12_d = s.clone_htod(&vq_u8)?;
+    let ks12_d = s.clone_htod(&ks_h)?;
+    let vs12_d = s.clone_htod(&vs_h)?;
+    let sel12_d = s.alloc_zeros::<i32>(rows12 * 512)?;
+    let pos12_d = s.clone_htod(&[i32::try_from(start12)?, 0i32])?;
+    let mut out_gpu = s.alloc_zeros::<bf16>(rows12 * nq * hd)?;
+    let mut out_staged = s.alloc_zeros::<bf16>(rows12 * nq * hd)?;
+    let mut stage = QsaHostStage::new(s, nkv, hd, 64, 512)?;
+    ops.qsa_attention_fp8(
+        s,
+        &q12_d,
+        &gate12_d,
+        &kq12_d,
+        &ks12_d,
+        &vq12_d,
+        &vs12_d,
+        &sel12_d,
+        &mut out_gpu,
+        &pos12_d,
+        Some(start12),
+        rows12,
+        nq,
+        nkv,
+        512,
+    )?;
+    ops.qsa_attention_fp8_host_staged(
+        s,
+        &q12_d,
+        &gate12_d,
+        &kq12_d,
+        &ks12_d,
+        &vq12_d,
+        &vs12_d,
+        &sel12_d,
+        &mut stage,
+        &mut out_staged,
+        &pos12_d,
+        Some(start12),
+        rows12,
+        nq,
+        nkv,
+        512,
+        true,
+    )?;
+    let g_h = s.clone_dtoh(&out_gpu)?;
+    let st_h = s.clone_dtoh(&out_staged)?;
+    let max_diff = g_h
+        .iter()
+        .zip(&st_h)
+        .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-3,
+        "qsa_attention_fp8_host_staged(rows=12) diverged from GPU: max_diff={max_diff}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires SIPHON_QWEN4_MODEL checkpoint on GPU"]
+fn qwen4_prefix_cache_parity() -> anyhow::Result<()> {
+    use siphon::{BatchMedia, Checkpoint, Qwen4Config, Qwen4VisionConfig};
+    use siphon_cuda::{
+        model::Sampling,
+        qwen4::{
+            Qwen4DensePrecision, Qwen4KvMode, Qwen4LmHeadPrecision, Qwen4Model, Qwen4PleResidency,
+            Qwen4VisionTower, Qwen4Weights,
+        },
+    };
+
+    let model_dir = std::env::var("SIPHON_QWEN4_MODEL")
+        .map_err(|_| anyhow::anyhow!("set SIPHON_QWEN4_MODEL"))?;
+    let gpu = Gpu::new(0)?;
+    let checkpoint = Checkpoint::open(&model_dir)?;
+    let config = Qwen4Config::load(&model_dir)?;
+    let (vcfg, _) = Qwen4VisionConfig::load_with_tokens(&model_dir)?;
+    let ops = Qwen4Ops::load(gpu.context())?;
+
+    // Synthetic `[1, 16, 32]` (128 visual tokens) PreparedImage.
+    let grid = [1usize, 16, 32];
+    let patch_dim = 3 * vcfg.temporal_patch_size * vcfg.patch_size * vcfg.patch_size;
+    let num_patches = grid[0] * grid[1] * grid[2];
+    let patches: Vec<f32> = (0..num_patches * patch_dim)
+        .map(|i| if (i / patch_dim) % 32 < 16 { 0.8 } else { -0.8 })
+        .collect();
+    let prep = siphon::vision::PreparedImage {
+        grid,
+        patches,
+        hash: [7u8; 32],
+    };
+    let img_toks = prep.tokens();
+
+    let mut prompt: Vec<u32> = (0..158).map(|i| 100 + (i % 50) as u32).collect();
+    let img_off = prompt.len() + 3;
+    prompt.extend_from_slice(&[248_045, 872, 198]); // <|im_start|>user\n
+    prompt.extend(std::iter::repeat_n(248_056_u32, img_toks));
+    prompt.extend_from_slice(&[
+        1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 248_046,
+    ]);
+    let last_end = prompt.len();
+    prompt.extend_from_slice(&[198, 248_045, 77_091, 198, 248_068, 248_069]);
+
+    let media = [BatchMedia {
+        offset: img_off,
+        image: &prep,
+    }];
+    let mut key = prompt.clone();
+    for (i, slot) in key[img_off..img_off + img_toks].iter_mut().enumerate() {
+        *slot = 0x8000_0000u32 | (i as u32);
+    }
+
+    for kv_mode in [Qwen4KvMode::Fp8, Qwen4KvMode::Nvfp4Host] {
+        let weights = Qwen4Weights::load_with_residency(
+            &checkpoint,
+            &config,
+            gpu.stream(),
+            Some(&ops),
+            Qwen4DensePrecision::Fp8All,
+            Qwen4LmHeadPrecision::Fp8,
+            Qwen4PleResidency::Pinned,
+            0,
+        )?;
+        let mut model = Qwen4Model::new_with_kv(&gpu, config.clone(), weights, 2048, kv_mode)?;
+        let tower = Qwen4VisionTower::load(&gpu, &checkpoint, &vcfg)?;
+        model.attach_vision(tower);
+        model.enable_prefix_cache(4, 1 << 30, std::time::Duration::from_secs(600));
+
+        // 1. Uncached full prefill.
+        model.reset()?;
+        let (tok_uncached, _, _) =
+            model.prefill_sampled_multimodal(&prompt, &media, Sampling::GREEDY)?;
+        let mut seq_uncached = vec![tok_uncached];
+        let mut cur = tok_uncached;
+        for _ in 0..8 {
+            cur = model.step(cur)?;
+            seq_uncached.push(cur);
+        }
+
+        // 2. Segmented prefill (miss, saves at 158 and last_end).
+        model.clear_prefix_cache();
+        let r_miss = model.prefill_slot_cached(
+            0,
+            &prompt,
+            &key,
+            &media,
+            &[158, last_end],
+            Sampling::GREEDY,
+        )?;
+        assert_eq!(r_miss.cached_tokens, 0);
+        let mut seq_miss = vec![r_miss.first_token];
+        let mut cur = r_miss.first_token;
+        for _ in 0..8 {
+            cur = model.step(cur)?;
+            seq_miss.push(cur);
+        }
+
+        // 3. Cached prefill (hit at last_end).
+        let r_hit = model.prefill_slot_cached(
+            0,
+            &prompt,
+            &key,
+            &media,
+            &[158, last_end],
+            Sampling::GREEDY,
+        )?;
+        assert_eq!(r_hit.cached_tokens, last_end);
+        let mut seq_hit = vec![r_hit.first_token];
+        let mut cur = r_hit.first_token;
+        for _ in 0..8 {
+            cur = model.step(cur)?;
+            seq_hit.push(cur);
+        }
+
+        eprintln!(
+            "kv={}: uncached={seq_uncached:?} miss={seq_miss:?} hit={seq_hit:?}",
+            kv_mode.label()
+        );
+        assert_eq!(
+            seq_miss,
+            seq_hit,
+            "kv={}: cache hit diverged from segmented miss",
+            kv_mode.label()
+        );
+    }
     Ok(())
 }
