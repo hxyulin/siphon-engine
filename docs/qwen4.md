@@ -18,7 +18,7 @@ Qwen4-35B-A3B has 40 language-model layers, arranged as ten repetitions of three
 
 The Linux runtime is a Rust binary with handwritten CUDA kernels and embedded GPU code. It requires an NVIDIA driver and model files at runtime. Checkpoint weight loading took under 7 seconds in the reported setup. KV allocation and graph warmup contribute separately to time until the server is ready.
 
-Blackwell (`sm_120a`) uses warp-specialized TMA Stream-K (`128×192`, `128×128`) and deterministic Split-K (`64×128`) native `mxf4nvf4` Tensor Core instructions for the NVFP4 dense path, outperforming FP8 dense prefill at every context length (`4K` through `128K`). The kernel audit (`scripts/pdl_audit.py` + `cuobjdump`) verifies zero programmatic dependent launch (PDL) failures across all 213 audited kernels and zero register spills (`STACK:0 LOCAL:0`) on both `sm_120a` and `sm_89`. The HTTP server (`siphon serve`) exposes OpenAI-compatible and Anthropic-compatible text and tool calls for Qwen4 up to 128 concurrent streams. Siphon's Inkling 2 Mini backend also supports vision and prefix caching.
+Blackwell (`sm_120a`) uses warp-specialized TMA Stream-K (`128×192`, `128×128`) and deterministic Split-K (`64×128`) native `mxf4nvf4` Tensor Core instructions for the NVFP4 dense path, outperforming FP8 dense prefill at every context length (`4K` through `128K`). The kernel audit (`scripts/pdl_audit.py` + `cuobjdump`) verifies zero programmatic dependent launch (PDL) failures across all 213 audited kernels and zero register spills (`STACK:0 LOCAL:0`) on both `sm_120a` and `sm_89`. The HTTP server (`siphon serve`) exposes OpenAI-compatible and Anthropic-compatible text, tool calling, multimodal image/video (`--vision`), zero-VRAM host-RAM prefix caching, and batched MTP speculative decoding (`K=3` up to 64 streams; plain continuous batching up to 128 streams).
 
 ## Benchmarks
 
@@ -81,6 +81,23 @@ Plain batched decode steps in `siphon bench` (`--weights nvfp4 --kv fp8|fp8-host
 
 The host-KV `B = 128` run reserves 2,097,152 positions in total (`5.86 GiB` VRAM free). Both `siphon bench` and `siphon serve` support up to 128 concurrent streams.
 
+### Accuracy and live serving evaluation (vs. reference model)
+
+End-to-end HTTP evaluation on the full **GPQA Diamond** dataset (**198 questions**) served through `siphon serve` on one RTX 5090 (32 GiB VRAM, 128 GB RAM) with Qwen4's official `generation_config.json` thinking sampling (`temperature=1.0`, `top_p=0.95`, `top_k=20`, default thinking effort):
+
+| Configuration | Questions | Accuracy | Non-truncated accuracy | Truncated | Loops / unparsed | Output tokens (avg / max) | Aggregate decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Published Qwen4-35B-A3B (reference)** | 198 | **86.9%** | — | — | — | — | — |
+| **Siphon `B=64`, `--kv nvfp4-host --weights fp8`, batched MTP `K=3`, `max_tokens=65536`** | **198** | **`175/198` (88.38%)** | **`175/193` (90.67%)** | `5/198` (2.5%) | **`0` / `0`** | `1,559,023` (`7,874` / `65,536`) | **`526.6 tok/s`** |
+| Baseline `B=8`, `--preset balanced --vision`, plain batch, `max_tokens=16384` | 32 | `25/32` (78.1%) | `23/25` (92.0%) | `7/32` (21.9%) | `0` / `0` | — | `609.2 tok/s` |
+
+Key findings from the 198-question `B=64` run (`--streams 64 --queue 256 --kv nvfp4-host --weights fp8 --default-max-tokens 65536`):
+
+- **Matches and slightly exceeds reference accuracy (`+1.48 pp`):** `88.38%` across all 198 questions with NVFP4 MoE experts, FP8 dense projections, FP16 GDN state, 4-bit host-RAM VMM pooled KV (`nvfp4-host`), and lossless batched MTP (`K=3`, `1.8–3.1` tokens/round).
+- **Zero degeneration across 1.56M generated tokens:** `0` repetition loops and `0` unparsed stopped responses across all 198 traces up to 65,536 tokens (`10.63M` pooled token capacity across 64 slots, `~56.1 GiB` peak host RSS, `31.5 / 32.6 GiB` VRAM, zero OOMs).
+- **Why 64K default max tokens matters:** At a 16K output cap, 21.9% of GPQA Diamond traces were cut off mid-thought; raising the serving preset default to `65,536` drops truncation to 2.5% while preserving the `>90%` non-truncated accuracy.
+- **Prefix caching + batched MTP (`B=8`, `--preset balanced --vision`):** Shared system-prompt batching hits `8/8` host-RAM prefix cache entries (`178/199` text, `178/328` multimodal, `322/353` Turn-2 multimodal with zero vision re-encoding) at **`838.2 tok/s`** aggregate decode (`per_round = 2.21–2.82`). The 64 MiB host vision embedding cache serves repeated images/frames in `0.06 ms`, and batched multi-frame CUDA vision encoding speeds up 16-pair video by `1.68×`.
+
 ### Run a benchmark
 
 Build the single `siphon` binary as shown in the [installation guide](install.md#qwen4-on-linux). Supply a JSON array (or whitespace/comma-separated list) of Qwen4 token IDs to `--tokens-file`. For example, with 128K prompt tokens in `prompt-128k.json`, this measures NVFP4 TMA Stream-K prefill and plain decode with room for 512 output tokens:
@@ -122,7 +139,16 @@ For Qwen4, `--context` requests the same capacity for each stream. Leave room fo
 
 Build `siphon` and set `QWEN4_MODEL_DIR` to the local NVFP4 checkpoint directory. Keep `tokenizer-compat/` with the checkpoint so the server can load the tokenizer. The [installation guide](install.md#qwen4-on-linux) includes the download and build commands.
 
-`siphon serve` supports `--weights nvfp4` (recommended on RTX 5090 — fastest prefill, lowest VRAM, defaults `--lm-head nvfp4`), `--weights fp8`, `--gdn-state fp16|bf16|f32` (defaults to `fp16`), `--kv fp8|fp8-host|bf16`, and up to `--streams 128`. Use `siphon plan` with the same flags to preview VRAM and pinned host RAM before starting.
+`siphon serve` supports high-level presets via `--preset`:
+
+| Preset | Streams / Queue | Dense weights (`--weights`) | KV (`--kv`) | Default max tokens | Notes |
+| --- | --- | --- | --- | ---: | --- |
+| `balanced` | `8` / `16` | `auto` (FP8 dense) | `auto` (`nvfp4-host`) | `65,536` | General multi-stream text + `--vision`, batched MTP `K=3`, host prefix cache |
+| `throughput` | `32` / `64` | `auto` (FP8 dense) | `auto` (`nvfp4-host`) | `65,536` | High-concurrency RAM-backed KV + batched MTP `K=3` |
+| `latency` | `1` / `8` | `auto` (FP8 dense) | `fp8` (GPU VRAM) | `65,536` | Single-stream lowest latency + adaptive MTP `w=32` |
+| `low-vram` | `4` / `8` | `nvfp4` (`fp8` with `--vision`) | `auto` (`nvfp4-host`) | `16,384` | Constrained VRAM + `--ple mmap` |
+
+Explicit flags override any preset setting. `siphon serve` also supports `--weights nvfp4` (fastest TMA prefill, ~0.57 GiB less VRAM, defaults `--lm-head nvfp4`), `--weights fp8`, `--gdn-state fp16|bf16|fp8|f32` (defaults to `fp16`), `--kv fp8|fp8-host|nvfp4-host|bf16`, `--vision` (images, GIFs, and video containers), and up to `--streams 128`. Use `siphon plan` with the same flags to preview VRAM and pinned host RAM before starting.
 
 ### Interactive coding agent
 

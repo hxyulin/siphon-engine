@@ -47,13 +47,13 @@ impl Backend {
 /// High-level serving preset for `siphon serve --preset`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum Preset {
-    /// Multi-stream serving (8 streams, auto weights & KV, 16K default max tokens).
+    /// Multi-stream serving (8 streams, auto weights & KV, 64K default max tokens).
     Balanced,
-    /// High-concurrency batching (16 streams, 32 queue, auto weights & KV, 16K default max tokens).
+    /// High-concurrency batching (32 streams, 64 queue, auto weights & KV, 64K default max tokens).
     Throughput,
-    /// Single-stream minimum latency (1 stream, VRAM FP8 KV, auto weights, 16K default max tokens).
+    /// Single-stream minimum latency (1 stream, VRAM FP8 KV, auto weights, 64K default max tokens).
     Latency,
-    /// Constrained VRAM serving (4 streams, NVFP4 weights, host/NVFP4 KV, mmap PLE, 8K default max tokens).
+    /// Constrained VRAM serving (4 streams, NVFP4 text / FP8 vision weights, host/NVFP4 KV, mmap PLE, 16K default max tokens).
     LowVram,
 }
 
@@ -456,15 +456,15 @@ impl Cli {
                     "auto".clone_into(&mut self.formats.kv);
                 }
                 if !explicit("default_max_tokens") {
-                    self.server.default_max_tokens = Some(16_384);
+                    self.server.default_max_tokens = Some(65_536);
                 }
             }
             Preset::Throughput => {
                 if !explicit("streams") {
-                    self.gpu.streams = 16;
+                    self.gpu.streams = 32;
                 }
                 if !explicit("queue") {
-                    self.server.queue = 32;
+                    self.server.queue = 64;
                 }
                 if !explicit("weights") {
                     "auto".clone_into(&mut self.formats.weights);
@@ -473,7 +473,7 @@ impl Cli {
                     "auto".clone_into(&mut self.formats.kv);
                 }
                 if !explicit("default_max_tokens") {
-                    self.server.default_max_tokens = Some(16_384);
+                    self.server.default_max_tokens = Some(65_536);
                 }
             }
             Preset::Latency => {
@@ -490,7 +490,7 @@ impl Cli {
                     "fp8".clone_into(&mut self.formats.kv);
                 }
                 if !explicit("default_max_tokens") {
-                    self.server.default_max_tokens = Some(16_384);
+                    self.server.default_max_tokens = Some(65_536);
                 }
             }
             Preset::LowVram => {
@@ -515,7 +515,7 @@ impl Cli {
                     "mmap".clone_into(&mut self.formats.ple);
                 }
                 if !explicit("default_max_tokens") {
-                    self.server.default_max_tokens = Some(8_192);
+                    self.server.default_max_tokens = Some(16_384);
                 }
             }
         }
@@ -904,7 +904,20 @@ mod tests {
         assert_eq!(balanced.engine.queue, 16);
         assert!(balanced.engine.auto_weights);
         assert_eq!(balanced.engine.kv, "auto");
-        assert_eq!(balanced.default_max_tokens, Some(16_384));
+        assert_eq!(balanced.default_max_tokens, Some(65_536));
+
+        let throughput =
+            try_parse_from(["model", "--preset", "throughput"]).expect("throughput preset");
+        assert_eq!(throughput.engine.streams, 32);
+        assert_eq!(throughput.engine.queue, 64);
+        assert!(throughput.engine.auto_weights);
+        assert_eq!(throughput.engine.kv, "auto");
+        assert_eq!(throughput.default_max_tokens, Some(65_536));
+
+        let latency = try_parse_from(["model", "--preset", "latency"]).expect("latency preset");
+        assert_eq!(latency.engine.streams, 1);
+        assert_eq!(latency.engine.kv, "fp8");
+        assert_eq!(latency.default_max_tokens, Some(65_536));
 
         let overridden = try_parse_from([
             "model",
@@ -938,6 +951,7 @@ mod tests {
         // outliers stay accurate, while explicit --weights nvfp4 still overrides.
         let low_text = try_parse_from(["model", "--preset", "low-vram"]).expect("low-vram text");
         assert!(low_text.engine.nvfp4_weights);
+        assert_eq!(low_text.default_max_tokens, Some(16_384));
         let low_vis = try_parse_from([
             "model",
             "--preset",

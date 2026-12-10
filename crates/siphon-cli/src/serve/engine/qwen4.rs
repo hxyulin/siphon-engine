@@ -56,17 +56,12 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         .flatten();
     // Quantize dense weights in-place layer-by-layer during load (cutting peak VRAM by
     // ~2.8 GiB for FP8 or ~4.2 GiB for NVFP4). On ModelOpt NVFP4 checkpoints the MoE experts
-    // are already native NVFP4 while dense projections stay BF16; with `--vision`, keep auto
-    // dense quantization at FP8 so outlier-heavy visual embeddings preserve full accuracy
-    // (explicit `--weights nvfp4` / `--preset low-vram` still overrides this).
+    // are already native NVFP4 while dense projections stay BF16; `--weights auto` keeps
+    // dense projections at FP8 (~0.57 GiB delta vs NVFP4 dense) to preserve full reasoning
+    // and multimodal accuracy out of the box (verified at 88.38% on 198-Q GPQA Diamond).
+    // Explicit `--weights nvfp4` or text-only `--preset low-vram` still selects NVFP4 dense.
     let (use_fp8, use_nvfp4) = if options.auto_weights {
-        let is_nvfp4_ckpt = std::fs::read_to_string(options.model_dir.join("hf_quant_config.json"))
-            .is_ok_and(|s| s.contains("NVFP4") || s.contains("nvfp4"));
-        if is_nvfp4_ckpt && options.vision.is_none() {
-            (false, true)
-        } else {
-            (true, false)
-        }
+        (true, false)
     } else {
         (
             options.fp8_weights,

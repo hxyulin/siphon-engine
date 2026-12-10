@@ -16,8 +16,9 @@ Engine benchmarks (`siphon bench`) on one RTX 5090 with 32 GiB of VRAM and 128 G
 | Prefill, FP8 dense, 4K / 32K / 128K | 44,832 / 39,245 / 34,779 tok/s |
 | Plain batched decode, GPU KV, 128 streams × 4K | 6,845 tok/s aggregate (53.5 tok/s/stream) |
 | Plain batched decode, host KV, 128 streams × 16K | 4,814 tok/s aggregate (37.6 tok/s/stream) |
+| Live HTTP serving, GPQA Diamond (all 198 Q, `B=64`, `nvfp4-host` KV, FP8 dense, batched MTP `K=3`, 64K cap) | **88.38%** (`175/198`, vs. 86.9% published), `0` loops, 526.6 tok/s agg |
 
-FP8 host KV keeps the QSA index on the GPU and reads up to 21.25 MiB over PCIe per plain decode step across the ten QSA layers. It supports a planning target of 8,388,608 positions across streams with enough available host RAM. [Full Qwen4 measurements, capacity estimates, and server commands](qwen4.md).
+Host KV (`fp8-host` / `nvfp4-host`) keeps the QSA index on the GPU and offloads K/V pages lazily to pinned host RAM (5.625 KiB/tok for `nvfp4-host`, 10.625 KiB/tok for `fp8-host`), supporting >10M pooled tokens across 64 concurrent streams with 128 GB RAM. [Full Qwen4 measurements, GPQA Diamond accuracy vs. reference, capacity estimates, and server commands](qwen4.md).
 
 ## Supported GPUs
 

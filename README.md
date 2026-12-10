@@ -13,7 +13,7 @@ Siphon runs Qwen4-35B-A3B NVFP4 on a single RTX 5090. It fits a **1,048,576-toke
 
 - A native Rust and handwritten CUDA runtime with Blackwell (`sm_120a`) and Ada (`sm_89`) kernels. On Linux it runs without Python, PyTorch, vLLM, or TensorRT-LLM. The reported Qwen4 checkpoint load took under seven seconds.
 - Lossless speculative decoding with bundled MTP and adaptive prompt lookup, plus support for external DFlash 2 drafters. Qwen4 parity runs matched plain decode token for token in greedy mode and with coupled sampling at temperature 0.7.
-- `siphon serve` exposes OpenAI-compatible and Anthropic-compatible APIs with continuous batching and tool calling. Siphon also serves Inkling 2 Mini, with vision and prefix caching on its CUDA backend and a text baseline on Apple Silicon with MLX.
+- `siphon serve` exposes OpenAI-compatible and Anthropic-compatible APIs with continuous batching, tool calling, multimodal image/video (`--vision`), host-RAM prefix caching, and batched MTP speculative decoding (`--preset balanced|throughput|latency|low-vram`). Siphon also serves Inkling 2 Mini on CUDA and Apple Silicon (MLX).
 
 ## CUDA performance
 
@@ -29,8 +29,9 @@ Qwen4-35B-A3B NVFP4 on one RTX 5090 (32 GiB VRAM, 128 GB system RAM). Measured w
 | Prefill, NVFP4 TMA Stream-K, 4K / 32K / 128K | 46,335 / 40,639 / 36,004 tok/s |
 | Batched decode, 128 streams, GPU KV (4K/stream) | 6,845 tok/s aggregate (53.5 tok/s/stream) |
 | Batched decode, 128 streams, host KV (16K/stream, 2.1M total) | 4,814 tok/s aggregate (37.6 tok/s/stream) |
+| **GPQA Diamond accuracy (`siphon serve`, 198 Q, `B=64`, `nvfp4-host` KV, FP8 dense, MTP `K=3`, 64K cap)** | **`175/198` (88.38%) vs. 86.9% published** (`0` loops, `526.6 tok/s` agg) |
 
-See the [Qwen4 guide](docs/qwen4.md) for all workloads, memory estimates, and serving presets.
+See the [Qwen4 guide](docs/qwen4.md) for all workloads, accuracy evaluation vs. reference, memory estimates, and serving presets.
 
 ## Quick start
 
