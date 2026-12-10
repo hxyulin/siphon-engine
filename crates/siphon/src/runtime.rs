@@ -118,8 +118,8 @@ pub trait BatchModel {
         sampling: Self::Sampling,
     ) -> anyhow::Result<u32>;
 
-    /// Prefills a multimodal `prompt` with `media` spans into `slot`, returning the first
-    /// generated token ID and total vision-encoding wall time in seconds.
+    /// Prefills a multimodal `prompt` with `media` spans into `slot`, returning
+    /// `(first_token, vision_encode_seconds, vision_cache_hits)`.
     ///
     /// Default implementation delegates to [`Self::prefill_slot`] when `media` is empty and
     /// returns an error otherwise.
@@ -129,9 +129,9 @@ pub trait BatchModel {
         prompt: &[u32],
         media: &[BatchMedia<'_>],
         sampling: Self::Sampling,
-    ) -> anyhow::Result<(u32, f64)> {
+    ) -> anyhow::Result<(u32, f64, usize)> {
         if media.is_empty() {
-            return Ok((self.prefill_slot(slot, prompt, sampling)?, 0.0));
+            return Ok((self.prefill_slot(slot, prompt, sampling)?, 0.0, 0));
         }
         anyhow::bail!(
             "multimodal inputs are not supported by the {} backend (restart with --vision if supported)",

@@ -204,10 +204,12 @@ impl Qwen4VisionOps {
         grid_h: usize,
         grid_w: usize,
     ) -> anyhow::Result<()> {
+        let frame_seq = grid_h * grid_w;
+        ensure!(frame_seq > 0 && rows.is_multiple_of(frame_seq));
         ensure!(qkv.len() == rows * 3 * DIM);
         let hm_len = HEADS * rows * HEAD_DIM_PAD;
         ensure!(q_hm.len() == hm_len && k_hm.len() == hm_len && v_hm.len() == hm_len);
-        let s_i32 = i32::try_from(rows)?;
+        let s_i32 = i32::try_from(frame_seq)?;
         let gh = i32::try_from(grid_h)?;
         let gw = i32::try_from(grid_w)?;
         let cfg = row_config(rows)?;
@@ -221,7 +223,7 @@ impl Qwen4VisionOps {
             .arg(&s_i32)
             .arg(&gh)
             .arg(&gw);
-        // SAFETY: slices have exact validated sizes `[rows, 3*DIM]` and `[HEADS, rows, HEAD_DIM_PAD]`.
+        // SAFETY: slices have exact validated sizes `[rows, 3*DIM]` and `[B, HEADS, frame_seq, HEAD_DIM_PAD]`.
         unsafe { launch.launch(cfg) }?;
         Ok(())
     }
@@ -235,19 +237,39 @@ impl Qwen4VisionOps {
         out: &mut CudaViewMut<'_, bf16>,
         rows: usize,
     ) -> anyhow::Result<()> {
+        self.attention_batched(stream, q_hm, k_hm, v_hm, out, rows, 1)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched multi-frame bidirectional FlashAttention"
+    )]
+    pub fn attention_batched(
+        &self,
+        stream: &CudaStream,
+        q_hm: &CudaView<'_, bf16>,
+        k_hm: &CudaView<'_, bf16>,
+        v_hm: &CudaView<'_, bf16>,
+        out: &mut CudaViewMut<'_, bf16>,
+        frame_seq: usize,
+        batch: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(frame_seq > 0 && batch > 0);
+        let rows = frame_seq * batch;
         let hm_len = HEADS * rows * HEAD_DIM_PAD;
         ensure!(q_hm.len() == hm_len && k_hm.len() == hm_len && v_hm.len() == hm_len);
         ensure!(out.len() == rows * DIM);
-        let s_i32 = i32::try_from(rows)?;
-        let q_tiles = u32::try_from(rows.div_ceil(ATTN_ROWS))?;
+        let s_i32 = i32::try_from(frame_seq)?;
+        let q_tiles = u32::try_from(frame_seq.div_ceil(ATTN_ROWS))?;
+        let batch_u32 = u32::try_from(batch)?;
         let cfg = LaunchConfig {
-            grid_dim: (q_tiles, u32::try_from(HEADS)?, 1),
+            grid_dim: (q_tiles, u32::try_from(HEADS)?, batch_u32),
             block_dim: (ATTN_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
         let mut launch = stream.launch_builder(&self.attention);
         launch.arg(q_hm).arg(k_hm).arg(v_hm).arg(out).arg(&s_i32);
-        // SAFETY: `q_hm/k_hm/v_hm` are `[HEADS, rows, HEAD_DIM_PAD]` and `out` is `[rows, DIM]`.
+        // SAFETY: `q_hm/k_hm/v_hm` are `[batch, HEADS, frame_seq, HEAD_DIM_PAD]` and `out` is `[batch * frame_seq, DIM]`.
         unsafe { launch.launch(cfg) }?;
         Ok(())
     }

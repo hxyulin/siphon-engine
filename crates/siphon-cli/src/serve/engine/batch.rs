@@ -232,9 +232,9 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
             }
             let mut stream = control.metrics.start();
             let prefill_t0 = Instant::now();
-            let (first_tok, vision_s) = if job.images.is_empty() {
+            let (first_tok, vision_s, vision_cached) = if job.images.is_empty() {
                 match model.prefill_slot(slot, &job.prompt, sampling) {
-                    Ok(t) => (t, 0.0),
+                    Ok(t) => (t, 0.0, 0),
                     Err(e) => {
                         model.release_slot(slot);
                         let _ = job.events.send(Event::Failed(format!("{e:#}")));
@@ -262,9 +262,9 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
             let prefill_s = prefill_t0.elapsed().as_secs_f64();
             if !job.images.is_empty() {
                 let _ = job.events.send(Event::Images(ImageStats {
-                    encoded: job.images.len(),
+                    encoded: job.images.len().saturating_sub(vision_cached),
                     ms: vision_s * 1000.0,
-                    cached: 0,
+                    cached: vision_cached,
                 }));
             }
             control.metrics.prefill(job.prompt.len());

@@ -298,6 +298,10 @@ pub struct Qwen4VisionProcessor {
     pub merge_size: usize,
     pub min_pixels: usize,
     pub max_pixels: usize,
+    /// Minimum pixels per video frame (`video_preprocessor_config.json`, default `4096`).
+    pub video_min_pixels: usize,
+    /// Total pixel budget across all video frames (`video_preprocessor_config.json`, default `25_165_824`).
+    pub video_max_pixels: usize,
     pub mean: [f32; 3],
     pub std: [f32; 3],
     pub vision_start_id: u32,
@@ -366,12 +370,35 @@ impl Qwen4VisionProcessor {
             .and_then(|s| s.longest_edge)
             .unwrap_or(16_777_216);
         let max_pixels = max_pixels_limit.min(cfg_max).max(min_pixels);
+        let vid_pre_path = dir.join("video_preprocessor_config.json");
+        let vid_pre: Option<Qwen4PreprocessorFile> = if vid_pre_path.exists() {
+            let text = fs::read_to_string(&vid_pre_path)
+                .with_context(|| format!("reading {}", vid_pre_path.display()))?;
+            Some(
+                serde_json::from_str(&text)
+                    .with_context(|| format!("parsing {}", vid_pre_path.display()))?,
+            )
+        } else {
+            None
+        };
+        let video_min_pixels = vid_pre
+            .as_ref()
+            .and_then(|p| p.size.as_ref())
+            .and_then(|s| s.shortest_edge)
+            .unwrap_or(4096);
+        let video_max_pixels = vid_pre
+            .as_ref()
+            .and_then(|p| p.size.as_ref())
+            .and_then(|s| s.longest_edge)
+            .unwrap_or(25_165_824);
         Ok(Self {
             patch_size: pre.patch_size.unwrap_or(vcfg.patch_size),
             temporal_patch_size: pre.temporal_patch_size.unwrap_or(vcfg.temporal_patch_size),
             merge_size: pre.merge_size.unwrap_or(vcfg.spatial_merge_size),
             min_pixels,
             max_pixels,
+            video_min_pixels,
+            video_max_pixels,
             mean: pre.image_mean.unwrap_or([0.5, 0.5, 0.5]),
             std: pre.image_std.unwrap_or([0.5, 0.5, 0.5]),
             vision_start_id: tokens.vision_start_token_id,
@@ -495,8 +522,28 @@ impl Qwen4VisionProcessor {
     ) -> anyhow::Result<Vec<PreparedImage>> {
         ensure!(!frames.is_empty(), "video has no frames");
         let mut decoded = Vec::with_capacity(frames.len());
-        let first = decode_rgb_plain(&frames[0])?;
-        let min_p = self.min_pixels.min(max_pixels_per_frame);
+        for frame_bytes in frames {
+            let rgb = decode_rgb_plain(frame_bytes)?;
+            let hash: [u8; 32] = Sha256::digest(frame_bytes).into();
+            decoded.push((rgb, hash));
+        }
+        self.prepare_video_rgb_frames(&decoded, max_pixels_per_frame)
+    }
+
+    /// Prepares pre-decoded RGB video frames (paired with per-frame content hashes) into
+    /// per-temporal-pair [`PreparedImage`]s without an intermediate image-format round-trip.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `frames` is empty or resizing fails.
+    pub fn prepare_video_rgb_frames(
+        &self,
+        frames: &[(RgbImage, [u8; 32])],
+        max_pixels_per_frame: usize,
+    ) -> anyhow::Result<Vec<PreparedImage>> {
+        ensure!(!frames.is_empty(), "video has no frames");
+        let first = &frames[0].0;
+        let min_p = self.video_min_pixels.min(max_pixels_per_frame);
         let (nw, nh) = Self::smart_resize(
             first.width() as usize,
             first.height() as usize,
@@ -504,26 +551,24 @@ impl Qwen4VisionProcessor {
             min_p,
             max_pixels_per_frame,
         )?;
-        let resize_to = |rgb: RgbImage| {
+        let mut resized = Vec::with_capacity(frames.len());
+        for (rgb, _) in frames {
             if rgb.width() as usize == nw && rgb.height() as usize == nh {
-                rgb
+                resized.push(rgb.clone());
             } else {
-                resize_bicubic(&rgb, nw, nh)
+                resized.push(resize_bicubic(rgb, nw, nh));
             }
-        };
-        decoded.push(resize_to(first));
-        for frame_bytes in &frames[1..] {
-            decoded.push(resize_to(decode_rgb_plain(frame_bytes)?));
         }
-        let pairs = decoded.len().div_ceil(self.temporal_patch_size.max(1));
+        let step = self.temporal_patch_size.max(1);
+        let pairs = resized.len().div_ceil(step);
         let mut out = Vec::with_capacity(pairs);
         for t in 0..pairs {
-            let i0 = t * self.temporal_patch_size;
-            let i1 = (i0 + 1).min(decoded.len() - 1);
-            let (grid, patches) = self.patchify_pair(&decoded[i0], &decoded[i1]);
+            let i0 = t * step;
+            let i1 = (i0 + 1).min(resized.len() - 1);
+            let (grid, patches) = self.patchify_pair(&resized[i0], &resized[i1]);
             let mut hasher = Sha256::new();
-            hasher.update(&frames[i0]);
-            hasher.update(&frames[i1]);
+            hasher.update(frames[i0].1);
+            hasher.update(frames[i1].1);
             out.push(PreparedImage {
                 grid,
                 patches,
@@ -606,8 +651,50 @@ impl Qwen4VisionProcessor {
     }
 }
 
+/// Computes a SHA-256 content digest for image/video frame cache keys.
+#[must_use]
+pub fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// Selects up to `max_frames` monotonically increasing indices uniformly spanning `0..len`
+/// (always including the first and last frame when `len > 1` and `max_frames >= 2`).
+#[must_use]
+pub fn uniform_sample_indices(len: usize, max_frames: usize) -> Vec<usize> {
+    if len == 0 || max_frames == 0 {
+        return Vec::new();
+    }
+    if len <= max_frames {
+        return (0..len).collect();
+    }
+    if max_frames == 1 {
+        return vec![0];
+    }
+    (0..max_frames)
+        .map(|i| (i * (len - 1) + (max_frames - 1) / 2) / (max_frames - 1))
+        .collect()
+}
+
+/// Composites an RGBA frame over solid white (matching Pillow `.convert("RGB")`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "composited channel value is guaranteed in 0..=255"
+)]
+pub fn rgba_to_rgb_white(rgba: &RgbaImage) -> RgbImage {
+    RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let p = rgba.get_pixel(x, y).0;
+        let a = u32::from(p[3]);
+        image::Rgb([0, 1, 2].map(|c| ((u32::from(p[c]) * a + 255 * (255 - a) + 127) / 255) as u8))
+    })
+}
+
 /// Decodes an image to 8-bit RGB (EXIF-oriented, white-composited alpha matching PIL `.convert("RGB")`).
-fn decode_rgb_plain(bytes: &[u8]) -> anyhow::Result<RgbImage> {
+///
+/// # Errors
+///
+/// Returns an error for invalid, unrecognized, or empty image data.
+pub fn decode_rgb_plain(bytes: &[u8]) -> anyhow::Result<RgbImage> {
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .context("reading the image header")?;
@@ -627,14 +714,7 @@ fn decode_rgb_plain(bytes: &[u8]) -> anyhow::Result<RgbImage> {
         "the image has no pixels"
     );
     Ok(if image.color().has_alpha() {
-        let rgba = image.to_rgba8();
-        RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
-            let p = rgba.get_pixel(x, y).0;
-            let a = u32::from(p[3]);
-            image::Rgb(
-                [0, 1, 2].map(|c| ((u32::from(p[c]) * a + 255 * (255 - a) + 127) / 255) as u8),
-            )
-        })
+        rgba_to_rgb_white(&image.to_rgba8())
     } else {
         image.to_rgb8()
     })
@@ -1100,6 +1180,8 @@ mod tests {
             merge_size: 2,
             min_pixels: 4096,
             max_pixels: 1_048_576,
+            video_min_pixels: 4096,
+            video_max_pixels: 25_165_824,
             mean: [0.5, 0.5, 0.5],
             std: [0.5, 0.5, 0.5],
             vision_start_id: 248_053,
@@ -1173,7 +1255,7 @@ mod tests {
 
         // Video with 3 frames -> 2 temporal pairs: (f0, f1) and (f0, f0).
         let frames = proc
-            .prepare_video_frames(&[png0.clone(), png1, png0], 65_536)
+            .prepare_video_frames(&[png0.clone(), png1.clone(), png0.clone()], 65_536)
             .unwrap();
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].grid, [1, 4, 4]);
@@ -1188,5 +1270,34 @@ mod tests {
         assert!((vp5[256] - 1.0).abs() < 1e-6);
         // Channel 1 (G) of f1 is 0 -> -1.0 at offset c=1, dt=1 -> 1*512 + 256 = 768.
         assert!((vp5[768] + 1.0).abs() < 1e-6);
+
+        // Direct RGB frame path must match PNG-decoded path bit-for-bit.
+        let rgb_frames = proc
+            .prepare_video_rgb_frames(
+                &[
+                    (f0.clone(), hash_bytes(&png0)),
+                    (f1, hash_bytes(&png1)),
+                    (f0, hash_bytes(&png0)),
+                ],
+                65_536,
+            )
+            .unwrap();
+        assert_eq!(rgb_frames.len(), frames.len());
+        assert_eq!(rgb_frames[0].patches, frames[0].patches);
+        assert_eq!(rgb_frames[1].patches, frames[1].patches);
+    }
+
+    #[test]
+    fn uniform_sample_indices_spans_timeline() {
+        assert_eq!(uniform_sample_indices(0, 4), Vec::<usize>::new());
+        assert_eq!(uniform_sample_indices(5, 0), Vec::<usize>::new());
+        assert_eq!(uniform_sample_indices(4, 8), vec![0, 1, 2, 3]);
+        assert_eq!(uniform_sample_indices(10, 1), vec![0]);
+        assert_eq!(uniform_sample_indices(10, 2), vec![0, 9]);
+        let sampled = uniform_sample_indices(10, 4);
+        assert_eq!(sampled.len(), 4);
+        assert_eq!(sampled[0], 0);
+        assert_eq!(*sampled.last().unwrap(), 9);
+        assert!(sampled.windows(2).all(|w| w[0] < w[1]));
     }
 }

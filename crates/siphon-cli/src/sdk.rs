@@ -34,8 +34,10 @@ use crate::serve::{
 pub struct ChatMessage {
     /// Message role (`"system"`, `"developer"`, `"user"`, `"assistant"`, or `"tool"`).
     pub role: String,
-    /// Plain text content of the message.
+    /// Plain text content of the message (used when `parts` is `None`).
     pub content: String,
+    /// Optional structured OpenAI content parts (e.g., text, `image_url`, `video`, `video_url`).
+    pub parts: Option<Vec<Value>>,
 }
 
 impl ChatMessage {
@@ -45,6 +47,17 @@ impl ChatMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            parts: None,
+        }
+    }
+
+    /// Creates a `"user"` message with structured OpenAI multimodal content parts.
+    #[must_use]
+    pub fn user_parts(parts: Vec<Value>) -> Self {
+        Self {
+            role: "user".to_owned(),
+            content: String::new(),
+            parts: Some(parts),
         }
     }
 
@@ -73,7 +86,11 @@ impl ChatMessage {
     }
 
     fn to_value(&self) -> Value {
-        json!({ "role": self.role, "content": self.content })
+        if let Some(parts) = &self.parts {
+            json!({ "role": self.role, "content": parts })
+        } else {
+            json!({ "role": self.role, "content": self.content })
+        }
     }
 }
 
@@ -202,7 +219,17 @@ impl Siphon {
     pub fn load(model_dir: impl AsRef<Path>, options: &EngineOptions) -> anyhow::Result<Self> {
         let dir = model_dir.as_ref();
         let model_config = ModelConfig::load(dir)?;
-        let vocab = Vocab::load(dir)?;
+        let mut vocab = Vocab::load(dir)?;
+        if let Some(vision_opts) = &options.vision {
+            vocab.set_vision(Some(crate::serve::load_vision(
+                dir,
+                model_config.arch(),
+                vision_opts.max_pixels,
+                crate::serve::vision::DEFAULT_MAX_IMAGES,
+                crate::serve::vision::DEFAULT_MAX_VIDEO_FRAMES,
+                crate::serve::vision::DEFAULT_MAX_VIDEO_PIXELS,
+            )?));
+        }
         let sampling_defaults = SamplingDefaults::load(dir)?;
         let model_name = model_config.default_model_name(dir);
         let warmup = if cfg!(any(target_os = "linux", target_os = "windows")) {
@@ -340,7 +367,7 @@ impl Siphon {
             .unwrap_or_else(|| self.default_sampling_params());
 
         let (tx, mut rx) = unbounded_channel();
-        let job = Job::new(
+        let mut job = Job::new(
             rendered.ids,
             max_tokens,
             request.ignore_eos,
@@ -348,6 +375,13 @@ impl Siphon {
             tx,
             Arc::from(self.model_name.as_str()),
         );
+        if !rendered.images.is_empty() {
+            let key = self
+                .vocab
+                .vision()
+                .and_then(|v| v.cache_key(&job.prompt, &rendered.images));
+            job = job.with_images(Arc::from(rendered.images), key);
+        }
         self.engine
             .submit(vec![job])
             .map_err(|r| anyhow::anyhow!("engine refused job: {}", r.label()))?;

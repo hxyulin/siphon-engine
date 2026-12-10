@@ -5005,7 +5005,7 @@ impl Qwen4Model {
     /// embeddings into Qwen 4's 4-stream hyper-connection residual (and MTP's `embed_in`), and
     /// applying interleaved 3D M-RoPE (`mrope_section = [11, 11, 10]`).
     ///
-    /// Returns `(first_token, vision_encode_seconds)`.
+    /// Returns `(first_token, vision_encode_seconds, vision_cache_hits)`.
     ///
     /// # Errors
     ///
@@ -5020,9 +5020,9 @@ impl Qwen4Model {
         tokens: &[u32],
         media: &[BatchMedia<'_>],
         sampling: Sampling,
-    ) -> anyhow::Result<(u32, f64)> {
+    ) -> anyhow::Result<(u32, f64, usize)> {
         if media.is_empty() {
-            return Ok((self.prefill_sampled(tokens, sampling)?, 0.0));
+            return Ok((self.prefill_sampled(tokens, sampling)?, 0.0, 0));
         }
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
         ensure!(
@@ -5033,28 +5033,32 @@ impl Qwen4Model {
         );
         self.ensure_active_mapped(self.pos + tokens.len())?;
 
-        // 1. Encode all visual items on the GPU and collect `(offset, grid, embeds)`.
+        // 1. Encode all visual items on the GPU (using host LRU cache + batched GPU passes)
+        //    and collect `(offset, grid, embeds)`.
         let encode_t0 = Instant::now();
-        let mut encoded: Vec<(usize, [usize; 3], CudaSlice<bf16>)> =
-            Vec::with_capacity(media.len());
-        {
+        for item in media {
+            let tok_count = item.image.tokens();
+            ensure!(
+                item.offset + tok_count <= tokens.len(),
+                "visual span {}..{} exceeds prompt len {}",
+                item.offset,
+                item.offset + tok_count,
+                tokens.len()
+            );
+        }
+        let img_refs: Vec<&siphon::vision::PreparedImage> = media.iter().map(|m| m.image).collect();
+        let (embeds, vision_cached) = {
             let tower = self
                 .vision
                 .as_mut()
                 .context("Qwen 4 vision tower not attached; pass --vision")?;
-            for item in media {
-                let tok_count = item.image.tokens();
-                ensure!(
-                    item.offset + tok_count <= tokens.len(),
-                    "visual span {}..{} exceeds prompt len {}",
-                    item.offset,
-                    item.offset + tok_count,
-                    tokens.len()
-                );
-                let emb = tower.encode(item.image)?;
-                encoded.push((item.offset, item.image.grid, emb));
-            }
-        }
+            tower.encode_many_cached(&img_refs)?
+        };
+        let encoded: Vec<(usize, [usize; 3], CudaSlice<bf16>)> = media
+            .iter()
+            .zip(embeds)
+            .map(|(item, emb)| (item.offset, item.image.grid, emb))
+            .collect();
         self.stream.synchronize()?;
         let encode_s = encode_t0.elapsed().as_secs_f64();
 
@@ -5204,7 +5208,7 @@ impl Qwen4Model {
         } else {
             self.draw_from_logits(sampling, self.pos.saturating_sub(1))?
         };
-        Ok((tok, encode_s))
+        Ok((tok, encode_s, vision_cached))
     }
 
     #[expect(
@@ -12680,12 +12684,12 @@ impl Qwen4Model {
         tokens: &[u32],
         sampling: Sampling,
     ) -> anyhow::Result<u32> {
-        let (tok, _) = self.prefill_slot_multimodal(slot, tokens, &[], sampling)?;
+        let (tok, _, _) = self.prefill_slot_multimodal(slot, tokens, &[], sampling)?;
         Ok(tok)
     }
 
     /// Resets `slot`, prefills a multimodal prompt (`tokens` + `media`), and returns
-    /// `(first_token, vision_encode_seconds)`.
+    /// `(first_token, vision_encode_seconds, vision_cache_hits)`.
     ///
     /// # Errors
     ///
@@ -12697,7 +12701,7 @@ impl Qwen4Model {
         tokens: &[u32],
         media: &[BatchMedia<'_>],
         sampling: Sampling,
-    ) -> anyhow::Result<(u32, f64)> {
+    ) -> anyhow::Result<(u32, f64, usize)> {
         self.wait_batch_spec_commit()?;
         if slot == 0 {
             self.reset()?;
@@ -12714,7 +12718,7 @@ impl Qwen4Model {
         let swap_mtp = batch_rt.spec.is_some() && self.mtp.is_some();
         let saved_mtp = if swap_mtp { None } else { self.mtp.take() };
         let saved_dflash2 = self.dflash2.take();
-        let res = (|| -> anyhow::Result<(u32, f64)> {
+        let res = (|| -> anyhow::Result<(u32, f64, usize)> {
             let extra = batch_rt
                 .extra_slots
                 .get_mut(slot - 1)
@@ -12736,7 +12740,7 @@ impl Qwen4Model {
                 std::mem::swap(&mut mtp.pos, &mut emtp.pos);
                 std::mem::swap(&mut mtp.prompt_lookup, &mut emtp.prompt_lookup);
             }
-            let r = (|| -> anyhow::Result<(u32, f64)> {
+            let r = (|| -> anyhow::Result<(u32, f64, usize)> {
                 self.reset_active_slot_layers()?;
                 if swap_mtp && let Some(mtp) = self.mtp.as_mut() {
                     mtp.reset(&self.stream)?;
@@ -16015,7 +16019,7 @@ impl siphon::BatchModel for Qwen4Model {
         prompt: &[u32],
         media: &[siphon::BatchMedia<'_>],
         sampling: Self::Sampling,
-    ) -> anyhow::Result<(u32, f64)> {
+    ) -> anyhow::Result<(u32, f64, usize)> {
         Self::prefill_slot_multimodal(self, slot, prompt, media, sampling)
     }
 

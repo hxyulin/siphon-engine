@@ -181,13 +181,14 @@ qwen4_vision_residual_norm(float* __restrict__ x, const __nv_bfloat16* __restric
     store4(out + base, v);
 }
 
-// Splits fused QKV GEMM output `[S, 3 * 1152]` (layout `[Q(1152), K(1152), V(1152)]`),
+// Splits fused QKV GEMM output `[B * S, 3 * 1152]` (layout `[Q(1152), K(1152), V(1152)]`),
 // adds `qkv_bias[3456]`, applies 2D NeoX vision RoPE (`head_dim = 72`, `half = 36`:
 // dims `0..18` use row, `18..36` use col, `inv_freq[j] = 10000^(-2j/36)`), scales Q by
-// `1/sqrt(72)`, and writes head-major padded `[16, S, 80]` buffers (`q_hm`, `k_hm`, `v_hm`)
+// `1/sqrt(72)`, and writes head-major padded `[B, 16, S, 80]` buffers (`q_hm`, `k_hm`, `v_hm`)
 // with columns `72..79` zeroed for aligned 16-byte FlashAttention loads.
+// `seq_len` is the per-frame patch count `S = grid_h * grid_w`.
 //
-// Launch: grid = S, block = 288 (= 16 heads * 18 threads/head).
+// Launch: grid = B * S, block = 288 (= 16 heads * 18 threads/head).
 extern "C" __global__ void __launch_bounds__(kRowThreads)
 qwen4_vision_qkv_rope(const __nv_bfloat16* __restrict__ qkv,
                       const __nv_bfloat16* __restrict__ qkv_bias,
@@ -219,7 +220,11 @@ qwen4_vision_qkv_rope(const __nv_bfloat16* __restrict__ qkv,
     const float q_scale = 0.11785113019775793f;  // 1 / sqrt(72)
     const size_t row_qkv = size_t(r) * (3 * kDim);
     const int h_off = h * kHeadDim;
-    const size_t hm_base = (size_t(h) * size_t(seq_len) + size_t(r)) * kHeadDimPad;
+    const int batch_idx = r / seq_len;
+    const int local_r = r - batch_idx * seq_len;
+    const size_t hm_base =
+        ((size_t(batch_idx) * kHeads + size_t(h)) * size_t(seq_len) + size_t(local_r)) *
+        kHeadDimPad;
 
     // Indices within head: (j, j+36) rotated by pos_h; (j+18, j+54) rotated by pos_w.
     const int d0 = j;
@@ -340,7 +345,7 @@ extern "C" __global__ void qwen4_vision_add_bias(__nv_bfloat16* __restrict__ h,
 //   - Writes `[S, 1152]` row-major BF16 output directly ready for `attn.proj` GEMM
 //   - Uses `mma.sync.aligned.m16n8k16` + 2-stage `cp.async` (44 KiB SMEM, 0 register spills)
 //
-// Launch: grid = (ceil(S / 64), 16), block = 128 (4 warps, 16 Q rows per warp).
+// Launch: grid = (ceil(S / 64), 16, B), block = 128 (4 warps, 16 Q rows per warp).
 
 namespace q4attn {
 
@@ -430,14 +435,16 @@ qwen4_vision_attention(const __nv_bfloat16* __restrict__ q_hm,
 
     const int q_tile = blockIdx.x * kQRows;
     const int head = blockIdx.y;
+    const int batch = blockIdx.z;
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
     const int warp_q = q_tile + warp * 16;
 
     const size_t head_stride = size_t(seq_len) * kHeadDimPad;
-    const __nv_bfloat16* q_head = q_hm + size_t(head) * head_stride;
-    const __nv_bfloat16* k_head = k_hm + size_t(head) * head_stride;
-    const __nv_bfloat16* v_head = v_hm + size_t(head) * head_stride;
+    const size_t batch_head = size_t(batch) * kHeads + size_t(head);
+    const __nv_bfloat16* q_head = q_hm + batch_head * head_stride;
+    const __nv_bfloat16* k_head = k_hm + batch_head * head_stride;
+    const __nv_bfloat16* v_head = v_hm + batch_head * head_stride;
 
     // Load Q tile into sk[0] temporarily, then into per-warp MMA fragments `q_frag[5][4]`.
     load_tile_single(q_head, q_tile, seq_len, sk[0]);
@@ -600,14 +607,15 @@ qwen4_vision_attention(const __nv_bfloat16* __restrict__ q_hm,
         __syncthreads();
     }
 
-    // Normalize and write `[S, 1152]` row-major BF16 directly.
+    // Normalize and write `[B, S, 1152]` row-major BF16 directly.
     const float inv0 = 1.f / row_sum[0];
     const float inv1 = 1.f / row_sum[1];
     const int r0 = warp_q + lane_group;
     const int r1 = r0 + 8;
     const int h_col = head * kHeadDim;
+    __nv_bfloat16* out_batch = out + size_t(batch) * size_t(seq_len) * kDim;
     if (r0 < seq_len) {
-        __nv_bfloat16* dst0 = out + size_t(r0) * kDim + h_col;
+        __nv_bfloat16* dst0 = out_batch + size_t(r0) * kDim + h_col;
 #pragma unroll
         for (int dn = 0; dn < 9; ++dn) {
             const int c = dn * 8 + lane_col;
@@ -616,7 +624,7 @@ qwen4_vision_attention(const __nv_bfloat16* __restrict__ q_hm,
         }
     }
     if (r1 < seq_len) {
-        __nv_bfloat16* dst1 = out + size_t(r1) * kDim + h_col;
+        __nv_bfloat16* dst1 = out_batch + size_t(r1) * kDim + h_col;
 #pragma unroll
         for (int dn = 0; dn < 9; ++dn) {
             const int c = dn * 8 + lane_col;

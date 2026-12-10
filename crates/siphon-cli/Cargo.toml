@@ -19,6 +19,7 @@ required-features = ["archive"]
 
 [features]
 archive = ["serde_json/raw_value", "dep:tempfile", "dep:zstd"]
+ffmpeg = ["dep:ffmpeg-next"]
 http-zstd = ["tower-http/compression-zstd", "tower-http/decompression-zstd", "dep:zstd"]
 
 [dependencies]
@@ -49,6 +50,9 @@ flate2 = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "test-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ffmpeg-next = { version = "9", optional = true, default-features = false, features = ["codec", "format", "software-scaling"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 cudarc.workspace = true

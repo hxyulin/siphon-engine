@@ -4,7 +4,10 @@
 //! 2×2 spatial-merge order, 1536 values per patch) into `[tokens, 2048]` BF16 visual embeddings
 //! ready to be scattered into Qwen 4's 4-stream hyper-connection residual.
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{CudaSlice, CudaStream, CudaView, CudaViewMut};
@@ -29,6 +32,60 @@ const LAYER_NORM_EPS: f32 = 1e-6;
 const MERGE_UNIT: usize = 4;
 const MAX_CACHED_VISION_GRAPHS: usize = 16;
 const MIN_BUFFER_PATCHES: usize = 1024;
+/// Maximum total patches packed into one multi-frame vision batch (~146 MiB scratch, safely
+/// inside the 256 MiB vision scratch reserve).
+const MAX_BATCH_PATCHES: usize = 4096;
+/// Host-RAM LRU cache budget for encoded BF16 visual embeddings (zero GPU VRAM).
+const MAX_EMBED_CACHE_BYTES: usize = 64 << 20;
+
+type EmbedCacheKey = ([u8; 32], [usize; 3]);
+
+#[derive(Debug, Default)]
+struct EmbeddingCache {
+    entries: HashMap<EmbedCacheKey, (u64, Vec<bf16>)>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl EmbeddingCache {
+    fn get(&mut self, key: &EmbedCacheKey) -> Option<&[bf16]> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.0 = tick;
+        Some(entry.1.as_slice())
+    }
+
+    fn insert(&mut self, key: EmbedCacheKey, data: Vec<bf16>) {
+        let entry_bytes = data.len() * std::mem::size_of::<bf16>();
+        if entry_bytes == 0 || entry_bytes > MAX_EMBED_CACHE_BYTES / 2 {
+            return;
+        }
+        if let Some((_, old)) = self.entries.remove(&key) {
+            self.bytes = self
+                .bytes
+                .saturating_sub(old.len() * std::mem::size_of::<bf16>());
+        }
+        while self.bytes + entry_bytes > MAX_EMBED_CACHE_BYTES {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some((_, evicted)) = self.entries.remove(&oldest_key) {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(evicted.len() * std::mem::size_of::<bf16>());
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.bytes += entry_bytes;
+        self.entries.insert(key, (self.tick, data));
+    }
+}
 
 #[derive(Debug)]
 struct BlockWeights {
@@ -108,7 +165,8 @@ pub struct Qwen4VisionTower {
     merger_fc2_w: CudaSlice<bf16>,
     merger_fc2_b: CudaSlice<bf16>,
     buffers: Option<Buffers>,
-    graphs: GraphCache<(usize, usize)>,
+    graphs: GraphCache<(usize, usize, usize)>,
+    embed_cache: EmbeddingCache,
 }
 
 struct Loader<'a> {
@@ -257,6 +315,7 @@ impl Qwen4VisionTower {
             merger_fc2_b,
             buffers: None,
             graphs: GraphCache::default(),
+            embed_cache: EmbeddingCache::default(),
         })
     }
 
@@ -289,7 +348,7 @@ impl Qwen4VisionTower {
             self.buffers = Some(Buffers::new(&self.stream, MIN_BUFFER_PATCHES)?);
         }
         let mut buffers = self.buffers.take().expect("buffers initialized");
-        let res = self.launch_encode_body(&mut buffers, 4 * PATCH_VALUES, 4, 2, 2, 1);
+        let res = self.launch_encode_body(&mut buffers, 4 * PATCH_VALUES, 1, 2, 2, 1);
         self.buffers = Some(buffers);
         res?;
         self.stream.synchronize()?;
@@ -302,66 +361,199 @@ impl Qwen4VisionTower {
     ///
     /// Returns an error if the patch geometry is invalid or any CUDA launch fails.
     pub fn encode(&mut self, image: &PreparedImage) -> anyhow::Result<CudaSlice<bf16>> {
-        let [frames, grid_h, grid_w] = image.grid;
+        let mut out = self.encode_batch(&[image])?;
+        Ok(out.pop().expect("single image batch returns one slice"))
+    }
+
+    /// Encodes a homogeneous batch of preprocessed images/video frames sharing identical
+    /// `[1, grid_h, grid_w]` dimensions in chunked batched GPU passes (up to `MAX_BATCH_PATCHES`
+    /// patches per pass), returning one `[tokens, 2048]` BF16 device slice per input image.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any patch geometry is invalid, grids do not match, or any CUDA launch fails.
+    pub fn encode_batch(
+        &mut self,
+        images: &[&PreparedImage],
+    ) -> anyhow::Result<Vec<CudaSlice<bf16>>> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let [frames0, grid_h, grid_w] = images[0].grid;
         ensure!(
-            frames == 1
+            frames0 == 1
                 && grid_h > 0
                 && grid_w > 0
                 && grid_h.is_multiple_of(2)
                 && grid_w.is_multiple_of(2),
             "expected single-frame even patch grid [1, H, W], got {:?}",
-            image.grid
+            images[0].grid
         );
-        let patches = grid_h * grid_w;
-        ensure!(
-            image.patches.len() == patches * PATCH_VALUES,
-            "patch payload len {} != {patches} * {PATCH_VALUES}",
-            image.patches.len()
-        );
-        let tokens = patches / MERGE_UNIT;
-
-        if self
-            .buffers
-            .as_ref()
-            .is_none_or(|b| b.max_patches < patches)
-        {
-            // Buffer reallocation invalidates captured device pointers.
-            self.graphs.clear();
-            self.buffers = None;
-            self.buffers = Some(Buffers::new(&self.stream, patches.max(MIN_BUFFER_PATCHES))?);
+        let frame_patches = grid_h * grid_w;
+        let frame_payload = frame_patches * PATCH_VALUES;
+        for img in images {
+            ensure!(
+                img.grid == [1, grid_h, grid_w],
+                "encode_batch requires identical grids: expected [1, {grid_h}, {grid_w}], got {:?}",
+                img.grid
+            );
+            ensure!(
+                img.patches.len() == frame_payload,
+                "patch payload len {} != {frame_patches} * {PATCH_VALUES}",
+                img.patches.len()
+            );
         }
-        let mut buffers = self.buffers.take().expect("buffers initialized");
-        let mut graphs = std::mem::take(&mut self.graphs);
-        let result = self.encode_with_buffers(
-            &mut buffers,
-            &mut graphs,
-            &image.patches,
-            grid_h,
-            grid_w,
-            tokens,
-        );
-        self.buffers = Some(buffers);
-        self.graphs = graphs;
-        result
+        let max_chunk_frames = (MAX_BATCH_PATCHES / frame_patches).max(1);
+        let mut results = Vec::with_capacity(images.len());
+        let mut staging: Vec<f32> = Vec::new();
+        for chunk in images.chunks(max_chunk_frames) {
+            let batch = chunk.len();
+            let total_patches = batch * frame_patches;
+            let tokens_per_frame = frame_patches / MERGE_UNIT;
+            if self
+                .buffers
+                .as_ref()
+                .is_none_or(|b| b.max_patches < total_patches)
+            {
+                self.graphs.clear();
+                self.buffers = None;
+                self.buffers = Some(Buffers::new(
+                    &self.stream,
+                    total_patches.max(MIN_BUFFER_PATCHES),
+                )?);
+            }
+            let host_slice: &[f32] = if batch == 1 {
+                &chunk[0].patches
+            } else {
+                staging.clear();
+                staging.reserve(batch * frame_payload);
+                for img in chunk {
+                    staging.extend_from_slice(&img.patches);
+                }
+                &staging
+            };
+            let mut buffers = self.buffers.take().expect("buffers initialized");
+            let mut graphs = std::mem::take(&mut self.graphs);
+            let chunk_res = self.encode_batch_with_buffers(
+                &mut buffers,
+                &mut graphs,
+                host_slice,
+                batch,
+                grid_h,
+                grid_w,
+                tokens_per_frame,
+            );
+            self.buffers = Some(buffers);
+            self.graphs = graphs;
+            results.extend(chunk_res?);
+        }
+        Ok(results)
     }
 
-    fn encode_with_buffers(
+    /// Encodes a heterogeneous list of images / video frame pairs using the zero-VRAM host
+    /// embedding LRU cache for hits and batched GPU execution grouped by `(grid_h, grid_w)` for
+    /// misses. Returns `(embeddings_in_input_order, cache_hits)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any image geometry is invalid or any CUDA launch/copy fails.
+    pub fn encode_many_cached(
+        &mut self,
+        images: &[&PreparedImage],
+    ) -> anyhow::Result<(Vec<CudaSlice<bf16>>, usize)> {
+        if images.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut slots: Vec<Option<CudaSlice<bf16>>> = (0..images.len()).map(|_| None).collect();
+        let mut cache_hits = 0usize;
+        // Group misses by `(grid_h, grid_w)` for batched execution; deduplicate identical
+        // `(hash, grid)` items within the same request too.
+        let mut unique_misses: HashMap<EmbedCacheKey, usize> = HashMap::new();
+        let mut duplicate_targets: Vec<(usize, usize)> = Vec::new();
+        let mut by_grid: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+
+        for (idx, &img) in images.iter().enumerate() {
+            let key = (img.hash, img.grid);
+            if let Some(cached) = self.embed_cache.get(&key) {
+                let dev = self.stream.clone_htod(cached)?;
+                slots[idx] = Some(dev);
+                cache_hits += 1;
+                continue;
+            }
+            if let Some(&first_idx) = unique_misses.get(&key) {
+                duplicate_targets.push((idx, first_idx));
+                cache_hits += 1;
+                continue;
+            }
+            unique_misses.insert(key, idx);
+            by_grid
+                .entry((img.grid[1], img.grid[2]))
+                .or_default()
+                .push(idx);
+        }
+
+        let mut newly_encoded: Vec<(EmbedCacheKey, usize)> = Vec::new();
+        for indices in by_grid.into_values() {
+            let batch_imgs: Vec<&PreparedImage> = indices.iter().map(|&i| images[i]).collect();
+            let batch_outs = self.encode_batch(&batch_imgs)?;
+            for (idx, dev) in indices.into_iter().zip(batch_outs) {
+                let key = (images[idx].hash, images[idx].grid);
+                slots[idx] = Some(dev);
+                newly_encoded.push((key, idx));
+            }
+        }
+
+        // Copy duplicate items within the same request directly on the GPU.
+        for (dst_idx, src_idx) in duplicate_targets {
+            let src = slots[src_idx]
+                .as_ref()
+                .expect("primary miss encoded before duplicate copy");
+            // SAFETY: `memcpy_dtod` immediately overwrites all elements on `stream`.
+            let mut dst: CudaSlice<bf16> = unsafe { self.stream.alloc(src.len())? };
+            self.stream.memcpy_dtod(src, &mut dst)?;
+            slots[dst_idx] = Some(dst);
+        }
+
+        // Populate host embedding LRU cache for newly encoded items (skip oversized single items).
+        for (key, idx) in newly_encoded {
+            if let Some(dev) = &slots[idx] {
+                let bytes = dev.len() * std::mem::size_of::<bf16>();
+                if bytes <= MAX_EMBED_CACHE_BYTES / 2 {
+                    let host = self.stream.clone_dtoh(dev)?;
+                    self.embed_cache.insert(key, host);
+                }
+            }
+        }
+
+        let out = slots
+            .into_iter()
+            .map(|s| s.expect("every vision slot populated"))
+            .collect();
+        Ok((out, cache_hits))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "runs one contiguous batched vision pass with CUDA graph capture"
+    )]
+    fn encode_batch_with_buffers(
         &self,
         buf: &mut Buffers,
-        graphs: &mut GraphCache<(usize, usize)>,
+        graphs: &mut GraphCache<(usize, usize, usize)>,
         patches_host: &[f32],
+        batch: usize,
         grid_h: usize,
         grid_w: usize,
-        tokens: usize,
-    ) -> anyhow::Result<CudaSlice<bf16>> {
-        let rows = grid_h * grid_w;
+        tokens_per_frame: usize,
+    ) -> anyhow::Result<Vec<CudaSlice<bf16>>> {
         let stream = &self.stream;
+        let total_tokens = batch * tokens_per_frame;
 
         // Upload F32 patches into the stable device staging buffer.
         let mut p_f32 = buf.patches_f32.slice_mut(0..patches_host.len());
         stream.memcpy_htod(patches_host, &mut p_f32)?;
 
-        let key = (grid_h, grid_w);
+        let key = (batch, grid_h, grid_w);
         if graphs.contains_key(&key) {
             graphs.launch(&key)?;
         } else {
@@ -369,19 +561,35 @@ impl Qwen4VisionTower {
                 graphs.clear();
             }
             // Prime cuBLASLt heuristic cache outside graph capture on first encounter of a shape.
-            self.launch_encode_body(buf, patches_host.len(), rows, grid_h, grid_w, tokens)?;
-            let label = format!("qwen4_vision_{grid_h}x{grid_w}");
+            self.launch_encode_body(buf, patches_host.len(), batch, grid_h, grid_w, total_tokens)?;
+            let label = format!("qwen4_vision_{batch}x{grid_h}x{grid_w}");
             if let Ok(graph) = capture_graph(stream, &label, || {
-                self.launch_encode_body(buf, patches_host.len(), rows, grid_h, grid_w, tokens)
+                self.launch_encode_body(
+                    buf,
+                    patches_host.len(),
+                    batch,
+                    grid_h,
+                    grid_w,
+                    total_tokens,
+                )
             }) {
                 graphs.insert(key, graph);
             }
         }
 
-        // SAFETY: `memcpy_dtod` immediately overwrites all `tokens * OUT_DIM` elements on `stream`.
-        let mut out: CudaSlice<bf16> = unsafe { stream.alloc(tokens * OUT_DIM)? };
-        stream.memcpy_dtod(&buf.out.slice(0..tokens * OUT_DIM), &mut out)?;
-        Ok(out)
+        let elems_per_frame = tokens_per_frame * OUT_DIM;
+        let mut outs = Vec::with_capacity(batch);
+        for b in 0..batch {
+            // SAFETY: `memcpy_dtod` immediately overwrites all `elems_per_frame` elements on `stream`.
+            let mut out: CudaSlice<bf16> = unsafe { stream.alloc(elems_per_frame)? };
+            stream.memcpy_dtod(
+                &buf.out
+                    .slice(b * elems_per_frame..(b + 1) * elems_per_frame),
+                &mut out,
+            )?;
+            outs.push(out);
+        }
+        Ok(outs)
     }
 
     #[expect(
@@ -392,12 +600,14 @@ impl Qwen4VisionTower {
         &self,
         buf: &mut Buffers,
         patches_len: usize,
-        rows: usize,
+        batch: usize,
         grid_h: usize,
         grid_w: usize,
         tokens: usize,
     ) -> anyhow::Result<()> {
         let stream = &self.stream;
+        let frame_seq = grid_h * grid_w;
+        let rows = batch * frame_seq;
 
         // 1. F32 -> BF16 -> patch_embed GEMM -> fused pos_embed + LN1.
         let p_f32_ro = buf.patches_f32.slice(0..patches_len);
@@ -455,8 +665,15 @@ impl Qwen4VisionTower {
             let k_ro = buf.k_hm.slice(0..hm_len);
             let v_ro = buf.v_hm.slice(0..hm_len);
             let mut attn_out = buf.aux.slice_mut(0..rows * DIM);
-            self.ops
-                .attention(stream, &q_ro, &k_ro, &v_ro, &mut attn_out, rows)?;
+            self.ops.attention_batched(
+                stream,
+                &q_ro,
+                &k_ro,
+                &v_ro,
+                &mut attn_out,
+                frame_seq,
+                batch,
+            )?;
 
             // Output projection -> xn[rows, 1152]
             let attn_ro = buf.aux.slice(0..rows * DIM);

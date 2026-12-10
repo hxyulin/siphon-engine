@@ -14,17 +14,28 @@
 //! token and `<|end_message|>`, after its message's header, where the chat template puts
 //! it. Prefill writes the vision tower's rows over the placeholders' embeddings.
 
+#[cfg(not(all(feature = "ffmpeg", target_os = "linux")))]
+use std::{
+    fs,
+    io::ErrorKind,
+    path::PathBuf,
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use std::{io::Cursor, sync::Arc};
 
 use base64::{
     Engine as _, alphabet,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
 };
-use image::{AnimationDecoder as _, ImageFormat, ImageReader, codecs::gif::GifDecoder};
+use image::{AnimationDecoder as _, ImageFormat, ImageReader, RgbImage, codecs::gif::GifDecoder};
 use serde_json::Value;
 use siphon::{
     memory,
-    vision::{self, PreparedImage, Qwen4VisionProcessor, VisionConfig},
+    vision::{
+        self, PreparedImage, Qwen4VisionProcessor, VisionConfig, decode_rgb_plain, hash_bytes,
+        rgba_to_rgb_white, uniform_sample_indices,
+    },
 };
 
 use crate::serve::invalid::InvalidRequest;
@@ -32,12 +43,28 @@ use crate::serve::invalid::InvalidRequest;
 /// Images a request may send unless `--max-images` says otherwise.
 pub const DEFAULT_MAX_IMAGES: usize = 16;
 
+/// Video frames a request may sample across video inputs unless `--max-video-frames` says
+/// otherwise. Longer clips are uniformly subsampled to this count instead of being rejected.
+pub const DEFAULT_MAX_VIDEO_FRAMES: usize = 64;
+
+/// Maximum pixels per video frame unless `--max-video-pixels` says otherwise (`512x512`).
+pub const DEFAULT_MAX_VIDEO_PIXELS: usize = 262_144;
+
+/// Total visual pixel budget across all temporal pairs of one video (~8,192 visual tokens).
+const TOTAL_VIDEO_PIXEL_BUDGET: usize = 8_388_608;
+
 /// Pixels of the largest image the server decodes, before shrinking it: 50 megapixels,
 /// 150 MB as RGB.
 pub const MAX_DECODE_PIXELS: usize = 50_000_000;
 
 /// Request body bytes each image may add: a file of 15 MB in base64.
 const IMAGE_BODY_BYTES: usize = 20 << 20;
+
+/// Minimum request body allowance when `--vision` is active so inline video containers fit.
+const VIDEO_BODY_BYTES: usize = 96 << 20;
+
+/// Largest decoded inline video container accepted for `ffmpeg` extraction (64 MiB).
+const MAX_VIDEO_CONTAINER_BYTES: usize = 64 << 20;
 
 /// Changes when the server's image preprocessing changes what an image's rows hold, so that
 /// prefix cache entries saved to `--cache-dir` before then never match.
@@ -61,11 +88,11 @@ pub trait Preprocess: Send + Sync {
     fn prepare(&self, bytes: &[u8]) -> anyhow::Result<PreparedImage>;
     /// The ids one image takes in a prompt, markers included.
     fn prompt_tokens(&self, image: &PreparedImage) -> Vec<u32>;
-    /// Preprocesses video frames into temporal frame pairs.
+    /// Preprocesses decoded RGB video frames `(rgb, content_hash)` into temporal frame pairs.
     /// Returns `Ok(None)` for models that do not support video inputs.
-    fn prepare_video(
+    fn prepare_video_rgb(
         &self,
-        _frames: &[Vec<u8>],
+        _frames: &[(RgbImage, [u8; 32])],
         _max_pixels_per_frame: usize,
     ) -> anyhow::Result<Option<Vec<PreparedVideoFrame>>> {
         Ok(None)
@@ -91,12 +118,12 @@ impl Preprocess for Qwen4VisionProcessor {
         Self::prompt_tokens(self, image)
     }
 
-    fn prepare_video(
+    fn prepare_video_rgb(
         &self,
-        frames: &[Vec<u8>],
+        frames: &[(RgbImage, [u8; 32])],
         max_pixels_per_frame: usize,
     ) -> anyhow::Result<Option<Vec<PreparedVideoFrame>>> {
-        let prepared = self.prepare_video_frames(frames, max_pixels_per_frame)?;
+        let prepared = self.prepare_video_rgb_frames(frames, max_pixels_per_frame)?;
         let out = prepared
             .into_iter()
             .map(|frame| {
@@ -123,16 +150,20 @@ impl PromptImage {
     }
 }
 
-/// `--vision`'s image handling.
+/// `--vision`'s image and video handling.
 pub struct Vision {
     preprocess: Box<dyn Preprocess>,
-    /// Pixels on each side of the square one image token covers: 40.
+    /// Pixels on each side of the square one image token covers: 40 (Inkling) or 32 (Qwen 4).
     token_pixels: usize,
-    /// `<|unused_200054|>`.
+    /// `<|unused_200054|>` or `<|image_pad|>`.
     placeholder: u32,
     /// `--max-image-pixels`: preprocessing shrinks larger images to this.
     max_pixels: usize,
     max_images: usize,
+    /// `--max-video-frames`: maximum sampled frames across video parts in one request.
+    max_video_frames: usize,
+    /// `--max-video-pixels`: maximum pixels per video frame.
+    max_video_pixels: usize,
     /// Mixed into the key ids, so that entries saved under another pixel limit or
     /// preprocessing never serve a prompt.
     salt: u32,
@@ -156,8 +187,18 @@ impl Vision {
             placeholder,
             max_pixels,
             max_images,
+            max_video_frames: DEFAULT_MAX_VIDEO_FRAMES,
+            max_video_pixels: DEFAULT_MAX_VIDEO_PIXELS,
             salt,
         }
+    }
+
+    /// Configures per-request video frame count and per-frame pixel budgets.
+    #[must_use]
+    pub fn with_video_limits(mut self, max_video_frames: usize, max_video_pixels: usize) -> Self {
+        self.max_video_frames = max_video_frames.max(1);
+        self.max_video_pixels = max_video_pixels.max(vision::MIN_IMAGE_PIXELS);
+        self
     }
 
     /// Image tokens of the largest image a request may send.
@@ -165,9 +206,9 @@ impl Vision {
         memory::max_image_tokens(self.token_pixels, self.max_pixels)
     }
 
-    /// Request body bytes the images of one request may add.
+    /// Request body bytes the images and video of one request may add.
     pub fn body_bytes(&self) -> usize {
-        self.max_images * IMAGE_BODY_BYTES
+        (self.max_images * IMAGE_BODY_BYTES).max(VIDEO_BODY_BYTES)
     }
 
     /// The image of one content part, read and prepared, and the ids it takes in the
@@ -261,10 +302,12 @@ fn image_size(bytes: &[u8]) -> Result<(u32, u32), InvalidRequest> {
     Ok((width, height))
 }
 
-/// Collects the images of one prompt as the chat template renders it.
+/// Collects the images and video frames of one prompt as the chat template renders it.
 pub struct Collector<'a> {
     vision: Option<&'a Vision>,
     pub images: Vec<PromptImage>,
+    still_images: usize,
+    video_frames_used: usize,
 }
 
 impl<'a> Collector<'a> {
@@ -272,6 +315,8 @@ impl<'a> Collector<'a> {
         Self {
             vision,
             images: Vec::new(),
+            still_images: 0,
+            video_frames_used: 0,
         }
     }
 
@@ -282,7 +327,7 @@ impl<'a> Collector<'a> {
                 "image input is off on this server; start it with --vision to accept images",
             ));
         };
-        if self.images.len() == vision.max_images {
+        if self.still_images >= vision.max_images {
             return Err(InvalidRequest::new(format!(
                 "the request has more than {} images, the most this server takes; \
                  --max-images sets the limit",
@@ -290,6 +335,7 @@ impl<'a> Collector<'a> {
             )));
         }
         let (image, ids, first) = vision.image(part)?;
+        self.still_images += 1;
         self.images.push(PromptImage {
             offset: at + first,
             image,
@@ -297,8 +343,9 @@ impl<'a> Collector<'a> {
         Ok(ids)
     }
 
-    /// The ids of a video content part (frame list or animated GIF) whose ids start at prompt
-    /// position `at`, emitting `<{t:.1} seconds>` timestamps before each temporal frame pair.
+    /// The ids of a video content part (frame list, animated GIF, or inline video container
+    /// decoded via `ffmpeg`) whose ids start at prompt position `at`, emitting `<{t:.1} seconds>`
+    /// timestamps before each temporal frame pair.
     pub fn video(
         &mut self,
         part: &Value,
@@ -310,36 +357,48 @@ impl<'a> Collector<'a> {
                 "video input is off on this server; start it with --vision to accept images and video",
             ));
         };
-        let (frames, fps) = video_frames(part)?;
-        if frames.is_empty() {
-            return Err(InvalidRequest::new("video contains no frames"));
-        }
-        let max_pairs = vision.max_images.saturating_sub(self.images.len());
-        let expected_pairs = frames.len().div_ceil(2);
-        if expected_pairs > max_pairs {
+        let remaining_frames = vision
+            .max_video_frames
+            .saturating_sub(self.video_frames_used);
+        if remaining_frames == 0 {
             return Err(InvalidRequest::new(format!(
-                "the request's video produces {expected_pairs} temporal frame pairs, exceeding the \
-                 remaining image/frame limit of {max_pairs}; --max-images sets the limit"
+                "the request exceeds the server's {} video frame limit; \
+                 --max-video-frames sets the limit",
+                vision.max_video_frames
             )));
         }
-        // Cap per-frame pixels so a multi-frame clip stays well within context and VRAM limits.
-        let per_frame_max = (vision.max_pixels / expected_pairs.max(1)).clamp(65_536, 262_144);
+        let decoded = decode_video_frames(part, remaining_frames)?;
+        if decoded.is_empty() {
+            return Err(InvalidRequest::new("video contains no frames"));
+        }
+        let num_frames = decoded.len();
+        let expected_pairs = num_frames.div_ceil(2);
+        // Respect both per-frame `--max-video-pixels` and a sane total-video pixel budget so
+        // long clips stay comfortably within context and VRAM limits.
+        let budget_per_frame = TOTAL_VIDEO_PIXEL_BUDGET / expected_pairs.max(1);
+        let per_frame_max = vision
+            .max_video_pixels
+            .min(vision.max_pixels)
+            .min(budget_per_frame)
+            .max(65_536.min(vision.max_video_pixels));
+        let frame_timestamps: Vec<f64> = decoded.iter().map(|f| f.time_sec).collect();
+        let rgb_frames: Vec<(RgbImage, [u8; 32])> =
+            decoded.into_iter().map(|f| (f.rgb, f.hash)).collect();
         let prepared = vision
             .preprocess
-            .prepare_video(&frames, per_frame_max)
+            .prepare_video_rgb(&rgb_frames, per_frame_max)
             .map_err(|e| InvalidRequest::new(format!("the video frames could not be read: {e:#}")))?
             .ok_or_else(|| {
                 InvalidRequest::new(
                     "video input is not supported by this model architecture; send images instead",
                 )
             })?;
+        self.video_frames_used += num_frames;
         let mut ids = Vec::new();
         for (idx, (frame, frame_ids, first)) in prepared.into_iter().enumerate() {
-            let t_sec = if fps > 0.0 {
-                (idx as f64 * 2.0 + 1.0) / fps
-            } else {
-                idx as f64
-            };
+            let i0 = (idx * 2).min(frame_timestamps.len() - 1);
+            let i1 = (idx * 2 + 1).min(frame_timestamps.len() - 1);
+            let t_sec = f64::midpoint(frame_timestamps[i0], frame_timestamps[i1]);
             encode_text(&format!("<{t_sec:.1} seconds>"), &mut ids);
             let offset = at + ids.len() + first;
             ids.extend_from_slice(&frame_ids);
@@ -451,13 +510,55 @@ fn decode(data: &str) -> Result<Vec<u8>, InvalidRequest> {
         .map_err(|e| InvalidRequest::new(format!("the image's base64 does not decode: {e}")))
 }
 
-/// Extracts video frame bytes and effective FPS from a `video`, `video_url`, or `input_video` part.
+#[derive(Debug)]
+pub(super) struct DecodedVideoFrame {
+    pub(super) rgb: RgbImage,
+    pub(super) hash: [u8; 32],
+    pub(super) time_sec: f64,
+}
+
+#[cfg(not(all(feature = "ffmpeg", target_os = "linux")))]
+struct TempVideoFile(PathBuf);
+
+#[cfg(not(all(feature = "ffmpeg", target_os = "linux")))]
+impl Drop for TempVideoFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Maps a supported video MIME type to its file extension for `ffmpeg` container probing.
+fn video_container_ext(media_type: &str) -> Option<&'static str> {
+    match media_type {
+        "video/mp4" | "video/m4v" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "video/x-matroska" | "video/mkv" => Some("mkv"),
+        "video/avi" | "video/x-msvideo" => Some("avi"),
+        "video/ogg" => Some("ogv"),
+        "video/mpeg" => Some("mpg"),
+        "video/3gpp" => Some("3gp"),
+        _ => None,
+    }
+}
+
+/// Extracts decoded RGB video frames and exact per-frame timestamps (seconds) from a `video`,
+/// `video_url`, or `input_video` content part, uniformly subsampling to at most `max_frames`.
 ///
 /// Accepts:
 /// - `{"type": "video", "frames": ["data:image/...", ...], "fps": 2.0}`
 /// - `{"type": "video", "video": ["data:image/...", ...], "fps": 2.0}`
 /// - `{"type": "video_url", "video_url": {"url": "data:image/gif;base64,..."}}` (animated GIF)
-fn video_frames(part: &Value) -> Result<(Vec<Vec<u8>>, f64), InvalidRequest> {
+/// - `{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}` (MP4/WebM/MOV/MKV via `ffmpeg`)
+/// - `{"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "..."}}`
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles frame arrays, animated GIFs, and ffmpeg video containers uniformly"
+)]
+fn decode_video_frames(
+    part: &Value,
+    max_frames: usize,
+) -> Result<Vec<DecodedVideoFrame>, InvalidRequest> {
     let fps = part
         .get("fps")
         .or_else(|| part.get("video_url").and_then(|v| v.get("fps")))
@@ -476,8 +577,10 @@ fn video_frames(part: &Value) -> Result<(Vec<Vec<u8>>, f64), InvalidRequest> {
                 .and_then(Value::as_array)
         });
     if let Some(list) = frame_list {
-        let mut out = Vec::with_capacity(list.len());
-        for (idx, item) in list.iter().enumerate() {
+        let selected = uniform_sample_indices(list.len(), max_frames);
+        let mut out = Vec::with_capacity(selected.len());
+        for orig_idx in selected {
+            let item = &list[orig_idx];
             let bytes = match item {
                 Value::String(url) => data_url(url),
                 Value::Object(_) => image_bytes(item),
@@ -487,14 +590,54 @@ fn video_frames(part: &Value) -> Result<(Vec<Vec<u8>>, f64), InvalidRequest> {
                     other,
                 )),
             }
-            .map_err(|e| e.within(format_args!("frames[{idx}]")))?;
-            let _ = image_size(&bytes).map_err(|e| e.within(format_args!("frames[{idx}]")))?;
-            out.push(bytes);
+            .map_err(|e| e.within(format_args!("frames[{orig_idx}]")))?;
+            let _ = image_size(&bytes).map_err(|e| e.within(format_args!("frames[{orig_idx}]")))?;
+            let rgb = decode_rgb_plain(&bytes).map_err(|e| {
+                InvalidRequest::new(format!("frames[{orig_idx}] could not be decoded: {e:#}"))
+            })?;
+            let hash = hash_bytes(&bytes);
+            #[expect(clippy::cast_precision_loss, reason = "frame index fits in f64")]
+            let time_sec = (orig_idx as f64 + 0.5) / fps;
+            out.push(DecodedVideoFrame {
+                rgb,
+                hash,
+                time_sec,
+            });
         }
-        return Ok((out, fps));
+        return Ok(out);
     }
 
-    // 2. Animated GIF via `video_url` / `video` / `url` data URL.
+    // 2. Anthropic-style `source: {"type": "base64", "media_type": ..., "data": ...}`.
+    if let Some(source) = part.get("source") {
+        match source.get("type").and_then(Value::as_str) {
+            Some("base64") => {
+                let media_type = source
+                    .get("media_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let data = source.get("data").and_then(Value::as_str).ok_or_else(|| {
+                    InvalidRequest::missing("source.data", "the video's base64 string")
+                })?;
+                return decode_inline_video_media(media_type, data, fps, max_frames);
+            }
+            Some("url") => {
+                return Err(InvalidRequest::field(
+                    "source.type",
+                    "\"url\" is not supported: this server does not fetch remote video URLs; \
+                     send a \"base64\" source or extracted frames",
+                ));
+            }
+            _ => {
+                return Err(InvalidRequest::expected(
+                    "source.type",
+                    "\"base64\"",
+                    source.get("type").unwrap_or(&Value::Null),
+                ));
+            }
+        }
+    }
+
+    // 3. Inline `data:` URL in `video_url` / `video` / `url` (animated GIF or MP4/WebM/MOV/MKV).
     let url = ["video_url", "video", "url"]
         .iter()
         .find_map(|key| part.get(*key))
@@ -511,56 +654,289 @@ fn video_frames(part: &Value) -> Result<(Vec<Vec<u8>>, f64), InvalidRequest> {
             let Some(media_type) = header.strip_suffix(";base64") else {
                 return Err(InvalidRequest::new("the video's data: URL must be base64"));
             };
-            if media_type == "image/gif" {
-                let bytes = decode(data)?;
-                let _ = image_size(&bytes)?;
-                let decoder = GifDecoder::new(Cursor::new(&bytes))
-                    .map_err(|e| InvalidRequest::new(format!("GIF could not be decoded: {e}")))?;
-                let frames_raw = decoder.into_frames().collect_frames().map_err(|e| {
-                    InvalidRequest::new(format!("GIF frames could not be read: {e}"))
-                })?;
-                let mut total_ms = 0.0f64;
-                let mut encoded_frames = Vec::with_capacity(frames_raw.len());
-                for frame in frames_raw {
-                    let (num, den) = frame.delay().numer_denom_ms();
-                    let ms = if den > 0 && num > 0 {
-                        f64::from(num) / f64::from(den)
-                    } else {
-                        100.0
-                    };
-                    total_ms += ms;
-                    let mut png_buf = Vec::new();
-                    image::DynamicImage::ImageRgba8(frame.into_buffer())
-                        .write_to(&mut Cursor::new(&mut png_buf), ImageFormat::Png)
-                        .map_err(|e| {
-                            InvalidRequest::new(format!("GIF frame encode failed: {e}"))
-                        })?;
-                    encoded_frames.push(png_buf);
-                }
-                let gif_fps = if total_ms > 0.0 && !encoded_frames.is_empty() {
-                    (encoded_frames.len() as f64) / (total_ms / 1000.0)
-                } else {
-                    fps
-                };
-                return Ok((encoded_frames, gif_fps));
-            }
-            return Err(InvalidRequest::new(format!(
-                "video container {media_type:?} is not decoded inline; send extracted frames as \
-                 {{\"type\": \"video\", \"frames\": [\"data:image/jpeg;base64,...\"], \"fps\": 2.0}} \
-                 or an animated data:image/gif;base64,... URL"
-            )));
+            return decode_inline_video_media(media_type, data, fps, max_frames);
         }
         return Err(InvalidRequest::new(format!(
-            "this server does not fetch remote video URLs (got {}); send extracted frames as \
-             {{\"type\": \"video\", \"frames\": [\"data:image/jpeg;base64,...\"], \"fps\": 2.0}}",
+            "this server does not fetch remote video URLs (got {}); send a \
+             data:video/mp4;base64,... URL, an animated data:image/gif;base64,... URL, \
+             or extracted frames as {{\"type\": \"video\", \"frames\": [...]}}",
             crate::serve::invalid::quote(url)
         )));
     }
 
     Err(InvalidRequest::missing(
         "frames",
-        "an array of data:image/...;base64,... frames (or a data:image/gif;base64,... video_url)",
+        "an array of data:image/...;base64,... frames or a data:video/mp4;base64,... / \
+         data:image/gif;base64,... URL",
     ))
+}
+
+/// Decodes an inline base64 animated GIF or video container (`mp4`/`webm`/`mov`/`mkv`/etc.).
+fn decode_inline_video_media(
+    media_type: &str,
+    b64_data: &str,
+    fps: f64,
+    max_frames: usize,
+) -> Result<Vec<DecodedVideoFrame>, InvalidRequest> {
+    if media_type == "image/gif" {
+        let bytes = decode(b64_data)?;
+        let _ = image_size(&bytes)?;
+        return decode_gif_frames(&bytes, max_frames);
+    }
+    if let Some(ext) = video_container_ext(media_type) {
+        let bytes = decode(b64_data)?;
+        if bytes.is_empty() {
+            return Err(InvalidRequest::new("the video payload is empty"));
+        }
+        if bytes.len() > MAX_VIDEO_CONTAINER_BYTES {
+            return Err(InvalidRequest::new(format!(
+                "the video container is {} bytes, exceeding the {} byte limit",
+                bytes.len(),
+                MAX_VIDEO_CONTAINER_BYTES
+            )));
+        }
+        #[cfg(all(feature = "ffmpeg", target_os = "linux"))]
+        {
+            let _ = ext;
+            return crate::serve::ffmpeg_decode::decode_container(&bytes, fps, max_frames);
+        }
+        #[cfg(not(all(feature = "ffmpeg", target_os = "linux")))]
+        {
+            return decode_container_via_ffmpeg(&bytes, ext, fps, max_frames);
+        }
+    }
+    Err(InvalidRequest::new(format!(
+        "video media type {media_type:?} is not supported; send video/mp4, video/webm, \
+         video/quicktime, video/x-matroska, image/gif, or extracted image frames"
+    )))
+}
+
+/// Decodes an animated GIF directly to RGB frames with exact per-frame cumulative timestamps
+/// (zero intermediate PNG re-encoding) and uniform subsampling when frames exceed `max_frames`.
+fn decode_gif_frames(
+    bytes: &[u8],
+    max_frames: usize,
+) -> Result<Vec<DecodedVideoFrame>, InvalidRequest> {
+    let decoder = GifDecoder::new(Cursor::new(bytes))
+        .map_err(|e| InvalidRequest::new(format!("GIF could not be decoded: {e}")))?;
+    let frames_raw = decoder
+        .into_frames()
+        .collect_frames()
+        .map_err(|e| InvalidRequest::new(format!("GIF frames could not be read: {e}")))?;
+    if frames_raw.is_empty() {
+        return Err(InvalidRequest::new("GIF contains no frames"));
+    }
+    let mut cum_ms = 0.0f64;
+    let mut mid_times = Vec::with_capacity(frames_raw.len());
+    for frame in &frames_raw {
+        let (num, den) = frame.delay().numer_denom_ms();
+        let ms = if den > 0 && num > 0 {
+            f64::from(num) / f64::from(den)
+        } else {
+            100.0
+        };
+        mid_times.push((cum_ms + 0.5 * ms) / 1000.0);
+        cum_ms += ms;
+    }
+    let selected = uniform_sample_indices(frames_raw.len(), max_frames);
+    let mut out = Vec::with_capacity(selected.len());
+    for idx in selected {
+        let rgba = frames_raw[idx].buffer();
+        let rgb = rgba_to_rgb_white(rgba);
+        let hash = hash_bytes(rgb.as_raw());
+        out.push(DecodedVideoFrame {
+            rgb,
+            hash,
+            time_sec: mid_times[idx],
+        });
+    }
+    Ok(out)
+}
+
+/// Extracts up to `max_frames` RGB frames from a video container using `ffmpeg` (+ `ffprobe`
+/// for automatic uniform FPS downsampling across long clips).
+#[cfg(not(all(feature = "ffmpeg", target_os = "linux")))]
+fn decode_container_via_ffmpeg(
+    bytes: &[u8],
+    ext: &str,
+    requested_fps: f64,
+    max_frames: usize,
+) -> Result<Vec<DecodedVideoFrame>, InvalidRequest> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("siphon-vid-{}-{id}.{ext}", std::process::id()));
+    fs::write(&path, bytes).map_err(|e| {
+        InvalidRequest::new(format!("failed to stage video container for decoding: {e}"))
+    })?;
+    let _guard = TempVideoFile(path.clone());
+
+    let duration_sec = probe_video_duration(&path);
+    #[expect(clippy::cast_precision_loss, reason = "max_frames is small")]
+    let eff_fps = match duration_sec {
+        Some(dur) if dur > 0.0 && dur * requested_fps > max_frames as f64 => {
+            (max_frames as f64 / dur).max(0.05)
+        }
+        _ => requested_fps,
+    };
+
+    let vf = format!(
+        "fps={eff_fps:.6},scale=min(1280\\,iw):min(1280\\,ih):force_original_aspect_ratio=decrease"
+    );
+    let output = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+        ])
+        .arg(&path)
+        .args([
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+            &vf,
+            "-frames:v",
+            &max_frames.to_string(),
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "ppm",
+            "-",
+        ])
+        .output()
+        .map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                InvalidRequest::new(
+                    "video container decoding requires `ffmpeg` on PATH; install ffmpeg or send \
+                     extracted frames as {\"type\": \"video\", \"frames\": [...]} or an animated GIF",
+                )
+            } else {
+                InvalidRequest::new(format!("failed to launch ffmpeg: {e}"))
+            }
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(InvalidRequest::new(if detail.is_empty() {
+            "ffmpeg failed to decode the video container".to_owned()
+        } else {
+            format!("ffmpeg failed to decode the video container: {detail}")
+        }));
+    }
+    let frames = parse_ppm_stream(&output.stdout)
+        .map_err(|e| InvalidRequest::new(format!("failed to parse decoded video frames: {e:#}")))?;
+    if frames.is_empty() {
+        return Err(InvalidRequest::new(
+            "the video container yielded no decodable video frames",
+        ));
+    }
+    let mut out = Vec::with_capacity(frames.len());
+    for (idx, rgb) in frames.into_iter().enumerate() {
+        let hash = hash_bytes(rgb.as_raw());
+        #[expect(clippy::cast_precision_loss, reason = "frame index is small")]
+        let time_sec = (idx as f64 + 0.5) / eff_fps;
+        out.push(DecodedVideoFrame {
+            rgb,
+            hash,
+            time_sec,
+        });
+    }
+    Ok(out)
+}
+
+/// Probes container duration in seconds via `ffprobe`, returning `None` if unavailable.
+#[cfg(not(all(feature = "ffmpeg", target_os = "linux")))]
+fn probe_video_duration(path: &std::path::Path) -> Option<f64> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?.trim();
+    text.parse::<f64>()
+        .ok()
+        .filter(|d| d.is_finite() && *d > 0.0)
+}
+
+/// Parses a concatenated stream of binary PPM (`P6`) frames emitted by `ffmpeg -f image2pipe -vcodec ppm`.
+#[cfg(any(not(all(feature = "ffmpeg", target_os = "linux")), test))]
+fn parse_ppm_stream(data: &[u8]) -> anyhow::Result<Vec<RgbImage>> {
+    fn next_token<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+        while *pos < data.len() {
+            let b = data[*pos];
+            if b.is_ascii_whitespace() {
+                *pos += 1;
+            } else if b == b'#' {
+                while *pos < data.len() && data[*pos] != b'\n' {
+                    *pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if *pos >= data.len() {
+            return None;
+        }
+        let start = *pos;
+        while *pos < data.len() && !data[*pos].is_ascii_whitespace() && data[*pos] != b'#' {
+            *pos += 1;
+        }
+        Some(&data[start..*pos])
+    }
+
+    let mut pos = 0usize;
+    let mut frames = Vec::new();
+    while let Some(magic) = next_token(data, &mut pos) {
+        anyhow::ensure!(magic == b"P6", "expected PPM P6 magic, got {magic:?}");
+        let width: u32 = std::str::from_utf8(
+            next_token(data, &mut pos).ok_or_else(|| anyhow::anyhow!("truncated PPM width"))?,
+        )?
+        .parse()?;
+        let height: u32 = std::str::from_utf8(
+            next_token(data, &mut pos).ok_or_else(|| anyhow::anyhow!("truncated PPM height"))?,
+        )?
+        .parse()?;
+        let maxval: u32 = std::str::from_utf8(
+            next_token(data, &mut pos).ok_or_else(|| anyhow::anyhow!("truncated PPM maxval"))?,
+        )?
+        .parse()?;
+        anyhow::ensure!(maxval == 255, "unsupported PPM maxval {maxval}");
+        anyhow::ensure!(
+            width > 0 && height > 0 && (width as usize) * (height as usize) <= MAX_DECODE_PIXELS,
+            "invalid PPM frame dimensions {width}x{height}"
+        );
+        // PPM specifies a single whitespace byte between `maxval` and the binary RGB raster.
+        anyhow::ensure!(
+            pos < data.len() && data[pos].is_ascii_whitespace(),
+            "missing whitespace after PPM header"
+        );
+        pos += 1;
+        let byte_len = (width as usize) * (height as usize) * 3;
+        anyhow::ensure!(
+            pos + byte_len <= data.len(),
+            "truncated PPM pixel raster ({} < {})",
+            data.len().saturating_sub(pos),
+            byte_len
+        );
+        let pixels = data[pos..pos + byte_len].to_vec();
+        pos += byte_len;
+        let img = RgbImage::from_raw(width, height, pixels)
+            .ok_or_else(|| anyhow::anyhow!("failed to build RgbImage from PPM raster"))?;
+        frames.push(img);
+    }
+    Ok(frames)
 }
 
 #[cfg(test)]
@@ -926,6 +1302,8 @@ pub(crate) mod tests {
             merge_size: 2,
             min_pixels: 4096,
             max_pixels: 262_144,
+            video_min_pixels: 4096,
+            video_max_pixels: 25_165_824,
             mean: [0.5, 0.5, 0.5],
             std: [0.5, 0.5, 0.5],
             vision_start_id: 248_053,
@@ -1012,5 +1390,177 @@ pub(crate) mod tests {
         assert_eq!(gif_collector.images.len(), 1);
         assert_eq!(*gif_ts.borrow(), vec!["<0.5 seconds>"]);
         assert_eq!(gif_ids.len(), 7);
+    }
+
+    #[test]
+    fn video_uniform_subsampling_and_variable_gif() {
+        use image::codecs::gif::{GifEncoder, Repeat};
+        use image::{Delay, Frame, Rgba, RgbaImage};
+        use siphon::vision::Qwen4VisionProcessor;
+
+        let proc = Qwen4VisionProcessor {
+            patch_size: 16,
+            temporal_patch_size: 2,
+            merge_size: 2,
+            min_pixels: 4096,
+            max_pixels: 262_144,
+            video_min_pixels: 4096,
+            video_max_pixels: 25_165_824,
+            mean: [0.5, 0.5, 0.5],
+            std: [0.5, 0.5, 0.5],
+            vision_start_id: 248_053,
+            vision_end_id: 248_054,
+            image_token_id: 248_056,
+            video_token_id: 248_057,
+        };
+        // Cap to 4 video frames: a 10-frame video at 2 fps (5s) is uniformly subsampled across
+        // the full timeline instead of rejected.
+        let v = Vision::new(Box::new(proc), 32, 248_056, 262_144, 2).with_video_limits(4, 262_144);
+        assert!(v.body_bytes() >= VIDEO_BODY_BYTES);
+
+        let mut png_bytes = Vec::new();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([40, 80, 120]))
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+        let f_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+        let frames: Vec<Value> = (0..10).map(|_| json!(f_url)).collect();
+        let part = json!({"type": "video", "frames": frames, "fps": 2.0});
+        let mut collector = Collector::new(Some(&v));
+        let ts = std::cell::RefCell::new(Vec::new());
+        let _ids = collector
+            .video(&part, 0, &|t, out| {
+                ts.borrow_mut().push(t.to_owned());
+                out.push(999);
+            })
+            .unwrap();
+        // 4 sampled frames -> 2 temporal pairs covering start and end of the 5-second clip.
+        assert_eq!(collector.images.len(), 2);
+        let ts = ts.into_inner();
+        assert_eq!(ts.len(), 2);
+        assert_eq!(ts[0], "<1.0 seconds>");
+        assert_eq!(ts[1], "<4.0 seconds>");
+
+        // Variable-delay GIF (100ms, 100ms, 900ms, 900ms):
+        // frame midpoints = 0.05s, 0.15s, 0.65s, 1.55s -> pair midpoints = 0.1s, 1.1s.
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            enc.set_repeat(Repeat::Infinite).unwrap();
+            for (delay_ms, color) in [
+                (100u32, [255, 0, 0, 255]),
+                (100, [0, 255, 0, 255]),
+                (900, [0, 0, 255, 255]),
+                (900, [255, 255, 0, 255]),
+            ] {
+                enc.encode_frame(Frame::from_parts(
+                    RgbaImage::from_pixel(64, 64, Rgba(color)),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(delay_ms, 1),
+                ))
+                .unwrap();
+            }
+        }
+        let gif_part = json!({
+            "type": "video",
+            "source": {
+                "type": "base64",
+                "media_type": "image/gif",
+                "data": base64::engine::general_purpose::STANDARD.encode(&gif_bytes),
+            }
+        });
+        let mut gif_col = Collector::new(Some(&v));
+        let gif_ts = std::cell::RefCell::new(Vec::new());
+        let _ = gif_col
+            .video(&gif_part, 0, &|t, out| {
+                gif_ts.borrow_mut().push(t.to_owned());
+                out.push(999);
+            })
+            .unwrap();
+        assert_eq!(*gif_ts.borrow(), vec!["<0.1 seconds>", "<1.1 seconds>"]);
+    }
+
+    #[test]
+    fn ppm_parser_and_ffmpeg_mp4_decode() {
+        use siphon::vision::Qwen4VisionProcessor;
+
+        // PPM stream parser handles concatenated binary P6 frames with comments.
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"P6\n# frame 0\n2 1\n255\n");
+        stream.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        stream.extend_from_slice(b"P6 1 2 255 ");
+        stream.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
+        let parsed = parse_ppm_stream(&stream).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].dimensions(), (2, 1));
+        assert_eq!(parsed[0].get_pixel(1, 0).0, [4, 5, 6]);
+        assert_eq!(parsed[1].dimensions(), (1, 2));
+        assert_eq!(parsed[1].get_pixel(0, 1).0, [40, 50, 60]);
+        assert!(parse_ppm_stream(b"P3\n1 1\n255\n").is_err());
+
+        // End-to-end MP4 container decode via ffmpeg (runs whenever ffmpeg is on PATH).
+        let proc = Qwen4VisionProcessor {
+            patch_size: 16,
+            temporal_patch_size: 2,
+            merge_size: 2,
+            min_pixels: 4096,
+            max_pixels: 262_144,
+            video_min_pixels: 4096,
+            video_max_pixels: 25_165_824,
+            mean: [0.5, 0.5, 0.5],
+            std: [0.5, 0.5, 0.5],
+            vision_start_id: 248_053,
+            vision_end_id: 248_054,
+            image_token_id: 248_056,
+            video_token_id: 248_057,
+        };
+        let v = Vision::new(Box::new(proc), 32, 248_056, 262_144, 2).with_video_limits(4, 262_144);
+        let mp4_path = std::env::temp_dir().join(format!("siphon-test-{}.mp4", std::process::id()));
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1.5:size=64x64:rate=4",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&mp4_path)
+            .status();
+        if let Ok(status) = made
+            && status.success()
+        {
+            let mp4_bytes = std::fs::read(&mp4_path).unwrap();
+            let _ = std::fs::remove_file(&mp4_path);
+            let mp4_part = json!({
+                "type": "video_url",
+                "video_url": {
+                    "url": format!(
+                        "data:video/mp4;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&mp4_bytes)
+                    )
+                },
+                "fps": 2.0
+            });
+            let mut mp4_col = Collector::new(Some(&v));
+            let mp4_ts = std::cell::RefCell::new(Vec::new());
+            let _ = mp4_col
+                .video(&mp4_part, 0, &|t, out| {
+                    mp4_ts.borrow_mut().push(t.to_owned());
+                    out.push(999);
+                })
+                .unwrap();
+            assert!(!mp4_col.images.is_empty());
+            assert_eq!(mp4_col.images.len(), mp4_ts.borrow().len());
+        } else {
+            let _ = std::fs::remove_file(&mp4_path);
+        }
     }
 }

@@ -122,7 +122,7 @@ pub(super) struct Cli {
     )]
     disk_cache_ttl: u64,
 
-    /// Enable image inputs.
+    /// Enable image and video inputs.
     #[arg(long, help_heading = "Vision")]
     vision: bool,
     /// Shrink larger images to this many pixels, keeping their aspect ratio.
@@ -130,10 +130,19 @@ pub(super) struct Cli {
           value_parser = RangedU64ValueParser::<usize>::new().range(siphon::vision::MIN_IMAGE_PIXELS as u64..),
           help_heading = "Vision")]
     max_image_pixels: usize,
-    /// Set the maximum number of images per request.
+    /// Set the maximum number of still images per request.
     #[arg(long, value_name = "COUNT", default_value_t = vision::DEFAULT_MAX_IMAGES,
           value_parser = RangedU64ValueParser::<usize>::new().range(1..), help_heading = "Vision")]
     max_images: usize,
+    /// Set the maximum number of video frames sampled per request (longer clips are uniformly subsampled).
+    #[arg(long, value_name = "COUNT", default_value_t = vision::DEFAULT_MAX_VIDEO_FRAMES,
+          value_parser = RangedU64ValueParser::<usize>::new().range(1..=512), help_heading = "Vision")]
+    max_video_frames: usize,
+    /// Shrink larger video frames to at most this many pixels per frame.
+    #[arg(long, value_name = "PIXELS", default_value_t = vision::DEFAULT_MAX_VIDEO_PIXELS,
+          value_parser = RangedU64ValueParser::<usize>::new().range(siphon::vision::MIN_IMAGE_PIXELS as u64..),
+          help_heading = "Vision")]
+    max_video_pixels: usize,
 
     /// Cap the number of active experts per token.
     #[arg(long, value_name = "COUNT", default_value_t = 8,
@@ -347,6 +356,8 @@ pub(super) struct Args {
     pub(super) drain_timeout: Duration,
     pub(super) keepalive_after: Duration,
     pub(super) max_images: usize,
+    pub(super) max_video_frames: usize,
+    pub(super) max_video_pixels: usize,
     pub(super) cors_origins: Vec<String>,
     pub(super) default_max_tokens: Option<usize>,
     pub(super) default_thinking: crate::serve::chat::Thinking,
@@ -490,7 +501,12 @@ impl Cli {
                     self.server.queue = 8;
                 }
                 if !explicit("weights") {
-                    "nvfp4".clone_into(&mut self.formats.weights);
+                    if self.vision {
+                        // Keep dense weights at FP8 when vision is enabled to preserve multimodal accuracy.
+                        "fp8".clone_into(&mut self.formats.weights);
+                    } else {
+                        "nvfp4".clone_into(&mut self.formats.weights);
+                    }
                 }
                 if !explicit("kv") {
                     "auto".clone_into(&mut self.formats.kv);
@@ -618,6 +634,8 @@ impl Cli {
                 abliterate_scale: self.abliterate_scale,
             },
             max_images: self.max_images,
+            max_video_frames: self.max_video_frames,
+            max_video_pixels: self.max_video_pixels,
             model_dir,
             address,
             name: server.name,
@@ -915,5 +933,36 @@ mod tests {
             overridden.cors_origins,
             vec!["http://localhost:3000", "https://app.example.com"]
         );
+
+        // Low-VRAM preset switches dense weights to FP8 when --vision is enabled so visual
+        // outliers stay accurate, while explicit --weights nvfp4 still overrides.
+        let low_text = try_parse_from(["model", "--preset", "low-vram"]).expect("low-vram text");
+        assert!(low_text.engine.nvfp4_weights);
+        let low_vis = try_parse_from([
+            "model",
+            "--preset",
+            "low-vram",
+            "--vision",
+            "--max-video-frames",
+            "96",
+            "--max-video-pixels",
+            "131072",
+        ])
+        .expect("low-vram vision");
+        assert!(low_vis.engine.fp8_weights);
+        assert!(!low_vis.engine.nvfp4_weights);
+        assert_eq!(low_vis.max_video_frames, 96);
+        assert_eq!(low_vis.max_video_pixels, 131_072);
+
+        let low_vis_override = try_parse_from([
+            "model",
+            "--preset",
+            "low-vram",
+            "--vision",
+            "--weights",
+            "nvfp4",
+        ])
+        .expect("low-vram vision explicit nvfp4");
+        assert!(low_vis_override.engine.nvfp4_weights);
     }
 }
