@@ -1922,6 +1922,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "siphon-cpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "rayon",
+ "siphon-engine",
+]
+
+[[package]]
 name = "siphon-cuda"
 version = "0.1.0"
 dependencies = [
@@ -1947,6 +1957,20 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "siphon-metal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "half",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "siphon-engine",
 ]
 
 [[package]]
