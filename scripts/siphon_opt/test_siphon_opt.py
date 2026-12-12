@@ -166,6 +166,47 @@ class TestCodegen(unittest.TestCase):
         self.assertIn('#include "crates/siphon-cuda/src/ops/qwen4/qwen4.cu"', patch.source)
         self.assertIn("#define SIPHON_OPT_CTA_COUNT 170", patch.source)
 
+    def test_vulkan_glsl_emitter_subgroup_and_coopmat(self) -> None:
+        from siphon_opt.cli import main as cli_main
+
+        em_sub = emit_kernel(
+            "nvfp4_gemv_decode",
+            backend="vulkan",
+            overrides={"BLOCK_SIZE": 256, "ROWS_PER_WARP": 2, "SUBGROUP_SIZE": 16},
+        )
+        self.assertEqual(em_sub.backend, "vulkan")
+        self.assertEqual(em_sub.file_ext, ".comp")
+        self.assertIn("#version 460", em_sub.source)
+        self.assertIn("GL_KHR_shader_subgroup_arithmetic", em_sub.source)
+        self.assertIn("subgroupAdd(", em_sub.source)
+        self.assertNotIn("GL_KHR_cooperative_matrix", em_sub.source)
+        self.assertEqual(em_sub.launch_config["subgroup_size"], 16)
+        self.assertFalse(em_sub.launch_config["use_coopmat"])
+
+        em_cm = emit_kernel(
+            "nvfp4_gemv_decode",
+            backend="vulkan",
+            overrides={"BLOCK_SIZE": 256, "SUBGROUP_SIZE": 16, "USE_COOPMAT": 1},
+        )
+        self.assertIn("GL_KHR_cooperative_matrix", em_cm.source)
+        self.assertIn("coopMatMulAdd", em_cm.source)
+        self.assertTrue(em_cm.launch_config["use_coopmat"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "gemv.comp"
+            rc = cli_main([
+                "codegen",
+                "--spec", "nvfp4_gemv_decode",
+                "--backend", "vulkan",
+                "--param", "SUBGROUP_SIZE=16",
+                "--param", "USE_COOPMAT=1",
+                "--out", str(out_path),
+            ])
+            self.assertEqual(rc, 0)
+            written = out_path.read_text()
+            self.assertIn("#version 460", written)
+            self.assertIn("GL_KHR_cooperative_matrix", written)
+
 
 class TestTunerAndCache(unittest.TestCase):
     def test_vram_tier_pruning_and_candidates(self) -> None:

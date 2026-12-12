@@ -1922,6 +1922,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "siphon-comm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libloading 0.8.9",
+ "serde",
+ "serde_json",
+ "siphon-engine",
+]
+
+[[package]]
 name = "siphon-cpu"
 version = "0.1.0"
 dependencies = [
@@ -1980,6 +1991,18 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "siphon-vulkan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libloading 0.8.9",
+ "serde",
+ "serde_json",
+ "sha2",
+ "siphon-engine",
 ]
 
 [[package]]

@@ -1,6 +1,15 @@
 [workspace]
 resolver = "3"
-members = ["crates/siphon", "crates/siphon-cli", "crates/siphon-cpu", "crates/siphon-cuda", "crates/siphon-metal", "crates/siphon-mlx"]
+members = [
+    "crates/siphon",
+    "crates/siphon-cli",
+    "crates/siphon-comm",
+    "crates/siphon-cpu",
+    "crates/siphon-cuda",
+    "crates/siphon-metal",
+    "crates/siphon-mlx",
+    "crates/siphon-vulkan",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +28,7 @@ cudarc = { version = "0.19", default-features = false, features = ["std", "drive
 half = "2"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 libc = "0.2"
+libloading = "0.8"
 memmap2 = "0.9"
 rayon = "1.12"
 safetensors = "0.8"

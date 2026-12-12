@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     p_oracle.add_argument("--nsys", action="store_true")
     _add_remote_args(p_oracle)
 
-    p_cg = sub.add_parser("codegen", help="Emit parameterized kernel for cuda, metal, cpu, or sycl")
+    p_cg = sub.add_parser("codegen", help="Emit parameterized kernel for cuda, metal, cpu, sycl, or vulkan")
     p_cg.add_argument("--spec", default="nvfp4_gemv_decode", choices=tuple(KERNEL_SPECS))
     p_cg.add_argument("--backend", default="cuda", choices=tuple(EMITTERS))
     p_cg.add_argument("--param", action="append", help="Parameter override KEY=VAL")

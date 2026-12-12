@@ -1,0 +1,19 @@
+[package]
+name = "siphon-comm"
+description = "Orthogonal RDMA KV-cache transport and tensor/expert-parallel collective communication layer for Siphon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+libloading.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+siphon.workspace = true
+
+[lints]
+workspace = true

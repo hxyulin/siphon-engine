@@ -1,0 +1,20 @@
+[package]
+name = "siphon-vulkan"
+description = "Cross-vendor Intel/AMD/NVIDIA Vulkan 1.3 compute GraphBackend foundation with VK_KHR_cooperative_matrix probing and GLSL/SPIR-V caching"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+libloading.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+siphon.workspace = true
+
+[lints]
+workspace = true
