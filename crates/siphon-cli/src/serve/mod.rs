@@ -217,6 +217,18 @@ fn validate_arch_options(args: &Args, model_config: &siphon::ModelConfig) -> any
             model_config.arch()
         );
     }
+    if args.backend == Backend::Metal
+        && !matches!(
+            model_config,
+            siphon::ModelConfig::Transformer(_, cfg) if cfg.num_experts.is_none()
+        )
+    {
+        anyhow::bail!(
+            "architecture '{}' is not yet supported by --backend metal \
+             (supported dense transformers: llama, qwen2, qwen3, mistral, gemma; try --backend mlx)",
+            model_config.arch()
+        );
+    }
     if args.engine.vision.is_some() && !caps.vision {
         anyhow::bail!(
             "--vision is not supported for architecture '{}'",

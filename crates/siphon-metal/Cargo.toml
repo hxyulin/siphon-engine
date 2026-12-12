@@ -12,6 +12,8 @@ description = "Native Apple Silicon Metal GraphBackend with runtime MSL JIT comp
 [dependencies]
 anyhow.workspace = true
 half.workspace = true
+rayon.workspace = true
+safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

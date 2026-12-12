@@ -11,9 +11,16 @@
 //! returning an informative error (`"Metal backend is only available on macOS"`).
 
 pub mod jit;
+pub mod kv;
+pub mod loader;
+pub mod model;
 
 #[cfg(target_os = "macos")]
 mod ffi;
+
+pub use kv::KvCacheLayout;
+pub use loader::{MetalLoadSummary, MetalWeightFormat};
+pub use model::{MetalLoadOptions, MetalTransformerModel};
 
 use half::f16;
 use serde::{Deserialize, Serialize};

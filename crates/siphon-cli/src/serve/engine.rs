@@ -350,6 +350,10 @@ pub(crate) fn starts_with_chained(first: &[u32], second: &[u32], prefix: &[u32])
 #[derive(Clone, Debug)]
 pub struct Options {
     pub model_dir: PathBuf,
+    /// Execution backend selected via `--backend`.
+    pub backend: siphon::BackendKind,
+    /// Weight format for `--backend metal` (`q4` or `fp16`).
+    pub metal_weights: String,
     /// Positions of the KV cache pool, which every running request shares and one request
     /// may fill: prompts and generated tokens. `None` takes
     /// the most that fit the memory budget.
@@ -476,6 +480,12 @@ impl Options {
     pub fn for_model_dir(model_dir: impl Into<PathBuf>) -> Self {
         Self {
             model_dir: model_dir.into(),
+            backend: if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                siphon::BackendKind::Mlx
+            } else {
+                siphon::BackendKind::Cuda
+            },
+            metal_weights: "q4".to_owned(),
             capacity: None,
             memory: None,
             margin: None,
@@ -698,9 +708,24 @@ pub use batch::start_continuous_batch as start_batch_model;
 mod qwen4;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod metal;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod mlx;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use mlx::start;
+pub fn start(
+    options: &Options,
+    stop: Vec<u32>,
+    warmup: Vec<u32>,
+    calibrate: Vec<u32>,
+) -> anyhow::Result<Engine> {
+    match options.backend {
+        siphon::BackendKind::Metal => metal::start(options, stop),
+        siphon::BackendKind::Mlx => mlx::start(options, stop, warmup, calibrate),
+        siphon::BackendKind::Cuda => {
+            anyhow::bail!("the CUDA backend requires Linux or Windows with an NVIDIA GPU")
+        }
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use cuda::start;

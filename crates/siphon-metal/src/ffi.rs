@@ -270,10 +270,20 @@ impl MetalBuffer {
 
     /// Copies a typed `Copy` slice (`f32`, `u32`, `Q4Block`, ...) directly into unified memory.
     pub fn write_slice<T: Copy>(&mut self, data: &[T]) -> anyhow::Result<()> {
+        self.write_slice_at(0, data)
+    }
+
+    /// Copies a typed `Copy` slice into unified memory starting at `byte_offset`.
+    pub fn write_slice_at<T: Copy>(
+        &mut self,
+        byte_offset: usize,
+        data: &[T],
+    ) -> anyhow::Result<()> {
         let bytes = std::mem::size_of_val(data);
         ensure!(
-            bytes <= self.byte_len,
-            "MetalBuffer write overflow: {bytes} > {}",
+            byte_offset.saturating_add(bytes) <= self.byte_len,
+            "MetalBuffer write overflow: [{byte_offset}..{}) > {}",
+            byte_offset.saturating_add(bytes),
             self.byte_len
         );
         if bytes > 0 {
@@ -281,12 +291,22 @@ impl MetalBuffer {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     data.as_ptr().cast::<u8>(),
-                    self.contents.as_ptr(),
+                    self.contents.as_ptr().add(byte_offset),
                     bytes,
                 );
             }
         }
         Ok(())
+    }
+
+    /// Zero-fills the entire unified-memory buffer.
+    pub fn zero_fill(&mut self) {
+        if self.byte_len > 0 {
+            // SAFETY: `self.contents` is valid for `self.byte_len` writable bytes.
+            unsafe {
+                std::ptr::write_bytes(self.contents.as_ptr(), 0, self.byte_len);
+            }
+        }
     }
 
     /// Reads `len` `f32` elements starting at `byte_offset` directly from unified memory.

@@ -60,6 +60,7 @@ half.workspace = true
 siphon-cuda.workspace = true
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+siphon-metal.workspace = true
 siphon-mlx.workspace = true
 
 [lints]

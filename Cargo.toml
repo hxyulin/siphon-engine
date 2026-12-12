@@ -37,6 +37,7 @@ serde_json = "1"
 sha2 = "0.10.9"
 siphon = { package = "siphon-engine", version = "0.1.0", path = "crates/siphon" }
 siphon-cuda = { version = "0.1.0", path = "crates/siphon-cuda" }
+siphon-metal = { version = "0.1.0", path = "crates/siphon-metal" }
 siphon-mlx = { version = "0.1.0", path = "crates/siphon-mlx" }
 
 [workspace.lints.rust]
