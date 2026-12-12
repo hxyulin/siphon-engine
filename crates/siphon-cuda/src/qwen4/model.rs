@@ -4376,12 +4376,19 @@ impl Qwen4Model {
         })
     }
 
-    /// Returns `(num_threads, cpu_slots)` if the CPU AVX-512 offloaded-expert pool is active.
+    /// Returns `(num_threads, cpu_slots)` if the CPU SIMD offloaded-expert pool is active.
     #[must_use]
     pub fn cpu_offload_info(&self) -> Option<(usize, usize)> {
         self.cpu_moe
             .as_ref()
             .map(|c| (c.num_threads(), c.cpu_slots()))
+    }
+
+    /// Returns the active CPU SIMD ISA label (`"avx512-bf16"` or `"avx2-fma"`) when the
+    /// CPU offloaded-expert pool is active.
+    #[must_use]
+    pub fn cpu_offload_isa(&self) -> Option<&'static str> {
+        self.cpu_moe.as_ref().map(CpuMoeRuntime::isa)
     }
 
     /// Enables or disables the host-RAM LRU prefix cache (0 bytes GPU VRAM).

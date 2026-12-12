@@ -10,7 +10,7 @@ mod prompt_lookup;
 pub mod vision;
 pub mod weights;
 
-pub use cpu_moe::cpu_moe_avx512_supported;
+pub use cpu_moe::{cpu_moe_avx512_supported, cpu_moe_isa_name, cpu_moe_supported};
 pub use dflash2::{
     DEFAULT_QWEN4_DFLASH2_DRAFT, DFLASH2_BLOCK, MAX_QWEN4_DFLASH2_DRAFT, Qwen4Dflash2ConvWeights,
     Qwen4Dflash2LayerWeights, Qwen4Dflash2Weights,

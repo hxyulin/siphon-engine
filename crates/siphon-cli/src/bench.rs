@@ -39,11 +39,11 @@ struct Args {
     /// Offload this many tail decoder layers' routed MoE experts to pinned host RAM (0 = all GPU).
     #[arg(long, value_name = "LAYERS", default_value_t = 0)]
     offload_experts: usize,
-    /// Execution strategy for offloaded routed MoE experts (`gpu-uva` or `cpu-avx512`).
+    /// Execution strategy for offloaded routed MoE experts (`gpu-uva`, `cpu-simd`, or `cpu-avx512` alias; auto-dispatches AVX-512 BF16 or AVX2+FMA).
     #[arg(long, value_name = "MODE", default_value = "gpu-uva",
-          value_parser = ["gpu-uva", "cpu-avx512"])]
+          value_parser = ["gpu-uva", "cpu-simd", "cpu-avx512"])]
     offload_experts_mode: String,
-    /// Shorthand for `--offload-experts-mode cpu-avx512`.
+    /// Shorthand for `--offload-experts-mode cpu-simd` (AVX-512 BF16 or AVX2+FMA).
     #[arg(long)]
     cpu_offload_experts: bool,
     /// Back QSA KV and compressed indexer caches with shared CUDA VMM GPU/host page pools.
@@ -264,8 +264,11 @@ mod cuda {
             "mmap" => Qwen4PleResidency::Mmap,
             _ => Qwen4PleResidency::Auto,
         };
-        let offload_mode = if args.cpu_offload_experts || args.offload_experts_mode == "cpu-avx512"
-        {
+        let offload_mode = if args.cpu_offload_experts
+            || matches!(
+                args.offload_experts_mode.as_str(),
+                "cpu-simd" | "cpu-avx512"
+            ) {
             Qwen4OffloadMode::CpuAvx512
         } else {
             Qwen4OffloadMode::GpuUva
@@ -552,9 +555,12 @@ mod cuda {
             eprintln!("attached abliteration edit: {active} layers, scale={sc:.3} ({kb:.1} KiB)");
         }
         let mem2 = gpu.memory()?;
-        let cpu_tag = match model.cpu_offload_info() {
-            Some((threads, slots)) => format!(", cpu-moe={threads}t/{slots}exp"),
-            None => String::new(),
+        let cpu_tag = match (model.cpu_offload_info(), model.cpu_offload_isa()) {
+            (Some((threads, slots)), Some(isa)) => {
+                format!(", cpu-moe={threads}t/{slots}exp({isa})")
+            }
+            (Some((threads, slots)), None) => format!(", cpu-moe={threads}t/{slots}exp"),
+            (None, _) => String::new(),
         };
         eprintln!(
             "allocated model state (cap={capacity}, kv={}, gdn={}, idx={}{cpu_tag}) | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
@@ -1274,5 +1280,20 @@ mod tests {
         let args2 = Args::from_arg_matches(&matches2).expect("Args::from_arg_matches");
         assert_eq!(args2.offload_experts, 8);
         assert_eq!(args2.offload_experts_mode, "cpu-avx512");
+
+        let mut cmd3 = command();
+        let matches3 = cmd3
+            .try_get_matches_from_mut([
+                "bench",
+                "model-dir",
+                "--offload-experts",
+                "8",
+                "--offload-experts-mode",
+                "cpu-simd",
+            ])
+            .unwrap_or_else(|e| panic!("cpu-simd bench flags rejected: {e}"));
+        let args3 = Args::from_arg_matches(&matches3).expect("Args::from_arg_matches");
+        assert_eq!(args3.offload_experts, 8);
+        assert_eq!(args3.offload_experts_mode, "cpu-simd");
     }
 }

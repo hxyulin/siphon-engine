@@ -1,9 +1,10 @@
-// Persistent low-latency AVX-512 BF16 worker thread pool for host-offloaded Qwen 4 NVFP4
-// routed MoE experts (`gate_proj`, `up_proj`, SwiGLU, `down_proj`, router-weighted combine).
+// Persistent low-latency CPU SIMD worker thread pool (AVX-512 BF16 with AVX2 + FMA fallback)
+// for host-offloaded Qwen 4 NVFP4 routed MoE experts (`gate_proj`, `up_proj`, SwiGLU, `down_proj`,
+// router-weighted combine).
 //
-// Compiled only on Linux x86_64 via `crates/siphon-cuda/build.rs`. Hot functions use
-// `__attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16,fma")))` so the object links
-// safely on any x86_64 machine and checks runtime support via `siphon_cpu_moe_supported()`.
+// Compiled only on Linux x86_64 via `crates/siphon-cuda/build.rs`. Hot functions use explicit
+// `__attribute__((target(...)))` multiversioning so the object links safely on any x86_64 machine
+// and dispatches at runtime via `siphon_cpu_moe_supported()` (honoring `SIPHON_CPU_MOE_ISA`).
 
 #include <immintrin.h>
 #include <pthread.h>
@@ -64,14 +65,28 @@ struct CpuMoeLayerDesc {
     uint32_t hidden;
 };
 
+enum CpuMoeIsa : int {
+    CPU_MOE_ISA_NONE = 0,
+    CPU_MOE_ISA_AVX2_FMA = 1,
+    CPU_MOE_ISA_AVX512_BF16 = 2,
+};
+
 static constexpr float E2M1_F32[16] = {
     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
 };
 
+// Exact 2x-scaled signed int8 LUT for AVX2 `vpshufb`: `E2M1_X2_I8[n] * (0.5 * E4M3_scale)` is
+// bit-exact in FP32 for every NVFP4 nibble and every E4M3 scale byte.
+alignas(32) static constexpr int8_t E2M1_X2_I8_32[32] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
+
 alignas(64) static uint8_t E2M1_BF16_LO_64[64];
 alignas(64) static uint8_t E2M1_BF16_HI_64[64];
 alignas(64) static float E4M3_F32[256];
+alignas(64) static float E4M3_HALF_F32[256];
 static std::atomic<bool> g_luts_init{false};
 
 static inline uint16_t f32_to_bf16(float x) {
@@ -114,6 +129,7 @@ static void init_luts() {
             v = ldexpf(1.0f + static_cast<float>(m) / 8.0f, e - 7);
         }
         E4M3_F32[i] = s ? -v : v;
+        E4M3_HALF_F32[i] = 0.5f * E4M3_F32[i];
     }
     g_luts_init.store(true, std::memory_order_release);
 }
@@ -264,6 +280,96 @@ static inline void dot_nvfp4_fast_4rows(const uint8_t* __restrict__ w_base,
     out4[3] = _mm512_reduce_add_ps(acc3);
 }
 
+// Pack `x_in[0..K]` (BF16) into FP32 even/odd halves per 16-element NVFP4 scale group for AVX2.
+static inline void pack_x_for_avx2(const uint16_t* __restrict__ x_in,
+                                   float* __restrict__ x_out, int K) {
+    for (int k = 0; k < K; k += 16) {
+        float* xe = x_out + k;
+        float* xo = x_out + k + 8;
+        for (int j = 0; j < 8; ++j) {
+            xe[j] = bf16_to_f32(x_in[k + 2 * j]);
+            xo[j] = bf16_to_f32(x_in[k + 2 * j + 1]);
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+__attribute__((target("avx2,fma")))
+static inline void dot_nvfp4_avx2_4rows(const uint8_t* __restrict__ w_base,
+                                        const uint8_t* __restrict__ s_base,
+                                        const float* __restrict__ x_packed, int K,
+                                        __m256i lut_i8, float out4[4]) {
+    const int w_stride = K >> 1;
+    const int s_stride = K >> 4;
+    const uint8_t* w0 = w_base;
+    const uint8_t* w1 = w_base + w_stride;
+    const uint8_t* w2 = w_base + 2 * w_stride;
+    const uint8_t* w3 = w_base + 3 * w_stride;
+    const uint8_t* s0 = s_base;
+    const uint8_t* s1 = s_base + s_stride;
+    const uint8_t* s2 = s_base + 2 * s_stride;
+    const uint8_t* s3 = s_base + 3 * s_stride;
+
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+
+    for (int k = 0; k < K; k += 32) {
+        const __m256 xe0 = _mm256_load_ps(x_packed + k + 0);
+        const __m256 xo0 = _mm256_load_ps(x_packed + k + 8);
+        const __m256 xe1 = _mm256_load_ps(x_packed + k + 16);
+        const __m256 xo1 = _mm256_load_ps(x_packed + k + 24);
+        const int kb = k >> 1;
+        const int g = k >> 4;
+        if (kb + 192 < w_stride) {
+            _mm_prefetch(reinterpret_cast<const char*>(w0 + kb + 192), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(w1 + kb + 192), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(w2 + kb + 192), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(w3 + kb + 192), _MM_HINT_T0);
+        }
+
+#define STEP32_AVX2(WR, SR, ACC)                                                                   \
+    do {                                                                                           \
+        __m128i raw128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>((WR) + kb));             \
+        __m128i hi_shift = _mm_srli_epi16(raw128, 4);                                              \
+        __m256i nib = _mm256_and_si256(_mm256_set_m128i(hi_shift, raw128), mask0f);                \
+        __m256i wi8 = _mm256_shuffle_epi8(lut_i8, nib);                                            \
+        __m128i w_lo = _mm256_castsi256_si128(wi8);                                                \
+        __m128i w_hi = _mm256_extracti128_si256(wi8, 1);                                           \
+        __m256 we0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w_lo));                               \
+        __m256 wo0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w_hi));                               \
+        __m256 p0 = _mm256_fmadd_ps(wo0, xo0, _mm256_mul_ps(we0, xe0));                            \
+        (ACC) = _mm256_fmadd_ps(p0, _mm256_broadcast_ss(&E4M3_HALF_F32[(SR)[g + 0]]), (ACC));      \
+        __m256 we1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w_lo, 8)));            \
+        __m256 wo1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w_hi, 8)));            \
+        __m256 p1 = _mm256_fmadd_ps(wo1, xo1, _mm256_mul_ps(we1, xe1));                            \
+        (ACC) = _mm256_fmadd_ps(p1, _mm256_broadcast_ss(&E4M3_HALF_F32[(SR)[g + 1]]), (ACC));      \
+    } while (0)
+
+        STEP32_AVX2(w0, s0, acc0);
+        STEP32_AVX2(w1, s1, acc1);
+        STEP32_AVX2(w2, s2, acc2);
+        STEP32_AVX2(w3, s3, acc3);
+#undef STEP32_AVX2
+    }
+    out4[0] = hsum256_ps(acc0);
+    out4[1] = hsum256_ps(acc1);
+    out4[2] = hsum256_ps(acc2);
+    out4[3] = hsum256_ps(acc3);
+}
+
 struct SpinBarrier {
     alignas(64) std::atomic<int> arrived{0};
     alignas(64) std::atomic<uint32_t> generation{0};
@@ -295,6 +401,7 @@ struct CpuMoePool {
     CpuMoeLayerDesc* layers;
     uint32_t num_layers;
     int num_threads;
+    bool use_avx512 = false;
     int cpus[MAX_THREADS];
     pthread_t threads[MAX_THREADS];
     WorkerArg args[MAX_THREADS];
@@ -317,9 +424,11 @@ struct CpuMoePool {
     int32_t job_ids[MAX_TOPK] = {};
     float job_weights[MAX_TOPK] = {};
 
-    // Packed activations (4 KiB for H=2048; 16 KiB max for 16 experts * 512 inter)
+    // Packed activations: BF16 for AVX-512 BF16 path, FP32 even/odd for AVX2+FMA path.
     alignas(64) uint16_t x_packed[MAX_HIDDEN];
     alignas(64) uint16_t mid_packed[MAX_TOPK][MAX_INTER];
+    alignas(64) float x_f32[MAX_HIDDEN];
+    alignas(64) float mid_f32[MAX_TOPK][MAX_INTER];
 };
 
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16,fma")))
@@ -440,6 +549,128 @@ static void execute_job_slice(CpuMoePool* pool, int tid, uint32_t& mid_gen, uint
     pool->done_barrier.wait(nthreads, done_gen);
 }
 
+__attribute__((target("avx2,fma")))
+static void execute_job_slice_avx2(CpuMoePool* pool, int tid, uint32_t& mid_gen,
+                                   uint32_t& done_gen) {
+    const uint32_t layer_idx = pool->job_layer;
+    const int num_slots = static_cast<int>(pool->job_num_slots);
+    const int inter = static_cast<int>(pool->job_inter);
+    const int hidden = static_cast<int>(pool->job_hidden);
+    const int nthreads = pool->num_threads;
+
+    if (layer_idx >= pool->num_layers || pool->layers[layer_idx].gate_w == nullptr ||
+        num_slots <= 0 || num_slots > MAX_TOPK || inter <= 0 || inter > MAX_INTER ||
+        hidden <= 0 || hidden > MAX_HIDDEN || (inter & 63) != 0 || (hidden & 63) != 0) {
+        pool->mid_barrier.wait(nthreads, mid_gen);
+        pool->done_barrier.wait(nthreads, done_gen);
+        return;
+    }
+
+    const CpuMoeLayerDesc& L = pool->layers[layer_idx];
+    const size_t gu_w_expert = static_cast<size_t>(inter) * static_cast<size_t>(hidden >> 1);
+    const size_t gu_s_expert = static_cast<size_t>(inter) * static_cast<size_t>(hidden >> 4);
+    const size_t dn_w_expert = static_cast<size_t>(hidden) * static_cast<size_t>(inter >> 1);
+    const size_t dn_s_expert = static_cast<size_t>(hidden) * static_cast<size_t>(inter >> 4);
+
+    const __m256i lut_i8 =
+        _mm256_load_si256(reinterpret_cast<const __m256i*>(E2M1_X2_I8_32));
+
+    // Phase 1: Gate + Up + exact BF16-rounded SwiGLU, writing directly into `mid_f32[slot]`
+    // in per-16-group even/odd layout so zero repack pass or second barrier is needed.
+    const int inter4 = inter >> 2;
+    const int total_gu4 = num_slots * inter4;
+    const int gu_start = (total_gu4 * tid) / nthreads;
+    const int gu_end = (total_gu4 * (tid + 1)) / nthreads;
+
+    for (int c = gu_start; c < gu_end; ++c) {
+        const int slot = c / inter4;
+        const int i = (c - slot * inter4) << 2;
+        const int e = pool->job_ids[slot];
+        const size_t w_off = static_cast<size_t>(e) * gu_w_expert +
+                             static_cast<size_t>(i) * static_cast<size_t>(hidden >> 1);
+        const size_t s_off = static_cast<size_t>(e) * gu_s_expert +
+                             static_cast<size_t>(i) * static_cast<size_t>(hidden >> 4);
+
+        float g_vals[4], u_vals[4];
+        dot_nvfp4_avx2_4rows(L.gate_w + w_off, L.gate_s + s_off, pool->x_f32, hidden, lut_i8,
+                             g_vals);
+        dot_nvfp4_avx2_4rows(L.up_w + w_off, L.up_s + s_off, pool->x_f32, hidden, lut_i8, u_vals);
+
+        const float g_s2 = L.gate_s2[e];
+        const float u_s2 = L.up_s2[e];
+
+        const int grp_base = i & ~15;
+        const int j = (i & 15) >> 1;
+        float* dst = pool->mid_f32[slot];
+
+        auto swiglu_bf16_f32 = [](float gv, float uv) -> float {
+            float gb = bf16_to_f32(f32_to_bf16(gv));
+            float ub = bf16_to_f32(f32_to_bf16(uv));
+            float act = (gb / (1.0f + expf(-gb))) * ub;
+            return bf16_to_f32(f32_to_bf16(act));
+        };
+
+        dst[grp_base + j] = swiglu_bf16_f32(g_vals[0] * g_s2, u_vals[0] * u_s2);
+        dst[grp_base + 8 + j] = swiglu_bf16_f32(g_vals[1] * g_s2, u_vals[1] * u_s2);
+        dst[grp_base + j + 1] = swiglu_bf16_f32(g_vals[2] * g_s2, u_vals[2] * u_s2);
+        dst[grp_base + 8 + j + 1] = swiglu_bf16_f32(g_vals[3] * g_s2, u_vals[3] * u_s2);
+    }
+
+    pool->mid_barrier.wait(nthreads, mid_gen);
+
+    // Phase 2: Down projection + exact per-expert BF16 rounding + router-weighted sum.
+    const int hidden4 = hidden >> 2;
+    const int h4_start = (hidden4 * tid) / nthreads;
+    const int h4_end = (hidden4 * (tid + 1)) / nthreads;
+    const int h_start = h4_start << 2;
+    const int h_count = (h4_end - h4_start) << 2;
+
+    if (h_count > 0) {
+        alignas(64) float local_acc[MAX_HIDDEN];
+        memset(local_acc, 0, static_cast<size_t>(h_count) * sizeof(float));
+
+        for (int slot = 0; slot < num_slots; ++slot) {
+            const int e = pool->job_ids[slot];
+            const float rw = pool->job_weights[slot];
+            const float d_s2 = L.down_s2[e];
+            const uint8_t* dw_e = L.down_w + static_cast<size_t>(e) * dn_w_expert;
+            const uint8_t* ds_e = L.down_s + static_cast<size_t>(e) * dn_s_expert;
+            const float* mp = pool->mid_f32[slot];
+
+            for (int lh = 0; lh < h_count; lh += 4) {
+                const int h = h_start + lh;
+                float vals[4];
+                dot_nvfp4_avx2_4rows(
+                    dw_e + static_cast<size_t>(h) * static_cast<size_t>(inter >> 1),
+                    ds_e + static_cast<size_t>(h) * static_cast<size_t>(inter >> 4), mp, inter,
+                    lut_i8, vals);
+                local_acc[lh + 0] =
+                    fmaf(bf16_to_f32(f32_to_bf16(vals[0] * d_s2)), rw, local_acc[lh + 0]);
+                local_acc[lh + 1] =
+                    fmaf(bf16_to_f32(f32_to_bf16(vals[1] * d_s2)), rw, local_acc[lh + 1]);
+                local_acc[lh + 2] =
+                    fmaf(bf16_to_f32(f32_to_bf16(vals[2] * d_s2)), rw, local_acc[lh + 2]);
+                local_acc[lh + 3] =
+                    fmaf(bf16_to_f32(f32_to_bf16(vals[3] * d_s2)), rw, local_acc[lh + 3]);
+            }
+        }
+
+        memcpy(pool->doorbell->out_f32 + h_start, local_acc,
+               static_cast<size_t>(h_count) * sizeof(float));
+    }
+
+    pool->done_barrier.wait(nthreads, done_gen);
+}
+
+static inline void execute_job_dispatch(CpuMoePool* pool, int tid, uint32_t& mid_gen,
+                                        uint32_t& done_gen) {
+    if (pool->use_avx512) {
+        execute_job_slice(pool, tid, mid_gen, done_gen);
+    } else {
+        execute_job_slice_avx2(pool, tid, mid_gen, done_gen);
+    }
+}
+
 static void* worker_main(void* raw_arg) {
     auto* wa = static_cast<WorkerArg*>(raw_arg);
     CpuMoePool* pool = wa->pool;
@@ -488,7 +719,12 @@ static void* worker_main(void* raw_arg) {
                 pool->job_weights[s] = db->topk_weights[s];
             }
             if (pool->job_hidden <= MAX_HIDDEN && (pool->job_hidden & 63) == 0) {
-                pack_x_for_vpshufb(db->x_bf16, pool->x_packed, static_cast<int>(pool->job_hidden));
+                if (pool->use_avx512) {
+                    pack_x_for_vpshufb(db->x_bf16, pool->x_packed,
+                                       static_cast<int>(pool->job_hidden));
+                } else {
+                    pack_x_for_avx2(db->x_bf16, pool->x_f32, static_cast<int>(pool->job_hidden));
+                }
             }
 
             // Wake workers
@@ -503,7 +739,7 @@ static void* worker_main(void* raw_arg) {
                 pool->work_epoch.store(epoch, std::memory_order_release);
             }
 
-            execute_job_slice(pool, 0, mid_gen, done_gen);
+            execute_job_dispatch(pool, 0, mid_gen, done_gen);
 
             // Publish completion to GPU across PCIe!
             __atomic_store_n(&db->done_seq, seq, __ATOMIC_RELEASE);
@@ -535,30 +771,60 @@ static void* worker_main(void* raw_arg) {
                 return nullptr;
             }
             local_epoch = pool->work_epoch.load(std::memory_order_acquire);
-            execute_job_slice(pool, tid, mid_gen, done_gen);
+            execute_job_dispatch(pool, tid, mid_gen, done_gen);
         }
     }
     return nullptr;
+}
+
+static int resolve_cpu_moe_isa() {
+    __builtin_cpu_init();
+    const bool has_avx512 =
+        __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bf16") &&
+        __builtin_cpu_supports("fma");
+    const bool has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+
+    const char* override_isa = getenv("SIPHON_CPU_MOE_ISA");
+    if (override_isa != nullptr && override_isa[0] != '\0') {
+        if (strcmp(override_isa, "avx2") == 0 || strcmp(override_isa, "avx2-fma") == 0) {
+            return has_avx2 ? CPU_MOE_ISA_AVX2_FMA : CPU_MOE_ISA_NONE;
+        }
+        if (strcmp(override_isa, "avx512") == 0 || strcmp(override_isa, "avx512-bf16") == 0) {
+            return has_avx512 ? CPU_MOE_ISA_AVX512_BF16 : CPU_MOE_ISA_NONE;
+        }
+    }
+    if (has_avx512) return CPU_MOE_ISA_AVX512_BF16;
+    if (has_avx2) return CPU_MOE_ISA_AVX2_FMA;
+    return CPU_MOE_ISA_NONE;
 }
 
 }  // namespace
 
 extern "C" {
 
-int siphon_cpu_moe_supported() {
-    __builtin_cpu_init();
-    return (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-            __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bf16") &&
-            __builtin_cpu_supports("fma"))
-               ? 1
-               : 0;
+int siphon_cpu_moe_supported() { return resolve_cpu_moe_isa(); }
+
+const char* siphon_cpu_moe_isa_name(const void* handle) {
+    if (handle != nullptr) {
+        return static_cast<const CpuMoePool*>(handle)->use_avx512 ? "avx512-bf16" : "avx2-fma";
+    }
+    switch (resolve_cpu_moe_isa()) {
+        case CPU_MOE_ISA_AVX512_BF16:
+            return "avx512-bf16";
+        case CPU_MOE_ISA_AVX2_FMA:
+            return "avx2-fma";
+        default:
+            return "none";
+    }
 }
 
 size_t siphon_cpu_moe_doorbell_bytes() { return sizeof(CpuMoeDoorbell); }
 
 void* siphon_cpu_moe_create(void* doorbell_ptr, const CpuMoeLayerDesc* layers, uint32_t num_layers,
                             int requested_threads) {
-    if (!siphon_cpu_moe_supported() || doorbell_ptr == nullptr || layers == nullptr ||
+    const int isa = resolve_cpu_moe_isa();
+    if (isa == CPU_MOE_ISA_NONE || doorbell_ptr == nullptr || layers == nullptr ||
         num_layers == 0) {
         return nullptr;
     }
@@ -576,8 +842,8 @@ void* siphon_cpu_moe_create(void* doorbell_ptr, const CpuMoeLayerDesc* layers, u
     }
     if (nthreads <= 0) {
         // Leave 2 physical cores free for the CUDA driver, main thread, and OS interrupts so
-        // spin barriers never stall on OS preemption (empirical sweet spot on 16c 9950X3D: 14t
-        // saturates dual-channel DDR5 + CCD0 3D V-Cache with zero preemption jitter).
+        // spin barriers never stall on OS preemption (empirical sweet spot on 16c 9950X3D/5950X:
+        // 14t saturates dual-channel DDR4/DDR5 with zero preemption jitter).
         int def_t = (n_primary > 4) ? (n_primary - 2) : n_primary;
         nthreads = (def_t < 14) ? def_t : 14;
     }
@@ -593,6 +859,7 @@ void* siphon_cpu_moe_create(void* doorbell_ptr, const CpuMoeLayerDesc* layers, u
     pool->doorbell = static_cast<CpuMoeDoorbell*>(doorbell_ptr);
     pool->num_layers = num_layers;
     pool->num_threads = nthreads;
+    pool->use_avx512 = (isa == CPU_MOE_ISA_AVX512_BF16);
     pool->layers = static_cast<CpuMoeLayerDesc*>(malloc(sizeof(CpuMoeLayerDesc) * num_layers));
     if (pool->layers == nullptr) {
         pool->~CpuMoePool();

@@ -122,7 +122,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         _ => siphon_cuda::qwen4::Qwen4PleResidency::Auto,
     };
     let offload_mode = match options.offload_experts_mode.as_str() {
-        "cpu-avx512" => siphon_cuda::qwen4::Qwen4OffloadMode::CpuAvx512,
+        "cpu-simd" | "cpu-avx512" => siphon_cuda::qwen4::Qwen4OffloadMode::CpuAvx512,
         _ => siphon_cuda::qwen4::Qwen4OffloadMode::GpuUva,
     };
     let mut weights = Qwen4Weights::load_with_offload_mode(

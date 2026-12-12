@@ -299,11 +299,11 @@ struct FormatOptions {
     /// (non-looped layers first, 0 = all experts on GPU).
     #[arg(long, value_name = "LAYERS", default_value_t = 0)]
     offload_experts: usize,
-    /// Execution strategy for offloaded Qwen 4 routed experts (`gpu-uva` or `cpu-avx512`).
+    /// Execution strategy for offloaded Qwen 4 routed experts (`gpu-uva`, `cpu-simd`, or `cpu-avx512` alias; auto-dispatches AVX-512 BF16 or AVX2+FMA).
     #[arg(long, value_name = "MODE", default_value = "gpu-uva",
-          value_parser = ["gpu-uva", "cpu-avx512"])]
+          value_parser = ["gpu-uva", "cpu-simd", "cpu-avx512"])]
     offload_experts_mode: String,
-    /// Shorthand for `--offload-experts-mode cpu-avx512`.
+    /// Shorthand for `--offload-experts-mode cpu-simd` (AVX-512 BF16 or AVX2+FMA).
     #[arg(long)]
     cpu_offload_experts: bool,
 }
@@ -918,6 +918,17 @@ mod tests {
             .unwrap_or_else(|error| panic!("--cpu-offload-experts serve flag rejected: {error}"));
         assert_eq!(cpu_args.engine.offload_experts, 8);
         assert_eq!(cpu_args.engine.offload_experts_mode, "cpu-avx512");
+
+        let simd_args = try_parse_from([
+            "model",
+            "--offload-experts",
+            "8",
+            "--offload-experts-mode",
+            "cpu-simd",
+        ])
+        .unwrap_or_else(|error| panic!("cpu-simd serve flag rejected: {error}"));
+        assert_eq!(simd_args.engine.offload_experts, 8);
+        assert_eq!(simd_args.engine.offload_experts_mode, "cpu-simd");
     }
 
     #[test]

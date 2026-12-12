@@ -230,9 +230,9 @@ pub enum Qwen4OffloadMode {
     /// Execute offloaded routed experts on GPU via direct UVA PCIe reads (default).
     #[default]
     GpuUva,
-    /// Execute offloaded `B=1` NVFP4 routed experts on host CPU via a persistent AVX-512 BF16
-    /// worker pool synchronized over a cacheable pinned doorbell (falls back to GPU UVA for
-    /// multi-row prefill/verify/batch or non-NVFP4 layers).
+    /// Execute offloaded `B=1` NVFP4 routed experts on host CPU via a persistent SIMD worker pool
+    /// (AVX-512 BF16 with AVX2 + FMA fallback) synchronized over a cacheable pinned doorbell
+    /// (falls back to GPU UVA for multi-row prefill/verify/batch or non-NVFP4 layers).
     CpuAvx512,
 }
 
@@ -242,7 +242,7 @@ impl Qwen4OffloadMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::GpuUva => "gpu-uva",
-            Self::CpuAvx512 => "cpu-avx512",
+            Self::CpuAvx512 => "cpu-simd",
         }
     }
 }

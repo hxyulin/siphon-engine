@@ -1,4 +1,5 @@
-//! Persistent CPU AVX-512 BF16 worker pool for host-offloaded Qwen 4 NVFP4 routed MoE experts.
+//! Persistent CPU SIMD worker pool (AVX-512 BF16 with AVX2 + FMA fallback) for host-offloaded
+//! Qwen 4 NVFP4 routed MoE experts.
 //!
 //! Synchronizes with the B=1 GPU decode CUDA graph via a cacheable pinned [`HostMapped`] doorbell
 //! struct (`st.release.sys` / `ld.acquire.sys`), running all (or a configurable split of) top-K
@@ -14,7 +15,7 @@ use crate::qwen4::weights::{Qwen4RoutedExperts, Qwen4Weights};
 
 #[cfg(has_cpu_moe_avx512)]
 mod ffi {
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void};
 
     #[repr(C)]
     pub(super) struct CpuMoeLayerDesc {
@@ -34,6 +35,7 @@ mod ffi {
 
     unsafe extern "C" {
         pub(super) fn siphon_cpu_moe_supported() -> i32;
+        pub(super) fn siphon_cpu_moe_isa_name(handle: *const c_void) -> *const c_char;
         pub(super) fn siphon_cpu_moe_doorbell_bytes() -> usize;
         pub(super) fn siphon_cpu_moe_create(
             doorbell_ptr: *mut c_void,
@@ -46,9 +48,10 @@ mod ffi {
     }
 }
 
-/// Returns `true` if this host supports the AVX-512 BF16 CPU MoE backend at runtime.
+/// Returns `true` if this host supports CPU SIMD MoE offloading (AVX-512 BF16 or AVX2 + FMA)
+/// at runtime.
 #[must_use]
-pub fn cpu_moe_avx512_supported() -> bool {
+pub fn cpu_moe_supported() -> bool {
     #[cfg(has_cpu_moe_avx512)]
     {
         // SAFETY: pure CPUID feature query with no preconditions.
@@ -57,6 +60,35 @@ pub fn cpu_moe_avx512_supported() -> bool {
     #[cfg(not(has_cpu_moe_avx512))]
     {
         false
+    }
+}
+
+/// Backward-compatible alias for [`cpu_moe_supported`] (returns `true` for AVX-512 BF16 or
+/// AVX2 + FMA).
+#[must_use]
+pub fn cpu_moe_avx512_supported() -> bool {
+    cpu_moe_supported()
+}
+
+/// Returns the active CPU SIMD ISA label (`"avx512-bf16"`, `"avx2-fma"`, or `"none"`).
+#[must_use]
+pub fn cpu_moe_isa_name() -> &'static str {
+    #[cfg(has_cpu_moe_avx512)]
+    {
+        // SAFETY: returns a static NUL-terminated ASCII string literal.
+        let ptr = unsafe { ffi::siphon_cpu_moe_isa_name(std::ptr::null()) };
+        if ptr.is_null() {
+            "none"
+        } else {
+            // SAFETY: pointer refers to a static string literal in `cpu_moe_avx512.cpp`.
+            unsafe { std::ffi::CStr::from_ptr(ptr) }
+                .to_str()
+                .unwrap_or("none")
+        }
+    }
+    #[cfg(not(has_cpu_moe_avx512))]
+    {
+        "none"
     }
 }
 
@@ -80,6 +112,7 @@ pub(crate) struct CpuMoeRuntime {
     layer_enabled: Vec<bool>,
     cpu_slots: usize,
     num_threads: usize,
+    isa: &'static str,
     #[cfg(has_cpu_moe_avx512)]
     handle: *mut std::ffi::c_void,
 }
@@ -97,6 +130,7 @@ impl std::fmt::Debug for CpuMoeRuntime {
             )
             .field("cpu_slots", &self.cpu_slots)
             .field("num_threads", &self.num_threads)
+            .field("isa", &self.isa)
             .finish_non_exhaustive()
     }
 }
@@ -125,8 +159,8 @@ impl CpuMoeRuntime {
         use anyhow::{Context, bail, ensure};
 
         ensure!(
-            cpu_moe_avx512_supported(),
-            "CPU AVX-512 BF16 MoE offload requested, but this host CPU lacks AVX-512 BF16 support"
+            cpu_moe_supported(),
+            "CPU SIMD MoE offload requested, but this host CPU lacks AVX-512 BF16 and AVX2 + FMA support"
         );
         let inter = config.moe_intermediate_size;
         let hidden = config.hidden_size;
@@ -137,7 +171,7 @@ impl CpuMoeRuntime {
                 && inter <= 2048
                 && hidden <= 4096
                 && top_k <= 16,
-            "unsupported Qwen4 MoE dimensions for CPU AVX-512 offload: hidden={hidden}, inter={inter}, top_k={top_k}"
+            "unsupported Qwen4 MoE dimensions for CPU SIMD offload: hidden={hidden}, inter={inter}, top_k={top_k}"
         );
 
         let mut layer_enabled = Vec::with_capacity(weights.layers.len());
@@ -245,11 +279,21 @@ impl CpuMoeRuntime {
             )
         };
         if handle.is_null() {
-            bail!("failed to create AVX-512 CPU MoE worker pool");
+            bail!("failed to create CPU SIMD MoE worker pool");
         }
         // SAFETY: `handle` is non-null and owned by us.
         let num_threads =
             usize::try_from(unsafe { ffi::siphon_cpu_moe_num_threads(handle) }).unwrap_or(1);
+        // SAFETY: returns a static NUL-terminated ASCII string literal for `handle`.
+        let isa_ptr = unsafe { ffi::siphon_cpu_moe_isa_name(handle) };
+        let isa = if isa_ptr.is_null() {
+            "unknown"
+        } else {
+            // SAFETY: pointer refers to a static string literal in `cpu_moe_avx512.cpp`.
+            unsafe { std::ffi::CStr::from_ptr(isa_ptr) }
+                .to_str()
+                .unwrap_or("unknown")
+        };
 
         Ok(Some(Self {
             stream: Arc::clone(stream),
@@ -259,6 +303,7 @@ impl CpuMoeRuntime {
             layer_enabled,
             cpu_slots,
             num_threads,
+            isa,
             handle,
         }))
     }
@@ -293,6 +338,12 @@ impl CpuMoeRuntime {
     #[must_use]
     pub(crate) const fn num_threads(&self) -> usize {
         self.num_threads
+    }
+
+    /// Active CPU SIMD backend label (`"avx512-bf16"` or `"avx2-fma"`).
+    #[must_use]
+    pub(crate) const fn isa(&self) -> &'static str {
+        self.isa
     }
 
     /// Device-accessible slice of the cacheable pinned doorbell struct.
