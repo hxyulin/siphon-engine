@@ -220,6 +220,31 @@ pub struct Qwen4Weights {
     pub lm_head: Qwen4DenseMatrix,
     /// Optional bundled 1-layer Multi-Token Prediction (MTP) drafter weights (`mtp.*`).
     pub mtp: Option<Qwen4MtpWeights>,
+    /// Execution strategy for host-offloaded routed MoE expert layers.
+    pub offload_mode: Qwen4OffloadMode,
+}
+
+/// Execution strategy for host-offloaded routed MoE experts (`--offload-experts N`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Qwen4OffloadMode {
+    /// Execute offloaded routed experts on GPU via direct UVA PCIe reads (default).
+    #[default]
+    GpuUva,
+    /// Execute offloaded `B=1` NVFP4 routed experts on host CPU via a persistent AVX-512 BF16
+    /// worker pool synchronized over a cacheable pinned doorbell (falls back to GPU UVA for
+    /// multi-row prefill/verify/batch or non-NVFP4 layers).
+    CpuAvx512,
+}
+
+impl Qwen4OffloadMode {
+    /// Short lowercase display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GpuUva => "gpu-uva",
+            Self::CpuAvx512 => "cpu-avx512",
+        }
+    }
 }
 
 /// Target precision for `lm_head` during streaming [`Qwen4Weights::load_with_options`].
@@ -889,6 +914,15 @@ impl<T> DeviceOrHost<T> {
         matches!(self, Self::Device(_))
     }
 
+    /// Raw read-only host pointer if resident in mapped host RAM (`None` when in GPU VRAM).
+    #[must_use]
+    pub const fn host_ptr(&self) -> Option<*const T> {
+        match self {
+            Self::Device(_) => None,
+            Self::Host(h) => Some(h.host_ptr()),
+        }
+    }
+
     /// Extracts the underlying GPU [`CudaSlice`], returning an error if this buffer is host-mapped.
     fn into_device(self) -> anyhow::Result<CudaSlice<T>> {
         match self {
@@ -1552,6 +1586,10 @@ impl Loader<'_> {
         Ok(DeviceOrHost::Host(mapped))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stacks per-expert NVFP4 weights, scales, and residency flags in one pass"
+    )]
     fn stack_nvfp4_proj(
         &self,
         mlp_prefix: &str,
@@ -1560,6 +1598,7 @@ impl Loader<'_> {
         rows: usize,
         cols: usize,
         offload: bool,
+        cacheable_host: bool,
     ) -> anyhow::Result<(DeviceOrHost<u8>, DeviceOrHost<u8>, CudaSlice<f32>)> {
         let w_bytes_each = rows * (cols / 2);
         let s_bytes_each = rows * (cols / 16);
@@ -1589,10 +1628,13 @@ impl Loader<'_> {
         }
 
         let w_buf = if offload {
-            DeviceOrHost::Host(
+            let mapped = if cacheable_host {
+                HostMapped::new_cacheable(self.stream, &all_w)
+            } else {
                 HostMapped::new(self.stream, &all_w)
-                    .with_context(|| format!("offloading {mlp_prefix}.{proj}.weight"))?,
-            )
+            }
+            .with_context(|| format!("offloading {mlp_prefix}.{proj}.weight"))?;
+            DeviceOrHost::Host(mapped)
         } else {
             DeviceOrHost::Device(
                 self.stream
@@ -1601,10 +1643,13 @@ impl Loader<'_> {
             )
         };
         let s_buf = if offload {
-            DeviceOrHost::Host(
+            let mapped = if cacheable_host {
+                HostMapped::new_cacheable(self.stream, &all_s)
+            } else {
                 HostMapped::new(self.stream, &all_s)
-                    .with_context(|| format!("offloading {mlp_prefix}.{proj}.weight_scale"))?,
-            )
+            }
+            .with_context(|| format!("offloading {mlp_prefix}.{proj}.weight_scale"))?;
+            DeviceOrHost::Host(mapped)
         } else {
             DeviceOrHost::Device(
                 self.stream
@@ -1680,6 +1725,7 @@ impl Loader<'_> {
         inter: usize,
         h: usize,
         offload: bool,
+        cacheable_host: bool,
     ) -> anyhow::Result<Qwen4RoutedExperts> {
         if self
             .checkpoint
@@ -1722,9 +1768,9 @@ impl Loader<'_> {
             .is_some()
         {
             let (gate_w, gate_s, gate_s2) =
-                self.stack_nvfp4_proj(prefix, "gate_proj", ne, inter, h, offload)?;
+                self.stack_nvfp4_proj(prefix, "gate_proj", ne, inter, h, offload, cacheable_host)?;
             let (up_w, up_s, up_s2) =
-                self.stack_nvfp4_proj(prefix, "up_proj", ne, inter, h, offload)?;
+                self.stack_nvfp4_proj(prefix, "up_proj", ne, inter, h, offload, cacheable_host)?;
             if self
                 .checkpoint
                 .get(&format!("{prefix}.experts.0.down_proj.weight_scale_inv"))
@@ -1743,8 +1789,15 @@ impl Loader<'_> {
                     down_s,
                 })
             } else {
-                let (down_w, down_s, down_s2) =
-                    self.stack_nvfp4_proj(prefix, "down_proj", ne, h, inter, offload)?;
+                let (down_w, down_s, down_s2) = self.stack_nvfp4_proj(
+                    prefix,
+                    "down_proj",
+                    ne,
+                    h,
+                    inter,
+                    offload,
+                    cacheable_host,
+                )?;
                 Ok(Qwen4RoutedExperts::Nvfp4 {
                     gate_w,
                     gate_s,
@@ -1767,6 +1820,7 @@ impl Loader<'_> {
         prefix: &str,
         cfg: &Qwen4Config,
         offload_routed: bool,
+        cacheable_host: bool,
     ) -> anyhow::Result<Qwen4MoeWeights> {
         let h = cfg.hidden_size;
         let inter = cfg.moe_intermediate_size;
@@ -1800,7 +1854,8 @@ impl Loader<'_> {
         );
         let shared_expert_gate =
             self.bf16(&format!("{prefix}.shared_expert_gate.weight"), &[1, h])?;
-        let routed = self.load_routed_experts(prefix, ne, inter, h, offload_routed)?;
+        let routed =
+            self.load_routed_experts(prefix, ne, inter, h, offload_routed, cacheable_host)?;
 
         Ok(Qwen4MoeWeights {
             gate,
@@ -2278,9 +2333,50 @@ impl Qwen4Weights {
         ple_residency: Qwen4PleResidency,
         offload_experts: usize,
     ) -> anyhow::Result<Self> {
+        Self::load_with_offload_mode(
+            checkpoint,
+            config,
+            stream,
+            ops,
+            dense_precision,
+            lm_head_precision,
+            ple_residency,
+            offload_experts,
+            Qwen4OffloadMode::GpuUva,
+        )
+    }
+
+    /// Loads a Qwen 4 MoE checkpoint with explicit PLE residency, routed-expert offload count,
+    /// and offloaded-expert execution mode ([`Qwen4OffloadMode::GpuUva`] or
+    /// [`Qwen4OffloadMode::CpuAvx512`]).
+    ///
+    /// When `offload_mode` is [`Qwen4OffloadMode::CpuAvx512`], offloaded NVFP4 expert weights are
+    /// placed in CPU-cacheable `HostMapped` RAM (`CU_MEMHOSTALLOC_DEVICEMAP` without
+    /// `WRITECOMBINED`) so both host AVX-512 kernels and GPU UVA fallback paths run at full speed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any required tensor is missing, has an unexpected shape/dtype,
+    /// quantization is requested without `ops`, or GPU upload/quantization fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "configures checkpoint, precision, PLE residency, and expert offload mode in one streaming pass"
+    )]
+    pub fn load_with_offload_mode(
+        checkpoint: &Checkpoint,
+        config: &Qwen4Config,
+        stream: &Arc<CudaStream>,
+        ops: Option<&Qwen4Ops>,
+        dense_precision: Qwen4DensePrecision,
+        lm_head_precision: Qwen4LmHeadPrecision,
+        ple_residency: Qwen4PleResidency,
+        offload_experts: usize,
+        offload_mode: Qwen4OffloadMode,
+    ) -> anyhow::Result<Self> {
         let use_mmap_ple = ple_residency.use_mmap();
         let offload_count = offload_experts.min(config.num_hidden_layers);
         let first_offload_layer = config.num_hidden_layers - offload_count;
+        let cacheable_host = offload_mode == Qwen4OffloadMode::CpuAvx512;
         let quantize_dense = dense_precision != Qwen4DensePrecision::Bf16;
         let needs_ops = quantize_dense || lm_head_precision != Qwen4LmHeadPrecision::Bf16;
         if needs_ops {
@@ -2344,7 +2440,8 @@ impl Qwen4Weights {
             };
             let mlp_hc = loader.load_hc(&format!("{p}.mlp_hyper_connection"), config, true)?;
             let offload_routed = l >= first_offload_layer;
-            let moe = loader.load_moe(&format!("{p}.mlp"), config, offload_routed)?;
+            let moe =
+                loader.load_moe(&format!("{p}.mlp"), config, offload_routed, cacheable_host)?;
             let mut lw = Qwen4LayerWeights {
                 ple,
                 attn_hc,
@@ -2378,6 +2475,7 @@ impl Qwen4Weights {
             final_hc,
             lm_head,
             mtp: None,
+            offload_mode,
         })
     }
 

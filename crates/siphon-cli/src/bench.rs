@@ -39,6 +39,13 @@ struct Args {
     /// Offload this many tail decoder layers' routed MoE experts to pinned host RAM (0 = all GPU).
     #[arg(long, value_name = "LAYERS", default_value_t = 0)]
     offload_experts: usize,
+    /// Execution strategy for offloaded routed MoE experts (`gpu-uva` or `cpu-avx512`).
+    #[arg(long, value_name = "MODE", default_value = "gpu-uva",
+          value_parser = ["gpu-uva", "cpu-avx512"])]
+    offload_experts_mode: String,
+    /// Shorthand for `--offload-experts-mode cpu-avx512`.
+    #[arg(long)]
+    cpu_offload_experts: bool,
     /// Back QSA KV and compressed indexer caches with shared CUDA VMM GPU/host page pools.
     #[arg(long)]
     pooled: bool,
@@ -186,7 +193,7 @@ mod cuda {
             DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, MAX_QWEN4_BATCH_VERIFY,
             MAX_QWEN4_VERIFY, Qwen4Abliteration, Qwen4DensePrecision, Qwen4Dflash2Weights,
             Qwen4GdnStateMode, Qwen4KvMode, Qwen4KvPools, Qwen4LmHeadPrecision, Qwen4Model,
-            Qwen4PleResidency, Qwen4Weights,
+            Qwen4OffloadMode, Qwen4PleResidency, Qwen4Weights,
         },
         vmm::{PagePool, granularity as vmm_granularity, host_granularity as vmm_host_granularity},
     };
@@ -252,6 +259,12 @@ mod cuda {
             "pinned" => Qwen4PleResidency::Pinned,
             "mmap" => Qwen4PleResidency::Mmap,
             _ => Qwen4PleResidency::Auto,
+        };
+        let offload_mode = if args.cpu_offload_experts || args.offload_experts_mode == "cpu-avx512"
+        {
+            Qwen4OffloadMode::CpuAvx512
+        } else {
+            Qwen4OffloadMode::GpuUva
         };
         let gdn_state_mode = match args.gdn_state.as_str() {
             "f32" => Qwen4GdnStateMode::F32,
@@ -335,7 +348,7 @@ mod cuda {
             Qwen4DensePrecision::Nvfp4 => "+nvfp4-dense",
             Qwen4DensePrecision::Nvfp4All => "+nvfp4-dense-all",
         };
-        let mut weights = Qwen4Weights::load_with_residency(
+        let mut weights = Qwen4Weights::load_with_offload_mode(
             &checkpoint,
             &config,
             gpu.stream(),
@@ -344,6 +357,7 @@ mod cuda {
             lm_head_precision,
             ple_residency,
             args.offload_experts,
+            offload_mode,
         )?;
         let mut dflash_weights = if let Some(dir) = &dflash_dir {
             Some(Qwen4Dflash2Weights::load(dir, &config, gpu.stream())?)
@@ -417,7 +431,7 @@ mod cuda {
             .unwrap_or("none");
         let offload_tag = match weights.offloaded_expert_layers() {
             0 => String::new(),
-            n => format!("+offload-{n}L"),
+            n => format!("+offload-{n}L({})", offload_mode.label()),
         };
         let mem = gpu.memory()?;
         eprintln!(
@@ -527,8 +541,12 @@ mod cuda {
             eprintln!("attached abliteration edit: {active} layers, scale={sc:.3} ({kb:.1} KiB)");
         }
         let mem2 = gpu.memory()?;
+        let cpu_tag = match model.cpu_offload_info() {
+            Some((threads, slots)) => format!(", cpu-moe={threads}t/{slots}exp"),
+            None => String::new(),
+        };
         eprintln!(
-            "allocated model state (cap={capacity}, kv={}, gdn={}) | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
+            "allocated model state (cap={capacity}, kv={}, gdn={}{cpu_tag}) | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
             kv_mode.label(),
             gdn_state_mode.label(),
             mem2.free as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -1226,5 +1244,22 @@ mod tests {
         assert_eq!(args.kv, "nvfp4-host");
         assert_eq!(args.ple, "mmap");
         assert_eq!(args.offload_experts, 12);
+        assert_eq!(args.offload_experts_mode, "gpu-uva");
+        assert!(!args.cpu_offload_experts);
+
+        let mut cmd2 = command();
+        let matches2 = cmd2
+            .try_get_matches_from_mut([
+                "bench",
+                "model-dir",
+                "--offload-experts",
+                "8",
+                "--offload-experts-mode",
+                "cpu-avx512",
+            ])
+            .unwrap_or_else(|e| panic!("cpu-avx512 bench flags rejected: {e}"));
+        let args2 = Args::from_arg_matches(&matches2).expect("Args::from_arg_matches");
+        assert_eq!(args2.offload_experts, 8);
+        assert_eq!(args2.offload_experts_mode, "cpu-avx512");
     }
 }

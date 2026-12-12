@@ -421,6 +421,8 @@ pub struct Options {
     pub mxfp8_experts: siphon::Mxfp8ExpertFormat,
     /// Number of decoder layers whose MoE expert weights are offloaded to mapped host RAM.
     pub offload_experts: usize,
+    /// Execution strategy for offloaded Qwen 4 routed experts (`gpu-uva` or `cpu-avx512`).
+    pub offload_experts_mode: String,
     /// Qwen 4 PLE n-gram table residency (`auto`, `pinned`, or `mmap`).
     pub ple_residency: String,
     /// Whether every request decodes greedily, whatever it asks.
@@ -505,6 +507,7 @@ impl Options {
             nvfp4_scales: siphon::Nvfp4ScaleFormat::default(),
             mxfp8_experts: siphon::Mxfp8ExpertFormat::default(),
             offload_experts: 0,
+            offload_experts_mode: "gpu-uva".to_owned(),
             ple_residency: "auto".to_owned(),
             greedy: false,
             decode_floor: 20.0,

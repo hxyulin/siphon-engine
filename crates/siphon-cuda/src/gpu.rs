@@ -214,7 +214,15 @@ pub struct HostMapped<T> {
     /// in `drop`, before the host memory goes.
     device: ManuallyDrop<CudaSlice<T>>,
     host: PinnedHostSlice<T>,
+    host_ptr: *mut T,
 }
+
+// SAFETY: `PinnedHostSlice<T>` owns the page-locked allocation and is `Send`; `host_ptr`
+// points into that allocation for the lifetime of `HostMapped<T>`.
+unsafe impl<T: Send> Send for HostMapped<T> {}
+// SAFETY: shared references only expose read-only host pointers / device slices unless
+// explicitly synchronized by the caller (e.g. via system-scope atomics in `CpuMoeRuntime`).
+unsafe impl<T: Sync> Sync for HostMapped<T> {}
 
 impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
     /// Copies `values` into new page-locked, write-combined host memory mapped into the
@@ -224,25 +232,38 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
     ///
     /// Returns an error if the host allocation or the CUDA address mapping fails.
     pub fn new(stream: &Arc<CudaStream>, values: &[T]) -> anyhow::Result<Self> {
+        Self::new_with_flags(
+            stream,
+            values,
+            sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_WRITECOMBINED,
+        )
+    }
+
+    /// Copies `values` into new page-locked, **CPU-cacheable** (write-back) host memory mapped
+    /// into the device's address space. Use when both CPU AVX-512 kernels (which require L1/L2/L3
+    /// caching) and GPU UVA kernels read the buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the host allocation or the CUDA address mapping fails.
+    pub fn new_cacheable(stream: &Arc<CudaStream>, values: &[T]) -> anyhow::Result<Self> {
+        Self::new_with_flags(stream, values, sys::CU_MEMHOSTALLOC_DEVICEMAP)
+    }
+
+    fn new_with_flags(stream: &Arc<CudaStream>, values: &[T], flags: u32) -> anyhow::Result<Self> {
         let ctx = stream.context();
         // SAFETY: every element is written below before any kernel reads it.
-        let mut host = unsafe {
-            ctx.alloc_pinned_with_flags::<T>(
-                values.len(),
-                sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_WRITECOMBINED,
-            )
+        let mut host = unsafe { ctx.alloc_pinned_with_flags::<T>(values.len().max(1), flags) }
+            .context("allocating mapped host memory")?;
+        if !values.is_empty() {
+            host.as_mut_slice()?[..values.len()].copy_from_slice(values);
         }
-        .context("allocating mapped host memory")?;
-        host.as_mut_slice()?.copy_from_slice(values);
+        let host_ptr = host.as_mut_ptr()?;
         let mut address: sys::CUdeviceptr = 0;
         // SAFETY: `host` was allocated with CU_MEMHOSTALLOC_DEVICEMAP in this context, which
         // is bound to the thread, and `address` is where the call writes its device address.
         unsafe {
-            sys::cuMemHostGetDevicePointer_v2(
-                &raw mut address,
-                host.as_mut_ptr()?.cast::<c_void>(),
-                0,
-            )
+            sys::cuMemHostGetDevicePointer_v2(&raw mut address, host_ptr.cast::<c_void>(), 0)
         }
         .result()
         .context("mapping host memory")?;
@@ -252,6 +273,7 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
         Ok(Self {
             device: ManuallyDrop::new(device),
             host,
+            host_ptr,
         })
     }
 
@@ -279,14 +301,11 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
         if len > 0 {
             init(&mut host.as_mut_slice()?[..len])?;
         }
+        let host_ptr = host.as_mut_ptr()?;
         let mut address: sys::CUdeviceptr = 0;
         // SAFETY: `host` was allocated with CU_MEMHOSTALLOC_DEVICEMAP in this context.
         unsafe {
-            sys::cuMemHostGetDevicePointer_v2(
-                &raw mut address,
-                host.as_mut_ptr()?.cast::<c_void>(),
-                0,
-            )
+            sys::cuMemHostGetDevicePointer_v2(&raw mut address, host_ptr.cast::<c_void>(), 0)
         }
         .result()
         .context("mapping host memory")?;
@@ -295,6 +314,7 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
         Ok(Self {
             device: ManuallyDrop::new(device),
             host,
+            host_ptr,
         })
     }
 
@@ -310,21 +330,17 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
         let mut host =
             unsafe { ctx.alloc_pinned_with_flags::<T>(len.max(1), sys::CU_MEMHOSTALLOC_DEVICEMAP) }
                 .context("allocating zeroed mapped host memory")?;
+        let host_ptr = host.as_mut_ptr()?;
         if len > 0 {
-            let ptr = host.as_mut_ptr()?;
             // SAFETY: `T: ValidAsZeroBits` and `host` owns at least `len` elements of `T`.
             unsafe {
-                ptr::write_bytes(ptr, 0, len);
+                ptr::write_bytes(host_ptr, 0, len);
             }
         }
         let mut address: sys::CUdeviceptr = 0;
         // SAFETY: `host` was allocated with CU_MEMHOSTALLOC_DEVICEMAP in this context.
         unsafe {
-            sys::cuMemHostGetDevicePointer_v2(
-                &raw mut address,
-                host.as_mut_ptr()?.cast::<c_void>(),
-                0,
-            )
+            sys::cuMemHostGetDevicePointer_v2(&raw mut address, host_ptr.cast::<c_void>(), 0)
         }
         .result()
         .context("mapping host memory")?;
@@ -333,6 +349,7 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
         Ok(Self {
             device: ManuallyDrop::new(device),
             host,
+            host_ptr,
         })
     }
 
@@ -356,6 +373,7 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
             )
         }
         .context("allocating mapped host memory")?;
+        let host_ptr = host.as_mut_ptr()?;
         if len > 0 {
             ctx.bind_to_thread()?;
             let (dptr, _guard) = src.device_ptr(stream);
@@ -363,7 +381,7 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
             // SAFETY: `host` holds `len` elements of `T` and `dptr` holds `len` elements.
             unsafe {
                 sys::cuMemcpyDtoHAsync_v2(
-                    host.as_mut_ptr()?.cast::<c_void>(),
+                    host_ptr.cast::<c_void>(),
                     dptr,
                     bytes,
                     stream.cu_stream(),
@@ -377,11 +395,7 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
         // SAFETY: `host` was allocated with CU_MEMHOSTALLOC_DEVICEMAP in this context, which
         // is bound to the thread, and `address` is where the call writes its device address.
         unsafe {
-            sys::cuMemHostGetDevicePointer_v2(
-                &raw mut address,
-                host.as_mut_ptr()?.cast::<c_void>(),
-                0,
-            )
+            sys::cuMemHostGetDevicePointer_v2(&raw mut address, host_ptr.cast::<c_void>(), 0)
         }
         .result()
         .context("mapping host memory")?;
@@ -390,6 +404,7 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
         Ok(Self {
             device: ManuallyDrop::new(device),
             host,
+            host_ptr,
         })
     }
 }
@@ -452,6 +467,18 @@ impl<T> HostMapped<T> {
         self.host
             .as_mut_slice()
             .context("borrowing mapped host memory mutably")
+    }
+
+    /// Raw read-only host pointer to the pinned memory backing this buffer.
+    #[must_use]
+    pub const fn host_ptr(&self) -> *const T {
+        self.host_ptr.cast_const()
+    }
+
+    /// Raw mutable host pointer to the pinned memory backing this buffer.
+    #[must_use]
+    pub const fn host_mut_ptr(&mut self) -> *mut T {
+        self.host_ptr
     }
 
     /// Bytes of host memory the buffer takes.

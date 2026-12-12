@@ -35,6 +35,7 @@ use crate::{
         sample::{Sample, SampleBuffers, Sampling},
     },
     qwen4::{
+        cpu_moe::CpuMoeRuntime,
         dflash2::{
             DEFAULT_QWEN4_DFLASH2_DRAFT, DFLASH2_BLOCK, Dflash2FeatureSource,
             MAX_QWEN4_DFLASH2_DRAFT, Qwen4Dflash2Runtime, Qwen4Dflash2Weights,
@@ -48,8 +49,8 @@ use crate::{
         vision::Qwen4VisionTower,
         weights::{
             HyperConnectionWeights, PleNgramTable, Qwen4Abliteration, Qwen4AttnWeights,
-            Qwen4DenseMatrix, Qwen4MtpRoutedExperts, Qwen4MtpWeights, Qwen4RoutedExperts,
-            Qwen4Weights,
+            Qwen4DenseMatrix, Qwen4MtpRoutedExperts, Qwen4MtpWeights, Qwen4OffloadMode,
+            Qwen4RoutedExperts, Qwen4Weights,
         },
     },
     vmm::{PagePool, Pooled},
@@ -3265,12 +3266,14 @@ fn run_ple_gather_readonly(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "dispatches routed MoE experts across NVFP4, FP8-b128, and BF16"
+    reason = "dispatches routed MoE experts across CPU AVX-512 offload, NVFP4, FP8-b128, and BF16"
 )]
 fn run_routed_experts(
     ops: &Qwen4Ops,
     stream: &Arc<CudaStream>,
     routed: &Qwen4RoutedExperts,
+    layer_idx: usize,
+    cpu_moe: Option<&mut CpuMoeRuntime>,
     x: &impl DeviceIn<bf16>,
     topk_ids: &CudaSlice<i32>,
     topk_weights: &CudaSlice<f32>,
@@ -3286,6 +3289,79 @@ fn run_routed_experts(
     hidden: usize,
     shared_ready: Option<&CudaEvent>,
 ) -> anyhow::Result<()> {
+    if rows == 1
+        && let Some(cpu) = cpu_moe
+        && cpu.is_layer_enabled(layer_idx)
+        && let Qwen4RoutedExperts::Nvfp4 {
+            gate_w,
+            gate_s,
+            gate_s2,
+            up_w,
+            up_s,
+            up_s2,
+            down_w,
+            down_s,
+            down_s2,
+        } = routed
+    {
+        let cpu_k = cpu.cpu_slots().min(top_k);
+        let gpu_k = top_k - cpu_k;
+        {
+            let (seq_counter, doorbell) = cpu.seq_and_doorbell_mut();
+            ops.cpu_moe_doorbell_send(
+                stream,
+                x,
+                topk_ids,
+                topk_weights,
+                seq_counter,
+                doorbell,
+                layer_idx,
+                gpu_k,
+                cpu_k,
+                inter,
+                hidden,
+            )?;
+        }
+        if gpu_k > 0 {
+            ops.experts_nvfp4_with_wait(
+                stream,
+                x,
+                topk_ids,
+                topk_weights,
+                gate_w.slice(),
+                gate_s.slice(),
+                gate_s2,
+                up_w.slice(),
+                up_s.slice(),
+                up_s2,
+                down_w.slice(),
+                down_s.slice(),
+                down_s2,
+                mid,
+                shared_out,
+                shared_gate,
+                out,
+                1,
+                gpu_k,
+                inter,
+                hidden,
+                shared_ready,
+            )?;
+        } else if let Some(ev) = shared_ready {
+            stream.wait(ev)?;
+        }
+        ops.cpu_moe_wait_combine(
+            stream,
+            cpu.seq_counter(),
+            cpu.doorbell_device(),
+            shared_out,
+            shared_gate,
+            out,
+            hidden,
+            gpu_k > 0,
+        )?;
+        return Ok(());
+    }
     match routed {
         Qwen4RoutedExperts::Nvfp4 {
             gate_w,
@@ -3734,6 +3810,10 @@ pub struct Qwen4Model {
     fork_event: CudaEvent,
     join_event: CudaEvent,
     config: Qwen4Config,
+    /// Persistent CPU AVX-512 MoE worker pool for host-offloaded NVFP4 layers.
+    /// Declared BEFORE `weights` so worker threads are always joined before any `HostMapped`
+    /// expert buffer is freed.
+    cpu_moe: Option<CpuMoeRuntime>,
     weights: Qwen4Weights,
     linear: DenseLinear,
     ops: Qwen4Ops,
@@ -4013,12 +4093,21 @@ impl Qwen4Model {
             config.ple_dim(),
         )?;
 
+        let cpu_moe = if weights.offload_mode == Qwen4OffloadMode::CpuAvx512
+            && weights.offloaded_expert_layers() > 0
+        {
+            CpuMoeRuntime::new(&stream, &config, &weights)?
+        } else {
+            None
+        };
+
         Ok(Self {
             stream,
             aux_stream,
             fork_event,
             join_event,
             config,
+            cpu_moe,
             weights,
             linear,
             ops,
@@ -4045,6 +4134,14 @@ impl Qwen4Model {
             batch: None,
             prefix_cache: None,
         })
+    }
+
+    /// Returns `(num_threads, cpu_slots)` if the CPU AVX-512 offloaded-expert pool is active.
+    #[must_use]
+    pub fn cpu_offload_info(&self) -> Option<(usize, usize)> {
+        self.cpu_moe
+            .as_ref()
+            .map(|c| (c.num_threads(), c.cpu_slots()))
     }
 
     /// Enables or disables the host-RAM LRU prefix cache (0 bytes GPU VRAM).
@@ -7716,7 +7813,14 @@ impl Qwen4Model {
 
         let vocab = self.config.vocab_size;
         let h = self.config.hidden_size;
-        let eval_chunk = EVAL_CHUNK.min(self.scratch.max_chunk).min(num_positions);
+        let env_eval_chunk = std::env::var("SIPHON_EVAL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0);
+        let eval_chunk = env_eval_chunk
+            .unwrap_or(EVAL_CHUNK)
+            .min(self.scratch.max_chunk)
+            .min(num_positions);
 
         let mut logits_dev = self.stream.alloc_zeros::<bf16>(eval_chunk * vocab)?;
         let mut targets_dev = self.stream.alloc_zeros::<u32>(eval_chunk)?;
@@ -10521,6 +10625,8 @@ impl Qwen4Model {
                     &self.ops,
                     &self.stream,
                     &moe.routed,
+                    l,
+                    self.cpu_moe.as_mut(),
                     &self.scratch.mixed.slice(..rows * h),
                     &self.scratch.topk_ids,
                     &self.scratch.topk_weights,
@@ -12138,6 +12244,8 @@ impl Qwen4Model {
                     &self.ops,
                     &self.stream,
                     &moe.routed,
+                    l,
+                    self.cpu_moe.as_mut(),
                     &self.scratch.mixed.slice(..rows * h),
                     &self.scratch.topk_ids,
                     &self.scratch.topk_weights,
@@ -14729,6 +14837,8 @@ impl Qwen4Model {
                     &self.ops,
                     &self.stream,
                     &moe.routed,
+                    l,
+                    self.cpu_moe.as_mut(),
                     &self.scratch.mixed.slice(..rows * h),
                     &self.scratch.topk_ids,
                     &self.scratch.topk_weights,

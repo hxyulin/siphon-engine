@@ -423,6 +423,8 @@ pub struct Qwen4Ops {
     swiglu: CudaFunction,
     experts_gate_up_decode: CudaFunction,
     experts_down_combine_decode: CudaFunction,
+    cpu_moe_doorbell_send: CudaFunction,
+    cpu_moe_wait_combine: CudaFunction,
     experts_gate_up_dedup: CudaFunction,
     experts_down_dedup: CudaFunction,
     experts_gate_up_dedup_mma16: CudaFunction,
@@ -714,6 +716,8 @@ impl Qwen4Ops {
             swiglu: get("qwen4_swiglu")?,
             experts_gate_up_decode: get("qwen4_experts_gate_up_nvfp4_decode")?,
             experts_down_combine_decode: get("qwen4_experts_down_combine_nvfp4_decode")?,
+            cpu_moe_doorbell_send: get("qwen4_cpu_moe_doorbell_send")?,
+            cpu_moe_wait_combine: get("qwen4_cpu_moe_wait_combine")?,
             experts_gate_up_dedup: get("qwen4_experts_gate_up_nvfp4_dedup")?,
             experts_down_dedup: get("qwen4_experts_down_nvfp4_dedup")?,
             experts_gate_up_dedup_mma16: get("qwen4_experts_gate_up_nvfp4_dedup_mma16")?,
@@ -4288,6 +4292,100 @@ impl Qwen4Ops {
                         shared_mem_bytes: 0,
                     })?;
             }
+        }
+        Ok(())
+    }
+
+    /// Signals the host CPU AVX-512 MoE worker pool to evaluate `num_slots` routed experts
+    /// (`topk_ids[start_slot..start_slot+num_slots]`) for a `B=1` decode layer.
+    ///
+    /// Safe inside CUDA graphs: increments `seq_counter` on-device before ringing `req_seq`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if arguments exceed `i32` bounds or the CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "doorbell send forwards input activations, routing buffers, and layer descriptors"
+    )]
+    pub fn cpu_moe_doorbell_send(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &impl DeviceIn<bf16>,
+        topk_ids: &CudaSlice<i32>,
+        topk_weights: &CudaSlice<f32>,
+        seq_counter: &mut CudaSlice<u32>,
+        doorbell: &mut CudaSlice<u8>,
+        layer_idx: usize,
+        start_slot: usize,
+        num_slots: usize,
+        inter: usize,
+        hidden: usize,
+    ) -> anyhow::Result<()> {
+        let x = x.view();
+        let cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (BLOCK_128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = KernelArgs::default();
+        args.ptr(&x, stream)
+            .ptr(topk_ids, stream)
+            .ptr(topk_weights, stream)
+            .ptr_mut(seq_counter, stream)
+            .ptr_mut(doorbell, stream)
+            .i32(i32::try_from(layer_idx)?)
+            .i32(i32::try_from(start_slot)?)
+            .i32(i32::try_from(num_slots)?)
+            .i32(i32::try_from(inter)?)
+            .i32(i32::try_from(hidden)?);
+        // SAFETY: `pdl_wait()` precedes all global loads in `qwen4_cpu_moe_doorbell_send`.
+        unsafe { args.launch_pdl(stream, &self.cpu_moe_doorbell_send, cfg) }
+    }
+
+    /// Spins on the host CPU AVX-512 MoE doorbell completion (`done_seq == *seq_counter`) and
+    /// combines the CPU routed-expert output with `sigmoid(shared_gate) * shared_out` (or adds
+    /// onto an existing GPU partial `out` when `accumulate_out` is `true`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `hidden` exceeds `i32` bounds or the CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "combines CPU doorbell output with shared-expert buffers or partial GPU output"
+    )]
+    pub fn cpu_moe_wait_combine(
+        &self,
+        stream: &Arc<CudaStream>,
+        seq_counter: &CudaSlice<u32>,
+        doorbell: &CudaSlice<u8>,
+        shared_out: &impl DeviceIn<bf16>,
+        shared_gate: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        hidden: usize,
+        accumulate_out: bool,
+    ) -> anyhow::Result<()> {
+        let shared_out = shared_out.view();
+        let shared_gate = shared_gate.view();
+        let mut out = out.view_mut();
+        let hidden_i = i32::try_from(hidden)?;
+        let accum_i = i32::from(accumulate_out);
+        // SAFETY: `seq_counter` and `doorbell` are valid device-mapped allocations.
+        unsafe {
+            stream
+                .launch_builder(&self.cpu_moe_wait_combine)
+                .arg(seq_counter)
+                .arg(doorbell)
+                .arg(&shared_out)
+                .arg(&shared_gate)
+                .arg(&mut out)
+                .arg(&hidden_i)
+                .arg(&accum_i)
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
         }
         Ok(())
     }

@@ -12316,6 +12316,113 @@ extern "C" __global__ void qwen4_experts_down_combine_nvfp4_decode(
     }
 }
 
+// Cacheable pinned host doorbell shared with `crates/siphon-cuda/src/ops/cpu_moe/cpu_moe_avx512.cpp`.
+struct alignas(64) Qwen4CpuMoeDoorbell {
+    alignas(64) uint32_t req_seq;
+    uint32_t layer_idx;
+    uint32_t start_slot;
+    uint32_t num_slots;
+    uint32_t inter;
+    uint32_t hidden;
+    alignas(64) uint32_t done_seq;
+    alignas(64) int32_t topk_ids[16];
+    alignas(64) float topk_weights[16];
+    alignas(64) uint16_t x_bf16[4096];
+    alignas(64) float out_f32[4096];
+};
+
+static_assert(offsetof(Qwen4CpuMoeDoorbell, req_seq) == 0, "req_seq offset");
+static_assert(offsetof(Qwen4CpuMoeDoorbell, done_seq) == 64, "done_seq offset");
+static_assert(offsetof(Qwen4CpuMoeDoorbell, topk_ids) == 128, "topk_ids offset");
+static_assert(offsetof(Qwen4CpuMoeDoorbell, topk_weights) == 192, "topk_weights offset");
+static_assert(offsetof(Qwen4CpuMoeDoorbell, x_bf16) == 256, "x_bf16 offset");
+static_assert(offsetof(Qwen4CpuMoeDoorbell, out_f32) == 8448, "out_f32 offset");
+
+// Copies B=1 `x[hidden]` + `topk_ids[start_slot..start_slot+num_slots]` + `topk_weights` into the
+// pinned `HostMapped` doorbell and rings `req_seq` with system-scope release so the CPU AVX-512
+// worker pool wakes in ~1.5 us while `aux_stream` runs `shared_expert` in parallel.
+// Safe inside CUDA graphs: increments device-resident `seq_counter` on every graph replay.
+// Grid: (1, 1, 1), Block: 128.
+extern "C" __global__ void qwen4_cpu_moe_doorbell_send(
+    const __nv_bfloat16* x, const int32_t* topk_ids, const float* topk_weights,
+    uint32_t* seq_counter, uint8_t* doorbell_bytes, int layer_idx, int start_slot, int num_slots,
+    int inter, int hidden) {
+    pdl_wait();
+    pdl_trigger();
+    auto* db = reinterpret_cast<Qwen4CpuMoeDoorbell*>(doorbell_bytes);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_vec8 = hidden >> 3;
+    const uint4* x_v4 = reinterpret_cast<const uint4*>(x);
+    uint4* dst_v4 = reinterpret_cast<uint4*>(db->x_bf16);
+    for (int i = tid; i < n_vec8; i += 128) {
+        dst_v4[i] = x_v4[i];
+    }
+    if (tid < num_slots) {
+        db->topk_ids[tid] = topk_ids[start_slot + tid];
+        db->topk_weights[tid] = topk_weights[start_slot + tid];
+    }
+    if (tid == 0) {
+        db->layer_idx = static_cast<uint32_t>(layer_idx);
+        db->start_slot = static_cast<uint32_t>(start_slot);
+        db->num_slots = static_cast<uint32_t>(num_slots);
+        db->inter = static_cast<uint32_t>(inter);
+        db->hidden = static_cast<uint32_t>(hidden);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t seq = (*seq_counter) + 1u;
+        *seq_counter = seq;
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
+        asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(&db->req_seq), "r"(seq)
+                     : "memory");
+    }
+}
+
+// Spins on `doorbell->done_seq == *seq_counter` (`ld.acquire.sys`), reads the FP32 CPU MoE output
+// (`ld.relaxed.sys.global.v4.f32`), and combines it with `sigmoid(shared_gate) * shared_out`
+// (when `accumulate_out == 0`) or adds it onto GPU's partial `out` (when `accumulate_out != 0`).
+// Grid: (1, 1, 1), Block: 256.
+extern "C" __global__ void qwen4_cpu_moe_wait_combine(
+    const uint32_t* seq_counter, const uint8_t* doorbell_bytes, const __nv_bfloat16* shared_out,
+    const __nv_bfloat16* shared_gate, __nv_bfloat16* out, int hidden, int accumulate_out) {
+    const auto* db = reinterpret_cast<const Qwen4CpuMoeDoorbell*>(doorbell_bytes);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        const uint32_t expected = *seq_counter;
+        uint32_t done = 0;
+        do {
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                         : "=r"(done)
+                         : "l"(&db->done_seq)
+                         : "memory");
+        } while (done != expected);
+    }
+    __syncthreads();
+
+    const float sg = accumulate_out ? 0.0f : sigmoidf_fast(bf16_to_f32(shared_gate[0]));
+    const float* cpu_out = db->out_f32;
+    for (int d = tid * 4; d < hidden; d += 256 * 4) {
+        float4 cv;
+        asm volatile("ld.relaxed.sys.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+                     : "=f"(cv.x), "=f"(cv.y), "=f"(cv.z), "=f"(cv.w)
+                     : "l"(cpu_out + d)
+                     : "memory");
+        if (accumulate_out) {
+            const uint2 prev = *reinterpret_cast<const uint2*>(out + d);
+            uint2 res;
+            res.x = pack_bf16x2_f32(bf16_lo(prev.x) + cv.x, bf16_hi(prev.x) + cv.y);
+            res.y = pack_bf16x2_f32(bf16_lo(prev.y) + cv.z, bf16_hi(prev.y) + cv.w);
+            *reinterpret_cast<uint2*>(out + d) = res;
+        } else {
+            const uint2 sh = *reinterpret_cast<const uint2*>(shared_out + d);
+            uint2 res;
+            res.x = pack_bf16x2_f32(fmaf(sg, bf16_lo(sh.x), cv.x), fmaf(sg, bf16_hi(sh.x), cv.y));
+            res.y = pack_bf16x2_f32(fmaf(sg, bf16_lo(sh.y), cv.z), fmaf(sg, bf16_hi(sh.y), cv.w));
+            *reinterpret_cast<uint2*>(out + d) = res;
+        }
+    }
+}
+
 #if SIPHON_SM89
 __device__ __forceinline__ float dot16_e2m1_bf16_dedup(const uint32_t* x_bf16x2, uint32_t w0,
                                                        uint32_t w1) {

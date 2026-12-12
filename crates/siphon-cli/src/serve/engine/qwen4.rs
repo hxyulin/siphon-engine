@@ -117,7 +117,11 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         "mmap" => siphon_cuda::qwen4::Qwen4PleResidency::Mmap,
         _ => siphon_cuda::qwen4::Qwen4PleResidency::Auto,
     };
-    let mut weights = Qwen4Weights::load_with_residency(
+    let offload_mode = match options.offload_experts_mode.as_str() {
+        "cpu-avx512" => siphon_cuda::qwen4::Qwen4OffloadMode::CpuAvx512,
+        _ => siphon_cuda::qwen4::Qwen4OffloadMode::GpuUva,
+    };
+    let mut weights = Qwen4Weights::load_with_offload_mode(
         &checkpoint,
         &config,
         gpu.stream(),
@@ -126,6 +130,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         lm_head_precision,
         ple_residency,
         options.offload_experts,
+        offload_mode,
     )?;
     let mut dflash_weights = if let Some(dir) = dflash_dir {
         Some(Qwen4Dflash2Weights::load(dir, &config, gpu.stream())?)

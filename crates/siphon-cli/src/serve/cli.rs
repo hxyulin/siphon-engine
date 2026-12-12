@@ -295,6 +295,13 @@ struct FormatOptions {
     /// (non-looped layers first, 0 = all experts on GPU).
     #[arg(long, value_name = "LAYERS", default_value_t = 0)]
     offload_experts: usize,
+    /// Execution strategy for offloaded Qwen 4 routed experts (`gpu-uva` or `cpu-avx512`).
+    #[arg(long, value_name = "MODE", default_value = "gpu-uva",
+          value_parser = ["gpu-uva", "cpu-avx512"])]
+    offload_experts_mode: String,
+    /// Shorthand for `--offload-experts-mode cpu-avx512`.
+    #[arg(long)]
+    cpu_offload_experts: bool,
 }
 
 #[derive(clap::Args)]
@@ -614,6 +621,11 @@ impl Cli {
                 nvfp4_scales: formats.nvfp4_scales,
                 mxfp8_experts: formats.mxfp8_experts,
                 offload_experts: formats.offload_experts,
+                offload_experts_mode: if formats.cpu_offload_experts {
+                    "cpu-avx512".to_owned()
+                } else {
+                    formats.offload_experts_mode
+                },
                 ple_residency: formats.ple,
                 greedy: spec.greedy,
                 decode_floor: gpu.decode_floor,
@@ -895,6 +907,12 @@ mod tests {
         assert_eq!(args.engine.kv, "nvfp4-host");
         assert_eq!(args.engine.ple_residency, "mmap");
         assert_eq!(args.engine.offload_experts, 8);
+        assert_eq!(args.engine.offload_experts_mode, "gpu-uva");
+
+        let cpu_args = try_parse_from(["model", "--offload-experts", "8", "--cpu-offload-experts"])
+            .unwrap_or_else(|error| panic!("--cpu-offload-experts serve flag rejected: {error}"));
+        assert_eq!(cpu_args.engine.offload_experts, 8);
+        assert_eq!(cpu_args.engine.offload_experts_mode, "cpu-avx512");
     }
 
     #[test]
