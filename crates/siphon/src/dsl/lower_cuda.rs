@@ -335,8 +335,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              const uint32_t bits = e2m1x2_to_f16x2_sm89(byte);\n\
          #else\n\
              uint32_t bits;\n\
-             uint16_t b = static_cast<uint16_t>(byte & 0xffu);\n\
-             asm(\"cvt.rn.f16x2.e2m1x2 %0, %1;\" : \"=r\"(bits) : \"h\"(b));\n\
+             asm(\"{{ .reg .b8 b0, b1, b2, b3; mov.b32 {{b0, b1, b2, b3}}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }}\" : \"=r\"(bits) : \"r\"(byte));\n\
          #endif\n\
              __half2_raw raw;\n\
              raw.x = static_cast<uint16_t>(bits & 0xffffu);\n\
@@ -1548,7 +1547,7 @@ fn emit_moe_combine(
          constexpr int kPreloadStages = {preload};\n\
          constexpr int kDefaultHidden = {hidden};\n\
          constexpr int kTopK = {top_k};\n\
-         (void)kDefaultHidden; (void)kTopK;\n\
+         (void)kDefaultHidden; (void)kTopK; (void)kPreloadStages;\n\
          const int lane = static_cast<int>(threadIdx.x) & 31;\n\
          const int warp = static_cast<int>(threadIdx.x) >> 5;\n\
          const int row_base = (static_cast<int>(blockIdx.x) * (kBlockThreads / 32) + warp) * kRowsPerWarp;\n\
