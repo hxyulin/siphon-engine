@@ -171,9 +171,19 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     "qwen4_experts_gate_up_nvfp4_dedup_mma16": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
     "qwen4_experts_gate_up_nvfp4_dedup_mma32": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
     "qwen4_experts_gate_up_nvfp4_dedup_mma64": {"gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2"},
-    "qwen4_experts_down_nvfp4_dedup_mma16": {"down_w", "down_s", "down_s2"},
-    "qwen4_experts_down_nvfp4_dedup_mma32": {"down_w", "down_s", "down_s2"},
-    "qwen4_experts_down_nvfp4_dedup_mma64": {"down_w", "down_s", "down_s2"},
+    # Same strict ordering holds for `dedup_mma{16,32,64}`: `moe_router_dedup_256` finishes
+    # strictly before `gate_up_nvfp4_dedup_mma*`'s `pdl_wait() -> pdl_trigger()` launches `down`.
+    "qwen4_experts_down_nvfp4_dedup_mma16": {"down_w", "down_s", "down_s2", "dedup_meta", "dedup_count"},
+    "qwen4_experts_down_nvfp4_dedup_mma32": {"down_w", "down_s", "down_s2", "dedup_meta", "dedup_count"},
+    "qwen4_experts_down_nvfp4_dedup_mma64": {"down_w", "down_s", "down_s2", "dedup_meta", "dedup_count"},
+    # `expert_group` finishes strictly before `quantize_rows_nvfp4`, so `perm`, `tiles`, and
+    # `group_counts` are read-only before `pdl_wait()` while weights/scales stream in parallel.
+    "qwen4_experts_gate_up_nvfp4_tc": {
+        "gate_w", "gate_s", "gate_s2", "up_w", "up_s", "up_s2", "perm", "tiles", "group_counts",
+    },
+    "qwen4_experts_down_nvfp4_tc": {
+        "down_w", "down_s", "down_s2", "perm", "tiles", "group_counts",
+    },
     "qwen4_project_out_basis": {"basis"},
     "qwen4_dflash2_rms_norm": {"w"},
     "qwen4_dflash2_block_input": {"embed"},
@@ -225,6 +235,9 @@ ADDRESS_TABLES: dict[str, set[str]] = {
     **{f"attention_batch_{f}": {"states"} for f in ("bf16", "fp8", "fp4", "fp4_g32")},
     **{f"attention_batch_nosplit_{f}_{nt}": {"states"}
        for f in ("bf16", "fp8", "fp4", "fp4_g32") for nt in (1, 2, 3)},
+    # Batched GDN recurrence preloads each stream's previous-step state from `state_ptrs[slot_ids[r]]`
+    # before `pdl_wait()`; the preceding `gdn_conv1d_silu_batch` only writes `conv_qkv` and `conv_state`.
+    "qwen4_gdn_recurrence_batch_fp8": {"state_ptrs", "slot_ids"},
 }
 
 # Pointer fields of struct parameters, by (kernel file, type name): the stride of the

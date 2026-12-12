@@ -1,5 +1,6 @@
 //! CUDA operators for Qwen 4 MoE (`src/ops/qwen4/qwen4.cu`).
 
+pub mod laminar_bindings;
 pub mod vision;
 
 use std::sync::Arc;
@@ -296,25 +297,16 @@ pub struct Qwen4Ops {
     embed_only: CudaFunction,
     scatter_hyper: CudaFunction,
     mtp_fuse_add: CudaFunction,
-    rms_norm_1p: CudaFunction,
     hc_silu_div: CudaFunction,
     hc_silu_div_fp8_sm89: CudaFunction,
     hc_up_mix_prefill_fp8: CudaFunction,
     hc_down_fp8_rows: CudaFunction,
-    hc_down_splitk_fp8_rows_t8: CudaFunction,
-    hc_down_splitk_fp8_rows: CudaFunction,
-    hc_down_splitk_fp8_rows16: CudaFunction,
-    hc_down_reduce_silu: CudaFunction,
-    hc_up_mix_fp8_rows: CudaFunction,
-    hc_up_mix_fp8_rows16: CudaFunction,
     hc_down_splitk_nvfp4_rows: CudaFunction,
     hc_down_splitk_nvfp4_rows16: CudaFunction,
     hc_up_mix_nvfp4_rows: CudaFunction,
     hc_up_mix_nvfp4_rows16: CudaFunction,
     hc_mix: CudaFunction,
     hc_mix_from_hyper: CudaFunction,
-    hc_inject: CudaFunction,
-    hc_inject_rms_norm_1p: CudaFunction,
     hc_inject_rms_norm_1p_prefill_mxfp8: CudaFunction,
     hc_up_mix_bf16: CudaFunction,
     ple_gather_fp8: CudaFunction,
@@ -338,7 +330,6 @@ pub struct Qwen4Ops {
     gdn_recurrence_fp8: CudaFunction,
     gdn_fused_step_fp16: CudaFunction,
     gdn_fused_step_bf16: CudaFunction,
-    gdn_fused_step_fp8: CudaFunction,
     gdn_prefill_chunk32: CudaFunction,
     gdn_chunk64_wy: CudaFunction,
     gdn_chunk64_state: CudaFunction,
@@ -350,7 +341,6 @@ pub struct Qwen4Ops {
     gdn_recurrence_verify_record: CudaFunction,
     gdn_recurrence_verify_record_fp16: CudaFunction,
     gdn_recurrence_verify_record_bf16: CudaFunction,
-    gdn_recurrence_verify_record_fp8: CudaFunction,
     gdn_commit_replay: CudaFunction,
     gdn_commit_replay_batch: CudaFunction,
     gdn_commit_replay_batch_fp16: CudaFunction,
@@ -359,7 +349,6 @@ pub struct Qwen4Ops {
     rms_norm_gated: CudaFunction,
     rms_norm_gated_vec4: CudaFunction,
     qsa_prep_kv: CudaFunction,
-    qsa_prep_kv_fp8: CudaFunction,
     qsa_prep_kv_nvfp4: CudaFunction,
     qsa_prep_kv_idx_k_fp8: CudaFunction,
     qsa_prep_kv_idx_k_fp8_idxfp8: CudaFunction,
@@ -369,8 +358,6 @@ pub struct Qwen4Ops {
     qsa_indexer_prep_q_update_k: CudaFunction,
     qsa_indexer_prep_q_update_k_fp8: CudaFunction,
     qsa_indexer_prep_q_prefill: CudaFunction,
-    qsa_indexer_update_k: CudaFunction,
-    qsa_indexer_update_k_fp8: CudaFunction,
     qsa_indexer_update_k_groups: CudaFunction,
     qsa_indexer_update_k_groups_fp8: CudaFunction,
     qsa_indexer_update_tail: CudaFunction,
@@ -394,25 +381,15 @@ pub struct Qwen4Ops {
     qsa_attention_fp8_sparse_q8_gqa8: CudaFunction,
     qsa_attention_fp8_sparse_q4_gqa8: CudaFunction,
     qsa_attention_fp8_dense_gqa8: CudaFunction,
-    qsa_attention_fp8_split_gqa8: CudaFunction,
-    qsa_attention_fp8_split_reduce: CudaFunction,
     moe_router: CudaFunction,
     moe_router_256: CudaFunction,
     moe_router_gemv_top8_bf16: CudaFunction,
-    moe_router_gemv_top8_bf16_1row: CudaFunction,
-    moe_router_dedup_256: CudaFunction,
-    small_bf16_k2048_rows: CudaFunction,
-    small_bf16_k2048_rows_t8: CudaFunction,
-    small_bf16_k2048_rows16: CudaFunction,
     small_bf16_k2048_n1_batch: CudaFunction,
     shared_gate_up_swiglu_fp8_rows: CudaFunction,
     shared_gate_up_swiglu_fp8_rows16: CudaFunction,
-    shared_gate_up_swiglu_nvfp4_rows: CudaFunction,
-    shared_gate_up_swiglu_nvfp4_rows16: CudaFunction,
     linear_fp8_k512_warp_rows: CudaFunction,
     linear_fp8_k512_warp_rows_b8: CudaFunction,
     linear_fp8_k512_warp_rows16: CudaFunction,
-    linear_fp8_k2048_warp_rows: CudaFunction,
     linear_fp8_k2048_warp_rows_b8: CudaFunction,
     linear_fp8_k2048_warp_rows16: CudaFunction,
     linear_fp8_k4096_warp_rows: CudaFunction,
@@ -420,26 +397,10 @@ pub struct Qwen4Ops {
     linear_fp8_k4096_warp_rows16: CudaFunction,
     linear_nvfp4_k256_rows: CudaFunction,
     linear_nvfp4_k256_rows16: CudaFunction,
-    linear_nvfp4_k512_rows: CudaFunction,
-    linear_nvfp4_k512_rows16: CudaFunction,
-    linear_nvfp4_k2048_rows: CudaFunction,
-    linear_nvfp4_k2048_rows16: CudaFunction,
-    linear_nvfp4_k4096_rows: CudaFunction,
-    linear_nvfp4_k4096_rows16: CudaFunction,
     linear_nvfp4_k8192_rows16: CudaFunction,
     swiglu: CudaFunction,
-    experts_gate_up_decode: CudaFunction,
-    experts_down_combine_decode: CudaFunction,
     cpu_moe_doorbell_send: CudaFunction,
     cpu_moe_wait_combine: CudaFunction,
-    experts_gate_up_dedup: CudaFunction,
-    experts_down_dedup: CudaFunction,
-    experts_gate_up_dedup_mma16: CudaFunction,
-    experts_gate_up_dedup_mma32: CudaFunction,
-    experts_gate_up_dedup_mma64: CudaFunction,
-    experts_down_dedup_mma16: CudaFunction,
-    experts_down_dedup_mma32: CudaFunction,
-    experts_down_dedup_mma64: CudaFunction,
     experts_reduce_shared: CudaFunction,
     experts_gate_up_rows: CudaFunction,
     experts_down_combine_rows: CudaFunction,
@@ -458,14 +419,12 @@ pub struct Qwen4Ops {
     mtp_experts_down_combine_fp8: CudaFunction,
     argmax_bf16: CudaFunction,
     argmax_bf16_rows: CudaFunction,
-    argmax_partials: CudaFunction,
     argmax_partials_conf: CudaFunction,
     add_i32: CudaFunction,
     quantize_fp8_rows: CudaFunction,
     quantize_nvfp4_experts: CudaFunction,
     quantize_nvfp4_rows_bf16: CudaFunction,
     quantize_nvfp4_rows_fp8: CudaFunction,
-    lm_head_nvfp4_argmax_1row: CudaFunction,
     lm_head_nvfp4_logits_1row: CudaFunction,
     sample_compact_1row: CudaFunction,
     dequant_nvfp4_unit_rows: CudaFunction,
@@ -476,10 +435,6 @@ pub struct Qwen4Ops {
     gather_bf16_rows: CudaFunction,
     flashhead_accum_centroids: CudaFunction,
     flashhead_norm_centroids: CudaFunction,
-    lm_head_nvfp4_argmax_rows: CudaFunction,
-    lm_head_nvfp4_argmax_rows16: CudaFunction,
-    lm_head_nvfp4_argmax_rows32: CudaFunction,
-    lm_head_nvfp4_argmax_rows64: CudaFunction,
     lm_head_nvfp4_rows: CudaFunction,
     scale_f32_to_bf16: CudaFunction,
     gemv_fp8: CudaFunction,
@@ -516,7 +471,6 @@ pub struct Qwen4Ops {
     gdn_recurrence_batch: CudaFunction,
     gdn_recurrence_batch_fp16: CudaFunction,
     gdn_recurrence_batch_bf16: CudaFunction,
-    gdn_recurrence_batch_fp8: CudaFunction,
     qsa_prep_kv_batch: CudaFunction,
     qsa_prep_kv_fp8_batch: CudaFunction,
     qsa_prep_kv_nvfp4_batch: CudaFunction,
@@ -556,6 +510,7 @@ pub struct Qwen4Ops {
     batch_ptr_copy_bf16: CudaFunction,
     batch_ptr_pair_copy_bf16: CudaFunction,
     pack_batch_verify_tokens: CudaFunction,
+    laminar: laminar_bindings::Qwen4LaminarKernels,
 }
 
 impl Qwen4Ops {
@@ -623,6 +578,7 @@ impl Qwen4Ops {
             &experts_down_nvfp4_tc,
             GROUP_NVFP4_TC_SMEM,
         )?;
+        let laminar = laminar_bindings::Qwen4LaminarKernels::load_with(ctx, cubins, &module)?;
         let gdn_chunk64_wy = get("qwen4_gdn_chunk64_wy")?;
         cubins.set_default_dynamic_smem("qwen4_gdn_chunk64_wy", &gdn_chunk64_wy, 50_176)?;
         Ok(Self {
@@ -630,25 +586,16 @@ impl Qwen4Ops {
             embed_only: get("qwen4_embed_only")?,
             scatter_hyper: get("qwen4_scatter_hyper")?,
             mtp_fuse_add: get("qwen4_mtp_fuse_add")?,
-            rms_norm_1p: get("qwen4_rms_norm_1p")?,
             hc_silu_div: get("qwen4_hc_silu_div")?,
             hc_silu_div_fp8_sm89: get("qwen4_hc_silu_div_fp8_sm89")?,
             hc_up_mix_prefill_fp8: get("qwen4_hc_up_mix_prefill_fp8")?,
             hc_down_fp8_rows: get("qwen4_hc_down_fp8_rows")?,
-            hc_down_splitk_fp8_rows_t8: get("qwen4_hc_down_splitk_fp8_rows_t8")?,
-            hc_down_splitk_fp8_rows: get("qwen4_hc_down_splitk_fp8_rows")?,
-            hc_down_splitk_fp8_rows16: get("qwen4_hc_down_splitk_fp8_rows16")?,
-            hc_down_reduce_silu: get("qwen4_hc_down_reduce_silu")?,
-            hc_up_mix_fp8_rows: get("qwen4_hc_up_mix_fp8_rows")?,
-            hc_up_mix_fp8_rows16: get("qwen4_hc_up_mix_fp8_rows16")?,
             hc_down_splitk_nvfp4_rows: get("qwen4_hc_down_splitk_nvfp4_rows")?,
             hc_down_splitk_nvfp4_rows16: get("qwen4_hc_down_splitk_nvfp4_rows16")?,
             hc_up_mix_nvfp4_rows: get("qwen4_hc_up_mix_nvfp4_rows")?,
             hc_up_mix_nvfp4_rows16: get("qwen4_hc_up_mix_nvfp4_rows16")?,
             hc_mix: get("qwen4_hc_mix")?,
             hc_mix_from_hyper: get("qwen4_hc_mix_from_hyper")?,
-            hc_inject: get("qwen4_hc_inject")?,
-            hc_inject_rms_norm_1p: get("qwen4_hc_inject_rms_norm_1p")?,
             hc_inject_rms_norm_1p_prefill_mxfp8: get("qwen4_hc_inject_rms_norm_1p_prefill_mxfp8")?,
             hc_up_mix_bf16: get("qwen4_hc_up_mix_bf16")?,
             ple_gather_fp8: get("qwen4_ple_gather_fp8")?,
@@ -672,7 +619,6 @@ impl Qwen4Ops {
             gdn_recurrence_fp8: get("qwen4_gdn_recurrence_fp8")?,
             gdn_fused_step_fp16: get("qwen4_gdn_fused_step_fp16")?,
             gdn_fused_step_bf16: get("qwen4_gdn_fused_step_bf16")?,
-            gdn_fused_step_fp8: get("qwen4_gdn_fused_step_fp8")?,
             gdn_prefill_chunk32: get("qwen4_gdn_prefill_chunk32")?,
             gdn_chunk64_wy,
             gdn_chunk64_state: get("qwen4_gdn_chunk64_state")?,
@@ -684,7 +630,6 @@ impl Qwen4Ops {
             gdn_recurrence_verify_record: get("qwen4_gdn_recurrence_verify_record")?,
             gdn_recurrence_verify_record_fp16: get("qwen4_gdn_recurrence_verify_record_fp16")?,
             gdn_recurrence_verify_record_bf16: get("qwen4_gdn_recurrence_verify_record_bf16")?,
-            gdn_recurrence_verify_record_fp8: get("qwen4_gdn_recurrence_verify_record_fp8")?,
             gdn_commit_replay: get("qwen4_gdn_commit_replay")?,
             gdn_commit_replay_batch: get("qwen4_gdn_commit_replay_batch")?,
             gdn_commit_replay_batch_fp16: get("qwen4_gdn_commit_replay_batch_fp16")?,
@@ -693,7 +638,6 @@ impl Qwen4Ops {
             rms_norm_gated: get("qwen4_rms_norm_gated")?,
             rms_norm_gated_vec4: get("qwen4_rms_norm_gated_vec4")?,
             qsa_prep_kv: get("qwen4_qsa_prep_kv")?,
-            qsa_prep_kv_fp8: get("qwen4_qsa_prep_kv_fp8")?,
             qsa_prep_kv_nvfp4: get("qwen4_qsa_prep_kv_nvfp4")?,
             qsa_prep_kv_idx_k_fp8: get("qwen4_qsa_prep_kv_idx_k_fp8")?,
             qsa_prep_kv_idx_k_fp8_idxfp8: get("qwen4_qsa_prep_kv_idx_k_fp8_idxfp8")?,
@@ -703,8 +647,6 @@ impl Qwen4Ops {
             qsa_indexer_prep_q_update_k: get("qwen4_qsa_indexer_prep_q_update_k")?,
             qsa_indexer_prep_q_update_k_fp8: get("qwen4_qsa_indexer_prep_q_update_k_fp8")?,
             qsa_indexer_prep_q_prefill: get("qwen4_qsa_indexer_prep_q_prefill")?,
-            qsa_indexer_update_k: get("qwen4_qsa_indexer_update_k")?,
-            qsa_indexer_update_k_fp8: get("qwen4_qsa_indexer_update_k_fp8")?,
             qsa_indexer_update_k_groups: get("qwen4_qsa_indexer_update_k_groups")?,
             qsa_indexer_update_k_groups_fp8: get("qwen4_qsa_indexer_update_k_groups_fp8")?,
             qsa_indexer_update_tail: get("qwen4_qsa_indexer_update_tail")?,
@@ -728,25 +670,15 @@ impl Qwen4Ops {
             qsa_attention_fp8_sparse_q8_gqa8: get("qwen4_qsa_attention_fp8_sparse_q8_gqa8")?,
             qsa_attention_fp8_sparse_q4_gqa8: get("qwen4_qsa_attention_fp8_sparse_q4_gqa8")?,
             qsa_attention_fp8_dense_gqa8: get("qwen4_qsa_attention_fp8_dense_gqa8")?,
-            qsa_attention_fp8_split_gqa8: get("qwen4_qsa_attention_fp8_split_gqa8")?,
-            qsa_attention_fp8_split_reduce: get("qwen4_qsa_attention_fp8_split_reduce")?,
             moe_router: get("qwen4_moe_router")?,
             moe_router_256: get("qwen4_moe_router_256")?,
             moe_router_gemv_top8_bf16: get("qwen4_moe_router_gemv_top8_bf16")?,
-            moe_router_gemv_top8_bf16_1row: get("qwen4_moe_router_gemv_top8_bf16_1row")?,
-            moe_router_dedup_256: get("qwen4_moe_router_dedup_256")?,
-            small_bf16_k2048_rows: get("qwen4_small_bf16_k2048_rows")?,
-            small_bf16_k2048_rows_t8: get("qwen4_small_bf16_k2048_rows_t8")?,
-            small_bf16_k2048_rows16: get("qwen4_small_bf16_k2048_rows16")?,
             small_bf16_k2048_n1_batch: get("qwen4_small_bf16_k2048_n1_batch")?,
             shared_gate_up_swiglu_fp8_rows: get("qwen4_shared_gate_up_swiglu_fp8_rows")?,
             shared_gate_up_swiglu_fp8_rows16: get("qwen4_shared_gate_up_swiglu_fp8_rows16")?,
-            shared_gate_up_swiglu_nvfp4_rows: get("qwen4_shared_gate_up_swiglu_nvfp4_rows")?,
-            shared_gate_up_swiglu_nvfp4_rows16: get("qwen4_shared_gate_up_swiglu_nvfp4_rows16")?,
             linear_fp8_k512_warp_rows: get("qwen4_linear_fp8_k512_warp_rows")?,
             linear_fp8_k512_warp_rows_b8: get("qwen4_linear_fp8_k512_warp_rows_b8")?,
             linear_fp8_k512_warp_rows16: get("qwen4_linear_fp8_k512_warp_rows16")?,
-            linear_fp8_k2048_warp_rows: get("qwen4_linear_fp8_k2048_warp_rows")?,
             linear_fp8_k2048_warp_rows_b8: get("qwen4_linear_fp8_k2048_warp_rows_b8")?,
             linear_fp8_k2048_warp_rows16: get("qwen4_linear_fp8_k2048_warp_rows16")?,
             linear_fp8_k4096_warp_rows: get("qwen4_linear_fp8_k4096_warp_rows")?,
@@ -754,26 +686,10 @@ impl Qwen4Ops {
             linear_fp8_k4096_warp_rows16: get("qwen4_linear_fp8_k4096_warp_rows16")?,
             linear_nvfp4_k256_rows: get("qwen4_linear_nvfp4_k256_rows")?,
             linear_nvfp4_k256_rows16: get("qwen4_linear_nvfp4_k256_rows16")?,
-            linear_nvfp4_k512_rows: get("qwen4_linear_nvfp4_k512_rows")?,
-            linear_nvfp4_k512_rows16: get("qwen4_linear_nvfp4_k512_rows16")?,
-            linear_nvfp4_k2048_rows: get("qwen4_linear_nvfp4_k2048_rows")?,
-            linear_nvfp4_k2048_rows16: get("qwen4_linear_nvfp4_k2048_rows16")?,
-            linear_nvfp4_k4096_rows: get("qwen4_linear_nvfp4_k4096_rows")?,
-            linear_nvfp4_k4096_rows16: get("qwen4_linear_nvfp4_k4096_rows16")?,
             linear_nvfp4_k8192_rows16: get("qwen4_linear_nvfp4_k8192_rows16")?,
             swiglu: get("qwen4_swiglu")?,
-            experts_gate_up_decode: get("qwen4_experts_gate_up_nvfp4_decode")?,
-            experts_down_combine_decode: get("qwen4_experts_down_combine_nvfp4_decode")?,
             cpu_moe_doorbell_send: get("qwen4_cpu_moe_doorbell_send")?,
             cpu_moe_wait_combine: get("qwen4_cpu_moe_wait_combine")?,
-            experts_gate_up_dedup: get("qwen4_experts_gate_up_nvfp4_dedup")?,
-            experts_down_dedup: get("qwen4_experts_down_nvfp4_dedup")?,
-            experts_gate_up_dedup_mma16: get("qwen4_experts_gate_up_nvfp4_dedup_mma16")?,
-            experts_gate_up_dedup_mma32: get("qwen4_experts_gate_up_nvfp4_dedup_mma32")?,
-            experts_gate_up_dedup_mma64: get("qwen4_experts_gate_up_nvfp4_dedup_mma64")?,
-            experts_down_dedup_mma16: get("qwen4_experts_down_nvfp4_dedup_mma16")?,
-            experts_down_dedup_mma32: get("qwen4_experts_down_nvfp4_dedup_mma32")?,
-            experts_down_dedup_mma64: get("qwen4_experts_down_nvfp4_dedup_mma64")?,
             experts_reduce_shared: get("qwen4_experts_reduce_shared")?,
             experts_gate_up_rows: get("qwen4_experts_gate_up_nvfp4_rows")?,
             experts_down_combine_rows: get("qwen4_experts_down_combine_nvfp4_rows")?,
@@ -794,14 +710,12 @@ impl Qwen4Ops {
             mtp_experts_down_combine_fp8: get("qwen4_mtp_experts_down_combine_fp8")?,
             argmax_bf16: get("qwen4_argmax_bf16")?,
             argmax_bf16_rows: get("qwen4_argmax_bf16_rows")?,
-            argmax_partials: get("qwen4_argmax_partials")?,
             argmax_partials_conf: get("qwen4_argmax_partials_conf")?,
             add_i32: get("qwen4_add_i32")?,
             quantize_fp8_rows: get("qwen4_quantize_fp8_rows")?,
             quantize_nvfp4_experts: get("qwen4_quantize_nvfp4_experts")?,
             quantize_nvfp4_rows_bf16: get("qwen4_quantize_nvfp4_rows_bf16")?,
             quantize_nvfp4_rows_fp8: get("qwen4_quantize_nvfp4_rows_fp8")?,
-            lm_head_nvfp4_argmax_1row: get("qwen4_lm_head_nvfp4_argmax_1row")?,
             lm_head_nvfp4_logits_1row: get("qwen4_lm_head_nvfp4_logits_1row")?,
             sample_compact_1row: get("qwen4_sample_compact_1row")?,
             dequant_nvfp4_unit_rows: get("qwen4_dequant_nvfp4_unit_rows")?,
@@ -812,10 +726,6 @@ impl Qwen4Ops {
             gather_bf16_rows: get("qwen4_gather_bf16_rows")?,
             flashhead_accum_centroids: get("qwen4_flashhead_accum_centroids")?,
             flashhead_norm_centroids: get("qwen4_flashhead_norm_centroids")?,
-            lm_head_nvfp4_argmax_rows: get("qwen4_lm_head_nvfp4_argmax_rows")?,
-            lm_head_nvfp4_argmax_rows16: get("qwen4_lm_head_nvfp4_argmax_rows16")?,
-            lm_head_nvfp4_argmax_rows32: get("qwen4_lm_head_nvfp4_argmax_rows32")?,
-            lm_head_nvfp4_argmax_rows64: get("qwen4_lm_head_nvfp4_argmax_rows64")?,
             lm_head_nvfp4_rows: get("qwen4_lm_head_nvfp4_rows")?,
             scale_f32_to_bf16: get("qwen4_scale_f32_to_bf16")?,
             gemv_fp8: get("qwen4_gemv_fp8")?,
@@ -852,7 +762,6 @@ impl Qwen4Ops {
             gdn_recurrence_batch: get("qwen4_gdn_recurrence_batch")?,
             gdn_recurrence_batch_fp16: get("qwen4_gdn_recurrence_batch_fp16")?,
             gdn_recurrence_batch_bf16: get("qwen4_gdn_recurrence_batch_bf16")?,
-            gdn_recurrence_batch_fp8: get("qwen4_gdn_recurrence_batch_fp8")?,
             qsa_prep_kv_batch: get("qwen4_qsa_prep_kv_batch")?,
             qsa_prep_kv_fp8_batch: get("qwen4_qsa_prep_kv_fp8_batch")?,
             qsa_prep_kv_nvfp4_batch: get("qwen4_qsa_prep_kv_nvfp4_batch")?,
@@ -912,6 +821,7 @@ impl Qwen4Ops {
             batch_ptr_copy_bf16: get("qwen4_batch_ptr_copy_bf16")?,
             batch_ptr_pair_copy_bf16: get("qwen4_batch_ptr_pair_copy_bf16")?,
             pack_batch_verify_tokens: get("qwen4_pack_batch_verify_tokens")?,
+            laminar,
         })
     }
 
@@ -978,34 +888,22 @@ impl Qwen4Ops {
         group_size: usize,
         eps: f32,
     ) -> anyhow::Result<()> {
-        let x = x.view();
-        let w = w.view();
-        let mut out = out.view_mut();
         let total = total_groups * group_size;
-        ensure!(x.len() >= total && out.len() >= total);
-        ensure!(w.len() >= group_size && w.len().is_multiple_of(group_size));
-        let cfg = LaunchConfig {
-            grid_dim: (u32::try_from(total_groups)?, 1, 1),
-            block_dim: (BLOCK_256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let groups_i = i32::try_from(total_groups)?;
-        let width_i = i32::try_from(group_size)?;
-        let weight_len_i = i32::try_from(w.len())?;
-        // SAFETY: buffer bounds verified above.
-        unsafe {
-            stream
-                .launch_builder(&self.rms_norm_1p)
-                .arg(&x)
-                .arg(&w)
-                .arg(&mut out)
-                .arg(&groups_i)
-                .arg(&width_i)
-                .arg(&weight_len_i)
-                .arg(&eps)
-                .launch(cfg)?;
-        }
-        Ok(())
+        ensure!(x.view().len() >= total && out.view_mut().len() >= total);
+        let weight_len = w.view().len();
+        ensure!(weight_len >= group_size && weight_len.is_multiple_of(group_size));
+        let weight_len_i = i32::try_from(weight_len)?;
+        self.laminar.launch_qwen4_rms_norm_1p(
+            stream,
+            (u32::try_from(total_groups)?, 1, 1),
+            x,
+            w,
+            out,
+            i32::try_from(total_groups)?,
+            i32::try_from(group_size)?,
+            weight_len_i,
+            eps,
+        )
     }
 
     /// In-place `down = silu(down / hc_count)` and optional `inj_w = 2 * sigmoid(inj / hc_count)`.
@@ -1303,12 +1201,12 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let stride_i = i32::try_from(stride)?;
         let (down_fn, down_tiles, row_tiles) = if rows == 1 {
-            (&self.hc_down_splitk_fp8_rows_t8, 32u32, 1u32)
+            (&self.laminar.qwen4_hc_down_splitk_fp8_rows_t8, 32u32, 1u32)
         } else if rows <= 8 {
-            (&self.hc_down_splitk_fp8_rows, 16u32, 1u32)
+            (&self.laminar.qwen4_hc_down_splitk_fp8_rows, 16u32, 1u32)
         } else {
             (
-                &self.hc_down_splitk_fp8_rows16,
+                &self.laminar.qwen4_hc_down_splitk_fp8_rows16,
                 16u32,
                 u32::try_from(rows.div_ceil(16))?,
             )
@@ -1350,50 +1248,45 @@ impl Qwen4Ops {
                 .i32(stride_i);
             // SAFETY: buffer shapes validated above; only read-only `down_s` is preloaded before `pdl_wait()`.
             unsafe {
-                red_args.launch_pdl(stream, &self.hc_down_reduce_silu, red_cfg)?;
+                red_args.launch_pdl(stream, &self.laminar.qwen4_hc_down_reduce_silu, red_cfg)?;
             }
             pre_down_buf.device_ptr(stream).0
         } else {
             0u64
         };
 
-        let up_cfg = if rows > 8 {
-            LaunchConfig {
-                grid_dim: ((HIDDEN / 16) as u32, row_tiles, 1),
-                block_dim: (BLOCK_256, 1, 1),
-                shared_mem_bytes: 0,
-            }
-        } else {
-            LaunchConfig {
-                grid_dim: ((HIDDEN / 16) as u32, 1, 1),
-                block_dim: (BLOCK_128, 1, 1),
-                shared_mem_bytes: 0,
-            }
+        if rows > 8 {
+            return self.laminar.launch_qwen4_hc_up_mix_fp8_rows16(
+                stream,
+                ((HIDDEN / 16) as u32, row_tiles, 1),
+                &up_q,
+                &up_s,
+                pre_down_buf,
+                &hn,
+                &mut mixed,
+                rows_i,
+            );
+        }
+        let up_cfg = LaunchConfig {
+            grid_dim: ((HIDDEN / 16) as u32, 1, 1),
+            block_dim: (BLOCK_128, 1, 1),
+            shared_mem_bytes: 0,
         };
         let mut up_args = KernelArgs::default();
-        up_args.ptr(&up_q, stream).ptr(&up_s, stream);
-        let up_fn = if rows > 8 {
-            up_args
-                .ptr(pre_down_buf, stream)
-                .ptr(&hn, stream)
-                .ptr_mut(&mut mixed, stream)
-                .i32(rows_i);
-            &self.hc_up_mix_fp8_rows16
-        } else {
-            up_args
-                .ptr(&down_s, stream)
-                .ptr(partials, stream)
-                .u64(pre_down_ptr)
-                .ptr(&hn, stream)
-                .ptr_mut(&mut mixed, stream)
-                .u64(inj_out_ptr)
-                .i32(rows_i)
-                .i32(stride_i);
-            &self.hc_up_mix_fp8_rows
-        };
+        up_args
+            .ptr(&up_q, stream)
+            .ptr(&up_s, stream)
+            .ptr(&down_s, stream)
+            .ptr(partials, stream)
+            .u64(pre_down_ptr)
+            .ptr(&hn, stream)
+            .ptr_mut(&mut mixed, stream)
+            .u64(inj_out_ptr)
+            .i32(rows_i)
+            .i32(stride_i);
         // SAFETY: buffer shapes validated above; only read-only weights/scales are preloaded before `pdl_wait()`.
         unsafe {
-            up_args.launch_pdl(stream, up_fn, up_cfg)?;
+            up_args.launch_pdl(stream, &self.laminar.qwen4_hc_up_mix_fp8_rows, up_cfg)?;
         }
         Ok(())
     }
@@ -1514,35 +1407,21 @@ impl Qwen4Ops {
         hidden: usize,
         hc_count: usize,
     ) -> anyhow::Result<()> {
-        let mut hyper = hyper.view_mut();
-        let block_out = block_out.view();
-        let inj_w = inj_w.view();
         let hc_hidden = hc_count * hidden;
-        let cfg = LaunchConfig {
-            grid_dim: (
+        self.laminar.launch_qwen4_hc_inject(
+            stream,
+            (
                 u32::try_from(rows)?,
                 u32::try_from(hc_hidden.div_ceil(BLOCK_256 as usize))?,
                 1,
             ),
-            block_dim: (BLOCK_256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let rows_i = i32::try_from(rows)?;
-        let hidden_i = i32::try_from(hidden)?;
-        let hc_i = i32::try_from(hc_count)?;
-        // SAFETY: buffer shapes validated by model allocation.
-        unsafe {
-            stream
-                .launch_builder(&self.hc_inject)
-                .arg(&mut hyper)
-                .arg(&block_out)
-                .arg(&inj_w)
-                .arg(&rows_i)
-                .arg(&hidden_i)
-                .arg(&hc_i)
-                .launch(cfg)?;
-        }
-        Ok(())
+            hyper,
+            block_out,
+            inj_w,
+            i32::try_from(rows)?,
+            i32::try_from(hidden)?,
+            i32::try_from(hc_count)?,
+        )
     }
 
     /// Fused in-place broadcast injection + next sublayer Gemma-style 1-centered RMSNorm:
@@ -1565,42 +1444,26 @@ impl Qwen4Ops {
         hc_count: usize,
         eps: f32,
     ) -> anyhow::Result<()> {
-        let mut hyper = hyper.view_mut();
-        let block_out = block_out.view();
-        let inj_w = inj_w.view();
-        let norm_w = norm_w.view();
-        let mut hyper_normed = hyper_normed.view_mut();
+        let norm_w_len = norm_w.view().len();
         ensure!(
-            norm_w.len() == hidden || norm_w.len() == hc_count * hidden,
-            "hc_inject_rms_norm_1p weight len {} must be {hidden} or {}",
-            norm_w.len(),
+            norm_w_len == hidden || norm_w_len == hc_count * hidden,
+            "hc_inject_rms_norm_1p weight len {norm_w_len} must be {hidden} or {}",
             hc_count * hidden
         );
-        let cfg = LaunchConfig {
-            grid_dim: (u32::try_from(rows)?, u32::try_from(hc_count)?, 1),
-            block_dim: (BLOCK_256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let rows_i = i32::try_from(rows)?;
-        let hidden_i = i32::try_from(hidden)?;
-        let hc_i = i32::try_from(hc_count)?;
-        let wlen_i = i32::try_from(norm_w.len())?;
-        let mut args = KernelArgs::default();
-        args.ptr_mut(&mut hyper, stream)
-            .ptr(&block_out, stream)
-            .ptr(&inj_w, stream)
-            .ptr(&norm_w, stream)
-            .ptr_mut(&mut hyper_normed, stream)
-            .i32(rows_i)
-            .i32(hidden_i)
-            .i32(hc_i)
-            .i32(wlen_i)
-            .f32(eps);
-        // SAFETY: buffer shapes validated above; only read-only `norm_w` is preloaded before `pdl_wait()`.
-        unsafe {
-            args.launch_pdl(stream, &self.hc_inject_rms_norm_1p, cfg)?;
-        }
-        Ok(())
+        self.laminar.launch_qwen4_hc_inject_rms_norm_1p(
+            stream,
+            (u32::try_from(rows)?, u32::try_from(hc_count)?, 1),
+            hyper,
+            block_out,
+            inj_w,
+            norm_w,
+            hyper_normed,
+            i32::try_from(rows)?,
+            i32::try_from(hidden)?,
+            i32::try_from(hc_count)?,
+            i32::try_from(norm_w_len)?,
+            eps,
+        )
     }
 
     /// Prefill fused HC residual inject + RMSNorm-1p + optional per-32 MXFP8 quantization +
@@ -2897,9 +2760,9 @@ impl Qwen4Ops {
                     .f32(eps)
                     .f32(rope_theta);
                 let upd_fn = if idx_fp8 {
-                    &self.qsa_indexer_update_k_fp8
+                    &self.laminar.qwen4_qsa_indexer_update_k_fp8
                 } else {
-                    &self.qsa_indexer_update_k
+                    &self.laminar.qwen4_qsa_indexer_update_k
                 };
                 upd_args.launch_pdl(stream, upd_fn, upd_cfg)?;
             }
@@ -3278,7 +3141,7 @@ impl Qwen4Ops {
                 if nvfp4 {
                     &self.qsa_prep_kv_nvfp4
                 } else {
-                    &self.qsa_prep_kv_fp8
+                    &self.laminar.qwen4_qsa_prep_kv_fp8
                 },
                 LaunchConfig {
                     grid_dim: (
@@ -3803,7 +3666,7 @@ impl Qwen4Ops {
                 .i32(gb_i);
             split_args.launch_pdl(
                 stream,
-                &self.qsa_attention_fp8_split_gqa8,
+                &self.laminar.qwen4_qsa_attention_fp8_split_gqa8,
                 LaunchConfig {
                     grid_dim: (
                         u32::try_from(rows)?,
@@ -3814,21 +3677,17 @@ impl Qwen4Ops {
                     shared_mem_bytes: 0,
                 },
             )?;
-            let red_cfg = LaunchConfig {
-                grid_dim: (u32::try_from(rows)?, u32::try_from(num_q_heads)?, 8),
-                block_dim: (32, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut red_args = KernelArgs::default();
-            red_args
-                .ptr(&split.part_m, stream)
-                .ptr(&split.part_l, stream)
-                .ptr(&split.part_o, stream)
-                .ptr(&gate, stream)
-                .ptr_mut(&mut attn_out, stream)
-                .i32(rows_i)
-                .i32(nq_i);
-            red_args.launch_pdl(stream, &self.qsa_attention_fp8_split_reduce, red_cfg)?;
+            self.laminar.launch_qwen4_qsa_attention_fp8_split_reduce(
+                stream,
+                (u32::try_from(rows)?, u32::try_from(num_q_heads)?, 8),
+                &split.part_m,
+                &split.part_l,
+                &split.part_o,
+                &gate,
+                &mut attn_out,
+                rows_i,
+                nq_i,
+            )?;
         }
         Ok(())
     }
@@ -4157,22 +4016,22 @@ impl Qwen4Ops {
                         block_dim: (64, 1, 1),
                         shared_mem_bytes: 0,
                     };
-                    sp_args.launch_pdl(stream, &self.qsa_attention_fp8_split_gqa8, sp_cfg)?;
-                    let mut red_args = KernelArgs::default();
-                    red_args
-                        .ptr(&stage.split.part_m, stream)
-                        .ptr(&stage.split.part_l, stream)
-                        .ptr(&stage.split.part_o, stream)
-                        .ptr(&gate_slice, stream)
-                        .ptr_mut(&mut out_slice, stream)
-                        .i32(tile_i)
-                        .i32(nq_i);
-                    let red_cfg = LaunchConfig {
-                        grid_dim: (u32::try_from(tile)?, u32::try_from(num_q_heads)?, 8),
-                        block_dim: (32, 1, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    red_args.launch_pdl(stream, &self.qsa_attention_fp8_split_reduce, red_cfg)?;
+                    sp_args.launch_pdl(
+                        stream,
+                        &self.laminar.qwen4_qsa_attention_fp8_split_gqa8,
+                        sp_cfg,
+                    )?;
+                    self.laminar.launch_qwen4_qsa_attention_fp8_split_reduce(
+                        stream,
+                        (u32::try_from(tile)?, u32::try_from(num_q_heads)?, 8),
+                        &stage.split.part_m,
+                        &stage.split.part_l,
+                        &stage.split.part_o,
+                        &gate_slice,
+                        &mut out_slice,
+                        tile_i,
+                        nq_i,
+                    )?;
                 } else {
                     stream
                         .launch_builder(&self.qsa_attention_fp8_staged)
@@ -4420,36 +4279,34 @@ impl Qwen4Ops {
                 .i32(inter_i)
                 .i32(hidden_i);
 
-            let dn_cfg = LaunchConfig {
-                grid_dim: (u32::try_from(down_tiles)?, 1, 1),
-                block_dim: (BLOCK_128, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut dn_args = KernelArgs::default();
-            dn_args
-                .ptr(&*mid, stream)
-                .ptr(topk_ids, stream)
-                .ptr(topk_weights, stream)
-                .ptr(down_w, stream)
-                .ptr(down_s, stream)
-                .ptr(down_s2, stream)
-                .ptr(&shared_out, stream)
-                .ptr(&shared_gate, stream)
-                .ptr_mut(&mut out, stream)
-                .i32(tk_i)
-                .i32(inter_i)
-                .i32(hidden_i);
             // SAFETY: decode-specialized PDL launches with verified dimensions; no pre-wait global loads.
             unsafe {
-                gu_args.launch_pdl(stream, &self.experts_gate_up_decode, gu_cfg)?;
+                gu_args.launch_pdl(
+                    stream,
+                    &self.laminar.qwen4_experts_gate_up_nvfp4_decode,
+                    gu_cfg,
+                )?;
             }
             if let Some(ev) = shared_ready {
                 stream.wait(ev)?;
             }
-            // SAFETY: `shared_out` is visible after optional `stream.wait(ev)`.
-            unsafe {
-                dn_args.launch_pdl(stream, &self.experts_down_combine_decode, dn_cfg)?;
-            }
+            self.laminar
+                .launch_stdlib_qwen4_experts_down_combine_nvfp4_decode(
+                    stream,
+                    (u32::try_from(down_tiles)?, 1, 1),
+                    &*mid,
+                    topk_ids,
+                    topk_weights,
+                    down_w,
+                    down_s,
+                    down_s2,
+                    &shared_out,
+                    &shared_gate,
+                    &mut out,
+                    tk_i,
+                    inter_i,
+                    hidden_i,
+                )?;
         } else {
             // SAFETY: multi-row launch with verified dimensions.
             unsafe {
@@ -4650,7 +4507,7 @@ impl Qwen4Ops {
             .i32(norm_i);
         // SAFETY: buffer shapes validated above; no pre-wait global loads.
         unsafe {
-            args.launch_pdl(stream, &self.moe_router_dedup_256, cfg)?;
+            args.launch_pdl(stream, &self.laminar.qwen4_moe_router_dedup_256, cfg)?;
         }
         Ok(())
     }
@@ -4771,83 +4628,6 @@ impl Qwen4Ops {
         let inter_i = i32::try_from(inter)?;
         let hidden_i = i32::try_from(hidden)?;
 
-        let (gu_fn, gu_cfg, dn_fn, dn_cfg) = if rows <= 8 || (exact_simt && rows <= 32) {
-            // Keep `rows <= 8` (and `exact_simt` speculative verify up to `w = 32`) on pure SIMT
-            // for 100% 0-ULP parity with `B = 1` (and faster than mma16 on `MTP_FUSED_R16`).
-            (
-                &self.experts_gate_up_dedup,
-                LaunchConfig {
-                    grid_dim: (u32::try_from(inter / 8)?, max_unique, 1),
-                    block_dim: (BLOCK_256, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                &self.experts_down_dedup,
-                LaunchConfig {
-                    grid_dim: (u32::try_from(hidden / 32)?, max_unique, 1),
-                    block_dim: (BLOCK_128, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-            )
-        } else {
-            let (gf, df) = if rows <= 16 {
-                (
-                    &self.experts_gate_up_dedup_mma16,
-                    &self.experts_down_dedup_mma16,
-                )
-            } else if rows <= 32 {
-                (
-                    &self.experts_gate_up_dedup_mma32,
-                    &self.experts_down_dedup_mma32,
-                )
-            } else {
-                (
-                    &self.experts_gate_up_dedup_mma64,
-                    &self.experts_down_dedup_mma64,
-                )
-            };
-            (
-                gf,
-                LaunchConfig {
-                    grid_dim: (u32::try_from(inter / 32)?, max_unique, 1),
-                    block_dim: (BLOCK_128, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                df,
-                LaunchConfig {
-                    grid_dim: (u32::try_from(hidden / 32)?, max_unique, 1),
-                    block_dim: (64, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-            )
-        };
-
-        let mut gu_args = KernelArgs::default();
-        gu_args
-            .ptr(&x, stream)
-            .ptr(dedup_meta, stream)
-            .ptr(dedup_count, stream)
-            .ptr(gate_w, stream)
-            .ptr(gate_s, stream)
-            .ptr(gate_s2, stream)
-            .ptr(up_w, stream)
-            .ptr(up_s, stream)
-            .ptr(up_s2, stream)
-            .ptr_mut(&mut *mid, stream)
-            .i32(inter_i)
-            .i32(hidden_i);
-
-        let mut dn_args = KernelArgs::default();
-        dn_args
-            .ptr(&*mid, stream)
-            .ptr(dedup_meta, stream)
-            .ptr(dedup_count, stream)
-            .ptr(down_w, stream)
-            .ptr(down_s, stream)
-            .ptr(down_s2, stream)
-            .ptr_mut(&mut *down_part, stream)
-            .i32(inter_i)
-            .i32(hidden_i);
-
         let red_cfg = LaunchConfig {
             grid_dim: (u32::try_from(rows)?, u32::try_from(hidden / 256)?, 1),
             block_dim: (32, 1, 1),
@@ -4872,15 +4652,144 @@ impl Qwen4Ops {
         {
             stream.wait(ev)?;
         }
+        let dn_grid = (u32::try_from(hidden / 32)?, max_unique, 1);
+        if rows <= 8 || (exact_simt && rows <= 32) {
+            // Keep `rows <= 8` (and `exact_simt` speculative verify up to `w = 32`) on pure SIMT
+            // for 100% 0-ULP parity with `B = 1` (and faster than mma16 on `MTP_FUSED_R16`).
+            let gu_grid = (u32::try_from(inter / 8)?, max_unique, 1);
+            self.laminar.launch_qwen4_experts_gate_up_nvfp4_dedup(
+                stream,
+                gu_grid,
+                &x,
+                dedup_meta,
+                dedup_count,
+                gate_w,
+                gate_s,
+                gate_s2,
+                up_w,
+                up_s,
+                up_s2,
+                mid,
+                inter_i,
+                hidden_i,
+            )?;
+            self.laminar.launch_qwen4_experts_down_nvfp4_dedup(
+                stream,
+                dn_grid,
+                &*mid,
+                dedup_meta,
+                dedup_count,
+                down_w,
+                down_s,
+                down_s2,
+                down_part,
+                inter_i,
+                hidden_i,
+            )?;
+        } else {
+            let gu_grid = (u32::try_from(inter / 32)?, max_unique, 1);
+            if rows <= 16 {
+                self.laminar
+                    .launch_qwen4_experts_gate_up_nvfp4_dedup_mma16(
+                        stream,
+                        gu_grid,
+                        &x,
+                        dedup_meta,
+                        dedup_count,
+                        gate_w,
+                        gate_s,
+                        gate_s2,
+                        up_w,
+                        up_s,
+                        up_s2,
+                        mid,
+                        inter_i,
+                        hidden_i,
+                    )?;
+                self.laminar.launch_qwen4_experts_down_nvfp4_dedup_mma16(
+                    stream,
+                    dn_grid,
+                    &*mid,
+                    dedup_meta,
+                    dedup_count,
+                    down_w,
+                    down_s,
+                    down_s2,
+                    down_part,
+                    inter_i,
+                    hidden_i,
+                )?;
+            } else if rows <= 32 {
+                self.laminar
+                    .launch_qwen4_experts_gate_up_nvfp4_dedup_mma32(
+                        stream,
+                        gu_grid,
+                        &x,
+                        dedup_meta,
+                        dedup_count,
+                        gate_w,
+                        gate_s,
+                        gate_s2,
+                        up_w,
+                        up_s,
+                        up_s2,
+                        mid,
+                        inter_i,
+                        hidden_i,
+                    )?;
+                self.laminar.launch_qwen4_experts_down_nvfp4_dedup_mma32(
+                    stream,
+                    dn_grid,
+                    &*mid,
+                    dedup_meta,
+                    dedup_count,
+                    down_w,
+                    down_s,
+                    down_s2,
+                    down_part,
+                    inter_i,
+                    hidden_i,
+                )?;
+            } else {
+                self.laminar
+                    .launch_qwen4_experts_gate_up_nvfp4_dedup_mma64(
+                        stream,
+                        gu_grid,
+                        &x,
+                        dedup_meta,
+                        dedup_count,
+                        gate_w,
+                        gate_s,
+                        gate_s2,
+                        up_w,
+                        up_s,
+                        up_s2,
+                        mid,
+                        inter_i,
+                        hidden_i,
+                    )?;
+                self.laminar.launch_qwen4_experts_down_nvfp4_dedup_mma64(
+                    stream,
+                    dn_grid,
+                    &*mid,
+                    dedup_meta,
+                    dedup_count,
+                    down_w,
+                    down_s,
+                    down_s2,
+                    down_part,
+                    inter_i,
+                    hidden_i,
+                )?;
+            }
+        }
+        if rows > 8
+            && let Some(ev) = shared_ready
+        {
+            stream.wait(ev)?;
+        }
         // SAFETY: buffer shapes validated above; `shared_out` is visible before `experts_reduce_shared`.
         unsafe {
-            gu_args.launch_pdl(stream, gu_fn, gu_cfg)?;
-            dn_args.launch_pdl(stream, dn_fn, dn_cfg)?;
-            if rows > 8
-                && let Some(ev) = shared_ready
-            {
-                stream.wait(ev)?;
-            }
             red_args.launch_pdl(stream, &self.experts_reduce_shared, red_cfg)?;
         }
         Ok(())
@@ -5515,27 +5424,16 @@ impl Qwen4Ops {
         count: usize,
         stride: usize,
     ) -> anyhow::Result<()> {
-        let vals = vals.view();
-        let idxs = idxs.view();
-        let mut out_ids = out_ids.view_mut();
-        let mut args = KernelArgs::default();
-        args.ptr(&vals, stream)
-            .ptr(&idxs, stream)
-            .ptr_mut(&mut out_ids, stream)
-            .i32(i32::try_from(rows)?)
-            .i32(i32::try_from(count)?)
-            .i32(i32::try_from(stride)?);
-        let cfg = LaunchConfig {
-            grid_dim: (u32::try_from(rows)?, 1, 1),
-            block_dim: (BLOCK_256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: `vals` and `idxs` hold `rows * stride` elements (`count <= stride`), and
-        // `out_ids` has `>= rows` elements.
-        unsafe {
-            args.launch_pdl(stream, &self.argmax_partials, cfg)?;
-        }
-        Ok(())
+        self.laminar.launch_qwen4_argmax_partials(
+            stream,
+            (u32::try_from(rows)?, 1, 1),
+            vals,
+            idxs,
+            out_ids,
+            i32::try_from(rows)?,
+            i32::try_from(count)?,
+            i32::try_from(stride)?,
+        )
     }
 
     /// Quantizes BF16 routed experts `[experts, rows_per_expert, k]` into ModelOpt Four-Over-Six
@@ -5717,29 +5615,22 @@ impl Qwen4Ops {
                 && out_meta.len() >= 4
         );
 
-        let mut head_args = KernelArgs::default();
-        head_args
-            .ptr(w, stream)
-            .ptr(s, stream)
-            .ptr(s2, stream)
-            .ptr(&x, stream)
-            .ptr_mut(&mut *partial_vals, stream)
-            .ptr_mut(&mut *partial_idxs, stream)
-            .ptr_mut(&mut *partial_vals2, stream)
-            .ptr_mut(&mut *partial_idxs2, stream)
-            .ptr_mut(&mut *partial_sum_exp, stream)
-            .i32(i32::try_from(vocab)?)
-            .i32(i32::try_from(head_limit)?)
-            .i32(i32::try_from(tail_start)?);
-        let head_cfg = LaunchConfig {
-            grid_dim: (u32::try_from(tiles)?, 1, 1),
-            block_dim: (BLOCK_256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: only read-only weights `(w, s, s2)` are preloaded before `pdl_wait()`.
-        unsafe {
-            head_args.launch_pdl(stream, &self.lm_head_nvfp4_argmax_1row, head_cfg)?;
-        }
+        self.laminar.launch_qwen4_lm_head_nvfp4_argmax_1row(
+            stream,
+            (u32::try_from(tiles)?, 1, 1),
+            w,
+            s,
+            s2,
+            &x,
+            partial_vals,
+            partial_idxs,
+            partial_vals2,
+            partial_idxs2,
+            partial_sum_exp,
+            i32::try_from(vocab)?,
+            i32::try_from(head_limit)?,
+            i32::try_from(tail_start)?,
+        )?;
 
         let mut red_args = KernelArgs::default();
         red_args
@@ -6317,7 +6208,11 @@ impl Qwen4Ops {
         };
         // SAFETY: only read-only weights `(w, s, s2)` are preloaded before `pdl_wait()`.
         unsafe {
-            head_args.launch_pdl(stream, &self.lm_head_nvfp4_argmax_1row, head_cfg)?;
+            head_args.launch_pdl(
+                stream,
+                &self.laminar.qwen4_lm_head_nvfp4_argmax_1row,
+                head_cfg,
+            )?;
         }
         self.argmax_partials(stream, partial_vals, partial_idxs, out_id, 1, tiles, tiles)
     }
@@ -6364,33 +6259,61 @@ impl Qwen4Ops {
             "lm_head_nvfp4_argmax_rows partials too small for {rows} x {cta_tiles}"
         );
 
-        let mut head_args = KernelArgs::default();
-        head_args
-            .ptr(w, stream)
-            .ptr(s, stream)
-            .ptr(s2, stream)
-            .ptr(&x, stream)
-            .ptr_mut(&mut *partial_vals, stream)
-            .ptr_mut(&mut *partial_idxs, stream)
-            .i32(i32::try_from(rows)?)
-            .i32(i32::try_from(vocab)?);
-        let head_cfg = LaunchConfig {
-            grid_dim: (u32::try_from(cta_tiles)?, 1, 1),
-            block_dim: (BLOCK_256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let func = if rows <= 8 {
-            &self.lm_head_nvfp4_argmax_rows
+        let grid_dim = (u32::try_from(cta_tiles)?, 1, 1);
+        let rows_i = i32::try_from(rows)?;
+        let vocab_i = i32::try_from(vocab)?;
+        if rows <= 8 {
+            self.laminar.launch_qwen4_lm_head_nvfp4_argmax_rows(
+                stream,
+                grid_dim,
+                w,
+                s,
+                s2,
+                &x,
+                partial_vals,
+                partial_idxs,
+                rows_i,
+                vocab_i,
+            )?;
         } else if rows <= 16 {
-            &self.lm_head_nvfp4_argmax_rows16
+            self.laminar.launch_qwen4_lm_head_nvfp4_argmax_rows16(
+                stream,
+                grid_dim,
+                w,
+                s,
+                s2,
+                &x,
+                partial_vals,
+                partial_idxs,
+                rows_i,
+                vocab_i,
+            )?;
         } else if rows <= 32 {
-            &self.lm_head_nvfp4_argmax_rows32
+            self.laminar.launch_qwen4_lm_head_nvfp4_argmax_rows32(
+                stream,
+                grid_dim,
+                w,
+                s,
+                s2,
+                &x,
+                partial_vals,
+                partial_idxs,
+                rows_i,
+                vocab_i,
+            )?;
         } else {
-            &self.lm_head_nvfp4_argmax_rows64
-        };
-        // SAFETY: only read-only weights `(w, s, s2)` are preloaded before `pdl_wait()`.
-        unsafe {
-            head_args.launch_pdl(stream, func, head_cfg)?;
+            self.laminar.launch_qwen4_lm_head_nvfp4_argmax_rows64(
+                stream,
+                grid_dim,
+                w,
+                s,
+                s2,
+                &x,
+                partial_vals,
+                partial_idxs,
+                rows_i,
+                vocab_i,
+            )?;
         }
         self.argmax_partials(
             stream,
@@ -6872,44 +6795,71 @@ impl Qwen4Ops {
             }
             return Ok(());
         }
-        let (func, tile_rows, row_tiles) = if rows <= 8 {
+        let rows_i = i32::try_from(rows)?;
+        let n0_i = i32::try_from(n0)?;
+        let n1_i = i32::try_from(n1)?;
+        if rows <= 8 {
             if n0 + n1 > 128 {
-                (&self.small_bf16_k2048_rows_t8, 8usize, 1u32)
-            } else {
-                (&self.small_bf16_k2048_rows, 4usize, 1u32)
+                return self.laminar.launch_qwen4_small_bf16_k2048_rows_t8(
+                    stream,
+                    (u32::try_from((n0 + n1).div_ceil(8))?, 1, 1),
+                    &w0,
+                    &w1,
+                    &x,
+                    &mut out0,
+                    &mut out1,
+                    rows_i,
+                    n0_i,
+                    n1_i,
+                );
             }
-        } else if n0 + n1 <= 64 {
-            (
-                &self.small_bf16_k2048_rows,
-                4usize,
-                u32::try_from(rows.div_ceil(8))?,
-            )
-        } else {
-            (
-                &self.small_bf16_k2048_rows16,
-                8usize,
-                u32::try_from(rows.div_ceil(16))?,
-            )
-        };
-        let cfg = LaunchConfig {
-            grid_dim: (u32::try_from((n0 + n1).div_ceil(tile_rows))?, row_tiles, 1),
-            block_dim: (BLOCK_256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut args = KernelArgs::default();
-        args.ptr(&w0, stream)
-            .ptr(&w1, stream)
-            .ptr(&x, stream)
-            .ptr_mut(&mut out0, stream)
-            .ptr_mut(&mut out1, stream)
-            .i32(i32::try_from(rows)?)
-            .i32(i32::try_from(n0)?)
-            .i32(i32::try_from(n1)?);
-        // SAFETY: buffer shapes validated above; kernel preloads read-only weights before `pdl_wait()`.
-        unsafe {
-            args.launch_pdl(stream, func, cfg)?;
+            return self.laminar.launch_qwen4_small_bf16_k2048_rows(
+                stream,
+                (u32::try_from((n0 + n1).div_ceil(4))?, 1, 1),
+                &w0,
+                &w1,
+                &x,
+                &mut out0,
+                &mut out1,
+                rows_i,
+                n0_i,
+                n1_i,
+            );
         }
-        Ok(())
+        if n0 + n1 <= 64 {
+            return self.laminar.launch_qwen4_small_bf16_k2048_rows(
+                stream,
+                (
+                    u32::try_from((n0 + n1).div_ceil(4))?,
+                    u32::try_from(rows.div_ceil(8))?,
+                    1,
+                ),
+                &w0,
+                &w1,
+                &x,
+                &mut out0,
+                &mut out1,
+                rows_i,
+                n0_i,
+                n1_i,
+            );
+        }
+        self.laminar.launch_qwen4_small_bf16_k2048_rows16(
+            stream,
+            (
+                u32::try_from((n0 + n1).div_ceil(8))?,
+                u32::try_from(rows.div_ceil(16))?,
+                1,
+            ),
+            &w0,
+            &w1,
+            &x,
+            &mut out0,
+            &mut out1,
+            rows_i,
+            n0_i,
+            n1_i,
+        )
     }
 
     /// Fused MoE router BF16 GEMV (`[256, 2048]`) + `shared_expert_gate` (`[1, 2048]`) +
@@ -6945,6 +6895,26 @@ impl Qwen4Ops {
             (1..=16).contains(&top_k),
             "moe_router_gemv_top8_bf16 requires 1..=16 top_k"
         );
+        if rows == 1 {
+            ensure!(router_w.view().len() >= 256 * 2048 && shared_gate_w.view().len() >= 2048);
+            ensure!(x.view().len() >= rows * 2048 && router_logits.view_mut().len() >= rows * 256);
+            ensure!(shared_gate_out.view_mut().len() >= rows && !done_counter.is_empty());
+            ensure!(topk_ids.len() >= rows * top_k && topk_weights.len() >= rows * top_k);
+            return self.laminar.launch_qwen4_moe_router_gemv_top8_bf16_1row(
+                stream,
+                laminar_bindings::Qwen4LaminarKernels::qwen4_moe_router_gemv_top8_bf16_1row_default_grid(),
+                router_w,
+                shared_gate_w,
+                x,
+                router_logits,
+                shared_gate_out,
+                topk_ids,
+                topk_weights,
+                done_counter,
+                i32::try_from(top_k)?,
+                i32::from(norm_topk),
+            );
+        }
         let router_w = router_w.view();
         let shared_gate_w = shared_gate_w.view();
         let x = x.view();
@@ -6954,30 +6924,6 @@ impl Qwen4Ops {
         ensure!(x.len() >= rows * 2048 && router_logits.len() >= rows * 256);
         ensure!(shared_gate_out.len() >= rows && !done_counter.is_empty());
         ensure!(topk_ids.len() >= rows * top_k && topk_weights.len() >= rows * top_k);
-
-        if rows == 1 {
-            let cfg = LaunchConfig {
-                grid_dim: (257, 1, 1),
-                block_dim: (BLOCK_128, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut args = KernelArgs::default();
-            args.ptr(&router_w, stream)
-                .ptr(&shared_gate_w, stream)
-                .ptr(&x, stream)
-                .ptr_mut(&mut router_logits, stream)
-                .ptr_mut(&mut shared_gate_out, stream)
-                .ptr_mut(topk_ids, stream)
-                .ptr_mut(topk_weights, stream)
-                .ptr_mut(done_counter, stream)
-                .i32(i32::try_from(top_k)?)
-                .i32(i32::from(norm_topk));
-            // SAFETY: buffer shapes validated above; kernel preloads read-only weights before `pdl_wait()`.
-            unsafe {
-                args.launch_pdl(stream, &self.moe_router_gemv_top8_bf16_1row, cfg)?;
-            }
-            return Ok(());
-        }
 
         let cfg = LaunchConfig {
             grid_dim: (33, 1, 1),
@@ -7094,10 +7040,18 @@ impl Qwen4Ops {
                 16usize,
                 u32::try_from(rows.div_ceil(16))?,
             ),
-            (2048, 1) => (&self.linear_fp8_k2048_warp_rows, 64u32, 16usize, 1u32),
-            (2048, 2..=8) if !cfg!(sm89) => {
-                (&self.linear_fp8_k2048_warp_rows, 64u32, 16usize, 1u32)
-            }
+            (2048, 1) => (
+                &self.laminar.qwen4_linear_fp8_k2048_warp_rows,
+                64u32,
+                16usize,
+                1u32,
+            ),
+            (2048, 2..=8) if !cfg!(sm89) => (
+                &self.laminar.qwen4_linear_fp8_k2048_warp_rows,
+                64u32,
+                16usize,
+                1u32,
+            ),
             (2048, 2..=8) => (&self.linear_fp8_k2048_warp_rows_b8, 64u32, 32usize, 1u32),
             (2048, 9..=128) => (
                 &self.linear_fp8_k2048_warp_rows16,
@@ -8674,7 +8628,11 @@ impl Qwen4Ops {
                 .i32(hidden_i);
             // SAFETY: decode-specialized PDL launch with verified dimensions.
             unsafe {
-                gu_args.launch_pdl(stream, &self.experts_gate_up_decode, gu_cfg)?;
+                gu_args.launch_pdl(
+                    stream,
+                    &self.laminar.qwen4_experts_gate_up_nvfp4_decode,
+                    gu_cfg,
+                )?;
             }
             if let Some(ev) = shared_ready {
                 stream.wait(ev)?;
@@ -9100,6 +9058,9 @@ impl Qwen4Ops {
                     shared_mem_bytes: 0,
                 })?;
             if use_nvfp4_tc {
+                // Non-PDL launch on first `quantize_rows_nvfp4` guarantees `expert_group` has
+                // finished writing `tiles`/`group_counts`/`perm` before `pdl_trigger()` releases
+                // `experts_gate_up_nvfp4_tc`'s pre-wait weight preloads.
                 stream
                     .launch_builder(&self.quantize_rows_nvfp4)
                     .arg(&x)
@@ -9113,29 +9074,33 @@ impl Qwen4Ops {
                         block_dim: (BLOCK_256, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
-                stream
-                    .launch_builder(&self.experts_gate_up_nvfp4_tc)
-                    .arg(&scratch.q_val)
-                    .arg(&scratch.q_scales)
-                    .arg(&scratch.q_outer)
-                    .arg(gate_w)
-                    .arg(gate_s)
-                    .arg(gate_s2)
-                    .arg(up_w)
-                    .arg(up_s)
-                    .arg(up_s2)
-                    .arg(&mut *mid)
-                    .arg(&scratch.perm)
-                    .arg(&scratch.tiles)
-                    .arg(&scratch.group_counts)
-                    .arg(&inter_i)
-                    .arg(&hidden_i)
-                    .arg(&tk_i)
-                    .launch(LaunchConfig {
+                let mut gu_args = KernelArgs::default();
+                gu_args
+                    .ptr(&scratch.q_val, stream)
+                    .ptr(&scratch.q_scales, stream)
+                    .ptr(&scratch.q_outer, stream)
+                    .ptr(gate_w, stream)
+                    .ptr(gate_s, stream)
+                    .ptr(gate_s2, stream)
+                    .ptr(up_w, stream)
+                    .ptr(up_s, stream)
+                    .ptr(up_s2, stream)
+                    .ptr_mut(&mut *mid, stream)
+                    .ptr(&scratch.perm, stream)
+                    .ptr(&scratch.tiles, stream)
+                    .ptr(&scratch.group_counts, stream)
+                    .i32(inter_i)
+                    .i32(hidden_i)
+                    .i32(tk_i);
+                gu_args.launch_pdl(
+                    stream,
+                    &self.experts_gate_up_nvfp4_tc,
+                    LaunchConfig {
                         grid_dim: (u32::try_from(inter.div_ceil(64))?, max_tiles_u, 1),
                         block_dim: (BLOCK_256, 1, 1),
                         shared_mem_bytes: u32::try_from(GROUP_NVFP4_TC_SMEM)?,
-                    })?;
+                    },
+                )?;
                 stream
                     .launch_builder(&self.quantize_rows_nvfp4)
                     .arg(&*mid)
@@ -9149,44 +9114,52 @@ impl Qwen4Ops {
                         block_dim: (BLOCK_256, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
-                stream
-                    .launch_builder(&self.experts_down_nvfp4_tc)
-                    .arg(&scratch.q_val)
-                    .arg(&scratch.q_scales)
-                    .arg(&scratch.q_outer)
-                    .arg(down_w)
-                    .arg(down_s)
-                    .arg(down_s2)
-                    .arg(&mut scratch.down_pair)
-                    .arg(&scratch.perm)
-                    .arg(&scratch.tiles)
-                    .arg(&scratch.group_counts)
-                    .arg(&hidden_i)
-                    .arg(&inter_i)
-                    .arg(&tk_i)
-                    .launch(LaunchConfig {
+                let mut dn_args = KernelArgs::default();
+                dn_args
+                    .ptr(&scratch.q_val, stream)
+                    .ptr(&scratch.q_scales, stream)
+                    .ptr(&scratch.q_outer, stream)
+                    .ptr(down_w, stream)
+                    .ptr(down_s, stream)
+                    .ptr(down_s2, stream)
+                    .ptr_mut(&mut scratch.down_pair, stream)
+                    .ptr(&scratch.perm, stream)
+                    .ptr(&scratch.tiles, stream)
+                    .ptr(&scratch.group_counts, stream)
+                    .i32(hidden_i)
+                    .i32(inter_i)
+                    .i32(tk_i);
+                dn_args.launch_pdl(
+                    stream,
+                    &self.experts_down_nvfp4_tc,
+                    LaunchConfig {
                         grid_dim: (u32::try_from(hidden.div_ceil(128))?, max_tiles_u, 1),
                         block_dim: (BLOCK_256, 1, 1),
                         shared_mem_bytes: u32::try_from(GROUP_NVFP4_TC_SMEM)?,
-                    })?;
+                    },
+                )?;
                 if let Some(ev) = shared_ready {
                     stream.wait(ev)?;
                 }
-                stream
-                    .launch_builder(&self.experts_combine_shared)
-                    .arg(&scratch.down_pair)
-                    .arg(topk_weights)
-                    .arg(&shared_out)
-                    .arg(&shared_gate)
-                    .arg(&mut out)
-                    .arg(&rows_i)
-                    .arg(&tk_i)
-                    .arg(&hidden_i)
-                    .launch(LaunchConfig {
+                let mut comb_args = KernelArgs::default();
+                comb_args
+                    .ptr(&scratch.down_pair, stream)
+                    .ptr(topk_weights, stream)
+                    .ptr(&shared_out, stream)
+                    .ptr(&shared_gate, stream)
+                    .ptr_mut(&mut out, stream)
+                    .i32(rows_i)
+                    .i32(tk_i)
+                    .i32(hidden_i);
+                comb_args.launch_pdl(
+                    stream,
+                    &self.experts_combine_shared,
+                    LaunchConfig {
                         grid_dim: (u32::try_from(rows)?, 1, 1),
                         block_dim: (BLOCK_256, 1, 1),
                         shared_mem_bytes: 0,
-                    })?;
+                    },
+                )?;
             } else {
                 if scratch.down_pair.len() < pairs * hidden {
                     scratch.down_pair = stream.alloc_zeros::<bf16>(scratch.max_pairs * hidden)?;
@@ -10370,23 +10343,24 @@ impl Qwen4Ops {
                     shared_mem_bytes: 0,
                 },
             )?;
-            let red_cfg = LaunchConfig {
-                grid_dim: (u32::try_from(batch)?, u32::try_from(num_q_heads)?, 8),
-                block_dim: (32, 1, 1),
-                shared_mem_bytes: 0,
-            };
             if num_splits == QsaSplitScratch::SPLITS {
-                let mut red_args = KernelArgs::default();
-                red_args
-                    .ptr(&split.part_m, stream)
-                    .ptr(&split.part_l, stream)
-                    .ptr(&split.part_o, stream)
-                    .ptr(&gate, stream)
-                    .ptr_mut(&mut attn_out, stream)
-                    .i32(batch_i)
-                    .i32(nq_i);
-                red_args.launch_pdl(stream, &self.qsa_attention_fp8_split_reduce, red_cfg)?;
+                self.laminar.launch_qwen4_qsa_attention_fp8_split_reduce(
+                    stream,
+                    (u32::try_from(batch)?, u32::try_from(num_q_heads)?, 8),
+                    &split.part_m,
+                    &split.part_l,
+                    &split.part_o,
+                    &gate,
+                    &mut attn_out,
+                    batch_i,
+                    nq_i,
+                )?;
             } else {
+                let red_cfg = LaunchConfig {
+                    grid_dim: (u32::try_from(batch)?, u32::try_from(num_q_heads)?, 8),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
                 let mut red_args = KernelArgs::default();
                 red_args
                     .ptr(&split.part_m, stream)
@@ -10425,12 +10399,42 @@ impl Qwen4Ops {
         let (func, block_dim, tile_rows, row_tile) = match (k, rows) {
             (256, 1..=8) => (&self.linear_nvfp4_k256_rows, 32u32, 16usize, 8usize),
             (256, _) => (&self.linear_nvfp4_k256_rows16, 32u32, 16usize, 16usize),
-            (512, 1..=8) => (&self.linear_nvfp4_k512_rows, 64u32, 8usize, 8usize),
-            (512, _) => (&self.linear_nvfp4_k512_rows16, BLOCK_128, 16usize, 16usize),
-            (2048, 1..=8) => (&self.linear_nvfp4_k2048_rows, BLOCK_128, 16usize, 8usize),
-            (2048, _) => (&self.linear_nvfp4_k2048_rows16, BLOCK_256, 16usize, 16usize),
-            (4096, 1..=8) => (&self.linear_nvfp4_k4096_rows, BLOCK_128, 8usize, 8usize),
-            (4096, _) => (&self.linear_nvfp4_k4096_rows16, BLOCK_256, 16usize, 16usize),
+            (512, 1..=8) => (
+                &self.laminar.qwen4_linear_nvfp4_k512_rows,
+                64u32,
+                8usize,
+                8usize,
+            ),
+            (512, _) => (
+                &self.laminar.qwen4_linear_nvfp4_k512_rows16,
+                BLOCK_128,
+                16usize,
+                16usize,
+            ),
+            (2048, 1..=8) => (
+                &self.laminar.qwen4_linear_nvfp4_k2048_rows,
+                BLOCK_128,
+                16usize,
+                8usize,
+            ),
+            (2048, _) => (
+                &self.laminar.qwen4_linear_nvfp4_k2048_rows16,
+                BLOCK_256,
+                16usize,
+                16usize,
+            ),
+            (4096, 1..=8) => (
+                &self.laminar.qwen4_linear_nvfp4_k4096_rows,
+                BLOCK_128,
+                8usize,
+                8usize,
+            ),
+            (4096, _) => (
+                &self.laminar.qwen4_linear_nvfp4_k4096_rows16,
+                BLOCK_256,
+                16usize,
+                16usize,
+            ),
             (8192, _) => (&self.linear_nvfp4_k8192_rows16, BLOCK_256, 16usize, 16usize),
             _ => anyhow::bail!("linear_nvfp4_mma_rows unsupported k={k}"),
         };
@@ -10491,6 +10495,33 @@ impl Qwen4Ops {
             (1..=128).contains(&rows),
             "shared_gate_up_swiglu_nvfp4_rows requires 1..=128 rows"
         );
+        if rows <= 8 {
+            ensure!(
+                gate_w.view().len() >= inter * 1024
+                    && gate_s.view().len() >= inter * 128
+                    && gate_s2.view().len() >= inter
+            );
+            ensure!(
+                up_w.view().len() >= inter * 1024
+                    && up_s.view().len() >= inter * 128
+                    && up_s2.view().len() >= inter
+            );
+            ensure!(x.view().len() >= rows * 2048 && act_out.view_mut().len() >= rows * inter);
+            return self.laminar.launch_qwen4_shared_gate_up_swiglu_nvfp4_rows(
+                stream,
+                (u32::try_from(inter.div_ceil(4))?, 1, 1),
+                gate_w,
+                gate_s,
+                gate_s2,
+                up_w,
+                up_s,
+                up_s2,
+                x,
+                act_out,
+                i32::try_from(rows)?,
+                i32::try_from(inter)?,
+            );
+        }
         let gate_w = gate_w.view();
         let gate_s = gate_s.view();
         let gate_s2 = gate_s2.view();
@@ -10504,35 +10535,22 @@ impl Qwen4Ops {
         );
         ensure!(up_w.len() >= inter * 1024 && up_s.len() >= inter * 128 && up_s2.len() >= inter);
         ensure!(x.len() >= rows * 2048 && act_out.len() >= rows * inter);
-        let (func, row_tiles) = if rows <= 8 {
-            (&self.shared_gate_up_swiglu_nvfp4_rows, 1u32)
-        } else {
-            (
-                &self.shared_gate_up_swiglu_nvfp4_rows16,
-                u32::try_from(rows.div_ceil(16))?,
+        let row_tiles = u32::try_from(rows.div_ceil(16))?;
+        self.laminar
+            .launch_qwen4_shared_gate_up_swiglu_nvfp4_rows16(
+                stream,
+                (u32::try_from(inter.div_ceil(4))?, row_tiles, 1),
+                &gate_w,
+                &gate_s,
+                &gate_s2,
+                &up_w,
+                &up_s,
+                &up_s2,
+                &x,
+                &mut act_out,
+                i32::try_from(rows)?,
+                i32::try_from(inter)?,
             )
-        };
-        let cfg = LaunchConfig {
-            grid_dim: (u32::try_from(inter.div_ceil(4))?, row_tiles, 1),
-            block_dim: (BLOCK_128, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut args = KernelArgs::default();
-        args.ptr(&gate_w, stream)
-            .ptr(&gate_s, stream)
-            .ptr(&gate_s2, stream)
-            .ptr(&up_w, stream)
-            .ptr(&up_s, stream)
-            .ptr(&up_s2, stream)
-            .ptr(&x, stream)
-            .ptr_mut(&mut act_out, stream)
-            .i32(i32::try_from(rows)?)
-            .i32(i32::try_from(inter)?);
-        // SAFETY: buffer shapes validated above; kernel preloads read-only weights/scales before `pdl_wait()`.
-        unsafe {
-            args.launch_pdl(stream, func, cfg)?;
-        }
-        Ok(())
     }
 
     /// Fused 2-kernel PDL NVFP4-4o6 hyper-connection (`input_mix_down`, optional `block_inject`,
@@ -10653,7 +10671,7 @@ impl Qwen4Ops {
                 .i32(stride_i);
             // SAFETY: buffer shapes validated above; only read-only `down_s2` is preloaded before `pdl_wait()`.
             unsafe {
-                red_args.launch_pdl(stream, &self.hc_down_reduce_silu, red_cfg)?;
+                red_args.launch_pdl(stream, &self.laminar.qwen4_hc_down_reduce_silu, red_cfg)?;
             }
             pre_down_buf.device_ptr(stream).0
         } else {
@@ -11280,7 +11298,7 @@ impl Qwen4Ops {
             .i32(i32::from(use_sigmoid));
         // SAFETY: buffers validated by caller; preloaded buffers are read-only or previous-step state.
         unsafe {
-            args.launch_pdl(stream, &self.gdn_fused_step_fp8, cfg)?;
+            args.launch_pdl(stream, &self.laminar.qwen4_gdn_fused_step_fp8, cfg)?;
         }
         Ok(())
     }
@@ -11453,7 +11471,11 @@ impl Qwen4Ops {
         };
         // SAFETY: `state_in` holds `value_heads * 16_896` bytes and record buffers are sized for `rows`.
         unsafe {
-            args.launch_pdl(stream, &self.gdn_recurrence_verify_record_fp8, cfg)?;
+            args.launch_pdl(
+                stream,
+                &self.laminar.qwen4_gdn_recurrence_verify_record_fp8,
+                cfg,
+            )?;
         }
         Ok(())
     }
@@ -11557,7 +11579,7 @@ impl Qwen4Ops {
             .i32(i32::try_from(num_v_heads)?);
         // SAFETY: per-slot states sized `num_v_heads * 16_896` bytes; only read-only metadata preloaded.
         unsafe {
-            args.launch_pdl(stream, &self.gdn_recurrence_batch_fp8, cfg)?;
+            args.launch_pdl(stream, &self.laminar.qwen4_gdn_recurrence_batch_fp8, cfg)?;
         }
         Ok(())
     }

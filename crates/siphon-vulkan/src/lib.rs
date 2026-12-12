@@ -8,17 +8,22 @@
 //!   a [`ModelGraph`]'s required compute shaders, and supports an opt-in CI software validation
 //!   mode on hosts without a Vulkan ICD or SPIR-V compiler.
 
+pub mod compute;
 pub mod glsl;
 pub mod probe;
 
-use std::{collections::BTreeSet, path::PathBuf};
-
-use anyhow::{Result, bail};
-use siphon::graph::{
-    BackendCaps, GraphBackend, GraphInputs, GraphOutputs, MemoryPlan, ModelGraph, OpKind,
-    ReferenceCpuBackend,
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
 };
 
+use anyhow::{Context as _, Result, bail, ensure};
+use siphon::graph::{
+    BackendCaps, GraphBackend, GraphInputs, GraphOutputs, MemoryPlan, ModelGraph, OpKind,
+    ReferenceCpuBackend, TensorData, TensorId,
+};
+
+pub use compute::{StorageBufferArg, VulkanComputeContext, bytes_to_f32_vec, f32_slice_to_bytes};
 pub use glsl::{
     CompiledShader, SPIRV_MAGIC, ShaderKind, VulkanKernelConfig, compile_or_cache_shader,
     default_cache_dir, generate_glsl, sha256_hex,
@@ -224,19 +229,241 @@ impl GraphBackend for VulkanGraphBackend {
                         uncompiled
                     );
                 }
+                let shader_map: HashMap<ShaderKind, &[u8]> = shaders
+                    .iter()
+                    .filter_map(|s| s.spirv_bytes.as_deref().map(|b| (s.kind, b)))
+                    .collect();
+                let ctx = VulkanComputeContext::new(dev.device_index)?;
+                execute_graph_vulkan_hardware(&ctx, &self.kernel_config, &shader_map, graph, inputs)
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Dispatches lowered ModelGraph operators onto live Vulkan SPIR-V compute shaders"
+)]
+fn execute_graph_vulkan_hardware(
+    ctx: &VulkanComputeContext,
+    cfg: &VulkanKernelConfig,
+    shaders: &HashMap<ShaderKind, &[u8]>,
+    graph: &ModelGraph,
+    inputs: &GraphInputs,
+) -> Result<GraphOutputs> {
+    let num_tokens = inputs.batch * inputs.seq_len;
+    let mut values: HashMap<TensorId, Vec<f32>> = HashMap::new();
+    for (&tid, data) in &inputs.tensors {
+        let slice = data.as_f32().with_context(|| {
+            format!("VulkanGraphBackend: input tensor {tid:?} must be F32 for hardware dispatch")
+        })?;
+        values.insert(tid, slice.to_vec());
+    }
+    let get_tensor = |vals: &HashMap<TensorId, Vec<f32>>, tid: TensorId| -> Result<Vec<f32>> {
+        if let Some(v) = vals.get(&tid) {
+            return Ok(v.clone());
+        }
+        let desc = graph.tensor(tid);
+        if let Some(wname) = &desc.weight_key {
+            return inputs.weights.get(wname).cloned().with_context(|| {
+                format!("VulkanGraphBackend: missing weight `{wname}` for tensor {tid:?}")
+            });
+        }
+        bail!("VulkanGraphBackend: missing value for tensor {tid:?}")
+    };
+
+    let min_sg_per_wg = (cfg.workgroup_size / 64).max(1);
+    let rows_per_wg = min_sg_per_wg * cfg.rows_per_subgroup.max(1);
+
+    for node in &graph.nodes {
+        match &node.op {
+            OpKind::RmsNorm {
+                eps,
+                one_plus_weight,
+            } => {
+                let spv = shaders
+                    .get(&ShaderKind::RmsNorm)
+                    .context("VulkanGraphBackend: missing compiled RmsNorm SPIR-V")?;
+                let x = get_tensor(&values, node.inputs[0])?;
+                let w = get_tensor(&values, node.inputs[1])?;
+                let hidden = w.len();
+                ensure!(x.len() == num_tokens * hidden, "RmsNorm shape mismatch");
+                let x_bytes = f32_slice_to_bytes(&x);
+                let w_bytes = f32_slice_to_bytes(&w);
+                let mut y_bytes = vec![0u8; x.len() * 4];
+                let mut pc = Vec::with_capacity(12);
+                pc.extend_from_slice(&(u32::try_from(hidden)?).to_le_bytes());
+                pc.extend_from_slice(&eps.to_le_bytes());
+                pc.extend_from_slice(&u32::from(*one_plus_weight).to_le_bytes());
+                let mut args = [
+                    StorageBufferArg::ReadOnly(&x_bytes),
+                    StorageBufferArg::ReadOnly(&w_bytes),
+                    StorageBufferArg::ReadWrite(&mut y_bytes),
+                ];
+                ctx.dispatch_spirv(spv, &mut args, &pc, [u32::try_from(num_tokens)?, 1, 1])?;
+                values.insert(node.outputs[0], bytes_to_f32_vec(&y_bytes)?);
+            }
+            OpKind::FusedAddRmsNorm {
+                eps,
+                one_plus_weight,
+            } => {
+                let spv = shaders
+                    .get(&ShaderKind::FusedAddRmsNorm)
+                    .context("VulkanGraphBackend: missing compiled FusedAddRmsNorm SPIR-V")?;
+                let lhs = get_tensor(&values, node.inputs[0])?;
+                let rhs = get_tensor(&values, node.inputs[1])?;
+                let w = get_tensor(&values, node.inputs[2])?;
+                let hidden = w.len();
+                ensure!(
+                    lhs.len() == num_tokens * hidden && rhs.len() == lhs.len(),
+                    "FusedAddRmsNorm shape mismatch"
+                );
+                let lhs_bytes = f32_slice_to_bytes(&lhs);
+                let rhs_bytes = f32_slice_to_bytes(&rhs);
+                let w_bytes = f32_slice_to_bytes(&w);
+                let mut y_bytes = vec![0u8; lhs.len() * 4];
+                let mut pc = Vec::with_capacity(12);
+                pc.extend_from_slice(&(u32::try_from(hidden)?).to_le_bytes());
+                pc.extend_from_slice(&eps.to_le_bytes());
+                pc.extend_from_slice(&u32::from(*one_plus_weight).to_le_bytes());
+                let mut args = [
+                    StorageBufferArg::ReadOnly(&lhs_bytes),
+                    StorageBufferArg::ReadOnly(&rhs_bytes),
+                    StorageBufferArg::ReadOnly(&w_bytes),
+                    StorageBufferArg::ReadWrite(&mut y_bytes),
+                ];
+                ctx.dispatch_spirv(spv, &mut args, &pc, [u32::try_from(num_tokens)?, 1, 1])?;
+                values.insert(node.outputs[0], bytes_to_f32_vec(&y_bytes)?);
+                if let Some(&sum_tid) = node.outputs.get(1) {
+                    let sum: Vec<f32> = lhs.iter().zip(&rhs).map(|(a, b)| a + b).collect();
+                    values.insert(sum_tid, sum);
+                }
+            }
+            OpKind::Linear {
+                in_features,
+                out_features,
+                has_bias,
+                ..
+            } => {
+                ensure!(
+                    !*has_bias,
+                    "VulkanGraphBackend: Linear with bias is not yet wired for hardware dispatch"
+                );
+                let spv = shaders
+                    .get(&ShaderKind::LinearGemv)
+                    .context("VulkanGraphBackend: missing compiled LinearGemv SPIR-V")?;
+                let x = get_tensor(&values, node.inputs[0])?;
+                let w = get_tensor(&values, node.inputs[1])?;
+                let w_bytes = f32_slice_to_bytes(&w);
+                let dummy_res = vec![0u8; (*out_features).max(1) * 4];
+                let mut out_all = Vec::with_capacity(num_tokens * *out_features);
+                let mut pc = Vec::with_capacity(12);
+                pc.extend_from_slice(&(u32::try_from(*out_features)?).to_le_bytes());
+                pc.extend_from_slice(&(u32::try_from(*in_features)?).to_le_bytes());
+                pc.extend_from_slice(&0u32.to_le_bytes());
+                let wg_x = u32::try_from(*out_features)?.div_ceil(rows_per_wg);
+                for tok in 0..num_tokens {
+                    let x_bytes =
+                        f32_slice_to_bytes(&x[tok * *in_features..(tok + 1) * *in_features]);
+                    let mut y_bytes = vec![0u8; *out_features * 4];
+                    let mut args = [
+                        StorageBufferArg::ReadOnly(&x_bytes),
+                        StorageBufferArg::ReadOnly(&w_bytes),
+                        StorageBufferArg::ReadOnly(&dummy_res),
+                        StorageBufferArg::ReadWrite(&mut y_bytes),
+                    ];
+                    ctx.dispatch_spirv(spv, &mut args, &pc, [wg_x, 1, 1])?;
+                    out_all.extend(bytes_to_f32_vec(&y_bytes)?);
+                }
+                values.insert(node.outputs[0], out_all);
+            }
+            OpKind::FusedLinearAdd {
+                in_features,
+                out_features,
+                ..
+            } => {
+                let spv = shaders
+                    .get(&ShaderKind::LinearGemv)
+                    .context("VulkanGraphBackend: missing compiled LinearGemv SPIR-V")?;
+                let x = get_tensor(&values, node.inputs[0])?;
+                let w = get_tensor(&values, node.inputs[1])?;
+                let res = get_tensor(&values, node.inputs[2])?;
+                let w_bytes = f32_slice_to_bytes(&w);
+                let mut out_all = Vec::with_capacity(num_tokens * *out_features);
+                let mut pc = Vec::with_capacity(12);
+                pc.extend_from_slice(&(u32::try_from(*out_features)?).to_le_bytes());
+                pc.extend_from_slice(&(u32::try_from(*in_features)?).to_le_bytes());
+                pc.extend_from_slice(&1u32.to_le_bytes());
+                let wg_x = u32::try_from(*out_features)?.div_ceil(rows_per_wg);
+                for tok in 0..num_tokens {
+                    let x_bytes =
+                        f32_slice_to_bytes(&x[tok * *in_features..(tok + 1) * *in_features]);
+                    let res_bytes =
+                        f32_slice_to_bytes(&res[tok * *out_features..(tok + 1) * *out_features]);
+                    let mut y_bytes = vec![0u8; *out_features * 4];
+                    let mut args = [
+                        StorageBufferArg::ReadOnly(&x_bytes),
+                        StorageBufferArg::ReadOnly(&w_bytes),
+                        StorageBufferArg::ReadOnly(&res_bytes),
+                        StorageBufferArg::ReadWrite(&mut y_bytes),
+                    ];
+                    ctx.dispatch_spirv(spv, &mut args, &pc, [wg_x, 1, 1])?;
+                    out_all.extend(bytes_to_f32_vec(&y_bytes)?);
+                }
+                values.insert(node.outputs[0], out_all);
+            }
+            OpKind::FusedGateUpSilu {
+                in_features,
+                intermediate_size,
+                ..
+            } => {
+                let spv = shaders
+                    .get(&ShaderKind::FusedGateUpSilu)
+                    .context("VulkanGraphBackend: missing compiled FusedGateUpSilu SPIR-V")?;
+                let x = get_tensor(&values, node.inputs[0])?;
+                let gate_w = get_tensor(&values, node.inputs[1])?;
+                let up_w = get_tensor(&values, node.inputs[2])?;
+                let gate_bytes = f32_slice_to_bytes(&gate_w);
+                let up_bytes = f32_slice_to_bytes(&up_w);
+                let mut out_all = Vec::with_capacity(num_tokens * *intermediate_size);
+                let mut pc = Vec::with_capacity(8);
+                pc.extend_from_slice(&(u32::try_from(*intermediate_size)?).to_le_bytes());
+                pc.extend_from_slice(&(u32::try_from(*in_features)?).to_le_bytes());
+                let wg_x = u32::try_from(*intermediate_size)?.div_ceil(rows_per_wg);
+                for tok in 0..num_tokens {
+                    let x_bytes =
+                        f32_slice_to_bytes(&x[tok * *in_features..(tok + 1) * *in_features]);
+                    let mut y_bytes = vec![0u8; *intermediate_size * 4];
+                    let mut args = [
+                        StorageBufferArg::ReadOnly(&x_bytes),
+                        StorageBufferArg::ReadOnly(&gate_bytes),
+                        StorageBufferArg::ReadOnly(&up_bytes),
+                        StorageBufferArg::ReadWrite(&mut y_bytes),
+                    ];
+                    ctx.dispatch_spirv(spv, &mut args, &pc, [wg_x, 1, 1])?;
+                    out_all.extend(bytes_to_f32_vec(&y_bytes)?);
+                }
+                values.insert(node.outputs[0], out_all);
+            }
+            other => {
                 bail!(
-                    "VulkanGraphBackend: detected {} ({}, Vulkan {}, coopmat={}) and compiled {} \
-                     SPIR-V shader(s); Vulkan command-buffer dispatch is not yet wired — use \
-                     VulkanGraphBackend::new_software_validation() for functional parity testing",
-                    dev.device_name,
-                    dev.vendor,
-                    dev.api_version,
-                    dev.supports_cooperative_matrix,
-                    shaders.len()
+                    "VulkanGraphBackend: hardware dispatch for op {:?} is not yet wired on {} \
+                     (use VulkanGraphBackend::new_software_validation() for full graph validation)",
+                    other,
+                    ctx.device_info().device_name
                 );
             }
         }
     }
+
+    let mut tensors = HashMap::new();
+    for &out_tid in &graph.outputs {
+        let v = values.remove(&out_tid).with_context(|| {
+            format!("VulkanGraphBackend: output tensor {out_tid:?} not produced")
+        })?;
+        tensors.insert(out_tid, TensorData::F32(v));
+    }
+    Ok(GraphOutputs { tensors })
 }
 
 #[cfg(test)]
@@ -426,13 +653,32 @@ mod tests {
             "Vulkan software validation parity err: {max_err}"
         );
 
-        // HardwareOnly mode cleanly reports informative diagnostic rather than panicking.
+        // HardwareOnly mode executes live on a real Vulkan GPU when ICD + SPIR-V compiler exist,
+        // or cleanly reports an informative diagnostic on hosts without Vulkan.
         let mut hw_backend = VulkanGraphBackend::new()
             .unwrap()
             .with_cache_dir(tmp.clone());
-        let hw_err = hw_backend.execute(&opt.graph, &plan, &inputs).unwrap_err();
-        println!("[siphon-vulkan HardwareOnly diagnostic] {hw_err}");
-        assert!(hw_err.to_string().contains("VulkanGraphBackend"));
+        match hw_backend.execute(&opt.graph, &plan, &inputs) {
+            Ok(hw_out) => {
+                let hw_vals = hw_out.tensors[&opt.graph.outputs[0]].as_f32().unwrap();
+                let hw_err = hw_vals
+                    .iter()
+                    .zip(ref_vals)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                println!(
+                    "[siphon-vulkan HardwareOnly LIVE GPU] device={} max_err={hw_err:.3e}",
+                    hw_backend
+                        .active_device()
+                        .map_or("unknown", |d| d.device_name.as_str())
+                );
+                assert!(hw_err < 1e-5, "Vulkan hardware parity err: {hw_err}");
+            }
+            Err(hw_err) => {
+                println!("[siphon-vulkan HardwareOnly diagnostic] {hw_err}");
+                assert!(hw_err.to_string().contains("VulkanGraphBackend"));
+            }
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

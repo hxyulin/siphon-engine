@@ -36,6 +36,7 @@
 #include <cstdint>
 
 #include "arch.cuh"
+#include "pdl.cuh"
 #include "ptx_common.cuh"
 #include "quant_common.cuh"
 
@@ -777,15 +778,19 @@ __device__ __forceinline__ void mma_fp4(float (&c)[4], const uint32_t (&a)[4], u
 
 template <bool kGateUp>
 __device__ void experts_nvfp4_tc_impl(
-    const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xq_s,
-    const float* __restrict__ xq_outer, const uint8_t* __restrict__ w0,
-    const uint8_t* __restrict__ s0, const float* __restrict__ s2_0,
-    const uint8_t* __restrict__ w1, const uint8_t* __restrict__ s1,
-    const float* __restrict__ s2_1, __nv_bfloat16* __restrict__ out,
-    const int32_t* __restrict__ perm, const int4* __restrict__ tiles,
-    const int32_t* __restrict__ group_counts, int n, int k, int top_k) {
+    const uint8_t* xq, const uint8_t* xq_s, const float* xq_outer,
+    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ s0,
+    const float* __restrict__ s2_0, const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ s1, const float* __restrict__ s2_1,
+    __nv_bfloat16* __restrict__ out, const int32_t* __restrict__ perm,
+    const int4* __restrict__ tiles, const int32_t* __restrict__ group_counts, int n, int k,
+    int top_k) {
     const int tile_count = group_counts[0];
-    if (static_cast<int>(blockIdx.y) >= tile_count) return;
+    if (static_cast<int>(blockIdx.y) >= tile_count) {
+        pdl_wait();
+        pdl_trigger();
+        return;
+    }
 
     const int4 tile = tiles[blockIdx.y];
     const int expert = tile.x;
@@ -838,66 +843,47 @@ __device__ void experts_nvfp4_tc_impl(
         }
     }
 
-    auto input_of = [&](int pair) {
-        const int entry = perm[start + (pair < count ? pair : 0)];
-        return kGateUp ? (entry / top_k) : entry;
-    };
-
     const int fragments = (count + 7) >> 3;
     const int active_pairs = fragments * 8;
-    const uint8_t* input_src =
-        xq + static_cast<size_t>(input_of(copy_row)) * row_bytes + copy_unit * 16;
-    const bool input_load = copy_row < active_pairs;
-    const int input_bytes = (copy_row < count) ? 16 : 0;
 
-    // Scale cp.async source pointers: tid 0..127 -> weights, tid 128..191 -> input pairs.
-    bool scale_load = false;
-    const uint8_t* scale_src = s0;
+    // Weight scale cp.async source pointer (tid 0..127 -> weights, strictly read-only before wait).
+    bool w_scale_load = false;
+    const uint8_t* w_scale_src = s0;
     if (tid < kTileN) {
         if constexpr (kGateUp) {
             const bool is_up = tid >= kGateUpOutN;
             const int r = is_up ? (tid - kGateUpOutN) : tid;
-            scale_load = (n0 + r) < n;
+            w_scale_load = (n0 + r) < n;
             const uint8_t* s_base = is_up ? s1 : s0;
-            scale_src = scale_load
-                            ? (s_base + (static_cast<size_t>(expert) * n + n0 + r) * scale_row_bytes)
-                            : s_base;
+            w_scale_src = w_scale_load
+                              ? (s_base + (static_cast<size_t>(expert) * n + n0 + r) * scale_row_bytes)
+                              : s_base;
         } else {
-            scale_load = (n0 + tid) < n;
-            scale_src = scale_load
-                            ? (s0 + (static_cast<size_t>(expert) * n + n0 + tid) * scale_row_bytes)
-                            : s0;
+            w_scale_load = (n0 + tid) < n;
+            w_scale_src = w_scale_load
+                              ? (s0 + (static_cast<size_t>(expert) * n + n0 + tid) * scale_row_bytes)
+                              : s0;
         }
-    } else if (tid < kQRows) {
-        const int pair = tid - kTileN;
-        scale_load = pair < active_pairs;
-        scale_src = xq_s + static_cast<size_t>(input_of(pair)) * scale_row_bytes;
-    }
-    if (tid < kTileT) {
-        pair_outer[tid] = xq_outer[input_of(tid)];
     }
 
-    auto load_stage = [&](int index, int stage) {
+    auto load_weight_stage = [&](int index, int stage) {
         const uint32_t base = smem0 + stage * kQStageBytes;
         const int off = index * kQRowBytes;
-        if (scale_load) {
+        if (w_scale_load) {
             uint8_t* slot_row =
                 slots + ((index >> 1) % kQSlots) * kQSlotBytes + tid * kQSlotRow;
             if (scale_vec16) {
                 if ((index & 1) == 0) {
-                    cp_async16_ca_zfill(slot_row, scale_src + (index >> 1) * 16, 16);
+                    cp_async16_ca_zfill(slot_row, w_scale_src + (index >> 1) * 16, 16);
                 }
             } else {
-                cp_async8_ca_zfill(slot_row + (index & 1) * 8, scale_src + index * 8, 8);
+                cp_async8_ca_zfill(slot_row + (index & 1) * 8, w_scale_src + index * 8, 8);
             }
         }
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int bytes = ((weight_valid_mask >> i) & 1u) ? 16 : 0;
             cp_async16_cg_zfill(base + w_dst0 + i * 4096, weight_src[i] + off, bytes);
-        }
-        if (input_load) {
-            cp_async16_cg_zfill(base + x_dst0, input_src + off, input_bytes);
         }
     };
 
@@ -914,6 +900,14 @@ __device__ void experts_nvfp4_tc_impl(
                          rows_w * static_cast<uint32_t>(scale_row_bytes));
     }
 
+    // Pre-pdl_wait(): stream stage 0 + stage 1 weights & weight scales into SMEM while
+    // `quantize_rows_nvfp4` is still finishing (50% of all down weights on K=512!).
+#pragma unroll
+    for (int s = 0; s < kQStages - 1; ++s) {
+        if (s < stages) load_weight_stage(s, s);
+    }
+    cp_async_commit();
+
     float acc[kTileT / 8][4];
 #pragma unroll
     for (int j = 0; j < kTileT / 8; ++j) {
@@ -921,9 +915,57 @@ __device__ void experts_nvfp4_tc_impl(
         for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
     }
 
+    pdl_wait();
+    pdl_trigger();
+
+    auto input_of = [&](int pair) {
+        const int entry = perm[start + (pair < count ? pair : 0)];
+        return kGateUp ? (entry / top_k) : entry;
+    };
+
+    const uint8_t* input_src =
+        xq + static_cast<size_t>(input_of(copy_row)) * row_bytes + copy_unit * 16;
+    const bool input_load = copy_row < active_pairs;
+    const int input_bytes = (copy_row < count) ? 16 : 0;
+
+    bool x_scale_load = false;
+    const uint8_t* x_scale_src = xq_s;
+    if (tid >= kTileN && tid < kQRows) {
+        const int pair = tid - kTileN;
+        x_scale_load = pair < active_pairs;
+        x_scale_src = xq_s + static_cast<size_t>(input_of(pair)) * scale_row_bytes;
+    }
+    if (tid < kTileT) {
+        pair_outer[tid] = xq_outer[input_of(tid)];
+    }
+
+    auto load_input_stage = [&](int index, int stage) {
+        const uint32_t base = smem0 + stage * kQStageBytes;
+        const int off = index * kQRowBytes;
+        if (x_scale_load) {
+            uint8_t* slot_row =
+                slots + ((index >> 1) % kQSlots) * kQSlotBytes + tid * kQSlotRow;
+            if (scale_vec16) {
+                if ((index & 1) == 0) {
+                    cp_async16_ca_zfill(slot_row, x_scale_src + (index >> 1) * 16, 16);
+                }
+            } else {
+                cp_async8_ca_zfill(slot_row + (index & 1) * 8, x_scale_src + index * 8, 8);
+            }
+        }
+        if (input_load) {
+            cp_async16_cg_zfill(base + x_dst0, input_src + off, input_bytes);
+        }
+    };
+
+    auto load_stage = [&](int index, int stage) {
+        load_weight_stage(index, stage);
+        load_input_stage(index, stage);
+    };
+
 #pragma unroll
     for (int s = 0; s < kQStages - 1; ++s) {
-        if (s < stages) load_stage(s, s);
+        if (s < stages) load_input_stage(s, s);
         cp_async_commit();
     }
 
@@ -1034,16 +1076,18 @@ __device__ void experts_nvfp4_tc_impl(
         if (warp_active) {
 #pragma unroll
             for (int j = 0; j < kTileT / 8; ++j) {
-                const int pair = j * 8 + 2 * t;
-                const float s0_p = __fmul_rn(pair_outer[pair], w_scale);
-                const float s1_p = __fmul_rn(pair_outer[pair + 1], w_scale);
-                my_staged[pair * kGateUpOutStride + local_row0] = f32_to_bf16(acc[j][0] * s0_p);
-                my_staged[(pair + 1) * kGateUpOutStride + local_row0] =
-                    f32_to_bf16(acc[j][1] * s1_p);
-                my_staged[pair * kGateUpOutStride + local_row0 + 8] =
-                    f32_to_bf16(acc[j][2] * s0_p);
-                my_staged[(pair + 1) * kGateUpOutStride + local_row0 + 8] =
-                    f32_to_bf16(acc[j][3] * s1_p);
+                if (j < fragments) {
+                    const int pair = j * 8 + 2 * t;
+                    const float s0_p = __fmul_rn(pair_outer[pair], w_scale);
+                    const float s1_p = __fmul_rn(pair_outer[pair + 1], w_scale);
+                    my_staged[pair * kGateUpOutStride + local_row0] = f32_to_bf16(acc[j][0] * s0_p);
+                    my_staged[(pair + 1) * kGateUpOutStride + local_row0] =
+                        f32_to_bf16(acc[j][1] * s1_p);
+                    my_staged[pair * kGateUpOutStride + local_row0 + 8] =
+                        f32_to_bf16(acc[j][2] * s0_p);
+                    my_staged[(pair + 1) * kGateUpOutStride + local_row0 + 8] =
+                        f32_to_bf16(acc[j][3] * s1_p);
+                }
             }
         }
         __syncthreads();
@@ -1055,13 +1099,15 @@ __device__ void experts_nvfp4_tc_impl(
         if (warp_active) {
 #pragma unroll
             for (int j = 0; j < kTileT / 8; ++j) {
-                const int pair = j * 8 + 2 * t;
-                const float s0_p = __fmul_rn(pair_outer[pair], w_scale);
-                const float s1_p = __fmul_rn(pair_outer[pair + 1], w_scale);
-                staged[pair * kDownOutStride + row0] = f32_to_bf16(acc[j][0] * s0_p);
-                staged[(pair + 1) * kDownOutStride + row0] = f32_to_bf16(acc[j][1] * s1_p);
-                staged[pair * kDownOutStride + row0 + 8] = f32_to_bf16(acc[j][2] * s0_p);
-                staged[(pair + 1) * kDownOutStride + row0 + 8] = f32_to_bf16(acc[j][3] * s1_p);
+                if (j < fragments) {
+                    const int pair = j * 8 + 2 * t;
+                    const float s0_p = __fmul_rn(pair_outer[pair], w_scale);
+                    const float s1_p = __fmul_rn(pair_outer[pair + 1], w_scale);
+                    staged[pair * kDownOutStride + row0] = f32_to_bf16(acc[j][0] * s0_p);
+                    staged[(pair + 1) * kDownOutStride + row0] = f32_to_bf16(acc[j][1] * s1_p);
+                    staged[pair * kDownOutStride + row0 + 8] = f32_to_bf16(acc[j][2] * s0_p);
+                    staged[(pair + 1) * kDownOutStride + row0 + 8] = f32_to_bf16(acc[j][3] * s1_p);
+                }
             }
         }
         __syncthreads();
@@ -1440,16 +1486,18 @@ __device__ void experts_nvfp4_sm89_tc_impl(
         if (warp_active) {
 #pragma unroll
             for (int j = 0; j < kTileT / 8; ++j) {
-                const int pair = j * 8 + 2 * t;
-                const float s0_p = __fmul_rn(pair_outer[pair], w_scale);
-                const float s1_p = __fmul_rn(pair_outer[pair + 1], w_scale);
-                my_staged[pair * kGateUpOutStride + local_row0] = f32_to_bf16(acc[j][0] * s0_p);
-                my_staged[(pair + 1) * kGateUpOutStride + local_row0] =
-                    f32_to_bf16(acc[j][1] * s1_p);
-                my_staged[pair * kGateUpOutStride + local_row0 + 8] =
-                    f32_to_bf16(acc[j][2] * s0_p);
-                my_staged[(pair + 1) * kGateUpOutStride + local_row0 + 8] =
-                    f32_to_bf16(acc[j][3] * s1_p);
+                if (j < fragments) {
+                    const int pair = j * 8 + 2 * t;
+                    const float s0_p = __fmul_rn(pair_outer[pair], w_scale);
+                    const float s1_p = __fmul_rn(pair_outer[pair + 1], w_scale);
+                    my_staged[pair * kGateUpOutStride + local_row0] = f32_to_bf16(acc[j][0] * s0_p);
+                    my_staged[(pair + 1) * kGateUpOutStride + local_row0] =
+                        f32_to_bf16(acc[j][1] * s1_p);
+                    my_staged[pair * kGateUpOutStride + local_row0 + 8] =
+                        f32_to_bf16(acc[j][2] * s0_p);
+                    my_staged[(pair + 1) * kGateUpOutStride + local_row0 + 8] =
+                        f32_to_bf16(acc[j][3] * s1_p);
+                }
             }
         }
         __syncthreads();
@@ -1461,13 +1509,15 @@ __device__ void experts_nvfp4_sm89_tc_impl(
         if (warp_active) {
 #pragma unroll
             for (int j = 0; j < kTileT / 8; ++j) {
-                const int pair = j * 8 + 2 * t;
-                const float s0_p = __fmul_rn(pair_outer[pair], w_scale);
-                const float s1_p = __fmul_rn(pair_outer[pair + 1], w_scale);
-                staged[pair * kDownOutStride + row0] = f32_to_bf16(acc[j][0] * s0_p);
-                staged[(pair + 1) * kDownOutStride + row0] = f32_to_bf16(acc[j][1] * s1_p);
-                staged[pair * kDownOutStride + row0 + 8] = f32_to_bf16(acc[j][2] * s0_p);
-                staged[(pair + 1) * kDownOutStride + row0 + 8] = f32_to_bf16(acc[j][3] * s1_p);
+                if (j < fragments) {
+                    const int pair = j * 8 + 2 * t;
+                    const float s0_p = __fmul_rn(pair_outer[pair], w_scale);
+                    const float s1_p = __fmul_rn(pair_outer[pair + 1], w_scale);
+                    staged[pair * kDownOutStride + row0] = f32_to_bf16(acc[j][0] * s0_p);
+                    staged[(pair + 1) * kDownOutStride + row0] = f32_to_bf16(acc[j][1] * s1_p);
+                    staged[pair * kDownOutStride + row0 + 8] = f32_to_bf16(acc[j][2] * s0_p);
+                    staged[(pair + 1) * kDownOutStride + row0 + 8] = f32_to_bf16(acc[j][3] * s1_p);
+                }
             }
         }
         __syncthreads();
@@ -1596,6 +1646,7 @@ extern "C" __global__ void __launch_bounds__(kThreads)
     qwen4_quantize_rows_nvfp4(const __nv_bfloat16* __restrict__ x, int rows, int k,
                               uint8_t* __restrict__ values, uint8_t* __restrict__ scales,
                               float* __restrict__ outer) {
+    pdl_trigger();
     const int row = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
     if (row < rows) {
 #if SIPHON_SM89
@@ -1616,8 +1667,8 @@ extern "C" __global__ void __launch_bounds__(kThreads)
 // Grid: (ceil(inter / 64), max_tiles), Block: 256.
 extern "C" __global__ void __launch_bounds__(kThreads, 2)
     qwen4_experts_gate_up_nvfp4_tc(
-        const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xq_s,
-        const float* __restrict__ xq_outer, const uint8_t* __restrict__ gate_w,
+        const uint8_t* xq, const uint8_t* xq_s,
+        const float* xq_outer, const uint8_t* __restrict__ gate_w,
         const uint8_t* __restrict__ gate_s, const float* __restrict__ gate_s2,
         const uint8_t* __restrict__ up_w, const uint8_t* __restrict__ up_s,
         const float* __restrict__ up_s2, __nv_bfloat16* __restrict__ mid,
@@ -1637,8 +1688,8 @@ extern "C" __global__ void __launch_bounds__(kThreads, 2)
 // Grid: (ceil(hidden / 128), max_tiles), Block: 256.
 extern "C" __global__ void __launch_bounds__(kThreads, 2)
     qwen4_experts_down_nvfp4_tc(
-        const uint8_t* __restrict__ mid_q, const uint8_t* __restrict__ mid_s,
-        const float* __restrict__ mid_outer, const uint8_t* __restrict__ down_w,
+        const uint8_t* mid_q, const uint8_t* mid_s,
+        const float* mid_outer, const uint8_t* __restrict__ down_w,
         const uint8_t* __restrict__ down_s, const float* __restrict__ down_s2,
         __nv_bfloat16* __restrict__ down_pair, const int32_t* __restrict__ perm,
         const int4* __restrict__ tiles, const int32_t* __restrict__ group_counts, int hidden,
@@ -1659,9 +1710,11 @@ extern "C" __global__ void __launch_bounds__(kThreads, 2)
 // plus `+ sigmoid(shared_gate[r]) * shared_out[r, d]`.
 // Grid: rows, Block: 256 (vectorized uint4 = 8 bf16/thread).
 extern "C" __global__ void qwen4_experts_combine_shared(
-    const __nv_bfloat16* __restrict__ down_pair, const float* __restrict__ topk_weights,
-    const __nv_bfloat16* __restrict__ shared_out, const __nv_bfloat16* __restrict__ shared_gate,
+    const __nv_bfloat16* down_pair, const float* topk_weights,
+    const __nv_bfloat16* shared_out, const __nv_bfloat16* shared_gate,
     __nv_bfloat16* __restrict__ out, int rows, int top_k, int hidden) {
+    pdl_wait();
+    pdl_trigger();
     const int r = blockIdx.x;
     if (r >= rows) return;
 

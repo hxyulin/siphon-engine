@@ -8,6 +8,7 @@ use std::{
     ffi::{CStr, c_char, c_void},
     fmt,
     ptr::{self, NonNull},
+    sync::{Mutex, OnceLock},
 };
 
 use anyhow::Result;
@@ -458,19 +459,43 @@ unsafe fn inspect_physical_device(
     }
 }
 
+/// Loads the platform Vulkan ICD loader once per process and keeps it resident.
+///
+/// Unloading `libvulkan.so.1` via `dlclose` while vendor ICDs (NVIDIA / Mesa RADV / MoltenVK)
+/// hold thread-local state or concurrent threads hold Vulkan instances can SIGSEGV; keeping a
+/// single `OnceLock` handle avoids repeated `dlopen`/`dlclose` churn and is thread-safe.
+pub(crate) fn load_vulkan_library() -> Option<(&'static Library, &'static str)> {
+    static VULKAN_LIB: OnceLock<Option<(Library, &'static str)>> = OnceLock::new();
+    VULKAN_LIB
+        .get_or_init(|| {
+            for &candidate in vulkan_icd_candidates() {
+                // SAFETY: `Library::new` probes well-known platform Vulkan ICD library names via `dlopen`.
+                if let Ok(lib) = unsafe { Library::new(candidate) } {
+                    return Some((lib, candidate));
+                }
+            }
+            None
+        })
+        .as_ref()
+        .map(|(lib, name)| (lib, *name))
+}
+
+/// Serializes Vulkan loader instance/ICD lifecycle calls (`vkCreateInstance` /
+/// `vkDestroyInstance` / `vkEnumeratePhysicalDevices`), which are not thread-safe across
+/// mixed NVIDIA + Mesa RADV ICDs in `libvulkan.so.1`.
+pub(crate) fn vulkan_lifecycle_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// Probes all Vulkan physical devices exposed by the host's Vulkan ICD loader via `dlopen`.
 ///
 /// Returns `Ok(Vec::new())` cleanly when no Vulkan ICD library or physical device is present.
 pub fn probe_vulkan_devices() -> Result<Vec<VulkanDeviceInfo>> {
-    let mut loaded: Option<(Library, &str)> = None;
-    for &candidate in vulkan_icd_candidates() {
-        // SAFETY: `Library::new` probes well-known platform Vulkan ICD library names via `dlopen`.
-        if let Ok(lib) = unsafe { Library::new(candidate) } {
-            loaded = Some((lib, candidate));
-            break;
-        }
-    }
-    let Some((lib, loaded_lib_name)) = loaded else {
+    let _guard = vulkan_lifecycle_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((lib, loaded_lib_name)) = load_vulkan_library() else {
         return Ok(Vec::new());
     };
 
