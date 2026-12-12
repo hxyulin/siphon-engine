@@ -232,17 +232,18 @@ impl Sample {
 
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let module = cubins.load(ctx, "sample", cubin!("sample"))?;
+        let f = |name: &str| cubins.load_function(ctx, &module, name);
         Ok(Self {
-            prepare: module.load_function("sample_prepare")?,
-            prepare_bf16: module.load_function("sample_prepare_bf16")?,
-            race: module.load_function("sample_race")?,
-            race_bf16: module.load_function("sample_race_bf16")?,
-            prepare_beta_bf16: module.load_function("sample_prepare_beta_bf16")?,
-            first_reject_beta: module.load_function("sample_first_reject_beta")?,
-            race_beta_bf16: module.load_function("sample_race_beta_bf16")?,
-            prepare_beta_tree_bf16: module.load_function("sample_prepare_beta_tree_bf16")?,
-            race_beta_tree_bf16: module.load_function("sample_race_beta_tree_bf16")?,
-            noise: module.load_function("sample_noise")?,
+            prepare: f("sample_prepare")?,
+            prepare_bf16: f("sample_prepare_bf16")?,
+            race: f("sample_race")?,
+            race_bf16: f("sample_race_bf16")?,
+            prepare_beta_bf16: f("sample_prepare_beta_bf16")?,
+            first_reject_beta: f("sample_first_reject_beta")?,
+            race_beta_bf16: f("sample_race_beta_bf16")?,
+            prepare_beta_tree_bf16: f("sample_prepare_beta_tree_bf16")?,
+            race_beta_tree_bf16: f("sample_race_beta_tree_bf16")?,
+            noise: f("sample_noise")?,
         })
     }
 

@@ -186,21 +186,17 @@ impl Norm {
 
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let module = cubins.load(ctx, "norm", cubin!("norm"))?;
+        let f = |name: &str| cubins.load_function(ctx, &module, name);
         Ok(Self {
-            rms_norm_bf16_2304: module.load_function("rms_norm_bf16_2304")?,
-            rms_norm_quant_bf16_2304: module.load_function("rms_norm_quant_bf16_2304")?,
-            unweighted_rms_norm_bf16_f32_2304: module
-                .load_function("unweighted_rms_norm_bf16_f32_2304")?,
-            unweighted_rms_norm_bf16_bf16_2304: module
-                .load_function("unweighted_rms_norm_bf16_bf16_2304")?,
-            attention_post_rows_bf16: module.load_function("attention_post_rows_bf16")?,
-            attention_post_rows_tiled_bf16: module
-                .load_function("attention_post_rows_tiled_bf16")?,
-            attention_post_rows_batch_tiled_bf16: module
-                .load_function("attention_post_rows_batch_tiled_bf16")?,
-            attention_post_rows_packed_bf16: module
-                .load_function("attention_post_rows_packed_bf16")?,
-            attention_post_rows_tree_bf16: module.load_function("attention_post_rows_tree_bf16")?,
+            rms_norm_bf16_2304: f("rms_norm_bf16_2304")?,
+            rms_norm_quant_bf16_2304: f("rms_norm_quant_bf16_2304")?,
+            unweighted_rms_norm_bf16_f32_2304: f("unweighted_rms_norm_bf16_f32_2304")?,
+            unweighted_rms_norm_bf16_bf16_2304: f("unweighted_rms_norm_bf16_bf16_2304")?,
+            attention_post_rows_bf16: f("attention_post_rows_bf16")?,
+            attention_post_rows_tiled_bf16: f("attention_post_rows_tiled_bf16")?,
+            attention_post_rows_batch_tiled_bf16: f("attention_post_rows_batch_tiled_bf16")?,
+            attention_post_rows_packed_bf16: f("attention_post_rows_packed_bf16")?,
+            attention_post_rows_tree_bf16: f("attention_post_rows_tree_bf16")?,
         })
     }
 

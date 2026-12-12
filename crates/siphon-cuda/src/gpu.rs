@@ -1097,9 +1097,20 @@ pub(crate) use cubin;
 pub(crate) struct Cubins<'a> {
     replacements: Option<&'a BTreeMap<String, Vec<u8>>>,
     used: RefCell<BTreeSet<&'static str>>,
+    jit: crate::jit::JitRegistry,
 }
 
 impl<'a> Cubins<'a> {
+    /// Creates a cubin loader wired to runtime JIT / override env vars (`SIPHON_JIT_DIR` /
+    /// `SIPHON_JIT_CACHE`). Returns a zero-overhead default loader when neither is set.
+    pub(crate) fn from_env() -> anyhow::Result<Self> {
+        Ok(Self {
+            replacements: None,
+            used: RefCell::default(),
+            jit: crate::jit::JitRegistry::from_env()?,
+        })
+    }
+
     /// # Safety
     ///
     /// The replacement cubins must match the ABI and launch contracts of their named modules.
@@ -1107,6 +1118,7 @@ impl<'a> Cubins<'a> {
         Self {
             replacements: Some(replacements),
             used: RefCell::default(),
+            jit: crate::jit::JitRegistry::disabled(),
         }
     }
 
@@ -1116,17 +1128,50 @@ impl<'a> Cubins<'a> {
         name: &'static str,
         embedded: &[u8],
     ) -> anyhow::Result<Arc<CudaModule>> {
-        let bytes = if let Some(bytes) = self.replacements.and_then(|map| map.get(name)) {
+        if let Some(bytes) = self.replacements.and_then(|map| map.get(name)) {
             ensure!(
                 bytes.len() >= 64 && bytes.starts_with(b"\x7fELF"),
                 "{name}: expected a CUDA cubin (ELF file)"
             );
             self.used.borrow_mut().insert(name);
-            bytes
-        } else {
-            embedded
-        };
-        load_module(ctx, name, bytes)
+            return load_module(ctx, name, bytes);
+        }
+        if let Some(module) = self.jit.load_module_override(ctx, name)? {
+            return Ok(module);
+        }
+        load_module(ctx, name, embedded)
+    }
+
+    /// Loads `fn_name`, checking for a per-function JIT/cubin/PTX override before falling back to
+    /// `default_module.load_function(fn_name)`.
+    pub(crate) fn load_function(
+        &self,
+        ctx: &Arc<CudaContext>,
+        default_module: &Arc<CudaModule>,
+        fn_name: &str,
+    ) -> anyhow::Result<CudaFunction> {
+        if self.jit.is_enabled()
+            && let Some(func) = self.jit.load_function_override(ctx, fn_name)?
+        {
+            return Ok(func);
+        }
+        default_module
+            .load_function(fn_name)
+            .with_context(|| format!("loading kernel {fn_name}"))
+    }
+
+    /// Applies `bytes` as `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` unless `manifest.json`
+    /// already overrode `max_dynamic_smem` for `fn_name`.
+    pub(crate) fn set_default_dynamic_smem(
+        &self,
+        fn_name: &str,
+        func: &CudaFunction,
+        bytes: usize,
+    ) -> anyhow::Result<()> {
+        if !self.jit.has_function_smem_override(fn_name) {
+            crate::ops::set_max_dynamic_smem(func, bytes)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn check_all_used(&self) -> anyhow::Result<()> {

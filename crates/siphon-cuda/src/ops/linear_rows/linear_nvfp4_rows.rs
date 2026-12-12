@@ -76,6 +76,8 @@ pub(super) fn load(
         (9216, "rows_nvfp4_k9216"),
     ] {
         entries.push(Entry::load(
+            ctx,
+            cubins,
             &nvfp4_module,
             WeightKind::Nvfp4,
             k,
@@ -84,6 +86,8 @@ pub(super) fn load(
         )?);
     }
     Entry::load(
+        ctx,
+        cubins,
         &nvfp4_module,
         WeightKind::Nvfp4,
         2304,

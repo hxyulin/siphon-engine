@@ -51,18 +51,13 @@ pub(super) struct ExpertMatmul {
 impl ExpertMatmul {
     pub(super) fn load(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let matmul = cubins.load(ctx, "expert_matmul", cubin!("expert_matmul"))?;
+        let f = |name: &str| cubins.load_function(ctx, &matmul, name);
         let gemm = [
+            [f("expert_gemm_nvfp4")?, f("expert_gemm_nvfp4_swiglu")?],
+            [f("expert_gemm_mxfp8")?, f("expert_gemm_mxfp8_swiglu")?],
             [
-                matmul.load_function("expert_gemm_nvfp4")?,
-                matmul.load_function("expert_gemm_nvfp4_swiglu")?,
-            ],
-            [
-                matmul.load_function("expert_gemm_mxfp8")?,
-                matmul.load_function("expert_gemm_mxfp8_swiglu")?,
-            ],
-            [
-                matmul.load_function("expert_gemm_nvfp4_s4")?,
-                matmul.load_function("expert_gemm_nvfp4_s4_swiglu")?,
+                f("expert_gemm_nvfp4_s4")?,
+                f("expert_gemm_nvfp4_s4_swiglu")?,
             ],
         ];
         let configure_shared = |function: &CudaFunction, shared: usize| -> anyhow::Result<()> {
@@ -78,17 +73,11 @@ impl ExpertMatmul {
             Ok(())
         };
         #[cfg(not(sm89))]
-        let gemm_q_nvfp4 = [
-            matmul.load_function("expert_gemm_q_nvfp4")?,
-            matmul.load_function("expert_gemm_q_nvfp4_swiglu")?,
-        ];
-        let gemm_q_mxfp8 = [
-            matmul.load_function("expert_gemm_q_mxfp8")?,
-            matmul.load_function("expert_gemm_q_mxfp8_swiglu")?,
-        ];
+        let gemm_q_nvfp4 = [f("expert_gemm_q_nvfp4")?, f("expert_gemm_q_nvfp4_swiglu")?];
+        let gemm_q_mxfp8 = [f("expert_gemm_q_mxfp8")?, f("expert_gemm_q_mxfp8_swiglu")?];
         #[cfg(not(sm89))]
-        let gemm_swiglu_quant_nvfp4 = matmul.load_function("expert_gemm_q_nvfp4_swiglu_q")?;
-        let gemm_swiglu_quant_mxfp8 = matmul.load_function("expert_gemm_q_mxfp8_swiglu_q")?;
+        let gemm_swiglu_quant_nvfp4 = f("expert_gemm_q_nvfp4_swiglu_q")?;
+        let gemm_swiglu_quant_mxfp8 = f("expert_gemm_q_mxfp8_swiglu_q")?;
         let shared_bf16 = ExpertFormat::Mxfp8.gemm_shared_bytes();
         for function in gemm.iter().flatten() {
             configure_shared(function, shared_bf16)?;
@@ -103,24 +92,24 @@ impl ExpertMatmul {
         }
         let gemm_q8 = [
             [
-                matmul.load_function("expert_gemm_q8_nvfp4")?,
-                matmul.load_function("expert_gemm_q8_nvfp4_swiglu")?,
+                f("expert_gemm_q8_nvfp4")?,
+                f("expert_gemm_q8_nvfp4_swiglu")?,
             ],
             [
-                matmul.load_function("expert_gemm_q8_nvfp4_s4")?,
-                matmul.load_function("expert_gemm_q8_nvfp4_s4_swiglu")?,
+                f("expert_gemm_q8_nvfp4_s4")?,
+                f("expert_gemm_q8_nvfp4_s4_swiglu")?,
             ],
         ];
         let fp8_swiglu_quant = [
-            matmul.load_function("expert_gemm_q8_nvfp4_swiglu_q")?,
-            matmul.load_function("expert_gemm_q8_nvfp4_s4_swiglu_q")?,
+            f("expert_gemm_q8_nvfp4_swiglu_q")?,
+            f("expert_gemm_q8_nvfp4_s4_swiglu_q")?,
         ];
         let shared_fp8 = ExpertFormat::fp8_shared_bytes();
         for function in gemm_q8.iter().flatten().chain(&fp8_swiglu_quant) {
             configure_shared(function, shared_fp8)?;
         }
         Ok(Self {
-            group: matmul.load_function("expert_group")?,
+            group: f("expert_group")?,
             gemm,
             #[cfg(not(sm89))]
             gemm_q_nvfp4,
@@ -131,16 +120,16 @@ impl ExpertMatmul {
             gemm_q8,
             fp8_swiglu_quant,
             quantize_block: [
-                matmul.load_function("quantize_rows_nvfp4")?,
-                matmul.load_function("quantize_rows_mxfp8")?,
-                matmul.load_function("quantize_rows_fp8")?,
+                f("quantize_rows_nvfp4")?,
+                f("quantize_rows_mxfp8")?,
+                f("quantize_rows_fp8")?,
             ],
             #[cfg(sm89)]
             quantize_per_row: [
-                matmul.load_function("quantize_rows_fp8_per_row_natural")?,
-                matmul.load_function("quantize_rows_fp8_per_row_paired")?,
+                f("quantize_rows_fp8_per_row_natural")?,
+                f("quantize_rows_fp8_per_row_paired")?,
             ],
-            scale_spread: matmul.load_function("nvfp4_scale_spread")?,
+            scale_spread: f("nvfp4_scale_spread")?,
         })
     }
 

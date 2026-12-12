@@ -732,23 +732,24 @@ impl Experts {
 
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let module = cubins.load(ctx, "experts", cubin!("experts"))?;
+        let f = |name: &str| cubins.load_function(ctx, &module, name);
         let matmul = expert_matmul::ExpertMatmul::load(ctx, cubins)?;
         let mlp = [
-            module.load_function("expert_mlp_nvfp4")?,
-            module.load_function("expert_mlp_mxfp8")?,
-            module.load_function("expert_mlp_nvfp4_s4")?,
+            f("expert_mlp_nvfp4")?,
+            f("expert_mlp_mxfp8")?,
+            f("expert_mlp_nvfp4_s4")?,
         ];
         let mlp_split = [
-            module.load_function("expert_mlp_split_nvfp4")?,
-            module.load_function("expert_mlp_split_mxfp8")?,
-            module.load_function("expert_mlp_split_nvfp4_s4")?,
+            f("expert_mlp_split_nvfp4")?,
+            f("expert_mlp_split_mxfp8")?,
+            f("expert_mlp_split_nvfp4_s4")?,
         ];
         let sms = usize::try_from(
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
         )?;
-        let pack_scales_4bit = module.load_function("pack_nvfp4_scales_4bit")?;
-        let mxfp8_expert_amax = module.load_function("mxfp8_expert_amax")?;
-        let pack_mxfp8_nvfp4 = module.load_function("pack_mxfp8_to_nvfp4")?;
+        let pack_scales_4bit = f("pack_nvfp4_scales_4bit")?;
+        let mxfp8_expert_amax = f("mxfp8_expert_amax")?;
+        let pack_mxfp8_nvfp4 = f("pack_mxfp8_to_nvfp4")?;
         Ok(Self {
             mlp_blocks: [
                 mlp_blocks(ctx, &mlp[0], MLP_BLOCKS_PER_SM[0])?,

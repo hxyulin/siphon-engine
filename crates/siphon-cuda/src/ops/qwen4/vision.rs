@@ -9,7 +9,7 @@ use cudarc::driver::{
 };
 use half::bf16;
 
-use crate::gpu::{cubin, load_module};
+use crate::gpu::{Cubins, cubin};
 
 pub const DIM: usize = 1152;
 pub const HEADS: usize = 16;
@@ -73,10 +73,11 @@ impl Qwen4VisionOps {
     ///
     /// Returns an error if the cubin module or any kernel function cannot be loaded.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "qwen4_vision", cubin!("qwen4_vision"))?;
+        let cubins = Cubins::from_env()?;
+        let module = cubins.load(ctx, "qwen4_vision", cubin!("qwen4_vision"))?;
         let f = |name| {
-            module
-                .load_function(name)
+            cubins
+                .load_function(ctx, &module, name)
                 .with_context(|| format!("loading {name}"))
         };
         Ok(Self {

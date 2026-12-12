@@ -40,19 +40,30 @@
 //! # }
 //! ```
 
-#![cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod jit;
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod draft;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod gpu;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod model;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod ops;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod qwen4;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod spec;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod vision;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod vmm;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod weights;
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use gpu::{BLOCK_SCALED_MMA, DeviceIn, DeviceOut, Gpu, HostMapped, MemoryUse};
 
 /// A hash of the compiled kernel images, recorded in on-disk prefix-cache entries.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub const KERNELS_HASH: &str = env!("SIPHON_KERNELS_HASH");

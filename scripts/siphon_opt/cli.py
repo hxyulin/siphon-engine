@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .codegen import EMITTERS, KERNEL_SPECS, emit_kernel
+from .jit import deploy_override, eval_override
 from .oracle import evaluate_all
 from .probe import TIERS, probe_hardware, resolve_tier
 from .tuner import eval_candidate, list_cached_profiles, sweep_kernel, tune_profile
@@ -65,6 +66,10 @@ def main(argv: list[str] | None = None) -> int:
     p_sw.add_argument("--arch", default="sm_120a")
     p_sw.add_argument("--peak-bw-gbs", type=float, default=0.0)
     p_sw.add_argument("--archive", help="Append-only JSONL results archive")
+    p_sw.add_argument("--install-jit", action="store_true", help="Deploy winning kernel to JIT override cache")
+    p_sw.add_argument("--jit-fn", help="Target kernel symbol name when using --install-jit")
+    p_sw.add_argument("--jit-dir", help="Override directory for --install-jit (default ~/.cache/siphon/kernels/<arch>)")
+    p_sw.add_argument("--jit-format", default="nvrtc", choices=("nvrtc", "cu", "cubin", "ptx"))
     _add_remote_args(p_sw)
 
     p_tp = sub.add_parser("tune-profile", help="Tier-1 VRAM-budget autotuner for 32GB/24GB/16GB GPUs")
@@ -94,6 +99,46 @@ def main(argv: list[str] | None = None) -> int:
 
     p_sc = sub.add_parser("show-cache", help="List cached winning VRAM-tier profiles")
     p_sc.add_argument("--cache-dir")
+
+    p_do = sub.add_parser(
+        "deploy-override",
+        aliases=["install-jit"],
+        help="Deploy a `.cu` (NVRTC), `.ptx`, or `.cubin` per-function override + manifest.json",
+    )
+    p_do.add_argument("--fn", required=True, help="Target CUDA kernel symbol name (e.g. qwen4_rms_norm_1p)")
+    p_do.add_argument("--cu", help="Path to standalone `.cu` source file")
+    p_do.add_argument("--spec", choices=tuple(KERNEL_SPECS), help="Alternatively emit a parametric KernelSpec")
+    p_do.add_argument("--param", action="append", help="KernelSpec parameter override KEY=VAL")
+    p_do.add_argument("--arch", default="sm_120a")
+    p_do.add_argument("--format", default="nvrtc", choices=("nvrtc", "cu", "cubin", "ptx"))
+    p_do.add_argument("--out-dir", help="Override output dir (default ~/.cache/siphon/kernels/<arch>)")
+    p_do.add_argument("--compile-opt", action="append", help="Extra NVRTC/nvcc flag (repeatable)")
+    p_do.add_argument("--include", action="append", help="Extra include directory (repeatable)")
+    p_do.add_argument("--max-dynamic-smem", type=int, help="Optional dynamic SMEM attribute override (bytes)")
+    p_do.add_argument("--pdl", help="Optional `scripts/pdl_audit.py` target to verify before deploying")
+    p_do.add_argument("--allow-spills", action="store_true", help="Allow register spills in cubin mode")
+    _add_remote_args(p_do)
+
+    p_eo = sub.add_parser(
+        "eval-override",
+        help="Verify bit-exact parity and tok/s delta of a JIT override dir via `siphon bench --check-parity`",
+    )
+    p_eo.add_argument("--jit-dir", help="Path to override directory on target host (sets SIPHON_JIT_DIR)")
+    p_eo.add_argument("--jit-cache", action="store_true", help="Use SIPHON_JIT_CACHE=1 instead of --jit-dir")
+    p_eo.add_argument("--jit-include", help="Optional SIPHON_JIT_INCLUDE value")
+    p_eo.add_argument("--model", required=True, help="Model checkpoint directory on target host")
+    p_eo.add_argument("--siphon-bin", default="./target/release/siphon")
+    p_eo.add_argument("--steps", type=int, default=200)
+    p_eo.add_argument("--parity-steps", type=int, default=64)
+    p_eo.add_argument("--weights", default="nvfp4")
+    p_eo.add_argument("--lm-head", default="nvfp4")
+    p_eo.add_argument("--kv", default="fp8")
+    p_eo.add_argument("--gdn-state", default="fp8")
+    p_eo.add_argument("--parity-gdn-state", default="fp16")
+    p_eo.add_argument("--extra-arg", action="append", help="Extra flag passed to `siphon bench` (default: --no-mtp)")
+    p_eo.add_argument("--no-parity", action="store_true", help="Skip --check-parity")
+    p_eo.add_argument("--no-baseline", action="store_true", help="Skip baseline comparison run")
+    _add_remote_args(p_eo)
 
     args = ap.parse_args(argv)
 
@@ -142,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
             spec_name=args.spec, strategy=args.strategy, budget=args.budget,
             arch=args.arch, peak_bw_gbs=peak_bw, ssh=args.ssh, remote_dir=args.remote_dir,
             lock=args.lock or None, archive=Path(args.archive) if args.archive else None,
+            install_jit=args.install_jit, jit_fn=args.jit_fn, jit_dir=args.jit_dir,
+            jit_mode=args.jit_format,
         )
         print(json.dumps(res, indent=2))
         return 0 if res["winner"].get("ok") else 1
@@ -176,5 +223,49 @@ def main(argv: list[str] | None = None) -> int:
         items = list_cached_profiles(Path(args.cache_dir) if args.cache_dir else None)
         print(json.dumps(items, indent=2))
         return 0
+
+    if args.cmd in ("deploy-override", "install-jit"):
+        res = deploy_override(
+            fn_name=args.fn,
+            cu_path=args.cu,
+            spec_name=args.spec,
+            spec_params=_parse_kv(args.param) if args.param else None,
+            arch=args.arch,
+            mode=args.format,
+            out_dir=args.out_dir,
+            compile_opts=args.compile_opt,
+            include_paths=args.include,
+            max_dynamic_smem=args.max_dynamic_smem,
+            pdl_target=args.pdl,
+            allow_spills=args.allow_spills,
+            ssh=args.ssh,
+            remote_dir=args.remote_dir,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "eval-override":
+        res = eval_override(
+            model_path=args.model,
+            jit_dir=args.jit_dir,
+            use_jit_cache=args.jit_cache,
+            siphon_bin=args.siphon_bin,
+            steps=args.steps,
+            parity_steps=args.parity_steps,
+            weights=args.weights,
+            lm_head=args.lm_head,
+            kv=args.kv,
+            gdn_state=args.gdn_state,
+            parity_gdn_state=args.parity_gdn_state,
+            check_parity=not args.no_parity,
+            run_baseline=not args.no_baseline,
+            extra_args=args.extra_arg,
+            jit_include=args.jit_include,
+            ssh=args.ssh,
+            remote_dir=args.remote_dir,
+            lock=args.lock or None,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
 
     return 2

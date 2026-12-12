@@ -9,6 +9,14 @@ from pathlib import Path
 from unittest import mock
 
 from siphon_opt.codegen import EMITTERS, KERNEL_SPECS, emit_kernel
+from siphon_opt.jit import (
+    build_siphon_bench_cmd,
+    default_jit_dir,
+    deploy_override,
+    eval_override,
+    parse_jit_override_logs,
+    sha256_bytes,
+)
 from siphon_opt.oracle import (
     parse_bench_output,
     parse_nsys_kernels,
@@ -209,6 +217,96 @@ class TestTunerAndCache(unittest.TestCase):
         self.assertEqual(res["tier"], "16gb")
         self.assertGreater(len(res["trials"]), 0)
         self.assertIn("--offload-experts", res["trials"][0]["serve_cmd"])
+
+
+class TestJitOverrides(unittest.TestCase):
+    def test_deploy_nvrtc_override_local_and_manifest_upsert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src_cu = Path(tmp) / "src.cu"
+            src_code = 'extern "C" __global__ void qwen4_rms_norm_1p() {}\n'
+            src_cu.write_text(src_code)
+            out_dir = Path(tmp) / "jit"
+
+            res1 = deploy_override(
+                fn_name="qwen4_rms_norm_1p",
+                cu_path=src_cu,
+                arch="sm_120a",
+                mode="nvrtc",
+                out_dir=out_dir,
+                compile_opts=["--use_fast_math"],
+                include_paths=["crates/siphon-cuda/src/ops/include"],
+                max_dynamic_smem=32768,
+            )
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["format"], "cu")
+            self.assertEqual(res1["source_sha256"], sha256_bytes(src_code.encode()))
+            self.assertTrue((out_dir / "qwen4_rms_norm_1p.cu").is_file())
+
+            # Deploy a second kernel from a KernelSpec and ensure manifest preserves the first entry.
+            res2 = deploy_override(
+                fn_name="siphon_opt_nvfp4_gemv",
+                spec_name="nvfp4_gemv_decode",
+                spec_params={"BLOCK_SIZE": 256},
+                arch="sm_120a",
+                mode="nvrtc",
+                out_dir=out_dir,
+            )
+            self.assertTrue(res2["ok"])
+            manifest = json.loads((out_dir / "manifest.json").read_text())
+            self.assertEqual(manifest["schema_version"], 1)
+            self.assertEqual(manifest["arch"], "sm_120a")
+            self.assertIn("qwen4_rms_norm_1p", manifest["functions"])
+            self.assertIn("siphon_opt_nvfp4_gemv", manifest["functions"])
+            entry = manifest["functions"]["qwen4_rms_norm_1p"]
+            self.assertEqual(entry["artifact"], "qwen4_rms_norm_1p.cu")
+            self.assertEqual(entry["max_dynamic_smem"], 32768)
+            self.assertEqual(entry["compile_opts"], ["--use_fast_math"])
+            self.assertEqual(default_jit_dir("sm_120a").parts[-3:], ("siphon", "kernels", "sm_120a"))
+
+    def test_parse_jit_logs_and_eval_override_mocked(self) -> None:
+        sample_log = """
+[siphon-jit] overriding function qwen4_rms_norm_1p from qwen4_rms_norm_1p.cu (nvrtc)
+[siphon-jit] overriding function qwen4_embed_only from qwen4_embed_only.cu (nvrtc) [cache hit]
+[siphon-jit] overriding module qwen4 from qwen4.cubin (cubin)
+"""
+        parsed = parse_jit_override_logs(sample_log)
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(parsed[0], {"kind": "function", "name": "qwen4_rms_norm_1p", "artifact": "qwen4_rms_norm_1p.cu", "mode": "nvrtc", "cache_hit": False})
+        self.assertTrue(parsed[1]["cache_hit"])
+        self.assertEqual(parsed[2]["kind"], "module")
+
+        cmd = build_siphon_bench_cmd(
+            siphon_bin="./target/release/siphon",
+            model_path="/models/qwen4",
+            steps=200,
+            extra_args=["--no-mtp"],
+        )
+        self.assertIn("--check-parity", cmd)
+        self.assertIn("--no-mtp", cmd)
+
+        parity_cp = mock.Mock(
+            returncode=0,
+            stdout="",
+            stderr="[siphon-jit] overriding function qwen4_rms_norm_1p from qwen4_rms_norm_1p.cu (nvrtc)\nGREEDY PARITY OK: 100% bit-exact\n",
+        )
+        base_cp = mock.Mock(
+            returncode=0,
+            stdout="Hello world!\ndecode 200 steps in 600.00 ms (333.3 tok/s, 3.00 ms/tok)\n",
+            stderr="",
+        )
+        ov_cp = mock.Mock(
+            returncode=0,
+            stdout="Hello world!\ndecode 200 steps in 595.00 ms (336.1 tok/s, 2.98 ms/tok)\n",
+            stderr="[siphon-jit] overriding function qwen4_rms_norm_1p from qwen4_rms_norm_1p.cu (nvrtc) [cache hit]\n",
+        )
+        with mock.patch("siphon_opt.jit.run_shell", side_effect=[parity_cp, base_cp, ov_cp]):
+            ev = eval_override(model_path="/models/qwen4", jit_dir="/tmp/jit-test", steps=200)
+        self.assertTrue(ev["ok"])
+        self.assertTrue(ev["parity_ok"])
+        self.assertTrue(ev["output_exact_match"])
+        self.assertEqual(len(ev["overrides_loaded"]), 1)
+        self.assertAlmostEqual(ev["tok_s_delta"], 2.8)
+        self.assertGreater(ev["tok_s_pct_delta"], 0.0)
 
 
 if __name__ == "__main__":

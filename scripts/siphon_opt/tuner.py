@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .codegen import KERNEL_SPECS, emit_kernel
+from .jit import deploy_override
 from .oracle import evaluate_all, gate_bench, gate_compile_ptxas
 from .probe import HardwareProfile, TIERS, TierBudget, resolve_tier, run_shell
 
@@ -332,6 +333,10 @@ def sweep_kernel(
     lock: str | None = "/tmp/gpu.lock",
     archive: Path | None = None,
     seed: int = 42,
+    install_jit: bool = False,
+    jit_fn: str | None = None,
+    jit_dir: str | Path | None = None,
+    jit_mode: str = "nvrtc",
 ) -> dict[str, Any]:
     """Tier-2 kernel optimizer: emit -> Gate 1 (0-spill) -> Gate 3 (parity) -> Gate 4 (GPU BW)."""
     spec = KERNEL_SPECS[spec_name]
@@ -437,6 +442,19 @@ def sweep_kernel(
     passing = [t for t in trials if t.get("ok")]
     frontier = pareto_frontier(passing, maximize=("gb_s",), minimize=("max_regs",)) if passing else []
     speedup = round(best.get("gb_s", 0.0) / baseline_gbs, 3) if baseline_gbs > 0 else 0.0
+    deployed: dict[str, Any] | None = None
+    if install_jit and best.get("ok"):
+        target_fn = jit_fn or f"siphon_opt_{spec_name}"
+        deployed = deploy_override(
+            fn_name=target_fn,
+            spec_name=spec_name,
+            spec_params=best.get("config"),
+            arch=arch,
+            mode=jit_mode,
+            out_dir=jit_dir,
+            ssh=ssh,
+            remote_dir=remote_dir,
+        )
     return {
         "spec": spec_name,
         "strategy": strategy,
@@ -447,6 +465,7 @@ def sweep_kernel(
         "speedup_vs_baseline": speedup,
         "pareto_frontier": frontier,
         "trials": trials,
+        "jit_deploy": deployed,
     }
 
 

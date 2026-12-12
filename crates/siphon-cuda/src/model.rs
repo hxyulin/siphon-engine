@@ -738,7 +738,7 @@ impl Model {
     ) -> anyhow::Result<Self> {
         let ctx = gpu.context();
         let stream = Arc::clone(gpu.stream());
-        let kernels = Kernels::load(ctx, &crate::gpu::Cubins::default())?;
+        let kernels = Kernels::load(ctx, &crate::gpu::Cubins::from_env()?)?;
         let lm_head_format = weights.lm_head_format.unwrap_or(match weight_format {
             WeightFormat::Bf16 => LmHeadFormat::Bf16,
             WeightFormat::Fp8 => LmHeadFormat::Fp8,

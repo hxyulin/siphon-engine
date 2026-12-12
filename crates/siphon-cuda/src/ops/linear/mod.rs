@@ -23,7 +23,6 @@ use half::bf16;
 use crate::{
     DeviceIn, DeviceOut,
     gpu::{Cubins, cubin},
-    ops::set_max_dynamic_smem,
 };
 
 /// `k` must be a multiple of this: one 16-byte vector of BF16 weights.
@@ -307,14 +306,17 @@ struct GemmKernel {
 
 impl GemmKernel {
     fn load(
+        ctx: &Arc<CudaContext>,
+        cubins: &Cubins<'_>,
         module: &Arc<CudaModule>,
         tile: GemmTile,
         x_bytes: usize,
         sms: usize,
     ) -> anyhow::Result<Self> {
-        let function = module.load_function(tile.name)?;
+        let function = cubins.load_function(ctx, module, tile.name)?;
         let smem = tile.smem_bytes(x_bytes);
-        set_max_dynamic_smem(&function, smem)
+        cubins
+            .set_default_dynamic_smem(tile.name, &function, smem)
             .with_context(|| format!("raising the shared memory of {}", tile.name))?;
         let per_sm = function.occupancy_max_active_blocks_per_multiprocessor(
             u32::try_from(tile.threads())?,
@@ -345,13 +347,14 @@ struct GemmKernels {
 impl GemmKernels {
     fn load<T>(
         ctx: &Arc<CudaContext>,
+        cubins: &Cubins<'_>,
         module: &Arc<CudaModule>,
         tiles: &GemmTiles,
     ) -> anyhow::Result<Self> {
         let sms = usize::try_from(
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
         )?;
-        let load = |tile| GemmKernel::load(module, tile, size_of::<T>(), sms);
+        let load = |tile| GemmKernel::load(ctx, cubins, module, tile, size_of::<T>(), sms);
         Ok(Self {
             by_m: tiles
                 .by_m
@@ -475,7 +478,7 @@ impl Linear {
                 || ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH)? != 0,
             "the device cannot launch thread-block clusters"
         );
-        let f = |name: &str| module.load_function(name);
+        let f = |name: &str| cubins.load_function(ctx, &module, name);
         Ok(Self {
             bf16: Kernels {
                 narrow: f("gemv_bf16_l8_v1")?,
@@ -489,8 +492,8 @@ impl Linear {
                 generic: f("gemv_f32_l32_v8")?,
                 split: f("gemv_f32_l32_s8_v4")?,
             },
-            gemm_bf16: GemmKernels::load::<bf16>(ctx, &module, &GEMM_BF16_TILES)?,
-            gemm_f32: GemmKernels::load::<f32>(ctx, &module, &GEMM_F32_TILES)?,
+            gemm_bf16: GemmKernels::load::<bf16>(ctx, cubins, &module, &GEMM_BF16_TILES)?,
+            gemm_f32: GemmKernels::load::<f32>(ctx, cubins, &module, &GEMM_F32_TILES)?,
             prefetch_l2: max_shared(f("prefetch_l2")?)?,
             prefetch_l2_paced: max_shared(f("prefetch_l2_paced")?)?,
             side: ctx.new_stream()?,

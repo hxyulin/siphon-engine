@@ -4178,7 +4178,7 @@ impl Qwen4Model {
         let aux_stream = gpu.context().new_stream()?;
         let fork_event = sync_event(&stream)?;
         let join_event = sync_event(&aux_stream)?;
-        let cubins = Cubins::default();
+        let cubins = Cubins::from_env()?;
         let linear = DenseLinear::load_with(gpu.context(), &stream, &cubins)?;
         let ops = Qwen4Ops::load_with(gpu.context(), &cubins)?;
         let sample = Sample::load_with(gpu.context(), &cubins)?;

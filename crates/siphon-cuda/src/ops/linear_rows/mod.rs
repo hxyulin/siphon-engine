@@ -30,7 +30,6 @@ use crate::{
         linear::{Start, launch_by_value},
         linear_fp8::{Fp8Matrix, Mxfp8Matrix},
         linear_nvfp4::Nvfp4Matrix,
-        set_max_dynamic_smem,
     },
 };
 
@@ -267,6 +266,8 @@ const PAIR_FROM_TILES: usize = 3;
 
 impl Entry {
     fn load(
+        ctx: &Arc<CudaContext>,
+        cubins: &Cubins<'_>,
         module: &Arc<CudaModule>,
         kind: WeightKind,
         k: usize,
@@ -275,8 +276,9 @@ impl Entry {
     ) -> anyhow::Result<Entry> {
         let smem = MAX_WARPS * warp_smem;
         let load = |name: String| -> anyhow::Result<CudaFunction> {
-            let function = module.load_function(&name)?;
-            set_max_dynamic_smem(&function, smem)
+            let function = cubins.load_function(ctx, module, &name)?;
+            cubins
+                .set_default_dynamic_smem(&name, &function, smem)
                 .with_context(|| format!("raising the shared memory of {name}"))?;
             Ok(function)
         };
@@ -451,11 +453,13 @@ impl LinearRows {
             (WeightKind::Bf16, 10240, "rows_bf16_k10240"),
             (WeightKind::Fp8, 10240, "rows_fp8_k10240"),
         ] {
-            entries.push(Entry::load(&module, kind, k, WARP_SMEM, name)?);
+            entries.push(Entry::load(ctx, cubins, &module, kind, k, WARP_SMEM, name)?);
         }
         let nvfp4_argmax = linear_nvfp4_rows::load(ctx, cubins, &mut entries)?;
         let argmax_entries = vec![
             Entry::load(
+                ctx,
+                cubins,
                 &module,
                 WeightKind::Bf16,
                 2304,
@@ -463,6 +467,8 @@ impl LinearRows {
                 "rows_bf16_k2304_argmax",
             )?,
             Entry::load(
+                ctx,
+                cubins,
                 &module,
                 WeightKind::Fp8,
                 2304,
@@ -470,6 +476,8 @@ impl LinearRows {
                 "rows_fp8_k2304_argmax",
             )?,
             Entry::load(
+                ctx,
+                cubins,
                 &module,
                 WeightKind::Bf16,
                 2048,
@@ -477,6 +485,8 @@ impl LinearRows {
                 "rows_bf16_k2048_argmax",
             )?,
             Entry::load(
+                ctx,
+                cubins,
                 &module,
                 WeightKind::Fp8,
                 2048,

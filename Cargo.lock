@@ -1930,6 +1930,7 @@ dependencies = [
  "half",
  "jobserver",
  "safetensors",
+ "serde",
  "serde_json",
  "sha2",
  "siphon-engine",

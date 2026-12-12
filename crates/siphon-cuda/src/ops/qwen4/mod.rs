@@ -14,7 +14,6 @@ use half::bf16;
 use crate::{
     DeviceIn, DeviceOut,
     gpu::{Cubins, KernelArgs, cubin},
-    ops::set_max_dynamic_smem,
 };
 
 const BLOCK_1024: u32 = 1024;
@@ -566,7 +565,8 @@ impl Qwen4Ops {
     ///
     /// Returns an error if the embedded cubin or any kernel symbol fails to load.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        Self::load_with(ctx, &Cubins::default())
+        let cubins = Cubins::from_env()?;
+        Self::load_with(ctx, &cubins)
     }
 
     #[expect(
@@ -577,30 +577,54 @@ impl Qwen4Ops {
         let module = cubins.load(ctx, "qwen4", cubin!("qwen4"))?;
         let experts_module = cubins.load(ctx, "qwen4_experts", cubin!("qwen4_experts"))?;
         let get = |name: &str| {
-            module
-                .load_function(name)
+            cubins
+                .load_function(ctx, &module, name)
                 .with_context(|| format!("loading qwen4 kernel {name}"))
         };
         let get_exp = |name: &str| {
-            experts_module
-                .load_function(name)
+            cubins
+                .load_function(ctx, &experts_module, name)
                 .with_context(|| format!("loading qwen4_experts kernel {name}"))
         };
         let experts_gate_up_fp8_b128_grouped = get_exp("qwen4_experts_gate_up_fp8_b128_grouped")?;
-        set_max_dynamic_smem(&experts_gate_up_fp8_b128_grouped, GROUP_FP8_SMEM)?;
+        cubins.set_default_dynamic_smem(
+            "qwen4_experts_gate_up_fp8_b128_grouped",
+            &experts_gate_up_fp8_b128_grouped,
+            GROUP_FP8_SMEM,
+        )?;
         let experts_down_fp8_b128_grouped = get_exp("qwen4_experts_down_fp8_b128_grouped")?;
-        set_max_dynamic_smem(&experts_down_fp8_b128_grouped, GROUP_FP8_SMEM)?;
+        cubins.set_default_dynamic_smem(
+            "qwen4_experts_down_fp8_b128_grouped",
+            &experts_down_fp8_b128_grouped,
+            GROUP_FP8_SMEM,
+        )?;
         let experts_gate_up_nvfp4_grouped = get_exp("qwen4_experts_gate_up_nvfp4_grouped")?;
-        set_max_dynamic_smem(&experts_gate_up_nvfp4_grouped, GROUP_NVFP4_SMEM)?;
+        cubins.set_default_dynamic_smem(
+            "qwen4_experts_gate_up_nvfp4_grouped",
+            &experts_gate_up_nvfp4_grouped,
+            GROUP_NVFP4_SMEM,
+        )?;
         let experts_down_nvfp4_grouped = get_exp("qwen4_experts_down_nvfp4_grouped")?;
-        set_max_dynamic_smem(&experts_down_nvfp4_grouped, GROUP_NVFP4_SMEM)?;
+        cubins.set_default_dynamic_smem(
+            "qwen4_experts_down_nvfp4_grouped",
+            &experts_down_nvfp4_grouped,
+            GROUP_NVFP4_SMEM,
+        )?;
         let quantize_rows_nvfp4 = get_exp("qwen4_quantize_rows_nvfp4")?;
         let experts_gate_up_nvfp4_tc = get_exp("qwen4_experts_gate_up_nvfp4_tc")?;
         let experts_down_nvfp4_tc = get_exp("qwen4_experts_down_nvfp4_tc")?;
-        set_max_dynamic_smem(&experts_gate_up_nvfp4_tc, GROUP_NVFP4_TC_SMEM)?;
-        set_max_dynamic_smem(&experts_down_nvfp4_tc, GROUP_NVFP4_TC_SMEM)?;
+        cubins.set_default_dynamic_smem(
+            "qwen4_experts_gate_up_nvfp4_tc",
+            &experts_gate_up_nvfp4_tc,
+            GROUP_NVFP4_TC_SMEM,
+        )?;
+        cubins.set_default_dynamic_smem(
+            "qwen4_experts_down_nvfp4_tc",
+            &experts_down_nvfp4_tc,
+            GROUP_NVFP4_TC_SMEM,
+        )?;
         let gdn_chunk64_wy = get("qwen4_gdn_chunk64_wy")?;
-        set_max_dynamic_smem(&gdn_chunk64_wy, 50_176)?;
+        cubins.set_default_dynamic_smem("qwen4_gdn_chunk64_wy", &gdn_chunk64_wy, 50_176)?;
         Ok(Self {
             embed_repeat: get("qwen4_embed_repeat")?,
             embed_only: get("qwen4_embed_only")?,

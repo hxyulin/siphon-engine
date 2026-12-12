@@ -18,8 +18,6 @@ use half::bf16;
 
 #[cfg(not(sm89))]
 use crate::gpu::{TensorMap, encode_tma_2d};
-#[cfg(not(sm89))]
-use crate::ops::set_max_dynamic_smem;
 use crate::{
     DeviceIn, DeviceOut,
     gpu::{Cubins, KernelArgs, cubin},
@@ -368,14 +366,15 @@ impl LinearNvfp4 {
 
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let module = cubins.load(ctx, "linear_nvfp4", cubin!("linear_nvfp4"))?;
+        let load_fn = |name: &str| cubins.load_function(ctx, &module, name);
         let entry = |k, rows_per_block, name: &str| -> anyhow::Result<Entry> {
             Ok(Entry {
                 k,
                 rows_per_block,
-                function: module.load_function(name)?,
+                function: load_fn(name)?,
             })
         };
-        let argmax_k2304 = module.load_function("gemv_nvfp4_k2304_argmax")?;
+        let argmax_k2304 = load_fn("gemv_nvfp4_k2304_argmax")?;
         let sms = usize::try_from(
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
         )?;
@@ -386,15 +385,23 @@ impl LinearNvfp4 {
         // One exact resident wave avoids partial-wave tail imbalance and redundant x_smem
         // reloads across the persistent tile loop.
         let argmax_max_blocks = (sms * resident).clamp(1, ARGMAX_MAX_BLOCKS);
-        let gemm_64x128 = module.load_function("gemm_nvfp4_64x128")?;
-        let gemm_argmax_64x128 = module.load_function("gemm_nvfp4_64x128_argmax")?;
+        let gemm_64x128 = load_fn("gemm_nvfp4_64x128")?;
+        let gemm_argmax_64x128 = load_fn("gemm_nvfp4_64x128_argmax")?;
         #[cfg(not(sm89))]
         let (gemm_64x128_splitk, gemm_tma_128x128, gemm_tma_128x192) = {
-            let splitk = module.load_function("gemm_nvfp4_64x128_splitk")?;
-            let tma_128 = module.load_function("gemm_nvfp4_tma_128x128")?;
-            set_max_dynamic_smem(&tma_128, usize::try_from(TMA_128X128_SMEM)?)?;
-            let tma_192 = module.load_function("gemm_nvfp4_tma_128x192")?;
-            set_max_dynamic_smem(&tma_192, usize::try_from(TMA_128X192_SMEM)?)?;
+            let splitk = load_fn("gemm_nvfp4_64x128_splitk")?;
+            let tma_128 = load_fn("gemm_nvfp4_tma_128x128")?;
+            cubins.set_default_dynamic_smem(
+                "gemm_nvfp4_tma_128x128",
+                &tma_128,
+                usize::try_from(TMA_128X128_SMEM)?,
+            )?;
+            let tma_192 = load_fn("gemm_nvfp4_tma_128x192")?;
+            cubins.set_default_dynamic_smem(
+                "gemm_nvfp4_tma_128x192",
+                &tma_192,
+                usize::try_from(TMA_128X192_SMEM)?,
+            )?;
             (splitk, tma_128, tma_192)
         };
         if cfg!(sm89) {
@@ -412,9 +419,9 @@ impl LinearNvfp4 {
             ],
             argmax_k2304,
             argmax_max_blocks,
-            quantize: module.load_function("quantize_nvfp4_rows")?,
-            quantize_indexed: module.load_function("quantize_nvfp4_rows_indexed")?,
-            quantize_acts: module.load_function("quantize_nvfp4_acts")?,
+            quantize: load_fn("quantize_nvfp4_rows")?,
+            quantize_indexed: load_fn("quantize_nvfp4_rows_indexed")?,
+            quantize_acts: load_fn("quantize_nvfp4_acts")?,
             gemm_64x128,
             gemm_argmax_64x128,
             #[cfg(not(sm89))]

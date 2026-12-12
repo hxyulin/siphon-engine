@@ -23,10 +23,7 @@ use crate::gpu::{TensorMap, encode_tma_2d};
 use crate::{
     DeviceIn, DeviceOut,
     gpu::{ArenaBuf, ArenaSlice, Cubins, KernelArgs, cubin},
-    ops::{
-        linear::{Prefetch, Start, launch_by_value},
-        set_max_dynamic_smem,
-    },
+    ops::linear::{Prefetch, Start, launch_by_value},
 };
 
 /// Products one launch accepts, `kMaxSegments` in the kernel.
@@ -713,18 +710,19 @@ impl LinearFp8 {
 
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let module = cubins.load(ctx, "linear_fp8", cubin!("linear_fp8"))?;
+        let load_fn = |name: &str| cubins.load_function(ctx, &module, name);
         let sms = usize::try_from(ctx.attribute(
             cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
         )?)?;
         let entry = |k, name: &str| -> anyhow::Result<Entry> {
             Ok(Entry {
                 k,
-                function: module.load_function(name)?,
+                function: load_fn(name)?,
             })
         };
         let load_gemm = |name: &str, shared: u32| -> anyhow::Result<CudaFunction> {
-            let function = module.load_function(name)?;
-            set_max_dynamic_smem(&function, usize::try_from(shared)?)?;
+            let function = load_fn(name)?;
+            cubins.set_default_dynamic_smem(name, &function, usize::try_from(shared)?)?;
             if cfg!(sm89) && shared > 32_768 && shared <= 51_200 {
                 // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
                 // so 37-50 KiB/CTA tiles (64x64, 64x32, 32x64) run 2 CTAs/SM instead of 1 CTA/SM.
@@ -750,7 +748,7 @@ impl LinearFp8 {
                 entry(3072, "gemv_fp8_k3072")?,
             ],
             mxfp8_entries: vec![entry(3072, "gemv_mxfp8_k3072")?],
-            quantize: module.load_function("quantize_e4m3_rows")?,
+            quantize: load_fn("quantize_e4m3_rows")?,
             gemm: GemmFamily {
                 large: load_gemm("gemm_fp8_128x128", GEMM_SHARED)?,
                 large_shared: GEMM_SHARED,
@@ -796,15 +794,15 @@ impl LinearFp8 {
                 tma_128x192_shared: TMA_MXFP8_128X192_SHARED,
             },
             gemm_argmax: load_gemm("gemm_fp8_128x128_argmax", GEMM_SHARED)?,
-            quantize_rows: module.load_function("quantize_rows_mxfp8_dense")?,
+            quantize_rows: load_fn("quantize_rows_mxfp8_dense")?,
             #[cfg(not(sm89))]
-            quantize_rows_batch: module.load_function("quantize_rows_mxfp8_dense_batch")?,
+            quantize_rows_batch: load_fn("quantize_rows_mxfp8_dense_batch")?,
             #[cfg(not(sm89))]
-            quantize_rows_batch_row: module.load_function("quantize_rows_mxfp8_dense_batch_row")?,
+            quantize_rows_batch_row: load_fn("quantize_rows_mxfp8_dense_batch_row")?,
             #[cfg(sm89)]
-            quantize_rows_fp8: module.load_function("quantize_rows_fp8_dense")?,
+            quantize_rows_fp8: load_fn("quantize_rows_fp8_dense")?,
             #[cfg(sm89)]
-            quantize_rows_fp8_batch: module.load_function("quantize_rows_fp8_dense_batch")?,
+            quantize_rows_fp8_batch: load_fn("quantize_rows_fp8_dense_batch")?,
             splitk_partials,
             splitk_counters,
             #[cfg(not(sm89))]
