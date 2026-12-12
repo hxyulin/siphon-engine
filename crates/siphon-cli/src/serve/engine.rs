@@ -365,8 +365,10 @@ pub struct Options {
     pub nvfp4_weights: bool,
     /// Quantize all dense projections including HC/QSA to NVFP4 (`Qwen4DensePrecision::Nvfp4All`, Qwen 4 only).
     pub nvfp4_weights_all: bool,
-    /// GDN recurrent state precision (`fp16`, `bf16`, or `f32`, Qwen 4 only).
+    /// GDN recurrent state precision (`fp16`, `bf16`, `fp8`, or `f32`, Qwen 4 only).
     pub gdn_state: String,
+    /// QSA compressed indexer key format (`bf16` or `fp8`, Qwen 4 only).
+    pub indexer: String,
     /// Format of the attention output projection decode reads under `--weights fp8`:
     /// `bf16` (default), `fp8` (per-row E4M3), or `mxfp8` (per-32 UE8M0 block-scaled E4M3).
     pub output_projection: siphon::OutputProjection,
@@ -482,6 +484,7 @@ impl Options {
             nvfp4_weights: false,
             nvfp4_weights_all: false,
             gdn_state: "fp16".to_owned(),
+            indexer: "bf16".to_owned(),
             output_projection: siphon::OutputProjection::default(),
             lm_head: None,
             kv: "fp8".to_owned(),

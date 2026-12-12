@@ -14,8 +14,8 @@ use siphon_cuda::{
     model::Sampling as ModelSampling,
     qwen4::{
         DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, MAX_QWEN4_BATCH_VERIFY,
-        Qwen4Abliteration, Qwen4Dflash2Weights, Qwen4GdnStateMode, Qwen4KvMode, Qwen4KvPools,
-        Qwen4Model, Qwen4VisionTower, Qwen4Weights,
+        Qwen4Abliteration, Qwen4Dflash2Weights, Qwen4GdnStateMode, Qwen4IndexerMode, Qwen4KvMode,
+        Qwen4KvPools, Qwen4Model, Qwen4VisionTower, Qwen4Weights,
     },
     vmm::{PagePool, granularity as vmm_granularity, host_granularity as vmm_host_granularity},
 };
@@ -97,6 +97,10 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         "bf16" => Qwen4GdnStateMode::Bf16,
         "fp8" => Qwen4GdnStateMode::Fp8,
         _ => Qwen4GdnStateMode::Fp16,
+    };
+    let indexer_mode = match options.indexer.as_str() {
+        "fp8" => Qwen4IndexerMode::Fp8,
+        _ => Qwen4IndexerMode::Bf16,
     };
     let gdn_state_elem_bytes = match gdn_state_mode {
         Qwen4GdnStateMode::F32 => 4,
@@ -224,7 +228,8 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         None
     };
-    let kv_vram_per_layer = kv_mode.vram_bytes_per_pos_per_layer(&config);
+    let kv_vram_per_layer =
+        kv_mode.vram_bytes_per_pos_per_layer_with_indexer(&config, indexer_mode);
     let planned_batch_spec_k = if options.streams > 1
         && has_mtp
         && dflash_weights.is_none()
@@ -337,13 +342,14 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         None
     };
-    let mut model = Qwen4Model::new_with_pools(
+    let mut model = Qwen4Model::new_with_pools_and_indexer(
         &gpu,
         config,
         weights,
         capacity,
         kv_mode,
         gdn_state_mode,
+        indexer_mode,
         kv_pools,
     )?;
     let batch_spec_k = if streams > 1

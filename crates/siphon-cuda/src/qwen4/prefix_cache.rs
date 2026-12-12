@@ -53,17 +53,35 @@ impl QsaKvSnapshot {
     }
 }
 
+/// Snapshot of one QSA layer's compressed indexer keys (`BF16` or packed 8-group `FP8`).
+#[derive(Debug)]
+pub(super) enum QsaKCompSnapshot {
+    Bf16(Vec<bf16>),
+    Fp8(Vec<u8>),
+}
+
+impl QsaKCompSnapshot {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Bf16(v) => v.len() * std::mem::size_of::<bf16>(),
+            Self::Fp8(v) => v.len(),
+        }
+    }
+}
+
 /// Snapshot of one QSA layer's KV cache + compressed indexer keys + tail buffer.
 #[derive(Debug)]
 pub(super) struct QsaStateSnapshot {
     pub(super) idx_tail: Vec<bf16>,
-    pub(super) k_comp: Vec<bf16>,
+    pub(super) k_comp: QsaKCompSnapshot,
     pub(super) kv: QsaKvSnapshot,
 }
 
 impl QsaStateSnapshot {
     fn byte_len(&self) -> usize {
-        (self.idx_tail.len() + self.k_comp.len()) * std::mem::size_of::<bf16>() + self.kv.byte_len()
+        self.idx_tail.len() * std::mem::size_of::<bf16>()
+            + self.k_comp.byte_len()
+            + self.kv.byte_len()
     }
 }
 

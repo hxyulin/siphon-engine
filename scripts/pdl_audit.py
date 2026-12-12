@@ -102,15 +102,26 @@ READ_ONLY_PER_KERNEL: dict[str, set[str]] = {
     "qwen4_qsa_prep_kv_nvfp4": {"q_norm_w", "k_norm_w"},
     "qwen4_qsa_prep_kv_nvfp4_batch": {"q_norm_w", "k_norm_w"},
     "qwen4_qsa_prep_kv_idx_k_fp8": {"q_norm_w", "k_norm_w", "idx_k_ln_w"},
+    "qwen4_qsa_prep_kv_idx_k_fp8_idxfp8": {"q_norm_w", "k_norm_w", "idx_k_ln_w", "rope_delta_ptr"},
     "qwen4_qsa_indexer_prep_q": {"q_ln_w"},
     "qwen4_qsa_indexer_prep_q_update_k": {"q_ln_w", "k_ln_w"},
+    "qwen4_qsa_indexer_prep_q_update_k_fp8": {"q_ln_w", "k_ln_w"},
     "qwen4_qsa_indexer_prep_q_batch": {"q_ln_w", "positions"},
     "qwen4_qsa_indexer_update_k": {"k_ln_w"},
+    "qwen4_qsa_indexer_update_k_fp8": {"k_ln_w"},
     "qwen4_qsa_indexer_update_k_batch": {"k_ln_w", "tail_ptrs", "k_comp_ptrs", "slot_ids", "positions"},
+    "qwen4_qsa_indexer_update_k_batch_fp8": {"k_ln_w", "tail_ptrs", "k_comp_ptrs", "slot_ids", "positions"},
     "qwen4_qsa_indexer_update_k_batch_verify": {
         "k_ln_w", "tail_ptrs", "k_comp_ptrs", "slot_ids", "base_positions",
     },
+    "qwen4_qsa_indexer_update_k_batch_verify_fp8": {
+        "k_ln_w", "tail_ptrs", "k_comp_ptrs", "slot_ids", "base_positions",
+    },
     "qwen4_qsa_indexer_update_k_ragged_batch": {
+        "k_ln_w", "tail_ptrs", "k_comp_ptrs", "slot_ids", "base_positions",
+        "row_starts", "row_counts",
+    },
+    "qwen4_qsa_indexer_update_k_ragged_batch_fp8": {
         "k_ln_w", "tail_ptrs", "k_comp_ptrs", "slot_ids", "base_positions",
         "row_starts", "row_counts",
     },

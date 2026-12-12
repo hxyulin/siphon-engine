@@ -53,6 +53,10 @@ struct Args {
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
           value_parser = ["f32", "fp16", "bf16", "fp8"])]
     gdn_state: String,
+    /// QSA compressed indexer key cache format (bf16 or fp8; fp8 cuts GPU indexer VRAM ~1.94x).
+    #[arg(long, value_name = "FORMAT", default_value = "bf16",
+          value_parser = ["bf16", "fp8"])]
+    indexer: String,
     /// Dense weight format (bf16, fp8, nvfp4, or nvfp4-all).
     #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "nvfp4", "nvfp4-all"])]
     weights: Option<String>,
@@ -125,7 +129,7 @@ struct Args {
     /// Multiplier applied to `--abliterate` per-tensor strengths.
     #[arg(long, value_name = "SCALE", default_value_t = 1.0)]
     abliterate_scale: f32,
-    /// Concurrent decode streams (`1` = single stream, `2..=128` = batched decode).
+    /// Concurrent decode streams (`1` = single stream, `2..=256` = batched decode).
     #[arg(long, value_name = "COUNT", default_value_t = 1)]
     batch: usize,
     /// Verify 100% bit-exact parity between batched decode and single-stream decode.
@@ -192,8 +196,8 @@ mod cuda {
         qwen4::{
             DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, MAX_QWEN4_BATCH_VERIFY,
             MAX_QWEN4_VERIFY, Qwen4Abliteration, Qwen4DensePrecision, Qwen4Dflash2Weights,
-            Qwen4GdnStateMode, Qwen4KvMode, Qwen4KvPools, Qwen4LmHeadPrecision, Qwen4Model,
-            Qwen4OffloadMode, Qwen4PleResidency, Qwen4Weights,
+            Qwen4GdnStateMode, Qwen4IndexerMode, Qwen4KvMode, Qwen4KvPools, Qwen4LmHeadPrecision,
+            Qwen4Model, Qwen4OffloadMode, Qwen4PleResidency, Qwen4Weights,
         },
         vmm::{PagePool, granularity as vmm_granularity, host_granularity as vmm_host_granularity},
     };
@@ -274,6 +278,11 @@ mod cuda {
             other => {
                 bail!("unknown --gdn-state format {other:?} (expected f32, fp16, bf16, or fp8)")
             }
+        };
+        let indexer_mode = match args.indexer.as_str() {
+            "bf16" => Qwen4IndexerMode::Bf16,
+            "fp8" => Qwen4IndexerMode::Fp8,
+            other => bail!("unknown --indexer format {other:?} (expected bf16 or fp8)"),
         };
         let fp8_dense =
             args.fp8_dense || args.keep_sensitive_bf16 || args.weights.as_deref() == Some("fp8");
@@ -453,7 +462,8 @@ mod cuda {
         };
         let kv_pools = if args.pooled {
             let kv_host_per_layer = kv_mode.host_bytes_per_pos_per_layer(&config);
-            let kv_vram_per_layer = kv_mode.vram_bytes_per_pos_per_layer(&config);
+            let kv_vram_per_layer =
+                kv_mode.vram_bytes_per_pos_per_layer_with_indexer(&config, indexer_mode);
             let (gpu_page, _) = vmm_granularity(gpu.context())?;
             let host_page = if kv_host_per_layer > 0 {
                 vmm_host_granularity(gpu.context())?.0
@@ -518,13 +528,14 @@ mod cuda {
         } else {
             None
         };
-        let mut model = Qwen4Model::new_with_pools(
+        let mut model = Qwen4Model::new_with_pools_and_indexer(
             &gpu,
             config,
             weights,
             capacity,
             kv_mode,
             gdn_state_mode,
+            indexer_mode,
             kv_pools,
         )?;
         if use_mtp {
@@ -546,9 +557,10 @@ mod cuda {
             None => String::new(),
         };
         eprintln!(
-            "allocated model state (cap={capacity}, kv={}, gdn={}{cpu_tag}) | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
+            "allocated model state (cap={capacity}, kv={}, gdn={}, idx={}{cpu_tag}) | VRAM free {:.2}/{:.2} GiB (pool used {:.2} GiB)",
             kv_mode.label(),
             gdn_state_mode.label(),
+            indexer_mode.label(),
             mem2.free as f64 / (1024.0 * 1024.0 * 1024.0),
             mem2.total as f64 / (1024.0 * 1024.0 * 1024.0),
             mem2.pool_used as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -618,6 +630,7 @@ mod cuda {
                 "nvfp4_dense": nvfp4_dense,
                 "nvfp4_dense_all": nvfp4_dense_all,
                 "gdn_state": gdn_state_mode.label(),
+                "indexer": indexer_mode.label(),
                 "lm_head": lm_head_label,
                 "tokens": prompt.len(),
                 "num_positions": res.num_positions,

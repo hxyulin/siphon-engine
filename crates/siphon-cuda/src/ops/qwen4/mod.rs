@@ -363,17 +363,25 @@ pub struct Qwen4Ops {
     qsa_prep_kv_fp8: CudaFunction,
     qsa_prep_kv_nvfp4: CudaFunction,
     qsa_prep_kv_idx_k_fp8: CudaFunction,
+    qsa_prep_kv_idx_k_fp8_idxfp8: CudaFunction,
     qsa_prep_kv_fp8_prefill: CudaFunction,
     qsa_prep_kv_nvfp4_prefill: CudaFunction,
     qsa_indexer_prep_q: CudaFunction,
     qsa_indexer_prep_q_update_k: CudaFunction,
+    qsa_indexer_prep_q_update_k_fp8: CudaFunction,
     qsa_indexer_prep_q_prefill: CudaFunction,
     qsa_indexer_update_k: CudaFunction,
+    qsa_indexer_update_k_fp8: CudaFunction,
     qsa_indexer_update_k_groups: CudaFunction,
+    qsa_indexer_update_k_groups_fp8: CudaFunction,
     qsa_indexer_update_tail: CudaFunction,
     qsa_indexer_update_k_verify: CudaFunction,
+    qsa_indexer_update_k_verify_fp8: CudaFunction,
+    qsa_indexer_write_leaf_fp8: CudaFunction,
     qsa_indexer_score: CudaFunction,
+    qsa_indexer_score_fp8: CudaFunction,
     qsa_indexer_score_tc: CudaFunction,
+    qsa_indexer_score_tc_fp8: CudaFunction,
     qsa_indexer_topk: CudaFunction,
     qsa_attention: CudaFunction,
     qsa_attention_fp8: CudaFunction,
@@ -515,11 +523,17 @@ pub struct Qwen4Ops {
     qsa_prep_kv_nvfp4_batch: CudaFunction,
     qsa_indexer_prep_q_batch: CudaFunction,
     qsa_indexer_update_k_batch: CudaFunction,
+    qsa_indexer_update_k_batch_fp8: CudaFunction,
     qsa_indexer_score_batch: CudaFunction,
+    qsa_indexer_score_batch_fp8: CudaFunction,
     qsa_indexer_topk_batch: CudaFunction,
     qsa_attention_batch: CudaFunction,
     qsa_attention_fp8_split_gqa8_batch: CudaFunction,
+    qsa_attention_fp8_direct_gqa8_batch: CudaFunction,
+    qsa_attention_fp8_host_split_gqa8_batch: CudaFunction,
+    qsa_attention_fp8_host_direct_gqa8_batch: CudaFunction,
     qsa_attention_nvfp4_split_gqa8_batch: CudaFunction,
+    qsa_attention_nvfp4_direct_gqa8_batch: CudaFunction,
     qsa_attention_fp8_split_reduce_n: CudaFunction,
     ple_gather_fp8_batch_verify: CudaFunction,
     ple_gather_bf16_batch_verify: CudaFunction,
@@ -535,8 +549,10 @@ pub struct Qwen4Ops {
     gdn_commit_replay_multi_slot_bf16: CudaFunction,
     gdn_commit_replay_multi_slot_fp8: CudaFunction,
     qsa_indexer_update_k_batch_verify: CudaFunction,
+    qsa_indexer_update_k_batch_verify_fp8: CudaFunction,
     qsa_indexer_commit_batch: CudaFunction,
     qsa_indexer_update_k_ragged_batch: CudaFunction,
+    qsa_indexer_update_k_ragged_batch_fp8: CudaFunction,
     batch_gather_rows_bf16: CudaFunction,
     batch_ptr_copy_bf16: CudaFunction,
     batch_ptr_pair_copy_bf16: CudaFunction,
@@ -656,17 +672,25 @@ impl Qwen4Ops {
             qsa_prep_kv_fp8: get("qwen4_qsa_prep_kv_fp8")?,
             qsa_prep_kv_nvfp4: get("qwen4_qsa_prep_kv_nvfp4")?,
             qsa_prep_kv_idx_k_fp8: get("qwen4_qsa_prep_kv_idx_k_fp8")?,
+            qsa_prep_kv_idx_k_fp8_idxfp8: get("qwen4_qsa_prep_kv_idx_k_fp8_idxfp8")?,
             qsa_prep_kv_fp8_prefill: get("qwen4_qsa_prep_kv_fp8_prefill")?,
             qsa_prep_kv_nvfp4_prefill: get("qwen4_qsa_prep_kv_nvfp4_prefill")?,
             qsa_indexer_prep_q: get("qwen4_qsa_indexer_prep_q")?,
             qsa_indexer_prep_q_update_k: get("qwen4_qsa_indexer_prep_q_update_k")?,
+            qsa_indexer_prep_q_update_k_fp8: get("qwen4_qsa_indexer_prep_q_update_k_fp8")?,
             qsa_indexer_prep_q_prefill: get("qwen4_qsa_indexer_prep_q_prefill")?,
             qsa_indexer_update_k: get("qwen4_qsa_indexer_update_k")?,
+            qsa_indexer_update_k_fp8: get("qwen4_qsa_indexer_update_k_fp8")?,
             qsa_indexer_update_k_groups: get("qwen4_qsa_indexer_update_k_groups")?,
+            qsa_indexer_update_k_groups_fp8: get("qwen4_qsa_indexer_update_k_groups_fp8")?,
             qsa_indexer_update_tail: get("qwen4_qsa_indexer_update_tail")?,
             qsa_indexer_update_k_verify: get("qwen4_qsa_indexer_update_k_verify")?,
+            qsa_indexer_update_k_verify_fp8: get("qwen4_qsa_indexer_update_k_verify_fp8")?,
+            qsa_indexer_write_leaf_fp8: get("qwen4_qsa_indexer_write_leaf_fp8")?,
             qsa_indexer_score: get("qwen4_qsa_indexer_score")?,
+            qsa_indexer_score_fp8: get("qwen4_qsa_indexer_score_fp8")?,
             qsa_indexer_score_tc: get("qwen4_qsa_indexer_score_tc")?,
+            qsa_indexer_score_tc_fp8: get("qwen4_qsa_indexer_score_tc_fp8")?,
             qsa_indexer_topk: get("qwen4_qsa_indexer_topk")?,
             qsa_attention: get("qwen4_qsa_attention")?,
             qsa_attention_fp8: get("qwen4_qsa_attention_fp8")?,
@@ -810,12 +834,24 @@ impl Qwen4Ops {
             qsa_prep_kv_nvfp4_batch: get("qwen4_qsa_prep_kv_nvfp4_batch")?,
             qsa_indexer_prep_q_batch: get("qwen4_qsa_indexer_prep_q_batch")?,
             qsa_indexer_update_k_batch: get("qwen4_qsa_indexer_update_k_batch")?,
+            qsa_indexer_update_k_batch_fp8: get("qwen4_qsa_indexer_update_k_batch_fp8")?,
             qsa_indexer_score_batch: get("qwen4_qsa_indexer_score_batch")?,
+            qsa_indexer_score_batch_fp8: get("qwen4_qsa_indexer_score_batch_fp8")?,
             qsa_indexer_topk_batch: get("qwen4_qsa_indexer_topk_batch")?,
             qsa_attention_batch: get("qwen4_qsa_attention_batch")?,
             qsa_attention_fp8_split_gqa8_batch: get("qwen4_qsa_attention_fp8_split_gqa8_batch")?,
+            qsa_attention_fp8_direct_gqa8_batch: get("qwen4_qsa_attention_fp8_direct_gqa8_batch")?,
+            qsa_attention_fp8_host_split_gqa8_batch: get(
+                "qwen4_qsa_attention_fp8_host_split_gqa8_batch",
+            )?,
+            qsa_attention_fp8_host_direct_gqa8_batch: get(
+                "qwen4_qsa_attention_fp8_host_direct_gqa8_batch",
+            )?,
             qsa_attention_nvfp4_split_gqa8_batch: get(
                 "qwen4_qsa_attention_nvfp4_split_gqa8_batch",
+            )?,
+            qsa_attention_nvfp4_direct_gqa8_batch: get(
+                "qwen4_qsa_attention_nvfp4_direct_gqa8_batch",
             )?,
             qsa_attention_fp8_split_reduce_n: get("qwen4_qsa_attention_fp8_split_reduce_n")?,
             ple_gather_fp8_batch_verify: get("qwen4_ple_gather_fp8_batch_verify")?,
@@ -840,8 +876,14 @@ impl Qwen4Ops {
             gdn_commit_replay_multi_slot_bf16: get("qwen4_gdn_commit_replay_multi_slot_bf16")?,
             gdn_commit_replay_multi_slot_fp8: get("qwen4_gdn_commit_replay_multi_slot_fp8")?,
             qsa_indexer_update_k_batch_verify: get("qwen4_qsa_indexer_update_k_batch_verify")?,
+            qsa_indexer_update_k_batch_verify_fp8: get(
+                "qwen4_qsa_indexer_update_k_batch_verify_fp8",
+            )?,
             qsa_indexer_commit_batch: get("qwen4_qsa_indexer_commit_batch")?,
             qsa_indexer_update_k_ragged_batch: get("qwen4_qsa_indexer_update_k_ragged_batch")?,
+            qsa_indexer_update_k_ragged_batch_fp8: get(
+                "qwen4_qsa_indexer_update_k_ragged_batch_fp8",
+            )?,
             batch_gather_rows_bf16: get("qwen4_batch_gather_rows_bf16")?,
             batch_ptr_copy_bf16: get("qwen4_batch_ptr_copy_bf16")?,
             batch_ptr_pair_copy_bf16: get("qwen4_batch_ptr_pair_copy_bf16")?,
@@ -2567,6 +2609,56 @@ impl Qwen4Ops {
         rope_theta: f32,
         run_select: bool,
     ) -> anyhow::Result<()> {
+        let k_comp_ptr = k_comp_cache.device_ptr_mut(stream).0;
+        self.qsa_indexer_mrope_raw(
+            stream,
+            idx_qk,
+            q_ln_w,
+            k_ln_w,
+            q_idx_out,
+            idx_tail,
+            k_comp_ptr,
+            false,
+            selected_groups,
+            score_scratch,
+            start_pos_ptr,
+            mrope,
+            rows,
+            group_budget,
+            max_groups,
+            eps,
+            rope_theta,
+            run_select,
+        )
+    }
+
+    /// Raw-pointer variant of [`Self::qsa_indexer_mrope`] supporting both BF16 (`idx_fp8 = false`)
+    /// and packed 8-group FP8 (`idx_fp8 = true`) compressed indexer key caches.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CUDA kernel signature with optional 3D M-RoPE and FP8 indexer cache"
+    )]
+    pub fn qsa_indexer_mrope_raw(
+        &self,
+        stream: &Arc<CudaStream>,
+        idx_qk: &impl DeviceIn<bf16>,
+        q_ln_w: &CudaSlice<bf16>,
+        k_ln_w: &CudaSlice<bf16>,
+        q_idx_out: &mut CudaSlice<bf16>,
+        idx_tail: &mut CudaSlice<bf16>,
+        k_comp_ptr: u64,
+        idx_fp8: bool,
+        selected_groups: &mut CudaSlice<i32>,
+        score_scratch: &mut CudaSlice<f32>,
+        start_pos_ptr: &CudaSlice<i32>,
+        mrope: Option<MropeChunk<'_>>,
+        rows: usize,
+        group_budget: usize,
+        max_groups: usize,
+        eps: f32,
+        rope_theta: f32,
+        run_select: bool,
+    ) -> anyhow::Result<()> {
         let idx_qk = idx_qk.view();
         let rows_i = i32::try_from(rows)?;
         let rd_addr = rope_delta_addr(stream, start_pos_ptr);
@@ -2585,13 +2677,18 @@ impl Qwen4Ops {
                     .ptr(k_ln_w, stream)
                     .ptr_mut(&mut *q_idx_out, stream)
                     .ptr_mut(idx_tail, stream)
-                    .ptr_mut(&mut *k_comp_cache, stream)
+                    .u64(k_comp_ptr)
                     .ptr(start_pos_ptr, stream)
                     .u64(rd_addr)
                     .i32(rows_i)
                     .f32(eps)
                     .f32(rope_theta);
-                fused_args.launch_pdl(stream, &self.qsa_indexer_prep_q_update_k, fused_cfg)?;
+                let fused_fn = if idx_fp8 {
+                    &self.qsa_indexer_prep_q_update_k_fp8
+                } else {
+                    &self.qsa_indexer_prep_q_update_k
+                };
+                fused_args.launch_pdl(stream, fused_fn, fused_cfg)?;
             } else {
                 let use_prefill = rows > 16 || mrope.is_some();
                 let mut prep_args = KernelArgs::default();
@@ -2621,12 +2718,13 @@ impl Qwen4Ops {
                     };
                     prep_args.launch_pdl(stream, &self.qsa_indexer_prep_q, prep_cfg)?;
                 }
-                self.qsa_indexer_update_k_only_mrope(
+                self.qsa_indexer_update_k_only_mrope_raw(
                     stream,
                     &idx_qk,
                     k_ln_w,
                     idx_tail,
-                    k_comp_cache,
+                    k_comp_ptr,
+                    idx_fp8,
                     start_pos_ptr,
                     mrope,
                     rows,
@@ -2638,7 +2736,8 @@ impl Qwen4Ops {
                 self.launch_qsa_indexer_select(
                     stream,
                     q_idx_out,
-                    k_comp_cache,
+                    k_comp_ptr,
+                    idx_fp8,
                     selected_groups,
                     score_scratch,
                     start_pos_ptr,
@@ -2669,12 +2768,14 @@ impl Qwen4Ops {
         eps: f32,
         rope_theta: f32,
     ) -> anyhow::Result<()> {
-        self.qsa_indexer_update_k_only_mrope(
+        let k_comp_ptr = k_comp_cache.device_ptr_mut(stream).0;
+        self.qsa_indexer_update_k_only_mrope_raw(
             stream,
             idx_qk,
             k_ln_w,
             idx_tail,
-            k_comp_cache,
+            k_comp_ptr,
+            false,
             start_pos_ptr,
             None,
             rows,
@@ -2685,15 +2786,16 @@ impl Qwen4Ops {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors the CUDA kernel signature with optional 3D M-RoPE"
+        reason = "mirrors the CUDA kernel signature with optional 3D M-RoPE and FP8 indexer cache"
     )]
-    pub fn qsa_indexer_update_k_only_mrope(
+    pub fn qsa_indexer_update_k_only_mrope_raw(
         &self,
         stream: &Arc<CudaStream>,
         idx_qk: &impl DeviceIn<bf16>,
         k_ln_w: &CudaSlice<bf16>,
         idx_tail: &mut CudaSlice<bf16>,
-        k_comp_cache: &mut CudaSlice<bf16>,
+        k_comp_ptr: u64,
+        idx_fp8: bool,
         start_pos_ptr: &CudaSlice<i32>,
         mrope: Option<MropeChunk<'_>>,
         rows: usize,
@@ -2717,12 +2819,17 @@ impl Qwen4Ops {
                     (0u64, 0u64, 0u64, 0i32)
                 };
                 let max_groups_in_chunk = u32::try_from(rows.div_ceil(4) + 1)?;
+                let groups_fn = if idx_fp8 {
+                    &self.qsa_indexer_update_k_groups_fp8
+                } else {
+                    &self.qsa_indexer_update_k_groups
+                };
                 stream
-                    .launch_builder(&self.qsa_indexer_update_k_groups)
+                    .launch_builder(groups_fn)
                     .arg(&idx_qk)
                     .arg(k_ln_w)
                     .arg(&*idx_tail)
-                    .arg(&mut *k_comp_cache)
+                    .arg(&k_comp_ptr)
                     .arg(start_pos_ptr)
                     .arg(&rd_addr)
                     .arg(&mt)
@@ -2759,13 +2866,18 @@ impl Qwen4Ops {
                     .ptr(&idx_qk, stream)
                     .ptr(k_ln_w, stream)
                     .ptr_mut(idx_tail, stream)
-                    .ptr_mut(&mut *k_comp_cache, stream)
+                    .u64(k_comp_ptr)
                     .ptr(start_pos_ptr, stream)
                     .u64(rd_addr)
                     .i32(rows_i)
                     .f32(eps)
                     .f32(rope_theta);
-                upd_args.launch_pdl(stream, &self.qsa_indexer_update_k, upd_cfg)?;
+                let upd_fn = if idx_fp8 {
+                    &self.qsa_indexer_update_k_fp8
+                } else {
+                    &self.qsa_indexer_update_k
+                };
+                upd_args.launch_pdl(stream, upd_fn, upd_cfg)?;
             }
         }
         Ok(())
@@ -2780,7 +2892,8 @@ impl Qwen4Ops {
         &self,
         stream: &Arc<CudaStream>,
         q_idx: &CudaSlice<bf16>,
-        k_comp_cache: &CudaSlice<bf16>,
+        k_comp_ptr: u64,
+        idx_fp8: bool,
         selected_groups: &mut CudaSlice<i32>,
         score_scratch: &mut CudaSlice<f32>,
         start_pos_ptr: &CudaSlice<i32>,
@@ -2792,6 +2905,16 @@ impl Qwen4Ops {
         let mg_i = i32::try_from(max_groups)?;
         let g_blocks = u32::try_from(max_groups.div_ceil(16).clamp(1, 1024))?;
         let score_rows = (score_scratch.len() / max_groups.max(1)).max(1);
+        let score_tc_fn = if idx_fp8 {
+            &self.qsa_indexer_score_tc_fp8
+        } else {
+            &self.qsa_indexer_score_tc
+        };
+        let score_fn = if idx_fp8 {
+            &self.qsa_indexer_score_fp8
+        } else {
+            &self.qsa_indexer_score
+        };
         let mut r0 = 0usize;
         while r0 < rows {
             let tile = (rows - r0).min(score_rows);
@@ -2801,16 +2924,16 @@ impl Qwen4Ops {
             let mut sel_tile =
                 selected_groups.slice_mut(r0 * group_budget..(r0 + tile) * group_budget);
             // SAFETY: `score_scratch` holds `[score_rows, max_groups]`, `q_tile` holds
-            // `[tile, 512]`, `sel_tile` holds `[tile, group_budget]`, and `k_comp_cache` holds
-            // `[max_groups, 128]`.
+            // `[tile, 512]`, `sel_tile` holds `[tile, group_budget]`, and `k_comp_ptr` holds
+            // `[max_groups]` in BF16 or packed 8-group FP8 superblocks.
             unsafe {
                 if tile >= 16 {
                     let g_blocks_tc = u32::try_from(max_groups.div_ceil(64).clamp(1, 512))?;
                     let y_blocks_tc = u32::try_from(tile.div_ceil(16))?;
                     stream
-                        .launch_builder(&self.qsa_indexer_score_tc)
+                        .launch_builder(score_tc_fn)
                         .arg(&q_tile)
-                        .arg(k_comp_cache)
+                        .arg(&k_comp_ptr)
                         .arg(&mut *score_scratch)
                         .arg(start_pos_ptr)
                         .arg(&row_off_i)
@@ -2827,7 +2950,7 @@ impl Qwen4Ops {
                     let mut score_args = KernelArgs::default();
                     score_args
                         .ptr(&q_tile, stream)
-                        .ptr(k_comp_cache, stream)
+                        .u64(k_comp_ptr)
                         .ptr_mut(&mut *score_scratch, stream)
                         .ptr(start_pos_ptr, stream)
                         .i32(row_off_i)
@@ -2836,7 +2959,7 @@ impl Qwen4Ops {
                         .i32(mg_i);
                     score_args.launch_pdl(
                         stream,
-                        &self.qsa_indexer_score,
+                        score_fn,
                         LaunchConfig {
                             grid_dim: (g_blocks, y_blocks, 1),
                             block_dim: (BLOCK_256, 1, 1),
@@ -3222,6 +3345,66 @@ impl Qwen4Ops {
         eps: f32,
         rope_theta: f32,
     ) -> anyhow::Result<()> {
+        let k_comp_ptr = k_comp_cache.device_ptr_mut(stream).0;
+        self.qsa_prep_kv_idx_k_fp8_raw(
+            stream,
+            q_proj_out,
+            k_proj_out,
+            v_proj_out,
+            idx_qk,
+            q_norm_w,
+            k_norm_w,
+            idx_k_ln_w,
+            q_out,
+            gate_out,
+            k_quant,
+            k_scales,
+            v_quant,
+            v_scales,
+            idx_tail,
+            k_comp_ptr,
+            false,
+            start_pos_ptr,
+            rows,
+            num_q_heads,
+            num_kv_heads,
+            eps,
+            rope_theta,
+        )
+    }
+
+    /// Raw-pointer variant of [`Self::qsa_prep_kv_idx_k_fp8`] supporting both BF16 and FP8
+    /// compressed indexer key caches.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the fused QSA KV prep + indexer key update CUDA kernel signature"
+    )]
+    pub fn qsa_prep_kv_idx_k_fp8_raw(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_proj_out: &impl DeviceIn<bf16>,
+        k_proj_out: &impl DeviceIn<bf16>,
+        v_proj_out: &impl DeviceIn<bf16>,
+        idx_qk: &impl DeviceIn<bf16>,
+        q_norm_w: &CudaSlice<bf16>,
+        k_norm_w: &CudaSlice<bf16>,
+        idx_k_ln_w: &CudaSlice<bf16>,
+        q_out: &mut impl DeviceOut<bf16>,
+        gate_out: &mut impl DeviceOut<bf16>,
+        k_quant: &mut CudaSlice<u8>,
+        k_scales: &mut CudaSlice<bf16>,
+        v_quant: &mut CudaSlice<u8>,
+        v_scales: &mut CudaSlice<bf16>,
+        idx_tail: &mut CudaSlice<bf16>,
+        k_comp_ptr: u64,
+        idx_fp8: bool,
+        start_pos_ptr: &CudaSlice<i32>,
+        rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> anyhow::Result<()> {
         let q_proj_out = q_proj_out.view();
         let k_proj_out = k_proj_out.view();
         let v_proj_out = v_proj_out.view();
@@ -3241,6 +3424,11 @@ impl Qwen4Ops {
         let nq_i = i32::try_from(num_q_heads)?;
         let nkv_i = i32::try_from(num_kv_heads)?;
         let rd_addr = rope_delta_addr(stream, start_pos_ptr);
+        let func = if idx_fp8 {
+            &self.qsa_prep_kv_idx_k_fp8_idxfp8
+        } else {
+            &self.qsa_prep_kv_idx_k_fp8
+        };
         // SAFETY: FP8 KV and indexer buffers cover `pos + rows`; only read-only norm weights
         // are loaded before `pdl_wait()`.
         unsafe {
@@ -3259,7 +3447,7 @@ impl Qwen4Ops {
                 .ptr_mut(v_quant, stream)
                 .ptr_mut(v_scales, stream)
                 .ptr_mut(idx_tail, stream)
-                .ptr_mut(k_comp_cache, stream)
+                .u64(k_comp_ptr)
                 .ptr(start_pos_ptr, stream)
                 .u64(rd_addr)
                 .i32(rows_i)
@@ -3267,7 +3455,7 @@ impl Qwen4Ops {
                 .i32(nkv_i)
                 .f32(eps)
                 .f32(rope_theta);
-            args.launch_pdl(stream, &self.qsa_prep_kv_idx_k_fp8, cfg)?;
+            args.launch_pdl(stream, func, cfg)?;
         }
         Ok(())
     }
@@ -6931,6 +7119,31 @@ impl Qwen4Ops {
         Ok(())
     }
 
+    /// Quantizes one 128-dim BF16 leaf compressed indexer key into FP8 group `group_idx`.
+    pub fn qsa_indexer_write_leaf_fp8(
+        &self,
+        stream: &Arc<CudaStream>,
+        leaf_k_comp: &CudaSlice<bf16>,
+        k_comp_fp8_ptr: u64,
+        group_idx: usize,
+    ) -> anyhow::Result<()> {
+        let g_i = i32::try_from(group_idx)?;
+        // SAFETY: `leaf_k_comp` holds 128 BF16 elements and `k_comp_fp8_ptr` holds group `group_idx`.
+        unsafe {
+            stream
+                .launch_builder(&self.qsa_indexer_write_leaf_fp8)
+                .arg(leaf_k_comp)
+                .arg(&k_comp_fp8_ptr)
+                .arg(&g_i)
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (BLOCK_128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
     /// Read-only verify variant of QSA indexer (saves post-token `idx_tail` snapshots).
     #[expect(
         clippy::too_many_arguments,
@@ -6945,7 +7158,8 @@ impl Qwen4Ops {
         q_idx: &mut CudaSlice<bf16>,
         idx_tail_in: &CudaSlice<bf16>,
         idx_tail_hist: &mut CudaSlice<bf16>,
-        k_comp_cache: &mut CudaSlice<bf16>,
+        k_comp_ptr: u64,
+        idx_fp8: bool,
         leaf_k_comp_out: Option<&mut CudaSlice<bf16>>,
         selected_groups: &mut CudaSlice<i32>,
         score_scratch: &mut CudaSlice<f32>,
@@ -6963,6 +7177,11 @@ impl Qwen4Ops {
         let leaf_k_addr = leaf_k_comp_out.map_or(0u64, |b| b.device_ptr_mut(stream).0);
         let bp_addr = branch_parent_ptr.map_or(0u64, |b| b.device_ptr(stream).0);
         let rd_addr = rope_delta_addr(stream, start_pos_dev);
+        let upd_fn = if idx_fp8 {
+            &self.qsa_indexer_update_k_verify_fp8
+        } else {
+            &self.qsa_indexer_update_k_verify
+        };
         // SAFETY: shapes validated by model allocation.
         unsafe {
             // Dense verify (`!run_select`) never reads `q_idx`; only update the compressed K cache
@@ -6985,12 +7204,12 @@ impl Qwen4Ops {
                     })?;
             }
             stream
-                .launch_builder(&self.qsa_indexer_update_k_verify)
+                .launch_builder(upd_fn)
                 .arg(&idx_qk)
                 .arg(k_ln_w)
                 .arg(idx_tail_in)
                 .arg(idx_tail_hist)
-                .arg(&mut *k_comp_cache)
+                .arg(&k_comp_ptr)
                 .arg(&leaf_k_addr)
                 .arg(start_pos_dev)
                 .arg(&bp_addr)
@@ -7007,7 +7226,8 @@ impl Qwen4Ops {
                 self.launch_qsa_indexer_select(
                     stream,
                     q_idx,
-                    k_comp_cache,
+                    k_comp_ptr,
+                    idx_fp8,
                     selected_groups,
                     score_scratch,
                     start_pos_dev,
@@ -9635,12 +9855,23 @@ impl Qwen4Ops {
         eps: f32,
         rope_theta: f32,
         run_select: bool,
+        idx_fp8: bool,
     ) -> anyhow::Result<()> {
         let idx_qk = idx_qk.view();
         let batch_i = i32::try_from(batch)?;
         let gb_i = i32::try_from(group_budget)?;
         let mg_i = i32::try_from(max_groups)?;
         let rd_addr = rope_deltas.map_or(0u64, |r| r.device_ptr(stream).0);
+        let uk_fn = if idx_fp8 {
+            &self.qsa_indexer_update_k_batch_fp8
+        } else {
+            &self.qsa_indexer_update_k_batch
+        };
+        let score_fn = if idx_fp8 {
+            &self.qsa_indexer_score_batch_fp8
+        } else {
+            &self.qsa_indexer_score_batch
+        };
         // SAFETY: per-slot indexer caches sized for `max_groups`.
         unsafe {
             let mut uk_args = KernelArgs::default();
@@ -9657,7 +9888,7 @@ impl Qwen4Ops {
                 .f32(rope_theta);
             uk_args.launch_pdl(
                 stream,
-                &self.qsa_indexer_update_k_batch,
+                uk_fn,
                 LaunchConfig {
                     grid_dim: (u32::try_from(batch)?, 1, 1),
                     block_dim: (BLOCK_128, 1, 1),
@@ -9691,7 +9922,7 @@ impl Qwen4Ops {
                     let row_off_i = i32::try_from(row_off)?;
                     let tile_i = i32::try_from(tile)?;
                     stream
-                        .launch_builder(&self.qsa_indexer_score_batch)
+                        .launch_builder(score_fn)
                         .arg(&*q_idx)
                         .arg(k_comp_ptrs)
                         .arg(&mut *score_scratch)
@@ -9749,12 +9980,18 @@ impl Qwen4Ops {
         max_groups: usize,
         eps: f32,
         rope_theta: f32,
+        idx_fp8: bool,
     ) -> anyhow::Result<()> {
         let idx_qk = idx_qk.view();
         let rows_i = i32::try_from(rows)?;
         let gb_i = i32::try_from(group_budget)?;
         let mg_i = i32::try_from(max_groups)?;
         let rd_addr = rope_deltas.map_or(0u64, |r| r.device_ptr(stream).0);
+        let score_fn = if idx_fp8 {
+            &self.qsa_indexer_score_batch_fp8
+        } else {
+            &self.qsa_indexer_score_batch
+        };
         // SAFETY: per-slot indexer caches sized for `max_groups`.
         unsafe {
             let mut pq_args = KernelArgs::default();
@@ -9783,7 +10020,7 @@ impl Qwen4Ops {
                 let row_off_i = i32::try_from(row_off)?;
                 let tile_i = i32::try_from(tile)?;
                 stream
-                    .launch_builder(&self.qsa_indexer_score_batch)
+                    .launch_builder(score_fn)
                     .arg(&*q_idx)
                     .arg(k_comp_ptrs)
                     .arg(&mut *score_scratch)
@@ -9870,9 +10107,10 @@ impl Qwen4Ops {
         Ok(())
     }
 
-    /// Adaptive KV split count for batched FP8 QSA attention: keeps 64 splits for `B <= 8`
-    /// (100% 0-ULP bit-exact with `B = 1`) and scales down (`16/8/4/2`) for `B = 16..128` to
-    /// hold `~512` active CTAs while cutting `part_o` DRAM traffic 4x–32x and capping scratch at 16 MiB.
+    /// Adaptive KV split count for batched FP8/NVFP4 QSA attention: keeps 64 splits for `B <= 8`
+    /// (100% 0-ULP bit-exact with `B = 1`), scales down (`16/8/4`) for `B = 9..63`, and uses the
+    /// direct single-split kernel (`1`) for `B >= 64` (eliminating `part_o` traffic and the
+    /// `split_reduce_n` launch).
     #[must_use]
     pub const fn batch_qsa_splits(batch: usize) -> usize {
         if batch <= 8 {
@@ -9881,14 +10119,14 @@ impl Qwen4Ops {
             16
         } else if batch <= 32 {
             8
-        } else if batch <= 64 {
+        } else if batch < 64 {
             4
         } else {
-            2
+            1
         }
     }
 
-    /// Multi-slot batched FP8 split-KV GQA8 QSA attention + deterministic split-reduce.
+    /// Multi-slot batched FP8 split-KV (or direct single-split for `B >= 64`) GQA8 QSA attention.
     #[expect(
         clippy::similar_names,
         clippy::too_many_arguments,
@@ -9912,6 +10150,7 @@ impl Qwen4Ops {
         num_q_heads: usize,
         num_kv_heads: usize,
         group_budget: usize,
+        host_kv: bool,
     ) -> anyhow::Result<()> {
         self.qsa_attention_quant_split_batch(
             stream,
@@ -9931,11 +10170,13 @@ impl Qwen4Ops {
             num_kv_heads,
             group_budget,
             false,
+            host_kv,
         )
     }
 
-    /// Multi-slot batched split-KV NVFP4 (E2M1) QSA attention reading packed 4-bit KV at half
-    /// PCIe bandwidth with on-the-fly bit-exact E4M3 unpacking.
+    /// Multi-slot batched split-KV (or direct single-split for `B >= 64`) NVFP4 (E2M1) QSA
+    /// attention reading packed 4-bit KV via coalesced 128B PCIe bursts with on-the-fly
+    /// bit-exact E4M3 unpacking.
     #[expect(
         clippy::too_many_arguments,
         clippy::similar_names,
@@ -9978,13 +10219,15 @@ impl Qwen4Ops {
             num_kv_heads,
             group_budget,
             true,
+            true,
         )
     }
 
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         clippy::similar_names,
-        reason = "shared batched split-KV launcher for FP8 and NVFP4"
+        reason = "shared batched split-KV and direct launcher for FP8, FP8-host, and NVFP4-host"
     )]
     fn qsa_attention_quant_split_batch(
         &self,
@@ -10005,13 +10248,9 @@ impl Qwen4Ops {
         num_kv_heads: usize,
         group_budget: usize,
         nvfp4: bool,
+        host_kv: bool,
     ) -> anyhow::Result<()> {
         let num_splits = Self::batch_qsa_splits(batch);
-        let max_row_splits = split.max_rows * QsaSplitScratch::SPLITS;
-        ensure!(
-            batch * num_splits <= max_row_splits,
-            "qsa_attention_quant_split_batch batch={batch} x splits={num_splits} exceeds scratch capacity {max_row_splits}"
-        );
         ensure!(
             num_kv_heads > 0 && num_q_heads == num_kv_heads * 8,
             "qsa_attention_quant_split_batch requires GQA ratio 8"
@@ -10023,9 +10262,54 @@ impl Qwen4Ops {
         let nq_i = i32::try_from(num_q_heads)?;
         let nkv_i = i32::try_from(num_kv_heads)?;
         let gb_i = i32::try_from(group_budget)?;
+        if num_splits == 1 {
+            let direct_fn = if nvfp4 {
+                &self.qsa_attention_nvfp4_direct_gqa8_batch
+            } else if host_kv {
+                &self.qsa_attention_fp8_host_direct_gqa8_batch
+            } else {
+                &self.qsa_attention_fp8_direct_gqa8_batch
+            };
+            // SAFETY: per-slot quantized KV caches have capacity > `positions[r]` and `attn_out` holds `batch * num_q_heads * 256` BF16.
+            unsafe {
+                let mut direct_args = KernelArgs::default();
+                direct_args
+                    .ptr(&q, stream)
+                    .ptr(&gate, stream)
+                    .ptr(k_q_ptrs, stream)
+                    .ptr(k_s_ptrs, stream)
+                    .ptr(v_q_ptrs, stream)
+                    .ptr(v_s_ptrs, stream)
+                    .ptr(selected_groups, stream)
+                    .ptr_mut(&mut attn_out, stream)
+                    .ptr(slot_ids, stream)
+                    .ptr(positions, stream)
+                    .i32(batch_i)
+                    .i32(nq_i)
+                    .i32(nkv_i)
+                    .i32(gb_i);
+                direct_args.launch_pdl(
+                    stream,
+                    direct_fn,
+                    LaunchConfig {
+                        grid_dim: (u32::try_from(batch)?, u32::try_from(num_kv_heads)?, 1),
+                        block_dim: (64, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                )?;
+            }
+            return Ok(());
+        }
+        let max_row_splits = split.max_rows * QsaSplitScratch::SPLITS;
+        ensure!(
+            batch * num_splits <= max_row_splits,
+            "qsa_attention_quant_split_batch batch={batch} x splits={num_splits} exceeds scratch capacity {max_row_splits}"
+        );
         let ns_i = i32::try_from(num_splits)?;
         let attn_fn = if nvfp4 {
             &self.qsa_attention_nvfp4_split_gqa8_batch
+        } else if host_kv {
+            &self.qsa_attention_fp8_host_split_gqa8_batch
         } else {
             &self.qsa_attention_fp8_split_gqa8_batch
         };
@@ -11661,6 +11945,7 @@ impl Qwen4Ops {
         w: usize,
         eps: f32,
         rope_theta: f32,
+        idx_fp8: bool,
     ) -> anyhow::Result<()> {
         let idx_qk = idx_qk.view();
         let cfg = LaunchConfig {
@@ -11669,6 +11954,11 @@ impl Qwen4Ops {
             shared_mem_bytes: 0,
         };
         let rd_addr = rope_deltas.map_or(0u64, |r| r.device_ptr(stream).0);
+        let func = if idx_fp8 {
+            &self.qsa_indexer_update_k_batch_verify_fp8
+        } else {
+            &self.qsa_indexer_update_k_batch_verify
+        };
         let mut args = KernelArgs::default();
         args.ptr(&idx_qk, stream)
             .ptr(k_ln_w, stream)
@@ -11684,7 +11974,7 @@ impl Qwen4Ops {
             .f32(rope_theta);
         // SAFETY: per-slot indexer buffers and `idx_k_hist` sized for `batch * w * 128`.
         unsafe {
-            args.launch_pdl(stream, &self.qsa_indexer_update_k_batch_verify, cfg)?;
+            args.launch_pdl(stream, func, cfg)?;
         }
         Ok(())
     }
@@ -11750,6 +12040,7 @@ impl Qwen4Ops {
         batch: usize,
         eps: f32,
         rope_theta: f32,
+        idx_fp8: bool,
     ) -> anyhow::Result<()> {
         let idx_qk = idx_qk.view();
         let cfg = LaunchConfig {
@@ -11758,6 +12049,11 @@ impl Qwen4Ops {
             shared_mem_bytes: 0,
         };
         let rd_addr = rope_deltas.map_or(0u64, |r| r.device_ptr(stream).0);
+        let func = if idx_fp8 {
+            &self.qsa_indexer_update_k_ragged_batch_fp8
+        } else {
+            &self.qsa_indexer_update_k_ragged_batch
+        };
         let mut args = KernelArgs::default();
         args.ptr(&idx_qk, stream)
             .ptr(k_ln_w, stream)
@@ -11773,7 +12069,7 @@ impl Qwen4Ops {
             .f32(rope_theta);
         // SAFETY: per-slot indexer buffers and ragged index arrays validated by caller.
         unsafe {
-            args.launch_pdl(stream, &self.qsa_indexer_update_k_ragged_batch, cfg)?;
+            args.launch_pdl(stream, func, cfg)?;
         }
         Ok(())
     }

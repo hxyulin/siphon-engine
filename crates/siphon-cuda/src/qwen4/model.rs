@@ -43,8 +43,8 @@ use crate::{
         flashhead::MtpFlashHead,
         mtp_adaptive::{MAX_SAMPLED_ADAPTIVE_DRAFT, MtpAdaptiveController},
         prefix_cache::{
-            GdnRecSnapshot, MtpPrefixSnapshot, QsaKvSnapshot, QsaStateSnapshot, Qwen4PrefixCache,
-            Qwen4PrefixSnapshot,
+            GdnRecSnapshot, MtpPrefixSnapshot, QsaKCompSnapshot, QsaKvSnapshot, QsaStateSnapshot,
+            Qwen4PrefixCache, Qwen4PrefixSnapshot,
         },
         vision::Qwen4VisionTower,
         weights::{
@@ -107,7 +107,7 @@ const _: () = assert!(MAX_QWEN4_DRAFT < MAX_QWEN4_VERIFY);
 const _: () = assert!(MAX_QWEN4_DFLASH2_DRAFT < MAX_QWEN4_VERIFY);
 
 /// Maximum concurrent sequences supported by batched decoding (`step_batch`).
-pub const MAX_QWEN4_BATCH: usize = 128;
+pub const MAX_QWEN4_BATCH: usize = 256;
 
 /// Maximum total target verification rows (`B * (k + 1)`) in one batched speculative round
 /// (`step_batch_spec`), supporting e.g. `B = 64 x w = 4` or `B = 32 x w = 8`.
@@ -219,10 +219,20 @@ impl Qwen4KvMode {
         }
     }
 
-    /// GPU VRAM bytes consumed per sequence position per QSA layer (including compressed indexer keys).
+    /// GPU VRAM bytes consumed per sequence position per QSA layer (including BF16 compressed indexer keys).
     #[must_use]
     pub const fn vram_bytes_per_pos_per_layer(self, cfg: &Qwen4Config) -> usize {
-        let idx = (cfg.indexer_head_dim * 2) / cfg.indexer_compress_ratio;
+        self.vram_bytes_per_pos_per_layer_with_indexer(cfg, Qwen4IndexerMode::Bf16)
+    }
+
+    /// GPU VRAM bytes consumed per sequence position per QSA layer for a specific [`Qwen4IndexerMode`].
+    #[must_use]
+    pub const fn vram_bytes_per_pos_per_layer_with_indexer(
+        self,
+        cfg: &Qwen4Config,
+        indexer_mode: Qwen4IndexerMode,
+    ) -> usize {
+        let idx = indexer_mode.bytes_per_pos_per_layer(cfg);
         let kv = match self {
             Self::Bf16 => 2 * cfg.num_key_value_heads * cfg.head_dim * 2,
             Self::Fp8 => 2 * cfg.num_key_value_heads * (cfg.head_dim + (cfg.head_dim / 32) * 2),
@@ -1287,14 +1297,190 @@ struct GdnState {
     recurrent: GdnRecurrentBuf,
 }
 
+/// Storage precision for QSA compressed indexer keys (`k_comp_cache`, 1 group per 4 tokens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Qwen4IndexerMode {
+    /// Unquantized BF16 compressed indexer keys (`256 B/group` = `64 B/tok/layer` = `640 B/tok`).
+    #[default]
+    Bf16,
+    /// Per-group FP8-E4M3 compressed indexer keys packed in 8-group (`1,056 B`) superblocks
+    /// (`128` E4M3 elements + `1` F32 scale = `132 B/group` = `33 B/tok/layer` = `330 B/tok`,
+    /// cutting GPU indexer VRAM ~1.94x and halving `qsa_indexer_score` DRAM traffic).
+    Fp8,
+}
+
+impl Qwen4IndexerMode {
+    /// Packed byte size of one 8-group FP8 indexer superblock (`8 * 128 B` E4M3 + `8 * 4 B` F32).
+    pub const FP8_BLOCK_BYTES: usize = 1056;
+
+    /// Short human-readable label for logs and benchmarks.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Fp8 => "fp8",
+        }
+    }
+
+    /// Returns `true` when compressed indexer keys are stored in FP8.
+    #[must_use]
+    pub const fn is_fp8(self) -> bool {
+        matches!(self, Self::Fp8)
+    }
+
+    /// Approximate GPU VRAM bytes per sequence position per QSA layer for compressed indexer keys.
+    #[must_use]
+    pub const fn bytes_per_pos_per_layer(self, cfg: &Qwen4Config) -> usize {
+        match self {
+            Self::Bf16 => (cfg.indexer_head_dim * 2) / cfg.indexer_compress_ratio,
+            Self::Fp8 => (cfg.indexer_head_dim + 4) / cfg.indexer_compress_ratio,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum KCompCache {
+    Bf16(KvBuf<bf16>),
+    /// Packed 8-group superblocks (`1,056 B` per 8 groups).
+    Fp8(KvBuf<u8>),
+}
+
+impl KCompCache {
+    fn alloc(
+        stream: &Arc<CudaStream>,
+        max_groups: usize,
+        idx_dim: usize,
+        mode: Qwen4IndexerMode,
+        pools: Option<&Qwen4KvPools>,
+    ) -> anyhow::Result<Self> {
+        match mode {
+            Qwen4IndexerMode::Bf16 => {
+                let elems = max_groups.max(1) * idx_dim;
+                let buf = if let Some(p) = pools {
+                    KvBuf::reserve_pooled(stream, &p.gpu, elems)?
+                } else {
+                    KvBuf::alloc_device(stream, elems)?
+                };
+                Ok(Self::Bf16(buf))
+            }
+            Qwen4IndexerMode::Fp8 => {
+                ensure!(
+                    idx_dim == 128,
+                    "FP8 compressed indexer cache requires indexer_head_dim=128, got {idx_dim}"
+                );
+                let bytes = max_groups.div_ceil(8).max(1) * Qwen4IndexerMode::FP8_BLOCK_BYTES;
+                let buf = if let Some(p) = pools {
+                    KvBuf::reserve_pooled(stream, &p.gpu, bytes)?
+                } else {
+                    KvBuf::alloc_device(stream, bytes)?
+                };
+                Ok(Self::Fp8(buf))
+            }
+        }
+    }
+
+    const fn is_fp8(&self) -> bool {
+        matches!(self, Self::Fp8(_))
+    }
+
+    fn device_ptr_u64(&self, stream: &CudaStream) -> u64 {
+        match self {
+            Self::Bf16(b) => b.device_ptr(stream).0,
+            Self::Fp8(b) => b.device_ptr(stream).0,
+        }
+    }
+
+    fn device_ptr_mut_u64(&mut self, stream: &CudaStream) -> u64 {
+        match self {
+            Self::Bf16(b) => b.device_ptr_mut(stream).0,
+            Self::Fp8(b) => b.device_ptr_mut(stream).0,
+        }
+    }
+
+    fn pages_to(&self, groups: usize, idx_dim: usize) -> usize {
+        match self {
+            Self::Bf16(b) => b.pages_to(groups.max(1) * idx_dim),
+            Self::Fp8(b) => {
+                b.pages_to(groups.div_ceil(8).max(1) * Qwen4IndexerMode::FP8_BLOCK_BYTES)
+            }
+        }
+    }
+
+    fn ensure_mapped(
+        &mut self,
+        groups: usize,
+        idx_dim: usize,
+        stream: &CudaStream,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Bf16(b) => b.ensure_mapped(groups.max(1) * idx_dim, true, stream),
+            Self::Fp8(b) => b.ensure_mapped(
+                groups.div_ceil(8).max(1) * Qwen4IndexerMode::FP8_BLOCK_BYTES,
+                true,
+                stream,
+            ),
+        }
+    }
+
+    fn snapshot(
+        &self,
+        stream: &Arc<CudaStream>,
+        groups: usize,
+        idx_dim: usize,
+    ) -> anyhow::Result<QsaKCompSnapshot> {
+        match self {
+            Self::Bf16(b) => {
+                let elems = groups * idx_dim;
+                Ok(QsaKCompSnapshot::Bf16(if elems > 0 {
+                    stream.clone_dtoh(&b.slice(..elems))?
+                } else {
+                    Vec::new()
+                }))
+            }
+            Self::Fp8(b) => {
+                let bytes = groups.div_ceil(8) * Qwen4IndexerMode::FP8_BLOCK_BYTES;
+                Ok(QsaKCompSnapshot::Fp8(if bytes > 0 {
+                    stream.clone_dtoh(&b.slice(..bytes))?
+                } else {
+                    Vec::new()
+                }))
+            }
+        }
+    }
+
+    fn restore(&mut self, stream: &Arc<CudaStream>, snap: &QsaKCompSnapshot) -> anyhow::Result<()> {
+        match (self, snap) {
+            (Self::Bf16(b), QsaKCompSnapshot::Bf16(s)) => {
+                if !s.is_empty() {
+                    stream.memcpy_htod(s, &mut b.slice_mut(..s.len()))?;
+                }
+            }
+            (Self::Fp8(b), QsaKCompSnapshot::Fp8(s)) => {
+                if !s.is_empty() {
+                    stream.memcpy_htod(s, &mut b.slice_mut(..s.len()))?;
+                }
+            }
+            _ => bail!("QSA compressed indexer snapshot format mismatch"),
+        }
+        Ok(())
+    }
+
+    fn unmap_all(&mut self) -> anyhow::Result<()> {
+        match self {
+            Self::Bf16(b) => b.unmap_all(),
+            Self::Fp8(b) => b.unmap_all(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct QsaState {
     /// Key/value cache storage (BF16 on GPU, FP8-g32 on GPU, or FP8/NVFP4-g32 in host RAM).
     kv: QsaKvCache,
     /// `[4, indexer_head_dim]` BF16 incomplete compression group tail.
     idx_tail: CudaSlice<bf16>,
-    /// `[max_groups, indexer_head_dim]` BF16 compressed indexer keys.
-    k_comp_cache: KvBuf<bf16>,
+    /// Compressed indexer keys (`[max_groups, indexer_head_dim]` BF16 or packed 8-group FP8).
+    k_comp_cache: KCompCache,
 }
 
 impl QsaState {
@@ -1303,15 +1489,17 @@ impl QsaState {
         capacity: usize,
         cfg: &Qwen4Config,
         kv_mode: Qwen4KvMode,
+        indexer_mode: Qwen4IndexerMode,
         pools: Option<&Qwen4KvPools>,
     ) -> anyhow::Result<Self> {
         let max_groups = capacity.div_ceil(cfg.indexer_compress_ratio);
-        let k_comp_elems = max_groups.max(1) * cfg.indexer_head_dim;
-        let k_comp_cache = if let Some(p) = pools {
-            KvBuf::reserve_pooled(stream, &p.gpu, k_comp_elems)?
-        } else {
-            KvBuf::alloc_device(stream, k_comp_elems)?
-        };
+        let k_comp_cache = KCompCache::alloc(
+            stream,
+            max_groups,
+            cfg.indexer_head_dim,
+            indexer_mode,
+            pools,
+        )?;
         Ok(Self {
             kv: QsaKvCache::alloc(stream, capacity, cfg, kv_mode, pools)?,
             idx_tail: stream.alloc_zeros::<bf16>(4 * cfg.indexer_head_dim)?,
@@ -1321,9 +1509,7 @@ impl QsaState {
 
     fn needed_pages(&self, positions: usize, cfg: &Qwen4Config) -> (usize, usize) {
         let groups = positions.div_ceil(cfg.indexer_compress_ratio);
-        let idx_pages = self
-            .k_comp_cache
-            .pages_to(groups.max(1) * cfg.indexer_head_dim);
+        let idx_pages = self.k_comp_cache.pages_to(groups, cfg.indexer_head_dim);
         let (kv_gpu, kv_host) = self.kv.needed_pages(positions, cfg);
         (idx_pages + kv_gpu, kv_host)
     }
@@ -1336,7 +1522,7 @@ impl QsaState {
     ) -> anyhow::Result<()> {
         let groups = positions.div_ceil(cfg.indexer_compress_ratio);
         self.k_comp_cache
-            .ensure_mapped(groups.max(1) * cfg.indexer_head_dim, true, stream)?;
+            .ensure_mapped(groups, cfg.indexer_head_dim, stream)?;
         self.kv.ensure_mapped(positions, cfg, stream)
     }
 
@@ -1347,14 +1533,11 @@ impl QsaState {
         cfg: &Qwen4Config,
     ) -> anyhow::Result<QsaStateSnapshot> {
         let groups = positions.div_ceil(cfg.indexer_compress_ratio);
-        let k_comp_elems = groups * cfg.indexer_head_dim;
         Ok(QsaStateSnapshot {
             idx_tail: stream.clone_dtoh(&self.idx_tail)?,
-            k_comp: if k_comp_elems > 0 {
-                stream.clone_dtoh(&self.k_comp_cache.slice(..k_comp_elems))?
-            } else {
-                Vec::new()
-            },
+            k_comp: self
+                .k_comp_cache
+                .snapshot(stream, groups, cfg.indexer_head_dim)?,
             kv: if positions > 0 {
                 self.kv.snapshot(stream, positions, cfg)?
             } else {
@@ -1378,12 +1561,7 @@ impl QsaState {
 
     fn restore(&mut self, stream: &Arc<CudaStream>, snap: &QsaStateSnapshot) -> anyhow::Result<()> {
         stream.memcpy_htod(&snap.idx_tail, &mut self.idx_tail)?;
-        if !snap.k_comp.is_empty() {
-            stream.memcpy_htod(
-                &snap.k_comp,
-                &mut self.k_comp_cache.slice_mut(..snap.k_comp.len()),
-            )?;
-        }
+        self.k_comp_cache.restore(stream, &snap.k_comp)?;
         self.kv.restore(stream, &snap.kv)
     }
 
@@ -1422,6 +1600,10 @@ struct ExtraSlotState {
 }
 
 impl ExtraSlotState {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "allocates per-slot GDN, QSA KV, indexer, and PLE state from runtime mode flags"
+    )]
     fn alloc(
         stream: &Arc<CudaStream>,
         cfg: &Qwen4Config,
@@ -1429,6 +1611,7 @@ impl ExtraSlotState {
         capacity: usize,
         kv_mode: Qwen4KvMode,
         gdn_state_mode: Qwen4GdnStateMode,
+        indexer_mode: Qwen4IndexerMode,
         pools: Option<&Qwen4KvPools>,
     ) -> anyhow::Result<Self> {
         let conv_dim = cfg.linear_conv_dim();
@@ -1444,9 +1627,14 @@ impl ExtraSlotState {
                     conv: stream.alloc_zeros::<bf16>(3 * conv_dim)?,
                     recurrent: GdnRecurrentBuf::alloc(stream, nv * 128 * 128, gdn_state_mode)?,
                 }),
-                Qwen4AttnWeights::Full(_) => {
-                    LayerState::Full(QsaState::alloc(stream, capacity, cfg, kv_mode, pools)?)
-                }
+                Qwen4AttnWeights::Full(_) => LayerState::Full(QsaState::alloc(
+                    stream,
+                    capacity,
+                    cfg,
+                    kv_mode,
+                    indexer_mode,
+                    pools,
+                )?),
             };
             layers.push(state);
             let ple = if lw.ple.is_some() {
@@ -1641,7 +1829,7 @@ impl BatchRuntime {
                             unreachable!("layer types match across slots");
                         };
                         tails.push(q.idx_tail.device_ptr(stream).0);
-                        kcomps.push(q.k_comp_cache.device_ptr(stream).0);
+                        kcomps.push(q.k_comp_cache.device_ptr_u64(stream));
                         match &q.kv {
                             QsaKvCache::Bf16 { k, v } => {
                                 k_or_kq.push(k.device_ptr(stream).0);
@@ -2062,6 +2250,7 @@ impl MtpRuntime {
         capacity: usize,
         max_chunk: usize,
         kv_mode: Qwen4KvMode,
+        indexer_mode: Qwen4IndexerMode,
         pools: Option<&Qwen4KvPools>,
     ) -> anyhow::Result<Self> {
         let h = cfg.hidden_size;
@@ -2081,7 +2270,7 @@ impl MtpRuntime {
             std::env::var("SIPHON_PROMPT_LOOKUP").ok().as_deref() != Some("0");
 
         Ok(Self {
-            state: QsaState::alloc(stream, capacity, cfg, kv_mode, pools)?,
+            state: QsaState::alloc(stream, capacity, cfg, kv_mode, indexer_mode, pools)?,
             idx_tail_post0: stream.alloc_zeros::<bf16>(4 * cfg.indexer_head_dim)?,
             pos_dev: stream.alloc_zeros::<i32>(2)?,
             pos: 0,
@@ -2636,15 +2825,15 @@ impl DenseLinear {
         }
         if first_nvfp4 {
             let k = products[0].w.k();
-            // For prompt prefill (`m >= 256`) or batched decode (`m >= 64 && ctas >= 32`,
-            // using deterministic Split-K NVFP4 TC for narrow-N shapes like `out_proj`/`o_proj`),
-            // dispatch each qualifying projection to native Blackwell `mxf4nvf4` / Ada FP8 Tensor
-            // Core GEMM (1x weight read), while keeping narrow `N <= 512` projections (e.g. QSA
-            // `k_proj`/`v_proj`) on `linear_nvfp4_mma_rows` without demoting wide siblings like
-            // `q_proj` (`N = 8192`).
+            // For prompt prefill (`m >= 256`) or batched decode (`m >= 64 && ctas >= 16`,
+            // using deterministic Split-K NVFP4 TC for narrow-N shapes like `out_proj`/`o_proj`
+            // `N = 2048`), dispatch each qualifying projection to native Blackwell `mxf4nvf4` /
+            // Ada FP8 Tensor Core GEMM (1x weight read), while keeping narrow `N <= 512`
+            // projections (e.g. QSA `k_proj`/`v_proj`) on `linear_nvfp4_mma_rows` without demoting
+            // wide siblings like `q_proj` (`N = 8192`).
             let proj_wants_tc = |p: &DenseProj<'_>| {
                 p.w.rows().is_multiple_of(32)
-                    && (m >= 256 || (m >= 64 && m.div_ceil(64) * p.w.rows().div_ceil(128) >= 32))
+                    && (m >= 256 || (m >= 64 && m.div_ceil(64) * p.w.rows().div_ceil(128) >= 16))
             };
             let any_tc = k.is_multiple_of(128) && products.iter().any(proj_wants_tc);
             if any_tc {
@@ -3833,6 +4022,7 @@ pub struct Qwen4Model {
     kv_mode: Qwen4KvMode,
     kv_pools: Option<Qwen4KvPools>,
     gdn_state_mode: Qwen4GdnStateMode,
+    indexer_mode: Qwen4IndexerMode,
     capacity: usize,
     pos: usize,
     rope_delta: i32,
@@ -3923,10 +4113,6 @@ impl Qwen4Model {
     /// # Errors
     ///
     /// Returns an error if CUDA kernels fail to load or device/host allocations fail.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "initializes CUDA streams, ops, layer caches, scratch buffers, and optional MTP runtime"
-    )]
     pub fn new_with_pools(
         gpu: &Gpu,
         config: Qwen4Config,
@@ -3934,6 +4120,40 @@ impl Qwen4Model {
         capacity: usize,
         kv_mode: Qwen4KvMode,
         gdn_state_mode: Qwen4GdnStateMode,
+        kv_pools: Option<Qwen4KvPools>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_pools_and_indexer(
+            gpu,
+            config,
+            weights,
+            capacity,
+            kv_mode,
+            gdn_state_mode,
+            Qwen4IndexerMode::default(),
+            kv_pools,
+        )
+    }
+
+    /// Allocates caches and scratch buffers for a Qwen 4 MoE model up to `capacity` tokens per
+    /// slot using the selected [`Qwen4KvMode`], [`Qwen4GdnStateMode`], [`Qwen4IndexerMode`],
+    /// and optional shared CUDA VMM [`Qwen4KvPools`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA kernels fail to load or device/host allocations fail.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "initializes CUDA streams, ops, layer caches, scratch buffers, and optional MTP runtime"
+    )]
+    pub fn new_with_pools_and_indexer(
+        gpu: &Gpu,
+        config: Qwen4Config,
+        weights: Qwen4Weights,
+        capacity: usize,
+        kv_mode: Qwen4KvMode,
+        gdn_state_mode: Qwen4GdnStateMode,
+        indexer_mode: Qwen4IndexerMode,
         kv_pools: Option<Qwen4KvPools>,
     ) -> anyhow::Result<Self> {
         ensure!(capacity > 0, "capacity must be positive");
@@ -3966,6 +4186,7 @@ impl Qwen4Model {
                     capacity,
                     &config,
                     kv_mode,
+                    indexer_mode,
                     kv_pools.as_ref(),
                 )?),
             };
@@ -4079,6 +4300,7 @@ impl Qwen4Model {
                     capacity,
                     max_chunk,
                     kv_mode,
+                    indexer_mode,
                     kv_pools.as_ref(),
                 )?),
             )
@@ -4089,7 +4311,7 @@ impl Qwen4Model {
         let ple_stage = PleStage::for_weights(
             &stream,
             &weights,
-            max_chunk.max(MAX_QWEN4_BATCH * MAX_QWEN4_BATCH_VERIFY),
+            max_chunk.max(MAX_QWEN4_BATCH).max(MAX_QWEN4_BATCH_VERIFY),
             config.ple_dim(),
         )?;
 
@@ -4127,6 +4349,7 @@ impl Qwen4Model {
             kv_mode,
             kv_pools,
             gdn_state_mode,
+            indexer_mode,
             capacity,
             pos: 0,
             rope_delta: 0,
@@ -7655,6 +7878,10 @@ impl Qwen4Model {
     /// replays GDN along `[0..=bp, leaf_row]`, copies the single leaf QSA KV slot from
     /// `old_pos + leaf_row` into `old_pos + bp + 1`, restores `idx_tail` + optional leaf group key,
     /// and commits PLE conv/history state.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "replays GDN, QSA KV, BF16/FP8 indexer leaf, and PLE state for 1-leaf verify commit"
+    )]
     fn commit_verify_leaf(
         &mut self,
         branch_parent: usize,
@@ -7738,10 +7965,23 @@ impl Qwen4Model {
                 )?;
                 if (leaf_pos & 3) == 3 {
                     let g = leaf_pos >> 2;
-                    stream.memcpy_dtod(
-                        &verify.qsa_leaf_k_comp[qsa_idx],
-                        &mut q.k_comp_cache.slice_mut(g * idx_dim..(g + 1) * idx_dim),
-                    )?;
+                    match &mut q.k_comp_cache {
+                        KCompCache::Bf16(buf) => {
+                            stream.memcpy_dtod(
+                                &verify.qsa_leaf_k_comp[qsa_idx],
+                                &mut buf.slice_mut(g * idx_dim..(g + 1) * idx_dim),
+                            )?;
+                        }
+                        KCompCache::Fp8(buf) => {
+                            let ptr = buf.device_ptr_mut(stream).0;
+                            self.ops.qsa_indexer_write_leaf_fp8(
+                                stream,
+                                &verify.qsa_leaf_k_comp[qsa_idx],
+                                ptr,
+                                g,
+                            )?;
+                        }
+                    }
                 }
                 qsa_idx += 1;
             }
@@ -8432,7 +8672,9 @@ impl Qwen4Model {
 
         let fused_prep_idx = !run_select && (1..=8).contains(&rows) && mrope.is_none();
         if fused_prep_idx && let QsaKvCache::Fp8Gpu { k_q, k_s, v_q, v_s } = &mut mtp.state.kv {
-            self.ops.qsa_prep_kv_idx_k_fp8(
+            let k_comp_ptr = mtp.state.k_comp_cache.device_ptr_mut_u64(&self.stream);
+            let idx_fp8 = mtp.state.k_comp_cache.is_fp8();
+            self.ops.qsa_prep_kv_idx_k_fp8_raw(
                 &self.stream,
                 &self.scratch.qkv.slice(..rows * q_dim * 2),
                 &self.scratch.k_proj.slice(..rows * kv_dim),
@@ -8448,7 +8690,8 @@ impl Qwen4Model {
                 v_q,
                 v_s,
                 &mut mtp.state.idx_tail,
-                &mut mtp.state.k_comp_cache,
+                k_comp_ptr,
+                idx_fp8,
                 &mtp.pos_dev,
                 rows,
                 cfg.num_attention_heads,
@@ -8476,14 +8719,17 @@ impl Qwen4Model {
                 eps,
                 rope_theta,
             )?;
-            self.ops.qsa_indexer_mrope(
+            let k_comp_ptr = mtp.state.k_comp_cache.device_ptr_mut_u64(&self.stream);
+            let idx_fp8 = mtp.state.k_comp_cache.is_fp8();
+            self.ops.qsa_indexer_mrope_raw(
                 &self.stream,
                 &self.scratch.idx_qk.slice(..rows * idx_dim),
                 &qsa.idx_q_norm,
                 &qsa.idx_k_norm,
                 &mut self.scratch.q_idx,
                 &mut mtp.state.idx_tail,
-                &mut mtp.state.k_comp_cache,
+                k_comp_ptr,
+                idx_fp8,
                 &mut self.scratch.selected_groups,
                 &mut self.scratch.idx_scores,
                 &mtp.pos_dev,
@@ -9875,6 +10121,8 @@ impl Qwen4Model {
                                 h,
                             )?;
                         }
+                        let k_comp_ptr = st.k_comp_cache.device_ptr_mut_u64(&self.aux_stream);
+                        let idx_fp8 = st.k_comp_cache.is_fp8();
                         self.ops.qsa_indexer_verify(
                             &self.aux_stream,
                             &self.scratch.idx_qk.slice(..rows * idx_dim),
@@ -9883,7 +10131,8 @@ impl Qwen4Model {
                             &mut self.scratch.q_idx,
                             &st.idx_tail,
                             &mut verify.qsa_idx_tail_hist[qsa_idx],
-                            &mut st.k_comp_cache,
+                            k_comp_ptr,
+                            idx_fp8,
                             Some(&mut verify.qsa_leaf_k_comp[qsa_idx]),
                             &mut self.scratch.selected_groups,
                             &mut self.scratch.idx_scores,
@@ -9964,6 +10213,8 @@ impl Qwen4Model {
                         if qsa_forked {
                             self.fork_event.record(&self.stream)?;
                             self.aux_stream.wait(&self.fork_event)?;
+                            let k_comp_ptr = st.k_comp_cache.device_ptr_mut_u64(&self.aux_stream);
+                            let idx_fp8 = st.k_comp_cache.is_fp8();
                             self.ops.qsa_indexer_verify(
                                 &self.aux_stream,
                                 &self.scratch.idx_qk.slice(..rows * idx_dim),
@@ -9972,7 +10223,8 @@ impl Qwen4Model {
                                 &mut self.scratch.q_idx,
                                 &st.idx_tail,
                                 &mut verify.qsa_idx_tail_hist[qsa_idx],
-                                &mut st.k_comp_cache,
+                                k_comp_ptr,
+                                idx_fp8,
                                 Some(&mut verify.qsa_leaf_k_comp[qsa_idx]),
                                 &mut self.scratch.selected_groups,
                                 &mut self.scratch.idx_scores,
@@ -10013,6 +10265,8 @@ impl Qwen4Model {
                     if qsa_forked && !defer_qsa_join {
                         self.stream.wait(&self.join_event)?;
                     } else if !qsa_forked {
+                        let k_comp_ptr = st.k_comp_cache.device_ptr_mut_u64(&self.stream);
+                        let idx_fp8 = st.k_comp_cache.is_fp8();
                         self.ops.qsa_indexer_verify(
                             &self.stream,
                             &self.scratch.idx_qk.slice(..rows * idx_dim),
@@ -10021,7 +10275,8 @@ impl Qwen4Model {
                             &mut self.scratch.q_idx,
                             &st.idx_tail,
                             &mut verify.qsa_idx_tail_hist[qsa_idx],
-                            &mut st.k_comp_cache,
+                            k_comp_ptr,
+                            idx_fp8,
                             Some(&mut verify.qsa_leaf_k_comp[qsa_idx]),
                             &mut self.scratch.selected_groups,
                             &mut self.scratch.idx_scores,
@@ -11346,15 +11601,18 @@ impl Qwen4Model {
                                 h,
                             )?;
                         }
+                        let k_comp_ptr = st.k_comp_cache.device_ptr_mut_u64(&self.aux_stream);
+                        let idx_fp8 = st.k_comp_cache.is_fp8();
                         if run_select {
-                            self.ops.qsa_indexer_mrope(
+                            self.ops.qsa_indexer_mrope_raw(
                                 &self.aux_stream,
                                 &self.scratch.idx_qk.slice(..rows * idx_dim),
                                 &qsa.idx_q_norm,
                                 &qsa.idx_k_norm,
                                 &mut self.scratch.q_idx,
                                 &mut st.idx_tail,
-                                &mut st.k_comp_cache,
+                                k_comp_ptr,
+                                idx_fp8,
                                 &mut self.scratch.selected_groups,
                                 &mut self.scratch.idx_scores,
                                 &self.scratch.pos_dev,
@@ -11367,12 +11625,13 @@ impl Qwen4Model {
                                 true,
                             )?;
                         } else {
-                            self.ops.qsa_indexer_update_k_only_mrope(
+                            self.ops.qsa_indexer_update_k_only_mrope_raw(
                                 &self.aux_stream,
                                 &self.scratch.idx_qk.slice(..rows * idx_dim),
                                 &qsa.idx_k_norm,
                                 &mut st.idx_tail,
-                                &mut st.k_comp_cache,
+                                k_comp_ptr,
+                                idx_fp8,
                                 &self.scratch.pos_dev,
                                 mrope,
                                 rows,
@@ -11473,7 +11732,9 @@ impl Qwen4Model {
                         if fused_prep_idx
                             && let QsaKvCache::Fp8Gpu { k_q, k_s, v_q, v_s } = &mut st.kv
                         {
-                            self.ops.qsa_prep_kv_idx_k_fp8(
+                            let k_comp_ptr = st.k_comp_cache.device_ptr_mut_u64(&self.stream);
+                            let idx_fp8 = st.k_comp_cache.is_fp8();
+                            self.ops.qsa_prep_kv_idx_k_fp8_raw(
                                 &self.stream,
                                 &self.scratch.qkv.slice(..rows * q_dim * 2),
                                 &self.scratch.k_proj.slice(..rows * kv_dim),
@@ -11489,7 +11750,8 @@ impl Qwen4Model {
                                 v_q,
                                 v_s,
                                 &mut st.idx_tail,
-                                &mut st.k_comp_cache,
+                                k_comp_ptr,
+                                idx_fp8,
                                 &self.scratch.pos_dev,
                                 rows,
                                 cfg.num_attention_heads,
@@ -11502,15 +11764,19 @@ impl Qwen4Model {
                             if qsa_forked {
                                 self.fork_event.record(&self.stream)?;
                                 self.aux_stream.wait(&self.fork_event)?;
+                                let k_comp_ptr =
+                                    st.k_comp_cache.device_ptr_mut_u64(&self.aux_stream);
+                                let idx_fp8 = st.k_comp_cache.is_fp8();
                                 if run_select {
-                                    self.ops.qsa_indexer_mrope(
+                                    self.ops.qsa_indexer_mrope_raw(
                                         &self.aux_stream,
                                         &self.scratch.idx_qk.slice(..rows * idx_dim),
                                         &qsa.idx_q_norm,
                                         &qsa.idx_k_norm,
                                         &mut self.scratch.q_idx,
                                         &mut st.idx_tail,
-                                        &mut st.k_comp_cache,
+                                        k_comp_ptr,
+                                        idx_fp8,
                                         &mut self.scratch.selected_groups,
                                         &mut self.scratch.idx_scores,
                                         &self.scratch.pos_dev,
@@ -11523,12 +11789,13 @@ impl Qwen4Model {
                                         true,
                                     )?;
                                 } else {
-                                    self.ops.qsa_indexer_update_k_only_mrope(
+                                    self.ops.qsa_indexer_update_k_only_mrope_raw(
                                         &self.aux_stream,
                                         &self.scratch.idx_qk.slice(..rows * idx_dim),
                                         &qsa.idx_k_norm,
                                         &mut st.idx_tail,
-                                        &mut st.k_comp_cache,
+                                        k_comp_ptr,
+                                        idx_fp8,
                                         &self.scratch.pos_dev,
                                         mrope,
                                         rows,
@@ -11561,14 +11828,17 @@ impl Qwen4Model {
                             if qsa_forked && !defer_qsa_join {
                                 self.stream.wait(&self.join_event)?;
                             } else if !qsa_forked && run_select {
-                                self.ops.qsa_indexer_mrope(
+                                let k_comp_ptr = st.k_comp_cache.device_ptr_mut_u64(&self.stream);
+                                let idx_fp8 = st.k_comp_cache.is_fp8();
+                                self.ops.qsa_indexer_mrope_raw(
                                     &self.stream,
                                     &self.scratch.idx_qk.slice(..rows * idx_dim),
                                     &qsa.idx_q_norm,
                                     &qsa.idx_k_norm,
                                     &mut self.scratch.q_idx,
                                     &mut st.idx_tail,
-                                    &mut st.k_comp_cache,
+                                    k_comp_ptr,
+                                    idx_fp8,
                                     &mut self.scratch.selected_groups,
                                     &mut self.scratch.idx_scores,
                                     &self.scratch.pos_dev,
@@ -11581,12 +11851,15 @@ impl Qwen4Model {
                                     true,
                                 )?;
                             } else if !qsa_forked {
-                                self.ops.qsa_indexer_update_k_only_mrope(
+                                let k_comp_ptr = st.k_comp_cache.device_ptr_mut_u64(&self.stream);
+                                let idx_fp8 = st.k_comp_cache.is_fp8();
+                                self.ops.qsa_indexer_update_k_only_mrope_raw(
                                     &self.stream,
                                     &self.scratch.idx_qk.slice(..rows * idx_dim),
                                     &qsa.idx_k_norm,
                                     &mut st.idx_tail,
-                                    &mut st.k_comp_cache,
+                                    k_comp_ptr,
+                                    idx_fp8,
                                     &self.scratch.pos_dev,
                                     mrope,
                                     rows,
@@ -12572,6 +12845,7 @@ impl Qwen4Model {
                 self.capacity,
                 self.kv_mode,
                 self.gdn_state_mode,
+                self.indexer_mode,
                 self.kv_pools.as_ref(),
             )?);
         }
@@ -12678,6 +12952,7 @@ impl Qwen4Model {
                     self.capacity,
                     cfg,
                     self.kv_mode,
+                    self.indexer_mode,
                     self.kv_pools.as_ref(),
                 )?,
                 idx_tail_post0: self.stream.alloc_zeros::<bf16>(4 * cfg.indexer_head_dim)?,
@@ -12717,7 +12992,7 @@ impl Qwen4Model {
             tails.push(st.idx_tail.device_ptr(&self.stream).0);
             tails_post0.push(tail_post0_ptr);
             last_hypers.push(last_hyper_ptr);
-            kcomps.push(st.k_comp_cache.device_ptr(&self.stream).0);
+            kcomps.push(st.k_comp_cache.device_ptr_u64(&self.stream));
             match &st.kv {
                 QsaKvCache::Bf16 { k, v } => {
                     k_or_kq.push(k.device_ptr(&self.stream).0);
@@ -14130,6 +14405,7 @@ impl Qwen4Model {
 
                     self.fork_event.record(&self.stream)?;
                     self.aux_stream.wait(&self.fork_event)?;
+                    let idx_fp8 = self.indexer_mode.is_fp8();
                     if let Some(w) = verify_w {
                         let spec = batch_rt
                             .spec
@@ -14149,6 +14425,7 @@ impl Qwen4Model {
                             w,
                             eps,
                             rope_theta,
+                            idx_fp8,
                         )?;
                         if run_select {
                             self.ops.qsa_indexer_select_only_batch(
@@ -14167,6 +14444,7 @@ impl Qwen4Model {
                                 self.scratch.max_groups,
                                 eps,
                                 rope_theta,
+                                idx_fp8,
                             )?;
                         }
                     } else {
@@ -14189,6 +14467,7 @@ impl Qwen4Model {
                             eps,
                             rope_theta,
                             run_select,
+                            idx_fp8,
                         )?;
                     }
                     self.join_event.record(&self.aux_stream)?;
@@ -14350,6 +14629,7 @@ impl Qwen4Model {
                                     cfg.num_attention_heads,
                                     cfg.num_key_value_heads,
                                     group_budget,
+                                    matches!(self.kv_mode, Qwen4KvMode::Fp8Host),
                                 )?;
                             }
                         }
@@ -15196,6 +15476,7 @@ impl Qwen4Model {
                 &batch_rt.rope_deltas_dev,
             )
         };
+        let idx_fp8 = self.indexer_mode.is_fp8();
         if is_ragged {
             self.ops.qsa_indexer_update_k_ragged_batch(
                 &self.stream,
@@ -15211,6 +15492,7 @@ impl Qwen4Model {
                 num_streams,
                 eps,
                 rope_theta,
+                idx_fp8,
             )?;
             if run_select {
                 self.ops.qsa_indexer_select_only_batch(
@@ -15229,6 +15511,7 @@ impl Qwen4Model {
                     self.scratch.max_groups,
                     eps,
                     rope_theta,
+                    idx_fp8,
                 )?;
             }
         } else {
@@ -15251,6 +15534,7 @@ impl Qwen4Model {
                 eps,
                 rope_theta,
                 run_select,
+                idx_fp8,
             )?;
         }
 
@@ -15391,6 +15675,7 @@ impl Qwen4Model {
                             cfg.num_attention_heads,
                             cfg.num_key_value_heads,
                             group_budget,
+                            matches!(self.kv_mode, Qwen4KvMode::Fp8Host),
                         )?;
                     }
                 }

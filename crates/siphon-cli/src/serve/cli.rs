@@ -260,6 +260,10 @@ struct FormatOptions {
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
           value_parser = ["fp16", "bf16", "fp8", "f32"])]
     gdn_state: String,
+    /// Set the Qwen 4 QSA compressed indexer key format (bf16 or fp8).
+    #[arg(long, value_name = "FORMAT", default_value = "bf16",
+          value_parser = ["bf16", "fp8"])]
+    indexer: String,
     /// Set the attention output projection format under FP8 weights (bf16, fp8, mxfp8).
     #[arg(long, value_name = "FORMAT", default_value_t)]
     output_projection: OutputProjection,
@@ -596,6 +600,7 @@ impl Cli {
                 nvfp4_weights: matches!(formats.weights.as_str(), "nvfp4" | "nvfp4-all"),
                 nvfp4_weights_all: formats.weights == "nvfp4-all",
                 gdn_state: formats.gdn_state,
+                indexer: formats.indexer,
                 output_projection: formats.output_projection,
                 lm_head: formats.lm_head,
                 kv: formats.kv,

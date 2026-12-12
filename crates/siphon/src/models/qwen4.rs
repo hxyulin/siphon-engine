@@ -6,7 +6,7 @@ pub use crate::qwen4::{Qwen4Config, Qwen4LayerType, Qwen4RopeParameters, TokenId
 pub const DEFAULT_GDN_STATE_ELEM_BYTES: usize = 2;
 
 /// Maximum concurrent request slots supported by the Qwen 4 CUDA backend.
-pub const MAX_QWEN4_STREAMS: usize = 128;
+pub const MAX_QWEN4_STREAMS: usize = 256;
 
 /// Minimum host RAM reserved for the OS and non-KV buffers when sizing `fp8-host` KV caches.
 pub const MIN_HOST_RAM_RESERVE: usize = 4 << 30;
@@ -123,9 +123,15 @@ impl Qwen4CapacityPlan {
         let state_elems = config.linear_num_value_heads
             * config.linear_key_head_dim
             * config.linear_value_head_dim;
+        let state_bytes = if gdn_state_elem_bytes == 1 {
+            // FP8 recurrent state stores E4M3 elements plus 1 FP32 scale per value column (`key_dim`).
+            state_elems + (state_elems / config.linear_key_head_dim.max(1)) * 4
+        } else {
+            state_elems * gdn_state_elem_bytes
+        };
         gdn_layers
             * ((config.linear_conv_kernel_dim.saturating_sub(1)) * config.linear_conv_dim() * 2
-                + state_elems * gdn_state_elem_bytes)
+                + state_bytes)
             + 9 * config.hc_hidden_size() * 2
     }
 
@@ -475,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn admits_up_to_128_streams_when_vram_allows() {
+    fn admits_up_to_256_streams_when_vram_allows() {
         let cfg = test_qwen4_config();
         let plan = Qwen4CapacityPlan::estimate(
             &cfg,
@@ -483,7 +489,7 @@ mod tests {
                 available_vram: 64usize << 30,
                 margin: 256usize << 20,
                 scratch_reserve: 640usize << 20,
-                requested_streams: 256,
+                requested_streams: 512,
                 requested_capacity: Some(8192),
                 has_mtp: true,
                 kv_vram_bytes_per_pos_per_layer: 64,
@@ -491,7 +497,7 @@ mod tests {
                 gdn_state_elem_bytes: DEFAULT_GDN_STATE_ELEM_BYTES,
             },
         );
-        assert_eq!(plan.streams, 128);
+        assert_eq!(plan.streams, 256);
         assert_eq!(plan.capacity, 8192);
         assert_eq!(plan.host_kv_bytes_per_stream, 0);
         assert_eq!(plan.total_host_kv_bytes, 0);
@@ -628,6 +634,62 @@ mod tests {
             plan.pooled_tokens > 3_500_000,
             "expected >3.5M pooled tokens on 24 GiB GPU + 32 GiB RAM, got {}",
             plan.pooled_tokens
+        );
+    }
+
+    #[test]
+    fn fp8_gdn_fixed_per_slot_includes_per_column_scales_and_256_streams() {
+        let cfg = test_qwen4_config();
+        let fp16_slot = Qwen4CapacityPlan::fixed_per_slot_bytes(&cfg, 2);
+        let fp8_slot = Qwen4CapacityPlan::fixed_per_slot_bytes(&cfg, 1);
+        let state_elems =
+            cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
+        let scale_bytes = cfg.num_linear_attention_layers() * (state_elems / 128) * 4;
+        assert_eq!(
+            fp16_slot - fp8_slot,
+            cfg.num_linear_attention_layers() * state_elems - scale_bytes
+        );
+        assert_eq!(MAX_QWEN4_STREAMS, 256);
+
+        // Verify 256 streams with FP8 GDN state + FP8 indexer (`33 B/tok/layer`) unlocks ~2x
+        // higher GPU indexer capacity than BF16 indexer (`64 B/tok/layer`).
+        let base_inputs = Qwen4PlanInputs {
+            available_vram: (11usize << 30) + (512usize << 20),
+            margin: 256usize << 20,
+            scratch_reserve: 512usize << 20,
+            requested_streams: 256,
+            requested_capacity: None,
+            has_mtp: false,
+            kv_vram_bytes_per_pos_per_layer: 64,
+            default_cap_limit: 1_048_576,
+            gdn_state_elem_bytes: 1,
+        };
+        let bf16_idx = Qwen4PooledPlan::estimate(
+            &cfg,
+            &base_inputs,
+            576,
+            None,
+            Qwen4PooledPlan::DEFAULT_PAGE_BYTES,
+            Qwen4PooledPlan::DEFAULT_PAGE_BYTES,
+        );
+        let fp8_idx = Qwen4PooledPlan::estimate(
+            &cfg,
+            &Qwen4PlanInputs {
+                kv_vram_bytes_per_pos_per_layer: 33,
+                ..base_inputs
+            },
+            576,
+            None,
+            Qwen4PooledPlan::DEFAULT_PAGE_BYTES,
+            Qwen4PooledPlan::DEFAULT_PAGE_BYTES,
+        );
+        assert_eq!(bf16_idx.streams, 256);
+        assert_eq!(fp8_idx.streams, 256);
+        assert!(
+            fp8_idx.pooled_tokens > (bf16_idx.pooled_tokens * 19) / 10,
+            "FP8 indexer should nearly double GPU-bound pooled tokens: bf16={} fp8={}",
+            bf16_idx.pooled_tokens,
+            fp8_idx.pooled_tokens
         );
     }
 

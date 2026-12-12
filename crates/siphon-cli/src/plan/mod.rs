@@ -71,6 +71,10 @@ struct Args {
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
           value_parser = ["fp16", "bf16", "fp8", "f32"])]
     gdn_state: String,
+    /// Set the Qwen 4 QSA compressed indexer key format (bf16 or fp8).
+    #[arg(long, value_name = "FORMAT", default_value = "bf16",
+          value_parser = ["bf16", "fp8"])]
+    indexer: String,
     /// Exclude bundled MTP draft state when planning Qwen 4 capacity.
     #[arg(long)]
     no_mtp: bool,
@@ -387,12 +391,25 @@ fn write_qwen4_plan_summary(
     let is_fp8_host = args.kv == "fp8-host";
     let is_nvfp4_host = args.kv == "nvfp4-host";
     let is_host_kv = is_fp8_host || is_nvfp4_host;
+    let is_fp8_idx = args.indexer == "fp8";
+    let idx_vram_per_layer = if is_fp8_idx {
+        // 8-group packed FP8 superblocks: 128 E4M3 + 4 B F32 scale per 4-token group (`33 B/pos/layer`).
+        (cfg.indexer_head_dim + 4) / cfg.indexer_compress_ratio
+    } else {
+        // BF16 compressed indexer keys (`64 B/pos/layer`).
+        (cfg.indexer_head_dim * 2) / cfg.indexer_compress_ratio
+    };
     let kv_elem_bytes = usize::from(args.kv == "bf16") + 1;
     let kv_vram_per_layer = if is_host_kv {
-        // Offloaded host KV keeps only compressed indexer keys on GPU (`64 B/pos/layer`).
-        (cfg.indexer_head_dim * 2) / cfg.indexer_compress_ratio
+        idx_vram_per_layer
     } else {
-        Qwen4CapacityPlan::approx_kv_bytes_per_pos_per_layer(cfg, kv_elem_bytes)
+        let base = Qwen4CapacityPlan::approx_kv_bytes_per_pos_per_layer(cfg, kv_elem_bytes);
+        if is_fp8_idx {
+            let bf16_idx = (cfg.indexer_head_dim * 2) / cfg.indexer_compress_ratio;
+            base.saturating_sub(bf16_idx.saturating_sub(idx_vram_per_layer))
+        } else {
+            base
+        }
     };
     let kv_host_per_layer = if is_fp8_host {
         // 2 KV heads * head_dim * 2 (K+V) * 1 B + per-32 BF16 group scales.
@@ -450,11 +467,12 @@ fn write_qwen4_plan_summary(
         if pooled.host_pool_bytes > 0 {
             return writeln!(
                 out,
-                "qwen4 pooled estimate (weights={}, streams={}, kv={}, gdn={}): est. weights {} GiB | fixed state {} MiB/slot | GPU pool {} GiB | lazy host pool up to {} GiB | est. pooled capacity: {} tokens (max {} / stream)",
+                "qwen4 pooled estimate (weights={}, streams={}, kv={}, gdn={}, idx={}): est. weights {} GiB | fixed state {} MiB/slot | GPU pool {} GiB | lazy host pool up to {} GiB | est. pooled capacity: {} tokens (max {} / stream)",
                 args.weights,
                 pooled.streams,
                 args.kv,
                 args.gdn_state,
+                args.indexer,
                 memory::gib(gpu_ckpt_bytes),
                 pooled.fixed_per_slot >> 20,
                 memory::gib(pooled.gpu_pool_bytes),
@@ -465,11 +483,12 @@ fn write_qwen4_plan_summary(
         }
         return writeln!(
             out,
-            "qwen4 pooled estimate (weights={}, streams={}, kv={}, gdn={}): est. weights {} GiB | fixed state {} MiB/slot | GPU pool {} GiB | est. pooled capacity: {} tokens (max {} / stream)",
+            "qwen4 pooled estimate (weights={}, streams={}, kv={}, gdn={}, idx={}): est. weights {} GiB | fixed state {} MiB/slot | GPU pool {} GiB | est. pooled capacity: {} tokens (max {} / stream)",
             args.weights,
             pooled.streams,
             args.kv,
             args.gdn_state,
+            args.indexer,
             memory::gib(gpu_ckpt_bytes),
             pooled.fixed_per_slot >> 20,
             memory::gib(pooled.gpu_pool_bytes),
@@ -486,11 +505,12 @@ fn write_qwen4_plan_summary(
     if plan.total_host_kv_bytes > 0 {
         writeln!(
             out,
-            "qwen4 estimate (weights={}, streams={}, kv={}, gdn={}): est. weights {} GiB | fixed state {} MiB/slot | QSA VRAM {:.1} KiB/pos/slot | pinned host KV {} GiB ({} MiB/slot) | est. max context: {} tokens",
+            "qwen4 estimate (weights={}, streams={}, kv={}, gdn={}, idx={}): est. weights {} GiB | fixed state {} MiB/slot | QSA VRAM {:.2} KiB/pos/slot | pinned host KV {} GiB ({} MiB/slot) | est. max context: {} tokens",
             args.weights,
             plan.streams,
             args.kv,
             args.gdn_state,
+            args.indexer,
             memory::gib(gpu_ckpt_bytes),
             plan.fixed_per_slot >> 20,
             (plan.qsa_bytes_per_pos as f64) / 1024.0,
@@ -501,11 +521,12 @@ fn write_qwen4_plan_summary(
     } else {
         writeln!(
             out,
-            "qwen4 estimate (weights={}, streams={}, kv={}, gdn={}): est. weights {} GiB | fixed state {} MiB/slot | QSA KV {:.1} KiB/pos/slot | est. max context: {} tokens",
+            "qwen4 estimate (weights={}, streams={}, kv={}, gdn={}, idx={}): est. weights {} GiB | fixed state {} MiB/slot | QSA KV {:.2} KiB/pos/slot | est. max context: {} tokens",
             args.weights,
             plan.streams,
             args.kv,
             args.gdn_state,
+            args.indexer,
             memory::gib(gpu_ckpt_bytes),
             plan.fixed_per_slot >> 20,
             (plan.qsa_bytes_per_pos as f64) / 1024.0,
