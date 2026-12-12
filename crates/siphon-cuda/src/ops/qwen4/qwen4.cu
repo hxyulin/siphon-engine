@@ -20430,7 +20430,8 @@ __device__ __forceinline__ void linear_nvfp4_mma_rows_impl(
         cp_async_commit();
     };
 
-    constexpr int kPrefetch = (kSlots > 1) ? (kSlots - 1) : 1;
+    constexpr int kPrefetch =
+        (kSlots >= kStagesPerWarp) ? kStagesPerWarp : ((kSlots > 1) ? (kSlots - 1) : 1);
 #pragma unroll
     for (int pi = 0; pi < kPrefetch && pi < kStagesPerWarp; ++pi) {
         issue(pi);
@@ -20466,9 +20467,9 @@ __device__ __forceinline__ void linear_nvfp4_mma_rows_impl(
 
 #pragma unroll
     for (int si = 0; si < kStagesPerWarp; ++si) {
-        if constexpr (kSlots > 1) {
-            if (si + kSlots - 1 < kStagesPerWarp) {
-                issue(si + kSlots - 1);
+        if constexpr (kSlots > 1 && kPrefetch < kStagesPerWarp) {
+            if (si + kPrefetch < kStagesPerWarp) {
+                issue(si + kPrefetch);
             }
         }
         const int stage = warp + si * Warps;
@@ -20484,8 +20485,12 @@ __device__ __forceinline__ void linear_nvfp4_mma_rows_impl(
                 xb[nt][j] = live[nt] ? xv4[nt][x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
             }
         }
-        const int pending = min(kStagesPerWarp - 1 - si, kSlots - 1);
-        if (pending >= 2) {
+        const int pending = min(
+            kStagesPerWarp - 1 - si,
+            (kPrefetch >= kStagesPerWarp) ? (kStagesPerWarp - 1) : (kSlots - 1));
+        if (pending >= 3) {
+            cp_async_wait<3>();
+        } else if (pending == 2) {
             cp_async_wait<2>();
         } else if (pending == 1) {
             cp_async_wait<1>();

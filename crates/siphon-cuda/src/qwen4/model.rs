@@ -2622,6 +2622,23 @@ fn prefetch_dense_list(
     linear.prefetch(stream, &items, pace)
 }
 
+fn prefetch_dense_list_with_extra(
+    linear: &Linear,
+    stream: &CudaStream,
+    mats: &[&Qwen4DenseMatrix],
+    extra: Option<&dyn Prefetch>,
+    pace: Pace,
+) -> anyhow::Result<()> {
+    let mut items: Vec<&dyn Prefetch> = Vec::with_capacity(mats.len() * 2 + 1);
+    for &m in mats {
+        push_dense_prefetch(&mut items, m);
+    }
+    if let Some(e) = extra {
+        items.push(e);
+    }
+    linear.prefetch(stream, &items, pace)
+}
+
 fn prefetch_final_hc_and_lm_head(
     linear: &Linear,
     stream: &CudaStream,
@@ -11371,7 +11388,7 @@ impl Qwen4Model {
                     };
 
                     if enable_prefetch {
-                        prefetch_dense_list(
+                        prefetch_dense_list_with_extra(
                             &self.linear.linear,
                             &self.stream,
                             &[
@@ -11379,6 +11396,7 @@ impl Qwen4Model {
                                 &lw.mlp_hc.input_mix_down,
                                 &lw.mlp_hc.input_mix_up,
                             ],
+                            (rows == 1).then_some(&lw.moe.gate as &dyn Prefetch),
                             Pace::Rate(attn_prefetch_rate),
                         )?;
                         prefetch_active = true;
@@ -11659,7 +11677,7 @@ impl Qwen4Model {
                             )?;
                         }
                         if enable_prefetch {
-                            prefetch_dense_list(
+                            prefetch_dense_list_with_extra(
                                 &self.linear.linear,
                                 &self.stream,
                                 &[
@@ -11667,6 +11685,7 @@ impl Qwen4Model {
                                     &lw.mlp_hc.input_mix_down,
                                     &lw.mlp_hc.input_mix_up,
                                 ],
+                                (rows == 1).then_some(&lw.moe.gate as &dyn Prefetch),
                                 Pace::Rate(attn_prefetch_rate),
                             )?;
                             prefetch_active = true;
@@ -11715,7 +11734,7 @@ impl Qwen4Model {
                         }
 
                         if enable_prefetch {
-                            prefetch_dense_list(
+                            prefetch_dense_list_with_extra(
                                 &self.linear.linear,
                                 &self.stream,
                                 &[
@@ -11723,6 +11742,7 @@ impl Qwen4Model {
                                     &lw.mlp_hc.input_mix_down,
                                     &lw.mlp_hc.input_mix_up,
                                 ],
+                                (rows == 1).then_some(&lw.moe.gate as &dyn Prefetch),
                                 Pace::Rate(attn_prefetch_rate),
                             )?;
                             prefetch_active = true;
