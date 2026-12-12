@@ -350,5 +350,115 @@ class TestJitOverrides(unittest.TestCase):
         self.assertGreater(ev["tok_s_pct_delta"], 0.0)
 
 
+class TestDslBench(unittest.TestCase):
+    def test_schedules_and_codegen_emitters(self) -> None:
+        from siphon_opt.dsl_bench import (
+            Nvfp4GemvSchedule,
+            default_nvfp4_schedules,
+            generate_bf16_mma_bench_cu,
+            generate_fused_epilogue_bench_cu,
+            generate_nvfp4_gemv_bench_cu,
+            generate_nvfp4_gemv_nvrtc_kernel,
+        )
+
+        schedules = default_nvfp4_schedules()
+        self.assertGreaterEqual(len(schedules), 8)
+        self.assertTrue(any(s.mode == "baseline_scalar" for s in schedules))
+        self.assertTrue(any(s.split_k > 1 for s in schedules))
+        self.assertTrue(any(s.rows_per_warp > 1 for s in schedules))
+        self.assertTrue(any(s.lanes_per_row == 16 for s in schedules))
+
+        nvrtc_src = generate_nvfp4_gemv_nvrtc_kernel(
+            Nvfp4GemvSchedule(name="win", mode="dsl_prmt_hfma2", block_threads=128, rows_per_warp=2),
+            k_dim=4096,
+        )
+        self.assertNotIn("#include", nvrtc_src)
+        self.assertIn("prmt.b32", nvrtc_src)
+        self.assertIn("cvt.rn.f16x2.e4m3x2", nvrtc_src)
+        self.assertIn("fma.rn.f16x2", nvrtc_src)
+        self.assertIn("L2::evict_first", nvrtc_src)
+
+        gemv_cu = generate_nvfp4_gemv_bench_cu(4096, 4096, schedules[:3])
+        self.assertIn("e2m1x2_to_f16x2_sm89", gemv_cu)
+        self.assertIn("__hfma2", gemv_cu)
+        self.assertIn("l2_flush_kernel", gemv_cu)
+
+        epi_cu = generate_fused_epilogue_bench_cu()
+        self.assertIn("nvfp4_gemv_add_residual_fused", epi_cu)
+        self.assertIn("nvfp4_swiglu_fused", epi_cu)
+
+        mma_cu = generate_bf16_mma_bench_cu()
+        self.assertIn("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32", mma_cu)
+        self.assertIn("cp.async.cg.shared.global", mma_cu)
+
+    def test_parsers_health_and_winner_selection(self) -> None:
+        from siphon_opt.dsl_bench import (
+            parse_bench_json_lines,
+            parse_nvidia_smi_health,
+            parse_ptxas_output,
+            select_best_nvfp4_record,
+        )
+
+        h_ok = parse_nvidia_smi_health("24117 MiB, 0 %\n", min_free_mib=2048)
+        self.assertTrue(h_ok.ok)
+        self.assertEqual((h_ok.free_mib, h_ok.util_pct), (24117, 0))
+
+        h_low = parse_nvidia_smi_health("1024 MiB, 99 %\n", min_free_mib=2048)
+        self.assertFalse(h_low.ok)
+        self.assertEqual(h_low.free_mib, 1024)
+
+        ptx_ok = parse_ptxas_output(
+            "ptxas info : Compiling entry function 'k_ok' for 'sm_89'\n"
+            "ptxas info : Function properties for k_ok\n"
+            "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+            "ptxas info : Used 42 registers, used 0 barriers, 388 bytes cmem[0]\n",
+            default_arch="sm_89",
+        )
+        self.assertTrue(ptx_ok.ok)
+        self.assertTrue(ptx_ok.zero_spill)
+        self.assertEqual(ptx_ok.max_regs, 42)
+
+        ptx_spill = parse_ptxas_output(
+            "ptxas info : Compiling entry function 'k_bad' for 'sm_89'\n"
+            "ptxas info : Function properties for k_bad\n"
+            "    8 bytes stack frame, 8 bytes spill stores, 4 bytes spill loads\n"
+            "ptxas info : Used 64 registers\n",
+            default_arch="sm_89",
+        )
+        self.assertFalse(ptx_spill.ok)
+        self.assertEqual((ptx_spill.total_spill_stores, ptx_spill.total_spill_loads), (8, 4))
+
+        stdout = "\n".join([
+            'DSL_BENCH_JSON={"schedule":"fast_bad","gb_s":940.0,"parity_ok":false}',
+            'DSL_BENCH_JSON={"schedule":"base","gb_s":620.0,"parity_ok":true}',
+            'DSL_BENCH_JSON={"schedule":"dsl_win","gb_s":885.5,"parity_ok":true}',
+        ])
+        recs = parse_bench_json_lines(stdout)
+        self.assertEqual(len(recs), 3)
+        win = select_best_nvfp4_record(recs)
+        self.assertIsNotNone(win)
+        assert win is not None
+        self.assertEqual(win["schedule"], "dsl_win")
+
+    def test_audit_kernel_file_mocked(self) -> None:
+        from siphon_opt.dsl_bench import audit_kernel_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kfile = Path(tmp) / "emitted.cu"
+            kfile.write_text('extern "C" __global__ void emitted_k(float* out) { out[0] = 1.0f; }\n')
+
+            fake_cubin = {"ok": True, "ptxas": {"ok": True, "zero_spill": True}, "records": []}
+            fake_nvrtc = {"ok": True, "nvrtc": {"ok": True, "compiler": "libnvrtc", "ptx_bytes": 1024}}
+            with (
+                mock.patch("siphon_opt.dsl_bench.compile_and_run_cu", return_value=fake_cubin) as m_cubin,
+                mock.patch("siphon_opt.dsl_bench.check_nvrtc_compile", return_value=fake_nvrtc) as m_nvrtc,
+            ):
+                res = audit_kernel_file(kfile, arch="sm_89", ssh="herkules_rtx4090")
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["has_main"])
+            m_cubin.assert_called_once()
+            m_nvrtc.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
