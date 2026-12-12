@@ -26,6 +26,7 @@ pub mod arch;
 mod checkpoint;
 mod config;
 mod format;
+pub mod graph;
 pub mod memory;
 pub mod models;
 pub mod prefix_hash;

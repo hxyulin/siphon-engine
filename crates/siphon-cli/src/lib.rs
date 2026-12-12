@@ -34,6 +34,7 @@ pub use serve::{
 pub use siphon::{
     BackendKind, BatchModel, Checkpoint, GenericConfig, ModelArch, ModelCapabilities, ModelConfig,
     Qwen4Config, SamplingParams, SpecStepOutput, TextConfig, TransformerConfig, detect_model_arch,
+    graph,
 };
 
 fn command() -> Command {
@@ -45,7 +46,7 @@ fn command() -> Command {
         .arg_required_else_help(true)
         .subcommands([
             Command::new("inspect")
-                .about("Show the model configuration and list checkpoint tensors")
+                .about("Show the model configuration, checkpoint tensors, or lowered siphon-graph IR")
                 .args_override_self(true)
                 .arg(
                     Arg::new("model_dir")
@@ -60,6 +61,58 @@ fn command() -> Command {
                         .long("all")
                         .action(ArgAction::SetTrue)
                         .help("List each tensor individually"),
+                )
+                .arg(
+                    Arg::new("graph")
+                        .long("graph")
+                        .action(ArgAction::SetTrue)
+                        .help("Lower config.json into siphon-graph IR, run fusion passes, and plan the activation arena"),
+                )
+                .arg(
+                    Arg::new("backend")
+                        .long("backend")
+                        .value_name("PROFILE")
+                        .default_value("cuda-sm120")
+                        .value_parser(value_parser!(graph::BackendProfile))
+                        .help("Target backend profile for --graph (cuda-sm120, cuda-sm89, metal, cpu, vulkan)"),
+                )
+                .arg(
+                    Arg::new("batch")
+                        .long("batch")
+                        .value_name("N")
+                        .default_value("1")
+                        .value_parser(value_parser!(usize))
+                        .help("Batch size for --graph activation arena planning"),
+                )
+                .arg(
+                    Arg::new("seq_len")
+                        .long("seq-len")
+                        .value_name("N")
+                        .default_value("1")
+                        .value_parser(value_parser!(usize))
+                        .help("Sequence length per stream for --graph planning (1 for decode)"),
+                )
+                .arg(
+                    Arg::new("kv_len")
+                        .long("kv-len")
+                        .value_name("N")
+                        .default_value("4096")
+                        .value_parser(value_parser!(usize))
+                        .help("Per-stream KV cache length in tokens for --graph sizing"),
+                )
+                .arg(
+                    Arg::new("offload_experts")
+                        .long("offload-experts")
+                        .value_name("N")
+                        .default_value("0")
+                        .value_parser(value_parser!(usize))
+                        .help("Number of MoE layers to offload to CPU SIMD for --graph"),
+                )
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(ArgAction::SetTrue)
+                        .help("Emit the optimized siphon-graph IR as JSON (with --graph)"),
                 ),
             plan::command(),
             serve::command(),
@@ -91,12 +144,26 @@ pub fn run_cli() -> ExitCode {
             let dir = matches
                 .remove_one::<PathBuf>("model_dir")
                 .expect("a model directory is required");
-            let listing = if matches.get_flag("all") {
-                Listing::All
+            if matches.get_flag("graph") {
+                let opts = GraphInspectOptions {
+                    backend: matches
+                        .remove_one::<graph::BackendProfile>("backend")
+                        .unwrap_or(graph::BackendProfile::CudaSm120),
+                    batch: matches.remove_one::<usize>("batch").unwrap_or(1),
+                    seq_len: matches.remove_one::<usize>("seq_len").unwrap_or(1),
+                    kv_len: matches.remove_one::<usize>("kv_len").unwrap_or(4096),
+                    offload_experts: matches.remove_one::<usize>("offload_experts").unwrap_or(0),
+                    json: matches.get_flag("json"),
+                };
+                inspect_graph(&dir, opts)
             } else {
-                Listing::Grouped
-            };
-            inspect(&dir, listing)
+                let listing = if matches.get_flag("all") {
+                    Listing::All
+                } else {
+                    Listing::Grouped
+                };
+                inspect(&dir, listing)
+            }
         }
         "plan" => plan::run(matches),
         "bench" => bench::run(matches),
@@ -135,6 +202,54 @@ enum Listing {
     /// One row per name pattern, with layer and expert indices replaced by `*`.
     Grouped,
     All,
+}
+
+#[derive(Clone, Copy)]
+struct GraphInspectOptions {
+    backend: graph::BackendProfile,
+    batch: usize,
+    seq_len: usize,
+    kv_len: usize,
+    offload_experts: usize,
+    json: bool,
+}
+
+fn inspect_graph(dir: &Path, opts: GraphInspectOptions) -> anyhow::Result<()> {
+    let config = ModelConfig::load(dir)?;
+    let mut build_opts = graph::GraphBuildOptions::for_model(&config);
+    build_opts.kv_cache_len = opts.kv_len;
+
+    let raw_graph = graph::build_model_graph(&config, &build_opts)?;
+    let mut caps = opts.backend.caps();
+    if opts.offload_experts > 0 {
+        caps = caps.with_offload_experts(opts.offload_experts);
+    }
+    let report = graph::optimize_graph(&raw_graph, &caps);
+    let plan = graph::plan_memory(
+        &report.graph,
+        opts.batch,
+        opts.seq_len,
+        graph::DEFAULT_BUFFER_ALIGN,
+    )?;
+
+    if opts.json {
+        println!("{}", report.graph.to_json_pretty()?);
+        return Ok(());
+    }
+
+    println!("{}", config.summary_line());
+    println!(
+        "backend {} | nodes {} -> {} (-{} fused rewrites, {} offloaded MoE layers, pdl={})",
+        caps.profile,
+        report.original_nodes,
+        report.optimized_nodes,
+        report.fused_count,
+        report.offloaded_moe_layers,
+        caps.pdl_overlap
+    );
+    print!("{}", report.graph.format_summary());
+    print!("{}", plan.format_summary());
+    Ok(())
 }
 
 fn inspect(dir: &Path, listing: Listing) -> anyhow::Result<()> {
@@ -190,4 +305,42 @@ fn pattern(name: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(".")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_inspect_graph_flags() {
+        let matches = command()
+            .try_get_matches_from([
+                "siphon",
+                "inspect",
+                "/tmp/model",
+                "--graph",
+                "--backend",
+                "metal",
+                "--batch",
+                "4",
+                "--seq-len",
+                "2",
+                "--kv-len",
+                "8192",
+                "--offload-experts",
+                "8",
+            ])
+            .expect("inspect --graph flags should parse");
+        let (sub, sub_m) = matches.subcommand().expect("inspect subcommand");
+        assert_eq!(sub, "inspect");
+        assert!(sub_m.get_flag("graph"));
+        assert_eq!(
+            sub_m.get_one::<graph::BackendProfile>("backend"),
+            Some(&graph::BackendProfile::Metal)
+        );
+        assert_eq!(sub_m.get_one::<usize>("batch"), Some(&4));
+        assert_eq!(sub_m.get_one::<usize>("seq_len"), Some(&2));
+        assert_eq!(sub_m.get_one::<usize>("kv_len"), Some(&8192));
+        assert_eq!(sub_m.get_one::<usize>("offload_experts"), Some(&8));
+    }
 }
