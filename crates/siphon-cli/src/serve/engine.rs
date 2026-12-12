@@ -352,7 +352,7 @@ pub struct Options {
     pub model_dir: PathBuf,
     /// Execution backend selected via `--backend`.
     pub backend: siphon::BackendKind,
-    /// Weight format for `--backend metal` (`q4` or `fp16`).
+    /// Weight format for `--backend metal` (`q4`, `q4-g64`, or `fp16`).
     pub metal_weights: String,
     /// Positions of the KV cache pool, which every running request shares and one request
     /// may fill: prompts and generated tokens. `None` takes

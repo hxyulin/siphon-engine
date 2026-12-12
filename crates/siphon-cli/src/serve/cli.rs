@@ -270,9 +270,9 @@ struct GpuOptions {
 
 #[derive(clap::Args)]
 struct FormatOptions {
-    /// Set the dense weight format (CUDA: auto, fp8, bf16, nvfp4, nvfp4-all; Metal: q4, fp16).
+    /// Set the dense weight format (CUDA: auto, fp8, bf16, nvfp4, nvfp4-all; Metal: q4, q4-g64, fp16).
     #[arg(long, value_name = "FORMAT", default_value = "fp8",
-          value_parser = ["auto", "fp8", "bf16", "fp16", "q4", "nvfp4", "nvfp4-all"])]
+          value_parser = ["auto", "fp8", "bf16", "fp16", "q4", "q4-g64", "nvfp4", "nvfp4-all"])]
     weights: String,
     /// Set the Qwen 4 GDN recurrent state precision (fp16, bf16, fp8, or f32).
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
@@ -474,7 +474,9 @@ impl Args {
                 ));
             }
         }
-        if backend == Backend::Cuda && matches!(cli.formats.weights.as_str(), "fp16" | "q4") {
+        if backend == Backend::Cuda
+            && matches!(cli.formats.weights.as_str(), "fp16" | "q4" | "q4-g64")
+        {
             return Err(command.error(
                 clap::error::ErrorKind::InvalidValue,
                 format!(
@@ -487,13 +489,13 @@ impl Args {
             && matches.value_source("weights") == Some(ValueSource::CommandLine)
             && !matches!(
                 cli.formats.weights.as_str(),
-                "auto" | "q4" | "fp16" | "bf16"
+                "auto" | "q4" | "q4-g64" | "fp16" | "bf16"
             )
         {
             return Err(command.error(
                 clap::error::ErrorKind::InvalidValue,
                 format!(
-                    "--weights {} is not supported by the Metal backend (expected q4, fp16, or auto)",
+                    "--weights {} is not supported by the Metal backend (expected q4, q4-g64, fp16, or auto)",
                     cli.formats.weights
                 ),
             ));
@@ -651,6 +653,7 @@ impl Cli {
         let auto_weights = formats.weights == "auto";
         let metal_weights = match formats.weights.as_str() {
             "fp16" | "bf16" => "fp16".to_owned(),
+            "q4-g64" => "q4-g64".to_owned(),
             _ => "q4".to_owned(),
         };
 
@@ -917,6 +920,28 @@ mod tests {
         let default_q4 = parse_on(Backend::Mlx, ["model", "--backend", "metal"])
             .unwrap_or_else(|error| panic!("Metal default flags rejected: {error}"));
         assert_eq!(default_q4.engine.metal_weights, "q4");
+
+        // Metal supports affine group-64 4-bit weights (`--weights q4-g64`)
+        let q4_g64 = parse_on(
+            Backend::Mlx,
+            ["model", "--backend", "metal", "--weights", "q4-g64"],
+        )
+        .unwrap_or_else(|error| panic!("Metal q4-g64 weight flag rejected: {error}"));
+        assert_eq!(q4_g64.engine.metal_weights, "q4-g64");
+
+        // Metal-only weight format q4-g64 is rejected on CUDA
+        let cuda_err = parse_on(
+            Backend::Cuda,
+            ["model", "--backend", "cuda", "--weights", "q4-g64"],
+        )
+        .err()
+        .expect("q4-g64 should be rejected on CUDA");
+        assert!(
+            cuda_err
+                .to_string()
+                .contains("--weights q4-g64 is only supported by the Metal backend"),
+            "unexpected error: {cuda_err}"
+        );
 
         // CUDA-only flags are rejected under --backend metal
         let err = parse_on(

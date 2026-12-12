@@ -70,3 +70,24 @@ fn load(options: &Options) -> anyhow::Result<(MetalTransformerModel, usize, usiz
 
     Ok((model, capacity, max_batch))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_weight_format_parses_q4_q4_g64_and_fp16() {
+        assert_eq!(
+            "q4".parse::<MetalWeightFormat>().expect("parse q4"),
+            MetalWeightFormat::Q4
+        );
+        assert_eq!(
+            "q4-g64".parse::<MetalWeightFormat>().expect("parse q4-g64"),
+            MetalWeightFormat::Q4G64
+        );
+        assert_eq!(
+            "fp16".parse::<MetalWeightFormat>().expect("parse fp16"),
+            MetalWeightFormat::Fp16
+        );
+    }
+}
