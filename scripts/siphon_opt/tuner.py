@@ -26,7 +26,7 @@ class ProfileCandidate:
     gdn_state: str  # "fp16" | "fp8" | "bf16"
     indexer: str  # "bf16" | "fp8"
     offload_experts: int = 0
-    offload_experts_mode: str = "gpu-uva"  # "gpu-uva" | "cpu-avx512"
+    offload_experts_mode: str = "gpu-uva"  # "gpu-uva" | "cpu-simd" | "cpu-avx512"
     ple: str = "auto"  # "auto" | "pinned" | "mmap"
     mtp: bool = False
     batch: int = 1
@@ -71,7 +71,7 @@ def estimate_vram_and_ctx(
     tier: TierBudget,
     *,
     num_layers: int = 40,
-    routed_gib_total: float = 18.1,
+    routed_gib_total: float = 16.88,
 ) -> tuple[float, int]:
     """Analytical VRAM & max-context estimator for Qwen4-35B-A3B NVFP4 checkpoints."""
     off = min(cand.offload_experts, num_layers)
@@ -112,7 +112,7 @@ def generate_tier_candidates(
     batch: int = 1,
 ) -> list[ProfileCandidate]:
     """Generate pruned, hardware-aware candidate configurations for a VRAM tier."""
-    has_avx512 = hw.cpu_simd in ("avx512bf16", "avx512")
+    has_cpu_simd = hw.cpu_simd in ("avx512bf16", "avx512", "avx2")
     raw: list[ProfileCandidate] = []
     if tier.name == "32gb":
         raw = [
@@ -129,15 +129,15 @@ def generate_tier_candidates(
             ProfileCandidate("nvfp4-all", "nvfp4", "fp8", "fp8", "fp8", 2, "gpu-uva", "mmap", False, batch, capacity),
             ProfileCandidate("nvfp4-all", "nvfp4", "nvfp4-host", "fp8", "fp8", 4, "gpu-uva", "mmap", False, batch, capacity),
         ]
-        if has_avx512:
-            raw.append(ProfileCandidate("nvfp4-all", "nvfp4", "nvfp4-host", "fp8", "fp8", 4, "cpu-avx512", "mmap", False, batch, capacity))
+        if has_cpu_simd:
+            raw.append(ProfileCandidate("nvfp4-all", "nvfp4", "nvfp4-host", "fp8", "fp8", 4, "cpu-simd", "mmap", False, batch, capacity))
     else:  # 16gb
-        off_layers = (14, 16, 18)
-        modes = ("gpu-uva", "cpu-avx512") if has_avx512 else ("gpu-uva",)
+        off_layers = (10, 12, 14)
+        modes = ("cpu-simd", "gpu-uva") if has_cpu_simd else ("gpu-uva",)
         for off in off_layers:
             for mode in modes:
-                raw.append(ProfileCandidate("nvfp4-all", "nvfp4", "nvfp4-host", "fp8", "fp8", off, mode, "mmap", False, batch, capacity))
-        raw.append(ProfileCandidate("nvfp4", "nvfp4", "nvfp4-host", "fp8", "fp8", 16, "gpu-uva", "mmap", False, batch, capacity))
+                raw.append(ProfileCandidate("nvfp4", "nvfp4", "nvfp4-host", "fp8", "fp8", off, mode, "mmap", False, batch, capacity))
+        raw.append(ProfileCandidate("nvfp4-all", "nvfp4", "nvfp4-host", "fp8", "fp8", 12, "cpu-simd" if has_cpu_simd else "gpu-uva", "mmap", False, batch, capacity))
 
     feasible: list[ProfileCandidate] = []
     for c in raw:

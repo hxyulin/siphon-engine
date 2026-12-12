@@ -171,8 +171,12 @@ class TestTunerAndCache(unittest.TestCase):
                 self.assertLessEqual(est_vram, tier.usable_vram_gib)
                 self.assertGreater(max_ctx, 0)
             if tier_name == "16gb":
-                self.assertTrue(any(c.offload_experts_mode == "cpu-avx512" for c in cands))
-                self.assertTrue(all(c.offload_experts >= 14 for c in cands))
+                self.assertTrue(any(c.offload_experts_mode == "cpu-simd" for c in cands))
+                self.assertTrue(all(c.offload_experts >= 10 for c in cands))
+        # Verify AVX2 host (e.g. RTX 4090 + Ryzen 9 5950X) also unlocks cpu-simd candidates.
+        hw_avx2 = _rtx4090()
+        cands_16_avx2 = generate_tier_candidates(resolve_tier(hw_avx2, "16gb"), hw_avx2)
+        self.assertTrue(any(c.offload_experts_mode == "cpu-simd" for c in cands_16_avx2))
 
     def test_pareto_frontier(self) -> None:
         pts = [
