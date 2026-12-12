@@ -245,6 +245,15 @@ __device__ __forceinline__ uint2 load_weight_u2_evict(const void* p, uint64_t po
     return v;
 }
 
+__device__ __forceinline__ uint4 load_weight_u4_evict_pdl(const void* p, uint64_t pol) {
+    uint4 v;
+    asm volatile(
+        "ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p), "l"(pol));
+    return v;
+}
+
 __device__ __forceinline__ uint16_t ld_global_cs_u16(const void* p) {
     uint16_t v;
     asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
@@ -6435,15 +6444,20 @@ extern "C" __global__ __launch_bounds__(1024, 1) void qwen4_qsa_indexer_topk(
     }
     __syncthreads();
 
-    // Cache up to 8 keys per thread in registers when `num_complete <= 8192` (32K context)
+    // Cache up to `kCacheWaves * 1024` keys per thread in registers (64K context)
     // to eliminate 5 redundant global memory passes over `score_scratch`.
-    const bool cached = num_complete <= 8192;
-    uint32_t k_cache[8];
+    // Must use static loop bounds + `#pragma unroll` so `k_cache` stays in registers (0 spills).
+    constexpr int kCacheWaves = 16;
+    const int num_waves = (num_complete + 1023) >> 10;
+    const bool cached = num_waves <= kCacheWaves;
+    uint32_t k_cache[kCacheWaves];
     if (cached) {
 #pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            const int g = c * 1024 + tid;
-            k_cache[c] = (g < num_complete) ? __float_as_uint(scores[g]) : 0u;
+        for (int c = 0; c < kCacheWaves; ++c) {
+            if (c < num_waves) {
+                const int g = c * 1024 + tid;
+                k_cache[c] = (g < num_complete) ? __float_as_uint(scores[g]) : 0u;
+            }
         }
     }
 
@@ -6467,9 +6481,11 @@ extern "C" __global__ __launch_bounds__(1024, 1) void qwen4_qsa_indexer_topk(
         };
         if (cached) {
 #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                const int g = c * 1024 + tid;
-                hist_add_warp(g < num_complete, k_cache[c]);
+            for (int c = 0; c < kCacheWaves; ++c) {
+                if (c < num_waves) {
+                    const int g = c * 1024 + tid;
+                    hist_add_warp(g < num_complete, k_cache[c]);
+                }
             }
         } else {
             for (int g_base = 0; g_base < num_complete; g_base += 1024) {
@@ -6550,8 +6566,8 @@ extern "C" __global__ __launch_bounds__(1024, 1) void qwen4_qsa_indexer_topk(
     int gt_total = 0;
     if (cached) {
 #pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            if (c * 1024 < num_complete) {
+        for (int c = 0; c < kCacheWaves; ++c) {
+            if (c < num_waves) {
                 const int g = c * 1024 + tid;
                 const bool is_gt = (g < num_complete) && (k_cache[c] > thresh);
                 compact_wave(g, is_gt, gt_total, 0, group_budget);
@@ -6570,8 +6586,8 @@ extern "C" __global__ __launch_bounds__(1024, 1) void qwen4_qsa_indexer_topk(
         int eq_total = 0;
         if (cached) {
 #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                if (c * 1024 < num_complete && eq_total < need_eq) {
+            for (int c = 0; c < kCacheWaves; ++c) {
+                if (c < num_waves && eq_total < need_eq) {
                     const int g = c * 1024 + tid;
                     const bool is_eq = (g < num_complete) && (k_cache[c] == thresh);
                     compact_wave(g, is_eq, eq_total, gt_total, need_eq);
@@ -10533,6 +10549,139 @@ extern "C" __global__ void qwen4_moe_router_gemv_top8_bf16(
     }
 }
 
+// High-occupancy B=1 fused BF16 MoE router (`[256, 2048]` + `[1, 2048]` shared_gate) + top-8
+// softmax. Launches 257 CTAs (1 row/CTA, 128 threads = 4 warps) to saturate all 170 SMs on
+// RTX 5090 (vs 33 CTAs in `qwen4_moe_router_gemv_top8_bf16`) and preloads all 1.05 MB of BF16
+// weights before `pdl_wait()` using non-`.nc` evict-first loads.
+// Grid: (257, 1, 1), Block: 128 (4 warps).
+extern "C" __global__ __launch_bounds__(128, 8) void qwen4_moe_router_gemv_top8_bf16_1row(
+    const __nv_bfloat16* __restrict__ w0, const __nv_bfloat16* __restrict__ w1,
+    const __nv_bfloat16* x, __nv_bfloat16* router_logits, __nv_bfloat16* __restrict__ shared_gate,
+    int32_t* __restrict__ topk_ids, float* __restrict__ topk_weights, uint32_t* done_counter,
+    int top_k, int norm_topk) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const uint64_t pol = siphon_ptx::evict_first_policy();
+    const uint4* wv = reinterpret_cast<const uint4*>(
+        (row < 256) ? (w0 + static_cast<uint64_t>(row) * 2048) : w1);
+    const uint4 wa = load_weight_u4_evict_pdl(wv + tid, pol);
+    const uint4 wb = load_weight_u4_evict_pdl(wv + tid + 128, pol);
+    asm volatile("" : : "r"(wa.x), "r"(wa.z), "r"(wb.x), "r"(wb.z));
+
+    pdl_wait();
+
+    const uint4* xv = reinterpret_cast<const uint4*>(x);
+    const uint4 xa = xv[tid];
+    const uint4 xb = xv[tid + 128];
+
+    auto dot8 = [](uint4 w, uint4 v) -> float {
+        float acc = fmaf(bf16_lo(w.x), bf16_lo(v.x), 0.0f);
+        acc = fmaf(bf16_hi(w.x), bf16_hi(v.x), acc);
+        acc = fmaf(bf16_lo(w.y), bf16_lo(v.y), acc);
+        acc = fmaf(bf16_hi(w.y), bf16_hi(v.y), acc);
+        acc = fmaf(bf16_lo(w.z), bf16_lo(v.z), acc);
+        acc = fmaf(bf16_hi(w.z), bf16_hi(v.z), acc);
+        acc = fmaf(bf16_lo(w.w), bf16_lo(v.w), acc);
+        acc = fmaf(bf16_hi(w.w), bf16_hi(v.w), acc);
+        return acc;
+    };
+    const float ws = warp_sum(dot8(wa, xa) + dot8(wb, xb));
+    __shared__ float s_ws[4];
+    __shared__ int s_is_last;
+    if (lane == 0) {
+        s_ws[warp] = ws;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float sum = (s_ws[0] + s_ws[1]) + (s_ws[2] + s_ws[3]);
+        const __nv_bfloat16 out_v = f32_to_bf16(sum);
+        if (row < 256) {
+            router_logits[row] = out_v;
+        } else {
+            shared_gate[0] = out_v;
+        }
+        __threadfence();
+        const uint32_t done = atomicAdd(done_counter, 1u) + 1u;
+        if (done == 257u) {
+            atomicExch(done_counter, 0u);
+            s_is_last = 1;
+        } else {
+            s_is_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!s_is_last || warp != 0) return;
+
+    pdl_trigger();
+    const uint4* lg4 = reinterpret_cast<const uint4*>(router_logits) + lane;
+    uint4 q;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(q.x), "=r"(q.y), "=r"(q.z), "=r"(q.w)
+                 : "l"(lg4));
+    float v[8] = {
+        bf16_lo(q.x), bf16_hi(q.x), bf16_lo(q.y), bf16_hi(q.y),
+        bf16_lo(q.z), bf16_hi(q.z), bf16_lo(q.w), bf16_hi(q.w),
+    };
+    float lm = v[0];
+#pragma unroll
+    for (int j = 1; j < 8; ++j) lm = fmaxf(lm, v[j]);
+    const float gmax = warp_max(lm);
+
+    float lsum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j] = expf(v[j] - gmax);
+        lsum += v[j];
+    }
+    const float inv_total = 1.0f / warp_sum(lsum);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] *= inv_total;
+
+    const int base_id = lane * 8;
+    int32_t my_id = 0;
+    float my_w = 0.0f;
+    float w_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float bv = v[0];
+        int32_t bi = base_id;
+#pragma unroll
+        for (int j = 1; j < 8; ++j) {
+            if (v[j] > bv) {
+                bv = v[j];
+                bi = base_id + j;
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, offset);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == k) {
+            my_id = bi;
+            my_w = bv;
+        }
+        w_sum += bv;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (base_id + j == bi) {
+                v[j] = -2.0f;
+            }
+        }
+    }
+    if (lane < top_k) {
+        const float inv = (norm_topk && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
+        topk_ids[lane] = my_id;
+        topk_weights[lane] = bf16_to_f32(f32_to_bf16(my_w * inv));
+    }
+}
+
 // 512-byte coalesced `cp.async` + `128-bit` `LDS.128`/`LDG.128` Tensor Core (`mma.sync.m16n8k16`,
 // `A = W [4, 16]`, `B = x [1..16, 16]^T`) PDL fused shared-expert `gate_proj` + `up_proj` + SwiGLU.
 // Grid: inter / 4 (= 128), Block: 256 (8 warps: 4 gate + 4 up).
@@ -11976,29 +12125,111 @@ __device__ __forceinline__ void experts_down_combine_nvfp4_body(
 }
 
 // Decode (B=1) NVFP4 routed expert gate + up + SwiGLU (`K = 2048, N = 512, top_k = 8`).
+// Zero-SMEM, barrier-free direct-L1 `x` path (`4 KiB` broadcasts from L1 across all warps).
 // Triggers PDL right after `pdl_wait()` (when `topk_ids` from `moe_router` is visible) so
-// `qwen4_experts_down_combine_nvfp4_decode` can immediately overlap its 4.72 MB `down_w` preload
-// with our tail waves.
-// Grid: (top_k, N / 8) = (8, 64), Block: 256 (8 warps, 2x fewer `sx` L2 copies).
+// `qwen4_experts_down_combine_nvfp4_decode` can immediately overlap its 4.72 MB `down_w` preload.
+// Grid: (top_k * ceil(inter / 4), 1, 1) = (1024, 1, 1), Block: 128 (4 warps, 1 row/warp).
 extern "C" __global__ void qwen4_experts_gate_up_nvfp4_decode(
     const __nv_bfloat16* x, const int32_t* topk_ids,
     const uint8_t* __restrict__ gate_w, const uint8_t* __restrict__ gate_s,
     const float* __restrict__ gate_s2, const uint8_t* __restrict__ up_w,
     const uint8_t* __restrict__ up_s, const float* __restrict__ up_s2,
-    __nv_bfloat16* __restrict__ mid, int inter, int hidden) {
+    __nv_bfloat16* __restrict__ mid, int top_k, int inter, int hidden) {
     pdl_wait();
     pdl_trigger();
-    const int slot = blockIdx.x;
-    experts_gate_up_nvfp4_body<false>(x, topk_ids[slot], gate_w, gate_s, gate_s2, up_w, up_s, up_s2,
-                                      mid + static_cast<uint64_t>(slot) * inter, inter, hidden);
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warps_per_cta = static_cast<int>(blockDim.x) >> 5;
+    const int w_idx = static_cast<int>(blockIdx.x) * warps_per_cta + warp;
+    if (w_idx >= top_k * inter) return;
+
+    const int groups = hidden >> 4;
+    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x);
+
+    if (groups == 128 && inter == 512) {
+        const uint64_t pol = siphon_ptx::evict_first_policy();
+        const int slot = w_idx >> 9;
+        const int n = w_idx & 511;
+        const int e = topk_ids[slot];
+        const uint64_t row_idx = static_cast<uint64_t>(e) * 512 + n;
+        const uint4* gw4 = reinterpret_cast<const uint4*>(gate_w + row_idx * 1024);
+        const uint4* uw4 = reinterpret_cast<const uint4*>(up_w + row_idx * 1024);
+        const uint16_t* gs2 = reinterpret_cast<const uint16_t*>(gate_s + row_idx * 128);
+        const uint16_t* us2 = reinterpret_cast<const uint16_t*>(up_s + row_idx * 128);
+
+        const uint4 gw0 = load_weight_u4_evict(gw4 + lane, pol);
+        const uint4 gw1 = load_weight_u4_evict(gw4 + lane + 32, pol);
+        const uint4 uw0 = load_weight_u4_evict(uw4 + lane, pol);
+        const uint4 uw1 = load_weight_u4_evict(uw4 + lane + 32, pol);
+        const uint16_t gsc0 = __ldg(gs2 + lane);
+        const uint16_t gsc1 = __ldg(gs2 + lane + 32);
+        const uint16_t usc0 = __ldg(us2 + lane);
+        const uint16_t usc1 = __ldg(us2 + lane + 32);
+        const float g_s2 = __ldg(gate_s2 + e);
+        const float u_s2 = __ldg(up_s2 + e);
+
+        const int g0 = lane * 2;
+        const int g1 = (lane + 32) * 2;
+        float g_acc = fmaf(dot16_e2m1_bf16(&x_u32[g0 * 8], gw0.x, gw0.y),
+                           e4m3_to_f32(gsc0 & 0xffu), 0.0f);
+        g_acc = fmaf(dot16_e2m1_bf16(&x_u32[(g0 + 1) * 8], gw0.z, gw0.w),
+                     e4m3_to_f32(gsc0 >> 8), g_acc);
+        g_acc = fmaf(dot16_e2m1_bf16(&x_u32[g1 * 8], gw1.x, gw1.y),
+                     e4m3_to_f32(gsc1 & 0xffu), g_acc);
+        g_acc = fmaf(dot16_e2m1_bf16(&x_u32[(g1 + 1) * 8], gw1.z, gw1.w),
+                     e4m3_to_f32(gsc1 >> 8), g_acc);
+
+        float u_acc = fmaf(dot16_e2m1_bf16(&x_u32[g0 * 8], uw0.x, uw0.y),
+                           e4m3_to_f32(usc0 & 0xffu), 0.0f);
+        u_acc = fmaf(dot16_e2m1_bf16(&x_u32[(g0 + 1) * 8], uw0.z, uw0.w),
+                     e4m3_to_f32(usc0 >> 8), u_acc);
+        u_acc = fmaf(dot16_e2m1_bf16(&x_u32[g1 * 8], uw1.x, uw1.y),
+                     e4m3_to_f32(usc1 & 0xffu), u_acc);
+        u_acc = fmaf(dot16_e2m1_bf16(&x_u32[(g1 + 1) * 8], uw1.z, uw1.w),
+                     e4m3_to_f32(usc1 >> 8), u_acc);
+
+        g_acc = warp_sum(g_acc) * g_s2;
+        u_acc = warp_sum(u_acc) * u_s2;
+        if (lane == 0) {
+            const float g_bf = bf16_to_f32(f32_to_bf16(g_acc));
+            const float u_bf = bf16_to_f32(f32_to_bf16(u_acc));
+            mid[static_cast<uint64_t>(slot) * 512 + n] = f32_to_bf16(siluf(g_bf) * u_bf);
+        }
+        return;
+    }
+
+    const uint64_t w_row_bytes = static_cast<uint64_t>(hidden >> 1);
+    const uint64_t s_row_bytes = static_cast<uint64_t>(hidden >> 4);
+    const int slot = w_idx / inter;
+    const int n = w_idx - slot * inter;
+    const int e = topk_ids[slot];
+    const uint64_t row_idx = static_cast<uint64_t>(e) * inter + n;
+    const uint2* gw = reinterpret_cast<const uint2*>(gate_w + row_idx * w_row_bytes);
+    const uint8_t* gs = gate_s + row_idx * s_row_bytes;
+    const uint2* uw = reinterpret_cast<const uint2*>(up_w + row_idx * w_row_bytes);
+    const uint8_t* us = up_s + row_idx * s_row_bytes;
+    float g_acc = 0.0f;
+    float u_acc = 0.0f;
+    for (int grp = lane; grp < groups; grp += 32) {
+        const uint32_t* xp = &x_u32[grp * 8];
+        const uint2 gv = load_weight_u2(gw + grp);
+        const uint2 uv = load_weight_u2(uw + grp);
+        g_acc = fmaf(dot16_e2m1_bf16(xp, gv.x, gv.y), e4m3_to_f32(__ldg(gs + grp)), g_acc);
+        u_acc = fmaf(dot16_e2m1_bf16(xp, uv.x, uv.y), e4m3_to_f32(__ldg(us + grp)), u_acc);
+    }
+    g_acc = warp_sum(g_acc) * gate_s2[e];
+    u_acc = warp_sum(u_acc) * up_s2[e];
+    if (lane == 0) {
+        const float g_bf = bf16_to_f32(f32_to_bf16(g_acc));
+        const float u_bf = bf16_to_f32(f32_to_bf16(u_acc));
+        mid[static_cast<uint64_t>(slot) * inter + n] = f32_to_bf16(siluf(g_bf) * u_bf);
+    }
 }
 
 // Decode (B=1) NVFP4 routed expert down projection + weighted sum across top_k + fused
 // `+ sigmoid(shared_gate) * shared_out`.
-// Preloads all 8 experts' `down_w`/`down_s`/`down_s2` BEFORE `pdl_wait()` so 4.72 MB of HBM
-// down-projection weights stream in parallel with `qwen4_experts_gate_up_nvfp4_decode`'s tail
-// waves (`topk_ids`/`topk_weights` are written by `moe_router_256`, which completes strictly
-// before `experts_gate_up_nvfp4_decode`'s `pdl_wait()` -> `pdl_trigger()` launches this kernel).
+// Preloads all 8 experts' `down_w`/`down_s`/`down_s2` BEFORE `pdl_wait()` (40 pre-wait loads)
+// and reads 8 KiB `mid` directly from L1 (zero SMEM, zero __syncthreads).
 // Grid: ceil(hidden / 4) (= 512), Block: 128 (4 warps, 1 warp per output dim `d`).
 extern "C" __global__ void qwen4_experts_down_combine_nvfp4_decode(
     const __nv_bfloat16* mid, const int32_t* topk_ids,
@@ -12008,45 +12239,40 @@ extern "C" __global__ void qwen4_experts_down_combine_nvfp4_decode(
     __nv_bfloat16* __restrict__ out, int top_k, int inter, int hidden) {
     const int d = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     const int lane = static_cast<int>(threadIdx.x) & 31;
-    __shared__ __align__(16) uint32_t smid[2048];
+    const uint32_t* mid_u32 = reinterpret_cast<const uint32_t*>(mid);
+
     if (top_k == 8 && inter == 512) {
         const uint64_t pol = siphon_ptx::evict_first_policy();
         const int dc = min(d, hidden - 1);
-        uint2 dw_r[8];
-        uint8_t ds_r[8];
-        float s2_r[8];
+        int32_t e_r[8];
         float tw_r[8];
 #pragma unroll
         for (int slot = 0; slot < 8; ++slot) {
-            const int e = topk_ids[slot];
+            e_r[slot] = topk_ids[slot];
+            tw_r[slot] = topk_weights[slot];
+        }
+        asm volatile("" : : "r"(e_r[0]), "r"(e_r[7]), "f"(tw_r[0]), "f"(tw_r[7]));
+        pdl_wait();
+        pdl_trigger();
+        if (d >= hidden) return;
+
+        uint2 dw_r[8];
+        uint8_t ds_r[8];
+        float s2_r[8];
+#pragma unroll
+        for (int slot = 0; slot < 8; ++slot) {
+            const int e = e_r[slot];
             const uint64_t row_idx = static_cast<uint64_t>(e) * hidden + dc;
             dw_r[slot] = load_weight_u2_evict(
                 reinterpret_cast<const uint2*>(down_w + row_idx * 256) + lane, pol);
             ds_r[slot] = __ldg(down_s + row_idx * 32 + lane);
             s2_r[slot] = __ldg(down_s2 + e);
-            tw_r[slot] = topk_weights[slot];
         }
-        asm volatile(""
-                     :
-                     : "r"(dw_r[0].x), "r"(dw_r[1].x), "r"(dw_r[2].x), "r"(dw_r[3].x),
-                       "r"(dw_r[4].x), "r"(dw_r[5].x), "r"(dw_r[6].x), "r"(dw_r[7].x));
-
-        pdl_wait();
-        pdl_trigger();
-
-        const uint4* mid_v4 = reinterpret_cast<const uint4*>(mid);
-        uint4* smid_v4 = reinterpret_cast<uint4*>(smid);
-#pragma unroll
-        for (int i = threadIdx.x; i < 512; i += 128) {
-            smid_v4[i] = mid_v4[i];
-        }
-        __syncthreads();
-        if (d >= hidden) return;
 
         float total = 0.0f;
 #pragma unroll
         for (int slot = 0; slot < 8; ++slot) {
-            const uint32_t* mp = &smid[slot * 256 + lane * 8];
+            const uint32_t* mp = mid_u32 + slot * 256 + lane * 8;
             const float dot = dot16_e2m1_bf16(mp, dw_r[slot].x, dw_r[slot].y);
             const float acc = warp_sum(dot * e4m3_to_f32(ds_r[slot])) * s2_r[slot];
             const float exp_bf = bf16_to_f32(f32_to_bf16(acc));
@@ -12062,13 +12288,6 @@ extern "C" __global__ void qwen4_experts_down_combine_nvfp4_decode(
 
     pdl_wait();
     pdl_trigger();
-    const int total_v4 = (top_k * inter) >> 3;
-    const uint4* mid_v4 = reinterpret_cast<const uint4*>(mid);
-    uint4* smid_v4 = reinterpret_cast<uint4*>(smid);
-    for (int i = threadIdx.x; i < total_v4; i += blockDim.x) {
-        smid_v4[i] = mid_v4[i];
-    }
-    __syncthreads();
     if (d >= hidden) return;
     const uint64_t w_row_bytes = static_cast<uint64_t>(inter >> 1);
     const uint64_t s_row_bytes = static_cast<uint64_t>(inter >> 4);
@@ -12079,7 +12298,7 @@ extern "C" __global__ void qwen4_experts_down_combine_nvfp4_decode(
         const uint64_t row_idx = static_cast<uint64_t>(e) * hidden + d;
         const uint2* dw = reinterpret_cast<const uint2*>(down_w + row_idx * w_row_bytes);
         const uint8_t* ds = down_s + row_idx * s_row_bytes;
-        const uint32_t* mp = &smid[slot * (inter >> 1)];
+        const uint32_t* mp = mid_u32 + slot * (inter >> 1);
         float acc = 0.0f;
         for (int grp = lane; grp < groups; grp += 32) {
             const uint2 dv = load_weight_u2(dw + grp);
@@ -21047,6 +21266,8 @@ template <bool kBf16>
 __device__ __forceinline__ void gdn_fused_step_u16_impl(
     const __nv_bfloat16* raw_qkv, const __nv_bfloat16* __restrict__ conv_w,
     __nv_bfloat16* conv_state, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    const __nv_bfloat16* x_mixed, const __nv_bfloat16* __restrict__ w_b,
+    const __nv_bfloat16* __restrict__ w_a,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias,
     const __nv_bfloat16* z_in, const __nv_bfloat16* __restrict__ norm_w, uint16_t* state,
     __nv_bfloat16* core_out, __nv_bfloat16* __restrict__ normed_out, uint32_t* qk_done,
@@ -21076,13 +21297,52 @@ __device__ __forceinline__ void gdn_fused_step_u16_impl(
     __shared__ float smem_red_out[8][32];
     __shared__ float smem_qnorm[4];
     __shared__ float smem_knorm[4];
+    __shared__ float smem_ba[8];
     __shared__ int s_qk_last;
     __shared__ int s_head_last;
 
-    // Preload read-only weights plus previous-step `state` (1 MiB/layer) and `conv_state`
-    // before `pdl_wait()` so state DRAM reads overlap `in_proj_qkv`/`in_proj_z`/`in_proj_ba`.
+    // Preload read-only weights plus previous-step `state` (1 MiB/layer), `conv_state`,
+    // and fused `in_proj_b`/`in_proj_a` dot products against `x_mixed` before `pdl_wait()`
+    // so everything overlaps `in_proj_qkv`/`in_proj_z` with zero aux_stream fork/join.
     const float neg_a = -expf(a_log[h]);
     const float dt_b = dt_bias[h];
+    float fused_beta = 0.0f;
+    float fused_decay = 0.0f;
+    if (x_mixed != nullptr) {
+        const uint4* xv = reinterpret_cast<const uint4*>(x_mixed);
+        const uint4* bv = reinterpret_cast<const uint4*>(w_b + static_cast<uint64_t>(h) * 2048);
+        const uint4* av = reinterpret_cast<const uint4*>(w_a + static_cast<uint64_t>(h) * 2048);
+        const uint4 x0 = xv[tid];
+        const uint4 x1 = xv[tid + 128];
+        const uint4 b0 = __ldg(bv + tid);
+        const uint4 b1 = __ldg(bv + tid + 128);
+        const uint4 a0 = __ldg(av + tid);
+        const uint4 a1 = __ldg(av + tid + 128);
+        auto dot8 = [](uint4 w, uint4 v) -> float {
+            float acc = fmaf(bf16_lo(w.x), bf16_lo(v.x), 0.0f);
+            acc = fmaf(bf16_hi(w.x), bf16_hi(v.x), acc);
+            acc = fmaf(bf16_lo(w.y), bf16_lo(v.y), acc);
+            acc = fmaf(bf16_hi(w.y), bf16_hi(v.y), acc);
+            acc = fmaf(bf16_lo(w.z), bf16_lo(v.z), acc);
+            acc = fmaf(bf16_hi(w.z), bf16_hi(v.z), acc);
+            acc = fmaf(bf16_lo(w.w), bf16_lo(v.w), acc);
+            acc = fmaf(bf16_hi(w.w), bf16_hi(v.w), acc);
+            return acc;
+        };
+        const float bs = warp_sum(dot8(b0, x0) + dot8(b1, x1));
+        const float as = warp_sum(dot8(a0, x0) + dot8(a1, x1));
+        if (lane == 0) {
+            smem_ba[warp] = bs;
+            smem_ba[4 + warp] = as;
+        }
+        __syncthreads();
+        const float b_f = bf16_to_f32(
+            f32_to_bf16((smem_ba[0] + smem_ba[1]) + (smem_ba[2] + smem_ba[3])));
+        const float a_f = bf16_to_f32(
+            f32_to_bf16((smem_ba[4] + smem_ba[5]) + (smem_ba[6] + smem_ba[7])));
+        fused_beta = sigmoidf_fast(b_f);
+        fused_decay = expf(neg_a * softplusf(a_f + dt_b));
+    }
     const int c_q = kh * kHeadDim + tid;
     const int c_k = key_dim + kh * kHeadDim + tid;
     const int c_v = 2 * key_dim + h * kHeadDim + v_tile * 32 + tid;
@@ -21112,7 +21372,8 @@ __device__ __forceinline__ void gdn_fused_step_u16_impl(
     asm volatile(""
                  :
                  : "f"(s_reg[0].x), "f"(s_reg[4].x), "f"(s_reg[8].x), "f"(s_reg[12].x),
-                   "h"(__bfloat16_as_ushort(qs0)), "h"(__bfloat16_as_ushort(ks0)));
+                   "h"(__bfloat16_as_ushort(qs0)), "h"(__bfloat16_as_ushort(ks0)),
+                   "f"(fused_beta), "f"(fused_decay));
 
     pdl_wait();
 
@@ -21180,9 +21441,11 @@ __device__ __forceinline__ void gdn_fused_step_u16_impl(
         conv_state[2 * cstride + c_k] = kx;
     }
 
-    const float beta = sigmoidf_fast(bf16_to_f32(b_in[h]));
-    const float a_val = bf16_to_f32(a_in[h]);
-    const float decay = expf(neg_a * softplusf(a_val + dt_b));
+    const float beta =
+        (x_mixed != nullptr) ? fused_beta : sigmoidf_fast(bf16_to_f32(b_in[h]));
+    const float decay = (x_mixed != nullptr)
+                            ? fused_decay
+                            : expf(neg_a * softplusf(bf16_to_f32(a_in[h]) + dt_b));
     const float v_val0 = smem_v[vc2 * 2];
     const float v_val1 = smem_v[vc2 * 2 + 1];
 
@@ -21374,25 +21637,29 @@ extern "C" __global__ void qwen4_gdn_recurrence_batch_bf16(
 extern "C" __global__ void qwen4_gdn_fused_step_fp16(
     const __nv_bfloat16* raw_qkv, const __nv_bfloat16* __restrict__ conv_w,
     __nv_bfloat16* conv_state, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    const __nv_bfloat16* x_mixed, const __nv_bfloat16* __restrict__ w_b,
+    const __nv_bfloat16* __restrict__ w_a,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias,
     const __nv_bfloat16* z_in, const __nv_bfloat16* __restrict__ norm_w, uint16_t* state,
     __nv_bfloat16* core_out, __nv_bfloat16* __restrict__ normed_out, uint32_t* qk_done,
     uint32_t* head_done, int num_k_heads, int num_v_heads, float eps, int use_sigmoid) {
-    gdn_fused_step_u16_impl<false>(raw_qkv, conv_w, conv_state, b_in, a_in, a_log, dt_bias, z_in,
-                                   norm_w, state, core_out, normed_out, qk_done, head_done,
-                                   num_k_heads, num_v_heads, eps, use_sigmoid);
+    gdn_fused_step_u16_impl<false>(raw_qkv, conv_w, conv_state, b_in, a_in, x_mixed, w_b, w_a,
+                                   a_log, dt_bias, z_in, norm_w, state, core_out, normed_out,
+                                   qk_done, head_done, num_k_heads, num_v_heads, eps, use_sigmoid);
 }
 
 extern "C" __global__ void qwen4_gdn_fused_step_bf16(
     const __nv_bfloat16* raw_qkv, const __nv_bfloat16* __restrict__ conv_w,
     __nv_bfloat16* conv_state, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    const __nv_bfloat16* x_mixed, const __nv_bfloat16* __restrict__ w_b,
+    const __nv_bfloat16* __restrict__ w_a,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias,
     const __nv_bfloat16* z_in, const __nv_bfloat16* __restrict__ norm_w, uint16_t* state,
     __nv_bfloat16* core_out, __nv_bfloat16* __restrict__ normed_out, uint32_t* qk_done,
     uint32_t* head_done, int num_k_heads, int num_v_heads, float eps, int use_sigmoid) {
-    gdn_fused_step_u16_impl<true>(raw_qkv, conv_w, conv_state, b_in, a_in, a_log, dt_bias, z_in,
-                                  norm_w, state, core_out, normed_out, qk_done, head_done,
-                                  num_k_heads, num_v_heads, eps, use_sigmoid);
+    gdn_fused_step_u16_impl<true>(raw_qkv, conv_w, conv_state, b_in, a_in, x_mixed, w_b, w_a,
+                                  a_log, dt_bias, z_in, norm_w, state, core_out, normed_out,
+                                  qk_done, head_done, num_k_heads, num_v_heads, eps, use_sigmoid);
 }
 
 // ---------------------------------------------------------------------------
@@ -22127,6 +22394,8 @@ extern "C" __global__ void qwen4_gdn_recurrence_batch_fp8(
 extern "C" __global__ void qwen4_gdn_fused_step_fp8(
     const __nv_bfloat16* raw_qkv, const __nv_bfloat16* __restrict__ conv_w,
     __nv_bfloat16* conv_state, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    const __nv_bfloat16* x_mixed, const __nv_bfloat16* __restrict__ w_b,
+    const __nv_bfloat16* __restrict__ w_a,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias,
     const __nv_bfloat16* z_in, const __nv_bfloat16* __restrict__ norm_w, uint8_t* state,
     __nv_bfloat16* core_out, __nv_bfloat16* __restrict__ normed_out, uint32_t* qk_done,
@@ -22156,11 +22425,49 @@ extern "C" __global__ void qwen4_gdn_fused_step_fp8(
     __shared__ float smem_red_out[8][32];
     __shared__ float smem_qnorm[4];
     __shared__ float smem_knorm[4];
+    __shared__ float smem_ba[8];
     __shared__ int s_qk_last;
     __shared__ int s_head_last;
 
     const float neg_a = -expf(a_log[h]);
     const float dt_b = dt_bias[h];
+    float fused_beta = 0.0f;
+    float fused_decay = 0.0f;
+    if (x_mixed != nullptr) {
+        const uint4* xv = reinterpret_cast<const uint4*>(x_mixed);
+        const uint4* bv = reinterpret_cast<const uint4*>(w_b + static_cast<uint64_t>(h) * 2048);
+        const uint4* av = reinterpret_cast<const uint4*>(w_a + static_cast<uint64_t>(h) * 2048);
+        const uint4 x0 = xv[tid];
+        const uint4 x1 = xv[tid + 128];
+        const uint4 b0 = __ldg(bv + tid);
+        const uint4 b1 = __ldg(bv + tid + 128);
+        const uint4 a0 = __ldg(av + tid);
+        const uint4 a1 = __ldg(av + tid + 128);
+        auto dot8 = [](uint4 w, uint4 v) -> float {
+            float acc = fmaf(bf16_lo(w.x), bf16_lo(v.x), 0.0f);
+            acc = fmaf(bf16_hi(w.x), bf16_hi(v.x), acc);
+            acc = fmaf(bf16_lo(w.y), bf16_lo(v.y), acc);
+            acc = fmaf(bf16_hi(w.y), bf16_hi(v.y), acc);
+            acc = fmaf(bf16_lo(w.z), bf16_lo(v.z), acc);
+            acc = fmaf(bf16_hi(w.z), bf16_hi(v.z), acc);
+            acc = fmaf(bf16_lo(w.w), bf16_lo(v.w), acc);
+            acc = fmaf(bf16_hi(w.w), bf16_hi(v.w), acc);
+            return acc;
+        };
+        const float bs = warp_sum(dot8(b0, x0) + dot8(b1, x1));
+        const float as = warp_sum(dot8(a0, x0) + dot8(a1, x1));
+        if (lane == 0) {
+            smem_ba[warp] = bs;
+            smem_ba[4 + warp] = as;
+        }
+        __syncthreads();
+        const float b_f = bf16_to_f32(
+            f32_to_bf16((smem_ba[0] + smem_ba[1]) + (smem_ba[2] + smem_ba[3])));
+        const float a_f = bf16_to_f32(
+            f32_to_bf16((smem_ba[4] + smem_ba[5]) + (smem_ba[6] + smem_ba[7])));
+        fused_beta = sigmoidf_fast(b_f);
+        fused_decay = expf(neg_a * softplusf(a_f + dt_b));
+    }
     const int c_q = kh * kHeadDim + tid;
     const int c_k = key_dim + kh * kHeadDim + tid;
     const int c_v = 2 * key_dim + h * kHeadDim + v_tile * 32 + tid;
@@ -22194,7 +22501,8 @@ extern "C" __global__ void qwen4_gdn_fused_step_fp8(
     asm volatile(""
                  :
                  : "f"(s_reg[0].x), "f"(s_reg[4].x), "f"(s_reg[8].x), "f"(s_reg[12].x),
-                   "h"(__bfloat16_as_ushort(qs0)), "h"(__bfloat16_as_ushort(ks0)));
+                   "h"(__bfloat16_as_ushort(qs0)), "h"(__bfloat16_as_ushort(ks0)),
+                   "f"(fused_beta), "f"(fused_decay));
 
     pdl_wait();
 
@@ -22260,9 +22568,11 @@ extern "C" __global__ void qwen4_gdn_fused_step_fp8(
         conv_state[2 * cstride + c_k] = kx;
     }
 
-    const float beta = sigmoidf_fast(bf16_to_f32(b_in[h]));
-    const float a_val = bf16_to_f32(a_in[h]);
-    const float decay = expf(neg_a * softplusf(a_val + dt_b));
+    const float beta =
+        (x_mixed != nullptr) ? fused_beta : sigmoidf_fast(bf16_to_f32(b_in[h]));
+    const float decay = (x_mixed != nullptr)
+                            ? fused_decay
+                            : expf(neg_a * softplusf(bf16_to_f32(a_in[h]) + dt_b));
     const float v_val0 = smem_v[vc2 * 2];
     const float v_val1 = smem_v[vc2 * 2 + 1];
 

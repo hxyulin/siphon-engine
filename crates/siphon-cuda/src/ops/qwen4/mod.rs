@@ -392,6 +392,7 @@ pub struct Qwen4Ops {
     moe_router: CudaFunction,
     moe_router_256: CudaFunction,
     moe_router_gemv_top8_bf16: CudaFunction,
+    moe_router_gemv_top8_bf16_1row: CudaFunction,
     moe_router_dedup_256: CudaFunction,
     small_bf16_k2048_rows: CudaFunction,
     small_bf16_k2048_rows_t8: CudaFunction,
@@ -682,6 +683,7 @@ impl Qwen4Ops {
             moe_router: get("qwen4_moe_router")?,
             moe_router_256: get("qwen4_moe_router_256")?,
             moe_router_gemv_top8_bf16: get("qwen4_moe_router_gemv_top8_bf16")?,
+            moe_router_gemv_top8_bf16_1row: get("qwen4_moe_router_gemv_top8_bf16_1row")?,
             moe_router_dedup_256: get("qwen4_moe_router_dedup_256")?,
             small_bf16_k2048_rows: get("qwen4_small_bf16_k2048_rows")?,
             small_bf16_k2048_rows_t8: get("qwen4_small_bf16_k2048_rows_t8")?,
@@ -3910,49 +3912,51 @@ impl Qwen4Ops {
                     && num_q_heads == num_kv_heads * 8
                 {
                     let null_ptr = 0u64;
-                    stream
-                        .launch_builder(&self.qsa_attention_fp8_split_gqa8)
-                        .arg(&q_slice)
-                        .arg(&stage.k_q)
-                        .arg(&stage.k_s)
-                        .arg(&stage.v_q)
-                        .arg(&stage.v_s)
-                        .arg(&sel_slice)
-                        .arg(&stage.remapped_sel)
-                        .arg(&stage.num_unique_dev)
-                        .arg(&mut stage.split.part_m)
-                        .arg(&mut stage.split.part_l)
-                        .arg(&mut stage.split.part_o)
-                        .arg(start_pos_ptr)
-                        .arg(&null_ptr)
-                        .arg(&row_off_i)
-                        .arg(&tile_i)
-                        .arg(&nq_i)
-                        .arg(&nkv_i)
-                        .arg(&gb_i)
-                        .launch(LaunchConfig {
-                            grid_dim: (
-                                u32::try_from(tile)?,
-                                u32::try_from(num_kv_heads)?,
-                                u32::try_from(QsaSplitScratch::SPLITS)?,
-                            ),
-                            block_dim: (64, 1, 1),
-                            shared_mem_bytes: 0,
-                        })?;
-                    stream
-                        .launch_builder(&self.qsa_attention_fp8_split_reduce)
-                        .arg(&stage.split.part_m)
-                        .arg(&stage.split.part_l)
-                        .arg(&stage.split.part_o)
-                        .arg(&gate_slice)
-                        .arg(&mut out_slice)
-                        .arg(&tile_i)
-                        .arg(&nq_i)
-                        .launch(LaunchConfig {
-                            grid_dim: (u32::try_from(tile)?, u32::try_from(num_q_heads)?, 8),
-                            block_dim: (32, 1, 1),
-                            shared_mem_bytes: 0,
-                        })?;
+                    let mut sp_args = KernelArgs::default();
+                    sp_args
+                        .ptr(&q_slice, stream)
+                        .ptr(&stage.k_q, stream)
+                        .ptr(&stage.k_s, stream)
+                        .ptr(&stage.v_q, stream)
+                        .ptr(&stage.v_s, stream)
+                        .ptr(&sel_slice, stream)
+                        .ptr(&stage.remapped_sel, stream)
+                        .ptr(&stage.num_unique_dev, stream)
+                        .ptr_mut(&mut stage.split.part_m, stream)
+                        .ptr_mut(&mut stage.split.part_l, stream)
+                        .ptr_mut(&mut stage.split.part_o, stream)
+                        .ptr(start_pos_ptr, stream)
+                        .u64(null_ptr)
+                        .i32(row_off_i)
+                        .i32(tile_i)
+                        .i32(nq_i)
+                        .i32(nkv_i)
+                        .i32(gb_i);
+                    let sp_cfg = LaunchConfig {
+                        grid_dim: (
+                            u32::try_from(tile)?,
+                            u32::try_from(num_kv_heads)?,
+                            u32::try_from(QsaSplitScratch::SPLITS)?,
+                        ),
+                        block_dim: (64, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    sp_args.launch_pdl(stream, &self.qsa_attention_fp8_split_gqa8, sp_cfg)?;
+                    let mut red_args = KernelArgs::default();
+                    red_args
+                        .ptr(&stage.split.part_m, stream)
+                        .ptr(&stage.split.part_l, stream)
+                        .ptr(&stage.split.part_o, stream)
+                        .ptr(&gate_slice, stream)
+                        .ptr_mut(&mut out_slice, stream)
+                        .i32(tile_i)
+                        .i32(nq_i);
+                    let red_cfg = LaunchConfig {
+                        grid_dim: (u32::try_from(tile)?, u32::try_from(num_q_heads)?, 8),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    red_args.launch_pdl(stream, &self.qsa_attention_fp8_split_reduce, red_cfg)?;
                 } else {
                     stream
                         .launch_builder(&self.qsa_attention_fp8_staged)
@@ -4181,8 +4185,8 @@ impl Qwen4Ops {
         let down_tiles = hidden.div_ceil(4);
         if rows == 1 {
             let gu_cfg = LaunchConfig {
-                grid_dim: (u32::try_from(top_k)?, u32::try_from(inter.div_ceil(8))?, 1),
-                block_dim: (BLOCK_256, 1, 1),
+                grid_dim: (u32::try_from((top_k * inter).div_ceil(4))?, 1, 1),
+                block_dim: (BLOCK_128, 1, 1),
                 shared_mem_bytes: 0,
             };
             let mut gu_args = KernelArgs::default();
@@ -4196,6 +4200,7 @@ impl Qwen4Ops {
                 .ptr(up_s, stream)
                 .ptr(up_s2, stream)
                 .ptr_mut(&mut *mid, stream)
+                .i32(tk_i)
                 .i32(inter_i)
                 .i32(hidden_i);
 
@@ -6640,6 +6645,30 @@ impl Qwen4Ops {
         ensure!(shared_gate_out.len() >= rows && !done_counter.is_empty());
         ensure!(topk_ids.len() >= rows * top_k && topk_weights.len() >= rows * top_k);
 
+        if rows == 1 {
+            let cfg = LaunchConfig {
+                grid_dim: (257, 1, 1),
+                block_dim: (BLOCK_128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args = KernelArgs::default();
+            args.ptr(&router_w, stream)
+                .ptr(&shared_gate_w, stream)
+                .ptr(&x, stream)
+                .ptr_mut(&mut router_logits, stream)
+                .ptr_mut(&mut shared_gate_out, stream)
+                .ptr_mut(topk_ids, stream)
+                .ptr_mut(topk_weights, stream)
+                .ptr_mut(done_counter, stream)
+                .i32(i32::try_from(top_k)?)
+                .i32(i32::from(norm_topk));
+            // SAFETY: buffer shapes validated above; kernel preloads read-only weights before `pdl_wait()`.
+            unsafe {
+                args.launch_pdl(stream, &self.moe_router_gemv_top8_bf16_1row, cfg)?;
+            }
+            return Ok(());
+        }
+
         let cfg = LaunchConfig {
             grid_dim: (33, 1, 1),
             block_dim: (BLOCK_256, 1, 1),
@@ -8283,8 +8312,8 @@ impl Qwen4Ops {
 
         if rows == 1 {
             let gu_cfg = LaunchConfig {
-                grid_dim: (u32::try_from(top_k)?, u32::try_from(inter.div_ceil(8))?, 1),
-                block_dim: (BLOCK_256, 1, 1),
+                grid_dim: (u32::try_from((top_k * inter).div_ceil(4))?, 1, 1),
+                block_dim: (BLOCK_128, 1, 1),
                 shared_mem_bytes: 0,
             };
             let mut gu_args = KernelArgs::default();
@@ -8298,6 +8327,7 @@ impl Qwen4Ops {
                 .ptr(up_s, stream)
                 .ptr(up_s2, stream)
                 .ptr_mut(&mut *mid, stream)
+                .i32(tk_i)
                 .i32(inter_i)
                 .i32(hidden_i);
             // SAFETY: decode-specialized PDL launch with verified dimensions.
@@ -10232,7 +10262,7 @@ impl Qwen4Ops {
             }
         } else {
             LaunchConfig {
-                grid_dim: ((HIDDEN / 16) as u32, 1, 1),
+                grid_dim: ((HIDDEN / 8) as u32, 1, 1),
                 block_dim: (BLOCK_128, 1, 1),
                 shared_mem_bytes: 0,
             }
@@ -10343,6 +10373,7 @@ impl Qwen4Ops {
         conv_state: &mut CudaSlice<bf16>,
         b_in: &impl DeviceIn<bf16>,
         a_in: &impl DeviceIn<bf16>,
+        fused_ba: Option<(&impl DeviceIn<bf16>, &CudaSlice<bf16>, &CudaSlice<bf16>)>,
         a_log: &CudaSlice<f32>,
         dt_bias: &CudaSlice<f32>,
         z_in: &impl DeviceIn<bf16>,
@@ -10366,6 +10397,7 @@ impl Qwen4Ops {
         let mut normed_out = normed_out.view_mut();
         let mut qk_done = qk_done.view_mut();
         let mut head_done = head_done.view_mut();
+        let x_mixed_view = fused_ba.map(|(x, _, _)| x.view());
         let cfg = LaunchConfig {
             grid_dim: (u32::try_from(value_heads * 4)?, 1, 1),
             block_dim: (BLOCK_128, 1, 1),
@@ -10376,8 +10408,13 @@ impl Qwen4Ops {
             .ptr(conv_w, stream)
             .ptr_mut(conv_state, stream)
             .ptr(&b_in, stream)
-            .ptr(&a_in, stream)
-            .ptr(a_log, stream)
+            .ptr(&a_in, stream);
+        if let (Some(xm), Some((_, wb, wa))) = (&x_mixed_view, fused_ba) {
+            args.ptr(xm, stream).ptr(wb, stream).ptr(wa, stream);
+        } else {
+            args.u64(0).u64(0).u64(0);
+        }
+        args.ptr(a_log, stream)
             .ptr(dt_bias, stream)
             .ptr(&z_in, stream)
             .ptr(norm_w, stream)
@@ -10782,6 +10819,7 @@ impl Qwen4Ops {
         conv_state: &mut CudaSlice<bf16>,
         b_in: &impl DeviceIn<bf16>,
         a_in: &impl DeviceIn<bf16>,
+        fused_ba: Option<(&impl DeviceIn<bf16>, &CudaSlice<bf16>, &CudaSlice<bf16>)>,
         a_log: &CudaSlice<f32>,
         dt_bias: &CudaSlice<f32>,
         z_in: &impl DeviceIn<bf16>,
@@ -10804,6 +10842,7 @@ impl Qwen4Ops {
         let mut normed_out = normed_out.view_mut();
         let mut qk_done = qk_done.view_mut();
         let mut head_done = head_done.view_mut();
+        let x_mixed_view = fused_ba.map(|(x, _, _)| x.view());
         let cfg = LaunchConfig {
             grid_dim: (u32::try_from(value_heads * 4)?, 1, 1),
             block_dim: (BLOCK_128, 1, 1),
@@ -10814,8 +10853,13 @@ impl Qwen4Ops {
             .ptr(conv_w, stream)
             .ptr_mut(conv_state, stream)
             .ptr(&b_in, stream)
-            .ptr(&a_in, stream)
-            .ptr(a_log, stream)
+            .ptr(&a_in, stream);
+        if let (Some(xm), Some((_, wb, wa))) = (&x_mixed_view, fused_ba) {
+            args.ptr(xm, stream).ptr(wb, stream).ptr(wa, stream);
+        } else {
+            args.u64(0).u64(0).u64(0);
+        }
+        args.ptr(a_log, stream)
             .ptr(dt_bias, stream)
             .ptr(&z_in, stream)
             .ptr(norm_w, stream)

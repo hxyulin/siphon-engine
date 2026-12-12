@@ -10936,6 +10936,17 @@ impl Qwen4Model {
             // Attention block: Gated DeltaNet or Qwen Sparse Attention.
             match (&lw.attn, &mut self.layers[l]) {
                 (Qwen4AttnWeights::Linear(gdn), LayerState::Linear(st)) => {
+                    let use_fused_gdn = rows == 1
+                        && cfg.linear_key_head_dim == 128
+                        && cfg.linear_value_head_dim == 128
+                        && matches!(
+                            st.recurrent,
+                            GdnRecurrentBuf::U16 { .. } | GdnRecurrentBuf::Fp8(_)
+                        );
+                    let fuse_gdn_ba = use_fused_gdn
+                        && h == 2048
+                        && (gdn.in_proj_qkv.as_bf16().is_none()
+                            || gdn.in_proj_z.as_bf16().is_none());
                     let gdn_ab_forked = {
                         let x = self.scratch.mixed.slice(..rows * h);
                         let mut qkv_out = self.scratch.qkv.slice_mut(..rows * conv_dim);
@@ -10957,7 +10968,7 @@ impl Qwen4Model {
                                 rows,
                             )?;
                         } else {
-                            if (1..=MAX_QWEN4_VERIFY).contains(&rows) && h == 2048 {
+                            if !fuse_gdn_ba && (1..=MAX_QWEN4_VERIFY).contains(&rows) && h == 2048 {
                                 self.fork_event.record(&self.stream)?;
                                 self.aux_stream.wait(&self.fork_event)?;
                                 self.ops.small_bf16_k2048_rows(
@@ -10984,7 +10995,7 @@ impl Qwen4Model {
                                 rows,
                                 &mut self.fp8_scratch,
                             )?;
-                            if !gdn_ab_forked {
+                            if !fuse_gdn_ba && !gdn_ab_forked {
                                 self.linear.gemm_bf16(
                                     &self.stream,
                                     &mut [
@@ -11012,17 +11023,13 @@ impl Qwen4Model {
                         prefetch_active = true;
                     }
 
-                    if rows == 1
-                        && cfg.linear_key_head_dim == 128
-                        && cfg.linear_value_head_dim == 128
-                        && matches!(
-                            st.recurrent,
-                            GdnRecurrentBuf::U16 { .. } | GdnRecurrentBuf::Fp8(_)
-                        )
-                    {
+                    if use_fused_gdn {
                         if gdn_ab_forked {
                             self.stream.wait(&self.join_event)?;
                         }
+                        let x_mixed_slice = self.scratch.mixed.slice(..h);
+                        let fused_ba =
+                            fuse_gdn_ba.then_some((&x_mixed_slice, &gdn.in_proj_b, &gdn.in_proj_a));
                         match &mut st.recurrent {
                             GdnRecurrentBuf::U16 {
                                 buf: state_u16,
@@ -11035,6 +11042,7 @@ impl Qwen4Model {
                                     &mut st.conv,
                                     &self.scratch.b_in.slice(..nv),
                                     &self.scratch.a_in.slice(..nv),
+                                    fused_ba,
                                     &gdn.a_log,
                                     &gdn.dt_bias,
                                     &self.scratch.z_or_q.slice(..v_dim),
@@ -11059,6 +11067,7 @@ impl Qwen4Model {
                                     &mut st.conv,
                                     &self.scratch.b_in.slice(..nv),
                                     &self.scratch.a_in.slice(..nv),
+                                    fused_ba,
                                     &gdn.a_log,
                                     &gdn.dt_bias,
                                     &self.scratch.z_or_q.slice(..v_dim),
