@@ -465,8 +465,8 @@ pub fn generate_moe_route_topk_glsl(cfg: &VulkanKernelConfig) -> String {
 layout(local_size_x = {wg}, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer Logits {{ float logits[]; }};
-layout(std430, binding = 1) writeonly buffer TopKIndices {{ uint out_idx[]; }};
-layout(std430, binding = 2) writeonly buffer TopKWeights {{ float out_w[]; }};
+layout(std430, binding = 1) buffer TopKIndices {{ uint out_idx[]; }};
+layout(std430, binding = 2) buffer TopKWeights {{ float out_w[]; }};
 
 layout(push_constant) uniform Params {{
     uint num_tokens;
