@@ -1,13 +1,15 @@
-//! Live Apple Silicon M5 Max end-to-end Transformer decode benchmark using
-//! [`siphon_metal::MetalTransformerModel`] (single-command-buffer decode with unified-memory
-//! F16 / Q4 weights and F16 KV cache).
+//! Live Apple Silicon M5 Max end-to-end Transformer prefill & decode benchmark using
+//! [`siphon_metal::MetalTransformerModel`] (tiled `simdgroup_matrix` prefill, 2-stage
+//! FlashDecoding Split-KV long-context decode, and vectorized multi-row `FP16` / `Q4` / `Q4G64`
+//! unified-memory weights + `F16` KV cache).
 //!
 //! Benchmarks real-world architectures:
-//! 1. Qwen3-4B (28L, hidden=2560, ffn=9728, 32q/8kv x 128, vocab=151936, QK-norm) in `Fp16` & `Q4`
-//! 2. Llama-3-8B (32L, hidden=4096, ffn=14336, 32q/8kv x 128, vocab=128256, untied) in `Q4`
+//! 1. Qwen3-4B (28L, hidden=2560, ffn=9728, 32q/8kv x 128, vocab=151936, QK-norm) in `FP16`, `Q4`, `Q4G64`
+//! 2. Llama-3-8B (32L, hidden=4096, ffn=14336, 32q/8kv x 128, vocab=128256, untied) in `Q4`, `Q4G64`
 //!
-//! At `B=1`, `ctx=0` and `ctx=2048`, reporting tok/s, ms/tok (GPU & wall), effective GB/s,
-//! and percentage of Apple M5 Max memory bandwidth (614 GB/s theoretical peak).
+//! Reports:
+//! - Batched tiled prefill (`prompt_len = 128, 512`) vs sequential token-by-token prefill reference
+//! - Autoregressive `B=1` decode at `ctx = 0, 2048, 8192` (`tok/s`, `ms/tok`, `GB/s`, `% peak/empirical`)
 
 #[cfg(not(target_os = "macos"))]
 fn main() -> anyhow::Result<()> {
@@ -29,7 +31,7 @@ fn main() -> anyhow::Result<()> {
 
     /// Apple M5 Max 128 GiB theoretical unified memory bandwidth (decimal GB/s).
     const M5_MAX_PEAK_GBS: f64 = 614.0;
-    const CAPACITY: usize = 2560;
+    const CAPACITY: usize = 8704;
     const WARMUP_STEPS: usize = 3;
     const BENCH_STEPS: usize = 20;
 
@@ -89,14 +91,24 @@ fn main() -> anyhow::Result<()> {
         tie_word_embeddings: false,
     };
 
-    let cases: [(&str, TransformerConfig, MetalWeightFormat); 3] = [
+    let cases: [(&str, TransformerConfig, MetalWeightFormat); 5] = [
         (
-            "Qwen3-4B   (FP16)",
+            "Qwen3-4B   (FP16) ",
             qwen3_4b.clone(),
             MetalWeightFormat::Fp16,
         ),
-        ("Qwen3-4B   (Q4)  ", qwen3_4b, MetalWeightFormat::Q4),
-        ("Llama-3-8B (Q4)  ", llama3_8b, MetalWeightFormat::Q4),
+        (
+            "Qwen3-4B   (Q4)   ",
+            qwen3_4b.clone(),
+            MetalWeightFormat::Q4,
+        ),
+        ("Qwen3-4B   (Q4G64)", qwen3_4b, MetalWeightFormat::Q4G64),
+        (
+            "Llama-3-8B (Q4)   ",
+            llama3_8b.clone(),
+            MetalWeightFormat::Q4,
+        ),
+        ("Llama-3-8B (Q4G64)", llama3_8b, MetalWeightFormat::Q4G64),
     ];
 
     for (label, cfg, fmt) in cases {
@@ -131,7 +143,49 @@ fn main() -> anyhow::Result<()> {
 
         let greedy = model.make_sampling(SamplingParams::GREEDY)?;
 
-        for start_ctx in [0usize, 2048usize] {
+        // Prefill benchmark: prompt_len = 128 and 512
+        for prompt_len in [128usize, 512usize] {
+            let prompt: Vec<u32> = (0..prompt_len)
+                .map(|i| ((i * 37 + 11) % 4096) as u32)
+                .collect();
+            // Warmup
+            let _ = black_box(model.prefill_slot(0, &prompt, greedy)?);
+            // Timed batched prefill
+            let t0 = Instant::now();
+            let _ = black_box(model.prefill_slot(0, &prompt, greedy)?);
+            let wall_s = t0.elapsed().as_secs_f64();
+            let gpu_s = model.last_gpu_time_secs();
+            println!(
+                "  Prefill S={prompt_len:<3} | GPU {:>7.2} ms ({:>7.1} tok/s) | wall {:>7.2} ms ({:>7.1} tok/s)",
+                gpu_s * 1e3,
+                prompt_len as f64 / gpu_s,
+                wall_s * 1e3,
+                prompt_len as f64 / wall_s,
+            );
+        }
+
+        // Sequential token-by-token prefill reference (32 tokens extrapolated / measured)
+        {
+            let seq_n = 32usize;
+            let prompt: Vec<u32> = (0..seq_n).map(|i| ((i * 37 + 11) % 4096) as u32).collect();
+            model.release_slot(0);
+            let t0 = Instant::now();
+            let mut gpu_total = 0.0_f64;
+            for &tk in &prompt {
+                let _ = black_box(model.step_batch(&[0], &[tk], &[greedy])?);
+                gpu_total += model.last_gpu_time_secs();
+            }
+            let wall_s = t0.elapsed().as_secs_f64();
+            println!(
+                "  SeqRef  S={seq_n:<3} | GPU {:>7.2} ms ({:>7.1} tok/s) | wall {:>7.2} ms ({:>7.1} tok/s)",
+                gpu_total * 1e3,
+                seq_n as f64 / gpu_total,
+                wall_s * 1e3,
+                seq_n as f64 / wall_s,
+            );
+        }
+
+        for start_ctx in [0usize, 2048usize, 8192usize] {
             // Prime KV cache up to `start_ctx` (run a quick prompt of 1 token at pos 0, then
             // advance logical position to `start_ctx` so attention scans the full `start_ctx + 1`
             // F16 KV history across all layers).

@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use safetensors::Dtype;
 use serde::{Deserialize, Serialize};
 
-use crate::{Q4_BLOCK_SIZE, Q4Block};
+use crate::{Q4_BLOCK_SIZE, Q4_G64_BLOCK_SIZE, Q4Block, Q4G64Block, Q4G64ScaleBias};
 
 /// Maximum attention head dimension supported by the Metal RoPE / GQA kernels.
 pub const MAX_METAL_HEAD_DIM: usize = 256;
@@ -22,6 +22,9 @@ pub enum MetalWeightFormat {
     /// On-the-fly block-32 symmetric 4-bit weights (`18 bytes / 32 weights = 4.5 bits/weight`).
     #[default]
     Q4,
+    /// On-the-fly MLX-compatible affine group-64 4-bit weights (`w = q * scale + bias`,
+    /// `32 B` nibbles + `4 B` f16 scale/bias = `36 B / 64 weights = 4.5 bits/weight`).
+    Q4G64,
 }
 
 impl MetalWeightFormat {
@@ -31,6 +34,7 @@ impl MetalWeightFormat {
         match self {
             Self::Fp16 => "fp16",
             Self::Q4 => "q4",
+            Self::Q4G64 => "q4-g64",
         }
     }
 }
@@ -48,7 +52,10 @@ impl FromStr for MetalWeightFormat {
         match s.to_ascii_lowercase().as_str() {
             "fp16" | "f16" | "bf16" => Ok(Self::Fp16),
             "q4" | "int4" | "auto" => Ok(Self::Q4),
-            other => bail!("unsupported Metal weight format {other:?} (expected 'fp16' or 'q4')"),
+            "q4-g64" | "q4_g64" | "q4g64" | "int4-g64" => Ok(Self::Q4G64),
+            other => bail!(
+                "unsupported Metal weight format {other:?} (expected 'fp16', 'q4', or 'q4-g64')"
+            ),
         }
     }
 }
@@ -227,6 +234,71 @@ pub fn quantize_raw_tensor_to_q4(
     Ok(blocks)
 }
 
+/// Quantizes a 2D safetensors weight matrix `[out_features, in_features]` directly from its
+/// memory-mapped bytes (`F32`, `F16`, or `BF16`) into split-array MLX-compatible affine group-64
+/// `Q4G64` buffers (`qs: [out, in/8] u32`, `scales_biases: [out, in/64] Q4G64ScaleBias`).
+pub fn quantize_raw_tensor_to_q4_g64(
+    dtype: Dtype,
+    raw: &[u8],
+    out_features: usize,
+    in_features: usize,
+    name: &str,
+) -> anyhow::Result<(Vec<u32>, Vec<Q4G64ScaleBias>)> {
+    ensure!(
+        in_features.is_multiple_of(Q4_G64_BLOCK_SIZE),
+        "tensor {name} in_features ({in_features}) must be divisible by {Q4_G64_BLOCK_SIZE} for Q4G64"
+    );
+    let elem_bytes = match dtype {
+        Dtype::F32 => 4usize,
+        Dtype::F16 | Dtype::BF16 => 2usize,
+        other => bail!("unsupported safetensors dtype {other:?} for tensor {name}"),
+    };
+    let expected_bytes = out_features
+        .checked_mul(in_features)
+        .and_then(|n| n.checked_mul(elem_bytes))
+        .ok_or_else(|| anyhow::anyhow!("byte length overflow for tensor {name}"))?;
+    ensure!(
+        raw.len() == expected_bytes,
+        "tensor {name} byte length {} != expected {expected_bytes}",
+        raw.len()
+    );
+
+    let group_raw_bytes = Q4_G64_BLOCK_SIZE * elem_bytes;
+    let blocks: Vec<Q4G64Block> = raw
+        .par_chunks_exact(group_raw_bytes)
+        .map(|chunk| {
+            let mut vals = [0.0_f32; Q4_G64_BLOCK_SIZE];
+            match dtype {
+                Dtype::F32 => {
+                    for (dst, &c) in vals.iter_mut().zip(chunk.as_chunks::<4>().0) {
+                        *dst = f32::from_le_bytes(c);
+                    }
+                }
+                Dtype::F16 => {
+                    for (dst, &c) in vals.iter_mut().zip(chunk.as_chunks::<2>().0) {
+                        *dst = f16::from_le_bytes(c).to_f32();
+                    }
+                }
+                Dtype::BF16 => {
+                    for (dst, &c) in vals.iter_mut().zip(chunk.as_chunks::<2>().0) {
+                        *dst = bf16::from_le_bytes(c).to_f32();
+                    }
+                }
+                _ => unreachable!("checked above"),
+            }
+            Q4G64Block::quantize(&vals)
+        })
+        .collect();
+
+    let mut qs = Vec::with_capacity(blocks.len() * 8);
+    let mut sb = Vec::with_capacity(blocks.len());
+    for blk in &blocks {
+        qs.extend_from_slice(&blk.qs);
+        sb.push(blk.scale_bias());
+    }
+    Ok((qs, sb))
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::{fs, path::Path};
@@ -238,10 +310,10 @@ mod macos {
 
     use super::{
         MAX_METAL_HEAD_DIM, MetalLoadSummary, MetalWeightFormat, decode_tensor_to_f16_bits,
-        decode_tensor_to_f32, quantize_raw_tensor_to_q4,
+        decode_tensor_to_f32, quantize_raw_tensor_to_q4, quantize_raw_tensor_to_q4_g64,
     };
     use crate::{
-        Q4_BLOCK_BYTES, Q4_BLOCK_SIZE, Q4Block,
+        Q4_BLOCK_BYTES, Q4_BLOCK_SIZE, Q4_G64_BLOCK_SIZE, Q4Block, Q4G64ScaleBias,
         ffi::{MetalBuffer, MetalDevice},
     };
 
@@ -258,6 +330,13 @@ mod macos {
             out_features: usize,
             blocks_per_row: usize,
         },
+        Q4G64 {
+            qs_buf: MetalBuffer,
+            sb_buf: MetalBuffer,
+            in_features: usize,
+            out_features: usize,
+            groups_per_row: usize,
+        },
     }
 
     impl MetalLinearWeight {
@@ -265,6 +344,7 @@ mod macos {
         pub(crate) const fn byte_len(&self) -> usize {
             match self {
                 Self::Fp16 { buf, .. } | Self::Q4 { buf, .. } => buf.byte_len(),
+                Self::Q4G64 { qs_buf, sb_buf, .. } => qs_buf.byte_len() + sb_buf.byte_len(),
             }
         }
     }
@@ -325,6 +405,18 @@ mod macos {
         Ok(buf)
     }
 
+    fn upload_u32(device: &MetalDevice, data: &[u32]) -> anyhow::Result<MetalBuffer> {
+        let mut buf = device.new_shared_buffer(std::mem::size_of_val(data))?;
+        buf.write_slice(data)?;
+        Ok(buf)
+    }
+
+    fn upload_sb(device: &MetalDevice, data: &[Q4G64ScaleBias]) -> anyhow::Result<MetalBuffer> {
+        let mut buf = device.new_shared_buffer(std::mem::size_of_val(data))?;
+        buf.write_slice(data)?;
+        Ok(buf)
+    }
+
     fn load_1d_f32(
         device: &MetalDevice,
         ckpt: &Checkpoint,
@@ -379,7 +471,27 @@ mod macos {
         );
         let raw = ckpt.bytes(entry);
         match format {
-            MetalWeightFormat::Q4 if in_features.is_multiple_of(Q4_BLOCK_SIZE) => {
+            MetalWeightFormat::Q4G64 if in_features.is_multiple_of(Q4_G64_BLOCK_SIZE) => {
+                let (qs, sb) = quantize_raw_tensor_to_q4_g64(
+                    entry.dtype,
+                    raw,
+                    out_features,
+                    in_features,
+                    name,
+                )?;
+                let qs_buf = upload_u32(device, &qs)?;
+                let sb_buf = upload_sb(device, &sb)?;
+                Ok(MetalLinearWeight::Q4G64 {
+                    qs_buf,
+                    sb_buf,
+                    in_features,
+                    out_features,
+                    groups_per_row: in_features / Q4_G64_BLOCK_SIZE,
+                })
+            }
+            MetalWeightFormat::Q4 | MetalWeightFormat::Q4G64
+                if in_features.is_multiple_of(Q4_BLOCK_SIZE) =>
+            {
                 let blocks =
                     quantize_raw_tensor_to_q4(entry.dtype, raw, out_features, in_features, name)?;
                 let buf = upload_q4(device, &blocks)?;
@@ -390,7 +502,7 @@ mod macos {
                     blocks_per_row: in_features / Q4_BLOCK_SIZE,
                 })
             }
-            MetalWeightFormat::Fp16 | MetalWeightFormat::Q4 => {
+            MetalWeightFormat::Fp16 | MetalWeightFormat::Q4 | MetalWeightFormat::Q4G64 => {
                 let bits =
                     decode_tensor_to_f16_bits(entry.dtype, raw, out_features * in_features, name)?;
                 let buf = upload_u16(device, &bits)?;
@@ -403,6 +515,10 @@ mod macos {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "generates deterministic synthetic linear weights across Fp16, Q4, and Q4G64"
+    )]
     fn synthetic_linear(
         device: &MetalDevice,
         out_features: usize,
@@ -411,7 +527,47 @@ mod macos {
         seed: u64,
     ) -> anyhow::Result<MetalLinearWeight> {
         match format {
-            MetalWeightFormat::Q4 if in_features.is_multiple_of(Q4_BLOCK_SIZE) => {
+            MetalWeightFormat::Q4G64 if in_features.is_multiple_of(Q4_G64_BLOCK_SIZE) => {
+                let groups_per_row = in_features / Q4_G64_BLOCK_SIZE;
+                let total_groups = out_features * groups_per_row;
+                let total_words = total_groups * 8;
+                let qs: Vec<u32> = (0..total_words)
+                    .into_par_iter()
+                    .map(|idx| {
+                        let mix = (idx as u64)
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                            .wrapping_add(seed);
+                        (mix >> 32) as u32 ^ (mix as u32)
+                    })
+                    .collect();
+                let sb: Vec<Q4G64ScaleBias> = (0..total_groups)
+                    .into_par_iter()
+                    .map(|idx| {
+                        let mix = (idx as u64)
+                            .wrapping_mul(0x517C_C1B7_2722_0A95)
+                            .wrapping_add(seed);
+                        let scale = f16::from_f32((((mix & 0x3F) as f32) + 1.0) * 0.0005).to_bits();
+                        let bias =
+                            f16::from_f32(-(((mix >> 8) & 0x3F) as f32 + 1.0) * 0.0035).to_bits();
+                        Q4G64ScaleBias {
+                            scale_bits: scale,
+                            bias_bits: bias,
+                        }
+                    })
+                    .collect();
+                let qs_buf = upload_u32(device, &qs)?;
+                let sb_buf = upload_sb(device, &sb)?;
+                Ok(MetalLinearWeight::Q4G64 {
+                    qs_buf,
+                    sb_buf,
+                    in_features,
+                    out_features,
+                    groups_per_row,
+                })
+            }
+            MetalWeightFormat::Q4 | MetalWeightFormat::Q4G64
+                if in_features.is_multiple_of(Q4_BLOCK_SIZE) =>
+            {
                 let blocks_per_row = in_features / Q4_BLOCK_SIZE;
                 let total_blocks = out_features * blocks_per_row;
                 let blocks: Vec<Q4Block> = (0..total_blocks)
@@ -454,7 +610,7 @@ mod macos {
                     blocks_per_row,
                 })
             }
-            MetalWeightFormat::Fp16 | MetalWeightFormat::Q4 => {
+            MetalWeightFormat::Fp16 | MetalWeightFormat::Q4 | MetalWeightFormat::Q4G64 => {
                 let total = out_features * in_features;
                 let bits: Vec<u16> = (0..total)
                     .into_par_iter()
@@ -720,7 +876,21 @@ mod macos {
                 let w = load_linear(device, &ckpt, "lm_head.weight", vocab, hidden, format)?;
                 weight_bytes += w.byte_len();
                 LmHeadWeight::Owned(w)
-            } else if format == MetalWeightFormat::Q4 && hidden.is_multiple_of(Q4_BLOCK_SIZE) {
+            } else if format == MetalWeightFormat::Q4G64 && hidden.is_multiple_of(Q4_G64_BLOCK_SIZE)
+            {
+                let w = load_linear(
+                    device,
+                    &ckpt,
+                    "model.embed_tokens.weight",
+                    vocab,
+                    hidden,
+                    MetalWeightFormat::Q4G64,
+                )?;
+                weight_bytes += w.byte_len();
+                LmHeadWeight::Owned(w)
+            } else if matches!(format, MetalWeightFormat::Q4 | MetalWeightFormat::Q4G64)
+                && hidden.is_multiple_of(Q4_BLOCK_SIZE)
+            {
                 let w = load_linear(
                     device,
                     &ckpt,
@@ -927,5 +1097,34 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_err < 0.12, "BF16->Q4 max_err too high: {max_err}");
+
+        assert_eq!(
+            "q4-g64".parse::<MetalWeightFormat>().unwrap(),
+            MetalWeightFormat::Q4G64
+        );
+        assert_eq!(
+            "q4_g64".parse::<MetalWeightFormat>().unwrap(),
+            MetalWeightFormat::Q4G64
+        );
+        assert_eq!(MetalWeightFormat::Q4G64.label(), "q4-g64");
+
+        let (qs, sb) = quantize_raw_tensor_to_q4_g64(Dtype::BF16, &bf16_bytes, 1, 64, "w").unwrap();
+        assert_eq!(qs.len(), 8);
+        assert_eq!(sb.len(), 1);
+        let blk = Q4G64Block {
+            scale_bits: sb[0].scale_bits,
+            bias_bits: sb[0].bias_bits,
+            qs: qs.try_into().unwrap(),
+        };
+        let deq64 = blk.dequantize();
+        let max_err64 = vals
+            .iter()
+            .zip(&deq64)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err64 < 0.10,
+            "BF16->Q4G64 max_err too high: {max_err64}"
+        );
     }
 }

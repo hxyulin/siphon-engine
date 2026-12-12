@@ -31,6 +31,13 @@ pub const Q4_BLOCK_SIZE: usize = 32;
 /// Byte size of one encoded [`Q4Block`] (`2 B` FP16 scale + `16 B` packed 4-bit nibbles = `18 B`).
 pub const Q4_BLOCK_BYTES: usize = 18;
 
+/// Group size for MLX-compatible affine 4-bit quantized weights (`Q4G64`).
+pub const Q4_G64_BLOCK_SIZE: usize = 64;
+
+/// Byte size of one encoded [`Q4G64Block`] (`4 B` FP16 scale+bias + `32 B` nibbles = `36 B`,
+/// `4.5 bits/weight`).
+pub const Q4_G64_BLOCK_BYTES: usize = 36;
+
 /// Hardware capabilities queried from the active Apple Silicon / macOS Metal GPU.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetalDeviceInfo {
@@ -127,6 +134,151 @@ pub fn quantize_q4_matrix(
         }
     }
     blocks
+}
+
+/// Packed FP16 `(scale, bias)` metadata pair for one 64-weight affine `Q4G64` group (`4 B`,
+/// matches Metal `half2`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Q4G64ScaleBias {
+    /// IEEE 754 `f16` scale factor bits.
+    pub scale_bits: u16,
+    /// IEEE 754 `f16` additive bias (group minimum) bits.
+    pub bias_bits: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<Q4G64ScaleBias>() == 4);
+const _: () = assert!(std::mem::align_of::<Q4G64ScaleBias>() == 2);
+
+/// 64-element MLX-compatible affine 4-bit weight block (`w = q * scale + bias`, `q in [0, 15]`,
+/// `36 bytes / 64 weights = 4.5 bits/weight`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Q4G64Block {
+    /// IEEE 754 `f16` group scale factor bits.
+    pub scale_bits: u16,
+    /// IEEE 754 `f16` group bias/min bits.
+    pub bias_bits: u16,
+    /// 64 unsigned 4-bit nibbles packed LSB-first into eight `u32` words (8 weights per word).
+    pub qs: [u32; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<Q4G64Block>() == Q4_G64_BLOCK_BYTES);
+const _: () = assert!(std::mem::align_of::<Q4G64Block>() == 4);
+
+impl Q4G64Block {
+    /// Quantizes 64 `f32` weights into a single affine `Q4G64Block` (`w = q * scale + bias`).
+    #[must_use]
+    pub fn quantize(values: &[f32; Q4_G64_BLOCK_SIZE]) -> Self {
+        let mut vmin = f32::INFINITY;
+        let mut vmax = f32::NEG_INFINITY;
+        for &v in values {
+            vmin = vmin.min(v);
+            vmax = vmax.max(v);
+        }
+        let bias_f16 = f16::from_f32(vmin);
+        let bias_f32 = bias_f16.to_f32();
+        let range = (vmax - bias_f32).max(0.0);
+        let scale_f16 = f16::from_f32(if range > 0.0 { range / 15.0 } else { 0.0 });
+        let scale_f32 = scale_f16.to_f32();
+        let inv_scale = if scale_f32 > 0.0 {
+            1.0 / scale_f32
+        } else {
+            0.0
+        };
+
+        let mut qs = [0u32; 8];
+        for (w_idx, word) in qs.iter_mut().enumerate() {
+            let mut packed = 0u32;
+            for j in 0..8 {
+                let v = values[w_idx * 8 + j];
+                let q_i32 = ((v - bias_f32) * inv_scale).round().clamp(0.0, 15.0) as i32;
+                let q = u32::try_from(q_i32).unwrap_or(0);
+                packed |= (q & 0x0F) << (j * 4);
+            }
+            *word = packed;
+        }
+
+        Self {
+            scale_bits: scale_f16.to_bits(),
+            bias_bits: bias_f16.to_bits(),
+            qs,
+        }
+    }
+
+    /// Dequantizes this affine block back into 64 `f32` values.
+    #[must_use]
+    pub fn dequantize(&self) -> [f32; Q4_G64_BLOCK_SIZE] {
+        let scale = f16::from_bits(self.scale_bits).to_f32();
+        let bias = f16::from_bits(self.bias_bits).to_f32();
+        let mut out = [0.0_f32; Q4_G64_BLOCK_SIZE];
+        for (w_idx, &word) in self.qs.iter().enumerate() {
+            for j in 0..8 {
+                let q = ((word >> (j * 4)) & 0x0F) as f32;
+                out[w_idx * 8 + j] = q * scale + bias;
+            }
+        }
+        out
+    }
+
+    /// Returns the packed `(scale, bias)` pair for SOA GPU storage.
+    #[must_use]
+    pub const fn scale_bias(&self) -> Q4G64ScaleBias {
+        Q4G64ScaleBias {
+            scale_bits: self.scale_bits,
+            bias_bits: self.bias_bits,
+        }
+    }
+}
+
+/// Split-array (SOA) `Q4G64` matrix ready for 128-byte coalesced `uint2`/`uint4` Metal loads.
+#[derive(Debug, Clone)]
+pub struct Q4G64Matrix {
+    /// Packed 4-bit nibbles `[out_features, in_features / 8]` (`u32`, 8 weights/word).
+    pub qs: Vec<u32>,
+    /// Packed FP16 `(scale, bias)` metadata `[out_features, in_features / 64]`.
+    pub scales_biases: Vec<Q4G64ScaleBias>,
+    /// Number of output rows.
+    pub out_features: usize,
+    /// Number of input columns (divisible by 64).
+    pub in_features: usize,
+}
+
+/// Quantizes a row-major `f32` matrix `[out_features, in_features]` into a split-array
+/// [`Q4G64Matrix`].
+#[must_use]
+pub fn quantize_q4_g64_matrix(
+    weights: &[f32],
+    out_features: usize,
+    in_features: usize,
+) -> Q4G64Matrix {
+    assert_eq!(weights.len(), out_features * in_features);
+    assert!(
+        in_features.is_multiple_of(Q4_G64_BLOCK_SIZE),
+        "in_features ({in_features}) must be divisible by {Q4_G64_BLOCK_SIZE}"
+    );
+    let groups_per_row = in_features / Q4_G64_BLOCK_SIZE;
+    let total_groups = out_features * groups_per_row;
+    let mut qs = Vec::with_capacity(total_groups * 8);
+    let mut scales_biases = Vec::with_capacity(total_groups);
+    for row in 0..out_features {
+        let src_row = &weights[row * in_features..(row + 1) * in_features];
+        for g in 0..groups_per_row {
+            let arr: &[f32; Q4_G64_BLOCK_SIZE] = src_row
+                [g * Q4_G64_BLOCK_SIZE..(g + 1) * Q4_G64_BLOCK_SIZE]
+                .try_into()
+                .expect("chunk len 64");
+            let blk = Q4G64Block::quantize(arr);
+            qs.extend_from_slice(&blk.qs);
+            scales_biases.push(blk.scale_bias());
+        }
+    }
+    Q4G64Matrix {
+        qs,
+        scales_biases,
+        out_features,
+        in_features,
+    }
 }
 
 /// Summary timing metrics returned by direct Metal GEMV microbenchmarks.
@@ -1459,6 +1611,33 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_err < 0.1, "Q4 roundtrip error too high: {max_err}");
+    }
+
+    #[test]
+    fn q4_g64_block_roundtrip_and_asymmetric_accuracy() {
+        let mut vals = [0.0_f32; Q4_G64_BLOCK_SIZE];
+        for (i, v) in vals.iter_mut().enumerate() {
+            // Deliberately asymmetric range [0.20 .. 1.46] to exercise affine bias+scale.
+            *v = 0.20 + (i as f32) * 0.02;
+        }
+        let blk = Q4G64Block::quantize(&vals);
+        let deq = blk.dequantize();
+        let max_err = vals
+            .iter()
+            .zip(&deq)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        // Step size is 1.26 / 15 = 0.084 -> half-step max error ~0.042.
+        assert!(
+            max_err < 0.05,
+            "Q4G64 affine roundtrip error too high: {max_err}"
+        );
+
+        let mat = quantize_q4_g64_matrix(&vals, 1, Q4_G64_BLOCK_SIZE);
+        assert_eq!(mat.qs.len(), 8);
+        assert_eq!(mat.scales_biases.len(), 1);
+        assert_eq!(mat.scales_biases[0], blk.scale_bias());
+        assert_eq!(mat.qs.as_slice(), &blk.qs);
     }
 
     #[cfg(not(target_os = "macos"))]
