@@ -8,6 +8,7 @@
 //! - C++20 host CPU SIMD (AVX-512, AVX2+FMA, ARM NEON)
 
 pub mod epilogue;
+pub mod ext;
 pub mod lower_cpu;
 pub mod lower_cuda;
 pub mod lower_metal;
@@ -15,16 +16,23 @@ pub mod lower_vulkan;
 pub mod presets;
 pub mod schedule;
 pub mod spec;
+pub mod stdlib;
 
 use serde::{Deserialize, Serialize};
 
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
+pub use ext::{CustomKernelOp, InlineTarget};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
 pub use schedule::{
     CUDA_MAX_SMEM_BYTES, LoadPolicy, METAL_MAX_SMEM_BYTES, MmaInst, OccupancyContract, PdlPolicy,
     PdlTrigger, ReduceScope, TargetArch, TileSchedule, VULKAN_MAX_SMEM_BYTES,
 };
 pub use spec::{ArgRole, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding};
+pub use stdlib::{
+    KernelStdlib, STDLIB_CUSTOM_NAMES, STDLIB_PATH_ENV, StdlibEntry, StdlibOrigin,
+    all_stdlib_custom_kernels, stdlib_flash_decode_splitkv, stdlib_q4_g64_affine_gemv,
+    stdlib_qwen4_experts_down_combine_nvfp4_decode,
+};
 
 /// Emitted backend source artifact and launch metadata returned by all DSL lowerers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,5 +490,196 @@ mod tests {
         assert!(!legacy_json.contains("grouped_experts"));
         let parsed = KernelProgram::from_json(&legacy_json).expect("deserialize legacy swiglu");
         assert_eq!(parsed, presets::qwen4_nvfp4_gate_up_swiglu());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies all 3 stdlib custom kernels, PDL __restrict__ stripping, and min_sm checks."
+    )]
+    fn custom_kernel_op_emits_across_all_backends_and_enforces_pdl_and_min_sm() {
+        use std::collections::BTreeMap;
+
+        // 1. Verify all 3 self-hosted stdlib CustomKernelOp programs emit across all 7 TargetArchs.
+        let stdlib = KernelStdlib::with_builtins();
+        assert_eq!(stdlib.len(), 12);
+        for name in STDLIB_CUSTOM_NAMES {
+            let entry = stdlib.entry(name).expect("stdlib custom kernel exists");
+            assert_eq!(entry.origin, StdlibOrigin::StdlibCustom);
+            for arch in TargetArch::ALL {
+                let adapted = entry.program.adapted_for(arch);
+                let emitted = adapted.emit(arch).unwrap_or_else(|e| {
+                    panic!("stdlib custom kernel {name} failed on {arch}: {e:#}")
+                });
+                assert_ne!(emitted.source, "");
+                assert_eq!(emitted.arch, arch);
+                assert!(emitted.pdl_safe);
+            }
+        }
+
+        // 2. Verify PDL safety on stdlib_qwen4_experts_down_combine_nvfp4_decode:
+        //    exact ABI symbol name, NO __restrict__ on ActivationIn/Metadata, 40-load preload before pdl_wait().
+        let dc = stdlib_qwen4_experts_down_combine_nvfp4_decode();
+        let dc_sm120 = dc
+            .emit(TargetArch::CudaSm120a)
+            .expect("down_combine emits on sm_120a");
+        assert_eq!(
+            dc_sm120.entry_symbol,
+            "qwen4_experts_down_combine_nvfp4_decode"
+        );
+        let sig_start = dc_sm120
+            .source
+            .find("void qwen4_experts_down_combine_nvfp4_decode(")
+            .expect("exact drop-in signature");
+        let sig_rest = &dc_sm120.source[sig_start..];
+        let sig_end = sig_rest.find(") {").expect("signature end");
+        let params = &sig_rest[..sig_end];
+        for forbidden in [
+            "__restrict__ mid",
+            "__restrict__ topk_ids",
+            "__restrict__ topk_weights",
+            "__restrict__ shared_out",
+            "__restrict__ shared_gate",
+        ] {
+            assert!(
+                !params.contains(forbidden),
+                "PDL violation: found `{forbidden}` in:\n{params}"
+            );
+        }
+        for required in [
+            "const uint8_t* __restrict__ down_w",
+            "const uint8_t* __restrict__ down_s",
+            "const float* __restrict__ down_s2",
+        ] {
+            assert!(
+                params.contains(required),
+                "missing expected read-only restrict param `{required}` in:\n{params}"
+            );
+        }
+        assert!(!dc_sm120.source.contains("ld.global.nc"));
+        let body = &sig_rest[sig_end..];
+        let preload_pos = body.find("load_weight_u2_evict").expect("weight preload");
+        let wait_pos = body.find("siphon_dsl::pdl_wait();").expect("pdl_wait");
+        let mid_pos = body.find("dot16_e2m1_bf16(mp,").expect("mid consumer");
+        assert!(preload_pos < wait_pos && wait_pos < mid_pos);
+
+        // 3. Verify min_sm = 120 custom PTX kernel is rejected on sm_89 and accepted on sm_120a,
+        //    and auto-wraps pdl_wait() + strips __restrict__ on ActivationIn!
+        let mut sm120_only_targets = BTreeMap::new();
+        sm120_only_targets.insert(
+            "cuda".to_owned(),
+            InlineTarget::CudaPtx {
+                min_sm: 120,
+                includes: Vec::new(),
+                helper_code: String::new(),
+                body_code: "    out[threadIdx.x] = act_in[threadIdx.x] * weight[threadIdx.x];"
+                    .to_owned(),
+                uses_pdl: true,
+            },
+        );
+        let custom_sm120 = KernelProgram {
+            name: "custom_tcgen05_probe".to_owned(),
+            body: KernelBody::Custom(CustomKernelOp {
+                op_name: "custom_tcgen05_probe".to_owned(),
+                args: vec![
+                    KernelArgSpec {
+                        name: "weight".to_owned(),
+                        role: ArgRole::ReadOnlyWeight,
+                        encoding: QuantEncoding::F32,
+                        layout: MemLayout::RowMajor,
+                        read_only: true,
+                    },
+                    KernelArgSpec {
+                        name: "act_in".to_owned(),
+                        role: ArgRole::ActivationIn,
+                        encoding: QuantEncoding::F32,
+                        layout: MemLayout::RowMajor,
+                        read_only: true,
+                    },
+                    KernelArgSpec {
+                        name: "out".to_owned(),
+                        role: ArgRole::Output,
+                        encoding: QuantEncoding::F32,
+                        layout: MemLayout::RowMajor,
+                        read_only: false,
+                    },
+                ],
+                scalar_params: Vec::new(),
+                grid_expr: [1, 1, 1],
+                smem_bytes: 0,
+                targets: sm120_only_targets,
+                doc: "Blackwell-only custom PTX probe".to_owned(),
+            }),
+            schedule: TileSchedule {
+                block_threads: 32,
+                rows_per_warp: 1,
+                tile_m: 1,
+                tile_n: 32,
+                tile_k: 32,
+                split_k: 1,
+                vec_bytes: 16,
+                unroll: 1,
+                load_policy: LoadPolicy::CachedCa,
+                stages: 1,
+                preload_stages: 0,
+                pdl: PdlPolicy {
+                    enabled: true,
+                    wait_after_preload: false,
+                    trigger: PdlTrigger::AfterStore,
+                },
+                reduce_scope: ReduceScope::Warp,
+                mma: MmaInst::None,
+                occupancy: OccupancyContract::default(),
+            },
+            epilogue: Vec::new(),
+            description: "Blackwell-only min_sm=120 test".to_owned(),
+        };
+        let err = custom_sm120
+            .adapted_for(TargetArch::CudaSm89)
+            .validate(TargetArch::CudaSm89)
+            .expect_err("min_sm=120 must be rejected on sm_89");
+        assert!(err.to_string().contains("min_sm") || err.to_string().contains("SM >= 120"));
+
+        let emitted = custom_sm120
+            .emit(TargetArch::CudaSm120a)
+            .expect("min_sm=120 emits on sm_120a");
+        assert!(emitted.source.contains("const float* __restrict__ weight"));
+        assert!(!emitted.source.contains("__restrict__ act_in"));
+        assert!(emitted.source.contains("siphon_dsl::pdl_wait();"));
+        assert!(emitted.source.contains("siphon_dsl::pdl_trigger();"));
+    }
+
+    #[test]
+    fn kernel_stdlib_json_export_and_reload_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "siphon_dsl_stdlib_roundtrip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let original = KernelStdlib::with_builtins();
+        assert_eq!(original.len(), 12);
+
+        let exported = original
+            .export_json_dir(&dir)
+            .expect("export stdlib JSON dir");
+        assert_eq!(exported, 12);
+
+        let mut reloaded = KernelStdlib::new();
+        let loaded = reloaded.load_dir(&dir).expect("load stdlib JSON dir");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded, 12);
+        assert_eq!(reloaded.names(), original.names());
+
+        for name in original.names() {
+            assert_eq!(
+                original.get(name),
+                reloaded.get(name),
+                "JSON round-trip mismatch for stdlib kernel {name}"
+            );
+            assert_eq!(
+                reloaded.entry(name).expect("entry").origin,
+                StdlibOrigin::ExternalJson
+            );
+        }
     }
 }

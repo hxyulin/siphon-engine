@@ -283,9 +283,9 @@ impl TileSchedule {
     #[must_use]
     pub fn estimate_smem_bytes(&self, body: &KernelBody) -> usize {
         let warps = (self.block_threads as usize).div_ceil(32);
-        let estimated = match *body {
+        let estimated = match body {
             KernelBody::QuantGemv { k, act_enc, .. } => {
-                let x_bytes = act_enc.payload_row_bytes(k);
+                let x_bytes = act_enc.payload_row_bytes(*k);
                 let reduce_bytes = if matches!(
                     self.reduce_scope,
                     ReduceScope::Block | ReduceScope::Cluster { .. }
@@ -307,8 +307,8 @@ impl TileSchedule {
                 let tk = self.tile_k as usize;
                 let a_tile = tm * act_enc.payload_row_bytes(tk);
                 let b_tile = tn * weight_enc.payload_row_bytes(tk);
-                let scale_tile = if act_enc == QuantEncoding::Nvfp4
-                    || weight_enc == QuantEncoding::Nvfp4
+                let scale_tile = if *act_enc == QuantEncoding::Nvfp4
+                    || *weight_enc == QuantEncoding::Nvfp4
                     || self.mma == MmaInst::CudaMxf4Nvf4Sm120
                 {
                     (tm + tn) * tk.div_ceil(16)
@@ -327,12 +327,13 @@ impl TileSchedule {
                 if grouped_experts.is_some() {
                     0
                 } else {
-                    act_enc.payload_row_bytes(hidden) + warps * 8
+                    act_enc.payload_row_bytes(*hidden) + warps * 8
                 }
             }
             KernelBody::MoeCombine { .. } => warps * (self.rows_per_warp as usize) * 4 + 256,
-            KernelBody::AttentionDecode { head_dim, .. } => head_dim * 4 + warps * 8,
-            KernelBody::RecurrentGdnStep { head_dim, .. } => head_dim * 4 * 2 + warps * 4,
+            KernelBody::AttentionDecode { head_dim, .. } => *head_dim * 4 + warps * 8,
+            KernelBody::RecurrentGdnStep { head_dim, .. } => *head_dim * 4 * 2 + warps * 4,
+            KernelBody::Custom(custom) => custom.smem_bytes,
         };
         estimated.max(self.occupancy.max_dynamic_smem)
     }
@@ -343,7 +344,7 @@ impl TileSchedule {
         reason = "Checks all per-architecture hardware invariants in one cohesive match."
     )]
     pub fn validate(&self, body: &KernelBody, arch: TargetArch) -> anyhow::Result<()> {
-        validate_body(body)?;
+        validate_body(body, arch)?;
 
         ensure!(
             self.block_threads > 0 && self.block_threads <= 1024,
@@ -647,29 +648,32 @@ impl TileSchedule {
     }
 }
 
-fn validate_body(body: &KernelBody) -> anyhow::Result<()> {
-    match *body {
+fn validate_body(body: &KernelBody, arch: TargetArch) -> anyhow::Result<()> {
+    match body {
         KernelBody::QuantGemv {
             m,
             k,
             grouped_experts,
             ..
         } => {
-            ensure!(m > 0 && k > 0, "QuantGemv m ({m}) and k ({k}) must be > 0");
-            if let Some(e) = grouped_experts {
+            ensure!(
+                *m > 0 && *k > 0,
+                "QuantGemv m ({m}) and k ({k}) must be > 0"
+            );
+            if let Some(e) = *grouped_experts {
                 ensure!(e > 0, "QuantGemv grouped_experts must be > 0");
             }
         }
         KernelBody::TiledGemm { m, n, k, .. } => {
             ensure!(
-                m > 0 && n > 0 && k > 0,
+                *m > 0 && *n > 0 && *k > 0,
                 "TiledGemm dimensions ({m}, {n}, {k}) must be > 0"
             );
         }
         KernelBody::RmsNorm { hidden, eps, .. } => {
-            ensure!(hidden > 0, "RmsNorm hidden ({hidden}) must be > 0");
+            ensure!(*hidden > 0, "RmsNorm hidden ({hidden}) must be > 0");
             ensure!(
-                eps.is_finite() && eps > 0.0,
+                eps.is_finite() && *eps > 0.0,
                 "RmsNorm eps ({eps}) must be finite and > 0"
             );
         }
@@ -680,16 +684,16 @@ fn validate_body(body: &KernelBody) -> anyhow::Result<()> {
             ..
         } => {
             ensure!(
-                hidden > 0 && intermediate > 0,
+                *hidden > 0 && *intermediate > 0,
                 "SwiGluFused hidden ({hidden}) and intermediate ({intermediate}) must be > 0"
             );
-            if let Some(e) = grouped_experts {
+            if let Some(e) = *grouped_experts {
                 ensure!(e > 0, "SwiGluFused grouped_experts must be > 0");
             }
         }
         KernelBody::MoeCombine { hidden, top_k, .. } => {
             ensure!(
-                hidden > 0 && top_k > 0,
+                *hidden > 0 && *top_k > 0,
                 "MoeCombine hidden ({hidden}) and top_k ({top_k}) must be > 0"
             );
         }
@@ -700,12 +704,12 @@ fn validate_body(body: &KernelBody) -> anyhow::Result<()> {
             split_kv,
             ..
         } => {
-            ensure!(head_dim > 0, "AttentionDecode head_dim must be > 0");
+            ensure!(*head_dim > 0, "AttentionDecode head_dim must be > 0");
             ensure!(
-                num_q_heads > 0 && num_kv_heads > 0 && num_q_heads % num_kv_heads == 0,
+                *num_q_heads > 0 && *num_kv_heads > 0 && num_q_heads % num_kv_heads == 0,
                 "AttentionDecode num_q_heads ({num_q_heads}) must be a positive multiple of num_kv_heads ({num_kv_heads})"
             );
-            ensure!(split_kv > 0, "AttentionDecode split_kv must be > 0");
+            ensure!(*split_kv > 0, "AttentionDecode split_kv must be > 0");
         }
         KernelBody::RecurrentGdnStep {
             head_dim,
@@ -713,9 +717,12 @@ fn validate_body(body: &KernelBody) -> anyhow::Result<()> {
             ..
         } => {
             ensure!(
-                head_dim > 0 && num_heads > 0,
+                *head_dim > 0 && *num_heads > 0,
                 "RecurrentGdnStep head_dim ({head_dim}) and num_heads ({num_heads}) must be > 0"
             );
+        }
+        KernelBody::Custom(custom) => {
+            custom.validate_for_arch(arch)?;
         }
     }
     Ok(())

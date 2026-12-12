@@ -18,6 +18,7 @@ pub mod ir;
 pub mod lowering;
 pub mod models;
 pub mod planner;
+pub mod stdlib;
 
 pub use exec::{GraphBackend, GraphInputs, GraphOutputs, ReferenceCpuBackend, TensorData};
 pub use ir::{
@@ -30,6 +31,12 @@ pub use models::{
     build_transformer_graph,
 };
 pub use planner::{ActivationArena, BufferAllocation, MemoryPlan, align_up, plan_memory};
+pub use stdlib::{
+    BlockConfig, GdnBlockSpec, GqaBlockSpec, GraphBlock, GraphStdlib, LayerAttention,
+    LayerBlockSpec, LayerFfn, MlpBlockSpec, MoeBlockSpec, QsaBlockSpec, build_hybrid_decoder_stack,
+    embed_tokens, gdn_recurrent_block, geglu_mlp_block, gqa_attention_block, lm_head_and_sample,
+    lm_head_block, moe_layer_block, qsa_sparse_attn_block, rms_norm_block, swiglu_mlp_block,
+};
 
 #[cfg(test)]
 mod tests {
@@ -739,5 +746,198 @@ mod tests {
             out_a.tensors[&g.outputs[1]].as_u32().unwrap(),
             out_b.tensors[&opt.graph.outputs[1]].as_u32().unwrap()
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Builds a custom 3-layer hybrid architecture, optimizes, plans, and runs ReferenceCpuBackend parity."
+    )]
+    fn graph_stdlib_composes_custom_hybrid_architecture_and_passes_fused_cpu_parity() {
+        // Brand-new hybrid architecture built in < 35 LOC using GraphStdlib:
+        // - Layer 0: sliding-window GQA (qk_norm=true, window=2) + dense SwiGLU prelude
+        // - Layer 1: global GQA (qk_norm=true) + GeGLU MLP
+        // - Layer 2: global GQA + 4-expert top-2 MoE with dense SwiGLU shared expert
+        let (vocab, hidden) = (32, 16);
+        let layers: Vec<LayerBlockSpec> = (0..3)
+            .map(|l| LayerBlockSpec {
+                layer: l,
+                attention: LayerAttention::Gqa(GqaBlockSpec {
+                    hidden,
+                    num_q_heads: 4,
+                    num_kv_heads: 2,
+                    head_dim: 4,
+                    qk_norm: true,
+                    rope_theta: 10_000.0,
+                    sliding_window: (l == 0).then_some(2),
+                    weight_dtype: DType::F32,
+                    kv_dtype: DType::F32,
+                    prefix: format!("model.layers.{l}.self_attn"),
+                    layer: Some(l),
+                }),
+                ffn: match l {
+                    0 => LayerFfn::SwiGlu(MlpBlockSpec {
+                        hidden,
+                        intermediate: 24,
+                        weight_dtype: DType::F32,
+                        prefix: format!("model.layers.{l}.mlp"),
+                        layer: Some(l),
+                    }),
+                    1 => LayerFfn::GeGlu(MlpBlockSpec {
+                        hidden,
+                        intermediate: 24,
+                        weight_dtype: DType::F32,
+                        prefix: format!("model.layers.{l}.mlp"),
+                        layer: Some(l),
+                    }),
+                    _ => LayerFfn::Moe(MoeBlockSpec {
+                        hidden,
+                        intermediate: 12,
+                        num_experts: 4,
+                        top_k: 2,
+                        shared_intermediate: Some(12),
+                        weight_dtype: DType::F32,
+                        target: ExecTarget::Auto,
+                        prefix: format!("model.layers.{l}.mlp"),
+                        layer: Some(l),
+                    }),
+                },
+                rms_norm_eps: None,
+                one_plus_weight: None,
+            })
+            .collect();
+
+        let mut cfg = BlockConfig::f32_reference(vocab, hidden);
+        cfg.tie_word_embeddings = true;
+        cfg.include_sample = true;
+        let mut unfused = ModelGraph::new("hybrid_deepseek_gemma_demo");
+        build_hybrid_decoder_stack(&mut unfused, &layers, &cfg).expect("build hybrid stack");
+
+        let opt = optimize_graph(&unfused, &BackendCaps::cuda_sm120());
+        assert!(
+            opt.fused_count >= 5,
+            "expected >= 5 fusions across hybrid stack, got {}",
+            opt.fused_count
+        );
+        let fused = &opt.graph;
+        assert!(fused.op_counts().contains_key("FusedGateUpSilu"));
+        assert!(fused.op_counts().contains_key("FusedAddRmsNorm"));
+        assert!(fused.op_counts().contains_key("FusedLinearAdd"));
+
+        let (batch, seq_len) = (2, 4);
+        let plan_a = plan_memory(&unfused, batch, seq_len, DEFAULT_BUFFER_ALIGN).unwrap();
+        let plan_b = plan_memory(fused, batch, seq_len, DEFAULT_BUFFER_ALIGN).unwrap();
+        assert!(plan_b.reuse_ratio > 2.0);
+
+        let weights = deterministic_weights(&unfused);
+        let tokens = vec![1u32, 4, 9, 15, 2, 7, 11, 20];
+        let mut in_a = GraphInputs {
+            batch,
+            seq_len,
+            tensors: HashMap::new(),
+            weights: weights.clone(),
+        };
+        in_a.tensors
+            .insert(unfused.inputs[0], TensorData::U32(tokens.clone()));
+        let mut in_b = GraphInputs {
+            batch,
+            seq_len,
+            tensors: HashMap::new(),
+            weights,
+        };
+        in_b.tensors
+            .insert(fused.inputs[0], TensorData::U32(tokens));
+
+        let mut backend = ReferenceCpuBackend::new();
+        let out_a = backend.execute(&unfused, &plan_a, &in_a).unwrap();
+        let out_b = backend.execute(fused, &plan_b, &in_b).unwrap();
+
+        let la = out_a.tensors[&unfused.outputs[0]].as_f32().unwrap();
+        let lb = out_b.tensors[&fused.outputs[0]].as_f32().unwrap();
+        let max_diff = la
+            .iter()
+            .zip(lb)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "hybrid stdlib unfused vs fused diverged: max_diff={max_diff}"
+        );
+        assert_eq!(
+            out_a.tensors[&unfused.outputs[1]].as_u32().unwrap(),
+            out_b.tensors[&fused.outputs[1]].as_u32().unwrap()
+        );
+    }
+
+    #[test]
+    fn graph_stdlib_gdn_and_qsa_blocks_build_and_plan_cleanly() {
+        let mut g = ModelGraph::new("hybrid_gdn_qsa_demo");
+        let layers = vec![
+            LayerBlockSpec {
+                layer: 0,
+                attention: LayerAttention::Gdn(GdnBlockSpec {
+                    hidden: 64,
+                    num_key_heads: 4,
+                    num_value_heads: 8,
+                    key_head_dim: 16,
+                    value_head_dim: 16,
+                    conv_kernel_size: 4,
+                    weight_dtype: DType::Bf16,
+                    state_dtype: DType::F16,
+                    prefix: "model.layers.0.linear_attn".to_owned(),
+                    layer: Some(0),
+                }),
+                ffn: LayerFfn::SwiGlu(MlpBlockSpec {
+                    hidden: 64,
+                    intermediate: 128,
+                    weight_dtype: DType::Bf16,
+                    prefix: "model.layers.0.mlp".to_owned(),
+                    layer: Some(0),
+                }),
+                rms_norm_eps: None,
+                one_plus_weight: Some(true),
+            },
+            LayerBlockSpec {
+                layer: 1,
+                attention: LayerAttention::Qsa(QsaBlockSpec {
+                    hidden: 64,
+                    num_q_heads: 4,
+                    num_kv_heads: 2,
+                    head_dim: 16,
+                    topk: 64,
+                    compress_ratio: 4,
+                    rope_theta: 1_000_000.0,
+                    partial_rotary_dim: Some(8),
+                    weight_dtype: DType::Bf16,
+                    kv_dtype: DType::Fp8E4m3,
+                    prefix: "model.layers.1.self_attn".to_owned(),
+                    layer: Some(1),
+                }),
+                ffn: LayerFfn::Moe(MoeBlockSpec {
+                    hidden: 64,
+                    intermediate: 32,
+                    num_experts: 8,
+                    top_k: 2,
+                    shared_intermediate: Some(32),
+                    weight_dtype: DType::Nvfp4,
+                    target: ExecTarget::Auto,
+                    prefix: "model.layers.1.mlp".to_owned(),
+                    layer: Some(1),
+                }),
+                rms_norm_eps: None,
+                one_plus_weight: Some(true),
+            },
+        ];
+        let cfg = BlockConfig::new(256, 64);
+        build_hybrid_decoder_stack(&mut g, &layers, &cfg).expect("build GDN+QSA hybrid");
+        assert_eq!(g.op_counts().get("GdnRecurrent"), Some(&1));
+        assert_eq!(g.op_counts().get("Qsa"), Some(&1));
+        assert_eq!(g.op_counts().get("MoeExpertFfn"), Some(&1));
+
+        let opt = optimize_graph(&g, &BackendCaps::cuda_sm120());
+        let plan = plan_memory(&opt.graph, 1, 1, DEFAULT_BUFFER_ALIGN).unwrap();
+        assert!(plan.state_bytes > 0);
+        assert!(plan.kv_cache_bytes > 0);
+        assert!(plan.reuse_ratio > 1.5);
     }
 }

@@ -8,8 +8,9 @@ use std::fmt::Write as _;
 use crate::dsl::{
     EmittedKernelSource,
     epilogue::{EpilogueContext, EpilogueRequirements, emit_cpu_epilogue},
+    ext::{CustomKernelOp, InlineTarget},
     schedule::TargetArch,
-    spec::{KernelBody, KernelProgram, QuantEncoding},
+    spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
 };
 
 /// Lowers `program` into C++20 SIMD source for `arch` (`CpuAvx512`, `CpuAvx2`, or `CpuNeon`).
@@ -19,7 +20,12 @@ use crate::dsl::{
 )]
 pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<EmittedKernelSource> {
     let req = EpilogueRequirements::analyze(&program.epilogue);
-    let entry_symbol = sanitize_ident(&program.name);
+    let entry_symbol = match &program.body {
+        KernelBody::Custom(custom) if !custom.op_name.trim().is_empty() => {
+            sanitize_ident(&custom.op_name)
+        }
+        _ => sanitize_ident(&program.name),
+    };
 
     let mut src = String::with_capacity(6144);
     emit_header(&mut src, program, arch);
@@ -146,6 +152,9 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             arch,
             req,
         ),
+        KernelBody::Custom(custom) => {
+            emit_custom_cpu(&mut src, &entry_symbol, custom, program, arch, req)?
+        }
     };
 
     let compile_flags = match arch {
@@ -436,7 +445,7 @@ fn emit_quant_gemv(
                  }}"
             );
         }
-        QuantEncoding::Int4G32 => {
+        QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
             let _ = writeln!(
                 out,
                 "        const uint8_t* wr = w + static_cast<size_t>(row) * static_cast<size_t>(K / 2);\n\
@@ -460,7 +469,7 @@ fn emit_quant_gemv(
                  for (int c = 0; c < K; ++c) w_row_f32[c] = bf16_to_f32(wr[c]);"
             );
         }
-        QuantEncoding::F32 => {
+        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 => {
             let _ = writeln!(
                 out,
                 "        const float* wr = w + static_cast<size_t>(row) * static_cast<size_t>(K);\n\
@@ -988,4 +997,115 @@ fn emit_recurrent_gdn(
     out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
     let _ = writeln!(out, "        }}\n    }}\n}}");
     [1, 1, 1]
+}
+
+fn emit_custom_cpu(
+    out: &mut String,
+    sym: &str,
+    custom: &CustomKernelOp,
+    program: &KernelProgram,
+    arch: TargetArch,
+    req: EpilogueRequirements,
+) -> anyhow::Result<[u32; 3]> {
+    let Some(InlineTarget::CpuSimd {
+        target_attr: attr_override,
+        includes,
+        helper_code,
+        body_code,
+    }) = custom.resolve_target(arch)
+    else {
+        anyhow::bail!(
+            "CustomKernelOp {} missing CpuSimd target for {arch}",
+            custom.op_name
+        );
+    };
+
+    for inc in includes {
+        let trimmed = inc.trim();
+        if trimmed.starts_with('<') || trimmed.starts_with('"') {
+            let _ = writeln!(out, "#include {trimmed}");
+        } else {
+            let _ = writeln!(out, "#include \"{trimmed}\"");
+        }
+    }
+
+    if !custom.doc.is_empty() {
+        let _ = writeln!(out, "\n// CustomKernelOp: {}", custom.op_name);
+        for line in custom.doc.lines() {
+            let _ = writeln!(out, "// {line}");
+        }
+    }
+
+    if !helper_code.trim().is_empty() {
+        let _ = writeln!(out, "\n{helper_code}");
+    }
+
+    let attr_str = match attr_override {
+        Some(spec) if !spec.trim().is_empty() => {
+            if spec.trim().starts_with("__attribute__") {
+                format!("{spec} ")
+            } else {
+                format!("__attribute__((target(\"{spec}\"))) ")
+            }
+        }
+        _ => target_attr(arch).to_owned(),
+    };
+
+    let mut params: Vec<String> = custom
+        .args
+        .iter()
+        .map(|arg| {
+            let cv = if arg.read_only { "const " } else { "" };
+            let ty = arg.encoding.cpp_storage_type();
+            format!("{cv}{ty}* {}", arg.name)
+        })
+        .collect();
+    for (ty, name) in &custom.scalar_params {
+        params.push(format!("{ty} {name}"));
+    }
+
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" {attr_str}void {sym}(\n    {}\n) {{",
+        params.join(",\n    ")
+    );
+
+    let default_out_enc = req
+        .quantize_out
+        .or_else(|| {
+            custom
+                .args
+                .iter()
+                .find(|a| a.role == ArgRole::Output)
+                .map(|a| a.encoding)
+        })
+        .unwrap_or(QuantEncoding::F32);
+    let out_buf_name = custom
+        .args
+        .iter()
+        .find(|a| a.role == ArgRole::Output)
+        .map_or("out", |a| a.name.as_str());
+
+    if body_code.contains("// @EPILOGUE") && !program.epilogue.is_empty() {
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "gate_val",
+            outer_scale: "outer_scale",
+            residual_expr: "residual_val",
+            bias_expr: "bias_val",
+            scatter_weight: "scatter_weight",
+            out_buf: out_buf_name,
+            out_scale_buf: "out_scales",
+            out_idx: "out_idx",
+            default_out_enc,
+            indent: "    ",
+        };
+        let epilogue_code = emit_cpu_epilogue(&program.epilogue, &epilogue_ctx);
+        let spliced = body_code.replace("// @EPILOGUE", epilogue_code.trim_end());
+        let _ = writeln!(out, "{spliced}");
+    } else {
+        let _ = writeln!(out, "{body_code}");
+    }
+    let _ = writeln!(out, "}}");
+    Ok([1, 1, 1])
 }

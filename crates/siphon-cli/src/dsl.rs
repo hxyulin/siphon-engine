@@ -1,4 +1,5 @@
-//! `siphon dsl` CLI subcommand for listing, validating, and emitting Tile-Schedule DSL kernels.
+//! `siphon dsl` CLI subcommand for listing, validating, exporting, and emitting
+//! Tile-Schedule DSL kernels from the self-hosted [`KernelStdlib`] or user JSON files.
 
 use std::{
     fs,
@@ -7,21 +8,32 @@ use std::{
 
 use anyhow::{Context as _, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint, value_parser};
-use siphon::dsl::{KernelProgram, TargetArch, all_presets, preset_by_name};
+use siphon::dsl::{KernelProgram, KernelStdlib, TargetArch};
+
+fn stdlib_arg() -> Arg {
+    Arg::new("stdlib")
+        .long("stdlib")
+        .value_name("DIR")
+        .value_hint(ValueHint::DirPath)
+        .value_parser(value_parser!(PathBuf))
+        .help("Load additional KernelProgram *.json specs from DIR (also honors SIPHON_DSL_STDLIB_PATH)")
+}
 
 pub(crate) fn command() -> Command {
     Command::new("dsl")
-        .about("List, validate, and lower Tile-Schedule Kernel DSL programs")
+        .about("List, validate, export, and lower Tile-Schedule Kernel DSL programs")
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommands([
-            Command::new("list").about("List built-in kernel presets and supported target architectures"),
+            Command::new("list")
+                .about("List registered KernelStdlib programs and supported target architectures")
+                .arg(stdlib_arg()),
             Command::new("emit")
-                .about("Lower a preset or JSON KernelProgram to backend source code")
+                .about("Lower a stdlib kernel or JSON KernelProgram to backend source code")
                 .arg(
                     Arg::new("spec")
-                        .value_name("PRESET_OR_JSON")
-                        .help("Built-in preset name or path to a KernelProgram JSON file")
+                        .value_name("STDLIB_OR_JSON")
+                        .help("KernelStdlib program name or path to a KernelProgram JSON file")
                         .required(true),
                 )
                 .arg(
@@ -51,15 +63,14 @@ pub(crate) fn command() -> Command {
                         .long("json")
                         .action(ArgAction::SetTrue)
                         .help("Emit full EmittedKernelSource metadata + source as JSON"),
-                ),
+                )
+                .arg(stdlib_arg()),
             Command::new("validate")
-                .about("Validate a KernelProgram JSON specification against target hardware invariants")
+                .about("Validate a stdlib kernel or KernelProgram JSON spec against target hardware invariants")
                 .arg(
-                    Arg::new("json_path")
-                        .value_name("JSON_PATH")
-                        .value_hint(ValueHint::FilePath)
-                        .value_parser(value_parser!(PathBuf))
-                        .help("Path to a KernelProgram JSON file")
+                    Arg::new("spec")
+                        .value_name("STDLIB_OR_JSON")
+                        .help("KernelStdlib program name or path to a KernelProgram JSON file")
                         .required(true),
                 )
                 .arg(
@@ -69,7 +80,20 @@ pub(crate) fn command() -> Command {
                         .value_parser(value_parser!(TargetArch))
                         .help("Target architecture to validate against")
                         .required(true),
-                ),
+                )
+                .arg(stdlib_arg()),
+            Command::new("export-stdlib")
+                .about("Export all registered KernelStdlib programs as human-readable JSON specs")
+                .arg(
+                    Arg::new("out_dir")
+                        .long("out-dir")
+                        .value_name("DIR")
+                        .value_hint(ValueHint::DirPath)
+                        .value_parser(value_parser!(PathBuf))
+                        .help("Destination directory where <name>.json files will be written")
+                        .required(true),
+                )
+                .arg(stdlib_arg()),
         ])
 }
 
@@ -77,9 +101,12 @@ pub(crate) fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     let (sub, mut sub_m) = matches
         .remove_subcommand()
         .expect("a dsl subcommand is required");
+    let stdlib_dir = sub_m.remove_one::<PathBuf>("stdlib");
+    let stdlib = load_stdlib(stdlib_dir.as_deref())?;
+
     match sub.as_str() {
         "list" => {
-            run_list();
+            run_list(&stdlib);
             Ok(())
         }
         "emit" => {
@@ -92,34 +119,53 @@ pub(crate) fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
             let out_path = sub_m.remove_one::<PathBuf>("out");
             let adapt = sub_m.get_flag("adapt");
             let json = sub_m.get_flag("json");
-            run_emit(&spec, arch, out_path.as_deref(), adapt, json)
+            run_emit(&stdlib, &spec, arch, out_path.as_deref(), adapt, json)
         }
         "validate" => {
-            let path = sub_m
-                .remove_one::<PathBuf>("json_path")
-                .expect("json_path is required");
+            let spec = sub_m
+                .remove_one::<String>("spec")
+                .expect("spec is required");
             let arch = sub_m
                 .remove_one::<TargetArch>("arch")
                 .expect("--arch is required");
-            run_validate(&path, arch)
+            run_validate(&stdlib, &spec, arch)
+        }
+        "export-stdlib" => {
+            let out_dir = sub_m
+                .remove_one::<PathBuf>("out_dir")
+                .expect("--out-dir is required");
+            run_export_stdlib(&stdlib, &out_dir)
         }
         other => unreachable!("clap accepted unknown dsl subcommand {other}"),
     }
 }
 
-fn run_list() {
-    println!("Built-in Tile-Schedule DSL presets:");
+fn load_stdlib(extra_dir: Option<&Path>) -> anyhow::Result<KernelStdlib> {
+    let mut stdlib = KernelStdlib::with_env_defaults()?;
+    if let Some(dir) = extra_dir {
+        stdlib.load_dir(dir)?;
+    }
+    Ok(stdlib)
+}
+
+fn run_list(stdlib: &KernelStdlib) {
     println!(
-        "  {:<36} {:<18} {:<10} {:<5}  description",
-        "name", "op", "encoding", "pdl"
+        "Tile-Schedule DSL KernelStdlib ({} programs):",
+        stdlib.len()
     );
-    for p in all_presets() {
+    println!(
+        "  {:<46} {:<18} {:<10} {:<5} {:<8}  description",
+        "name", "op", "encoding", "pdl", "origin"
+    );
+    for entry in stdlib.entries() {
+        let p = &entry.program;
         println!(
-            "  {:<36} {:<18} {:<10} {:<5}  {}",
+            "  {:<46} {:<18} {:<10} {:<5} {:<8}  {}",
             p.name,
             p.body.kind_name(),
             p.body.primary_encoding().short_name(),
             if p.schedule.pdl.enabled { "yes" } else { "no" },
+            entry.origin.as_str(),
             p.description,
         );
     }
@@ -138,9 +184,9 @@ fn run_list() {
     }
 }
 
-fn load_program(spec: &str) -> anyhow::Result<KernelProgram> {
-    if let Some(preset) = preset_by_name(spec) {
-        return Ok(preset);
+fn load_program(stdlib: &KernelStdlib, spec: &str) -> anyhow::Result<KernelProgram> {
+    if let Some(prog) = stdlib.get(spec) {
+        return Ok(prog.clone());
     }
     let path = Path::new(spec);
     if path.is_file() {
@@ -150,18 +196,19 @@ fn load_program(spec: &str) -> anyhow::Result<KernelProgram> {
             .with_context(|| format!("parsing KernelProgram JSON from {}", path.display()));
     }
     bail!(
-        "unknown preset or missing JSON file {spec:?}; run `siphon dsl list` to see built-in presets"
+        "unknown stdlib kernel or missing JSON file {spec:?}; run `siphon dsl list` to see available programs"
     );
 }
 
 fn run_emit(
+    stdlib: &KernelStdlib,
     spec: &str,
     arch: TargetArch,
     out_path: Option<&Path>,
     adapt: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let mut program = load_program(spec)?;
+    let mut program = load_program(stdlib, spec)?;
     if adapt {
         program = program.adapted_for(arch);
     }
@@ -200,11 +247,8 @@ fn run_emit(
     Ok(())
 }
 
-fn run_validate(path: &Path, arch: TargetArch) -> anyhow::Result<()> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("reading KernelProgram JSON from {}", path.display()))?;
-    let program = KernelProgram::from_json(&text)
-        .with_context(|| format!("parsing KernelProgram JSON from {}", path.display()))?;
+fn run_validate(stdlib: &KernelStdlib, spec: &str, arch: TargetArch) -> anyhow::Result<()> {
+    let program = load_program(stdlib, spec)?;
     program.validate(arch)?;
     let smem = program.schedule.estimate_smem_bytes(&program.body);
     println!(
@@ -220,17 +264,26 @@ fn run_validate(path: &Path, arch: TargetArch) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn run_export_stdlib(stdlib: &KernelStdlib, out_dir: &Path) -> anyhow::Result<()> {
+    let count = stdlib.export_json_dir(out_dir)?;
+    println!(
+        "exported {count} KernelStdlib JSON specs to {}",
+        out_dir.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_dsl_emit_and_validate_subcommands() {
+    fn parses_dsl_emit_validate_and_export_stdlib_subcommands() {
         let m = command()
             .try_get_matches_from([
                 "dsl",
                 "emit",
-                "qwen4_nvfp4_gemv_k2048",
+                "stdlib_q4_g64_affine_gemv",
                 "--arch",
                 "cuda-sm89",
                 "--adapt",
@@ -255,23 +308,42 @@ mod tests {
             vsub_m.get_one::<TargetArch>("arch"),
             Some(&TargetArch::Metal)
         );
+
+        let em = command()
+            .try_get_matches_from(["dsl", "export-stdlib", "--out-dir", "/tmp/dsl_stdlib"])
+            .expect("dsl export-stdlib should parse");
+        let (esub, esub_m) = em.subcommand().expect("export-stdlib");
+        assert_eq!(esub, "export-stdlib");
+        assert_eq!(
+            esub_m.get_one::<PathBuf>("out_dir"),
+            Some(&PathBuf::from("/tmp/dsl_stdlib"))
+        );
     }
 
     #[test]
-    fn dsl_validate_and_emit_json_roundtrip_on_disk() {
+    fn dsl_validate_emit_and_export_stdlib_roundtrip_on_disk() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let spec_path = dir.path().join("gemv.json");
-        let out_path = dir.path().join("gemv_sm89.cu");
-        let prog = preset_by_name("qwen4_nvfp4_gemv_k2048").expect("preset exists");
-        fs::write(&spec_path, prog.to_json_pretty().expect("json")).expect("write json");
+        let stdlib = KernelStdlib::with_builtins();
+        assert_eq!(stdlib.len(), 12);
+
+        // Export entire stdlib to JSON directory and reload via --stdlib loader.
+        let export_dir = dir.path().join("exported");
+        run_export_stdlib(&stdlib, &export_dir).expect("export stdlib");
+        let mut reloaded = KernelStdlib::new();
+        let loaded_count = reloaded.load_dir(&export_dir).expect("reload exported dir");
+        assert_eq!(loaded_count, 12);
 
         // Unadapted PDL preset fails validation on sm_89 and passes on sm_120a.
-        assert!(run_validate(&spec_path, TargetArch::CudaSm89).is_err());
-        run_validate(&spec_path, TargetArch::CudaSm120a).expect("valid on sm_120a");
+        let spec_path = export_dir.join("qwen4_nvfp4_gemv_k2048.json");
+        let spec_str = spec_path.to_str().expect("utf8 path");
+        assert!(run_validate(&reloaded, spec_str, TargetArch::CudaSm89).is_err());
+        run_validate(&reloaded, spec_str, TargetArch::CudaSm120a).expect("valid on sm_120a");
 
-        // Emit with --adapt succeeds on sm_89 and writes valid .cu file.
+        // Emit self-hosted custom stdlib kernel with --adapt on sm_89.
+        let out_path = dir.path().join("down_combine_sm89.cu");
         run_emit(
-            spec_path.to_str().expect("utf8 path"),
+            &reloaded,
+            "stdlib_qwen4_experts_down_combine_nvfp4_decode",
             TargetArch::CudaSm89,
             Some(&out_path),
             true,
@@ -279,6 +351,7 @@ mod tests {
         )
         .expect("adapted emit succeeds");
         let emitted = fs::read_to_string(&out_path).expect("read emitted cu");
+        assert!(emitted.contains("void qwen4_experts_down_combine_nvfp4_decode("));
         assert!(emitted.contains("e2m1x2_to_f16x2_sm89"));
     }
 }

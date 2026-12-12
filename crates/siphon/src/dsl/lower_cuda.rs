@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 use crate::dsl::{
     EmittedKernelSource,
     epilogue::{EpilogueContext, EpilogueRequirements, emit_cuda_epilogue},
+    ext::{CustomKernelOp, InlineTarget},
     schedule::{LoadPolicy, MmaInst, PdlTrigger, ReduceScope, TargetArch, TileSchedule},
     spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
 };
@@ -29,7 +30,12 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
     let pdl_enabled = sched.pdl.enabled && !is_sm89;
     let req = EpilogueRequirements::analyze(&program.epilogue);
     let smem_bytes = sched.estimate_smem_bytes(&program.body);
-    let entry_symbol = sanitize_ident(&program.name);
+    let entry_symbol = match &program.body {
+        KernelBody::Custom(custom) if !custom.op_name.trim().is_empty() => {
+            sanitize_ident(&custom.op_name)
+        }
+        _ => sanitize_ident(&program.name),
+    };
 
     let mut src = String::with_capacity(8192);
     emit_header(&mut src, program, arch, pdl_enabled);
@@ -164,6 +170,16 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             pdl_enabled,
             req,
         ),
+        KernelBody::Custom(custom) => emit_custom_cuda(
+            &mut src,
+            &entry_symbol,
+            custom,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
+            req,
+        )?,
     };
 
     emit_standalone_harness(&mut src, &entry_symbol);
@@ -384,6 +400,15 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return v;\n\
          }}\n\
          \n\
+         __device__ __forceinline__ uint2 load_weight_u2_evict(const void* p, uint64_t policy) {{\n\
+             uint2 v;\n\
+             asm volatile(\n\
+                 \"ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {{%0, %1}}, [%2], %3;\"\n\
+                 : \"=r\"(v.x), \"=r\"(v.y)\n\
+                 : \"l\"(p), \"l\"(policy));\n\
+             return v;\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ uint4 load_weight_stream(const uint4* p) {{\n\
              uint4 v;\n\
              asm volatile(\"ld.global.L1::no_allocate.v4.u32 {{%0, %1, %2, %3}}, [%4];\"\n\
@@ -441,6 +466,8 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          \n\
          __device__ __forceinline__ float bf16_lo(uint32_t pair) {{ return __uint_as_float(pair << 16); }}\n\
          __device__ __forceinline__ float bf16_hi(uint32_t pair) {{ return __uint_as_float(pair & 0xffff0000u); }}\n\
+         __device__ __forceinline__ float bf16_to_f32(__nv_bfloat16 x) {{ return __bfloat162float(x); }}\n\
+         __device__ __forceinline__ __nv_bfloat16 f32_to_bf16(float x) {{ return __float2bfloat16_rn(x); }}\n\
          __device__ __forceinline__ float sigmoidf_fast(float x) {{ return 1.0f / (1.0f + expf(-x)); }}\n\
          __device__ __forceinline__ float siluf(float x) {{ return x * sigmoidf_fast(x); }}\n\
          \n\
@@ -784,10 +811,14 @@ fn emit_quant_gemv(
     }
 
     let row_bytes_expr = match weight_enc {
-        QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 => "static_cast<size_t>(K) / 2",
+        QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
+            "static_cast<size_t>(K) / 2"
+        }
         QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => "static_cast<size_t>(K)",
         QuantEncoding::Bf16 | QuantEncoding::F16 => "static_cast<size_t>(K) * 2",
-        QuantEncoding::F32 => "static_cast<size_t>(K) * 4",
+        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 => {
+            "static_cast<size_t>(K) * 4"
+        }
     };
 
     let _ = writeln!(
@@ -991,7 +1022,7 @@ fn emit_cuda_gemv_chunk_body(out: &mut String, weight_enc: QuantEncoding, load_c
                  acc = fmaf(sc1, __low2float(g1) + __high2float(g1), acc);\n\
              };"
         }
-        QuantEncoding::Int4G32 => {
+        QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
             "        auto accumulate_chunk = [&](uint4 wv, int vec_idx) {\n\
                  const int col0 = vec_idx * 32;\n\
                  const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};\n\
@@ -1059,7 +1090,7 @@ fn emit_cuda_gemv_chunk_body(out: &mut String, weight_enc: QuantEncoding, load_c
             );
             ""
         }
-        QuantEncoding::F32 => {
+        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 => {
             "        auto accumulate_chunk = [&](uint4 wv, int vec_idx) {\n\
                  const int col0 = vec_idx * 4;\n\
                  const float4 wf = *reinterpret_cast<const float4*>(&wv);\n\
@@ -1903,10 +1934,14 @@ fn emit_swiglu_fused(
         "siphon_dsl::load_weight_stream(wu_vec + idx)"
     };
     let row_bytes_expr = match weight_enc {
-        QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 => "static_cast<size_t>(hidden) / 2",
+        QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
+            "static_cast<size_t>(hidden) / 2"
+        }
         QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => "static_cast<size_t>(hidden)",
         QuantEncoding::Bf16 | QuantEncoding::F16 => "static_cast<size_t>(hidden) * 2",
-        QuantEncoding::F32 => "static_cast<size_t>(hidden) * 4",
+        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 => {
+            "static_cast<size_t>(hidden) * 4"
+        }
     };
 
     let _ = writeln!(
@@ -2700,6 +2735,148 @@ fn emit_recurrent_gdn(
     let _ = writeln!(out, "    }}\n}}");
 
     [num_heads as u32, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Passes unpacked CustomKernelOp context cleanly into CUDA codegen."
+)]
+fn emit_custom_cuda(
+    out: &mut String,
+    sym: &str,
+    custom: &CustomKernelOp,
+    program: &KernelProgram,
+    arch: TargetArch,
+    is_sm89: bool,
+    pdl_enabled: bool,
+    req: EpilogueRequirements,
+) -> anyhow::Result<[u32; 3]> {
+    let Some(InlineTarget::CudaPtx {
+        min_sm,
+        includes,
+        helper_code,
+        body_code,
+        uses_pdl,
+    }) = custom.resolve_target(arch)
+    else {
+        anyhow::bail!(
+            "CustomKernelOp {} missing CudaPtx target for {arch}",
+            custom.op_name
+        );
+    };
+
+    let sched = &program.schedule;
+    let effective_pdl = !is_sm89 && (pdl_enabled || *uses_pdl);
+
+    for inc in includes {
+        let trimmed = inc.trim();
+        if trimmed.starts_with('<') || trimmed.starts_with('"') {
+            let _ = writeln!(out, "#include {trimmed}");
+        } else {
+            let _ = writeln!(out, "#include \"{trimmed}\"");
+        }
+    }
+
+    if !custom.doc.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n// CustomKernelOp: {} (min_sm={min_sm})",
+            custom.op_name
+        );
+        for line in custom.doc.lines() {
+            let _ = writeln!(out, "// {line}");
+        }
+    }
+
+    if !helper_code.trim().is_empty() {
+        let _ = writeln!(out, "\n{helper_code}");
+    }
+
+    let mut params: Vec<String> = custom
+        .args
+        .iter()
+        .map(|arg| {
+            ptr_param(
+                arg.encoding.cuda_storage_type(),
+                &arg.name,
+                arg.role,
+                arg.read_only,
+                effective_pdl,
+            )
+        })
+        .collect();
+    for (ty, name) in &custom.scalar_params {
+        params.push(format!("{ty} {name}"));
+    }
+
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ {}__launch_bounds__({}, {})\nvoid {sym}(\n    {}\n) {{",
+        cluster_attr(sched, is_sm89),
+        sched.block_threads,
+        sched.occupancy.min_blocks_per_sm,
+        params.join(",\n    ")
+    );
+
+    let has_manual_pdl_wait = body_code.contains("pdl_wait");
+    let has_pdl_active_param = custom.scalar_params.iter().any(|(_, n)| n == "pdl_active");
+    if effective_pdl && !has_manual_pdl_wait {
+        if has_pdl_active_param {
+            let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_wait(); }}");
+        } else {
+            let _ = writeln!(out, "    siphon_dsl::pdl_wait();");
+        }
+    }
+
+    let default_out_enc = req
+        .quantize_out
+        .or_else(|| {
+            custom
+                .args
+                .iter()
+                .find(|a| a.role == ArgRole::Output)
+                .map(|a| a.encoding)
+        })
+        .unwrap_or(QuantEncoding::F32);
+    let out_buf_name = custom
+        .args
+        .iter()
+        .find(|a| a.role == ArgRole::Output)
+        .map_or("out", |a| a.name.as_str());
+
+    if body_code.contains("// @EPILOGUE") && !program.epilogue.is_empty() {
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "gate_val",
+            outer_scale: "outer_scale",
+            residual_expr: "residual_val",
+            bias_expr: "bias_val",
+            scatter_weight: "scatter_weight",
+            out_buf: out_buf_name,
+            out_scale_buf: "out_scales",
+            out_idx: "out_idx",
+            default_out_enc,
+            indent: "    ",
+        };
+        let epilogue_code = emit_cuda_epilogue(&program.epilogue, &epilogue_ctx);
+        let spliced = body_code.replace("// @EPILOGUE", epilogue_code.trim_end());
+        let _ = writeln!(out, "{spliced}");
+    } else {
+        let _ = writeln!(out, "{body_code}");
+    }
+
+    let has_manual_pdl_trigger = body_code.contains("pdl_trigger");
+    if effective_pdl && !has_manual_pdl_trigger && !matches!(sched.pdl.trigger, PdlTrigger::None) {
+        if has_pdl_active_param {
+            let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_trigger(); }}");
+        } else {
+            let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+        }
+    }
+
+    let _ = writeln!(out, "}}");
+    Ok(custom.grid_expr)
 }
 
 fn emit_standalone_harness(out: &mut String, sym: &str) {

@@ -10,8 +10,9 @@ use std::fmt::Write as _;
 use crate::dsl::{
     EmittedKernelSource,
     epilogue::{EpilogueContext, EpilogueRequirements, emit_metal_epilogue},
+    ext::{CustomKernelOp, InlineTarget},
     schedule::{MmaInst, TargetArch},
-    spec::{KernelBody, KernelProgram, QuantEncoding},
+    spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
 };
 
 /// Lowers `program` into Apple Silicon MSL 3.x source code.
@@ -23,7 +24,12 @@ pub fn emit_metal(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource
     let sched = &program.schedule;
     let req = EpilogueRequirements::analyze(&program.epilogue);
     let smem_bytes = sched.estimate_smem_bytes(&program.body);
-    let entry_symbol = sanitize_ident(&program.name);
+    let entry_symbol = match &program.body {
+        KernelBody::Custom(custom) if !custom.op_name.trim().is_empty() => {
+            sanitize_ident(&custom.op_name)
+        }
+        _ => sanitize_ident(&program.name),
+    };
 
     let mut src = String::with_capacity(6144);
     emit_header(&mut src, program);
@@ -143,6 +149,9 @@ pub fn emit_metal(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource
             program,
             req,
         ),
+        KernelBody::Custom(custom) => {
+            emit_custom_metal(&mut src, &entry_symbol, custom, program, req)?
+        }
     };
 
     Ok(EmittedKernelSource {
@@ -339,7 +348,7 @@ fn emit_quant_gemv(
                  }}"
             );
         }
-        QuantEncoding::Int4G32 => {
+        QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
             let _ = writeln!(
                 out,
                 "        uint blocks = p.K >> 5;\n\
@@ -371,7 +380,11 @@ fn emit_quant_gemv(
                  }}"
             );
         }
-        QuantEncoding::F32 | QuantEncoding::Bf16 | QuantEncoding::F16 => {
+        QuantEncoding::F32
+        | QuantEncoding::Bf16
+        | QuantEncoding::F16
+        | QuantEncoding::I32
+        | QuantEncoding::U32 => {
             let _ = writeln!(
                 out,
                 "        device const {w_ty}* w_row = w + size_t(row) * size_t(p.K);\n\
@@ -997,4 +1010,114 @@ fn emit_recurrent_gdn(
     out.push_str(&emit_metal_epilogue(&program.epilogue, &epilogue_ctx));
     let _ = writeln!(out, "    }}\n}}");
     [num_heads as u32, 1, 1]
+}
+
+fn msl_scalar_type(ty: &str) -> &str {
+    match ty.trim() {
+        "int32_t" | "int" => "int",
+        "uint32_t" | "uint" | "unsigned int" => "uint",
+        "size_t" | "uint64_t" => "ulong",
+        "int64_t" => "long",
+        "float" => "float",
+        other => other,
+    }
+}
+
+fn emit_custom_metal(
+    out: &mut String,
+    sym: &str,
+    custom: &CustomKernelOp,
+    program: &KernelProgram,
+    req: EpilogueRequirements,
+) -> anyhow::Result<[u32; 3]> {
+    let Some(InlineTarget::MetalMsl {
+        helper_code,
+        body_code,
+    }) = custom.resolve_target(TargetArch::Metal)
+    else {
+        anyhow::bail!(
+            "CustomKernelOp {} missing MetalMsl target for metal",
+            custom.op_name
+        );
+    };
+
+    if !custom.doc.is_empty() {
+        let _ = writeln!(out, "\n// CustomKernelOp: {}", custom.op_name);
+        for line in custom.doc.lines() {
+            let _ = writeln!(out, "// {line}");
+        }
+    }
+
+    if !custom.scalar_params.is_empty() {
+        let _ = writeln!(out, "\nstruct {sym}_params {{");
+        for (ty, name) in &custom.scalar_params {
+            let _ = writeln!(out, "    {} {name};", msl_scalar_type(ty));
+        }
+        let _ = writeln!(out, "}};");
+    }
+
+    if !helper_code.trim().is_empty() {
+        let _ = writeln!(out, "\n{helper_code}");
+    }
+
+    let mut params = Vec::new();
+    for (idx, arg) in custom.args.iter().enumerate() {
+        let cv = if arg.read_only { "const " } else { "" };
+        let ty = arg.encoding.metal_storage_type();
+        params.push(format!("device {cv}{ty}* {} [[buffer({idx})]]", arg.name));
+    }
+    if !custom.scalar_params.is_empty() {
+        let buf_idx = custom.args.len();
+        params.push(format!("constant {sym}_params& p [[buffer({buf_idx})]]"));
+    }
+    params.push("uint3 tgid [[threadgroup_position_in_grid]]".to_owned());
+    params.push("uint tid [[thread_index_in_threadgroup]]".to_owned());
+    params.push("uint sg [[simdgroup_index_in_threadgroup]]".to_owned());
+    params.push("uint lane [[thread_index_in_simdgroup]]".to_owned());
+
+    let _ = writeln!(
+        out,
+        "\nkernel void {sym}(\n    {}\n) {{",
+        params.join(",\n    ")
+    );
+    let _ = writeln!(out, "    (void)tgid; (void)tid; (void)sg; (void)lane;");
+
+    let default_out_enc = req
+        .quantize_out
+        .or_else(|| {
+            custom
+                .args
+                .iter()
+                .find(|a| a.role == ArgRole::Output)
+                .map(|a| a.encoding)
+        })
+        .unwrap_or(QuantEncoding::F32);
+    let out_buf_name = custom
+        .args
+        .iter()
+        .find(|a| a.role == ArgRole::Output)
+        .map_or("out", |a| a.name.as_str());
+
+    if body_code.contains("// @EPILOGUE") && !program.epilogue.is_empty() {
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "gate_val",
+            outer_scale: "outer_scale",
+            residual_expr: "residual_val",
+            bias_expr: "bias_val",
+            scatter_weight: "scatter_weight",
+            out_buf: out_buf_name,
+            out_scale_buf: "out_scales",
+            out_idx: "out_idx",
+            default_out_enc,
+            indent: "    ",
+        };
+        let epilogue_code = emit_metal_epilogue(&program.epilogue, &epilogue_ctx);
+        let spliced = body_code.replace("// @EPILOGUE", epilogue_code.trim_end());
+        let _ = writeln!(out, "{spliced}");
+    } else {
+        let _ = writeln!(out, "{body_code}");
+    }
+    let _ = writeln!(out, "}}");
+    Ok(custom.grid_expr)
 }

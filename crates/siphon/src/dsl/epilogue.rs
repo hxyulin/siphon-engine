@@ -203,11 +203,17 @@ fn emit_cuda_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueCon
                 "{ind}{buf}[{idx}] = siphon_dsl::f32_to_fp8_e4m3_bits({acc});"
             );
         }
-        QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 => {
+        QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
             let _ = writeln!(
                 out,
                 "{ind}{buf}[{idx}] = siphon_dsl::f32_to_e2m1_nibble({acc});"
             );
+        }
+        QuantEncoding::I32 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<int32_t>({acc});");
+        }
+        QuantEncoding::U32 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<uint32_t>({acc});");
         }
     }
 }
@@ -331,8 +337,14 @@ fn emit_metal_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueCo
         QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = f32_to_fp8_e4m3_bits({acc});");
         }
-        QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 => {
+        QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = f32_to_e2m1_nibble({acc});");
+        }
+        QuantEncoding::I32 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = int({acc});");
+        }
+        QuantEncoding::U32 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = uint({acc});");
         }
     }
 }
@@ -443,8 +455,14 @@ fn emit_vulkan_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueC
         QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = f32_to_fp8_e4m3_bits({acc});");
         }
-        QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 => {
+        QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = f32_to_e2m1_nibble({acc});");
+        }
+        QuantEncoding::I32 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = int({acc});");
+        }
+        QuantEncoding::U32 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = uint({acc});");
         }
     }
 }
@@ -557,8 +575,14 @@ fn emit_cpu_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueCont
         QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = f32_to_fp8_e4m3_bits({acc});");
         }
-        QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 => {
+        QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = f32_to_e2m1_nibble({acc});");
+        }
+        QuantEncoding::I32 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<int32_t>({acc});");
+        }
+        QuantEncoding::U32 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<uint32_t>({acc});");
         }
     }
 }

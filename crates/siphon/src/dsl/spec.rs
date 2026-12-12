@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::dsl::{
     EmittedKernelSource,
     epilogue::EpilogueOp,
+    ext::CustomKernelOp,
     lower_cpu, lower_cuda, lower_metal, lower_vulkan,
     schedule::{TargetArch, TileSchedule},
 };
@@ -36,6 +37,12 @@ pub enum QuantEncoding {
     Nvfp4,
     /// 4-bit symmetric/affine integer quantization with one FP16 scale per 32 elements.
     Int4G32,
+    /// 4-bit affine integer quantization (`w = q * scale + bias`) with one FP16 scale/bias per 64 elements.
+    Int4G64,
+    /// Signed 32-bit integer metadata/index element (`int32_t`).
+    I32,
+    /// Unsigned 32-bit integer metadata/packed-word element (`uint32_t`).
+    U32,
 }
 
 impl QuantEncoding {
@@ -43,10 +50,10 @@ impl QuantEncoding {
     #[must_use]
     pub const fn payload_bits(self) -> usize {
         match self {
-            Self::F32 => 32,
+            Self::F32 | Self::I32 | Self::U32 => 32,
             Self::Bf16 | Self::F16 => 16,
             Self::Fp8E4m3 | Self::Mxfp8 => 8,
-            Self::Nvfp4 | Self::Int4G32 => 4,
+            Self::Nvfp4 | Self::Int4G32 | Self::Int4G64 => 4,
         }
     }
 
@@ -54,16 +61,17 @@ impl QuantEncoding {
     #[must_use]
     pub const fn group_size(self) -> Option<usize> {
         match self {
+            Self::Int4G64 => Some(64),
             Self::Mxfp8 | Self::Int4G32 => Some(32),
             Self::Nvfp4 => Some(16),
-            Self::F32 | Self::Bf16 | Self::F16 | Self::Fp8E4m3 => None,
+            Self::F32 | Self::Bf16 | Self::F16 | Self::Fp8E4m3 | Self::I32 | Self::U32 => None,
         }
     }
 
     /// Returns `true` for 4-bit encodings packed two elements per byte.
     #[must_use]
     pub const fn is_sub_byte(self) -> bool {
-        matches!(self, Self::Nvfp4 | Self::Int4G32)
+        matches!(self, Self::Nvfp4 | Self::Int4G32 | Self::Int4G64)
     }
 
     /// Returns `true` for block-scaled encodings requiring a companion scale buffer.
@@ -92,6 +100,8 @@ impl QuantEncoding {
             Self::Bf16 => "__nv_bfloat16",
             Self::F16 => "__half",
             Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uint8_t",
+            Self::Int4G64 | Self::U32 => "uint32_t",
+            Self::I32 => "int32_t",
         }
     }
 
@@ -103,6 +113,8 @@ impl QuantEncoding {
             Self::Bf16 => "bfloat",
             Self::F16 => "half",
             Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uchar",
+            Self::Int4G64 | Self::U32 => "uint",
+            Self::I32 => "int",
         }
     }
 
@@ -112,7 +124,14 @@ impl QuantEncoding {
         match self {
             Self::F32 => "float",
             Self::F16 => "float16_t",
-            Self::Bf16 | Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uint",
+            Self::I32 => "int",
+            Self::Bf16
+            | Self::Fp8E4m3
+            | Self::Mxfp8
+            | Self::Nvfp4
+            | Self::Int4G32
+            | Self::Int4G64
+            | Self::U32 => "uint",
         }
     }
 
@@ -123,6 +142,8 @@ impl QuantEncoding {
             Self::F32 => "float",
             Self::Bf16 | Self::F16 => "uint16_t",
             Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uint8_t",
+            Self::Int4G64 | Self::U32 => "uint32_t",
+            Self::I32 => "int32_t",
         }
     }
 
@@ -137,6 +158,9 @@ impl QuantEncoding {
             Self::Mxfp8 => "mxfp8",
             Self::Nvfp4 => "nvfp4",
             Self::Int4G32 => "int4_g32",
+            Self::Int4G64 => "int4_g64",
+            Self::I32 => "i32",
+            Self::U32 => "u32",
         }
     }
 }
@@ -317,6 +341,9 @@ pub enum KernelBody {
         /// Recurrent state encoding (`F32`, `Bf16`, `F16`).
         state_enc: QuantEncoding,
     },
+    /// Open extension operator carrying typed per-backend inline intrinsics while inheriting
+    /// all DSL safety contracts (PDL `__restrict__` hygiene, `__launch_bounds__`, validation).
+    Custom(CustomKernelOp),
 }
 
 impl KernelBody {
@@ -331,20 +358,22 @@ impl KernelBody {
             Self::MoeCombine { .. } => "moe_combine",
             Self::AttentionDecode { .. } => "attention_decode",
             Self::RecurrentGdnStep { .. } => "recurrent_gdn_step",
+            Self::Custom(_) => "custom",
         }
     }
 
     /// Primary weight/cache/state encoding for summary tables.
     #[must_use]
-    pub const fn primary_encoding(&self) -> QuantEncoding {
-        match *self {
+    pub fn primary_encoding(&self) -> QuantEncoding {
+        match self {
             Self::QuantGemv { weight_enc, .. }
             | Self::TiledGemm { weight_enc, .. }
             | Self::SwiGluFused { weight_enc, .. }
-            | Self::MoeCombine { weight_enc, .. } => weight_enc,
+            | Self::MoeCombine { weight_enc, .. } => *weight_enc,
             Self::RmsNorm { .. } => QuantEncoding::Bf16,
-            Self::AttentionDecode { kv_enc, .. } => kv_enc,
-            Self::RecurrentGdnStep { state_enc, .. } => state_enc,
+            Self::AttentionDecode { kv_enc, .. } => *kv_enc,
+            Self::RecurrentGdnStep { state_enc, .. } => *state_enc,
+            Self::Custom(custom) => custom.primary_encoding(),
         }
     }
 }

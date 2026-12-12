@@ -10,8 +10,9 @@ use std::fmt::Write as _;
 use crate::dsl::{
     EmittedKernelSource,
     epilogue::{EpilogueContext, EpilogueRequirements, emit_vulkan_epilogue},
+    ext::{CustomKernelOp, InlineTarget},
     schedule::{MmaInst, TargetArch},
-    spec::{KernelBody, KernelProgram, QuantEncoding},
+    spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
 };
 
 /// Lowers `program` into a Vulkan GLSL 4.60 compute shader.
@@ -107,6 +108,7 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             num_heads,
             ..
         } => emit_recurrent_gdn(&mut src, *head_dim, *num_heads, program, req),
+        KernelBody::Custom(custom) => emit_custom_vulkan(&mut src, custom, program, req)?,
     };
 
     Ok(EmittedKernelSource {
@@ -245,6 +247,8 @@ fn emit_quant_gemv(
             | QuantEncoding::Mxfp8
             | QuantEncoding::Nvfp4
             | QuantEncoding::Int4G32
+            | QuantEncoding::Int4G64
+            | QuantEncoding::U32
     ) {
         "uint"
     } else {
@@ -934,4 +938,111 @@ fn emit_recurrent_gdn(
     out.push_str(&emit_vulkan_epilogue(&program.epilogue, &epilogue_ctx));
     let _ = writeln!(out, "    }}\n}}");
     [num_heads as u32, 1, 1]
+}
+
+fn glsl_scalar_type(ty: &str) -> &str {
+    match ty.trim() {
+        "int32_t" | "int" => "int",
+        "uint32_t" | "uint" | "unsigned int" | "size_t" => "uint",
+        "float" => "float",
+        other => other,
+    }
+}
+
+fn emit_custom_vulkan(
+    out: &mut String,
+    custom: &CustomKernelOp,
+    program: &KernelProgram,
+    req: EpilogueRequirements,
+) -> anyhow::Result<[u32; 3]> {
+    let Some(InlineTarget::VulkanGlsl {
+        extensions,
+        helper_code,
+        body_code,
+    }) = custom.resolve_target(TargetArch::VulkanCoopMat)
+    else {
+        anyhow::bail!(
+            "CustomKernelOp {} missing VulkanGlsl target for vulkan",
+            custom.op_name
+        );
+    };
+
+    let ext_refs: Vec<&str> = extensions.iter().map(String::as_str).collect();
+    emit_common_preamble(out, program, &ext_refs);
+
+    if !custom.doc.is_empty() {
+        let _ = writeln!(out, "// CustomKernelOp: {}", custom.op_name);
+        for line in custom.doc.lines() {
+            let _ = writeln!(out, "// {line}");
+        }
+    }
+
+    for (idx, arg) in custom.args.iter().enumerate() {
+        let qual = if arg.read_only {
+            "readonly buffer"
+        } else {
+            // Never mark mutable buffers `writeonly` to avoid invalidating read-modify-write ops.
+            "buffer"
+        };
+        let elem_ty = arg.encoding.glsl_storage_type();
+        let block_name = format!("Buf_{idx}_{}", arg.name);
+        let _ = writeln!(
+            out,
+            "layout(std430, binding = {idx}) {qual} {block_name} {{ {elem_ty} {}[]; }};",
+            arg.name
+        );
+    }
+
+    if !custom.scalar_params.is_empty() {
+        let _ = writeln!(out, "\nlayout(push_constant) uniform Params {{");
+        for (ty, name) in &custom.scalar_params {
+            let _ = writeln!(out, "    {} {name};", glsl_scalar_type(ty));
+        }
+        let _ = writeln!(out, "}} pc;\n");
+    }
+
+    emit_quant_helpers(out);
+    if !helper_code.trim().is_empty() {
+        let _ = writeln!(out, "{helper_code}\n");
+    }
+
+    let default_out_enc = req
+        .quantize_out
+        .or_else(|| {
+            custom
+                .args
+                .iter()
+                .find(|a| a.role == ArgRole::Output)
+                .map(|a| a.encoding)
+        })
+        .unwrap_or(QuantEncoding::F32);
+    let out_buf_name = custom
+        .args
+        .iter()
+        .find(|a| a.role == ArgRole::Output)
+        .map_or("out_y", |a| a.name.as_str());
+
+    let _ = writeln!(out, "void main() {{");
+    if body_code.contains("// @EPILOGUE") && !program.epilogue.is_empty() {
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "gate_val",
+            outer_scale: "outer_scale",
+            residual_expr: "residual_val",
+            bias_expr: "bias_val",
+            scatter_weight: "scatter_weight",
+            out_buf: out_buf_name,
+            out_scale_buf: out_buf_name,
+            out_idx: "out_idx",
+            default_out_enc,
+            indent: "    ",
+        };
+        let epilogue_code = emit_vulkan_epilogue(&program.epilogue, &epilogue_ctx);
+        let spliced = body_code.replace("// @EPILOGUE", epilogue_code.trim_end());
+        let _ = writeln!(out, "{spliced}");
+    } else {
+        let _ = writeln!(out, "{body_code}");
+    }
+    let _ = writeln!(out, "}}");
+    Ok(custom.grid_expr)
 }
