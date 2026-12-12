@@ -7,6 +7,7 @@
 #[cfg(feature = "archive")]
 mod archive;
 mod bench;
+mod dsl;
 mod plan;
 pub mod sdk;
 mod serve;
@@ -34,7 +35,7 @@ pub use serve::{
 pub use siphon::{
     BackendKind, BatchModel, Checkpoint, GenericConfig, ModelArch, ModelCapabilities, ModelConfig,
     Qwen4Config, SamplingParams, SpecStepOutput, TextConfig, TransformerConfig, detect_model_arch,
-    graph,
+    dsl as kernel_dsl, graph,
 };
 
 fn command() -> Command {
@@ -115,6 +116,7 @@ fn command() -> Command {
                         .help("Emit the optimized siphon-graph IR as JSON (with --graph)"),
                 ),
             plan::command(),
+            dsl::command(),
             serve::command(),
             bench::command(),
             #[cfg(feature = "archive")]
@@ -166,6 +168,7 @@ pub fn run_cli() -> ExitCode {
             }
         }
         "plan" => plan::run(matches),
+        "dsl" => dsl::run(matches),
         "bench" => bench::run(matches),
         "serve" => {
             let subcommand = command

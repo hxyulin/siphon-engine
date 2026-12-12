@@ -25,6 +25,7 @@
 pub mod arch;
 mod checkpoint;
 mod config;
+pub mod dsl;
 mod format;
 pub mod graph;
 pub mod memory;
