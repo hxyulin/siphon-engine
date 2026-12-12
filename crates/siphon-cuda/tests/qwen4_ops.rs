@@ -5638,6 +5638,11 @@ fn fused_b1_fp8_decode_kernels_match_unfused_bit_exact() -> anyhow::Result<()> {
                     &mut conv_fused,
                     &b_in_d,
                     &a_in_d,
+                    None::<(
+                        &cudarc::driver::CudaSlice<bf16>,
+                        &cudarc::driver::CudaSlice<bf16>,
+                        &cudarc::driver::CudaSlice<bf16>,
+                    )>,
                     &a_log_d,
                     &dt_bias_d,
                     &z_in_d,
@@ -6037,6 +6042,11 @@ fn gdn_fp8_state_and_batch_spec_helpers_match_ref() -> anyhow::Result<()> {
                 &mut conv_fused,
                 &b_in,
                 &a_in,
+                None::<(
+                    &cudarc::driver::CudaSlice<bf16>,
+                    &cudarc::driver::CudaSlice<bf16>,
+                    &cudarc::driver::CudaSlice<bf16>,
+                )>,
                 &a_log_d,
                 &dt_bias_d,
                 &z_in,
