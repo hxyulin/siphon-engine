@@ -88,6 +88,7 @@ pub fn emit_metal(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource
             weight_enc,
             act_enc,
             out_enc,
+            ..
         } => emit_swiglu_fused(
             &mut src,
             &entry_symbol,

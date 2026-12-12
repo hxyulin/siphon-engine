@@ -10,7 +10,7 @@ use crate::dsl::{
     spec::{KernelBody, KernelProgram, QuantEncoding},
 };
 
-/// Canonical names of all 6 built-in Siphon kernel presets.
+/// Canonical names of all 9 built-in Siphon kernel presets.
 pub const PRESET_NAMES: &[&str] = &[
     "qwen4_nvfp4_gemv_k2048",
     "qwen4_nvfp4_gate_up_swiglu",
@@ -18,9 +18,12 @@ pub const PRESET_NAMES: &[&str] = &[
     "qwen4_rms_norm_quant_mxfp8",
     "qwen4_moe_down_combine_nvfp4",
     "qwen4_qsa_decode_splitkv",
+    "qwen4_nvfp4_tc_gemm_sm120",
+    "qwen4_nvfp4_gemv_cluster16_sm120",
+    "qwen4_experts_gate_up_nvfp4_decode",
 ];
 
-/// Returns all 6 built-in Siphon kernel presets in canonical order.
+/// Returns all 9 built-in Siphon kernel presets in canonical order.
 #[must_use]
 pub fn all_presets() -> Vec<KernelProgram> {
     vec![
@@ -30,6 +33,9 @@ pub fn all_presets() -> Vec<KernelProgram> {
         qwen4_rms_norm_quant_mxfp8(),
         qwen4_moe_down_combine_nvfp4(),
         qwen4_qsa_decode_splitkv(),
+        qwen4_nvfp4_tc_gemm_sm120(),
+        qwen4_nvfp4_gemv_cluster16_sm120(),
+        qwen4_experts_gate_up_nvfp4_decode(),
     ]
 }
 
@@ -43,6 +49,9 @@ pub fn preset_by_name(name: &str) -> Option<KernelProgram> {
         "qwen4_rms_norm_quant_mxfp8" => Some(qwen4_rms_norm_quant_mxfp8()),
         "qwen4_moe_down_combine_nvfp4" => Some(qwen4_moe_down_combine_nvfp4()),
         "qwen4_qsa_decode_splitkv" => Some(qwen4_qsa_decode_splitkv()),
+        "qwen4_nvfp4_tc_gemm_sm120" => Some(qwen4_nvfp4_tc_gemm_sm120()),
+        "qwen4_nvfp4_gemv_cluster16_sm120" => Some(qwen4_nvfp4_gemv_cluster16_sm120()),
+        "qwen4_experts_gate_up_nvfp4_decode" => Some(qwen4_experts_gate_up_nvfp4_decode()),
         _ => None,
     }
 }
@@ -103,6 +112,7 @@ pub fn qwen4_nvfp4_gate_up_swiglu() -> KernelProgram {
             weight_enc: QuantEncoding::Nvfp4,
             act_enc: QuantEncoding::Bf16,
             out_enc: QuantEncoding::Bf16,
+            grouped_experts: None,
         },
         schedule: TileSchedule {
             block_threads: 128,
@@ -295,5 +305,137 @@ pub fn qwen4_qsa_decode_splitkv() -> KernelProgram {
         },
         epilogue: Vec::new(),
         description: "Qwen 4 QSA split-KV (4x) FP8 E4M3 grouped-query decode attention with online softmax and partial LSE output.".to_owned(),
+    }
+}
+
+/// Qwen 4 Blackwell `sm_120a` block-scaled NVFP4 Tensor Core GEMM (`m16n8k64` `mxf4nvf4`)
+/// with 2-stage `cp.async` SMEM pipeline and clean Ada `sm_89` fallback.
+#[must_use]
+pub fn qwen4_nvfp4_tc_gemm_sm120() -> KernelProgram {
+    KernelProgram {
+        name: "qwen4_nvfp4_tc_gemm_sm120".to_owned(),
+        body: KernelBody::TiledGemm {
+            m: 64,
+            n: 2048,
+            k: 2048,
+            weight_enc: QuantEncoding::Nvfp4,
+            act_enc: QuantEncoding::Nvfp4,
+            out_enc: QuantEncoding::Bf16,
+        },
+        schedule: TileSchedule {
+            block_threads: 128,
+            rows_per_warp: 16,
+            tile_m: 32,
+            tile_n: 32,
+            tile_k: 64,
+            split_k: 1,
+            vec_bytes: 16,
+            unroll: 2,
+            load_policy: LoadPolicy::CpAsync,
+            stages: 2,
+            preload_stages: 1,
+            pdl: PdlPolicy::disabled(),
+            reduce_scope: ReduceScope::Block,
+            mma: MmaInst::CudaMxf4Nvf4Sm120,
+            occupancy: OccupancyContract {
+                min_blocks_per_sm: 2,
+                max_registers: None,
+                max_spills: 0,
+                max_dynamic_smem: 16 * 1024,
+            },
+        },
+        epilogue: vec![EpilogueOp::ScaleOuter],
+        description: "Qwen 4 Blackwell sm_120a block-scaled NVFP4 Tensor Core GEMM (mma.sync...mxf4nvf4 m16n8k64) with 2-stage cp.async pipeline and sm_89 fallback.".to_owned(),
+    }
+}
+
+/// Qwen 4 Blackwell `sm_120a` 16-CTA cluster DSMEM cross-CTA split-K NVFP4 decode GEMV
+/// with L2 evict-first weight preload, PDL overlap, and clean `SIPHON_CLUSTER16=0`/`sm_89` fallback.
+#[must_use]
+pub fn qwen4_nvfp4_gemv_cluster16_sm120() -> KernelProgram {
+    KernelProgram {
+        name: "qwen4_nvfp4_gemv_cluster16_sm120".to_owned(),
+        body: KernelBody::QuantGemv {
+            m: 2048,
+            k: 2048,
+            weight_enc: QuantEncoding::Nvfp4,
+            act_enc: QuantEncoding::Bf16,
+            out_enc: QuantEncoding::Bf16,
+            grouped_experts: None,
+        },
+        schedule: TileSchedule {
+            block_threads: 128,
+            rows_per_warp: 2,
+            tile_m: 8,
+            tile_n: 1,
+            tile_k: 256,
+            split_k: 1,
+            vec_bytes: 16,
+            unroll: 4,
+            load_policy: LoadPolicy::EvictFirstL2,
+            stages: 2,
+            preload_stages: 1,
+            pdl: PdlPolicy {
+                enabled: true,
+                wait_after_preload: true,
+                trigger: PdlTrigger::BeforeEpilogue,
+            },
+            reduce_scope: ReduceScope::Cluster { size: 16 },
+            mma: MmaInst::None,
+            occupancy: OccupancyContract {
+                min_blocks_per_sm: 2,
+                max_registers: None,
+                max_spills: 0,
+                max_dynamic_smem: 8 * 1024,
+            },
+        },
+        epilogue: vec![EpilogueOp::ScaleOuter, EpilogueOp::AddResidual],
+        description: "Qwen 4 Blackwell cluster16 DSMEM cross-CTA split-K NVFP4 decode GEMV with L2 evict-first streaming, PDL overlap, and SIPHON_CLUSTER16=0/sm_89 fallback.".to_owned(),
+    }
+}
+
+/// Exact drop-in ABI-compatible Qwen 4 35B-A3B `B=1` decode routed expert gate+up+SwiGLU kernel
+/// (`K = 2048, N = 512, top_k = 8`): zero SMEM, barrier-free direct-L1 `x`, L2 evict-first 256B
+/// loads, immediate post-wait PDL trigger, and bit-exact BF16-rounded SwiGLU epilogue.
+#[must_use]
+pub fn qwen4_experts_gate_up_nvfp4_decode() -> KernelProgram {
+    KernelProgram {
+        name: "qwen4_experts_gate_up_nvfp4_decode".to_owned(),
+        body: KernelBody::SwiGluFused {
+            hidden: 2048,
+            intermediate: 512,
+            weight_enc: QuantEncoding::Nvfp4,
+            act_enc: QuantEncoding::Bf16,
+            out_enc: QuantEncoding::Bf16,
+            grouped_experts: Some(8),
+        },
+        schedule: TileSchedule {
+            block_threads: 128,
+            rows_per_warp: 1,
+            tile_m: 4,
+            tile_n: 1,
+            tile_k: 2048,
+            split_k: 1,
+            vec_bytes: 16,
+            unroll: 4,
+            load_policy: LoadPolicy::EvictFirstL2,
+            stages: 2,
+            preload_stages: 2,
+            pdl: PdlPolicy {
+                enabled: true,
+                wait_after_preload: false,
+                trigger: PdlTrigger::EarlyStage(0),
+            },
+            reduce_scope: ReduceScope::Warp,
+            mma: MmaInst::None,
+            occupancy: OccupancyContract {
+                min_blocks_per_sm: 8,
+                max_registers: None,
+                max_spills: 0,
+                max_dynamic_smem: 0,
+            },
+        },
+        epilogue: vec![EpilogueOp::ScaleOuter, EpilogueOp::SiluMulGate],
+        description: "Drop-in ABI-compatible Qwen 4 35B-A3B decode NVFP4 routed expert gate+up+SwiGLU (K=2048, N=512, top_k=8), zero SMEM, PDL-safe, 100% bit-exact.".to_owned(),
     }
 }

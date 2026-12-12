@@ -16,8 +16,10 @@ from .codegen import emit_kernel
 from .oracle import (
     CompileAudit,
     PdlAudit,
+    gate_compile_ptxas,
     gate_pdl_audit,
     parse_bench_output,
+    parse_pdl_audit,
     parse_ptxas,
 )
 from .probe import run_shell
@@ -548,4 +550,258 @@ def eval_override(
         "baseline": baseline_res,
         "tok_s_delta": tok_s_delta,
         "tok_s_pct_delta": tok_s_pct_delta,
+    }
+
+
+def normalize_dsl_arch(arch: str) -> tuple[str, str]:
+    """Normalize a CUDA arch string into `(dsl_arch, nvcc_arch)` pair."""
+    key = arch.strip().lower()
+    if key in ("cuda-sm120a", "cuda-sm120", "sm_120a", "sm120a", "blackwell"):
+        return "cuda-sm120a", "sm_120a"
+    if key in ("cuda-sm89", "sm_89", "sm89", "ada"):
+        return "cuda-sm89", "sm_89"
+    raise ValueError(
+        f"unsupported CUDA DSL arch {arch!r}; expected cuda-sm120a, sm_120a, cuda-sm89, or sm_89"
+    )
+
+
+def audit_pdl_source(
+    source_text: str,
+    *,
+    fn_name: str,
+    arch: str = "sm_120a",
+    cluster16: bool = True,
+    ssh: str | None = None,
+    remote_dir: str | None = None,
+) -> PdlAudit:
+    """Run `scripts/pdl_audit.py` on a standalone emitted `.cu` source string."""
+    src_bytes = source_text.encode("utf-8")
+    tag = sha256_bytes(src_bytes)[:12]
+    c16 = 0 if arch != "sm_120a" else int(cluster16)
+    if ssh:
+        tmp_dir = f"/tmp/siphon_dsl_pdl_{fn_name}_{tag}"
+        tmp_cu = f"{tmp_dir}/{fn_name}.cu"
+        _write_remote_file(tmp_cu, src_bytes, ssh=ssh, remote_dir=remote_dir)
+        cmd = (
+            f"trap 'rm -rf {shlex.quote(tmp_dir)}' EXIT; "
+            f"python3 scripts/pdl_audit.py --kernels {shlex.quote(tmp_dir)} "
+            f"--arch {shlex.quote(arch)} --cluster16 {c16} {shlex.quote(fn_name)}"
+        )
+        res = run_shell(cmd, ssh=ssh, remote_dir=remote_dir, use_pixi=True, timeout=300)
+    else:
+        with tempfile.TemporaryDirectory(prefix=f"siphon_dsl_pdl_{tag}_") as tmp_dir:
+            (Path(tmp_dir) / f"{fn_name}.cu").write_bytes(src_bytes)
+            cmd = (
+                f"python3 scripts/pdl_audit.py --kernels {shlex.quote(tmp_dir)} "
+                f"--arch {shlex.quote(arch)} --cluster16 {c16} {shlex.quote(fn_name)}"
+            )
+            res = run_shell(cmd, ssh=None, remote_dir=remote_dir, use_pixi=True, timeout=300)
+    return parse_pdl_audit(res.stdout + "\n" + res.stderr, res.returncode)
+
+
+def dsl_eval(
+    *,
+    preset: str,
+    arch: str = "cuda-sm120a",
+    mode: str = "nvrtc",
+    fn_name: str | None = None,
+    jit_dir: str | Path | None = None,
+    model_path: str | None = None,
+    siphon_bin: str = "./target/release/siphon",
+    steps: int = 200,
+    parity_steps: int = 64,
+    weights: str = "nvfp4",
+    lm_head: str = "nvfp4",
+    kv: str = "fp8",
+    gdn_state: str = "fp8",
+    parity_gdn_state: str = "fp16",
+    check_parity: bool = True,
+    run_baseline: bool = True,
+    extra_args: list[str] | None = None,
+    cluster16: bool = True,
+    run_pdl_audit: bool = True,
+    allow_spills: bool = False,
+    compile_opts: list[str] | None = None,
+    ssh: str | None = None,
+    remote_dir: str | None = None,
+    lock: str | None = "/tmp/gpu.lock",
+) -> dict[str, Any]:
+    """Emit a Rust DSL preset, audit with nvcc + pdl_audit.py, deploy to SIPHON_JIT_DIR, and eval live."""
+    dsl_arch, nvcc_arch = normalize_dsl_arch(arch)
+
+    # 1. Emit `.cu` + metadata via `siphon dsl emit <preset> --arch <dsl_arch> --adapt --json`.
+    emit_cmd = (
+        f"{shlex.quote(siphon_bin)} dsl emit {shlex.quote(preset)} "
+        f"--arch {shlex.quote(dsl_arch)} --adapt --json"
+    )
+    emit_proc = run_shell(emit_cmd, ssh=ssh, remote_dir=remote_dir, use_pixi=False, timeout=120)
+    if emit_proc.returncode != 0:
+        return {
+            "ok": False,
+            "stage": "emit",
+            "preset": preset,
+            "arch": nvcc_arch,
+            "dsl_arch": dsl_arch,
+            "error": (emit_proc.stdout + "\n" + emit_proc.stderr).strip()[-800:],
+        }
+
+    emitted = json.loads(emit_proc.stdout)
+    source = str(emitted["source"])
+    target_fn = fn_name or str(emitted["entry_symbol"])
+    dyn_smem = int(emitted.get("dynamic_smem_bytes", 0)) or None
+    emit_meta = {
+        "program_name": emitted.get("program_name"),
+        "entry_symbol": emitted.get("entry_symbol"),
+        "launch_grid": emitted.get("launch_grid"),
+        "launch_block": emitted.get("launch_block"),
+        "dynamic_smem_bytes": emitted.get("dynamic_smem_bytes", 0),
+        "pdl_safe": emitted.get("pdl_safe"),
+        "source_sha256": sha256_bytes(source.encode("utf-8")),
+    }
+
+    # 2. Gate 1: nvcc -cubin --ptxas-options=-v audit (asserting 0 register spills).
+    tag = emit_meta["source_sha256"][:12]
+    if ssh:
+        tmp_cu = f"/tmp/siphon_dsl_audit_{target_fn}_{tag}.cu"
+        _write_remote_file(tmp_cu, source.encode("utf-8"), ssh=ssh, remote_dir=remote_dir)
+        try:
+            comp_audit = gate_compile_ptxas(
+                tmp_cu,
+                arch=nvcc_arch,
+                include_dir="",
+                cluster16=cluster16,
+                ssh=ssh,
+                remote_dir=remote_dir,
+            )
+        finally:
+            run_shell(f"rm -f {shlex.quote(tmp_cu)}", ssh=ssh, remote_dir=remote_dir, timeout=30)
+    else:
+        with tempfile.NamedTemporaryFile("w", suffix=".cu", delete=False) as tf:
+            tf.write(source)
+            tmp_cu_local = Path(tf.name)
+        try:
+            comp_audit = gate_compile_ptxas(
+                str(tmp_cu_local),
+                arch=nvcc_arch,
+                include_dir="",
+                cluster16=cluster16,
+                ssh=None,
+                remote_dir=remote_dir,
+            )
+        finally:
+            tmp_cu_local.unlink(missing_ok=True)
+
+    if not comp_audit.ok and not (allow_spills and not comp_audit.error.startswith("nvcc")):
+        return {
+            "ok": False,
+            "stage": "compile_ptxas",
+            "preset": preset,
+            "fn_name": target_fn,
+            "arch": nvcc_arch,
+            "dsl_arch": dsl_arch,
+            "format": mode,
+            "emit_meta": emit_meta,
+            "compile_audit": asdict(comp_audit),
+            "error": comp_audit.error,
+        }
+
+    # 3. Gate 2: Static SASS PDL safety audit on Blackwell sm_120a.
+    pdl_audit: PdlAudit | None = None
+    if run_pdl_audit and nvcc_arch == "sm_120a":
+        pdl_audit = audit_pdl_source(
+            source,
+            fn_name=target_fn,
+            arch=nvcc_arch,
+            cluster16=cluster16,
+            ssh=ssh,
+            remote_dir=remote_dir,
+        )
+        if not pdl_audit.ok:
+            return {
+                "ok": False,
+                "stage": "pdl_audit",
+                "preset": preset,
+                "fn_name": target_fn,
+                "arch": nvcc_arch,
+                "dsl_arch": dsl_arch,
+                "format": mode,
+                "emit_meta": emit_meta,
+                "compile_audit": asdict(comp_audit),
+                "pdl_audit": asdict(pdl_audit),
+                "error": pdl_audit.error,
+            }
+
+    # 4. Deploy override into SIPHON_JIT_DIR (`nvrtc` `.cu` or `cubin`).
+    target_jit_dir = str(jit_dir) if jit_dir is not None else f"/tmp/siphon_dsl_jit_{target_fn}_{nvcc_arch}_{mode}"
+    deploy_res = deploy_override(
+        fn_name=target_fn,
+        source_text=source,
+        arch=nvcc_arch,
+        mode=mode,
+        out_dir=target_jit_dir,
+        compile_opts=compile_opts,
+        max_dynamic_smem=dyn_smem,
+        cluster16=cluster16,
+        allow_spills=allow_spills,
+        ssh=ssh,
+        remote_dir=remote_dir,
+    )
+    if not deploy_res.get("ok"):
+        return {
+            "ok": False,
+            "stage": "deploy_override",
+            "preset": preset,
+            "fn_name": target_fn,
+            "arch": nvcc_arch,
+            "dsl_arch": dsl_arch,
+            "format": mode,
+            "jit_dir": target_jit_dir,
+            "emit_meta": emit_meta,
+            "compile_audit": asdict(comp_audit),
+            "pdl_audit": asdict(pdl_audit) if pdl_audit else None,
+            "deploy": deploy_res,
+            "error": deploy_res.get("error", "deploy_override failed"),
+        }
+
+    # 5. Optional live GPU parity + timed decode evaluation via `eval_override`.
+    eval_res: dict[str, Any] | None = None
+    if model_path:
+        eval_res = eval_override(
+            model_path=model_path,
+            jit_dir=target_jit_dir,
+            siphon_bin=siphon_bin,
+            steps=steps,
+            parity_steps=parity_steps,
+            weights=weights,
+            lm_head=lm_head,
+            kv=kv,
+            gdn_state=gdn_state,
+            parity_gdn_state=parity_gdn_state,
+            check_parity=check_parity,
+            run_baseline=run_baseline,
+            extra_args=extra_args,
+            ssh=ssh,
+            remote_dir=remote_dir,
+            lock=lock,
+        )
+
+    ok = (
+        (comp_audit.ok or allow_spills)
+        and (pdl_audit is None or pdl_audit.ok)
+        and bool(deploy_res.get("ok"))
+        and (eval_res is None or bool(eval_res.get("ok")))
+    )
+    return {
+        "ok": ok,
+        "preset": preset,
+        "fn_name": target_fn,
+        "arch": nvcc_arch,
+        "dsl_arch": dsl_arch,
+        "format": mode,
+        "jit_dir": target_jit_dir,
+        "emit_meta": emit_meta,
+        "compile_audit": asdict(comp_audit),
+        "pdl_audit": asdict(pdl_audit) if pdl_audit else None,
+        "deploy": deploy_res,
+        "eval": eval_res,
     }

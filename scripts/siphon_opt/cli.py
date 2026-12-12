@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .codegen import EMITTERS, KERNEL_SPECS, emit_kernel
-from .jit import deploy_override, eval_override
+from .jit import deploy_override, dsl_eval, eval_override
 from .oracle import evaluate_all
 from .probe import TIERS, probe_hardware, resolve_tier
 from .tuner import eval_candidate, list_cached_profiles, sweep_kernel, tune_profile
@@ -140,6 +140,33 @@ def main(argv: list[str] | None = None) -> int:
     p_eo.add_argument("--no-baseline", action="store_true", help="Skip baseline comparison run")
     _add_remote_args(p_eo)
 
+    p_de = sub.add_parser(
+        "dsl-eval",
+        help="Emit a Rust DSL preset, audit with nvcc + pdl_audit.py, deploy to SIPHON_JIT_DIR, and eval live",
+    )
+    p_de.add_argument("preset", help="DSL preset name or path to a KernelProgram JSON file")
+    p_de.add_argument("--arch", default="cuda-sm120a", help="Target arch (cuda-sm120a, sm_120a, cuda-sm89, sm_89)")
+    p_de.add_argument("--format", default="nvrtc", choices=("nvrtc", "cu", "cubin", "ptx"))
+    p_de.add_argument("--fn", help="Override target kernel symbol name (default: emitted entry_symbol)")
+    p_de.add_argument("--jit-dir", help="Target SIPHON_JIT_DIR override directory")
+    p_de.add_argument("--model", help="Model checkpoint directory on target host for live parity + tok/s eval")
+    p_de.add_argument("--siphon-bin", default="./target/release/siphon")
+    p_de.add_argument("--steps", type=int, default=200)
+    p_de.add_argument("--parity-steps", type=int, default=64)
+    p_de.add_argument("--weights", default="nvfp4")
+    p_de.add_argument("--lm-head", default="nvfp4")
+    p_de.add_argument("--kv", default="fp8")
+    p_de.add_argument("--gdn-state", default="fp8")
+    p_de.add_argument("--parity-gdn-state", default="fp16")
+    p_de.add_argument("--extra-arg", action="append", help="Extra flag passed to `siphon bench` (default: --no-mtp)")
+    p_de.add_argument("--compile-opt", action="append", help="Extra NVRTC/nvcc flag (repeatable)")
+    p_de.add_argument("--no-parity", action="store_true", help="Skip --check-parity")
+    p_de.add_argument("--no-baseline", action="store_true", help="Skip baseline comparison run")
+    p_de.add_argument("--no-pdl", action="store_true", help="Skip scripts/pdl_audit.py check")
+    p_de.add_argument("--no-cluster16", action="store_true", help="Compile with -DSIPHON_CLUSTER16=0")
+    p_de.add_argument("--allow-spills", action="store_true", help="Allow register spills")
+    _add_remote_args(p_de)
+
     args = ap.parse_args(argv)
 
     if args.cmd == "probe":
@@ -261,6 +288,36 @@ def main(argv: list[str] | None = None) -> int:
             run_baseline=not args.no_baseline,
             extra_args=args.extra_arg,
             jit_include=args.jit_include,
+            ssh=args.ssh,
+            remote_dir=args.remote_dir,
+            lock=args.lock or None,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "dsl-eval":
+        res = dsl_eval(
+            preset=args.preset,
+            arch=args.arch,
+            mode=args.format,
+            fn_name=args.fn,
+            jit_dir=args.jit_dir,
+            model_path=args.model,
+            siphon_bin=args.siphon_bin,
+            steps=args.steps,
+            parity_steps=args.parity_steps,
+            weights=args.weights,
+            lm_head=args.lm_head,
+            kv=args.kv,
+            gdn_state=args.gdn_state,
+            parity_gdn_state=args.parity_gdn_state,
+            check_parity=not args.no_parity,
+            run_baseline=not args.no_baseline,
+            extra_args=args.extra_arg,
+            cluster16=not args.no_cluster16,
+            run_pdl_audit=not args.no_pdl,
+            allow_spills=args.allow_spills,
+            compile_opts=args.compile_opt,
             ssh=args.ssh,
             remote_dir=args.remote_dir,
             lock=args.lock or None,

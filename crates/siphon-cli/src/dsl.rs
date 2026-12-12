@@ -110,12 +110,12 @@ pub(crate) fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
 fn run_list() {
     println!("Built-in Tile-Schedule DSL presets:");
     println!(
-        "  {:<32} {:<18} {:<10} {:<5}  description",
+        "  {:<36} {:<18} {:<10} {:<5}  description",
         "name", "op", "encoding", "pdl"
     );
     for p in all_presets() {
         println!(
-            "  {:<32} {:<18} {:<10} {:<5}  {}",
+            "  {:<36} {:<18} {:<10} {:<5}  {}",
             p.name,
             p.body.kind_name(),
             p.body.primary_encoding().short_name(),

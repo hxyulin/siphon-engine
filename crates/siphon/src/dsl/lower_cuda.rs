@@ -52,6 +52,7 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             *out_enc,
             *grouped_experts,
             program,
+            is_sm89,
             pdl_enabled,
             req,
         ),
@@ -72,6 +73,7 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             *act_enc,
             *out_enc,
             program,
+            is_sm89,
             pdl_enabled,
             req,
         ),
@@ -88,6 +90,7 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             *one_plus_weight,
             *residual_add,
             program,
+            arch,
             pdl_enabled,
             req,
         ),
@@ -97,6 +100,7 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             weight_enc,
             act_enc,
             out_enc,
+            grouped_experts,
         } => emit_swiglu_fused(
             &mut src,
             &entry_symbol,
@@ -105,7 +109,9 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             *weight_enc,
             *act_enc,
             *out_enc,
+            *grouped_experts,
             program,
+            is_sm89,
             pdl_enabled,
             req,
         ),
@@ -120,6 +126,7 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             *top_k,
             *weight_enc,
             program,
+            is_sm89,
             pdl_enabled,
             req,
         ),
@@ -138,6 +145,7 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             *kv_enc,
             *split_kv,
             program,
+            is_sm89,
             pdl_enabled,
             req,
         ),
@@ -152,6 +160,7 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             *num_heads,
             *state_enc,
             program,
+            is_sm89,
             pdl_enabled,
             req,
         ),
@@ -220,7 +229,11 @@ fn cluster_attr(sched: &TileSchedule, is_sm89: bool) -> String {
     if is_sm89 {
         String::new()
     } else if let ReduceScope::Cluster { size } = sched.reduce_scope {
-        format!("SIPHON_CLUSTER_DIMS({size}) ")
+        if size > 8 {
+            format!("SIPHON_CLUSTER16_DIMS({size}) ")
+        } else {
+            format!("SIPHON_CLUSTER_DIMS({size}) ")
+        }
     } else {
         String::new()
     }
@@ -248,16 +261,42 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          #endif\n\
          \n\
          #if SIPHON_SM89\n\
+         #undef SIPHON_CLUSTER16\n\
+         #define SIPHON_CLUSTER16 0\n\
+         #elif !defined(SIPHON_CLUSTER16)\n\
+         #define SIPHON_CLUSTER16 1\n\
+         #endif\n\
+         \n\
+         #if SIPHON_SM89\n\
          #define SIPHON_CLUSTER_DIMS(x)\n\
          #else\n\
          #define SIPHON_CLUSTER_DIMS(x) __cluster_dims__(x, 1, 1)\n\
          #endif\n\
          \n\
+         #if SIPHON_CLUSTER16\n\
+         #define SIPHON_CLUSTER16_DIMS(x) __cluster_dims__(x, 1, 1)\n\
+         #else\n\
+         #define SIPHON_CLUSTER16_DIMS(x)\n\
+         #endif\n\
+         \n\
          #include <cuda_bf16.h>\n\
          #include <cuda_fp16.h>\n\
          #include <cuda_fp8.h>\n\
+         #if !defined(__CUDACC_RTC__)\n\
          #include <cmath>\n\
          #include <cstdint>\n\
+         #else\n\
+         #if !defined(UINT8_MAX)\n\
+         typedef signed char int8_t;\n\
+         typedef unsigned char uint8_t;\n\
+         typedef short int16_t;\n\
+         typedef unsigned short uint16_t;\n\
+         typedef int int32_t;\n\
+         typedef unsigned int uint32_t;\n\
+         typedef long long int64_t;\n\
+         typedef unsigned long long uint64_t;\n\
+         #endif\n\
+         #endif\n\
          \n\
          namespace siphon_dsl {{\n\
          \n\
@@ -277,6 +316,42 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          #endif\n\
          }}\n\
          \n\
+         __device__ __forceinline__ uint32_t cluster_cta_rank() {{\n\
+         #if !SIPHON_SM89\n\
+             uint32_t r;\n\
+             asm volatile(\"mov.u32 %0, %%cluster_ctarank;\" : \"=r\"(r));\n\
+             return r;\n\
+         #else\n\
+             return 0u;\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float ld_cluster_f32(uint32_t addr, uint32_t rank) {{\n\
+         #if !SIPHON_SM89\n\
+             uint32_t remote;\n\
+             float v;\n\
+             asm volatile(\"mapa.shared::cluster.u32 %0, %1, %2;\" : \"=r\"(remote) : \"r\"(addr), \"r\"(rank));\n\
+             asm volatile(\"ld.shared::cluster.f32 %0, [%1];\" : \"=f\"(v) : \"r\"(remote) : \"memory\");\n\
+             return v;\n\
+         #else\n\
+             (void)addr;\n\
+             (void)rank;\n\
+             return 0.0f;\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void cluster_barrier_arrive() {{\n\
+         #if !SIPHON_SM89\n\
+             asm volatile(\"barrier.cluster.arrive.release.aligned;\" ::: \"memory\");\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void cluster_barrier_wait() {{\n\
+         #if !SIPHON_SM89\n\
+             asm volatile(\"barrier.cluster.wait.acquire.aligned;\" ::: \"memory\");\n\
+         #endif\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ uint64_t evict_first_policy() {{\n\
              uint64_t policy;\n\
              asm volatile(\"createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\" : \"=l\"(policy));\n\
@@ -289,6 +364,23 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              asm volatile(\"ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {{%0, %1, %2, %3}}, [%4], %5;\"\n\
                           : \"=r\"(v.x), \"=r\"(v.y), \"=r\"(v.z), \"=r\"(v.w)\n\
                           : \"l\"(p), \"l\"(policy));\n\
+             return v;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint4 load_weight_evict_256b(const void* p, uint64_t policy) {{\n\
+             uint4 v;\n\
+             asm volatile(\n\
+                 \"ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {{%0, %1, %2, %3}}, [%4], %5;\"\n\
+                 : \"=r\"(v.x), \"=r\"(v.y), \"=r\"(v.z), \"=r\"(v.w)\n\
+                 : \"l\"(p), \"l\"(policy));\n\
+             return v;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint2 load_weight_u2(const void* p) {{\n\
+             uint2 v;\n\
+             asm volatile(\"ld.global.L1::no_allocate.v2.u32 {{%0, %1}}, [%2];\"\n\
+                          : \"=r\"(v.x), \"=r\"(v.y)\n\
+                          : \"l\"(p));\n\
              return v;\n\
          }}\n\
          \n\
@@ -343,6 +435,47 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return __half2(raw);\n\
          }}\n\
          \n\
+         __device__ __forceinline__ float2 e2m1x2_to_float2(uint32_t byte) {{\n\
+             return __half22float2(e2m1x2_to_half2(byte));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float bf16_lo(uint32_t pair) {{ return __uint_as_float(pair << 16); }}\n\
+         __device__ __forceinline__ float bf16_hi(uint32_t pair) {{ return __uint_as_float(pair & 0xffff0000u); }}\n\
+         __device__ __forceinline__ float sigmoidf_fast(float x) {{ return 1.0f / (1.0f + expf(-x)); }}\n\
+         __device__ __forceinline__ float siluf(float x) {{ return x * sigmoidf_fast(x); }}\n\
+         \n\
+         // Exact 4-way ILP 16-element E2M1 x BF16 dot product matching qwen4.cu bit-for-bit.\n\
+         __device__ __forceinline__ float dot16_e2m1_bf16(\n\
+             const uint32_t* x_bf16x2, const uint32_t w0, const uint32_t w1) {{\n\
+             const uint4 x0 = reinterpret_cast<const uint4*>(x_bf16x2)[0];\n\
+             const uint4 x1 = reinterpret_cast<const uint4*>(x_bf16x2)[1];\n\
+             const float2 w00 = e2m1x2_to_float2(w0 & 0xffu);\n\
+             const float2 w01 = e2m1x2_to_float2((w0 >> 8) & 0xffu);\n\
+             const float2 w02 = e2m1x2_to_float2((w0 >> 16) & 0xffu);\n\
+             const float2 w03 = e2m1x2_to_float2(w0 >> 24);\n\
+             const float2 w10 = e2m1x2_to_float2(w1 & 0xffu);\n\
+             const float2 w11 = e2m1x2_to_float2((w1 >> 8) & 0xffu);\n\
+             const float2 w12 = e2m1x2_to_float2((w1 >> 16) & 0xffu);\n\
+             const float2 w13 = e2m1x2_to_float2(w1 >> 24);\n\
+             float a0 = fmaf(bf16_lo(x0.x), w00.x, 0.0f);\n\
+             float a1 = fmaf(bf16_hi(x0.x), w00.y, 0.0f);\n\
+             float a2 = fmaf(bf16_lo(x0.y), w01.x, 0.0f);\n\
+             float a3 = fmaf(bf16_hi(x0.y), w01.y, 0.0f);\n\
+             a0 = fmaf(bf16_lo(x0.z), w02.x, a0);\n\
+             a1 = fmaf(bf16_hi(x0.z), w02.y, a1);\n\
+             a2 = fmaf(bf16_lo(x0.w), w03.x, a2);\n\
+             a3 = fmaf(bf16_hi(x0.w), w03.y, a3);\n\
+             a0 = fmaf(bf16_lo(x1.x), w10.x, a0);\n\
+             a1 = fmaf(bf16_hi(x1.x), w10.y, a1);\n\
+             a2 = fmaf(bf16_lo(x1.y), w11.x, a2);\n\
+             a3 = fmaf(bf16_hi(x1.y), w11.y, a3);\n\
+             a0 = fmaf(bf16_lo(x1.z), w12.x, a0);\n\
+             a1 = fmaf(bf16_hi(x1.z), w12.y, a1);\n\
+             a2 = fmaf(bf16_lo(x1.w), w13.x, a2);\n\
+             a3 = fmaf(bf16_hi(x1.w), w13.y, a3);\n\
+             return (a0 + a1) + (a2 + a3);\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ float e4m3_to_f32(uint8_t bits) {{\n\
              const __half_raw h = __nv_cvt_fp8_to_halfraw(bits, __NV_E4M3);\n\
              return __half2float(__half(h));\n\
@@ -393,6 +526,46 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
                  : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1));\n\
          }}\n\
          \n\
+         // Blackwell sm_120a block-scaled NVFP4 MMA (M=16, N=8, K=64, 4x UE4M3 scales) with Ada sm_89 fallback.\n\
+         __device__ __forceinline__ void mma_mxf4nvf4_m16n8k64(\n\
+             float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,\n\
+             uint32_t scale_a, uint32_t scale_b) {{\n\
+         #if !SIPHON_SM89\n\
+             asm volatile(\n\
+                 \"mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.\"\n\
+                 \"e2m1.f32.ue4m3 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}}, {{%10}}, {{%11,%12}}, \"\n\
+                 \"{{%13}}, {{%14,%15}};\"\n\
+                 : \"+f\"(c[0]), \"+f\"(c[1]), \"+f\"(c[2]), \"+f\"(c[3])\n\
+                 : \"r\"(a[0]), \"r\"(a[1]), \"r\"(a[2]), \"r\"(a[3]), \"r\"(b0), \"r\"(b1),\n\
+                   \"r\"(scale_a), \"h\"(static_cast<uint16_t>(0)), \"h\"(static_cast<uint16_t>(0)),\n\
+                   \"r\"(scale_b), \"h\"(static_cast<uint16_t>(0)), \"h\"(static_cast<uint16_t>(0)));\n\
+         #else\n\
+             const float sa = e4m3_to_f32(static_cast<uint8_t>(scale_a & 0xffu));\n\
+             const float sb = e4m3_to_f32(static_cast<uint8_t>(scale_b & 0xffu));\n\
+             const float sc = sa * sb;\n\
+             const uint32_t bw[2] = {{b0, b1}};\n\
+             #pragma unroll\n\
+             for (int ri = 0; ri < 2; ++ri) {{\n\
+                 const uint32_t aw0 = a[ri * 2];\n\
+                 const uint32_t aw1 = a[ri * 2 + 1];\n\
+                 #pragma unroll\n\
+                 for (int ci = 0; ci < 2; ++ci) {{\n\
+                     __half2 acc_h = __float2half2_rn(0.0f);\n\
+                     const uint32_t bword = bw[ci];\n\
+                     #pragma unroll\n\
+                     for (int bi = 0; bi < 4; ++bi) {{\n\
+                         const __half2 ah0 = e2m1x2_to_half2((aw0 >> (bi * 8)) & 0xffu);\n\
+                         const __half2 ah1 = e2m1x2_to_half2((aw1 >> (bi * 8)) & 0xffu);\n\
+                         const __half2 bh = e2m1x2_to_half2((bword >> (bi * 8)) & 0xffu);\n\
+                         acc_h = __hfma2(ah0, bh, acc_h);\n\
+                         acc_h = __hfma2(ah1, bh, acc_h);\n\
+                     }}\n\
+                     c[ri * 2 + ci] = fmaf(sc, __low2float(acc_h) + __high2float(acc_h), c[ri * 2 + ci]);\n\
+                 }}\n\
+             }}\n\
+         #endif\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ float warp_reduce_sum(float v) {{\n\
          #pragma unroll\n\
              for (int offset = 16; offset >= 1; offset >>= 1) {{\n\
@@ -433,14 +606,18 @@ fn emit_quant_gemv(
     out_enc: QuantEncoding,
     grouped_experts: Option<usize>,
     program: &KernelProgram,
+    is_sm89: bool,
     pdl_enabled: bool,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     let sched = &program.schedule;
-    let is_sm89 = !pdl_enabled && !sched.pdl.enabled;
     let warps = sched.block_threads / 32;
     let rows_per_block = warps * sched.rows_per_warp;
-    let grid_x = (m as u32).div_ceil(rows_per_block);
+    let cluster_size = match sched.reduce_scope {
+        ReduceScope::Cluster { size } if !is_sm89 => Some(size),
+        _ => None,
+    };
+    let grid_x = (m as u32).div_ceil(rows_per_block) * u32::from(cluster_size.unwrap_or(1));
     let grid_y = grouped_experts.unwrap_or(1) as u32;
     let grid_z = sched.split_k;
 
@@ -550,10 +727,43 @@ fn emit_quant_gemv(
          (void)kDefaultM;\n\
          (void)kDefaultK;\n\
          const int lane = static_cast<int>(threadIdx.x) & 31;\n\
-         const int warp = static_cast<int>(threadIdx.x) >> 5;\n\
-         const int row_base = (static_cast<int>(blockIdx.x) * (kBlockThreads / 32) + warp) * kRowsPerWarp;",
+         const int warp = static_cast<int>(threadIdx.x) >> 5;",
         sched.block_threads, sched.rows_per_warp
     );
+
+    let cluster_guard = cluster_size.map(|sz| {
+        if sz > 8 {
+            "!SIPHON_SM89 && SIPHON_CLUSTER16"
+        } else {
+            "!SIPHON_SM89"
+        }
+    });
+
+    if let (Some(csize), Some(cguard)) = (cluster_size, cluster_guard) {
+        let _ = writeln!(
+            out,
+            "#if {cguard}\n\
+             constexpr int kClusterSize = {csize};\n\
+             const int cluster_rank = static_cast<int>(siphon_dsl::cluster_cta_rank());\n\
+             const int cluster_id = static_cast<int>(blockIdx.x) / kClusterSize;\n\
+             const int row_base = (cluster_id * kWarps + warp) * kRowsPerWarp;\n\
+             const int k_split_id = cluster_rank;\n\
+             const int k_splits = kClusterSize;\n\
+             __shared__ float cluster_partials[kWarps * kRowsPerWarp];\n\
+             #else\n\
+             const int row_base = (static_cast<int>(blockIdx.x) * kWarps + warp) * kRowsPerWarp;\n\
+             const int k_split_id = static_cast<int>(blockIdx.z);\n\
+             const int k_splits = static_cast<int>(gridDim.z);\n\
+             #endif"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    const int row_base = (static_cast<int>(blockIdx.x) * kWarps + warp) * kRowsPerWarp;\n\
+             const int k_split_id = static_cast<int>(blockIdx.z);\n\
+             const int k_splits = static_cast<int>(gridDim.z);"
+        );
+    }
 
     if grouped_experts.is_some() {
         let _ = writeln!(
@@ -584,8 +794,6 @@ fn emit_quant_gemv(
         out,
         "    const size_t row_bytes = {row_bytes_expr};\n\
          const int vecs_per_row = static_cast<int>(row_bytes / 16);\n\
-         const int k_split_id = static_cast<int>(blockIdx.z);\n\
-         const int k_splits = static_cast<int>(gridDim.z);\n\
          const int vec_begin = (vecs_per_row * k_split_id) / k_splits;\n\
          const int vec_end = (vecs_per_row * (k_split_id + 1)) / k_splits;\n\
          \n\
@@ -646,21 +854,8 @@ fn emit_quant_gemv(
     // Inner dot product for preloaded chunks + remaining chunks
     emit_cuda_gemv_chunk_body(out, weight_enc, load_call);
 
-    let _ = writeln!(
-        out,
-        "        float val = siphon_dsl::warp_reduce_sum(acc);\n\
-         const float outer_scale = outer_preload[r];"
-    );
+    let _ = writeln!(out, "        float val = siphon_dsl::warp_reduce_sum(acc);");
 
-    if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::BeforeEpilogue) {
-        let _ = writeln!(out, "        siphon_dsl::pdl_trigger();");
-    }
-
-    let _ = writeln!(out, "        if (lane == 0) {{");
-    let _ = writeln!(
-        out,
-        "            const int out_idx = static_cast<int>(expert_row_offset) + row;"
-    );
     let scatter_w = if req.weighted_scatter_add {
         "expert_weights[static_cast<int>(blockIdx.y)]"
     } else {
@@ -679,9 +874,80 @@ fn emit_quant_gemv(
         default_out_enc: effective_out_enc,
         indent: "            ",
     };
-    out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "    }}");
+    let epilogue_code = emit_cuda_epilogue(&program.epilogue, &epilogue_ctx);
+
+    if let Some(cguard) = cluster_guard {
+        let _ = writeln!(
+            out,
+            "#if {cguard}\n\
+             if (lane == 0) {{\n\
+                 cluster_partials[warp * kRowsPerWarp + r] = val;\n\
+             }}\n\
+             #else\n\
+             const float outer_scale = outer_preload[r];"
+        );
+        if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::BeforeEpilogue) {
+            let _ = writeln!(out, "        siphon_dsl::pdl_trigger();");
+        }
+        let _ = writeln!(
+            out,
+            "        if (lane == 0) {{\n\
+                 const int out_idx = static_cast<int>(expert_row_offset) + row;"
+        );
+        out.push_str(&epilogue_code);
+        let _ = writeln!(out, "        }}\n#endif\n    }}");
+
+        let _ = writeln!(
+            out,
+            "#if {cguard}\n\
+             // Stage 4: Cross-CTA DSMEM cluster split-K reduction via mapa.shared::cluster.u32.\n\
+             __syncthreads();\n\
+             siphon_dsl::cluster_barrier_arrive();\n\
+             siphon_dsl::cluster_barrier_wait();\n\
+             if (cluster_rank == 0) {{\n\
+                 #pragma unroll\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                     const int row = row_base + r;\n\
+                     if (row >= M) continue;\n\
+                     const uint32_t partial_addr = siphon_dsl::smem_addr(&cluster_partials[warp * kRowsPerWarp + r]);\n\
+                     const float peer_val = (lane < kClusterSize)\n\
+                         ? siphon_dsl::ld_cluster_f32(partial_addr, static_cast<uint32_t>(lane))\n\
+                         : 0.0f;\n\
+                     float val = siphon_dsl::warp_reduce_sum(peer_val);\n\
+                     const float outer_scale = outer_preload[r];"
+        );
+        if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::BeforeEpilogue) {
+            let _ = writeln!(out, "            siphon_dsl::pdl_trigger();");
+        }
+        let _ = writeln!(
+            out,
+            "            if (lane == 0) {{\n\
+                 const int out_idx = static_cast<int>(expert_row_offset) + row;"
+        );
+        out.push_str(&epilogue_code);
+        let _ = writeln!(
+            out,
+            "            }}\n\
+                 }}\n\
+             }}\n\
+             siphon_dsl::cluster_barrier_arrive();\n\
+             siphon_dsl::cluster_barrier_wait();\n\
+             #endif"
+        );
+    } else {
+        let _ = writeln!(out, "        const float outer_scale = outer_preload[r];");
+        if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::BeforeEpilogue) {
+            let _ = writeln!(out, "        siphon_dsl::pdl_trigger();");
+        }
+        let _ = writeln!(out, "        if (lane == 0) {{");
+        let _ = writeln!(
+            out,
+            "            const int out_idx = static_cast<int>(expert_row_offset) + row;"
+        );
+        out.push_str(&epilogue_code);
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}");
+    }
 
     if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
         let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
@@ -840,11 +1106,27 @@ fn emit_tiled_gemm(
     act_enc: QuantEncoding,
     out_enc: QuantEncoding,
     program: &KernelProgram,
+    is_sm89: bool,
     pdl_enabled: bool,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     let sched = &program.schedule;
-    let is_sm89 = !pdl_enabled && !sched.pdl.enabled;
+    let use_mxf4 = sched.mma == MmaInst::CudaMxf4Nvf4Sm120
+        || (weight_enc == QuantEncoding::Nvfp4 && act_enc == QuantEncoding::Nvfp4);
+    if use_mxf4 {
+        return emit_tiled_gemm_mxf4nvf4(
+            out,
+            sym,
+            m,
+            n,
+            k,
+            out_enc,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        );
+    }
     let tm = sched.tile_m.max(16);
     let tn = sched.tile_n.max(16);
     let tk = sched.tile_k.max(16);
@@ -1087,6 +1369,296 @@ fn emit_tiled_gemm(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
+    reason = "Emits Blackwell mxf4nvf4 block-scaled m16n8k64 Tensor Core GEMM with cp.async pipeline and sm_89 fallback."
+)]
+fn emit_tiled_gemm_mxf4nvf4(
+    out: &mut String,
+    sym: &str,
+    m: usize,
+    n: usize,
+    k: usize,
+    out_enc: QuantEncoding,
+    program: &KernelProgram,
+    is_sm89: bool,
+    pdl_enabled: bool,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let tm = sched.tile_m.max(16);
+    let tn = sched.tile_n.max(16);
+    let tk = sched.tile_k.max(64).div_ceil(64) * 64;
+    let stages = sched.stages.max(1);
+    let grid_x = (n as u32).div_ceil(tn);
+    let grid_y = (m as u32).div_ceil(tm);
+    let grid_z = sched.split_k;
+
+    let effective_out_enc = req.quantize_out.unwrap_or(out_enc);
+    let out_ty = if req.split_k_atomic_add {
+        "float"
+    } else {
+        effective_out_enc.cuda_storage_type()
+    };
+
+    let mut params = vec![
+        ptr_param("uint8_t", "a", ArgRole::ActivationIn, true, pdl_enabled),
+        ptr_param(
+            "uint8_t",
+            "a_scales",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param("uint8_t", "b", ArgRole::ReadOnlyWeight, true, pdl_enabled),
+        ptr_param(
+            "uint8_t",
+            "b_scales",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param(
+            "float",
+            "global_scale",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param(out_ty, "out", ArgRole::Output, false, pdl_enabled),
+    ];
+    if req.needs_residual {
+        params.push(ptr_param(
+            "__nv_bfloat16",
+            "residual",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ));
+    }
+    if req.needs_bias {
+        params.push(ptr_param(
+            "float",
+            "bias",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ));
+    }
+    params.push("int M".to_owned());
+    params.push("int N".to_owned());
+    params.push("int K".to_owned());
+    params.push("int pdl_active".to_owned());
+
+    let use_cp_async = sched.load_policy == LoadPolicy::CpAsync && stages >= 2;
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ {}__launch_bounds__({}, {})\nvoid {sym}(\n    {}\n) {{",
+        cluster_attr(sched, is_sm89),
+        sched.block_threads,
+        sched.occupancy.min_blocks_per_sm,
+        params.join(",\n    ")
+    );
+    let _ = writeln!(
+        out,
+        "    constexpr int kTileM = {tm};\n\
+         constexpr int kTileN = {tn};\n\
+         constexpr int kTileK = {tk};\n\
+         constexpr int kTileKBytes = kTileK / 2;\n\
+         constexpr int kTileKScales = kTileK / 16;\n\
+         constexpr int kStages = {stages};\n\
+         constexpr int kBlockThreads = {};\n\
+         constexpr int kDefaultM = {m};\n\
+         constexpr int kDefaultN = {n};\n\
+         constexpr int kDefaultK = {k};\n\
+         (void)kDefaultM; (void)kDefaultN; (void)kDefaultK;\n\
+         const int tile_m0 = static_cast<int>(blockIdx.y) * kTileM;\n\
+         const int tile_n0 = static_cast<int>(blockIdx.x) * kTileN;\n\
+         const int tid = static_cast<int>(threadIdx.x);\n\
+         const int warp = tid >> 5;\n\
+         const int lane = tid & 31;\n\
+         const int k_bytes = K >> 1;\n\
+         const int k_scales = K >> 4;\n\
+         __shared__ alignas(16) uint8_t smem_a[kStages][kTileM * kTileKBytes];\n\
+         __shared__ alignas(16) uint8_t smem_b[kStages][kTileN * kTileKBytes];\n\
+         __shared__ alignas(4) uint8_t smem_sa[kStages][kTileM * kTileKScales];\n\
+         __shared__ alignas(4) uint8_t smem_sb[kStages][kTileN * kTileKScales];",
+        sched.block_threads
+    );
+
+    if pdl_enabled {
+        let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_wait(); }}");
+    } else {
+        let _ = writeln!(out, "    (void)pdl_active;");
+    }
+
+    if use_cp_async {
+        let _ = writeln!(
+            out,
+            "\n    // Multi-stage cp.async.cg.shared.global NVFP4 tile + UE4M3 scale pipeline ({stages} stages).\n\
+             auto issue_stage = [&](int stage, int k0) {{\n\
+                 const int kb0 = k0 >> 1;\n\
+                 const int ks0 = k0 >> 4;\n\
+                 const int total_a_vecs = (kTileM * kTileKBytes) / 16;\n\
+                 for (int v = tid; v < total_a_vecs; v += kBlockThreads) {{\n\
+                     const int byte_off = v * 16;\n\
+                     const int r = byte_off / kTileKBytes;\n\
+                     const int c = byte_off % kTileKBytes;\n\
+                     if (tile_m0 + r < M && kb0 + c + 16 <= k_bytes) {{\n\
+                         const uint8_t* src = a + static_cast<size_t>(tile_m0 + r) * k_bytes + (kb0 + c);\n\
+                         siphon_dsl::cp_async16_cg(&smem_a[stage][byte_off], src);\n\
+                     }}\n\
+                 }}\n\
+                 const int total_b_vecs = (kTileN * kTileKBytes) / 16;\n\
+                 for (int v = tid; v < total_b_vecs; v += kBlockThreads) {{\n\
+                     const int byte_off = v * 16;\n\
+                     const int r = byte_off / kTileKBytes;\n\
+                     const int c = byte_off % kTileKBytes;\n\
+                     if (tile_n0 + r < N && kb0 + c + 16 <= k_bytes) {{\n\
+                         const uint8_t* src = b + static_cast<size_t>(tile_n0 + r) * k_bytes + (kb0 + c);\n\
+                         siphon_dsl::cp_async16_cg(&smem_b[stage][byte_off], src);\n\
+                     }}\n\
+                 }}\n\
+                 siphon_dsl::cp_async_commit();\n\
+                 for (int idx = tid; idx < kTileM * kTileKScales; idx += kBlockThreads) {{\n\
+                     const int r = idx / kTileKScales;\n\
+                     const int c = idx % kTileKScales;\n\
+                     smem_sa[stage][idx] = (a_scales != nullptr && tile_m0 + r < M && ks0 + c < k_scales)\n\
+                         ? a_scales[static_cast<size_t>(tile_m0 + r) * k_scales + (ks0 + c)] : static_cast<uint8_t>(0x38u);\n\
+                 }}\n\
+                 for (int idx = tid; idx < kTileN * kTileKScales; idx += kBlockThreads) {{\n\
+                     const int r = idx / kTileKScales;\n\
+                     const int c = idx % kTileKScales;\n\
+                     smem_sb[stage][idx] = (b_scales != nullptr && tile_n0 + r < N && ks0 + c < k_scales)\n\
+                         ? b_scales[static_cast<size_t>(tile_n0 + r) * k_scales + (ks0 + c)] : static_cast<uint8_t>(0x38u);\n\
+                 }}\n\
+             }};\n\
+             const int num_k_tiles = (K + kTileK - 1) / kTileK;\n\
+             #pragma unroll\n\
+             for (int s = 0; s < kStages - 1; ++s) {{\n\
+                 if (s < num_k_tiles) {{\n\
+                     issue_stage(s, s * kTileK);\n\
+                 }}\n\
+             }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "\n    auto load_stage_sync = [&](int stage, int k0) {{\n\
+                 const int kb0 = k0 >> 1;\n\
+                 const int ks0 = k0 >> 4;\n\
+                 for (int idx = tid; idx < kTileM * kTileKBytes; idx += kBlockThreads) {{\n\
+                     const int r = idx / kTileKBytes;\n\
+                     const int c = idx % kTileKBytes;\n\
+                     smem_a[stage][idx] = (tile_m0 + r < M && kb0 + c < k_bytes)\n\
+                         ? a[static_cast<size_t>(tile_m0 + r) * k_bytes + (kb0 + c)] : 0u;\n\
+                 }}\n\
+                 for (int idx = tid; idx < kTileN * kTileKBytes; idx += kBlockThreads) {{\n\
+                     const int r = idx / kTileKBytes;\n\
+                     const int c = idx % kTileKBytes;\n\
+                     smem_b[stage][idx] = (tile_n0 + r < N && kb0 + c < k_bytes)\n\
+                         ? b[static_cast<size_t>(tile_n0 + r) * k_bytes + (kb0 + c)] : 0u;\n\
+                 }}\n\
+                 for (int idx = tid; idx < kTileM * kTileKScales; idx += kBlockThreads) {{\n\
+                     const int r = idx / kTileKScales;\n\
+                     const int c = idx % kTileKScales;\n\
+                     smem_sa[stage][idx] = (a_scales != nullptr && tile_m0 + r < M && ks0 + c < k_scales)\n\
+                         ? a_scales[static_cast<size_t>(tile_m0 + r) * k_scales + (ks0 + c)] : static_cast<uint8_t>(0x38u);\n\
+                 }}\n\
+                 for (int idx = tid; idx < kTileN * kTileKScales; idx += kBlockThreads) {{\n\
+                     const int r = idx / kTileKScales;\n\
+                     const int c = idx % kTileKScales;\n\
+                     smem_sb[stage][idx] = (b_scales != nullptr && tile_n0 + r < N && ks0 + c < k_scales)\n\
+                         ? b_scales[static_cast<size_t>(tile_n0 + r) * k_scales + (ks0 + c)] : static_cast<uint8_t>(0x38u);\n\
+                 }}\n\
+                 __syncthreads();\n\
+             }};\n\
+             const int num_k_tiles = (K + kTileK - 1) / kTileK;"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "\n    float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};\n\
+         const int warp_m = (warp / 2) * 16;\n\
+         const int warp_n = (warp % 2) * 8;\n\
+         for (int kt = 0; kt < num_k_tiles; ++kt) {{\n\
+             const int stage = kt % kStages;"
+    );
+
+    if use_cp_async {
+        let pending = stages.saturating_sub(2);
+        let _ = writeln!(
+            out,
+            "        const int next_kt = kt + kStages - 1;\n\
+             if (next_kt < num_k_tiles) {{\n\
+                 issue_stage(next_kt % kStages, next_kt * kTileK);\n\
+             }}\n\
+             siphon_dsl::cp_async_wait<{pending}>();\n\
+             __syncthreads();"
+        );
+    } else {
+        let _ = writeln!(out, "        load_stage_sync(stage, kt * kTileK);");
+    }
+
+    let _ = writeln!(
+        out,
+        "        #pragma unroll\n\
+         for (int kk = 0; kk < kTileK; kk += 64) {{\n\
+             const int a_row0 = (warp_m + (lane >> 2)) % kTileM;\n\
+             const int a_row1 = (warp_m + (lane >> 2) + 8) % kTileM;\n\
+             const int kb0 = (kk >> 1) + (lane & 3) * 4;\n\
+             const int kb1 = kb0 + 16;\n\
+             uint32_t a_frag[4];\n\
+             a_frag[0] = *reinterpret_cast<const uint32_t*>(&smem_a[stage][a_row0 * kTileKBytes + kb0]);\n\
+             a_frag[1] = *reinterpret_cast<const uint32_t*>(&smem_a[stage][a_row1 * kTileKBytes + kb0]);\n\
+             a_frag[2] = *reinterpret_cast<const uint32_t*>(&smem_a[stage][a_row0 * kTileKBytes + kb1]);\n\
+             a_frag[3] = *reinterpret_cast<const uint32_t*>(&smem_a[stage][a_row1 * kTileKBytes + kb1]);\n\
+             const int b_row = (warp_n + (lane >> 2)) % kTileN;\n\
+             const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_b[stage][b_row * kTileKBytes + kb0]);\n\
+             const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_b[stage][b_row * kTileKBytes + kb1]);\n\
+             const int ks0 = kk >> 4;\n\
+             const uint32_t scale_a = *reinterpret_cast<const uint32_t*>(&smem_sa[stage][a_row0 * kTileKScales + ks0]);\n\
+             const uint32_t scale_b = *reinterpret_cast<const uint32_t*>(&smem_sb[stage][b_row * kTileKScales + ks0]);\n\
+             siphon_dsl::mma_mxf4nvf4_m16n8k64(acc, a_frag, b0, b1, scale_a, scale_b);\n\
+         }}\n\
+         __syncthreads();\n\
+         }}\n\
+         \n\
+         // Store 16x8 block-scaled NVFP4 MMA accumulators with fused epilogue.\n\
+         const float g_scale = (global_scale != nullptr) ? *global_scale : 1.0f;\n\
+         const int out_rows[2] = {{tile_m0 + warp_m + (lane >> 2), tile_m0 + warp_m + (lane >> 2) + 8}};\n\
+         const int out_cols[2] = {{tile_n0 + warp_n + (lane & 3) * 2, tile_n0 + warp_n + (lane & 3) * 2 + 1}};\n\
+         #pragma unroll\n\
+         for (int ri = 0; ri < 2; ++ri) {{\n\
+             #pragma unroll\n\
+             for (int ci = 0; ci < 2; ++ci) {{\n\
+                 const int r = out_rows[ri];\n\
+                 const int c = out_cols[ci];\n\
+                 if (r < M && c < N) {{\n\
+                     const int out_idx = r * N + c;\n\
+                     float val = acc[ri * 2 + ci];"
+    );
+    let epilogue_ctx = EpilogueContext {
+        acc: "val",
+        gate: "val",
+        outer_scale: "g_scale",
+        residual_expr: "siphon_dsl::load_act_f32(residual, out_idx)",
+        bias_expr: "bias[c]",
+        scatter_weight: "1.0f",
+        out_buf: "out",
+        out_scale_buf: "nullptr",
+        out_idx: "out_idx",
+        default_out_enc: effective_out_enc,
+        indent: "                    ",
+    };
+    out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
+    let _ = writeln!(out, "                }}\n            }}\n        }}\n}}");
+
+    [grid_x, grid_y, grid_z]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "Passes unpacked KernelBody::RmsNorm fields directly for CUDA codegen."
 )]
 fn emit_rms_norm(
@@ -1097,11 +1669,12 @@ fn emit_rms_norm(
     one_plus_weight: bool,
     residual_add: bool,
     program: &KernelProgram,
+    arch: TargetArch,
     pdl_enabled: bool,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     let sched = &program.schedule;
-    let is_sm89 = !pdl_enabled && !sched.pdl.enabled;
+    let is_sm89 = arch == TargetArch::CudaSm89;
     let effective_out_enc = req.quantize_out.unwrap_or(QuantEncoding::Bf16);
     let out_ty = effective_out_enc.cuda_storage_type();
 
@@ -1252,12 +1825,25 @@ fn emit_swiglu_fused(
     weight_enc: QuantEncoding,
     act_enc: QuantEncoding,
     out_enc: QuantEncoding,
+    grouped_experts: Option<usize>,
     program: &KernelProgram,
+    is_sm89: bool,
     pdl_enabled: bool,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
+    if let Some(top_k) = grouped_experts {
+        return emit_qwen4_experts_gate_up_nvfp4_decode(
+            out,
+            sym,
+            top_k,
+            hidden,
+            intermediate,
+            program,
+            is_sm89,
+            pdl_enabled,
+        );
+    }
     let sched = &program.schedule;
-    let is_sm89 = !pdl_enabled && !sched.pdl.enabled;
     let warps = sched.block_threads / 32;
     let rows_per_block = warps * sched.rows_per_warp;
     let grid_x = (intermediate as u32).div_ceil(rows_per_block);
@@ -1459,6 +2045,228 @@ fn emit_swiglu_fused(
     [grid_x, 1, 1]
 }
 
+/// Emits a 100% standalone, drop-in ABI-compatible Qwen 4 `B=1` routed expert NVFP4 gate+up+SwiGLU
+/// decode kernel (`qwen4_experts_gate_up_nvfp4_decode`) driven by `TileSchedule`:
+/// - Exact 12-parameter ABI (`x`, `topk_ids` without `__restrict__`; read-only weights/scales with `__restrict__`)
+/// - Zero SMEM, barrier-free direct-L1 `x` reads
+/// - Schedule-driven `LoadPolicy` (`EvictFirstL2` -> `L2::evict_first` + `L2::256B`) and `PdlPolicy`
+/// - Bit-exact 4-way ILP `dot16_e2m1_bf16` + BF16-rounded `siluf(g_bf) * u_bf` epilogue.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Emits exact drop-in ABI-compatible Qwen 4 grouped expert SwiGLU decode kernel."
+)]
+fn emit_qwen4_experts_gate_up_nvfp4_decode(
+    out: &mut String,
+    sym: &str,
+    default_top_k: usize,
+    default_hidden: usize,
+    default_inter: usize,
+    program: &KernelProgram,
+    is_sm89: bool,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let warps = sched.block_threads / 32;
+    let grid_x = ((default_top_k * default_inter) as u32).div_ceil(warps);
+
+    let params = [
+        ptr_param("__nv_bfloat16", "x", ArgRole::ActivationIn, true, true),
+        ptr_param("int32_t", "topk_ids", ArgRole::Metadata, true, true),
+        ptr_param("uint8_t", "gate_w", ArgRole::ReadOnlyWeight, true, true),
+        ptr_param("uint8_t", "gate_s", ArgRole::ReadOnlyWeight, true, true),
+        ptr_param("float", "gate_s2", ArgRole::ReadOnlyWeight, true, true),
+        ptr_param("uint8_t", "up_w", ArgRole::ReadOnlyWeight, true, true),
+        ptr_param("uint8_t", "up_s", ArgRole::ReadOnlyWeight, true, true),
+        ptr_param("float", "up_s2", ArgRole::ReadOnlyWeight, true, true),
+        "__nv_bfloat16* __restrict__ mid".to_owned(),
+        "int top_k".to_owned(),
+        "int inter".to_owned(),
+        "int hidden".to_owned(),
+    ];
+
+    let load_u4 = match sched.load_policy {
+        LoadPolicy::EvictFirstL2 => "siphon_dsl::load_weight_evict_256b",
+        LoadPolicy::StreamingCs => "siphon_dsl::load_weight_stream",
+        LoadPolicy::CachedCa | LoadPolicy::CpAsync | LoadPolicy::TmaBulk => {
+            "siphon_dsl::load_weight_ca"
+        }
+    };
+    let use_evict_pol = sched.load_policy == LoadPolicy::EvictFirstL2;
+
+    let _ = writeln!(
+        out,
+        "\n// Drop-in ABI-compatible Qwen 4 routed expert NVFP4 gate+up+SwiGLU decode kernel\n\
+         // (zero SMEM, barrier-free direct-L1 x, Grid: (top_k * ceil(inter / 4), 1, 1), Block: {}).\n\
+         extern \"C\" __global__ {}__launch_bounds__({}, {})\nvoid {sym}(\n    {}\n) {{",
+        sched.block_threads,
+        cluster_attr(sched, is_sm89),
+        sched.block_threads,
+        sched.occupancy.min_blocks_per_sm,
+        params.join(",\n    ")
+    );
+
+    if pdl_enabled {
+        let _ = writeln!(out, "    siphon_dsl::pdl_wait();");
+        if matches!(sched.pdl.trigger, PdlTrigger::EarlyStage(_)) {
+            let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "    constexpr int kDefaultTopK = {default_top_k};\n\
+         constexpr int kDefaultInter = {default_inter};\n\
+         constexpr int kDefaultHidden = {default_hidden};\n\
+         (void)kDefaultTopK; (void)kDefaultInter; (void)kDefaultHidden;\n\
+         const int warp = static_cast<int>(threadIdx.x) >> 5;\n\
+         const int lane = static_cast<int>(threadIdx.x) & 31;\n\
+         const int warps_per_cta = static_cast<int>(blockDim.x) >> 5;\n\
+         const int w_idx = static_cast<int>(blockIdx.x) * warps_per_cta + warp;\n\
+         if (w_idx >= top_k * inter) return;\n\
+         \n\
+         const int groups = hidden >> 4;\n\
+         const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x);\n\
+         \n\
+         if (groups == 128 && inter == 512) {{"
+    );
+
+    if use_evict_pol {
+        let _ = writeln!(
+            out,
+            "        const uint64_t pol = siphon_dsl::evict_first_policy();"
+        );
+    }
+
+    let gw0_expr = if use_evict_pol {
+        format!("{load_u4}(gw4 + lane, pol)")
+    } else {
+        format!("{load_u4}(gw4 + lane)")
+    };
+    let gw1_expr = if use_evict_pol {
+        format!("{load_u4}(gw4 + lane + 32, pol)")
+    } else {
+        format!("{load_u4}(gw4 + lane + 32)")
+    };
+    let uw0_expr = if use_evict_pol {
+        format!("{load_u4}(uw4 + lane, pol)")
+    } else {
+        format!("{load_u4}(uw4 + lane)")
+    };
+    let uw1_expr = if use_evict_pol {
+        format!("{load_u4}(uw4 + lane + 32, pol)")
+    } else {
+        format!("{load_u4}(uw4 + lane + 32)")
+    };
+
+    let _ = writeln!(
+        out,
+        "        const int slot = w_idx >> 9;\n\
+         const int n = w_idx & 511;\n\
+         const int e = topk_ids[slot];\n\
+         const uint64_t row_idx = static_cast<uint64_t>(e) * 512 + n;\n\
+         const uint4* gw4 = reinterpret_cast<const uint4*>(gate_w + row_idx * 1024);\n\
+         const uint4* uw4 = reinterpret_cast<const uint4*>(up_w + row_idx * 1024);\n\
+         const uint16_t* gs2 = reinterpret_cast<const uint16_t*>(gate_s + row_idx * 128);\n\
+         const uint16_t* us2 = reinterpret_cast<const uint16_t*>(up_s + row_idx * 128);\n\
+         \n\
+         const uint4 gw0 = {gw0_expr};\n\
+         const uint4 gw1 = {gw1_expr};\n\
+         const uint4 uw0 = {uw0_expr};\n\
+         const uint4 uw1 = {uw1_expr};\n\
+         const uint16_t gsc0 = gs2[lane];\n\
+         const uint16_t gsc1 = gs2[lane + 32];\n\
+         const uint16_t usc0 = us2[lane];\n\
+         const uint16_t usc1 = us2[lane + 32];\n\
+         const float g_s2 = gate_s2[e];\n\
+         const float u_s2 = up_s2[e];\n\
+         \n\
+         const int g0 = lane * 2;\n\
+         const int g1 = (lane + 32) * 2;\n\
+         float g_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&x_u32[g0 * 8], gw0.x, gw0.y),\n\
+                            siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 & 0xffu)), 0.0f);\n\
+         g_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&x_u32[(g0 + 1) * 8], gw0.z, gw0.w),\n\
+                      siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 >> 8)), g_acc);\n\
+         g_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&x_u32[g1 * 8], gw1.x, gw1.y),\n\
+                      siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 & 0xffu)), g_acc);\n\
+         g_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&x_u32[(g1 + 1) * 8], gw1.z, gw1.w),\n\
+                      siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 >> 8)), g_acc);\n\
+         \n\
+         float u_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&x_u32[g0 * 8], uw0.x, uw0.y),\n\
+                            siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 & 0xffu)), 0.0f);\n\
+         u_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&x_u32[(g0 + 1) * 8], uw0.z, uw0.w),\n\
+                      siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 >> 8)), u_acc);\n\
+         u_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&x_u32[g1 * 8], uw1.x, uw1.y),\n\
+                      siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 & 0xffu)), u_acc);\n\
+         u_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&x_u32[(g1 + 1) * 8], uw1.z, uw1.w),\n\
+                      siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 >> 8)), u_acc);\n\
+         \n\
+         g_acc = siphon_dsl::warp_reduce_sum(g_acc) * g_s2;\n\
+         u_acc = siphon_dsl::warp_reduce_sum(u_acc) * u_s2;"
+    );
+
+    if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::BeforeEpilogue) {
+        let _ = writeln!(out, "        siphon_dsl::pdl_trigger();");
+    }
+
+    let _ = writeln!(
+        out,
+        "        if (lane == 0) {{\n\
+             const float g_bf = __bfloat162float(__float2bfloat16_rn(g_acc));\n\
+             const float u_bf = __bfloat162float(__float2bfloat16_rn(u_acc));\n\
+             mid[static_cast<uint64_t>(slot) * 512 + n] = __float2bfloat16_rn(siphon_dsl::siluf(g_bf) * u_bf);\n\
+         }}"
+    );
+    if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+        let _ = writeln!(out, "        siphon_dsl::pdl_trigger();");
+    }
+
+    let _ = writeln!(
+        out,
+        "        return;\n\
+         }}\n\
+         \n\
+         const uint64_t w_row_bytes = static_cast<uint64_t>(hidden >> 1);\n\
+         const uint64_t s_row_bytes = static_cast<uint64_t>(hidden >> 4);\n\
+         const int slot = w_idx / inter;\n\
+         const int n = w_idx - slot * inter;\n\
+         const int e = topk_ids[slot];\n\
+         const uint64_t row_idx = static_cast<uint64_t>(e) * inter + n;\n\
+         const uint2* gw = reinterpret_cast<const uint2*>(gate_w + row_idx * w_row_bytes);\n\
+         const uint8_t* gs = gate_s + row_idx * s_row_bytes;\n\
+         const uint2* uw = reinterpret_cast<const uint2*>(up_w + row_idx * w_row_bytes);\n\
+         const uint8_t* us = up_s + row_idx * s_row_bytes;\n\
+         float g_acc = 0.0f;\n\
+         float u_acc = 0.0f;\n\
+         for (int grp = lane; grp < groups; grp += 32) {{\n\
+             const uint32_t* xp = &x_u32[grp * 8];\n\
+             const uint2 gv = siphon_dsl::load_weight_u2(gw + grp);\n\
+             const uint2 uv = siphon_dsl::load_weight_u2(uw + grp);\n\
+             g_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(xp, gv.x, gv.y), siphon_dsl::e4m3_to_f32(gs[grp]), g_acc);\n\
+             u_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(xp, uv.x, uv.y), siphon_dsl::e4m3_to_f32(us[grp]), u_acc);\n\
+         }}\n\
+         g_acc = siphon_dsl::warp_reduce_sum(g_acc) * gate_s2[e];\n\
+         u_acc = siphon_dsl::warp_reduce_sum(u_acc) * up_s2[e];"
+    );
+    if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::BeforeEpilogue) {
+        let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+    }
+    let _ = writeln!(
+        out,
+        "    if (lane == 0) {{\n\
+             const float g_bf = __bfloat162float(__float2bfloat16_rn(g_acc));\n\
+             const float u_bf = __bfloat162float(__float2bfloat16_rn(u_acc));\n\
+             mid[static_cast<uint64_t>(slot) * inter + n] = __float2bfloat16_rn(siphon_dsl::siluf(g_bf) * u_bf);\n\
+         }}"
+    );
+    if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+        let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+    }
+    let _ = writeln!(out, "}}");
+
+    [grid_x, 1, 1]
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -1471,11 +2279,11 @@ fn emit_moe_combine(
     top_k: usize,
     weight_enc: QuantEncoding,
     program: &KernelProgram,
+    is_sm89: bool,
     pdl_enabled: bool,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     let sched = &program.schedule;
-    let is_sm89 = !pdl_enabled && !sched.pdl.enabled;
     let warps = sched.block_threads / 32;
     let rows_per_block = warps * sched.rows_per_warp;
     let grid_x = (hidden as u32).div_ceil(rows_per_block);
@@ -1644,11 +2452,11 @@ fn emit_attention_decode(
     kv_enc: QuantEncoding,
     split_kv: usize,
     program: &KernelProgram,
+    is_sm89: bool,
     pdl_enabled: bool,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     let sched = &program.schedule;
-    let is_sm89 = !pdl_enabled && !sched.pdl.enabled;
     let kv_ty = kv_enc.cuda_storage_type();
 
     let params = [
@@ -1770,11 +2578,11 @@ fn emit_recurrent_gdn(
     num_heads: usize,
     state_enc: QuantEncoding,
     program: &KernelProgram,
+    is_sm89: bool,
     pdl_enabled: bool,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     let sched = &program.schedule;
-    let is_sm89 = !pdl_enabled && !sched.pdl.enabled;
     let st_ty = state_enc.cuda_storage_type();
 
     let params = [

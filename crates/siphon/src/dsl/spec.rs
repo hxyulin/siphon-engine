@@ -282,6 +282,9 @@ pub enum KernelBody {
         act_enc: QuantEncoding,
         /// Output tensor encoding.
         out_enc: QuantEncoding,
+        /// Optional top-k routed expert count (enables Qwen 4 drop-in grouped MoE decode ABI).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grouped_experts: Option<usize>,
     },
     /// MoE expert down-projection + top-K weighted scatter-add combine into hidden state.
     MoeCombine {

@@ -356,4 +356,131 @@ mod tests {
             assert_ne!(emitted.source, "");
         }
     }
+
+    #[test]
+    fn blackwell_mxf4nvf4_tc_gemm_and_cluster16_gemv_emit_genuine_ptx_and_sm89_fallbacks() {
+        assert_eq!(PRESET_NAMES.len(), 9);
+        assert_eq!(all_presets().len(), 9);
+
+        // 1. Blackwell mxf4nvf4 Tensor Core GEMM
+        let tc = presets::qwen4_nvfp4_tc_gemm_sm120();
+        let tc_sm120 = tc
+            .emit(TargetArch::CudaSm120a)
+            .expect("mxf4nvf4 GEMM must emit on sm_120a");
+        assert!(tc_sm120.source.contains(
+            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1."
+        ));
+        assert!(tc_sm120.source.contains("e2m1.f32.ue4m3"));
+        assert!(
+            tc_sm120
+                .source
+                .contains("siphon_dsl::mma_mxf4nvf4_m16n8k64")
+        );
+        assert!(tc_sm120.source.contains("cp.async.cg.shared.global"));
+        assert!(tc_sm120.source.contains("#if !SIPHON_SM89"));
+
+        let tc_sm89 = tc
+            .adapted_for(TargetArch::CudaSm89)
+            .emit(TargetArch::CudaSm89)
+            .expect("adapted mxf4nvf4 GEMM must emit on sm_89");
+        assert!(tc_sm89.source.contains("e2m1x2_to_f16x2_sm89"));
+        assert!(tc_sm89.source.contains("__hfma2"));
+
+        // 2. Blackwell cluster16 DSMEM cross-CTA GEMV
+        let c16 = presets::qwen4_nvfp4_gemv_cluster16_sm120();
+        let c16_sm120 = c16
+            .emit(TargetArch::CudaSm120a)
+            .expect("cluster16 GEMV must emit on sm_120a");
+        assert!(c16_sm120.source.contains("SIPHON_CLUSTER16_DIMS(16)"));
+        assert!(c16_sm120.source.contains("mov.u32 %0, %%cluster_ctarank;"));
+        assert!(c16_sm120.source.contains("mapa.shared::cluster.u32"));
+        assert!(c16_sm120.source.contains("ld.shared::cluster.f32"));
+        assert!(
+            c16_sm120
+                .source
+                .contains("barrier.cluster.arrive.release.aligned;")
+        );
+        assert!(
+            c16_sm120
+                .source
+                .contains("barrier.cluster.wait.acquire.aligned;")
+        );
+        assert!(
+            c16_sm120
+                .source
+                .contains("#if !SIPHON_SM89 && SIPHON_CLUSTER16")
+        );
+        assert!(c16_sm120.launch_grid[0].is_multiple_of(16));
+
+        let c16_sm89 = c16
+            .adapted_for(TargetArch::CudaSm89)
+            .emit(TargetArch::CudaSm89)
+            .expect("adapted cluster16 GEMV must emit on sm_89");
+        assert!(
+            !c16_sm89
+                .source
+                .contains("SIPHON_CLUSTER16_DIMS(16) __launch_bounds__")
+        );
+    }
+
+    #[test]
+    fn qwen4_experts_gate_up_nvfp4_decode_matches_exact_dropin_abi_and_pdl_safety() {
+        let prog = presets::qwen4_experts_gate_up_nvfp4_decode();
+        let sm120 = prog
+            .emit(TargetArch::CudaSm120a)
+            .expect("drop-in preset must emit on sm_120a");
+        assert_eq!(sm120.entry_symbol, "qwen4_experts_gate_up_nvfp4_decode");
+        assert_eq!(sm120.launch_grid, [1024, 1, 1]);
+        assert_eq!(sm120.launch_block, [128, 1, 1]);
+        assert_eq!(sm120.dynamic_smem_bytes, 0);
+        assert!(sm120.pdl_safe);
+        assert!(!sm120.source.contains("ld.global.nc"));
+
+        let sig_start = sm120
+            .source
+            .find("void qwen4_experts_gate_up_nvfp4_decode(")
+            .expect("drop-in signature must exist");
+        let sig_rest = &sm120.source[sig_start..];
+        let sig_end = sig_rest.find(") {").expect("signature end");
+        let params_block = &sig_rest[..sig_end];
+        for expected in [
+            "const __nv_bfloat16* x,",
+            "const int32_t* topk_ids,",
+            "const uint8_t* __restrict__ gate_w,",
+            "const uint8_t* __restrict__ gate_s,",
+            "const float* __restrict__ gate_s2,",
+            "const uint8_t* __restrict__ up_w,",
+            "const uint8_t* __restrict__ up_s,",
+            "const float* __restrict__ up_s2,",
+            "__nv_bfloat16* __restrict__ mid,",
+            "int top_k,",
+            "int inter,",
+            "int hidden",
+        ] {
+            assert!(
+                params_block.contains(expected),
+                "missing expected drop-in ABI param `{expected}` in:\n{params_block}"
+            );
+        }
+        assert!(!params_block.contains("__restrict__ x"));
+        assert!(!params_block.contains("__restrict__ topk_ids"));
+
+        let body = &sig_rest[sig_end..];
+        let wait_pos = body.find("siphon_dsl::pdl_wait();").expect("pdl_wait");
+        let trig_pos = body
+            .find("siphon_dsl::pdl_trigger();")
+            .expect("pdl_trigger");
+        let topk_pos = body.find("topk_ids[slot]").expect("topk_ids load");
+        assert!(wait_pos < trig_pos && trig_pos < topk_pos);
+        assert!(!body.contains("__shared__"));
+        assert!(!body.contains("__syncthreads"));
+
+        // Verify backward-compatible JSON deserialization when `grouped_experts` is omitted.
+        let legacy_json = presets::qwen4_nvfp4_gate_up_swiglu()
+            .to_json_pretty()
+            .expect("serialize legacy swiglu");
+        assert!(!legacy_json.contains("grouped_experts"));
+        let parsed = KernelProgram::from_json(&legacy_json).expect("deserialize legacy swiglu");
+        assert_eq!(parsed, presets::qwen4_nvfp4_gate_up_swiglu());
+    }
 }

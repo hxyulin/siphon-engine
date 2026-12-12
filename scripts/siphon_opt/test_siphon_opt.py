@@ -13,7 +13,9 @@ from siphon_opt.jit import (
     build_siphon_bench_cmd,
     default_jit_dir,
     deploy_override,
+    dsl_eval,
     eval_override,
+    normalize_dsl_arch,
     parse_jit_override_logs,
     sha256_bytes,
 )
@@ -348,6 +350,57 @@ class TestJitOverrides(unittest.TestCase):
         self.assertEqual(len(ev["overrides_loaded"]), 1)
         self.assertAlmostEqual(ev["tok_s_delta"], 2.8)
         self.assertGreater(ev["tok_s_pct_delta"], 0.0)
+
+    def test_dsl_eval_mocked_pipeline(self) -> None:
+        from siphon_opt.oracle import CompileAudit, KernelResource, PdlAudit
+
+        self.assertEqual(normalize_dsl_arch("cuda-sm120a"), ("cuda-sm120a", "sm_120a"))
+        self.assertEqual(normalize_dsl_arch("sm_89"), ("cuda-sm89", "sm_89"))
+        with self.assertRaises(ValueError):
+            normalize_dsl_arch("metal")
+
+        emitted_json = json.dumps({
+            "program_name": "qwen4_experts_gate_up_nvfp4_decode",
+            "entry_symbol": "qwen4_experts_gate_up_nvfp4_decode",
+            "source": 'extern "C" __global__ void qwen4_experts_gate_up_nvfp4_decode() {}\n',
+            "launch_grid": [1024, 1, 1],
+            "launch_block": [128, 1, 1],
+            "dynamic_smem_bytes": 0,
+            "pdl_safe": True,
+        })
+        emit_cp = mock.Mock(returncode=0, stdout=emitted_json, stderr="")
+        fake_comp = CompileAudit(
+            ok=True,
+            arch="sm_120a",
+            kernels=[KernelResource(name="qwen4_experts_gate_up_nvfp4_decode", arch="sm_120a", registers=48)],
+            max_regs=48,
+            zero_spill=True,
+        )
+        fake_pdl = PdlAudit(ok=True, checked=1, failed=0)
+        fake_eval = {"ok": True, "parity_ok": True, "output_exact_match": True, "tok_s_delta": 1.2}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jit_dir = Path(tmp) / "dsl_jit"
+            with (
+                mock.patch("siphon_opt.jit.run_shell", return_value=emit_cp),
+                mock.patch("siphon_opt.jit.gate_compile_ptxas", return_value=fake_comp),
+                mock.patch("siphon_opt.jit.audit_pdl_source", return_value=fake_pdl),
+                mock.patch("siphon_opt.jit.eval_override", return_value=fake_eval) as m_eval,
+            ):
+                res = dsl_eval(
+                    preset="qwen4_experts_gate_up_nvfp4_decode",
+                    arch="cuda-sm120a",
+                    mode="nvrtc",
+                    jit_dir=jit_dir,
+                    model_path="/models/qwen4-35b-a3b-nvfp4",
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["fn_name"], "qwen4_experts_gate_up_nvfp4_decode")
+            self.assertTrue((jit_dir / "qwen4_experts_gate_up_nvfp4_decode.cu").is_file())
+            self.assertTrue((jit_dir / "manifest.json").is_file())
+            self.assertTrue(res["compile_audit"]["zero_spill"])
+            self.assertTrue(res["pdl_audit"]["ok"])
+            m_eval.assert_called_once()
 
 
 class TestDslBench(unittest.TestCase):

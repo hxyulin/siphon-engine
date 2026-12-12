@@ -286,7 +286,10 @@ impl TileSchedule {
         let estimated = match *body {
             KernelBody::QuantGemv { k, act_enc, .. } => {
                 let x_bytes = act_enc.payload_row_bytes(k);
-                let reduce_bytes = if matches!(self.reduce_scope, ReduceScope::Block) {
+                let reduce_bytes = if matches!(
+                    self.reduce_scope,
+                    ReduceScope::Block | ReduceScope::Cluster { .. }
+                ) {
                     warps * (self.rows_per_warp as usize) * 4
                 } else {
                     0
@@ -304,12 +307,29 @@ impl TileSchedule {
                 let tk = self.tile_k as usize;
                 let a_tile = tm * act_enc.payload_row_bytes(tk);
                 let b_tile = tn * weight_enc.payload_row_bytes(tk);
-                stages * (a_tile + b_tile)
+                let scale_tile = if act_enc == QuantEncoding::Nvfp4
+                    || weight_enc == QuantEncoding::Nvfp4
+                    || self.mma == MmaInst::CudaMxf4Nvf4Sm120
+                {
+                    (tm + tn) * tk.div_ceil(16)
+                } else {
+                    0
+                };
+                stages * (a_tile + b_tile + scale_tile)
             }
             KernelBody::RmsNorm { .. } => warps * 4 + 64,
             KernelBody::SwiGluFused {
-                hidden, act_enc, ..
-            } => act_enc.payload_row_bytes(hidden) + warps * 8,
+                hidden,
+                act_enc,
+                grouped_experts,
+                ..
+            } => {
+                if grouped_experts.is_some() {
+                    0
+                } else {
+                    act_enc.payload_row_bytes(hidden) + warps * 8
+                }
+            }
             KernelBody::MoeCombine { .. } => warps * (self.rows_per_warp as usize) * 4 + 256,
             KernelBody::AttentionDecode { head_dim, .. } => head_dim * 4 + warps * 8,
             KernelBody::RecurrentGdnStep { head_dim, .. } => head_dim * 4 * 2 + warps * 4,
@@ -532,6 +552,15 @@ impl TileSchedule {
                     }
                 };
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
+                if matches!(
+                    body,
+                    KernelBody::SwiGluFused {
+                        grouped_experts: Some(_),
+                        ..
+                    }
+                ) {
+                    s.occupancy.min_blocks_per_sm = s.occupancy.min_blocks_per_sm.min(6);
+                }
                 s.clamp_smem_for_limit(body, CUDA_MAX_SMEM_BYTES);
             }
             TargetArch::CudaSm120a => {
@@ -647,12 +676,16 @@ fn validate_body(body: &KernelBody) -> anyhow::Result<()> {
         KernelBody::SwiGluFused {
             hidden,
             intermediate,
+            grouped_experts,
             ..
         } => {
             ensure!(
                 hidden > 0 && intermediate > 0,
                 "SwiGluFused hidden ({hidden}) and intermediate ({intermediate}) must be > 0"
             );
+            if let Some(e) = grouped_experts {
+                ensure!(e > 0, "SwiGluFused grouped_experts must be > 0");
+            }
         }
         KernelBody::MoeCombine { hidden, top_k, .. } => {
             ensure!(
