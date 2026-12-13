@@ -1117,28 +1117,48 @@ mod macos_impl {
     const EMBEDDED_MSL: &str = include_str!("kernels.metal");
     const MAX_KV_SPLITS: usize = 64;
     const SPLIT_KV_MIN_SEQ: usize = 256;
+    const ARGMAX_PARTS: usize = 128;
 
     const QWEN4_KERNELS: &[&str] = &[
         "siphon_embed_f16_to_f32",
         "siphon_linear_f16_f32",
         "siphon_linear_q4_g64_ext_f32",
+        "siphon_linear_q4_g64_1row_f32",
+        "siphon_linear_q4_g64_2row_u4_f32",
         "siphon_fused_gate_up_silu_f16",
         "siphon_fused_gate_up_silu_q4_g64",
         "siphon_gqa_decode_attn_f16",
         "siphon_gqa_decode_splitkv_part_f16",
         "siphon_gqa_decode_splitkv_reduce_f32",
         "siphon_sample_argmax_f32",
+        "siphon_argmax_part_f32",
+        "siphon_argmax_reduce_f32",
         "siphon_qwen4_rmsnorm_1p_f32",
         "siphon_qwen4_fused_add_rmsnorm_1p_f32",
         "siphon_qwen4_conv1d_silu_f32",
         "siphon_qwen4_gdn_step_f16",
+        "siphon_qwen4_gdn_in_proj_qkvz_ab_q4g64",
+        "siphon_qwen4_gdn_in_proj_qkvz_ab_f16",
+        "siphon_qwen4_gdn_conv_step_split_f16",
+        "siphon_qwen4_gdn_out_proj_rmsnorm_q4g64",
+        "siphon_qwen4_gdn_out_proj_rmsnorm_128_q4g64",
+        "siphon_qwen4_gdn_out_proj_rmsnorm_f16",
         "siphon_qwen4_rope_kv_write_f16",
+        "siphon_qwen4_rope_kv_write_256_f16",
         "siphon_qwen4_mul_sigmoid_f32",
+        "siphon_qwen4_gqa_decode_attn_gated_f16",
+        "siphon_qwen4_gqa_splitkv_reduce_gated_f32",
         "siphon_qwen4_moe_router_top8_f32",
+        "siphon_qwen4_moe_router_top8_256_f32",
         "siphon_qwen4_moe_gate_up_swiglu_q4g64",
         "siphon_qwen4_moe_gate_up_swiglu_f16",
+        "siphon_qwen4_moe_routed_and_shared_gu_256_q4g64",
+        "siphon_qwen4_moe_routed_and_shared_gu_256_f16",
         "siphon_qwen4_moe_down_combine_q4g64",
         "siphon_qwen4_moe_down_combine_f16",
+        "siphon_qwen4_moe_down_combine_fused_shared_q4g64",
+        "siphon_qwen4_moe_down_combine_fused_shared_512_q4g64",
+        "siphon_qwen4_moe_down_combine_fused_shared_f16",
         "siphon_qwen4_shared_down_gated_q4g64",
         "siphon_qwen4_shared_down_gated_f16",
         "siphon_qwen4_linear_f16_1row_f32",
@@ -1206,37 +1226,6 @@ mod macos_impl {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct ElementwiseParams {
-        n: u32,
-        _p0: u32,
-        _p1: u32,
-        _p2: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Qwen4Conv1dParams {
-        conv_dim: u32,
-        _p0: u32,
-        _p1: u32,
-        _p2: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Qwen4GdnStepParams {
-        num_k_heads: u32,
-        num_v_heads: u32,
-        head_k_dim: u32,
-        head_v_dim: u32,
-        eps: f32,
-        gate_is_sigmoid: u32,
-        _p0: u32,
-        _p1: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
     struct Qwen4RopeKvParams {
         num_q_heads: u32,
         num_kv_heads: u32,
@@ -1294,6 +1283,10 @@ mod macos_impl {
         intermediate_size: u32,
         groups_per_row: u32,
         top_k: u32,
+        expert_stride_u32: u32,
+        up_qs_off: u32,
+        gate_sb_off: u32,
+        up_sb_off: u32,
     }
 
     #[repr(C)]
@@ -1304,18 +1297,9 @@ mod macos_impl {
         groups_per_row: u32,
         top_k: u32,
         has_add: u32,
-        _p0: u32,
-        _p1: u32,
-        _p2: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Qwen4SharedDownParams {
-        intermediate_size: u32,
-        hidden_size: u32,
-        groups_per_row: u32,
-        _pad: u32,
+        expert_stride_u32: u32,
+        down_qs_off: u32,
+        down_sb_off: u32,
     }
 
     #[repr(C)]
@@ -1325,6 +1309,88 @@ mod macos_impl {
         vocab_size: u32,
         _p0: u32,
         _p1: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ArgmaxPartParams {
+        rows: u32,
+        vocab_size: u32,
+        num_parts: u32,
+        _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Qwen4GdnSplitParams {
+        num_k_heads: u32,
+        num_v_heads: u32,
+        head_k_dim: u32,
+        head_v_dim: u32,
+        eps: f32,
+        gate_is_sigmoid: u32,
+        conv_ring: u32,
+        splits_per_head: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Qwen4GdnOutProjParams {
+        in_features: u32,
+        out_features: u32,
+        groups_per_row: u32,
+        head_v_dim: u32,
+        num_v_heads: u32,
+        splits_per_head: u32,
+        eps: f32,
+        u2_head_shift: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Qwen4GdnInProjFusedParams {
+        in_features: u32,
+        qkvz_out: u32,
+        ab_out: u32,
+        qkvz_groups_per_row: u32,
+        ab_tgs: u32,
+        _p0: u32,
+        _p1: u32,
+        _p2: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Qwen4MoeRoutedGateUpParams {
+        in_features: u32,
+        intermediate_size: u32,
+        groups_per_row: u32,
+        num_experts: u32,
+        top_k: u32,
+        norm_topk_prob: u32,
+        expert_stride_u32: u32,
+        up_qs_off: u32,
+        gate_sb_off: u32,
+        up_sb_off: u32,
+        _p0: u32,
+        _p1: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Qwen4MoeDownFusedParams {
+        intermediate_size: u32,
+        shared_intermediate_size: u32,
+        hidden_size: u32,
+        groups_per_row: u32,
+        shared_groups_per_row: u32,
+        top_k: u32,
+        expert_stride_u32: u32,
+        down_qs_off: u32,
+        down_sb_off: u32,
+        _p0: u32,
+        _p1: u32,
+        _p2: u32,
     }
 
     enum LinearMat {
@@ -1433,19 +1499,62 @@ mod macos_impl {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct PackedExpertLayout {
+        expert_stride_u32: u32,
+        up_qs_off: u32,
+        gate_sb_off: u32,
+        up_sb_off: u32,
+        down_qs_off: u32,
+        down_sb_off: u32,
+        gu_qs_u32: usize,
+        gu_sb_u32: usize,
+        dn_qs_u32: usize,
+        dn_sb_u32: usize,
+    }
+
+    impl PackedExpertLayout {
+        fn new(hidden: usize, inter: usize) -> anyhow::Result<Self> {
+            let align4 = |n: usize| (n + 3) & !3;
+            let gu_groups = inter * (hidden / Q4_G64_BLOCK_SIZE);
+            let dn_groups = hidden * (inter / Q4_G64_BLOCK_SIZE);
+            let gu_qs_u32 = gu_groups * 8;
+            let gu_sb_u32 = gu_groups;
+            let dn_qs_u32 = dn_groups * 8;
+            let dn_sb_u32 = dn_groups;
+            let up_qs_off = align4(gu_qs_u32);
+            let gate_sb_off = up_qs_off + align4(gu_qs_u32);
+            let up_sb_off = gate_sb_off + align4(gu_sb_u32);
+            let down_qs_off = up_sb_off + align4(gu_sb_u32);
+            let down_sb_off = down_qs_off + align4(dn_qs_u32);
+            let expert_stride_u32 = down_sb_off + align4(dn_sb_u32);
+            Ok(Self {
+                expert_stride_u32: u32::try_from(expert_stride_u32)?,
+                up_qs_off: u32::try_from(up_qs_off)?,
+                gate_sb_off: u32::try_from(gate_sb_off)?,
+                up_sb_off: u32::try_from(up_sb_off)?,
+                down_qs_off: u32::try_from(down_qs_off)?,
+                down_sb_off: u32::try_from(down_sb_off)?,
+                gu_qs_u32,
+                gu_sb_u32,
+                dn_qs_u32,
+                dn_sb_u32,
+            })
+        }
+    }
+
     enum ExpertStack {
         Fp16 {
             gate: MetalBuffer,
             up: MetalBuffer,
             down: MetalBuffer,
         },
+        /// Single contiguous per-expert packed Q4G64 slab (`[gate_qs | up_qs | gate_sb | up_sb | down_qs | down_sb]`
+        /// per expert `e` -> 1.6875 MiB per expert fits inside a single 2 MiB Apple Silicon superpage,
+        /// cutting TLB walks by 6x and Metal buffer bindings across all 40 MoE layers!).
         Q4G64 {
-            gate_qs: MetalBuffer,
-            gate_sb: MetalBuffer,
-            up_qs: MetalBuffer,
-            up_sb: MetalBuffer,
-            down_qs: MetalBuffer,
-            down_sb: MetalBuffer,
+            packed: MetalBuffer,
+            layout: PackedExpertLayout,
         },
     }
 
@@ -1453,21 +1562,7 @@ mod macos_impl {
         const fn byte_len(&self) -> usize {
             match self {
                 Self::Fp16 { gate, up, down } => gate.byte_len() + up.byte_len() + down.byte_len(),
-                Self::Q4G64 {
-                    gate_qs,
-                    gate_sb,
-                    up_qs,
-                    up_sb,
-                    down_qs,
-                    down_sb,
-                } => {
-                    gate_qs.byte_len()
-                        + gate_sb.byte_len()
-                        + up_qs.byte_len()
-                        + up_sb.byte_len()
-                        + down_qs.byte_len()
-                        + down_sb.byte_len()
-                }
+                Self::Q4G64 { packed, .. } => packed.byte_len(),
             }
         }
     }
@@ -1589,7 +1684,7 @@ mod macos_impl {
     }
 
     struct GdnLayerState {
-        conv_state: MetalBuffer, // F32 [3, conv_dim]
+        conv_state: MetalBuffer, // F32 [4, conv_dim] ring buffer
         rec_state: MetalBuffer,  // F16 [num_v_heads, head_v_dim, head_k_dim]
     }
 
@@ -1601,9 +1696,9 @@ mod macos_impl {
         attn_delta: MetalBuffer,
         // GDN scratch (fused buffers: gdn_qkvz = [conv_dim + v_dim], gdn_ab = [2 * nv])
         gdn_qkvz: MetalBuffer,
-        gdn_qkv_conv: MetalBuffer,
         gdn_ab: MetalBuffer,
         gdn_out: MetalBuffer,
+        gdn_part_sq: MetalBuffer,
         // FullAttn scratch (fused buffer: full_qkv = [q_dim*2 + kv_dim*2])
         full_qkv: MetalBuffer,
         q_rot: MetalBuffer,
@@ -1622,6 +1717,8 @@ mod macos_impl {
         // Output
         logits: MetalBuffer,
         argmax: MetalBuffer,
+        argmax_vals: MetalBuffer,
+        argmax_idxs: MetalBuffer,
         dummy: MetalBuffer,
     }
 
@@ -1660,9 +1757,9 @@ mod macos_impl {
                 norm_h: device.new_shared_buffer(h * 4)?,
                 attn_delta: device.new_shared_buffer(h * 4)?,
                 gdn_qkvz: device.new_shared_buffer((conv_dim + v_dim) * 4)?,
-                gdn_qkv_conv: device.new_shared_buffer(conv_dim * 4)?,
                 gdn_ab: device.new_shared_buffer(2 * nv * 4)?,
                 gdn_out: device.new_shared_buffer(v_dim * 4)?,
+                gdn_part_sq: device.new_shared_buffer(nv * 4 * 4)?,
                 full_qkv: device.new_shared_buffer((q_dim * 2 + kv_dim * 2) * 4)?,
                 q_rot: device.new_shared_buffer(q_dim * 4)?,
                 q_gate: device.new_shared_buffer(q_dim * 4)?,
@@ -1678,6 +1775,8 @@ mod macos_impl {
                 moe_delta: device.new_shared_buffer(h * 4)?,
                 logits: device.new_shared_buffer(cfg.vocab_size * 4)?,
                 argmax: device.new_shared_buffer(4)?,
+                argmax_vals: device.new_shared_buffer(ARGMAX_PARTS * 4)?,
+                argmax_idxs: device.new_shared_buffer(ARGMAX_PARTS * 4)?,
                 dummy: device.new_shared_buffer(64)?,
             })
         }
@@ -1689,9 +1788,9 @@ mod macos_impl {
                 + self.norm_h.byte_len()
                 + self.attn_delta.byte_len()
                 + self.gdn_qkvz.byte_len()
-                + self.gdn_qkv_conv.byte_len()
                 + self.gdn_ab.byte_len()
                 + self.gdn_out.byte_len()
+                + self.gdn_part_sq.byte_len()
                 + self.full_qkv.byte_len()
                 + self.q_rot.byte_len()
                 + self.q_gate.byte_len()
@@ -1707,6 +1806,8 @@ mod macos_impl {
                 + self.moe_delta.byte_len()
                 + self.logits.byte_len()
                 + self.argmax.byte_len()
+                + self.argmax_vals.byte_len()
+                + self.argmax_idxs.byte_len()
                 + self.dummy.byte_len()
         }
     }
@@ -1820,6 +1921,7 @@ mod macos_impl {
         scratch: Qwen4Scratch,
         summary: Qwen4MetalSummary,
         pos: usize,
+        conv_ring_pos: usize,
         last_gpu_time_secs: f64,
     }
 
@@ -1897,7 +1999,7 @@ mod macos_impl {
                             )?,
                         };
                         let idx = gdn_states.len();
-                        let mut conv_state = device.new_shared_buffer(3 * conv_dim * 4)?;
+                        let mut conv_state = device.new_shared_buffer(4 * conv_dim * 4)?;
                         conv_state.zero_fill();
                         let mut rec_state = device.new_shared_buffer(
                             nv * cfg.linear_value_head_dim * cfg.linear_key_head_dim * 2,
@@ -1978,32 +2080,82 @@ mod macos_impl {
                                 down: upload_f16_from_f32(&device, &src_moe.expert_down)?,
                             },
                             MetalWeightFormat::Q4G64 => {
+                                let layout = PackedExpertLayout::new(h, inter)?;
                                 let (g_qs_v, g_sb_v) =
                                     quantize_f32_to_q4g64_par(&src_moe.expert_gate, ne * inter, h);
                                 let (u_qs_v, u_sb_v) =
                                     quantize_f32_to_q4g64_par(&src_moe.expert_up, ne * inter, h);
                                 let (d_qs_v, d_sb_v) =
                                     quantize_f32_to_q4g64_par(&src_moe.expert_down, ne * h, inter);
-                                let mut gate_qs = device.new_shared_buffer(g_qs_v.len() * 4)?;
-                                gate_qs.write_slice(&g_qs_v)?;
-                                let mut gate_sb = device.new_shared_buffer(g_sb_v.len() * 4)?;
-                                gate_sb.write_slice(&g_sb_v)?;
-                                let mut up_qs = device.new_shared_buffer(u_qs_v.len() * 4)?;
-                                up_qs.write_slice(&u_qs_v)?;
-                                let mut up_sb = device.new_shared_buffer(u_sb_v.len() * 4)?;
-                                up_sb.write_slice(&u_sb_v)?;
-                                let mut down_qs = device.new_shared_buffer(d_qs_v.len() * 4)?;
-                                down_qs.write_slice(&d_qs_v)?;
-                                let mut down_sb = device.new_shared_buffer(d_sb_v.len() * 4)?;
-                                down_sb.write_slice(&d_sb_v)?;
-                                ExpertStack::Q4G64 {
-                                    gate_qs,
-                                    gate_sb,
-                                    up_qs,
-                                    up_sb,
-                                    down_qs,
-                                    down_sb,
-                                }
+                                let stride = layout.expert_stride_u32 as usize;
+                                let mut packed = device.new_shared_buffer(ne * stride * 4)?;
+                                packed.zero_fill();
+                                let packed_bytes = packed.as_mut_bytes();
+                                packed_bytes
+                                    .par_chunks_mut(stride * 4)
+                                    .enumerate()
+                                    .for_each(|(e, slab)| {
+                                        let write_u32s =
+                                            |dst_bytes: &mut [u8], off_u32: usize, src: &[u32]| {
+                                                let dst = &mut dst_bytes
+                                                    [off_u32 * 4..(off_u32 + src.len()) * 4];
+                                                for (d, &w) in
+                                                    dst.as_chunks_mut::<4>().0.iter_mut().zip(src)
+                                                {
+                                                    *d = w.to_le_bytes();
+                                                }
+                                            };
+                                        let write_sbs = |dst_bytes: &mut [u8],
+                                                         off_u32: usize,
+                                                         src: &[Q4G64ScaleBias]| {
+                                            let dst = &mut dst_bytes
+                                                [off_u32 * 4..(off_u32 + src.len()) * 4];
+                                            for (d, sb) in
+                                                dst.as_chunks_mut::<4>().0.iter_mut().zip(src)
+                                            {
+                                                let w = u32::from(sb.scale_bits)
+                                                    | (u32::from(sb.bias_bits) << 16);
+                                                *d = w.to_le_bytes();
+                                            }
+                                        };
+                                        write_u32s(
+                                            slab,
+                                            0,
+                                            &g_qs_v
+                                                [e * layout.gu_qs_u32..(e + 1) * layout.gu_qs_u32],
+                                        );
+                                        write_u32s(
+                                            slab,
+                                            layout.up_qs_off as usize,
+                                            &u_qs_v
+                                                [e * layout.gu_qs_u32..(e + 1) * layout.gu_qs_u32],
+                                        );
+                                        write_sbs(
+                                            slab,
+                                            layout.gate_sb_off as usize,
+                                            &g_sb_v
+                                                [e * layout.gu_sb_u32..(e + 1) * layout.gu_sb_u32],
+                                        );
+                                        write_sbs(
+                                            slab,
+                                            layout.up_sb_off as usize,
+                                            &u_sb_v
+                                                [e * layout.gu_sb_u32..(e + 1) * layout.gu_sb_u32],
+                                        );
+                                        write_u32s(
+                                            slab,
+                                            layout.down_qs_off as usize,
+                                            &d_qs_v
+                                                [e * layout.dn_qs_u32..(e + 1) * layout.dn_qs_u32],
+                                        );
+                                        write_sbs(
+                                            slab,
+                                            layout.down_sb_off as usize,
+                                            &d_sb_v
+                                                [e * layout.dn_sb_u32..(e + 1) * layout.dn_sb_u32],
+                                        );
+                                    });
+                                ExpertStack::Q4G64 { packed, layout }
                             }
                             MetalWeightFormat::Q4 => anyhow::bail!("unsupported Q4"),
                         };
@@ -2158,7 +2310,7 @@ mod macos_impl {
                             )?,
                         };
                         let idx = gdn_states.len();
-                        let mut conv_state = device.new_shared_buffer(3 * conv_dim * 4)?;
+                        let mut conv_state = device.new_shared_buffer(4 * conv_dim * 4)?;
                         conv_state.zero_fill();
                         let mut rec_state = device.new_shared_buffer(
                             nv * cfg.linear_value_head_dim * cfg.linear_key_head_dim * 2,
@@ -2242,43 +2394,85 @@ mod macos_impl {
                             ExpertStack::Fp16 { gate, up, down }
                         }
                         MetalWeightFormat::Q4G64 => {
-                            let gu_groups = ne * inter * (h / Q4_G64_BLOCK_SIZE);
-                            let d_groups = ne * h * (inter / Q4_G64_BLOCK_SIZE);
-                            let mut gate_qs = device.new_shared_buffer(gu_groups * 8 * 4)?;
-                            let mut gate_sb = device.new_shared_buffer(gu_groups * 4)?;
-                            fill_q4g64_bufs_synthetic(
-                                &mut gate_qs,
-                                &mut gate_sb,
-                                ls ^ 0x42,
-                                0.35 * inv_h,
-                            );
+                            let layout = PackedExpertLayout::new(h, inter)?;
+                            let stride = layout.expert_stride_u32 as usize;
+                            let mut packed = device.new_shared_buffer(ne * stride * 4)?;
 
-                            let mut up_qs = device.new_shared_buffer(gu_groups * 8 * 4)?;
-                            let mut up_sb = device.new_shared_buffer(gu_groups * 4)?;
-                            fill_q4g64_bufs_synthetic(
-                                &mut up_qs,
-                                &mut up_sb,
-                                ls ^ 0x43,
-                                0.35 * inv_h,
-                            );
+                            let make_sb_lut = |scale: f32| -> [u32; 256] {
+                                let mut lut = [0u32; 256];
+                                for (i, slot) in lut.iter_mut().enumerate() {
+                                    let jitter = 0.75 + 0.5 * ((i as f32) / 255.0);
+                                    let s_val = (scale * 2.0 / 15.0) * jitter;
+                                    let b_val = -7.5 * s_val;
+                                    let pair = Q4G64ScaleBias {
+                                        scale_bits: f16::from_f32(s_val).to_bits(),
+                                        bias_bits: f16::from_f32(b_val).to_bits(),
+                                    };
+                                    *slot = u32::from(pair.scale_bits)
+                                        | (u32::from(pair.bias_bits) << 16);
+                                }
+                                lut
+                            };
+                            let gu_lut = make_sb_lut(0.35 * inv_h);
+                            let dn_lut = make_sb_lut(0.35 * inv_moe);
 
-                            let mut down_qs = device.new_shared_buffer(d_groups * 8 * 4)?;
-                            let mut down_sb = device.new_shared_buffer(d_groups * 4)?;
-                            fill_q4g64_bufs_synthetic(
-                                &mut down_qs,
-                                &mut down_sb,
-                                ls ^ 0x44,
-                                0.35 * inv_moe,
-                            );
+                            packed
+                                .as_mut_bytes()
+                                .par_chunks_mut(stride * 4)
+                                .enumerate()
+                                .for_each(|(e, slab)| {
+                                    let fill_qs = |dst: &mut [u8], seed: u64| {
+                                        let mut st = seed
+                                            ^ ((e as u64)
+                                                .wrapping_add(1)
+                                                .wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                                        for word in dst.as_chunks_mut::<8>().0 {
+                                            st ^= st << 13;
+                                            st ^= st >> 7;
+                                            st ^= st << 17;
+                                            *word = st.to_le_bytes();
+                                        }
+                                    };
+                                    let fill_sb =
+                                        |dst: &mut [u8], lut: &[u32; 256], seed_idx: usize| {
+                                            let mut idx = seed_idx;
+                                            for elem in dst.as_chunks_mut::<4>().0 {
+                                                *elem = lut[idx & 255].to_le_bytes();
+                                                idx = idx.wrapping_add(1);
+                                            }
+                                        };
+                                    fill_qs(&mut slab[0..layout.gu_qs_u32 * 4], ls ^ 0x42);
+                                    let up_b = (layout.up_qs_off as usize) * 4;
+                                    fill_qs(
+                                        &mut slab[up_b..up_b + layout.gu_qs_u32 * 4],
+                                        ls ^ 0x43,
+                                    );
+                                    let gsb_b = (layout.gate_sb_off as usize) * 4;
+                                    fill_sb(
+                                        &mut slab[gsb_b..gsb_b + layout.gu_sb_u32 * 4],
+                                        &gu_lut,
+                                        e.wrapping_mul(17),
+                                    );
+                                    let usb_b = (layout.up_sb_off as usize) * 4;
+                                    fill_sb(
+                                        &mut slab[usb_b..usb_b + layout.gu_sb_u32 * 4],
+                                        &gu_lut,
+                                        e.wrapping_mul(23),
+                                    );
+                                    let dqs_b = (layout.down_qs_off as usize) * 4;
+                                    fill_qs(
+                                        &mut slab[dqs_b..dqs_b + layout.dn_qs_u32 * 4],
+                                        ls ^ 0x44,
+                                    );
+                                    let dsb_b = (layout.down_sb_off as usize) * 4;
+                                    fill_sb(
+                                        &mut slab[dsb_b..dsb_b + layout.dn_sb_u32 * 4],
+                                        &dn_lut,
+                                        e.wrapping_mul(31),
+                                    );
+                                });
 
-                            ExpertStack::Q4G64 {
-                                gate_qs,
-                                gate_sb,
-                                up_qs,
-                                up_sb,
-                                down_qs,
-                                down_sb,
-                            }
+                            ExpertStack::Q4G64 { packed, layout }
                         }
                         MetalWeightFormat::Q4 => anyhow::bail!("unsupported Q4"),
                     };
@@ -2391,11 +2585,12 @@ mod macos_impl {
                         .active_byte_len(cfg.num_experts, cfg.num_experts_per_tok);
             }
 
+            let logical_conv_bytes = 3 * cfg.linear_conv_dim() * 4;
             let gdn_state_bytes: usize = gdn_states
                 .iter()
-                .map(|s| s.conv_state.byte_len() + s.rec_state.byte_len())
+                .map(|s| logical_conv_bytes + s.rec_state.byte_len())
                 .sum();
-            // Each decode step reads and writes the full conv_state + rec_state once per GDN layer.
+            // Each decode step reads and writes the logical conv_state + rec_state once per GDN layer.
             let gdn_state_rw_bytes_per_tok = gdn_state_bytes * 2;
             let kv_cache_bytes = kv_cache.as_ref().map_or(0, MetalKvCache::total_bytes);
             let kv_bytes_per_ctx_tok =
@@ -2434,6 +2629,7 @@ mod macos_impl {
                 scratch,
                 summary,
                 pos: 0,
+                conv_ring_pos: 0,
                 last_gpu_time_secs: 0.0,
             })
         }
@@ -2478,6 +2674,7 @@ mod macos_impl {
                 kv.reset_slot(0);
             }
             self.pos = 0;
+            self.conv_ring_pos = 0;
         }
 
         /// Sets the logical decode position for long-context KV benchmarking (`0..capacity`).
@@ -2507,6 +2704,18 @@ mod macos_impl {
             mat: &LinearMat,
             out: &MetalBuffer,
         ) -> anyhow::Result<()> {
+            self.encode_linear_sg(batch, x, mat, out, 8)
+        }
+
+        fn encode_linear_sg(
+            &self,
+            batch: &mut MetalCommandBatch,
+            x: &MetalBuffer,
+            mat: &LinearMat,
+            out: &MetalBuffer,
+            sg_per_tg: usize,
+        ) -> anyhow::Result<()> {
+            let rows_per_tg = sg_per_tg * 2;
             match mat {
                 LinearMat::Fp16 {
                     w,
@@ -2529,8 +2738,8 @@ mod macos_impl {
                             (out.raw_handle(), 0),
                         ],
                         &params,
-                        (u32::try_from(out_features.div_ceil(16))?, 1, 1),
-                        (32, 8, 1),
+                        (u32::try_from(out_features.div_ceil(rows_per_tg))?, 1, 1),
+                        (32, u32::try_from(sg_per_tg)?, 1),
                     )
                 }
                 LinearMat::Q4G64 {
@@ -2550,24 +2759,45 @@ mod macos_impl {
                         _p1: 0,
                         _p2: 0,
                     };
-                    batch.dispatch(
-                        self.pso("siphon_linear_q4_g64_ext_f32")?,
-                        &[
-                            (x.raw_handle(), 0),
-                            (qs.raw_handle(), 0),
-                            (sb.raw_handle(), 0),
-                            (self.scratch.dummy.raw_handle(), 0),
-                            (self.scratch.dummy.raw_handle(), 0),
-                            (out.raw_handle(), 0),
-                        ],
-                        &params,
-                        (u32::try_from(out_features.div_ceil(16))?, 1, 1),
-                        (32, 8, 1),
-                    )
+                    if *out_features <= 2048 {
+                        batch.dispatch(
+                            self.pso("siphon_linear_q4_g64_2row_u4_f32")?,
+                            &[
+                                (x.raw_handle(), 0),
+                                (qs.raw_handle(), 0),
+                                (sb.raw_handle(), 0),
+                                (self.scratch.dummy.raw_handle(), 0),
+                                (self.scratch.dummy.raw_handle(), 0),
+                                (out.raw_handle(), 0),
+                            ],
+                            &params,
+                            (u32::try_from(out_features.div_ceil(4))?, 1, 1),
+                            (32, 2, 1),
+                        )
+                    } else {
+                        batch.dispatch(
+                            self.pso("siphon_linear_q4_g64_ext_f32")?,
+                            &[
+                                (x.raw_handle(), 0),
+                                (qs.raw_handle(), 0),
+                                (sb.raw_handle(), 0),
+                                (self.scratch.dummy.raw_handle(), 0),
+                                (self.scratch.dummy.raw_handle(), 0),
+                                (out.raw_handle(), 0),
+                            ],
+                            &params,
+                            (u32::try_from(out_features.div_ceil(rows_per_tg))?, 1, 1),
+                            (32, u32::try_from(sg_per_tg)?, 1),
+                        )
+                    }
                 }
             }
         }
 
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "internal helper dispatching 1-row FP16 GEMV with explicit dims and SG count"
+        )]
         fn encode_fp16_1row_linear(
             &self,
             batch: &mut MetalCommandBatch,
@@ -2576,6 +2806,7 @@ mod macos_impl {
             in_features: usize,
             out_features: usize,
             out: &MetalBuffer,
+            sg_per_tg: usize,
         ) -> anyhow::Result<()> {
             let params = LinearF16Params {
                 rows: 1,
@@ -2591,75 +2822,128 @@ mod macos_impl {
                     (out.raw_handle(), 0),
                 ],
                 &params,
-                (u32::try_from(out_features.div_ceil(4))?, 1, 1),
-                (32, 4, 1),
+                (u32::try_from(out_features.div_ceil(sg_per_tg))?, 1, 1),
+                (32, u32::try_from(sg_per_tg)?, 1),
             )
         }
 
+        fn begin_cmd(&self) -> anyhow::Result<MetalCommandBatch> {
+            self.queue.begin_batch()
+        }
+
+        #[expect(
+            clippy::too_many_lines,
+            reason = "encodes concurrent in_proj_ab/qkvz, fused ring-conv+GDN, and out_proj"
+        )]
         fn encode_gdn_layer(
             &self,
             batch: &mut MetalCommandBatch,
             gdn: &GdnLayerWeights,
             st: &GdnLayerState,
+            conv_ring: u32,
         ) -> anyhow::Result<()> {
             let h = self.cfg.hidden_size;
-            let conv_dim = self.cfg.linear_conv_dim();
             let nv = self.cfg.linear_num_value_heads;
+            let dv = self.cfg.linear_value_head_dim;
+            let dk = self.cfg.linear_key_head_dim;
+            let v_dim = self.cfg.linear_value_dim();
 
-            // Fused in_proj_qkvz ([conv_dim + v_dim, hidden]) + fused in_proj_ab ([2*nv, hidden])
-            self.encode_linear(
-                batch,
-                &self.scratch.norm_h,
-                &gdn.in_proj_qkvz,
-                &self.scratch.gdn_qkvz,
-            )?;
-            self.encode_fp16_1row_linear(
-                batch,
-                &self.scratch.norm_h,
-                &gdn.in_proj_ab,
-                h,
-                2 * nv,
-                &self.scratch.gdn_ab,
-            )?;
+            // Wave 1: Single mega-kernel fusing FP16 `in_proj_ab` + Q4G64/FP16 `in_proj_qkvz`!
+            // Runs `in_proj_ab` on the first `ab_tgs` TGs alongside `in_proj_qkvz` (zero tail,
+            // zero extra dispatch, 100% overlap inside tracked `MTLDispatchTypeSerial`!).
+            let ab_out = 2 * nv;
+            let sgs_in = 8usize;
+            let ab_tgs = ab_out.div_ceil(sgs_in);
+            match &gdn.in_proj_qkvz {
+                LinearMat::Q4G64 {
+                    qs,
+                    sb,
+                    out_features,
+                    groups_per_row,
+                    ..
+                } => {
+                    let qkvz_tgs = out_features.div_ceil(sgs_in * 2);
+                    let fp = Qwen4GdnInProjFusedParams {
+                        in_features: u32::try_from(h)?,
+                        qkvz_out: u32::try_from(*out_features)?,
+                        ab_out: u32::try_from(ab_out)?,
+                        qkvz_groups_per_row: u32::try_from(*groups_per_row)?,
+                        ab_tgs: u32::try_from(ab_tgs)?,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    };
+                    batch.dispatch(
+                        self.pso("siphon_qwen4_gdn_in_proj_qkvz_ab_q4g64")?,
+                        &[
+                            (self.scratch.norm_h.raw_handle(), 0),
+                            (qs.raw_handle(), 0),
+                            (sb.raw_handle(), 0),
+                            (gdn.in_proj_ab.raw_handle(), 0),
+                            (self.scratch.gdn_qkvz.raw_handle(), 0),
+                            (self.scratch.gdn_ab.raw_handle(), 0),
+                        ],
+                        &fp,
+                        (u32::try_from(ab_tgs + qkvz_tgs)?, 1, 1),
+                        (32, u32::try_from(sgs_in)?, 1),
+                    )?;
+                }
+                LinearMat::Fp16 {
+                    w, out_features, ..
+                } => {
+                    let qkvz_tgs = out_features.div_ceil(sgs_in * 2);
+                    let fp = Qwen4GdnInProjFusedParams {
+                        in_features: u32::try_from(h)?,
+                        qkvz_out: u32::try_from(*out_features)?,
+                        ab_out: u32::try_from(ab_out)?,
+                        qkvz_groups_per_row: 0,
+                        ab_tgs: u32::try_from(ab_tgs)?,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    };
+                    batch.dispatch(
+                        self.pso("siphon_qwen4_gdn_in_proj_qkvz_ab_f16")?,
+                        &[
+                            (self.scratch.norm_h.raw_handle(), 0),
+                            (w.raw_handle(), 0),
+                            (gdn.in_proj_ab.raw_handle(), 0),
+                            (self.scratch.gdn_qkvz.raw_handle(), 0),
+                            (self.scratch.gdn_ab.raw_handle(), 0),
+                        ],
+                        &fp,
+                        (u32::try_from(ab_tgs + qkvz_tgs)?, 1, 1),
+                        (32, u32::try_from(sgs_in)?, 1),
+                    )?;
+                }
+            }
             batch.barrier()?;
 
-            // Causal depthwise conv1d (k=4) + SiLU
-            let conv_p = Qwen4Conv1dParams {
-                conv_dim: u32::try_from(conv_dim)?,
-                _p0: 0,
-                _p1: 0,
-                _p2: 0,
+            // Wave 2: Fused ring-buffered conv1d_silu + split-V-head F16 GDN recurrence
+            let splits_per_head = if dv >= 128 && dv.is_multiple_of(4) {
+                4usize
+            } else if dv >= 32 && dv.is_multiple_of(2) {
+                2usize
+            } else {
+                1usize
+            };
+            let gdn_sgs = if splits_per_head <= 2 { 8u32 } else { 4u32 };
+            let gdn_p = Qwen4GdnSplitParams {
+                num_k_heads: u32::try_from(self.cfg.linear_num_key_heads)?,
+                num_v_heads: u32::try_from(nv)?,
+                head_k_dim: u32::try_from(dk)?,
+                head_v_dim: u32::try_from(dv)?,
+                eps: self.cfg.rms_norm_eps,
+                gate_is_sigmoid: u32::from(self.cfg.linear_gate_is_sigmoid()),
+                conv_ring,
+                splits_per_head: u32::try_from(splits_per_head)?,
             };
             batch.dispatch(
-                self.pso("siphon_qwen4_conv1d_silu_f32")?,
+                self.pso("siphon_qwen4_gdn_conv_step_split_f16")?,
                 &[
                     (self.scratch.gdn_qkvz.raw_handle(), 0),
                     (gdn.conv1d.raw_handle(), 0),
                     (st.conv_state.raw_handle(), 0),
-                    (self.scratch.gdn_qkv_conv.raw_handle(), 0),
-                ],
-                &conv_p,
-                (u32::try_from(conv_dim.div_ceil(256))?, 1, 1),
-                (256, 1, 1),
-            )?;
-            batch.barrier()?;
-
-            // F16 GDN delta-rule recurrence + fused gated RMSNorm (1 TG per V-head)
-            let gdn_p = Qwen4GdnStepParams {
-                num_k_heads: u32::try_from(self.cfg.linear_num_key_heads)?,
-                num_v_heads: u32::try_from(nv)?,
-                head_k_dim: u32::try_from(self.cfg.linear_key_head_dim)?,
-                head_v_dim: u32::try_from(self.cfg.linear_value_head_dim)?,
-                eps: self.cfg.rms_norm_eps,
-                gate_is_sigmoid: u32::from(self.cfg.linear_gate_is_sigmoid()),
-                _p0: 0,
-                _p1: 0,
-            };
-            batch.dispatch(
-                self.pso("siphon_qwen4_gdn_step_f16")?,
-                &[
-                    (self.scratch.gdn_qkv_conv.raw_handle(), 0),
-                    (self.scratch.gdn_qkvz.raw_handle(), conv_dim * 4),
                     (self.scratch.gdn_ab.raw_handle(), 0),
                     (self.scratch.gdn_ab.raw_handle(), nv * 4),
                     (gdn.a_log.raw_handle(), 0),
@@ -2667,20 +2951,101 @@ mod macos_impl {
                     (gdn.norm.raw_handle(), 0),
                     (st.rec_state.raw_handle(), 0),
                     (self.scratch.gdn_out.raw_handle(), 0),
+                    (self.scratch.gdn_part_sq.raw_handle(), 0),
                 ],
                 &gdn_p,
-                (u32::try_from(nv)?, 1, 1),
-                (32, 8, 1),
+                (u32::try_from(nv * splits_per_head)?, 1, 1),
+                (32, gdn_sgs, 1),
             )?;
             batch.barrier()?;
 
-            // Output projection -> `attn_delta`
-            self.encode_linear(
-                batch,
-                &self.scratch.gdn_out,
-                &gdn.out_proj,
-                &self.scratch.attn_delta,
-            )
+            // Wave 3: ZERO-TG-MEM, ZERO-BARRIER 1-row/SG uint4 out_proj with inline inv_rms!
+            // Launches 512 TGs on M=2048 (SG=4) -> 98.5% 40-core M5 Max wave efficiency!
+            let u4_per_head = dv >> 5;
+            let u4_head_shift = if u4_per_head.is_power_of_two() && u4_per_head > 1 {
+                u4_per_head.trailing_zeros()
+            } else {
+                0
+            };
+            match &gdn.out_proj {
+                LinearMat::Fp16 {
+                    w,
+                    out_features,
+                    in_features,
+                } => {
+                    let sg_out = 8usize;
+                    let op = Qwen4GdnOutProjParams {
+                        in_features: u32::try_from(*in_features)?,
+                        out_features: u32::try_from(*out_features)?,
+                        groups_per_row: 0,
+                        head_v_dim: u32::try_from(dv)?,
+                        num_v_heads: u32::try_from(nv)?,
+                        splits_per_head: u32::try_from(splits_per_head)?,
+                        eps: self.cfg.rms_norm_eps,
+                        u2_head_shift: 0,
+                    };
+                    batch.dispatch(
+                        self.pso("siphon_qwen4_gdn_out_proj_rmsnorm_f16")?,
+                        &[
+                            (self.scratch.gdn_out.raw_handle(), 0),
+                            (w.raw_handle(), 0),
+                            (self.scratch.gdn_part_sq.raw_handle(), 0),
+                            (self.scratch.attn_delta.raw_handle(), 0),
+                        ],
+                        &op,
+                        (u32::try_from(out_features.div_ceil(sg_out * 2))?, 1, 1),
+                        (32, u32::try_from(sg_out)?, 1),
+                    )
+                }
+                LinearMat::Q4G64 {
+                    qs,
+                    sb,
+                    out_features,
+                    groups_per_row,
+                    ..
+                } => {
+                    let op = Qwen4GdnOutProjParams {
+                        in_features: u32::try_from(v_dim)?,
+                        out_features: u32::try_from(*out_features)?,
+                        groups_per_row: u32::try_from(*groups_per_row)?,
+                        head_v_dim: u32::try_from(dv)?,
+                        num_v_heads: u32::try_from(nv)?,
+                        splits_per_head: u32::try_from(splits_per_head)?,
+                        eps: self.cfg.rms_norm_eps,
+                        u2_head_shift: u4_head_shift,
+                    };
+                    if dv == 128 && nv == 32 && splits_per_head == 4 && *groups_per_row == 64 {
+                        batch.dispatch(
+                            self.pso("siphon_qwen4_gdn_out_proj_rmsnorm_128_q4g64")?,
+                            &[
+                                (self.scratch.gdn_out.raw_handle(), 0),
+                                (qs.raw_handle(), 0),
+                                (sb.raw_handle(), 0),
+                                (self.scratch.gdn_part_sq.raw_handle(), 0),
+                                (self.scratch.attn_delta.raw_handle(), 0),
+                            ],
+                            &op,
+                            (u32::try_from(out_features.div_ceil(4))?, 1, 1),
+                            (32, 2, 1),
+                        )
+                    } else {
+                        let sg_out = 4usize;
+                        batch.dispatch(
+                            self.pso("siphon_qwen4_gdn_out_proj_rmsnorm_q4g64")?,
+                            &[
+                                (self.scratch.gdn_out.raw_handle(), 0),
+                                (qs.raw_handle(), 0),
+                                (sb.raw_handle(), 0),
+                                (self.scratch.gdn_part_sq.raw_handle(), 0),
+                                (self.scratch.attn_delta.raw_handle(), 0),
+                            ],
+                            &op,
+                            (u32::try_from(out_features.div_ceil(sg_out))?, 1, 1),
+                            (32, u32::try_from(sg_out)?, 1),
+                        )
+                    }
+                }
+            }
         }
 
         #[expect(
@@ -2704,16 +3069,18 @@ mod macos_impl {
             let kv_dim = nkv * hd;
             let num_full = self.summary.num_full_layers;
 
-            // Horizontally fused Q(+gate) || K || V projection
-            self.encode_linear(
+            // Horizontally fused Q(+gate) || K || V projection (SG=8)
+            self.encode_linear_sg(
                 batch,
                 &self.scratch.norm_h,
                 &fa.qkv_proj,
                 &self.scratch.full_qkv,
+                8,
             )?;
             batch.barrier()?;
 
-            // Q/gate split + 1+w QK-RMSNorm + Partial NeoX RoPE + F16 KV cache write
+            // 1+w QK-RMSNorm + Partial NeoX RoPE + F16 KV cache write (`has_q_gate=2` skips
+            // copying `q_gate` because gated GQA reads it directly from `full_qkv`!)
             let rope_p = Qwen4RopeKvParams {
                 num_q_heads: u32::try_from(nq)?,
                 num_kv_heads: u32::try_from(nkv)?,
@@ -2725,11 +3092,16 @@ mod macos_impl {
                 pos: u32::try_from(pos)?,
                 rope_theta: self.cfg.rope_parameters.rope_theta as f32,
                 rms_eps: self.cfg.rms_norm_eps,
-                has_q_gate: 1,
+                has_q_gate: 2,
                 slot: 0,
             };
+            let rope_kernel = if hd == 256 && self.cfg.rotary_dim() == 64 {
+                "siphon_qwen4_rope_kv_write_256_f16"
+            } else {
+                "siphon_qwen4_rope_kv_write_f16"
+            };
             batch.dispatch(
-                self.pso("siphon_qwen4_rope_kv_write_f16")?,
+                self.pso(rope_kernel)?,
                 &[
                     (self.scratch.full_qkv.raw_handle(), 0),
                     (self.scratch.full_qkv.raw_handle(), q_dim * 2 * 4),
@@ -2747,8 +3119,9 @@ mod macos_impl {
             )?;
             batch.barrier()?;
 
-            // GQA decode attention (single-pass for short ctx, 2-stage FlashDecoding Split-KV for >= 256;
-            // uses GQA-4-per-SG fast path for head_dim == 256 to cut KV cache traffic by 4x!)
+            // Gated GQA decode attention (fuses `*= sigmoid(q_gate)` directly into attention output,
+            // eliminating standalone `mul_sigmoid` dispatch + barrier; 1-SG zero-TG-barrier fast path
+            // for `kv_len < 32`, 8-SG for `32..255`, 2-stage FlashDecoding Split-KV for `>= 256`!)
             let kv_len = pos + 1;
             if kv_len >= SPLIT_KV_MIN_SEQ {
                 let num_splits = (kv_len / 64).clamp(2, MAX_KV_SPLITS);
@@ -2824,10 +3197,11 @@ mod macos_impl {
                 }
                 batch.barrier()?;
                 batch.dispatch(
-                    self.pso("siphon_gqa_decode_splitkv_reduce_f32")?,
+                    self.pso("siphon_qwen4_gqa_splitkv_reduce_gated_f32")?,
                     &[
                         (self.scratch.splitkv_out.raw_handle(), 0),
                         (self.scratch.splitkv_lse.raw_handle(), 0),
+                        (self.scratch.full_qkv.raw_handle(), 0),
                         (self.scratch.full_attn_out.raw_handle(), 0),
                     ],
                     &sp,
@@ -2845,47 +3219,31 @@ mod macos_impl {
                     capacity: u32::try_from(self.opts.capacity)?,
                     _pad: 0,
                 };
+                let attn_sgs = if kv_len < 32 { 1u32 } else { 8u32 };
                 batch.dispatch(
-                    self.pso("siphon_gqa_decode_attn_f16")?,
+                    self.pso("siphon_qwen4_gqa_decode_attn_gated_f16")?,
                     &[
                         (self.scratch.q_rot.raw_handle(), 0),
                         (kv.k_handle(), 0),
                         (kv.v_handle(), 0),
                         (self.scratch.slot_pos.raw_handle(), 0),
+                        (self.scratch.full_qkv.raw_handle(), 0),
                         (self.scratch.full_attn_out.raw_handle(), 0),
                     ],
                     &dp,
                     (u32::try_from(nq)?, 1, 1),
-                    (32, 8, 1),
+                    (32, attn_sgs, 1),
                 )?;
             }
             batch.barrier()?;
 
-            // Output sigmoid gate: full_attn_out *= sigmoid(q_gate)
-            let ew_p = ElementwiseParams {
-                n: u32::try_from(q_dim)?,
-                _p0: 0,
-                _p1: 0,
-                _p2: 0,
-            };
-            batch.dispatch(
-                self.pso("siphon_qwen4_mul_sigmoid_f32")?,
-                &[
-                    (self.scratch.full_attn_out.raw_handle(), 0),
-                    (self.scratch.q_gate.raw_handle(), 0),
-                ],
-                &ew_p,
-                (u32::try_from(q_dim.div_ceil(256))?, 1, 1),
-                (256, 1, 1),
-            )?;
-            batch.barrier()?;
-
-            // Output projection -> `attn_delta`
-            self.encode_linear(
+            // Output projection -> `attn_delta` (SG=8)
+            self.encode_linear_sg(
                 batch,
                 &self.scratch.full_attn_out,
                 &fa.o_proj,
                 &self.scratch.attn_delta,
+                8,
             )
         }
 
@@ -2895,6 +3253,7 @@ mod macos_impl {
             gate: &LinearMat,
             up: &LinearMat,
             intermediate_size: usize,
+            sg_per_tg: usize,
         ) -> anyhow::Result<()> {
             let h = self.cfg.hidden_size;
             match (gate, up) {
@@ -2914,8 +3273,8 @@ mod macos_impl {
                             (self.scratch.shared_act.raw_handle(), 0),
                         ],
                         &p,
-                        (u32::try_from(intermediate_size.div_ceil(8))?, 1, 1),
-                        (32, 8, 1),
+                        (u32::try_from(intermediate_size.div_ceil(sg_per_tg))?, 1, 1),
+                        (32, u32::try_from(sg_per_tg)?, 1),
                     )
                 }
                 (
@@ -2946,8 +3305,8 @@ mod macos_impl {
                             (self.scratch.shared_act.raw_handle(), 0),
                         ],
                         &p,
-                        (u32::try_from(intermediate_size.div_ceil(8))?, 1, 1),
-                        (32, 8, 1),
+                        (u32::try_from(intermediate_size.div_ceil(sg_per_tg))?, 1, 1),
+                        (32, u32::try_from(sg_per_tg)?, 1),
                     )
                 }
                 _ => anyhow::bail!("mismatched gate/up weight formats"),
@@ -2964,6 +3323,7 @@ mod macos_impl {
                 &moe.shared_gate,
                 &moe.shared_up,
                 self.cfg.shared_expert_intermediate_size,
+                8,
             )
         }
 
@@ -2973,7 +3333,7 @@ mod macos_impl {
             dense: &DenseFfnLayerWeights,
         ) -> anyhow::Result<()> {
             let d_inter = dense_intermediate_size(&self.cfg);
-            self.encode_gate_up_silu(batch, &dense.gate, &dense.up, d_inter)?;
+            self.encode_gate_up_silu(batch, &dense.gate, &dense.up, d_inter, 8)?;
             batch.barrier()?;
             self.encode_linear(
                 batch,
@@ -2981,64 +3341,6 @@ mod macos_impl {
                 &dense.down,
                 &self.scratch.moe_delta,
             )
-        }
-
-        fn encode_shared_down(
-            &self,
-            batch: &mut MetalCommandBatch,
-            moe: &MoeLayerWeights,
-        ) -> anyhow::Result<()> {
-            let h = self.cfg.hidden_size;
-            let s_inter = self.cfg.shared_expert_intermediate_size;
-            let sg_byte_off = self.cfg.num_experts * 4;
-            match &moe.shared_down {
-                LinearMat::Fp16 { w, .. } => {
-                    let p = Qwen4SharedDownParams {
-                        intermediate_size: u32::try_from(s_inter)?,
-                        hidden_size: u32::try_from(h)?,
-                        groups_per_row: 0,
-                        _pad: 0,
-                    };
-                    batch.dispatch(
-                        self.pso("siphon_qwen4_shared_down_gated_f16")?,
-                        &[
-                            (self.scratch.shared_act.raw_handle(), 0),
-                            (w.raw_handle(), 0),
-                            (self.scratch.router_and_sg.raw_handle(), sg_byte_off),
-                            (self.scratch.shared_out.raw_handle(), 0),
-                        ],
-                        &p,
-                        (u32::try_from(h.div_ceil(16))?, 1, 1),
-                        (32, 8, 1),
-                    )
-                }
-                LinearMat::Q4G64 {
-                    qs,
-                    sb,
-                    groups_per_row,
-                    ..
-                } => {
-                    let p = Qwen4SharedDownParams {
-                        intermediate_size: u32::try_from(s_inter)?,
-                        hidden_size: u32::try_from(h)?,
-                        groups_per_row: u32::try_from(*groups_per_row)?,
-                        _pad: 0,
-                    };
-                    batch.dispatch(
-                        self.pso("siphon_qwen4_shared_down_gated_q4g64")?,
-                        &[
-                            (self.scratch.shared_act.raw_handle(), 0),
-                            (qs.raw_handle(), 0),
-                            (sb.raw_handle(), 0),
-                            (self.scratch.router_and_sg.raw_handle(), sg_byte_off),
-                            (self.scratch.shared_out.raw_handle(), 0),
-                        ],
-                        &p,
-                        (u32::try_from(h.div_ceil(16))?, 1, 1),
-                        (32, 8, 1),
-                    )
-                }
-            }
         }
 
         #[expect(
@@ -3062,6 +3364,10 @@ mod macos_impl {
                         intermediate_size: u32::try_from(inter)?,
                         groups_per_row: 0,
                         top_k: u32::try_from(top_k)?,
+                        expert_stride_u32: 0,
+                        up_qs_off: 0,
+                        gate_sb_off: 0,
+                        up_sb_off: 0,
                     };
                     batch.dispatch(
                         self.pso("siphon_qwen4_moe_gate_up_swiglu_f16")?,
@@ -3083,9 +3389,9 @@ mod macos_impl {
                         groups_per_row: 0,
                         top_k: u32::try_from(top_k)?,
                         has_add: u32::from(add_shared),
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
+                        expert_stride_u32: 0,
+                        down_qs_off: 0,
+                        down_sb_off: 0,
                     };
                     batch.dispatch(
                         self.pso("siphon_qwen4_moe_down_combine_f16")?,
@@ -3102,28 +3408,22 @@ mod macos_impl {
                         (32, 8, 1),
                     )
                 }
-                ExpertStack::Q4G64 {
-                    gate_qs,
-                    gate_sb,
-                    up_qs,
-                    up_sb,
-                    down_qs,
-                    down_sb,
-                } => {
+                ExpertStack::Q4G64 { packed, layout } => {
                     let gu_p = Qwen4MoeGateUpParams {
                         in_features: u32::try_from(h)?,
                         intermediate_size: u32::try_from(inter)?,
                         groups_per_row: u32::try_from(h / Q4_G64_BLOCK_SIZE)?,
                         top_k: u32::try_from(top_k)?,
+                        expert_stride_u32: layout.expert_stride_u32,
+                        up_qs_off: layout.up_qs_off,
+                        gate_sb_off: layout.gate_sb_off,
+                        up_sb_off: layout.up_sb_off,
                     };
                     batch.dispatch(
                         self.pso("siphon_qwen4_moe_gate_up_swiglu_q4g64")?,
                         &[
                             (self.scratch.norm_h.raw_handle(), 0),
-                            (gate_qs.raw_handle(), 0),
-                            (gate_sb.raw_handle(), 0),
-                            (up_qs.raw_handle(), 0),
-                            (up_sb.raw_handle(), 0),
+                            (packed.raw_handle(), 0),
                             (self.scratch.topk_ids.raw_handle(), 0),
                             (self.scratch.expert_act.raw_handle(), 0),
                         ],
@@ -3138,16 +3438,15 @@ mod macos_impl {
                         groups_per_row: u32::try_from(inter / Q4_G64_BLOCK_SIZE)?,
                         top_k: u32::try_from(top_k)?,
                         has_add: u32::from(add_shared),
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
+                        expert_stride_u32: layout.expert_stride_u32,
+                        down_qs_off: layout.down_qs_off,
+                        down_sb_off: layout.down_sb_off,
                     };
                     batch.dispatch(
                         self.pso("siphon_qwen4_moe_down_combine_q4g64")?,
                         &[
                             (self.scratch.expert_act.raw_handle(), 0),
-                            (down_qs.raw_handle(), 0),
-                            (down_sb.raw_handle(), 0),
+                            (packed.raw_handle(), 0),
                             (self.scratch.topk_ids.raw_handle(), 0),
                             (self.scratch.topk_weights.raw_handle(), 0),
                             (self.scratch.shared_out.raw_handle(), 0),
@@ -3161,6 +3460,10 @@ mod macos_impl {
             }
         }
 
+        #[expect(
+            clippy::too_many_lines,
+            reason = "encodes router, overlapped top-k + shared_gate_up, zero-TG-mem routed gate_up, and fused-shared down_combine"
+        )]
         fn encode_moe_block(
             &self,
             batch: &mut MetalCommandBatch,
@@ -3169,8 +3472,11 @@ mod macos_impl {
             let h = self.cfg.hidden_size;
             let ne = self.cfg.num_experts;
             let top_k = self.cfg.num_experts_per_tok;
+            let inter = self.cfg.moe_intermediate_size;
+            let s_inter = self.cfg.shared_expert_intermediate_size;
+            let sg_byte_off = ne * 4;
 
-            // Fused high-occupancy router+shared_gate ([257, 2048], 65 TGs) + shared_gate_up
+            // Wave 1: High-occupancy router+shared_gate ([257, 2048], SG=1 -> 257 TGs = 91.8% 40-core wave eff!)
             self.encode_fp16_1row_linear(
                 batch,
                 &self.scratch.norm_h,
@@ -3178,19 +3484,230 @@ mod macos_impl {
                 h,
                 ne + 1,
                 &self.scratch.router_and_sg,
+                1,
             )?;
-            self.encode_shared_gate_up(batch, moe)?;
             batch.barrier()?;
 
-            // Router softmax + top-k + shared_down_gated
+            // Fast path for 256-expert Qwen4 35B-A3B where `inter == s_inter`:
+            // ONLY 2 more dispatches!
+            //   Wave 2: ZERO-TG-MEM mega-kernel `routed_and_shared_gu_256` (inline no-exp top-k +
+            //           routed gate_up + shared gate_up on `tgid.y == top_k` -> kills 80 dispatches!)
+            //   Wave 3: `down_combine_fused_shared_512` (uint4 half-SG pairs, SG=2 -> 512 TGs!)
+            if ne == 256 && inter == s_inter {
+                match (
+                    &moe.experts,
+                    &moe.shared_gate,
+                    &moe.shared_up,
+                    &moe.shared_down,
+                ) {
+                    (
+                        ExpertStack::Q4G64 { packed, layout },
+                        LinearMat::Q4G64 {
+                            qs: shared_gate_qs,
+                            sb: shared_gate_sb,
+                            ..
+                        },
+                        LinearMat::Q4G64 {
+                            qs: shared_up_qs,
+                            sb: shared_up_sb,
+                            ..
+                        },
+                        LinearMat::Q4G64 {
+                            qs: shared_down_qs,
+                            sb: shared_down_sb,
+                            groups_per_row: shared_down_gpr,
+                            ..
+                        },
+                    ) => {
+                        let gu_p = Qwen4MoeRoutedGateUpParams {
+                            in_features: u32::try_from(h)?,
+                            intermediate_size: u32::try_from(inter)?,
+                            groups_per_row: u32::try_from(h / Q4_G64_BLOCK_SIZE)?,
+                            num_experts: 256,
+                            top_k: u32::try_from(top_k)?,
+                            norm_topk_prob: u32::from(self.cfg.norm_topk_prob),
+                            expert_stride_u32: layout.expert_stride_u32,
+                            up_qs_off: layout.up_qs_off,
+                            gate_sb_off: layout.gate_sb_off,
+                            up_sb_off: layout.up_sb_off,
+                            _p0: 0,
+                            _p1: 0,
+                        };
+                        let gu_sgs = if inter >= 256 { 2usize } else { 4usize };
+                        batch.dispatch(
+                            self.pso("siphon_qwen4_moe_routed_and_shared_gu_256_q4g64")?,
+                            &[
+                                (self.scratch.norm_h.raw_handle(), 0),
+                                (packed.raw_handle(), 0),
+                                (shared_gate_qs.raw_handle(), 0),
+                                (shared_gate_sb.raw_handle(), 0),
+                                (shared_up_qs.raw_handle(), 0),
+                                (shared_up_sb.raw_handle(), 0),
+                                (self.scratch.router_and_sg.raw_handle(), 0),
+                                (self.scratch.topk_ids.raw_handle(), 0),
+                                (self.scratch.topk_weights.raw_handle(), 0),
+                                (self.scratch.expert_act.raw_handle(), 0),
+                                (self.scratch.shared_act.raw_handle(), 0),
+                            ],
+                            &gu_p,
+                            (
+                                u32::try_from(inter.div_ceil(gu_sgs))?,
+                                u32::try_from(top_k + 1)?,
+                                1,
+                            ),
+                            (32, u32::try_from(gu_sgs)?, 1),
+                        )?;
+                        batch.barrier()?;
+
+                        let dn_p = Qwen4MoeDownFusedParams {
+                            intermediate_size: u32::try_from(inter)?,
+                            shared_intermediate_size: u32::try_from(s_inter)?,
+                            hidden_size: u32::try_from(h)?,
+                            groups_per_row: u32::try_from(inter / Q4_G64_BLOCK_SIZE)?,
+                            shared_groups_per_row: u32::try_from(*shared_down_gpr)?,
+                            top_k: u32::try_from(top_k)?,
+                            expert_stride_u32: layout.expert_stride_u32,
+                            down_qs_off: layout.down_qs_off,
+                            down_sb_off: layout.down_sb_off,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                        };
+                        if inter == 512 && s_inter == 512 && top_k.is_multiple_of(2) {
+                            let dn_sgs = if h <= 2560 { 2usize } else { 8usize };
+                            return batch.dispatch(
+                                self.pso("siphon_qwen4_moe_down_combine_fused_shared_512_q4g64")?,
+                                &[
+                                    (self.scratch.expert_act.raw_handle(), 0),
+                                    (packed.raw_handle(), 0),
+                                    (self.scratch.topk_ids.raw_handle(), 0),
+                                    (self.scratch.topk_weights.raw_handle(), 0),
+                                    (self.scratch.shared_act.raw_handle(), 0),
+                                    (shared_down_qs.raw_handle(), 0),
+                                    (shared_down_sb.raw_handle(), 0),
+                                    (self.scratch.router_and_sg.raw_handle(), sg_byte_off),
+                                    (self.scratch.moe_delta.raw_handle(), 0),
+                                ],
+                                &dn_p,
+                                (u32::try_from(h.div_ceil(dn_sgs * 2))?, 1, 1),
+                                (32, u32::try_from(dn_sgs)?, 1),
+                            );
+                        }
+                        return batch.dispatch(
+                            self.pso("siphon_qwen4_moe_down_combine_fused_shared_q4g64")?,
+                            &[
+                                (self.scratch.expert_act.raw_handle(), 0),
+                                (packed.raw_handle(), 0),
+                                (self.scratch.topk_ids.raw_handle(), 0),
+                                (self.scratch.topk_weights.raw_handle(), 0),
+                                (self.scratch.shared_act.raw_handle(), 0),
+                                (shared_down_qs.raw_handle(), 0),
+                                (shared_down_sb.raw_handle(), 0),
+                                (self.scratch.router_and_sg.raw_handle(), sg_byte_off),
+                                (self.scratch.moe_delta.raw_handle(), 0),
+                            ],
+                            &dn_p,
+                            (u32::try_from(h.div_ceil(16))?, 1, 1),
+                            (32, 8, 1),
+                        );
+                    }
+                    (
+                        ExpertStack::Fp16 { gate, up, down },
+                        LinearMat::Fp16 {
+                            w: shared_gate_w, ..
+                        },
+                        LinearMat::Fp16 { w: shared_up_w, .. },
+                        LinearMat::Fp16 {
+                            w: shared_down_w, ..
+                        },
+                    ) => {
+                        let gu_p = Qwen4MoeRoutedGateUpParams {
+                            in_features: u32::try_from(h)?,
+                            intermediate_size: u32::try_from(inter)?,
+                            groups_per_row: 0,
+                            num_experts: 256,
+                            top_k: u32::try_from(top_k)?,
+                            norm_topk_prob: u32::from(self.cfg.norm_topk_prob),
+                            expert_stride_u32: 0,
+                            up_qs_off: 0,
+                            gate_sb_off: 0,
+                            up_sb_off: 0,
+                            _p0: 0,
+                            _p1: 0,
+                        };
+                        batch.dispatch(
+                            self.pso("siphon_qwen4_moe_routed_and_shared_gu_256_f16")?,
+                            &[
+                                (self.scratch.norm_h.raw_handle(), 0),
+                                (gate.raw_handle(), 0),
+                                (up.raw_handle(), 0),
+                                (shared_gate_w.raw_handle(), 0),
+                                (shared_up_w.raw_handle(), 0),
+                                (self.scratch.router_and_sg.raw_handle(), 0),
+                                (self.scratch.topk_ids.raw_handle(), 0),
+                                (self.scratch.topk_weights.raw_handle(), 0),
+                                (self.scratch.expert_act.raw_handle(), 0),
+                                (self.scratch.shared_act.raw_handle(), 0),
+                            ],
+                            &gu_p,
+                            (
+                                u32::try_from(inter.div_ceil(8))?,
+                                u32::try_from(top_k + 1)?,
+                                1,
+                            ),
+                            (32, 8, 1),
+                        )?;
+                        batch.barrier()?;
+
+                        let dn_p = Qwen4MoeDownFusedParams {
+                            intermediate_size: u32::try_from(inter)?,
+                            shared_intermediate_size: u32::try_from(s_inter)?,
+                            hidden_size: u32::try_from(h)?,
+                            groups_per_row: 0,
+                            shared_groups_per_row: 0,
+                            top_k: u32::try_from(top_k)?,
+                            expert_stride_u32: 0,
+                            down_qs_off: 0,
+                            down_sb_off: 0,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                        };
+                        return batch.dispatch(
+                            self.pso("siphon_qwen4_moe_down_combine_fused_shared_f16")?,
+                            &[
+                                (self.scratch.expert_act.raw_handle(), 0),
+                                (down.raw_handle(), 0),
+                                (self.scratch.topk_ids.raw_handle(), 0),
+                                (self.scratch.topk_weights.raw_handle(), 0),
+                                (self.scratch.shared_act.raw_handle(), 0),
+                                (shared_down_w.raw_handle(), 0),
+                                (self.scratch.router_and_sg.raw_handle(), sg_byte_off),
+                                (self.scratch.moe_delta.raw_handle(), 0),
+                            ],
+                            &dn_p,
+                            (u32::try_from(h.div_ceil(16))?, 1, 1),
+                            (32, 8, 1),
+                        );
+                    }
+                    _ => anyhow::bail!("mismatched MoE expert / shared weight formats"),
+                }
+            }
+
+            // General fallback for arbitrary `num_experts` / `s_inter != inter` (e.g., mini unit tests):
             let rt_p = Qwen4MoeRouterParams {
                 num_experts: u32::try_from(ne)?,
                 top_k: u32::try_from(top_k)?,
                 norm_topk_prob: u32::from(self.cfg.norm_topk_prob),
                 _pad: 0,
             };
+            let rt_kernel = if ne == 256 {
+                "siphon_qwen4_moe_router_top8_256_f32"
+            } else {
+                "siphon_qwen4_moe_router_top8_f32"
+            };
             batch.dispatch(
-                self.pso("siphon_qwen4_moe_router_top8_f32")?,
+                self.pso(rt_kernel)?,
                 &[
                     (self.scratch.router_and_sg.raw_handle(), 0),
                     (self.scratch.topk_ids.raw_handle(), 0),
@@ -3200,11 +3717,189 @@ mod macos_impl {
                 (1, 1, 1),
                 (32, 1, 1),
             )?;
-            self.encode_shared_down(batch, moe)?;
+            self.encode_shared_gate_up(batch, moe)?;
             batch.barrier()?;
 
-            // Active top-k routed experts + fuse `shared_out` directly in `down_combine`
-            self.encode_routed_moe_experts(batch, moe, true)
+            // Wave 3: Zero-TG-memory active top-k gate_up_swiglu -> Wave 4: fused routed+shared down_combine (SG=8)
+            match &moe.experts {
+                ExpertStack::Fp16 { gate, up, down } => {
+                    let gu_p = Qwen4MoeGateUpParams {
+                        in_features: u32::try_from(h)?,
+                        intermediate_size: u32::try_from(inter)?,
+                        groups_per_row: 0,
+                        top_k: u32::try_from(top_k)?,
+                        expert_stride_u32: 0,
+                        up_qs_off: 0,
+                        gate_sb_off: 0,
+                        up_sb_off: 0,
+                    };
+                    batch.dispatch(
+                        self.pso("siphon_qwen4_moe_gate_up_swiglu_f16")?,
+                        &[
+                            (self.scratch.norm_h.raw_handle(), 0),
+                            (gate.raw_handle(), 0),
+                            (up.raw_handle(), 0),
+                            (self.scratch.topk_ids.raw_handle(), 0),
+                            (self.scratch.expert_act.raw_handle(), 0),
+                        ],
+                        &gu_p,
+                        (u32::try_from(inter.div_ceil(8))?, u32::try_from(top_k)?, 1),
+                        (32, 8, 1),
+                    )?;
+                    batch.barrier()?;
+
+                    let LinearMat::Fp16 { w: shared_w, .. } = &moe.shared_down else {
+                        anyhow::bail!("mismatched shared_down format");
+                    };
+                    let dn_p = Qwen4MoeDownFusedParams {
+                        intermediate_size: u32::try_from(inter)?,
+                        shared_intermediate_size: u32::try_from(s_inter)?,
+                        hidden_size: u32::try_from(h)?,
+                        groups_per_row: 0,
+                        shared_groups_per_row: 0,
+                        top_k: u32::try_from(top_k)?,
+                        expert_stride_u32: 0,
+                        down_qs_off: 0,
+                        down_sb_off: 0,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    };
+                    batch.dispatch(
+                        self.pso("siphon_qwen4_moe_down_combine_fused_shared_f16")?,
+                        &[
+                            (self.scratch.expert_act.raw_handle(), 0),
+                            (down.raw_handle(), 0),
+                            (self.scratch.topk_ids.raw_handle(), 0),
+                            (self.scratch.topk_weights.raw_handle(), 0),
+                            (self.scratch.shared_act.raw_handle(), 0),
+                            (shared_w.raw_handle(), 0),
+                            (self.scratch.router_and_sg.raw_handle(), sg_byte_off),
+                            (self.scratch.moe_delta.raw_handle(), 0),
+                        ],
+                        &dn_p,
+                        (u32::try_from(h.div_ceil(16))?, 1, 1),
+                        (32, 8, 1),
+                    )
+                }
+                ExpertStack::Q4G64 { packed, layout } => {
+                    let gu_p = Qwen4MoeGateUpParams {
+                        in_features: u32::try_from(h)?,
+                        intermediate_size: u32::try_from(inter)?,
+                        groups_per_row: u32::try_from(h / Q4_G64_BLOCK_SIZE)?,
+                        top_k: u32::try_from(top_k)?,
+                        expert_stride_u32: layout.expert_stride_u32,
+                        up_qs_off: layout.up_qs_off,
+                        gate_sb_off: layout.gate_sb_off,
+                        up_sb_off: layout.up_sb_off,
+                    };
+                    batch.dispatch(
+                        self.pso("siphon_qwen4_moe_gate_up_swiglu_q4g64")?,
+                        &[
+                            (self.scratch.norm_h.raw_handle(), 0),
+                            (packed.raw_handle(), 0),
+                            (self.scratch.topk_ids.raw_handle(), 0),
+                            (self.scratch.expert_act.raw_handle(), 0),
+                        ],
+                        &gu_p,
+                        (u32::try_from(inter.div_ceil(8))?, u32::try_from(top_k)?, 1),
+                        (32, 8, 1),
+                    )?;
+                    batch.barrier()?;
+
+                    let LinearMat::Q4G64 {
+                        qs: shared_qs,
+                        sb: shared_sb,
+                        groups_per_row: shared_gpr,
+                        ..
+                    } = &moe.shared_down
+                    else {
+                        anyhow::bail!("mismatched shared_down format");
+                    };
+                    let dn_p = Qwen4MoeDownFusedParams {
+                        intermediate_size: u32::try_from(inter)?,
+                        shared_intermediate_size: u32::try_from(s_inter)?,
+                        hidden_size: u32::try_from(h)?,
+                        groups_per_row: u32::try_from(inter / Q4_G64_BLOCK_SIZE)?,
+                        shared_groups_per_row: u32::try_from(*shared_gpr)?,
+                        top_k: u32::try_from(top_k)?,
+                        expert_stride_u32: layout.expert_stride_u32,
+                        down_qs_off: layout.down_qs_off,
+                        down_sb_off: layout.down_sb_off,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    };
+                    batch.dispatch(
+                        self.pso("siphon_qwen4_moe_down_combine_fused_shared_q4g64")?,
+                        &[
+                            (self.scratch.expert_act.raw_handle(), 0),
+                            (packed.raw_handle(), 0),
+                            (self.scratch.topk_ids.raw_handle(), 0),
+                            (self.scratch.topk_weights.raw_handle(), 0),
+                            (self.scratch.shared_act.raw_handle(), 0),
+                            (shared_qs.raw_handle(), 0),
+                            (shared_sb.raw_handle(), 0),
+                            (self.scratch.router_and_sg.raw_handle(), sg_byte_off),
+                            (self.scratch.moe_delta.raw_handle(), 0),
+                        ],
+                        &dn_p,
+                        (u32::try_from(h.div_ceil(16))?, 1, 1),
+                        (32, 8, 1),
+                    )
+                }
+            }
+        }
+
+        fn encode_argmax(&self, batch: &mut MetalCommandBatch) -> anyhow::Result<()> {
+            if self.cfg.vocab_size > 4096 {
+                let ap = ArgmaxPartParams {
+                    rows: 1,
+                    vocab_size: u32::try_from(self.cfg.vocab_size)?,
+                    num_parts: u32::try_from(ARGMAX_PARTS)?,
+                    _pad: 0,
+                };
+                batch.dispatch(
+                    self.pso("siphon_argmax_part_f32")?,
+                    &[
+                        (self.scratch.logits.raw_handle(), 0),
+                        (self.scratch.argmax_vals.raw_handle(), 0),
+                        (self.scratch.argmax_idxs.raw_handle(), 0),
+                    ],
+                    &ap,
+                    (u32::try_from(ARGMAX_PARTS)?, 1, 1),
+                    (256, 1, 1),
+                )?;
+                batch.barrier()?;
+                batch.dispatch(
+                    self.pso("siphon_argmax_reduce_f32")?,
+                    &[
+                        (self.scratch.argmax_vals.raw_handle(), 0),
+                        (self.scratch.argmax_idxs.raw_handle(), 0),
+                        (self.scratch.argmax.raw_handle(), 0),
+                    ],
+                    &ap,
+                    (1, 1, 1),
+                    (128, 1, 1),
+                )
+            } else {
+                let sp = SampleParams {
+                    rows: 1,
+                    vocab_size: u32::try_from(self.cfg.vocab_size)?,
+                    _p0: 0,
+                    _p1: 0,
+                };
+                batch.dispatch(
+                    self.pso("siphon_sample_argmax_f32")?,
+                    &[
+                        (self.scratch.logits.raw_handle(), 0),
+                        (self.scratch.argmax.raw_handle(), 0),
+                    ],
+                    &sp,
+                    (1, 1, 1),
+                    (256, 1, 1),
+                )
+            }
         }
 
         #[expect(
@@ -3236,7 +3931,8 @@ mod macos_impl {
                 one_plus_weight: 1,
             };
 
-            let mut batch = self.queue.begin_batch()?;
+            let conv_ring = u32::try_from(self.conv_ring_pos & 3)?;
+            let mut batch = self.begin_cmd()?;
 
             // 1. Token embedding lookup (FP16 -> F32)
             let emb_p = EmbedF16Params {
@@ -3281,7 +3977,12 @@ mod macos_impl {
                 match &layer.attn {
                     LayerAttn::Linear(gdn) => {
                         let st_idx = layer.gdn_state_idx.context("missing GDN state index")?;
-                        self.encode_gdn_layer(&mut batch, gdn, &self.gdn_states[st_idx])?;
+                        self.encode_gdn_layer(
+                            &mut batch,
+                            gdn,
+                            &self.gdn_states[st_idx],
+                            conv_ring,
+                        )?;
                     }
                     LayerAttn::Full(fa) => {
                         self.encode_full_attn_layer(&mut batch, fa, pos)?;
@@ -3341,27 +4042,13 @@ mod macos_impl {
 
             if include_argmax {
                 batch.barrier()?;
-                let sp = SampleParams {
-                    rows: 1,
-                    vocab_size: u32::try_from(self.cfg.vocab_size)?,
-                    _p0: 0,
-                    _p1: 0,
-                };
-                batch.dispatch(
-                    self.pso("siphon_sample_argmax_f32")?,
-                    &[
-                        (self.scratch.logits.raw_handle(), 0),
-                        (self.scratch.argmax.raw_handle(), 0),
-                    ],
-                    &sp,
-                    (1, 1, 1),
-                    (256, 1, 1),
-                )?;
+                self.encode_argmax(&mut batch)?;
             }
 
             let secs = batch.commit_and_wait()?;
             self.last_gpu_time_secs = secs;
             self.pos += 1;
+            self.conv_ring_pos = self.conv_ring_pos.wrapping_add(1);
             if let Some(kv) = &mut self.kv_cache {
                 kv.set_position(0, self.pos);
             }
@@ -3430,9 +4117,10 @@ mod macos_impl {
             };
 
             // Stage 1: Embed + all 81 RMSNorms
+            let conv_ring = u32::try_from(self.conv_ring_pos & 3)?;
             let mut embed_norm_total = 0.0_f64;
             for _ in 0..reps {
-                let mut batch = self.queue.begin_batch()?;
+                let mut batch = self.begin_cmd()?;
                 batch.dispatch(
                     self.pso("siphon_embed_f16_to_f32")?,
                     &[
@@ -3497,11 +4185,16 @@ mod macos_impl {
             let mut gdn_total = 0.0_f64;
             if self.summary.num_gdn_layers > 0 {
                 for _ in 0..reps {
-                    let mut batch = self.queue.begin_batch()?;
+                    let mut batch = self.begin_cmd()?;
                     for layer in &self.layers {
                         if let LayerAttn::Linear(gdn) = &layer.attn {
                             let st_idx = layer.gdn_state_idx.context("missing GDN state")?;
-                            self.encode_gdn_layer(&mut batch, gdn, &self.gdn_states[st_idx])?;
+                            self.encode_gdn_layer(
+                                &mut batch,
+                                gdn,
+                                &self.gdn_states[st_idx],
+                                conv_ring,
+                            )?;
                             batch.barrier()?;
                         }
                     }
@@ -3513,7 +4206,7 @@ mod macos_impl {
             let mut full_total = 0.0_f64;
             if self.summary.num_full_layers > 0 {
                 for _ in 0..reps {
-                    let mut batch = self.queue.begin_batch()?;
+                    let mut batch = self.begin_cmd()?;
                     for layer in &self.layers {
                         if let LayerAttn::Full(fa) = &layer.attn {
                             self.encode_full_attn_layer(&mut batch, fa, pos)?;
@@ -3532,7 +4225,7 @@ mod macos_impl {
 
             if is_dense_hybrid(&self.cfg) {
                 for _ in 0..reps {
-                    let mut batch = self.queue.begin_batch()?;
+                    let mut batch = self.begin_cmd()?;
                     for layer in &self.layers {
                         if let LayerFfn::Dense(dense) = &layer.ffn {
                             self.encode_dense_ffn_block(&mut batch, dense)?;
@@ -3543,15 +4236,8 @@ mod macos_impl {
                 }
             } else {
                 let ne = self.cfg.num_experts;
-                let top_k = self.cfg.num_experts_per_tok;
-                let rt_p = Qwen4MoeRouterParams {
-                    num_experts: u32::try_from(ne)?,
-                    top_k: u32::try_from(top_k)?,
-                    norm_topk_prob: u32::from(self.cfg.norm_topk_prob),
-                    _pad: 0,
-                };
                 for _ in 0..reps {
-                    let mut batch = self.queue.begin_batch()?;
+                    let mut batch = self.begin_cmd()?;
                     for layer in &self.layers {
                         if let LayerFfn::Moe(moe) = &layer.ffn {
                             self.encode_fp16_1row_linear(
@@ -3561,18 +4247,7 @@ mod macos_impl {
                                 h,
                                 ne + 1,
                                 &self.scratch.router_and_sg,
-                            )?;
-                            batch.barrier()?;
-                            batch.dispatch(
-                                self.pso("siphon_qwen4_moe_router_top8_f32")?,
-                                &[
-                                    (self.scratch.router_and_sg.raw_handle(), 0),
-                                    (self.scratch.topk_ids.raw_handle(), 0),
-                                    (self.scratch.topk_weights.raw_handle(), 0),
-                                ],
-                                &rt_p,
-                                (1, 1, 1),
-                                (32, 1, 1),
+                                1,
                             )?;
                             batch.barrier()?;
                         }
@@ -3580,8 +4255,20 @@ mod macos_impl {
                     router_total += batch.commit_and_wait()?;
                 }
 
+                let mut moe_full_total = 0.0_f64;
                 for _ in 0..reps {
-                    let mut batch = self.queue.begin_batch()?;
+                    let mut batch = self.begin_cmd()?;
+                    for layer in &self.layers {
+                        if let LayerFfn::Moe(moe) = &layer.ffn {
+                            self.encode_moe_block(&mut batch, moe)?;
+                            batch.barrier()?;
+                        }
+                    }
+                    moe_full_total += batch.commit_and_wait()?;
+                }
+
+                for _ in 0..reps {
+                    let mut batch = self.begin_cmd()?;
                     for layer in &self.layers {
                         if let LayerFfn::Moe(moe) = &layer.ffn {
                             self.encode_routed_moe_experts(&mut batch, moe, true)?;
@@ -3591,30 +4278,19 @@ mod macos_impl {
                     expert_total += batch.commit_and_wait()?;
                 }
 
-                for _ in 0..reps {
-                    let mut batch = self.queue.begin_batch()?;
-                    for layer in &self.layers {
-                        if let LayerFfn::Moe(moe) = &layer.ffn {
-                            self.encode_shared_gate_up(&mut batch, moe)?;
-                            batch.barrier()?;
-                            self.encode_shared_down(&mut batch, moe)?;
-                            batch.barrier()?;
-                        }
-                    }
-                    shared_total += batch.commit_and_wait()?;
+                let fused_experts_total = (moe_full_total - router_total).max(0.0);
+                if fused_experts_total >= expert_total {
+                    shared_total = fused_experts_total - expert_total;
+                } else {
+                    expert_total = fused_experts_total;
+                    shared_total = 0.0;
                 }
             }
 
             // Stage 7: LM Head + Argmax
             let mut lm_head_total = 0.0_f64;
-            let sp = SampleParams {
-                rows: 1,
-                vocab_size: u32::try_from(self.cfg.vocab_size)?,
-                _p0: 0,
-                _p1: 0,
-            };
             for _ in 0..reps {
-                let mut batch = self.queue.begin_batch()?;
+                let mut batch = self.begin_cmd()?;
                 self.encode_linear(
                     &mut batch,
                     &self.scratch.norm_h,
@@ -3622,16 +4298,7 @@ mod macos_impl {
                     &self.scratch.logits,
                 )?;
                 batch.barrier()?;
-                batch.dispatch(
-                    self.pso("siphon_sample_argmax_f32")?,
-                    &[
-                        (self.scratch.logits.raw_handle(), 0),
-                        (self.scratch.argmax.raw_handle(), 0),
-                    ],
-                    &sp,
-                    (1, 1, 1),
-                    (256, 1, 1),
-                )?;
+                self.encode_argmax(&mut batch)?;
                 lm_head_total += batch.commit_and_wait()?;
             }
 
@@ -4250,5 +4917,84 @@ mod tests {
         println!(
             "Metal Qwen27B GQA-6 hd256 Split-KV (pos=256..260) parity: worst_max_diff={worst_diff:.6}, min_cos_sim={min_cos:.6}"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_qwen4_256e_and_2stage_argmax_exact_parity() {
+        // Exercises EVERY Qwen 4 35B-A3B production fast-path kernel in both FP16 & Q4G64:
+        // - `siphon_qwen4_gdn_in_proj_qkvz_ab_{q4g64,f16}`
+        // - `siphon_qwen4_gdn_conv_step_split_f16` (nv=32, dv=128, splits=4)
+        // - `siphon_qwen4_gdn_out_proj_rmsnorm_128_q4g64` (dv=128, nv=32, splits=4, gpr=64)
+        // - `siphon_qwen4_rope_kv_write_256_f16` (hd=256, rot_dim=64)
+        // - `siphon_qwen4_moe_routed_and_shared_gu_256_{q4g64,f16}` (256-expert packed slab + inline router)
+        // - `siphon_qwen4_moe_down_combine_fused_shared_512_q4g64` (inter=512, s_inter=512, top_k=8)
+        // - 2-stage parallel GPU argmax (`vocab_size = 8192 > 4096`)
+        let mut cfg = qwen4_35b_a3b_config();
+        cfg.hidden_size = 64;
+        cfg.num_hidden_layers = 2;
+        cfg.layer_types = vec![
+            Qwen4LayerType::LinearAttention,
+            Qwen4LayerType::FullAttention,
+        ];
+        cfg.vocab_size = 8192;
+        cfg.num_attention_heads = 4;
+        cfg.num_key_value_heads = 1;
+        cfg.head_dim = 256;
+        cfg.linear_num_key_heads = 16;
+        cfg.linear_num_value_heads = 32;
+        cfg.linear_key_head_dim = 128;
+        cfg.linear_value_head_dim = 128;
+        cfg.num_experts = 256;
+        cfg.num_experts_per_tok = 8;
+        cfg.moe_intermediate_size = 512;
+        cfg.shared_expert_intermediate_size = 512;
+        cfg.norm_topk_prob = true;
+        let weights = Qwen4F32Weights::new_synthetic(&cfg, 0xA3B0_256E_5120);
+
+        for (fmt, min_cos_req, max_diff_opt) in [
+            (MetalWeightFormat::Fp16, 0.9999_f64, Some(2e-3_f32)),
+            (MetalWeightFormat::Q4G64, 0.990_f64, None),
+        ] {
+            let mut cpu_ref = Qwen4F32Reference::new(cfg.clone(), weights.clone());
+            let mut gpu = MetalQwen4Model::from_f32_weights(
+                cfg.clone(),
+                &weights,
+                Qwen4MetalLoadOptions {
+                    capacity: 32,
+                    weight_format: fmt,
+                },
+            )
+            .expect("init MetalQwen4Model 256E");
+
+            let mut tok = 42u32;
+            for step in 0..3 {
+                let ref_logits = cpu_ref.forward_token(tok);
+                let gpu_logits = gpu.forward_logits(tok).expect("gpu forward_logits");
+                let (cos, max_diff) = compare_f32_vectors(&ref_logits, &gpu_logits);
+                assert!(
+                    cos >= min_cos_req,
+                    "Qwen4 256E {fmt:?} step {step}: cos_sim {cos:.6} < {min_cos_req} (max_diff={max_diff:.6})"
+                );
+                if let Some(lim) = max_diff_opt {
+                    assert!(
+                        max_diff < lim,
+                        "Qwen4 256E {fmt:?} step {step}: max_diff {max_diff:.6} >= {lim}"
+                    );
+                }
+                tok = argmax_f32(&ref_logits);
+            }
+
+            // Verify 2-stage parallel GPU argmax matches exact logits argmax after reset.
+            gpu.reset();
+            let logits0 = gpu.forward_logits(42).expect("gpu forward_logits reset");
+            let expected_tok = argmax_f32(&logits0);
+            gpu.reset();
+            let greedy_tok = gpu.step_greedy(42).expect("gpu step_greedy 2-stage argmax");
+            assert_eq!(
+                expected_tok, greedy_tok,
+                "Qwen4 256E {fmt:?} 2-stage GPU argmax mismatch: expected {expected_tok}, got {greedy_tok}"
+            );
+        }
     }
 }

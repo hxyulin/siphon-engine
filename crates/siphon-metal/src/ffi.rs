@@ -41,6 +41,7 @@ unsafe extern "C" {
     fn siphon_metal_new_buffer(device: *mut c_void, bytes: usize) -> *mut c_void;
     fn siphon_metal_buffer_contents(buffer: *mut c_void) -> *mut c_void;
     fn siphon_metal_cmd_begin(queue: *mut c_void) -> *mut c_void;
+    fn siphon_metal_cmd_begin_concurrent(queue: *mut c_void) -> *mut c_void;
     fn siphon_metal_cmd_dispatch(
         cmd: *mut c_void,
         pipeline: *mut c_void,
@@ -198,13 +199,42 @@ pub struct MetalCommandQueue {
 unsafe impl Send for MetalCommandQueue {}
 
 impl MetalCommandQueue {
-    /// Begins a single batched `MTLCommandBuffer` + `MTLComputeCommandEncoder`.
+    /// Begins a single batched `MTLCommandBuffer` + serial `MTLComputeCommandEncoder`
+    /// (`MTLDispatchTypeSerial`). Metal's hazard tracker guarantees buffer ordering between
+    /// consecutive dispatches automatically without explicit `memoryBarrierWithScope:` calls.
     pub fn begin_batch(&self) -> anyhow::Result<MetalCommandBatch> {
         // SAFETY: `self.raw` is a valid retained `MTLCommandQueue`.
         let ptr = unsafe { siphon_metal_cmd_begin(self.raw.as_ptr()) };
         let raw =
             NonNull::new(ptr).ok_or_else(|| anyhow!("failed to begin Metal command batch"))?;
-        Ok(MetalCommandBatch { raw: Some(raw) })
+        Ok(MetalCommandBatch {
+            raw: Some(raw),
+            is_concurrent: false,
+            emit_serial_barriers: false,
+        })
+    }
+
+    /// Begins a single batched `MTLCommandBuffer` + concurrent `MTLComputeCommandEncoder`
+    /// (`MTLDispatchTypeConcurrent`). Independent dispatches overlap across GPU cores; callers
+    /// must insert explicit [`MetalCommandBatch::barrier`] calls at true buffer dependencies.
+    pub fn begin_concurrent_batch(&self) -> anyhow::Result<MetalCommandBatch> {
+        // SAFETY: `self.raw` is a valid retained `MTLCommandQueue`.
+        let ptr = unsafe { siphon_metal_cmd_begin_concurrent(self.raw.as_ptr()) };
+        let raw = NonNull::new(ptr)
+            .ok_or_else(|| anyhow!("failed to begin concurrent Metal command batch"))?;
+        Ok(MetalCommandBatch {
+            raw: Some(raw),
+            is_concurrent: true,
+            emit_serial_barriers: false,
+        })
+    }
+
+    /// Begins a serial batch that still emits explicit `MTLBarrierScopeBuffers` calls on
+    /// [`MetalCommandBatch::barrier`] (useful for A/B benchmarking).
+    pub fn begin_serial_barrier_batch(&self) -> anyhow::Result<MetalCommandBatch> {
+        let mut batch = self.begin_batch()?;
+        batch.emit_serial_barriers = true;
+        Ok(batch)
     }
 }
 
@@ -299,6 +329,13 @@ impl MetalBuffer {
         Ok(())
     }
 
+    /// Direct read-only byte view into unified memory (caller must ensure no GPU work writes it).
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `self.contents` is valid for `self.byte_len` contiguous readable bytes.
+        unsafe { std::slice::from_raw_parts(self.contents.as_ptr(), self.byte_len) }
+    }
+
     /// Direct mutable byte view into unified memory (caller must ensure no GPU work accesses it).
     #[must_use]
     pub fn as_mut_bytes(&mut self) -> &mut [u8] {
@@ -374,6 +411,8 @@ impl Drop for MetalBuffer {
 /// Active single-command-buffer compute encoder batch.
 pub struct MetalCommandBatch {
     raw: Option<NonNull<c_void>>,
+    is_concurrent: bool,
+    emit_serial_barriers: bool,
 }
 
 impl MetalCommandBatch {
@@ -389,8 +428,8 @@ impl MetalCommandBatch {
         let cmd = self
             .raw
             .ok_or_else(|| anyhow!("MetalCommandBatch already committed"))?;
-        let mut handles = [std::ptr::null_mut::<c_void>(); 12];
-        let mut offsets = [0usize; 12];
+        let mut handles = [std::ptr::null_mut::<c_void>(); 16];
+        let mut offsets = [0usize; 16];
         ensure!(
             buffers.len() <= handles.len(),
             "too many Metal buffer bindings ({})",
@@ -423,13 +462,17 @@ impl MetalCommandBatch {
         Ok(())
     }
 
-    /// Inserts a device buffer memory barrier (`MTLBarrierScopeBuffers`) between dispatches.
+    /// Inserts a device buffer memory barrier (`MTLBarrierScopeBuffers`) between dispatches
+    /// when encoding a concurrent encoder (no-op on tracked serial encoders where Metal's
+    /// hardware hazard tracker orders dependent dispatches automatically).
     pub fn barrier(&mut self) -> anyhow::Result<()> {
         let cmd = self
             .raw
             .ok_or_else(|| anyhow!("MetalCommandBatch already committed"))?;
-        // SAFETY: `cmd` is an active compute encoder.
-        unsafe { siphon_metal_cmd_barrier(cmd.as_ptr()) };
+        if self.is_concurrent || self.emit_serial_barriers {
+            // SAFETY: `cmd` is an active compute encoder.
+            unsafe { siphon_metal_cmd_barrier(cmd.as_ptr()) };
+        }
         Ok(())
     }
 

@@ -186,6 +186,7 @@ mod macos_impl {
     const DEFAULT_PREFILL_CHUNK: usize = 256;
     const MAX_KV_SPLITS: usize = 64;
     const SPLIT_KV_MIN_SEQ: usize = 256;
+    const ARGMAX_PARTS: usize = 128;
 
     const TRANSFORMER_KERNELS: &[&str] = &[
         "siphon_embed_f16_to_f32",
@@ -196,6 +197,8 @@ mod macos_impl {
         "siphon_linear_f16_f32",
         "siphon_linear_q4_ext_f32",
         "siphon_linear_q4_g64_ext_f32",
+        "siphon_linear_q4_g64_1row_f32",
+        "siphon_linear_q4_g64_2row_u4_f32",
         "siphon_gemm_f16_f32",
         "siphon_gemm_q4_f32",
         "siphon_gemm_q4_g64_f32",
@@ -205,14 +208,17 @@ mod macos_impl {
         "siphon_fused_gate_up_silu_batch_f16",
         "siphon_fused_gate_up_silu_batch_q4",
         "siphon_fused_gate_up_silu_batch_q4_g64",
-        "siphon_rope_kv_write_f16",
-        "siphon_rope_kv_write_batch_f16",
+        "siphon_rope_kv_write_qkv_f16",
+        "siphon_rope_kv_write_qkv_128_f16",
+        "siphon_gqa_decode_attn_1sg_f16",
         "siphon_gqa_decode_attn_f16",
         "siphon_gqa_decode_splitkv_part_f16",
         "siphon_gqa_decode_splitkv_gqa4_part_f16",
         "siphon_gqa_decode_splitkv_reduce_f32",
         "siphon_gqa_prefill_attn_f16",
         "siphon_sample_argmax_f32",
+        "siphon_argmax_part_f32",
+        "siphon_argmax_reduce_f32",
     ];
 
     #[repr(C)]
@@ -364,6 +370,175 @@ mod macos_impl {
         _p1: u32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ArgmaxPartParams {
+        rows: u32,
+        vocab_size: u32,
+        num_parts: u32,
+        _pad: u32,
+    }
+
+    struct FusedLayerWeights {
+        input_layernorm: MetalBuffer,
+        qkv_proj: MetalLinearWeight,
+        qkv_bias: Option<MetalBuffer>,
+        q_norm: Option<MetalBuffer>,
+        k_norm: Option<MetalBuffer>,
+        o_proj: MetalLinearWeight,
+        o_bias: Option<MetalBuffer>,
+        post_attention_layernorm: MetalBuffer,
+        gate_proj: MetalLinearWeight,
+        up_proj: MetalLinearWeight,
+        down_proj: MetalLinearWeight,
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "concatenates Q/K/V unified-memory weight buffers across Fp16, Q4, and Q4G64"
+    )]
+    fn fuse_qkv_weights(
+        device: &MetalDevice,
+        q: &MetalLinearWeight,
+        k: &MetalLinearWeight,
+        v: &MetalLinearWeight,
+    ) -> anyhow::Result<MetalLinearWeight> {
+        match (q, k, v) {
+            (
+                MetalLinearWeight::Fp16 {
+                    buf: qb,
+                    in_features: qi,
+                    out_features: qo,
+                },
+                MetalLinearWeight::Fp16 {
+                    buf: kb,
+                    in_features: ki,
+                    out_features: ko,
+                },
+                MetalLinearWeight::Fp16 {
+                    buf: vb,
+                    in_features: vi,
+                    out_features: vo,
+                },
+            ) => {
+                ensure!(qi == ki && qi == vi, "QKV in_features mismatch");
+                let total = qb.byte_len() + kb.byte_len() + vb.byte_len();
+                let mut buf = device.new_shared_buffer(total)?;
+                buf.write_slice_at(0, qb.as_bytes())?;
+                buf.write_slice_at(qb.byte_len(), kb.as_bytes())?;
+                buf.write_slice_at(qb.byte_len() + kb.byte_len(), vb.as_bytes())?;
+                Ok(MetalLinearWeight::Fp16 {
+                    buf,
+                    in_features: *qi,
+                    out_features: qo + ko + vo,
+                })
+            }
+            (
+                MetalLinearWeight::Q4 {
+                    buf: qb,
+                    in_features: qi,
+                    out_features: qo,
+                    blocks_per_row: q_bpr,
+                },
+                MetalLinearWeight::Q4 {
+                    buf: kb,
+                    in_features: ki,
+                    out_features: ko,
+                    ..
+                },
+                MetalLinearWeight::Q4 {
+                    buf: vb,
+                    in_features: vi,
+                    out_features: vo,
+                    ..
+                },
+            ) => {
+                ensure!(qi == ki && qi == vi, "QKV in_features mismatch");
+                let total = qb.byte_len() + kb.byte_len() + vb.byte_len();
+                let mut buf = device.new_shared_buffer(total)?;
+                buf.write_slice_at(0, qb.as_bytes())?;
+                buf.write_slice_at(qb.byte_len(), kb.as_bytes())?;
+                buf.write_slice_at(qb.byte_len() + kb.byte_len(), vb.as_bytes())?;
+                Ok(MetalLinearWeight::Q4 {
+                    buf,
+                    in_features: *qi,
+                    out_features: qo + ko + vo,
+                    blocks_per_row: *q_bpr,
+                })
+            }
+            (
+                MetalLinearWeight::Q4G64 {
+                    qs_buf: q_qs,
+                    sb_buf: q_sb,
+                    in_features: qi,
+                    out_features: qo,
+                    groups_per_row: q_gpr,
+                },
+                MetalLinearWeight::Q4G64 {
+                    qs_buf: k_qs,
+                    sb_buf: k_sb,
+                    in_features: ki,
+                    out_features: ko,
+                    ..
+                },
+                MetalLinearWeight::Q4G64 {
+                    qs_buf: v_qs,
+                    sb_buf: v_sb,
+                    in_features: vi,
+                    out_features: vo,
+                    ..
+                },
+            ) => {
+                ensure!(qi == ki && qi == vi, "QKV in_features mismatch");
+                let total_qs = q_qs.byte_len() + k_qs.byte_len() + v_qs.byte_len();
+                let mut qs_buf = device.new_shared_buffer(total_qs)?;
+                qs_buf.write_slice_at(0, q_qs.as_bytes())?;
+                qs_buf.write_slice_at(q_qs.byte_len(), k_qs.as_bytes())?;
+                qs_buf.write_slice_at(q_qs.byte_len() + k_qs.byte_len(), v_qs.as_bytes())?;
+
+                let total_sb = q_sb.byte_len() + k_sb.byte_len() + v_sb.byte_len();
+                let mut sb_buf = device.new_shared_buffer(total_sb)?;
+                sb_buf.write_slice_at(0, q_sb.as_bytes())?;
+                sb_buf.write_slice_at(q_sb.byte_len(), k_sb.as_bytes())?;
+                sb_buf.write_slice_at(q_sb.byte_len() + k_sb.byte_len(), v_sb.as_bytes())?;
+
+                Ok(MetalLinearWeight::Q4G64 {
+                    qs_buf,
+                    sb_buf,
+                    in_features: *qi,
+                    out_features: qo + ko + vo,
+                    groups_per_row: *q_gpr,
+                })
+            }
+            _ => bail!("mismatched Q/K/V weight storage formats"),
+        }
+    }
+
+    fn fuse_qkv_bias(
+        device: &MetalDevice,
+        q_bias: Option<&MetalBuffer>,
+        k_bias: Option<&MetalBuffer>,
+        v_bias: Option<&MetalBuffer>,
+        q_dim: usize,
+        kv_dim: usize,
+    ) -> anyhow::Result<Option<MetalBuffer>> {
+        if q_bias.is_none() && k_bias.is_none() && v_bias.is_none() {
+            return Ok(None);
+        }
+        let mut buf = device.new_shared_buffer((q_dim + 2 * kv_dim) * 4)?;
+        buf.zero_fill();
+        if let Some(qb) = q_bias {
+            buf.write_slice_at(0, qb.as_bytes())?;
+        }
+        if let Some(kb) = k_bias {
+            buf.write_slice_at(q_dim * 4, kb.as_bytes())?;
+        }
+        if let Some(vb) = v_bias {
+            buf.write_slice_at((q_dim + kv_dim) * 4, vb.as_bytes())?;
+        }
+        Ok(Some(buf))
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum LogitMode {
         None,
@@ -377,15 +552,16 @@ mod macos_impl {
         slot_pos: MetalBuffer,
         h: MetalBuffer,
         norm: MetalBuffer,
+        qkv: MetalBuffer,
         q: MetalBuffer,
-        k: MetalBuffer,
-        v: MetalBuffer,
         attn_out: MetalBuffer,
         splitkv_out: MetalBuffer,
         splitkv_lse: MetalBuffer,
         mlp: MetalBuffer,
         logits: MetalBuffer,
         argmax: MetalBuffer,
+        argmax_vals: MetalBuffer,
+        argmax_idxs: MetalBuffer,
         dummy: MetalBuffer,
     }
 
@@ -413,15 +589,16 @@ mod macos_impl {
                 slot_pos: device.new_shared_buffer(max_rows * 8)?,
                 h: device.new_shared_buffer(max_rows * hidden * 4)?,
                 norm: device.new_shared_buffer(max_rows * hidden * 4)?,
+                qkv: device.new_shared_buffer(max_rows * (q_dim + 2 * kv_dim) * 4)?,
                 q: device.new_shared_buffer(max_rows * q_dim * 4)?,
-                k: device.new_shared_buffer(max_rows * kv_dim * 4)?,
-                v: device.new_shared_buffer(max_rows * kv_dim * 4)?,
                 attn_out: device.new_shared_buffer(max_rows * q_dim * 4)?,
                 splitkv_out: device.new_shared_buffer(splitkv_heads * head_dim * 4)?,
                 splitkv_lse: device.new_shared_buffer(splitkv_heads * 8)?,
                 mlp: device.new_shared_buffer(max_rows * intermediate * 4)?,
                 logits: device.new_shared_buffer(max_batch * vocab * 4)?,
                 argmax: device.new_shared_buffer(max_batch * 4)?,
+                argmax_vals: device.new_shared_buffer(max_batch * ARGMAX_PARTS * 4)?,
+                argmax_idxs: device.new_shared_buffer(max_batch * ARGMAX_PARTS * 4)?,
                 dummy: device.new_shared_buffer(64)?,
             })
         }
@@ -434,7 +611,14 @@ mod macos_impl {
         queue: MetalCommandQueue,
         _library: MetalLibrary,
         pipelines: HashMap<&'static str, MetalPipeline>,
-        weights: MetalModelWeights,
+        config: TransformerConfig,
+        one_plus_weight: bool,
+        embed_scale: f32,
+        embed_tokens: MetalBuffer,
+        layers: Vec<FusedLayerWeights>,
+        final_norm: MetalBuffer,
+        lm_head: LmHeadWeight,
+        summary: MetalLoadSummary,
         kv: MetalKvCache,
         scratch: ScratchBuffers,
         max_batch: usize,
@@ -489,6 +673,8 @@ mod macos_impl {
 
             let cfg = &weights.config;
             let head_dim = cfg.head_dim();
+            let q_dim = cfg.num_attention_heads * head_dim;
+            let kv_dim = cfg.kv_heads() * head_dim;
             let kv_layout = KvCacheLayout::new(
                 opts.max_batch,
                 cfg.num_hidden_layers,
@@ -503,10 +689,48 @@ mod macos_impl {
                 cfg.hidden_size,
                 cfg.num_attention_heads,
                 head_dim,
-                cfg.kv_heads() * head_dim,
+                kv_dim,
                 weights.intermediate_size,
                 cfg.vocab_size,
             )?;
+
+            let MetalModelWeights {
+                config,
+                one_plus_weight,
+                embed_scale,
+                embed_tokens,
+                layers: raw_layers,
+                final_norm,
+                lm_head,
+                summary,
+                ..
+            } = weights;
+            let mut layers = Vec::with_capacity(raw_layers.len());
+            for layer in raw_layers {
+                let qkv_proj =
+                    fuse_qkv_weights(&device, &layer.q_proj, &layer.k_proj, &layer.v_proj)?;
+                let qkv_bias = fuse_qkv_bias(
+                    &device,
+                    layer.q_bias.as_ref(),
+                    layer.k_bias.as_ref(),
+                    layer.v_bias.as_ref(),
+                    q_dim,
+                    kv_dim,
+                )?;
+                layers.push(FusedLayerWeights {
+                    input_layernorm: layer.input_layernorm,
+                    qkv_proj,
+                    qkv_bias,
+                    q_norm: layer.q_norm,
+                    k_norm: layer.k_norm,
+                    o_proj: layer.o_proj,
+                    o_bias: layer.o_bias,
+                    post_attention_layernorm: layer.post_attention_layernorm,
+                    gate_proj: layer.gate_proj,
+                    up_proj: layer.up_proj,
+                    down_proj: layer.down_proj,
+                });
+            }
 
             Ok(Self {
                 _device: device,
@@ -514,7 +738,14 @@ mod macos_impl {
                 queue,
                 _library: library,
                 pipelines,
-                weights,
+                config,
+                one_plus_weight,
+                embed_scale,
+                embed_tokens,
+                layers,
+                final_norm,
+                lm_head,
+                summary,
                 kv,
                 scratch,
                 max_batch: opts.max_batch,
@@ -533,7 +764,7 @@ mod macos_impl {
         /// Summary of loaded weights (layer count, weight bytes, format, tied head, QK-norm).
         #[must_use]
         pub const fn load_summary(&self) -> &MetalLoadSummary {
-            &self.weights.summary
+            &self.summary
         }
 
         /// Total unified-memory bytes allocated for the FP16 KV cache (`k_cache + v_cache`).
@@ -545,13 +776,13 @@ mod macos_impl {
         /// Parsed transformer hyperparameters.
         #[must_use]
         pub const fn config(&self) -> &TransformerConfig {
-            &self.weights.config
+            &self.config
         }
 
         /// Weight format used by this loaded model.
         #[must_use]
         pub const fn weight_format(&self) -> MetalWeightFormat {
-            self.weights.summary.format
+            self.summary.format
         }
 
         /// GPU execution duration (seconds) of the most recent forward step.
@@ -564,17 +795,16 @@ mod macos_impl {
         /// (1 embedding row + all decoder layer weights + final norm + `lm_head`).
         #[must_use]
         pub fn active_decode_weight_bytes(&self) -> usize {
-            let embed_row = self.weights.config.hidden_size * 2;
-            let lm_head_bytes = match &self.weights.lm_head {
-                LmHeadWeight::TiedEmbedFp16 => self.weights.embed_tokens.byte_len(),
+            let embed_row = self.config.hidden_size * 2;
+            let lm_head_bytes = match &self.lm_head {
+                LmHeadWeight::TiedEmbedFp16 => self.embed_tokens.byte_len(),
                 LmHeadWeight::Owned(w) => w.byte_len(),
             };
             let non_embed = self
-                .weights
                 .summary
                 .weight_bytes
-                .saturating_sub(self.weights.embed_tokens.byte_len());
-            match &self.weights.lm_head {
+                .saturating_sub(self.embed_tokens.byte_len());
+            match &self.lm_head {
                 LmHeadWeight::TiedEmbedFp16 => embed_row + non_embed + lm_head_bytes,
                 LmHeadWeight::Owned(_) => embed_row + non_embed,
             }
@@ -587,9 +817,7 @@ mod macos_impl {
             prompt: &[u32],
         ) -> anyhow::Result<Vec<f32>> {
             self.run_prefill(slot, prompt, false)?;
-            self.scratch
-                .logits
-                .read_f32_at(0, self.weights.config.vocab_size)
+            self.scratch.logits.read_f32_at(0, self.config.vocab_size)
         }
 
         /// Advances `slots` by one token each and returns each slot's raw `f32` logits.
@@ -603,7 +831,7 @@ mod macos_impl {
             for (&slot, &pos) in slots.iter().zip(&positions) {
                 self.kv.set_position(slot, pos + 1);
             }
-            let vocab = self.weights.config.vocab_size;
+            let vocab = self.config.vocab_size;
             let mut out = Vec::with_capacity(slots.len());
             for r in 0..slots.len() {
                 out.push(self.scratch.logits.read_f32_at(r * vocab * 4, vocab)?);
@@ -852,6 +1080,21 @@ mod macos_impl {
                             ),
                             (128, 1, 1),
                         )
+                    } else if *out_features <= 2048 {
+                        cmd.dispatch(
+                            &self.pipelines["siphon_linear_q4_g64_2row_u4_f32"],
+                            &[
+                                x,
+                                (qs_buf.raw_handle(), 0),
+                                (sb_buf.raw_handle(), 0),
+                                b_bias,
+                                b_res,
+                                out,
+                            ],
+                            &params,
+                            (u32::try_from(out_features.div_ceil(4))?, rows, 1),
+                            (32, 2, 1),
+                        )
                     } else {
                         cmd.dispatch(
                             &self.pipelines["siphon_linear_q4_g64_ext_f32"],
@@ -1056,7 +1299,7 @@ mod macos_impl {
             }
             self.scratch.slot_pos.write_slice(&slot_pos_packed)?;
 
-            let cfg = &self.weights.config;
+            let cfg = &self.config;
             let hidden = cfg.hidden_size;
             let hidden_u32 = u32::try_from(hidden)?;
             let vocab = cfg.vocab_size;
@@ -1066,21 +1309,22 @@ mod macos_impl {
             let head_dim_u32 = u32::try_from(cfg.head_dim())?;
             let num_layers_u32 = u32::try_from(cfg.num_hidden_layers)?;
             let capacity_u32 = u32::try_from(self.capacity)?;
-            let one_plus = u32::from(self.weights.one_plus_weight);
+            let one_plus = u32::from(self.one_plus_weight);
 
             let b_tok = (self.scratch.tokens.raw_handle(), 0);
             let b_slot_pos = (self.scratch.slot_pos.raw_handle(), 0);
             let b_h = (self.scratch.h.raw_handle(), 0);
             let b_norm = (self.scratch.norm.raw_handle(), 0);
+            let b_qkv = (self.scratch.qkv.raw_handle(), 0);
             let b_q = (self.scratch.q.raw_handle(), 0);
-            let b_k = (self.scratch.k.raw_handle(), 0);
-            let b_v = (self.scratch.v.raw_handle(), 0);
             let b_attn = (self.scratch.attn_out.raw_handle(), 0);
             let b_splitkv_out = (self.scratch.splitkv_out.raw_handle(), 0);
             let b_splitkv_lse = (self.scratch.splitkv_lse.raw_handle(), 0);
             let b_mlp = (self.scratch.mlp.raw_handle(), 0);
             let b_logits = (self.scratch.logits.raw_handle(), 0);
             let b_argmax = (self.scratch.argmax.raw_handle(), 0);
+            let b_argmax_vals = (self.scratch.argmax_vals.raw_handle(), 0);
+            let b_argmax_idxs = (self.scratch.argmax_idxs.raw_handle(), 0);
             let b_dummy = (self.scratch.dummy.raw_handle(), 0);
             let key_cache = (self.kv.k_handle(), 0);
             let val_cache = (self.kv.v_handle(), 0);
@@ -1092,7 +1336,7 @@ mod macos_impl {
                 rows: rows_u32,
                 vocab_size: vocab_u32,
                 hidden_size: hidden_u32,
-                scale: self.weights.embed_scale,
+                scale: self.embed_scale,
             };
             if is_batched_prefill {
                 let embed_grid_x = if hidden.is_multiple_of(4) {
@@ -1102,7 +1346,7 @@ mod macos_impl {
                 };
                 cmd.dispatch(
                     &self.pipelines["siphon_embed_batch_f16_to_f32"],
-                    &[b_tok, (self.weights.embed_tokens.raw_handle(), 0), b_h],
+                    &[b_tok, (self.embed_tokens.raw_handle(), 0), b_h],
                     &embed_params,
                     (u32::try_from(embed_grid_x)?, rows_u32, 1),
                     (256, 1, 1),
@@ -1110,7 +1354,7 @@ mod macos_impl {
             } else {
                 cmd.dispatch(
                     &self.pipelines["siphon_embed_f16_to_f32"],
-                    &[b_tok, (self.weights.embed_tokens.raw_handle(), 0), b_h],
+                    &[b_tok, (self.embed_tokens.raw_handle(), 0), b_h],
                     &embed_params,
                     (u32::try_from(hidden.div_ceil(256))?, rows_u32, 1),
                     (256, 1, 1),
@@ -1128,14 +1372,9 @@ mod macos_impl {
             } else {
                 "siphon_rmsnorm_f32"
             };
-            let rope_kernel = if is_batched_prefill {
-                "siphon_rope_kv_write_batch_f16"
-            } else {
-                "siphon_rope_kv_write_f16"
-            };
 
-            // 2. All decoder layers in one command buffer + one compute encoder
-            for (layer_idx, layer) in self.weights.layers.iter().enumerate() {
+            // 2. All decoder layers in one command buffer + concurrent compute encoder
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
                 // Input RMSNorm
                 cmd.barrier()?;
                 cmd.dispatch(
@@ -1146,37 +1385,19 @@ mod macos_impl {
                     (256, 1, 1),
                 )?;
 
-                // Q / K / V projections (independent outputs; one barrier after all three)
+                // Horizontally fused Q || K || V projection (1 dispatch instead of 3!)
                 cmd.barrier()?;
                 self.dispatch_linear(
                     &mut cmd,
                     b_norm,
-                    &layer.q_proj,
-                    layer.q_bias.as_ref(),
+                    &layer.qkv_proj,
+                    layer.qkv_bias.as_ref(),
                     None,
-                    b_q,
-                    rows_u32,
-                )?;
-                self.dispatch_linear(
-                    &mut cmd,
-                    b_norm,
-                    &layer.k_proj,
-                    layer.k_bias.as_ref(),
-                    None,
-                    b_k,
-                    rows_u32,
-                )?;
-                self.dispatch_linear(
-                    &mut cmd,
-                    b_norm,
-                    &layer.v_proj,
-                    layer.v_bias.as_ref(),
-                    None,
-                    b_v,
+                    b_qkv,
                     rows_u32,
                 )?;
 
-                // Optional QK-RMSNorm + NeoX RoPE + F16 KV Cache Write
+                // Optional QK-RMSNorm + NeoX RoPE + F16 KV Cache Write directly from fused `qkv`
                 cmd.barrier()?;
                 let has_qk_norm = layer.q_norm.is_some() && layer.k_norm.is_some();
                 let q_norm_buf = layer
@@ -1201,10 +1422,15 @@ mod macos_impl {
                     _p0: 0,
                     _p1: 0,
                 };
+                let rope_kernel = if head_dim_u32 == 128 {
+                    "siphon_rope_kv_write_qkv_128_f16"
+                } else {
+                    "siphon_rope_kv_write_qkv_f16"
+                };
                 cmd.dispatch(
                     &self.pipelines[rope_kernel],
                     &[
-                        b_q, b_k, b_v, q_norm_buf, k_norm_buf, key_cache, val_cache, b_slot_pos,
+                        b_qkv, b_q, q_norm_buf, k_norm_buf, key_cache, val_cache, b_slot_pos,
                     ],
                     &rope_params,
                     (num_q_heads_u32 + num_kv_heads_u32, rows_u32, 1),
@@ -1212,7 +1438,8 @@ mod macos_impl {
                 )?;
 
                 // GQA attention reading F16 KV cache (tiled causal prefill, 2-stage FlashDecoding
-                // Split-KV for long contexts, or single-stage online-softmax decode)
+                // Split-KV for long contexts, 1-SG zero-TG-barrier fast path for short ctx < 32,
+                // or 8-SG online-softmax decode)
                 cmd.barrier()?;
                 if let Some((slot, pos0)) = prefill_span.filter(|_| rows > 1) {
                     let prefill_params = GqaPrefillParams {
@@ -1301,13 +1528,23 @@ mod macos_impl {
                         capacity: capacity_u32,
                         _pad: 0,
                     };
-                    cmd.dispatch(
-                        &self.pipelines["siphon_gqa_decode_attn_f16"],
-                        &[b_q, key_cache, val_cache, b_slot_pos, b_attn],
-                        &attn_params,
-                        (num_q_heads_u32, rows_u32, 1),
-                        (32, 8, 1),
-                    )?;
+                    if max_kv_len < 32 {
+                        cmd.dispatch(
+                            &self.pipelines["siphon_gqa_decode_attn_1sg_f16"],
+                            &[b_q, key_cache, val_cache, b_slot_pos, b_attn],
+                            &attn_params,
+                            (num_q_heads_u32, rows_u32, 1),
+                            (32, 1, 1),
+                        )?;
+                    } else {
+                        cmd.dispatch(
+                            &self.pipelines["siphon_gqa_decode_attn_f16"],
+                            &[b_q, key_cache, val_cache, b_slot_pos, b_attn],
+                            &attn_params,
+                            (num_q_heads_u32, rows_u32, 1),
+                            (32, 8, 1),
+                        )?;
+                    }
                 }
 
                 // Fused O-proj + residual add (in-place onto h)
@@ -1360,7 +1597,7 @@ mod macos_impl {
                 )?;
             }
 
-            // 3. Final RMSNorm + LM Head (+ optional GPU argmax)
+            // 3. Final RMSNorm + LM Head (+ optional parallel GPU argmax)
             let (logit_rows, h_offset) = match logit_mode {
                 LogitMode::None => (0u32, 0usize),
                 LogitMode::LastRowOnly => (1u32, (rows - 1) * hidden * 4),
@@ -1378,7 +1615,7 @@ mod macos_impl {
                     &self.pipelines["siphon_rmsnorm_f32"],
                     &[
                         (self.scratch.h.raw_handle(), h_offset),
-                        (self.weights.final_norm.raw_handle(), 0),
+                        (self.final_norm.raw_handle(), 0),
                         b_norm,
                     ],
                     &final_rms_params,
@@ -1387,7 +1624,7 @@ mod macos_impl {
                 )?;
 
                 cmd.barrier()?;
-                match &self.weights.lm_head {
+                match &self.lm_head {
                     LmHeadWeight::TiedEmbedFp16 => {
                         let lm_params = LinearF16Params {
                             rows: logit_rows,
@@ -1400,7 +1637,7 @@ mod macos_impl {
                                 &self.pipelines["siphon_gemm_f16_f32"],
                                 &[
                                     b_norm,
-                                    (self.weights.embed_tokens.raw_handle(), 0),
+                                    (self.embed_tokens.raw_handle(), 0),
                                     b_dummy,
                                     b_dummy,
                                     b_logits,
@@ -1418,7 +1655,7 @@ mod macos_impl {
                                 &self.pipelines["siphon_linear_f16_f32"],
                                 &[
                                     b_norm,
-                                    (self.weights.embed_tokens.raw_handle(), 0),
+                                    (self.embed_tokens.raw_handle(), 0),
                                     b_dummy,
                                     b_dummy,
                                     b_logits,
@@ -1438,19 +1675,43 @@ mod macos_impl {
 
                 if gpu_argmax {
                     cmd.barrier()?;
-                    let sample_params = SampleParams {
-                        rows: logit_rows,
-                        vocab_size: vocab_u32,
-                        _p0: 0,
-                        _p1: 0,
-                    };
-                    cmd.dispatch(
-                        &self.pipelines["siphon_sample_argmax_f32"],
-                        &[b_logits, b_argmax],
-                        &sample_params,
-                        (logit_rows, 1, 1),
-                        (256, 1, 1),
-                    )?;
+                    if vocab > 4096 {
+                        let ap = ArgmaxPartParams {
+                            rows: logit_rows,
+                            vocab_size: vocab_u32,
+                            num_parts: u32::try_from(ARGMAX_PARTS)?,
+                            _pad: 0,
+                        };
+                        cmd.dispatch(
+                            &self.pipelines["siphon_argmax_part_f32"],
+                            &[b_logits, b_argmax_vals, b_argmax_idxs],
+                            &ap,
+                            (u32::try_from(ARGMAX_PARTS)?, logit_rows, 1),
+                            (256, 1, 1),
+                        )?;
+                        cmd.barrier()?;
+                        cmd.dispatch(
+                            &self.pipelines["siphon_argmax_reduce_f32"],
+                            &[b_argmax_vals, b_argmax_idxs, b_argmax],
+                            &ap,
+                            (logit_rows, 1, 1),
+                            (128, 1, 1),
+                        )?;
+                    } else {
+                        let sample_params = SampleParams {
+                            rows: logit_rows,
+                            vocab_size: vocab_u32,
+                            _p0: 0,
+                            _p1: 0,
+                        };
+                        cmd.dispatch(
+                            &self.pipelines["siphon_sample_argmax_f32"],
+                            &[b_logits, b_argmax],
+                            &sample_params,
+                            (logit_rows, 1, 1),
+                            (256, 1, 1),
+                        )?;
+                    }
                 }
             }
 
@@ -1495,10 +1756,7 @@ mod macos_impl {
             if gpu_argmax {
                 Ok(self.scratch.argmax.read_u32_at(0, 1)?[0])
             } else {
-                let logits = self
-                    .scratch
-                    .logits
-                    .read_f32_at(0, self.weights.config.vocab_size)?;
+                let logits = self.scratch.logits.read_f32_at(0, self.config.vocab_size)?;
                 sample_from_logits(&logits, sampling, u32::try_from(prompt.len())?)
             }
         }
@@ -1542,7 +1800,7 @@ mod macos_impl {
             let next_tokens = if all_greedy {
                 self.scratch.argmax.read_u32_at(0, slots.len())?
             } else {
-                let vocab = self.weights.config.vocab_size;
+                let vocab = self.config.vocab_size;
                 let mut out = Vec::with_capacity(slots.len());
                 for (r, (&pos, &sampling)) in positions.iter().zip(samplings).enumerate() {
                     let logits = self.scratch.logits.read_f32_at(r * vocab * 4, vocab)?;

@@ -148,8 +148,16 @@ void *siphon_metal_new_pipeline(
             );
             return NULL;
         }
+        MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
+        desc.computeFunction = fn;
+        desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+        desc.maxTotalThreadsPerThreadgroup = 256;
         NSError *error = nil;
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&error];
+        id<MTLComputePipelineState> pso =
+            [dev newComputePipelineStateWithDescriptor:desc
+                                               options:MTLPipelineOptionNone
+                                            reflection:nil
+                                                 error:&error];
         if (!pso) {
             write_err(
                 err_buf,
@@ -188,7 +196,7 @@ void *siphon_metal_buffer_contents(void *buffer_handle) {
     }
 }
 
-void *siphon_metal_cmd_begin(void *queue_handle) {
+static void *siphon_metal_cmd_begin_impl(void *queue_handle, MTLDispatchType dispatch_type) {
     if (!queue_handle) {
         return NULL;
     }
@@ -198,7 +206,8 @@ void *siphon_metal_cmd_begin(void *queue_handle) {
         if (!cb) {
             return NULL;
         }
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc =
+            [cb computeCommandEncoderWithDispatchType:dispatch_type];
         if (!enc) {
             return NULL;
         }
@@ -212,6 +221,14 @@ void *siphon_metal_cmd_begin(void *queue_handle) {
         cmd->encoding_ended = 0;
         return cmd;
     }
+}
+
+void *siphon_metal_cmd_begin(void *queue_handle) {
+    return siphon_metal_cmd_begin_impl(queue_handle, MTLDispatchTypeSerial);
+}
+
+void *siphon_metal_cmd_begin_concurrent(void *queue_handle) {
+    return siphon_metal_cmd_begin_impl(queue_handle, MTLDispatchTypeConcurrent);
 }
 
 void siphon_metal_cmd_dispatch(
