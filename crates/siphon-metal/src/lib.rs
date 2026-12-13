@@ -23,8 +23,8 @@ pub use kv::KvCacheLayout;
 pub use loader::{MetalLoadSummary, MetalWeightFormat};
 pub use model::{MetalLoadOptions, MetalTransformerModel};
 pub use qwen4::{
-    MetalQwen4Model, Qwen4MetalLoadOptions, Qwen4MetalSummary, Qwen4StageTimings,
-    qwen4_35b_a3b_config,
+    MetalQwen4Model, Qwen4MetalLoadOptions, Qwen4MetalSummary, Qwen4StageTimings, Qwen27bConfig,
+    dense_intermediate_size, is_dense_hybrid, qwen4_35b_a3b_config, qwen27b_config,
 };
 
 use half::f16;

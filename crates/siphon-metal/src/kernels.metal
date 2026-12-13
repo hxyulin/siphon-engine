@@ -5060,3 +5060,172 @@ kernel void siphon_qwen4_gqa4_hd256_splitkv_part_f16(
         partial_lse[sf3] = float2(m3, d3);
     }
 }
+
+// -----------------------------------------------------------------------------
+// 26p. Generalized Multi-Simdgroup GQA Split-KV Stage 1 for head_dim == 256
+//      Handles arbitrary GQA ratios (e.g. GQA-6 for Qwen 27B 24Q/4KV: 2 simdgroups/TG
+//      each holding 3 Q heads in registers with zero threadgroup memory and zero spills,
+//      sharing the same KV head in L1 on the same GPU core -> 6x less KV DRAM traffic!).
+//      Grid: (num_kv_heads * chunks_per_kv, num_splits, rows), Threadgroup: (32, sgs_per_tg, 1)
+// -----------------------------------------------------------------------------
+template <uint G>
+inline void qwen4_gqa_hd256_splitkv_core(
+    device const float *q,
+    device const half *k_cache,
+    device const half *v_cache,
+    device float *partial_out,
+    device float2 *partial_lse,
+    constant GqaSplitKvParams &p,
+    uint row,
+    uint slot,
+    uint kvh,
+    uint qh_start,
+    uint split_idx,
+    uint k_start,
+    uint k_end,
+    uint lane
+) {
+    if (k_start >= k_end) {
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint g = 0u; g < G; g++) {
+                ulong sf = (ulong(row) * ulong(p.num_q_heads) + ulong(qh_start + g)) *
+                               ulong(p.num_splits) +
+                           ulong(split_idx);
+                partial_lse[sf] = float2(-FLT_MAX, 0.0f);
+            }
+        }
+        return;
+    }
+
+    float scale = rsqrt(256.0f);
+
+    float4 q_lo[G];
+    float4 q_hi[G];
+    float4 a_lo[G];
+    float4 a_hi[G];
+    float m[G];
+    float d[G];
+    #pragma unroll
+    for (uint g = 0u; g < G; g++) {
+        ulong q_base = (ulong(row) * ulong(p.num_q_heads) + ulong(qh_start + g)) * 256ul;
+        device const float4 *qp = (device const float4 *)(q + q_base);
+        q_lo[g] = qp[lane];
+        q_hi[g] = qp[lane + 32u];
+        a_lo[g] = float4(0.0f);
+        a_hi[g] = float4(0.0f);
+        m[g] = -FLT_MAX;
+        d[g] = 0.0f;
+    }
+
+    ulong kv_head_base =
+        ((ulong(slot) * ulong(p.num_layers) + ulong(p.layer_idx)) * ulong(p.num_kv_heads) +
+         ulong(kvh)) *
+        ulong(p.capacity) * 256ul;
+
+    for (uint k_pos = k_start; k_pos < k_end; k_pos++) {
+        ulong kv_off = kv_head_base + ulong(k_pos) * 256ul;
+        device const half4 *k4 = (device const half4 *)(k_cache + kv_off);
+        device const half4 *v4 = (device const half4 *)(v_cache + kv_off);
+        float4 kv_lo = float4(k4[lane]);
+        float4 kv_hi = float4(k4[lane + 32u]);
+        float4 vv_lo = float4(v4[lane]);
+        float4 vv_hi = float4(v4[lane + 32u]);
+
+        #pragma unroll
+        for (uint g = 0u; g < G; g++) {
+            float s = simd_sum(dot(q_lo[g], kv_lo) + dot(q_hi[g], kv_hi)) * scale;
+            float nm = max(m[g], s);
+            float al = (d[g] == 0.0f) ? 0.0f : exp(m[g] - nm);
+            float pr = exp(s - nm);
+            d[g] = d[g] * al + pr;
+            m[g] = nm;
+            a_lo[g] = a_lo[g] * al + pr * vv_lo;
+            a_hi[g] = a_hi[g] * al + pr * vv_hi;
+        }
+    }
+
+    #pragma unroll
+    for (uint g = 0u; g < G; g++) {
+        ulong sf = (ulong(row) * ulong(p.num_q_heads) + ulong(qh_start + g)) *
+                       ulong(p.num_splits) +
+                   ulong(split_idx);
+        device float4 *po = (device float4 *)(partial_out + sf * 256ul);
+        po[lane] = a_lo[g];
+        po[lane + 32u] = a_hi[g];
+        if (lane == 0u) {
+            partial_lse[sf] = float2(m[g], d[g]);
+        }
+    }
+}
+
+kernel void siphon_qwen4_gqa_hd256_splitkv_part_f16(
+    device const float *q [[buffer(0)]],
+    device const half *k_cache [[buffer(1)]],
+    device const half *v_cache [[buffer(2)]],
+    device const uint *slot_pos [[buffer(3)]],
+    device float *partial_out [[buffer(4)]],
+    device float2 *partial_lse [[buffer(5)]],
+    constant GqaSplitKvParams &p [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]],
+    uint3 tgs [[threads_per_threadgroup]]
+) {
+    uint split_idx = tgid.y;
+    uint row = tgid.z;
+    if (split_idx >= p.num_splits || row >= p.rows) {
+        return;
+    }
+
+    uint lane = tid.x;
+    uint sg = tid.y;
+    uint sgs_per_tg = tgs.y;
+    uint group_size = p.num_q_heads / p.num_kv_heads;
+    uint q_per_sg = ((group_size % 3u) == 0u && (group_size & 3u) != 0u) ? 3u : min(group_size, 4u);
+    uint total_sgs_per_kv = (group_size + q_per_sg - 1u) / q_per_sg;
+    uint chunks_per_kv = (total_sgs_per_kv + sgs_per_tg - 1u) / sgs_per_tg;
+    uint kvh = tgid.x / chunks_per_kv;
+    if (kvh >= p.num_kv_heads) {
+        return;
+    }
+    uint chunk_idx = tgid.x - kvh * chunks_per_kv;
+    uint sg_in_kv = chunk_idx * sgs_per_tg + sg;
+    uint qh_start = kvh * group_size + sg_in_kv * q_per_sg;
+    uint kv_q_end = (kvh + 1u) * group_size;
+    if (qh_start >= kv_q_end) {
+        return;
+    }
+    uint qh_end = min(qh_start + q_per_sg, kv_q_end);
+    uint qh_count = qh_end - qh_start;
+
+    uint slot = slot_pos[row * 2u];
+    uint pos = slot_pos[row * 2u + 1u];
+    uint kv_len = pos + 1u;
+
+    uint chunk = (kv_len + p.num_splits - 1u) / p.num_splits;
+    uint k_start = split_idx * chunk;
+    uint k_end = min(k_start + chunk, kv_len);
+
+    switch (qh_count) {
+        case 3u:
+            qwen4_gqa_hd256_splitkv_core<3u>(
+                q, k_cache, v_cache, partial_out, partial_lse, p, row, slot,
+                kvh, qh_start, split_idx, k_start, k_end, lane);
+            break;
+        case 4u:
+            qwen4_gqa_hd256_splitkv_core<4u>(
+                q, k_cache, v_cache, partial_out, partial_lse, p, row, slot,
+                kvh, qh_start, split_idx, k_start, k_end, lane);
+            break;
+        case 2u:
+            qwen4_gqa_hd256_splitkv_core<2u>(
+                q, k_cache, v_cache, partial_out, partial_lse, p, row, slot,
+                kvh, qh_start, split_idx, k_start, k_end, lane);
+            break;
+        default:
+            qwen4_gqa_hd256_splitkv_core<1u>(
+                q, k_cache, v_cache, partial_out, partial_lse, p, row, slot,
+                kvh, qh_start, split_idx, k_start, k_end, lane);
+            break;
+    }
+}
