@@ -6,6 +6,7 @@
 //! top-8 MoE & shared expert -> final_norm -> lm_head -> argmax`) into a single
 //! `MTLCommandBuffer` + `MTLComputeCommandEncoder` over Apple Silicon unified memory.
 
+#[cfg(target_os = "macos")]
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use siphon::{Qwen4Config, Qwen4LayerType, Qwen4RopeParameters, TokenIdOrList};
@@ -743,6 +744,7 @@ impl Qwen4F32Reference {
 }
 
 /// Validates that `cfg` and `opts` satisfy the Metal Qwen 4 kernel invariants.
+#[cfg(target_os = "macos")]
 fn validate_qwen4_metal_config(
     cfg: &Qwen4Config,
     opts: Qwen4MetalLoadOptions,
@@ -839,6 +841,7 @@ pub fn compare_f32_vectors(a: &[f32], b: &[f32]) -> (f64, f32) {
 }
 
 /// Quantizes `f32` weights `[out_features, in_features]` into parallel `Q4G64` `(qs, sb)`.
+#[cfg(target_os = "macos")]
 fn quantize_f32_to_q4g64_par(
     weights: &[f32],
     out_features: usize,
@@ -3258,6 +3261,7 @@ mod stub_impl {
         }
 
         /// Unreachable stub.
+        #[must_use]
         pub fn summary(&self) -> &Qwen4MetalSummary {
             unreachable!("MetalQwen4Model cannot be constructed on non-macOS")
         }
@@ -3292,6 +3296,7 @@ pub use stub_impl::MetalQwen4Model;
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     fn mini_qwen4_config(gate_type: &str) -> Qwen4Config {
         Qwen4Config {
             hidden_size: 128,
