@@ -14,6 +14,7 @@ pub mod jit;
 pub mod kv;
 pub mod loader;
 pub mod model;
+pub mod qwen4;
 
 #[cfg(target_os = "macos")]
 mod ffi;
@@ -21,6 +22,10 @@ mod ffi;
 pub use kv::KvCacheLayout;
 pub use loader::{MetalLoadSummary, MetalWeightFormat};
 pub use model::{MetalLoadOptions, MetalTransformerModel};
+pub use qwen4::{
+    MetalQwen4Model, Qwen4MetalLoadOptions, Qwen4MetalSummary, Qwen4StageTimings,
+    qwen4_35b_a3b_config,
+};
 
 use half::f16;
 use serde::{Deserialize, Serialize};

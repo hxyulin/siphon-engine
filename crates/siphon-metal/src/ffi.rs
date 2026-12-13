@@ -299,6 +299,14 @@ impl MetalBuffer {
         Ok(())
     }
 
+    /// Direct mutable byte view into unified memory (caller must ensure no GPU work accesses it).
+    #[must_use]
+    pub fn as_mut_bytes(&mut self) -> &mut [u8] {
+        // SAFETY: Exclusive `&mut self` guarantees synchronized host access outside GPU execution,
+        // and `self.contents` is valid for `self.byte_len` contiguous bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.contents.as_ptr(), self.byte_len) }
+    }
+
     /// Zero-fills the entire unified-memory buffer.
     pub fn zero_fill(&mut self) {
         if self.byte_len > 0 {
@@ -381,8 +389,8 @@ impl MetalCommandBatch {
         let cmd = self
             .raw
             .ok_or_else(|| anyhow!("MetalCommandBatch already committed"))?;
-        let mut handles = [std::ptr::null_mut::<c_void>(); 8];
-        let mut offsets = [0usize; 8];
+        let mut handles = [std::ptr::null_mut::<c_void>(); 12];
+        let mut offsets = [0usize; 12];
         ensure!(
             buffers.len() <= handles.len(),
             "too many Metal buffer bindings ({})",
