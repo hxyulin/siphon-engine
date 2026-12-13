@@ -49,6 +49,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     let t0 = Instant::now();
     let gpu = Gpu::new(options.gpu_index)?;
     let config = Qwen4Config::load(&options.model_dir)?;
+    let top_k_experts = config.num_experts_per_tok;
     let (num_layers, num_experts) = (config.num_hidden_layers, config.num_experts);
     let checkpoint = Checkpoint::open(&options.model_dir)?;
     let dflash_dir = (!options.fallback)
@@ -123,6 +124,10 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     };
     let offload_mode = match options.offload_experts_mode.as_str() {
         "cpu-simd" | "cpu-avx512" => siphon_cuda::qwen4::Qwen4OffloadMode::CpuAvx512,
+        "hybrid" => siphon_cuda::qwen4::Qwen4OffloadMode::Hybrid {
+            cpu_slots: options.offload_cpu_slots,
+            cpu_layers: options.offload_cpu_layers,
+        },
         _ => siphon_cuda::qwen4::Qwen4OffloadMode::GpuUva,
     };
     let mut weights = Qwen4Weights::load_with_offload_mode(
@@ -484,7 +489,24 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         ", ple=pinned"
     };
     let offload_tag = if options.offload_experts > 0 {
-        format!(", offload={}L", options.offload_experts)
+        let mode_label = offload_mode.label();
+        if let Some((threads, slots)) = model.cpu_offload_info() {
+            let gpu_slots = top_k_experts.saturating_sub(slots);
+            let cpu_layers = model.cpu_offload_layers();
+            if gpu_slots > 0 {
+                format!(
+                    ", offload={}L({mode_label}:{threads}t/{slots}cpu+{gpu_slots}uva,{cpu_layers}L)",
+                    options.offload_experts
+                )
+            } else {
+                format!(
+                    ", offload={}L({mode_label}:{threads}t/{slots}exp,{cpu_layers}L)",
+                    options.offload_experts
+                )
+            }
+        } else {
+            format!(", offload={}L({mode_label})", options.offload_experts)
+        }
     } else {
         String::new()
     };

@@ -317,10 +317,17 @@ struct FormatOptions {
     /// (non-looped layers first, 0 = all experts on GPU).
     #[arg(long, value_name = "LAYERS", default_value_t = 0)]
     offload_experts: usize,
-    /// Execution strategy for offloaded Qwen 4 routed experts (`gpu-uva`, `cpu-simd`, or `cpu-avx512` alias; auto-dispatches AVX-512 BF16 or AVX2+FMA).
+    /// Execution strategy for offloaded Qwen 4 routed experts (`gpu-uva`, `cpu-simd`, `cpu-avx512` alias, or `hybrid` simultaneous dual-bus CPU-SIMD + GPU-UVA).
     #[arg(long, value_name = "MODE", default_value = "gpu-uva",
-          value_parser = ["gpu-uva", "cpu-simd", "cpu-avx512"])]
+          value_parser = ["gpu-uva", "cpu-simd", "cpu-avx512", "hybrid"])]
     offload_experts_mode: String,
+    /// Optional cap on how many offloaded layers use CPU-SIMD / dual-bus execution in `hybrid` mode.
+    #[arg(long, value_name = "LAYERS")]
+    offload_cpu_layers: Option<usize>,
+    /// Number of top-K routed experts per hybrid layer dispatched to host CPU SIMD concurrently
+    /// with GPU UVA (omitted = auto-tuned dual-bus split).
+    #[arg(long, value_name = "SLOTS")]
+    offload_cpu_slots: Option<usize>,
     /// Shorthand for `--offload-experts-mode cpu-simd` (AVX-512 BF16 or AVX2+FMA).
     #[arg(long)]
     cpu_offload_experts: bool,
@@ -702,6 +709,8 @@ impl Cli {
                 } else {
                     formats.offload_experts_mode
                 },
+                offload_cpu_layers: formats.offload_cpu_layers,
+                offload_cpu_slots: formats.offload_cpu_slots,
                 ple_residency: formats.ple,
                 greedy: spec.greedy,
                 decode_floor: gpu.decode_floor,
@@ -1071,6 +1080,23 @@ mod tests {
         .unwrap_or_else(|error| panic!("cpu-simd serve flag rejected: {error}"));
         assert_eq!(simd_args.engine.offload_experts, 8);
         assert_eq!(simd_args.engine.offload_experts_mode, "cpu-simd");
+
+        let hybrid_args = try_parse_from([
+            "model",
+            "--offload-experts",
+            "22",
+            "--offload-experts-mode",
+            "hybrid",
+            "--offload-cpu-layers",
+            "14",
+            "--offload-cpu-slots",
+            "5",
+        ])
+        .unwrap_or_else(|error| panic!("hybrid serve flags rejected: {error}"));
+        assert_eq!(hybrid_args.engine.offload_experts, 22);
+        assert_eq!(hybrid_args.engine.offload_experts_mode, "hybrid");
+        assert_eq!(hybrid_args.engine.offload_cpu_layers, Some(14));
+        assert_eq!(hybrid_args.engine.offload_cpu_slots, Some(5));
     }
 
     #[test]

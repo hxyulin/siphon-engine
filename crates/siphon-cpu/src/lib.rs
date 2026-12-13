@@ -16,8 +16,8 @@ use siphon::graph::{
 };
 
 pub use simd::{
-    CpuIsa, Q4_BLOCK_BYTES, Q4_BLOCK_SIZE, Q4Block, dot_f32, dot_q4, gemv_f32, gemv_q4_f32,
-    quantize_q4_matrix,
+    CpuIsa, Q4_BLOCK_BYTES, Q4_BLOCK_SIZE, Q4Block, dot_f32, dot_q4, fused_gate_up_silu_q4_f32,
+    gemv_f32, gemv_q4_f32, quantize_q4_matrix,
 };
 
 /// 64-byte cache-line-aligned backing block for the shared activation arena.
@@ -1015,12 +1015,17 @@ mod tests {
             "dot_q4 mismatch: simd={q4_simd} scalar={q4_scalar}"
         );
 
-        // Also check gemv_q4_f32 across multiple output rows.
-        let out_features = 64;
+        // Also check gemv_q4_f32 across multiple output rows (including non-multiple-of-4 tail)
+        // and fused_gate_up_silu_q4_f32 parity against scalar reference.
+        let out_features = 67;
         let w_mat: Vec<f32> = (0..out_features * n)
             .map(|i| ((i as f32) * 0.017).sin() * 0.5)
             .collect();
+        let w_up_mat: Vec<f32> = (0..out_features * n)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.5)
+            .collect();
         let w_q4 = quantize_q4_matrix(&w_mat, out_features, n);
+        let w_up_q4 = quantize_q4_matrix(&w_up_mat, out_features, n);
         let mut out_q4 = vec![0.0_f32; out_features];
         gemv_q4_f32(&a, &w_q4, &mut out_q4, n, out_features);
 
@@ -1031,6 +1036,21 @@ mod tests {
             assert!(
                 (got - expected).abs() < 1e-4,
                 "gemv_q4 row {o} mismatch: got={got} expected={expected}"
+            );
+        }
+
+        let mut fused_out = vec![0.0_f32; out_features];
+        fused_gate_up_silu_q4_f32(&a, &w_q4, &w_up_q4, &mut fused_out, n, out_features);
+        for (o, &got) in fused_out.iter().enumerate() {
+            let gate_val =
+                simd::dot_q4_scalar(&a, &w_q4[o * blocks_per_row..(o + 1) * blocks_per_row]);
+            let up_val =
+                simd::dot_q4_scalar(&a, &w_up_q4[o * blocks_per_row..(o + 1) * blocks_per_row]);
+            let expected = simd::silu(gate_val) * up_val;
+            let tol = 1e-4 * expected.abs().max(1.0);
+            assert!(
+                (got - expected).abs() < tol,
+                "fused_gate_up_silu_q4 row {o} mismatch: got={got} expected={expected}"
             );
         }
     }

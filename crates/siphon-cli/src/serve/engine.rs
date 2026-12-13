@@ -427,8 +427,13 @@ pub struct Options {
     pub mxfp8_experts: siphon::Mxfp8ExpertFormat,
     /// Number of decoder layers whose MoE expert weights are offloaded to mapped host RAM.
     pub offload_experts: usize,
-    /// Execution strategy for offloaded Qwen 4 routed experts (`gpu-uva`, `cpu-simd`, or `cpu-avx512`).
+    /// Execution strategy for offloaded Qwen 4 routed experts (`gpu-uva`, `cpu-simd`, `cpu-avx512`,
+    /// or `hybrid`).
     pub offload_experts_mode: String,
+    /// Optional cap on how many offloaded layers use CPU-SIMD / dual-bus execution in `hybrid` mode.
+    pub offload_cpu_layers: Option<usize>,
+    /// Optional number of top-K routed experts per hybrid layer dispatched to host CPU SIMD.
+    pub offload_cpu_slots: Option<usize>,
     /// Qwen 4 PLE n-gram table residency (`auto`, `pinned`, or `mmap`).
     pub ple_residency: String,
     /// Whether every request decodes greedily, whatever it asks.
@@ -521,6 +526,8 @@ impl Options {
             mxfp8_experts: siphon::Mxfp8ExpertFormat::default(),
             offload_experts: 0,
             offload_experts_mode: "gpu-uva".to_owned(),
+            offload_cpu_layers: None,
+            offload_cpu_slots: None,
             ple_residency: "auto".to_owned(),
             greedy: false,
             decode_floor: 20.0,
