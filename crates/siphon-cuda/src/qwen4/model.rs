@@ -49,8 +49,8 @@ use crate::{
         vision::Qwen4VisionTower,
         weights::{
             HyperConnectionWeights, PleNgramTable, Qwen4Abliteration, Qwen4AttnWeights,
-            Qwen4DenseMatrix, Qwen4MtpRoutedExperts, Qwen4MtpWeights, Qwen4OffloadMode,
-            Qwen4RoutedExperts, Qwen4Weights,
+            Qwen4DenseMatrix, Qwen4MtpRoutedExperts, Qwen4MtpWeights, Qwen4RoutedExperts,
+            Qwen4Weights,
         },
     },
     vmm::{PagePool, Pooled},
@@ -4332,13 +4332,12 @@ impl Qwen4Model {
             config.ple_dim(),
         )?;
 
-        let cpu_moe = if weights.offload_mode == Qwen4OffloadMode::CpuAvx512
-            && weights.offloaded_expert_layers() > 0
-        {
-            CpuMoeRuntime::new(&stream, &config, &weights)?
-        } else {
-            None
-        };
+        let cpu_moe =
+            if weights.offload_mode.uses_cpu_moe() && weights.offloaded_expert_layers() > 0 {
+                CpuMoeRuntime::new(&stream, &config, &weights)?
+            } else {
+                None
+            };
 
         Ok(Self {
             stream,
@@ -4389,6 +4388,14 @@ impl Qwen4Model {
     #[must_use]
     pub fn cpu_offload_isa(&self) -> Option<&'static str> {
         self.cpu_moe.as_ref().map(CpuMoeRuntime::isa)
+    }
+
+    /// Returns the number of offloaded layers dispatched through the host CPU SIMD / dual-bus pool.
+    #[must_use]
+    pub fn cpu_offload_layers(&self) -> usize {
+        self.cpu_moe
+            .as_ref()
+            .map_or(0, CpuMoeRuntime::enabled_layers)
     }
 
     /// Enables or disables the host-RAM LRU prefix cache (0 bytes GPU VRAM).

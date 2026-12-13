@@ -234,15 +234,99 @@ pub enum Qwen4OffloadMode {
     /// (AVX-512 BF16 with AVX2 + FMA fallback) synchronized over a cacheable pinned doorbell
     /// (falls back to GPU UVA for multi-row prefill/verify/batch or non-NVFP4 layers).
     CpuAvx512,
+    /// Simultaneous dual-bus hybrid offload combining host CPU SIMD (DDR5 + L3) and GPU UVA
+    /// (PCIe) concurrently on offloaded `B=1` NVFP4 layers.
+    ///
+    /// - `cpu_slots`: number of top-K routed experts per CPU-enabled offloaded layer dispatched to
+    ///   host CPU SIMD in parallel with `top_k - cpu_slots` experts on GPU UVA (`None` auto-selects
+    ///   the empirically tuned split, 75% CPU, e.g. `6 CPU + 2 GPU-UVA` for `top_k=8`).
+    /// - `cpu_layers`: optional cap on how many offloaded layers enable CPU/hybrid execution
+    ///   (`None` = all offloaded layers use simultaneous dual-bus; `Some(n)` = first `n` offloaded
+    ///   layers `[L - offload .. L - offload + n)` use cacheable CPU/dual-bus RAM and remaining
+    ///   `offload - n` tail layers stay write-combined GPU UVA).
+    Hybrid {
+        /// Top-K routed expert slots dispatched to host CPU SIMD per hybrid layer (`None` = auto).
+        cpu_slots: Option<usize>,
+        /// Optional cap on offloaded layers using CPU/dual-bus execution (`None` = all offloaded).
+        cpu_layers: Option<usize>,
+    },
 }
 
 impl Qwen4OffloadMode {
+    /// Default simultaneous dual-bus hybrid mode (all offloaded layers, auto CPU/GPU expert split).
+    #[must_use]
+    pub const fn hybrid() -> Self {
+        Self::Hybrid {
+            cpu_slots: None,
+            cpu_layers: None,
+        }
+    }
+
     /// Short lowercase display label.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::GpuUva => "gpu-uva",
             Self::CpuAvx512 => "cpu-simd",
+            Self::Hybrid { .. } => "hybrid",
+        }
+    }
+
+    /// Returns `true` if this mode dispatches any offloaded experts to the host CPU SIMD pool.
+    #[must_use]
+    pub const fn uses_cpu_moe(self) -> bool {
+        !matches!(self, Self::GpuUva)
+    }
+
+    /// Returns `true` if `layer_idx` should be placed in CPU-cacheable pinned RAM and enabled in
+    /// the host CPU SIMD worker pool.
+    #[must_use]
+    pub const fn layer_uses_cpu(
+        self,
+        layer_idx: usize,
+        first_offload_layer: usize,
+        offload_count: usize,
+    ) -> bool {
+        if layer_idx < first_offload_layer || offload_count == 0 {
+            return false;
+        }
+        match self {
+            Self::GpuUva => false,
+            Self::CpuAvx512 => true,
+            Self::Hybrid { cpu_layers, .. } => match cpu_layers {
+                Some(n) => {
+                    let cap = if n < offload_count { n } else { offload_count };
+                    (layer_idx - first_offload_layer) < cap
+                }
+                None => true,
+            },
+        }
+    }
+
+    /// Resolves the number of top-K routed experts (`0..=top_k`) dispatched to host CPU SIMD per
+    /// CPU-enabled offloaded layer.
+    #[must_use]
+    pub fn resolve_cpu_slots(self, top_k: usize) -> usize {
+        if top_k == 0 {
+            return 0;
+        }
+        let env_split = std::env::var("SIPHON_CPU_MOE_SPLIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        match self {
+            Self::GpuUva => 0,
+            Self::CpuAvx512 => env_split.map_or(top_k, |k| k.clamp(1, top_k)),
+            Self::Hybrid { cpu_slots, .. } => {
+                if let Some(k) = cpu_slots.or(env_split) {
+                    k.clamp(1, top_k)
+                } else if top_k <= 1 {
+                    1
+                } else {
+                    // Default 75% CPU / 25% GPU-UVA (6 CPU + 2 GPU for top_k=8), empirically
+                    // optimal on both 24 GB (offload=10) and 16 GB (offload=22) tiers.
+                    ((top_k * 3) / 4).clamp(1, top_k - 1)
+                }
+            }
         }
     }
 }
@@ -2376,7 +2460,6 @@ impl Qwen4Weights {
         let use_mmap_ple = ple_residency.use_mmap();
         let offload_count = offload_experts.min(config.num_hidden_layers);
         let first_offload_layer = config.num_hidden_layers - offload_count;
-        let cacheable_host = offload_mode == Qwen4OffloadMode::CpuAvx512;
         let quantize_dense = dense_precision != Qwen4DensePrecision::Bf16;
         let needs_ops = quantize_dense || lm_head_precision != Qwen4LmHeadPrecision::Bf16;
         if needs_ops {
@@ -2440,6 +2523,7 @@ impl Qwen4Weights {
             };
             let mlp_hc = loader.load_hc(&format!("{p}.mlp_hyper_connection"), config, true)?;
             let offload_routed = l >= first_offload_layer;
+            let cacheable_host = offload_mode.layer_uses_cpu(l, first_offload_layer, offload_count);
             let moe =
                 loader.load_moe(&format!("{p}.mlp"), config, offload_routed, cacheable_host)?;
             let mut lw = Qwen4LayerWeights {
@@ -2880,5 +2964,44 @@ impl Qwen4Abliteration {
                 sz(&le.attn) + sz(&le.mlp_combined) + sz(&le.mlp_shared_only)
             })
             .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Qwen4OffloadMode;
+
+    #[test]
+    fn hybrid_offload_mode_layer_and_slot_resolution() {
+        let uva = Qwen4OffloadMode::GpuUva;
+        assert!(!uva.uses_cpu_moe());
+        assert_eq!(uva.label(), "gpu-uva");
+        assert!(!uva.layer_uses_cpu(35, 30, 10));
+        assert_eq!(uva.resolve_cpu_slots(8), 0);
+
+        let cpu = Qwen4OffloadMode::CpuAvx512;
+        assert!(cpu.uses_cpu_moe());
+        assert_eq!(cpu.label(), "cpu-simd");
+        assert!(!cpu.layer_uses_cpu(29, 30, 10));
+        assert!(cpu.layer_uses_cpu(30, 30, 10));
+        assert!(cpu.layer_uses_cpu(39, 30, 10));
+
+        let hybrid_all = Qwen4OffloadMode::hybrid();
+        assert!(hybrid_all.uses_cpu_moe());
+        assert_eq!(hybrid_all.label(), "hybrid");
+        assert!(!hybrid_all.layer_uses_cpu(17, 18, 22));
+        assert!(hybrid_all.layer_uses_cpu(18, 18, 22));
+        assert!(hybrid_all.layer_uses_cpu(39, 18, 22));
+        assert_eq!(hybrid_all.resolve_cpu_slots(8), 6);
+
+        let hybrid_capped = Qwen4OffloadMode::Hybrid {
+            cpu_slots: Some(6),
+            cpu_layers: Some(14),
+        };
+        assert_eq!(hybrid_capped.resolve_cpu_slots(8), 6);
+        assert!(hybrid_capped.layer_uses_cpu(18, 18, 22));
+        assert!(hybrid_capped.layer_uses_cpu(31, 18, 22));
+        assert!(!hybrid_capped.layer_uses_cpu(32, 18, 22));
+        assert!(!hybrid_capped.layer_uses_cpu(39, 18, 22));
     }
 }

@@ -174,6 +174,14 @@ impl CpuMoeRuntime {
             "unsupported Qwen4 MoE dimensions for CPU SIMD offload: hidden={hidden}, inter={inter}, top_k={top_k}"
         );
 
+        let cpu_slots = weights.offload_mode.resolve_cpu_slots(top_k);
+        if cpu_slots == 0 {
+            return Ok(None);
+        }
+
+        let offload_count = weights.offloaded_expert_layers();
+        let first_offload_layer = weights.layers.len().saturating_sub(offload_count);
+
         let mut layer_enabled = Vec::with_capacity(weights.layers.len());
         let mut s2_storage: Vec<Vec<f32>> = Vec::new();
         let mut descs = Vec::with_capacity(weights.layers.len());
@@ -182,18 +190,23 @@ impl CpuMoeRuntime {
         // inner Vec has a stable heap buffer, so pointers into `v.as_ptr()` stay valid as long
         // as `s2_storage` keeps owning every inner `Vec<f32>`).
         let mut eligible = 0usize;
-        for lw in &weights.layers {
-            if let Qwen4RoutedExperts::Nvfp4 {
-                gate_w,
-                gate_s,
-                gate_s2,
-                up_w,
-                up_s,
-                up_s2,
-                down_w,
-                down_s,
-                down_s2,
-            } = &lw.moe.routed
+        for (layer_idx, lw) in weights.layers.iter().enumerate() {
+            let allow_cpu =
+                weights
+                    .offload_mode
+                    .layer_uses_cpu(layer_idx, first_offload_layer, offload_count);
+            if allow_cpu
+                && let Qwen4RoutedExperts::Nvfp4 {
+                    gate_w,
+                    gate_s,
+                    gate_s2,
+                    up_w,
+                    up_s,
+                    up_s2,
+                    down_w,
+                    down_s,
+                    down_s2,
+                } = &lw.moe.routed
                 && let (Some(gw), Some(gs), Some(uw), Some(us), Some(dw), Some(ds)) = (
                     gate_w.host_ptr(),
                     gate_s.host_ptr(),
@@ -262,11 +275,6 @@ impl CpuMoeRuntime {
         let mut doorbell = HostMapped::<u8>::alloc_zeros(stream, doorbell_bytes)?;
         let seq_counter = stream.alloc_zeros::<u32>(1)?;
 
-        let cpu_slots = std::env::var("SIPHON_CPU_MOE_SPLIT")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map_or(top_k, |k| k.clamp(1, top_k));
-
         // SAFETY: `doorbell.host_mut_ptr()` is 4096-byte aligned and owns `doorbell_bytes`
         // zero-initialized cacheable pinned memory; `descs` contains valid host pointers owned by
         // `weights` and `s2_storage`, both of which outlive the returned pool handle.
@@ -326,6 +334,12 @@ impl CpuMoeRuntime {
     #[must_use]
     pub(crate) fn is_layer_enabled(&self, layer: usize) -> bool {
         self.layer_enabled.get(layer).copied().unwrap_or(false)
+    }
+
+    /// Number of offloaded layers enabled in the host CPU SIMD pool.
+    #[must_use]
+    pub(crate) fn enabled_layers(&self) -> usize {
+        self.layer_enabled.iter().filter(|&&b| b).count()
     }
 
     /// Number of top-K slots dispatched to the CPU per offloaded layer (`1..=top_k`).

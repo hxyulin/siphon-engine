@@ -39,10 +39,18 @@ struct Args {
     /// Offload this many tail decoder layers' routed MoE experts to pinned host RAM (0 = all GPU).
     #[arg(long, value_name = "LAYERS", default_value_t = 0)]
     offload_experts: usize,
-    /// Execution strategy for offloaded routed MoE experts (`gpu-uva`, `cpu-simd`, or `cpu-avx512` alias; auto-dispatches AVX-512 BF16 or AVX2+FMA).
+    /// Execution strategy for offloaded routed MoE experts (`gpu-uva`, `cpu-simd`, `cpu-avx512` alias, or `hybrid` simultaneous dual-bus CPU-SIMD + GPU-UVA).
     #[arg(long, value_name = "MODE", default_value = "gpu-uva",
-          value_parser = ["gpu-uva", "cpu-simd", "cpu-avx512"])]
+          value_parser = ["gpu-uva", "cpu-simd", "cpu-avx512", "hybrid"])]
     offload_experts_mode: String,
+    /// Optional cap on how many offloaded layers use CPU-SIMD / dual-bus execution in `hybrid` mode
+    /// (remaining offloaded tail layers use GPU UVA; omitted = all offloaded layers use dual-bus).
+    #[arg(long, value_name = "LAYERS")]
+    offload_cpu_layers: Option<usize>,
+    /// Number of top-K routed experts per hybrid layer dispatched to host CPU SIMD concurrently
+    /// with `top_k - slots` experts on GPU UVA (omitted = auto-tuned split, e.g. 6 CPU + 2 GPU).
+    #[arg(long, value_name = "SLOTS")]
+    offload_cpu_slots: Option<usize>,
     /// Shorthand for `--offload-experts-mode cpu-simd` (AVX-512 BF16 or AVX2+FMA).
     #[arg(long)]
     cpu_offload_experts: bool,
@@ -270,6 +278,11 @@ mod cuda {
                 "cpu-simd" | "cpu-avx512"
             ) {
             Qwen4OffloadMode::CpuAvx512
+        } else if args.offload_experts_mode == "hybrid" {
+            Qwen4OffloadMode::Hybrid {
+                cpu_slots: args.offload_cpu_slots,
+                cpu_layers: args.offload_cpu_layers,
+            }
         } else {
             Qwen4OffloadMode::GpuUva
         };
@@ -323,6 +336,7 @@ mod cuda {
 
         let gpu = Gpu::new(0)?;
         let config = Qwen4Config::load(&args.model_dir)?;
+        let top_k_experts = config.num_experts_per_tok;
         let t0 = Instant::now();
         let checkpoint = Checkpoint::open(&args.model_dir)?;
         let quant_dense = fp8_dense || nvfp4_dense;
@@ -555,11 +569,19 @@ mod cuda {
             eprintln!("attached abliteration edit: {active} layers, scale={sc:.3} ({kb:.1} KiB)");
         }
         let mem2 = gpu.memory()?;
+        let cpu_layers = model.cpu_offload_layers();
         let cpu_tag = match (model.cpu_offload_info(), model.cpu_offload_isa()) {
             (Some((threads, slots)), Some(isa)) => {
-                format!(", cpu-moe={threads}t/{slots}exp({isa})")
+                let gpu_slots = top_k_experts.saturating_sub(slots);
+                if gpu_slots > 0 {
+                    format!(", dual-bus={threads}t/{slots}cpu+{gpu_slots}uva({isa}, {cpu_layers}L)")
+                } else {
+                    format!(", cpu-moe={threads}t/{slots}exp({isa}, {cpu_layers}L)")
+                }
             }
-            (Some((threads, slots)), None) => format!(", cpu-moe={threads}t/{slots}exp"),
+            (Some((threads, slots)), None) => {
+                format!(", cpu-moe={threads}t/{slots}exp({cpu_layers}L)")
+            }
             (None, _) => String::new(),
         };
         eprintln!(
@@ -1295,5 +1317,26 @@ mod tests {
         let args3 = Args::from_arg_matches(&matches3).expect("Args::from_arg_matches");
         assert_eq!(args3.offload_experts, 8);
         assert_eq!(args3.offload_experts_mode, "cpu-simd");
+
+        let mut cmd4 = command();
+        let matches4 = cmd4
+            .try_get_matches_from_mut([
+                "bench",
+                "model-dir",
+                "--offload-experts",
+                "22",
+                "--offload-experts-mode",
+                "hybrid",
+                "--offload-cpu-layers",
+                "14",
+                "--offload-cpu-slots",
+                "5",
+            ])
+            .unwrap_or_else(|e| panic!("hybrid bench flags rejected: {e}"));
+        let args4 = Args::from_arg_matches(&matches4).expect("Args::from_arg_matches");
+        assert_eq!(args4.offload_experts, 22);
+        assert_eq!(args4.offload_experts_mode, "hybrid");
+        assert_eq!(args4.offload_cpu_layers, Some(14));
+        assert_eq!(args4.offload_cpu_slots, Some(5));
     }
 }
