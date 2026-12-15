@@ -13040,7 +13040,7 @@ __device__ __forceinline__ void experts_down_combine_nvfp4_body(
 // Triggers PDL right after `pdl_wait()` (when `topk_ids` from `moe_router` is visible) so
 // `qwen4_experts_down_combine_nvfp4_decode` can immediately overlap its 4.72 MB `down_w` preload.
 // Grid: (top_k * ceil(inter / 4), 1, 1) = (1024, 1, 1), Block: 128 (4 warps, 1 row/warp).
-extern "C" __global__ void qwen4_experts_gate_up_nvfp4_decode(
+extern "C" __global__ void __launch_bounds__(128, 6) qwen4_experts_gate_up_nvfp4_decode(
     const __nv_bfloat16* x, const int32_t* topk_ids,
     const uint8_t* __restrict__ gate_w, const uint8_t* __restrict__ gate_s,
     const float* __restrict__ gate_s2, const uint8_t* __restrict__ up_w,
@@ -13142,7 +13142,7 @@ extern "C" __global__ void qwen4_experts_gate_up_nvfp4_decode(
 // Preloads all 8 experts' `down_w`/`down_s`/`down_s2` BEFORE `pdl_wait()` (40 pre-wait loads)
 // and reads 8 KiB `mid` directly from L1 (zero SMEM, zero __syncthreads).
 // Grid: ceil(hidden / 4) (= 512), Block: 128 (4 warps, 1 warp per output dim `d`).
-extern "C" __global__ void qwen4_experts_down_combine_nvfp4_decode(
+extern "C" __global__ void __launch_bounds__(128, 4) qwen4_experts_down_combine_nvfp4_decode(
     const __nv_bfloat16* mid, const int32_t* topk_ids,
     const float* topk_weights, const uint8_t* __restrict__ down_w,
     const uint8_t* __restrict__ down_s, const float* __restrict__ down_s2,
@@ -13154,31 +13154,33 @@ extern "C" __global__ void qwen4_experts_down_combine_nvfp4_decode(
 
     if (top_k == 8 && inter == 512) {
         const uint64_t pol = siphon_ptx::evict_first_policy();
+#if !SIPHON_SM89
         const int dc = min(d, hidden - 1);
-        int32_t e_r[8];
         float tw_r[8];
-#pragma unroll
-        for (int slot = 0; slot < 8; ++slot) {
-            e_r[slot] = topk_ids[slot];
-            tw_r[slot] = topk_weights[slot];
-        }
-        asm volatile("" : : "r"(e_r[0]), "r"(e_r[7]), "f"(tw_r[0]), "f"(tw_r[7]));
-        pdl_wait();
-        pdl_trigger();
-        if (d >= hidden) return;
-
         uint2 dw_r[8];
         uint8_t ds_r[8];
         float s2_r[8];
+
+        // Pre-wait 40-load preload: topk_ids (8) + topk_weights (8) + down_w (8) + down_s (8) + down_s2 (8).
 #pragma unroll
         for (int slot = 0; slot < 8; ++slot) {
-            const int e = e_r[slot];
-            const uint64_t row_idx = static_cast<uint64_t>(e) * hidden + dc;
+            const int e = topk_ids[slot];
+            tw_r[slot] = topk_weights[slot];
+            const uint64_t row_idx =
+                static_cast<uint64_t>(e) * static_cast<uint64_t>(hidden) + static_cast<uint64_t>(dc);
             dw_r[slot] = load_weight_u2_evict(
-                reinterpret_cast<const uint2*>(down_w + row_idx * 256) + lane, pol);
-            ds_r[slot] = __ldg(down_s + row_idx * 32 + lane);
-            s2_r[slot] = __ldg(down_s2 + e);
+                reinterpret_cast<const uint2*>(down_w + row_idx * 256ull) + lane, pol);
+            ds_r[slot] = down_s[row_idx * 32ull + static_cast<uint64_t>(lane)];
+            s2_r[slot] = down_s2[e];
         }
+        asm volatile(""
+                     :
+                     : "r"(dw_r[0].x), "r"(dw_r[7].x), "r"(static_cast<uint32_t>(ds_r[0])),
+                       "f"(s2_r[0]), "f"(tw_r[0]));
+
+        pdl_wait();
+        pdl_trigger();
+        if (d >= hidden) return;
 
         float total = 0.0f;
 #pragma unroll
@@ -13195,6 +13197,52 @@ extern "C" __global__ void qwen4_experts_down_combine_nvfp4_decode(
             out[d] = f32_to_bf16(fmaf(sg, sh, total));
         }
         return;
+#else
+        // Ada (sm_89) has no PDL: avoid holding all 8 experts' weights simultaneously (which blows
+        // to 208 regs / 2 CTAs/SM); instead software-pipeline 2 experts at a time (~64 regs, 8 CTAs/SM).
+        if (d >= hidden) return;
+        float total = 0.0f;
+        int e_cur = topk_ids[0];
+        float tw_cur = topk_weights[0];
+        uint64_t row_cur =
+            static_cast<uint64_t>(e_cur) * static_cast<uint64_t>(hidden) + static_cast<uint64_t>(d);
+        uint2 dw_cur = load_weight_u2_evict(
+            reinterpret_cast<const uint2*>(down_w + row_cur * 256ull) + lane, pol);
+        uint8_t ds_cur = down_s[row_cur * 32ull + static_cast<uint64_t>(lane)];
+        float s2_cur = down_s2[e_cur];
+#pragma unroll 1
+        for (int slot = 0; slot < 8; ++slot) {
+            uint2 dw_nxt = dw_cur;
+            uint8_t ds_nxt = ds_cur;
+            float s2_nxt = s2_cur;
+            float tw_nxt = tw_cur;
+            if (slot + 1 < 8) {
+                const int e_n = topk_ids[slot + 1];
+                tw_nxt = topk_weights[slot + 1];
+                const uint64_t row_n = static_cast<uint64_t>(e_n) * static_cast<uint64_t>(hidden) +
+                                       static_cast<uint64_t>(d);
+                dw_nxt = load_weight_u2_evict(
+                    reinterpret_cast<const uint2*>(down_w + row_n * 256ull) + lane, pol);
+                ds_nxt = down_s[row_n * 32ull + static_cast<uint64_t>(lane)];
+                s2_nxt = down_s2[e_n];
+            }
+            const uint32_t* mp = mid_u32 + slot * 256 + lane * 8;
+            const float dot = dot16_e2m1_bf16(mp, dw_cur.x, dw_cur.y);
+            const float acc = warp_sum(dot * e4m3_to_f32(ds_cur)) * s2_cur;
+            const float exp_bf = bf16_to_f32(f32_to_bf16(acc));
+            total = fmaf(exp_bf, tw_cur, total);
+            dw_cur = dw_nxt;
+            ds_cur = ds_nxt;
+            s2_cur = s2_nxt;
+            tw_cur = tw_nxt;
+        }
+        if (lane == 0) {
+            const float sg = sigmoidf_fast(bf16_to_f32(shared_gate[0]));
+            const float sh = bf16_to_f32(shared_out[d]);
+            out[d] = f32_to_bf16(fmaf(sg, sh, total));
+        }
+        return;
+#endif
     }
 
     pdl_wait();
@@ -23323,7 +23371,7 @@ extern "C" __global__ void qwen4_gdn_commit_replay_batch_fp8(
 // Batched decode (`B = 2..128`) GDN recurrence with dynamic per-v-column E4M3 FP8 state
 // (`uint32_t` `.cs` loads/stores = 2x less DRAM traffic than FP16 state).
 // Grid: (num_v_heads * 2, batch), Block: 128 (8 k-groups x 16 uint32 quads = 64 v-cols/CTA).
-extern "C" __global__ void qwen4_gdn_recurrence_batch_fp8(
+extern "C" __global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_batch_fp8(
     const __nv_bfloat16* conv_qkv, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias,
     const uint64_t* __restrict__ state_ptrs, const int32_t* __restrict__ slot_ids,
@@ -23350,14 +23398,14 @@ extern "C" __global__ void qwen4_gdn_recurrence_batch_fp8(
     __shared__ float smem_k[kHeadDim];
     __shared__ float smem_red[8][64];
     __shared__ float smem_red_out[8][64];
+    __shared__ float smem_red_am[8][64];
     __shared__ float smem_qnorm[4];
     __shared__ float smem_knorm[4];
 
+    // Pre-pdl_wait(): overlap a_log, dt_bias, and the entire previous-step FP8 state HBM fetch
+    // (16-32 MB/layer across B=32..64) with the preceding `gdn_conv1d_silu_batch` kernel via PDL.
     const float neg_a = -expf(a_log[h]);
     const float dt_b = dt_bias[h];
-    pdl_wait();
-    pdl_trigger();
-
     uint8_t* state = reinterpret_cast<uint8_t*>(state_ptrs[slot_ids[r]]);
     uint8_t* s_head = state + static_cast<uint64_t>(h) * kGdnFp8HeadBytes;
     float* s_scales = reinterpret_cast<float*>(s_head + kHeadDim * kHeadDim);
@@ -23368,6 +23416,13 @@ extern "C" __global__ void qwen4_gdn_recurrence_batch_fp8(
         const uint32_t raw = ld_global_cs_u32(s_head + (k_base + j) * kHeadDim + v_col0);
         s_reg[j] = unpack_e4m3x4_scaled(raw, sc_in);
     }
+    asm volatile(""
+                 :
+                 : "f"(s_reg[0].x), "f"(s_reg[4].x), "f"(s_reg[8].x), "f"(s_reg[12].x),
+                   "f"(neg_a), "f"(dt_b));
+
+    pdl_wait();
+    pdl_trigger();
 
     constexpr float kQScale = 0.08838834764831845f;
     const __nv_bfloat16* row_qkv = conv_qkv + static_cast<uint64_t>(r) * qkv_stride;
@@ -23451,15 +23506,16 @@ extern "C" __global__ void qwen4_gdn_recurrence_batch_fp8(
         am2 = fmaxf(am2, fabsf(s_reg[j].z));
         am3 = fmaxf(am3, fabsf(s_reg[j].w));
     }
+    // Single-barrier epilogue: stage both output sums and column amax before one __syncthreads().
     smem_red_out[kg][c0 + 0] = o0;
     smem_red_out[kg][c0 + 1] = o1;
     smem_red_out[kg][c0 + 2] = o2;
     smem_red_out[kg][c0 + 3] = o3;
+    smem_red_am[kg][c0 + 0] = am0;
+    smem_red_am[kg][c0 + 1] = am1;
+    smem_red_am[kg][c0 + 2] = am2;
+    smem_red_am[kg][c0 + 3] = am3;
     __syncthreads();
-    smem_red[kg][c0 + 0] = am0;
-    smem_red[kg][c0 + 1] = am1;
-    smem_red[kg][c0 + 2] = am2;
-    smem_red[kg][c0 + 3] = am3;
     if (kg == 0) {
         const float out0 = red8(smem_red_out, c0 + 0);
         const float out1 = red8(smem_red_out, c0 + 1);
@@ -23470,11 +23526,10 @@ extern "C" __global__ void qwen4_gdn_recurrence_batch_fp8(
         *reinterpret_cast<uint2*>(dst) =
             make_uint2(pack_bf16x2_f32(out0, out1), pack_bf16x2_f32(out2, out3));
     }
-    __syncthreads();
-    const float m0 = red8_max(smem_red, c0 + 0);
-    const float m1 = red8_max(smem_red, c0 + 1);
-    const float m2 = red8_max(smem_red, c0 + 2);
-    const float m3 = red8_max(smem_red, c0 + 3);
+    const float m0 = red8_max(smem_red_am, c0 + 0);
+    const float m1 = red8_max(smem_red_am, c0 + 1);
+    const float m2 = red8_max(smem_red_am, c0 + 2);
+    const float m3 = red8_max(smem_red_am, c0 + 3);
     const float4 sc_out =
         make_float4(gdn_fp8_col_scale(m0), gdn_fp8_col_scale(m1), gdn_fp8_col_scale(m2),
                     gdn_fp8_col_scale(m3));
