@@ -10,7 +10,19 @@ use half::bf16;
 use safetensors::{Dtype, SafeTensors};
 use siphon::{Checkpoint, MmapSlice, Qwen4Config, Qwen4LayerType};
 
-use crate::{gpu::HostMapped, ops::qwen4::Qwen4Ops};
+use crate::{
+    gpu::HostMapped,
+    ops::{
+        hint4::{
+            Hint4Variant,
+            lut::{
+                decode_ple_hint4xl_row_to_bf16_bytes, dequant_hint8_to_bf16,
+                repack_hint4_codes_paired_into,
+            },
+        },
+        qwen4::Qwen4Ops,
+    },
+};
 
 /// Per-row FP8-E4M3 quantized copy of a dense `[rows, k]` matrix for fast decode GEMV.
 #[derive(Debug)]
@@ -373,6 +385,10 @@ pub enum Qwen4ExpertFormat {
     Fp8Block128,
     /// ModelOpt / RadixArk NVFP4 experts (`weight` + `weight_scale` + `weight_scale_2`).
     Nvfp4,
+    /// TurboNAX HINT4L (`L4G16-H256-B256F`, 4.375 bpw) routed experts.
+    Hint4L,
+    /// TurboNAX HINT4XL (`L4G16M8-H256-B256F`, 4.625 bpw) routed experts.
+    Hint4XL,
     /// Mixed per-layer or per-projection precision (e.g., RCO-guided NVFP4 + FP8-b128).
     Mixed,
 }
@@ -479,13 +495,22 @@ pub enum PleNgramTable {
         /// Memory-mapped shard slices (`MADV_RANDOM` advised).
         shards: MmapPleShards,
     },
+    /// TurboNAX HINT4XL (`L4G16M8-B128F`, `76 B/row`) table backed by unpinned OS `mmap` shards
+    /// (`0` pinned RAM; decoded on CPU into BF16 staging rows during PLE gather).
+    MmapHint4XL {
+        /// Memory-mapped shard slices (`MADV_RANDOM` advised, `row_bytes == 76`).
+        shards: MmapPleShards,
+    },
 }
 
 impl PleNgramTable {
     /// Returns `true` if this PLE table uses unpinned SSD/OS-page-cache `mmap` residency.
     #[must_use]
     pub const fn is_mmap(&self) -> bool {
-        matches!(self, Self::MmapFp8 { .. } | Self::MmapBf16 { .. })
+        matches!(
+            self,
+            Self::MmapFp8 { .. } | Self::MmapBf16 { .. } | Self::MmapHint4XL { .. }
+        )
     }
 
     /// Short human-readable residency + format label.
@@ -496,6 +521,7 @@ impl PleNgramTable {
             Self::Bf16 { .. } => "bf16-pinned",
             Self::MmapFp8 { .. } => "fp8-mmap",
             Self::MmapBf16 { .. } => "bf16-mmap",
+            Self::MmapHint4XL { .. } => "hint4xl-mmap",
         }
     }
 }
@@ -659,7 +685,8 @@ impl PleWeights {
         let bigram = t0.wrapping_mul(m0) ^ t1.wrapping_mul(m1);
         let trigram = bigram ^ t2.wrapping_mul(m2);
         let ngram_heads = 2 * heads_per_ngram;
-        let rb = shards.row_bytes;
+        let is_hint4xl = matches!(self.ngram_table, PleNgramTable::MmapHint4XL { .. });
+        let out_rb = if is_hint4xl { 256 } else { shards.row_bytes };
         for h in 0..ngram_heads {
             let mixed = if h < heads_per_ngram { bigram } else { trigram };
             let modulo = self.head_vocab_sizes_host[h];
@@ -669,15 +696,22 @@ impl PleWeights {
             }
             let row_id =
                 usize::try_from(rem + self.head_offsets_host[h]).expect("non-negative PLE row id");
-            dst_row[h * rb..(h + 1) * rb].copy_from_slice(shards.row_bytes(row_id));
+            let src = shards.row_bytes(row_id);
+            let dst = &mut dst_row[h * out_rb..(h + 1) * out_rb];
+            if is_hint4xl {
+                decode_ple_hint4xl_row_to_bf16_bytes(src, dst);
+            } else {
+                dst.copy_from_slice(src);
+            }
         }
     }
 
-    fn mmap_shards(&self) -> Option<&MmapPleShards> {
+    fn mmap_shards(&self) -> Option<(&MmapPleShards, usize)> {
         match &self.ngram_table {
             PleNgramTable::MmapFp8 { shards, .. } | PleNgramTable::MmapBf16 { shards } => {
-                Some(shards)
+                Some((shards, shards.row_bytes))
             }
+            PleNgramTable::MmapHint4XL { shards } => Some((shards, 256)),
             PleNgramTable::Fp8 { .. } | PleNgramTable::Bf16 { .. } => None,
         }
     }
@@ -694,14 +728,14 @@ impl PleWeights {
         eos_id: i64,
         dst_bytes: &mut [u8],
     ) {
-        let Some(shards) = self.mmap_shards() else {
+        let Some((shards, out_rb)) = self.mmap_shards() else {
             return;
         };
         let rows = tokens.len();
         if rows == 0 {
             return;
         }
-        let row_stride = 2 * heads_per_ngram * shards.row_bytes;
+        let row_stride = 2 * heads_per_ngram * out_rb;
         debug_assert!(dst_bytes.len() >= rows * row_stride);
         let hist_at = |idx: usize| -> i64 {
             if idx < 2 {
@@ -775,7 +809,7 @@ impl PleWeights {
         eos_id: i64,
         dst_bytes: &mut [u8],
     ) {
-        let Some(shards) = self.mmap_shards() else {
+        let Some((shards, out_rb)) = self.mmap_shards() else {
             return;
         };
         let batch = tokens.len();
@@ -783,7 +817,7 @@ impl PleWeights {
         if batch == 0 {
             return;
         }
-        let row_stride = 2 * heads_per_ngram * shards.row_bytes;
+        let row_stride = 2 * heads_per_ngram * out_rb;
         debug_assert!(dst_bytes.len() >= batch * row_stride);
 
         if batch < 16 {
@@ -846,7 +880,7 @@ impl PleWeights {
         eos_id: i64,
         dst_bytes: &mut [u8],
     ) {
-        let Some(shards) = self.mmap_shards() else {
+        let Some((shards, out_rb)) = self.mmap_shards() else {
             return;
         };
         let batch = slot_hists.len();
@@ -855,7 +889,7 @@ impl PleWeights {
         if rows == 0 {
             return;
         }
-        let row_stride = 2 * heads_per_ngram * shards.row_bytes;
+        let row_stride = 2 * heads_per_ngram * out_rb;
         debug_assert!(dst_bytes.len() >= rows * row_stride);
 
         let triple_for = |r: usize| -> (i64, i64, i64) {
@@ -1083,6 +1117,23 @@ pub enum Qwen4RoutedExperts {
         /// Stacked down weights, BF16 `[num_experts, hidden, inter]`.
         down_w: DeviceOrHost<bf16>,
     },
+    /// TurboNAX HINT4L (`L4G16-H256-B256F`) or HINT4XL (`L4G16M8-H256-B256F`) routed experts.
+    Hint4 {
+        /// HINT4L (16-row LUT, 4-bit selectors) or HINT4XL (256-row LUT, 8-bit selectors).
+        variant: Hint4Variant,
+        /// Paired-layout gate+up 4-bit codes, U8 `[num_experts, 2 * inter, hidden / 2]`.
+        gate_up_w: DeviceOrHost<u8>,
+        /// Gate+up LUT selectors, U8 `[num_experts, 2 * inter, sel_row_gu]`.
+        gate_up_sel: DeviceOrHost<u8>,
+        /// Row-major F32 `B256F` gate+up scales, `[num_experts, 2 * inter, hidden / 256]`.
+        gate_up_s: CudaSlice<f32>,
+        /// Paired-layout down 4-bit codes, U8 `[num_experts, hidden, inter / 2]`.
+        down_w: DeviceOrHost<u8>,
+        /// Down LUT selectors, U8 `[num_experts, hidden, sel_row_dn]`.
+        down_sel: DeviceOrHost<u8>,
+        /// Row-major F32 `B256F` down scales, `[num_experts, hidden, inter / 256]`.
+        down_s: CudaSlice<f32>,
+    },
 }
 
 impl Qwen4RoutedExperts {
@@ -1094,6 +1145,7 @@ impl Qwen4RoutedExperts {
             | Self::Nvfp4GateUpFp8Down { gate_w, .. }
             | Self::Fp8Block128 { gate_w, .. } => gate_w.is_device(),
             Self::Bf16 { gate_up_w, .. } => gate_up_w.is_device(),
+            Self::Hint4 { gate_up_w, .. } => gate_up_w.is_device(),
         }
     }
 }
@@ -1163,12 +1215,24 @@ impl Loader<'_> {
     fn bf16_host(&self, name: &str, expected_shape: &[usize]) -> anyhow::Result<Vec<bf16>> {
         let (dtype, shape, bytes) = self.raw(name)?;
         ensure!(
-            dtype == Dtype::BF16,
-            "{name} has dtype {dtype:?}, expected BF16"
-        );
-        ensure!(
             shape == expected_shape,
             "{name} has shape {shape:?}, expected {expected_shape:?}"
+        );
+        if dtype == Dtype::I8 && expected_shape.len() == 2 && expected_shape[1].is_multiple_of(256)
+        {
+            let rows = expected_shape[0];
+            let k = expected_shape[1];
+            let blocks_k = k / 256;
+            let scale_name = name
+                .strip_suffix(".weight")
+                .map(|stem| format!("{stem}.scales"))
+                .with_context(|| format!("HINT8 tensor {name} missing .weight suffix"))?;
+            let scales = self.f32_vec(&scale_name, blocks_k * rows)?;
+            return Ok(dequant_hint8_to_bf16(bytes, &scales, rows, k));
+        }
+        ensure!(
+            dtype == Dtype::BF16,
+            "{name} has dtype {dtype:?}, expected BF16"
         );
         let values: Vec<bf16> = bytes
             .as_chunks::<2>()
@@ -1337,9 +1401,50 @@ impl Loader<'_> {
         })
     }
 
+    fn resolve_external_ple_checkpoint(&self) -> anyhow::Result<Option<Checkpoint>> {
+        if let Ok(dir) = std::env::var("SIPHON_PLE_DIR") {
+            let p = std::path::PathBuf::from(&dir);
+            if p.is_dir() {
+                return Ok(Some(Checkpoint::open(&p).with_context(|| {
+                    format!("opening external PLE checkpoint from SIPHON_PLE_DIR={dir}")
+                })?));
+            }
+        }
+        let Some(base_dir) = self.checkpoint.dir() else {
+            return Ok(None);
+        };
+        let mut candidates = Vec::new();
+        let cfg_path = base_dir.join("config.json");
+        if let Ok(text) = std::fs::read_to_string(&cfg_path)
+            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(dir_name) = json
+                .get("ple_ngram_table")
+                .and_then(|v| v.get("dir"))
+                .and_then(serde_json::Value::as_str)
+        {
+            candidates.push(base_dir.join(dir_name));
+            if let Some(parent) = base_dir.parent() {
+                candidates.push(parent.join(dir_name));
+                candidates.push(parent.join(dir_name.to_ascii_lowercase()));
+            }
+        }
+        if let Some(parent) = base_dir.parent() {
+            candidates.push(parent.join("Qwen4-35B-A3B-NGRAM-HINT4XL"));
+            candidates.push(parent.join("qwen4-35b-a3b-ngram-hint4xl"));
+        }
+        for cand in candidates {
+            if cand.is_dir() {
+                return Ok(Some(Checkpoint::open(&cand).with_context(|| {
+                    format!("opening sibling PLE checkpoint {}", cand.display())
+                })?));
+            }
+        }
+        Ok(None)
+    }
+
     #[expect(
         clippy::too_many_lines,
-        reason = "validates and loads 128-shard FP8 or BF16 PLE tables in pinned or mmap mode"
+        reason = "validates and loads 128-shard FP8, BF16, or HINT4XL PLE tables in pinned or mmap mode"
     )]
     fn load_ple_ngram_table(
         &self,
@@ -1352,8 +1457,63 @@ impl Loader<'_> {
         ensure!(parts > 0, "split_ngram_parts must be positive");
 
         let shard0_name = format!("{prefix}.ple_embedding.ngram_embedding.shard_0.weight");
-        let (first_dtype, _, _) = self.raw(&shard0_name)?;
+        let external_ckpt;
+        let ple_ckpt = if self.checkpoint.get(&shard0_name).is_some() {
+            self.checkpoint
+        } else if let Some(ext) = self.resolve_external_ple_checkpoint()? {
+            external_ckpt = ext;
+            &external_ckpt
+        } else {
+            bail!(
+                "{shard0_name} missing from checkpoint (set SIPHON_PLE_DIR or place the sibling \
+                 NGRAM-HINT4XL directory next to the model)"
+            );
+        };
+        let first_entry = ple_ckpt
+            .get(&shard0_name)
+            .with_context(|| format!("{shard0_name} missing from PLE checkpoint"))?;
+        let first_dtype = first_entry.dtype;
+        let first_cols = first_entry.shape.get(1).copied().unwrap_or(0);
 
+        if first_dtype == Dtype::U8 && first_cols == 76 {
+            ensure!(
+                head_dim == 128,
+                "HINT4XL PLE table (76 B/row) requires ple_head_dim=128, got {head_dim}"
+            );
+            let mut mmap_shards = Vec::with_capacity(parts);
+            let mut row_starts = Vec::with_capacity(parts + 1);
+            row_starts.push(0);
+            let mut cum_rows = 0usize;
+            for s in 0..parts {
+                let name = format!("{prefix}.ple_embedding.ngram_embedding.shard_{s}.weight");
+                let entry = ple_ckpt
+                    .get(&name)
+                    .with_context(|| format!("{name} missing from PLE checkpoint"))?;
+                ensure!(
+                    entry.dtype == Dtype::U8 && entry.shape.len() == 2 && entry.shape[1] == 76,
+                    "{name} has {:?} {:?}, expected U8 [*, 76]",
+                    entry.dtype,
+                    entry.shape
+                );
+                let slice = ple_ckpt.mmap_slice(entry);
+                slice.advise_random();
+                mmap_shards.push(slice);
+                cum_rows += entry.shape[0];
+                row_starts.push(cum_rows);
+            }
+            return Ok(PleNgramTable::MmapHint4XL {
+                shards: MmapPleShards {
+                    shards: mmap_shards,
+                    row_starts,
+                    row_bytes: 76,
+                },
+            });
+        }
+
+        let ple_loader = Loader {
+            checkpoint: ple_ckpt,
+            stream: self.stream,
+        };
         let mut shard_names = Vec::with_capacity(parts);
         match first_dtype {
             Dtype::F8_E4M3 | Dtype::U8 => {
@@ -1366,8 +1526,7 @@ impl Loader<'_> {
                 let mut cum_rows = 0usize;
                 for s in 0..parts {
                     let name = format!("{prefix}.ple_embedding.ngram_embedding.shard_{s}.weight");
-                    let entry = self
-                        .checkpoint
+                    let entry = ple_ckpt
                         .get(&name)
                         .with_context(|| format!("{name} missing from checkpoint"))?;
                     ensure!(
@@ -1388,7 +1547,7 @@ impl Loader<'_> {
                     );
                     total_bytes += entry.byte_len();
                     if use_mmap {
-                        let slice = self.checkpoint.mmap_slice(entry);
+                        let slice = ple_ckpt.mmap_slice(entry);
                         slice.advise_random();
                         mmap_shards.push(slice);
                         cum_rows += entry.shape[0];
@@ -1397,7 +1556,7 @@ impl Loader<'_> {
                         shard_names.push(name);
                     }
                 }
-                let weight_scale = self.f32_scalar(&format!(
+                let weight_scale = ple_loader.f32_scalar(&format!(
                     "{prefix}.ple_embedding.ngram_embedding.weight_scale"
                 ))?;
                 if use_mmap {
@@ -1413,7 +1572,7 @@ impl Loader<'_> {
                 let data = HostMapped::from_writer(self.stream, total_bytes, |dst| {
                     let mut offset = 0usize;
                     for name in &shard_names {
-                        let (_, _, bytes) = self.raw(name)?;
+                        let (_, _, bytes) = ple_loader.raw(name)?;
                         dst[offset..offset + bytes.len()].copy_from_slice(bytes);
                         offset += bytes.len();
                     }
@@ -1432,8 +1591,7 @@ impl Loader<'_> {
                 let mut cum_rows = 0usize;
                 for s in 0..parts {
                     let name = format!("{prefix}.ple_embedding.ngram_embedding.shard_{s}.weight");
-                    let entry = self
-                        .checkpoint
+                    let entry = ple_ckpt
                         .get(&name)
                         .with_context(|| format!("{name} missing from checkpoint"))?;
                     ensure!(
@@ -1455,7 +1613,7 @@ impl Loader<'_> {
                     );
                     total_elems += elems;
                     if use_mmap {
-                        let slice = self.checkpoint.mmap_slice(entry);
+                        let slice = ple_ckpt.mmap_slice(entry);
                         slice.advise_random();
                         mmap_shards.push(slice);
                         cum_rows += entry.shape[0];
@@ -1476,7 +1634,7 @@ impl Loader<'_> {
                 let data = HostMapped::from_writer(self.stream, total_elems, |dst| {
                     let mut offset = 0usize;
                     for name in &shard_names {
-                        let (_, shape, bytes) = self.raw(name)?;
+                        let (_, shape, bytes) = ple_loader.raw(name)?;
                         let elems = shape[0] * shape[1];
                         copy_le_bf16_bytes(bytes, &mut dst[offset..offset + elems]);
                         offset += elems;
@@ -1802,6 +1960,78 @@ impl Loader<'_> {
         Ok((w_buf, dev_s))
     }
 
+    fn load_hint4_proj(
+        &self,
+        base: &str,
+        num_experts: usize,
+        rows: usize,
+        cols: usize,
+        variant: Hint4Variant,
+        offload: bool,
+    ) -> anyhow::Result<(DeviceOrHost<u8>, DeviceOrHost<u8>, CudaSlice<f32>)> {
+        let w_name = format!("{base}.weight");
+        let (wd, ws, wb) = self.raw(&w_name)?;
+        ensure!(
+            wd == Dtype::U8 && ws == [num_experts, rows, cols / 2],
+            "{w_name} has {wd:?} {ws:?}, expected U8 [{num_experts}, {rows}, {}]",
+            cols / 2
+        );
+        let sel_cols = variant.selector_bytes_per_row(cols);
+        let sel_name = format!("{base}.mscales");
+        let (sd, ss, sb) = self.raw(&sel_name)?;
+        ensure!(
+            sd == Dtype::U8 && ss == [num_experts, rows, sel_cols],
+            "{sel_name} has {sd:?} {ss:?}, expected U8 [{num_experts}, {rows}, {sel_cols}]"
+        );
+        let sc_name = format!("{base}.scales");
+        let blocks_k = cols / 256;
+        let (_, sc_shape, _) = self.raw(&sc_name)?;
+        ensure!(
+            sc_shape == [num_experts, rows, blocks_k],
+            "{sc_name} has shape {sc_shape:?}, expected [{num_experts}, {rows}, {blocks_k}]"
+        );
+        let sc_vals = self.f32_vec(&sc_name, num_experts * rows * blocks_k)?;
+
+        let w_buf = if offload {
+            DeviceOrHost::Host(
+                HostMapped::from_writer(self.stream, wb.len(), |dst| {
+                    repack_hint4_codes_paired_into(wb, dst);
+                    Ok(())
+                })
+                .with_context(|| format!("offloading {w_name}"))?,
+            )
+        } else {
+            let mut paired = vec![0u8; wb.len()];
+            repack_hint4_codes_paired_into(wb, &mut paired);
+            DeviceOrHost::Device(
+                self.stream
+                    .clone_htod(&paired)
+                    .with_context(|| format!("uploading {w_name}"))?,
+            )
+        };
+        let sel_buf = if offload {
+            DeviceOrHost::Host(
+                HostMapped::new(self.stream, sb)
+                    .with_context(|| format!("offloading {sel_name}"))?,
+            )
+        } else {
+            DeviceOrHost::Device(
+                self.stream
+                    .clone_htod(sb)
+                    .with_context(|| format!("uploading {sel_name}"))?,
+            )
+        };
+        let dev_sc = self
+            .stream
+            .clone_htod(&sc_vals)
+            .with_context(|| format!("uploading {sc_name}"))?;
+        Ok((w_buf, sel_buf, dev_sc))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches across HINT4L/HINT4XL, NVFP4, FP8, and BF16 expert checkpoint formats"
+    )]
     fn load_routed_experts(
         &self,
         prefix: &str,
@@ -1811,7 +2041,43 @@ impl Loader<'_> {
         offload: bool,
         cacheable_host: bool,
     ) -> anyhow::Result<Qwen4RoutedExperts> {
-        if self
+        if let Some(mscales_entry) = self
+            .checkpoint
+            .get(&format!("{prefix}.experts.gate_up_proj.mscales"))
+        {
+            let variant = match mscales_entry.shape.get(2).copied() {
+                Some(c) if c == h / 16 => Hint4Variant::Hint4XL,
+                Some(c) if c == h / 32 => Hint4Variant::Hint4L,
+                other => bail!(
+                    "{prefix}.experts.gate_up_proj.mscales has unexpected last dim {other:?} for h={h}"
+                ),
+            };
+            let (gate_up_w, gate_up_sel, gate_up_s) = self.load_hint4_proj(
+                &format!("{prefix}.experts.gate_up_proj"),
+                ne,
+                2 * inter,
+                h,
+                variant,
+                offload,
+            )?;
+            let (down_w, down_sel, down_s) = self.load_hint4_proj(
+                &format!("{prefix}.experts.down_proj"),
+                ne,
+                h,
+                inter,
+                variant,
+                offload,
+            )?;
+            Ok(Qwen4RoutedExperts::Hint4 {
+                variant,
+                gate_up_w,
+                gate_up_sel,
+                gate_up_s,
+                down_w,
+                down_sel,
+                down_s,
+            })
+        } else if self
             .checkpoint
             .get(&format!("{prefix}.experts.gate_up_proj"))
             .is_some()
@@ -2274,6 +2540,14 @@ impl Qwen4Weights {
                 Qwen4RoutedExperts::Bf16 { .. } => Qwen4ExpertFormat::Bf16,
                 Qwen4RoutedExperts::Fp8Block128 { .. } => Qwen4ExpertFormat::Fp8Block128,
                 Qwen4RoutedExperts::Nvfp4 { .. } => Qwen4ExpertFormat::Nvfp4,
+                Qwen4RoutedExperts::Hint4 {
+                    variant: Hint4Variant::Hint4L,
+                    ..
+                } => Qwen4ExpertFormat::Hint4L,
+                Qwen4RoutedExperts::Hint4 {
+                    variant: Hint4Variant::Hint4XL,
+                    ..
+                } => Qwen4ExpertFormat::Hint4XL,
                 Qwen4RoutedExperts::Nvfp4GateUpFp8Down { .. } => return Qwen4ExpertFormat::Mixed,
             };
             if let Some(prev) = seen {
@@ -2287,13 +2561,16 @@ impl Qwen4Weights {
         seen.unwrap_or(Qwen4ExpertFormat::Nvfp4)
     }
 
-    /// Human-readable checkpoint format label (`"BF16"`, `"FP8-b128"`, `"NVFP4"`, or `"NVFP4+FP8"`).
+    /// Human-readable checkpoint format label (`"BF16"`, `"FP8-b128"`, `"NVFP4"`, `"HINT4L"`,
+    /// `"HINT4XL"`, or `"NVFP4+FP8"`).
     #[must_use]
     pub fn format_label(&self) -> &'static str {
         match self.expert_format() {
             Qwen4ExpertFormat::Bf16 => "BF16",
             Qwen4ExpertFormat::Fp8Block128 => "FP8-b128",
             Qwen4ExpertFormat::Nvfp4 => "NVFP4",
+            Qwen4ExpertFormat::Hint4L => "HINT4L",
+            Qwen4ExpertFormat::Hint4XL => "HINT4XL",
             Qwen4ExpertFormat::Mixed => "NVFP4+FP8",
         }
     }

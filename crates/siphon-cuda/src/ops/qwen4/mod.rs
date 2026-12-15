@@ -15,6 +15,7 @@ use half::bf16;
 use crate::{
     DeviceIn, DeviceOut,
     gpu::{Cubins, KernelArgs, cubin},
+    ops::hint4::{Hint4, Hint4DecodeMode, Hint4Variant},
 };
 
 const BLOCK_1024: u32 = 1024;
@@ -229,17 +230,18 @@ impl Qwen4ExpertGroupScratch {
     ) -> anyhow::Result<Self> {
         let max_pairs = (max_rows * top_k).max(1);
         let max_tiles = Self::max_tiles_for(max_pairs, num_experts).max(1);
+        let hint4_outer_len = (max_pairs * 2).max(max_rows * hidden.div_ceil(256));
         let (q_val_len, q_scales_len, q_outer_len) = if cfg!(sm89) {
             (
                 (max_rows * hidden).max(max_pairs * (hidden / 2)).max(1),
                 1,
-                max_pairs,
+                max_pairs.max(hint4_outer_len),
             )
         } else {
             (
-                (max_pairs * (hidden / 2)).max(1),
+                (max_rows * hidden).max(max_pairs * (hidden / 2)).max(1),
                 (max_pairs * (hidden / 16)).max(1),
-                max_pairs,
+                max_pairs.max(hint4_outer_len),
             )
         };
         Ok(Self {
@@ -511,6 +513,8 @@ pub struct Qwen4Ops {
     batch_ptr_pair_copy_bf16: CudaFunction,
     pack_batch_verify_tokens: CudaFunction,
     laminar: laminar_bindings::Qwen4LaminarKernels,
+    hint4: Hint4,
+    hint4_decode_mode: Hint4DecodeMode,
 }
 
 impl Qwen4Ops {
@@ -822,6 +826,16 @@ impl Qwen4Ops {
             batch_ptr_pair_copy_bf16: get("qwen4_batch_ptr_pair_copy_bf16")?,
             pack_batch_verify_tokens: get("qwen4_pack_batch_verify_tokens")?,
             laminar,
+            hint4: Hint4::load_with(ctx, cubins)?,
+            hint4_decode_mode: match std::env::var("SIPHON_HINT4_DECODE")
+                .ok()
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("w4a16" | "fp16" | "f16") => Hint4DecodeMode::W4A16,
+                _ => Hint4DecodeMode::Dp4a,
+            },
         })
     }
 
@@ -9222,6 +9236,203 @@ impl Qwen4Ops {
                         shared_mem_bytes: 0,
                     })?;
             }
+        }
+        Ok(())
+    }
+
+    /// Runs HINT4L or HINT4XL routed MoE experts and fuses the weighted shared-expert output:
+    /// - `rows == 1` (`hidden == 2048, inter == 512, top_k <= 8`): fused-H256 BF16→BF16 decode
+    ///   (`dp4a` default, or `SIPHON_HINT4_DECODE=w4a16`) with pre-H256 DRAM weight prefetch.
+    /// - `rows >= 2` (verify, batch, prefill): `qwen4_expert_group` + H256 int8 activation quant +
+    ///   variable-length grouped INT8 Tensor Core MMA (`gate_up + SwiGLU`, `down`) +
+    ///   `qwen4_experts_combine_shared`.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "mirrors the routed MoE dispatch signature and handles decode + grouped prefill paths"
+    )]
+    pub fn experts_hint4_with_wait(
+        &self,
+        stream: &Arc<CudaStream>,
+        variant: Hint4Variant,
+        x: &impl DeviceIn<bf16>,
+        topk_ids: &CudaSlice<i32>,
+        topk_weights: &CudaSlice<f32>,
+        gate_up_w: &CudaSlice<u8>,
+        gate_up_sel: &CudaSlice<u8>,
+        gate_up_s: &CudaSlice<f32>,
+        down_w: &CudaSlice<u8>,
+        down_sel: &CudaSlice<u8>,
+        down_s: &CudaSlice<f32>,
+        mid: &mut CudaSlice<bf16>,
+        scratch: &mut Qwen4ExpertGroupScratch,
+        shared_out: &impl DeviceIn<bf16>,
+        shared_gate: &impl DeviceIn<bf16>,
+        out: &mut impl DeviceOut<bf16>,
+        rows: usize,
+        top_k: usize,
+        num_experts: usize,
+        inter: usize,
+        hidden: usize,
+        shared_ready: Option<&CudaEvent>,
+    ) -> anyhow::Result<()> {
+        if rows == 1
+            && hidden == crate::ops::hint4::DECODE_GATE_UP_K
+            && inter == crate::ops::hint4::DECODE_DOWN_K
+            && (1..=crate::ops::hint4::MAX_DECODE_TOP_K).contains(&top_k)
+        {
+            self.hint4.moe_gate_up_swiglu_decode(
+                stream,
+                variant,
+                self.hint4_decode_mode,
+                x,
+                topk_ids,
+                gate_up_w,
+                gate_up_sel,
+                gate_up_s,
+                mid,
+                num_experts,
+                inter,
+                top_k,
+            )?;
+            if let Some(ev) = shared_ready {
+                stream.wait(ev)?;
+            }
+            let shared_out_v = shared_out.view();
+            let shared_gate_v = shared_gate.view();
+            return self.hint4.moe_down_combine_decode(
+                stream,
+                variant,
+                self.hint4_decode_mode,
+                &*mid,
+                topk_ids,
+                topk_weights,
+                down_w,
+                down_sel,
+                down_s,
+                Some(&shared_out_v),
+                Some(&shared_gate_v),
+                out,
+                num_experts,
+                hidden,
+                top_k,
+            );
+        }
+
+        let x_v = x.view();
+        let shared_out_v = shared_out.view();
+        let shared_gate_v = shared_gate.view();
+        let mut out_v = out.view_mut();
+        let pairs = rows * top_k;
+        let max_tiles = Qwen4ExpertGroupScratch::max_tiles_for(pairs, num_experts);
+        ensure!(
+            rows > 0
+                && top_k > 0
+                && num_experts > 0
+                && num_experts <= 1024
+                && inter.is_multiple_of(crate::ops::hint4::BLOCK_K)
+                && hidden.is_multiple_of(crate::ops::hint4::BLOCK_K)
+                && scratch.max_pairs >= pairs
+                && scratch.max_tiles >= max_tiles
+                && scratch.hidden == hidden
+                && mid.len() >= pairs * inter
+                && scratch.q_val.len() >= (rows * hidden).max(pairs * inter)
+                && scratch.q_outer.len()
+                    >= (rows * (hidden / crate::ops::hint4::BLOCK_K))
+                        .max(pairs * (inter / crate::ops::hint4::BLOCK_K)),
+            "invalid HINT4 grouped MoE scratch/dims for rows={rows}, pairs={pairs}"
+        );
+        let pairs_i = i32::try_from(pairs)?;
+        let ne_i = i32::try_from(num_experts)?;
+        let rows_i = i32::try_from(rows)?;
+        let tk_i = i32::try_from(top_k)?;
+        let hidden_i = i32::try_from(hidden)?;
+
+        // SAFETY: buffer dimensions validated above; `qwen4_expert_group` fills `perm`/`tiles`/`group_counts`.
+        unsafe {
+            stream
+                .launch_builder(&self.expert_group)
+                .arg(topk_ids)
+                .arg(&mut scratch.perm)
+                .arg(&mut scratch.tiles)
+                .arg(&mut scratch.group_counts)
+                .arg(&pairs_i)
+                .arg(&ne_i)
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        self.hint4.h256_quant_b256f_rm(
+            stream,
+            &x_v,
+            &mut scratch.q_val,
+            &mut scratch.q_outer,
+            rows,
+            hidden,
+        )?;
+        self.hint4.moe_gate_up_swiglu_grouped(
+            stream,
+            variant,
+            &scratch.q_val,
+            &scratch.q_outer,
+            gate_up_w,
+            gate_up_sel,
+            gate_up_s,
+            mid,
+            &scratch.perm,
+            &scratch.tiles,
+            &scratch.group_counts,
+            max_tiles,
+            inter,
+            hidden,
+            top_k,
+        )?;
+        self.hint4.h256_quant_b256f_rm(
+            stream,
+            &*mid,
+            &mut scratch.q_val,
+            &mut scratch.q_outer,
+            pairs,
+            inter,
+        )?;
+        self.hint4.moe_down_grouped(
+            stream,
+            variant,
+            &scratch.q_val,
+            &scratch.q_outer,
+            down_w,
+            down_sel,
+            down_s,
+            &mut scratch.down_pair,
+            &scratch.perm,
+            &scratch.tiles,
+            &scratch.group_counts,
+            max_tiles,
+            hidden,
+            inter,
+        )?;
+        if let Some(ev) = shared_ready {
+            stream.wait(ev)?;
+        }
+        // SAFETY: `down_pair` holds `[pairs, hidden]` BF16 outputs written by `moe_down_grouped`.
+        unsafe {
+            stream
+                .launch_builder(&self.experts_combine_shared)
+                .arg(&scratch.down_pair)
+                .arg(topk_weights)
+                .arg(&shared_out_v)
+                .arg(&shared_gate_v)
+                .arg(&mut out_v)
+                .arg(&rows_i)
+                .arg(&tk_i)
+                .arg(&hidden_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(rows)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
         }
         Ok(())
     }

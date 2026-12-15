@@ -81,6 +81,12 @@ impl TensorEntry {
 }
 
 impl Checkpoint {
+    /// Directory containing this checkpoint's safetensors files, if any were mapped.
+    #[must_use]
+    pub fn dir(&self) -> Option<&Path> {
+        self.files.first().and_then(|(p, _)| p.parent())
+    }
+
     /// Maps every `*.safetensors` file in `dir` and indexes its tensors.
     ///
     /// The mapped files must remain unchanged until the checkpoint is dropped.

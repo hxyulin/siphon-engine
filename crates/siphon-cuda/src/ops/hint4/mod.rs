@@ -7,10 +7,12 @@
 //! and `B = 1` MoE decode GEMV (fused H256 BF16 prologue + W4A8 `dp4a` or W4A16 F32-accum)
 //! with zero duplicate weight storage.
 
+pub mod lut;
+
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
-use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig};
+use cudarc::driver::{CudaContext, CudaFunction, CudaStream, CudaView, LaunchConfig};
 use half::{bf16, f16};
 
 use crate::{
@@ -30,6 +32,11 @@ pub const MAX_DECODE_TOP_K: usize = 8;
 /// Dynamic shared memory for `128x64` prefill tiles (GEMM and fused SwiGLU).
 const PREFILL_128X64_SMEM_L: u32 = 3 * (128 * 32 + 64 * 64) + 2 * 128 * 8 + 256;
 const PREFILL_128X64_SMEM_XL: u32 = 3 * (128 * 32 + 64 * 64) + 2 * 128 * 16 + 4096;
+/// Dynamic shared memory for variable-length grouped MoE prefill/verify tiles.
+const GROUPED_GU_SMEM_L: u32 = PREFILL_128X64_SMEM_L + 64 * 8;
+const GROUPED_GU_SMEM_XL: u32 = PREFILL_128X64_SMEM_XL + 64 * 8;
+const GROUPED_DN_SMEM_L: u32 = PREFILL_128X64_SMEM_L + 64 * 4;
+const GROUPED_DN_SMEM_XL: u32 = PREFILL_128X64_SMEM_XL + 64 * 4;
 /// Dynamic shared memory for `64x128` prefill tiles (GEMM and fused SwiGLU).
 const PREFILL_64X128_SMEM_L: u32 = 3 * (64 * 32 + 128 * 64) + 2 * 64 * 8 + 256;
 const PREFILL_64X128_SMEM_XL: u32 = 3 * (64 * 32 + 128 * 64) + 2 * 64 * 16 + 4096;
@@ -105,6 +112,7 @@ impl Hint4PrefillTile {
 #[derive(Debug)]
 pub struct Hint4 {
     h256_quant_b256f: CudaFunction,
+    h256_quant_b256f_rm: CudaFunction,
     h256_rot_bf16_to_f16: CudaFunction,
     repack_codes_paired: CudaFunction,
     hint4l_gemm_128x64: CudaFunction,
@@ -123,6 +131,10 @@ pub struct Hint4 {
     hint4xl_dn_decode_dp4a: CudaFunction,
     hint4l_dn_decode_w4a16: CudaFunction,
     hint4xl_dn_decode_w4a16: CudaFunction,
+    hint4l_gu_grouped: CudaFunction,
+    hint4xl_gu_grouped: CudaFunction,
+    hint4l_dn_grouped: CudaFunction,
+    hint4xl_dn_grouped: CudaFunction,
 }
 
 impl Hint4 {
@@ -136,6 +148,7 @@ impl Hint4 {
         let f = |name: &str| cubins.load_function(ctx, &module, name);
         Ok(Self {
             h256_quant_b256f: f("hint4_h256_quant_b256f")?,
+            h256_quant_b256f_rm: f("hint4_h256_quant_b256f_rm")?,
             h256_rot_bf16_to_f16: f("hint4_h256_rot_bf16_to_f16")?,
             repack_codes_paired: f("hint4_repack_codes_paired")?,
             hint4l_gemm_128x64: f("hint4l_gemm_b256f_128x64")?,
@@ -154,6 +167,10 @@ impl Hint4 {
             hint4xl_dn_decode_dp4a: f("hint4xl_moe_down_combine_decode_dp4a")?,
             hint4l_dn_decode_w4a16: f("hint4l_moe_down_combine_decode_w4a16")?,
             hint4xl_dn_decode_w4a16: f("hint4xl_moe_down_combine_decode_w4a16")?,
+            hint4l_gu_grouped: f("hint4l_moe_gate_up_swiglu_grouped")?,
+            hint4xl_gu_grouped: f("hint4xl_moe_gate_up_swiglu_grouped")?,
+            hint4l_dn_grouped: f("hint4l_moe_down_grouped")?,
+            hint4xl_dn_grouped: f("hint4xl_moe_down_grouped")?,
         })
     }
 
@@ -200,6 +217,54 @@ impl Hint4 {
         // SAFETY: arguments match `hint4_h256_quant_b256f(const bf16*, int8_t*, float*, int, int)`
         // and all buffer lengths were verified above.
         unsafe { args.launch(stream, &self.h256_quant_b256f, cfg) }
+    }
+
+    /// Applies H256 rotation + symmetric `int8` quantization (`[m, k]` two's-complement bytes in
+    /// `xq`) with row-major F32 scales `xs_rm` (`[m, k / 256]`) for variable-length grouped MoE.
+    pub fn h256_quant_b256f_rm(
+        &self,
+        stream: &CudaStream,
+        x: &impl DeviceIn<bf16>,
+        xq: &mut impl DeviceOut<u8>,
+        xs_rm: &mut impl DeviceOut<f32>,
+        m: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(m > 0, "h256_quant_b256f_rm requires m > 0");
+        ensure!(
+            k > 0 && k.is_multiple_of(BLOCK_K),
+            "h256_quant_b256f_rm requires k multiple of {BLOCK_K}, got {k}"
+        );
+        let x = x.view();
+        let mut xq = xq.view_mut();
+        let mut xs_rm = xs_rm.view_mut();
+        ensure!(x.len() >= m * k, "x too short for {m}x{k}");
+        ensure!(xq.len() >= m * k, "xq too short for {m}x{k}");
+        ensure!(
+            xs_rm.len() >= m * (k / BLOCK_K),
+            "xs_rm too short for {m}x{}",
+            k / BLOCK_K
+        );
+
+        let warps = m * (k / BLOCK_K);
+        let cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(warps.div_ceil(4)).context("grid overflow")?,
+                1,
+                1,
+            ),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = KernelArgs::default();
+        args.ptr(&x, stream)
+            .ptr_mut(&mut xq, stream)
+            .ptr_mut(&mut xs_rm, stream)
+            .i32(i32::try_from(m)?)
+            .i32(i32::try_from(k)?);
+        // SAFETY: arguments match `hint4_h256_quant_b256f_rm(const bf16*, int8_t*, float*, int, int)`
+        // and all buffer bounds were verified above.
+        unsafe { args.launch(stream, &self.h256_quant_b256f_rm, cfg) }
     }
 
     /// Applies the H256 randomized Walsh-Hadamard transform to `x` (`[m, k]` BF16) and writes
@@ -538,8 +603,16 @@ impl Hint4 {
         let sc_gu = sc_gu.view();
         let mut mid = mid.view_mut();
         let total_rows = experts * 2 * inter;
-        check_len("x_bf16", x_bf16.len(), DECODE_GATE_UP_K)?;
-        check_len("topk_ids", topk_ids.len(), top_k)?;
+        ensure!(
+            x_bf16.len() >= DECODE_GATE_UP_K,
+            "x_bf16 has {} elements, need at least {DECODE_GATE_UP_K}",
+            x_bf16.len()
+        );
+        ensure!(
+            topk_ids.len() >= top_k,
+            "topk_ids has {} elements, need at least {top_k}",
+            topk_ids.len()
+        );
         check_len("w_gu", w_gu.len(), total_rows * (DECODE_GATE_UP_K / 2))?;
         check_len(
             "sel_gu",
@@ -551,7 +624,12 @@ impl Hint4 {
             sc_gu.len(),
             total_rows * (DECODE_GATE_UP_K / BLOCK_K),
         )?;
-        check_len("mid", mid.len(), top_k * inter)?;
+        ensure!(
+            mid.len() >= top_k * inter,
+            "mid has {} elements, need at least {}",
+            mid.len(),
+            top_k * inter
+        );
 
         let (func, smem) = match (variant, mode) {
             (Hint4Variant::Hint4L, Hint4DecodeMode::Dp4a) => {
@@ -613,6 +691,8 @@ impl Hint4 {
         w_dn: &impl DeviceIn<u8>,
         sel_dn: &impl DeviceIn<u8>,
         sc_dn: &impl DeviceIn<f32>,
+        shared_out: Option<&CudaView<'_, bf16>>,
+        shared_gate: Option<&CudaView<'_, bf16>>,
         out: &mut impl DeviceOut<bf16>,
         experts: usize,
         hidden: usize,
@@ -631,9 +711,12 @@ impl Hint4 {
         let sc_dn = sc_dn.view();
         let mut out = out.view_mut();
         let total_rows = experts * hidden;
-        check_len("mid_bf16", mid_bf16.len(), top_k * DECODE_DOWN_K)?;
-        check_len("topk_ids", topk_ids.len(), top_k)?;
-        check_len("topk_weights", topk_weights.len(), top_k)?;
+        ensure!(
+            mid_bf16.len() >= top_k * DECODE_DOWN_K,
+            "mid_bf16 too short for {top_k}x{DECODE_DOWN_K}"
+        );
+        ensure!(topk_ids.len() >= top_k, "topk_ids too short");
+        ensure!(topk_weights.len() >= top_k, "topk_weights too short");
         check_len("w_dn", w_dn.len(), total_rows * (DECODE_DOWN_K / 2))?;
         check_len(
             "sel_dn",
@@ -641,7 +724,17 @@ impl Hint4 {
             total_rows * variant.selector_bytes_per_row(DECODE_DOWN_K),
         )?;
         check_len("sc_dn", sc_dn.len(), total_rows * (DECODE_DOWN_K / BLOCK_K))?;
-        check_len("out", out.len(), hidden)?;
+        ensure!(
+            out.len() >= hidden,
+            "out has {} elements, need at least {hidden}",
+            out.len()
+        );
+        if let Some(so) = shared_out {
+            ensure!(so.len() >= hidden, "shared_out too short");
+        }
+        if let Some(sg) = shared_gate {
+            ensure!(!sg.is_empty(), "shared_gate is empty");
+        }
 
         let (func, smem) = match (variant, mode) {
             (Hint4Variant::Hint4L, Hint4DecodeMode::Dp4a) => {
@@ -673,11 +766,147 @@ impl Hint4 {
             .ptr(&w_dn, stream)
             .ptr(&sel_dn, stream)
             .ptr(&sc_dn, stream)
+            .opt(shared_out, stream)
+            .opt(shared_gate, stream)
             .ptr_mut(&mut out, stream)
             .i32(i32::try_from(hidden)?)
             .i32(i32::try_from(top_k)?);
         // SAFETY: arguments match `hint4{l,xl}_moe_down_combine_decode_{dp4a,w4a16}`, all buffer
-        // lengths were verified above, and `topk_ids` indices lie in `0..experts`.
+        // bounds were verified above, and `topk_ids` indices lie in `0..experts`.
+        unsafe { args.launch(stream, func, cfg) }
+    }
+
+    /// Variable-length expert-grouped MoE `gate_up + SwiGLU` prefill/verify kernel driven by
+    /// `qwen4_expert_group`'s `perm`, `tiles`, and `group_counts`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the grouped MoE kernel signature"
+    )]
+    pub fn moe_gate_up_swiglu_grouped(
+        &self,
+        stream: &CudaStream,
+        variant: Hint4Variant,
+        x_i8: &impl DeviceIn<u8>,
+        xs_rm: &impl DeviceIn<f32>,
+        w_gu: &impl DeviceIn<u8>,
+        sel_gu: &impl DeviceIn<u8>,
+        sc_gu: &impl DeviceIn<f32>,
+        mid: &mut impl DeviceOut<bf16>,
+        perm: &impl DeviceIn<i32>,
+        tiles: &impl DeviceIn<i32>,
+        group_counts: &impl DeviceIn<i32>,
+        max_tiles: usize,
+        inter: usize,
+        k: usize,
+        top_k: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            inter > 0 && inter.is_multiple_of(8) && k > 0 && k.is_multiple_of(BLOCK_K) && top_k > 0,
+            "invalid grouped gate_up dims inter={inter}, k={k}, top_k={top_k}"
+        );
+        let x_i8 = x_i8.view();
+        let xs_rm = xs_rm.view();
+        let w_gu = w_gu.view();
+        let sel_gu = sel_gu.view();
+        let sc_gu = sc_gu.view();
+        let mut mid = mid.view_mut();
+        let perm = perm.view();
+        let tiles = tiles.view();
+        let group_counts = group_counts.view();
+        let (func, smem) = match variant {
+            Hint4Variant::Hint4L => (&self.hint4l_gu_grouped, GROUPED_GU_SMEM_L),
+            Hint4Variant::Hint4XL => (&self.hint4xl_gu_grouped, GROUPED_GU_SMEM_XL),
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(inter.div_ceil(64)).context("grid.x overflow")?,
+                u32::try_from(max_tiles).context("grid.y overflow")?,
+                1,
+            ),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: smem,
+        };
+        let mut args = KernelArgs::default();
+        args.ptr(&x_i8, stream)
+            .ptr(&xs_rm, stream)
+            .ptr(&w_gu, stream)
+            .ptr(&sel_gu, stream)
+            .ptr(&sc_gu, stream)
+            .ptr_mut(&mut mid, stream)
+            .ptr(&perm, stream)
+            .ptr(&tiles, stream)
+            .ptr(&group_counts, stream)
+            .i32(i32::try_from(inter)?)
+            .i32(i32::try_from(k)?)
+            .i32(i32::try_from(top_k)?);
+        // SAFETY: arguments match `hint4{l,xl}_moe_gate_up_swiglu_grouped` and `tiles`/`perm` are
+        // produced by `qwen4_expert_group` for the active pairs.
+        unsafe { args.launch(stream, func, cfg) }
+    }
+
+    /// Variable-length expert-grouped MoE `down` prefill/verify kernel driven by
+    /// `qwen4_expert_group`'s `perm`, `tiles`, and `group_counts`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the grouped MoE kernel signature"
+    )]
+    pub fn moe_down_grouped(
+        &self,
+        stream: &CudaStream,
+        variant: Hint4Variant,
+        mid_i8: &impl DeviceIn<u8>,
+        mid_s_rm: &impl DeviceIn<f32>,
+        w_dn: &impl DeviceIn<u8>,
+        sel_dn: &impl DeviceIn<u8>,
+        sc_dn: &impl DeviceIn<f32>,
+        down_pair: &mut impl DeviceOut<bf16>,
+        perm: &impl DeviceIn<i32>,
+        tiles: &impl DeviceIn<i32>,
+        group_counts: &impl DeviceIn<i32>,
+        max_tiles: usize,
+        hidden: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            hidden > 0 && hidden.is_multiple_of(8) && k > 0 && k.is_multiple_of(BLOCK_K),
+            "invalid grouped down dims hidden={hidden}, k={k}"
+        );
+        let mid_i8 = mid_i8.view();
+        let mid_s_rm = mid_s_rm.view();
+        let w_dn = w_dn.view();
+        let sel_dn = sel_dn.view();
+        let sc_dn = sc_dn.view();
+        let mut down_pair = down_pair.view_mut();
+        let perm = perm.view();
+        let tiles = tiles.view();
+        let group_counts = group_counts.view();
+        let (func, smem) = match variant {
+            Hint4Variant::Hint4L => (&self.hint4l_dn_grouped, GROUPED_DN_SMEM_L),
+            Hint4Variant::Hint4XL => (&self.hint4xl_dn_grouped, GROUPED_DN_SMEM_XL),
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(hidden.div_ceil(128)).context("grid.x overflow")?,
+                u32::try_from(max_tiles).context("grid.y overflow")?,
+                1,
+            ),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: smem,
+        };
+        let mut args = KernelArgs::default();
+        args.ptr(&mid_i8, stream)
+            .ptr(&mid_s_rm, stream)
+            .ptr(&w_dn, stream)
+            .ptr(&sel_dn, stream)
+            .ptr(&sc_dn, stream)
+            .ptr_mut(&mut down_pair, stream)
+            .ptr(&perm, stream)
+            .ptr(&tiles, stream)
+            .ptr(&group_counts, stream)
+            .i32(i32::try_from(hidden)?)
+            .i32(i32::try_from(k)?);
+        // SAFETY: arguments match `hint4{l,xl}_moe_down_grouped` and `tiles`/`perm` are produced
+        // by `qwen4_expert_group` for the active pairs.
         unsafe { args.launch(stream, func, cfg) }
     }
 }
@@ -686,62 +915,12 @@ impl Hint4 {
 mod tests {
     use half::{bf16, f16};
 
+    use super::lut::LUT_G16;
     use super::{
         BLOCK_K, DECODE_DOWN_K, DECODE_GATE_UP_K, Hint4, Hint4DecodeMode, Hint4PrefillTile,
         Hint4Variant,
     };
     use crate::Gpu;
-
-    const LUT_G16: [[i8; 16]; 16] = [
-        [
-            -91, -78, -68, -56, -45, -35, -24, -14, 15, 25, 36, 46, 57, 68, 79, 91,
-        ],
-        [
-            -127, -104, -85, -67, -51, -35, -21, -7, 7, 21, 35, 51, 67, 85, 104, 127,
-        ],
-        [
-            -127, -103, -83, -64, -46, -30, -14, 1, 16, 32, 48, 66, 85, 106, 127, 127,
-        ],
-        [
-            -127, -127, -106, -85, -66, -48, -32, -16, -1, 14, 30, 46, 64, 83, 103, 127,
-        ],
-        [
-            -127, -102, -80, -61, -43, -27, -11, 5, 20, 36, 53, 71, 90, 111, 127, 127,
-        ],
-        [
-            -127, -127, -111, -90, -71, -53, -36, -20, -5, 11, 27, 43, 61, 80, 102, 127,
-        ],
-        [
-            -127, -104, -85, -66, -49, -32, -16, 0, 16, 32, 49, 66, 85, 104, 127, 127,
-        ],
-        [
-            -127, -127, -104, -85, -66, -49, -32, -16, 0, 16, 32, 49, 66, 85, 104, 127,
-        ],
-        [
-            -127, -96, -72, -52, -35, -20, -7, 6, 20, 34, 50, 68, 88, 111, 127, 127,
-        ],
-        [
-            -127, -127, -111, -88, -68, -50, -34, -20, -6, 7, 20, 35, 52, 72, 96, 127,
-        ],
-        [
-            -127, -99, -76, -56, -38, -21, -5, 11, 27, 44, 62, 82, 105, 127, 127, 127,
-        ],
-        [
-            -127, -127, -127, -105, -82, -62, -44, -27, -11, 5, 21, 38, 56, 76, 99, 127,
-        ],
-        [
-            -127, -98, -75, -55, -37, -21, -6, 8, 23, 39, 57, 77, 100, 127, 127, 127,
-        ],
-        [
-            -127, -127, -127, -100, -77, -57, -39, -23, -8, 6, 21, 37, 55, 75, 98, 127,
-        ],
-        [
-            -127, -104, -84, -67, -50, -34, -19, -4, 11, 26, 42, 59, 77, 97, 119, 127,
-        ],
-        [
-            -127, -119, -97, -77, -59, -42, -26, -11, 4, 19, 34, 50, 67, 84, 104, 127,
-        ],
-    ];
 
     fn h256_sign(k: usize) -> f32 {
         let mut z = (k as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -1184,6 +1363,8 @@ mod tests {
             &paired_dn_dev,
             &sel_dn_dev,
             &sc_dn_dev,
+            None,
+            None,
             &mut dp4a_dev,
             experts,
             hidden,
@@ -1199,6 +1380,8 @@ mod tests {
             &paired_dn_dev,
             &sel_dn_dev,
             &sc_dn_dev,
+            None,
+            None,
             &mut w4a16_dev,
             experts,
             hidden,
@@ -1354,6 +1537,8 @@ mod tests {
                 &down_codes_dev,
                 &down_sel_dev,
                 &down_sc_dev,
+                None,
+                None,
                 &mut down_out_dev,
                 experts,
                 hidden,
@@ -1362,6 +1547,311 @@ mod tests {
         }
         let out_h = stream.clone_dtoh(&down_out_dev)?;
         assert!(out_h.iter().all(|v| v.to_f32().is_finite()));
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exact parity test for grouped MoE gate_up/down (HINT4L & HINT4XL) and fused shared_out decode"
+    )]
+    fn hint4_grouped_and_shared_decode_parity() -> anyhow::Result<()> {
+        let gpu = Gpu::new(0)?;
+        let ops = Hint4::load(gpu.context())?;
+        let stream = gpu.stream();
+
+        let (experts, rows, top_k, inter, hidden) = (4usize, 19usize, 2usize, 64usize, 256usize);
+        let pairs = rows * top_k;
+        let k_gu = 512usize;
+        let k_dn = 256usize;
+        let mut rng = 0x55AA_1234u32;
+
+        // Non-uniform expert routing: expert 0 gets >64? Use small rows=19 -> 38 pairs across 4 experts
+        // and verify partial tiles (`count < 64`) + multiple tiles.
+        let mut topk_ids = vec![0i32; pairs];
+        for (p, slot) in topk_ids.iter_mut().enumerate() {
+            *slot = i32::try_from((p * 3 + (p / 5)) % experts)?;
+        }
+        // Build `perm`, `tiles`, `group_counts` matching `qwen4_expert_group` (tile size = 64).
+        let mut buckets: Vec<Vec<i32>> = vec![Vec::new(); experts];
+        for (p, &e) in topk_ids.iter().enumerate() {
+            buckets[usize::try_from(e)?].push(i32::try_from(p)?);
+        }
+        let mut perm = Vec::with_capacity(pairs);
+        let mut tiles = Vec::new();
+        for (e, b) in buckets.iter().enumerate() {
+            let start = perm.len();
+            perm.extend_from_slice(b);
+            for chunk_start in (0..b.len()).step_by(64) {
+                let cnt = (b.len() - chunk_start).min(64);
+                tiles.extend_from_slice(&[
+                    i32::try_from(e)?,
+                    i32::try_from(start + chunk_start)?,
+                    i32::try_from(cnt)?,
+                    0,
+                ]);
+            }
+        }
+        let num_tiles = tiles.len() / 4;
+        let group_counts = [i32::try_from(num_tiles)?, i32::try_from(pairs)?];
+
+        let host_x: Vec<bf16> = (0..rows * k_gu)
+            .map(|_| {
+                bf16::from_f32(((lcg(&mut rng).cast_signed() >> 8) as f32 / 8_388_608.0) * 1.1)
+            })
+            .collect();
+        let x_dev = stream.clone_htod(&host_x)?;
+        let mut x_q = stream.alloc_zeros::<u8>(rows * k_gu)?;
+        let mut x_s_rm = stream.alloc_zeros::<f32>(rows * (k_gu / BLOCK_K))?;
+        ops.h256_quant_b256f_rm(stream, &x_dev, &mut x_q, &mut x_s_rm, rows, k_gu)?;
+        let x_q_h: Vec<i8> = stream
+            .clone_dtoh(&x_q)?
+            .into_iter()
+            .map(u8::cast_signed)
+            .collect();
+        let x_scales_host = stream.clone_dtoh(&x_s_rm)?;
+
+        let perm_dev = stream.clone_htod(&perm)?;
+        let tiles_dev = stream.clone_htod(&tiles)?;
+        let counts_dev = stream.clone_htod(&group_counts)?;
+
+        for variant in [Hint4Variant::Hint4L, Hint4Variant::Hint4XL] {
+            let n_gu = 2 * inter;
+            let raw_gu: Vec<u8> = (0..experts * n_gu * (k_gu / 2))
+                .map(|_| (lcg(&mut rng) >> 24) as u8)
+                .collect();
+            let mut paired_gu = vec![0u8; raw_gu.len()];
+            super::lut::repack_hint4_codes_paired_into(&raw_gu, &mut paired_gu);
+            let sel_gu: Vec<u8> = (0..experts * n_gu * variant.selector_bytes_per_row(k_gu))
+                .map(|_| (lcg(&mut rng) >> 24) as u8)
+                .collect();
+            let sc_gu: Vec<f32> = (0..experts * n_gu * (k_gu / BLOCK_K))
+                .map(|_| 0.005 + 0.01 * ((lcg(&mut rng) & 1023) as f32 / 1024.0))
+                .collect();
+
+            let w_gu_dev = stream.clone_htod(&paired_gu)?;
+            let sel_gu_dev = stream.clone_htod(&sel_gu)?;
+            let sc_gu_dev = stream.clone_htod(&sc_gu)?;
+            let mut mid_dev = stream.alloc_zeros::<bf16>(pairs * inter)?;
+            ops.moe_gate_up_swiglu_grouped(
+                stream,
+                variant,
+                &x_q,
+                &x_s_rm,
+                &w_gu_dev,
+                &sel_gu_dev,
+                &sc_gu_dev,
+                &mut mid_dev,
+                &perm_dev,
+                &tiles_dev,
+                &counts_dev,
+                num_tiles,
+                inter,
+                k_gu,
+                top_k,
+            )?;
+            let mid_got = stream.clone_dtoh(&mid_dev)?;
+
+            let decode_w =
+                |raw: &[u8], sel: &[u8], n: usize, k: usize, e: usize, r: usize, c: usize| -> i8 {
+                    let row = e * n + r;
+                    let byte = raw[row * (k / 2) + (c / 2)];
+                    let nib = usize::from(if c & 1 == 0 { byte & 0xF } else { byte >> 4 });
+                    match variant {
+                        Hint4Variant::Hint4L => {
+                            let sb = sel[row * (k / 32) + (c / 32)];
+                            let s = usize::from(if (c / 16) & 1 == 0 { sb & 0xF } else { sb >> 4 });
+                            LUT_G16[s][nib]
+                        }
+                        Hint4Variant::Hint4XL => {
+                            let s = usize::from(sel[row * (k / 16) + (c / 16)]);
+                            super::lut::LUT_G16_M8[s][nib]
+                        }
+                    }
+                };
+
+            let blocks_gu = k_gu / BLOCK_K;
+            for p in 0..pairs {
+                let e = usize::try_from(topk_ids[p])?;
+                let row = p / top_k;
+                for i in 0..inter {
+                    let (mut g_acc, mut u_acc) = (0.0f32, 0.0f32);
+                    for b in 0..blocks_gu {
+                        let (mut gi, mut ui) = (0i32, 0i32);
+                        for c in b * BLOCK_K..(b + 1) * BLOCK_K {
+                            let xv = i32::from(x_q_h[row * k_gu + c]);
+                            gi += i32::from(decode_w(&raw_gu, &sel_gu, n_gu, k_gu, e, i, c)) * xv;
+                            ui +=
+                                i32::from(decode_w(&raw_gu, &sel_gu, n_gu, k_gu, e, inter + i, c))
+                                    * xv;
+                        }
+                        let xs = x_scales_host[row * blocks_gu + b];
+                        g_acc += (gi as f32) * xs * sc_gu[(e * n_gu + i) * blocks_gu + b];
+                        u_acc += (ui as f32) * xs * sc_gu[(e * n_gu + inter + i) * blocks_gu + b];
+                    }
+                    let gf = bf16::from_f32(g_acc).to_f32();
+                    let uf = bf16::from_f32(u_acc).to_f32();
+                    let exp = bf16::from_f32(silu(gf) * uf).to_f32();
+                    let diff = (exp - mid_got[p * inter + i].to_f32()).abs();
+                    assert!(
+                        diff <= 2e-2,
+                        "{variant:?} grouped gate_up mismatch at pair={p} i={i}: exp={exp} got={} diff={diff}",
+                        mid_got[p * inter + i].to_f32()
+                    );
+                }
+            }
+
+            // Now test grouped down projection using `k_dn = 256` inputs.
+            let host_mid_dn: Vec<bf16> = (0..pairs * k_dn)
+                .map(|_| {
+                    bf16::from_f32(((lcg(&mut rng).cast_signed() >> 8) as f32 / 8_388_608.0) * 0.9)
+                })
+                .collect();
+            let mid_dn_dev = stream.clone_htod(&host_mid_dn)?;
+            let mut mid_q = stream.alloc_zeros::<u8>(pairs * k_dn)?;
+            let mut mid_s = stream.alloc_zeros::<f32>(pairs * (k_dn / BLOCK_K))?;
+            ops.h256_quant_b256f_rm(stream, &mid_dn_dev, &mut mid_q, &mut mid_s, pairs, k_dn)?;
+            let mid_q_h: Vec<i8> = stream
+                .clone_dtoh(&mid_q)?
+                .into_iter()
+                .map(u8::cast_signed)
+                .collect();
+            let mid_scales_host = stream.clone_dtoh(&mid_s)?;
+
+            let raw_dn: Vec<u8> = (0..experts * hidden * (k_dn / 2))
+                .map(|_| (lcg(&mut rng) >> 24) as u8)
+                .collect();
+            let mut paired_dn = vec![0u8; raw_dn.len()];
+            super::lut::repack_hint4_codes_paired_into(&raw_dn, &mut paired_dn);
+            let sel_dn: Vec<u8> = (0..experts * hidden * variant.selector_bytes_per_row(k_dn))
+                .map(|_| (lcg(&mut rng) >> 24) as u8)
+                .collect();
+            let sc_dn: Vec<f32> = (0..experts * hidden * (k_dn / BLOCK_K))
+                .map(|_| 0.004 + 0.01 * ((lcg(&mut rng) & 1023) as f32 / 1024.0))
+                .collect();
+
+            let w_dn_dev = stream.clone_htod(&paired_dn)?;
+            let sel_dn_dev = stream.clone_htod(&sel_dn)?;
+            let sc_dn_dev = stream.clone_htod(&sc_dn)?;
+            let mut down_pair_dev = stream.alloc_zeros::<bf16>(pairs * hidden)?;
+            ops.moe_down_grouped(
+                stream,
+                variant,
+                &mid_q,
+                &mid_s,
+                &w_dn_dev,
+                &sel_dn_dev,
+                &sc_dn_dev,
+                &mut down_pair_dev,
+                &perm_dev,
+                &tiles_dev,
+                &counts_dev,
+                num_tiles,
+                hidden,
+                k_dn,
+            )?;
+            let down_got = stream.clone_dtoh(&down_pair_dev)?;
+            for p in 0..pairs {
+                let e = usize::try_from(topk_ids[p])?;
+                for h in 0..hidden {
+                    let mut id = 0i32;
+                    for c in 0..k_dn {
+                        id += i32::from(decode_w(&raw_dn, &sel_dn, hidden, k_dn, e, h, c))
+                            * i32::from(mid_q_h[p * k_dn + c]);
+                    }
+                    let exp =
+                        bf16::from_f32((id as f32) * mid_scales_host[p] * sc_dn[e * hidden + h])
+                            .to_f32();
+                    let diff = (exp - down_got[p * hidden + h].to_f32()).abs();
+                    assert!(
+                        diff <= 1e-2,
+                        "{variant:?} grouped down mismatch at pair={p} h={h}: exp={exp} got={} diff={diff}",
+                        down_got[p * hidden + h].to_f32()
+                    );
+                }
+            }
+        }
+
+        // Also verify `moe_down_combine_decode` with fused `shared_out` + `shared_gate`!
+        let dec_h = 64usize;
+        let dec_k = DECODE_DOWN_K;
+        let host_mid_dec: Vec<bf16> = (0..2 * dec_k)
+            .map(|_| {
+                bf16::from_f32(((lcg(&mut rng).cast_signed() >> 8) as f32 / 8_388_608.0) * 0.8)
+            })
+            .collect();
+        let host_shared_out: Vec<bf16> = (0..dec_h)
+            .map(|_| {
+                bf16::from_f32(((lcg(&mut rng).cast_signed() >> 8) as f32 / 8_388_608.0) * 1.5)
+            })
+            .collect();
+        let shared_gate_val = 0.75f32;
+        let host_shared_gate = [bf16::from_f32(shared_gate_val)];
+        let mid_dec_dev = stream.clone_htod(&host_mid_dec)?;
+        let shared_out_dev = stream.clone_htod(&host_shared_out)?;
+        let shared_gate_dev = stream.clone_htod(&host_shared_gate)?;
+        let topk_dec_dev = stream.clone_htod(&[0i32, 1i32])?;
+        let wts_dec_dev = stream.clone_htod(&[0.6f32, 0.4f32])?;
+        let dn_codes_dev = stream.clone_htod(&vec![0x42u8; 2 * dec_h * (dec_k / 2)])?;
+        let dn_sel_dev = stream.clone_htod(&vec![
+            0x33u8;
+            2 * dec_h
+                * Hint4Variant::Hint4XL
+                    .selector_bytes_per_row(dec_k)
+        ])?;
+        let dn_sc_dev = stream.clone_htod(&vec![0.005f32; 2 * dec_h * 2])?;
+        let mut out_no_shared = stream.alloc_zeros::<bf16>(dec_h)?;
+        let mut out_with_shared = stream.alloc_zeros::<bf16>(dec_h)?;
+        let shared_out_view = shared_out_dev.as_view();
+        let shared_gate_view = shared_gate_dev.as_view();
+        for mode in [Hint4DecodeMode::Dp4a, Hint4DecodeMode::W4A16] {
+            ops.moe_down_combine_decode(
+                stream,
+                Hint4Variant::Hint4XL,
+                mode,
+                &mid_dec_dev,
+                &topk_dec_dev,
+                &wts_dec_dev,
+                &dn_codes_dev,
+                &dn_sel_dev,
+                &dn_sc_dev,
+                None,
+                None,
+                &mut out_no_shared,
+                2,
+                dec_h,
+                2,
+            )?;
+            ops.moe_down_combine_decode(
+                stream,
+                Hint4Variant::Hint4XL,
+                mode,
+                &mid_dec_dev,
+                &topk_dec_dev,
+                &wts_dec_dev,
+                &dn_codes_dev,
+                &dn_sel_dev,
+                &dn_sc_dev,
+                Some(&shared_out_view),
+                Some(&shared_gate_view),
+                &mut out_with_shared,
+                2,
+                dec_h,
+                2,
+            )?;
+            let a = stream.clone_dtoh(&out_no_shared)?;
+            let b = stream.clone_dtoh(&out_with_shared)?;
+            let gate = 1.0f32 / (1.0f32 + (-host_shared_gate[0].to_f32()).exp());
+            for i in 0..dec_h {
+                let exp =
+                    bf16::from_f32(a[i].to_f32() + gate * host_shared_out[i].to_f32()).to_f32();
+                assert!(
+                    (exp - b[i].to_f32()).abs() <= 2e-2,
+                    "shared_out fusion mismatch ({mode:?}) at {i}: exp={exp} got={}",
+                    b[i].to_f32()
+                );
+            }
+        }
         Ok(())
     }
 }

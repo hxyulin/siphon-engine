@@ -3289,7 +3289,7 @@ impl PleStage {
                     PleNgramTable::MmapFp8 { .. } => {
                         return Ok(Some(Self::Fp8(HostMapped::alloc_zeros(stream, total)?)));
                     }
-                    PleNgramTable::MmapBf16 { .. } => {
+                    PleNgramTable::MmapBf16 { .. } | PleNgramTable::MmapHint4XL { .. } => {
                         return Ok(Some(Self::Bf16(HostMapped::alloc_zeros(stream, total)?)));
                     }
                     PleNgramTable::Fp8 { .. } | PleNgramTable::Bf16 { .. } => {}
@@ -3376,7 +3376,7 @@ fn run_ple_gather(
                 rows * 2 * heads_per_ngram * ple_head_dim,
             )
         }
-        PleNgramTable::MmapBf16 { .. } => {
+        PleNgramTable::MmapBf16 { .. } | PleNgramTable::MmapHint4XL { .. } => {
             let Some(PleStage::Bf16(buf)) = stage else {
                 bail!("missing BF16 PLE staging buffer for mmap PLE table");
             };
@@ -3455,7 +3455,7 @@ fn run_ple_gather_readonly(
                 rows * 2 * heads_per_ngram * ple_head_dim,
             )
         }
-        PleNgramTable::MmapBf16 { .. } => {
+        PleNgramTable::MmapBf16 { .. } | PleNgramTable::MmapHint4XL { .. } => {
             let Some(PleStage::Bf16(buf)) = stage else {
                 bail!("missing BF16 PLE staging buffer for mmap PLE table");
             };
@@ -3776,6 +3776,38 @@ fn run_routed_experts(
                 hidden,
             )
         }
+        Qwen4RoutedExperts::Hint4 {
+            variant,
+            gate_up_w,
+            gate_up_sel,
+            gate_up_s,
+            down_w,
+            down_sel,
+            down_s,
+        } => ops.experts_hint4_with_wait(
+            stream,
+            *variant,
+            x,
+            topk_ids,
+            topk_weights,
+            gate_up_w.slice(),
+            gate_up_sel.slice(),
+            gate_up_s,
+            down_w.slice(),
+            down_sel.slice(),
+            down_s,
+            mid,
+            group_scratch,
+            shared_out,
+            shared_gate,
+            out,
+            rows,
+            top_k,
+            num_experts,
+            inter,
+            hidden,
+            shared_ready,
+        ),
     }
 }
 
@@ -14088,7 +14120,7 @@ impl Qwen4Model {
                             rows * cfg.ple_dim(),
                         )?;
                     }
-                    (PleNgramTable::MmapBf16 { .. }, _) => {
+                    (PleNgramTable::MmapBf16 { .. } | PleNgramTable::MmapHint4XL { .. }, _) => {
                         let Some(PleStage::Bf16(buf)) = &self.ple_stage else {
                             bail!("missing BF16 PLE staging buffer for mmap PLE table");
                         };
