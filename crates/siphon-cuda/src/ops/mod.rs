@@ -13,6 +13,7 @@ pub mod draft;
 pub mod elementwise;
 pub mod experts;
 pub mod experts_rows;
+pub mod hint4;
 pub mod linear;
 pub mod linear_fp8;
 pub mod linear_nvfp4;
