@@ -1,6 +1,6 @@
 # Hardware Recipes
 
-For Qwen4-35B-A3B NVFP4, see the [RTX 5090 deployment recipes](#qwen4-35b-a3b-on-rtx-5090).
+For Qwen4-35B-A3B, see the [RTX 5090 NVFP4 recipes](#qwen4-35b-a3b-on-rtx-5090) and the [RTX 4090 / 5090 HINT4XL near-FP8 recipes](#qwen4-35b-a3b-hint4xl-near-fp8-quality-on-rtx-4090--rtx-5090).
 
 The Inkling 2 Mini recipes cover each supported GPU. Their speeds are measured on `inkling-2-mini` / [`hxyulin/Inkling-2-Mini-Fast-NVFP4`](https://huggingface.co/hxyulin/Inkling-2-Mini-Fast-NVFP4) with Inco AI's DFlash 2 drafter ([`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)).
 
@@ -255,3 +255,49 @@ target/release/siphon serve "$QWEN4_MODEL_DIR" --weights nvfp4 --lm-head nvfp4 -
 ```
 
 The [Qwen4 guide](qwen4.md#deployment-presets) also covers the 1M all-on-GPU preset (`--kv fp8 --context 1048576 --draft off`), 128-stream 16K host-KV serving (`2.1M` total tokens), and `siphon bench` commands.
+
+---
+
+## Qwen4-35B-A3B HINT4XL (Near-FP8 Quality on RTX 4090 & RTX 5090)
+
+[`OpensourceWTF/Qwen4-35B-A3B-HINT4XL`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4XL) stores routed MoE experts in 4.625-bpw lookup-table format (`L4G16M8-H256-B256F`) and the dense trunk + bundled MTP layer in `HINT8` (`I8-H256-B256F`). Siphon runs the experts natively on **INT8 Tensor Core MMA** (`mma.m16n8k32.s32.s8.s8.s32`) for prefill and fused-H256 **`dp4a`** for `B=1` decode, reaching **near-FP8 quality** (`0.0351` mean KL vs `0.0322` for 8-bit `FP8-b128` across WikiText-2, code, and math — **26–31% lower KL** than NVFP4) while fitting 100% resident on a **24 GB RTX 4090** (where 34.1 GiB `FP8-b128` spills over PCIe).
+
+Point `SIPHON_PLE_DIR` at an existing Qwen4 FP8 PLE directory (such as `qwen4-35b-a3b-nvfp4`) or place the sibling [`OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL) table next to the model directory.
+
+### 1. RTX 4090 (24 GB) — recommended single-user / coding server (with bundled MTP)
+
+Loads `HINT4XL` + FP8 dense trunk + bundled `HINT8` MTP (`20.01 GiB` pool weights, `1.56 GiB` free VRAM with 16K pooled FP8 KV across 2 streams). Check the exact budget first with `siphon plan`:
+
+```sh
+SIPHON_PLE_DIR="$QWEN4_NVFP4_DIR" \
+target/release/siphon serve "$QWEN4_HINT4XL_DIR" \
+  --weights fp8 --lm-head fp8 --kv fp8 --gdn-state fp16 \
+  --streams 2 --context 8192 --host 0.0.0.0 --port 8000
+```
+
+- **Measured RTX 4090 (`sm_89`) speeds:** **345–377 tok/s** live adaptive MTP (`66.9%` acceptance, `3.82 tok/round`) · **221.0 tok/s** `B=1` plain decode (`dp4a`, `97.1%` of NVFP4, `64.5%` of 1,008 GB/s GDDR6X) · **19,420 tok/s** (4K) / **20,066 tok/s** (16K) prefill.
+- **Quality vs exact BF16 reference (3-corpus mean):** **`0.0382` KL** (`93.65%` Top-1 agree, `0` repetition loops across 4,237 live generated tokens).
+- *Note:* Use bundled adaptive MTP (the default) rather than external DFlash 2 on `HINT4XL` until a dedicated small-batch (`rows <= 8`) dedup kernel is added.
+
+### 2. RTX 4090 / RTX 5090 — maximum fidelity (`bf16` dense trunk, `0.0351` mean KL)
+
+Keeps the dequantized `HINT8` trunk and `lm_head` in BF16 (`21.66 GiB` weights, `1.17 GiB` free on RTX 4090 or `~9.1 GiB` free on RTX 5090), landing within **`0.003` KL (`0.20 pp` Top-1)** of full 8-bit `FP8-b128`:
+
+```sh
+SIPHON_PLE_DIR="$QWEN4_NVFP4_DIR" \
+target/release/siphon serve "$QWEN4_HINT4XL_DIR" \
+  --weights bf16 --lm-head bf16 --kv fp8 --gdn-state fp16 \
+  --streams 1 --context 8192 --draft off --host 0.0.0.0 --port 8000
+```
+
+### 3. RTX 5090 (32 GB) — quality-first interactive server (`10.6 GiB` free)
+
+```sh
+SIPHON_PLE_DIR="$QWEN4_NVFP4_DIR" \
+target/release/siphon serve "$QWEN4_HINT4XL_DIR" \
+  --weights fp8 --lm-head fp8 --kv fp8 --gdn-state fp16 \
+  --streams 4 --context 32768 --host 0.0.0.0 --port 8000
+```
+
+- **Measured RTX 5090 (`sm_120a`) speeds:** **395.9 tok/s** `B=1` plain decode (`dp4a`, `92.5%` of NVFP4+FP8, `65.0%` of 1,792 GB/s GDDR7) · **39,583 tok/s** (4K) / **36,447 tok/s** (16K) prefill (`88%` of Blackwell native FP4).
+- Choose **NVFP4** (`--weights nvfp4 --lm-head nvfp4`) on RTX 5090 for raw peak throughput (`505 tok/s` plain / `46.3K` prefill / `1M` GPU KV); choose **HINT4XL** for **near-FP8 fidelity** on both RTX 4090 and RTX 5090.

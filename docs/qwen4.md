@@ -98,6 +98,35 @@ Key findings from the 198-question `B=64` run (`--streams 64 --queue 256 --kv nv
 - **Why 64K default max tokens matters:** At a 16K output cap, 21.9% of GPQA Diamond traces were cut off mid-thought; raising the serving preset default to `65,536` drops truncation to 2.5% while preserving the `>90%` non-truncated accuracy.
 - **Prefix caching + batched MTP (`B=8`, `--preset balanced --vision`):** Shared system-prompt batching hits `8/8` host-RAM prefix cache entries (`178/199` text, `178/328` multimodal, `322/353` Turn-2 multimodal with zero vision re-encoding) at **`838.2 tok/s`** aggregate decode (`per_round = 2.21–2.82`). The 64 MiB host vision embedding cache serves repeated images/frames in `0.06 ms`, and batched multi-frame CUDA vision encoding speeds up 16-pair video by `1.68×`.
 
+### HINT4XL: near-FP8 quality in 4.625 bpw (`sm_89` & `sm_120a`)
+
+Siphon also runs [`OpensourceWTF/Qwen4-35B-A3B-HINT4XL`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4XL) (`L4G16M8-H256-B256F` 4.625-bpw LUT experts + `HINT8` trunk and bundled MTP) via custom INT8 Tensor Core MMA (`mma.m16n8k32.s32.s8.s8.s32`) prefill and fused-H256 `dp4a` decode kernels (`crates/siphon-cuda/src/ops/hint4/hint4.cu`, 24 kernels, 0 register spills on `sm_89` & `sm_120a`).
+
+**Why INT8 MMA beats FP8 on consumer GeForce GPUs:** On Ada (`RTX 4090`) and consumer Blackwell (`RTX 5090`), NVIDIA throttles `FP8 × FP8` with FP32 accumulation to **half rate** (`330` and `419 TFLOP/s`), whereas `INT8 × INT8` with exact INT32 accumulation runs at **full rate** (`660` and `838 TOP/s` — **2.0×** the raw Tensor Core throughput of FP8-F32). That 2× INT8 headroom absorbs the `prmt.b32` 256-row SMEM LUT decode and H256 Walsh-Hadamard rotation (`303–326 TFLOP/s` isolated prefill and `824.8 GB/s` cold-L2 decode on RTX 4090), while keeping the entire 35B model 100% resident in 24 GB VRAM (`19.53 GiB` weights) where 8-bit `FP8-b128` (`~34.1 GiB`) spills over PCIe.
+
+Exact teacher-forcing quality against full-vocabulary F32 BF16 log-probs (2,047 positions per corpus, identical FP8 PLE table, `kv=fp8`, `gdn=fp16`):
+
+| Checkpoint | Pool VRAM | WikiText-2 KL | Code KL | Math KL | **3-Corpus Mean KL** | **Avg Top-1 Agree** |
+|---|---:|---:|---:|---:|---:|---:|
+| **BF16 Reference** | ~71.0 GiB | `0.00000` | `0.00000` | `0.00000` | **`0.00000`** | **`100.00%`** |
+| **FP8-b128 (simulated 8-bit)** | ~34.1 GiB *(spills 4090/5090)* | `0.03352` | `0.02562` | `0.03734` | **`0.03216`** | **`95.05%`** |
+| **`HINT4XL` (`bf16` dense)** | **21.66 GiB** | **`0.03473`** | **`0.02846`** | `0.04223` | **`0.03514`** | **`94.85%`** |
+| **`HINT4XL` (`fp8` dense)** | **19.53 GiB** *(3.35 GiB free on 4090)* | **`0.04461`** | **`0.03447`** | **`0.03543`** | **`0.03817`** | **`93.65%`** |
+| `RadixArk NVFP4` (`bf16` dense) | 21.19 GiB | `0.05020` | `0.03624` | `0.04536` | `0.04393` | `93.99%` |
+| `RadixArk NVFP4` (`fp8` dense) | 19.07 GiB | `0.06323` | `0.04163` | `0.04997` | `0.05161` | `93.32%` |
+| `ours_rco_down8` (`fp8` dense) | 19.94 GiB | `0.05920` | `0.04502` | `0.06192` | `0.05538` | `93.24%` |
+
+End-to-end resident throughput (`--weights fp8 --lm-head fp8 --kv fp8 --gdn-state fp16`):
+
+| GPU & Config | Free VRAM | 4K Prefill | 16K Prefill | `B=1` Plain Decode | Adaptive MTP (`siphon serve`) |
+|---|---:|---:|---:|---:|---:|
+| **RTX 4090 · `HINT4XL` (`dp4a`)** | `3.35 GiB` | `19,420 tok/s` | **`20,066 tok/s`** | **`221.0 tok/s`** (`64.5%` BW) | **`345–377 tok/s`** (`0` loops) |
+| RTX 4090 · `RadixArk NVFP4` | `3.38 GiB` | — | `22,297 tok/s` | `227.6 tok/s` (`66.0%` BW) | `~350–450 tok/s` |
+| **RTX 5090 · `HINT4XL` (`dp4a`)** | `10.60 GiB` | **`39,583 tok/s`** | **`36,447 tok/s`** | **`395.9 tok/s`** (`65.0%` BW) | — |
+| RTX 5090 · `RadixArk NVFP4` (`fp8`) | `10.63 GiB` | `45,082 tok/s` | `41,508 tok/s` | `428.1 tok/s` (`69.8%` BW) | `742–2,828 tok/s` *(nvfp4)* |
+
+See [Hardware Recipes — Qwen4-35B-A3B HINT4XL](recipes.md#qwen4-35b-a3b-hint4xl-near-fp8-quality-on-rtx-4090--rtx-5090) for ready-to-run `siphon serve` commands (`SIPHON_PLE_DIR` / sibling `NGRAM-HINT4XL`, `SIPHON_HINT4_DECODE=dp4a|w4a16`).
+
 ### Run a benchmark
 
 Build the single `siphon` binary as shown in the [installation guide](install.md#qwen4-on-linux). Supply a JSON array (or whitespace/comma-separated list) of Qwen4 token IDs to `--tokens-file`. For example, with 128K prompt tokens in `prompt-128k.json`, this measures NVFP4 TMA Stream-K prefill and plain decode with room for 512 output tokens:

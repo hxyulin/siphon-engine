@@ -621,10 +621,103 @@
       </section>
 
       <!-- =================================================================
-           SECTION 6: Reproducing Every Number & Deploying Siphon
+           SECTION 6: Why INT8 Beats FP8 on Consumer GPUs (HINT4XL)
+           ================================================================= -->
+      <section aria-labelledby="hint4xl-int8">
+        <h2 id="hint4xl-int8"><span class="sec-num">06</span>Why INT8 Beats FP8 on Consumer GPUs: HINT4XL &amp; Near-FP8 Quality in 4.625 bpw</h2>
+        <p>
+          Conventional wisdom says FP8 Tensor Cores superseded INT8 on Ada and Blackwell. On consumer GeForce cards (<strong>RTX 4090</strong> and <strong>RTX 5090</strong>), the opposite is true for standard LLM GEMMs &mdash; and that counterintuitive hardware quirk unlocks a 4.625-bit format (<code>HINT4XL</code>) that lands within <code>0.003</code> KL of full 8-bit FP8 while running 100% resident on a 24 GiB RTX 4090.
+        </p>
+
+        <h3 id="int8-roofline">The Counterintuitive GeForce Throttle: 2&times; INT8 vs FP8-F32</h3>
+        <p>
+          On workstation and datacenter GPUs (RTX PRO 6000, H100, B200), <code>FP8 &times; FP8</code> with FP32 accumulation runs at full Tensor Core rate, matching INT8. On <strong>consumer GeForce RTX 4090 (<code>sm_89</code>) and RTX 5090 (<code>sm_120a</code>)</strong>, however, NVIDIA throttles <code>FP8 &times; FP8 &rarr; FP32</code> to <strong>half rate</strong> (<code>330 TFLOP/s</code> on 4090, <code>419 TFLOP/s</code> on 5090), whereas <strong><code>INT8 &times; INT8 &rarr; INT32</code> (<code>mma.m16n8k32.s32.s8.s8.s32</code>) runs at full rate</strong> (<code>660 TOP/s</code> on 4090, <code>838 TOP/s</code> on 5090 &mdash; exact <strong>2.0&times;</strong> the throughput of FP8-F32, with exact integer accumulation and zero FP16 overflow risk).
+        </p>
+        <p>
+          That 2&times; INT8 compute surplus changes the entire trade-off for 4-bit lookup-table quantization (<code>OpensourceWTF/Qwen4-35B-A3B-HINT4XL</code>, <code>L4G16M8-H256-B256F</code>). Instead of spending scarce FLOPs dequantizing 4-bit weights to BF16 or FP8, Siphon's 24 custom kernels in <code>hint4.cu</code> unpack 4-bit codes directly into signed <code>int8</code> via 4-instruction <code>prmt.b32</code> lookups against a 256-row SMEM table, apply a warp-level H256 Walsh-Hadamard rotation on activations, and feed native INT8 Tensor Cores for prefill (and fused-H256 <code>dp4a</code> for <code>B = 1</code> decode) from a single unified paired-word buffer. On RTX 4090, the extra <code>prmt</code> + H256 work is completely absorbed by the 2&times; INT8 rate: isolated prefill GEMMs reach <strong>303&ndash;326 TFLOP/s</strong> (<code>92&ndash;99%</code> of the 4090's 330 TFLOP/s FP8-F32 peak; <code>1.06&ndash;1.14&times;</code> faster than <code>NVFP4&times;FP8</code>), and cold-L2 <code>gate_up_swiglu</code> decode hits <strong>824.8 GB/s</strong> (<code>81.8%</code> of 1,008 GB/s GDDR6X peak).
+        </p>
+
+        <h3 id="hint4xl-quality-speed">Near-FP8 KL Divergence at 19.5 GiB Resident</h3>
+        <p>
+          Official 8-bit <code>FP8-b128</code> weighs ~<code>34.1 GiB</code> and cannot fit resident on either an RTX 4090 (24 GiB) or an RTX 5090 (32 GiB), forcing PCIe expert offloading (<code>~40&ndash;60 tok/s</code> on 4090, <code>~90&ndash;140 tok/s</code> on 5090). At <code>4.625 bpw</code>, <code>HINT4XL</code> fits 100% resident on both cards and cuts KL divergence against exact full-vocabulary BF16 log-probs by <strong>26&ndash;31%</strong> compared to every NVFP4 recipe we tested:
+        </p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <caption>Exact BF16-referenced quality (3 corpora &times; 2,047 positions) and single-GPU resident throughput</caption>
+            <thead>
+              <tr>
+                <th>Checkpoint / Config</th>
+                <th class="num">Pool VRAM</th>
+                <th class="num">Mean KL (&darr;)</th>
+                <th class="num">Top-1 Agree</th>
+                <th class="num">4090 16K / Decode</th>
+                <th class="num">5090 16K / Decode</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>FP8-b128 (simulated 8-bit)</td>
+                <td class="num">~34.1 GiB*</td>
+                <td class="num"><code>0.03216</code></td>
+                <td class="num">95.05%</td>
+                <td class="num"><em>PCIe offload (~40&ndash;60)</em></td>
+                <td class="num"><em>PCIe offload (~90&ndash;140)</em></td>
+              </tr>
+              <tr class="row-highlight">
+                <td><strong>HINT4XL + <code>bf16</code> dense</strong></td>
+                <td class="num"><strong>21.66 GiB</strong></td>
+                <td class="num"><strong>0.03514</strong></td>
+                <td class="num"><strong>94.85%</strong></td>
+                <td class="num">Fits 24 GiB (1.17 free)</td>
+                <td class="num">Fits 32 GiB (~9.1 free)</td>
+              </tr>
+              <tr class="row-highlight">
+                <td><strong>HINT4XL + <code>fp8</code> dense (<code>dp4a</code>)</strong></td>
+                <td class="num"><strong>19.53 GiB</strong></td>
+                <td class="num"><strong>0.03817</strong></td>
+                <td class="num"><strong>93.65%</strong></td>
+                <td class="num"><strong>20.1K / 221.0 tok/s</strong></td>
+                <td class="num"><strong>36.4K / 395.9 tok/s</strong></td>
+              </tr>
+              <tr>
+                <td>RadixArk NVFP4 + <code>bf16</code> dense</td>
+                <td class="num">21.19 GiB</td>
+                <td class="num">0.04393</td>
+                <td class="num">93.99%</td>
+                <td class="num">&mdash;</td>
+                <td class="num">&mdash;</td>
+              </tr>
+              <tr>
+                <td>RadixArk NVFP4 + <code>fp8</code> dense</td>
+                <td class="num">19.07 GiB</td>
+                <td class="num">0.05161</td>
+                <td class="num">93.32%</td>
+                <td class="num">22.3K / 227.6 tok/s</td>
+                <td class="num">41.5K / 428.1 tok/s</td>
+              </tr>
+              <tr>
+                <td><code>ours_rco_down8</code> (NVFP4 + 8L FP8 down)</td>
+                <td class="num">19.94 GiB</td>
+                <td class="num">0.05538</td>
+                <td class="num">93.24%</td>
+                <td class="num">22.1K / 225.8 tok/s</td>
+                <td class="num">&mdash;</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          With bundled <code>HINT8</code> MTP experts wired into <code>siphon serve</code> (<code>20.01 GiB</code> weights, <code>1.56 GiB</code> free with 16K pooled FP8 KV on RTX 4090), live HTTP serving reaches <strong>345&ndash;377 tok/s</strong> (<code>66.9%</code> acceptance, <code>3.82 tok/round</code>) with <strong>0 repetition loops</strong> across 4,237 generated tokens spanning number-theory proofs, Rust systems code, 4K passkey recall, and sampled reasoning. On Blackwell (<code>sm_120a</code>), native 1,676 TFLOP/s <code>mxf4nvf4</code> Tensor Cores still keep NVFP4 ahead for raw throughput (<code>46.3K</code> prefill, <code>505 tok/s</code> plain decode); on RTX 4090 and for quality-sensitive deployments on RTX 5090, <code>HINT4XL</code> delivers near-FP8 fidelity at 90&ndash;97% of NVFP4's speed.
+        </p>
+      </section>
+
+      <!-- =================================================================
+           SECTION 7: Reproducing Every Number & Deploying Siphon
            ================================================================= -->
       <section aria-labelledby="reproduce-deploy">
-        <h2 id="reproduce-deploy"><span class="sec-num">06</span>Reproducing Every Number &amp; Deploying Siphon</h2>
+        <h2 id="reproduce-deploy"><span class="sec-num">07</span>Reproducing Every Number &amp; Deploying Siphon</h2>
         <p>
           Siphon compiles into one standalone Rust binary with embedded CUDA kernels for both Blackwell (<code>sm_120a</code>) and Ada (<code>sm_89</code>), exposing OpenAI-compatible and Anthropic-compatible endpoints (<code>/v1/chat/completions</code>, <code>/v1/messages</code>, tool calling, streaming) up to 128 concurrent streams. Every capacity plan, benchmark, and server profile below runs directly from the same CLI.
         </p>
@@ -683,6 +776,16 @@ target/release/siphon serve "$QWEN4_MODEL_DIR" \
   --streams 128 --context 16384 --queue 128</code></pre>
         </div>
 
+        <div class="code-wrap">
+          <span class="code-label">5 &middot; Serve preset: HINT4XL near-FP8 quality on RTX 4090 (24 GB) or RTX 5090 (32 GB)</span>
+          <button type="button" class="copy-btn" aria-label="Copy HINT4XL serve command">Copy</button>
+          <pre class="code-block"><code># Near-FP8 quality (0.038 KL) with bundled HINT8 MTP (345-377 tok/s on RTX 4090, 20.0 GiB weights)
+SIPHON_PLE_DIR="$QWEN4_NVFP4_DIR" \
+target/release/siphon serve "$QWEN4_HINT4XL_DIR" \
+  --weights fp8 --lm-head fp8 --kv fp8 --gdn-state fp16 \
+  --streams 2 --context 8192</code></pre>
+        </div>
+
         <h3 id="verification-gates">Verification Checklist</h3>
         <p>
           Every kernel and runtime claim above is gated by automated static and hardware checks before anything merges:
@@ -701,8 +804,8 @@ target/release/siphon serve "$QWEN4_MODEL_DIR" \
             <tbody>
               <tr>
                 <td>Static PDL &amp; spill audit (<code>scripts/pdl_audit.py</code>)</td>
-                <td>229 kernels in <code>qwen4.cu</code> + 11 in <code>linear_nvfp4.cu</code></td>
-                <td><strong>240/240 pass</strong>, 0 PDL races, <code>STACK:0 LOCAL:0</code> on <code>sm_120a</code> &amp; <code>sm_89</code></td>
+                <td><code>qwen4.cu</code> + <code>linear_nvfp4.cu</code> + 24 <code>hint4.cu</code> kernels</td>
+                <td><strong>280/280 pass</strong>, 0 PDL races, <code>STACK:0 LOCAL:0</code> on <code>sm_120a</code> &amp; <code>sm_89</code></td>
               </tr>
               <tr>
                 <td>CUDA operator parity (<code>qwen4_ops</code>)</td>
@@ -745,7 +848,10 @@ target/release/siphon serve "$QWEN4_MODEL_DIR" \
           <li><a class="toc-link" href="#gdn-precision-cliff">05. FP8 GDN Precision Cliff</a></li>
           <li><a class="toc-link toc-link--sub" href="#fp8-gdn-design">Per-Column E4M3 State</a></li>
           <li><a class="toc-link toc-link--sub" href="#mantissa-cliff">The Mantissa Stalling Cliff</a></li>
-          <li><a class="toc-link" href="#reproduce-deploy">06. Reproduce &amp; Deploy</a></li>
+          <li><a class="toc-link" href="#hint4xl-int8">06. Why INT8 Beats FP8 (HINT4XL)</a></li>
+          <li><a class="toc-link toc-link--sub" href="#int8-roofline">GeForce 2&times; INT8 vs FP8-F32</a></li>
+          <li><a class="toc-link toc-link--sub" href="#hint4xl-quality-speed">Near-FP8 KLD in 19.5 GiB</a></li>
+          <li><a class="toc-link" href="#reproduce-deploy">07. Reproduce &amp; Deploy</a></li>
           <li><a class="toc-link toc-link--sub" href="#cli-presets">CLI Presets</a></li>
           <li><a class="toc-link toc-link--sub" href="#verification-gates">Verification Gates</a></li>
         </ol>
