@@ -16,8 +16,8 @@ use crate::{
         hint4::{
             Hint4Variant,
             lut::{
-                decode_ple_hint4xl_row_to_bf16_bytes, dequant_hint8_to_bf16,
-                repack_hint4_codes_paired_into,
+                decode_ple_hint4xl_row_to_bf16_bytes, dequant_hint8_rowmajor_to_bf16_into,
+                dequant_hint8_to_bf16, repack_hint4_codes_paired_into,
             },
         },
         qwen4::Qwen4Ops,
@@ -2494,6 +2494,155 @@ impl Loader<'_> {
                 up_s,
                 down_w: down_w.into_device()?,
                 down_s,
+            }
+        } else if self
+            .checkpoint
+            .get(&format!("{prefix}.experts.gate_up_proj.weight"))
+            .is_some()
+        {
+            // Stacked HINT8 (`I8-H256-B256F`) MTP experts with row-major `[ne, rows, K/256]` scales.
+            // Stream 16 experts at a time through inverse H256 dequant into NVFP4 (`~0.42 GiB`).
+            let (gu_dt, gu_sh, gu_bytes) =
+                self.raw(&format!("{prefix}.experts.gate_up_proj.weight"))?;
+            ensure!(
+                gu_dt == Dtype::I8 && gu_sh == [ne, 2 * inter, h],
+                "{prefix}.experts.gate_up_proj.weight has {gu_dt:?} {gu_sh:?}, expected I8 [{ne}, {}, {h}]",
+                2 * inter
+            );
+            let gu_scales = self.f32_vec(
+                &format!("{prefix}.experts.gate_up_proj.scales"),
+                ne * 2 * inter * (h / 256),
+            )?;
+            let (dn_dt, dn_sh, dn_bytes) =
+                self.raw(&format!("{prefix}.experts.down_proj.weight"))?;
+            ensure!(
+                dn_dt == Dtype::I8 && dn_sh == [ne, h, inter],
+                "{prefix}.experts.down_proj.weight has {dn_dt:?} {dn_sh:?}, expected I8 [{ne}, {h}, {inter}]"
+            );
+            let dn_scales = self.f32_vec(
+                &format!("{prefix}.experts.down_proj.scales"),
+                ne * h * (inter / 256),
+            )?;
+            ensure!(
+                h.is_multiple_of(256) && inter.is_multiple_of(256),
+                "HINT8 MTP experts require hidden and inter multiples of 256 (got h={h}, inter={inter})"
+            );
+
+            let chunk = 16usize;
+            let mut host_g = vec![bf16::ZERO; chunk * inter * h];
+            let mut host_u = vec![bf16::ZERO; chunk * inter * h];
+            let mut host_d = vec![bf16::ZERO; chunk * h * inter];
+            let mut dev_gu = self.stream.alloc_zeros::<bf16>(chunk * inter * h)?;
+            let mut dev_dn = self.stream.alloc_zeros::<bf16>(chunk * h * inter)?;
+
+            let gu_weight_stride = inter * (h / 2);
+            let gu_scale_stride = inter * (h / 16);
+            let dn_weight_stride = h * (inter / 2);
+            let dn_scale_stride = h * (inter / 16);
+
+            let mut gate_w = self.stream.alloc_zeros::<u8>(ne * gu_weight_stride)?;
+            let mut gate_s = self.stream.alloc_zeros::<u8>(ne * gu_scale_stride)?;
+            let mut gate_s2 = self.stream.alloc_zeros::<f32>(ne)?;
+            let mut up_w = self.stream.alloc_zeros::<u8>(ne * gu_weight_stride)?;
+            let mut up_s = self.stream.alloc_zeros::<u8>(ne * gu_scale_stride)?;
+            let mut up_s2 = self.stream.alloc_zeros::<f32>(ne)?;
+            let mut down_w = self.stream.alloc_zeros::<u8>(ne * dn_weight_stride)?;
+            let mut down_s = self.stream.alloc_zeros::<u8>(ne * dn_scale_stride)?;
+            let mut down_s2 = self.stream.alloc_zeros::<f32>(ne)?;
+
+            let gu_blk_k = h / 256;
+            let dn_blk_k = inter / 256;
+            let gu_e_bytes = 2 * inter * h;
+            let gu_e_sc = 2 * inter * gu_blk_k;
+            let dn_e_bytes = h * inter;
+            let dn_e_sc = h * dn_blk_k;
+
+            for e0 in (0..ne).step_by(chunk) {
+                let cnt = (ne - e0).min(chunk);
+                for local in 0..cnt {
+                    let e = e0 + local;
+                    let e_gu = &gu_bytes[e * gu_e_bytes..(e + 1) * gu_e_bytes];
+                    let e_gu_sc = &gu_scales[e * gu_e_sc..(e + 1) * gu_e_sc];
+                    let half_b = inter * h;
+                    let half_s = inter * gu_blk_k;
+                    dequant_hint8_rowmajor_to_bf16_into(
+                        &e_gu[..half_b],
+                        &e_gu_sc[..half_s],
+                        inter,
+                        h,
+                        &mut host_g[local * inter * h..(local + 1) * inter * h],
+                    );
+                    dequant_hint8_rowmajor_to_bf16_into(
+                        &e_gu[half_b..],
+                        &e_gu_sc[half_s..],
+                        inter,
+                        h,
+                        &mut host_u[local * inter * h..(local + 1) * inter * h],
+                    );
+                    dequant_hint8_rowmajor_to_bf16_into(
+                        &dn_bytes[e * dn_e_bytes..(e + 1) * dn_e_bytes],
+                        &dn_scales[e * dn_e_sc..(e + 1) * dn_e_sc],
+                        h,
+                        inter,
+                        &mut host_d[local * h * inter..(local + 1) * h * inter],
+                    );
+                }
+
+                let elems_gu = cnt * inter * h;
+                let mut dev_gu_v = dev_gu.slice_mut(..elems_gu);
+                self.stream
+                    .memcpy_htod(&host_g[..elems_gu], &mut dev_gu_v)?;
+                ops.quantize_nvfp4_experts(
+                    self.stream,
+                    &dev_gu_v,
+                    &mut gate_w.slice_mut(e0 * gu_weight_stride..(e0 + cnt) * gu_weight_stride),
+                    &mut gate_s.slice_mut(e0 * gu_scale_stride..(e0 + cnt) * gu_scale_stride),
+                    &mut gate_s2.slice_mut(e0..e0 + cnt),
+                    cnt,
+                    inter,
+                    h,
+                )?;
+
+                self.stream
+                    .memcpy_htod(&host_u[..elems_gu], &mut dev_gu_v)?;
+                ops.quantize_nvfp4_experts(
+                    self.stream,
+                    &dev_gu_v,
+                    &mut up_w.slice_mut(e0 * gu_weight_stride..(e0 + cnt) * gu_weight_stride),
+                    &mut up_s.slice_mut(e0 * gu_scale_stride..(e0 + cnt) * gu_scale_stride),
+                    &mut up_s2.slice_mut(e0..e0 + cnt),
+                    cnt,
+                    inter,
+                    h,
+                )?;
+
+                let elems_dn = cnt * h * inter;
+                let mut dev_dn_v = dev_dn.slice_mut(..elems_dn);
+                self.stream
+                    .memcpy_htod(&host_d[..elems_dn], &mut dev_dn_v)?;
+                ops.quantize_nvfp4_experts(
+                    self.stream,
+                    &dev_dn_v,
+                    &mut down_w.slice_mut(e0 * dn_weight_stride..(e0 + cnt) * dn_weight_stride),
+                    &mut down_s.slice_mut(e0 * dn_scale_stride..(e0 + cnt) * dn_scale_stride),
+                    &mut down_s2.slice_mut(e0..e0 + cnt),
+                    cnt,
+                    h,
+                    inter,
+                )?;
+            }
+            self.stream.synchronize()?;
+
+            Qwen4MtpRoutedExperts::Nvfp4 {
+                gate_w,
+                gate_s,
+                gate_s2,
+                up_w,
+                up_s,
+                up_s2,
+                down_w,
+                down_s,
+                down_s2,
             }
         } else {
             bail!("unrecognized MTP routed MoE expert format under {prefix}.experts");

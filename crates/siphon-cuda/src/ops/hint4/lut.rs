@@ -903,6 +903,68 @@ pub fn dequant_hint8_to_bf16(w_i8: &[u8], scales_bm: &[f32], rows: usize, k: usi
     out
 }
 
+/// Dequantizes a HINT8 (`I8-H256-B256F`) weight slice with **row-major** `[rows, k / 256]` scales
+/// (used by 3D stacked `mtp.layers.0.mlp.experts.{gate_up_proj,down_proj}`) directly into `dst`.
+pub fn dequant_hint8_rowmajor_to_bf16_into(
+    w_i8: &[u8],
+    scales_rm: &[f32],
+    rows: usize,
+    k: usize,
+    dst: &mut [bf16],
+) {
+    debug_assert_eq!(w_i8.len(), rows * k);
+    debug_assert_eq!(dst.len(), rows * k);
+    debug_assert!(k.is_multiple_of(H256_BLOCK));
+    let blocks_k = k / H256_BLOCK;
+    debug_assert_eq!(scales_rm.len(), rows * blocks_k);
+
+    let n_threads = if rows >= 32 {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(rows)
+    } else {
+        1
+    };
+    let rows_per_thread = rows.div_ceil(n_threads);
+    std::thread::scope(|scope| {
+        for (t, dst_band) in dst.chunks_mut(rows_per_thread * k).enumerate() {
+            let r_start = t * rows_per_thread;
+            let band_rows = dst_band.len() / k;
+            scope.spawn(move || {
+                let mut buf = [0.0f32; H256_BLOCK];
+                for local_r in 0..band_rows {
+                    let row = r_start + local_r;
+                    let src_row = &w_i8[row * k..(row + 1) * k];
+                    let dst_row = &mut dst_band[local_r * k..(local_r + 1) * k];
+                    let row_scales = &scales_rm[row * blocks_k..(row + 1) * blocks_k];
+                    for (blk, &scale) in row_scales.iter().enumerate() {
+                        let base = blk * H256_BLOCK;
+                        for i in 0..H256_BLOCK {
+                            buf[i] = f32::from(src_row[base + i].cast_signed()) * scale;
+                        }
+                        let mut len = 1;
+                        while len < H256_BLOCK {
+                            for i in (0..H256_BLOCK).step_by(len * 2) {
+                                for j in 0..len {
+                                    let a = buf[i + j];
+                                    let b = buf[i + j + len];
+                                    buf[i + j] = a + b;
+                                    buf[i + j + len] = a - b;
+                                }
+                            }
+                            len *= 2;
+                        }
+                        for i in 0..H256_BLOCK {
+                            dst_row[base + i] =
+                                bf16::from_f32(buf[i] * 0.0625 * h256_sign(base + i));
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 /// Repacks contiguous HINT4 4-bit weight codes (`[total_rows, k / 2]`) into the unified `m16n8k32`
 /// paired-word layout shared by prefill Tensor Core MMA and `B = 1` decode GEMV.
 ///

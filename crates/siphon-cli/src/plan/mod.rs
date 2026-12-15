@@ -339,38 +339,59 @@ fn estimate_qwen4_gpu_weight_bytes(
             && layer_idx >= first_offload_layer
             && !name.ends_with(".weight_scale_2")
             && !name.ends_with(".weight_scale_inv")
+            && !name.ends_with(".scales")
         {
             continue;
         }
+        // HINT8 (`I8-H256-B256F`) dense trunk / MTP scales are consumed during load-time BF16 dequant.
+        if name.ends_with(".scales") && !name.contains(".mlp.experts.") {
+            continue;
+        }
         let raw = tensor.byte_len();
-        let is_bf16 = tensor.dtype.bitsize() == 16;
-        let scaled = if is_bf16 && name.ends_with("lm_head.weight") {
-            match lm_head {
-                siphon::LmHeadFormat::Nvfp4 => raw.saturating_mul(9) / 32,
-                siphon::LmHeadFormat::Fp8 => raw / 2,
-                siphon::LmHeadFormat::Bf16 => raw,
-            }
-        } else if is_bf16
-            && tensor.shape.len() == 2
-            && tensor.shape[0] >= 256
-            && tensor.shape[1] >= 256
-            && !name.ends_with(".mlp.gate.weight")
-            && !name.contains("shared_expert_gate")
-            && !name.contains("block_inject")
-            && !name.contains("in_proj_a")
-            && !name.contains("in_proj_b")
-        {
-            let is_hc_or_mtp = name.contains("input_mix_") || name.starts_with("mtp.");
-            if use_nvfp4_all || (use_nvfp4 && !is_hc_or_mtp) {
-                raw.saturating_mul(9) / 32
-            } else if use_fp8 || use_nvfp4 {
-                raw / 2
+        let is_hint8_weight = tensor.dtype.bitsize() == 8
+            && name.ends_with(".weight")
+            && checkpoint
+                .get(&format!("{}.scales", &name[..name.len() - 7]))
+                .is_some();
+        let is_hint8_dense = is_hint8_weight && !name.contains(".mlp.experts.");
+        let is_bf16_like = tensor.dtype.bitsize() == 16 || is_hint8_dense;
+        let bf16_bytes = if is_hint8_dense { raw * 2 } else { raw };
+        let scaled =
+            if name.starts_with("mtp.") && name.contains(".mlp.experts.") && is_hint8_weight {
+                // HINT8 MTP experts stream-quantize to NVFP4 (~9/16 of I8 weight bytes) on load.
+                raw.saturating_mul(9) / 16
+            } else if name.starts_with("mtp.")
+                && name.contains(".mlp.experts.")
+                && name.ends_with(".scales")
+            {
+                0
+            } else if is_bf16_like && name.ends_with("lm_head.weight") {
+                match lm_head {
+                    siphon::LmHeadFormat::Nvfp4 => bf16_bytes.saturating_mul(9) / 32,
+                    siphon::LmHeadFormat::Fp8 => bf16_bytes / 2,
+                    siphon::LmHeadFormat::Bf16 => bf16_bytes,
+                }
+            } else if is_bf16_like
+                && tensor.shape.len() == 2
+                && tensor.shape[0] >= 256
+                && tensor.shape[1] >= 256
+                && !name.ends_with(".mlp.gate.weight")
+                && !name.contains("shared_expert_gate")
+                && !name.contains("block_inject")
+                && !name.contains("in_proj_a")
+                && !name.contains("in_proj_b")
+            {
+                let is_hc_or_mtp = name.contains("input_mix_") || name.starts_with("mtp.");
+                if use_nvfp4_all || (use_nvfp4 && !is_hc_or_mtp) {
+                    bf16_bytes.saturating_mul(9) / 32
+                } else if use_fp8 || use_nvfp4 {
+                    bf16_bytes / 2
+                } else {
+                    bf16_bytes
+                }
             } else {
                 raw
-            }
-        } else {
-            raw
-        };
+            };
         total = total.saturating_add(scaled);
     }
     total
