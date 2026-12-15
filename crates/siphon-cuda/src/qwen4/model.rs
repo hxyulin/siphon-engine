@@ -10566,7 +10566,11 @@ impl Qwen4Model {
                     shared_forked = true;
                     fused_shared_swiglu = true;
 
-                    if !use_nvfp4_dedup && cfg.num_experts == 256 && cfg.num_experts_per_tok <= 16 {
+                    if !use_nvfp4_dedup
+                        && rows <= 8
+                        && cfg.num_experts == 256
+                        && cfg.num_experts_per_tok <= 16
+                    {
                         self.ops.moe_router_gemv_top8_bf16(
                             &self.stream,
                             &moe.gate,
@@ -10672,7 +10676,11 @@ impl Qwen4Model {
                     shared_forked = true;
                     fused_shared_swiglu = true;
 
-                    if !use_nvfp4_dedup && cfg.num_experts == 256 && cfg.num_experts_per_tok <= 16 {
+                    if !use_nvfp4_dedup
+                        && rows <= 8
+                        && cfg.num_experts == 256
+                        && cfg.num_experts_per_tok <= 16
+                    {
                         self.ops.moe_router_gemv_top8_bf16(
                             &self.stream,
                             &moe.gate,
@@ -12206,7 +12214,11 @@ impl Qwen4Model {
                     shared_forked = true;
                     fused_shared_swiglu = true;
 
-                    if !use_nvfp4_dedup && cfg.num_experts == 256 && cfg.num_experts_per_tok <= 16 {
+                    if !use_nvfp4_dedup
+                        && rows <= 8
+                        && cfg.num_experts == 256
+                        && cfg.num_experts_per_tok <= 16
+                    {
                         self.ops.moe_router_gemv_top8_bf16(
                             &self.stream,
                             &moe.gate,
@@ -12312,7 +12324,11 @@ impl Qwen4Model {
                     shared_forked = true;
                     fused_shared_swiglu = true;
 
-                    if !use_nvfp4_dedup && cfg.num_experts == 256 && cfg.num_experts_per_tok <= 16 {
+                    if !use_nvfp4_dedup
+                        && rows <= 8
+                        && cfg.num_experts == 256
+                        && cfg.num_experts_per_tok <= 16
+                    {
                         self.ops.moe_router_gemv_top8_bf16(
                             &self.stream,
                             &moe.gate,
