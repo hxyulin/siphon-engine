@@ -4,7 +4,7 @@ The Inkling 2 Mini commands use `$MODEL_DIR` for a local checkpoint directory. [
 
 ## Linux with CUDA
 
-Use an NVIDIA driver compatible with CUDA 13.5. Source builds auto-detect the local GPU via `nvidia-smi` (`sm_120a` on RTX 50-series / RTX PRO Blackwell, `sm_89` on RTX 40-series, and portable clusters `SIPHON_CLUSTER16=0` on non-GB202 Blackwell cards such as RTX 5080 / 5070 Ti). Container and headless builds default to GB202 Blackwell (`sm_120a`, `SIPHON_CLUSTER16=1`); override with `SIPHON_CUDA_ARCH=sm_89` or `SIPHON_CLUSTER16=0` when cross-compiling.
+Use an NVIDIA driver compatible with CUDA 13.5. Source builds auto-detect the local GPU via `nvidia-smi` (`sm_120a` on RTX 50-series / RTX PRO Blackwell, `sm_89` on RTX 40-series, `sm_86` on RTX 30-series / Ampere, `sm_80` on A100, and portable clusters `SIPHON_CLUSTER16=0` on non-GB202 Blackwell cards such as RTX 5080 / 5070 Ti). Container and headless builds default to GB202 Blackwell (`sm_120a`, `SIPHON_CLUSTER16=1`); override with `SIPHON_CUDA_ARCH=sm_86|sm_80|sm_89` or `SIPHON_CLUSTER16=0` when cross-compiling.
 
 ### Prebuilt binaries (zero CUDA Toolkit needed)
 
@@ -48,7 +48,7 @@ target/iterate/bench "$MODEL_DIR" --contexts 0 --steps 20
 
 Cargo reuses Rust code across edits in this profile. The CUDA build reuses cubins per translation unit. A CUDA source edit rebuilds its own cubin, and a header edit rebuilds the cubins that include it. Use the release profile for final performance measurements.
 
-When cross-compiling without the target GPU attached, set `SIPHON_CUDA_ARCH=sm_89` for Ada (RTX 40-series) or `SIPHON_CLUSTER16=0` for non-GB202 Blackwell (RTX 5080 / 5070 Ti / 5070). See the [hardware recipes](recipes.md) for launch options and [the engine notes](engine.md#rtx-4090-sm_89) for kernel differences.
+When cross-compiling without the target GPU attached, set `SIPHON_CUDA_ARCH=sm_86` for Ampere (RTX 3090 / 30-series), `SIPHON_CUDA_ARCH=sm_80` for A100, `SIPHON_CUDA_ARCH=sm_89` for Ada (RTX 40-series), or `SIPHON_CLUSTER16=0` for non-GB202 Blackwell (RTX 5080 / 5070 Ti / 5070). See the [hardware recipes](recipes.md) for launch options and [the engine notes](engine.md#rtx-4090-sm_89) for kernel differences.
 
 ### Qwen4 on Linux
 

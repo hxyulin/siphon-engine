@@ -1,8 +1,19 @@
 # CUDA performance
 
-## Qwen4-35B-A3B NVFP4
+## Qwen4-35B-A3B (`NVFP4` & `HINT4XL`)
 
-Engine benchmarks (`siphon bench`) on one RTX 5090 with 32 GiB of VRAM and 128 GB of system RAM using `--weights nvfp4 --kv fp8 --gdn-state fp16 --lm-head nvfp4` unless noted. Throughput is decode tokens per second except in the prefill rows.
+Cross-GPU 100%-resident `siphon bench` summary (`kv=fp8`, `gdn-state=fp16`, zero expert offload):
+
+| GPU & Arch | Checkpoint / Config | Pool VRAM | 4K Prefill | Plain Decode (`B=1`) | Adaptive MTP |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **RTX 5090** (`sm_120a`, 32 GB) | `NVFP4` TMA (`nvfp4` head) | 18.29 GiB | 46,335 tok/s | **505.4 tok/s** (1.98 ms) | **929–2,828 tok/s** |
+| **RTX 5090** (`sm_120a`, 32 GB) | `HINT4XL` (`dp4a`) | 19.53 GiB | 39,583 tok/s | 395.9 tok/s (2.53 ms) | — |
+| **RTX 4090** (`sm_89`, 24 GB) | `NVFP4` (`fp8` dense) | 19.07 GiB | 22,297 tok/s *(16K)* | 227.6 tok/s (4.39 ms) | ~350–450 tok/s |
+| **RTX 4090** (`sm_89`, 24 GB) | `HINT4XL` (`dp4a`) | 19.53 GiB | 22,373 tok/s | **228.7 tok/s** (4.37 ms) | **524.2 tok/s** |
+| **RTX 3090** (`sm_86`, 24 GB) | `NVFP4-all` (`nvfp4` head) | 19.14 GiB | 6,857 tok/s *(nvfp4)* | **223.6 tok/s** (4.47 ms) | **393.4 tok/s** |
+| **RTX 3090** (`sm_86`, 24 GB) | `HINT4XL` (`dp4a` + INT8 TC) | 20.10 GiB | **9,370 tok/s** | 175.8 tok/s (5.69 ms) | 345.7 tok/s |
+
+Full RTX 5090 engine benchmarks (`siphon bench`, 32 GiB VRAM, 128 GB RAM, `--weights nvfp4 --kv fp8 --gdn-state fp16 --lm-head nvfp4` unless noted):
 
 | Workload | Result |
 | --- | ---: |
