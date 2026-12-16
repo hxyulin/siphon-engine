@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaStream, CudaView, LaunchConfig, sys::CUfunction_attribute,
+    CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, LaunchConfig,
+    sys::CUfunction_attribute,
 };
 use half::{bf16, f16};
 
@@ -138,17 +139,27 @@ pub struct Hint4 {
     hint4xl_gu_grouped: CudaFunction,
     hint4l_dn_grouped: CudaFunction,
     hint4xl_dn_grouped: CudaFunction,
+    /// Resident 256-row (`4096 B`) `HINT4XL` LUT uploaded once for Laminar `stdlib_hint4xl_*` kernels.
+    lut_xl: CudaSlice<i8>,
 }
 
 impl Hint4 {
-    /// Loads the embedded HINT4 cubin on `ctx`.
+    /// Loads the embedded HINT4 and Laminar HINT4XL cubins on `ctx`.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         Self::load_with(ctx, &Cubins::default())
     }
 
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let module = cubins.load(ctx, "hint4", cubin!("hint4"))?;
+        let laminar_module = cubins.load(ctx, "laminar_hint4xl", cubin!("laminar_hint4xl"))?;
+        let init_stream = ctx.default_stream();
+        let lut_host: Vec<i8> = lut::LUT_G16_M8.iter().flatten().copied().collect();
+        let lut_xl = init_stream
+            .clone_htod(&lut_host)
+            .context("uploading HINT4XL 256-row LUT for Laminar kernels")?;
+        init_stream.synchronize()?;
         let f = |name: &str| cubins.load_function(ctx, &module, name);
+        let f_lam = |name: &str| cubins.load_function(ctx, &laminar_module, name);
         let load_smem = |name: &str, shared: u32| -> anyhow::Result<CudaFunction> {
             let func = f(name)?;
             cubins.set_default_dynamic_smem(name, &func, usize::try_from(shared)?)?;
@@ -188,11 +199,11 @@ impl Hint4 {
                 PREFILL_64X128_SMEM_XL,
             )?,
             hint4l_gu_decode_dp4a: f("hint4l_moe_gate_up_swiglu_decode_dp4a")?,
-            hint4xl_gu_decode_dp4a: f("hint4xl_moe_gate_up_swiglu_decode_dp4a")?,
+            hint4xl_gu_decode_dp4a: f_lam("stdlib_hint4xl_gate_up_dp4a")?,
             hint4l_gu_decode_w4a16: f("hint4l_moe_gate_up_swiglu_decode_w4a16")?,
             hint4xl_gu_decode_w4a16: f("hint4xl_moe_gate_up_swiglu_decode_w4a16")?,
             hint4l_dn_decode_dp4a: f("hint4l_moe_down_combine_decode_dp4a")?,
-            hint4xl_dn_decode_dp4a: f("hint4xl_moe_down_combine_decode_dp4a")?,
+            hint4xl_dn_decode_dp4a: f_lam("stdlib_hint4xl_down_combine_dp4a")?,
             hint4l_dn_decode_w4a16: f("hint4l_moe_down_combine_decode_w4a16")?,
             hint4xl_dn_decode_w4a16: f("hint4xl_moe_down_combine_decode_w4a16")?,
             hint4l_gu_grouped: load_smem("hint4l_moe_gate_up_swiglu_grouped", GROUPED_GU_SMEM_L)?,
@@ -202,6 +213,7 @@ impl Hint4 {
             )?,
             hint4l_dn_grouped: load_smem("hint4l_moe_down_grouped", GROUPED_DN_SMEM_L)?,
             hint4xl_dn_grouped: load_smem("hint4xl_moe_down_grouped", GROUPED_DN_SMEM_XL)?,
+            lut_xl,
         })
     }
 
@@ -686,15 +698,32 @@ impl Hint4 {
             shared_mem_bytes: smem,
         };
         let mut args = KernelArgs::default();
-        args.ptr(&x_bf16, stream)
-            .ptr(&topk_ids, stream)
-            .ptr(&w_gu, stream)
-            .ptr(&sel_gu, stream)
-            .ptr(&sc_gu, stream)
-            .ptr_mut(&mut mid, stream)
-            .i32(i32::try_from(inter)?);
-        // SAFETY: arguments match `hint4{l,xl}_moe_gate_up_swiglu_decode_{dp4a,w4a16}`, all
-        // buffer lengths were verified above, and `topk_ids` indices lie in `0..experts`.
+        if matches!(
+            (variant, mode),
+            (Hint4Variant::Hint4XL, Hint4DecodeMode::Dp4a)
+        ) {
+            let lut_xl = self.lut_xl.as_view();
+            args.ptr(&x_bf16, stream)
+                .ptr(&topk_ids, stream)
+                .ptr(&w_gu, stream)
+                .ptr(&sel_gu, stream)
+                .ptr(&sc_gu, stream)
+                .ptr(&lut_xl, stream)
+                .ptr_mut(&mut mid, stream)
+                .i32(i32::try_from(inter)?)
+                .i32(i32::try_from(DECODE_GATE_UP_K)?);
+        } else {
+            args.ptr(&x_bf16, stream)
+                .ptr(&topk_ids, stream)
+                .ptr(&w_gu, stream)
+                .ptr(&sel_gu, stream)
+                .ptr(&sc_gu, stream)
+                .ptr_mut(&mut mid, stream)
+                .i32(i32::try_from(inter)?);
+        }
+        // SAFETY: arguments match `stdlib_hint4xl_gate_up_dp4a` (Laminar) or
+        // `hint4{l,xl}_moe_gate_up_swiglu_decode_{dp4a,w4a16}`, all buffer lengths were verified
+        // above, and `topk_ids` indices lie in `0..experts`.
         unsafe { args.launch(stream, func, cfg) }
     }
 
@@ -791,19 +820,40 @@ impl Hint4 {
             shared_mem_bytes: smem,
         };
         let mut args = KernelArgs::default();
-        args.ptr(&mid_bf16, stream)
-            .ptr(&topk_ids, stream)
-            .ptr(&topk_weights, stream)
-            .ptr(&w_dn, stream)
-            .ptr(&sel_dn, stream)
-            .ptr(&sc_dn, stream)
-            .opt(shared_out, stream)
-            .opt(shared_gate, stream)
-            .ptr_mut(&mut out, stream)
-            .i32(i32::try_from(hidden)?)
-            .i32(i32::try_from(top_k)?);
-        // SAFETY: arguments match `hint4{l,xl}_moe_down_combine_decode_{dp4a,w4a16}`, all buffer
-        // bounds were verified above, and `topk_ids` indices lie in `0..experts`.
+        if matches!(
+            (variant, mode),
+            (Hint4Variant::Hint4XL, Hint4DecodeMode::Dp4a)
+        ) {
+            let lut_xl = self.lut_xl.as_view();
+            args.ptr(&mid_bf16, stream)
+                .ptr(&topk_ids, stream)
+                .ptr(&topk_weights, stream)
+                .ptr(&w_dn, stream)
+                .ptr(&sel_dn, stream)
+                .ptr(&sc_dn, stream)
+                .ptr(&lut_xl, stream)
+                .opt(shared_out, stream)
+                .opt(shared_gate, stream)
+                .ptr_mut(&mut out, stream)
+                .i32(i32::try_from(hidden)?)
+                .i32(i32::try_from(top_k)?)
+                .i32(i32::try_from(DECODE_DOWN_K)?);
+        } else {
+            args.ptr(&mid_bf16, stream)
+                .ptr(&topk_ids, stream)
+                .ptr(&topk_weights, stream)
+                .ptr(&w_dn, stream)
+                .ptr(&sel_dn, stream)
+                .ptr(&sc_dn, stream)
+                .opt(shared_out, stream)
+                .opt(shared_gate, stream)
+                .ptr_mut(&mut out, stream)
+                .i32(i32::try_from(hidden)?)
+                .i32(i32::try_from(top_k)?);
+        }
+        // SAFETY: arguments match `stdlib_hint4xl_down_combine_dp4a` (Laminar) or
+        // `hint4{l,xl}_moe_down_combine_decode_{dp4a,w4a16}`, all buffer bounds were verified
+        // above, and `topk_ids` indices lie in `0..experts`.
         unsafe { args.launch(stream, func, cfg) }
     }
 

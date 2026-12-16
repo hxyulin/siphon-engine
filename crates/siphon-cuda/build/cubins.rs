@@ -1,5 +1,7 @@
 //! Incremental compilation of the CUDA translation units listed in the operator tree.
 
+#[path = "laminar.rs"]
+mod laminar;
 #[path = "nvcc.rs"]
 mod nvcc;
 
@@ -73,6 +75,19 @@ pub(super) fn build(arch: &str, cluster16: bool, fast_math: bool) -> String {
             },
         );
         assert!(previous.is_none(), "duplicate CUDA source stem: {entry}");
+    }
+    for (stem, source) in laminar::emit_bundles(&out_dir, arch) {
+        let cubin = out_dir.join(&stem).with_extension("cubin");
+        let previous = units.insert(
+            OsString::from(&stem),
+            Unit {
+                source,
+                deps: cubin.with_extension("d"),
+                stamp: cubin.with_extension("stamp"),
+                cubin,
+            },
+        );
+        assert!(previous.is_none(), "duplicate Laminar CUDA stem: {stem}");
     }
 
     if env::var_os("DOCS_RS").is_some() {

@@ -2013,13 +2013,8 @@ __global__ __launch_bounds__(256, 2) void hint4l_moe_gate_up_swiglu_decode_dp4a(
         X_bf16, topk_ids, W_gu, Sel_gu, Sc_gu, Mid, inter);
 }
 
-__global__ __launch_bounds__(256, 2) void hint4xl_moe_gate_up_swiglu_decode_dp4a(
-    const __nv_bfloat16* __restrict__ X_bf16, const int32_t* __restrict__ topk_ids,
-    const uint8_t* __restrict__ W_gu, const uint8_t* __restrict__ Sel_gu,
-    const float* __restrict__ Sc_gu, __nv_bfloat16* __restrict__ Mid, int inter) {
-    hint4_moe_gate_up_swiglu_decode_impl<true, false>(
-        X_bf16, topk_ids, W_gu, Sel_gu, Sc_gu, Mid, inter);
-}
+// `hint4xl_moe_gate_up_swiglu_decode_dp4a` is provided by Laminar (`laminar_hint4xl.cubin`:
+// `stdlib_hint4xl_gate_up_dp4a`).
 
 __global__ __launch_bounds__(256, 2) void hint4l_moe_gate_up_swiglu_decode_w4a16(
     const __nv_bfloat16* __restrict__ X_bf16, const int32_t* __restrict__ topk_ids,
@@ -2048,16 +2043,8 @@ __global__ __launch_bounds__(256, 2) void hint4l_moe_down_combine_decode_dp4a(
         top_k);
 }
 
-__global__ __launch_bounds__(256, 2) void hint4xl_moe_down_combine_decode_dp4a(
-    const __nv_bfloat16* __restrict__ Mid_bf16, const int32_t* __restrict__ topk_ids,
-    const float* __restrict__ topk_weights, const uint8_t* __restrict__ W_dn,
-    const uint8_t* __restrict__ Sel_dn, const float* __restrict__ Sc_dn,
-    const __nv_bfloat16* __restrict__ shared_out, const __nv_bfloat16* __restrict__ shared_gate,
-    __nv_bfloat16* __restrict__ Out, int H, int top_k) {
-    hint4_moe_down_combine_decode_impl<true, false>(
-        Mid_bf16, topk_ids, topk_weights, W_dn, Sel_dn, Sc_dn, shared_out, shared_gate, Out, H,
-        top_k);
-}
+// `hint4xl_moe_down_combine_decode_dp4a` is provided by Laminar (`laminar_hint4xl.cubin`:
+// `stdlib_hint4xl_down_combine_dp4a`).
 
 __global__ __launch_bounds__(256, 3) void hint4l_moe_down_combine_decode_w4a16(
     const __nv_bfloat16* __restrict__ Mid_bf16, const int32_t* __restrict__ topk_ids,

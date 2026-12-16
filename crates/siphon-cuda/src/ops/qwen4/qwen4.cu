@@ -862,6 +862,7 @@ extern "C" __global__ void qwen4_tiny_gemv_bf16_rows(const __nv_bfloat16* __rest
 
 // `out = bf16((x_f32 * rsqrt(mean(x_f32^2) + eps)) * (1.0f + w_f32))`
 // Grid: total_groups, Block: 256.
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_rms_norm_1p
 extern "C" __global__ void qwen4_rms_norm_1p(const __nv_bfloat16* __restrict__ x,
                                              const __nv_bfloat16* __restrict__ w,
                                              __nv_bfloat16* __restrict__ out, int total_groups,
@@ -955,6 +956,7 @@ extern "C" __global__ void qwen4_rms_norm_1p(const __nv_bfloat16* __restrict__ x
         out[base + d] = f32_to_bf16(v * inv_rms * scale);
     }
 }
+#endif  // !SIPHON_SM89 (qwen4_rms_norm_1p)
 
 // In-place `down = bf16(silu(down / hc_count))` and optional `inj_w = 2 * sigmoid(inj / hc_count)`.
 // Grid: ceil(rows * hc_lowrank / 256), Block: 256.
@@ -1930,6 +1932,7 @@ __device__ __forceinline__ void hc_up_mix_fp8_rows_impl(
 // Tensor-Core split-K HC down projection (`[256, 8192]` FP8) + optional BF16 `block_inject`
 // (`[4, 8192]`) for `rows` in `1..=8` (`rows`) or `9..=16` (`rows16`).
 // Grid: (16 + (inject_w ? 1 : 0), 8), Block: 128 (4 warps).
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_hc_down_splitk_fp8_rows_t8 (+5 more)
 extern "C" __global__ __launch_bounds__(128, 4) void qwen4_hc_down_splitk_fp8_rows_t8(
     const uint8_t* __restrict__ down_q, const __nv_bfloat16* __restrict__ inject_w,
     const __nv_bfloat16* hn, float* __restrict__ partials, int rows, int stride) {
@@ -2000,6 +2003,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_hc_up_mix_fp8_rows16(
     __nv_bfloat16* __restrict__ mixed, int rows) {
     hc_up_mix_fp8_rows16_split_impl(up_q, up_s, pre_down, hyper_normed, mixed, rows);
 }
+#endif  // !SIPHON_SM89 (qwen4_hc_down_splitk_fp8_rows_t8 (+5 more))
 
 // Fuses `sigmoid(up)` and mean across `hc_count` streams:
 // `mixed[r, d] = bf16(mean_{s=0..hc_count-1}(sigmoid(up[r, s, d]) * hyper_normed[r, s, d]))`.
@@ -2112,6 +2116,7 @@ extern "C" __global__ void qwen4_hc_mix_from_hyper(
 // Residual broadcast-inject in place:
 // `hyper[r, s, d] = bf16(hyper[r, s, d] + block_out[r, d] * inj_w[r, s])`.
 // Grid: (rows, ceil(hc_count * hidden / 256)), Block: 256.
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_hc_inject (+1 more)
 extern "C" __global__ void qwen4_hc_inject(__nv_bfloat16* __restrict__ hyper,
                                            const __nv_bfloat16* __restrict__ block_out,
                                            const float* __restrict__ inj_w, int rows, int hidden,
@@ -2275,6 +2280,7 @@ extern "C" __global__ void qwen4_hc_inject_rms_norm_1p(
         hyper_normed[h_base + d] = f32_to_bf16(v * inv_rms * (1.0f + bf16_to_f32(norm_w[w_base + d])));
     }
 }
+#endif  // !SIPHON_SM89 (qwen4_hc_inject (+1 more))
 
 // Prefill fused HC residual inject + RMSNorm-1p + per-32 MXFP8 quantization + optional 4-row
 // `block_inject` BF16 projection (`hidden == 2048`, `hc_count == 4`, `rows > 8`).
@@ -5055,6 +5061,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv(
 // (`[cap, num_kv_heads, 256]`) and BF16 group scales (`[cap, num_kv_heads, 8]`) to either GPU
 // VRAM or page-locked, device-mapped host RAM (`HostMapped`).
 // Grid: (rows, num_q_heads + num_kv_heads), Block: 256 (= head_dim = 8 warps of 32).
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_qsa_prep_kv_fp8
 extern "C" __global__ void qwen4_qsa_prep_kv_fp8(
     const __nv_bfloat16* q_proj_out, const __nv_bfloat16* k_proj_out,
     const __nv_bfloat16* v_proj_out, const __nv_bfloat16* __restrict__ q_norm_w,
@@ -5158,6 +5165,7 @@ extern "C" __global__ void qwen4_qsa_prep_kv_fp8(
         if (lane == 0) k_s_cache[scale_base + warp] = k_s_bf16;
     }
 }
+#endif  // !SIPHON_SM89 (qwen4_qsa_prep_kv_fp8)
 
 // Per-32-element group NVFP4 (E2M1) variant of `qwen4_qsa_prep_kv_fp8`: writes packed E2M1
 // bytes (`[cap, num_kv_heads, 128]`, half of FP8) and BF16 group scales (`[cap, num_kv_heads, 8]`)
@@ -6149,6 +6157,7 @@ __device__ __forceinline__ void qsa_indexer_update_k_body(
     }
 }
 
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_qsa_indexer_update_k (+1 more)
 extern "C" __global__ void qwen4_qsa_indexer_update_k(
     const __nv_bfloat16* idx_qk, const __nv_bfloat16* __restrict__ k_ln_w,
     __nv_bfloat16* idx_tail, __nv_bfloat16* __restrict__ k_comp_cache,
@@ -6168,6 +6177,7 @@ extern "C" __global__ void qwen4_qsa_indexer_update_k_fp8(
         idx_qk, k_ln_w, idx_tail, k_comp_cache, start_pos_ptr, rope_delta_ptr, rows, eps,
         rope_theta);
 }
+#endif  // !SIPHON_SM89 (qwen4_qsa_indexer_update_k (+1 more))
 
 // Parallel prefill QSA indexer key group compression (read-only on `idx_tail`):
 // computes all completed 4-token groups `g in [start_pos >> 2, (start_pos + rows) >> 2)` in
@@ -10384,6 +10394,7 @@ __device__ __forceinline__ void qsa_attention_host_gqa8_body(
 }  // namespace
 
 // Grid: (rows, num_kv_heads, 64), Block: 64 (2 warps).
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_qsa_attention_fp8_split_gqa8
 extern "C" __global__ __launch_bounds__(64, 8) void qwen4_qsa_attention_fp8_split_gqa8(
     const __nv_bfloat16* q, const uint8_t* k_q_buf,
     const __nv_bfloat16* k_s_buf, const uint8_t* v_q_buf,
@@ -10428,6 +10439,7 @@ extern "C" __global__ __launch_bounds__(64, 8) void qwen4_qsa_attention_fp8_spli
         kh, split, pos, sparse, tail_stage_base, num_q_heads, num_kv_heads, group_budget,
         leaf_self_idx, leaf_self_slot);
 }
+#endif  // !SIPHON_SM89 (qwen4_qsa_attention_fp8_split_gqa8)
 
 // Multi-slot batched variant of `qwen4_qsa_attention_fp8_split_gqa8` with adaptive `num_splits`
 // (64 for B<=8 -> 100% 0-ULP bit-exact with B=1; 16/8/4 for B=16/32/<64).
@@ -10648,6 +10660,7 @@ extern "C" __global__ __launch_bounds__(64, 6) void qwen4_qsa_attention_nvfp4_di
 // 8 CTAs/head (32 dims/CTA, 1 warp = 32 threads, zero SMEM, zero __syncthreads()) -> 128 CTAs at
 // T=1 with 8-way pipelined loads for sparse mode (100% 0-ULP bit-exact ascending FMA order).
 // Grid: (rows, num_q_heads, 8), Block: 32.
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_qsa_attention_fp8_split_reduce
 extern "C" __global__ __launch_bounds__(32, 16) void qwen4_qsa_attention_fp8_split_reduce(
     const float* part_m, const float* part_l,
     const float* part_o, const __nv_bfloat16* gate,
@@ -10748,6 +10761,7 @@ extern "C" __global__ __launch_bounds__(32, 16) void qwen4_qsa_attention_fp8_spl
     const float out_val = (o_all * inv_l) * sigmoidf_fast(bf16_to_f32(gate[q_off]));
     attn_out[q_off] = f32_to_bf16(out_val);
 }
+#endif  // !SIPHON_SM89 (qwen4_qsa_attention_fp8_split_reduce)
 
 // Adaptive-split (`num_splits <= 32`) variant of `qwen4_qsa_attention_fp8_split_reduce`
 // for batched decode (`B >= 16`), cutting `part_o` DRAM reads 4x-32x.
@@ -11288,6 +11302,7 @@ __device__ __forceinline__ void shared_gate_up_swiglu_fp8_rows_impl(
 
 }  // namespace
 
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_small_bf16_k2048_rows (+2 more)
 extern "C" __global__ void qwen4_small_bf16_k2048_rows(
     const __nv_bfloat16* __restrict__ w0, const __nv_bfloat16* __restrict__ w1,
     const __nv_bfloat16* x, __nv_bfloat16* __restrict__ out0, __nv_bfloat16* __restrict__ out1,
@@ -11308,6 +11323,7 @@ extern "C" __global__ void qwen4_small_bf16_k2048_rows16(
     int rows, int n0, int n1) {
     small_bf16_k2048_rows_impl<8, 2>(w0, w1, x, out0, out1, rows, n0, n1);
 }
+#endif  // !SIPHON_SM89 (qwen4_small_bf16_k2048_rows (+2 more))
 
 // Fast 1-CTA-per-row BF16 dot product (`N = 1, K = 2048`) for batched `shared_expert_gate`
 // (`rows > 8`): launches `rows` CTAs instead of `ceil(rows / 16)` (e.g. 128 CTAs vs 8 at B=128)
@@ -11465,6 +11481,7 @@ extern "C" __global__ void qwen4_moe_router_gemv_top8_bf16(
 // RTX 5090 (vs 33 CTAs in `qwen4_moe_router_gemv_top8_bf16`) and preloads all 1.05 MB of BF16
 // weights before `pdl_wait()` using non-`.nc` evict-first loads.
 // Grid: (257, 1, 1), Block: 128 (4 warps).
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_moe_router_gemv_top8_bf16_1row
 extern "C" __global__ __launch_bounds__(128, 8) void qwen4_moe_router_gemv_top8_bf16_1row(
     const __nv_bfloat16* __restrict__ w0, const __nv_bfloat16* __restrict__ w1,
     const __nv_bfloat16* x, __nv_bfloat16* router_logits, __nv_bfloat16* __restrict__ shared_gate,
@@ -11592,6 +11609,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void qwen4_moe_router_gemv_top8_
         topk_weights[lane] = bf16_to_f32(f32_to_bf16(my_w * inv));
     }
 }
+#endif  // !SIPHON_SM89 (qwen4_moe_router_gemv_top8_bf16_1row)
 
 // 512-byte coalesced `cp.async` + `128-bit` `LDS.128`/`LDG.128` Tensor Core (`mma.sync.m16n8k16`,
 // `A = W [4, 16]`, `B = x [1..16, 16]^T`) PDL fused shared-expert `gate_proj` + `up_proj` + SwiGLU.
@@ -12603,6 +12621,7 @@ extern "C" __global__ void qwen4_linear_fp8_k512_warp_rows16(
     linear_fp8_mma_rows16_split_impl<512, 2, 1>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
 }
 
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_linear_fp8_k2048_warp_rows
 extern "C" __global__ void qwen4_linear_fp8_k2048_warp_rows(
     const uint8_t* __restrict__ w0, const float* __restrict__ s0, __nv_bfloat16* __restrict__ o0, int n0,
     const uint8_t* __restrict__ w1, const float* __restrict__ s1, __nv_bfloat16* __restrict__ o1, int n1,
@@ -12611,6 +12630,7 @@ extern "C" __global__ void qwen4_linear_fp8_k2048_warp_rows(
     const __nv_bfloat16* x, int rows) {
     linear_fp8_mma_rows_impl<2048, 2, 3, 16, 1>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
 }
+#endif  // !SIPHON_SM89 (qwen4_linear_fp8_k2048_warp_rows)
 
 extern "C" __global__ void qwen4_linear_fp8_k2048_warp_rows_b8(
     const uint8_t* __restrict__ w0, const float* __restrict__ s0, __nv_bfloat16* __restrict__ o0, int n0,
@@ -12668,6 +12688,7 @@ extern "C" __global__ void qwen4_linear_fp8_k4096_warp_rows16(
 //   `dedup_meta[12*u + 4..11] = packed_slots[0..7]` (8 rows/word, 4 bits/row)
 //   `dedup_count[0] = U`.
 // Grid: 1, Block: clamp(rows, 8, 32) * 32 (1 warp/row up to 32 warps; loops for rows 33..64).
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_moe_router_dedup_256
 extern "C" __global__ void qwen4_moe_router_dedup_256(
     const __nv_bfloat16* logits, int32_t* __restrict__ topk_ids,
     float* __restrict__ topk_weights, uint32_t* __restrict__ dedup_meta,
@@ -12832,6 +12853,7 @@ extern "C" __global__ void qwen4_moe_router_dedup_256(
         dst4[2] = make_uint4(s_slots[4][tid], s_slots[5][tid], s_slots[6][tid], s_slots[7][tid]);
     }
 }
+#endif  // !SIPHON_SM89 (qwen4_moe_router_dedup_256)
 
 // Shared expert SwiGLU: `out[i] = bf16(silu(gate[i]) * up[i])`.
 // Grid: ceil((total / 8) / 256) when aligned, else ceil(total / 256), Block: 256.
@@ -13040,6 +13062,7 @@ __device__ __forceinline__ void experts_down_combine_nvfp4_body(
 // Triggers PDL right after `pdl_wait()` (when `topk_ids` from `moe_router` is visible) so
 // `qwen4_experts_down_combine_nvfp4_decode` can immediately overlap its 4.72 MB `down_w` preload.
 // Grid: (top_k * ceil(inter / 4), 1, 1) = (1024, 1, 1), Block: 128 (4 warps, 1 row/warp).
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_experts_gate_up_nvfp4_decode (+1 more)
 extern "C" __global__ void __launch_bounds__(128, 6) qwen4_experts_gate_up_nvfp4_decode(
     const __nv_bfloat16* x, const int32_t* topk_ids,
     const uint8_t* __restrict__ gate_w, const uint8_t* __restrict__ gate_s,
@@ -13154,7 +13177,6 @@ extern "C" __global__ void __launch_bounds__(128, 4) qwen4_experts_down_combine_
 
     if (top_k == 8 && inter == 512) {
         const uint64_t pol = siphon_ptx::evict_first_policy();
-#if !SIPHON_SM89
         const int dc = min(d, hidden - 1);
         float tw_r[8];
         uint2 dw_r[8];
@@ -13197,52 +13219,6 @@ extern "C" __global__ void __launch_bounds__(128, 4) qwen4_experts_down_combine_
             out[d] = f32_to_bf16(fmaf(sg, sh, total));
         }
         return;
-#else
-        // Ada (sm_89) has no PDL: avoid holding all 8 experts' weights simultaneously (which blows
-        // to 208 regs / 2 CTAs/SM); instead software-pipeline 2 experts at a time (~64 regs, 8 CTAs/SM).
-        if (d >= hidden) return;
-        float total = 0.0f;
-        int e_cur = topk_ids[0];
-        float tw_cur = topk_weights[0];
-        uint64_t row_cur =
-            static_cast<uint64_t>(e_cur) * static_cast<uint64_t>(hidden) + static_cast<uint64_t>(d);
-        uint2 dw_cur = load_weight_u2_evict(
-            reinterpret_cast<const uint2*>(down_w + row_cur * 256ull) + lane, pol);
-        uint8_t ds_cur = down_s[row_cur * 32ull + static_cast<uint64_t>(lane)];
-        float s2_cur = down_s2[e_cur];
-#pragma unroll 1
-        for (int slot = 0; slot < 8; ++slot) {
-            uint2 dw_nxt = dw_cur;
-            uint8_t ds_nxt = ds_cur;
-            float s2_nxt = s2_cur;
-            float tw_nxt = tw_cur;
-            if (slot + 1 < 8) {
-                const int e_n = topk_ids[slot + 1];
-                tw_nxt = topk_weights[slot + 1];
-                const uint64_t row_n = static_cast<uint64_t>(e_n) * static_cast<uint64_t>(hidden) +
-                                       static_cast<uint64_t>(d);
-                dw_nxt = load_weight_u2_evict(
-                    reinterpret_cast<const uint2*>(down_w + row_n * 256ull) + lane, pol);
-                ds_nxt = down_s[row_n * 32ull + static_cast<uint64_t>(lane)];
-                s2_nxt = down_s2[e_n];
-            }
-            const uint32_t* mp = mid_u32 + slot * 256 + lane * 8;
-            const float dot = dot16_e2m1_bf16(mp, dw_cur.x, dw_cur.y);
-            const float acc = warp_sum(dot * e4m3_to_f32(ds_cur)) * s2_cur;
-            const float exp_bf = bf16_to_f32(f32_to_bf16(acc));
-            total = fmaf(exp_bf, tw_cur, total);
-            dw_cur = dw_nxt;
-            ds_cur = ds_nxt;
-            s2_cur = s2_nxt;
-            tw_cur = tw_nxt;
-        }
-        if (lane == 0) {
-            const float sg = sigmoidf_fast(bf16_to_f32(shared_gate[0]));
-            const float sh = bf16_to_f32(shared_out[d]);
-            out[d] = f32_to_bf16(fmaf(sg, sh, total));
-        }
-        return;
-#endif
     }
 
     pdl_wait();
@@ -13274,6 +13250,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) qwen4_experts_down_combine_
         out[d] = f32_to_bf16(fmaf(sg, sh, total));
     }
 }
+#endif  // !SIPHON_SM89 (qwen4_experts_gate_up_nvfp4_decode (+1 more))
 
 // Cacheable pinned host doorbell shared with `crates/siphon-cuda/src/ops/cpu_moe/cpu_moe_avx512.cpp`.
 struct alignas(64) Qwen4CpuMoeDoorbell {
@@ -13382,19 +13359,10 @@ extern "C" __global__ void qwen4_cpu_moe_wait_combine(
     }
 }
 
-#if SIPHON_SM89
-__device__ __forceinline__ float dot16_e2m1_bf16_dedup(const uint32_t* x_bf16x2, uint32_t w0,
-                                                       uint32_t w1) {
-    // Prevent nvcc LICM from hoisting decoded E2M1 floats out of the active-token loop on Ada.
-    asm volatile("" : "+r"(w0), "+r"(w1));
-    return dot16_e2m1_bf16(x_bf16x2, w0, w1);
-}
-#else
 __device__ __forceinline__ float dot16_e2m1_bf16_dedup(const uint32_t* x_bf16x2, uint32_t w0,
                                                        uint32_t w1) {
     return dot16_e2m1_bf16(x_bf16x2, w0, w1);
 }
-#endif
 
 __device__ __forceinline__ void decode_dedup_meta(const uint32_t* dedup_meta, int u, int tid,
                                                   int* s_active_r, int* s_active_pair, int& s_k_act,
@@ -13432,11 +13400,8 @@ __device__ __forceinline__ void decode_dedup_meta(const uint32_t* dedup_meta, in
 // Deduplicated multi-row (`rows = 2..64`, `hidden = 2048`, `inter = 512`, `top_k = 8`) NVFP4
 // routed expert gate + up + SwiGLU (SIMT path for `rows <= 8`, 100% bit-exact with `T=1` `decode`).
 // Grid: (inter / 8 = 64, max_unique <= 256), Block: 256 (8 warps).
-extern "C" __global__
-#if SIPHON_SM89
-    __launch_bounds__(256, 2)
-#endif
-    void qwen4_experts_gate_up_nvfp4_dedup(
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_experts_gate_up_nvfp4_dedup (+1 more)
+extern "C" __global__ void qwen4_experts_gate_up_nvfp4_dedup(
     const __nv_bfloat16* x, const uint32_t* dedup_meta,
     const int32_t* dedup_count, const uint8_t* __restrict__ gate_w,
     const uint8_t* __restrict__ gate_s, const float* __restrict__ gate_s2,
@@ -13447,11 +13412,7 @@ extern "C" __global__
     const int u = static_cast<int>(blockIdx.y);
     if (u >= dedup_count[0]) return;
 
-#if SIPHON_SM89
-    __shared__ __align__(16) uint32_t sx[1024];  // 4 KiB
-#else
     __shared__ __align__(16) uint32_t sx[2][1024];  // 8 KiB (2-token pairing on sm_120a)
-#endif
     __shared__ int s_active_r[64];
     __shared__ int s_active_pair[64];
     __shared__ int s_k_act;
@@ -13488,56 +13449,6 @@ extern "C" __global__
 
     const int g0 = lane * 2;
     const int g1 = (lane + 32) * 2;
-#if SIPHON_SM89
-    uint4* sx_v4 = reinterpret_cast<uint4*>(sx);
-
-#pragma unroll 1
-    for (int a = 0; a < k_act; ++a) {
-        const uint4* x_v4 =
-            reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(s_active_r[a]) * hidden);
-        sx_v4[tid] = x_v4[tid];
-        __syncthreads();
-
-        if (n < inter) {
-            float g_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[g0 * 8], gw0.x, gw0.y),
-                               e4m3_to_f32(gsc0 & 0xffu), 0.0f);
-            asm volatile("" : "+f"(g_acc));
-            g_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[(g0 + 1) * 8], gw0.z, gw0.w),
-                         e4m3_to_f32(gsc0 >> 8), g_acc);
-            asm volatile("" : "+f"(g_acc));
-            g_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[g1 * 8], gw1.x, gw1.y),
-                         e4m3_to_f32(gsc1 & 0xffu), g_acc);
-            asm volatile("" : "+f"(g_acc));
-            g_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[(g1 + 1) * 8], gw1.z, gw1.w),
-                         e4m3_to_f32(gsc1 >> 8), g_acc);
-            asm volatile("" : "+f"(g_acc));
-
-            float u_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[g0 * 8], uw0.x, uw0.y),
-                               e4m3_to_f32(usc0 & 0xffu), 0.0f);
-            asm volatile("" : "+f"(u_acc));
-            u_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[(g0 + 1) * 8], uw0.z, uw0.w),
-                         e4m3_to_f32(usc0 >> 8), u_acc);
-            asm volatile("" : "+f"(u_acc));
-            u_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[g1 * 8], uw1.x, uw1.y),
-                         e4m3_to_f32(usc1 & 0xffu), u_acc);
-            asm volatile("" : "+f"(u_acc));
-            u_acc = fmaf(dot16_e2m1_bf16_dedup(&sx[(g1 + 1) * 8], uw1.z, uw1.w),
-                         e4m3_to_f32(usc1 >> 8), u_acc);
-
-            g_acc = warp_sum(g_acc) * g_s2;
-            u_acc = warp_sum(u_acc) * u_s2;
-            if (lane == 0) {
-                const float g_bf = bf16_to_f32(f32_to_bf16(g_acc));
-                const float u_bf = bf16_to_f32(f32_to_bf16(u_acc));
-                mid[static_cast<uint64_t>(s_active_pair[a]) * inter + n] =
-                    f32_to_bf16(siluf(g_bf) * u_bf);
-            }
-        }
-        if (a + 1 < k_act) {
-            __syncthreads();
-        }
-    }
-#else
     uint4* sx0_v4 = reinterpret_cast<uint4*>(sx[0]);
     uint4* sx1_v4 = reinterpret_cast<uint4*>(sx[1]);
 
@@ -13642,7 +13553,6 @@ extern "C" __global__
             __syncthreads();
         }
     }
-#endif
 }
 
 // Deduplicated multi-row (`rows = 2..64`, `inter = 512`, `top_k = 8`) NVFP4 routed expert down
@@ -13760,6 +13670,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void qwen4_experts_down_nvfp4_de
         }
     }
 }
+#endif  // !SIPHON_SM89 (qwen4_experts_gate_up_nvfp4_dedup (+1 more))
 
 namespace {
 
@@ -14239,6 +14150,7 @@ __device__ __forceinline__ void experts_down_nvfp4_dedup_mma_impl(
 
 }  // namespace
 
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_experts_gate_up_nvfp4_dedup_mma16 (+5 more)
 extern "C" __global__ __launch_bounds__(128, 4) void qwen4_experts_gate_up_nvfp4_dedup_mma16(
     const __nv_bfloat16* x, const uint32_t* dedup_meta, const int32_t* dedup_count,
     const uint8_t* __restrict__ gate_w, const uint8_t* __restrict__ gate_s,
@@ -14295,6 +14207,7 @@ extern "C" __global__ __launch_bounds__(64, 6) void qwen4_experts_down_nvfp4_ded
     experts_down_nvfp4_dedup_mma_impl<64>(mid, dedup_meta, dedup_count, down_w, down_s, down_s2,
                                           down_part, inter, hidden);
 }
+#endif  // !SIPHON_SM89 (qwen4_experts_gate_up_nvfp4_dedup_mma16 (+5 more))
 
 // Deterministic slot-order (`0..7`) reduction of `down_part[rows, 8, hidden]` + fused
 // `+ sigmoid(shared_gate[r]) * shared_out[r, d]`. Vectorized `uint4` (8 dims/thread).
@@ -14743,6 +14656,7 @@ extern "C" __global__ void qwen4_quantize_nvfp4_rows_fp8(const uint8_t* __restri
 // two-range shortlist `[0..head_limit) U [tail_start..vocab)` for fast MTP drafting with zero
 // extra VRAM (e.g. top-64K BPE merges + Qwen 4 special tokens `[248000..248320)`).
 // Grid: ceil(head_limit / 16) + ceil((vocab - tail_start) / 16), Block: 256.
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_lm_head_nvfp4_argmax_1row
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_argmax_1row(
     const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
     const float* __restrict__ s2, const __nv_bfloat16* x, float* __restrict__ partial_vals,
@@ -14860,6 +14774,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_argmax_
         }
     }
 }
+#endif  // !SIPHON_SM89 (qwen4_lm_head_nvfp4_argmax_1row)
 
 // Fused PDL 1-row NVFP4 draft LM head (`K = 2048`) writing L2-resident compact BF16 logits
 // (`[tiles * 16]`) and per-16-row tile maxima (`partial_vals[tile]`) for single-CTA coupled
@@ -15978,6 +15893,7 @@ __device__ __forceinline__ void lm_head_nvfp4_argmax_rows_impl(
 
 }  // namespace
 
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_lm_head_nvfp4_argmax_rows (+3 more)
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_argmax_rows(
     const uint8_t* __restrict__ weight, const uint8_t* __restrict__ scales,
     const float* __restrict__ s2, const __nv_bfloat16* x, float* __restrict__ partial_vals,
@@ -16009,6 +15925,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_lm_head_nvfp4_argmax_
     lm_head_nvfp4_argmax_rows_impl<8, 2>(weight, scales, s2, x, partial_vals, partial_idxs, rows,
                                          vocab);
 }
+#endif  // !SIPHON_SM89 (qwen4_lm_head_nvfp4_argmax_rows (+3 more))
 
 // Multi-row NVFP4 LM head (`K = 2048`) emitting BF16 logits `[rows, vocab]` using Tensor Core
 // `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (3-stage `cp.async`, PDL, 0 spills),
@@ -16745,6 +16662,7 @@ extern "C" __global__ void qwen4_argmax_bf16_rows(const __nv_bfloat16* __restric
 
 // PDL reduction of `[rows, stride]` (val, idx) partials from `rows_*_argmax` into `out_ids[rows]`.
 // Grid: rows, Block: 256.
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_argmax_partials
 extern "C" __global__ void qwen4_argmax_partials(const float* vals,
                                                  const int* idxs,
                                                  uint32_t* __restrict__ out_ids, int rows,
@@ -16817,6 +16735,7 @@ extern "C" __global__ void qwen4_argmax_partials(const float* vals,
         if (lane == 0) out_ids[r] = static_cast<uint32_t>(bi);
     }
 }
+#endif  // !SIPHON_SM89 (qwen4_argmax_partials)
 
 // Read-only verify variant of PLE dilated causal conv1d: reads `conv_in` without mutating it
 // and writes each post-token state `r in 0..rows` to `conv_hist[r, 9, channels]`.
@@ -21636,6 +21555,7 @@ extern "C" __global__ __launch_bounds__(32, 8) void qwen4_linear_nvfp4_k256_rows
                                                  w2, s2, s2_2, o2, n2, w3, s3, s2_3, o3, n3, x, rows);
 }
 
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_linear_nvfp4_k512_rows (+5 more)
 extern "C" __global__ __launch_bounds__(64, 4) void qwen4_linear_nvfp4_k512_rows(
     const uint8_t* __restrict__ w0, const uint8_t* __restrict__ s0, const float* __restrict__ s2_0,
     __nv_bfloat16* __restrict__ o0, int n0,
@@ -21719,6 +21639,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_linear_nvfp4_k4096_ro
     linear_nvfp4_mma_rows16_split_impl<4096, 4, 2>(w0, s0, s2_0, o0, n0, w1, s1, s2_1, o1, n1,
                                                    w2, s2, s2_2, o2, n2, w3, s3, s2_3, o3, n3, x, rows);
 }
+#endif  // !SIPHON_SM89 (qwen4_linear_nvfp4_k512_rows (+5 more))
 
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_linear_nvfp4_k8192_rows16(
     const uint8_t* __restrict__ w0, const uint8_t* __restrict__ s0, const float* __restrict__ s2_0,
@@ -21734,6 +21655,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_linear_nvfp4_k8192_ro
                                                    w2, s2, s2_2, o2, n2, w3, s3, s2_3, o3, n3, x, rows);
 }
 
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_shared_gate_up_swiglu_nvfp4_rows (+1 more)
 extern "C" __global__ __launch_bounds__(128, 4) void qwen4_shared_gate_up_swiglu_nvfp4_rows(
     const uint8_t* __restrict__ gate_w, const uint8_t* __restrict__ gate_s,
     const float* __restrict__ gate_s2, const uint8_t* __restrict__ up_w,
@@ -21751,6 +21673,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void qwen4_shared_gate_up_swiglu
     shared_gate_up_swiglu_nvfp4_rows_impl<2>(gate_w, gate_s, gate_s2, up_w, up_s, up_s2, x, act_out,
                                              rows, inter);
 }
+#endif  // !SIPHON_SM89 (qwen4_shared_gate_up_swiglu_nvfp4_rows (+1 more))
 
 extern "C" __global__ __launch_bounds__(128, 4) void qwen4_hc_down_splitk_nvfp4_rows(
     const uint8_t* __restrict__ down_w, const uint8_t* __restrict__ down_s,
@@ -22991,6 +22914,7 @@ extern "C" __global__ void qwen4_gdn_recurrence_fp8(
     }
 }
 
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_gdn_recurrence_verify_record_fp8
 extern "C" __global__ void qwen4_gdn_recurrence_verify_record_fp8(
     const __nv_bfloat16* conv_qkv, const __nv_bfloat16* b_in,
     const __nv_bfloat16* a_in, const float* __restrict__ a_log,
@@ -23228,6 +23152,7 @@ extern "C" __global__ void qwen4_gdn_recurrence_verify_record_fp8(
         }
     }
 }
+#endif  // !SIPHON_SM89 (qwen4_gdn_recurrence_verify_record_fp8)
 
 extern "C" __global__ void qwen4_gdn_commit_replay_batch_fp8(
     const uint64_t* __restrict__ layer_ptrs, int slot, int conv_elems, int keep, int leaf_row,
@@ -23371,6 +23296,7 @@ extern "C" __global__ void qwen4_gdn_commit_replay_batch_fp8(
 // Batched decode (`B = 2..128`) GDN recurrence with dynamic per-v-column E4M3 FP8 state
 // (`uint32_t` `.cs` loads/stores = 2x less DRAM traffic than FP16 state).
 // Grid: (num_v_heads * 2, batch), Block: 128 (8 k-groups x 16 uint32 quads = 64 v-cols/CTA).
+#if !SIPHON_SM89  // Provided by Laminar (laminar_qwen4.cubin) on sm_89: qwen4_gdn_recurrence_batch_fp8 (+1 more)
 extern "C" __global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_batch_fp8(
     const __nv_bfloat16* conv_qkv, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias,
@@ -23867,6 +23793,7 @@ extern "C" __global__ void qwen4_gdn_fused_step_fp8(
                          pack_e4m3x2_f32(s_reg[j].x * inv0_out, s_reg[j].y * inv1_out));
     }
 }
+#endif  // !SIPHON_SM89 (qwen4_gdn_recurrence_batch_fp8 (+1 more))
 
 // ---------------------------------------------------------------------------
 // Batched speculative verification & multi-slot commit kernels (`B` streams x `w` rows).

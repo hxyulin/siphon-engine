@@ -582,6 +582,12 @@ impl Qwen4Ops {
             &experts_down_nvfp4_tc,
             GROUP_NVFP4_TC_SMEM,
         )?;
+        #[cfg(sm89)]
+        let laminar_module = cubins.load(ctx, "laminar_qwen4", cubin!("laminar_qwen4"))?;
+        #[cfg(sm89)]
+        let laminar =
+            laminar_bindings::Qwen4LaminarKernels::load_with(ctx, cubins, &laminar_module)?;
+        #[cfg(not(sm89))]
         let laminar = laminar_bindings::Qwen4LaminarKernels::load_with(ctx, cubins, &module)?;
         let gdn_chunk64_wy = get("qwen4_gdn_chunk64_wy")?;
         cubins.set_default_dynamic_smem("qwen4_gdn_chunk64_wy", &gdn_chunk64_wy, 50_176)?;

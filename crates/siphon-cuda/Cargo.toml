@@ -28,6 +28,7 @@ safetensors.workspace = true
 
 [build-dependencies]
 jobserver = "0.1"
+laminar-core.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]

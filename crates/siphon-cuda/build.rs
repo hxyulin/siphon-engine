@@ -76,6 +76,7 @@ fn resolve_target(target_cuda: bool) -> (String, bool, bool, bool, bool) {
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=build/cubins.rs");
+    println!("cargo::rerun-if-changed=build/laminar.rs");
     println!("cargo::rerun-if-changed=build/nvcc.rs");
     for var in [
         "SIPHON_CUDA_ARCH",
