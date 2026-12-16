@@ -84,7 +84,7 @@ __device__ __forceinline__ float2 e2m1x2_m112_sm89(uint32_t byte) {
 
 // Finite E4M3 scale byte to float(s) * 2^112 without F2F.F32.F16.
 __device__ __forceinline__ float e4m3_p112_sm89(uint32_t bits) {
-    const uint32_t h = uint32_t(__nv_cvt_fp8_to_halfraw(uint8_t(bits), __NV_E4M3).x);
+    const uint32_t h = uint32_t(siphon_quant::e4m3_to_f16_bits(uint8_t(bits)));
     const uint32_t mag = h & 0x7fffu;
     const uint32_t f = mag == 0u ? 0u : (((mag << 13) + (224u << 23)) | ((h & 0x8000u) << 16));
     return __uint_as_float(f);
@@ -106,7 +106,7 @@ __device__ __forceinline__ float2 e2m1x2(uint32_t bits) { return e2m1x2_to_float
 __device__ __forceinline__ float2 e4m3x2(uint32_t bits) { return e4m3x2_to_float2(bits); }
 
 __device__ __forceinline__ float e4m3(uint32_t bits) {
-    return __half2float(__half(__nv_cvt_fp8_to_halfraw(uint8_t(bits), __NV_E4M3)));
+    return siphon_quant::e4m3_to_f32(uint8_t(bits));
 }
 
 __device__ __forceinline__ float e8m0(uint32_t bits) { return e8m0_to_float(bits); }

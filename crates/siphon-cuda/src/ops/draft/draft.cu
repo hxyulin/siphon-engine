@@ -19,6 +19,7 @@
 #include <cstdint>
 
 #include "pdl.cuh"
+#include "quant_common.cuh"
 #include "race.cuh"
 
 namespace {
@@ -456,8 +457,7 @@ __device__ __forceinline__ void widen_e4m3x16_split(uint4 raw, __nv_bfloat16* ou
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const uint32_t two = (words[i / 2] >> (16 * (i % 2))) & 0xffffu;
-        const float2 f = __half22float2(
-            __half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(two), __NV_E4M3)));
+        const float2 f = siphon_quant::e4m3x2_to_float2(two);
         pairs[i] = (__float_as_uint(f.x) >> 16) | (__float_as_uint(f.y) & 0xffff0000u);
     }
     *reinterpret_cast<uint4*>(out_lo) = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
@@ -817,8 +817,7 @@ __device__ __forceinline__ void widen_e4m3x16(uint4 raw, __nv_bfloat16* out) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const uint32_t two = (words[i / 2] >> (16 * (i % 2))) & 0xffffu;
-        const float2 f = __half22float2(
-            __half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(two), __NV_E4M3)));
+        const float2 f = siphon_quant::e4m3x2_to_float2(two);
         // Every E4M3 value is a BF16 value, so the top halves are exact.
         pairs[i] = (__float_as_uint(f.x) >> 16) | (__float_as_uint(f.y) & 0xffff0000u);
     }
@@ -1998,8 +1997,7 @@ namespace {
 constexpr float kE4m3Max = 448.f;
 
 __device__ __forceinline__ float2 e4m3x2(uint32_t pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3);
-    return __half22float2(*reinterpret_cast<const __half2*>(&h));
+    return siphon_quant::e4m3x2_to_float2(pair);
 }
 
 // The 16 E4M3 values of a 16-byte vector, widened.

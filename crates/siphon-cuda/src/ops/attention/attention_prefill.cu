@@ -125,14 +125,7 @@ __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t select
 }
 
 __device__ __forceinline__ uint32_t f16x4_to_e4m3x4(uint32_t h0, uint32_t h1) {
-    uint32_t r;
-    asm("{\n.reg .b16 lo, hi;\n"
-        "cvt.rn.satfinite.e4m3x2.f16x2 lo, %1;\n"
-        "cvt.rn.satfinite.e4m3x2.f16x2 hi, %2;\n"
-        "mov.b32 %0, {lo, hi};\n}"
-        : "=r"(r)
-        : "r"(h0), "r"(h1));
-    return r;
+    return siphon_quant::pack_e4m3x4_f16x2(h0, h1);
 }
 
 // c += a b, block-scaled NVFP4 with F32 accumulators: lanes t = 0 and 1 of each
@@ -157,10 +150,7 @@ __device__ __forceinline__ void mma_fp4(float (&c)[4], const uint32_t (&a)[4], u
 // Ada 660 TF/s FP8 MMA with F16 accumulator (2x throughput of F32-acc mma_fp8).
 // d[0] holds (c[0], c[1]) as f16x2, d[1] holds (c[2], c[3]) as f16x2.
 __device__ __forceinline__ void mma_fp8_f16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
-        "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};"
-        : "+r"(d[0]), "+r"(d[1])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    siphon_quant::mma_fp8_m16n8k32_f16_acc(d[0], d[1], a, b0, b1);
 }
 
 // Fast Ada E2M1x8 * E4M3_scale -> E4M3x8 decode via a 1 KiB SMEM LUT (`uint2 lut[128]`
@@ -184,10 +174,7 @@ __device__ __forceinline__ void mma_fp8(float (&c)[4], const uint32_t (&a)[4], u
                                         uint32_t scale_a) {
 #if SIPHON_SM89
     (void)scale_a;
-    asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    siphon_quant::mma_fp8_m16n8k32_f32_acc(c, a, b0, b1);
 #else
     asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, {%10}, {%11, %11}, {%12}, {%11, %11};"

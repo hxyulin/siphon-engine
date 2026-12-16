@@ -49,12 +49,14 @@ fn resolve_target(target_cuda: bool) -> (String, bool, bool, bool, bool) {
         None
     };
     let arch = env::var("SIPHON_CUDA_ARCH").unwrap_or_else(|_| match detected.as_ref() {
+        Some((cc, _)) if cc == "8.0" => "sm_80".to_owned(),
+        Some((cc, _)) if cc == "8.6" => "sm_86".to_owned(),
         Some((cc, _)) if cc == "8.9" => "sm_89".to_owned(),
         Some((cc, _)) if cc == "12.0" => "sm_120a".to_owned(),
         Some((cc, _)) => format!("sm_{}", cc.replace('.', "")),
         None => "sm_120a".to_owned(),
     });
-    let cublas_fallback = !matches!(arch.as_str(), "sm_120a" | "sm_89");
+    let cublas_fallback = !matches!(arch.as_str(), "sm_120a" | "sm_89" | "sm_86" | "sm_80");
     let sm89 = arch != "sm_120a";
     let cluster16 = if sm89 {
         false

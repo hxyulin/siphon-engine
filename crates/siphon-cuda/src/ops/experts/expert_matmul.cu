@@ -978,16 +978,12 @@ __device__ __forceinline__ int q_offset(int row, int u) {
 #if SIPHON_SM89
 __device__ __forceinline__ void mma_fp8_fma_sm89(float (&c)[4], const uint32_t (&a)[4], uint32_t b0,
                                                  uint32_t b1, float s0, float s1) {
-    float d0, d1, d2, d3;
-    const float zero = 0.f;
-    asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
-        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(zero));
-    c[0] = __fmaf_rn(d0, s0, c[0]);
-    c[1] = __fmaf_rn(d1, s0, c[1]);
-    c[2] = __fmaf_rn(d2, s1, c[2]);
-    c[3] = __fmaf_rn(d3, s1, c[3]);
+    float d[4] = {0.f, 0.f, 0.f, 0.f};
+    siphon_quant::mma_fp8_m16n8k32_f32_acc(d, a, b0, b1);
+    c[0] = __fmaf_rn(d[0], s0, c[0]);
+    c[1] = __fmaf_rn(d[1], s0, c[1]);
+    c[2] = __fmaf_rn(d[2], s1, c[2]);
+    c[3] = __fmaf_rn(d[3], s1, c[3]);
 }
 
 __device__ __forceinline__ void mma_fp8_f16_fma_sm89(float (&c)[4], const uint32_t (&a)[4],
@@ -998,20 +994,13 @@ __device__ __forceinline__ void mma_fp8_f16_fma_sm89(float (&c)[4], const uint32
 __device__ __forceinline__ void mma_fp8_f16_init_sm89(uint32_t& h0, uint32_t& h1,
                                                       const uint32_t (&a)[4], uint32_t b0,
                                                       uint32_t b1) {
-    const uint32_t zero = 0u;
-    asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
-        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%8};"
-        : "=r"(h0), "=r"(h1)
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(zero));
+    siphon_quant::mma_fp8_m16n8k32_f16_init(h0, h1, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_fp8_f16_acc_sm89(uint32_t& h0, uint32_t& h1,
                                                      const uint32_t (&a)[4], uint32_t b0,
                                                      uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
-        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
-        : "+r"(h0), "+r"(h1)
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    siphon_quant::mma_fp8_m16n8k32_f16_acc(h0, h1, a, b0, b1);
 }
 #endif
 

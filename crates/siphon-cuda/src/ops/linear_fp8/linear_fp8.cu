@@ -111,9 +111,7 @@ __device__ __forceinline__ int x_slot(int u) { return u ^ ((u >> 3) & 1); }
 // Pinned E4M3x2 -> F16x2 conversion (volatile prevents ptxas from sinking it past pdl_wait
 // without adding a memory clobber).
 __device__ __forceinline__ uint32_t cvt_e4m3x2_h2_pin(uint32_t pair) {
-    uint32_t out;
-    asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(uint16_t(pair)));
-    return out;
+    return siphon_quant::cvt_e4m3x2_f16x2_pin(pair);
 }
 
 __device__ __forceinline__ float dot4_h2(uint32_t a_bits, uint32_t b_bits,
@@ -491,11 +489,7 @@ __device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4], uint3
         (void)b1;
         __trap();
     } else {
-        asm volatile(
-            "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        siphon_quant::mma_fp8_m16n8k32_f32_acc(c, a, b0, b1);
     }
 #else
     if constexpr (kBlockScaleB) {
@@ -528,22 +522,13 @@ constexpr float kSm89DenseMax = 1.125f;
 __device__ __forceinline__ void mma_fp8_f16_init(uint32_t& h0, uint32_t& h1,
                                                  const uint32_t (&a)[4], uint32_t b0,
                                                  uint32_t b1) {
-    const uint32_t zero = 0u;
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
-        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%8};"
-        : "=r"(h0), "=r"(h1)
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(zero));
+    siphon_quant::mma_fp8_m16n8k32_f16_init(h0, h1, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_fp8_f16_acc(uint32_t& h0, uint32_t& h1,
                                                 const uint32_t (&a)[4], uint32_t b0,
                                                 uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
-        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
-        : "+r"(h0), "+r"(h1)
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    siphon_quant::mma_fp8_m16n8k32_f16_acc(h0, h1, a, b0, b1);
 }
 #endif
 

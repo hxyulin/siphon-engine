@@ -67,7 +67,7 @@ __device__ __forceinline__ float siluf(float x) { return x * sigmoidf_fast(x); }
 __device__ __forceinline__ float softplusf(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
 __device__ __forceinline__ float e4m3_to_f32(uint8_t bits) {
-    return __half2float(__half(__nv_cvt_fp8_to_halfraw(bits, __NV_E4M3)));
+    return siphon_quant::e4m3_to_f32(bits);
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -543,22 +543,13 @@ __device__ __forceinline__ float dot16_e2m1_bf16(const uint32_t* x_bf16x2, const
 __device__ __forceinline__ void mma_fp8_f16_init_sm89(uint32_t& h0, uint32_t& h1,
                                                       const uint32_t (&a)[4], uint32_t b0,
                                                       uint32_t b1) {
-    const uint32_t zero = 0u;
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
-        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%8};"
-        : "=r"(h0), "=r"(h1)
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(zero));
+    siphon_quant::mma_fp8_m16n8k32_f16_init(h0, h1, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_fp8_f16_acc_sm89(uint32_t& h0, uint32_t& h1,
                                                      const uint32_t (&a)[4], uint32_t b0,
                                                      uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
-        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
-        : "+r"(h0), "+r"(h1)
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    siphon_quant::mma_fp8_m16n8k32_f16_acc(h0, h1, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_f16_m16n8k16_init_sm89(uint32_t& h0, uint32_t& h1, uint32_t a0,
@@ -583,9 +574,8 @@ __device__ __forceinline__ void mma_f16_m16n8k16_acc_sm89(uint32_t& h0, uint32_t
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_f16x2_scaled_sm89(uint32_t pair16, __half2 scale_h2) {
-    const __half2_raw raw =
-        __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(pair16), __NV_E4M3);
-    const __half2 prod = __hmul2(*reinterpret_cast<const __half2*>(&raw), scale_h2);
+    const uint32_t u = siphon_quant::e4m3x2_to_f16x2(pair16);
+    const __half2 prod = __hmul2(*reinterpret_cast<const __half2*>(&u), scale_h2);
     return *reinterpret_cast<const uint32_t*>(&prod);
 }
 

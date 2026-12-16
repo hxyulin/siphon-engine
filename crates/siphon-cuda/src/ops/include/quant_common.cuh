@@ -32,14 +32,198 @@ __device__ __forceinline__ uint32_t bf16x2_mul(uint32_t a, uint32_t b) {
 }
 
 // Two E4M3 values (low byte first) as F16x2 bits or float2, exactly.
+// On Ada+ (`sm_89+`): native `cvt.rn.f16x2.e4m3x2`.
+// On Ampere (`sm_80`/`sm_86`): 4-instruction branchless shift + `hmul2(256.0h)` that is
+// 0-ULP bit-exact across all 254 finite E4M3 values (normals, subnormals, and +/-0.0)
+// without `<cuda_fp8.h>`'s branchy software CFG.
 __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t bits) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(bits), __NV_E4M3);
     return uint32_t(h.x) | (uint32_t(h.y) << 16);
+#else
+    uint32_t p;
+    asm("prmt.b32 %0, %1, 0, 0x1404;" : "=r"(p) : "r"(bits));
+    const uint32_t raw = (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
+    const uint32_t scale256 = 0x5c005c00u;
+    const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&raw),
+                              *reinterpret_cast<const __half2*>(&scale256));
+    return *reinterpret_cast<const uint32_t*>(&r);
+#endif
+}
+
+// Pinned E4M3x2 -> F16x2 conversion: native `cvt.rn.f16x2.e4m3x2` on Ada+ (`sm_89+`),
+// 4-instruction branchless `e4m3x2_to_f16x2` on Ampere (`sm_80`/`sm_86`).
+__device__ __forceinline__ uint32_t cvt_e4m3x2_f16x2_pin(uint32_t pair) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t out;
+    asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(uint16_t(pair)));
+    return out;
+#else
+    return e4m3x2_to_f16x2(pair);
+#endif
+}
+
+// Packs 2 or 4 floats / 4 F16s to E4M3 bytes: native `cvt.rn.satfinite.e4m3x2.*` on `sm_89+`,
+// 0-ULP software fallback on Ampere `sm_80`/`sm_86`.
+__device__ __forceinline__ uint16_t pack_e4m3x2_f32(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t r;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    return uint16_t(__nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3));
+#endif
+}
+
+__device__ __forceinline__ uint32_t pack_e4m3x4_f32(float a, float b, float c, float d) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t r;
+    asm("{\n.reg .b16 lo, hi;\n"
+        "cvt.rn.satfinite.e4m3x2.f32 lo, %2, %1;\n"
+        "cvt.rn.satfinite.e4m3x2.f32 hi, %4, %3;\n"
+        "mov.b32 %0, {lo, hi};\n}"
+        : "=r"(r)
+        : "f"(a), "f"(b), "f"(c), "f"(d));
+    return r;
+#else
+    const uint32_t lo = uint32_t(pack_e4m3x2_f32(a, b));
+    const uint32_t hi = uint32_t(pack_e4m3x2_f32(c, d));
+    return lo | (hi << 16);
+#endif
+}
+
+__device__ __forceinline__ uint32_t pack_e4m3x4_f16x2(uint32_t h0, uint32_t h1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t r;
+    asm("{\n.reg .b16 lo, hi;\n"
+        "cvt.rn.satfinite.e4m3x2.f16x2 lo, %1;\n"
+        "cvt.rn.satfinite.e4m3x2.f16x2 hi, %2;\n"
+        "mov.b32 %0, {lo, hi};\n}"
+        : "=r"(r)
+        : "r"(h0), "r"(h1));
+    return r;
+#else
+    const uint32_t lo = uint32_t(
+        __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw*>(&h0), __NV_SATFINITE, __NV_E4M3));
+    const uint32_t hi = uint32_t(
+        __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw*>(&h1), __NV_SATFINITE, __NV_E4M3));
+    return lo | (hi << 16);
+#endif
+}
+
+// Drop-in portable `m16n8k32` E4M3 MMA (F16-acc and F32-acc):
+// - On Ada/Hopper/Blackwell (`sm_89+`): single native `mma.sync.aligned.m16n8k32.*.e4m3.e4m3.*`.
+// - On Ampere (`sm_80`/`sm_86`): zero-shuffle split into 2x native `mma.sync.aligned.m16n8k16.*.f16.f16.*`
+//   (142 TF/s F16-acc on RTX 3090), pairing even K-pairs (lo 16b) and odd K-pairs (hi 16b) identically
+//   across A and B fragments for exact dot-product equivalence without lane shuffles.
+__device__ __forceinline__ void mma_fp8_m16n8k32_f16_acc(uint32_t& h0, uint32_t& h1,
+                                                         const uint32_t (&a)[4], uint32_t b0,
+                                                         uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+        : "+r"(h0), "+r"(h1)
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    const uint32_t a0_lo = e4m3x2_to_f16x2(a[0] & 0xffffu);
+    const uint32_t a1_lo = e4m3x2_to_f16x2(a[1] & 0xffffu);
+    const uint32_t a2_lo = e4m3x2_to_f16x2(a[2] & 0xffffu);
+    const uint32_t a3_lo = e4m3x2_to_f16x2(a[3] & 0xffffu);
+    const uint32_t b0_lo = e4m3x2_to_f16x2(b0 & 0xffffu);
+    const uint32_t b1_lo = e4m3x2_to_f16x2(b1 & 0xffffu);
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+        : "+r"(h0), "+r"(h1)
+        : "r"(a0_lo), "r"(a1_lo), "r"(a2_lo), "r"(a3_lo), "r"(b0_lo), "r"(b1_lo));
+    const uint32_t a0_hi = e4m3x2_to_f16x2(a[0] >> 16);
+    const uint32_t a1_hi = e4m3x2_to_f16x2(a[1] >> 16);
+    const uint32_t a2_hi = e4m3x2_to_f16x2(a[2] >> 16);
+    const uint32_t a3_hi = e4m3x2_to_f16x2(a[3] >> 16);
+    const uint32_t b0_hi = e4m3x2_to_f16x2(b0 >> 16);
+    const uint32_t b1_hi = e4m3x2_to_f16x2(b1 >> 16);
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+        : "+r"(h0), "+r"(h1)
+        : "r"(a0_hi), "r"(a1_hi), "r"(a2_hi), "r"(a3_hi), "r"(b0_hi), "r"(b1_hi));
+#endif
+}
+
+__device__ __forceinline__ void mma_fp8_m16n8k32_f16_init(uint32_t& h0, uint32_t& h1,
+                                                          const uint32_t (&a)[4], uint32_t b0,
+                                                          uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const uint32_t zero = 0u;
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%8};"
+        : "=r"(h0), "=r"(h1)
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(zero));
+#else
+    h0 = 0u;
+    h1 = 0u;
+    mma_fp8_m16n8k32_f16_acc(h0, h1, a, b0, b1);
+#endif
+}
+
+__device__ __forceinline__ void mma_fp8_m16n8k32_f32_acc(float (&c)[4], const uint32_t (&a)[4],
+                                                         uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    const uint32_t a0_lo = e4m3x2_to_f16x2(a[0] & 0xffffu);
+    const uint32_t a1_lo = e4m3x2_to_f16x2(a[1] & 0xffffu);
+    const uint32_t a2_lo = e4m3x2_to_f16x2(a[2] & 0xffffu);
+    const uint32_t a3_lo = e4m3x2_to_f16x2(a[3] & 0xffffu);
+    const uint32_t b0_lo = e4m3x2_to_f16x2(b0 & 0xffffu);
+    const uint32_t b1_lo = e4m3x2_to_f16x2(b1 & 0xffffu);
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0_lo), "r"(a1_lo), "r"(a2_lo), "r"(a3_lo), "r"(b0_lo), "r"(b1_lo));
+    const uint32_t a0_hi = e4m3x2_to_f16x2(a[0] >> 16);
+    const uint32_t a1_hi = e4m3x2_to_f16x2(a[1] >> 16);
+    const uint32_t a2_hi = e4m3x2_to_f16x2(a[2] >> 16);
+    const uint32_t a3_hi = e4m3x2_to_f16x2(a[3] >> 16);
+    const uint32_t b0_hi = e4m3x2_to_f16x2(b0 >> 16);
+    const uint32_t b1_hi = e4m3x2_to_f16x2(b1 >> 16);
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0_hi), "r"(a1_hi), "r"(a2_hi), "r"(a3_hi), "r"(b0_hi), "r"(b1_hi));
+#endif
+}
+
+__device__ __forceinline__ uint16_t e4m3_to_f16_bits(uint8_t bits) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    return __nv_cvt_fp8_to_halfraw(bits, __NV_E4M3).x;
+#else
+    const uint16_t raw = uint16_t((uint32_t(bits & 0x80u) << 8) | (uint32_t(bits & 0x7fu) << 7));
+    const __half r = __hmul(__ushort_as_half(raw), __ushort_as_half(uint16_t(0x5c00u)));
+    return __half_as_ushort(r);
+#endif
+}
+
+__device__ __forceinline__ float e4m3_to_f32(uint8_t bits) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    return __half2float(__half(__nv_cvt_fp8_to_halfraw(bits, __NV_E4M3)));
+#else
+    const uint16_t raw = uint16_t((uint32_t(bits & 0x80u) << 8) | (uint32_t(bits & 0x7fu) << 7));
+    return __half2float(__ushort_as_half(raw)) * 256.0f;
+#endif
 }
 
 __device__ __forceinline__ float2 e4m3x2_to_float2(uint32_t pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3);
-    return __half22float2(__half2(h));
+    const uint32_t u = e4m3x2_to_f16x2(pair);
+    return __half22float2(*reinterpret_cast<const __half2*>(&u));
 }
 
 // UE8M0 scale (`2^(bits - 127)`, with 0 mapped to `2^-127`) as float or as `scale * 2^112`
@@ -280,11 +464,7 @@ __device__ __forceinline__ void sm89_decode_e2m1x8(uint32_t x, uint2 entry, uint
 __device__ __forceinline__ void sm89_mma_fp8_f16_fma(float (&c)[4], const uint32_t (&a)[4],
                                                      uint32_t b0, uint32_t b1, float s0, float s1) {
     uint32_t h0, h1;
-    const uint32_t zero = 0u;
-    asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
-        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%8};"
-        : "=r"(h0), "=r"(h1)
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(zero));
+    mma_fp8_m16n8k32_f16_init(h0, h1, a, b0, b1);
     const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
     const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
     c[0] = __fmaf_rn(f0.x, s0, c[0]);

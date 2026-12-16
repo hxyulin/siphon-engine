@@ -159,14 +159,7 @@ __device__ __forceinline__ void unpack_e4m3x16(uint4 raw, float (&v)[16]) {
 // Four floats rounded to E4M3 (nearest even, saturated to +-448), first value
 // in the low byte.
 __device__ __forceinline__ uint32_t pack_e4m3x4(float a, float b, float c, float d) {
-    uint32_t r;
-    asm("{\n.reg .b16 lo, hi;\n"
-        "cvt.rn.satfinite.e4m3x2.f32 lo, %2, %1;\n"
-        "cvt.rn.satfinite.e4m3x2.f32 hi, %4, %3;\n"
-        "mov.b32 %0, {lo, hi};\n}"
-        : "=r"(r)
-        : "f"(a), "f"(b), "f"(c), "f"(d));
-    return r;
+    return siphon_quant::pack_e4m3x4_f32(a, b, c, d);
 }
 
 // Cache element formats of decode attention. `Elem` is the stored type, `kTile`
@@ -216,8 +209,7 @@ struct Fp8Format {
     }
     // Stores one BF16 value rounded to E4M3 as kv_append_fp8 does.
     __device__ static void store1(Elem* p, __nv_bfloat16 x) {
-        uint16_t packed;
-        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(packed) : "f"(__bfloat162float(x)), "f"(0.f));
+        const uint16_t packed = siphon_quant::pack_e4m3x2_f32(__bfloat162float(x), 0.f);
         *p = uint8_t(packed & 0xffu);
     }
 };
@@ -415,7 +407,7 @@ __device__ __forceinline__ float2 e2m1x2_to_f32x2_m112_sm89(uint32_t byte) {
 // F2F and zero FMUL).
 template <int kExpShift>
 __device__ __forceinline__ float e4m3_to_f32_scaled_sm89(uint8_t s) {
-    const uint32_t h = uint32_t(__nv_cvt_fp8_to_halfraw(s, __NV_E4M3).x);
+    const uint32_t h = uint32_t(siphon_quant::e4m3_to_f16_bits(s));
     const uint32_t mag = h & 0x7fffu;
     const uint32_t add = uint32_t(112 + kExpShift) << 23;
     const uint32_t f = mag == 0u ? 0u : (((mag << 13) + add) | ((h & 0x8000u) << 16));
@@ -426,12 +418,14 @@ __device__ __forceinline__ float e4m3_to_f32_scaled_sm89(uint8_t s) {
 // packed E4M3x2->F16x2 conversion and integer exponent shifts.
 template <int kExpShift>
 __device__ __forceinline__ float2 e4m3x2_to_f32x2_scaled_sm89(uint32_t pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3);
+    const uint32_t u = siphon_quant::e4m3x2_to_f16x2(pair);
+    const uint32_t hx = u & 0xffffu;
+    const uint32_t hy = u >> 16;
     const uint32_t add = uint32_t(112 + kExpShift) << 23;
-    const uint32_t m0 = uint32_t(h.x) & 0x7fffu;
-    const uint32_t m1 = uint32_t(h.y) & 0x7fffu;
-    const uint32_t f0 = m0 == 0u ? 0u : (((m0 << 13) + add) | ((uint32_t(h.x) & 0x8000u) << 16));
-    const uint32_t f1 = m1 == 0u ? 0u : (((m1 << 13) + add) | ((uint32_t(h.y) & 0x8000u) << 16));
+    const uint32_t m0 = hx & 0x7fffu;
+    const uint32_t m1 = hy & 0x7fffu;
+    const uint32_t f0 = m0 == 0u ? 0u : (((m0 << 13) + add) | ((hx & 0x8000u) << 16));
+    const uint32_t f1 = m1 == 0u ? 0u : (((m1 << 13) + add) | ((hy & 0x8000u) << 16));
     return make_float2(__uint_as_float(f0), __uint_as_float(f1));
 }
 // The E2M1 code of `y`, as cvt.rn.satfinite.e2m1x2.f32 rounds it: to nearest, ties to the
@@ -471,11 +465,11 @@ __device__ __forceinline__ uint8_t fp4_scale_of(float amax) {
 }
 
 __device__ __forceinline__ float e4m3_value(uint8_t s) {
-    return __half2float(__half(__nv_cvt_fp8_to_halfraw(s, __NV_E4M3)));
+    return siphon_quant::e4m3_to_f32(s);
 }
 
 __device__ __forceinline__ __half2 e4m3_half2(uint8_t s) {
-    const __half h = __half(__nv_cvt_fp8_to_halfraw(s, __NV_E4M3));
+    const __half h = __ushort_as_half(siphon_quant::e4m3_to_f16_bits(s));
     return __halves2half2(h, h);
 }
 

@@ -98,11 +98,13 @@ const QWEN4_KERNELS: &[&str] = &[
 /// Emits Laminar CUDA translation units into `out_dir` for `arch`, returning `(stem, source_path)`
 /// pairs ready to compile into cubins.
 pub(super) fn emit_bundles(out_dir: &Path, arch: &str) -> Vec<(String, PathBuf)> {
-    let sm89 = arch != "sm_120a";
-    let target_arch = if sm89 {
-        TargetArch::CudaSm89
-    } else {
-        TargetArch::CudaSm120a
+    let target_arch = match arch {
+        "sm_75" => TargetArch::CudaSm75,
+        "sm_80" => TargetArch::CudaSm80,
+        "sm_86" => TargetArch::CudaSm86,
+        "sm_89" => TargetArch::CudaSm89,
+        "sm_90a" | "sm_90" => TargetArch::CudaSm90a,
+        _ => TargetArch::CudaSm120a,
     };
 
     vec![

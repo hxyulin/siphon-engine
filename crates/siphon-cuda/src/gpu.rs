@@ -56,6 +56,10 @@ impl Gpu {
         let device = format!("sm_{major}{minor}");
         let runs = if cfg!(cublas_fallback) {
             "portable cuBLASLt fallback GPUs"
+        } else if KERNEL_ARCH == "sm_86" {
+            "RTX 30-series (Ampere, sm_86) GPUs"
+        } else if KERNEL_ARCH == "sm_80" {
+            "A100 (Ampere, sm_80) GPUs"
         } else if cfg!(sm89) {
             "RTX 40-series (Ada, sm_89) GPUs"
         } else {
