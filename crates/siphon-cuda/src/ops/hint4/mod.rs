@@ -12,7 +12,9 @@ pub mod lut;
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
-use cudarc::driver::{CudaContext, CudaFunction, CudaStream, CudaView, LaunchConfig};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaStream, CudaView, LaunchConfig, sys::CUfunction_attribute,
+};
 use half::{bf16, f16};
 
 use crate::{
@@ -32,11 +34,12 @@ pub const MAX_DECODE_TOP_K: usize = 8;
 /// Dynamic shared memory for `128x64` prefill tiles (GEMM and fused SwiGLU).
 const PREFILL_128X64_SMEM_L: u32 = 3 * (128 * 32 + 64 * 64) + 2 * 128 * 8 + 256;
 const PREFILL_128X64_SMEM_XL: u32 = 3 * (128 * 32 + 64 * 64) + 2 * 128 * 16 + 4096;
-/// Dynamic shared memory for variable-length grouped MoE prefill/verify tiles.
-const GROUPED_GU_SMEM_L: u32 = PREFILL_128X64_SMEM_L + 64 * 8;
-const GROUPED_GU_SMEM_XL: u32 = PREFILL_128X64_SMEM_XL + 64 * 8;
-const GROUPED_DN_SMEM_L: u32 = PREFILL_128X64_SMEM_L + 64 * 4;
-const GROUPED_DN_SMEM_XL: u32 = PREFILL_128X64_SMEM_XL + 64 * 4;
+/// Dynamic shared memory for variable-length grouped MoE prefill/verify tiles
+/// (includes `+ 512 B` double-buffered `xs_slots[2][64]` activation scales).
+const GROUPED_GU_SMEM_L: u32 = PREFILL_128X64_SMEM_L + 64 * 8 + 512;
+const GROUPED_GU_SMEM_XL: u32 = PREFILL_128X64_SMEM_XL + 64 * 8 + 512;
+const GROUPED_DN_SMEM_L: u32 = PREFILL_128X64_SMEM_L + 64 * 4 + 512;
+const GROUPED_DN_SMEM_XL: u32 = PREFILL_128X64_SMEM_XL + 64 * 4 + 512;
 /// Dynamic shared memory for `64x128` prefill tiles (GEMM and fused SwiGLU).
 const PREFILL_64X128_SMEM_L: u32 = 3 * (64 * 32 + 128 * 64) + 2 * 64 * 8 + 256;
 const PREFILL_64X128_SMEM_XL: u32 = 3 * (64 * 32 + 128 * 64) + 2 * 64 * 16 + 4096;
@@ -146,19 +149,44 @@ impl Hint4 {
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let module = cubins.load(ctx, "hint4", cubin!("hint4"))?;
         let f = |name: &str| cubins.load_function(ctx, &module, name);
+        let load_smem = |name: &str, shared: u32| -> anyhow::Result<CudaFunction> {
+            let func = f(name)?;
+            cubins.set_default_dynamic_smem(name, &func, usize::try_from(shared)?)?;
+            if cfg!(sm89) && shared > 32_768 && shared <= 51_200 {
+                // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
+                // so 33–38 KiB/CTA tiles run 2 CTAs/SM instead of 1 CTA/SM.
+                func.set_attribute(
+                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )?;
+            }
+            Ok(func)
+        };
         Ok(Self {
             h256_quant_b256f: f("hint4_h256_quant_b256f")?,
             h256_quant_b256f_rm: f("hint4_h256_quant_b256f_rm")?,
             h256_rot_bf16_to_f16: f("hint4_h256_rot_bf16_to_f16")?,
             repack_codes_paired: f("hint4_repack_codes_paired")?,
-            hint4l_gemm_128x64: f("hint4l_gemm_b256f_128x64")?,
-            hint4l_gemm_64x128: f("hint4l_gemm_b256f_64x128")?,
-            hint4xl_gemm_128x64: f("hint4xl_gemm_b256f_128x64")?,
-            hint4xl_gemm_64x128: f("hint4xl_gemm_b256f_64x128")?,
-            hint4l_swiglu_prefill_128x64: f("hint4l_moe_gate_up_swiglu_prefill_128x64")?,
-            hint4l_swiglu_prefill_64x128: f("hint4l_moe_gate_up_swiglu_prefill_64x128")?,
-            hint4xl_swiglu_prefill_128x64: f("hint4xl_moe_gate_up_swiglu_prefill_128x64")?,
-            hint4xl_swiglu_prefill_64x128: f("hint4xl_moe_gate_up_swiglu_prefill_64x128")?,
+            hint4l_gemm_128x64: load_smem("hint4l_gemm_b256f_128x64", PREFILL_128X64_SMEM_L)?,
+            hint4l_gemm_64x128: load_smem("hint4l_gemm_b256f_64x128", PREFILL_64X128_SMEM_L)?,
+            hint4xl_gemm_128x64: load_smem("hint4xl_gemm_b256f_128x64", PREFILL_128X64_SMEM_XL)?,
+            hint4xl_gemm_64x128: load_smem("hint4xl_gemm_b256f_64x128", PREFILL_64X128_SMEM_XL)?,
+            hint4l_swiglu_prefill_128x64: load_smem(
+                "hint4l_moe_gate_up_swiglu_prefill_128x64",
+                PREFILL_128X64_SMEM_L,
+            )?,
+            hint4l_swiglu_prefill_64x128: load_smem(
+                "hint4l_moe_gate_up_swiglu_prefill_64x128",
+                PREFILL_64X128_SMEM_L,
+            )?,
+            hint4xl_swiglu_prefill_128x64: load_smem(
+                "hint4xl_moe_gate_up_swiglu_prefill_128x64",
+                PREFILL_128X64_SMEM_XL,
+            )?,
+            hint4xl_swiglu_prefill_64x128: load_smem(
+                "hint4xl_moe_gate_up_swiglu_prefill_64x128",
+                PREFILL_64X128_SMEM_XL,
+            )?,
             hint4l_gu_decode_dp4a: f("hint4l_moe_gate_up_swiglu_decode_dp4a")?,
             hint4xl_gu_decode_dp4a: f("hint4xl_moe_gate_up_swiglu_decode_dp4a")?,
             hint4l_gu_decode_w4a16: f("hint4l_moe_gate_up_swiglu_decode_w4a16")?,
@@ -167,10 +195,13 @@ impl Hint4 {
             hint4xl_dn_decode_dp4a: f("hint4xl_moe_down_combine_decode_dp4a")?,
             hint4l_dn_decode_w4a16: f("hint4l_moe_down_combine_decode_w4a16")?,
             hint4xl_dn_decode_w4a16: f("hint4xl_moe_down_combine_decode_w4a16")?,
-            hint4l_gu_grouped: f("hint4l_moe_gate_up_swiglu_grouped")?,
-            hint4xl_gu_grouped: f("hint4xl_moe_gate_up_swiglu_grouped")?,
-            hint4l_dn_grouped: f("hint4l_moe_down_grouped")?,
-            hint4xl_dn_grouped: f("hint4xl_moe_down_grouped")?,
+            hint4l_gu_grouped: load_smem("hint4l_moe_gate_up_swiglu_grouped", GROUPED_GU_SMEM_L)?,
+            hint4xl_gu_grouped: load_smem(
+                "hint4xl_moe_gate_up_swiglu_grouped",
+                GROUPED_GU_SMEM_XL,
+            )?,
+            hint4l_dn_grouped: load_smem("hint4l_moe_down_grouped", GROUPED_DN_SMEM_L)?,
+            hint4xl_dn_grouped: load_smem("hint4xl_moe_down_grouped", GROUPED_DN_SMEM_XL)?,
         })
     }
 
