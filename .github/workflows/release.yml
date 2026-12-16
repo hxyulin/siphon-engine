@@ -43,6 +43,10 @@ jobs:
             suffix: "x86_64-unknown-linux-gnu-sm89"
             cuda_arch: "sm_89"
             cluster16: "0"
+          - label: "Ampere (RTX 3090 / RTX 30-series)"
+            suffix: "x86_64-unknown-linux-gnu-sm86"
+            cuda_arch: "sm_86"
+            cluster16: "0"
     steps:
       - name: Install build tools
         run: |
@@ -137,6 +141,7 @@ jobs:
           | **RTX 5090 / RTX PRO 6000** (Blackwell GB202, `sm_120a` + 16-CTA clusters) | `*-x86_64-unknown-linux-gnu-sm120a-gb202.tar.gz` |
           | **RTX 5080 / 5070 Ti / 5070 / 5060 Ti** (Blackwell portable, `sm_120a`) | `*-x86_64-unknown-linux-gnu-sm120a-portable.tar.gz` |
           | **RTX 4090 / RTX 40-series** (Ada, `sm_89`) | `*-x86_64-unknown-linux-gnu-sm89.tar.gz` |
+          | **RTX 3090 / RTX 30-series** (Ampere, `sm_86`) | `*-x86_64-unknown-linux-gnu-sm86.tar.gz` |
           | **Apple Silicon** (macOS `aarch64`, MLX backend) | `*-aarch64-apple-darwin.tar.gz` |
 
           Or install from source via crates.io (requires Rust 1.89+ and CUDA 13.5 `nvcc` on Linux):
