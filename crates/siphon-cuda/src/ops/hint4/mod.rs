@@ -1,5 +1,5 @@
 //! Optimized CUDA operators for HINT4L (`L4G16-H256-B256F`, 4.375 bpw) and
-//! HINT4XL (`L4G16M8-H256-B256F`, 4.625 bpw) (`src/ops/hint4/hint4.cu`).
+//! HINT4XL (`L4G16M8-H256-B256F`, 4.625 bpw), emitted from Laminar (`laminar_hint4.cubin`).
 //!
 //! Both formats store 4-bit lookup-table weight codes in one unified `m16n8k32`
 //! paired-word buffer (produced once at load time via [`Hint4::repack_codes_paired`])
@@ -144,14 +144,13 @@ pub struct Hint4 {
 }
 
 impl Hint4 {
-    /// Loads the embedded HINT4 and Laminar HINT4XL cubins on `ctx`.
+    /// Loads the embedded Laminar HINT4 cubin on `ctx`.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
         Self::load_with(ctx, &Cubins::default())
     }
 
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
-        let module = cubins.load(ctx, "hint4", cubin!("hint4"))?;
-        let laminar_module = cubins.load(ctx, "laminar_hint4xl", cubin!("laminar_hint4xl"))?;
+        let module = cubins.load(ctx, "laminar_hint4", cubin!("laminar_hint4"))?;
         let init_stream = ctx.default_stream();
         let lut_host: Vec<i8> = lut::LUT_G16_M8.iter().flatten().copied().collect();
         let lut_xl = init_stream
@@ -159,7 +158,6 @@ impl Hint4 {
             .context("uploading HINT4XL 256-row LUT for Laminar kernels")?;
         init_stream.synchronize()?;
         let f = |name: &str| cubins.load_function(ctx, &module, name);
-        let f_lam = |name: &str| cubins.load_function(ctx, &laminar_module, name);
         let load_smem = |name: &str, shared: u32| -> anyhow::Result<CudaFunction> {
             let func = f(name)?;
             cubins.set_default_dynamic_smem(name, &func, usize::try_from(shared)?)?;
@@ -199,11 +197,11 @@ impl Hint4 {
                 PREFILL_64X128_SMEM_XL,
             )?,
             hint4l_gu_decode_dp4a: f("hint4l_moe_gate_up_swiglu_decode_dp4a")?,
-            hint4xl_gu_decode_dp4a: f_lam("stdlib_hint4xl_gate_up_dp4a")?,
+            hint4xl_gu_decode_dp4a: f("stdlib_hint4xl_gate_up_dp4a")?,
             hint4l_gu_decode_w4a16: f("hint4l_moe_gate_up_swiglu_decode_w4a16")?,
             hint4xl_gu_decode_w4a16: f("hint4xl_moe_gate_up_swiglu_decode_w4a16")?,
             hint4l_dn_decode_dp4a: f("hint4l_moe_down_combine_decode_dp4a")?,
-            hint4xl_dn_decode_dp4a: f_lam("stdlib_hint4xl_down_combine_dp4a")?,
+            hint4xl_dn_decode_dp4a: f("stdlib_hint4xl_down_combine_dp4a")?,
             hint4l_dn_decode_w4a16: f("hint4l_moe_down_combine_decode_w4a16")?,
             hint4xl_dn_decode_w4a16: f("hint4xl_moe_down_combine_decode_w4a16")?,
             hint4l_gu_grouped: load_smem("hint4l_moe_gate_up_swiglu_grouped", GROUPED_GU_SMEM_L)?,

@@ -2,11 +2,10 @@
 //!
 //! Emits self-contained `.cu` bundles into `OUT_DIR` so `build/cubins.rs` compiles them through
 //! the same parallel `nvcc` pipeline and folds them into `SIPHON_KERNELS_HASH`:
-//! - `laminar_hint4xl.cu` (emitted on both `sm_89` and `sm_120a`): HINT4XL `B = 1` MoE decode
-//!   kernels (`stdlib_hint4xl_gate_up_dp4a`, `stdlib_hint4xl_down_combine_dp4a`).
-//! - `laminar_qwen4.cu` (emitted on `sm_89` / non-`sm_120a`): all 47 Qwen 4 kernels bound by
-//!   `src/ops/qwen4/laminar_bindings.rs`, replacing their duplicated hand-written `sm_89` copies
-//!   in `src/ops/qwen4/qwen4.cu`.
+//! - `laminar_hint4.cu` (emitted on both `sm_89` and `sm_120a`): all 24 HINT4L/HINT4XL kernels
+//!   (prefill TC GEMM, grouped MoE prefill, H256 quant/rot/repack, W4A16/dp4a `B = 1` MoE decode).
+//! - `laminar_qwen4.cu` (emitted on both `sm_89` and `sm_120a`): all 47 Qwen 4 kernels bound by
+//!   `src/ops/qwen4/laminar_bindings.rs`.
 
 use std::{
     fs,
@@ -15,15 +14,38 @@ use std::{
 
 use laminar_core::dsl::{TargetArch, embedded_program, emit_cuda_bundle};
 
-/// HINT4XL decode kernels emitted directly from Laminar `stdlib/int8_kernels.lam`.
-const HINT4XL_KERNELS: &[&str] = &[
+/// All 24 HINT4L and HINT4XL kernels emitted directly from Laminar `stdlib/hint4_kernels.lam`
+/// and `stdlib/int8_kernels.lam`.
+const HINT4_KERNELS: &[&str] = &[
+    "hint4_h256_quant_b256f",
+    "hint4_h256_quant_b256f_rm",
+    "hint4_h256_rot_bf16_to_f16",
+    "hint4_repack_codes_paired",
+    "hint4l_gemm_b256f_128x64",
+    "hint4l_gemm_b256f_64x128",
+    "hint4xl_gemm_b256f_128x64",
+    "hint4xl_gemm_b256f_64x128",
+    "hint4l_moe_gate_up_swiglu_prefill_128x64",
+    "hint4l_moe_gate_up_swiglu_prefill_64x128",
+    "hint4xl_moe_gate_up_swiglu_prefill_128x64",
+    "hint4xl_moe_gate_up_swiglu_prefill_64x128",
+    "hint4l_moe_gate_up_swiglu_decode_dp4a",
     "stdlib_hint4xl_gate_up_dp4a",
+    "hint4l_moe_gate_up_swiglu_decode_w4a16",
+    "hint4xl_moe_gate_up_swiglu_decode_w4a16",
+    "hint4l_moe_down_combine_decode_dp4a",
     "stdlib_hint4xl_down_combine_dp4a",
+    "hint4l_moe_down_combine_decode_w4a16",
+    "hint4xl_moe_down_combine_decode_w4a16",
+    "hint4l_moe_gate_up_swiglu_grouped",
+    "hint4xl_moe_gate_up_swiglu_grouped",
+    "hint4l_moe_down_grouped",
+    "hint4xl_moe_down_grouped",
 ];
 
 /// All 47 Qwen 4 kernels bound by `src/ops/qwen4/laminar_bindings.rs`, emitted directly from
-/// Laminar's embedded Qwen 4 suites on `sm_89`.
-const QWEN4_SM89_KERNELS: &[&str] = &[
+/// Laminar's embedded Qwen 4 suites on both `sm_89` and `sm_120a`.
+const QWEN4_KERNELS: &[&str] = &[
     "qwen4_experts_gate_up_nvfp4_decode",
     "qwen4_experts_down_combine_nvfp4_decode",
     "qwen4_rms_norm_1p",
@@ -83,22 +105,10 @@ pub(super) fn emit_bundles(out_dir: &Path, arch: &str) -> Vec<(String, PathBuf)>
         TargetArch::CudaSm120a
     };
 
-    let mut bundles = Vec::new();
-    bundles.push(emit_one(
-        out_dir,
-        "laminar_hint4xl",
-        HINT4XL_KERNELS,
-        target_arch,
-    ));
-    if sm89 {
-        bundles.push(emit_one(
-            out_dir,
-            "laminar_qwen4",
-            QWEN4_SM89_KERNELS,
-            TargetArch::CudaSm89,
-        ));
-    }
-    bundles
+    vec![
+        emit_one(out_dir, "laminar_hint4", HINT4_KERNELS, target_arch),
+        emit_one(out_dir, "laminar_qwen4", QWEN4_KERNELS, target_arch),
+    ]
 }
 
 fn emit_one(out_dir: &Path, stem: &str, names: &[&str], arch: TargetArch) -> (String, PathBuf) {

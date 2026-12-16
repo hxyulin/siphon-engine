@@ -7,7 +7,6 @@ elementwise/elementwise.cu
 experts/expert_matmul.cu
 experts/experts.cu
 experts_rows/experts_rows.cu
-hint4/hint4.cu
 linear/linear.cu
 linear_fp8/linear_fp8.cu
 linear_nvfp4/linear_nvfp4.cu

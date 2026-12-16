@@ -204,7 +204,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1121,7 +1121,7 @@ dependencies = [
 [[package]]
 name = "laminar-core"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=901df234aaa930f4898c16811980bdc73e662041#901df234aaa930f4898c16811980bdc73e662041"
+source = "git+https://github.com/hxyulin/laminar.git?rev=b124249bfcd9aab8b14458fa2049b89a769f2e66#b124249bfcd9aab8b14458fa2049b89a769f2e66"
 dependencies = [
  "anyhow",
  "serde",
