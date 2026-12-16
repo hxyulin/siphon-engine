@@ -275,7 +275,7 @@ target/release/siphon serve "$QWEN4_HINT4XL_DIR" \
   --streams 2 --context 8192 --host 0.0.0.0 --port 8000
 ```
 
-- **Measured RTX 4090 (`sm_89`) speeds:** **345–377 tok/s** live adaptive MTP (`66.9%` acceptance, `3.82 tok/round`) · **221.0 tok/s** `B=1` plain decode (`dp4a`, `97.1%` of NVFP4, `64.5%` of 1,008 GB/s GDDR6X) · **19,420 tok/s** (4K) / **20,066 tok/s** (16K) prefill.
+- **Measured RTX 4090 (`sm_89`) speeds:** **524.2 tok/s** `siphon bench` adaptive MTP (`code.json`, `79.7%` acceptance, `4.63 tok/round`) · **345–377+ tok/s** live HTTP `siphon serve` adaptive MTP (`0` loops) · **228.7 tok/s** `B=1` plain decode (`dp4a`, **100.5%** of NVFP4's `227.6 tok/s`, `66.8%` end-to-end BW; `885 GB/s` / `92.7%` empirical DRAM ceiling in isolated `gate_up_swiglu`) · **22,373 tok/s** (4K) / **22,294 tok/s** (16K) prefill (matching NVFP4's `22,297 tok/s`).
 - **Quality vs exact BF16 reference (3-corpus mean):** **`0.0382` KL** (`93.65%` Top-1 agree, `0` repetition loops across 4,237 live generated tokens).
 - *Note:* Use bundled adaptive MTP (the default) rather than external DFlash 2 on `HINT4XL` until a dedicated small-batch (`rows <= 8`) dedup kernel is added.
 

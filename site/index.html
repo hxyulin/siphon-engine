@@ -634,7 +634,7 @@
           On workstation and datacenter GPUs (RTX PRO 6000, H100, B200), <code>FP8 &times; FP8</code> with FP32 accumulation runs at full Tensor Core rate, matching INT8. On <strong>consumer GeForce RTX 4090 (<code>sm_89</code>) and RTX 5090 (<code>sm_120a</code>)</strong>, however, NVIDIA throttles <code>FP8 &times; FP8 &rarr; FP32</code> to <strong>half rate</strong> (<code>330 TFLOP/s</code> on 4090, <code>419 TFLOP/s</code> on 5090), whereas <strong><code>INT8 &times; INT8 &rarr; INT32</code> (<code>mma.m16n8k32.s32.s8.s8.s32</code>) runs at full rate</strong> (<code>660 TOP/s</code> on 4090, <code>838 TOP/s</code> on 5090 &mdash; exact <strong>2.0&times;</strong> the throughput of FP8-F32, with exact integer accumulation and zero FP16 overflow risk).
         </p>
         <p>
-          That 2&times; INT8 compute surplus changes the entire trade-off for 4-bit lookup-table quantization (<code>OpensourceWTF/Qwen4-35B-A3B-HINT4XL</code>, <code>L4G16M8-H256-B256F</code>). Instead of spending scarce FLOPs dequantizing 4-bit weights to BF16 or FP8, Siphon's 24 custom kernels in <code>hint4.cu</code> unpack 4-bit codes directly into signed <code>int8</code> via 4-instruction <code>prmt.b32</code> lookups against a 256-row SMEM table, apply a warp-level H256 Walsh-Hadamard rotation on activations, and feed native INT8 Tensor Cores for prefill (and fused-H256 <code>dp4a</code> for <code>B = 1</code> decode) from a single unified paired-word buffer. On RTX 4090, the extra <code>prmt</code> + H256 work is completely absorbed by the 2&times; INT8 rate: isolated prefill GEMMs reach <strong>303&ndash;326 TFLOP/s</strong> (<code>92&ndash;99%</code> of the 4090's 330 TFLOP/s FP8-F32 peak; <code>1.06&ndash;1.14&times;</code> faster than <code>NVFP4&times;FP8</code>), and cold-L2 <code>gate_up_swiglu</code> decode hits <strong>824.8 GB/s</strong> (<code>81.8%</code> of 1,008 GB/s GDDR6X peak).
+          That 2&times; INT8 compute surplus changes the entire trade-off for 4-bit lookup-table quantization (<code>OpensourceWTF/Qwen4-35B-A3B-HINT4XL</code>, <code>L4G16M8-H256-B256F</code>). Instead of spending scarce FLOPs dequantizing 4-bit weights to BF16 or FP8, Siphon's 24 custom kernels in <code>hint4.cu</code> unpack 4-bit codes directly into signed <code>int8</code> via 4-instruction <code>prmt.b32</code> lookups against a 256-row SMEM table, apply a warp-level H256 Walsh-Hadamard rotation on activations, and feed native INT8 Tensor Cores for prefill (and fused-H256 <code>dp4a</code> for <code>B = 1</code> decode) from a single unified paired-word buffer. On RTX 4090, the extra <code>prmt</code> + H256 work is completely absorbed by the 2&times; INT8 rate: isolated prefill GEMMs reach <strong>303&ndash;326 TFLOP/s</strong> (<code>92&ndash;99%</code> of the 4090's 330 TFLOP/s FP8-F32 peak; balanced 256-expert prefill hits <strong>994.7 GB/s</strong>, beating <code>NVFP4&times;FP8</code> <code>327.2 &mu;s</code> vs <code>341.2 &mu;s</code> in end-to-end 16K <code>gate_up</code>), and 24-layer cold-DRAM <code>gate_up_swiglu</code> decode hits <strong>885 GB/s</strong> (<code>92.7%</code> of the empirical <code>954.5 GB/s</code> GDDR6X ceiling).
         </p>
 
         <h3 id="hint4xl-quality-speed">Near-FP8 KL Divergence at 19.5 GiB Resident</h3>
@@ -677,7 +677,7 @@
                 <td class="num"><strong>19.53 GiB</strong></td>
                 <td class="num"><strong>0.03817</strong></td>
                 <td class="num"><strong>93.65%</strong></td>
-                <td class="num"><strong>20.1K / 221.0 tok/s</strong></td>
+                <td class="num"><strong>22.3K / 228.7 tok/s</strong></td>
                 <td class="num"><strong>36.4K / 395.9 tok/s</strong></td>
               </tr>
               <tr>
@@ -709,7 +709,7 @@
         </div>
 
         <p>
-          With bundled <code>HINT8</code> MTP experts wired into <code>siphon serve</code> (<code>20.01 GiB</code> weights, <code>1.56 GiB</code> free with 16K pooled FP8 KV on RTX 4090), live HTTP serving reaches <strong>345&ndash;377 tok/s</strong> (<code>66.9%</code> acceptance, <code>3.82 tok/round</code>) with <strong>0 repetition loops</strong> across 4,237 generated tokens spanning number-theory proofs, Rust systems code, 4K passkey recall, and sampled reasoning. On Blackwell (<code>sm_120a</code>), native 1,676 TFLOP/s <code>mxf4nvf4</code> Tensor Cores still keep NVFP4 ahead for raw throughput (<code>46.3K</code> prefill, <code>505 tok/s</code> plain decode); on RTX 4090 and for quality-sensitive deployments on RTX 5090, <code>HINT4XL</code> delivers near-FP8 fidelity at 90&ndash;97% of NVFP4's speed.
+          With bundled <code>HINT8</code> MTP experts wired into <code>siphon serve</code> (<code>20.01 GiB</code> weights, <code>1.56 GiB</code> free with 16K pooled FP8 KV on RTX 4090), adaptive MTP reaches <strong>524.2 tok/s</strong> in <code>siphon bench</code> (<code>code.json</code>, <code>79.7%</code> acceptance, <code>4.63 tok/round</code>) and <strong>345&ndash;377+ tok/s</strong> in live HTTP serving with <strong>0 repetition loops</strong> across 4,237 generated tokens spanning number-theory proofs, Rust systems code, 4K passkey recall, and sampled reasoning. On Blackwell (<code>sm_120a</code>), native 1,676 TFLOP/s <code>mxf4nvf4</code> Tensor Cores still keep NVFP4 ahead for raw throughput (<code>46.3K</code> prefill, <code>505 tok/s</code> plain decode); on RTX 4090, <code>HINT4XL</code> now <strong>matches NVFP4 prefill</strong> (<code>22.3K tok/s</code>) and <strong>slightly beats NVFP4 decode</strong> (<code>228.7</code> vs <code>227.6 tok/s</code>) while cutting KL divergence by 26&ndash;31%.
         </p>
       </section>
 
@@ -779,7 +779,7 @@ target/release/siphon serve "$QWEN4_MODEL_DIR" \
         <div class="code-wrap">
           <span class="code-label">5 &middot; Serve preset: HINT4XL near-FP8 quality on RTX 4090 (24 GB) or RTX 5090 (32 GB)</span>
           <button type="button" class="copy-btn" aria-label="Copy HINT4XL serve command">Copy</button>
-          <pre class="code-block"><code># Near-FP8 quality (0.038 KL) with bundled HINT8 MTP (345-377 tok/s on RTX 4090, 20.0 GiB weights)
+          <pre class="code-block"><code># Near-FP8 quality (0.038 KL) with bundled HINT8 MTP (228.7 plain / up to 524 tok/s MTP on RTX 4090, 20.0 GiB weights)
 SIPHON_PLE_DIR="$QWEN4_NVFP4_DIR" \
 target/release/siphon serve "$QWEN4_HINT4XL_DIR" \
   --weights fp8 --lm-head fp8 --kv fp8 --gdn-state fp16 \
