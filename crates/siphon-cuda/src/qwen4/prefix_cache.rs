@@ -8,6 +8,10 @@
 use std::time::{Duration, Instant};
 
 use half::bf16;
+use siphon::{
+    StateRecoverability,
+    prefix_hash::{PrefixHashes, longest_recoverable_prefix, prefix_hash},
+};
 
 /// Snapshot of one Gated DeltaNet recurrent state matrix in host RAM.
 #[derive(Debug)]
@@ -103,6 +107,7 @@ impl MtpPrefixSnapshot {
 #[derive(Debug)]
 pub(super) struct Qwen4PrefixSnapshot {
     pub(super) key: Vec<u32>,
+    pub(super) key_hash: u64,
     pub(super) raw_tokens: Vec<u32>,
     pub(super) pos: usize,
     pub(super) rope_delta: i32,
@@ -149,8 +154,10 @@ impl Qwen4PrefixSnapshot {
         if let Some(m) = &mtp {
             bytes += m.byte_len();
         }
+        let key_hash = prefix_hash(&key);
         Self {
             key,
+            key_hash,
             raw_tokens,
             pos,
             rope_delta,
@@ -177,6 +184,11 @@ pub(super) struct Qwen4PrefixCache {
 }
 
 impl Qwen4PrefixCache {
+    /// Joint prefix recoverability for Qwen 4 MoE (`QSA KV = Truncatable` ∩
+    /// `GDN recurrent / PLE+GDN conv = SnapshotOnly` => `SnapshotOnly`).
+    pub(super) const RECOVERABILITY: StateRecoverability =
+        StateRecoverability::Truncatable.intersect(StateRecoverability::SnapshotOnly);
+
     pub(super) fn new(max_entries: usize, max_bytes: usize, ttl: Duration) -> Self {
         Self {
             max_entries,
@@ -210,25 +222,30 @@ impl Qwen4PrefixCache {
     }
 
     /// Returns the index of the longest unexpired cached prefix matching `key[..len]` with
-    /// `0 < len <= max_prefix_len`, touching its LRU timestamp.
+    /// `0 < len <= max_prefix_len`, governed by [`Self::RECOVERABILITY`] and touching its LRU
+    /// timestamp.
     pub(super) fn find_longest(&mut self, key: &[u32], max_prefix_len: usize) -> Option<usize> {
-        if self.max_entries == 0 || max_prefix_len == 0 {
+        if self.max_entries == 0 || max_prefix_len == 0 || key.is_empty() {
             return None;
         }
         let now = Instant::now();
         self.evict_expired(now);
-        let best_idx = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                e.pos > 0
-                    && e.pos <= max_prefix_len
-                    && e.key.len() == e.pos
-                    && key.starts_with(&e.key)
-            })
-            .max_by_key(|(_, e)| e.pos)
-            .map(|(i, _)| i)?;
+        // `longest_recoverable_prefix` enforces `recovered < prompt.len()`, so slice `key` to
+        // `min(key.len(), max_prefix_len + 1)` when `max_prefix_len < key.len()`.
+        let probe_len = key.len().min(max_prefix_len.saturating_add(1));
+        let probe = &key[..probe_len];
+        let chunk = 256;
+        let hashes = PrefixHashes::new(probe, chunk, probe.len() / chunk);
+        let plan = longest_recoverable_prefix(
+            probe,
+            &hashes,
+            &self.entries,
+            Self::RECOVERABILITY,
+            1,
+            |e| if e.key.len() == e.pos { &e.key } else { &[] },
+            |e| e.key_hash,
+        )?;
+        let best_idx = plan.entry_index;
         self.entries[best_idx].last_used = now;
         Some(best_idx)
     }

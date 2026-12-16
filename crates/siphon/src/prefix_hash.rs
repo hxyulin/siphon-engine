@@ -7,6 +7,8 @@
 //! (`< chunk` tokens) for arbitrary-length entries, while still verifying exact slice
 //! equality on hash hits.
 
+use crate::state_contract::{PrefixRecoveryPlan, StateRecoverability};
+
 const MUL: u64 = 0x9e37_79b1_85eb_ca87;
 
 /// Minimum prefix length (in tokens) worth caching. Below this threshold, copying the fixed
@@ -252,6 +254,114 @@ pub fn longest_prefix_match<T>(
     best.map(|(i, _)| i)
 }
 
+/// Computes the exact longest common prefix length between `a` and `b`.
+#[inline]
+#[must_use]
+pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    let limit = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= limit && a[i..i + 8] == b[i..i + 8] {
+        i += 8;
+    }
+    while i < limit && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+/// State-aware longest recoverable prefix lookup governed by `recoverability` (`R(S) = ⋂_i R_i(S_i)`).
+///
+/// - Under [`StateRecoverability::SnapshotOnly`] (e.g. hybrid GDN/SSM/conv models), only exact
+///   cached entries strictly shorter than `prompt` match (`truncated_from == None`), guaranteeing
+///   zero illegal backward truncations of non-rewindable recurrent carries.
+/// - Under [`StateRecoverability::Truncatable`] (pure full-KV models), longer or diverging cached
+///   entries also participate via backward truncation down to `min(lcp, prompt.len() - 1)`,
+///   recovering shared multi-turn prefixes that exact snapshot matching misses.
+/// - Under [`StateRecoverability::ClosedBlock`], backward truncation snaps down to the highest
+///   legal block boundary.
+///
+/// Entries yielding `recovered_tokens < min_tokens` are skipped; prefer exact (non-truncated)
+/// snapshots over equally-long truncated entries.
+#[must_use]
+pub fn longest_recoverable_prefix<T>(
+    prompt: &[u32],
+    hashes: &PrefixHashes,
+    entries: &[T],
+    recoverability: StateRecoverability,
+    min_tokens: usize,
+    mut tokens_of: impl FnMut(&T) -> &[u32],
+    mut hash_of: impl FnMut(&T) -> u64,
+) -> Option<PrefixRecoveryPlan> {
+    if prompt.len() <= 1 || entries.is_empty() {
+        return None;
+    }
+    let max_target = prompt.len() - 1;
+    if recoverability == StateRecoverability::SnapshotOnly {
+        let idx = longest_prefix_match(prompt, hashes, entries, &mut tokens_of, &mut hash_of)?;
+        let len = tokens_of(&entries[idx]).len();
+        if len < min_tokens {
+            return None;
+        }
+        return Some(PrefixRecoveryPlan {
+            entry_index: idx,
+            recovered_tokens: len,
+            truncated_from: None,
+            replay_tokens: prompt.len() - len,
+        });
+    }
+
+    let mut best: Option<PrefixRecoveryPlan> = None;
+    for (i, entry) in entries.iter().enumerate() {
+        let tokens = tokens_of(entry);
+        let committed = tokens.len();
+        if committed == 0 || committed < min_tokens || prompt[0] != tokens[0] {
+            continue;
+        }
+        // Fast exact-prefix hit check when entry is shorter than prompt.
+        let exact_match = committed <= max_target
+            && prompt[committed - 1] == tokens[committed - 1]
+            && hashes.hash_at_len_in(prompt, committed) == Some(hash_of(entry))
+            && prompt.starts_with(tokens);
+        let shared_lcp = if exact_match {
+            committed
+        } else {
+            // Skip if even the full committed length cannot beat our current best.
+            if let Some(cur) = best
+                && committed.min(max_target) < cur.recovered_tokens
+            {
+                continue;
+            }
+            common_prefix_len(&prompt[..max_target], tokens)
+        };
+        let Some(recovered) = recoverability.recoverable_len(committed, shared_lcp, prompt.len())
+        else {
+            continue;
+        };
+        if recovered < min_tokens {
+            continue;
+        }
+        let truncated_from = (recovered < committed).then_some(committed);
+        let better = match best {
+            None => true,
+            Some(cur) => {
+                recovered > cur.recovered_tokens
+                    || (recovered == cur.recovered_tokens
+                        && truncated_from.is_none()
+                        && cur.truncated_from.is_some())
+            }
+        };
+        if better {
+            best = Some(PrefixRecoveryPlan {
+                entry_index: i,
+                recovered_tokens: recovered,
+                truncated_from,
+                replay_tokens: prompt.len() - recovered,
+            });
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -384,5 +494,69 @@ mod tests {
             "prefix_lookup (64 x 32K shared-prefix): linear={lin_us:.1} us, hashed={hash_us:.1} us ({:.1}x)",
             lin_us / hash_us.max(1e-9)
         );
+    }
+
+    #[test]
+    fn state_aware_recovery_supports_backward_truncation_and_guards_hybrid_models() {
+        // Multi-turn branching scenario: cached conversation reached 1024 tokens, and a new
+        // follow-up shares the first 700 tokens then diverges (length 900).
+        let chunk = 64;
+        let cached: Vec<u32> = (0..1024u32).map(|x| x * 7 + 13).collect();
+        let mut branch = cached[..700].to_vec();
+        branch.extend((0..200u32).map(|x| 100_000 + x));
+        let entries = vec![(cached.clone(), prefix_hash(&cached))];
+        let hashes = PrefixHashes::new(&branch, chunk, branch.len() / chunk);
+
+        // Exact snapshot matching misses because cached (1024) > branch (900) and diverges at 700.
+        assert_eq!(
+            longest_prefix_match(&branch, &hashes, &entries, |e| &e.0, |e| e.1),
+            None
+        );
+
+        // Hybrid model (SnapshotOnly): refuses illegal backward truncation -> None (0 desyncs).
+        assert_eq!(
+            longest_recoverable_prefix(
+                &branch,
+                &hashes,
+                &entries,
+                StateRecoverability::SnapshotOnly,
+                1,
+                |e| &e.0,
+                |e| e.1,
+            ),
+            None
+        );
+
+        // Pure full-KV model (Truncatable): recovers 700 tokens via backward truncation!
+        let plan = longest_recoverable_prefix(
+            &branch,
+            &hashes,
+            &entries,
+            StateRecoverability::Truncatable,
+            1,
+            |e| &e.0,
+            |e| e.1,
+        )
+        .expect("truncatable model should recover shared prefix");
+        assert_eq!(plan.entry_index, 0);
+        assert_eq!(plan.recovered_tokens, 700);
+        assert_eq!(plan.truncated_from, Some(1024));
+        assert_eq!(plan.replay_tokens, 200);
+        assert!(plan.is_truncated());
+
+        // Closed-block model (block=64): snaps 700 down to 640 (10 * 64).
+        let blk = longest_recoverable_prefix(
+            &branch,
+            &hashes,
+            &entries,
+            StateRecoverability::ClosedBlock(64),
+            1,
+            |e| &e.0,
+            |e| e.1,
+        )
+        .expect("closed-block model should snap to block boundary");
+        assert_eq!(blk.recovered_tokens, 640);
+        assert_eq!(blk.truncated_from, Some(1024));
+        assert_eq!(blk.replay_tokens, 260);
     }
 }

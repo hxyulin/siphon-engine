@@ -33,6 +33,7 @@ pub mod prefix_hash;
 pub mod qwen4;
 pub mod race;
 pub mod runtime;
+pub mod state_contract;
 pub mod tree;
 pub mod vision;
 
@@ -53,4 +54,7 @@ pub use qwen4::{
 };
 pub use runtime::{
     BackendKind, BatchMedia, BatchModel, BatchPrefillResult, SamplingParams, SpecStepOutput,
+};
+pub use state_contract::{
+    CowPageBank, CowStateHandle, PrefixRecoveryPlan, RetentionBound, StateRecoverability,
 };
