@@ -24,6 +24,36 @@ use crate::serve::{
     vision::ImageStats,
 };
 
+/// Optional thinking-budget guard that force-closes an open `<think>` block with `think_end`
+/// when `reserve` tokens remain in `max_tokens`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ThinkReserve {
+    pub think_start: u32,
+    pub think_end: u32,
+    pub reserve: usize,
+}
+
+fn prompt_in_thinking(prompt: &[u32], tr: ThinkReserve) -> bool {
+    for &tok in prompt.iter().rev() {
+        if tok == tr.think_end {
+            return false;
+        }
+        if tok == tr.think_start {
+            return true;
+        }
+    }
+    false
+}
+
+const fn effective_think_reserve(max_tokens: usize, reserve: usize) -> usize {
+    if reserve == 0 || max_tokens < 64 {
+        0
+    } else {
+        let cap = max_tokens / 3;
+        if reserve < cap { reserve } else { cap }
+    }
+}
+
 /// Spawns a dedicated worker thread that loads a [`BatchModel`] and serves
 /// requests through [`run_continuous_batch`].
 pub fn start_continuous_batch<B, F>(
@@ -36,7 +66,7 @@ where
     B: BatchModel,
     F: FnOnce() -> anyhow::Result<(B, usize, usize)> + Send + 'static,
 {
-    start_continuous_batch_with_hook(thread_name, queue_len, false, stop, load, |_, _| {})
+    start_continuous_batch_with_hook(thread_name, queue_len, false, stop, None, load, |_, _| {})
 }
 
 /// Like [`start_continuous_batch`], invoking `on_loaded` once the model finishes loading so the
@@ -47,6 +77,7 @@ pub(super) fn start_continuous_batch_with_hook<B, F, H>(
     queue_len: usize,
     greedy: bool,
     stop: Vec<u32>,
+    think_reserve: Option<ThinkReserve>,
     load: F,
     on_loaded: H,
 ) -> anyhow::Result<Engine>
@@ -67,7 +98,7 @@ where
                 let chan_cap = queue_len.saturating_add(streams.max(1)).max(1);
                 let (jobs, queue) = sync_channel(chan_cap);
                 let _ = ready.send(Ok((capacity, streams, jobs)));
-                run_continuous_batch(model, &queue, &stop, greedy, &engine_control);
+                run_continuous_batch(model, &queue, &stop, greedy, think_reserve, &engine_control);
             }
             Err(e) => {
                 let _ = ready.send(Err(e));
@@ -93,6 +124,8 @@ struct ActiveSlotJob<S> {
     produced: usize,
     /// Whether slot 0's drafter state is still synchronized with this job.
     spec_synced: bool,
+    /// Whether this slot's batched MTP drafter state is still synchronized with this job.
+    batch_spec_synced: bool,
     /// Active scheduler stream phase gauge handle (held for RAII drop).
     _stream: ActiveStream,
     /// Per-job telemetry for the engine summary log line.
@@ -101,6 +134,10 @@ struct ActiveSlotJob<S> {
     decode_start: Instant,
     spec_rounds: usize,
     spec_accepted: usize,
+    /// Whether this request is currently inside an unclosed `<think>` block.
+    in_thinking: bool,
+    /// Effective answer reserve for this request (`0` = disabled).
+    effective_reserve: usize,
 }
 
 impl<S> ActiveSlotJob<S> {
@@ -179,6 +216,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
     queue: &Receiver<Vec<Job>>,
     stop: &[u32],
     greedy: bool,
+    think_reserve: Option<ThinkReserve>,
     control: &Control,
 ) {
     let max_batch = model.max_batch().max(1);
@@ -350,18 +388,32 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 let _ = job.events.send(Event::Done(Finish::Length));
                 continue;
             }
+            let mut in_thinking =
+                think_reserve.is_some_and(|tr| prompt_in_thinking(&job.prompt, tr));
+            if let Some(tr) = think_reserve {
+                if first_tok == tr.think_start {
+                    in_thinking = true;
+                } else if first_tok == tr.think_end {
+                    in_thinking = false;
+                }
+            }
+            let effective_reserve =
+                think_reserve.map_or(0, |tr| effective_think_reserve(job.max_tokens, tr.reserve));
             *entry = Some(ActiveSlotJob {
                 job,
                 sampling,
                 next_tok: first_tok,
                 produced: 1,
                 spec_synced: batch_spec_k > 0 || (slot == 0 && has_spec),
+                batch_spec_synced: batch_spec_k > 0,
                 _stream: stream,
                 cached_tokens: prefill_res.cached_tokens,
                 prefill_s,
                 decode_start: Instant::now(),
                 spec_rounds: 0,
                 spec_accepted: 0,
+                in_thinking,
+                effective_reserve,
             });
             active_count += 1;
         }
@@ -401,9 +453,19 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
         {
             let a = active[0].as_mut().expect("checked");
             let remain = a.job.max_tokens.saturating_sub(a.produced);
+            let step_budget = if a.in_thinking && a.effective_reserve > 0 {
+                let think_cap = a.job.max_tokens.saturating_sub(a.effective_reserve);
+                think_cap.saturating_sub(a.produced).max(1).min(remain)
+            } else {
+                remain
+            };
             let step_t0 = Instant::now();
-            match model.spec_step_slot0(a.next_tok, remain, a.sampling) {
+            let desyncs_batch = model.solo_spec_desyncs_batch_spec();
+            match model.spec_step_slot0(a.next_tok, step_budget, a.sampling) {
                 Ok(res) => {
+                    if desyncs_batch {
+                        a.batch_spec_synced = false;
+                    }
                     let step_elapsed = step_t0.elapsed();
                     let accepted = res.tokens.len().saturating_sub(1).min(res.drafted);
                     control.metrics.decode(1, res.tokens.len(), step_elapsed);
@@ -426,11 +488,31 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                             hit_stop = true;
                             break;
                         }
+                        if let Some(tr) = think_reserve {
+                            if t == tr.think_start {
+                                a.in_thinking = true;
+                            } else if t == tr.think_end {
+                                a.in_thinking = false;
+                            }
+                        }
                         emit.push(t);
                         a.produced += 1;
                         if a.produced >= a.job.max_tokens {
                             break;
                         }
+                    }
+                    let mut forced_next = None;
+                    if !hit_stop
+                        && a.produced < a.job.max_tokens
+                        && a.in_thinking
+                        && a.effective_reserve > 0
+                        && a.job.max_tokens.saturating_sub(a.produced) <= a.effective_reserve
+                        && let Some(tr) = think_reserve
+                        && let Some(last_emit) = emit.last_mut()
+                    {
+                        *last_emit = tr.think_end;
+                        a.in_thinking = false;
+                        forced_next = Some(tr.think_end);
                     }
                     if !emit.is_empty() && a.job.events.send(Event::from_tokens(&emit)).is_err() {
                         let fin = active[0].take().expect("checked");
@@ -451,8 +533,8 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                         fin.log_summary();
                         model.release_slot(0);
                         let _ = fin.job.events.send(Event::Done(Finish::Length));
-                    } else if let Some(&last) = res.tokens.last() {
-                        a.next_tok = last;
+                    } else if let Some(tok) = forced_next.or_else(|| res.tokens.last().copied()) {
+                        a.next_tok = tok;
                     }
                 }
                 Err(e) => {
@@ -466,120 +548,164 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
         }
 
         // Batched speculative decode across all active MTP-synced slots (`B = 1..=max_batch`).
-        if batch_spec_k > 0
-            && active_slots
-                .iter()
-                .all(|&s| active[s].as_ref().is_some_and(|a| a.spec_synced))
-        {
+        // Partitioning synced vs unsynced slots ensures a single solo DFlash 2/DMTP round on
+        // slot 0 never forces newly arrived concurrent slots 1..B to drop out of batch MTP.
+        let mut ran_batch_spec = false;
+        let mut unsynced_after_spec: Vec<usize> = Vec::new();
+        if batch_spec_k > 0 {
             let cap = model.capacity();
-            let min_cap_remain = active_slots
+            let synced_slots: Vec<usize> = active_slots
                 .iter()
-                .map(|&s| cap.saturating_sub(model.slot_position(s)))
-                .min()
-                .unwrap_or(0);
-            let max_k_for_batch = (batch_spec_max_rows / active_slots.len()).saturating_sub(1);
-            if min_cap_remain >= 2 && max_k_for_batch >= 1 {
-                let k_draft = batch_spec_k.min(min_cap_remain - 1).min(max_k_for_batch);
-                let tokens: Vec<u32> = active_slots
+                .copied()
+                .filter(|&s| {
+                    active[s].as_ref().is_some_and(|a| a.batch_spec_synced)
+                        && cap.saturating_sub(model.slot_position(s)) >= 2
+                })
+                .collect();
+            if !synced_slots.is_empty() {
+                let min_cap_remain = synced_slots
                     .iter()
-                    .map(|&s| active[s].as_ref().expect("active").next_tok)
-                    .collect();
-                let samplings: Vec<B::Sampling> = active_slots
-                    .iter()
-                    .map(|&s| active[s].as_ref().expect("active").sampling)
-                    .collect();
-                let step_t0 = Instant::now();
-                match model.step_batch_spec(&active_slots, &tokens, k_draft, &samplings) {
-                    Ok(outputs) => {
-                        let step_elapsed = step_t0.elapsed();
-                        let total_emitted: usize = outputs.iter().map(|o| o.tokens.len()).sum();
-                        let mut total_drafted = 0usize;
-                        let mut total_accepted = 0usize;
-                        for o in &outputs {
-                            if o.drafted > 0 {
-                                total_drafted += o.drafted;
-                                total_accepted += o.tokens.len().saturating_sub(1).min(o.drafted);
+                    .map(|&s| cap.saturating_sub(model.slot_position(s)))
+                    .min()
+                    .unwrap_or(0);
+                let max_k_for_batch = (batch_spec_max_rows / synced_slots.len()).saturating_sub(1);
+                if min_cap_remain >= 2 && max_k_for_batch >= 1 {
+                    let k_draft = batch_spec_k.min(min_cap_remain - 1).min(max_k_for_batch);
+                    let tokens: Vec<u32> = synced_slots
+                        .iter()
+                        .map(|&s| active[s].as_ref().expect("active").next_tok)
+                        .collect();
+                    let samplings: Vec<B::Sampling> = synced_slots
+                        .iter()
+                        .map(|&s| active[s].as_ref().expect("active").sampling)
+                        .collect();
+                    let step_t0 = Instant::now();
+                    match model.step_batch_spec(&synced_slots, &tokens, k_draft, &samplings) {
+                        Ok(outputs) => {
+                            let step_elapsed = step_t0.elapsed();
+                            let total_emitted: usize = outputs.iter().map(|o| o.tokens.len()).sum();
+                            let mut total_drafted = 0usize;
+                            let mut total_accepted = 0usize;
+                            for o in &outputs {
+                                if o.drafted > 0 {
+                                    total_drafted += o.drafted;
+                                    total_accepted +=
+                                        o.tokens.len().saturating_sub(1).min(o.drafted);
+                                }
                             }
-                        }
-                        control
-                            .metrics
-                            .decode(active_slots.len(), total_emitted, step_elapsed);
-                        if total_drafted > 0 {
                             control
                                 .metrics
-                                .speculation(total_drafted, total_accepted, 0);
-                        }
-                        for (&slot, res) in active_slots.iter().zip(outputs) {
-                            let a = active[slot].as_mut().expect("active");
-                            let accepted = res.tokens.len().saturating_sub(1).min(res.drafted);
-                            if res.drafted > 0 {
-                                a.spec_rounds += 1;
-                                a.spec_accepted += accepted;
-                                if a.job.events.send(Event::Round).is_err() {
+                                .decode(synced_slots.len(), total_emitted, step_elapsed);
+                            if total_drafted > 0 {
+                                control
+                                    .metrics
+                                    .speculation(total_drafted, total_accepted, 0);
+                            }
+                            for (&slot, res) in synced_slots.iter().zip(outputs) {
+                                let a = active[slot].as_mut().expect("active");
+                                let accepted = res.tokens.len().saturating_sub(1).min(res.drafted);
+                                if res.drafted > 0 {
+                                    a.spec_rounds += 1;
+                                    a.spec_accepted += accepted;
+                                    if a.job.events.send(Event::Round).is_err() {
+                                        let fin = active[slot].take().expect("active");
+                                        fin.log_summary();
+                                        model.release_slot(slot);
+                                        let _ = fin.job.events.send(Event::Done(Finish::Stop));
+                                        continue;
+                                    }
+                                }
+                                let mut emit = Vec::with_capacity(res.tokens.len());
+                                let mut hit_stop = false;
+                                for &t in &res.tokens {
+                                    if !a.job.ignore_eos && stop.contains(&t) {
+                                        hit_stop = true;
+                                        break;
+                                    }
+                                    if let Some(tr) = think_reserve {
+                                        if t == tr.think_start {
+                                            a.in_thinking = true;
+                                        } else if t == tr.think_end {
+                                            a.in_thinking = false;
+                                        }
+                                    }
+                                    emit.push(t);
+                                    a.produced += 1;
+                                    if a.produced >= a.job.max_tokens {
+                                        break;
+                                    }
+                                }
+                                let mut forced_next = None;
+                                if !hit_stop
+                                    && a.produced < a.job.max_tokens
+                                    && a.in_thinking
+                                    && a.effective_reserve > 0
+                                    && a.job.max_tokens.saturating_sub(a.produced)
+                                        <= a.effective_reserve
+                                    && let Some(tr) = think_reserve
+                                    && let Some(last_emit) = emit.last_mut()
+                                {
+                                    *last_emit = tr.think_end;
+                                    a.in_thinking = false;
+                                    forced_next = Some(tr.think_end);
+                                }
+                                if !emit.is_empty()
+                                    && a.job.events.send(Event::from_tokens(&emit)).is_err()
+                                {
                                     let fin = active[slot].take().expect("active");
                                     fin.log_summary();
                                     model.release_slot(slot);
                                     let _ = fin.job.events.send(Event::Done(Finish::Stop));
                                     continue;
                                 }
-                            }
-                            let mut emit = Vec::with_capacity(res.tokens.len());
-                            let mut hit_stop = false;
-                            for &t in &res.tokens {
-                                if !a.job.ignore_eos && stop.contains(&t) {
-                                    hit_stop = true;
-                                    break;
+                                if hit_stop {
+                                    let fin = active[slot].take().expect("active");
+                                    fin.log_summary();
+                                    model.release_slot(slot);
+                                    let _ = fin.job.events.send(Event::Done(Finish::Stop));
+                                } else if a.produced >= a.job.max_tokens
+                                    || model.slot_position(slot) >= cap
+                                {
+                                    let fin = active[slot].take().expect("active");
+                                    fin.log_summary();
+                                    model.release_slot(slot);
+                                    let _ = fin.job.events.send(Event::Done(Finish::Length));
+                                } else if let Some(tok) =
+                                    forced_next.or_else(|| res.tokens.last().copied())
+                                {
+                                    a.next_tok = tok;
                                 }
-                                emit.push(t);
-                                a.produced += 1;
-                                if a.produced >= a.job.max_tokens {
-                                    break;
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            for &slot in &synced_slots {
+                                if let Some(fin) = active[slot].take() {
+                                    fin.log_summary();
+                                    model.release_slot(slot);
+                                    let _ = fin.job.events.send(Event::Failed(msg.clone()));
                                 }
-                            }
-                            if !emit.is_empty()
-                                && a.job.events.send(Event::from_tokens(&emit)).is_err()
-                            {
-                                let fin = active[slot].take().expect("active");
-                                fin.log_summary();
-                                model.release_slot(slot);
-                                let _ = fin.job.events.send(Event::Done(Finish::Stop));
-                                continue;
-                            }
-                            if hit_stop {
-                                let fin = active[slot].take().expect("active");
-                                fin.log_summary();
-                                model.release_slot(slot);
-                                let _ = fin.job.events.send(Event::Done(Finish::Stop));
-                            } else if a.produced >= a.job.max_tokens
-                                || model.slot_position(slot) >= cap
-                            {
-                                let fin = active[slot].take().expect("active");
-                                fin.log_summary();
-                                model.release_slot(slot);
-                                let _ = fin.job.events.send(Event::Done(Finish::Length));
-                            } else if let Some(&last) = res.tokens.last() {
-                                a.next_tok = last;
                             }
                         }
                     }
-                    Err(e) => {
-                        let msg = format!("{e:#}");
-                        for &slot in &active_slots {
-                            if let Some(fin) = active[slot].take() {
-                                fin.log_summary();
-                                model.release_slot(slot);
-                                let _ = fin.job.events.send(Event::Failed(msg.clone()));
-                            }
-                        }
+                    ran_batch_spec = true;
+                    unsynced_after_spec = active_slots
+                        .iter()
+                        .copied()
+                        .filter(|s| !synced_slots.contains(s) && active[*s].is_some())
+                        .collect();
+                    if unsynced_after_spec.is_empty() {
+                        continue;
                     }
                 }
-                continue;
             }
         }
 
-        // Batched plain decode across active slots (or only slots at `capacity - 1` when other
-        // slots are MTP-synced so finishing slots retire without desyncing the rest).
-        let step_slots: Vec<usize> = if batch_spec_k > 0 {
+        // Batched plain decode across remaining unsynced slots (or slots at `capacity - 1` so
+        // finishing slots retire without desyncing synced peers).
+        let step_slots: Vec<usize> = if ran_batch_spec {
+            unsynced_after_spec
+        } else if batch_spec_k > 0 {
             let cap = model.capacity();
             let near_cap: Vec<usize> = active_slots
                 .iter()
@@ -606,6 +732,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
         for &s in &step_slots {
             if let Some(a) = active[s].as_mut() {
                 a.spec_synced = false;
+                a.batch_spec_synced = false;
             }
         }
         let step_t0 = Instant::now();
@@ -615,7 +742,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                     .metrics
                     .decode(step_slots.len(), next_ids.len(), step_t0.elapsed());
                 control.metrics.speculation(0, 0, step_slots.len());
-                for (&slot, tok) in step_slots.iter().zip(next_ids) {
+                for (&slot, mut tok) in step_slots.iter().zip(next_ids) {
                     let a = active[slot].as_mut().expect("active");
                     if !a.job.ignore_eos && stop.contains(&tok) {
                         let fin = active[slot].take().expect("active");
@@ -623,6 +750,21 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                         model.release_slot(slot);
                         let _ = fin.job.events.send(Event::Done(Finish::Stop));
                         continue;
+                    }
+                    if let Some(tr) = think_reserve {
+                        if tok == tr.think_start {
+                            a.in_thinking = true;
+                        } else if tok == tr.think_end {
+                            a.in_thinking = false;
+                        } else if a.in_thinking
+                            && a.effective_reserve > 0
+                            && a.produced + 1 < a.job.max_tokens
+                            && a.job.max_tokens.saturating_sub(a.produced + 1)
+                                <= a.effective_reserve
+                        {
+                            tok = tr.think_end;
+                            a.in_thinking = false;
+                        }
                     }
                     if a.job.events.send(Event::from_tokens(&[tok])).is_err() {
                         let fin = active[slot].take().expect("active");
@@ -1117,5 +1259,63 @@ mod tests {
         prompt.push(999);
         prompt.extend(std::iter::repeat_n(4u32, 6));
         assert_eq!(compute_prefix_save_points(&prompt, &stop), vec![132, 152]);
+    }
+
+    #[test]
+    fn thinking_answer_reserve_force_closes_open_think_block() {
+        const THINK_START: u32 = 100;
+        const THINK_END: u32 = 500;
+        let reserve = ThinkReserve {
+            think_start: THINK_START,
+            think_end: THINK_END,
+            reserve: 20,
+        };
+        assert!(prompt_in_thinking(&[1, 2, THINK_START, 3], reserve));
+        assert!(!prompt_in_thinking(
+            &[1, THINK_START, 3, THINK_END, 4],
+            reserve
+        ));
+        assert_eq!(effective_think_reserve(90, 20), 20);
+        assert_eq!(effective_think_reserve(90, 50), 30);
+
+        let engine = start_continuous_batch_with_hook(
+            "test-think-reserve",
+            4,
+            true,
+            vec![999],
+            Some(reserve),
+            || Ok((MockBackend::new(1, 256, true, 999), 256, 1)),
+            |_, _| {},
+        )
+        .expect("engine starts");
+        let (tx, mut rx) = unbounded_channel();
+        // Prompt opens `<think>` and requests 90 tokens -> reserve=20 -> forces `</think>` at token 70.
+        let job = Job::new(
+            vec![1, 2, THINK_START],
+            90,
+            false,
+            greedy_sampling(),
+            tx,
+            Arc::from("tr"),
+        );
+        assert!(engine.submit(vec![job]).is_ok());
+        let mut emitted = Vec::new();
+        while let Some(ev) = rx.blocking_recv() {
+            match ev {
+                Event::SmallTokens(buf, n) => emitted.extend_from_slice(&buf[..usize::from(n)]),
+                Event::Tokens(ts) => emitted.extend(ts),
+                Event::Done(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(emitted.len(), 90);
+        assert_eq!(
+            emitted.iter().position(|&t| t == THINK_END),
+            Some(69),
+            "expected forced </think> at 0-based index 69 (70th token, leaving 20 tokens for answer)"
+        );
+        // Token immediately following </think> must be seeded from THINK_END (MockBackend adds +1).
+        assert_eq!(emitted[70], THINK_END + 1);
+        assert_eq!(engine.stop(), "mock engine stopped");
     }
 }

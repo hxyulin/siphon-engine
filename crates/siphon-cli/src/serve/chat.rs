@@ -6,7 +6,12 @@
 //! JSON string as OpenAI clients send them. Text is encoded with special tokens disabled
 //! and every marker is pushed as its id, so user text cannot forge structural delimiters.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, VecDeque},
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+    path::Path,
+    sync::Mutex,
+};
 
 use anyhow::Context as _;
 use serde_json::{Map, Value};
@@ -208,6 +213,86 @@ fn byte_level_inverse() -> [u16; 512] {
     map
 }
 
+/// Minimum UTF-8 byte length eligible for the per-segment tokenizer cache.
+/// Shorter strings (roles, headers, short turns) tokenize in microseconds without locking.
+const ENCODE_CACHE_MIN_BYTES: usize = 256;
+/// Maximum cached segments in [`EncodeCache`].
+const ENCODE_CACHE_MAX_ENTRIES: usize = 32;
+/// Maximum combined RAM (UTF-8 key + token ids) held by [`EncodeCache`] (16 MiB).
+const ENCODE_CACHE_MAX_BYTES: usize = 16 << 20;
+
+struct EncodeCacheEntry {
+    hash: u64,
+    text: String,
+    ids: Vec<u32>,
+}
+
+impl EncodeCacheEntry {
+    fn byte_len(&self) -> usize {
+        self.text.len() + std::mem::size_of_val(self.ids.as_slice())
+    }
+}
+
+/// Bounded exact-match LRU cache for large repeated text segments (system prompts, tool
+/// schemas, multi-turn histories, and long-context warm next-turn prompts).
+#[derive(Default)]
+struct EncodeCache {
+    entries: VecDeque<EncodeCacheEntry>,
+    bytes: usize,
+}
+
+impl EncodeCache {
+    fn hash_text(text: &str) -> u64 {
+        let mut h = DefaultHasher::new();
+        text.hash(&mut h);
+        h.finish()
+    }
+
+    fn get_into(&mut self, hash: u64, text: &str, out: &mut Vec<u32>) -> bool {
+        let Some(idx) = self
+            .entries
+            .iter()
+            .position(|e| e.hash == hash && e.text.len() == text.len() && e.text == text)
+        else {
+            return false;
+        };
+        if let Some(entry) = self.entries.remove(idx) {
+            out.extend_from_slice(&entry.ids);
+            self.entries.push_front(entry);
+            return true;
+        }
+        false
+    }
+
+    fn insert(&mut self, hash: u64, text: &str, ids: &[u32]) {
+        let entry_bytes = text.len() + std::mem::size_of_val(ids);
+        if entry_bytes > ENCODE_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|e| e.hash == hash && e.text.len() == text.len() && e.text == text)
+            && let Some(old) = self.entries.remove(idx)
+        {
+            self.bytes = self.bytes.saturating_sub(old.byte_len());
+        }
+        while (self.entries.len() >= ENCODE_CACHE_MAX_ENTRIES
+            || self.bytes.saturating_add(entry_bytes) > ENCODE_CACHE_MAX_BYTES)
+            && let Some(evicted) = self.entries.pop_back()
+        {
+            self.bytes = self.bytes.saturating_sub(evicted.byte_len());
+        }
+        let entry = EncodeCacheEntry {
+            hash,
+            text: text.to_owned(),
+            ids: ids.to_vec(),
+        };
+        self.bytes = self.bytes.saturating_add(entry.byte_len());
+        self.entries.push_front(entry);
+    }
+}
+
 /// The checkpoint's tokenizer and its special tokens.
 pub struct Vocab {
     tokenizer: Tokenizer,
@@ -223,6 +308,8 @@ pub struct Vocab {
     special_max: u32,
     /// Precomputed byte table for O(1) decoding with `ByteLevel` tokenizers.
     byte_table: Option<ByteTable>,
+    /// Bounded exact-match LRU cache for large repeated prompt segments.
+    encode_cache: Mutex<EncodeCache>,
     /// Image input, with `--vision`.
     vision: Option<Vision>,
 }
@@ -458,6 +545,7 @@ impl Vocab {
             special_min,
             special_max,
             byte_table,
+            encode_cache: Mutex::new(EncodeCache::default()),
             vision: None,
         })
     }
@@ -481,6 +569,24 @@ impl Vocab {
     /// Appends the ids of `text` to `out`, avoiding a temporary `Vec` allocation.
     pub(crate) fn encode_into(&self, text: &str, out: &mut Vec<u32>) {
         if text.is_empty() {
+            return;
+        }
+        if text.len() >= ENCODE_CACHE_MIN_BYTES {
+            let hash = EncodeCache::hash_text(text);
+            if let Ok(mut cache) = self.encode_cache.lock()
+                && cache.get_into(hash, text, out)
+            {
+                return;
+            }
+            let encoding = self
+                .tokenizer
+                .encode_fast(text, false)
+                .expect("byte-level encoding accepts any text");
+            let ids = encoding.get_ids();
+            out.extend_from_slice(ids);
+            if let Ok(mut cache) = self.encode_cache.lock() {
+                cache.insert(hash, text, ids);
+            }
             return;
         }
         let encoding = self
@@ -538,6 +644,17 @@ impl Vocab {
     #[inline]
     pub fn is_special(&self, id: u32) -> bool {
         id >= self.special_min && id <= self.special_max && self.specials.binary_search(&id).is_ok()
+    }
+
+    /// The `(think_start, think_end)` token ids when the chat protocol uses explicit think tags.
+    #[must_use]
+    pub fn think_ids(&self) -> Option<(u32, u32)> {
+        match self.protocol {
+            ChatProtocol::ChatMl(c) => c.think_start.zip(c.think_end),
+            ChatProtocol::DeepSeek(d) => d.think_start.zip(d.think_end),
+            ChatProtocol::Generic(g) => g.think_start.zip(g.think_end),
+            ChatProtocol::Inkling(_) | ChatProtocol::Llama3(_) | ChatProtocol::Gemma(_) => None,
+        }
     }
 
     /// The ids that end a turn.
@@ -2484,5 +2601,29 @@ pub(crate) mod tests {
                 .render_to(alone, &tools, 0.0, &Ending::Call("other"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn encode_cache_hits_and_evicts_cleanly() {
+        let mut cache = EncodeCache::default();
+        let big_a = "alpha ".repeat(80);
+        let big_b = "beta ".repeat(80);
+        let ha = EncodeCache::hash_text(&big_a);
+        let hb = EncodeCache::hash_text(&big_b);
+
+        let mut out = Vec::new();
+        assert!(!cache.get_into(ha, &big_a, &mut out));
+        cache.insert(ha, &big_a, &[10, 20, 30]);
+        cache.insert(hb, &big_b, &[40, 50]);
+
+        assert!(cache.get_into(ha, &big_a, &mut out));
+        assert_eq!(out, vec![10, 20, 30]);
+        assert!(cache.get_into(hb, &big_b, &mut out));
+        assert_eq!(out, vec![10, 20, 30, 40, 50]);
+
+        // Duplicate insert updates without inflating byte accounting.
+        let bytes_before = cache.bytes;
+        cache.insert(ha, &big_a, &[10, 20, 30]);
+        assert_eq!(cache.bytes, bytes_before);
     }
 }

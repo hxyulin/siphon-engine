@@ -225,6 +225,16 @@ struct ServerOptions {
         value_parser = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
     )]
     default_reasoning_effort: Option<String>,
+    /// Reserve this many completion tokens at the end of `max_tokens` for the final answer by
+    /// force-closing an open `<think>` block (`0` disables, e.g. `512` prevents mid-thought
+    /// truncation under tight `max_tokens` budgets).
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        default_value_t = 0,
+        env = "SIPHON_THINKING_ANSWER_RESERVE"
+    )]
+    thinking_answer_reserve: usize,
     /// Allowed CORS origins (comma-separated or repeated; defaults to permissive `*`).
     #[arg(
         long,
@@ -342,6 +352,9 @@ struct SpecOptions {
     /// Run this DFlash drafter in place of the bundled draft.
     #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
     drafter: Option<PathBuf>,
+    /// Override bundled Qwen 4 MTP weights (`mtp.*`) from another checkpoint directory.
+    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    mtp: Option<PathBuf>,
     /// Select fast, fp8, exact, or a + joined list of draft approximations.
     ///
     /// The list accepts fp8-backbone, fp8-head, fp8-fold, fp8-kv, shortlist,
@@ -687,6 +700,7 @@ impl Cli {
                 queue: server.queue,
                 streams: gpu.streams,
                 drafter: spec.drafter,
+                mtp: spec.mtp,
                 draft: spec.draft,
                 draft_weights: spec.draft_weights,
                 draft_shortlist: spec.draft_shortlist,
@@ -730,6 +744,8 @@ impl Cli {
                 auto_weights,
                 abliterate: self.abliterate,
                 abliterate_scale: self.abliterate_scale,
+                thinking_answer_reserve: server.thinking_answer_reserve,
+                think_ids: None,
             },
             max_images: self.max_images,
             max_video_frames: self.max_video_frames,

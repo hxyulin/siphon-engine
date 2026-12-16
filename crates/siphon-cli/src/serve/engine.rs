@@ -390,6 +390,8 @@ pub struct Options {
     pub streams: usize,
     /// A DFlash draft's export directory, in place of the bundled draft.
     pub drafter: Option<PathBuf>,
+    /// Optional external checkpoint directory providing Qwen 4 `mtp.*` weights.
+    pub mtp: Option<PathBuf>,
     /// The draft's approximations, as `DraftOptions::parse` takes them.
     pub draft: String,
     /// Draft weight override (`auto|bf16|fp8|nvfp4|nvfp4-backbone`).
@@ -471,6 +473,11 @@ pub struct Options {
     pub abliterate: Option<PathBuf>,
     /// Scale multiplier for `--abliterate` (`--abliterate-scale`, default `1.0`).
     pub abliterate_scale: f32,
+    /// Tokens reserved at the end of `max_tokens` for the final answer by force-closing an open
+    /// `<think>` block (`--thinking-answer-reserve`, `0` disables).
+    pub thinking_answer_reserve: usize,
+    /// Optional `(think_start, think_end)` token ids populated from the loaded chat vocab.
+    pub think_ids: Option<(u32, u32)>,
 }
 
 /// `--vision`'s tower, which runs in BF16: its FP8 products drift 3 to 5 times further
@@ -510,6 +517,7 @@ impl Options {
             queue: 8,
             streams: 1,
             drafter: None,
+            mtp: None,
             draft: "fast".to_owned(),
             draft_weights: "auto".to_owned(),
             draft_shortlist: None,
@@ -547,6 +555,8 @@ impl Options {
             auto_weights: false,
             abliterate: None,
             abliterate_scale: 1.0,
+            thinking_answer_reserve: 0,
+            think_ids: None,
         }
     }
 }

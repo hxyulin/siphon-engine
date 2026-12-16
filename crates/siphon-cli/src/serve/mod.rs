@@ -291,7 +291,9 @@ fn serve(args: Args, process_started: SystemTime) -> anyhow::Result<()> {
         Vec::new()
     };
     let sampling = request::SamplingDefaults::load(&args.model_dir)?;
-    let engine = engine::start(&args.engine, vocab.stop_ids(), warmup, calibrate)?;
+    let mut engine_options = args.engine.clone();
+    engine_options.think_ids = vocab.think_ids();
+    let engine = engine::start(&engine_options, vocab.stop_ids(), warmup, calibrate)?;
     let app = Arc::new(openai::App {
         vocab,
         engine,

@@ -21,7 +21,9 @@ use siphon::{BatchMedia, BatchPrefillResult, Qwen4Config, compute_mrope_position
 
 use crate::{
     DeviceIn, DeviceOut, Gpu,
-    gpu::{Cubins, GraphCache, HostMapped, PinnedBuf, capture_graph, sync_event},
+    gpu::{
+        Cubins, GraphCache, HostMapped, PinnedBuf, capture_graph, copy_uva_bytes_async, sync_event,
+    },
     ops::{
         cublaslt::CublasLt,
         linear::{Gemm, Gemv, Linear, Pace, Prefetch, Start},
@@ -42,10 +44,7 @@ use crate::{
         },
         flashhead::MtpFlashHead,
         mtp_adaptive::{MAX_SAMPLED_ADAPTIVE_DRAFT, MtpAdaptiveController},
-        prefix_cache::{
-            GdnRecSnapshot, MtpPrefixSnapshot, QsaKCompSnapshot, QsaKvSnapshot, QsaStateSnapshot,
-            Qwen4PrefixCache, Qwen4PrefixSnapshot,
-        },
+        prefix_cache::{PrefixSlab, Qwen4PrefixCache, Qwen4PrefixSnapshot, SlabRegion},
         vision::Qwen4VisionTower,
         weights::{
             HyperConnectionWeights, PleNgramTable, Qwen4Abliteration, Qwen4AttnWeights,
@@ -335,6 +334,13 @@ impl<T> KvBuf<T> {
         Ok(())
     }
 
+    fn mapped_pages(&self) -> usize {
+        match self {
+            Self::Pooled { pooled, .. } => pooled.pages().len(),
+            Self::Device(_) | Self::Host(_) => 0,
+        }
+    }
+
     fn unmap_all(&mut self) -> anyhow::Result<()> {
         if let Self::Pooled { pooled, .. } = self {
             pooled.unmap_from(0)?;
@@ -469,61 +475,41 @@ impl QsaKvCache {
         }
     }
 
-    fn snapshot(
+    fn append_regions(
         &self,
-        stream: &Arc<CudaStream>,
+        stream: &CudaStream,
         positions: usize,
         cfg: &Qwen4Config,
-    ) -> anyhow::Result<QsaKvSnapshot> {
+        out: &mut Vec<(u64, usize)>,
+    ) {
+        if positions == 0 {
+            return;
+        }
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let scale_dim = cfg.num_key_value_heads * (cfg.head_dim / 32);
         match self {
-            Self::Bf16 { k, v } => Ok(QsaKvSnapshot::Bf16 {
-                k: stream.clone_dtoh(&k.slice(..positions * kv_dim))?,
-                v: stream.clone_dtoh(&v.slice(..positions * kv_dim))?,
-            }),
+            Self::Bf16 { k, v } => {
+                let bytes = positions * kv_dim * std::mem::size_of::<bf16>();
+                out.push((k.device_ptr(stream).0, bytes));
+                out.push((v.device_ptr(stream).0, bytes));
+            }
             Self::Fp8Gpu { k_q, k_s, v_q, v_s } | Self::Fp8Host { k_q, k_s, v_q, v_s } => {
-                Ok(QsaKvSnapshot::Quant {
-                    k_q: stream.clone_dtoh(&k_q.slice(..positions * kv_dim))?,
-                    k_s: stream.clone_dtoh(&k_s.slice(..positions * scale_dim))?,
-                    v_q: stream.clone_dtoh(&v_q.slice(..positions * kv_dim))?,
-                    v_s: stream.clone_dtoh(&v_s.slice(..positions * scale_dim))?,
-                })
+                let q_bytes = positions * kv_dim;
+                let s_bytes = positions * scale_dim * std::mem::size_of::<bf16>();
+                out.push((k_q.device_ptr(stream).0, q_bytes));
+                out.push((k_s.device_ptr(stream).0, s_bytes));
+                out.push((v_q.device_ptr(stream).0, q_bytes));
+                out.push((v_s.device_ptr(stream).0, s_bytes));
             }
-            Self::Nvfp4Host { k_q, k_s, v_q, v_s } => Ok(QsaKvSnapshot::Quant {
-                k_q: stream.clone_dtoh(&k_q.slice(..positions * (kv_dim / 2)))?,
-                k_s: stream.clone_dtoh(&k_s.slice(..positions * scale_dim))?,
-                v_q: stream.clone_dtoh(&v_q.slice(..positions * (kv_dim / 2)))?,
-                v_s: stream.clone_dtoh(&v_s.slice(..positions * scale_dim))?,
-            }),
+            Self::Nvfp4Host { k_q, k_s, v_q, v_s } => {
+                let q_bytes = positions * (kv_dim / 2);
+                let s_bytes = positions * scale_dim * std::mem::size_of::<bf16>();
+                out.push((k_q.device_ptr(stream).0, q_bytes));
+                out.push((k_s.device_ptr(stream).0, s_bytes));
+                out.push((v_q.device_ptr(stream).0, q_bytes));
+                out.push((v_s.device_ptr(stream).0, s_bytes));
+            }
         }
-    }
-
-    fn restore(&mut self, stream: &Arc<CudaStream>, snap: &QsaKvSnapshot) -> anyhow::Result<()> {
-        match (self, snap) {
-            (Self::Bf16 { k, v }, QsaKvSnapshot::Bf16 { k: sk, v: sv }) => {
-                stream.memcpy_htod(sk, &mut k.slice_mut(..sk.len()))?;
-                stream.memcpy_htod(sv, &mut v.slice_mut(..sv.len()))?;
-            }
-            (
-                Self::Fp8Gpu { k_q, k_s, v_q, v_s }
-                | Self::Fp8Host { k_q, k_s, v_q, v_s }
-                | Self::Nvfp4Host { k_q, k_s, v_q, v_s },
-                QsaKvSnapshot::Quant {
-                    k_q: skq,
-                    k_s: sks,
-                    v_q: svq,
-                    v_s: svs,
-                },
-            ) => {
-                stream.memcpy_htod(skq, &mut k_q.slice_mut(..skq.len()))?;
-                stream.memcpy_htod(sks, &mut k_s.slice_mut(..sks.len()))?;
-                stream.memcpy_htod(svq, &mut v_q.slice_mut(..svq.len()))?;
-                stream.memcpy_htod(svs, &mut v_s.slice_mut(..svs.len()))?;
-            }
-            _ => bail!("QSA KV snapshot format mismatch"),
-        }
-        Ok(())
     }
 
     fn needed_pages(&self, positions: usize, cfg: &Qwen4Config) -> (usize, usize) {
@@ -591,6 +577,20 @@ impl QsaKvCache {
             }
         }
         Ok(())
+    }
+
+    fn mapped_pages(&self) -> (usize, usize) {
+        match self {
+            Self::Bf16 { k, v } => (k.mapped_pages() + v.mapped_pages(), 0),
+            Self::Fp8Gpu { k_q, k_s, v_q, v_s } => (
+                k_q.mapped_pages() + k_s.mapped_pages() + v_q.mapped_pages() + v_s.mapped_pages(),
+                0,
+            ),
+            Self::Fp8Host { k_q, k_s, v_q, v_s } | Self::Nvfp4Host { k_q, k_s, v_q, v_s } => (
+                0,
+                k_q.mapped_pages() + k_s.mapped_pages() + v_q.mapped_pages() + v_s.mapped_pages(),
+            ),
+        }
     }
 
     fn unmap_all(&mut self) -> anyhow::Result<()> {
@@ -1048,22 +1048,12 @@ impl GdnRecurrentBuf {
         Ok(())
     }
 
-    fn snapshot(&self, stream: &Arc<CudaStream>) -> anyhow::Result<GdnRecSnapshot> {
+    fn byte_len(&self) -> usize {
         match self {
-            Self::F32(b) => Ok(GdnRecSnapshot::F32(stream.clone_dtoh(b)?)),
-            Self::U16 { buf, .. } => Ok(GdnRecSnapshot::U16(stream.clone_dtoh(buf)?)),
-            Self::Fp8(b) => Ok(GdnRecSnapshot::Fp8(stream.clone_dtoh(b)?)),
+            Self::F32(b) => b.len() * std::mem::size_of::<f32>(),
+            Self::U16 { buf, .. } => buf.len() * std::mem::size_of::<u16>(),
+            Self::Fp8(b) => b.len(),
         }
-    }
-
-    fn restore(&mut self, stream: &Arc<CudaStream>, snap: &GdnRecSnapshot) -> anyhow::Result<()> {
-        match (self, snap) {
-            (Self::F32(b), GdnRecSnapshot::F32(s)) => stream.memcpy_htod(s, b)?,
-            (Self::U16 { buf, .. }, GdnRecSnapshot::U16(s)) => stream.memcpy_htod(s, buf)?,
-            (Self::Fp8(b), GdnRecSnapshot::Fp8(s)) => stream.memcpy_htod(s, b)?,
-            _ => bail!("GDN recurrent state snapshot format mismatch"),
-        }
-        Ok(())
     }
 
     fn device_ptr(&self, stream: &Arc<CudaStream>) -> u64 {
@@ -1422,47 +1412,27 @@ impl KCompCache {
         }
     }
 
-    fn snapshot(
+    fn append_region(
         &self,
-        stream: &Arc<CudaStream>,
+        stream: &CudaStream,
         groups: usize,
         idx_dim: usize,
-    ) -> anyhow::Result<QsaKCompSnapshot> {
-        match self {
-            Self::Bf16(b) => {
-                let elems = groups * idx_dim;
-                Ok(QsaKCompSnapshot::Bf16(if elems > 0 {
-                    stream.clone_dtoh(&b.slice(..elems))?
-                } else {
-                    Vec::new()
-                }))
-            }
-            Self::Fp8(b) => {
-                let bytes = groups.div_ceil(8) * Qwen4IndexerMode::FP8_BLOCK_BYTES;
-                Ok(QsaKCompSnapshot::Fp8(if bytes > 0 {
-                    stream.clone_dtoh(&b.slice(..bytes))?
-                } else {
-                    Vec::new()
-                }))
-            }
+        out: &mut Vec<(u64, usize)>,
+    ) {
+        let bytes = match self {
+            Self::Bf16(_) => groups * idx_dim * std::mem::size_of::<bf16>(),
+            Self::Fp8(_) => groups.div_ceil(8) * Qwen4IndexerMode::FP8_BLOCK_BYTES,
+        };
+        if bytes > 0 {
+            out.push((self.device_ptr_u64(stream), bytes));
         }
     }
 
-    fn restore(&mut self, stream: &Arc<CudaStream>, snap: &QsaKCompSnapshot) -> anyhow::Result<()> {
-        match (self, snap) {
-            (Self::Bf16(b), QsaKCompSnapshot::Bf16(s)) => {
-                if !s.is_empty() {
-                    stream.memcpy_htod(s, &mut b.slice_mut(..s.len()))?;
-                }
-            }
-            (Self::Fp8(b), QsaKCompSnapshot::Fp8(s)) => {
-                if !s.is_empty() {
-                    stream.memcpy_htod(s, &mut b.slice_mut(..s.len()))?;
-                }
-            }
-            _ => bail!("QSA compressed indexer snapshot format mismatch"),
+    fn mapped_pages(&self) -> usize {
+        match self {
+            Self::Bf16(b) => b.mapped_pages(),
+            Self::Fp8(b) => b.mapped_pages(),
         }
-        Ok(())
     }
 
     fn unmap_all(&mut self) -> anyhow::Result<()> {
@@ -1526,43 +1496,37 @@ impl QsaState {
         self.kv.ensure_mapped(positions, cfg, stream)
     }
 
-    fn snapshot(
+    fn append_regions(
         &self,
-        stream: &Arc<CudaStream>,
+        stream: &CudaStream,
         positions: usize,
         cfg: &Qwen4Config,
-    ) -> anyhow::Result<QsaStateSnapshot> {
+        kv_kind: PrefixRegionKind,
+        out: &mut Vec<(u64, usize, PrefixRegionKind)>,
+    ) {
+        out.push((
+            self.idx_tail.device_ptr(stream).0,
+            self.idx_tail.len() * std::mem::size_of::<bf16>(),
+            PrefixRegionKind::Mutable,
+        ));
         let groups = positions.div_ceil(cfg.indexer_compress_ratio);
-        Ok(QsaStateSnapshot {
-            idx_tail: stream.clone_dtoh(&self.idx_tail)?,
-            k_comp: self
-                .k_comp_cache
-                .snapshot(stream, groups, cfg.indexer_head_dim)?,
-            kv: if positions > 0 {
-                self.kv.snapshot(stream, positions, cfg)?
-            } else {
-                match self.kv {
-                    QsaKvCache::Bf16 { .. } => QsaKvSnapshot::Bf16 {
-                        k: Vec::new(),
-                        v: Vec::new(),
-                    },
-                    QsaKvCache::Fp8Gpu { .. }
-                    | QsaKvCache::Fp8Host { .. }
-                    | QsaKvCache::Nvfp4Host { .. } => QsaKvSnapshot::Quant {
-                        k_q: Vec::new(),
-                        k_s: Vec::new(),
-                        v_q: Vec::new(),
-                        v_s: Vec::new(),
-                    },
-                }
-            },
-        })
+        let mut comp_tmp = Vec::with_capacity(1);
+        self.k_comp_cache
+            .append_region(stream, groups, cfg.indexer_head_dim, &mut comp_tmp);
+        for (ptr, bytes) in comp_tmp {
+            out.push((ptr, bytes, PrefixRegionKind::Mutable));
+        }
+        let mut kv_tmp = Vec::with_capacity(4);
+        self.kv.append_regions(stream, positions, cfg, &mut kv_tmp);
+        for (ptr, bytes) in kv_tmp {
+            out.push((ptr, bytes, kv_kind));
+        }
     }
 
-    fn restore(&mut self, stream: &Arc<CudaStream>, snap: &QsaStateSnapshot) -> anyhow::Result<()> {
-        stream.memcpy_htod(&snap.idx_tail, &mut self.idx_tail)?;
-        self.k_comp_cache.restore(stream, &snap.k_comp)?;
-        self.kv.restore(stream, &snap.kv)
+    fn mapped_pages(&self) -> (usize, usize) {
+        let idx_pages = self.k_comp_cache.mapped_pages();
+        let (kv_gpu, kv_host) = self.kv.mapped_pages();
+        (idx_pages + kv_gpu, kv_host)
     }
 
     fn unmap_all(&mut self) -> anyhow::Result<()> {
@@ -1589,6 +1553,16 @@ enum LayerState {
     Full(QsaState),
 }
 
+/// Classification of a prefix-snapshot state region for live-slot zero-copy restore.
+/// Append-only KV regions (`FullKv`, `MtpKv`) are skipped on restore when the target slot
+/// already holds the exact prefix in its mapped KV buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefixRegionKind {
+    Mutable,
+    FullKv,
+    MtpKv,
+}
+
 /// Independent sequence state for batched decode slots `1..max_batch` (slot `0` lives directly
 /// on [`Qwen4Model`] so single-stream decode incurs zero indirection or extra VRAM).
 struct ExtraSlotState {
@@ -1597,6 +1571,10 @@ struct ExtraSlotState {
     ple_hist_host: [i64; 2],
     pos: usize,
     rope_delta: i32,
+    slot_active: bool,
+    live_kv_key: Vec<u32>,
+    live_kv_rope_delta: i32,
+    live_kv_mtp_pos: usize,
 }
 
 impl ExtraSlotState {
@@ -1653,6 +1631,10 @@ impl ExtraSlotState {
             ple_hist_host: [eos, eos],
             pos: 0,
             rope_delta: 0,
+            slot_active: false,
+            live_kv_key: Vec::new(),
+            live_kv_rope_delta: 0,
+            live_kv_mtp_pos: 0,
         })
     }
 }
@@ -3495,7 +3477,9 @@ impl PleStage {
                     PleNgramTable::MmapFp8 { .. } => {
                         return Ok(Some(Self::Fp8(HostMapped::alloc_zeros(stream, total)?)));
                     }
-                    PleNgramTable::MmapBf16 { .. } | PleNgramTable::MmapHint4XL { .. } => {
+                    PleNgramTable::MmapBf16 { .. }
+                    | PleNgramTable::MmapHint4XL { .. }
+                    | PleNgramTable::MmapNvfp4 { .. } => {
                         return Ok(Some(Self::Bf16(HostMapped::alloc_zeros(stream, total)?)));
                     }
                     PleNgramTable::Fp8 { .. } | PleNgramTable::Bf16 { .. } => {}
@@ -3582,7 +3566,9 @@ fn run_ple_gather(
                 rows * 2 * heads_per_ngram * ple_head_dim,
             )
         }
-        PleNgramTable::MmapBf16 { .. } | PleNgramTable::MmapHint4XL { .. } => {
+        PleNgramTable::MmapBf16 { .. }
+        | PleNgramTable::MmapHint4XL { .. }
+        | PleNgramTable::MmapNvfp4 { .. } => {
             let Some(PleStage::Bf16(buf)) = stage else {
                 bail!("missing BF16 PLE staging buffer for mmap PLE table");
             };
@@ -3661,7 +3647,9 @@ fn run_ple_gather_readonly(
                 rows * 2 * heads_per_ngram * ple_head_dim,
             )
         }
-        PleNgramTable::MmapBf16 { .. } | PleNgramTable::MmapHint4XL { .. } => {
+        PleNgramTable::MmapBf16 { .. }
+        | PleNgramTable::MmapHint4XL { .. }
+        | PleNgramTable::MmapNvfp4 { .. } => {
             let Some(PleStage::Bf16(buf)) = stage else {
                 bail!("missing BF16 PLE staging buffer for mmap PLE table");
             };
@@ -4272,6 +4260,9 @@ pub struct Qwen4Model {
     verify: Option<VerifyRuntime>,
     mtp: Option<MtpRuntime>,
     dflash2: Option<Qwen4Dflash2Runtime>,
+    /// True when `dflash2`'s sliding KV rings match slot 0's current position (invalidated by
+    /// multi-stream `step_batch` / `step_batch_spec` stepping slot 0 without DFlash 2).
+    dflash2_slot0_valid: bool,
     vision: Option<Qwen4VisionTower>,
     abliteration: Option<Qwen4Abliteration>,
     kv_mode: Qwen4KvMode,
@@ -4281,6 +4272,13 @@ pub struct Qwen4Model {
     capacity: usize,
     pos: usize,
     rope_delta: i32,
+    /// True while a request currently owns slot 0 (`false` after `release_slot(0)`).
+    slot0_active: bool,
+    /// Prefix key whose append-only Full-Attention (and optionally MTP) KV currently sits live
+    /// in slot 0's mapped buffers across `release_slot(0)` for zero-copy warm restores.
+    live_kv_key: Vec<u32>,
+    live_kv_rope_delta: i32,
+    live_kv_mtp_pos: usize,
     decode_graphs: GraphCache<(bool, bool)>,
     batch: Option<BatchRuntime>,
     prefix_cache: Option<Qwen4PrefixCache>,
@@ -4609,6 +4607,7 @@ impl Qwen4Model {
             verify,
             mtp,
             dflash2: None,
+            dflash2_slot0_valid: false,
             vision: None,
             abliteration: None,
             kv_mode,
@@ -4618,6 +4617,10 @@ impl Qwen4Model {
             capacity,
             pos: 0,
             rope_delta: 0,
+            slot0_active: false,
+            live_kv_key: Vec::new(),
+            live_kv_rope_delta: 0,
+            live_kv_mtp_pos: 0,
             decode_graphs: GraphCache::default(),
             batch: None,
             prefix_cache: None,
@@ -4739,6 +4742,7 @@ impl Qwen4Model {
             causal_block,
         )?;
         self.dflash2 = Some(runtime);
+        self.dflash2_slot0_valid = true;
         self.decode_graphs.clear();
         if let Some(mtp) = &mut self.mtp {
             mtp.draft_graphs.clear();
@@ -5335,6 +5339,9 @@ impl Qwen4Model {
         }
         self.pos = 0;
         self.rope_delta = 0;
+        self.live_kv_key.clear();
+        self.live_kv_rope_delta = 0;
+        self.live_kv_mtp_pos = 0;
         Ok(())
     }
 
@@ -5386,6 +5393,24 @@ impl Qwen4Model {
         Ok(())
     }
 
+    fn layers_mapped_pages(layers: &[LayerState], mtp: Option<&QsaState>) -> (usize, usize) {
+        let mut gpu = 0usize;
+        let mut host = 0usize;
+        for state in layers {
+            if let LayerState::Full(q) = state {
+                let (g, h) = q.mapped_pages();
+                gpu += g;
+                host += h;
+            }
+        }
+        if let Some(m) = mtp {
+            let (g, h) = m.mapped_pages();
+            gpu += g;
+            host += h;
+        }
+        (gpu, host)
+    }
+
     fn layers_unmap_all(
         layers: &mut [LayerState],
         mtp: Option<&mut QsaState>,
@@ -5401,8 +5426,82 @@ impl Qwen4Model {
         Ok(())
     }
 
+    /// Reclaims lazily retained VMM pages from idle (`!slot_active`) slots whenever the pool
+    /// does not currently have `(need_gpu, need_host)` free pages. Never evicts `protect_slot`.
+    fn reclaim_idle_slots_if_needed(
+        &mut self,
+        need_gpu: usize,
+        need_host: usize,
+        protect_slot: Option<usize>,
+    ) -> anyhow::Result<()> {
+        let Some(pools) = self.kv_pools.clone() else {
+            return Ok(());
+        };
+        let satisfied = || {
+            need_gpu <= pools.gpu.free_pages()
+                && pools
+                    .host
+                    .as_ref()
+                    .is_none_or(|hp| need_host <= hp.free_pages())
+        };
+        if satisfied() {
+            return Ok(());
+        }
+        let mut synced = false;
+        let mut ensure_synced = |stream: &Arc<CudaStream>| -> anyhow::Result<()> {
+            if !synced {
+                stream.synchronize()?;
+                synced = true;
+            }
+            Ok(())
+        };
+        if protect_slot != Some(0) && !self.slot0_active {
+            let (g, h) =
+                Self::layers_mapped_pages(&self.layers, self.mtp.as_ref().map(|m| &m.state));
+            if g > 0 || h > 0 {
+                ensure_synced(&self.stream)?;
+                Self::layers_unmap_all(&mut self.layers, self.mtp.as_mut().map(|m| &mut m.state))?;
+                self.live_kv_key.clear();
+                self.live_kv_mtp_pos = 0;
+                if satisfied() {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(batch_rt) = self.batch.as_mut() {
+            let extra_len = batch_rt.extra_slots.len();
+            for i in 0..extra_len {
+                let s = i + 1;
+                if protect_slot == Some(s) || batch_rt.extra_slots[i].slot_active {
+                    continue;
+                }
+                let em_ref = batch_rt
+                    .spec
+                    .as_ref()
+                    .and_then(|sp| sp.extra_mtp.get(i))
+                    .map(|m| &m.state);
+                let (g, h) = Self::layers_mapped_pages(&batch_rt.extra_slots[i].layers, em_ref);
+                if g > 0 || h > 0 {
+                    ensure_synced(&self.stream)?;
+                    let em = batch_rt
+                        .spec
+                        .as_mut()
+                        .and_then(|sp| sp.extra_mtp.get_mut(i))
+                        .map(|m| &mut m.state);
+                    Self::layers_unmap_all(&mut batch_rt.extra_slots[i].layers, em)?;
+                    batch_rt.extra_slots[i].live_kv_key.clear();
+                    batch_rt.extra_slots[i].live_kv_mtp_pos = 0;
+                    if satisfied() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_active_mapped(&mut self, target_positions: usize) -> anyhow::Result<()> {
-        let Some(pools) = &self.kv_pools else {
+        let Some(pools) = self.kv_pools.clone() else {
             return Ok(());
         };
         let target = target_positions.min(self.capacity);
@@ -5415,6 +5514,7 @@ impl Qwen4Model {
         if need_gpu == 0 && need_host == 0 {
             return Ok(());
         }
+        self.reclaim_idle_slots_if_needed(need_gpu, need_host, Some(0))?;
         let free_gpu = pools.gpu.free_pages();
         ensure!(
             need_gpu <= free_gpu,
@@ -5449,6 +5549,9 @@ impl Qwen4Model {
         capacity: usize,
         slot0_layers: &mut [LayerState],
         slot0_pos: usize,
+        slot0_active: bool,
+        slot0_live_key: &mut Vec<u32>,
+        slot0_live_mtp_pos: &mut usize,
         mut slot0_mtp: Option<&mut QsaState>,
         extra_slots: &mut [ExtraSlotState],
         mut extra_mtp: Option<&mut [ExtraMtpSlot]>,
@@ -5475,6 +5578,49 @@ impl Qwen4Model {
         }
         if need_gpu == 0 && need_host == 0 {
             return Ok(());
+        }
+        let satisfied = || {
+            need_gpu <= pools.gpu.free_pages()
+                && pools
+                    .host
+                    .as_ref()
+                    .is_none_or(|hp| need_host <= hp.free_pages())
+        };
+        if !satisfied() {
+            let mut synced = false;
+            if !slot0_active && !slots.contains(&0) {
+                let (g, h) = Self::layers_mapped_pages(slot0_layers, slot0_mtp.as_deref());
+                if g > 0 || h > 0 {
+                    stream.synchronize()?;
+                    synced = true;
+                    Self::layers_unmap_all(slot0_layers, slot0_mtp.as_deref_mut())?;
+                    slot0_live_key.clear();
+                    *slot0_live_mtp_pos = 0;
+                }
+            }
+            if !satisfied() {
+                for (i, extra) in extra_slots.iter_mut().enumerate() {
+                    let s = i + 1;
+                    if extra.slot_active || slots.contains(&s) {
+                        continue;
+                    }
+                    let em_ref = extra_mtp.as_deref().map(|v| &v[i].state);
+                    let (g, h) = Self::layers_mapped_pages(&extra.layers, em_ref);
+                    if g > 0 || h > 0 {
+                        if !synced {
+                            stream.synchronize()?;
+                            synced = true;
+                        }
+                        let em = extra_mtp.as_deref_mut().map(|v| &mut v[i].state);
+                        Self::layers_unmap_all(&mut extra.layers, em)?;
+                        extra.live_kv_key.clear();
+                        extra.live_kv_mtp_pos = 0;
+                        if satisfied() {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         let free_gpu = pools.gpu.free_pages();
         ensure!(
@@ -5510,8 +5656,8 @@ impl Qwen4Model {
         Ok(())
     }
 
-    /// Returns `true` when `slot` has enough free pooled GPU and host pages (if pooled) to hold
-    /// `target_positions` tokens.
+    /// Returns `true` when `slot` has enough free (plus idle-reclaimable) pooled GPU and host
+    /// pages to hold `target_positions` tokens.
     #[must_use]
     pub fn can_admit_slot(&self, slot: usize, target_positions: usize) -> bool {
         if target_positions > self.capacity {
@@ -5541,23 +5687,55 @@ impl Qwen4Model {
                 .map(|m| &m.state);
             Self::layers_needed_pages(&extra.layers, em, target_positions, &self.config)
         };
-        if need_gpu > pools.gpu.free_pages() {
+        let mut reclaim_gpu = 0usize;
+        let mut reclaim_host = 0usize;
+        if slot != 0 && !self.slot0_active {
+            let (g, h) =
+                Self::layers_mapped_pages(&self.layers, self.mtp.as_ref().map(|m| &m.state));
+            reclaim_gpu += g;
+            reclaim_host += h;
+        }
+        if let Some(batch_rt) = &self.batch {
+            for (i, extra) in batch_rt.extra_slots.iter().enumerate() {
+                if i + 1 == slot || extra.slot_active {
+                    continue;
+                }
+                let em = batch_rt
+                    .spec
+                    .as_ref()
+                    .and_then(|sp| sp.extra_mtp.get(i))
+                    .map(|m| &m.state);
+                let (g, h) = Self::layers_mapped_pages(&extra.layers, em);
+                reclaim_gpu += g;
+                reclaim_host += h;
+            }
+        }
+        if need_gpu > pools.gpu.free_pages().saturating_add(reclaim_gpu) {
             return false;
         }
         pools
             .host
             .as_ref()
-            .is_none_or(|hp| need_host <= hp.free_pages())
+            .is_none_or(|hp| need_host <= hp.free_pages().saturating_add(reclaim_host))
     }
 
-    /// Synchronizes queued GPU work and unmaps all VMM KV/indexer pages held by `slot`,
-    /// returning them to the shared [`Qwen4KvPools`]. No-op when not in pooled mode.
+    /// Marks `slot` idle while lazily retaining its mapped VMM pages and live KV prefix metadata
+    /// so back-to-back multi-turn requests hitting the same prefix avoid `cuMemUnmap`/`cuMemMap`
+    /// syscalls and skip copying append-only KV caches. Retained pages are automatically reclaimed
+    /// on demand whenever another slot needs pool capacity.
     ///
     /// # Errors
     ///
-    /// Returns an error if `slot` is out of range or CUDA synchronization/unmapping fails.
+    /// Returns an error if `slot` is out of range or CUDA synchronization fails.
     pub fn release_slot(&mut self, slot: usize) -> anyhow::Result<()> {
         if self.kv_pools.is_none() {
+            if slot == 0 {
+                self.slot0_active = false;
+            } else if let Some(batch_rt) = self.batch.as_mut()
+                && let Some(extra) = batch_rt.extra_slots.get_mut(slot - 1)
+            {
+                extra.slot_active = false;
+            }
             return Ok(());
         }
         self.wait_batch_spec_commit()?;
@@ -5565,11 +5743,11 @@ impl Qwen4Model {
         if slot == 0 {
             self.pos = 0;
             self.rope_delta = 0;
+            self.slot0_active = false;
             if let Some(mtp) = &mut self.mtp {
                 mtp.pos = 0;
                 mtp.pending_t1 = None;
             }
-            Self::layers_unmap_all(&mut self.layers, self.mtp.as_mut().map(|m| &mut m.state))?;
             return Ok(());
         }
         let batch_rt = self.batch.as_mut().context("batch runtime not reserved")?;
@@ -5579,25 +5757,55 @@ impl Qwen4Model {
             .with_context(|| format!("slot {slot} out of range"))?;
         extra.pos = 0;
         extra.rope_delta = 0;
-        let em = batch_rt
+        extra.slot_active = false;
+        if let Some(m) = batch_rt
             .spec
             .as_mut()
             .and_then(|sp| sp.extra_mtp.get_mut(slot - 1))
-            .map(|m| {
-                m.pos = 0;
-                &mut m.state
-            });
-        Self::layers_unmap_all(&mut extra.layers, em)
+        {
+            m.pos = 0;
+        }
+        Ok(())
     }
 
-    /// Releases VMM pages held by every slot (`0..max_batch`).
+    /// Unconditionally synchronizes and unmaps VMM pages held by every slot (`0..max_batch`).
     ///
     /// # Errors
     ///
     /// Returns an error if CUDA synchronization or unmapping fails.
     pub fn release_all_slots(&mut self) -> anyhow::Result<()> {
-        for s in 0..self.max_batch() {
-            self.release_slot(s)?;
+        if self.kv_pools.is_none() {
+            return Ok(());
+        }
+        self.wait_batch_spec_commit()?;
+        self.stream.synchronize()?;
+        self.pos = 0;
+        self.rope_delta = 0;
+        self.slot0_active = false;
+        self.live_kv_key.clear();
+        self.live_kv_mtp_pos = 0;
+        if let Some(mtp) = &mut self.mtp {
+            mtp.pos = 0;
+            mtp.pending_t1 = None;
+        }
+        Self::layers_unmap_all(&mut self.layers, self.mtp.as_mut().map(|m| &mut m.state))?;
+        if let Some(batch_rt) = self.batch.as_mut() {
+            for (i, extra) in batch_rt.extra_slots.iter_mut().enumerate() {
+                extra.pos = 0;
+                extra.rope_delta = 0;
+                extra.slot_active = false;
+                extra.live_kv_key.clear();
+                extra.live_kv_mtp_pos = 0;
+                let em = batch_rt
+                    .spec
+                    .as_mut()
+                    .and_then(|sp| sp.extra_mtp.get_mut(i))
+                    .map(|m| {
+                        m.pos = 0;
+                        &mut m.state
+                    });
+                Self::layers_unmap_all(&mut extra.layers, em)?;
+            }
         }
         Ok(())
     }
@@ -11237,7 +11445,8 @@ impl Qwen4Model {
                 hyper_normed_ready = false;
             }
 
-            if let Some(dflash2) = &mut self.dflash2
+            if self.dflash2_slot0_valid
+                && let Some(dflash2) = &mut self.dflash2
                 && dflash2.weights.feature_source == Dflash2FeatureSource::PostLayerHcMean
                 && let Some(tap_idx) = dflash2.tap_index(l)
             {
@@ -11274,7 +11483,8 @@ impl Qwen4Model {
             rows,
             hyper_normed_ready,
         )?;
-        if let Some(dflash2) = &mut self.dflash2
+        if self.dflash2_slot0_valid
+            && let Some(dflash2) = &mut self.dflash2
             && dflash2.weights.feature_source == Dflash2FeatureSource::PostNextHcMix
             && let Some(tap_idx) = dflash2.tap_index(cfg.num_hidden_layers - 1)
         {
@@ -13519,6 +13729,9 @@ impl Qwen4Model {
         self.ple_hist_host = [eos, eos];
         self.pos = 0;
         self.rope_delta = 0;
+        self.live_kv_key.clear();
+        self.live_kv_rope_delta = 0;
+        self.live_kv_mtp_pos = 0;
         Ok(())
     }
 
@@ -13561,13 +13774,84 @@ impl Qwen4Model {
         res
     }
 
-    /// Snapshots the currently active slot (slot 0, or a swapped-in extra slot) at `self.pos`
-    /// into host RAM for the prefix cache.
-    fn capture_active_prefix_snapshot(
+    /// Collects `(device_ptr, byte_len, kind)` entries for every state buffer in the active slot in
+    /// a deterministic order for zero-sync contiguous-slab prefix capture and live-slot KV-skip restore.
+    fn collect_active_prefix_regions(
         &self,
+        pos: usize,
+        mtp_pos: Option<usize>,
+        include_dflash2: bool,
+    ) -> (Vec<(u64, usize, PrefixRegionKind)>, usize) {
+        let mut out = Vec::with_capacity(self.layers.len() * 4 + 32);
+        for layer in &self.layers {
+            match layer {
+                LayerState::Linear(g) => {
+                    out.push((
+                        g.conv.device_ptr(&self.stream).0,
+                        g.conv.len() * std::mem::size_of::<bf16>(),
+                        PrefixRegionKind::Mutable,
+                    ));
+                    out.push((
+                        g.recurrent.device_ptr(&self.stream),
+                        g.recurrent.byte_len(),
+                        PrefixRegionKind::Mutable,
+                    ));
+                }
+                LayerState::Full(q) => {
+                    q.append_regions(
+                        &self.stream,
+                        pos,
+                        &self.config,
+                        PrefixRegionKind::FullKv,
+                        &mut out,
+                    );
+                }
+            }
+        }
+        for p in self.ple_states.iter().flatten() {
+            out.push((
+                p.conv.device_ptr(&self.stream).0,
+                p.conv.len() * std::mem::size_of::<bf16>(),
+                PrefixRegionKind::Mutable,
+            ));
+        }
+        if let (Some(m), Some(mp)) = (&self.mtp, mtp_pos) {
+            m.state.append_regions(
+                &self.stream,
+                mp,
+                &self.config,
+                PrefixRegionKind::MtpKv,
+                &mut out,
+            );
+            out.push((
+                m.last_target_hyper.device_ptr(&self.stream).0,
+                m.last_target_hyper.len() * std::mem::size_of::<bf16>(),
+                PrefixRegionKind::Mutable,
+            ));
+        }
+        let pre_df = out.len();
+        if include_dflash2 && let Some(dflash2) = &self.dflash2 {
+            let mut df_tmp = Vec::with_capacity(16);
+            dflash2.append_regions(&self.stream, &mut df_tmp);
+            for (ptr, bytes) in df_tmp {
+                out.push((ptr, bytes, PrefixRegionKind::Mutable));
+            }
+        }
+        let dflash2_regions = out.len() - pre_df;
+        (out, dflash2_regions)
+    }
+
+    /// Snapshots the currently active slot (slot 0, or a swapped-in extra slot) at `self.pos`
+    /// into a single contiguous GPU VRAM slab (`~1.5 TB/s` async `DtoD`) when VRAM allows, or a
+    /// page-locked UVA host slab (`HostMapped` async DMA) when VRAM is tight.
+    fn capture_active_prefix_snapshot(
+        &mut self,
         key: &[u32],
         raw_tokens: &[u32],
     ) -> anyhow::Result<Qwen4PrefixSnapshot> {
+        const ALIGN: usize = 256;
+        const GPU_PREFIX_RESERVE: usize = 512 << 20;
+
         let pos = self.pos;
         ensure!(
             pos > 0 && key.len() == pos && raw_tokens.len() == pos,
@@ -13575,81 +13859,150 @@ impl Qwen4Model {
             key.len(),
             raw_tokens.len()
         );
-        let mut gdn_conv = Vec::new();
-        let mut gdn_rec = Vec::new();
-        let mut qsa = Vec::new();
-        for layer in &self.layers {
-            match layer {
-                LayerState::Linear(g) => {
-                    gdn_conv.push(self.stream.clone_dtoh(&g.conv)?);
-                    gdn_rec.push(g.recurrent.snapshot(&self.stream)?);
-                }
-                LayerState::Full(q) => {
-                    qsa.push(q.snapshot(&self.stream, pos, &self.config)?);
+        let mtp_pos = self.mtp.as_ref().map(|m| m.pos);
+        let (src_regions, dflash2_regions) =
+            self.collect_active_prefix_regions(pos, mtp_pos, self.dflash2.is_some());
+        let mut regions = Vec::with_capacity(src_regions.len());
+        let mut total_bytes = 0usize;
+        for &(_, bytes, _) in &src_regions {
+            let aligned = total_bytes.next_multiple_of(ALIGN);
+            regions.push(SlabRegion {
+                offset: aligned,
+                bytes,
+            });
+            total_bytes = aligned + bytes;
+        }
+        let slab_bytes = total_bytes.max(ALIGN);
+
+        // Prefer GPU VRAM when headroom allows (evicting older GPU slabs first so a new long
+        // context reuses their VRAM without spilling to PCIe); fall back to page-locked host RAM.
+        let mut use_device = self
+            .stream
+            .context()
+            .mem_get_info()
+            .is_ok_and(|(free, _)| free >= slab_bytes.saturating_add(GPU_PREFIX_RESERVE));
+        if !use_device
+            && let Some(c) = &mut self.prefix_cache
+            && c.evict_device_entries() > 0
+        {
+            self.stream.synchronize()?;
+            use_device = self
+                .stream
+                .context()
+                .mem_get_info()
+                .is_ok_and(|(free, _)| free >= slab_bytes.saturating_add(GPU_PREFIX_RESERVE));
+        }
+
+        let slab = if use_device {
+            // SAFETY: every region in `slab` is overwritten by `copy_uva_bytes_async` below before
+            // any restore reads it.
+            match unsafe { self.stream.alloc::<u8>(slab_bytes) } {
+                Ok(dev) => PrefixSlab::Device(dev),
+                Err(_) => {
+                    // SAFETY: overwritten by `copy_uva_bytes_async` below before any read.
+                    PrefixSlab::PinnedHost(unsafe {
+                        HostMapped::alloc_uninit(&self.stream, slab_bytes)?
+                    })
                 }
             }
-        }
-        let mut ple_conv = Vec::with_capacity(self.ple_states.len());
-        for ple in &self.ple_states {
-            if let Some(p) = ple {
-                ple_conv.push(Some(self.stream.clone_dtoh(&p.conv)?));
-            } else {
-                ple_conv.push(None);
-            }
-        }
-        let mtp = if let Some(m) = &self.mtp {
-            Some(MtpPrefixSnapshot {
-                pos: m.pos,
-                state: m.state.snapshot(&self.stream, m.pos, &self.config)?,
-                last_target_hyper: self.stream.clone_dtoh(&m.last_target_hyper)?,
-            })
         } else {
-            None
+            // SAFETY: overwritten by `copy_uva_bytes_async` below before any read.
+            PrefixSlab::PinnedHost(unsafe { HostMapped::alloc_uninit(&self.stream, slab_bytes)? })
         };
+
+        self.stream.context().bind_to_thread()?;
+        let slab_base = slab.device_ptr(&self.stream);
+        for (&(src_ptr, bytes, _), reg) in src_regions.iter().zip(&regions) {
+            // SAFETY: `src_ptr` and `slab_base + reg.offset` are valid, disjoint UVA spans for
+            // `bytes` live on `self.stream`.
+            unsafe {
+                copy_uva_bytes_async(
+                    &self.stream,
+                    src_ptr,
+                    slab_base + u64::try_from(reg.offset)?,
+                    bytes,
+                )?;
+            }
+        }
+
         Ok(Qwen4PrefixSnapshot::new(
             key.to_vec(),
             raw_tokens.to_vec(),
             pos,
             self.rope_delta,
             self.ple_hist_host,
-            ple_conv,
-            gdn_conv,
-            gdn_rec,
-            qsa,
-            mtp,
+            mtp_pos,
+            dflash2_regions,
+            regions,
+            slab,
+            slab_bytes,
         ))
     }
 
-    /// Restores a host-RAM prefix snapshot into the currently active slot and maps VMM pages
-    /// up to `target_positions`.
+    /// Restores a contiguous-slab prefix snapshot into the currently active slot via async UVA
+    /// copies (`~1.5 TB/s` DtoD for GPU slabs, full PCIe DMA for pinned host slabs) and maps VMM
+    /// pages up to `target_positions`.
     fn restore_active_prefix_snapshot(
         &mut self,
         snap: &Qwen4PrefixSnapshot,
         target_positions: usize,
     ) -> anyhow::Result<()> {
         self.ensure_active_mapped(target_positions)?;
-        let mut gdn_i = 0usize;
-        let mut qsa_i = 0usize;
-        for layer in &mut self.layers {
-            match layer {
-                LayerState::Linear(g) => {
-                    self.stream
-                        .memcpy_htod(&snap.gdn_conv[gdn_i], &mut g.conv)?;
-                    g.recurrent.restore(&self.stream, &snap.gdn_rec[gdn_i])?;
-                    gdn_i += 1;
-                }
-                LayerState::Full(q) => {
-                    q.restore(&self.stream, &snap.qsa[qsa_i])?;
-                    qsa_i += 1;
-                }
+        if let (Some(m), Some(mp)) = (&mut self.mtp, snap.mtp_pos) {
+            m.state
+                .ensure_mapped(mp.max(1), &self.config, &self.stream)?;
+        }
+        let include_dflash2 = self.dflash2.is_some() && snap.dflash2_regions > 0;
+        let (dst_regions, df_count) =
+            self.collect_active_prefix_regions(snap.pos, snap.mtp_pos, include_dflash2);
+        let snap_slice = if include_dflash2 {
+            ensure!(
+                df_count == snap.dflash2_regions && dst_regions.len() == snap.regions.len(),
+                "prefix snapshot region count mismatch ({} != {})",
+                dst_regions.len(),
+                snap.regions.len()
+            );
+            &snap.regions[..]
+        } else {
+            let base_len = snap.regions.len().saturating_sub(snap.dflash2_regions);
+            ensure!(
+                dst_regions.len() == base_len,
+                "prefix snapshot base region count mismatch ({} != {base_len})",
+                dst_regions.len()
+            );
+            &snap.regions[..base_len]
+        };
+        self.stream.context().bind_to_thread()?;
+        let kv_live = self.live_kv_key.len() >= snap.pos
+            && self.live_kv_rope_delta == snap.rope_delta
+            && self.live_kv_key[..snap.pos] == snap.key[..snap.pos];
+        let mtp_kv_live = kv_live && snap.mtp_pos.is_some_and(|mp| self.live_kv_mtp_pos >= mp);
+        let slab_base = snap.slab.device_ptr(&self.stream);
+        for (&(dst_ptr, dst_bytes, kind), reg) in dst_regions.iter().zip(snap_slice) {
+            ensure!(
+                dst_bytes == reg.bytes,
+                "prefix snapshot region byte length mismatch ({dst_bytes} != {})",
+                reg.bytes
+            );
+            if (kind == PrefixRegionKind::FullKv && kv_live)
+                || (kind == PrefixRegionKind::MtpKv && mtp_kv_live)
+            {
+                continue;
+            }
+            // SAFETY: `slab_base + reg.offset` and `dst_ptr` are valid, disjoint UVA spans for
+            // `reg.bytes` live on `self.stream`.
+            unsafe {
+                copy_uva_bytes_async(
+                    &self.stream,
+                    slab_base + u64::try_from(reg.offset)?,
+                    dst_ptr,
+                    reg.bytes,
+                )?;
             }
         }
-        for (ple, saved_conv) in self.ple_states.iter_mut().zip(&snap.ple_conv) {
-            if let (Some(p), Some(conv)) = (ple.as_mut(), saved_conv.as_ref()) {
-                self.stream
-                    .memcpy_htod(&snap.ple_hist_host, &mut p.token_hist)?;
-                self.stream.memcpy_htod(conv, &mut p.conv)?;
-            }
+        for ple in self.ple_states.iter_mut().flatten() {
+            self.stream
+                .memcpy_htod(&snap.ple_hist_host, &mut ple.token_hist)?;
         }
         self.ple_hist_host = snap.ple_hist_host;
         self.pos = snap.pos;
@@ -13658,14 +14011,10 @@ impl Qwen4Model {
         self.stream
             .memcpy_htod(&[pos_i32, self.rope_delta], &mut self.scratch.pos_dev)?;
         if let Some(m) = &mut self.mtp {
-            if let Some(msnap) = &snap.mtp {
-                m.state.restore(&self.stream, &msnap.state)?;
-                self.stream
-                    .memcpy_htod(&msnap.last_target_hyper, &mut m.last_target_hyper)?;
-                m.pos = msnap.pos;
+            if let Some(mp) = snap.mtp_pos {
+                m.pos = mp;
                 m.pending_t1 = None;
-                m.prompt_lookup.reset();
-                m.prompt_lookup.observe_slice(&snap.raw_tokens);
+                m.prompt_lookup.restore_prefix(&snap.raw_tokens);
                 let mtp_pos_i32 = i32::try_from(m.pos)?;
                 self.stream
                     .memcpy_htod(&[mtp_pos_i32, self.rope_delta], &mut m.pos_dev)?;
@@ -13674,6 +14023,9 @@ impl Qwen4Model {
             } else {
                 m.reset(&self.stream)?;
             }
+        }
+        if include_dflash2 && let Some(dflash2) = &mut self.dflash2 {
+            dflash2.restore_compact_head(&self.stream, &self.weights.lm_head, &snap.raw_tokens)?;
         }
         Ok(())
     }
@@ -13701,14 +14053,17 @@ impl Qwen4Model {
             tokens.len(),
             self.capacity
         );
-        // External DFlash 2 drafters maintain separate tap KV caches; bypass prefix cache there.
-        if self.prefix_cache.is_none() || self.dflash2.is_some() || key.len() != tokens.len() {
+        if self.prefix_cache.is_none() || key.len() != tokens.len() {
             self.reset_active_slot_layers()?;
             if reset_mtp && let Some(mtp) = self.mtp.as_mut() {
                 mtp.reset(&self.stream)?;
             }
+            if let Some(dflash2) = self.dflash2.as_mut() {
+                dflash2.reset(&self.stream, &self.weights.lm_head)?;
+            }
             let (first_token, vision_seconds, vision_cached) =
                 self.prefill_sampled_multimodal(tokens, media, sampling)?;
+            self.slot0_active = true;
             return Ok(BatchPrefillResult {
                 first_token,
                 cached_tokens: 0,
@@ -13737,8 +14092,10 @@ impl Qwen4Model {
                     max_len = candidate_len.saturating_sub(1);
                     continue;
                 }
-                // Check MTP presence compatibility (don't restore a non-MTP snapshot into an MTP slot).
-                if self.mtp.is_some() && c.get(idx).mtp.is_none() {
+                // Check MTP / DFlash 2 presence compatibility.
+                if (self.mtp.is_some() && c.get(idx).mtp_pos.is_none())
+                    || (self.dflash2.is_some() && c.get(idx).dflash2_regions == 0)
+                {
                     max_len = candidate_len.saturating_sub(1);
                     continue;
                 }
@@ -13755,6 +14112,9 @@ impl Qwen4Model {
             if reset_mtp && let Some(mtp) = self.mtp.as_mut() {
                 mtp.reset(&self.stream)?;
             }
+            if let Some(dflash2) = self.dflash2.as_mut() {
+                dflash2.reset(&self.stream, &self.weights.lm_head)?;
+            }
         }
 
         // Media entirely inside `0..cached_len` need neither vision encoding nor prefill.
@@ -13764,10 +14124,18 @@ impl Qwen4Model {
             .count();
 
         // 2. Collect sorted, valid save points strictly inside `cached_len..tokens.len()`.
+        // Skip redundant re-captures when a warm prefix hit is already within 128 tokens of a
+        // save point (re-prefilling <128 delta tokens costs <1 ms, whereas allocating and copying
+        // a multi-GiB snapshot on every short turn adds 15–30 ms to warm TTFT).
+        let min_save = if cached_len > 0 {
+            cached_len.saturating_add(128)
+        } else {
+            1
+        };
         let mut stops: Vec<usize> = save_points
             .iter()
             .copied()
-            .filter(|&p| p > cached_len && p < tokens.len() && !straddles_media(p))
+            .filter(|&p| p >= min_save && p < tokens.len() && !straddles_media(p))
             .collect();
         stops.sort_unstable();
         stops.dedup();
@@ -13803,6 +14171,12 @@ impl Qwen4Model {
             }
         }
 
+        self.live_kv_key.clear();
+        self.live_kv_key.extend_from_slice(key);
+        self.live_kv_rope_delta = self.rope_delta;
+        self.live_kv_mtp_pos = self.mtp.as_ref().map_or(0, |m| m.pos);
+        self.slot0_active = true;
+
         Ok(BatchPrefillResult {
             first_token,
             cached_tokens: cached_len,
@@ -13828,7 +14202,25 @@ impl Qwen4Model {
     ) -> anyhow::Result<BatchPrefillResult> {
         self.wait_batch_spec_commit()?;
         if slot == 0 {
-            return self.prefill_active_cached(tokens, key, media, save_points, sampling, true);
+            // DMTP layer 4 uses full BF16 attention; beyond 16K tokens bundled/external MTP is
+            // faster while keeping DMTP (~4.7 tok/rd) on <=16K prompts.
+            let skip_long_dmtp = self
+                .dflash2
+                .as_ref()
+                .is_some_and(|d| d.weights.has_full_attention())
+                && self.has_mtp()
+                && tokens.len() > 16_384;
+            let saved_dflash2 = if skip_long_dmtp {
+                self.dflash2.take()
+            } else {
+                None
+            };
+            let res = self.prefill_active_cached(tokens, key, media, save_points, sampling, true);
+            if let Some(df) = saved_dflash2 {
+                self.dflash2 = Some(df);
+            }
+            self.dflash2_slot0_valid = self.dflash2.is_some() && !skip_long_dmtp;
+            return res;
         }
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
         ensure!(
@@ -13837,6 +14229,20 @@ impl Qwen4Model {
             tokens.len(),
             self.capacity
         );
+        // Reclaim any lazily retained idle slots before taking `self.batch` out for swap.
+        if let Some(batch_rt) = &self.batch
+            && let Some(extra) = batch_rt.extra_slots.get(slot - 1)
+        {
+            let em = batch_rt
+                .spec
+                .as_ref()
+                .and_then(|sp| sp.extra_mtp.get(slot - 1))
+                .map(|m| &m.state);
+            let (ng, nh) = Self::layers_needed_pages(&extra.layers, em, tokens.len(), &self.config);
+            if ng > 0 || nh > 0 {
+                self.reclaim_idle_slots_if_needed(ng, nh, Some(slot))?;
+            }
+        }
         let mut batch_rt = self.batch.take().context("batch runtime not reserved")?;
         let swap_mtp = batch_rt.spec.is_some() && self.mtp.is_some();
         let saved_mtp = if swap_mtp { None } else { self.mtp.take() };
@@ -13851,6 +14257,10 @@ impl Qwen4Model {
             std::mem::swap(&mut self.ple_hist_host, &mut extra.ple_hist_host);
             std::mem::swap(&mut self.pos, &mut extra.pos);
             std::mem::swap(&mut self.rope_delta, &mut extra.rope_delta);
+            std::mem::swap(&mut self.slot0_active, &mut extra.slot_active);
+            std::mem::swap(&mut self.live_kv_key, &mut extra.live_kv_key);
+            std::mem::swap(&mut self.live_kv_rope_delta, &mut extra.live_kv_rope_delta);
+            std::mem::swap(&mut self.live_kv_mtp_pos, &mut extra.live_kv_mtp_pos);
             let mut saved_pending_t1 = None;
             if swap_mtp
                 && let (Some(mtp), Some(spec)) = (self.mtp.as_mut(), batch_rt.spec.as_mut())
@@ -13880,6 +14290,10 @@ impl Qwen4Model {
             std::mem::swap(&mut self.ple_hist_host, &mut extra.ple_hist_host);
             std::mem::swap(&mut self.pos, &mut extra.pos);
             std::mem::swap(&mut self.rope_delta, &mut extra.rope_delta);
+            std::mem::swap(&mut self.slot0_active, &mut extra.slot_active);
+            std::mem::swap(&mut self.live_kv_key, &mut extra.live_kv_key);
+            std::mem::swap(&mut self.live_kv_rope_delta, &mut extra.live_kv_rope_delta);
+            std::mem::swap(&mut self.live_kv_mtp_pos, &mut extra.live_kv_mtp_pos);
             r
         })();
         self.dflash2 = saved_dflash2;
@@ -13924,7 +14338,9 @@ impl Qwen4Model {
         self.wait_batch_spec_commit()?;
         if slot == 0 {
             self.reset()?;
-            return self.prefill_sampled_multimodal(tokens, media, sampling);
+            let res = self.prefill_sampled_multimodal(tokens, media, sampling)?;
+            self.slot0_active = true;
+            return Ok(res);
         }
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
         ensure!(
@@ -13933,6 +14349,19 @@ impl Qwen4Model {
             tokens.len(),
             self.capacity
         );
+        if let Some(batch_rt) = &self.batch
+            && let Some(extra) = batch_rt.extra_slots.get(slot - 1)
+        {
+            let em = batch_rt
+                .spec
+                .as_ref()
+                .and_then(|sp| sp.extra_mtp.get(slot - 1))
+                .map(|m| &m.state);
+            let (ng, nh) = Self::layers_needed_pages(&extra.layers, em, tokens.len(), &self.config);
+            if ng > 0 || nh > 0 {
+                self.reclaim_idle_slots_if_needed(ng, nh, Some(slot))?;
+            }
+        }
         let mut batch_rt = self.batch.take().context("batch runtime not reserved")?;
         let swap_mtp = batch_rt.spec.is_some() && self.mtp.is_some();
         let saved_mtp = if swap_mtp { None } else { self.mtp.take() };
@@ -13947,6 +14376,10 @@ impl Qwen4Model {
             std::mem::swap(&mut self.ple_hist_host, &mut extra.ple_hist_host);
             std::mem::swap(&mut self.pos, &mut extra.pos);
             std::mem::swap(&mut self.rope_delta, &mut extra.rope_delta);
+            std::mem::swap(&mut self.slot0_active, &mut extra.slot_active);
+            std::mem::swap(&mut self.live_kv_key, &mut extra.live_kv_key);
+            std::mem::swap(&mut self.live_kv_rope_delta, &mut extra.live_kv_rope_delta);
+            std::mem::swap(&mut self.live_kv_mtp_pos, &mut extra.live_kv_mtp_pos);
             let mut saved_pending_t1 = None;
             if swap_mtp
                 && let (Some(mtp), Some(spec)) = (self.mtp.as_mut(), batch_rt.spec.as_mut())
@@ -13964,7 +14397,9 @@ impl Qwen4Model {
                 if swap_mtp && let Some(mtp) = self.mtp.as_mut() {
                     mtp.reset(&self.stream)?;
                 }
-                self.prefill_sampled_multimodal(tokens, media, sampling)
+                let out = self.prefill_sampled_multimodal(tokens, media, sampling)?;
+                self.slot0_active = true;
+                Ok(out)
             })();
             if swap_mtp
                 && let (Some(mtp), Some(spec)) = (self.mtp.as_mut(), batch_rt.spec.as_mut())
@@ -13982,6 +14417,10 @@ impl Qwen4Model {
             std::mem::swap(&mut self.ple_hist_host, &mut extra.ple_hist_host);
             std::mem::swap(&mut self.pos, &mut extra.pos);
             std::mem::swap(&mut self.rope_delta, &mut extra.rope_delta);
+            std::mem::swap(&mut self.slot0_active, &mut extra.slot_active);
+            std::mem::swap(&mut self.live_kv_key, &mut extra.live_kv_key);
+            std::mem::swap(&mut self.live_kv_rope_delta, &mut extra.live_kv_rope_delta);
+            std::mem::swap(&mut self.live_kv_mtp_pos, &mut extra.live_kv_mtp_pos);
             r
         })();
         if !swap_mtp {
@@ -14075,6 +14514,9 @@ impl Qwen4Model {
                 self.capacity,
                 &mut self.layers,
                 self.pos,
+                self.slot0_active,
+                &mut self.live_kv_key,
+                &mut self.live_kv_mtp_pos,
                 None,
                 &mut batch_rt.extra_slots,
                 None,
@@ -14337,7 +14779,12 @@ impl Qwen4Model {
                             rows * cfg.ple_dim(),
                         )?;
                     }
-                    (PleNgramTable::MmapBf16 { .. } | PleNgramTable::MmapHint4XL { .. }, _) => {
+                    (
+                        PleNgramTable::MmapBf16 { .. }
+                        | PleNgramTable::MmapHint4XL { .. }
+                        | PleNgramTable::MmapNvfp4 { .. },
+                        _,
+                    ) => {
                         let Some(PleStage::Bf16(buf)) = &self.ple_stage else {
                             bail!("missing BF16 PLE staging buffer for mmap PLE table");
                         };
@@ -16410,6 +16857,9 @@ impl Qwen4Model {
                 self.capacity,
                 &mut self.layers,
                 self.pos,
+                self.slot0_active,
+                &mut self.live_kv_key,
+                &mut self.live_kv_mtp_pos,
                 self.mtp.as_mut().map(|m| &mut m.state),
                 &mut batch_rt.extra_slots,
                 batch_rt.spec.as_mut().map(|sp| sp.extra_mtp.as_mut_slice()),
@@ -17285,7 +17735,7 @@ impl siphon::BatchModel for Qwen4Model {
         max_remaining: usize,
         sampling: Self::Sampling,
     ) -> anyhow::Result<siphon::SpecStepOutput> {
-        let res = if self.has_dflash2() {
+        let res = if self.has_dflash2() && self.dflash2_slot0_valid {
             let draft_k = DEFAULT_QWEN4_DFLASH2_DRAFT.min(max_remaining.saturating_sub(1));
             self.spec_step_dflash2(token, draft_k, sampling)?
         } else {
@@ -17298,6 +17748,10 @@ impl siphon::BatchModel for Qwen4Model {
         })
     }
 
+    fn solo_spec_desyncs_batch_spec(&self) -> bool {
+        self.has_dflash2() && self.dflash2_slot0_valid
+    }
+
     fn step_batch_spec(
         &mut self,
         slots: &[usize],
@@ -17305,6 +17759,9 @@ impl siphon::BatchModel for Qwen4Model {
         k_draft: usize,
         samplings: &[Self::Sampling],
     ) -> anyhow::Result<Vec<siphon::SpecStepOutput>> {
+        if slots.contains(&0) {
+            self.dflash2_slot0_valid = false;
+        }
         let out = Self::step_batch_spec(self, slots, tokens, k_draft, samplings)?;
         Ok(out
             .into_iter()
@@ -17321,6 +17778,9 @@ impl siphon::BatchModel for Qwen4Model {
         tokens: &[u32],
         samplings: &[Self::Sampling],
     ) -> anyhow::Result<Vec<u32>> {
+        if slots.contains(&0) {
+            self.dflash2_slot0_valid = false;
+        }
         Self::step_batch(self, slots, tokens, samplings)
     }
 

@@ -564,6 +564,17 @@ pub enum PleNgramTable {
         /// Memory-mapped shard slices (`MADV_RANDOM` advised, `row_bytes == 76`).
         shards: MmapPleShards,
     },
+    /// ModelOpt NVFP4 (`group_size=16`, `64 B` packed E2M1 + `8 B` E4M3 scales per 128-dim row,
+    /// shared scalar `weight_scale_2`) table backed by unpinned OS `mmap` shards (`0` pinned RAM;
+    /// decoded on CPU into BF16 staging rows during PLE gather).
+    MmapNvfp4 {
+        /// Memory-mapped packed E2M1 weight shards (`row_bytes == head_dim / 2`).
+        shards: MmapPleShards,
+        /// Memory-mapped E4M3 group-16 scale shards (`row_bytes == head_dim / 16`).
+        scale_shards: MmapPleShards,
+        /// Shared global F32 outer scale (`ngram_embedding.weight_scale_2`).
+        weight_scale_2: f32,
+    },
 }
 
 impl PleNgramTable {
@@ -572,7 +583,10 @@ impl PleNgramTable {
     pub const fn is_mmap(&self) -> bool {
         matches!(
             self,
-            Self::MmapFp8 { .. } | Self::MmapBf16 { .. } | Self::MmapHint4XL { .. }
+            Self::MmapFp8 { .. }
+                | Self::MmapBf16 { .. }
+                | Self::MmapHint4XL { .. }
+                | Self::MmapNvfp4 { .. }
         )
     }
 
@@ -585,6 +599,7 @@ impl PleNgramTable {
             Self::MmapFp8 { .. } => "fp8-mmap",
             Self::MmapBf16 { .. } => "bf16-mmap",
             Self::MmapHint4XL { .. } => "hint4xl-mmap",
+            Self::MmapNvfp4 { .. } => "nvfp4-mmap",
         }
     }
 }
@@ -748,8 +763,11 @@ impl PleWeights {
         let bigram = t0.wrapping_mul(m0) ^ t1.wrapping_mul(m1);
         let trigram = bigram ^ t2.wrapping_mul(m2);
         let ngram_heads = 2 * heads_per_ngram;
-        let is_hint4xl = matches!(self.ngram_table, PleNgramTable::MmapHint4XL { .. });
-        let out_rb = if is_hint4xl { 256 } else { shards.row_bytes };
+        let out_rb = match &self.ngram_table {
+            PleNgramTable::MmapHint4XL { .. } => 256,
+            PleNgramTable::MmapNvfp4 { .. } => shards.row_bytes * 4,
+            _ => shards.row_bytes,
+        };
         for h in 0..ngram_heads {
             let mixed = if h < heads_per_ngram { bigram } else { trigram };
             let modulo = self.head_vocab_sizes_host[h];
@@ -761,10 +779,23 @@ impl PleWeights {
                 usize::try_from(rem + self.head_offsets_host[h]).expect("non-negative PLE row id");
             let src = shards.row_bytes(row_id);
             let dst = &mut dst_row[h * out_rb..(h + 1) * out_rb];
-            if is_hint4xl {
-                decode_ple_hint4xl_row_to_bf16_bytes(src, dst);
-            } else {
-                dst.copy_from_slice(src);
+            match &self.ngram_table {
+                PleNgramTable::MmapHint4XL { .. } => {
+                    decode_ple_hint4xl_row_to_bf16_bytes(src, dst);
+                }
+                PleNgramTable::MmapNvfp4 {
+                    scale_shards,
+                    weight_scale_2,
+                    ..
+                } => {
+                    decode_ple_nvfp4_row_to_bf16_bytes(
+                        src,
+                        scale_shards.row_bytes(row_id),
+                        *weight_scale_2,
+                        dst,
+                    );
+                }
+                _ => dst.copy_from_slice(src),
             }
         }
     }
@@ -775,6 +806,7 @@ impl PleWeights {
                 Some((shards, shards.row_bytes))
             }
             PleNgramTable::MmapHint4XL { shards } => Some((shards, 256)),
+            PleNgramTable::MmapNvfp4 { shards, .. } => Some((shards, shards.row_bytes * 4)),
             PleNgramTable::Fp8 { .. } | PleNgramTable::Bf16 { .. } => None,
         }
     }
@@ -1293,6 +1325,38 @@ impl Loader<'_> {
             let scales = self.f32_vec(&scale_name, blocks_k * rows)?;
             return Ok(dequant_hint8_to_bf16(bytes, &scales, rows, k));
         }
+        if dtype == Dtype::F8_E4M3 && expected_shape.len() == 2 {
+            let rows = expected_shape[0];
+            let k = expected_shape[1];
+            if let Some(stem) = name.strip_suffix(".weight") {
+                let mx_scale = format!("{stem}.weight_scale");
+                if k.is_multiple_of(32) && self.checkpoint.get(&mx_scale).is_some() {
+                    let (sd, ss, sb) = self.raw(&mx_scale)?;
+                    ensure!(
+                        sd == Dtype::U8 && ss == [rows, k / 32],
+                        "{mx_scale} has {sd:?} {ss:?}, expected U8 [{rows}, {}]",
+                        k / 32
+                    );
+                    return Ok(dequant_mxfp8_to_bf16(bytes, sb, rows, k));
+                }
+                let b128_scale = format!("{stem}.weight_scale_inv");
+                if self.checkpoint.get(&b128_scale).is_some() {
+                    let sb_r = rows.div_ceil(128);
+                    let sb_k = k.div_ceil(128);
+                    let scales = self.f32_vec(&b128_scale, sb_r * sb_k)?;
+                    return Ok(dequant_fp8_b128_to_bf16(bytes, &scales, rows, k));
+                }
+            }
+        }
+        if dtype == Dtype::F32 {
+            let values: Vec<bf16> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| bf16::from_f32(f32::from_le_bytes(c)))
+                .collect();
+            return Ok(values);
+        }
         ensure!(
             dtype == Dtype::BF16,
             "{name} has dtype {dtype:?}, expected BF16"
@@ -1570,6 +1634,77 @@ impl Loader<'_> {
                     row_starts,
                     row_bytes: 76,
                 },
+            });
+        }
+
+        let shard0_scale_name =
+            format!("{prefix}.ple_embedding.ngram_embedding.shard_0.weight_scale");
+        if first_dtype == Dtype::U8
+            && head_dim.is_multiple_of(16)
+            && first_cols == head_dim / 2
+            && ple_ckpt.get(&shard0_scale_name).is_some()
+        {
+            let ple_loader = Loader {
+                checkpoint: ple_ckpt,
+                stream: self.stream,
+            };
+            let weight_scale_2 = ple_loader.f32_scalar(&format!(
+                "{prefix}.ple_embedding.ngram_embedding.weight_scale_2"
+            ))?;
+            let mut mmap_shards = Vec::with_capacity(parts);
+            let mut scale_mmap_shards = Vec::with_capacity(parts);
+            let mut row_starts = Vec::with_capacity(parts + 1);
+            row_starts.push(0);
+            let mut cum_rows = 0usize;
+            for s in 0..parts {
+                let w_name = format!("{prefix}.ple_embedding.ngram_embedding.shard_{s}.weight");
+                let w_entry = ple_ckpt
+                    .get(&w_name)
+                    .with_context(|| format!("{w_name} missing from PLE checkpoint"))?;
+                ensure!(
+                    w_entry.dtype == Dtype::U8
+                        && w_entry.shape.len() == 2
+                        && w_entry.shape[1] == head_dim / 2,
+                    "{w_name} has {:?} {:?}, expected U8 [*, {}]",
+                    w_entry.dtype,
+                    w_entry.shape,
+                    head_dim / 2
+                );
+                let sc_name =
+                    format!("{prefix}.ple_embedding.ngram_embedding.shard_{s}.weight_scale");
+                let sc_entry = ple_ckpt
+                    .get(&sc_name)
+                    .with_context(|| format!("{sc_name} missing from PLE checkpoint"))?;
+                ensure!(
+                    (sc_entry.dtype == Dtype::F8_E4M3 || sc_entry.dtype == Dtype::U8)
+                        && sc_entry.shape == [w_entry.shape[0], head_dim / 16],
+                    "{sc_name} has {:?} {:?}, expected F8_E4M3 [{}, {}]",
+                    sc_entry.dtype,
+                    sc_entry.shape,
+                    w_entry.shape[0],
+                    head_dim / 16
+                );
+                let w_slice = ple_ckpt.mmap_slice(w_entry);
+                w_slice.advise_random();
+                let sc_slice = ple_ckpt.mmap_slice(sc_entry);
+                sc_slice.advise_random();
+                mmap_shards.push(w_slice);
+                scale_mmap_shards.push(sc_slice);
+                cum_rows += w_entry.shape[0];
+                row_starts.push(cum_rows);
+            }
+            return Ok(PleNgramTable::MmapNvfp4 {
+                shards: MmapPleShards {
+                    shards: mmap_shards,
+                    row_starts: row_starts.clone(),
+                    row_bytes: head_dim / 2,
+                },
+                scale_shards: MmapPleShards {
+                    shards: scale_mmap_shards,
+                    row_starts,
+                    row_bytes: head_dim / 16,
+                },
+                weight_scale_2,
             });
         }
 
@@ -2539,6 +2674,28 @@ impl Loader<'_> {
                     down_q,
                     down_s,
                 }
+            }
+        } else if self
+            .checkpoint
+            .get(&format!("{prefix}.experts.0.gate_proj.weight_scale_2"))
+            .is_some()
+        {
+            let (gate_w, gate_s, gate_s2) =
+                self.stack_nvfp4_proj(prefix, "gate_proj", ne, inter, h, false, false)?;
+            let (up_w, up_s, up_s2) =
+                self.stack_nvfp4_proj(prefix, "up_proj", ne, inter, h, false, false)?;
+            let (down_w, down_s, down_s2) =
+                self.stack_nvfp4_proj(prefix, "down_proj", ne, h, inter, false, false)?;
+            Qwen4MtpRoutedExperts::Nvfp4 {
+                gate_w: gate_w.into_device()?,
+                gate_s: gate_s.into_device()?,
+                gate_s2,
+                up_w: up_w.into_device()?,
+                up_s: up_s.into_device()?,
+                up_s2,
+                down_w: down_w.into_device()?,
+                down_s: down_s.into_device()?,
+                down_s2,
             }
         } else if self
             .checkpoint
@@ -3547,9 +3704,128 @@ impl Qwen4Abliteration {
     }
 }
 
+/// Decodes an IEEE-like FP8 E4M3FN byte (`1` sign, `4` exp bias 7, `3` mantissa; `0x7F`/`0xFF` = NaN -> `0.0`).
+#[inline]
+fn e4m3_to_f32(byte: u8) -> f32 {
+    if (byte & 0x7F) == 0x7F {
+        return 0.0;
+    }
+    let sign = if (byte & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (byte >> 3) & 0x0F;
+    let mant = f32::from(byte & 0x07);
+    if exp == 0 {
+        sign * (mant / 8.0) * f32::from_bits(0x3C80_0000) // 2^-6
+    } else {
+        let bits = (u32::from(exp) + 120) << 23; // 2^(exp - 7)
+        sign * (1.0 + mant / 8.0) * f32::from_bits(bits)
+    }
+}
+
+/// Decodes an OCP UE8M0 power-of-two exponent scale byte (`2^(byte - 127)`; `0xFF` = NaN -> `0.0`).
+#[inline]
+fn ue8m0_to_f32(byte: u8) -> f32 {
+    match byte {
+        0 => f32::from_bits(0x0040_0000), // 2^-127
+        255 => 0.0,
+        e => f32::from_bits(u32::from(e) << 23),
+    }
+}
+
+/// Dequantizes an OCP MXFP8 (`F8_E4M3` weights + `UE8M0` group-32 scales) 2D matrix into BF16.
+fn dequant_mxfp8_to_bf16(weights: &[u8], scales: &[u8], rows: usize, k: usize) -> Vec<bf16> {
+    let groups_per_row = k / 32;
+    let mut out = vec![bf16::ZERO; rows * k];
+    for r in 0..rows {
+        let w_row = &weights[r * k..(r + 1) * k];
+        let s_row = &scales[r * groups_per_row..(r + 1) * groups_per_row];
+        let o_row = &mut out[r * k..(r + 1) * k];
+        for (g, &sb) in s_row.iter().enumerate() {
+            let sc = ue8m0_to_f32(sb);
+            let base = g * 32;
+            for i in 0..32 {
+                o_row[base + i] = bf16::from_f32(e4m3_to_f32(w_row[base + i]) * sc);
+            }
+        }
+    }
+    out
+}
+
+/// Dequantizes a block-128×128 FP8-E4M3 2D matrix (`weight` + F32 `weight_scale_inv`) into BF16.
+fn dequant_fp8_b128_to_bf16(weights: &[u8], scales: &[f32], rows: usize, k: usize) -> Vec<bf16> {
+    let sb_k = k.div_ceil(128);
+    let mut out = vec![bf16::ZERO; rows * k];
+    for r in 0..rows {
+        let sr = r / 128;
+        let w_row = &weights[r * k..(r + 1) * k];
+        let o_row = &mut out[r * k..(r + 1) * k];
+        for (c, (&wb, dst)) in w_row.iter().zip(o_row.iter_mut()).enumerate() {
+            let sc = scales[sr * sb_k + c / 128];
+            *dst = bf16::from_f32(e4m3_to_f32(wb) * sc);
+        }
+    }
+    out
+}
+
+/// Decodes one NVFP4 PLE row (`head_dim / 2` packed E2M1 bytes + `head_dim / 16` E4M3 group-16
+/// scales + scalar `weight_scale_2`) into `head_dim * 2` little-endian BF16 bytes.
+fn decode_ple_nvfp4_row_to_bf16_bytes(
+    packed: &[u8],
+    scales: &[u8],
+    weight_scale_2: f32,
+    dst: &mut [u8],
+) {
+    const E2M1: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    for (g, &sb) in scales.iter().enumerate() {
+        let sc = e4m3_to_f32(sb) * weight_scale_2;
+        let p_base = g * 8;
+        let d_base = g * 32;
+        for j in 0..8 {
+            let byte = packed[p_base + j];
+            let lo = bf16::from_f32(E2M1[usize::from(byte & 0x0F)] * sc).to_le_bytes();
+            let hi = bf16::from_f32(E2M1[usize::from(byte >> 4)] * sc).to_le_bytes();
+            dst[d_base + j * 4..d_base + j * 4 + 2].copy_from_slice(&lo);
+            dst[d_base + j * 4 + 2..d_base + j * 4 + 4].copy_from_slice(&hi);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Qwen4OffloadMode;
+    use super::{
+        Qwen4OffloadMode, decode_ple_nvfp4_row_to_bf16_bytes, dequant_fp8_b128_to_bf16,
+        dequant_mxfp8_to_bf16, e4m3_to_f32, ue8m0_to_f32,
+    };
+    use half::bf16;
+
+    #[test]
+    fn mxfp8_and_nvfp4_ple_dequant_helpers_match_ocp_spec() {
+        assert!((e4m3_to_f32(0x38) - 1.0).abs() < 1e-6); // exp=7, mant=0 -> 1.0
+        assert!((e4m3_to_f32(0xBC) + 1.5).abs() < 1e-6); // sign=1, exp=7, mant=4 -> -1.5
+        assert!((ue8m0_to_f32(127) - 1.0).abs() < 1e-6);
+        assert!((ue8m0_to_f32(129) - 4.0).abs() < 1e-6);
+
+        let mut w = [0x38u8; 64]; // 1.0 in E4M3
+        w[32] = 0xBC; // -1.5 in group 1
+        let s = [128u8, 129u8]; // 2.0, 4.0
+        let out = dequant_mxfp8_to_bf16(&w, &s, 1, 64);
+        assert!((out[0].to_f32() - 2.0).abs() < 1e-3);
+        assert!((out[32].to_f32() + 6.0).abs() < 1e-3);
+
+        let b128 = dequant_fp8_b128_to_bf16(&[0x38u8; 4], &[0.5f32], 2, 2);
+        assert!((b128[3].to_f32() - 0.5).abs() < 1e-3);
+
+        // NVFP4 PLE row: 16 elems = 8 packed bytes, 1 E4M3 scale = 1.0, outer = 0.25.
+        let mut packed = [0u8; 8];
+        packed[0] = 0x24; // lo=4 (2.0), hi=2 (1.0)
+        let mut dst = [0u8; 32];
+        decode_ple_nvfp4_row_to_bf16_bytes(&packed, &[0x38u8], 0.25, &mut dst);
+        let v0 = bf16::from_le_bytes([dst[0], dst[1]]).to_f32();
+        let v1 = bf16::from_le_bytes([dst[2], dst[3]]).to_f32();
+        assert!((v0 - 0.5).abs() < 1e-3);
+        assert!((v1 - 0.25).abs() < 1e-3);
+    }
 
     #[test]
     fn hybrid_offload_mode_layer_and_slot_resolution() {

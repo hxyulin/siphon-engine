@@ -6,7 +6,10 @@ use anyhow::{Context as _, ensure};
 use siphon::TransformerConfig;
 use siphon_metal::{MetalLoadOptions, MetalTransformerModel, MetalWeightFormat};
 
-use super::{Engine, Options, batch::start_continuous_batch_with_hook};
+use super::{
+    Engine, Options,
+    batch::{ThinkReserve, start_continuous_batch_with_hook},
+};
 use crate::serve::log::log;
 
 const DEFAULT_METAL_CONTEXT: usize = 8192;
@@ -14,12 +17,21 @@ const DEFAULT_METAL_CONTEXT: usize = 8192;
 pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
     let queue_len = options.queue;
     let greedy = options.greedy;
+    let think_reserve = options
+        .think_ids
+        .filter(|_| options.thinking_answer_reserve > 0)
+        .map(|(think_start, think_end)| ThinkReserve {
+            think_start,
+            think_end,
+            reserve: options.thinking_answer_reserve,
+        });
     let options = options.clone();
     start_continuous_batch_with_hook(
         "metal-engine",
         queue_len,
         greedy,
         stop,
+        think_reserve,
         move || load(&options),
         |_, _| {},
     )

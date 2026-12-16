@@ -1,109 +1,56 @@
-//! Host-RAM LRU prefix cache for Qwen 4 MoE (`GDN` recurrent/conv states, `PLE` conv history,
-//! `QSA` KV + compressed indexer caches, `rope_delta`, and optional bundled `MTP` state).
+//! GPU-resident (`DtoD` async) + pinned host-RAM (`HostMapped` async DMA) LRU prefix cache for
+//! Qwen 4 MoE (`GDN` recurrent/conv states, `PLE` conv history, `QSA` KV + compressed indexer
+//! caches, `rope_delta`, and optional bundled `MTP` state).
 //!
-//! Snapshots live entirely in host RAM (0 bytes of GPU VRAM), keyed by the request's cache key
-//! (token IDs with visual placeholder runs replaced by SHA-256 image/video hash IDs). Restoring
-//! a snapshot skips both vision encoding and LLM prefill for the cached prefix.
+//! Snapshots pack all state buffers into a single contiguous byte slab (`PrefixSlab::Device` when
+//! free VRAM allows for ~1.5 TB/s sub-millisecond capture/restore, or `PrefixSlab::PinnedHost`
+//! when VRAM is tight for full-rate PCIe async DMA with zero pageable-memory bounce stalls).
 
 use std::time::{Duration, Instant};
 
-use half::bf16;
+use cudarc::driver::{CudaSlice, CudaStream, DevicePtr as _};
 use siphon::{
     StateRecoverability,
     prefix_hash::{PrefixHashes, longest_recoverable_prefix, prefix_hash},
 };
 
-/// Snapshot of one Gated DeltaNet recurrent state matrix in host RAM.
-#[derive(Debug)]
-pub(super) enum GdnRecSnapshot {
-    F32(Vec<f32>),
-    U16(Vec<u16>),
-    Fp8(Vec<u8>),
+use crate::gpu::HostMapped;
+
+/// Byte span of one state buffer inside a [`PrefixSlab`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SlabRegion {
+    pub(super) offset: usize,
+    pub(super) bytes: usize,
 }
 
-impl GdnRecSnapshot {
-    fn byte_len(&self) -> usize {
+/// Contiguous backing storage for one Qwen 4 prefix snapshot.
+#[derive(Debug)]
+pub(super) enum PrefixSlab {
+    /// GPU VRAM slab (`cuMemcpyAsync` DtoD at full HBM/GDDR bandwidth, sub-ms capture & restore).
+    Device(CudaSlice<u8>),
+    /// Page-locked UVA host slab (`cuMemcpyAsync` DMA at full PCIe bandwidth, 0 VRAM).
+    PinnedHost(HostMapped<u8>),
+    /// Pure CPU sentinel for unit tests without a CUDA context.
+    #[cfg(test)]
+    TestHost,
+}
+
+impl PrefixSlab {
+    pub(super) const fn is_device(&self) -> bool {
+        matches!(self, Self::Device(_))
+    }
+
+    pub(super) fn device_ptr(&self, stream: &CudaStream) -> u64 {
         match self {
-            Self::F32(v) => v.len() * std::mem::size_of::<f32>(),
-            Self::U16(v) => v.len() * std::mem::size_of::<u16>(),
-            Self::Fp8(v) => v.len(),
+            Self::Device(s) => s.device_ptr(stream).0,
+            Self::PinnedHost(h) => h.slice().device_ptr(stream).0,
+            #[cfg(test)]
+            Self::TestHost => 0,
         }
     }
 }
 
-/// Snapshot of one QSA layer's KV cache prefix `[0..pos]` in host RAM.
-#[derive(Debug)]
-pub(super) enum QsaKvSnapshot {
-    Bf16 {
-        k: Vec<bf16>,
-        v: Vec<bf16>,
-    },
-    Quant {
-        k_q: Vec<u8>,
-        k_s: Vec<bf16>,
-        v_q: Vec<u8>,
-        v_s: Vec<bf16>,
-    },
-}
-
-impl QsaKvSnapshot {
-    fn byte_len(&self) -> usize {
-        match self {
-            Self::Bf16 { k, v } => (k.len() + v.len()) * std::mem::size_of::<bf16>(),
-            Self::Quant { k_q, k_s, v_q, v_s } => {
-                k_q.len() + v_q.len() + (k_s.len() + v_s.len()) * std::mem::size_of::<bf16>()
-            }
-        }
-    }
-}
-
-/// Snapshot of one QSA layer's compressed indexer keys (`BF16` or packed 8-group `FP8`).
-#[derive(Debug)]
-pub(super) enum QsaKCompSnapshot {
-    Bf16(Vec<bf16>),
-    Fp8(Vec<u8>),
-}
-
-impl QsaKCompSnapshot {
-    fn byte_len(&self) -> usize {
-        match self {
-            Self::Bf16(v) => v.len() * std::mem::size_of::<bf16>(),
-            Self::Fp8(v) => v.len(),
-        }
-    }
-}
-
-/// Snapshot of one QSA layer's KV cache + compressed indexer keys + tail buffer.
-#[derive(Debug)]
-pub(super) struct QsaStateSnapshot {
-    pub(super) idx_tail: Vec<bf16>,
-    pub(super) k_comp: QsaKCompSnapshot,
-    pub(super) kv: QsaKvSnapshot,
-}
-
-impl QsaStateSnapshot {
-    fn byte_len(&self) -> usize {
-        self.idx_tail.len() * std::mem::size_of::<bf16>()
-            + self.k_comp.byte_len()
-            + self.kv.byte_len()
-    }
-}
-
-/// Snapshot of bundled MTP state synchronized with a cached prompt prefix.
-#[derive(Debug)]
-pub(super) struct MtpPrefixSnapshot {
-    pub(super) pos: usize,
-    pub(super) state: QsaStateSnapshot,
-    pub(super) last_target_hyper: Vec<bf16>,
-}
-
-impl MtpPrefixSnapshot {
-    fn byte_len(&self) -> usize {
-        self.state.byte_len() + self.last_target_hyper.len() * std::mem::size_of::<bf16>()
-    }
-}
-
-/// Complete host-RAM snapshot of one Qwen 4 slot at prompt position `pos`.
+/// Complete contiguous-slab snapshot of one Qwen 4 slot at prompt position `pos`.
 #[derive(Debug)]
 pub(super) struct Qwen4PrefixSnapshot {
     pub(super) key: Vec<u32>,
@@ -112,11 +59,10 @@ pub(super) struct Qwen4PrefixSnapshot {
     pub(super) pos: usize,
     pub(super) rope_delta: i32,
     pub(super) ple_hist_host: [i64; 2],
-    pub(super) ple_conv: Vec<Option<Vec<bf16>>>,
-    pub(super) gdn_conv: Vec<Vec<bf16>>,
-    pub(super) gdn_rec: Vec<GdnRecSnapshot>,
-    pub(super) qsa: Vec<QsaStateSnapshot>,
-    pub(super) mtp: Option<MtpPrefixSnapshot>,
+    pub(super) mtp_pos: Option<usize>,
+    pub(super) dflash2_regions: usize,
+    pub(super) regions: Vec<SlabRegion>,
+    pub(super) slab: PrefixSlab,
     pub(super) byte_size: usize,
     pub(super) last_used: Instant,
 }
@@ -124,7 +70,7 @@ pub(super) struct Qwen4PrefixSnapshot {
 impl Qwen4PrefixSnapshot {
     #[expect(
         clippy::too_many_arguments,
-        reason = "constructs a complete Qwen 4 slot state snapshot and computes its exact host byte size"
+        reason = "constructs a complete Qwen 4 slab snapshot with metadata and byte accounting"
     )]
     pub(super) fn new(
         key: Vec<u32>,
@@ -132,28 +78,13 @@ impl Qwen4PrefixSnapshot {
         pos: usize,
         rope_delta: i32,
         ple_hist_host: [i64; 2],
-        ple_conv: Vec<Option<Vec<bf16>>>,
-        gdn_conv: Vec<Vec<bf16>>,
-        gdn_rec: Vec<GdnRecSnapshot>,
-        qsa: Vec<QsaStateSnapshot>,
-        mtp: Option<MtpPrefixSnapshot>,
+        mtp_pos: Option<usize>,
+        dflash2_regions: usize,
+        regions: Vec<SlabRegion>,
+        slab: PrefixSlab,
+        slab_bytes: usize,
     ) -> Self {
-        let mut bytes = (key.len() + raw_tokens.len()) * std::mem::size_of::<u32>();
-        for c in ple_conv.iter().flatten() {
-            bytes += c.len() * std::mem::size_of::<bf16>();
-        }
-        for c in &gdn_conv {
-            bytes += c.len() * std::mem::size_of::<bf16>();
-        }
-        for r in &gdn_rec {
-            bytes += r.byte_len();
-        }
-        for q in &qsa {
-            bytes += q.byte_len();
-        }
-        if let Some(m) = &mtp {
-            bytes += m.byte_len();
-        }
+        let bytes = slab_bytes + (key.len() + raw_tokens.len()) * std::mem::size_of::<u32>();
         let key_hash = prefix_hash(&key);
         Self {
             key,
@@ -162,18 +93,17 @@ impl Qwen4PrefixSnapshot {
             pos,
             rope_delta,
             ple_hist_host,
-            ple_conv,
-            gdn_conv,
-            gdn_rec,
-            qsa,
-            mtp,
+            mtp_pos,
+            dflash2_regions,
+            regions,
+            slab,
             byte_size: bytes,
             last_used: Instant::now(),
         }
     }
 }
 
-/// Bounded host-RAM LRU cache of Qwen 4 prompt prefix snapshots.
+/// Bounded LRU cache of Qwen 4 prompt prefix snapshots (GPU-resident fast path + pinned host).
 #[derive(Debug)]
 pub(super) struct Qwen4PrefixCache {
     max_entries: usize,
@@ -202,6 +132,27 @@ impl Qwen4PrefixCache {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.used_bytes = 0;
+    }
+
+    /// Drops all GPU-backed (`PrefixSlab::Device`) entries to reclaim VRAM before allocating a
+    /// new large snapshot. Returns the number of bytes reclaimed.
+    pub(super) fn evict_device_entries(&mut self) -> usize {
+        let mut freed = 0usize;
+        self.entries.retain(|e| {
+            if e.slab.is_device() {
+                freed += e.byte_size;
+                false
+            } else {
+                true
+            }
+        });
+        self.used_bytes = self.used_bytes.saturating_sub(freed);
+        freed
+    }
+
+    /// Returns `true` if `byte_size` fits inside the cache's total budget.
+    pub(super) const fn can_fit(&self, byte_size: usize) -> bool {
+        self.max_entries > 0 && byte_size > 0 && byte_size <= self.max_bytes
     }
 
     fn evict_expired(&mut self, now: Instant) {
@@ -257,7 +208,7 @@ impl Qwen4PrefixCache {
     /// Inserts a snapshot, replacing any duplicate key and evicting least-recently-used entries
     /// to respect both `max_entries` and `max_bytes`.
     pub(super) fn insert(&mut self, snap: Qwen4PrefixSnapshot) {
-        if self.max_entries == 0 || snap.byte_size == 0 || snap.byte_size > self.max_bytes {
+        if !self.can_fit(snap.byte_size) {
             return;
         }
         let now = Instant::now();
@@ -296,11 +247,14 @@ mod tests {
             key.len(),
             0,
             [0, 0],
-            Vec::new(),
-            Vec::new(),
-            vec![GdnRecSnapshot::Fp8(vec![0u8; pad_bytes])],
-            Vec::new(),
             None,
+            0,
+            vec![SlabRegion {
+                offset: 0,
+                bytes: pad_bytes,
+            }],
+            PrefixSlab::TestHost,
+            pad_bytes,
         )
     }
 

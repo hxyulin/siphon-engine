@@ -198,6 +198,12 @@ pub trait BatchModel {
         sampling: Self::Sampling,
     ) -> anyhow::Result<SpecStepOutput>;
 
+    /// Returns `true` when [`Self::spec_step_slot0`] uses a separate solo drafter (e.g. DFlash 2)
+    /// that does not advance the multi-stream [`Self::step_batch_spec`] drafter (e.g. MTP).
+    fn solo_spec_desyncs_batch_spec(&self) -> bool {
+        false
+    }
+
     /// Runs one batched speculative decode round across `slots` drafting `k_draft` tokens per
     /// stream, returning one [`SpecStepOutput`] per slot.
     fn step_batch_spec(

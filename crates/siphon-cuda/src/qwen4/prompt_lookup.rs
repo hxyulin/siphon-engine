@@ -113,6 +113,24 @@ impl PromptLookup {
         self.stats = PromptLookupStats::default();
     }
 
+    /// Restores the lookup index to match `prefix`: O(1) truncate when `self.history` already
+    /// starts with `prefix` (stale bucket positions `>= prefix.len()` are naturally ignored by
+    /// `p + min_avail >= n`), or full reset + rebuild otherwise.
+    pub(crate) fn restore_prefix(&mut self, prefix: &[u32]) {
+        if !self.enabled {
+            return;
+        }
+        if self.history.len() >= prefix.len() && self.history[..prefix.len()] == *prefix {
+            self.history.truncate(prefix.len());
+            self.streak_level = 0;
+            self.cooldown = 0;
+            self.stats = PromptLookupStats::default();
+            return;
+        }
+        self.reset();
+        self.observe_slice(prefix);
+    }
+
     /// Appends committed tokens `[start..start+tokens.len()]` to history and indexes their trigrams.
     pub(crate) fn observe_slice(&mut self, tokens: &[u32]) {
         if !self.enabled {
@@ -391,5 +409,32 @@ mod tests {
         let mut pl2 = PromptLookup::new(true);
         pl2.observe_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3]);
         assert!(pl2.propose(999, 4, Some(5), 5).is_none());
+    }
+
+    #[test]
+    fn restore_prefix_truncates_in_place_and_ignores_stale_positions() {
+        let mut pl = PromptLookup::new(true);
+        let base = [
+            10u32, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 10, 11, 12, 13, 14,
+        ];
+        pl.observe_slice(&base);
+        // Simulate decode appending tokens after prefix boundary.
+        pl.observe_slice(&[15, 20, 21, 22, 99, 98, 97]);
+        assert_eq!(pl.len(), base.len() + 7);
+
+        // Restoring `base` truncates in O(1) without losing base matches or leaking stale tail.
+        pl.restore_prefix(&base);
+        assert_eq!(pl.len(), base.len());
+        let (draft, len) = pl.propose(base.len(), 15, Some(20), 5).expect("base match");
+        assert_eq!(len, 5);
+        assert_eq!(&draft[..5], &[20, 21, 22, 23, 24]);
+
+        // Restoring an unrelated prefix falls back to full rebuild.
+        let other = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 2, 3, 4, 5];
+        pl.restore_prefix(&other);
+        assert_eq!(pl.len(), other.len());
+        let (draft2, len2) = pl.propose(other.len(), 6, Some(7), 5).expect("other match");
+        assert_eq!(len2, 5);
+        assert_eq!(&draft2[..5], &[7, 8, 9, 10, 11]);
     }
 }

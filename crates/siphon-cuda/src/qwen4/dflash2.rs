@@ -18,7 +18,7 @@
 use std::{collections::HashSet, path::Path, sync::Arc};
 
 use anyhow::{Context as _, ensure};
-use cudarc::driver::{CudaSlice, CudaStream, CudaView};
+use cudarc::driver::{CudaSlice, CudaStream, CudaView, DevicePtr};
 use half::bf16;
 use safetensors::Dtype;
 use serde_json::Value;
@@ -1274,6 +1274,37 @@ impl Qwen4Dflash2Runtime {
     ) -> anyhow::Result<()> {
         if let Some(ch) = &mut self.compact_head {
             ch.note_tokens(stream, lm_head, tokens)?;
+        }
+        Ok(())
+    }
+
+    /// Appends raw device `(ptr, byte_len)` spans for all DFlash 2 sliding KV rings (~10 MiB total)
+    /// so prefix snapshots can capture and restore DFlash 2 state at ~1.5 TB/s async DtoD.
+    pub(crate) fn append_regions(&self, stream: &CudaStream, out: &mut Vec<(u64, usize)>) {
+        for ring in &self.k_rings {
+            out.push((
+                ring.device_ptr(stream).0,
+                ring.len() * std::mem::size_of::<bf16>(),
+            ));
+        }
+        for ring in &self.v_rings {
+            out.push((
+                ring.device_ptr(stream).0,
+                ring.len() * std::mem::size_of::<bf16>(),
+            ));
+        }
+    }
+
+    /// Rebuilds the prompt-dependent compact draft head supplement table from restored `raw_tokens`.
+    pub(crate) fn restore_compact_head(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        lm_head: &Qwen4DenseMatrix,
+        raw_tokens: &[u32],
+    ) -> anyhow::Result<()> {
+        if let Some(ch) = &mut self.compact_head {
+            ch.reset(stream, lm_head)?;
+            ch.note_tokens(stream, lm_head, raw_tokens)?;
         }
         Ok(())
     }

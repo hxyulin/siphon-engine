@@ -20,18 +20,30 @@ use siphon_cuda::{
     vmm::{PagePool, granularity as vmm_granularity, host_granularity as vmm_host_granularity},
 };
 
-use super::{Engine, Options, batch::start_continuous_batch_with_hook};
+use super::{
+    Engine, Options,
+    batch::{ThinkReserve, start_continuous_batch_with_hook},
+};
 use crate::serve::log::log;
 
 pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
     let queue_len = options.queue;
     let greedy = options.greedy;
+    let think_reserve = options
+        .think_ids
+        .filter(|_| options.thinking_answer_reserve > 0)
+        .map(|(think_start, think_end)| ThinkReserve {
+            think_start,
+            think_end,
+            reserve: options.thinking_answer_reserve,
+        });
     let options = options.clone();
     start_continuous_batch_with_hook(
         "qwen4-engine",
         queue_len,
         greedy,
         stop,
+        think_reserve,
         move || load(&options),
         |model, control| {
             if let Some(pools) = model.kv_pools() {
@@ -72,7 +84,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     let use_int8 = options.int8_weights;
     let quant_dense = use_fp8 || use_int8 || use_nvfp4;
     let want_mtp_non_dmtp = !options.fallback
-        && dflash_dir.is_none()
+        && (dflash_dir.is_none() || options.streams > 1)
         && !options.draft.eq_ignore_ascii_case("off")
         && !options.draft.eq_ignore_ascii_case("none");
     let lm_head_precision = match options.lm_head.as_deref() {
@@ -156,8 +168,15 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         .is_some_and(siphon_cuda::qwen4::Qwen4Dflash2Weights::is_dmtp);
     let want_mtp = is_dmtp || want_mtp_non_dmtp;
     let has_mtp = if want_mtp {
+        let mtp_ckpt;
+        let mtp_source = if let Some(mtp_dir) = options.mtp.as_deref() {
+            mtp_ckpt = Checkpoint::open(mtp_dir)?;
+            &mtp_ckpt
+        } else {
+            &checkpoint
+        };
         weights.load_mtp(
-            &checkpoint,
+            mtp_source,
             &config,
             ops.as_ref().expect("ops loaded"),
             gpu.stream(),
@@ -244,17 +263,22 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     };
     let kv_vram_per_layer =
         kv_mode.vram_bytes_per_pos_per_layer_with_indexer(&config, indexer_mode);
-    let planned_batch_spec_k = if options.streams > 1
-        && has_mtp
-        && dflash_weights.is_none()
-        && options.streams <= MAX_QWEN4_BATCH_VERIFY / 2
-    {
-        (MAX_QWEN4_BATCH_VERIFY / options.streams)
-            .saturating_sub(1)
-            .min(3)
-    } else {
-        0
-    };
+    // Default batched MTP draft depth: K=4 maximizes C=4 throughput when KV lives in GPU VRAM,
+    // while K=3 avoids extra PCIe KV traffic when KV lives in host RAM (`fp8-host`/`nvfp4-host`).
+    let default_batch_spec_k = if kv_host_per_layer > 0 { 3 } else { 4 };
+    let max_batch_spec_k = std::env::var("SIPHON_BATCH_SPEC_K")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(default_batch_spec_k)
+        .clamp(1, 7);
+    let planned_batch_spec_k =
+        if options.streams > 1 && has_mtp && options.streams <= MAX_QWEN4_BATCH_VERIFY / 2 {
+            (MAX_QWEN4_BATCH_VERIFY / options.streams)
+                .saturating_sub(1)
+                .min(max_batch_spec_k)
+        } else {
+            0
+        };
     let batch_spec_scratch = if planned_batch_spec_k > 0 {
         let vrows = options.streams * (planned_batch_spec_k + 1);
         // Rollback buffers + argmax (~1.6 MiB/row) + non-greedy BF16 verify/MTP logits (~0.6 MiB/row).
@@ -366,12 +390,10 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         indexer_mode,
         kv_pools,
     )?;
-    let batch_spec_k = if streams > 1
-        && model.has_mtp()
-        && dflash_weights.is_none()
-        && streams <= MAX_QWEN4_BATCH_VERIFY / 2
-    {
-        (MAX_QWEN4_BATCH_VERIFY / streams).saturating_sub(1).min(3)
+    let batch_spec_k = if streams > 1 && model.has_mtp() && streams <= MAX_QWEN4_BATCH_VERIFY / 2 {
+        (MAX_QWEN4_BATCH_VERIFY / streams)
+            .saturating_sub(1)
+            .min(max_batch_spec_k)
     } else {
         0
     };
@@ -413,7 +435,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         model.warmup_mtp_graphs(DEFAULT_QWEN4_DRAFT, ModelSampling::GREEDY)?;
     }
     model.reset()?;
-    let prefix_cache_bytes = if options.prefix_entries > 0 && !model.has_dflash2() {
+    let prefix_cache_bytes = if options.prefix_entries > 0 {
         let budget = if options.host_cache > 0 {
             options.host_cache
         } else {
@@ -443,7 +465,9 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         pools.gpu.preallocate_all()?;
     }
     let after = gpu.memory()?;
-    let draft_tag = if model.has_dflash2() {
+    let draft_tag = if model.has_dflash2() && batch_spec_k > 0 {
+        format!(" + DFlash2 + MTP(batch K={batch_spec_k})")
+    } else if model.has_dflash2() {
         " + DFlash2".to_owned()
     } else if model.has_mtp() && batch_spec_k > 0 {
         format!(" + MTP(batch K={batch_spec_k})")

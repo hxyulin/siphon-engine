@@ -16,10 +16,11 @@ pub const MAX_QWEN4_DRAFT: usize = 7;
 /// stopping keeps harder prose/branching prompts near `K=2..3`.
 pub const DEFAULT_QWEN4_DRAFT: usize = 7;
 
-/// Upper bound on adaptive draft depth in sampled (`temperature > 0`) mode, where per-step
-/// greedy top-1 confidence is unavailable and depth is chosen from the online per-depth
-/// acceptance curve and learned GPU timing model.
-pub(crate) const MAX_SAMPLED_ADAPTIVE_DRAFT: usize = 5;
+/// Upper bound on adaptive draft depth in sampled (`temperature > 0`) mode, where depth is
+/// chosen from the online per-depth acceptance curve and learned GPU timing model. Matches
+/// [`MAX_QWEN4_DRAFT`] so chain-tuned MTP weights can stretch to `K=6..7` on high-acceptance
+/// code/math runs while low-acceptance prompts stay near `K=2..3`.
+pub(crate) const MAX_SAMPLED_ADAPTIVE_DRAFT: usize = MAX_QWEN4_DRAFT;
 
 /// Normalized Qwen 4 unique-expert growth curve `u(w) = (1 - (31/32)^w) / (1 - (31/32)^2) - 1`
 /// for verify widths `w = 2..=8` (`index = w - 2`).
@@ -802,7 +803,7 @@ mod tests {
             t_draft: 0.15,
             t_phase_c: 0.23,
         };
-        let run_curve = |probs: [f64; 5]| -> usize {
+        let run_curve = |probs: [f64; MAX_QWEN4_DRAFT]| -> usize {
             let mut ctrl = MtpAdaptiveController::default();
             for r in 0..120usize {
                 let k = ctrl.choose_sampled_k(DEFAULT_QWEN4_DRAFT);
@@ -828,11 +829,11 @@ mod tests {
         };
 
         // Old stock MTP: collapses at depth 2 -> controller should settle at K=2.
-        let k_old = run_curve([0.85, 0.48, 0.16, 0.12, 0.10]);
+        let k_old = run_curve([0.85, 0.48, 0.16, 0.12, 0.10, 0.08, 0.08]);
         assert_eq!(k_old, 2, "old MTP curve should settle at K=2, got {k_old}");
 
-        // Dec 7 chain-tuned MTP: strong chained acceptance -> controller should stretch to K>=4.
-        let k_new = run_curve([0.88, 0.80, 0.72, 0.66, 0.60]);
+        // Chain-tuned MTP: strong chained acceptance -> controller should stretch to K>=4.
+        let k_new = run_curve([0.88, 0.80, 0.72, 0.66, 0.60, 0.56, 0.52]);
         assert!(
             k_new >= 4,
             "chain-tuned MTP curve should stretch to K>=4, got {k_new}"

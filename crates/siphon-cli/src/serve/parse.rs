@@ -286,11 +286,14 @@ impl Parser {
             } else if q.think_end == Some(id) {
                 self.end_tool(vocab, delta);
                 self.state = State::Text;
-            } else if q.tool_call_start == Some(id) {
+            } else if q.tool_call_start == Some(id) && self.state != State::Thinking {
                 self.end_tool(vocab, delta);
                 self.state = State::Tool;
                 self.tool_name.clear();
-            } else if q.tool_call_end == Some(id) || id == q.im_end || q.endoftext == Some(id) {
+            } else if (q.tool_call_end == Some(id) && self.state != State::Thinking)
+                || id == q.im_end
+                || q.endoftext == Some(id)
+            {
                 self.end_tool(vocab, delta);
                 self.state = State::Text;
             } else if vocab.is_special(id) {
@@ -592,8 +595,14 @@ fn parse_xml_tool_calls(raw: &str) -> Vec<ToolCall> {
                     .strip_suffix('\n')
                     .unwrap_or(&val_area[..p_end]);
                 if !key.is_empty() {
-                    let parsed_val = serde_json::from_str::<Value>(val_raw)
-                        .unwrap_or_else(|_| Value::String(val_raw.to_owned()));
+                    let trimmed = val_raw.trim();
+                    let parsed_val = match trimmed {
+                        "True" => Value::Bool(true),
+                        "False" => Value::Bool(false),
+                        "None" => Value::Null,
+                        _ => serde_json::from_str::<Value>(val_raw)
+                            .unwrap_or_else(|_| Value::String(val_raw.to_owned())),
+                    };
                     args.insert(key.to_owned(), parsed_val);
                 }
                 p_rest = &val_area[p_end + "</parameter>".len()..];
@@ -1277,5 +1286,33 @@ mod tests {
         assert_eq!(forced_delta.tool_calls.len(), 1);
         assert_eq!(forced_delta.tool_calls[0].name, "get_weather");
         assert_eq!(forced_delta.tool_calls[0].arguments, r#"{"city":"Osaka"}"#);
+
+        // Python-style True/False/None literals in XML parameters become JSON booleans/null.
+        let calls = parse_xml_tool_calls(
+            "<function=run_test>\n<parameter=flag>\nTrue\n</parameter>\n\
+             <parameter=off>\nFalse\n</parameter>\n<parameter=opt>\nNone\n</parameter>\n\
+             <parameter=n>\n5\n</parameter>\n</function>\n",
+        );
+        assert_eq!(calls.len(), 1);
+        let parsed: Value = serde_json::from_str(&calls[0].arguments).expect("valid json");
+        assert_eq!(parsed["flag"], Value::Bool(true));
+        assert_eq!(parsed["off"], Value::Bool(false));
+        assert_eq!(parsed["opt"], Value::Null);
+        assert_eq!(parsed["n"], serde_json::json!(5));
+
+        // Tool-call tags appearing inside an open <think> block must not terminate thinking.
+        let mut think_parser = Parser::new(&vocab, &Ending::Generate);
+        let mut think_delta = Delta::default();
+        let think_end = c.think_end.expect("think_end");
+        think_parser.push_into(
+            &vocab,
+            &[
+                tc_start, 5, tc_end, think_end, tc_start, 5, tc_end, c.im_end,
+            ],
+            &mut think_delta,
+        );
+        think_parser.finish_into(&vocab, &mut think_delta);
+        assert_eq!(think_delta.tool_calls.len(), 1);
+        assert_eq!(think_delta.tool_calls[0].name, "get_weather");
     }
 }
