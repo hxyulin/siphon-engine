@@ -56,5 +56,6 @@ pub use runtime::{
     BackendKind, BatchMedia, BatchModel, BatchPrefillResult, SamplingParams, SpecStepOutput,
 };
 pub use state_contract::{
-    CowPageBank, CowStateHandle, PrefixRecoveryPlan, RetentionBound, StateRecoverability,
+    AtomicPrefixRegistry, BatchSlotForwarder, CoStoredPage, CowPageBank, CowStateHandle,
+    PrefixRecoveryPlan, RetentionBound, StateRecoverability, StateResourceId,
 };

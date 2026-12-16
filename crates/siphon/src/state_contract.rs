@@ -15,7 +15,10 @@
 //! - [`CowPageBank`] and [`CowStateHandle`] decouple logical request ownership from physical
 //!   pages/carries via `Arc` refcounting so forks and snapshots copy zero bytes until mutation.
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use anyhow::{Result, ensure};
 
@@ -480,6 +483,234 @@ impl<P: Clone, C: Clone> CowStateHandle<P, C> {
     }
 }
 
+/// Physical page co-storing KV cache payload alongside optional pre-mix raw projections
+/// (e.g. short-conv, Smear, or sparse-indexer inputs), so COW forks, prefix sharing, and
+/// eviction always treat KV and raw projections atomically (InferGen §7.2, Fig. 5(a)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoStoredPage<K, R> {
+    kv: K,
+    raw: Option<R>,
+}
+
+impl<K, R> CoStoredPage<K, R> {
+    /// Creates a page storing only KV data.
+    #[must_use]
+    pub const fn kv_only(kv: K) -> Self {
+        Self { kv, raw: None }
+    }
+
+    /// Creates a page atomically co-storing KV data with raw pre-mix projections.
+    #[must_use]
+    pub const fn with_raw(kv: K, raw: R) -> Self {
+        Self { kv, raw: Some(raw) }
+    }
+
+    /// Returns `true` when this page carries co-stored raw projections.
+    #[must_use]
+    pub const fn has_raw(&self) -> bool {
+        self.raw.is_some()
+    }
+
+    /// Borrows the KV payload.
+    #[must_use]
+    pub const fn kv(&self) -> &K {
+        &self.kv
+    }
+
+    /// Borrows the KV payload mutably.
+    pub const fn kv_mut(&mut self) -> &mut K {
+        &mut self.kv
+    }
+
+    /// Borrows the co-stored raw projections, if present.
+    #[must_use]
+    pub const fn raw(&self) -> Option<&R> {
+        self.raw.as_ref()
+    }
+
+    /// Borrows the co-stored raw projections mutably, if present.
+    pub const fn raw_mut(&mut self) -> Option<&mut R> {
+        self.raw.as_mut()
+    }
+}
+
+/// Pre-scatter read-after-write (RAW) hazard forwarder for ragged continuous batches
+/// (InferGen §7.2, Fig. 5(b)).
+///
+/// When a history consumer reads a physical paged slot before the current batch's freshly
+/// computed projections have been scattered into paged memory, [`Self::resolve`] forwards the
+/// in-flight batch row directly instead of reading stale committed page data.
+#[derive(Debug)]
+pub struct BatchSlotForwarder<'a, R> {
+    slot_to_row: HashMap<usize, usize>,
+    current_batch_rows: &'a [R],
+}
+
+impl<'a, R> BatchSlotForwarder<'a, R> {
+    /// Builds a forwarder from `(physical_slot, batch_row)` pairs and the active batch's freshly
+    /// computed row projections.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any `batch_row >= current_batch_rows.len()`.
+    pub fn new(
+        slot_to_row: impl IntoIterator<Item = (usize, usize)>,
+        current_batch_rows: &'a [R],
+    ) -> Result<Self> {
+        let mut map = HashMap::new();
+        for (slot, row) in slot_to_row {
+            ensure!(
+                row < current_batch_rows.len(),
+                "batch row {row} out of bounds for batch len {}",
+                current_batch_rows.len()
+            );
+            map.insert(slot, row);
+        }
+        Ok(Self {
+            slot_to_row: map,
+            current_batch_rows,
+        })
+    }
+
+    /// Returns `Some(batch_row)` if `physical_slot` is written by the current in-flight batch.
+    #[must_use]
+    pub fn in_flight_row(&self, physical_slot: usize) -> Option<usize> {
+        self.slot_to_row.get(&physical_slot).copied()
+    }
+
+    /// Resolves a consumer read of `physical_slot`: returns `(forwarded_row, true)` if the slot
+    /// belongs to the current batch (resolving the pre-scatter RAW hazard), or invokes
+    /// `committed_page_read` and returns `(committed_row, false)` otherwise.
+    pub fn resolve(
+        &self,
+        physical_slot: usize,
+        committed_page_read: impl FnOnce() -> &'a R,
+    ) -> (&'a R, bool) {
+        if let Some(&row) = self.slot_to_row.get(&physical_slot) {
+            (&self.current_batch_rows[row], true)
+        } else {
+            (committed_page_read(), false)
+        }
+    }
+}
+
+/// Identifier of one physical state resource participating in a heterogeneous prefix entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StateResourceId {
+    /// One physical KV (or co-stored KV+raw) page.
+    KvPage(u64),
+    /// One fixed-size recurrent carry checkpoint (e.g. GDN or Mamba SSM state).
+    CarryCheckpoint(u64),
+    /// One bounded causal-convolution or sliding-window ring snapshot.
+    ConvRing(u64),
+    /// One speculative-draft state snapshot (e.g. DFlash 2 rings or MTP state).
+    DraftState(u64),
+}
+
+/// Atomic multi-state residency registry enforcing InferGen §6.3's prefix validity invariant:
+/// a prefix entry can be registered **only** when every constituent KV page and carry/conv/draft
+/// checkpoint is currently resident, and evicting **any** single constituent resource atomically
+/// invalidates every prefix entry that depends on it (eliminating partial-state cache zombies).
+#[derive(Debug, Default)]
+pub struct AtomicPrefixRegistry<V> {
+    resident: HashSet<StateResourceId>,
+    entries: HashMap<u64, (V, Vec<StateResourceId>)>,
+    dependents: HashMap<StateResourceId, HashSet<u64>>,
+}
+
+impl<V> AtomicPrefixRegistry<V> {
+    /// Creates an empty atomic prefix residency registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            resident: HashSet::new(),
+            entries: HashMap::new(),
+            dependents: HashMap::new(),
+        }
+    }
+
+    /// Marks `resource` as resident in its memory tier.
+    pub fn mark_resident(&mut self, resource: StateResourceId) {
+        self.resident.insert(resource);
+    }
+
+    /// Returns `true` if `resource` is currently resident.
+    #[must_use]
+    pub fn is_resident(&self, resource: StateResourceId) -> bool {
+        self.resident.contains(&resource)
+    }
+
+    /// Number of currently live, complete prefix entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no complete prefix entries are currently registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Registers `prefix_key -> value` backed by `dependencies`.
+    ///
+    /// Returns `false` (leaving the registry unchanged) if `dependencies` is empty or any
+    /// constituent resource is not currently resident.
+    pub fn register(
+        &mut self,
+        prefix_key: u64,
+        value: V,
+        dependencies: impl IntoIterator<Item = StateResourceId>,
+    ) -> bool {
+        let deps: Vec<StateResourceId> = dependencies.into_iter().collect();
+        if deps.is_empty() || !deps.iter().all(|d| self.resident.contains(d)) {
+            return false;
+        }
+        // Clean up any previous entry under the same key first.
+        self.remove(prefix_key);
+        for &dep in &deps {
+            self.dependents.entry(dep).or_default().insert(prefix_key);
+        }
+        self.entries.insert(prefix_key, (value, deps));
+        true
+    }
+
+    /// Looks up a live complete prefix entry.
+    #[must_use]
+    pub fn get(&self, prefix_key: u64) -> Option<&V> {
+        self.entries.get(&prefix_key).map(|(v, _)| v)
+    }
+
+    /// Explicitly removes a single prefix entry and cleans up its reverse dependency edges.
+    pub fn remove(&mut self, prefix_key: u64) -> Option<V> {
+        let (val, deps) = self.entries.remove(&prefix_key)?;
+        for dep in deps {
+            if let Some(set) = self.dependents.get_mut(&dep) {
+                set.remove(&prefix_key);
+                if set.is_empty() {
+                    self.dependents.remove(&dep);
+                }
+            }
+        }
+        Some(val)
+    }
+
+    /// Evicts `resource` and atomically invalidates every registered prefix depending on it,
+    /// returning the invalidated prefix keys in deterministic ascending order.
+    pub fn evict_resource(&mut self, resource: StateResourceId) -> Vec<u64> {
+        self.resident.remove(&resource);
+        let Some(affected) = self.dependents.remove(&resource) else {
+            return Vec::new();
+        };
+        let mut invalidated: Vec<u64> = affected.into_iter().collect();
+        invalidated.sort_unstable();
+        for &key in &invalidated {
+            let _ = self.remove(key);
+        }
+        invalidated
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,5 +805,56 @@ mod tests {
         h_child.carry_mut(0).unwrap()[0] = 42.0;
         assert_eq!(h_child.total_cow_copies(), (0, 1));
         assert_eq!(hybrid.carry(0).unwrap()[0], 1.0);
+    }
+
+    #[test]
+    fn costored_pages_raw_forwarding_and_atomic_prefix_residency() {
+        // 1. CoStoredPage keeps KV + raw projections atomic across zero-copy COW forks.
+        let mut bank = CowPageBank::<CoStoredPage<Vec<u8>, Vec<f32>>>::new(16);
+        bank.push_page(CoStoredPage::with_raw(vec![1; 32], vec![0.5; 4]), 16)
+            .unwrap();
+        let mut forked = bank.fork();
+        assert!(forked.is_page_shared(0));
+        assert!(forked.page(0).unwrap().has_raw());
+        forked.page_mut(0).unwrap().raw_mut().unwrap()[0] = 9.0;
+        assert_eq!(forked.cow_copies(), 1);
+        assert!((bank.page(0).unwrap().raw().unwrap()[0] - 0.5).abs() < 1e-6);
+
+        // 2. Pre-scatter RAW forwarding (InferGen Fig. 5(b)): slot 37 maps to in-flight batch row 0.
+        let committed_old = vec![0.0f32, 0.0];
+        let committed_other = vec![7.0f32, 8.0];
+        let active_batch = vec![vec![1.5f32, 2.5], vec![3.5f32, 4.5]];
+        let fwd = BatchSlotForwarder::new([(37, 0), (41, 1)], &active_batch).unwrap();
+        let (val_37, was_fwd_37) = fwd.resolve(37, || &committed_old);
+        assert!(was_fwd_37);
+        assert_eq!(val_37, &active_batch[0]);
+        let (val_12, was_fwd_12) = fwd.resolve(12, || &committed_other);
+        assert!(!was_fwd_12);
+        assert_eq!(val_12, &committed_other);
+
+        // 3. Atomic multi-state prefix residency (InferGen §6.3).
+        let mut reg = AtomicPrefixRegistry::<&str>::new();
+        let kv0 = StateResourceId::KvPage(10);
+        let kv1 = StateResourceId::KvPage(11);
+        let gdn = StateResourceId::CarryCheckpoint(100);
+        let conv = StateResourceId::ConvRing(200);
+        reg.mark_resident(kv0);
+        reg.mark_resident(gdn);
+        // Registration MUST fail when kv1 is not yet resident (no partial-state zombies).
+        assert!(!reg.register(1, "p1", [kv0, kv1, gdn]));
+        assert!(reg.is_empty());
+
+        reg.mark_resident(kv1);
+        reg.mark_resident(conv);
+        assert!(reg.register(1, "p1", [kv0, kv1, gdn]));
+        assert!(reg.register(2, "p2", [kv0, conv]));
+        assert_eq!(reg.len(), 2);
+
+        // Evicting shared kv0 atomically invalidates BOTH prefixes 1 and 2!
+        let dropped = reg.evict_resource(kv0);
+        assert_eq!(dropped, vec![1, 2]);
+        assert!(reg.is_empty());
+        assert!(reg.get(1).is_none());
+        assert!(reg.get(2).is_none());
     }
 }
