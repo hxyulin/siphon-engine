@@ -41,6 +41,9 @@ const GROUPED_GU_SMEM_L: u32 = PREFILL_128X64_SMEM_L + 64 * 8 + 512;
 const GROUPED_GU_SMEM_XL: u32 = PREFILL_128X64_SMEM_XL + 64 * 8 + 512;
 const GROUPED_DN_SMEM_L: u32 = PREFILL_128X64_SMEM_L + 64 * 4 + 512;
 const GROUPED_DN_SMEM_XL: u32 = PREFILL_128X64_SMEM_XL + 64 * 4 + 512;
+/// Dynamic shared memory for wide-K (`kTileK = 128`, 2-stage) grouped MoE prefill tiles.
+const GROUPED_K128_GU_SMEM_XL: u32 = 2 * (128 * 64 + 64 * 128) + 2 * 128 * 32 + 4096 + 64 * 8 + 512;
+const GROUPED_K128_DN_SMEM_XL: u32 = 2 * (128 * 64 + 64 * 128) + 2 * 128 * 32 + 4096 + 64 * 4 + 512;
 /// Dynamic shared memory for `64x128` prefill tiles (GEMM and fused SwiGLU).
 const PREFILL_64X128_SMEM_L: u32 = 3 * (64 * 32 + 128 * 64) + 2 * 64 * 8 + 256;
 const PREFILL_64X128_SMEM_XL: u32 = 3 * (64 * 32 + 128 * 64) + 2 * 64 * 16 + 4096;
@@ -139,6 +142,8 @@ pub struct Hint4 {
     hint4xl_gu_grouped: CudaFunction,
     hint4l_dn_grouped: CudaFunction,
     hint4xl_dn_grouped: CudaFunction,
+    hint4xl_gu_grouped_k128: CudaFunction,
+    hint4xl_dn_grouped_k128: CudaFunction,
     /// Resident 256-row (`4096 B`) `HINT4XL` LUT uploaded once for Laminar `stdlib_hint4xl_*` kernels.
     lut_xl: CudaSlice<i8>,
 }
@@ -161,9 +166,10 @@ impl Hint4 {
         let load_smem = |name: &str, shared: u32| -> anyhow::Result<CudaFunction> {
             let func = f(name)?;
             cubins.set_default_dynamic_smem(name, &func, usize::try_from(shared)?)?;
-            if cfg!(sm89) && shared > 32_768 && shared <= 51_200 {
-                // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
-                // so 33–38 KiB/CTA tiles run 2 CTAs/SM instead of 1 CTA/SM.
+            if shared > 32_768 && shared <= 51_200 {
+                // On sm_89 and sm_120a (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100%
+                // SMEM carveout so 33–47 KiB/CTA tiles achieve maximum CTAs/SM (2 CTAs/SM for
+                // 45–46 KiB wide-K `128x64` prefill tiles).
                 func.set_attribute(
                     CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
                     100,
@@ -211,6 +217,14 @@ impl Hint4 {
             )?,
             hint4l_dn_grouped: load_smem("hint4l_moe_down_grouped", GROUPED_DN_SMEM_L)?,
             hint4xl_dn_grouped: load_smem("hint4xl_moe_down_grouped", GROUPED_DN_SMEM_XL)?,
+            hint4xl_gu_grouped_k128: load_smem(
+                "hint4xl_moe_gate_up_swiglu_grouped_k128",
+                GROUPED_K128_GU_SMEM_XL,
+            )?,
+            hint4xl_dn_grouped_k128: load_smem(
+                "hint4xl_moe_down_grouped_k128",
+                GROUPED_K128_DN_SMEM_XL,
+            )?,
             lut_xl,
         })
     }
@@ -721,8 +735,9 @@ impl Hint4 {
         }
         // SAFETY: arguments match `stdlib_hint4xl_gate_up_dp4a` (Laminar) or
         // `hint4{l,xl}_moe_gate_up_swiglu_decode_{dp4a,w4a16}`, all buffer lengths were verified
-        // above, and `topk_ids` indices lie in `0..experts`.
-        unsafe { args.launch(stream, func, cfg) }
+        // above, `topk_ids` indices lie in `0..experts`, and only read-only LUT data is preloaded
+        // before `pdl_wait()`.
+        unsafe { args.launch_pdl(stream, func, cfg) }
     }
 
     /// `B = 1` MoE `down_combine` decode GEMV with fused H256 BF16 prologue and pre-H256 expert-0
@@ -851,8 +866,9 @@ impl Hint4 {
         }
         // SAFETY: arguments match `stdlib_hint4xl_down_combine_dp4a` (Laminar) or
         // `hint4{l,xl}_moe_down_combine_decode_{dp4a,w4a16}`, all buffer bounds were verified
-        // above, and `topk_ids` indices lie in `0..experts`.
-        unsafe { args.launch(stream, func, cfg) }
+        // above, `topk_ids` indices lie in `0..experts`, and `topk_ids`/`topk_weights` are written
+        // strictly before `gate_up`'s `pdl_wait() -> pdl_trigger()`.
+        unsafe { args.launch_pdl(stream, func, cfg) }
     }
 
     /// Variable-length expert-grouped MoE `gate_up + SwiGLU` prefill/verify kernel driven by
@@ -894,6 +910,9 @@ impl Hint4 {
         let group_counts = group_counts.view();
         let (func, smem) = match variant {
             Hint4Variant::Hint4L => (&self.hint4l_gu_grouped, GROUPED_GU_SMEM_L),
+            Hint4Variant::Hint4XL if max_tiles >= 384 => {
+                (&self.hint4xl_gu_grouped_k128, GROUPED_K128_GU_SMEM_XL)
+            }
             Hint4Variant::Hint4XL => (&self.hint4xl_gu_grouped, GROUPED_GU_SMEM_XL),
         };
         let cfg = LaunchConfig {
@@ -918,9 +937,11 @@ impl Hint4 {
             .i32(i32::try_from(inter)?)
             .i32(i32::try_from(k)?)
             .i32(i32::try_from(top_k)?);
-        // SAFETY: arguments match `hint4{l,xl}_moe_gate_up_swiglu_grouped` and `tiles`/`perm` are
-        // produced by `qwen4_expert_group` for the active pairs.
-        unsafe { args.launch(stream, func, cfg) }
+        // SAFETY: arguments match `hint4{l,xl}_moe_gate_up_swiglu_grouped`, `tiles`/`perm` are
+        // finalized by `qwen4_expert_group` strictly before the non-PDL `h256_quant_b256f_rm`
+        // issues `pdl_trigger()`, and only weights/selectors/LUT/tile metadata are read before
+        // `pdl_wait()`.
+        unsafe { args.launch_pdl(stream, func, cfg) }
     }
 
     /// Variable-length expert-grouped MoE `down` prefill/verify kernel driven by
@@ -961,6 +982,9 @@ impl Hint4 {
         let group_counts = group_counts.view();
         let (func, smem) = match variant {
             Hint4Variant::Hint4L => (&self.hint4l_dn_grouped, GROUPED_DN_SMEM_L),
+            Hint4Variant::Hint4XL if max_tiles >= 384 => {
+                (&self.hint4xl_dn_grouped_k128, GROUPED_K128_DN_SMEM_XL)
+            }
             Hint4Variant::Hint4XL => (&self.hint4xl_dn_grouped, GROUPED_DN_SMEM_XL),
         };
         let cfg = LaunchConfig {
@@ -984,9 +1008,11 @@ impl Hint4 {
             .ptr(&group_counts, stream)
             .i32(i32::try_from(hidden)?)
             .i32(i32::try_from(k)?);
-        // SAFETY: arguments match `hint4{l,xl}_moe_down_grouped` and `tiles`/`perm` are produced
-        // by `qwen4_expert_group` for the active pairs.
-        unsafe { args.launch(stream, func, cfg) }
+        // SAFETY: arguments match `hint4{l,xl}_moe_down_grouped`, `tiles`/`perm` are finalized by
+        // `qwen4_expert_group` strictly before the non-PDL `h256_quant_b256f_rm` issues
+        // `pdl_trigger()`, and only weights/selectors/LUT/tile metadata are read before
+        // `pdl_wait()`.
+        unsafe { args.launch_pdl(stream, func, cfg) }
     }
 }
 

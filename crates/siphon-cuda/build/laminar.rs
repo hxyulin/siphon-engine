@@ -41,6 +41,8 @@ const HINT4_KERNELS: &[&str] = &[
     "hint4xl_moe_gate_up_swiglu_grouped",
     "hint4l_moe_down_grouped",
     "hint4xl_moe_down_grouped",
+    "hint4xl_moe_gate_up_swiglu_grouped_k128",
+    "hint4xl_moe_down_grouped_k128",
 ];
 
 /// All 47 Qwen 4 kernels bound by `src/ops/qwen4/laminar_bindings.rs`, emitted directly from

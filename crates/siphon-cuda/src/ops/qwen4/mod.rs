@@ -9725,23 +9725,28 @@ impl Qwen4Ops {
         if let Some(ev) = shared_ready {
             stream.wait(ev)?;
         }
-        // SAFETY: `down_pair` holds `[pairs, hidden]` BF16 outputs written by `moe_down_grouped`.
+        // SAFETY: `down_pair` holds `[pairs, hidden]` BF16 outputs written by `moe_down_grouped`,
+        // which calls `pdl_trigger()` so `experts_combine_shared` overlaps via `pdl_wait()`.
+        let mut comb_args = KernelArgs::default();
+        comb_args
+            .ptr(&scratch.down_pair, stream)
+            .ptr(topk_weights, stream)
+            .ptr(&shared_out_v, stream)
+            .ptr(&shared_gate_v, stream)
+            .ptr_mut(&mut out_v, stream)
+            .i32(rows_i)
+            .i32(tk_i)
+            .i32(hidden_i);
         unsafe {
-            stream
-                .launch_builder(&self.experts_combine_shared)
-                .arg(&scratch.down_pair)
-                .arg(topk_weights)
-                .arg(&shared_out_v)
-                .arg(&shared_gate_v)
-                .arg(&mut out_v)
-                .arg(&rows_i)
-                .arg(&tk_i)
-                .arg(&hidden_i)
-                .launch(LaunchConfig {
+            comb_args.launch_pdl(
+                stream,
+                &self.experts_combine_shared,
+                LaunchConfig {
                     grid_dim: (u32::try_from(rows)?, 1, 1),
                     block_dim: (BLOCK_256, 1, 1),
                     shared_mem_bytes: 0,
-                })?;
+                },
+            )?;
         }
         Ok(())
     }
