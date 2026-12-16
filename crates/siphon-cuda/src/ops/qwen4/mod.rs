@@ -7058,6 +7058,13 @@ impl Qwen4Ops {
             "linear_fp8_warp_rows requires 1..=128 rows and 1..=4 segments"
         );
         let (func, block_dim, tile_rows, row_tiles) = match (k, rows) {
+            (512, 1..=8) if cfg!(sm89) => (&self.linear_fp8_k512_warp_rows, 64u32, 8usize, 1u32),
+            (512, 9..=128) if cfg!(sm89) => (
+                &self.linear_fp8_k512_warp_rows16,
+                BLOCK_128,
+                8usize,
+                u32::try_from(rows.div_ceil(16))?,
+            ),
             (512, 1) => (&self.linear_fp8_k512_warp_rows, 64u32, 8usize, 1u32),
             (512, 2..=8) => (&self.linear_fp8_k512_warp_rows_b8, 64u32, 16usize, 1u32),
             (512, 9..=128) => (
@@ -7066,25 +7073,30 @@ impl Qwen4Ops {
                 16usize,
                 u32::try_from(rows.div_ceil(16))?,
             ),
-            (2048, 1) => (
+            (2048, 1..=8) if cfg!(sm89) => {
+                (&self.linear_fp8_k2048_warp_rows_b8, 64u32, 16usize, 1u32)
+            }
+            (2048, 9..=128) if cfg!(sm89) => (
+                &self.linear_fp8_k2048_warp_rows16,
+                BLOCK_128,
+                16usize,
+                u32::try_from(rows.div_ceil(16))?,
+            ),
+            (2048, 1..=8) => (
                 &self.laminar.qwen4_linear_fp8_k2048_warp_rows,
                 64u32,
                 16usize,
                 1u32,
             ),
-            (2048, 2..=8) if !cfg!(sm89) => (
-                &self.laminar.qwen4_linear_fp8_k2048_warp_rows,
-                64u32,
-                16usize,
-                1u32,
-            ),
-            (2048, 2..=8) => (&self.linear_fp8_k2048_warp_rows_b8, 64u32, 32usize, 1u32),
             (2048, 9..=128) => (
                 &self.linear_fp8_k2048_warp_rows16,
                 BLOCK_128,
                 32usize,
                 u32::try_from(rows.div_ceil(16))?,
             ),
+            (4096, 1..=8) if cfg!(sm89) => {
+                (&self.linear_fp8_k4096_warp_rows, BLOCK_128, 16usize, 1u32)
+            }
             (4096, 1) => (&self.linear_fp8_k4096_warp_rows, BLOCK_128, 8usize, 1u32),
             (4096, 2..=8) => (
                 &self.linear_fp8_k4096_warp_rows_b8,

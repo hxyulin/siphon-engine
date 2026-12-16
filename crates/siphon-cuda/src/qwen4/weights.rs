@@ -2,7 +2,16 @@
 //! (official BF16 `Qwen/Qwen4-35B-A3B`, official block-128×128 FP8 `Qwen/Qwen4-35B-A3B-FP8`,
 //! and ModelOpt / RadixArk NVFP4 `RadixArk/Qwen4-35B-A3B-NVFP4`).
 
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::Read as _,
+    path::Path,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering},
+    },
+};
 
 use anyhow::{Context as _, bail, ensure};
 use cudarc::driver::{CudaSlice, CudaStream};
@@ -499,14 +508,468 @@ impl Qwen4PleResidency {
     }
 }
 
+/// Direct `pread` descriptor for one memory-mapped PLE shard inside a `.safetensors` file.
+///
+/// Linux `mmap` page faults serialize on the process-wide `mmap_lock` across threads, capping
+/// 32–64-thread cold NVMe gather at ~18K IOPS. `pread` (`FileExt::read_exact_at`) bypasses
+/// `mmap_lock` and page tables completely, scaling to 700K+ IOPS across persistent workers.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+struct PreadShard {
+    file: Arc<File>,
+    byte_offset: u64,
+}
+
+/// Scans `*.safetensors` headers in `dir` and returns `(file, data_byte_offset)` for every
+/// PLE n-gram shard tensor, advising `POSIX_FADV_RANDOM` on Linux so cold lookups do not
+/// trigger 128 KiB kernel readahead.
+#[cfg(unix)]
+fn build_ple_pread_index(dir: &Path) -> HashMap<String, PreadShard> {
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+
+    let mut out = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("safetensors") {
+            continue;
+        }
+        let Ok(mut file) = File::open(&path) else {
+            continue;
+        };
+        let mut len_buf = [0u8; 8];
+        if file.read_exact(&mut len_buf).is_err() {
+            continue;
+        }
+        let header_len = u64::from_le_bytes(len_buf);
+        if header_len == 0 || header_len > 64 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(header_len_usize) = usize::try_from(header_len) else {
+            continue;
+        };
+        let mut hdr = vec![0u8; header_len_usize];
+        if file.read_exact(&mut hdr).is_err() {
+            continue;
+        }
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&hdr) else {
+            continue;
+        };
+        let mut matches: Vec<(String, u64)> = Vec::new();
+        for (name, val) in &map {
+            if !name.contains(".ple_embedding.ngram_embedding.") {
+                continue;
+            }
+            if let Some(start) = val
+                .get("data_offsets")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(serde_json::Value::as_u64)
+            {
+                matches.push((name.clone(), 8 + header_len + start));
+            }
+        }
+        if matches.is_empty() {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            const POSIX_FADV_RANDOM: i32 = 1;
+            // SAFETY: `file.as_raw_fd()` is a valid open read-only file descriptor; advising
+            // random access across the whole file (`len = 0`) is advisory and side-effect-free.
+            unsafe {
+                let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM);
+            }
+        }
+        let shared = Arc::new(file);
+        for (name, byte_offset) in matches {
+            out.insert(
+                name,
+                PreadShard {
+                    file: Arc::clone(&shared),
+                    byte_offset,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// Persistent lock-free work-stealing thread pool for parallel `pread` PLE gathers.
+///
+/// Avoids per-step OS thread creation (~200–400 µs) during decode while keeping 64 NVMe queue
+/// depth during 8K prefill chunks and 16–64 concurrent reads during `B=1` / `B=4` decode.
+/// On Linux (`x86_64` / `aarch64`), workers wake directly from a single `futex(FUTEX_WAKE_PRIVATE)`
+/// syscall with zero mutex serialization on the hot path.
+struct PleIoPool {
+    dispatch_lock: Mutex<()>,
+    workers: usize,
+    inner: Arc<PleIoInner>,
+}
+
+struct PleIoInner {
+    generation: AtomicU32,
+    total: AtomicUsize,
+    chunk: AtomicUsize,
+    fn_data: AtomicPtr<()>,
+    fn_call: AtomicPtr<()>,
+    next: AtomicUsize,
+    done: AtomicUsize,
+    active: AtomicUsize,
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    wake_lock: Mutex<()>,
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    wake_cv: std::sync::Condvar,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[inline]
+fn futex_wait(word: &AtomicU32, expected: u32) {
+    #[cfg(target_arch = "x86_64")]
+    const SYS_FUTEX: std::ffi::c_long = 202;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_FUTEX: std::ffi::c_long = 98;
+    const FUTEX_WAIT_PRIVATE: i32 = 128;
+    unsafe extern "C" {
+        fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
+    }
+    // SAFETY: `word` is an aligned `AtomicU32` living inside an `Arc`; `FUTEX_WAIT_PRIVATE`
+    // atomically sleeps iff `*word == expected` with null timeout/uaddr2.
+    unsafe {
+        let _ = syscall(
+            SYS_FUTEX,
+            word.as_ptr(),
+            FUTEX_WAIT_PRIVATE,
+            expected,
+            std::ptr::null::<std::ffi::c_void>(),
+            std::ptr::null::<std::ffi::c_void>(),
+            0u32,
+        );
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[inline]
+fn futex_wake(word: &AtomicU32, count: i32) {
+    #[cfg(target_arch = "x86_64")]
+    const SYS_FUTEX: std::ffi::c_long = 202;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_FUTEX: std::ffi::c_long = 98;
+    const FUTEX_WAKE_PRIVATE: i32 = 129;
+    unsafe extern "C" {
+        fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
+    }
+    // SAFETY: `word` is an aligned `AtomicU32` living inside an `Arc`.
+    unsafe {
+        let _ = syscall(
+            SYS_FUTEX,
+            word.as_ptr(),
+            FUTEX_WAKE_PRIVATE,
+            count,
+            std::ptr::null::<std::ffi::c_void>(),
+            std::ptr::null::<std::ffi::c_void>(),
+            0u32,
+        );
+    }
+}
+
+impl PleIoPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<PleIoPool> = OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let workers = std::thread::available_parallelism()
+            .map_or(32, |n| n.get().saturating_mul(3))
+            .clamp(16, 96);
+        let inner = Arc::new(PleIoInner {
+            generation: AtomicU32::new(0),
+            total: AtomicUsize::new(0),
+            chunk: AtomicUsize::new(1),
+            fn_data: AtomicPtr::new(std::ptr::null_mut()),
+            fn_call: AtomicPtr::new(std::ptr::null_mut()),
+            next: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            wake_lock: Mutex::new(()),
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            wake_cv: std::sync::Condvar::new(),
+        });
+        for idx in 0..workers {
+            let shared = Arc::clone(&inner);
+            let _ = std::thread::Builder::new()
+                .name(format!("siphon-ple-io-{idx}"))
+                .spawn(move || {
+                    let mut my_gen = 0u32;
+                    loop {
+                        #[cfg(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        loop {
+                            let cur = shared.generation.load(Ordering::Acquire);
+                            if cur != my_gen {
+                                my_gen = cur;
+                                break;
+                            }
+                            futex_wait(&shared.generation, my_gen);
+                        }
+                        #[cfg(not(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )))]
+                        {
+                            let mut g = shared
+                                .wake_lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            loop {
+                                let cur = shared.generation.load(Ordering::Acquire);
+                                if cur != my_gen {
+                                    my_gen = cur;
+                                    break;
+                                }
+                                g = shared
+                                    .wake_cv
+                                    .wait(g)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                        }
+
+                        // Dekker SeqCst pair with dispatcher's `total.store(0, SeqCst)` +
+                        // `active.load(SeqCst) == 0` guarantees `fn_data`/`fn_call` stay valid.
+                        shared.active.fetch_add(1, Ordering::SeqCst);
+                        let total = shared.total.load(Ordering::SeqCst);
+                        if total > 0 {
+                            let chunk = shared.chunk.load(Ordering::Acquire);
+                            let fn_data = shared.fn_data.load(Ordering::Acquire).cast_const();
+                            let fn_call_ptr = shared.fn_call.load(Ordering::Acquire);
+                            // SAFETY: `fn_call_ptr` was stored from `call_erased::<F>` before
+                            // `generation` was incremented with `Release`.
+                            let fn_call: fn(*const (), usize, usize) =
+                                unsafe { std::mem::transmute(fn_call_ptr) };
+                            loop {
+                                let start = shared.next.fetch_add(chunk, Ordering::Relaxed);
+                                if start >= total {
+                                    break;
+                                }
+                                let end = (start + chunk).min(total);
+                                fn_call(fn_data, start, end);
+                                shared.done.fetch_add(end - start, Ordering::Release);
+                            }
+                        }
+                        shared.active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                });
+        }
+        Self {
+            dispatch_lock: Mutex::new(()),
+            workers,
+            inner,
+        }
+    }
+
+    fn dispatch<F: Fn(usize, usize) + Sync>(&self, total: usize, chunk: usize, work: F) {
+        fn call_erased<F: Fn(usize, usize) + Sync>(ptr: *const (), start: usize, end: usize) {
+            // SAFETY: `ptr` points to a live `F` on the dispatcher's stack; dispatcher waits
+            // until `active == 0` after storing `total = 0` before returning.
+            let f = unsafe { &*ptr.cast::<F>() };
+            f(start, end);
+        }
+
+        if total == 0 {
+            return;
+        }
+        let chunk = chunk.max(1);
+        let tasks = total.div_ceil(chunk);
+        if tasks <= 1 {
+            work(0, total);
+            return;
+        }
+
+        let _serial = self
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner.next.store(0, Ordering::Relaxed);
+        self.inner.done.store(0, Ordering::Relaxed);
+        self.inner.chunk.store(chunk, Ordering::Relaxed);
+        self.inner.fn_data.store(
+            std::ptr::from_ref(&work).cast_mut().cast::<()>(),
+            Ordering::Relaxed,
+        );
+        self.inner.fn_call.store(
+            (call_erased::<F> as *const ()).cast_mut(),
+            Ordering::Relaxed,
+        );
+        self.inner.total.store(total, Ordering::Release);
+        self.inner.generation.fetch_add(1, Ordering::AcqRel);
+
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let wake_n = i32::try_from(tasks.saturating_sub(1).min(self.workers)).unwrap_or(64);
+            futex_wake(&self.inner.generation, wake_n);
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let _g = self
+                .inner
+                .wake_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.inner.wake_cv.notify_all();
+        }
+
+        // Calling thread participates immediately alongside woken workers.
+        loop {
+            let start = self.inner.next.fetch_add(chunk, Ordering::Relaxed);
+            if start >= total {
+                break;
+            }
+            let end = (start + chunk).min(total);
+            work(start, end);
+            self.inner.done.fetch_add(end - start, Ordering::Release);
+        }
+
+        while self.inner.done.load(Ordering::Acquire) < total {
+            std::hint::spin_loop();
+        }
+        self.inner.total.store(0, Ordering::SeqCst);
+        while self.inner.active.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Non-aliasing raw byte pointer wrapper for parallel disjoint-slice writes.
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut u8);
+
+// SAFETY: Callers guarantee every parallel worker writes to strictly disjoint byte ranges.
+unsafe impl Sync for SendMutPtr {}
+// SAFETY: Same disjoint-range invariant as `Sync`.
+unsafe impl Send for SendMutPtr {}
+
+impl SendMutPtr {
+    #[inline]
+    unsafe fn slice_mut(self, off: usize, len: usize) -> &'static mut [u8] {
+        // SAFETY: Caller guarantees `off..off + len` is in-bounds and uniquely owned.
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(off), len) }
+    }
+}
+
+/// Direct-mapped unpinned host RAM cache for hot decoded PLE n-gram rows (`<= 32 MiB` for FP8).
+///
+/// Consulted only on small decode/batch/verify gathers (`rows <= 32`) so repeated bigrams and
+/// trigrams return in `< 1 µs` with zero syscalls, while large prefill chunks bypass the cache
+/// to stream straight from the 64-thread `pread` pool without cache pollution.
+const PLE_CACHE_BITS: u32 = 18;
+const PLE_CACHE_SLOTS: usize = 1 << PLE_CACHE_BITS;
+
+struct PleRowCache {
+    row_bytes: usize,
+    tags: Vec<u32>,
+    data: Vec<u8>,
+}
+
+impl std::fmt::Debug for PleRowCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PleRowCache")
+            .field("slots", &PLE_CACHE_SLOTS)
+            .field("row_bytes", &self.row_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PleRowCache {
+    fn new(row_bytes: usize) -> Self {
+        Self {
+            row_bytes,
+            tags: vec![u32::MAX; PLE_CACHE_SLOTS],
+            data: vec![0u8; PLE_CACHE_SLOTS * row_bytes],
+        }
+    }
+
+    #[inline]
+    const fn slot(row_id: usize) -> usize {
+        (row_id.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as usize) >> (usize::BITS - PLE_CACHE_BITS))
+            & (PLE_CACHE_SLOTS - 1)
+    }
+
+    #[inline]
+    fn get(&self, row_id: usize, dst: &mut [u8]) -> bool {
+        let Ok(tag) = u32::try_from(row_id) else {
+            return false;
+        };
+        if tag == u32::MAX {
+            return false;
+        }
+        let s = Self::slot(row_id);
+        if self.tags[s] == tag {
+            let off = s * self.row_bytes;
+            dst.copy_from_slice(&self.data[off..off + self.row_bytes]);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn insert(&mut self, row_id: usize, src: &[u8]) {
+        let Ok(tag) = u32::try_from(row_id) else {
+            return;
+        };
+        if tag == u32::MAX {
+            return;
+        }
+        let s = Self::slot(row_id);
+        self.tags[s] = tag;
+        let off = s * self.row_bytes;
+        self.data[off..off + self.row_bytes].copy_from_slice(src);
+    }
+}
+
 /// Unpinned memory-mapped shard table for SSD-backed PLE n-gram lookups.
 ///
 /// Retains `Arc<Mmap>` views directly into the checkpoint's `.safetensors` files with `0` bytes
-/// of pinned host RAM. Linux's OS page cache automatically caches hot bigram/trigram pages and
-/// evicts cold pages back to NVMe under memory pressure.
+/// of pinned host RAM, plus Unix `pread` file handles that bypass Linux `mmap_lock` contention
+/// across worker threads.
 #[derive(Debug, Clone)]
 pub struct MmapPleShards {
     shards: Vec<MmapSlice>,
+    #[cfg(unix)]
+    pread_shards: Vec<Option<PreadShard>>,
     /// Cumulative row offsets per shard (`len == shards.len() + 1`).
     row_starts: Vec<usize>,
     /// Stored bytes per row (`ple_head_dim` for FP8, `ple_head_dim * 2` for BF16).
@@ -522,6 +985,25 @@ impl MmapPleShards {
         let local = row_id - self.row_starts[s];
         let off = local * self.row_bytes;
         &self.shards[s].as_bytes()[off..off + self.row_bytes]
+    }
+
+    /// Reads the raw bytes of row `row_id` into `dst`, using lock-free `pread` on Unix when
+    /// available and falling back to the memory-mapped slice otherwise.
+    #[inline]
+    pub fn read_row_into(&self, row_id: usize, dst: &mut [u8]) {
+        let s = self.row_starts.partition_point(|&start| start <= row_id) - 1;
+        let local = row_id - self.row_starts[s];
+        let off = local * self.row_bytes;
+        #[cfg(unix)]
+        if let Some(ps) = self.pread_shards.get(s).and_then(Option::as_ref) {
+            use std::os::unix::fs::FileExt as _;
+            if let Ok(off_u64) = u64::try_from(off)
+                && ps.file.read_exact_at(dst, ps.byte_offset + off_u64).is_ok()
+            {
+                return;
+            }
+        }
+        dst.copy_from_slice(&self.shards[s].as_bytes()[off..off + self.row_bytes]);
     }
 
     /// Total bytes across all mapped PLE shards.
@@ -744,60 +1226,177 @@ pub struct PleWeights {
     pub norm_conv: CudaSlice<bf16>,
     /// Dilated depthwise conv1d weight, BF16 `[hc_hidden, ple_conv_kernel_size]`.
     pub conv1d: CudaSlice<bf16>,
+    /// Lazily initialized direct-mapped host cache for hot decode/batch mmap PLE rows.
+    mmap_row_cache: Mutex<Option<PleRowCache>>,
 }
 
 impl PleWeights {
     #[inline]
-    fn gather_row_bytes(
-        &self,
-        shards: &MmapPleShards,
-        t0: i64,
-        t1: i64,
-        t2: i64,
-        heads_per_ngram: usize,
-        dst_row: &mut [u8],
-    ) {
+    fn compute_row_id(&self, t0: i64, t1: i64, t2: i64, heads_per_ngram: usize, h: usize) -> usize {
         let m0 = self.layer_multipliers_host[0];
         let m1 = self.layer_multipliers_host[1];
         let m2 = self.layer_multipliers_host[2];
         let bigram = t0.wrapping_mul(m0) ^ t1.wrapping_mul(m1);
-        let trigram = bigram ^ t2.wrapping_mul(m2);
-        let ngram_heads = 2 * heads_per_ngram;
-        let out_rb = match &self.ngram_table {
-            PleNgramTable::MmapHint4XL { .. } => 256,
-            PleNgramTable::MmapNvfp4 { .. } => shards.row_bytes * 4,
-            _ => shards.row_bytes,
+        let mixed = if h < heads_per_ngram {
+            bigram
+        } else {
+            bigram ^ t2.wrapping_mul(m2)
         };
-        for h in 0..ngram_heads {
-            let mixed = if h < heads_per_ngram { bigram } else { trigram };
-            let modulo = self.head_vocab_sizes_host[h];
-            let mut rem = mixed % modulo;
-            if rem < 0 {
-                rem += modulo;
+        let modulo = self.head_vocab_sizes_host[h];
+        let mut rem = mixed % modulo;
+        if rem < 0 {
+            rem += modulo;
+        }
+        usize::try_from(rem + self.head_offsets_host[h]).expect("non-negative PLE row id")
+    }
+
+    #[inline]
+    fn read_decoded_row(&self, shards: &MmapPleShards, row_id: usize, dst: &mut [u8]) {
+        match &self.ngram_table {
+            PleNgramTable::MmapHint4XL { .. } => {
+                let mut raw = [0u8; 76];
+                shards.read_row_into(row_id, &mut raw);
+                decode_ple_hint4xl_row_to_bf16_bytes(&raw, dst);
             }
-            let row_id =
-                usize::try_from(rem + self.head_offsets_host[h]).expect("non-negative PLE row id");
-            let src = shards.row_bytes(row_id);
-            let dst = &mut dst_row[h * out_rb..(h + 1) * out_rb];
-            match &self.ngram_table {
-                PleNgramTable::MmapHint4XL { .. } => {
-                    decode_ple_hint4xl_row_to_bf16_bytes(src, dst);
-                }
-                PleNgramTable::MmapNvfp4 {
-                    scale_shards,
-                    weight_scale_2,
-                    ..
-                } => {
+            PleNgramTable::MmapNvfp4 {
+                scale_shards,
+                weight_scale_2,
+                ..
+            } => {
+                let mut w_buf = [0u8; 128];
+                let mut s_buf = [0u8; 16];
+                let w_len = shards.row_bytes;
+                let s_len = scale_shards.row_bytes;
+                if w_len <= w_buf.len() && s_len <= s_buf.len() {
+                    shards.read_row_into(row_id, &mut w_buf[..w_len]);
+                    scale_shards.read_row_into(row_id, &mut s_buf[..s_len]);
                     decode_ple_nvfp4_row_to_bf16_bytes(
-                        src,
+                        &w_buf[..w_len],
+                        &s_buf[..s_len],
+                        *weight_scale_2,
+                        dst,
+                    );
+                } else {
+                    decode_ple_nvfp4_row_to_bf16_bytes(
+                        shards.row_bytes(row_id),
                         scale_shards.row_bytes(row_id),
                         *weight_scale_2,
                         dst,
                     );
                 }
-                _ => dst.copy_from_slice(src),
             }
+            _ => shards.read_row_into(row_id, dst),
         }
+    }
+
+    /// Gathers `rows * 2 * heads_per_ngram` PLE head rows using `triple_for(r)` via either
+    /// the hot-row RAM cache + parallel `pread` miss-fetch (`rows <= 32`) or direct 64-thread
+    /// `pread` streaming (`rows > 32`).
+    fn gather_mmap_with<F>(
+        &self,
+        rows: usize,
+        heads_per_ngram: usize,
+        dst_bytes: &mut [u8],
+        triple_for: F,
+    ) where
+        F: Fn(usize) -> (i64, i64, i64) + Sync,
+    {
+        let Some((shards, out_rb)) = self.mmap_shards() else {
+            return;
+        };
+        if rows == 0 {
+            return;
+        }
+        let ngram_heads = 2 * heads_per_ngram;
+        let row_stride = ngram_heads * out_rb;
+        debug_assert!(dst_bytes.len() >= rows * row_stride);
+
+        if rows <= 32 {
+            // Decode / batch / verify path: consult hot-row RAM cache first so repeated n-grams
+            // complete in < 1 us with zero syscalls; fetch all cache misses in parallel via pread.
+            let total = rows * ngram_heads;
+            let mut misses: Vec<(usize, usize)> = Vec::new();
+            {
+                let mut guard = self
+                    .mmap_row_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let cache = guard.get_or_insert_with(|| PleRowCache::new(out_rb));
+                for r in 0..rows {
+                    let (t0, t1, t2) = triple_for(r);
+                    let m0 = self.layer_multipliers_host[0];
+                    let m1 = self.layer_multipliers_host[1];
+                    let m2 = self.layer_multipliers_host[2];
+                    let bigram = t0.wrapping_mul(m0) ^ t1.wrapping_mul(m1);
+                    let trigram = bigram ^ t2.wrapping_mul(m2);
+                    for h in 0..ngram_heads {
+                        let mixed = if h < heads_per_ngram { bigram } else { trigram };
+                        let modulo = self.head_vocab_sizes_host[h];
+                        let mut rem = mixed % modulo;
+                        if rem < 0 {
+                            rem += modulo;
+                        }
+                        let row_id = usize::try_from(rem + self.head_offsets_host[h])
+                            .expect("non-negative PLE row id");
+                        let dst_off = r * row_stride + h * out_rb;
+                        if !cache.get(row_id, &mut dst_bytes[dst_off..dst_off + out_rb]) {
+                            misses.push((dst_off, row_id));
+                        }
+                    }
+                }
+            }
+            if misses.is_empty() {
+                return;
+            }
+            if misses.len() <= 2 {
+                for &(dst_off, row_id) in &misses {
+                    self.read_decoded_row(
+                        shards,
+                        row_id,
+                        &mut dst_bytes[dst_off..dst_off + out_rb],
+                    );
+                }
+            } else {
+                let dst_ptr = SendMutPtr(dst_bytes.as_mut_ptr());
+                let misses_slice = misses.as_slice();
+                PleIoPool::global().dispatch(misses_slice.len(), 1, |start, end| {
+                    for &(dst_off, row_id) in &misses_slice[start..end] {
+                        // SAFETY: Each `(r, h)` produces a distinct `dst_off` within
+                        // `dst_bytes[..total * out_rb]`.
+                        let dst = unsafe { dst_ptr.slice_mut(dst_off, out_rb) };
+                        self.read_decoded_row(shards, row_id, dst);
+                    }
+                });
+            }
+            let mut guard = self
+                .mmap_row_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cache) = guard.as_mut() {
+                for &(dst_off, row_id) in &misses {
+                    cache.insert(row_id, &dst_bytes[dst_off..dst_off + out_rb]);
+                }
+            }
+            let _ = total;
+            return;
+        }
+
+        // Prefill path (`rows > 32`): stream all `rows * ngram_heads` reads across the persistent
+        // 64-thread `pread` pool with zero cache pollution and zero `mmap_lock` contention.
+        let total = rows * ngram_heads;
+        let dst_ptr = SendMutPtr(dst_bytes.as_mut_ptr());
+        let chunk = if total <= 256 { 1 } else { 4 };
+        PleIoPool::global().dispatch(total, chunk, |start, end| {
+            for idx in start..end {
+                let r = idx / ngram_heads;
+                let h = idx - r * ngram_heads;
+                let (t0, t1, t2) = triple_for(r);
+                let row_id = self.compute_row_id(t0, t1, t2, heads_per_ngram, h);
+                // SAFETY: `idx` is unique across all workers and `idx * out_rb + out_rb <= dst_bytes.len()`.
+                let dst = unsafe { dst_ptr.slice_mut(idx * out_rb, out_rb) };
+                self.read_decoded_row(shards, row_id, dst);
+            }
+        });
     }
 
     fn mmap_shards(&self) -> Option<(&MmapPleShards, usize)> {
@@ -823,15 +1422,7 @@ impl PleWeights {
         eos_id: i64,
         dst_bytes: &mut [u8],
     ) {
-        let Some((shards, out_rb)) = self.mmap_shards() else {
-            return;
-        };
         let rows = tokens.len();
-        if rows == 0 {
-            return;
-        }
-        let row_stride = 2 * heads_per_ngram * out_rb;
-        debug_assert!(dst_bytes.len() >= rows * row_stride);
         let hist_at = |idx: usize| -> i64 {
             if idx < 2 {
                 hist[idx]
@@ -858,40 +1449,7 @@ impl PleWeights {
                 (t0, t1, t2)
             }
         };
-
-        if rows < 16 {
-            for r in 0..rows {
-                let (t0, t1, t2) = triple_for(r);
-                self.gather_row_bytes(
-                    shards,
-                    t0,
-                    t1,
-                    t2,
-                    heads_per_ngram,
-                    &mut dst_bytes[r * row_stride..(r + 1) * row_stride],
-                );
-            }
-        } else {
-            let workers = std::thread::available_parallelism()
-                .map_or(4, std::num::NonZeroUsize::get)
-                .min(8)
-                .min(rows);
-            let chunk_rows = rows.div_ceil(workers);
-            std::thread::scope(|s| {
-                for (ci, out_chunk) in dst_bytes[..rows * row_stride]
-                    .chunks_mut(chunk_rows * row_stride)
-                    .enumerate()
-                {
-                    let r_start = ci * chunk_rows;
-                    s.spawn(move || {
-                        for (dr, out_row) in out_chunk.chunks_exact_mut(row_stride).enumerate() {
-                            let (t0, t1, t2) = triple_for(r_start + dr);
-                            self.gather_row_bytes(shards, t0, t1, t2, heads_per_ngram, out_row);
-                        }
-                    });
-                }
-            });
-        }
+        self.gather_mmap_with(rows, heads_per_ngram, dst_bytes, triple_for);
     }
 
     /// Gathers batched single-token PLE rows (`1` token per slot) from unpinned `mmap` shards
@@ -904,63 +1462,18 @@ impl PleWeights {
         eos_id: i64,
         dst_bytes: &mut [u8],
     ) {
-        let Some((shards, out_rb)) = self.mmap_shards() else {
-            return;
-        };
         let batch = tokens.len();
         debug_assert_eq!(batch, slot_hists.len());
-        if batch == 0 {
-            return;
-        }
-        let row_stride = 2 * heads_per_ngram * out_rb;
-        debug_assert!(dst_bytes.len() >= batch * row_stride);
-
-        if batch < 16 {
-            for r in 0..batch {
-                let t0 = i64::from(tokens[r]);
-                let t1 = slot_hists[r][1];
-                let t2 = if t1 == eos_id {
-                    eos_id
-                } else {
-                    slot_hists[r][0]
-                };
-                self.gather_row_bytes(
-                    shards,
-                    t0,
-                    t1,
-                    t2,
-                    heads_per_ngram,
-                    &mut dst_bytes[r * row_stride..(r + 1) * row_stride],
-                );
-            }
-        } else {
-            let workers = std::thread::available_parallelism()
-                .map_or(4, std::num::NonZeroUsize::get)
-                .min(8)
-                .min(batch);
-            let chunk_rows = batch.div_ceil(workers);
-            std::thread::scope(|s| {
-                for (ci, out_chunk) in dst_bytes[..batch * row_stride]
-                    .chunks_mut(chunk_rows * row_stride)
-                    .enumerate()
-                {
-                    let r_start = ci * chunk_rows;
-                    s.spawn(move || {
-                        for (dr, out_row) in out_chunk.chunks_exact_mut(row_stride).enumerate() {
-                            let r = r_start + dr;
-                            let t0 = i64::from(tokens[r]);
-                            let t1 = slot_hists[r][1];
-                            let t2 = if t1 == eos_id {
-                                eos_id
-                            } else {
-                                slot_hists[r][0]
-                            };
-                            self.gather_row_bytes(shards, t0, t1, t2, heads_per_ngram, out_row);
-                        }
-                    });
-                }
-            });
-        }
+        self.gather_mmap_with(batch, heads_per_ngram, dst_bytes, |r| {
+            let t0 = i64::from(tokens[r]);
+            let t1 = slot_hists[r][1];
+            let t2 = if t1 == eos_id {
+                eos_id
+            } else {
+                slot_hists[r][0]
+            };
+            (t0, t1, t2)
+        });
     }
 
     /// Gathers batched speculative-verify PLE rows (`batch` streams × `w` sequential tokens)
@@ -975,19 +1488,10 @@ impl PleWeights {
         eos_id: i64,
         dst_bytes: &mut [u8],
     ) {
-        let Some((shards, out_rb)) = self.mmap_shards() else {
-            return;
-        };
         let batch = slot_hists.len();
         let rows = batch * w;
         debug_assert_eq!(tokens.len(), rows);
-        if rows == 0 {
-            return;
-        }
-        let row_stride = 2 * heads_per_ngram * out_rb;
-        debug_assert!(dst_bytes.len() >= rows * row_stride);
-
-        let triple_for = |r: usize| -> (i64, i64, i64) {
+        self.gather_mmap_with(rows, heads_per_ngram, dst_bytes, |r| {
             let b = r / w;
             let j = r - b * w;
             let base = b * w;
@@ -1008,41 +1512,7 @@ impl PleWeights {
                 i64::from(tokens[base + j - 2])
             };
             (t0, t1, t2)
-        };
-
-        if rows < 16 {
-            for r in 0..rows {
-                let (t0, t1, t2) = triple_for(r);
-                self.gather_row_bytes(
-                    shards,
-                    t0,
-                    t1,
-                    t2,
-                    heads_per_ngram,
-                    &mut dst_bytes[r * row_stride..(r + 1) * row_stride],
-                );
-            }
-        } else {
-            let workers = std::thread::available_parallelism()
-                .map_or(4, std::num::NonZeroUsize::get)
-                .min(8)
-                .min(rows);
-            let chunk_rows = rows.div_ceil(workers);
-            std::thread::scope(|s| {
-                for (ci, out_chunk) in dst_bytes[..rows * row_stride]
-                    .chunks_mut(chunk_rows * row_stride)
-                    .enumerate()
-                {
-                    let r_start = ci * chunk_rows;
-                    s.spawn(move || {
-                        for (dr, out_row) in out_chunk.chunks_exact_mut(row_stride).enumerate() {
-                            let (t0, t1, t2) = triple_for(r_start + dr);
-                            self.gather_row_bytes(shards, t0, t1, t2, heads_per_ngram, out_row);
-                        }
-                    });
-                }
-            });
-        }
+        });
     }
 }
 
@@ -1602,12 +2072,32 @@ impl Loader<'_> {
         let first_dtype = first_entry.dtype;
         let first_cols = first_entry.shape.get(1).copied().unwrap_or(0);
 
+        #[cfg(unix)]
+        let pread_index = if use_mmap
+            || (first_dtype == Dtype::U8 && first_cols == 76)
+            || (first_dtype == Dtype::U8
+                && head_dim.is_multiple_of(16)
+                && first_cols == head_dim / 2)
+        {
+            // Pre-spawn persistent PLE I/O workers at load time so the first prefill chunk
+            // incurs zero thread-creation latency.
+            let _ = PleIoPool::global();
+            ple_ckpt
+                .dir()
+                .map(build_ple_pread_index)
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+
         if first_dtype == Dtype::U8 && first_cols == 76 {
             ensure!(
                 head_dim == 128,
                 "HINT4XL PLE table (76 B/row) requires ple_head_dim=128, got {head_dim}"
             );
             let mut mmap_shards = Vec::with_capacity(parts);
+            #[cfg(unix)]
+            let mut pread_shards = Vec::with_capacity(parts);
             let mut row_starts = Vec::with_capacity(parts + 1);
             row_starts.push(0);
             let mut cum_rows = 0usize;
@@ -1625,12 +2115,16 @@ impl Loader<'_> {
                 let slice = ple_ckpt.mmap_slice(entry);
                 slice.advise_random();
                 mmap_shards.push(slice);
+                #[cfg(unix)]
+                pread_shards.push(pread_index.get(&name).cloned());
                 cum_rows += entry.shape[0];
                 row_starts.push(cum_rows);
             }
             return Ok(PleNgramTable::MmapHint4XL {
                 shards: MmapPleShards {
                     shards: mmap_shards,
+                    #[cfg(unix)]
+                    pread_shards,
                     row_starts,
                     row_bytes: 76,
                 },
@@ -1653,6 +2147,10 @@ impl Loader<'_> {
             ))?;
             let mut mmap_shards = Vec::with_capacity(parts);
             let mut scale_mmap_shards = Vec::with_capacity(parts);
+            #[cfg(unix)]
+            let mut pread_shards = Vec::with_capacity(parts);
+            #[cfg(unix)]
+            let mut scale_pread_shards = Vec::with_capacity(parts);
             let mut row_starts = Vec::with_capacity(parts + 1);
             row_starts.push(0);
             let mut cum_rows = 0usize;
@@ -1690,17 +2188,25 @@ impl Loader<'_> {
                 sc_slice.advise_random();
                 mmap_shards.push(w_slice);
                 scale_mmap_shards.push(sc_slice);
+                #[cfg(unix)]
+                pread_shards.push(pread_index.get(&w_name).cloned());
+                #[cfg(unix)]
+                scale_pread_shards.push(pread_index.get(&sc_name).cloned());
                 cum_rows += w_entry.shape[0];
                 row_starts.push(cum_rows);
             }
             return Ok(PleNgramTable::MmapNvfp4 {
                 shards: MmapPleShards {
                     shards: mmap_shards,
+                    #[cfg(unix)]
+                    pread_shards,
                     row_starts: row_starts.clone(),
                     row_bytes: head_dim / 2,
                 },
                 scale_shards: MmapPleShards {
                     shards: scale_mmap_shards,
+                    #[cfg(unix)]
+                    pread_shards: scale_pread_shards,
                     row_starts,
                     row_bytes: head_dim / 16,
                 },
@@ -1717,6 +2223,8 @@ impl Loader<'_> {
             Dtype::F8_E4M3 | Dtype::U8 => {
                 let mut total_bytes = 0usize;
                 let mut mmap_shards = Vec::with_capacity(if use_mmap { parts } else { 0 });
+                #[cfg(unix)]
+                let mut pread_shards = Vec::with_capacity(if use_mmap { parts } else { 0 });
                 let mut row_starts = Vec::with_capacity(if use_mmap { parts + 1 } else { 0 });
                 if use_mmap {
                     row_starts.push(0);
@@ -1748,6 +2256,8 @@ impl Loader<'_> {
                         let slice = ple_ckpt.mmap_slice(entry);
                         slice.advise_random();
                         mmap_shards.push(slice);
+                        #[cfg(unix)]
+                        pread_shards.push(pread_index.get(&name).cloned());
                         cum_rows += entry.shape[0];
                         row_starts.push(cum_rows);
                     } else {
@@ -1761,6 +2271,8 @@ impl Loader<'_> {
                     return Ok(PleNgramTable::MmapFp8 {
                         shards: MmapPleShards {
                             shards: mmap_shards,
+                            #[cfg(unix)]
+                            pread_shards,
                             row_starts,
                             row_bytes: head_dim,
                         },
@@ -1782,6 +2294,8 @@ impl Loader<'_> {
             Dtype::BF16 => {
                 let mut total_elems = 0usize;
                 let mut mmap_shards = Vec::with_capacity(if use_mmap { parts } else { 0 });
+                #[cfg(unix)]
+                let mut pread_shards = Vec::with_capacity(if use_mmap { parts } else { 0 });
                 let mut row_starts = Vec::with_capacity(if use_mmap { parts + 1 } else { 0 });
                 if use_mmap {
                     row_starts.push(0);
@@ -1814,6 +2328,8 @@ impl Loader<'_> {
                         let slice = ple_ckpt.mmap_slice(entry);
                         slice.advise_random();
                         mmap_shards.push(slice);
+                        #[cfg(unix)]
+                        pread_shards.push(pread_index.get(&name).cloned());
                         cum_rows += entry.shape[0];
                         row_starts.push(cum_rows);
                     } else {
@@ -1824,6 +2340,8 @@ impl Loader<'_> {
                     return Ok(PleNgramTable::MmapBf16 {
                         shards: MmapPleShards {
                             shards: mmap_shards,
+                            #[cfg(unix)]
+                            pread_shards,
                             row_starts,
                             row_bytes: head_dim * 2,
                         },
@@ -1905,6 +2423,7 @@ impl Loader<'_> {
             norm_query,
             norm_conv,
             conv1d,
+            mmap_row_cache: Mutex::new(None),
         })
     }
 

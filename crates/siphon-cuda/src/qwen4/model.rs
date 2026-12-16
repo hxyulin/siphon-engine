@@ -4256,6 +4256,11 @@ pub struct Qwen4Model {
     ple_states: Vec<Option<PleState>>,
     ple_hist_host: [i64; 2],
     ple_stage: Option<PleStage>,
+    /// Secondary pinned PLE staging buffer for zero-stall double-buffered multi-chunk prefill.
+    /// Decode/verify/batch CUDA graphs always read slot 0 (`ple_stage`).
+    ple_stage_alt: Option<PleStage>,
+    ple_stage_done: [CudaEvent; 2],
+    ple_stage_slot: usize,
     scratch: Scratch,
     verify: Option<VerifyRuntime>,
     mtp: Option<MtpRuntime>,
@@ -4572,12 +4577,14 @@ impl Qwen4Model {
             (None, None)
         };
 
-        let ple_stage = PleStage::for_weights(
-            &stream,
-            &weights,
-            max_chunk.max(MAX_QWEN4_BATCH).max(MAX_QWEN4_BATCH_VERIFY),
-            config.ple_dim(),
-        )?;
+        let ple_stage_rows = max_chunk.max(MAX_QWEN4_BATCH).max(MAX_QWEN4_BATCH_VERIFY);
+        let ple_stage = PleStage::for_weights(&stream, &weights, ple_stage_rows, config.ple_dim())?;
+        let ple_stage_alt = if ple_stage.is_some() {
+            PleStage::for_weights(&stream, &weights, max_chunk, config.ple_dim())?
+        } else {
+            None
+        };
+        let ple_stage_done = [sync_event(&stream)?, sync_event(&stream)?];
 
         let cpu_moe =
             if weights.offload_mode.uses_cpu_moe() && weights.offloaded_expert_layers() > 0 {
@@ -4603,6 +4610,9 @@ impl Qwen4Model {
             ple_states,
             ple_hist_host: [eos, eos],
             ple_stage,
+            ple_stage_alt,
+            ple_stage_done,
+            ple_stage_slot: 0,
             scratch,
             verify,
             mtp,
@@ -5189,12 +5199,19 @@ impl Qwen4Model {
         self.ple_stage.is_some()
     }
 
-    fn stage_ple_single(
+    fn stage_ple_single_slot(
         &mut self,
+        slot: usize,
         tokens: &[u32],
+        hist: [i64; 2],
         branch_parent: Option<usize>,
     ) -> anyhow::Result<()> {
-        let Some(stage) = &mut self.ple_stage else {
+        let stage = if slot == 0 {
+            &mut self.ple_stage
+        } else {
+            &mut self.ple_stage_alt
+        };
+        let Some(stage) = stage else {
             return Ok(());
         };
         let Some(ple_w) = self.weights.layers.iter().find_map(|lw| lw.ple.as_ref()) else {
@@ -5203,13 +5220,22 @@ impl Qwen4Model {
         let dst = stage.as_bytes_mut()?;
         ple_w.gather_mmap_single_into(
             tokens,
-            self.ple_hist_host,
+            hist,
             branch_parent,
             self.config.heads_per_ngram,
             i64::from(self.config.primary_eos_id()),
             dst,
         );
         Ok(())
+    }
+
+    fn stage_ple_single(
+        &mut self,
+        tokens: &[u32],
+        branch_parent: Option<usize>,
+    ) -> anyhow::Result<()> {
+        let hist = self.ple_hist_host;
+        self.stage_ple_single_slot(0, tokens, hist, branch_parent)
     }
 
     fn stage_ple_single_from_dev(
@@ -5833,19 +5859,32 @@ impl Qwen4Model {
         let total_chunks = tokens.len().div_ceil(chunk);
         let initial_pos = self.pos;
 
+        let double_buf_ple = total_chunks > 1 && self.ple_stage_alt.is_some();
+        if double_buf_ple {
+            let first_end = chunk.min(tokens.len());
+            let hist0 = self.ple_hist_host;
+            self.stage_ple_single_slot(0, &tokens[..first_end], hist0, None)?;
+        }
+
         for (ci, slice) in tokens.chunks(chunk).enumerate() {
             let is_last = ci + 1 == total_chunks;
-            if ci > 0 && self.has_mmap_ple() {
-                self.stream.synchronize()?;
+            let slot = if double_buf_ple { ci & 1 } else { 0 };
+            if !double_buf_ple {
+                if ci > 0 && self.has_mmap_ple() {
+                    self.stream.synchronize()?;
+                }
+                self.stage_ple_single(slice, None)?;
             }
-            self.stage_ple_single(slice, None)?;
             let mut tok_view = self.scratch.token_ids.slice_mut(..slice.len());
             self.stream.memcpy_htod(slice, &mut tok_view)?;
             let pos_i32 = i32::try_from(self.pos)?;
             self.stream
                 .memcpy_htod(&[pos_i32, self.rope_delta], &mut self.scratch.pos_dev)?;
             let run_select = (self.pos + slice.len()) > self.config.indexer_budget;
-            self.forward_chunk(slice.len(), is_last, run_select, false)?;
+            self.ple_stage_slot = slot;
+            let res = self.forward_chunk(slice.len(), is_last, run_select, false);
+            self.ple_stage_slot = 0;
+            res?;
 
             // Keep host mirror of PLE's 2-token history updated.
             for &t in slice {
@@ -5884,6 +5923,23 @@ impl Qwen4Model {
             }
 
             self.pos += slice.len();
+
+            // Overlap next chunk's parallel `pread` PLE gather with the GPU executing chunk `ci`.
+            if double_buf_ple && ci + 1 < total_chunks {
+                let next_slot = 1 - slot;
+                if ci >= 1 {
+                    self.ple_stage_done[next_slot].synchronize()?;
+                }
+                let next_start = (ci + 1) * chunk;
+                let next_end = (next_start + chunk).min(tokens.len());
+                let next_hist = self.ple_hist_host;
+                self.stage_ple_single_slot(
+                    next_slot,
+                    &tokens[next_start..next_end],
+                    next_hist,
+                    None,
+                )?;
+            }
         }
         let mut out = [0u32; 1];
         self.stream
@@ -6056,14 +6112,24 @@ impl Qwen4Model {
         let chunk = self.scratch.max_chunk;
         let total_chunks = tokens.len().div_ceil(chunk);
 
+        let double_buf_ple = total_chunks > 1 && self.ple_stage_alt.is_some();
+        if double_buf_ple {
+            let first_end = chunk.min(tokens.len());
+            let hist0 = self.ple_hist_host;
+            self.stage_ple_single_slot(0, &tokens[..first_end], hist0, None)?;
+        }
+
         for (ci, slice) in tokens.chunks(chunk).enumerate() {
             let chunk_off = ci * chunk;
             let chunk_end = chunk_off + slice.len();
             let is_last = ci + 1 == total_chunks;
-            if ci > 0 && self.has_mmap_ple() {
-                self.stream.synchronize()?;
+            let slot = if double_buf_ple { ci & 1 } else { 0 };
+            if !double_buf_ple {
+                if ci > 0 && self.has_mmap_ple() {
+                    self.stream.synchronize()?;
+                }
+                self.stage_ple_single(slice, None)?;
             }
-            self.stage_ple_single(slice, None)?;
             let mut tok_view = self.scratch.token_ids.slice_mut(..slice.len());
             self.stream.memcpy_htod(slice, &mut tok_view)?;
             let pos_i32 = i32::try_from(self.pos)?;
@@ -6098,14 +6164,17 @@ impl Qwen4Model {
                 })
                 .collect();
 
-            self.forward_chunk_mm(
+            self.ple_stage_slot = slot;
+            let res = self.forward_chunk_mm(
                 slice.len(),
                 is_last,
                 run_select,
                 false,
                 &chunk_visuals,
                 Some(mrope),
-            )?;
+            );
+            self.ple_stage_slot = 0;
+            res?;
 
             for &t in slice {
                 self.ple_hist_host = [self.ple_hist_host[1], i64::from(t)];
@@ -6149,6 +6218,22 @@ impl Qwen4Model {
             }
 
             self.pos += slice.len();
+
+            if double_buf_ple && ci + 1 < total_chunks {
+                let next_slot = 1 - slot;
+                if ci >= 1 {
+                    self.ple_stage_done[next_slot].synchronize()?;
+                }
+                let next_start = (ci + 1) * chunk;
+                let next_end = (next_start + chunk).min(tokens.len());
+                let next_hist = self.ple_hist_host;
+                self.stage_ple_single_slot(
+                    next_slot,
+                    &tokens[next_start..next_end],
+                    next_hist,
+                    None,
+                )?;
+            }
         }
 
         self.rope_delta = prev_rope_delta + turn_rope_delta;
@@ -11673,11 +11758,16 @@ impl Qwen4Model {
                 if ple_forked_layer == Some(l) {
                     self.stream.wait(&self.join_event)?;
                 } else {
+                    let active_stage = if self.ple_stage_slot == 0 {
+                        self.ple_stage.as_ref()
+                    } else {
+                        self.ple_stage_alt.as_ref()
+                    };
                     run_ple_gather(
                         &self.ops,
                         &self.stream,
                         &ple_w.ngram_table,
-                        self.ple_stage.as_ref(),
+                        active_stage,
                         &self.scratch.token_ids.slice(..rows),
                         &mut ple_s.token_hist,
                         &ple_w.layer_multipliers,
@@ -11689,6 +11779,9 @@ impl Qwen4Model {
                         cfg.ple_head_dim(),
                         eos_i64,
                     )?;
+                    if active_stage.is_some() && rows > MAX_QWEN4_VERIFY {
+                        self.ple_stage_done[self.ple_stage_slot].record(&self.stream)?;
+                    }
                 }
 
                 {
