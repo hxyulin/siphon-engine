@@ -1,6 +1,6 @@
 # Hardware Recipes
 
-For Qwen4-35B-A3B, see the [RTX 5090 NVFP4 recipes](#qwen4-35b-a3b-on-rtx-5090) and the [RTX 4090 / 5090 HINT4XL near-FP8 recipes](#qwen4-35b-a3b-hint4xl-near-fp8-quality-on-rtx-4090--rtx-5090).
+For Qwen4-35B-A3B, see the [RTX 5090 NVFP4 recipes](#qwen4-35b-a3b-on-rtx-5090), the [RTX 3090 Ampere recipes](#qwen4-35b-a3b-on-rtx-3090-ampere-sm_86), and the [RTX 3090 / 4090 / 5090 HINT4XL near-FP8 recipes](#qwen4-35b-a3b-hint4xl-near-fp8-quality-on-rtx-3090-rtx-4090--rtx-5090).
 
 The Inkling 2 Mini recipes cover each supported GPU. Their speeds are measured on `inkling-2-mini` / [`hxyulin/Inkling-2-Mini-Fast-NVFP4`](https://huggingface.co/hxyulin/Inkling-2-Mini-Fast-NVFP4) with Inco AI's DFlash 2 drafter ([`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)).
 
@@ -258,9 +258,45 @@ The [Qwen4 guide](qwen4.md#deployment-presets) also covers the 1M all-on-GPU pre
 
 ---
 
-## Qwen4-35B-A3B HINT4XL (Near-FP8 Quality on RTX 4090 & RTX 5090)
+## Qwen4-35B-A3B on RTX 3090 (Ampere `sm_86`)
 
-[`OpensourceWTF/Qwen4-35B-A3B-HINT4XL`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4XL) stores routed MoE experts in 4.625-bpw lookup-table format (`L4G16M8-H256-B256F`) and the dense trunk + bundled MTP layer in `HINT8` (`I8-H256-B256F`). Siphon runs the experts natively on **INT8 Tensor Core MMA** (`mma.m16n8k32.s32.s8.s8.s32`) for prefill and fused-H256 **`dp4a`** for `B=1` decode, reaching **near-FP8 quality** (`0.0351` mean KL vs `0.0322` for 8-bit `FP8-b128` across WikiText-2, code, and math — **26–31% lower KL** than NVFP4) while fitting 100% resident on a **24 GB RTX 4090** (where 34.1 GiB `FP8-b128` spills over PCIe).
+*24 GB GDDR6X · 936 GB/s · `sm_86` (auto-detected on native builds, or pass `SIPHON_CUDA_ARCH=sm_86` when cross-compiling)*
+
+Native `sm_86` (and A100 `sm_80`) builds run all fused Siphon kernels and Laminar's 71 embedded Qwen4/HINT4 kernels directly on Ampere with zero cuBLAS fallback:
+
+- **Branchless 0-ULP E4M3 decode:** replaces `<cuda_fp8.h>` software emulation with a 4-instruction `prmt.b32` + shift + `__hmul2(256.0h)` sequence, keeping `B=1` NVFP4 decode at **98% of an RTX 4090** (`223.6 tok/s` vs `227.6 tok/s`).
+- **Prefill MMA:** NVFP4 prefill splits `m16n8k32` E4M3 MMA into `2×` native `m16n8k16` FP16 MMA (`142 TF/s`), while **HINT4XL** executes routed MoE prefill directly on Ampere's **`284 TOP/s` native INT8 Tensor Cores** (`+36.7%` faster 4K prefill than NVFP4).
+
+### 1. Fastest single-user / coding server (NVFP4-all + bundled MTP)
+
+Loads `RadixArk/Qwen4-35B-A3B-NVFP4` 100% resident in 24 GB VRAM (`18.62 GiB` weights, `3.51 GiB` free at `8K` FP8 KV with bundled adaptive MTP, zero expert offload):
+
+```sh
+target/release/siphon serve "$QWEN4_MODEL_DIR" \
+  --weights nvfp4-all --lm-head nvfp4 --kv fp8 --gdn-state fp16 \
+  --ple mmap --streams 1 --context 16384 --host 0.0.0.0 --port 8000
+```
+
+- **Measured RTX 3090 (`sm_86`) speeds (`siphon bench`):** **393.4 tok/s** adaptive MTP (`2.54 ms/tok`, `75.2%` acceptance, `3.85 tok/round`; `362.5 tok/s` with `--weights nvfp4`) · **223.6 tok/s** `B=1` plain decode (`nvfp4-all`, `4.47 ms/tok`; `222.4 tok/s` with `--weights nvfp4`, `212.2 tok/s` at 4K ctx; `179.9 tok/s` with `--weights fp8 --lm-head fp8`) · **6,857 tok/s** 4K prefill (`597 ms`).
+
+### 2. Fastest prefill & near-FP8 quality on RTX 3090 (`HINT4XL` + INT8 Tensor Cores)
+
+Uses `OpensourceWTF/Qwen4-35B-A3B-HINT4XL` to run routed MoE prefill on Ampere's `284 TOP/s` INT8 Tensor Cores while keeping 100% of weights resident (`20.01 GiB` weights with MTP, `2.07 GiB` free at `8K` FP8 KV):
+
+```sh
+SIPHON_PLE_DIR="$QWEN4_NVFP4_DIR" \
+target/release/siphon serve "$QWEN4_HINT4XL_DIR" \
+  --weights fp8 --lm-head fp8 --kv fp8 --gdn-state fp16 \
+  --ple mmap --streams 1 --context 8192 --host 0.0.0.0 --port 8000
+```
+
+- **Measured RTX 3090 (`sm_86`) speeds (`siphon bench`):** **9,370 tok/s** 4K prefill (`437 ms`, **+36.7% faster than NVFP4**) · **345.7 tok/s** adaptive MTP (`2.89 ms/tok`, `66.9%` acceptance, `3.74 tok/round`, `0.87 ms/tok` verify slope) · **175.8 tok/s** `B=1` plain decode (`dp4a`, `173.7 tok/s` at 4K ctx; `169.7 tok/s` with `SIPHON_HINT4_DECODE=w4a16`).
+
+---
+
+## Qwen4-35B-A3B HINT4XL (Near-FP8 Quality on RTX 3090, RTX 4090 & RTX 5090)
+
+[`OpensourceWTF/Qwen4-35B-A3B-HINT4XL`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4XL) stores routed MoE experts in 4.625-bpw lookup-table format (`L4G16M8-H256-B256F`) and the dense trunk + bundled MTP layer in `HINT8` (`I8-H256-B256F`). Siphon runs the experts natively on **INT8 Tensor Core MMA** (`mma.m16n8k32.s32.s8.s8.s32`) for prefill and fused-H256 **`dp4a`** for `B=1` decode, reaching **near-FP8 quality** (`0.0351` mean KL vs `0.0322` for 8-bit `FP8-b128` across WikiText-2, code, and math — **26–31% lower KL** than NVFP4) while fitting 100% resident on a **24 GB RTX 3090 or RTX 4090** (where 34.1 GiB `FP8-b128` spills over PCIe).
 
 Point `SIPHON_PLE_DIR` at an existing Qwen4 FP8 PLE directory (such as `qwen4-35b-a3b-nvfp4`) or place the sibling [`OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL`](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL) table next to the model directory.
 
