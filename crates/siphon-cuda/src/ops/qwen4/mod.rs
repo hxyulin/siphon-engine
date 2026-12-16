@@ -408,6 +408,9 @@ pub struct Qwen4Ops {
     experts_down_combine_rows: CudaFunction,
     pack_verify_tokens: CudaFunction,
     pack_mtp_verify_tokens: CudaFunction,
+    mtp_chain_step: CudaFunction,
+    spec_accept: CudaFunction,
+    qsa_ple_commit_batch: CudaFunction,
     pack_dmtp_verify_tokens: CudaFunction,
     experts_gate_up_bf16_decode: CudaFunction,
     experts_down_combine_bf16_decode: CudaFunction,
@@ -421,6 +424,7 @@ pub struct Qwen4Ops {
     mtp_experts_down_combine_fp8: CudaFunction,
     argmax_bf16: CudaFunction,
     argmax_bf16_rows: CudaFunction,
+    argmax_bf16_rows_small: CudaFunction,
     argmax_partials_conf: CudaFunction,
     add_i32: CudaFunction,
     quantize_fp8_rows: CudaFunction,
@@ -436,6 +440,7 @@ pub struct Qwen4Ops {
     lm_head_nvfp4_flashhead_logits_1row: CudaFunction,
     gather_bf16_rows: CudaFunction,
     flashhead_accum_centroids: CudaFunction,
+    flashhead_accum_centroids_smallk: CudaFunction,
     flashhead_norm_centroids: CudaFunction,
     lm_head_nvfp4_rows: CudaFunction,
     scale_f32_to_bf16: CudaFunction,
@@ -706,6 +711,9 @@ impl Qwen4Ops {
             experts_down_combine_rows: get("qwen4_experts_down_combine_nvfp4_rows")?,
             pack_verify_tokens: get("qwen4_pack_verify_tokens")?,
             pack_mtp_verify_tokens: get("qwen4_pack_mtp_verify_tokens")?,
+            mtp_chain_step: get("qwen4_mtp_chain_step")?,
+            spec_accept: get("qwen4_spec_accept")?,
+            qsa_ple_commit_batch: get("qwen4_qsa_ple_commit_batch")?,
             pack_dmtp_verify_tokens: get("qwen4_pack_dmtp_verify_tokens")?,
             experts_gate_up_bf16_decode: get("qwen4_experts_gate_up_bf16_decode")?,
             experts_down_combine_bf16_decode: get("qwen4_experts_down_combine_bf16_decode")?,
@@ -721,6 +729,7 @@ impl Qwen4Ops {
             mtp_experts_down_combine_fp8: get("qwen4_mtp_experts_down_combine_fp8")?,
             argmax_bf16: get("qwen4_argmax_bf16")?,
             argmax_bf16_rows: get("qwen4_argmax_bf16_rows")?,
+            argmax_bf16_rows_small: get("qwen4_argmax_bf16_rows_small")?,
             argmax_partials_conf: get("qwen4_argmax_partials_conf")?,
             add_i32: get("qwen4_add_i32")?,
             quantize_fp8_rows: get("qwen4_quantize_fp8_rows")?,
@@ -736,6 +745,7 @@ impl Qwen4Ops {
             lm_head_nvfp4_flashhead_logits_1row: get("qwen4_lm_head_nvfp4_flashhead_logits_1row")?,
             gather_bf16_rows: get("qwen4_gather_bf16_rows")?,
             flashhead_accum_centroids: get("qwen4_flashhead_accum_centroids")?,
+            flashhead_accum_centroids_smallk: get("qwen4_flashhead_accum_centroids_smallk")?,
             flashhead_norm_centroids: get("qwen4_flashhead_norm_centroids")?,
             lm_head_nvfp4_rows: get("qwen4_lm_head_nvfp4_rows")?,
             scale_f32_to_bf16: get("qwen4_scale_f32_to_bf16")?,
@@ -4823,6 +4833,8 @@ impl Qwen4Ops {
 
     /// Packs `verify_tokens = [root_token, draft_tokens[0..k], optional leaf_token]` and writes
     /// `pos_dev[0] = start_pos` and `branch_parent_dev[0] = branch_parent` in a single GPU launch.
+    /// When `last_draft_tok` is `Some`, also reads its scalar token into both `draft_tokens[k - 1]`
+    /// and `verify_tokens[k]`.
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors the qwen4_pack_mtp_verify_tokens CUDA kernel signature"
@@ -4831,7 +4843,8 @@ impl Qwen4Ops {
         &self,
         stream: &Arc<CudaStream>,
         root_token: u32,
-        draft_tokens: &CudaSlice<u32>,
+        draft_tokens: &mut CudaSlice<u32>,
+        last_draft_tok: Option<&CudaSlice<u32>>,
         verify_tokens: &mut CudaSlice<u32>,
         pos_dev: &mut CudaSlice<i32>,
         branch_parent_dev: Option<&mut CudaSlice<i32>>,
@@ -4851,23 +4864,217 @@ impl Qwen4Ops {
         let leaf_tok = leaf_token.unwrap_or(0u32);
         let bp_i = i32::try_from(branch_parent)?;
         let bp_ptr = branch_parent_dev.map_or(0u64, |b| b.device_ptr_mut(stream).0);
-        // SAFETY: `verify_tokens` holds `>= k + 1 + has_leaf` elems, `draft_tokens >= k`, `pos_dev >= 1`.
+        let last_ptr = last_draft_tok.map_or(0u64, |t| t.device_ptr(stream).0);
+        let mut args = KernelArgs::default();
+        args.u32(root_token)
+            .ptr_mut(draft_tokens, stream)
+            .u64(last_ptr)
+            .ptr_mut(verify_tokens, stream)
+            .ptr_mut(pos_dev, stream)
+            .u64(bp_ptr)
+            .i32(start_pos_i)
+            .i32(k_i)
+            .i32(has_leaf_i)
+            .u32(leaf_tok)
+            .i32(bp_i);
+        // SAFETY: `qwen4_pack_mtp_verify_tokens` waits on PDL before all global loads/stores;
+        // `verify_tokens` holds `>= k + 1 + has_leaf`, `draft_tokens >= k`, `pos_dev >= 1`.
         unsafe {
-            stream
-                .launch_builder(&self.pack_mtp_verify_tokens)
-                .arg(&root_token)
-                .arg(draft_tokens)
-                .arg(verify_tokens)
-                .arg(pos_dev)
-                .arg(&bp_ptr)
-                .arg(&start_pos_i)
-                .arg(&k_i)
-                .arg(&has_leaf_i)
-                .arg(&leaf_tok)
-                .arg(&bp_i)
-                .launch(LaunchConfig {
+            args.launch_pdl(
+                stream,
+                &self.pack_mtp_verify_tokens,
+                LaunchConfig {
                     grid_dim: (1, 1, 1),
                     block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Single-kernel inter-draft chaining for MTP Phase A: copies `hyper_out -> hyper_in`,
+    /// feeds `pending_t1_tok -> token_ids[0]`, optionally writes `draft_tokens[prev_draft_slot]`,
+    /// and updates `mtp_pos_dev` + optional `mtp_sample_pos_dev`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the qwen4_mtp_chain_step CUDA kernel signature"
+    )]
+    pub fn mtp_chain_step(
+        &self,
+        stream: &Arc<CudaStream>,
+        hyper_out: &CudaSlice<bf16>,
+        hyper_in: &mut impl DeviceOut<bf16>,
+        pending_t1_tok: &CudaSlice<u32>,
+        token_ids: &mut impl DeviceOut<u32>,
+        draft_tokens: Option<&mut CudaSlice<u32>>,
+        mtp_pos_dev: &mut CudaSlice<i32>,
+        mtp_sample_pos_dev: Option<&mut CudaSlice<i32>>,
+        hc_h: usize,
+        prev_draft_slot: Option<usize>,
+        cur_mtp_pos: usize,
+        cur_sample_pos: usize,
+        rope_delta: i32,
+    ) -> anyhow::Result<()> {
+        let mut hyper_in = hyper_in.view_mut();
+        let mut token_ids = token_ids.view_mut();
+        ensure!(hyper_out.len() >= hc_h && hyper_in.len() >= hc_h && hc_h.is_multiple_of(8));
+        let hc_h_i = i32::try_from(hc_h)?;
+        let prev_slot_i = match prev_draft_slot {
+            Some(s) => i32::try_from(s)?,
+            None => -1,
+        };
+        let cur_mtp_pos_i = i32::try_from(cur_mtp_pos)?;
+        let cur_sample_pos_i = i32::try_from(cur_sample_pos)?;
+        let draft_ptr = draft_tokens.map_or(0u64, |d| d.device_ptr_mut(stream).0);
+        let sample_pos_ptr = mtp_sample_pos_dev.map_or(0u64, |p| p.device_ptr_mut(stream).0);
+        let mut args = KernelArgs::default();
+        args.ptr(hyper_out, stream)
+            .ptr_mut(&mut hyper_in, stream)
+            .ptr(pending_t1_tok, stream)
+            .ptr_mut(&mut token_ids, stream)
+            .u64(draft_ptr)
+            .ptr_mut(mtp_pos_dev, stream)
+            .u64(sample_pos_ptr)
+            .i32(hc_h_i)
+            .i32(prev_slot_i)
+            .i32(cur_mtp_pos_i)
+            .i32(cur_sample_pos_i)
+            .i32(rope_delta);
+        // SAFETY: `qwen4_mtp_chain_step` executes `pdl_wait()` before all global accesses;
+        // `hyper_out`/`hyper_in` hold `>= hc_h` (8-aligned), `token_ids >= 1`, `mtp_pos_dev >= 2`.
+        unsafe {
+            args.launch_pdl(
+                stream,
+                &self.mtp_chain_step,
+                LaunchConfig {
+                    grid_dim: (4, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// GPU-side speculative acceptance + Phase C input staging (1 warp, PDL-chained after verify).
+    /// Writes `slot_dev[0] = accepted`, updates `ple_hist_out[0..2]`, populates `token_ids_out`
+    /// and MTP position buffers for zero-copy `MTP_FUSED`, and packs `[accepted, keep, emitted...,
+    /// optional last_conf_bits]` into `accept_out_dev[0..11]` for a single 44-byte D2H readback.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the qwen4_spec_accept CUDA kernel signature"
+    )]
+    pub fn spec_accept(
+        &self,
+        stream: &Arc<CudaStream>,
+        root_token: u32,
+        draft_tokens: &CudaSlice<u32>,
+        target_preds_ptr: u64,
+        last_conf_dev: Option<&CudaSlice<f32>>,
+        drafted: usize,
+        old_pos: usize,
+        post0_mtp_pos: usize,
+        rope_delta: i32,
+        ple_hist: [i64; 2],
+        slot_dev: &mut CudaSlice<i32>,
+        ple_hist_out: &mut CudaSlice<i64>,
+        token_ids_out: &mut CudaSlice<u32>,
+        mtp_pos_dev: Option<&mut CudaSlice<i32>>,
+        mtp_sample_pos_dev: Option<&mut CudaSlice<i32>>,
+        accept_out_dev: &mut CudaSlice<u32>,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            drafted <= 7,
+            "spec_accept supports drafted <= 7, got {drafted}"
+        );
+        ensure!(accept_out_dev.len() >= 11 && !slot_dev.is_empty() && ple_hist_out.len() >= 2);
+        let drafted_i = i32::try_from(drafted)?;
+        let old_pos_i = i32::try_from(old_pos)?;
+        let post0_i = i32::try_from(post0_mtp_pos)?;
+        let last_conf_ptr = last_conf_dev.map_or(0u64, |c| c.device_ptr(stream).0);
+        let mtp_pos_ptr = mtp_pos_dev.map_or(0u64, |p| p.device_ptr_mut(stream).0);
+        let mtp_sample_ptr = mtp_sample_pos_dev.map_or(0u64, |p| p.device_ptr_mut(stream).0);
+        let mut args = KernelArgs::default();
+        args.u32(root_token)
+            .ptr(draft_tokens, stream)
+            .u64(target_preds_ptr)
+            .u64(last_conf_ptr)
+            .i32(drafted_i)
+            .i32(old_pos_i)
+            .i32(post0_i)
+            .i32(rope_delta)
+            .u64(ple_hist[0].cast_unsigned())
+            .u64(ple_hist[1].cast_unsigned())
+            .ptr_mut(slot_dev, stream)
+            .ptr_mut(ple_hist_out, stream)
+            .ptr_mut(token_ids_out, stream)
+            .u64(mtp_pos_ptr)
+            .u64(mtp_sample_ptr)
+            .ptr_mut(accept_out_dev, stream);
+        // SAFETY: `qwen4_spec_accept` executes `pdl_wait()` before all global accesses;
+        // `target_preds_ptr` points to >= `drafted + 1` u32/i32 tokens, `draft_tokens >= drafted`.
+        unsafe {
+            args.launch_pdl(
+                stream,
+                &self.spec_accept,
+                LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Single-launch batched QSA `idx_tail` + PLE `conv` + PLE `token_hist` post-verify commit.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the qwen4_qsa_ple_commit_batch CUDA kernel signature"
+    )]
+    pub fn qsa_ple_commit_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        qsa_ptrs: Option<&CudaSlice<u64>>,
+        num_qsa: usize,
+        qsa_tail_elems: usize,
+        ple_ptrs: Option<&CudaSlice<u64>>,
+        num_ple: usize,
+        ple_conv_elems: usize,
+        ple_hist_dev: Option<&CudaSlice<i64>>,
+        slot: usize,
+        slot_ptr: Option<&CudaSlice<i32>>,
+    ) -> anyhow::Result<()> {
+        let total_blocks = num_qsa + num_ple * 8;
+        if total_blocks == 0 {
+            return Ok(());
+        }
+        let qsa_ptr = qsa_ptrs.map_or(0u64, |p| p.device_ptr(stream).0);
+        let ple_ptr = ple_ptrs.map_or(0u64, |p| p.device_ptr(stream).0);
+        let ple_hist_ptr = ple_hist_dev.map_or(0u64, |p| p.device_ptr(stream).0);
+        let slot_dev_ptr = slot_ptr.map_or(0u64, |p| p.device_ptr(stream).0);
+        let num_qsa_i = i32::try_from(num_qsa)?;
+        let qsa_elems_i = i32::try_from(qsa_tail_elems)?;
+        let num_ple_i = i32::try_from(num_ple)?;
+        let ple_elems_i = i32::try_from(ple_conv_elems)?;
+        let slot_i = i32::try_from(slot)?;
+        // SAFETY: pointer tables validated at construction against live QSA/PLE layer states.
+        unsafe {
+            stream
+                .launch_builder(&self.qsa_ple_commit_batch)
+                .arg(&qsa_ptr)
+                .arg(&num_qsa_i)
+                .arg(&qsa_elems_i)
+                .arg(&ple_ptr)
+                .arg(&num_ple_i)
+                .arg(&ple_elems_i)
+                .arg(&ple_hist_ptr)
+                .arg(&slot_i)
+                .arg(&slot_dev_ptr)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(total_blocks)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
         }
@@ -5418,18 +5625,34 @@ impl Qwen4Ops {
         let rows_i = i32::try_from(rows)?;
         let vocab_i = i32::try_from(vocab)?;
         // SAFETY: `logits` has `rows * vocab` elements and `out_ids` has >= `rows`.
-        unsafe {
-            stream
-                .launch_builder(&self.argmax_bf16_rows)
-                .arg(&logits)
-                .arg(&mut out_ids)
-                .arg(&rows_i)
-                .arg(&vocab_i)
-                .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(rows)?, 1, 1),
-                    block_dim: (1024, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+        if vocab <= 256 {
+            unsafe {
+                stream
+                    .launch_builder(&self.argmax_bf16_rows_small)
+                    .arg(&logits)
+                    .arg(&mut out_ids)
+                    .arg(&rows_i)
+                    .arg(&vocab_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(rows.div_ceil(8))?, 1, 1),
+                        block_dim: (BLOCK_256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        } else {
+            unsafe {
+                stream
+                    .launch_builder(&self.argmax_bf16_rows)
+                    .arg(&logits)
+                    .arg(&mut out_ids)
+                    .arg(&rows_i)
+                    .arg(&vocab_i)
+                    .launch(LaunchConfig {
+                        grid_dim: (u32::try_from(rows)?, 1, 1),
+                        block_dim: (1024, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
         }
         Ok(())
     }
@@ -5890,26 +6113,52 @@ impl Qwen4Ops {
                 && counts.len() >= k
                 && centroids_bf16.len() >= k * 2048
         );
-        stream.memset_zeros(&mut centroids_f32)?;
-        stream.memset_zeros(&mut counts)?;
         let n_i32 = i32::try_from(n)?;
         let k_i32 = i32::try_from(k)?;
-        let acc_cfg = LaunchConfig {
-            grid_dim: (u32::try_from(n)?, 1, 1),
-            block_dim: (BLOCK_256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut acc_launch = stream.launch_builder(&self.flashhead_accum_centroids);
-        acc_launch
-            .arg(&rows)
-            .arg(&assign)
-            .arg(&mut centroids_f32)
-            .arg(&mut counts)
-            .arg(&n_i32)
-            .arg(&k_i32);
-        // SAFETY: validated buffer sizes.
-        unsafe {
-            acc_launch.launch(acc_cfg)?;
+        if k <= 64 {
+            let max_splits = (2048 / k.max(1)).clamp(1, 64);
+            let splits = n.div_ceil(32).clamp(1, max_splits);
+            if splits > 1 {
+                stream.memset_zeros(&mut centroids_f32)?;
+                stream.memset_zeros(&mut counts)?;
+            }
+            let acc_cfg = LaunchConfig {
+                grid_dim: (u32::try_from(k)?, u32::try_from(splits)?, 1),
+                block_dim: (BLOCK_256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut acc_launch = stream.launch_builder(&self.flashhead_accum_centroids_smallk);
+            acc_launch
+                .arg(&rows)
+                .arg(&assign)
+                .arg(&mut centroids_f32)
+                .arg(&mut counts)
+                .arg(&n_i32)
+                .arg(&k_i32);
+            // SAFETY: validated buffer sizes; overwrites or atomically sums into `[k, 2048]` and `counts[0..k)`.
+            unsafe {
+                acc_launch.launch(acc_cfg)?;
+            }
+        } else {
+            stream.memset_zeros(&mut centroids_f32)?;
+            stream.memset_zeros(&mut counts)?;
+            let acc_cfg = LaunchConfig {
+                grid_dim: (u32::try_from(n.min(2048))?, 1, 1),
+                block_dim: (BLOCK_256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut acc_launch = stream.launch_builder(&self.flashhead_accum_centroids);
+            acc_launch
+                .arg(&rows)
+                .arg(&assign)
+                .arg(&mut centroids_f32)
+                .arg(&mut counts)
+                .arg(&n_i32)
+                .arg(&k_i32);
+            // SAFETY: validated buffer sizes.
+            unsafe {
+                acc_launch.launch(acc_cfg)?;
+            }
         }
         let norm_cfg = LaunchConfig {
             grid_dim: (u32::try_from(k)?, 1, 1),
@@ -6737,10 +6986,42 @@ impl Qwen4Ops {
         key_heads: usize,
         value_heads: usize,
     ) -> anyhow::Result<()> {
+        self.gdn_commit_replay_batch_slot(
+            stream,
+            layer_ptrs,
+            num_layers,
+            slot,
+            conv_elems,
+            keep,
+            leaf_row,
+            key_heads,
+            value_heads,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the batched GDN commit CUDA kernel signature with optional device slot"
+    )]
+    pub fn gdn_commit_replay_batch_slot(
+        &self,
+        stream: &Arc<CudaStream>,
+        layer_ptrs: &CudaSlice<u64>,
+        num_layers: usize,
+        slot: usize,
+        conv_elems: usize,
+        keep: usize,
+        leaf_row: Option<usize>,
+        key_heads: usize,
+        value_heads: usize,
+        slot_ptr: Option<&CudaSlice<i32>>,
+    ) -> anyhow::Result<()> {
         if num_layers == 0 {
             return Ok(());
         }
         ensure!(layer_ptrs.len() >= num_layers * 6);
+        let num_layers_i = i32::try_from(num_layers)?;
         let slot_i = i32::try_from(slot)?;
         let conv_i = i32::try_from(conv_elems)?;
         let keep_i = i32::try_from(keep)?;
@@ -6750,23 +7031,27 @@ impl Qwen4Ops {
         };
         let key_heads_i = i32::try_from(key_heads)?;
         let value_heads_i = i32::try_from(value_heads)?;
+        let slot_dev_ptr = slot_ptr.map_or(0u64, |p| p.device_ptr(stream).0);
+        let grid_y = if slot_ptr.is_some() {
+            1u32
+        } else {
+            u32::try_from(num_layers)?
+        };
         // SAFETY: `layer_ptrs` device addresses validated when constructed from live layer states.
         unsafe {
             stream
                 .launch_builder(&self.gdn_commit_replay_batch)
                 .arg(layer_ptrs)
+                .arg(&num_layers_i)
                 .arg(&slot_i)
                 .arg(&conv_i)
                 .arg(&keep_i)
                 .arg(&leaf_i)
                 .arg(&key_heads_i)
                 .arg(&value_heads_i)
+                .arg(&slot_dev_ptr)
                 .launch(LaunchConfig {
-                    grid_dim: (
-                        u32::try_from(value_heads * 8)?,
-                        u32::try_from(num_layers)?,
-                        1,
-                    ),
+                    grid_dim: (u32::try_from(value_heads * 8)?, grid_y, 1),
                     block_dim: (BLOCK_128, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
@@ -11316,10 +11601,44 @@ impl Qwen4Ops {
         value_heads: usize,
         is_bf16: bool,
     ) -> anyhow::Result<()> {
+        self.gdn_commit_replay_batch_u16_slot(
+            stream,
+            layer_ptrs,
+            num_layers,
+            slot,
+            conv_elems,
+            keep,
+            leaf_row,
+            key_heads,
+            value_heads,
+            is_bf16,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the batched GDN commit CUDA kernel signature with optional device slot"
+    )]
+    pub fn gdn_commit_replay_batch_u16_slot(
+        &self,
+        stream: &Arc<CudaStream>,
+        layer_ptrs: &CudaSlice<u64>,
+        num_layers: usize,
+        slot: usize,
+        conv_elems: usize,
+        keep: usize,
+        leaf_row: Option<usize>,
+        key_heads: usize,
+        value_heads: usize,
+        is_bf16: bool,
+        slot_ptr: Option<&CudaSlice<i32>>,
+    ) -> anyhow::Result<()> {
         if num_layers == 0 {
             return Ok(());
         }
         ensure!(layer_ptrs.len() >= num_layers * 6);
+        let num_layers_i = i32::try_from(num_layers)?;
         let slot_i = i32::try_from(slot)?;
         let conv_i = i32::try_from(conv_elems)?;
         let keep_i = i32::try_from(keep)?;
@@ -11329,6 +11648,12 @@ impl Qwen4Ops {
         };
         let key_heads_i = i32::try_from(key_heads)?;
         let value_heads_i = i32::try_from(value_heads)?;
+        let slot_dev_ptr = slot_ptr.map_or(0u64, |p| p.device_ptr(stream).0);
+        let grid_y = if slot_ptr.is_some() {
+            1u32
+        } else {
+            u32::try_from(num_layers)?
+        };
         let func = if is_bf16 {
             &self.gdn_commit_replay_batch_bf16
         } else {
@@ -11339,18 +11664,16 @@ impl Qwen4Ops {
             stream
                 .launch_builder(func)
                 .arg(layer_ptrs)
+                .arg(&num_layers_i)
                 .arg(&slot_i)
                 .arg(&conv_i)
                 .arg(&keep_i)
                 .arg(&leaf_i)
                 .arg(&key_heads_i)
                 .arg(&value_heads_i)
+                .arg(&slot_dev_ptr)
                 .launch(LaunchConfig {
-                    grid_dim: (
-                        u32::try_from(value_heads * 4)?,
-                        u32::try_from(num_layers)?,
-                        1,
-                    ),
+                    grid_dim: (u32::try_from(value_heads * 4)?, grid_y, 1),
                     block_dim: (BLOCK_128, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
@@ -11732,10 +12055,42 @@ impl Qwen4Ops {
         key_heads: usize,
         value_heads: usize,
     ) -> anyhow::Result<()> {
+        self.gdn_commit_replay_batch_fp8_slot(
+            stream,
+            layer_ptrs,
+            num_layers,
+            slot,
+            conv_elems,
+            keep,
+            leaf_row,
+            key_heads,
+            value_heads,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the batched FP8 GDN commit CUDA kernel signature with optional device slot"
+    )]
+    pub fn gdn_commit_replay_batch_fp8_slot(
+        &self,
+        stream: &Arc<CudaStream>,
+        layer_ptrs: &CudaSlice<u64>,
+        num_layers: usize,
+        slot: usize,
+        conv_elems: usize,
+        keep: usize,
+        leaf_row: Option<usize>,
+        key_heads: usize,
+        value_heads: usize,
+        slot_ptr: Option<&CudaSlice<i32>>,
+    ) -> anyhow::Result<()> {
         if num_layers == 0 {
             return Ok(());
         }
         ensure!(layer_ptrs.len() >= num_layers * 6);
+        let num_layers_i = i32::try_from(num_layers)?;
         let slot_i = i32::try_from(slot)?;
         let conv_i = i32::try_from(conv_elems)?;
         let keep_i = i32::try_from(keep)?;
@@ -11745,23 +12100,27 @@ impl Qwen4Ops {
         };
         let key_heads_i = i32::try_from(key_heads)?;
         let value_heads_i = i32::try_from(value_heads)?;
+        let slot_dev_ptr = slot_ptr.map_or(0u64, |p| p.device_ptr(stream).0);
+        let grid_y = if slot_ptr.is_some() {
+            1u32
+        } else {
+            u32::try_from(num_layers)?
+        };
         // SAFETY: `layer_ptrs` device addresses validated when constructed from live layer states.
         unsafe {
             stream
                 .launch_builder(&self.gdn_commit_replay_batch_fp8)
                 .arg(layer_ptrs)
+                .arg(&num_layers_i)
                 .arg(&slot_i)
                 .arg(&conv_i)
                 .arg(&keep_i)
                 .arg(&leaf_i)
                 .arg(&key_heads_i)
                 .arg(&value_heads_i)
+                .arg(&slot_dev_ptr)
                 .launch(LaunchConfig {
-                    grid_dim: (
-                        u32::try_from(value_heads * 4)?,
-                        u32::try_from(num_layers)?,
-                        1,
-                    ),
+                    grid_dim: (u32::try_from(value_heads * 4)?, grid_y, 1),
                     block_dim: (BLOCK_128, 1, 1),
                     shared_mem_bytes: 0,
                 })?;

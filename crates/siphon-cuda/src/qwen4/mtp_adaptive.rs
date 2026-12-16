@@ -56,9 +56,9 @@ const CALIB_PRIOR_WEIGHT: f64 = 4.0;
 /// Initial dimensionless timing ratios relative to `verify(W=2)` latency.
 const PRIOR_VERIFY_BASE_MS: f64 = 2.90;
 const PRIOR_SLOPE_RATIO: f64 = 0.165;
-const PRIOR_DRAFT_RATIO: f64 = 0.075;
-const PRIOR_PHASE_C_RATIO: f64 = 0.110;
-const PRIOR_DECODE_1_RATIO: f64 = 0.850;
+const PRIOR_DRAFT_RATIO: f64 = 0.032;
+const PRIOR_PHASE_C_RATIO: f64 = 0.055;
+const PRIOR_DECODE_1_RATIO: f64 = 0.720;
 
 /// Maximum conservative threshold for skipping `W=2` verify in favor of `W=1` plain decode.
 const MAX_PLAIN_SKIP_THRESH: f64 = 0.25;
@@ -146,11 +146,11 @@ impl MtpTimingModel {
         }
     }
 
-    /// Steady-state round latency (ms) in sampled mode (unfused commit + `k` sequential drafts
-    /// + `verify(k + 1)`).
+    /// Steady-state round latency (ms) in sampled mode (overlapped Phase C + `k - 1` sequential
+    /// drafts + `verify(k + 1)` when `T1` is fused into Phase C).
     #[must_use]
     fn sampled_round_ms(&self, k: usize) -> f64 {
-        self.t_phase_c + (k as f64) * self.t_draft + self.verify_ms(k + 1)
+        self.t_phase_c + (k.saturating_sub(1) as f64) * self.t_draft + self.verify_ms(k + 1)
     }
 
     /// Marginal steady-state round latency (ms) of drafting one additional token (`m -> m + 1`).
@@ -356,6 +356,20 @@ impl MtpAdaptiveController {
         (c * scale).clamp(0.0, 0.995)
     }
 
+    /// Maps raw MTP sampled-token softmax probability `P_draft(tok)` at `depth` to a calibrated
+    /// conditional coupled Gumbel-max acceptance probability `P(accept_depth | accept_<depth)`.
+    /// Uses an affine floor `0.20 + 0.80 * c` so moderate-entropy draws retain nonzero coupled
+    /// acceptance while ultra-low-confidence draws (`c < 0.08`) can still skip to `k = 0` plain
+    /// decode; `scale = ema_hit[d] / ema_conf[d]` self-calibrates online.
+    #[must_use]
+    pub(crate) fn calibrate_sampled_conf(&self, depth: usize, raw_conf: f32) -> f64 {
+        let d = depth.min(MAX_QWEN4_DRAFT - 1);
+        let c = f64::from(raw_conf).clamp(0.0, 1.0);
+        let eff = 0.20 + 0.80 * c;
+        let scale = (self.ema_hit[d] / self.ema_conf[d].max(0.05)).clamp(0.35, 1.35);
+        (eff * scale).clamp(0.05, 0.995)
+    }
+
     #[must_use]
     fn predict_next_accept(&self, next_depth: usize, prev_p: f64) -> f64 {
         let d = next_depth.min(MAX_QWEN4_DRAFT - 1);
@@ -499,6 +513,51 @@ impl MtpAdaptiveController {
 
         let keep = (accepted + 1) as f64;
         let round_ms = self.timing.round_ms(drafted);
+        if just_initialized {
+            self.ema_round_ms = round_ms;
+        } else {
+            let a = 0.12;
+            self.ema_emitted_toks = (1.0 - a) * self.ema_emitted_toks + a * keep;
+            self.ema_round_ms = (1.0 - a) * self.ema_round_ms + a * round_ms;
+        }
+    }
+
+    /// Records a completed confidence-gated sampled speculative round (`drafted >= 1`), updating
+    /// the learned timing model and affine-floored per-depth confidence calibration.
+    pub(crate) fn record_sampled_round_conf(
+        &mut self,
+        drafted: usize,
+        accepted: usize,
+        raw_confs: &[Option<f32>],
+        verify_ms_clean: Option<f64>,
+        sparse_verify: bool,
+    ) {
+        let hist_idx = drafted.min(MAX_QWEN4_DRAFT);
+        self.k_hist[hist_idx] += 1;
+        self.sampled_rounds = self.sampled_rounds.saturating_add(1);
+
+        let mut just_initialized = false;
+        if let Some(v_ms) = verify_ms_clean {
+            just_initialized = self.timing.observe_verify(drafted + 1, v_ms, sparse_verify);
+        }
+
+        if drafted > 0 {
+            let max_tested = accepted.min(drafted - 1);
+            for d in 0..=max_tested {
+                let hit = if accepted > d { 1.0 } else { 0.0 };
+                self.depth_obs[d] = self.depth_obs[d].saturating_add(1);
+                self.last_tested_round[d] = self.sampled_rounds;
+                let a = (1.0 / (CALIB_PRIOR_WEIGHT + f64::from(self.depth_obs[d]))).max(0.08);
+                self.ema_hit[d] = (1.0 - a) * self.ema_hit[d] + a * hit;
+                if let Some(Some(raw_c)) = raw_confs.get(d).copied() {
+                    let eff = 0.20 + 0.80 * f64::from(raw_c).clamp(0.0, 1.0);
+                    self.ema_conf[d] = (1.0 - a) * self.ema_conf[d] + a * eff;
+                }
+            }
+        }
+
+        let keep = (accepted + 1) as f64;
+        let round_ms = self.timing.sampled_round_ms(drafted);
         if just_initialized {
             self.ema_round_ms = round_ms;
         } else {

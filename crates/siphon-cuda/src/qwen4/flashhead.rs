@@ -25,10 +25,10 @@ use crate::{
     qwen4::model::{Bf16Proj, DenseLinear},
 };
 
-/// Default FlashHead tile budget (`1,536` tiles × 16 = `24,576` tokens, 9.9% of 248K vocab).
+/// Default FlashHead tile budget (`1,024` tiles × 16 = `16,384` tokens, 6.6% of 248K vocab).
 /// Override via `SIPHON_FLASHHEAD_TILES=<N>` (`0` disables FlashHead and falls back to the
 /// static 96K shortlist).
-pub(crate) const DEFAULT_FLASHHEAD_TILES: usize = 1_536;
+pub(crate) const DEFAULT_FLASHHEAD_TILES: usize = 1_024;
 
 /// Maximum cluster count supported by `qwen4_flashhead_pick_tiles`'s in-SMEM bitonic sort.
 const MAX_CLUSTERS: usize = 2_048;
@@ -219,6 +219,7 @@ fn gpu_spherical_kmeans(
     counts: &mut CudaSlice<u32>,
     scores: &mut CudaSlice<bf16>,
     assign_dev: &mut CudaSlice<u32>,
+    seed_dev: &mut CudaSlice<u32>,
 ) -> anyhow::Result<Vec<u32>> {
     const CHUNK: usize = 32_768;
     // Seed `k` distinct rows deterministically on GPU.
@@ -233,11 +234,11 @@ fn gpu_spherical_kmeans(
         }
         seed_ids.push(u32::try_from(pick)?);
     }
-    let seed_dev = stream.clone_htod(&seed_ids)?;
+    stream.memcpy_htod(&seed_ids, &mut seed_dev.slice_mut(..k))?;
     ops.gather_bf16_rows(
         stream,
         rows,
-        &seed_dev,
+        &seed_dev.slice(..k),
         &mut centroids_bf16.slice_mut(..k * 2048),
         k,
     )?;
@@ -303,6 +304,7 @@ fn build_index_on_gpu(
     let mut counts = stream.alloc_zeros::<u32>(MAX_CLUSTERS)?;
     let mut scores = stream.alloc_zeros::<bf16>(32_768 * max_k)?;
     let mut assign_dev = stream.alloc_zeros::<u32>(vocab)?;
+    let mut seed_dev = stream.alloc_zeros::<u32>(max_k)?;
 
     // Stage 1: coarse 64-way spherical split across the full vocabulary.
     let coarse = gpu_spherical_kmeans(
@@ -319,6 +321,7 @@ fn build_index_on_gpu(
         &mut counts,
         &mut scores,
         &mut assign_dev,
+        &mut seed_dev,
     )?;
 
     let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); 64];
@@ -378,6 +381,7 @@ fn build_index_on_gpu(
             &mut counts,
             &mut scores,
             &mut assign_dev,
+            &mut seed_dev,
         )?;
         let mut parts: Vec<Vec<u32>> = vec![Vec::new(); k];
         for (&tok, &c) in members.iter().zip(&sub_assign) {
