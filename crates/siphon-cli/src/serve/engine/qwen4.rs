@@ -69,18 +69,21 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
             options.nvfp4_weights || options.nvfp4_weights_all,
         )
     };
-    let quant_dense = use_fp8 || use_nvfp4;
+    let use_int8 = options.int8_weights;
+    let quant_dense = use_fp8 || use_int8 || use_nvfp4;
     let want_mtp_non_dmtp = !options.fallback
         && dflash_dir.is_none()
         && !options.draft.eq_ignore_ascii_case("off")
         && !options.draft.eq_ignore_ascii_case("none");
     let lm_head_precision = match options.lm_head.as_deref() {
+        Some("int8") => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Int8,
         Some(s) => match s.parse::<siphon::LmHeadFormat>()? {
             siphon::LmHeadFormat::Bf16 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16,
             siphon::LmHeadFormat::Fp8 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Fp8,
             siphon::LmHeadFormat::Nvfp4 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Nvfp4,
         },
         None if use_nvfp4 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Nvfp4,
+        None if use_int8 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Int8,
         None if use_fp8 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Fp8,
         None => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16,
     };
@@ -88,6 +91,8 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         siphon_cuda::qwen4::Qwen4DensePrecision::Nvfp4All
     } else if use_nvfp4 {
         siphon_cuda::qwen4::Qwen4DensePrecision::Nvfp4
+    } else if use_int8 {
+        siphon_cuda::qwen4::Qwen4DensePrecision::Int8All
     } else if use_fp8 {
         siphon_cuda::qwen4::Qwen4DensePrecision::Fp8All
     } else {
@@ -163,7 +168,11 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     if quant_dense {
         let ops_ref = ops.as_ref().expect("ops loaded");
         if has_mtp {
-            weights.quantize_mtp_fp8_decode(ops_ref, gpu.stream())?;
+            if use_int8 {
+                weights.quantize_mtp_int8_decode(ops_ref, gpu.stream())?;
+            } else {
+                weights.quantize_mtp_fp8_decode(ops_ref, gpu.stream())?;
+            }
         }
         if let Some(dfw) = &mut dflash_weights {
             dfw.quantize_fp8_decode(ops_ref, gpu.stream())?;

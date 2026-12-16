@@ -267,7 +267,20 @@ Native `sm_86` (and A100 `sm_80`) builds run all fused Siphon kernels and Lamina
 - **Branchless 0-ULP E4M3 decode:** replaces `<cuda_fp8.h>` software emulation with a 4-instruction `prmt.b32` + shift + `__hmul2(256.0h)` sequence, keeping `B=1` NVFP4 decode at **98% of an RTX 4090** (`223.6 tok/s` vs `227.6 tok/s`).
 - **Prefill MMA:** NVFP4 prefill splits `m16n8k32` E4M3 MMA into `2×` native `m16n8k16` FP16 MMA (`142 TF/s`), while **HINT4XL** executes routed MoE prefill directly on Ampere's **`284 TOP/s` native INT8 Tensor Cores** (`+36.7%` faster 4K prefill than NVFP4).
 
-### 1. Fastest single-user / coding server (NVFP4-all + bundled MTP)
+### 1. Fastest single-user / coding server on RTX 3090 (`HINT4XL` + `nvfp4-all` + bundled MTP)
+
+Combines `OpensourceWTF/Qwen4-35B-A3B-HINT4XL`'s native INT8 Tensor Core routed experts (`0.99 ms/tok` verify slope on `sm_86`) with `nvfp4-all` dense trunk & `nvfp4` LM head, leaving **`4.26 GiB` free VRAM** at `8K` FP8 KV (`3.76 GiB` with MTP) and hitting **485.4 tok/s** adaptive MTP (`+23.4%` faster MTP than `RadixArk NVFP4-all`):
+
+```sh
+SIPHON_PLE_DIR="$QWEN4_NVFP4_DIR" \
+target/release/siphon serve "$QWEN4_HINT4XL_DIR" \
+  --weights nvfp4-all --lm-head nvfp4 --kv fp8 --gdn-state fp16 \
+  --ple mmap --streams 1 --context 16384 --host 0.0.0.0 --port 8000
+```
+
+- **Measured RTX 3090 (`sm_86`) speeds (`siphon bench`):** **485.4 tok/s** adaptive MTP (`2.06 ms/tok`, `80.0%` acceptance, `4.33 tok/round`) · **220.7 tok/s** `B=1` plain decode (`4.53 ms/tok`; `219.1 tok/s` at 4K ctx) · **7,632 tok/s** 4K prefill (`537 ms`).
+
+### 2. Peak plain decode (`RadixArk NVFP4-all` + bundled MTP)
 
 Loads `RadixArk/Qwen4-35B-A3B-NVFP4` 100% resident in 24 GB VRAM (`18.62 GiB` weights, `3.51 GiB` free at `8K` FP8 KV with bundled adaptive MTP, zero expert offload):
 
@@ -279,9 +292,9 @@ target/release/siphon serve "$QWEN4_MODEL_DIR" \
 
 - **Measured RTX 3090 (`sm_86`) speeds (`siphon bench`):** **393.4 tok/s** adaptive MTP (`2.54 ms/tok`, `75.2%` acceptance, `3.85 tok/round`; `362.5 tok/s` with `--weights nvfp4`) · **223.6 tok/s** `B=1` plain decode (`nvfp4-all`, `4.47 ms/tok`; `222.4 tok/s` with `--weights nvfp4`, `212.2 tok/s` at 4K ctx; `179.9 tok/s` with `--weights fp8 --lm-head fp8`) · **6,857 tok/s** 4K prefill (`597 ms`).
 
-### 2. Fastest prefill & near-FP8 quality on RTX 3090 (`HINT4XL` + INT8 Tensor Cores)
+### 3. Fastest prefill & near-FP8 quality on RTX 3090 (`HINT4XL` + `fp8` or optional `int8` dense trunk)
 
-Uses `OpensourceWTF/Qwen4-35B-A3B-HINT4XL` to run routed MoE prefill on Ampere's `284 TOP/s` INT8 Tensor Cores while keeping 100% of weights resident (`20.01 GiB` weights with MTP, `2.07 GiB` free at `8K` FP8 KV):
+Uses `OpensourceWTF/Qwen4-35B-A3B-HINT4XL` with full 8-bit dense projections to run routed MoE prefill on Ampere's `284 TOP/s` INT8 Tensor Cores while keeping 100% of weights resident (`20.01 GiB` weights with MTP, `2.07 GiB` free at `8K` FP8 KV):
 
 ```sh
 SIPHON_PLE_DIR="$QWEN4_NVFP4_DIR" \
@@ -290,7 +303,8 @@ target/release/siphon serve "$QWEN4_HINT4XL_DIR" \
   --ple mmap --streams 1 --context 8192 --host 0.0.0.0 --port 8000
 ```
 
-- **Measured RTX 3090 (`sm_86`) speeds (`siphon bench`):** **9,370 tok/s** 4K prefill (`437 ms`, **+36.7% faster than NVFP4**) · **345.7 tok/s** adaptive MTP (`2.89 ms/tok`, `66.9%` acceptance, `3.74 tok/round`, `0.87 ms/tok` verify slope) · **175.8 tok/s** `B=1` plain decode (`dp4a`, `173.7 tok/s` at 4K ctx; `169.7 tok/s` with `SIPHON_HINT4_DECODE=w4a16`).
+- **Measured RTX 3090 (`sm_86`) speeds (`siphon bench`):** **9,370 tok/s** 4K prefill (`437 ms`, **+36.7% faster than NVFP4**) · **345.7 tok/s** adaptive MTP (`2.89 ms/tok`, `66.9%` acceptance, `3.74 tok/round`, `0.87 ms/tok` verify slope) · **180.7–182.9 tok/s** `B=1` plain decode (`dp4a`, `186.6 tok/s` with `--lm-head nvfp4`; `169.7 tok/s` with `SIPHON_HINT4_DECODE=w4a16`).
+- **Optional per-row symmetric INT8 (`--weights int8` / `--lm-head int8`):** quantizes dense linear weights and/or `lm_head` to per-row symmetric `int8` using native `dp4a` decode and `mma.m16n8k32.s8` prefill Tensor Cores (zero spills). `--weights fp8 --lm-head int8` matches branchless FP8 `lm_head` (`181.0 tok/s`, `0.00 ms` delta), while `--weights int8 --lm-head int8` runs at `9,077 tok/s` 4K prefill / `150.6 tok/s` plain / `246.9 tok/s` MTP (`--weights fp8` remains faster on `B=1` decode due to 130 fused FP8 trunk kernels).
 
 ---
 

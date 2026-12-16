@@ -65,8 +65,8 @@ struct Args {
     #[arg(long, value_name = "FORMAT", default_value = "bf16",
           value_parser = ["bf16", "fp8"])]
     indexer: String,
-    /// Dense weight format (bf16, fp8, nvfp4, or nvfp4-all).
-    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "nvfp4", "nvfp4-all"])]
+    /// Dense weight format (bf16, fp8, int8, nvfp4, or nvfp4-all).
+    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "int8", "nvfp4", "nvfp4-all"])]
     weights: Option<String>,
     /// Shorthand for `--weights fp8`.
     #[arg(long)]
@@ -80,8 +80,8 @@ struct Args {
     /// Quantize dense projections to FP8 while keeping sensitive HC/QSA weights in BF16.
     #[arg(long)]
     keep_sensitive_bf16: bool,
-    /// LM head precision override (bf16, fp8, or nvfp4).
-    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "nvfp4"])]
+    /// LM head precision override (bf16, fp8, int8, or nvfp4).
+    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "int8", "nvfp4"])]
     lm_head: Option<String>,
     /// Enable bundled MTP speculative decoding.
     #[arg(long, overrides_with = "no_mtp")]
@@ -302,6 +302,7 @@ mod cuda {
         };
         let fp8_dense =
             args.fp8_dense || args.keep_sensitive_bf16 || args.weights.as_deref() == Some("fp8");
+        let int8_dense = args.weights.as_deref() == Some("int8");
         let nvfp4_dense_all = args.nvfp4_dense_all || args.weights.as_deref() == Some("nvfp4-all");
         let nvfp4_dense =
             args.nvfp4_dense || nvfp4_dense_all || args.weights.as_deref() == Some("nvfp4");
@@ -339,11 +340,13 @@ mod cuda {
         let top_k_experts = config.num_experts_per_tok;
         let t0 = Instant::now();
         let checkpoint = Checkpoint::open(&args.model_dir)?;
-        let quant_dense = fp8_dense || nvfp4_dense;
+        let quant_dense = fp8_dense || int8_dense || nvfp4_dense;
         let lm_head_precision = match args.lm_head.as_deref() {
             Some("nvfp4") => Qwen4LmHeadPrecision::Nvfp4,
+            Some("int8") => Qwen4LmHeadPrecision::Int8,
             Some("fp8") => Qwen4LmHeadPrecision::Fp8,
             Some("bf16") => Qwen4LmHeadPrecision::Bf16,
+            _ if int8_dense => Qwen4LmHeadPrecision::Int8,
             _ if quant_dense => Qwen4LmHeadPrecision::Fp8,
             _ => Qwen4LmHeadPrecision::Bf16,
         };
@@ -360,6 +363,8 @@ mod cuda {
             Qwen4DensePrecision::Nvfp4All
         } else if nvfp4_dense {
             Qwen4DensePrecision::Nvfp4
+        } else if int8_dense {
+            Qwen4DensePrecision::Int8All
         } else if !fp8_dense {
             Qwen4DensePrecision::Bf16
         } else if keep_sensitive_bf16 {
@@ -371,6 +376,7 @@ mod cuda {
             Qwen4DensePrecision::Bf16 => "",
             Qwen4DensePrecision::Fp8All => "+fp8-dense",
             Qwen4DensePrecision::Fp8KeepSensitive => "+fp8-dense-safe",
+            Qwen4DensePrecision::Int8All => "+int8-dense",
             Qwen4DensePrecision::Nvfp4 => "+nvfp4-dense",
             Qwen4DensePrecision::Nvfp4All => "+nvfp4-dense-all",
         };
@@ -406,7 +412,11 @@ mod cuda {
         if quant_dense {
             let ops_ref = ops.as_ref().expect("ops loaded");
             if load_mtp {
-                weights.quantize_mtp_fp8_decode(ops_ref, gpu.stream())?;
+                if int8_dense {
+                    weights.quantize_mtp_int8_decode(ops_ref, gpu.stream())?;
+                } else {
+                    weights.quantize_mtp_fp8_decode(ops_ref, gpu.stream())?;
+                }
             }
             if let Some(dfw) = &mut dflash_weights {
                 dfw.quantize_fp8_decode(ops_ref, gpu.stream())?;
@@ -440,6 +450,8 @@ mod cuda {
         };
         let lm_head_label = if weights.has_nvfp4_lm_head() {
             "nvfp4"
+        } else if weights.lm_head.is_int8() {
+            "int8"
         } else if weights.lm_head.is_fp8() {
             "fp8"
         } else {
@@ -447,6 +459,8 @@ mod cuda {
         };
         let lm_head_tag = if weights.has_nvfp4_lm_head() {
             "+lm-head-nvfp4"
+        } else if weights.lm_head.is_int8() {
+            "+lm-head-int8"
         } else {
             ""
         };

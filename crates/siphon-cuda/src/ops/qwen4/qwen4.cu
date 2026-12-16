@@ -20708,3 +20708,541 @@ extern "C" __global__ void qwen4_pack_batch_verify_tokens(
             (j == 0) ? root_tokens[i] : draft_steps[(j - 1) * batch + i];
     }
 }
+
+// ===========================================================================
+// Native Per-Row Symmetric INT8 Dense Projection Kernels (Ampere sm_80/sm_86,
+// Ada sm_89, Blackwell sm_120a):
+// - `qwen4_quantize_int8_rows`: per-row symmetric INT8 (`[-127, 127]`, F32 scale)
+// - `qwen4_linear_int8_dp4a_1row`: multi-segment B=1 fused-SMEM-quant `dp4a` GEMV
+// - `qwen4_lm_head_int8_argmax_1row`: fused B=1 K=2048 INT8 `dp4a` LM head + argmax
+// - `qwen4_linear_int8_dp4a_rows`: multi-segment `m=1..=32` `dp4a` (bit-exact with m=1)
+// - `qwen4_gemm_int8_tc_64x128`: native `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`
+// ===========================================================================
+
+namespace qwen4_int8 {
+
+__device__ __forceinline__ float warp_max_f32(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
+    }
+    return v;
+}
+
+__device__ __forceinline__ int32_t warp_sum_i32(int32_t v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint32_t quant4_bf16_to_i8x4(uint32_t b01, uint32_t b23, float inv) {
+    int q0 = __float2int_rn(bf16_lo(b01) * inv);
+    int q1 = __float2int_rn(bf16_hi(b01) * inv);
+    int q2 = __float2int_rn(bf16_lo(b23) * inv);
+    int q3 = __float2int_rn(bf16_hi(b23) * inv);
+    q0 = max(-127, min(127, q0));
+    q1 = max(-127, min(127, q1));
+    q2 = max(-127, min(127, q2));
+    q3 = max(-127, min(127, q3));
+    return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0))) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << 8) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+}
+
+__device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ int32_t dot16_dp4a(uint4 wv, uint4 xv, int32_t acc) {
+    acc = __dp4a(static_cast<int>(wv.x), static_cast<int>(xv.x), acc);
+    acc = __dp4a(static_cast<int>(wv.y), static_cast<int>(xv.y), acc);
+    acc = __dp4a(static_cast<int>(wv.z), static_cast<int>(xv.z), acc);
+    acc = __dp4a(static_cast<int>(wv.w), static_cast<int>(xv.w), acc);
+    return acc;
+}
+
+__device__ __forceinline__ float quantize_x_1row_to_smem(const __nv_bfloat16* x, int8_t* x_q,
+                                                         float* warp_buf, int k) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int vec8 = k >> 3;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+    float amax = 0.0f;
+    for (int idx = tid; idx < vec8; idx += 256) {
+        const uint4 v = x_u4[idx];
+        amax = fmaxf(amax, fabsf(bf16_lo(v.x)));
+        amax = fmaxf(amax, fabsf(bf16_hi(v.x)));
+        amax = fmaxf(amax, fabsf(bf16_lo(v.y)));
+        amax = fmaxf(amax, fabsf(bf16_hi(v.y)));
+        amax = fmaxf(amax, fabsf(bf16_lo(v.z)));
+        amax = fmaxf(amax, fabsf(bf16_hi(v.z)));
+        amax = fmaxf(amax, fabsf(bf16_lo(v.w)));
+        amax = fmaxf(amax, fabsf(bf16_hi(v.w)));
+    }
+    amax = warp_max_f32(amax);
+    if (lane == 0) warp_buf[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < 8) ? warp_buf[lane] : 0.0f;
+        m = warp_max_f32(m);
+        if (lane == 0) warp_buf[0] = m;
+    }
+    __syncthreads();
+    const float row_max = warp_buf[0];
+    const float scale = (row_max > 0.0f) ? (row_max / 127.0f) : 1.0f;
+    const float inv = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+    uint2* dst_u2 = reinterpret_cast<uint2*>(x_q);
+    for (int idx = tid; idx < vec8; idx += 256) {
+        const uint4 v = x_u4[idx];
+        dst_u2[idx] = make_uint2(quant4_bf16_to_i8x4(v.x, v.y, inv),
+                                 quant4_bf16_to_i8x4(v.z, v.w, inv));
+    }
+    __syncthreads();
+    return scale;
+}
+
+}  // namespace qwen4_int8
+
+// Quantize BF16 `[rows, k]` (`k % 8 == 0`) to per-row symmetric INT8 (`[-127, 127]`) + F32 scale.
+// Grid: ceil(rows / 8), Block: 256 (8 warps, 1 warp per row).
+extern "C" __global__ void qwen4_quantize_int8_rows(const __nv_bfloat16* __restrict__ src,
+                                                    int8_t* __restrict__ dst_q,
+                                                    float* __restrict__ dst_scale, int rows,
+                                                    int k) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + warp;
+    if (row >= rows) return;
+
+    const int vec8 = k >> 3;
+    const uint4* src_u4 =
+        reinterpret_cast<const uint4*>(src) + static_cast<uint64_t>(row) * vec8;
+    uint2* dst_u2 = reinterpret_cast<uint2*>(dst_q) + static_cast<uint64_t>(row) * vec8;
+
+    float amax = 0.0f;
+    for (int idx = lane; idx < vec8; idx += 32) {
+        const uint4 v = src_u4[idx];
+        amax = fmaxf(amax, fabsf(bf16_lo(v.x)));
+        amax = fmaxf(amax, fabsf(bf16_hi(v.x)));
+        amax = fmaxf(amax, fabsf(bf16_lo(v.y)));
+        amax = fmaxf(amax, fabsf(bf16_hi(v.y)));
+        amax = fmaxf(amax, fabsf(bf16_lo(v.z)));
+        amax = fmaxf(amax, fabsf(bf16_hi(v.z)));
+        amax = fmaxf(amax, fabsf(bf16_lo(v.w)));
+        amax = fmaxf(amax, fabsf(bf16_hi(v.w)));
+    }
+    amax = qwen4_int8::warp_max_f32(amax);
+    const float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0) dst_scale[row] = scale;
+
+    for (int idx = lane; idx < vec8; idx += 32) {
+        const uint4 v = src_u4[idx];
+        dst_u2[idx] = make_uint2(qwen4_int8::quant4_bf16_to_i8x4(v.x, v.y, inv),
+                                 qwen4_int8::quant4_bf16_to_i8x4(v.z, v.w, inv));
+    }
+}
+
+// Multi-segment (`1..=4`) B=1 native INT8 `dp4a` GEMV with fused SMEM BF16->INT8 input quant.
+// Requires `k % 16 == 0` and `k <= 8192`. Dynamic SMEM: `k` bytes.
+// Grid: sum(ceil(rows_s / 16)), Block: 256 (8 warps x 2 rows/warp = 16 rows/CTA).
+extern "C" __global__ void __launch_bounds__(256, 4) qwen4_linear_int8_dp4a_1row(
+    const __nv_bfloat16* x, uint64_t w0, uint64_t s0, uint64_t o0, int n0, uint64_t w1,
+    uint64_t s1, uint64_t o1, int n1, uint64_t w2, uint64_t s2, uint64_t o2, int n2, uint64_t w3,
+    uint64_t s3, uint64_t o3, int n3, int num_segs, int k) {
+    extern __shared__ int8_t smem_x_q[];
+    __shared__ float warp_buf[8];
+
+    int cta = static_cast<int>(blockIdx.x);
+    int n_rows = n0;
+    uint64_t w_addr = w0;
+    uint64_t s_addr = s0;
+    uint64_t o_addr = o0;
+    int b0 = (n0 + 15) >> 4;
+    if (cta >= b0 && num_segs > 1) {
+        cta -= b0;
+        n_rows = n1;
+        w_addr = w1;
+        s_addr = s1;
+        o_addr = o1;
+        int b1 = (n1 + 15) >> 4;
+        if (cta >= b1 && num_segs > 2) {
+            cta -= b1;
+            n_rows = n2;
+            w_addr = w2;
+            s_addr = s2;
+            o_addr = o2;
+            int b2 = (n2 + 15) >> 4;
+            if (cta >= b2 && num_segs > 3) {
+                cta -= b2;
+                n_rows = n3;
+                w_addr = w3;
+                s_addr = s3;
+                o_addr = o3;
+            }
+        }
+    }
+
+    const int8_t* __restrict__ w_base = reinterpret_cast<const int8_t*>(w_addr);
+    const float* __restrict__ s_base = reinterpret_cast<const float*>(s_addr);
+    __nv_bfloat16* __restrict__ o_base = reinterpret_cast<__nv_bfloat16*>(o_addr);
+
+    const float x_scale = qwen4_int8::quantize_x_1row_to_smem(x, smem_x_q, warp_buf, k);
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int r0 = cta * 16 + warp * 2;
+    const int r1 = r0 + 1;
+    const bool v0 = (r0 < n_rows);
+    const bool v1 = (r1 < n_rows);
+    if (!v0) return;
+
+    const int8_t* w_row0 = w_base + static_cast<uint64_t>(r0) * k;
+    const int8_t* w_row1 = v1 ? (w_base + static_cast<uint64_t>(r1) * k) : w_row0;
+
+    int32_t acc0 = 0;
+    int32_t acc1 = 0;
+    const int vec16 = k >> 4;
+    const uint4* xq_u4 = reinterpret_cast<const uint4*>(smem_x_q);
+    for (int idx = lane; idx < vec16; idx += 32) {
+        const uint4 xv = xq_u4[idx];
+        const uint4 wv0 = qwen4_int8::ld_cs_u4(w_row0 + (idx << 4));
+        acc0 = qwen4_int8::dot16_dp4a(wv0, xv, acc0);
+        if (v1) {
+            const uint4 wv1 = qwen4_int8::ld_cs_u4(w_row1 + (idx << 4));
+            acc1 = qwen4_int8::dot16_dp4a(wv1, xv, acc1);
+        }
+    }
+    acc0 = qwen4_int8::warp_sum_i32(acc0);
+    if (v1) acc1 = qwen4_int8::warp_sum_i32(acc1);
+
+    if (lane == 0) {
+        o_base[r0] = __float2bfloat16_rn(static_cast<float>(acc0) * (x_scale * s_base[r0]));
+        if (v1) {
+            o_base[r1] = __float2bfloat16_rn(static_cast<float>(acc1) * (x_scale * s_base[r1]));
+        }
+    }
+}
+
+// Fused B=1 K=2048 INT8 `dp4a` target LM head + per-CTA tile argmax (16 vocab rows/CTA).
+// Grid: ceil(vocab / 16), Block: 256.
+extern "C" __global__ void __launch_bounds__(256, 4) qwen4_lm_head_int8_argmax_1row(
+    const int8_t* __restrict__ w, const float* __restrict__ w_scale, const __nv_bfloat16* x,
+    float* __restrict__ partial_vals, int32_t* __restrict__ partial_idxs, int vocab) {
+    __shared__ int8_t smem_x_q[2048];
+    __shared__ float warp_buf[8];
+    __shared__ float smem_max[8];
+    __shared__ int32_t smem_idx[8];
+
+    const float x_scale = qwen4_int8::quantize_x_1row_to_smem(x, smem_x_q, warp_buf, 2048);
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int r0 = static_cast<int>(blockIdx.x) * 16 + warp * 2;
+    const int r1 = r0 + 1;
+    const bool v0 = (r0 < vocab);
+    const bool v1 = (r1 < vocab);
+
+    float best_v = -FLT_MAX;
+    int32_t best_i = vocab;
+    if (v0) {
+        const int8_t* w_row0 = w + static_cast<uint64_t>(r0) * 2048;
+        const int8_t* w_row1 = v1 ? (w + static_cast<uint64_t>(r1) * 2048) : w_row0;
+        int32_t acc0 = 0;
+        int32_t acc1 = 0;
+        const uint4* xq_u4 = reinterpret_cast<const uint4*>(smem_x_q);
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int idx = it * 32 + lane;
+            const uint4 xv = xq_u4[idx];
+            const uint4 wv0 = qwen4_int8::ld_cs_u4(w_row0 + (idx << 4));
+            acc0 = qwen4_int8::dot16_dp4a(wv0, xv, acc0);
+            if (v1) {
+                const uint4 wv1 = qwen4_int8::ld_cs_u4(w_row1 + (idx << 4));
+                acc1 = qwen4_int8::dot16_dp4a(wv1, xv, acc1);
+            }
+        }
+        acc0 = qwen4_int8::warp_sum_i32(acc0);
+        if (v1) acc1 = qwen4_int8::warp_sum_i32(acc1);
+        if (lane == 0) {
+            const float val0 = static_cast<float>(acc0) * (x_scale * w_scale[r0]);
+            best_v = val0;
+            best_i = r0;
+            if (v1) {
+                const float val1 = static_cast<float>(acc1) * (x_scale * w_scale[r1]);
+                if (val1 > best_v) {
+                    best_v = val1;
+                    best_i = r1;
+                }
+            }
+        }
+    }
+    if (lane == 0) {
+        smem_max[warp] = best_v;
+        smem_idx[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? smem_max[lane] : -FLT_MAX;
+        int32_t id = (lane < 8) ? smem_idx[lane] : vocab;
+#pragma unroll
+        for (int off = 4; off >= 1; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, v, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, id, off);
+            if (ov > v || (ov == v && oi < id)) {
+                v = ov;
+                id = oi;
+            }
+        }
+        if (lane == 0) {
+            partial_vals[blockIdx.x] = v;
+            partial_idxs[blockIdx.x] = id;
+        }
+    }
+}
+
+// Multi-segment (`1..=4`) `m = 1..=32` native INT8 `dp4a` GEMV sharing pre-quantized `x_q[m, k]`.
+// Reads each weight row once per 8 batch rows; integer `dp4a` addition is associative, so results
+// are bit-exact between `m = 1` and `m = 2..=32`.
+// Grid: sum(ceil(rows_s / 8)), Block: 256 (8 warps, 1 output row per warp).
+extern "C" __global__ void __launch_bounds__(256, 4) qwen4_linear_int8_dp4a_rows(
+    const int8_t* __restrict__ x_q, const float* __restrict__ x_scale, uint64_t w0, uint64_t s0,
+    uint64_t o0, int n0, uint64_t w1, uint64_t s1, uint64_t o1, int n1, uint64_t w2, uint64_t s2,
+    uint64_t o2, int n2, uint64_t w3, uint64_t s3, uint64_t o3, int n3, int num_segs, int m,
+    int k) {
+    int cta = static_cast<int>(blockIdx.x);
+    int n_rows = n0;
+    uint64_t w_addr = w0;
+    uint64_t s_addr = s0;
+    uint64_t o_addr = o0;
+    int b0_cnt = (n0 + 7) >> 3;
+    if (cta >= b0_cnt && num_segs > 1) {
+        cta -= b0_cnt;
+        n_rows = n1;
+        w_addr = w1;
+        s_addr = s1;
+        o_addr = o1;
+        int b1_cnt = (n1 + 7) >> 3;
+        if (cta >= b1_cnt && num_segs > 2) {
+            cta -= b1_cnt;
+            n_rows = n2;
+            w_addr = w2;
+            s_addr = s2;
+            o_addr = o2;
+            int b2_cnt = (n2 + 7) >> 3;
+            if (cta >= b2_cnt && num_segs > 3) {
+                cta -= b2_cnt;
+                n_rows = n3;
+                w_addr = w3;
+                s_addr = s3;
+                o_addr = o3;
+            }
+        }
+    }
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = cta * 8 + warp;
+    if (row >= n_rows) return;
+
+    const int8_t* __restrict__ w_row =
+        reinterpret_cast<const int8_t*>(w_addr) + static_cast<uint64_t>(row) * k;
+    const float w_sc = reinterpret_cast<const float*>(s_addr)[row];
+    __nv_bfloat16* __restrict__ o_base = reinterpret_cast<__nv_bfloat16*>(o_addr);
+    const int vec16 = k >> 4;
+
+    for (int b0 = 0; b0 < m; b0 += 8) {
+        const int sub = min(8, m - b0);
+        int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int idx = lane; idx < vec16; idx += 32) {
+            const uint4 wv = qwen4_int8::ld_cs_u4(w_row + (idx << 4));
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                if (b < sub) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(
+                        x_q + static_cast<uint64_t>(b0 + b) * k + (idx << 4));
+                    acc[b] = qwen4_int8::dot16_dp4a(wv, xv, acc[b]);
+                }
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            if (b < sub) {
+                const int32_t sum = qwen4_int8::warp_sum_i32(acc[b]);
+                if (lane == 0) {
+                    const int bi = b0 + b;
+                    o_base[static_cast<uint64_t>(bi) * n_rows + row] =
+                        __float2bfloat16_rn(static_cast<float>(sum) * (x_scale[bi] * w_sc));
+                }
+            }
+        }
+    }
+}
+
+// Native INT8 Tensor Core GEMM (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`):
+// `out[m, n] = bf16((x_q[m, k] @ w_q[n, k]^T) * x_scale[m] * w_scale[n])`.
+// Tile: 64M x 128N x 32K, 2-stage cp.async double-buffered with zero-bank-conflict stride=48 B
+// (18,432 B static SMEM -> 4 CTAs/SM on Ampere/Ada/Blackwell). Requires `k % 32 == 0`.
+// Grid: (ceil(n / 128), ceil(m / 64)), Block: 256 (8 warps: 2M x 4N).
+extern "C" __global__ void __launch_bounds__(256, 2) qwen4_gemm_int8_tc_64x128(
+    const int8_t* __restrict__ x_q, const float* __restrict__ x_scale,
+    const int8_t* __restrict__ w_q, const float* __restrict__ w_scale,
+    __nv_bfloat16* __restrict__ out, int m, int n, int k) {
+    constexpr int kTileM = 64;
+    constexpr int kTileN = 128;
+    constexpr int kTileK = 32;
+    constexpr int kStride = 48;  // 16B-aligned, 12*g + t (mod 32) -> 0 bank conflicts!
+
+    __shared__ __align__(16) int8_t smem_a[2][kTileM * kStride];
+    __shared__ __align__(16) int8_t smem_b[2][kTileN * kStride];
+
+    const int tile_m0 = static_cast<int>(blockIdx.y) * kTileM;
+    const int tile_n0 = static_cast<int>(blockIdx.x) * kTileN;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int warp_m = warp >> 2;  // 0..1 (32 rows each = 2 x 16)
+    const int warp_n = warp & 3;   // 0..3 (32 cols each = 4 x 8)
+    const int g = lane >> 2;       // 0..7
+    const int t = lane & 3;        // 0..3
+
+    auto load_stage = [&](int stage, int k0) {
+        // 128 threads load 64x32 A (16B each), all 256 threads load 128x32 B (16B each).
+        if (tid < 128) {
+            const int ar = tid >> 1;
+            const int ac = (tid & 1) << 4;
+            const int gr = tile_m0 + ar;
+            const bool valid = (gr < m);
+            const uint32_t dst =
+                static_cast<uint32_t>(__cvta_generic_to_shared(&smem_a[stage][ar * kStride + ac]));
+            const int8_t* src =
+                valid ? (x_q + static_cast<uint64_t>(gr) * k + k0 + ac) : x_q;
+            const int sz = valid ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                         :
+                         : "r"(dst), "l"(src), "r"(sz)
+                         : "memory");
+        }
+        {
+            const int br = tid >> 1;
+            const int bc = (tid & 1) << 4;
+            const int gr = tile_n0 + br;
+            const bool valid = (gr < n);
+            const uint32_t dst =
+                static_cast<uint32_t>(__cvta_generic_to_shared(&smem_b[stage][br * kStride + bc]));
+            const int8_t* src =
+                valid ? (w_q + static_cast<uint64_t>(gr) * k + k0 + bc) : w_q;
+            const int sz = valid ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                         :
+                         : "r"(dst), "l"(src), "r"(sz)
+                         : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    int32_t acc[2][4][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            acc[mi][ni][0] = 0;
+            acc[mi][ni][1] = 0;
+            acc[mi][ni][2] = 0;
+            acc[mi][ni][3] = 0;
+        }
+    }
+
+    const int num_k = k / kTileK;
+    if (num_k <= 0) return;
+
+    load_stage(0, 0);
+    int stage = 0;
+
+    for (int kt = 0; kt < num_k; ++kt) {
+        if (kt + 1 < num_k) {
+            load_stage(stage ^ 1, (kt + 1) * kTileK);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncthreads();
+
+        const int8_t* sa = smem_a[stage];
+        const int8_t* sb = smem_b[stage];
+
+        uint32_t a_frag[2][4];
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            const int row0 = warp_m * 32 + mi * 16 + g;
+            const int row1 = row0 + 8;
+            a_frag[mi][0] = *reinterpret_cast<const uint32_t*>(sa + row0 * kStride + t * 4);
+            a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(sa + row1 * kStride + t * 4);
+            a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(sa + row0 * kStride + 16 + t * 4);
+            a_frag[mi][3] = *reinterpret_cast<const uint32_t*>(sa + row1 * kStride + 16 + t * 4);
+        }
+
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int col0 = warp_n * 32 + ni * 8 + g;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(sb + col0 * kStride + t * 4);
+            const uint32_t b1 =
+                *reinterpret_cast<const uint32_t*>(sb + col0 * kStride + 16 + t * 4);
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+r"(acc[mi][ni][0]), "+r"(acc[mi][ni][1]), "+r"(acc[mi][ni][2]),
+                      "+r"(acc[mi][ni][3])
+                    : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]), "r"(a_frag[mi][2]),
+                      "r"(a_frag[mi][3]), "r"(b0), "r"(b1));
+            }
+        }
+        __syncthreads();
+        stage ^= 1;
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = tile_m0 + warp_m * 32 + mi * 16 + g;
+        const int r1 = r0 + 8;
+        const float xs0 = (r0 < m) ? x_scale[r0] : 0.0f;
+        const float xs1 = (r1 < m) ? x_scale[r1] : 0.0f;
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int c0 = tile_n0 + warp_n * 32 + ni * 8 + t * 2;
+            const int c1 = c0 + 1;
+            const float ws0 = (c0 < n) ? w_scale[c0] : 0.0f;
+            const float ws1 = (c1 < n) ? w_scale[c1] : 0.0f;
+            if (r0 < m) {
+                if (c0 < n) {
+                    out[static_cast<uint64_t>(r0) * n + c0] =
+                        __float2bfloat16_rn(static_cast<float>(acc[mi][ni][0]) * (xs0 * ws0));
+                }
+                if (c1 < n) {
+                    out[static_cast<uint64_t>(r0) * n + c1] =
+                        __float2bfloat16_rn(static_cast<float>(acc[mi][ni][1]) * (xs0 * ws1));
+                }
+            }
+            if (r1 < m) {
+                if (c0 < n) {
+                    out[static_cast<uint64_t>(r1) * n + c0] =
+                        __float2bfloat16_rn(static_cast<float>(acc[mi][ni][2]) * (xs1 * ws0));
+                }
+                if (c1 < n) {
+                    out[static_cast<uint64_t>(r1) * n + c1] =
+                        __float2bfloat16_rn(static_cast<float>(acc[mi][ni][3]) * (xs1 * ws1));
+                }
+            }
+        }
+    }
+}

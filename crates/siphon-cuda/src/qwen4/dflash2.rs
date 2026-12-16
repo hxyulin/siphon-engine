@@ -106,6 +106,25 @@ impl CompactDraftHead {
                     k,
                 })
             }
+            Qwen4DenseMatrix::Int8(int8_head) => {
+                let k = int8_head.k;
+                let mut q = stream.alloc_zeros::<i8>(cap * k)?;
+                let mut scale = stream.alloc_zeros::<f32>(cap)?;
+                stream.memcpy_dtod(
+                    &int8_head.q.slice(..base_vocab * k),
+                    &mut q.slice_mut(..base_vocab * k),
+                )?;
+                stream.memcpy_dtod(
+                    &int8_head.scale.slice(..base_vocab),
+                    &mut scale.slice_mut(..base_vocab),
+                )?;
+                Qwen4DenseMatrix::Int8(super::weights::Qwen4Int8Matrix {
+                    q,
+                    scale,
+                    rows: cap,
+                    k,
+                })
+            }
             Qwen4DenseMatrix::Nvfp4(nv_head) => {
                 let k = nv_head.k;
                 ensure!(
@@ -192,6 +211,7 @@ impl CompactDraftHead {
         if !matches!(
             (&self.head, lm_head),
             (Qwen4DenseMatrix::Fp8(_), Qwen4DenseMatrix::Fp8(_))
+                | (Qwen4DenseMatrix::Int8(_), Qwen4DenseMatrix::Int8(_))
                 | (Qwen4DenseMatrix::Nvfp4(_), Qwen4DenseMatrix::Nvfp4(_))
         ) {
             return Ok(());
@@ -213,6 +233,17 @@ impl CompactDraftHead {
             let src_row = tok as usize;
             match (&mut self.head, lm_head) {
                 (Qwen4DenseMatrix::Fp8(dst), Qwen4DenseMatrix::Fp8(src)) => {
+                    let k = dst.k;
+                    stream.memcpy_dtod(
+                        &src.q.slice(src_row * k..(src_row + 1) * k),
+                        &mut dst.q.slice_mut(row * k..(row + 1) * k),
+                    )?;
+                    stream.memcpy_dtod(
+                        &src.scale.slice(src_row..=src_row),
+                        &mut dst.scale.slice_mut(row..=row),
+                    )?;
+                }
+                (Qwen4DenseMatrix::Int8(dst), Qwen4DenseMatrix::Int8(src)) => {
                     let k = dst.k;
                     stream.memcpy_dtod(
                         &src.q.slice(src_row * k..(src_row + 1) * k),

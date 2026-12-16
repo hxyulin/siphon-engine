@@ -2083,8 +2083,9 @@ impl MtpNvfp4LmHead {
                     stream, &fp8.q, &fp8.scale, &mut w, &mut s, &mut s2, vocab, k,
                 )?;
             }
-            Qwen4DenseMatrix::Nvfp4(_) => {
-                // Target `lm_head` is already NVFP4; reuse it directly without duplicating ~274 MiB.
+            Qwen4DenseMatrix::Int8(_) | Qwen4DenseMatrix::Nvfp4(_) => {
+                // Target `lm_head` is already fast native INT8 (`dp4a`) or NVFP4; reuse it
+                // directly without duplicating ~274 MiB of VRAM on 24 GB GPUs.
                 return Ok(None);
             }
         }
@@ -2594,6 +2595,7 @@ fn dense_prefetch(m: &Qwen4DenseMatrix) -> &dyn Prefetch {
     match m {
         Qwen4DenseMatrix::Bf16 { w, .. } => w,
         Qwen4DenseMatrix::Fp8(fp8) => &fp8.q,
+        Qwen4DenseMatrix::Int8(int8) => &int8.q,
         Qwen4DenseMatrix::Nvfp4(nv) => &nv.w,
     }
 }
@@ -2602,6 +2604,7 @@ fn push_dense_prefetch<'a>(out: &mut Vec<&'a dyn Prefetch>, m: &'a Qwen4DenseMat
     match m {
         Qwen4DenseMatrix::Bf16 { w, .. } => out.push(w),
         Qwen4DenseMatrix::Fp8(fp8) => out.push(&fp8.q),
+        Qwen4DenseMatrix::Int8(int8) => out.push(&int8.q),
         Qwen4DenseMatrix::Nvfp4(nv) => {
             out.push(&nv.w);
             out.push(&nv.s);
@@ -2671,17 +2674,30 @@ fn prefetch_final_hc_and_lm_head(
     }
 }
 
-/// Combined BF16 / FP8 dense dispatcher:
-/// - BF16: PDL [`Linear::gemv_bf16`] (`m == 1`), PDL [`LinearRows`] (`2..=32`), [`Linear::gemm_bf16`] (`m > 32`).
-/// - FP8: PDL [`LinearRows`] FP8 (`1..=32` on supported `k`), native FP8 Tensor Core
-///   [`LinearFp8::gemm_raw`] (`m > 32` or `k % 128 == 0` fallback), and `qwen4_gemv_fp8*` for
-///   small-`m` unsupported `k` (e.g., PLE `k = 1024`).
+/// Reusable device scratch for pre-quantized INT8 activations (`[max_rows, max_k]` + `[max_rows]` scales).
+#[derive(Debug)]
+struct Int8ActScratch {
+    q: CudaSlice<i8>,
+    scale: CudaSlice<f32>,
+}
+
+impl Int8ActScratch {
+    fn new(stream: &Arc<CudaStream>, max_rows: usize, max_elems: usize) -> anyhow::Result<Self> {
+        Ok(Self {
+            q: stream.alloc_zeros::<i8>(max_elems.max(1))?,
+            scale: stream.alloc_zeros::<f32>(max_rows.max(1))?,
+        })
+    }
+}
+
+/// Combined BF16 / FP8 / INT8 / NVFP4 dense dispatcher.
 #[derive(Debug)]
 pub(crate) struct DenseLinear {
     linear: Linear,
     linear_fp8: LinearFp8,
     linear_nvfp4: LinearNvfp4,
     nvfp4_scratch: Mutex<Option<Nvfp4Rows>>,
+    int8_scratch: Mutex<Option<Int8ActScratch>>,
     rows: LinearRows,
     cublaslt: Option<CublasLt>,
 }
@@ -2702,6 +2718,7 @@ impl DenseLinear {
             linear_fp8: LinearFp8::load_with(ctx, cubins)?,
             linear_nvfp4: LinearNvfp4::load_with(ctx, cubins)?,
             nvfp4_scratch: Mutex::new(None),
+            int8_scratch: Mutex::new(None),
             rows: LinearRows::load_with(ctx, cubins)?,
             cublaslt,
         })
@@ -2718,6 +2735,20 @@ impl DenseLinear {
             .lock()
             .map_err(|e| anyhow::anyhow!("nvfp4_scratch lock poisoned: {e}"))?;
         *guard = Some(Nvfp4Rows::new_dynamic(stream, max_rows, max_elems)?);
+        Ok(())
+    }
+
+    pub(crate) fn reserve_int8_scratch(
+        &self,
+        stream: &Arc<CudaStream>,
+        max_rows: usize,
+        max_elems: usize,
+    ) -> anyhow::Result<()> {
+        let mut guard = self
+            .int8_scratch
+            .lock()
+            .map_err(|e| anyhow::anyhow!("int8_scratch lock poisoned: {e}"))?;
+        *guard = Some(Int8ActScratch::new(stream, max_rows, max_elems)?);
         Ok(())
     }
 
@@ -2808,13 +2839,17 @@ impl DenseLinear {
         // kept in BF16 under `Qwen4DensePrecision::Fp8KeepSensitive`) without duplicating call
         // sites. The common homogeneous case skips allocation completely.
         let first_fp8 = products[0].w.is_fp8();
+        let first_int8 = products[0].w.is_int8();
         let first_nvfp4 = products[0].w.is_nvfp4();
-        let homogeneous = products
-            .iter()
-            .all(|p| p.w.is_fp8() == first_fp8 && p.w.is_nvfp4() == first_nvfp4);
+        let homogeneous = products.iter().all(|p| {
+            p.w.is_fp8() == first_fp8
+                && p.w.is_int8() == first_int8
+                && p.w.is_nvfp4() == first_nvfp4
+        });
         if !homogeneous {
             let mut bf16s = Vec::new();
             let mut fp8s = Vec::new();
+            let mut int8s = Vec::new();
             let mut nvfp4s = Vec::new();
             for p in products.iter_mut() {
                 let x = p.x.slice(..);
@@ -2826,17 +2861,162 @@ impl DenseLinear {
                         out,
                     }),
                     Qwen4DenseMatrix::Fp8(_) => fp8s.push(DenseProj { w: p.w, x, out }),
+                    Qwen4DenseMatrix::Int8(_) => int8s.push(DenseProj { w: p.w, x, out }),
                     Qwen4DenseMatrix::Nvfp4(_) => nvfp4s.push(DenseProj { w: p.w, x, out }),
                 }
             }
             if !nvfp4s.is_empty() {
                 self.run(stream, ops, &mut nvfp4s, m, fp8_scratch)?;
             }
+            if !int8s.is_empty() {
+                self.run(stream, ops, &mut int8s, m, fp8_scratch)?;
+            }
             if !fp8s.is_empty() {
                 self.run(stream, ops, &mut fp8s, m, fp8_scratch)?;
             }
             if !bf16s.is_empty() {
                 self.gemm_bf16(stream, &mut bf16s, m)?;
+            }
+            return Ok(());
+        }
+        if first_int8 {
+            let k = products[0].w.k();
+            let shared_x_ptr = products[0].x.device_ptr(stream).0;
+            let same_x = products
+                .iter()
+                .all(|p| p.x.device_ptr(stream).0 == shared_x_ptr && p.x.len() >= m * k);
+            if m == 1 && k.is_multiple_of(16) && k <= 8192 {
+                if same_x && products.len() <= 4 {
+                    let mut segs = [(0u64, 0u64, 0u64, 0usize); 4];
+                    for (i, p) in products.iter_mut().enumerate() {
+                        let Qwen4DenseMatrix::Int8(im) = p.w else {
+                            unreachable!("DenseLinear::run requires homogeneous INT8 batch");
+                        };
+                        segs[i] = (
+                            im.q.device_ptr(stream).0,
+                            im.scale.device_ptr(stream).0,
+                            p.out.device_ptr_mut(stream).0,
+                            im.rows,
+                        );
+                    }
+                    return ops.linear_int8_dp4a_1row(
+                        stream,
+                        &segs[..products.len()],
+                        shared_x_ptr,
+                        k,
+                    );
+                }
+                for p in products.iter_mut() {
+                    let Qwen4DenseMatrix::Int8(im) = p.w else {
+                        unreachable!("DenseLinear::run requires homogeneous INT8 batch");
+                    };
+                    let seg = [(
+                        im.q.device_ptr(stream).0,
+                        im.scale.device_ptr(stream).0,
+                        p.out.device_ptr_mut(stream).0,
+                        im.rows,
+                    )];
+                    ops.linear_int8_dp4a_1row(stream, &seg, p.x.device_ptr(stream).0, k)?;
+                }
+                return Ok(());
+            }
+
+            let mut guard = self
+                .int8_scratch
+                .lock()
+                .map_err(|e| anyhow::anyhow!("int8_scratch lock poisoned: {e}"))?;
+            let need_elems = m * k;
+            let needs_alloc = match guard.as_ref() {
+                None => true,
+                Some(s) => s.q.len() < need_elems || s.scale.len() < m,
+            };
+            if needs_alloc {
+                *guard = Some(Int8ActScratch::new(
+                    stream,
+                    m.max(2048),
+                    need_elems.max(2048 * 8192),
+                )?);
+            }
+            let scratch = guard.as_mut().expect("int8_scratch initialized");
+            if same_x {
+                ops.quantize_int8_rows(
+                    stream,
+                    &products[0].x,
+                    &mut scratch.q,
+                    &mut scratch.scale,
+                    m,
+                    k,
+                )?;
+                if m > 32 && k.is_multiple_of(32) {
+                    for p in products.iter_mut() {
+                        let Qwen4DenseMatrix::Int8(im) = p.w else {
+                            unreachable!("DenseLinear::run requires homogeneous INT8 batch");
+                        };
+                        ops.gemm_int8_tc(
+                            stream,
+                            &scratch.q,
+                            &scratch.scale,
+                            &im.q,
+                            &im.scale,
+                            &mut p.out,
+                            m,
+                            im.rows,
+                            k,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                if products.len() <= 4 && k.is_multiple_of(16) {
+                    let mut segs = [(0u64, 0u64, 0u64, 0usize); 4];
+                    for (i, p) in products.iter_mut().enumerate() {
+                        let Qwen4DenseMatrix::Int8(im) = p.w else {
+                            unreachable!("DenseLinear::run requires homogeneous INT8 batch");
+                        };
+                        segs[i] = (
+                            im.q.device_ptr(stream).0,
+                            im.scale.device_ptr(stream).0,
+                            p.out.device_ptr_mut(stream).0,
+                            im.rows,
+                        );
+                    }
+                    return ops.linear_int8_dp4a_rows(
+                        stream,
+                        &scratch.q,
+                        &scratch.scale,
+                        &segs[..products.len()],
+                        m,
+                        k,
+                    );
+                }
+            }
+            for p in products.iter_mut() {
+                let Qwen4DenseMatrix::Int8(im) = p.w else {
+                    unreachable!("DenseLinear::run requires homogeneous INT8 batch");
+                };
+                if !same_x {
+                    ops.quantize_int8_rows(stream, &p.x, &mut scratch.q, &mut scratch.scale, m, k)?;
+                }
+                if m > 32 && k.is_multiple_of(32) {
+                    ops.gemm_int8_tc(
+                        stream,
+                        &scratch.q,
+                        &scratch.scale,
+                        &im.q,
+                        &im.scale,
+                        &mut p.out,
+                        m,
+                        im.rows,
+                        k,
+                    )?;
+                } else {
+                    let seg = [(
+                        im.q.device_ptr(stream).0,
+                        im.scale.device_ptr(stream).0,
+                        p.out.device_ptr_mut(stream).0,
+                        im.rows,
+                    )];
+                    ops.linear_int8_dp4a_rows(stream, &scratch.q, &scratch.scale, &seg, m, k)?;
+                }
             }
             return Ok(());
         }
@@ -2984,8 +3164,12 @@ impl DenseLinear {
                 .iter_mut()
                 .map(|p| match p.w {
                     Qwen4DenseMatrix::Bf16 { w, .. } => Bf16Proj::new(w, &p.x, &mut p.out),
-                    Qwen4DenseMatrix::Fp8(_) | Qwen4DenseMatrix::Nvfp4(_) => {
-                        unreachable!("DenseLinear::run requires homogeneous BF16/FP8/NVFP4 batch")
+                    Qwen4DenseMatrix::Fp8(_)
+                    | Qwen4DenseMatrix::Int8(_)
+                    | Qwen4DenseMatrix::Nvfp4(_) => {
+                        unreachable!(
+                            "DenseLinear::run requires homogeneous BF16/FP8/INT8/NVFP4 batch"
+                        )
                     }
                 })
                 .collect();
@@ -3049,8 +3233,12 @@ impl DenseLinear {
                         &p.x,
                         &mut p.out,
                     ),
-                    Qwen4DenseMatrix::Bf16 { .. } | Qwen4DenseMatrix::Nvfp4(_) => {
-                        unreachable!("DenseLinear::run requires homogeneous BF16/FP8/NVFP4 batch")
+                    Qwen4DenseMatrix::Bf16 { .. }
+                    | Qwen4DenseMatrix::Int8(_)
+                    | Qwen4DenseMatrix::Nvfp4(_) => {
+                        unreachable!(
+                            "DenseLinear::run requires homogeneous BF16/FP8/INT8/NVFP4 batch"
+                        )
                     }
                 })
                 .collect();
@@ -3139,6 +3327,22 @@ impl DenseLinear {
         out_ids: &mut impl DeviceOut<u32>,
         m: usize,
     ) -> anyhow::Result<bool> {
+        if let Qwen4DenseMatrix::Int8(im) = lm_head {
+            if m == 1 && im.k == 2048 {
+                ops.lm_head_int8_argmax_1row(
+                    stream,
+                    &im.q,
+                    &im.scale,
+                    x,
+                    partial_vals,
+                    partial_idxs,
+                    out_ids,
+                    im.rows,
+                )?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         if let Qwen4DenseMatrix::Nvfp4(nv) = lm_head {
             if nv.k == 2048 {
                 if m == 1 {
@@ -3222,7 +3426,7 @@ impl DenseLinear {
                 rows: f.rows,
                 k: f.k,
             },
-            Qwen4DenseMatrix::Nvfp4(_) => unreachable!("handled above"),
+            Qwen4DenseMatrix::Int8(_) | Qwen4DenseMatrix::Nvfp4(_) => unreachable!("handled above"),
         };
         let stride = self.rows.run_argmax(
             stream,
@@ -3258,7 +3462,9 @@ impl DenseLinear {
                     x: p.x.slice(..),
                     out: p.out.slice_mut(..),
                 },
-                Qwen4DenseMatrix::Bf16 { .. } | Qwen4DenseMatrix::Nvfp4(_) => {
+                Qwen4DenseMatrix::Bf16 { .. }
+                | Qwen4DenseMatrix::Int8(_)
+                | Qwen4DenseMatrix::Nvfp4(_) => {
                     unreachable!("DenseLinear::run requires homogeneous BF16/FP8 batch")
                 }
             })
@@ -4319,6 +4525,17 @@ impl Qwen4Model {
                 &stream,
                 max_chunk.max(MAX_QWEN4_BATCH),
                 max_chunk.max(MAX_QWEN4_BATCH) * max_nvfp4_k,
+            )?;
+        }
+        if weights.has_int8_dense() || weights.lm_head.is_int8() {
+            let max_int8_k = hc_h
+                .max(config.linear_value_dim())
+                .max(config.num_attention_heads * config.head_dim)
+                .max(config.hidden_size);
+            linear.reserve_int8_scratch(
+                &stream,
+                max_chunk.max(MAX_QWEN4_BATCH),
+                max_chunk.max(MAX_QWEN4_BATCH) * max_int8_k,
             )?;
         }
         let fp8_scratch_vals = if weights.has_fp8_dense() || weights.lm_head.is_fp8() {
@@ -9656,7 +9873,7 @@ impl Qwen4Model {
                     )?;
                 }
             }
-            Qwen4DenseMatrix::Fp8(_) | Qwen4DenseMatrix::Nvfp4(_) => {
+            Qwen4DenseMatrix::Fp8(_) | Qwen4DenseMatrix::Int8(_) | Qwen4DenseMatrix::Nvfp4(_) => {
                 {
                     let mut down_v = scratch.hc_down.slice_mut(..rows * lr);
                     if prequant_ready

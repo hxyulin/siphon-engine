@@ -270,9 +270,9 @@ struct GpuOptions {
 
 #[derive(clap::Args)]
 struct FormatOptions {
-    /// Set the dense weight format (CUDA: auto, fp8, bf16, nvfp4, nvfp4-all; Metal: q4, q4-g64, fp16).
+    /// Set the dense weight format (CUDA: auto, fp8, int8, bf16, nvfp4, nvfp4-all; Metal: q4, q4-g64, fp16).
     #[arg(long, value_name = "FORMAT", default_value = "fp8",
-          value_parser = ["auto", "fp8", "bf16", "fp16", "q4", "q4-g64", "nvfp4", "nvfp4-all"])]
+          value_parser = ["auto", "fp8", "int8", "bf16", "fp16", "q4", "q4-g64", "nvfp4", "nvfp4-all"])]
     weights: String,
     /// Set the Qwen 4 GDN recurrent state precision (fp16, bf16, fp8, or f32).
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
@@ -286,7 +286,7 @@ struct FormatOptions {
     #[arg(long, value_name = "FORMAT", default_value_t)]
     output_projection: OutputProjection,
     /// Set the LM head format. Defaults to the weight format.
-    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "nvfp4"])]
+    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "int8", "nvfp4"])]
     lm_head: Option<String>,
     /// Set the KV cache format. auto picks nvfp4-host on multi-stream Qwen 4 and fp8 otherwise; nvfp4-all compresses both global and sliding caches; nvfp4-g32 uses group-32 scales (544 B/slot); fp8-host and nvfp4-host offload Qwen 4 QSA K/V to page-locked host RAM.
     #[arg(long, value_name = "FORMAT", default_value = "fp8",
@@ -675,6 +675,7 @@ impl Cli {
                 margin: gpu.margin,
                 prefill_chunk: gpu.prefill_chunk,
                 fp8_weights: matches!(formats.weights.as_str(), "fp8" | "auto"),
+                int8_weights: formats.weights == "int8",
                 nvfp4_weights: matches!(formats.weights.as_str(), "nvfp4" | "nvfp4-all"),
                 nvfp4_weights_all: formats.weights == "nvfp4-all",
                 gdn_state: formats.gdn_state,

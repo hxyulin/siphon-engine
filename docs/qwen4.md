@@ -118,8 +118,9 @@ End-to-end resident throughput (`--weights fp8 --lm-head fp8 --kv fp8 --gdn-stat
 
 | GPU & Config | Free VRAM | 4K Prefill | 16K Prefill | `B=1` Plain Decode | Adaptive MTP (`siphon bench` / `serve`) |
 |---|---:|---:|---:|---:|---:|
-| **RTX 3090 · `NVFP4-all` (`nvfp4` head)** | `3.70 GiB` | `6,857 tok/s` *(nvfp4)* | — | **`223.6 tok/s`** (`98.2%` of 4090) | **`393.4 tok/s`** *(bench, `3.85 tok/rd`)* |
-| **RTX 3090 · `HINT4XL` (`dp4a` + INT8 TC)** | `3.01 GiB` | **`9,370 tok/s`** *(+36.7%)* | — | `175.8 tok/s` | **`345.7 tok/s`** *(bench, `3.74 tok/rd`)* |
+| **RTX 3090 · `HINT4XL` (`nvfp4-all` + INT8 TC)** | `4.26 GiB` | `7,632 tok/s` | — | `220.7 tok/s` | **`485.4 tok/s`** *(bench, `4.33 tok/rd`)* |
+| **RTX 3090 · `NVFP4-all` (`nvfp4` head)** | `3.70 GiB` | `6,857 tok/s` *(nvfp4)* | — | **`223.6 tok/s`** (`98.2%` of 4090) | `393.4 tok/s` *(bench, `3.85 tok/rd`)* |
+| **RTX 3090 · `HINT4XL` (`fp8` + INT8 TC)** | `3.01 GiB` | **`9,370 tok/s`** *(+36.7%)* | — | `180.7–182.9 tok/s` | `345.7 tok/s` *(bench, `3.74 tok/rd`)* |
 | **RTX 4090 · `HINT4XL` (`dp4a`)** | `3.35 GiB` | **`22,373 tok/s`** | **`22,294 tok/s`** | **`228.7 tok/s`** (`66.8%` BW) | **`524.2 tok/s`** *(code bench)* / `345–377+` *(serve, `0` loops)* |
 | RTX 4090 · `RadixArk NVFP4` | `3.38 GiB` | — | `22,297 tok/s` | `227.6 tok/s` (`66.0%` BW) | `~350–450 tok/s` |
 | **RTX 5090 · `HINT4XL` (`dp4a`)** | `10.60 GiB` | **`39,583 tok/s`** | **`36,447 tok/s`** | **`395.9 tok/s`** (`65.0%` BW) | — |
@@ -177,7 +178,7 @@ Build `siphon` and set `QWEN4_MODEL_DIR` to the local NVFP4 checkpoint directory
 | `latency` | `1` / `8` | `auto` (FP8 dense) | `fp8` (GPU VRAM) | `65,536` | Single-stream lowest latency + adaptive MTP `w=32` |
 | `low-vram` | `4` / `8` | `nvfp4` (`fp8` with `--vision`) | `auto` (`nvfp4-host`) | `16,384` | Constrained VRAM + `--ple mmap` |
 
-Explicit flags override any preset setting. `siphon serve` also supports `--weights nvfp4` (fastest TMA prefill, ~0.57 GiB less VRAM, defaults `--lm-head nvfp4`), `--weights fp8`, `--gdn-state fp16|bf16|fp8|f32` (defaults to `fp16`), `--kv fp8|fp8-host|nvfp4-host|bf16`, `--vision` (images, GIFs, and video containers), and up to `--streams 128`. Use `siphon plan` with the same flags to preview VRAM and pinned host RAM before starting.
+Explicit flags override any preset setting. `siphon serve` also supports `--weights nvfp4|nvfp4-all` (fastest TMA prefill / lowest dense VRAM, defaults `--lm-head nvfp4`), `--weights fp8`, optional `--weights int8` / `--lm-head int8` (per-row symmetric INT8 via native `dp4a` + `mma.m16n8k32.s8`), `--gdn-state fp16|bf16|fp8|f32` (defaults to `fp16`), `--kv fp8|fp8-host|nvfp4-host|bf16`, `--vision` (images, GIFs, and video containers), and up to `--streams 128`. Use `siphon plan` with the same flags to preview VRAM and pinned host RAM before starting.
 
 ### Interactive coding agent
 

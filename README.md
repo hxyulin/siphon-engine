@@ -26,8 +26,9 @@ All runs below are 100% resident in VRAM (zero expert offload) with `kv=fp8`, `g
 | **RTX 5090** (`sm_120a`, 32 GB) | `HINT4XL` (`dp4a`, near-FP8) | 19.53 GiB | 39,583 tok/s | 395.9 tok/s (`2.53 ms`) | — |
 | **RTX 4090** (`sm_89`, 24 GB) | `NVFP4` (`fp8` dense) | 19.07 GiB | 22,297 tok/s* | 227.6 tok/s (`4.39 ms`) | ~350–450 tok/s |
 | **RTX 4090** (`sm_89`, 24 GB) | `HINT4XL` (`dp4a`, near-FP8) | 19.53 GiB | **22,373 tok/s** | **228.7 tok/s** (`4.37 ms`) | **524.2 tok/s** |
-| **RTX 3090** (`sm_86`, 24 GB) | `NVFP4-all` (`nvfp4` head) | 19.14 GiB | 6,857 tok/s† | **223.6 tok/s** (`4.47 ms`) | **393.4 tok/s** |
-| **RTX 3090** (`sm_86`, 24 GB) | `HINT4XL` (`dp4a` + INT8 TC) | 20.10 GiB | **9,370 tok/s** | 175.8 tok/s (`5.69 ms`) | 345.7 tok/s |
+| **RTX 3090** (`sm_86`, 24 GB) | `HINT4XL` (`nvfp4-all` + INT8 TC) | 18.62 GiB | 7,632 tok/s | 220.7 tok/s (`4.53 ms`) | **485.4 tok/s** |
+| **RTX 3090** (`sm_86`, 24 GB) | `NVFP4-all` (`nvfp4` head) | 19.14 GiB | 6,857 tok/s† | **223.6 tok/s** (`4.47 ms`) | 393.4 tok/s |
+| **RTX 3090** (`sm_86`, 24 GB) | `HINT4XL` (`fp8` + INT8 TC) | 20.10 GiB | **9,370 tok/s** | 180.7–182.9 tok/s (`5.5 ms`) | 345.7 tok/s |
 
 *\*RTX 4090 NVFP4 prefill measured at 16K tokens. †RTX 3090 NVFP4 4K prefill measured with `--weights nvfp4`.*
 

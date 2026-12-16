@@ -365,6 +365,8 @@ pub struct Options {
     /// Rows of each prefill chunk; `None` runs `DEFAULT_PREFILL_CHUNK`.
     pub prefill_chunk: Option<usize>,
     pub fp8_weights: bool,
+    /// Quantize dense projections to per-row symmetric INT8 (`Qwen4DensePrecision::Int8All`, Qwen 4 only).
+    pub int8_weights: bool,
     /// Quantize dense projections to NVFP4 (`Qwen4DensePrecision::Nvfp4`, Qwen 4 only).
     pub nvfp4_weights: bool,
     /// Quantize all dense projections including HC/QSA to NVFP4 (`Qwen4DensePrecision::Nvfp4All`, Qwen 4 only).
@@ -496,6 +498,7 @@ impl Options {
             margin: None,
             prefill_chunk: None,
             fp8_weights: true,
+            int8_weights: false,
             nvfp4_weights: false,
             nvfp4_weights_all: false,
             gdn_state: "fp16".to_owned(),
@@ -1401,8 +1404,8 @@ mod cuda {
     /// The weight and KV cache formats `options` ask for.
     fn formats(options: &Options) -> anyhow::Result<(WeightFormat, KvFormat)> {
         anyhow::ensure!(
-            !options.nvfp4_weights && !options.nvfp4_weights_all,
-            "--weights nvfp4/nvfp4-all is only supported for Qwen 4 checkpoints"
+            !options.nvfp4_weights && !options.nvfp4_weights_all && !options.int8_weights,
+            "--weights int8/nvfp4/nvfp4-all is only supported for Qwen 4 checkpoints"
         );
         let weights = if options.fp8_weights {
             WeightFormat::Fp8

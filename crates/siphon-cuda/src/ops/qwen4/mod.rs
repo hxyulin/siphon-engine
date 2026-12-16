@@ -512,6 +512,11 @@ pub struct Qwen4Ops {
     batch_ptr_copy_bf16: CudaFunction,
     batch_ptr_pair_copy_bf16: CudaFunction,
     pack_batch_verify_tokens: CudaFunction,
+    quantize_int8_rows: CudaFunction,
+    linear_int8_dp4a_1row: CudaFunction,
+    lm_head_int8_argmax_1row: CudaFunction,
+    linear_int8_dp4a_rows: CudaFunction,
+    gemm_int8_tc_64x128: CudaFunction,
     laminar: laminar_bindings::Qwen4LaminarKernels,
     hint4: Hint4,
     hint4_decode_mode: Hint4DecodeMode,
@@ -827,6 +832,11 @@ impl Qwen4Ops {
             batch_ptr_copy_bf16: get("qwen4_batch_ptr_copy_bf16")?,
             batch_ptr_pair_copy_bf16: get("qwen4_batch_ptr_pair_copy_bf16")?,
             pack_batch_verify_tokens: get("qwen4_pack_batch_verify_tokens")?,
+            quantize_int8_rows: get("qwen4_quantize_int8_rows")?,
+            linear_int8_dp4a_1row: get("qwen4_linear_int8_dp4a_1row")?,
+            lm_head_int8_argmax_1row: get("qwen4_lm_head_int8_argmax_1row")?,
+            linear_int8_dp4a_rows: get("qwen4_linear_int8_dp4a_rows")?,
+            gemm_int8_tc_64x128: get("qwen4_gemm_int8_tc_64x128")?,
             laminar,
             hint4: Hint4::load_with(ctx, cubins)?,
             hint4_decode_mode: match std::env::var("SIPHON_HINT4_DECODE")
@@ -12476,6 +12486,271 @@ impl Qwen4Ops {
                 .arg(&k_i)
                 .launch(LaunchConfig {
                     grid_dim: (1, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Quantizes BF16 `[rows, k]` (`k % 8 == 0`) to per-row symmetric INT8 (`[-127, 127]`) + F32 scales.
+    pub fn quantize_int8_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &impl DeviceIn<bf16>,
+        dst_q: &mut impl DeviceOut<i8>,
+        dst_scale: &mut impl DeviceOut<f32>,
+        rows: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        ensure!(
+            k.is_multiple_of(8),
+            "quantize_int8_rows requires k % 8 == 0, got {k}"
+        );
+        let src = src.view();
+        let mut dst_q = dst_q.view_mut();
+        let mut dst_scale = dst_scale.view_mut();
+        ensure!(src.len() >= rows * k && dst_q.len() >= rows * k && dst_scale.len() >= rows);
+        let rows_i = i32::try_from(rows)?;
+        let k_i = i32::try_from(k)?;
+        let grid = u32::try_from(rows.div_ceil(8))?;
+        // SAFETY: buffer lengths verified above.
+        unsafe {
+            stream
+                .launch_builder(&self.quantize_int8_rows)
+                .arg(&src)
+                .arg(&mut dst_q)
+                .arg(&mut dst_scale)
+                .arg(&rows_i)
+                .arg(&k_i)
+                .launch(LaunchConfig {
+                    grid_dim: (grid, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Multi-segment (`1..=4`) `m = 1` native INT8 `dp4a` GEMV with fused SMEM input quantization.
+    /// Each segment tuple is `(w_i8_ptr, w_scale_ptr, out_bf16_ptr, n_rows)`.
+    pub fn linear_int8_dp4a_1row(
+        &self,
+        stream: &Arc<CudaStream>,
+        segs: &[(u64, u64, u64, usize)],
+        x_ptr: u64,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        ensure!((1..=4).contains(&segs.len()));
+        ensure!(
+            k.is_multiple_of(16) && k <= 8192,
+            "linear_int8_dp4a_1row unsupported k={k}"
+        );
+        let mut w_ptrs = [0u64; 4];
+        let mut s_ptrs = [0u64; 4];
+        let mut o_ptrs = [0u64; 4];
+        let mut n_rows = [0i32; 4];
+        let mut total_blocks = 0usize;
+        for (i, &(wp, sp, op, nr)) in segs.iter().enumerate() {
+            w_ptrs[i] = wp;
+            s_ptrs[i] = sp;
+            o_ptrs[i] = op;
+            n_rows[i] = i32::try_from(nr)?;
+            total_blocks += nr.div_ceil(16);
+        }
+        let num_segs = i32::try_from(segs.len())?;
+        let k_i = i32::try_from(k)?;
+        // SAFETY: caller ensures device pointers match `[n_i, k]` INT8 weights, `[n_i]` scales, `[n_i]` BF16 outputs, and `[k]` BF16 input.
+        unsafe {
+            stream
+                .launch_builder(&self.linear_int8_dp4a_1row)
+                .arg(&x_ptr)
+                .arg(&w_ptrs[0])
+                .arg(&s_ptrs[0])
+                .arg(&o_ptrs[0])
+                .arg(&n_rows[0])
+                .arg(&w_ptrs[1])
+                .arg(&s_ptrs[1])
+                .arg(&o_ptrs[1])
+                .arg(&n_rows[1])
+                .arg(&w_ptrs[2])
+                .arg(&s_ptrs[2])
+                .arg(&o_ptrs[2])
+                .arg(&n_rows[2])
+                .arg(&w_ptrs[3])
+                .arg(&s_ptrs[3])
+                .arg(&o_ptrs[3])
+                .arg(&n_rows[3])
+                .arg(&num_segs)
+                .arg(&k_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(total_blocks)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: u32::try_from(k)?,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Fused `m = 1, k = 2048` INT8 `dp4a` target LM head + greedy argmax.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors lm_head_nvfp4_argmax_1row"
+    )]
+    pub fn lm_head_int8_argmax_1row(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<i8>,
+        w_scale: &CudaSlice<f32>,
+        x: &impl DeviceIn<bf16>,
+        partial_vals: &mut CudaSlice<f32>,
+        partial_idxs: &mut CudaSlice<i32>,
+        out_id: &mut impl DeviceOut<u32>,
+        vocab: usize,
+    ) -> anyhow::Result<()> {
+        let tiles = vocab.div_ceil(16);
+        let x = x.view();
+        ensure!(x.len() >= 2048, "lm_head_int8_argmax_1row requires K=2048");
+        ensure!(w.len() >= vocab * 2048 && w_scale.len() >= vocab);
+        ensure!(partial_vals.len() >= tiles && partial_idxs.len() >= tiles);
+        let vocab_i = i32::try_from(vocab)?;
+        // SAFETY: buffer lengths verified above.
+        unsafe {
+            stream
+                .launch_builder(&self.lm_head_int8_argmax_1row)
+                .arg(w)
+                .arg(w_scale)
+                .arg(&x)
+                .arg(&mut *partial_vals)
+                .arg(&mut *partial_idxs)
+                .arg(&vocab_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(tiles)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        self.argmax_partials(stream, partial_vals, partial_idxs, out_id, 1, tiles, tiles)
+    }
+
+    /// Multi-segment (`1..=4`) `m = 1..=32` native INT8 `dp4a` GEMV sharing pre-quantized `x_q`.
+    pub fn linear_int8_dp4a_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        x_q: &CudaSlice<i8>,
+        x_scale: &CudaSlice<f32>,
+        segs: &[(u64, u64, u64, usize)],
+        m: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        ensure!((1..=4).contains(&segs.len()));
+        ensure!(
+            k.is_multiple_of(16),
+            "linear_int8_dp4a_rows requires k % 16 == 0, got {k}"
+        );
+        ensure!(x_q.len() >= m * k && x_scale.len() >= m);
+        let mut w_ptrs = [0u64; 4];
+        let mut s_ptrs = [0u64; 4];
+        let mut o_ptrs = [0u64; 4];
+        let mut n_rows = [0i32; 4];
+        let mut total_blocks = 0usize;
+        for (i, &(wp, sp, op, nr)) in segs.iter().enumerate() {
+            w_ptrs[i] = wp;
+            s_ptrs[i] = sp;
+            o_ptrs[i] = op;
+            n_rows[i] = i32::try_from(nr)?;
+            total_blocks += nr.div_ceil(8);
+        }
+        let num_segs = i32::try_from(segs.len())?;
+        let m_i = i32::try_from(m)?;
+        let k_i = i32::try_from(k)?;
+        // SAFETY: caller ensures device pointers match segment dimensions.
+        unsafe {
+            stream
+                .launch_builder(&self.linear_int8_dp4a_rows)
+                .arg(x_q)
+                .arg(x_scale)
+                .arg(&w_ptrs[0])
+                .arg(&s_ptrs[0])
+                .arg(&o_ptrs[0])
+                .arg(&n_rows[0])
+                .arg(&w_ptrs[1])
+                .arg(&s_ptrs[1])
+                .arg(&o_ptrs[1])
+                .arg(&n_rows[1])
+                .arg(&w_ptrs[2])
+                .arg(&s_ptrs[2])
+                .arg(&o_ptrs[2])
+                .arg(&n_rows[2])
+                .arg(&w_ptrs[3])
+                .arg(&s_ptrs[3])
+                .arg(&o_ptrs[3])
+                .arg(&n_rows[3])
+                .arg(&num_segs)
+                .arg(&m_i)
+                .arg(&k_i)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(total_blocks)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Native INT8 Tensor Core GEMM (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`) for `k % 32 == 0`.
+    #[expect(clippy::too_many_arguments, reason = "GEMM operands and dimensions")]
+    pub fn gemm_int8_tc(
+        &self,
+        stream: &Arc<CudaStream>,
+        x_q: &CudaSlice<i8>,
+        x_scale: &CudaSlice<f32>,
+        w_q: &CudaSlice<i8>,
+        w_scale: &CudaSlice<f32>,
+        out: &mut impl DeviceOut<bf16>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        ensure!(
+            k.is_multiple_of(32),
+            "gemm_int8_tc requires k % 32 == 0, got {k}"
+        );
+        let mut out = out.view_mut();
+        ensure!(
+            x_q.len() >= m * k
+                && x_scale.len() >= m
+                && w_q.len() >= n * k
+                && w_scale.len() >= n
+                && out.len() >= m * n
+        );
+        let m_i = i32::try_from(m)?;
+        let n_i = i32::try_from(n)?;
+        let k_i = i32::try_from(k)?;
+        // SAFETY: buffer sizes verified above.
+        unsafe {
+            stream
+                .launch_builder(&self.gemm_int8_tc_64x128)
+                .arg(x_q)
+                .arg(x_scale)
+                .arg(w_q)
+                .arg(w_scale)
+                .arg(&mut out)
+                .arg(&m_i)
+                .arg(&n_i)
+                .arg(&k_i)
+                .launch(LaunchConfig {
+                    grid_dim: (
+                        u32::try_from(n.div_ceil(128))?,
+                        u32::try_from(m.div_ceil(64))?,
+                        1,
+                    ),
                     block_dim: (BLOCK_256, 1, 1),
                     shared_mem_bytes: 0,
                 })?;

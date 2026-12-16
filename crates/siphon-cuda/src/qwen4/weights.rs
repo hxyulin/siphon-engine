@@ -53,6 +53,35 @@ impl Qwen4Fp8Matrix {
     }
 }
 
+/// Per-row symmetric INT8 quantized copy of a `[rows, k]` matrix (`k % 8 == 0`).
+#[derive(Debug)]
+pub struct Qwen4Int8Matrix {
+    /// Symmetric INT8 weights `[-127, 127]`, `[rows, k]` row-major.
+    pub q: CudaSlice<i8>,
+    /// Per-row F32 dequant scales (`amax / 127`), `[rows]`.
+    pub scale: CudaSlice<f32>,
+    /// Number of output rows.
+    pub rows: usize,
+    /// Input width (multiple of 8).
+    pub k: usize,
+}
+
+impl Qwen4Int8Matrix {
+    /// Quantizes a BF16 `[rows, k]` device matrix to per-row symmetric INT8.
+    pub fn from_bf16(
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+        src: &CudaSlice<bf16>,
+        rows: usize,
+        k: usize,
+    ) -> anyhow::Result<Self> {
+        let mut q = stream.alloc_zeros::<i8>(rows * k)?;
+        let mut scale = stream.alloc_zeros::<f32>(rows)?;
+        ops.quantize_int8_rows(stream, src, &mut q, &mut scale, rows, k)?;
+        Ok(Self { q, scale, rows, k })
+    }
+}
+
 /// Per-row Four-Over-Six NVFP4 quantized copy of a `[rows, k]` matrix (`k % 16 == 0`).
 #[derive(Debug)]
 pub struct Qwen4Nvfp4Matrix {
@@ -124,6 +153,8 @@ pub enum Qwen4DenseMatrix {
     },
     /// Per-row E4M3 FP8 `[rows, k]` + F32 scales `[rows]`.
     Fp8(Qwen4Fp8Matrix),
+    /// Per-row symmetric INT8 `[rows, k]` + F32 scales `[rows]`.
+    Int8(Qwen4Int8Matrix),
     /// Per-row Four-Over-Six NVFP4 `[rows, k]` (opt-in for `lm_head`, boxed to keep enum small).
     Nvfp4(Box<Qwen4Nvfp4Matrix>),
 }
@@ -141,6 +172,7 @@ impl Qwen4DenseMatrix {
         match self {
             Self::Bf16 { rows, .. } => *rows,
             Self::Fp8(m) => m.rows,
+            Self::Int8(m) => m.rows,
             Self::Nvfp4(m) => m.rows,
         }
     }
@@ -151,6 +183,7 @@ impl Qwen4DenseMatrix {
         match self {
             Self::Bf16 { k, .. } => *k,
             Self::Fp8(m) => m.k,
+            Self::Int8(m) => m.k,
             Self::Nvfp4(m) => m.k,
         }
     }
@@ -159,6 +192,12 @@ impl Qwen4DenseMatrix {
     #[must_use]
     pub const fn is_fp8(&self) -> bool {
         matches!(self, Self::Fp8(_))
+    }
+
+    /// Whether this matrix is stored in per-row symmetric INT8.
+    #[must_use]
+    pub const fn is_int8(&self) -> bool {
+        matches!(self, Self::Int8(_))
     }
 
     /// Whether this matrix is stored in per-row Four-Over-Six NVFP4.
@@ -172,7 +211,7 @@ impl Qwen4DenseMatrix {
     pub const fn as_bf16(&self) -> Option<&CudaSlice<bf16>> {
         match self {
             Self::Bf16 { w, .. } => Some(w),
-            Self::Fp8(_) | Self::Nvfp4(_) => None,
+            Self::Fp8(_) | Self::Int8(_) | Self::Nvfp4(_) => None,
         }
     }
 
@@ -194,6 +233,24 @@ impl Qwen4DenseMatrix {
         Ok(())
     }
 
+    /// Quantizes a BF16 matrix in-place to per-row symmetric INT8 and drops the BF16 buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if GPU allocation, quantization, or synchronization fails.
+    pub fn quantize_int8_in_place(
+        &mut self,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+    ) -> anyhow::Result<()> {
+        if let Self::Bf16 { w, rows, k } = self {
+            let int8 = Qwen4Int8Matrix::from_bf16(ops, stream, w, *rows, *k)?;
+            stream.synchronize()?;
+            *self = Self::Int8(int8);
+        }
+        Ok(())
+    }
+
     /// Quantizes a BF16 or FP8 matrix in-place to Four-Over-Six NVFP4 and drops the source buffer.
     ///
     /// # Errors
@@ -207,6 +264,7 @@ impl Qwen4DenseMatrix {
         let nv = match self {
             Self::Bf16 { w, rows, k } => Qwen4Nvfp4Matrix::from_bf16(ops, stream, w, *rows, *k)?,
             Self::Fp8(fp8) => Qwen4Nvfp4Matrix::from_fp8(ops, stream, fp8)?,
+            Self::Int8(_) => anyhow::bail!("cannot re-quantize INT8 dense matrix to NVFP4"),
             Self::Nvfp4(_) => return Ok(()),
         };
         stream.synchronize()?;
@@ -350,6 +408,8 @@ pub enum Qwen4LmHeadPrecision {
     Bf16,
     /// Quantize `lm_head` in-place to per-row E4M3 FP8 (~0.48 GiB VRAM).
     Fp8,
+    /// Quantize `lm_head` in-place to per-row symmetric INT8 (~0.48 GiB VRAM, native `dp4a`).
+    Int8,
     /// Quantize `lm_head` in-place to Four-Over-Six NVFP4 (~0.27 GiB VRAM).
     Nvfp4,
 }
@@ -365,6 +425,9 @@ pub enum Qwen4DensePrecision {
     /// (`ple.{key,value}_proj` and QSA `k_proj`, `v_proj`, `idx_qk_proj`, ~36 MiB extra VRAM)
     /// in BF16.
     Fp8KeepSensitive,
+    /// Quantize all large dense projections to per-row symmetric INT8 (~2.3 GiB VRAM savings,
+    /// native `dp4a` decode + full-rate `mma.m16n8k32.s32.s8.s8.s32` Tensor Core prefill).
+    Int8All,
     /// Tier A (Safe): Quantize large attention & shared-expert dense projections
     /// (`GDN in_proj_qkv/z/out_proj`, `QSA q/k/v/o_proj`, `shared_expert gate/up/down`) to
     /// per-row Four-Over-Six NVFP4 while keeping `HC input_mix_down/up`, `PLE`, and QSA
@@ -2730,6 +2793,12 @@ impl Qwen4Weights {
         self.final_hc.input_mix_down.is_fp8() || self.final_hc.input_mix_down.is_nvfp4()
     }
 
+    /// Whether dense projections have been quantized to per-row symmetric INT8.
+    #[must_use]
+    pub const fn has_int8_dense(&self) -> bool {
+        self.final_hc.input_mix_down.is_int8()
+    }
+
     /// Whether dense attention/shared-expert projections have been quantized to Four-Over-Six NVFP4.
     #[must_use]
     pub fn has_nvfp4_dense(&self) -> bool {
@@ -2870,6 +2939,7 @@ impl Qwen4Weights {
     /// quantization is requested without `ops`, or GPU upload/quantization fails.
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "configures checkpoint, precision, PLE residency, and expert offload mode in one streaming pass"
     )]
     pub fn load_with_offload_mode(
@@ -2922,10 +2992,14 @@ impl Qwen4Weights {
                 Qwen4DensePrecision::Nvfp4All => {
                     Self::quantize_hc_nvfp4(&mut final_hc, ops_ref, stream)?;
                 }
+                Qwen4DensePrecision::Int8All => {
+                    Self::quantize_hc_int8(&mut final_hc, ops_ref, stream)?;
+                }
             }
             match lm_head_precision {
                 Qwen4LmHeadPrecision::Bf16 => {}
                 Qwen4LmHeadPrecision::Fp8 => lm_head.quantize_in_place(ops_ref, stream)?,
+                Qwen4LmHeadPrecision::Int8 => lm_head.quantize_int8_in_place(ops_ref, stream)?,
                 Qwen4LmHeadPrecision::Nvfp4 => lm_head.quantize_nvfp4_in_place(ops_ref, stream)?,
             }
         }
@@ -2974,6 +3048,9 @@ impl Qwen4Weights {
                     Qwen4DensePrecision::Nvfp4All => {
                         Self::quantize_layer_nvfp4(&mut lw, ops_ref, stream, true)?;
                     }
+                    Qwen4DensePrecision::Int8All => {
+                        Self::quantize_layer_int8(&mut lw, ops_ref, stream)?;
+                    }
                 }
             }
             layers.push(lw);
@@ -2996,6 +3073,51 @@ impl Qwen4Weights {
     ) -> anyhow::Result<()> {
         hc.input_mix_down.quantize_in_place(ops, stream)?;
         hc.input_mix_up.quantize_in_place(ops, stream)?;
+        Ok(())
+    }
+
+    fn quantize_hc_int8(
+        hc: &mut HyperConnectionWeights,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+    ) -> anyhow::Result<()> {
+        hc.input_mix_down.quantize_int8_in_place(ops, stream)?;
+        hc.input_mix_up.quantize_int8_in_place(ops, stream)?;
+        Ok(())
+    }
+
+    fn quantize_layer_int8(
+        lw: &mut Qwen4LayerWeights,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+    ) -> anyhow::Result<()> {
+        if let Some(ple) = &mut lw.ple {
+            ple.key_proj.quantize_int8_in_place(ops, stream)?;
+            ple.value_proj.quantize_int8_in_place(ops, stream)?;
+        }
+        Self::quantize_hc_int8(&mut lw.attn_hc, ops, stream)?;
+        Self::quantize_hc_int8(&mut lw.mlp_hc, ops, stream)?;
+        match &mut lw.attn {
+            Qwen4AttnWeights::Linear(gdn) => {
+                gdn.in_proj_qkv.quantize_int8_in_place(ops, stream)?;
+                gdn.in_proj_z.quantize_int8_in_place(ops, stream)?;
+                gdn.out_proj.quantize_int8_in_place(ops, stream)?;
+            }
+            Qwen4AttnWeights::Full(qsa) => {
+                qsa.q_proj.quantize_int8_in_place(ops, stream)?;
+                qsa.k_proj.quantize_int8_in_place(ops, stream)?;
+                qsa.v_proj.quantize_int8_in_place(ops, stream)?;
+                qsa.o_proj.quantize_int8_in_place(ops, stream)?;
+                qsa.idx_qk_proj.quantize_int8_in_place(ops, stream)?;
+            }
+        }
+        lw.moe
+            .shared_gate_proj
+            .quantize_int8_in_place(ops, stream)?;
+        lw.moe.shared_up_proj.quantize_int8_in_place(ops, stream)?;
+        lw.moe
+            .shared_down_proj
+            .quantize_int8_in_place(ops, stream)?;
         Ok(())
     }
 
@@ -3164,6 +3286,38 @@ impl Qwen4Weights {
     ) -> anyhow::Result<()> {
         if let Some(mtp) = &mut self.mtp {
             Self::quantize_mtp_fp8(mtp, ops, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Quantizes only the bundled MTP drafter dense projections to per-row symmetric INT8.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if GPU allocation or INT8 quantization fails.
+    pub fn quantize_mtp_int8_decode(
+        &mut self,
+        ops: &Qwen4Ops,
+        stream: &Arc<CudaStream>,
+    ) -> anyhow::Result<()> {
+        if let Some(mtp) = &mut self.mtp {
+            mtp.fc_embedding.quantize_int8_in_place(ops, stream)?;
+            mtp.fc_hidden.quantize_int8_in_place(ops, stream)?;
+            Self::quantize_hc_int8(&mut mtp.attn_hc, ops, stream)?;
+            Self::quantize_hc_int8(&mut mtp.mlp_hc, ops, stream)?;
+            Self::quantize_hc_int8(&mut mtp.final_hc, ops, stream)?;
+            mtp.attn.q_proj.quantize_int8_in_place(ops, stream)?;
+            mtp.attn.k_proj.quantize_int8_in_place(ops, stream)?;
+            mtp.attn.v_proj.quantize_int8_in_place(ops, stream)?;
+            mtp.attn.o_proj.quantize_int8_in_place(ops, stream)?;
+            mtp.attn.idx_qk_proj.quantize_int8_in_place(ops, stream)?;
+            mtp.moe
+                .shared_gate_proj
+                .quantize_int8_in_place(ops, stream)?;
+            mtp.moe.shared_up_proj.quantize_int8_in_place(ops, stream)?;
+            mtp.moe
+                .shared_down_proj
+                .quantize_int8_in_place(ops, stream)?;
         }
         Ok(())
     }
