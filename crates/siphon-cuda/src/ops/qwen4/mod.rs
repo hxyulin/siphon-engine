@@ -301,8 +301,14 @@ pub struct Qwen4Ops {
     mtp_fuse_add: CudaFunction,
     hc_silu_div: CudaFunction,
     hc_silu_div_fp8_sm89: CudaFunction,
+    hc_silu_div_mxfp8: CudaFunction,
     hc_up_mix_prefill_fp8: CudaFunction,
+    hc_up_mix_from_hyper_prefill_mxfp8: CudaFunction,
     hc_down_fp8_rows: CudaFunction,
+    hc_down_splitk_fp8_mma_reg: CudaFunction,
+    hc_down_splitk_fp8_mma_reg16: CudaFunction,
+    hc_up_mix_fp8_mma_reg: CudaFunction,
+    hc_up_mix_fp8_mma_reg16: CudaFunction,
     hc_down_splitk_nvfp4_rows: CudaFunction,
     hc_down_splitk_nvfp4_rows16: CudaFunction,
     hc_up_mix_nvfp4_rows: CudaFunction,
@@ -386,6 +392,7 @@ pub struct Qwen4Ops {
     moe_router: CudaFunction,
     moe_router_256: CudaFunction,
     moe_router_gemv_top8_bf16: CudaFunction,
+    moe_router_gemv_top8_bf16_1row_fast: CudaFunction,
     small_bf16_k2048_n1_batch: CudaFunction,
     shared_gate_up_swiglu_fp8_rows: CudaFunction,
     shared_gate_up_swiglu_fp8_rows16: CudaFunction,
@@ -604,8 +611,14 @@ impl Qwen4Ops {
             mtp_fuse_add: get("qwen4_mtp_fuse_add")?,
             hc_silu_div: get("qwen4_hc_silu_div")?,
             hc_silu_div_fp8_sm89: get("qwen4_hc_silu_div_fp8_sm89")?,
+            hc_silu_div_mxfp8: get("qwen4_hc_silu_div_mxfp8")?,
             hc_up_mix_prefill_fp8: get("qwen4_hc_up_mix_prefill_fp8")?,
+            hc_up_mix_from_hyper_prefill_mxfp8: get("qwen4_hc_up_mix_from_hyper_prefill_mxfp8")?,
             hc_down_fp8_rows: get("qwen4_hc_down_fp8_rows")?,
+            hc_down_splitk_fp8_mma_reg: get("qwen4_hc_down_splitk_fp8_mma_reg")?,
+            hc_down_splitk_fp8_mma_reg16: get("qwen4_hc_down_splitk_fp8_mma_reg16")?,
+            hc_up_mix_fp8_mma_reg: get("qwen4_hc_up_mix_fp8_mma_reg")?,
+            hc_up_mix_fp8_mma_reg16: get("qwen4_hc_up_mix_fp8_mma_reg16")?,
             hc_down_splitk_nvfp4_rows: get("qwen4_hc_down_splitk_nvfp4_rows")?,
             hc_down_splitk_nvfp4_rows16: get("qwen4_hc_down_splitk_nvfp4_rows16")?,
             hc_up_mix_nvfp4_rows: get("qwen4_hc_up_mix_nvfp4_rows")?,
@@ -714,6 +727,7 @@ impl Qwen4Ops {
             moe_router: get("qwen4_moe_router")?,
             moe_router_256: get("qwen4_moe_router_256")?,
             moe_router_gemv_top8_bf16: get("qwen4_moe_router_gemv_top8_bf16")?,
+            moe_router_gemv_top8_bf16_1row_fast: get("qwen4_moe_router_gemv_top8_bf16_1row_fast")?,
             small_bf16_k2048_n1_batch: get("qwen4_small_bf16_k2048_n1_batch")?,
             shared_gate_up_swiglu_fp8_rows: get("qwen4_shared_gate_up_swiglu_fp8_rows")?,
             shared_gate_up_swiglu_fp8_rows16: get("qwen4_shared_gate_up_swiglu_fp8_rows16")?,
@@ -1116,6 +1130,122 @@ impl Qwen4Ops {
         Ok(())
     }
 
+    /// Fused Blackwell (`sm_120a`) prefill MXFP8 HC `silu_div` + `input_mix_up` +
+    /// `hc_mix_from_hyper` / `hc_mix`: eliminates 100% of `hc_up [rows, 8192]` DRAM write/read
+    /// traffic and eliminates the separate `hc_mix_from_hyper` launch using native `mxf8f6f4` MMA.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shapes are invalid or the CUDA launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fuses hc_silu_div + MXFP8 quant + input_mix_up + hc_mix_from_hyper into two launches"
+    )]
+    pub fn hc_up_mix_prefill_mxfp8(
+        &self,
+        stream: &Arc<CudaStream>,
+        down: &impl DeviceIn<bf16>,
+        inj_logits: Option<&CudaSlice<bf16>>,
+        x_q: &mut impl DeviceOut<u8>,
+        x_s_bytes: &mut impl DeviceOut<u8>,
+        inj_w: Option<&mut CudaSlice<f32>>,
+        up_q: &impl DeviceIn<u8>,
+        up_s: &impl DeviceIn<f32>,
+        hyper_or_hn: &impl DeviceIn<bf16>,
+        norm_w: Option<&CudaSlice<bf16>>,
+        inv_rms: Option<&CudaSlice<f32>>,
+        mixed: &mut impl DeviceOut<bf16>,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        const LR: usize = 256;
+        const HIDDEN: usize = 2048;
+        const HC_COUNT: usize = 4;
+        const HC_H: usize = HC_COUNT * HIDDEN;
+        ensure!(rows > 0, "hc_up_mix_prefill_mxfp8 requires rows > 0");
+        let down = down.view();
+        let mut x_q = x_q.view_mut();
+        let mut x_s = x_s_bytes.view_mut();
+        let up_q = up_q.view();
+        let up_s = up_s.view();
+        let hyper_or_hn = hyper_or_hn.view();
+        let mut mixed = mixed.view_mut();
+        ensure!(down.len() >= rows * LR);
+        ensure!(x_q.len() >= rows * LR);
+        ensure!(x_s.len() >= rows * (LR / 32));
+        ensure!(up_q.len() >= HC_H * LR);
+        ensure!(up_s.len() >= HC_H);
+        ensure!(hyper_or_hn.len() >= rows * HC_H);
+        ensure!(mixed.len() >= rows * HIDDEN);
+
+        let (weight_len, use_inv_rms) = match (norm_w, inv_rms) {
+            (Some(nw), Some(ir)) => {
+                ensure!(!nw.is_empty());
+                ensure!(ir.len() >= rows * HC_COUNT);
+                (i32::try_from(nw.len())?, true)
+            }
+            _ => (1i32, false),
+        };
+        let rows_i = i32::try_from(rows)?;
+        let null_ptr: u64 = 0;
+
+        let q_cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: validated buffer sizes; null pointers are guarded in CUDA.
+        unsafe {
+            let mut b = stream.launch_builder(&self.hc_silu_div_mxfp8);
+            b.arg(&down);
+            match inj_logits {
+                Some(il) => {
+                    b.arg(il);
+                }
+                None => {
+                    b.arg(&null_ptr);
+                }
+            }
+            b.arg(&mut x_q).arg(&mut x_s);
+            match (inj_logits, inj_w) {
+                (Some(_), Some(iw)) => {
+                    b.arg(iw);
+                }
+                _ => {
+                    b.arg(&null_ptr);
+                }
+            }
+            b.arg(&rows_i).launch(q_cfg)?;
+        }
+
+        let up_cfg = LaunchConfig {
+            grid_dim: (u32::try_from(rows.div_ceil(64))?, 32, 1),
+            block_dim: (BLOCK_256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let quant_vals = x_q.as_view();
+        let quant_scales = x_s.as_view();
+        // SAFETY: `x_q` and `x_s` are written on the same stream by `hc_silu_div_mxfp8` above.
+        unsafe {
+            let mut b = stream.launch_builder(&self.hc_up_mix_from_hyper_prefill_mxfp8);
+            b.arg(&quant_vals)
+                .arg(&quant_scales)
+                .arg(&up_q)
+                .arg(&up_s)
+                .arg(&hyper_or_hn);
+            if use_inv_rms {
+                b.arg(norm_w.expect("checked"))
+                    .arg(inv_rms.expect("checked"));
+            } else {
+                b.arg(&null_ptr).arg(&null_ptr);
+            }
+            b.arg(&mut mixed)
+                .arg(&rows_i)
+                .arg(&weight_len)
+                .launch(up_cfg)?;
+        }
+        Ok(())
+    }
+
     /// Fused HC down projection (FP8 `[lr, hc_h]`) + optional BF16 `block_inject`
     /// (`[hc_count, hc_h]`) + `hc_silu_div` for small batches (`rows` in `1..=8`).
     ///
@@ -1261,20 +1391,22 @@ impl Qwen4Ops {
 
         let rows_i = i32::try_from(rows)?;
         let stride_i = i32::try_from(stride)?;
-        let (down_fn, down_tiles, row_tiles) = if rows == 1 {
-            (&self.laminar.qwen4_hc_down_splitk_fp8_rows_t8, 32u32, 1u32)
-        } else if rows <= 8 {
-            (&self.laminar.qwen4_hc_down_splitk_fp8_rows, 16u32, 1u32)
+        let (down_fn, up_fn, row_tiles) = if rows <= 8 {
+            (
+                &self.hc_down_splitk_fp8_mma_reg,
+                &self.hc_up_mix_fp8_mma_reg,
+                1u32,
+            )
         } else {
             (
-                &self.laminar.qwen4_hc_down_splitk_fp8_rows16,
-                16u32,
+                &self.hc_down_splitk_fp8_mma_reg16,
+                &self.hc_up_mix_fp8_mma_reg16,
                 u32::try_from(rows.div_ceil(16))?,
             )
         };
         let down_cfg = LaunchConfig {
-            grid_dim: (down_tiles + u32::from(has_inj), SPLITS as u32, row_tiles),
-            block_dim: (128, 1, 1),
+            grid_dim: (16u32 + u32::from(has_inj), SPLITS as u32, row_tiles),
+            block_dim: (BLOCK_256, 1, 1),
             shared_mem_bytes: 0,
         };
         let mut down_args = KernelArgs::default();
@@ -1316,20 +1448,8 @@ impl Qwen4Ops {
             0u64
         };
 
-        if rows > 8 {
-            return self.laminar.launch_qwen4_hc_up_mix_fp8_rows16(
-                stream,
-                ((HIDDEN / 16) as u32, row_tiles, 1),
-                &up_q,
-                &up_s,
-                pre_down_buf,
-                &hn,
-                &mut mixed,
-                rows_i,
-            );
-        }
         let up_cfg = LaunchConfig {
-            grid_dim: ((HIDDEN / 16) as u32, 1, 1),
+            grid_dim: ((HIDDEN / 16) as u32, row_tiles, 1),
             block_dim: (BLOCK_128, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -1347,7 +1467,7 @@ impl Qwen4Ops {
             .i32(stride_i);
         // SAFETY: buffer shapes validated above; only read-only weights/scales are preloaded before `pdl_wait()`.
         unsafe {
-            up_args.launch_pdl(stream, &self.laminar.qwen4_hc_up_mix_fp8_rows, up_cfg)?;
+            up_args.launch_pdl(stream, up_fn, up_cfg)?;
         }
         Ok(())
     }
@@ -7232,24 +7352,36 @@ impl Qwen4Ops {
             "moe_router_gemv_top8_bf16 requires 1..=16 top_k"
         );
         if rows == 1 {
-            ensure!(router_w.view().len() >= 256 * 2048 && shared_gate_w.view().len() >= 2048);
-            ensure!(x.view().len() >= rows * 2048 && router_logits.view_mut().len() >= rows * 256);
-            ensure!(shared_gate_out.view_mut().len() >= rows && !done_counter.is_empty());
-            ensure!(topk_ids.len() >= rows * top_k && topk_weights.len() >= rows * top_k);
-            return self.laminar.launch_qwen4_moe_router_gemv_top8_bf16_1row(
-                stream,
-                laminar_bindings::Qwen4LaminarKernels::qwen4_moe_router_gemv_top8_bf16_1row_default_grid(),
-                router_w,
-                shared_gate_w,
-                x,
-                router_logits,
-                shared_gate_out,
-                topk_ids,
-                topk_weights,
-                done_counter,
-                i32::try_from(top_k)?,
-                i32::from(norm_topk),
-            );
+            let router_w = router_w.view();
+            let shared_gate_w = shared_gate_w.view();
+            let x = x.view();
+            let mut router_logits = router_logits.view_mut();
+            let mut shared_gate_out = shared_gate_out.view_mut();
+            ensure!(router_w.len() >= 256 * 2048 && shared_gate_w.len() >= 2048);
+            ensure!(x.len() >= 2048 && router_logits.len() >= 256);
+            ensure!(!shared_gate_out.is_empty() && !done_counter.is_empty());
+            ensure!(topk_ids.len() >= top_k && topk_weights.len() >= top_k);
+            let cfg = LaunchConfig {
+                grid_dim: (33, 1, 1),
+                block_dim: (BLOCK_256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args = KernelArgs::default();
+            args.ptr(&router_w, stream)
+                .ptr(&shared_gate_w, stream)
+                .ptr(&x, stream)
+                .ptr_mut(&mut router_logits, stream)
+                .ptr_mut(&mut shared_gate_out, stream)
+                .ptr_mut(topk_ids, stream)
+                .ptr_mut(topk_weights, stream)
+                .ptr_mut(done_counter, stream)
+                .i32(i32::try_from(top_k)?)
+                .i32(i32::from(norm_topk));
+            // SAFETY: buffer shapes validated above; only read-only weights are preloaded before `pdl_wait()`.
+            unsafe {
+                args.launch_pdl(stream, &self.moe_router_gemv_top8_bf16_1row_fast, cfg)?;
+            }
+            return Ok(());
         }
         let router_w = router_w.view();
         let shared_gate_w = shared_gate_w.view();
@@ -7368,18 +7500,11 @@ impl Qwen4Ops {
             "linear_fp8_warp_rows requires 1..=128 rows and 1..=4 segments"
         );
         let (func, block_dim, tile_rows, row_tiles) = match (k, rows) {
-            (512, 1..=8) if cfg!(sm89) => (&self.linear_fp8_k512_warp_rows, 64u32, 8usize, 1u32),
-            (512, 9..=128) if cfg!(sm89) => (
-                &self.linear_fp8_k512_warp_rows16,
-                BLOCK_128,
-                8usize,
-                u32::try_from(rows.div_ceil(16))?,
-            ),
-            (512, 1) => (&self.linear_fp8_k512_warp_rows, 64u32, 8usize, 1u32),
-            (512, 2..=8) => (&self.linear_fp8_k512_warp_rows_b8, 64u32, 16usize, 1u32),
+            (512, 1) => (&self.linear_fp8_k512_warp_rows, BLOCK_256, 16usize, 1u32),
+            (512, 2..=8) => (&self.linear_fp8_k512_warp_rows_b8, BLOCK_256, 16usize, 1u32),
             (512, 9..=128) => (
                 &self.linear_fp8_k512_warp_rows16,
-                BLOCK_128,
+                BLOCK_256,
                 16usize,
                 u32::try_from(rows.div_ceil(16))?,
             ),

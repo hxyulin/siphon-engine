@@ -10846,6 +10846,61 @@ impl Qwen4Model {
             );
         }
 
+        // Fast fused Blackwell (`sm_120a`) prefill MXFP8 HC path: combines `hc_silu_div + MXFP8
+        // quant + input_mix_up (mxf8f6f4) + hc_mix_from_hyper / hc_mix`, eliminating 100% of
+        // `hc_up [rows, 8192]` global write/read traffic and the separate `hc_mix_from_hyper` kernel.
+        if !cfg!(sm89)
+            && !did_silu_div
+            && rows > 64
+            && h == 2048
+            && cfg.hc_count == 4
+            && lr == 256
+            && let Qwen4DenseMatrix::Fp8(up_fp8) = &hc.input_mix_up
+        {
+            let mut slots = fp8_scratch.split_slots_mut(rows, lr, 1)?;
+            let (mut x_q, mut x_s) = slots.remove(0);
+            let down_in = scratch.hc_down.slice(..rows * lr);
+            let mut mixed = scratch.mixed.slice_mut(..rows * h);
+            let (inj_logits, inj_w) = if hc.block_inject.is_some() {
+                (Some(&scratch.hc_inj_logits), Some(&mut scratch.hc_inj_w))
+            } else {
+                (None, None)
+            };
+            if inv_rms_ready {
+                let hyper_in = scratch.hyper.slice(..rows * hc_h);
+                return ops.hc_up_mix_prefill_mxfp8(
+                    stream,
+                    &down_in,
+                    inj_logits,
+                    &mut x_q,
+                    &mut x_s,
+                    inj_w,
+                    &up_fp8.q,
+                    &up_fp8.scale,
+                    &hyper_in,
+                    Some(&hc.hc_norm),
+                    Some(&scratch.hc_inv_rms),
+                    &mut mixed,
+                    rows,
+                );
+            }
+            return ops.hc_up_mix_prefill_mxfp8(
+                stream,
+                &down_in,
+                inj_logits,
+                &mut x_q,
+                &mut x_s,
+                inj_w,
+                &up_fp8.q,
+                &up_fp8.scale,
+                &hn,
+                None,
+                None,
+                &mut mixed,
+                rows,
+            );
+        }
+
         if !did_silu_div {
             if hc.block_inject.is_some() {
                 ops.hc_silu_div(
