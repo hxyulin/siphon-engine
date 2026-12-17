@@ -518,6 +518,7 @@ __device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4], uint3
 // 128-element K stage (4x m16n8k32 MMAs) to accumulate in F16 at Ada's full 660 TF/s rate with
 // a single F16->F32 promotion per stage and zero in-loop rescaling instructions.
 constexpr float kSm89DenseMax = 1.125f;
+#endif
 
 __device__ __forceinline__ void mma_fp8_f16_init(uint32_t& h0, uint32_t& h1,
                                                  const uint32_t (&a)[4], uint32_t b0,
@@ -530,7 +531,182 @@ __device__ __forceinline__ void mma_fp8_f16_acc(uint32_t& h0, uint32_t& h1,
                                                 uint32_t b1) {
     siphon_quant::mma_fp8_m16n8k32_f16_acc(h0, h1, a, b0, b1);
 }
-#endif
+
+// 2D L2-aware CTA swizzle: groups `kGroupM` consecutive M-tiles across N so concurrent SMs
+// form a compact square-ish working set and reuse A tiles in L2 across waves.
+__device__ __forceinline__ void swizzle_tile_2d(int local_tile, int tiles_m, int tiles_n,
+                                                int& out_m_tile, int& out_n_tile) {
+    constexpr int kGroupM = 8;
+    const int tiles_per_group = kGroupM * tiles_n;
+    const int group_id = local_tile / tiles_per_group;
+    const int first_m = group_id * kGroupM;
+    const int group_m = min(kGroupM, tiles_m - first_m);
+    const int in_group = local_tile - group_id * tiles_per_group;
+    out_m_tile = first_m + (in_group % group_m);
+    out_n_tile = in_group / group_m;
+}
+
+// Warp-local SMEM-staged coalesced 128-bit (`uint4`) BF16 epilogue (0 bank conflicts, 0 cross-warp
+// barriers, 64B/96B/128B full-sector row stores eliminating L2 RMW promotion misses).
+// Requires `epi_w` to hold `8 * kWarpCols` BF16 elements (`kWarpCols == 32, 48, or 64`).
+template <int kMi, int kNi, int kWarpRows, int kWarpCols, bool kBlockScaleB, bool kHasRowScale>
+__device__ __forceinline__ void store_bf16_coalesced(
+    __nv_bfloat16* __restrict__ out, const void* __restrict__ w_scale,
+    const float* __restrict__ x_scale_f32, const float (&res)[kMi][kNi][4],
+    __nv_bfloat16* __restrict__ epi_w, int m, int n, int m0, int n0, int wm, int wn, int lane) {
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int warp_col0 = n0 + wn * kWarpCols;
+    if constexpr (kWarpCols == 16 || kWarpCols == 32 || kWarpCols == 48 || kWarpCols == 64) {
+        if ((n & 7) == 0 && warp_col0 + kWarpCols <= n) {
+            const uint4* const epi_u4 = reinterpret_cast<const uint4*>(epi_w);
+            // Preload `w_scale` once across all (mi, h) iterations when register budget allows
+            // (`kNi <= 4`), cutting epilogue L1TEX global loads 4x and hiding load latency.
+            constexpr bool kCacheWScale = !kBlockScaleB && (kNi <= 4);
+            float2 ws_cache[kCacheWScale ? kNi : 1];
+            if constexpr (kCacheWScale) {
+                const auto* const w_scale_f32 = static_cast<const float*>(w_scale);
+#pragma unroll
+                for (int ni = 0; ni < kNi; ++ni) {
+                    ws_cache[ni] = *reinterpret_cast<const float2*>(
+                        w_scale_f32 + warp_col0 + ni * 8 + 2 * t);
+                }
+            }
+#pragma unroll
+            for (int mi = 0; mi < kMi; ++mi) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int row_base = m0 + wm * kWarpRows + mi * 16 + 8 * h;
+                    if (row_base >= m) {
+                        continue;
+                    }
+                    const float rscale =
+                        (kHasRowScale && row_base + g < m) ? x_scale_f32[row_base + g] : 1.f;
+#pragma unroll
+                    for (int ni = 0; ni < kNi; ++ni) {
+                        float s0 = 1.f;
+                        float s1 = 1.f;
+                        if constexpr (kCacheWScale) {
+                            s0 = ws_cache[ni].x;
+                            s1 = ws_cache[ni].y;
+                        } else if constexpr (!kBlockScaleB) {
+                            const float2 s2 = *reinterpret_cast<const float2*>(
+                                static_cast<const float*>(w_scale) + warp_col0 + ni * 8 + 2 * t);
+                            s0 = s2.x;
+                            s1 = s2.y;
+                        }
+                        const float v0 = kHasRowScale ? ((res[mi][ni][2 * h] * rscale) * s0)
+                                                      : (res[mi][ni][2 * h] * s0);
+                        const float v1 = kHasRowScale ? ((res[mi][ni][2 * h + 1] * rscale) * s1)
+                                                      : (res[mi][ni][2 * h + 1] * s1);
+                        const int c_swiz = (kWarpCols == 64)
+                                               ? (ni ^ g)
+                                               : ((kWarpCols == 48 || kWarpCols == 16)
+                                                      ? (ni ^ ((g >> 2) & 1))
+                                                      : (ni ^ (g >> 1)));
+                        *reinterpret_cast<__nv_bfloat162*>(epi_w + g * kWarpCols + c_swiz * 8 +
+                                                           2 * t) =
+                            __floats2bfloat162_rn(v0, v1);
+                    }
+                    __syncwarp();
+                    if constexpr (kWarpCols == 64) {
+                        const int er = lane >> 3;  // 0..3
+                        const int ec = lane & 7;   // 0..7 (8 x 16B = 128B cache line/row)
+#pragma unroll
+                        for (int rb = 0; rb < 2; ++rb) {
+                            const int lr = rb * 4 + er;
+                            const int gr = row_base + lr;
+                            if (gr < m) {
+                                *reinterpret_cast<uint4*>(out + size_t(gr) * n + warp_col0 +
+                                                          ec * 8) = epi_u4[lr * 8 + (ec ^ lr)];
+                            }
+                        }
+                    } else if constexpr (kWarpCols == 48) {
+                        if (lane < 24) {
+                            const int er = lane / 6;  // 0..3
+                            const int ec = lane % 6;  // 0..5 (6 x 16B = 96B = three 32B sectors)
+#pragma unroll
+                            for (int rb = 0; rb < 2; ++rb) {
+                                const int lr = rb * 4 + er;
+                                const int gr = row_base + lr;
+                                if (gr < m) {
+                                    *reinterpret_cast<uint4*>(out + size_t(gr) * n + warp_col0 +
+                                                              ec * 8) = epi_u4[lr * 6 + (ec ^ rb)];
+                                }
+                            }
+                        }
+                    } else if constexpr (kWarpCols == 16) {
+                        if (lane < 16) {
+                            const int lr = lane >> 1;  // 0..7
+                            const int ec = lane & 1;   // 0..1 (2 x 16B = 32B = one 32B sector)
+                            const int gr = row_base + lr;
+                            if (gr < m) {
+                                *reinterpret_cast<uint4*>(out + size_t(gr) * n + warp_col0 +
+                                                          ec * 8) =
+                                    epi_u4[lr * 2 + (ec ^ (lr >> 2))];
+                            }
+                        }
+                    } else {
+                        const int lr = lane >> 2;  // 0..7
+                        const int ec = lane & 3;   // 0..3 (4 x 16B = 64B = two 32B sectors/row)
+                        const int gr = row_base + lr;
+                        if (gr < m) {
+                            *reinterpret_cast<uint4*>(out + size_t(gr) * n + warp_col0 + ec * 8) =
+                                epi_u4[lr * 4 + (ec ^ (lr >> 1))];
+                        }
+                    }
+                    __syncwarp();
+                }
+            }
+            return;
+        }
+    }
+    // Ragged tail or narrow-warp fallback.
+#pragma unroll
+    for (int ni = 0; ni < kNi; ++ni) {
+        const int col = warp_col0 + ni * 8 + 2 * t;
+        if (col >= n) {
+            continue;
+        }
+        const bool second = col + 1 < n;
+        float s0 = 1.f;
+        float s1 = 1.f;
+        if constexpr (!kBlockScaleB) {
+            const auto* w_scale_f32 = static_cast<const float*>(w_scale);
+            if (second) {
+                const float2 s2 = *reinterpret_cast<const float2*>(w_scale_f32 + col);
+                s0 = s2.x;
+                s1 = s2.y;
+            } else {
+                s0 = w_scale_f32[col];
+                s1 = 0.f;
+            }
+        }
+#pragma unroll
+        for (int mi = 0; mi < kMi; ++mi)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = m0 + wm * kWarpRows + mi * 16 + g + 8 * h;
+                if (row >= m) {
+                    continue;
+                }
+                __nv_bfloat16* dst_row = out + size_t(row) * n + col;
+                const float rscale = kHasRowScale ? x_scale_f32[row] : 1.f;
+                const float v0 =
+                    kHasRowScale ? ((res[mi][ni][2 * h] * rscale) * s0) : (res[mi][ni][2 * h] * s0);
+                const float v1 = kHasRowScale ? ((res[mi][ni][2 * h + 1] * rscale) * s1)
+                                              : (res[mi][ni][2 * h + 1] * s1);
+                if (second && n % 2 == 0) {
+                    *reinterpret_cast<__nv_bfloat162*>(dst_row) = __floats2bfloat162_rn(v0, v1);
+                } else {
+                    dst_row[0] = __float2bfloat16_rn(v0);
+                    if (second) {
+                        dst_row[1] = __float2bfloat16_rn(v1);
+                    }
+                }
+            }
+    }
+}
 
 // Byte offset of 16-byte chunk `chunk` of row `row` in a [rows, 128] byte tile.
 __device__ __forceinline__ int offset(int row, int chunk) {
@@ -571,9 +747,12 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
     constexpr int kScaleB = kBlockScaleB ? kBn * 4 : 0;
     constexpr int kScaleSlotBytes = kScaleA + kScaleB;
     constexpr int kBarsOffset = kStages * kStageBytes + kScaleSlots * kScaleSlotBytes;
+    constexpr int kEpiWarpBytes = 8 * kWarpCols * 2;
+    constexpr int kEpiOffset = kBarsOffset + 128;
     static_assert(kStageBytes % 128 == 0 && kScaleSlotBytes % 128 == 0,
                   "128B alignment for TMA destinations and mbarriers");
-    static_assert(kBarsOffset + 128 <= 101376, "TMA WS shared memory fits 1 CTA/SM");
+    static_assert(kEpiOffset + kConsWarps * kEpiWarpBytes <= 101376,
+                  "TMA WS + coalesced epilogue shared memory fits 1 CTA/SM");
     static_assert(kBm % 32 == 0 && kBn % 32 == 0, "producer warp covers scales evenly");
 
     const Batch& b = tb.b;
@@ -599,9 +778,12 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
             ++s;
         }
         const int local_tile = tile_id - tile_begin;
+        const int tiles_n = (b.p[s].n + kBn - 1) / kBn;
+        int mt, nt;
+        swizzle_tile_2d(local_tile, tiles_m, tiles_n, mt, nt);
         out_s = s;
-        out_m0 = (local_tile % tiles_m) * kBm;
-        out_n0 = (local_tile / tiles_m) * kBn;
+        out_m0 = mt * kBm;
+        out_n0 = nt * kBn;
     };
 
     const int tid = int(threadIdx.x);
@@ -622,7 +804,7 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
     __syncthreads();
 
     if (warp == kConsWarps) {
-        // Dedicated TMA + scale producer warp, streaming continuously across tile boundaries.
+        // Dedicated TMA + MXFP8 scale producer warp, streaming across tiles.
         if (b.pdl) {
             pdl_wait();
         }
@@ -663,7 +845,9 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
             const auto* ws = kBlockScaleB ? static_cast<const uint8_t*>(p.w_scale) : nullptr;
 
             for (int it = k_it0; it < k_it1; ++it) {
-                // Even k64 stage + 4B block scales for this k128 iter.
+                // Even k64 stage + 4B block scales for this k128 iter. Arrive `fbar0` as soon as
+                // cp.async scales complete (BEFORE waiting on `empty_bar[st1]`) so consumers wake
+                // up immediately when `st0`'s TMA lands without stalling behind `st1`.
                 if (gstep >= kStages) {
                     mbar_wait(smem_addr(&empty_bar[st]), empty_phase);
                 }
@@ -693,6 +877,11 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
                     }
                 }
                 cp_async_commit();
+                cp_async_wait<0>();
+                __syncwarp();
+                if (lane == 0) {
+                    mbar_arrive(fbar0);
+                }
                 if (++st == kStages) {
                     st = 0;
                     if (gstep >= kStages) {
@@ -702,7 +891,8 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
                 ++gstep;
                 sslot = (sslot + 1) & (kScaleSlots - 1);
 
-                // Launch odd k64 TMA BEFORE waiting on scales so odd TMA overlaps scale latency!
+                // Odd k64 TMA: scales for this k128 iter are already in SMEM, so arrive `fbar1`
+                // immediately upon TMA issue.
                 if (gstep >= kStages) {
                     mbar_wait(smem_addr(&empty_bar[st]), empty_phase);
                 }
@@ -713,11 +903,6 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
                                 fbar1);
                     tma_load_2d(smem0 + st * kStageBytes + kStageA, &tb.tmap_w[s],
                                 (2 * it + 1) * kTmaBk, n0, fbar1);
-                }
-                cp_async_wait<0>();
-                __syncwarp();
-                if (lane == 0) {
-                    mbar_arrive(fbar0);
                     mbar_arrive(fbar1);
                 }
                 if (++st == kStages) {
@@ -739,7 +924,6 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
     const int b_row = wn * kWarpCols + lane % 8 + lane / 16 * 8;
     const int scale_row = wm * kWarpRows + lane / 4 + 8 * (lane % 2);
     const int g = lane / 4;
-    const int t = lane % 4;
 
     int st = 0;
     uint32_t full_phase = 0u;
@@ -776,7 +960,7 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
                                                  const uint32_t (&sa)[kMi],
                                                  const uint32_t (&sb)[kNi <= 4 ? kNi : 1]) {
             const uint32_t base = smem0 + stage * kStageBytes;
-            if constexpr (kNi <= 6 && !(kNi == 6 && kBlockScaleB)) {
+            if constexpr (kNi <= 4) {
                 (void)cur_sslot;
                 uint32_t af[2][kMi][4];
                 uint32_t bf[2][kNi][2];
@@ -823,61 +1007,16 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
                                                sa[mi], sb_val);
                     }
                 }
-            } else if constexpr (kNi == 6 && kBlockScaleB) {
-                // Zero-spill path for MXFP8 128x192 (416 threads, 128 regs/thread):
-                // double-buffer 2 B fragments (8 regs) across nj = 0,2,4 and read MXFP8 B scales
-                // from smem per pair so total registers stay <= 128 with 0 spills!
-                (void)sb;
-                const uint32_t* const b_sc = reinterpret_cast<const uint32_t*>(
-                    smem + kStages * kStageBytes + cur_sslot * kScaleSlotBytes + kScaleA);
-                auto run_sub = [&]<int kByte>(int sub) {
-                    uint32_t af[kMi][4];
-#pragma unroll
-                    for (int mi = 0; mi < kMi; ++mi) {
-                        ldmatrix_x4(af[mi], base + offset64(a_row + mi * 16, 2 * sub + lane / 16));
-                    }
-                    uint32_t bf[2][2][2];
-                    auto load_b_pair = [&](int buf, int nj) {
-                        uint32_t r[4];
-                        ldmatrix_x4(
-                            r, base + kStageA + offset64(b_row + nj * 8, 2 * sub + lane / 8 % 2));
-                        bf[buf][0][0] = r[0];
-                        bf[buf][0][1] = r[1];
-                        bf[buf][1][0] = r[2];
-                        bf[buf][1][1] = r[3];
-                    };
-                    load_b_pair(0, 0);
-#pragma unroll
-                    for (int nj = 0; nj < kNi; nj += 2) {
-                        const int cur = (nj >> 1) & 1;
-                        const int nxt = cur ^ 1;
-                        if (nj + 2 < kNi) {
-                            load_b_pair(nxt, nj + 2);
-                        }
-                        const int lc0 = wn * kWarpCols + nj * 8 + g;
-                        const int lc1 = lc0 + 8;
-                        const uint32_t sb0 = n0 + lc0 < n ? b_sc[lc0] : 0x7f7f7f7fu;
-                        const uint32_t sb1 = n0 + lc1 < n ? b_sc[lc1] : 0x7f7f7f7fu;
-#pragma unroll
-                        for (int mi = 0; mi < kMi; ++mi) {
-                            mma<kByte, true>(acc[mi][nj], af[mi], bf[cur][0][0], bf[cur][0][1],
-                                             sa[mi], sb0);
-                            mma<kByte, true>(acc[mi][nj + 1], af[mi], bf[cur][1][0], bf[cur][1][1],
-                                             sa[mi], sb1);
-                        }
-                    }
-                };
-                run_sub.template operator()<kB0>(0);
-                run_sub.template operator()<kB1>(1);
             } else {
-                // Low-register path for kNi = 8 (128x256): load af[kMi][4] once per k32 sub-step,
-                // stream B in pairs (4 regs) across nj = 0,2,4,6, and read MXFP8 B scales from smem.
+                // `128x192` path (`4x4+1` = 544 threads, kNi == 6, kWarpCols == 48, 96-reg budget,
+                // 4 warps/SMSP, 0 stack spills): single B-pair `b[4]` per nj = 0,2,4.
                 (void)sb;
                 const uint32_t* const b_sc =
                     kBlockScaleB ? reinterpret_cast<const uint32_t*>(
                                        smem + kStages * kStageBytes + cur_sslot * kScaleSlotBytes +
                                        kScaleA)
                                  : nullptr;
+                (void)b_sc;
                 auto run_sub = [&]<int kByte>(int sub) {
                     uint32_t af[kMi][4];
 #pragma unroll
@@ -886,9 +1025,9 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
                     }
 #pragma unroll
                     for (int nj = 0; nj < kNi; nj += 2) {
-                        uint32_t r[4];
-                        ldmatrix_x4(
-                            r, base + kStageA + offset64(b_row + nj * 8, 2 * sub + lane / 8 % 2));
+                        uint32_t b[4];
+                        ldmatrix_x4(b, base + kStageA +
+                                           offset64(b_row + nj * 8, 2 * sub + lane / 8 % 2));
                         uint32_t sb0 = 0x7f7f7f7fu;
                         uint32_t sb1 = 0x7f7f7f7fu;
                         if constexpr (kBlockScaleB) {
@@ -899,8 +1038,8 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
                         }
 #pragma unroll
                         for (int mi = 0; mi < kMi; ++mi) {
-                            mma<kByte, kBlockScaleB>(acc[mi][nj], af[mi], r[0], r[1], sa[mi], sb0);
-                            mma<kByte, kBlockScaleB>(acc[mi][nj + 1], af[mi], r[2], r[3], sa[mi],
+                            mma<kByte, kBlockScaleB>(acc[mi][nj], af[mi], b[0], b[1], sa[mi], sb0);
+                            mma<kByte, kBlockScaleB>(acc[mi][nj + 1], af[mi], b[2], b[3], sa[mi],
                                                      sb1);
                         }
                     }
@@ -1027,48 +1166,10 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
         if (!warp_active) {
             continue;
         }
-#pragma unroll
-        for (int ni = 0; ni < kNi; ++ni) {
-            const int col = n0 + wn * kWarpCols + ni * 8 + 2 * t;
-            if (col >= n) {
-                continue;
-            }
-            const bool second = col + 1 < n;
-            float s0 = 1.f;
-            float s1 = 1.f;
-            if constexpr (!kBlockScaleB) {
-                const auto* w_scale_f32 = static_cast<const float*>(p.w_scale);
-                if (second) {
-                    const float2 s2 = *reinterpret_cast<const float2*>(w_scale_f32 + col);
-                    s0 = s2.x;
-                    s1 = s2.y;
-                } else {
-                    s0 = w_scale_f32[col];
-                    s1 = 0.f;
-                }
-            }
-#pragma unroll
-            for (int mi = 0; mi < kMi; ++mi)
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const int row = m0 + wm * kWarpRows + mi * 16 + g + 8 * h;
-                    if (row >= m) {
-                        continue;
-                    }
-                    __nv_bfloat16* dst_row = p.out + size_t(row) * n + col;
-                    const float v0 = acc[mi][ni][2 * h] * s0;
-                    const float v1 = acc[mi][ni][2 * h + 1] * s1;
-                    if (second && n % 2 == 0) {
-                        *reinterpret_cast<__nv_bfloat162*>(dst_row) =
-                            __floats2bfloat162_rn(v0, v1);
-                    } else {
-                        dst_row[0] = __float2bfloat16_rn(v0);
-                        if (second) {
-                            dst_row[1] = __float2bfloat16_rn(v1);
-                        }
-                    }
-                }
-        }
+        __nv_bfloat16* const epi_w =
+            reinterpret_cast<__nv_bfloat16*>(smem + kEpiOffset + warp * kEpiWarpBytes);
+        store_bf16_coalesced<kMi, kNi, kWarpRows, kWarpCols, kBlockScaleB, false>(
+            p.out, p.w_scale, nullptr, acc, epi_w, m, n, m0, n0, wm, wn, lane);
     }
 }
 #endif
@@ -1097,9 +1198,13 @@ __device__ void gemm(const BatchT& b, uint8_t* smem, float* partial_vals = nullp
     constexpr int kAcc = kMi * kNi;
     constexpr int kStageA = kBm * kBk;
     constexpr int kStageB = kBn * kBk;
+#if SIPHON_SM89
+    constexpr int kStageScales = 0;
+#else
     constexpr int kStageScales = kBm * 4;
+#endif
     // Stage MXFP8 B scales in shared memory whenever it does not reduce occupancy (128x128,
-    // 64x128, 64x32, 32x64 fit their target CTA/SM budget; 64x64 keeps 49,920 B for 2 CTAs/SM
+    // 64x128, 64x32, 32x64 fit their target CTA/SM budget; 64x64 keeps 49,152 B for 2 CTAs/SM
     // and software-pipelines B scales 1 stage ahead in registers).
     constexpr bool kStageBScales = kBlockScaleB && !(kBm == 64 && kBn == 64);
     constexpr int kStageScalesB = kStageBScales ? kBn * 4 : 0;
@@ -1108,7 +1213,7 @@ __device__ void gemm(const BatchT& b, uint8_t* smem, float* partial_vals = nullp
     constexpr int kCopyRows = kThreads / 8;
     constexpr int kLoadsA = kBm / kCopyRows;
     constexpr int kLoadsB = kBn / kCopyRows;
-    static_assert(kSmemBytes <= 99 * 1024, "one block fits in an SM's shared memory");
+    static_assert(kSmemBytes <= 101376, "one block fits in an SM's shared memory");
     static_assert(kBm % (16 * kWarpsM) == 0 && kBn % (16 * kWarpsN) == 0,
                   "whole 16 x 16 warp slices");
     static_assert(kBm % kCopyRows == 0 && kBn % kCopyRows == 0, "threads share copies evenly");
@@ -1131,8 +1236,14 @@ __device__ void gemm(const BatchT& b, uint8_t* smem, float* partial_vals = nullp
     const int tiles_m = (m + kBm - 1) / kBm;
     const int tiles_n = (n + kBn - 1) / kBn;
     const int tile = block - tile_begin;
-    const int m0 = (tile % tiles_m) * kBm;
-    const int n_tile = tile / tiles_m;
+    int m_tile, n_tile;
+    if constexpr (kArgmax) {
+        m_tile = tile % tiles_m;
+        n_tile = tile / tiles_m;
+    } else {
+        swizzle_tile_2d(tile, tiles_m, tiles_n, m_tile, n_tile);
+    }
+    const int m0 = m_tile * kBm;
     const int n0 = n_tile * kBn;
 
     const int tid = threadIdx.x;
@@ -1141,9 +1252,6 @@ __device__ void gemm(const BatchT& b, uint8_t* smem, float* partial_vals = nullp
     const int wn = warp % kWarpsN;
     const int wm = warp / kWarpsN;
     const bool warp_active = m0 + wm * kWarpRows < m && n0 + wn * kWarpCols < n;
-#if SIPHON_SM89
-    const bool active_m1 = (kMi != 2) || (m0 + wm * kWarpRows + 16 < m);
-#endif
 
     // Copies: each thread kLoadsA chunks of x rows and kLoadsB of W rows per stage (rows
     // tid / 8 + kCopyRows * i, chunk tid % 8), and threads below kBm the 4 scales of x row tid.
@@ -1387,11 +1495,6 @@ __device__ void gemm(const BatchT& b, uint8_t* smem, float* partial_vals = nullp
         auto load_af = [&](uint32_t (&af)[kMi][4], int kk_idx) {
 #pragma unroll
             for (int mi = 0; mi < kMi; ++mi) {
-#if SIPHON_SM89
-                if (mi > 0 && !active_m1) {
-                    continue;
-                }
-#endif
                 ldmatrix_x4(af[mi], base + offset(a_row + mi * 16, 2 * kk_idx + lane / 16));
             }
         };
@@ -1418,26 +1521,19 @@ __device__ void gemm(const BatchT& b, uint8_t* smem, float* partial_vals = nullp
                     const float s1 = e8m0_to_float((sb2[ni].y >> (8 * kK)) & 0xffu);
 #pragma unroll
                     for (int mi = 0; mi < kMi; ++mi) {
-                        if (mi == 0 || active_m1) {
-                            uint32_t h0, h1;
-                            mma_fp8_f16_init(h0, h1, af[cur][mi], bf[cur][ni][0], bf[cur][ni][1]);
-                            const float2 f0 =
-                                __half22float2(*reinterpret_cast<const __half2*>(&h0));
-                            const float2 f1 =
-                                __half22float2(*reinterpret_cast<const __half2*>(&h1));
-                            acc[mi][ni][0] = fmaf(f0.x, s0, acc[mi][ni][0]);
-                            acc[mi][ni][1] = fmaf(f0.y, s1, acc[mi][ni][1]);
-                            acc[mi][ni][2] = fmaf(f1.x, s0, acc[mi][ni][2]);
-                            acc[mi][ni][3] = fmaf(f1.y, s1, acc[mi][ni][3]);
-                        }
+                        uint32_t h0, h1;
+                        mma_fp8_f16_init(h0, h1, af[cur][mi], bf[cur][ni][0], bf[cur][ni][1]);
+                        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+                        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+                        acc[mi][ni][0] = fmaf(f0.x, s0, acc[mi][ni][0]);
+                        acc[mi][ni][1] = fmaf(f0.y, s1, acc[mi][ni][1]);
+                        acc[mi][ni][2] = fmaf(f1.x, s0, acc[mi][ni][2]);
+                        acc[mi][ni][3] = fmaf(f1.y, s1, acc[mi][ni][3]);
                     }
                 }
             } else {
 #pragma unroll
                 for (int mi = 0; mi < kMi; ++mi) {
-                    if (mi > 0 && !active_m1) {
-                        continue;
-                    }
 #pragma unroll
                     for (int ni = 0; ni < kNi; ++ni) {
                         if constexpr (kK == 0) {
@@ -1597,63 +1693,26 @@ __device__ void gemm(const BatchT& b, uint8_t* smem, float* partial_vals = nullp
     }
 
     auto store_bf16 = [&](const float (&res)[kMi][kNi][4]) {
+        // Reuse dynamic SMEM (after draining async copies) for bank-conflict-free coalesced
+        // 128-bit `uint4` epilogue stores (eliminates 50% sector waste & L2 RMW misses).
+        constexpr int kEpiWarpBytes = 8 * kWarpCols * 2;
+        static_assert(kWarpsM * kWarpsN * kEpiWarpBytes <= kSmemBytes,
+                      "reused SMEM holds coalesced epilogue staging");
+        __nv_bfloat16* const epi_w =
+            reinterpret_cast<__nv_bfloat16*>(smem + warp * kEpiWarpBytes);
 #if SIPHON_SM89
         const auto* x_scale_f32 = reinterpret_cast<const float*>(p.x_scale);
-        float xs[kMi][2];
-#pragma unroll
-        for (int mi = 0; mi < kMi; ++mi) {
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int row = m0 + wm * kWarpRows + mi * 16 + g + 8 * h;
-                xs[mi][h] = row < m ? x_scale_f32[row] : 0.f;
-            }
-        }
-#endif
-#pragma unroll
-        for (int ni = 0; ni < kNi; ++ni) {
-            const int col = n0 + wn * kWarpCols + ni * 8 + 2 * t;
-            if (col >= n) {
-                continue;
-            }
-            const bool second = col + 1 < n;
-            float s0 = 1.f;
-            float s1 = 1.f;
-            if constexpr (!kBlockScaleB) {
-                const auto* w_scale_f32 = static_cast<const float*>(p.w_scale);
-                s0 = w_scale_f32[col];
-                s1 = second ? w_scale_f32[col + 1] : 0.f;
-            }
-#pragma unroll
-            for (int mi = 0; mi < kMi; ++mi)
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const int row = m0 + wm * kWarpRows + mi * 16 + g + 8 * h;
-                    if (row >= m) {
-                        continue;
-                    }
-                    __nv_bfloat16* dst_row = p.out + size_t(row) * n + col;
-#if SIPHON_SM89
-                    const float rscale = xs[mi][h];
-                    const float v0 = (res[mi][ni][2 * h] * rscale) * s0;
-                    const float v1 = (res[mi][ni][2 * h + 1] * rscale) * s1;
+        store_bf16_coalesced<kMi, kNi, kWarpRows, kWarpCols, kBlockScaleB, true>(
+            p.out, p.w_scale, x_scale_f32, res, epi_w, m, n, m0, n0, wm, wn, lane);
 #else
-                    const float v0 = res[mi][ni][2 * h] * s0;
-                    const float v1 = res[mi][ni][2 * h + 1] * s1;
+        store_bf16_coalesced<kMi, kNi, kWarpRows, kWarpCols, kBlockScaleB, false>(
+            p.out, p.w_scale, nullptr, res, epi_w, m, n, m0, n0, wm, wn, lane);
 #endif
-                    if (second && n % 2 == 0) {
-                        *reinterpret_cast<__nv_bfloat162*>(dst_row) =
-                            __floats2bfloat162_rn(v0, v1);
-                    } else {
-                        dst_row[0] = __float2bfloat16_rn(v0);
-                        if (second) {
-                            dst_row[1] = __float2bfloat16_rn(v1);
-                        }
-                    }
-                }
-        }
     };
 
     if constexpr (!kSplitK) {
+        cp_async_wait<0>();
+        __syncthreads();
         if (!warp_active) {
             return;
         }
@@ -1665,11 +1724,6 @@ __device__ void gemm(const BatchT& b, uint8_t* smem, float* partial_vals = nullp
         if (warp_active) {
 #pragma unroll
             for (int mi = 0; mi < kMi; ++mi) {
-#if SIPHON_SM89
-                if (mi > 0 && !active_m1) {
-                    continue;
-                }
-#endif
 #pragma unroll
                 for (int ni = 0; ni < kNi; ++ni) {
                     my_dst[(mi * kNi + ni) * kThreads + tid] = make_float4(
@@ -1677,6 +1731,7 @@ __device__ void gemm(const BatchT& b, uint8_t* smem, float* partial_vals = nullp
                 }
             }
         }
+        cp_async_wait<0>();
         __threadfence();
         __syncthreads();
         __shared__ int sm_last;
@@ -1700,11 +1755,6 @@ __device__ void gemm(const BatchT& b, uint8_t* smem, float* partial_vals = nullp
             const float4* sp = partials4 + (size_t(block) * split_k + sid) * (kThreads * kAcc);
 #pragma unroll
             for (int mi = 0; mi < kMi; ++mi) {
-#if SIPHON_SM89
-                if (mi > 0 && !active_m1) {
-                    continue;
-                }
-#endif
 #pragma unroll
                 for (int ni = 0; ni < kNi; ++ni) {
                     float4 v;
@@ -1728,6 +1778,167 @@ __device__ void gemm(const BatchT& b, uint8_t* smem, float* partial_vals = nullp
     }
 }
 
+#if SIPHON_SM89
+// Ada sm_89 4-stage k64 wide-tile FP8 GEMM (`128x256`, 4x4 = 16 warps = 512 threads, 98,304 B SMEM):
+// - +33% arithmetic intensity vs 128x128 (25% less DRAM/L2 traffic) and 3-stage in-flight cp.async!
+// - Exact integer wave counts on 128 SMs for N = 2048..8192 + full 128B coalesced epilogue stores.
+template <int kBm, int kBn, int kWarpsM, int kWarpsN, int kStages>
+__device__ void gemm_k64_sm89(const Batch& b, uint8_t* smem) {
+    constexpr int kBk64 = 64;
+    constexpr int kThreads = 32 * kWarpsM * kWarpsN;
+    constexpr int kWarpRows = kBm / kWarpsM;
+    constexpr int kWarpCols = kBn / kWarpsN;
+    constexpr int kMi = kWarpRows / 16;
+    constexpr int kNi = kWarpCols / 8;
+    constexpr int kStageA = kBm * kBk64;
+    constexpr int kStageB = kBn * kBk64;
+    constexpr int kStage = kStageA + kStageB;
+    constexpr int kSmemBytes = kStages * kStage;
+    constexpr int kCopyRows = kThreads / 4;
+    constexpr int kLoadsA = kBm / kCopyRows;
+    constexpr int kLoadsB = kBn / kCopyRows;
+    static_assert(kSmemBytes <= 101376, "sm89 k64 wide tile fits in 100 KiB SMEM");
+    static_assert(kBm % kCopyRows == 0 && kBn % kCopyRows == 0, "even cp.async row distribution");
+
+    const int block = int(blockIdx.x);
+    int s = 0;
+    int tile_begin = 0;
+    while (s + 1 < b.count && block >= b.p[s].tile_end) {
+        tile_begin = b.p[s].tile_end;
+        ++s;
+    }
+    const Product& p = b.p[s];
+    const int m = b.m, n = p.n, k = b.k;
+    const int tiles_m = (m + kBm - 1) / kBm;
+    const int tiles_n = (n + kBn - 1) / kBn;
+    int m_tile, n_tile;
+    swizzle_tile_2d(block - tile_begin, tiles_m, tiles_n, m_tile, n_tile);
+    const int m0 = m_tile * kBm;
+    const int n0 = n_tile * kBn;
+
+    // Park CTA-uniform epilogue metadata in SMEM so the K-loop never keeps m0/n0/s/out pointers
+    // live across the 64-register accumulator array -> guaranteed 0 stack spills on sm_89.
+    __shared__ int sm_epi_meta[3];
+    const int tid = int(threadIdx.x);
+    if (tid == 0) {
+        sm_epi_meta[0] = s;
+        sm_epi_meta[1] = m0;
+        sm_epi_meta[2] = n0;
+    }
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wn = warp % kWarpsN;
+    const int wm = warp / kWarpsN;
+    const bool warp_active = m0 + wm * kWarpRows < m && n0 + wn * kWarpCols < n;
+
+    const int chunk = tid & 3;
+    const int base_row = tid >> 2;
+    const uint32_t live_mask = uint32_t((m0 + base_row) < m) |
+                               (uint32_t((n0 + base_row) < n) << 1) |
+                               (uint32_t((n0 + base_row + 128) < n) << 2);
+    const int wk = b.w_stride > 0 ? b.w_stride : k;
+    const uint8_t* const a_src0 =
+        (live_mask & 1u) ? (p.x + size_t(m0 + base_row) * k + chunk * 16) : p.x;
+    const uint8_t* const b_src0 =
+        (live_mask & 2u) ? (p.w + size_t(n0 + base_row) * wk + chunk * 16) : p.w;
+    const uint8_t* const b_src1 =
+        (live_mask & 4u) ? (p.w + size_t(n0 + base_row + 128) * wk + chunk * 16) : p.w;
+    const uint32_t smem0 = smem_addr(smem);
+
+    auto load = [&](int stage, int step) {
+        const uint32_t base = smem0 + stage * kStage;
+        const int k0 = step * kBk64;
+        cp_async16(base + offset64(base_row, chunk), a_src0 + k0, (live_mask & 1u) != 0u);
+        cp_async16(base + kStageA + offset64(base_row, chunk), b_src0 + k0, (live_mask & 2u) != 0u);
+        cp_async16(base + kStageA + offset64(base_row + 128, chunk), b_src1 + k0,
+                   (live_mask & 4u) != 0u);
+    };
+
+    const int local_steps = k / kBk64;
+    float acc[kMi][kNi][4] = {};
+    pdl_trigger();
+#pragma unroll
+    for (int st = 0; st < kStages - 1; ++st) {
+        if (st < local_steps) {
+            load(st, st);
+        }
+        cp_async_commit();
+    }
+
+    const int a_row = wm * kWarpRows + (lane & 15);
+    const int b_row = wn * kWarpCols + (lane & 7) + ((lane >> 4) * 8);
+    auto compute_stage = [&](int stage) {
+        const uint32_t base = smem0 + stage * kStage;
+#pragma unroll
+        for (int mi = 0; mi < kMi; ++mi) {
+            uint32_t af0[4], af1[4];
+            ldmatrix_x4(af0, base + offset64(a_row + mi * 16, lane >> 4));
+            ldmatrix_x4(af1, base + offset64(a_row + mi * 16, 2 + (lane >> 4)));
+#pragma unroll
+            for (int nj = 0; nj < kNi; nj += 2) {
+                uint32_t b[4];
+                uint32_t h00, h01, h10, h11;
+                ldmatrix_x4(b, base + kStageA + offset64(b_row + nj * 8, (lane >> 3) & 1));
+                mma_fp8_f16_init(h00, h01, af0, b[0], b[1]);
+                mma_fp8_f16_init(h10, h11, af0, b[2], b[3]);
+                ldmatrix_x4(b, base + kStageA + offset64(b_row + nj * 8, 2 + ((lane >> 3) & 1)));
+                mma_fp8_f16_acc(h00, h01, af1, b[0], b[1]);
+                mma_fp8_f16_acc(h10, h11, af1, b[2], b[3]);
+                const float2 f00 = __half22float2(*reinterpret_cast<const __half2*>(&h00));
+                const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h01));
+                const float2 f10 = __half22float2(*reinterpret_cast<const __half2*>(&h10));
+                const float2 f11 = __half22float2(*reinterpret_cast<const __half2*>(&h11));
+                acc[mi][nj][0] += f00.x;
+                acc[mi][nj][1] += f00.y;
+                acc[mi][nj][2] += f01.x;
+                acc[mi][nj][3] += f01.y;
+                acc[mi][nj + 1][0] += f10.x;
+                acc[mi][nj + 1][1] += f10.y;
+                acc[mi][nj + 1][2] += f11.x;
+                acc[mi][nj + 1][3] += f11.y;
+            }
+        }
+    };
+
+    for (int ls0 = 0; ls0 < local_steps; ls0 += kStages) {
+#pragma unroll
+        for (int st = 0; st < kStages; ++st) {
+            const int ls = ls0 + st;
+            if (ls < local_steps) {
+                cp_async_wait<kStages - 2>();
+                __syncthreads();
+                const int next = ls + kStages - 1;
+                if (next < local_steps) {
+                    load((st + kStages - 1) & (kStages - 1), next);
+                }
+                cp_async_commit();
+                if (warp_active) {
+                    compute_stage(st);
+                }
+            }
+        }
+    }
+
+    cp_async_wait<0>();
+    __syncthreads();
+    if (!warp_active) {
+        return;
+    }
+    const int epi_s = sm_epi_meta[0];
+    const int epi_m0 = sm_epi_meta[1];
+    const int epi_n0 = sm_epi_meta[2];
+    const Product& ep = b.p[epi_s];
+    constexpr int kEpiWarpBytes = 8 * kWarpCols * 2;
+    static_assert(kWarpsM * kWarpsN * kEpiWarpBytes <= kSmemBytes,
+                  "reused SMEM holds coalesced epilogue staging");
+    __nv_bfloat16* const epi_w = reinterpret_cast<__nv_bfloat16*>(smem + warp * kEpiWarpBytes);
+    const auto* x_scale_f32 = reinterpret_cast<const float*>(ep.x_scale);
+    store_bf16_coalesced<kMi, kNi, kWarpRows, kWarpCols, false, true>(
+        ep.out, ep.w_scale, x_scale_f32, acc, epi_w, b.m, ep.n, epi_m0, epi_n0, wm, wn, lane);
+}
+#endif
+
 }  // namespace gemm8
 
 // The FP8 GEMM entry points (per-row F32 weight scales). Grid: one block per tile of every
@@ -1735,11 +1946,42 @@ __device__ void gemm(const BatchT& b, uint8_t* smem, float* partial_vals = nullp
 // - gemm_fp8_128x128: 99,840 bytes dynamic shared memory, 1 CTA/SM, for large prefill batches.
 // - gemm_fp8_64x64:   49,920 bytes dynamic shared memory, 2 CTAs/SM, for medium/narrow batches.
 // - gemm_fp8_32x64:   37,248 bytes dynamic shared memory, 2 CTAs/SM, for m <= 32 (4 active warps).
+#if SIPHON_SM89
+// On sm_89 Ada, 4x4 warps (512 threads, ~96 regs, 98,304 B SMEM) doubles warp occupancy from
+// 8 -> 16 warps/SM (4 warps/SMSP) while keeping 2 cp.async loads/thread per matrix.
+extern "C" __global__ void __launch_bounds__(512, 1)
+    gemm_fp8_128x128(const __grid_constant__ gemm8::Batch batch) {
+    extern __shared__ __align__(16) uint8_t gemm8_smem[];
+    gemm8::gemm<128, 128, 4, 4, 3, false>(batch, gemm8_smem);
+}
+
+// Ada sm_89 deterministic split-K 128x128 FP8 GEMM for tall-K narrow-N projections (e.g.
+// `hc.down` M=2048, K=8192, N=256: 32 tiles * split_k=4 = 128 CTAs, halving L2 traffic vs 64x64).
+extern "C" __global__ void __launch_bounds__(512, 1)
+    gemm_fp8_128x128_splitk(const __grid_constant__ gemm8::SplitKBatch batch) {
+    extern __shared__ __align__(16) uint8_t gemm8_smem[];
+    gemm8::gemm<128, 128, 4, 4, 3, false, true>(batch, gemm8_smem);
+}
+
+// Ada sm_89 wide-N 4-stage k64 FP8 GEMM (128x256, 512 threads, 98,304 B SMEM, 1 CTA/SM).
+// Dispatched only on compute capability >= 8.9 (native Ada FP8 MMA); Ampere sm_86 uses
+// `gemm_fp8_128x128` to avoid emulated-FP8 register pressure.
+extern "C" __global__ void __launch_bounds__(512, 1)
+    gemm_fp8_128x256(const __grid_constant__ gemm8::Batch batch) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 890
+    extern __shared__ __align__(16) uint8_t gemm8_smem[];
+    gemm8::gemm_k64_sm89<128, 256, 4, 4, 4>(batch, gemm8_smem);
+#else
+    (void)batch;
+#endif
+}
+#else
 extern "C" __global__ void __launch_bounds__(256, 1)
     gemm_fp8_128x128(const __grid_constant__ gemm8::Batch batch) {
     extern __shared__ __align__(16) uint8_t gemm8_smem[];
     gemm8::gemm<128, 128, 2, 4, 3, false>(batch, gemm8_smem);
 }
+#endif
 
 extern "C" __global__ void __launch_bounds__(256, 1)
     gemm_fp8_64x128(const __grid_constant__ gemm8::Batch batch) {
@@ -1747,11 +1989,21 @@ extern "C" __global__ void __launch_bounds__(256, 1)
     gemm8::gemm<64, 128, 2, 4, 3, false>(batch, gemm8_smem);
 }
 
+#if SIPHON_SM89
+// On sm_89 Ada, 4x4 warps (512 threads, ~48 regs, 49,152 B SMEM, 2 CTAs/SM) quadruples warp
+// occupancy on 128-tile shapes like `hc.down` (`M=2048, N=256`): 16 warps/SM instead of 4!
+extern "C" __global__ void __launch_bounds__(512, 2)
+    gemm_fp8_64x64(const __grid_constant__ gemm8::Batch batch) {
+    extern __shared__ __align__(16) uint8_t gemm8_smem[];
+    gemm8::gemm<64, 64, 4, 4, 3, false>(batch, gemm8_smem);
+}
+#else
 extern "C" __global__ void __launch_bounds__(128, 2)
     gemm_fp8_64x64(const __grid_constant__ gemm8::Batch batch) {
     extern __shared__ __align__(16) uint8_t gemm8_smem[];
     gemm8::gemm<64, 64, 2, 2, 3, false>(batch, gemm8_smem);
 }
+#endif
 
 extern "C" __global__ void __launch_bounds__(128, 2)
     gemm_fp8_64x32(const __grid_constant__ gemm8::Batch batch) {
@@ -1843,10 +2095,11 @@ extern "C" __global__ void __launch_bounds__(128, 2)
 
 #if !SIPHON_SM89
 // Blackwell sm_120a Persistent Hybrid DP + Stream-K TMA warp-specialized FP8/MXFP8 GEMMs:
-// - 128x128: 16 consumer warps (4x4) + 1 TMA producer warp = 544 threads,
-//   5 stages of k64 + 4 scale slots + 128B mbarriers (84,096 B FP8 / 86,144 B MXFP8, 1 CTA/SM).
-// - 128x192: 12 consumer warps (4x3) + 1 TMA producer warp = 416 threads (4 warps/SMSP -> 128
-//   regs/thread, 0 spills), 4 stages + 4 scale slots + 128B mbarriers (83,968 B FP8 / 87,168 B MXFP8).
+// - 128x128: 16 consumer warps (4x4) + 1 TMA producer warp = 544 threads, 5 stages of k64
+//   + 128B mbarriers + 8,192B coalesced epilogue (92,288B FP8 / 94,336B MXFP8).
+// - 128x192: 16 consumer warps (4x4, kWarpCols=48 -> kNi=6, 96 regs, 0 spills, 4 warps/SMSP)
+//   + 1 TMA producer warp = 544 threads, 4 stages of k64 + 128B mbarriers + 12,288B coalesced
+//   epilogue (96,384B FP8 / 99,456B MXFP8).
 extern "C" __global__ void __launch_bounds__(544, 1)
     gemm_fp8_tma_128x128(const __grid_constant__ gemm8::TmaBatch batch) {
     extern __shared__ __align__(128) uint8_t tma_smem[];
@@ -1859,16 +2112,16 @@ extern "C" __global__ void __launch_bounds__(544, 1)
     gemm8::gemm_tma_ws<128, 128, 4, 4, 5, true>(batch, tma_smem);
 }
 
-extern "C" __global__ void __launch_bounds__(416, 1)
+extern "C" __global__ void __launch_bounds__(544, 1)
     gemm_fp8_tma_128x192(const __grid_constant__ gemm8::TmaBatch batch) {
     extern __shared__ __align__(128) uint8_t tma_smem[];
-    gemm8::gemm_tma_ws<128, 192, 4, 3, 4, false>(batch, tma_smem);
+    gemm8::gemm_tma_ws<128, 192, 4, 4, 4, false>(batch, tma_smem);
 }
 
-extern "C" __global__ void __launch_bounds__(416, 1)
+extern "C" __global__ void __launch_bounds__(544, 1)
     gemm_mxfp8_tma_128x192(const __grid_constant__ gemm8::TmaBatch batch) {
     extern __shared__ __align__(128) uint8_t tma_smem[];
-    gemm8::gemm_tma_ws<128, 192, 4, 3, 4, true>(batch, tma_smem);
+    gemm8::gemm_tma_ws<128, 192, 4, 4, 4, true>(batch, tma_smem);
 }
 #endif
 
@@ -1927,9 +2180,11 @@ extern "C" __global__ void __launch_bounds__(128)
         }
     }
 }
+
 #else
 // Quantizes one BF16 row of k values (`x[row]`) to per-row E4M3 `values[row]` and one F32
 // scale in `scales[row]` (fits in `k / 32 >= 4` bytes per row for k >= 128).
+// Used by sm_89's native Ada FP8 dense GEMM (`gemm_fp8_*`).
 static __device__ __forceinline__ void quantize_row_fp8_dense(const __nv_bfloat16* __restrict__ x,
                                                               int row, int k,
                                                               uint8_t* __restrict__ values,
@@ -2009,7 +2264,6 @@ static __device__ __forceinline__ void quantize_row_fp8_dense(const __nv_bfloat1
 
 // Quantizes `rows` BF16 rows of k values (`x`) to per-row E4M3 `values` [rows, k] and one
 // F32 scale per row in `scales` [rows] (fits in `k / 32 >= 4` bytes per row for k >= 128).
-// Used by sm_89's native Ada FP8 dense GEMM (`gemm_fp8_*`).
 extern "C" __global__ void __launch_bounds__(256)
     quantize_rows_fp8_dense(const __nv_bfloat16* __restrict__ x, int rows, int k,
                             uint8_t* __restrict__ values, uint8_t* __restrict__ scales) {

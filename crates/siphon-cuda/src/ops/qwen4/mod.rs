@@ -683,9 +683,34 @@ impl Qwen4Ops {
             qsa_attention_fp8_staged: get("qwen4_qsa_attention_fp8_staged")?,
             qsa_attention_fp8_staged_gqa4: get("qwen4_qsa_attention_fp8_staged_gqa4")?,
             qsa_attention_fp8_staged_gqa8: get("qwen4_qsa_attention_fp8_staged_gqa8")?,
-            qsa_attention_fp8_sparse_q8_gqa8: get("qwen4_qsa_attention_fp8_sparse_q8_gqa8")?,
-            qsa_attention_fp8_sparse_q4_gqa8: get("qwen4_qsa_attention_fp8_sparse_q4_gqa8")?,
-            qsa_attention_fp8_dense_gqa8: get("qwen4_qsa_attention_fp8_dense_gqa8")?,
+            qsa_attention_fp8_sparse_q8_gqa8: {
+                let f = get("qwen4_qsa_attention_fp8_sparse_q8_gqa8")?;
+                // 47.8 KiB static SMEM: request 100% SMEM carveout (100 KiB SMEM/SM on sm_89 and
+                // sm_120a) so 2 CTAs/SM run concurrently instead of 1 CTA/SM under default 64 KiB.
+                f.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )?;
+                f
+            },
+            qsa_attention_fp8_sparse_q4_gqa8: {
+                let f = get("qwen4_qsa_attention_fp8_sparse_q4_gqa8")?;
+                // 30.9 KiB static SMEM: request 100% SMEM carveout so 3 CTAs/SM run concurrently
+                // instead of 2 CTAs/SM under default 64 KiB carveout.
+                f.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )?;
+                f
+            },
+            qsa_attention_fp8_dense_gqa8: {
+                let f = get("qwen4_qsa_attention_fp8_dense_gqa8")?;
+                f.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )?;
+                f
+            },
             moe_router: get("qwen4_moe_router")?,
             moe_router_256: get("qwen4_moe_router_256")?,
             moe_router_gemv_top8_bf16: get("qwen4_moe_router_gemv_top8_bf16")?,

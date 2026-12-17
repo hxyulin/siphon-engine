@@ -254,6 +254,10 @@ struct GemmFamily {
     thin: CudaFunction,
     thin_splitk: CudaFunction,
     thin_shared: u32,
+    #[cfg(sm89)]
+    large_splitk: Option<CudaFunction>,
+    #[cfg(sm89)]
+    wide: Option<CudaFunction>,
     #[cfg(not(sm89))]
     tma_128x128: CudaFunction,
     #[cfg(not(sm89))]
@@ -262,6 +266,8 @@ struct GemmFamily {
     tma_128x192: CudaFunction,
     #[cfg(not(sm89))]
     tma_128x192_shared: u32,
+    large_threads: u32,
+    small_threads: u32,
 }
 
 /// CUDA entry points for FP8 weight conversion and matrix products.
@@ -307,47 +313,60 @@ pub struct LinearFp8 {
 /// block scales for MXFP8 on `128x128`, `64x128`, and `32x64`).
 pub const GEMM_TILE: usize = 128;
 const GEMM_THREADS: u32 = 256;
-const GEMM_SHARED: u32 = 3 * (2 * 128 * 128 + 128 * 4);
-const GEMM_MXFP8_SHARED: u32 = 3 * (2 * 128 * 128 + 2 * 128 * 4);
+const GEMM_FP8_LARGE_THREADS: u32 = if cfg!(sm89) { 512 } else { 256 };
+const GEMM_SCALE_SMEM: u32 = if cfg!(sm89) { 0 } else { 4 };
+const GEMM_SHARED: u32 = 3 * (2 * 128 * 128 + 128 * GEMM_SCALE_SMEM);
+const GEMM_MXFP8_SHARED: u32 = 3 * (2 * 128 * 128 + 128 * GEMM_SCALE_SMEM + 128 * 4);
 const GEMM_MED_M: usize = 64;
 const GEMM_MED_N: usize = 128;
-const GEMM_MED_SHARED: u32 = 3 * ((64 + 128) * 128 + 64 * 4);
-const GEMM_MXFP8_MED_SHARED: u32 = 3 * ((64 + 128) * 128 + (64 + 128) * 4);
+const GEMM_MED_SHARED: u32 = 3 * ((64 + 128) * 128 + 64 * GEMM_SCALE_SMEM);
+const GEMM_MXFP8_MED_SHARED: u32 = 3 * ((64 + 128) * 128 + 64 * GEMM_SCALE_SMEM + 128 * 4);
 const GEMM_SMALL_TILE: usize = 64;
 const GEMM_SMALL_THREADS: u32 = 128;
-const GEMM_SMALL_SHARED: u32 = 3 * (2 * 64 * 128 + 64 * 4);
+const GEMM_FP8_SMALL_THREADS: u32 = if cfg!(sm89) { 512 } else { 128 };
+const GEMM_SMALL_SHARED: u32 = 3 * (2 * 64 * 128 + 64 * GEMM_SCALE_SMEM);
 const GEMM_NARROW_M: usize = 64;
 const GEMM_NARROW_N: usize = 32;
-const GEMM_NARROW_SHARED: u32 = 3 * ((64 + 32) * 128 + 64 * 4);
-const GEMM_MXFP8_NARROW_SHARED: u32 = 3 * ((64 + 32) * 128 + (64 + 32) * 4);
+const GEMM_NARROW_SHARED: u32 = 3 * ((64 + 32) * 128 + 64 * GEMM_SCALE_SMEM);
+const GEMM_MXFP8_NARROW_SHARED: u32 = 3 * ((64 + 32) * 128 + 64 * GEMM_SCALE_SMEM + 32 * 4);
 const GEMM_THIN_M: usize = 32;
 const GEMM_THIN_N: usize = 64;
-const GEMM_THIN_SHARED: u32 = 3 * ((32 + 64) * 128 + 32 * 4);
-const GEMM_MXFP8_THIN_SHARED: u32 = 3 * ((32 + 64) * 128 + (32 + 64) * 4);
+const GEMM_THIN_SHARED: u32 = 3 * ((32 + 64) * 128 + 32 * GEMM_SCALE_SMEM);
+const GEMM_MXFP8_THIN_SHARED: u32 = 3 * ((32 + 64) * 128 + 32 * GEMM_SCALE_SMEM + 64 * 4);
+/// Ada sm_89 wide-N 4-stage k64 FP8 GEMM constants (`128x256`, 512 threads, 98,304 B SMEM).
+#[cfg(sm89)]
+const GEMM_WIDE_SM89_N: usize = 256;
+#[cfg(sm89)]
+const GEMM_WIDE_SM89_SHARED: u32 = 4 * (128 + 256) * 64;
 /// Blackwell sm_120a TMA warp-specialized dense GEMM constants:
-/// - `128x128`: `4x4+1` warps (544 threads, 0 spills), 5 stages + 4 scale slots.
-/// - `128x192`: `4x3+1` warps (416 threads, 4 warps/SMSP -> 128 regs/thread, 0 spills),
-///   4 stages + 4 scale slots (83,968 B FP8 / 87,168 B MXFP8, exact divisor of 384/2304/3072).
+/// - `128x128`: `4x4+1` warps (544 threads, 0 spills), 5 stages + 128B bars +
+///   16 * 8 * 32 * 2B coalesced epilogue staging (92,288B FP8 / 94,336B MXFP8).
+/// - `128x192`: `4x4+1` warps (544 threads, 0 spills, 4 warps/SMSP), 4 stages + 128B bars +
+///   16 * 8 * 48 * 2B coalesced epilogue staging (96,384B FP8 / 99,456B MXFP8).
 #[cfg(not(sm89))]
 const TMA_WIDE_N: usize = 192;
 #[cfg(not(sm89))]
 const TMA_THREADS_16P1: u32 = 544;
 #[cfg(not(sm89))]
-const TMA_THREADS_12P1: u32 = 416;
+const TMA_FP8_128X128_SHARED: u32 = 5 * (128 + 128) * 64 + 4 * (128 * 4) + 128 + 16 * 8 * 32 * 2;
 #[cfg(not(sm89))]
-const TMA_FP8_128X128_SHARED: u32 = 5 * (128 + 128) * 64 + 4 * (128 * 4) + 128;
+const TMA_MXFP8_128X128_SHARED: u32 =
+    5 * (128 + 128) * 64 + 4 * ((128 + 128) * 4) + 128 + 16 * 8 * 32 * 2;
 #[cfg(not(sm89))]
-const TMA_MXFP8_128X128_SHARED: u32 = 5 * (128 + 128) * 64 + 4 * ((128 + 128) * 4) + 128;
+const TMA_FP8_128X192_SHARED: u32 = 4 * (128 + 192) * 64 + 4 * (128 * 4) + 128 + 16 * 8 * 48 * 2;
 #[cfg(not(sm89))]
-const TMA_FP8_128X192_SHARED: u32 = 4 * (128 + 192) * 64 + 4 * (128 * 4) + 128;
-#[cfg(not(sm89))]
-const TMA_MXFP8_128X192_SHARED: u32 = 4 * (128 + 192) * 64 + 4 * ((128 + 192) * 4) + 128;
+const TMA_MXFP8_128X192_SHARED: u32 =
+    4 * (128 + 192) * 64 + 4 * ((128 + 192) * 4) + 128 + 16 * 8 * 48 * 2;
 /// k of [`LinearFp8::gemm`] must be a multiple of this: one pipeline stage.
 const GEMM_K: usize = 128;
-/// Maximum tiles and total float capacity of the split-K partial workspace (3.0 MiB: covers
-/// low-tile thin/narrow projections (`m <= 64`) such as `W_o` (36 or 72 tiles) at up to split_k=4..6).
+/// Maximum tiles and total float capacity of the split-K partial workspace (3.0 MiB on sm_120a,
+/// 8.0 MiB on sm_89 to cover `128x128` split-K=4 on `hc.down` `M=2048, K=8192, N=256`).
 const SPLITK_MAX_TILES: usize = 128;
-const SPLITK_PARTIAL_FLOATS: usize = 64 * 6 * GEMM_THIN_M * GEMM_THIN_N;
+const SPLITK_PARTIAL_FLOATS: usize = if cfg!(sm89) {
+    32 * 4 * GEMM_TILE * GEMM_TILE
+} else {
+    64 * 6 * GEMM_THIN_M * GEMM_THIN_N
+};
 
 /// Device scratch for [`LinearFp8::gemm`]: the inputs quantized to MXFP8, E4M3 values and
 /// one UE8M0 scale per 32.
@@ -708,12 +727,104 @@ impl LinearFp8 {
         Self::load_with(ctx, &Cubins::default())
     }
 
+    fn load_gemm_family(
+        load_gemm: &impl Fn(&str, u32) -> anyhow::Result<CudaFunction>,
+        mxfp8: bool,
+        has_native_fp8: bool,
+    ) -> anyhow::Result<GemmFamily> {
+        let _ = has_native_fp8;
+        let p = if mxfp8 { "gemm_mxfp8" } else { "gemm_fp8" };
+        let large_shared = if mxfp8 {
+            GEMM_MXFP8_SHARED
+        } else {
+            GEMM_SHARED
+        };
+        let med_shared = if mxfp8 {
+            GEMM_MXFP8_MED_SHARED
+        } else {
+            GEMM_MED_SHARED
+        };
+        let narrow_shared = if mxfp8 {
+            GEMM_MXFP8_NARROW_SHARED
+        } else {
+            GEMM_NARROW_SHARED
+        };
+        let thin_shared = if mxfp8 {
+            GEMM_MXFP8_THIN_SHARED
+        } else {
+            GEMM_THIN_SHARED
+        };
+        #[cfg(not(sm89))]
+        let tma_128x128_shared = if mxfp8 {
+            TMA_MXFP8_128X128_SHARED
+        } else {
+            TMA_FP8_128X128_SHARED
+        };
+        #[cfg(not(sm89))]
+        let tma_128x192_shared = if mxfp8 {
+            TMA_MXFP8_128X192_SHARED
+        } else {
+            TMA_FP8_128X192_SHARED
+        };
+        Ok(GemmFamily {
+            large: load_gemm(&format!("{p}_128x128"), large_shared)?,
+            large_shared,
+            med: load_gemm(&format!("{p}_64x128"), med_shared)?,
+            med_shared,
+            small: load_gemm(&format!("{p}_64x64"), GEMM_SMALL_SHARED)?,
+            small_shared: GEMM_SMALL_SHARED,
+            narrow: load_gemm(&format!("{p}_64x32"), narrow_shared)?,
+            narrow_splitk: load_gemm(&format!("{p}_64x32_splitk"), narrow_shared)?,
+            narrow_shared,
+            thin: load_gemm(&format!("{p}_32x64"), thin_shared)?,
+            thin_splitk: load_gemm(&format!("{p}_32x64_splitk"), thin_shared)?,
+            thin_shared,
+            #[cfg(sm89)]
+            large_splitk: if mxfp8 {
+                None
+            } else {
+                Some(load_gemm("gemm_fp8_128x128_splitk", GEMM_SHARED)?)
+            },
+            #[cfg(sm89)]
+            wide: if mxfp8 || !has_native_fp8 {
+                None
+            } else {
+                Some(load_gemm("gemm_fp8_128x256", GEMM_WIDE_SM89_SHARED)?)
+            },
+            #[cfg(not(sm89))]
+            tma_128x128: load_gemm(&format!("{p}_tma_128x128"), tma_128x128_shared)?,
+            #[cfg(not(sm89))]
+            tma_128x128_shared,
+            #[cfg(not(sm89))]
+            tma_128x192: load_gemm(&format!("{p}_tma_128x192"), tma_128x192_shared)?,
+            #[cfg(not(sm89))]
+            tma_128x192_shared,
+            large_threads: if mxfp8 {
+                GEMM_THREADS
+            } else {
+                GEMM_FP8_LARGE_THREADS
+            },
+            small_threads: if mxfp8 {
+                GEMM_SMALL_THREADS
+            } else {
+                GEMM_FP8_SMALL_THREADS
+            },
+        })
+    }
+
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
         let module = cubins.load(ctx, "linear_fp8", cubin!("linear_fp8"))?;
         let load_fn = |name: &str| cubins.load_function(ctx, &module, name);
         let sms = usize::try_from(ctx.attribute(
             cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
         )?)?;
+        let cc_major = ctx.attribute(
+            cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+        )?;
+        let cc_minor = ctx.attribute(
+            cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+        )?;
+        let has_native_fp8 = (cc_major, cc_minor) >= (8, 9);
         let entry = |k, name: &str| -> anyhow::Result<Entry> {
             Ok(Entry {
                 k,
@@ -749,50 +860,8 @@ impl LinearFp8 {
             ],
             mxfp8_entries: vec![entry(3072, "gemv_mxfp8_k3072")?],
             quantize: load_fn("quantize_e4m3_rows")?,
-            gemm: GemmFamily {
-                large: load_gemm("gemm_fp8_128x128", GEMM_SHARED)?,
-                large_shared: GEMM_SHARED,
-                med: load_gemm("gemm_fp8_64x128", GEMM_MED_SHARED)?,
-                med_shared: GEMM_MED_SHARED,
-                small: load_gemm("gemm_fp8_64x64", GEMM_SMALL_SHARED)?,
-                small_shared: GEMM_SMALL_SHARED,
-                narrow: load_gemm("gemm_fp8_64x32", GEMM_NARROW_SHARED)?,
-                narrow_splitk: load_gemm("gemm_fp8_64x32_splitk", GEMM_NARROW_SHARED)?,
-                narrow_shared: GEMM_NARROW_SHARED,
-                thin: load_gemm("gemm_fp8_32x64", GEMM_THIN_SHARED)?,
-                thin_splitk: load_gemm("gemm_fp8_32x64_splitk", GEMM_THIN_SHARED)?,
-                thin_shared: GEMM_THIN_SHARED,
-                #[cfg(not(sm89))]
-                tma_128x128: load_gemm("gemm_fp8_tma_128x128", TMA_FP8_128X128_SHARED)?,
-                #[cfg(not(sm89))]
-                tma_128x128_shared: TMA_FP8_128X128_SHARED,
-                #[cfg(not(sm89))]
-                tma_128x192: load_gemm("gemm_fp8_tma_128x192", TMA_FP8_128X192_SHARED)?,
-                #[cfg(not(sm89))]
-                tma_128x192_shared: TMA_FP8_128X192_SHARED,
-            },
-            gemm_mxfp8: GemmFamily {
-                large: load_gemm("gemm_mxfp8_128x128", GEMM_MXFP8_SHARED)?,
-                large_shared: GEMM_MXFP8_SHARED,
-                med: load_gemm("gemm_mxfp8_64x128", GEMM_MXFP8_MED_SHARED)?,
-                med_shared: GEMM_MXFP8_MED_SHARED,
-                small: load_gemm("gemm_mxfp8_64x64", GEMM_SMALL_SHARED)?,
-                small_shared: GEMM_SMALL_SHARED,
-                narrow: load_gemm("gemm_mxfp8_64x32", GEMM_MXFP8_NARROW_SHARED)?,
-                narrow_splitk: load_gemm("gemm_mxfp8_64x32_splitk", GEMM_MXFP8_NARROW_SHARED)?,
-                narrow_shared: GEMM_MXFP8_NARROW_SHARED,
-                thin: load_gemm("gemm_mxfp8_32x64", GEMM_MXFP8_THIN_SHARED)?,
-                thin_splitk: load_gemm("gemm_mxfp8_32x64_splitk", GEMM_MXFP8_THIN_SHARED)?,
-                thin_shared: GEMM_MXFP8_THIN_SHARED,
-                #[cfg(not(sm89))]
-                tma_128x128: load_gemm("gemm_mxfp8_tma_128x128", TMA_MXFP8_128X128_SHARED)?,
-                #[cfg(not(sm89))]
-                tma_128x128_shared: TMA_MXFP8_128X128_SHARED,
-                #[cfg(not(sm89))]
-                tma_128x192: load_gemm("gemm_mxfp8_tma_128x192", TMA_MXFP8_128X192_SHARED)?,
-                #[cfg(not(sm89))]
-                tma_128x192_shared: TMA_MXFP8_128X192_SHARED,
-            },
+            gemm: Self::load_gemm_family(&load_gemm, false, has_native_fp8)?,
+            gemm_mxfp8: Self::load_gemm_family(&load_gemm, true, has_native_fp8)?,
             gemm_argmax: load_gemm("gemm_fp8_128x128_argmax", GEMM_SHARED)?,
             quantize_rows: load_fn("quantize_rows_mxfp8_dense")?,
             #[cfg(not(sm89))]
@@ -1106,56 +1175,10 @@ impl LinearFp8 {
                 || (!cfg!(sm89)
                     && allow_tma
                     && (tiles_128 * 4 >= self.sms * 3
-                        || (tiles_128 >= 32 && tiles_128 * k_iters >= self.sms * 4))))
+                        || (tiles_128 >= 32 && tiles_128 * k_iters >= self.sms * 4)))
+                || (cfg!(sm89) && m >= 1024 && k >= 4096 && tiles_128 > 0 && tiles_128 <= 32))
         {
-            let sms = self.sms.max(1);
-            let tiles_med = m.div_ceil(GEMM_MED_M) * n_tiles_128;
-            let eff_128 = tiles_128 as f64 / (tiles_128.div_ceil(sms) * sms) as f64;
-            let eff_med = tiles_med as f64 / (tiles_med.div_ceil(sms) * sms) as f64;
-            #[cfg(not(sm89))]
-            if allow_tma {
-                let n_tiles_wide: usize = ns.iter().map(|&n| n.div_ceil(TMA_WIDE_N)).sum();
-                let tiles_wide = m.div_ceil(GEMM_TILE) * n_tiles_wide;
-                let mostly_wide = ns.iter().all(|&n| !(GEMM_TILE..TMA_WIDE_N).contains(&n));
-                if tiles_wide >= sms && mostly_wide {
-                    return GemmTile {
-                        function: &family.tma_128x192,
-                        tile_m: GEMM_TILE,
-                        tile_n: TMA_WIDE_N,
-                        threads: TMA_THREADS_12P1,
-                        shared: family.tma_128x192_shared,
-                        use_tma: true,
-                    };
-                }
-                return GemmTile {
-                    function: &family.tma_128x128,
-                    tile_m: GEMM_TILE,
-                    tile_n: GEMM_TILE,
-                    threads: TMA_THREADS_16P1,
-                    shared: family.tma_128x128_shared,
-                    use_tma: true,
-                };
-            }
-            #[cfg(sm89)]
-            let _ = allow_tma;
-            let med_eff_cutoff = if cfg!(sm89) { 0.70 } else { 0.80 };
-            if eff_128 < med_eff_cutoff && eff_med >= eff_128 + 0.10 {
-                GemmTile::std(
-                    &family.med,
-                    GEMM_MED_M,
-                    GEMM_MED_N,
-                    GEMM_THREADS,
-                    family.med_shared,
-                )
-            } else {
-                GemmTile::std(
-                    &family.large,
-                    GEMM_TILE,
-                    GEMM_TILE,
-                    GEMM_THREADS,
-                    family.large_shared,
-                )
-            }
+            self.select_large_gemm_tile(family, m, k, ns, n_tiles_128, tiles_128, allow_tma)
         } else {
             let n_tiles_64: usize = ns.iter().map(|&n| n.div_ceil(GEMM_SMALL_TILE)).sum();
             let tiles_64 = m.div_ceil(GEMM_SMALL_TILE) * n_tiles_64;
@@ -1177,10 +1200,104 @@ impl LinearFp8 {
                     &family.small,
                     GEMM_SMALL_TILE,
                     GEMM_SMALL_TILE,
-                    GEMM_SMALL_THREADS,
+                    family.small_threads,
                     family.small_shared,
                 )
             }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "large-tile dispatch dimensions")]
+    fn select_large_gemm_tile<'a>(
+        &self,
+        family: &'a GemmFamily,
+        m: usize,
+        k: usize,
+        ns: &[usize],
+        n_tiles_128: usize,
+        tiles_128: usize,
+        allow_tma: bool,
+    ) -> GemmTile<'a> {
+        let sms = self.sms.max(1);
+        let tiles_med = m.div_ceil(GEMM_MED_M) * n_tiles_128;
+        let eff_128 = tiles_128 as f64 / (tiles_128.div_ceil(sms) * sms) as f64;
+        let eff_med = tiles_med as f64 / (tiles_med.div_ceil(sms) * sms) as f64;
+        #[cfg(not(sm89))]
+        if allow_tma {
+            let n_tiles_wide: usize = ns.iter().map(|&n| n.div_ceil(TMA_WIDE_N)).sum();
+            let tiles_wide = m.div_ceil(GEMM_TILE) * n_tiles_wide;
+            let mostly_wide = ns.iter().all(|&n| !(GEMM_TILE..TMA_WIDE_N).contains(&n));
+            if k >= 1024 && tiles_wide >= sms && mostly_wide {
+                return GemmTile {
+                    function: &family.tma_128x192,
+                    tile_m: GEMM_TILE,
+                    tile_n: TMA_WIDE_N,
+                    threads: TMA_THREADS_16P1,
+                    shared: family.tma_128x192_shared,
+                    use_tma: true,
+                };
+            }
+            return GemmTile {
+                function: &family.tma_128x128,
+                tile_m: GEMM_TILE,
+                tile_n: GEMM_TILE,
+                threads: TMA_THREADS_16P1,
+                shared: family.tma_128x128_shared,
+                use_tma: true,
+            };
+        }
+        #[cfg(sm89)]
+        {
+            let _ = allow_tma;
+            if family.large_splitk.is_some()
+                && m >= 1024
+                && k >= 4096
+                && tiles_128 > 0
+                && tiles_128 <= 32
+            {
+                return GemmTile::std(
+                    &family.large,
+                    GEMM_TILE,
+                    GEMM_TILE,
+                    family.large_threads,
+                    family.large_shared,
+                );
+            }
+            if let Some(wide_fn) = family.wide.as_ref() {
+                let n_tiles_wide: usize = ns.iter().map(|&n| n.div_ceil(GEMM_WIDE_SM89_N)).sum();
+                let tiles_wide = m.div_ceil(GEMM_TILE) * n_tiles_wide;
+                let eff_wide = tiles_wide as f64 / (tiles_wide.div_ceil(sms) * sms) as f64;
+                if tiles_wide >= sms
+                    && ns.iter().all(|&n| n >= GEMM_WIDE_SM89_N)
+                    && eff_wide + 0.05 >= eff_128
+                {
+                    return GemmTile::std(
+                        wide_fn,
+                        GEMM_TILE,
+                        GEMM_WIDE_SM89_N,
+                        GEMM_FP8_LARGE_THREADS,
+                        GEMM_WIDE_SM89_SHARED,
+                    );
+                }
+            }
+        }
+        let med_eff_cutoff = if cfg!(sm89) { 0.70 } else { 0.80 };
+        if eff_128 < med_eff_cutoff && eff_med >= eff_128 + 0.10 {
+            GemmTile::std(
+                &family.med,
+                GEMM_MED_M,
+                GEMM_MED_N,
+                GEMM_THREADS,
+                family.med_shared,
+            )
+        } else {
+            GemmTile::std(
+                &family.large,
+                GEMM_TILE,
+                GEMM_TILE,
+                family.large_threads,
+                family.large_shared,
+            )
         }
     }
 
@@ -1208,15 +1325,28 @@ impl LinearFp8 {
         } = tile;
         let _ = use_tma;
         let steps = usize::try_from(batch.k)? / GEMM_K;
+        #[cfg(sm89)]
+        let large_sk = if tile_m == GEMM_TILE && tile_n == GEMM_TILE && tiles <= 32 && steps >= 16 {
+            family.large_splitk.as_ref()
+        } else {
+            None
+        };
+        #[cfg(not(sm89))]
+        let large_sk: Option<&CudaFunction> = None;
         let splitk_fn = if tile_m == GEMM_THIN_M && tile_n == GEMM_THIN_N {
             Some(&family.thin_splitk)
         } else if tile_m == GEMM_NARROW_M && tile_n == GEMM_NARROW_N {
             Some(&family.narrow_splitk)
         } else {
-            None
+            large_sk
         };
         let split_k = if splitk_fn.is_some() && tiles > 0 && tiles <= SPLITK_MAX_TILES {
-            let desired = (2 * self.sms) / tiles;
+            let target_ctas = if tile_m == GEMM_TILE {
+                self.sms
+            } else {
+                2 * self.sms
+            };
+            let desired = target_ctas / tiles;
             let max_by_steps = steps / 4;
             let max_by_buf = (SPLITK_PARTIAL_FLOATS / (tile_m * tile_n)) / tiles;
             desired.min(max_by_steps).min(max_by_buf).clamp(1, 6)
