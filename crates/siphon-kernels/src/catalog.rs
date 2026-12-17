@@ -1,0 +1,764 @@
+//! Canonical cross-platform kernel catalogs and model-driven kernel synthesis.
+//!
+//! Maps `(EngineTarget, ModelKernelProfile)` onto the minimal set of [`KernelUnit`]s required
+//! for that engine and model checkpoint:
+//! - CUDA `ModelKernelProfile::All`: exact 32 translation units used by `siphon-cuda` AOT builds.
+//! - CUDA `ModelKernelProfile::Qwen4` / `Inkling2`: selective subset skipping unused model suites.
+//! - Metal: pure declarative `qwen4_metal.lam` / `metal_decode.lam` suites or model-synthesized
+//!   kernels compiled into `.metallib`.
+//! - Vulkan & CPU: pure declarative GLSL 4.60 / C++20 SIMD kernels synthesized directly for the
+//!   model's `config.json`.
+
+use anyhow::{Context as _, ensure};
+use laminar_core::dsl::{
+    EpilogueOp, KernelBuilder, KernelProgram, STDLIB_CUDA_MODULES, TargetArch, embedded_program,
+};
+
+use crate::{
+    profile::{GenericDenseProfile, Inkling2Profile, ModelKernelProfile, Qwen4ExpertKind},
+    target::{EngineBackend, EngineTarget},
+};
+
+/// All 26 HINT4L and HINT4XL kernels emitted from Laminar `stdlib/hint4_kernels.lam` and
+/// `stdlib/int8_kernels.lam`.
+pub const HINT4_KERNELS: &[&str] = &[
+    "hint4_h256_quant_b256f",
+    "hint4_h256_quant_b256f_rm",
+    "hint4_h256_rot_bf16_to_f16",
+    "hint4_repack_codes_paired",
+    "hint4l_gemm_b256f_128x64",
+    "hint4l_gemm_b256f_64x128",
+    "hint4xl_gemm_b256f_128x64",
+    "hint4xl_gemm_b256f_64x128",
+    "hint4l_moe_gate_up_swiglu_prefill_128x64",
+    "hint4l_moe_gate_up_swiglu_prefill_64x128",
+    "hint4xl_moe_gate_up_swiglu_prefill_128x64",
+    "hint4xl_moe_gate_up_swiglu_prefill_64x128",
+    "hint4l_moe_gate_up_swiglu_decode_dp4a",
+    "stdlib_hint4xl_gate_up_dp4a",
+    "hint4l_moe_gate_up_swiglu_decode_w4a16",
+    "hint4xl_moe_gate_up_swiglu_decode_w4a16",
+    "hint4l_moe_down_combine_decode_dp4a",
+    "stdlib_hint4xl_down_combine_dp4a",
+    "hint4l_moe_down_combine_decode_w4a16",
+    "hint4xl_moe_down_combine_decode_w4a16",
+    "hint4l_moe_gate_up_swiglu_grouped",
+    "hint4xl_moe_gate_up_swiglu_grouped",
+    "hint4l_moe_down_grouped",
+    "hint4xl_moe_down_grouped",
+    "hint4xl_moe_gate_up_swiglu_grouped_k128",
+    "hint4xl_moe_down_grouped_k128",
+];
+
+/// All 47 Qwen 4 hot-decode/batch kernels bound by `siphon-cuda`'s `laminar_bindings.rs`.
+pub const QWEN4_KERNELS: &[&str] = &[
+    "qwen4_experts_gate_up_nvfp4_decode",
+    "qwen4_experts_down_combine_nvfp4_decode",
+    "qwen4_rms_norm_1p",
+    "qwen4_hc_inject",
+    "qwen4_hc_inject_rms_norm_1p",
+    "qwen4_hc_down_splitk_fp8_rows_t8",
+    "qwen4_hc_up_mix_fp8_rows",
+    "qwen4_moe_router_gemv_top8_bf16_1row",
+    "qwen4_linear_nvfp4_k512_rows",
+    "qwen4_linear_nvfp4_k2048_rows",
+    "qwen4_linear_nvfp4_k4096_rows",
+    "qwen4_shared_gate_up_swiglu_nvfp4_rows",
+    "qwen4_lm_head_nvfp4_argmax_1row",
+    "qwen4_gdn_fused_step_fp8",
+    "qwen4_linear_fp8_k2048_warp_rows",
+    "qwen4_qsa_attention_fp8_split_gqa8",
+    "qwen4_qsa_attention_fp8_split_reduce",
+    "qwen4_qsa_prep_kv_fp8",
+    "qwen4_qsa_indexer_update_k",
+    "qwen4_argmax_partials",
+    "qwen4_experts_gate_up_nvfp4_dedup",
+    "qwen4_experts_down_nvfp4_dedup",
+    "qwen4_linear_nvfp4_k512_rows16",
+    "qwen4_linear_nvfp4_k2048_rows16",
+    "qwen4_linear_nvfp4_k4096_rows16",
+    "qwen4_experts_gate_up_nvfp4_dedup_mma16",
+    "qwen4_experts_gate_up_nvfp4_dedup_mma32",
+    "qwen4_experts_gate_up_nvfp4_dedup_mma64",
+    "qwen4_experts_down_nvfp4_dedup_mma16",
+    "qwen4_experts_down_nvfp4_dedup_mma32",
+    "qwen4_experts_down_nvfp4_dedup_mma64",
+    "qwen4_qsa_indexer_update_k_fp8",
+    "qwen4_hc_down_splitk_fp8_rows",
+    "qwen4_hc_down_splitk_fp8_rows16",
+    "qwen4_hc_down_reduce_silu",
+    "qwen4_hc_up_mix_fp8_rows16",
+    "qwen4_small_bf16_k2048_rows",
+    "qwen4_small_bf16_k2048_rows_t8",
+    "qwen4_small_bf16_k2048_rows16",
+    "qwen4_moe_router_dedup_256",
+    "qwen4_shared_gate_up_swiglu_nvfp4_rows16",
+    "qwen4_lm_head_nvfp4_argmax_rows",
+    "qwen4_lm_head_nvfp4_argmax_rows16",
+    "qwen4_lm_head_nvfp4_argmax_rows32",
+    "qwen4_lm_head_nvfp4_argmax_rows64",
+    "qwen4_gdn_recurrence_batch_fp8",
+    "qwen4_gdn_recurrence_verify_record_fp8",
+];
+
+/// Qwen 4 routed-expert prefill & grouping kernels.
+pub const QWEN4_EXPERTS_KERNELS: &[&str] = &[
+    "qwen4_expert_group",
+    "qwen4_experts_combine_shared",
+    "qwen4_experts_down_fp8_b128_grouped",
+    "qwen4_experts_down_nvfp4_grouped",
+    "qwen4_experts_down_nvfp4_tc",
+    "qwen4_experts_gate_up_fp8_b128_grouped",
+    "qwen4_experts_gate_up_nvfp4_grouped",
+    "qwen4_experts_gate_up_nvfp4_tc",
+    "qwen4_quantize_rows_nvfp4",
+];
+
+/// Qwen 4 vision tower kernels.
+pub const QWEN4_VISION_KERNELS: &[&str] = &[
+    "qwen4_vision_add_bias",
+    "qwen4_vision_attention",
+    "qwen4_vision_embed",
+    "qwen4_vision_f32_to_bf16",
+    "qwen4_vision_gelu_erf",
+    "qwen4_vision_gelu_tanh",
+    "qwen4_vision_qkv_rope",
+    "qwen4_vision_residual_norm",
+];
+
+/// Qwen 4 Gated DeltaNet (GDN) linear-attention kernels.
+pub const QWEN4_GDN_KERNELS: &[&str] = &[
+    "qwen4_gdn_chunk64_out",
+    "qwen4_gdn_chunk64_state",
+    "qwen4_gdn_chunk64_state_bf16",
+    "qwen4_gdn_chunk64_state_fp16",
+    "qwen4_gdn_chunk64_state_fp8",
+    "qwen4_gdn_chunk64_wy",
+    "qwen4_gdn_commit_replay",
+    "qwen4_gdn_commit_replay_batch",
+    "qwen4_gdn_commit_replay_batch_bf16",
+    "qwen4_gdn_commit_replay_batch_fp16",
+    "qwen4_gdn_commit_replay_batch_fp8",
+    "qwen4_gdn_commit_replay_multi_slot_bf16",
+    "qwen4_gdn_commit_replay_multi_slot_f32",
+    "qwen4_gdn_commit_replay_multi_slot_fp16",
+    "qwen4_gdn_commit_replay_multi_slot_fp8",
+    "qwen4_gdn_conv1d_silu",
+    "qwen4_gdn_conv1d_silu_batch",
+    "qwen4_gdn_conv1d_silu_batch_verify",
+    "qwen4_gdn_conv1d_silu_parallel",
+    "qwen4_gdn_conv1d_silu_verify",
+    "qwen4_gdn_conv1d_update_state",
+    "qwen4_gdn_fused_step_bf16",
+    "qwen4_gdn_fused_step_fp16",
+    "qwen4_gdn_prefill_chunk32",
+    "qwen4_gdn_recurrence",
+    "qwen4_gdn_recurrence_batch",
+    "qwen4_gdn_recurrence_batch_bf16",
+    "qwen4_gdn_recurrence_batch_fp16",
+    "qwen4_gdn_recurrence_bf16",
+    "qwen4_gdn_recurrence_fp16",
+    "qwen4_gdn_recurrence_fp8",
+    "qwen4_gdn_recurrence_verify",
+    "qwen4_gdn_recurrence_verify_record",
+    "qwen4_gdn_recurrence_verify_record_batch_bf16",
+    "qwen4_gdn_recurrence_verify_record_batch_f32",
+    "qwen4_gdn_recurrence_verify_record_batch_fp16",
+    "qwen4_gdn_recurrence_verify_record_batch_fp8",
+    "qwen4_gdn_recurrence_verify_record_bf16",
+    "qwen4_gdn_recurrence_verify_record_fp16",
+    "qwen4_rms_norm_gated",
+    "qwen4_rms_norm_gated_vec4",
+];
+
+/// Qwen 4 Hyper-Connections & Per-Layer Embedding (PLE) kernels.
+pub const QWEN4_HC_KERNELS: &[&str] = &[
+    "qwen4_hc_down_fp8_rows",
+    "qwen4_hc_inject_rms_norm_1p_prefill_mxfp8",
+    "qwen4_hc_mix",
+    "qwen4_hc_mix_from_hyper",
+    "qwen4_hc_silu_div",
+    "qwen4_hc_silu_div_fp8_sm89",
+    "qwen4_hc_silu_div_mxfp8",
+    "qwen4_hc_up_mix_bf16",
+    "qwen4_hc_up_mix_from_hyper_prefill_mxfp8",
+    "qwen4_hc_up_mix_prefill_fp8",
+    "qwen4_ple_commit_batch",
+    "qwen4_ple_copy_staged_bf16",
+    "qwen4_ple_dequant_staged_fp8",
+    "qwen4_ple_dilated_conv_add",
+    "qwen4_ple_dilated_conv_add_batch",
+    "qwen4_ple_dilated_conv_add_batch_verify",
+    "qwen4_ple_dilated_conv_add_parallel",
+    "qwen4_ple_dilated_conv_add_verify",
+    "qwen4_ple_dilated_conv_update_state",
+    "qwen4_ple_gate",
+    "qwen4_ple_gather_bf16",
+    "qwen4_ple_gather_bf16_batch",
+    "qwen4_ple_gather_bf16_batch_verify",
+    "qwen4_ple_gather_fp8",
+    "qwen4_ple_gather_fp8_batch",
+    "qwen4_ple_gather_fp8_batch_verify",
+    "qwen4_ple_gather_fp8_vec4",
+    "qwen4_ple_update_hist",
+    "qwen4_ple_update_hist_batch",
+    "qwen4_tiny_gemv_bf16_rows",
+];
+
+/// Qwen 4 miscellaneous embedding & eval kernels.
+pub const QWEN4_MISC_KERNELS: &[&str] = &[
+    "qwen4_compare_logprobs_f32",
+    "qwen4_embed_only",
+    "qwen4_embed_repeat",
+    "qwen4_log_softmax_eval",
+    "qwen4_mtp_fuse_add",
+    "qwen4_project_out_basis",
+    "qwen4_scale_f32_to_bf16",
+    "qwen4_scatter_hyper",
+];
+
+/// Qwen 4 MoE routing, FP8/INT8/BF16 expert & dense helper kernels.
+pub const QWEN4_MOE_KERNELS: &[&str] = &[
+    "qwen4_cpu_moe_doorbell_send",
+    "qwen4_cpu_moe_wait_combine",
+    "qwen4_experts_down_combine_bf16_decode",
+    "qwen4_experts_down_combine_bf16_rows",
+    "qwen4_experts_down_combine_fp8_b128_decode",
+    "qwen4_experts_down_combine_fp8_b128_rows",
+    "qwen4_experts_down_combine_nvfp4_rows",
+    "qwen4_experts_gate_up_bf16_decode",
+    "qwen4_experts_gate_up_bf16_rows",
+    "qwen4_experts_gate_up_fp8_b128_decode",
+    "qwen4_experts_gate_up_fp8_b128_rows",
+    "qwen4_experts_gate_up_nvfp4_rows",
+    "qwen4_experts_reduce_shared",
+    "qwen4_gemm_int8_tc_64x128",
+    "qwen4_gemv_fp8",
+    "qwen4_gemv_fp8_rows",
+    "qwen4_hc_down_splitk_nvfp4_rows",
+    "qwen4_hc_down_splitk_nvfp4_rows16",
+    "qwen4_hc_up_mix_nvfp4_rows",
+    "qwen4_hc_up_mix_nvfp4_rows16",
+    "qwen4_linear_fp8_k2048_warp_rows16",
+    "qwen4_linear_fp8_k2048_warp_rows_b8",
+    "qwen4_linear_fp8_k4096_warp_rows",
+    "qwen4_linear_fp8_k4096_warp_rows16",
+    "qwen4_linear_fp8_k4096_warp_rows_b8",
+    "qwen4_linear_int8_dp4a_1row",
+    "qwen4_linear_int8_dp4a_rows",
+    "qwen4_linear_nvfp4_k256_rows",
+    "qwen4_linear_nvfp4_k256_rows16",
+    "qwen4_linear_nvfp4_k8192_rows16",
+    "qwen4_lm_head_int8_argmax_1row",
+    "qwen4_moe_router",
+    "qwen4_moe_router_256",
+    "qwen4_moe_router_gemv_top8_bf16",
+    "qwen4_mtp_experts_down_combine_fp8",
+    "qwen4_mtp_experts_gate_up_fp8",
+    "qwen4_quantize_int8_rows",
+    "qwen4_small_bf16_k2048_n1_batch",
+    "qwen4_swiglu",
+];
+
+/// Qwen 4 MTP, DFlash 2, FlashHead & sampling kernels.
+pub const QWEN4_MTP_KERNELS: &[&str] = &[
+    "qwen4_add_i32",
+    "qwen4_argmax_bf16",
+    "qwen4_argmax_bf16_rows",
+    "qwen4_argmax_bf16_rows_small",
+    "qwen4_argmax_partials_conf",
+    "qwen4_batch_gather_rows_bf16",
+    "qwen4_batch_ptr_copy_bf16",
+    "qwen4_batch_ptr_pair_copy_bf16",
+    "qwen4_copy_tap",
+    "qwen4_dequant_nvfp4_unit_rows",
+    "qwen4_dflash2_attention",
+    "qwen4_dflash2_attention_256_gated",
+    "qwen4_dflash2_block_input",
+    "qwen4_dflash2_conv",
+    "qwen4_dflash2_conv_add_rms_norm",
+    "qwen4_dflash2_rms_norm",
+    "qwen4_dflash2_rope_store",
+    "qwen4_dflash2_rope_store_256",
+    "qwen4_dmtp_block_input",
+    "qwen4_flashhead_accum_centroids",
+    "qwen4_flashhead_accum_centroids_smallk",
+    "qwen4_flashhead_norm_centroids",
+    "qwen4_flashhead_pick_tiles",
+    "qwen4_gather_bf16_rows",
+    "qwen4_hc_mean_tap",
+    "qwen4_lm_head_nvfp4_flashhead_argmax_1row",
+    "qwen4_lm_head_nvfp4_flashhead_logits_1row",
+    "qwen4_lm_head_nvfp4_logits_1row",
+    "qwen4_lm_head_nvfp4_rows",
+    "qwen4_mtp_chain_step",
+    "qwen4_pack_batch_verify_tokens",
+    "qwen4_pack_dmtp_verify_tokens",
+    "qwen4_pack_mtp_verify_tokens",
+    "qwen4_pack_verify_tokens",
+    "qwen4_qsa_ple_commit_batch",
+    "qwen4_quantize_fp8_rows",
+    "qwen4_quantize_nvfp4_experts",
+    "qwen4_quantize_nvfp4_rows_bf16",
+    "qwen4_quantize_nvfp4_rows_fp8",
+    "qwen4_sample_compact_1row",
+    "qwen4_spec_accept",
+    "qwen4_unit_norm_bf16_rows",
+];
+
+/// Qwen 4 Sparse Attention (QSA) & indexer kernels.
+pub const QWEN4_QSA_KERNELS: &[&str] = &[
+    "qwen4_qsa_attention",
+    "qwen4_qsa_attention_batch",
+    "qwen4_qsa_attention_fp8",
+    "qwen4_qsa_attention_fp8_dense_gqa8",
+    "qwen4_qsa_attention_fp8_direct_gqa8_batch",
+    "qwen4_qsa_attention_fp8_host_direct_gqa8_batch",
+    "qwen4_qsa_attention_fp8_host_split_gqa8_batch",
+    "qwen4_qsa_attention_fp8_sparse_q4_gqa8",
+    "qwen4_qsa_attention_fp8_sparse_q8_gqa8",
+    "qwen4_qsa_attention_fp8_split_gqa8_batch",
+    "qwen4_qsa_attention_fp8_split_reduce_n",
+    "qwen4_qsa_attention_fp8_staged",
+    "qwen4_qsa_attention_fp8_staged_gqa4",
+    "qwen4_qsa_attention_fp8_staged_gqa8",
+    "qwen4_qsa_attention_nvfp4_direct_gqa8_batch",
+    "qwen4_qsa_attention_nvfp4_split_gqa8_batch",
+    "qwen4_qsa_indexer_commit_batch",
+    "qwen4_qsa_indexer_prep_q",
+    "qwen4_qsa_indexer_prep_q_batch",
+    "qwen4_qsa_indexer_prep_q_prefill",
+    "qwen4_qsa_indexer_prep_q_update_k",
+    "qwen4_qsa_indexer_prep_q_update_k_fp8",
+    "qwen4_qsa_indexer_score",
+    "qwen4_qsa_indexer_score_batch",
+    "qwen4_qsa_indexer_score_batch_fp8",
+    "qwen4_qsa_indexer_score_fp8",
+    "qwen4_qsa_indexer_score_tc",
+    "qwen4_qsa_indexer_score_tc_fp8",
+    "qwen4_qsa_indexer_topk",
+    "qwen4_qsa_indexer_topk_batch",
+    "qwen4_qsa_indexer_update_k_batch",
+    "qwen4_qsa_indexer_update_k_batch_fp8",
+    "qwen4_qsa_indexer_update_k_batch_verify",
+    "qwen4_qsa_indexer_update_k_batch_verify_fp8",
+    "qwen4_qsa_indexer_update_k_groups",
+    "qwen4_qsa_indexer_update_k_groups_fp8",
+    "qwen4_qsa_indexer_update_k_ragged_batch",
+    "qwen4_qsa_indexer_update_k_ragged_batch_fp8",
+    "qwen4_qsa_indexer_update_k_verify",
+    "qwen4_qsa_indexer_update_k_verify_fp8",
+    "qwen4_qsa_indexer_update_tail",
+    "qwen4_qsa_indexer_write_leaf_fp8",
+    "qwen4_qsa_prep_kv",
+    "qwen4_qsa_prep_kv_batch",
+    "qwen4_qsa_prep_kv_fp8_batch",
+    "qwen4_qsa_prep_kv_fp8_prefill",
+    "qwen4_qsa_prep_kv_idx_k_fp8",
+    "qwen4_qsa_prep_kv_idx_k_fp8_idxfp8",
+    "qwen4_qsa_prep_kv_nvfp4",
+    "qwen4_qsa_prep_kv_nvfp4_batch",
+    "qwen4_qsa_prep_kv_nvfp4_prefill",
+    "qwen4_qsa_stage_dedup_groups",
+    "qwen4_qsa_stage_dedup_groups_wide",
+    "qwen4_qsa_stage_kv_fp8",
+    "qwen4_qsa_stage_kv_nvfp4",
+];
+
+/// Qwen 4 Wave 3A register-direct MMA HC / shared-expert / router kernels.
+pub const QWEN4_WAVE3A_KERNELS: &[&str] = &[
+    "qwen4_hc_down_splitk_fp8_mma_reg",
+    "qwen4_hc_down_splitk_fp8_mma_reg16",
+    "qwen4_hc_up_mix_fp8_mma_reg",
+    "qwen4_hc_up_mix_fp8_mma_reg16",
+    "qwen4_linear_fp8_k512_warp_rows",
+    "qwen4_linear_fp8_k512_warp_rows16",
+    "qwen4_linear_fp8_k512_warp_rows_b8",
+    "qwen4_moe_router_gemv_top8_bf16_1row_fast",
+    "qwen4_shared_gate_up_swiglu_fp8_rows",
+    "qwen4_shared_gate_up_swiglu_fp8_rows16",
+];
+
+/// Generic dense CUDA modules shared by both Qwen 4 and Inkling 2.
+pub const SHARED_DENSE_CUDA_MODULES: &[&str] = &[
+    "linear",
+    "linear_fp8",
+    "linear_nvfp4",
+    "linear_nvfp4_rows",
+    "linear_rows",
+    "sample",
+];
+
+/// Pure declarative Apple Silicon Metal Qwen 4 kernel suite (`stdlib/qwen4_metal.lam`).
+pub const QWEN4_METAL_KERNELS: &[&str] = &[
+    "qwen4_metal_hc_up_mix_bf16",
+    "qwen4_metal_hc_down_mix_bf16",
+    "qwen4_metal_moe_gate_up_swiglu_nvfp4_decode",
+    "qwen4_metal_moe_down_combine_nvfp4_decode",
+    "qwen4_metal_h256_quant_b256f_bf16",
+    "qwen4_metal_moe_gate_up_swiglu_hint4xl_decode",
+    "qwen4_metal_moe_down_combine_hint4xl_decode",
+    "qwen4_metal_hint4xl_gemm_mpp",
+    "qwen4_metal_hint4xl_gemm_perrow_mpp",
+    "qwen4_metal_linear_fp8_gemv_bf16",
+    "qwen4_metal_linear_nvfp4_gemv_bf16",
+    "qwen4_metal_shared_expert_swiglu_fp8_decode",
+    "qwen4_metal_gemm_nvfp4_mpp",
+    "qwen4_metal_gdn_conv1d_silu_bf16",
+    "qwen4_metal_gdn_recurrent_step_f16",
+    "qwen4_metal_qsa_rope_qknorm_kv_write_bf16",
+    "qwen4_metal_qsa_gqa8_decode_splitkv",
+    "qwen4_metal_qsa_gqa8_reduce_gated_bf16",
+    "qwen4_metal_ple_gather_add_bf16",
+];
+
+/// Pure declarative Metal decode primitives (`stdlib/metal_decode.lam`).
+pub const METAL_DECODE_KERNELS: &[&str] = &[
+    "siphon_rmsnorm_f32",
+    "siphon_fused_add_rmsnorm_f32",
+    "siphon_linear_q4_g64_ext_f32",
+    "siphon_fused_gate_up_silu_q4_g64",
+];
+
+/// One logical compilation unit planned for a backend target.
+#[derive(Clone, Debug)]
+pub enum KernelUnit {
+    /// One or more declarative / stdlib Laminar [`KernelProgram`]s bundled into a single
+    /// translation unit (`.cu`, `.metal`, `.comp`, or `.cpp`).
+    Programs {
+        /// Output file stem (without extension), e.g. `"laminar_qwen4"` or `"qwen4_metal"`.
+        stem: String,
+        /// Ordered programs emitted into this unit.
+        programs: Vec<KernelProgram>,
+    },
+    /// A self-contained CUDA stdlib module hosted in `laminar-core::dsl::STDLIB_CUDA_MODULES`.
+    StdlibCudaModule {
+        /// Canonical module stem (e.g. `"linear_fp8"`, `"megakernel"`).
+        stem: String,
+    },
+}
+
+impl KernelUnit {
+    /// Returns the output file stem (without extension).
+    #[must_use]
+    pub fn stem(&self) -> &str {
+        match self {
+            Self::Programs { stem, .. } | Self::StdlibCudaModule { stem } => stem,
+        }
+    }
+}
+
+/// Plans all [`KernelUnit`]s needed for `(target, profile)`.
+pub fn plan_units(
+    target: &EngineTarget,
+    profile: &ModelKernelProfile,
+) -> anyhow::Result<Vec<KernelUnit>> {
+    let arch = target.to_laminar_arch();
+    match target.backend() {
+        EngineBackend::Cuda => plan_cuda_units(profile, arch),
+        EngineBackend::Metal => plan_metal_units(profile, arch),
+        EngineBackend::Vulkan => plan_portable_units(profile, arch, "vulkan"),
+        EngineBackend::Cpu => plan_portable_units(profile, arch, "cpu"),
+    }
+}
+
+fn resolve_programs(names: &[&str]) -> anyhow::Result<Vec<KernelProgram>> {
+    names
+        .iter()
+        .map(|name| {
+            embedded_program(name)
+                .with_context(|| format!("laminar-core missing embedded kernel `{name}`"))
+        })
+        .collect()
+}
+
+fn bundle_unit(stem: &str, names: &[&str]) -> anyhow::Result<KernelUnit> {
+    Ok(KernelUnit::Programs {
+        stem: stem.to_owned(),
+        programs: resolve_programs(names)?,
+    })
+}
+
+fn plan_cuda_units(
+    profile: &ModelKernelProfile,
+    arch: TargetArch,
+) -> anyhow::Result<Vec<KernelUnit>> {
+    match profile {
+        ModelKernelProfile::All => {
+            let mut units = vec![
+                bundle_unit("laminar_hint4", HINT4_KERNELS)?,
+                bundle_unit("laminar_qwen4", QWEN4_KERNELS)?,
+                bundle_unit("qwen4_experts", QWEN4_EXPERTS_KERNELS)?,
+                bundle_unit("qwen4_vision", QWEN4_VISION_KERNELS)?,
+                bundle_unit("qwen4_gdn", QWEN4_GDN_KERNELS)?,
+                bundle_unit("qwen4_hc", QWEN4_HC_KERNELS)?,
+                bundle_unit("qwen4_misc", QWEN4_MISC_KERNELS)?,
+                bundle_unit("qwen4_moe", QWEN4_MOE_KERNELS)?,
+                bundle_unit("qwen4_mtp", QWEN4_MTP_KERNELS)?,
+                bundle_unit("qwen4_qsa", QWEN4_QSA_KERNELS)?,
+                bundle_unit("qwen4_wave3a", QWEN4_WAVE3A_KERNELS)?,
+            ];
+            for &stem in STDLIB_CUDA_MODULES {
+                units.push(KernelUnit::StdlibCudaModule {
+                    stem: stem.to_owned(),
+                });
+            }
+            Ok(units)
+        }
+        ModelKernelProfile::Qwen4(q4) => {
+            let mut units = Vec::new();
+            if matches!(
+                q4.expert_kind,
+                Qwen4ExpertKind::All | Qwen4ExpertKind::Hint4Xl
+            ) {
+                units.push(bundle_unit("laminar_hint4", HINT4_KERNELS)?);
+            }
+            units.push(bundle_unit("laminar_qwen4", QWEN4_KERNELS)?);
+            units.push(bundle_unit("qwen4_experts", QWEN4_EXPERTS_KERNELS)?);
+            if q4.has_vision {
+                units.push(bundle_unit("qwen4_vision", QWEN4_VISION_KERNELS)?);
+            }
+            units.push(bundle_unit("qwen4_gdn", QWEN4_GDN_KERNELS)?);
+            units.push(bundle_unit("qwen4_hc", QWEN4_HC_KERNELS)?);
+            units.push(bundle_unit("qwen4_misc", QWEN4_MISC_KERNELS)?);
+            units.push(bundle_unit("qwen4_moe", QWEN4_MOE_KERNELS)?);
+            units.push(bundle_unit("qwen4_mtp", QWEN4_MTP_KERNELS)?);
+            units.push(bundle_unit("qwen4_qsa", QWEN4_QSA_KERNELS)?);
+            units.push(bundle_unit("qwen4_wave3a", QWEN4_WAVE3A_KERNELS)?);
+            for &stem in SHARED_DENSE_CUDA_MODULES {
+                units.push(KernelUnit::StdlibCudaModule {
+                    stem: stem.to_owned(),
+                });
+            }
+            Ok(units)
+        }
+        ModelKernelProfile::Inkling2(_) => {
+            let mut units = Vec::with_capacity(STDLIB_CUDA_MODULES.len());
+            for &stem in STDLIB_CUDA_MODULES {
+                units.push(KernelUnit::StdlibCudaModule {
+                    stem: stem.to_owned(),
+                });
+            }
+            Ok(units)
+        }
+        ModelKernelProfile::GenericDense(dense) => {
+            let programs = synthesize_generic_dense_programs(dense, arch)?;
+            Ok(vec![KernelUnit::Programs {
+                stem: format!("siphon_{}", dense.arch_tag),
+                programs,
+            }])
+        }
+    }
+}
+
+fn plan_metal_units(
+    profile: &ModelKernelProfile,
+    arch: TargetArch,
+) -> anyhow::Result<Vec<KernelUnit>> {
+    match profile {
+        ModelKernelProfile::All => Ok(vec![
+            bundle_unit("qwen4_metal", QWEN4_METAL_KERNELS)?,
+            bundle_unit("metal_decode", METAL_DECODE_KERNELS)?,
+        ]),
+        ModelKernelProfile::Qwen4(_) => Ok(vec![bundle_unit("qwen4_metal", QWEN4_METAL_KERNELS)?]),
+        ModelKernelProfile::Inkling2(ink) => {
+            let programs = synthesize_inkling2_portable_programs(ink, arch)?;
+            Ok(vec![KernelUnit::Programs {
+                stem: "inkling2_metal".to_owned(),
+                programs,
+            }])
+        }
+        ModelKernelProfile::GenericDense(dense) => {
+            let programs = synthesize_generic_dense_programs(dense, arch)?;
+            Ok(vec![KernelUnit::Programs {
+                stem: format!("{}_metal", dense.arch_tag),
+                programs,
+            }])
+        }
+    }
+}
+
+fn plan_portable_units(
+    profile: &ModelKernelProfile,
+    arch: TargetArch,
+    prefix: &str,
+) -> anyhow::Result<Vec<KernelUnit>> {
+    let programs = match profile {
+        ModelKernelProfile::All => {
+            let mut progs = synthesize_generic_dense_programs(&default_portable_dense(), arch)?;
+            progs.extend(resolve_programs(METAL_DECODE_KERNELS)?);
+            progs
+        }
+        ModelKernelProfile::Qwen4(q4) => synthesize_generic_dense_programs(
+            &GenericDenseProfile {
+                arch_tag: "qwen4".to_owned(),
+                hidden_size: q4.hidden_size,
+                intermediate_size: q4.intermediate_size,
+                head_dim: q4.head_dim,
+                num_q_heads: q4.num_q_heads,
+                num_kv_heads: q4.num_kv_heads,
+                rms_norm_eps: q4.rms_norm_eps,
+                one_plus_weight: true,
+                rope_theta: 10_000_000.0,
+                weight_enc: laminar_core::dsl::QuantEncoding::Fp8E4m3,
+                kv_enc: laminar_core::dsl::QuantEncoding::Fp8E4m3,
+            },
+            arch,
+        )?,
+        ModelKernelProfile::Inkling2(ink) => synthesize_inkling2_portable_programs(ink, arch)?,
+        ModelKernelProfile::GenericDense(dense) => synthesize_generic_dense_programs(dense, arch)?,
+    };
+
+    // Vulkan GLSL 4.60 emits one compute shader entry per `.comp` file; CPU C++20 emits one
+    // header/TU per kernel so each kernel can be compiled or cached independently.
+    Ok(programs
+        .into_iter()
+        .map(|program| {
+            let stem = format!("{prefix}_{}", program.name);
+            KernelUnit::Programs {
+                stem,
+                programs: vec![program],
+            }
+        })
+        .collect())
+}
+
+fn default_portable_dense() -> GenericDenseProfile {
+    GenericDenseProfile {
+        arch_tag: "generic".to_owned(),
+        hidden_size: 4096,
+        intermediate_size: 14336,
+        head_dim: 128,
+        num_q_heads: 32,
+        num_kv_heads: 8,
+        rms_norm_eps: 1e-5,
+        one_plus_weight: false,
+        rope_theta: 500_000.0,
+        weight_enc: laminar_core::dsl::QuantEncoding::Int4G64,
+        kv_enc: laminar_core::dsl::QuantEncoding::F16,
+    }
+}
+
+/// Synthesizes model-specialized declarative [`KernelProgram`]s for Inkling 2 on portable
+/// targets (Metal / Vulkan / CPU) directly from `Inkling2Profile`.
+fn synthesize_inkling2_portable_programs(
+    ink: &Inkling2Profile,
+    arch: TargetArch,
+) -> anyhow::Result<Vec<KernelProgram>> {
+    synthesize_generic_dense_programs(
+        &GenericDenseProfile {
+            arch_tag: "inkling2".to_owned(),
+            hidden_size: ink.hidden_size,
+            intermediate_size: ink.intermediate_size,
+            head_dim: ink.head_dim,
+            num_q_heads: ink.num_q_heads,
+            num_kv_heads: ink.num_kv_heads,
+            rms_norm_eps: ink.rms_norm_eps,
+            one_plus_weight: false,
+            rope_theta: 10_000.0,
+            weight_enc: laminar_core::dsl::QuantEncoding::Nvfp4,
+            kv_enc: laminar_core::dsl::QuantEncoding::Fp8E4m3,
+        },
+        arch,
+    )
+}
+
+/// Synthesizes a model-specialized suite of pure declarative Laminar kernels directly from a
+/// checkpoint's `config.json` dimensions and quantization settings.
+pub fn synthesize_generic_dense_programs(
+    cfg: &GenericDenseProfile,
+    arch: TargetArch,
+) -> anyhow::Result<Vec<KernelProgram>> {
+    ensure!(cfg.hidden_size > 0, "hidden_size must be positive");
+    ensure!(
+        cfg.intermediate_size > 0,
+        "intermediate_size must be positive"
+    );
+    ensure!(
+        cfg.num_q_heads > 0
+            && cfg.num_kv_heads > 0
+            && cfg.num_q_heads.is_multiple_of(cfg.num_kv_heads),
+        "invalid GQA head counts: q={} kv={}",
+        cfg.num_q_heads,
+        cfg.num_kv_heads
+    );
+    let prefix = &cfg.arch_tag;
+    let qkv_out = (cfg.num_q_heads + 2 * cfg.num_kv_heads) * cfg.head_dim;
+
+    let rms_norm = KernelBuilder::rms_norm(
+        format!("{prefix}_rms_norm"),
+        cfg.hidden_size,
+        cfg.rms_norm_eps,
+    )
+    .rms_options(cfg.one_plus_weight, false)
+    .adapt_for(arch)
+    .build();
+
+    let fused_add_rms = KernelBuilder::rms_norm(
+        format!("{prefix}_fused_add_rms_norm"),
+        cfg.hidden_size,
+        cfg.rms_norm_eps,
+    )
+    .rms_options(cfg.one_plus_weight, true)
+    .adapt_for(arch)
+    .build();
+
+    let qkv_proj = KernelBuilder::quant_gemv(
+        format!("{prefix}_qkv_gemv"),
+        qkv_out,
+        cfg.hidden_size,
+        cfg.weight_enc,
+    )
+    .adapt_for(arch)
+    .build();
+
+    let o_proj = KernelBuilder::quant_gemv(
+        format!("{prefix}_o_proj_gemv"),
+        cfg.hidden_size,
+        cfg.num_q_heads * cfg.head_dim,
+        cfg.weight_enc,
+    )
+    .epilogue(EpilogueOp::AddResidual)
+    .adapt_for(arch)
+    .build();
+
+    let ffn_gate_up = KernelBuilder::swiglu_fused(
+        format!("{prefix}_swiglu_gate_up"),
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.weight_enc,
+    )
+    .epilogue(EpilogueOp::SiluMulGate)
+    .adapt_for(arch)
+    .build();
+
+    let ffn_down = KernelBuilder::quant_gemv(
+        format!("{prefix}_ffn_down_gemv"),
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.weight_enc,
+    )
+    .epilogue(EpilogueOp::AddResidual)
+    .adapt_for(arch)
+    .build();
+
+    let attn_decode = KernelBuilder::attention_decode(
+        format!("{prefix}_attn_decode"),
+        cfg.head_dim,
+        cfg.num_q_heads,
+        cfg.num_kv_heads,
+        cfg.kv_enc,
+    )
+    .adapt_for(arch)
+    .build();
+
+    Ok(vec![
+        rms_norm,
+        fused_add_rms,
+        qkv_proj,
+        o_proj,
+        ffn_gate_up,
+        ffn_down,
+        attn_decode,
+    ])
+}

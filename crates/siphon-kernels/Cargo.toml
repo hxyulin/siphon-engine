@@ -1,0 +1,20 @@
+[package]
+name = "siphon-kernels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Cross-platform Laminar kernel build API (Mode A) and model-driven JIT cache (Mode B) for CUDA, Metal, Vulkan, and CPU"
+
+[dependencies]
+anyhow.workspace = true
+laminar-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

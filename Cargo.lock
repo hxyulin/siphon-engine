@@ -1921,6 +1921,7 @@ dependencies = [
  "shlex",
  "siphon-cuda",
  "siphon-engine",
+ "siphon-kernels",
  "tempfile",
  "tokenizers",
  "tokio",
@@ -1949,6 +1950,7 @@ dependencies = [
  "half",
  "rayon",
  "siphon-engine",
+ "siphon-kernels",
 ]
 
 [[package]]
@@ -1959,12 +1961,12 @@ dependencies = [
  "cudarc",
  "half",
  "jobserver",
- "laminar-core",
  "safetensors",
  "serde",
  "serde_json",
  "sha2",
  "siphon-engine",
+ "siphon-kernels",
 ]
 
 [[package]]
@@ -1981,6 +1983,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "siphon-kernels"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "laminar-core",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "siphon-vulkan"
 version = "0.2.1"
 dependencies = [
@@ -1990,6 +2003,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "siphon-engine",
+ "siphon-kernels",
 ]
 
 [[package]]

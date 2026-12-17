@@ -1,0 +1,185 @@
+//! Cross-platform Laminar kernel build API (Mode A) and model-driven JIT cache (Mode B).
+//!
+//! Consumes `laminar-core` directly as a Rust crate dependency (no external CLI binary required)
+//! across all Siphon engine targets:
+//! - **Mode A (build-time AOT):** Called from Cargo `build.rs` scripts (`siphon-cuda`,
+//!   `siphon-vulkan`, `siphon-cpu`, and Apple Silicon Metal) to emit device sources and typed
+//!   Rust host bindings into `OUT_DIR`.
+//! - **Mode B (runtime model-driven JIT):** Inspects `<model_dir>/config.json`, synthesizes only
+//!   the kernels that checkpoint requires, compiles & caches binaries (`.cubin`, `.metallib`,
+//!   `.spv`) in a content-addressed disk cache, and emits a `manifest.json` loadable directly by
+//!   `siphon-cuda::jit::JitRegistry`.
+
+pub mod catalog;
+pub mod emit;
+pub mod jit;
+pub mod profile;
+pub mod target;
+
+pub use catalog::{KernelUnit, plan_units, synthesize_generic_dense_programs};
+pub use emit::{
+    EmittedUnit, MetalAotBundle, build_metal_aot, compile_metal_library, compile_vulkan_spirv,
+    emit_rust_host_bindings, emit_sources,
+};
+pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitCache};
+pub use profile::{
+    ENV_KERNEL_PROFILE, GenericDenseProfile, Inkling2Profile, ModelKernelProfile, Qwen4ExpertKind,
+    Qwen4Profile,
+};
+pub use target::{CpuSimd, EngineBackend, EngineTarget, cuda_arch_to_laminar, detect_nvidia_gpu};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn parses_qwen4_inkling2_and_llama_configs() {
+        let qwen4_json = r#"{
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048,
+                "moe_intermediate_size": 512,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "rms_norm_eps": 1e-6
+            },
+            "vision_config": {}
+        }"#;
+        let q4 = ModelKernelProfile::from_config_json(qwen4_json).expect("qwen4 config");
+        assert!(
+            matches!(q4, ModelKernelProfile::Qwen4(ref p) if p.hidden_size == 2048 && p.has_vision)
+        );
+
+        let inkling_json = r#"{
+            "text_config": {
+                "hidden_size": 2304,
+                "intermediate_size": 512,
+                "n_routed_experts": 128,
+                "num_experts_per_tok": 8,
+                "num_attention_heads": 18,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "rms_norm_eps": 1e-6,
+                "loop_config": { "core_start": 4, "core_end": 20, "num_passes": 2, "gate_rank": 64 }
+            }
+        }"#;
+        let ink = ModelKernelProfile::from_config_json(inkling_json).expect("inkling2 config");
+        assert!(matches!(ink, ModelKernelProfile::Inkling2(ref p) if p.hidden_size == 2304));
+
+        let llama_json = r#"{
+            "model_type": "llama",
+            "hidden_size": 4096,
+            "intermediate_size": 14336,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0
+        }"#;
+        let llama = ModelKernelProfile::from_config_json(llama_json).expect("llama config");
+        assert!(
+            matches!(llama, ModelKernelProfile::GenericDense(ref g) if g.arch_tag == "llama" && g.head_dim == 128)
+        );
+    }
+
+    #[test]
+    fn emits_all_four_backends_cross_platform() {
+        let tmp = std::env::temp_dir().join(format!("siphon-kernels-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let llama = ModelKernelProfile::from_config_json(
+            r#"{
+                "model_type": "llama",
+                "hidden_size": 2048,
+                "intermediate_size": 6144,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 4,
+                "rms_norm_eps": 1e-5
+            }"#,
+        )
+        .expect("llama profile");
+
+        // CUDA
+        let cuda_units = emit_sources(
+            &tmp.join("cuda"),
+            &EngineTarget::cuda("sm_120a", true, false),
+            &llama,
+        )
+        .expect("emit cuda");
+        assert_eq!(cuda_units.len(), 1);
+        assert!(cuda_units[0].source_bytes > 1000);
+
+        // Metal (pure declarative Qwen4 + generic)
+        let metal_q4 = emit_sources(
+            &tmp.join("metal-q4"),
+            &EngineTarget::Metal,
+            &ModelKernelProfile::Qwen4(Qwen4Profile::default()),
+        )
+        .expect("emit metal q4");
+        assert_eq!(metal_q4.len(), 1);
+        assert_eq!(metal_q4[0].stem, "qwen4_metal");
+        assert!(metal_q4[0].source_bytes > 5000);
+
+        // Vulkan GLSL 4.60
+        let vk_units =
+            emit_sources(&tmp.join("vulkan"), &EngineTarget::Vulkan, &llama).expect("emit vulkan");
+        assert_eq!(vk_units.len(), 7);
+        let first_vk = fs::read_to_string(&vk_units[0].source_path).expect("read vk");
+        assert!(first_vk.contains("#version 460"));
+
+        // CPU C++20 SIMD
+        let cpu_units = emit_sources(
+            &tmp.join("cpu"),
+            &EngineTarget::Cpu {
+                simd: CpuSimd::detect_host(),
+            },
+            &llama,
+        )
+        .expect("emit cpu");
+        assert_eq!(cpu_units.len(), 7);
+
+        // Source-only JIT cache cold -> warm hit check
+        let cache = KernelJitCache::new(tmp.join("cache"));
+        let cold = cache
+            .build_for_profile(&EngineTarget::Metal, &llama, false)
+            .expect("cold source cache");
+        assert_eq!(cold.cache_misses, 1);
+        assert!(cold.manifest_path.is_file());
+
+        let warm = cache
+            .build_for_profile(&EngineTarget::Metal, &llama, false)
+            .expect("warm source cache");
+        assert_eq!(warm.cache_hits, 1);
+        assert_eq!(warm.cache_misses, 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn compiles_declarative_metal_library_on_macos() {
+        // Verify real end-to-end Metal `.metallib` JIT compilation of Qwen 4 declarative suite!
+        let tmp = std::env::temp_dir().join(format!("siphon-kernels-metal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let cache = KernelJitCache::new(&tmp);
+        let profile = ModelKernelProfile::Qwen4(Qwen4Profile::default());
+        let cold = cache
+            .build_for_profile(&EngineTarget::Metal, &profile, true)
+            .expect("compile qwen4_metal.metallib via xcrun metal/metallib");
+        assert_eq!(cold.artifacts.len(), 1);
+        assert_eq!(cold.cache_misses, 1);
+        assert!(cold.artifacts[0].artifact_bytes > 1024);
+
+        let warm = cache
+            .build_for_profile(&EngineTarget::Metal, &profile, true)
+            .expect("warm cache hit for qwen4_metal.metallib");
+        assert_eq!(warm.cache_hits, 1);
+        assert_eq!(warm.cache_misses, 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

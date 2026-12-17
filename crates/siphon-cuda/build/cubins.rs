@@ -49,7 +49,7 @@ pub(super) fn build(arch: &str, cluster16: bool, fast_math: bool) -> String {
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let mut units = BTreeMap::new();
-    for (stem, source) in laminar::emit_bundles(&out_dir, arch) {
+    for (stem, source) in laminar::emit_bundles(&out_dir, arch, cluster16, fast_math) {
         let cubin = out_dir.join(&stem).with_extension("cubin");
         let previous = units.insert(
             OsString::from(&stem),

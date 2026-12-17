@@ -19,6 +19,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+siphon-kernels.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 cudarc.workspace = true
@@ -28,8 +29,8 @@ safetensors.workspace = true
 
 [build-dependencies]
 jobserver = "0.1"
-laminar-core.workspace = true
 sha2.workspace = true
+siphon-kernels.workspace = true
 
 [dev-dependencies]
 siphon.workspace = true

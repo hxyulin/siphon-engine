@@ -15,5 +15,8 @@ half.workspace = true
 rayon.workspace = true
 siphon.workspace = true
 
+[build-dependencies]
+siphon-kernels.workspace = true
+
 [lints]
 workspace = true

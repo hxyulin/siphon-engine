@@ -12,6 +12,29 @@ pub mod compute;
 pub mod glsl;
 pub mod probe;
 
+/// Build-time Laminar-generated Vulkan GLSL 4.60 shaders emitted by `siphon-kernels`.
+pub mod laminar_shaders {
+    use std::path::Path;
+
+    include!(concat!(env!("OUT_DIR"), "/laminar_shaders.rs"));
+
+    /// Content hash of all build-time Laminar Vulkan shaders.
+    pub const KERNELS_HASH: &str = env!("SIPHON_VULKAN_KERNELS_HASH");
+
+    /// Runs Mode B model-driven Vulkan shader synthesis & caching for `<model_dir>/config.json`.
+    pub fn jit_for_model_dir(
+        model_dir: &Path,
+        compile_spirv: bool,
+    ) -> anyhow::Result<siphon_kernels::JitBuildReport> {
+        let cache = siphon_kernels::KernelJitCache::default_root();
+        cache.build_for_model_dir(
+            model_dir,
+            &siphon_kernels::EngineTarget::Vulkan,
+            compile_spirv,
+        )
+    }
+}
+
 use std::{
     collections::{BTreeSet, HashMap},
     path::PathBuf,

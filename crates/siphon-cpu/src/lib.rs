@@ -6,6 +6,14 @@
 
 pub mod simd;
 
+/// Build-time Laminar-generated C++20 SIMD kernel sources emitted by `siphon-kernels`.
+pub mod laminar_kernels {
+    include!(concat!(env!("OUT_DIR"), "/laminar_cpu_kernels.rs"));
+
+    /// Content hash of all build-time Laminar CPU kernels.
+    pub const KERNELS_HASH: &str = env!("SIPHON_CPU_KERNELS_HASH");
+}
+
 use std::collections::HashMap;
 
 use anyhow::{Context as _, bail, ensure};

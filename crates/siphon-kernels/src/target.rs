@@ -1,0 +1,306 @@
+//! Cross-platform engine target descriptors and host GPU/CPU detection.
+
+use std::{fmt, process::Command};
+
+use anyhow::bail;
+use laminar_core::dsl::TargetArch;
+use serde::{Deserialize, Serialize};
+
+/// High-level inference backend targeted by Laminar kernel emission or JIT compilation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineBackend {
+    /// NVIDIA CUDA (`.cu` -> `.cubin`).
+    Cuda,
+    /// Apple Silicon Metal / Metal 4.1 MPP (`.metal` -> `.metallib`).
+    Metal,
+    /// Cross-vendor Vulkan 1.3 compute (`.comp` GLSL 4.60 -> `.spv` SPIR-V).
+    Vulkan,
+    /// Multi-core CPU C++20 SIMD (`.cpp` NEON / AVX2 / AVX-512).
+    Cpu,
+}
+
+impl EngineBackend {
+    /// Parses a backend name (`"cuda"`, `"metal"`, `"vulkan"`, `"cpu"`).
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cuda" => Ok(Self::Cuda),
+            "metal" => Ok(Self::Metal),
+            "vulkan" | "vk" => Ok(Self::Vulkan),
+            "cpu" => Ok(Self::Cpu),
+            other => {
+                bail!("unknown kernel backend `{other}`; expected cuda, metal, vulkan, or cpu")
+            }
+        }
+    }
+
+    /// Lowercase identifier used in cache directories and CLI output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cuda => "cuda",
+            Self::Metal => "metal",
+            Self::Vulkan => "vulkan",
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
+impl fmt::Display for EngineBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// CPU SIMD ISA flavor for Laminar C++20 lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CpuSimd {
+    /// ARM64 NEON.
+    Neon,
+    /// x86-64 AVX2 + FMA.
+    Avx2,
+    /// x86-64 AVX-512F/VL.
+    Avx512,
+}
+
+impl CpuSimd {
+    /// Best default SIMD target for the current host CPU.
+    #[must_use]
+    pub const fn detect_host() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self::Neon
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self::Avx2
+        }
+    }
+
+    /// Lowercase identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Neon => "neon",
+            Self::Avx2 => "avx2",
+            Self::Avx512 => "avx512",
+        }
+    }
+}
+
+/// Concrete hardware compilation target across all Siphon engines.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "backend", rename_all = "lowercase")]
+pub enum EngineTarget {
+    /// NVIDIA CUDA GPU architecture and compilation policy.
+    Cuda {
+        /// NVCC `--gpu-architecture` value (e.g. `"sm_120a"`, `"sm_89"`, `"sm_86"`, `"sm_80"`).
+        arch: String,
+        /// Whether 16-block thread-block clusters are enabled on GB202 Blackwell (`sm_120a`).
+        cluster16: bool,
+        /// Whether `--use_fast_math` is enabled.
+        fast_math: bool,
+    },
+    /// Apple Silicon Metal GPU (Metal 3.x / Metal 4.1 MPP).
+    Metal,
+    /// Vulkan 1.3 compute shader target (GLSL 4.60 + optional `VK_KHR_cooperative_matrix`).
+    Vulkan,
+    /// Multi-core CPU C++20 SIMD target.
+    Cpu {
+        /// Target SIMD instruction set.
+        simd: CpuSimd,
+    },
+}
+
+impl EngineTarget {
+    /// Constructs a CUDA target from an `sm_*` architecture string with sensible defaults.
+    #[must_use]
+    pub fn cuda(arch: impl Into<String>, cluster16: bool, fast_math: bool) -> Self {
+        let arch = arch.into();
+        let cluster16 = if arch == "sm_120a" { cluster16 } else { false };
+        Self::Cuda {
+            arch,
+            cluster16,
+            fast_math,
+        }
+    }
+
+    /// Detects the best default target for the current host OS and hardware.
+    #[must_use]
+    pub fn detect_host() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::Metal
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some((cc, name)) = detect_nvidia_gpu() {
+                let arch = match cc.as_str() {
+                    "8.0" => "sm_80".to_owned(),
+                    "8.6" => "sm_86".to_owned(),
+                    "8.9" => "sm_89".to_owned(),
+                    "12.0" => "sm_120a".to_owned(),
+                    other => format!("sm_{}", other.replace('.', "")),
+                };
+                let cluster16 = arch == "sm_120a"
+                    && (name.contains("RTX 5090") || name.contains("RTX PRO 6000"));
+                return Self::Cuda {
+                    arch,
+                    cluster16,
+                    fast_math: false,
+                };
+            }
+            Self::Cpu {
+                simd: CpuSimd::detect_host(),
+            }
+        }
+    }
+
+    /// Resolves an explicit backend choice (`"auto"`, `"cuda"`, `"metal"`, `"vulkan"`, `"cpu"`)
+    /// plus optional architecture override (e.g., `"sm_89"` or `"avx512"`).
+    pub fn resolve(backend: &str, arch_override: Option<&str>) -> anyhow::Result<Self> {
+        let normalized = backend.trim().to_ascii_lowercase();
+        if normalized == "auto" {
+            let mut detected = Self::detect_host();
+            if let (
+                Self::Cuda {
+                    arch, cluster16, ..
+                },
+                Some(ov),
+            ) = (&mut detected, arch_override)
+            {
+                ov.clone_into(arch);
+                if *arch != "sm_120a" {
+                    *cluster16 = false;
+                }
+            }
+            return Ok(detected);
+        }
+        match EngineBackend::parse(&normalized)? {
+            EngineBackend::Cuda => {
+                let (arch, cluster16) = if let Some(ov) = arch_override {
+                    (ov.to_owned(), ov == "sm_120a")
+                } else if let Self::Cuda {
+                    arch, cluster16, ..
+                } = Self::detect_host()
+                {
+                    (arch, cluster16)
+                } else {
+                    ("sm_120a".to_owned(), true)
+                };
+                Ok(Self::cuda(arch, cluster16, false))
+            }
+            EngineBackend::Metal => Ok(Self::Metal),
+            EngineBackend::Vulkan => Ok(Self::Vulkan),
+            EngineBackend::Cpu => {
+                let simd = match arch_override.map(str::to_ascii_lowercase).as_deref() {
+                    Some("neon" | "aarch64") => CpuSimd::Neon,
+                    Some("avx2") => CpuSimd::Avx2,
+                    Some("avx512" | "avx-512") => CpuSimd::Avx512,
+                    Some(other) => {
+                        bail!("unknown CPU SIMD arch `{other}`; expected neon, avx2, or avx512")
+                    }
+                    None => CpuSimd::detect_host(),
+                };
+                Ok(Self::Cpu { simd })
+            }
+        }
+    }
+
+    /// Returns the coarse [`EngineBackend`] for this target.
+    #[must_use]
+    pub const fn backend(&self) -> EngineBackend {
+        match self {
+            Self::Cuda { .. } => EngineBackend::Cuda,
+            Self::Metal => EngineBackend::Metal,
+            Self::Vulkan => EngineBackend::Vulkan,
+            Self::Cpu { .. } => EngineBackend::Cpu,
+        }
+    }
+
+    /// Maps this engine target onto Laminar's lowering [`TargetArch`].
+    #[must_use]
+    pub fn to_laminar_arch(&self) -> TargetArch {
+        match self {
+            Self::Cuda { arch, .. } => cuda_arch_to_laminar(arch),
+            Self::Metal => TargetArch::Metal,
+            Self::Vulkan => TargetArch::VulkanCoopMat,
+            Self::Cpu { simd } => match simd {
+                CpuSimd::Neon => TargetArch::CpuNeon,
+                CpuSimd::Avx2 => TargetArch::CpuAvx2,
+                CpuSimd::Avx512 => TargetArch::CpuAvx512,
+            },
+        }
+    }
+
+    /// Stable filesystem-safe identifier used as cache subdirectory / key prefix.
+    #[must_use]
+    pub fn cache_key(&self) -> String {
+        match self {
+            Self::Cuda {
+                arch,
+                cluster16,
+                fast_math,
+            } => format!(
+                "cuda-{arch}-c{}-fm{}",
+                u8::from(*cluster16),
+                u8::from(*fast_math)
+            ),
+            Self::Metal => "metal".to_owned(),
+            Self::Vulkan => "vulkan".to_owned(),
+            Self::Cpu { simd } => format!("cpu-{}", simd.as_str()),
+        }
+    }
+
+    /// Source file extension emitted for this target.
+    #[must_use]
+    pub const fn source_extension(&self) -> &'static str {
+        match self {
+            Self::Cuda { .. } => "cu",
+            Self::Metal => "metal",
+            Self::Vulkan => "comp",
+            Self::Cpu { .. } => "cpp",
+        }
+    }
+
+    /// Compiled artifact extension cached by JIT builds for this target.
+    #[must_use]
+    pub const fn artifact_extension(&self) -> &'static str {
+        match self {
+            Self::Cuda { .. } => "cubin",
+            Self::Metal => "metallib",
+            Self::Vulkan => "spv",
+            Self::Cpu { .. } => "cpp",
+        }
+    }
+}
+
+/// Maps an NVCC `sm_*` architecture string onto Laminar's [`TargetArch`].
+#[must_use]
+pub fn cuda_arch_to_laminar(arch: &str) -> TargetArch {
+    match arch {
+        "sm_75" => TargetArch::CudaSm75,
+        "sm_80" => TargetArch::CudaSm80,
+        "sm_86" => TargetArch::CudaSm86,
+        "sm_89" => TargetArch::CudaSm89,
+        "sm_90a" | "sm_90" => TargetArch::CudaSm90a,
+        _ => TargetArch::CudaSm120a,
+    }
+}
+
+/// Probes the first local NVIDIA GPU via `nvidia-smi`, returning `(compute_cap, gpu_name)`.
+#[must_use]
+pub fn detect_nvidia_gpu() -> Option<(String, String)> {
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=compute_cap,name", "--format=csv,noheader"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let line = text.lines().next()?.trim();
+    let (cc, name) = line.split_once(',')?;
+    Some((cc.trim().to_owned(), name.trim().to_owned()))
+}

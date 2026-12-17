@@ -84,6 +84,7 @@ fn main() {
         "SIPHON_CUDA_ARCH",
         "SIPHON_CLUSTER16",
         "SIPHON_FAST_MATH",
+        "SIPHON_KERNEL_PROFILE",
         "DOCS_RS",
     ] {
         println!("cargo::rerun-if-env-changed={var}");

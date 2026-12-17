@@ -465,6 +465,20 @@ impl JitRegistry {
         Self::from_dir(dir, KERNEL_ARCH, extra_includes)
     }
 
+    /// Builds or fetches cached Laminar CUDA cubins specialized to `<model_dir>/config.json`
+    /// via `siphon-kernels` (Mode B model-driven JIT) and returns a [`JitRegistry`] loaded from
+    /// the resulting `manifest.json`.
+    pub fn for_model_dir(
+        model_dir: &Path,
+    ) -> anyhow::Result<(Self, siphon_kernels::JitBuildReport)> {
+        let target =
+            siphon_kernels::EngineTarget::cuda(KERNEL_ARCH, cfg!(cluster16), cfg!(fast_math));
+        let cache = siphon_kernels::KernelJitCache::default_root();
+        let report = cache.build_for_model_dir(model_dir, &target, true)?;
+        let registry = Self::from_dir(&report.manifest_dir, KERNEL_ARCH, Vec::new())?;
+        Ok((registry, report))
+    }
+
     /// Loads an override registry rooted at `dir` for target `arch`.
     pub fn from_dir(
         dir: impl Into<PathBuf>,

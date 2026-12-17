@@ -7,6 +7,7 @@
 #[cfg(feature = "archive")]
 mod archive;
 mod bench;
+mod kernels;
 mod plan;
 pub mod sdk;
 mod serve;
@@ -117,6 +118,7 @@ fn command() -> Command {
             plan::command(),
             serve::command(),
             bench::command(),
+            kernels::command(),
             #[cfg(feature = "archive")]
             archive::command(),
             Command::new("completions")
@@ -167,6 +169,7 @@ pub fn run_cli() -> ExitCode {
         }
         "plan" => plan::run(matches),
         "bench" => bench::run(matches),
+        "kernels" => kernels::run(matches),
         "serve" => {
             let subcommand = command
                 .find_subcommand_mut("serve")
