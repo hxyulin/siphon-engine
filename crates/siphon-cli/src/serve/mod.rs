@@ -213,19 +213,7 @@ fn validate_arch_options(args: &Args, model_config: &siphon::ModelConfig) -> any
     if args.backend == Backend::Cuda && !caps.serve_cuda {
         anyhow::bail!(
             "architecture '{}' does not have a native CUDA backend yet \
-             (supported CUDA architectures: inkling2, qwen4_moe; try --backend mlx on Apple Silicon)",
-            model_config.arch()
-        );
-    }
-    if args.backend == Backend::Metal
-        && !matches!(
-            model_config,
-            siphon::ModelConfig::Transformer(_, cfg) if cfg.num_experts.is_none()
-        )
-    {
-        anyhow::bail!(
-            "architecture '{}' is not yet supported by --backend metal \
-             (supported dense transformers: llama, qwen2, qwen3, mistral, gemma; try --backend mlx)",
+             (supported CUDA architectures: inkling2, qwen4_moe)",
             model_config.arch()
         );
     }

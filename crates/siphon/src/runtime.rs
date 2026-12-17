@@ -1,6 +1,6 @@
 //! Shared, backend-agnostic inference runtime contracts.
 //!
-//! Backends (`siphon-cuda`, `siphon-mlx`, or a future `siphon-metal`) implement [`BatchModel`]
+//! Execution backends (`siphon-cuda` and future Laminar-backed backends) implement [`BatchModel`]
 //! so the HTTP server and continuous-batching scheduler in `siphon-cli` do not need
 //! per-architecture or per-backend event loops.
 
@@ -9,10 +9,6 @@
 pub enum BackendKind {
     /// NVIDIA CUDA on Linux (`siphon-cuda`).
     Cuda,
-    /// Apple Silicon MLX-LM (`siphon-mlx`).
-    Mlx,
-    /// Future native Apple Silicon Metal backend (`siphon-metal`).
-    Metal,
 }
 
 impl BackendKind {
@@ -21,8 +17,6 @@ impl BackendKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Cuda => "CUDA",
-            Self::Mlx => "MLX",
-            Self::Metal => "Metal",
         }
     }
 }

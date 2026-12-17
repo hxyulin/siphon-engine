@@ -21,18 +21,12 @@ const DECODE_FLOOR: f64 = 20.0;
 pub(super) enum Backend {
     /// CUDA on NVIDIA GPUs under Linux and Windows.
     Cuda,
-    /// Baseline MLX-LM on Apple Silicon.
-    Mlx,
-    /// Native zero-Python Apple Silicon Metal engine (`siphon-metal`).
-    Metal,
 }
 
 impl Backend {
     fn native() -> Option<Self> {
         if cfg!(any(target_os = "linux", target_os = "windows")) {
             Some(Self::Cuda)
-        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            Some(Self::Mlx)
         } else {
             None
         }
@@ -41,23 +35,18 @@ impl Backend {
     fn is_supported_on(self, native: Option<Self>) -> bool {
         match self {
             Self::Cuda => native == Some(Self::Cuda),
-            Self::Mlx | Self::Metal => native == Some(Self::Mlx),
         }
     }
 
     const fn to_kind(self) -> siphon::BackendKind {
         match self {
             Self::Cuda => siphon::BackendKind::Cuda,
-            Self::Mlx => siphon::BackendKind::Mlx,
-            Self::Metal => siphon::BackendKind::Metal,
         }
     }
 
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Cuda => "CUDA",
-            Self::Mlx => "MLX",
-            Self::Metal => "Metal",
         }
     }
 }
@@ -280,9 +269,9 @@ struct GpuOptions {
 
 #[derive(clap::Args)]
 struct FormatOptions {
-    /// Set the dense weight format (CUDA: auto, fp8, int8, bf16, nvfp4, nvfp4-all; Metal: q4, q4-g64, fp16).
+    /// Set the dense weight format (auto, fp8, int8, bf16, nvfp4, nvfp4-all).
     #[arg(long, value_name = "FORMAT", default_value = "fp8",
-          value_parser = ["auto", "fp8", "int8", "bf16", "fp16", "q4", "q4-g64", "nvfp4", "nvfp4-all"])]
+          value_parser = ["auto", "fp8", "int8", "bf16", "nvfp4", "nvfp4-all"])]
     weights: String,
     /// Set the Qwen 4 GDN recurrent state precision (fp16, bf16, fp8, or f32).
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
@@ -430,94 +419,16 @@ impl Args {
         let Some(backend) = backend else {
             return Err(command.error(
                 clap::error::ErrorKind::InvalidValue,
-                "serving requires Linux or Windows with CUDA, or Apple Silicon macOS with MLX",
+                "serving requires Linux or Windows with CUDA",
             ));
         };
         if !backend.is_supported_on(native) {
             let platform = match backend {
                 Backend::Cuda => "Linux or Windows with an NVIDIA GPU",
-                Backend::Mlx | Backend::Metal => "Apple Silicon macOS",
             };
             return Err(command.error(
                 clap::error::ErrorKind::InvalidValue,
                 format!("the {} backend requires {platform}", backend.name()),
-            ));
-        }
-        if matches!(backend, Backend::Mlx | Backend::Metal) {
-            let cuda_only = command.get_arguments().find_map(|arg| {
-                let long = arg.get_long()?;
-                let supported = match backend {
-                    Backend::Mlx => matches!(
-                        long,
-                        "backend"
-                            | "host"
-                            | "port"
-                            | "name"
-                            | "queue"
-                            | "drain-timeout"
-                            | "keepalive-after"
-                            | "default-max-tokens"
-                            | "default-reasoning-effort"
-                            | "cors-origin"
-                            | "context"
-                            | "prefill-chunk"
-                            | "greedy"
-                    ),
-                    Backend::Metal => matches!(
-                        long,
-                        "backend"
-                            | "host"
-                            | "port"
-                            | "name"
-                            | "queue"
-                            | "drain-timeout"
-                            | "keepalive-after"
-                            | "default-max-tokens"
-                            | "default-reasoning-effort"
-                            | "cors-origin"
-                            | "context"
-                            | "streams"
-                            | "weights"
-                            | "greedy"
-                    ),
-                    Backend::Cuda => true,
-                };
-                (!supported
-                    && matches.value_source(arg.get_id().as_str())
-                        == Some(ValueSource::CommandLine))
-                .then(|| long.to_owned())
-            });
-            if let Some(flag) = cuda_only {
-                return Err(command.error(
-                    clap::error::ErrorKind::InvalidValue,
-                    format!("--{flag} is only supported by the CUDA backend"),
-                ));
-            }
-        }
-        if backend == Backend::Cuda
-            && matches!(cli.formats.weights.as_str(), "fp16" | "q4" | "q4-g64")
-        {
-            return Err(command.error(
-                clap::error::ErrorKind::InvalidValue,
-                format!(
-                    "--weights {} is only supported by the Metal backend",
-                    cli.formats.weights
-                ),
-            ));
-        }
-        if backend == Backend::Metal
-            && matches.value_source("weights") == Some(ValueSource::CommandLine)
-            && !matches!(
-                cli.formats.weights.as_str(),
-                "auto" | "q4" | "q4-g64" | "fp16" | "bf16"
-            )
-        {
-            return Err(command.error(
-                clap::error::ErrorKind::InvalidValue,
-                format!(
-                    "--weights {} is not supported by the Metal backend (expected q4, q4-g64, fp16, or auto)",
-                    cli.formats.weights
-                ),
             ));
         }
         if let Some(preset) = cli.preset {
@@ -671,18 +582,12 @@ impl Cli {
         };
         let default_max_tokens = server.default_max_tokens.filter(|&n| n > 0);
         let auto_weights = formats.weights == "auto";
-        let metal_weights = match formats.weights.as_str() {
-            "fp16" | "bf16" => "fp16".to_owned(),
-            "q4-g64" => "q4-g64".to_owned(),
-            _ => "q4".to_owned(),
-        };
 
         Ok(Args {
             backend,
             engine: engine::Options {
                 model_dir: model_dir.clone(),
                 backend: backend.to_kind(),
-                metal_weights,
                 capacity: gpu.context,
                 memory: gpu.memory,
                 margin: gpu.margin,
@@ -867,119 +772,24 @@ mod tests {
     }
 
     #[test]
-    fn mlx_defaults_on_apple_silicon_and_accepts_shared_flags() {
-        let args = parse_on(
-            Backend::Mlx,
-            [
-                "model",
-                "--context",
-                "4096",
-                "--prefill-chunk",
-                "512",
-                "--greedy",
-            ],
-        )
-        .unwrap_or_else(|error| panic!("MLX flags were rejected: {error}"));
-        assert_eq!(args.backend, Backend::Mlx);
-        assert_eq!(args.engine.capacity, Some(4096));
-        assert_eq!(args.engine.prefill_chunk, Some(512));
-        assert!(args.engine.greedy);
-    }
-
-    #[test]
-    fn mlx_rejects_cuda_flags_and_cross_platform_selection() {
-        for (native, flags, message) in [
-            (
-                Backend::Mlx,
-                ["--streams", "2"],
-                "--streams is only supported by the CUDA backend",
-            ),
-            (
-                Backend::Mlx,
-                ["--backend", "cuda"],
-                "CUDA backend requires Linux",
-            ),
-            (
-                Backend::Cuda,
-                ["--backend", "mlx"],
-                "MLX backend requires Apple Silicon",
-            ),
-            (
-                Backend::Cuda,
-                ["--backend", "metal"],
-                "Metal backend requires Apple Silicon",
-            ),
-        ] {
-            let Err(error) = parse_on(native, ["model"].into_iter().chain(flags)) else {
-                panic!("{flags:?} accepted for {native:?}");
-            };
-            assert!(error.to_string().contains(message), "{error}");
-        }
-    }
-
-    #[test]
-    fn metal_backend_parses_on_apple_silicon_with_streams_and_weights() {
-        let args = parse_on(
-            Backend::Mlx,
-            [
-                "model",
-                "--backend",
-                "metal",
-                "--context",
-                "4096",
-                "--streams",
-                "4",
-                "--weights",
-                "fp16",
-                "--greedy",
-            ],
-        )
-        .unwrap_or_else(|error| panic!("Metal flags were rejected: {error}"));
-        assert_eq!(args.backend, Backend::Metal);
-        assert_eq!(args.engine.backend, siphon::BackendKind::Metal);
-        assert_eq!(args.engine.capacity, Some(4096));
-        assert_eq!(args.engine.streams, 4);
-        assert_eq!(args.engine.metal_weights, "fp16");
-        assert!(args.engine.greedy);
-
-        // Default Metal weight format is Q4
-        let default_q4 = parse_on(Backend::Mlx, ["model", "--backend", "metal"])
-            .unwrap_or_else(|error| panic!("Metal default flags rejected: {error}"));
-        assert_eq!(default_q4.engine.metal_weights, "q4");
-
-        // Metal supports affine group-64 4-bit weights (`--weights q4-g64`)
-        let q4_g64 = parse_on(
-            Backend::Mlx,
-            ["model", "--backend", "metal", "--weights", "q4-g64"],
-        )
-        .unwrap_or_else(|error| panic!("Metal q4-g64 weight flag rejected: {error}"));
-        assert_eq!(q4_g64.engine.metal_weights, "q4-g64");
-
-        // Metal-only weight format q4-g64 is rejected on CUDA
-        let cuda_err = parse_on(
-            Backend::Cuda,
-            ["model", "--backend", "cuda", "--weights", "q4-g64"],
-        )
-        .err()
-        .expect("q4-g64 should be rejected on CUDA");
+    fn cuda_backend_rejected_when_no_native_backend() {
+        let mut command = crate::command();
+        let matches = command
+            .try_get_matches_from_mut(["siphon", "serve", "model", "--backend", "cuda"])
+            .expect("argument parsing failed");
+        let matches = matches
+            .subcommand_matches("serve")
+            .expect("serve subcommand missing");
+        let mut command = command
+            .find_subcommand("serve")
+            .cloned()
+            .expect("serve subcommand was defined");
+        let Err(error) = Args::parse(&mut command, matches, None) else {
+            panic!("CUDA backend accepted without native platform support");
+        };
         assert!(
-            cuda_err
-                .to_string()
-                .contains("--weights q4-g64 is only supported by the Metal backend"),
-            "unexpected error: {cuda_err}"
-        );
-
-        // CUDA-only flags are rejected under --backend metal
-        let err = parse_on(
-            Backend::Mlx,
-            ["model", "--backend", "metal", "--offload-experts", "4"],
-        )
-        .err()
-        .expect("CUDA-only flag accepted on Metal");
-        assert!(
-            err.to_string()
-                .contains("--offload-experts is only supported by the CUDA backend"),
-            "{err}"
+            error.to_string().contains("CUDA backend requires Linux"),
+            "{error}"
         );
     }
 

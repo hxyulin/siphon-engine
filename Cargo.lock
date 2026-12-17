@@ -1921,8 +1921,6 @@ dependencies = [
  "shlex",
  "siphon-cuda",
  "siphon-engine",
- "siphon-metal",
- "siphon-mlx",
  "tempfile",
  "tokenizers",
  "tokio",
@@ -1980,31 +1978,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
-]
-
-[[package]]
-name = "siphon-metal"
-version = "0.2.1"
-dependencies = [
- "anyhow",
- "cc",
- "half",
- "libc",
- "rayon",
- "safetensors",
- "serde",
- "serde_json",
- "sha2",
- "siphon-engine",
-]
-
-[[package]]
-name = "siphon-mlx"
-version = "0.2.1"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
 ]
 
 [[package]]

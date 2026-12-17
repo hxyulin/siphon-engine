@@ -352,8 +352,6 @@ pub struct Options {
     pub model_dir: PathBuf,
     /// Execution backend selected via `--backend`.
     pub backend: siphon::BackendKind,
-    /// Weight format for `--backend metal` (`q4`, `q4-g64`, or `fp16`).
-    pub metal_weights: String,
     /// Positions of the KV cache pool, which every running request shares and one request
     /// may fill: prompts and generated tokens. `None` takes
     /// the most that fit the memory budget.
@@ -494,12 +492,7 @@ impl Options {
     pub fn for_model_dir(model_dir: impl Into<PathBuf>) -> Self {
         Self {
             model_dir: model_dir.into(),
-            backend: if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-                siphon::BackendKind::Mlx
-            } else {
-                siphon::BackendKind::Cuda
-            },
-            metal_weights: "q4".to_owned(),
+            backend: siphon::BackendKind::Cuda,
             capacity: None,
             memory: None,
             margin: None,
@@ -708,44 +701,20 @@ impl Engine {
     }
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "windows",
-    all(target_os = "macos", target_arch = "aarch64")
-)))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn start(
     _options: &Options,
     _stop: Vec<u32>,
     _warmup: Vec<u32>,
     _calibrate: Vec<u32>,
 ) -> anyhow::Result<Engine> {
-    anyhow::bail!("the engine requires Linux/Windows with CUDA or Apple Silicon macOS with MLX")
+    anyhow::bail!("the engine requires Linux/Windows with CUDA")
 }
 
 mod batch;
 pub use batch::start_continuous_batch as start_batch_model;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod qwen4;
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod metal;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod mlx;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub fn start(
-    options: &Options,
-    stop: Vec<u32>,
-    warmup: Vec<u32>,
-    calibrate: Vec<u32>,
-) -> anyhow::Result<Engine> {
-    match options.backend {
-        siphon::BackendKind::Metal => metal::start(options, stop),
-        siphon::BackendKind::Mlx => mlx::start(options, stop, warmup, calibrate),
-        siphon::BackendKind::Cuda => {
-            anyhow::bail!("the CUDA backend requires Linux or Windows with an NVIDIA GPU")
-        }
-    }
-}
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use cuda::start;
