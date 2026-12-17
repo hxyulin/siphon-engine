@@ -432,12 +432,8 @@ impl Attention {
     ///
     /// Returns an error if the CUDA driver cannot load the modules or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        Self::from_modules(
-            ctx,
-            &load_module(ctx, "attention_decode", cubin!("attention_decode"))?,
-            &load_module(ctx, "attention_prefill", cubin!("attention_prefill"))?,
-            &load_module(ctx, "attention_rows", cubin!("attention_rows"))?,
-        )
+        let cubins = crate::gpu::Cubins::from_env()?;
+        Self::load_with(ctx, &cubins)
     }
 
     pub(crate) fn load_with(
@@ -464,11 +460,12 @@ impl Attention {
     ///
     /// Returns an error if a module or a required entry point cannot be loaded.
     pub unsafe fn load_cubin(ctx: &Arc<CudaContext>, bytes: &[u8]) -> anyhow::Result<Self> {
+        let cubins = crate::gpu::Cubins::from_env()?;
         Self::from_modules(
             ctx,
             &load_module(ctx, "attention_decode", bytes)?,
-            &load_module(ctx, "attention_prefill", cubin!("attention_prefill"))?,
-            &load_module(ctx, "attention_rows", cubin!("attention_rows"))?,
+            &cubins.load(ctx, "attention_prefill", cubin!("attention_prefill"))?,
+            &cubins.load(ctx, "attention_rows", cubin!("attention_rows"))?,
         )
     }
 

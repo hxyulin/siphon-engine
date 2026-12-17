@@ -738,7 +738,19 @@ impl Model {
     ) -> anyhow::Result<Self> {
         let ctx = gpu.context();
         let stream = Arc::clone(gpu.stream());
-        let kernels = Kernels::load(ctx, &crate::gpu::Cubins::from_env()?)?;
+        let cubins = crate::gpu::Cubins::for_profile(
+            &siphon_kernels::ModelKernelProfile::Inkling2(siphon_kernels::Inkling2Profile {
+                hidden_size: config.hidden_size,
+                intermediate_size: config.intermediate_size,
+                num_experts: config.n_routed_experts,
+                top_k: config.num_experts_per_tok,
+                head_dim: config.head_dim,
+                num_q_heads: config.num_attention_heads,
+                num_kv_heads: config.num_key_value_heads,
+                rms_norm_eps: config.rms_norm_eps,
+            }),
+        )?;
+        let kernels = Kernels::load(ctx, &cubins)?;
         let lm_head_format = weights.lm_head_format.unwrap_or(match weight_format {
             WeightFormat::Bf16 => LmHeadFormat::Bf16,
             WeightFormat::Fp8 => LmHeadFormat::Fp8,

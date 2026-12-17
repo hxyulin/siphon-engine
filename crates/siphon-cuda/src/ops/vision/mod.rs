@@ -14,7 +14,7 @@ use cudarc::driver::{
 };
 use half::bf16;
 
-use crate::gpu::{cubin, load_module};
+use crate::gpu::cubin;
 
 /// Width of the tower, heads and head width, `kDim` and `kHeadDim` in the kernels.
 pub const DIM: usize = 1024;
@@ -113,7 +113,8 @@ impl Vision {
     ///
     /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "vision", cubin!("vision"))?;
+        let cubins = crate::gpu::Cubins::from_env()?;
+        let module = cubins.load(ctx, "vision", cubin!("vision"))?;
         let f = |name: &str| module.load_function(name);
         Ok(Self {
             f32_to_bf16: f("vision_f32_to_bf16")?,

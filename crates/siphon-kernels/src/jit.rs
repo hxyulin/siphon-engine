@@ -20,8 +20,9 @@ use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    catalog::plan_units,
     emit::{
-        EmittedUnit, compile_metal_library, compile_vulkan_spirv, emit_sources,
+        EmittedUnit, compile_metal_library, compile_vulkan_spirv, emit_sources, render_unit_source,
         resolve_metal_developer_dir, sha256_hex, write_if_changed,
     },
     profile::ModelKernelProfile,
@@ -129,6 +130,113 @@ impl KernelJitCache {
     ) -> anyhow::Result<JitBuildReport> {
         let profile = ModelKernelProfile::from_model_dir(model_dir)?;
         self.build_for_profile(target, &profile, compile_binaries)
+    }
+
+    /// Compiles or fetches a single CUDA module by canonical `stem` (e.g. `"norm"`, `"linear_fp8"`,
+    /// `"laminar_qwen4"`) into the content-addressed cache.
+    ///
+    /// Used by `siphon-cuda`'s default JIT-first loader when an individual operator or unit test
+    /// loads one module without pre-warming an entire model profile.
+    pub fn compile_cuda_module(
+        &self,
+        target: &EngineTarget,
+        stem: &str,
+    ) -> anyhow::Result<CachedKernelArtifact> {
+        if target.backend() != EngineBackend::Cuda {
+            bail!(
+                "compile_cuda_module requires a CUDA target, got {}",
+                target.backend()
+            );
+        }
+        let target_key = target.cache_key();
+        let target_dir = self.root.join(&target_key);
+        let src_dir = target_dir.join("src").join("single");
+        let obj_dir = target_dir.join("obj");
+        fs::create_dir_all(&src_dir)?;
+        fs::create_dir_all(&obj_dir)?;
+
+        let all_units = plan_units(target, &ModelKernelProfile::All)?;
+        let unit = all_units
+            .into_iter()
+            .find(|u| u.stem() == stem)
+            .with_context(|| format!("unknown CUDA kernel module `{stem}`"))?;
+
+        let source = render_unit_source(&unit, EngineBackend::Cuda, target.to_laminar_arch())?;
+        let source_path = src_dir.join(format!("{stem}.cu"));
+        let source_sha256 = sha256_hex(source.as_bytes());
+        let source_bytes = source.len();
+        write_if_changed(&source_path, source.as_bytes())?;
+
+        let emitted = EmittedUnit {
+            stem: stem.to_owned(),
+            source_path,
+            source_sha256,
+            source_bytes,
+        };
+        let compiler_sig = detect_compiler_signature(target);
+        compile_or_fetch_unit(&emitted, target, &obj_dir, &compiler_sig, true)
+    }
+
+    /// Builds a self-contained, relocatable prebuilt kernel bundle in `bundle_dir` containing
+    /// compiled binaries (`.cubin` / `.metallib` / `.spv`) and a relative-path `manifest.json`
+    /// with SHA-256 provenance digests.
+    ///
+    /// The resulting directory can be distributed separately from the `siphon` engine binary and
+    /// loaded directly via `--kernels <bundle_dir>` or `SIPHON_JIT_DIR=<bundle_dir>`.
+    pub fn pack_bundle(
+        &self,
+        target: &EngineTarget,
+        profile: &ModelKernelProfile,
+        bundle_dir: &Path,
+        compile_binaries: bool,
+    ) -> anyhow::Result<JitBuildReport> {
+        let mut report = self.build_for_profile(target, profile, compile_binaries)?;
+        fs::create_dir_all(bundle_dir)
+            .with_context(|| format!("creating kernel bundle dir {}", bundle_dir.display()))?;
+
+        let mut packed_artifacts = Vec::with_capacity(report.artifacts.len());
+        for art in &report.artifacts {
+            let ext = art
+                .artifact_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or(target.artifact_extension());
+            let rel_name = format!("{}.{ext}", art.stem);
+            let dest_path = bundle_dir.join(&rel_name);
+            let bytes = fs::read(&art.artifact_path).with_context(|| {
+                format!("reading cached artifact {}", art.artifact_path.display())
+            })?;
+            write_if_changed(&dest_path, &bytes)?;
+            packed_artifacts.push(CachedKernelArtifact {
+                stem: art.stem.clone(),
+                source_path: art.source_path.clone(),
+                artifact_path: PathBuf::from(rel_name),
+                source_sha256: art.source_sha256.clone(),
+                artifact_sha256: art.artifact_sha256.clone(),
+                artifact_bytes: art.artifact_bytes,
+                cache_hit: art.cache_hit,
+            });
+        }
+
+        let manifest_arch = match target {
+            EngineTarget::Cuda { arch, .. } => arch.as_str(),
+            _ => report.target.as_str(),
+        };
+        let manifest_path = write_jit_manifest(
+            bundle_dir,
+            manifest_arch,
+            &report.profile,
+            target.backend(),
+            &packed_artifacts,
+        )?;
+        // Resolve relative artifact paths back to bundle_dir in the returned report for display.
+        for art in &mut packed_artifacts {
+            art.artifact_path = bundle_dir.join(&art.artifact_path);
+        }
+        report.manifest_dir = bundle_dir.to_path_buf();
+        report.manifest_path = manifest_path;
+        report.artifacts = packed_artifacts;
+        Ok(report)
     }
 
     /// Emits and (when `compile_binaries` is `true`) compiles & caches all units for `(target, profile)`.

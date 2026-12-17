@@ -18,6 +18,7 @@ name = "archive"
 required-features = ["archive"]
 
 [features]
+aot-embed = ["siphon-cuda/aot-embed"]
 archive = ["serde_json/raw_value", "dep:tempfile", "dep:zstd"]
 ffmpeg = ["dep:ffmpeg-next"]
 http-zstd = ["tower-http/compression-zstd", "tower-http/decompression-zstd", "dep:zstd"]

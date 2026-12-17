@@ -1147,13 +1147,28 @@ impl<T> DeviceOut<T> for ArenaSlice<T> {
     }
 }
 
-/// Bytes of the cubin that `build.rs` compiled from the matching source listed in `src/ops/cubins.txt`.
+/// Bytes of the cubin that `build.rs` compiled when `--features aot-embed` is enabled, or `None`
+/// in the default JIT-first build (which compiles & caches cubins on demand via `siphon-kernels`
+/// or loads a separate `--kernels` / `SIPHON_JIT_DIR` bundle).
 macro_rules! cubin {
-    ($name:literal) => {
-        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cubin"))
-    };
+    ($name:literal) => {{
+        #[cfg(feature = "aot-embed")]
+        {
+            Some(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cubin")).as_slice())
+        }
+        #[cfg(not(feature = "aot-embed"))]
+        {
+            let _ = $name;
+            None::<&'static [u8]>
+        }
+    }};
 }
 pub(crate) use cubin;
+
+/// Returns the [`siphon_kernels::EngineTarget`] matching this CUDA build's architecture flags.
+fn current_cuda_target() -> siphon_kernels::EngineTarget {
+    siphon_kernels::EngineTarget::cuda(KERNEL_ARCH, cfg!(cluster16), cfg!(fast_math))
+}
 
 /// Cubin selection for constructing operators. Operators keep the resolved functions.
 #[derive(Default)]
@@ -1174,6 +1189,47 @@ impl<'a> Cubins<'a> {
         })
     }
 
+    /// Creates a cubin loader tailored to `profile`.
+    ///
+    /// Precedence:
+    /// 1. Explicit `--kernels` / `SIPHON_JIT_DIR` / `SIPHON_JIT_CACHE` bundle if configured.
+    /// 2. Embedded AOT cubins when built with `--features aot-embed`.
+    /// 3. Default JIT-first mode: compiles/fetches all modules for `profile` in parallel via
+    ///    `siphon_kernels::KernelJitCache` (`~/.cache/siphon/laminar/`) and loads them through
+    ///    the generated `manifest.json`.
+    pub(crate) fn for_profile(
+        profile: &siphon_kernels::ModelKernelProfile,
+    ) -> anyhow::Result<Self> {
+        let env_jit = crate::jit::JitRegistry::from_env()?;
+        if env_jit.is_enabled() || cfg!(feature = "aot-embed") {
+            return Ok(Self {
+                replacements: None,
+                used: RefCell::default(),
+                jit: env_jit,
+            });
+        }
+        let target = current_cuda_target();
+        let cache = siphon_kernels::KernelJitCache::default_root();
+        let report = cache.build_for_profile(&target, profile, true)?;
+        if report.cache_misses > 0 {
+            eprintln!(
+                "[siphon-jit] compiled {misses}/{total} CUDA kernels for {target} ({profile}) in {ms} ms (cached at {dir})",
+                misses = report.cache_misses,
+                total = report.artifacts.len(),
+                target = report.target,
+                profile = report.profile,
+                ms = report.elapsed_ms,
+                dir = cache.root().display(),
+            );
+        }
+        let jit = crate::jit::JitRegistry::from_dir(&report.manifest_dir, KERNEL_ARCH, Vec::new())?;
+        Ok(Self {
+            replacements: None,
+            used: RefCell::default(),
+            jit,
+        })
+    }
+
     /// # Safety
     ///
     /// The replacement cubins must match the ABI and launch contracts of their named modules.
@@ -1189,7 +1245,7 @@ impl<'a> Cubins<'a> {
         &self,
         ctx: &Arc<CudaContext>,
         name: &'static str,
-        embedded: &[u8],
+        embedded: Option<&[u8]>,
     ) -> anyhow::Result<Arc<CudaModule>> {
         if let Some(bytes) = self.replacements.and_then(|map| map.get(name)) {
             ensure!(
@@ -1202,7 +1258,18 @@ impl<'a> Cubins<'a> {
         if let Some(module) = self.jit.load_module_override(ctx, name)? {
             return Ok(module);
         }
-        load_module(ctx, name, embedded)
+        if let Some(bytes) = embedded {
+            return load_module(ctx, name, bytes);
+        }
+        // Default JIT-first fallback for single-module / standalone operator loads.
+        let target = current_cuda_target();
+        let cache = siphon_kernels::KernelJitCache::default_root();
+        let artifact = cache
+            .compile_cuda_module(&target, name)
+            .with_context(|| format!("JIT-compiling CUDA module `{name}` for {KERNEL_ARCH}"))?;
+        let bytes = std::fs::read(&artifact.artifact_path)
+            .with_context(|| format!("reading JIT cubin {}", artifact.artifact_path.display()))?;
+        load_module(ctx, name, &bytes)
     }
 
     /// Loads `fn_name`, checking for a per-function JIT/cubin/PTX override before falling back to

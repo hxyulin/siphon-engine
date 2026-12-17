@@ -17,6 +17,7 @@ use std::{
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
+    sync::RwLock,
 };
 
 use anyhow::{Context as _, bail, ensure};
@@ -34,6 +35,23 @@ use cudarc::{
 
 /// Build-time CUDA target architecture (`SIPHON_CUDA_ARCH`, e.g. `sm_120a` or `sm_89`).
 pub const KERNEL_ARCH: &str = env!("SIPHON_CUDA_ARCH");
+
+/// Process-wide kernel bundle directory configured via CLI `--kernels <DIR>`.
+static KERNEL_BUNDLE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Configures an explicit prebuilt kernel bundle directory (e.g. from `--kernels <DIR>`)
+/// checked ahead of `SIPHON_JIT_DIR` and auto-JIT.
+pub fn set_kernel_bundle_dir(dir: Option<PathBuf>) {
+    if let Ok(mut guard) = KERNEL_BUNDLE_DIR.write() {
+        *guard = dir;
+    }
+}
+
+/// Returns the currently configured CLI kernel bundle directory, if any.
+#[must_use]
+pub fn kernel_bundle_dir() -> Option<PathBuf> {
+    KERNEL_BUNDLE_DIR.read().ok().and_then(|g| g.clone())
+}
 
 /// Environment variable pointing directly at a directory of kernel overrides.
 pub const ENV_JIT_DIR: &str = "SIPHON_JIT_DIR";
@@ -436,6 +454,16 @@ impl JitRegistry {
     /// When neither `SIPHON_JIT_DIR` nor `SIPHON_JIT_CACHE=1` is set, returns a disabled registry
     /// immediately without touching the filesystem.
     pub fn from_env() -> anyhow::Result<Self> {
+        let extra_includes = parse_include_env(env::var_os(ENV_JIT_INCLUDE).as_deref());
+        if let Some(dir) = kernel_bundle_dir() {
+            if !dir.is_dir() {
+                bail!(
+                    "--kernels={} does not exist or is not a directory",
+                    dir.display()
+                );
+            }
+            return Self::from_dir(dir, KERNEL_ARCH, extra_includes);
+        }
         let jit_dir = env::var(ENV_JIT_DIR).ok();
         let jit_cache = env::var(ENV_JIT_CACHE).ok();
         if jit_dir.as_deref().is_none_or(|s| s.trim().is_empty())
@@ -461,7 +489,6 @@ impl JitRegistry {
             }
             return Ok(Self::disabled());
         }
-        let extra_includes = parse_include_env(env::var_os(ENV_JIT_INCLUDE).as_deref());
         Self::from_dir(dir, KERNEL_ARCH, extra_includes)
     }
 

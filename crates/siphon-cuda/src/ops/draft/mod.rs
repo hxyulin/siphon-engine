@@ -11,7 +11,7 @@ use cudarc::driver::{
 };
 use half::bf16;
 
-use crate::gpu::{DeviceIn, DeviceOut, KernelArgs, cubin, load_module};
+use crate::gpu::{DeviceIn, DeviceOut, KernelArgs, cubin};
 use crate::ops::{check_len, linear::launch_by_value, set_max_dynamic_smem};
 use crate::vmm::{PagePool, Pooled};
 use crate::weights::draft::{HEAD_DIM, HIDDEN, KV_HEADS, RANK, TAPS};
@@ -838,7 +838,8 @@ impl DraftKernels {
     ///
     /// Returns an error if the CUDA driver cannot load the module or a kernel entry point.
     pub fn load(ctx: &Arc<CudaContext>) -> anyhow::Result<Self> {
-        let module = load_module(ctx, "draft", cubin!("draft"))?;
+        let cubins = crate::gpu::Cubins::from_env()?;
+        let module = cubins.load(ctx, "draft", cubin!("draft"))?;
         let f = |name: &str| module.load_function(name);
         let attention = f("draft_attention")?;
         let attention_g4 = f("draft_attention_g4")?;

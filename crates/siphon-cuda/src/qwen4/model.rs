@@ -4546,7 +4546,29 @@ impl Qwen4Model {
         let aux_stream = gpu.context().new_stream()?;
         let fork_event = sync_event(&stream)?;
         let join_event = sync_event(&aux_stream)?;
-        let cubins = Cubins::from_env()?;
+        let expert_kind = match weights.expert_format() {
+            crate::qwen4::Qwen4ExpertFormat::Nvfp4 => siphon_kernels::Qwen4ExpertKind::Nvfp4,
+            crate::qwen4::Qwen4ExpertFormat::Hint4L | crate::qwen4::Qwen4ExpertFormat::Hint4XL => {
+                siphon_kernels::Qwen4ExpertKind::Hint4Xl
+            }
+            crate::qwen4::Qwen4ExpertFormat::Bf16
+            | crate::qwen4::Qwen4ExpertFormat::Fp8Block128 => siphon_kernels::Qwen4ExpertKind::Fp8,
+            crate::qwen4::Qwen4ExpertFormat::Mixed => siphon_kernels::Qwen4ExpertKind::All,
+        };
+        let cubins = Cubins::for_profile(&siphon_kernels::ModelKernelProfile::Qwen4(
+            siphon_kernels::Qwen4Profile {
+                hidden_size: config.hidden_size,
+                intermediate_size: config.moe_intermediate_size,
+                num_experts: config.num_experts,
+                top_k: config.num_experts_per_tok,
+                head_dim: config.head_dim,
+                num_q_heads: config.num_attention_heads,
+                num_kv_heads: config.num_key_value_heads,
+                rms_norm_eps: config.rms_norm_eps,
+                has_vision: false,
+                expert_kind,
+            },
+        ))?;
         let linear = DenseLinear::load_with(gpu.context(), &stream, &cubins)?;
         let ops = Qwen4Ops::load_with(gpu.context(), &cubins)?;
         let sample = Sample::load_with(gpu.context(), &cubins)?;

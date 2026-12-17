@@ -16,6 +16,9 @@ struct Args {
     /// Directory containing the model configuration and weights.
     #[arg(value_name = "MODEL_DIR", value_hint = ValueHint::DirPath)]
     model_dir: PathBuf,
+    /// Optional prebuilt Laminar kernel bundle directory (manifest.json + cubins) to load instead of auto-JIT.
+    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    kernels: Option<PathBuf>,
     /// Comma-separated prompt token IDs.
     #[arg(long, value_name = "IDS")]
     tokens: Option<String>,
@@ -178,6 +181,7 @@ pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     let args = Args::from_arg_matches_mut(&mut matches)?;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
+        siphon_cuda::jit::set_kernel_bundle_dir(args.kernels.clone());
         cuda::run(args)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]

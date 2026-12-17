@@ -80,9 +80,13 @@ pub(super) struct Cli {
     #[arg(long, value_enum, env = "SIPHON_PRESET", help_heading = "Server")]
     preset: Option<Preset>,
 
-    /// Select the GPU backend. Defaults to CUDA on Linux/Windows and MLX on Apple Silicon.
+    /// Select the GPU backend. Defaults to CUDA on Linux/Windows.
     #[arg(long, value_enum, help_heading = "Server")]
     backend: Option<Backend>,
+
+    /// Optional prebuilt Laminar kernel bundle directory (manifest.json + binaries) to load instead of auto-JIT.
+    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath, env = "SIPHON_KERNELS_DIR", help_heading = "Server")]
+    kernels: Option<PathBuf>,
 
     #[command(flatten, next_help_heading = "Server")]
     server: ServerOptions,
@@ -388,6 +392,8 @@ struct SpecOptions {
 pub(super) struct Args {
     pub(super) model_dir: PathBuf,
     pub(super) backend: Backend,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+    pub(super) kernels: Option<PathBuf>,
     pub(super) address: SocketAddr,
     pub(super) name: Option<String>,
     pub(super) engine: engine::Options,
@@ -656,6 +662,7 @@ impl Cli {
             max_video_frames: self.max_video_frames,
             max_video_pixels: self.max_video_pixels,
             model_dir,
+            kernels: self.kernels,
             address,
             name: server.name,
             drain_timeout: Duration::from_secs(server.drain_timeout),

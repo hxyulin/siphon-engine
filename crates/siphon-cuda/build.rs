@@ -14,6 +14,13 @@
 //! is detected) and disables it on smaller Blackwell GPUs. Always `0` on `sm_89`.
 //! On docs.rs, writes placeholder cubins so rustdoc can check the Linux API without CUDA.
 
+#[cfg_attr(
+    not(feature = "aot-embed"),
+    expect(
+        dead_code,
+        reason = "compiled for static typecheck; invoked only with --features aot-embed"
+    )
+)]
 #[path = "build/cubins.rs"]
 mod cubins;
 
@@ -113,8 +120,15 @@ fn main() {
     if fast_math {
         println!("cargo::rustc-cfg=fast_math");
     }
+    #[cfg(feature = "aot-embed")]
     let hash = if target_cuda {
         cubins::build(&arch, cluster16, fast_math)
+    } else {
+        "none".to_owned()
+    };
+    #[cfg(not(feature = "aot-embed"))]
+    let hash = if target_cuda {
+        format!("jit-{arch}-c{}", u8::from(cluster16))
     } else {
         "none".to_owned()
     };
