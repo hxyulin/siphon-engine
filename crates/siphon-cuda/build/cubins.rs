@@ -18,7 +18,6 @@ use std::{
     time::SystemTime,
 };
 
-const ROOT: &str = "src/ops";
 const COMPILER_ENV: &[&str] = &[
     "NVCC",
     "CUDA_HOME",
@@ -44,38 +43,12 @@ struct Unit {
 }
 
 pub(super) fn build(arch: &str, cluster16: bool, fast_math: bool) -> String {
-    let manifest = format!("{ROOT}/cubins.txt");
-    let include = format!("{ROOT}/include");
-    println!("cargo::rerun-if-changed={manifest}");
-    println!("cargo::rerun-if-changed={include}");
     for var in COMPILER_ENV {
         println!("cargo::rerun-if-env-changed={var}");
     }
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let mut units = BTreeMap::new();
-    for entry in fs::read_to_string(manifest)
-        .expect("read CUDA source list")
-        .lines()
-    {
-        let source = Path::new(ROOT).join(entry);
-        let stem = source
-            .file_stem()
-            .expect("CUDA source has a stem")
-            .to_owned();
-        println!("cargo::rerun-if-changed={}", source.display());
-        let cubin = out_dir.join(&stem).with_extension("cubin");
-        let previous = units.insert(
-            stem,
-            Unit {
-                source,
-                deps: cubin.with_extension("d"),
-                stamp: cubin.with_extension("stamp"),
-                cubin,
-            },
-        );
-        assert!(previous.is_none(), "duplicate CUDA source stem: {entry}");
-    }
     for (stem, source) in laminar::emit_bundles(&out_dir, arch) {
         let cubin = out_dir.join(&stem).with_extension("cubin");
         let previous = units.insert(

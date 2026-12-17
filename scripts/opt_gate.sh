@@ -96,8 +96,12 @@ if [[ "$RUN_SPILL" -eq 1 && -n "$MODULE" ]]; then
     esac
     echo "[opt_gate] ptxas spill check: $CU_PATH ($arch)"
     LOG="$TMP_DIR/ptxas_${arch}.log"
+    INC_ARGS=()
+    if [[ -d "crates/siphon-cuda/src/ops/include" ]]; then
+      INC_ARGS=(-Icrates/siphon-cuda/src/ops/include)
+    fi
     "${RUN_PREFIX[@]}" "$NVCC_BIN" -cubin -O3 -std=c++20 -lineinfo \
-      -arch="$arch" -Icrates/siphon-cuda/src/ops/include \
+      -arch="$arch" "${INC_ARGS[@]}" \
       "${EXTRA_DEFS[@]}" -Xptxas=-v \
       "$CU_PATH" -o "$TMP_DIR/out_${arch}.cubin" 2>"$LOG"
 
