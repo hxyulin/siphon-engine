@@ -263,48 +263,19 @@ mod cuda {
 
         let steps = args.steps;
         let capacity = args.capacity.unwrap_or_else(|| 4096.max(prompt.len()));
-        let kv_mode = match args.kv.as_str() {
-            "bf16" => Qwen4KvMode::Bf16,
-            "fp8" => Qwen4KvMode::Fp8,
-            "fp8-host" => Qwen4KvMode::Fp8Host,
-            "nvfp4-host" => Qwen4KvMode::Nvfp4Host,
-            other => {
-                bail!("unknown --kv format {other:?} (expected bf16, fp8, fp8-host, or nvfp4-host)")
-            }
-        };
-        let ple_residency = match args.ple.as_str() {
-            "pinned" => Qwen4PleResidency::Pinned,
-            "mmap" => Qwen4PleResidency::Mmap,
-            _ => Qwen4PleResidency::Auto,
-        };
-        let offload_mode = if args.cpu_offload_experts
-            || matches!(
-                args.offload_experts_mode.as_str(),
-                "cpu-simd" | "cpu-avx512"
-            ) {
+        let kv_mode: Qwen4KvMode = args.kv.parse()?;
+        let ple_residency: Qwen4PleResidency = args.ple.parse()?;
+        let offload_mode = if args.cpu_offload_experts {
             Qwen4OffloadMode::CpuAvx512
-        } else if args.offload_experts_mode == "hybrid" {
-            Qwen4OffloadMode::Hybrid {
-                cpu_slots: args.offload_cpu_slots,
-                cpu_layers: args.offload_cpu_layers,
-            }
         } else {
-            Qwen4OffloadMode::GpuUva
+            Qwen4OffloadMode::parse(
+                &args.offload_experts_mode,
+                args.offload_cpu_slots,
+                args.offload_cpu_layers,
+            )
         };
-        let gdn_state_mode = match args.gdn_state.as_str() {
-            "f32" => Qwen4GdnStateMode::F32,
-            "fp16" => Qwen4GdnStateMode::Fp16,
-            "bf16" => Qwen4GdnStateMode::Bf16,
-            "fp8" => Qwen4GdnStateMode::Fp8,
-            other => {
-                bail!("unknown --gdn-state format {other:?} (expected f32, fp16, bf16, or fp8)")
-            }
-        };
-        let indexer_mode = match args.indexer.as_str() {
-            "bf16" => Qwen4IndexerMode::Bf16,
-            "fp8" => Qwen4IndexerMode::Fp8,
-            other => bail!("unknown --indexer format {other:?} (expected bf16 or fp8)"),
-        };
+        let gdn_state_mode: Qwen4GdnStateMode = args.gdn_state.parse()?;
+        let indexer_mode: Qwen4IndexerMode = args.indexer.parse()?;
         let fp8_dense =
             args.fp8_dense || args.keep_sensitive_bf16 || args.weights.as_deref() == Some("fp8");
         let int8_dense = args.weights.as_deref() == Some("int8");

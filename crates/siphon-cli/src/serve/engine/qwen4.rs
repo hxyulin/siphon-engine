@@ -111,16 +111,8 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         siphon_runtime::qwen4::Qwen4DensePrecision::Bf16
     };
-    let gdn_state_mode = match options.gdn_state.as_str() {
-        "f32" => Qwen4GdnStateMode::F32,
-        "bf16" => Qwen4GdnStateMode::Bf16,
-        "fp8" => Qwen4GdnStateMode::Fp8,
-        _ => Qwen4GdnStateMode::Fp16,
-    };
-    let indexer_mode = match options.indexer.as_str() {
-        "fp8" => Qwen4IndexerMode::Fp8,
-        _ => Qwen4IndexerMode::Bf16,
-    };
+    let gdn_state_mode: Qwen4GdnStateMode = options.gdn_state.parse().unwrap_or_default();
+    let indexer_mode: Qwen4IndexerMode = options.indexer.parse().unwrap_or_default();
     let gdn_state_elem_bytes = match gdn_state_mode {
         Qwen4GdnStateMode::F32 => 4,
         Qwen4GdnStateMode::Fp8 => 1,
@@ -138,19 +130,13 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         None
     };
-    let ple_residency = match options.ple_residency.as_str() {
-        "pinned" => siphon_runtime::qwen4::Qwen4PleResidency::Pinned,
-        "mmap" => siphon_runtime::qwen4::Qwen4PleResidency::Mmap,
-        _ => siphon_runtime::qwen4::Qwen4PleResidency::Auto,
-    };
-    let offload_mode = match options.offload_experts_mode.as_str() {
-        "cpu-simd" | "cpu-avx512" => siphon_runtime::qwen4::Qwen4OffloadMode::CpuAvx512,
-        "hybrid" => siphon_runtime::qwen4::Qwen4OffloadMode::Hybrid {
-            cpu_slots: options.offload_cpu_slots,
-            cpu_layers: options.offload_cpu_layers,
-        },
-        _ => siphon_runtime::qwen4::Qwen4OffloadMode::GpuUva,
-    };
+    let ple_residency: siphon_runtime::qwen4::Qwen4PleResidency =
+        options.ple_residency.parse().unwrap_or_default();
+    let offload_mode = siphon_runtime::qwen4::Qwen4OffloadMode::parse(
+        &options.offload_experts_mode,
+        options.offload_cpu_slots,
+        options.offload_cpu_layers,
+    );
     let mut weights = Qwen4Weights::load_with_offload_mode(
         &checkpoint,
         &config,

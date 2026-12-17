@@ -19,7 +19,7 @@ pub mod target;
 pub use catalog::{KernelUnit, plan_units, synthesize_generic_dense_programs};
 pub use emit::{
     EmittedUnit, MetalAotBundle, build_metal_aot, compile_metal_library, compile_vulkan_spirv,
-    emit_rust_host_bindings, emit_sources,
+    emit_qwen4_cuda_bindings, emit_rust_host_bindings, emit_sources,
 };
 pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitCache};
 pub use profile::{

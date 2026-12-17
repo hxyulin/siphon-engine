@@ -171,9 +171,9 @@ The next token after the prompt is the same in every case. An engine's image fea
 
 ## GPU encoder
 
-`siphon_cuda::vision::VisionTower` runs the encoder, the merge and the projector on the GPU. `VisionTower::load(&gpu, &checkpoint, VisionFormat::Bf16)` uploads `model.visual.*`; BF16 is the only format (see [FP8, tried and removed](#fp8-tried-and-removed)). `encode(&PreparedImage)` enqueues one image on the model's stream and returns its embeddings, BF16 `[tokens, 2304]`, ready to overwrite the placeholder rows.
+`siphon_runtime::vision::VisionTower` runs the encoder, the merge and the projector on the GPU. `VisionTower::load(&gpu, &checkpoint, VisionFormat::Bf16)` uploads `model.visual.*`; BF16 is the only format (see [FP8, tried and removed](#fp8-tried-and-removed)). `encode(&PreparedImage)` enqueues one image on the model's stream and returns its embeddings, BF16 `[tokens, 2304]`, ready to overwrite the placeholder rows.
 
-Each step and what runs it (kernels in `crates/siphon-cuda/src/ops/vision/vision.cu`):
+Each step and what runs it (kernels in `crates/siphon-runtime/src/ops/vision/vision.cu`):
 
 | Step | Kernel |
 | --- | --- |
@@ -219,7 +219,7 @@ The BF16 tower is closer to F32 than mlx-vlm in BF16 on every image, which the F
 `reference/vision_text.py` feeds each image's embeddings through mlx-vlm's text model with the capture's chat prompt and compares the result with the run that used Transformers' F32 projection. The F32 run generates 160 greedy tokens. Every other run is teacher-forced over the same tokens for the KL, taken over the 172 rows after the image's last placeholder (the rest of the prompt and the generated rows), and also generates its own 160 greedy tokens. "Greedy" counts the first 24 tokens that equal the F32 run's. The first generated token agreed with F32 for every image and encoder.
 
 ```sh
-cargo run --release -p siphon-cuda --bin vision -- <model-dir> --dump <capture-dir> <siphon-dir>
+cargo run --release -p siphon-runtime --bin vision -- <model-dir> --dump <capture-dir> <siphon-dir>
 uv run --script reference/vision_text.py <model-dir> <capture-dir> <siphon-dir> results.json --tokens 160
 ```
 
@@ -236,7 +236,7 @@ Siphon's BF16 tower keeps all 24 greedy tokens on every image, and its replies d
 
 ### Speed
 
-`cargo run --release -p siphon-cuda --bin vision -- <model-dir>` times synthetic images padded to multiples of 40 pixels, the median of 20 encodes after a warm-up, measured from enqueue to stream synchronize, on an RTX 5090 with no other compute process:
+`cargo run --release -p siphon-runtime --bin vision -- <model-dir>` times synthetic images padded to multiples of 40 pixels, the median of 20 encodes after a warm-up, measured from enqueue to stream synchronize, on an RTX 5090 with no other compute process:
 
 | Image | Patches | Tokens | BF16 | FP8 (removed) |
 | --- | ---: | ---: | ---: | ---: |

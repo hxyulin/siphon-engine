@@ -120,6 +120,12 @@ fn main() {
     if fast_math {
         println!("cargo::rustc-cfg=fast_math");
     }
+    if target_cuda {
+        let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+        let target = siphon_kernels::EngineTarget::cuda(&arch, cluster16, fast_math);
+        siphon_kernels::emit_qwen4_cuda_bindings(&out_dir, &target)
+            .expect("emit Qwen4LaminarKernels bindings into OUT_DIR");
+    }
     #[cfg(feature = "aot-embed")]
     let hash = if target_cuda {
         cubins::build(&arch, cluster16, fast_math)

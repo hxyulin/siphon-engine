@@ -1,6 +1,6 @@
 # Siphon
 
-Siphon is a native Rust and CUDA inference engine for hybrid Mixture-of-Experts models (**Qwen4-35B-A3B** in `NVFP4` and `HINT4XL`, plus **Inkling 2 Mini**). Built on [Laminar](https://github.com/hxyulin/laminar) and handwritten CUDA kernels, it runs directly on **Blackwell (`sm_120a`)**, **Ada (`sm_89`)**, and **Ampere (`sm_86` RTX 3090 / `sm_80` A100)** with zero cuBLAS fallback and no Python, PyTorch, vLLM, or TensorRT-LLM runtime on Linux.
+Siphon is a native Rust inference engine for hybrid Mixture-of-Experts models (**Qwen4-35B-A3B** in `NVFP4` and `HINT4XL`, plus **Inkling 2 Mini**). Built on [Laminar](https://github.com/hxyulin/laminar), all device kernels are emitted from Laminar descriptors and **JIT-compiled & cached on demand by default** (zero embedded GPU binaries, with optional relocatable `--kernels` packs and `--features aot-embed`). It runs directly on **Blackwell (`sm_120a`)**, **Ada (`sm_89`)**, and **Ampere (`sm_86` RTX 3090 / `sm_80` A100)** with zero cuBLAS fallback and no Python, PyTorch, vLLM, or TensorRT-LLM runtime on Linux, and includes an Apple Silicon Metal kernel/runtime foundation on macOS.
 
 > **Interactive Engineering Deep Dive:** [12,000 tok/s and 2M-Token Context for Qwen4-35B-A3B on a Single RTX 5090](https://hxyulin.github.io/siphon-engine/) — step-through kernel diagrams, live VRAM/Host-RAM planner, benchmark explorer, and GDN decay simulator (source in [`site/`](site/)).
 
@@ -57,7 +57,7 @@ hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir "$QWEN4_MODEL_DIR"
 pixi run cargo build --release -p siphon-cli
 ```
 
-Source builds auto-detect the local GPU (`sm_120a`, `sm_89`, `sm_86`, `sm_80`, and `SIPHON_CLUSTER16=0` on non-GB202 Blackwell). Override with `SIPHON_CUDA_ARCH=sm_86|sm_89|sm_120a` when cross-compiling. See [installation details](docs/install.md).
+Source builds compile zero GPU code by default (`siphon` JIT-compiles & caches only the loaded model's kernels on first run into `~/.cache/siphon/laminar/`, overlapped with weight loading). For offline/air-gapped hosts, generate a separate relocatable bundle with `siphon kernels pack --model "$QWEN4_MODEL_DIR" --out ./kernels` and pass `--kernels ./kernels`, or opt into static cubin embedding with `--features aot-embed`. Override target arch with `SIPHON_CUDA_ARCH=sm_86|sm_89|sm_120a`. See [installation details](docs/install.md).
 
 ### RTX 5090 (32 GB) — single-user 1M context or 128-stream server
 

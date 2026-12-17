@@ -42,7 +42,7 @@ target/release/siphon serve "$MODEL_DIR"
 For edit-to-benchmark work, use the optimized incremental Rust profile:
 
 ```sh
-pixi run cargo build --profile iterate -p siphon-cuda --bin bench
+pixi run cargo build --profile iterate -p siphon-runtime --bin bench
 target/iterate/bench "$MODEL_DIR" --contexts 0 --steps 20
 ```
 
@@ -84,7 +84,7 @@ From the local clone, use the remote worktree's path to build with its sources:
 
 ```sh
 scripts/remote.sh --checkout gpu-box dev/siphon-engine.cuda-dev \
-  cargo build --profile iterate -p siphon-cuda --bin bench
+  cargo build --profile iterate -p siphon-runtime --bin bench
 ```
 
 The checkout mode records the remote worktree's commit in the build. Each worktree has its own `.pixi` environment and reuses Pixi's package cache. Where `mbx` is installed, use `mbx` in place of `cargo` and let it manage Cargo build artifacts.
@@ -137,7 +137,7 @@ The FP8 decode case compiles only `attention.cu` and runs the existing attention
 On the GPU host, build the benchmark once and start a reload session:
 
 ```sh
-pixi run cargo build --profile iterate -p siphon-cuda --bin bench
+pixi run cargo build --profile iterate -p siphon-runtime --bin bench
 flock /tmp/gpu.lock pixi run target/iterate/bench "$MODEL_DIR" \
   --contexts 0 --steps 20 --weights fp8 --output-projection mxfp8 \
   --lm-head nvfp4 --kv fp8 --reload-kernels
@@ -148,8 +148,8 @@ The session runs the embedded baseline first. From a second shell, compile the e
 ```sh
 candidate=$(mktemp target/attention.XXXXXX)
 pixi run nvcc -cubin -O3 -std=c++20 -lineinfo -arch=sm_120a -DSIPHON_CLUSTER16=1 \
-  -I crates/siphon-cuda/src/ops/include \
-  crates/siphon-cuda/src/ops/attention/attention.cu -o "$candidate" &&
+  -I crates/siphon-runtime/src/ops/include \
+  crates/siphon-runtime/src/ops/attention/attention.cu -o "$candidate" &&
   mv "$candidate" target/attention.cubin
 ```
 
@@ -163,7 +163,7 @@ Set `CAPTURE` to an MLX-LM reference capture for commands that take a prompt.
 
 ```sh
 pixi run cargo test --workspace
-pixi run cargo build --release -p siphon-cuda --bin bench
+pixi run cargo build --release -p siphon-runtime --bin bench
 target/release/bench "$MODEL_DIR" --contexts 0,32768 --weights fp8 --kv fp8
 target/release/bench "$MODEL_DIR" --prefill 8192,32768 --weights fp8 --kv fp8
 target/release/bench "$MODEL_DIR" --prompt "$CAPTURE" --spec auto --weights fp8 --kv fp8
@@ -176,7 +176,7 @@ target/release/bench "$MODEL_DIR" --batch 1,2,4,8 --prompt "$CAPTURE" --contexts
 | --- | --- |
 | [`crates/siphon`](../crates/siphon) (`siphon-engine`) | Config parsing, the memory-mapped safetensors checkpoint and GPU memory planning |
 | [`crates/siphon-cli`](../crates/siphon-cli) | The `siphon` command, HTTP server, terminal memory planner, and shell completions |
-| [`crates/siphon-cuda`](../crates/siphon-cuda) | Paired CUDA sources and Rust launchers (`src/ops`), the model, the drafts and speculation, and the `bench`, `eval`, `parity` and `dspark` binaries |
+| [`crates/siphon-runtime`](../crates/siphon-runtime) | Paired CUDA sources and Rust launchers (`src/ops`), the model, the drafts and speculation, and the `bench`, `eval`, `parity` and `dspark` binaries |
 | [`crates/siphon-mlx`](../crates/siphon-mlx) | Baseline token generation through an MLX-LM worker on Apple Silicon |
 | [`reference`](../reference) | MLX-LM captures and kernel fixtures, run on a Mac with uv |
 | [`scripts`](../scripts) | Remote sync, the PDL read-order audit and profiling scripts |

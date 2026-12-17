@@ -4,7 +4,7 @@ How the engine is built, tested and measured. The [README](../README.md) has the
 
 ## Kernel tests
 
-Each operator directory under [`crates/siphon-cuda/src/ops`](../crates/siphon-cuda/src/ops) contains its CUDA source and Rust launcher. The primary launcher is `mod.rs`. Where an operator has a second CUDA translation unit, its launcher has the same stem as the `.cu` file. Shared CUDA headers are in [`src/ops/include`](../crates/siphon-cuda/src/ops/include). Add new translation units to [`cubins.txt`](../crates/siphon-cuda/src/ops/cubins.txt), which also defines the set of cubins embedded in the build.
+Each operator directory under [`crates/siphon-runtime/src/ops`](../crates/siphon-runtime/src/ops) contains its CUDA source and Rust launcher. The primary launcher is `mod.rs`. Where an operator has a second CUDA translation unit, its launcher has the same stem as the `.cu` file. Shared CUDA headers are in [`src/ops/include`](../crates/siphon-runtime/src/ops/include). Add new translation units to [`cubins.txt`](../crates/siphon-runtime/src/ops/cubins.txt), which also defines the set of cubins embedded in the build.
 
 The operator tests in `tests/<group>.rs` compare GPU output with MLX output saved in `tests/fixtures/<group>.safetensors`, which `reference/fixtures/<group>.py` regenerates:
 
@@ -27,7 +27,7 @@ With an FP8 cache, global attention runs on FP8 tensor cores by default once a c
 The small kernels have multi-row forms. Most give the single-row results bit for bit; depth attention, the router logits and the message gates' products sum in their own orders and differ by F32 rounding. The GEMMs, expert products and attention go through `Ctx::gemm_rows`, `Ctx::moe_rows` and `Ctx::attention_rows` in `src/model.rs`. `gemm_rows` runs a tensor-core GEMM. `moe_rows` runs an expert-grouped GEMM, with the softcapped SwiGLU in the `w13` product's epilogue, and `attention_rows` a flash attention over the cache and the chunk. `tests/prefill.rs` checks prefill against stepping on 1300 tokens at chunks of 512, 1024, 433 and 2048. At 2048 the whole prompt is one chunk wider than the sliding window. `fp8_prefill_matches_stepping` repeats it with the FP8 cache and weights and every FP8 prefill product on. The tests need the checkpoint and about 20 GB of GPU memory, so they are ignored by default:
 
 ```sh
-SIPHON_MODEL=<model-dir> cargo test --release -p siphon-cuda --test prefill -- --ignored --nocapture
+SIPHON_MODEL=<model-dir> cargo test --release -p siphon-runtime --test prefill -- --ignored --nocapture
 ```
 
 ## DSpark draft
@@ -60,7 +60,7 @@ At position 32768, where layer 1 attends over every position, the same steps tak
 - `fp8_head`: base logits from an E4M3 copy of the LM head.
 - `fp8_fold`: the Markov logits from the E4M3 fold, without the exact correction.
 - `fp8_kv`: the global layers' caches as E4M3 without a scale, as the target's FP8 cache (see [KV cache format](#kv-cache-format)): 2 KiB per position and layer instead of 4. Keys are RMS-normed per head; the block attention fixture's keys and values reach 5.2 in magnitude, far inside E4M3's 448. The stores round each BF16 value to the nearest E4M3 value. The block attention loads each chunk's E4M3 keys and values into registers before the previous chunk's arithmetic and widens them exactly to BF16 in shared memory after it, so it computes what the BF16 kernel computes over the rounded values (`tests/draft.rs` checks this bit for bit).
-- `shortlist`: Ingine's shortlist head (see below). The base and Markov logits cover only the 32,768 highest-ranked tokens, the special tokens and up to 16,384 context tokens passed to `Draft::note_tokens`. The speculator notes the tokens of the prompt's last 8,192 positions and each round's emitted tokens, so a long prompt cannot fill every context row and shut out the tokens that generation adds. The ranking is `draft::counted_ranking`, the tokens the target generates most often (`crates/siphon-cuda/data/shortlist.bin`). A ranking file of little-endian u32 token ids, as Ingine's `draft_shortlist.bin`, can replace it (`--shortlist`).
+- `shortlist`: Ingine's shortlist head (see below). The base and Markov logits cover only the 32,768 highest-ranked tokens, the special tokens and up to 16,384 context tokens passed to `Draft::note_tokens`. The speculator notes the tokens of the prompt's last 8,192 positions and each round's emitted tokens, so a long prompt cannot fill every context row and shut out the tokens that generation adds. The ranking is `draft::counted_ranking`, the tokens the target generates most often (`crates/siphon-runtime/data/shortlist.bin`). A ranking file of little-endian u32 token ids, as Ingine's `draft_shortlist.bin`, can replace it (`--shortlist`).
 
 The shortlist halves the round (0.51 against 0.96 ms). A shortlist in token id order (the tokenizer numbers tokens in BPE merge order) cost acceptance wherever the text used tokens above id 32,768 before they appeared in the context: reasoning text opens with ids near 150,000, and 46% of generated tokens lie above that id. Noting each round's anchor on the device, so the next round can draft it, changed neither acceptance nor speed on any prompt below, so the loss is the ranking's coverage, not the one-round lag. `bench --spec auto`, 512 tokens, FP8 weights and KV, tok/s and tokens per round (chat, coding and 32K-document prompts from the Ingine comparison, then the three texts):
 
@@ -115,10 +115,10 @@ FP8 fold alone saves nothing, since the pruned argmax already reads the E4M3 fol
 In a kernel trace of the round of 7 drafts at position 2,790 (each kernel from the previous one's end), the exact draft spends 918 of its 1,315 us in BF16 GEMMs, most of it the 7-row LM-head product over the full vocabulary, and 212 us in the pruned argmax's bound pass. The fast draft takes 494 us: 339 us in the FP8 GEMMs (16 products), 42 us in attention (138 us at 32,768), 34 us in the shortlist Markov fold and 20 us in the Markov steps.
 
 ```sh
-cargo run --release -p siphon-cuda --bin dspark -- accept <model-dir> <taps-dir> \
+cargo run --release -p siphon-runtime --bin dspark -- accept <model-dir> <taps-dir> \
     --variants exact,shortlist,fast --steps 7
-cargo run --release -p siphon-cuda --bin dspark -- time <model-dir> <taps-dir>/regex-readme-taps.safetensors
-SIPHON_MODEL=<model-dir> SIPHON_DSPARK_REF=<dir> cargo test --release -p siphon-cuda --test draft_exact -- --ignored --nocapture
+cargo run --release -p siphon-runtime --bin dspark -- time <model-dir> <taps-dir>/regex-readme-taps.safetensors
+SIPHON_MODEL=<model-dir> SIPHON_DSPARK_REF=<dir> cargo test --release -p siphon-runtime --test draft_exact -- --ignored --nocapture
 ```
 
 The draft follows the rounding points of vLLM's draft rather than MLX's kernels. `reference/dspark.py` implements the same draft in MLX, in BF16 or F32, and reports teacher-forced acceptance on a text. `tests/draft.rs` checks each kernel against `reference/fixtures/dspark.py`. `tests/draft_round.rs` feeds the engine draft the MLX taps of `reference/prompts/regex-readme.txt` and compares it at every anchor with the MLX draft, within the MLX draft's own BF16 against F32 difference:
@@ -127,7 +127,7 @@ The draft follows the rounding points of vLLM's draft rather than MLX's kernels.
 uv run --project reference python -I reference/capture.py <model-dir> reference/out/regex-readme-taps.safetensors --text reference/prompts/regex-readme.txt --taps
 uv run --project reference python -I reference/dspark.py run <model-dir> reference/out/regex-readme-taps.safetensors reference/out/regex-readme-dspark-bf16.safetensors
 uv run --project reference python -I reference/dspark.py run <model-dir> reference/out/regex-readme-taps.safetensors reference/out/regex-readme-dspark-f32.safetensors --float32
-SIPHON_MODEL=<model-dir> SIPHON_DSPARK_REF=reference/out cargo test --release -p siphon-cuda --test draft_round -- --ignored --nocapture
+SIPHON_MODEL=<model-dir> SIPHON_DSPARK_REF=reference/out cargo test --release -p siphon-runtime --test draft_round -- --ignored --nocapture
 ```
 
 `reference/dspark.py routing` reads captures made with `capture.py --routing` and reports the distinct experts that m consecutive positions route to at each visit, which sets the expert bytes of a verify of m rows.
@@ -238,10 +238,10 @@ In a kernel trace of a round of 7 drafts (each kernel from the previous one's en
 
 ```sh
 SIPHON_MODEL=<official-model-dir> SIPHON_DFLASH=<dflash2-dir> SIPHON_DFLASH_REF=<dir> SIPHON_DFLASH_CONTINUE=1400 \
-    cargo test --release -p siphon-cuda --test dflash -- --ignored --nocapture
+    cargo test --release -p siphon-runtime --test dflash -- --ignored --nocapture
 uv run --script reference/dflash2.py <dir>/taps.safetensors <dflash2-dir> <official-model-dir> <dir>/reference.safetensors
 SIPHON_MODEL=<official-model-dir> SIPHON_DFLASH=<dflash2-dir> \
-    cargo test --release -p siphon-cuda --test spec -- --ignored --nocapture --test-threads 1 dflash
+    cargo test --release -p siphon-runtime --test spec -- --ignored --nocapture --test-threads 1 dflash
 ```
 
 ## Speculative decoding
@@ -305,7 +305,7 @@ The verify pass computes the same model as `Model::step` but sums in other order
 
 ```sh
 SIPHON_MODEL=<model-dir> SIPHON_TAPS=reference/out/regex-readme-taps.safetensors \
-    cargo test --release -p siphon-cuda --test verify --test spec -- --ignored --nocapture --test-threads 1
+    cargo test --release -p siphon-runtime --test verify --test spec -- --ignored --nocapture --test-threads 1
 ```
 
 `eval --verify WIDTH` teacher-forces a capture through verify passes of WIDTH rows, and passes the quality gate at widths 1 and 4. `bench --prompt <capture> --spec K|auto` compares speculation with plain decode from one prefilled state, `--draft` picks the draft variant, `--sweep` records drafts and confidences at every anchor, and `--verify-widths` times one pass of each width.
@@ -516,8 +516,8 @@ With `--streams 8` and 8 requests at a time, the 12 prompts ran at 780 tok/s gre
 `tests/sample.rs` checks greedy rows against the argmax kernel, draws against a host version of vLLM's filters by a chi-square test (200,000 draws of a 1,000-token row per setting, 20,000 of a 200,058-token row), and that a row's token depends only on its logits, seed and position. `tests/sampling.rs` (`speculation_keeps_the_distribution`) compares speculative and plain sampling of the first 4 tokens after a prompt over many seeds, at temperature 1 and at 0.8 with top-p 0.95, by two-sample chi-square tests, and checks that speculation and batched steps give the same 48 tokens for 12 seeds:
 
 ```sh
-cargo test --release -p siphon-cuda --test sample
-SIPHON_MODEL=<model-dir> cargo test --release -p siphon-cuda --test sampling -- --ignored --nocapture --test-threads 1
+cargo test --release -p siphon-runtime --test sample
+SIPHON_MODEL=<model-dir> cargo test --release -p siphon-runtime --test sampling -- --ignored --nocapture --test-threads 1
 ```
 
 With 1,000 seeds per sample, on the 260-token prefix of `regex-readme` (next-token entropy 3.98 nats), FP8:
@@ -542,7 +542,7 @@ siphon-serve returns a request left alone in a batch to speculation. The draft f
 `tests/batch.rs` decodes five prompts of 40 to 2,500 tokens that join the batch at different steps, and checks every token and every row's logits against one-row verifies, with BF16 and FP8 weights and caches. Two more tests speculate, batch and speculate again, with the bundled draft and with the drafter in `SIPHON_DFLASH`, and check every token:
 
 ```sh
-SIPHON_MODEL=<model-dir> cargo test --release -p siphon-cuda --test batch -- --ignored --nocapture --test-threads 1
+SIPHON_MODEL=<model-dir> cargo test --release -p siphon-runtime --test batch -- --ignored --nocapture --test-threads 1
 ```
 
 `bench --batch 1,2,4,8 --prompt <capture>` times batched steps at each context against a plain step and a one-row verify. Row r feeds the capture's tokens from offset r / 8 of its length on, so the rows route their experts as different texts do: 8 rows from 8 texts touch about 50 distinct experts per visit, against 29 for 8 consecutive rows of one text.
@@ -551,7 +551,7 @@ SIPHON_MODEL=<model-dir> cargo test --release -p siphon-cuda --test batch -- --i
 
 Chat clients and agents resend the whole conversation each turn. Without a cache, a follow-up turn on 90,607 tokens of history prefills all of them again in 7.6 s. HTTP, the chat template and the tokenizer take about 37 ms of a 97K-token request.
 
-The speculator's prefix cache (`crates/siphon-cuda/src/spec/prefix.rs`) keeps the state of recent prompts, one entry per sequence slot, and a prompt that starts with an entry's tokens prefills only the rest. The state of a sequence at position `p` in its slot is:
+The speculator's prefix cache (`crates/siphon-runtime/src/spec/prefix.rs`) keeps the state of recent prompts, one entry per sequence slot, and a prompt that starts with an entry's tokens prefills only the rest. The state of a sequence at position `p` in its slot is:
 
 | State | After later tokens |
 | --- | --- |
@@ -589,7 +589,7 @@ In siphon-serve:
 `tests/prefix.rs` checks cached prefills against prefills from position 0 with the bundled draft, the 2DSD drafter in `SIPHON_DFLASH` and DFlash 2 in `SIPHON_DFLASH2`: the first token's logits, 97 speculated tokens and the draft's acceptance per round, or 17 batched tokens, must all match bit for bit. `prefix_cache_matches_prefill` covers a miss, a hit, a prompt that diverges after the cached boundary, an exact repeat whose remainder is shorter than the 1,024-slot window, a batch beside slot 0, a batch that takes slot 0 and a rebuild. `prefix_cache_entries` runs three conversations of three turns each with four slots: lone turns that alternate between them and each hit their own entry in another slot (the bundled draft through a batch of one and a rebuild, DFlash 2 by moving the entry and its draft rings to slot 0), the same prompts batched with 456-token remainders, a new conversation batched beside a hit, eviction of the least recently used entry, expiry, a slot taken by another conversation and a reset slot. Three negative controls fail: skipping the restore of the slot's rings and conv states changes the first token's logits of the first batched hit; skipping the draft's rings but keeping its committed position changes the bundled draft's rounds from 16 to 43 with the same tokens, and DFlash 2's tokens on the 456-token remainder; skipping the draft's restore whole stops at the draft's check that commits leave no gap.
 
 ```sh
-SIPHON_MODEL=<model-dir> cargo test --release -p siphon-cuda --test prefix -- --ignored --nocapture --test-threads 1
+SIPHON_MODEL=<model-dir> cargo test --release -p siphon-runtime --test prefix -- --ignored --nocapture --test-threads 1
 ```
 
 Time to the first token of a follow-up chat turn through the HTTP API, FP8 weights and cache, `--context 131072`, the bundled draft, under the GPU lock with no other compute process. The history is the repo's source files as user messages, each with a short assistant reply; the follow-up adds the reply to a question and a new question. "Without" is the same request right after a short unrelated request, which empties the cache. The median of three repetitions, which spread by at most 35 ms; the cached and uncached replies were identical. In the same holds, a server with `--no-prefix-cache` took 0.53 s and 7.66 to 7.70 s for the 8,174 and 90,607 rows, so a miss costs nothing extra:
@@ -619,7 +619,7 @@ The prompt and cached columns are the 8-stream run's medians; the 4-stream run's
 
 ### Host tier
 
-A device entry leaves the global KV caches in its slot, so it dies as soon as the slot starts another sequence. Conversations that outnumber the slots, such as several coding agents and their subagents on one GPU, then keep evicting each other, and each turn back prefills its whole history again: 2.1 s at 32K tokens and 39 s at 330K on an RTX PRO 6000 Blackwell Workstation Edition. `siphon serve --host-cache GiB` adds a tier in page-locked host memory (`crates/siphon-cuda/src/spec/host.rs`) that copies all of an entry's state, global caches included, and returns it over PCIe.
+A device entry leaves the global KV caches in its slot, so it dies as soon as the slot starts another sequence. Conversations that outnumber the slots, such as several coding agents and their subagents on one GPU, then keep evicting each other, and each turn back prefills its whole history again: 2.1 s at 32K tokens and 39 s at 330K on an RTX PRO 6000 Blackwell Workstation Edition. `siphon serve --host-cache GiB` adds a tier in page-locked host memory (`crates/siphon-runtime/src/spec/host.rs`) that copies all of an entry's state, global caches included, and returns it over PCIe.
 
 The memory is one pool, page-locked at startup in slabs of up to 1 GiB (12 GiB took 9.7 s), and split into chunks of one size so that entries of any length use it without fragmenting it. A chunk holds 2,048 positions of every global cache of the target, then the same positions of the draft's global caches: 32 MiB plus 4 MiB for the bundled draft with FP8 caches, 32 MiB for DFlash 2, and 64 MiB plus 4 MiB with BF16 caches. 2,048 positions is the prefill chunk at whose multiples the prefix cache saves, so an entry's global caches fill whole chunks, and a chunk depends on the prompt's tokens up to its own end and on nothing after. An entry's rings and conv states (164 MiB) and the draft's rings (8 MiB bundled, 40 MiB DFlash 2) take a run of chunks of their own, 5 to 7 of them. An entry is its tokens, its global cache chunks and its local chunks.
 
@@ -643,7 +643,7 @@ Restores ran at 26.5 to 27.4 GB/s. The rest of the time with the cache is the pr
 
 Pinned host pages land on the NUMA node of the thread that first touches them. On a two-socket host whose GPU hangs off one socket, restores from memory on the other socket ran at 15 GB/s against 26 GB/s. These runs pinned both servers to the GPU's node with `taskset`; a one-socket host needs nothing.
 
-`siphon serve --cache-dir` writes the host entries to files when the server stops and reads them back at startup (`crates/siphon-cuda/src/spec/host/disk.rs`, [server.md](server.md#restarts)). Each file holds one entry whole: its tokens, each global cache chunk's target part and, when the chunk holds it, its draft part, then the rings and conv states and the draft's rings, with a header that says which chunks hold the draft's caches. Chunks shared in memory are written into each entry's file; loading shares them again with the same rule as saving, and skips the bytes of chunks already in memory. A file says everything needed to read it into any pool of the same layout, so a disk tier that keeps entries past their time in memory could use the same files.
+`siphon serve --cache-dir` writes the host entries to files when the server stops and reads them back at startup (`crates/siphon-runtime/src/spec/host/disk.rs`, [server.md](server.md#restarts)). Each file holds one entry whole: its tokens, each global cache chunk's target part and, when the chunk holds it, its draft part, then the rings and conv states and the draft's rings, with a header that says which chunks hold the draft's caches. Chunks shared in memory are written into each entry's file; loading shares them again with the same rule as saving, and skips the bytes of chunks already in memory. A file says everything needed to read it into any pool of the same layout, so a disk tier that keeps entries past their time in memory could use the same files.
 
 The server's round robin ([batching.md](batching.md#memory-one-pool-of-pages)) swaps running sequences out to the same pool (`HostCache::park`, `unpark`). A swapped-out sequence holds chunks of its global caches up to its position, the last one partly filled, and a run of chunks for its rings and conv states at that position. Only the whole chunks of its prompt can come from a prefill, so only they are shared with entries; the chunks with generated tokens hold the batched steps' values and are its own. LRU eviction drops entries, never swapped-out sequences, and their shared chunks stay counted. A sequence that does not fit stays on the GPU.
 
@@ -654,7 +654,7 @@ With FP8 caches and the bundled draft, a 12 GiB pool, the size that suits a 30 G
 The `bench` binary times greedy decode at several context lengths. For each length it marks every cache as full to that length without computing it, runs warmup steps, then times `--steps` steps. It prints one markdown table row per context length, or JSON with `--json`, along with the time, the GPU clocks and the processes on the GPU. Numbers are comparable only on an otherwise idle GPU.
 
 ```sh
-pixi run cargo build --release -p siphon-cuda --bin bench
+pixi run cargo build --release -p siphon-runtime --bin bench
 target/release/bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps 100] [--warmup 10] [--kv bf16|fp8] [--weights bf16|fp8] [--json]
 ```
 
@@ -1118,7 +1118,7 @@ Ada lacks five things the `sm_120a` kernels use. `src/ops/include/arch.cuh` defi
 - **Programmatic dependent launch.** `pdl_wait` and `pdl_trigger` do nothing, and the launchers leave out the launch attribute, so each kernel starts after the previous one ends.
 - **Thread-block clusters.** The router (`moe_router_step_2304`, `moe_router_step_rows_2304`), the message gates (`message_gate_step*`, `message_gate_rows*`) and the split-k GEMM run each cluster as plain blocks that meet in global memory (`src/ops/include/cluster_sm89.cuh`). Each block has a mailbox that mirrors its shared memory by address. A send writes the values at the target's address in the receiver's mailbox and adds their bytes to the word at the address of the receiver's mbarrier. The receiver waits for the bytes it expects, copies them to shared memory and clears the word for the next launch. Cluster barriers become a sense-reversing barrier on two counters per cluster. Every sum keeps its values and order. The blocks of a cluster wait for each other. That cannot deadlock while a cluster has at most 16 blocks and the GPU starts blocks in index order: the earliest unfinished cluster then always has every block running. `sample_prepare` runs each row in one block instead of a cluster of 8. Its histograms count in integers and its maxima compare exactly, so its thresholds stay the same.
 - **Bulk prefetches into L2.** `cp.async.bulk.prefetch` becomes one `prefetch.global.L2` per 128-byte line. The paced decode prefetch runs at 0.8 TB/s instead of 1.5.
-- **The block-scaled MMA.** The kernels of FP8 prefill attention, quantized and FP8 expert activations and FP8 dense products trap there, and the `Model` setters refuse them. `--prefill-attention auto` stays on BF16 at every length. `siphon_cuda::BLOCK_SCALED_MMA` is false, and the 9 kernel tests of those paths are skipped.
+- **The block-scaled MMA.** The kernels of FP8 prefill attention, quantized and FP8 expert activations and FP8 dense products trap there, and the `Model` setters refuse them. `--prefill-attention auto` stays on BF16 at every length. `siphon_runtime::BLOCK_SCALED_MMA` is false, and the 9 kernel tests of those paths are skipped.
 - **An E2M1 converter.** CUDA's `__nv_cvt_fp4x2_to_halfraw2` falls back to an E2M3 conversion in software on Ada, which took the decode step's NVFP4 expert MLP to 131 us per call, 27% of the DRAM bandwidth, while the MXFP8 one ran at 87%. The F16 forms of the eight E2M1 magnitudes differ only in their high byte, so one `prmt` looks up both values of a byte (`e2m1x2_to_f16x2_sm89`). It matches CUDA's conversion on all 256 bytes. The NVFP4 KV cache uses it too, with an encoder of its own ([below](#nvfp4-and-mixed-caches-on-the-rtx-4090)).
 
 The memory plan has the same parts. The cluster stand-ins add 10.3 MB of module globals, inside `RUNTIME_BYTES`. The CUDA context takes 392 MiB with driver 595, against the 507 MiB of `CONTEXT_BYTES`, so `siphon plan` without `--free` underestimates the free memory by 115 MiB there.
@@ -1300,7 +1300,7 @@ uv run --project reference python -I reference/capture.py <model-dir> reference/
 With `--token-by-token`, the prompt goes through one token per step, so MLX runs the same single-row decode path as the engine. The `parity` binary replays such a capture on the GPU and reports, per step, the logit difference, the KL divergence from MLX, whether the greedy token matches, and the layer visit furthest from MLX:
 
 ```sh
-cargo run --release -p siphon-cuda --bin parity -- <model-dir> reference/out/<name>.safetensors [--detail step016] [--kv bf16|fp8]
+cargo run --release -p siphon-runtime --bin parity -- <model-dir> reference/out/<name>.safetensors [--detail step016] [--kv bf16|fp8]
 ```
 
 `--detail` prints every visit of one step with the number of differing BF16 values.
@@ -1319,7 +1319,7 @@ uv run --project reference python -I reference/capture_eval.py compare reference
 The `eval` binary runs the engine over a capture on the GPU. It reports top-1 agreement, the mean absolute difference of the next-token log-probability, and perplexity, per range of positions. It also reports KL(MLX || engine) at the sampled positions, with the worst positions, and the greedy continuation match. It prints a verdict and exits with status 1 on failure:
 
 ```sh
-cargo run --release -p siphon-cuda --bin eval -- <model-dir> reference/out/anyhow-chunked.safetensors [--kv bf16|fp8] [--prefill CHUNK]
+cargo run --release -p siphon-runtime --bin eval -- <model-dir> reference/out/anyhow-chunked.safetensors [--kv bf16|fp8] [--prefill CHUNK]
 ```
 
 With `--prefill CHUNK`, the engine runs the text through `Model::prefill` in chunks of CHUNK rows and scores every row's logits, then generates the continuation with `step`.
