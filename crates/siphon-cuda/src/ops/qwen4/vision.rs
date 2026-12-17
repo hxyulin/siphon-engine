@@ -1,4 +1,4 @@
-//! CUDA operator wrappers for Qwen 4 MoE's vision encoder (`src/ops/qwen4/qwen4_vision.cu`).
+//! CUDA operator wrappers for Qwen 4 MoE's vision encoder (emitted from Laminar `stdlib/qwen4_misc_vision.lam`).
 
 use std::sync::Arc;
 

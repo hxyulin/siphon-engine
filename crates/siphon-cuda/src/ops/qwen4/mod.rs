@@ -1,4 +1,4 @@
-//! CUDA operators for Qwen 4 MoE (`src/ops/qwen4/qwen4.cu`).
+//! CUDA operators for Qwen 4 MoE (emitted from Laminar `stdlib/qwen4_*.lam`).
 
 pub mod laminar_bindings;
 pub mod vision;
@@ -550,12 +550,23 @@ impl Qwen4Ops {
         reason = "resolves all Qwen 4 kernel symbols from embedded cubins in one constructor"
     )]
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
-        let module = cubins.load(ctx, "qwen4", cubin!("qwen4"))?;
+        let qwen4_modules = [
+            cubins.load(ctx, "qwen4_hc", cubin!("qwen4_hc"))?,
+            cubins.load(ctx, "qwen4_moe", cubin!("qwen4_moe"))?,
+            cubins.load(ctx, "qwen4_gdn", cubin!("qwen4_gdn"))?,
+            cubins.load(ctx, "qwen4_qsa", cubin!("qwen4_qsa"))?,
+            cubins.load(ctx, "qwen4_mtp", cubin!("qwen4_mtp"))?,
+            cubins.load(ctx, "qwen4_misc", cubin!("qwen4_misc"))?,
+            cubins.load(ctx, "qwen4_wave3a", cubin!("qwen4_wave3a"))?,
+        ];
         let experts_module = cubins.load(ctx, "qwen4_experts", cubin!("qwen4_experts"))?;
-        let get = |name: &str| {
-            cubins
-                .load_function(ctx, &module, name)
-                .with_context(|| format!("loading qwen4 kernel {name}"))
+        let get = |name: &str| -> anyhow::Result<CudaFunction> {
+            for module in &qwen4_modules {
+                if let Ok(func) = cubins.load_function(ctx, module, name) {
+                    return Ok(func);
+                }
+            }
+            anyhow::bail!("loading qwen4 kernel {name}: symbol not found in Laminar qwen4 modules")
         };
         let get_exp = |name: &str| {
             cubins

@@ -10,7 +10,7 @@
 #
 # Example:
 #   scripts/opt_gate.sh --module linear_fp8 --arches sm_120a,sm_89,sm_86 --test linear_fp8
-#   scripts/opt_gate.sh --module qwen4 --arches sm_120a --pdl --test qwen4_ops
+#   scripts/opt_gate.sh --module qwen4_hc --arches sm_120a --test qwen4_ops
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -65,7 +65,15 @@ module_cu_path() {
     linear_fp8)  echo "crates/siphon-cuda/src/ops/linear_fp8/linear_fp8.cu" ;;
     linear_rows) echo "crates/siphon-cuda/src/ops/linear_rows/linear_rows.cu" ;;
     linear)      echo "crates/siphon-cuda/src/ops/linear/linear.cu" ;;
-    qwen4)       echo "crates/siphon-cuda/src/ops/qwen4/qwen4.cu" ;;
+    qwen4_*|laminar_*)
+      local found
+      found="$(ls -t target/*/build/siphon-cuda-*/out/"$1".cu 2>/dev/null | head -n 1 || true)"
+      if [[ -n "$found" ]]; then
+        echo "$found"
+      else
+        echo "crates/siphon-cuda/src/ops/$1/$1.cu"
+      fi
+      ;;
     *)
       if [[ -f "$1" ]]; then
         echo "$1"
