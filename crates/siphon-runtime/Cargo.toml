@@ -1,0 +1,46 @@
+[package]
+name = "siphon-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Cross-platform GPU inference runtime for Siphon (CUDA and Apple Silicon Metal via Laminar)"
+# The GPU integration tests use large fixtures from the repository checkout.
+exclude = ["/tests/"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[features]
+default = []
+# Opt-in AOT compilation & static embedding of all CUDA cubins into the binary.
+# Without this feature (the default), Siphon builds with zero embedded GPU binaries and
+# JIT-compiles/caches kernels on demand (or loads a separate `--kernels` bundle).
+aot-embed = []
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+siphon-kernels.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+cudarc.workspace = true
+half.workspace = true
+siphon.workspace = true
+safetensors.workspace = true
+
+[build-dependencies]
+jobserver = "0.1"
+sha2.workspace = true
+siphon-kernels.workspace = true
+
+[dev-dependencies]
+siphon.workspace = true
+
+[lints]
+workspace = true

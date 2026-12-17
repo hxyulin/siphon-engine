@@ -28,7 +28,7 @@ Development often happens on macOS with builds/tests/benchmarks synced to a Linu
 - Example:
   ```sh
   SIPHON_MODEL="$MODEL" SIPHON_DFLASH="$DFLASH" \
-    pixi run cargo test --release -p siphon-cuda --test verify -- --ignored --test-threads=1
+    pixi run cargo test --release -p siphon-runtime --test verify -- --ignored --test-threads=1
   ```
 
 ## Mandatory Verification Gates
@@ -38,7 +38,7 @@ Run all applicable gates before committing or reporting completion:
 1. **Formatting:** `cargo fmt --all -- --check` (enforced by `prek` pre-commit hook).
 2. **Clippy (`-D warnings`):**
    - Local: `cargo clippy --workspace --all-targets -- -D warnings`
-   - Linux/CUDA (check all 3 targets when touching kernels or `siphon-cuda`):
+   - Linux/CUDA (check all 3 targets when touching kernels or `siphon-runtime`):
      - `pixi run cargo clippy --workspace --all-targets -- -D warnings` (`sm_120a`)
      - `SIPHON_CUDA_ARCH=sm_89 CARGO_TARGET_DIR=target-sm89 pixi run cargo clippy --workspace --all-targets -- -D warnings`
      - `SIPHON_CLUSTER16=0 CARGO_TARGET_DIR=target-c0 pixi run cargo clippy --workspace --all-targets -- -D warnings`

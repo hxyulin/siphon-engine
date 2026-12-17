@@ -3,7 +3,7 @@
 //! Given any checkpoint directory (`config.json`) and an [`EngineTarget`] (CUDA, Metal, Vulkan,
 //! or CPU), synthesizes only the kernels that model requires, compiles missing units in parallel
 //! into a content-addressed cache (`~/.cache/siphon/laminar/<target>/`), and writes a
-//! `siphon-cuda`-compatible `manifest.json` so runtime loaders can hot-load the cached binaries
+//! `siphon-runtime`-compatible `manifest.json` so runtime loaders can hot-load the cached binaries
 //! directly.
 
 use std::{
@@ -32,7 +32,7 @@ use crate::{
 /// Environment variable overriding the default JIT cache root directory.
 pub const ENV_KERNEL_CACHE: &str = "SIPHON_KERNEL_CACHE";
 
-/// Manifest schema version compatible with `siphon-cuda::jit::JitRegistry`.
+/// Manifest schema version compatible with `siphon-runtime::jit::JitRegistry`.
 pub const JIT_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
 /// One compiled/cached artifact produced by [`KernelJitCache::build_for_profile`].
@@ -135,7 +135,7 @@ impl KernelJitCache {
     /// Compiles or fetches a single CUDA module by canonical `stem` (e.g. `"norm"`, `"linear_fp8"`,
     /// `"laminar_qwen4"`) into the content-addressed cache.
     ///
-    /// Used by `siphon-cuda`'s default JIT-first loader when an individual operator or unit test
+    /// Used by `siphon-runtime`'s default JIT-first loader when an individual operator or unit test
     /// loads one module without pre-warming an entire model profile.
     pub fn compile_cuda_module(
         &self,

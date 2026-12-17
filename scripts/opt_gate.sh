@@ -65,16 +65,16 @@ module_cu_path() {
     echo "$1"
     return
   fi
-  if [[ -f "crates/siphon-cuda/src/ops/$1/$1.cu" ]]; then
-    echo "crates/siphon-cuda/src/ops/$1/$1.cu"
+  if [[ -f "crates/siphon-runtime/src/ops/$1/$1.cu" ]]; then
+    echo "crates/siphon-runtime/src/ops/$1/$1.cu"
     return
   fi
   local found
-  found="$(ls -t target/*/build/siphon-cuda-*/out/"$1".cu 2>/dev/null | head -n 1 || true)"
+  found="$(ls -t target/*/build/siphon-runtime-*/out/"$1".cu 2>/dev/null | head -n 1 || true)"
   if [[ -n "$found" ]]; then
     echo "$found"
   else
-    echo "crates/siphon-cuda/src/ops/$1/$1.cu"
+    echo "crates/siphon-runtime/src/ops/$1/$1.cu"
   fi
 }
 
@@ -97,8 +97,8 @@ if [[ "$RUN_SPILL" -eq 1 && -n "$MODULE" ]]; then
     echo "[opt_gate] ptxas spill check: $CU_PATH ($arch)"
     LOG="$TMP_DIR/ptxas_${arch}.log"
     INC_ARGS=()
-    if [[ -d "crates/siphon-cuda/src/ops/include" ]]; then
-      INC_ARGS=(-Icrates/siphon-cuda/src/ops/include)
+    if [[ -d "crates/siphon-runtime/src/ops/include" ]]; then
+      INC_ARGS=(-Icrates/siphon-runtime/src/ops/include)
     fi
     "${RUN_PREFIX[@]}" "$NVCC_BIN" -cubin -O3 -std=c++20 -lineinfo \
       -arch="$arch" "${INC_ARGS[@]}" \
@@ -142,12 +142,12 @@ if [[ "$RUN_PDL" -eq 1 && -n "$MODULE" ]]; then
 fi
 
 if [[ -n "$TEST_NAME" ]]; then
-  echo "[opt_gate] cargo test --profile $PROFILE -p siphon-cuda --test $TEST_NAME"
+  echo "[opt_gate] cargo test --profile $PROFILE -p siphon-runtime --test $TEST_NAME"
   TEST_ARGS=(--test-threads=1)
   if [[ -n "$TEST_FILTER" ]]; then
     TEST_ARGS=("$TEST_FILTER" --test-threads=1)
   fi
-  "${RUN_PREFIX[@]}" cargo test --profile "$PROFILE" -p siphon-cuda --test "$TEST_NAME" -- "${TEST_ARGS[@]}"
+  "${RUN_PREFIX[@]}" cargo test --profile "$PROFILE" -p siphon-runtime --test "$TEST_NAME" -- "${TEST_ARGS[@]}"
 fi
 
 echo "[opt_gate] ALL CHECKS PASSED"

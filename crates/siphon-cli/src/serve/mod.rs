@@ -183,14 +183,12 @@ pub fn run(
     process_started: SystemTime,
 ) -> Result<ExitCode, clap::Error> {
     let args = Args::from_matches(command, matches)?;
+    siphon_runtime::jit::set_kernel_bundle_dir(args.kernels.clone());
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    {
-        siphon_cuda::jit::set_kernel_bundle_dir(args.kernels.clone());
-        if env::var_os("CUDA_MODULE_LOADING").is_none() {
-            // Include the loaded kernels in the CUDA memory check.
-            // SAFETY: the CLI has not started any threads.
-            unsafe { env::set_var("CUDA_MODULE_LOADING", "EAGER") };
-        }
+    if env::var_os("CUDA_MODULE_LOADING").is_none() {
+        // Include the loaded kernels in the CUDA memory check.
+        // SAFETY: the CLI has not started any threads.
+        unsafe { env::set_var("CUDA_MODULE_LOADING", "EAGER") };
     }
     Ok(match serve(args, process_started) {
         Ok(()) => ExitCode::SUCCESS,

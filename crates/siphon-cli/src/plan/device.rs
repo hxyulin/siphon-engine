@@ -79,7 +79,7 @@ pub struct Device {
     /// Bytes the CUDA context takes.
     pub context: usize,
     /// Bytes free once the CUDA context exists: what a plan must fit, as
-    /// `siphon_cuda`'s `cuMemGetInfo` after creating the context reads it.
+    /// `siphon_runtime`'s `cuMemGetInfo` after creating the context reads it.
     pub free: usize,
     /// Streaming multiprocessors.
     pub sms: usize,

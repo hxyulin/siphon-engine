@@ -3,11 +3,8 @@ resolver = "3"
 members = [
     "crates/siphon",
     "crates/siphon-cli",
-    "crates/siphon-comm",
-    "crates/siphon-cpu",
-    "crates/siphon-cuda",
     "crates/siphon-kernels",
-    "crates/siphon-vulkan",
+    "crates/siphon-runtime",
 ]
 
 [workspace.package]
@@ -26,16 +23,14 @@ cudarc = { version = "0.19", default-features = false, features = ["std", "drive
 half = "2"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 laminar-core = { git = "https://github.com/hxyulin/laminar.git", rev = "d74dba39b653be9f188aad906080a7e9e89ff625" }
-libloading = "0.8"
 memmap2 = "0.9"
-rayon = "1.12"
 safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10.9"
 siphon = { package = "siphon-engine", version = "0.2.1", path = "crates/siphon" }
-siphon-cuda = { version = "0.2.1", path = "crates/siphon-cuda" }
 siphon-kernels = { version = "0.2.1", path = "crates/siphon-kernels" }
+siphon-runtime = { version = "0.2.1", path = "crates/siphon-runtime" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

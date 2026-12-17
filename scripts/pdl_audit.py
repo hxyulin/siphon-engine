@@ -786,7 +786,7 @@ def audit_kernel(k: Kernel) -> tuple[list[LoadReport], list[LoadReport]]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--kernels", default="crates/siphon-cuda/src/ops")
+    ap.add_argument("--kernels", default="crates/siphon-runtime/src/ops")
     ap.add_argument("--arch", default=os.environ.get("SIPHON_CUDA_ARCH", "sm_120a"))
     ap.add_argument(
         "--cluster16",

@@ -30,7 +30,7 @@
 //!
 //! Each request picks its tokens greedily or by sampling with its own [`Sampling`]. A
 //! sampled token depends only on the logits, the request's seed and the token's position
-//! (see `siphon_cuda::ops::sample`), and speculation keeps a draft only when it equals the
+//! (see `siphon_runtime::ops::sample`), and speculation keeps a draft only when it equals the
 //! token the target samples at that position. So sampling keeps the batching property: a
 //! request with a seed gets the same tokens alone or in a batch.
 
@@ -58,7 +58,7 @@ pub struct Job {
     pub prompt: Vec<u32>,
     /// The prompt's images, in prompt order.
     pub images: Images,
-    /// The prompt's prefix cache key ([`siphon_cuda::spec::Prompt`]) when it has images;
+    /// The prompt's prefix cache key ([`siphon_runtime::spec::Prompt`]) when it has images;
     /// a prompt without them is its own key.
     key: Option<Vec<u32>>,
     /// Tokens to generate at most, the stop token excluded.
@@ -200,7 +200,7 @@ impl Load {
 struct Control {
     metrics: Arc<SchedulerMetrics>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    kv_pool: std::sync::OnceLock<siphon_cuda::vmm::PagePoolUsage>,
+    kv_pool: std::sync::OnceLock<siphon_runtime::vmm::PagePoolUsage>,
     /// New jobs are refused ([`Engine::drain`]).
     draining: AtomicBool,
     /// The jobs left end now, with an error ([`Engine::cancel`]).
@@ -602,7 +602,7 @@ impl Engine {
             .control
             .kv_pool
             .get()
-            .and_then(siphon_cuda::vmm::PagePoolUsage::pages);
+            .and_then(siphon_runtime::vmm::PagePoolUsage::pages);
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let pages = None;
         self.control.metrics.write(out, self.streams, pages);
@@ -743,7 +743,7 @@ mod cuda {
         prefix_hash::prefix_boundary,
         vision::VisionConfig,
     };
-    use siphon_cuda::{
+    use siphon_runtime::{
         Gpu, MemoryUse,
         draft::DraftOptions,
         model::{
@@ -1118,7 +1118,7 @@ mod cuda {
             output,
             lm_head,
             prefill_dense_fp8,
-            block_scaled_mma: siphon_cuda::BLOCK_SCALED_MMA,
+            block_scaled_mma: siphon_runtime::BLOCK_SCALED_MMA,
             nvfp4_scales: options.nvfp4_scales,
             mxfp8_experts: options.mxfp8_experts,
             offload_experts: options.offload_experts,
@@ -1145,7 +1145,7 @@ mod cuda {
             &checkpoint,
             &config,
             &gpu,
-            siphon_cuda::weights::LoadOptions {
+            siphon_runtime::weights::LoadOptions {
                 weights: weight_format,
                 output,
                 lm_head,
@@ -1230,7 +1230,7 @@ mod cuda {
         let mut speculator = Speculator::with_draft(&model, draft, width)?;
         speculator.set_draft_temp_scale(options.draft_temp_scale)?;
         if options.spec_tree {
-            speculator.set_spec_tree(siphon_cuda::spec::SpecTreeConfig::two_branch())?;
+            speculator.set_spec_tree(siphon_runtime::spec::SpecTreeConfig::two_branch())?;
         }
         speculator.set_prefill_chunk(chunk)?;
         let tower = load_tower(options, &gpu, &checkpoint)?;
@@ -1505,7 +1505,7 @@ mod cuda {
             "moe_top_k": options.moe_top_k,
             "moe_min_k": options.moe_min_k,
             "moe_prune": options.moe_prune,
-            "kernels": siphon_cuda::KERNELS_HASH,
+            "kernels": siphon_runtime::KERNELS_HASH,
         }))
     }
 
@@ -3410,7 +3410,8 @@ mod cuda {
             let mut pages_needed = want(model, &active[i0]);
             for idx in candidates {
                 let rem = active[idx].job.prompt.len() - active[idx].prefilled;
-                if packed_rows + rem > chunk || packed_slots.len() >= siphon_cuda::model::BATCH_ROWS
+                if packed_rows + rem > chunk
+                    || packed_slots.len() >= siphon_runtime::model::BATCH_ROWS
                 {
                     continue;
                 }

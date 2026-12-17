@@ -1,4 +1,4 @@
-# CUDA toolkit for building crates/siphon-cuda on Linux. The NVIDIA driver comes from the host.
+# CUDA toolkit for building crates/siphon-runtime on Linux. The NVIDIA driver comes from the host.
 [workspace]
 name = "siphon"
 channels = ["conda-forge"]

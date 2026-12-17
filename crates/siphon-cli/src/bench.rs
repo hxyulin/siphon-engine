@@ -179,9 +179,9 @@ pub fn command() -> Command {
 /// Returns an error if arguments are invalid, CUDA is unavailable, or execution fails.
 pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     let args = Args::from_arg_matches_mut(&mut matches)?;
+    siphon_runtime::jit::set_kernel_bundle_dir(args.kernels.clone());
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
-        siphon_cuda::jit::set_kernel_bundle_dir(args.kernels.clone());
         cuda::run(args)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -202,7 +202,7 @@ mod cuda {
             Qwen4CapacityPlan, Qwen4PlanInputs, Qwen4PooledPlan, available_host_ram_bytes,
         },
     };
-    use siphon_cuda::{
+    use siphon_runtime::{
         Gpu,
         ops::{qwen4::Qwen4Ops, sample::Sampling},
         qwen4::{

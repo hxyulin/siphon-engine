@@ -1,7 +1,7 @@
 //! Backend execution contract ([`GraphBackend`]) and reference CPU `f32` interpreter
 //! ([`ReferenceCpuBackend`]).
 //!
-//! Future backends (`siphon-metal`, `siphon-cpu`, `siphon-vulkan`, `siphon-cuda`) implement
+//! Future backends (`siphon-metal`, `siphon-cpu`, `siphon-vulkan`, `siphon-runtime`) implement
 //! [`GraphBackend`] against a [`ModelGraph`] and its static [`MemoryPlan`].
 //! [`ReferenceCpuBackend`] executes directly on the planned shared activation arena buffer,
 //! validating both numerical equivalence across fusion passes and arena zero-aliasing at runtime.

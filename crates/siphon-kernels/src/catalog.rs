@@ -2,7 +2,7 @@
 //!
 //! Maps `(EngineTarget, ModelKernelProfile)` onto the minimal set of [`KernelUnit`]s required
 //! for that engine and model checkpoint:
-//! - CUDA `ModelKernelProfile::All`: exact 32 translation units used by `siphon-cuda` AOT builds.
+//! - CUDA `ModelKernelProfile::All`: exact 32 translation units used by `siphon-runtime` AOT builds.
 //! - CUDA `ModelKernelProfile::Qwen4` / `Inkling2`: selective subset skipping unused model suites.
 //! - Metal: pure declarative `qwen4_metal.lam` / `metal_decode.lam` suites or model-synthesized
 //!   kernels compiled into `.metallib`.
@@ -50,7 +50,7 @@ pub const HINT4_KERNELS: &[&str] = &[
     "hint4xl_moe_down_grouped_k128",
 ];
 
-/// All 47 Qwen 4 hot-decode/batch kernels bound by `siphon-cuda`'s `laminar_bindings.rs`.
+/// All 47 Qwen 4 hot-decode/batch kernels bound by `siphon-runtime`'s `laminar_bindings.rs`.
 pub const QWEN4_KERNELS: &[&str] = &[
     "qwen4_experts_gate_up_nvfp4_decode",
     "qwen4_experts_down_combine_nvfp4_decode",

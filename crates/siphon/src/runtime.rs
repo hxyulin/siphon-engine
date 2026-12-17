@@ -1,13 +1,13 @@
 //! Shared, backend-agnostic inference runtime contracts.
 //!
-//! Execution backends (`siphon-cuda` and future Laminar-backed backends) implement [`BatchModel`]
+//! Execution backends (`siphon-runtime` and future Laminar-backed backends) implement [`BatchModel`]
 //! so the HTTP server and continuous-batching scheduler in `siphon-cli` do not need
 //! per-architecture or per-backend event loops.
 
 /// Hardware execution backend kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BackendKind {
-    /// NVIDIA CUDA on Linux (`siphon-cuda`).
+    /// NVIDIA CUDA on Linux (`siphon-runtime`).
     Cuda,
 }
 

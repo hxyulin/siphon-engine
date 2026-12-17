@@ -2,13 +2,13 @@
 //!
 //! Consumes `laminar-core` directly as a Rust crate dependency (no external CLI binary required)
 //! across all Siphon engine targets:
-//! - **Mode A (build-time AOT):** Called from Cargo `build.rs` scripts (`siphon-cuda`,
+//! - **Mode A (build-time AOT):** Called from Cargo `build.rs` scripts (`siphon-runtime`,
 //!   `siphon-vulkan`, `siphon-cpu`, and Apple Silicon Metal) to emit device sources and typed
 //!   Rust host bindings into `OUT_DIR`.
 //! - **Mode B (runtime model-driven JIT):** Inspects `<model_dir>/config.json`, synthesizes only
 //!   the kernels that checkpoint requires, compiles & caches binaries (`.cubin`, `.metallib`,
 //!   `.spv`) in a content-addressed disk cache, and emits a `manifest.json` loadable directly by
-//!   `siphon-cuda::jit::JitRegistry`.
+//!   `siphon-runtime::jit::JitRegistry`.
 
 pub mod catalog;
 pub mod emit;

@@ -9,7 +9,7 @@ use siphon::{
         Qwen4CapacityPlan, Qwen4PlanInputs, Qwen4PooledPlan, available_host_ram_bytes,
     },
 };
-use siphon_cuda::{
+use siphon_runtime::{
     Gpu,
     model::Sampling as ModelSampling,
     qwen4::{
@@ -88,27 +88,27 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         && !options.draft.eq_ignore_ascii_case("off")
         && !options.draft.eq_ignore_ascii_case("none");
     let lm_head_precision = match options.lm_head.as_deref() {
-        Some("int8") => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Int8,
+        Some("int8") => siphon_runtime::qwen4::Qwen4LmHeadPrecision::Int8,
         Some(s) => match s.parse::<siphon::LmHeadFormat>()? {
-            siphon::LmHeadFormat::Bf16 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16,
-            siphon::LmHeadFormat::Fp8 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Fp8,
-            siphon::LmHeadFormat::Nvfp4 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Nvfp4,
+            siphon::LmHeadFormat::Bf16 => siphon_runtime::qwen4::Qwen4LmHeadPrecision::Bf16,
+            siphon::LmHeadFormat::Fp8 => siphon_runtime::qwen4::Qwen4LmHeadPrecision::Fp8,
+            siphon::LmHeadFormat::Nvfp4 => siphon_runtime::qwen4::Qwen4LmHeadPrecision::Nvfp4,
         },
-        None if use_nvfp4 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Nvfp4,
-        None if use_int8 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Int8,
-        None if use_fp8 => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Fp8,
-        None => siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16,
+        None if use_nvfp4 => siphon_runtime::qwen4::Qwen4LmHeadPrecision::Nvfp4,
+        None if use_int8 => siphon_runtime::qwen4::Qwen4LmHeadPrecision::Int8,
+        None if use_fp8 => siphon_runtime::qwen4::Qwen4LmHeadPrecision::Fp8,
+        None => siphon_runtime::qwen4::Qwen4LmHeadPrecision::Bf16,
     };
     let dense_precision = if options.nvfp4_weights_all {
-        siphon_cuda::qwen4::Qwen4DensePrecision::Nvfp4All
+        siphon_runtime::qwen4::Qwen4DensePrecision::Nvfp4All
     } else if use_nvfp4 {
-        siphon_cuda::qwen4::Qwen4DensePrecision::Nvfp4
+        siphon_runtime::qwen4::Qwen4DensePrecision::Nvfp4
     } else if use_int8 {
-        siphon_cuda::qwen4::Qwen4DensePrecision::Int8All
+        siphon_runtime::qwen4::Qwen4DensePrecision::Int8All
     } else if use_fp8 {
-        siphon_cuda::qwen4::Qwen4DensePrecision::Fp8All
+        siphon_runtime::qwen4::Qwen4DensePrecision::Fp8All
     } else {
-        siphon_cuda::qwen4::Qwen4DensePrecision::Bf16
+        siphon_runtime::qwen4::Qwen4DensePrecision::Bf16
     };
     let gdn_state_mode = match options.gdn_state.as_str() {
         "f32" => Qwen4GdnStateMode::F32,
@@ -126,26 +126,26 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         Qwen4GdnStateMode::Fp16 | Qwen4GdnStateMode::Bf16 => 2,
     };
     let ops = if quant_dense
-        || lm_head_precision != siphon_cuda::qwen4::Qwen4LmHeadPrecision::Bf16
+        || lm_head_precision != siphon_runtime::qwen4::Qwen4LmHeadPrecision::Bf16
         || want_mtp_non_dmtp
         || dflash_dir.is_some()
     {
-        Some(siphon_cuda::ops::qwen4::Qwen4Ops::load(gpu.context())?)
+        Some(siphon_runtime::ops::qwen4::Qwen4Ops::load(gpu.context())?)
     } else {
         None
     };
     let ple_residency = match options.ple_residency.as_str() {
-        "pinned" => siphon_cuda::qwen4::Qwen4PleResidency::Pinned,
-        "mmap" => siphon_cuda::qwen4::Qwen4PleResidency::Mmap,
-        _ => siphon_cuda::qwen4::Qwen4PleResidency::Auto,
+        "pinned" => siphon_runtime::qwen4::Qwen4PleResidency::Pinned,
+        "mmap" => siphon_runtime::qwen4::Qwen4PleResidency::Mmap,
+        _ => siphon_runtime::qwen4::Qwen4PleResidency::Auto,
     };
     let offload_mode = match options.offload_experts_mode.as_str() {
-        "cpu-simd" | "cpu-avx512" => siphon_cuda::qwen4::Qwen4OffloadMode::CpuAvx512,
-        "hybrid" => siphon_cuda::qwen4::Qwen4OffloadMode::Hybrid {
+        "cpu-simd" | "cpu-avx512" => siphon_runtime::qwen4::Qwen4OffloadMode::CpuAvx512,
+        "hybrid" => siphon_runtime::qwen4::Qwen4OffloadMode::Hybrid {
             cpu_slots: options.offload_cpu_slots,
             cpu_layers: options.offload_cpu_layers,
         },
-        _ => siphon_cuda::qwen4::Qwen4OffloadMode::GpuUva,
+        _ => siphon_runtime::qwen4::Qwen4OffloadMode::GpuUva,
     };
     let mut weights = Qwen4Weights::load_with_offload_mode(
         &checkpoint,
@@ -165,7 +165,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     };
     let is_dmtp = dflash_weights
         .as_ref()
-        .is_some_and(siphon_cuda::qwen4::Qwen4Dflash2Weights::is_dmtp);
+        .is_some_and(siphon_runtime::qwen4::Qwen4Dflash2Weights::is_dmtp);
     let want_mtp = is_dmtp || want_mtp_non_dmtp;
     let has_mtp = if want_mtp {
         let mtp_ckpt;

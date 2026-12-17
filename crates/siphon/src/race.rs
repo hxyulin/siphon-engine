@@ -1,5 +1,5 @@
 //! The exponential race that draws a sampled token, ported from `src/ops/include/race.cuh` in
-//! siphon-cuda for host-side measurements and tests.
+//! siphon-runtime for host-side measurements and tests.
 //!
 //! Token `i` of a row scores `x_i / T - ln E_i`, with `E_i` an Exp(1) variable hashed from
 //! the request's seed, the position the token takes and `i`; the best score among the

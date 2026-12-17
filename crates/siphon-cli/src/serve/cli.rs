@@ -12,7 +12,7 @@ use crate::serve::{engine, vision};
 /// Granularity of --draft-shortlist and --draft-context-rows.
 const DRAFT_HEAD_BUCKET: usize = 1024;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-const _: () = assert!(DRAFT_HEAD_BUCKET == siphon_cuda::draft::HEAD_BUCKET);
+const _: () = assert!(DRAFT_HEAD_BUCKET == siphon_runtime::draft::HEAD_BUCKET);
 
 /// Tokens per second each decoding request gets at least while another prefills.
 const DECODE_FLOOR: f64 = 20.0;
@@ -392,7 +392,6 @@ struct SpecOptions {
 pub(super) struct Args {
     pub(super) model_dir: PathBuf,
     pub(super) backend: Backend,
-    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     pub(super) kernels: Option<PathBuf>,
     pub(super) address: SocketAddr,
     pub(super) name: Option<String>,

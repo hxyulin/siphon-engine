@@ -3,12 +3,12 @@
 //! context that fits a budget.
 //!
 //! Every buffer that grows with the context (the global KV caches of the target and the
-//! draft) or with the prefill chunk is counted from the shapes `siphon-cuda` allocates, and
+//! draft) or with the prefill chunk is counted from the shapes `siphon-runtime` allocates, and
 //! so is every fixed buffer of about a megabyte or more. The rest, the module images, the
 //! CUDA graphs, the small scratch buffers and the allocator's slack, is one measured
 //! constant, [`RUNTIME_BYTES`]. The CUDA context itself is [`CONTEXT_BYTES`].
 //!
-//! The constants below mirror `siphon-cuda`'s; that crate asserts at compile time that they
+//! The constants below mirror `siphon-runtime`'s; that crate asserts at compile time that they
 //! agree.
 
 use std::{fmt, path::Path};
@@ -277,7 +277,7 @@ pub const POOL_CHUNK: usize = 2048;
 /// PRO 6000 Blackwell. `siphon-serve` checks it against the device's.
 pub const KV_PAGE_BYTES: usize = 2 << 20;
 
-/// Approximations of the draft that allocate copies (`siphon_cuda::draft::DraftOptions`).
+/// Approximations of the draft that allocate copies (`siphon_runtime::draft::DraftOptions`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[expect(clippy::struct_excessive_bools, reason = "one flag per approximation")]
 pub struct DraftApprox {
@@ -1299,7 +1299,7 @@ fn extra_bank_blocks(c: &TextConfig) -> usize {
 }
 
 /// Byte size of the two-region phase-aliased transient arena inside `PrefillScratch::new`.
-/// Mirrors the exact `ArenaCursor` layout in `siphon-cuda/src/model/prefill.rs`.
+/// Mirrors the exact `ArenaCursor` layout in `siphon-runtime/src/model/prefill.rs`.
 #[expect(
     clippy::too_many_lines,
     reason = "phase-aliased prefill scratch breakdown"

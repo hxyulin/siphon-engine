@@ -1,0 +1,93 @@
+//! Cross-platform GPU inference runtime for Siphon (NVIDIA CUDA on Linux/Windows and
+//! Apple Silicon Metal on macOS), backed by Laminar JIT kernels from `siphon-kernels`.
+//!
+//! - On **Linux / Windows (CUDA)**: exports [`Gpu`], [`weights::Weights`], [`model::Model`],
+//!   [`qwen4::Qwen4Model`], [`spec::Speculator`], [`vision::VisionTower`], and typed CUDA ops.
+//!   By default, zero GPU binaries are embedded — kernels are JIT-compiled and cached per model
+//!   on first run (or loaded from a separate `--kernels` bundle). Pass `--features aot-embed`
+//!   to embed compiled cubins at build time.
+//! - On **macOS (Apple Silicon Metal)**: exports [`metal::MetalRuntime`], compiling and caching
+//!   Laminar's pure-declarative Metal suites (`qwen4_metal.lam`, `metal_decode.lam`, and
+//!   model-synthesized dense suites) via macOS's system Metal framework.
+//!
+//! # Example
+//!
+//! ```no_run
+//! # #[cfg(any(target_os = "linux", target_os = "windows"))]
+//! # mod linux {
+//! # use siphon as siphon_engine;
+//! use siphon_runtime::{
+//!     Gpu,
+//!     model::{DEFAULT_PREFILL_CHUNK, Model, PrefillLogits},
+//!     weights::Weights,
+//! };
+//! use siphon_engine::{Checkpoint, TextConfig};
+//! use std::path::Path;
+//!
+//! fn first_two_tokens(model_dir: &Path, prompt: &[u32]) -> anyhow::Result<[u32; 2]> {
+//!     let gpu = Gpu::new(0)?;
+//!     let checkpoint = Checkpoint::open(model_dir)?;
+//!     let config = TextConfig::load(model_dir)?;
+//!     let weights = Weights::load(&checkpoint, &config, gpu.stream())?;
+//!     let passes = config.loop_config.num_passes;
+//!     let mut model = Model::new(&gpu, config, weights, passes, prompt.len() + 2)?;
+//!     let first = model.prefill(prompt, DEFAULT_PREFILL_CHUNK, PrefillLogits::Last)?;
+//!     let second = model.step(first, None)?;
+//!     Ok([first, second])
+//! }
+//! # }
+//! ```
+
+pub mod jit;
+
+#[cfg(target_os = "macos")]
+pub mod metal;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod draft;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod gpu;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod model;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod ops;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod qwen4;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod spec;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod vision;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod vmm;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod weights;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use gpu::{BLOCK_SCALED_MMA, DeviceIn, DeviceOut, Gpu, HostMapped, MemoryUse};
+
+/// A hash of the compiled kernel images (or JIT target tag), recorded in prefix-cache entries.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub const KERNELS_HASH: &str = env!("SIPHON_KERNELS_HASH");
+
+/// Returns the primary native GPU backend compiled into `siphon-runtime` for this host OS.
+#[must_use]
+pub const fn native_backend() -> siphon_kernels::EngineBackend {
+    #[cfg(target_os = "macos")]
+    {
+        siphon_kernels::EngineBackend::Metal
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        siphon_kernels::EngineBackend::Cuda
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        siphon_kernels::EngineBackend::Cpu
+    }
+}
+
+/// Lists all runtime backends available in this build of `siphon-runtime`.
+#[must_use]
+pub fn available_backends() -> Vec<siphon_kernels::EngineBackend> {
+    vec![native_backend()]
+}

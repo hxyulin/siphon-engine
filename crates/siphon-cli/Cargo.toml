@@ -18,7 +18,7 @@ name = "archive"
 required-features = ["archive"]
 
 [features]
-aot-embed = ["siphon-cuda/aot-embed"]
+aot-embed = ["siphon-runtime/aot-embed"]
 archive = ["serde_json/raw_value", "dep:tempfile", "dep:zstd"]
 ffmpeg = ["dep:ffmpeg-next"]
 http-zstd = ["tower-http/compression-zstd", "tower-http/decompression-zstd", "dep:zstd"]
@@ -40,6 +40,7 @@ serde_path_to_error = "0.1.20"
 shlex = "2"
 siphon.workspace = true
 siphon-kernels.workspace = true
+siphon-runtime.workspace = true
 tempfile = { version = "3", optional = true }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
@@ -59,7 +60,6 @@ ffmpeg-next = { version = "9", optional = true, default-features = false, featur
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 cudarc.workspace = true
 half.workspace = true
-siphon-cuda.workspace = true
 
 [lints]
 workspace = true

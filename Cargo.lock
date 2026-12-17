@@ -1919,9 +1919,9 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "shlex",
- "siphon-cuda",
  "siphon-engine",
  "siphon-kernels",
+ "siphon-runtime",
  "tempfile",
  "tokenizers",
  "tokio",
@@ -1929,44 +1929,6 @@ dependencies = [
  "tower",
  "tower-http",
  "zstd",
-]
-
-[[package]]
-name = "siphon-comm"
-version = "0.2.1"
-dependencies = [
- "anyhow",
- "libloading 0.8.9",
- "serde",
- "serde_json",
- "siphon-engine",
-]
-
-[[package]]
-name = "siphon-cpu"
-version = "0.2.1"
-dependencies = [
- "anyhow",
- "half",
- "rayon",
- "siphon-engine",
- "siphon-kernels",
-]
-
-[[package]]
-name = "siphon-cuda"
-version = "0.2.1"
-dependencies = [
- "anyhow",
- "cudarc",
- "half",
- "jobserver",
- "safetensors",
- "serde",
- "serde_json",
- "sha2",
- "siphon-engine",
- "siphon-kernels",
 ]
 
 [[package]]
@@ -1994,11 +1956,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "siphon-vulkan"
+name = "siphon-runtime"
 version = "0.2.1"
 dependencies = [
  "anyhow",
- "libloading 0.8.9",
+ "cudarc",
+ "half",
+ "jobserver",
+ "safetensors",
  "serde",
  "serde_json",
  "sha2",

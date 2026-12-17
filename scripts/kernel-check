@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-CUDA = ROOT / "crates/siphon-cuda"
+CUDA = ROOT / "crates/siphon-runtime"
 TEST = "attention"
 CASE = "kernel_check::decode_fp8"
 
@@ -45,7 +45,7 @@ def host_digest():
 
 def prepare(cargo, runner, stamp, digest):
     command = [
-        cargo, "test", "--locked", "--profile", "iterate", "-p", "siphon-cuda",
+        cargo, "test", "--locked", "--profile", "iterate", "-p", "siphon-runtime",
         "--test", TEST, "--no-run", "--message-format=json-render-diagnostics",
     ]
     result = subprocess.run(command, cwd=ROOT, check=True, text=True, stdout=subprocess.PIPE)

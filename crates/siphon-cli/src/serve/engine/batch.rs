@@ -70,7 +70,7 @@ where
 }
 
 /// Like [`start_continuous_batch`], invoking `on_loaded` once the model finishes loading so the
-/// backend can register telemetry handles (such as a VMM [`siphon_cuda::vmm::PagePoolUsage`])
+/// backend can register telemetry handles (such as a VMM [`siphon_runtime::vmm::PagePoolUsage`])
 /// on the engine's [`Control`].
 pub(super) fn start_continuous_batch_with_hook<B, F, H>(
     thread_name: &str,
