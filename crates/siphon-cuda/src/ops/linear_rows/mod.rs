@@ -19,7 +19,7 @@ use linear_nvfp4_rows::{NVFP4_STAGE_K, TARGET_WARPS_NVFP4};
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaStream, CudaView, CudaViewMut, DevicePtr as _,
-    DevicePtrMut as _, LaunchConfig,
+    DevicePtrMut as _, LaunchConfig, sys::CUfunction_attribute,
 };
 use half::bf16;
 
@@ -280,6 +280,13 @@ impl Entry {
             cubins
                 .set_default_dynamic_smem(&name, &function, smem)
                 .with_context(|| format!("raising the shared memory of {name}"))?;
+            // On 100 KiB SMEM/SM GPUs (sm_89 and sm_120a, 64 KiB default carveout), prefer 100%
+            // SMEM carveout so 24-48 KiB/CTA tiles achieve full 2-4 CTAs/SM occupancy (8 warps/SM)
+            // and 12 KiB/CTA LM-head tiles run 8 CTAs/SM instead of 5.
+            function.set_attribute(
+                CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                100,
+            )?;
             Ok(function)
         };
         let functions = (1..=MAX_TILES)
@@ -343,10 +350,22 @@ impl Entry {
     }
 }
 
+/// High-occupancy narrow-N BF16 multi-row kernel (`rows_bf16_narrow_k*`) used when the 16-row
+/// Tensor Core tile count would under-fill the GPU.
+#[derive(Debug)]
+struct NarrowBf16Entry {
+    k: usize,
+    max_tiles: usize,
+    rows_per_cta: usize,
+    threads: u32,
+    function: CudaFunction,
+}
+
 /// CUDA entry points for multi-row dense matrix products.
 #[derive(Debug)]
 pub struct LinearRows {
     entries: Vec<Entry>,
+    narrow_bf16: Vec<NarrowBf16Entry>,
     argmax_entries: Vec<Entry>,
 }
 
@@ -495,8 +514,16 @@ impl LinearRows {
             )?,
             nvfp4_argmax,
         ];
+        let narrow_bf16 = vec![NarrowBf16Entry {
+            k: 8192,
+            max_tiles: 64,
+            rows_per_cta: 1,
+            threads: 256,
+            function: cubins.load_function(ctx, &module, "rows_bf16_narrow_k8192")?,
+        }];
         Ok(Self {
             entries,
+            narrow_bf16,
             argmax_entries,
         })
     }
@@ -545,7 +572,12 @@ impl LinearRows {
         if kind == WeightKind::Nvfp4 {
             launch_rows_batch::<linear_nvfp4_rows::Nvfp4Batch>(stream, entry, products, m, start)
         } else {
-            launch_rows_batch::<Batch>(stream, entry, products, m, start)
+            let narrow = if kind == WeightKind::Bf16 {
+                self.narrow_bf16.iter().find(|n| n.k == width)
+            } else {
+                None
+            };
+            launch_rows_batch_with_narrow::<Batch>(stream, entry, narrow, products, m, start)
         }
     }
 
@@ -670,12 +702,35 @@ fn splits_for(kind: WeightKind, width: usize, tiles: usize) -> usize {
         WeightKind::Fp8 | WeightKind::Mxfp8 => (width / STAGE_BYTES, TARGET_WARPS_FP8),
         WeightKind::Nvfp4 => (width / NVFP4_STAGE_K, TARGET_WARPS_NVFP4),
     };
-    target.div_ceil(tiles).clamp(1, MAX_WARPS.min(stages))
+    let cap = MAX_WARPS.min(stages);
+    let raw = target.div_ceil(tiles).clamp(1, cap);
+    // Avoid unbalanced per-warp stage counts (e.g. `splits = 3` on `stages = 16`, where warp 0
+    // runs 6 stages while warps 1..2 run 5) and 36 KiB SMEM that drops occupancy to 6 warps/SM.
+    if raw > 2 && !stages.is_multiple_of(raw) {
+        if let Some(d) = (raw + 1..=cap).find(|&d| stages.is_multiple_of(d)) {
+            return d;
+        }
+        if let Some(d) = (1..raw).rev().find(|&d| stages.is_multiple_of(d)) {
+            return d;
+        }
+    }
+    raw
 }
 
 fn launch_rows_batch<B: RowsBatch>(
     stream: &CudaStream,
     entry: &Entry,
+    products: &mut [RowsProduct<'_>],
+    m: usize,
+    start: Start,
+) -> anyhow::Result<()> {
+    launch_rows_batch_with_narrow::<B>(stream, entry, None, products, m, start)
+}
+
+fn launch_rows_batch_with_narrow<B: RowsBatch>(
+    stream: &CudaStream,
+    entry: &Entry,
+    narrow: Option<&NarrowBf16Entry>,
     products: &mut [RowsProduct<'_>],
     m: usize,
     start: Start,
@@ -690,6 +745,17 @@ fn launch_rows_batch<B: RowsBatch>(
     );
     let mut tiles = 0usize;
     let mut pairs = 0usize;
+    let mut narrow_blocks = 0usize;
+    let mut validated = [ValidatedSegment {
+        w: 0,
+        scale: 0,
+        outer: 0,
+        x: 0,
+        out: 0,
+        n: 0,
+        tile_end: 0,
+        pair_end: 0,
+    }; MAX_PRODUCTS];
     for (i, p) in products.iter_mut().enumerate() {
         ensure!(
             p.weight.kind() == kind,
@@ -724,19 +790,43 @@ fn launch_rows_batch<B: RowsBatch>(
         );
         tiles += out_rows.div_ceil(TILE_ROWS);
         pairs += out_rows.div_ceil(TILE_ROWS).div_ceil(2);
-        batch.set_segment(
-            i,
-            ValidatedSegment {
-                w,
-                scale,
-                outer,
-                x,
-                out,
-                n: i32::try_from(out_rows).context("too many output rows")?,
-                tile_end: i32::try_from(tiles).context("too many tiles")?,
-                pair_end: i32::try_from(pairs).context("too many tiles")?,
-            },
-        );
+        if let Some(ne) = narrow {
+            narrow_blocks += out_rows.div_ceil(ne.rows_per_cta);
+        }
+        validated[i] = ValidatedSegment {
+            w,
+            scale,
+            outer,
+            x,
+            out,
+            n: i32::try_from(out_rows).context("too many output rows")?,
+            tile_end: i32::try_from(tiles).context("too many tiles")?,
+            pair_end: i32::try_from(pairs).context("too many tiles")?,
+        };
+    }
+    if let Some(ne) = narrow
+        && tiles <= ne.max_tiles
+    {
+        let mut block_end = 0usize;
+        for (i, seg) in validated.iter_mut().take(products.len()).enumerate() {
+            block_end += usize::try_from(seg.n)?.div_ceil(ne.rows_per_cta);
+            seg.tile_end = i32::try_from(block_end).context("too many narrow blocks")?;
+            batch.set_segment(i, *seg);
+        }
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(narrow_blocks)?, 1, 1),
+            block_dim: (ne.threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `batch` matches `Batch` in `linear_rows.cu`; `rows_bf16_narrow_k*` reads only
+        // read-only `seg.w` before `pdl_wait()`, and `m`-invariance holds because the narrow path
+        // depends only on `(kind, width, tiles)`, never on `m`.
+        return unsafe {
+            launch_by_value(stream, &ne.function, config, &batch, start == Start::Early)
+        };
+    }
+    for (i, seg) in validated.iter().take(products.len()).enumerate() {
+        batch.set_segment(i, *seg);
     }
     // The split depends on the shapes only, never on m, so each row's sum order is the
     // same for every m.
@@ -752,4 +842,81 @@ fn launch_rows_batch<B: RowsBatch>(
     // [m, n]; the kernel clamps the last tile, reads only weights/scales before `pdl_wait`, and
     // the stream orders the launch before any later use of the buffers.
     unsafe { launch_by_value(stream, function, config, &batch, start == Start::Early) }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+mod narrow_tests {
+    use super::*;
+    use crate::Gpu;
+
+    #[test]
+    fn narrow_bf16_k8192_matches_f64_and_is_invariant() -> anyhow::Result<()> {
+        let gpu = Gpu::new(0)?;
+        let stream = gpu.stream();
+        let rows_op = LinearRows::load(gpu.context())?;
+        let mut rng = 0x9e37_79b9_u32;
+        let mut next_bf16 = || -> bf16 {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = (f32::from((rng >> 16) as i16)) / 32768.0 * 0.25;
+            bf16::from_f32(v)
+        };
+
+        let k = 8192usize;
+        let (n0, n1) = (256usize, 4usize);
+        let max_m = 32usize;
+        let w0_h: Vec<bf16> = (0..n0 * k).map(|_| next_bf16()).collect();
+        let w1_h: Vec<bf16> = (0..n1 * k).map(|_| next_bf16()).collect();
+        let x0_h: Vec<bf16> = (0..max_m * k).map(|_| next_bf16()).collect();
+        let x1_h: Vec<bf16> = (0..max_m * k).map(|_| next_bf16()).collect();
+        let w0_d = stream.clone_htod(&w0_h)?;
+        let w1_d = stream.clone_htod(&w1_h)?;
+
+        // Run m = 1, 7, 15, 32 with two segments sharing the narrow k=8192 entry point.
+        let mut ref_row0_seg0 = Vec::new();
+        let mut ref_row0_seg1 = Vec::new();
+        for &m in &[1usize, 7, 15, 32] {
+            let x0_d = stream.clone_htod(&x0_h[..m * k])?;
+            let x1_d = stream.clone_htod(&x1_h[..m * k])?;
+            let mut o0_d = stream.alloc_zeros::<bf16>(m * n0)?;
+            let mut o1_d = stream.alloc_zeros::<bf16>(m * n1)?;
+            let mut prods = [
+                RowsProduct::bf16(&w0_d, &x0_d, &mut o0_d),
+                RowsProduct::bf16(&w1_d, &x1_d, &mut o1_d),
+            ];
+            rows_op.run(stream, &mut prods, m, Start::Serial)?;
+            let o0 = stream.clone_dtoh(&o0_d)?;
+            let o1 = stream.clone_dtoh(&o1_d)?;
+            if m == 1 {
+                ref_row0_seg0 = o0.clone();
+                ref_row0_seg1 = o1.clone();
+            } else {
+                assert_eq!(&o0[..n0], &ref_row0_seg0[..], "seg0 m={m} not invariant");
+                assert_eq!(&o1[..n1], &ref_row0_seg1[..], "seg1 m={m} not invariant");
+            }
+            for r in [0usize, m / 2, m - 1] {
+                for &(w_h, x_h, out_got, n) in &[(&w0_h, &x0_h, &o0, n0), (&w1_h, &x1_h, &o1, n1)] {
+                    for col in (0..n).step_by((n / 8).max(1)) {
+                        let mut sum = 0.0f64;
+                        let mut abs_sum = 0.0f64;
+                        for kk in 0..k {
+                            let p = f64::from(w_h[col * k + kk].to_f32())
+                                * f64::from(x_h[r * k + kk].to_f32());
+                            sum += p;
+                            abs_sum += p.abs();
+                        }
+                        let got = f64::from(out_got[r * n + col].to_f32());
+                        let err = (got - sum).abs();
+                        let bound = (f64::from(bf16::from_f64(sum).to_f32()) - sum).abs()
+                            + 1e-3 * abs_sum
+                            + 1e-4;
+                        assert!(
+                            err <= bound,
+                            "k8192 narrow err {err} > {bound} at m={m} r={r} col={col} got={got} want={sum}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

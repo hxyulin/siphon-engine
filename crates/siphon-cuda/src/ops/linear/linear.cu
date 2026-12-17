@@ -935,3 +935,5 @@ GEMM_ENTRY_BOUNDS(gemm_bf16_128x128, __nv_bfloat16, 128, 128, 64, 2, 4, 1, 3, 1)
 // F32 inputs: shared rows hold F32 x, so BK = 32 keeps the large tile at two blocks per SM.
 GEMM_ENTRY(gemm_f32_16x64, float, 16, 64, 64, 1, 2, 2, 3)
 GEMM_ENTRY(gemm_f32_64x64, float, 64, 64, 32, 2, 2, 1, 3)
+
+#include "linear_int8.cuh"

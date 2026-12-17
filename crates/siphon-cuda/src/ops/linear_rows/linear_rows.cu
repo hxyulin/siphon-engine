@@ -166,8 +166,11 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring,
     // Stage i of this warp into its slot. Rows past n repeat row n - 1 (BF16 weights have
     // no padding rows); their results are not stored.
 #if SIPHON_SM89
-    const uint64_t policy = (!kChunked) ? evict_first_policy() : 0ull;
+    constexpr bool kStreamW = !kChunked;
+#else
+    constexpr bool kStreamW = !kChunked && kArgmax && NT <= 2;
 #endif
+    const uint64_t policy = kStreamW ? evict_first_policy() : 0ull;
     auto issue = [&](int i) {
         if (i < stages) {
             const int stage = warp + i * splits;
@@ -182,15 +185,11 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring,
                     const int row = min(r0 + u * kTileRows + r, seg.n - 1);
                     const uint8_t* src =
                         seg.w + size_t(row) * K * kBytes + stage * kStgBytes + c * 16;
-#if SIPHON_SM89
-                    if constexpr (!kChunked) {
+                    if constexpr (kStreamW) {
                         cp_async16_cg_evict(slot + slot_index<kLocalChunks>(r, c), src, policy);
                     } else {
                         cp_async16_cg(slot + slot_index<kLocalChunks>(r, c), src);
                     }
-#else
-                    cp_async16_cg(slot + slot_index<kLocalChunks>(r, c), src);
-#endif
                 }
             }
         }
@@ -505,7 +504,145 @@ __device__ __forceinline__ void rows_product(const Batch& b, uint4* ring,
     }
 }
 
+__device__ __forceinline__ float bf16_lo(uint32_t pair) {
+    return __uint_as_float(pair << 16);
+}
+__device__ __forceinline__ float bf16_hi(uint32_t pair) {
+    return __uint_as_float(pair & 0xffff0000u);
+}
+__device__ __forceinline__ float dot8_bf16(uint4 w, uint4 x, float acc) {
+    acc = fmaf(bf16_lo(w.x), bf16_lo(x.x), acc);
+    acc = fmaf(bf16_hi(w.x), bf16_hi(x.x), acc);
+    acc = fmaf(bf16_lo(w.y), bf16_lo(x.y), acc);
+    acc = fmaf(bf16_hi(w.y), bf16_hi(x.y), acc);
+    acc = fmaf(bf16_lo(w.z), bf16_lo(x.z), acc);
+    acc = fmaf(bf16_hi(w.z), bf16_hi(x.z), acc);
+    acc = fmaf(bf16_lo(w.w), bf16_lo(x.w), acc);
+    acc = fmaf(bf16_hi(w.w), bf16_hi(x.w), acc);
+    return acc;
+}
+
+// High-occupancy narrow-N BF16 multi-row kernel: `kRowsPerCta` output rows per CTA, `S` warps
+// per output row (`32 * S` threads per row), preloading 100% of each row's weights into
+// registers before `pdl_wait()` with zero dynamic SMEM. Eliminates SM under-utilization when
+// total output tiles (`ceil(N / 16)`) are far below GPU SM count (e.g. Qwen 4 `K = 8192, N = 260`
+// having only 17 tiles on 170 SMs). Every output row is bit-invariant across `m = 1..512`.
+template <int K, int kRowsPerCta, int S>
+__device__ __forceinline__ void rows_bf16_narrow(const Batch& b) {
+    constexpr int kVecs = K / 8;
+    constexpr int kStride = S * 32;
+    constexpr int kLoads = kVecs / kStride;
+    static_assert(kLoads * kStride == kVecs, "K/8 must divide by S*32");
+
+    int s = 0;
+    int begin = 0;
+    while (s + 1 < b.count && int(blockIdx.x) >= b.seg[s].tile_end) {
+        begin = b.seg[s].tile_end;
+        ++s;
+    }
+    const Segment& seg = b.seg[s];
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int local_row = warp / S;
+    const int sub_warp = warp % S;
+    const int sub = sub_warp * 32 + lane;
+    const int row = (int(blockIdx.x) - begin) * kRowsPerCta + local_row;
+    const bool live = row < seg.n;
+
+    const uint4* w_row =
+        reinterpret_cast<const uint4*>(seg.w + size_t(live ? row : 0) * (K * 2));
+    uint4 wv[kLoads];
+#pragma unroll
+    for (int v = 0; v < kLoads; ++v) {
+        if (live) {
+            const uint4* p = w_row + v * kStride + sub;
+            asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+                         : "=r"(wv[v].x), "=r"(wv[v].y), "=r"(wv[v].z), "=r"(wv[v].w)
+                         : "l"(p));
+        } else {
+            wv[v] = make_uint4(0, 0, 0, 0);
+        }
+    }
+    if (b.pdl) {
+        pdl_wait();
+    }
+    pdl_trigger();
+
+    __shared__ float red[kRowsPerCta][S][8];
+    const uint4* x_base = reinterpret_cast<const uint4*>(seg.x);
+
+    for (int b0 = 0; b0 < b.m; b0 += 8) {
+        const int sub_m = min(8, b.m - b0);
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if (c < sub_m) {
+                const uint4* xc = x_base + size_t(b0 + c) * kVecs;
+                uint4 xv[kLoads];
+#pragma unroll
+                for (int v = 0; v < kLoads; ++v) {
+                    xv[v] = xc[v * kStride + sub];
+                }
+                float a = 0.f;
+#pragma unroll
+                for (int v = 0; v < kLoads; ++v) {
+                    a = dot8_bf16(wv[v], xv[v], a);
+                }
+#pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    a += __shfl_xor_sync(0xffffffffu, a, off);
+                }
+                acc[c] = a;
+            }
+        }
+        if constexpr (S > 1) {
+            if (lane == 0) {
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    if (c < sub_m) {
+                        red[local_row][sub_warp][c] = acc[c];
+                    }
+                }
+            }
+            __syncthreads();
+            if (live && sub_warp == 0 && lane == 0) {
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    if (c < sub_m) {
+                        float sum = acc[c];
+#pragma unroll
+                        for (int w = 1; w < S; ++w) {
+                            sum += red[local_row][w][c];
+                        }
+                        seg.out[size_t(b0 + c) * seg.n + row] = __float2bfloat16_rn(sum);
+                    }
+                }
+            }
+            if (b0 + 8 < b.m) {
+                __syncthreads();
+            }
+        } else {
+            if (live && lane == 0) {
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    if (c < sub_m) {
+                        seg.out[size_t(b0 + c) * seg.n + row] = __float2bfloat16_rn(acc[c]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
+
+#define ROWS_BF16_NARROW_ENTRY(name, K, kRowsPerCta, S)                                    \
+    extern "C" __global__ void __launch_bounds__((kRowsPerCta) * (S) * 32)                 \
+        name(const __grid_constant__ Batch batch) {                                        \
+        rows_bf16_narrow<K, kRowsPerCta, S>(batch);                                        \
+    }
+
+ROWS_BF16_NARROW_ENTRY(rows_bf16_narrow_k8192, 8192, 1, 8)
 
 // Entry points by weight format, k and column tiles: `<name>` for 1 to 8 rows, and
 // `<name>_<NT>` for NT tiles of 8 rows, up to 8 NT rows. Blocks of 1 to kMaxWarps warps,

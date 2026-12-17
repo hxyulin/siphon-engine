@@ -2940,12 +2940,17 @@ impl DenseLinear {
                             im.rows,
                         );
                     }
-                    return ops.linear_int8_dp4a_1row(
-                        stream,
-                        &segs[..products.len()],
-                        shared_x_ptr,
-                        k,
-                    );
+                    // SAFETY: segment buffers match `[im.rows, k]` INT8 weights, `[im.rows]`
+                    // scales, `[im.rows]` BF16 outputs, and `[k]` BF16 input on `stream`.
+                    return unsafe {
+                        self.linear.int8_gemv_1row(
+                            stream,
+                            &segs[..products.len()],
+                            shared_x_ptr,
+                            k,
+                            Start::Early,
+                        )
+                    };
                 }
                 for p in products.iter_mut() {
                     let Qwen4DenseMatrix::Int8(im) = p.w else {
@@ -2957,7 +2962,16 @@ impl DenseLinear {
                         p.out.device_ptr_mut(stream).0,
                         im.rows,
                     )];
-                    ops.linear_int8_dp4a_1row(stream, &seg, p.x.device_ptr(stream).0, k)?;
+                    // SAFETY: single segment matches `[im.rows, k]` INT8 weight and `[k]` BF16 input.
+                    unsafe {
+                        self.linear.int8_gemv_1row(
+                            stream,
+                            &seg,
+                            p.x.device_ptr(stream).0,
+                            k,
+                            Start::Early,
+                        )?;
+                    }
                 }
                 return Ok(());
             }
@@ -2980,7 +2994,7 @@ impl DenseLinear {
             }
             let scratch = guard.as_mut().expect("int8_scratch initialized");
             if same_x {
-                ops.quantize_int8_rows(
+                self.linear.int8_quantize_rows(
                     stream,
                     &products[0].x,
                     &mut scratch.q,
@@ -2988,6 +3002,25 @@ impl DenseLinear {
                     m,
                     k,
                 )?;
+                if m >= 16 && k.is_multiple_of(64) {
+                    for p in products.iter_mut() {
+                        let Qwen4DenseMatrix::Int8(im) = p.w else {
+                            unreachable!("DenseLinear::run requires homogeneous INT8 batch");
+                        };
+                        self.linear.int8_gemm_tc(
+                            stream,
+                            &scratch.q,
+                            &scratch.scale,
+                            &im.q,
+                            &im.scale,
+                            &mut p.out,
+                            m,
+                            im.rows,
+                            k,
+                        )?;
+                    }
+                    return Ok(());
+                }
                 if m > 32 && k.is_multiple_of(32) {
                     for p in products.iter_mut() {
                         let Qwen4DenseMatrix::Int8(im) = p.w else {
@@ -3020,14 +3053,18 @@ impl DenseLinear {
                             im.rows,
                         );
                     }
-                    return ops.linear_int8_dp4a_rows(
-                        stream,
-                        &scratch.q,
-                        &scratch.scale,
-                        &segs[..products.len()],
-                        m,
-                        k,
-                    );
+                    // SAFETY: segment buffers match `[im.rows, k]` INT8 weights and `[m, im.rows]` outputs.
+                    return unsafe {
+                        self.linear.int8_rows_dp4a(
+                            stream,
+                            &scratch.q,
+                            &scratch.scale,
+                            &segs[..products.len()],
+                            m,
+                            k,
+                            Start::Early,
+                        )
+                    };
                 }
             }
             for p in products.iter_mut() {
@@ -3035,9 +3072,28 @@ impl DenseLinear {
                     unreachable!("DenseLinear::run requires homogeneous INT8 batch");
                 };
                 if !same_x {
-                    ops.quantize_int8_rows(stream, &p.x, &mut scratch.q, &mut scratch.scale, m, k)?;
+                    self.linear.int8_quantize_rows(
+                        stream,
+                        &p.x,
+                        &mut scratch.q,
+                        &mut scratch.scale,
+                        m,
+                        k,
+                    )?;
                 }
-                if m > 32 && k.is_multiple_of(32) {
+                if m >= 16 && k.is_multiple_of(64) {
+                    self.linear.int8_gemm_tc(
+                        stream,
+                        &scratch.q,
+                        &scratch.scale,
+                        &im.q,
+                        &im.scale,
+                        &mut p.out,
+                        m,
+                        im.rows,
+                        k,
+                    )?;
+                } else if m > 32 && k.is_multiple_of(32) {
                     ops.gemm_int8_tc(
                         stream,
                         &scratch.q,
@@ -3056,7 +3112,18 @@ impl DenseLinear {
                         p.out.device_ptr_mut(stream).0,
                         im.rows,
                     )];
-                    ops.linear_int8_dp4a_rows(stream, &scratch.q, &scratch.scale, &seg, m, k)?;
+                    // SAFETY: single segment matches `[im.rows, k]` INT8 weight and `[m, im.rows]` output.
+                    unsafe {
+                        self.linear.int8_rows_dp4a(
+                            stream,
+                            &scratch.q,
+                            &scratch.scale,
+                            &seg,
+                            m,
+                            k,
+                            Start::Early,
+                        )?;
+                    }
                 }
             }
             return Ok(());
@@ -3370,16 +3437,17 @@ impl DenseLinear {
     ) -> anyhow::Result<bool> {
         if let Qwen4DenseMatrix::Int8(im) = lm_head {
             if m == 1 && im.k == 2048 {
-                ops.lm_head_int8_argmax_1row(
+                let tiles = self.linear.int8_lm_head_argmax_1row(
                     stream,
                     &im.q,
                     &im.scale,
                     x,
                     partial_vals,
                     partial_idxs,
-                    out_ids,
                     im.rows,
+                    Start::Early,
                 )?;
+                ops.argmax_partials(stream, partial_vals, partial_idxs, out_ids, 1, tiles, tiles)?;
                 return Ok(true);
             }
             return Ok(false);
