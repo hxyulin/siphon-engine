@@ -242,6 +242,7 @@ mod cuda {
     )]
     pub(super) fn run(args: Args) -> anyhow::Result<()> {
         // Default prompt: "<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n<think>"
+        let mut jit_prewarm = siphon_runtime::jit::ModelJitPrewarm::spawn(&args.model_dir);
         let prompt: Vec<u32> = if let Some(path) = &args.tokens_file {
             parse_tokens_file(path)?
         } else if let Some(raw) = &args.tokens {
@@ -359,6 +360,9 @@ mod cuda {
             || use_mtp
             || dflash_dir.is_some();
         let ops = if need_ops_for_load {
+            if let Some(prewarm) = jit_prewarm.take() {
+                let _ = prewarm.finish()?;
+            }
             Some(Qwen4Ops::load(gpu.context())?)
         } else {
             None
@@ -427,6 +431,9 @@ mod cuda {
             }
         }
         gpu.stream().synchronize()?;
+        if let Some(prewarm) = jit_prewarm.take() {
+            let _ = prewarm.finish()?;
+        }
         // Release load-time Qwen4Ops before Qwen4Model loads its own, and return temporary
         // weight-quantization pool slabs (~970 MiB) to CUDA before allocating KV caches.
         drop(ops);

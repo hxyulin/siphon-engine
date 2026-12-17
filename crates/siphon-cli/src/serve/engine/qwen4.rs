@@ -59,6 +59,7 @@ pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine>
 )]
 fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     let t0 = Instant::now();
+    let mut jit_prewarm = siphon_runtime::jit::ModelJitPrewarm::spawn(&options.model_dir);
     let gpu = Gpu::new(options.gpu_index)?;
     let config = Qwen4Config::load(&options.model_dir)?;
     let top_k_experts = config.num_experts_per_tok;
@@ -130,6 +131,9 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         || want_mtp_non_dmtp
         || dflash_dir.is_some()
     {
+        if let Some(prewarm) = jit_prewarm.take() {
+            let _ = prewarm.finish()?;
+        }
         Some(siphon_runtime::ops::qwen4::Qwen4Ops::load(gpu.context())?)
     } else {
         None
@@ -380,6 +384,9 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         None
     };
+    if let Some(prewarm) = jit_prewarm.take() {
+        let _ = prewarm.finish()?;
+    }
     let mut model = Qwen4Model::new_with_pools_and_indexer(
         &gpu,
         config,

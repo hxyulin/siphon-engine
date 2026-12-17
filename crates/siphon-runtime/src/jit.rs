@@ -18,6 +18,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::RwLock,
+    thread,
 };
 
 use anyhow::{Context as _, bail, ensure};
@@ -39,6 +40,9 @@ pub const KERNEL_ARCH: &str = env!("SIPHON_CUDA_ARCH");
 /// Process-wide kernel bundle directory configured via CLI `--kernels <DIR>`.
 static KERNEL_BUNDLE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 
+/// Process-wide directory populated by [`ModelJitPrewarm`] after background parallel JIT completes.
+static PREWARMED_JIT_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+
 /// Configures an explicit prebuilt kernel bundle directory (e.g. from `--kernels <DIR>`)
 /// checked ahead of `SIPHON_JIT_DIR` and auto-JIT.
 pub fn set_kernel_bundle_dir(dir: Option<PathBuf>) {
@@ -51,6 +55,74 @@ pub fn set_kernel_bundle_dir(dir: Option<PathBuf>) {
 #[must_use]
 pub fn kernel_bundle_dir() -> Option<PathBuf> {
     KERNEL_BUNDLE_DIR.read().ok().and_then(|g| g.clone())
+}
+
+fn prewarmed_jit_dir() -> Option<PathBuf> {
+    PREWARMED_JIT_DIR.read().ok().and_then(|g| g.clone())
+}
+
+/// Handle to a background parallel Laminar JIT pre-warm running concurrently with weight loading.
+pub struct ModelJitPrewarm {
+    handle: thread::JoinHandle<anyhow::Result<siphon_kernels::JitBuildReport>>,
+}
+
+impl ModelJitPrewarm {
+    /// Spawns background parallel JIT compilation for `<model_dir>/config.json` so cold kernel
+    /// compilation overlaps with checkpoint weight I/O.
+    ///
+    /// Returns `None` immediately when `--features aot-embed` is active or an explicit
+    /// `--kernels` / `SIPHON_JIT_DIR` / `SIPHON_JIT_CACHE` override is already configured.
+    #[must_use]
+    pub fn spawn(model_dir: &Path) -> Option<Self> {
+        if cfg!(feature = "aot-embed") || kernel_bundle_dir().is_some() {
+            return None;
+        }
+        if env::var(ENV_JIT_DIR).is_ok_and(|s| !s.trim().is_empty())
+            || env_flag_enabled(env::var(ENV_JIT_CACHE).ok().as_deref())
+        {
+            return None;
+        }
+        let dir = model_dir.to_path_buf();
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let target =
+            siphon_kernels::EngineTarget::cuda(KERNEL_ARCH, cfg!(cluster16), cfg!(fast_math));
+        #[cfg(target_os = "macos")]
+        let target = siphon_kernels::EngineTarget::Metal;
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        let target = siphon_kernels::EngineTarget::detect_host();
+
+        let handle = thread::Builder::new()
+            .name("siphon-jit-prewarm".to_owned())
+            .spawn(move || {
+                let cache = siphon_kernels::KernelJitCache::default_root();
+                cache.build_for_model_dir(&dir, &target, true)
+            })
+            .ok()?;
+        Some(Self { handle })
+    }
+
+    /// Waits for background JIT compilation to finish and registers the resulting manifest
+    /// directory so subsequent operator/model loads hit it immediately.
+    pub fn finish(self) -> anyhow::Result<siphon_kernels::JitBuildReport> {
+        let report = self
+            .handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("background JIT prewarm thread panicked"))??;
+        if report.cache_misses > 0 {
+            eprintln!(
+                "[siphon-jit] compiled {misses}/{total} {target} kernels ({profile}) in {ms} ms",
+                misses = report.cache_misses,
+                total = report.artifacts.len(),
+                target = report.target,
+                profile = report.profile,
+                ms = report.elapsed_ms,
+            );
+        }
+        if let Ok(mut guard) = PREWARMED_JIT_DIR.write() {
+            *guard = Some(report.manifest_dir.clone());
+        }
+        Ok(report)
+    }
 }
 
 /// Environment variable pointing directly at a directory of kernel overrides.
@@ -469,6 +541,11 @@ impl JitRegistry {
         if jit_dir.as_deref().is_none_or(|s| s.trim().is_empty())
             && !env_flag_enabled(jit_cache.as_deref())
         {
+            if let Some(prewarmed) = prewarmed_jit_dir()
+                && prewarmed.is_dir()
+            {
+                return Self::from_dir(prewarmed, KERNEL_ARCH, extra_includes);
+            }
             return Ok(Self::disabled());
         }
         let home = home_dir_from_env();

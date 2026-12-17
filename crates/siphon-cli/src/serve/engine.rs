@@ -1141,6 +1141,7 @@ mod cuda {
         // while the shared KV page pool can hold up to `streams * model_max_length` aggregate
         // positions across concurrent requests.
         let slot_capacity = capacity.min(config.model_max_length);
+        let jit_prewarm = siphon_runtime::jit::ModelJitPrewarm::spawn(&options.model_dir);
         let weights = Weights::load_with_options(
             &checkpoint,
             &config,
@@ -1155,6 +1156,9 @@ mod cuda {
                 offload_experts: options.offload_experts,
             },
         )?;
+        if let Some(prewarm) = jit_prewarm {
+            let _ = prewarm.finish()?;
+        }
         let (page, _) = granularity(gpu.context())?;
         if page != memory::KV_PAGE_BYTES {
             log!(
