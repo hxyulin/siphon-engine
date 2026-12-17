@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 publish = ["crates-io"]
@@ -36,10 +36,10 @@ safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10.9"
-siphon = { package = "siphon-engine", version = "0.2.0", path = "crates/siphon" }
-siphon-cuda = { version = "0.2.0", path = "crates/siphon-cuda" }
-siphon-metal = { version = "0.2.0", path = "crates/siphon-metal" }
-siphon-mlx = { version = "0.2.0", path = "crates/siphon-mlx" }
+siphon = { package = "siphon-engine", version = "0.2.1", path = "crates/siphon" }
+siphon-cuda = { version = "0.2.1", path = "crates/siphon-cuda" }
+siphon-metal = { version = "0.2.1", path = "crates/siphon-metal" }
+siphon-mlx = { version = "0.2.1", path = "crates/siphon-mlx" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
