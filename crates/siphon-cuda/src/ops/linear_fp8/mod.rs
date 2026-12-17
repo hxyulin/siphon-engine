@@ -256,8 +256,6 @@ struct GemmFamily {
     thin_shared: u32,
     #[cfg(sm89)]
     large_splitk: Option<CudaFunction>,
-    #[cfg(sm89)]
-    wide: Option<CudaFunction>,
     #[cfg(not(sm89))]
     tma_128x128: CudaFunction,
     #[cfg(not(sm89))]
@@ -333,11 +331,6 @@ const GEMM_THIN_M: usize = 32;
 const GEMM_THIN_N: usize = 64;
 const GEMM_THIN_SHARED: u32 = 3 * ((32 + 64) * 128 + 32 * GEMM_SCALE_SMEM);
 const GEMM_MXFP8_THIN_SHARED: u32 = 3 * ((32 + 64) * 128 + 32 * GEMM_SCALE_SMEM + 64 * 4);
-/// Ada sm_89 wide-N 4-stage k64 FP8 GEMM constants (`128x256`, 512 threads, 98,304 B SMEM).
-#[cfg(sm89)]
-const GEMM_WIDE_SM89_N: usize = 256;
-#[cfg(sm89)]
-const GEMM_WIDE_SM89_SHARED: u32 = 4 * (128 + 256) * 64;
 /// Blackwell sm_120a TMA warp-specialized dense GEMM constants:
 /// - `128x128`: `4x4+1` warps (544 threads, 0 spills), 5 stages + 128B bars +
 ///   16 * 8 * 32 * 2B coalesced epilogue staging (92,288B FP8 / 94,336B MXFP8).
@@ -730,9 +723,7 @@ impl LinearFp8 {
     fn load_gemm_family(
         load_gemm: &impl Fn(&str, u32) -> anyhow::Result<CudaFunction>,
         mxfp8: bool,
-        has_native_fp8: bool,
     ) -> anyhow::Result<GemmFamily> {
-        let _ = has_native_fp8;
         let p = if mxfp8 { "gemm_mxfp8" } else { "gemm_fp8" };
         let large_shared = if mxfp8 {
             GEMM_MXFP8_SHARED
@@ -785,12 +776,6 @@ impl LinearFp8 {
             } else {
                 Some(load_gemm("gemm_fp8_128x128_splitk", GEMM_SHARED)?)
             },
-            #[cfg(sm89)]
-            wide: if mxfp8 || !has_native_fp8 {
-                None
-            } else {
-                Some(load_gemm("gemm_fp8_128x256", GEMM_WIDE_SM89_SHARED)?)
-            },
             #[cfg(not(sm89))]
             tma_128x128: load_gemm(&format!("{p}_tma_128x128"), tma_128x128_shared)?,
             #[cfg(not(sm89))]
@@ -818,13 +803,6 @@ impl LinearFp8 {
         let sms = usize::try_from(ctx.attribute(
             cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
         )?)?;
-        let cc_major = ctx.attribute(
-            cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-        )?;
-        let cc_minor = ctx.attribute(
-            cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-        )?;
-        let has_native_fp8 = (cc_major, cc_minor) >= (8, 9);
         let entry = |k, name: &str| -> anyhow::Result<Entry> {
             Ok(Entry {
                 k,
@@ -860,8 +838,8 @@ impl LinearFp8 {
             ],
             mxfp8_entries: vec![entry(3072, "gemv_mxfp8_k3072")?],
             quantize: load_fn("quantize_e4m3_rows")?,
-            gemm: Self::load_gemm_family(&load_gemm, false, has_native_fp8)?,
-            gemm_mxfp8: Self::load_gemm_family(&load_gemm, true, has_native_fp8)?,
+            gemm: Self::load_gemm_family(&load_gemm, false)?,
+            gemm_mxfp8: Self::load_gemm_family(&load_gemm, true)?,
             gemm_argmax: load_gemm("gemm_fp8_128x128_argmax", GEMM_SHARED)?,
             quantize_rows: load_fn("quantize_rows_mxfp8_dense")?,
             #[cfg(not(sm89))]
@@ -1248,7 +1226,7 @@ impl LinearFp8 {
         }
         #[cfg(sm89)]
         {
-            let _ = allow_tma;
+            let _ = (allow_tma, ns);
             if family.large_splitk.is_some()
                 && m >= 1024
                 && k >= 4096
@@ -1262,23 +1240,6 @@ impl LinearFp8 {
                     family.large_threads,
                     family.large_shared,
                 );
-            }
-            if let Some(wide_fn) = family.wide.as_ref() {
-                let n_tiles_wide: usize = ns.iter().map(|&n| n.div_ceil(GEMM_WIDE_SM89_N)).sum();
-                let tiles_wide = m.div_ceil(GEMM_TILE) * n_tiles_wide;
-                let eff_wide = tiles_wide as f64 / (tiles_wide.div_ceil(sms) * sms) as f64;
-                if tiles_wide >= sms
-                    && ns.iter().all(|&n| n >= GEMM_WIDE_SM89_N)
-                    && eff_wide + 0.05 >= eff_128
-                {
-                    return GemmTile::std(
-                        wide_fn,
-                        GEMM_TILE,
-                        GEMM_WIDE_SM89_N,
-                        GEMM_FP8_LARGE_THREADS,
-                        GEMM_WIDE_SM89_SHARED,
-                    );
-                }
             }
         }
         let med_eff_cutoff = if cfg!(sm89) { 0.70 } else { 0.80 };
