@@ -12,7 +12,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use laminar_core::dsl::{TargetArch, embedded_program, emit_cuda_bundle};
+use laminar_core::dsl::{
+    STDLIB_CUDA_MODULES, TargetArch, embedded_program, emit_cuda_bundle, emit_cuda_stdlib_module,
+};
 
 /// All 26 HINT4L and HINT4XL kernels emitted directly from Laminar `stdlib/hint4_kernels.lam`
 /// and `stdlib/int8_kernels.lam`.
@@ -378,7 +380,7 @@ pub(super) fn emit_bundles(out_dir: &Path, arch: &str) -> Vec<(String, PathBuf)>
         _ => TargetArch::CudaSm120a,
     };
 
-    vec![
+    let mut bundles = vec![
         emit_one(out_dir, "laminar_hint4", HINT4_KERNELS, target_arch),
         emit_one(out_dir, "laminar_qwen4", QWEN4_KERNELS, target_arch),
         emit_one(out_dir, "qwen4_experts", QWEN4_EXPERTS_KERNELS, target_arch),
@@ -390,7 +392,16 @@ pub(super) fn emit_bundles(out_dir: &Path, arch: &str) -> Vec<(String, PathBuf)>
         emit_one(out_dir, "qwen4_mtp", QWEN4_MTP_KERNELS, target_arch),
         emit_one(out_dir, "qwen4_qsa", QWEN4_QSA_KERNELS, target_arch),
         emit_one(out_dir, "qwen4_wave3a", QWEN4_WAVE3A_KERNELS, target_arch),
-    ]
+    ];
+    for &stem in STDLIB_CUDA_MODULES {
+        let source = emit_cuda_stdlib_module(stem, target_arch).unwrap_or_else(|err| {
+            panic!("laminar emit_cuda_stdlib_module({stem}, {target_arch}) failed: {err}")
+        });
+        let path = out_dir.join(format!("{stem}.cu"));
+        write_if_changed(&path, source.as_bytes());
+        bundles.push((stem.to_owned(), path));
+    }
+    bundles
 }
 
 fn emit_one(out_dir: &Path, stem: &str, names: &[&str], arch: TargetArch) -> (String, PathBuf) {

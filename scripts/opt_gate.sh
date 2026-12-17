@@ -61,27 +61,21 @@ if [[ -z "$NVCC_BIN" ]]; then
 fi
 
 module_cu_path() {
-  case "$1" in
-    linear_fp8)  echo "crates/siphon-cuda/src/ops/linear_fp8/linear_fp8.cu" ;;
-    linear_rows) echo "crates/siphon-cuda/src/ops/linear_rows/linear_rows.cu" ;;
-    linear)      echo "crates/siphon-cuda/src/ops/linear/linear.cu" ;;
-    qwen4_*|laminar_*)
-      local found
-      found="$(ls -t target/*/build/siphon-cuda-*/out/"$1".cu 2>/dev/null | head -n 1 || true)"
-      if [[ -n "$found" ]]; then
-        echo "$found"
-      else
-        echo "crates/siphon-cuda/src/ops/$1/$1.cu"
-      fi
-      ;;
-    *)
-      if [[ -f "$1" ]]; then
-        echo "$1"
-      else
-        echo "crates/siphon-cuda/src/ops/$1/$1.cu"
-      fi
-      ;;
-  esac
+  if [[ -f "$1" ]]; then
+    echo "$1"
+    return
+  fi
+  if [[ -f "crates/siphon-cuda/src/ops/$1/$1.cu" ]]; then
+    echo "crates/siphon-cuda/src/ops/$1/$1.cu"
+    return
+  fi
+  local found
+  found="$(ls -t target/*/build/siphon-cuda-*/out/"$1".cu 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$found" ]]; then
+    echo "$found"
+  else
+    echo "crates/siphon-cuda/src/ops/$1/$1.cu"
+  fi
 }
 
 if [[ "$RUN_SPILL" -eq 1 && -n "$MODULE" ]]; then
