@@ -683,13 +683,18 @@ mod cuda {
 
     use anyhow::{Context as _, bail, ensure};
     use siphon::{
-        Checkpoint, Qwen4Config,
+        Checkpoint, Mistral5Config, Qwen4Config, TekkenTokenizer,
         models::qwen4::{
             Qwen4CapacityPlan, Qwen4PlanInputs, Qwen4PooledPlan, available_host_ram_bytes,
         },
+        tekken::EOS_ID,
     };
     use siphon_runtime::{
         Gpu,
+        mistral5::{
+            DEFAULT_PREFILL_CHUNK as M5_DEFAULT_PREFILL_CHUNK, Mistral5CudaModel,
+            Mistral5DensePrecision, sample_logits as m5_sample_logits,
+        },
         ops::{qwen4::Qwen4Ops, sample::Sampling},
         qwen4::{
             DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, MAX_QWEN4_BATCH_VERIFY,
@@ -721,12 +726,274 @@ mod cuda {
         }
     }
 
+    struct M5RunStats {
+        tokens: Vec<u32>,
+        prefill_ms: f64,
+        decode_ms: f64,
+        stop_reason: &'static str,
+        mtp_rounds: usize,
+        mtp_drafted: usize,
+        mtp_accepted: usize,
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "benchmark runner parameters")]
+    fn run_m5_one(
+        model: &mut Mistral5CudaModel,
+        prompt_ids: &[u32],
+        steps: usize,
+        temp: f32,
+        top_p: f32,
+        min_p: f32,
+        mut rng: u64,
+        mtp_draft_steps: usize,
+    ) -> anyhow::Result<M5RunStats> {
+        model.reset()?;
+        let use_mtp = mtp_draft_steps > 0 && model.has_mtp();
+        let t_pre = Instant::now();
+        let mut next_tok = if use_mtp {
+            model.prefill_mtp(prompt_ids, temp, top_p, min_p, &mut rng)?
+        } else {
+            let first_logits = model.prefill(prompt_ids)?;
+            m5_sample_logits(first_logits, temp, top_p, min_p, &mut rng)
+        };
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        let mut generated = Vec::with_capacity(steps);
+        generated.push(next_tok);
+        let mut stop_reason = "length";
+        if next_tok == EOS_ID || steps <= 1 {
+            return Ok(M5RunStats {
+                tokens: generated,
+                prefill_ms,
+                decode_ms: 0.0,
+                stop_reason: if next_tok == EOS_ID { "eos" } else { "length" },
+                mtp_rounds: 0,
+                mtp_drafted: 0,
+                mtp_accepted: 0,
+            });
+        }
+
+        let mut mtp_rounds = 0usize;
+        let mut mtp_drafted = 0usize;
+        let mut mtp_accepted = 0usize;
+        let t_dec = Instant::now();
+        if use_mtp {
+            while generated.len() < steps {
+                let remaining = steps - generated.len();
+                let k = mtp_draft_steps.min(remaining.saturating_sub(1));
+                let res = model.step_mtp(next_tok, k, temp, top_p, min_p, &mut rng)?;
+                mtp_rounds += 1;
+                mtp_drafted += res.drafted;
+                mtp_accepted += res.accepted;
+                let mut hit_eos = false;
+                for tok in res.tokens {
+                    generated.push(tok);
+                    next_tok = tok;
+                    if tok == EOS_ID {
+                        stop_reason = "eos";
+                        hit_eos = true;
+                        break;
+                    }
+                    if generated.len() >= steps {
+                        break;
+                    }
+                }
+                if hit_eos {
+                    break;
+                }
+            }
+        } else {
+            for _ in 1..steps {
+                let logits = model.step(next_tok)?;
+                next_tok = m5_sample_logits(logits, temp, top_p, min_p, &mut rng);
+                generated.push(next_tok);
+                if next_tok == EOS_ID {
+                    stop_reason = "eos";
+                    break;
+                }
+            }
+        }
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        Ok(M5RunStats {
+            tokens: generated,
+            prefill_ms,
+            decode_ms,
+            stop_reason,
+            mtp_rounds,
+            mtp_drafted,
+            mtp_accepted,
+        })
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::too_many_lines,
+        reason = "standalone CUDA Mistral 5 benchmark & MTP parity entrypoint"
+    )]
+    fn run_mistral5_cuda(args: &Args) -> anyhow::Result<()> {
+        let cfg = Mistral5Config::load(&args.model_dir)?;
+        let tok = TekkenTokenizer::load(&args.model_dir)?;
+        let precision = if args.weights.as_deref() == Some("bf16") {
+            Mistral5DensePrecision::Bf16
+        } else {
+            Mistral5DensePrecision::Mxfp8
+        };
+
+        let prompt_ids: Vec<u32> = if let Some(path) = &args.tokens_file {
+            parse_tokens_file(path)?
+        } else if let Some(raw) = &args.tokens {
+            raw.split(',')
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    p.parse::<u32>()
+                        .with_context(|| format!("parsing token {p:?}"))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?
+        } else {
+            let prompt_text = args
+                .prompt
+                .as_deref()
+                .unwrap_or("What is 2 + 2? Answer concisely.");
+            let effort = (!args.reasoning_effort.eq_ignore_ascii_case("none")
+                && !args.reasoning_effort.eq_ignore_ascii_case("off"))
+            .then_some(args.reasoning_effort.as_str());
+            tok.encode_chat(None, prompt_text, effort)
+        };
+
+        let capacity = args
+            .capacity
+            .unwrap_or(8192)
+            .max(prompt_ids.len() + args.steps + 16)
+            .max(1024);
+        let max_chunk = M5_DEFAULT_PREFILL_CHUNK.min(capacity);
+        let mut model =
+            Mistral5CudaModel::load(0, &args.model_dir, capacity, max_chunk, precision)?;
+        let mtp_draft_steps = if model.has_mtp() && !args.no_mtp {
+            args.mtp_steps.unwrap_or_else(|| model.mtp_depth())
+        } else {
+            0
+        };
+        println!(
+            "Mistral 5 CUDA: {} | {} | dense={:?} | mtp_k={} | weights={:.2} GiB | prompt={} tok | steps={}",
+            cfg.summary_line(),
+            model.device_name(),
+            model.dense_precision(),
+            mtp_draft_steps,
+            model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            prompt_ids.len(),
+            args.steps,
+        );
+
+        let stats = run_m5_one(
+            &mut model,
+            &prompt_ids,
+            args.steps,
+            args.temp,
+            args.top_p,
+            args.min_p,
+            args.seed,
+            mtp_draft_steps,
+        )?;
+        let gen_ids = stats.tokens;
+        let decode_steps = gen_ids.len().saturating_sub(1);
+        let prefill_tok_s = if stats.prefill_ms > 0.0 {
+            prompt_ids.len() as f64 / (stats.prefill_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let decode_tok_s = if stats.decode_ms > 0.0 && decode_steps > 0 {
+            decode_steps as f64 / (stats.decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let text = tok.decode(&gen_ids, true);
+
+        println!(
+            "Prefill: {} tokens in {:.2} ms ({prefill_tok_s:.1} tok/s)",
+            prompt_ids.len(),
+            stats.prefill_ms
+        );
+        println!(
+            "Decode:  {decode_steps} tokens in {:.2} ms ({decode_tok_s:.2} tok/s, stop={})",
+            stats.decode_ms, stats.stop_reason
+        );
+        if stats.mtp_rounds > 0 {
+            let avg_tok = decode_steps as f64 / stats.mtp_rounds as f64;
+            let acc_pct = if stats.mtp_drafted > 0 {
+                100.0 * stats.mtp_accepted as f64 / stats.mtp_drafted as f64
+            } else {
+                0.0
+            };
+            println!(
+                "MTP:     rounds={} drafted={} accepted={} ({acc_pct:.1}%) avg_tok/round={avg_tok:.2}",
+                stats.mtp_rounds, stats.mtp_drafted, stats.mtp_accepted
+            );
+        }
+        if args.check_parity && mtp_draft_steps > 0 && args.temp <= 0.0 {
+            let plain = run_m5_one(
+                &mut model,
+                &prompt_ids,
+                args.steps,
+                0.0,
+                args.top_p,
+                args.min_p,
+                args.seed,
+                0,
+            )?;
+            let plain_dec = plain.tokens.len().saturating_sub(1);
+            let plain_tok_s = if plain.decode_ms > 0.0 && plain_dec > 0 {
+                plain_dec as f64 / (plain.decode_ms / 1000.0)
+            } else {
+                0.0
+            };
+            let speedup = if plain_tok_s > 0.0 {
+                decode_tok_s / plain_tok_s
+            } else {
+                0.0
+            };
+            if gen_ids == plain.tokens {
+                println!(
+                    "Parity:  EXACT 100% BIT-IDENTICAL ({} tokens)! Plain={plain_tok_s:.2} tok/s vs MTP={decode_tok_s:.2} tok/s ({speedup:.2}x)",
+                    gen_ids.len()
+                );
+            } else {
+                bail!(
+                    "MTP parity mismatch! mtp={:?} vs plain={:?}",
+                    &gen_ids[..gen_ids.len().min(32)],
+                    &plain.tokens[..plain.tokens.len().min(32)]
+                );
+            }
+        }
+        println!("--- Output ---\n{text}\n--------------");
+        if let Some(path) = &args.json_out {
+            let summary = serde_json::json!({
+                "model": cfg.summary_line(),
+                "device": model.device_name(),
+                "prompt_tokens": prompt_ids.len(),
+                "generated_tokens": gen_ids.len(),
+                "prefill_ms": stats.prefill_ms,
+                "prefill_tok_s": prefill_tok_s,
+                "decode_ms": stats.decode_ms,
+                "decode_tok_s": decode_tok_s,
+                "stop_reason": stats.stop_reason,
+                "generated_ids": gen_ids,
+                "text": text,
+            });
+            fs::write(path, serde_json::to_string_pretty(&summary)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        Ok(())
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         clippy::too_many_lines,
         reason = "CLI benchmark, parity, and teacher-forcing evaluation loop in one entrypoint"
     )]
     pub(super) fn run(args: Args) -> anyhow::Result<()> {
+        if Mistral5Config::is_mistral5_dir(&args.model_dir) {
+            return run_mistral5_cuda(&args);
+        }
         // Default prompt: "<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n<think>"
         let mut jit_prewarm = siphon_runtime::jit::ModelJitPrewarm::spawn(&args.model_dir);
         let prompt: Vec<u32> = if let Some(path) = &args.tokens_file {

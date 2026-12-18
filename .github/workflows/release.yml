@@ -1,6 +1,7 @@
-# Builds prebuilt standalone `siphon` binaries (with embedded CUDA cubins on Linux) and publishes
-# them to GitHub Releases on `v*` tags. Linux binaries require only an NVIDIA driver at runtime
-# (zero CUDA Toolkit / nvcc needed).
+# Builds prebuilt standalone `siphon` binaries and publishes them to GitHub Releases on `v*` tags.
+# Linux builds ship a single portable binary with runtime GpuArchCaps + Laminar in-process NVRTC JIT
+# (covering Blackwell sm_120a, Ada sm_89, and Ampere sm_86/sm_80). macOS builds ship native Apple
+# Silicon Metal (MSL 3.1) with zero Python/MLX dependencies.
 name: Release
 
 on:
@@ -23,30 +24,10 @@ env:
 
 jobs:
   build-linux:
-    name: Build Linux (${{ matrix.label }})
+    name: Build Linux (Portable CUDA JIT)
     runs-on: ubuntu-24.04
     container:
       image: nvidia/cuda:13.5.0-devel-ubuntu24.04@sha256:d3fa71793540a2b76ab227ee00016e754da2758b7a51b49bc8a72543af5a8bc2
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: "Blackwell GB202 (RTX 5090 / PRO 6000)"
-            suffix: "x86_64-unknown-linux-gnu-sm120a-gb202"
-            cuda_arch: "sm_120a"
-            cluster16: "1"
-          - label: "Blackwell Portable (RTX 5080 / 5070 Ti / 5070)"
-            suffix: "x86_64-unknown-linux-gnu-sm120a-portable"
-            cuda_arch: "sm_120a"
-            cluster16: "0"
-          - label: "Ada (RTX 4090 / RTX 40-series)"
-            suffix: "x86_64-unknown-linux-gnu-sm89"
-            cuda_arch: "sm_89"
-            cluster16: "0"
-          - label: "Ampere (RTX 3090 / RTX 30-series)"
-            suffix: "x86_64-unknown-linux-gnu-sm86"
-            cuda_arch: "sm_86"
-            cluster16: "0"
     steps:
       - name: Install build tools
         run: |
@@ -63,24 +44,24 @@ jobs:
       - name: Build siphon binary
         env:
           NVCC: /usr/local/cuda/bin/nvcc
-          SIPHON_CUDA_ARCH: ${{ matrix.cuda_arch }}
-          SIPHON_CLUSTER16: ${{ matrix.cluster16 }}
+          SIPHON_CUDA_ARCH: sm_120a
+          SIPHON_CLUSTER16: "1"
           SIPHON_COMMIT: ${{ github.sha }}
         run: |
           cargo build --release --locked -p siphon-cli --bin siphon
           TAG="${{ inputs.tag || github.ref_name }}"
-          NAME="siphon-${TAG}-${{ matrix.suffix }}"
+          NAME="siphon-${TAG}-x86_64-unknown-linux-gnu"
           mkdir -p "dist/${NAME}"
-          cp target/release/siphon LICENSE-MIT LICENSE-APACHE README.md "dist/${NAME}/"
+          cp target/release/siphon LICENSE-MIT LICENSE-APACHE README.md CHANGELOG.md "dist/${NAME}/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.suffix }}
+          name: release-x86_64-unknown-linux-gnu
           path: dist/*.tar.gz
 
   build-macos:
-    name: Build macOS (Apple Silicon)
+    name: Build macOS (Apple Silicon Metal)
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -97,7 +78,7 @@ jobs:
           TAG="${{ inputs.tag || github.ref_name }}"
           NAME="siphon-${TAG}-aarch64-apple-darwin"
           mkdir -p "dist/${NAME}"
-          cp target/release/siphon LICENSE-MIT LICENSE-APACHE README.md "dist/${NAME}/"
+          cp target/release/siphon LICENSE-MIT LICENSE-APACHE README.md CHANGELOG.md "dist/${NAME}/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -132,24 +113,26 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           cat > release-notes.md <<'EOF'
-          ## Prebuilt `siphon` Binaries
+          ## Siphon v0.3.0 — Native Rust Inference for Hybrid MoE Models
 
-          Linux binaries embed compiled CUDA cubins directly — **no CUDA Toolkit or `nvcc` required at runtime**, only a CUDA 13.5-compatible NVIDIA driver.
+          100% of device kernels are emitted from [Laminar](https://github.com/hxyulin/laminar) and JIT-compiled & cached on demand overlapped with weight loading (zero handwritten `.cu` / `.metal` files, zero Python, zero cuBLAS).
+
+          ### Highlights
+          - **Mistral 5 (`NemoChonk-Nano-95B-A7B`) on CUDA & Apple Silicon Metal:**
+            - **RTX PRO 6000 Blackwell (96 GB, single GPU, `51.9 GiB` MXFP8 + MXFP4, 13s load):** **157.6 tok/s** plain decode, **189.6–248.9 tok/s** lossless 3-token MTP (100% bit-exact greedy parity).
+            - **Apple M5 Max (128 GB, native MSL 3.1):** **41.8 tok/s** plain decode, **68.6–80.8 tok/s** lossless 3-token MTP (`70.6 tok/s` OpenAI SSE / `65.5 tok/s` Anthropic).
+            - Native **Tekken v15** `[THINK]` + parallel streaming `[TOOL_CALLS]`/`[ARGS]`/`[TOOL_RESULTS]` + **bit-exact 2-slot KV+GDP prefix caching** for coding agents (`pi`, Claude Code, OpenAI SDK).
+          - **Qwen4-35B-A3B CUDA (`sm_120a` / `sm_89` / `sm_86` / `sm_80`):** **532.9 tok/s** plain decode and **46,000 tok/s** 32K prefill on RTX 5090, plus **bit-exact `--kv fp8-host` determinism** (`0.0` max logit diff vs GPU KV).
+          - **Single portable Linux CUDA binary** via in-process `libnvrtc` JIT + runtime `GpuArchCaps`, plus relocatable `--kernels` bundles (`siphon kernels pack`) and cross-platform autotuning (`siphon kernels tune`).
+
+          ### Prebuilt Binaries
 
           | Target | Binary Archive |
           | --- | --- |
-          | **RTX 5090 / RTX PRO 6000** (Blackwell GB202, `sm_120a` + 16-CTA clusters) | `*-x86_64-unknown-linux-gnu-sm120a-gb202.tar.gz` |
-          | **RTX 5080 / 5070 Ti / 5070 / 5060 Ti** (Blackwell portable, `sm_120a`) | `*-x86_64-unknown-linux-gnu-sm120a-portable.tar.gz` |
-          | **RTX 4090 / RTX 40-series** (Ada, `sm_89`) | `*-x86_64-unknown-linux-gnu-sm89.tar.gz` |
-          | **RTX 3090 / RTX 30-series** (Ampere, `sm_86`) | `*-x86_64-unknown-linux-gnu-sm86.tar.gz` |
-          | **Apple Silicon** (macOS `aarch64`, MLX backend) | `*-aarch64-apple-darwin.tar.gz` |
+          | **Linux x86_64 CUDA** (portable across Blackwell `sm_120a`, Ada `sm_89`, Ampere `sm_86`/`sm_80`) | `*-x86_64-unknown-linux-gnu.tar.gz` |
+          | **macOS Apple Silicon** (native Metal MSL 3.1, zero Python/MLX) | `*-aarch64-apple-darwin.tar.gz` |
 
-          Or install from source via crates.io (requires Rust 1.89+ and CUDA 13.5 `nvcc` on Linux):
-          ```sh
-          cargo install siphon-cli
-          ```
-
-          Interactive engineering deep dive: https://hxyulin.github.io/siphon-engine/
+          See [CHANGELOG.md](https://github.com/hxyulin/siphon-engine/blob/main/CHANGELOG.md) for full details.
           EOF
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --repo "$GH_REPO" --clobber

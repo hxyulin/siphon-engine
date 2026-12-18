@@ -509,6 +509,7 @@ fn plan_cuda_units(
                 bundle_unit("qwen4_mtp", QWEN4_MTP_KERNELS)?,
                 bundle_unit("qwen4_qsa", QWEN4_QSA_KERNELS)?,
                 bundle_unit("qwen4_wave3a", QWEN4_WAVE3A_KERNELS)?,
+                bundle_unit("mistral5", MISTRAL5_KERNELS)?,
             ];
             for &stem in STDLIB_CUDA_MODULES {
                 units.push(KernelUnit::StdlibCudaModule {

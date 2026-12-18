@@ -78,6 +78,13 @@ pub struct Mistral5Special {
     pub eos: u32,
     pub inst_start: u32,
     pub inst_end: u32,
+    pub available_tools_start: u32,
+    pub available_tools_end: u32,
+    pub tool_results_start: u32,
+    pub tool_results_end: u32,
+    pub tool_calls: u32,
+    pub args: u32,
+    pub call_id: u32,
     pub system_start: u32,
     pub system_end: u32,
     pub think_start: u32,
@@ -451,14 +458,31 @@ impl Vocab {
     #[must_use]
     pub fn from_tekken(tekken: TekkenTokenizer) -> Self {
         use siphon::tekken::{
-            BOS_ID, EOS_ID, INST_END_ID, INST_START_ID, MODEL_SETTINGS_END_ID,
-            MODEL_SETTINGS_START_ID, SYSTEM_END_ID, SYSTEM_START_ID, THINK_END_ID, THINK_START_ID,
+            ARGS_ID, AVAILABLE_TOOLS_END_ID, AVAILABLE_TOOLS_START_ID, BOS_ID, CALL_ID_ID, EOS_ID,
+            INST_END_ID, INST_START_ID, MODEL_SETTINGS_END_ID, MODEL_SETTINGS_START_ID,
+            SYSTEM_END_ID, SYSTEM_START_ID, THINK_END_ID, THINK_START_ID, TOOL_CALLS_ID,
+            TOOL_RESULTS_END_ID, TOOL_RESULTS_START_ID,
         };
         let m = Mistral5Special {
             bos: tekken.special_id("<s>").unwrap_or(BOS_ID),
             eos: tekken.special_id("</s>").unwrap_or(EOS_ID),
             inst_start: tekken.special_id("[INST]").unwrap_or(INST_START_ID),
             inst_end: tekken.special_id("[/INST]").unwrap_or(INST_END_ID),
+            available_tools_start: tekken
+                .special_id("[AVAILABLE_TOOLS]")
+                .unwrap_or(AVAILABLE_TOOLS_START_ID),
+            available_tools_end: tekken
+                .special_id("[/AVAILABLE_TOOLS]")
+                .unwrap_or(AVAILABLE_TOOLS_END_ID),
+            tool_results_start: tekken
+                .special_id("[TOOL_RESULTS]")
+                .unwrap_or(TOOL_RESULTS_START_ID),
+            tool_results_end: tekken
+                .special_id("[/TOOL_RESULTS]")
+                .unwrap_or(TOOL_RESULTS_END_ID),
+            tool_calls: tekken.special_id("[TOOL_CALLS]").unwrap_or(TOOL_CALLS_ID),
+            args: tekken.special_id("[ARGS]").unwrap_or(ARGS_ID),
+            call_id: tekken.special_id("[CALL_ID]").unwrap_or(CALL_ID_ID),
             system_start: tekken
                 .special_id("[SYSTEM_PROMPT]")
                 .unwrap_or(SYSTEM_START_ID),
@@ -1744,8 +1768,13 @@ impl Vocab {
         })
     }
 
-    /// Renders OpenAI chat messages using Mistral 5 Tekken v15 framing:
-    /// `<s>[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS][SYSTEM_PROMPT]...[/SYSTEM_PROMPT][INST]...[/INST]`.
+    /// Renders OpenAI chat messages using Mistral 5 Tekken v15 (`InstructTokenizerV15`) framing:
+    /// `<s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS][INST]...[/INST]`,
+    /// native `[TOOL_CALLS]name[ARGS]{...}` assistant tool calls, and `[TOOL_RESULTS]...[/TOOL_RESULTS]` tool responses.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "renders Mistral 5 Tekken v15 system, tools, settings, user, assistant, and tool turns"
+    )]
     fn render_mistral5(
         &self,
         m: Mistral5Special,
@@ -1758,19 +1787,6 @@ impl Vocab {
         check_continue_last_assistant(continuing, messages)?;
         let mut ids = Vec::with_capacity(messages.len().saturating_mul(32).max(64));
         ids.push(m.bos);
-
-        if !matches!(ending, Ending::Answer) && effort > 0.0 {
-            let level = if effort <= 0.35 {
-                "low"
-            } else if effort <= 0.95 {
-                "high"
-            } else {
-                "max"
-            };
-            ids.push(m.model_settings_start);
-            self.encode_into(&format!(r#"{{"reasoning_effort": "{level}"}}"#), &mut ids);
-            ids.push(m.model_settings_end);
-        }
 
         let mut system_text = String::new();
         for (i, message) in messages.iter().enumerate() {
@@ -1786,22 +1802,44 @@ impl Vocab {
                 }
             }
         }
-        if !tools.is_empty() {
-            if !system_text.is_empty() {
-                system_text.push_str("\n\n");
-            }
-            system_text.push_str("Available functions:\n");
-            for t in tools {
-                system_text.push_str(&t.to_string());
-                system_text.push('\n');
-            }
-        }
         if !system_text.is_empty() {
             ids.push(m.system_start);
             self.encode_into(&system_text, &mut ids);
             ids.push(m.system_end);
         }
 
+        let encode_tools_and_settings = |ids: &mut Vec<u32>| {
+            if !tools.is_empty() {
+                let cleaned: Vec<Value> = tools
+                    .iter()
+                    .map(|t| {
+                        let mut v = t.clone();
+                        if let Some(func) = v.get_mut("function").and_then(Value::as_object_mut) {
+                            func.remove("strict");
+                        }
+                        v
+                    })
+                    .collect();
+                let json_str = serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_owned());
+                ids.push(m.available_tools_start);
+                self.encode_into(&json_str, ids);
+                ids.push(m.available_tools_end);
+            }
+            if !matches!(ending, Ending::Answer) && effort > 0.0 {
+                let level = if effort <= 0.35 {
+                    "low"
+                } else if effort <= 0.95 {
+                    "high"
+                } else {
+                    "max"
+                };
+                ids.push(m.model_settings_start);
+                self.encode_into(&format!(r#"{{"reasoning_effort": "{level}"}}"#), ids);
+                ids.push(m.model_settings_end);
+            }
+        };
+
+        let mut emitted_tools_settings = false;
         for (i, message) in messages.iter().enumerate() {
             let open = continuing && i + 1 == messages.len();
             let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
@@ -1809,19 +1847,57 @@ impl Vocab {
             let text = extract_text_content(message).map_err(at)?;
             match role {
                 "system" | "developer" => {}
-                "user" | "tool" => {
+                "user" => {
+                    if !emitted_tools_settings {
+                        encode_tools_and_settings(&mut ids);
+                        emitted_tools_settings = true;
+                    }
                     ids.push(m.inst_start);
                     self.encode_into(&text, &mut ids);
                     ids.push(m.inst_end);
                 }
-                "assistant" => {
+                "tool" => {
+                    ids.push(m.tool_results_start);
                     self.encode_into(&text, &mut ids);
+                    ids.push(m.tool_results_end);
+                }
+                "assistant" => {
+                    if let Some(rc) = message
+                        .get("reasoning_content")
+                        .or_else(|| message.get("reasoning"))
+                        .and_then(Value::as_str)
+                        && !rc.is_empty()
+                    {
+                        ids.push(m.think_start);
+                        self.encode_into(rc, &mut ids);
+                        ids.push(m.think_end);
+                    }
+                    if !text.is_empty() {
+                        self.encode_into(&text, &mut ids);
+                    }
+                    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                        for (k, call) in calls.iter().enumerate() {
+                            let (name, args) = tool_call(call)
+                                .map_err(|e| at(e.within(format_args!("tool_calls[{k}]"))))?;
+                            ids.push(m.tool_calls);
+                            self.encode_into(name, &mut ids);
+                            ids.push(m.args);
+                            let mut payload = Vec::with_capacity(64);
+                            write_canonical_map(&args, &mut payload);
+                            let payload =
+                                String::from_utf8(payload).expect("serde_json emits valid UTF-8");
+                            self.encode_into(&payload, &mut ids);
+                        }
+                    }
                     if !open {
                         ids.push(m.eos);
                     }
                 }
                 _ => unreachable!("validated by message_role"),
             }
+        }
+        if !emitted_tools_settings {
+            encode_tools_and_settings(&mut ids);
         }
 
         match ending {
@@ -1830,12 +1906,14 @@ impl Vocab {
                 ids.push(m.think_end);
             }
             Ending::Call(name) => {
-                self.encode_into("{\"name\":", &mut ids);
-                let quoted = serde_json::to_string(name).expect("string JSON encodes");
-                self.encode_into(&quoted, &mut ids);
-                self.encode_into(",\"arguments\":", &mut ids);
+                ids.push(m.tool_calls);
+                self.encode_into(name, &mut ids);
+                ids.push(m.args);
             }
-            Ending::Generate | Ending::AnyCall | Ending::Bare | Ending::Continue => {}
+            Ending::AnyCall => {
+                ids.push(m.tool_calls);
+            }
+            Ending::Generate | Ending::Bare | Ending::Continue => {}
         }
 
         Ok(Rendered {
@@ -2874,8 +2952,8 @@ pub(crate) mod tests {
         ];
         let ids = vocab.render(&msgs, &[], 0.2).expect("render");
         assert_eq!(ids[0], 1);
-        assert_eq!(ids[1], 36);
-        assert!(ids.contains(&17));
+        assert_eq!(ids[1], 17);
+        assert!(ids.contains(&36));
         assert!(ids.contains(&3));
         assert_eq!(*ids.last().unwrap(), 4);
 

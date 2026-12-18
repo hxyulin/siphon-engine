@@ -14,10 +14,26 @@ pub const EOS_ID: u32 = 2;
 pub const INST_START_ID: u32 = 3;
 /// End of user instruction (`[/INST]`).
 pub const INST_END_ID: u32 = 4;
+/// Start of available tools JSON array (`[AVAILABLE_TOOLS]`).
+pub const AVAILABLE_TOOLS_START_ID: u32 = 5;
+/// End of available tools JSON array (`[/AVAILABLE_TOOLS]`).
+pub const AVAILABLE_TOOLS_END_ID: u32 = 6;
+/// Start of tool results block (`[TOOL_RESULTS]`).
+pub const TOOL_RESULTS_START_ID: u32 = 7;
+/// End of tool results block (`[/TOOL_RESULTS]`).
+pub const TOOL_RESULTS_END_ID: u32 = 8;
+/// Start of an assistant tool call (`[TOOL_CALLS]`).
+pub const TOOL_CALLS_ID: u32 = 9;
 /// Start of system prompt (`[SYSTEM_PROMPT]`).
 pub const SYSTEM_START_ID: u32 = 17;
 /// End of system prompt (`[/SYSTEM_PROMPT]`).
 pub const SYSTEM_END_ID: u32 = 18;
+/// Start of tool result content (`[TOOL_CONTENT]`).
+pub const TOOL_CONTENT_ID: u32 = 19;
+/// Start of tool call arguments JSON (`[ARGS]`).
+pub const ARGS_ID: u32 = 32;
+/// Start of tool call ID (`[CALL_ID]`).
+pub const CALL_ID_ID: u32 = 33;
 /// Start of reasoning block (`[THINK]`).
 pub const THINK_START_ID: u32 = 34;
 /// End of reasoning block (`[/THINK]`).

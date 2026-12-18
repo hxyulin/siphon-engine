@@ -1,6 +1,6 @@
 # Siphon
 
-Siphon is a native Rust inference engine for hybrid Mixture-of-Experts models (**Qwen4-35B-A3B** in `NVFP4` and `HINT4XL`, plus **Inkling 2 Mini**). Built on [Laminar](https://github.com/hxyulin/laminar), all device kernels are emitted from Laminar descriptors and **JIT-compiled & cached on demand by default** (zero embedded GPU binaries, with optional relocatable `--kernels` packs and `--features aot-embed`). It runs directly on **Blackwell (`sm_120a`)**, **Ada (`sm_89`)**, and **Ampere (`sm_86` RTX 3090 / `sm_80` A100)** with zero cuBLAS fallback and no Python, PyTorch, vLLM, or TensorRT-LLM runtime on Linux, and includes an Apple Silicon Metal kernel/runtime foundation on macOS.
+Siphon is a native Rust inference engine for hybrid Mixture-of-Experts models (**Qwen4-35B-A3B** in `NVFP4` and `HINT4XL`, **Mistral 5 / NemoChonk-Nano-95B-A7B**, and **Inkling 2 Mini**). Built on [Laminar](https://github.com/hxyulin/laminar), 100% of device kernels are emitted from Laminar descriptors and **JIT-compiled & cached on demand by default** (zero handwritten `.cu`/`.metal` files and zero embedded GPU binaries, with optional relocatable `--kernels` packs and `--features aot-embed`). It runs natively on **Blackwell (`sm_120a`)**, **Ada (`sm_89`)**, and **Ampere (`sm_86` RTX 3090 / `sm_80` A100)** via in-process `libnvrtc` JIT with zero cuBLAS fallback, and natively on **Apple Silicon Metal** (MSL 3.1) on macOS with zero Python/PyTorch/MLX runtime.
 
 > **Interactive Engineering Deep Dive:** [12,000 tok/s and 2M-Token Context for Qwen4-35B-A3B on a Single RTX 5090](https://hxyulin.github.io/siphon-engine/) — step-through kernel diagrams, live VRAM/Host-RAM planner, benchmark explorer, and GDN decay simulator (source in [`site/`](site/)).
 
@@ -22,7 +22,7 @@ All runs below are 100% resident in VRAM (zero expert offload) with `kv=fp8`, `g
 
 | GPU & Arch | Checkpoint / Config | Pool VRAM | 4K Prefill | Plain Decode | Adaptive MTP |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **RTX 5090** (`sm_120a`, 32 GB) | `NVFP4` TMA (`nvfp4` head) | 18.29 GiB | **46,335 tok/s** | **505.4 tok/s** (`1.98 ms`) | **929–2,828 tok/s** |
+| **RTX 5090** (`sm_120a`, 32 GB) | `NVFP4` TMA (`nvfp4` head) | 18.29 GiB | **46,335 tok/s** | **532.9 tok/s** (`1.88 ms`) | **929–2,828 tok/s** |
 | **RTX 5090** (`sm_120a`, 32 GB) | `HINT4XL` (`dp4a`, near-FP8) | 19.53 GiB | 39,583 tok/s | 395.9 tok/s (`2.53 ms`) | — |
 | **RTX 4090** (`sm_89`, 24 GB) | `NVFP4` (`fp8` dense) | 19.07 GiB | 22,297 tok/s* | 227.6 tok/s (`4.39 ms`) | ~350–450 tok/s |
 | **RTX 4090** (`sm_89`, 24 GB) | `HINT4XL` (`dp4a`, near-FP8) | 19.53 GiB | **22,373 tok/s** | **228.7 tok/s** (`4.37 ms`) | **524.2 tok/s** |
@@ -39,7 +39,7 @@ All runs below are 100% resident in VRAM (zero expert offload) with `kv=fp8`, `g
 | Plain decode, 1,048,576 GPU KV reserved (short prompt) | **503.2 tok/s** (`0.30 GiB` VRAM free) |
 | Adaptive MTP — novel code / unit tests / math | **928.7 / 937.2 / 1,024.9 tok/s** |
 | Adaptive MTP + 3-tier prompt lookup (`w = 32`), code edit / proofreading | **2,781.3 / 2,828.3 tok/s** |
-| Prefill, NVFP4 TMA Stream-K, 4K / 32K / 128K | **46,335 / 40,639 / 36,004 tok/s** |
+| Prefill, NVFP4 TMA Stream-K, 4K / 8K / 32K / 128K | **46,335 / 45,940 / 46,000 / 36,004 tok/s** |
 | Batched decode, 128 streams, GPU KV (4K/stream) | **6,845 tok/s** agg (`53.5 tok/s/stream`) |
 | Batched decode, 128 streams, host KV (16K/stream, 2.1M total) | **4,814 tok/s** agg (`37.6 tok/s/stream`) |
 | Batched speculative decode (novel math / edit / 2M Host-KV) | **12,040 / 13,368 / 8,331 tok/s** agg |
@@ -94,6 +94,28 @@ target/release/siphon serve "$QWEN4_HINT4XL_DIR" \
 curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"What is 2 + 2?"}],"reasoning_effort":"none","max_tokens":32}'
+```
+
+## Mistral 5 (`NemoChonk-Nano-95B-A7B`) on CUDA & Apple Silicon Metal
+
+Siphon natively serves [Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on both **NVIDIA CUDA (`sm_120a` / `sm_89` / `sm_80`+)** and **Apple Silicon Metal (`MSL 3.1`)** from Laminar's unified `stdlib/mistral5.lam` kernel suite — supporting 72-layer hybrid GDP + DSA sparse attention + 512-expert MXFP4 MoE, OCP MXFP8 dense quantization (`--weights fp8`, **51.9 GiB** resident), lossless 3-token sequential MTP with GPU GDP rollback (100% bit-exact greedy parity), native Tekken v15 `[THINK]` + streaming parallel `[TOOL_CALLS]`/`[ARGS]`/`[TOOL_RESULTS]`, and bit-exact 2-slot KV+GDP prefix caching.
+
+| Device | Precision | Plain Decode | Lossless 3-Token MTP | HTTP Server (`siphon serve`) |
+| --- | --- | ---: | ---: | ---: |
+| **RTX PRO 6000 Blackwell** (96 GB, `sm_120a`) | MXFP4 routed + MXFP8 dense (`51.9 GiB`) | **157.6 tok/s** | **189.6–248.9 tok/s** (`100%` bit-exact) | OpenAI tool-call **223.6–248.9 tok/s** (`13s` load) |
+| **RTX PRO 6000 Blackwell** (96 GB, `sm_120a`) | MXFP4 routed + BF16 dense (`55.7 GiB`) | **113.5 tok/s** | **140.8 tok/s** (`1.24×`, `100%` bit-exact) | — |
+| **Apple M5 Max** (128 GB, 40-core Metal) | MXFP4 routed + MXFP8 dense | **41.8 tok/s** | **68.6–80.8 tok/s** (`1.76–1.88×`) | OpenAI SSE **70.6 tok/s** · Anthropic **65.5 tok/s** |
+
+```sh
+# NVIDIA CUDA (single 96 GB RTX PRO 6000 — 100% resident in VRAM, 13s load)
+pixi run cargo build --release -p siphon-cli
+target/release/siphon serve /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --weights fp8 --context 65536
+
+# Apple Silicon Metal (128 GB M-series unified memory)
+cargo build --release -p siphon-cli
+target/release/siphon serve /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --backend metal --weights fp8 --context 49152
 ```
 
 ## Inkling 2 Mini

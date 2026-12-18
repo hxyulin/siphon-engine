@@ -1525,6 +1525,24 @@ struct Mistral5MtpState {
     draft_logits: MetalBuffer,
 }
 
+/// Saved GDP recurrent/conv state and final target hidden vector at a verified prompt prefix,
+/// enabling bit-exact multi-turn KV+GDP prefix reuse without re-prefilling prior turns.
+#[derive(Debug, Clone)]
+pub struct Mistral5PrefixSnapshot {
+    tokens: Vec<u32>,
+    gdp: Vec<Option<(Vec<u8>, Vec<u8>)>>,
+    last_target_h: Option<Vec<u8>>,
+    mtp_valid: bool,
+}
+
+impl Mistral5PrefixSnapshot {
+    /// Exact token prefix represented by this snapshot.
+    #[must_use]
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+}
+
 /// Output of one lossless speculative MTP decode round.
 #[derive(Debug, Clone)]
 pub struct MtpStepResult {
@@ -1821,6 +1839,127 @@ impl Mistral5MetalModel {
             mtp_st.ready = false;
             mtp_st.ready_h_offset = 0;
         }
+    }
+
+    /// Captures a bit-exact GDP + MTP boundary snapshot at the current sequence position (`self.pos`).
+    ///
+    /// Returns `None` if `self.pos == 0` or `tokens.len() != self.pos`.
+    #[must_use]
+    pub fn capture_prefix_snapshot(&self, tokens: Vec<u32>) -> Option<Mistral5PrefixSnapshot> {
+        if self.pos == 0 || tokens.len() != self.pos {
+            return None;
+        }
+        let gdp = self
+            .gdp_states
+            .iter()
+            .map(|opt| {
+                opt.as_ref().map(|st| {
+                    (
+                        st.conv_state.as_bytes().to_vec(),
+                        st.ssm_state.as_bytes().to_vec(),
+                    )
+                })
+            })
+            .collect();
+        let (last_target_h, mtp_valid) = if let Some(mtp_st) = self.mtp_state.as_ref()
+            && mtp_st.ready
+            && mtp_st.pos == self.pos
+        {
+            let h_bytes = self.config.dim * 2;
+            let start = mtp_st.ready_h_offset;
+            let end = start + h_bytes;
+            let src = self.scratch.target_h.as_bytes();
+            if end <= src.len() {
+                (Some(src[start..end].to_vec()), true)
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+        Some(Mistral5PrefixSnapshot {
+            tokens,
+            gdp,
+            last_target_h,
+            mtp_valid,
+        })
+    }
+
+    fn restore_gdp_snapshot(&mut self, snap: &Mistral5PrefixSnapshot) -> Result<()> {
+        ensure!(
+            snap.gdp.len() == self.gdp_states.len(),
+            "prefix snapshot GDP layer count mismatch"
+        );
+        for (dst_opt, src_opt) in self.gdp_states.iter_mut().zip(&snap.gdp) {
+            if let (Some(dst), Some((conv, ssm))) = (dst_opt.as_mut(), src_opt.as_ref()) {
+                dst.conv_state.as_bytes_mut().copy_from_slice(conv);
+                dst.ssm_state.as_bytes_mut().copy_from_slice(ssm);
+            }
+        }
+        self.pos = snap.tokens.len();
+        Ok(())
+    }
+
+    /// Restores `snap` (reusing live append-only DSA KV slots `0..snap.tokens().len()`) and
+    /// prefills only the non-empty `suffix` tokens for plain (non-MTP) decoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `suffix` is empty, exceeds capacity, or GPU execution fails.
+    pub fn restore_prefix_and_prefill(
+        &mut self,
+        snap: &Mistral5PrefixSnapshot,
+        suffix: &[u32],
+    ) -> Result<&[f32]> {
+        ensure!(!suffix.is_empty(), "suffix must not be empty");
+        self.restore_gdp_snapshot(snap)?;
+        self.prefill(suffix)
+    }
+
+    /// Restores `snap` (reusing live append-only main and MTP DSA KV slots) and prefills only
+    /// the non-empty `suffix` tokens for lossless MTP speculative decoding.
+    ///
+    /// Returns `Ok(None)` if `snap` does not carry a valid MTP boundary state (caller should
+    /// fall back to `reset()` + `prefill_mtp(full_prompt)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `suffix` is empty, exceeds capacity, or GPU execution fails.
+    pub fn restore_prefix_and_prefill_mtp(
+        &mut self,
+        snap: &Mistral5PrefixSnapshot,
+        suffix: &[u32],
+        temp: f32,
+        top_p: f32,
+        min_p: f32,
+        rng: &mut u64,
+    ) -> Result<Option<u32>> {
+        ensure!(!suffix.is_empty(), "suffix must not be empty");
+        if self.weights.mtp.is_none() || self.mtp_state.is_none() {
+            let logits = self.restore_prefix_and_prefill(snap, suffix)?;
+            return Ok(Some(sample_logits(logits, temp, top_p, min_p, rng)));
+        }
+        let Some(ref h_bytes) = snap.last_target_h else {
+            return Ok(None);
+        };
+        if !snap.mtp_valid || snap.tokens.is_empty() {
+            return Ok(None);
+        }
+        ensure!(
+            snap.tokens.len() + suffix.len() <= self.capacity,
+            "prompt length {} exceeds capacity {}",
+            snap.tokens.len() + suffix.len(),
+            self.capacity
+        );
+        self.restore_gdp_snapshot(snap)?;
+        if let Some(mtp_st) = self.mtp_state.as_mut() {
+            mtp_st.pos = self.pos - 1;
+            mtp_st.ready = false;
+        }
+        self.scratch.target_h.as_bytes_mut()[..h_bytes.len()].copy_from_slice(h_bytes);
+        self.run_mtp_from_target_h(&[suffix[0]], false, None)?;
+        let first_tok = self.prefill_mtp(suffix, temp, top_p, min_p, rng)?;
+        Ok(Some(first_tok))
     }
 
     /// Prefills a prompt token sequence and returns the final token's F32 logits (`[vocab_size]`).

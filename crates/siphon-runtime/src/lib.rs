@@ -48,6 +48,8 @@ pub mod draft;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod gpu;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod mistral5;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod model;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod ops;

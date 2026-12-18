@@ -15,7 +15,7 @@
 
 use serde_json::Value;
 
-use crate::serve::chat::{ChatMlSpecial, ChatProtocol, Ending, Special, Vocab};
+use crate::serve::chat::{ChatMlSpecial, ChatProtocol, Ending, Mistral5Special, Special, Vocab};
 
 /// One tool call the model made.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +119,8 @@ pub struct Parser {
     content: Detokenizer,
     reasoning: Detokenizer,
     reasoning_tokens: usize,
+    /// True while skipping optional `[CALL_ID]...` tokens between `[TOOL_CALLS]name` and `[ARGS]`.
+    mistral_in_call_id: bool,
 }
 
 impl Parser {
@@ -163,16 +165,22 @@ impl Parser {
                     Ending::Call(name) => (State::Tool, vocab.encode(name)),
                 }
             }
-            ChatProtocol::Llama3(_)
-            | ChatProtocol::Gemma(_)
-            | ChatProtocol::Mistral5(_)
-            | ChatProtocol::Generic(_) => match ending {
+            ChatProtocol::Mistral5(_) => match ending {
                 Ending::Generate | Ending::Answer | Ending::Bare | Ending::Continue => {
                     (State::Text, Vec::new())
                 }
-                Ending::AnyCall => (State::Tool, Vec::new()),
+                Ending::AnyCall => (State::Header, Vec::new()),
                 Ending::Call(name) => (State::Tool, vocab.encode(name)),
             },
+            ChatProtocol::Llama3(_) | ChatProtocol::Gemma(_) | ChatProtocol::Generic(_) => {
+                match ending {
+                    Ending::Generate | Ending::Answer | Ending::Bare | Ending::Continue => {
+                        (State::Text, Vec::new())
+                    }
+                    Ending::AnyCall => (State::Tool, Vec::new()),
+                    Ending::Call(name) => (State::Tool, vocab.encode(name)),
+                }
+            }
         };
         let forced_tool = match (vocab.protocol, ending) {
             (ChatProtocol::Inkling(_), _) => None,
@@ -195,6 +203,7 @@ impl Parser {
             content: Detokenizer::default(),
             reasoning: Detokenizer::default(),
             reasoning_tokens: 0,
+            mistral_in_call_id: false,
         }
     }
 
@@ -226,15 +235,7 @@ impl Parser {
                 self.push_simple(d.eos, None, d.think_start, d.think_end, vocab, ids, delta);
             }
             ChatProtocol::Mistral5(m) => {
-                self.push_simple(
-                    m.eos,
-                    None,
-                    Some(m.think_start),
-                    Some(m.think_end),
-                    vocab,
-                    ids,
-                    delta,
-                );
+                self.push_mistral5(m, vocab, ids, delta);
             }
             ChatProtocol::Generic(g) => {
                 self.push_simple(g.eos, None, g.think_start, g.think_end, vocab, ids, delta);
@@ -321,6 +322,75 @@ impl Parser {
                     }
                     State::Tool => {
                         self.tool.push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Parses Mistral 5 Tekken v15 token streams (`[THINK]`/`[/THINK]`,
+    /// `[TOOL_CALLS]name[ARGS]{...}`, optional `[CALL_ID]`, and `</s>`).
+    fn push_mistral5(&mut self, m: Mistral5Special, vocab: &Vocab, ids: &[u32], delta: &mut Delta) {
+        for &id in ids {
+            if id == m.think_start {
+                self.end_tool(vocab, delta);
+                self.state = State::Thinking;
+                self.mistral_in_call_id = false;
+            } else if id == m.think_end {
+                self.end_tool(vocab, delta);
+                self.state = State::Text;
+                self.mistral_in_call_id = false;
+            } else if id == m.tool_calls && self.state != State::Thinking {
+                self.end_tool(vocab, delta);
+                self.state = State::Header;
+                self.header.clear();
+                self.mistral_in_call_id = false;
+            } else if id == m.call_id && self.state == State::Header {
+                self.mistral_in_call_id = true;
+            } else if id == m.args && self.state == State::Header {
+                let name = vocab.decode(&self.header).trim().to_owned();
+                self.header.clear();
+                self.mistral_in_call_id = false;
+                self.state = State::Tool;
+                self.tool.clear();
+                self.tool_text = Detokenizer::default();
+                self.call_name.clone_from(&name);
+                self.call_arguments.clear();
+                self.scan = Scan::Args {
+                    depth: 0,
+                    string: false,
+                    escape: false,
+                };
+                delta.tool_part(ToolPart::Start(name));
+            } else if id == m.eos {
+                self.end_tool(vocab, delta);
+                self.state = State::Text;
+                self.mistral_in_call_id = false;
+            } else if vocab.is_special(id) {
+                // Other control markers carry no visible text.
+            } else {
+                match self.state {
+                    State::Header => {
+                        if !self.mistral_in_call_id {
+                            self.header.push(id);
+                        }
+                    }
+                    State::Text => self.content.push_into(vocab, id, &mut delta.content),
+                    State::Thinking => {
+                        self.reasoning_tokens += 1;
+                        self.reasoning.push_into(vocab, id, &mut delta.reasoning);
+                    }
+                    State::Tool => {
+                        self.tool.push(id);
+                        if self.forced_tool.is_none() {
+                            let mut scratch = std::mem::take(&mut self.tool_scratch);
+                            scratch.clear();
+                            self.tool_text.push_into(vocab, id, &mut scratch);
+                            if !scratch.is_empty() {
+                                self.scan(&scratch, delta);
+                            }
+                            self.tool_scratch = scratch;
+                        }
                     }
                 }
             }
@@ -1326,5 +1396,145 @@ mod tests {
         think_parser.finish_into(&vocab, &mut think_delta);
         assert_eq!(think_delta.tool_calls.len(), 1);
         assert_eq!(think_delta.tool_calls[0].name, "get_weather");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Mistral 5 Tekken v15 render, streaming parallel tool-call, and forced-call test"
+    )]
+    fn mistral5_tekken_v15_renders_and_streams_tool_calls() {
+        use siphon::TekkenTokenizer;
+
+        // Build a minimal byte-level Tekken v15 tokenizer covering ASCII bytes 0..128.
+        let mut vocab_entries = Vec::with_capacity(128);
+        for b in 0u8..128 {
+            // Simple base64 encoder for single bytes.
+            const ALPH: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let b64 = format!(
+                "{}{}==",
+                ALPH[(b >> 2) as usize] as char,
+                ALPH[((b & 0x03) << 4) as usize] as char
+            );
+            vocab_entries.push(serde_json::json!({"rank": u32::from(b), "token_bytes": b64}));
+        }
+        let tekken_json = serde_json::json!({
+            "config": {
+                "default_num_special_tokens": 50,
+                "default_vocab_size": 178,
+                "version": "v15"
+            },
+            "vocab": vocab_entries,
+            "special_tokens": [
+                {"rank": 1, "token_str": "<s>", "is_control": true},
+                {"rank": 2, "token_str": "</s>", "is_control": true},
+                {"rank": 3, "token_str": "[INST]", "is_control": true},
+                {"rank": 4, "token_str": "[/INST]", "is_control": true},
+                {"rank": 5, "token_str": "[AVAILABLE_TOOLS]", "is_control": true},
+                {"rank": 6, "token_str": "[/AVAILABLE_TOOLS]", "is_control": true},
+                {"rank": 7, "token_str": "[TOOL_RESULTS]", "is_control": true},
+                {"rank": 8, "token_str": "[/TOOL_RESULTS]", "is_control": true},
+                {"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": true},
+                {"rank": 17, "token_str": "[SYSTEM_PROMPT]", "is_control": true},
+                {"rank": 18, "token_str": "[/SYSTEM_PROMPT]", "is_control": true},
+                {"rank": 32, "token_str": "[ARGS]", "is_control": true},
+                {"rank": 33, "token_str": "[CALL_ID]", "is_control": true},
+                {"rank": 34, "token_str": "[THINK]", "is_control": false},
+                {"rank": 35, "token_str": "[/THINK]", "is_control": false},
+                {"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": true},
+                {"rank": 37, "token_str": "[/MODEL_SETTINGS]", "is_control": true}
+            ]
+        });
+        let tekken = TekkenTokenizer::from_json_str(&tekken_json.to_string()).expect("tekken");
+        let vocab = Vocab::from_tekken(tekken);
+        let ChatProtocol::Mistral5(m) = vocab.protocol else {
+            panic!("expected Mistral5 protocol");
+        };
+
+        // 1. Prompt rendering follows official InstructTokenizerV15 ordering.
+        let tools = [serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "Read a file",
+                "strict": true,
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+        })];
+        let messages = [
+            serde_json::json!({"role": "system", "content": "Be concise."}),
+            serde_json::json!({"role": "user", "content": "Check a.rs"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "reasoning_content": "Let me read it.",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "read", "arguments": "{\"path\":\"a.rs\"}"}
+                }]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "call_1", "content": "fn main() {}"}),
+        ];
+        let rendered = vocab
+            .render_to(&messages, &tools, 0.8, &Ending::Generate)
+            .expect("render mistral5");
+        assert_eq!(rendered[0], m.bos);
+        let pos = |tok: u32| rendered.iter().position(|&id| id == tok);
+        assert!(pos(m.system_start) < pos(m.available_tools_start));
+        assert!(pos(m.available_tools_end) < pos(m.model_settings_start));
+        assert!(pos(m.model_settings_end) < pos(m.inst_start));
+        assert!(pos(m.inst_end) < pos(m.think_start));
+        assert!(pos(m.think_end) < pos(m.tool_calls));
+        assert!(pos(m.tool_calls) < pos(m.args));
+        assert!(pos(m.args) < pos(m.eos));
+        assert!(pos(m.eos) < pos(m.tool_results_start));
+        assert_eq!(rendered.last().copied(), Some(m.tool_results_end));
+        // `function.strict` must be stripped from [AVAILABLE_TOOLS].
+        let avail_start = pos(m.available_tools_start).unwrap() + 1;
+        let avail_end = pos(m.available_tools_end).unwrap();
+        let avail_str = vocab.decode(&rendered[avail_start..avail_end]);
+        assert!(!avail_str.contains("\"strict\""));
+
+        // 2. Streaming parser handles [THINK] + parallel [TOOL_CALLS]name[ARGS]{...}</s>.
+        let mut seq = vec![m.think_start];
+        seq.extend(vocab.encode("Need two tools."));
+        seq.push(m.think_end);
+        seq.push(m.tool_calls);
+        seq.extend(vocab.encode("read"));
+        seq.push(m.args);
+        seq.extend(vocab.encode(r#"{"path":"a.rs"}"#));
+        seq.push(m.tool_calls);
+        seq.extend(vocab.encode("bash"));
+        seq.push(m.args);
+        seq.extend(vocab.encode(r#"{"command":"ls -la"}"#));
+        seq.push(m.eos);
+
+        let mut parser = Parser::new(&vocab, &Ending::Generate);
+        let mut delta = Delta::default();
+        for &tok in &seq {
+            parser.push_into(&vocab, &[tok], &mut delta);
+        }
+        parser.finish_into(&vocab, &mut delta);
+        assert_eq!(delta.reasoning, "Need two tools.");
+        assert_eq!(delta.content, "");
+        assert_eq!(delta.tool_calls.len(), 2);
+        assert_eq!(delta.tool_calls[0].name, "read");
+        assert_eq!(delta.tool_calls[0].arguments, r#"{"path":"a.rs"}"#);
+        assert_eq!(delta.tool_calls[1].name, "bash");
+        assert_eq!(delta.tool_calls[1].arguments, r#"{"command":"ls -la"}"#);
+        assert!(matches!(delta.tool_parts.first(), Some(ToolPart::Start(n)) if n == "read"));
+        assert!(matches!(delta.tool_parts.last(), Some(ToolPart::End)));
+
+        // 3. Forced Ending::Call("read") reconstructs tool call cleanly.
+        let mut forced = Parser::new(&vocab, &Ending::Call("read"));
+        let mut f_delta = Delta::default();
+        let mut f_seq = vocab.encode(r#"{"path":"b.rs"}"#);
+        f_seq.push(m.eos);
+        forced.push_into(&vocab, &f_seq, &mut f_delta);
+        forced.finish_into(&vocab, &mut f_delta);
+        assert_eq!(f_delta.tool_calls.len(), 1);
+        assert_eq!(f_delta.tool_calls[0].name, "read");
+        assert_eq!(f_delta.tool_calls[0].arguments, r#"{"path":"b.rs"}"#);
     }
 }

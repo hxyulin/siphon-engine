@@ -729,11 +729,34 @@ mod metal {
     use anyhow::{Context as _, ensure};
     use siphon::Mistral5Config;
     use siphon_runtime::metal::{
-        Mistral5DensePrecision, Mistral5MetalModel, mistral5::DEFAULT_PREFILL_CHUNK, sample_logits,
+        Mistral5DensePrecision, Mistral5MetalModel, Mistral5PrefixSnapshot,
+        mistral5::DEFAULT_PREFILL_CHUNK, sample_logits,
     };
 
     use super::{CANCELLED, Control, Engine, Event, Finish, Job, Load, Options};
     use crate::serve::log::log;
+
+    #[derive(Default)]
+    struct MetalPrefixCache {
+        /// Snapshot captured immediately after the previous turn's prompt prefill.
+        after_prompt: Option<Mistral5PrefixSnapshot>,
+        /// Snapshot captured at the end of the previous turn's generation (when exact).
+        after_turn: Option<Mistral5PrefixSnapshot>,
+    }
+
+    impl MetalPrefixCache {
+        fn best_match(&self, prompt: &[u32]) -> Option<&Mistral5PrefixSnapshot> {
+            let candidates = [self.after_turn.as_ref(), self.after_prompt.as_ref()];
+            candidates
+                .into_iter()
+                .flatten()
+                .filter(|snap| {
+                    let n = snap.tokens().len();
+                    n > 0 && prompt.len() > n && prompt.starts_with(snap.tokens())
+                })
+                .max_by_key(|snap| snap.tokens().len())
+        }
+    }
 
     /// Loads a Mistral 5 checkpoint on Apple Silicon Metal and spawns the serving worker thread.
     pub fn start(
@@ -746,7 +769,7 @@ mod metal {
             Mistral5Config::is_mistral5_dir(&options.model_dir),
             "macOS Metal `siphon serve` currently supports Mistral 5 checkpoints (`params.json` with `hybrid_layer_pattern`)"
         );
-        let capacity = options.capacity.unwrap_or(16_384).max(1024);
+        let capacity = options.capacity.unwrap_or(32_768).max(1024);
         let max_chunk = options
             .prefill_chunk
             .unwrap_or(DEFAULT_PREFILL_CHUNK)
@@ -811,6 +834,7 @@ mod metal {
         greedy_override: bool,
         control: &Control,
     ) {
+        let mut prefix_cache = MetalPrefixCache::default();
         while let Ok(batch) = rx.recv() {
             for mut job in batch {
                 if control.cancel.load(Ordering::Relaxed) {
@@ -825,6 +849,7 @@ mod metal {
                 }
                 run_job(
                     model,
+                    &mut prefix_cache,
                     &job,
                     stop,
                     capacity,
@@ -846,11 +871,16 @@ mod metal {
     }
 
     #[expect(
+        clippy::too_many_arguments,
+        reason = "Metal serving loop threads prefix cache and request parameters explicitly"
+    )]
+    #[expect(
         clippy::too_many_lines,
-        reason = "complete request prefill + decode loop"
+        reason = "complete request prefill + prefix cache + decode loop"
     )]
     fn run_job(
         model: &mut Mistral5MetalModel,
+        prefix_cache: &mut MetalPrefixCache,
         job: &Job,
         stop: &[u32],
         capacity: usize,
@@ -890,26 +920,68 @@ mod metal {
         let mut rng = job.sampling.seed;
         let use_mtp = draft_steps > 0 && model.has_mtp();
 
-        model.reset();
         let t_pre = Instant::now();
-        let first_tok = if use_mtp {
-            match model.prefill_mtp(&job.prompt, temp, top_p, min_p, &mut rng) {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                    return;
+        let mut cached_tokens = 0usize;
+        let mut first_tok_opt = None;
+        if let Some(snap) = prefix_cache.best_match(&job.prompt) {
+            let prefix_len = snap.tokens().len();
+            let suffix = &job.prompt[prefix_len..];
+            if use_mtp {
+                match model
+                    .restore_prefix_and_prefill_mtp(snap, suffix, temp, top_p, min_p, &mut rng)
+                {
+                    Ok(Some(t)) => {
+                        cached_tokens = prefix_len;
+                        first_tok_opt = Some(t);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        return;
+                    }
+                }
+            } else {
+                match model.restore_prefix_and_prefill(snap, suffix) {
+                    Ok(logits) => {
+                        cached_tokens = prefix_len;
+                        first_tok_opt = Some(sample_logits(logits, temp, top_p, min_p, &mut rng));
+                    }
+                    Err(e) => {
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        return;
+                    }
                 }
             }
+        }
+        let first_tok = if let Some(t) = first_tok_opt {
+            t
         } else {
-            match model.prefill(&job.prompt) {
-                Ok(logits) => sample_logits(logits, temp, top_p, min_p, &mut rng),
-                Err(e) => {
-                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                    return;
+            model.reset();
+            if use_mtp {
+                match model.prefill_mtp(&job.prompt, temp, top_p, min_p, &mut rng) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        return;
+                    }
+                }
+            } else {
+                match model.prefill(&job.prompt) {
+                    Ok(logits) => sample_logits(logits, temp, top_p, min_p, &mut rng),
+                    Err(e) => {
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        return;
+                    }
                 }
             }
         };
         let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        if cached_tokens > 0 {
+            let _ = job.events.send(Event::Cached(cached_tokens));
+        }
+        let mut fed_tokens = job.prompt.clone();
+        prefix_cache.after_prompt = model.capture_prefix_snapshot(fed_tokens.clone());
+        prefix_cache.after_turn = None;
 
         if !job.ignore_eos && stop.contains(&first_tok) {
             let _ = job.events.send(Event::Done(Finish::Stop));
@@ -927,6 +999,7 @@ mod metal {
 
         let t_dec = Instant::now();
         let mut finish = Finish::Length;
+        let mut track_exact = true;
         while generated < max_gen {
             if control.cancel.load(Ordering::Relaxed) {
                 let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
@@ -945,6 +1018,15 @@ mod metal {
                         return;
                     }
                 };
+                if track_exact {
+                    fed_tokens.push(last_tok);
+                    if res.tokens.len() > 1 {
+                        fed_tokens.extend_from_slice(&res.tokens[..res.tokens.len() - 1]);
+                    }
+                    if fed_tokens.len() != model.position() {
+                        track_exact = false;
+                    }
+                }
                 let mut emit = Vec::with_capacity(res.tokens.len());
                 let mut stopped = false;
                 for tok in res.tokens {
@@ -977,6 +1059,12 @@ mod metal {
                         return;
                     }
                 };
+                if track_exact {
+                    fed_tokens.push(last_tok);
+                    if fed_tokens.len() != model.position() {
+                        track_exact = false;
+                    }
+                }
                 if !job.ignore_eos && stop.contains(&tok) {
                     finish = Finish::Stop;
                     break;
@@ -988,6 +1076,9 @@ mod metal {
                 generated += 1;
             }
         }
+        if track_exact && fed_tokens.len() == model.position() {
+            prefix_cache.after_turn = model.capture_prefix_snapshot(fed_tokens);
+        }
         let dec_s = t_dec.elapsed().as_secs_f64();
         #[expect(clippy::cast_precision_loss, reason = "logging throughput")]
         let tok_s = if dec_s > 0.0 && generated > 1 {
@@ -996,9 +1087,10 @@ mod metal {
             0.0
         };
         log!(
-            "{}: Metal done prompt={} gen={} prefill={prefill_ms:.1}ms decode={tok_s:.1} tok/s ({finish:?})",
+            "{}: Metal done prompt={} cached={} gen={} prefill={prefill_ms:.1}ms decode={tok_s:.1} tok/s ({finish:?})",
             job.label,
             job.prompt.len(),
+            cached_tokens,
             generated
         );
         let _ = job.events.send(Event::Done(finish));
@@ -1007,6 +1099,8 @@ mod metal {
 
 mod batch;
 pub use batch::start_continuous_batch as start_batch_model;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod mistral5;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod qwen4;
 
@@ -1182,10 +1276,11 @@ mod cuda {
     ) -> anyhow::Result<Engine> {
         match detect_model_arch(&options.model_dir)? {
             ModelArch::Qwen4Moe => return super::qwen4::start(options, stop),
+            ModelArch::Mistral5 => return super::mistral5::start(options, stop),
             ModelArch::Inkling2 => {}
             arch => {
                 anyhow::bail!(
-                    "unsupported CUDA model architecture '{arch}' in {}; supported CUDA architectures: inkling2, qwen4_moe",
+                    "unsupported CUDA model architecture '{arch}' in {}; supported CUDA architectures: inkling2, qwen4_moe, mistral5",
                     options.model_dir.display()
                 );
             }
