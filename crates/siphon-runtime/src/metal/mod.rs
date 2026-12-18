@@ -1,10 +1,8 @@
-//! Apple Silicon Metal runtime foundation backed by `siphon-kernels` and Laminar's
-//! pure-declarative Metal kernel suites (`qwen4_metal.lam`, `metal_decode.lam`, and
-//! dynamically synthesized `config.json` dense suites).
-//!
-//! Uses zero handwritten MSL: all Metal shaders are emitted by `laminar-core` and compiled
-//! on-device via `xcrun metal` (when Xcode's `MetalToolchain` is installed) or macOS's
-//! built-in Metal framework (`MTLDevice::newLibraryWithSource` + `MTLBinaryArchive`).
+//! Apple Silicon Metal runtime backed by Laminar JIT kernels (`MetalRuntime`) and
+//! batched unified-memory execution for Mistral 5 (`NemoChonk`) via `bridge.mm`.
+
+pub mod device;
+pub mod mistral5;
 
 use std::{path::Path, process::Command};
 
@@ -12,6 +10,9 @@ use anyhow::ensure;
 use siphon_kernels::{EngineTarget, JitBuildReport, KernelJitCache, ModelKernelProfile};
 
 use crate::jit::kernel_bundle_dir;
+
+pub use device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
+pub use mistral5::{Mistral5MetalModel, Mistral5MetalWeights, sample_logits};
 
 /// Apple Silicon Metal runtime handle managing JIT-compiled / cached Laminar Metal libraries.
 #[derive(Clone, Debug)]
@@ -65,12 +66,20 @@ impl MetalRuntime {
 
     /// Prepares (or loads from `--kernels` / disk cache) all Metal kernel libraries required by
     /// `<model_dir>/config.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the model profile or Metal kernel compilation fails.
     pub fn prepare_model_kernels(&self, model_dir: &Path) -> anyhow::Result<JitBuildReport> {
         let profile = ModelKernelProfile::from_model_dir(model_dir)?;
         self.prepare_profile(&profile)
     }
 
     /// Prepares (or loads from `--kernels` / disk cache) all Metal kernel libraries for `profile`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `--kernels` is missing `manifest.json` or compilation fails.
     pub fn prepare_profile(&self, profile: &ModelKernelProfile) -> anyhow::Result<JitBuildReport> {
         if let Some(bundle_dir) = kernel_bundle_dir() {
             ensure!(

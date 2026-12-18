@@ -1,0 +1,547 @@
+//! Safe Rust wrappers around the zero-Xcode Objective-C++ Metal bridge (`bridge.mm`).
+//!
+//! Uses `MTLResourceStorageModeShared` unified-memory buffers and single-command-buffer
+//! compute encoding so an entire 40-block forward pass submits in one GPU command buffer.
+
+use std::{
+    ffi::{CStr, CString, c_char, c_void},
+    ptr::NonNull,
+    slice,
+};
+
+use anyhow::{Result, bail};
+
+#[repr(C)]
+struct SiphonMetalDevice {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct SiphonMetalLibrary {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct SiphonMetalPipeline {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct SiphonMetalBuffer {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct SiphonMetalCmd {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn siphon_metal_device_create(err_buf: *mut c_char, err_cap: usize) -> *mut SiphonMetalDevice;
+    fn siphon_metal_device_destroy(dev: *mut SiphonMetalDevice);
+    fn siphon_metal_device_name(
+        dev: *const SiphonMetalDevice,
+        out_buf: *mut c_char,
+        out_cap: usize,
+    ) -> usize;
+    fn siphon_metal_device_recommended_working_set_bytes(dev: *const SiphonMetalDevice) -> u64;
+
+    fn siphon_metal_compile_source(
+        dev: *const SiphonMetalDevice,
+        src: *const c_char,
+        src_len: usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut SiphonMetalLibrary;
+    fn siphon_metal_library_destroy(lib: *mut SiphonMetalLibrary);
+
+    fn siphon_metal_pipeline_create(
+        dev: *const SiphonMetalDevice,
+        lib: *const SiphonMetalLibrary,
+        fn_name: *const c_char,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut SiphonMetalPipeline;
+    fn siphon_metal_pipeline_destroy(pso: *mut SiphonMetalPipeline);
+
+    fn siphon_metal_buffer_alloc(
+        dev: *const SiphonMetalDevice,
+        bytes: usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut SiphonMetalBuffer;
+    fn siphon_metal_buffer_destroy(buf: *mut SiphonMetalBuffer);
+    fn siphon_metal_buffer_contents(buf: *const SiphonMetalBuffer) -> *mut c_void;
+    fn siphon_metal_buffer_length(buf: *const SiphonMetalBuffer) -> usize;
+
+    fn siphon_metal_cmd_begin(
+        dev: *const SiphonMetalDevice,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut SiphonMetalCmd;
+    fn siphon_metal_cmd_dispatch(
+        cmd: *mut SiphonMetalCmd,
+        pso: *const SiphonMetalPipeline,
+        grid_x: u32,
+        grid_y: u32,
+        grid_z: u32,
+        tg_x: u32,
+        tg_y: u32,
+        tg_z: u32,
+        buffers: *const *const SiphonMetalBuffer,
+        offsets: *const u64,
+        num_buffers: u32,
+        push_bytes: *const c_void,
+        push_len: u32,
+        push_index: u32,
+    );
+    fn siphon_metal_cmd_commit_and_wait(
+        cmd: *mut SiphonMetalCmd,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+}
+
+fn decode_err(buf: &[c_char]) -> String {
+    // SAFETY: `bridge.mm` always null-terminates `err_buf` when writing an error.
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Handle to the system default Apple Silicon Metal device and command queue.
+pub struct MetalDevice {
+    raw: NonNull<SiphonMetalDevice>,
+}
+
+// SAFETY: `MTLDevice` and `MTLCommandQueue` are thread-safe Apple Metal objects.
+unsafe impl Send for MetalDevice {}
+// SAFETY: `MTLDevice` and `MTLCommandQueue` are thread-safe Apple Metal objects.
+unsafe impl Sync for MetalDevice {}
+
+impl Drop for MetalDevice {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was created by `siphon_metal_device_create`.
+        unsafe { siphon_metal_device_destroy(self.raw.as_ptr()) };
+    }
+}
+
+impl MetalDevice {
+    /// Opens the system default Metal GPU device.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no Metal GPU or command queue is available.
+    pub fn system_default() -> Result<Self> {
+        let mut err = [0 as c_char; 512];
+        // SAFETY: valid writable error buffer.
+        let ptr = unsafe { siphon_metal_device_create(err.as_mut_ptr(), err.len()) };
+        let Some(raw) = NonNull::new(ptr) else {
+            bail!("Metal device init failed: {}", decode_err(&err));
+        };
+        Ok(Self { raw })
+    }
+
+    /// Marketing name of the Metal GPU (e.g. `"Apple M5 Max"`).
+    #[must_use]
+    pub fn name(&self) -> String {
+        let mut buf = [0 as c_char; 256];
+        // SAFETY: `self.raw` is valid and `buf` is writable.
+        let _ = unsafe { siphon_metal_device_name(self.raw.as_ptr(), buf.as_mut_ptr(), buf.len()) };
+        // SAFETY: `siphon_metal_device_name` always null-terminates `buf`.
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Recommended maximum GPU working set in bytes.
+    #[must_use]
+    pub fn recommended_working_set_bytes(&self) -> u64 {
+        // SAFETY: `self.raw` is valid.
+        unsafe { siphon_metal_device_recommended_working_set_bytes(self.raw.as_ptr()) }
+    }
+
+    /// Compiles an MSL 3.1 source string into a Metal shader library.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error with the Metal shader compiler diagnostic on failure.
+    pub fn compile_source(&self, source: &str) -> Result<MetalLibrary> {
+        let mut err = [0 as c_char; 4096];
+        // SAFETY: valid device, source pointer/length, and writable error buffer.
+        let ptr = unsafe {
+            siphon_metal_compile_source(
+                self.raw.as_ptr(),
+                source.as_ptr().cast::<c_char>(),
+                source.len(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        let Some(raw) = NonNull::new(ptr) else {
+            bail!("Metal shader compilation failed: {}", decode_err(&err));
+        };
+        Ok(MetalLibrary { raw })
+    }
+
+    /// Builds a compute pipeline state for kernel function `name` in `lib`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the function does not exist or pipeline creation fails.
+    pub fn create_pipeline(&self, lib: &MetalLibrary, name: &str) -> Result<MetalPipeline> {
+        let cname = CString::new(name)?;
+        let mut err = [0 as c_char; 1024];
+        // SAFETY: valid device, library, null-terminated function name, and error buffer.
+        let ptr = unsafe {
+            siphon_metal_pipeline_create(
+                self.raw.as_ptr(),
+                lib.raw.as_ptr(),
+                cname.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        let Some(raw) = NonNull::new(ptr) else {
+            bail!(
+                "Metal pipeline creation failed for `{name}`: {}",
+                decode_err(&err)
+            );
+        };
+        Ok(MetalPipeline { raw })
+    }
+
+    /// Allocates a shared unified-memory `MTLBuffer` of `bytes` bytes (zero-initialized).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Metal allocation fails.
+    pub fn alloc_buffer(&self, bytes: usize) -> Result<MetalBuffer> {
+        let mut err = [0 as c_char; 512];
+        // SAFETY: valid device and error buffer.
+        let ptr = unsafe {
+            siphon_metal_buffer_alloc(self.raw.as_ptr(), bytes, err.as_mut_ptr(), err.len())
+        };
+        let Some(raw) = NonNull::new(ptr) else {
+            bail!("Metal buffer allocation failed: {}", decode_err(&err));
+        };
+        Ok(MetalBuffer { raw, len: bytes })
+    }
+
+    /// Allocates a shared unified-memory `MTLBuffer` and copies `data` into it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Metal allocation fails.
+    pub fn buffer_from_bytes(&self, data: &[u8]) -> Result<MetalBuffer> {
+        let mut buf = self.alloc_buffer(data.len())?;
+        buf.as_bytes_mut().copy_from_slice(data);
+        Ok(buf)
+    }
+
+    /// Allocates a shared unified-memory `MTLBuffer` populated from a slice of `f32`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Metal allocation fails.
+    pub fn buffer_from_f32(&self, data: &[f32]) -> Result<MetalBuffer> {
+        // SAFETY: `f32` has no invalid bit patterns; byte slice length is exact.
+        let bytes = unsafe {
+            slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data))
+        };
+        self.buffer_from_bytes(bytes)
+    }
+
+    /// Begins a batched command buffer with a single serial compute encoder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Metal fails to allocate a command buffer or encoder.
+    pub fn begin_cmd(&self) -> Result<MetalCmdEncoder> {
+        let mut err = [0 as c_char; 512];
+        // SAFETY: valid device and error buffer.
+        let ptr = unsafe { siphon_metal_cmd_begin(self.raw.as_ptr(), err.as_mut_ptr(), err.len()) };
+        let Some(raw) = NonNull::new(ptr) else {
+            bail!("Metal command encoder begin failed: {}", decode_err(&err));
+        };
+        Ok(MetalCmdEncoder { raw: Some(raw) })
+    }
+}
+
+/// Compiled Metal shader library (`MTLLibrary`).
+pub struct MetalLibrary {
+    raw: NonNull<SiphonMetalLibrary>,
+}
+
+// SAFETY: `MTLLibrary` is immutable and thread-safe.
+unsafe impl Send for MetalLibrary {}
+// SAFETY: `MTLLibrary` is immutable and thread-safe.
+unsafe impl Sync for MetalLibrary {}
+
+impl Drop for MetalLibrary {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was created by `siphon_metal_compile_source`.
+        unsafe { siphon_metal_library_destroy(self.raw.as_ptr()) };
+    }
+}
+
+/// Compiled Metal compute pipeline (`MTLComputePipelineState`).
+pub struct MetalPipeline {
+    raw: NonNull<SiphonMetalPipeline>,
+}
+
+// SAFETY: `MTLComputePipelineState` is immutable and thread-safe.
+unsafe impl Send for MetalPipeline {}
+// SAFETY: `MTLComputePipelineState` is immutable and thread-safe.
+unsafe impl Sync for MetalPipeline {}
+
+impl Drop for MetalPipeline {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was created by `siphon_metal_pipeline_create`.
+        unsafe { siphon_metal_pipeline_destroy(self.raw.as_ptr()) };
+    }
+}
+
+/// Shared unified-memory `MTLBuffer` readable and writable directly by both CPU and GPU.
+pub struct MetalBuffer {
+    raw: NonNull<SiphonMetalBuffer>,
+    len: usize,
+}
+
+// SAFETY: ownership follows Rust borrowing rules; GPU execution synchronizes via `commit_and_wait`.
+unsafe impl Send for MetalBuffer {}
+// SAFETY: shared read access is safe when no GPU write is in flight.
+unsafe impl Sync for MetalBuffer {}
+
+impl Drop for MetalBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was created by `siphon_metal_buffer_alloc`.
+        unsafe { siphon_metal_buffer_destroy(self.raw.as_ptr()) };
+    }
+}
+
+impl MetalBuffer {
+    /// Logical byte length requested when creating the buffer.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the buffer has zero logical length.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Backing `MTLBuffer` allocated byte length.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        // SAFETY: `self.raw` is valid.
+        unsafe { siphon_metal_buffer_length(self.raw.as_ptr()) }
+    }
+
+    /// Direct CPU read view into unified memory (valid when no GPU write is in flight).
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: `MTLResourceStorageModeShared` buffer contents are valid for `self.len` bytes.
+        let ptr = unsafe { siphon_metal_buffer_contents(self.raw.as_ptr()) };
+        // SAFETY: `ptr` is non-null for non-empty Metal shared buffers.
+        unsafe { slice::from_raw_parts(ptr.cast::<u8>(), self.len) }
+    }
+
+    /// Direct CPU write view into unified memory (valid when no GPU command buffer is in flight).
+    #[must_use]
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            return &mut [];
+        }
+        // SAFETY: exclusive `&mut self` guarantees no aliasing.
+        let ptr = unsafe { siphon_metal_buffer_contents(self.raw.as_ptr()) };
+        // SAFETY: `ptr` is non-null for non-empty Metal shared buffers.
+        unsafe { slice::from_raw_parts_mut(ptr.cast::<u8>(), self.len) }
+    }
+
+    /// Direct CPU read view as `&[f32]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.len()` is not a multiple of 4.
+    #[must_use]
+    pub fn as_f32(&self) -> &[f32] {
+        assert!(
+            self.len.is_multiple_of(4),
+            "MetalBuffer length {} not multiple of 4",
+            self.len
+        );
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: Metal shared buffers are page-aligned (>= 16 KiB) and `f32` has no invalid bit patterns.
+        let ptr = unsafe { siphon_metal_buffer_contents(self.raw.as_ptr()) };
+        // SAFETY: aligned and bounded by `self.len / 4`.
+        unsafe { slice::from_raw_parts(ptr.cast::<f32>(), self.len / 4) }
+    }
+
+    /// Direct CPU write view as `&mut [f32]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.len()` is not a multiple of 4.
+    #[must_use]
+    pub fn as_f32_mut(&mut self) -> &mut [f32] {
+        assert!(
+            self.len.is_multiple_of(4),
+            "MetalBuffer length {} not multiple of 4",
+            self.len
+        );
+        if self.len == 0 {
+            return &mut [];
+        }
+        // SAFETY: Metal shared buffers are page-aligned and `&mut self` ensures exclusivity.
+        let ptr = unsafe { siphon_metal_buffer_contents(self.raw.as_ptr()) };
+        // SAFETY: aligned and bounded by `self.len / 4`.
+        unsafe { slice::from_raw_parts_mut(ptr.cast::<f32>(), self.len / 4) }
+    }
+
+    /// Direct CPU read view as `&[u32]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.len()` is not a multiple of 4.
+    #[must_use]
+    pub fn as_u32(&self) -> &[u32] {
+        assert!(
+            self.len.is_multiple_of(4),
+            "MetalBuffer length {} not multiple of 4",
+            self.len
+        );
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: Metal shared buffers are page-aligned.
+        let ptr = unsafe { siphon_metal_buffer_contents(self.raw.as_ptr()) };
+        // SAFETY: aligned and bounded by `self.len / 4`.
+        unsafe { slice::from_raw_parts(ptr.cast::<u32>(), self.len / 4) }
+    }
+
+    /// Direct CPU read view as `&[u16]` (e.g. raw BF16 bits).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.len()` is not a multiple of 2.
+    #[must_use]
+    pub fn as_u16(&self) -> &[u16] {
+        assert!(
+            self.len.is_multiple_of(2),
+            "MetalBuffer length {} not multiple of 2",
+            self.len
+        );
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: Metal shared buffers are page-aligned.
+        let ptr = unsafe { siphon_metal_buffer_contents(self.raw.as_ptr()) };
+        // SAFETY: aligned and bounded by `self.len / 2`.
+        unsafe { slice::from_raw_parts(ptr.cast::<u16>(), self.len / 2) }
+    }
+
+    /// Zeroes the entire logical byte range of this buffer.
+    pub fn zero(&mut self) {
+        self.as_bytes_mut().fill(0);
+    }
+
+    fn as_raw(&self) -> *const SiphonMetalBuffer {
+        self.raw.as_ptr()
+    }
+}
+
+/// Active Metal command buffer with a single serial compute encoder.
+pub struct MetalCmdEncoder {
+    raw: Option<NonNull<SiphonMetalCmd>>,
+}
+
+impl Drop for MetalCmdEncoder {
+    fn drop(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            let mut err = [0 as c_char; 64];
+            // SAFETY: commit & clean up if dropped without explicit `commit_and_wait`.
+            let _ = unsafe {
+                siphon_metal_cmd_commit_and_wait(raw.as_ptr(), err.as_mut_ptr(), err.len())
+            };
+        }
+    }
+}
+
+impl MetalCmdEncoder {
+    /// Encodes a compute dispatch with `(buffer, byte_offset)` bindings at indices `0..buffers.len()`
+    /// and an optional inline `Copy` parameter struct at `buffer(buffers.len())`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if more than 16 buffers are bound or if the command buffer was already committed.
+    pub fn dispatch<P: Copy>(
+        &mut self,
+        pso: &MetalPipeline,
+        grid: (u32, u32, u32),
+        tg: (u32, u32, u32),
+        buffers: &[(&MetalBuffer, u64)],
+        params: Option<&P>,
+    ) {
+        assert!(buffers.len() <= 16, "too many Metal buffer bindings");
+        let raw = self.raw.expect("command buffer already committed");
+        let mut ptrs = [std::ptr::null::<SiphonMetalBuffer>(); 16];
+        let mut offs = [0u64; 16];
+        for (i, &(buf, off)) in buffers.iter().enumerate() {
+            ptrs[i] = buf.as_raw();
+            offs[i] = off;
+        }
+        let (push_ptr, push_len) = match params {
+            Some(p) => (
+                std::ptr::from_ref(p).cast::<c_void>(),
+                u32::try_from(std::mem::size_of::<P>()).expect("params size fits in u32"),
+            ),
+            None => (std::ptr::null(), 0),
+        };
+        #[expect(clippy::cast_possible_truncation, reason = "buffers.len() <= 16")]
+        let num_bufs = buffers.len() as u32;
+        // SAFETY: all pointers remain valid for the duration of `setBuffer`/`setBytes` encoding.
+        unsafe {
+            siphon_metal_cmd_dispatch(
+                raw.as_ptr(),
+                pso.raw.as_ptr(),
+                grid.0,
+                grid.1,
+                grid.2,
+                tg.0,
+                tg.1,
+                tg.2,
+                ptrs.as_ptr(),
+                offs.as_ptr(),
+                num_bufs,
+                push_ptr,
+                push_len,
+                num_bufs,
+            );
+        }
+    }
+
+    /// Ends encoding, submits the command buffer to the Apple GPU, and blocks until completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if GPU execution fails.
+    pub fn commit_and_wait(mut self) -> Result<()> {
+        let raw = self.raw.take().expect("command buffer already committed");
+        let mut err = [0 as c_char; 512];
+        // SAFETY: consumes `raw` exactly once.
+        let rc =
+            unsafe { siphon_metal_cmd_commit_and_wait(raw.as_ptr(), err.as_mut_ptr(), err.len()) };
+        if rc != 0 {
+            bail!("Metal GPU command buffer failed: {}", decode_err(&err));
+        }
+        Ok(())
+    }
+}

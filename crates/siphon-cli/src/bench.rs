@@ -25,6 +25,20 @@ struct Args {
     /// File containing prompt token IDs (JSON array or whitespace/comma-separated integers).
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
     tokens_file: Option<PathBuf>,
+    /// Text prompt to encode using the checkpoint's tokenizer (Mistral 5 Tekken v15 chat format on macOS Metal).
+    #[arg(long, value_name = "TEXT")]
+    prompt: Option<String>,
+    /// Optional system prompt used with `--prompt` (Mistral 5 Tekken v15).
+    #[arg(long, value_name = "TEXT")]
+    system: Option<String>,
+    /// Reasoning effort level for Mistral 5 (`low`, `high`, `max`, or `none` to omit `[MODEL_SETTINGS]`).
+    #[arg(long, value_name = "LEVEL", default_value = "high",
+          value_parser = ["low", "high", "max", "none"])]
+    reasoning_effort: String,
+    /// Batch evaluation JSONL file (`{"id": ..., "prompt": ..., "system": ..., "reasoning_effort": ...}`)
+    /// evaluated in a single model load with state reset between prompts (macOS Metal).
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    prompts_jsonl: Option<PathBuf>,
     /// Number of tokens to generate (or decode steps per stream in `--batch` mode).
     #[arg(long, value_name = "COUNT", default_value_t = 32)]
     steps: usize,
@@ -128,6 +142,9 @@ struct Args {
     /// Nucleus sampling top-p.
     #[arg(long, value_name = "FLOAT", default_value_t = 0.95)]
     top_p: f32,
+    /// Minimum probability threshold relative to the top token (`min_p`, 0.0 disables).
+    #[arg(long, value_name = "FLOAT", default_value_t = 0.0)]
+    min_p: f32,
     /// Top-k sampling cutoff.
     #[arg(long, value_name = "COUNT", default_value_t = 20)]
     top_k: u32,
@@ -184,10 +201,318 @@ pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     {
         cuda::run(args)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        metal::run(&args)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let _ = args;
-        anyhow::bail!("siphon bench requires Linux or Windows with CUDA")
+        anyhow::bail!("siphon bench requires Linux/Windows (CUDA) or macOS (Apple Silicon Metal)")
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod metal {
+    use std::{
+        fs::{self, File},
+        io::{BufRead as _, BufReader, BufWriter, Write as _},
+        path::Path,
+        time::Instant,
+    };
+
+    use anyhow::{Context as _, Result, bail};
+    use serde::{Deserialize, Serialize};
+    use siphon::{Mistral5Config, TekkenTokenizer, tekken::EOS_ID};
+    use siphon_runtime::metal::{
+        Mistral5MetalModel, mistral5::DEFAULT_PREFILL_CHUNK, sample_logits,
+    };
+
+    use super::Args;
+
+    #[derive(Deserialize)]
+    struct BatchPromptRow {
+        id: serde_json::Value,
+        prompt: String,
+        #[serde(default)]
+        system: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
+        #[serde(default)]
+        max_tokens: Option<usize>,
+    }
+
+    #[derive(Serialize)]
+    struct BatchOutputRow {
+        id: serde_json::Value,
+        prompt_tokens: usize,
+        generated_tokens: usize,
+        prefill_ms: f64,
+        prefill_tok_s: f64,
+        decode_ms: f64,
+        decode_tok_s: f64,
+        stop_reason: String,
+        text: String,
+    }
+
+    fn parse_tokens_file(path: &Path) -> Result<Vec<u32>> {
+        let text =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let trimmed = text.trim();
+        if trimmed.starts_with('[') {
+            serde_json::from_str::<Vec<u32>>(trimmed)
+                .with_context(|| format!("parsing JSON token array from {}", path.display()))
+        } else {
+            trimmed
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    p.parse::<u32>()
+                        .with_context(|| format!("parsing token {p:?} from {}", path.display()))
+                })
+                .collect()
+        }
+    }
+
+    fn run_one(
+        model: &mut Mistral5MetalModel,
+        prompt_ids: &[u32],
+        steps: usize,
+        temp: f32,
+        top_p: f32,
+        min_p: f32,
+        mut rng: u64,
+    ) -> Result<(Vec<u32>, f64, f64, &'static str)> {
+        model.reset();
+        let t_pre = Instant::now();
+        let first_logits = model.prefill(prompt_ids)?;
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        let mut generated = Vec::with_capacity(steps);
+        let mut next_tok = sample_logits(first_logits, temp, top_p, min_p, &mut rng);
+        generated.push(next_tok);
+        let mut stop_reason = "length";
+        if next_tok == EOS_ID {
+            return Ok((generated, prefill_ms, 0.0, "eos"));
+        }
+
+        let t_dec = Instant::now();
+        for _ in 1..steps {
+            let logits = model.step(next_tok)?;
+            next_tok = sample_logits(logits, temp, top_p, min_p, &mut rng);
+            generated.push(next_tok);
+            if next_tok == EOS_ID {
+                stop_reason = "eos";
+                break;
+            }
+        }
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        Ok((generated, prefill_ms, decode_ms, stop_reason))
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::too_many_lines,
+        reason = "CLI benchmark and batch evaluation loop for macOS Metal in one entrypoint"
+    )]
+    pub(super) fn run(args: &Args) -> Result<()> {
+        if !Mistral5Config::is_mistral5_dir(&args.model_dir) {
+            bail!(
+                "macOS Metal `siphon bench` currently supports Mistral 5 (`params.json` with `hybrid_layer_pattern`); {} is not a Mistral 5 checkpoint",
+                args.model_dir.display()
+            );
+        }
+
+        let cfg = Mistral5Config::load(&args.model_dir)?;
+        let tok = TekkenTokenizer::load(&args.model_dir)?;
+        let default_effort = if args.reasoning_effort == "none" {
+            None
+        } else {
+            Some(args.reasoning_effort.as_str())
+        };
+
+        // Determine capacity ahead of loading weights.
+        if let Some(batch_path) = &args.prompts_jsonl {
+            let file = File::open(batch_path)
+                .with_context(|| format!("opening {}", batch_path.display()))?;
+            let mut rows = Vec::new();
+            for line in BufReader::new(file).lines() {
+                let line = line?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                rows.push(
+                    serde_json::from_str::<BatchPromptRow>(trimmed).with_context(|| {
+                        format!("parsing JSONL row in {}", batch_path.display())
+                    })?,
+                );
+            }
+            let capacity = args.capacity.unwrap_or(8192).max(args.steps + 2048);
+            eprintln!("Model: {}", cfg.summary_line());
+            let mut model =
+                Mistral5MetalModel::load(&args.model_dir, capacity, DEFAULT_PREFILL_CHUNK)?;
+            eprintln!(
+                "Device: {} | Weights: {:.2} GiB | Batch: {} prompts | Capacity: {capacity}",
+                model.device_name(),
+                model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                rows.len(),
+            );
+
+            let mut out_writer: Option<BufWriter<File>> = match &args.json_out {
+                Some(p) => Some(BufWriter::new(
+                    File::create(p).with_context(|| format!("creating {}", p.display()))?,
+                )),
+                None => None,
+            };
+
+            for (idx, row) in rows.into_iter().enumerate() {
+                let eff = match row.reasoning_effort.as_deref() {
+                    Some("none") => None,
+                    Some(other) => Some(other),
+                    None => default_effort,
+                };
+                let prompt_ids = tok.encode_chat(
+                    row.system.as_deref().or(args.system.as_deref()),
+                    &row.prompt,
+                    eff,
+                );
+                let max_steps = row.max_tokens.unwrap_or(args.steps);
+                let (gen_ids, prefill_ms, decode_ms, stop_reason) = run_one(
+                    &mut model,
+                    &prompt_ids,
+                    max_steps,
+                    args.temp,
+                    args.top_p,
+                    args.min_p,
+                    args.seed.wrapping_add(idx as u64),
+                )?;
+                let decode_steps = gen_ids.len().saturating_sub(1);
+                let prefill_tok_s = if prefill_ms > 0.0 {
+                    prompt_ids.len() as f64 / (prefill_ms / 1000.0)
+                } else {
+                    0.0
+                };
+                let decode_tok_s = if decode_ms > 0.0 && decode_steps > 0 {
+                    decode_steps as f64 / (decode_ms / 1000.0)
+                } else {
+                    0.0
+                };
+                let text = tok.decode(&gen_ids, true);
+                eprintln!(
+                    "[{:03}] id={} prompt={} gen={} ({stop_reason}) prefill={prefill_ms:.1}ms ({prefill_tok_s:.1} tok/s) decode={decode_tok_s:.2} tok/s",
+                    idx + 1,
+                    row.id,
+                    prompt_ids.len(),
+                    gen_ids.len(),
+                );
+                let record = BatchOutputRow {
+                    id: row.id,
+                    prompt_tokens: prompt_ids.len(),
+                    generated_tokens: gen_ids.len(),
+                    prefill_ms,
+                    prefill_tok_s,
+                    decode_ms,
+                    decode_tok_s,
+                    stop_reason: stop_reason.to_owned(),
+                    text,
+                };
+                let line = serde_json::to_string(&record)?;
+                if let Some(w) = out_writer.as_mut() {
+                    writeln!(w, "{line}")?;
+                    w.flush()?;
+                } else {
+                    println!("{line}");
+                }
+            }
+            return Ok(());
+        }
+
+        let prompt_ids: Vec<u32> = if let Some(path) = &args.tokens_file {
+            parse_tokens_file(path)?
+        } else if let Some(raw) = &args.tokens {
+            raw.split(',')
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    p.parse::<u32>()
+                        .with_context(|| format!("parsing token {p:?}"))
+                })
+                .collect::<Result<_, _>>()?
+        } else {
+            let user_text = args
+                .prompt
+                .as_deref()
+                .unwrap_or("What is 2 + 2? Answer concisely.");
+            tok.encode_chat(args.system.as_deref(), user_text, default_effort)
+        };
+
+        let capacity = args
+            .capacity
+            .unwrap_or_else(|| (prompt_ids.len() + args.steps + 128).max(4096));
+        println!("Model: {}", cfg.summary_line());
+        let mut model = Mistral5MetalModel::load(&args.model_dir, capacity, DEFAULT_PREFILL_CHUNK)?;
+        println!(
+            "Device: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {capacity}",
+            model.device_name(),
+            model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            prompt_ids.len(),
+            args.steps,
+        );
+
+        let (gen_ids, prefill_ms, decode_ms, stop_reason) = run_one(
+            &mut model,
+            &prompt_ids,
+            args.steps,
+            args.temp,
+            args.top_p,
+            args.min_p,
+            args.seed,
+        )?;
+        let decode_steps = gen_ids.len().saturating_sub(1);
+        let prefill_tok_s = if prefill_ms > 0.0 {
+            prompt_ids.len() as f64 / (prefill_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let decode_tok_s = if decode_ms > 0.0 && decode_steps > 0 {
+            decode_steps as f64 / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let text = tok.decode(&gen_ids, true);
+
+        println!(
+            "Prefill: {} tokens in {prefill_ms:.2} ms ({prefill_tok_s:.1} tok/s)",
+            prompt_ids.len()
+        );
+        println!(
+            "Decode:  {decode_steps} tokens in {decode_ms:.2} ms ({decode_tok_s:.2} tok/s, stop={stop_reason})"
+        );
+        println!(
+            "Generated IDs ({}): {:?}",
+            gen_ids.len(),
+            &gen_ids[..gen_ids.len().min(32)]
+        );
+        println!("--- Output ---\n{text}\n--------------");
+
+        if let Some(path) = &args.json_out {
+            let summary = serde_json::json!({
+                "model": cfg.summary_line(),
+                "device": model.device_name(),
+                "prompt_tokens": prompt_ids.len(),
+                "generated_tokens": gen_ids.len(),
+                "prefill_ms": prefill_ms,
+                "prefill_tok_s": prefill_tok_s,
+                "decode_ms": decode_ms,
+                "decode_tok_s": decode_tok_s,
+                "stop_reason": stop_reason,
+                "generated_ids": gen_ids,
+                "text": text,
+            });
+            fs::write(path, serde_json::to_string_pretty(&summary)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        Ok(())
     }
 }
 

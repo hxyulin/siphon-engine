@@ -1,0 +1,2997 @@
+//! Native Apple Silicon Metal inference runtime for Mistral 5 (`NemoChonk`).
+//!
+//! Runs the full 40-block hybrid architecture (3-stream wide residuals, 32 Gated DeltaProduct
+//! linear-attention blocks, 8 DSA sparse MQA blocks with lightning indexers, 4 dense clamped
+//! squared-ReLU FFNs, and 28 shortcut latent OCP-MXFP4 512-expert MoE blocks) inside a single
+//! batched `MTLCommandBuffer` per forward step on unified memory.
+
+use std::{collections::HashMap, path::Path, time::Instant};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use half::{bf16, f16};
+use safetensors::Dtype;
+use siphon::{
+    Checkpoint, Mistral5Config, Mistral5FfnType, Mistral5MixerType, canonicalize_weight_name,
+};
+
+use super::device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
+
+const KERNEL_SOURCE: &str = include_str!("mistral5_kernels.metal");
+
+/// Default prefill chunk size (trades tiny scratch memory for high GEMM utilization).
+pub const DEFAULT_PREFILL_CHUNK: usize = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EmbedInitParams {
+    num_tokens: u32,
+    dim: u32,
+    num_streams: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WideOpsParams {
+    num_tokens: u32,
+    dim: u32,
+    num_streams: u32,
+    flags: u32,
+    eps: f32,
+    max_forget: f32,
+    write_logit: [f32; 4],
+    retention_logit: [f32; 4],
+    read1_logit: [f32; 4],
+    read2_logit: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NormParams {
+    num_tokens: u32,
+    dim: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LinearParams {
+    m: u32,
+    n: u32,
+    k: u32,
+    x_stride: u32,
+    y_stride: u32,
+    x_col_offset: u32,
+    y_col_offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GdpConvParams {
+    num_tokens: u32,
+    conv_dim: u32,
+    qkv_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GdpRecurrenceParams {
+    num_tokens: u32,
+    n_heads: u32,
+    qk_head_dim: u32,
+    v_head_dim: u32,
+    num_householder: u32,
+    qkv_stride: u32,
+    decay_beta_stride: u32,
+    q_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GdpGatedNormParams {
+    num_tokens: u32,
+    n_heads: u32,
+    head_v_dim: u32,
+    gate_stride: u32,
+    gate_offset: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DsaCacheAppendParams {
+    num_tokens: u32,
+    start_pos: u32,
+    head_dim: u32,
+    qkv_stride: u32,
+    k_offset: u32,
+    v_offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DsaIdxAppendParams {
+    num_tokens: u32,
+    start_pos: u32,
+    idx_dim: u32,
+    kw_stride: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DsaIndexerScoreParams {
+    num_tokens: u32,
+    start_pos: u32,
+    idx_heads: u32,
+    idx_dim: u32,
+    kw_stride: u32,
+    score_stride: u32,
+    weights_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DsaTopkParams {
+    num_tokens: u32,
+    start_pos: u32,
+    topk: u32,
+    score_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DsaAttnParams {
+    num_tokens: u32,
+    start_pos: u32,
+    n_heads: u32,
+    head_dim: u32,
+    qkv_stride: u32,
+    topk: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ClampedRelu2Params {
+    num_elements: u32,
+    clamp_scale: f32,
+    inv_clamp_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RouterTopkParams {
+    num_tokens: u32,
+    num_experts: u32,
+    topk: u32,
+    bias_on_logits: u32,
+    routed_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeMxfp4W1Params {
+    num_tokens: u32,
+    topk: u32,
+    latent_dim: u32,
+    hidden_dim: u32,
+    clamp_scale: f32,
+    inv_clamp_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeMxfp4W2Params {
+    num_tokens: u32,
+    topk: u32,
+    latent_dim: u32,
+    hidden_dim: u32,
+}
+
+/// Compiled MSL 3.1 compute pipelines for Mistral 5.
+struct Mistral5Pipelines {
+    _library: MetalLibrary,
+    embed_wide_init: MetalPipeline,
+    wide_residual_op: MetalPipeline,
+    rmsnorm_bf16: MetalPipeline,
+    layernorm_bf16: MetalPipeline,
+    gemv_bf16: MetalPipeline,
+    gemv_bf16_f32: MetalPipeline,
+    gemm_bf16: MetalPipeline,
+    gdp_conv1d_silu: MetalPipeline,
+    gdp_delta_h3: MetalPipeline,
+    gdp_mamba2_norm: MetalPipeline,
+    dsa_kv_append: MetalPipeline,
+    dsa_idx_k_norm_append: MetalPipeline,
+    dsa_indexer_scores: MetalPipeline,
+    dsa_indexer_topk: MetalPipeline,
+    dsa_mqa_attention: MetalPipeline,
+    clamped_relu2_inplace: MetalPipeline,
+    moe_sigmoid_bias_topk: MetalPipeline,
+    moe_mxfp4_w1_act: MetalPipeline,
+    moe_mxfp4_w2_combine: MetalPipeline,
+}
+
+impl Mistral5Pipelines {
+    fn compile(dev: &MetalDevice) -> Result<Self> {
+        let lib = dev.compile_source(KERNEL_SOURCE)?;
+        Ok(Self {
+            embed_wide_init: dev.create_pipeline(&lib, "ml5_embed_wide_init")?,
+            wide_residual_op: dev.create_pipeline(&lib, "ml5_wide_residual_op")?,
+            rmsnorm_bf16: dev.create_pipeline(&lib, "ml5_rmsnorm_bf16")?,
+            layernorm_bf16: dev.create_pipeline(&lib, "ml5_layernorm_bf16")?,
+            gemv_bf16: dev.create_pipeline(&lib, "ml5_gemv_bf16")?,
+            gemv_bf16_f32: dev.create_pipeline(&lib, "ml5_gemv_bf16_f32")?,
+            gemm_bf16: dev.create_pipeline(&lib, "ml5_gemm_bf16")?,
+            gdp_conv1d_silu: dev.create_pipeline(&lib, "ml5_gdp_conv1d_silu")?,
+            gdp_delta_h3: dev.create_pipeline(&lib, "ml5_gdp_delta_householder3")?,
+            gdp_mamba2_norm: dev.create_pipeline(&lib, "ml5_gdp_mamba2_gated_rmsnorm")?,
+            dsa_kv_append: dev.create_pipeline(&lib, "ml5_dsa_kv_append")?,
+            dsa_idx_k_norm_append: dev.create_pipeline(&lib, "ml5_dsa_idx_k_norm_append")?,
+            dsa_indexer_scores: dev.create_pipeline(&lib, "ml5_dsa_indexer_scores")?,
+            dsa_indexer_topk: dev.create_pipeline(&lib, "ml5_dsa_indexer_topk")?,
+            dsa_mqa_attention: dev.create_pipeline(&lib, "ml5_dsa_mqa_attention")?,
+            clamped_relu2_inplace: dev.create_pipeline(&lib, "ml5_clamped_relu2_inplace")?,
+            moe_sigmoid_bias_topk: dev.create_pipeline(&lib, "ml5_moe_sigmoid_bias_topk")?,
+            moe_mxfp4_w1_act: dev.create_pipeline(&lib, "ml5_moe_mxfp4_w1_act")?,
+            moe_mxfp4_w2_combine: dev.create_pipeline(&lib, "ml5_moe_mxfp4_w2_combine")?,
+            _library: lib,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WideConnLogits {
+    read: [f32; 4],
+    write: [f32; 4],
+    retention: [f32; 4],
+}
+
+struct GdpWeights {
+    /// Stacked `[wq; wk; wv; wo_gate]`: `[18432, dim]` BF16.
+    wqkv_gate: MetalBuffer,
+    /// Stacked `[w_decay; w_beta]`: `[96, dim]` BF16.
+    w_decay_beta: MetalBuffer,
+    /// Stacked `[q_conv1d; k_conv1d; v_conv1d]`: `[16896, 4]` BF16.
+    conv_w: MetalBuffer,
+    /// `[24]` F32.
+    a_log: MetalBuffer,
+    /// `[24]` F32.
+    dt_bias: MetalBuffer,
+    /// `[1536]` BF16.
+    o_norm_w: MetalBuffer,
+    /// `[dim, 1536]` BF16.
+    o_proj: MetalBuffer,
+}
+
+struct DsaIndexerWeights {
+    q_input_norm_w: MetalBuffer,
+    q_input_norm_b: MetalBuffer,
+    wq_b: MetalBuffer,
+    /// Stacked `[wk; weights_proj]`: `[132, dim]` BF16.
+    wk_weights_proj: MetalBuffer,
+    k_norm_w: MetalBuffer,
+    k_norm_b: MetalBuffer,
+}
+
+struct DsaWeights {
+    /// Stacked `[wq; wk; wv]`: `[4608, dim]` BF16.
+    wqkv: MetalBuffer,
+    /// `[dim, 4096]` BF16.
+    o_proj: MetalBuffer,
+    indexer: Option<DsaIndexerWeights>,
+}
+
+enum MixerWeights {
+    Gdp(GdpWeights),
+    Dsa(DsaWeights),
+}
+
+struct DenseFfnWeights {
+    w1: MetalBuffer,
+    w2: MetalBuffer,
+}
+
+struct MoeFfnWeights {
+    shortcut_read: [f32; 4],
+    shortcut_norm_w: MetalBuffer,
+    gate: MetalBuffer,
+    router_biases: MetalBuffer,
+    down_proj: MetalBuffer,
+    latent_norm_w: MetalBuffer,
+    up_proj: MetalBuffer,
+    shared_w1: MetalBuffer,
+    shared_w2: MetalBuffer,
+    /// Contiguous `[num_experts, expert_hidden_dim, latent_dim / 2]` U8.
+    w1_q: MetalBuffer,
+    /// Contiguous `[num_experts, expert_hidden_dim, latent_dim / 32]` U8 E8M0.
+    w1_s: MetalBuffer,
+    /// Contiguous `[num_experts, latent_dim, expert_hidden_dim / 2]` U8.
+    w2_q: MetalBuffer,
+    /// Contiguous `[num_experts, latent_dim, expert_hidden_dim / 32]` U8 E8M0.
+    w2_s: MetalBuffer,
+}
+
+enum FfnWeights {
+    None,
+    Dense {
+        conn: WideConnLogits,
+        norm_w: MetalBuffer,
+        dense: DenseFfnWeights,
+    },
+    Moe {
+        conn: WideConnLogits,
+        norm_w: MetalBuffer,
+        moe: MoeFfnWeights,
+    },
+}
+
+struct BlockWeights {
+    attn_conn: WideConnLogits,
+    attn_norm_w: MetalBuffer,
+    mixer: MixerWeights,
+    ffn: FfnWeights,
+}
+
+/// Complete Mistral 5 (`NemoChonk`) weights resident in Apple Silicon Metal unified memory.
+pub struct Mistral5MetalWeights {
+    embed_tokens: MetalBuffer,
+    final_read_logit: [f32; 4],
+    final_norm_w: MetalBuffer,
+    lm_head: MetalBuffer,
+    blocks: Vec<BlockWeights>,
+    total_bytes: usize,
+}
+
+impl Mistral5MetalWeights {
+    /// Total bytes allocated across all Metal weight buffers.
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Loads all text-decoder weights of a Mistral 5 checkpoint directory into Metal shared memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if required checkpoint tensors are missing or Metal allocation fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads all block weight variants in one sequential pass over the checkpoint"
+    )]
+    pub fn load(
+        dev: &MetalDevice,
+        model_dir: impl AsRef<Path>,
+        cfg: &Mistral5Config,
+    ) -> Result<Self> {
+        let t0 = Instant::now();
+        let ckpt = Checkpoint::open(model_dir.as_ref())?;
+        let specs = cfg.block_specs()?;
+        let sublayer_blocks = cfg.sublayer_blocks()?;
+
+        let mut by_canon: HashMap<String, String> = HashMap::new();
+        for (raw_name, _) in ckpt.tensors() {
+            if let Some(canon) = canonicalize_weight_name(raw_name, &sublayer_blocks) {
+                by_canon.insert(canon, raw_name.to_owned());
+            }
+        }
+
+        let mut total_bytes = 0usize;
+        let mut track = |buf: MetalBuffer| -> MetalBuffer {
+            total_bytes += buf.len();
+            buf
+        };
+
+        let embed_tokens = track(load_bf16_buf(dev, &ckpt, &by_canon, "embed_tokens.weight")?);
+        let final_read_logit = load_logit4(&ckpt, &by_canon, "wide_residual_readout.read_logit")?;
+        let final_norm_w = track(load_bf16_buf(dev, &ckpt, &by_canon, "norm.weight")?);
+        let lm_head = track(load_bf16_buf(dev, &ckpt, &by_canon, "lm_head.weight")?);
+
+        let moe_cfg = cfg.moe.as_ref();
+        let mut blocks = Vec::with_capacity(specs.len());
+
+        for spec in &specs {
+            let b = spec.block_idx;
+            let attn_conn = WideConnLogits {
+                read: load_logit4(
+                    &ckpt,
+                    &by_canon,
+                    &format!("blocks.{b}.attention_wide_residual.read_logit"),
+                )?,
+                write: load_logit4(
+                    &ckpt,
+                    &by_canon,
+                    &format!("blocks.{b}.attention_wide_residual.write_logit"),
+                )?,
+                retention: load_logit4(
+                    &ckpt,
+                    &by_canon,
+                    &format!("blocks.{b}.attention_wide_residual.retention_logit"),
+                )?,
+            };
+            let attn_norm_w = track(load_bf16_buf(
+                dev,
+                &ckpt,
+                &by_canon,
+                &format!("blocks.{b}.input_layernorm.weight"),
+            )?);
+
+            let mixer = match spec.mixer {
+                Mistral5MixerType::LinearAttention => {
+                    let wqkv_gate = track(load_concat_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &[
+                            &format!("blocks.{b}.self_attn.wq.weight"),
+                            &format!("blocks.{b}.self_attn.wk.weight"),
+                            &format!("blocks.{b}.self_attn.wv.weight"),
+                            &format!("blocks.{b}.self_attn.wo_gate.weight"),
+                        ],
+                    )?);
+                    let w_decay_beta = track(load_concat_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &[
+                            &format!("blocks.{b}.self_attn.w_decay.weight"),
+                            &format!("blocks.{b}.self_attn.w_beta.weight"),
+                        ],
+                    )?);
+                    let conv_w = track(load_concat_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &[
+                            &format!("blocks.{b}.self_attn.q_conv1d.weight"),
+                            &format!("blocks.{b}.self_attn.k_conv1d.weight"),
+                            &format!("blocks.{b}.self_attn.v_conv1d.weight"),
+                        ],
+                    )?);
+                    let a_log = track(load_f32_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.self_attn.A_log"),
+                    )?);
+                    let dt_bias = track(load_f32_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.self_attn.dt_bias"),
+                    )?);
+                    let o_norm_w = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.self_attn.o_norm.weight"),
+                    )?);
+                    let o_proj = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.self_attn.o_proj.weight"),
+                    )?);
+                    MixerWeights::Gdp(GdpWeights {
+                        wqkv_gate,
+                        w_decay_beta,
+                        conv_w,
+                        a_log,
+                        dt_bias,
+                        o_norm_w,
+                        o_proj,
+                    })
+                }
+                Mistral5MixerType::FullAttention => {
+                    let wqkv = track(load_concat_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &[
+                            &format!("blocks.{b}.self_attn.wq.weight"),
+                            &format!("blocks.{b}.self_attn.wk.weight"),
+                            &format!("blocks.{b}.self_attn.wv.weight"),
+                        ],
+                    )?);
+                    let o_proj = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.self_attn.o_proj.weight"),
+                    )?);
+                    let indexer = if spec.has_indexer {
+                        Some(DsaIndexerWeights {
+                            q_input_norm_w: track(load_bf16_buf(
+                                dev,
+                                &ckpt,
+                                &by_canon,
+                                &format!("blocks.{b}.self_attn.indexer.q_input_norm.weight"),
+                            )?),
+                            q_input_norm_b: track(load_bf16_buf(
+                                dev,
+                                &ckpt,
+                                &by_canon,
+                                &format!("blocks.{b}.self_attn.indexer.q_input_norm.bias"),
+                            )?),
+                            wq_b: track(load_bf16_buf(
+                                dev,
+                                &ckpt,
+                                &by_canon,
+                                &format!("blocks.{b}.self_attn.indexer.wq_b.weight"),
+                            )?),
+                            wk_weights_proj: track(load_concat_bf16_buf(
+                                dev,
+                                &ckpt,
+                                &by_canon,
+                                &[
+                                    &format!("blocks.{b}.self_attn.indexer.wk.weight"),
+                                    &format!("blocks.{b}.self_attn.indexer.weights_proj.weight"),
+                                ],
+                            )?),
+                            k_norm_w: track(load_bf16_buf(
+                                dev,
+                                &ckpt,
+                                &by_canon,
+                                &format!("blocks.{b}.self_attn.indexer.k_norm.weight"),
+                            )?),
+                            k_norm_b: track(load_bf16_buf(
+                                dev,
+                                &ckpt,
+                                &by_canon,
+                                &format!("blocks.{b}.self_attn.indexer.k_norm.bias"),
+                            )?),
+                        })
+                    } else {
+                        None
+                    };
+                    MixerWeights::Dsa(DsaWeights {
+                        wqkv,
+                        o_proj,
+                        indexer,
+                    })
+                }
+            };
+
+            let ffn = match spec.ffn {
+                Mistral5FfnType::None => FfnWeights::None,
+                Mistral5FfnType::Dense => {
+                    let conn = WideConnLogits {
+                        read: load_logit4(
+                            &ckpt,
+                            &by_canon,
+                            &format!("blocks.{b}.ffn_wide_residual.read_logit"),
+                        )?,
+                        write: load_logit4(
+                            &ckpt,
+                            &by_canon,
+                            &format!("blocks.{b}.ffn_wide_residual.write_logit"),
+                        )?,
+                        retention: load_logit4(
+                            &ckpt,
+                            &by_canon,
+                            &format!("blocks.{b}.ffn_wide_residual.retention_logit"),
+                        )?,
+                    };
+                    let norm_w = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.post_attention_layernorm.weight"),
+                    )?);
+                    let w1 = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.mlp.w1.weight"),
+                    )?);
+                    let w2 = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.mlp.w2.weight"),
+                    )?);
+                    FfnWeights::Dense {
+                        conn,
+                        norm_w,
+                        dense: DenseFfnWeights { w1, w2 },
+                    }
+                }
+                Mistral5FfnType::Moe => {
+                    let mc = moe_cfg.context("MoE block requires `moe` config in params.json")?;
+                    let conn = WideConnLogits {
+                        read: load_logit4(
+                            &ckpt,
+                            &by_canon,
+                            &format!("blocks.{b}.ffn_wide_residual.read_logit"),
+                        )?,
+                        write: load_logit4(
+                            &ckpt,
+                            &by_canon,
+                            &format!("blocks.{b}.ffn_wide_residual.write_logit"),
+                        )?,
+                        retention: load_logit4(
+                            &ckpt,
+                            &by_canon,
+                            &format!("blocks.{b}.ffn_wide_residual.retention_logit"),
+                        )?,
+                    };
+                    let norm_w = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.post_attention_layernorm.weight"),
+                    )?);
+                    let shortcut_read = load_logit4(
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.mlp.shortcut_wide_residual.read_logit"),
+                    )?;
+                    let shortcut_norm_w = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.mlp.shortcut_norm.weight"),
+                    )?);
+                    let gate = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.mlp.gate.weight"),
+                    )?);
+                    let router_biases = track(load_f32_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.mlp.router_biases"),
+                    )?);
+                    let down_proj = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.mlp.routed_expert_down_proj.weight"),
+                    )?);
+                    let latent_norm_w = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.mlp.routed_expert_norm.weight"),
+                    )?);
+                    let up_proj = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.mlp.routed_expert_up_proj.weight"),
+                    )?);
+                    let shared_w1 = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.mlp.shared_experts.w1.weight"),
+                    )?);
+                    let shared_w2 = track(load_bf16_buf(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        &format!("blocks.{b}.mlp.shared_experts.w2.weight"),
+                    )?);
+
+                    // Stack all 512 routed MXFP4 experts into 4 contiguous Metal slabs.
+                    let (w1_q, w1_s, w2_q, w2_s) =
+                        load_stacked_mxfp4_experts(dev, &ckpt, &by_canon, b, mc)?;
+                    let w1_q = track(w1_q);
+                    let w1_s = track(w1_s);
+                    let w2_q = track(w2_q);
+                    let w2_s = track(w2_s);
+
+                    FfnWeights::Moe {
+                        conn,
+                        norm_w,
+                        moe: MoeFfnWeights {
+                            shortcut_read,
+                            shortcut_norm_w,
+                            gate,
+                            router_biases,
+                            down_proj,
+                            latent_norm_w,
+                            up_proj,
+                            shared_w1,
+                            shared_w2,
+                            w1_q,
+                            w1_s,
+                            w2_q,
+                            w2_s,
+                        },
+                    }
+                }
+            };
+
+            blocks.push(BlockWeights {
+                attn_conn,
+                attn_norm_w,
+                mixer,
+                ffn,
+            });
+        }
+
+        // Explicitly drop mmap handles so OS page cache can reclaim source pages cleanly.
+        drop(ckpt);
+        #[expect(clippy::cast_precision_loss, reason = "display GiB")]
+        let gib = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        eprintln!(
+            "[mistral5-metal] loaded {} blocks ({gib:.2} GiB) in {:.2}s",
+            blocks.len(),
+            t0.elapsed().as_secs_f64()
+        );
+
+        Ok(Self {
+            embed_tokens,
+            final_read_logit,
+            final_norm_w,
+            lm_head,
+            blocks,
+            total_bytes,
+        })
+    }
+}
+
+fn lookup_tensor<'a>(
+    ckpt: &'a Checkpoint,
+    by_canon: &HashMap<String, String>,
+    canon: &str,
+) -> Result<&'a siphon::TensorEntry> {
+    let raw = by_canon
+        .get(canon)
+        .with_context(|| format!("missing Mistral 5 tensor `{canon}`"))?;
+    ckpt.get(raw)
+        .with_context(|| format!("checkpoint missing raw tensor `{raw}` (for `{canon}`)"))
+}
+
+fn load_bf16_buf(
+    dev: &MetalDevice,
+    ckpt: &Checkpoint,
+    by_canon: &HashMap<String, String>,
+    canon: &str,
+) -> Result<MetalBuffer> {
+    let entry = lookup_tensor(ckpt, by_canon, canon)?;
+    ensure!(
+        entry.dtype == Dtype::BF16,
+        "expected BF16 for `{canon}`, got {:?}",
+        entry.dtype
+    );
+    dev.buffer_from_bytes(ckpt.bytes(entry))
+}
+
+fn load_concat_bf16_buf(
+    dev: &MetalDevice,
+    ckpt: &Checkpoint,
+    by_canon: &HashMap<String, String>,
+    canons: &[&str],
+) -> Result<MetalBuffer> {
+    let mut total = 0usize;
+    let mut slices = Vec::with_capacity(canons.len());
+    for &c in canons {
+        let entry = lookup_tensor(ckpt, by_canon, c)?;
+        ensure!(
+            entry.dtype == Dtype::BF16,
+            "expected BF16 for `{c}`, got {:?}",
+            entry.dtype
+        );
+        let bytes = ckpt.bytes(entry);
+        total += bytes.len();
+        slices.push(bytes);
+    }
+    let mut buf = dev.alloc_buffer(total)?;
+    let dst = buf.as_bytes_mut();
+    let mut off = 0usize;
+    for s in slices {
+        dst[off..off + s.len()].copy_from_slice(s);
+        off += s.len();
+    }
+    Ok(buf)
+}
+
+fn decode_vec_f32(ckpt: &Checkpoint, entry: &siphon::TensorEntry, name: &str) -> Result<Vec<f32>> {
+    let bytes = ckpt.bytes(entry);
+    match entry.dtype {
+        Dtype::F32 => Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect()),
+        Dtype::BF16 => Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16::from_le_bytes(c).to_f32())
+            .collect()),
+        Dtype::F16 => Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f16::from_le_bytes(c).to_f32())
+            .collect()),
+        other => bail!("unsupported dtype {other:?} for f32 vector `{name}`"),
+    }
+}
+
+fn load_f32_buf(
+    dev: &MetalDevice,
+    ckpt: &Checkpoint,
+    by_canon: &HashMap<String, String>,
+    canon: &str,
+) -> Result<MetalBuffer> {
+    let entry = lookup_tensor(ckpt, by_canon, canon)?;
+    let vals = decode_vec_f32(ckpt, entry, canon)?;
+    dev.buffer_from_f32(&vals)
+}
+
+fn load_logit4(
+    ckpt: &Checkpoint,
+    by_canon: &HashMap<String, String>,
+    canon: &str,
+) -> Result<[f32; 4]> {
+    let entry = lookup_tensor(ckpt, by_canon, canon)?;
+    let vals = decode_vec_f32(ckpt, entry, canon)?;
+    ensure!(
+        vals.len() <= 4,
+        "wide residual logit `{canon}` has {} > 4 streams",
+        vals.len()
+    );
+    let mut out = [0.0f32; 4];
+    out[..vals.len()].copy_from_slice(&vals);
+    Ok(out)
+}
+
+#[expect(
+    clippy::similar_names,
+    reason = "w1/w2 quantized payload and E8M0 scale slabs follow checkpoint tensor names"
+)]
+fn load_stacked_mxfp4_experts(
+    dev: &MetalDevice,
+    ckpt: &Checkpoint,
+    by_canon: &HashMap<String, String>,
+    block_idx: usize,
+    mc: &siphon::Mistral5MoeConfig,
+) -> Result<(MetalBuffer, MetalBuffer, MetalBuffer, MetalBuffer)> {
+    let n_exp = mc.num_experts;
+    let w1_q_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 2);
+    let w1_s_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 32);
+    let w2_q_row = mc.expert_latent_dim * (mc.expert_hidden_dim / 2);
+    let w2_s_row = mc.expert_latent_dim * (mc.expert_hidden_dim / 32);
+
+    let mut w1_q = dev.alloc_buffer(n_exp * w1_q_row)?;
+    let mut w1_s = dev.alloc_buffer(n_exp * w1_s_row)?;
+    let mut w2_q = dev.alloc_buffer(n_exp * w2_q_row)?;
+    let mut w2_s = dev.alloc_buffer(n_exp * w2_s_row)?;
+
+    let d_w1_q = w1_q.as_bytes_mut();
+    let d_w1_s = w1_s.as_bytes_mut();
+    let d_w2_q = w2_q.as_bytes_mut();
+    let d_w2_s = w2_s.as_bytes_mut();
+
+    for e in 0..n_exp {
+        let e_w1q = lookup_tensor(
+            ckpt,
+            by_canon,
+            &format!("blocks.{block_idx}.mlp.experts.{e}.w1.weight"),
+        )?;
+        let e_w1s = lookup_tensor(
+            ckpt,
+            by_canon,
+            &format!("blocks.{block_idx}.mlp.experts.{e}.w1.weight_scale"),
+        )?;
+        let e_w2q = lookup_tensor(
+            ckpt,
+            by_canon,
+            &format!("blocks.{block_idx}.mlp.experts.{e}.w2.weight"),
+        )?;
+        let e_w2s = lookup_tensor(
+            ckpt,
+            by_canon,
+            &format!("blocks.{block_idx}.mlp.experts.{e}.w2.weight_scale"),
+        )?;
+        ensure!(
+            e_w1q.byte_len() == w1_q_row,
+            "block {block_idx} expert {e} w1.weight size mismatch"
+        );
+        ensure!(
+            e_w1s.byte_len() == w1_s_row,
+            "block {block_idx} expert {e} w1.scale size mismatch"
+        );
+        ensure!(
+            e_w2q.byte_len() == w2_q_row,
+            "block {block_idx} expert {e} w2.weight size mismatch"
+        );
+        ensure!(
+            e_w2s.byte_len() == w2_s_row,
+            "block {block_idx} expert {e} w2.scale size mismatch"
+        );
+
+        d_w1_q[e * w1_q_row..(e + 1) * w1_q_row].copy_from_slice(ckpt.bytes(e_w1q));
+        d_w1_s[e * w1_s_row..(e + 1) * w1_s_row].copy_from_slice(ckpt.bytes(e_w1s));
+        d_w2_q[e * w2_q_row..(e + 1) * w2_q_row].copy_from_slice(ckpt.bytes(e_w2q));
+        d_w2_s[e * w2_s_row..(e + 1) * w2_s_row].copy_from_slice(ckpt.bytes(e_w2s));
+    }
+
+    Ok((w1_q, w1_s, w2_q, w2_s))
+}
+
+struct GdpState {
+    /// `[16896, 3]` F32 causal conv state.
+    conv_state: MetalBuffer,
+    /// `[24, 64, 128]` F32 recurrent state.
+    ssm_state: MetalBuffer,
+}
+
+#[expect(
+    clippy::struct_field_names,
+    reason = "explicit k/v/idx_k cache names distinguish attention vs indexer KV caches"
+)]
+struct DsaState {
+    /// `[capacity, head_dim]` BF16.
+    k_cache: MetalBuffer,
+    /// `[capacity, head_dim]` BF16.
+    v_cache: MetalBuffer,
+    /// `[capacity, idx_dim]` BF16.
+    idx_k_cache: Option<MetalBuffer>,
+}
+
+struct ScratchBuffers {
+    token_ids: MetalBuffer,
+    streams: MetalBuffer,
+    normed1: MetalBuffer,
+    normed2: MetalBuffer,
+    qkv_buf: MetalBuffer,
+    decay_beta: MetalBuffer,
+    mixer_tmp: MetalBuffer,
+    mixer_out: MetalBuffer,
+    idx_q_norm: MetalBuffer,
+    idx_q: MetalBuffer,
+    idx_kw: MetalBuffer,
+    idx_scores: MetalBuffer,
+    topk_indices: MetalBuffer,
+    ffn_hidden: MetalBuffer,
+    ffn_out: MetalBuffer,
+    router_logits: MetalBuffer,
+    moe_topk_ids: MetalBuffer,
+    moe_topk_weights: MetalBuffer,
+    moe_latent_in: MetalBuffer,
+    moe_expert_hidden: MetalBuffer,
+    moe_latent_out: MetalBuffer,
+    moe_routed_out: MetalBuffer,
+    logits: MetalBuffer,
+}
+
+/// Stateful Apple Silicon Metal inference engine for Mistral 5 (`NemoChonk`).
+pub struct Mistral5MetalModel {
+    dev: MetalDevice,
+    pipelines: Mistral5Pipelines,
+    config: Mistral5Config,
+    weights: Mistral5MetalWeights,
+    gdp_states: Vec<Option<GdpState>>,
+    dsa_states: Vec<Option<DsaState>>,
+    scratch: ScratchBuffers,
+    capacity: usize,
+    max_chunk: usize,
+    pos: usize,
+}
+
+impl Mistral5MetalModel {
+    /// Loads a Mistral 5 checkpoint directory onto the system default Apple Silicon Metal GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if config loading, shader compilation, or weight/cache allocation fails.
+    pub fn load(model_dir: impl AsRef<Path>, capacity: usize, max_chunk: usize) -> Result<Self> {
+        let dev = MetalDevice::system_default()?;
+        let config = Mistral5Config::load(model_dir.as_ref())?;
+        let pipelines = Mistral5Pipelines::compile(&dev)?;
+        let weights = Mistral5MetalWeights::load(&dev, model_dir.as_ref(), &config)?;
+        Self::from_parts(dev, pipelines, config, weights, capacity, max_chunk)
+    }
+
+    fn from_parts(
+        dev: MetalDevice,
+        pipelines: Mistral5Pipelines,
+        config: Mistral5Config,
+        weights: Mistral5MetalWeights,
+        capacity: usize,
+        max_chunk: usize,
+    ) -> Result<Self> {
+        let max_chunk = max_chunk.max(1);
+        let capacity = capacity.max(max_chunk);
+        let dim = config.dim;
+        let num_streams = config.num_residual_streams();
+
+        let gdp_cfg = config.gdp.as_ref();
+        let dsa_cfg = config.dsa.as_ref();
+        let moe_cfg = config.moe.as_ref();
+
+        let gdp_conv_dim = gdp_cfg.map_or(0, |g| {
+            g.n_qk_heads * g.qk_head_dim
+                + g.n_qk_heads * g.num_householder * g.qk_head_dim
+                + g.n_v_heads * g.num_householder * g.v_head_dim
+        });
+        let gdp_out_dim = gdp_cfg.map_or(0, |g| g.n_v_heads * g.v_head_dim);
+        let gdp_qkv_stride = gdp_conv_dim + gdp_out_dim;
+        let gdp_db_stride = gdp_cfg.map_or(0, |g| g.n_v_heads * (1 + g.num_householder));
+
+        let dsa_qkv_stride = (config.n_heads + 2 * config.n_kv_heads) * config.head_dim;
+        let dsa_out_dim = config.n_heads * config.head_dim;
+        let idx_heads = dsa_cfg.map_or(4, |d| d.n_heads);
+        let idx_dim = dsa_cfg.map_or(128, |d| d.head_dim);
+        let topk_dsa = dsa_cfg.map_or(2048, |d| d.topk);
+
+        let num_experts = moe_cfg.map_or(1, |m| m.num_experts);
+        let moe_topk = moe_cfg.map_or(1, |m| m.num_experts_per_tok);
+        let moe_latent = moe_cfg.map_or(dim, |m| m.expert_latent_dim);
+        let moe_hidden = moe_cfg.map_or(config.hidden_dim, |m| m.expert_hidden_dim);
+        let max_ffn_hidden = config.hidden_dim.max(moe_hidden);
+
+        let mut gdp_states = Vec::with_capacity(weights.blocks.len());
+        let mut dsa_states = Vec::with_capacity(weights.blocks.len());
+        for blk in &weights.blocks {
+            match &blk.mixer {
+                MixerWeights::Gdp(_) => {
+                    let g = gdp_cfg.context("GDP layer missing `gdp` config")?;
+                    let conv_state =
+                        dev.alloc_buffer(gdp_conv_dim * (g.conv_kernel_size - 1) * 4)?;
+                    let ssm_state =
+                        dev.alloc_buffer(g.n_v_heads * g.v_head_dim * g.qk_head_dim * 4)?;
+                    gdp_states.push(Some(GdpState {
+                        conv_state,
+                        ssm_state,
+                    }));
+                    dsa_states.push(None);
+                }
+                MixerWeights::Dsa(dsa_w) => {
+                    let k_cache = dev.alloc_buffer(capacity * config.head_dim * 2)?;
+                    let v_cache = dev.alloc_buffer(capacity * config.head_dim * 2)?;
+                    let idx_k_cache = if dsa_w.indexer.is_some() {
+                        Some(dev.alloc_buffer(capacity * idx_dim * 2)?)
+                    } else {
+                        None
+                    };
+                    gdp_states.push(None);
+                    dsa_states.push(Some(DsaState {
+                        k_cache,
+                        v_cache,
+                        idx_k_cache,
+                    }));
+                }
+            }
+        }
+
+        let max_qkv_stride = gdp_qkv_stride.max(dsa_qkv_stride).max(dim);
+        let max_mixer_tmp = gdp_out_dim.max(dsa_out_dim).max(dim);
+
+        let scratch = ScratchBuffers {
+            token_ids: dev.alloc_buffer(max_chunk * 4)?,
+            streams: dev.alloc_buffer(max_chunk * num_streams * dim * 4)?,
+            normed1: dev.alloc_buffer(max_chunk * dim * 2)?,
+            normed2: dev.alloc_buffer(max_chunk * dim * 2)?,
+            qkv_buf: dev.alloc_buffer(max_chunk * max_qkv_stride * 2)?,
+            decay_beta: dev.alloc_buffer(max_chunk * gdp_db_stride.max(1) * 2)?,
+            mixer_tmp: dev.alloc_buffer(max_chunk * max_mixer_tmp * 2)?,
+            mixer_out: dev.alloc_buffer(max_chunk * dim * 2)?,
+            idx_q_norm: dev.alloc_buffer(max_chunk * dim * 2)?,
+            idx_q: dev.alloc_buffer(max_chunk * idx_heads * idx_dim * 2)?,
+            idx_kw: dev.alloc_buffer(max_chunk * (idx_dim + idx_heads) * 2)?,
+            idx_scores: dev.alloc_buffer(max_chunk * capacity * 4)?,
+            topk_indices: dev.alloc_buffer(max_chunk * topk_dsa * 4)?,
+            ffn_hidden: dev.alloc_buffer(max_chunk * max_ffn_hidden * 2)?,
+            ffn_out: dev.alloc_buffer(max_chunk * dim * 2)?,
+            router_logits: dev.alloc_buffer(max_chunk * num_experts * 4)?,
+            moe_topk_ids: dev.alloc_buffer(max_chunk * moe_topk * 4)?,
+            moe_topk_weights: dev.alloc_buffer(max_chunk * moe_topk * 4)?,
+            moe_latent_in: dev.alloc_buffer(max_chunk * moe_latent * 2)?,
+            moe_expert_hidden: dev.alloc_buffer(max_chunk * moe_topk * moe_hidden * 2)?,
+            moe_latent_out: dev.alloc_buffer(max_chunk * moe_latent * 2)?,
+            moe_routed_out: dev.alloc_buffer(max_chunk * dim * 2)?,
+            logits: dev.alloc_buffer(config.vocab_size * 4)?,
+        };
+
+        Ok(Self {
+            dev,
+            pipelines,
+            config,
+            weights,
+            gdp_states,
+            dsa_states,
+            scratch,
+            capacity,
+            max_chunk,
+            pos: 0,
+        })
+    }
+
+    /// Reference to the loaded Mistral 5 config.
+    #[must_use]
+    pub const fn config(&self) -> &Mistral5Config {
+        &self.config
+    }
+
+    /// Marketing name of the Apple Silicon Metal GPU.
+    #[must_use]
+    pub fn device_name(&self) -> String {
+        self.dev.name()
+    }
+
+    /// Total resident weight bytes in Metal memory.
+    #[must_use]
+    pub const fn weight_bytes(&self) -> usize {
+        self.weights.total_bytes()
+    }
+
+    /// Current sequence position (number of tokens ingested).
+    #[must_use]
+    pub const fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Resets sequence position and zeroes all GDP recurrent/conv states.
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        for st in self.gdp_states.iter_mut().flatten() {
+            st.conv_state.zero();
+            st.ssm_state.zero();
+        }
+    }
+
+    /// Prefills a prompt token sequence and returns the final token's F32 logits (`[vocab_size]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `prompt` is empty, exceeds KV capacity, or GPU execution fails.
+    pub fn prefill(&mut self, prompt: &[u32]) -> Result<&[f32]> {
+        ensure!(!prompt.is_empty(), "prompt must not be empty");
+        ensure!(
+            self.pos + prompt.len() <= self.capacity,
+            "prompt length {} + pos {} exceeds capacity {}",
+            prompt.len(),
+            self.pos,
+            self.capacity
+        );
+        let chunks: Vec<&[u32]> = prompt.chunks(self.max_chunk).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let is_last = i + 1 == chunks.len();
+            self.forward_chunk(chunk, is_last)?;
+        }
+        Ok(self.scratch.logits.as_f32())
+    }
+
+    /// Runs a single decode step for `token_id` in one batched Metal command buffer and returns
+    /// the F32 logits (`[vocab_size]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if KV capacity is exceeded or GPU execution fails.
+    pub fn step(&mut self, token_id: u32) -> Result<&[f32]> {
+        ensure!(
+            self.pos < self.capacity,
+            "decode position {} reached KV capacity {}",
+            self.pos,
+            self.capacity
+        );
+        self.forward_chunk(&[token_id], true)?;
+        Ok(self.scratch.logits.as_f32())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "complete 40-block forward pass encoded into a single command buffer"
+    )]
+    #[expect(clippy::cast_possible_truncation, reason = "dimensions fit in u32")]
+    fn forward_chunk(&mut self, tokens: &[u32], compute_last_logits: bool) -> Result<()> {
+        let t_len = tokens.len();
+        ensure!(
+            t_len > 0 && t_len <= self.max_chunk,
+            "invalid chunk size {t_len}"
+        );
+
+        // Write token IDs into unified-memory buffer before encoding.
+        {
+            let dst = self.scratch.token_ids.as_bytes_mut();
+            for (i, &tok) in tokens.iter().enumerate() {
+                dst[i * 4..(i + 1) * 4].copy_from_slice(&tok.to_le_bytes());
+            }
+        }
+
+        let start_pos = self.pos;
+        let dim = self.config.dim as u32;
+        let num_streams = self.config.num_residual_streams() as u32;
+        let eps = self.config.norm_eps;
+        let max_forget = self.config.wide_residual_max_forget();
+        let clamp_scale = self.config.squared_relu_tanh_clamp_scale;
+        let inv_clamp_scale = 1.0f32 / clamp_scale;
+        let m = t_len as u32;
+
+        let mut cmd = self.dev.begin_cmd()?;
+
+        // 1. Initialize wide residual streams from token embeddings.
+        {
+            let params = EmbedInitParams {
+                num_tokens: m,
+                dim,
+                num_streams,
+            };
+            cmd.dispatch(
+                &self.pipelines.embed_wide_init,
+                (dim.div_ceil(256), m, 1),
+                (256, 1, 1),
+                &[
+                    (&self.weights.embed_tokens, 0),
+                    (&self.scratch.token_ids, 0),
+                    (&self.scratch.streams, 0),
+                ],
+                Some(&params),
+            );
+        }
+
+        // 2. Run all 40 decoder blocks in one serial command encoder.
+        for b_idx in 0..self.weights.blocks.len() {
+            let blk = &self.weights.blocks[b_idx];
+
+            // 2a. Block start: read mixer input (and shortcut MoE input BEFORE mixer writes!).
+            match &blk.ffn {
+                FfnWeights::Moe { moe, .. } => {
+                    let params = WideOpsParams {
+                        num_tokens: m,
+                        dim,
+                        num_streams,
+                        flags: 4 | 8, // read1 + read2
+                        eps,
+                        max_forget,
+                        write_logit: [0.0; 4],
+                        retention_logit: [0.0; 4],
+                        read1_logit: blk.attn_conn.read,
+                        read2_logit: moe.shortcut_read,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.wide_residual_op,
+                        (m, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            (&self.scratch.streams, 0),
+                            (&self.scratch.mixer_out, 0),
+                            (&self.scratch.ffn_out, 0),
+                            (&blk.attn_norm_w, 0),
+                            (&self.scratch.normed1, 0),
+                            (&moe.shortcut_norm_w, 0),
+                            (&self.scratch.normed2, 0),
+                        ],
+                        Some(&params),
+                    );
+                }
+                FfnWeights::None | FfnWeights::Dense { .. } => {
+                    let params = WideOpsParams {
+                        num_tokens: m,
+                        dim,
+                        num_streams,
+                        flags: 4, // read1 only
+                        eps,
+                        max_forget,
+                        write_logit: [0.0; 4],
+                        retention_logit: [0.0; 4],
+                        read1_logit: blk.attn_conn.read,
+                        read2_logit: [0.0; 4],
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.wide_residual_op,
+                        (m, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            (&self.scratch.streams, 0),
+                            (&self.scratch.mixer_out, 0),
+                            (&self.scratch.ffn_out, 0),
+                            (&blk.attn_norm_w, 0),
+                            (&self.scratch.normed1, 0),
+                            (&blk.attn_norm_w, 0),
+                            (&self.scratch.normed2, 0),
+                        ],
+                        Some(&params),
+                    );
+                }
+            }
+
+            // 2b. Mixer: GDP linear attention or DSA sparse MQA.
+            match &blk.mixer {
+                MixerWeights::Gdp(gdp_w) => {
+                    let g = self.config.gdp.as_ref().expect("gdp config");
+                    let st = self.gdp_states[b_idx].as_ref().expect("gdp state");
+                    let q_dim = (g.n_qk_heads * g.qk_head_dim) as u32;
+                    let k_dim = (g.n_qk_heads * g.num_householder * g.qk_head_dim) as u32;
+                    let v_dim = (g.n_v_heads * g.num_householder * g.v_head_dim) as u32;
+                    let conv_dim = q_dim + k_dim + v_dim;
+                    let out_dim = (g.n_v_heads * g.v_head_dim) as u32;
+                    let qkv_stride = conv_dim + out_dim;
+                    let db_stride = (g.n_v_heads * (1 + g.num_householder)) as u32;
+
+                    // Projection 1: [wq; wk; wv; wo_gate]
+                    dispatch_linear_bf16(
+                        &mut cmd,
+                        &self.pipelines,
+                        &self.scratch.normed1,
+                        &gdp_w.wqkv_gate,
+                        &self.scratch.qkv_buf,
+                        m,
+                        qkv_stride,
+                        dim,
+                        dim,
+                        qkv_stride,
+                        0,
+                        0,
+                    );
+                    // Projection 2: [w_decay; w_beta]
+                    dispatch_linear_bf16(
+                        &mut cmd,
+                        &self.pipelines,
+                        &self.scratch.normed1,
+                        &gdp_w.w_decay_beta,
+                        &self.scratch.decay_beta,
+                        m,
+                        db_stride,
+                        dim,
+                        dim,
+                        db_stride,
+                        0,
+                        0,
+                    );
+                    // Causal Conv1d + SiLU on q||k||v
+                    let conv_p = GdpConvParams {
+                        num_tokens: m,
+                        conv_dim,
+                        qkv_stride,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.gdp_conv1d_silu,
+                        (conv_dim.div_ceil(256), 1, 1),
+                        (256, 1, 1),
+                        &[
+                            (&self.scratch.qkv_buf, 0),
+                            (&st.conv_state, 0),
+                            (&gdp_w.conv_w, 0),
+                        ],
+                        Some(&conv_p),
+                    );
+                    // 3-Householder Gated DeltaProduct recurrence
+                    let rec_p = GdpRecurrenceParams {
+                        num_tokens: m,
+                        n_heads: g.n_v_heads as u32,
+                        qk_head_dim: g.qk_head_dim as u32,
+                        v_head_dim: g.v_head_dim as u32,
+                        num_householder: g.num_householder as u32,
+                        qkv_stride,
+                        decay_beta_stride: db_stride,
+                        #[expect(clippy::cast_precision_loss, reason = "small head dim")]
+                        q_scale: (g.qk_head_dim as f32).sqrt().recip(),
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.gdp_delta_h3,
+                        (g.n_v_heads as u32, 1, 1),
+                        (128, 1, 1),
+                        &[
+                            (&self.scratch.qkv_buf, 0),
+                            (&self.scratch.decay_beta, 0),
+                            (&gdp_w.a_log, 0),
+                            (&gdp_w.dt_bias, 0),
+                            (&st.ssm_state, 0),
+                            (&self.scratch.mixer_tmp, 0),
+                        ],
+                        Some(&rec_p),
+                    );
+                    // Mamba-2 gated RMSNorm (`norm_before_gate = false`, group_size = 64)
+                    let gn_p = GdpGatedNormParams {
+                        num_tokens: m,
+                        n_heads: g.n_v_heads as u32,
+                        head_v_dim: g.v_head_dim as u32,
+                        gate_stride: qkv_stride,
+                        gate_offset: conv_dim,
+                        eps,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.gdp_mamba2_norm,
+                        (g.n_v_heads as u32, m, 1),
+                        (32, 1, 1),
+                        &[
+                            (&self.scratch.mixer_tmp, 0),
+                            (&self.scratch.qkv_buf, 0),
+                            (&gdp_w.o_norm_w, 0),
+                        ],
+                        Some(&gn_p),
+                    );
+                    // Output projection wo: [1536 -> 3072]
+                    dispatch_linear_bf16(
+                        &mut cmd,
+                        &self.pipelines,
+                        &self.scratch.mixer_tmp,
+                        &gdp_w.o_proj,
+                        &self.scratch.mixer_out,
+                        m,
+                        dim,
+                        out_dim,
+                        out_dim,
+                        dim,
+                        0,
+                        0,
+                    );
+                }
+                MixerWeights::Dsa(dsa_w) => {
+                    let dsa_cfg = self.config.dsa.as_ref().expect("dsa config");
+                    let st = self.dsa_states[b_idx].as_ref().expect("dsa state");
+                    let n_heads = self.config.n_heads as u32;
+                    let head_dim = self.config.head_dim as u32;
+                    let q_size = n_heads * head_dim;
+                    let qkv_stride = q_size + 2 * head_dim;
+                    let topk = dsa_cfg.topk as u32;
+                    let idx_heads = dsa_cfg.n_heads as u32;
+                    let idx_dim = dsa_cfg.head_dim as u32;
+                    let kw_stride = idx_dim + idx_heads;
+
+                    // QKV projection: [4608, 3072]
+                    dispatch_linear_bf16(
+                        &mut cmd,
+                        &self.pipelines,
+                        &self.scratch.normed1,
+                        &dsa_w.wqkv,
+                        &self.scratch.qkv_buf,
+                        m,
+                        qkv_stride,
+                        dim,
+                        dim,
+                        qkv_stride,
+                        0,
+                        0,
+                    );
+                    // Append K and V to layer's KV cache
+                    let append_p = DsaCacheAppendParams {
+                        num_tokens: m,
+                        start_pos: start_pos as u32,
+                        head_dim,
+                        qkv_stride,
+                        k_offset: q_size,
+                        v_offset: q_size + head_dim,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.dsa_kv_append,
+                        (head_dim.div_ceil(256), m, 1),
+                        (256, 1, 1),
+                        &[
+                            (&self.scratch.qkv_buf, 0),
+                            (&st.k_cache, 0),
+                            (&st.v_cache, 0),
+                        ],
+                        Some(&append_p),
+                    );
+
+                    // Lightning indexer: always update idx_k_cache; score+topk when any row >= topk.
+                    if let (Some(idx_w), Some(idx_k_cache)) =
+                        (dsa_w.indexer.as_ref(), st.idx_k_cache.as_ref())
+                    {
+                        dispatch_linear_bf16(
+                            &mut cmd,
+                            &self.pipelines,
+                            &self.scratch.normed1,
+                            &idx_w.wk_weights_proj,
+                            &self.scratch.idx_kw,
+                            m,
+                            kw_stride,
+                            dim,
+                            dim,
+                            kw_stride,
+                            0,
+                            0,
+                        );
+                        let idx_ap = DsaIdxAppendParams {
+                            num_tokens: m,
+                            start_pos: start_pos as u32,
+                            idx_dim,
+                            kw_stride,
+                            eps: dsa_cfg.norm_eps,
+                        };
+                        cmd.dispatch(
+                            &self.pipelines.dsa_idx_k_norm_append,
+                            (m, 1, 1),
+                            (128, 1, 1),
+                            &[
+                                (&self.scratch.idx_kw, 0),
+                                (&idx_w.k_norm_w, 0),
+                                (&idx_w.k_norm_b, 0),
+                                (idx_k_cache, 0),
+                            ],
+                            Some(&idx_ap),
+                        );
+
+                        if start_pos + t_len > dsa_cfg.topk {
+                            let ln_p = NormParams {
+                                num_tokens: m,
+                                dim,
+                                eps: dsa_cfg.norm_eps,
+                            };
+                            cmd.dispatch(
+                                &self.pipelines.layernorm_bf16,
+                                (m, 1, 1),
+                                (256, 1, 1),
+                                &[
+                                    (&self.scratch.normed1, 0),
+                                    (&idx_w.q_input_norm_w, 0),
+                                    (&idx_w.q_input_norm_b, 0),
+                                    (&self.scratch.idx_q_norm, 0),
+                                ],
+                                Some(&ln_p),
+                            );
+                            dispatch_linear_bf16(
+                                &mut cmd,
+                                &self.pipelines,
+                                &self.scratch.idx_q_norm,
+                                &idx_w.wq_b,
+                                &self.scratch.idx_q,
+                                m,
+                                idx_heads * idx_dim,
+                                dim,
+                                dim,
+                                idx_heads * idx_dim,
+                                0,
+                                0,
+                            );
+                            let max_k_len = (start_pos + t_len) as u32;
+                            #[expect(clippy::cast_precision_loss, reason = "small dims")]
+                            let weights_scale =
+                                ((idx_dim as f32) * (idx_heads as f32)).sqrt().recip();
+                            let sc_p = DsaIndexerScoreParams {
+                                num_tokens: m,
+                                start_pos: start_pos as u32,
+                                idx_heads,
+                                idx_dim,
+                                kw_stride,
+                                score_stride: self.capacity as u32,
+                                weights_scale,
+                            };
+                            cmd.dispatch(
+                                &self.pipelines.dsa_indexer_scores,
+                                (max_k_len.div_ceil(4), m, 1),
+                                (128, 1, 1),
+                                &[
+                                    (&self.scratch.idx_q, 0),
+                                    (&self.scratch.idx_kw, 0),
+                                    (idx_k_cache, 0),
+                                    (&self.scratch.idx_scores, 0),
+                                ],
+                                Some(&sc_p),
+                            );
+                            let tk_p = DsaTopkParams {
+                                num_tokens: m,
+                                start_pos: start_pos as u32,
+                                topk,
+                                score_stride: self.capacity as u32,
+                            };
+                            cmd.dispatch(
+                                &self.pipelines.dsa_indexer_topk,
+                                (m, 1, 1),
+                                (256, 1, 1),
+                                &[
+                                    (&self.scratch.idx_scores, 0),
+                                    (&self.scratch.topk_indices, 0),
+                                ],
+                                Some(&tk_p),
+                            );
+                        }
+                    }
+
+                    // Sparse/Dense MQA Attention
+                    #[expect(clippy::cast_precision_loss, reason = "head_dim=256")]
+                    let attn_scale = (head_dim as f32).sqrt().recip();
+                    let attn_p = DsaAttnParams {
+                        num_tokens: m,
+                        start_pos: start_pos as u32,
+                        n_heads,
+                        head_dim,
+                        qkv_stride,
+                        topk,
+                        scale: attn_scale,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.dsa_mqa_attention,
+                        (n_heads, m, 1),
+                        (128, 1, 1),
+                        &[
+                            (&self.scratch.qkv_buf, 0),
+                            (&st.k_cache, 0),
+                            (&st.v_cache, 0),
+                            (&self.scratch.topk_indices, 0),
+                            (&self.scratch.mixer_tmp, 0),
+                        ],
+                        Some(&attn_p),
+                    );
+                    // Output projection wo: [4096 -> 3072]
+                    dispatch_linear_bf16(
+                        &mut cmd,
+                        &self.pipelines,
+                        &self.scratch.mixer_tmp,
+                        &dsa_w.o_proj,
+                        &self.scratch.mixer_out,
+                        m,
+                        dim,
+                        q_size,
+                        q_size,
+                        dim,
+                        0,
+                        0,
+                    );
+                }
+            }
+
+            // 2c. Write mixer output into wide residual streams (+ read FFN input if block has FFN).
+            match &blk.ffn {
+                FfnWeights::None => {
+                    let params = WideOpsParams {
+                        num_tokens: m,
+                        dim,
+                        num_streams,
+                        flags: 1, // write only
+                        eps,
+                        max_forget,
+                        write_logit: blk.attn_conn.write,
+                        retention_logit: blk.attn_conn.retention,
+                        read1_logit: [0.0; 4],
+                        read2_logit: [0.0; 4],
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.wide_residual_op,
+                        (m, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            (&self.scratch.streams, 0),
+                            (&self.scratch.mixer_out, 0),
+                            (&self.scratch.ffn_out, 0),
+                            (&blk.attn_norm_w, 0),
+                            (&self.scratch.normed1, 0),
+                            (&blk.attn_norm_w, 0),
+                            (&self.scratch.normed2, 0),
+                        ],
+                        Some(&params),
+                    );
+                }
+                FfnWeights::Dense {
+                    conn,
+                    norm_w,
+                    dense,
+                } => {
+                    let params = WideOpsParams {
+                        num_tokens: m,
+                        dim,
+                        num_streams,
+                        flags: 1 | 4, // write mixer_out + read1 FFN input
+                        eps,
+                        max_forget,
+                        write_logit: blk.attn_conn.write,
+                        retention_logit: blk.attn_conn.retention,
+                        read1_logit: conn.read,
+                        read2_logit: [0.0; 4],
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.wide_residual_op,
+                        (m, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            (&self.scratch.streams, 0),
+                            (&self.scratch.mixer_out, 0),
+                            (&self.scratch.ffn_out, 0),
+                            (norm_w, 0),
+                            (&self.scratch.normed1, 0),
+                            (norm_w, 0),
+                            (&self.scratch.normed2, 0),
+                        ],
+                        Some(&params),
+                    );
+
+                    let inter = self.config.hidden_dim as u32;
+                    dispatch_linear_bf16(
+                        &mut cmd,
+                        &self.pipelines,
+                        &self.scratch.normed1,
+                        &dense.w1,
+                        &self.scratch.ffn_hidden,
+                        m,
+                        inter,
+                        dim,
+                        dim,
+                        inter,
+                        0,
+                        0,
+                    );
+                    let act_p = ClampedRelu2Params {
+                        num_elements: m * inter,
+                        clamp_scale,
+                        inv_clamp_scale,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.clamped_relu2_inplace,
+                        ((m * inter).div_ceil(256), 1, 1),
+                        (256, 1, 1),
+                        &[(&self.scratch.ffn_hidden, 0)],
+                        Some(&act_p),
+                    );
+                    dispatch_linear_bf16(
+                        &mut cmd,
+                        &self.pipelines,
+                        &self.scratch.ffn_hidden,
+                        &dense.w2,
+                        &self.scratch.ffn_out,
+                        m,
+                        dim,
+                        inter,
+                        inter,
+                        dim,
+                        0,
+                        0,
+                    );
+
+                    // Write dense FFN output into wide residual streams.
+                    let w_params = WideOpsParams {
+                        num_tokens: m,
+                        dim,
+                        num_streams,
+                        flags: 1,
+                        eps,
+                        max_forget,
+                        write_logit: conn.write,
+                        retention_logit: conn.retention,
+                        read1_logit: [0.0; 4],
+                        read2_logit: [0.0; 4],
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.wide_residual_op,
+                        (m, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            (&self.scratch.streams, 0),
+                            (&self.scratch.ffn_out, 0),
+                            (&self.scratch.moe_routed_out, 0),
+                            (norm_w, 0),
+                            (&self.scratch.normed1, 0),
+                            (norm_w, 0),
+                            (&self.scratch.normed2, 0),
+                        ],
+                        Some(&w_params),
+                    );
+                }
+                FfnWeights::Moe { conn, norm_w, moe } => {
+                    let mc = self.config.moe.as_ref().expect("moe config");
+                    let num_experts = mc.num_experts as u32;
+                    let topk = mc.num_experts_per_tok as u32;
+                    let latent_dim = mc.expert_latent_dim as u32;
+                    let expert_hidden = mc.expert_hidden_dim as u32;
+                    let shared_hidden = (mc.expert_hidden_dim * mc.num_shared_experts) as u32;
+
+                    // Write mixer output into wide residual streams & read post-mixer shared-expert input into normed1
+                    // (while `normed2` STILL holds the pre-mixer shortcut MoE input!).
+                    let params = WideOpsParams {
+                        num_tokens: m,
+                        dim,
+                        num_streams,
+                        flags: 1 | 4,
+                        eps,
+                        max_forget,
+                        write_logit: blk.attn_conn.write,
+                        retention_logit: blk.attn_conn.retention,
+                        read1_logit: conn.read,
+                        read2_logit: [0.0; 4],
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.wide_residual_op,
+                        (m, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            (&self.scratch.streams, 0),
+                            (&self.scratch.mixer_out, 0),
+                            (&self.scratch.ffn_out, 0),
+                            (norm_w, 0),
+                            (&self.scratch.normed1, 0),
+                            (norm_w, 0),
+                            (&self.scratch.normed2, 0),
+                        ],
+                        Some(&params),
+                    );
+
+                    // --- Routed Latent MoE branch (reads `normed2` from pre-mixer shortcut) ---
+                    // Router logits (F32): [m, 512] = normed2 @ gate^T
+                    dispatch_linear_bf16_f32(
+                        &mut cmd,
+                        &self.pipelines,
+                        &self.scratch.normed2,
+                        &moe.gate,
+                        &self.scratch.router_logits,
+                        m,
+                        num_experts,
+                        dim,
+                        dim,
+                        num_experts,
+                        0,
+                        0,
+                    );
+                    let rt_p = RouterTopkParams {
+                        num_tokens: m,
+                        num_experts,
+                        topk,
+                        bias_on_logits: u32::from(mc.router_bias_space == "logit"),
+                        routed_scale: mc.routed_scale,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.moe_sigmoid_bias_topk,
+                        (m, 1, 1),
+                        (128, 1, 1),
+                        &[
+                            (&self.scratch.router_logits, 0),
+                            (&moe.router_biases, 0),
+                            (&self.scratch.moe_topk_ids, 0),
+                            (&self.scratch.moe_topk_weights, 0),
+                        ],
+                        Some(&rt_p),
+                    );
+                    // Down-project shortcut to latent space [3072 -> 768]
+                    dispatch_linear_bf16(
+                        &mut cmd,
+                        &self.pipelines,
+                        &self.scratch.normed2,
+                        &moe.down_proj,
+                        &self.scratch.moe_latent_in,
+                        m,
+                        latent_dim,
+                        dim,
+                        dim,
+                        latent_dim,
+                        0,
+                        0,
+                    );
+                    // Fused MXFP4 routed experts W1 + clamped squared-ReLU
+                    let w1_p = MoeMxfp4W1Params {
+                        num_tokens: m,
+                        topk,
+                        latent_dim,
+                        hidden_dim: expert_hidden,
+                        clamp_scale,
+                        inv_clamp_scale,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.moe_mxfp4_w1_act,
+                        (expert_hidden.div_ceil(4), topk, m),
+                        (128, 1, 1),
+                        &[
+                            (&self.scratch.moe_latent_in, 0),
+                            (&self.scratch.moe_topk_ids, 0),
+                            (&moe.w1_q, 0),
+                            (&moe.w1_s, 0),
+                            (&self.scratch.moe_expert_hidden, 0),
+                        ],
+                        Some(&w1_p),
+                    );
+                    // Fused MXFP4 routed experts W2 + top-k weighted combine
+                    let w2_p = MoeMxfp4W2Params {
+                        num_tokens: m,
+                        topk,
+                        latent_dim,
+                        hidden_dim: expert_hidden,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.moe_mxfp4_w2_combine,
+                        (latent_dim.div_ceil(4), m, 1),
+                        (128, 1, 1),
+                        &[
+                            (&self.scratch.moe_expert_hidden, 0),
+                            (&self.scratch.moe_topk_ids, 0),
+                            (&self.scratch.moe_topk_weights, 0),
+                            (&moe.w2_q, 0),
+                            (&moe.w2_s, 0),
+                            (&self.scratch.moe_latent_out, 0),
+                        ],
+                        Some(&w2_p),
+                    );
+                    // Latent RMSNorm [768] (in-place via moe_latent_in as output)
+                    let ln_p = NormParams {
+                        num_tokens: m,
+                        dim: latent_dim,
+                        eps,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.rmsnorm_bf16,
+                        (m, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            (&self.scratch.moe_latent_out, 0),
+                            (&moe.latent_norm_w, 0),
+                            (&self.scratch.moe_latent_in, 0),
+                        ],
+                        Some(&ln_p),
+                    );
+                    // Up-project latent back to model dim [768 -> 3072]
+                    dispatch_linear_bf16(
+                        &mut cmd,
+                        &self.pipelines,
+                        &self.scratch.moe_latent_in,
+                        &moe.up_proj,
+                        &self.scratch.moe_routed_out,
+                        m,
+                        dim,
+                        latent_dim,
+                        latent_dim,
+                        dim,
+                        0,
+                        0,
+                    );
+
+                    // --- Shared Expert branch (reads post-mixer `normed1`) ---
+                    dispatch_linear_bf16(
+                        &mut cmd,
+                        &self.pipelines,
+                        &self.scratch.normed1,
+                        &moe.shared_w1,
+                        &self.scratch.ffn_hidden,
+                        m,
+                        shared_hidden,
+                        dim,
+                        dim,
+                        shared_hidden,
+                        0,
+                        0,
+                    );
+                    let act_p = ClampedRelu2Params {
+                        num_elements: m * shared_hidden,
+                        clamp_scale,
+                        inv_clamp_scale,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.clamped_relu2_inplace,
+                        ((m * shared_hidden).div_ceil(256), 1, 1),
+                        (256, 1, 1),
+                        &[(&self.scratch.ffn_hidden, 0)],
+                        Some(&act_p),
+                    );
+                    dispatch_linear_bf16(
+                        &mut cmd,
+                        &self.pipelines,
+                        &self.scratch.ffn_hidden,
+                        &moe.shared_w2,
+                        &self.scratch.ffn_out,
+                        m,
+                        dim,
+                        shared_hidden,
+                        shared_hidden,
+                        dim,
+                        0,
+                        0,
+                    );
+
+                    // Write (routed_out + shared_out) into wide residual streams.
+                    let w_params = WideOpsParams {
+                        num_tokens: m,
+                        dim,
+                        num_streams,
+                        flags: 1 | 2, // write update1 + update2
+                        eps,
+                        max_forget,
+                        write_logit: conn.write,
+                        retention_logit: conn.retention,
+                        read1_logit: [0.0; 4],
+                        read2_logit: [0.0; 4],
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.wide_residual_op,
+                        (m, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            (&self.scratch.streams, 0),
+                            (&self.scratch.moe_routed_out, 0),
+                            (&self.scratch.ffn_out, 0),
+                            (norm_w, 0),
+                            (&self.scratch.normed1, 0),
+                            (norm_w, 0),
+                            (&self.scratch.normed2, 0),
+                        ],
+                        Some(&w_params),
+                    );
+                }
+            }
+        }
+
+        // 3. Final readout + LM head for the last token of this chunk (when requested).
+        if compute_last_logits {
+            let last_row = (t_len - 1) as u64;
+            let last_stream_off = last_row * u64::from(num_streams) * u64::from(dim) * 4;
+            let read_p = WideOpsParams {
+                num_tokens: 1,
+                dim,
+                num_streams,
+                flags: 4, // read1 only
+                eps,
+                max_forget,
+                write_logit: [0.0; 4],
+                retention_logit: [0.0; 4],
+                read1_logit: self.weights.final_read_logit,
+                read2_logit: [0.0; 4],
+            };
+            cmd.dispatch(
+                &self.pipelines.wide_residual_op,
+                (1, 1, 1),
+                (256, 1, 1),
+                &[
+                    (&self.scratch.streams, last_stream_off),
+                    (&self.scratch.mixer_out, 0),
+                    (&self.scratch.ffn_out, 0),
+                    (&self.weights.final_norm_w, 0),
+                    (&self.scratch.normed1, 0),
+                    (&self.weights.final_norm_w, 0),
+                    (&self.scratch.normed2, 0),
+                ],
+                Some(&read_p),
+            );
+            dispatch_linear_bf16_f32(
+                &mut cmd,
+                &self.pipelines,
+                &self.scratch.normed1,
+                &self.weights.lm_head,
+                &self.scratch.logits,
+                1,
+                self.config.vocab_size as u32,
+                dim,
+                dim,
+                self.config.vocab_size as u32,
+                0,
+                0,
+            );
+        }
+
+        cmd.commit_and_wait()?;
+        self.pos += t_len;
+        Ok(())
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::many_single_char_names,
+    reason = "explicit strided GEMM/GEMV dispatch using standard (m, n, k, x, w, y) notation"
+)]
+fn dispatch_linear_bf16(
+    cmd: &mut MetalCmdEncoder,
+    pipes: &Mistral5Pipelines,
+    x: &MetalBuffer,
+    w: &MetalBuffer,
+    y: &MetalBuffer,
+    m: u32,
+    n: u32,
+    k: u32,
+    x_stride: u32,
+    y_stride: u32,
+    x_col_offset: u32,
+    y_col_offset: u32,
+) {
+    let p = LinearParams {
+        m,
+        n,
+        k,
+        x_stride,
+        y_stride,
+        x_col_offset,
+        y_col_offset,
+    };
+    if m >= 8 {
+        cmd.dispatch(
+            &pipes.gemm_bf16,
+            (n.div_ceil(32), m.div_ceil(32), 1),
+            (128, 1, 1),
+            &[(x, 0), (w, 0), (y, 0)],
+            Some(&p),
+        );
+    } else {
+        cmd.dispatch(
+            &pipes.gemv_bf16,
+            (n.div_ceil(4), m, 1),
+            (128, 1, 1),
+            &[(x, 0), (w, 0), (y, 0)],
+            Some(&p),
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::many_single_char_names,
+    reason = "explicit strided GEMV-to-F32 dispatch using standard (m, n, k, x, w, y) notation"
+)]
+fn dispatch_linear_bf16_f32(
+    cmd: &mut MetalCmdEncoder,
+    pipes: &Mistral5Pipelines,
+    x: &MetalBuffer,
+    w: &MetalBuffer,
+    y: &MetalBuffer,
+    m: u32,
+    n: u32,
+    k: u32,
+    x_stride: u32,
+    y_stride: u32,
+    x_col_offset: u32,
+    y_col_offset: u32,
+) {
+    let p = LinearParams {
+        m,
+        n,
+        k,
+        x_stride,
+        y_stride,
+        x_col_offset,
+        y_col_offset,
+    };
+    cmd.dispatch(
+        &pipes.gemv_bf16_f32,
+        (n.div_ceil(4), m, 1),
+        (128, 1, 1),
+        &[(x, 0), (w, 0), (y, 0)],
+        Some(&p),
+    );
+}
+
+/// Samples a token ID from F32 logits using greedy argmax (`temp <= 0`) or
+/// temperature + `min_p` + `top_p` nucleus sampling (matching Mistral 5's recommended
+/// `temperature=1.0, top_p=1.0, min_p=0.005`).
+#[must_use]
+pub fn sample_logits(logits: &[f32], temp: f32, top_p: f32, min_p: f32, rng: &mut u64) -> u32 {
+    let mut max_idx = 0usize;
+    let mut max_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > max_val {
+            max_val = v;
+            max_idx = i;
+        }
+    }
+    if temp <= 0.0 {
+        #[expect(clippy::cast_possible_truncation, reason = "vocab size fits in u32")]
+        return max_idx as u32;
+    }
+
+    let inv_t = 1.0f32 / temp;
+    // Fast pre-filter using `min_p` relative to the max logit: exp((x - max)/T) >= min_p
+    // iff x >= max + T * ln(min_p).
+    let logit_cutoff = if min_p > 0.0 && min_p < 1.0 {
+        max_val + temp * min_p.ln()
+    } else {
+        f32::NEG_INFINITY
+    };
+
+    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(256);
+    let mut sum_exp = 0.0f64;
+    for (i, &v) in logits.iter().enumerate() {
+        if v >= logit_cutoff {
+            let p = ((v - max_val) * inv_t).exp();
+            if p > 0.0 {
+                #[expect(clippy::cast_possible_truncation, reason = "vocab size fits in u32")]
+                cands.push((i as u32, p));
+                sum_exp += f64::from(p);
+            }
+        }
+    }
+    if cands.is_empty() || sum_exp <= 0.0 {
+        #[expect(clippy::cast_possible_truncation, reason = "vocab size fits in u32")]
+        return max_idx as u32;
+    }
+
+    if top_p < 1.0 && top_p > 0.0 {
+        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let target = sum_exp * f64::from(top_p);
+        let mut cum = 0.0f64;
+        let mut keep = cands.len();
+        for (i, &(_, p)) in cands.iter().enumerate() {
+            cum += f64::from(p);
+            if cum >= target {
+                keep = i + 1;
+                break;
+            }
+        }
+        cands.truncate(keep);
+        sum_exp = cands.iter().map(|&(_, p)| f64::from(p)).sum();
+    }
+
+    // XorShift64* PRNG
+    let mut x = if *rng == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        *rng
+    };
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *rng = x;
+    let u = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / ((1u64 << 53) as f64);
+    let mut draw = u * sum_exp;
+    for &(id, p) in &cands {
+        draw -= f64::from(p);
+        if draw <= 0.0 {
+            return id;
+        }
+    }
+    cands.last().map_or(0, |&(id, _)| id)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::unreadable_literal,
+    reason = "self-contained GPU vs CPU numerical parity test harnesses"
+)]
+mod tests {
+    use super::*;
+
+    fn to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+        }
+        out
+    }
+
+    fn from_bf16_buf(buf: &MetalBuffer) -> Vec<f32> {
+        buf.as_u16()
+            .iter()
+            .map(|&bits| bf16::from_bits(bits).to_f32())
+            .collect()
+    }
+
+    fn det_vec(len: usize, seed: u32, scale: f32) -> Vec<f32> {
+        let mut s = u64::from(seed).wrapping_add(1);
+        (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((s >> 33) as f32) / ((1u32 << 31) as f32) * 2.0 - 1.0;
+                u * scale
+            })
+            .collect()
+    }
+
+    #[test]
+    fn metal_mistral5_wide_residual_parity() {
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let pipes = Mistral5Pipelines::compile(&dev).expect("compile Mistral 5 MSL");
+
+        let m = 2usize;
+        let dim = 256usize;
+        let streams_init = det_vec(m * 3 * dim, 1, 1.0);
+        let upd1: Vec<f32> = det_vec(m * dim, 2, 0.5)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let upd2: Vec<f32> = det_vec(m * dim, 3, 0.5)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let w1: Vec<f32> = det_vec(dim, 4, 1.2)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let w2: Vec<f32> = det_vec(dim, 5, 1.2)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+
+        let write_logit = [0.3f32, -0.4, 0.8, 0.0];
+        let ret_logit = [2.5f32, 1.0, -0.5, 0.0];
+        let read1_logit = [0.2f32, 0.7, -0.3, 0.0];
+        let read2_logit = [-0.6f32, 0.1, 0.9, 0.0];
+        let eps = 1e-5f32;
+        let max_forget = 0.1f32;
+
+        // CPU reference
+        let sig = |x: f32| 1.0f32 / (1.0 + (-x).exp());
+        let mut streams_ref = streams_init.clone();
+        let mut out1_ref = vec![0.0f32; m * dim];
+        let mut out2_ref = vec![0.0f32; m * dim];
+        for row in 0..m {
+            let mut mix1 = vec![0.0f32; dim];
+            let mut mix2 = vec![0.0f32; dim];
+            for col in 0..dim {
+                let u = upd1[row * dim + col] + upd2[row * dim + col];
+                for s in 0..3 {
+                    let idx = (row * 3 + s) * dim + col;
+                    let wf = 2.0 * sig(write_logit[s]);
+                    let rf = 1.0 - max_forget * sig(-ret_logit[s]);
+                    streams_ref[idx] = streams_ref[idx] * rf + u * wf;
+                    mix1[col] += sig(read1_logit[s]) * streams_ref[idx];
+                    mix2[col] += sig(read2_logit[s]) * streams_ref[idx];
+                }
+                mix1[col] = bf16::from_f32(mix1[col]).to_f32();
+                mix2[col] = bf16::from_f32(mix2[col]).to_f32();
+            }
+            let inv1 = (mix1.iter().map(|v| v * v).sum::<f32>() / dim as f32 + eps)
+                .sqrt()
+                .recip();
+            let inv2 = (mix2.iter().map(|v| v * v).sum::<f32>() / dim as f32 + eps)
+                .sqrt()
+                .recip();
+            for col in 0..dim {
+                out1_ref[row * dim + col] = bf16::from_f32(mix1[col] * inv1 * w1[col]).to_f32();
+                out2_ref[row * dim + col] = bf16::from_f32(mix2[col] * inv2 * w2[col]).to_f32();
+            }
+        }
+
+        let b_streams = dev.buffer_from_f32(&streams_init).expect("buf");
+        let b_u1 = dev.buffer_from_bytes(&to_bf16_bytes(&upd1)).expect("buf");
+        let b_u2 = dev.buffer_from_bytes(&to_bf16_bytes(&upd2)).expect("buf");
+        let b_w1 = dev.buffer_from_bytes(&to_bf16_bytes(&w1)).expect("buf");
+        let b_w2 = dev.buffer_from_bytes(&to_bf16_bytes(&w2)).expect("buf");
+        let b_o1 = dev.alloc_buffer(m * dim * 2).expect("buf");
+        let b_o2 = dev.alloc_buffer(m * dim * 2).expect("buf");
+
+        let params = WideOpsParams {
+            num_tokens: m as u32,
+            dim: dim as u32,
+            num_streams: 3,
+            flags: 1 | 2 | 4 | 8,
+            eps,
+            max_forget,
+            write_logit,
+            retention_logit: ret_logit,
+            read1_logit,
+            read2_logit,
+        };
+        let mut cmd = dev.begin_cmd().expect("cmd");
+        cmd.dispatch(
+            &pipes.wide_residual_op,
+            (m as u32, 1, 1),
+            (256, 1, 1),
+            &[
+                (&b_streams, 0),
+                (&b_u1, 0),
+                (&b_u2, 0),
+                (&b_w1, 0),
+                (&b_o1, 0),
+                (&b_w2, 0),
+                (&b_o2, 0),
+            ],
+            Some(&params),
+        );
+        cmd.commit_and_wait().expect("gpu");
+
+        let max_s_err = b_streams
+            .as_f32()
+            .iter()
+            .zip(&streams_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_o1_err = from_bf16_buf(&b_o1)
+            .iter()
+            .zip(&out1_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_o2_err = from_bf16_buf(&b_o2)
+            .iter()
+            .zip(&out2_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_s_err < 1e-5, "streams max err {max_s_err}");
+        assert!(max_o1_err < 2e-2, "out1 max err {max_o1_err}");
+        assert!(max_o2_err < 2e-2, "out2 max err {max_o2_err}");
+    }
+
+    #[test]
+    fn metal_mistral5_gemv_and_gemm_parity() {
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let pipes = Mistral5Pipelines::compile(&dev).expect("compile");
+
+        for (m, n, k) in [(1usize, 128usize, 512usize), (17, 73, 384)] {
+            let x: Vec<f32> = det_vec(m * k, 10, 0.5)
+                .into_iter()
+                .map(|v| bf16::from_f32(v).to_f32())
+                .collect();
+            let w: Vec<f32> = det_vec(n * k, 11, 0.5)
+                .into_iter()
+                .map(|v| bf16::from_f32(v).to_f32())
+                .collect();
+
+            let mut y_ref = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut s = 0.0f64;
+                    for kk in 0..k {
+                        s += f64::from(x[r * k + kk]) * f64::from(w[c * k + kk]);
+                    }
+                    y_ref[r * n + c] = s as f32;
+                }
+            }
+
+            let bx = dev.buffer_from_bytes(&to_bf16_bytes(&x)).expect("buf");
+            let bw = dev.buffer_from_bytes(&to_bf16_bytes(&w)).expect("buf");
+            let by = dev.alloc_buffer(m * n * 2).expect("buf");
+
+            let mut cmd = dev.begin_cmd().expect("cmd");
+            dispatch_linear_bf16(
+                &mut cmd, &pipes, &bx, &bw, &by, m as u32, n as u32, k as u32, k as u32, n as u32,
+                0, 0,
+            );
+            cmd.commit_and_wait().expect("gpu");
+
+            let got = from_bf16_buf(&by);
+            let max_err = got
+                .iter()
+                .zip(&y_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 0.15, "m={m} n={n} k={k} max_err={max_err}");
+        }
+    }
+
+    #[test]
+    fn metal_mistral5_gdp_conv_householder3_mamba2_parity() {
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let pipes = Mistral5Pipelines::compile(&dev).expect("compile");
+
+        let t_len = 5usize;
+        let n_heads = 2usize;
+        let qk_dim = 128usize;
+        let v_dim = 64usize;
+        let h_steps = 3usize;
+        let q_tot = n_heads * qk_dim;
+        let k_tot = n_heads * h_steps * qk_dim;
+        let v_tot = n_heads * h_steps * v_dim;
+        let conv_dim = q_tot + k_tot + v_tot;
+        let out_dim = n_heads * v_dim;
+        let qkv_stride = conv_dim + out_dim;
+        let db_stride = n_heads * (1 + h_steps);
+
+        let qkv_init: Vec<f32> = det_vec(t_len * qkv_stride, 20, 0.5)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let conv_w: Vec<f32> = det_vec(conv_dim * 4, 21, 0.5)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let db: Vec<f32> = det_vec(t_len * db_stride, 22, 0.8)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let a_log = vec![-0.5f32, 0.2f32];
+        let dt_bias = vec![0.1f32, -0.3f32];
+        let o_norm_w: Vec<f32> = det_vec(out_dim, 23, 1.0)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+
+        // CPU reference
+        let silu = |x: f32| x / (1.0 + (-x).exp());
+        let sig = |x: f32| 1.0 / (1.0 + (-x).exp());
+        let softplus = |x: f32| if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+
+        let mut qkv_ref = qkv_init.clone();
+        let mut conv_st_ref = vec![0.0f32; conv_dim * 3];
+        for c in 0..conv_dim {
+            for t in 0..t_len {
+                let x = qkv_ref[t * qkv_stride + c];
+                let y = conv_st_ref[c * 3] * conv_w[c * 4]
+                    + conv_st_ref[c * 3 + 1] * conv_w[c * 4 + 1]
+                    + conv_st_ref[c * 3 + 2] * conv_w[c * 4 + 2]
+                    + x * conv_w[c * 4 + 3];
+                conv_st_ref[c * 3] = conv_st_ref[c * 3 + 1];
+                conv_st_ref[c * 3 + 1] = conv_st_ref[c * 3 + 2];
+                conv_st_ref[c * 3 + 2] = x;
+                qkv_ref[t * qkv_stride + c] = bf16::from_f32(silu(y)).to_f32();
+            }
+        }
+
+        let mut ssm_ref = vec![0.0f32; n_heads * v_dim * qk_dim];
+        let mut out_ref = vec![0.0f32; t_len * out_dim];
+        let q_scale = (qk_dim as f32).sqrt().recip();
+        for h in 0..n_heads {
+            for t in 0..t_len {
+                let row = &qkv_ref[t * qkv_stride..(t + 1) * qkv_stride];
+                let d_row = &db[t * db_stride..(t + 1) * db_stride];
+                let g = (-a_log[h].exp() * softplus(d_row[h] + dt_bias[h])).exp();
+                let s_slice = &mut ssm_ref[h * v_dim * qk_dim..(h + 1) * v_dim * qk_dim];
+                for x in s_slice.iter_mut() {
+                    *x *= g;
+                }
+                for j in 0..h_steps {
+                    let k_raw = &row[q_tot + (h * h_steps + j) * qk_dim..][..qk_dim];
+                    let k_norm = (k_raw.iter().map(|v| v * v).sum::<f32>() + 1e-6)
+                        .sqrt()
+                        .recip();
+                    let k: Vec<f32> = k_raw.iter().map(|v| v * k_norm).collect();
+                    let v_raw = &row[q_tot + k_tot + (h * h_steps + j) * v_dim..][..v_dim];
+                    let beta = sig(d_row[n_heads + h * h_steps + j]);
+                    for vr in 0..v_dim {
+                        let dot: f32 = (0..qk_dim)
+                            .map(|kc| s_slice[vr * qk_dim + kc] * k[kc])
+                            .sum();
+                        let delta = beta * (v_raw[vr] - dot);
+                        for kc in 0..qk_dim {
+                            s_slice[vr * qk_dim + kc] += delta * k[kc];
+                        }
+                    }
+                }
+                let q_raw = &row[h * qk_dim..][..qk_dim];
+                let q_norm = (q_raw.iter().map(|v| v * v).sum::<f32>() + 1e-6)
+                    .sqrt()
+                    .recip()
+                    * q_scale;
+                let q: Vec<f32> = q_raw.iter().map(|v| v * q_norm).collect();
+                for vr in 0..v_dim {
+                    let y: f32 = (0..qk_dim)
+                        .map(|kc| s_slice[vr * qk_dim + kc] * q[kc])
+                        .sum();
+                    out_ref[t * out_dim + h * v_dim + vr] = bf16::from_f32(y).to_f32();
+                }
+            }
+        }
+        // Mamba2 gated RMSNorm (`norm_before_gate = false`, group_size = 64)
+        for t in 0..t_len {
+            for h in 0..n_heads {
+                let mut gated = vec![0.0f32; v_dim];
+                for vr in 0..v_dim {
+                    let g_val = qkv_ref[t * qkv_stride + conv_dim + h * v_dim + vr];
+                    gated[vr] = out_ref[t * out_dim + h * v_dim + vr] * silu(g_val);
+                }
+                let inv_rms = (gated.iter().map(|v| v * v).sum::<f32>() / v_dim as f32 + 1e-5)
+                    .sqrt()
+                    .recip();
+                for vr in 0..v_dim {
+                    out_ref[t * out_dim + h * v_dim + vr] =
+                        bf16::from_f32(gated[vr] * inv_rms * o_norm_w[h * v_dim + vr]).to_f32();
+                }
+            }
+        }
+
+        let b_qkv = dev
+            .buffer_from_bytes(&to_bf16_bytes(&qkv_init))
+            .expect("buf");
+        let b_conv_st = dev.alloc_buffer(conv_dim * 3 * 4).expect("buf");
+        let b_conv_w = dev.buffer_from_bytes(&to_bf16_bytes(&conv_w)).expect("buf");
+        let b_db = dev.buffer_from_bytes(&to_bf16_bytes(&db)).expect("buf");
+        let b_alog = dev.buffer_from_f32(&a_log).expect("buf");
+        let b_dt = dev.buffer_from_f32(&dt_bias).expect("buf");
+        let b_ssm = dev.alloc_buffer(n_heads * v_dim * qk_dim * 4).expect("buf");
+        let b_out = dev.alloc_buffer(t_len * out_dim * 2).expect("buf");
+        let b_onorm = dev
+            .buffer_from_bytes(&to_bf16_bytes(&o_norm_w))
+            .expect("buf");
+
+        let mut cmd = dev.begin_cmd().expect("cmd");
+        let conv_p = GdpConvParams {
+            num_tokens: t_len as u32,
+            conv_dim: conv_dim as u32,
+            qkv_stride: qkv_stride as u32,
+        };
+        cmd.dispatch(
+            &pipes.gdp_conv1d_silu,
+            ((conv_dim as u32).div_ceil(256), 1, 1),
+            (256, 1, 1),
+            &[(&b_qkv, 0), (&b_conv_st, 0), (&b_conv_w, 0)],
+            Some(&conv_p),
+        );
+        let rec_p = GdpRecurrenceParams {
+            num_tokens: t_len as u32,
+            n_heads: n_heads as u32,
+            qk_head_dim: qk_dim as u32,
+            v_head_dim: v_dim as u32,
+            num_householder: h_steps as u32,
+            qkv_stride: qkv_stride as u32,
+            decay_beta_stride: db_stride as u32,
+            q_scale,
+        };
+        cmd.dispatch(
+            &pipes.gdp_delta_h3,
+            (n_heads as u32, 1, 1),
+            (128, 1, 1),
+            &[
+                (&b_qkv, 0),
+                (&b_db, 0),
+                (&b_alog, 0),
+                (&b_dt, 0),
+                (&b_ssm, 0),
+                (&b_out, 0),
+            ],
+            Some(&rec_p),
+        );
+        let gn_p = GdpGatedNormParams {
+            num_tokens: t_len as u32,
+            n_heads: n_heads as u32,
+            head_v_dim: v_dim as u32,
+            gate_stride: qkv_stride as u32,
+            gate_offset: conv_dim as u32,
+            eps: 1e-5,
+        };
+        cmd.dispatch(
+            &pipes.gdp_mamba2_norm,
+            (n_heads as u32, t_len as u32, 1),
+            (32, 1, 1),
+            &[(&b_out, 0), (&b_qkv, 0), (&b_onorm, 0)],
+            Some(&gn_p),
+        );
+        cmd.commit_and_wait().expect("gpu");
+
+        let max_ssm_err = b_ssm
+            .as_f32()
+            .iter()
+            .zip(&ssm_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_out_err = from_bf16_buf(&b_out)
+            .iter()
+            .zip(&out_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_ssm_err < 1e-4, "GDP ssm max err {max_ssm_err}");
+        assert!(
+            max_out_err < 2e-2,
+            "GDP gated norm out max err {max_out_err}"
+        );
+    }
+
+    #[test]
+    fn metal_mistral5_moe_router_and_mxfp4_parity() {
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let pipes = Mistral5Pipelines::compile(&dev).expect("compile");
+
+        let m = 2usize;
+        let num_experts = 16usize;
+        let topk = 4usize;
+        let latent_dim = 128usize; // 4 blocks of 32
+        let hidden_dim = 256usize; // 8 blocks of 32
+        let routed_scale = 3.16f32;
+        let clamp_scale = 16.0f32;
+
+        let logits = det_vec(m * num_experts, 30, 2.0);
+        let biases = det_vec(num_experts, 31, 0.3);
+        let latent_in: Vec<f32> = det_vec(m * latent_dim, 32, 0.5)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+
+        // Deterministic OCP MXFP4 weights & E8M0 scales
+        let e2m1 = [
+            0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0,
+            -6.0,
+        ];
+        let mut s_rng = 12345u64;
+        let mut next_u8 = || -> u8 {
+            s_rng = s_rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (s_rng >> 56) as u8
+        };
+        let w1_q: Vec<u8> = (0..num_experts * hidden_dim * (latent_dim / 2))
+            .map(|_| next_u8())
+            .collect();
+        let w1_s: Vec<u8> = (0..num_experts * hidden_dim * (latent_dim / 32))
+            .map(|_| 124 + (next_u8() % 5))
+            .collect();
+        let w2_q: Vec<u8> = (0..num_experts * latent_dim * (hidden_dim / 2))
+            .map(|_| next_u8())
+            .collect();
+        let w2_s: Vec<u8> = (0..num_experts * latent_dim * (hidden_dim / 32))
+            .map(|_| 122 + (next_u8() % 5))
+            .collect();
+
+        // CPU reference
+        let sig = |x: f32| 1.0 / (1.0 + (-x).exp());
+        let mut ids_ref = vec![0u32; m * topk];
+        let mut wts_ref = vec![0.0f32; m * topk];
+        let mut out_ref = vec![0.0f32; m * latent_dim];
+
+        for row in 0..m {
+            let mut scored: Vec<(usize, f32, f32)> = (0..num_experts)
+                .map(|e| {
+                    let sc = sig(logits[row * num_experts + e]);
+                    (e, sc + biases[e], sc)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let wsum: f32 = scored[..topk].iter().map(|x| x.2).sum();
+            for k in 0..topk {
+                let (e, _, sc) = scored[k];
+                let wt = sc / wsum * routed_scale;
+                ids_ref[row * topk + k] = e as u32;
+                wts_ref[row * topk + k] = wt;
+
+                // W1 + clamped ReLU2
+                let mut h = vec![0.0f32; hidden_dim];
+                for n in 0..hidden_dim {
+                    let mut acc = 0.0f32;
+                    for blk in 0..(latent_dim / 32) {
+                        let sc_b = f32::from_bits(
+                            u32::from(w1_s[(e * hidden_dim + n) * (latent_dim / 32) + blk]) << 23,
+                        );
+                        let q_base = (e * hidden_dim + n) * (latent_dim / 2) + blk * 16;
+                        let mut sub = 0.0f32;
+                        for b in 0..16 {
+                            let byte = w1_q[q_base + b];
+                            sub += e2m1[usize::from(byte & 0xF)]
+                                * latent_in[row * latent_dim + blk * 32 + b * 2];
+                            sub += e2m1[usize::from(byte >> 4)]
+                                * latent_in[row * latent_dim + blk * 32 + b * 2 + 1];
+                        }
+                        acc += sub * sc_b;
+                    }
+                    let c = bf16::from_f32(clamp_scale * (acc / clamp_scale).tanh()).to_f32();
+                    let r = c.max(0.0);
+                    h[n] = bf16::from_f32(r * r).to_f32();
+                }
+
+                // W2 + weighted combine
+                for d in 0..latent_dim {
+                    let mut acc = 0.0f32;
+                    for blk in 0..(hidden_dim / 32) {
+                        let sc_b = f32::from_bits(
+                            u32::from(w2_s[(e * latent_dim + d) * (hidden_dim / 32) + blk]) << 23,
+                        );
+                        let q_base = (e * latent_dim + d) * (hidden_dim / 2) + blk * 16;
+                        let mut sub = 0.0f32;
+                        for b in 0..16 {
+                            let byte = w2_q[q_base + b];
+                            sub += e2m1[usize::from(byte & 0xF)] * h[blk * 32 + b * 2];
+                            sub += e2m1[usize::from(byte >> 4)] * h[blk * 32 + b * 2 + 1];
+                        }
+                        acc += sub * sc_b;
+                    }
+                    out_ref[row * latent_dim + d] += wt * acc;
+                }
+            }
+        }
+
+        let b_logits = dev.buffer_from_f32(&logits).expect("buf");
+        let b_biases = dev.buffer_from_f32(&biases).expect("buf");
+        let b_ids = dev.alloc_buffer(m * topk * 4).expect("buf");
+        let b_wts = dev.alloc_buffer(m * topk * 4).expect("buf");
+        let b_lin = dev
+            .buffer_from_bytes(&to_bf16_bytes(&latent_in))
+            .expect("buf");
+        let b_w1q = dev.buffer_from_bytes(&w1_q).expect("buf");
+        let b_w1s = dev.buffer_from_bytes(&w1_s).expect("buf");
+        let b_w2q = dev.buffer_from_bytes(&w2_q).expect("buf");
+        let b_w2s = dev.buffer_from_bytes(&w2_s).expect("buf");
+        let b_eh = dev.alloc_buffer(m * topk * hidden_dim * 2).expect("buf");
+        let b_lout = dev.alloc_buffer(m * latent_dim * 2).expect("buf");
+
+        let mut cmd = dev.begin_cmd().expect("cmd");
+        let rt_p = RouterTopkParams {
+            num_tokens: m as u32,
+            num_experts: num_experts as u32,
+            topk: topk as u32,
+            bias_on_logits: 0,
+            routed_scale,
+        };
+        cmd.dispatch(
+            &pipes.moe_sigmoid_bias_topk,
+            (m as u32, 1, 1),
+            (128, 1, 1),
+            &[(&b_logits, 0), (&b_biases, 0), (&b_ids, 0), (&b_wts, 0)],
+            Some(&rt_p),
+        );
+        let w1_p = MoeMxfp4W1Params {
+            num_tokens: m as u32,
+            topk: topk as u32,
+            latent_dim: latent_dim as u32,
+            hidden_dim: hidden_dim as u32,
+            clamp_scale,
+            inv_clamp_scale: 1.0 / clamp_scale,
+        };
+        cmd.dispatch(
+            &pipes.moe_mxfp4_w1_act,
+            ((hidden_dim as u32).div_ceil(4), topk as u32, m as u32),
+            (128, 1, 1),
+            &[
+                (&b_lin, 0),
+                (&b_ids, 0),
+                (&b_w1q, 0),
+                (&b_w1s, 0),
+                (&b_eh, 0),
+            ],
+            Some(&w1_p),
+        );
+        let w2_p = MoeMxfp4W2Params {
+            num_tokens: m as u32,
+            topk: topk as u32,
+            latent_dim: latent_dim as u32,
+            hidden_dim: hidden_dim as u32,
+        };
+        cmd.dispatch(
+            &pipes.moe_mxfp4_w2_combine,
+            ((latent_dim as u32).div_ceil(4), m as u32, 1),
+            (128, 1, 1),
+            &[
+                (&b_eh, 0),
+                (&b_ids, 0),
+                (&b_wts, 0),
+                (&b_w2q, 0),
+                (&b_w2s, 0),
+                (&b_lout, 0),
+            ],
+            Some(&w2_p),
+        );
+        cmd.commit_and_wait().expect("gpu");
+
+        assert_eq!(
+            b_ids.as_u32(),
+            ids_ref.as_slice(),
+            "router topk_ids mismatch"
+        );
+        let max_w_err = b_wts
+            .as_f32()
+            .iter()
+            .zip(&wts_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_w_err < 1e-5, "router weights max err {max_w_err}");
+
+        let got_out = from_bf16_buf(&b_lout);
+        let max_rel = got_out
+            .iter()
+            .zip(&out_ref)
+            .map(|(a, b)| (a - b).abs() / b.abs().max(1.0))
+            .fold(0.0f32, f32::max);
+        assert!(max_rel < 2e-2, "MXFP4 MoE max rel err {max_rel}");
+    }
+
+    #[test]
+    fn metal_mistral5_dsa_mqa_and_sparse_indexer_parity() {
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let pipes = Mistral5Pipelines::compile(&dev).expect("compile");
+
+        // Test sparse mode with seq_len = 20, topk = 8 so both indexer scores + topk + MQA run!
+        let seq_len = 20usize;
+        let topk = 8usize;
+        let n_heads = 4usize;
+        let head_dim = 256usize;
+        let qkv_stride = n_heads * head_dim + 2 * head_dim;
+        let idx_dim = 128usize;
+        let idx_heads = 4usize;
+        let kw_stride = idx_dim + idx_heads;
+        let scale = (head_dim as f32).sqrt().recip();
+        let w_scale = ((idx_dim * idx_heads) as f32).sqrt().recip();
+
+        let k_cache: Vec<f32> = det_vec(seq_len * head_dim, 40, 0.4)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let v_cache: Vec<f32> = det_vec(seq_len * head_dim, 41, 0.4)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let idx_k: Vec<f32> = det_vec(seq_len * idx_dim, 42, 0.5)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let qkv: Vec<f32> = det_vec(qkv_stride, 43, 0.4)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let q_idx: Vec<f32> = det_vec(idx_heads * idx_dim, 44, 0.5)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let kw: Vec<f32> = det_vec(kw_stride, 45, 0.5)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+
+        // CPU reference for query at start_pos = seq_len - 1
+        let q_pos = seq_len - 1;
+        let mut sc_ref = vec![0.0f32; seq_len];
+        for t in 0..seq_len {
+            if t == q_pos {
+                sc_ref[t] = f32::INFINITY;
+            } else {
+                let mut sum = 0.0f32;
+                for h in 0..idx_heads {
+                    let dot: f32 = (0..idx_dim)
+                        .map(|d| q_idx[h * idx_dim + d] * idx_k[t * idx_dim + d])
+                        .sum();
+                    sum += kw[idx_dim + h] * w_scale * dot.max(0.0);
+                }
+                sc_ref[t] = sum;
+            }
+        }
+        let mut order: Vec<(usize, f32)> = sc_ref.iter().copied().enumerate().collect();
+        order.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let topk_ref: Vec<usize> = order[..topk].iter().map(|x| x.0).collect();
+
+        let mut attn_ref = vec![0.0f32; n_heads * head_dim];
+        for h in 0..n_heads {
+            let mut logits = Vec::with_capacity(topk);
+            for &kp in &topk_ref {
+                let dot: f32 = (0..head_dim)
+                    .map(|d| qkv[h * head_dim + d] * k_cache[kp * head_dim + d])
+                    .sum();
+                logits.push(dot * scale);
+            }
+            let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = logits.iter().map(|v| (v - mx).exp()).collect();
+            let lsum: f32 = exps.iter().sum();
+            for d in 0..head_dim {
+                let mut acc = 0.0f32;
+                for (i, &kp) in topk_ref.iter().enumerate() {
+                    acc += (exps[i] / lsum) * v_cache[kp * head_dim + d];
+                }
+                attn_ref[h * head_dim + d] = acc;
+            }
+        }
+
+        let b_qkv = dev.buffer_from_bytes(&to_bf16_bytes(&qkv)).expect("buf");
+        let b_k = dev
+            .buffer_from_bytes(&to_bf16_bytes(&k_cache))
+            .expect("buf");
+        let b_v = dev
+            .buffer_from_bytes(&to_bf16_bytes(&v_cache))
+            .expect("buf");
+        let b_ik = dev.buffer_from_bytes(&to_bf16_bytes(&idx_k)).expect("buf");
+        let b_qi = dev.buffer_from_bytes(&to_bf16_bytes(&q_idx)).expect("buf");
+        let b_kw = dev.buffer_from_bytes(&to_bf16_bytes(&kw)).expect("buf");
+        let b_scores = dev.alloc_buffer(seq_len * 4).expect("buf");
+        let b_topk = dev.alloc_buffer(topk * 4).expect("buf");
+        let b_out = dev.alloc_buffer(n_heads * head_dim * 2).expect("buf");
+
+        let mut cmd = dev.begin_cmd().expect("cmd");
+        let sc_p = DsaIndexerScoreParams {
+            num_tokens: 1,
+            start_pos: q_pos as u32,
+            idx_heads: idx_heads as u32,
+            idx_dim: idx_dim as u32,
+            kw_stride: kw_stride as u32,
+            score_stride: seq_len as u32,
+            weights_scale: w_scale,
+        };
+        cmd.dispatch(
+            &pipes.dsa_indexer_scores,
+            ((seq_len as u32).div_ceil(4), 1, 1),
+            (128, 1, 1),
+            &[(&b_qi, 0), (&b_kw, 0), (&b_ik, 0), (&b_scores, 0)],
+            Some(&sc_p),
+        );
+        let tk_p = DsaTopkParams {
+            num_tokens: 1,
+            start_pos: q_pos as u32,
+            topk: topk as u32,
+            score_stride: seq_len as u32,
+        };
+        cmd.dispatch(
+            &pipes.dsa_indexer_topk,
+            (1, 1, 1),
+            (256, 1, 1),
+            &[(&b_scores, 0), (&b_topk, 0)],
+            Some(&tk_p),
+        );
+        let attn_p = DsaAttnParams {
+            num_tokens: 1,
+            start_pos: q_pos as u32,
+            n_heads: n_heads as u32,
+            head_dim: head_dim as u32,
+            qkv_stride: qkv_stride as u32,
+            topk: topk as u32,
+            scale,
+        };
+        cmd.dispatch(
+            &pipes.dsa_mqa_attention,
+            (n_heads as u32, 1, 1),
+            (128, 1, 1),
+            &[(&b_qkv, 0), (&b_k, 0), (&b_v, 0), (&b_topk, 0), (&b_out, 0)],
+            Some(&attn_p),
+        );
+        cmd.commit_and_wait().expect("gpu");
+
+        let mut got_set: Vec<usize> = b_topk.as_u32().iter().map(|&x| x as usize).collect();
+        let mut ref_set = topk_ref.clone();
+        got_set.sort_unstable();
+        ref_set.sort_unstable();
+        assert_eq!(got_set, ref_set, "DSA indexer topk set mismatch");
+
+        let got_out = from_bf16_buf(&b_out);
+        let max_err = got_out
+            .iter()
+            .zip(&attn_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-2, "DSA sparse MQA max err {max_err}");
+    }
+}

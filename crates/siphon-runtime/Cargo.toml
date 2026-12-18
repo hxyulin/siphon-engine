@@ -34,6 +34,11 @@ half.workspace = true
 siphon.workspace = true
 safetensors.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+half.workspace = true
+safetensors.workspace = true
+siphon.workspace = true
+
 [build-dependencies]
 jobserver = "0.1"
 sha2.workspace = true

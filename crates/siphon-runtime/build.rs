@@ -146,6 +146,57 @@ fn main() {
     if target_linux_x86_64 {
         build_cpu_moe_avx512();
     }
+
+    let target_macos = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && env::var_os("DOCS_RS").is_none();
+    if target_macos {
+        build_metal_bridge();
+    }
+}
+
+fn build_metal_bridge() {
+    let src = "src/metal/bridge.mm";
+    println!("cargo::rerun-if-changed={src}");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let obj = out_dir.join("siphon_metal_bridge.o");
+    let lib = out_dir.join("libsiphon_metal_bridge.a");
+
+    let status = Command::new("clang++")
+        .args([
+            "-std=c++17",
+            "-O3",
+            "-fobjc-arc",
+            "-Wall",
+            "-Wextra",
+            "-c",
+            src,
+            "-o",
+        ])
+        .arg(&obj)
+        .status()
+        .unwrap_or_else(|e| panic!("failed to invoke `clang++` for {src}: {e}"));
+    assert!(
+        status.success(),
+        "`clang++` failed to compile {src} (status: {status})"
+    );
+
+    let ar_status = Command::new("ar")
+        .args(["rcs"])
+        .arg(&lib)
+        .arg(&obj)
+        .status()
+        .expect("failed to invoke `ar` to archive libsiphon_metal_bridge.a");
+    assert!(
+        ar_status.success(),
+        "`ar` failed to archive {} (status: {ar_status})",
+        lib.display()
+    );
+
+    println!("cargo::rustc-link-search=native={}", out_dir.display());
+    println!("cargo::rustc-link-lib=static=siphon_metal_bridge");
+    println!("cargo::rustc-link-lib=c++");
+    println!("cargo::rustc-link-lib=framework=Metal");
+    println!("cargo::rustc-link-lib=framework=Foundation");
 }
 
 fn build_cpu_moe_avx512() {
