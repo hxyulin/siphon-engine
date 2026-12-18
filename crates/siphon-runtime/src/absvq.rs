@@ -34,8 +34,11 @@ pub enum Mistral5KvPrecision {
     /// Exact BF16 K/V cache (`1,024 B/tok/layer`).
     #[default]
     Bf16,
-    /// Block-16 NVFP4 (`E2M1` nibbles + `F16` scales, `320 B/tok/layer`, 3.2x smaller; `KL ~ 0.0058`).
+    /// Block-16 NVFP4 (`E2M1` nibbles + `F16` scales, `320 B/tok/layer` + `132 B` FP8 indexer; `KL ~ 0.0058`).
     Nvfp4,
+    /// Zero-copy PCIe UVA host-pinned block-16 NVFP4 K/V (`0 B` VRAM for K/V, `132 B/tok/layer` FP8 indexer
+    /// in VRAM -> unlocks 256K–1M context inside 32 GB RTX 5090 with `< 0.2 ms` sparse top-2048 fetch).
+    Nvfp4Host,
 }
 
 /// Per-matrix (`W1` or `W2`) storage format for Mistral 5 routed MoE experts.

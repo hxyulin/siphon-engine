@@ -9,7 +9,7 @@ use crate::gpu::{Cubins, KernelArgs};
 
 use super::weights::WeightMatrix;
 
-/// Loaded CUDA functions for all 40 Mistral 5 (`NemoChonk`) kernels from Laminar's `"mistral5"` module.
+/// Loaded CUDA functions for all 47 Mistral 5 (`NemoChonk`) kernels from Laminar's `"mistral5"` module.
 pub(crate) struct Mistral5Kernels {
     _module: Arc<CudaModule>,
     pub embed_wide_init: CudaFunction,
@@ -30,8 +30,11 @@ pub(crate) struct Mistral5Kernels {
     pub gdp_mamba2_norm: CudaFunction,
     pub dsa_kv_append: CudaFunction,
     pub dsa_kv_append_nvfp4: CudaFunction,
+    pub dsa_kv_gather_nvfp4: CudaFunction,
     pub dsa_idx_k_norm_append: CudaFunction,
+    pub dsa_idx_k_norm_append_fp8: CudaFunction,
     pub dsa_indexer_scores: CudaFunction,
+    pub dsa_indexer_scores_fp8: CudaFunction,
     pub dsa_indexer_topk: CudaFunction,
     pub dsa_mqa_attention: CudaFunction,
     pub dsa_mqa_attention_nvfp4: CudaFunction,
@@ -41,14 +44,15 @@ pub(crate) struct Mistral5Kernels {
     pub moe_mxfp4_w2_combine: CudaFunction,
     pub moe_nvfp4_w1_act: CudaFunction,
     pub moe_nvfp4_w2_combine: CudaFunction,
-    pub moe_absvq4d256_w1_act: CudaFunction,
     pub moe_absvq4d256_w2_combine: CudaFunction,
-    pub moe_absvq256_w1_act: CudaFunction,
-    pub moe_absvq256_w2_combine: CudaFunction,
     pub moe_absvq8d16_w1_act: CudaFunction,
-    pub moe_absvq8d16_w2_combine: CudaFunction,
     pub moe_absvq4096_w1_act: CudaFunction,
     pub moe_absvq4096_w2_combine: CudaFunction,
+    pub fwht256_bf16_to_f32: CudaFunction,
+    pub moe_absvq4d256_w1_act_rot: CudaFunction,
+    pub moe_absvq8d16_w2_combine_rot: CudaFunction,
+    pub moe_absvq256_w1_act_rot: CudaFunction,
+    pub moe_absvq256_w2_combine_rot: CudaFunction,
     pub copy_f32: CudaFunction,
     pub mtp_embed_concat_norm: CudaFunction,
     pub add_rmsnorm_bf16: CudaFunction,
@@ -77,8 +81,11 @@ impl Mistral5Kernels {
             gdp_mamba2_norm: f("ml5_gdp_mamba2_gated_rmsnorm")?,
             dsa_kv_append: f("ml5_dsa_kv_append")?,
             dsa_kv_append_nvfp4: f("ml5_dsa_kv_append_nvfp4")?,
+            dsa_kv_gather_nvfp4: f("ml5_dsa_kv_gather_nvfp4")?,
             dsa_idx_k_norm_append: f("ml5_dsa_idx_k_norm_append")?,
+            dsa_idx_k_norm_append_fp8: f("ml5_dsa_idx_k_norm_append_fp8")?,
             dsa_indexer_scores: f("ml5_dsa_indexer_scores")?,
+            dsa_indexer_scores_fp8: f("ml5_dsa_indexer_scores_fp8")?,
             dsa_indexer_topk: f("ml5_dsa_indexer_topk")?,
             dsa_mqa_attention: f("ml5_dsa_mqa_attention")?,
             dsa_mqa_attention_nvfp4: f("ml5_dsa_mqa_attention_nvfp4")?,
@@ -88,14 +95,15 @@ impl Mistral5Kernels {
             moe_mxfp4_w2_combine: f("ml5_moe_mxfp4_w2_combine")?,
             moe_nvfp4_w1_act: f("ml5_moe_nvfp4_w1_act")?,
             moe_nvfp4_w2_combine: f("ml5_moe_nvfp4_w2_combine")?,
-            moe_absvq4d256_w1_act: f("ml5_moe_absvq4d256_w1_act")?,
             moe_absvq4d256_w2_combine: f("ml5_moe_absvq4d256_w2_combine")?,
-            moe_absvq256_w1_act: f("ml5_moe_absvq256_w1_act")?,
-            moe_absvq256_w2_combine: f("ml5_moe_absvq256_w2_combine")?,
             moe_absvq8d16_w1_act: f("ml5_moe_absvq8d16_w1_act")?,
-            moe_absvq8d16_w2_combine: f("ml5_moe_absvq8d16_w2_combine")?,
             moe_absvq4096_w1_act: f("ml5_moe_absvq4096_w1_act")?,
             moe_absvq4096_w2_combine: f("ml5_moe_absvq4096_w2_combine")?,
+            fwht256_bf16_to_f32: f("ml5_fwht256_bf16_to_f32")?,
+            moe_absvq4d256_w1_act_rot: f("ml5_moe_absvq4d256_w1_act_rot")?,
+            moe_absvq8d16_w2_combine_rot: f("ml5_moe_absvq8d16_w2_combine_rot")?,
+            moe_absvq256_w1_act_rot: f("ml5_moe_absvq256_w1_act_rot")?,
+            moe_absvq256_w2_combine_rot: f("ml5_moe_absvq256_w2_combine_rot")?,
             copy_f32: f("ml5_copy_f32")?,
             mtp_embed_concat_norm: f("ml5_mtp_embed_concat_norm")?,
             add_rmsnorm_bf16: f("ml5_add_rmsnorm_bf16")?,
@@ -447,12 +455,12 @@ pub(crate) fn launch_wide_residual_op(
         .f32(read2_logit[1])
         .f32(read2_logit[2])
         .f32(read2_logit[3]);
-    // SAFETY: arguments match `ml5_wide_residual_op` ABI in `stdlib/mistral5.lam`.
+    // SAFETY: arguments match `ml5_wide_residual_op` ABI in `stdlib/mistral5.lam` (autotuned 768 threads).
     unsafe {
         args.launch(
             stream,
             &k.wide_residual_op,
-            cfg((num_tokens, 1, 1), (256, 1, 1)),
+            cfg((num_tokens, 1, 1), (768, 1, 1)),
         )
     }
 }

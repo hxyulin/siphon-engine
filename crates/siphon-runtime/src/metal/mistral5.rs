@@ -1996,7 +1996,7 @@ impl DsaKvCache {
                 k_cache: dev.alloc_buffer(capacity * head_dim * 2)?,
                 v_cache: dev.alloc_buffer(capacity * head_dim * 2)?,
             }),
-            Mistral5KvPrecision::Nvfp4 => Ok(Self::Nvfp4 {
+            Mistral5KvPrecision::Nvfp4 | Mistral5KvPrecision::Nvfp4Host => Ok(Self::Nvfp4 {
                 k_q: dev.alloc_buffer(capacity * (head_dim / 2))?,
                 k_s: dev.alloc_buffer(capacity * (head_dim / 16) * 2)?,
                 v_q: dev.alloc_buffer(capacity * (head_dim / 2))?,

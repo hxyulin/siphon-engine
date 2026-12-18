@@ -66,7 +66,9 @@ pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine>
     } else {
         Mistral5DensePrecision::Bf16
     };
-    let kv_precision = if options.kv == "nvfp4" {
+    let kv_precision = if options.kv == "nvfp4-host" {
+        Mistral5KvPrecision::Nvfp4Host
+    } else if options.kv == "nvfp4" {
         Mistral5KvPrecision::Nvfp4
     } else if options.kv == "bf16" {
         Mistral5KvPrecision::Bf16

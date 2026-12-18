@@ -12,7 +12,7 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use siphon::Mistral5Config;
 use siphon_kernels::{Mistral5Profile, ModelKernelProfile};
 
-use crate::gpu::{Cubins, Gpu, KernelArgs};
+use crate::gpu::{Cubins, Gpu, HostMapped, KernelArgs};
 
 use self::{
     kernels::{
@@ -43,6 +43,9 @@ struct GdpState {
     ssm_elems: usize,
 }
 
+/// Maximum rows computed simultaneously in `scratch.idx_scores` (`8 * 512K * 4B = 16 MiB`).
+const IDX_SCORE_CHUNK: usize = 8;
+
 enum DsaKvCache {
     Bf16 {
         k_cache: CudaSlice<u8>,
@@ -53,6 +56,12 @@ enum DsaKvCache {
         k_s: CudaSlice<u8>,
         v_q: CudaSlice<u8>,
         v_s: CudaSlice<u8>,
+    },
+    Nvfp4Host {
+        k_q: HostMapped<u8>,
+        k_s: HostMapped<u8>,
+        v_q: HostMapped<u8>,
+        v_s: HostMapped<u8>,
     },
 }
 
@@ -74,13 +83,44 @@ impl DsaKvCache {
                 v_q: stream.alloc_zeros::<u8>(capacity * (head_dim / 2))?,
                 v_s: stream.alloc_zeros::<u8>(capacity * (head_dim / 16) * 2)?,
             }),
+            Mistral5KvPrecision::Nvfp4Host => Ok(Self::Nvfp4Host {
+                k_q: HostMapped::alloc_zeros(stream, capacity * (head_dim / 2))?,
+                k_s: HostMapped::alloc_zeros(stream, capacity * (head_dim / 16) * 2)?,
+                v_q: HostMapped::alloc_zeros(stream, capacity * (head_dim / 2))?,
+                v_s: HostMapped::alloc_zeros(stream, capacity * (head_dim / 16) * 2)?,
+            }),
+        }
+    }
+}
+
+enum IdxKCache {
+    Bf16(CudaSlice<u8>),
+    Fp8 { q: CudaSlice<u8>, s: CudaSlice<u8> },
+}
+
+impl IdxKCache {
+    fn alloc(
+        stream: &std::sync::Arc<CudaStream>,
+        capacity: usize,
+        idx_dim: usize,
+        use_fp8: bool,
+    ) -> Result<Self> {
+        if use_fp8 {
+            Ok(Self::Fp8 {
+                q: stream.alloc_zeros::<u8>(capacity * idx_dim)?,
+                s: stream.alloc_zeros::<u8>(capacity * 4)?,
+            })
+        } else {
+            Ok(Self::Bf16(
+                stream.alloc_zeros::<u8>(capacity * idx_dim * 2)?,
+            ))
         }
     }
 }
 
 struct DsaState {
     kv: DsaKvCache,
-    idx_k_cache: Option<CudaSlice<u8>>,
+    idx_k_cache: Option<IdxKCache>,
 }
 
 struct Mistral5MtpState {
@@ -133,6 +173,13 @@ enum LogitsMode {
     TargetHiddenAndAll,
 }
 
+struct KvStageScratch {
+    k_q: CudaSlice<u8>,
+    k_s: CudaSlice<u8>,
+    v_q: CudaSlice<u8>,
+    v_s: CudaSlice<u8>,
+}
+
 struct ScratchBuffers {
     token_ids: CudaSlice<u8>,
     embed_gathered: CudaSlice<u8>,
@@ -148,12 +195,14 @@ struct ScratchBuffers {
     idx_kw: CudaSlice<u8>,
     idx_scores: CudaSlice<u8>,
     topk_indices: CudaSlice<u8>,
+    kv_stage: Option<KvStageScratch>,
     ffn_hidden: CudaSlice<u8>,
     ffn_out: CudaSlice<u8>,
     router_logits: CudaSlice<u8>,
     moe_topk_ids: CudaSlice<u8>,
     moe_topk_weights: CudaSlice<u8>,
     moe_latent_in: CudaSlice<u8>,
+    moe_rot_buf: CudaSlice<u8>,
     moe_expert_hidden: CudaSlice<u8>,
     moe_latent_out: CudaSlice<u8>,
     moe_routed_out: CudaSlice<u8>,
@@ -308,6 +357,41 @@ impl Mistral5CudaModel {
             .mtp
             .as_ref()
             .map_or(1, |m| (m.depth + 1).clamp(1, 8));
+        // Auto-promote NVFP4 KV to zero-copy UVA host-pinned memory when remaining VRAM is
+        // tight (e.g. 256K-1M context on a 32 GB RTX 5090), keeping the compact FP8 indexer
+        // (132 B/tok/layer = 0.58 GiB @ 512K) resident in VRAM for fast top-2048 selection.
+        let n_dsa_layers = weights
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.mixer, MixerWeights::Dsa(_)))
+            .count()
+            + usize::from(weights.mtp.is_some());
+        let kv_precision = if kv_precision == Mistral5KvPrecision::Nvfp4 {
+            let free_vram = stream
+                .context()
+                .mem_get_info()
+                .map_or(usize::MAX, |(f, _)| f);
+            let on_gpu_kv_bytes =
+                n_dsa_layers * capacity * (config.head_dim + (config.head_dim / 4));
+            let fp8_idx_bytes = n_dsa_layers * capacity * (idx_dim + 4);
+            let gdp_scratch_headroom = 512 * 1024 * 1024;
+            if free_vram < on_gpu_kv_bytes + fp8_idx_bytes + gdp_scratch_headroom {
+                eprintln!(
+                    "[mistral5-cuda] auto-selected zero-copy UVA Nvfp4Host KV + FP8 indexer for capacity={capacity} (free VRAM {:.2} GiB)",
+                    free_vram as f64 / (1024.0 * 1024.0 * 1024.0)
+                );
+                Mistral5KvPrecision::Nvfp4Host
+            } else {
+                kv_precision
+            }
+        } else {
+            kv_precision
+        };
+        let use_fp8_idx = matches!(
+            kv_precision,
+            Mistral5KvPrecision::Nvfp4 | Mistral5KvPrecision::Nvfp4Host
+        );
+
         let mut gdp_states = Vec::with_capacity(weights.blocks.len());
         let mut dsa_states = Vec::with_capacity(weights.blocks.len());
         for blk in &weights.blocks {
@@ -329,7 +413,7 @@ impl Mistral5CudaModel {
                 MixerWeights::Dsa(dsa_w) => {
                     let kv = DsaKvCache::alloc(stream, capacity, config.head_dim, kv_precision)?;
                     let idx_k_cache = if dsa_w.indexer.is_some() {
-                        Some(stream.alloc_zeros::<u8>(capacity * idx_dim * 2)?)
+                        Some(IdxKCache::alloc(stream, capacity, idx_dim, use_fp8_idx)?)
                     } else {
                         None
                     };
@@ -344,7 +428,12 @@ impl Mistral5CudaModel {
             let mtp_idx_dim = mtp_w.dsa_cfg.head_dim;
             let kv = DsaKvCache::alloc(stream, capacity, config.head_dim, kv_precision)?;
             let idx_k_cache = if mtp_w.dsa.indexer.is_some() {
-                Some(stream.alloc_zeros::<u8>(capacity * mtp_idx_dim * 2)?)
+                Some(IdxKCache::alloc(
+                    stream,
+                    capacity,
+                    mtp_idx_dim,
+                    use_fp8_idx,
+                )?)
             } else {
                 None
             };
@@ -366,6 +455,22 @@ impl Mistral5CudaModel {
         let max_qkv_stride = gdp_qkv_stride.max(dsa_qkv_stride).max(dim);
         let max_mixer_tmp = gdp_out_dim.max(dsa_out_dim).max(dim);
 
+        let kv_stage_cap = topk_dsa
+            .max(weights.mtp.as_ref().map_or(0, |m| m.dsa_cfg.topk))
+            .max(1);
+        let kv_stage = if kv_precision == Mistral5KvPrecision::Nvfp4Host {
+            let q_bytes = kv_stage_cap * (config.head_dim / 2);
+            let s_bytes = kv_stage_cap * (config.head_dim / 16) * 2;
+            Some(KvStageScratch {
+                k_q: stream.alloc_zeros::<u8>(q_bytes)?,
+                k_s: stream.alloc_zeros::<u8>(s_bytes)?,
+                v_q: stream.alloc_zeros::<u8>(q_bytes)?,
+                v_s: stream.alloc_zeros::<u8>(s_bytes)?,
+            })
+        } else {
+            None
+        };
+
         let scratch = ScratchBuffers {
             token_ids: stream.alloc_zeros::<u8>(max_chunk * 4)?,
             embed_gathered: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
@@ -379,14 +484,17 @@ impl Mistral5CudaModel {
             idx_q_norm: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
             idx_q: stream.alloc_zeros::<u8>(max_chunk * idx_heads * idx_dim * 2)?,
             idx_kw: stream.alloc_zeros::<u8>(max_chunk * (idx_dim + idx_heads) * 2)?,
-            idx_scores: stream.alloc_zeros::<u8>(max_chunk * capacity * 4)?,
+            idx_scores: stream.alloc_zeros::<u8>(IDX_SCORE_CHUNK.min(max_chunk) * capacity * 4)?,
             topk_indices: stream.alloc_zeros::<u8>(max_chunk * topk_dsa * 4)?,
+            kv_stage,
             ffn_hidden: stream.alloc_zeros::<u8>(max_chunk * max_ffn_hidden * 2)?,
             ffn_out: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
             router_logits: stream.alloc_zeros::<u8>(max_chunk * num_experts * 4)?,
             moe_topk_ids: stream.alloc_zeros::<u8>(max_chunk * moe_topk * 4)?,
             moe_topk_weights: stream.alloc_zeros::<u8>(max_chunk * moe_topk * 4)?,
             moe_latent_in: stream.alloc_zeros::<u8>(max_chunk * moe_latent * 2)?,
+            moe_rot_buf: stream
+                .alloc_zeros::<u8>(max_chunk * (moe_topk * moe_hidden).max(moe_latent) * 4)?,
             moe_expert_hidden: stream.alloc_zeros::<u8>(max_chunk * moe_topk * moe_hidden * 2)?,
             moe_latent_out: stream.alloc_zeros::<u8>(max_chunk * moe_latent * 2)?,
             moe_routed_out: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
@@ -1256,26 +1364,19 @@ impl Mistral5CudaModel {
                             0,
                             0,
                         )?;
-                        {
-                            let mut args = KernelArgs::default();
-                            args.u64(ptr_at(&self.scratch.idx_kw, stream, 0))
-                                .u64(ptr_at(&idx_w.k_norm_w, stream, 0))
-                                .u64(ptr_at(&idx_w.k_norm_b, stream, 0))
-                                .u64(ptr_at(idx_k_cache, stream, 0))
-                                .u32(m)
-                                .u32(start_pos as u32)
-                                .u32(idx_dim)
-                                .u32(kw_stride)
-                                .f32(dsa_cfg.norm_eps);
-                            // SAFETY: arguments match `ml5_dsa_idx_k_norm_append` ABI.
-                            unsafe {
-                                args.launch(
-                                    stream,
-                                    &k.dsa_idx_k_norm_append,
-                                    cfg((m, 1, 1), (128, 1, 1)),
-                                )?;
-                            }
-                        }
+                        launch_dsa_indexer_append(
+                            stream,
+                            k,
+                            &self.scratch.idx_kw,
+                            &idx_w.k_norm_w,
+                            &idx_w.k_norm_b,
+                            idx_k_cache,
+                            m,
+                            start_pos as u32,
+                            idx_dim,
+                            kw_stride,
+                            dsa_cfg.norm_eps,
+                        )?;
                         if start_pos + t_len > dsa_cfg.topk {
                             {
                                 let mut args = KernelArgs::default();
@@ -1309,49 +1410,22 @@ impl Mistral5CudaModel {
                                 0,
                                 0,
                             )?;
-                            let max_k_len = (start_pos + t_len) as u32;
-                            #[expect(clippy::cast_precision_loss, reason = "small dims")]
-                            let weights_scale =
-                                ((idx_dim as f32) * (idx_heads as f32)).sqrt().recip();
-                            {
-                                let mut args = KernelArgs::default();
-                                args.u64(ptr_at(&self.scratch.idx_q, stream, 0))
-                                    .u64(ptr_at(&self.scratch.idx_kw, stream, 0))
-                                    .u64(ptr_at(idx_k_cache, stream, 0))
-                                    .u64(ptr_at(&self.scratch.idx_scores, stream, 0))
-                                    .u32(m)
-                                    .u32(start_pos as u32)
-                                    .u32(idx_heads)
-                                    .u32(idx_dim)
-                                    .u32(kw_stride)
-                                    .u32(self.capacity as u32)
-                                    .f32(weights_scale);
-                                // SAFETY: arguments match `ml5_dsa_indexer_scores` ABI.
-                                unsafe {
-                                    args.launch(
-                                        stream,
-                                        &k.dsa_indexer_scores,
-                                        cfg((max_k_len.div_ceil(4), m, 1), (128, 1, 1)),
-                                    )?;
-                                }
-                            }
-                            {
-                                let mut args = KernelArgs::default();
-                                args.u64(ptr_at(&self.scratch.idx_scores, stream, 0))
-                                    .u64(ptr_at(&self.scratch.topk_indices, stream, 0))
-                                    .u32(m)
-                                    .u32(start_pos as u32)
-                                    .u32(topk)
-                                    .u32(self.capacity as u32);
-                                // SAFETY: arguments match `ml5_dsa_indexer_topk` ABI.
-                                unsafe {
-                                    args.launch(
-                                        stream,
-                                        &k.dsa_indexer_topk,
-                                        cfg((m, 1, 1), (256, 1, 1)),
-                                    )?;
-                                }
-                            }
+                            launch_dsa_indexer_scores_and_topk(
+                                stream,
+                                k,
+                                &self.scratch.idx_q,
+                                &self.scratch.idx_kw,
+                                idx_k_cache,
+                                &self.scratch.idx_scores,
+                                &self.scratch.topk_indices,
+                                m,
+                                start_pos as u32,
+                                idx_heads,
+                                idx_dim,
+                                kw_stride,
+                                topk,
+                                self.capacity as u32,
+                            )?;
                         }
                     }
 
@@ -1363,6 +1437,7 @@ impl Mistral5CudaModel {
                             k,
                             &self.scratch.qkv_buf,
                             &st.kv,
+                            self.scratch.kv_stage.as_ref(),
                             &self.scratch.topk_indices,
                             &self.scratch.mixer_tmp,
                             m,
@@ -2067,26 +2142,19 @@ impl Mistral5CudaModel {
                     0,
                     0,
                 )?;
-                {
-                    let mut args = KernelArgs::default();
-                    args.u64(ptr_at(&self.scratch.idx_kw, stream, 0))
-                        .u64(ptr_at(&idx_w.k_norm_w, stream, 0))
-                        .u64(ptr_at(&idx_w.k_norm_b, stream, 0))
-                        .u64(ptr_at(idx_k_cache, stream, 0))
-                        .u32(m)
-                        .u32(start_pos)
-                        .u32(idx_dim)
-                        .u32(kw_stride)
-                        .f32(dsa_cfg.norm_eps);
-                    // SAFETY: arguments match `ml5_dsa_idx_k_norm_append` ABI.
-                    unsafe {
-                        args.launch(
-                            stream,
-                            &k.dsa_idx_k_norm_append,
-                            cfg((m, 1, 1), (128, 1, 1)),
-                        )?;
-                    }
-                }
+                launch_dsa_indexer_append(
+                    stream,
+                    k,
+                    &self.scratch.idx_kw,
+                    &idx_w.k_norm_w,
+                    &idx_w.k_norm_b,
+                    idx_k_cache,
+                    m,
+                    start_pos,
+                    idx_dim,
+                    kw_stride,
+                    dsa_cfg.norm_eps,
+                )?;
                 if (start_pos + m) as usize > dsa_cfg.topk {
                     {
                         let mut args = KernelArgs::default();
@@ -2116,44 +2184,22 @@ impl Mistral5CudaModel {
                         0,
                         0,
                     )?;
-                    let max_k_len = start_pos + m;
-                    #[expect(clippy::cast_precision_loss, reason = "small dims")]
-                    let weights_scale = ((idx_dim as f32) * (idx_heads as f32)).sqrt().recip();
-                    {
-                        let mut args = KernelArgs::default();
-                        args.u64(ptr_at(&self.scratch.idx_q, stream, 0))
-                            .u64(ptr_at(&self.scratch.idx_kw, stream, 0))
-                            .u64(ptr_at(idx_k_cache, stream, 0))
-                            .u64(ptr_at(&self.scratch.idx_scores, stream, 0))
-                            .u32(m)
-                            .u32(start_pos)
-                            .u32(idx_heads)
-                            .u32(idx_dim)
-                            .u32(kw_stride)
-                            .u32(self.capacity as u32)
-                            .f32(weights_scale);
-                        // SAFETY: arguments match `ml5_dsa_indexer_scores` ABI.
-                        unsafe {
-                            args.launch(
-                                stream,
-                                &k.dsa_indexer_scores,
-                                cfg((max_k_len.div_ceil(4), m, 1), (128, 1, 1)),
-                            )?;
-                        }
-                    }
-                    {
-                        let mut args = KernelArgs::default();
-                        args.u64(ptr_at(&self.scratch.idx_scores, stream, 0))
-                            .u64(ptr_at(&self.scratch.topk_indices, stream, 0))
-                            .u32(m)
-                            .u32(start_pos)
-                            .u32(topk)
-                            .u32(self.capacity as u32);
-                        // SAFETY: arguments match `ml5_dsa_indexer_topk` ABI.
-                        unsafe {
-                            args.launch(stream, &k.dsa_indexer_topk, cfg((m, 1, 1), (256, 1, 1)))?;
-                        }
-                    }
+                    launch_dsa_indexer_scores_and_topk(
+                        stream,
+                        k,
+                        &self.scratch.idx_q,
+                        &self.scratch.idx_kw,
+                        idx_k_cache,
+                        &self.scratch.idx_scores,
+                        &self.scratch.topk_indices,
+                        m,
+                        start_pos,
+                        idx_heads,
+                        idx_dim,
+                        kw_stride,
+                        topk,
+                        self.capacity as u32,
+                    )?;
                 }
             }
             {
@@ -2164,6 +2210,7 @@ impl Mistral5CudaModel {
                     k,
                     &self.scratch.qkv_buf,
                     &st.kv,
+                    self.scratch.kv_stage.as_ref(),
                     &self.scratch.topk_indices,
                     &self.scratch.mixer_tmp,
                     m,
@@ -2611,7 +2658,170 @@ pub fn sample_logits(logits: &[f32], temp: f32, top_p: f32, min_p: f32, rng: &mu
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "explicit CUDA DSA KV cache append across BF16 and NVFP4 formats"
+    reason = "explicit CUDA DSA indexer K LayerNorm + append across BF16 and FP8 caches"
+)]
+fn launch_dsa_indexer_append(
+    stream: &CudaStream,
+    k: &Mistral5Kernels,
+    idx_kw: &CudaSlice<u8>,
+    k_norm_w: &CudaSlice<u8>,
+    k_norm_b: &CudaSlice<u8>,
+    idx_k_cache: &IdxKCache,
+    m: u32,
+    start_pos: u32,
+    idx_dim: u32,
+    kw_stride: u32,
+    norm_eps: f32,
+) -> Result<()> {
+    match idx_k_cache {
+        IdxKCache::Bf16(cache) => {
+            let mut args = KernelArgs::default();
+            args.u64(ptr_at(idx_kw, stream, 0))
+                .u64(ptr_at(k_norm_w, stream, 0))
+                .u64(ptr_at(k_norm_b, stream, 0))
+                .u64(ptr_at(cache, stream, 0))
+                .u32(m)
+                .u32(start_pos)
+                .u32(idx_dim)
+                .u32(kw_stride)
+                .f32(norm_eps);
+            // SAFETY: arguments match `ml5_dsa_idx_k_norm_append` ABI.
+            unsafe {
+                args.launch(
+                    stream,
+                    &k.dsa_idx_k_norm_append,
+                    cfg((m, 1, 1), (128, 1, 1)),
+                )
+            }
+        }
+        IdxKCache::Fp8 { q, s } => {
+            let mut args = KernelArgs::default();
+            args.u64(ptr_at(idx_kw, stream, 0))
+                .u64(ptr_at(k_norm_w, stream, 0))
+                .u64(ptr_at(k_norm_b, stream, 0))
+                .u64(ptr_at(q, stream, 0))
+                .u64(ptr_at(s, stream, 0))
+                .u32(m)
+                .u32(start_pos)
+                .u32(idx_dim)
+                .u32(kw_stride)
+                .f32(norm_eps);
+            // SAFETY: arguments match `ml5_dsa_idx_k_norm_append_fp8` ABI.
+            unsafe {
+                args.launch(
+                    stream,
+                    &k.dsa_idx_k_norm_append_fp8,
+                    cfg((m, 1, 1), (128, 1, 1)),
+                )
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "chunked CUDA DSA indexer score + top-k dispatch bounding score scratch to IDX_SCORE_CHUNK rows"
+)]
+fn launch_dsa_indexer_scores_and_topk(
+    stream: &CudaStream,
+    k: &Mistral5Kernels,
+    idx_q: &CudaSlice<u8>,
+    idx_kw: &CudaSlice<u8>,
+    idx_k_cache: &IdxKCache,
+    idx_scores: &CudaSlice<u8>,
+    topk_indices: &CudaSlice<u8>,
+    m: u32,
+    start_pos: u32,
+    idx_heads: u32,
+    idx_dim: u32,
+    kw_stride: u32,
+    topk: u32,
+    capacity: u32,
+) -> Result<()> {
+    #[expect(clippy::cast_precision_loss, reason = "small dims")]
+    let weights_scale = ((idx_dim as f32) * (idx_heads as f32)).sqrt().recip();
+    let chunk_rows = IDX_SCORE_CHUNK as u32;
+    let q_row_bytes = u64::from(idx_heads * idx_dim) * 2;
+    let kw_row_bytes = u64::from(kw_stride) * 2;
+    let topk_row_bytes = u64::from(topk) * 4;
+
+    let mut row0 = 0u32;
+    while row0 < m {
+        let cur_m = (m - row0).min(chunk_rows);
+        let cur_start = start_pos + row0;
+        let max_k_len = cur_start + cur_m;
+        let q_ptr = ptr_at(idx_q, stream, u64::from(row0) * q_row_bytes);
+        let kw_ptr = ptr_at(idx_kw, stream, u64::from(row0) * kw_row_bytes);
+        let topk_ptr = ptr_at(topk_indices, stream, u64::from(row0) * topk_row_bytes);
+
+        match idx_k_cache {
+            IdxKCache::Bf16(cache) => {
+                let mut args = KernelArgs::default();
+                args.u64(q_ptr)
+                    .u64(kw_ptr)
+                    .u64(ptr_at(cache, stream, 0))
+                    .u64(ptr_at(idx_scores, stream, 0))
+                    .u32(cur_m)
+                    .u32(cur_start)
+                    .u32(idx_heads)
+                    .u32(idx_dim)
+                    .u32(kw_stride)
+                    .u32(capacity)
+                    .f32(weights_scale);
+                // SAFETY: arguments match `ml5_dsa_indexer_scores` ABI.
+                unsafe {
+                    args.launch(
+                        stream,
+                        &k.dsa_indexer_scores,
+                        cfg((max_k_len.div_ceil(4), cur_m, 1), (128, 1, 1)),
+                    )?;
+                }
+            }
+            IdxKCache::Fp8 { q, s } => {
+                let mut args = KernelArgs::default();
+                args.u64(q_ptr)
+                    .u64(kw_ptr)
+                    .u64(ptr_at(q, stream, 0))
+                    .u64(ptr_at(s, stream, 0))
+                    .u64(ptr_at(idx_scores, stream, 0))
+                    .u32(cur_m)
+                    .u32(cur_start)
+                    .u32(idx_heads)
+                    .u32(idx_dim)
+                    .u32(kw_stride)
+                    .u32(capacity)
+                    .f32(weights_scale);
+                // SAFETY: arguments match `ml5_dsa_indexer_scores_fp8` ABI.
+                unsafe {
+                    args.launch(
+                        stream,
+                        &k.dsa_indexer_scores_fp8,
+                        cfg((max_k_len.div_ceil(4), cur_m, 1), (128, 1, 1)),
+                    )?;
+                }
+            }
+        }
+        {
+            let mut args = KernelArgs::default();
+            args.u64(ptr_at(idx_scores, stream, 0))
+                .u64(topk_ptr)
+                .u32(cur_m)
+                .u32(cur_start)
+                .u32(topk)
+                .u32(capacity);
+            // SAFETY: arguments match `ml5_dsa_indexer_topk` ABI.
+            unsafe {
+                args.launch(stream, &k.dsa_indexer_topk, cfg((cur_m, 1, 1), (256, 1, 1)))?;
+            }
+        }
+        row0 += cur_m;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit CUDA DSA KV cache append across BF16, NVFP4, and zero-copy host-mapped NVFP4 formats"
 )]
 fn launch_dsa_kv_append(
     stream: &CudaStream,
@@ -2662,18 +2872,36 @@ fn launch_dsa_kv_append(
             // SAFETY: arguments match `ml5_dsa_kv_append_nvfp4` ABI.
             unsafe { args.launch(stream, &k.dsa_kv_append_nvfp4, cfg((m, 2, 1), (32, 1, 1))) }
         }
+        DsaKvCache::Nvfp4Host { k_q, k_s, v_q, v_s } => {
+            let mut args = KernelArgs::default();
+            args.u64(ptr_at(qkv_buf, stream, 0))
+                .u64(ptr_at(k_q.slice(), stream, 0))
+                .u64(ptr_at(k_s.slice(), stream, 0))
+                .u64(ptr_at(v_q.slice(), stream, 0))
+                .u64(ptr_at(v_s.slice(), stream, 0))
+                .u32(m)
+                .u32(start_pos)
+                .u32(head_dim)
+                .u32(qkv_stride)
+                .u32(k_offset)
+                .u32(v_offset);
+            // SAFETY: arguments match `ml5_dsa_kv_append_nvfp4` ABI with zero-copy UVA pinned host KV.
+            unsafe { args.launch(stream, &k.dsa_kv_append_nvfp4, cfg((m, 2, 1), (32, 1, 1))) }
+        }
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "explicit CUDA DSA MQA attention across BF16 and NVFP4 KV caches"
+    clippy::too_many_lines,
+    reason = "explicit CUDA DSA MQA attention across BF16, NVFP4, and VRAM-staged zero-copy host-mapped NVFP4 KV caches"
 )]
 fn launch_dsa_mqa_attention(
     stream: &CudaStream,
     k: &Mistral5Kernels,
     qkv_buf: &CudaSlice<u8>,
     kv: &DsaKvCache,
+    kv_stage: Option<&KvStageScratch>,
     topk_indices: &CudaSlice<u8>,
     mixer_tmp: &CudaSlice<u8>,
     m: u32,
@@ -2732,6 +2960,118 @@ fn launch_dsa_mqa_attention(
                     cfg((n_heads, m, 1), (128, 1, 1)),
                 )
             }
+        }
+        DsaKvCache::Nvfp4Host { k_q, k_s, v_q, v_s } => {
+            // Coalesce the `<= topk` attended NVFP4 KV entries from pinned host RAM into a tiny
+            // VRAM staging buffer (640 KiB @ topk=2048) with 1 warp/token across all SMs, then
+            // run 16-head MQA attention purely in VRAM (eliminates 16x serialized PCIe RTTs).
+            let Some(stage) = kv_stage else {
+                anyhow::bail!("Nvfp4Host KV cache requires allocated VRAM staging scratch");
+            };
+            let dense_m = if start_pos < topk {
+                (topk - start_pos).min(m)
+            } else {
+                0
+            };
+            if dense_m > 0 {
+                let n_gather = start_pos + dense_m;
+                let mut g_args = KernelArgs::default();
+                g_args
+                    .u64(ptr_at(k_q.slice(), stream, 0))
+                    .u64(ptr_at(k_s.slice(), stream, 0))
+                    .u64(ptr_at(v_q.slice(), stream, 0))
+                    .u64(ptr_at(v_s.slice(), stream, 0))
+                    .u64(ptr_at(topk_indices, stream, 0))
+                    .u64(ptr_at(&stage.k_q, stream, 0))
+                    .u64(ptr_at(&stage.k_s, stream, 0))
+                    .u64(ptr_at(&stage.v_q, stream, 0))
+                    .u64(ptr_at(&stage.v_s, stream, 0))
+                    .u32(n_gather)
+                    .u32(0);
+                // SAFETY: arguments match `ml5_dsa_kv_gather_nvfp4` ABI.
+                unsafe {
+                    g_args.launch(
+                        stream,
+                        &k.dsa_kv_gather_nvfp4,
+                        cfg((n_gather, 1, 1), (32, 1, 1)),
+                    )?;
+                }
+                let mut a_args = KernelArgs::default();
+                a_args
+                    .u64(ptr_at(qkv_buf, stream, 0))
+                    .u64(ptr_at(&stage.k_q, stream, 0))
+                    .u64(ptr_at(&stage.k_s, stream, 0))
+                    .u64(ptr_at(&stage.v_q, stream, 0))
+                    .u64(ptr_at(&stage.v_s, stream, 0))
+                    .u64(ptr_at(topk_indices, stream, 0))
+                    .u64(ptr_at(mixer_tmp, stream, 0))
+                    .u32(dense_m)
+                    .u32(start_pos)
+                    .u32(n_heads)
+                    .u32(head_dim)
+                    .u32(qkv_stride)
+                    .u32(topk)
+                    .f32(attn_scale);
+                // SAFETY: arguments match `ml5_dsa_mqa_attention_nvfp4` ABI over VRAM staging.
+                unsafe {
+                    a_args.launch(
+                        stream,
+                        &k.dsa_mqa_attention_nvfp4,
+                        cfg((n_heads, dense_m, 1), (128, 1, 1)),
+                    )?;
+                }
+            }
+            for r in dense_m..m {
+                let topk_off = u64::from(r) * u64::from(topk) * 4;
+                let mut g_args = KernelArgs::default();
+                g_args
+                    .u64(ptr_at(k_q.slice(), stream, 0))
+                    .u64(ptr_at(k_s.slice(), stream, 0))
+                    .u64(ptr_at(v_q.slice(), stream, 0))
+                    .u64(ptr_at(v_s.slice(), stream, 0))
+                    .u64(ptr_at(topk_indices, stream, topk_off))
+                    .u64(ptr_at(&stage.k_q, stream, 0))
+                    .u64(ptr_at(&stage.k_s, stream, 0))
+                    .u64(ptr_at(&stage.v_q, stream, 0))
+                    .u64(ptr_at(&stage.v_s, stream, 0))
+                    .u32(topk)
+                    .u32(1);
+                // SAFETY: arguments match `ml5_dsa_kv_gather_nvfp4` ABI for sparse top-k gather.
+                unsafe {
+                    g_args.launch(
+                        stream,
+                        &k.dsa_kv_gather_nvfp4,
+                        cfg((topk, 1, 1), (32, 1, 1)),
+                    )?;
+                }
+                let qkv_off = u64::from(r) * u64::from(qkv_stride) * 2;
+                let out_off = u64::from(r) * u64::from(n_heads) * u64::from(head_dim) * 2;
+                let mut a_args = KernelArgs::default();
+                a_args
+                    .u64(ptr_at(qkv_buf, stream, qkv_off))
+                    .u64(ptr_at(&stage.k_q, stream, 0))
+                    .u64(ptr_at(&stage.k_s, stream, 0))
+                    .u64(ptr_at(&stage.v_q, stream, 0))
+                    .u64(ptr_at(&stage.v_s, stream, 0))
+                    .u64(ptr_at(topk_indices, stream, topk_off))
+                    .u64(ptr_at(mixer_tmp, stream, out_off))
+                    .u32(1)
+                    .u32(topk - 1)
+                    .u32(n_heads)
+                    .u32(head_dim)
+                    .u32(qkv_stride)
+                    .u32(topk)
+                    .f32(attn_scale);
+                // SAFETY: `start_pos = topk - 1` attends linearly to gathered `stage[0..topk]`.
+                unsafe {
+                    a_args.launch(
+                        stream,
+                        &k.dsa_mqa_attention_nvfp4,
+                        cfg((n_heads, 1, 1), (128, 1, 1)),
+                    )?;
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -2803,16 +3143,58 @@ fn launch_moe_experts(
                 )?;
             }
         }
-        MoeMatrixFormat::AbsVq4d256
-        | MoeMatrixFormat::AbsVq8d256
-        | MoeMatrixFormat::AbsVq8d16
-        | MoeMatrixFormat::AbsVq4096 => {
+        MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::AbsVq8d256 => {
+            // Hoist FWHT-256 once per token (BF16 -> F32), then run declarative SMEM-LUT W1.
+            {
+                let mut f_args = KernelArgs::default();
+                f_args
+                    .u64(ptr_at(&scratch.moe_latent_in, stream, 0))
+                    .u64(ptr_at(&scratch.moe_rot_buf, stream, 0))
+                    .u32(m)
+                    .u32(latent_dim);
+                // SAFETY: arguments match `ml5_fwht256_bf16_to_f32` ABI.
+                unsafe {
+                    f_args.launch(
+                        stream,
+                        &k.fwht256_bf16_to_f32,
+                        cfg((latent_dim / 256, m, 1), (32, 1, 1)),
+                    )?;
+                }
+            }
             let (f_w1, cb) = match moe.w1_fmt {
-                MoeMatrixFormat::AbsVq4d256 => (&k.moe_absvq4d256_w1_act, &cbs.k4d_256),
-                MoeMatrixFormat::AbsVq8d256 => (&k.moe_absvq256_w1_act, &cbs.k8d_256),
+                MoeMatrixFormat::AbsVq4d256 => (&k.moe_absvq4d256_w1_act_rot, &cbs.k4d_256),
+                MoeMatrixFormat::AbsVq8d256 => (&k.moe_absvq256_w1_act_rot, &cbs.k8d_256),
+                _ => unreachable!(),
+            };
+            let mut args1 = KernelArgs::default();
+            args1
+                .u64(ptr_at(&scratch.moe_rot_buf, stream, 0))
+                .u64(ptr_at(&scratch.moe_topk_ids, stream, 0))
+                .u64(ptr_at(&moe.w1_q, stream, 0))
+                .u64(ptr_at(&moe.w1_s, stream, 0))
+                .u64(ptr_at(cb, stream, 0))
+                .u64(ptr_at(&scratch.moe_expert_hidden, stream, 0))
+                .u32(m)
+                .u32(topk)
+                .u32(latent_dim)
+                .u32(expert_hidden)
+                .u32(moe.group_shift)
+                .f32(clamp_scale)
+                .f32(inv_clamp_scale);
+            // SAFETY: arguments match declarative `ml5_moe_absvq*_w1_act_rot` ABI.
+            unsafe {
+                args1.launch(
+                    stream,
+                    f_w1,
+                    cfg((expert_hidden.div_ceil(4), topk, m), (128, 1, 1)),
+                )?;
+            }
+        }
+        MoeMatrixFormat::AbsVq8d16 | MoeMatrixFormat::AbsVq4096 => {
+            let (f_w1, cb) = match moe.w1_fmt {
                 MoeMatrixFormat::AbsVq8d16 => (&k.moe_absvq8d16_w1_act, &cbs.k8d_16),
                 MoeMatrixFormat::AbsVq4096 => (&k.moe_absvq4096_w1_act, &cbs.k8d_4096),
-                MoeMatrixFormat::Mxfp4 | MoeMatrixFormat::Nvfp4 => unreachable!(),
+                _ => unreachable!(),
             };
             let mut args1 = KernelArgs::default();
             args1
@@ -2887,16 +3269,52 @@ fn launch_moe_experts(
                 )
             }
         }
-        MoeMatrixFormat::AbsVq4d256
-        | MoeMatrixFormat::AbsVq8d256
-        | MoeMatrixFormat::AbsVq8d16
-        | MoeMatrixFormat::AbsVq4096 => {
+        MoeMatrixFormat::AbsVq8d16 | MoeMatrixFormat::AbsVq8d256 => {
+            // Hoist FWHT-256 once per (token, slot), then run autotuned split-5 SMEM-LUT W2 combine.
+            {
+                let mut f_args = KernelArgs::default();
+                f_args
+                    .u64(ptr_at(&scratch.moe_expert_hidden, stream, 0))
+                    .u64(ptr_at(&scratch.moe_rot_buf, stream, 0))
+                    .u32(m * topk)
+                    .u32(expert_hidden);
+                // SAFETY: arguments match `ml5_fwht256_bf16_to_f32` ABI.
+                unsafe {
+                    f_args.launch(
+                        stream,
+                        &k.fwht256_bf16_to_f32,
+                        cfg((expert_hidden / 256, m * topk, 1), (32, 1, 1)),
+                    )?;
+                }
+            }
+            let (f_w2, cb) = match moe.w2_fmt {
+                MoeMatrixFormat::AbsVq8d16 => (&k.moe_absvq8d16_w2_combine_rot, &cbs.k8d_16),
+                MoeMatrixFormat::AbsVq8d256 => (&k.moe_absvq256_w2_combine_rot, &cbs.k8d_256),
+                _ => unreachable!(),
+            };
+            let mut args2 = KernelArgs::default();
+            args2
+                .u64(ptr_at(&scratch.moe_rot_buf, stream, 0))
+                .u64(ptr_at(&scratch.moe_topk_ids, stream, 0))
+                .u64(ptr_at(&scratch.moe_topk_weights, stream, 0))
+                .u64(ptr_at(&moe.w2_q, stream, 0))
+                .u64(ptr_at(&moe.w2_s, stream, 0))
+                .u64(ptr_at(cb, stream, 0))
+                .u64(ptr_at(&scratch.moe_latent_out, stream, 0))
+                .u32(m)
+                .u32(topk)
+                .u32(latent_dim)
+                .u32(expert_hidden)
+                .u32(moe.group_shift);
+            // SAFETY: arguments match declarative `ml5_moe_absvq*_w2_combine_rot` ABI
+            // (autotuned split_k=5, threads=160 -> 1 out_d/CTA).
+            unsafe { args2.launch(stream, f_w2, cfg((latent_dim, m, 1), (160, 1, 1))) }
+        }
+        MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::AbsVq4096 => {
             let (f_w2, cb) = match moe.w2_fmt {
                 MoeMatrixFormat::AbsVq4d256 => (&k.moe_absvq4d256_w2_combine, &cbs.k4d_256),
-                MoeMatrixFormat::AbsVq8d256 => (&k.moe_absvq256_w2_combine, &cbs.k8d_256),
-                MoeMatrixFormat::AbsVq8d16 => (&k.moe_absvq8d16_w2_combine, &cbs.k8d_16),
                 MoeMatrixFormat::AbsVq4096 => (&k.moe_absvq4096_w2_combine, &cbs.k8d_4096),
-                MoeMatrixFormat::Mxfp4 | MoeMatrixFormat::Nvfp4 => unreachable!(),
+                _ => unreachable!(),
             };
             let mut args2 = KernelArgs::default();
             args2
@@ -3281,6 +3699,12 @@ mod tests {
                 Mistral5KvPrecision::Nvfp4,
                 Mistral5MoePrecision::AbsVq4096,
                 false,
+            ),
+            (
+                Mistral5DensePrecision::Int8,
+                Mistral5KvPrecision::Nvfp4Host,
+                Mistral5MoePrecision::Asym5090MaxQ,
+                true,
             ),
         ] {
             let mut model = build_synthetic_model(precision, kv_prec, moe_prec, host_embed)?;

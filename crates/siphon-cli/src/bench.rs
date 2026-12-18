@@ -407,7 +407,9 @@ mod metal {
         };
         let quant_manifest =
             siphon_runtime::absvq::SiphonQuantManifest::load_optional(&args.model_dir)?;
-        let kv_precision = if args.kv == "nvfp4" {
+        let kv_precision = if args.kv == "nvfp4-host" {
+            Mistral5KvPrecision::Nvfp4Host
+        } else if args.kv == "nvfp4" {
             Mistral5KvPrecision::Nvfp4
         } else {
             quant_manifest
@@ -866,7 +868,9 @@ mod cuda {
         };
         let quant_manifest =
             siphon_runtime::absvq::SiphonQuantManifest::load_optional(&args.model_dir)?;
-        let kv_precision = if args.kv == "nvfp4" {
+        let kv_precision = if args.kv == "nvfp4-host" {
+            Mistral5KvPrecision::Nvfp4Host
+        } else if args.kv == "nvfp4" {
             Mistral5KvPrecision::Nvfp4
         } else {
             quant_manifest
