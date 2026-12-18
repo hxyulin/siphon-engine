@@ -9,6 +9,8 @@
 pub enum BackendKind {
     /// NVIDIA CUDA on Linux (`siphon-runtime`).
     Cuda,
+    /// Apple Silicon Metal on macOS (`siphon-runtime::metal`).
+    Metal,
 }
 
 impl BackendKind {
@@ -17,6 +19,7 @@ impl BackendKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Cuda => "CUDA",
+            Self::Metal => "Metal",
         }
     }
 }

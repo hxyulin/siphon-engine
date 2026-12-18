@@ -11,7 +11,8 @@
 
 use anyhow::{Context as _, ensure};
 use laminar_core::dsl::{
-    EpilogueOp, KernelBuilder, KernelProgram, STDLIB_CUDA_MODULES, TargetArch, embedded_program,
+    EpilogueOp, KernelBuilder, KernelProgram, MISTRAL5_KERNEL_NAMES, STDLIB_CUDA_MODULES,
+    TargetArch, embedded_program, emit_metal_bundle, mistral5_suite_programs,
 };
 
 use crate::{
@@ -105,6 +106,7 @@ pub const QWEN4_KERNELS: &[&str] = &[
 pub const QWEN4_EXPERTS_KERNELS: &[&str] = &[
     "qwen4_expert_group",
     "qwen4_experts_combine_shared",
+    "qwen4_experts_combine_shared_slice",
     "qwen4_experts_down_fp8_b128_grouped",
     "qwen4_experts_down_nvfp4_grouped",
     "qwen4_experts_down_nvfp4_tc",
@@ -420,6 +422,16 @@ pub const METAL_DECODE_KERNELS: &[&str] = &[
     "siphon_fused_gate_up_silu_q4_g64",
 ];
 
+/// Unified Mistral 5 (`NemoChonk`) Metal + CUDA kernel suite (`stdlib/mistral5.lam`).
+pub const MISTRAL5_KERNELS: &[&str] = MISTRAL5_KERNEL_NAMES;
+
+/// Emits the complete MSL 3.1 kernel bundle for Mistral 5 (`NemoChonk`) directly from
+/// Laminar's embedded `stdlib/mistral5.lam`.
+pub fn emit_mistral5_metal_source() -> anyhow::Result<String> {
+    let programs = mistral5_suite_programs();
+    emit_metal_bundle(&programs).context("emitting Mistral 5 MSL bundle from laminar-core")
+}
+
 /// One logical compilation unit planned for a backend target.
 #[derive(Clone, Debug)]
 pub enum KernelUnit {
@@ -541,6 +553,7 @@ fn plan_cuda_units(
             }
             Ok(units)
         }
+        ModelKernelProfile::Mistral5(_) => Ok(vec![bundle_unit("mistral5", MISTRAL5_KERNELS)?]),
         ModelKernelProfile::GenericDense(dense) => {
             let programs = synthesize_generic_dense_programs(dense, arch)?;
             Ok(vec![KernelUnit::Programs {
@@ -559,8 +572,10 @@ fn plan_metal_units(
         ModelKernelProfile::All => Ok(vec![
             bundle_unit("qwen4_metal", QWEN4_METAL_KERNELS)?,
             bundle_unit("metal_decode", METAL_DECODE_KERNELS)?,
+            bundle_unit("mistral5", MISTRAL5_KERNELS)?,
         ]),
         ModelKernelProfile::Qwen4(_) => Ok(vec![bundle_unit("qwen4_metal", QWEN4_METAL_KERNELS)?]),
+        ModelKernelProfile::Mistral5(_) => Ok(vec![bundle_unit("mistral5", MISTRAL5_KERNELS)?]),
         ModelKernelProfile::Inkling2(ink) => {
             let programs = synthesize_inkling2_portable_programs(ink, arch)?;
             Ok(vec![KernelUnit::Programs {
@@ -606,6 +621,22 @@ fn plan_portable_units(
             arch,
         )?,
         ModelKernelProfile::Inkling2(ink) => synthesize_inkling2_portable_programs(ink, arch)?,
+        ModelKernelProfile::Mistral5(m5) => synthesize_generic_dense_programs(
+            &GenericDenseProfile {
+                arch_tag: "mistral5".to_owned(),
+                hidden_size: m5.dim,
+                intermediate_size: m5.dim * 4,
+                head_dim: 128,
+                num_q_heads: 32,
+                num_kv_heads: 1,
+                rms_norm_eps: m5.rms_norm_eps,
+                one_plus_weight: false,
+                rope_theta: 1_000_000.0,
+                weight_enc: laminar_core::dsl::QuantEncoding::Fp8E4m3,
+                kv_enc: laminar_core::dsl::QuantEncoding::F16,
+            },
+            arch,
+        )?,
         ModelKernelProfile::GenericDense(dense) => synthesize_generic_dense_programs(dense, arch)?,
     };
 

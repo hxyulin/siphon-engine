@@ -51,8 +51,8 @@ pub use format::{
 };
 pub use mistral5::{
     Mistral5BlockSpec, Mistral5Config, Mistral5DsaConfig, Mistral5FfnType, Mistral5GdpConfig,
-    Mistral5MixerType, Mistral5MoeConfig, Mistral5WideResidualConfig, blocks_of_sublayers,
-    canonicalize_weight_name, parse_hybrid_layer_pattern,
+    Mistral5MixerType, Mistral5MoeConfig, Mistral5MtpConfig, Mistral5WideResidualConfig,
+    blocks_of_sublayers, canonicalize_weight_name, parse_hybrid_layer_pattern,
 };
 pub use models::transformer::TransformerConfig;
 pub use qwen4::{

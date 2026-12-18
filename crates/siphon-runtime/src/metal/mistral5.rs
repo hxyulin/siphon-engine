@@ -16,8 +16,6 @@ use siphon::{
 
 use super::device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
 
-const KERNEL_SOURCE: &str = include_str!("mistral5_kernels.metal");
-
 /// Default prefill chunk size (trades tiny scratch memory for high GEMM utilization).
 pub const DEFAULT_PREFILL_CHUNK: usize = 64;
 
@@ -97,6 +95,7 @@ struct GdpConvParams {
     num_tokens: u32,
     conv_dim: u32,
     qkv_stride: u32,
+    save_snapshots: u32,
 }
 
 #[repr(C)]
@@ -110,6 +109,7 @@ struct GdpRecurrenceParams {
     qkv_stride: u32,
     decay_beta_stride: u32,
     q_scale: f32,
+    save_snapshots: u32,
 }
 
 #[repr(C)]
@@ -215,6 +215,31 @@ struct MoeMxfp4W2Params {
     hidden_dim: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CopyF32Params {
+    num_elements: u32,
+    src_offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MtpEmbedConcatParams {
+    num_tokens: u32,
+    dim: u32,
+    apply_norms: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AddRmsNormParams {
+    num_tokens: u32,
+    dim: u32,
+    has_delta2: u32,
+    eps: f32,
+}
+
 /// Compiled MSL 3.1 compute pipelines for Mistral 5.
 struct Mistral5Pipelines {
     _library: MetalLibrary,
@@ -240,11 +265,15 @@ struct Mistral5Pipelines {
     moe_sigmoid_bias_topk: MetalPipeline,
     moe_mxfp4_w1_act: MetalPipeline,
     moe_mxfp4_w2_combine: MetalPipeline,
+    copy_f32: MetalPipeline,
+    mtp_embed_concat_norm: MetalPipeline,
+    add_rmsnorm_bf16: MetalPipeline,
 }
 
 impl Mistral5Pipelines {
     fn compile(dev: &MetalDevice) -> Result<Self> {
-        let lib = dev.compile_source(KERNEL_SOURCE)?;
+        let source = siphon_kernels::emit_mistral5_metal_source()?;
+        let lib = dev.compile_source(&source)?;
         Ok(Self {
             embed_wide_init: dev.create_pipeline(&lib, "ml5_embed_wide_init")?,
             wide_residual_op: dev.create_pipeline(&lib, "ml5_wide_residual_op")?,
@@ -268,6 +297,9 @@ impl Mistral5Pipelines {
             moe_sigmoid_bias_topk: dev.create_pipeline(&lib, "ml5_moe_sigmoid_bias_topk")?,
             moe_mxfp4_w1_act: dev.create_pipeline(&lib, "ml5_moe_mxfp4_w1_act")?,
             moe_mxfp4_w2_combine: dev.create_pipeline(&lib, "ml5_moe_mxfp4_w2_combine")?,
+            copy_f32: dev.create_pipeline(&lib, "ml5_copy_f32")?,
+            mtp_embed_concat_norm: dev.create_pipeline(&lib, "ml5_mtp_embed_concat_norm")?,
+            add_rmsnorm_bf16: dev.create_pipeline(&lib, "ml5_add_rmsnorm_bf16")?,
             _library: lib,
         })
     }
@@ -366,6 +398,23 @@ struct BlockWeights {
     ffn: FfnWeights,
 }
 
+/// Bundled sequential 3-token Multi-Token Prediction (MTP) drafter weights.
+struct Mistral5MtpWeights {
+    depth: usize,
+    apply_norms: bool,
+    has_shortcut: bool,
+    dsa_cfg: siphon::Mistral5DsaConfig,
+    norm_e_w: Option<MetalBuffer>,
+    norm_h_w: Option<MetalBuffer>,
+    linear: WeightMatrix,
+    final_norm_w: MetalBuffer,
+    attn_norm_w: MetalBuffer,
+    ffn_norm_w: MetalBuffer,
+    dsa: DsaWeights,
+    moe: Option<Box<MoeFfnWeights>>,
+    dense: Option<DenseFfnWeights>,
+}
+
 /// Complete Mistral 5 (`NemoChonk`) weights resident in Apple Silicon Metal unified memory.
 pub struct Mistral5MetalWeights {
     embed_tokens: MetalBuffer,
@@ -373,6 +422,7 @@ pub struct Mistral5MetalWeights {
     final_norm_w: MetalBuffer,
     lm_head: WeightMatrix,
     blocks: Vec<BlockWeights>,
+    mtp: Option<Box<Mistral5MtpWeights>>,
     total_bytes: usize,
     precision: Mistral5DensePrecision,
 }
@@ -408,6 +458,8 @@ impl Mistral5MetalWeights {
         for (raw_name, _) in ckpt.tensors() {
             if let Some(canon) = canonicalize_weight_name(raw_name, &sublayer_blocks) {
                 by_canon.insert(canon, raw_name.to_owned());
+            } else if raw_name.starts_with("mtp_") && !raw_name.ends_with(".qscale_weight") {
+                by_canon.insert(raw_name.to_owned(), raw_name.to_owned());
             }
         }
 
@@ -769,13 +821,29 @@ impl Mistral5MetalWeights {
             });
         }
 
+        let mtp = if let Some(mtp_cfg) = cfg.mtp.as_ref()
+            && mtp_cfg.n_layers >= 1
+            && mtp_cfg.depth >= 1
+            && by_canon.contains_key("mtp_linear.weight")
+        {
+            let (mtp_w, mtp_bytes) =
+                load_mtp_weights(dev, &ckpt, &by_canon, cfg, mtp_cfg, precision)?;
+            total_bytes.set(total_bytes.get() + mtp_bytes);
+            Some(Box::new(mtp_w))
+        } else {
+            None
+        };
+
         // Explicitly drop mmap handles so OS page cache can reclaim source pages cleanly.
         drop(ckpt);
         let total_bytes = total_bytes.get();
         #[expect(clippy::cast_precision_loss, reason = "display GiB")]
         let gib = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let mtp_tag = mtp
+            .as_ref()
+            .map_or_else(|| "off".to_owned(), |m| format!("depth={}", m.depth));
         eprintln!(
-            "[mistral5-metal] loaded {} blocks ({gib:.2} GiB, dense={precision:?}) in {:.2}s",
+            "[mistral5-metal] loaded {} blocks ({gib:.2} GiB, dense={precision:?}, mtp={mtp_tag}) in {:.2}s",
             blocks.len(),
             t0.elapsed().as_secs_f64()
         );
@@ -786,10 +854,269 @@ impl Mistral5MetalWeights {
             final_norm_w,
             lm_head,
             blocks,
+            mtp,
             total_bytes,
             precision,
         })
     }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "loads all MTP layer weights in one sequential pass over the checkpoint"
+)]
+fn load_mtp_weights(
+    dev: &MetalDevice,
+    ckpt: &Checkpoint,
+    by_canon: &HashMap<String, String>,
+    cfg: &Mistral5Config,
+    mtp_cfg: &siphon::Mistral5MtpConfig,
+    precision: Mistral5DensePrecision,
+) -> Result<(Mistral5MtpWeights, usize)> {
+    let bytes = std::cell::Cell::new(0usize);
+    let track = |buf: MetalBuffer| -> MetalBuffer {
+        bytes.set(bytes.get() + buf.len());
+        buf
+    };
+    let track_wm = |wm: WeightMatrix| -> WeightMatrix {
+        bytes.set(bytes.get() + wm.byte_len());
+        wm
+    };
+
+    let apply_norms = mtp_cfg.norm_strategy == "megatron";
+    let embed_norm_w = if apply_norms {
+        Some(track(load_bf16_buf(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_norm_e.weight",
+        )?))
+    } else {
+        None
+    };
+    let hidden_norm_w = if apply_norms {
+        Some(track(load_bf16_buf(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_norm_h.weight",
+        )?))
+    } else {
+        None
+    };
+    let linear = track_wm(load_weight_matrix(
+        dev,
+        ckpt,
+        by_canon,
+        "mtp_linear.weight",
+        precision,
+    )?);
+    let final_norm_w = track(load_bf16_buf(dev, ckpt, by_canon, "mtp_norm.weight")?);
+    let attn_norm_w = track(load_bf16_buf(
+        dev,
+        ckpt,
+        by_canon,
+        "mtp_layers.0.attention_norm.weight",
+    )?);
+    let ffn_norm_w = track(load_bf16_buf(
+        dev,
+        ckpt,
+        by_canon,
+        "mtp_layers.0.ffn_norm.weight",
+    )?);
+
+    let dsa_cfg = mtp_cfg
+        .dsa
+        .clone()
+        .or_else(|| cfg.dsa.clone())
+        .context("MTP requires `dsa` configuration")?;
+    let wqkv = track_wm(load_concat_weight_matrix(
+        dev,
+        ckpt,
+        by_canon,
+        &[
+            "mtp_layers.0.attention.wq.weight",
+            "mtp_layers.0.attention.wk.weight",
+            "mtp_layers.0.attention.wv.weight",
+        ],
+        precision,
+    )?);
+    let o_proj = track_wm(load_weight_matrix(
+        dev,
+        ckpt,
+        by_canon,
+        "mtp_layers.0.attention.wo.weight",
+        precision,
+    )?);
+    let indexer = Some(DsaIndexerWeights {
+        q_input_norm_w: track(load_bf16_buf(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.attention.indexer.q_input_norm.weight",
+        )?),
+        q_input_norm_b: track(load_bf16_buf(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.attention.indexer.q_input_norm.bias",
+        )?),
+        wq_b: track_wm(load_weight_matrix(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.attention.indexer.wq_b.weight",
+            precision,
+        )?),
+        wk_weights_proj: track(load_concat_bf16_buf(
+            dev,
+            ckpt,
+            by_canon,
+            &[
+                "mtp_layers.0.attention.indexer.wk.weight",
+                "mtp_layers.0.attention.indexer.weights_proj.weight",
+            ],
+        )?),
+        k_norm_w: track(load_bf16_buf(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.attention.indexer.k_norm.weight",
+        )?),
+        k_norm_b: track(load_bf16_buf(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.attention.indexer.k_norm.bias",
+        )?),
+    });
+    let dsa = DsaWeights {
+        wqkv,
+        o_proj,
+        indexer,
+    };
+
+    let (moe, dense) = if mtp_cfg.is_moe {
+        let mc = cfg
+            .moe
+            .as_ref()
+            .context("MTP MoE requires `moe` config in params.json")?;
+        let shortcut_norm_w = if mtp_cfg.shortcut_moe {
+            track(load_bf16_buf(
+                dev,
+                ckpt,
+                by_canon,
+                "mtp_layers.0.shortcut_moe_pre_norm.weight",
+            )?)
+        } else {
+            track(dev.alloc_buffer(cfg.dim * 2)?)
+        };
+        let gate = track(load_bf16_buf(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.gate.weight",
+        )?);
+        let router_biases = track(load_f32_buf(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.router_biases",
+        )?);
+        let down_proj = track_wm(load_weight_matrix(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.routed_expert_down_proj.weight",
+            precision,
+        )?);
+        let latent_norm_w = track(load_bf16_buf(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.routed_expert_norm.weight",
+        )?);
+        let up_proj = track_wm(load_weight_matrix(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.routed_expert_up_proj.weight",
+            precision,
+        )?);
+        let shared_w1 = track_wm(load_weight_matrix(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.shared_experts.w1.weight",
+            precision,
+        )?);
+        let shared_w2 = track_wm(load_weight_matrix(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.shared_experts.w2.weight",
+            precision,
+        )?);
+        let (w1_q, w1_s, w2_q, w2_s) =
+            load_stacked_mxfp4_experts_prefixed(dev, ckpt, by_canon, "mtp_layers.0.experts", mc)?;
+        let w1_q = track(w1_q);
+        let w1_s = track(w1_s);
+        let w2_q = track(w2_q);
+        let w2_s = track(w2_s);
+        (
+            Some(Box::new(MoeFfnWeights {
+                shortcut_read: [0.0; 4],
+                shortcut_norm_w,
+                gate,
+                router_biases,
+                down_proj,
+                latent_norm_w,
+                up_proj,
+                shared_w1,
+                shared_w2,
+                w1_q,
+                w1_s,
+                w2_q,
+                w2_s,
+            })),
+            None,
+        )
+    } else {
+        let w1 = track_wm(load_weight_matrix(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.feed_forward.w1.weight",
+            precision,
+        )?);
+        let w2 = track_wm(load_weight_matrix(
+            dev,
+            ckpt,
+            by_canon,
+            "mtp_layers.0.feed_forward.w2.weight",
+            precision,
+        )?);
+        (None, Some(DenseFfnWeights { w1, w2 }))
+    };
+
+    Ok((
+        Mistral5MtpWeights {
+            depth: mtp_cfg.depth.min(7),
+            apply_norms,
+            has_shortcut: mtp_cfg.shortcut_moe,
+            dsa_cfg,
+            norm_e_w: embed_norm_w,
+            norm_h_w: hidden_norm_w,
+            linear,
+            final_norm_w,
+            attn_norm_w,
+            ffn_norm_w,
+            dsa,
+            moe,
+            dense,
+        },
+        bytes.get(),
+    ))
 }
 
 fn lookup_tensor<'a>(
@@ -1090,15 +1417,26 @@ fn load_logit4(
     Ok(out)
 }
 
-#[expect(
-    clippy::similar_names,
-    reason = "w1/w2 quantized payload and E8M0 scale slabs follow checkpoint tensor names"
-)]
 fn load_stacked_mxfp4_experts(
     dev: &MetalDevice,
     ckpt: &Checkpoint,
     by_canon: &HashMap<String, String>,
     block_idx: usize,
+    mc: &siphon::Mistral5MoeConfig,
+) -> Result<(MetalBuffer, MetalBuffer, MetalBuffer, MetalBuffer)> {
+    let prefix = format!("blocks.{block_idx}.mlp.experts");
+    load_stacked_mxfp4_experts_prefixed(dev, ckpt, by_canon, &prefix, mc)
+}
+
+#[expect(
+    clippy::similar_names,
+    reason = "w1/w2 quantized payload and E8M0 scale slabs follow checkpoint tensor names"
+)]
+fn load_stacked_mxfp4_experts_prefixed(
+    dev: &MetalDevice,
+    ckpt: &Checkpoint,
+    by_canon: &HashMap<String, String>,
+    prefix: &str,
     mc: &siphon::Mistral5MoeConfig,
 ) -> Result<(MetalBuffer, MetalBuffer, MetalBuffer, MetalBuffer)> {
     let n_exp = mc.num_experts;
@@ -1118,41 +1456,25 @@ fn load_stacked_mxfp4_experts(
     let d_w2_s = w2_s.as_bytes_mut();
 
     for e in 0..n_exp {
-        let e_w1q = lookup_tensor(
-            ckpt,
-            by_canon,
-            &format!("blocks.{block_idx}.mlp.experts.{e}.w1.weight"),
-        )?;
-        let e_w1s = lookup_tensor(
-            ckpt,
-            by_canon,
-            &format!("blocks.{block_idx}.mlp.experts.{e}.w1.weight_scale"),
-        )?;
-        let e_w2q = lookup_tensor(
-            ckpt,
-            by_canon,
-            &format!("blocks.{block_idx}.mlp.experts.{e}.w2.weight"),
-        )?;
-        let e_w2s = lookup_tensor(
-            ckpt,
-            by_canon,
-            &format!("blocks.{block_idx}.mlp.experts.{e}.w2.weight_scale"),
-        )?;
+        let e_w1q = lookup_tensor(ckpt, by_canon, &format!("{prefix}.{e}.w1.weight"))?;
+        let e_w1s = lookup_tensor(ckpt, by_canon, &format!("{prefix}.{e}.w1.weight_scale"))?;
+        let e_w2q = lookup_tensor(ckpt, by_canon, &format!("{prefix}.{e}.w2.weight"))?;
+        let e_w2s = lookup_tensor(ckpt, by_canon, &format!("{prefix}.{e}.w2.weight_scale"))?;
         ensure!(
             e_w1q.byte_len() == w1_q_row,
-            "block {block_idx} expert {e} w1.weight size mismatch"
+            "{prefix}.{e} w1.weight size mismatch"
         );
         ensure!(
             e_w1s.byte_len() == w1_s_row,
-            "block {block_idx} expert {e} w1.scale size mismatch"
+            "{prefix}.{e} w1.scale size mismatch"
         );
         ensure!(
             e_w2q.byte_len() == w2_q_row,
-            "block {block_idx} expert {e} w2.weight size mismatch"
+            "{prefix}.{e} w2.weight size mismatch"
         );
         ensure!(
             e_w2s.byte_len() == w2_s_row,
-            "block {block_idx} expert {e} w2.scale size mismatch"
+            "{prefix}.{e} w2.scale size mismatch"
         );
 
         d_w1_q[e * w1_q_row..(e + 1) * w1_q_row].copy_from_slice(ckpt.bytes(e_w1q));
@@ -1169,6 +1491,12 @@ struct GdpState {
     conv_state: MetalBuffer,
     /// `[24, 64, 128]` F32 recurrent state.
     ssm_state: MetalBuffer,
+    /// `[max_verify, 16896, 3]` F32 speculative rollback snapshots.
+    conv_snapshots: MetalBuffer,
+    /// `[max_verify, 24, 64, 128]` F32 speculative rollback snapshots.
+    ssm_snapshots: MetalBuffer,
+    conv_elems: usize,
+    ssm_elems: usize,
 }
 
 #[expect(
@@ -1182,6 +1510,39 @@ struct DsaState {
     v_cache: MetalBuffer,
     /// `[capacity, idx_dim]` BF16.
     idx_k_cache: Option<MetalBuffer>,
+}
+
+/// Runtime KV cache and scratch state for the sequential 3-token MTP drafter.
+struct Mistral5MtpState {
+    dsa: DsaState,
+    pos: usize,
+    ready: bool,
+    ready_h_offset: usize,
+    concat_buf: MetalBuffer,
+    residual_buf: MetalBuffer,
+    h_in_buf: MetalBuffer,
+    h_out_buf: MetalBuffer,
+    draft_logits: MetalBuffer,
+}
+
+/// Output of one lossless speculative MTP decode round.
+#[derive(Debug, Clone)]
+pub struct MtpStepResult {
+    /// Verified accepted tokens emitted this round (`1..=draft_steps + 1`).
+    pub tokens: Vec<u32>,
+    /// Number of draft tokens proposed this round.
+    pub drafted: usize,
+    /// Number of proposed draft tokens accepted (`0..=drafted`).
+    pub accepted: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogitsMode {
+    None,
+    LastOnly,
+    TargetHiddenOnly,
+    TargetHiddenAndLast,
+    TargetHiddenAndAll,
 }
 
 struct ScratchBuffers {
@@ -1207,6 +1568,7 @@ struct ScratchBuffers {
     moe_expert_hidden: MetalBuffer,
     moe_latent_out: MetalBuffer,
     moe_routed_out: MetalBuffer,
+    target_h: MetalBuffer,
     logits: MetalBuffer,
 }
 
@@ -1218,9 +1580,11 @@ pub struct Mistral5MetalModel {
     weights: Mistral5MetalWeights,
     gdp_states: Vec<Option<GdpState>>,
     dsa_states: Vec<Option<DsaState>>,
+    mtp_state: Option<Mistral5MtpState>,
     scratch: ScratchBuffers,
     capacity: usize,
     max_chunk: usize,
+    max_verify: usize,
     pos: usize,
 }
 
@@ -1243,6 +1607,10 @@ impl Mistral5MetalModel {
         Self::from_parts(dev, pipelines, config, weights, capacity, max_chunk)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "allocates per-block GDP/DSA/MTP state buffers and shared scratch slabs"
+    )]
     fn from_parts(
         dev: MetalDevice,
         pipelines: Mistral5Pipelines,
@@ -1281,19 +1649,29 @@ impl Mistral5MetalModel {
         let moe_hidden = moe_cfg.map_or(config.hidden_dim, |m| m.expert_hidden_dim);
         let max_ffn_hidden = config.hidden_dim.max(moe_hidden);
 
+        let max_verify = weights
+            .mtp
+            .as_ref()
+            .map_or(1, |m| (m.depth + 1).clamp(1, 8));
         let mut gdp_states = Vec::with_capacity(weights.blocks.len());
         let mut dsa_states = Vec::with_capacity(weights.blocks.len());
         for blk in &weights.blocks {
             match &blk.mixer {
                 MixerWeights::Gdp(_) => {
                     let g = gdp_cfg.context("GDP layer missing `gdp` config")?;
-                    let conv_state =
-                        dev.alloc_buffer(gdp_conv_dim * (g.conv_kernel_size - 1) * 4)?;
-                    let ssm_state =
-                        dev.alloc_buffer(g.n_v_heads * g.v_head_dim * g.qk_head_dim * 4)?;
+                    let conv_elems = gdp_conv_dim * (g.conv_kernel_size - 1);
+                    let ssm_elems = g.n_v_heads * g.v_head_dim * g.qk_head_dim;
+                    let conv_state = dev.alloc_buffer(conv_elems * 4)?;
+                    let ssm_state = dev.alloc_buffer(ssm_elems * 4)?;
+                    let conv_snapshots = dev.alloc_buffer(max_verify * conv_elems * 4)?;
+                    let ssm_snapshots = dev.alloc_buffer(max_verify * ssm_elems * 4)?;
                     gdp_states.push(Some(GdpState {
                         conv_state,
                         ssm_state,
+                        conv_snapshots,
+                        ssm_snapshots,
+                        conv_elems,
+                        ssm_elems,
                     }));
                     dsa_states.push(None);
                 }
@@ -1314,6 +1692,34 @@ impl Mistral5MetalModel {
                 }
             }
         }
+
+        let mtp_state = if let Some(mtp_w) = weights.mtp.as_ref() {
+            let mtp_idx_dim = mtp_w.dsa_cfg.head_dim;
+            let k_cache = dev.alloc_buffer(capacity * config.head_dim * 2)?;
+            let v_cache = dev.alloc_buffer(capacity * config.head_dim * 2)?;
+            let idx_k_cache = if mtp_w.dsa.indexer.is_some() {
+                Some(dev.alloc_buffer(capacity * mtp_idx_dim * 2)?)
+            } else {
+                None
+            };
+            Some(Mistral5MtpState {
+                dsa: DsaState {
+                    k_cache,
+                    v_cache,
+                    idx_k_cache,
+                },
+                pos: 0,
+                ready: false,
+                ready_h_offset: 0,
+                concat_buf: dev.alloc_buffer(max_chunk * 2 * dim * 2)?,
+                residual_buf: dev.alloc_buffer(max_chunk * dim * 2)?,
+                h_in_buf: dev.alloc_buffer(max_chunk * dim * 2)?,
+                h_out_buf: dev.alloc_buffer(max_chunk * dim * 2)?,
+                draft_logits: dev.alloc_buffer(mtp_w.depth.max(1) * config.vocab_size * 4)?,
+            })
+        } else {
+            None
+        };
 
         let max_qkv_stride = gdp_qkv_stride.max(dsa_qkv_stride).max(dim);
         let max_mixer_tmp = gdp_out_dim.max(dsa_out_dim).max(dim);
@@ -1341,7 +1747,8 @@ impl Mistral5MetalModel {
             moe_expert_hidden: dev.alloc_buffer(max_chunk * moe_topk * moe_hidden * 2)?,
             moe_latent_out: dev.alloc_buffer(max_chunk * moe_latent * 2)?,
             moe_routed_out: dev.alloc_buffer(max_chunk * dim * 2)?,
-            logits: dev.alloc_buffer(config.vocab_size * 4)?,
+            target_h: dev.alloc_buffer(max_chunk * dim * 2)?,
+            logits: dev.alloc_buffer(max_verify * config.vocab_size * 4)?,
         };
 
         Ok(Self {
@@ -1351,9 +1758,11 @@ impl Mistral5MetalModel {
             weights,
             gdp_states,
             dsa_states,
+            mtp_state,
             scratch,
             capacity,
             max_chunk,
+            max_verify,
             pos: 0,
         })
     }
@@ -1388,12 +1797,29 @@ impl Mistral5MetalModel {
         self.pos
     }
 
-    /// Resets sequence position and zeroes all GDP recurrent/conv states.
+    /// Whether the bundled sequential MTP speculative drafter was loaded from the checkpoint.
+    #[must_use]
+    pub const fn has_mtp(&self) -> bool {
+        self.weights.mtp.is_some()
+    }
+
+    /// Maximum speculative draft depth supported by the loaded MTP head (`0` if unavailable).
+    #[must_use]
+    pub fn mtp_depth(&self) -> usize {
+        self.weights.mtp.as_ref().map_or(0, |m| m.depth)
+    }
+
+    /// Resets sequence position and zeroes all GDP recurrent/conv states and MTP state.
     pub fn reset(&mut self) {
         self.pos = 0;
         for st in self.gdp_states.iter_mut().flatten() {
             st.conv_state.zero();
             st.ssm_state.zero();
+        }
+        if let Some(mtp_st) = self.mtp_state.as_mut() {
+            mtp_st.pos = 0;
+            mtp_st.ready = false;
+            mtp_st.ready_h_offset = 0;
         }
     }
 
@@ -1411,12 +1837,19 @@ impl Mistral5MetalModel {
             self.pos,
             self.capacity
         );
+        if let Some(mtp_st) = self.mtp_state.as_mut() {
+            mtp_st.ready = false;
+        }
         let chunks: Vec<&[u32]> = prompt.chunks(self.max_chunk).collect();
         for (i, chunk) in chunks.iter().enumerate() {
-            let is_last = i + 1 == chunks.len();
-            self.forward_chunk(chunk, is_last)?;
+            let mode = if i + 1 == chunks.len() {
+                LogitsMode::LastOnly
+            } else {
+                LogitsMode::None
+            };
+            self.forward_chunk(chunk, mode, false)?;
         }
-        Ok(self.scratch.logits.as_f32())
+        Ok(&self.scratch.logits.as_f32()[..self.config.vocab_size])
     }
 
     /// Runs a single decode step for `token_id` in one batched Metal command buffer and returns
@@ -1432,8 +1865,235 @@ impl Mistral5MetalModel {
             self.pos,
             self.capacity
         );
-        self.forward_chunk(&[token_id], true)?;
-        Ok(self.scratch.logits.as_f32())
+        self.forward_chunk(&[token_id], LogitsMode::LastOnly, false)?;
+        Ok(&self.scratch.logits.as_f32()[..self.config.vocab_size])
+    }
+
+    /// Prefills both the main model and the bundled MTP drafter, sampling and returning the
+    /// first generated token while priming the MTP head with the first speculative draft.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `prompt` is empty, exceeds KV capacity, or GPU execution fails.
+    pub fn prefill_mtp(
+        &mut self,
+        prompt: &[u32],
+        temp: f32,
+        top_p: f32,
+        min_p: f32,
+        rng: &mut u64,
+    ) -> Result<u32> {
+        ensure!(!prompt.is_empty(), "prompt must not be empty");
+        ensure!(
+            self.pos + prompt.len() <= self.capacity,
+            "prompt length {} + pos {} exceeds capacity {}",
+            prompt.len(),
+            self.pos,
+            self.capacity
+        );
+        if self.weights.mtp.is_none() || self.mtp_state.is_none() {
+            let logits = self.prefill(prompt)?;
+            return Ok(sample_logits(logits, temp, top_p, min_p, rng));
+        }
+
+        let base_mtp_pos = self.pos;
+        if let Some(mtp_st) = self.mtp_state.as_mut() {
+            mtp_st.pos = base_mtp_pos;
+            mtp_st.ready = false;
+        }
+
+        let mut offset = 0usize;
+        let mut first_tok = 0u32;
+        while offset < prompt.len() {
+            let end = (offset + self.max_chunk).min(prompt.len());
+            let chunk = &prompt[offset..end];
+            let is_last = end == prompt.len();
+            let mode = if is_last {
+                LogitsMode::TargetHiddenAndLast
+            } else {
+                LogitsMode::TargetHiddenOnly
+            };
+            self.forward_chunk(chunk, mode, false)?;
+
+            if is_last {
+                let logits = &self.scratch.logits.as_f32()[..self.config.vocab_size];
+                first_tok = sample_logits(logits, temp, top_p, min_p, rng);
+                let mut mtp_toks = Vec::with_capacity(chunk.len());
+                if offset + 1 < prompt.len() {
+                    mtp_toks.extend_from_slice(&prompt[offset + 1..prompt.len()]);
+                }
+                mtp_toks.push(first_tok);
+                self.run_mtp_from_target_h(&mtp_toks, true, None)?;
+            } else {
+                // Next tokens for every position in this non-final chunk are already in `prompt`.
+                let mtp_toks = &prompt[(offset + 1)..=end];
+                self.run_mtp_from_target_h(mtp_toks, false, None)?;
+            }
+            offset = end;
+        }
+
+        if let Some(mtp_st) = self.mtp_state.as_mut() {
+            mtp_st.ready = true;
+        }
+        Ok(first_tok)
+    }
+
+    /// Executes one lossless speculative MTP decode round (`1..=draft_steps + 1` tokens).
+    ///
+    /// When `temp <= 0.0`, verification is exact greedy argmax equality (bit-identical to plain
+    /// decode). When `temp > 0.0`, verification uses exact rejection + residual sampling
+    /// (provably lossless with respect to the target distribution).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if KV capacity is exceeded or GPU execution fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential draft, single-pass batched verify, lossless rejection, and GPU rollback"
+    )]
+    pub fn step_mtp(
+        &mut self,
+        last_tok: u32,
+        draft_steps: usize,
+        temp: f32,
+        top_p: f32,
+        min_p: f32,
+        rng: &mut u64,
+    ) -> Result<MtpStepResult> {
+        ensure!(
+            self.pos < self.capacity,
+            "decode position {} reached KV capacity {}",
+            self.pos,
+            self.capacity
+        );
+
+        let mtp_depth = self.mtp_depth();
+        let mtp_ready = self.mtp_state.as_ref().is_some_and(|s| s.ready);
+        let max_k = draft_steps
+            .min(mtp_depth)
+            .min(self.max_verify.saturating_sub(1))
+            .min(self.capacity.saturating_sub(self.pos + 1));
+
+        if !mtp_ready || max_k == 0 {
+            let logits = self.step(last_tok)?;
+            let next = sample_logits(logits, temp, top_p, min_p, rng);
+            return Ok(MtpStepResult {
+                tokens: vec![next],
+                drafted: 0,
+                accepted: 0,
+            });
+        }
+
+        let vocab = self.config.vocab_size;
+        let dim_bytes = self.config.dim * 2;
+        let base_pos = self.pos;
+
+        // 1. Sequential drafting: d_1 comes from primed `draft_logits[0]`; run k-1 1-token MTP
+        //    steps for d_2..d_k.
+        let mut drafts = Vec::with_capacity(max_k);
+        {
+            let mtp_st = self.mtp_state.as_ref().expect("checked ready");
+            let d1_logits = &mtp_st.draft_logits.as_f32()[..vocab];
+            drafts.push(sample_logits(d1_logits, temp, top_p, min_p, rng));
+        }
+
+        for step in 1..max_k {
+            // Stage previous MTP hidden state into `h_in_buf[0..dim_bytes]`.
+            {
+                let mtp_st = self.mtp_state.as_mut().expect("checked ready");
+                let src_off = if step == 1 { mtp_st.ready_h_offset } else { 0 };
+                let src_bytes = mtp_st.h_out_buf.as_bytes()[src_off..src_off + dim_bytes].to_vec();
+                mtp_st.h_in_buf.as_bytes_mut()[..dim_bytes].copy_from_slice(&src_bytes);
+            }
+            let prev_draft = drafts[step - 1];
+            self.run_mtp_single_draft(prev_draft, base_pos + step - 1, step)?;
+            let mtp_st = self.mtp_state.as_ref().expect("checked ready");
+            let logits_slice = &mtp_st.draft_logits.as_f32()[step * vocab..(step + 1) * vocab];
+            drafts.push(sample_logits(logits_slice, temp, top_p, min_p, rng));
+        }
+
+        // 2. Single-command-buffer batched main-model verify of [last_tok, d_1, ..., d_k]
+        //    saving GDP snapshots at every slot 0..=k and computing all (k+1) target logits.
+        let mut verify_toks = Vec::with_capacity(1 + max_k);
+        verify_toks.push(last_tok);
+        verify_toks.extend_from_slice(&drafts);
+        self.forward_chunk(&verify_toks, LogitsMode::TargetHiddenAndAll, true)?;
+
+        // 3. Lossless verification (exact greedy or exact rejection + residual sampling).
+        let mut accepted_toks = Vec::with_capacity(1 + max_k);
+        let mut accepted_drafts = 0usize;
+        {
+            let target_all = self.scratch.logits.as_f32();
+            let draft_all = self
+                .mtp_state
+                .as_ref()
+                .expect("checked ready")
+                .draft_logits
+                .as_f32();
+
+            if temp <= 0.0 {
+                let mut rejected = false;
+                for (i, &d_tok) in drafts.iter().enumerate() {
+                    let t_logits = &target_all[i * vocab..(i + 1) * vocab];
+                    let t_best = argmax_f32(t_logits);
+                    if d_tok == t_best {
+                        accepted_toks.push(d_tok);
+                        accepted_drafts += 1;
+                    } else {
+                        accepted_toks.push(t_best);
+                        rejected = true;
+                        break;
+                    }
+                }
+                if !rejected {
+                    let bonus_logits = &target_all[max_k * vocab..(max_k + 1) * vocab];
+                    accepted_toks.push(argmax_f32(bonus_logits));
+                }
+            } else {
+                let mut rejected = false;
+                for (i, &d_tok) in drafts.iter().enumerate() {
+                    let t_logits = &target_all[i * vocab..(i + 1) * vocab];
+                    let d_logits = &draft_all[i * vocab..(i + 1) * vocab];
+                    match verify_stochastic_draft(
+                        d_tok, t_logits, d_logits, temp, top_p, min_p, rng,
+                    ) {
+                        None => {
+                            accepted_toks.push(d_tok);
+                            accepted_drafts += 1;
+                        }
+                        Some(resampled) => {
+                            accepted_toks.push(resampled);
+                            rejected = true;
+                            break;
+                        }
+                    }
+                }
+                if !rejected {
+                    let bonus_logits = &target_all[max_k * vocab..(max_k + 1) * vocab];
+                    accepted_toks.push(sample_logits(bonus_logits, temp, top_p, min_p, rng));
+                }
+            }
+        }
+
+        // 4. Roll back main position & GDP states (if any draft rejected) + run verified MTP
+        //    catchup on `accepted_toks[0..accepted_drafts+1]` paired with `target_h[0..a+1]`
+        //    in ONE combined command buffer!
+        self.pos = base_pos + accepted_drafts + 1;
+        let rollback_slot = if accepted_drafts < max_k {
+            Some(accepted_drafts)
+        } else {
+            None
+        };
+        if let Some(mtp_st) = self.mtp_state.as_mut() {
+            mtp_st.pos = base_pos;
+        }
+        self.run_mtp_from_target_h(&accepted_toks, true, rollback_slot)?;
+
+        Ok(MtpStepResult {
+            tokens: accepted_toks,
+            drafted: max_k,
+            accepted: accepted_drafts,
+        })
     }
 
     #[expect(
@@ -1441,7 +2101,12 @@ impl Mistral5MetalModel {
         reason = "complete 40-block forward pass encoded into a single command buffer"
     )]
     #[expect(clippy::cast_possible_truncation, reason = "dimensions fit in u32")]
-    fn forward_chunk(&mut self, tokens: &[u32], compute_last_logits: bool) -> Result<()> {
+    fn forward_chunk(
+        &mut self,
+        tokens: &[u32],
+        logits_mode: LogitsMode,
+        save_gdp_snapshots: bool,
+    ) -> Result<()> {
         let t_len = tokens.len();
         ensure!(
             t_len > 0 && t_len <= self.max_chunk,
@@ -1597,10 +2262,12 @@ impl Mistral5MetalModel {
                         0,
                     );
                     // Causal Conv1d + SiLU on q||k||v
+                    let snap_flag = u32::from(save_gdp_snapshots);
                     let conv_p = GdpConvParams {
                         num_tokens: m,
                         conv_dim,
                         qkv_stride,
+                        save_snapshots: snap_flag,
                     };
                     cmd.dispatch(
                         &self.pipelines.gdp_conv1d_silu,
@@ -1610,6 +2277,7 @@ impl Mistral5MetalModel {
                             (&self.scratch.qkv_buf, 0),
                             (&st.conv_state, 0),
                             (&gdp_w.conv_w, 0),
+                            (&st.conv_snapshots, 0),
                         ],
                         Some(&conv_p),
                     );
@@ -1624,6 +2292,7 @@ impl Mistral5MetalModel {
                         decay_beta_stride: db_stride,
                         #[expect(clippy::cast_precision_loss, reason = "small head dim")]
                         q_scale: (g.qk_head_dim as f32).sqrt().recip(),
+                        save_snapshots: snap_flag,
                     };
                     cmd.dispatch(
                         &self.pipelines.gdp_delta_h3,
@@ -1636,6 +2305,7 @@ impl Mistral5MetalModel {
                             (&gdp_w.dt_bias, 0),
                             (&st.ssm_state, 0),
                             (&self.scratch.mixer_tmp, 0),
+                            (&st.ssm_snapshots, 0),
                         ],
                         Some(&rec_p),
                     );
@@ -2253,43 +2923,833 @@ impl Mistral5MetalModel {
             }
         }
 
-        // 3. Final readout + LM head for the last token of this chunk (when requested).
-        if compute_last_logits {
-            let last_row = (t_len - 1) as u64;
-            let last_stream_off = last_row * u64::from(num_streams) * u64::from(dim) * 4;
-            let read_p = WideOpsParams {
-                num_tokens: 1,
-                dim,
-                num_streams,
-                flags: 4, // read1 only
-                eps,
-                max_forget,
-                write_logit: [0.0; 4],
-                retention_logit: [0.0; 4],
-                read1_logit: self.weights.final_read_logit,
-                read2_logit: [0.0; 4],
+        // 3. Final readout + optional LM head (for last token or all verify tokens).
+        match logits_mode {
+            LogitsMode::None => {}
+            LogitsMode::LastOnly => {
+                let last_row = (t_len - 1) as u64;
+                let last_stream_off = last_row * u64::from(num_streams) * u64::from(dim) * 4;
+                let read_p = WideOpsParams {
+                    num_tokens: 1,
+                    dim,
+                    num_streams,
+                    flags: 4, // read1 only
+                    eps,
+                    max_forget,
+                    write_logit: [0.0; 4],
+                    retention_logit: [0.0; 4],
+                    read1_logit: self.weights.final_read_logit,
+                    read2_logit: [0.0; 4],
+                };
+                cmd.dispatch(
+                    &self.pipelines.wide_residual_op,
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    &[
+                        (&self.scratch.streams, last_stream_off),
+                        (&self.scratch.mixer_out, 0),
+                        (&self.scratch.ffn_out, 0),
+                        (&self.weights.final_norm_w, 0),
+                        (&self.scratch.normed1, 0),
+                        (&self.weights.final_norm_w, 0),
+                        (&self.scratch.normed2, 0),
+                    ],
+                    Some(&read_p),
+                );
+                dispatch_linear_wm_f32_at(
+                    &mut cmd,
+                    &self.pipelines,
+                    &self.scratch.normed1,
+                    0,
+                    &self.weights.lm_head,
+                    &self.scratch.logits,
+                    0,
+                    1,
+                    self.config.vocab_size as u32,
+                    dim,
+                    dim,
+                    self.config.vocab_size as u32,
+                    0,
+                    0,
+                );
+            }
+            LogitsMode::TargetHiddenOnly
+            | LogitsMode::TargetHiddenAndLast
+            | LogitsMode::TargetHiddenAndAll => {
+                // Compute final normed hidden states for ALL `m` tokens into `scratch.target_h`.
+                let read_p = WideOpsParams {
+                    num_tokens: m,
+                    dim,
+                    num_streams,
+                    flags: 4, // read1 only
+                    eps,
+                    max_forget,
+                    write_logit: [0.0; 4],
+                    retention_logit: [0.0; 4],
+                    read1_logit: self.weights.final_read_logit,
+                    read2_logit: [0.0; 4],
+                };
+                cmd.dispatch(
+                    &self.pipelines.wide_residual_op,
+                    (m, 1, 1),
+                    (256, 1, 1),
+                    &[
+                        (&self.scratch.streams, 0),
+                        (&self.scratch.mixer_out, 0),
+                        (&self.scratch.ffn_out, 0),
+                        (&self.weights.final_norm_w, 0),
+                        (&self.scratch.target_h, 0),
+                        (&self.weights.final_norm_w, 0),
+                        (&self.scratch.normed2, 0),
+                    ],
+                    Some(&read_p),
+                );
+                match logits_mode {
+                    LogitsMode::TargetHiddenAndLast => {
+                        let last_h_off = ((t_len - 1) * self.config.dim * 2) as u64;
+                        dispatch_linear_wm_f32_at(
+                            &mut cmd,
+                            &self.pipelines,
+                            &self.scratch.target_h,
+                            last_h_off,
+                            &self.weights.lm_head,
+                            &self.scratch.logits,
+                            0,
+                            1,
+                            self.config.vocab_size as u32,
+                            dim,
+                            dim,
+                            self.config.vocab_size as u32,
+                            0,
+                            0,
+                        );
+                    }
+                    LogitsMode::TargetHiddenAndAll => {
+                        ensure!(
+                            t_len <= self.max_verify,
+                            "verify batch {t_len} exceeds max_verify {}",
+                            self.max_verify
+                        );
+                        dispatch_linear_wm_f32_at(
+                            &mut cmd,
+                            &self.pipelines,
+                            &self.scratch.target_h,
+                            0,
+                            &self.weights.lm_head,
+                            &self.scratch.logits,
+                            0,
+                            m,
+                            self.config.vocab_size as u32,
+                            dim,
+                            dim,
+                            self.config.vocab_size as u32,
+                            0,
+                            0,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        cmd.commit_and_wait()?;
+        self.pos += t_len;
+        Ok(())
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "dimensions fit in u32")]
+    fn run_mtp_from_target_h(
+        &mut self,
+        tokens: &[u32],
+        compute_last_logits: bool,
+        gdp_rollback_slot: Option<usize>,
+    ) -> Result<()> {
+        let t_len = tokens.len();
+        ensure!(
+            t_len > 0 && t_len <= self.max_chunk,
+            "invalid MTP chunk size {t_len}"
+        );
+        {
+            let dst = self.scratch.token_ids.as_bytes_mut();
+            for (i, &tok) in tokens.iter().enumerate() {
+                dst[i * 4..(i + 1) * 4].copy_from_slice(&tok.to_le_bytes());
+            }
+        }
+        let mtp_w = self
+            .weights
+            .mtp
+            .as_ref()
+            .context("MTP weights not loaded")?;
+        let mtp_st = self.mtp_state.as_ref().context("MTP state missing")?;
+        let start_pos = mtp_st.pos;
+        let mut cmd = self.dev.begin_cmd()?;
+        if let Some(slot) = gdp_rollback_slot {
+            self.encode_gdp_rollback(&mut cmd, slot);
+        }
+        self.encode_mtp_forward(
+            &mut cmd,
+            mtp_w,
+            mtp_st,
+            t_len as u32,
+            start_pos as u32,
+            &self.scratch.target_h,
+            0,
+            compute_last_logits,
+            &mtp_st.draft_logits,
+            0,
+        );
+        cmd.commit_and_wait()?;
+        let mtp_st = self.mtp_state.as_mut().expect("checked above");
+        mtp_st.pos = start_pos + t_len;
+        mtp_st.ready_h_offset = (t_len - 1) * self.config.dim * 2;
+        Ok(())
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "dimensions fit in u32")]
+    fn run_mtp_single_draft(
+        &mut self,
+        token: u32,
+        mtp_pos: usize,
+        draft_slot: usize,
+    ) -> Result<()> {
+        self.scratch.token_ids.as_bytes_mut()[..4].copy_from_slice(&token.to_le_bytes());
+        let mtp_w = self
+            .weights
+            .mtp
+            .as_ref()
+            .context("MTP weights not loaded")?;
+        let mtp_st = self.mtp_state.as_ref().context("MTP state missing")?;
+        let logits_off = (draft_slot * self.config.vocab_size * 4) as u64;
+        let mut cmd = self.dev.begin_cmd()?;
+        self.encode_mtp_forward(
+            &mut cmd,
+            mtp_w,
+            mtp_st,
+            1,
+            mtp_pos as u32,
+            &mtp_st.h_in_buf,
+            0,
+            true,
+            &mtp_st.draft_logits,
+            logits_off,
+        );
+        cmd.commit_and_wait()?;
+        Ok(())
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "state sizes fit in u32")]
+    fn encode_gdp_rollback(&self, cmd: &mut MetalCmdEncoder, slot: usize) {
+        for st in self.gdp_states.iter().flatten() {
+            let conv_p = CopyF32Params {
+                num_elements: st.conv_elems as u32,
+                src_offset: (slot * st.conv_elems) as u32,
             };
             cmd.dispatch(
-                &self.pipelines.wide_residual_op,
-                (1, 1, 1),
+                &self.pipelines.copy_f32,
+                ((st.conv_elems as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+                &[(&st.conv_snapshots, 0), (&st.conv_state, 0)],
+                Some(&conv_p),
+            );
+            let ssm_p = CopyF32Params {
+                num_elements: st.ssm_elems as u32,
+                src_offset: (slot * st.ssm_elems) as u32,
+            };
+            cmd.dispatch(
+                &self.pipelines.copy_f32,
+                ((st.ssm_elems as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+                &[(&st.ssm_snapshots, 0), (&st.ssm_state, 0)],
+                Some(&ssm_p),
+            );
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        reason = "encodes complete 1-layer Mistral 5 MTP forward pass into one command buffer"
+    )]
+    fn encode_mtp_forward(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        mtp_w: &Mistral5MtpWeights,
+        mtp_st: &Mistral5MtpState,
+        m: u32,
+        start_pos: u32,
+        h_in_buf: &MetalBuffer,
+        h_in_offset: u64,
+        compute_last_logits: bool,
+        logits_dst: &MetalBuffer,
+        logits_dst_offset: u64,
+    ) {
+        let dim = self.config.dim as u32;
+        let eps = self.config.norm_eps;
+        let clamp_scale = self.config.squared_relu_tanh_clamp_scale;
+        let inv_clamp_scale = 1.0f32 / clamp_scale;
+
+        // 1. [norm_e(embed(tok)) || norm_h(h_in)] -> mtp_st.concat_buf [m, 2*dim]
+        let embed_norm_ref = mtp_w.norm_e_w.as_ref().unwrap_or(&mtp_w.final_norm_w);
+        let hidden_norm_ref = mtp_w.norm_h_w.as_ref().unwrap_or(&mtp_w.final_norm_w);
+        let cat_p = MtpEmbedConcatParams {
+            num_tokens: m,
+            dim,
+            apply_norms: u32::from(mtp_w.apply_norms),
+            eps,
+        };
+        cmd.dispatch(
+            &self.pipelines.mtp_embed_concat_norm,
+            (m, 1, 1),
+            (256, 1, 1),
+            &[
+                (&self.weights.embed_tokens, 0),
+                (&self.scratch.token_ids, 0),
+                (h_in_buf, h_in_offset),
+                (embed_norm_ref, 0),
+                (hidden_norm_ref, 0),
+                (&mtp_st.concat_buf, 0),
+            ],
+            Some(&cat_p),
+        );
+
+        // 2. Project [2*dim -> dim] into mtp_st.residual_buf (also shortcut_in!)
+        dispatch_linear_wm(
+            cmd,
+            &self.pipelines,
+            &mtp_st.concat_buf,
+            &mtp_w.linear,
+            &mtp_st.residual_buf,
+            m,
+            dim,
+            2 * dim,
+            2 * dim,
+            dim,
+            0,
+            0,
+        );
+
+        // 3. Attention pre-norm (and shortcut MoE pre-norm BEFORE attention mutates residual!)
+        let norm_p = NormParams {
+            num_tokens: m,
+            dim,
+            eps,
+        };
+        cmd.dispatch(
+            &self.pipelines.rmsnorm_bf16,
+            (m, 1, 1),
+            (256, 1, 1),
+            &[
+                (&mtp_st.residual_buf, 0),
+                (&mtp_w.attn_norm_w, 0),
+                (&self.scratch.normed1, 0),
+            ],
+            Some(&norm_p),
+        );
+        if mtp_w.has_shortcut
+            && let Some(moe) = mtp_w.moe.as_ref()
+        {
+            cmd.dispatch(
+                &self.pipelines.rmsnorm_bf16,
+                (m, 1, 1),
                 (256, 1, 1),
                 &[
-                    (&self.scratch.streams, last_stream_off),
-                    (&self.scratch.mixer_out, 0),
-                    (&self.scratch.ffn_out, 0),
-                    (&self.weights.final_norm_w, 0),
-                    (&self.scratch.normed1, 0),
-                    (&self.weights.final_norm_w, 0),
+                    (&mtp_st.residual_buf, 0),
+                    (&moe.shortcut_norm_w, 0),
                     (&self.scratch.normed2, 0),
                 ],
-                Some(&read_p),
+                Some(&norm_p),
             );
-            dispatch_linear_wm_f32(
-                &mut cmd,
+        }
+
+        // 4. DSA Sparse MQA + Lightning Indexer using MTP's dedicated KV/indexer cache.
+        {
+            let dsa_w = &mtp_w.dsa;
+            let dsa_cfg = &mtp_w.dsa_cfg;
+            let st = &mtp_st.dsa;
+            let n_heads = self.config.n_heads as u32;
+            let head_dim = self.config.head_dim as u32;
+            let q_size = n_heads * head_dim;
+            let qkv_stride = q_size + 2 * head_dim;
+            let topk = dsa_cfg.topk as u32;
+            let idx_heads = dsa_cfg.n_heads as u32;
+            let idx_dim = dsa_cfg.head_dim as u32;
+            let kw_stride = idx_dim + idx_heads;
+
+            dispatch_linear_wm(
+                cmd,
                 &self.pipelines,
                 &self.scratch.normed1,
+                &dsa_w.wqkv,
+                &self.scratch.qkv_buf,
+                m,
+                qkv_stride,
+                dim,
+                dim,
+                qkv_stride,
+                0,
+                0,
+            );
+            let append_p = DsaCacheAppendParams {
+                num_tokens: m,
+                start_pos,
+                head_dim,
+                qkv_stride,
+                k_offset: q_size,
+                v_offset: q_size + head_dim,
+            };
+            cmd.dispatch(
+                &self.pipelines.dsa_kv_append,
+                (head_dim.div_ceil(256), m, 1),
+                (256, 1, 1),
+                &[
+                    (&self.scratch.qkv_buf, 0),
+                    (&st.k_cache, 0),
+                    (&st.v_cache, 0),
+                ],
+                Some(&append_p),
+            );
+
+            if let (Some(idx_w), Some(idx_k_cache)) =
+                (dsa_w.indexer.as_ref(), st.idx_k_cache.as_ref())
+            {
+                dispatch_linear_bf16(
+                    cmd,
+                    &self.pipelines,
+                    &self.scratch.normed1,
+                    &idx_w.wk_weights_proj,
+                    &self.scratch.idx_kw,
+                    m,
+                    kw_stride,
+                    dim,
+                    dim,
+                    kw_stride,
+                    0,
+                    0,
+                );
+                let idx_ap = DsaIdxAppendParams {
+                    num_tokens: m,
+                    start_pos,
+                    idx_dim,
+                    kw_stride,
+                    eps: dsa_cfg.norm_eps,
+                };
+                cmd.dispatch(
+                    &self.pipelines.dsa_idx_k_norm_append,
+                    (m, 1, 1),
+                    (128, 1, 1),
+                    &[
+                        (&self.scratch.idx_kw, 0),
+                        (&idx_w.k_norm_w, 0),
+                        (&idx_w.k_norm_b, 0),
+                        (idx_k_cache, 0),
+                    ],
+                    Some(&idx_ap),
+                );
+                if (start_pos + m) as usize > dsa_cfg.topk {
+                    let ln_p = NormParams {
+                        num_tokens: m,
+                        dim,
+                        eps: dsa_cfg.norm_eps,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.layernorm_bf16,
+                        (m, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            (&self.scratch.normed1, 0),
+                            (&idx_w.q_input_norm_w, 0),
+                            (&idx_w.q_input_norm_b, 0),
+                            (&self.scratch.idx_q_norm, 0),
+                        ],
+                        Some(&ln_p),
+                    );
+                    dispatch_linear_wm(
+                        cmd,
+                        &self.pipelines,
+                        &self.scratch.idx_q_norm,
+                        &idx_w.wq_b,
+                        &self.scratch.idx_q,
+                        m,
+                        idx_heads * idx_dim,
+                        dim,
+                        dim,
+                        idx_heads * idx_dim,
+                        0,
+                        0,
+                    );
+                    let max_k_len = start_pos + m;
+                    #[expect(clippy::cast_precision_loss, reason = "small dims")]
+                    let weights_scale = ((idx_dim as f32) * (idx_heads as f32)).sqrt().recip();
+                    let sc_p = DsaIndexerScoreParams {
+                        num_tokens: m,
+                        start_pos,
+                        idx_heads,
+                        idx_dim,
+                        kw_stride,
+                        score_stride: self.capacity as u32,
+                        weights_scale,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.dsa_indexer_scores,
+                        (max_k_len.div_ceil(4), m, 1),
+                        (128, 1, 1),
+                        &[
+                            (&self.scratch.idx_q, 0),
+                            (&self.scratch.idx_kw, 0),
+                            (idx_k_cache, 0),
+                            (&self.scratch.idx_scores, 0),
+                        ],
+                        Some(&sc_p),
+                    );
+                    let tk_p = DsaTopkParams {
+                        num_tokens: m,
+                        start_pos,
+                        topk,
+                        score_stride: self.capacity as u32,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.dsa_indexer_topk,
+                        (m, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            (&self.scratch.idx_scores, 0),
+                            (&self.scratch.topk_indices, 0),
+                        ],
+                        Some(&tk_p),
+                    );
+                }
+            }
+
+            #[expect(clippy::cast_precision_loss, reason = "head_dim=256")]
+            let attn_scale = (head_dim as f32).sqrt().recip();
+            let attn_p = DsaAttnParams {
+                num_tokens: m,
+                start_pos,
+                n_heads,
+                head_dim,
+                qkv_stride,
+                topk,
+                scale: attn_scale,
+            };
+            cmd.dispatch(
+                &self.pipelines.dsa_mqa_attention,
+                (n_heads, m, 1),
+                (128, 1, 1),
+                &[
+                    (&self.scratch.qkv_buf, 0),
+                    (&st.k_cache, 0),
+                    (&st.v_cache, 0),
+                    (&self.scratch.topk_indices, 0),
+                    (&self.scratch.mixer_tmp, 0),
+                ],
+                Some(&attn_p),
+            );
+            dispatch_linear_wm(
+                cmd,
+                &self.pipelines,
+                &self.scratch.mixer_tmp,
+                &dsa_w.o_proj,
+                &self.scratch.mixer_out,
+                m,
+                dim,
+                q_size,
+                q_size,
+                dim,
+                0,
+                0,
+            );
+        }
+
+        // 5. residual += attn_out; normed1 = RMSNorm(residual, ffn_norm_w)
+        let add1_p = AddRmsNormParams {
+            num_tokens: m,
+            dim,
+            has_delta2: 0,
+            eps,
+        };
+        cmd.dispatch(
+            &self.pipelines.add_rmsnorm_bf16,
+            (m, 1, 1),
+            (256, 1, 1),
+            &[
+                (&mtp_st.residual_buf, 0),
+                (&self.scratch.mixer_out, 0),
+                (&self.scratch.ffn_out, 0),
+                (&mtp_w.ffn_norm_w, 0),
+                (&self.scratch.normed1, 0),
+            ],
+            Some(&add1_p),
+        );
+
+        // 6. MoE (shortcut or post-attn) or Dense FFN, then residual += ffn_out & final mtp_norm!
+        if let Some(moe) = mtp_w.moe.as_ref() {
+            let mc = self.config.moe.as_ref().expect("moe config");
+            let num_experts = mc.num_experts as u32;
+            let topk = mc.num_experts_per_tok as u32;
+            let latent_dim = mc.expert_latent_dim as u32;
+            let expert_hidden = mc.expert_hidden_dim as u32;
+            let shared_hidden = (mc.expert_hidden_dim * mc.num_shared_experts) as u32;
+
+            let routed_in = if mtp_w.has_shortcut {
+                &self.scratch.normed2
+            } else {
+                &self.scratch.normed1
+            };
+            dispatch_linear_bf16_f32(
+                cmd,
+                &self.pipelines,
+                routed_in,
+                &moe.gate,
+                &self.scratch.router_logits,
+                m,
+                num_experts,
+                dim,
+                dim,
+                num_experts,
+                0,
+                0,
+            );
+            let rt_p = RouterTopkParams {
+                num_tokens: m,
+                num_experts,
+                topk,
+                bias_on_logits: u32::from(mc.router_bias_space == "logit"),
+                routed_scale: mc.routed_scale,
+            };
+            cmd.dispatch(
+                &self.pipelines.moe_sigmoid_bias_topk,
+                (m, 1, 1),
+                (128, 1, 1),
+                &[
+                    (&self.scratch.router_logits, 0),
+                    (&moe.router_biases, 0),
+                    (&self.scratch.moe_topk_ids, 0),
+                    (&self.scratch.moe_topk_weights, 0),
+                ],
+                Some(&rt_p),
+            );
+            dispatch_linear_wm(
+                cmd,
+                &self.pipelines,
+                routed_in,
+                &moe.down_proj,
+                &self.scratch.moe_latent_in,
+                m,
+                latent_dim,
+                dim,
+                dim,
+                latent_dim,
+                0,
+                0,
+            );
+            let w1_p = MoeMxfp4W1Params {
+                num_tokens: m,
+                topk,
+                latent_dim,
+                hidden_dim: expert_hidden,
+                clamp_scale,
+                inv_clamp_scale,
+            };
+            cmd.dispatch(
+                &self.pipelines.moe_mxfp4_w1_act,
+                (expert_hidden.div_ceil(4), topk, m),
+                (128, 1, 1),
+                &[
+                    (&self.scratch.moe_latent_in, 0),
+                    (&self.scratch.moe_topk_ids, 0),
+                    (&moe.w1_q, 0),
+                    (&moe.w1_s, 0),
+                    (&self.scratch.moe_expert_hidden, 0),
+                ],
+                Some(&w1_p),
+            );
+            let w2_p = MoeMxfp4W2Params {
+                num_tokens: m,
+                topk,
+                latent_dim,
+                hidden_dim: expert_hidden,
+            };
+            cmd.dispatch(
+                &self.pipelines.moe_mxfp4_w2_combine,
+                (latent_dim.div_ceil(4), m, 1),
+                (128, 1, 1),
+                &[
+                    (&self.scratch.moe_expert_hidden, 0),
+                    (&self.scratch.moe_topk_ids, 0),
+                    (&self.scratch.moe_topk_weights, 0),
+                    (&moe.w2_q, 0),
+                    (&moe.w2_s, 0),
+                    (&self.scratch.moe_latent_out, 0),
+                ],
+                Some(&w2_p),
+            );
+            let ln_p = NormParams {
+                num_tokens: m,
+                dim: latent_dim,
+                eps,
+            };
+            cmd.dispatch(
+                &self.pipelines.rmsnorm_bf16,
+                (m, 1, 1),
+                (256, 1, 1),
+                &[
+                    (&self.scratch.moe_latent_out, 0),
+                    (&moe.latent_norm_w, 0),
+                    (&self.scratch.moe_latent_in, 0),
+                ],
+                Some(&ln_p),
+            );
+            dispatch_linear_wm(
+                cmd,
+                &self.pipelines,
+                &self.scratch.moe_latent_in,
+                &moe.up_proj,
+                &self.scratch.moe_routed_out,
+                m,
+                dim,
+                latent_dim,
+                latent_dim,
+                dim,
+                0,
+                0,
+            );
+
+            // Shared expert reads post-attn `normed1`
+            dispatch_linear_wm(
+                cmd,
+                &self.pipelines,
+                &self.scratch.normed1,
+                &moe.shared_w1,
+                &self.scratch.ffn_hidden,
+                m,
+                shared_hidden,
+                dim,
+                dim,
+                shared_hidden,
+                0,
+                0,
+            );
+            let act_p = ClampedRelu2Params {
+                num_elements: m * shared_hidden,
+                clamp_scale,
+                inv_clamp_scale,
+            };
+            cmd.dispatch(
+                &self.pipelines.clamped_relu2_inplace,
+                ((m * shared_hidden).div_ceil(256), 1, 1),
+                (256, 1, 1),
+                &[(&self.scratch.ffn_hidden, 0)],
+                Some(&act_p),
+            );
+            dispatch_linear_wm(
+                cmd,
+                &self.pipelines,
+                &self.scratch.ffn_hidden,
+                &moe.shared_w2,
+                &self.scratch.ffn_out,
+                m,
+                dim,
+                shared_hidden,
+                shared_hidden,
+                dim,
+                0,
+                0,
+            );
+
+            let add2_p = AddRmsNormParams {
+                num_tokens: m,
+                dim,
+                has_delta2: 1,
+                eps,
+            };
+            cmd.dispatch(
+                &self.pipelines.add_rmsnorm_bf16,
+                (m, 1, 1),
+                (256, 1, 1),
+                &[
+                    (&mtp_st.residual_buf, 0),
+                    (&self.scratch.moe_routed_out, 0),
+                    (&self.scratch.ffn_out, 0),
+                    (&mtp_w.final_norm_w, 0),
+                    (&mtp_st.h_out_buf, 0),
+                ],
+                Some(&add2_p),
+            );
+        } else if let Some(dense) = mtp_w.dense.as_ref() {
+            let inter = self.config.hidden_dim as u32;
+            dispatch_linear_wm(
+                cmd,
+                &self.pipelines,
+                &self.scratch.normed1,
+                &dense.w1,
+                &self.scratch.ffn_hidden,
+                m,
+                inter,
+                dim,
+                dim,
+                inter,
+                0,
+                0,
+            );
+            let act_p = ClampedRelu2Params {
+                num_elements: m * inter,
+                clamp_scale,
+                inv_clamp_scale,
+            };
+            cmd.dispatch(
+                &self.pipelines.clamped_relu2_inplace,
+                ((m * inter).div_ceil(256), 1, 1),
+                (256, 1, 1),
+                &[(&self.scratch.ffn_hidden, 0)],
+                Some(&act_p),
+            );
+            dispatch_linear_wm(
+                cmd,
+                &self.pipelines,
+                &self.scratch.ffn_hidden,
+                &dense.w2,
+                &self.scratch.ffn_out,
+                m,
+                dim,
+                inter,
+                inter,
+                dim,
+                0,
+                0,
+            );
+            let add2_p = AddRmsNormParams {
+                num_tokens: m,
+                dim,
+                has_delta2: 0,
+                eps,
+            };
+            cmd.dispatch(
+                &self.pipelines.add_rmsnorm_bf16,
+                (m, 1, 1),
+                (256, 1, 1),
+                &[
+                    (&mtp_st.residual_buf, 0),
+                    (&self.scratch.ffn_out, 0),
+                    (&self.scratch.ffn_out, 0),
+                    (&mtp_w.final_norm_w, 0),
+                    (&mtp_st.h_out_buf, 0),
+                ],
+                Some(&add2_p),
+            );
+        }
+
+        // 7. Shared LM head on the last token of `mtp_st.h_out_buf` -> `logits_dst`.
+        if compute_last_logits {
+            let last_off = u64::from(m - 1) * u64::from(dim) * 2;
+            dispatch_linear_wm_f32_at(
+                cmd,
+                &self.pipelines,
+                &mtp_st.h_out_buf,
+                last_off,
                 &self.weights.lm_head,
-                &self.scratch.logits,
+                logits_dst,
+                logits_dst_offset,
                 1,
                 self.config.vocab_size as u32,
                 dim,
@@ -2299,10 +3759,6 @@ impl Mistral5MetalModel {
                 0,
             );
         }
-
-        cmd.commit_and_wait()?;
-        self.pos += t_len;
-        Ok(())
     }
 }
 
@@ -2361,7 +3817,7 @@ fn dispatch_linear_wm(
             } else {
                 cmd.dispatch(
                     &pipes.gemv_mxfp8,
-                    (n.div_ceil(4), m, 1),
+                    (n.div_ceil(4), 1, 1),
                     (128, 1, 1),
                     &[(x, 0), (q, 0), (s, 0), (y, 0)],
                     Some(&p),
@@ -2374,14 +3830,16 @@ fn dispatch_linear_wm(
 #[expect(
     clippy::too_many_arguments,
     clippy::many_single_char_names,
-    reason = "explicit strided GEMV-to-F32 dispatch using standard (m, n, k, x, w, y) notation"
+    reason = "explicit strided GEMV-to-F32 dispatch with byte offsets"
 )]
-fn dispatch_linear_wm_f32(
+fn dispatch_linear_wm_f32_at(
     cmd: &mut MetalCmdEncoder,
     pipes: &Mistral5Pipelines,
     x: &MetalBuffer,
+    x_byte_off: u64,
     w: &WeightMatrix,
     y: &MetalBuffer,
+    y_byte_off: u64,
     m: u32,
     n: u32,
     k: u32,
@@ -2390,36 +3848,31 @@ fn dispatch_linear_wm_f32(
     x_col_offset: u32,
     y_col_offset: u32,
 ) {
+    let p = LinearParams {
+        m,
+        n,
+        k,
+        x_stride,
+        y_stride,
+        x_col_offset,
+        y_col_offset,
+    };
     match w {
-        WeightMatrix::Bf16(buf) => dispatch_linear_bf16_f32(
-            cmd,
-            pipes,
-            x,
-            buf,
-            y,
-            m,
-            n,
-            k,
-            x_stride,
-            y_stride,
-            x_col_offset,
-            y_col_offset,
-        ),
+        WeightMatrix::Bf16(buf) => {
+            cmd.dispatch(
+                &pipes.gemv_bf16_f32,
+                (n.div_ceil(4), m.div_ceil(8), 1),
+                (128, 1, 1),
+                &[(x, x_byte_off), (buf, 0), (y, y_byte_off)],
+                Some(&p),
+            );
+        }
         WeightMatrix::Mxfp8 { q, s } => {
-            let p = LinearParams {
-                m,
-                n,
-                k,
-                x_stride,
-                y_stride,
-                x_col_offset,
-                y_col_offset,
-            };
             cmd.dispatch(
                 &pipes.gemv_mxfp8_f32,
-                (n.div_ceil(4), m, 1),
+                (n.div_ceil(4), m.div_ceil(8), 1),
                 (128, 1, 1),
-                &[(x, 0), (q, 0), (s, 0), (y, 0)],
+                &[(x, x_byte_off), (q, 0), (s, 0), (y, y_byte_off)],
                 Some(&p),
             );
         }
@@ -2465,7 +3918,7 @@ fn dispatch_linear_bf16(
     } else {
         cmd.dispatch(
             &pipes.gemv_bf16,
-            (n.div_ceil(4), m, 1),
+            (n.div_ceil(4), 1, 1),
             (128, 1, 1),
             &[(x, 0), (w, 0), (y, 0)],
             Some(&p),
@@ -2503,11 +3956,165 @@ fn dispatch_linear_bf16_f32(
     };
     cmd.dispatch(
         &pipes.gemv_bf16_f32,
-        (n.div_ceil(4), m, 1),
+        (n.div_ceil(4), m.div_ceil(8), 1),
         (128, 1, 1),
         &[(x, 0), (w, 0), (y, 0)],
         Some(&p),
     );
+}
+
+#[inline]
+fn argmax_f32(logits: &[f32]) -> u32 {
+    let mut max_idx = 0usize;
+    let mut max_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > max_val {
+            max_val = v;
+            max_idx = i;
+        }
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "vocab size fits in u32")]
+    (max_idx as u32)
+}
+
+#[inline]
+fn next_uniform_f64(rng: &mut u64) -> f64 {
+    let mut x = if *rng == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        *rng
+    };
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *rng = x;
+    #[expect(clippy::cast_precision_loss, reason = "53-bit exact f64 mantissa")]
+    let u = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / ((1u64 << 53) as f64);
+    u
+}
+
+/// Builds the sparse filtered probability distribution `(token_id, prob)` after temperature,
+/// `min_p`, and `top_p` nucleus truncation.
+fn filtered_probs(logits: &[f32], temp: f32, top_p: f32, min_p: f32) -> Vec<(u32, f32)> {
+    let mut max_idx = 0usize;
+    let mut max_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > max_val {
+            max_val = v;
+            max_idx = i;
+        }
+    }
+    let inv_t = 1.0f32 / temp;
+    let logit_cutoff = if min_p > 0.0 && min_p < 1.0 {
+        max_val + temp * min_p.ln()
+    } else {
+        f32::NEG_INFINITY
+    };
+
+    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(256);
+    let mut sum_exp = 0.0f64;
+    for (i, &v) in logits.iter().enumerate() {
+        if v >= logit_cutoff {
+            let p = ((v - max_val) * inv_t).exp();
+            if p > 0.0 {
+                #[expect(clippy::cast_possible_truncation, reason = "vocab size fits in u32")]
+                cands.push((i as u32, p));
+                sum_exp += f64::from(p);
+            }
+        }
+    }
+    if cands.is_empty() || sum_exp <= 0.0 {
+        #[expect(clippy::cast_possible_truncation, reason = "vocab size fits in u32")]
+        return vec![(max_idx as u32, 1.0)];
+    }
+
+    if top_p < 1.0 && top_p > 0.0 {
+        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let target = sum_exp * f64::from(top_p);
+        let mut cum = 0.0f64;
+        let mut keep = cands.len();
+        for (i, &(_, p)) in cands.iter().enumerate() {
+            cum += f64::from(p);
+            if cum >= target {
+                keep = i + 1;
+                break;
+            }
+        }
+        cands.truncate(keep);
+        sum_exp = cands.iter().map(|&(_, p)| f64::from(p)).sum();
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "normalized probability")]
+    let inv_sum = (1.0 / sum_exp) as f32;
+    for &mut (_, ref mut p) in &mut cands {
+        *p *= inv_sum;
+    }
+    cands
+}
+
+/// Exact lossless speculative rejection sampling (Leviathan et al.):
+/// returns `None` if `draft_tok` is accepted, or `Some(resampled)` drawn from `norm(max(0, p - q))`.
+fn verify_stochastic_draft(
+    draft_tok: u32,
+    target_logits: &[f32],
+    draft_logits: &[f32],
+    temp: f32,
+    top_p: f32,
+    min_p: f32,
+    rng: &mut u64,
+) -> Option<u32> {
+    let p_cands = filtered_probs(target_logits, temp, top_p, min_p);
+    let q_cands = filtered_probs(draft_logits, temp, top_p, min_p);
+
+    let p_d = p_cands
+        .iter()
+        .find_map(|&(id, p)| (id == draft_tok).then_some(p))
+        .unwrap_or(0.0);
+    let q_d = q_cands
+        .iter()
+        .find_map(|&(id, q)| (id == draft_tok).then_some(q))
+        .unwrap_or(0.0);
+
+    let accept_prob = if q_d <= 0.0 {
+        if p_d > 0.0 { 1.0 } else { 0.0 }
+    } else {
+        (f64::from(p_d) / f64::from(q_d)).min(1.0)
+    };
+    if next_uniform_f64(rng) <= accept_prob {
+        return None;
+    }
+
+    // Build residual distribution max(0, p - q) over support of p.
+    let q_map: HashMap<u32, f32> = q_cands.into_iter().collect();
+    let mut residual: Vec<(u32, f32)> = Vec::with_capacity(p_cands.len());
+    let mut sum_res = 0.0f64;
+    for &(id, p) in &p_cands {
+        let q = q_map.get(&id).copied().unwrap_or(0.0);
+        let diff = (p - q).max(0.0);
+        if diff > 0.0 {
+            residual.push((id, diff));
+            sum_res += f64::from(diff);
+        }
+    }
+    if residual.is_empty() || sum_res <= 0.0 {
+        let mut draw = next_uniform_f64(rng);
+        for &(id, p) in &p_cands {
+            draw -= f64::from(p);
+            if draw <= 0.0 {
+                return Some(id);
+            }
+        }
+        return Some(p_cands.last().map_or(0, |&(id, _)| id));
+    }
+
+    let mut draw = next_uniform_f64(rng) * sum_res;
+    for &(id, r) in &residual {
+        draw -= f64::from(r);
+        if draw <= 0.0 {
+            return Some(id);
+        }
+    }
+    Some(residual.last().map_or(0, |&(id, _)| id))
 }
 
 /// Samples a token ID from F32 logits using greedy argmax (`temp <= 0`) or
@@ -2761,7 +4368,7 @@ mod tests {
         let dev = MetalDevice::system_default().expect("Metal device");
         let pipes = Mistral5Pipelines::compile(&dev).expect("compile");
 
-        for (m, n, k) in [(1usize, 128usize, 512usize), (17, 73, 384)] {
+        for (m, n, k) in [(1usize, 128usize, 512usize), (4, 128, 512), (17, 73, 384)] {
             let x: Vec<f32> = det_vec(m * k, 10, 0.5)
                 .into_iter()
                 .map(|v| bf16::from_f32(v).to_f32())
@@ -2937,17 +4544,28 @@ mod tests {
             .buffer_from_bytes(&to_bf16_bytes(&o_norm_w))
             .expect("buf");
 
+        let b_conv_snap = dev.alloc_buffer(t_len * conv_dim * 3 * 4).expect("buf");
+        let b_ssm_snap = dev
+            .alloc_buffer(t_len * n_heads * v_dim * qk_dim * 4)
+            .expect("buf");
+
         let mut cmd = dev.begin_cmd().expect("cmd");
         let conv_p = GdpConvParams {
             num_tokens: t_len as u32,
             conv_dim: conv_dim as u32,
             qkv_stride: qkv_stride as u32,
+            save_snapshots: 1,
         };
         cmd.dispatch(
             &pipes.gdp_conv1d_silu,
             ((conv_dim as u32).div_ceil(256), 1, 1),
             (256, 1, 1),
-            &[(&b_qkv, 0), (&b_conv_st, 0), (&b_conv_w, 0)],
+            &[
+                (&b_qkv, 0),
+                (&b_conv_st, 0),
+                (&b_conv_w, 0),
+                (&b_conv_snap, 0),
+            ],
             Some(&conv_p),
         );
         let rec_p = GdpRecurrenceParams {
@@ -2959,6 +4577,7 @@ mod tests {
             qkv_stride: qkv_stride as u32,
             decay_beta_stride: db_stride as u32,
             q_scale,
+            save_snapshots: 1,
         };
         cmd.dispatch(
             &pipes.gdp_delta_h3,
@@ -2971,6 +4590,7 @@ mod tests {
                 (&b_dt, 0),
                 (&b_ssm, 0),
                 (&b_out, 0),
+                (&b_ssm_snap, 0),
             ],
             Some(&rec_p),
         );
@@ -3378,7 +4998,7 @@ mod tests {
         let dev = MetalDevice::system_default().expect("Metal device");
         let pipes = Mistral5Pipelines::compile(&dev).expect("compile");
 
-        for (m, n, k) in [(1usize, 128usize, 512usize), (17, 73, 384)] {
+        for (m, n, k) in [(1usize, 128usize, 512usize), (4, 128, 512), (17, 73, 384)] {
             let x: Vec<f32> = det_vec(m * k, 50, 0.5)
                 .into_iter()
                 .map(|v| bf16::from_f32(v).to_f32())
@@ -3430,5 +5050,175 @@ mod tests {
             let cos = num / (da * db);
             assert!(cos > 0.998, "MXFP8 m={m} n={n} k={k} cosine={cos}");
         }
+    }
+
+    #[test]
+    fn metal_mistral5_mtp_helpers_and_rollback_parity() {
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let pipes = Mistral5Pipelines::compile(&dev).expect("compile");
+
+        let m = 3usize;
+        let dim = 256usize;
+        let vocab = 16usize;
+        let eps = 1e-5f32;
+        let embed: Vec<f32> = det_vec(vocab * dim, 60, 0.8)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let h_in: Vec<f32> = det_vec(m * dim, 61, 0.8)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let ne_w: Vec<f32> = det_vec(dim, 62, 1.1)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let nh_w: Vec<f32> = det_vec(dim, 63, 1.1)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let toks = [3u32, 11, 5];
+
+        let mut cat_ref = vec![0.0f32; m * 2 * dim];
+        for r in 0..m {
+            let e_row = &embed[toks[r] as usize * dim..(toks[r] as usize + 1) * dim];
+            let h_row = &h_in[r * dim..(r + 1) * dim];
+            let inv_e = (e_row.iter().map(|v| v * v).sum::<f32>() / dim as f32 + eps)
+                .sqrt()
+                .recip();
+            let inv_h = (h_row.iter().map(|v| v * v).sum::<f32>() / dim as f32 + eps)
+                .sqrt()
+                .recip();
+            for c in 0..dim {
+                cat_ref[r * 2 * dim + c] = bf16::from_f32(e_row[c] * inv_e * ne_w[c]).to_f32();
+                cat_ref[r * 2 * dim + dim + c] =
+                    bf16::from_f32(h_row[c] * inv_h * nh_w[c]).to_f32();
+            }
+        }
+
+        let b_emb = dev.buffer_from_bytes(&to_bf16_bytes(&embed)).expect("buf");
+        let b_toks = dev
+            .buffer_from_bytes(
+                &toks
+                    .iter()
+                    .flat_map(|t| t.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .expect("buf");
+        let b_hin = dev.buffer_from_bytes(&to_bf16_bytes(&h_in)).expect("buf");
+        let b_new = dev.buffer_from_bytes(&to_bf16_bytes(&ne_w)).expect("buf");
+        let b_nhw = dev.buffer_from_bytes(&to_bf16_bytes(&nh_w)).expect("buf");
+        let b_cat = dev.alloc_buffer(m * 2 * dim * 2).expect("buf");
+
+        let res_init: Vec<f32> = det_vec(m * dim, 64, 0.5)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let d1: Vec<f32> = det_vec(m * dim, 65, 0.4)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let d2: Vec<f32> = det_vec(m * dim, 66, 0.4)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let mut res_ref = vec![0.0f32; m * dim];
+        let mut out_ref = vec![0.0f32; m * dim];
+        for r in 0..m {
+            for c in 0..dim {
+                res_ref[r * dim + c] =
+                    bf16::from_f32(res_init[r * dim + c] + d1[r * dim + c] + d2[r * dim + c])
+                        .to_f32();
+            }
+            let inv = (res_ref[r * dim..(r + 1) * dim]
+                .iter()
+                .map(|v| v * v)
+                .sum::<f32>()
+                / dim as f32
+                + eps)
+                .sqrt()
+                .recip();
+            for c in 0..dim {
+                out_ref[r * dim + c] =
+                    bf16::from_f32(res_ref[r * dim + c] * inv * ne_w[c]).to_f32();
+            }
+        }
+        let b_res = dev
+            .buffer_from_bytes(&to_bf16_bytes(&res_init))
+            .expect("buf");
+        let b_d1 = dev.buffer_from_bytes(&to_bf16_bytes(&d1)).expect("buf");
+        let b_d2 = dev.buffer_from_bytes(&to_bf16_bytes(&d2)).expect("buf");
+        let b_out = dev.alloc_buffer(m * dim * 2).expect("buf");
+
+        let src_snap: Vec<f32> = det_vec(4 * 512, 67, 1.0);
+        let b_snap = dev.buffer_from_f32(&src_snap).expect("buf");
+        let b_dst = dev.alloc_buffer(512 * 4).expect("buf");
+
+        let mut cmd = dev.begin_cmd().expect("cmd");
+        let cat_p = MtpEmbedConcatParams {
+            num_tokens: m as u32,
+            dim: dim as u32,
+            apply_norms: 1,
+            eps,
+        };
+        cmd.dispatch(
+            &pipes.mtp_embed_concat_norm,
+            (m as u32, 1, 1),
+            (256, 1, 1),
+            &[
+                (&b_emb, 0),
+                (&b_toks, 0),
+                (&b_hin, 0),
+                (&b_new, 0),
+                (&b_nhw, 0),
+                (&b_cat, 0),
+            ],
+            Some(&cat_p),
+        );
+        let add_p = AddRmsNormParams {
+            num_tokens: m as u32,
+            dim: dim as u32,
+            has_delta2: 1,
+            eps,
+        };
+        cmd.dispatch(
+            &pipes.add_rmsnorm_bf16,
+            (m as u32, 1, 1),
+            (256, 1, 1),
+            &[
+                (&b_res, 0),
+                (&b_d1, 0),
+                (&b_d2, 0),
+                (&b_new, 0),
+                (&b_out, 0),
+            ],
+            Some(&add_p),
+        );
+        let copy_p = CopyF32Params {
+            num_elements: 512,
+            src_offset: 2 * 512,
+        };
+        cmd.dispatch(
+            &pipes.copy_f32,
+            (512u32.div_ceil(256), 1, 1),
+            (256, 1, 1),
+            &[(&b_snap, 0), (&b_dst, 0)],
+            Some(&copy_p),
+        );
+        cmd.commit_and_wait().expect("gpu");
+
+        let max_cat = from_bf16_buf(&b_cat)
+            .iter()
+            .zip(&cat_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_out = from_bf16_buf(&b_out)
+            .iter()
+            .zip(&out_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_cat < 2e-2, "mtp_embed_concat_norm max err {max_cat}");
+        assert!(max_out < 2e-2, "add_rmsnorm_bf16 max err {max_out}");
+        assert_eq!(b_dst.as_f32(), &src_snap[2 * 512..3 * 512]);
     }
 }

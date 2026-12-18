@@ -274,6 +274,17 @@ mod metal {
         }
     }
 
+    struct RunStats {
+        tokens: Vec<u32>,
+        prefill_ms: f64,
+        decode_ms: f64,
+        stop_reason: &'static str,
+        mtp_rounds: usize,
+        mtp_drafted: usize,
+        mtp_accepted: usize,
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "benchmark runner parameters")]
     fn run_one(
         model: &mut Mistral5MetalModel,
         prompt_ids: &[u32],
@@ -282,32 +293,84 @@ mod metal {
         top_p: f32,
         min_p: f32,
         mut rng: u64,
-    ) -> Result<(Vec<u32>, f64, f64, &'static str)> {
+        mtp_draft_steps: usize,
+    ) -> Result<RunStats> {
         model.reset();
+        let use_mtp = mtp_draft_steps > 0 && model.has_mtp();
         let t_pre = Instant::now();
-        let first_logits = model.prefill(prompt_ids)?;
+        let mut next_tok = if use_mtp {
+            model.prefill_mtp(prompt_ids, temp, top_p, min_p, &mut rng)?
+        } else {
+            let first_logits = model.prefill(prompt_ids)?;
+            sample_logits(first_logits, temp, top_p, min_p, &mut rng)
+        };
         let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 
         let mut generated = Vec::with_capacity(steps);
-        let mut next_tok = sample_logits(first_logits, temp, top_p, min_p, &mut rng);
         generated.push(next_tok);
         let mut stop_reason = "length";
-        if next_tok == EOS_ID {
-            return Ok((generated, prefill_ms, 0.0, "eos"));
+        if next_tok == EOS_ID || steps <= 1 {
+            return Ok(RunStats {
+                tokens: generated,
+                prefill_ms,
+                decode_ms: 0.0,
+                stop_reason: if next_tok == EOS_ID { "eos" } else { "length" },
+                mtp_rounds: 0,
+                mtp_drafted: 0,
+                mtp_accepted: 0,
+            });
         }
 
+        let mut mtp_rounds = 0usize;
+        let mut mtp_drafted = 0usize;
+        let mut mtp_accepted = 0usize;
         let t_dec = Instant::now();
-        for _ in 1..steps {
-            let logits = model.step(next_tok)?;
-            next_tok = sample_logits(logits, temp, top_p, min_p, &mut rng);
-            generated.push(next_tok);
-            if next_tok == EOS_ID {
-                stop_reason = "eos";
-                break;
+        if use_mtp {
+            while generated.len() < steps {
+                let remaining = steps - generated.len();
+                let k = mtp_draft_steps.min(remaining.saturating_sub(1));
+                let res = model.step_mtp(next_tok, k, temp, top_p, min_p, &mut rng)?;
+                mtp_rounds += 1;
+                mtp_drafted += res.drafted;
+                mtp_accepted += res.accepted;
+                let mut hit_eos = false;
+                for tok in res.tokens {
+                    generated.push(tok);
+                    next_tok = tok;
+                    if tok == EOS_ID {
+                        stop_reason = "eos";
+                        hit_eos = true;
+                        break;
+                    }
+                    if generated.len() >= steps {
+                        break;
+                    }
+                }
+                if hit_eos {
+                    break;
+                }
+            }
+        } else {
+            for _ in 1..steps {
+                let logits = model.step(next_tok)?;
+                next_tok = sample_logits(logits, temp, top_p, min_p, &mut rng);
+                generated.push(next_tok);
+                if next_tok == EOS_ID {
+                    stop_reason = "eos";
+                    break;
+                }
             }
         }
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-        Ok((generated, prefill_ms, decode_ms, stop_reason))
+        Ok(RunStats {
+            tokens: generated,
+            prefill_ms,
+            decode_ms,
+            stop_reason,
+            mtp_rounds,
+            mtp_drafted,
+            mtp_accepted,
+        })
     }
 
     #[expect(
@@ -335,6 +398,7 @@ mod metal {
         } else {
             Mistral5DensePrecision::Bf16
         };
+        let mtp_enabled = !args.no_mtp && (args.mtp || args.mtp_steps.is_some());
 
         // Determine capacity ahead of loading weights.
         if let Some(batch_path) = &args.prompts_jsonl {
@@ -361,10 +425,16 @@ mod metal {
                 DEFAULT_PREFILL_CHUNK,
                 dense_precision,
             )?;
+            let mtp_draft_steps = if mtp_enabled {
+                args.mtp_steps.unwrap_or_else(|| model.mtp_depth())
+            } else {
+                0
+            };
             eprintln!(
-                "Device: {} | Dense: {:?} | Weights: {:.2} GiB | Batch: {} prompts | Capacity: {capacity}",
+                "Device: {} | Dense: {:?} | MTP: {} | Weights: {:.2} GiB | Batch: {} prompts | Capacity: {capacity}",
                 model.device_name(),
                 model.dense_precision(),
+                mtp_draft_steps,
                 model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                 rows.len(),
             );
@@ -388,7 +458,7 @@ mod metal {
                     eff,
                 );
                 let max_steps = row.max_tokens.unwrap_or(args.steps);
-                let (gen_ids, prefill_ms, decode_ms, stop_reason) = run_one(
+                let stats = run_one(
                     &mut model,
                     &prompt_ids,
                     max_steps,
@@ -396,7 +466,12 @@ mod metal {
                     args.top_p,
                     args.min_p,
                     args.seed.wrapping_add(idx as u64),
+                    mtp_draft_steps,
                 )?;
+                let gen_ids = stats.tokens;
+                let prefill_ms = stats.prefill_ms;
+                let decode_ms = stats.decode_ms;
+                let stop_reason = stats.stop_reason;
                 let decode_steps = gen_ids.len().saturating_sub(1);
                 let prefill_tok_s = if prefill_ms > 0.0 {
                     prompt_ids.len() as f64 / (prefill_ms / 1000.0)
@@ -409,8 +484,19 @@ mod metal {
                     0.0
                 };
                 let text = tok.decode(&gen_ids, true);
+                let mtp_note = if stats.mtp_rounds > 0 {
+                    let avg_tok = decode_steps as f64 / stats.mtp_rounds as f64;
+                    let acc_pct = if stats.mtp_drafted > 0 {
+                        100.0 * stats.mtp_accepted as f64 / stats.mtp_drafted as f64
+                    } else {
+                        0.0
+                    };
+                    format!(" mtp={avg_tok:.2}tok/rnd({acc_pct:.1}%)")
+                } else {
+                    String::new()
+                };
                 eprintln!(
-                    "[{:03}] id={} prompt={} gen={} ({stop_reason}) prefill={prefill_ms:.1}ms ({prefill_tok_s:.1} tok/s) decode={decode_tok_s:.2} tok/s",
+                    "[{:03}] id={} prompt={} gen={} ({stop_reason}) prefill={prefill_ms:.1}ms ({prefill_tok_s:.1} tok/s) decode={decode_tok_s:.2} tok/s{mtp_note}",
                     idx + 1,
                     row.id,
                     prompt_ids.len(),
@@ -466,16 +552,22 @@ mod metal {
             DEFAULT_PREFILL_CHUNK,
             dense_precision,
         )?;
+        let mtp_draft_steps = if mtp_enabled {
+            args.mtp_steps.unwrap_or_else(|| model.mtp_depth())
+        } else {
+            0
+        };
         println!(
-            "Device: {} | Dense: {:?} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {capacity}",
+            "Device: {} | Dense: {:?} | MTP: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {capacity}",
             model.device_name(),
             model.dense_precision(),
+            mtp_draft_steps,
             model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             prompt_ids.len(),
             args.steps,
         );
 
-        let (gen_ids, prefill_ms, decode_ms, stop_reason) = run_one(
+        let stats = run_one(
             &mut model,
             &prompt_ids,
             args.steps,
@@ -483,7 +575,12 @@ mod metal {
             args.top_p,
             args.min_p,
             args.seed,
+            mtp_draft_steps,
         )?;
+        let gen_ids = stats.tokens;
+        let prefill_ms = stats.prefill_ms;
+        let decode_ms = stats.decode_ms;
+        let stop_reason = stats.stop_reason;
         let decode_steps = gen_ids.len().saturating_sub(1);
         let prefill_tok_s = if prefill_ms > 0.0 {
             prompt_ids.len() as f64 / (prefill_ms / 1000.0)
@@ -504,6 +601,54 @@ mod metal {
         println!(
             "Decode:  {decode_steps} tokens in {decode_ms:.2} ms ({decode_tok_s:.2} tok/s, stop={stop_reason})"
         );
+        if stats.mtp_rounds > 0 {
+            let avg_tok = decode_steps as f64 / stats.mtp_rounds as f64;
+            let acc_pct = if stats.mtp_drafted > 0 {
+                100.0 * stats.mtp_accepted as f64 / stats.mtp_drafted as f64
+            } else {
+                0.0
+            };
+            println!(
+                "MTP:     rounds={} drafted={} accepted={} ({acc_pct:.1}%) avg_tok/round={avg_tok:.2}",
+                stats.mtp_rounds, stats.mtp_drafted, stats.mtp_accepted
+            );
+        }
+        if args.check_parity && mtp_draft_steps > 0 && args.temp <= 0.0 {
+            let plain = run_one(
+                &mut model,
+                &prompt_ids,
+                args.steps,
+                0.0,
+                args.top_p,
+                args.min_p,
+                args.seed,
+                0,
+            )?;
+            let plain_dec = plain.tokens.len().saturating_sub(1);
+            let plain_tok_s = if plain.decode_ms > 0.0 && plain_dec > 0 {
+                plain_dec as f64 / (plain.decode_ms / 1000.0)
+            } else {
+                0.0
+            };
+            let speedup = if plain_tok_s > 0.0 {
+                decode_tok_s / plain_tok_s
+            } else {
+                0.0
+            };
+            if gen_ids == plain.tokens {
+                println!(
+                    "Parity:  EXACT 100% BIT-IDENTICAL ({} tokens)! Plain={plain_tok_s:.2} tok/s vs MTP={decode_tok_s:.2} tok/s ({speedup:.2}x)",
+                    gen_ids.len()
+                );
+            } else {
+                let first_diff = gen_ids.iter().zip(&plain.tokens).position(|(a, b)| a != b);
+                bail!(
+                    "MTP greedy parity mismatch at index {first_diff:?} (mtp len={}, plain len={})",
+                    gen_ids.len(),
+                    plain.tokens.len()
+                );
+            }
+        }
         println!(
             "Generated IDs ({}): {:?}",
             gen_ids.len(),

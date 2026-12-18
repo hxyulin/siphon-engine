@@ -77,6 +77,17 @@ impl GraphBuildOptions {
                 include_sample: true,
                 tp_world_size: 1,
             },
+            ModelConfig::Mistral5(_) => Self {
+                weight_dtype: DType::Fp8E4m3,
+                expert_dtype: DType::Nvfp4,
+                kv_dtype: DType::Bf16,
+                lm_head_dtype: DType::Fp8E4m3,
+                act_dtype: DType::Bf16,
+                kv_cache_len: 4096,
+                quantize_activations: false,
+                include_sample: true,
+                tp_world_size: 1,
+            },
             ModelConfig::Transformer(_, _) | ModelConfig::Other(_) => Self::default(),
         }
     }
@@ -108,6 +119,26 @@ pub fn build_model_graph(
         ModelConfig::Transformer(_, t) => build_transformer_graph(t, opts),
         ModelConfig::Qwen4Moe(q) => build_qwen4_graph(q, opts),
         ModelConfig::Inkling2(t) => build_inkling2_graph(t, opts),
+        ModelConfig::Mistral5(m) => {
+            let synth = TransformerConfig {
+                model_type: "mistral5".to_owned(),
+                hidden_size: m.dim,
+                num_hidden_layers: m.n_layers,
+                vocab_size: m.vocab_size,
+                num_attention_heads: m.n_heads,
+                num_key_value_heads: Some(m.n_kv_heads),
+                head_dim: Some(m.head_dim),
+                intermediate_size: Some(m.hidden_dim),
+                moe_intermediate_size: m.moe.as_ref().map(|mc| mc.expert_hidden_dim),
+                num_experts: m.moe.as_ref().map(|mc| mc.num_experts),
+                num_experts_per_tok: m.moe.as_ref().map(|mc| mc.num_experts_per_tok),
+                max_position_embeddings: m.max_position_embeddings,
+                rms_norm_eps: m.norm_eps,
+                rope_theta: 1_000_000.0,
+                tie_word_embeddings: false,
+            };
+            build_transformer_graph(&synth, opts)
+        }
         ModelConfig::Other(g) => {
             let hidden_size = g.hidden_size.ok_or_else(|| {
                 anyhow::anyhow!("generic config missing hidden_size for graph lowering")

@@ -165,6 +165,12 @@ impl TekkenTokenizer {
         id < self.num_special_tokens
     }
 
+    /// Total count of reserved special token IDs (`0..num_special_tokens`).
+    #[must_use]
+    pub const fn num_special_tokens(&self) -> u32 {
+        self.num_special_tokens
+    }
+
     /// Encodes plain UTF-8 text into Tekken BPE token IDs (without adding BOS/EOS).
     #[must_use]
     pub fn encode_text(&self, text: &str) -> Vec<u32> {

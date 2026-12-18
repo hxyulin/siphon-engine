@@ -218,6 +218,13 @@ fn validate_arch_options(args: &Args, model_config: &siphon::ModelConfig) -> any
             model_config.arch()
         );
     }
+    if args.backend == Backend::Metal && !caps.serve_metal {
+        anyhow::bail!(
+            "architecture '{}' does not have a native Metal backend yet \
+             (supported Metal architectures: mistral5)",
+            model_config.arch()
+        );
+    }
     if args.engine.vision.is_some() && !caps.vision {
         anyhow::bail!(
             "--vision is not supported for architecture '{}'",

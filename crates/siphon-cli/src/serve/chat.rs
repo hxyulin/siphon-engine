@@ -15,6 +15,7 @@ use std::{
 
 use anyhow::Context as _;
 use serde_json::{Map, Value};
+use siphon::TekkenTokenizer;
 use tokenizers::{DecoderWrapper, Tokenizer};
 
 use crate::serve::{
@@ -70,6 +71,21 @@ pub struct DeepSeekSpecial {
     pub think_end: Option<u32>,
 }
 
+/// Special tokens for Mistral 5 (`NemoChonk`) Tekken v15 checkpoints.
+#[derive(Clone, Copy, Debug)]
+pub struct Mistral5Special {
+    pub bos: u32,
+    pub eos: u32,
+    pub inst_start: u32,
+    pub inst_end: u32,
+    pub system_start: u32,
+    pub system_end: u32,
+    pub think_start: u32,
+    pub think_end: u32,
+    pub model_settings_start: u32,
+    pub model_settings_end: u32,
+}
+
 /// Generic fallback special tokens for checkpoints without a recognized chat framing.
 #[derive(Clone, Copy, Debug)]
 pub struct GenericSpecial {
@@ -92,6 +108,8 @@ pub enum ChatProtocol {
     Gemma(GemmaSpecial),
     /// DeepSeek V2 / V3 / R1 (`<｜User｜>` / `<｜Assistant｜>` / `<｜end▁of▁sentence｜>`).
     DeepSeek(DeepSeekSpecial),
+    /// Mistral 5 (`NemoChonk`) Tekken v15 (`[INST]`, `[SYSTEM_PROMPT]`, `[THINK]`, `[MODEL_SETTINGS]`).
+    Mistral5(Mistral5Special),
     /// Fallback plain text framing using the tokenizer's EOS token.
     Generic(GenericSpecial),
 }
@@ -293,9 +311,14 @@ impl EncodeCache {
     }
 }
 
+enum TokenizerBackend {
+    Hf(Box<Tokenizer>),
+    Tekken(Box<TekkenTokenizer>),
+}
+
 /// The checkpoint's tokenizer and its special tokens.
 pub struct Vocab {
-    tokenizer: Tokenizer,
+    tokenizer: TokenizerBackend,
     /// Detected chat framing and output-parsing protocol.
     pub protocol: ChatProtocol,
     /// Inkling special tokens (populated for Inkling tokenizers; kept for unit tests).
@@ -394,10 +417,15 @@ impl Thinking {
 }
 
 impl Vocab {
-    /// Loads `tokenizer.json` (or `tokenizer-compat/tokenizer.json` for Qwen 4 checkpoints)
-    /// from the checkpoint folder `dir`.
+    /// Loads `tokenizer.json` (or `tokenizer-compat/tokenizer.json`, or `tekken.json` for
+    /// Mistral 5 checkpoints) from the checkpoint folder `dir`.
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
         let primary = dir.join("tokenizer.json");
+        let tekken_path = dir.join("tekken.json");
+        if !primary.exists() && tekken_path.exists() {
+            let tekken = TekkenTokenizer::load(&tekken_path)?;
+            return Ok(Self::from_tekken(tekken));
+        }
         let path = if primary.exists() {
             primary
         } else {
@@ -417,6 +445,57 @@ impl Vocab {
             c.xml_tool_calls = true;
         }
         Ok(vocab)
+    }
+
+    /// Builds a [`Vocab`] from a loaded Mistral Tekken v15 tokenizer.
+    #[must_use]
+    pub fn from_tekken(tekken: TekkenTokenizer) -> Self {
+        use siphon::tekken::{
+            BOS_ID, EOS_ID, INST_END_ID, INST_START_ID, MODEL_SETTINGS_END_ID,
+            MODEL_SETTINGS_START_ID, SYSTEM_END_ID, SYSTEM_START_ID, THINK_END_ID, THINK_START_ID,
+        };
+        let m = Mistral5Special {
+            bos: tekken.special_id("<s>").unwrap_or(BOS_ID),
+            eos: tekken.special_id("</s>").unwrap_or(EOS_ID),
+            inst_start: tekken.special_id("[INST]").unwrap_or(INST_START_ID),
+            inst_end: tekken.special_id("[/INST]").unwrap_or(INST_END_ID),
+            system_start: tekken
+                .special_id("[SYSTEM_PROMPT]")
+                .unwrap_or(SYSTEM_START_ID),
+            system_end: tekken
+                .special_id("[/SYSTEM_PROMPT]")
+                .unwrap_or(SYSTEM_END_ID),
+            think_start: tekken.special_id("[THINK]").unwrap_or(THINK_START_ID),
+            think_end: tekken.special_id("[/THINK]").unwrap_or(THINK_END_ID),
+            model_settings_start: tekken
+                .special_id("[MODEL_SETTINGS]")
+                .unwrap_or(MODEL_SETTINGS_START_ID),
+            model_settings_end: tekken
+                .special_id("[/MODEL_SETTINGS]")
+                .unwrap_or(MODEL_SETTINGS_END_ID),
+        };
+        let num_specials = tekken.num_special_tokens();
+        let specials: Vec<u32> = (0..num_specials).collect();
+        let special_min = if specials.is_empty() { u32::MAX } else { 0 };
+        let special_max = num_specials.saturating_sub(1);
+        #[cfg(test)]
+        let special = Special {
+            endoftext: m.eos,
+            content_model_end_sampling: m.eos,
+            ..Special::default()
+        };
+        Self {
+            tokenizer: TokenizerBackend::Tekken(Box::new(tekken)),
+            protocol: ChatProtocol::Mistral5(m),
+            #[cfg(test)]
+            special,
+            specials,
+            special_min,
+            special_max,
+            byte_table: None,
+            encode_cache: Mutex::new(EncodeCache::default()),
+            vision: None,
+        }
     }
 
     /// Builds a [`Vocab`] from an already-loaded HuggingFace [`Tokenizer`].
@@ -520,6 +599,11 @@ impl Vocab {
                 content_model_end_sampling: d.eos,
                 ..Special::default()
             },
+            ChatProtocol::Mistral5(m) => Special {
+                endoftext: m.eos,
+                content_model_end_sampling: m.eos,
+                ..Special::default()
+            },
             ChatProtocol::Generic(g) => Special {
                 endoftext: g.eos,
                 content_model_end_sampling: g.eos,
@@ -537,7 +621,7 @@ impl Vocab {
         let special_max = specials.last().copied().unwrap_or(0);
         let byte_table = ByteTable::from_tokenizer(&tokenizer);
         Ok(Self {
-            tokenizer,
+            tokenizer: TokenizerBackend::Hf(Box::new(tokenizer)),
             protocol,
             #[cfg(test)]
             special,
@@ -578,60 +662,77 @@ impl Vocab {
             {
                 return;
             }
-            let encoding = self
-                .tokenizer
-                .encode_fast(text, false)
-                .expect("byte-level encoding accepts any text");
-            let ids = encoding.get_ids();
-            out.extend_from_slice(ids);
+            let ids_vec = self.encode_raw(text);
+            out.extend_from_slice(&ids_vec);
             if let Ok(mut cache) = self.encode_cache.lock() {
-                cache.insert(hash, text, ids);
+                cache.insert(hash, text, &ids_vec);
             }
             return;
         }
-        let encoding = self
-            .tokenizer
-            .encode_fast(text, false)
-            .expect("byte-level encoding accepts any text");
-        out.extend_from_slice(encoding.get_ids());
+        let ids_vec = self.encode_raw(text);
+        out.extend_from_slice(&ids_vec);
+    }
+
+    fn encode_raw(&self, text: &str) -> Vec<u32> {
+        match &self.tokenizer {
+            TokenizerBackend::Hf(tok) => tok
+                .encode_fast(text, false)
+                .expect("byte-level encoding accepts any text")
+                .get_ids()
+                .to_vec(),
+            TokenizerBackend::Tekken(tok) => tok.encode_text(text),
+        }
     }
 
     /// Raw bytes for one token id on byte-level tokenizers, or `None` for other decoders.
     #[inline]
     pub(crate) fn byte_token(&self, id: u32) -> Option<&[u8]> {
-        self.byte_table.as_ref().map(|table| table.get(id))
+        match &self.tokenizer {
+            TokenizerBackend::Hf(_) => self.byte_table.as_ref().map(|table| table.get(id)),
+            TokenizerBackend::Tekken(tok) => Some(tok.token_bytes(id).unwrap_or(&[])),
+        }
     }
 
     /// The text of `ids`, special tokens included.
     pub fn decode(&self, ids: &[u32]) -> String {
-        if let Some(table) = &self.byte_table {
-            let cap: usize = ids.iter().map(|&id| table.get(id).len()).sum();
-            let mut raw = Vec::with_capacity(cap);
-            for &id in ids {
-                raw.extend_from_slice(table.get(id));
+        match &self.tokenizer {
+            TokenizerBackend::Hf(tok) => {
+                if let Some(table) = &self.byte_table {
+                    let cap: usize = ids.iter().map(|&id| table.get(id).len()).sum();
+                    let mut raw = Vec::with_capacity(cap);
+                    for &id in ids {
+                        raw.extend_from_slice(table.get(id));
+                    }
+                    return match String::from_utf8(raw) {
+                        Ok(s) => s,
+                        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                    };
+                }
+                tok.decode(ids, false)
+                    .expect("the ids come from this vocabulary")
             }
-            return match String::from_utf8(raw) {
-                Ok(s) => s,
-                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-            };
+            TokenizerBackend::Tekken(tok) => tok.decode(ids, false),
         }
-        self.tokenizer
-            .decode(ids, false)
-            .expect("the ids come from this vocabulary")
     }
 
     /// Direct HuggingFace tokenizer decode, for tests comparing against the fast byte table.
     #[cfg(test)]
     pub(crate) fn decode_hf(&self, ids: &[u32]) -> String {
-        self.tokenizer
-            .decode(ids, false)
-            .expect("the ids come from this vocabulary")
+        match &self.tokenizer {
+            TokenizerBackend::Hf(tok) => tok
+                .decode(ids, false)
+                .expect("the ids come from this vocabulary"),
+            TokenizerBackend::Tekken(tok) => tok.decode(ids, false),
+        }
     }
 
     /// Ids in the vocabulary, special tokens included.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.tokenizer.get_vocab_size(true)
+        match &self.tokenizer {
+            TokenizerBackend::Hf(tok) => tok.get_vocab_size(true),
+            TokenizerBackend::Tekken(tok) => tok.vocab_size(),
+        }
     }
 
     /// Whether the vocabulary has no tokens.
@@ -652,6 +753,7 @@ impl Vocab {
         match self.protocol {
             ChatProtocol::ChatMl(c) => c.think_start.zip(c.think_end),
             ChatProtocol::DeepSeek(d) => d.think_start.zip(d.think_end),
+            ChatProtocol::Mistral5(m) => Some((m.think_start, m.think_end)),
             ChatProtocol::Generic(g) => g.think_start.zip(g.think_end),
             ChatProtocol::Inkling(_) | ChatProtocol::Llama3(_) | ChatProtocol::Gemma(_) => None,
         }
@@ -689,6 +791,7 @@ impl Vocab {
                 out
             }
             ChatProtocol::DeepSeek(d) => vec![d.eos],
+            ChatProtocol::Mistral5(m) => vec![m.eos],
             ChatProtocol::Generic(g) => vec![g.eos],
         }
     }
@@ -701,6 +804,7 @@ impl Vocab {
             ChatProtocol::Llama3(l) => l.eot_id,
             ChatProtocol::Gemma(g) => g.end_of_turn,
             ChatProtocol::DeepSeek(d) => d.eos,
+            ChatProtocol::Mistral5(m) => m.eos,
             ChatProtocol::Generic(g) => g.eos,
         }
     }
@@ -756,6 +860,9 @@ impl Vocab {
             }
             ChatProtocol::DeepSeek(d) => {
                 return self.render_deepseek(d, messages, tools, ending);
+            }
+            ChatProtocol::Mistral5(m) => {
+                return self.render_mistral5(m, messages, tools, effort, ending);
             }
             ChatProtocol::Generic(g) => {
                 return self.render_generic(g, messages, tools, ending);
@@ -1637,6 +1744,106 @@ impl Vocab {
         })
     }
 
+    /// Renders OpenAI chat messages using Mistral 5 Tekken v15 framing:
+    /// `<s>[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS][SYSTEM_PROMPT]...[/SYSTEM_PROMPT][INST]...[/INST]`.
+    fn render_mistral5(
+        &self,
+        m: Mistral5Special,
+        messages: &[Value],
+        tools: &[Value],
+        effort: f64,
+        ending: &Ending<'_>,
+    ) -> Result<Rendered, InvalidRequest> {
+        let continuing = matches!(ending, Ending::Continue);
+        check_continue_last_assistant(continuing, messages)?;
+        let mut ids = Vec::with_capacity(messages.len().saturating_mul(32).max(64));
+        ids.push(m.bos);
+
+        if !matches!(ending, Ending::Answer) && effort > 0.0 {
+            let level = if effort <= 0.35 {
+                "low"
+            } else if effort <= 0.95 {
+                "high"
+            } else {
+                "max"
+            };
+            ids.push(m.model_settings_start);
+            self.encode_into(&format!(r#"{{"reasoning_effort": "{level}"}}"#), &mut ids);
+            ids.push(m.model_settings_end);
+        }
+
+        let mut system_text = String::new();
+        for (i, message) in messages.iter().enumerate() {
+            let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+            let role = message_role(message).map_err(at)?;
+            if matches!(role, "system" | "developer") {
+                let text = extract_text_content(message).map_err(at)?;
+                if !text.is_empty() {
+                    if !system_text.is_empty() {
+                        system_text.push_str("\n\n");
+                    }
+                    system_text.push_str(&text);
+                }
+            }
+        }
+        if !tools.is_empty() {
+            if !system_text.is_empty() {
+                system_text.push_str("\n\n");
+            }
+            system_text.push_str("Available functions:\n");
+            for t in tools {
+                system_text.push_str(&t.to_string());
+                system_text.push('\n');
+            }
+        }
+        if !system_text.is_empty() {
+            ids.push(m.system_start);
+            self.encode_into(&system_text, &mut ids);
+            ids.push(m.system_end);
+        }
+
+        for (i, message) in messages.iter().enumerate() {
+            let open = continuing && i + 1 == messages.len();
+            let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+            let role = message_role(message).map_err(at)?;
+            let text = extract_text_content(message).map_err(at)?;
+            match role {
+                "system" | "developer" => {}
+                "user" | "tool" => {
+                    ids.push(m.inst_start);
+                    self.encode_into(&text, &mut ids);
+                    ids.push(m.inst_end);
+                }
+                "assistant" => {
+                    self.encode_into(&text, &mut ids);
+                    if !open {
+                        ids.push(m.eos);
+                    }
+                }
+                _ => unreachable!("validated by message_role"),
+            }
+        }
+
+        match ending {
+            Ending::Answer => {
+                ids.push(m.think_start);
+                ids.push(m.think_end);
+            }
+            Ending::Call(name) => {
+                self.encode_into("{\"name\":", &mut ids);
+                let quoted = serde_json::to_string(name).expect("string JSON encodes");
+                self.encode_into(&quoted, &mut ids);
+                self.encode_into(",\"arguments\":", &mut ids);
+            }
+            Ending::Generate | Ending::AnyCall | Ending::Bare | Ending::Continue => {}
+        }
+
+        Ok(Rendered {
+            ids,
+            images: Vec::new(),
+        })
+    }
+
     /// Fallback chat rendering for tokenizers without recognized chat control tokens.
     fn render_generic(
         &self,
@@ -2264,7 +2471,7 @@ pub(crate) mod tests {
         for sample in samples {
             let ids = vocab.encode(sample);
             let fast = vocab.decode(&ids);
-            let hf = vocab.tokenizer.decode(&ids, false).unwrap();
+            let hf = vocab.decode_hf(&ids);
             assert_eq!(fast, hf);
             assert_eq!(fast, sample);
         }
@@ -2283,10 +2490,7 @@ pub(crate) mod tests {
             s.end_message,
             999_999, // unknown id
         ];
-        assert_eq!(
-            vocab.decode(&mixed),
-            vocab.tokenizer.decode(&mixed, false).unwrap()
-        );
+        assert_eq!(vocab.decode(&mixed), vocab.decode_hf(&mixed));
         assert!(vocab.is_special(s.message_model));
         assert!(vocab.is_special(s.end_message));
         assert!(!vocab.is_special(u32::from(b'A')));
@@ -2625,5 +2829,66 @@ pub(crate) mod tests {
         let bytes_before = cache.bytes;
         cache.insert(ha, &big_a, &[10, 20, 30]);
         assert_eq!(cache.bytes, bytes_before);
+    }
+
+    #[test]
+    fn mistral5_tekken_chat_and_think_parsing() {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut vocab_entries = Vec::new();
+        for b in 0u8..128 {
+            let c0 = T[(b >> 2) as usize] as char;
+            let c1 = T[((b & 0x3) << 4) as usize] as char;
+            vocab_entries.push(serde_json::json!({
+                "rank": u32::from(b),
+                "token_bytes": format!("{c0}{c1}==")
+            }));
+        }
+        let tekken_json = serde_json::json!({
+            "config": {
+                "default_num_special_tokens": 100,
+                "default_vocab_size": 228,
+                "version": "v15"
+            },
+            "vocab": vocab_entries,
+            "special_tokens": [
+                {"rank": 1, "token_str": "<s>", "is_control": true},
+                {"rank": 2, "token_str": "</s>", "is_control": true},
+                {"rank": 3, "token_str": "[INST]", "is_control": true},
+                {"rank": 4, "token_str": "[/INST]", "is_control": true},
+                {"rank": 17, "token_str": "[SYSTEM_PROMPT]", "is_control": true},
+                {"rank": 18, "token_str": "[/SYSTEM_PROMPT]", "is_control": true},
+                {"rank": 34, "token_str": "[THINK]", "is_control": false},
+                {"rank": 35, "token_str": "[/THINK]", "is_control": false},
+                {"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": true},
+                {"rank": 37, "token_str": "[/MODEL_SETTINGS]", "is_control": true}
+            ]
+        });
+        let tok = TekkenTokenizer::from_json_str(&tekken_json.to_string()).expect("tekken");
+        let vocab = Vocab::from_tekken(tok);
+        assert_eq!(vocab.stop_ids(), vec![2]);
+        assert_eq!(vocab.think_ids(), Some((34, 35)));
+
+        let msgs = vec![
+            json!({"role": "system", "content": "Be brief."}),
+            json!({"role": "user", "content": "Hi"}),
+        ];
+        let ids = vocab.render(&msgs, &[], 0.2).expect("render");
+        assert_eq!(ids[0], 1);
+        assert_eq!(ids[1], 36);
+        assert!(ids.contains(&17));
+        assert!(ids.contains(&3));
+        assert_eq!(*ids.last().unwrap(), 4);
+
+        // Verify `[THINK]plan[/THINK]answer</s>` splits cleanly into reasoning + content.
+        let mut generated = vec![34u32];
+        generated.extend(vocab.encode("plan"));
+        generated.push(35);
+        generated.extend(vocab.encode("answer"));
+        generated.push(2);
+        let mut parser = crate::serve::parse::Parser::new(&vocab, &Ending::Generate);
+        let mut delta = parser.push(&vocab, &generated);
+        parser.finish_into(&vocab, &mut delta);
+        assert_eq!(delta.reasoning, "plan");
+        assert_eq!(delta.content, "answer");
     }
 }

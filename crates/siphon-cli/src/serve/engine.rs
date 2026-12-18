@@ -701,14 +701,308 @@ impl Engine {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn start(
     _options: &Options,
     _stop: Vec<u32>,
     _warmup: Vec<u32>,
     _calibrate: Vec<u32>,
 ) -> anyhow::Result<Engine> {
-    anyhow::bail!("the engine requires Linux/Windows with CUDA")
+    anyhow::bail!("the engine requires Linux/Windows (CUDA) or macOS (Metal)")
+}
+
+#[cfg(target_os = "macos")]
+pub use metal::start;
+
+#[cfg(target_os = "macos")]
+mod metal {
+    use std::{
+        sync::{
+            Arc, PoisonError,
+            atomic::Ordering,
+            mpsc::{Receiver, sync_channel},
+        },
+        thread,
+        time::Instant,
+    };
+
+    use anyhow::{Context as _, ensure};
+    use siphon::Mistral5Config;
+    use siphon_runtime::metal::{
+        Mistral5DensePrecision, Mistral5MetalModel, mistral5::DEFAULT_PREFILL_CHUNK, sample_logits,
+    };
+
+    use super::{CANCELLED, Control, Engine, Event, Finish, Job, Load, Options};
+    use crate::serve::log::log;
+
+    /// Loads a Mistral 5 checkpoint on Apple Silicon Metal and spawns the serving worker thread.
+    pub fn start(
+        options: &Options,
+        stop: Vec<u32>,
+        _warmup: Vec<u32>,
+        _calibrate: Vec<u32>,
+    ) -> anyhow::Result<Engine> {
+        ensure!(
+            Mistral5Config::is_mistral5_dir(&options.model_dir),
+            "macOS Metal `siphon serve` currently supports Mistral 5 checkpoints (`params.json` with `hybrid_layer_pattern`)"
+        );
+        let capacity = options.capacity.unwrap_or(16_384).max(1024);
+        let max_chunk = options
+            .prefill_chunk
+            .unwrap_or(DEFAULT_PREFILL_CHUNK)
+            .clamp(1, 256);
+        let precision = if options.fp8_weights {
+            Mistral5DensePrecision::Mxfp8
+        } else {
+            Mistral5DensePrecision::Bf16
+        };
+        let mut model =
+            Mistral5MetalModel::load(&options.model_dir, capacity, max_chunk, precision)
+                .context("loading Mistral 5 Metal model")?;
+        let use_mtp = model.has_mtp() && !options.draft.eq_ignore_ascii_case("off");
+        let draft_steps = if use_mtp { model.mtp_depth() } else { 0 };
+        #[expect(clippy::cast_precision_loss, reason = "display GiB")]
+        let gib = model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+        log!(
+            "Metal engine ready: {} | dense={:?} | mtp_depth={} | weights={gib:.2} GiB | context={capacity}",
+            model.device_name(),
+            model.dense_precision(),
+            draft_steps,
+        );
+
+        let queue = options.queue.max(1);
+        let (tx, rx) = sync_channel::<Vec<Job>>(queue + 2);
+        let load = Arc::new(Load::default());
+        let control = Arc::new(Control::default());
+        let thread_control = Arc::clone(&control);
+        let greedy_override = options.greedy;
+
+        thread::Builder::new()
+            .name("siphon-metal".to_owned())
+            .spawn(move || {
+                worker_loop(
+                    &mut model,
+                    &rx,
+                    &stop,
+                    capacity,
+                    draft_steps,
+                    greedy_override,
+                    &thread_control,
+                );
+            })
+            .context("spawning Metal engine thread")?;
+
+        Ok(Engine {
+            jobs: tx,
+            max_context: capacity,
+            load,
+            queue,
+            streams: 1,
+            control,
+        })
+    }
+
+    fn worker_loop(
+        model: &mut Mistral5MetalModel,
+        rx: &Receiver<Vec<Job>>,
+        stop: &[u32],
+        capacity: usize,
+        draft_steps: usize,
+        greedy_override: bool,
+        control: &Control,
+    ) {
+        while let Ok(batch) = rx.recv() {
+            for mut job in batch {
+                if control.cancel.load(Ordering::Relaxed) {
+                    let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
+                    continue;
+                }
+                if job.events.is_closed() {
+                    continue;
+                }
+                if let Some(ticket) = job.ticket.as_mut() {
+                    ticket.start();
+                }
+                run_job(
+                    model,
+                    &job,
+                    stop,
+                    capacity,
+                    draft_steps,
+                    greedy_override,
+                    control,
+                );
+            }
+            let stopper = control
+                .stopped
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(tx) = stopper {
+                let _ = tx.send("Metal engine stopped cleanly".to_owned());
+                return;
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "complete request prefill + decode loop"
+    )]
+    fn run_job(
+        model: &mut Mistral5MetalModel,
+        job: &Job,
+        stop: &[u32],
+        capacity: usize,
+        draft_steps: usize,
+        greedy_override: bool,
+        control: &Control,
+    ) {
+        if job.prompt.is_empty() {
+            let _ = job.events.send(Event::Failed("empty prompt".to_owned()));
+            return;
+        }
+        if job.prompt.len() >= capacity {
+            let _ = job.events.send(Event::Failed(format!(
+                "prompt of {} tokens exceeds Metal context limit of {capacity}",
+                job.prompt.len()
+            )));
+            return;
+        }
+        if job.events.send(Event::Started).is_err() {
+            return;
+        }
+        let max_gen = job
+            .max_tokens
+            .min(capacity.saturating_sub(job.prompt.len()));
+        if max_gen == 0 {
+            let _ = job.events.send(Event::Done(Finish::Length));
+            return;
+        }
+
+        let temp = if greedy_override {
+            0.0
+        } else {
+            job.sampling.temperature
+        };
+        let top_p = job.sampling.top_p;
+        let min_p = job.sampling.min_p;
+        let mut rng = job.sampling.seed;
+        let use_mtp = draft_steps > 0 && model.has_mtp();
+
+        model.reset();
+        let t_pre = Instant::now();
+        let first_tok = if use_mtp {
+            match model.prefill_mtp(&job.prompt, temp, top_p, min_p, &mut rng) {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                    return;
+                }
+            }
+        } else {
+            match model.prefill(&job.prompt) {
+                Ok(logits) => sample_logits(logits, temp, top_p, min_p, &mut rng),
+                Err(e) => {
+                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                    return;
+                }
+            }
+        };
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        if !job.ignore_eos && stop.contains(&first_tok) {
+            let _ = job.events.send(Event::Done(Finish::Stop));
+            return;
+        }
+        if job.events.send(Event::from_tokens(&[first_tok])).is_err() {
+            return;
+        }
+        let mut generated = 1usize;
+        let mut last_tok = first_tok;
+        if generated >= max_gen {
+            let _ = job.events.send(Event::Done(Finish::Length));
+            return;
+        }
+
+        let t_dec = Instant::now();
+        let mut finish = Finish::Length;
+        while generated < max_gen {
+            if control.cancel.load(Ordering::Relaxed) {
+                let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
+                return;
+            }
+            if job.events.is_closed() {
+                return;
+            }
+            if use_mtp {
+                let remaining = max_gen - generated;
+                let k = draft_steps.min(remaining.saturating_sub(1));
+                let res = match model.step_mtp(last_tok, k, temp, top_p, min_p, &mut rng) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        return;
+                    }
+                };
+                let mut emit = Vec::with_capacity(res.tokens.len());
+                let mut stopped = false;
+                for tok in res.tokens {
+                    if !job.ignore_eos && stop.contains(&tok) {
+                        stopped = true;
+                        finish = Finish::Stop;
+                        break;
+                    }
+                    emit.push(tok);
+                    last_tok = tok;
+                    generated += 1;
+                    if generated >= max_gen {
+                        break;
+                    }
+                }
+                if !emit.is_empty() {
+                    let _ = job.events.send(Event::Round);
+                    if job.events.send(Event::from_tokens(&emit)).is_err() {
+                        return;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+            } else {
+                let tok = match model.step(last_tok) {
+                    Ok(logits) => sample_logits(logits, temp, top_p, min_p, &mut rng),
+                    Err(e) => {
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        return;
+                    }
+                };
+                if !job.ignore_eos && stop.contains(&tok) {
+                    finish = Finish::Stop;
+                    break;
+                }
+                if job.events.send(Event::from_tokens(&[tok])).is_err() {
+                    return;
+                }
+                last_tok = tok;
+                generated += 1;
+            }
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        #[expect(clippy::cast_precision_loss, reason = "logging throughput")]
+        let tok_s = if dec_s > 0.0 && generated > 1 {
+            (generated - 1) as f64 / dec_s
+        } else {
+            0.0
+        };
+        log!(
+            "{}: Metal done prompt={} gen={} prefill={prefill_ms:.1}ms decode={tok_s:.1} tok/s ({finish:?})",
+            job.label,
+            job.prompt.len(),
+            generated
+        );
+        let _ = job.events.send(Event::Done(finish));
+    }
 }
 
 mod batch;

@@ -107,6 +107,33 @@ impl Default for Inkling2Profile {
     }
 }
 
+/// Model-specialized Mistral 5 (`NemoChonk`) hybrid GDP + DSA + MXFP4 MoE profile.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mistral5Profile {
+    /// Decoder hidden dimension (e.g. `3072`).
+    pub dim: usize,
+    /// Number of routed MoE experts (e.g. `512`).
+    pub num_experts: usize,
+    /// Number of active experts per token (e.g. `12`).
+    pub top_k: usize,
+    /// Number of hybrid blocks (e.g. `40`).
+    pub n_layers: usize,
+    /// RMSNorm epsilon (e.g. `1e-5`).
+    pub rms_norm_eps: f32,
+}
+
+impl Default for Mistral5Profile {
+    fn default() -> Self {
+        Self {
+            dim: 3072,
+            num_experts: 512,
+            top_k: 12,
+            n_layers: 40,
+            rms_norm_eps: 1e-5,
+        }
+    }
+}
+
 /// Generic transformer profile synthesized directly from any Hugging Face `config.json`
 /// (Llama 3, Qwen 2.5 / Qwen 3, Gemma 2/3, Mistral, DeepSeek, etc.).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -146,6 +173,8 @@ pub enum ModelKernelProfile {
     Qwen4(Qwen4Profile),
     /// Inkling 2 Mini specialized bundle set.
     Inkling2(Inkling2Profile),
+    /// Mistral 5 (`NemoChonk`) hybrid GDP + DSA + MXFP4 MoE suite (Metal + CUDA).
+    Mistral5(Mistral5Profile),
     /// Dynamically synthesized declarative kernels for any dense transformer `config.json`.
     GenericDense(GenericDenseProfile),
 }
@@ -174,8 +203,9 @@ impl ModelKernelProfile {
                 ..Qwen4Profile::default()
             })),
             "inkling2" | "inkling2-mini" => Ok(Self::Inkling2(Inkling2Profile::default())),
+            "mistral5" | "nemochonk" => Ok(Self::Mistral5(Mistral5Profile::default())),
             other => bail!(
-                "unknown kernel profile `{other}`; expected all, qwen4, qwen4-nvfp4, qwen4-hint4xl, or inkling2"
+                "unknown kernel profile `{other}`; expected all, qwen4, qwen4-nvfp4, qwen4-hint4xl, inkling2, or mistral5"
             ),
         }
     }
@@ -186,7 +216,13 @@ impl ModelKernelProfile {
         let config_path = if model_dir.is_file() {
             model_dir.to_path_buf()
         } else {
-            model_dir.join("config.json")
+            let params_path = model_dir.join("params.json");
+            let cfg_path = model_dir.join("config.json");
+            if params_path.is_file() && !cfg_path.is_file() {
+                params_path
+            } else {
+                cfg_path
+            }
         };
         let raw = fs::read_to_string(&config_path)
             .with_context(|| format!("reading {}", config_path.display()))?;
@@ -262,6 +298,18 @@ impl ModelKernelProfile {
             }));
         }
 
+        // 2b. Mistral 5 (`NemoChonk`) `params.json` (identified by `hybrid_layer_pattern`)
+        if text.get("hybrid_layer_pattern").is_some() {
+            let moe = text.get("moe").unwrap_or(text);
+            return Ok(Self::Mistral5(Mistral5Profile {
+                dim: get_usize(text, "dim", 3072),
+                num_experts: get_usize(moe, "num_experts", 512),
+                top_k: get_usize(moe, "num_experts_per_tok", 12),
+                n_layers: get_usize(text, "n_layers", 40),
+                rms_norm_eps: get_f32(text, "norm_eps", 1e-5),
+            }));
+        }
+
         // 3. Any other dense transformer checkpoint (Llama 3, Qwen 2.5/3, Gemma 2/3, Mistral, ...)
         let hidden_size = get_usize(text, "hidden_size", 4096);
         let intermediate_size = get_usize(text, "intermediate_size", hidden_size * 3);
@@ -307,6 +355,7 @@ impl ModelKernelProfile {
             )
             .to_ascii_lowercase(),
             Self::Inkling2(ink) => format!("inkling2-h{}-e{}", ink.hidden_size, ink.num_experts),
+            Self::Mistral5(m5) => format!("mistral5-d{}-e{}", m5.dim, m5.num_experts),
             Self::GenericDense(g) => format!(
                 "{}-h{}-i{}-d{}-q{}kv{}-{}",
                 g.arch_tag,

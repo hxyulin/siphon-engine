@@ -5,7 +5,7 @@ use std::{fmt, fs, path::Path};
 use anyhow::Context as _;
 use serde::Deserialize;
 
-use crate::{Qwen4Config, TextConfig, models::transformer::TransformerConfig};
+use crate::{Mistral5Config, Qwen4Config, TextConfig, models::transformer::TransformerConfig};
 
 /// Model architecture family detected from a checkpoint's `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -22,6 +22,8 @@ pub enum ModelArch {
     Qwen3Moe,
     /// Mistral / Mixtral GQA dense or MoE transformer (`mistral` / `mixtral`).
     Mistral,
+    /// Mistral 5 (`NemoChonk`: 3-stream wide residuals + GDP + DSA sparse MQA + MXFP4 MoE).
+    Mistral5,
     /// Google Gemma 2 / Gemma 3 transformer (`gemma` / `gemma2` / `gemma3`).
     Gemma,
     /// DeepSeek V2 / V3 / R1 MLA + MoE (`deepseek_v2` / `deepseek_v3`).
@@ -41,6 +43,7 @@ impl ModelArch {
             Self::Qwen3 => "qwen3",
             Self::Qwen3Moe => "qwen3_moe",
             Self::Mistral => "mistral",
+            Self::Mistral5 => "mistral5",
             Self::Gemma => "gemma",
             Self::DeepSeek => "deepseek",
             Self::Other => "generic",
@@ -53,6 +56,7 @@ impl ModelArch {
         match self {
             Self::Inkling2 => Some("inkling-2-mini"),
             Self::Qwen4Moe => Some("qwen4-35b-a3b"),
+            Self::Mistral5 => Some("nemochonk-nano"),
             Self::Llama
             | Self::Qwen3
             | Self::Qwen3Moe
@@ -69,6 +73,7 @@ impl ModelArch {
         match self {
             Self::Inkling2 => ModelCapabilities {
                 serve_cuda: true,
+                serve_metal: false,
                 serve_mlx: true,
                 plan: true,
                 vision: true,
@@ -81,6 +86,7 @@ impl ModelArch {
             },
             Self::Qwen4Moe => ModelCapabilities {
                 serve_cuda: true,
+                serve_metal: false,
                 serve_mlx: true,
                 plan: false,
                 vision: true,
@@ -91,6 +97,19 @@ impl ModelArch {
                 dflash2: true,
                 max_batch: crate::models::qwen4::MAX_QWEN4_STREAMS,
             },
+            Self::Mistral5 => ModelCapabilities {
+                serve_cuda: false,
+                serve_metal: true,
+                serve_mlx: false,
+                plan: false,
+                vision: false,
+                prefix_cache: false,
+                host_cache: false,
+                abliterate: false,
+                bundled_draft: true,
+                dflash2: false,
+                max_batch: 1,
+            },
             Self::Llama
             | Self::Qwen3
             | Self::Qwen3Moe
@@ -99,6 +118,7 @@ impl ModelArch {
             | Self::DeepSeek
             | Self::Other => ModelCapabilities {
                 serve_cuda: false,
+                serve_metal: false,
                 serve_mlx: true,
                 plan: false,
                 vision: false,
@@ -128,6 +148,8 @@ impl fmt::Display for ModelArch {
 pub struct ModelCapabilities {
     /// Whether `siphon serve --backend cuda` has a native CUDA implementation.
     pub serve_cuda: bool,
+    /// Whether `siphon serve --backend metal` has a native Apple Silicon Metal implementation.
+    pub serve_metal: bool,
     /// Whether `siphon serve --backend mlx` can attempt to run this checkpoint via MLX-LM.
     pub serve_mlx: bool,
     /// Whether `siphon plan` has a full VRAM planner for this architecture.
@@ -172,6 +194,9 @@ struct TextConfigProbe {
 ///
 /// Returns an error if `config.json` cannot be read or parsed as JSON.
 pub fn detect_model_arch(model_dir: impl AsRef<Path>) -> anyhow::Result<ModelArch> {
+    if Mistral5Config::is_mistral5_dir(model_dir.as_ref()) {
+        return Ok(ModelArch::Mistral5);
+    }
     let path = model_dir.as_ref().join("config.json");
     let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     detect_model_arch_str(&text).with_context(|| format!("parsing {}", path.display()))
@@ -400,6 +425,8 @@ pub enum ModelConfig {
     Inkling2(Box<TextConfig>),
     /// Alibaba Qwen 4 MoE (`qwen4_moe`).
     Qwen4Moe(Box<Qwen4Config>),
+    /// Mistral 5 (`NemoChonk`).
+    Mistral5(Box<Mistral5Config>),
     /// Standard decoder-only GQA dense or MoE transformer (`Llama`, `Qwen3`, `Qwen3Moe`).
     Transformer(ModelArch, Box<TransformerConfig>),
     /// Generic Hugging Face checkpoint metadata.
@@ -423,6 +450,11 @@ impl ModelConfig {
     ///
     /// Returns an error if `config.json` cannot be read or does not match its detected schema.
     pub fn load(model_dir: impl AsRef<Path>) -> anyhow::Result<Self> {
+        if Mistral5Config::is_mistral5_dir(model_dir.as_ref()) {
+            return Ok(Self::Mistral5(Box::new(Mistral5Config::load(
+                model_dir.as_ref(),
+            )?)));
+        }
         let path = model_dir.as_ref().join("config.json");
         let text =
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -454,6 +486,10 @@ impl ModelConfig {
                 let cfg = TransformerConfig::from_json_str(text)?;
                 Ok(Self::Transformer(arch, Box::new(cfg)))
             }
+            ModelArch::Mistral5 => {
+                let cfg: Mistral5Config = serde_json::from_str(text)?;
+                Ok(Self::Mistral5(Box::new(cfg)))
+            }
             ModelArch::DeepSeek | ModelArch::Other => {
                 Ok(Self::Other(Box::new(GenericConfig::from_json_str(text)?)))
             }
@@ -466,6 +502,7 @@ impl ModelConfig {
         match self {
             Self::Inkling2(_) => ModelArch::Inkling2,
             Self::Qwen4Moe(_) => ModelArch::Qwen4Moe,
+            Self::Mistral5(_) => ModelArch::Mistral5,
             Self::Transformer(arch, _) => *arch,
             Self::Other(g) => {
                 if g.model_type
@@ -512,7 +549,9 @@ impl ModelConfig {
                 .model_type
                 .clone()
                 .unwrap_or_else(|| "unknown-model".to_owned()),
-            Self::Inkling2(_) | Self::Qwen4Moe(_) => unreachable!("handled above"),
+            Self::Inkling2(_) | Self::Qwen4Moe(_) | Self::Mistral5(_) => {
+                unreachable!("handled above")
+            }
         }
     }
 
@@ -522,6 +561,7 @@ impl ModelConfig {
         match self {
             Self::Inkling2(c) => Some(c.hidden_size),
             Self::Qwen4Moe(c) => Some(c.hidden_size),
+            Self::Mistral5(c) => Some(c.dim),
             Self::Transformer(_, c) => Some(c.hidden_size),
             Self::Other(c) => c.hidden_size,
         }
@@ -533,6 +573,7 @@ impl ModelConfig {
         match self {
             Self::Inkling2(c) => Some(c.num_hidden_layers),
             Self::Qwen4Moe(c) => Some(c.num_hidden_layers),
+            Self::Mistral5(c) => Some(c.n_layers),
             Self::Transformer(_, c) => Some(c.num_hidden_layers),
             Self::Other(c) => c.num_hidden_layers,
         }
@@ -544,6 +585,7 @@ impl ModelConfig {
         match self {
             Self::Inkling2(c) => Some(c.vocab_size),
             Self::Qwen4Moe(c) => Some(c.vocab_size),
+            Self::Mistral5(c) => Some(c.vocab_size),
             Self::Transformer(_, c) => Some(c.vocab_size),
             Self::Other(c) => c.vocab_size,
         }
@@ -555,6 +597,7 @@ impl ModelConfig {
         match self {
             Self::Inkling2(c) => Some(c.model_max_length),
             Self::Qwen4Moe(c) => Some(c.max_position_embeddings),
+            Self::Mistral5(c) => Some(c.max_position_embeddings),
             Self::Transformer(_, c) => Some(c.max_position_embeddings),
             Self::Other(c) => c.max_position_embeddings,
         }
@@ -586,6 +629,7 @@ impl ModelConfig {
                 c.moe_intermediate_size,
                 c.vocab_size,
             ),
+            Self::Mistral5(c) => c.summary_line(),
             Self::Transformer(arch, c) => c.summary_line(*arch),
             Self::Other(c) => {
                 let mut parts = Vec::new();

@@ -62,7 +62,7 @@ impl Mistral5BlockSpec {
 }
 
 /// DSA sparse attention and lightning indexer parameters from `params.json`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Mistral5DsaConfig {
     /// Number of top-k past key positions attended by each query token.
     pub topk: usize,
@@ -85,7 +85,7 @@ pub struct Mistral5DsaConfig {
 }
 
 /// Shortcut latent MoE parameters from `params.json`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Mistral5MoeConfig {
     /// Total routed experts per MoE block.
     pub num_experts: usize,
@@ -119,7 +119,7 @@ pub struct Mistral5MoeConfig {
 }
 
 /// Gated DeltaProduct (GDP) linear attention parameters from `params.json`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Mistral5GdpConfig {
     /// Number of query/key heads.
     pub n_qk_heads: usize,
@@ -139,7 +139,7 @@ pub struct Mistral5GdpConfig {
 }
 
 /// GDP decay activation parameters.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Mistral5GdpDecayConfig {
     /// Optional minimum log-decay clamp.
     #[serde(default)]
@@ -147,7 +147,7 @@ pub struct Mistral5GdpDecayConfig {
 }
 
 /// Wide residual stream retention parameters.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Mistral5RetentionConfig {
     /// Maximum per-step forget fraction (`retention = 1 - max_forget * sigmoid(-logit)`).
     #[serde(default = "default_max_forget")]
@@ -155,7 +155,7 @@ pub struct Mistral5RetentionConfig {
 }
 
 /// Wide residual stream settings.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Mistral5WideResidualConfig {
     /// Number of parallel residual streams (`3` for NemoChonk-Nano).
     pub num_residuals: usize,
@@ -165,14 +165,36 @@ pub struct Mistral5WideResidualConfig {
 }
 
 /// Residual wrapper block inside `params.json`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Mistral5ResidualConfig {
     /// Wide residual stream configuration.
     pub wide_residual: Option<Mistral5WideResidualConfig>,
 }
 
+/// Bundled Multi-Token Prediction (MTP) drafter configuration from `params.json`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Mistral5MtpConfig {
+    /// Number of MTP transformer layers (`1` for Nano).
+    pub n_layers: usize,
+    /// Recommended speculative draft depth (`3` for Nano).
+    #[serde(default = "default_mtp_depth")]
+    pub depth: usize,
+    /// Norm strategy (`"megatron"` uses `mtp_norm_e` + `mtp_norm_h`; `"eagle"` skips them).
+    #[serde(default = "default_mtp_norm_strategy")]
+    pub norm_strategy: String,
+    /// Whether the MTP layer uses a latent MoE FFN.
+    #[serde(default = "default_true")]
+    pub is_moe: bool,
+    /// Whether the MTP MoE uses pre-attention shortcut routing.
+    #[serde(default = "default_true")]
+    pub shortcut_moe: bool,
+    /// Optional DSA sparse attention config for the MTP layer.
+    #[serde(default)]
+    pub dsa: Option<Mistral5DsaConfig>,
+}
+
 /// Top-level Mistral 5 (`NemoChonk`) configuration parsed from `params.json`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Mistral5Config {
     /// Model hidden dimension (`3072` for Nano).
     pub dim: usize,
@@ -214,6 +236,17 @@ pub struct Mistral5Config {
     /// Wide residual stream configuration.
     #[serde(default)]
     pub residual: Option<Mistral5ResidualConfig>,
+    /// Bundled sequential MTP speculative drafter configuration, if present.
+    #[serde(default)]
+    pub mtp: Option<Mistral5MtpConfig>,
+}
+
+const fn default_mtp_depth() -> usize {
+    3
+}
+
+fn default_mtp_norm_strategy() -> String {
+    "megatron".to_owned()
 }
 
 const fn default_indexer_eps() -> f32 {

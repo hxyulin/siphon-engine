@@ -13,7 +13,7 @@ use crate::jit::kernel_bundle_dir;
 
 pub use device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
 pub use mistral5::{
-    Mistral5DensePrecision, Mistral5MetalModel, Mistral5MetalWeights, sample_logits,
+    Mistral5DensePrecision, Mistral5MetalModel, Mistral5MetalWeights, MtpStepResult, sample_logits,
 };
 
 /// Apple Silicon Metal runtime handle managing JIT-compiled / cached Laminar Metal libraries.

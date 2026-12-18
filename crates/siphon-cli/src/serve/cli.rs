@@ -21,32 +21,36 @@ const DECODE_FLOOR: f64 = 20.0;
 pub(super) enum Backend {
     /// CUDA on NVIDIA GPUs under Linux and Windows.
     Cuda,
+    /// Native Apple Silicon Metal under macOS.
+    Metal,
 }
 
 impl Backend {
     fn native() -> Option<Self> {
         if cfg!(any(target_os = "linux", target_os = "windows")) {
             Some(Self::Cuda)
+        } else if cfg!(target_os = "macos") {
+            Some(Self::Metal)
         } else {
             None
         }
     }
 
     fn is_supported_on(self, native: Option<Self>) -> bool {
-        match self {
-            Self::Cuda => native == Some(Self::Cuda),
-        }
+        native == Some(self)
     }
 
     const fn to_kind(self) -> siphon::BackendKind {
         match self {
             Self::Cuda => siphon::BackendKind::Cuda,
+            Self::Metal => siphon::BackendKind::Metal,
         }
     }
 
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Cuda => "CUDA",
+            Self::Metal => "Metal",
         }
     }
 }
@@ -424,12 +428,13 @@ impl Args {
         let Some(backend) = backend else {
             return Err(command.error(
                 clap::error::ErrorKind::InvalidValue,
-                "serving requires Linux or Windows with CUDA",
+                "serving requires Linux/Windows (CUDA) or macOS (Metal)",
             ));
         };
         if !backend.is_supported_on(native) {
             let platform = match backend {
                 Backend::Cuda => "Linux or Windows with an NVIDIA GPU",
+                Backend::Metal => "macOS with Apple Silicon",
             };
             return Err(command.error(
                 clap::error::ErrorKind::InvalidValue,

@@ -163,15 +163,16 @@ impl Parser {
                     Ending::Call(name) => (State::Tool, vocab.encode(name)),
                 }
             }
-            ChatProtocol::Llama3(_) | ChatProtocol::Gemma(_) | ChatProtocol::Generic(_) => {
-                match ending {
-                    Ending::Generate | Ending::Answer | Ending::Bare | Ending::Continue => {
-                        (State::Text, Vec::new())
-                    }
-                    Ending::AnyCall => (State::Tool, Vec::new()),
-                    Ending::Call(name) => (State::Tool, vocab.encode(name)),
+            ChatProtocol::Llama3(_)
+            | ChatProtocol::Gemma(_)
+            | ChatProtocol::Mistral5(_)
+            | ChatProtocol::Generic(_) => match ending {
+                Ending::Generate | Ending::Answer | Ending::Bare | Ending::Continue => {
+                    (State::Text, Vec::new())
                 }
-            }
+                Ending::AnyCall => (State::Tool, Vec::new()),
+                Ending::Call(name) => (State::Tool, vocab.encode(name)),
+            },
         };
         let forced_tool = match (vocab.protocol, ending) {
             (ChatProtocol::Inkling(_), _) => None,
@@ -223,6 +224,17 @@ impl Parser {
             }
             ChatProtocol::DeepSeek(d) => {
                 self.push_simple(d.eos, None, d.think_start, d.think_end, vocab, ids, delta);
+            }
+            ChatProtocol::Mistral5(m) => {
+                self.push_simple(
+                    m.eos,
+                    None,
+                    Some(m.think_start),
+                    Some(m.think_end),
+                    vocab,
+                    ids,
+                    delta,
+                );
             }
             ChatProtocol::Generic(g) => {
                 self.push_simple(g.eos, None, g.think_start, g.think_end, vocab, ids, delta);

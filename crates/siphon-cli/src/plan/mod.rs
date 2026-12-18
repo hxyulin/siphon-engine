@@ -298,7 +298,7 @@ fn print_arch_summary(args: &Args, model_config: &ModelConfig) -> anyhow::Result
         ModelConfig::Transformer(_, cfg) => {
             write_transformer_plan_summary(&mut out, args, cfg, gpu_ckpt_bytes, budget)?;
         }
-        ModelConfig::Inkling2(_) | ModelConfig::Other(_) => {}
+        ModelConfig::Inkling2(_) | ModelConfig::Mistral5(_) | ModelConfig::Other(_) => {}
     }
     Ok(())
 }
