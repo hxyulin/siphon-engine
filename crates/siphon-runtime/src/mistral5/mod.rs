@@ -19,11 +19,13 @@ use self::{
         Mistral5Kernels, cfg, dispatch_linear_bf16, dispatch_linear_bf16_f32, dispatch_linear_wm,
         dispatch_linear_wm_f32, launch_wide_residual_op, ptr_at,
     },
-    weights::{FfnWeights, Mistral5MtpWeights, MixerWeights, MoeFfnWeights},
+    weights::{
+        AbsVqCodebooks, EmbedStorage, FfnWeights, Mistral5MtpWeights, MixerWeights, MoeFfnWeights,
+    },
 };
 
 pub use self::weights::{Mistral5CudaWeights, Mistral5DensePrecision};
-pub use crate::absvq::{Mistral5KvPrecision, Mistral5MoePrecision};
+pub use crate::absvq::{Mistral5KvPrecision, Mistral5MoePrecision, MoeMatrixFormat};
 
 /// Default prefill chunk size for Mistral 5 CUDA execution.
 pub const DEFAULT_PREFILL_CHUNK: usize = 256;
@@ -133,6 +135,7 @@ enum LogitsMode {
 
 struct ScratchBuffers {
     token_ids: CudaSlice<u8>,
+    embed_gathered: CudaSlice<u8>,
     streams: CudaSlice<u8>,
     normed1: CudaSlice<u8>,
     normed2: CudaSlice<u8>,
@@ -365,6 +368,7 @@ impl Mistral5CudaModel {
 
         let scratch = ScratchBuffers {
             token_ids: stream.alloc_zeros::<u8>(max_chunk * 4)?,
+            embed_gathered: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
             streams: stream.alloc_zeros::<u8>(max_chunk * num_streams * dim * 4)?,
             normed1: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
             normed2: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
@@ -919,13 +923,53 @@ impl Mistral5CudaModel {
         })
     }
 
+    fn embed_table_ptr(&self, stream: &CudaStream) -> u64 {
+        match &self.weights.embed_tokens {
+            EmbedStorage::Gpu(buf) => ptr_at(buf, stream, 0),
+            EmbedStorage::Host(_) => ptr_at(&self.scratch.embed_gathered, stream, 0),
+        }
+    }
+
     fn upload_tokens(&mut self, tokens: &[u32]) -> Result<()> {
         let byte_len = tokens.len() * 4;
-        // SAFETY: `tokens` is a valid slice of `u32` (4 bytes each, little-endian).
-        let bytes = unsafe { std::slice::from_raw_parts(tokens.as_ptr().cast::<u8>(), byte_len) };
-        self.gpu
-            .stream()
-            .memcpy_htod(bytes, &mut self.scratch.token_ids.slice_mut(..byte_len))?;
+        match &self.weights.embed_tokens {
+            EmbedStorage::Gpu(_) => {
+                // SAFETY: `tokens` is a valid slice of `u32` (4 bytes each, little-endian).
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(tokens.as_ptr().cast::<u8>(), byte_len) };
+                self.gpu
+                    .stream()
+                    .memcpy_htod(bytes, &mut self.scratch.token_ids.slice_mut(..byte_len))?;
+            }
+            EmbedStorage::Host(host_embed) => {
+                let row_bytes = self.config.dim * 2;
+                let mut gathered = vec![0u8; tokens.len() * row_bytes];
+                let mut identity_ids = Vec::with_capacity(tokens.len());
+                for (i, &tok) in tokens.iter().enumerate() {
+                    let src_off = (tok as usize) * row_bytes;
+                    ensure!(
+                        src_off + row_bytes <= host_embed.len(),
+                        "token id {tok} out of host embed_tokens range"
+                    );
+                    gathered[i * row_bytes..(i + 1) * row_bytes]
+                        .copy_from_slice(&host_embed[src_off..src_off + row_bytes]);
+                    #[expect(clippy::cast_possible_truncation, reason = "chunk len <= max_chunk")]
+                    identity_ids.push(i as u32);
+                }
+                let g_len = gathered.len();
+                self.gpu.stream().memcpy_htod(
+                    &gathered,
+                    &mut self.scratch.embed_gathered.slice_mut(..g_len),
+                )?;
+                // SAFETY: `identity_ids` is a valid slice of `u32` (4 bytes each, little-endian).
+                let id_bytes = unsafe {
+                    std::slice::from_raw_parts(identity_ids.as_ptr().cast::<u8>(), byte_len)
+                };
+                self.gpu
+                    .stream()
+                    .memcpy_htod(id_bytes, &mut self.scratch.token_ids.slice_mut(..byte_len))?;
+            }
+        }
         Ok(())
     }
 
@@ -961,7 +1005,7 @@ impl Mistral5CudaModel {
         // 1. Initialize wide residual streams from token embeddings.
         {
             let mut args = KernelArgs::default();
-            args.u64(ptr_at(&self.weights.embed_tokens, stream, 0))
+            args.u64(self.embed_table_ptr(stream))
                 .u64(ptr_at(&self.scratch.token_ids, stream, 0))
                 .u64(ptr_at(&self.scratch.streams, stream, 0))
                 .u32(m)
@@ -1547,8 +1591,7 @@ impl Mistral5CudaModel {
                     launch_moe_experts(
                         stream,
                         k,
-                        self.weights.moe_precision,
-                        self.weights.absvq_cb.as_ref(),
+                        &self.weights.absvq_cbs,
                         moe,
                         &self.scratch,
                         m,
@@ -1901,7 +1944,7 @@ impl Mistral5CudaModel {
         let hidden_norm_ref = mtp_w.norm_h_w.as_ref().unwrap_or(&mtp_w.final_norm_w);
         {
             let mut args = KernelArgs::default();
-            args.u64(ptr_at(&self.weights.embed_tokens, stream, 0))
+            args.u64(self.embed_table_ptr(stream))
                 .u64(ptr_at(&self.scratch.token_ids, stream, 0))
                 .u64(h_in_ptr)
                 .u64(ptr_at(embed_norm_ref, stream, 0))
@@ -2231,8 +2274,7 @@ impl Mistral5CudaModel {
             launch_moe_experts(
                 stream,
                 k,
-                self.weights.moe_precision,
-                self.weights.absvq_cb.as_ref(),
+                &self.weights.absvq_cbs,
                 moe,
                 &self.scratch,
                 m,
@@ -2696,13 +2738,13 @@ fn launch_dsa_mqa_attention(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "explicit CUDA MoE expert dispatch across MXFP4 and AbsVQ-8D formats"
+    clippy::too_many_lines,
+    reason = "explicit per-matrix W1/W2 CUDA MoE expert dispatch across MXFP4, NVFP4, and AbsVQ formats"
 )]
 fn launch_moe_experts(
     stream: &CudaStream,
     k: &Mistral5Kernels,
-    moe_precision: Mistral5MoePrecision,
-    absvq_cb: Option<&CudaSlice<u8>>,
+    cbs: &AbsVqCodebooks,
     moe: &MoeFfnWeights,
     scratch: &ScratchBuffers,
     m: u32,
@@ -2712,8 +2754,9 @@ fn launch_moe_experts(
     clamp_scale: f32,
     inv_clamp_scale: f32,
 ) -> Result<()> {
-    match moe_precision {
-        Mistral5MoePrecision::Mxfp4 => {
+    // 1. Dispatch W1 + clamped squared-ReLU according to `moe.w1_fmt`.
+    match moe.w1_fmt {
+        MoeMatrixFormat::Mxfp4 => {
             let mut args1 = KernelArgs::default();
             args1
                 .u64(ptr_at(&scratch.moe_latent_in, stream, 0))
@@ -2735,6 +2778,71 @@ fn launch_moe_experts(
                     cfg((expert_hidden.div_ceil(4), topk, m), (128, 1, 1)),
                 )?;
             }
+        }
+        MoeMatrixFormat::Nvfp4 => {
+            let mut args1 = KernelArgs::default();
+            args1
+                .u64(ptr_at(&scratch.moe_latent_in, stream, 0))
+                .u64(ptr_at(&scratch.moe_topk_ids, stream, 0))
+                .u64(ptr_at(&moe.w1_q, stream, 0))
+                .u64(ptr_at(&moe.w1_s, stream, 0))
+                .u64(ptr_at(&scratch.moe_expert_hidden, stream, 0))
+                .u32(m)
+                .u32(topk)
+                .u32(latent_dim)
+                .u32(expert_hidden)
+                .f32(moe.w1_global_scale)
+                .f32(clamp_scale)
+                .f32(inv_clamp_scale);
+            // SAFETY: arguments match `ml5_moe_nvfp4_w1_act` ABI.
+            unsafe {
+                args1.launch(
+                    stream,
+                    &k.moe_nvfp4_w1_act,
+                    cfg((expert_hidden.div_ceil(4), topk, m), (128, 1, 1)),
+                )?;
+            }
+        }
+        MoeMatrixFormat::AbsVq4d256
+        | MoeMatrixFormat::AbsVq8d256
+        | MoeMatrixFormat::AbsVq8d16
+        | MoeMatrixFormat::AbsVq4096 => {
+            let (f_w1, cb) = match moe.w1_fmt {
+                MoeMatrixFormat::AbsVq4d256 => (&k.moe_absvq4d256_w1_act, &cbs.k4d_256),
+                MoeMatrixFormat::AbsVq8d256 => (&k.moe_absvq256_w1_act, &cbs.k8d_256),
+                MoeMatrixFormat::AbsVq8d16 => (&k.moe_absvq8d16_w1_act, &cbs.k8d_16),
+                MoeMatrixFormat::AbsVq4096 => (&k.moe_absvq4096_w1_act, &cbs.k8d_4096),
+                MoeMatrixFormat::Mxfp4 | MoeMatrixFormat::Nvfp4 => unreachable!(),
+            };
+            let mut args1 = KernelArgs::default();
+            args1
+                .u64(ptr_at(&scratch.moe_latent_in, stream, 0))
+                .u64(ptr_at(&scratch.moe_topk_ids, stream, 0))
+                .u64(ptr_at(&moe.w1_q, stream, 0))
+                .u64(ptr_at(&moe.w1_s, stream, 0))
+                .u64(ptr_at(cb, stream, 0))
+                .u64(ptr_at(&scratch.moe_expert_hidden, stream, 0))
+                .u32(m)
+                .u32(topk)
+                .u32(latent_dim)
+                .u32(expert_hidden)
+                .u32(moe.group_shift)
+                .f32(clamp_scale)
+                .f32(inv_clamp_scale);
+            // SAFETY: arguments match `ml5_moe_absvq*_w1_act` ABI.
+            unsafe {
+                args1.launch(
+                    stream,
+                    f_w1,
+                    cfg((expert_hidden.div_ceil(4), topk, m), (128, 1, 1)),
+                )?;
+            }
+        }
+    }
+
+    // 2. Dispatch W2 + weighted combine independently according to `moe.w2_fmt`.
+    match moe.w2_fmt {
+        MoeMatrixFormat::Mxfp4 => {
             let mut args2 = KernelArgs::default();
             args2
                 .u64(ptr_at(&scratch.moe_expert_hidden, stream, 0))
@@ -2756,37 +2864,40 @@ fn launch_moe_experts(
                 )
             }
         }
-        Mistral5MoePrecision::AbsVq256 | Mistral5MoePrecision::AbsVq4096 => {
-            let cb = absvq_cb.context("missing AbsVQ-8D codebook buffer")?;
-            let group_shift = moe_precision.group_shift();
-            let (f_w1, f_w2) = if moe_precision == Mistral5MoePrecision::AbsVq256 {
-                (&k.moe_absvq256_w1_act, &k.moe_absvq256_w2_combine)
-            } else {
-                (&k.moe_absvq4096_w1_act, &k.moe_absvq4096_w2_combine)
-            };
-            let mut args1 = KernelArgs::default();
-            args1
-                .u64(ptr_at(&scratch.moe_latent_in, stream, 0))
-                .u64(ptr_at(&scratch.moe_topk_ids, stream, 0))
-                .u64(ptr_at(&moe.w1_q, stream, 0))
-                .u64(ptr_at(&moe.w1_s, stream, 0))
-                .u64(ptr_at(cb, stream, 0))
+        MoeMatrixFormat::Nvfp4 => {
+            let mut args2 = KernelArgs::default();
+            args2
                 .u64(ptr_at(&scratch.moe_expert_hidden, stream, 0))
+                .u64(ptr_at(&scratch.moe_topk_ids, stream, 0))
+                .u64(ptr_at(&scratch.moe_topk_weights, stream, 0))
+                .u64(ptr_at(&moe.w2_q, stream, 0))
+                .u64(ptr_at(&moe.w2_s, stream, 0))
+                .u64(ptr_at(&scratch.moe_latent_out, stream, 0))
                 .u32(m)
                 .u32(topk)
                 .u32(latent_dim)
                 .u32(expert_hidden)
-                .u32(group_shift)
-                .f32(clamp_scale)
-                .f32(inv_clamp_scale);
-            // SAFETY: arguments match `ml5_moe_absvq{256,4096}_w1_act` ABI.
+                .f32(moe.w2_global_scale);
+            // SAFETY: arguments match `ml5_moe_nvfp4_w2_combine` ABI.
             unsafe {
-                args1.launch(
+                args2.launch(
                     stream,
-                    f_w1,
-                    cfg((expert_hidden.div_ceil(4), topk, m), (128, 1, 1)),
-                )?;
+                    &k.moe_nvfp4_w2_combine,
+                    cfg((latent_dim.div_ceil(4), m, 1), (128, 1, 1)),
+                )
             }
+        }
+        MoeMatrixFormat::AbsVq4d256
+        | MoeMatrixFormat::AbsVq8d256
+        | MoeMatrixFormat::AbsVq8d16
+        | MoeMatrixFormat::AbsVq4096 => {
+            let (f_w2, cb) = match moe.w2_fmt {
+                MoeMatrixFormat::AbsVq4d256 => (&k.moe_absvq4d256_w2_combine, &cbs.k4d_256),
+                MoeMatrixFormat::AbsVq8d256 => (&k.moe_absvq256_w2_combine, &cbs.k8d_256),
+                MoeMatrixFormat::AbsVq8d16 => (&k.moe_absvq8d16_w2_combine, &cbs.k8d_16),
+                MoeMatrixFormat::AbsVq4096 => (&k.moe_absvq4096_w2_combine, &cbs.k8d_4096),
+                MoeMatrixFormat::Mxfp4 | MoeMatrixFormat::Nvfp4 => unreachable!(),
+            };
             let mut args2 = KernelArgs::default();
             args2
                 .u64(ptr_at(&scratch.moe_expert_hidden, stream, 0))
@@ -2800,8 +2911,8 @@ fn launch_moe_experts(
                 .u32(topk)
                 .u32(latent_dim)
                 .u32(expert_hidden)
-                .u32(group_shift);
-            // SAFETY: arguments match `ml5_moe_absvq{256,4096}_w2_combine` ABI.
+                .u32(moe.group_shift);
+            // SAFETY: arguments match `ml5_moe_absvq*_w2_combine` ABI.
             unsafe {
                 args2.launch(
                     stream,
@@ -2827,10 +2938,7 @@ mod tests {
     };
     use std::sync::Arc;
 
-    use crate::absvq::{
-        ABSVQ_256_CB, ABSVQ_4096_CB, quantize_bf16_slices_to_int8_host,
-        quantize_mxfp4_slab_to_absvq256, quantize_mxfp4_slab_to_absvq4096,
-    };
+    use crate::absvq::{quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab};
     use half::bf16;
 
     fn det_bf16_bytes(len: usize, seed: u64, scale: f32) -> Vec<u8> {
@@ -2894,6 +3002,7 @@ mod tests {
         precision: Mistral5DensePrecision,
         kv_precision: Mistral5KvPrecision,
         moe_precision: Mistral5MoePrecision,
+        host_embed: bool,
     ) -> Result<Mistral5CudaModel> {
         let gpu = Gpu::new(0)?;
         let stream = gpu.stream();
@@ -2970,49 +3079,28 @@ mod tests {
         let qkv_gate_rows = conv_dim + out_dim;
         let db_rows = n_gdp_heads * (1 + n_hh);
 
-        let make_mxfp4_moe = |seed: u64| -> Result<MoeFfnWeights> {
+        let make_mxfp4_moe = |seed: u64, block_idx: Option<usize>| -> Result<MoeFfnWeights> {
             let m1_q = vec![0x21u8; num_experts * expert_hidden * (latent_dim / 2)];
             let m1_s = vec![125u8; num_experts * expert_hidden * (latent_dim / 32)];
             let m2_q = vec![0x34u8; num_experts * latent_dim * (expert_hidden / 2)];
             let m2_s = vec![125u8; num_experts * latent_dim * (expert_hidden / 32)];
-            let gshift = moe_precision.group_shift();
-            let (w1_q, w1_s, w2_q, w2_s) = match moe_precision {
-                Mistral5MoePrecision::Mxfp4 => (m1_q, m1_s, m2_q, m2_s),
-                Mistral5MoePrecision::AbsVq256 => {
-                    let (q1, s1) = quantize_mxfp4_slab_to_absvq256(
-                        &m1_q,
-                        &m1_s,
-                        num_experts * expert_hidden,
-                        latent_dim,
-                        gshift,
-                    );
-                    let (q2, s2) = quantize_mxfp4_slab_to_absvq256(
-                        &m2_q,
-                        &m2_s,
-                        num_experts * latent_dim,
-                        expert_hidden,
-                        gshift,
-                    );
-                    (q1, s1, q2, s2)
-                }
-                Mistral5MoePrecision::AbsVq4096 => {
-                    let (q1, s1) = quantize_mxfp4_slab_to_absvq4096(
-                        &m1_q,
-                        &m1_s,
-                        num_experts * expert_hidden,
-                        latent_dim,
-                        gshift,
-                    );
-                    let (q2, s2) = quantize_mxfp4_slab_to_absvq4096(
-                        &m2_q,
-                        &m2_s,
-                        num_experts * latent_dim,
-                        expert_hidden,
-                        gshift,
-                    );
-                    (q1, s1, q2, s2)
-                }
-            };
+            let (w1_fmt, w2_fmt, gshift) = moe_precision.block_formats(block_idx);
+            let (w1_q, w1_s, w1_global_scale) = quantize_mxfp4_slab(
+                &m1_q,
+                &m1_s,
+                num_experts * expert_hidden,
+                latent_dim,
+                w1_fmt,
+                gshift,
+            );
+            let (w2_q, w2_s, w2_global_scale) = quantize_mxfp4_slab(
+                &m2_q,
+                &m2_s,
+                num_experts * latent_dim,
+                expert_hidden,
+                w2_fmt,
+                gshift,
+            );
             Ok(MoeFfnWeights {
                 shortcut_read: [0.1, -0.2, 0.3, 0.0],
                 shortcut_norm_w: upload_bytes(stream, &det_bf16_bytes(dim, seed + 1, 1.0))?,
@@ -3023,6 +3111,11 @@ mod tests {
                 up_proj: det_wm(stream, dim, latent_dim, seed + 6, 0.1, precision)?,
                 shared_w1: det_wm(stream, expert_hidden, dim, seed + 7, 0.1, precision)?,
                 shared_w2: det_wm(stream, dim, expert_hidden, seed + 8, 0.1, precision)?,
+                w1_fmt,
+                w2_fmt,
+                group_shift: gshift,
+                w1_global_scale,
+                w2_global_scale,
                 w1_q: upload_bytes(stream, &w1_q)?,
                 w1_s: upload_bytes(stream, &w1_s)?,
                 w2_q: upload_bytes(stream, &w2_q)?,
@@ -3072,7 +3165,7 @@ mod tests {
                     retention: [2.0, 2.0, 2.0, 0.0],
                 },
                 norm_w: upload_bytes(stream, &det_bf16_bytes(dim, 20, 1.0))?,
-                moe: Box::new(make_mxfp4_moe(30)?),
+                moe: Box::new(make_mxfp4_moe(30, Some(3))?),
             },
         };
 
@@ -3110,23 +3203,25 @@ mod tests {
             attn_norm_w: upload_bytes(stream, &det_bf16_bytes(dim, 84, 1.0))?,
             ffn_norm_w: upload_bytes(stream, &det_bf16_bytes(dim, 85, 1.0))?,
             dsa: make_dsa(90)?,
-            moe: Some(Box::new(make_mxfp4_moe(100)?)),
+            moe: Some(Box::new(make_mxfp4_moe(100, None)?)),
             dense: None,
         };
 
-        let absvq_cb = match moe_precision {
-            Mistral5MoePrecision::Mxfp4 => None,
-            Mistral5MoePrecision::AbsVq256 => Some(upload_bytes(stream, ABSVQ_256_CB)?),
-            Mistral5MoePrecision::AbsVq4096 => Some(upload_bytes(stream, ABSVQ_4096_CB)?),
+        let absvq_cbs = AbsVqCodebooks::upload(stream)?;
+        let embed_raw = det_bf16_bytes(vocab_size * dim, 1, 0.2);
+        let embed_tokens = if host_embed {
+            EmbedStorage::Host(embed_raw)
+        } else {
+            EmbedStorage::Gpu(upload_bytes(stream, &embed_raw)?)
         };
         let weights = Mistral5CudaWeights {
-            embed_tokens: upload_bytes(stream, &det_bf16_bytes(vocab_size * dim, 1, 0.2))?,
+            embed_tokens,
             final_read_logit: [0.2, 0.3, 0.5, 0.0],
             final_norm_w: upload_bytes(stream, &det_bf16_bytes(dim, 2, 1.0))?,
             lm_head: det_wm(stream, vocab_size, dim, 3, 0.2, precision)?,
             blocks: vec![blk0, blk1],
             mtp: Some(Box::new(mtp)),
-            absvq_cb,
+            absvq_cbs,
             moe_precision,
             total_bytes: 0,
             precision,
@@ -3141,37 +3236,54 @@ mod tests {
     #[test]
     #[expect(
         clippy::too_many_lines,
-        reason = "verifies plain, 3-token MTP, and prefix-cache bit-exactness across all 5 precision tuples"
+        reason = "verifies plain, 3-token MTP, and prefix-cache bit-exactness across all 7 precision tuples + host embed"
     )]
     fn synthetic_cuda_plain_mtp_and_prefix_cache_are_bit_exact() -> Result<()> {
-        for (precision, kv_prec, moe_prec) in [
+        for (precision, kv_prec, moe_prec, host_embed) in [
             (
                 Mistral5DensePrecision::Mxfp8,
                 Mistral5KvPrecision::Bf16,
                 Mistral5MoePrecision::Mxfp4,
+                false,
             ),
             (
                 Mistral5DensePrecision::Bf16,
                 Mistral5KvPrecision::Bf16,
                 Mistral5MoePrecision::Mxfp4,
+                false,
             ),
             (
                 Mistral5DensePrecision::Int8,
                 Mistral5KvPrecision::Nvfp4,
                 Mistral5MoePrecision::Mxfp4,
+                false,
+            ),
+            (
+                Mistral5DensePrecision::Int8,
+                Mistral5KvPrecision::Nvfp4,
+                Mistral5MoePrecision::Nvfp4,
+                false,
+            ),
+            (
+                Mistral5DensePrecision::Int8,
+                Mistral5KvPrecision::Nvfp4,
+                Mistral5MoePrecision::Asym5090MaxQ,
+                true,
             ),
             (
                 Mistral5DensePrecision::Int8,
                 Mistral5KvPrecision::Nvfp4,
                 Mistral5MoePrecision::AbsVq256,
+                false,
             ),
             (
                 Mistral5DensePrecision::Int8,
                 Mistral5KvPrecision::Nvfp4,
                 Mistral5MoePrecision::AbsVq4096,
+                false,
             ),
         ] {
-            let mut model = build_synthetic_model(precision, kv_prec, moe_prec)?;
+            let mut model = build_synthetic_model(precision, kv_prec, moe_prec, host_embed)?;
             // Prompt length 12 > dsa topk (8) so both dense and sparse indexer paths execute!
             let prompt = [1u32, 7, 42, 19, 100, 3, 88, 255, 12, 9, 64, 17];
             let steps = 16usize;

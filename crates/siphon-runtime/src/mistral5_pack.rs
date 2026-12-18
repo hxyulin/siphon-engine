@@ -1,0 +1,1189 @@
+//! Fast, sharded checkpoint packer for Mistral 5 (`NemoChonk`) producing ready-to-serve
+//! Hugging Face directories (`*.safetensors` + `model.safetensors.index.json` + `siphon_quant.json`).
+//!
+//! Supported recipes:
+//! - **`5090-maxq` (`Siphon-5090`)**: `INT8` dense/head + `W1`-asymmetric `MXFP4 / AbsVQ-4D-256 / AbsVQ-8D-16`
+//!   contiguous per-layer MoE slabs (`g256`, `~29.4 GiB` w/ MTP -> fits 32 GB RTX 5090 + 256K–512K NVFP4 KV).
+//! - **`5090-1m`**: `INT8` dense/head + `W1`-asymmetric `2×MXFP4 / 10×AbsVQ-4D-256 / 16×AbsVQ-8D-256` + `AbsVQ-8D-16` W2
+//!   (`~27.1 GiB` w/ MTP -> fits 32 GB RTX 5090 + 1M NVFP4 KV).
+//! - **`24g`**: `INT8` dense/head + `2×AbsVQ-4D-256 / 20×AbsVQ-8D-256 / 6×AbsVQ-8D-16` + `AbsVQ-8D-16` W2 (`~23.6 GiB`).
+//! - **`nvfp4`**: Lossless `MXFP4 -> NVFP4` repack (`99.365%` bit-exact / `132.8 dB` SQNR, standard per-expert
+//!   `F8_E4M3` `weight_scale` + `F32` `weight_scale_2`, exact native BF16 dense/head/embeddings).
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{self, File},
+    io::{BufWriter, Write as _},
+    path::Path,
+    time::Instant,
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use safetensors::Dtype;
+use serde::Serialize;
+use siphon::{Checkpoint, Mistral5Config, Mistral5FfnType, canonicalize_weight_name};
+
+use crate::absvq::{
+    BlockMoeQuantSpec, Mistral5KvPrecision, Mistral5MoePrecision, MoeMatrixFormat,
+    SiphonQuantManifest, quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab,
+};
+
+/// Maximum uncompressed tensor bytes per output `.safetensors` shard (~4.2 GiB < 5 GB HF limit).
+const MAX_SHARD_BYTES: usize = 4_500_000_000;
+
+/// Supported Mistral 5 packing recipes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackRecipe {
+    /// Breakthrough RTX 5090 MaxQ (`INT8` dense + `P4-g256` asymmetric `AbsVQ-4D-256 / AbsVQ-8D-16 / MXFP4`).
+    Siphon5090MaxQ,
+    /// RTX 5090 1M-context (`INT8` dense + `R1-g256` asymmetric MoE).
+    Siphon5090_1M,
+    /// 24 GB GPU (`INT8` dense + `S1-g256` asymmetric MoE).
+    Siphon24G,
+    /// Lossless `MXFP4 -> NVFP4` repack (exact native BF16 dense + standard per-expert `F8_E4M3` NVFP4).
+    Nvfp4,
+}
+
+impl PackRecipe {
+    /// Parses a CLI `--recipe` name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the recipe name is unknown.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "5090-maxq" | "siphon-5090" | "maxq" => Ok(Self::Siphon5090MaxQ),
+            "5090-1m" | "1m" => Ok(Self::Siphon5090_1M),
+            "24g" | "24gb" => Ok(Self::Siphon24G),
+            "nvfp4" => Ok(Self::Nvfp4),
+            other => bail!(
+                "unknown Mistral 5 pack recipe `{other}`; expected one of: 5090-maxq, 5090-1m, 24g, nvfp4"
+            ),
+        }
+    }
+
+    #[must_use]
+    const fn recipe_id(self) -> &'static str {
+        match self {
+            Self::Siphon5090MaxQ => "5090-maxq-p4-g256",
+            Self::Siphon5090_1M => "5090-1m-r1-g256",
+            Self::Siphon24G => "24g-s1-g256",
+            Self::Nvfp4 => "nvfp4-lossless-repack",
+        }
+    }
+
+    #[must_use]
+    const fn moe_precision(self) -> Mistral5MoePrecision {
+        match self {
+            Self::Siphon5090MaxQ => Mistral5MoePrecision::Asym5090MaxQ,
+            Self::Siphon5090_1M => Mistral5MoePrecision::Asym5090_1M,
+            Self::Siphon24G => Mistral5MoePrecision::Asym24G,
+            Self::Nvfp4 => Mistral5MoePrecision::Nvfp4,
+        }
+    }
+
+    #[must_use]
+    const fn quantize_dense_int8(self) -> bool {
+        !matches!(self, Self::Nvfp4)
+    }
+
+    #[must_use]
+    const fn default_kv_precision(self) -> Mistral5KvPrecision {
+        match self {
+            Self::Nvfp4 => Mistral5KvPrecision::Bf16,
+            Self::Siphon5090MaxQ | Self::Siphon5090_1M | Self::Siphon24G => {
+                Mistral5KvPrecision::Nvfp4
+            }
+        }
+    }
+
+    #[must_use]
+    const fn contiguous_moe_slabs(self) -> bool {
+        !matches!(self, Self::Nvfp4)
+    }
+}
+
+/// Summary statistics returned by [`pack_mistral5_checkpoint`].
+#[derive(Debug, Clone)]
+pub struct PackSummary {
+    pub recipe: String,
+    pub num_shards: usize,
+    pub num_tensors: usize,
+    pub total_weight_bytes: u64,
+    pub elapsed_secs: f64,
+}
+
+struct PendingTensor {
+    name: String,
+    dtype: &'static str,
+    shape: Vec<usize>,
+    data: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct HeaderEntry<'a> {
+    dtype: &'a str,
+    shape: &'a [usize],
+    data_offsets: [usize; 2],
+}
+
+#[derive(Serialize)]
+struct IndexFile {
+    metadata: IndexMetadata,
+    weight_map: BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+struct IndexMetadata {
+    total_size: u64,
+}
+
+struct ShardWriter {
+    dst_dir: std::path::PathBuf,
+    pending: Vec<PendingTensor>,
+    pending_bytes: usize,
+    written_shards: Vec<(String, Vec<String>)>,
+    total_weight_bytes: u64,
+    total_tensors: usize,
+}
+
+impl ShardWriter {
+    fn new(dst_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dst_dir)
+            .with_context(|| format!("creating output directory {}", dst_dir.display()))?;
+        Ok(Self {
+            dst_dir: dst_dir.to_path_buf(),
+            pending: Vec::new(),
+            pending_bytes: 0,
+            written_shards: Vec::new(),
+            total_weight_bytes: 0,
+            total_tensors: 0,
+        })
+    }
+
+    fn push(
+        &mut self,
+        name: String,
+        dtype: &'static str,
+        shape: Vec<usize>,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        if !self.pending.is_empty() && self.pending_bytes + data.len() > MAX_SHARD_BYTES {
+            self.flush_shard()?;
+        }
+        self.pending_bytes += data.len();
+        self.pending.push(PendingTensor {
+            name,
+            dtype,
+            shape,
+            data,
+        });
+        Ok(())
+    }
+
+    fn flush_shard(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let shard_idx = self.written_shards.len() + 1;
+        let tmp_name = format!("shard-{shard_idx:05}.tmp.safetensors");
+        let tmp_path = self.dst_dir.join(&tmp_name);
+
+        let mut header_map = serde_json::Map::new();
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "format".to_owned(),
+            serde_json::Value::String("pt".to_owned()),
+        );
+        header_map.insert("__metadata__".to_owned(), serde_json::Value::Object(meta));
+
+        let mut offset = 0usize;
+        let mut names = Vec::with_capacity(self.pending.len());
+        for t in &self.pending {
+            let end = offset + t.data.len();
+            let entry = HeaderEntry {
+                dtype: t.dtype,
+                shape: &t.shape,
+                data_offsets: [offset, end],
+            };
+            header_map.insert(t.name.clone(), serde_json::to_value(entry)?);
+            names.push(t.name.clone());
+            offset = end;
+        }
+        let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map))?;
+        while header_bytes.len() % 8 != 0 {
+            header_bytes.push(b' ');
+        }
+
+        let file = File::create(&tmp_path)
+            .with_context(|| format!("creating shard {}", tmp_path.display()))?;
+        let mut w = BufWriter::with_capacity(8 * 1024 * 1024, file);
+        let hlen = u64::try_from(header_bytes.len())?;
+        w.write_all(&hlen.to_le_bytes())?;
+        w.write_all(&header_bytes)?;
+        for t in &self.pending {
+            w.write_all(&t.data)?;
+        }
+        w.flush()?;
+
+        self.total_weight_bytes += u64::try_from(offset)?;
+        self.total_tensors += self.pending.len();
+        self.written_shards.push((tmp_name, names));
+        self.pending.clear();
+        self.pending_bytes = 0;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(usize, usize, u64)> {
+        self.flush_shard()?;
+        let n = self.written_shards.len();
+        let mut weight_map = BTreeMap::new();
+        for (i, (tmp_name, names)) in self.written_shards.into_iter().enumerate() {
+            let final_name = format!("model-{:05}-of-{n:05}.safetensors", i + 1);
+            fs::rename(self.dst_dir.join(&tmp_name), self.dst_dir.join(&final_name))?;
+            for name in names {
+                weight_map.insert(name, final_name.clone());
+            }
+        }
+        let index = IndexFile {
+            metadata: IndexMetadata {
+                total_size: self.total_weight_bytes,
+            },
+            weight_map,
+        };
+        let index_json = serde_json::to_string_pretty(&index)?;
+        fs::write(
+            self.dst_dir.join("model.safetensors.index.json"),
+            index_json,
+        )?;
+        Ok((n, self.total_tensors, self.total_weight_bytes))
+    }
+}
+
+fn dtype_str(dt: Dtype) -> Result<&'static str> {
+    match dt {
+        Dtype::BF16 => Ok("BF16"),
+        Dtype::F16 => Ok("F16"),
+        Dtype::F32 => Ok("F32"),
+        Dtype::U8 => Ok("U8"),
+        Dtype::I8 => Ok("I8"),
+        Dtype::F8_E4M3 => Ok("F8_E4M3"),
+        other => bail!("unsupported safetensors dtype {other:?} in Mistral 5 packer"),
+    }
+}
+
+fn is_quantizable_dense_canon(canon: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        ".self_attn.wq.weight",
+        ".self_attn.wk.weight",
+        ".self_attn.wv.weight",
+        ".self_attn.wo_gate.weight",
+        ".self_attn.o_proj.weight",
+        ".self_attn.indexer.wq_b.weight",
+        ".mlp.w1.weight",
+        ".mlp.w2.weight",
+        ".mlp.routed_expert_down_proj.weight",
+        ".mlp.routed_expert_up_proj.weight",
+        ".mlp.shared_experts.w1.weight",
+        ".mlp.shared_experts.w2.weight",
+        ".attention.wq.weight",
+        ".attention.wk.weight",
+        ".attention.wv.weight",
+        ".attention.wo.weight",
+        ".attention.indexer.wq_b.weight",
+        ".routed_expert_down_proj.weight",
+        ".routed_expert_up_proj.weight",
+        ".shared_experts.w1.weight",
+        ".shared_experts.w2.weight",
+        ".feed_forward.w1.weight",
+        ".feed_forward.w2.weight",
+    ];
+    canon == "lm_head.weight"
+        || canon == "mtp_linear.weight"
+        || SUFFIXES.iter().any(|s| canon.ends_with(s))
+}
+
+fn is_routed_expert_tensor(raw: &str) -> bool {
+    raw.contains(".experts.")
+}
+
+#[cfg(target_os = "macos")]
+mod metal_enc {
+    use anyhow::Result;
+
+    use crate::{
+        absvq::{
+            ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, MoeMatrixFormat, quantize_mxfp4_slab,
+        },
+        metal::device::{MetalDevice, MetalLibrary, MetalPipeline},
+    };
+
+    const PACK_MSL: &str = r"
+#include <metal_stdlib>
+using namespace metal;
+
+constant float E2M1_LUT[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+   -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+};
+
+inline void fwht256_simd(thread float x[8], uint lane) {
+    float a0 = x[0] + x[1], a1 = x[0] - x[1];
+    float a2 = x[2] + x[3], a3 = x[2] - x[3];
+    float a4 = x[4] + x[5], a5 = x[4] - x[5];
+    float a6 = x[6] + x[7], a7 = x[6] - x[7];
+
+    float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+    float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+
+    x[0] = b0 + b4; x[1] = b1 + b5; x[2] = b2 + b6; x[3] = b3 + b7;
+    x[4] = b0 - b4; x[5] = b1 - b5; x[6] = b2 - b6; x[7] = b3 - b7;
+
+    for (uint s = 1u; s < 32u; s <<= 1u) {
+        bool hi = (lane & s) != 0u;
+        for (uint i = 0u; i < 8u; ++i) {
+            float v = x[i];
+            float p = simd_shuffle_xor(v, s);
+            x[i] = hi ? (p - v) : (v + p);
+        }
+    }
+    for (uint i = 0u; i < 8u; ++i) {
+        x[i] *= 0.0625f;
+    }
+}
+
+struct PackParams {
+    uint n_rows;
+    uint k;
+    uint group_shift;
+};
+
+inline void load_mxfp4_chunk(
+    device const uchar* q_row,
+    device const uchar* s_row,
+    uint c0,
+    uint lane,
+    thread float x[8]
+) {
+    uint blk32 = (c0 + lane * 8u) >> 5u;
+    uchar se = s_row[blk32];
+    float sc = (se == 0u) ? 0.0f : as_type<float>(uint(se) << 23u);
+    uint qoff = (c0 + lane * 8u) >> 1u;
+    uchar b0 = q_row[qoff + 0u];
+    uchar b1 = q_row[qoff + 1u];
+    uchar b2 = q_row[qoff + 2u];
+    uchar b3 = q_row[qoff + 3u];
+    x[0] = E2M1_LUT[b0 & 0xfu] * sc;
+    x[1] = E2M1_LUT[b0 >> 4u] * sc;
+    x[2] = E2M1_LUT[b1 & 0xfu] * sc;
+    x[3] = E2M1_LUT[b1 >> 4u] * sc;
+    x[4] = E2M1_LUT[b2 & 0xfu] * sc;
+    x[5] = E2M1_LUT[b2 >> 4u] * sc;
+    x[6] = E2M1_LUT[b3 & 0xfu] * sc;
+    x[7] = E2M1_LUT[b3 >> 4u] * sc;
+}
+
+inline float group_sum(float v, uint group_shift) {
+    if (group_shift == 8u) {
+        return simd_sum(v);
+    }
+    // group_shift == 7 (128 elems = 16 lanes)
+    v += simd_shuffle_xor(v, 1u);
+    v += simd_shuffle_xor(v, 2u);
+    v += simd_shuffle_xor(v, 4u);
+    v += simd_shuffle_xor(v, 8u);
+    return v;
+}
+
+kernel void pack_absvq4d256_slab(
+    device const uchar* mxfp4_q [[buffer(0)]],
+    device const uchar* mxfp4_s [[buffer(1)]],
+    device const uchar* cb_u8   [[buffer(2)]],
+    device uchar* out_q         [[buffer(3)]],
+    device half* out_s          [[buffer(4)]],
+    constant PackParams& p      [[buffer(5)]],
+    uint tgid                   [[threadgroup_position_in_grid]],
+    uint sg                     [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid * 4u + sg;
+    if (row >= p.n_rows) return;
+    uint n_chunks = p.k >> 8u;
+    uint row_bytes = n_chunks * 96u;
+    uint row_scales = p.k >> p.group_shift;
+    float group_n = float(1u << p.group_shift);
+
+    device const uchar* q_row = mxfp4_q + ulong(row) * ulong(p.k >> 1u);
+    device const uchar* s_row = mxfp4_s + ulong(row) * ulong(p.k >> 5u);
+    device uchar* dst_q = out_q + ulong(row) * ulong(row_bytes);
+    device half* dst_s = out_s + ulong(row) * ulong(row_scales);
+
+    for (uint ch = 0u; ch < n_chunks; ++ch) {
+        uint c0 = ch << 8u;
+        float x[8];
+        load_mxfp4_chunk(q_row, s_row, c0, lane, x);
+        fwht256_simd(x, lane);
+
+        float sq = 0.0f;
+        for (uint j = 0u; j < 8u; ++j) sq = fma(x[j], x[j], sq);
+        float rms = sqrt(group_sum(sq, p.group_shift) / group_n);
+        float inv_s = (rms > 1e-8f) ? (1.0f / rms) : 0.0f;
+
+        uint sgn = 0u;
+        float a[8];
+        for (uint j = 0u; j < 8u; ++j) {
+            if (x[j] < 0.0f) sgn |= (1u << j);
+            a[j] = fabs(x[j]) * inv_s;
+        }
+
+        uint best0 = 0u, best1 = 0u;
+        float bs0 = -1e30f, bs1 = -1e30f;
+        for (uint i = 0u; i < 256u; ++i) {
+            uchar4 c = *(device const uchar4*)(cb_u8 + i * 4u);
+            float4 cf = float4(c) * 0.015625f;
+            float hn2 = 0.5f * dot(cf, cf);
+            float s0 = cf.x * a[0] + cf.y * a[1] + cf.z * a[2] + cf.w * a[3] - hn2;
+            float s1 = cf.x * a[4] + cf.y * a[5] + cf.z * a[6] + cf.w * a[7] - hn2;
+            if (s0 > bs0) { bs0 = s0; best0 = i; }
+            if (s1 > bs1) { bs1 = s1; best1 = i; }
+        }
+
+        device uchar* ch_out = dst_q + ulong(ch) * 96ul;
+        ch_out[lane * 2u] = uchar(best0);
+        ch_out[lane * 2u + 1u] = uchar(best1);
+        ch_out[64u + lane] = uchar(sgn);
+
+        uchar4 c0b = *(device const uchar4*)(cb_u8 + best0 * 4u);
+        uchar4 c1b = *(device const uchar4*)(cb_u8 + best1 * 4u);
+        float4 c0f = float4(c0b) * 0.015625f;
+        float4 c1f = float4(c1b) * 0.015625f;
+        float num = fabs(x[0]) * c0f.x + fabs(x[1]) * c0f.y + fabs(x[2]) * c0f.z + fabs(x[3]) * c0f.w
+                  + fabs(x[4]) * c1f.x + fabs(x[5]) * c1f.y + fabs(x[6]) * c1f.z + fabs(x[7]) * c1f.w;
+        float den = dot(c0f, c0f) + dot(c1f, c1f);
+        float g_num = group_sum(num, p.group_shift);
+        float g_den = group_sum(den, p.group_shift);
+        float opt_s = (g_den > 1e-12f) ? (g_num / g_den) : rms;
+        uint leader_mask = (p.group_shift == 8u) ? 31u : 15u;
+        if ((lane & leader_mask) == 0u) {
+            dst_s[(c0 + lane * 8u) >> p.group_shift] = half(opt_s);
+        }
+    }
+}
+
+kernel void pack_absvq8d256_slab(
+    device const uchar* mxfp4_q [[buffer(0)]],
+    device const uchar* mxfp4_s [[buffer(1)]],
+    device const uchar* cb_u8   [[buffer(2)]],
+    device ushort* out_q        [[buffer(3)]],
+    device half* out_s          [[buffer(4)]],
+    constant PackParams& p      [[buffer(5)]],
+    uint tgid                   [[threadgroup_position_in_grid]],
+    uint sg                     [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid * 4u + sg;
+    if (row >= p.n_rows) return;
+    uint n_chunks = p.k >> 8u;
+    uint row_codes = p.k >> 3u;
+    uint row_scales = p.k >> p.group_shift;
+    float group_n = float(1u << p.group_shift);
+
+    device const uchar* q_row = mxfp4_q + ulong(row) * ulong(p.k >> 1u);
+    device const uchar* s_row = mxfp4_s + ulong(row) * ulong(p.k >> 5u);
+    device ushort* dst_q = out_q + ulong(row) * ulong(row_codes);
+    device half* dst_s = out_s + ulong(row) * ulong(row_scales);
+
+    for (uint ch = 0u; ch < n_chunks; ++ch) {
+        uint c0 = ch << 8u;
+        float x[8];
+        load_mxfp4_chunk(q_row, s_row, c0, lane, x);
+        fwht256_simd(x, lane);
+
+        float sq = 0.0f;
+        for (uint j = 0u; j < 8u; ++j) sq = fma(x[j], x[j], sq);
+        float rms = sqrt(group_sum(sq, p.group_shift) / group_n);
+        float inv_s = (rms > 1e-8f) ? (1.0f / rms) : 0.0f;
+
+        uint sgn = 0u;
+        float a[8];
+        for (uint j = 0u; j < 8u; ++j) {
+            if (x[j] < 0.0f) sgn |= (1u << j);
+            a[j] = fabs(x[j]) * inv_s;
+        }
+
+        uint best = 0u;
+        float bs = -1e30f;
+        for (uint i = 0u; i < 256u; ++i) {
+            uchar4 c0b = *(device const uchar4*)(cb_u8 + i * 8u);
+            uchar4 c1b = *(device const uchar4*)(cb_u8 + i * 8u + 4u);
+            float4 c0f = float4(c0b) * 0.015625f;
+            float4 c1f = float4(c1b) * 0.015625f;
+            float hn2 = 0.5f * (dot(c0f, c0f) + dot(c1f, c1f));
+            float sc = c0f.x * a[0] + c0f.y * a[1] + c0f.z * a[2] + c0f.w * a[3]
+                     + c1f.x * a[4] + c1f.y * a[5] + c1f.z * a[6] + c1f.w * a[7] - hn2;
+            if (sc > bs) { bs = sc; best = i; }
+        }
+        dst_q[ch * 32u + lane] = ushort((best & 0xffu) | (sgn << 8u));
+
+        uchar4 c0b = *(device const uchar4*)(cb_u8 + best * 8u);
+        uchar4 c1b = *(device const uchar4*)(cb_u8 + best * 8u + 4u);
+        float4 c0f = float4(c0b) * 0.015625f;
+        float4 c1f = float4(c1b) * 0.015625f;
+        float num = fabs(x[0]) * c0f.x + fabs(x[1]) * c0f.y + fabs(x[2]) * c0f.z + fabs(x[3]) * c0f.w
+                  + fabs(x[4]) * c1f.x + fabs(x[5]) * c1f.y + fabs(x[6]) * c1f.z + fabs(x[7]) * c1f.w;
+        float den = dot(c0f, c0f) + dot(c1f, c1f);
+        float g_num = group_sum(num, p.group_shift);
+        float g_den = group_sum(den, p.group_shift);
+        float opt_s = (g_den > 1e-12f) ? (g_num / g_den) : rms;
+        uint leader_mask = (p.group_shift == 8u) ? 31u : 15u;
+        if ((lane & leader_mask) == 0u) {
+            dst_s[(c0 + lane * 8u) >> p.group_shift] = half(opt_s);
+        }
+    }
+}
+
+kernel void pack_absvq8d16_slab(
+    device const uchar* mxfp4_q [[buffer(0)]],
+    device const uchar* mxfp4_s [[buffer(1)]],
+    device const uchar* cb_u8   [[buffer(2)]],
+    device uchar* out_q         [[buffer(3)]],
+    device half* out_s          [[buffer(4)]],
+    constant PackParams& p      [[buffer(5)]],
+    uint tgid                   [[threadgroup_position_in_grid]],
+    uint sg                     [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid * 4u + sg;
+    if (row >= p.n_rows) return;
+    uint n_chunks = p.k >> 8u;
+    uint row_bytes = n_chunks * 48u;
+    uint row_scales = p.k >> p.group_shift;
+    float group_n = float(1u << p.group_shift);
+
+    device const uchar* q_row = mxfp4_q + ulong(row) * ulong(p.k >> 1u);
+    device const uchar* s_row = mxfp4_s + ulong(row) * ulong(p.k >> 5u);
+    device uchar* dst_q = out_q + ulong(row) * ulong(row_bytes);
+    device half* dst_s = out_s + ulong(row) * ulong(row_scales);
+
+    for (uint ch = 0u; ch < n_chunks; ++ch) {
+        uint c0 = ch << 8u;
+        float x[8];
+        load_mxfp4_chunk(q_row, s_row, c0, lane, x);
+        fwht256_simd(x, lane);
+
+        float sq = 0.0f;
+        for (uint j = 0u; j < 8u; ++j) sq = fma(x[j], x[j], sq);
+        float rms = sqrt(group_sum(sq, p.group_shift) / group_n);
+        float inv_s = (rms > 1e-8f) ? (1.0f / rms) : 0.0f;
+
+        uint sgn = 0u;
+        float a[8];
+        for (uint j = 0u; j < 8u; ++j) {
+            if (x[j] < 0.0f) sgn |= (1u << j);
+            a[j] = fabs(x[j]) * inv_s;
+        }
+
+        uint best = 0u;
+        float bs = -1e30f;
+        for (uint i = 0u; i < 16u; ++i) {
+            uchar4 c0b = *(device const uchar4*)(cb_u8 + i * 8u);
+            uchar4 c1b = *(device const uchar4*)(cb_u8 + i * 8u + 4u);
+            float4 c0f = float4(c0b) * 0.015625f;
+            float4 c1f = float4(c1b) * 0.015625f;
+            float hn2 = 0.5f * (dot(c0f, c0f) + dot(c1f, c1f));
+            float sc = c0f.x * a[0] + c0f.y * a[1] + c0f.z * a[2] + c0f.w * a[3]
+                     + c1f.x * a[4] + c1f.y * a[5] + c1f.z * a[6] + c1f.w * a[7] - hn2;
+            if (sc > bs) { bs = sc; best = i; }
+        }
+
+        uint pair_idx = simd_shuffle_xor(best, 1u);
+        device uchar* ch_out = dst_q + ulong(ch) * 48ul;
+        if ((lane & 1u) == 0u) {
+            ch_out[lane >> 1u] = uchar((best & 0xfu) | ((pair_idx & 0xfu) << 4u));
+        }
+        ch_out[16u + lane] = uchar(sgn);
+
+        uchar4 c0b = *(device const uchar4*)(cb_u8 + best * 8u);
+        uchar4 c1b = *(device const uchar4*)(cb_u8 + best * 8u + 4u);
+        float4 c0f = float4(c0b) * 0.015625f;
+        float4 c1f = float4(c1b) * 0.015625f;
+        float num = fabs(x[0]) * c0f.x + fabs(x[1]) * c0f.y + fabs(x[2]) * c0f.z + fabs(x[3]) * c0f.w
+                  + fabs(x[4]) * c1f.x + fabs(x[5]) * c1f.y + fabs(x[6]) * c1f.z + fabs(x[7]) * c1f.w;
+        float den = dot(c0f, c0f) + dot(c1f, c1f);
+        float g_num = group_sum(num, p.group_shift);
+        float g_den = group_sum(den, p.group_shift);
+        float opt_s = (g_den > 1e-12f) ? (g_num / g_den) : rms;
+        uint leader_mask = (p.group_shift == 8u) ? 31u : 15u;
+        if ((lane & leader_mask) == 0u) {
+            dst_s[(c0 + lane * 8u) >> p.group_shift] = half(opt_s);
+        }
+    }
+}
+";
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PackParams {
+        n_rows: u32,
+        k: u32,
+        group_shift: u32,
+    }
+
+    pub(super) struct MetalPacker {
+        dev: MetalDevice,
+        _lib: MetalLibrary,
+        p_4d256: MetalPipeline,
+        p_8d256: MetalPipeline,
+        p_8d16: MetalPipeline,
+        cb_4d256: crate::metal::device::MetalBuffer,
+        cb_8d256: crate::metal::device::MetalBuffer,
+        cb_8d16: crate::metal::device::MetalBuffer,
+    }
+
+    impl MetalPacker {
+        pub(super) fn new() -> Result<Self> {
+            let dev = MetalDevice::system_default()?;
+            let lib = dev.compile_source(PACK_MSL)?;
+            let p_4d256 = dev.create_pipeline(&lib, "pack_absvq4d256_slab")?;
+            let p_8d256 = dev.create_pipeline(&lib, "pack_absvq8d256_slab")?;
+            let p_8d16 = dev.create_pipeline(&lib, "pack_absvq8d16_slab")?;
+            let cb_4d256 = dev.buffer_from_bytes(ABSVQ_4D256_CB)?;
+            let cb_8d256 = dev.buffer_from_bytes(ABSVQ_256_CB)?;
+            let cb_8d16 = dev.buffer_from_bytes(ABSVQ_8D16_CB)?;
+            Ok(Self {
+                dev,
+                _lib: lib,
+                p_4d256,
+                p_8d256,
+                p_8d16,
+                cb_4d256,
+                cb_8d256,
+                cb_8d16,
+            })
+        }
+
+        #[expect(clippy::cast_possible_truncation, reason = "dimensions fit in u32")]
+        pub(super) fn encode_slab(
+            &self,
+            mxfp4_q: &[u8],
+            mxfp4_s: &[u8],
+            n_rows: usize,
+            k: usize,
+            fmt: MoeMatrixFormat,
+            group_shift: u32,
+        ) -> Result<(Vec<u8>, Vec<u8>, f32)> {
+            let (pipe, cb, row_bytes) = match fmt {
+                MoeMatrixFormat::AbsVq4d256 => (&self.p_4d256, &self.cb_4d256, (k / 256) * 96),
+                MoeMatrixFormat::AbsVq8d256 => (&self.p_8d256, &self.cb_8d256, (k / 256) * 64),
+                MoeMatrixFormat::AbsVq8d16 => (&self.p_8d16, &self.cb_8d16, (k / 256) * 48),
+                MoeMatrixFormat::Mxfp4 | MoeMatrixFormat::Nvfp4 | MoeMatrixFormat::AbsVq4096 => {
+                    return Ok(quantize_mxfp4_slab(
+                        mxfp4_q,
+                        mxfp4_s,
+                        n_rows,
+                        k,
+                        fmt,
+                        group_shift,
+                    ));
+                }
+            };
+            let b_q = self.dev.buffer_from_bytes(mxfp4_q)?;
+            let b_s = self.dev.buffer_from_bytes(mxfp4_s)?;
+            let out_q = self.dev.alloc_buffer(n_rows * row_bytes)?;
+            let out_s = self.dev.alloc_buffer(n_rows * (k >> group_shift) * 2)?;
+            let params = PackParams {
+                n_rows: n_rows as u32,
+                k: k as u32,
+                group_shift,
+            };
+            let mut cmd = self.dev.begin_cmd()?;
+            cmd.dispatch(
+                pipe,
+                ((n_rows as u32).div_ceil(4), 1, 1),
+                (128, 1, 1),
+                &[(&b_q, 0), (&b_s, 0), (cb, 0), (&out_q, 0), (&out_s, 0)],
+                Some(&params),
+            );
+            cmd.commit_and_wait()?;
+            Ok((out_q.as_bytes().to_vec(), out_s.as_bytes().to_vec(), 1.0))
+        }
+    }
+}
+
+/// Packs a native Mistral 5 (`NemoChonk`) checkpoint directory into a ready-to-serve quantized
+/// Hugging Face directory with sharded `.safetensors`, `model.safetensors.index.json`,
+/// `siphon_quant.json`, and copied config/tokenizer assets.
+///
+/// # Errors
+///
+/// Returns an error if reading the source checkpoint, encoding weights, or writing shards fails.
+#[expect(
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::similar_names,
+    reason = "end-to-end sequential Mistral 5 checkpoint packer with w1/w2 q/s slab names"
+)]
+pub fn pack_mistral5_checkpoint(
+    src_dir: impl AsRef<Path>,
+    dst_dir: impl AsRef<Path>,
+    recipe: PackRecipe,
+) -> Result<PackSummary> {
+    let t0 = Instant::now();
+    let src_dir = src_dir.as_ref();
+    let dst_dir = dst_dir.as_ref();
+
+    ensure!(
+        Mistral5Config::is_mistral5_dir(src_dir),
+        "{} is not a Mistral 5 checkpoint (missing params.json with hybrid_layer_pattern)",
+        src_dir.display()
+    );
+    let cfg = Mistral5Config::load(src_dir)?;
+    let ckpt = Checkpoint::open(src_dir)?;
+    let specs = cfg.block_specs()?;
+    let sublayer_blocks = cfg.sublayer_blocks()?;
+    let mc = cfg
+        .moe
+        .as_ref()
+        .context("Mistral 5 packer requires `moe` config in params.json")?;
+
+    let mut by_canon: HashMap<String, String> = HashMap::new();
+    let mut non_expert_raws: Vec<(String, String)> = Vec::new();
+    for (raw_name, _) in ckpt.tensors() {
+        if let Some(canon) = canonicalize_weight_name(raw_name, &sublayer_blocks) {
+            by_canon.insert(canon.clone(), raw_name.to_owned());
+            if !is_routed_expert_tensor(raw_name) {
+                non_expert_raws.push((raw_name.to_owned(), canon));
+            }
+        } else if raw_name.starts_with("mtp_") && !raw_name.ends_with(".qscale_weight") {
+            by_canon.insert(raw_name.to_owned(), raw_name.to_owned());
+            if !is_routed_expert_tensor(raw_name) {
+                non_expert_raws.push((raw_name.to_owned(), raw_name.to_owned()));
+            }
+        }
+    }
+    non_expert_raws.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut writer = ShardWriter::new(dst_dir)?;
+
+    // Copy non-weight tokenizer / config / license files.
+    for fname in [
+        "params.json",
+        "tekken.json",
+        "tokenizer_config.json",
+        "chat_template.jinja",
+        "LICENSE",
+        "LICENSE.md",
+    ] {
+        let p = src_dir.join(fname);
+        if p.is_file() {
+            fs::copy(&p, dst_dir.join(fname))
+                .with_context(|| format!("copying {fname} to {}", dst_dir.display()))?;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    let gpu_packer = if recipe.contiguous_moe_slabs() {
+        Some(metal_enc::MetalPacker::new()?)
+    } else {
+        None
+    };
+
+    // 1. Write all non-MoE text tensors (quantizing dense matrices to INT8 when requested).
+    eprintln!(
+        "[pack] recipe={} | processing {} non-expert text tensors (dense_int8={})...",
+        recipe.recipe_id(),
+        non_expert_raws.len(),
+        recipe.quantize_dense_int8()
+    );
+    for (raw_name, canon) in &non_expert_raws {
+        let entry = ckpt
+            .get(raw_name)
+            .with_context(|| format!("missing tensor `{raw_name}`"))?;
+        if recipe.quantize_dense_int8()
+            && is_quantizable_dense_canon(canon)
+            && entry.dtype == Dtype::BF16
+            && entry.shape.len() == 2
+        {
+            let rows = entry.shape[0];
+            let cols = entry.shape[1];
+            let (q_bytes, s_vec) =
+                quantize_bf16_slices_to_int8_host(&[(ckpt.bytes(entry), rows)], cols);
+            let s_bytes: Vec<u8> = s_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let scale_name = if let Some(stem) = raw_name.strip_suffix(".weight") {
+                format!("{stem}.int8_scale")
+            } else {
+                format!("{raw_name}.int8_scale")
+            };
+            writer.push(raw_name.clone(), "I8", vec![rows, cols], q_bytes)?;
+            writer.push(scale_name, "F32", vec![rows], s_bytes)?;
+        } else {
+            writer.push(
+                raw_name.clone(),
+                dtype_str(entry.dtype)?,
+                entry.shape.clone(),
+                ckpt.bytes(entry).to_vec(),
+            )?;
+        }
+    }
+
+    // Build reverse map from block_idx -> raw sublayer index for MoE layers.
+    let mut block_to_moe_sublayer: HashMap<usize, usize> = HashMap::new();
+    for (sub_idx, &blk_idx) in sublayer_blocks.iter().enumerate() {
+        if ckpt
+            .get(&format!("layers.{sub_idx}.experts.0.w1.weight"))
+            .is_some()
+        {
+            block_to_moe_sublayer.insert(blk_idx, sub_idx);
+        }
+    }
+
+    let moe_prec = recipe.moe_precision();
+    let n_exp = mc.num_experts;
+    let w1_q_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 2);
+    let w1_s_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 32);
+    let w2_q_row = mc.expert_latent_dim * (mc.expert_hidden_dim / 2);
+    let w2_s_row = mc.expert_latent_dim * (mc.expert_hidden_dim / 32);
+
+    let mut manifest_layers: BTreeMap<String, BlockMoeQuantSpec> = BTreeMap::new();
+    let pack_one_moe = |writer: &mut ShardWriter,
+                        canon_prefix: &str,
+                        raw_prefix: &str,
+                        block_idx: Option<usize>|
+     -> Result<BlockMoeQuantSpec> {
+        let (w1_fmt, w2_fmt, gshift) = moe_prec.block_formats(block_idx);
+        let mut h_w1_q = vec![0u8; n_exp * w1_q_row];
+        let mut h_w1_s = vec![0u8; n_exp * w1_s_row];
+        let mut h_w2_q = vec![0u8; n_exp * w2_q_row];
+        let mut h_w2_s = vec![0u8; n_exp * w2_s_row];
+        for e in 0..n_exp {
+            let e_w1q = ckpt
+                .get(
+                    by_canon
+                        .get(&format!("{canon_prefix}.{e}.w1.weight"))
+                        .context("missing w1.weight")?,
+                )
+                .context("missing raw w1.weight")?;
+            let e_w1s = ckpt
+                .get(
+                    by_canon
+                        .get(&format!("{canon_prefix}.{e}.w1.weight_scale"))
+                        .context("missing w1.weight_scale")?,
+                )
+                .context("missing raw w1.weight_scale")?;
+            let e_w2q = ckpt
+                .get(
+                    by_canon
+                        .get(&format!("{canon_prefix}.{e}.w2.weight"))
+                        .context("missing w2.weight")?,
+                )
+                .context("missing raw w2.weight")?;
+            let e_w2s = ckpt
+                .get(
+                    by_canon
+                        .get(&format!("{canon_prefix}.{e}.w2.weight_scale"))
+                        .context("missing w2.weight_scale")?,
+                )
+                .context("missing raw w2.weight_scale")?;
+            h_w1_q[e * w1_q_row..(e + 1) * w1_q_row].copy_from_slice(ckpt.bytes(e_w1q));
+            h_w1_s[e * w1_s_row..(e + 1) * w1_s_row].copy_from_slice(ckpt.bytes(e_w1s));
+            h_w2_q[e * w2_q_row..(e + 1) * w2_q_row].copy_from_slice(ckpt.bytes(e_w2q));
+            h_w2_s[e * w2_s_row..(e + 1) * w2_s_row].copy_from_slice(ckpt.bytes(e_w2s));
+        }
+
+        let encode = |q: &[u8],
+                      s: &[u8],
+                      rows: usize,
+                      k: usize,
+                      fmt: MoeMatrixFormat|
+         -> Result<(Vec<u8>, Vec<u8>, f32)> {
+            #[cfg(target_os = "macos")]
+            if let Some(gp) = gpu_packer.as_ref() {
+                return gp.encode_slab(q, s, rows, k, fmt, gshift);
+            }
+            Ok(quantize_mxfp4_slab(q, s, rows, k, fmt, gshift))
+        };
+
+        let (q1, s1, gs1) = encode(
+            &h_w1_q,
+            &h_w1_s,
+            n_exp * mc.expert_hidden_dim,
+            mc.expert_latent_dim,
+            w1_fmt,
+        )?;
+        let (q2, s2, gs2) = encode(
+            &h_w2_q,
+            &h_w2_s,
+            n_exp * mc.expert_latent_dim,
+            mc.expert_hidden_dim,
+            w2_fmt,
+        )?;
+
+        if recipe.contiguous_moe_slabs() {
+            let s1_dtype = if w1_fmt == MoeMatrixFormat::Mxfp4 {
+                "U8"
+            } else if w1_fmt == MoeMatrixFormat::Nvfp4 {
+                "F8_E4M3"
+            } else {
+                "F16"
+            };
+            let s2_dtype = if w2_fmt == MoeMatrixFormat::Mxfp4 {
+                "U8"
+            } else if w2_fmt == MoeMatrixFormat::Nvfp4 {
+                "F8_E4M3"
+            } else {
+                "F16"
+            };
+            let w1_q_cols = q1.len() / (n_exp * mc.expert_hidden_dim);
+            let w1_s_cols = if s1_dtype == "F16" {
+                s1.len() / (n_exp * mc.expert_hidden_dim * 2)
+            } else {
+                s1.len() / (n_exp * mc.expert_hidden_dim)
+            };
+            let w2_q_cols = q2.len() / (n_exp * mc.expert_latent_dim);
+            let w2_s_cols = if s2_dtype == "F16" {
+                s2.len() / (n_exp * mc.expert_latent_dim * 2)
+            } else {
+                s2.len() / (n_exp * mc.expert_latent_dim)
+            };
+            writer.push(
+                format!("{raw_prefix}.w1.weight"),
+                "U8",
+                vec![n_exp, mc.expert_hidden_dim, w1_q_cols],
+                q1,
+            )?;
+            writer.push(
+                format!("{raw_prefix}.w1.scale"),
+                s1_dtype,
+                vec![n_exp, mc.expert_hidden_dim, w1_s_cols],
+                s1,
+            )?;
+            writer.push(
+                format!("{raw_prefix}.w2.weight"),
+                "U8",
+                vec![n_exp, mc.expert_latent_dim, w2_q_cols],
+                q2,
+            )?;
+            writer.push(
+                format!("{raw_prefix}.w2.scale"),
+                s2_dtype,
+                vec![n_exp, mc.expert_latent_dim, w2_s_cols],
+                s2,
+            )?;
+        } else {
+            // Standard per-expert NVFP4 format (`F8_E4M3` block-16 `weight_scale` + layer `F32` `weight_scale_2`).
+            let nv1_s_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 16);
+            let nv2_s_row = mc.expert_latent_dim * (mc.expert_hidden_dim / 16);
+            for e in 0..n_exp {
+                writer.push(
+                    format!("{raw_prefix}.{e}.w1.weight"),
+                    "U8",
+                    vec![mc.expert_hidden_dim, mc.expert_latent_dim / 2],
+                    q1[e * w1_q_row..(e + 1) * w1_q_row].to_vec(),
+                )?;
+                writer.push(
+                    format!("{raw_prefix}.{e}.w1.weight_scale"),
+                    "F8_E4M3",
+                    vec![mc.expert_hidden_dim, mc.expert_latent_dim / 16],
+                    s1[e * nv1_s_row..(e + 1) * nv1_s_row].to_vec(),
+                )?;
+                writer.push(
+                    format!("{raw_prefix}.{e}.w2.weight"),
+                    "U8",
+                    vec![mc.expert_latent_dim, mc.expert_hidden_dim / 2],
+                    q2[e * w2_q_row..(e + 1) * w2_q_row].to_vec(),
+                )?;
+                writer.push(
+                    format!("{raw_prefix}.{e}.w2.weight_scale"),
+                    "F8_E4M3",
+                    vec![mc.expert_latent_dim, mc.expert_hidden_dim / 16],
+                    s2[e * nv2_s_row..(e + 1) * nv2_s_row].to_vec(),
+                )?;
+            }
+            writer.push(
+                format!("{raw_prefix}.w1.weight_scale_2"),
+                "F32",
+                vec![1],
+                gs1.to_le_bytes().to_vec(),
+            )?;
+            writer.push(
+                format!("{raw_prefix}.w2.weight_scale_2"),
+                "F32",
+                vec![1],
+                gs2.to_le_bytes().to_vec(),
+            )?;
+        }
+
+        let spec = BlockMoeQuantSpec {
+            w1: w1_fmt,
+            w2: w2_fmt,
+            group_shift: Some(gshift),
+            w1_global_scale: gs1,
+            w2_global_scale: gs2,
+        };
+        eprintln!(
+            "[pack]   {raw_prefix:<24} | W1={w1_fmt:?} (gs={gs1:.4e}) | W2={w2_fmt:?} (gs={gs2:.4e}) | {:.1}s",
+            t0.elapsed().as_secs_f64()
+        );
+        Ok(spec)
+    };
+
+    // 2. Pack all 28 main MoE layers.
+    for spec in &specs {
+        if spec.ffn != Mistral5FfnType::Moe {
+            continue;
+        }
+        let b = spec.block_idx;
+        let &sub = block_to_moe_sublayer
+            .get(&b)
+            .with_context(|| format!("missing raw sublayer index for MoE block {b}"))?;
+        let blk_spec = pack_one_moe(
+            &mut writer,
+            &format!("blocks.{b}.mlp.experts"),
+            &format!("layers.{sub}.experts"),
+            Some(b),
+        )?;
+        manifest_layers.insert(b.to_string(), blk_spec);
+    }
+
+    // 3. Pack optional bundled MTP MoE layer.
+    let mtp_moe = if by_canon.contains_key("mtp_layers.0.experts.0.w1.weight") {
+        Some(pack_one_moe(
+            &mut writer,
+            "mtp_layers.0.experts",
+            "mtp_layers.0.experts",
+            None,
+        )?)
+    } else {
+        None
+    };
+
+    let (num_shards, num_tensors, total_weight_bytes) = writer.finish()?;
+
+    // 4. Write `siphon_quant.json`.
+    let manifest = SiphonQuantManifest {
+        format: "siphon-mistral5-v1".to_owned(),
+        recipe: recipe.recipe_id().to_owned(),
+        dense_precision: if recipe.quantize_dense_int8() {
+            "int8".to_owned()
+        } else {
+            "bf16".to_owned()
+        },
+        default_kv_precision: recipe.default_kv_precision(),
+        moe_group_shift: moe_prec.group_shift(),
+        contiguous_moe_slabs: recipe.contiguous_moe_slabs(),
+        moe_layers: manifest_layers,
+        mtp_moe,
+    };
+    fs::write(
+        dst_dir.join("siphon_quant.json"),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+
+    let elapsed = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "[pack] DONE: {} | {num_shards} shards, {num_tensors} tensors, {:.2} GiB total in {elapsed:.1}s -> {}",
+        recipe.recipe_id(),
+        total_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        dst_dir.display()
+    );
+    Ok(PackSummary {
+        recipe: recipe.recipe_id().to_owned(),
+        num_shards,
+        num_tensors,
+        total_weight_bytes,
+        elapsed_secs: elapsed,
+    })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::absvq::{
+        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, dequant_mxfp4_row, dequant_row_absvq4d256,
+        dequant_row_absvq8d16, dequant_row_absvq256,
+    };
+    use half::f16;
+
+    #[test]
+    #[expect(
+        clippy::many_single_char_names,
+        clippy::cast_possible_truncation,
+        reason = "compact matrix/SQNR test notation"
+    )]
+    fn metal_packer_matches_cpu_sqnr_across_all_absvq_modes() {
+        let packer = metal_enc::MetalPacker::new().expect("MetalPacker");
+        let n_rows = 16usize;
+        let k = 768usize;
+        let mut st = 0x1234_5678_9abc_def0u64;
+        let mut q = vec![0u8; n_rows * (k / 2)];
+        let mut s = vec![0u8; n_rows * (k / 32)];
+        for b in &mut q {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            *b = (st >> 56) as u8;
+        }
+        for b in &mut s {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            *b = 122 + ((st >> 60) as u8 % 5);
+        }
+
+        let mut ref_f32 = vec![0.0f32; n_rows * k];
+        for r in 0..n_rows {
+            dequant_mxfp4_row(
+                &q[r * (k / 2)..(r + 1) * (k / 2)],
+                &s[r * (k / 32)..(r + 1) * (k / 32)],
+                &mut ref_f32[r * k..(r + 1) * k],
+            );
+        }
+
+        for (fmt, min_snr) in [
+            (MoeMatrixFormat::AbsVq4d256, 13.5f32),
+            (MoeMatrixFormat::AbsVq8d256, 8.0f32),
+            (MoeMatrixFormat::AbsVq8d16, 5.5f32),
+        ] {
+            let (pq, ps, _) = packer.encode_slab(&q, &s, n_rows, k, fmt, 8).expect("gpu");
+            let scales: Vec<f16> = ps
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16::from_le_bytes(c))
+                .collect();
+            let mut sig = 0.0f64;
+            let mut nse = 0.0f64;
+            for r in 0..n_rows {
+                let s_row = &scales[r * (k >> 8)..(r + 1) * (k >> 8)];
+                let dq = match fmt {
+                    MoeMatrixFormat::AbsVq4d256 => {
+                        let rb = (k / 256) * 96;
+                        dequant_row_absvq4d256(&pq[r * rb..(r + 1) * rb], s_row, ABSVQ_4D256_CB, 8)
+                    }
+                    MoeMatrixFormat::AbsVq8d256 => {
+                        let rb = (k / 256) * 64;
+                        let codes: Vec<u16> = pq[r * rb..(r + 1) * rb]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&c| u16::from_le_bytes(c))
+                            .collect();
+                        dequant_row_absvq256(&codes, s_row, ABSVQ_256_CB, 8)
+                    }
+                    MoeMatrixFormat::AbsVq8d16 => {
+                        let rb = (k / 256) * 48;
+                        dequant_row_absvq8d16(&pq[r * rb..(r + 1) * rb], s_row, ABSVQ_8D16_CB, 8)
+                    }
+                    _ => unreachable!(),
+                };
+                for c in 0..k {
+                    let a = f64::from(ref_f32[r * k + c]);
+                    let b = f64::from(dq[c]);
+                    sig += a * a;
+                    nse += (a - b) * (a - b);
+                }
+            }
+            let snr = (10.0 * (sig / nse).log10()) as f32;
+            assert!(
+                snr >= min_snr,
+                "{fmt:?} Metal packer SQNR {snr:.2} dB < {min_snr}"
+            );
+        }
+    }
+}

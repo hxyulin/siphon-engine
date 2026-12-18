@@ -49,9 +49,9 @@ struct Args {
     #[arg(long, value_name = "FORMAT", default_value = "bf16",
           value_parser = ["bf16", "fp8", "nvfp4", "fp8-host", "nvfp4-host"])]
     kv: String,
-    /// Mistral 5 routed MoE expert format (`mxfp4`, `absvq256`, or `absvq4096`).
+    /// Mistral 5 routed MoE expert format (`mxfp4`, `nvfp4`, `absvq4d256`, `absvq256`, `absvq8d16`, `absvq4096`, `5090-maxq`, `5090-1m`, or `24g`).
     #[arg(long, value_name = "FORMAT", default_value = "mxfp4",
-          value_parser = ["mxfp4", "absvq256", "absvq4096"])]
+          value_parser = ["mxfp4", "nvfp4", "absvq4d256", "absvq256", "absvq8d16", "absvq4096", "5090-maxq", "5090-1m", "24g"])]
     experts: String,
     /// PLE n-gram table residency (auto, pinned, or mmap; auto uses zero-pinning SSD mmap below 48 GiB free RAM).
     #[arg(long, value_name = "MODE", default_value = "auto",
@@ -405,16 +405,16 @@ mod metal {
         } else {
             Mistral5DensePrecision::Bf16
         };
+        let quant_manifest =
+            siphon_runtime::absvq::SiphonQuantManifest::load_optional(&args.model_dir)?;
         let kv_precision = if args.kv == "nvfp4" {
             Mistral5KvPrecision::Nvfp4
         } else {
-            Mistral5KvPrecision::Bf16
+            quant_manifest
+                .as_ref()
+                .map_or(Mistral5KvPrecision::Bf16, |m| m.default_kv_precision)
         };
-        let moe_precision = match args.experts.as_str() {
-            "absvq256" => Mistral5MoePrecision::AbsVq256,
-            "absvq4096" => Mistral5MoePrecision::AbsVq4096,
-            _ => Mistral5MoePrecision::Mxfp4,
-        };
+        let moe_precision = Mistral5MoePrecision::from_cli_str(&args.experts);
         let mtp_enabled = !args.no_mtp && (args.mtp || args.mtp_steps.is_some());
 
         // Determine capacity ahead of loading weights.
@@ -864,16 +864,16 @@ mod cuda {
             Some("int8") => Mistral5DensePrecision::Int8,
             _ => Mistral5DensePrecision::Mxfp8,
         };
+        let quant_manifest =
+            siphon_runtime::absvq::SiphonQuantManifest::load_optional(&args.model_dir)?;
         let kv_precision = if args.kv == "nvfp4" {
             Mistral5KvPrecision::Nvfp4
         } else {
-            Mistral5KvPrecision::Bf16
+            quant_manifest
+                .as_ref()
+                .map_or(Mistral5KvPrecision::Bf16, |m| m.default_kv_precision)
         };
-        let moe_precision = match args.experts.as_str() {
-            "absvq256" => Mistral5MoePrecision::AbsVq256,
-            "absvq4096" => Mistral5MoePrecision::AbsVq4096,
-            _ => Mistral5MoePrecision::Mxfp4,
-        };
+        let moe_precision = Mistral5MoePrecision::from_cli_str(&args.experts);
 
         let prompt_ids: Vec<u32> = if let Some(path) = &args.tokens_file {
             parse_tokens_file(path)?
@@ -901,7 +901,11 @@ mod cuda {
             .unwrap_or(8192)
             .max(prompt_ids.len() + args.steps + 16)
             .max(1024);
-        let max_chunk = M5_DEFAULT_PREFILL_CHUNK.min(capacity);
+        let max_chunk = if capacity >= 131_072 {
+            64
+        } else {
+            M5_DEFAULT_PREFILL_CHUNK.min(capacity)
+        };
         let mut model = Mistral5CudaModel::load_with_options(
             0,
             &args.model_dir,

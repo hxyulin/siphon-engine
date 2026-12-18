@@ -784,16 +784,18 @@ mod metal {
         } else {
             Mistral5DensePrecision::Bf16
         };
+        let quant_manifest =
+            siphon_runtime::absvq::SiphonQuantManifest::load_optional(&options.model_dir)?;
         let kv_precision = if options.kv == "nvfp4" {
             Mistral5KvPrecision::Nvfp4
-        } else {
+        } else if options.kv == "bf16" {
             Mistral5KvPrecision::Bf16
+        } else {
+            quant_manifest
+                .as_ref()
+                .map_or(Mistral5KvPrecision::Bf16, |m| m.default_kv_precision)
         };
-        let moe_precision = match options.experts.as_str() {
-            "absvq256" => Mistral5MoePrecision::AbsVq256,
-            "absvq4096" => Mistral5MoePrecision::AbsVq4096,
-            _ => Mistral5MoePrecision::Mxfp4,
-        };
+        let moe_precision = Mistral5MoePrecision::from_cli_str(&options.experts);
         let mut model = Mistral5MetalModel::load_with_options(
             &options.model_dir,
             capacity,

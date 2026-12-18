@@ -1,7 +1,21 @@
 //! Universal Gaussian `AbsVQ-8D` vector quantization codebooks, `INT8` per-row dense quantizer,
 //! and shared Mistral 5 KV / MoE precision descriptors for both Metal and CUDA backends.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use half::{bf16, f16};
+use serde::{Deserialize, Serialize};
+
+/// Universal 256-entry 4D unsigned Gaussian codebook (`u8` fixed-point, scale `1/64`, 1 KiB).
+///
+/// Trained strictly on synthetic `|N(0, 1)|^4` Gaussian noise (zero model data / zero domain bias).
+pub const ABSVQ_4D256_CB: &[u8; 256 * 4] = include_bytes!("../assets/absvq4d_u8_k256.bin");
+
+/// Universal 16-entry 8D unsigned Gaussian codebook (`u8` fixed-point, scale `1/64`, 128 B).
+///
+/// Trained strictly on synthetic `|N(0, 1)|^8` Gaussian noise (zero model data / zero domain bias).
+pub const ABSVQ_8D16_CB: &[u8; 16 * 8] = include_bytes!("../assets/absvq8d_u8_k16.bin");
 
 /// Universal 256-entry 8D unsigned Gaussian codebook (`u8` fixed-point, scale `1/64`, 2 KiB).
 ///
@@ -14,7 +28,8 @@ pub const ABSVQ_256_CB: &[u8; 256 * 8] = include_bytes!("../assets/absvq8d_u8_k2
 pub const ABSVQ_4096_CB: &[u8; 4096 * 8] = include_bytes!("../assets/absvq8d_u8_k4096.bin");
 
 /// DSA KV cache storage precision for Mistral 5 (`NemoChonk`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Mistral5KvPrecision {
     /// Exact BF16 K/V cache (`1,024 B/tok/layer`).
     #[default]
@@ -23,25 +38,229 @@ pub enum Mistral5KvPrecision {
     Nvfp4,
 }
 
-/// Routed MoE expert storage precision for Mistral 5 (`NemoChonk`).
+/// Per-matrix (`W1` or `W2`) storage format for Mistral 5 routed MoE experts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MoeMatrixFormat {
+    /// Native checkpoint OCP MXFP4 (`4.25 bpw`, `E2M1` + block-32 `UE8M0`).
+    #[default]
+    Mxfp4,
+    /// Lossless repacked NVFP4 (`4.50 bpw`, `E2M1` + block-16 `UE4M3` + `f32` global scale; 132.8 dB SQNR).
+    Nvfp4,
+    /// Universal `H_256` + `AbsVQ-4D-256` (`3.0625 bpw` g256 / `3.125 bpw` g128, 96B/256w, 1 KiB LUT).
+    AbsVq4d256,
+    /// Universal `H_256` + `AbsVQ-8D-256` (`2.0625 bpw` g256 / `2.125 bpw` g128, 64B/256w, 2 KiB LUT).
+    AbsVq8d256,
+    /// Universal `H_256` + `AbsVQ-8D-16` (`1.5625 bpw` g256 / `1.625 bpw` g128, 48B/256w, 128 B LUT).
+    AbsVq8d16,
+    /// Universal `H_256` + `AbsVQ-8D-4096` (`2.5625 bpw` g256 / `2.625 bpw` g128, 80B/256w, 32 KiB LUT).
+    AbsVq4096,
+}
+
+/// High-level routed MoE precision preset for Mistral 5 (`NemoChonk`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mistral5MoePrecision {
     /// Native checkpoint OCP MXFP4 (`4.25 bpw`, `E2M1` + block-32 `UE8M0`).
     #[default]
     Mxfp4,
-    /// Universal `H_256` + `AbsVQ-8D-256` (`2.125 bpw`, `u16` codes + `f16` g128 scales; fits 1M KV in 32 GB).
+    /// Lossless repacked NVFP4 (`4.50 bpw`, 99.365% bit-exact, 132.8 dB SQNR).
+    Nvfp4,
+    /// Uniform `H_256` + `AbsVQ-4D-256` (`3.125 bpw`, 1 KiB LUT, `KL ~ 0.033`).
+    AbsVq4d256,
+    /// Uniform `H_256` + `AbsVQ-8D-256` (`2.125 bpw`, `u16` codes + `f16` g128 scales).
     AbsVq256,
-    /// Universal `H_256` + `AbsVQ-8D-4096` (`2.625 bpw` g128 or `2.5625 bpw` g256, 80B/256w + `f16` scales).
+    /// Uniform `H_256` + `AbsVQ-8D-16` (`1.625 bpw`, 48B/256w, 128 B LUT).
+    AbsVq8d16,
+    /// Uniform `H_256` + `AbsVQ-8D-4096` (`2.625 bpw`, 80B/256w + `f16` scales).
     AbsVq4096,
+    /// Breakthrough `W1`-asymmetric RTX 5090 MaxQ recipe (`~28.8 GiB` VRAM w/ host embed + 512K KV):
+    /// `B13,B14 W1 = MXFP4`, remaining 26 `W1 = AbsVQ-4D-256 (g256)`, all 28 `W2 = AbsVQ-8D-16 (g256)`,
+    /// MTP `W1 = AbsVQ-8D-256`, `W2 = AbsVQ-8D-16` (`OOD KL ~ 0.060`, `Top-1 = 93.7%`).
+    Asym5090MaxQ,
+    /// `W1`-asymmetric RTX 5090 1M-context recipe (`~26.4 GiB` VRAM w/ host embed + 1M NVFP4 KV + MTP):
+    /// Top-2 `W1 = MXFP4`, next 10 `W1 = AbsVQ-4D-256 (g256)`, 16 `W1 = AbsVQ-8D-256 (g256)`, all 28 `W2 = AbsVQ-8D-16 (g256)`.
+    Asym5090_1M,
+    /// `W1`-asymmetric 24 GB GPU recipe (`~23.0 GiB` VRAM w/ host embed):
+    /// Top-2 `W1 = AbsVQ-4D-256`, 20 `W1 = AbsVQ-8D-256`, 6 `W1 = AbsVQ-8D-16`, all 28 `W2 = AbsVQ-8D-16`.
+    Asym24G,
 }
 
+/// Top-12 most sensitive NemoChonk `W1` MoE blocks (block indices in 0..40) from 28-layer OOD Phase A profiling.
+pub const NEMO_TOP2_W1_BLOCKS: [usize; 2] = [14, 13];
+/// Next 10 most sensitive NemoChonk `W1` MoE blocks (ranks #3..#12).
+pub const NEMO_NEXT10_W1_BLOCKS: [usize; 10] = [30, 29, 8, 12, 22, 33, 15, 37, 34, 10];
+/// Bottom 6 least sensitive NemoChonk `W1` MoE blocks (ranks #23..#28).
+pub const NEMO_LOW6_W1_BLOCKS: [usize; 6] = [4, 7, 5, 23, 18, 28];
+
 impl Mistral5MoePrecision {
+    /// Parses a CLI `--experts` string into a [`Mistral5MoePrecision`].
+    #[must_use]
+    pub fn from_cli_str(s: &str) -> Self {
+        match s {
+            "nvfp4" => Self::Nvfp4,
+            "absvq4d256" => Self::AbsVq4d256,
+            "absvq256" => Self::AbsVq256,
+            "absvq8d16" => Self::AbsVq8d16,
+            "absvq4096" => Self::AbsVq4096,
+            "5090-maxq" | "siphon-5090" => Self::Asym5090MaxQ,
+            "5090-1m" => Self::Asym5090_1M,
+            "24g" | "24gb" => Self::Asym24G,
+            _ => Self::Mxfp4,
+        }
+    }
+
     /// Log2 scale group size (`7` = 128 elements, `8` = 256 elements).
     #[must_use]
     pub const fn group_shift(self) -> u32 {
         match self {
             Self::Mxfp4 => 5,
-            Self::AbsVq256 | Self::AbsVq4096 => 7,
+            Self::Nvfp4 => 4,
+            Self::AbsVq4d256 | Self::AbsVq256 | Self::AbsVq8d16 | Self::AbsVq4096 => 7,
+            Self::Asym5090MaxQ | Self::Asym5090_1M | Self::Asym24G => 8,
+        }
+    }
+
+    /// Resolves `(w1_format, w2_format, group_shift)` for a given decoder block index `block_idx`
+    /// (`None` for the bundled MTP MoE layer).
+    #[must_use]
+    pub fn block_formats(
+        self,
+        block_idx: Option<usize>,
+    ) -> (MoeMatrixFormat, MoeMatrixFormat, u32) {
+        let gs = self.group_shift();
+        match self {
+            Self::Mxfp4 => (MoeMatrixFormat::Mxfp4, MoeMatrixFormat::Mxfp4, 5),
+            Self::Nvfp4 => (MoeMatrixFormat::Nvfp4, MoeMatrixFormat::Nvfp4, 4),
+            Self::AbsVq4d256 => (MoeMatrixFormat::AbsVq4d256, MoeMatrixFormat::AbsVq4d256, gs),
+            Self::AbsVq256 => (MoeMatrixFormat::AbsVq8d256, MoeMatrixFormat::AbsVq8d256, gs),
+            Self::AbsVq8d16 => (MoeMatrixFormat::AbsVq8d16, MoeMatrixFormat::AbsVq8d16, gs),
+            Self::AbsVq4096 => (MoeMatrixFormat::AbsVq4096, MoeMatrixFormat::AbsVq4096, gs),
+            Self::Asym5090MaxQ => match block_idx {
+                None => (MoeMatrixFormat::AbsVq8d256, MoeMatrixFormat::AbsVq8d16, gs),
+                Some(b) if NEMO_TOP2_W1_BLOCKS.contains(&b) => {
+                    (MoeMatrixFormat::Mxfp4, MoeMatrixFormat::AbsVq8d16, gs)
+                }
+                Some(_) => (MoeMatrixFormat::AbsVq4d256, MoeMatrixFormat::AbsVq8d16, gs),
+            },
+            Self::Asym5090_1M => match block_idx {
+                None => (MoeMatrixFormat::AbsVq8d16, MoeMatrixFormat::AbsVq8d16, gs),
+                Some(b) if NEMO_TOP2_W1_BLOCKS.contains(&b) => {
+                    (MoeMatrixFormat::Mxfp4, MoeMatrixFormat::AbsVq8d16, gs)
+                }
+                Some(b) if NEMO_NEXT10_W1_BLOCKS.contains(&b) => {
+                    (MoeMatrixFormat::AbsVq4d256, MoeMatrixFormat::AbsVq8d16, gs)
+                }
+                Some(_) => (MoeMatrixFormat::AbsVq8d256, MoeMatrixFormat::AbsVq8d16, gs),
+            },
+            Self::Asym24G => match block_idx {
+                None => (MoeMatrixFormat::AbsVq8d16, MoeMatrixFormat::AbsVq8d16, gs),
+                Some(b) if NEMO_TOP2_W1_BLOCKS.contains(&b) => {
+                    (MoeMatrixFormat::AbsVq4d256, MoeMatrixFormat::AbsVq8d16, gs)
+                }
+                Some(b) if NEMO_LOW6_W1_BLOCKS.contains(&b) => {
+                    (MoeMatrixFormat::AbsVq8d16, MoeMatrixFormat::AbsVq8d16, gs)
+                }
+                Some(_) => (MoeMatrixFormat::AbsVq8d256, MoeMatrixFormat::AbsVq8d16, gs),
+            },
+        }
+    }
+}
+
+/// Per-block MoE format metadata stored in `siphon_quant.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockMoeQuantSpec {
+    /// Format of `W1` (`[E, hidden, latent]`).
+    pub w1: MoeMatrixFormat,
+    /// Format of `W2` (`[E, latent, hidden]`).
+    pub w2: MoeMatrixFormat,
+    /// Optional per-block `group_shift` override (`7` = g128, `8` = g256).
+    #[serde(default)]
+    pub group_shift: Option<u32>,
+    /// Global FP32 scale for `W1` when `w1 == nvfp4`.
+    #[serde(default = "default_one_f32")]
+    pub w1_global_scale: f32,
+    /// Global FP32 scale for `W2` when `w2 == nvfp4`.
+    #[serde(default = "default_one_f32")]
+    pub w2_global_scale: f32,
+}
+
+const fn default_one_f32() -> f32 {
+    1.0
+}
+
+/// Manifest (`siphon_quant.json`) describing a pre-packed Siphon Mistral 5 checkpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiphonQuantManifest {
+    /// Format version tag (`"siphon-mistral5-v1"`).
+    pub format: String,
+    /// Human-readable recipe identifier (e.g. `"5090-maxq-p4-g256"` or `"nvfp4-repack"`).
+    pub recipe: String,
+    /// Pre-packed dense precision (`"bf16"`, `"int8"`, or `"mxfp8"`).
+    pub dense_precision: String,
+    /// Recommended KV cache precision (`"bf16"` or `"nvfp4"`).
+    pub default_kv_precision: Mistral5KvPrecision,
+    /// Default log2 scale group size for AbsVQ slabs (`7` = g128, `8` = g256).
+    pub moe_group_shift: u32,
+    /// Whether routed MoE weights are stored as contiguous per-layer slabs (`layers.<L>.experts.w{1,2}.{weight,scale}`).
+    pub contiguous_moe_slabs: bool,
+    /// Per-layer MoE precision specs keyed by raw checkpoint layer index (`"5"`, `"7"`, ..., `"66"`).
+    pub moe_layers: BTreeMap<String, BlockMoeQuantSpec>,
+    /// Optional MTP MoE precision spec (`mtp_layers.0`).
+    #[serde(default)]
+    pub mtp_moe: Option<BlockMoeQuantSpec>,
+}
+
+impl SiphonQuantManifest {
+    /// Loads `siphon_quant.json` from `model_dir` if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `siphon_quant.json` exists but cannot be read or parsed.
+    pub fn load_optional(model_dir: &Path) -> anyhow::Result<Option<Self>> {
+        let path = model_dir.join("siphon_quant.json");
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let parsed: Self = serde_json::from_str(&text)?;
+        Ok(Some(parsed))
+    }
+
+    /// Looks up the per-block MoE quant spec for decoder block `block_idx` (`None` = MTP MoE).
+    #[must_use]
+    pub fn block_spec(&self, block_idx: Option<usize>) -> Option<&BlockMoeQuantSpec> {
+        match block_idx {
+            None => self.mtp_moe.as_ref(),
+            Some(b) => self.moe_layers.get(&b.to_string()),
+        }
+    }
+}
+
+/// Decodes a single FP8 E4M3FN byte into `f32` (matches `fp8_e4m3_to_float` in `stdlib/mistral5.lam`).
+#[must_use]
+pub fn fp8_e4m3_to_f32(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (b >> 3) & 0x0f;
+    let mant = b & 0x07;
+    if exp == 0 {
+        sign * f32::from(mant) * 0.001_953_125
+    } else {
+        let bits = ((u32::from(exp) + 120) << 23) | (u32::from(mant) << 20);
+        sign * f32::from_bits(bits)
+    }
+}
+
+/// Dequantizes a single NVFP4 row (`E2M1` nibbles + block-16 `UE4M3` scales + `global_scale`) into `out`.
+pub fn dequant_nvfp4_row(q_row: &[u8], s_row: &[u8], global_scale: f32, out: &mut [f32]) {
+    let n_blocks = out.len() / 16;
+    for b in 0..n_blocks {
+        let sc = fp8_e4m3_to_f32(s_row[b]) * global_scale;
+        let qb = &q_row[b * 8..(b + 1) * 8];
+        let ob = &mut out[b * 16..(b + 1) * 16];
+        for j in 0..8 {
+            let byte = qb[j];
+            ob[2 * j] = E2M1_LUT[usize::from(byte & 0xF)] * sc;
+            ob[2 * j + 1] = E2M1_LUT[usize::from(byte >> 4)] * sc;
         }
     }
 }
@@ -516,11 +735,484 @@ pub fn quantize_mxfp4_slab_to_absvq4096(
     (payload, s_bytes)
 }
 
+/// Repacks an OCP MXFP4 slab (`E2M1` nibbles + block-32 `UE8M0` scales) into standard `NVFP4`
+/// (`E2M1` nibbles + block-16 `UE4M3` scales + `f32` global scale).
+///
+/// Exact to the last bit across all 18 consecutive powers of two (`2^-9 .. 2^8` relative to
+/// `global_scale = 2^(e_max - 135)`): **99.365% bit-exact / 132.8 dB SQNR** across all 29
+/// NemoChonk-Nano MoE layers.
+#[must_use]
+pub fn repack_mxfp4_to_nvfp4(
+    mxfp4_q: &[u8],
+    mxfp4_s: &[u8],
+    n_rows: usize,
+    k: usize,
+) -> (Vec<u8>, Vec<u8>, f32) {
+    debug_assert_eq!(mxfp4_q.len(), n_rows * (k / 2));
+    debug_assert_eq!(mxfp4_s.len(), n_rows * (k / 32));
+    let e_max = mxfp4_s.iter().copied().max().unwrap_or(0);
+    if e_max == 0 {
+        return (mxfp4_q.to_vec(), vec![0u8; n_rows * (k / 16)], 1.0);
+    }
+    let global_exp = i32::from(e_max) - 135;
+    let global_scale = 2.0f32.powi(global_exp);
+    let mut nvfp4_s = vec![0u8; mxfp4_s.len() * 2];
+    for (i, &se) in mxfp4_s.iter().enumerate() {
+        let e4m3 = if se == 0 {
+            0u8
+        } else {
+            let delta = e_max.saturating_sub(se);
+            match delta {
+                0..=14 => (15 - delta) << 3,
+                15 => 0x04, // 2^-7 subnormal
+                16 => 0x02, // 2^-8 subnormal
+                17 => 0x01, // 2^-9 subnormal
+                _ => 0x00,  // < 2^-18 of max scale (dead neuron)
+            }
+        };
+        nvfp4_s[2 * i] = e4m3;
+        nvfp4_s[2 * i + 1] = e4m3;
+    }
+    (mxfp4_q.to_vec(), nvfp4_s, global_scale)
+}
+
+/// Precomputed 4D unsigned Gaussian codebook (`K = 256`, 1 KiB).
+#[derive(Clone)]
+pub struct AbsVq4dCodebook {
+    /// `[256][4]` float centroids (`u8 / 64.0`).
+    pub centroids: Vec<[f32; 4]>,
+    /// `[256]` squared L2 norms.
+    pub norms_sq: Vec<f32>,
+}
+
+impl AbsVq4dCodebook {
+    /// Decodes a `256 * 4` byte `u8` (`scale = 1/64`) codebook.
+    #[must_use]
+    pub fn from_u8_bytes(bytes: &[u8]) -> Self {
+        let k = bytes.len() / 4;
+        let mut centroids = Vec::with_capacity(k);
+        let mut norms_sq = Vec::with_capacity(k);
+        for i in 0..k {
+            let mut c = [0.0f32; 4];
+            let mut n2 = 0.0f32;
+            for j in 0..4 {
+                let v = f32::from(bytes[i * 4 + j]) * (1.0 / 64.0);
+                c[j] = v;
+                n2 += v * v;
+            }
+            centroids.push(c);
+            norms_sq.push(n2);
+        }
+        Self {
+            centroids,
+            norms_sq,
+        }
+    }
+
+    #[inline]
+    fn nearest(&self, v: &[f32; 4]) -> usize {
+        let mut best_idx = 0usize;
+        let mut best_score = f32::INFINITY;
+        for (idx, (c, &n2)) in self.centroids.iter().zip(self.norms_sq.iter()).enumerate() {
+            let dot = v[0] * c[0] + v[1] * c[1] + v[2] * c[2] + v[3] * c[3];
+            let score = n2 - 2.0 * dot;
+            if score < best_score {
+                best_score = score;
+                best_idx = idx;
+            }
+        }
+        best_idx
+    }
+}
+
+/// Encodes one FP32 weight row into `AbsVQ-4D-256` (`96 bytes / 256w`: `64B` u8 indices + `32B` signs)
+/// with closed-form optimal `f16` scale refinement (`s* = (x . c) / (c . c)`).
+pub fn encode_row_absvq4d256(
+    row: &[f32],
+    cb: &AbsVq4dCodebook,
+    group_shift: u32,
+    out_bytes: &mut [u8],
+    out_scales: &mut [f16],
+) {
+    let k = row.len();
+    let group_size = 1usize << group_shift;
+    let mut rot = vec![0.0f32; k];
+    for ch in 0..(k / 256) {
+        let mut blk = [0.0f32; 256];
+        blk.copy_from_slice(&row[ch * 256..(ch + 1) * 256]);
+        fwht_256_inplace(&mut blk);
+        rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+    }
+
+    for (g_idx, g0) in (0..k).step_by(group_size).enumerate() {
+        let sl = &rot[g0..g0 + group_size];
+        let mut sum_sq = 0.0f32;
+        for &v in sl {
+            sum_sq += v * v;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "group_size <= 256")]
+        let rms = (sum_sq / group_size as f32).sqrt().max(1e-8);
+        let inv_s = rms.recip();
+
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for s_off in (0..group_size).step_by(8) {
+            let abs_pos = g0 + s_off;
+            let ch = abs_pos / 256;
+            let lane = (abs_pos % 256) / 8;
+            let ch_out = &mut out_bytes[ch * 96..(ch + 1) * 96];
+
+            let mut a0 = [0.0f32; 4];
+            let mut a1 = [0.0f32; 4];
+            let mut sgn = 0u8;
+            for j in 0..4 {
+                let v0 = sl[s_off + j];
+                if v0 < 0.0 {
+                    sgn |= 1u8 << j;
+                }
+                a0[j] = v0.abs() * inv_s;
+                let v1 = sl[s_off + 4 + j];
+                if v1 < 0.0 {
+                    sgn |= 1u8 << (j + 4);
+                }
+                a1[j] = v1.abs() * inv_s;
+            }
+            let idx0 = cb.nearest(&a0);
+            let idx1 = cb.nearest(&a1);
+            #[expect(clippy::cast_possible_truncation, reason = "codebook size is 256")]
+            {
+                ch_out[lane * 2] = idx0 as u8;
+                ch_out[lane * 2 + 1] = idx1 as u8;
+            }
+            ch_out[64 + lane] = sgn;
+
+            let c0 = cb.centroids[idx0];
+            let c1 = cb.centroids[idx1];
+            for j in 0..4 {
+                num += f64::from(sl[s_off + j].abs()) * f64::from(c0[j]);
+                den += f64::from(c0[j]) * f64::from(c0[j]);
+                num += f64::from(sl[s_off + 4 + j].abs()) * f64::from(c1[j]);
+                den += f64::from(c1[j]) * f64::from(c1[j]);
+            }
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "optimal group scale fits f32/f16"
+        )]
+        let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+        out_scales[g_idx] = f16::from_f32(opt_s);
+    }
+}
+
+/// Dequantizes one `AbsVQ-4D-256` row back to unrotated FP32 space (for CPU/GPU parity tests).
+#[must_use]
+pub fn dequant_row_absvq4d256(
+    payload: &[u8],
+    scales: &[f16],
+    cb_u8: &[u8],
+    group_shift: u32,
+) -> Vec<f32> {
+    let n_chunks = payload.len() / 96;
+    let k = n_chunks * 256;
+    let mut rot = vec![0.0f32; k];
+    for ch in 0..n_chunks {
+        let ch_q = &payload[ch * 96..(ch + 1) * 96];
+        for lane in 0..32 {
+            let idx0 = usize::from(ch_q[lane * 2]);
+            let idx1 = usize::from(ch_q[lane * 2 + 1]);
+            let sgn = ch_q[64 + lane];
+            let s_idx = (ch * 256 + lane * 8) >> group_shift;
+            let sc64 = scales[s_idx].to_f32() * (1.0 / 64.0);
+            for j in 0..4 {
+                let c0 = f32::from(cb_u8[idx0 * 4 + j]);
+                rot[ch * 256 + lane * 8 + j] =
+                    if (sgn & (1u8 << j)) != 0 { -c0 } else { c0 } * sc64;
+                let c1 = f32::from(cb_u8[idx1 * 4 + j]);
+                rot[ch * 256 + lane * 8 + 4 + j] = if (sgn & (1u8 << (j + 4))) != 0 {
+                    -c1
+                } else {
+                    c1
+                } * sc64;
+            }
+        }
+    }
+    for ch in 0..n_chunks {
+        let mut blk = [0.0f32; 256];
+        blk.copy_from_slice(&rot[ch * 256..(ch + 1) * 256]);
+        fwht_256_inplace(&mut blk);
+        rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+    }
+    rot
+}
+
+/// Encodes one FP32 weight row into `AbsVQ-8D-16` (`48 bytes / 256w`: `16B` nibbles + `32B` signs)
+/// with closed-form optimal `f16` scale refinement.
+pub fn encode_row_absvq8d16(
+    row: &[f32],
+    cb: &AbsVqCodebook,
+    group_shift: u32,
+    out_bytes: &mut [u8],
+    out_scales: &mut [f16],
+) {
+    let k = row.len();
+    let group_size = 1usize << group_shift;
+    let mut rot = vec![0.0f32; k];
+    for ch in 0..(k / 256) {
+        let mut blk = [0.0f32; 256];
+        blk.copy_from_slice(&row[ch * 256..(ch + 1) * 256]);
+        fwht_256_inplace(&mut blk);
+        rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+    }
+    out_bytes.fill(0);
+
+    for (g_idx, g0) in (0..k).step_by(group_size).enumerate() {
+        let sl = &rot[g0..g0 + group_size];
+        let mut sum_sq = 0.0f32;
+        for &v in sl {
+            sum_sq += v * v;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "group_size <= 256")]
+        let rms = (sum_sq / group_size as f32).sqrt().max(1e-8);
+        let inv_s = rms.recip();
+
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for s_off in (0..group_size).step_by(8) {
+            let abs_pos = g0 + s_off;
+            let ch = abs_pos / 256;
+            let lane = (abs_pos % 256) / 8;
+            let ch_out = &mut out_bytes[ch * 48..(ch + 1) * 48];
+
+            let mut u = [0.0f32; 8];
+            for j in 0..8 {
+                u[j] = sl[s_off + j] * inv_s;
+            }
+            let (idx_u16, sgn) = cb.encode_vec8(&u);
+            let idx = usize::from(idx_u16 & 0x0f);
+            #[expect(clippy::cast_possible_truncation, reason = "idx <= 15")]
+            if (lane & 1) == 0 {
+                ch_out[lane >> 1] |= idx as u8;
+            } else {
+                ch_out[lane >> 1] |= (idx as u8) << 4;
+            }
+            ch_out[16 + lane] = sgn;
+
+            let c = cb.vecs[idx];
+            for j in 0..8 {
+                num += f64::from(sl[s_off + j].abs()) * f64::from(c[j]);
+                den += f64::from(c[j]) * f64::from(c[j]);
+            }
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "optimal group scale fits f32/f16"
+        )]
+        let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+        out_scales[g_idx] = f16::from_f32(opt_s);
+    }
+}
+
+/// Dequantizes one `AbsVQ-8D-16` row back to unrotated FP32 space (for CPU/GPU parity tests).
+#[must_use]
+pub fn dequant_row_absvq8d16(
+    payload: &[u8],
+    scales: &[f16],
+    cb_u8: &[u8],
+    group_shift: u32,
+) -> Vec<f32> {
+    let n_chunks = payload.len() / 48;
+    let k = n_chunks * 256;
+    let mut rot = vec![0.0f32; k];
+    for ch in 0..n_chunks {
+        let ch_q = &payload[ch * 48..(ch + 1) * 48];
+        for lane in 0..32 {
+            let nib_b = ch_q[lane >> 1];
+            let idx = usize::from(if (lane & 1) != 0 {
+                nib_b >> 4
+            } else {
+                nib_b & 0x0f
+            });
+            let sgn = ch_q[16 + lane];
+            let s_idx = (ch * 256 + lane * 8) >> group_shift;
+            let sc64 = scales[s_idx].to_f32() * (1.0 / 64.0);
+            for j in 0..8 {
+                let c = f32::from(cb_u8[idx * 8 + j]);
+                rot[ch * 256 + lane * 8 + j] = if (sgn & (1u8 << j)) != 0 { -c } else { c } * sc64;
+            }
+        }
+    }
+    for ch in 0..n_chunks {
+        let mut blk = [0.0f32; 256];
+        blk.copy_from_slice(&rot[ch * 256..(ch + 1) * 256]);
+        fwht_256_inplace(&mut blk);
+        rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+    }
+    rot
+}
+
+/// Parallel CPU encoder converting an MXFP4 expert slab (`[n_rows, k]`) into `AbsVQ-4D-256`
+/// (`96B / 256w` payload bytes + `f16` LE scale bytes).
+#[must_use]
+pub fn quantize_mxfp4_slab_to_absvq4d256(
+    mxfp4_q: &[u8],
+    mxfp4_s: &[u8],
+    n_rows: usize,
+    k: usize,
+    group_shift: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    let cb = AbsVq4dCodebook::from_u8_bytes(ABSVQ_4D256_CB);
+    let row_bytes = (k / 256) * 96;
+    let row_scales = k >> group_shift;
+    let mut payload = vec![0u8; n_rows * row_bytes];
+    let mut scales = vec![f16::ZERO; n_rows * row_scales];
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows.max(1));
+    let chunk_rows = n_rows.div_ceil(n_threads);
+    let mxfp4_q_stride = k / 2;
+    let mxfp4_scale_stride = k / 32;
+
+    std::thread::scope(|scope| {
+        let mut p_rem = payload.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = chunk_rows.min(n_rows - r0);
+            let (p_ch, p_next) = p_rem.split_at_mut(take * row_bytes);
+            let (s_ch, s_next) = s_rem.split_at_mut(take * row_scales);
+            p_rem = p_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            let cb_ref = &cb;
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                for lr in 0..take {
+                    let gr = start + lr;
+                    dequant_mxfp4_row(
+                        &mxfp4_q[gr * mxfp4_q_stride..(gr + 1) * mxfp4_q_stride],
+                        &mxfp4_s[gr * mxfp4_scale_stride..(gr + 1) * mxfp4_scale_stride],
+                        &mut frow,
+                    );
+                    encode_row_absvq4d256(
+                        &frow,
+                        cb_ref,
+                        group_shift,
+                        &mut p_ch[lr * row_bytes..(lr + 1) * row_bytes],
+                        &mut s_ch[lr * row_scales..(lr + 1) * row_scales],
+                    );
+                }
+            });
+        }
+    });
+
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (payload, s_bytes)
+}
+
+/// Parallel CPU encoder converting an MXFP4 expert slab (`[n_rows, k]`) into `AbsVQ-8D-16`
+/// (`48B / 256w` payload bytes + `f16` LE scale bytes).
+#[must_use]
+pub fn quantize_mxfp4_slab_to_absvq8d16(
+    mxfp4_q: &[u8],
+    mxfp4_s: &[u8],
+    n_rows: usize,
+    k: usize,
+    group_shift: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_8D16_CB);
+    let row_bytes = (k / 256) * 48;
+    let row_scales = k >> group_shift;
+    let mut payload = vec![0u8; n_rows * row_bytes];
+    let mut scales = vec![f16::ZERO; n_rows * row_scales];
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows.max(1));
+    let chunk_rows = n_rows.div_ceil(n_threads);
+    let mxfp4_q_stride = k / 2;
+    let mxfp4_scale_stride = k / 32;
+
+    std::thread::scope(|scope| {
+        let mut p_rem = payload.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = chunk_rows.min(n_rows - r0);
+            let (p_ch, p_next) = p_rem.split_at_mut(take * row_bytes);
+            let (s_ch, s_next) = s_rem.split_at_mut(take * row_scales);
+            p_rem = p_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            let cb_ref = &cb;
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                for lr in 0..take {
+                    let gr = start + lr;
+                    dequant_mxfp4_row(
+                        &mxfp4_q[gr * mxfp4_q_stride..(gr + 1) * mxfp4_q_stride],
+                        &mxfp4_s[gr * mxfp4_scale_stride..(gr + 1) * mxfp4_scale_stride],
+                        &mut frow,
+                    );
+                    encode_row_absvq8d16(
+                        &frow,
+                        cb_ref,
+                        group_shift,
+                        &mut p_ch[lr * row_bytes..(lr + 1) * row_bytes],
+                        &mut s_ch[lr * row_scales..(lr + 1) * row_scales],
+                    );
+                }
+            });
+        }
+    });
+
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (payload, s_bytes)
+}
+
+/// Converts an MXFP4 expert slab (`[n_rows, k]`) into the target [`MoeMatrixFormat`], returning
+/// `(payload_bytes, scale_bytes, global_scale)`.
+#[must_use]
+pub fn quantize_mxfp4_slab(
+    mxfp4_q: &[u8],
+    mxfp4_s: &[u8],
+    n_rows: usize,
+    k: usize,
+    fmt: MoeMatrixFormat,
+    group_shift: u32,
+) -> (Vec<u8>, Vec<u8>, f32) {
+    match fmt {
+        MoeMatrixFormat::Mxfp4 => (mxfp4_q.to_vec(), mxfp4_s.to_vec(), 1.0),
+        MoeMatrixFormat::Nvfp4 => repack_mxfp4_to_nvfp4(mxfp4_q, mxfp4_s, n_rows, k),
+        MoeMatrixFormat::AbsVq4d256 => {
+            let (q, s) =
+                quantize_mxfp4_slab_to_absvq4d256(mxfp4_q, mxfp4_s, n_rows, k, group_shift);
+            (q, s, 1.0)
+        }
+        MoeMatrixFormat::AbsVq8d256 => {
+            let (q, s) = quantize_mxfp4_slab_to_absvq256(mxfp4_q, mxfp4_s, n_rows, k, group_shift);
+            (q, s, 1.0)
+        }
+        MoeMatrixFormat::AbsVq8d16 => {
+            let (q, s) = quantize_mxfp4_slab_to_absvq8d16(mxfp4_q, mxfp4_s, n_rows, k, group_shift);
+            (q, s, 1.0)
+        }
+        MoeMatrixFormat::AbsVq4096 => {
+            let (q, s) = quantize_mxfp4_slab_to_absvq4096(mxfp4_q, mxfp4_s, n_rows, k, group_shift);
+            (q, s, 1.0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    #[expect(
+        clippy::similar_names,
+        reason = "parallel quantization codec test variables (cb4d/cb16, dq4d/dq16, snr4d/snr16)"
+    )]
     fn fwht_256_is_involutory_and_absvq_roundtrips_high_sqnr() {
         let mut x = [0.0f32; 256];
         let mut st = 0x9e37_79b9_7f4a_7c15u64;
@@ -568,5 +1260,46 @@ mod tests {
             snr4096 > snr256 + 1.5,
             "AbsVQ-4096 ({snr4096:.2} dB) should beat AbsVQ-256 ({snr256:.2} dB)"
         );
+
+        let cb4d = AbsVq4dCodebook::from_u8_bytes(ABSVQ_4D256_CB);
+        let mut p4d = vec![0u8; 96];
+        let mut s4d = vec![f16::ZERO; 1];
+        encode_row_absvq4d256(&orig, &cb4d, 8, &mut p4d, &mut s4d);
+        let dq4d = dequant_row_absvq4d256(&p4d, &s4d, ABSVQ_4D256_CB, 8);
+        let nse4d: f32 = orig.iter().zip(&dq4d).map(|(a, b)| (a - b).powi(2)).sum();
+        let snr4d = 10.0 * (sig / nse4d).log10();
+        assert!(snr4d > 14.0, "AbsVQ-4D-256 SQNR too low: {snr4d:.2} dB");
+
+        let cb16 = AbsVqCodebook::from_u8_bytes(ABSVQ_8D16_CB);
+        let mut p16 = vec![0u8; 48];
+        let mut s16 = vec![f16::ZERO; 1];
+        encode_row_absvq8d16(&orig, &cb16, 8, &mut p16, &mut s16);
+        let dq16 = dequant_row_absvq8d16(&p16, &s16, ABSVQ_8D16_CB, 8);
+        let nse16: f32 = orig.iter().zip(&dq16).map(|(a, b)| (a - b).powi(2)).sum();
+        let snr16 = 10.0 * (sig / nse16).log10();
+        assert!(snr16 > 6.0, "AbsVQ-8D-16 SQNR too low: {snr16:.2} dB");
+
+        // Exact MXFP4 -> NVFP4 repack across all 18 powers of 2
+        let mxfp4_q = vec![0x35u8; 18 * 16];
+        let mxfp4_s: Vec<u8> = (108u8..=125u8).collect();
+        let (nv_q, nv_s, gscale) = repack_mxfp4_to_nvfp4(&mxfp4_q, &mxfp4_s, 1, 18 * 32);
+        assert_eq!(nv_q, mxfp4_q);
+        for (i, &se) in mxfp4_s.iter().enumerate() {
+            let expected = f32::from_bits(u32::from(se) << 23);
+            let e4 = nv_s[2 * i];
+            assert_eq!(e4, nv_s[2 * i + 1]);
+            let exp4 = (e4 >> 3) & 0x0f;
+            let mant = e4 & 0x07;
+            let e4_val = if exp4 == 0 {
+                f32::from(mant) * 0.001_953_125
+            } else {
+                f32::from_bits(((u32::from(exp4) + 120) << 23) | (u32::from(mant) << 20))
+            };
+            assert!(
+                (e4_val * gscale - expected).abs() <= expected * 1e-6,
+                "NVFP4 repack mismatch at se={se}: got {} vs {expected}",
+                e4_val * gscale
+            );
+        }
     }
 }

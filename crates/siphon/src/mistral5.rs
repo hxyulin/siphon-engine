@@ -388,6 +388,7 @@ pub fn canonicalize_weight_name(name: &str, sublayer_blocks: &[usize]) -> Option
         }
         "norm.weight" => return Some("norm.weight".to_owned()),
         "output.weight" => return Some("lm_head.weight".to_owned()),
+        "output.int8_scale" => return Some("lm_head.int8_scale".to_owned()),
         "wide_residual_readout.read_logit" => {
             return Some("wide_residual_readout.read_logit".to_owned());
         }

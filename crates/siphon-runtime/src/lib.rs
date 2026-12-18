@@ -40,6 +40,7 @@
 
 pub mod absvq;
 pub mod jit;
+pub mod mistral5_pack;
 
 #[cfg(target_os = "macos")]
 pub mod metal;

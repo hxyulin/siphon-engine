@@ -38,6 +38,35 @@ pub use siphon::{
     graph,
 };
 
+fn pack_command() -> Command {
+    Command::new("pack")
+        .about("Pack a Mistral 5 (NemoChonk) checkpoint into a ready-to-serve quantized Hugging Face directory")
+        .arg(
+            Arg::new("src_dir")
+                .value_name("SRC_DIR")
+                .value_hint(ValueHint::DirPath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Source native Mistral 5 checkpoint directory")
+                .required(true),
+        )
+        .arg(
+            Arg::new("dst_dir")
+                .value_name("DST_DIR")
+                .value_hint(ValueHint::DirPath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Destination directory for sharded safetensors + siphon_quant.json")
+                .required(true),
+        )
+        .arg(
+            Arg::new("recipe")
+                .long("recipe")
+                .value_name("RECIPE")
+                .default_value("5090-maxq")
+                .value_parser(["5090-maxq", "5090-1m", "24g", "nvfp4"])
+                .help("Quantization recipe (5090-maxq, 5090-1m, 24g, or nvfp4)"),
+        )
+}
+
 fn command() -> Command {
     Command::new("siphon")
         .bin_name("siphon")
@@ -119,6 +148,7 @@ fn command() -> Command {
             serve::command(),
             bench::command(),
             kernels::command(),
+            pack_command(),
             #[cfg(feature = "archive")]
             archive::command(),
             Command::new("completions")
@@ -170,6 +200,21 @@ pub fn run_cli() -> ExitCode {
         "plan" => plan::run(matches),
         "bench" => bench::run(matches),
         "kernels" => kernels::run(matches),
+        "pack" => {
+            let src = matches
+                .remove_one::<PathBuf>("src_dir")
+                .expect("src_dir is required");
+            let dst = matches
+                .remove_one::<PathBuf>("dst_dir")
+                .expect("dst_dir is required");
+            let recipe_str = matches
+                .remove_one::<String>("recipe")
+                .unwrap_or_else(|| "5090-maxq".to_owned());
+            let recipe = siphon_runtime::mistral5_pack::PackRecipe::parse(&recipe_str);
+            recipe.and_then(|r| {
+                siphon_runtime::mistral5_pack::pack_mistral5_checkpoint(&src, &dst, r).map(|_| ())
+            })
+        }
         "serve" => {
             let subcommand = command
                 .find_subcommand_mut("serve")

@@ -13,8 +13,9 @@ use siphon::{
 };
 
 use crate::absvq::{
-    ABSVQ_256_CB, ABSVQ_4096_CB, Mistral5MoePrecision, quantize_bf16_slices_to_int8_host,
-    quantize_mxfp4_slab_to_absvq256, quantize_mxfp4_slab_to_absvq4096,
+    ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB, BlockMoeQuantSpec,
+    Mistral5MoePrecision, MoeMatrixFormat, SiphonQuantManifest, quantize_bf16_slices_to_int8_host,
+    quantize_mxfp4_slab,
 };
 
 /// Dense linear projection storage precision for Mistral 5 CUDA execution.
@@ -94,6 +95,33 @@ pub(crate) struct DenseFfnWeights {
     pub w2: WeightMatrix,
 }
 
+pub(crate) enum EmbedStorage {
+    Gpu(CudaSlice<u8>),
+    Host(Vec<u8>),
+}
+
+pub(crate) struct AbsVqCodebooks {
+    pub k4d_256: CudaSlice<u8>,
+    pub k8d_256: CudaSlice<u8>,
+    pub k8d_16: CudaSlice<u8>,
+    pub k8d_4096: CudaSlice<u8>,
+}
+
+impl AbsVqCodebooks {
+    pub(crate) fn upload(stream: &Arc<CudaStream>) -> Result<Self> {
+        Ok(Self {
+            k4d_256: upload_bytes(stream, ABSVQ_4D256_CB)?,
+            k8d_256: upload_bytes(stream, ABSVQ_256_CB)?,
+            k8d_16: upload_bytes(stream, ABSVQ_8D16_CB)?,
+            k8d_4096: upload_bytes(stream, ABSVQ_4096_CB)?,
+        })
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        self.k4d_256.len() + self.k8d_256.len() + self.k8d_16.len() + self.k8d_4096.len()
+    }
+}
+
 pub(crate) struct MoeFfnWeights {
     pub shortcut_read: [f32; 4],
     pub shortcut_norm_w: CudaSlice<u8>,
@@ -104,6 +132,11 @@ pub(crate) struct MoeFfnWeights {
     pub up_proj: WeightMatrix,
     pub shared_w1: WeightMatrix,
     pub shared_w2: WeightMatrix,
+    pub w1_fmt: MoeMatrixFormat,
+    pub w2_fmt: MoeMatrixFormat,
+    pub group_shift: u32,
+    pub w1_global_scale: f32,
+    pub w2_global_scale: f32,
     pub w1_q: CudaSlice<u8>,
     pub w1_s: CudaSlice<u8>,
     pub w2_q: CudaSlice<u8>,
@@ -147,15 +180,15 @@ pub(crate) struct Mistral5MtpWeights {
     pub dense: Option<DenseFfnWeights>,
 }
 
-/// Complete Mistral 5 (`NemoChonk`) weights resident in CUDA VRAM.
+/// Complete Mistral 5 (`NemoChonk`) weights resident in CUDA VRAM (with optional host-pinned embeddings).
 pub struct Mistral5CudaWeights {
-    pub(crate) embed_tokens: CudaSlice<u8>,
+    pub(crate) embed_tokens: EmbedStorage,
     pub(crate) final_read_logit: [f32; 4],
     pub(crate) final_norm_w: CudaSlice<u8>,
     pub(crate) lm_head: WeightMatrix,
     pub(crate) blocks: Vec<BlockWeights>,
     pub(crate) mtp: Option<Box<Mistral5MtpWeights>>,
-    pub(crate) absvq_cb: Option<CudaSlice<u8>>,
+    pub(crate) absvq_cbs: AbsVqCodebooks,
     pub(crate) moe_precision: Mistral5MoePrecision,
     pub(crate) total_bytes: usize,
     pub(crate) precision: Mistral5DensePrecision,
@@ -212,6 +245,14 @@ impl Mistral5CudaWeights {
         moe_precision: Mistral5MoePrecision,
     ) -> Result<Self> {
         let t0 = Instant::now();
+        let quant_manifest = SiphonQuantManifest::load_optional(model_dir.as_ref())?;
+        let precision = if let Some(m) = quant_manifest.as_ref()
+            && m.dense_precision == "int8"
+        {
+            Mistral5DensePrecision::Int8
+        } else {
+            precision
+        };
         let ckpt = Checkpoint::open(model_dir.as_ref())?;
         let specs = cfg.block_specs()?;
         let sublayer_blocks = cfg.sublayer_blocks()?;
@@ -235,12 +276,28 @@ impl Mistral5CudaWeights {
             wm
         };
 
-        let embed_tokens = track(load_bf16_buf(
-            stream,
-            &ckpt,
-            &by_canon,
-            "embed_tokens.weight",
-        )?);
+        let total_vram = stream.context().mem_get_info().map_or(0, |(_, tot)| tot);
+        let use_host_embed = match std::env::var("SIPHON_HOST_EMBED").as_deref() {
+            Ok("1" | "true" | "yes") => true,
+            Ok("0" | "false" | "no") => false,
+            _ => total_vram > 0 && total_vram <= 36 * 1024 * 1024 * 1024,
+        };
+        let embed_tokens = if use_host_embed {
+            let entry = lookup_tensor(&ckpt, &by_canon, "embed_tokens.weight")?;
+            ensure!(
+                entry.dtype == Dtype::BF16,
+                "expected BF16 for `embed_tokens.weight`, got {:?}",
+                entry.dtype
+            );
+            EmbedStorage::Host(ckpt.bytes(entry).to_vec())
+        } else {
+            EmbedStorage::Gpu(track(load_bf16_buf(
+                stream,
+                &ckpt,
+                &by_canon,
+                "embed_tokens.weight",
+            )?))
+        };
         let final_read_logit = load_logit4(&ckpt, &by_canon, "wide_residual_readout.read_logit")?;
         let final_norm_w = track(load_bf16_buf(stream, &ckpt, &by_canon, "norm.weight")?);
         let lm_head = track_wm(load_weight_matrix(
@@ -549,13 +606,16 @@ impl Mistral5CudaWeights {
                         &format!("blocks.{b}.mlp.shared_experts.w2.weight"),
                         precision,
                     )?);
-                    let (w1_q, w1_s, w2_q, w2_s) = load_stacked_experts_prefixed(
+                    let loaded = load_stacked_experts_prefixed(
                         stream,
                         &ckpt,
                         &by_canon,
                         &format!("blocks.{b}.mlp.experts"),
                         mc,
+                        Some(b),
                         moe_precision,
+                        quant_manifest.as_ref().and_then(|m| m.block_spec(Some(b))),
+                        quant_manifest.as_ref().map(|m| m.moe_group_shift),
                     )?;
                     FfnWeights::Moe {
                         conn,
@@ -570,10 +630,15 @@ impl Mistral5CudaWeights {
                             up_proj,
                             shared_w1,
                             shared_w2,
-                            w1_q: track(w1_q),
-                            w1_s: track(w1_s),
-                            w2_q: track(w2_q),
-                            w2_s: track(w2_s),
+                            w1_fmt: loaded.w1_fmt,
+                            w2_fmt: loaded.w2_fmt,
+                            group_shift: loaded.group_shift,
+                            w1_global_scale: loaded.w1_global_scale,
+                            w2_global_scale: loaded.w2_global_scale,
+                            w1_q: track(loaded.w1_q),
+                            w1_s: track(loaded.w1_s),
+                            w2_q: track(loaded.w2_q),
+                            w2_s: track(loaded.w2_s),
                         }),
                     }
                 }
@@ -600,6 +665,8 @@ impl Mistral5CudaWeights {
                 mtp_cfg,
                 precision,
                 moe_precision,
+                quant_manifest.as_ref().and_then(|m| m.block_spec(None)),
+                quant_manifest.as_ref().map(|m| m.moe_group_shift),
             )?;
             total_bytes.set(total_bytes.get() + mtp_bytes);
             Some(Box::new(mtp_w))
@@ -607,11 +674,8 @@ impl Mistral5CudaWeights {
             None
         };
 
-        let absvq_cb = match moe_precision {
-            Mistral5MoePrecision::Mxfp4 => None,
-            Mistral5MoePrecision::AbsVq256 => Some(track(upload_bytes(stream, ABSVQ_256_CB)?)),
-            Mistral5MoePrecision::AbsVq4096 => Some(track(upload_bytes(stream, ABSVQ_4096_CB)?)),
-        };
+        let absvq_cbs = AbsVqCodebooks::upload(stream)?;
+        total_bytes.set(total_bytes.get() + absvq_cbs.byte_len());
 
         stream.synchronize()?;
         drop(ckpt);
@@ -622,8 +686,15 @@ impl Mistral5CudaWeights {
         let mtp_tag = mtp
             .as_ref()
             .map_or_else(|| "off".to_owned(), |m| format!("depth={}", m.depth));
+        let recipe_tag = quant_manifest
+            .as_ref()
+            .map_or_else(|| format!("{moe_precision:?}"), |m| m.recipe.clone());
+        let embed_tag = match &embed_tokens {
+            EmbedStorage::Gpu(_) => "vram",
+            EmbedStorage::Host(_) => "host",
+        };
         eprintln!(
-            "[mistral5-cuda] loaded {} blocks ({gib:.2} GiB VRAM, dense={precision:?}, moe={moe_precision:?}, mtp={mtp_tag}) in {:.2}s",
+            "[mistral5-cuda] loaded {} blocks ({gib:.2} GiB VRAM, embed={embed_tag}, dense={precision:?}, moe={recipe_tag}, mtp={mtp_tag}) in {:.2}s",
             blocks.len(),
             t0.elapsed().as_secs_f64()
         );
@@ -635,7 +706,7 @@ impl Mistral5CudaWeights {
             lm_head,
             blocks,
             mtp,
-            absvq_cb,
+            absvq_cbs,
             moe_precision,
             total_bytes,
             precision,
@@ -645,6 +716,7 @@ impl Mistral5CudaWeights {
 
 #[expect(
     clippy::too_many_lines,
+    clippy::too_many_arguments,
     reason = "loads all MTP layer weights in one sequential pass over the checkpoint"
 )]
 fn load_mtp_weights(
@@ -655,6 +727,8 @@ fn load_mtp_weights(
     mtp_cfg: &Mistral5MtpConfig,
     precision: Mistral5DensePrecision,
     moe_precision: Mistral5MoePrecision,
+    manifest_spec: Option<&BlockMoeQuantSpec>,
+    manifest_group_shift: Option<u32>,
 ) -> Result<(Mistral5MtpWeights, usize)> {
     let bytes = std::cell::Cell::new(0usize);
     let track = |buf: CudaSlice<u8>| -> CudaSlice<u8> {
@@ -840,13 +914,16 @@ fn load_mtp_weights(
             "mtp_layers.0.shared_experts.w2.weight",
             precision,
         )?);
-        let (w1_q, w1_s, w2_q, w2_s) = load_stacked_experts_prefixed(
+        let loaded = load_stacked_experts_prefixed(
             stream,
             ckpt,
             by_canon,
             "mtp_layers.0.experts",
             mc,
+            None,
             moe_precision,
+            manifest_spec,
+            manifest_group_shift,
         )?;
         (
             Some(Box::new(MoeFfnWeights {
@@ -859,10 +936,15 @@ fn load_mtp_weights(
                 up_proj,
                 shared_w1,
                 shared_w2,
-                w1_q: track(w1_q),
-                w1_s: track(w1_s),
-                w2_q: track(w2_q),
-                w2_s: track(w2_s),
+                w1_fmt: loaded.w1_fmt,
+                w2_fmt: loaded.w2_fmt,
+                group_shift: loaded.group_shift,
+                w1_global_scale: loaded.w1_global_scale,
+                w2_global_scale: loaded.w2_global_scale,
+                w1_q: track(loaded.w1_q),
+                w1_s: track(loaded.w1_s),
+                w2_q: track(loaded.w2_q),
+                w2_s: track(loaded.w2_s),
             })),
             None,
         )
@@ -1095,6 +1177,14 @@ pub(crate) fn quantize_bf16_slices_to_mxfp8(
     Ok(WeightMatrix::Mxfp8 { q: q_dev, s: s_dev })
 }
 
+fn int8_scale_canon(weight_canon: &str) -> String {
+    if let Some(stem) = weight_canon.strip_suffix(".weight") {
+        format!("{stem}.int8_scale")
+    } else {
+        format!("{weight_canon}.int8_scale")
+    }
+}
+
 fn load_weight_matrix(
     stream: &Arc<CudaStream>,
     ckpt: &Checkpoint,
@@ -1102,12 +1192,22 @@ fn load_weight_matrix(
     canon: &str,
     precision: Mistral5DensePrecision,
 ) -> Result<WeightMatrix> {
+    let entry = lookup_tensor(ckpt, by_canon, canon)?;
+    if entry.dtype == Dtype::I8 {
+        let s_canon = int8_scale_canon(canon);
+        let s_entry = lookup_tensor(ckpt, by_canon, &s_canon)?;
+        let s_vals = decode_vec_f32(ckpt, s_entry, &s_canon)?;
+        let s_bytes: Vec<u8> = s_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        return Ok(WeightMatrix::Int8 {
+            q: upload_bytes(stream, ckpt.bytes(entry))?,
+            s: upload_bytes(stream, &s_bytes)?,
+        });
+    }
     match precision {
         Mistral5DensePrecision::Bf16 => Ok(WeightMatrix::Bf16(load_bf16_buf(
             stream, ckpt, by_canon, canon,
         )?)),
         Mistral5DensePrecision::Mxfp8 => {
-            let entry = lookup_tensor(ckpt, by_canon, canon)?;
             ensure!(
                 entry.dtype == Dtype::BF16 && entry.shape.len() == 2,
                 "expected 2D BF16 for `{canon}`, got {:?} {:?}",
@@ -1117,7 +1217,6 @@ fn load_weight_matrix(
             quantize_bf16_slices_to_mxfp8(stream, &[(ckpt.bytes(entry), entry.shape[1])])
         }
         Mistral5DensePrecision::Int8 => {
-            let entry = lookup_tensor(ckpt, by_canon, canon)?;
             ensure!(
                 entry.dtype == Dtype::BF16 && entry.shape.len() == 2,
                 "expected 2D BF16 for `{canon}`, got {:?} {:?}",
@@ -1144,6 +1243,29 @@ fn load_concat_weight_matrix(
     canons: &[&str],
     precision: Mistral5DensePrecision,
 ) -> Result<WeightMatrix> {
+    let first = lookup_tensor(ckpt, by_canon, canons[0])?;
+    if first.dtype == Dtype::I8 {
+        let mut q_all = Vec::new();
+        let mut s_all = Vec::new();
+        for &c in canons {
+            let e = lookup_tensor(ckpt, by_canon, c)?;
+            ensure!(
+                e.dtype == Dtype::I8 && e.shape.len() == 2,
+                "expected 2D I8 for `{c}`, got {:?} {:?}",
+                e.dtype,
+                e.shape
+            );
+            let s_canon = int8_scale_canon(c);
+            let se = lookup_tensor(ckpt, by_canon, &s_canon)?;
+            q_all.extend_from_slice(ckpt.bytes(e));
+            s_all.extend(decode_vec_f32(ckpt, se, &s_canon)?);
+        }
+        let s_bytes: Vec<u8> = s_all.iter().flat_map(|v| v.to_le_bytes()).collect();
+        return Ok(WeightMatrix::Int8 {
+            q: upload_bytes(stream, &q_all)?,
+            s: upload_bytes(stream, &s_bytes)?,
+        });
+    }
     match precision {
         Mistral5DensePrecision::Bf16 => Ok(WeightMatrix::Bf16(load_concat_bf16_buf(
             stream, ckpt, by_canon, canons,
@@ -1251,11 +1373,36 @@ fn load_logit4(
     Ok(out)
 }
 
-type StackedExpertSlabs = (CudaSlice<u8>, CudaSlice<u8>, CudaSlice<u8>, CudaSlice<u8>);
+struct LoadedExpertSlabs {
+    w1_fmt: MoeMatrixFormat,
+    w2_fmt: MoeMatrixFormat,
+    group_shift: u32,
+    w1_global_scale: f32,
+    w2_global_scale: f32,
+    w1_q: CudaSlice<u8>,
+    w1_s: CudaSlice<u8>,
+    w2_q: CudaSlice<u8>,
+    w2_s: CudaSlice<u8>,
+}
+
+fn read_optional_f32_scalar(
+    ckpt: &Checkpoint,
+    by_canon: &HashMap<String, String>,
+    canon: &str,
+) -> Result<Option<f32>> {
+    if !by_canon.contains_key(canon) {
+        return Ok(None);
+    }
+    let e = lookup_tensor(ckpt, by_canon, canon)?;
+    let v = decode_vec_f32(ckpt, e, canon)?;
+    Ok(v.first().copied())
+}
 
 #[expect(
     clippy::similar_names,
-    reason = "w1/w2 quantized payload and scale slabs follow checkpoint tensor names"
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "supports pre-packed contiguous slabs, standard per-expert NVFP4, and native MXFP4 with on-the-fly quantization"
 )]
 fn load_stacked_experts_prefixed(
     stream: &Arc<CudaStream>,
@@ -1263,12 +1410,116 @@ fn load_stacked_experts_prefixed(
     by_canon: &HashMap<String, String>,
     prefix: &str,
     mc: &Mistral5MoeConfig,
+    block_idx: Option<usize>,
     moe_precision: Mistral5MoePrecision,
-) -> Result<StackedExpertSlabs> {
+    manifest_spec: Option<&BlockMoeQuantSpec>,
+    manifest_group_shift: Option<u32>,
+) -> Result<LoadedExpertSlabs> {
+    let (w1_fmt, w2_fmt, group_shift, mut w1_gs, mut w2_gs) = if let Some(spec) = manifest_spec {
+        (
+            spec.w1,
+            spec.w2,
+            spec.group_shift
+                .or(manifest_group_shift)
+                .unwrap_or_else(|| moe_precision.group_shift()),
+            spec.w1_global_scale,
+            spec.w2_global_scale,
+        )
+    } else {
+        let (f1, f2, gs) = moe_precision.block_formats(block_idx);
+        (f1, f2, gs, 1.0f32, 1.0f32)
+    };
+
+    // Fast Path A: pre-packed contiguous per-layer slabs (`{prefix}.w{1,2}.weight` + `.scale`|`.weight_scale`).
+    let slab_w1_key = format!("{prefix}.w1.weight");
+    if by_canon.contains_key(&slab_w1_key) {
+        let e_w1q = lookup_tensor(ckpt, by_canon, &slab_w1_key)?;
+        let e_w1s = if by_canon.contains_key(&format!("{prefix}.w1.scale")) {
+            lookup_tensor(ckpt, by_canon, &format!("{prefix}.w1.scale"))?
+        } else {
+            lookup_tensor(ckpt, by_canon, &format!("{prefix}.w1.weight_scale"))?
+        };
+        let e_w2q = lookup_tensor(ckpt, by_canon, &format!("{prefix}.w2.weight"))?;
+        let e_w2s = if by_canon.contains_key(&format!("{prefix}.w2.scale")) {
+            lookup_tensor(ckpt, by_canon, &format!("{prefix}.w2.scale"))?
+        } else {
+            lookup_tensor(ckpt, by_canon, &format!("{prefix}.w2.weight_scale"))?
+        };
+        if let Some(s) =
+            read_optional_f32_scalar(ckpt, by_canon, &format!("{prefix}.w1.weight_scale_2"))?
+        {
+            w1_gs = s;
+        }
+        if let Some(s) =
+            read_optional_f32_scalar(ckpt, by_canon, &format!("{prefix}.w2.weight_scale_2"))?
+        {
+            w2_gs = s;
+        }
+        return Ok(LoadedExpertSlabs {
+            w1_fmt,
+            w2_fmt,
+            group_shift,
+            w1_global_scale: w1_gs,
+            w2_global_scale: w2_gs,
+            w1_q: upload_bytes(stream, ckpt.bytes(e_w1q))?,
+            w1_s: upload_bytes(stream, ckpt.bytes(e_w1s))?,
+            w2_q: upload_bytes(stream, ckpt.bytes(e_w2q))?,
+            w2_s: upload_bytes(stream, ckpt.bytes(e_w2s))?,
+        });
+    }
+
     let n_exp = mc.num_experts;
     let w1_q_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 2);
-    let w1_s_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 32);
     let w2_q_row = mc.expert_latent_dim * (mc.expert_hidden_dim / 2);
+
+    // Fast Path B: standard per-expert NVFP4 (`F8_E4M3` block-16 `weight_scale` + `F32` `weight_scale_2`).
+    let e0_w1s = lookup_tensor(ckpt, by_canon, &format!("{prefix}.0.w1.weight_scale"))?;
+    if e0_w1s.dtype == Dtype::F8_E4M3 {
+        let w1_s_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 16);
+        let w2_s_row = mc.expert_latent_dim * (mc.expert_hidden_dim / 16);
+        let mut d_w1_q = vec![0u8; n_exp * w1_q_row];
+        let mut d_w1_s = vec![0u8; n_exp * w1_s_row];
+        let mut d_w2_q = vec![0u8; n_exp * w2_q_row];
+        let mut d_w2_s = vec![0u8; n_exp * w2_s_row];
+        for e in 0..n_exp {
+            let e_w1q = lookup_tensor(ckpt, by_canon, &format!("{prefix}.{e}.w1.weight"))?;
+            let e_w1s = lookup_tensor(ckpt, by_canon, &format!("{prefix}.{e}.w1.weight_scale"))?;
+            let e_w2q = lookup_tensor(ckpt, by_canon, &format!("{prefix}.{e}.w2.weight"))?;
+            let e_w2s = lookup_tensor(ckpt, by_canon, &format!("{prefix}.{e}.w2.weight_scale"))?;
+            d_w1_q[e * w1_q_row..(e + 1) * w1_q_row].copy_from_slice(ckpt.bytes(e_w1q));
+            d_w1_s[e * w1_s_row..(e + 1) * w1_s_row].copy_from_slice(ckpt.bytes(e_w1s));
+            d_w2_q[e * w2_q_row..(e + 1) * w2_q_row].copy_from_slice(ckpt.bytes(e_w2q));
+            d_w2_s[e * w2_s_row..(e + 1) * w2_s_row].copy_from_slice(ckpt.bytes(e_w2s));
+        }
+        if let Some(s) =
+            read_optional_f32_scalar(ckpt, by_canon, &format!("{prefix}.0.w1.weight_scale_2"))?.or(
+                read_optional_f32_scalar(ckpt, by_canon, &format!("{prefix}.w1.weight_scale_2"))?,
+            )
+        {
+            w1_gs = s;
+        }
+        if let Some(s) =
+            read_optional_f32_scalar(ckpt, by_canon, &format!("{prefix}.0.w2.weight_scale_2"))?.or(
+                read_optional_f32_scalar(ckpt, by_canon, &format!("{prefix}.w2.weight_scale_2"))?,
+            )
+        {
+            w2_gs = s;
+        }
+        return Ok(LoadedExpertSlabs {
+            w1_fmt: MoeMatrixFormat::Nvfp4,
+            w2_fmt: MoeMatrixFormat::Nvfp4,
+            group_shift: 4,
+            w1_global_scale: w1_gs,
+            w2_global_scale: w2_gs,
+            w1_q: upload_bytes(stream, &d_w1_q)?,
+            w1_s: upload_bytes(stream, &d_w1_s)?,
+            w2_q: upload_bytes(stream, &d_w2_q)?,
+            w2_s: upload_bytes(stream, &d_w2_s)?,
+        });
+    }
+
+    // Path C: native per-expert OCP MXFP4 (`U8` block-32 scales).
+    let w1_s_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 32);
     let w2_s_row = mc.expert_latent_dim * (mc.expert_hidden_dim / 32);
 
     let mut d_w1_q = vec![0u8; n_exp * w1_q_row];
@@ -1304,57 +1555,45 @@ fn load_stacked_experts_prefixed(
         d_w2_s[e * w2_s_row..(e + 1) * w2_s_row].copy_from_slice(ckpt.bytes(e_w2s));
     }
 
-    let gshift = moe_precision.group_shift();
-    match moe_precision {
-        Mistral5MoePrecision::Mxfp4 => Ok((
-            upload_bytes(stream, &d_w1_q)?,
-            upload_bytes(stream, &d_w1_s)?,
-            upload_bytes(stream, &d_w2_q)?,
-            upload_bytes(stream, &d_w2_s)?,
-        )),
-        Mistral5MoePrecision::AbsVq256 => {
-            let (q1, s1) = quantize_mxfp4_slab_to_absvq256(
-                &d_w1_q,
-                &d_w1_s,
-                n_exp * mc.expert_hidden_dim,
-                mc.expert_latent_dim,
-                gshift,
-            );
-            let (q2, s2) = quantize_mxfp4_slab_to_absvq256(
-                &d_w2_q,
-                &d_w2_s,
-                n_exp * mc.expert_latent_dim,
-                mc.expert_hidden_dim,
-                gshift,
-            );
-            Ok((
-                upload_bytes(stream, &q1)?,
-                upload_bytes(stream, &s1)?,
-                upload_bytes(stream, &q2)?,
-                upload_bytes(stream, &s2)?,
-            ))
-        }
-        Mistral5MoePrecision::AbsVq4096 => {
-            let (q1, s1) = quantize_mxfp4_slab_to_absvq4096(
-                &d_w1_q,
-                &d_w1_s,
-                n_exp * mc.expert_hidden_dim,
-                mc.expert_latent_dim,
-                gshift,
-            );
-            let (q2, s2) = quantize_mxfp4_slab_to_absvq4096(
-                &d_w2_q,
-                &d_w2_s,
-                n_exp * mc.expert_latent_dim,
-                mc.expert_hidden_dim,
-                gshift,
-            );
-            Ok((
-                upload_bytes(stream, &q1)?,
-                upload_bytes(stream, &s1)?,
-                upload_bytes(stream, &q2)?,
-                upload_bytes(stream, &s2)?,
-            ))
-        }
+    if w1_fmt == MoeMatrixFormat::Mxfp4 && w2_fmt == MoeMatrixFormat::Mxfp4 {
+        return Ok(LoadedExpertSlabs {
+            w1_fmt,
+            w2_fmt,
+            group_shift,
+            w1_global_scale: 1.0,
+            w2_global_scale: 1.0,
+            w1_q: upload_bytes(stream, &d_w1_q)?,
+            w1_s: upload_bytes(stream, &d_w1_s)?,
+            w2_q: upload_bytes(stream, &d_w2_q)?,
+            w2_s: upload_bytes(stream, &d_w2_s)?,
+        });
     }
+
+    let (q1, s1, gs1) = quantize_mxfp4_slab(
+        &d_w1_q,
+        &d_w1_s,
+        n_exp * mc.expert_hidden_dim,
+        mc.expert_latent_dim,
+        w1_fmt,
+        group_shift,
+    );
+    let (q2, s2, gs2) = quantize_mxfp4_slab(
+        &d_w2_q,
+        &d_w2_s,
+        n_exp * mc.expert_latent_dim,
+        mc.expert_hidden_dim,
+        w2_fmt,
+        group_shift,
+    );
+    Ok(LoadedExpertSlabs {
+        w1_fmt,
+        w2_fmt,
+        group_shift,
+        w1_global_scale: gs1,
+        w2_global_scale: gs2,
+        w1_q: upload_bytes(stream, &q1)?,
+        w1_s: upload_bytes(stream, &s1)?,
+        w2_q: upload_bytes(stream, &q2)?,
+        w2_s: upload_bytes(stream, &s2)?,
+    })
 }

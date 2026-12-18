@@ -9,7 +9,7 @@ use crate::gpu::{Cubins, KernelArgs};
 
 use super::weights::WeightMatrix;
 
-/// Loaded CUDA functions for all 34 Mistral 5 (`NemoChonk`) kernels from Laminar's `"mistral5"` module.
+/// Loaded CUDA functions for all 40 Mistral 5 (`NemoChonk`) kernels from Laminar's `"mistral5"` module.
 pub(crate) struct Mistral5Kernels {
     _module: Arc<CudaModule>,
     pub embed_wide_init: CudaFunction,
@@ -39,8 +39,14 @@ pub(crate) struct Mistral5Kernels {
     pub moe_sigmoid_bias_topk: CudaFunction,
     pub moe_mxfp4_w1_act: CudaFunction,
     pub moe_mxfp4_w2_combine: CudaFunction,
+    pub moe_nvfp4_w1_act: CudaFunction,
+    pub moe_nvfp4_w2_combine: CudaFunction,
+    pub moe_absvq4d256_w1_act: CudaFunction,
+    pub moe_absvq4d256_w2_combine: CudaFunction,
     pub moe_absvq256_w1_act: CudaFunction,
     pub moe_absvq256_w2_combine: CudaFunction,
+    pub moe_absvq8d16_w1_act: CudaFunction,
+    pub moe_absvq8d16_w2_combine: CudaFunction,
     pub moe_absvq4096_w1_act: CudaFunction,
     pub moe_absvq4096_w2_combine: CudaFunction,
     pub copy_f32: CudaFunction,
@@ -80,8 +86,14 @@ impl Mistral5Kernels {
             moe_sigmoid_bias_topk: f("ml5_moe_sigmoid_bias_topk")?,
             moe_mxfp4_w1_act: f("ml5_moe_mxfp4_w1_act")?,
             moe_mxfp4_w2_combine: f("ml5_moe_mxfp4_w2_combine")?,
+            moe_nvfp4_w1_act: f("ml5_moe_nvfp4_w1_act")?,
+            moe_nvfp4_w2_combine: f("ml5_moe_nvfp4_w2_combine")?,
+            moe_absvq4d256_w1_act: f("ml5_moe_absvq4d256_w1_act")?,
+            moe_absvq4d256_w2_combine: f("ml5_moe_absvq4d256_w2_combine")?,
             moe_absvq256_w1_act: f("ml5_moe_absvq256_w1_act")?,
             moe_absvq256_w2_combine: f("ml5_moe_absvq256_w2_combine")?,
+            moe_absvq8d16_w1_act: f("ml5_moe_absvq8d16_w1_act")?,
+            moe_absvq8d16_w2_combine: f("ml5_moe_absvq8d16_w2_combine")?,
             moe_absvq4096_w1_act: f("ml5_moe_absvq4096_w1_act")?,
             moe_absvq4096_w2_combine: f("ml5_moe_absvq4096_w2_combine")?,
             copy_f32: f("ml5_copy_f32")?,

@@ -299,9 +299,9 @@ struct FormatOptions {
     #[arg(long, value_name = "FORMAT", default_value = "fp8",
           value_parser = ["auto", "fp8", "fp8-host", "nvfp4-host", "bf16", "nvfp4", "nvfp4-all", "nvfp4-g32", "nvfp4-g32-all", "mixed"])]
     kv: String,
-    /// Set the Mistral 5 routed MoE expert format (`mxfp4`, `absvq256`, or `absvq4096`).
+    /// Set the Mistral 5 routed MoE expert format (`mxfp4`, `nvfp4`, `absvq4d256`, `absvq256`, `absvq8d16`, `absvq4096`, `5090-maxq`, `5090-1m`, or `24g`).
     #[arg(long, value_name = "FORMAT", default_value = "mxfp4",
-          value_parser = ["mxfp4", "absvq256", "absvq4096"])]
+          value_parser = ["mxfp4", "nvfp4", "absvq4d256", "absvq256", "absvq8d16", "absvq4096", "5090-maxq", "5090-1m", "24g"])]
     experts: String,
     /// Qwen 4 PLE n-gram table residency (auto, pinned, or mmap; auto uses zero-pinning SSD mmap below 48 GiB free RAM).
     #[arg(long, value_name = "MODE", default_value = "auto",

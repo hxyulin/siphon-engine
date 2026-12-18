@@ -15,9 +15,9 @@ use siphon::{
 };
 
 use crate::absvq::{
-    ABSVQ_256_CB, ABSVQ_4096_CB, Mistral5KvPrecision, Mistral5MoePrecision,
-    quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab_to_absvq256,
-    quantize_mxfp4_slab_to_absvq4096,
+    ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB, BlockMoeQuantSpec,
+    Mistral5KvPrecision, Mistral5MoePrecision, MoeMatrixFormat, SiphonQuantManifest,
+    quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab,
 };
 
 use super::device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
@@ -247,6 +247,28 @@ struct MoeAbsVqW2Params {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct MoeNvfp4W1Params {
+    num_tokens: u32,
+    topk: u32,
+    latent_dim: u32,
+    hidden_dim: u32,
+    global_scale: f32,
+    clamp_scale: f32,
+    inv_clamp_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeNvfp4W2Params {
+    num_tokens: u32,
+    topk: u32,
+    latent_dim: u32,
+    hidden_dim: u32,
+    global_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct CopyF32Params {
     num_elements: u32,
     src_offset: u32,
@@ -300,8 +322,14 @@ struct Mistral5Pipelines {
     moe_sigmoid_bias_topk: MetalPipeline,
     moe_mxfp4_w1_act: MetalPipeline,
     moe_mxfp4_w2_combine: MetalPipeline,
+    moe_nvfp4_w1_act: MetalPipeline,
+    moe_nvfp4_w2_combine: MetalPipeline,
+    moe_absvq4d256_w1_act: MetalPipeline,
+    moe_absvq4d256_w2_combine: MetalPipeline,
     moe_absvq256_w1_act: MetalPipeline,
     moe_absvq256_w2_combine: MetalPipeline,
+    moe_absvq8d16_w1_act: MetalPipeline,
+    moe_absvq8d16_w2_combine: MetalPipeline,
     moe_absvq4096_w1_act: MetalPipeline,
     moe_absvq4096_w2_combine: MetalPipeline,
     copy_f32: MetalPipeline,
@@ -341,8 +369,15 @@ impl Mistral5Pipelines {
             moe_sigmoid_bias_topk: dev.create_pipeline(&lib, "ml5_moe_sigmoid_bias_topk")?,
             moe_mxfp4_w1_act: dev.create_pipeline(&lib, "ml5_moe_mxfp4_w1_act")?,
             moe_mxfp4_w2_combine: dev.create_pipeline(&lib, "ml5_moe_mxfp4_w2_combine")?,
+            moe_nvfp4_w1_act: dev.create_pipeline(&lib, "ml5_moe_nvfp4_w1_act")?,
+            moe_nvfp4_w2_combine: dev.create_pipeline(&lib, "ml5_moe_nvfp4_w2_combine")?,
+            moe_absvq4d256_w1_act: dev.create_pipeline(&lib, "ml5_moe_absvq4d256_w1_act")?,
+            moe_absvq4d256_w2_combine: dev
+                .create_pipeline(&lib, "ml5_moe_absvq4d256_w2_combine")?,
             moe_absvq256_w1_act: dev.create_pipeline(&lib, "ml5_moe_absvq256_w1_act")?,
             moe_absvq256_w2_combine: dev.create_pipeline(&lib, "ml5_moe_absvq256_w2_combine")?,
+            moe_absvq8d16_w1_act: dev.create_pipeline(&lib, "ml5_moe_absvq8d16_w1_act")?,
+            moe_absvq8d16_w2_combine: dev.create_pipeline(&lib, "ml5_moe_absvq8d16_w2_combine")?,
             moe_absvq4096_w1_act: dev.create_pipeline(&lib, "ml5_moe_absvq4096_w1_act")?,
             moe_absvq4096_w2_combine: dev.create_pipeline(&lib, "ml5_moe_absvq4096_w2_combine")?,
             copy_f32: dev.create_pipeline(&lib, "ml5_copy_f32")?,
@@ -405,6 +440,28 @@ struct DenseFfnWeights {
     w2: WeightMatrix,
 }
 
+struct AbsVqCodebooks {
+    k4d_256: MetalBuffer,
+    k8d_256: MetalBuffer,
+    k8d_16: MetalBuffer,
+    k8d_4096: MetalBuffer,
+}
+
+impl AbsVqCodebooks {
+    fn upload(dev: &MetalDevice) -> Result<Self> {
+        Ok(Self {
+            k4d_256: dev.buffer_from_bytes(ABSVQ_4D256_CB)?,
+            k8d_256: dev.buffer_from_bytes(ABSVQ_256_CB)?,
+            k8d_16: dev.buffer_from_bytes(ABSVQ_8D16_CB)?,
+            k8d_4096: dev.buffer_from_bytes(ABSVQ_4096_CB)?,
+        })
+    }
+
+    const fn byte_len(&self) -> usize {
+        self.k4d_256.len() + self.k8d_256.len() + self.k8d_16.len() + self.k8d_4096.len()
+    }
+}
+
 struct MoeFfnWeights {
     shortcut_read: [f32; 4],
     shortcut_norm_w: MetalBuffer,
@@ -415,13 +472,14 @@ struct MoeFfnWeights {
     up_proj: WeightMatrix,
     shared_w1: WeightMatrix,
     shared_w2: WeightMatrix,
-    /// Contiguous `[num_experts, expert_hidden_dim, latent_dim / 2]` U8.
+    w1_fmt: MoeMatrixFormat,
+    w2_fmt: MoeMatrixFormat,
+    group_shift: u32,
+    w1_global_scale: f32,
+    w2_global_scale: f32,
     w1_q: MetalBuffer,
-    /// Contiguous `[num_experts, expert_hidden_dim, latent_dim / 32]` U8 E8M0.
     w1_s: MetalBuffer,
-    /// Contiguous `[num_experts, latent_dim, expert_hidden_dim / 2]` U8.
     w2_q: MetalBuffer,
-    /// Contiguous `[num_experts, latent_dim, expert_hidden_dim / 32]` U8 E8M0.
     w2_s: MetalBuffer,
 }
 
@@ -471,7 +529,7 @@ pub struct Mistral5MetalWeights {
     lm_head: WeightMatrix,
     blocks: Vec<BlockWeights>,
     mtp: Option<Box<Mistral5MtpWeights>>,
-    absvq_cb: Option<MetalBuffer>,
+    absvq_cbs: AbsVqCodebooks,
     moe_precision: Mistral5MoePrecision,
     total_bytes: usize,
     precision: Mistral5DensePrecision,
@@ -515,6 +573,15 @@ impl Mistral5MetalWeights {
         moe_precision: Mistral5MoePrecision,
     ) -> Result<Self> {
         let t0 = Instant::now();
+        let quant_manifest = SiphonQuantManifest::load_optional(model_dir.as_ref())?;
+        let effective_precision = if let Some(m) = quant_manifest.as_ref()
+            && m.dense_precision == "int8"
+        {
+            Mistral5DensePrecision::Int8
+        } else {
+            precision
+        };
+        let precision = effective_precision;
         let ckpt = Checkpoint::open(model_dir.as_ref())?;
         let specs = cfg.block_specs()?;
         let sublayer_blocks = cfg.sublayer_blocks()?;
@@ -848,13 +915,21 @@ impl Mistral5MetalWeights {
                         precision,
                     )?);
 
-                    // Stack all 512 routed experts (native MXFP4 or AbsVQ-8D quantized).
-                    let (w1_q, w1_s, w2_q, w2_s) =
-                        load_stacked_experts(dev, &ckpt, &by_canon, b, mc, moe_precision)?;
-                    let w1_q = track(w1_q);
-                    let w1_s = track(w1_s);
-                    let w2_q = track(w2_q);
-                    let w2_s = track(w2_s);
+                    // Stack or directly load pre-packed routed experts (MXFP4, NVFP4, or mixed AbsVQ).
+                    let loaded = load_stacked_experts(
+                        dev,
+                        &ckpt,
+                        &by_canon,
+                        b,
+                        mc,
+                        moe_precision,
+                        quant_manifest.as_ref().and_then(|m| m.block_spec(Some(b))),
+                        quant_manifest.as_ref().map(|m| m.moe_group_shift),
+                    )?;
+                    let w1_q = track(loaded.w1_q);
+                    let w1_s = track(loaded.w1_s);
+                    let w2_q = track(loaded.w2_q);
+                    let w2_s = track(loaded.w2_s);
 
                     FfnWeights::Moe {
                         conn,
@@ -869,6 +944,11 @@ impl Mistral5MetalWeights {
                             up_proj,
                             shared_w1,
                             shared_w2,
+                            w1_fmt: loaded.w1_fmt,
+                            w2_fmt: loaded.w2_fmt,
+                            group_shift: loaded.group_shift,
+                            w1_global_scale: loaded.w1_global_scale,
+                            w2_global_scale: loaded.w2_global_scale,
                             w1_q,
                             w1_s,
                             w2_q,
@@ -899,6 +979,8 @@ impl Mistral5MetalWeights {
                 mtp_cfg,
                 precision,
                 moe_precision,
+                quant_manifest.as_ref().and_then(|m| m.block_spec(None)),
+                quant_manifest.as_ref().map(|m| m.moe_group_shift),
             )?;
             total_bytes.set(total_bytes.get() + mtp_bytes);
             Some(Box::new(mtp_w))
@@ -906,11 +988,8 @@ impl Mistral5MetalWeights {
             None
         };
 
-        let absvq_cb = match moe_precision {
-            Mistral5MoePrecision::Mxfp4 => None,
-            Mistral5MoePrecision::AbsVq256 => Some(track(dev.buffer_from_bytes(ABSVQ_256_CB)?)),
-            Mistral5MoePrecision::AbsVq4096 => Some(track(dev.buffer_from_bytes(ABSVQ_4096_CB)?)),
-        };
+        let absvq_cbs = AbsVqCodebooks::upload(dev)?;
+        total_bytes.set(total_bytes.get() + absvq_cbs.byte_len());
 
         // Explicitly drop mmap handles so OS page cache can reclaim source pages cleanly.
         drop(ckpt);
@@ -920,8 +999,11 @@ impl Mistral5MetalWeights {
         let mtp_tag = mtp
             .as_ref()
             .map_or_else(|| "off".to_owned(), |m| format!("depth={}", m.depth));
+        let recipe_tag = quant_manifest
+            .as_ref()
+            .map_or_else(|| format!("{moe_precision:?}"), |m| m.recipe.clone());
         eprintln!(
-            "[mistral5-metal] loaded {} blocks ({gib:.2} GiB, dense={precision:?}, moe={moe_precision:?}, mtp={mtp_tag}) in {:.2}s",
+            "[mistral5-metal] loaded {} blocks ({gib:.2} GiB, dense={precision:?}, moe={recipe_tag}, mtp={mtp_tag}) in {:.2}s",
             blocks.len(),
             t0.elapsed().as_secs_f64()
         );
@@ -933,7 +1015,7 @@ impl Mistral5MetalWeights {
             lm_head,
             blocks,
             mtp,
-            absvq_cb,
+            absvq_cbs,
             moe_precision,
             total_bytes,
             precision,
@@ -943,6 +1025,7 @@ impl Mistral5MetalWeights {
 
 #[expect(
     clippy::too_many_lines,
+    clippy::too_many_arguments,
     reason = "loads all MTP layer weights in one sequential pass over the checkpoint"
 )]
 fn load_mtp_weights(
@@ -953,6 +1036,8 @@ fn load_mtp_weights(
     mtp_cfg: &siphon::Mistral5MtpConfig,
     precision: Mistral5DensePrecision,
     moe_precision: Mistral5MoePrecision,
+    manifest_spec: Option<&BlockMoeQuantSpec>,
+    manifest_group_shift: Option<u32>,
 ) -> Result<(Mistral5MtpWeights, usize)> {
     let bytes = std::cell::Cell::new(0usize);
     let track = |buf: MetalBuffer| -> MetalBuffer {
@@ -1138,18 +1223,21 @@ fn load_mtp_weights(
             "mtp_layers.0.shared_experts.w2.weight",
             precision,
         )?);
-        let (w1_q, w1_s, w2_q, w2_s) = load_stacked_experts_prefixed(
+        let loaded = load_stacked_experts_prefixed(
             dev,
             ckpt,
             by_canon,
             "mtp_layers.0.experts",
             mc,
+            None,
             moe_precision,
+            manifest_spec,
+            manifest_group_shift,
         )?;
-        let w1_q = track(w1_q);
-        let w1_s = track(w1_s);
-        let w2_q = track(w2_q);
-        let w2_s = track(w2_s);
+        let w1_q = track(loaded.w1_q);
+        let w1_s = track(loaded.w1_s);
+        let w2_q = track(loaded.w2_q);
+        let w2_s = track(loaded.w2_s);
         (
             Some(Box::new(MoeFfnWeights {
                 shortcut_read: [0.0; 4],
@@ -1161,6 +1249,11 @@ fn load_mtp_weights(
                 up_proj,
                 shared_w1,
                 shared_w2,
+                w1_fmt: loaded.w1_fmt,
+                w2_fmt: loaded.w2_fmt,
+                group_shift: loaded.group_shift,
+                w1_global_scale: loaded.w1_global_scale,
+                w2_global_scale: loaded.w2_global_scale,
                 w1_q,
                 w1_s,
                 w2_q,
@@ -1399,6 +1492,14 @@ fn quantize_bf16_slices_to_mxfp8(
     Ok(WeightMatrix::Mxfp8 { q: q_buf, s: s_buf })
 }
 
+fn int8_scale_canon(weight_canon: &str) -> String {
+    if let Some(stem) = weight_canon.strip_suffix(".weight") {
+        format!("{stem}.int8_scale")
+    } else {
+        format!("{weight_canon}.int8_scale")
+    }
+}
+
 fn load_weight_matrix(
     dev: &MetalDevice,
     ckpt: &Checkpoint,
@@ -1406,12 +1507,21 @@ fn load_weight_matrix(
     canon: &str,
     precision: Mistral5DensePrecision,
 ) -> Result<WeightMatrix> {
+    let entry = lookup_tensor(ckpt, by_canon, canon)?;
+    if entry.dtype == Dtype::I8 {
+        let s_canon = int8_scale_canon(canon);
+        let s_entry = lookup_tensor(ckpt, by_canon, &s_canon)?;
+        let s_vals = decode_vec_f32(ckpt, s_entry, &s_canon)?;
+        return Ok(WeightMatrix::Int8 {
+            q: dev.buffer_from_bytes(ckpt.bytes(entry))?,
+            s: dev.buffer_from_f32(&s_vals)?,
+        });
+    }
     match precision {
         Mistral5DensePrecision::Bf16 => Ok(WeightMatrix::Bf16(load_bf16_buf(
             dev, ckpt, by_canon, canon,
         )?)),
         Mistral5DensePrecision::Mxfp8 => {
-            let entry = lookup_tensor(ckpt, by_canon, canon)?;
             ensure!(
                 entry.dtype == Dtype::BF16 && entry.shape.len() == 2,
                 "expected 2D BF16 for `{canon}`, got {:?} {:?}",
@@ -1421,7 +1531,6 @@ fn load_weight_matrix(
             quantize_bf16_slices_to_mxfp8(dev, &[(ckpt.bytes(entry), entry.shape[1])])
         }
         Mistral5DensePrecision::Int8 => {
-            let entry = lookup_tensor(ckpt, by_canon, canon)?;
             ensure!(
                 entry.dtype == Dtype::BF16 && entry.shape.len() == 2,
                 "expected 2D BF16 for `{canon}`, got {:?} {:?}",
@@ -1447,6 +1556,28 @@ fn load_concat_weight_matrix(
     canons: &[&str],
     precision: Mistral5DensePrecision,
 ) -> Result<WeightMatrix> {
+    let first = lookup_tensor(ckpt, by_canon, canons[0])?;
+    if first.dtype == Dtype::I8 {
+        let mut q_all = Vec::new();
+        let mut s_all = Vec::new();
+        for &c in canons {
+            let e = lookup_tensor(ckpt, by_canon, c)?;
+            ensure!(
+                e.dtype == Dtype::I8 && e.shape.len() == 2,
+                "expected 2D I8 for `{c}`, got {:?} {:?}",
+                e.dtype,
+                e.shape
+            );
+            let s_canon = int8_scale_canon(c);
+            let se = lookup_tensor(ckpt, by_canon, &s_canon)?;
+            q_all.extend_from_slice(ckpt.bytes(e));
+            s_all.extend(decode_vec_f32(ckpt, se, &s_canon)?);
+        }
+        return Ok(WeightMatrix::Int8 {
+            q: dev.buffer_from_bytes(&q_all)?,
+            s: dev.buffer_from_f32(&s_all)?,
+        });
+    }
     match precision {
         Mistral5DensePrecision::Bf16 => Ok(WeightMatrix::Bf16(load_concat_bf16_buf(
             dev, ckpt, by_canon, canons,
@@ -1549,6 +1680,22 @@ fn load_logit4(
     Ok(out)
 }
 
+struct LoadedExpertSlabs {
+    w1_fmt: MoeMatrixFormat,
+    w2_fmt: MoeMatrixFormat,
+    group_shift: u32,
+    w1_global_scale: f32,
+    w2_global_scale: f32,
+    w1_q: MetalBuffer,
+    w1_s: MetalBuffer,
+    w2_q: MetalBuffer,
+    w2_s: MetalBuffer,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards optional pre-packed manifest spec alongside block index"
+)]
 fn load_stacked_experts(
     dev: &MetalDevice,
     ckpt: &Checkpoint,
@@ -1556,14 +1703,41 @@ fn load_stacked_experts(
     block_idx: usize,
     mc: &siphon::Mistral5MoeConfig,
     moe_precision: Mistral5MoePrecision,
-) -> Result<(MetalBuffer, MetalBuffer, MetalBuffer, MetalBuffer)> {
+    manifest_spec: Option<&BlockMoeQuantSpec>,
+    manifest_group_shift: Option<u32>,
+) -> Result<LoadedExpertSlabs> {
     let prefix = format!("blocks.{block_idx}.mlp.experts");
-    load_stacked_experts_prefixed(dev, ckpt, by_canon, &prefix, mc, moe_precision)
+    load_stacked_experts_prefixed(
+        dev,
+        ckpt,
+        by_canon,
+        &prefix,
+        mc,
+        Some(block_idx),
+        moe_precision,
+        manifest_spec,
+        manifest_group_shift,
+    )
+}
+
+fn read_optional_f32_scalar(
+    ckpt: &Checkpoint,
+    by_canon: &HashMap<String, String>,
+    canon: &str,
+) -> Result<Option<f32>> {
+    if !by_canon.contains_key(canon) {
+        return Ok(None);
+    }
+    let e = lookup_tensor(ckpt, by_canon, canon)?;
+    let v = decode_vec_f32(ckpt, e, canon)?;
+    Ok(v.first().copied())
 }
 
 #[expect(
     clippy::similar_names,
-    reason = "w1/w2 quantized payload and scale slabs follow checkpoint tensor names"
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "supports pre-packed contiguous slabs, standard per-expert NVFP4, and native MXFP4 with on-the-fly quantization"
 )]
 fn load_stacked_experts_prefixed(
     dev: &MetalDevice,
@@ -1571,15 +1745,123 @@ fn load_stacked_experts_prefixed(
     by_canon: &HashMap<String, String>,
     prefix: &str,
     mc: &siphon::Mistral5MoeConfig,
+    block_idx: Option<usize>,
     moe_precision: Mistral5MoePrecision,
-) -> Result<(MetalBuffer, MetalBuffer, MetalBuffer, MetalBuffer)> {
+    manifest_spec: Option<&BlockMoeQuantSpec>,
+    manifest_group_shift: Option<u32>,
+) -> Result<LoadedExpertSlabs> {
+    let (w1_fmt, w2_fmt, group_shift, mut w1_gs, mut w2_gs) = if let Some(spec) = manifest_spec {
+        (
+            spec.w1,
+            spec.w2,
+            spec.group_shift
+                .or(manifest_group_shift)
+                .unwrap_or_else(|| moe_precision.group_shift()),
+            spec.w1_global_scale,
+            spec.w2_global_scale,
+        )
+    } else {
+        let (f1, f2, gs) = moe_precision.block_formats(block_idx);
+        (f1, f2, gs, 1.0f32, 1.0f32)
+    };
+
+    // Fast Path A: pre-packed contiguous per-layer slabs (`{prefix}.w{1,2}.weight` + `.scale`|`.weight_scale`).
+    let slab_w1_key = format!("{prefix}.w1.weight");
+    if by_canon.contains_key(&slab_w1_key) {
+        let e_w1q = lookup_tensor(ckpt, by_canon, &slab_w1_key)?;
+        let e_w1s = if by_canon.contains_key(&format!("{prefix}.w1.scale")) {
+            lookup_tensor(ckpt, by_canon, &format!("{prefix}.w1.scale"))?
+        } else {
+            lookup_tensor(ckpt, by_canon, &format!("{prefix}.w1.weight_scale"))?
+        };
+        let e_w2q = lookup_tensor(ckpt, by_canon, &format!("{prefix}.w2.weight"))?;
+        let e_w2s = if by_canon.contains_key(&format!("{prefix}.w2.scale")) {
+            lookup_tensor(ckpt, by_canon, &format!("{prefix}.w2.scale"))?
+        } else {
+            lookup_tensor(ckpt, by_canon, &format!("{prefix}.w2.weight_scale"))?
+        };
+        if let Some(s) =
+            read_optional_f32_scalar(ckpt, by_canon, &format!("{prefix}.w1.weight_scale_2"))?
+        {
+            w1_gs = s;
+        }
+        if let Some(s) =
+            read_optional_f32_scalar(ckpt, by_canon, &format!("{prefix}.w2.weight_scale_2"))?
+        {
+            w2_gs = s;
+        }
+        return Ok(LoadedExpertSlabs {
+            w1_fmt,
+            w2_fmt,
+            group_shift,
+            w1_global_scale: w1_gs,
+            w2_global_scale: w2_gs,
+            w1_q: dev.buffer_from_bytes(ckpt.bytes(e_w1q))?,
+            w1_s: dev.buffer_from_bytes(ckpt.bytes(e_w1s))?,
+            w2_q: dev.buffer_from_bytes(ckpt.bytes(e_w2q))?,
+            w2_s: dev.buffer_from_bytes(ckpt.bytes(e_w2s))?,
+        });
+    }
+
     let n_exp = mc.num_experts;
     let w1_q_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 2);
-    let w1_s_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 32);
     let w2_q_row = mc.expert_latent_dim * (mc.expert_hidden_dim / 2);
+
+    // Fast Path B: standard per-expert NVFP4 (`F8_E4M3` block-16 `weight_scale` + `F32` `weight_scale_2`).
+    let e0_w1s = lookup_tensor(ckpt, by_canon, &format!("{prefix}.0.w1.weight_scale"))?;
+    if e0_w1s.dtype == Dtype::F8_E4M3 {
+        let w1_s_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 16);
+        let w2_s_row = mc.expert_latent_dim * (mc.expert_hidden_dim / 16);
+        let mut w1_q = dev.alloc_buffer(n_exp * w1_q_row)?;
+        let mut w1_s = dev.alloc_buffer(n_exp * w1_s_row)?;
+        let mut w2_q = dev.alloc_buffer(n_exp * w2_q_row)?;
+        let mut w2_s = dev.alloc_buffer(n_exp * w2_s_row)?;
+        let d_w1_q = w1_q.as_bytes_mut();
+        let d_w1_s = w1_s.as_bytes_mut();
+        let d_w2_q = w2_q.as_bytes_mut();
+        let d_w2_s = w2_s.as_bytes_mut();
+        for e in 0..n_exp {
+            let e_w1q = lookup_tensor(ckpt, by_canon, &format!("{prefix}.{e}.w1.weight"))?;
+            let e_w1s = lookup_tensor(ckpt, by_canon, &format!("{prefix}.{e}.w1.weight_scale"))?;
+            let e_w2q = lookup_tensor(ckpt, by_canon, &format!("{prefix}.{e}.w2.weight"))?;
+            let e_w2s = lookup_tensor(ckpt, by_canon, &format!("{prefix}.{e}.w2.weight_scale"))?;
+            d_w1_q[e * w1_q_row..(e + 1) * w1_q_row].copy_from_slice(ckpt.bytes(e_w1q));
+            d_w1_s[e * w1_s_row..(e + 1) * w1_s_row].copy_from_slice(ckpt.bytes(e_w1s));
+            d_w2_q[e * w2_q_row..(e + 1) * w2_q_row].copy_from_slice(ckpt.bytes(e_w2q));
+            d_w2_s[e * w2_s_row..(e + 1) * w2_s_row].copy_from_slice(ckpt.bytes(e_w2s));
+        }
+        if let Some(s) =
+            read_optional_f32_scalar(ckpt, by_canon, &format!("{prefix}.0.w1.weight_scale_2"))?.or(
+                read_optional_f32_scalar(ckpt, by_canon, &format!("{prefix}.w1.weight_scale_2"))?,
+            )
+        {
+            w1_gs = s;
+        }
+        if let Some(s) =
+            read_optional_f32_scalar(ckpt, by_canon, &format!("{prefix}.0.w2.weight_scale_2"))?.or(
+                read_optional_f32_scalar(ckpt, by_canon, &format!("{prefix}.w2.weight_scale_2"))?,
+            )
+        {
+            w2_gs = s;
+        }
+        return Ok(LoadedExpertSlabs {
+            w1_fmt: MoeMatrixFormat::Nvfp4,
+            w2_fmt: MoeMatrixFormat::Nvfp4,
+            group_shift: 4,
+            w1_global_scale: w1_gs,
+            w2_global_scale: w2_gs,
+            w1_q,
+            w1_s,
+            w2_q,
+            w2_s,
+        });
+    }
+
+    // Path C: native per-expert OCP MXFP4 (`U8` block-32 scales).
+    let w1_s_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 32);
     let w2_s_row = mc.expert_latent_dim * (mc.expert_hidden_dim / 32);
 
-    if moe_precision == Mistral5MoePrecision::Mxfp4 {
+    if w1_fmt == MoeMatrixFormat::Mxfp4 && w2_fmt == MoeMatrixFormat::Mxfp4 {
         let mut w1_q = dev.alloc_buffer(n_exp * w1_q_row)?;
         let mut w1_s = dev.alloc_buffer(n_exp * w1_s_row)?;
         let mut w2_q = dev.alloc_buffer(n_exp * w2_q_row)?;
@@ -1618,10 +1900,20 @@ fn load_stacked_experts_prefixed(
             d_w2_s[e * w2_s_row..(e + 1) * w2_s_row].copy_from_slice(ckpt.bytes(e_w2s));
         }
 
-        return Ok((w1_q, w1_s, w2_q, w2_s));
+        return Ok(LoadedExpertSlabs {
+            w1_fmt,
+            w2_fmt,
+            group_shift,
+            w1_global_scale: 1.0,
+            w2_global_scale: 1.0,
+            w1_q,
+            w1_s,
+            w2_q,
+            w2_s,
+        });
     }
 
-    // Collect host MXFP4 slabs and encode in parallel into AbsVQ-8D (256 or 4096).
+    // Collect host MXFP4 slabs and quantize W1 and W2 independently into their target formats.
     let mut h_w1_q = vec![0u8; n_exp * w1_q_row];
     let mut h_w1_s = vec![0u8; n_exp * w1_s_row];
     let mut h_w2_q = vec![0u8; n_exp * w2_q_row];
@@ -1637,50 +1929,33 @@ fn load_stacked_experts_prefixed(
         h_w2_s[e * w2_s_row..(e + 1) * w2_s_row].copy_from_slice(ckpt.bytes(e_w2s));
     }
 
-    let gshift = moe_precision.group_shift();
-    let (q1, s1, q2, s2) = match moe_precision {
-        Mistral5MoePrecision::AbsVq256 => {
-            let (q1, s1) = quantize_mxfp4_slab_to_absvq256(
-                &h_w1_q,
-                &h_w1_s,
-                n_exp * mc.expert_hidden_dim,
-                mc.expert_latent_dim,
-                gshift,
-            );
-            let (q2, s2) = quantize_mxfp4_slab_to_absvq256(
-                &h_w2_q,
-                &h_w2_s,
-                n_exp * mc.expert_latent_dim,
-                mc.expert_hidden_dim,
-                gshift,
-            );
-            (q1, s1, q2, s2)
-        }
-        Mistral5MoePrecision::AbsVq4096 => {
-            let (q1, s1) = quantize_mxfp4_slab_to_absvq4096(
-                &h_w1_q,
-                &h_w1_s,
-                n_exp * mc.expert_hidden_dim,
-                mc.expert_latent_dim,
-                gshift,
-            );
-            let (q2, s2) = quantize_mxfp4_slab_to_absvq4096(
-                &h_w2_q,
-                &h_w2_s,
-                n_exp * mc.expert_latent_dim,
-                mc.expert_hidden_dim,
-                gshift,
-            );
-            (q1, s1, q2, s2)
-        }
-        Mistral5MoePrecision::Mxfp4 => unreachable!(),
-    };
-    Ok((
-        dev.buffer_from_bytes(&q1)?,
-        dev.buffer_from_bytes(&s1)?,
-        dev.buffer_from_bytes(&q2)?,
-        dev.buffer_from_bytes(&s2)?,
-    ))
+    let (q1, s1, gs1) = quantize_mxfp4_slab(
+        &h_w1_q,
+        &h_w1_s,
+        n_exp * mc.expert_hidden_dim,
+        mc.expert_latent_dim,
+        w1_fmt,
+        group_shift,
+    );
+    let (q2, s2, gs2) = quantize_mxfp4_slab(
+        &h_w2_q,
+        &h_w2_s,
+        n_exp * mc.expert_latent_dim,
+        mc.expert_hidden_dim,
+        w2_fmt,
+        group_shift,
+    );
+    Ok(LoadedExpertSlabs {
+        w1_fmt,
+        w2_fmt,
+        group_shift,
+        w1_global_scale: gs1,
+        w2_global_scale: gs2,
+        w1_q: dev.buffer_from_bytes(&q1)?,
+        w1_s: dev.buffer_from_bytes(&s1)?,
+        w2_q: dev.buffer_from_bytes(&q2)?,
+        w2_s: dev.buffer_from_bytes(&s2)?,
+    })
 }
 
 struct GdpState {
@@ -3219,8 +3494,7 @@ impl Mistral5MetalModel {
                     dispatch_moe_experts(
                         &mut cmd,
                         &self.pipelines,
-                        self.weights.moe_precision,
-                        self.weights.absvq_cb.as_ref(),
+                        &self.weights.absvq_cbs,
                         moe,
                         &self.scratch,
                         m,
@@ -3996,8 +4270,7 @@ impl Mistral5MetalModel {
             dispatch_moe_experts(
                 cmd,
                 &self.pipelines,
-                self.weights.moe_precision,
-                self.weights.absvq_cb.as_ref(),
+                &self.weights.absvq_cbs,
                 moe,
                 &self.scratch,
                 m,
@@ -4280,13 +4553,13 @@ fn dispatch_linear_wm(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "explicit MoE expert dispatch across MXFP4 and AbsVQ-8D formats"
+    clippy::too_many_lines,
+    reason = "explicit per-matrix W1/W2 MoE expert dispatch across MXFP4, NVFP4, and AbsVQ formats"
 )]
 fn dispatch_moe_experts(
     cmd: &mut MetalCmdEncoder,
     pipes: &Mistral5Pipelines,
-    moe_precision: Mistral5MoePrecision,
-    absvq_cb: Option<&MetalBuffer>,
+    cbs: &AbsVqCodebooks,
     moe: &MoeFfnWeights,
     scratch: &ScratchBuffers,
     m: u32,
@@ -4296,8 +4569,9 @@ fn dispatch_moe_experts(
     clamp_scale: f32,
     inv_clamp_scale: f32,
 ) {
-    match moe_precision {
-        Mistral5MoePrecision::Mxfp4 => {
+    // 1. Dispatch W1 + clamped squared-ReLU according to `moe.w1_fmt`.
+    match moe.w1_fmt {
+        MoeMatrixFormat::Mxfp4 => {
             let w1_p = MoeMxfp4W1Params {
                 num_tokens: m,
                 topk,
@@ -4319,6 +4593,71 @@ fn dispatch_moe_experts(
                 ],
                 Some(&w1_p),
             );
+        }
+        MoeMatrixFormat::Nvfp4 => {
+            let w1_p = MoeNvfp4W1Params {
+                num_tokens: m,
+                topk,
+                latent_dim,
+                hidden_dim: expert_hidden,
+                global_scale: moe.w1_global_scale,
+                clamp_scale,
+                inv_clamp_scale,
+            };
+            cmd.dispatch(
+                &pipes.moe_nvfp4_w1_act,
+                (expert_hidden.div_ceil(4), topk, m),
+                (128, 1, 1),
+                &[
+                    (&scratch.moe_latent_in, 0),
+                    (&scratch.moe_topk_ids, 0),
+                    (&moe.w1_q, 0),
+                    (&moe.w1_s, 0),
+                    (&scratch.moe_expert_hidden, 0),
+                ],
+                Some(&w1_p),
+            );
+        }
+        MoeMatrixFormat::AbsVq4d256
+        | MoeMatrixFormat::AbsVq8d256
+        | MoeMatrixFormat::AbsVq8d16
+        | MoeMatrixFormat::AbsVq4096 => {
+            let (p_w1, cb) = match moe.w1_fmt {
+                MoeMatrixFormat::AbsVq4d256 => (&pipes.moe_absvq4d256_w1_act, &cbs.k4d_256),
+                MoeMatrixFormat::AbsVq8d256 => (&pipes.moe_absvq256_w1_act, &cbs.k8d_256),
+                MoeMatrixFormat::AbsVq8d16 => (&pipes.moe_absvq8d16_w1_act, &cbs.k8d_16),
+                MoeMatrixFormat::AbsVq4096 => (&pipes.moe_absvq4096_w1_act, &cbs.k8d_4096),
+                MoeMatrixFormat::Mxfp4 | MoeMatrixFormat::Nvfp4 => unreachable!(),
+            };
+            let w1_p = MoeAbsVqW1Params {
+                num_tokens: m,
+                topk,
+                latent_dim,
+                hidden_dim: expert_hidden,
+                group_shift: moe.group_shift,
+                clamp_scale,
+                inv_clamp_scale,
+            };
+            cmd.dispatch(
+                p_w1,
+                (expert_hidden.div_ceil(4), topk, m),
+                (128, 1, 1),
+                &[
+                    (&scratch.moe_latent_in, 0),
+                    (&scratch.moe_topk_ids, 0),
+                    (&moe.w1_q, 0),
+                    (&moe.w1_s, 0),
+                    (cb, 0),
+                    (&scratch.moe_expert_hidden, 0),
+                ],
+                Some(&w1_p),
+            );
+        }
+    }
+
+    // 2. Dispatch W2 + weighted combine independently according to `moe.w2_fmt`.
+    match moe.w2_fmt {
+        MoeMatrixFormat::Mxfp4 => {
             let w2_p = MoeMxfp4W2Params {
                 num_tokens: m,
                 topk,
@@ -4340,43 +4679,46 @@ fn dispatch_moe_experts(
                 Some(&w2_p),
             );
         }
-        Mistral5MoePrecision::AbsVq256 | Mistral5MoePrecision::AbsVq4096 => {
-            let cb = absvq_cb.expect("AbsVQ codebook buffer");
-            let group_shift = moe_precision.group_shift();
-            let (p_w1, p_w2) = if moe_precision == Mistral5MoePrecision::AbsVq256 {
-                (&pipes.moe_absvq256_w1_act, &pipes.moe_absvq256_w2_combine)
-            } else {
-                (&pipes.moe_absvq4096_w1_act, &pipes.moe_absvq4096_w2_combine)
-            };
-            let w1_p = MoeAbsVqW1Params {
+        MoeMatrixFormat::Nvfp4 => {
+            let w2_p = MoeNvfp4W2Params {
                 num_tokens: m,
                 topk,
                 latent_dim,
                 hidden_dim: expert_hidden,
-                group_shift,
-                clamp_scale,
-                inv_clamp_scale,
+                global_scale: moe.w2_global_scale,
             };
             cmd.dispatch(
-                p_w1,
-                (expert_hidden.div_ceil(4), topk, m),
+                &pipes.moe_nvfp4_w2_combine,
+                (latent_dim.div_ceil(4), m, 1),
                 (128, 1, 1),
                 &[
-                    (&scratch.moe_latent_in, 0),
-                    (&scratch.moe_topk_ids, 0),
-                    (&moe.w1_q, 0),
-                    (&moe.w1_s, 0),
-                    (cb, 0),
                     (&scratch.moe_expert_hidden, 0),
+                    (&scratch.moe_topk_ids, 0),
+                    (&scratch.moe_topk_weights, 0),
+                    (&moe.w2_q, 0),
+                    (&moe.w2_s, 0),
+                    (&scratch.moe_latent_out, 0),
                 ],
-                Some(&w1_p),
+                Some(&w2_p),
             );
+        }
+        MoeMatrixFormat::AbsVq4d256
+        | MoeMatrixFormat::AbsVq8d256
+        | MoeMatrixFormat::AbsVq8d16
+        | MoeMatrixFormat::AbsVq4096 => {
+            let (p_w2, cb) = match moe.w2_fmt {
+                MoeMatrixFormat::AbsVq4d256 => (&pipes.moe_absvq4d256_w2_combine, &cbs.k4d_256),
+                MoeMatrixFormat::AbsVq8d256 => (&pipes.moe_absvq256_w2_combine, &cbs.k8d_256),
+                MoeMatrixFormat::AbsVq8d16 => (&pipes.moe_absvq8d16_w2_combine, &cbs.k8d_16),
+                MoeMatrixFormat::AbsVq4096 => (&pipes.moe_absvq4096_w2_combine, &cbs.k8d_4096),
+                MoeMatrixFormat::Mxfp4 | MoeMatrixFormat::Nvfp4 => unreachable!(),
+            };
             let w2_p = MoeAbsVqW2Params {
                 num_tokens: m,
                 topk,
                 latent_dim,
                 hidden_dim: expert_hidden,
-                group_shift,
+                group_shift: moe.group_shift,
             };
             cmd.dispatch(
                 p_w2,
@@ -6186,6 +6528,261 @@ mod tests {
             assert!(
                 max_err < 0.08,
                 "AbsVQ-8D (4096={is_4096}) Metal parity max_err={max_err}"
+            );
+        }
+
+        // 4. AbsVQ-4D-256 (W1) + AbsVQ-8D-16 (W2) mixed-format parity against CPU dequant reference.
+        {
+            use crate::absvq::{
+                AbsVq4dCodebook, dequant_nvfp4_row, dequant_row_absvq4d256, dequant_row_absvq8d16,
+                encode_row_absvq4d256, encode_row_absvq8d16, repack_mxfp4_to_nvfp4,
+            };
+            let gshift_mix = 8u32;
+            let cb4d = AbsVq4dCodebook::from_u8_bytes(ABSVQ_4D256_CB);
+            let cb16 = AbsVqCodebook::from_u8_bytes(ABSVQ_8D16_CB);
+            let r1b = (lat / 256) * 96;
+            let mut p1 = vec![0u8; n_exp * hid * r1b];
+            let mut s1 = vec![f16::ZERO; n_exp * hid * (lat >> gshift_mix)];
+            let mut dq1 = vec![0.0f32; n_exp * hid * lat];
+            for r in 0..(n_exp * hid) {
+                encode_row_absvq4d256(
+                    &w1_f32[r * lat..(r + 1) * lat],
+                    &cb4d,
+                    gshift_mix,
+                    &mut p1[r * r1b..(r + 1) * r1b],
+                    &mut s1[r * (lat >> gshift_mix)..(r + 1) * (lat >> gshift_mix)],
+                );
+                let row = dequant_row_absvq4d256(
+                    &p1[r * r1b..(r + 1) * r1b],
+                    &s1[r * (lat >> gshift_mix)..(r + 1) * (lat >> gshift_mix)],
+                    ABSVQ_4D256_CB,
+                    gshift_mix,
+                );
+                dq1[r * lat..(r + 1) * lat].copy_from_slice(&row);
+            }
+            let r2b = (hid / 256) * 48;
+            let mut p2 = vec![0u8; n_exp * lat * r2b];
+            let mut s2 = vec![f16::ZERO; n_exp * lat * (hid >> gshift_mix)];
+            let mut dq2 = vec![0.0f32; n_exp * lat * hid];
+            for r in 0..(n_exp * lat) {
+                encode_row_absvq8d16(
+                    &w2_f32[r * hid..(r + 1) * hid],
+                    &cb16,
+                    gshift_mix,
+                    &mut p2[r * r2b..(r + 1) * r2b],
+                    &mut s2[r * (hid >> gshift_mix)..(r + 1) * (hid >> gshift_mix)],
+                );
+                let row = dequant_row_absvq8d16(
+                    &p2[r * r2b..(r + 1) * r2b],
+                    &s2[r * (hid >> gshift_mix)..(r + 1) * (hid >> gshift_mix)],
+                    ABSVQ_8D16_CB,
+                    gshift_mix,
+                );
+                dq2[r * hid..(r + 1) * hid].copy_from_slice(&row);
+            }
+            let b_cb4 = dev.buffer_from_bytes(ABSVQ_4D256_CB).expect("cb4");
+            let b_cb16 = dev.buffer_from_bytes(ABSVQ_8D16_CB).expect("cb16");
+            let b_w1q = dev.buffer_from_bytes(&p1).expect("w1q");
+            let b_w1s = dev
+                .buffer_from_bytes(&s1.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+                .expect("w1s");
+            let b_w2q = dev.buffer_from_bytes(&p2).expect("w2q");
+            let b_w2s = dev
+                .buffer_from_bytes(&s2.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+                .expect("w2s");
+            let w1_p = MoeAbsVqW1Params {
+                num_tokens: m_moe as u32,
+                topk: topk as u32,
+                latent_dim: lat as u32,
+                hidden_dim: hid as u32,
+                group_shift: gshift_mix,
+                clamp_scale,
+                inv_clamp_scale: clamp_scale.recip(),
+            };
+            let w2_p = MoeAbsVqW2Params {
+                num_tokens: m_moe as u32,
+                topk: topk as u32,
+                latent_dim: lat as u32,
+                hidden_dim: hid as u32,
+                group_shift: gshift_mix,
+            };
+            let mut cmd = dev.begin_cmd().expect("cmd");
+            cmd.dispatch(
+                &pipes.moe_absvq4d256_w1_act,
+                ((hid as u32).div_ceil(4), topk as u32, m_moe as u32),
+                (128, 1, 1),
+                &[
+                    (&b_lat, 0),
+                    (&b_ids, 0),
+                    (&b_w1q, 0),
+                    (&b_w1s, 0),
+                    (&b_cb4, 0),
+                    (&b_hid, 0),
+                ],
+                Some(&w1_p),
+            );
+            cmd.dispatch(
+                &pipes.moe_absvq8d16_w2_combine,
+                ((lat as u32).div_ceil(4), m_moe as u32, 1),
+                (128, 1, 1),
+                &[
+                    (&b_hid, 0),
+                    (&b_ids, 0),
+                    (&b_tw, 0),
+                    (&b_w2q, 0),
+                    (&b_w2s, 0),
+                    (&b_cb16, 0),
+                    (&b_out, 0),
+                ],
+                Some(&w2_p),
+            );
+            cmd.commit_and_wait().expect("mixed absvq gpu");
+            let got_out = from_bf16_buf(&b_out);
+            let mut max_err = 0.0f32;
+            for r in 0..m_moe {
+                let mut h_ref = vec![0.0f32; topk * hid];
+                for s in 0..topk {
+                    let e = topk_ids[r * topk + s] as usize;
+                    for j in 0..hid {
+                        let mut acc = 0.0f64;
+                        for c in 0..lat {
+                            let xv = bf16::from_f32(x_lat[r * lat + c]).to_f32();
+                            acc += f64::from(xv) * f64::from(dq1[(e * hid + j) * lat + c]);
+                        }
+                        let sc = ((acc as f32) / clamp_scale).clamp(-10.0, 10.0);
+                        let cl = bf16::from_f32(clamp_scale * sc.tanh()).to_f32().max(0.0);
+                        h_ref[s * hid + j] = bf16::from_f32(cl * cl).to_f32();
+                    }
+                }
+                for d in 0..lat {
+                    let mut tot = 0.0f64;
+                    for s in 0..topk {
+                        let e = topk_ids[r * topk + s] as usize;
+                        let mut acc = 0.0f64;
+                        for j in 0..hid {
+                            acc += f64::from(h_ref[s * hid + j])
+                                * f64::from(dq2[(e * lat + d) * hid + j]);
+                        }
+                        tot += f64::from(topk_w[r * topk + s]) * acc;
+                    }
+                    let rv = bf16::from_f32(tot as f32).to_f32();
+                    max_err = max_err.max((got_out[r * lat + d] - rv).abs());
+                }
+            }
+            assert!(
+                max_err < 0.08,
+                "AbsVQ-4D-256 + AbsVQ-8D-16 Metal parity max_err={max_err}"
+            );
+
+            // 5. NVFP4 MoE W1 + W2 parity against CPU reference.
+            let m1_q = vec![0x23u8; n_exp * hid * (lat / 2)];
+            let m1_s = vec![123u8; n_exp * hid * (lat / 32)];
+            let m2_q = vec![0x41u8; n_exp * lat * (hid / 2)];
+            let m2_s = vec![124u8; n_exp * lat * (hid / 32)];
+            let (nv1_q, nv1_s, gs1) = repack_mxfp4_to_nvfp4(&m1_q, &m1_s, n_exp * hid, lat);
+            let (nv2_q, nv2_s, gs2) = repack_mxfp4_to_nvfp4(&m2_q, &m2_s, n_exp * lat, hid);
+            let b_nv1q = dev.buffer_from_bytes(&nv1_q).expect("nv1q");
+            let b_nv1s = dev.buffer_from_bytes(&nv1_s).expect("nv1s");
+            let b_nv2q = dev.buffer_from_bytes(&nv2_q).expect("nv2q");
+            let b_nv2s = dev.buffer_from_bytes(&nv2_s).expect("nv2s");
+            let nv_w1_p = MoeNvfp4W1Params {
+                num_tokens: m_moe as u32,
+                topk: topk as u32,
+                latent_dim: lat as u32,
+                hidden_dim: hid as u32,
+                global_scale: gs1,
+                clamp_scale,
+                inv_clamp_scale: clamp_scale.recip(),
+            };
+            let nv_w2_p = MoeNvfp4W2Params {
+                num_tokens: m_moe as u32,
+                topk: topk as u32,
+                latent_dim: lat as u32,
+                hidden_dim: hid as u32,
+                global_scale: gs2,
+            };
+            let mut cmd = dev.begin_cmd().expect("cmd");
+            cmd.dispatch(
+                &pipes.moe_nvfp4_w1_act,
+                ((hid as u32).div_ceil(4), topk as u32, m_moe as u32),
+                (128, 1, 1),
+                &[
+                    (&b_lat, 0),
+                    (&b_ids, 0),
+                    (&b_nv1q, 0),
+                    (&b_nv1s, 0),
+                    (&b_hid, 0),
+                ],
+                Some(&nv_w1_p),
+            );
+            cmd.dispatch(
+                &pipes.moe_nvfp4_w2_combine,
+                ((lat as u32).div_ceil(4), m_moe as u32, 1),
+                (128, 1, 1),
+                &[
+                    (&b_hid, 0),
+                    (&b_ids, 0),
+                    (&b_tw, 0),
+                    (&b_nv2q, 0),
+                    (&b_nv2s, 0),
+                    (&b_out, 0),
+                ],
+                Some(&nv_w2_p),
+            );
+            cmd.commit_and_wait().expect("nvfp4 gpu");
+            let got_nv = from_bf16_buf(&b_out);
+            let mut w1_nv_dq = vec![0.0f32; n_exp * hid * lat];
+            for r in 0..(n_exp * hid) {
+                dequant_nvfp4_row(
+                    &nv1_q[r * (lat / 2)..(r + 1) * (lat / 2)],
+                    &nv1_s[r * (lat / 16)..(r + 1) * (lat / 16)],
+                    gs1,
+                    &mut w1_nv_dq[r * lat..(r + 1) * lat],
+                );
+            }
+            let mut w2_nv_dq = vec![0.0f32; n_exp * lat * hid];
+            for r in 0..(n_exp * lat) {
+                dequant_nvfp4_row(
+                    &nv2_q[r * (hid / 2)..(r + 1) * (hid / 2)],
+                    &nv2_s[r * (hid / 16)..(r + 1) * (hid / 16)],
+                    gs2,
+                    &mut w2_nv_dq[r * hid..(r + 1) * hid],
+                );
+            }
+            let mut max_nv_err = 0.0f32;
+            for r in 0..m_moe {
+                let mut h_ref = vec![0.0f32; topk * hid];
+                for s in 0..topk {
+                    let e = topk_ids[r * topk + s] as usize;
+                    for j in 0..hid {
+                        let mut acc = 0.0f64;
+                        for c in 0..lat {
+                            let xv = bf16::from_f32(x_lat[r * lat + c]).to_f32();
+                            acc += f64::from(xv) * f64::from(w1_nv_dq[(e * hid + j) * lat + c]);
+                        }
+                        let sc = ((acc as f32) / clamp_scale).clamp(-10.0, 10.0);
+                        let cl = bf16::from_f32(clamp_scale * sc.tanh()).to_f32().max(0.0);
+                        h_ref[s * hid + j] = bf16::from_f32(cl * cl).to_f32();
+                    }
+                }
+                for d in 0..lat {
+                    let mut tot = 0.0f64;
+                    for s in 0..topk {
+                        let e = topk_ids[r * topk + s] as usize;
+                        let mut acc = 0.0f64;
+                        for j in 0..hid {
+                            acc += f64::from(h_ref[s * hid + j])
+                                * f64::from(w2_nv_dq[(e * lat + d) * hid + j]);
+                        }
+                        tot += f64::from(topk_w[r * topk + s]) * acc;
+                    }
+                    let rv = bf16::from_f32(tot as f32).to_f32();
+                    max_nv_err = max_nv_err.max((got_nv[r * lat + d] - rv).abs());
+                }
+            }
+            assert!(
+                max_nv_err < 0.08,
+                "NVFP4 MoE Metal parity max_err={max_nv_err}"
             );
         }
     }
