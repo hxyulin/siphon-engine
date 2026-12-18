@@ -79,9 +79,9 @@ pub enum Mistral5MoePrecision {
     AbsVq8d16,
     /// Uniform `H_256` + `AbsVQ-8D-4096` (`2.625 bpw`, 80B/256w + `f16` scales).
     AbsVq4096,
-    /// Breakthrough `W1`-asymmetric RTX 5090 MaxQ recipe (`~28.8 GiB` VRAM w/ host embed + 512K KV):
-    /// `B13,B14 W1 = MXFP4`, remaining 26 `W1 = AbsVQ-4D-256 (g256)`, all 28 `W2 = AbsVQ-8D-16 (g256)`,
-    /// MTP `W1 = AbsVQ-8D-256`, `W2 = AbsVQ-8D-16` (`OOD KL ~ 0.060`, `Top-1 = 93.7%`).
+    /// Breakthrough `W1/W2`-asymmetric RTX 5090 MaxQ v2 recipe (`~29.66 GiB` VRAM w/ host embed + MTP, fits 32 GB RTX 5090 + 512K `Nvfp4Host` KV):
+    /// All 28 `W1 = AbsVQ-4D-256 (g256)`, top-8 most-sensitive `W2` blocks (`[13, 14, 15, 17, 28, 29, 30, 32]`) `= AbsVQ-8D-256 (g256)`,
+    /// remaining 20 `W2 = AbsVQ-8D-16 (g256)`, MTP `W1/W2 = AbsVQ-8D-16` (`GRID=9, CD=2`; `-37.4%` ΔPPL vs v1).
     Asym5090MaxQ,
     /// `W1`-asymmetric RTX 5090 1M-context recipe (`~26.4 GiB` VRAM w/ host embed + 1M NVFP4 KV + MTP):
     /// Top-2 `W1 = MXFP4`, next 10 `W1 = AbsVQ-4D-256 (g256)`, 16 `W1 = AbsVQ-8D-256 (g256)`, all 28 `W2 = AbsVQ-8D-16 (g256)`.
@@ -93,6 +93,8 @@ pub enum Mistral5MoePrecision {
 
 /// Top-12 most sensitive NemoChonk `W1` MoE blocks (block indices in 0..40) from 28-layer OOD Phase A profiling.
 pub const NEMO_TOP2_W1_BLOCKS: [usize; 2] = [14, 13];
+/// Top-8 most sensitive NemoChonk `W2` MoE blocks (the two hottest 4-block bands from 7-band 816-tok OOD profiling).
+pub const NEMO_TOP8_W2_BLOCKS: [usize; 8] = [13, 14, 15, 17, 28, 29, 30, 32];
 /// Next 10 most sensitive NemoChonk `W1` MoE blocks (ranks #3..#12).
 pub const NEMO_NEXT10_W1_BLOCKS: [usize; 10] = [30, 29, 8, 12, 22, 33, 15, 37, 34, 10];
 /// Bottom 6 least sensitive NemoChonk `W1` MoE blocks (ranks #23..#28).
@@ -142,9 +144,9 @@ impl Mistral5MoePrecision {
             Self::AbsVq8d16 => (MoeMatrixFormat::AbsVq8d16, MoeMatrixFormat::AbsVq8d16, gs),
             Self::AbsVq4096 => (MoeMatrixFormat::AbsVq4096, MoeMatrixFormat::AbsVq4096, gs),
             Self::Asym5090MaxQ => match block_idx {
-                None => (MoeMatrixFormat::AbsVq8d256, MoeMatrixFormat::AbsVq8d16, gs),
-                Some(b) if NEMO_TOP2_W1_BLOCKS.contains(&b) => {
-                    (MoeMatrixFormat::Mxfp4, MoeMatrixFormat::AbsVq8d16, gs)
+                None => (MoeMatrixFormat::AbsVq8d16, MoeMatrixFormat::AbsVq8d16, gs),
+                Some(b) if NEMO_TOP8_W2_BLOCKS.contains(&b) => {
+                    (MoeMatrixFormat::AbsVq4d256, MoeMatrixFormat::AbsVq8d256, gs)
                 }
                 Some(_) => (MoeMatrixFormat::AbsVq4d256, MoeMatrixFormat::AbsVq8d16, gs),
             },

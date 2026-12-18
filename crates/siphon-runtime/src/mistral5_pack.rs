@@ -65,7 +65,7 @@ impl PackRecipe {
     #[must_use]
     const fn recipe_id(self) -> &'static str {
         match self {
-            Self::Siphon5090MaxQ => "5090-maxq-p4-g256",
+            Self::Siphon5090MaxQ => "5090-maxq-v2-g256",
             Self::Siphon5090_1M => "5090-1m-r1-g256",
             Self::Siphon24G => "24g-s1-g256",
             Self::Nvfp4 => "nvfp4-lossless-repack",
