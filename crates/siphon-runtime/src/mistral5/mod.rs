@@ -210,6 +210,153 @@ struct ScratchBuffers {
     logits: CudaSlice<u8>,
 }
 
+/// Optional offline calibration collector for routed MoE `W2` input activations (`x = clamped_relu2(W1 h)`).
+///
+/// Activated only when `SIPHON_CALIB_W2_OUT` is set; accumulates exact per-expert `(count, sum_x, sum_x2)`
+/// across all MoE layers and writes the binary file on drop.
+struct W2ActCollector {
+    out_path: std::path::PathBuf,
+    block_to_moe: Vec<Option<usize>>,
+    moe_blocks: Vec<u32>,
+    n_experts: usize,
+    hidden: usize,
+    counts: Vec<u32>,
+    sum_x: Vec<f32>,
+    sum_x2: Vec<f32>,
+    ids_buf: Vec<u8>,
+    hid_buf: Vec<u8>,
+}
+
+impl W2ActCollector {
+    fn from_env(weights: &Mistral5CudaWeights, config: &Mistral5Config) -> Option<Self> {
+        let out_path = std::env::var_os("SIPHON_CALIB_W2_OUT")?;
+        if out_path.is_empty() {
+            return None;
+        }
+        let mc = config.moe.as_ref()?;
+        let mut block_to_moe = vec![None; weights.blocks.len()];
+        let mut moe_blocks = Vec::new();
+        for (b_idx, blk) in weights.blocks.iter().enumerate() {
+            if matches!(blk.ffn, FfnWeights::Moe { .. }) {
+                block_to_moe[b_idx] = Some(moe_blocks.len());
+                #[expect(clippy::cast_possible_truncation, reason = "block index < 64")]
+                moe_blocks.push(b_idx as u32);
+            }
+        }
+        let n_moe = moe_blocks.len();
+        let n_experts = mc.num_experts;
+        let hidden = mc.expert_hidden_dim;
+        Some(Self {
+            out_path: std::path::PathBuf::from(out_path),
+            block_to_moe,
+            moe_blocks,
+            n_experts,
+            hidden,
+            counts: vec![0u32; n_moe * n_experts],
+            sum_x: vec![0.0f32; n_moe * n_experts * hidden],
+            sum_x2: vec![0.0f32; n_moe * n_experts * hidden],
+            ids_buf: Vec::new(),
+            hid_buf: Vec::new(),
+        })
+    }
+
+    fn record(
+        &mut self,
+        stream: &std::sync::Arc<CudaStream>,
+        scratch: &ScratchBuffers,
+        b_idx: usize,
+        m: usize,
+        topk: usize,
+    ) -> Result<()> {
+        let Some(moe_idx) = self.block_to_moe.get(b_idx).copied().flatten() else {
+            return Ok(());
+        };
+        let n_slots = m * topk;
+        let ids_bytes = n_slots * 4;
+        let hid_bytes = n_slots * self.hidden * 2;
+        if self.ids_buf.len() < ids_bytes {
+            self.ids_buf.resize(ids_bytes, 0);
+        }
+        if self.hid_buf.len() < hid_bytes {
+            self.hid_buf.resize(hid_bytes, 0);
+        }
+        stream.memcpy_dtoh(
+            &scratch.moe_topk_ids.slice(..ids_bytes),
+            &mut self.ids_buf[..ids_bytes],
+        )?;
+        stream.memcpy_dtoh(
+            &scratch.moe_expert_hidden.slice(..hid_bytes),
+            &mut self.hid_buf[..hid_bytes],
+        )?;
+        stream.synchronize()?;
+
+        let layer_exp_base = moe_idx * self.n_experts;
+        for s in 0..n_slots {
+            let e = u32::from_le_bytes([
+                self.ids_buf[s * 4],
+                self.ids_buf[s * 4 + 1],
+                self.ids_buf[s * 4 + 2],
+                self.ids_buf[s * 4 + 3],
+            ]) as usize;
+            if e >= self.n_experts {
+                continue;
+            }
+            let ce_idx = layer_exp_base + e;
+            self.counts[ce_idx] = self.counts[ce_idx].saturating_add(1);
+            let dst_base = ce_idx * self.hidden;
+            let src_base = s * self.hidden * 2;
+            let sx = &mut self.sum_x[dst_base..dst_base + self.hidden];
+            let sx2 = &mut self.sum_x2[dst_base..dst_base + self.hidden];
+            let raw = &self.hid_buf[src_base..src_base + self.hidden * 2];
+            for (c, &pair) in raw.as_chunks::<2>().0.iter().enumerate() {
+                let v = half::bf16::from_le_bytes(pair).to_f32();
+                sx[c] += v;
+                sx2[c] += v * v;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for W2ActCollector {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let Ok(file) = std::fs::File::create(&self.out_path) else {
+            return;
+        };
+        let mut w = std::io::BufWriter::with_capacity(8 * 1024 * 1024, file);
+        #[expect(clippy::cast_possible_truncation, reason = "dimensions fit in u32")]
+        let hdr = [
+            self.moe_blocks.len() as u32,
+            self.n_experts as u32,
+            self.hidden as u32,
+        ];
+        for v in hdr {
+            let _ = w.write_all(&v.to_le_bytes());
+        }
+        for &b in &self.moe_blocks {
+            let _ = w.write_all(&b.to_le_bytes());
+        }
+        for &c in &self.counts {
+            let _ = w.write_all(&c.to_le_bytes());
+        }
+        for &v in &self.sum_x {
+            let _ = w.write_all(&v.to_le_bytes());
+        }
+        for &v in &self.sum_x2 {
+            let _ = w.write_all(&v.to_le_bytes());
+        }
+        let _ = w.flush();
+        let total_hits: u64 = self.counts.iter().map(|&c| u64::from(c)).sum();
+        eprintln!(
+            "[calib-w2] wrote {} ({} layers, {} total routed slots)",
+            self.out_path.display(),
+            self.moe_blocks.len(),
+            total_hits
+        );
+    }
+}
+
 /// Complete native NVIDIA CUDA inference runner for Mistral 5 (`NemoChonk`).
 pub struct Mistral5CudaModel {
     gpu: Gpu,
@@ -223,6 +370,7 @@ pub struct Mistral5CudaModel {
     scratch: ScratchBuffers,
     logits_host: Vec<f32>,
     draft_logits_host: Vec<f32>,
+    w2_calib: Option<W2ActCollector>,
     capacity: usize,
     max_chunk: usize,
     max_verify: usize,
@@ -504,6 +652,7 @@ impl Mistral5CudaModel {
 
         let logits_host = vec![0.0f32; max_verify * config.vocab_size];
         let draft_logits_host = vec![0.0f32; mtp_draft_slots * config.vocab_size];
+        let w2_calib = W2ActCollector::from_env(&weights, &config);
 
         Ok(Self {
             gpu,
@@ -517,6 +666,7 @@ impl Mistral5CudaModel {
             scratch,
             logits_host,
             draft_logits_host,
+            w2_calib,
             capacity,
             max_chunk,
             max_verify,
@@ -1675,6 +1825,7 @@ impl Mistral5CudaModel {
                         expert_hidden,
                         clamp_scale,
                         inv_clamp_scale,
+                        self.w2_calib.as_mut().map(|c| (c, stream, b_idx)),
                     )?;
                     {
                         let mut args = KernelArgs::default();
@@ -2330,6 +2481,7 @@ impl Mistral5CudaModel {
                 expert_hidden,
                 clamp_scale,
                 inv_clamp_scale,
+                None,
             )?;
             {
                 let mut args = KernelArgs::default();
@@ -3093,6 +3245,7 @@ fn launch_moe_experts(
     expert_hidden: u32,
     clamp_scale: f32,
     inv_clamp_scale: f32,
+    w2_calib: Option<(&mut W2ActCollector, &std::sync::Arc<CudaStream>, usize)>,
 ) -> Result<()> {
     // 1. Dispatch W1 + clamped squared-ReLU according to `moe.w1_fmt`.
     match moe.w1_fmt {
@@ -3220,6 +3373,10 @@ fn launch_moe_experts(
                 )?;
             }
         }
+    }
+
+    if let Some((col, arc_stream, b_idx)) = w2_calib {
+        col.record(arc_stream, scratch, b_idx, m as usize, topk as usize)?;
     }
 
     // 2. Dispatch W2 + weighted combine independently according to `moe.w2_fmt`.

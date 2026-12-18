@@ -81,7 +81,8 @@ pub enum Mistral5MoePrecision {
     AbsVq4096,
     /// Breakthrough `W1/W2`-asymmetric RTX 5090 MaxQ v2 recipe (`~29.66 GiB` VRAM w/ host embed + MTP, fits 32 GB RTX 5090 + 512K `Nvfp4Host` KV):
     /// All 28 `W1 = AbsVQ-4D-256 (g256)`, top-8 most-sensitive `W2` blocks (`[13, 14, 15, 17, 28, 29, 30, 32]`) `= AbsVQ-8D-256 (g256)`,
-    /// remaining 20 `W2 = AbsVQ-8D-16 (g256)`, MTP `W1/W2 = AbsVQ-8D-16` (`GRID=9, CD=2`; `-37.4%` ΔPPL vs v1).
+    /// remaining 20 `W2 = AbsVQ-8D-16 (g256)` with calibration-free `||W1_row||^4` Hadamard Block-8 LDLQ on early blocks `[3, 4, 5, 7, 8, 9, 10, 12]`,
+    /// MTP `W1/W2 = AbsVQ-8D-16` (`GRID=9, CD=2`; `MeanKL = 0.0993`, `PPL = 3.128 (+5.59%)`, `-54.5%` ΔPPL vs v1).
     Asym5090MaxQ,
     /// `W1`-asymmetric RTX 5090 1M-context recipe (`~26.4 GiB` VRAM w/ host embed + 1M NVFP4 KV + MTP):
     /// Top-2 `W1 = MXFP4`, next 10 `W1 = AbsVQ-4D-256 (g256)`, 16 `W1 = AbsVQ-8D-256 (g256)`, all 28 `W2 = AbsVQ-8D-16 (g256)`.
@@ -93,8 +94,11 @@ pub enum Mistral5MoePrecision {
 
 /// Top-12 most sensitive NemoChonk `W1` MoE blocks (block indices in 0..40) from 28-layer OOD Phase A profiling.
 pub const NEMO_TOP2_W1_BLOCKS: [usize; 2] = [14, 13];
-/// Top-8 most sensitive NemoChonk `W2` MoE blocks (the two hottest 4-block bands from 7-band 816-tok OOD profiling).
+/// Top-8 most sensitive NemoChonk `W2` MoE blocks (the two hottest 4-block inter-DSA bands; beats greedy single-layer selection end-to-end: `PPL 3.128` vs `3.165`, `Top1 88.48%` vs `87.25%`).
 pub const NEMO_TOP8_W2_BLOCKS: [usize; 8] = [13, 14, 15, 17, 28, 29, 30, 32];
+/// Early 8 `W2 = AbsVQ-8D-16` MoE blocks where 100% calibration-free `||W1_row||^4` Hadamard Block-8 LDLQ
+/// yields `+0.42` to `+1.62 dB` true OOD activation SQNR gain (`MeanKL < 0.10`, `-54%+` ΔPPL vs v1).
+pub const NEMO_EARLY_LDLQ_W2_BLOCKS: [usize; 8] = [3, 4, 5, 7, 8, 9, 10, 12];
 /// Next 10 most sensitive NemoChonk `W1` MoE blocks (ranks #3..#12).
 pub const NEMO_NEXT10_W1_BLOCKS: [usize; 10] = [30, 29, 8, 12, 22, 33, 15, 37, 34, 10];
 /// Bottom 6 least sensitive NemoChonk `W1` MoE blocks (ranks #23..#28).
@@ -1286,6 +1290,349 @@ pub fn quantize_mxfp4_slab_to_absvq8d16(
     (payload, s_bytes)
 }
 
+/// Default damping factor for calibration-free `||W1_row||^4` Hadamard Block-8 LDLQ.
+pub const ABSVQ_LDLQ_DAMP: f32 = 0.05;
+
+/// Computes per-row fourth-power L2 norms `||W1_row||^4` (`[n_rows]`) from an OCP MXFP4 slab (`[n_rows, k]`).
+///
+/// For `clamped_relu2(W1 h)` with isotropic input `h`, `E[x_j^2] ∝ ||W1_row_j||^4`, providing a
+/// 100% calibration-free diagonal input Hessian proxy for `W2` Block-8 LDLQ.
+#[must_use]
+pub fn compute_w1_row_norm4_from_mxfp4(
+    w1_q: &[u8],
+    w1_s: &[u8],
+    n_rows: usize,
+    k: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; n_rows];
+    let q_stride = k / 2;
+    let s_stride = k / 32;
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows.max(1));
+    let chunk_rows = n_rows.div_ceil(n_threads);
+
+    std::thread::scope(|scope| {
+        let mut rem = out.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = chunk_rows.min(n_rows - r0);
+            let (slice, next) = rem.split_at_mut(take);
+            rem = next;
+            let start = r0;
+            r0 += take;
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                for (lr, slot) in slice.iter_mut().enumerate() {
+                    let gr = start + lr;
+                    dequant_mxfp4_row(
+                        &w1_q[gr * q_stride..(gr + 1) * q_stride],
+                        &w1_s[gr * s_stride..(gr + 1) * s_stride],
+                        &mut frow,
+                    );
+                    let mut n2 = 0.0f64;
+                    for &v in &frow {
+                        let fv = f64::from(v);
+                        n2 += fv * fv;
+                    }
+                    #[expect(clippy::cast_possible_truncation, reason = "positive norm fits f32")]
+                    {
+                        *slot = (n2 * n2) as f32;
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+/// Builds the `256 × 256` lower Cholesky factor `L` (`L L^T = H_256 diag(d) H_256 + damp * mean(d) * I`)
+/// and the `32` `8 × 8` inverse diagonal blocks `inv(L[8j..8j+8, 8j..8j+8])` for Block-8 LDLQ.
+///
+/// Exploits the exact Walsh-Hadamard XOR-convolution identity:
+/// `(H_256 diag(d) H_256)[i, j] = (H_256 d)[i ^ j] / 16`.
+#[must_use]
+pub fn build_hadamard_ldlq_factors_256(d: &[f32; 256], damp: f32) -> (Vec<f32>, Vec<f32>) {
+    let mut hd = *d;
+    fwht_256_inplace(&mut hd);
+    let mean_d = (d.iter().copied().sum::<f32>() / 256.0).max(1e-8);
+    let diag_add = damp * mean_d;
+
+    // Lower-triangular Cholesky in f64 for rock-solid conditioning, output stored in f32.
+    let mut l_mat = vec![0.0f64; 256 * 256];
+    for i in 0..256 {
+        let row_i = i * 256;
+        for j in 0..=i {
+            let mut sum = f64::from(hd[i ^ j]) * 0.0625;
+            if i == j {
+                sum += f64::from(diag_add);
+            }
+            let row_j = j * 256;
+            for k in 0..j {
+                sum -= l_mat[row_i + k] * l_mat[row_j + k];
+            }
+            if i == j {
+                l_mat[row_i + j] = sum.max(1e-18).sqrt();
+            } else {
+                l_mat[row_i + j] = sum / l_mat[row_j + j];
+            }
+        }
+    }
+
+    // Invert each 8x8 lower-triangular diagonal block L[8b..8b+8, 8b..8b+8].
+    let mut inv_diag = vec![0.0f32; 32 * 64];
+    for b in 0..32 {
+        let base = b * 8;
+        let mut inv = [0.0f64; 64];
+        for i in 0..8 {
+            let diag = l_mat[(base + i) * 256 + (base + i)];
+            inv[i * 8 + i] = 1.0 / diag;
+            for j in 0..i {
+                let mut s = 0.0f64;
+                for k in j..i {
+                    s += l_mat[(base + i) * 256 + (base + k)] * inv[k * 8 + j];
+                }
+                inv[i * 8 + j] = -s / diag;
+            }
+        }
+        let dst = &mut inv_diag[b * 64..(b + 1) * 64];
+        for idx in 0..64 {
+            #[expect(clippy::cast_possible_truncation, reason = "factor fits f32")]
+            {
+                dst[idx] = inv[idx] as f32;
+            }
+        }
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "Cholesky factor fits f32")]
+    let l_f32: Vec<f32> = l_mat.into_iter().map(|v| v as f32).collect();
+    (l_f32, inv_diag)
+}
+
+/// Encodes one rotated 256-element chunk into `AbsVQ-8D-16` (`48B` payload + `f16` scale) using
+/// Block-8 LDLQ (`GRID=9` + `H`-optimal `f16` scale) with precomputed lower Cholesky factors `(l_mat, inv_diag)`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "tight inner Block-8 LDLQ loop over fixed 32x8 Hadamard blocks"
+)]
+fn encode_chunk_absvq8d16_ldlq(
+    w_rot: &[f32; 256],
+    l_mat: &[f32],
+    inv_diag: &[f32],
+    cb: &AbsVqCodebook,
+    out_48: &mut [u8],
+) -> f16 {
+    let mut wl = [0.0f32; 256];
+    let mut sum_sq = 0.0f32;
+    for r in 0..256 {
+        let wr = w_rot[r];
+        sum_sq += wr * wr;
+        let l_row = &l_mat[(r * 256)..=(r * 256 + r)];
+        for c in 0..=r {
+            wl[c] += wr * l_row[c];
+        }
+    }
+    let rms = (sum_sq / 256.0).sqrt().max(1e-8);
+
+    let mut best_idxs = [0u8; 32];
+    let mut best_sgns = [0u8; 32];
+    let mut best_sc = f16::from_f32(rms);
+    let mut best_err = f64::INFINITY;
+
+    let mut cur_idxs = [0u8; 32];
+    let mut cur_sgns = [0u8; 32];
+    let mut c_signed = [0.0f32; 256];
+    let mut r_acc = [0.0f32; 256];
+    let mut cl = [0.0f32; 256];
+
+    for &mult in &ABSVQ_SCALE_GRID9 {
+        let s = f16::from_f32(rms * mult).to_f32();
+        let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
+        r_acc.fill(0.0);
+
+        for j in (0..32).rev() {
+            let c0 = j * 8;
+            let mut w_tgt = [0.0f32; 8];
+            if j < 31 {
+                let inv_j = &inv_diag[j * 64..(j + 1) * 64];
+                for k in 0..8 {
+                    let mut corr = 0.0f32;
+                    for a in k..8 {
+                        corr += r_acc[c0 + a] * inv_j[a * 8 + k];
+                    }
+                    w_tgt[k] = w_rot[c0 + k] - corr;
+                }
+            } else {
+                w_tgt.copy_from_slice(&w_rot[c0..c0 + 8]);
+            }
+
+            let mut u = [0.0f32; 8];
+            for k in 0..8 {
+                u[k] = w_tgt[k] * inv_s;
+            }
+            let (idx_u16, sgn) = cb.encode_vec8(&u);
+            let idx = usize::from(idx_u16 & 0x0f);
+            #[expect(clippy::cast_possible_truncation, reason = "idx <= 15")]
+            {
+                cur_idxs[j] = idx as u8;
+            }
+            cur_sgns[j] = sgn;
+
+            let proto = cb.vecs[idx];
+            let mut e_j = [0.0f32; 8];
+            for k in 0..8 {
+                let cs = if (sgn & (1u8 << k)) != 0 {
+                    -proto[k]
+                } else {
+                    proto[k]
+                };
+                c_signed[c0 + k] = cs;
+                e_j[k] = cs * s - w_rot[c0 + k];
+            }
+            if j > 0 {
+                for a in 0..8 {
+                    let ea = e_j[a];
+                    let l_row = &l_mat[(c0 + a) * 256..(c0 + a) * 256 + c0];
+                    for col in 0..c0 {
+                        r_acc[col] += ea * l_row[col];
+                    }
+                }
+            }
+        }
+
+        cl.fill(0.0);
+        for r in 0..256 {
+            let cr = c_signed[r];
+            let l_row = &l_mat[(r * 256)..=(r * 256 + r)];
+            for c in 0..=r {
+                cl[c] += cr * l_row[c];
+            }
+        }
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for c in 0..256 {
+            num += f64::from(wl[c]) * f64::from(cl[c]);
+            den += f64::from(cl[c]) * f64::from(cl[c]);
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "optimal scale fits f32")]
+        let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+        let s_opt_h = f16::from_f32(opt_s);
+        let s_opt = s_opt_h.to_f32();
+        let mut err = 0.0f64;
+        for c in 0..256 {
+            let d = f64::from(cl[c] * s_opt - wl[c]);
+            err += d * d;
+        }
+        if err < best_err {
+            best_err = err;
+            best_sc = s_opt_h;
+            best_idxs = cur_idxs;
+            best_sgns = cur_sgns;
+        }
+    }
+
+    for p in 0..16 {
+        out_48[p] = (best_idxs[2 * p] & 0x0f) | ((best_idxs[2 * p + 1] & 0x0f) << 4);
+    }
+    out_48[16..48].copy_from_slice(&best_sgns);
+    best_sc
+}
+
+/// Parallel CPU encoder converting an MXFP4 `W2` expert slab (`[n_exp * rows_per_exp, k]`) into
+/// `AbsVQ-8D-16 (g256)` using 100% calibration-free `||W1_row||^4` Hadamard Block-8 LDLQ.
+#[must_use]
+pub fn quantize_mxfp4_slab_to_absvq8d16_ldlq(
+    w2_q: &[u8],
+    w2_s: &[u8],
+    w1_norm4: &[f32],
+    n_exp: usize,
+    rows_per_exp: usize,
+    k: usize,
+    damp: f32,
+) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(k % 256, 0);
+    assert_eq!(w1_norm4.len(), n_exp * k);
+    let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_8D16_CB);
+    let n_chunks = k / 256;
+    let row_bytes = n_chunks * 48;
+    let n_rows = n_exp * rows_per_exp;
+    let mut payload = vec![0u8; n_rows * row_bytes];
+    let mut scales = vec![f16::ZERO; n_rows * n_chunks];
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_exp.max(1));
+    let chunk_exp = n_exp.div_ceil(n_threads);
+    let q_stride = k / 2;
+    let s_stride = k / 32;
+
+    std::thread::scope(|scope| {
+        let mut p_rem = payload.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut e0 = 0usize;
+        while e0 < n_exp {
+            let take_e = chunk_exp.min(n_exp - e0);
+            let take_r = take_e * rows_per_exp;
+            let (p_ch, p_next) = p_rem.split_at_mut(take_r * row_bytes);
+            let (s_ch, s_next) = s_rem.split_at_mut(take_r * n_chunks);
+            p_rem = p_next;
+            s_rem = s_next;
+            let start_e = e0;
+            e0 += take_e;
+            let cb_ref = &cb;
+
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                let mut w_rot_all = vec![0.0f32; rows_per_exp * k];
+                for le in 0..take_e {
+                    let ge = start_e + le;
+                    let base_r = ge * rows_per_exp;
+                    for lr in 0..rows_per_exp {
+                        let gr = base_r + lr;
+                        dequant_mxfp4_row(
+                            &w2_q[gr * q_stride..(gr + 1) * q_stride],
+                            &w2_s[gr * s_stride..(gr + 1) * s_stride],
+                            &mut frow,
+                        );
+                        for ch in 0..n_chunks {
+                            let mut blk = [0.0f32; 256];
+                            blk.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
+                            fwht_256_inplace(&mut blk);
+                            w_rot_all[lr * k + ch * 256..lr * k + (ch + 1) * 256]
+                                .copy_from_slice(&blk);
+                        }
+                    }
+                    let d_exp = &w1_norm4[ge * k..(ge + 1) * k];
+                    for ch in 0..n_chunks {
+                        let mut d_ch = [0.0f32; 256];
+                        d_ch.copy_from_slice(&d_exp[ch * 256..(ch + 1) * 256]);
+                        let (l_mat, inv_diag) = build_hadamard_ldlq_factors_256(&d_ch, damp);
+                        for lr in 0..rows_per_exp {
+                            let local_row = le * rows_per_exp + lr;
+                            let mut w_rot = [0.0f32; 256];
+                            w_rot.copy_from_slice(
+                                &w_rot_all[lr * k + ch * 256..lr * k + (ch + 1) * 256],
+                            );
+                            let sc = encode_chunk_absvq8d16_ldlq(
+                                &w_rot,
+                                &l_mat,
+                                &inv_diag,
+                                cb_ref,
+                                &mut p_ch[local_row * row_bytes + ch * 48
+                                    ..local_row * row_bytes + (ch + 1) * 48],
+                            );
+                            s_ch[local_row * n_chunks + ch] = sc;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (payload, s_bytes)
+}
+
 /// Converts an MXFP4 expert slab (`[n_rows, k]`) into the target [`MoeMatrixFormat`], returning
 /// `(payload_bytes, scale_bytes, global_scale)`.
 #[must_use]
@@ -1327,6 +1674,7 @@ mod tests {
     #[test]
     #[expect(
         clippy::similar_names,
+        clippy::too_many_lines,
         reason = "parallel quantization codec test variables (cb4d/cb16, dq4d/dq16, snr4d/snr16)"
     )]
     fn fwht_256_is_involutory_and_absvq_roundtrips_high_sqnr() {
@@ -1417,5 +1765,45 @@ mod tests {
                 e4_val * gscale
             );
         }
+
+        // Verify calibration-free Hadamard Block-8 LDLQ improves H-weighted SQNR by > +1.5 dB
+        // (using a non-power-of-2 sparse pattern so H_256 diag(d) H_256 has strong cross-block coupling).
+        let mut d_aniso = [0.05f32; 256];
+        for (i, slot) in d_aniso.iter_mut().enumerate() {
+            if (i * 37 + 11) % 5 == 0 {
+                *slot = 10.0;
+            }
+        }
+        let (l_mat, inv_diag) = build_hadamard_ldlq_factors_256(&d_aniso, ABSVQ_LDLQ_DAMP);
+        let mut orig_rot = orig;
+        fwht_256_inplace(&mut orig_rot);
+        let mut p16_ldlq = vec![0u8; 48];
+        let s16_ldlq = [encode_chunk_absvq8d16_ldlq(
+            &orig_rot,
+            &l_mat,
+            &inv_diag,
+            &cb16,
+            &mut p16_ldlq,
+        )];
+        let dq16_ldlq = dequant_row_absvq8d16(&p16_ldlq, &s16_ldlq, ABSVQ_8D16_CB, 8);
+        let sig_h: f32 = orig.iter().zip(&d_aniso).map(|(a, d)| a * a * d).sum();
+        let nse_base_h: f32 = orig
+            .iter()
+            .zip(&dq16)
+            .zip(&d_aniso)
+            .map(|((a, b), d)| (a - b).powi(2) * d)
+            .sum();
+        let nse_ldlq_h: f32 = orig
+            .iter()
+            .zip(&dq16_ldlq)
+            .zip(&d_aniso)
+            .map(|((a, b), d)| (a - b).powi(2) * d)
+            .sum();
+        let snr_base_h = 10.0 * (sig_h / nse_base_h).log10();
+        let snr_ldlq_h = 10.0 * (sig_h / nse_ldlq_h).log10();
+        assert!(
+            snr_ldlq_h > snr_base_h + 1.5,
+            "LDLQ H-weighted SQNR ({snr_ldlq_h:.2} dB) should beat unweighted ({snr_base_h:.2} dB) by > 1.5 dB"
+        );
     }
 }

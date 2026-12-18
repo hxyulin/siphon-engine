@@ -1026,6 +1026,148 @@ mod cuda {
     #[expect(
         clippy::cast_precision_loss,
         clippy::too_many_lines,
+        reason = "exact full-vocabulary FP64 teacher-forcing PPL and KL evaluation on CUDA"
+    )]
+    fn run_m5_eval_ppl(
+        model: &mut Mistral5CudaModel,
+        tokens: &[u32],
+        save_ref: Option<&Path>,
+        compare_ref: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        if tokens.len() < 2 {
+            anyhow::bail!("--eval-ppl requires at least 2 prompt tokens");
+        }
+        model.reset()?;
+        let mut writer = match save_ref {
+            Some(p) => Some(std::io::BufWriter::new(
+                fs::File::create(p).with_context(|| format!("creating {}", p.display()))?,
+            )),
+            None => None,
+        };
+        let mut reader = match compare_ref {
+            Some(p) => Some(std::io::BufReader::new(
+                fs::File::open(p).with_context(|| format!("opening {}", p.display()))?,
+            )),
+            None => None,
+        };
+
+        let n_pos = tokens.len() - 1;
+        let t0 = Instant::now();
+        let mut nll_sum = 0.0f64;
+        let mut ent_sum = 0.0f64;
+        let mut ref_nll_sum = 0.0f64;
+        let mut kl_sum = 0.0f64;
+        let mut kl_max = 0.0f64;
+        let mut top1_ok = 0usize;
+        let mut top5_ok = 0usize;
+        let mut lp_buf: Vec<f32> = Vec::new();
+        let mut ref_raw: Vec<u8> = Vec::new();
+
+        for i in 0..n_pos {
+            let logits = if i == 0 {
+                model.prefill(&tokens[..1])?
+            } else {
+                model.step(tokens[i])?
+            };
+            let v_len = logits.len();
+            if lp_buf.len() != v_len {
+                lp_buf.resize(v_len, 0.0);
+                ref_raw.resize(v_len * 4, 0);
+            }
+            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum_exp = 0.0f64;
+            for &l in logits {
+                sum_exp += f64::from(l - max_l).exp();
+            }
+            let lse = f64::from(max_l) + sum_exp.ln();
+
+            let mut ent = 0.0f64;
+            let mut best_q_idx = 0usize;
+            let mut best_q_val = f32::NEG_INFINITY;
+            for (v, &l) in logits.iter().enumerate() {
+                let lp = f64::from(l) - lse;
+                let lp32 = lp as f32;
+                lp_buf[v] = lp32;
+                ent -= lp.exp() * lp;
+                if lp32 > best_q_val {
+                    best_q_val = lp32;
+                    best_q_idx = v;
+                }
+            }
+            let target = tokens[i + 1] as usize;
+            nll_sum += -f64::from(lp_buf[target]);
+            ent_sum += ent;
+
+            if let Some(w) = writer.as_mut() {
+                use std::io::Write as _;
+                for &lp32 in &lp_buf {
+                    w.write_all(&lp32.to_le_bytes())?;
+                }
+            }
+            if let Some(r) = reader.as_mut() {
+                use std::io::Read as _;
+                r.read_exact(&mut ref_raw)?;
+                let mut kl = 0.0f64;
+                let mut top5: [(f32, usize); 5] = [(f32::NEG_INFINITY, 0); 5];
+                for (v, &chunk) in ref_raw.as_chunks::<4>().0.iter().enumerate() {
+                    let r_lp = f32::from_le_bytes(chunk);
+                    let r_lp64 = f64::from(r_lp);
+                    let q_lp64 = f64::from(lp_buf[v]);
+                    kl += r_lp64.exp() * (r_lp64 - q_lp64);
+                    if r_lp > top5[4].0 {
+                        top5[4] = (r_lp, v);
+                        let mut k = 4;
+                        while k > 0 && top5[k].0 > top5[k - 1].0 {
+                            top5.swap(k, k - 1);
+                            k -= 1;
+                        }
+                    }
+                    if v == target {
+                        ref_nll_sum += -r_lp64;
+                    }
+                }
+                let kl = kl.max(0.0);
+                kl_sum += kl;
+                kl_max = kl_max.max(kl);
+                if best_q_idx == top5[0].1 {
+                    top1_ok += 1;
+                }
+                if top5.iter().any(|&(_, idx)| idx == best_q_idx) {
+                    top5_ok += 1;
+                }
+            }
+        }
+        if let Some(mut w) = writer {
+            use std::io::Write as _;
+            w.flush()?;
+        }
+
+        let elapsed = t0.elapsed().as_secs_f64();
+        let mean_nll = nll_sum / n_pos as f64;
+        let ppl = mean_nll.exp();
+        let mean_ent = ent_sum / n_pos as f64;
+        println!(
+            "EvalPPL: {n_pos} positions in {:.2}s ({:.1} tok/s) | NLL={mean_nll:.5} | PPL={ppl:.4} | Entropy={mean_ent:.4}",
+            elapsed,
+            n_pos as f64 / elapsed
+        );
+        if compare_ref.is_some() {
+            let ref_ppl = (ref_nll_sum / n_pos as f64).exp();
+            let mean_kl = kl_sum / n_pos as f64;
+            let top1_pct = 100.0 * top1_ok as f64 / n_pos as f64;
+            let top5_pct = 100.0 * top5_ok as f64 / n_pos as f64;
+            println!(
+                "EvalKL:  MeanKL={mean_kl:.6} | MaxKL={kl_max:.4} | Top1={top1_pct:.2}% ({top1_ok}/{n_pos}) | Top5={top5_pct:.2}% | RefPPL={ref_ppl:.4} | dPPL={:+.4} ({:+.2}%)",
+                ppl - ref_ppl,
+                100.0 * (ppl - ref_ppl) / ref_ppl
+            );
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::too_many_lines,
         reason = "standalone CUDA Mistral 5 benchmark & MTP parity entrypoint"
     )]
     fn run_mistral5_cuda(args: &Args) -> anyhow::Result<()> {
@@ -1049,6 +1191,9 @@ mod cuda {
         };
         let moe_precision = Mistral5MoePrecision::from_cli_str(&args.experts);
 
+        let is_eval_ppl = args.eval_ppl
+            || args.save_ref_logprobs.is_some()
+            || args.compare_ref_logprobs.is_some();
         let prompt_ids: Vec<u32> = if let Some(path) = &args.tokens_file {
             parse_tokens_file(path)?
         } else if let Some(raw) = &args.tokens {
@@ -1064,10 +1209,16 @@ mod cuda {
                 .prompt
                 .as_deref()
                 .unwrap_or("What is 2 + 2? Answer concisely.");
-            let effort = (!args.reasoning_effort.eq_ignore_ascii_case("none")
-                && !args.reasoning_effort.eq_ignore_ascii_case("off"))
-            .then_some(args.reasoning_effort.as_str());
-            tok.encode_chat(None, prompt_text, effort)
+            if is_eval_ppl && args.reasoning_effort == "none" && args.system.is_none() {
+                let mut ids = vec![1u32];
+                ids.extend(tok.encode_text(prompt_text));
+                ids
+            } else {
+                let effort = (!args.reasoning_effort.eq_ignore_ascii_case("none")
+                    && !args.reasoning_effort.eq_ignore_ascii_case("off"))
+                .then_some(args.reasoning_effort.as_str());
+                tok.encode_chat(args.system.as_deref(), prompt_text, effort)
+            }
         };
 
         let capacity = args
@@ -1106,6 +1257,15 @@ mod cuda {
             prompt_ids.len(),
             args.steps,
         );
+
+        if is_eval_ppl {
+            return run_m5_eval_ppl(
+                &mut model,
+                &prompt_ids,
+                args.save_ref_logprobs.as_deref(),
+                args.compare_ref_logprobs.as_deref(),
+            );
+        }
 
         let stats = run_m5_one(
             &mut model,

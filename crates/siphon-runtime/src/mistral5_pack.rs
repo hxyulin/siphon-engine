@@ -24,8 +24,9 @@ use serde::Serialize;
 use siphon::{Checkpoint, Mistral5Config, Mistral5FfnType, canonicalize_weight_name};
 
 use crate::absvq::{
-    BlockMoeQuantSpec, Mistral5KvPrecision, Mistral5MoePrecision, MoeMatrixFormat,
-    SiphonQuantManifest, quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab,
+    ABSVQ_LDLQ_DAMP, BlockMoeQuantSpec, Mistral5KvPrecision, Mistral5MoePrecision, MoeMatrixFormat,
+    NEMO_EARLY_LDLQ_W2_BLOCKS, SiphonQuantManifest, compute_w1_row_norm4_from_mxfp4,
+    quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab, quantize_mxfp4_slab_to_absvq8d16_ldlq,
 };
 
 /// Maximum uncompressed tensor bytes per output `.safetensors` shard (~4.2 GiB < 5 GB HF limit).
@@ -313,7 +314,8 @@ pub(crate) mod metal_enc {
 
     use crate::{
         absvq::{
-            ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, MoeMatrixFormat, quantize_mxfp4_slab,
+            ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, MoeMatrixFormat,
+            build_hadamard_ldlq_factors_256, quantize_mxfp4_slab,
         },
         metal::device::{MetalDevice, MetalLibrary, MetalPipeline},
     };
@@ -734,6 +736,191 @@ kernel void pack_absvq8d16_slab(
         }
     }
 }
+
+struct LdlqParams {
+    uint n_exp;
+    uint rows_per_exp;
+    uint k;
+};
+
+kernel void pack_absvq8d16_ldlq_slab(
+    device const uchar* mxfp4_q  [[buffer(0)]],
+    device const uchar* mxfp4_s  [[buffer(1)]],
+    device const uchar* cb_u8    [[buffer(2)]],
+    device const float* l_mats   [[buffer(3)]],
+    device const float* inv_diag [[buffer(4)]],
+    device uchar* out_q          [[buffer(5)]],
+    device half* out_s           [[buffer(6)]],
+    constant LdlqParams& p       [[buffer(7)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint sg                      [[simdgroup_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]]
+) {
+    threadgroup float4 s_cb0[16];
+    threadgroup float4 s_cb1[16];
+    threadgroup float s_hn2[16];
+    threadgroup float s_w[4][256];
+    threadgroup float s_c[4][256];
+    threadgroup float s_ej[4][8];
+    if (tid < 16u) {
+        uchar4 c0b = *(device const uchar4*)(cb_u8 + tid * 8u);
+        uchar4 c1b = *(device const uchar4*)(cb_u8 + tid * 8u + 4u);
+        float4 c0f = float4(c0b) * 0.015625f;
+        float4 c1f = float4(c1b) * 0.015625f;
+        s_cb0[tid] = c0f;
+        s_cb1[tid] = c1f;
+        s_hn2[tid] = 0.5f * (dot(c0f, c0f) + dot(c1f, c1f));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row = tgid.x * 4u + sg;
+    uint total_rows = p.n_exp * p.rows_per_exp;
+    if (row >= total_rows) return;
+    uint exp_idx = row / p.rows_per_exp;
+    uint ch = tgid.y;
+    uint n_chunks = p.k >> 8u;
+    uint c0 = ch << 8u;
+    uint chunk_id = exp_idx * n_chunks + ch;
+
+    device const uchar* q_row = mxfp4_q + ulong(row) * ulong(p.k >> 1u);
+    device const uchar* s_row = mxfp4_s + ulong(row) * ulong(p.k >> 5u);
+    device const float* L = l_mats + ulong(chunk_id) * 65536ul;
+    device const float* invL = inv_diag + ulong(chunk_id) * 2048ul;
+
+    float w_rot[8];
+    load_mxfp4_chunk(q_row, s_row, c0, lane, w_rot);
+    fwht256_simd(w_rot, lane);
+
+    float sq = 0.0f;
+    for (uint k = 0u; k < 8u; ++k) {
+        s_w[sg][lane * 8u + k] = w_rot[k];
+        sq = fma(w_rot[k], w_rot[k], sq);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rms = max(sqrt(simd_sum(sq) / 256.0f), 1e-8f);
+
+    // Precompute wl[0..8] = (w_rot @ L)[lane*8 .. lane*8+7]
+    float wl[8];
+    for (uint k = 0u; k < 8u; ++k) {
+        uint col = lane * 8u + k;
+        float acc = 0.0f;
+        for (uint r = col; r < 256u; ++r) {
+            acc = fma(s_w[sg][r], L[r * 256u + col], acc);
+        }
+        wl[k] = acc;
+    }
+
+    uint best_idx = 0u;
+    uint best_sgn = 0u;
+    half best_sc = half(rms);
+    float best_err = 1e30f;
+
+    for (uint mi = 0u; mi < 9u; ++mi) {
+        float s = float(half(rms * GRID9[mi]));
+        float inv_s = (s > 1e-12f) ? (1.0f / s) : 0.0f;
+        float r_acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        uint cur_idx = 0u;
+        uint cur_sgn = 0u;
+
+        for (int jj = 31; jj >= 0; --jj) {
+            uint j = uint(jj);
+            if (lane == j) {
+                float wt[8];
+                if (j < 31u) {
+                    device const float* inv_j = invL + j * 64u;
+                    for (uint k = 0u; k < 8u; ++k) {
+                        float corr = 0.0f;
+                        for (uint a = k; a < 8u; ++a) {
+                            corr = fma(r_acc[a], inv_j[a * 8u + k], corr);
+                        }
+                        wt[k] = w_rot[k] - corr;
+                    }
+                } else {
+                    for (uint k = 0u; k < 8u; ++k) wt[k] = w_rot[k];
+                }
+                uint sgn = 0u;
+                float aw[8];
+                for (uint k = 0u; k < 8u; ++k) {
+                    if (wt[k] < 0.0f) sgn |= (1u << k);
+                    aw[k] = fabs(wt[k]) * inv_s;
+                }
+                float4 a0 = float4(aw[0], aw[1], aw[2], aw[3]);
+                float4 a1 = float4(aw[4], aw[5], aw[6], aw[7]);
+                float bs = -1e30f;
+                uint idx = 0u;
+                for (uint i = 0u; i < 16u; ++i) {
+                    float sc = dot(s_cb0[i], a0) + dot(s_cb1[i], a1) - s_hn2[i];
+                    if (sc > bs) { bs = sc; idx = i; }
+                }
+                cur_idx = idx;
+                cur_sgn = sgn;
+                float4 c0f = s_cb0[idx];
+                float4 c1f = s_cb1[idx];
+                float cv[8] = { c0f.x, c0f.y, c0f.z, c0f.w, c1f.x, c1f.y, c1f.z, c1f.w };
+                for (uint k = 0u; k < 8u; ++k) {
+                    float cs = ((sgn & (1u << k)) != 0u) ? -cv[k] : cv[k];
+                    s_c[sg][j * 8u + k] = cs;
+                    s_ej[sg][k] = cs * s - w_rot[k];
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane < j) {
+                uint base_r = j * 8u;
+                uint base_c = lane * 8u;
+                for (uint a = 0u; a < 8u; ++a) {
+                    float ea = s_ej[sg][a];
+                    device const float* lr = L + (base_r + a) * 256u + base_c;
+                    for (uint k = 0u; k < 8u; ++k) {
+                        r_acc[k] = fma(ea, lr[k], r_acc[k]);
+                    }
+                }
+            }
+        }
+
+        // Compute cl[0..8] = (c_signed @ L)[lane*8 .. lane*8+7]
+        float cl[8];
+        float l_num = 0.0f;
+        float l_den = 0.0f;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint col = lane * 8u + k;
+            float acc = 0.0f;
+            for (uint r = col; r < 256u; ++r) {
+                acc = fma(s_c[sg][r], L[r * 256u + col], acc);
+            }
+            cl[k] = acc;
+            l_num = fma(wl[k], acc, l_num);
+            l_den = fma(acc, acc, l_den);
+        }
+        float g_num = simd_sum(l_num);
+        float g_den = simd_sum(l_den);
+        half s_opt_h = half((g_den > 1e-12f) ? (g_num / g_den) : rms);
+        float s_opt = float(s_opt_h);
+        float l_err = 0.0f;
+        for (uint k = 0u; k < 8u; ++k) {
+            float d = cl[k] * s_opt - wl[k];
+            l_err = fma(d, d, l_err);
+        }
+        float err = simd_sum(l_err);
+        if (err < best_err) {
+            best_err = err;
+            best_sc = s_opt_h;
+            best_idx = cur_idx;
+            best_sgn = cur_sgn;
+        }
+    }
+
+    uint pair_idx = simd_shuffle_xor(best_idx, 1u);
+    device uchar* ch_out = out_q + ulong(row) * ulong(n_chunks * 48u) + ulong(ch) * 48ul;
+    if ((lane & 1u) == 0u) {
+        ch_out[lane >> 1u] = uchar((best_idx & 0xfu) | ((pair_idx & 0xfu) << 4u));
+    }
+    ch_out[16u + lane] = uchar(best_sgn);
+    if (lane == 0u) {
+        out_s[ulong(row) * ulong(n_chunks) + ulong(ch)] = best_sc;
+    }
+}
 ";
 
     #[repr(C)]
@@ -746,12 +933,21 @@ kernel void pack_absvq8d16_slab(
         n_cd: u32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LdlqParams {
+        n_exp: u32,
+        rows_per_exp: u32,
+        k: u32,
+    }
+
     pub(crate) struct MetalPacker {
         dev: MetalDevice,
         _lib: MetalLibrary,
         p_4d256: MetalPipeline,
         p_8d256: MetalPipeline,
         p_8d16: MetalPipeline,
+        p_8d16_ldlq: MetalPipeline,
         cb_4d256: crate::metal::device::MetalBuffer,
         cb_8d256: crate::metal::device::MetalBuffer,
         cb_8d16: crate::metal::device::MetalBuffer,
@@ -766,6 +962,7 @@ kernel void pack_absvq8d16_slab(
             let p_4d256 = dev.create_pipeline(&lib, "pack_absvq4d256_slab")?;
             let p_8d256 = dev.create_pipeline(&lib, "pack_absvq8d256_slab")?;
             let p_8d16 = dev.create_pipeline(&lib, "pack_absvq8d16_slab")?;
+            let p_8d16_ldlq = dev.create_pipeline(&lib, "pack_absvq8d16_ldlq_slab")?;
             let cb_4d256 = dev.buffer_from_bytes(ABSVQ_4D256_CB)?;
             let cb_8d256 = dev.buffer_from_bytes(ABSVQ_256_CB)?;
             let cb_8d16 = dev.buffer_from_bytes(ABSVQ_8D16_CB)?;
@@ -783,12 +980,128 @@ kernel void pack_absvq8d16_slab(
                 p_4d256,
                 p_8d256,
                 p_8d16,
+                p_8d16_ldlq,
                 cb_4d256,
                 cb_8d256,
                 cb_8d16,
                 grid_mode,
                 n_cd,
             })
+        }
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::too_many_arguments,
+            reason = "dimensions fit in u32; explicit slab buffers and expert dimensions"
+        )]
+        pub(crate) fn encode_w2_ldlq_slab(
+            &self,
+            w2_q: &[u8],
+            w2_s: &[u8],
+            w1_norm4: &[f32],
+            n_exp: usize,
+            rows_per_exp: usize,
+            k: usize,
+            damp: f32,
+        ) -> Result<(Vec<u8>, Vec<u8>, f32)> {
+            let n_chunks = k / 256;
+            let row_bytes = n_chunks * 48;
+            let n_rows = n_exp * rows_per_exp;
+            let mut full_q = vec![0u8; n_rows * row_bytes];
+            let mut full_s = vec![0u8; n_rows * n_chunks * 2];
+
+            // Batch 64 experts per GPU dispatch (~256 MiB Cholesky L scratch).
+            let batch_exp = 64usize;
+            let q_exp_bytes = rows_per_exp * (k / 2);
+            let s_exp_bytes = rows_per_exp * (k / 32);
+            let payload_exp_bytes = rows_per_exp * row_bytes;
+            let scale_exp_bytes = rows_per_exp * n_chunks * 2;
+            let n_threads = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(batch_exp);
+
+            let mut e0 = 0usize;
+            while e0 < n_exp {
+                let take_e = batch_exp.min(n_exp - e0);
+                let total_chunks = take_e * n_chunks;
+                let mut l_all = vec![0.0f32; total_chunks * 65536];
+                let mut inv_all = vec![0.0f32; total_chunks * 2048];
+
+                // Build 256x256 lower Cholesky + 8x8 inv_diag in parallel across CPU cores (~0.02s/batch).
+                let per_t = take_e.div_ceil(n_threads);
+                std::thread::scope(|scope| {
+                    let mut l_rem = l_all.as_mut_slice();
+                    let mut i_rem = inv_all.as_mut_slice();
+                    let mut le0 = 0usize;
+                    while le0 < take_e {
+                        let t_e = per_t.min(take_e - le0);
+                        let (l_sl, l_next) = l_rem.split_at_mut(t_e * n_chunks * 65536);
+                        let (i_sl, i_next) = i_rem.split_at_mut(t_e * n_chunks * 2048);
+                        l_rem = l_next;
+                        i_rem = i_next;
+                        let ge_start = e0 + le0;
+                        le0 += t_e;
+                        scope.spawn(move || {
+                            for te in 0..t_e {
+                                let d_exp = &w1_norm4[(ge_start + te) * k..(ge_start + te + 1) * k];
+                                for ch in 0..n_chunks {
+                                    let mut d_ch = [0.0f32; 256];
+                                    d_ch.copy_from_slice(&d_exp[ch * 256..(ch + 1) * 256]);
+                                    let (lm, id) = build_hadamard_ldlq_factors_256(&d_ch, damp);
+                                    let cid = te * n_chunks + ch;
+                                    l_sl[cid * 65536..(cid + 1) * 65536].copy_from_slice(&lm);
+                                    i_sl[cid * 2048..(cid + 1) * 2048].copy_from_slice(&id);
+                                }
+                            }
+                        });
+                    }
+                });
+
+                let b_q = self
+                    .dev
+                    .buffer_from_bytes(&w2_q[e0 * q_exp_bytes..(e0 + take_e) * q_exp_bytes])?;
+                let b_s = self
+                    .dev
+                    .buffer_from_bytes(&w2_s[e0 * s_exp_bytes..(e0 + take_e) * s_exp_bytes])?;
+                let l_bytes: Vec<u8> = l_all.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let inv_bytes: Vec<u8> = inv_all.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let b_l = self.dev.buffer_from_bytes(&l_bytes)?;
+                let b_inv = self.dev.buffer_from_bytes(&inv_bytes)?;
+                let out_q = self.dev.alloc_buffer(take_e * payload_exp_bytes)?;
+                let out_s = self.dev.alloc_buffer(take_e * scale_exp_bytes)?;
+                let params = LdlqParams {
+                    n_exp: take_e as u32,
+                    rows_per_exp: rows_per_exp as u32,
+                    k: k as u32,
+                };
+                let mut cmd = self.dev.begin_cmd()?;
+                cmd.dispatch(
+                    &self.p_8d16_ldlq,
+                    (
+                        ((take_e * rows_per_exp) as u32).div_ceil(4),
+                        n_chunks as u32,
+                        1,
+                    ),
+                    (128, 1, 1),
+                    &[
+                        (&b_q, 0),
+                        (&b_s, 0),
+                        (&self.cb_8d16, 0),
+                        (&b_l, 0),
+                        (&b_inv, 0),
+                        (&out_q, 0),
+                        (&out_s, 0),
+                    ],
+                    Some(&params),
+                );
+                cmd.commit_and_wait()?;
+                full_q[e0 * payload_exp_bytes..(e0 + take_e) * payload_exp_bytes]
+                    .copy_from_slice(out_q.as_bytes());
+                full_s[e0 * scale_exp_bytes..(e0 + take_e) * scale_exp_bytes]
+                    .copy_from_slice(out_s.as_bytes());
+                e0 += take_e;
+            }
+            Ok((full_q, full_s, 1.0))
         }
 
         #[expect(clippy::cast_possible_truncation, reason = "dimensions fit in u32")]
@@ -1041,13 +1354,62 @@ pub fn pack_mistral5_checkpoint(
             mc.expert_latent_dim,
             w1_fmt,
         )?;
-        let (q2, s2, gs2) = encode(
-            &h_w2_q,
-            &h_w2_s,
-            n_exp * mc.expert_latent_dim,
-            mc.expert_hidden_dim,
-            w2_fmt,
-        )?;
+        let use_early_ldlq = w2_fmt == MoeMatrixFormat::AbsVq8d16
+            && gshift == 8
+            && block_idx.is_some_and(|b| NEMO_EARLY_LDLQ_W2_BLOCKS.contains(&b));
+        let (q2, s2, gs2) = if use_early_ldlq {
+            let w1_norm4 = compute_w1_row_norm4_from_mxfp4(
+                &h_w1_q,
+                &h_w1_s,
+                n_exp * mc.expert_hidden_dim,
+                mc.expert_latent_dim,
+            );
+            #[cfg(target_os = "macos")]
+            let res = if let Some(gp) = gpu_packer.as_ref() {
+                gp.encode_w2_ldlq_slab(
+                    &h_w2_q,
+                    &h_w2_s,
+                    &w1_norm4,
+                    n_exp,
+                    mc.expert_latent_dim,
+                    mc.expert_hidden_dim,
+                    ABSVQ_LDLQ_DAMP,
+                )?
+            } else {
+                let (q, s) = quantize_mxfp4_slab_to_absvq8d16_ldlq(
+                    &h_w2_q,
+                    &h_w2_s,
+                    &w1_norm4,
+                    n_exp,
+                    mc.expert_latent_dim,
+                    mc.expert_hidden_dim,
+                    ABSVQ_LDLQ_DAMP,
+                );
+                (q, s, 1.0)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let res = {
+                let (q, s) = quantize_mxfp4_slab_to_absvq8d16_ldlq(
+                    &h_w2_q,
+                    &h_w2_s,
+                    &w1_norm4,
+                    n_exp,
+                    mc.expert_latent_dim,
+                    mc.expert_hidden_dim,
+                    ABSVQ_LDLQ_DAMP,
+                );
+                (q, s, 1.0)
+            };
+            res
+        } else {
+            encode(
+                &h_w2_q,
+                &h_w2_s,
+                n_exp * mc.expert_latent_dim,
+                mc.expert_hidden_dim,
+                w2_fmt,
+            )?
+        };
 
         if recipe.contiguous_moe_slabs() {
             let s1_dtype = if w1_fmt == MoeMatrixFormat::Mxfp4 {
@@ -1239,7 +1601,9 @@ mod tests {
     #[expect(
         clippy::many_single_char_names,
         clippy::cast_possible_truncation,
-        reason = "compact matrix/SQNR test notation"
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "compact matrix/SQNR test notation across AbsVQ modes and Metal-vs-CPU LDLQ"
     )]
     fn metal_packer_matches_cpu_sqnr_across_all_absvq_modes() {
         let packer = metal_enc::MetalPacker::new().expect("MetalPacker");
@@ -1316,5 +1680,69 @@ mod tests {
                 "{fmt:?} Metal packer SQNR {snr:.2} dB < {min_snr}"
             );
         }
+
+        // Verify Metal GPU Block-8 LDLQ matches CPU LDLQ H-weighted SQNR and beats unweighted 8D-16.
+        let n_exp = 2usize;
+        let rows_per_exp = 8usize;
+        let mut d_aniso = vec![0.05f32; n_exp * k];
+        for (i, slot) in d_aniso.iter_mut().enumerate() {
+            if (i * 37 + 11) % 5 == 0 {
+                *slot = 10.0;
+            }
+        }
+        let (gpu_q, gpu_s, _) = packer
+            .encode_w2_ldlq_slab(&q, &s, &d_aniso, n_exp, rows_per_exp, k, ABSVQ_LDLQ_DAMP)
+            .expect("gpu ldlq");
+        let (cpu_q, cpu_s) = quantize_mxfp4_slab_to_absvq8d16_ldlq(
+            &q,
+            &s,
+            &d_aniso,
+            n_exp,
+            rows_per_exp,
+            k,
+            ABSVQ_LDLQ_DAMP,
+        );
+        let (base_q, base_s, _) = packer
+            .encode_slab(&q, &s, n_rows, k, MoeMatrixFormat::AbsVq8d16, 8)
+            .expect("gpu base");
+        let h_sqnr = |pq: &[u8], ps: &[u8]| -> f32 {
+            let scs: Vec<f16> = ps
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16::from_le_bytes(c))
+                .collect();
+            let rb = (k / 256) * 48;
+            let mut sig = 0.0f64;
+            let mut nse = 0.0f64;
+            for r in 0..n_rows {
+                let e = r / rows_per_exp;
+                let dq = dequant_row_absvq8d16(
+                    &pq[r * rb..(r + 1) * rb],
+                    &scs[r * (k >> 8)..(r + 1) * (k >> 8)],
+                    ABSVQ_8D16_CB,
+                    8,
+                );
+                for c in 0..k {
+                    let a = f64::from(ref_f32[r * k + c]);
+                    let b = f64::from(dq[c]);
+                    let w = f64::from(d_aniso[e * k + c]);
+                    sig += a * a * w;
+                    nse += (a - b) * (a - b) * w;
+                }
+            }
+            (10.0 * (sig / nse).log10()) as f32
+        };
+        let snr_base = h_sqnr(&base_q, &base_s);
+        let snr_cpu = h_sqnr(&cpu_q, &cpu_s);
+        let snr_gpu = h_sqnr(&gpu_q, &gpu_s);
+        assert!(
+            snr_gpu > snr_base + 1.5,
+            "Metal LDLQ H-SQNR {snr_gpu:.2} dB should beat unweighted {snr_base:.2} dB by > 1.5 dB"
+        );
+        assert!(
+            (snr_gpu - snr_cpu).abs() < 0.15,
+            "Metal LDLQ ({snr_gpu:.2} dB) should match CPU LDLQ ({snr_cpu:.2} dB)"
+        );
     }
 }
