@@ -92,7 +92,14 @@ pub const WIDE_MIN_CAPACITY: usize = 4096;
 /// all-8-head contiguous streaming kernel (`decode_step_fp4[_g32]_wide` + `decode_combine_wide`).
 /// Below this threshold, the single-launch `decode_step_fp4[_g32]` avoids the combiner launch
 /// and full-SM grid overhead.
-pub const WIDE_MIN_POSITION: usize = if cfg!(sm89) { 32_768 } else { 65_536 };
+#[must_use]
+pub fn wide_min_position() -> usize {
+    if crate::gpu::is_sm89_mode() {
+        32_768
+    } else {
+        65_536
+    }
+}
 /// Threads per block of the relative-bias kernel.
 const BIAS_BLOCK: u32 = 256;
 /// Most rows one [`Attention::prefill_attention`] call takes, `kPrefillMaxBlocks` blocks of
@@ -110,7 +117,13 @@ const PREFILL_SHARED_BYTES: u32 = 84_432;
 /// Dynamic shared memory of a warp-specialized prefill block (4-stage FP4 or 3-stage FP8
 /// K/VT ring on `sm_120a`; 3-stage E4M3 K/VT ring plus 2-stage raw K/V staging on `sm_89`),
 /// checked against `PrefillWsShared`'s `static_assert`s.
-const PREFILL_WS_SHARED_BYTES: u32 = if cfg!(sm89) { 89_088 } else { 86_016 };
+fn prefill_ws_shared_bytes() -> u32 {
+    if crate::gpu::is_sm89_mode() {
+        89_088
+    } else {
+        86_016
+    }
+}
 /// Maximum global `block_m` blocks across up to `BATCH_ROWS` packed slices totaling at most
 /// `MAX_PREFILL_ROWS` rows (`kPrefillPackedMaxBlocks` in `attention_prefill.cu`).
 pub const PREFILL_PACKED_MAX_BLOCKS: usize = 192;
@@ -135,12 +148,18 @@ const ROWS_QUERY_TILES: usize = 3;
 const ROWS_THREADS: u32 = 128;
 /// Dynamic shared memory of `attention_rows_bf16`, `attention_rows_fp8`,
 /// `attention_rows_fp4` and `attention_rows_fp4_g32`, the sizes of `RowsShared` in the kernel.
-const ROWS_SHARED_BYTES: [u32; 4] = [
-    32_768,
-    if cfg!(sm89) { 32_768 } else { 49_152 },
-    27_648,
-    26_112,
-];
+fn rows_shared_bytes() -> [u32; 4] {
+    [
+        32_768,
+        if crate::gpu::is_sm89_mode() {
+            32_768
+        } else {
+            49_152
+        },
+        27_648,
+        26_112,
+    ]
+}
 /// Kernel symbol suffixes in [`KvData::format_idx`] order.
 const FORMAT_SUFFIXES: [&str; 4] = ["bf16", "fp8", "fp4", "fp4_g32"];
 /// Minimum batch sequence count at which [`BatchSplitMode::Auto`] switches from exact
@@ -213,7 +232,7 @@ pub fn batch_split_blocks(sms: u32, seqs: usize, slots: usize, mode: BatchSplitM
         BatchSplitMode::Auto => {
             if seqs < BATCH_ADAPTIVE_MIN_SEQS {
                 max_splits
-            } else if cfg!(sm89) && sms <= 128 {
+            } else if crate::gpu::is_sm89_mode() && sms <= 128 {
                 // On sm_89 (128 SMs), capping adaptive split-K at 2 gives exact 1.0
                 // split/SM balance at B=8 (128 split + 64 recent = 192 CTAs, avoiding
                 // 2.5-CTA/SM imbalance and contention with side-stream `prefetch_l2_paced`)
@@ -343,7 +362,7 @@ fn load_with_smem(
     if smem > 0 {
         crate::ops::set_max_dynamic_smem(&function, smem as usize)?;
     }
-    if cfg!(sm89) && carveout100 {
+    if crate::gpu::is_sm89_mode() && carveout100 {
         // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
         // so 26-44 KiB/CTA kernels fit 2-3 CTAs/SM without carveout throttling.
         function.set_attribute(
@@ -399,25 +418,25 @@ fn load_rows_table(
                 load_with_smem(
                     module,
                     &format!("{prefix}_{}_{nt}", FORMAT_SUFFIXES[0]),
-                    ROWS_SHARED_BYTES[0],
+                    rows_shared_bytes()[0],
                     carveout,
                 )?,
                 load_with_smem(
                     module,
                     &format!("{prefix}_{}_{nt}", FORMAT_SUFFIXES[1]),
-                    ROWS_SHARED_BYTES[1],
+                    rows_shared_bytes()[1],
                     carveout,
                 )?,
                 load_with_smem(
                     module,
                     &format!("{prefix}_{}_{nt}", FORMAT_SUFFIXES[2]),
-                    ROWS_SHARED_BYTES[2],
+                    rows_shared_bytes()[2],
                     carveout,
                 )?,
                 load_with_smem(
                     module,
                     &format!("{prefix}_{}_{nt}", FORMAT_SUFFIXES[3]),
-                    ROWS_SHARED_BYTES[3],
+                    rows_shared_bytes()[3],
                     carveout,
                 )?,
             ])
@@ -529,19 +548,19 @@ impl Attention {
                 load_with_smem(
                     prefill,
                     "prefill_attention_fp8_mma",
-                    PREFILL_WS_SHARED_BYTES,
+                    prefill_ws_shared_bytes(),
                     false,
                 )?,
                 load_with_smem(
                     prefill,
                     "prefill_attention_fp4_mma",
-                    PREFILL_WS_SHARED_BYTES,
+                    prefill_ws_shared_bytes(),
                     false,
                 )?,
                 load_with_smem(
                     prefill,
                     "prefill_attention_fp4_g32_mma",
-                    PREFILL_WS_SHARED_BYTES,
+                    prefill_ws_shared_bytes(),
                     false,
                 )?,
             ],
@@ -559,7 +578,7 @@ impl Attention {
             )?,
             rows: load_rows_table(rows, "attention_rows")?,
             rows_tree: load_rows_table(rows, "attention_rows_tree")?,
-            batch: load_format_group(rows, "attention_batch", ROWS_SHARED_BYTES, true)?,
+            batch: load_format_group(rows, "attention_batch", rows_shared_bytes(), true)?,
             batch_verify: load_rows_table(rows, "attention_batch_verify")?,
             batch_nosplit: load_rows_table(rows, "attention_batch_nosplit")?,
             sms,
@@ -769,7 +788,7 @@ impl Attention {
         } else {
             &self.rows[nt_idx][fmt_idx]
         };
-        let smem = ROWS_SHARED_BYTES[fmt_idx];
+        let smem = rows_shared_bytes()[fmt_idx];
         let mut args = KernelArgs::default();
         args.ptr(q, stream).ptr(k, stream).ptr(v, stream);
         cache.data.push_args(&mut args, stream);
@@ -793,7 +812,7 @@ impl Attention {
                 .ptr_mut(tree.k_stage, stream)
                 .ptr_mut(tree.v_stage, stream);
         }
-        let min_splits = if cfg!(cluster16) {
+        let min_splits = if crate::gpu::is_cluster16() {
             ((3 * rows).min(24) as u32).saturating_sub(2).max(1)
         } else {
             12
@@ -910,7 +929,7 @@ impl Attention {
         let window = u32::try_from(like.window.unwrap_or(0)).context("window too large")?;
         let split_blocks = batch_split_blocks(self.sms, seqs, like.slots, mode);
         let format_idx = like.data.format_idx();
-        let smem = ROWS_SHARED_BYTES[format_idx];
+        let smem = rows_shared_bytes()[format_idx];
         let nt_idx = (3 * rows_per_seq).div_ceil(8) - 1;
         let mut args = KernelArgs::default();
         args.ptr(&q, stream)
@@ -957,7 +976,7 @@ impl Attention {
         // short recent blocks launch at `z = 0` and exit before split blocks fill the wave;
         // multi-wave grids keep `(kv_head, split, seq)` (signaled by `-split_blocks`) so
         // sequences stream contiguously in DRAM and combine early without row-buffer clashes.
-        let max_wave_ctas = if cfg!(sm89) && rows_per_seq == 1 {
+        let max_wave_ctas = if crate::gpu::is_sm89_mode() && rows_per_seq == 1 {
             3 * self.sms
         } else {
             2 * self.sms
@@ -1525,7 +1544,7 @@ impl Attention {
         // A sliding cache appends after attention, a global one before.
         let input_keys = u32::from(cache.window.is_some());
         ensure!(
-            crate::BLOCK_SCALED_MMA
+            crate::runtime_block_scaled_mma()
                 || !matches!(
                     (&*cache.data, products),
                     (
@@ -1599,7 +1618,7 @@ impl Attention {
                 1,
             ),
             shared_mem_bytes: if warp_specialized {
-                PREFILL_WS_SHARED_BYTES
+                prefill_ws_shared_bytes()
             } else {
                 PREFILL_SHARED_BYTES
             },
@@ -1622,19 +1641,19 @@ impl Attention {
             (KvData::Fp8 { .. }, Products::Fp8 | Products::Fp4) => (&self.prefill_mma[0], true),
             // On sm_89, `prefill_attention_fp4[_g32]_mma` runs the warp-specialized kernel:
             // producer warps decode NVFP4 keys/values to E4M3 while consumer warps run Ada FP8 MMA.
-            (KvData::Nvfp4 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
+            (KvData::Nvfp4 { .. }, Products::Fp8) if !crate::runtime_block_scaled_mma() => {
                 (&self.prefill_mma[1], true)
             }
-            (KvData::Nvfp4G32 { .. }, Products::Fp8) if !crate::BLOCK_SCALED_MMA => {
+            (KvData::Nvfp4G32 { .. }, Products::Fp8) if !crate::runtime_block_scaled_mma() => {
                 (&self.prefill_mma[2], true)
             }
             (KvData::Nvfp4 { .. }, Products::Bf16 | Products::Fp8) => (&self.prefill[2], false),
             (KvData::Nvfp4 { .. }, Products::Fp4) => {
-                (&self.prefill_mma[1], crate::BLOCK_SCALED_MMA)
+                (&self.prefill_mma[1], crate::runtime_block_scaled_mma())
             }
             (KvData::Nvfp4G32 { .. }, Products::Bf16 | Products::Fp8) => (&self.prefill[3], false),
             (KvData::Nvfp4G32 { .. }, Products::Fp4) => {
-                (&self.prefill_mma[2], crate::BLOCK_SCALED_MMA)
+                (&self.prefill_mma[2], crate::runtime_block_scaled_mma())
             }
         }
     }

@@ -162,11 +162,13 @@ const _: () = assert!(BATCH_FP8_DENSE_MIN_ROWS == siphon::memory::BATCH_FP8_DENS
 /// On `sm_120a`, fused norm-quant avoids extra launches so `m >= 16` wins; on `sm_89`,
 /// `LinearRows` is faster and BF16-exact at `B = 16` (no extra per-step quantize graph
 /// nodes), while `m >= 24` (`B = 32+`) wins with native FP8 MMA + split-K.
-pub(super) const BATCH_FP8_DENSE_DISPATCH_MIN_ROWS: usize = if cfg!(sm89) {
-    24
-} else {
-    BATCH_FP8_DENSE_MIN_ROWS
-};
+pub(super) fn batch_fp8_dense_dispatch_min_rows() -> usize {
+    if crate::gpu::is_sm89_mode() {
+        24
+    } else {
+        BATCH_FP8_DENSE_MIN_ROWS
+    }
+}
 /// Smallest batched/invariant row count that dispatches BF16 dense projections (without an
 /// FP8/MXFP8 copy) to BF16 tensor-core GEMMs (`Linear::gemm_bf16`) under `--prefill-dense fp8`.
 pub(super) const BATCH_BF16_GEMM_MIN_ROWS: usize = 48;
@@ -1199,7 +1201,7 @@ impl PrefillScratch {
                 arena.slice(stream, off_s, (prefill_dense_vals / 32).max(1)),
             )
         } else {
-            let dense_len = if rows >= 64 && crate::BLOCK_SCALED_MMA {
+            let dense_len = if rows >= 64 && crate::runtime_block_scaled_mma() {
                 rows * GATE_SLOTS * 2 * hidden
             } else if rows >= 64 {
                 rows * (MESSAGE_SLOTS * hidden).max(q_dims)
@@ -1282,7 +1284,7 @@ impl PrefillScratch {
             message_x: invariant
                 .then(|| zeros(stream, MESSAGE_SLOTS * looped * rows * hidden))
                 .transpose()?,
-            gate_down_msg: (!invariant || (!crate::BLOCK_SCALED_MMA && rows >= 64))
+            gate_down_msg: (!invariant || (!crate::runtime_block_scaled_mma() && rows >= 64))
                 .then(|| zeros(stream, looped * MESSAGE_SLOTS * rows * rank))
                 .transpose()?,
             bank_gram: off
@@ -6416,7 +6418,7 @@ impl Ctx {
                         invariant,
                         Some(&mut t.dense),
                     )?,
-                    3 if !crate::BLOCK_SCALED_MMA => {
+                    3 if !crate::runtime_block_scaled_mma() => {
                         let (d0, mut rest) = down.split_at_mut(mr);
                         let (d1, d2) = rest.split_at_mut(mr);
                         for (i, d_out) in [d0, d1, d2].into_iter().enumerate() {
@@ -7059,7 +7061,7 @@ impl Ctx {
             .context("prefill quantized scratch missing")?;
         self.group_rows(&rows(&t.indices, m, top_k), experts_scratch, m)?;
         let use_quant = self.expert_activations != ExpertActivations::Bf16;
-        if crate::BLOCK_SCALED_MMA && use_quant {
+        if crate::runtime_block_scaled_mma() && use_quant {
             let experts = &self.kernels.experts;
             let stream = &self.stream;
             {

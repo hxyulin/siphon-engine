@@ -12,7 +12,13 @@ use super::{Entry, MAX_PRODUCTS, RowsBatch, TILE_ROWS, ValidatedSegment, WeightK
 const NVFP4_WARP_SMEM: usize = 3 * TILE_ROWS * (128 + 16);
 /// Elements of `k` one NVFP4 stage reads, `kKPerStage` in `linear_nvfp4_rows.cu`.
 pub(super) const NVFP4_STAGE_K: usize = 256;
-pub(super) const TARGET_WARPS_NVFP4: usize = if cfg!(sm89) { 512 } else { 1024 };
+pub(super) fn target_warps_nvfp4() -> usize {
+    if crate::gpu::is_sm89_mode() {
+        512
+    } else {
+        1024
+    }
+}
 
 /// Kernel parameter: one segment per NVFP4 product, as `Segment` in `linear_nvfp4_rows.cu`.
 #[repr(C)]

@@ -1304,7 +1304,11 @@ impl Qwen4Ops {
             down_args.launch_pdl(stream, down_fn, down_cfg)?;
         }
 
-        let use_separate_reduce = if cfg!(sm89) { rows >= 4 } else { rows >= 2 };
+        let use_separate_reduce = if crate::gpu::is_sm89_mode() {
+            rows >= 4
+        } else {
+            rows >= 2
+        };
         let pre_down_ptr = if use_separate_reduce {
             let red_cfg = LaunchConfig {
                 grid_dim: (u32::try_from(rows)?, 1, 1),

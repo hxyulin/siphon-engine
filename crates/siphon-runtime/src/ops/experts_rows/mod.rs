@@ -285,7 +285,11 @@ impl ExpertsRows {
             // On sm_89, NVFP4 wide64 uses 209 regs (2 CTAs/SM) vs 168 regs (3 CTAs/SM) for wide;
             // keeping 32-pair wide through m <= 256 saves 0.34-0.62 ms at M=64..256. MXFP8 fits
             // 3 CTAs/SM in both wide (124 regs) and wide64 (158 regs), so it keeps > 32.
-            let wide64_min = if cfg!(sm89) && format != 1 { 256 } else { 32 };
+            let wide64_min = if crate::gpu::is_sm89_mode() && format != 1 {
+                256
+            } else {
+                32
+            };
             let use_wide64 = m > wide64_min;
             let chunk_cap = if use_wide64 {
                 WIDE64_BF16_CHUNK_CAP

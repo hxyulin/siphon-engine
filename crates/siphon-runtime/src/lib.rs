@@ -63,7 +63,10 @@ pub mod vmm;
 pub mod weights;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-pub use gpu::{BLOCK_SCALED_MMA, DeviceIn, DeviceOut, Gpu, HostMapped, MemoryUse};
+pub use gpu::{
+    BLOCK_SCALED_MMA, DeviceIn, DeviceOut, Gpu, GpuArchCaps, HostMapped, MemoryUse,
+    runtime_arch_caps, runtime_block_scaled_mma,
+};
 
 /// A hash of the compiled kernel images (or JIT target tag), recorded in prefix-cache entries.
 #[cfg(any(target_os = "linux", target_os = "windows"))]

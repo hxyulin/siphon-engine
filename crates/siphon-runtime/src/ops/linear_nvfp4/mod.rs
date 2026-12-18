@@ -16,11 +16,9 @@ use cudarc::driver::{
 };
 use half::bf16;
 
-#[cfg(not(sm89))]
-use crate::gpu::{TensorMap, encode_tma_2d};
 use crate::{
     DeviceIn, DeviceOut,
-    gpu::{Cubins, KernelArgs, cubin},
+    gpu::{Cubins, KernelArgs, TensorMap, cubin, encode_tma_2d},
     ops::linear::{Prefetch, Start, launch_by_value},
 };
 
@@ -45,36 +43,29 @@ pub const GEMM_ARGMAX_BN: usize = 128;
 /// - `sm_89`: 2 W chunks x 16,384 B + 2 scale slots x 2,048 B + 2 X stages x 4,096 B +
 ///   1,408 B table = 46,464 B (2 CTAs/SM with 100% carveout).
 /// - `sm_120a`: 3 stages x 13,824 B = 41,472 B (2 CTAs/SM).
-const GEMM_ARGMAX_SMEM: u32 = if cfg!(sm89) {
-    2 * 16_384 + 2 * 2_048 + 2 * 4_096 + 176 * 8
-} else {
-    3 * 13_824
-};
+const fn gemm_argmax_smem(sm89: bool) -> u32 {
+    if sm89 {
+        2 * 16_384 + 2 * 2_048 + 2 * 4_096 + 176 * 8
+    } else {
+        3 * 13_824
+    }
+}
 /// Blackwell `sm_120a` TMA warp-specialized NVFP4 GEMM constants:
 /// - `128x192`: `2x6+1` warps (416 threads), 4 stages x 23,040 B + 128 B mbarriers + 6,144 B
 ///   warp-local STG.128 epilogue = 98,432 B dynamic SMEM (1 CTA/SM).
 /// - `128x128`: `4x4+1` warps (544 threads), 5 stages x 18,432 B + 128 B mbarriers + 8,192 B
 ///   warp-local STG.128 epilogue = 100,480 B dynamic SMEM (1 CTA/SM).
-#[cfg(not(sm89))]
 const TMA_BM: usize = 128;
-#[cfg(not(sm89))]
 const TMA_BN_128: usize = 128;
-#[cfg(not(sm89))]
 const TMA_BN_192: usize = 192;
-#[cfg(not(sm89))]
 const TMA_THREADS_128: u32 = 544;
-#[cfg(not(sm89))]
 const TMA_THREADS_192: u32 = 416;
-#[cfg(not(sm89))]
 const TMA_128X128_SMEM: u32 = 5 * ((128 + 128) * 64 + (128 + 128) * 8) + 128 + 16 * 512;
-#[cfg(not(sm89))]
 const TMA_128X192_SMEM: u32 = 4 * ((128 + 192) * 64 + (128 + 192) * 8) + 128 + 12 * 512;
 /// Minimum Split-K tile-counter capacity and partial-slot capacity pre-allocated in
 /// [`Nvfp4Rows::new_dynamic`] on `sm_120a` (`512 * 64 * 128 = 4,194,304` floats = 16 MiB, also
 /// covering `sms * 128 * 192` Stream-K partials on RTX 5090).
-#[cfg(not(sm89))]
 const SPLITK_MAX_TILES: usize = 128;
-#[cfg(not(sm89))]
 const SPLITK_MIN_SLOTS: usize = 512;
 
 /// Scratch for quantized activation rows (`[rows, k]`), consumed by [`LinearNvfp4::gemm`] and
@@ -87,10 +78,8 @@ pub struct Nvfp4Rows {
     outer: CudaSlice<f32>,
     /// Shared F32 partial workspace for `sm_120a` Stream-K TMA and Split-K GEMMs
     /// (pre-allocated in [`Self::new_dynamic`] for 100% CUDA-graph safety).
-    #[cfg(not(sm89))]
     gemm_partials: Option<CudaSlice<f32>>,
     /// Self-resetting per-CTA / per-tile flags and split counters (`0` before/after each launch).
-    #[cfg(not(sm89))]
     gemm_flags: Option<CudaSlice<u32>>,
     rows: usize,
     k: usize,
@@ -110,15 +99,17 @@ impl Nvfp4Rows {
         max_rows: usize,
         max_elems: usize,
     ) -> anyhow::Result<Self> {
+        let sm89 = crate::gpu::is_sm89_mode();
         let cap_rows = max_rows.max(1);
         let cap_elems = max_elems.max(128).next_multiple_of(128);
-        let (values_len, scales_len) = if cfg!(sm89) {
+        let (values_len, scales_len) = if sm89 {
             (cap_elems, 1)
         } else {
             (cap_elems / 2, cap_elems / 16)
         };
-        #[cfg(not(sm89))]
-        let (gemm_partials, gemm_flags) = {
+        let (gemm_partials, gemm_flags) = if sm89 {
+            (None, None)
+        } else {
             let sms = usize::try_from(
                 stream
                     .context()
@@ -137,9 +128,7 @@ impl Nvfp4Rows {
             values: stream.alloc_zeros::<u8>(values_len)?,
             scales: stream.alloc_zeros::<u8>(scales_len)?,
             outer: stream.alloc_zeros::<f32>(cap_rows)?,
-            #[cfg(not(sm89))]
             gemm_partials,
-            #[cfg(not(sm89))]
             gemm_flags,
             rows: cap_rows,
             k: 0,
@@ -154,7 +143,7 @@ impl Nvfp4Rows {
             "NVFP4 activation scratch requires k multiple of 128, got {k}"
         );
         let cap = rows.max(1);
-        let (values_len, scales_len) = if cfg!(sm89) {
+        let (values_len, scales_len) = if crate::gpu::is_sm89_mode() {
             (cap * k, 1)
         } else {
             (cap * (k / 2), cap * (k / 16))
@@ -163,9 +152,7 @@ impl Nvfp4Rows {
             values: stream.alloc_zeros::<u8>(values_len)?,
             scales: stream.alloc_zeros::<u8>(scales_len)?,
             outer: stream.alloc_zeros::<f32>(cap)?,
-            #[cfg(not(sm89))]
             gemm_partials: None,
-            #[cfg(not(sm89))]
             gemm_flags: None,
             rows,
             k,
@@ -302,7 +289,6 @@ struct Batch {
 }
 
 /// Kernel parameter for `gemm_nvfp4_tma_{128x128,128x192}`, matching `Nvfp4TmaParams`.
-#[cfg(not(sm89))]
 #[repr(C, align(128))]
 #[derive(Clone, Copy, Default)]
 struct Nvfp4TmaParams {
@@ -322,7 +308,6 @@ struct Nvfp4TmaParams {
     total_tiles: i32,
     dp_tiles: i32,
 }
-#[cfg(not(sm89))]
 const _: () = assert!(size_of::<Nvfp4TmaParams>() == 384);
 
 /// One entry point, the `k` it serves, and the output rows one block covers.
@@ -344,14 +329,11 @@ pub struct LinearNvfp4 {
     quantize_acts: CudaFunction,
     gemm_64x128: CudaFunction,
     gemm_argmax_64x128: CudaFunction,
-    #[cfg(not(sm89))]
-    gemm_64x128_splitk: CudaFunction,
-    #[cfg(not(sm89))]
-    gemm_tma_128x128: CudaFunction,
-    #[cfg(not(sm89))]
-    gemm_tma_128x192: CudaFunction,
-    #[cfg(not(sm89))]
+    gemm_64x128_splitk: Option<CudaFunction>,
+    gemm_tma_128x128: Option<CudaFunction>,
+    gemm_tma_128x192: Option<CudaFunction>,
     sms: usize,
+    sm89: bool,
 }
 
 impl LinearNvfp4 {
@@ -365,6 +347,7 @@ impl LinearNvfp4 {
     }
 
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let sm89 = crate::gpu::is_sm89_mode();
         let module = cubins.load(ctx, "linear_nvfp4", cubin!("linear_nvfp4"))?;
         let load_fn = |name: &str| cubins.load_function(ctx, &module, name);
         let entry = |k, rows_per_block, name: &str| -> anyhow::Result<Entry> {
@@ -387,8 +370,9 @@ impl LinearNvfp4 {
         let argmax_max_blocks = (sms * resident).clamp(1, ARGMAX_MAX_BLOCKS);
         let gemm_64x128 = load_fn("gemm_nvfp4_64x128")?;
         let gemm_argmax_64x128 = load_fn("gemm_nvfp4_64x128_argmax")?;
-        #[cfg(not(sm89))]
-        let (gemm_64x128_splitk, gemm_tma_128x128, gemm_tma_128x192) = {
+        let (gemm_64x128_splitk, gemm_tma_128x128, gemm_tma_128x192) = if sm89 {
+            (None, None, None)
+        } else {
             let splitk = load_fn("gemm_nvfp4_64x128_splitk")?;
             let tma_128 = load_fn("gemm_nvfp4_tma_128x128")?;
             cubins.set_default_dynamic_smem(
@@ -402,9 +386,9 @@ impl LinearNvfp4 {
                 &tma_192,
                 usize::try_from(TMA_128X192_SMEM)?,
             )?;
-            (splitk, tma_128, tma_192)
+            (Some(splitk), Some(tma_128), Some(tma_192))
         };
-        if cfg!(sm89) {
+        if sm89 {
             for f in [&gemm_64x128, &gemm_argmax_64x128] {
                 f.set_attribute(
                     CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
@@ -424,14 +408,11 @@ impl LinearNvfp4 {
             quantize_acts: load_fn("quantize_nvfp4_acts")?,
             gemm_64x128,
             gemm_argmax_64x128,
-            #[cfg(not(sm89))]
             gemm_64x128_splitk,
-            #[cfg(not(sm89))]
             gemm_tma_128x128,
-            #[cfg(not(sm89))]
             gemm_tma_128x192,
-            #[cfg(not(sm89))]
             sms: sms.max(1),
+            sm89,
         })
     }
 
@@ -848,8 +829,8 @@ impl LinearNvfp4 {
             k > 0 && k.is_multiple_of(128),
             "NVFP4 GEMM requires k multiple of 128, got {k}"
         );
-        let need_vals = if cfg!(sm89) { m * k } else { m * (k / 2) };
-        let need_scales = if cfg!(sm89) { 0 } else { m * (k / 16) };
+        let need_vals = if self.sm89 { m * k } else { m * (k / 2) };
+        let need_scales = if self.sm89 { 0 } else { m * (k / 16) };
         ensure!(
             m > 0
                 && m <= scratch.outer.len()
@@ -922,8 +903,7 @@ impl LinearNvfp4 {
             (w_ptr | w_scales_ptr).is_multiple_of(16) && out_ptr.is_multiple_of(4),
             "misaligned NVFP4 raw GEMM pointers"
         );
-        #[cfg(not(sm89))]
-        {
+        if !self.sm89 {
             if m >= 256 && n >= 256 && k >= 512 {
                 // SAFETY: caller guarantees device buffer validity and prior `quantize_acts_raw`.
                 return unsafe {
@@ -1030,10 +1010,9 @@ impl LinearNvfp4 {
             (w_ptr | w_scales_ptr).is_multiple_of(16) && out_ptr.is_multiple_of(4),
             "misaligned NVFP4 TMA GEMM pointers"
         );
-        #[cfg(sm89)]
-        {
+        if self.sm89 {
             // SAFETY: caller guarantees device buffer validity and prior `quantize_acts_raw`.
-            unsafe {
+            return unsafe {
                 self.launch_gemm_64x128_raw(
                     stream,
                     w_ptr,
@@ -1046,40 +1025,41 @@ impl LinearNvfp4 {
                     ld,
                     k,
                 )
-            }
-        }
-        #[cfg(not(sm89))]
-        {
-            ensure!(
-                m <= scratch.outer.len()
-                    && scratch.values.len() >= m * (k / 2)
-                    && scratch.scales.len() >= m * (k / 16),
-                "NVFP4 scratch too small for TMA GEMM {m} x {k}"
-            );
-            let k_iters = k / 128;
-            let tiles_m = m.div_ceil(TMA_BM);
-            let tiles_192 = tiles_m * n.div_ceil(TMA_BN_192);
-            let use_192 = (n >= 1536 || (n >= 384 && n.is_multiple_of(TMA_BN_192)))
-                && (tiles_192 * k_iters >= self.sms);
-            let (func, tile_n, threads, shared) = if use_192 {
-                (
-                    &self.gemm_tma_128x192,
-                    TMA_BN_192,
-                    TMA_THREADS_192,
-                    TMA_128X192_SMEM,
-                )
-            } else {
-                (
-                    &self.gemm_tma_128x128,
-                    TMA_BN_128,
-                    TMA_THREADS_128,
-                    TMA_128X128_SMEM,
-                )
             };
-            let tiles = tiles_m * n.div_ceil(tile_n);
-            let (partials_ptr, flags_ptr, max_sk_ctas) = if let (Some(partials), Some(flags)) =
-                (&scratch.gemm_partials, &scratch.gemm_flags)
-            {
+        }
+        ensure!(
+            m <= scratch.outer.len()
+                && scratch.values.len() >= m * (k / 2)
+                && scratch.scales.len() >= m * (k / 16),
+            "NVFP4 scratch too small for TMA GEMM {m} x {k}"
+        );
+        let k_iters = k / 128;
+        let tiles_m = m.div_ceil(TMA_BM);
+        let tiles_192 = tiles_m * n.div_ceil(TMA_BN_192);
+        let use_192 = (n >= 1536 || (n >= 384 && n.is_multiple_of(TMA_BN_192)))
+            && (tiles_192 * k_iters >= self.sms);
+        let (func, tile_n, threads, shared) = if use_192 {
+            (
+                self.gemm_tma_128x192
+                    .as_ref()
+                    .context("gemm_tma_128x192 unavailable")?,
+                TMA_BN_192,
+                TMA_THREADS_192,
+                TMA_128X192_SMEM,
+            )
+        } else {
+            (
+                self.gemm_tma_128x128
+                    .as_ref()
+                    .context("gemm_tma_128x128 unavailable")?,
+                TMA_BN_128,
+                TMA_THREADS_128,
+                TMA_128X128_SMEM,
+            )
+        };
+        let tiles = tiles_m * n.div_ceil(tile_n);
+        let (partials_ptr, flags_ptr, max_sk_ctas) =
+            if let (Some(partials), Some(flags)) = (&scratch.gemm_partials, &scratch.gemm_flags) {
                 let (p_ptr, _) = partials.device_ptr(stream);
                 let (f_ptr, _) = flags.device_ptr(stream);
                 let cap = (partials.len() / (TMA_BM * tile_n)).min(flags.len());
@@ -1087,41 +1067,40 @@ impl LinearNvfp4 {
             } else {
                 (0u64, 0u64, 0usize)
             };
-            let (num_ctas, dp_tiles) = tma_streamk_schedule(tiles, k_iters, self.sms, max_sk_ctas);
+        let (num_ctas, dp_tiles) = tma_streamk_schedule(tiles, k_iters, self.sms, max_sk_ctas);
 
-            let (x_vals_ptr, _) = scratch.values.device_ptr(stream);
-            let (x_scales_ptr, _) = scratch.scales.device_ptr(stream);
-            let (x_outer_ptr, _) = scratch.outer.device_ptr(stream);
-            let tmap_w = encode_tma_2d(w_ptr, n, k / 2, u32::try_from(tile_n)?)?;
-            let tmap_x = encode_tma_2d(x_vals_ptr, m, k / 2, u32::try_from(TMA_BM)?)?;
-            let params = Nvfp4TmaParams {
-                tmap_w,
-                tmap_x,
-                w_scales: w_scales_ptr,
-                global_scale: w_outer_ptr,
-                x_scales: x_scales_ptr,
-                x_outer: x_outer_ptr,
-                out: out_ptr,
-                partials: partials_ptr,
-                flags: flags_ptr,
-                m: i32::try_from(m)?,
-                n: i32::try_from(n)?,
-                ld: i32::try_from(ld)?,
-                k: i32::try_from(k)?,
-                total_tiles: i32::try_from(tiles)?,
-                dp_tiles: i32::try_from(dp_tiles)?,
-            };
-            let config = LaunchConfig {
-                grid_dim: (u32::try_from(num_ctas)?, 1, 1),
-                block_dim: (threads, 1, 1),
-                shared_mem_bytes: shared,
-            };
-            // SAFETY: `params` matches `Nvfp4TmaParams`; `tmap_w` / `tmap_x` encode validated
-            // 16B-aligned `[n, k/2]` / `[m, k/2]` buffers with `SWIZZLE_64B`; when `dp_tiles <
-            // tiles`, `num_ctas <= max_sk_ctas <= sms` so `partials` and `flags` hold at least
-            // one slot per CTA and flags self-reset to 0 before completion.
-            unsafe { launch_by_value(stream, func, config, &params, false) }
-        }
+        let (x_vals_ptr, _) = scratch.values.device_ptr(stream);
+        let (x_scales_ptr, _) = scratch.scales.device_ptr(stream);
+        let (x_outer_ptr, _) = scratch.outer.device_ptr(stream);
+        let tmap_w = encode_tma_2d(w_ptr, n, k / 2, u32::try_from(tile_n)?)?;
+        let tmap_x = encode_tma_2d(x_vals_ptr, m, k / 2, u32::try_from(TMA_BM)?)?;
+        let params = Nvfp4TmaParams {
+            tmap_w,
+            tmap_x,
+            w_scales: w_scales_ptr,
+            global_scale: w_outer_ptr,
+            x_scales: x_scales_ptr,
+            x_outer: x_outer_ptr,
+            out: out_ptr,
+            partials: partials_ptr,
+            flags: flags_ptr,
+            m: i32::try_from(m)?,
+            n: i32::try_from(n)?,
+            ld: i32::try_from(ld)?,
+            k: i32::try_from(k)?,
+            total_tiles: i32::try_from(tiles)?,
+            dp_tiles: i32::try_from(dp_tiles)?,
+        };
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(num_ctas)?, 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: shared,
+        };
+        // SAFETY: `params` matches `Nvfp4TmaParams`; `tmap_w` / `tmap_x` encode validated
+        // 16B-aligned `[n, k/2]` / `[m, k/2]` buffers with `SWIZZLE_64B`; when `dp_tiles <
+        // tiles`, `num_ctas <= max_sk_ctas <= sms` so `partials` and `flags` hold at least
+        // one slot per CTA and flags self-reset to 0 before completion.
+        unsafe { launch_by_value(stream, func, config, &params, false) }
     }
 
     /// Launches the deterministic Split-K `64 x 128` Blackwell `mxf4nvf4` GEMM
@@ -1166,11 +1145,9 @@ impl LinearNvfp4 {
             (w_ptr | w_scales_ptr).is_multiple_of(16) && out_ptr.is_multiple_of(4),
             "misaligned NVFP4 Split-K GEMM pointers"
         );
-        #[cfg(sm89)]
-        {
-            let _ = split_k;
+        if self.sm89 || split_k <= 1 {
             // SAFETY: caller guarantees device buffer validity and prior `quantize_acts_raw`.
-            unsafe {
+            return unsafe {
                 self.launch_gemm_64x128_raw(
                     stream,
                     w_ptr,
@@ -1183,76 +1160,59 @@ impl LinearNvfp4 {
                     ld,
                     k,
                 )
-            }
-        }
-        #[cfg(not(sm89))]
-        {
-            if split_k <= 1 {
-                // SAFETY: caller guarantees device buffer validity and prior `quantize_acts_raw`.
-                return unsafe {
-                    self.launch_gemm_64x128_raw(
-                        stream,
-                        w_ptr,
-                        w_scales_ptr,
-                        w_outer_ptr,
-                        scratch,
-                        out_ptr,
-                        m,
-                        n,
-                        ld,
-                        k,
-                    )
-                };
-            }
-            let stages = k / 128;
-            ensure!(
-                split_k <= stages,
-                "split_k={split_k} exceeds k/128 stages={stages}"
-            );
-            let tiles_m = m.div_ceil(GEMM_ARGMAX_BM);
-            let tiles_n = n.div_ceil(GEMM_ARGMAX_BN);
-            let tiles = tiles_m * tiles_n;
-            let (Some(partials), Some(flags)) = (&scratch.gemm_partials, &scratch.gemm_flags)
-            else {
-                anyhow::bail!("NVFP4 Split-K GEMM requires Nvfp4Rows::new_dynamic scratch");
             };
-            let need_floats = tiles * split_k * GEMM_ARGMAX_BM * GEMM_ARGMAX_BN;
-            ensure!(
-                tiles <= flags.len() && need_floats <= partials.len(),
-                "NVFP4 Split-K workspace too small for tiles={tiles}, split_k={split_k}"
-            );
-            let g_config = LaunchConfig {
-                grid_dim: (
-                    u32::try_from(tiles_m)?,
-                    u32::try_from(tiles_n)?,
-                    u32::try_from(split_k)?,
-                ),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: GEMM_ARGMAX_SMEM,
-            };
-            let mut g_args = KernelArgs::default();
-            g_args
-                .u64(w_ptr)
-                .u64(w_scales_ptr)
-                .u64(w_outer_ptr)
-                .ptr(&scratch.values, stream)
-                .ptr(&scratch.scales, stream)
-                .ptr(&scratch.outer, stream)
-                .u64(out_ptr)
-                .ptr(partials, stream)
-                .ptr(flags, stream)
-                .i32(i32::try_from(m)?)
-                .i32(i32::try_from(n)?)
-                .i32(i32::try_from(ld)?)
-                .i32(i32::try_from(k)?)
-                .i32(1);
-            // SAFETY: arguments match `gemm_nvfp4_64x128_splitk(...)`. Read-only `weight` and
-            // `scales` preload before `pdl_wait()`; `scratch`, `partials`, and `counters` are
-            // accessed only after `pdl_wait()` with bounds validated above and counters
-            // self-resetting to 0 before the last split exits.
-            unsafe { g_args.launch_pdl(stream, &self.gemm_64x128_splitk, g_config)? };
-            Ok(())
         }
+        let stages = k / 128;
+        ensure!(
+            split_k <= stages,
+            "split_k={split_k} exceeds k/128 stages={stages}"
+        );
+        let tiles_m = m.div_ceil(GEMM_ARGMAX_BM);
+        let tiles_n = n.div_ceil(GEMM_ARGMAX_BN);
+        let tiles = tiles_m * tiles_n;
+        let (Some(partials), Some(flags)) = (&scratch.gemm_partials, &scratch.gemm_flags) else {
+            anyhow::bail!("NVFP4 Split-K GEMM requires Nvfp4Rows::new_dynamic scratch");
+        };
+        let splitk_fn = self
+            .gemm_64x128_splitk
+            .as_ref()
+            .context("gemm_64x128_splitk unavailable")?;
+        let need_floats = tiles * split_k * GEMM_ARGMAX_BM * GEMM_ARGMAX_BN;
+        ensure!(
+            tiles <= flags.len() && need_floats <= partials.len(),
+            "NVFP4 Split-K workspace too small for tiles={tiles}, split_k={split_k}"
+        );
+        let g_config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(tiles_m)?,
+                u32::try_from(tiles_n)?,
+                u32::try_from(split_k)?,
+            ),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: gemm_argmax_smem(self.sm89),
+        };
+        let mut g_args = KernelArgs::default();
+        g_args
+            .u64(w_ptr)
+            .u64(w_scales_ptr)
+            .u64(w_outer_ptr)
+            .ptr(&scratch.values, stream)
+            .ptr(&scratch.scales, stream)
+            .ptr(&scratch.outer, stream)
+            .u64(out_ptr)
+            .ptr(partials, stream)
+            .ptr(flags, stream)
+            .i32(i32::try_from(m)?)
+            .i32(i32::try_from(n)?)
+            .i32(i32::try_from(ld)?)
+            .i32(i32::try_from(k)?)
+            .i32(1);
+        // SAFETY: arguments match `gemm_nvfp4_64x128_splitk(...)`. Read-only `weight` and
+        // `scales` preload before `pdl_wait()`; `scratch`, `partials`, and `counters` are
+        // accessed only after `pdl_wait()` with bounds validated above and counters
+        // self-resetting to 0 before the last split exits.
+        unsafe { g_args.launch_pdl(stream, splitk_fn, g_config)? };
+        Ok(())
     }
 
     #[expect(
@@ -1425,7 +1385,6 @@ impl LinearNvfp4 {
     }
 }
 
-#[cfg(not(sm89))]
 fn tma_streamk_schedule(
     tiles: usize,
     k_iters: usize,
@@ -1472,7 +1431,7 @@ fn gemm_config(m: usize, cols: usize) -> anyhow::Result<(usize, LaunchConfig)> {
     let config = LaunchConfig {
         grid_dim: (u32::try_from(tiles_m * tiles_n)?, 1, 1),
         block_dim: (256, 1, 1),
-        shared_mem_bytes: GEMM_ARGMAX_SMEM,
+        shared_mem_bytes: gemm_argmax_smem(crate::gpu::is_sm89_mode()),
     };
     Ok((tiles_n, config))
 }

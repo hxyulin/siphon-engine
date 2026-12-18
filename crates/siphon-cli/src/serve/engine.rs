@@ -1118,7 +1118,7 @@ mod cuda {
             output,
             lm_head,
             prefill_dense_fp8,
-            block_scaled_mma: siphon_runtime::BLOCK_SCALED_MMA,
+            block_scaled_mma: siphon_runtime::runtime_block_scaled_mma(),
             nvfp4_scales: options.nvfp4_scales,
             mxfp8_experts: options.mxfp8_experts,
             offload_experts: options.offload_experts,

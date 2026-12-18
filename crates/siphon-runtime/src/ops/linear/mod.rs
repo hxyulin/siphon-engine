@@ -442,7 +442,9 @@ const PREFETCH_BLOCKS: u32 = 96;
 /// blocks give enough warp issue slots to hold 0.7 TB/s under main-stream contention
 /// (measured on RTX 4090: -11/-23 us on B=1 0/32K and -51/-78 us on verify W=8 32K vs 32;
 /// 8/12/16/24 blocks regressed B=1 by +30 to +70 us).
-const PACED_BLOCKS: u32 = if cfg!(sm89) { 48 } else { 32 };
+fn paced_blocks() -> u32 {
+    if crate::gpu::is_sm89_mode() { 48 } else { 32 }
+}
 
 /// Dynamic shared memory sizes for 3-stage `kTileK = 64` INT8 Tensor Core GEMMs.
 const INT8_GEMM_128X128_SMEM: u32 = 3 * (128 + 128) * 64;
@@ -502,7 +504,7 @@ impl Linear {
         // Thread-block clusters split k for the GEMM. The sm_89 build splits it over plain
         // blocks that meet in global memory.
         ensure!(
-            cfg!(sm89)
+            crate::gpu::is_sm89_mode()
                 || ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH)? != 0,
             "the device cannot launch thread-block clusters"
         );
@@ -633,7 +635,7 @@ impl Linear {
             Pace::Rate(tb_per_s) => {
                 ensure!(tb_per_s > 0.0, "the prefetch rate must be positive");
                 let config = LaunchConfig {
-                    grid_dim: (PACED_BLOCKS, 1, 1),
+                    grid_dim: (paced_blocks(), 1, 1),
                     block_dim: (32, 1, 1),
                     shared_mem_bytes: 0,
                 };
@@ -1203,7 +1205,7 @@ pub(crate) unsafe fn launch_by_value<B>(
         hStream: stream.cu_stream(),
         attrs: &raw mut attr,
         // Ada has no programmatic dependent launch.
-        numAttrs: u32::from(!cfg!(sm89)),
+        numAttrs: u32::from(!crate::gpu::is_sm89_mode()),
     };
     let mut params = [ptr::from_ref(batch).cast_mut().cast::<c_void>()];
     stream.context().bind_to_thread()?;
@@ -1359,7 +1361,7 @@ unsafe fn launch_clusters(
         hStream: stream.cu_stream(),
         attrs: &raw mut cluster,
         // The sm_89 kernels run the same grid as plain blocks.
-        numAttrs: u32::from(!cfg!(sm89)),
+        numAttrs: u32::from(!crate::gpu::is_sm89_mode()),
     };
     let mut params = [ptr::from_ref(batch).cast_mut().cast::<c_void>()];
     stream.context().bind_to_thread()?;

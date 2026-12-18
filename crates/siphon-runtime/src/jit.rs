@@ -34,8 +34,30 @@ use cudarc::{
     nvrtc::{CompileError, CompileOptions, Ptx, compile_ptx_with_opts},
 };
 
-/// Build-time CUDA target architecture (`SIPHON_CUDA_ARCH`, e.g. `sm_120a` or `sm_89`).
+/// Build-time default CUDA target architecture (`SIPHON_CUDA_ARCH`, e.g. `sm_120a` or `sm_89`).
 pub const KERNEL_ARCH: &str = env!("SIPHON_CUDA_ARCH");
+
+fn active_cuda_arch() -> String {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        crate::gpu::runtime_arch_caps().arch_name()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        KERNEL_ARCH.to_owned()
+    }
+}
+
+fn active_cuda_target() -> siphon_kernels::EngineTarget {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        crate::gpu::runtime_arch_caps().to_engine_target()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        siphon_kernels::EngineTarget::cuda(KERNEL_ARCH, cfg!(cluster16), cfg!(fast_math))
+    }
+}
 
 /// Process-wide kernel bundle directory configured via CLI `--kernels <DIR>`.
 static KERNEL_BUNDLE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -84,8 +106,7 @@ impl ModelJitPrewarm {
         }
         let dir = model_dir.to_path_buf();
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        let target =
-            siphon_kernels::EngineTarget::cuda(KERNEL_ARCH, cfg!(cluster16), cfg!(fast_math));
+        let target = active_cuda_target();
         #[cfg(target_os = "macos")]
         let target = siphon_kernels::EngineTarget::Metal;
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -527,6 +548,7 @@ impl JitRegistry {
     /// immediately without touching the filesystem.
     pub fn from_env() -> anyhow::Result<Self> {
         let extra_includes = parse_include_env(env::var_os(ENV_JIT_INCLUDE).as_deref());
+        let arch = active_cuda_arch();
         if let Some(dir) = kernel_bundle_dir() {
             if !dir.is_dir() {
                 bail!(
@@ -534,7 +556,7 @@ impl JitRegistry {
                     dir.display()
                 );
             }
-            return Self::from_dir(dir, KERNEL_ARCH, extra_includes);
+            return Self::from_dir(dir, &arch, extra_includes);
         }
         let jit_dir = env::var(ENV_JIT_DIR).ok();
         let jit_cache = env::var(ENV_JIT_CACHE).ok();
@@ -544,7 +566,7 @@ impl JitRegistry {
             if let Some(prewarmed) = prewarmed_jit_dir()
                 && prewarmed.is_dir()
             {
-                return Self::from_dir(prewarmed, KERNEL_ARCH, extra_includes);
+                return Self::from_dir(prewarmed, &arch, extra_includes);
             }
             return Ok(Self::disabled());
         }
@@ -553,7 +575,7 @@ impl JitRegistry {
             jit_dir.as_deref(),
             jit_cache.as_deref(),
             home.as_deref(),
-            KERNEL_ARCH,
+            &arch,
         ) else {
             return Ok(Self::disabled());
         };
@@ -566,7 +588,7 @@ impl JitRegistry {
             }
             return Ok(Self::disabled());
         }
-        Self::from_dir(dir, KERNEL_ARCH, extra_includes)
+        Self::from_dir(dir, &arch, extra_includes)
     }
 
     /// Builds or fetches cached Laminar CUDA cubins specialized to `<model_dir>/config.json`
@@ -575,11 +597,11 @@ impl JitRegistry {
     pub fn for_model_dir(
         model_dir: &Path,
     ) -> anyhow::Result<(Self, siphon_kernels::JitBuildReport)> {
-        let target =
-            siphon_kernels::EngineTarget::cuda(KERNEL_ARCH, cfg!(cluster16), cfg!(fast_math));
+        let target = active_cuda_target();
+        let arch = active_cuda_arch();
         let cache = siphon_kernels::KernelJitCache::default_root();
         let report = cache.build_for_model_dir(model_dir, &target, true)?;
-        let registry = Self::from_dir(&report.manifest_dir, KERNEL_ARCH, Vec::new())?;
+        let registry = Self::from_dir(&report.manifest_dir, &arch, Vec::new())?;
         Ok((registry, report))
     }
 
@@ -848,11 +870,12 @@ impl JitRegistry {
             push_unique_path(&mut include_paths, p);
         }
 
+        let caps = crate::gpu::runtime_arch_caps();
         let nvrtc_opts = build_nvrtc_options(
             self.arch(),
-            cfg!(sm89),
-            cfg!(cluster16),
-            cfg!(fast_math),
+            caps.sm89_mode,
+            caps.cluster16,
+            caps.fast_math,
             &include_paths,
             &artifact.compile_opts,
         );

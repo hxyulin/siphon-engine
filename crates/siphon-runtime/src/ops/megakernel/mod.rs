@@ -44,9 +44,13 @@ const GATE_CLUSTER: u32 = 8;
 const GATE_THREADS: u32 = 576;
 /// Grid size for fast single-row depth-attention kernels (`1` CTA zero-mailbox on `sm_89`,
 /// `4`-CTA cluster on Blackwell).
-const DA_GRID: u32 = if cfg!(sm89) { 1 } else { 4 };
+fn da_grid() -> u32 {
+    if crate::gpu::is_sm89_mode() { 1 } else { 4 }
+}
 /// Threads per CTA of `depth_attn_c{1,4}_{pre,conv}_2304` (`576` on `sm_89`, `160` on Blackwell).
-const DA_THREADS: u32 = if cfg!(sm89) { 576 } else { 160 };
+fn da_threads() -> u32 {
+    if crate::gpu::is_sm89_mode() { 576 } else { 160 }
+}
 /// Maximum block states (`nb <= 5`) supported by depth-attention kernels.
 const MAX_BLOCKS: usize = 5;
 /// Softmax scale `HEAD_DIM^-0.5`, matching `ops/attention.rs`.
@@ -100,12 +104,13 @@ impl Megakernel {
         let module = cubins.load(ctx, "megakernel", cubin!("megakernel"))?;
         let depth_gate_mlp_zg_fp8 = module.load_function("depth_gate_mlp_zerogather_fp8_2304")?;
         let depth_gate_pre_zg_fp8 = module.load_function("depth_gate_pre_zerogather_fp8_2304")?;
-        let da_pre = module.load_function(if cfg!(sm89) {
+        let sm89 = crate::gpu::is_sm89_mode();
+        let da_pre = module.load_function(if sm89 {
             "depth_attn_c1_pre_2304"
         } else {
             "depth_attn_c4_pre_2304"
         })?;
-        let da_conv = module.load_function(if cfg!(sm89) {
+        let da_conv = module.load_function(if sm89 {
             "depth_attn_c1_conv_2304"
         } else {
             "depth_attn_c4_conv_2304"
@@ -125,7 +130,7 @@ impl Megakernel {
         let cc_minor =
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
         let supported = (cc_major >= 12
-            || (cfg!(sm89) && (cc_major > 8 || (cc_major == 8 && cc_minor >= 9))))
+            || (sm89 && (cc_major > 8 || (cc_major == 8 && cc_minor >= 9))))
             && sms >= GATE_CLUSTER as usize;
         // `decode_step_wg3_split_*` uses 384 threads / ~160 regs (1 CTA/SM on sm_89 and sm_120):
         // fit 1 exact wave (`<= sms` CTAs) across 8 KV heads, keeping 16 on 128+ SM GPUs.
@@ -331,8 +336,8 @@ impl Megakernel {
             .f32(eps)
             .f32((HIDDEN as f32).sqrt().recip());
         let config = LaunchConfig {
-            grid_dim: (DA_GRID, 1, 1),
-            block_dim: (DA_THREADS, 1, 1),
+            grid_dim: (da_grid(), 1, 1),
+            block_dim: (da_threads(), 1, 1),
             shared_mem_bytes: 0,
         };
         // SAFETY: arguments match `depth_attn_c{1,4}_pre_2304`, and all pre-wait loads touch only
@@ -378,8 +383,8 @@ impl Megakernel {
             .f32(eps)
             .f32((HIDDEN as f32).sqrt().recip());
         let config = LaunchConfig {
-            grid_dim: (DA_GRID, 1, 1),
-            block_dim: (DA_THREADS, 1, 1),
+            grid_dim: (da_grid(), 1, 1),
+            block_dim: (da_threads(), 1, 1),
             shared_mem_bytes: 0,
         };
         // SAFETY: arguments match `depth_attn_c{1,4}_conv_2304`, and all pre-wait loads touch only

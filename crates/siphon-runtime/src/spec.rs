@@ -719,7 +719,7 @@ fn batch_eff_kv_k(positions: impl IntoIterator<Item = usize>) -> f64 {
 ///   KV bandwidth across wider verify widths.
 fn batch_round_cost_ms(seqs: usize, width: usize, eff_kv_k: f64) -> f64 {
     let rows = (seqs * width) as f64;
-    if cfg!(sm89) {
+    if crate::gpu::is_sm89_mode() {
         5.772 + 1.482 * rows.sqrt() + 0.0397 * rows + 0.0379 * seqs as f64 + 0.01387 * eff_kv_k
     } else {
         4.001 + 0.744 * rows.sqrt() + 0.0391 * rows + 0.0121 * seqs as f64 + 0.01184 * eff_kv_k

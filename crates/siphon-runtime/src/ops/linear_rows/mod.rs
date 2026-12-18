@@ -14,7 +14,7 @@ mod linear_nvfp4_rows;
 
 use std::sync::Arc;
 
-use linear_nvfp4_rows::{NVFP4_STAGE_K, TARGET_WARPS_NVFP4};
+use linear_nvfp4_rows::{NVFP4_STAGE_K, target_warps_nvfp4};
 
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
@@ -55,8 +55,20 @@ const STAGE_BYTES: usize = 256;
 /// the grid has this many. On one step's projections, 2048 beat 512 and 1024 with BF16
 /// weights (1.15 ms per step for the input projections against 1.24 and 1.21), and 1024
 /// beat 512 and 2048 with FP8 weights (0.68 ms against 0.74 and 0.71).
-const TARGET_WARPS_BF16: usize = if cfg!(sm89) { 512 } else { 2048 };
-const TARGET_WARPS_FP8: usize = if cfg!(sm89) { 512 } else { 1024 };
+fn target_warps_bf16() -> usize {
+    if crate::gpu::is_sm89_mode() {
+        512
+    } else {
+        2048
+    }
+}
+fn target_warps_fp8() -> usize {
+    if crate::gpu::is_sm89_mode() {
+        512
+    } else {
+        1024
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WeightKind {
@@ -698,9 +710,9 @@ impl LinearRows {
 
 fn splits_for(kind: WeightKind, width: usize, tiles: usize) -> usize {
     let (stages, target) = match kind {
-        WeightKind::Bf16 => (width * 2 / STAGE_BYTES, TARGET_WARPS_BF16),
-        WeightKind::Fp8 | WeightKind::Mxfp8 => (width / STAGE_BYTES, TARGET_WARPS_FP8),
-        WeightKind::Nvfp4 => (width / NVFP4_STAGE_K, TARGET_WARPS_NVFP4),
+        WeightKind::Bf16 => (width * 2 / STAGE_BYTES, target_warps_bf16()),
+        WeightKind::Fp8 | WeightKind::Mxfp8 => (width / STAGE_BYTES, target_warps_fp8()),
+        WeightKind::Nvfp4 => (width / NVFP4_STAGE_K, target_warps_nvfp4()),
     };
     let cap = MAX_WARPS.min(stages);
     let raw = target.div_ceil(tiles).clamp(1, cap);

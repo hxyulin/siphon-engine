@@ -94,10 +94,10 @@ impl Qwen4Ops {
                 16usize,
                 u32::try_from(rows.div_ceil(16))?,
             ),
-            (2048, 1..=8) if cfg!(sm89) => {
+            (2048, 1..=8) if crate::gpu::is_sm89_mode() => {
                 (&self.linear_fp8_k2048_warp_rows_b8, 64u32, 16usize, 1u32)
             }
-            (2048, 9..=128) if cfg!(sm89) => (
+            (2048, 9..=128) if crate::gpu::is_sm89_mode() => (
                 &self.linear_fp8_k2048_warp_rows16,
                 BLOCK_128,
                 16usize,
@@ -115,7 +115,7 @@ impl Qwen4Ops {
                 32usize,
                 u32::try_from(rows.div_ceil(16))?,
             ),
-            (4096, 1..=8) if cfg!(sm89) => {
+            (4096, 1..=8) if crate::gpu::is_sm89_mode() => {
                 (&self.linear_fp8_k4096_warp_rows, BLOCK_128, 16usize, 1u32)
             }
             (4096, 1) => (&self.linear_fp8_k4096_warp_rows, BLOCK_128, 8usize, 1u32),
@@ -1836,7 +1836,7 @@ impl Qwen4Ops {
         let hidden_i = i32::try_from(hidden)?;
         let max_tiles_u = u32::try_from(max_tiles)?;
 
-        let use_nvfp4_tc = if cfg!(sm89) {
+        let use_nvfp4_tc = if crate::gpu::is_sm89_mode() {
             rows >= 64
                 && hidden.is_multiple_of(64)
                 && inter.is_multiple_of(64)
@@ -1901,7 +1901,7 @@ impl Qwen4Ops {
                     .launch(LaunchConfig {
                         grid_dim: (u32::try_from(inter.div_ceil(64))?, max_tiles_u, 1),
                         block_dim: (BLOCK_256, 1, 1),
-                        shared_mem_bytes: u32::try_from(GROUP_NVFP4_TC_SMEM)?,
+                        shared_mem_bytes: u32::try_from(group_nvfp4_tc_smem())?,
                     })?;
             } else {
                 stream
@@ -2086,7 +2086,7 @@ impl Qwen4Ops {
         let hidden_i = i32::try_from(hidden)?;
         let max_tiles_u = u32::try_from(max_tiles)?;
 
-        let use_nvfp4_tc = if cfg!(sm89) {
+        let use_nvfp4_tc = if crate::gpu::is_sm89_mode() {
             rows >= 64
                 && hidden.is_multiple_of(64)
                 && inter.is_multiple_of(64)
@@ -2157,7 +2157,7 @@ impl Qwen4Ops {
                     LaunchConfig {
                         grid_dim: (u32::try_from(inter.div_ceil(64))?, max_tiles_u, 1),
                         block_dim: (BLOCK_256, 1, 1),
-                        shared_mem_bytes: u32::try_from(GROUP_NVFP4_TC_SMEM)?,
+                        shared_mem_bytes: u32::try_from(group_nvfp4_tc_smem())?,
                     },
                 )?;
                 stream
@@ -2194,7 +2194,7 @@ impl Qwen4Ops {
                     LaunchConfig {
                         grid_dim: (u32::try_from(hidden.div_ceil(128))?, max_tiles_u, 1),
                         block_dim: (BLOCK_256, 1, 1),
-                        shared_mem_bytes: u32::try_from(GROUP_NVFP4_TC_SMEM)?,
+                        shared_mem_bytes: u32::try_from(group_nvfp4_tc_smem())?,
                     },
                 )?;
                 if let Some(ev) = shared_ready {

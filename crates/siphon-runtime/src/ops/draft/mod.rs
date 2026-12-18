@@ -37,7 +37,9 @@ const MIN_KEYS_PER_SPLIT: usize = 128;
 /// On `sm_89` (128 SMs, 256 active CTAs), 128 keys/split yields 17 splits (136 CTAs, 1 wave)
 /// for DFlash 2's 2056-key sliding window instead of 33 splits (264 CTAs, 2.06 waves), cutting
 /// attention + combine latency while leaving `sm_120a` (340 slots) at 64 keys/split.
-const G4_MIN_KEYS_PER_SPLIT: usize = if cfg!(sm89) { 128 } else { 64 };
+fn g4_min_keys_per_split() -> usize {
+    if crate::gpu::is_sm89_mode() { 128 } else { 64 }
+}
 /// Threads per block of 4-warp `draft_attention_combine[_batch]` (`kCombineThreads` in `draft.cu`).
 const COMBINE_THREADS: u32 = 128;
 /// Blocks of the first argmax pass over the vocabulary in [`DraftKernels::markov_logits`].
@@ -1267,7 +1269,7 @@ impl DraftKernels {
         };
         // The splits of the largest key count bound the splits of every smaller one.
         let min_per = if group == MAX_GROUP {
-            G4_MIN_KEYS_PER_SPLIT
+            g4_min_keys_per_split()
         } else {
             MIN_KEYS_PER_SPLIT
         };

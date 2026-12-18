@@ -105,7 +105,7 @@ pub struct QuantDest<'a> {
 impl QuantDest<'_> {
     pub(crate) fn check(&self, rows: usize, k: usize) -> anyhow::Result<()> {
         ensure!(
-            crate::BLOCK_SCALED_MMA || self.format != QuantFormat::Nvfp4,
+            crate::runtime_block_scaled_mma() || self.format != QuantFormat::Nvfp4,
             "NVFP4 activation quantization needs sm_120a, which this sm_89 build lacks"
         );
         let need_vals = rows * self.format.value_bytes(k);
@@ -151,7 +151,7 @@ impl QuantDest<'_> {
             return self.check(rows, k);
         }
         ensure!(
-            crate::BLOCK_SCALED_MMA,
+            crate::runtime_block_scaled_mma(),
             "strided quantized destinations ({dst_stride}, offset {col_offset}) require block-scaled MXFP8"
         );
         ensure!(

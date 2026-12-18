@@ -15,7 +15,9 @@ use crate::gpu::{Cubins, DeviceIn, DeviceOut, KernelArgs, PinnedBuf, cubin, sync
 /// `kPrepareThreads` and `kCluster` in the kernel. Ada has no clusters, so the `sm_89`
 /// build runs one block per row.
 const PREPARE_THREADS: u32 = 512;
-const PREPARE_CLUSTER: u32 = if cfg!(sm89) { 1 } else { 8 };
+fn prepare_cluster() -> u32 {
+    if crate::gpu::is_sm89_mode() { 1 } else { 8 }
+}
 /// Threads and blocks per row of `sample_race`, `kRaceBlocks` in the kernel.
 const RACE_THREADS: u32 = 256;
 const RACE_BLOCKS: usize = 32;
@@ -310,7 +312,7 @@ impl Sample {
         let n = i32::try_from(n).context("n too large")?;
         let grid_rows = u32::try_from(rows)?;
         let config = LaunchConfig {
-            grid_dim: (grid_rows * PREPARE_CLUSTER, 1, 1),
+            grid_dim: (grid_rows * prepare_cluster(), 1, 1),
             block_dim: (PREPARE_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -395,7 +397,7 @@ impl Sample {
         let stride_arg = i32::try_from(stride).context("stride too large")?;
         let grid_rows = u32::try_from(rows)?;
         let config = LaunchConfig {
-            grid_dim: (grid_rows * PREPARE_CLUSTER, 1, 1),
+            grid_dim: (grid_rows * prepare_cluster(), 1, 1),
             block_dim: (PREPARE_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -536,7 +538,7 @@ impl Sample {
         let grid_rows = u32::try_from(rows)?;
 
         let config = LaunchConfig {
-            grid_dim: (grid_rows * PREPARE_CLUSTER, 1, 1),
+            grid_dim: (grid_rows * prepare_cluster(), 1, 1),
             block_dim: (PREPARE_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -702,7 +704,7 @@ impl Sample {
         let grid_rows = u32::try_from(rows)?;
 
         let config = LaunchConfig {
-            grid_dim: (grid_rows * PREPARE_CLUSTER, 1, 1),
+            grid_dim: (grid_rows * prepare_cluster(), 1, 1),
             block_dim: (PREPARE_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };

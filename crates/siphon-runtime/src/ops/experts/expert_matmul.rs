@@ -26,13 +26,11 @@ pub(super) struct ExpertMatmul {
     /// `expert_gemm_*` for NVFP4, MXFP8, and NVFP4-s4, each plain and with SwiGLU.
     gemm: [[CudaFunction; 2]; 3],
     /// `expert_gemm_q_nvfp4[_swiglu]`: NVFP4 weights with quantized NVFP4 activations (`sm_120a`).
-    #[cfg(not(sm89))]
-    gemm_q_nvfp4: [CudaFunction; 2],
+    gemm_q_nvfp4: Option<[CudaFunction; 2]>,
     /// `expert_gemm_q_mxfp8[_swiglu]`: MXFP8 weights with quantized FP8 activations.
     gemm_q_mxfp8: [CudaFunction; 2],
     /// `expert_gemm_q_nvfp4_swiglu_q`: NVFP4 quantized SwiGLU output (`sm_120a`).
-    #[cfg(not(sm89))]
-    gemm_swiglu_quant_nvfp4: CudaFunction,
+    gemm_swiglu_quant_nvfp4: Option<CudaFunction>,
     /// `expert_gemm_q_mxfp8_swiglu_q`: MXFP8 quantized SwiGLU output.
     gemm_swiglu_quant_mxfp8: CudaFunction,
     /// `expert_gemm_q8_nvfp4` (0 = 8-bit scales, 1 = 4-bit scales), plain and SwiGLU epilogue.
@@ -42,14 +40,14 @@ pub(super) struct ExpertMatmul {
     /// `quantize_rows_{nvfp4,mxfp8,fp8}` (block-scaled / reference quantizers).
     quantize_block: [CudaFunction; 3],
     /// `quantize_rows_fp8_per_row_{natural,paired}` (`sm_89` Ada per-row E4M3 quantizers).
-    #[cfg(sm89)]
-    quantize_per_row: [CudaFunction; 2],
+    quantize_per_row: Option<[CudaFunction; 2]>,
     /// `nvfp4_scale_spread`.
     scale_spread: CudaFunction,
 }
 
 impl ExpertMatmul {
     pub(super) fn load(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let sm89 = crate::gpu::is_sm89_mode();
         let matmul = cubins.load(ctx, "expert_matmul", cubin!("expert_matmul"))?;
         let f = |name: &str| cubins.load_function(ctx, &matmul, name);
         let gemm = [
@@ -62,7 +60,7 @@ impl ExpertMatmul {
         ];
         let configure_shared = |function: &CudaFunction, shared: usize| -> anyhow::Result<()> {
             set_max_dynamic_smem(function, shared)?;
-            if cfg!(sm89) {
+            if sm89 {
                 // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
                 // so 37-50 KiB/CTA expert GEMM kernels actually run 2 CTAs/SM instead of 1.
                 function.set_attribute(
@@ -72,11 +70,17 @@ impl ExpertMatmul {
             }
             Ok(())
         };
-        #[cfg(not(sm89))]
-        let gemm_q_nvfp4 = [f("expert_gemm_q_nvfp4")?, f("expert_gemm_q_nvfp4_swiglu")?];
+        let gemm_q_nvfp4 = if sm89 {
+            None
+        } else {
+            Some([f("expert_gemm_q_nvfp4")?, f("expert_gemm_q_nvfp4_swiglu")?])
+        };
         let gemm_q_mxfp8 = [f("expert_gemm_q_mxfp8")?, f("expert_gemm_q_mxfp8_swiglu")?];
-        #[cfg(not(sm89))]
-        let gemm_swiglu_quant_nvfp4 = f("expert_gemm_q_nvfp4_swiglu_q")?;
+        let gemm_swiglu_quant_nvfp4 = if sm89 {
+            None
+        } else {
+            Some(f("expert_gemm_q_nvfp4_swiglu_q")?)
+        };
         let gemm_swiglu_quant_mxfp8 = f("expert_gemm_q_mxfp8_swiglu_q")?;
         let shared_bf16 = ExpertFormat::Mxfp8.gemm_shared_bytes();
         for function in gemm.iter().flatten() {
@@ -86,8 +90,12 @@ impl ExpertMatmul {
         for function in gemm_q_mxfp8.iter().chain([&gemm_swiglu_quant_mxfp8]) {
             configure_shared(function, shared_q)?;
         }
-        #[cfg(not(sm89))]
-        for function in gemm_q_nvfp4.iter().chain([&gemm_swiglu_quant_nvfp4]) {
+        if let Some(ref fns) = gemm_q_nvfp4 {
+            for function in fns {
+                configure_shared(function, shared_q)?;
+            }
+        }
+        if let Some(ref function) = gemm_swiglu_quant_nvfp4 {
             configure_shared(function, shared_q)?;
         }
         let gemm_q8 = [
@@ -108,13 +116,19 @@ impl ExpertMatmul {
         for function in gemm_q8.iter().flatten().chain(&fp8_swiglu_quant) {
             configure_shared(function, shared_fp8)?;
         }
+        let quantize_per_row = if sm89 {
+            Some([
+                f("quantize_rows_fp8_per_row_natural")?,
+                f("quantize_rows_fp8_per_row_paired")?,
+            ])
+        } else {
+            None
+        };
         Ok(Self {
             group: f("expert_group")?,
             gemm,
-            #[cfg(not(sm89))]
             gemm_q_nvfp4,
             gemm_q_mxfp8,
-            #[cfg(not(sm89))]
             gemm_swiglu_quant_nvfp4,
             gemm_swiglu_quant_mxfp8,
             gemm_q8,
@@ -124,45 +138,29 @@ impl ExpertMatmul {
                 f("quantize_rows_mxfp8")?,
                 f("quantize_rows_fp8")?,
             ],
-            #[cfg(sm89)]
-            quantize_per_row: [
-                f("quantize_rows_fp8_per_row_natural")?,
-                f("quantize_rows_fp8_per_row_paired")?,
-            ],
+            quantize_per_row,
             scale_spread: f("nvfp4_scale_spread")?,
         })
     }
 
-    #[cfg_attr(
-        sm89,
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "non-sm_89 builds return Err for per-row FP8 quantization"
-        )
-    )]
     fn quantize_function(&self, format: RowFormat) -> anyhow::Result<&CudaFunction> {
         match format {
             RowFormat::Nvfp4 => Ok(&self.quantize_block[0]),
             RowFormat::Mxfp8 => Ok(&self.quantize_block[1]),
             RowFormat::Fp8Paired => Ok(&self.quantize_block[2]),
-            #[cfg(sm89)]
-            RowFormat::Fp8PerRowNatural => Ok(&self.quantize_per_row[0]),
-            #[cfg(sm89)]
-            RowFormat::Fp8PerRowPaired => Ok(&self.quantize_per_row[1]),
-            #[cfg(not(sm89))]
-            RowFormat::Fp8PerRowNatural | RowFormat::Fp8PerRowPaired => {
-                anyhow::bail!("per-row FP8 expert quantization is sm_89-only")
-            }
+            RowFormat::Fp8PerRowNatural => self
+                .quantize_per_row
+                .as_ref()
+                .map(|fns| &fns[0])
+                .ok_or_else(|| anyhow::anyhow!("per-row FP8 expert quantization is sm_89-only")),
+            RowFormat::Fp8PerRowPaired => self
+                .quantize_per_row
+                .as_ref()
+                .map(|fns| &fns[1])
+                .ok_or_else(|| anyhow::anyhow!("per-row FP8 expert quantization is sm_89-only")),
         }
     }
 
-    #[cfg_attr(
-        not(sm89),
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "sm_89 builds return Err for NVFP4-activation expert GEMM"
-        )
-    )]
     fn gemm_q_fn(&self, format: ExpertFormat<'_>, kind: GemmKind) -> anyhow::Result<&CudaFunction> {
         if matches!(format, ExpertFormat::Mxfp8) {
             return Ok(match kind {
@@ -171,18 +169,28 @@ impl ExpertMatmul {
                 GemmKind::SwigluQuant => &self.gemm_swiglu_quant_mxfp8,
             });
         }
-        #[cfg(not(sm89))]
-        {
-            Ok(match kind {
-                GemmKind::Plain => &self.gemm_q_nvfp4[0],
-                GemmKind::Swiglu => &self.gemm_q_nvfp4[1],
-                GemmKind::SwigluQuant => &self.gemm_swiglu_quant_nvfp4,
-            })
-        }
-        #[cfg(sm89)]
-        {
-            let _ = kind;
-            bail!("NVFP4-activation expert GEMM requires block-scaled MMA (sm_120a)")
+        match kind {
+            GemmKind::Plain => self
+                .gemm_q_nvfp4
+                .as_ref()
+                .map(|fns| &fns[0])
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "NVFP4-activation expert GEMM requires block-scaled MMA (sm_120a)"
+                    )
+                }),
+            GemmKind::Swiglu => self
+                .gemm_q_nvfp4
+                .as_ref()
+                .map(|fns| &fns[1])
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "NVFP4-activation expert GEMM requires block-scaled MMA (sm_120a)"
+                    )
+                }),
+            GemmKind::SwigluQuant => self.gemm_swiglu_quant_nvfp4.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("NVFP4-activation expert GEMM requires block-scaled MMA (sm_120a)")
+            }),
         }
     }
 }
@@ -255,7 +263,7 @@ impl GemmInput<'_, '_> {
                 let contents = xq
                     .contents
                     .context("the quantized products need inputs from quantize_rows")?;
-                let suits = if crate::BLOCK_SCALED_MMA {
+                let suits = if crate::runtime_block_scaled_mma() {
                     contents.format == RowFormat::of(weights.format, false)
                         || contents.format == RowFormat::of(weights.format, true)
                 } else {
@@ -679,7 +687,7 @@ impl Experts {
             | RowFormat::Fp8PerRowPaired => 64,
         };
         ensure!(
-            crate::BLOCK_SCALED_MMA
+            crate::runtime_block_scaled_mma()
                 || matches!(
                     out_format,
                     RowFormat::Fp8PerRowPaired | RowFormat::Fp8PerRowNatural

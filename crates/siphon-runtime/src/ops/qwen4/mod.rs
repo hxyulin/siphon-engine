@@ -29,12 +29,14 @@ const BLOCK_128: u32 = 128;
 const GROUP_TILE_T: usize = 64;
 const GROUP_FP8_SMEM: usize = 3 * (128 * 64 + 64 * 64 * 2); // 49_152 B
 const GROUP_NVFP4_SMEM: usize = 3 * (128 * 32 + 64 * 64 * 2) + 2 * (128 * 8); // 38_912 B
-const GROUP_NVFP4_TC_SMEM: usize = if cfg!(sm89) {
-    // 3 * (128 * 32 + 64 * 64) + 2 * (128 * 16) + 176 * 8 = 30_080 B
-    3 * (128 * 32 + 64 * 64) + 2 * (128 * 16) + 176 * 8
-} else {
-    3 * (192 * 64) + 2 * (192 * 16) // 43_008 B
-};
+fn group_nvfp4_tc_smem() -> usize {
+    if crate::gpu::is_sm89_mode() {
+        // 3 * (128 * 32 + 64 * 64) + 2 * (128 * 16) + 176 * 8 = 30_080 B
+        3 * (128 * 32 + 64 * 64) + 2 * (128 * 16) + 176 * 8
+    } else {
+        3 * (192 * 64) + 2 * (192 * 16) // 43_008 B
+    }
+}
 
 /// Reusable ~69 MiB GPU staging buffer for `HostMapped` FP8-g32 QSA KV caches.
 ///
@@ -236,7 +238,7 @@ impl Qwen4ExpertGroupScratch {
         let max_pairs = (max_rows * top_k).max(1);
         let max_tiles = Self::max_tiles_for(max_pairs, num_experts).max(1);
         let hint4_outer_len = (max_pairs * 2).max(max_rows * hidden.div_ceil(256));
-        let (q_val_len, q_scales_len, q_outer_len) = if cfg!(sm89) {
+        let (q_val_len, q_scales_len, q_outer_len) = if crate::gpu::is_sm89_mode() {
             (
                 (max_rows * hidden).max(max_pairs * (hidden / 2)).max(1),
                 1,
@@ -608,12 +610,12 @@ impl Qwen4Ops {
         cubins.set_default_dynamic_smem(
             "qwen4_experts_gate_up_nvfp4_tc",
             &experts_gate_up_nvfp4_tc,
-            GROUP_NVFP4_TC_SMEM,
+            group_nvfp4_tc_smem(),
         )?;
         cubins.set_default_dynamic_smem(
             "qwen4_experts_down_nvfp4_tc",
             &experts_down_nvfp4_tc,
-            GROUP_NVFP4_TC_SMEM,
+            group_nvfp4_tc_smem(),
         )?;
         let laminar_module = cubins.load(ctx, "laminar_qwen4", cubin!("laminar_qwen4"))?;
         let laminar =
@@ -1440,7 +1442,11 @@ impl Qwen4Ops {
 
         // Reduce `partials` once in a separate launch for larger batches (`rows >= 4` on sm_89
         // to avoid extra non-PDL kernel barriers in MTP K=2, `rows >= 2` on sm_120a where PDL hides it).
-        let use_separate_reduce = if cfg!(sm89) { rows >= 4 } else { rows >= 2 };
+        let use_separate_reduce = if crate::gpu::is_sm89_mode() {
+            rows >= 4
+        } else {
+            rows >= 2
+        };
         let pre_down_ptr = if use_separate_reduce {
             let red_cfg = LaunchConfig {
                 grid_dim: (u32::try_from(rows)?, 1, 1),

@@ -861,9 +861,9 @@ impl Model {
         };
         let peak_tb_per_s = (gpu.dram_bandwidth_bytes_per_sec()? / 1e12) as f32;
         let prefetch_tb_per_s =
-            (peak_tb_per_s * PREFETCH_BW_FRACTION).clamp(0.15, PREFETCH_TB_PER_S_MAX);
+            (peak_tb_per_s * prefetch_bw_fraction()).clamp(0.15, PREFETCH_TB_PER_S_MAX);
         let prefetch_rows_tb_per_s =
-            (peak_tb_per_s * PREFETCH_ROWS_BW_FRACTION).clamp(0.15, PREFETCH_TB_PER_S_MAX);
+            (peak_tb_per_s * prefetch_rows_bw_fraction()).clamp(0.15, PREFETCH_TB_PER_S_MAX);
         Ok(Self {
             ctx: Ctx {
                 config,
@@ -1157,7 +1157,7 @@ impl Model {
     /// check the scales, or the NVFP4 weights are incompatible with FP8 products.
     pub fn set_expert_activations(&mut self, activations: ExpertActivations) -> anyhow::Result<()> {
         ensure!(
-            crate::BLOCK_SCALED_MMA || activations != ExpertActivations::Quantized,
+            crate::runtime_block_scaled_mma() || activations != ExpertActivations::Quantized,
             "{activations:?} expert activations need the block-scaled MMA, which this sm_89 build lacks"
         );
         if activations == ExpertActivations::Fp8 {
@@ -1200,7 +1200,7 @@ impl Model {
     /// that this build lacks.
     pub fn set_prefill_attention(&mut self, attention: PrefillAttention) -> anyhow::Result<()> {
         ensure!(
-            crate::BLOCK_SCALED_MMA || attention != PrefillAttention::Fp4,
+            crate::runtime_block_scaled_mma() || attention != PrefillAttention::Fp4,
             "{attention} prefill attention needs the block-scaled MMA, which this sm_89 build lacks"
         );
         self.ctx.prefill_attention = attention;
@@ -1737,7 +1737,7 @@ impl Model {
             &mut s.position,
         )?;
         let wide_fp4 =
-            self.has_wide_fp4_global() && position >= crate::ops::attention::WIDE_MIN_POSITION;
+            self.has_wide_fp4_global() && position >= crate::ops::attention::wide_min_position();
         let short_ctx = self.can_use_megakernel() && position < megakernel::SHORT_ATTN_MAX_POSITION;
         if let Some(trace) = trace {
             *trace = Trace::default();
@@ -2312,9 +2312,21 @@ const LM_HEAD_PREFETCH_BYTES: usize = 32 << 20;
 /// `B = 1` megakernel shortened the chain between prefetches so 0.80 (~0.81 TB/s on RTX
 /// 4090) won across contexts 0, 4K and 32K (4.225 / 4.365 / 4.791 ms vs 4.285 / 4.451 /
 /// 4.891 at 0.70), while multi-row verify/batch peaks at 0.75 (~0.76 TB/s).
-const PREFETCH_BW_FRACTION: f32 = if cfg!(sm89) { 0.80 } else { 0.84 };
+fn prefetch_bw_fraction() -> f32 {
+    if crate::gpu::is_sm89_mode() {
+        0.80
+    } else {
+        0.84
+    }
+}
 /// Target fraction of theoretical peak DRAM bandwidth for multi-row FP8 L2 prefetches.
-const PREFETCH_ROWS_BW_FRACTION: f32 = if cfg!(sm89) { 0.75 } else { 0.84 };
+fn prefetch_rows_bw_fraction() -> f32 {
+    if crate::gpu::is_sm89_mode() {
+        0.75
+    } else {
+        0.84
+    }
+}
 /// Upper clamp on paced prefetch rate (TB/s).
 const PREFETCH_TB_PER_S_MAX: f32 = 2.0;
 
@@ -3098,7 +3110,7 @@ impl Ctx {
         let mega_splits = if use_mega {
             if short_ctx {
                 Some(megakernel::SHORT_ATTN_SPLITS)
-            } else if sliding && !cfg!(sm89) {
+            } else if sliding && !crate::gpu::is_sm89_mode() {
                 Some(self.kernels.megakernel.sliding_attn_splits())
             } else {
                 None
@@ -3358,7 +3370,7 @@ impl Ctx {
         }
         let use_fp8_gemm = self.prefill_dense == Products::Fp8
             && if invariant {
-                m >= prefill::BATCH_FP8_DENSE_DISPATCH_MIN_ROWS
+                m >= prefill::batch_fp8_dense_dispatch_min_rows()
             } else {
                 m > 1
             };
@@ -3507,7 +3519,7 @@ impl Ctx {
             (activations @ (ExpertActivations::Quantized | ExpertActivations::Fp8), _) => {
                 if !prequantized {
                     if activations == ExpertActivations::Fp8 {
-                        if crate::BLOCK_SCALED_MMA {
+                        if crate::runtime_block_scaled_mma() {
                             experts.quantize_rows_fp8(
                                 stream,
                                 x,

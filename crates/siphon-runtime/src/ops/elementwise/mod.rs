@@ -172,7 +172,7 @@ impl Elementwise {
         if rows == 0 {
             return Ok(());
         }
-        let (count_arg, config) = if cfg!(sm89) {
+        let (count_arg, config) = if crate::gpu::is_sm89_mode() {
             (
                 i32::try_from(rows).context("too many rows")?,
                 LaunchConfig {

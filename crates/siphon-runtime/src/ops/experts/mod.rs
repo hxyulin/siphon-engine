@@ -193,7 +193,7 @@ impl ExpertFormat<'_> {
     /// (40,960 B).
     fn quantized_shared_bytes() -> usize {
         let rows = GEMM_COLUMNS + QUANTIZED_PAIRS;
-        if cfg!(sm89) {
+        if crate::gpu::is_sm89_mode() {
             2 * rows * 64 + 2 * rows * 16
         } else {
             3 * GEMM_COLUMNS * 64 + 2 * QUANTIZED_PAIRS * 64 + 2 * rows * 16 + 128
@@ -205,7 +205,7 @@ impl ExpertFormat<'_> {
     /// scale slots (`128` rows on `sm_89`, `256` on `sm_120a`), and the 176-entry decode
     /// table (`8` B/entry on `sm_89`, `16` B/entry on `sm_120a`).
     fn fp8_shared_bytes() -> usize {
-        if cfg!(sm89) {
+        if crate::gpu::is_sm89_mode() {
             3 * (GEMM_COLUMNS * 32 + QUANTIZED_PAIRS * 64) + 2 * GEMM_COLUMNS * 16 + 176 * 8
         } else {
             let rows = GEMM_COLUMNS + QUANTIZED_PAIRS;
@@ -512,10 +512,10 @@ impl RowFormat {
         }
     }
 
-    const fn from_quant(format: QuantFormat) -> Self {
+    fn from_quant(format: QuantFormat) -> Self {
         match format {
-            QuantFormat::Mxfp8 if !crate::BLOCK_SCALED_MMA => Self::Fp8PerRowNatural,
-            QuantFormat::Mxfp8Paired if !crate::BLOCK_SCALED_MMA => Self::Fp8PerRowPaired,
+            QuantFormat::Mxfp8 if !crate::runtime_block_scaled_mma() => Self::Fp8PerRowNatural,
+            QuantFormat::Mxfp8Paired if !crate::runtime_block_scaled_mma() => Self::Fp8PerRowPaired,
             QuantFormat::Mxfp8 => Self::Mxfp8,
             QuantFormat::Mxfp8Paired => Self::Fp8Paired,
             QuantFormat::Nvfp4 => Self::Nvfp4,
@@ -607,7 +607,7 @@ impl QuantizedRows {
             format,
             values: self.values.slice_mut(..val_bytes),
             scales: self.scales.slice_mut(..scale_bytes),
-            outer: (!crate::BLOCK_SCALED_MMA || format == QuantFormat::Nvfp4)
+            outer: (!crate::runtime_block_scaled_mma() || format == QuantFormat::Nvfp4)
                 .then(|| self.outer.slice_mut(..rows)),
         })
     }
@@ -1353,7 +1353,7 @@ fn mlp_grid_blocks(pairs: usize, tiles13: usize, tiles2: usize, max_blocks: usiz
     if tasks <= max_blocks {
         return tasks;
     }
-    if cfg!(sm89) {
+    if crate::gpu::is_sm89_mode() {
         // On 128-SM Ada (`max_blocks = 640`), launching full resident blocks (5.00 blocks/SM)
         // avoids the 4.5-blocks/SM load imbalance of 576 blocks (14 max tasks/SM vs 15) as
         // long as every pair's `w13` still finishes in an earlier wave than its `w2`.

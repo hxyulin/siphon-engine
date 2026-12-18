@@ -1383,7 +1383,7 @@ impl Qwen4Model {
         let mut prefetch_active = false;
         let prefetch_rate: f32 = 0.85;
         let attn_prefetch_rate = prefetch_rate;
-        let enable_prefetch = !cfg!(sm89) && rows <= 2 && verify_w.is_none();
+        let enable_prefetch = !crate::gpu::is_sm89_mode() && rows <= 2 && verify_w.is_none();
         let mut gdn_idx = 0usize;
         let mut qsa_idx = 0usize;
 
@@ -2120,7 +2120,8 @@ impl Qwen4Model {
             let (mlp_prequant, mlp_inj_ready, mlp_inv_rms_ready) = if fuse_hc_batch {
                 let want_quant =
                     self.linear.supports_mxfp8_prequant() && lw.mlp_hc.input_mix_down.is_fp8();
-                let skip_hn = !cfg!(sm89) && want_quant && lw.mlp_hc.block_inject.is_some();
+                let skip_hn =
+                    !crate::gpu::is_sm89_mode() && want_quant && lw.mlp_hc.block_inject.is_some();
                 let inj = lw
                     .mlp_hc
                     .block_inject
@@ -2612,7 +2613,8 @@ impl Qwen4Model {
                 if fuse_hc_batch {
                     let want_quant =
                         self.linear.supports_mxfp8_prequant() && nhc.input_mix_down.is_fp8();
-                    let skip_hn = !cfg!(sm89) && want_quant && nhc.block_inject.is_some();
+                    let skip_hn =
+                        !crate::gpu::is_sm89_mode() && want_quant && nhc.block_inject.is_some();
                     let inj = nhc
                         .block_inject
                         .as_ref()

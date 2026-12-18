@@ -3,11 +3,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
-#[cfg(cluster16)]
-use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    DevicePtr as _, DevicePtrMut as _, LaunchConfig, sys::CUdevice_attribute,
+    DevicePtr as _, DevicePtrMut as _, LaunchConfig,
+    sys::{CUdevice_attribute, CUfunction_attribute},
 };
 use half::bf16;
 
@@ -469,7 +468,7 @@ pub struct Misc {
 }
 
 /// Loads a kernel compiled with a cluster of 16 blocks, above the portable limit of 8.
-/// Builds without `cluster16` (`sm_89` or `SIPHON_CLUSTER16=0`) compile it without clusters.
+/// Targets without `cluster16` (`sm_89` or `SIPHON_CLUSTER16=0`) compile it without clusters.
 fn cluster_function(
     ctx: &Arc<CudaContext>,
     module: &Arc<CudaModule>,
@@ -481,16 +480,13 @@ fn cluster_function(
         crate::ops::set_max_dynamic_smem(&f, smem as usize)
             .with_context(|| format!("raising the shared memory of {name}"))?;
     }
-    #[cfg(cluster16)]
-    {
+    if crate::gpu::is_cluster16() {
         f.set_attribute(
             CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
             1,
         )?;
         crate::gpu::check_cluster16_support(ctx, &f, name, GATE_OUT_THREADS, smem)?;
     }
-    #[cfg(not(cluster16))]
-    let _ = ctx;
     Ok(f)
 }
 
@@ -600,8 +596,8 @@ const fn offset_opt(base: u64, byte_offset: u64) -> u64 {
 /// Per-row byte stride of MXFP8 scales (`f32` per row on `sm_89`, `HIDDEN / 32` UE8M0 bytes on
 /// Blackwell).
 #[inline]
-const fn mxfp8_scale_row_bytes() -> u64 {
-    if cfg!(sm89) {
+fn mxfp8_scale_row_bytes() -> u64 {
+    if crate::gpu::is_sm89_mode() {
         size_of::<f32>() as u64
     } else {
         (HIDDEN / 32) as u64

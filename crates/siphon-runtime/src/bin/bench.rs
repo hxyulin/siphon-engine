@@ -861,7 +861,7 @@ usage: bench <model-dir> [--contexts 0,4096,32768] [--passes N] [--steps N] [--w
             output: args.output,
             lm_head: args.lm_head,
             prefill_dense_fp8: args.prefill_dense == Products::Fp8,
-            block_scaled_mma: siphon_runtime::BLOCK_SCALED_MMA,
+            block_scaled_mma: siphon_runtime::runtime_block_scaled_mma(),
             nvfp4_scales: args.nvfp4_scales,
             mxfp8_experts: args.mxfp8_experts,
             offload_experts: args.offload_experts,

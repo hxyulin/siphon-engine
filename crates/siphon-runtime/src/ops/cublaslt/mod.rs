@@ -281,7 +281,7 @@ impl CublasLt {
     /// `"cublaslt"` / `"cublas"`.
     #[must_use]
     pub fn should_use() -> bool {
-        if cfg!(cublas_fallback) {
+        if crate::gpu::is_cublas_fallback() {
             return true;
         }
         env::var("SIPHON_GEMM_BACKEND")

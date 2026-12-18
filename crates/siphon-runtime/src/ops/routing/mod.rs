@@ -3,11 +3,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
-#[cfg(cluster16)]
-use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    DevicePtrMut as _, LaunchConfig, sys::CUdevice_attribute,
+    DevicePtrMut as _, LaunchConfig,
+    sys::{CUdevice_attribute, CUfunction_attribute},
 };
 use half::bf16;
 
@@ -498,7 +497,7 @@ struct DepthRowsLaunch<'a, T> {
 }
 
 /// Loads a 16-block router cluster function, enabling non-portable cluster size and
-/// verifying hardware support when `cfg(cluster16)` is active.
+/// verifying hardware support when `cluster16` is active at runtime.
 fn load_cluster16_router(
     ctx: &Arc<CudaContext>,
     module: &Arc<CudaModule>,
@@ -506,16 +505,13 @@ fn load_cluster16_router(
     block_dim: u32,
 ) -> anyhow::Result<CudaFunction> {
     let f = module.load_function(name)?;
-    #[cfg(cluster16)]
-    {
+    if crate::gpu::is_cluster16() {
         f.set_attribute(
             CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
             1,
         )?;
         crate::gpu::check_cluster16_support(ctx, &f, name, block_dim, 0)?;
     }
-    #[cfg(not(cluster16))]
-    let _ = (ctx, block_dim);
     Ok(f)
 }
 
@@ -1326,7 +1322,7 @@ impl Routing {
             indices.len() == rows * TOP_K && weights.len() == rows * TOP_K,
             "indices or weights length"
         );
-        if !cfg!(cluster16) && rows >= STEP_ROUTER_GROUP {
+        if !crate::gpu::is_cluster16() && rows >= STEP_ROUTER_GROUP {
             // Non-cluster16 GPUs (`sm_89` and non-GB202 Blackwell): avoid global-memory
             // `router_mail` spin-waits and 1-CTA/SM register pressure by splitting into a
             // wave-sized exact `router_logit` pass (`16 x grid_y` CTAs holding 8 router rows

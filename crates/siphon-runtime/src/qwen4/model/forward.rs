@@ -302,7 +302,7 @@ impl Qwen4Model {
         // Fast fused sm_89 prefill path: combines `hc_silu_div + FP8 quant + input_mix_up +
         // hc_mix`, eliminating `up_logits [rows, 8192]` DRAM write/read traffic (5.56 GB at L=2048).
         // On sm_120a, TMA `gemm_fp8_tma_128x192` + L2-hot `hc_mix` (96 MB L2) is already ~2x faster.
-        if cfg!(sm89)
+        if crate::gpu::is_sm89_mode()
             && !did_silu_div
             && rows > 32
             && h == 2048
@@ -337,7 +337,7 @@ impl Qwen4Model {
         // Fast fused Blackwell (`sm_120a`) prefill MXFP8 HC path: combines `hc_silu_div + MXFP8
         // quant + input_mix_up (mxf8f6f4) + hc_mix_from_hyper / hc_mix`, eliminating 100% of
         // `hc_up [rows, 8192]` global write/read traffic and the separate `hc_mix_from_hyper` kernel.
-        if !cfg!(sm89)
+        if !crate::gpu::is_sm89_mode()
             && !did_silu_div
             && rows > 64
             && h == 2048
@@ -556,7 +556,7 @@ impl Qwen4Model {
         } else {
             prefetch_rate
         };
-        let enable_prefetch = !cfg!(sm89) && (1..=MAX_QWEN4_VERIFY).contains(&rows);
+        let enable_prefetch = !crate::gpu::is_sm89_mode() && (1..=MAX_QWEN4_VERIFY).contains(&rows);
         for l in 0..cfg.num_hidden_layers {
             let lw = &self.weights.layers[l];
 
@@ -1901,7 +1901,7 @@ impl Qwen4Model {
         } else {
             prefetch_rate
         };
-        let enable_prefetch = !cfg!(sm89) && (1..=8).contains(&rows);
+        let enable_prefetch = !crate::gpu::is_sm89_mode() && (1..=8).contains(&rows);
         for l in 0..cfg.num_hidden_layers {
             let lw = &self.weights.layers[l];
 
@@ -2262,7 +2262,7 @@ impl Qwen4Model {
                                 )?;
                             }
                         }
-                        if !cfg!(sm89)
+                        if !crate::gpu::is_sm89_mode()
                             && rows > 32
                             && self.linear.supports_mxfp8_prequant()
                             && gdn.out_proj.is_fp8()
@@ -2672,8 +2672,10 @@ impl Qwen4Model {
             let (mlp_prequant, mlp_inj_ready, mlp_inv_rms_ready) = if fuse_hc_prefill {
                 let want_quant =
                     self.linear.supports_mxfp8_prequant() && lw.mlp_hc.input_mix_down.is_fp8();
-                let skip_hn =
-                    !cfg!(sm89) && want_quant && rows > 64 && lw.mlp_hc.block_inject.is_some();
+                let skip_hn = !crate::gpu::is_sm89_mode()
+                    && want_quant
+                    && rows > 64
+                    && lw.mlp_hc.block_inject.is_some();
                 if want_quant {
                     let mut slots = self.fp8_scratch.split_slots_mut(rows, hc_h, 1)?;
                     let (xq, xs) = &mut slots[0];
@@ -3326,8 +3328,10 @@ impl Qwen4Model {
                 if fuse_hc_prefill {
                     let want_quant =
                         self.linear.supports_mxfp8_prequant() && nhc.input_mix_down.is_fp8();
-                    let skip_hn =
-                        !cfg!(sm89) && want_quant && rows > 64 && nhc.block_inject.is_some();
+                    let skip_hn = !crate::gpu::is_sm89_mode()
+                        && want_quant
+                        && rows > 64
+                        && nhc.block_inject.is_some();
                     let inj = nhc
                         .block_inject
                         .as_ref()

@@ -1,13 +1,14 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
+    env,
     ffi::c_void,
     fmt,
     hash::Hash,
     mem::{ManuallyDrop, align_of, size_of},
     ops::{Deref, DerefMut},
     ptr,
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 use anyhow::{Context as _, ensure};
@@ -20,14 +21,244 @@ use cudarc::{
     nvrtc::Ptx,
 };
 
-/// The target the kernels are compiled for, `SIPHON_CUDA_ARCH` at build time.
+/// The default build-time CUDA target (`SIPHON_CUDA_ARCH`, e.g. `sm_120a` or `sm_89`).
+///
+/// Used as the strict target under `--features aot-embed` and as the fallback when no live GPU
+/// has been probed yet; in default JIT mode [`GpuArchCaps`] dynamically adapts to the active GPU.
 const KERNEL_ARCH: &str = env!("SIPHON_CUDA_ARCH");
 
-/// Whether this build supports the block-scaled tensor-core instructions used on Blackwell.
+/// Build-time default for whether block-scaled tensor-core MMA is enabled.
 ///
-/// The RTX 4090 build uses separate kernels for supported FP8 products. Native FP4
-/// prefill attention and block-scaled expert activations require the Blackwell build.
+/// Prefer [`runtime_block_scaled_mma`] or [`Gpu::arch_caps`] in runtime code so a single
+/// JIT-enabled binary adapts seamlessly across Ada (`sm_89`), Ampere (`sm_80`/`sm_86`), and
+/// Blackwell (`sm_120a`) GPUs.
 pub const BLOCK_SCALED_MMA: bool = !cfg!(sm89);
+
+/// Runtime CUDA architecture capabilities queried from the active GPU.
+///
+/// In default JIT mode, a single `siphon` binary inspects the live GPU's compute capability and
+/// hardware cluster support at startup, selects matching kernel dispatch paths at runtime, and
+/// JIT-compiles cubins for that exact architecture via Laminar + in-process NVRTC.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent runtime CUDA hardware capability flags"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuArchCaps {
+    /// CUDA compute capability major version (e.g. `12` for Blackwell, `8` for Ada/Ampere).
+    pub cc_major: i32,
+    /// CUDA compute capability minor version (e.g. `0` for `sm_120`, `9` for `sm_89`).
+    pub cc_minor: i32,
+    /// True when running on pre-Blackwell architectures (`cc < 12.0`: Ada/Ampere/Hopper path).
+    pub sm89_mode: bool,
+    /// True on Blackwell `sm_120+` GPUs with hardware block-scaled MMA and TMA warp-spec kernels.
+    pub block_scaled_mma: bool,
+    /// True when non-portable 16-block clusters are enabled (GB202 dies unless `SIPHON_CLUSTER16=0`).
+    pub cluster16: bool,
+    /// True when using the portable cuBLASLt dense GEMM fallback.
+    pub cublas_fallback: bool,
+    /// True when `--use_fast_math` is enabled (`SIPHON_FAST_MATH=1` or build-time `fast_math`).
+    pub fast_math: bool,
+}
+
+impl GpuArchCaps {
+    /// Canonical CUDA architecture flag (`"sm_120a"`, `"sm_89"`, `"sm_86"`, `"sm_80"`, etc.).
+    #[must_use]
+    pub fn arch_name(self) -> String {
+        if cfg!(feature = "aot-embed") {
+            return KERNEL_ARCH.to_owned();
+        }
+        if let Ok(ov) = env::var("SIPHON_CUDA_ARCH")
+            && !ov.trim().is_empty()
+        {
+            return ov.trim().to_owned();
+        }
+        match (self.cc_major, self.cc_minor) {
+            (12, 0) => "sm_120a".to_owned(),
+            (10, 0) => "sm_100a".to_owned(),
+            (maj, min) if maj > 0 => format!("sm_{maj}{min}"),
+            _ => KERNEL_ARCH.to_owned(),
+        }
+    }
+
+    /// Converts these runtime capabilities into the matching [`siphon_kernels::EngineTarget`].
+    #[must_use]
+    pub fn to_engine_target(self) -> siphon_kernels::EngineTarget {
+        siphon_kernels::EngineTarget::cuda(self.arch_name(), self.cluster16, self.fast_math)
+    }
+
+    /// Returns compile-time default capabilities (used under `--features aot-embed` or when no
+    /// live CUDA device has been opened yet).
+    #[must_use]
+    pub fn from_compile_defaults() -> Self {
+        let (cc_major, cc_minor) = parse_cc_from_arch(KERNEL_ARCH);
+        let sm89_mode = cfg!(sm89);
+        Self {
+            cc_major,
+            cc_minor,
+            sm89_mode,
+            block_scaled_mma: !sm89_mode,
+            cluster16: cfg!(cluster16),
+            cublas_fallback: cfg!(cublas_fallback),
+            fast_math: cfg!(fast_math) || env::var("SIPHON_FAST_MATH").as_deref() == Ok("1"),
+        }
+    }
+
+    /// Detects capabilities from a live [`CudaContext`].
+    fn detect_from_context(ctx: &CudaContext, ordinal: usize) -> anyhow::Result<Self> {
+        let (major, minor) = ctx.compute_capability()?;
+        let device = format!("sm_{major}{minor}");
+        let name = ctx.name()?;
+        if cfg!(feature = "aot-embed") {
+            let runs = if cfg!(cublas_fallback) {
+                "portable cuBLASLt fallback GPUs"
+            } else if KERNEL_ARCH == "sm_86" {
+                "RTX 30-series (Ampere, sm_86) GPUs"
+            } else if KERNEL_ARCH == "sm_80" {
+                "A100 (Ampere, sm_80) GPUs"
+            } else if cfg!(sm89) {
+                "RTX 40-series (Ada, sm_89) GPUs"
+            } else {
+                "RTX 50-series and RTX PRO Blackwell (sm_120) GPUs"
+            };
+            ensure!(
+                KERNEL_ARCH.trim_end_matches('a') == device,
+                "this --features aot-embed binary embeds kernels for {KERNEL_ARCH} ({runs}), \
+                 but CUDA device {ordinal} ({name}) is {device}"
+            );
+            return Ok(Self {
+                cc_major: major,
+                cc_minor: minor,
+                sm89_mode: cfg!(sm89),
+                block_scaled_mma: !cfg!(sm89),
+                cluster16: cfg!(cluster16),
+                cublas_fallback: cfg!(cublas_fallback),
+                fast_math: cfg!(fast_math),
+            });
+        }
+
+        let arch = env::var("SIPHON_CUDA_ARCH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| match (major, minor) {
+                (12, 0) => "sm_120a".to_owned(),
+                (10, 0) => "sm_100a".to_owned(),
+                _ => device.clone(),
+            });
+        let sm89_mode = !arch.starts_with("sm_120");
+        let cluster16 = if sm89_mode {
+            false
+        } else {
+            match env::var("SIPHON_CLUSTER16").as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => gpu_name_supports_cluster16(&name),
+            }
+        };
+        let cublas_fallback = !matches!(arch.as_str(), "sm_120a" | "sm_89" | "sm_86" | "sm_80");
+        let fast_math = cfg!(fast_math) || env::var("SIPHON_FAST_MATH").as_deref() == Ok("1");
+        Ok(Self {
+            cc_major: major,
+            cc_minor: minor,
+            sm89_mode,
+            block_scaled_mma: !sm89_mode,
+            cluster16,
+            cublas_fallback,
+            fast_math,
+        })
+    }
+}
+
+fn parse_cc_from_arch(arch: &str) -> (i32, i32) {
+    let digits = arch
+        .trim_start_matches("sm_")
+        .trim_end_matches('a')
+        .trim_end_matches('f');
+    if digits.len() >= 2
+        && let Ok(maj) = digits[..digits.len() - 1].parse::<i32>()
+        && let Ok(min) = digits[digits.len() - 1..].parse::<i32>()
+    {
+        return (maj, min);
+    }
+    (12, 0)
+}
+
+fn gpu_name_supports_cluster16(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.contains("5090")
+        || upper.contains("RTX PRO 6000")
+        || upper.contains("PRO 6000")
+        || upper.contains("GB202")
+}
+
+static ACTIVE_ARCH_CAPS: RwLock<Option<GpuArchCaps>> = RwLock::new(None);
+
+/// Returns the active GPU's runtime architecture capabilities.
+///
+/// Populated automatically by [`Gpu::new`]; before a CUDA context is opened (e.g. during
+/// background JIT pre-warming), probes `nvidia-smi` via `siphon-kernels` in default JIT mode
+/// or returns the build-time target under `--features aot-embed`.
+#[must_use]
+pub fn runtime_arch_caps() -> GpuArchCaps {
+    if let Ok(guard) = ACTIVE_ARCH_CAPS.read()
+        && let Some(caps) = *guard
+    {
+        return caps;
+    }
+    if cfg!(feature = "aot-embed") {
+        return GpuArchCaps::from_compile_defaults();
+    }
+    if let Some((arch, name)) = siphon_kernels::detect_nvidia_gpu() {
+        let arch = env::var("SIPHON_CUDA_ARCH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(arch);
+        let (cc_major, cc_minor) = parse_cc_from_arch(&arch);
+        let sm89_mode = !arch.starts_with("sm_120");
+        let cluster16 = if sm89_mode {
+            false
+        } else {
+            match env::var("SIPHON_CLUSTER16").as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => gpu_name_supports_cluster16(&name),
+            }
+        };
+        let cublas_fallback = !matches!(arch.as_str(), "sm_120a" | "sm_89" | "sm_86" | "sm_80");
+        let fast_math = cfg!(fast_math) || env::var("SIPHON_FAST_MATH").as_deref() == Ok("1");
+        return GpuArchCaps {
+            cc_major,
+            cc_minor,
+            sm89_mode,
+            block_scaled_mma: !sm89_mode,
+            cluster16,
+            cublas_fallback,
+            fast_math,
+        };
+    }
+    GpuArchCaps::from_compile_defaults()
+}
+
+/// Returns whether the active GPU supports Blackwell block-scaled MMA (`sm_120+`).
+#[must_use]
+pub fn runtime_block_scaled_mma() -> bool {
+    runtime_arch_caps().block_scaled_mma
+}
+
+#[must_use]
+pub(crate) fn is_sm89_mode() -> bool {
+    runtime_arch_caps().sm89_mode
+}
+
+#[must_use]
+pub(crate) fn is_cluster16() -> bool {
+    runtime_arch_caps().cluster16
+}
+
+#[must_use]
+pub(crate) fn is_cublas_fallback() -> bool {
+    runtime_arch_caps().cublas_fallback
+}
 
 /// One CUDA device and the stream every op launches on.
 ///
@@ -40,6 +271,7 @@ pub const BLOCK_SCALED_MMA: bool = !cfg!(sm89);
 pub struct Gpu {
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
+    caps: GpuArchCaps,
 }
 
 impl Gpu {
@@ -47,35 +279,26 @@ impl Gpu {
     ///
     /// # Errors
     ///
-    /// Returns an error if the CUDA device or stream cannot be opened, or if the device's
-    /// compute capability differs from the architecture selected at build time.
+    /// Returns an error if the CUDA device or stream cannot be opened, or (under
+    /// `--features aot-embed`) if the device's compute capability differs from the embedded cubins.
     pub fn new(ordinal: usize) -> anyhow::Result<Self> {
         let ctx =
             CudaContext::new(ordinal).with_context(|| format!("opening CUDA device {ordinal}"))?;
-        let (major, minor) = ctx.compute_capability()?;
-        let device = format!("sm_{major}{minor}");
-        let runs = if cfg!(cublas_fallback) {
-            "portable cuBLASLt fallback GPUs"
-        } else if KERNEL_ARCH == "sm_86" {
-            "RTX 30-series (Ampere, sm_86) GPUs"
-        } else if KERNEL_ARCH == "sm_80" {
-            "A100 (Ampere, sm_80) GPUs"
-        } else if cfg!(sm89) {
-            "RTX 40-series (Ada, sm_89) GPUs"
-        } else {
-            "RTX 50-series and RTX PRO Blackwell (sm_120) GPUs"
-        };
-        ensure!(
-            KERNEL_ARCH.trim_end_matches('a') == device,
-            "the kernels are built for {KERNEL_ARCH}, which {runs} run, but CUDA device \
-             {ordinal}, {}, is {device}",
-            ctx.name()?
-        );
+        let caps = GpuArchCaps::detect_from_context(&ctx, ordinal)?;
+        if let Ok(mut guard) = ACTIVE_ARCH_CAPS.write() {
+            *guard = Some(caps);
+        }
         // SAFETY: nothing has been allocated in this context yet, and every buffer and launch
         // afterwards goes through the one stream below, which orders all work itself.
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream()?;
-        Ok(Self { ctx, stream })
+        Ok(Self { ctx, stream, caps })
+    }
+
+    /// Runtime architecture capabilities detected for this device.
+    #[must_use]
+    pub const fn arch_caps(&self) -> GpuArchCaps {
+        self.caps
     }
 
     /// Reads the number of streaming multiprocessors on this device.
@@ -121,7 +344,11 @@ impl Gpu {
             let bytes_per_transfer = f64::from(bus_bits) / 8.0;
             Ok(2.0 * hz * bytes_per_transfer)
         } else {
-            Ok(if cfg!(sm89) { 1.008e12 } else { 1.792e12 })
+            Ok(if self.caps.sm89_mode {
+                1.008e12
+            } else {
+                1.792e12
+            })
         }
     }
 
@@ -1021,7 +1248,6 @@ pub(crate) fn sync_event(stream: &CudaStream) -> anyhow::Result<CudaEvent> {
 /// Fails fast at module load with an actionable rebuild hint on non-GB202 Blackwell dies
 /// (e.g. RTX 5080 / 5070 Ti / 5070 / 5060 Ti with 10–12 SMs/GPC) if a `SIPHON_CLUSTER16=1`
 /// binary is run on them.
-#[cfg(cluster16)]
 pub(crate) fn check_cluster16_support(
     ctx: &Arc<CudaContext>,
     func: &CudaFunction,
@@ -1165,9 +1391,9 @@ macro_rules! cubin {
 }
 pub(crate) use cubin;
 
-/// Returns the [`siphon_kernels::EngineTarget`] matching this CUDA build's architecture flags.
+/// Returns the [`siphon_kernels::EngineTarget`] matching the active GPU's runtime capabilities.
 fn current_cuda_target() -> siphon_kernels::EngineTarget {
-    siphon_kernels::EngineTarget::cuda(KERNEL_ARCH, cfg!(cluster16), cfg!(fast_math))
+    runtime_arch_caps().to_engine_target()
 }
 
 /// Cubin selection for constructing operators. Operators keep the resolved functions.
@@ -1222,7 +1448,8 @@ impl<'a> Cubins<'a> {
                 dir = cache.root().display(),
             );
         }
-        let jit = crate::jit::JitRegistry::from_dir(&report.manifest_dir, KERNEL_ARCH, Vec::new())?;
+        let arch = runtime_arch_caps().arch_name();
+        let jit = crate::jit::JitRegistry::from_dir(&report.manifest_dir, &arch, Vec::new())?;
         Ok(Self {
             replacements: None,
             used: RefCell::default(),
@@ -1263,10 +1490,11 @@ impl<'a> Cubins<'a> {
         }
         // Default JIT-first fallback for single-module / standalone operator loads.
         let target = current_cuda_target();
+        let arch = runtime_arch_caps().arch_name();
         let cache = siphon_kernels::KernelJitCache::default_root();
         let artifact = cache
             .compile_cuda_module(&target, name)
-            .with_context(|| format!("JIT-compiling CUDA module `{name}` for {KERNEL_ARCH}"))?;
+            .with_context(|| format!("JIT-compiling CUDA module `{name}` for {arch}"))?;
         let bytes = std::fs::read(&artifact.artifact_path)
             .with_context(|| format!("reading JIT cubin {}", artifact.artifact_path.display()))?;
         load_module(ctx, name, &bytes)
@@ -1467,7 +1695,7 @@ impl KernelArgs {
             sharedMemBytes: cfg.shared_mem_bytes,
             hStream: stream.cu_stream(),
             attrs: &raw mut attr,
-            numAttrs: u32::from(pdl && !cfg!(sm89)),
+            numAttrs: u32::from(pdl && !is_sm89_mode()),
         };
         stream.context().bind_to_thread()?;
         // SAFETY: `params` points at one slot per kernel parameter, which outlive the call;
@@ -1503,56 +1731,44 @@ impl Default for TensorMap {
 unsafe impl cudarc::driver::DeviceRepr for TensorMap {}
 
 /// Encodes `[rows, row_bytes]` row-major `u8` device memory into a `SWIZZLE_64B` 2D TMA
-/// descriptor with box `[64, box_rows]`. Returns a zeroed placeholder on `sm_89`.
-#[cfg_attr(
-    sm89,
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "sm_120a path returns CUDA driver errors"
-    )
-)]
+/// descriptor with box `[64, box_rows]`. Returns a zeroed placeholder on pre-Blackwell GPUs.
 pub(crate) fn encode_tma_2d(
     ptr: u64,
     rows: usize,
     row_bytes: usize,
     box_rows: u32,
 ) -> anyhow::Result<TensorMap> {
-    #[cfg(sm89)]
-    {
-        let _ = (ptr, rows, row_bytes, box_rows);
-        Ok(TensorMap::default())
+    if is_sm89_mode() {
+        return Ok(TensorMap::default());
     }
-    #[cfg(not(sm89))]
-    {
-        let mut tmap = TensorMap::default();
-        let global_dim = [u64::try_from(row_bytes)?, u64::try_from(rows)?];
-        let global_strides = [u64::try_from(row_bytes)?];
-        let box_dim = [64u32, box_rows];
-        let element_strides = [1u32, 1u32];
-        // SAFETY: `ptr` is 16-byte aligned device memory of shape `[rows, row_bytes]` with
-        // `row_bytes % 16 == 0`, and all array lengths match `tensorRank = 2`.
-        let res = unsafe {
-            sys::cuTensorMapEncodeTiled(
-                &raw mut tmap.0,
-                sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
-                2,
-                ptr as *mut c_void,
-                global_dim.as_ptr(),
-                global_strides.as_ptr(),
-                box_dim.as_ptr(),
-                element_strides.as_ptr(),
-                sys::CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
-                sys::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_64B,
-                sys::CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-                sys::CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
-            )
-        };
-        ensure!(
-            res == sys::CUresult::CUDA_SUCCESS,
-            "cuTensorMapEncodeTiled failed: {res:?} (ptr={ptr:#x}, rows={rows}, row_bytes={row_bytes}, box_rows={box_rows})"
-        );
-        Ok(tmap)
-    }
+    let mut tmap = TensorMap::default();
+    let global_dim = [u64::try_from(row_bytes)?, u64::try_from(rows)?];
+    let global_strides = [u64::try_from(row_bytes)?];
+    let box_dim = [64u32, box_rows];
+    let element_strides = [1u32, 1u32];
+    // SAFETY: `ptr` is 16-byte aligned device memory of shape `[rows, row_bytes]` with
+    // `row_bytes % 16 == 0`, and all array lengths match `tensorRank = 2`.
+    let res = unsafe {
+        sys::cuTensorMapEncodeTiled(
+            &raw mut tmap.0,
+            sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+            2,
+            ptr as *mut c_void,
+            global_dim.as_ptr(),
+            global_strides.as_ptr(),
+            box_dim.as_ptr(),
+            element_strides.as_ptr(),
+            sys::CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
+            sys::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_64B,
+            sys::CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+            sys::CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        )
+    };
+    ensure!(
+        res == sys::CUresult::CUDA_SUCCESS,
+        "cuTensorMapEncodeTiled failed: {res:?} (ptr={ptr:#x}, rows={rows}, row_bytes={row_bytes}, box_rows={box_rows})"
+    );
+    Ok(tmap)
 }
 
 /// Captures the work queued by `enqueue` on `stream` into an uploaded CUDA graph, always

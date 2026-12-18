@@ -18,11 +18,9 @@ use cudarc::driver::{
 };
 use half::bf16;
 
-#[cfg(not(sm89))]
-use crate::gpu::{TensorMap, encode_tma_2d};
 use crate::{
     DeviceIn, DeviceOut,
-    gpu::{ArenaBuf, ArenaSlice, Cubins, KernelArgs, cubin},
+    gpu::{ArenaBuf, ArenaSlice, Cubins, KernelArgs, TensorMap, cubin, encode_tma_2d},
     ops::linear::{Prefetch, Start, launch_by_value},
 };
 
@@ -254,15 +252,10 @@ struct GemmFamily {
     thin: CudaFunction,
     thin_splitk: CudaFunction,
     thin_shared: u32,
-    #[cfg(sm89)]
     large_splitk: Option<CudaFunction>,
-    #[cfg(not(sm89))]
-    tma_128x128: CudaFunction,
-    #[cfg(not(sm89))]
+    tma_128x128: Option<CudaFunction>,
     tma_128x128_shared: u32,
-    #[cfg(not(sm89))]
-    tma_128x192: CudaFunction,
-    #[cfg(not(sm89))]
+    tma_128x192: Option<CudaFunction>,
     tma_128x192_shared: u32,
     large_threads: u32,
     small_threads: u32,
@@ -283,27 +276,23 @@ pub struct LinearFp8 {
     /// `quantize_rows_mxfp8_dense`: per-32 MXFP8 quantization (weights on all arches, inputs on sm_120a).
     quantize_rows: CudaFunction,
     /// `quantize_rows_mxfp8_dense_batch`: batched PDL-aware MXFP8 activation quantization.
-    #[cfg(not(sm89))]
-    quantize_rows_batch: CudaFunction,
+    quantize_rows_batch: Option<CudaFunction>,
     /// `quantize_rows_mxfp8_dense_batch_row`: 1-row/CTA batched MXFP8 quantizer for `m <= 128`.
-    #[cfg(not(sm89))]
-    quantize_rows_batch_row: CudaFunction,
+    quantize_rows_batch_row: Option<CudaFunction>,
     /// `quantize_rows_fp8_dense`: per-row E4M3 + F32 scale quantization for sm_89 Ada FP8 GEMMs.
-    #[cfg(sm89)]
-    quantize_rows_fp8: CudaFunction,
+    quantize_rows_fp8: Option<CudaFunction>,
     /// `quantize_rows_fp8_dense_batch`: batched per-row FP8 activation quantization for sm_89.
-    #[cfg(sm89)]
-    quantize_rows_fp8_batch: CudaFunction,
-    /// Scratch partials (`SPLITK_PARTIAL_FLOATS`) and self-resetting tile counters for split-K.
+    quantize_rows_fp8_batch: Option<CudaFunction>,
+    /// Scratch partials (`splitk_partial_floats`) and self-resetting tile counters for split-K.
     splitk_partials: CudaSlice<f32>,
     splitk_counters: CudaSlice<u32>,
     /// Persistent Stream-K partials (`sms * 128 * 256` floats) and self-resetting ready flags.
-    #[cfg(not(sm89))]
-    streamk_partials: CudaSlice<f32>,
-    #[cfg(not(sm89))]
-    streamk_flags: CudaSlice<u32>,
+    streamk_partials: Option<CudaSlice<f32>>,
+    streamk_flags: Option<CudaSlice<u32>>,
     /// Multiprocessor count, for picking tile shapes and split-K factors.
     sms: usize,
+    /// Whether this instance runs in pre-Blackwell (`sm_89`) mode.
+    sm89: bool,
 }
 
 /// Tile shapes, threads, and dynamic shared memory of the FP8/MXFP8 GEMM kernels
@@ -311,43 +300,61 @@ pub struct LinearFp8 {
 /// block scales for MXFP8 on `128x128`, `64x128`, and `32x64`).
 pub const GEMM_TILE: usize = 128;
 const GEMM_THREADS: u32 = 256;
-const GEMM_FP8_LARGE_THREADS: u32 = if cfg!(sm89) { 512 } else { 256 };
-const GEMM_SCALE_SMEM: u32 = if cfg!(sm89) { 0 } else { 4 };
-const GEMM_SHARED: u32 = 3 * (2 * 128 * 128 + 128 * GEMM_SCALE_SMEM);
-const GEMM_MXFP8_SHARED: u32 = 3 * (2 * 128 * 128 + 128 * GEMM_SCALE_SMEM + 128 * 4);
 const GEMM_MED_M: usize = 64;
 const GEMM_MED_N: usize = 128;
-const GEMM_MED_SHARED: u32 = 3 * ((64 + 128) * 128 + 64 * GEMM_SCALE_SMEM);
-const GEMM_MXFP8_MED_SHARED: u32 = 3 * ((64 + 128) * 128 + 64 * GEMM_SCALE_SMEM + 128 * 4);
 const GEMM_SMALL_TILE: usize = 64;
 const GEMM_SMALL_THREADS: u32 = 128;
-const GEMM_FP8_SMALL_THREADS: u32 = if cfg!(sm89) { 512 } else { 128 };
-const GEMM_SMALL_SHARED: u32 = 3 * (2 * 64 * 128 + 64 * GEMM_SCALE_SMEM);
 const GEMM_NARROW_M: usize = 64;
 const GEMM_NARROW_N: usize = 32;
-const GEMM_NARROW_SHARED: u32 = 3 * ((64 + 32) * 128 + 64 * GEMM_SCALE_SMEM);
-const GEMM_MXFP8_NARROW_SHARED: u32 = 3 * ((64 + 32) * 128 + 64 * GEMM_SCALE_SMEM + 32 * 4);
 const GEMM_THIN_M: usize = 32;
 const GEMM_THIN_N: usize = 64;
-const GEMM_THIN_SHARED: u32 = 3 * ((32 + 64) * 128 + 32 * GEMM_SCALE_SMEM);
-const GEMM_MXFP8_THIN_SHARED: u32 = 3 * ((32 + 64) * 128 + 32 * GEMM_SCALE_SMEM + 64 * 4);
+const fn gemm_fp8_large_threads(sm89: bool) -> u32 {
+    if sm89 { 512 } else { 256 }
+}
+const fn gemm_fp8_small_threads(sm89: bool) -> u32 {
+    if sm89 { 512 } else { 128 }
+}
+const fn gemm_scale_smem(sm89: bool) -> u32 {
+    if sm89 { 0 } else { 4 }
+}
+const fn gemm_shared(sm89: bool) -> u32 {
+    3 * (2 * 128 * 128 + 128 * gemm_scale_smem(sm89))
+}
+const fn gemm_mxfp8_shared(sm89: bool) -> u32 {
+    3 * (2 * 128 * 128 + 128 * gemm_scale_smem(sm89) + 128 * 4)
+}
+const fn gemm_med_shared(sm89: bool) -> u32 {
+    3 * ((64 + 128) * 128 + 64 * gemm_scale_smem(sm89))
+}
+const fn gemm_mxfp8_med_shared(sm89: bool) -> u32 {
+    3 * ((64 + 128) * 128 + 64 * gemm_scale_smem(sm89) + 128 * 4)
+}
+const fn gemm_small_shared(sm89: bool) -> u32 {
+    3 * (2 * 64 * 128 + 64 * gemm_scale_smem(sm89))
+}
+const fn gemm_narrow_shared(sm89: bool) -> u32 {
+    3 * ((64 + 32) * 128 + 64 * gemm_scale_smem(sm89))
+}
+const fn gemm_mxfp8_narrow_shared(sm89: bool) -> u32 {
+    3 * ((64 + 32) * 128 + 64 * gemm_scale_smem(sm89) + 32 * 4)
+}
+const fn gemm_thin_shared(sm89: bool) -> u32 {
+    3 * ((32 + 64) * 128 + 32 * gemm_scale_smem(sm89))
+}
+const fn gemm_mxfp8_thin_shared(sm89: bool) -> u32 {
+    3 * ((32 + 64) * 128 + 32 * gemm_scale_smem(sm89) + 64 * 4)
+}
 /// Blackwell sm_120a TMA warp-specialized dense GEMM constants:
 /// - `128x128`: `4x4+1` warps (544 threads, 0 spills), 5 stages + 128B bars +
 ///   16 * 8 * 32 * 2B coalesced epilogue staging (92,288B FP8 / 94,336B MXFP8).
 /// - `128x192`: `4x4+1` warps (544 threads, 0 spills, 4 warps/SMSP), 4 stages + 128B bars +
 ///   16 * 8 * 48 * 2B coalesced epilogue staging (96,384B FP8 / 99,456B MXFP8).
-#[cfg(not(sm89))]
 const TMA_WIDE_N: usize = 192;
-#[cfg(not(sm89))]
 const TMA_THREADS_16P1: u32 = 544;
-#[cfg(not(sm89))]
 const TMA_FP8_128X128_SHARED: u32 = 5 * (128 + 128) * 64 + 4 * (128 * 4) + 128 + 16 * 8 * 32 * 2;
-#[cfg(not(sm89))]
 const TMA_MXFP8_128X128_SHARED: u32 =
     5 * (128 + 128) * 64 + 4 * ((128 + 128) * 4) + 128 + 16 * 8 * 32 * 2;
-#[cfg(not(sm89))]
 const TMA_FP8_128X192_SHARED: u32 = 4 * (128 + 192) * 64 + 4 * (128 * 4) + 128 + 16 * 8 * 48 * 2;
-#[cfg(not(sm89))]
 const TMA_MXFP8_128X192_SHARED: u32 =
     4 * (128 + 192) * 64 + 4 * ((128 + 192) * 4) + 128 + 16 * 8 * 48 * 2;
 /// k of [`LinearFp8::gemm`] must be a multiple of this: one pipeline stage.
@@ -355,11 +362,13 @@ const GEMM_K: usize = 128;
 /// Maximum tiles and total float capacity of the split-K partial workspace (3.0 MiB on sm_120a,
 /// 8.0 MiB on sm_89 to cover `128x128` split-K=4 on `hc.down` `M=2048, K=8192, N=256`).
 const SPLITK_MAX_TILES: usize = 128;
-const SPLITK_PARTIAL_FLOATS: usize = if cfg!(sm89) {
-    32 * 4 * GEMM_TILE * GEMM_TILE
-} else {
-    64 * 6 * GEMM_THIN_M * GEMM_THIN_N
-};
+const fn splitk_partial_floats(sm89: bool) -> usize {
+    if sm89 {
+        32 * 4 * GEMM_TILE * GEMM_TILE
+    } else {
+        64 * 6 * GEMM_THIN_M * GEMM_THIN_N
+    }
+}
 
 /// Device scratch for [`LinearFp8::gemm`]: the inputs quantized to MXFP8, E4M3 values and
 /// one UE8M0 scale per 32.
@@ -663,7 +672,6 @@ struct GemmBatch {
 }
 
 /// Kernel parameter for `gemm_*_tma_*`, matching `gemm8::TmaBatch`.
-#[cfg(not(sm89))]
 #[repr(C, align(128))]
 #[derive(Clone, Copy, Default)]
 struct TmaBatch {
@@ -723,35 +731,35 @@ impl LinearFp8 {
     fn load_gemm_family(
         load_gemm: &impl Fn(&str, u32) -> anyhow::Result<CudaFunction>,
         mxfp8: bool,
+        sm89: bool,
     ) -> anyhow::Result<GemmFamily> {
         let p = if mxfp8 { "gemm_mxfp8" } else { "gemm_fp8" };
         let large_shared = if mxfp8 {
-            GEMM_MXFP8_SHARED
+            gemm_mxfp8_shared(sm89)
         } else {
-            GEMM_SHARED
+            gemm_shared(sm89)
         };
         let med_shared = if mxfp8 {
-            GEMM_MXFP8_MED_SHARED
+            gemm_mxfp8_med_shared(sm89)
         } else {
-            GEMM_MED_SHARED
+            gemm_med_shared(sm89)
         };
+        let small_shared = gemm_small_shared(sm89);
         let narrow_shared = if mxfp8 {
-            GEMM_MXFP8_NARROW_SHARED
+            gemm_mxfp8_narrow_shared(sm89)
         } else {
-            GEMM_NARROW_SHARED
+            gemm_narrow_shared(sm89)
         };
         let thin_shared = if mxfp8 {
-            GEMM_MXFP8_THIN_SHARED
+            gemm_mxfp8_thin_shared(sm89)
         } else {
-            GEMM_THIN_SHARED
+            gemm_thin_shared(sm89)
         };
-        #[cfg(not(sm89))]
         let tma_128x128_shared = if mxfp8 {
             TMA_MXFP8_128X128_SHARED
         } else {
             TMA_FP8_128X128_SHARED
         };
-        #[cfg(not(sm89))]
         let tma_128x192_shared = if mxfp8 {
             TMA_MXFP8_128X192_SHARED
         } else {
@@ -762,42 +770,46 @@ impl LinearFp8 {
             large_shared,
             med: load_gemm(&format!("{p}_64x128"), med_shared)?,
             med_shared,
-            small: load_gemm(&format!("{p}_64x64"), GEMM_SMALL_SHARED)?,
-            small_shared: GEMM_SMALL_SHARED,
+            small: load_gemm(&format!("{p}_64x64"), small_shared)?,
+            small_shared,
             narrow: load_gemm(&format!("{p}_64x32"), narrow_shared)?,
             narrow_splitk: load_gemm(&format!("{p}_64x32_splitk"), narrow_shared)?,
             narrow_shared,
             thin: load_gemm(&format!("{p}_32x64"), thin_shared)?,
             thin_splitk: load_gemm(&format!("{p}_32x64_splitk"), thin_shared)?,
             thin_shared,
-            #[cfg(sm89)]
-            large_splitk: if mxfp8 {
+            large_splitk: if sm89 && !mxfp8 {
+                Some(load_gemm("gemm_fp8_128x128_splitk", gemm_shared(sm89))?)
+            } else {
+                None
+            },
+            tma_128x128: if sm89 {
                 None
             } else {
-                Some(load_gemm("gemm_fp8_128x128_splitk", GEMM_SHARED)?)
+                Some(load_gemm(&format!("{p}_tma_128x128"), tma_128x128_shared)?)
             },
-            #[cfg(not(sm89))]
-            tma_128x128: load_gemm(&format!("{p}_tma_128x128"), tma_128x128_shared)?,
-            #[cfg(not(sm89))]
             tma_128x128_shared,
-            #[cfg(not(sm89))]
-            tma_128x192: load_gemm(&format!("{p}_tma_128x192"), tma_128x192_shared)?,
-            #[cfg(not(sm89))]
+            tma_128x192: if sm89 {
+                None
+            } else {
+                Some(load_gemm(&format!("{p}_tma_128x192"), tma_128x192_shared)?)
+            },
             tma_128x192_shared,
             large_threads: if mxfp8 {
                 GEMM_THREADS
             } else {
-                GEMM_FP8_LARGE_THREADS
+                gemm_fp8_large_threads(sm89)
             },
             small_threads: if mxfp8 {
                 GEMM_SMALL_THREADS
             } else {
-                GEMM_FP8_SMALL_THREADS
+                gemm_fp8_small_threads(sm89)
             },
         })
     }
 
     pub(crate) fn load_with(ctx: &Arc<CudaContext>, cubins: &Cubins<'_>) -> anyhow::Result<Self> {
+        let sm89 = crate::gpu::is_sm89_mode();
         let module = cubins.load(ctx, "linear_fp8", cubin!("linear_fp8"))?;
         let load_fn = |name: &str| cubins.load_function(ctx, &module, name);
         let sms = usize::try_from(ctx.attribute(
@@ -812,7 +824,7 @@ impl LinearFp8 {
         let load_gemm = |name: &str, shared: u32| -> anyhow::Result<CudaFunction> {
             let function = load_fn(name)?;
             cubins.set_default_dynamic_smem(name, &function, usize::try_from(shared)?)?;
-            if cfg!(sm89) && shared > 32_768 && shared <= 51_200 {
+            if sm89 && shared > 32_768 && shared <= 51_200 {
                 // On sm_89 (100 KiB SMEM/SM, 64 KiB default carveout), prefer 100% SMEM carveout
                 // so 37-50 KiB/CTA tiles (64x64, 64x32, 32x64) run 2 CTAs/SM instead of 1 CTA/SM.
                 function.set_attribute(
@@ -823,13 +835,16 @@ impl LinearFp8 {
             Ok(function)
         };
         let init_stream = ctx.default_stream();
-        let splitk_partials = init_stream.alloc_zeros::<f32>(SPLITK_PARTIAL_FLOATS)?;
+        let splitk_partials = init_stream.alloc_zeros::<f32>(splitk_partial_floats(sm89))?;
         let splitk_counters = init_stream.alloc_zeros::<u32>(SPLITK_MAX_TILES)?;
-        #[cfg(not(sm89))]
-        let streamk_partials =
-            init_stream.alloc_zeros::<f32>(sms.max(1) * GEMM_TILE * TMA_WIDE_N)?;
-        #[cfg(not(sm89))]
-        let streamk_flags = init_stream.alloc_zeros::<u32>(sms.max(1))?;
+        let (streamk_partials, streamk_flags) = if sm89 {
+            (None, None)
+        } else {
+            (
+                Some(init_stream.alloc_zeros::<f32>(sms.max(1) * GEMM_TILE * TMA_WIDE_N)?),
+                Some(init_stream.alloc_zeros::<u32>(sms.max(1))?),
+            )
+        };
         init_stream.synchronize()?;
         Ok(Self {
             entries: vec![
@@ -838,25 +853,36 @@ impl LinearFp8 {
             ],
             mxfp8_entries: vec![entry(3072, "gemv_mxfp8_k3072")?],
             quantize: load_fn("quantize_e4m3_rows")?,
-            gemm: Self::load_gemm_family(&load_gemm, false)?,
-            gemm_mxfp8: Self::load_gemm_family(&load_gemm, true)?,
-            gemm_argmax: load_gemm("gemm_fp8_128x128_argmax", GEMM_SHARED)?,
+            gemm: Self::load_gemm_family(&load_gemm, false, sm89)?,
+            gemm_mxfp8: Self::load_gemm_family(&load_gemm, true, sm89)?,
+            gemm_argmax: load_gemm("gemm_fp8_128x128_argmax", gemm_shared(sm89))?,
             quantize_rows: load_fn("quantize_rows_mxfp8_dense")?,
-            #[cfg(not(sm89))]
-            quantize_rows_batch: load_fn("quantize_rows_mxfp8_dense_batch")?,
-            #[cfg(not(sm89))]
-            quantize_rows_batch_row: load_fn("quantize_rows_mxfp8_dense_batch_row")?,
-            #[cfg(sm89)]
-            quantize_rows_fp8: load_fn("quantize_rows_fp8_dense")?,
-            #[cfg(sm89)]
-            quantize_rows_fp8_batch: load_fn("quantize_rows_fp8_dense_batch")?,
+            quantize_rows_batch: if sm89 {
+                None
+            } else {
+                Some(load_fn("quantize_rows_mxfp8_dense_batch")?)
+            },
+            quantize_rows_batch_row: if sm89 {
+                None
+            } else {
+                Some(load_fn("quantize_rows_mxfp8_dense_batch_row")?)
+            },
+            quantize_rows_fp8: if sm89 {
+                Some(load_fn("quantize_rows_fp8_dense")?)
+            } else {
+                None
+            },
+            quantize_rows_fp8_batch: if sm89 {
+                Some(load_fn("quantize_rows_fp8_dense_batch")?)
+            } else {
+                None
+            },
             splitk_partials,
             splitk_counters,
-            #[cfg(not(sm89))]
             streamk_partials,
-            #[cfg(not(sm89))]
             streamk_flags,
             sms,
+            sm89,
         })
     }
 
@@ -1016,7 +1042,7 @@ impl LinearFp8 {
             count: i32::try_from(n_rows.len())?,
             m: i32::try_from(m).context("too many rows")?,
             k: i32::try_from(k)?,
-            pdl: i32::from(!cfg!(sm89) && m <= GEMM_SMALL_TILE),
+            pdl: i32::from(!self.sm89 && m <= GEMM_SMALL_TILE),
             w_stride: i32::try_from(w_stride)?,
             ..GemmBatch::default()
         };
@@ -1093,16 +1119,25 @@ impl LinearFp8 {
             builder.push(i, stream, &p.w, offset, &mut p.out)?;
         }
         if quant_batch.count > 0 {
-            #[cfg(sm89)]
-            let (quant_fn, grid_x, block_x) = {
+            let (quant_fn, grid_x, block_x) = if self.sm89 {
                 let wpb = if m <= GEMM_THIN_M { 1 } else { 8 };
-                (&self.quantize_rows_fp8_batch, m.div_ceil(wpb), 32 * wpb)
-            };
-            #[cfg(not(sm89))]
-            let (quant_fn, grid_x, block_x) = if m <= GEMM_TILE {
-                (&self.quantize_rows_batch_row, m, 128)
+                let f = self
+                    .quantize_rows_fp8_batch
+                    .as_ref()
+                    .context("quantize_rows_fp8_batch unavailable")?;
+                (f, m.div_ceil(wpb), 32 * wpb)
+            } else if m <= GEMM_TILE {
+                let f = self
+                    .quantize_rows_batch_row
+                    .as_ref()
+                    .context("quantize_rows_batch_row unavailable")?;
+                (f, m, 128)
             } else {
-                (&self.quantize_rows_batch, m.div_ceil(8), 256)
+                let f = self
+                    .quantize_rows_batch
+                    .as_ref()
+                    .context("quantize_rows_batch unavailable")?;
+                (f, m.div_ceil(8), 256)
             };
             let qconfig = LaunchConfig {
                 grid_dim: (u32::try_from(grid_x)?, u32::try_from(quant_batch.count)?, 1),
@@ -1150,11 +1185,11 @@ impl LinearFp8 {
             )
         } else if m > GEMM_SMALL_TILE
             && (tiles_128 >= self.sms
-                || (!cfg!(sm89)
+                || (!self.sm89
                     && allow_tma
                     && (tiles_128 * 4 >= self.sms * 3
                         || (tiles_128 >= 32 && tiles_128 * k_iters >= self.sms * 4)))
-                || (cfg!(sm89) && m >= 1024 && k >= 4096 && tiles_128 > 0 && tiles_128 <= 32))
+                || (self.sm89 && m >= 1024 && k >= 4096 && tiles_128 > 0 && tiles_128 <= 32))
         {
             self.select_large_gemm_tile(family, m, k, ns, n_tiles_128, tiles_128, allow_tma)
         } else {
@@ -1200,14 +1235,17 @@ impl LinearFp8 {
         let tiles_med = m.div_ceil(GEMM_MED_M) * n_tiles_128;
         let eff_128 = tiles_128 as f64 / (tiles_128.div_ceil(sms) * sms) as f64;
         let eff_med = tiles_med as f64 / (tiles_med.div_ceil(sms) * sms) as f64;
-        #[cfg(not(sm89))]
-        if allow_tma {
+        if !self.sm89 && allow_tma {
             let n_tiles_wide: usize = ns.iter().map(|&n| n.div_ceil(TMA_WIDE_N)).sum();
             let tiles_wide = m.div_ceil(GEMM_TILE) * n_tiles_wide;
             let mostly_wide = ns.iter().all(|&n| !(GEMM_TILE..TMA_WIDE_N).contains(&n));
-            if k >= 1024 && tiles_wide >= sms && mostly_wide {
+            if k >= 1024
+                && tiles_wide >= sms
+                && mostly_wide
+                && let Some(ref func) = family.tma_128x192
+            {
                 return GemmTile {
-                    function: &family.tma_128x192,
+                    function: func,
                     tile_m: GEMM_TILE,
                     tile_n: TMA_WIDE_N,
                     threads: TMA_THREADS_16P1,
@@ -1215,34 +1253,33 @@ impl LinearFp8 {
                     use_tma: true,
                 };
             }
-            return GemmTile {
-                function: &family.tma_128x128,
-                tile_m: GEMM_TILE,
-                tile_n: GEMM_TILE,
-                threads: TMA_THREADS_16P1,
-                shared: family.tma_128x128_shared,
-                use_tma: true,
-            };
-        }
-        #[cfg(sm89)]
-        {
-            let _ = (allow_tma, ns);
-            if family.large_splitk.is_some()
-                && m >= 1024
-                && k >= 4096
-                && tiles_128 > 0
-                && tiles_128 <= 32
-            {
-                return GemmTile::std(
-                    &family.large,
-                    GEMM_TILE,
-                    GEMM_TILE,
-                    family.large_threads,
-                    family.large_shared,
-                );
+            if let Some(ref func) = family.tma_128x128 {
+                return GemmTile {
+                    function: func,
+                    tile_m: GEMM_TILE,
+                    tile_n: GEMM_TILE,
+                    threads: TMA_THREADS_16P1,
+                    shared: family.tma_128x128_shared,
+                    use_tma: true,
+                };
             }
         }
-        let med_eff_cutoff = if cfg!(sm89) { 0.70 } else { 0.80 };
+        if self.sm89
+            && family.large_splitk.is_some()
+            && m >= 1024
+            && k >= 4096
+            && tiles_128 > 0
+            && tiles_128 <= 32
+        {
+            return GemmTile::std(
+                &family.large,
+                GEMM_TILE,
+                GEMM_TILE,
+                family.large_threads,
+                family.large_shared,
+            );
+        }
+        let med_eff_cutoff = if self.sm89 { 0.70 } else { 0.80 };
         if eff_128 < med_eff_cutoff && eff_med >= eff_128 + 0.10 {
             GemmTile::std(
                 &family.med,
@@ -1272,8 +1309,7 @@ impl LinearFp8 {
         tile: &GemmTile<'_>,
     ) -> anyhow::Result<()> {
         let pdl = batch.pdl != 0;
-        #[cfg(not(sm89))]
-        if tile.use_tma {
+        if !self.sm89 && tile.use_tma {
             return self.dispatch_tma_gemm(stream, batch, tiles, tile, pdl);
         }
         let &GemmTile {
@@ -1286,14 +1322,16 @@ impl LinearFp8 {
         } = tile;
         let _ = use_tma;
         let steps = usize::try_from(batch.k)? / GEMM_K;
-        #[cfg(sm89)]
-        let large_sk = if tile_m == GEMM_TILE && tile_n == GEMM_TILE && tiles <= 32 && steps >= 16 {
+        let large_sk = if self.sm89
+            && tile_m == GEMM_TILE
+            && tile_n == GEMM_TILE
+            && tiles <= 32
+            && steps >= 16
+        {
             family.large_splitk.as_ref()
         } else {
             None
         };
-        #[cfg(not(sm89))]
-        let large_sk: Option<&CudaFunction> = None;
         let splitk_fn = if tile_m == GEMM_THIN_M && tile_n == GEMM_THIN_N {
             Some(&family.thin_splitk)
         } else if tile_m == GEMM_NARROW_M && tile_n == GEMM_NARROW_N {
@@ -1309,7 +1347,7 @@ impl LinearFp8 {
             };
             let desired = target_ctas / tiles;
             let max_by_steps = steps / 4;
-            let max_by_buf = (SPLITK_PARTIAL_FLOATS / (tile_m * tile_n)) / tiles;
+            let max_by_buf = (splitk_partial_floats(self.sm89) / (tile_m * tile_n)) / tiles;
             desired.min(max_by_steps).min(max_by_buf).clamp(1, 6)
         } else {
             1
@@ -1348,7 +1386,6 @@ impl LinearFp8 {
         unsafe { launch_by_value(stream, function, config, batch, pdl) }
     }
 
-    #[cfg(not(sm89))]
     fn dispatch_tma_gemm(
         &self,
         stream: &CudaStream,
@@ -1357,8 +1394,16 @@ impl LinearFp8 {
         tile: &GemmTile<'_>,
         pdl: bool,
     ) -> anyhow::Result<()> {
-        let (partials, _) = self.streamk_partials.device_ptr(stream);
-        let (flags, _) = self.streamk_flags.device_ptr(stream);
+        let (partials, _) = self
+            .streamk_partials
+            .as_ref()
+            .context("streamk_partials unavailable")?
+            .device_ptr(stream);
+        let (flags, _) = self
+            .streamk_flags
+            .as_ref()
+            .context("streamk_flags unavailable")?
+            .device_ptr(stream);
         let count = usize::try_from(batch.count)?;
         let m = usize::try_from(batch.m)?;
         let k = usize::try_from(batch.k)?;
@@ -1474,7 +1519,7 @@ impl LinearFp8 {
         let config = LaunchConfig {
             grid_dim: (u32::try_from(tiles_m * tiles_n)?, 1, 1),
             block_dim: (GEMM_THREADS, 1, 1),
-            shared_mem_bytes: GEMM_SHARED,
+            shared_mem_bytes: gemm_shared(self.sm89),
         };
         let mut args = KernelArgs::default();
         args.u64(w_ptr)
@@ -1664,10 +1709,13 @@ impl LinearFp8 {
             .slice_mut(offset / 32..(offset + rows * k) / 32);
         let rows_arg = i32::try_from(rows)?;
         let k_arg = i32::try_from(k)?;
-        #[cfg(sm89)]
-        let func = &self.quantize_rows_fp8;
-        #[cfg(not(sm89))]
-        let func = &self.quantize_rows;
+        let func = if self.sm89 {
+            self.quantize_rows_fp8
+                .as_ref()
+                .context("quantize_rows_fp8 unavailable")?
+        } else {
+            &self.quantize_rows
+        };
         let mut launch = stream.launch_builder(func);
         launch
             .arg(x)
