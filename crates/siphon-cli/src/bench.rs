@@ -225,7 +225,7 @@ mod metal {
     use serde::{Deserialize, Serialize};
     use siphon::{Mistral5Config, TekkenTokenizer, tekken::EOS_ID};
     use siphon_runtime::metal::{
-        Mistral5MetalModel, mistral5::DEFAULT_PREFILL_CHUNK, sample_logits,
+        Mistral5DensePrecision, Mistral5MetalModel, mistral5::DEFAULT_PREFILL_CHUNK, sample_logits,
     };
 
     use super::Args;
@@ -330,6 +330,11 @@ mod metal {
         } else {
             Some(args.reasoning_effort.as_str())
         };
+        let dense_precision = if args.fp8_dense || args.weights.as_deref() == Some("fp8") {
+            Mistral5DensePrecision::Mxfp8
+        } else {
+            Mistral5DensePrecision::Bf16
+        };
 
         // Determine capacity ahead of loading weights.
         if let Some(batch_path) = &args.prompts_jsonl {
@@ -350,11 +355,16 @@ mod metal {
             }
             let capacity = args.capacity.unwrap_or(8192).max(args.steps + 2048);
             eprintln!("Model: {}", cfg.summary_line());
-            let mut model =
-                Mistral5MetalModel::load(&args.model_dir, capacity, DEFAULT_PREFILL_CHUNK)?;
+            let mut model = Mistral5MetalModel::load(
+                &args.model_dir,
+                capacity,
+                DEFAULT_PREFILL_CHUNK,
+                dense_precision,
+            )?;
             eprintln!(
-                "Device: {} | Weights: {:.2} GiB | Batch: {} prompts | Capacity: {capacity}",
+                "Device: {} | Dense: {:?} | Weights: {:.2} GiB | Batch: {} prompts | Capacity: {capacity}",
                 model.device_name(),
+                model.dense_precision(),
                 model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                 rows.len(),
             );
@@ -450,10 +460,16 @@ mod metal {
             .capacity
             .unwrap_or_else(|| (prompt_ids.len() + args.steps + 128).max(4096));
         println!("Model: {}", cfg.summary_line());
-        let mut model = Mistral5MetalModel::load(&args.model_dir, capacity, DEFAULT_PREFILL_CHUNK)?;
+        let mut model = Mistral5MetalModel::load(
+            &args.model_dir,
+            capacity,
+            DEFAULT_PREFILL_CHUNK,
+            dense_precision,
+        )?;
         println!(
-            "Device: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {capacity}",
+            "Device: {} | Dense: {:?} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {capacity}",
             model.device_name(),
+            model.dense_precision(),
             model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             prompt_ids.len(),
             args.steps,

@@ -9,6 +9,18 @@ constant float E2M1_LUT[16] = {
    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
 
+inline float fp8_e4m3_to_float(uchar b) {
+    uint sign = (uint(b) & 0x80u) << 24;
+    uint exp4 = (uint(b) >> 3) & 0xFu;
+    uint mant = uint(b) & 0x7u;
+    if (exp4 == 0u) {
+        float mag = float(mant) * 0.001953125f; // 2^-9
+        return (sign != 0u) ? -mag : mag;
+    }
+    uint f_bits = sign | ((exp4 + 120u) << 23) | (mant << 20);
+    return as_type<float>(f_bits);
+}
+
 inline float fast_sigmoid(float x) {
     return 1.0f / (1.0f + exp(-x));
 }
@@ -445,6 +457,189 @@ kernel void ml5_gemm_bf16(
     }
 
     // Stage through As (reused as 32x36 output tile) to safely handle arbitrary M/N bounds.
+    simdgroup_store(acc[0][0], &As[sg_m + 0u][sg_n + 0u], 36);
+    simdgroup_store(acc[0][1], &As[sg_m + 0u][sg_n + 8u], 36);
+    simdgroup_store(acc[1][0], &As[sg_m + 8u][sg_n + 0u], 36);
+    simdgroup_store(acc[1][1], &As[sg_m + 8u][sg_n + 8u], 36);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint t = tid; t < 1024u; t += 128u) {
+        uint lm = t >> 5;
+        uint ln = t & 31u;
+        uint gm = m0 + lm;
+        uint gn = n0 + ln;
+        if (gm < p.m && gn < p.n) {
+            y[ulong(gm) * ulong(p.y_stride) + p.y_col_offset + gn] = bfloat(As[lm][ln]);
+        }
+    }
+}
+
+// ============================================================================
+// 4b. Dense OCP MXFP8 (FP8 E4M3FN + UE8M0 per-32) GEMV and Tiled SIMD GEMM
+// ============================================================================
+
+// High-bandwidth MXFP8 GEMV: 4 SIMD groups (128 threads) per threadgroup, 4 output rows/TG.
+// Grid: (ceil(N / 4), M, 1), TG: (128, 1, 1). Requires K multiple of 32.
+kernel void ml5_gemv_mxfp8(
+    device const bfloat* x   [[buffer(0)]],
+    device const uchar* w_q  [[buffer(1)]],
+    device const uchar* w_s  [[buffer(2)]],
+    device bfloat* y         [[buffer(3)]],
+    constant LinearParams& p [[buffer(4)]],
+    uint2 tgid               [[threadgroup_position_in_grid]],
+    uint sg_id               [[simdgroup_index_in_threadgroup]],
+    uint lane                [[thread_index_in_simdgroup]]
+) {
+    uint row_m = tgid.y;
+    uint out_n = tgid.x * 4u + sg_id;
+    if (row_m >= p.m || out_n >= p.n) return;
+
+    uint n_blocks = p.k >> 5;
+    device const bfloat* xr = x + ulong(row_m) * ulong(p.x_stride) + p.x_col_offset;
+    device const uchar* qr = w_q + ulong(out_n) * ulong(p.k);
+    device const uchar* sr = w_s + ulong(out_n) * ulong(n_blocks);
+
+    uint lane_blk = lane >> 3;           // 0..3
+    uint lane_off = (lane & 7u) * 4u;    // 0, 4, ..., 28
+
+    float acc = 0.0f;
+    uint b0 = 0u;
+    for (; b0 + 4u <= n_blocks; b0 += 4u) {
+        uint b = b0 + lane_blk;
+        float sc = e8m0_to_float(sr[b]);
+        uint elem = b * 32u + lane_off;
+        uchar4 qv = *(device const uchar4*)(qr + elem);
+        bfloat4 xv = *(device const bfloat4*)(xr + elem);
+        float sub = fma(fp8_e4m3_to_float(qv.x), float(xv.x),
+                    fma(fp8_e4m3_to_float(qv.y), float(xv.y),
+                    fma(fp8_e4m3_to_float(qv.z), float(xv.z),
+                        fp8_e4m3_to_float(qv.w) * float(xv.w))));
+        acc = fma(sub, sc, acc);
+    }
+    for (uint b = b0; b < n_blocks; ++b) {
+        float sc = e8m0_to_float(sr[b]);
+        uint elem = b * 32u + lane;
+        acc = fma(fp8_e4m3_to_float(qr[elem]) * float(xr[elem]), sc, acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        y[ulong(row_m) * ulong(p.y_stride) + p.y_col_offset + out_n] = bfloat(acc);
+    }
+}
+
+// MXFP8 GEMV -> F32 output (for LM head and router when MXFP8 dense is active).
+kernel void ml5_gemv_mxfp8_f32(
+    device const bfloat* x   [[buffer(0)]],
+    device const uchar* w_q  [[buffer(1)]],
+    device const uchar* w_s  [[buffer(2)]],
+    device float* y          [[buffer(3)]],
+    constant LinearParams& p [[buffer(4)]],
+    uint2 tgid               [[threadgroup_position_in_grid]],
+    uint sg_id               [[simdgroup_index_in_threadgroup]],
+    uint lane                [[thread_index_in_simdgroup]]
+) {
+    uint row_m = tgid.y;
+    uint out_n = tgid.x * 4u + sg_id;
+    if (row_m >= p.m || out_n >= p.n) return;
+
+    uint n_blocks = p.k >> 5;
+    device const bfloat* xr = x + ulong(row_m) * ulong(p.x_stride) + p.x_col_offset;
+    device const uchar* qr = w_q + ulong(out_n) * ulong(p.k);
+    device const uchar* sr = w_s + ulong(out_n) * ulong(n_blocks);
+
+    uint lane_blk = lane >> 3;
+    uint lane_off = (lane & 7u) * 4u;
+
+    float acc = 0.0f;
+    uint b0 = 0u;
+    for (; b0 + 4u <= n_blocks; b0 += 4u) {
+        uint b = b0 + lane_blk;
+        float sc = e8m0_to_float(sr[b]);
+        uint elem = b * 32u + lane_off;
+        uchar4 qv = *(device const uchar4*)(qr + elem);
+        bfloat4 xv = *(device const bfloat4*)(xr + elem);
+        float sub = fma(fp8_e4m3_to_float(qv.x), float(xv.x),
+                    fma(fp8_e4m3_to_float(qv.y), float(xv.y),
+                    fma(fp8_e4m3_to_float(qv.z), float(xv.z),
+                        fp8_e4m3_to_float(qv.w) * float(xv.w))));
+        acc = fma(sub, sc, acc);
+    }
+    for (uint b = b0; b < n_blocks; ++b) {
+        float sc = e8m0_to_float(sr[b]);
+        uint elem = b * 32u + lane;
+        acc = fma(fp8_e4m3_to_float(qr[elem]) * float(xr[elem]), sc, acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        y[ulong(row_m) * ulong(p.y_stride) + p.y_col_offset + out_n] = acc;
+    }
+}
+
+// Tiled SIMD-group hardware matrix GEMM for MXFP8 prefill: Y[M, N] = X[M, K] @ dequant(W_q, W_s)^T.
+// Grid: (ceil(N/32), ceil(M/32), 1), TG: (128, 1, 1).
+kernel void ml5_gemm_mxfp8(
+    device const bfloat* x   [[buffer(0)]],
+    device const uchar* w_q  [[buffer(1)]],
+    device const uchar* w_s  [[buffer(2)]],
+    device bfloat* y         [[buffer(3)]],
+    constant LinearParams& p [[buffer(4)]],
+    uint2 tgid               [[threadgroup_position_in_grid]],
+    uint tid                 [[thread_index_in_threadgroup]],
+    uint sg_id               [[simdgroup_index_in_threadgroup]]
+) {
+    uint m0 = tgid.y * 32u;
+    uint n0 = tgid.x * 32u;
+    uint n_blocks = p.k >> 5;
+
+    threadgroup float As[32][36];
+    threadgroup float Bs[32][36];
+
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2u; ++i) {
+        for (uint j = 0; j < 2u; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    uint sg_m = (sg_id / 2u) * 16u;
+    uint sg_n = (sg_id % 2u) * 16u;
+
+    for (uint k0 = 0; k0 < p.k; k0 += 32u) {
+        uint blk = k0 >> 5;
+        for (uint t = tid; t < 1024u; t += 128u) {
+            uint lm = t >> 5;
+            uint lk = t & 31u;
+            uint gm = m0 + lm;
+            uint gk = k0 + lk;
+            As[lm][lk] = (gm < p.m && gk < p.k)
+                ? float(x[ulong(gm) * ulong(p.x_stride) + p.x_col_offset + gk])
+                : 0.0f;
+
+            uint ln = t >> 5;
+            uint gn = n0 + ln;
+            if (gn < p.n && gk < p.k) {
+                float sc = e8m0_to_float(w_s[ulong(gn) * ulong(n_blocks) + blk]);
+                Bs[lk][ln] = fp8_e4m3_to_float(w_q[ulong(gn) * ulong(p.k) + gk]) * sc;
+            } else {
+                Bs[lk][ln] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < 32u; kk += 8u) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, &As[sg_m + 0u][kk], 36);
+            simdgroup_load(a1, &As[sg_m + 8u][kk], 36);
+            simdgroup_load(b0, &Bs[kk][sg_n + 0u], 36);
+            simdgroup_load(b1, &Bs[kk][sg_n + 8u], 36);
+            simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     simdgroup_store(acc[0][0], &As[sg_m + 0u][sg_n + 0u], 36);
     simdgroup_store(acc[0][1], &As[sg_m + 0u][sg_n + 8u], 36);
     simdgroup_store(acc[1][0], &As[sg_m + 8u][sg_n + 0u], 36);

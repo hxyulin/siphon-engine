@@ -21,6 +21,33 @@ const KERNEL_SOURCE: &str = include_str!("mistral5_kernels.metal");
 /// Default prefill chunk size (trades tiny scratch memory for high GEMM utilization).
 pub const DEFAULT_PREFILL_CHUNK: usize = 64;
 
+/// Dense linear projection precision for Mistral 5 on Apple Silicon Metal.
+///
+/// Routed MoE experts always remain in native checkpoint OCP MXFP4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mistral5DensePrecision {
+    /// Exact checkpoint BF16 for all dense linear projections (~57.9 GiB total).
+    #[default]
+    Bf16,
+    /// OCP MXFP8 (FP8 E4M3FN + UE8M0 per-32 scales) for large dense linear projections
+    /// and LM head (~53 GiB total, ~1.8x lower decode memory traffic).
+    Mxfp8,
+}
+
+enum WeightMatrix {
+    Bf16(MetalBuffer),
+    Mxfp8 { q: MetalBuffer, s: MetalBuffer },
+}
+
+impl WeightMatrix {
+    const fn byte_len(&self) -> usize {
+        match self {
+            Self::Bf16(b) => b.len(),
+            Self::Mxfp8 { q, s } => q.len() + s.len(),
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct EmbedInitParams {
@@ -198,6 +225,9 @@ struct Mistral5Pipelines {
     gemv_bf16: MetalPipeline,
     gemv_bf16_f32: MetalPipeline,
     gemm_bf16: MetalPipeline,
+    gemv_mxfp8: MetalPipeline,
+    gemv_mxfp8_f32: MetalPipeline,
+    gemm_mxfp8: MetalPipeline,
     gdp_conv1d_silu: MetalPipeline,
     gdp_delta_h3: MetalPipeline,
     gdp_mamba2_norm: MetalPipeline,
@@ -223,6 +253,9 @@ impl Mistral5Pipelines {
             gemv_bf16: dev.create_pipeline(&lib, "ml5_gemv_bf16")?,
             gemv_bf16_f32: dev.create_pipeline(&lib, "ml5_gemv_bf16_f32")?,
             gemm_bf16: dev.create_pipeline(&lib, "ml5_gemm_bf16")?,
+            gemv_mxfp8: dev.create_pipeline(&lib, "ml5_gemv_mxfp8")?,
+            gemv_mxfp8_f32: dev.create_pipeline(&lib, "ml5_gemv_mxfp8_f32")?,
+            gemm_mxfp8: dev.create_pipeline(&lib, "ml5_gemm_mxfp8")?,
             gdp_conv1d_silu: dev.create_pipeline(&lib, "ml5_gdp_conv1d_silu")?,
             gdp_delta_h3: dev.create_pipeline(&lib, "ml5_gdp_delta_householder3")?,
             gdp_mamba2_norm: dev.create_pipeline(&lib, "ml5_gdp_mamba2_gated_rmsnorm")?,
@@ -248,8 +281,8 @@ struct WideConnLogits {
 }
 
 struct GdpWeights {
-    /// Stacked `[wq; wk; wv; wo_gate]`: `[18432, dim]` BF16.
-    wqkv_gate: MetalBuffer,
+    /// Stacked `[wq; wk; wv; wo_gate]`: `[18432, dim]`.
+    wqkv_gate: WeightMatrix,
     /// Stacked `[w_decay; w_beta]`: `[96, dim]` BF16.
     w_decay_beta: MetalBuffer,
     /// Stacked `[q_conv1d; k_conv1d; v_conv1d]`: `[16896, 4]` BF16.
@@ -260,14 +293,14 @@ struct GdpWeights {
     dt_bias: MetalBuffer,
     /// `[1536]` BF16.
     o_norm_w: MetalBuffer,
-    /// `[dim, 1536]` BF16.
-    o_proj: MetalBuffer,
+    /// `[dim, 1536]`.
+    o_proj: WeightMatrix,
 }
 
 struct DsaIndexerWeights {
     q_input_norm_w: MetalBuffer,
     q_input_norm_b: MetalBuffer,
-    wq_b: MetalBuffer,
+    wq_b: WeightMatrix,
     /// Stacked `[wk; weights_proj]`: `[132, dim]` BF16.
     wk_weights_proj: MetalBuffer,
     k_norm_w: MetalBuffer,
@@ -275,10 +308,10 @@ struct DsaIndexerWeights {
 }
 
 struct DsaWeights {
-    /// Stacked `[wq; wk; wv]`: `[4608, dim]` BF16.
-    wqkv: MetalBuffer,
-    /// `[dim, 4096]` BF16.
-    o_proj: MetalBuffer,
+    /// Stacked `[wq; wk; wv]`: `[4608, dim]`.
+    wqkv: WeightMatrix,
+    /// `[dim, 4096]`.
+    o_proj: WeightMatrix,
     indexer: Option<DsaIndexerWeights>,
 }
 
@@ -288,8 +321,8 @@ enum MixerWeights {
 }
 
 struct DenseFfnWeights {
-    w1: MetalBuffer,
-    w2: MetalBuffer,
+    w1: WeightMatrix,
+    w2: WeightMatrix,
 }
 
 struct MoeFfnWeights {
@@ -297,11 +330,11 @@ struct MoeFfnWeights {
     shortcut_norm_w: MetalBuffer,
     gate: MetalBuffer,
     router_biases: MetalBuffer,
-    down_proj: MetalBuffer,
+    down_proj: WeightMatrix,
     latent_norm_w: MetalBuffer,
-    up_proj: MetalBuffer,
-    shared_w1: MetalBuffer,
-    shared_w2: MetalBuffer,
+    up_proj: WeightMatrix,
+    shared_w1: WeightMatrix,
+    shared_w2: WeightMatrix,
     /// Contiguous `[num_experts, expert_hidden_dim, latent_dim / 2]` U8.
     w1_q: MetalBuffer,
     /// Contiguous `[num_experts, expert_hidden_dim, latent_dim / 32]` U8 E8M0.
@@ -322,7 +355,7 @@ enum FfnWeights {
     Moe {
         conn: WideConnLogits,
         norm_w: MetalBuffer,
-        moe: MoeFfnWeights,
+        moe: Box<MoeFfnWeights>,
     },
 }
 
@@ -338,9 +371,10 @@ pub struct Mistral5MetalWeights {
     embed_tokens: MetalBuffer,
     final_read_logit: [f32; 4],
     final_norm_w: MetalBuffer,
-    lm_head: MetalBuffer,
+    lm_head: WeightMatrix,
     blocks: Vec<BlockWeights>,
     total_bytes: usize,
+    precision: Mistral5DensePrecision,
 }
 
 impl Mistral5MetalWeights {
@@ -363,6 +397,7 @@ impl Mistral5MetalWeights {
         dev: &MetalDevice,
         model_dir: impl AsRef<Path>,
         cfg: &Mistral5Config,
+        precision: Mistral5DensePrecision,
     ) -> Result<Self> {
         let t0 = Instant::now();
         let ckpt = Checkpoint::open(model_dir.as_ref())?;
@@ -376,16 +411,26 @@ impl Mistral5MetalWeights {
             }
         }
 
-        let mut total_bytes = 0usize;
-        let mut track = |buf: MetalBuffer| -> MetalBuffer {
-            total_bytes += buf.len();
+        let total_bytes = std::cell::Cell::new(0usize);
+        let track = |buf: MetalBuffer| -> MetalBuffer {
+            total_bytes.set(total_bytes.get() + buf.len());
             buf
+        };
+        let track_wm = |wm: WeightMatrix| -> WeightMatrix {
+            total_bytes.set(total_bytes.get() + wm.byte_len());
+            wm
         };
 
         let embed_tokens = track(load_bf16_buf(dev, &ckpt, &by_canon, "embed_tokens.weight")?);
         let final_read_logit = load_logit4(&ckpt, &by_canon, "wide_residual_readout.read_logit")?;
         let final_norm_w = track(load_bf16_buf(dev, &ckpt, &by_canon, "norm.weight")?);
-        let lm_head = track(load_bf16_buf(dev, &ckpt, &by_canon, "lm_head.weight")?);
+        let lm_head = track_wm(load_weight_matrix(
+            dev,
+            &ckpt,
+            &by_canon,
+            "lm_head.weight",
+            precision,
+        )?);
 
         let moe_cfg = cfg.moe.as_ref();
         let mut blocks = Vec::with_capacity(specs.len());
@@ -418,7 +463,7 @@ impl Mistral5MetalWeights {
 
             let mixer = match spec.mixer {
                 Mistral5MixerType::LinearAttention => {
-                    let wqkv_gate = track(load_concat_bf16_buf(
+                    let wqkv_gate = track_wm(load_concat_weight_matrix(
                         dev,
                         &ckpt,
                         &by_canon,
@@ -428,6 +473,7 @@ impl Mistral5MetalWeights {
                             &format!("blocks.{b}.self_attn.wv.weight"),
                             &format!("blocks.{b}.self_attn.wo_gate.weight"),
                         ],
+                        precision,
                     )?);
                     let w_decay_beta = track(load_concat_bf16_buf(
                         dev,
@@ -466,11 +512,12 @@ impl Mistral5MetalWeights {
                         &by_canon,
                         &format!("blocks.{b}.self_attn.o_norm.weight"),
                     )?);
-                    let o_proj = track(load_bf16_buf(
+                    let o_proj = track_wm(load_weight_matrix(
                         dev,
                         &ckpt,
                         &by_canon,
                         &format!("blocks.{b}.self_attn.o_proj.weight"),
+                        precision,
                     )?);
                     MixerWeights::Gdp(GdpWeights {
                         wqkv_gate,
@@ -483,7 +530,7 @@ impl Mistral5MetalWeights {
                     })
                 }
                 Mistral5MixerType::FullAttention => {
-                    let wqkv = track(load_concat_bf16_buf(
+                    let wqkv = track_wm(load_concat_weight_matrix(
                         dev,
                         &ckpt,
                         &by_canon,
@@ -492,12 +539,14 @@ impl Mistral5MetalWeights {
                             &format!("blocks.{b}.self_attn.wk.weight"),
                             &format!("blocks.{b}.self_attn.wv.weight"),
                         ],
+                        precision,
                     )?);
-                    let o_proj = track(load_bf16_buf(
+                    let o_proj = track_wm(load_weight_matrix(
                         dev,
                         &ckpt,
                         &by_canon,
                         &format!("blocks.{b}.self_attn.o_proj.weight"),
+                        precision,
                     )?);
                     let indexer = if spec.has_indexer {
                         Some(DsaIndexerWeights {
@@ -513,11 +562,12 @@ impl Mistral5MetalWeights {
                                 &by_canon,
                                 &format!("blocks.{b}.self_attn.indexer.q_input_norm.bias"),
                             )?),
-                            wq_b: track(load_bf16_buf(
+                            wq_b: track_wm(load_weight_matrix(
                                 dev,
                                 &ckpt,
                                 &by_canon,
                                 &format!("blocks.{b}.self_attn.indexer.wq_b.weight"),
+                                precision,
                             )?),
                             wk_weights_proj: track(load_concat_bf16_buf(
                                 dev,
@@ -578,17 +628,19 @@ impl Mistral5MetalWeights {
                         &by_canon,
                         &format!("blocks.{b}.post_attention_layernorm.weight"),
                     )?);
-                    let w1 = track(load_bf16_buf(
+                    let w1 = track_wm(load_weight_matrix(
                         dev,
                         &ckpt,
                         &by_canon,
                         &format!("blocks.{b}.mlp.w1.weight"),
+                        precision,
                     )?);
-                    let w2 = track(load_bf16_buf(
+                    let w2 = track_wm(load_weight_matrix(
                         dev,
                         &ckpt,
                         &by_canon,
                         &format!("blocks.{b}.mlp.w2.weight"),
+                        precision,
                     )?);
                     FfnWeights::Dense {
                         conn,
@@ -644,11 +696,12 @@ impl Mistral5MetalWeights {
                         &by_canon,
                         &format!("blocks.{b}.mlp.router_biases"),
                     )?);
-                    let down_proj = track(load_bf16_buf(
+                    let down_proj = track_wm(load_weight_matrix(
                         dev,
                         &ckpt,
                         &by_canon,
                         &format!("blocks.{b}.mlp.routed_expert_down_proj.weight"),
+                        precision,
                     )?);
                     let latent_norm_w = track(load_bf16_buf(
                         dev,
@@ -656,23 +709,26 @@ impl Mistral5MetalWeights {
                         &by_canon,
                         &format!("blocks.{b}.mlp.routed_expert_norm.weight"),
                     )?);
-                    let up_proj = track(load_bf16_buf(
+                    let up_proj = track_wm(load_weight_matrix(
                         dev,
                         &ckpt,
                         &by_canon,
                         &format!("blocks.{b}.mlp.routed_expert_up_proj.weight"),
+                        precision,
                     )?);
-                    let shared_w1 = track(load_bf16_buf(
+                    let shared_w1 = track_wm(load_weight_matrix(
                         dev,
                         &ckpt,
                         &by_canon,
                         &format!("blocks.{b}.mlp.shared_experts.w1.weight"),
+                        precision,
                     )?);
-                    let shared_w2 = track(load_bf16_buf(
+                    let shared_w2 = track_wm(load_weight_matrix(
                         dev,
                         &ckpt,
                         &by_canon,
                         &format!("blocks.{b}.mlp.shared_experts.w2.weight"),
+                        precision,
                     )?);
 
                     // Stack all 512 routed MXFP4 experts into 4 contiguous Metal slabs.
@@ -686,7 +742,7 @@ impl Mistral5MetalWeights {
                     FfnWeights::Moe {
                         conn,
                         norm_w,
-                        moe: MoeFfnWeights {
+                        moe: Box::new(MoeFfnWeights {
                             shortcut_read,
                             shortcut_norm_w,
                             gate,
@@ -700,7 +756,7 @@ impl Mistral5MetalWeights {
                             w1_s,
                             w2_q,
                             w2_s,
-                        },
+                        }),
                     }
                 }
             };
@@ -715,10 +771,11 @@ impl Mistral5MetalWeights {
 
         // Explicitly drop mmap handles so OS page cache can reclaim source pages cleanly.
         drop(ckpt);
+        let total_bytes = total_bytes.get();
         #[expect(clippy::cast_precision_loss, reason = "display GiB")]
         let gib = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         eprintln!(
-            "[mistral5-metal] loaded {} blocks ({gib:.2} GiB) in {:.2}s",
+            "[mistral5-metal] loaded {} blocks ({gib:.2} GiB, dense={precision:?}) in {:.2}s",
             blocks.len(),
             t0.elapsed().as_secs_f64()
         );
@@ -730,6 +787,7 @@ impl Mistral5MetalWeights {
             lm_head,
             blocks,
             total_bytes,
+            precision,
         })
     }
 }
@@ -788,6 +846,195 @@ fn load_concat_bf16_buf(
         off += s.len();
     }
     Ok(buf)
+}
+
+#[inline]
+fn f32_to_fp8_e4m3fn(val: f32) -> u8 {
+    let clamped = val.clamp(-448.0, 448.0);
+    let bits = clamped.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let abs_f = clamped.abs();
+    if abs_f == 0.0 {
+        return sign;
+    }
+    let exp_f = ((bits >> 23) & 0xFF).cast_signed() - 127;
+    if exp_f < -6 {
+        // Subnormal E4M3FN: values are m * 2^-9 for m in 0..=7.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0..=8"
+        )]
+        let m = (abs_f * 512.0).round() as u32;
+        if m == 0 {
+            return sign;
+        }
+        if m >= 8 {
+            return sign | (1u8 << 3);
+        }
+        return sign | (m as u8);
+    }
+    let exp4 = exp_f + 7; // 1..=15
+    let frac = bits & 0x7F_FFFF;
+    // Round-to-nearest-even to 3 mantissa bits.
+    let shifted = frac >> 20;
+    let rem = frac & 0xF_FFFF;
+    let round_up = u32::from(rem > 0x8_0000 || (rem == 0x8_0000 && (shifted & 1) != 0));
+    let mut m3 = shifted + round_up;
+    let mut e4 = exp4.cast_unsigned();
+    if m3 == 8 {
+        m3 = 0;
+        e4 += 1;
+    }
+    if e4 > 15 || (e4 == 15 && m3 >= 7) {
+        // Max finite E4M3FN is 0x7E (448.0).
+        return sign | 0x7E;
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "e4 <= 15, m3 <= 7")]
+    let body = ((e4 << 3) | m3) as u8;
+    sign | body
+}
+
+fn quantize_bf16_slices_to_mxfp8(
+    dev: &MetalDevice,
+    slices: &[(&[u8], usize)],
+) -> Result<WeightMatrix> {
+    let mut total_rows = 0usize;
+    let mut k_dim = 0usize;
+    for &(bytes, k) in slices {
+        ensure!(k.is_multiple_of(32), "MXFP8 requires K={k} multiple of 32");
+        if k_dim == 0 {
+            k_dim = k;
+        } else {
+            ensure!(
+                k_dim == k,
+                "mismatched K={k} vs {k_dim} in concatenated matrix"
+            );
+        }
+        total_rows += bytes.len() / (2 * k);
+    }
+    let blocks_per_row = k_dim / 32;
+    let mut q_buf = dev.alloc_buffer(total_rows * k_dim)?;
+    let mut s_buf = dev.alloc_buffer(total_rows * blocks_per_row)?;
+
+    let q_all = q_buf.as_bytes_mut();
+    let s_all = s_buf.as_bytes_mut();
+
+    // Flatten source row slices with their destination offsets, then quantize in parallel.
+    let mut row_jobs: Vec<(&[u8], usize)> = Vec::with_capacity(slices.len());
+    let mut row_off = 0usize;
+    for &(bytes, k) in slices {
+        let rows = bytes.len() / (2 * k);
+        row_jobs.push((bytes, row_off));
+        row_off += rows;
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(16);
+    for (src_bytes, start_row) in row_jobs {
+        let rows = src_bytes.len() / (2 * k_dim);
+        let q_dst = &mut q_all[start_row * k_dim..(start_row + rows) * k_dim];
+        let s_dst = &mut s_all[start_row * blocks_per_row..(start_row + rows) * blocks_per_row];
+        let rows_per_chunk = rows.div_ceil(n_threads).max(1);
+
+        std::thread::scope(|scope| {
+            let mut q_chunks = q_dst.chunks_mut(rows_per_chunk * k_dim);
+            let mut s_chunks = s_dst.chunks_mut(rows_per_chunk * blocks_per_row);
+            let mut src_chunks = src_bytes.chunks(rows_per_chunk * k_dim * 2);
+            while let (Some(qc), Some(sc), Some(sb)) =
+                (q_chunks.next(), s_chunks.next(), src_chunks.next())
+            {
+                scope.spawn(move || {
+                    for (blk_idx, (src_blk, q_blk)) in sb
+                        .as_chunks::<64>()
+                        .0
+                        .iter()
+                        .zip(qc.as_chunks_mut::<32>().0.iter_mut())
+                        .enumerate()
+                    {
+                        let mut vals = [0.0f32; 32];
+                        let mut amax = 0.0f32;
+                        for (i, pair) in src_blk.as_chunks::<2>().0.iter().enumerate() {
+                            let v = bf16::from_le_bytes(*pair).to_f32();
+                            vals[i] = v;
+                            amax = amax.max(v.abs());
+                        }
+                        if amax == 0.0 {
+                            sc[blk_idx] = 0;
+                            q_blk.fill(0);
+                            continue;
+                        }
+                        // Exact upward power-of-two UE8M0 scale >= amax / 448.0.
+                        let raw = (amax / 448.0f32).to_bits();
+                        let exp = (raw >> 23) & 0xFF;
+                        let mant = raw & 0x7F_FFFF;
+                        let round_up = u32::from(mant != 0 && (exp != 0 || mant > 0x40_0000));
+                        let e8m0 = (exp + round_up).clamp(1, 254);
+                        sc[blk_idx] = e8m0 as u8;
+                        let inv_scale = f32::from_bits((254 - e8m0) << 23);
+                        for (dst_q, &v) in q_blk.iter_mut().zip(&vals) {
+                            *dst_q = f32_to_fp8_e4m3fn(v * inv_scale);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    Ok(WeightMatrix::Mxfp8 { q: q_buf, s: s_buf })
+}
+
+fn load_weight_matrix(
+    dev: &MetalDevice,
+    ckpt: &Checkpoint,
+    by_canon: &HashMap<String, String>,
+    canon: &str,
+    precision: Mistral5DensePrecision,
+) -> Result<WeightMatrix> {
+    match precision {
+        Mistral5DensePrecision::Bf16 => Ok(WeightMatrix::Bf16(load_bf16_buf(
+            dev, ckpt, by_canon, canon,
+        )?)),
+        Mistral5DensePrecision::Mxfp8 => {
+            let entry = lookup_tensor(ckpt, by_canon, canon)?;
+            ensure!(
+                entry.dtype == Dtype::BF16 && entry.shape.len() == 2,
+                "expected 2D BF16 for `{canon}`, got {:?} {:?}",
+                entry.dtype,
+                entry.shape
+            );
+            quantize_bf16_slices_to_mxfp8(dev, &[(ckpt.bytes(entry), entry.shape[1])])
+        }
+    }
+}
+
+fn load_concat_weight_matrix(
+    dev: &MetalDevice,
+    ckpt: &Checkpoint,
+    by_canon: &HashMap<String, String>,
+    canons: &[&str],
+    precision: Mistral5DensePrecision,
+) -> Result<WeightMatrix> {
+    match precision {
+        Mistral5DensePrecision::Bf16 => Ok(WeightMatrix::Bf16(load_concat_bf16_buf(
+            dev, ckpt, by_canon, canons,
+        )?)),
+        Mistral5DensePrecision::Mxfp8 => {
+            let mut slices = Vec::with_capacity(canons.len());
+            for &c in canons {
+                let entry = lookup_tensor(ckpt, by_canon, c)?;
+                ensure!(
+                    entry.dtype == Dtype::BF16 && entry.shape.len() == 2,
+                    "expected 2D BF16 for `{c}`, got {:?} {:?}",
+                    entry.dtype,
+                    entry.shape
+                );
+                slices.push((ckpt.bytes(entry), entry.shape[1]));
+            }
+            quantize_bf16_slices_to_mxfp8(dev, &slices)
+        }
+    }
 }
 
 fn decode_vec_f32(ckpt: &Checkpoint, entry: &siphon::TensorEntry, name: &str) -> Result<Vec<f32>> {
@@ -983,11 +1230,16 @@ impl Mistral5MetalModel {
     /// # Errors
     ///
     /// Returns an error if config loading, shader compilation, or weight/cache allocation fails.
-    pub fn load(model_dir: impl AsRef<Path>, capacity: usize, max_chunk: usize) -> Result<Self> {
+    pub fn load(
+        model_dir: impl AsRef<Path>,
+        capacity: usize,
+        max_chunk: usize,
+        precision: Mistral5DensePrecision,
+    ) -> Result<Self> {
         let dev = MetalDevice::system_default()?;
         let config = Mistral5Config::load(model_dir.as_ref())?;
         let pipelines = Mistral5Pipelines::compile(&dev)?;
-        let weights = Mistral5MetalWeights::load(&dev, model_dir.as_ref(), &config)?;
+        let weights = Mistral5MetalWeights::load(&dev, model_dir.as_ref(), &config, precision)?;
         Self::from_parts(dev, pipelines, config, weights, capacity, max_chunk)
     }
 
@@ -1122,6 +1374,12 @@ impl Mistral5MetalModel {
     #[must_use]
     pub const fn weight_bytes(&self) -> usize {
         self.weights.total_bytes()
+    }
+
+    /// Active dense linear precision (`Bf16` or `Mxfp8`).
+    #[must_use]
+    pub const fn dense_precision(&self) -> Mistral5DensePrecision {
+        self.weights.precision
     }
 
     /// Current sequence position (number of tokens ingested).
@@ -1309,7 +1567,7 @@ impl Mistral5MetalModel {
                     let db_stride = (g.n_v_heads * (1 + g.num_householder)) as u32;
 
                     // Projection 1: [wq; wk; wv; wo_gate]
-                    dispatch_linear_bf16(
+                    dispatch_linear_wm(
                         &mut cmd,
                         &self.pipelines,
                         &self.scratch.normed1,
@@ -1402,7 +1660,7 @@ impl Mistral5MetalModel {
                         Some(&gn_p),
                     );
                     // Output projection wo: [1536 -> 3072]
-                    dispatch_linear_bf16(
+                    dispatch_linear_wm(
                         &mut cmd,
                         &self.pipelines,
                         &self.scratch.mixer_tmp,
@@ -1430,7 +1688,7 @@ impl Mistral5MetalModel {
                     let kw_stride = idx_dim + idx_heads;
 
                     // QKV projection: [4608, 3072]
-                    dispatch_linear_bf16(
+                    dispatch_linear_wm(
                         &mut cmd,
                         &self.pipelines,
                         &self.scratch.normed1,
@@ -1521,7 +1779,7 @@ impl Mistral5MetalModel {
                                 ],
                                 Some(&ln_p),
                             );
-                            dispatch_linear_bf16(
+                            dispatch_linear_wm(
                                 &mut cmd,
                                 &self.pipelines,
                                 &self.scratch.idx_q_norm,
@@ -1605,7 +1863,7 @@ impl Mistral5MetalModel {
                         Some(&attn_p),
                     );
                     // Output projection wo: [4096 -> 3072]
-                    dispatch_linear_bf16(
+                    dispatch_linear_wm(
                         &mut cmd,
                         &self.pipelines,
                         &self.scratch.mixer_tmp,
@@ -1687,7 +1945,7 @@ impl Mistral5MetalModel {
                     );
 
                     let inter = self.config.hidden_dim as u32;
-                    dispatch_linear_bf16(
+                    dispatch_linear_wm(
                         &mut cmd,
                         &self.pipelines,
                         &self.scratch.normed1,
@@ -1713,7 +1971,7 @@ impl Mistral5MetalModel {
                         &[(&self.scratch.ffn_hidden, 0)],
                         Some(&act_p),
                     );
-                    dispatch_linear_bf16(
+                    dispatch_linear_wm(
                         &mut cmd,
                         &self.pipelines,
                         &self.scratch.ffn_hidden,
@@ -1831,7 +2089,7 @@ impl Mistral5MetalModel {
                         Some(&rt_p),
                     );
                     // Down-project shortcut to latent space [3072 -> 768]
-                    dispatch_linear_bf16(
+                    dispatch_linear_wm(
                         &mut cmd,
                         &self.pipelines,
                         &self.scratch.normed2,
@@ -1906,7 +2164,7 @@ impl Mistral5MetalModel {
                         Some(&ln_p),
                     );
                     // Up-project latent back to model dim [768 -> 3072]
-                    dispatch_linear_bf16(
+                    dispatch_linear_wm(
                         &mut cmd,
                         &self.pipelines,
                         &self.scratch.moe_latent_in,
@@ -1922,7 +2180,7 @@ impl Mistral5MetalModel {
                     );
 
                     // --- Shared Expert branch (reads post-mixer `normed1`) ---
-                    dispatch_linear_bf16(
+                    dispatch_linear_wm(
                         &mut cmd,
                         &self.pipelines,
                         &self.scratch.normed1,
@@ -1948,7 +2206,7 @@ impl Mistral5MetalModel {
                         &[(&self.scratch.ffn_hidden, 0)],
                         Some(&act_p),
                     );
-                    dispatch_linear_bf16(
+                    dispatch_linear_wm(
                         &mut cmd,
                         &self.pipelines,
                         &self.scratch.ffn_hidden,
@@ -2026,7 +2284,7 @@ impl Mistral5MetalModel {
                 ],
                 Some(&read_p),
             );
-            dispatch_linear_bf16_f32(
+            dispatch_linear_wm_f32(
                 &mut cmd,
                 &self.pipelines,
                 &self.scratch.normed1,
@@ -2045,6 +2303,126 @@ impl Mistral5MetalModel {
         cmd.commit_and_wait()?;
         self.pos += t_len;
         Ok(())
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::many_single_char_names,
+    reason = "explicit strided GEMM/GEMV dispatch using standard (m, n, k, x, w, y) notation"
+)]
+fn dispatch_linear_wm(
+    cmd: &mut MetalCmdEncoder,
+    pipes: &Mistral5Pipelines,
+    x: &MetalBuffer,
+    w: &WeightMatrix,
+    y: &MetalBuffer,
+    m: u32,
+    n: u32,
+    k: u32,
+    x_stride: u32,
+    y_stride: u32,
+    x_col_offset: u32,
+    y_col_offset: u32,
+) {
+    match w {
+        WeightMatrix::Bf16(buf) => dispatch_linear_bf16(
+            cmd,
+            pipes,
+            x,
+            buf,
+            y,
+            m,
+            n,
+            k,
+            x_stride,
+            y_stride,
+            x_col_offset,
+            y_col_offset,
+        ),
+        WeightMatrix::Mxfp8 { q, s } => {
+            let p = LinearParams {
+                m,
+                n,
+                k,
+                x_stride,
+                y_stride,
+                x_col_offset,
+                y_col_offset,
+            };
+            if m >= 8 {
+                cmd.dispatch(
+                    &pipes.gemm_mxfp8,
+                    (n.div_ceil(32), m.div_ceil(32), 1),
+                    (128, 1, 1),
+                    &[(x, 0), (q, 0), (s, 0), (y, 0)],
+                    Some(&p),
+                );
+            } else {
+                cmd.dispatch(
+                    &pipes.gemv_mxfp8,
+                    (n.div_ceil(4), m, 1),
+                    (128, 1, 1),
+                    &[(x, 0), (q, 0), (s, 0), (y, 0)],
+                    Some(&p),
+                );
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::many_single_char_names,
+    reason = "explicit strided GEMV-to-F32 dispatch using standard (m, n, k, x, w, y) notation"
+)]
+fn dispatch_linear_wm_f32(
+    cmd: &mut MetalCmdEncoder,
+    pipes: &Mistral5Pipelines,
+    x: &MetalBuffer,
+    w: &WeightMatrix,
+    y: &MetalBuffer,
+    m: u32,
+    n: u32,
+    k: u32,
+    x_stride: u32,
+    y_stride: u32,
+    x_col_offset: u32,
+    y_col_offset: u32,
+) {
+    match w {
+        WeightMatrix::Bf16(buf) => dispatch_linear_bf16_f32(
+            cmd,
+            pipes,
+            x,
+            buf,
+            y,
+            m,
+            n,
+            k,
+            x_stride,
+            y_stride,
+            x_col_offset,
+            y_col_offset,
+        ),
+        WeightMatrix::Mxfp8 { q, s } => {
+            let p = LinearParams {
+                m,
+                n,
+                k,
+                x_stride,
+                y_stride,
+                x_col_offset,
+                y_col_offset,
+            };
+            cmd.dispatch(
+                &pipes.gemv_mxfp8_f32,
+                (n.div_ceil(4), m, 1),
+                (128, 1, 1),
+                &[(x, 0), (q, 0), (s, 0), (y, 0)],
+                Some(&p),
+            );
+        }
     }
 }
 
@@ -2993,5 +3371,64 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_err < 1e-2, "DSA sparse MQA max err {max_err}");
+    }
+
+    #[test]
+    fn metal_mistral5_mxfp8_gemv_and_gemm_parity() {
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let pipes = Mistral5Pipelines::compile(&dev).expect("compile");
+
+        for (m, n, k) in [(1usize, 128usize, 512usize), (17, 73, 384)] {
+            let x: Vec<f32> = det_vec(m * k, 50, 0.5)
+                .into_iter()
+                .map(|v| bf16::from_f32(v).to_f32())
+                .collect();
+            let w: Vec<f32> = det_vec(n * k, 51, 0.5)
+                .into_iter()
+                .map(|v| bf16::from_f32(v).to_f32())
+                .collect();
+            let w_bytes = to_bf16_bytes(&w);
+            let wm = quantize_bf16_slices_to_mxfp8(&dev, &[(&w_bytes, k)]).expect("mxfp8");
+
+            let mut y_ref = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut s = 0.0f64;
+                    for kk in 0..k {
+                        s += f64::from(x[r * k + kk]) * f64::from(w[c * k + kk]);
+                    }
+                    y_ref[r * n + c] = s as f32;
+                }
+            }
+
+            let bx = dev.buffer_from_bytes(&to_bf16_bytes(&x)).expect("buf");
+            let by = dev.alloc_buffer(m * n * 2).expect("buf");
+
+            let mut cmd = dev.begin_cmd().expect("cmd");
+            dispatch_linear_wm(
+                &mut cmd, &pipes, &bx, &wm, &by, m as u32, n as u32, k as u32, k as u32, n as u32,
+                0, 0,
+            );
+            cmd.commit_and_wait().expect("gpu");
+
+            let got = from_bf16_buf(&by);
+            let num: f64 = got
+                .iter()
+                .zip(&y_ref)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let da: f64 = got
+                .iter()
+                .map(|&a| f64::from(a) * f64::from(a))
+                .sum::<f64>()
+                .sqrt();
+            let db: f64 = y_ref
+                .iter()
+                .map(|&b| f64::from(b) * f64::from(b))
+                .sum::<f64>()
+                .sqrt();
+            let cos = num / (da * db);
+            assert!(cos > 0.998, "MXFP8 m={m} n={n} k={k} cosine={cos}");
+        }
     }
 }
