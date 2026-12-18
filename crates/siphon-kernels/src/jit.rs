@@ -23,14 +23,15 @@ use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    catalog::plan_units,
+    catalog::{KernelUnit, plan_units},
     emit::{
-        EmittedUnit, compile_metal_library, compile_vulkan_spirv, emit_sources, render_unit_source,
-        resolve_metal_developer_dir, sha256_hex, write_if_changed,
+        EmittedUnit, compile_metal_library, compile_vulkan_spirv, emit_sources_with_recipes,
+        render_unit_source, resolve_metal_developer_dir, sha256_hex, write_if_changed,
     },
     nvrtc::{CudaJitCompiler, compile_cubin_nvrtc, nvrtc_version},
     profile::ModelKernelProfile,
     target::{EngineBackend, EngineTarget},
+    tune::{apply_recipes_to_programs, load_effective_recipes},
 };
 
 /// Environment variable overriding the default JIT cache root directory.
@@ -160,10 +161,17 @@ impl KernelJitCache {
         fs::create_dir_all(&obj_dir)?;
 
         let all_units = plan_units(target, &ModelKernelProfile::All)?;
-        let unit = all_units
+        let mut unit = all_units
             .into_iter()
             .find(|u| u.stem() == stem)
             .with_context(|| format!("unknown CUDA kernel module `{stem}`"))?;
+        if let Some((recipes, _)) = load_effective_recipes(target, None, Some(&self.root))?
+            && let KernelUnit::Programs {
+                ref mut programs, ..
+            } = unit
+        {
+            let _ = apply_recipes_to_programs(programs, target, &recipes);
+        }
 
         let source = render_unit_source(&unit, EngineBackend::Cuda, target.to_laminar_arch())?;
         let source_path = src_dir.join(format!("{stem}.cu"));
@@ -244,11 +252,26 @@ impl KernelJitCache {
     }
 
     /// Emits and (when `compile_binaries` is `true`) compiles & caches all units for `(target, profile)`.
+    ///
+    /// Automatically applies any local Laminar `recipes.json` (from `$SIPHON_RECIPES` or
+    /// `<cache_root>/<target>/recipes.json` written by `siphon kernels tune`).
     pub fn build_for_profile(
         &self,
         target: &EngineTarget,
         profile: &ModelKernelProfile,
         compile_binaries: bool,
+    ) -> anyhow::Result<JitBuildReport> {
+        self.build_for_profile_with_recipes(target, profile, compile_binaries, None)
+    }
+
+    /// Emits and (when `compile_binaries` is `true`) compiles & caches all units for
+    /// `(target, profile)` with an optional explicit `recipes_path` override.
+    pub fn build_for_profile_with_recipes(
+        &self,
+        target: &EngineTarget,
+        profile: &ModelKernelProfile,
+        compile_binaries: bool,
+        recipes_path: Option<&Path>,
     ) -> anyhow::Result<JitBuildReport> {
         let start = Instant::now();
         let target_key = target.cache_key();
@@ -263,7 +286,13 @@ impl KernelJitCache {
         fs::create_dir_all(&manifest_dir)
             .with_context(|| format!("creating manifest dir {}", manifest_dir.display()))?;
 
-        let emitted = emit_sources(&src_dir, target, profile)?;
+        let loaded_recipes = load_effective_recipes(target, recipes_path, Some(&self.root))?;
+        let emitted = emit_sources_with_recipes(
+            &src_dir,
+            target,
+            profile,
+            loaded_recipes.as_ref().map(|(r, _)| r),
+        )?;
         let compiler_sig = if compile_binaries {
             detect_compiler_signature(target)
         } else {

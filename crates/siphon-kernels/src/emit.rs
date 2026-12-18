@@ -25,6 +25,7 @@ use crate::{
     catalog::{KernelUnit, plan_units},
     profile::ModelKernelProfile,
     target::{EngineBackend, EngineTarget},
+    tune::apply_recipes_to_programs,
 };
 
 /// One emitted device source file ready for AOT (`build.rs`) or JIT compilation.
@@ -48,9 +49,28 @@ pub fn emit_sources(
     target: &EngineTarget,
     profile: &ModelKernelProfile,
 ) -> anyhow::Result<Vec<EmittedUnit>> {
+    emit_sources_with_recipes(out_dir, target, profile, None)
+}
+
+/// Emits all Laminar device source files for `(target, profile)` into `out_dir`, applying
+/// optional Laminar [`laminar_core::recipes::RecipeSet`] overrides to every declarative
+/// [`KernelProgram`] before lowering.
+pub fn emit_sources_with_recipes(
+    out_dir: &Path,
+    target: &EngineTarget,
+    profile: &ModelKernelProfile,
+    recipes: Option<&laminar_core::recipes::RecipeSet>,
+) -> anyhow::Result<Vec<EmittedUnit>> {
     fs::create_dir_all(out_dir)
         .with_context(|| format!("creating kernel output directory {}", out_dir.display()))?;
-    let units = plan_units(target, profile)?;
+    let mut units = plan_units(target, profile)?;
+    if let Some(recipe_set) = recipes {
+        for unit in &mut units {
+            if let KernelUnit::Programs { programs, .. } = unit {
+                let _ = apply_recipes_to_programs(programs, target, recipe_set);
+            }
+        }
+    }
     let arch = target.to_laminar_arch();
     let ext = target.source_extension();
 

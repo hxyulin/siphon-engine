@@ -1129,6 +1129,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "laminar-runtime"
+version = "0.3.0"
+source = "git+https://github.com/hxyulin/laminar.git?rev=e1e63645c504c7834d33bbf582bec9db27c96ce7#e1e63645c504c7834d33bbf582bec9db27c96ce7"
+dependencies = [
+ "anyhow",
+ "laminar-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1950,6 +1961,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "laminar-core",
+ "laminar-runtime",
  "serde",
  "serde_json",
  "sha2",

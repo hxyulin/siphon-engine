@@ -234,6 +234,19 @@ impl EngineTarget {
         }
     }
 
+    /// Maps this engine target onto a Laminar [`laminar_core::target::TargetSpec`] for recipe
+    /// resolution and hardware-aware tactic racing.
+    #[must_use]
+    pub fn to_laminar_target_spec(&self) -> laminar_core::target::TargetSpec {
+        let arch = self.to_laminar_arch();
+        let local = laminar_core::target::TargetSpec::detect_local();
+        if local.arch == arch {
+            local
+        } else {
+            laminar_core::target::TargetSpec::for_arch(arch)
+        }
+    }
+
     /// Stable filesystem-safe identifier used as cache subdirectory / key prefix.
     #[must_use]
     pub fn cache_key(&self) -> String {

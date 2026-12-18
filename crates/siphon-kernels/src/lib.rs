@@ -16,11 +16,12 @@ pub mod jit;
 pub mod nvrtc;
 pub mod profile;
 pub mod target;
+pub mod tune;
 
 pub use catalog::{KernelUnit, plan_units, synthesize_generic_dense_programs};
 pub use emit::{
     EmittedUnit, MetalAotBundle, build_metal_aot, compile_metal_library, compile_vulkan_spirv,
-    emit_qwen4_cuda_bindings, emit_rust_host_bindings, emit_sources,
+    emit_qwen4_cuda_bindings, emit_rust_host_bindings, emit_sources, emit_sources_with_recipes,
 };
 pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitCache};
 pub use nvrtc::{CudaJitCompiler, ENV_JIT_COMPILER, ENV_NVRTC_PATH, nvrtc_version};
@@ -29,6 +30,10 @@ pub use profile::{
     Qwen4Profile,
 };
 pub use target::{CpuSimd, EngineBackend, EngineTarget, cuda_arch_to_laminar, detect_nvidia_gpu};
+pub use tune::{
+    ENV_RECIPES, KernelTuneOutcome, RECIPES_FILENAME, TuneOptions, TuneReport,
+    apply_recipes_to_programs, default_recipes_path, load_effective_recipes, tune_profile,
+};
 
 #[cfg(test)]
 mod tests {

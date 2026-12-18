@@ -12,6 +12,7 @@ description = "Cross-platform Laminar kernel build API (Mode A) and model-driven
 [dependencies]
 anyhow.workspace = true
 laminar-core.workspace = true
+laminar-runtime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
