@@ -90,16 +90,7 @@ pub fn apply_recipes_to_programs(
     recipes: &RecipeSet,
 ) -> usize {
     let spec = target.to_laminar_target_spec();
-    let mut applied = 0usize;
-    for prog in programs {
-        if RecipeOpKind::from_body(&prog.body) == RecipeOpKind::Other {
-            continue;
-        }
-        if recipes.apply_to_program(&spec, prog).is_some() {
-            applied += 1;
-        }
-    }
-    applied
+    recipes.apply_to_programs_for_target(&spec, programs)
 }
 
 /// Options controlling [`tune_profile`].
@@ -200,6 +191,8 @@ fn collect_tunable_programs(
             "tile_qwen4_rms_norm_1p",
             "contract_qwen4_nvfp4_gemv_k2048",
             "contract_qwen4_fp8_gemv_k2048",
+            "tiled_gemm_int8_scaled_64x128",
+            "scan_gdn_conv1d_silu",
         ] {
             if let Some(prog) = laminar_core::dsl::embedded_program(name)
                 && is_tunable_body(&prog.body)
@@ -221,6 +214,8 @@ const fn is_tunable_body(body: &KernelBody) -> bool {
         body,
         KernelBody::TileProgram(_)
             | KernelBody::Contract(_)
+            | KernelBody::TiledGemmDesc(_)
+            | KernelBody::Scan(_)
             | KernelBody::QuantGemv { .. }
             | KernelBody::RmsNorm { .. }
             | KernelBody::SwiGluFused { .. }
@@ -233,7 +228,10 @@ fn build_contract_for_program(
     cfg: &AutotuneConfig,
 ) -> KernelContract {
     match prog.body {
-        KernelBody::TileProgram(_) | KernelBody::Contract(_) => {
+        KernelBody::TileProgram(_)
+        | KernelBody::Contract(_)
+        | KernelBody::TiledGemmDesc(_)
+        | KernelBody::Scan(_) => {
             let mut contract = KernelContract::from_program(&prog.name, prog.clone())
                 .with_auto_tactics(target_spec)
                 .require_pdl_safe(true);
