@@ -1555,6 +1555,10 @@ impl Qwen4Ops {
         clippy::too_many_arguments,
         reason = "mirrors the CUDA kernel signature"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles decode split-KV, dense prefill, and sparse q8/q4 split dispatch"
+    )]
     pub fn qsa_attention_fp8(
         &self,
         stream: &Arc<CudaStream>,
@@ -1585,10 +1589,82 @@ impl Qwen4Ops {
         // SAFETY: FP8 KV caches are sized for capacity >= pos + rows.
         unsafe {
             if rows >= 16 && num_q_heads == num_kv_heads * 8 {
+                let threshold = group_budget * 8;
+                // When a prefill chunk straddles `group_budget * 8` (e.g., 4K boundary in an 8K
+                // chunk), run `Br = 8` (`q8`) on the prefix rows and `Br = 4` (`q4`) on the tail
+                // rows instead of forcing the entire chunk onto `q4`.
+                if rows >= 32
+                    && group_budget > 0
+                    && let Some(p) = start_pos_hint
+                    && p < threshold
+                    && p + rows > threshold
+                {
+                    let split = ((threshold - p).div_ceil(8) * 8).min(rows);
+                    if split >= 32 && rows - split >= 32 {
+                        let tail = rows - split;
+                        let split_i = i32::try_from(split)?;
+                        let tail_i = i32::try_from(tail)?;
+                        let q_stride = num_q_heads * 256;
+                        let (func_q8, cfg_q8) =
+                            self.qsa_sparse_gqa8_launch(split, num_kv_heads, false)?;
+                        let q_head = q.slice(..split * q_stride);
+                        let g_head = gate.slice(..split * q_stride);
+                        let sel_head = selected_groups.slice(..split * group_budget);
+                        {
+                            let mut out_head = attn_out.slice_mut(..split * q_stride);
+                            stream
+                                .launch_builder(func_q8)
+                                .arg(&q_head)
+                                .arg(&g_head)
+                                .arg(k_quant)
+                                .arg(k_scales)
+                                .arg(v_quant)
+                                .arg(v_scales)
+                                .arg(&sel_head)
+                                .arg(&sel_head)
+                                .arg(&null_ptr)
+                                .arg(&mut out_head)
+                                .arg(start_pos_ptr)
+                                .arg(&zero_off_i)
+                                .arg(&split_i)
+                                .arg(&nq_i)
+                                .arg(&nkv_i)
+                                .arg(&gb_i)
+                                .launch(cfg_q8)?;
+                        }
+                        let (func_q4, cfg_q4) =
+                            self.qsa_sparse_gqa8_launch(tail, num_kv_heads, true)?;
+                        let q_tail = q.slice(split * q_stride..rows * q_stride);
+                        let g_tail = gate.slice(split * q_stride..rows * q_stride);
+                        let sel_tail =
+                            selected_groups.slice(split * group_budget..rows * group_budget);
+                        let mut out_tail = attn_out.slice_mut(split * q_stride..rows * q_stride);
+                        stream
+                            .launch_builder(func_q4)
+                            .arg(&q_tail)
+                            .arg(&g_tail)
+                            .arg(k_quant)
+                            .arg(k_scales)
+                            .arg(v_quant)
+                            .arg(v_scales)
+                            .arg(&sel_tail)
+                            .arg(&sel_tail)
+                            .arg(&null_ptr)
+                            .arg(&mut out_tail)
+                            .arg(start_pos_ptr)
+                            .arg(&split_i)
+                            .arg(&tail_i)
+                            .arg(&nq_i)
+                            .arg(&nkv_i)
+                            .arg(&gb_i)
+                            .launch(cfg_q4)?;
+                        return Ok(());
+                    }
+                }
                 // Past `2x` the sparse group budget (`pos > group_budget * 8`, e.g. > 4K tokens),
                 // `Br = 4` (`q4`) shrinks the per-CTA union of selected groups and boosts occupancy
                 // from 2 -> 3 CTAs/SM, cutting long-context sparse prefill attention latency.
-                let use_q4 = start_pos_hint.is_some_and(|p| p + rows > group_budget * 8);
+                let use_q4 = start_pos_hint.is_some_and(|p| p + rows > threshold);
                 let (func, cfg) = if rows >= 32 && group_budget > 0 {
                     self.qsa_sparse_gqa8_launch(rows, num_kv_heads, use_q4)?
                 } else if rows >= 32 {
@@ -1976,7 +2052,21 @@ impl Qwen4Ops {
         };
         let mut r0 = 0usize;
         while r0 < rows {
-            let tile = (rows - r0).min(tile_size);
+            let mut tile = (rows - r0).min(tile_size);
+            if !dense_chunk
+                && num_q_heads == num_kv_heads * 8
+                && group_budget > 0
+                && let Some(p) = start_pos_hint
+            {
+                let threshold = group_budget * 8;
+                let cur_p = p + r0;
+                if cur_p < threshold && cur_p + tile > threshold {
+                    let split = ((threshold - cur_p).div_ceil(8) * 8).min(tile);
+                    if split >= 32 && tile - split >= 32 {
+                        tile = split;
+                    }
+                }
+            }
             let row_off_i = i32::try_from(r0)?;
             let tile_i = i32::try_from(tile)?;
             let q_slice = q_view.slice(r0 * q_dim..(r0 + tile) * q_dim);

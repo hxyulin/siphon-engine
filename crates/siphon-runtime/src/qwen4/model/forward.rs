@@ -530,7 +530,9 @@ impl Qwen4Model {
 
         self.ops.embed_repeat(
             &self.stream,
-            self.weights.embed.slice(),
+            self.embed_vram
+                .as_ref()
+                .unwrap_or_else(|| self.weights.embed.slice()),
             &self.scratch.token_ids.slice(..rows),
             &mut self.scratch.hyper.slice_mut(..rows * hc_h),
             rows,
@@ -1861,7 +1863,9 @@ impl Qwen4Model {
         // 1. Token embedding + 4-stream expansion into `scratch.hyper` (+ optional visual scatter).
         self.ops.embed_repeat(
             &self.stream,
-            self.weights.embed.slice(),
+            self.embed_vram
+                .as_ref()
+                .unwrap_or_else(|| self.weights.embed.slice()),
             &self.scratch.token_ids.slice(..rows),
             &mut self.scratch.hyper.slice_mut(..rows * hc_h),
             rows,
@@ -1909,6 +1913,7 @@ impl Qwen4Model {
             if let (Some(ple_w), Some(ple_s)) = (&lw.ple, &mut self.ple_states[l]) {
                 if ple_forked_layer == Some(l) {
                     self.stream.wait(&self.join_event)?;
+                    ple_forked_layer = None;
                 } else {
                     let active_stage = if self.ple_stage_slot == 0 {
                         self.ple_stage.as_ref()
@@ -2100,14 +2105,34 @@ impl Qwen4Model {
                                 &mut self.fp8_scratch,
                             )?;
                             if !fuse_gdn_ba && !gdn_ab_forked {
-                                self.linear.gemm_bf16(
-                                    &self.stream,
-                                    &mut [
-                                        Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
-                                        Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
-                                    ],
-                                    rows,
-                                )?;
+                                if !use_fused_gdn
+                                    && rows > MAX_QWEN4_VERIFY
+                                    && ple_forked_layer.is_none()
+                                {
+                                    // Overlap BF16 `in_proj_b/a` on `aux_stream` with `gdn_conv1d_silu`
+                                    // on the main stream; joined before `gdn_chunk64_wy`.
+                                    self.fork_event.record(&self.stream)?;
+                                    self.aux_stream.wait(&self.fork_event)?;
+                                    self.linear.gemm_bf16(
+                                        &self.aux_stream,
+                                        &mut [
+                                            Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
+                                            Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
+                                        ],
+                                        rows,
+                                    )?;
+                                    self.join_event.record(&self.aux_stream)?;
+                                    gdn_ab_forked = true;
+                                } else {
+                                    self.linear.gemm_bf16(
+                                        &self.stream,
+                                        &mut [
+                                            Bf16Proj::new(&gdn.in_proj_b, &x, &mut b_out),
+                                            Bf16Proj::new(&gdn.in_proj_a, &x, &mut a_out),
+                                        ],
+                                        rows,
+                                    )?;
+                                }
                             }
                         }
                         gdn_ab_forked
@@ -3149,6 +3174,50 @@ impl Qwen4Model {
                             rows,
                             s_inter,
                         )?;
+                        fused_shared_swiglu = true;
+                    } else if rows > 32
+                        && ple_forked_layer.is_none()
+                        && matches!(moe.routed, Qwen4RoutedExperts::Nvfp4 { .. })
+                        && moe.shared_gate_proj.is_fp8()
+                        && moe.shared_up_proj.is_fp8()
+                        && moe.shared_down_proj.is_fp8()
+                    {
+                        // Overlap the entire FP8 shared-expert MLP (`gate/up + swiglu + down`)
+                        // on `aux_stream` concurrently with routed NVFP4 experts on `self.stream`.
+                        // Routed NVFP4 does not touch `self.fp8_scratch`; joined before
+                        // `experts_combine_shared`.
+                        self.fork_event.record(&self.stream)?;
+                        self.aux_stream.wait(&self.fork_event)?;
+                        self.linear.run(
+                            &self.aux_stream,
+                            &self.ops,
+                            &mut [
+                                DenseProj::new(&moe.shared_gate_proj, &x, &mut gate_out),
+                                DenseProj::new(&moe.shared_up_proj, &x, &mut up_out),
+                            ],
+                            rows,
+                            &mut self.fp8_scratch,
+                        )?;
+                        self.ops.swiglu(
+                            &self.aux_stream,
+                            &self.scratch.shared_gate_proj.slice(..rows * s_inter),
+                            &self.scratch.shared_up_proj.slice(..rows * s_inter),
+                            &mut self.scratch.shared_act.slice_mut(..rows * s_inter),
+                            rows * s_inter,
+                        )?;
+                        {
+                            let x_sd = self.scratch.shared_act.slice(..rows * s_inter);
+                            let mut out_sd = self.scratch.shared_out.slice_mut(..rows * h);
+                            self.linear.run(
+                                &self.aux_stream,
+                                &self.ops,
+                                &mut [DenseProj::new(&moe.shared_down_proj, &x_sd, &mut out_sd)],
+                                rows,
+                                &mut self.fp8_scratch,
+                            )?;
+                        }
+                        self.join_event.record(&self.aux_stream)?;
+                        shared_forked = true;
                         fused_shared_swiglu = true;
                     } else {
                         self.linear.run(

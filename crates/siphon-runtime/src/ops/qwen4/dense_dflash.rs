@@ -2173,52 +2173,113 @@ impl Qwen4Ops {
                         block_dim: (BLOCK_256, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
-                let mut dn_args = KernelArgs::default();
-                dn_args
-                    .ptr(&scratch.q_val, stream)
-                    .ptr(&scratch.q_scales, stream)
-                    .ptr(&scratch.q_outer, stream)
-                    .ptr(down_w, stream)
-                    .ptr(down_s, stream)
-                    .ptr(down_s2, stream)
-                    .ptr_mut(&mut scratch.down_pair, stream)
-                    .ptr(&scratch.perm, stream)
-                    .ptr(&scratch.tiles, stream)
-                    .ptr(&scratch.group_counts, stream)
-                    .i32(hidden_i)
-                    .i32(inter_i)
-                    .i32(tk_i);
-                dn_args.launch_pdl(
-                    stream,
-                    &self.experts_down_nvfp4_tc,
-                    LaunchConfig {
-                        grid_dim: (u32::try_from(hidden.div_ceil(128))?, max_tiles_u, 1),
-                        block_dim: (BLOCK_256, 1, 1),
-                        shared_mem_bytes: u32::try_from(group_nvfp4_tc_smem())?,
-                    },
-                )?;
-                if let Some(ev) = shared_ready {
-                    stream.wait(ev)?;
+                if !crate::gpu::is_sm89_mode() && pairs >= 16_384 && hidden == 2048 && inter == 512
+                {
+                    // At 4096 rows the 8 routed outputs span 128 MiB. Combine 512 columns at a
+                    // time so the 32 MiB of BF16 pairs and 36 MiB of down weights stay hot in
+                    // Blackwell L2. Each combine finishes reading `down_pair` before the next
+                    // down kernel passes `pdl_wait()` and overwrites it.
+                    let width = 512usize;
+                    let width_i = i32::try_from(width)?;
+                    for col in (0..hidden).step_by(width) {
+                        let mut dn_args = KernelArgs::default();
+                        dn_args
+                            .ptr(&scratch.q_val, stream)
+                            .ptr(&scratch.q_scales, stream)
+                            .ptr(&scratch.q_outer, stream)
+                            .ptr(&down_w.slice(col * (inter / 2)..), stream)
+                            .ptr(&down_s.slice(col * (inter / 16)..), stream)
+                            .ptr(down_s2, stream)
+                            .ptr_mut(&mut scratch.down_pair, stream)
+                            .ptr(&scratch.perm, stream)
+                            .ptr(&scratch.tiles, stream)
+                            .ptr(&scratch.group_counts, stream)
+                            .i32(hidden_i)
+                            .i32(inter_i)
+                            .i32(tk_i);
+                        dn_args.launch_pdl(
+                            stream,
+                            &self.experts_down_nvfp4_tc,
+                            LaunchConfig {
+                                grid_dim: (u32::try_from(width.div_ceil(128))?, max_tiles_u, 1),
+                                block_dim: (BLOCK_256, 1, 1),
+                                shared_mem_bytes: u32::try_from(group_nvfp4_tc_smem())?,
+                            },
+                        )?;
+                        if col == 0
+                            && let Some(ev) = shared_ready
+                        {
+                            stream.wait(ev)?;
+                        }
+                        let mut comb_args = KernelArgs::default();
+                        comb_args
+                            .ptr(&scratch.down_pair, stream)
+                            .ptr(topk_weights, stream)
+                            .ptr(&shared_out.slice(col..), stream)
+                            .ptr(&shared_gate, stream)
+                            .ptr_mut(&mut out.slice_mut(col..), stream)
+                            .i32(rows_i)
+                            .i32(tk_i)
+                            .i32(hidden_i)
+                            .i32(width_i);
+                        comb_args.launch_pdl(
+                            stream,
+                            &self.experts_combine_shared_slice,
+                            LaunchConfig {
+                                grid_dim: (u32::try_from(rows)?, 1, 1),
+                                block_dim: (u32::try_from(width / 8)?.min(BLOCK_256), 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                        )?;
+                    }
+                } else {
+                    let mut dn_args = KernelArgs::default();
+                    dn_args
+                        .ptr(&scratch.q_val, stream)
+                        .ptr(&scratch.q_scales, stream)
+                        .ptr(&scratch.q_outer, stream)
+                        .ptr(down_w, stream)
+                        .ptr(down_s, stream)
+                        .ptr(down_s2, stream)
+                        .ptr_mut(&mut scratch.down_pair, stream)
+                        .ptr(&scratch.perm, stream)
+                        .ptr(&scratch.tiles, stream)
+                        .ptr(&scratch.group_counts, stream)
+                        .i32(hidden_i)
+                        .i32(inter_i)
+                        .i32(tk_i);
+                    dn_args.launch_pdl(
+                        stream,
+                        &self.experts_down_nvfp4_tc,
+                        LaunchConfig {
+                            grid_dim: (u32::try_from(hidden.div_ceil(128))?, max_tiles_u, 1),
+                            block_dim: (BLOCK_256, 1, 1),
+                            shared_mem_bytes: u32::try_from(group_nvfp4_tc_smem())?,
+                        },
+                    )?;
+                    if let Some(ev) = shared_ready {
+                        stream.wait(ev)?;
+                    }
+                    let mut comb_args = KernelArgs::default();
+                    comb_args
+                        .ptr(&scratch.down_pair, stream)
+                        .ptr(topk_weights, stream)
+                        .ptr(&shared_out, stream)
+                        .ptr(&shared_gate, stream)
+                        .ptr_mut(&mut out, stream)
+                        .i32(rows_i)
+                        .i32(tk_i)
+                        .i32(hidden_i);
+                    comb_args.launch_pdl(
+                        stream,
+                        &self.experts_combine_shared,
+                        LaunchConfig {
+                            grid_dim: (u32::try_from(rows)?, 1, 1),
+                            block_dim: (BLOCK_256, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                    )?;
                 }
-                let mut comb_args = KernelArgs::default();
-                comb_args
-                    .ptr(&scratch.down_pair, stream)
-                    .ptr(topk_weights, stream)
-                    .ptr(&shared_out, stream)
-                    .ptr(&shared_gate, stream)
-                    .ptr_mut(&mut out, stream)
-                    .i32(rows_i)
-                    .i32(tk_i)
-                    .i32(hidden_i);
-                comb_args.launch_pdl(
-                    stream,
-                    &self.experts_combine_shared,
-                    LaunchConfig {
-                        grid_dim: (u32::try_from(rows)?, 1, 1),
-                        block_dim: (BLOCK_256, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                )?;
             } else {
                 if scratch.down_pair.len() < pairs * hidden {
                     scratch.down_pair = stream.alloc_zeros::<bf16>(scratch.max_pairs * hidden)?;

@@ -222,6 +222,9 @@ pub struct Qwen4Model {
     /// expert buffer is freed.
     cpu_moe: Option<CpuMoeRuntime>,
     weights: Qwen4Weights,
+    /// Optional VRAM-resident copy of `weights.embed` (~1 GiB) allocated when >= 4 GiB
+    /// VRAM headroom remains after KV/scratch, eliminating PCIe embedding gather stalls in prefill.
+    embed_vram: Option<CudaSlice<bf16>>,
     linear: DenseLinear,
     ops: Qwen4Ops,
     fp8_scratch: Fp8Rows,
@@ -590,6 +593,19 @@ impl Qwen4Model {
                 None
             };
 
+        let embed_bytes = weights.embed.slice().len() * std::mem::size_of::<bf16>();
+        let free_after_scratch = gpu
+            .memory()
+            .map_or(0, |m| m.free.saturating_sub(planned_uncreated_gpu));
+        let embed_vram = if free_after_scratch >= embed_bytes + (4usize << 30) {
+            // SAFETY: immediately initialized via `memcpy_dtod` below before any read.
+            let mut dst = unsafe { stream.alloc::<bf16>(weights.embed.slice().len()) }?;
+            stream.memcpy_dtod(weights.embed.slice(), &mut dst)?;
+            Some(dst)
+        } else {
+            None
+        };
+
         Ok(Self {
             stream,
             aux_stream,
@@ -598,6 +614,7 @@ impl Qwen4Model {
             config,
             cpu_moe,
             weights,
+            embed_vram,
             linear,
             ops,
             fp8_scratch,

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr as _,
-    DevicePtrMut as _, LaunchConfig, PushKernelArg as _,
+    DevicePtrMut as _, LaunchConfig, PushKernelArg as _, sys,
 };
 use half::bf16;
 
@@ -255,8 +255,11 @@ struct GemmFamily {
     large_splitk: Option<CudaFunction>,
     tma_128x128: Option<CudaFunction>,
     tma_128x128_shared: u32,
+    tma_128x128_threads: u32,
     tma_128x192: Option<CudaFunction>,
     tma_128x192_shared: u32,
+    /// Self-feeding wide tile for large prefill batches; per-row weight scales only.
+    tma_256x192: Option<CudaFunction>,
     large_threads: u32,
     small_threads: u32,
 }
@@ -286,7 +289,7 @@ pub struct LinearFp8 {
     /// Scratch partials (`splitk_partial_floats`) and self-resetting tile counters for split-K.
     splitk_partials: CudaSlice<f32>,
     splitk_counters: CudaSlice<u32>,
-    /// Persistent Stream-K partials (`sms * 128 * 256` floats) and self-resetting ready flags.
+    /// Persistent Stream-K partials (`sms * 256 * 192` floats) and self-resetting ready flags.
     streamk_partials: Option<CudaSlice<f32>>,
     streamk_flags: Option<CudaSlice<u32>>,
     /// Multiprocessor count, for picking tile shapes and split-K factors.
@@ -345,12 +348,23 @@ const fn gemm_mxfp8_thin_shared(sm89: bool) -> u32 {
     3 * ((32 + 64) * 128 + 32 * gemm_scale_smem(sm89) + 64 * 4)
 }
 /// Blackwell sm_120a TMA warp-specialized dense GEMM constants:
-/// - `128x128`: `4x4+1` warps (544 threads, 0 spills), 5 stages + 128B bars +
-///   16 * 8 * 32 * 2B coalesced epilogue staging (92,288B FP8 / 94,336B MXFP8).
+/// - `128x128`: `4x2+1` warps (288 threads for FP8) / `4x4+1` warps (544 threads for MXFP8),
+///   5 stages + 128B bars + coalesced epilogue staging (92,288B FP8 / 94,336B MXFP8).
 /// - `128x192`: `4x4+1` warps (544 threads, 0 spills, 4 warps/SMSP), 4 stages + 128B bars +
 ///   16 * 8 * 48 * 2B coalesced epilogue staging (96,384B FP8 / 99,456B MXFP8).
+/// - `256x192`: 8 self-feeding warps (256 threads, 0 spills), 3 stages + 2 x-scale slots + 128B
+///   control block + 8 * 8 * 48 * 2B coalesced epilogue staging (100,480B FP8).
+const TMA_WIDE_M: usize = 256;
 const TMA_WIDE_N: usize = 192;
+const TMA_THREADS_WIDE: u32 = 256;
+const TMA_THREADS_8P1: u32 = 288;
 const TMA_THREADS_16P1: u32 = 544;
+const TMA_FP8_256X192_SHARED: u32 = 3 * (256 + 192) * 64 + 2 * (256 * 16) + 128 + 8 * 8 * 48 * 2;
+/// `k` must be a multiple of this for `256x192`, whose x scales load 16 bytes at a time.
+const TMA_WIDE_K: usize = 512;
+/// `k`-units of 128 per block from which `256x192` beats `128x192`. Below, writing and adding
+/// the partial sums of split tiles costs more than the L2 reads it saves.
+const TMA_WIDE_MIN_UNITS: usize = 32;
 const TMA_FP8_128X128_SHARED: u32 = 5 * (128 + 128) * 64 + 4 * (128 * 4) + 128 + 16 * 8 * 32 * 2;
 const TMA_MXFP8_128X128_SHARED: u32 =
     5 * (128 + 128) * 64 + 4 * ((128 + 128) * 4) + 128 + 16 * 8 * 32 * 2;
@@ -597,6 +611,8 @@ struct GemmDims {
     m: usize,
     k: usize,
     w_stride: usize,
+    /// Every product's x scales start 16-byte aligned, as their TMA loads need.
+    aligned_x_scales: bool,
 }
 
 struct GemmBatchBuilder<'a> {
@@ -682,6 +698,60 @@ struct TmaBatch {
     flags: u64,
     total_tiles: i32,
     dp_tiles: i32,
+}
+
+/// Kernel parameter for `gemm_fp8_tma_256x192`, matching `gemm8::WideBatch`.
+#[repr(C, align(128))]
+#[derive(Clone, Copy)]
+struct WideBatch {
+    tma: TmaBatch,
+    tmap_x_scale: [ScaleMap; MAX_PRODUCTS],
+}
+
+/// TMA descriptor of x scales `[m, k / 32]`, in unswizzled boxes of 16 bytes by 256 rows.
+#[repr(C, align(128))]
+#[derive(Clone, Copy)]
+struct ScaleMap(sys::CUtensorMap);
+
+impl Default for ScaleMap {
+    fn default() -> Self {
+        // SAFETY: zero-initialized opaque descriptor, encoded before any kernel reads it.
+        Self(unsafe { std::mem::zeroed() })
+    }
+}
+
+impl ScaleMap {
+    fn encode(ptr: u64, m: usize, k: usize) -> anyhow::Result<Self> {
+        let mut map = Self::default();
+        let row_bytes = u64::try_from(k / 32)?;
+        let global_dim = [row_bytes, u64::try_from(m)?];
+        let global_strides = [row_bytes];
+        let box_dim = [16u32, u32::try_from(TMA_WIDE_M)?];
+        let element_strides = [1u32, 1u32];
+        // SAFETY: `ptr` is a 16-byte aligned device address of `[m, k / 32]` bytes, `k / 32` is a
+        // multiple of 16, and all array lengths match `tensorRank = 2`.
+        let res = unsafe {
+            sys::cuTensorMapEncodeTiled(
+                &raw mut map.0,
+                sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                2,
+                ptr as *mut std::ffi::c_void,
+                global_dim.as_ptr(),
+                global_strides.as_ptr(),
+                box_dim.as_ptr(),
+                element_strides.as_ptr(),
+                sys::CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
+                sys::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_NONE,
+                sys::CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                sys::CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+            )
+        };
+        ensure!(
+            res == sys::CUresult::CUDA_SUCCESS,
+            "cuTensorMapEncodeTiled failed for x scales: {res:?} (ptr={ptr:#x}, m={m}, k={k})"
+        );
+        Ok(map)
+    }
 }
 
 /// Kernel parameter, as `gemm8::SplitKBatch` in the kernel.
@@ -789,12 +859,22 @@ impl LinearFp8 {
                 Some(load_gemm(&format!("{p}_tma_128x128"), tma_128x128_shared)?)
             },
             tma_128x128_shared,
+            tma_128x128_threads: if mxfp8 {
+                TMA_THREADS_16P1
+            } else {
+                TMA_THREADS_8P1
+            },
             tma_128x192: if sm89 {
                 None
             } else {
                 Some(load_gemm(&format!("{p}_tma_128x192"), tma_128x192_shared)?)
             },
             tma_128x192_shared,
+            tma_256x192: if sm89 || mxfp8 {
+                None
+            } else {
+                Some(load_gemm("gemm_fp8_tma_256x192", TMA_FP8_256X192_SHARED)?)
+            },
             large_threads: if mxfp8 {
                 GEMM_THREADS
             } else {
@@ -841,7 +921,7 @@ impl LinearFp8 {
             (None, None)
         } else {
             (
-                Some(init_stream.alloc_zeros::<f32>(sms.max(1) * GEMM_TILE * TMA_WIDE_N)?),
+                Some(init_stream.alloc_zeros::<f32>(sms.max(1) * TMA_WIDE_M * TMA_WIDE_N)?),
                 Some(init_stream.alloc_zeros::<u32>(sms.max(1))?),
             )
         };
@@ -1026,7 +1106,7 @@ impl LinearFp8 {
         dims: GemmDims,
         scratch: &Fp8Rows,
     ) -> anyhow::Result<GemmBatchBuilder<'a>> {
-        let GemmDims { m, k, w_stride } = dims;
+        let GemmDims { m, k, w_stride, .. } = dims;
         ensure!(
             (1..=MAX_PRODUCTS).contains(&n_rows.len()),
             "{} products, expected 1 to {MAX_PRODUCTS}",
@@ -1037,7 +1117,7 @@ impl LinearFp8 {
             k > 0 && k.is_multiple_of(GEMM_K),
             "the FP8 GEMM needs k a positive multiple of {GEMM_K}, not {k}"
         );
-        let tile = self.select_gemm_tile(family, m, k, n_rows, w_stride == 0);
+        let tile = self.select_gemm_tile(family, n_rows, dims);
         let batch = GemmBatch {
             count: i32::try_from(n_rows.len())?,
             m: i32::try_from(m).context("too many rows")?,
@@ -1073,7 +1153,13 @@ impl LinearFp8 {
             family,
             stream,
             &n_rows,
-            GemmDims { m, k, w_stride: 0 },
+            GemmDims {
+                m,
+                k,
+                w_stride: 0,
+                // Inputs pack at multiples of `m * k` values, and `256x192` needs k % 512 == 0.
+                aligned_x_scales: true,
+            },
             scratch,
         )?;
         let use_pdl = builder.batch.pdl != 0;
@@ -1159,11 +1245,11 @@ impl LinearFp8 {
     fn select_gemm_tile<'a>(
         &self,
         family: &'a GemmFamily,
-        m: usize,
-        k: usize,
         ns: &[usize],
-        allow_tma: bool,
+        dims: GemmDims,
     ) -> GemmTile<'a> {
+        let GemmDims { m, k, w_stride, .. } = dims;
+        let allow_tma = w_stride == 0;
         let n_tiles_128: usize = ns.iter().map(|&n| n.div_ceil(GEMM_TILE)).sum();
         let tiles_128 = m.div_ceil(GEMM_TILE) * n_tiles_128;
         let k_iters = k / GEMM_K;
@@ -1191,7 +1277,7 @@ impl LinearFp8 {
                         || (tiles_128 >= 32 && tiles_128 * k_iters >= self.sms * 4)))
                 || (self.sm89 && m >= 1024 && k >= 4096 && tiles_128 > 0 && tiles_128 <= 32))
         {
-            self.select_large_gemm_tile(family, m, k, ns, n_tiles_128, tiles_128, allow_tma)
+            self.select_large_gemm_tile(family, ns, dims, n_tiles_128, tiles_128)
         } else {
             let n_tiles_64: usize = ns.iter().map(|&n| n.div_ceil(GEMM_SMALL_TILE)).sum();
             let tiles_64 = m.div_ceil(GEMM_SMALL_TILE) * n_tiles_64;
@@ -1220,17 +1306,16 @@ impl LinearFp8 {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "large-tile dispatch dimensions")]
     fn select_large_gemm_tile<'a>(
         &self,
         family: &'a GemmFamily,
-        m: usize,
-        k: usize,
         ns: &[usize],
+        dims: GemmDims,
         n_tiles_128: usize,
         tiles_128: usize,
-        allow_tma: bool,
     ) -> GemmTile<'a> {
+        let GemmDims { m, k, w_stride, .. } = dims;
+        let allow_tma = w_stride == 0;
         let sms = self.sms.max(1);
         let tiles_med = m.div_ceil(GEMM_MED_M) * n_tiles_128;
         let eff_128 = tiles_128 as f64 / (tiles_128.div_ceil(sms) * sms) as f64;
@@ -1239,6 +1324,23 @@ impl LinearFp8 {
             let n_tiles_wide: usize = ns.iter().map(|&n| n.div_ceil(TMA_WIDE_N)).sum();
             let tiles_wide = m.div_ceil(GEMM_TILE) * n_tiles_wide;
             let mostly_wide = ns.iter().all(|&n| !(GEMM_TILE..TMA_WIDE_N).contains(&n));
+            let tiles_256 = m.div_ceil(TMA_WIDE_M) * n_tiles_wide;
+            if let Some(ref func) = family.tma_256x192
+                && k.is_multiple_of(TMA_WIDE_K)
+                && dims.aligned_x_scales
+                && tiles_256 * (k / GEMM_K) >= TMA_WIDE_MIN_UNITS * sms
+                && tiles_256 >= sms
+                && mostly_wide
+            {
+                return GemmTile {
+                    function: func,
+                    tile_m: TMA_WIDE_M,
+                    tile_n: TMA_WIDE_N,
+                    threads: TMA_THREADS_WIDE,
+                    shared: TMA_FP8_256X192_SHARED,
+                    use_tma: true,
+                };
+            }
             if k >= 1024
                 && tiles_wide >= sms
                 && mostly_wide
@@ -1258,7 +1360,7 @@ impl LinearFp8 {
                     function: func,
                     tile_m: GEMM_TILE,
                     tile_n: GEMM_TILE,
-                    threads: TMA_THREADS_16P1,
+                    threads: family.tma_128x128_threads,
                     shared: family.tma_128x128_shared,
                     use_tma: true,
                 };
@@ -1419,10 +1521,15 @@ impl LinearFp8 {
         // Hybrid DP + Stream-K: run full waves with zero split overhead; Stream-K a moderate
         // tail (`rem >= 32` -> at most ~3 helpers/owner), last `1.x` waves when `wave_eff < 0.80`,
         // or pure Stream-K (`dp_tiles = 0`) for tall-K/narrow-N shapes (e.g. `4096x256x8192`).
+        let wide = tile.tile_m == TMA_WIDE_M;
         let dp_tiles = if pure_streamk {
             0
         } else if rem == 0 {
             tiles
+        } else if wide {
+            // An uneven last wave of these tiles wastes twice as much as one of 128x192 (368 us
+            // against 350 us for 4096 x 12288 x 2048), so split each block's last tile once.
+            (tiles / num_ctas).saturating_sub(1) * num_ctas
         } else if rem * k_iters >= num_ctas && rem >= 32 && rem <= num_ctas / 2 {
             tiles - rem
         } else if wave_eff < 0.80 {
@@ -1451,6 +1558,18 @@ impl LinearFp8 {
             block_dim: (tile.threads, 1, 1),
             shared_mem_bytes: tile.shared,
         };
+        if wide {
+            let mut wide_batch = WideBatch {
+                tma,
+                tmap_x_scale: [ScaleMap::default(); MAX_PRODUCTS],
+            };
+            for (map, p) in wide_batch.tmap_x_scale.iter_mut().zip(&tma.b.p[..count]) {
+                *map = ScaleMap::encode(p.x_scale, m, k)?;
+            }
+            // SAFETY: as below, with `wide_batch` matching `gemm8::WideBatch` and `partials`
+            // holding `TMA_WIDE_M * TMA_WIDE_N` floats per CTA.
+            return unsafe { launch_by_value(stream, tile.function, config, &wide_batch, pdl) };
+        }
         // SAFETY: `tma` matches `gemm8::TmaBatch`; every `tmap_w[i]` / `tmap_x[i]` encodes
         // validated 16B-aligned `[n, k]` / `[m, k]` device buffers with `SWIZZLE_64B`;
         // `num_ctas <= sms` so `partials` and `flags` hold at least one slot per CTA and
@@ -1676,7 +1795,12 @@ impl LinearFp8 {
             family,
             stream,
             &n_rows,
-            GemmDims { m, k, w_stride },
+            GemmDims {
+                m,
+                k,
+                w_stride,
+                aligned_x_scales: products.iter().all(|p| p.x_offset.is_multiple_of(512)),
+            },
             scratch,
         )?;
         for (i, p) in products.iter_mut().enumerate() {
@@ -1947,5 +2071,96 @@ impl Prefetch for Fp8Matrix {
 impl Prefetch for Mxfp8Matrix {
     fn device_bytes(&self, stream: &CudaStream) -> (u64, usize) {
         self.data.device_bytes(stream)
+    }
+}
+
+#[cfg(test)]
+mod wide_tests {
+    use super::*;
+    use crate::Gpu;
+
+    /// `gemm_fp8_tma_256x192` against the smaller tiles on the same rows. Both add exact E4M3
+    /// products in F32, so only the rounding of split sums may differ. The shape has ragged
+    /// `m` and `n`, a shared launch, and split tiles; a second run must match bit for bit.
+    #[test]
+    fn wide_tile_matches_small_tiles() -> anyhow::Result<()> {
+        let gpu = Gpu::new(0)?;
+        let stream = gpu.stream();
+        let fp8 = LinearFp8::load(gpu.context())?;
+        if fp8.sm89 {
+            return Ok(());
+        }
+        let (m, k, ns) = (4000usize, 2048usize, [4096usize, 2305, 512]);
+        let chunk = 500;
+        let dims = |m| GemmDims {
+            m,
+            k,
+            w_stride: 0,
+            aligned_x_scales: true,
+        };
+        let tile_m = |m| fp8.select_gemm_tile(&fp8.gemm, &ns, dims(m)).tile_m;
+        if tile_m(m) != TMA_WIDE_M {
+            eprintln!("skipped: {} SMs select another tile", fp8.sms);
+            return Ok(());
+        }
+        assert!(
+            tile_m(chunk) < TMA_WIDE_M,
+            "the reference needs small tiles"
+        );
+
+        let mut state = 0x9e37_79b9_u32;
+        let mut values = |len: usize| -> Vec<bf16> {
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    bf16::from_f32(f32::from((state >> 16) as i16) / 32768.0)
+                })
+                .collect()
+        };
+        let x = stream.clone_htod(&values(m * k))?;
+        let weights: Vec<Fp8Matrix> = ns
+            .iter()
+            .map(|&n| fp8.quantize_any(stream, &stream.clone_htod(&values(n * k))?, n, k))
+            .collect::<anyhow::Result<_>>()?;
+        let mut scratch = Fp8Rows::new(stream, m * k)?;
+        let mut run = |rows: usize| -> anyhow::Result<Vec<Vec<bf16>>> {
+            let mut outs: Vec<CudaSlice<bf16>> = ns
+                .iter()
+                .map(|&n| stream.alloc_zeros(m * n))
+                .collect::<Result<_, _>>()?;
+            for r in (0..m).step_by(rows) {
+                let mut products: Vec<Fp8Gemm<'_>> = weights
+                    .iter()
+                    .zip(&mut outs)
+                    .zip(ns)
+                    .map(|((weight, out), n)| Fp8Gemm {
+                        weight,
+                        x: x.slice(r * k..(r + rows) * k),
+                        out: out.slice_mut(r * n..(r + rows) * n),
+                    })
+                    .collect();
+                fp8.gemm(stream, &mut products, rows, &mut scratch)?;
+            }
+            outs.iter().map(|o| Ok(stream.clone_dtoh(o)?)).collect()
+        };
+        let want = run(chunk)?;
+        let got = run(m)?;
+        assert!(got == run(m)?, "two runs differ");
+        for ((want, got), n) in want.iter().zip(&got).zip(ns) {
+            let amax = want.iter().fold(0f32, |a, v| a.max(v.to_f32().abs()));
+            assert!(amax > 0.0, "n={n}: empty reference");
+            for (i, (want, got)) in want.iter().zip(got).enumerate() {
+                let (want, got) = (want.to_f32(), got.to_f32());
+                // One BF16 ulp, plus F32 rounding of sums that cancel.
+                let bound = want.abs().max(got.abs()) / 128.0 + amax * 1e-5;
+                assert!(
+                    (want - got).abs() <= bound,
+                    "n={n} row={} col={}: {got}, expected {want}",
+                    i / n,
+                    i % n
+                );
+            }
+        }
+        Ok(())
     }
 }
