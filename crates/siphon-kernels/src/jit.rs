@@ -11,7 +11,10 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::Instant,
 };
@@ -25,6 +28,7 @@ use crate::{
         EmittedUnit, compile_metal_library, compile_vulkan_spirv, emit_sources, render_unit_source,
         resolve_metal_developer_dir, sha256_hex, write_if_changed,
     },
+    nvrtc::{CudaJitCompiler, compile_cubin_nvrtc, nvrtc_version},
     profile::ModelKernelProfile,
     target::{EngineBackend, EngineTarget},
 };
@@ -436,6 +440,14 @@ fn detect_compiler_signature(target: &EngineTarget) -> String {
             cluster16,
             fast_math,
         } => {
+            let policy = CudaJitCompiler::from_env();
+            if policy != CudaJitCompiler::Nvcc
+                && let Some((major, minor)) = nvrtc_version()
+            {
+                return sha256_hex(
+                    format!("nvrtc|{major}.{minor}|{arch}|{cluster16}|{fast_math}").as_bytes(),
+                );
+            }
             let nvcc = find_nvcc();
             let ver = Command::new(&nvcc)
                 .arg("--version")
@@ -497,8 +509,34 @@ fn compile_cuda_cubin(
     cluster16: bool,
     fast_math: bool,
 ) -> anyhow::Result<()> {
+    let policy = CudaJitCompiler::from_env();
+    if policy != CudaJitCompiler::Nvcc {
+        match compile_cubin_nvrtc(src, arch, cluster16, fast_math) {
+            Ok(cubin) => return write_atomic(out_cubin, &cubin),
+            Err(err) if policy == CudaJitCompiler::Nvrtc => return Err(err),
+            Err(err) => {
+                eprintln!(
+                    "[siphon-jit] NVRTC fallback to nvcc for {}: {err}",
+                    src.file_name().and_then(|s| s.to_str()).unwrap_or("module")
+                );
+            }
+        }
+    }
+    compile_cuda_cubin_nvcc(src, out_cubin, arch, cluster16, fast_math)
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn compile_cuda_cubin_nvcc(
+    src: &Path,
+    out_cubin: &Path,
+    arch: &str,
+    cluster16: bool,
+    fast_math: bool,
+) -> anyhow::Result<()> {
     let nvcc = find_nvcc();
-    let tmp = out_cubin.with_extension(format!("cubin.tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = out_cubin.with_extension(format!("cubin.tmp.{}.{seq}", std::process::id()));
     let mut cmd = Command::new(&nvcc);
     cmd.arg("-cubin")
         .arg("-std=c++20")
@@ -533,7 +571,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     fs::rename(&tmp, path)
         .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))

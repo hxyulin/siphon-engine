@@ -13,6 +13,7 @@
 pub mod catalog;
 pub mod emit;
 pub mod jit;
+pub mod nvrtc;
 pub mod profile;
 pub mod target;
 
@@ -22,6 +23,7 @@ pub use emit::{
     emit_qwen4_cuda_bindings, emit_rust_host_bindings, emit_sources,
 };
 pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitCache};
+pub use nvrtc::{CudaJitCompiler, ENV_JIT_COMPILER, ENV_NVRTC_PATH, nvrtc_version};
 pub use profile::{
     ENV_KERNEL_PROFILE, GenericDenseProfile, Inkling2Profile, ModelKernelProfile, Qwen4ExpertKind,
     Qwen4Profile,
