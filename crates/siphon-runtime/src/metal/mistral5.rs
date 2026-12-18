@@ -16,8 +16,8 @@ use siphon::{
 
 use crate::absvq::{
     ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB, BlockMoeQuantSpec,
-    Mistral5KvPrecision, Mistral5MoePrecision, MoeMatrixFormat, SiphonQuantManifest,
-    quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab,
+    LatentCovCollector, Mistral5KvPrecision, Mistral5MoePrecision, MoeMatrixFormat,
+    SiphonQuantManifest, quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab,
 };
 use crate::mistral5_pack::metal_enc::MetalPacker;
 
@@ -2158,6 +2158,7 @@ pub struct Mistral5MetalModel {
     max_verify: usize,
     kv_precision: Mistral5KvPrecision,
     pos: usize,
+    lat_calib: Option<LatentCovCollector>,
 }
 
 impl Mistral5MetalModel {
@@ -2353,6 +2354,15 @@ impl Mistral5MetalModel {
             logits: dev.alloc_buffer(max_verify * config.vocab_size * 4)?,
         };
 
+        let moe_block_indices: Vec<usize> = weights
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| matches!(b.ffn, FfnWeights::Moe { .. }).then_some(i))
+            .collect();
+        let lat_calib =
+            LatentCovCollector::from_env(weights.blocks.len(), &moe_block_indices, moe_latent);
+
         Ok(Self {
             dev,
             pipelines,
@@ -2367,6 +2377,7 @@ impl Mistral5MetalModel {
             max_verify,
             kv_precision,
             pos: 0,
+            lat_calib,
         })
     }
 
@@ -3545,6 +3556,18 @@ impl Mistral5MetalModel {
                         0,
                         0,
                     );
+                    if let Some(lat_col) = self.lat_calib.as_mut()
+                        && lat_col.tracks_block(b_idx)
+                    {
+                        cmd.commit_and_wait()?;
+                        let nbytes = (m as usize) * (latent_dim as usize) * 2;
+                        lat_col.record_bf16_bytes(
+                            b_idx,
+                            m as usize,
+                            &self.scratch.moe_latent_in.as_bytes()[..nbytes],
+                        );
+                        cmd = self.dev.begin_cmd()?;
+                    }
                     // Fused routed experts W1 + clamped squared-ReLU & W2 + weighted combine
                     dispatch_moe_experts(
                         &mut cmd,

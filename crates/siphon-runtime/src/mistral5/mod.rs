@@ -357,6 +357,59 @@ impl Drop for W2ActCollector {
     }
 }
 
+/// Thin CUDA buffer wrapper around shared [`crate::absvq::LatentCovCollector`].
+struct CudaLatentCovCollector {
+    inner: crate::absvq::LatentCovCollector,
+    dim: usize,
+    raw_buf: Vec<u8>,
+}
+
+impl CudaLatentCovCollector {
+    fn from_env(weights: &Mistral5CudaWeights, config: &Mistral5Config) -> Option<Self> {
+        let mc = config.moe.as_ref()?;
+        let moe_blocks: Vec<usize> = weights
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| matches!(b.ffn, FfnWeights::Moe { .. }).then_some(i))
+            .collect();
+        let inner = crate::absvq::LatentCovCollector::from_env(
+            weights.blocks.len(),
+            &moe_blocks,
+            mc.expert_latent_dim,
+        )?;
+        Some(Self {
+            inner,
+            dim: mc.expert_latent_dim,
+            raw_buf: Vec::new(),
+        })
+    }
+
+    fn record(
+        &mut self,
+        stream: &std::sync::Arc<CudaStream>,
+        scratch: &ScratchBuffers,
+        b_idx: usize,
+        m: usize,
+    ) -> Result<()> {
+        if !self.inner.tracks_block(b_idx) {
+            return Ok(());
+        }
+        let bytes = m * self.dim * 2;
+        if self.raw_buf.len() < bytes {
+            self.raw_buf.resize(bytes, 0);
+        }
+        stream.memcpy_dtoh(
+            &scratch.moe_latent_in.slice(..bytes),
+            &mut self.raw_buf[..bytes],
+        )?;
+        stream.synchronize()?;
+        self.inner
+            .record_bf16_bytes(b_idx, m, &self.raw_buf[..bytes]);
+        Ok(())
+    }
+}
+
 /// Complete native NVIDIA CUDA inference runner for Mistral 5 (`NemoChonk`).
 pub struct Mistral5CudaModel {
     gpu: Gpu,
@@ -371,6 +424,7 @@ pub struct Mistral5CudaModel {
     logits_host: Vec<f32>,
     draft_logits_host: Vec<f32>,
     w2_calib: Option<W2ActCollector>,
+    lat_calib: Option<CudaLatentCovCollector>,
     capacity: usize,
     max_chunk: usize,
     max_verify: usize,
@@ -653,6 +707,7 @@ impl Mistral5CudaModel {
         let logits_host = vec![0.0f32; max_verify * config.vocab_size];
         let draft_logits_host = vec![0.0f32; mtp_draft_slots * config.vocab_size];
         let w2_calib = W2ActCollector::from_env(&weights, &config);
+        let lat_calib = CudaLatentCovCollector::from_env(&weights, &config);
 
         Ok(Self {
             gpu,
@@ -667,6 +722,7 @@ impl Mistral5CudaModel {
             logits_host,
             draft_logits_host,
             w2_calib,
+            lat_calib,
             capacity,
             max_chunk,
             max_verify,
@@ -1813,6 +1869,9 @@ impl Mistral5CudaModel {
                         0,
                         0,
                     )?;
+                    if let Some(lat_col) = self.lat_calib.as_mut() {
+                        lat_col.record(stream, &self.scratch, b_idx, m as usize)?;
+                    }
                     launch_moe_experts(
                         stream,
                         k,

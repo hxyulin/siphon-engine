@@ -65,6 +65,14 @@ fn pack_command() -> Command {
                 .value_parser(["5090-maxq", "5090-1m", "24g", "nvfp4"])
                 .help("Quantization recipe (5090-maxq, 5090-1m, 24g, or nvfp4)"),
         )
+        .arg(
+            Arg::new("calib_lat")
+                .long("calib-lat")
+                .value_name("PATH")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Optional shared Sigma_lat calibration file (lat_cov.bin) enabling V3 Full-768 W1 + GH^0.5 W2 LDLQ"),
+        )
 }
 
 fn command() -> Command {
@@ -210,9 +218,20 @@ pub fn run_cli() -> ExitCode {
             let recipe_str = matches
                 .remove_one::<String>("recipe")
                 .unwrap_or_else(|| "5090-maxq".to_owned());
+            let calib_lat = matches.remove_one::<PathBuf>("calib_lat").or_else(|| {
+                std::env::var_os("SIPHON_CALIB_LAT")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
             let recipe = siphon_runtime::mistral5_pack::PackRecipe::parse(&recipe_str);
             recipe.and_then(|r| {
-                siphon_runtime::mistral5_pack::pack_mistral5_checkpoint(&src, &dst, r).map(|_| ())
+                siphon_runtime::mistral5_pack::pack_mistral5_checkpoint_with_calib(
+                    &src,
+                    &dst,
+                    r,
+                    calib_lat.as_deref(),
+                )
+                .map(|_| ())
             })
         }
         "serve" => {

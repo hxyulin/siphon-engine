@@ -1292,6 +1292,480 @@ pub fn quantize_mxfp4_slab_to_absvq8d16(
 
 /// Default damping factor for calibration-free `||W1_row||^4` Hadamard Block-8 LDLQ.
 pub const ABSVQ_LDLQ_DAMP: f32 = 0.05;
+/// Default damping factor for shared `Sigma_lat` `W1` Block-4 / Block-8 LDLQ.
+pub const ABSVQ_W1_SIGMA_DAMP: f32 = 0.35;
+/// Default damping factor for `GH^0.5(mu_lat, Cov_lat)` `W2` Block-8 LDLQ.
+pub const ABSVQ_W2_GH_DAMP: f32 = 0.10;
+
+/// 23 MoE blocks where `GH^0.5(mu_lat, Cov_lat)` Block-8 LDLQ improves `W2` true OOD SQNR by `+0.4` to `+4.3 dB`.
+pub const NEMO_GH_W2_BLOCKS: [usize; 23] = [
+    3, 4, 5, 7, 8, 9, 10, 12, 13, 18, 20, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37,
+];
+
+/// 26 MoE blocks where `GH^0.5(mu_lat, Cov_lat)` Block-8 LDLQ improves `W2 = AbsVQ-8D-256` true OOD SQNR
+/// (every MoE block except `[14, 15]`).
+pub const NEMO_GH_W2_BLOCKS_8D256: [usize; 26] = [
+    3, 4, 5, 7, 8, 9, 10, 12, 13, 17, 18, 19, 20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36,
+    37,
+];
+
+/// 25 MoE blocks where `GH^0.5(mu_lat, Cov_lat)` Block-8 LDLQ improves `W2 = AbsVQ-8D-256` true OOD SQNR
+/// (every MoE block except `[14, 15, 17]`, which are upgraded to `W2 = AbsVQ-4D-256` in V3-C).
+pub const NEMO_GH_W2_BLOCKS_V3C: [usize; 25] = [
+    3, 4, 5, 7, 8, 9, 10, 12, 13, 18, 19, 20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37,
+];
+
+/// 10 least-sensitive `W1` MoE blocks (downgraded `4D-256 -> 8D-256 + Sigma_lat LDLQ` in V3-B zero-1.5-bit layout).
+pub const NEMO_V3_W1_8D256_BLOCKS: [usize; 10] = [3, 4, 5, 7, 9, 18, 23, 24, 25, 28];
+
+/// Top-15 highest post-LDLQ MoE output MSE `W1` blocks kept at `AbsVQ-4D-256` in V3-C (`15 W1 + 3 W2 = 18` `4D-256` slots).
+pub const NEMO_V3C_W1_4D256_BLOCKS: [usize; 15] =
+    [3, 5, 7, 9, 10, 12, 13, 14, 15, 17, 18, 19, 24, 25, 37];
+
+/// Top-3 hottest mid-depth inter-DSA `W2` blocks upgraded to `AbsVQ-4D-256` in V3-C (`+4.56%..+5.24%` MoE MSE saved).
+pub const NEMO_V3C_W2_4D256_BLOCKS: [usize; 3] = [14, 15, 17];
+
+/// 16-point Gauss-Hermite nodes `sqrt(2) * x_k` for `Z ~ N(0, 1)`.
+const GH16_U: [f32; 16] = [
+    -6.630_878,
+    -5.472_225_7,
+    -4.492_955,
+    -3.600_873_6,
+    -2.760_245,
+    -1.951_980_4,
+    -1.163_829_1,
+    -3.867_606_1e-01,
+    3.867_606_1e-01,
+    1.163_829_1,
+    1.951_980_4,
+    2.760_245,
+    3.600_873_6,
+    4.492_955,
+    5.472_225_7,
+    6.630_878,
+];
+
+/// 16-point Gauss-Hermite normalized weights `w_k / sqrt(pi)` for `Z ~ N(0, 1)`.
+const GH16_W: [f32; 16] = [
+    1.497_814_7e-10,
+    1.309_473_2e-07,
+    1.530_003_2e-05,
+    5.259_849e-04,
+    7.266_937_6e-03,
+    4.728_475_2e-02,
+    1.583_383_7e-01,
+    2.865_685_2e-01,
+    2.865_685_2e-01,
+    1.583_383_7e-01,
+    4.728_475_2e-02,
+    7.266_937_6e-03,
+    5.259_849e-04,
+    1.530_003_2e-05,
+    1.309_473_2e-07,
+    1.497_814_7e-10,
+];
+
+/// Loaded shared MoE latent input covariance statistics `(mu_lat, Sigma_lat, Cov_lat)`
+/// collected via `SIPHON_CALIB_LAT_OUT`.
+pub struct LatentCovCalib {
+    /// Block index (`3, 4, ..., 37`) for each MoE layer.
+    pub moe_blocks: Vec<usize>,
+    /// Shared latent dimension (`768`).
+    pub dim: usize,
+    /// Mean latent input `E[h_lat]` (`[n_moe, dim]`).
+    pub mu: Vec<f32>,
+    /// Second-moment matrix `Sigma_lat = E[h_lat h_lat^T]` (`[n_moe, dim, dim]`).
+    pub sig: Vec<f32>,
+    /// Centered covariance `Cov_lat = Sigma_lat - mu mu^T` (`[n_moe, dim, dim]`).
+    pub cov: Vec<f32>,
+}
+
+impl LatentCovCalib {
+    /// Loads a binary `lat_cov.bin` file written by `LatentCovCollector`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read or has unexpected size.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "calibration dimensions and f32 statistics fit cleanly"
+    )]
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let raw = std::fs::read(path)?;
+        anyhow::ensure!(raw.len() >= 8, "lat_cov file too small");
+        let n_moe = u32::from_le_bytes(raw[0..4].try_into()?) as usize;
+        let dim = u32::from_le_bytes(raw[4..8].try_into()?) as usize;
+        let mut off = 8usize;
+        let mut moe_blocks = Vec::with_capacity(n_moe);
+        for _ in 0..n_moe {
+            moe_blocks.push(u32::from_le_bytes(raw[off..off + 4].try_into()?) as usize);
+            off += 4;
+        }
+        let mut counts = Vec::with_capacity(n_moe);
+        for _ in 0..n_moe {
+            counts.push(u64::from_le_bytes(raw[off..off + 8].try_into()?) as f64);
+            off += 8;
+        }
+        let mut mu = vec![0.0f32; n_moe * dim];
+        for l in 0..n_moe {
+            let inv_c = 1.0 / counts[l].max(1.0);
+            for i in 0..dim {
+                let v = f32::from_le_bytes(raw[off..off + 4].try_into()?);
+                off += 4;
+                mu[l * dim + i] = (f64::from(v) * inv_c) as f32;
+            }
+        }
+        let mut sig = vec![0.0f32; n_moe * dim * dim];
+        let mut cov = vec![0.0f32; n_moe * dim * dim];
+        for l in 0..n_moe {
+            let inv_c = 1.0 / counts[l].max(1.0);
+            let m_l = &mu[l * dim..(l + 1) * dim];
+            for i in 0..dim {
+                for j in 0..dim {
+                    let v = f32::from_le_bytes(raw[off..off + 4].try_into()?);
+                    off += 4;
+                    let s_ij = (f64::from(v) * inv_c) as f32;
+                    let idx = l * dim * dim + i * dim + j;
+                    sig[idx] = s_ij;
+                    cov[idx] = s_ij - m_l[i] * m_l[j];
+                }
+            }
+        }
+        Ok(Self {
+            moe_blocks,
+            dim,
+            mu,
+            sig,
+            cov,
+        })
+    }
+
+    /// Returns MoE layer index `0..n_moe` for a decoder `block_idx`, if present.
+    #[must_use]
+    pub fn layer_index(&self, block_idx: usize) -> Option<usize> {
+        self.moe_blocks.iter().position(|&b| b == block_idx)
+    }
+
+    /// Returns `[dim]` mean vector `mu_lat` for MoE layer `li`.
+    #[must_use]
+    pub fn mu_layer(&self, li: usize) -> &[f32] {
+        &self.mu[li * self.dim..(li + 1) * self.dim]
+    }
+
+    /// Returns `[dim, dim]` second-moment matrix `Sigma_lat` for MoE layer `li`.
+    #[must_use]
+    pub fn sig_layer(&self, li: usize) -> &[f32] {
+        let dd = self.dim * self.dim;
+        &self.sig[li * dd..(li + 1) * dd]
+    }
+
+    /// Returns `[dim, dim]` centered covariance matrix `Cov_lat` for MoE layer `li`.
+    #[must_use]
+    pub fn cov_layer(&self, li: usize) -> &[f32] {
+        let dd = self.dim * self.dim;
+        &self.cov[li * dd..(li + 1) * dd]
+    }
+
+    /// Builds full `[dim * dim]` lower Cholesky `L` (`H_blk @ Sigma_lat @ H_blk + damp * tr/dim * I`)
+    /// and `[dim / blk_sz * blk_sz^2]` inverse diagonal blocks for cross-chunk `W1` LDLQ.
+    #[must_use]
+    pub fn build_w1_full_ldlq_factors(
+        &self,
+        li: usize,
+        blk_sz: usize,
+        damp: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        build_full_ldlq_factors(self.sig_layer(li), self.dim, blk_sz, damp)
+    }
+
+    /// Builds shared `[n_chunks * 65536]` `L` and `[n_chunks * (256/blk_sz) * blk_sz^2]` `inv_diag`
+    /// from the diagonal `256 x 256` blocks of `Sigma_lat` for MoE layer `li`.
+    #[must_use]
+    pub fn build_w1_ldlq_factors(
+        &self,
+        li: usize,
+        blk_sz: usize,
+        damp: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let d = self.dim;
+        assert_eq!(d % 256, 0);
+        let n_chunks = d / 256;
+        let sig_l = self.sig_layer(li);
+        let inv_per_chunk = (256 / blk_sz) * blk_sz * blk_sz;
+        let mut l_all = Vec::with_capacity(n_chunks * 65536);
+        let mut inv_all = Vec::with_capacity(n_chunks * inv_per_chunk);
+        let mut h_blk = vec![0.0f32; 256 * 256];
+        for ch in 0..n_chunks {
+            let base = ch * 256;
+            for r in 0..256 {
+                let src = &sig_l[(base + r) * d + base..(base + r) * d + base + 256];
+                h_blk[r * 256..(r + 1) * 256].copy_from_slice(src);
+            }
+            let (lm, id) = build_general_ldlq_factors_256(&h_blk, blk_sz, damp);
+            l_all.extend_from_slice(&lm);
+            inv_all.extend_from_slice(&id);
+        }
+        (l_all, inv_all)
+    }
+
+    /// Computes exact 16-point Gauss-Hermite `sqrt(E[clamped_relu2(N(w1^T mu, w1^T Cov w1))^2])`
+    /// (`[n_rows]`) for all `W1` rows (`[n_rows, dim]`) in MoE layer `li` (`clamp_scale = 16.0`).
+    #[must_use]
+    pub fn compute_w2_gh_sqrt_weights(
+        &self,
+        li: usize,
+        w1_q: &[u8],
+        w1_s: &[u8],
+        n_rows: usize,
+        clamp_scale: f32,
+    ) -> Vec<f32> {
+        let d = self.dim;
+        let mu_l = &self.mu[li * d..(li + 1) * d];
+        let cov_l = &self.cov[li * d * d..(li + 1) * d * d];
+        let mut out = vec![0.0f32; n_rows];
+        let q_stride = d / 2;
+        let s_stride = d / 32;
+        let inv_clamp = 1.0 / clamp_scale;
+        let n_threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(n_rows.max(1));
+        let chunk_rows = n_rows.div_ceil(n_threads);
+
+        std::thread::scope(|scope| {
+            let mut rem = out.as_mut_slice();
+            let mut r0 = 0usize;
+            while r0 < n_rows {
+                let take = chunk_rows.min(n_rows - r0);
+                let (slice, next) = rem.split_at_mut(take);
+                rem = next;
+                let start = r0;
+                r0 += take;
+                scope.spawn(move || {
+                    let mut w_row = vec![0.0f32; d];
+                    for (lr, slot) in slice.iter_mut().enumerate() {
+                        let gr = start + lr;
+                        dequant_mxfp4_row(
+                            &w1_q[gr * q_stride..(gr + 1) * q_stride],
+                            &w1_s[gr * s_stride..(gr + 1) * s_stride],
+                            &mut w_row,
+                        );
+                        let mut m_z = 0.0f32;
+                        let mut v_z = 0.0f32;
+                        for i in 0..d {
+                            let wi = w_row[i];
+                            m_z += wi * mu_l[i];
+                            let cov_row = &cov_l[i * d..i * d + i];
+                            let mut dot_c = 0.0f32;
+                            for j in 0..i {
+                                dot_c += cov_row[j] * w_row[j];
+                            }
+                            v_z += wi * (2.0 * dot_c + cov_l[i * d + i] * wi);
+                        }
+                        let std_z = v_z.max(1e-12).sqrt();
+                        let mut e_x2 = 0.0f32;
+                        for k in 0..16 {
+                            let z = m_z + std_z * GH16_U[k];
+                            if z > 0.0 {
+                                let act = clamp_scale * (z * z * inv_clamp).tanh();
+                                e_x2 += GH16_W[k] * act * act;
+                            }
+                        }
+                        *slot = e_x2.max(1e-12).sqrt();
+                    }
+                });
+            }
+        });
+        out
+    }
+}
+
+/// Builds full `[dim * dim]` lower Cholesky factor `L` for cross-chunk block-Hadamard LDLQ:
+/// `L L^T = blkdiag(H_256, ..., H_256) @ H_orig @ blkdiag(H_256, ..., H_256) + damp * mean_diag * I`,
+/// plus `[dim / blk_sz * blk_sz^2]` inverse lower-triangular diagonal blocks (`blk_sz ∈ {4, 8}`).
+#[must_use]
+pub fn build_full_ldlq_factors(
+    h_orig: &[f32],
+    dim: usize,
+    blk_sz: usize,
+    damp: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    assert_eq!(h_orig.len(), dim * dim);
+    assert_eq!(dim % 256, 0);
+    assert!(blk_sz == 4 || blk_sz == 8);
+    let n_chunks = dim / 256;
+
+    // 1. Apply block-256 FWHT on rows then columns.
+    let mut tmp = vec![0.0f32; dim * dim];
+    for r in 0..dim {
+        for ch in 0..n_chunks {
+            let mut blk = [0.0f32; 256];
+            blk.copy_from_slice(&h_orig[r * dim + ch * 256..r * dim + (ch + 1) * 256]);
+            fwht_256_inplace(&mut blk);
+            tmp[r * dim + ch * 256..r * dim + (ch + 1) * 256].copy_from_slice(&blk);
+        }
+    }
+    let mut h_rot = vec![0.0f64; dim * dim];
+    let mut trace = 0.0f64;
+    for r in 0..dim {
+        trace += f64::from(h_orig[r * dim + r]);
+    }
+    #[expect(clippy::cast_precision_loss, reason = "dim <= 8192")]
+    let diag_add = f64::from(damp) * (trace / dim as f64).max(1e-8);
+    for c in 0..dim {
+        for ch in 0..n_chunks {
+            let mut col = [0.0f32; 256];
+            for r in 0..256 {
+                col[r] = tmp[(ch * 256 + r) * dim + c];
+            }
+            fwht_256_inplace(&mut col);
+            for r in 0..256 {
+                h_rot[(ch * 256 + r) * dim + c] = f64::from(col[r]);
+            }
+        }
+    }
+
+    // 2. Symmetrize + damp + lower-triangular Cholesky in f64.
+    let mut l_mat = vec![0.0f64; dim * dim];
+    for i in 0..dim {
+        let row_i = i * dim;
+        for j in 0..=i {
+            let mut sum = f64::midpoint(h_rot[row_i + j], h_rot[j * dim + i]);
+            if i == j {
+                sum += diag_add;
+            }
+            let row_j = j * dim;
+            for k in 0..j {
+                sum -= l_mat[row_i + k] * l_mat[row_j + k];
+            }
+            if i == j {
+                l_mat[row_i + j] = sum.max(1e-18).sqrt();
+            } else {
+                l_mat[row_i + j] = sum / l_mat[row_j + j];
+            }
+        }
+    }
+
+    // 3. Invert each blk_sz x blk_sz lower-triangular diagonal block.
+    let n_blks = dim / blk_sz;
+    let blk_elems = blk_sz * blk_sz;
+    let mut inv_diag = vec![0.0f32; n_blks * blk_elems];
+    for b in 0..n_blks {
+        let base = b * blk_sz;
+        let mut inv = vec![0.0f64; blk_elems];
+        for i in 0..blk_sz {
+            let diag = l_mat[(base + i) * dim + (base + i)];
+            inv[i * blk_sz + i] = 1.0 / diag;
+            for j in 0..i {
+                let mut s = 0.0f64;
+                for k in j..i {
+                    s += l_mat[(base + i) * dim + (base + k)] * inv[k * blk_sz + j];
+                }
+                inv[i * blk_sz + j] = -s / diag;
+            }
+        }
+        let dst = &mut inv_diag[b * blk_elems..(b + 1) * blk_elems];
+        for idx in 0..blk_elems {
+            #[expect(clippy::cast_possible_truncation, reason = "factor fits f32")]
+            {
+                dst[idx] = inv[idx] as f32;
+            }
+        }
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "Cholesky factor fits f32")]
+    let l_f32: Vec<f32> = l_mat.into_iter().map(|v| v as f32).collect();
+    (l_f32, inv_diag)
+}
+
+/// Builds the `256 × 256` lower Cholesky factor `L` (`L L^T = H_256 H_orig H_256 + damp * mean_diag * I`)
+/// and `256 / blk_sz` inverse diagonal blocks (`blk_sz ∈ {4, 8}`) for arbitrary symmetric `[256, 256]` `h_orig`.
+#[must_use]
+pub fn build_general_ldlq_factors_256(
+    h_orig: &[f32],
+    blk_sz: usize,
+    damp: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    assert_eq!(h_orig.len(), 256 * 256);
+    assert!(blk_sz == 4 || blk_sz == 8);
+
+    // 1. Compute H_rot = H_256 @ H_orig @ H_256 via row-FWHT then col-FWHT.
+    let mut tmp = vec![0.0f32; 256 * 256];
+    for r in 0..256 {
+        let mut row = [0.0f32; 256];
+        row.copy_from_slice(&h_orig[r * 256..(r + 1) * 256]);
+        fwht_256_inplace(&mut row);
+        tmp[r * 256..(r + 1) * 256].copy_from_slice(&row);
+    }
+    let mut h_rot = vec![0.0f64; 256 * 256];
+    let mut trace = 0.0f64;
+    for r in 0..256 {
+        trace += f64::from(h_orig[r * 256 + r]);
+    }
+    let diag_add = f64::from(damp) * (trace / 256.0).max(1e-8);
+    for c in 0..256 {
+        let mut col = [0.0f32; 256];
+        for r in 0..256 {
+            col[r] = tmp[r * 256 + c];
+        }
+        fwht_256_inplace(&mut col);
+        for r in 0..256 {
+            h_rot[r * 256 + c] = f64::from(col[r]);
+        }
+    }
+
+    // 2. Symmetrize + damp + lower-triangular Cholesky in f64.
+    let mut l_mat = vec![0.0f64; 256 * 256];
+    for i in 0..256 {
+        let row_i = i * 256;
+        for j in 0..=i {
+            let mut sum = f64::midpoint(h_rot[row_i + j], h_rot[j * 256 + i]);
+            if i == j {
+                sum += diag_add;
+            }
+            let row_j = j * 256;
+            for k in 0..j {
+                sum -= l_mat[row_i + k] * l_mat[row_j + k];
+            }
+            if i == j {
+                l_mat[row_i + j] = sum.max(1e-18).sqrt();
+            } else {
+                l_mat[row_i + j] = sum / l_mat[row_j + j];
+            }
+        }
+    }
+
+    // 3. Invert each blk_sz x blk_sz lower-triangular diagonal block.
+    let n_blks = 256 / blk_sz;
+    let blk_elems = blk_sz * blk_sz;
+    let mut inv_diag = vec![0.0f32; n_blks * blk_elems];
+    for b in 0..n_blks {
+        let base = b * blk_sz;
+        let mut inv = vec![0.0f64; blk_elems];
+        for i in 0..blk_sz {
+            let diag = l_mat[(base + i) * 256 + (base + i)];
+            inv[i * blk_sz + i] = 1.0 / diag;
+            for j in 0..i {
+                let mut s = 0.0f64;
+                for k in j..i {
+                    s += l_mat[(base + i) * 256 + (base + k)] * inv[k * blk_sz + j];
+                }
+                inv[i * blk_sz + j] = -s / diag;
+            }
+        }
+        let dst = &mut inv_diag[b * blk_elems..(b + 1) * blk_elems];
+        for idx in 0..blk_elems {
+            #[expect(clippy::cast_possible_truncation, reason = "factor fits f32")]
+            {
+                dst[idx] = inv[idx] as f32;
+            }
+        }
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "Cholesky factor fits f32")]
+    let l_f32: Vec<f32> = l_mat.into_iter().map(|v| v as f32).collect();
+    (l_f32, inv_diag)
+}
 
 /// Computes per-row fourth-power L2 norms `||W1_row||^4` (`[n_rows]`) from an OCP MXFP4 slab (`[n_rows, k]`).
 ///
@@ -1633,6 +2107,1103 @@ pub fn quantize_mxfp4_slab_to_absvq8d16_ldlq(
     (payload, s_bytes)
 }
 
+/// Encodes one rotated 256-element chunk into `AbsVQ-4D-256` (`96B` payload + `f16` scale) using
+/// Block-4 LDLQ (`GRID=9` + `H`-optimal `f16` scale) with precomputed lower Cholesky factors `(l_mat, inv_diag)`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "tight inner Block-4 LDLQ loop over fixed 64x4 Hadamard blocks"
+)]
+fn encode_chunk_absvq4d256_ldlq(
+    w_rot: &[f32; 256],
+    l_mat: &[f32],
+    inv_diag: &[f32],
+    cb: &AbsVq4dCodebook,
+    out_96: &mut [u8],
+) -> f16 {
+    let mut wl = [0.0f32; 256];
+    let mut sum_sq = 0.0f32;
+    for r in 0..256 {
+        let wr = w_rot[r];
+        sum_sq += wr * wr;
+        let l_row = &l_mat[(r * 256)..=(r * 256 + r)];
+        for c in 0..=r {
+            wl[c] += wr * l_row[c];
+        }
+    }
+    let rms = (sum_sq / 256.0).sqrt().max(1e-8);
+
+    let mut best_idxs = [0u8; 64];
+    let mut best_sgns = [0u8; 32];
+    let mut best_sc = f16::from_f32(rms);
+    let mut best_err = f64::INFINITY;
+
+    let mut cur_idxs = [0u8; 64];
+    let mut cur_sgns = [0u8; 32];
+    let mut c_signed = [0.0f32; 256];
+    let mut r_acc = [0.0f32; 256];
+    let mut cl = [0.0f32; 256];
+
+    for &mult in &ABSVQ_SCALE_GRID9 {
+        let s = f16::from_f32(rms * mult).to_f32();
+        let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
+        r_acc.fill(0.0);
+        cur_sgns.fill(0);
+
+        for j in (0..64).rev() {
+            let c0 = j * 4;
+            let mut w_tgt = [0.0f32; 4];
+            if j < 63 {
+                let inv_j = &inv_diag[j * 16..(j + 1) * 16];
+                for k in 0..4 {
+                    let mut corr = 0.0f32;
+                    for a in k..4 {
+                        corr += r_acc[c0 + a] * inv_j[a * 4 + k];
+                    }
+                    w_tgt[k] = w_rot[c0 + k] - corr;
+                }
+            } else {
+                w_tgt.copy_from_slice(&w_rot[c0..c0 + 4]);
+            }
+
+            let mut u = [0.0f32; 4];
+            let mut sgn4 = 0u8;
+            for k in 0..4 {
+                if w_tgt[k] < 0.0 {
+                    sgn4 |= 1u8 << k;
+                }
+                u[k] = w_tgt[k].abs() * inv_s;
+            }
+            let idx_us = cb.nearest(&u);
+            #[expect(clippy::cast_possible_truncation, reason = "codebook size is 256")]
+            {
+                cur_idxs[j] = idx_us as u8;
+            }
+            let lane = j >> 1;
+            if (j & 1) == 0 {
+                cur_sgns[lane] |= sgn4;
+            } else {
+                cur_sgns[lane] |= sgn4 << 4;
+            }
+
+            let proto = cb.centroids[idx_us];
+            let mut e_j = [0.0f32; 4];
+            for k in 0..4 {
+                let cs = if (sgn4 & (1u8 << k)) != 0 {
+                    -proto[k]
+                } else {
+                    proto[k]
+                };
+                c_signed[c0 + k] = cs;
+                e_j[k] = cs * s - w_rot[c0 + k];
+            }
+            if j > 0 {
+                for a in 0..4 {
+                    let ea = e_j[a];
+                    let l_row = &l_mat[(c0 + a) * 256..(c0 + a) * 256 + c0];
+                    for col in 0..c0 {
+                        r_acc[col] += ea * l_row[col];
+                    }
+                }
+            }
+        }
+
+        cl.fill(0.0);
+        for r in 0..256 {
+            let cr = c_signed[r];
+            let l_row = &l_mat[(r * 256)..=(r * 256 + r)];
+            for c in 0..=r {
+                cl[c] += cr * l_row[c];
+            }
+        }
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for c in 0..256 {
+            num += f64::from(wl[c]) * f64::from(cl[c]);
+            den += f64::from(cl[c]) * f64::from(cl[c]);
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "optimal scale fits f32")]
+        let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+        let s_opt_h = f16::from_f32(opt_s);
+        let s_opt = s_opt_h.to_f32();
+        let mut err = 0.0f64;
+        for c in 0..256 {
+            let d = f64::from(cl[c] * s_opt - wl[c]);
+            err += d * d;
+        }
+        if err < best_err {
+            best_err = err;
+            best_sc = s_opt_h;
+            best_idxs = cur_idxs;
+            best_sgns = cur_sgns;
+        }
+    }
+
+    out_96[..64].copy_from_slice(&best_idxs);
+    out_96[64..96].copy_from_slice(&best_sgns);
+    best_sc
+}
+
+/// Encodes one rotated 256-element chunk into `AbsVQ-8D-256` (`32 x u16` payload + `f16` scale) using
+/// Block-8 LDLQ (`GRID=9` + `H`-optimal `f16` scale) with precomputed lower Cholesky factors `(l_mat, inv_diag)`.
+fn encode_chunk_absvq8d256_ldlq(
+    w_rot: &[f32; 256],
+    l_mat: &[f32],
+    inv_diag: &[f32],
+    cb: &AbsVqCodebook,
+    out_u16: &mut [u16],
+) -> f16 {
+    let mut wl = [0.0f32; 256];
+    let mut sum_sq = 0.0f32;
+    for r in 0..256 {
+        let wr = w_rot[r];
+        sum_sq += wr * wr;
+        let l_row = &l_mat[(r * 256)..=(r * 256 + r)];
+        for c in 0..=r {
+            wl[c] += wr * l_row[c];
+        }
+    }
+    let rms = (sum_sq / 256.0).sqrt().max(1e-8);
+
+    let mut best_codes = [0u16; 32];
+    let mut best_sc = f16::from_f32(rms);
+    let mut best_err = f64::INFINITY;
+
+    let mut cur_codes = [0u16; 32];
+    let mut c_signed = [0.0f32; 256];
+    let mut r_acc = [0.0f32; 256];
+    let mut cl = [0.0f32; 256];
+
+    for &mult in &ABSVQ_SCALE_GRID9 {
+        let s = f16::from_f32(rms * mult).to_f32();
+        let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
+        r_acc.fill(0.0);
+
+        for j in (0..32).rev() {
+            let c0 = j * 8;
+            let mut w_tgt = [0.0f32; 8];
+            if j < 31 {
+                let inv_j = &inv_diag[j * 64..(j + 1) * 64];
+                for k in 0..8 {
+                    let mut corr = 0.0f32;
+                    for a in k..8 {
+                        corr += r_acc[c0 + a] * inv_j[a * 8 + k];
+                    }
+                    w_tgt[k] = w_rot[c0 + k] - corr;
+                }
+            } else {
+                w_tgt.copy_from_slice(&w_rot[c0..c0 + 8]);
+            }
+
+            let mut u = [0.0f32; 8];
+            for k in 0..8 {
+                u[k] = w_tgt[k] * inv_s;
+            }
+            let (idx_u16, sgn) = cb.encode_vec8(&u);
+            let idx = usize::from(idx_u16 & 0xff);
+            cur_codes[j] = (idx_u16 & 0xff) | (u16::from(sgn) << 8);
+
+            let proto = cb.vecs[idx];
+            let mut e_j = [0.0f32; 8];
+            for k in 0..8 {
+                let cs = if (sgn & (1u8 << k)) != 0 {
+                    -proto[k]
+                } else {
+                    proto[k]
+                };
+                c_signed[c0 + k] = cs;
+                e_j[k] = cs * s - w_rot[c0 + k];
+            }
+            if j > 0 {
+                for a in 0..8 {
+                    let ea = e_j[a];
+                    let l_row = &l_mat[(c0 + a) * 256..(c0 + a) * 256 + c0];
+                    for col in 0..c0 {
+                        r_acc[col] += ea * l_row[col];
+                    }
+                }
+            }
+        }
+
+        cl.fill(0.0);
+        for r in 0..256 {
+            let cr = c_signed[r];
+            let l_row = &l_mat[(r * 256)..=(r * 256 + r)];
+            for c in 0..=r {
+                cl[c] += cr * l_row[c];
+            }
+        }
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for c in 0..256 {
+            num += f64::from(wl[c]) * f64::from(cl[c]);
+            den += f64::from(cl[c]) * f64::from(cl[c]);
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "optimal scale fits f32")]
+        let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+        let s_opt_h = f16::from_f32(opt_s);
+        let s_opt = s_opt_h.to_f32();
+        let mut err = 0.0f64;
+        for c in 0..256 {
+            let d = f64::from(cl[c] * s_opt - wl[c]);
+            err += d * d;
+        }
+        if err < best_err {
+            best_err = err;
+            best_sc = s_opt_h;
+            best_codes = cur_codes;
+        }
+    }
+
+    out_u16.copy_from_slice(&best_codes);
+    best_sc
+}
+
+/// Parallel CPU encoder converting an MXFP4 `W1` slab (`[n_rows, k]`) into `AbsVQ-4D-256 (g256)`
+/// using shared chunk lower-Cholesky factors `(l_all, inv_all)` from `Sigma_lat`.
+#[must_use]
+pub fn quantize_mxfp4_slab_to_absvq4d256_ldlq(
+    mxfp4_q: &[u8],
+    mxfp4_s: &[u8],
+    l_all: &[f32],
+    inv_all: &[f32],
+    n_rows: usize,
+    k: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(k % 256, 0);
+    let n_chunks = k / 256;
+    assert_eq!(l_all.len(), n_chunks * 65536);
+    assert_eq!(inv_all.len(), n_chunks * 1024);
+    let cb = AbsVq4dCodebook::from_u8_bytes(ABSVQ_4D256_CB);
+    let row_bytes = n_chunks * 96;
+    let mut payload = vec![0u8; n_rows * row_bytes];
+    let mut scales = vec![f16::ZERO; n_rows * n_chunks];
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows.max(1));
+    let chunk_rows = n_rows.div_ceil(n_threads);
+    let q_stride = k / 2;
+    let s_stride = k / 32;
+
+    std::thread::scope(|scope| {
+        let mut p_rem = payload.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = chunk_rows.min(n_rows - r0);
+            let (p_ch, p_next) = p_rem.split_at_mut(take * row_bytes);
+            let (s_ch, s_next) = s_rem.split_at_mut(take * n_chunks);
+            p_rem = p_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            let cb_ref = &cb;
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                for lr in 0..take {
+                    let gr = start + lr;
+                    dequant_mxfp4_row(
+                        &mxfp4_q[gr * q_stride..(gr + 1) * q_stride],
+                        &mxfp4_s[gr * s_stride..(gr + 1) * s_stride],
+                        &mut frow,
+                    );
+                    for ch in 0..n_chunks {
+                        let mut blk = [0.0f32; 256];
+                        blk.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
+                        fwht_256_inplace(&mut blk);
+                        let sc = encode_chunk_absvq4d256_ldlq(
+                            &blk,
+                            &l_all[ch * 65536..(ch + 1) * 65536],
+                            &inv_all[ch * 1024..(ch + 1) * 1024],
+                            cb_ref,
+                            &mut p_ch[lr * row_bytes + ch * 96..lr * row_bytes + (ch + 1) * 96],
+                        );
+                        s_ch[lr * n_chunks + ch] = sc;
+                    }
+                }
+            });
+        }
+    });
+
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (payload, s_bytes)
+}
+
+/// Parallel CPU encoder converting an MXFP4 `W1` slab (`[n_rows, k]`) into `AbsVQ-8D-256 (g256)`
+/// using shared chunk lower-Cholesky factors `(l_all, inv_all)` from `Sigma_lat`.
+#[must_use]
+pub fn quantize_mxfp4_slab_to_absvq8d256_ldlq_shared(
+    mxfp4_q: &[u8],
+    mxfp4_s: &[u8],
+    l_all: &[f32],
+    inv_all: &[f32],
+    n_rows: usize,
+    k: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(k % 256, 0);
+    let n_chunks = k / 256;
+    assert_eq!(l_all.len(), n_chunks * 65536);
+    assert_eq!(inv_all.len(), n_chunks * 2048);
+    let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_256_CB);
+    let row_codes = k / 8;
+    let mut codes = vec![0u16; n_rows * row_codes];
+    let mut scales = vec![f16::ZERO; n_rows * n_chunks];
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows.max(1));
+    let chunk_rows = n_rows.div_ceil(n_threads);
+    let q_stride = k / 2;
+    let s_stride = k / 32;
+
+    std::thread::scope(|scope| {
+        let mut c_rem = codes.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = chunk_rows.min(n_rows - r0);
+            let (c_ch, c_next) = c_rem.split_at_mut(take * row_codes);
+            let (s_ch, s_next) = s_rem.split_at_mut(take * n_chunks);
+            c_rem = c_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            let cb_ref = &cb;
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                for lr in 0..take {
+                    let gr = start + lr;
+                    dequant_mxfp4_row(
+                        &mxfp4_q[gr * q_stride..(gr + 1) * q_stride],
+                        &mxfp4_s[gr * s_stride..(gr + 1) * s_stride],
+                        &mut frow,
+                    );
+                    for ch in 0..n_chunks {
+                        let mut blk = [0.0f32; 256];
+                        blk.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
+                        fwht_256_inplace(&mut blk);
+                        let sc = encode_chunk_absvq8d256_ldlq(
+                            &blk,
+                            &l_all[ch * 65536..(ch + 1) * 65536],
+                            &inv_all[ch * 2048..(ch + 1) * 2048],
+                            cb_ref,
+                            &mut c_ch[lr * row_codes + ch * 32..lr * row_codes + (ch + 1) * 32],
+                        );
+                        s_ch[lr * n_chunks + ch] = sc;
+                    }
+                }
+            });
+        }
+    });
+
+    let q_bytes: Vec<u8> = codes.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (q_bytes, s_bytes)
+}
+
+/// Parallel CPU encoder converting an MXFP4 `W2` expert slab (`[n_exp * rows_per_exp, k]`) into
+/// `AbsVQ-8D-256 (g256)` using per-expert diagonal weights `d_weights` (`[n_exp * k]`) Block-8 LDLQ.
+#[must_use]
+pub fn quantize_mxfp4_slab_to_absvq8d256_ldlq_diag(
+    w2_q: &[u8],
+    w2_s: &[u8],
+    d_weights: &[f32],
+    n_exp: usize,
+    rows_per_exp: usize,
+    k: usize,
+    damp: f32,
+) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(k % 256, 0);
+    assert_eq!(d_weights.len(), n_exp * k);
+    let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_256_CB);
+    let n_chunks = k / 256;
+    let row_codes = k / 8;
+    let n_rows = n_exp * rows_per_exp;
+    let mut codes = vec![0u16; n_rows * row_codes];
+    let mut scales = vec![f16::ZERO; n_rows * n_chunks];
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_exp.max(1));
+    let chunk_exp = n_exp.div_ceil(n_threads);
+    let q_stride = k / 2;
+    let s_stride = k / 32;
+
+    std::thread::scope(|scope| {
+        let mut c_rem = codes.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut e0 = 0usize;
+        while e0 < n_exp {
+            let take_e = chunk_exp.min(n_exp - e0);
+            let take_r = take_e * rows_per_exp;
+            let (c_ch, c_next) = c_rem.split_at_mut(take_r * row_codes);
+            let (s_ch, s_next) = s_rem.split_at_mut(take_r * n_chunks);
+            c_rem = c_next;
+            s_rem = s_next;
+            let start_e = e0;
+            e0 += take_e;
+            let cb_ref = &cb;
+
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                let mut w_rot_all = vec![0.0f32; rows_per_exp * k];
+                for le in 0..take_e {
+                    let ge = start_e + le;
+                    let base_r = ge * rows_per_exp;
+                    for lr in 0..rows_per_exp {
+                        let gr = base_r + lr;
+                        dequant_mxfp4_row(
+                            &w2_q[gr * q_stride..(gr + 1) * q_stride],
+                            &w2_s[gr * s_stride..(gr + 1) * s_stride],
+                            &mut frow,
+                        );
+                        for ch in 0..n_chunks {
+                            let mut blk = [0.0f32; 256];
+                            blk.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
+                            fwht_256_inplace(&mut blk);
+                            w_rot_all[lr * k + ch * 256..lr * k + (ch + 1) * 256]
+                                .copy_from_slice(&blk);
+                        }
+                    }
+                    let d_exp = &d_weights[ge * k..(ge + 1) * k];
+                    for ch in 0..n_chunks {
+                        let mut d_ch = [0.0f32; 256];
+                        d_ch.copy_from_slice(&d_exp[ch * 256..(ch + 1) * 256]);
+                        let (l_mat, inv_diag) = build_hadamard_ldlq_factors_256(&d_ch, damp);
+                        for lr in 0..rows_per_exp {
+                            let local_row = le * rows_per_exp + lr;
+                            let mut w_rot = [0.0f32; 256];
+                            w_rot.copy_from_slice(
+                                &w_rot_all[lr * k + ch * 256..lr * k + (ch + 1) * 256],
+                            );
+                            let sc = encode_chunk_absvq8d256_ldlq(
+                                &w_rot,
+                                &l_mat,
+                                &inv_diag,
+                                cb_ref,
+                                &mut c_ch[local_row * row_codes + ch * 32
+                                    ..local_row * row_codes + (ch + 1) * 32],
+                            );
+                            s_ch[local_row * n_chunks + ch] = sc;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let q_bytes: Vec<u8> = codes.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (q_bytes, s_bytes)
+}
+
+/// Parallel CPU encoder converting an MXFP4 `W1` slab (`[n_rows, k]`) into `AbsVQ-8D-16 (g256)`
+/// using shared chunk lower-Cholesky factors `(l_all, inv_all)` from `Sigma_lat`.
+#[must_use]
+pub fn quantize_mxfp4_slab_to_absvq8d16_ldlq_shared(
+    mxfp4_q: &[u8],
+    mxfp4_s: &[u8],
+    l_all: &[f32],
+    inv_all: &[f32],
+    n_rows: usize,
+    k: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(k % 256, 0);
+    let n_chunks = k / 256;
+    assert_eq!(l_all.len(), n_chunks * 65536);
+    assert_eq!(inv_all.len(), n_chunks * 2048);
+    let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_8D16_CB);
+    let row_bytes = n_chunks * 48;
+    let mut payload = vec![0u8; n_rows * row_bytes];
+    let mut scales = vec![f16::ZERO; n_rows * n_chunks];
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows.max(1));
+    let chunk_rows = n_rows.div_ceil(n_threads);
+    let q_stride = k / 2;
+    let s_stride = k / 32;
+
+    std::thread::scope(|scope| {
+        let mut p_rem = payload.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = chunk_rows.min(n_rows - r0);
+            let (p_ch, p_next) = p_rem.split_at_mut(take * row_bytes);
+            let (s_ch, s_next) = s_rem.split_at_mut(take * n_chunks);
+            p_rem = p_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            let cb_ref = &cb;
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                for lr in 0..take {
+                    let gr = start + lr;
+                    dequant_mxfp4_row(
+                        &mxfp4_q[gr * q_stride..(gr + 1) * q_stride],
+                        &mxfp4_s[gr * s_stride..(gr + 1) * s_stride],
+                        &mut frow,
+                    );
+                    for ch in 0..n_chunks {
+                        let mut blk = [0.0f32; 256];
+                        blk.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
+                        fwht_256_inplace(&mut blk);
+                        let sc = encode_chunk_absvq8d16_ldlq(
+                            &blk,
+                            &l_all[ch * 65536..(ch + 1) * 65536],
+                            &inv_all[ch * 2048..(ch + 1) * 2048],
+                            cb_ref,
+                            &mut p_ch[lr * row_bytes + ch * 48..lr * row_bytes + (ch + 1) * 48],
+                        );
+                        s_ch[lr * n_chunks + ch] = sc;
+                    }
+                }
+            });
+        }
+    });
+
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (payload, s_bytes)
+}
+
+/// Parallel CPU encoder converting an MXFP4 `W1` slab (`[n_rows, k]`) into `AbsVQ-4D-256 (g256)`
+/// using full `[k, k]` cross-chunk lower-Cholesky factors `(l_full, inv_full)` from `Sigma_lat`.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tight cross-chunk Block-4 LDLQ loop over 256-element Hadamard chunks"
+)]
+pub fn quantize_mxfp4_slab_to_absvq4d256_ldlq_full(
+    mxfp4_q: &[u8],
+    mxfp4_s: &[u8],
+    l_full: &[f32],
+    inv_full: &[f32],
+    n_rows: usize,
+    k: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(k % 256, 0);
+    let n_chunks = k / 256;
+    assert_eq!(l_full.len(), k * k);
+    assert_eq!(inv_full.len(), (k / 4) * 16);
+    let cb = AbsVq4dCodebook::from_u8_bytes(ABSVQ_4D256_CB);
+    let row_bytes = n_chunks * 96;
+    let mut payload = vec![0u8; n_rows * row_bytes];
+    let mut scales = vec![f16::ZERO; n_rows * n_chunks];
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows.max(1));
+    let chunk_rows = n_rows.div_ceil(n_threads);
+    let q_stride = k / 2;
+    let s_stride = k / 32;
+
+    std::thread::scope(|scope| {
+        let mut p_rem = payload.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = chunk_rows.min(n_rows - r0);
+            let (p_ch, p_next) = p_rem.split_at_mut(take * row_bytes);
+            let (s_ch, s_next) = s_rem.split_at_mut(take * n_chunks);
+            p_rem = p_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            let cb_ref = &cb;
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                let mut w_rot_all = vec![0.0f32; k];
+                let mut r_cross = vec![0.0f32; k];
+                let mut wl = [0.0f32; 256];
+                let mut r_acc = [0.0f32; 256];
+                let mut c_signed = [0.0f32; 256];
+                let mut best_c_signed = [0.0f32; 256];
+                let mut cl = [0.0f32; 256];
+
+                for lr in 0..take {
+                    let gr = start + lr;
+                    dequant_mxfp4_row(
+                        &mxfp4_q[gr * q_stride..(gr + 1) * q_stride],
+                        &mxfp4_s[gr * s_stride..(gr + 1) * s_stride],
+                        &mut frow,
+                    );
+                    for ch in 0..n_chunks {
+                        let mut blk = [0.0f32; 256];
+                        blk.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
+                        fwht_256_inplace(&mut blk);
+                        w_rot_all[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+                    }
+                    r_cross.fill(0.0);
+
+                    for ch in (0..n_chunks).rev() {
+                        let b0 = ch * 256;
+                        let w_rot = &w_rot_all[b0..b0 + 256];
+                        let rc = &r_cross[b0..b0 + 256];
+                        let inv_ch = &inv_full[ch * 1024..(ch + 1) * 1024];
+
+                        wl.fill(0.0);
+                        let mut sum_sq = 0.0f32;
+                        for r in 0..256 {
+                            let wr = w_rot[r];
+                            sum_sq += wr * wr;
+                            let l_row = &l_full[(b0 + r) * k + b0..=(b0 + r) * k + b0 + r];
+                            for c in 0..=r {
+                                wl[c] += wr * l_row[c];
+                            }
+                        }
+                        for c in 0..256 {
+                            wl[c] -= rc[c];
+                        }
+                        let rms = (sum_sq / 256.0).sqrt().max(1e-8);
+
+                        let mut best_idxs = [0u8; 64];
+                        let mut best_sgns = [0u8; 32];
+                        let mut best_sc = f16::from_f32(rms);
+                        let mut best_err = f64::INFINITY;
+                        let mut cur_idxs = [0u8; 64];
+                        let mut cur_sgns = [0u8; 32];
+
+                        for &mult in &ABSVQ_SCALE_GRID9 {
+                            let s = f16::from_f32(rms * mult).to_f32();
+                            let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
+                            r_acc.copy_from_slice(rc);
+                            cur_sgns.fill(0);
+
+                            for j in (0..64).rev() {
+                                let c0 = j * 4;
+                                let inv_j = &inv_ch[j * 16..(j + 1) * 16];
+                                let mut w_tgt = [0.0f32; 4];
+                                for i in 0..4 {
+                                    let mut corr = 0.0f32;
+                                    for a in i..4 {
+                                        corr += r_acc[c0 + a] * inv_j[a * 4 + i];
+                                    }
+                                    w_tgt[i] = w_rot[c0 + i] - corr;
+                                }
+                                let mut u = [0.0f32; 4];
+                                let mut sgn4 = 0u8;
+                                for i in 0..4 {
+                                    if w_tgt[i] < 0.0 {
+                                        sgn4 |= 1u8 << i;
+                                    }
+                                    u[i] = w_tgt[i].abs() * inv_s;
+                                }
+                                let idx_us = cb_ref.nearest(&u);
+                                #[expect(clippy::cast_possible_truncation, reason = "idx < 256")]
+                                {
+                                    cur_idxs[j] = idx_us as u8;
+                                }
+                                let lane = j >> 1;
+                                if (j & 1) == 0 {
+                                    cur_sgns[lane] |= sgn4;
+                                } else {
+                                    cur_sgns[lane] |= sgn4 << 4;
+                                }
+                                let proto = cb_ref.centroids[idx_us];
+                                let mut e_j = [0.0f32; 4];
+                                for i in 0..4 {
+                                    let cs = if (sgn4 & (1u8 << i)) != 0 {
+                                        -proto[i]
+                                    } else {
+                                        proto[i]
+                                    };
+                                    c_signed[c0 + i] = cs;
+                                    e_j[i] = cs * s - w_rot[c0 + i];
+                                }
+                                if j > 0 {
+                                    for a in 0..4 {
+                                        let ea = e_j[a];
+                                        let l_row = &l_full
+                                            [(b0 + c0 + a) * k + b0..(b0 + c0 + a) * k + b0 + c0];
+                                        for col in 0..c0 {
+                                            r_acc[col] += ea * l_row[col];
+                                        }
+                                    }
+                                }
+                            }
+
+                            cl.fill(0.0);
+                            for r in 0..256 {
+                                let cr = c_signed[r];
+                                let l_row = &l_full[(b0 + r) * k + b0..=(b0 + r) * k + b0 + r];
+                                for c in 0..=r {
+                                    cl[c] += cr * l_row[c];
+                                }
+                            }
+                            let mut num = 0.0f64;
+                            let mut den = 0.0f64;
+                            for c in 0..256 {
+                                num += f64::from(wl[c]) * f64::from(cl[c]);
+                                den += f64::from(cl[c]) * f64::from(cl[c]);
+                            }
+                            #[expect(clippy::cast_possible_truncation, reason = "scale fits f32")]
+                            let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+                            let s_opt_h = f16::from_f32(opt_s);
+                            let s_opt = s_opt_h.to_f32();
+                            let mut err = 0.0f64;
+                            for c in 0..256 {
+                                let d = f64::from(cl[c] * s_opt - wl[c]);
+                                err += d * d;
+                            }
+                            if err < best_err {
+                                best_err = err;
+                                best_sc = s_opt_h;
+                                best_idxs = cur_idxs;
+                                best_sgns = cur_sgns;
+                                best_c_signed.copy_from_slice(&c_signed);
+                            }
+                        }
+
+                        let out_96 =
+                            &mut p_ch[lr * row_bytes + ch * 96..lr * row_bytes + (ch + 1) * 96];
+                        out_96[..64].copy_from_slice(&best_idxs);
+                        out_96[64..96].copy_from_slice(&best_sgns);
+                        s_ch[lr * n_chunks + ch] = best_sc;
+
+                        if ch > 0 {
+                            let s_fin = best_sc.to_f32();
+                            for r in 0..256 {
+                                let er = best_c_signed[r] * s_fin - w_rot[r];
+                                let l_off = &l_full[(b0 + r) * k..(b0 + r) * k + b0];
+                                for col in 0..b0 {
+                                    r_cross[col] += er * l_off[col];
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (payload, s_bytes)
+}
+
+/// Parallel CPU encoder converting an MXFP4 `W1` slab (`[n_rows, k]`) into `AbsVQ-8D-256 (g256)`
+/// using full `[k, k]` cross-chunk lower-Cholesky factors `(l_full, inv_full)` from `Sigma_lat`.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tight cross-chunk Block-8 LDLQ loop over 256-element Hadamard chunks"
+)]
+pub fn quantize_mxfp4_slab_to_absvq8d256_ldlq_full(
+    mxfp4_q: &[u8],
+    mxfp4_s: &[u8],
+    l_full: &[f32],
+    inv_full: &[f32],
+    n_rows: usize,
+    k: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(k % 256, 0);
+    let n_chunks = k / 256;
+    assert_eq!(l_full.len(), k * k);
+    assert_eq!(inv_full.len(), (k / 8) * 64);
+    let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_256_CB);
+    let row_codes = k / 8;
+    let mut codes = vec![0u16; n_rows * row_codes];
+    let mut scales = vec![f16::ZERO; n_rows * n_chunks];
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows.max(1));
+    let chunk_rows = n_rows.div_ceil(n_threads);
+    let q_stride = k / 2;
+    let s_stride = k / 32;
+
+    std::thread::scope(|scope| {
+        let mut c_rem = codes.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = chunk_rows.min(n_rows - r0);
+            let (c_ch, c_next) = c_rem.split_at_mut(take * row_codes);
+            let (s_ch, s_next) = s_rem.split_at_mut(take * n_chunks);
+            c_rem = c_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            let cb_ref = &cb;
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                let mut w_rot_all = vec![0.0f32; k];
+                let mut r_cross = vec![0.0f32; k];
+                let mut wl = [0.0f32; 256];
+                let mut r_acc = [0.0f32; 256];
+                let mut c_signed = [0.0f32; 256];
+                let mut best_c_signed = [0.0f32; 256];
+                let mut cl = [0.0f32; 256];
+
+                for lr in 0..take {
+                    let gr = start + lr;
+                    dequant_mxfp4_row(
+                        &mxfp4_q[gr * q_stride..(gr + 1) * q_stride],
+                        &mxfp4_s[gr * s_stride..(gr + 1) * s_stride],
+                        &mut frow,
+                    );
+                    for ch in 0..n_chunks {
+                        let mut blk = [0.0f32; 256];
+                        blk.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
+                        fwht_256_inplace(&mut blk);
+                        w_rot_all[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+                    }
+                    r_cross.fill(0.0);
+
+                    for ch in (0..n_chunks).rev() {
+                        let b0 = ch * 256;
+                        let w_rot = &w_rot_all[b0..b0 + 256];
+                        let rc = &r_cross[b0..b0 + 256];
+                        let inv_ch = &inv_full[ch * 2048..(ch + 1) * 2048];
+
+                        wl.fill(0.0);
+                        let mut sum_sq = 0.0f32;
+                        for r in 0..256 {
+                            let wr = w_rot[r];
+                            sum_sq += wr * wr;
+                            let l_row = &l_full[(b0 + r) * k + b0..=(b0 + r) * k + b0 + r];
+                            for c in 0..=r {
+                                wl[c] += wr * l_row[c];
+                            }
+                        }
+                        for c in 0..256 {
+                            wl[c] -= rc[c];
+                        }
+                        let rms = (sum_sq / 256.0).sqrt().max(1e-8);
+
+                        let mut best_codes = [0u16; 32];
+                        let mut best_sc = f16::from_f32(rms);
+                        let mut best_err = f64::INFINITY;
+                        let mut cur_codes = [0u16; 32];
+
+                        for &mult in &ABSVQ_SCALE_GRID9 {
+                            let s = f16::from_f32(rms * mult).to_f32();
+                            let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
+                            r_acc.copy_from_slice(rc);
+
+                            for j in (0..32).rev() {
+                                let c0 = j * 8;
+                                let inv_j = &inv_ch[j * 64..(j + 1) * 64];
+                                let mut w_tgt = [0.0f32; 8];
+                                for i in 0..8 {
+                                    let mut corr = 0.0f32;
+                                    for a in i..8 {
+                                        corr += r_acc[c0 + a] * inv_j[a * 8 + i];
+                                    }
+                                    w_tgt[i] = w_rot[c0 + i] - corr;
+                                }
+                                let mut u = [0.0f32; 8];
+                                for i in 0..8 {
+                                    u[i] = w_tgt[i] * inv_s;
+                                }
+                                let (idx_u16, sgn) = cb_ref.encode_vec8(&u);
+                                let idx = usize::from(idx_u16 & 0xff);
+                                cur_codes[j] = (idx_u16 & 0xff) | (u16::from(sgn) << 8);
+                                let proto = cb_ref.vecs[idx];
+                                let mut e_j = [0.0f32; 8];
+                                for i in 0..8 {
+                                    let cs = if (sgn & (1u8 << i)) != 0 {
+                                        -proto[i]
+                                    } else {
+                                        proto[i]
+                                    };
+                                    c_signed[c0 + i] = cs;
+                                    e_j[i] = cs * s - w_rot[c0 + i];
+                                }
+                                if j > 0 {
+                                    for a in 0..8 {
+                                        let ea = e_j[a];
+                                        let l_row = &l_full
+                                            [(b0 + c0 + a) * k + b0..(b0 + c0 + a) * k + b0 + c0];
+                                        for col in 0..c0 {
+                                            r_acc[col] += ea * l_row[col];
+                                        }
+                                    }
+                                }
+                            }
+
+                            cl.fill(0.0);
+                            for r in 0..256 {
+                                let cr = c_signed[r];
+                                let l_row = &l_full[(b0 + r) * k + b0..=(b0 + r) * k + b0 + r];
+                                for c in 0..=r {
+                                    cl[c] += cr * l_row[c];
+                                }
+                            }
+                            let mut num = 0.0f64;
+                            let mut den = 0.0f64;
+                            for c in 0..256 {
+                                num += f64::from(wl[c]) * f64::from(cl[c]);
+                                den += f64::from(cl[c]) * f64::from(cl[c]);
+                            }
+                            #[expect(clippy::cast_possible_truncation, reason = "scale fits f32")]
+                            let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+                            let s_opt_h = f16::from_f32(opt_s);
+                            let s_opt = s_opt_h.to_f32();
+                            let mut err = 0.0f64;
+                            for c in 0..256 {
+                                let d = f64::from(cl[c] * s_opt - wl[c]);
+                                err += d * d;
+                            }
+                            if err < best_err {
+                                best_err = err;
+                                best_sc = s_opt_h;
+                                best_codes = cur_codes;
+                                best_c_signed.copy_from_slice(&c_signed);
+                            }
+                        }
+
+                        c_ch[lr * row_codes + ch * 32..lr * row_codes + (ch + 1) * 32]
+                            .copy_from_slice(&best_codes);
+                        s_ch[lr * n_chunks + ch] = best_sc;
+
+                        if ch > 0 {
+                            let s_fin = best_sc.to_f32();
+                            for r in 0..256 {
+                                let er = best_c_signed[r] * s_fin - w_rot[r];
+                                let l_off = &l_full[(b0 + r) * k..(b0 + r) * k + b0];
+                                for col in 0..b0 {
+                                    r_cross[col] += er * l_off[col];
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let q_bytes: Vec<u8> = codes.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (q_bytes, s_bytes)
+}
+
+/// Offline calibration collector for shared MoE latent input covariance `(mu_lat, Sigma_lat)`
+/// (`h_lat = down_proj(rmsnorm(h))`, shape `[m, dim]`, shared across all routed experts).
+///
+/// Activated only when `SIPHON_CALIB_LAT_OUT` is set; writes `[n_moe, dim]` `sum_h` and
+/// `[n_moe, dim, dim]` `sum_hh` as f32 on drop.
+pub struct LatentCovCollector {
+    out_path: std::path::PathBuf,
+    block_to_moe: Vec<Option<usize>>,
+    moe_blocks: Vec<u32>,
+    dim: usize,
+    counts: Vec<u64>,
+    sum_h: Vec<f64>,
+    sum_hh: Vec<f64>,
+    row_f32: Vec<f32>,
+}
+
+impl LatentCovCollector {
+    /// Constructs a collector from `SIPHON_CALIB_LAT_OUT` if set and non-empty.
+    #[must_use]
+    pub fn from_env(num_blocks: usize, moe_block_indices: &[usize], dim: usize) -> Option<Self> {
+        let out_path = std::env::var_os("SIPHON_CALIB_LAT_OUT")?;
+        if out_path.is_empty() {
+            return None;
+        }
+        let mut block_to_moe = vec![None; num_blocks];
+        let mut moe_blocks = Vec::with_capacity(moe_block_indices.len());
+        for &b in moe_block_indices {
+            if b < num_blocks {
+                block_to_moe[b] = Some(moe_blocks.len());
+                #[expect(clippy::cast_possible_truncation, reason = "block index < 64")]
+                moe_blocks.push(b as u32);
+            }
+        }
+        let n_moe = moe_blocks.len();
+        Some(Self {
+            out_path: std::path::PathBuf::from(out_path),
+            block_to_moe,
+            moe_blocks,
+            dim,
+            counts: vec![0u64; n_moe],
+            sum_h: vec![0.0f64; n_moe * dim],
+            sum_hh: vec![0.0f64; n_moe * dim * dim],
+            row_f32: vec![0.0f32; dim],
+        })
+    }
+
+    /// Returns `true` if `block_idx` is a tracked MoE block.
+    #[must_use]
+    pub fn tracks_block(&self, block_idx: usize) -> bool {
+        self.block_to_moe
+            .get(block_idx)
+            .copied()
+            .flatten()
+            .is_some()
+    }
+
+    /// Accumulates `m` BF16 latent vectors (`m * dim * 2` raw LE bytes) for decoder block `block_idx`.
+    pub fn record_bf16_bytes(&mut self, block_idx: usize, m: usize, raw_bytes: &[u8]) {
+        let Some(moe_idx) = self.block_to_moe.get(block_idx).copied().flatten() else {
+            return;
+        };
+        let d = self.dim;
+        self.counts[moe_idx] += m as u64;
+        let sh = &mut self.sum_h[moe_idx * d..(moe_idx + 1) * d];
+        let shh = &mut self.sum_hh[moe_idx * d * d..(moe_idx + 1) * d * d];
+        for tok in 0..m {
+            let raw = &raw_bytes[tok * d * 2..(tok + 1) * d * 2];
+            for (c, &pair) in raw.as_chunks::<2>().0.iter().enumerate() {
+                let v = bf16::from_le_bytes(pair).to_f32();
+                self.row_f32[c] = v;
+                sh[c] += f64::from(v);
+            }
+            for i in 0..d {
+                let vi = f64::from(self.row_f32[i]);
+                let row_dst = &mut shh[i * d..(i + 1) * d];
+                for j in i..d {
+                    row_dst[j] += vi * f64::from(self.row_f32[j]);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for LatentCovCollector {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let Ok(file) = std::fs::File::create(&self.out_path) else {
+            return;
+        };
+        let mut w = std::io::BufWriter::with_capacity(8 * 1024 * 1024, file);
+        let d = self.dim;
+        #[expect(clippy::cast_possible_truncation, reason = "dimensions fit in u32")]
+        let hdr = [self.moe_blocks.len() as u32, d as u32];
+        for v in hdr {
+            let _ = w.write_all(&v.to_le_bytes());
+        }
+        for &b in &self.moe_blocks {
+            let _ = w.write_all(&b.to_le_bytes());
+        }
+        for &c in &self.counts {
+            let _ = w.write_all(&c.to_le_bytes());
+        }
+        for &v in &self.sum_h {
+            #[expect(clippy::cast_possible_truncation, reason = "mean stats fit f32")]
+            let vf = v as f32;
+            let _ = w.write_all(&vf.to_le_bytes());
+        }
+        for l in 0..self.moe_blocks.len() {
+            let base = l * d * d;
+            for i in 0..d {
+                for j in 0..i {
+                    self.sum_hh[base + i * d + j] = self.sum_hh[base + j * d + i];
+                }
+            }
+        }
+        for &v in &self.sum_hh {
+            #[expect(clippy::cast_possible_truncation, reason = "cov stats fit f32")]
+            let vf = v as f32;
+            let _ = w.write_all(&vf.to_le_bytes());
+        }
+        let _ = w.flush();
+        eprintln!(
+            "[calib-lat] wrote {} ({} layers, {} tokens/layer)",
+            self.out_path.display(),
+            self.moe_blocks.len(),
+            self.counts.first().copied().unwrap_or(0)
+        );
+    }
+}
+
 /// Converts an MXFP4 expert slab (`[n_rows, k]`) into the target [`MoeMatrixFormat`], returning
 /// `(payload_bytes, scale_bytes, global_scale)`.
 #[must_use]
@@ -1804,6 +3375,74 @@ mod tests {
         assert!(
             snr_ldlq_h > snr_base_h + 1.5,
             "LDLQ H-weighted SQNR ({snr_ldlq_h:.2} dB) should beat unweighted ({snr_base_h:.2} dB) by > 1.5 dB"
+        );
+
+        // Verify general symmetric H_orig Block-4 (4D-256) and Block-8 (8D-256) LDLQ gains > +2.0 dB.
+        let mut h_gen = vec![0.0f32; 256 * 256];
+        for i in 0..256 {
+            h_gen[i * 256 + i] = d_aniso[i];
+        }
+        // Add a strong rank-2 off-diagonal subspace to simulate Sigma_lat covariance coupling.
+        for i in 0..256 {
+            #[expect(clippy::cast_precision_loss, reason = "test index")]
+            let u1 = ((i as f32) * 0.13).sin();
+            #[expect(clippy::cast_precision_loss, reason = "test index")]
+            let u2 = ((i as f32) * 0.29).cos();
+            for j in 0..256 {
+                #[expect(clippy::cast_precision_loss, reason = "test index")]
+                let v1 = ((j as f32) * 0.13).sin();
+                #[expect(clippy::cast_precision_loss, reason = "test index")]
+                let v2 = ((j as f32) * 0.29).cos();
+                h_gen[i * 256 + j] += 25.0 * u1 * v1 + 15.0 * u2 * v2;
+            }
+        }
+        let quad = |v: &[f32]| -> f64 {
+            let mut acc = 0.0f64;
+            for i in 0..256 {
+                let vi = f64::from(v[i]);
+                for j in 0..256 {
+                    acc += vi * f64::from(h_gen[i * 256 + j]) * f64::from(v[j]);
+                }
+            }
+            acc
+        };
+        let sig_g = quad(&orig);
+        let (l4, inv4) = build_general_ldlq_factors_256(&h_gen, 4, ABSVQ_W1_SIGMA_DAMP);
+        let mut p4_ldlq = vec![0u8; 96];
+        let s4_ldlq = [encode_chunk_absvq4d256_ldlq(
+            &orig_rot,
+            &l4,
+            &inv4,
+            &cb4d,
+            &mut p4_ldlq,
+        )];
+        let dq4_ldlq = dequant_row_absvq4d256(&p4_ldlq, &s4_ldlq, ABSVQ_4D256_CB, 8);
+        let d_base4: Vec<f32> = orig.iter().zip(&dq4d).map(|(a, b)| a - b).collect();
+        let d_ldlq4: Vec<f32> = orig.iter().zip(&dq4_ldlq).map(|(a, b)| a - b).collect();
+        let snr4_base = 10.0 * (sig_g / quad(&d_base4)).log10();
+        let snr4_ldlq = 10.0 * (sig_g / quad(&d_ldlq4)).log10();
+        assert!(
+            snr4_ldlq > snr4_base + 2.0,
+            "4D-256 Sigma_lat LDLQ ({snr4_ldlq:.2} dB) should beat unweighted ({snr4_base:.2} dB) by > 2.0 dB"
+        );
+
+        let (l8, inv8) = build_general_ldlq_factors_256(&h_gen, 8, ABSVQ_W1_SIGMA_DAMP);
+        let mut c8_ldlq = [0u16; 32];
+        let s8_ldlq = [encode_chunk_absvq8d256_ldlq(
+            &orig_rot,
+            &l8,
+            &inv8,
+            &cb256,
+            &mut c8_ldlq,
+        )];
+        let dq8_ldlq = dequant_row_absvq256(&c8_ldlq, &s8_ldlq, ABSVQ_256_CB, 8);
+        let d_base8: Vec<f32> = orig.iter().zip(&dq256).map(|(a, b)| a - b).collect();
+        let d_ldlq8: Vec<f32> = orig.iter().zip(&dq8_ldlq).map(|(a, b)| a - b).collect();
+        let snr8_base = 10.0 * (sig_g / quad(&d_base8)).log10();
+        let snr8_ldlq = 10.0 * (sig_g / quad(&d_ldlq8)).log10();
+        assert!(
+            snr8_ldlq > snr8_base + 2.0,
+            "8D-256 Sigma_lat LDLQ ({snr8_ldlq:.2} dB) should beat unweighted ({snr8_base:.2} dB) by > 2.0 dB"
         );
     }
 }
