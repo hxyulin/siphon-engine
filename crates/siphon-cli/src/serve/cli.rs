@@ -299,6 +299,10 @@ struct FormatOptions {
     #[arg(long, value_name = "FORMAT", default_value = "fp8",
           value_parser = ["auto", "fp8", "fp8-host", "nvfp4-host", "bf16", "nvfp4", "nvfp4-all", "nvfp4-g32", "nvfp4-g32-all", "mixed"])]
     kv: String,
+    /// Set the Mistral 5 routed MoE expert format (`mxfp4`, `absvq256`, or `absvq4096`).
+    #[arg(long, value_name = "FORMAT", default_value = "mxfp4",
+          value_parser = ["mxfp4", "absvq256", "absvq4096"])]
+    experts: String,
     /// Qwen 4 PLE n-gram table residency (auto, pinned, or mmap; auto uses zero-pinning SSD mmap below 48 GiB free RAM).
     #[arg(long, value_name = "MODE", default_value = "auto",
           value_parser = ["auto", "pinned", "mmap"])]
@@ -611,6 +615,7 @@ impl Cli {
                 output_projection: formats.output_projection,
                 lm_head: formats.lm_head,
                 kv: formats.kv,
+                experts: formats.experts,
                 widths: spec.widths.0,
                 queue: server.queue,
                 streams: gpu.streams,

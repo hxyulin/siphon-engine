@@ -11,6 +11,7 @@ use siphon_kernels::{EngineTarget, JitBuildReport, KernelJitCache, ModelKernelPr
 
 use crate::jit::kernel_bundle_dir;
 
+pub use crate::absvq::{Mistral5KvPrecision, Mistral5MoePrecision};
 pub use device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
 pub use mistral5::{
     Mistral5DensePrecision, Mistral5MetalModel, Mistral5MetalWeights, Mistral5PrefixSnapshot,

@@ -380,6 +380,8 @@ pub struct Options {
     pub lm_head: Option<String>,
     /// The global KV cache format, as `KvFormat` parses it.
     pub kv: String,
+    /// Mistral 5 routed MoE expert format (`mxfp4`, `absvq256`, or `absvq4096`).
+    pub experts: String,
     /// Verify widths the adaptive policy chooses among.
     pub widths: Vec<usize>,
     /// Jobs that wait while `streams` run.
@@ -506,6 +508,7 @@ impl Options {
             output_projection: siphon::OutputProjection::default(),
             lm_head: None,
             kv: "fp8".to_owned(),
+            experts: "mxfp4".to_owned(),
             widths: vec![2, 4, 8],
             queue: 8,
             streams: 1,
@@ -729,8 +732,8 @@ mod metal {
     use anyhow::{Context as _, ensure};
     use siphon::Mistral5Config;
     use siphon_runtime::metal::{
-        Mistral5DensePrecision, Mistral5MetalModel, Mistral5PrefixSnapshot,
-        mistral5::DEFAULT_PREFILL_CHUNK, sample_logits,
+        Mistral5DensePrecision, Mistral5KvPrecision, Mistral5MetalModel, Mistral5MoePrecision,
+        Mistral5PrefixSnapshot, mistral5::DEFAULT_PREFILL_CHUNK, sample_logits,
     };
 
     use super::{CANCELLED, Control, Engine, Event, Finish, Job, Load, Options};
@@ -774,22 +777,42 @@ mod metal {
             .prefill_chunk
             .unwrap_or(DEFAULT_PREFILL_CHUNK)
             .clamp(1, 256);
-        let precision = if options.fp8_weights {
+        let precision = if options.int8_weights {
+            Mistral5DensePrecision::Int8
+        } else if options.fp8_weights || options.auto_weights {
             Mistral5DensePrecision::Mxfp8
         } else {
             Mistral5DensePrecision::Bf16
         };
-        let mut model =
-            Mistral5MetalModel::load(&options.model_dir, capacity, max_chunk, precision)
-                .context("loading Mistral 5 Metal model")?;
+        let kv_precision = if options.kv == "nvfp4" {
+            Mistral5KvPrecision::Nvfp4
+        } else {
+            Mistral5KvPrecision::Bf16
+        };
+        let moe_precision = match options.experts.as_str() {
+            "absvq256" => Mistral5MoePrecision::AbsVq256,
+            "absvq4096" => Mistral5MoePrecision::AbsVq4096,
+            _ => Mistral5MoePrecision::Mxfp4,
+        };
+        let mut model = Mistral5MetalModel::load_with_options(
+            &options.model_dir,
+            capacity,
+            max_chunk,
+            precision,
+            kv_precision,
+            moe_precision,
+        )
+        .context("loading Mistral 5 Metal model")?;
         let use_mtp = model.has_mtp() && !options.draft.eq_ignore_ascii_case("off");
         let draft_steps = if use_mtp { model.mtp_depth() } else { 0 };
         #[expect(clippy::cast_precision_loss, reason = "display GiB")]
         let gib = model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
         log!(
-            "Metal engine ready: {} | dense={:?} | mtp_depth={} | weights={gib:.2} GiB | context={capacity}",
+            "Metal engine ready: {} | dense={:?} | kv={:?} | moe={:?} | mtp_depth={} | weights={gib:.2} GiB | context={capacity}",
             model.device_name(),
             model.dense_precision(),
+            model.kv_precision(),
+            model.moe_precision(),
             draft_steps,
         );
 

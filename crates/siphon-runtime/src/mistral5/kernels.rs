@@ -9,7 +9,7 @@ use crate::gpu::{Cubins, KernelArgs};
 
 use super::weights::WeightMatrix;
 
-/// Loaded CUDA functions for all 25 Mistral 5 (`NemoChonk`) kernels from Laminar's `"mistral5"` module.
+/// Loaded CUDA functions for all 34 Mistral 5 (`NemoChonk`) kernels from Laminar's `"mistral5"` module.
 pub(crate) struct Mistral5Kernels {
     _module: Arc<CudaModule>,
     pub embed_wide_init: CudaFunction,
@@ -22,18 +22,27 @@ pub(crate) struct Mistral5Kernels {
     pub gemv_mxfp8: CudaFunction,
     pub gemv_mxfp8_f32: CudaFunction,
     pub gemm_mxfp8: CudaFunction,
+    pub gemv_int8: CudaFunction,
+    pub gemv_int8_f32: CudaFunction,
+    pub gemm_int8: CudaFunction,
     pub gdp_conv1d_silu: CudaFunction,
     pub gdp_delta_h3: CudaFunction,
     pub gdp_mamba2_norm: CudaFunction,
     pub dsa_kv_append: CudaFunction,
+    pub dsa_kv_append_nvfp4: CudaFunction,
     pub dsa_idx_k_norm_append: CudaFunction,
     pub dsa_indexer_scores: CudaFunction,
     pub dsa_indexer_topk: CudaFunction,
     pub dsa_mqa_attention: CudaFunction,
+    pub dsa_mqa_attention_nvfp4: CudaFunction,
     pub clamped_relu2_inplace: CudaFunction,
     pub moe_sigmoid_bias_topk: CudaFunction,
     pub moe_mxfp4_w1_act: CudaFunction,
     pub moe_mxfp4_w2_combine: CudaFunction,
+    pub moe_absvq256_w1_act: CudaFunction,
+    pub moe_absvq256_w2_combine: CudaFunction,
+    pub moe_absvq4096_w1_act: CudaFunction,
+    pub moe_absvq4096_w2_combine: CudaFunction,
     pub copy_f32: CudaFunction,
     pub mtp_embed_concat_norm: CudaFunction,
     pub add_rmsnorm_bf16: CudaFunction,
@@ -54,18 +63,27 @@ impl Mistral5Kernels {
             gemv_mxfp8: f("ml5_gemv_mxfp8")?,
             gemv_mxfp8_f32: f("ml5_gemv_mxfp8_f32")?,
             gemm_mxfp8: f("ml5_gemm_mxfp8")?,
+            gemv_int8: f("ml5_gemv_int8")?,
+            gemv_int8_f32: f("ml5_gemv_int8_f32")?,
+            gemm_int8: f("ml5_gemm_int8")?,
             gdp_conv1d_silu: f("ml5_gdp_conv1d_silu")?,
             gdp_delta_h3: f("ml5_gdp_delta_householder3")?,
             gdp_mamba2_norm: f("ml5_gdp_mamba2_gated_rmsnorm")?,
             dsa_kv_append: f("ml5_dsa_kv_append")?,
+            dsa_kv_append_nvfp4: f("ml5_dsa_kv_append_nvfp4")?,
             dsa_idx_k_norm_append: f("ml5_dsa_idx_k_norm_append")?,
             dsa_indexer_scores: f("ml5_dsa_indexer_scores")?,
             dsa_indexer_topk: f("ml5_dsa_indexer_topk")?,
             dsa_mqa_attention: f("ml5_dsa_mqa_attention")?,
+            dsa_mqa_attention_nvfp4: f("ml5_dsa_mqa_attention_nvfp4")?,
             clamped_relu2_inplace: f("ml5_clamped_relu2_inplace")?,
             moe_sigmoid_bias_topk: f("ml5_moe_sigmoid_bias_topk")?,
             moe_mxfp4_w1_act: f("ml5_moe_mxfp4_w1_act")?,
             moe_mxfp4_w2_combine: f("ml5_moe_mxfp4_w2_combine")?,
+            moe_absvq256_w1_act: f("ml5_moe_absvq256_w1_act")?,
+            moe_absvq256_w2_combine: f("ml5_moe_absvq256_w2_combine")?,
+            moe_absvq4096_w1_act: f("ml5_moe_absvq4096_w1_act")?,
+            moe_absvq4096_w2_combine: f("ml5_moe_absvq4096_w2_combine")?,
             copy_f32: f("ml5_copy_f32")?,
             mtp_embed_concat_norm: f("ml5_mtp_embed_concat_norm")?,
             add_rmsnorm_bf16: f("ml5_add_rmsnorm_bf16")?,
@@ -156,6 +174,39 @@ pub(crate) fn dispatch_linear_wm(
                 }
             }
         }
+        WeightMatrix::Int8 { q, s } => {
+            let mut args = KernelArgs::default();
+            args.u64(x_ptr)
+                .u64(q.device_ptr(stream).0)
+                .u64(s.device_ptr(stream).0)
+                .u64(y_ptr)
+                .u32(m)
+                .u32(n)
+                .u32(k_dim)
+                .u32(x_stride)
+                .u32(y_stride)
+                .u32(x_col_offset)
+                .u32(y_col_offset);
+            if m <= 8 {
+                // SAFETY: arguments match `ml5_gemv_int8` ABI in `stdlib/mistral5.lam`.
+                unsafe {
+                    args.launch(
+                        stream,
+                        &k.gemv_int8,
+                        cfg((n.div_ceil(4), 1, 1), (128, 1, 1)),
+                    )
+                }
+            } else {
+                // SAFETY: arguments match `ml5_gemm_int8` ABI in `stdlib/mistral5.lam`.
+                unsafe {
+                    args.launch(
+                        stream,
+                        &k.gemm_int8,
+                        cfg((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1)),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -211,6 +262,28 @@ pub(crate) fn dispatch_linear_wm_f32(
                 args.launch(
                     stream,
                     &k.gemv_mxfp8_f32,
+                    cfg((n.div_ceil(4), m.div_ceil(8), 1), (128, 1, 1)),
+                )
+            }
+        }
+        WeightMatrix::Int8 { q, s } => {
+            let mut args = KernelArgs::default();
+            args.u64(x_ptr)
+                .u64(q.device_ptr(stream).0)
+                .u64(s.device_ptr(stream).0)
+                .u64(y_ptr)
+                .u32(m)
+                .u32(n)
+                .u32(k_dim)
+                .u32(x_stride)
+                .u32(y_stride)
+                .u32(x_col_offset)
+                .u32(y_col_offset);
+            // SAFETY: arguments match `ml5_gemv_int8_f32` ABI in `stdlib/mistral5.lam`.
+            unsafe {
+                args.launch(
+                    stream,
+                    &k.gemv_int8_f32,
                     cfg((n.div_ceil(4), m.div_ceil(8), 1), (128, 1, 1)),
                 )
             }

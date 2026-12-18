@@ -1,6 +1,6 @@
 //! Mistral 5 (`NemoChonk`) NVIDIA CUDA engine adapter for `siphon serve`.
 //!
-//! Uses Laminar's 25-kernel `stdlib/mistral5.lam` CUDA bundle (`sm_120a` Blackwell / `sm_89` Ada /
+//! Uses Laminar's 34-kernel `stdlib/mistral5.lam` CUDA bundle (`sm_120a` Blackwell / `sm_89` Ada /
 //! `sm_80`+), 3-token sequential MTP with GPU GDP rollback, and a bit-exact 2-slot KV+GDP prefix
 //! cache for multi-turn agentic sessions.
 
@@ -17,8 +17,8 @@ use std::{
 use anyhow::{Context as _, ensure};
 use siphon::Mistral5Config;
 use siphon_runtime::mistral5::{
-    DEFAULT_PREFILL_CHUNK, Mistral5CudaModel, Mistral5DensePrecision, Mistral5PrefixSnapshot,
-    sample_logits,
+    DEFAULT_PREFILL_CHUNK, Mistral5CudaModel, Mistral5DensePrecision, Mistral5KvPrecision,
+    Mistral5MoePrecision, Mistral5PrefixSnapshot, sample_logits,
 };
 
 use super::{CANCELLED, Control, Engine, Event, Finish, Job, Load, Options};
@@ -55,17 +55,31 @@ pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine>
         .prefill_chunk
         .unwrap_or(DEFAULT_PREFILL_CHUNK)
         .clamp(1, 512);
-    let precision = if options.fp8_weights || options.auto_weights {
+    let precision = if options.int8_weights {
+        Mistral5DensePrecision::Int8
+    } else if options.fp8_weights || options.auto_weights {
         Mistral5DensePrecision::Mxfp8
     } else {
         Mistral5DensePrecision::Bf16
     };
-    let mut model = Mistral5CudaModel::load(
+    let kv_precision = if options.kv == "nvfp4" {
+        Mistral5KvPrecision::Nvfp4
+    } else {
+        Mistral5KvPrecision::Bf16
+    };
+    let moe_precision = match options.experts.as_str() {
+        "absvq256" => Mistral5MoePrecision::AbsVq256,
+        "absvq4096" => Mistral5MoePrecision::AbsVq4096,
+        _ => Mistral5MoePrecision::Mxfp4,
+    };
+    let mut model = Mistral5CudaModel::load_with_options(
         options.gpu_index,
         &options.model_dir,
         capacity,
         max_chunk,
         precision,
+        kv_precision,
+        moe_precision,
     )
     .context("loading Mistral 5 CUDA model")?;
     let use_mtp = model.has_mtp()
@@ -75,9 +89,11 @@ pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine>
     #[expect(clippy::cast_precision_loss, reason = "display GiB")]
     let gib = model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
     log!(
-        "Mistral 5 CUDA engine ready: {} | dense={:?} | mtp_depth={} | weights={gib:.2} GiB | context={capacity}",
+        "Mistral 5 CUDA engine ready: {} | dense={:?} | kv={:?} | moe={:?} | mtp_depth={} | weights={gib:.2} GiB | context={capacity}",
         model.device_name(),
         model.dense_precision(),
+        model.kv_precision(),
+        model.moe_precision(),
         draft_steps,
     );
 

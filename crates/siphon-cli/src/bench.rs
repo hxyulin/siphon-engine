@@ -45,10 +45,14 @@ struct Args {
     /// KV cache capacity in token positions per stream (defaults to max(4096, prompt_len)).
     #[arg(long, value_name = "POSITIONS")]
     capacity: Option<usize>,
-    /// KV cache format (bf16, fp8, fp8-host, or nvfp4-host).
+    /// KV cache format (bf16, fp8, nvfp4, fp8-host, or nvfp4-host).
     #[arg(long, value_name = "FORMAT", default_value = "bf16",
-          value_parser = ["bf16", "fp8", "fp8-host", "nvfp4-host"])]
+          value_parser = ["bf16", "fp8", "nvfp4", "fp8-host", "nvfp4-host"])]
     kv: String,
+    /// Mistral 5 routed MoE expert format (`mxfp4`, `absvq256`, or `absvq4096`).
+    #[arg(long, value_name = "FORMAT", default_value = "mxfp4",
+          value_parser = ["mxfp4", "absvq256", "absvq4096"])]
+    experts: String,
     /// PLE n-gram table residency (auto, pinned, or mmap; auto uses zero-pinning SSD mmap below 48 GiB free RAM).
     #[arg(long, value_name = "MODE", default_value = "auto",
           value_parser = ["auto", "pinned", "mmap"])]
@@ -225,7 +229,8 @@ mod metal {
     use serde::{Deserialize, Serialize};
     use siphon::{Mistral5Config, TekkenTokenizer, tekken::EOS_ID};
     use siphon_runtime::metal::{
-        Mistral5DensePrecision, Mistral5MetalModel, mistral5::DEFAULT_PREFILL_CHUNK, sample_logits,
+        Mistral5DensePrecision, Mistral5KvPrecision, Mistral5MetalModel, Mistral5MoePrecision,
+        mistral5::DEFAULT_PREFILL_CHUNK, sample_logits,
     };
 
     use super::Args;
@@ -393,10 +398,22 @@ mod metal {
         } else {
             Some(args.reasoning_effort.as_str())
         };
-        let dense_precision = if args.fp8_dense || args.weights.as_deref() == Some("fp8") {
+        let dense_precision = if args.weights.as_deref() == Some("int8") {
+            Mistral5DensePrecision::Int8
+        } else if args.fp8_dense || args.weights.as_deref() == Some("fp8") {
             Mistral5DensePrecision::Mxfp8
         } else {
             Mistral5DensePrecision::Bf16
+        };
+        let kv_precision = if args.kv == "nvfp4" {
+            Mistral5KvPrecision::Nvfp4
+        } else {
+            Mistral5KvPrecision::Bf16
+        };
+        let moe_precision = match args.experts.as_str() {
+            "absvq256" => Mistral5MoePrecision::AbsVq256,
+            "absvq4096" => Mistral5MoePrecision::AbsVq4096,
+            _ => Mistral5MoePrecision::Mxfp4,
         };
         let mtp_enabled = !args.no_mtp && (args.mtp || args.mtp_steps.is_some());
 
@@ -419,11 +436,13 @@ mod metal {
             }
             let capacity = args.capacity.unwrap_or(8192).max(args.steps + 2048);
             eprintln!("Model: {}", cfg.summary_line());
-            let mut model = Mistral5MetalModel::load(
+            let mut model = Mistral5MetalModel::load_with_options(
                 &args.model_dir,
                 capacity,
                 DEFAULT_PREFILL_CHUNK,
                 dense_precision,
+                kv_precision,
+                moe_precision,
             )?;
             let mtp_draft_steps = if mtp_enabled {
                 args.mtp_steps.unwrap_or_else(|| model.mtp_depth())
@@ -431,9 +450,11 @@ mod metal {
                 0
             };
             eprintln!(
-                "Device: {} | Dense: {:?} | MTP: {} | Weights: {:.2} GiB | Batch: {} prompts | Capacity: {capacity}",
+                "Device: {} | Dense: {:?} | KV: {:?} | MoE: {:?} | MTP: {} | Weights: {:.2} GiB | Batch: {} prompts | Capacity: {capacity}",
                 model.device_name(),
                 model.dense_precision(),
+                model.kv_precision(),
+                model.moe_precision(),
                 mtp_draft_steps,
                 model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                 rows.len(),
@@ -546,11 +567,13 @@ mod metal {
             .capacity
             .unwrap_or_else(|| (prompt_ids.len() + args.steps + 128).max(4096));
         println!("Model: {}", cfg.summary_line());
-        let mut model = Mistral5MetalModel::load(
+        let mut model = Mistral5MetalModel::load_with_options(
             &args.model_dir,
             capacity,
             DEFAULT_PREFILL_CHUNK,
             dense_precision,
+            kv_precision,
+            moe_precision,
         )?;
         let mtp_draft_steps = if mtp_enabled {
             args.mtp_steps.unwrap_or_else(|| model.mtp_depth())
@@ -558,9 +581,11 @@ mod metal {
             0
         };
         println!(
-            "Device: {} | Dense: {:?} | MTP: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {capacity}",
+            "Device: {} | Dense: {:?} | KV: {:?} | MoE: {:?} | MTP: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {capacity}",
             model.device_name(),
             model.dense_precision(),
+            model.kv_precision(),
+            model.moe_precision(),
             mtp_draft_steps,
             model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             prompt_ids.len(),
@@ -693,7 +718,8 @@ mod cuda {
         Gpu,
         mistral5::{
             DEFAULT_PREFILL_CHUNK as M5_DEFAULT_PREFILL_CHUNK, Mistral5CudaModel,
-            Mistral5DensePrecision, sample_logits as m5_sample_logits,
+            Mistral5DensePrecision, Mistral5KvPrecision, Mistral5MoePrecision,
+            sample_logits as m5_sample_logits,
         },
         ops::{qwen4::Qwen4Ops, sample::Sampling},
         qwen4::{
@@ -833,10 +859,20 @@ mod cuda {
     fn run_mistral5_cuda(args: &Args) -> anyhow::Result<()> {
         let cfg = Mistral5Config::load(&args.model_dir)?;
         let tok = TekkenTokenizer::load(&args.model_dir)?;
-        let precision = if args.weights.as_deref() == Some("bf16") {
-            Mistral5DensePrecision::Bf16
+        let precision = match args.weights.as_deref() {
+            Some("bf16") => Mistral5DensePrecision::Bf16,
+            Some("int8") => Mistral5DensePrecision::Int8,
+            _ => Mistral5DensePrecision::Mxfp8,
+        };
+        let kv_precision = if args.kv == "nvfp4" {
+            Mistral5KvPrecision::Nvfp4
         } else {
-            Mistral5DensePrecision::Mxfp8
+            Mistral5KvPrecision::Bf16
+        };
+        let moe_precision = match args.experts.as_str() {
+            "absvq256" => Mistral5MoePrecision::AbsVq256,
+            "absvq4096" => Mistral5MoePrecision::AbsVq4096,
+            _ => Mistral5MoePrecision::Mxfp4,
         };
 
         let prompt_ids: Vec<u32> = if let Some(path) = &args.tokens_file {
@@ -866,18 +902,27 @@ mod cuda {
             .max(prompt_ids.len() + args.steps + 16)
             .max(1024);
         let max_chunk = M5_DEFAULT_PREFILL_CHUNK.min(capacity);
-        let mut model =
-            Mistral5CudaModel::load(0, &args.model_dir, capacity, max_chunk, precision)?;
+        let mut model = Mistral5CudaModel::load_with_options(
+            0,
+            &args.model_dir,
+            capacity,
+            max_chunk,
+            precision,
+            kv_precision,
+            moe_precision,
+        )?;
         let mtp_draft_steps = if model.has_mtp() && !args.no_mtp {
             args.mtp_steps.unwrap_or_else(|| model.mtp_depth())
         } else {
             0
         };
         println!(
-            "Mistral 5 CUDA: {} | {} | dense={:?} | mtp_k={} | weights={:.2} GiB | prompt={} tok | steps={}",
+            "Mistral 5 CUDA: {} | {} | dense={:?} | kv={:?} | moe={:?} | mtp_k={} | weights={:.2} GiB | prompt={} tok | steps={}",
             cfg.summary_line(),
             model.device_name(),
             model.dense_precision(),
+            model.kv_precision(),
+            model.moe_precision(),
             mtp_draft_steps,
             model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             prompt_ids.len(),

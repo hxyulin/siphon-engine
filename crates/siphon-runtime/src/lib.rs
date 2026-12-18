@@ -38,6 +38,7 @@
 //! # }
 //! ```
 
+pub mod absvq;
 pub mod jit;
 
 #[cfg(target_os = "macos")]

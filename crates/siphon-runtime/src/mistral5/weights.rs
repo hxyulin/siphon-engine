@@ -12,10 +12,12 @@ use siphon::{
     Mistral5MoeConfig, Mistral5MtpConfig, TensorEntry, mistral5::canonicalize_weight_name,
 };
 
+use crate::absvq::{
+    ABSVQ_256_CB, ABSVQ_4096_CB, Mistral5MoePrecision, quantize_bf16_slices_to_int8_host,
+    quantize_mxfp4_slab_to_absvq256, quantize_mxfp4_slab_to_absvq4096,
+};
+
 /// Dense linear projection storage precision for Mistral 5 CUDA execution.
-///
-/// Routed MoE experts always remain in native checkpoint OCP MXFP4 (`e2m1` + `ue8m0`), while
-/// small norms, router gates, and decay/conv projections remain BF16/F32.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mistral5DensePrecision {
     /// Native checkpoint BF16 dense projections and `lm_head`.
@@ -24,18 +26,22 @@ pub enum Mistral5DensePrecision {
     /// halving dense decode memory traffic (~5.43 GB/tok active vs 9.51 GB/tok in BF16).
     #[default]
     Mxfp8,
+    /// Per-row symmetric INT8 (`i8` + `f32` row scale, `8.0 bpw`, `KL ~ 0.0034` — 2.8x lower KL
+    /// than MXFP8 with zero per-block scale decode overhead).
+    Int8,
 }
 
 pub(crate) enum WeightMatrix {
     Bf16(CudaSlice<u8>),
     Mxfp8 { q: CudaSlice<u8>, s: CudaSlice<u8> },
+    Int8 { q: CudaSlice<u8>, s: CudaSlice<u8> },
 }
 
 impl WeightMatrix {
     pub(crate) fn byte_len(&self) -> usize {
         match self {
             Self::Bf16(b) => b.len(),
-            Self::Mxfp8 { q, s } => q.len() + s.len(),
+            Self::Mxfp8 { q, s } | Self::Int8 { q, s } => q.len() + s.len(),
         }
     }
 }
@@ -149,6 +155,8 @@ pub struct Mistral5CudaWeights {
     pub(crate) lm_head: WeightMatrix,
     pub(crate) blocks: Vec<BlockWeights>,
     pub(crate) mtp: Option<Box<Mistral5MtpWeights>>,
+    pub(crate) absvq_cb: Option<CudaSlice<u8>>,
+    pub(crate) moe_precision: Mistral5MoePrecision,
     pub(crate) total_bytes: usize,
     pub(crate) precision: Mistral5DensePrecision,
 }
@@ -171,15 +179,37 @@ impl Mistral5CudaWeights {
     /// # Errors
     ///
     /// Returns an error if required checkpoint tensors are missing or CUDA allocation fails.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "loads all Mistral 5 block weight variants in one sequential pass over the checkpoint"
-    )]
     pub fn load(
         stream: &Arc<CudaStream>,
         model_dir: impl AsRef<Path>,
         cfg: &Mistral5Config,
         precision: Mistral5DensePrecision,
+    ) -> Result<Self> {
+        Self::load_with_moe(
+            stream,
+            model_dir,
+            cfg,
+            precision,
+            Mistral5MoePrecision::Mxfp4,
+        )
+    }
+
+    /// Loads all text-decoder weights of a Mistral 5 checkpoint directory with explicit dense
+    /// and routed MoE precisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if required checkpoint tensors are missing or CUDA allocation fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads all Mistral 5 block weight variants in one sequential pass over the checkpoint"
+    )]
+    pub fn load_with_moe(
+        stream: &Arc<CudaStream>,
+        model_dir: impl AsRef<Path>,
+        cfg: &Mistral5Config,
+        precision: Mistral5DensePrecision,
+        moe_precision: Mistral5MoePrecision,
     ) -> Result<Self> {
         let t0 = Instant::now();
         let ckpt = Checkpoint::open(model_dir.as_ref())?;
@@ -519,12 +549,13 @@ impl Mistral5CudaWeights {
                         &format!("blocks.{b}.mlp.shared_experts.w2.weight"),
                         precision,
                     )?);
-                    let (w1_q, w1_s, w2_q, w2_s) = load_stacked_mxfp4_experts_prefixed(
+                    let (w1_q, w1_s, w2_q, w2_s) = load_stacked_experts_prefixed(
                         stream,
                         &ckpt,
                         &by_canon,
                         &format!("blocks.{b}.mlp.experts"),
                         mc,
+                        moe_precision,
                     )?;
                     FfnWeights::Moe {
                         conn,
@@ -561,12 +592,25 @@ impl Mistral5CudaWeights {
             && mtp_cfg.depth >= 1
             && by_canon.contains_key("mtp_linear.weight")
         {
-            let (mtp_w, mtp_bytes) =
-                load_mtp_weights(stream, &ckpt, &by_canon, cfg, mtp_cfg, precision)?;
+            let (mtp_w, mtp_bytes) = load_mtp_weights(
+                stream,
+                &ckpt,
+                &by_canon,
+                cfg,
+                mtp_cfg,
+                precision,
+                moe_precision,
+            )?;
             total_bytes.set(total_bytes.get() + mtp_bytes);
             Some(Box::new(mtp_w))
         } else {
             None
+        };
+
+        let absvq_cb = match moe_precision {
+            Mistral5MoePrecision::Mxfp4 => None,
+            Mistral5MoePrecision::AbsVq256 => Some(track(upload_bytes(stream, ABSVQ_256_CB)?)),
+            Mistral5MoePrecision::AbsVq4096 => Some(track(upload_bytes(stream, ABSVQ_4096_CB)?)),
         };
 
         stream.synchronize()?;
@@ -579,7 +623,7 @@ impl Mistral5CudaWeights {
             .as_ref()
             .map_or_else(|| "off".to_owned(), |m| format!("depth={}", m.depth));
         eprintln!(
-            "[mistral5-cuda] loaded {} blocks ({gib:.2} GiB VRAM, dense={precision:?}, mtp={mtp_tag}) in {:.2}s",
+            "[mistral5-cuda] loaded {} blocks ({gib:.2} GiB VRAM, dense={precision:?}, moe={moe_precision:?}, mtp={mtp_tag}) in {:.2}s",
             blocks.len(),
             t0.elapsed().as_secs_f64()
         );
@@ -591,6 +635,8 @@ impl Mistral5CudaWeights {
             lm_head,
             blocks,
             mtp,
+            absvq_cb,
+            moe_precision,
             total_bytes,
             precision,
         })
@@ -608,6 +654,7 @@ fn load_mtp_weights(
     cfg: &Mistral5Config,
     mtp_cfg: &Mistral5MtpConfig,
     precision: Mistral5DensePrecision,
+    moe_precision: Mistral5MoePrecision,
 ) -> Result<(Mistral5MtpWeights, usize)> {
     let bytes = std::cell::Cell::new(0usize);
     let track = |buf: CudaSlice<u8>| -> CudaSlice<u8> {
@@ -793,12 +840,13 @@ fn load_mtp_weights(
             "mtp_layers.0.shared_experts.w2.weight",
             precision,
         )?);
-        let (w1_q, w1_s, w2_q, w2_s) = load_stacked_mxfp4_experts_prefixed(
+        let (w1_q, w1_s, w2_q, w2_s) = load_stacked_experts_prefixed(
             stream,
             ckpt,
             by_canon,
             "mtp_layers.0.experts",
             mc,
+            moe_precision,
         )?;
         (
             Some(Box::new(MoeFfnWeights {
@@ -1068,6 +1116,24 @@ fn load_weight_matrix(
             );
             quantize_bf16_slices_to_mxfp8(stream, &[(ckpt.bytes(entry), entry.shape[1])])
         }
+        Mistral5DensePrecision::Int8 => {
+            let entry = lookup_tensor(ckpt, by_canon, canon)?;
+            ensure!(
+                entry.dtype == Dtype::BF16 && entry.shape.len() == 2,
+                "expected 2D BF16 for `{canon}`, got {:?} {:?}",
+                entry.dtype,
+                entry.shape
+            );
+            let (q_bytes, s_vec) = quantize_bf16_slices_to_int8_host(
+                &[(ckpt.bytes(entry), entry.shape[0])],
+                entry.shape[1],
+            );
+            let s_bytes: Vec<u8> = s_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+            Ok(WeightMatrix::Int8 {
+                q: upload_bytes(stream, &q_bytes)?,
+                s: upload_bytes(stream, &s_bytes)?,
+            })
+        }
     }
 }
 
@@ -1095,6 +1161,35 @@ fn load_concat_weight_matrix(
                 slices.push((ckpt.bytes(entry), entry.shape[1]));
             }
             quantize_bf16_slices_to_mxfp8(stream, &slices)
+        }
+        Mistral5DensePrecision::Int8 => {
+            let mut slices = Vec::with_capacity(canons.len());
+            let mut cols = 0usize;
+            for &c in canons {
+                let entry = lookup_tensor(ckpt, by_canon, c)?;
+                ensure!(
+                    entry.dtype == Dtype::BF16 && entry.shape.len() == 2,
+                    "expected 2D BF16 for `{c}`, got {:?} {:?}",
+                    entry.dtype,
+                    entry.shape
+                );
+                if cols == 0 {
+                    cols = entry.shape[1];
+                } else {
+                    ensure!(
+                        entry.shape[1] == cols,
+                        "concat INT8 column mismatch for `{c}`: {} vs {cols}",
+                        entry.shape[1]
+                    );
+                }
+                slices.push((ckpt.bytes(entry), entry.shape[0]));
+            }
+            let (q_bytes, s_vec) = quantize_bf16_slices_to_int8_host(&slices, cols);
+            let s_bytes: Vec<u8> = s_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+            Ok(WeightMatrix::Int8 {
+                q: upload_bytes(stream, &q_bytes)?,
+                s: upload_bytes(stream, &s_bytes)?,
+            })
         }
     }
 }
@@ -1160,14 +1255,15 @@ type StackedExpertSlabs = (CudaSlice<u8>, CudaSlice<u8>, CudaSlice<u8>, CudaSlic
 
 #[expect(
     clippy::similar_names,
-    reason = "w1/w2 quantized payload and E8M0 scale slabs follow checkpoint tensor names"
+    reason = "w1/w2 quantized payload and scale slabs follow checkpoint tensor names"
 )]
-fn load_stacked_mxfp4_experts_prefixed(
+fn load_stacked_experts_prefixed(
     stream: &Arc<CudaStream>,
     ckpt: &Checkpoint,
     by_canon: &HashMap<String, String>,
     prefix: &str,
     mc: &Mistral5MoeConfig,
+    moe_precision: Mistral5MoePrecision,
 ) -> Result<StackedExpertSlabs> {
     let n_exp = mc.num_experts;
     let w1_q_row = mc.expert_hidden_dim * (mc.expert_latent_dim / 2);
@@ -1208,10 +1304,57 @@ fn load_stacked_mxfp4_experts_prefixed(
         d_w2_s[e * w2_s_row..(e + 1) * w2_s_row].copy_from_slice(ckpt.bytes(e_w2s));
     }
 
-    Ok((
-        upload_bytes(stream, &d_w1_q)?,
-        upload_bytes(stream, &d_w1_s)?,
-        upload_bytes(stream, &d_w2_q)?,
-        upload_bytes(stream, &d_w2_s)?,
-    ))
+    let gshift = moe_precision.group_shift();
+    match moe_precision {
+        Mistral5MoePrecision::Mxfp4 => Ok((
+            upload_bytes(stream, &d_w1_q)?,
+            upload_bytes(stream, &d_w1_s)?,
+            upload_bytes(stream, &d_w2_q)?,
+            upload_bytes(stream, &d_w2_s)?,
+        )),
+        Mistral5MoePrecision::AbsVq256 => {
+            let (q1, s1) = quantize_mxfp4_slab_to_absvq256(
+                &d_w1_q,
+                &d_w1_s,
+                n_exp * mc.expert_hidden_dim,
+                mc.expert_latent_dim,
+                gshift,
+            );
+            let (q2, s2) = quantize_mxfp4_slab_to_absvq256(
+                &d_w2_q,
+                &d_w2_s,
+                n_exp * mc.expert_latent_dim,
+                mc.expert_hidden_dim,
+                gshift,
+            );
+            Ok((
+                upload_bytes(stream, &q1)?,
+                upload_bytes(stream, &s1)?,
+                upload_bytes(stream, &q2)?,
+                upload_bytes(stream, &s2)?,
+            ))
+        }
+        Mistral5MoePrecision::AbsVq4096 => {
+            let (q1, s1) = quantize_mxfp4_slab_to_absvq4096(
+                &d_w1_q,
+                &d_w1_s,
+                n_exp * mc.expert_hidden_dim,
+                mc.expert_latent_dim,
+                gshift,
+            );
+            let (q2, s2) = quantize_mxfp4_slab_to_absvq4096(
+                &d_w2_q,
+                &d_w2_s,
+                n_exp * mc.expert_latent_dim,
+                mc.expert_hidden_dim,
+                gshift,
+            );
+            Ok((
+                upload_bytes(stream, &q1)?,
+                upload_bytes(stream, &s1)?,
+                upload_bytes(stream, &q2)?,
+                upload_bytes(stream, &s2)?,
+            ))
+        }
+    }
 }
