@@ -308,7 +308,7 @@ fn is_routed_expert_tensor(raw: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-mod metal_enc {
+pub(crate) mod metal_enc {
     use anyhow::Result;
 
     use crate::{
@@ -326,6 +326,9 @@ constant float E2M1_LUT[16] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
    -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
 };
+
+constant float GRID5[5] = { 0.88f, 0.94f, 1.00f, 1.06f, 1.12f };
+constant float GRID9[9] = { 0.82f, 0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.13f, 1.20f };
 
 inline void fwht256_simd(thread float x[8], uint lane) {
     float a0 = x[0] + x[1], a1 = x[0] - x[1];
@@ -356,6 +359,8 @@ struct PackParams {
     uint n_rows;
     uint k;
     uint group_shift;
+    uint grid_mode;
+    uint n_cd;
 };
 
 inline void load_mxfp4_chunk(
@@ -395,6 +400,12 @@ inline float group_sum(float v, uint group_shift) {
     return v;
 }
 
+inline float grid_mult(uint mode, uint idx) {
+    if (mode == 9u) return GRID9[idx];
+    if (mode == 5u) return GRID5[idx];
+    return 1.0f;
+}
+
 kernel void pack_absvq4d256_slab(
     device const uchar* mxfp4_q [[buffer(0)]],
     device const uchar* mxfp4_s [[buffer(1)]],
@@ -403,15 +414,28 @@ kernel void pack_absvq4d256_slab(
     device half* out_s          [[buffer(4)]],
     constant PackParams& p      [[buffer(5)]],
     uint tgid                   [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
     uint sg                     [[simdgroup_index_in_threadgroup]],
     uint lane                   [[thread_index_in_simdgroup]]
 ) {
+    threadgroup float4 s_cb[256];
+    threadgroup float s_hn2[256];
+    for (uint i = tid; i < 256u; i += 128u) {
+        uchar4 c = *(device const uchar4*)(cb_u8 + i * 4u);
+        float4 cf = float4(c) * 0.015625f;
+        s_cb[i] = cf;
+        s_hn2[i] = 0.5f * dot(cf, cf);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     uint row = tgid * 4u + sg;
     if (row >= p.n_rows) return;
     uint n_chunks = p.k >> 8u;
     uint row_bytes = n_chunks * 96u;
     uint row_scales = p.k >> p.group_shift;
     float group_n = float(1u << p.group_shift);
+    uint n_mults = (p.grid_mode == 9u) ? 9u : ((p.grid_mode == 5u) ? 5u : 1u);
+    uint n_cd = p.n_cd;
 
     device const uchar* q_row = mxfp4_q + ulong(row) * ulong(p.k >> 1u);
     device const uchar* s_row = mxfp4_s + ulong(row) * ulong(p.k >> 5u);
@@ -425,27 +449,62 @@ kernel void pack_absvq4d256_slab(
         fwht256_simd(x, lane);
 
         float sq = 0.0f;
-        for (uint j = 0u; j < 8u; ++j) sq = fma(x[j], x[j], sq);
-        float rms = sqrt(group_sum(sq, p.group_shift) / group_n);
-        float inv_s = (rms > 1e-8f) ? (1.0f / rms) : 0.0f;
-
         uint sgn = 0u;
-        float a[8];
+        float ax[8];
         for (uint j = 0u; j < 8u; ++j) {
             if (x[j] < 0.0f) sgn |= (1u << j);
-            a[j] = fabs(x[j]) * inv_s;
+            ax[j] = fabs(x[j]);
+            sq = fma(ax[j], ax[j], sq);
         }
+        float rms = max(sqrt(group_sum(sq, p.group_shift) / group_n), 1e-8f);
 
         uint best0 = 0u, best1 = 0u;
-        float bs0 = -1e30f, bs1 = -1e30f;
-        for (uint i = 0u; i < 256u; ++i) {
-            uchar4 c = *(device const uchar4*)(cb_u8 + i * 4u);
-            float4 cf = float4(c) * 0.015625f;
-            float hn2 = 0.5f * dot(cf, cf);
-            float s0 = cf.x * a[0] + cf.y * a[1] + cf.z * a[2] + cf.w * a[3] - hn2;
-            float s1 = cf.x * a[4] + cf.y * a[5] + cf.z * a[6] + cf.w * a[7] - hn2;
-            if (s0 > bs0) { bs0 = s0; best0 = i; }
-            if (s1 > bs1) { bs1 = s1; best1 = i; }
+        float best_s = rms;
+        float best_err = 1e30f;
+
+        for (uint mi = 0u; mi < n_mults; ++mi) {
+            float s = rms * grid_mult(p.grid_mode, mi);
+            uint cur0 = 0u, cur1 = 0u;
+            for (uint cd = 0u; cd < n_cd; ++cd) {
+                float inv_s = (s > 1e-12f) ? (1.0f / s) : 0.0f;
+                float4 a0 = float4(ax[0], ax[1], ax[2], ax[3]) * inv_s;
+                float4 a1 = float4(ax[4], ax[5], ax[6], ax[7]) * inv_s;
+                float bs0 = -1e30f, bs1 = -1e30f;
+                for (uint i = 0u; i < 256u; ++i) {
+                    float4 cf = s_cb[i];
+                    float hn2 = s_hn2[i];
+                    float s0 = dot(cf, a0) - hn2;
+                    float s1 = dot(cf, a1) - hn2;
+                    if (s0 > bs0) { bs0 = s0; cur0 = i; }
+                    if (s1 > bs1) { bs1 = s1; cur1 = i; }
+                }
+                float4 c0f = s_cb[cur0];
+                float4 c1f = s_cb[cur1];
+                float num = dot(float4(ax[0], ax[1], ax[2], ax[3]), c0f)
+                          + dot(float4(ax[4], ax[5], ax[6], ax[7]), c1f);
+                float den = dot(c0f, c0f) + dot(c1f, c1f);
+                float g_num = group_sum(num, p.group_shift);
+                float g_den = group_sum(den, p.group_shift);
+                float opt_s = (g_den > 1e-12f) ? (g_num / g_den) : rms;
+                s = float(half(opt_s));
+            }
+            if (n_mults == 1u) {
+                best0 = cur0;
+                best1 = cur1;
+                best_s = s;
+            } else {
+                float4 c0f = s_cb[cur0] * s;
+                float4 c1f = s_cb[cur1] * s;
+                float4 d0 = float4(ax[0], ax[1], ax[2], ax[3]) - c0f;
+                float4 d1 = float4(ax[4], ax[5], ax[6], ax[7]) - c1f;
+                float err = group_sum(dot(d0, d0) + dot(d1, d1), p.group_shift);
+                if (err < best_err) {
+                    best_err = err;
+                    best0 = cur0;
+                    best1 = cur1;
+                    best_s = s;
+                }
+            }
         }
 
         device uchar* ch_out = dst_q + ulong(ch) * 96ul;
@@ -453,19 +512,9 @@ kernel void pack_absvq4d256_slab(
         ch_out[lane * 2u + 1u] = uchar(best1);
         ch_out[64u + lane] = uchar(sgn);
 
-        uchar4 c0b = *(device const uchar4*)(cb_u8 + best0 * 4u);
-        uchar4 c1b = *(device const uchar4*)(cb_u8 + best1 * 4u);
-        float4 c0f = float4(c0b) * 0.015625f;
-        float4 c1f = float4(c1b) * 0.015625f;
-        float num = fabs(x[0]) * c0f.x + fabs(x[1]) * c0f.y + fabs(x[2]) * c0f.z + fabs(x[3]) * c0f.w
-                  + fabs(x[4]) * c1f.x + fabs(x[5]) * c1f.y + fabs(x[6]) * c1f.z + fabs(x[7]) * c1f.w;
-        float den = dot(c0f, c0f) + dot(c1f, c1f);
-        float g_num = group_sum(num, p.group_shift);
-        float g_den = group_sum(den, p.group_shift);
-        float opt_s = (g_den > 1e-12f) ? (g_num / g_den) : rms;
         uint leader_mask = (p.group_shift == 8u) ? 31u : 15u;
         if ((lane & leader_mask) == 0u) {
-            dst_s[(c0 + lane * 8u) >> p.group_shift] = half(opt_s);
+            dst_s[(c0 + lane * 8u) >> p.group_shift] = half(best_s);
         }
     }
 }
@@ -478,15 +527,32 @@ kernel void pack_absvq8d256_slab(
     device half* out_s          [[buffer(4)]],
     constant PackParams& p      [[buffer(5)]],
     uint tgid                   [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
     uint sg                     [[simdgroup_index_in_threadgroup]],
     uint lane                   [[thread_index_in_simdgroup]]
 ) {
+    threadgroup float4 s_cb0[256];
+    threadgroup float4 s_cb1[256];
+    threadgroup float s_hn2[256];
+    for (uint i = tid; i < 256u; i += 128u) {
+        uchar4 c0b = *(device const uchar4*)(cb_u8 + i * 8u);
+        uchar4 c1b = *(device const uchar4*)(cb_u8 + i * 8u + 4u);
+        float4 c0f = float4(c0b) * 0.015625f;
+        float4 c1f = float4(c1b) * 0.015625f;
+        s_cb0[i] = c0f;
+        s_cb1[i] = c1f;
+        s_hn2[i] = 0.5f * (dot(c0f, c0f) + dot(c1f, c1f));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     uint row = tgid * 4u + sg;
     if (row >= p.n_rows) return;
     uint n_chunks = p.k >> 8u;
     uint row_codes = p.k >> 3u;
     uint row_scales = p.k >> p.group_shift;
     float group_n = float(1u << p.group_shift);
+    uint n_mults = (p.grid_mode == 9u) ? 9u : ((p.grid_mode == 5u) ? 5u : 1u);
+    uint n_cd = p.n_cd;
 
     device const uchar* q_row = mxfp4_q + ulong(row) * ulong(p.k >> 1u);
     device const uchar* s_row = mxfp4_s + ulong(row) * ulong(p.k >> 5u);
@@ -500,44 +566,60 @@ kernel void pack_absvq8d256_slab(
         fwht256_simd(x, lane);
 
         float sq = 0.0f;
-        for (uint j = 0u; j < 8u; ++j) sq = fma(x[j], x[j], sq);
-        float rms = sqrt(group_sum(sq, p.group_shift) / group_n);
-        float inv_s = (rms > 1e-8f) ? (1.0f / rms) : 0.0f;
-
         uint sgn = 0u;
-        float a[8];
+        float ax[8];
         for (uint j = 0u; j < 8u; ++j) {
             if (x[j] < 0.0f) sgn |= (1u << j);
-            a[j] = fabs(x[j]) * inv_s;
+            ax[j] = fabs(x[j]);
+            sq = fma(ax[j], ax[j], sq);
         }
+        float rms = max(sqrt(group_sum(sq, p.group_shift) / group_n), 1e-8f);
 
         uint best = 0u;
-        float bs = -1e30f;
-        for (uint i = 0u; i < 256u; ++i) {
-            uchar4 c0b = *(device const uchar4*)(cb_u8 + i * 8u);
-            uchar4 c1b = *(device const uchar4*)(cb_u8 + i * 8u + 4u);
-            float4 c0f = float4(c0b) * 0.015625f;
-            float4 c1f = float4(c1b) * 0.015625f;
-            float hn2 = 0.5f * (dot(c0f, c0f) + dot(c1f, c1f));
-            float sc = c0f.x * a[0] + c0f.y * a[1] + c0f.z * a[2] + c0f.w * a[3]
-                     + c1f.x * a[4] + c1f.y * a[5] + c1f.z * a[6] + c1f.w * a[7] - hn2;
-            if (sc > bs) { bs = sc; best = i; }
-        }
-        dst_q[ch * 32u + lane] = ushort((best & 0xffu) | (sgn << 8u));
+        float best_s = rms;
+        float best_err = 1e30f;
 
-        uchar4 c0b = *(device const uchar4*)(cb_u8 + best * 8u);
-        uchar4 c1b = *(device const uchar4*)(cb_u8 + best * 8u + 4u);
-        float4 c0f = float4(c0b) * 0.015625f;
-        float4 c1f = float4(c1b) * 0.015625f;
-        float num = fabs(x[0]) * c0f.x + fabs(x[1]) * c0f.y + fabs(x[2]) * c0f.z + fabs(x[3]) * c0f.w
-                  + fabs(x[4]) * c1f.x + fabs(x[5]) * c1f.y + fabs(x[6]) * c1f.z + fabs(x[7]) * c1f.w;
-        float den = dot(c0f, c0f) + dot(c1f, c1f);
-        float g_num = group_sum(num, p.group_shift);
-        float g_den = group_sum(den, p.group_shift);
-        float opt_s = (g_den > 1e-12f) ? (g_num / g_den) : rms;
+        for (uint mi = 0u; mi < n_mults; ++mi) {
+            float s = rms * grid_mult(p.grid_mode, mi);
+            uint cur = 0u;
+            for (uint cd = 0u; cd < n_cd; ++cd) {
+                float inv_s = (s > 1e-12f) ? (1.0f / s) : 0.0f;
+                float4 a0 = float4(ax[0], ax[1], ax[2], ax[3]) * inv_s;
+                float4 a1 = float4(ax[4], ax[5], ax[6], ax[7]) * inv_s;
+                float bs = -1e30f;
+                for (uint i = 0u; i < 256u; ++i) {
+                    float sc = dot(s_cb0[i], a0) + dot(s_cb1[i], a1) - s_hn2[i];
+                    if (sc > bs) { bs = sc; cur = i; }
+                }
+                float4 c0f = s_cb0[cur];
+                float4 c1f = s_cb1[cur];
+                float num = dot(float4(ax[0], ax[1], ax[2], ax[3]), c0f)
+                          + dot(float4(ax[4], ax[5], ax[6], ax[7]), c1f);
+                float den = dot(c0f, c0f) + dot(c1f, c1f);
+                float g_num = group_sum(num, p.group_shift);
+                float g_den = group_sum(den, p.group_shift);
+                float opt_s = (g_den > 1e-12f) ? (g_num / g_den) : rms;
+                s = float(half(opt_s));
+            }
+            if (n_mults == 1u) {
+                best = cur;
+                best_s = s;
+            } else {
+                float4 d0 = float4(ax[0], ax[1], ax[2], ax[3]) - s_cb0[cur] * s;
+                float4 d1 = float4(ax[4], ax[5], ax[6], ax[7]) - s_cb1[cur] * s;
+                float err = group_sum(dot(d0, d0) + dot(d1, d1), p.group_shift);
+                if (err < best_err) {
+                    best_err = err;
+                    best = cur;
+                    best_s = s;
+                }
+            }
+        }
+
+        dst_q[ch * 32u + lane] = ushort((best & 0xffu) | (sgn << 8u));
         uint leader_mask = (p.group_shift == 8u) ? 31u : 15u;
         if ((lane & leader_mask) == 0u) {
-            dst_s[(c0 + lane * 8u) >> p.group_shift] = half(opt_s);
+            dst_s[(c0 + lane * 8u) >> p.group_shift] = half(best_s);
         }
     }
 }
@@ -550,15 +632,32 @@ kernel void pack_absvq8d16_slab(
     device half* out_s          [[buffer(4)]],
     constant PackParams& p      [[buffer(5)]],
     uint tgid                   [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
     uint sg                     [[simdgroup_index_in_threadgroup]],
     uint lane                   [[thread_index_in_simdgroup]]
 ) {
+    threadgroup float4 s_cb0[16];
+    threadgroup float4 s_cb1[16];
+    threadgroup float s_hn2[16];
+    if (tid < 16u) {
+        uchar4 c0b = *(device const uchar4*)(cb_u8 + tid * 8u);
+        uchar4 c1b = *(device const uchar4*)(cb_u8 + tid * 8u + 4u);
+        float4 c0f = float4(c0b) * 0.015625f;
+        float4 c1f = float4(c1b) * 0.015625f;
+        s_cb0[tid] = c0f;
+        s_cb1[tid] = c1f;
+        s_hn2[tid] = 0.5f * (dot(c0f, c0f) + dot(c1f, c1f));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     uint row = tgid * 4u + sg;
     if (row >= p.n_rows) return;
     uint n_chunks = p.k >> 8u;
     uint row_bytes = n_chunks * 48u;
     uint row_scales = p.k >> p.group_shift;
     float group_n = float(1u << p.group_shift);
+    uint n_mults = (p.grid_mode == 9u) ? 9u : ((p.grid_mode == 5u) ? 5u : 1u);
+    uint n_cd = p.n_cd;
 
     device const uchar* q_row = mxfp4_q + ulong(row) * ulong(p.k >> 1u);
     device const uchar* s_row = mxfp4_s + ulong(row) * ulong(p.k >> 5u);
@@ -572,28 +671,54 @@ kernel void pack_absvq8d16_slab(
         fwht256_simd(x, lane);
 
         float sq = 0.0f;
-        for (uint j = 0u; j < 8u; ++j) sq = fma(x[j], x[j], sq);
-        float rms = sqrt(group_sum(sq, p.group_shift) / group_n);
-        float inv_s = (rms > 1e-8f) ? (1.0f / rms) : 0.0f;
-
         uint sgn = 0u;
-        float a[8];
+        float ax[8];
         for (uint j = 0u; j < 8u; ++j) {
             if (x[j] < 0.0f) sgn |= (1u << j);
-            a[j] = fabs(x[j]) * inv_s;
+            ax[j] = fabs(x[j]);
+            sq = fma(ax[j], ax[j], sq);
         }
+        float rms = max(sqrt(group_sum(sq, p.group_shift) / group_n), 1e-8f);
 
         uint best = 0u;
-        float bs = -1e30f;
-        for (uint i = 0u; i < 16u; ++i) {
-            uchar4 c0b = *(device const uchar4*)(cb_u8 + i * 8u);
-            uchar4 c1b = *(device const uchar4*)(cb_u8 + i * 8u + 4u);
-            float4 c0f = float4(c0b) * 0.015625f;
-            float4 c1f = float4(c1b) * 0.015625f;
-            float hn2 = 0.5f * (dot(c0f, c0f) + dot(c1f, c1f));
-            float sc = c0f.x * a[0] + c0f.y * a[1] + c0f.z * a[2] + c0f.w * a[3]
-                     + c1f.x * a[4] + c1f.y * a[5] + c1f.z * a[6] + c1f.w * a[7] - hn2;
-            if (sc > bs) { bs = sc; best = i; }
+        float best_s = rms;
+        float best_err = 1e30f;
+
+        for (uint mi = 0u; mi < n_mults; ++mi) {
+            float s = rms * grid_mult(p.grid_mode, mi);
+            uint cur = 0u;
+            for (uint cd = 0u; cd < n_cd; ++cd) {
+                float inv_s = (s > 1e-12f) ? (1.0f / s) : 0.0f;
+                float4 a0 = float4(ax[0], ax[1], ax[2], ax[3]) * inv_s;
+                float4 a1 = float4(ax[4], ax[5], ax[6], ax[7]) * inv_s;
+                float bs = -1e30f;
+                for (uint i = 0u; i < 16u; ++i) {
+                    float sc = dot(s_cb0[i], a0) + dot(s_cb1[i], a1) - s_hn2[i];
+                    if (sc > bs) { bs = sc; cur = i; }
+                }
+                float4 c0f = s_cb0[cur];
+                float4 c1f = s_cb1[cur];
+                float num = dot(float4(ax[0], ax[1], ax[2], ax[3]), c0f)
+                          + dot(float4(ax[4], ax[5], ax[6], ax[7]), c1f);
+                float den = dot(c0f, c0f) + dot(c1f, c1f);
+                float g_num = group_sum(num, p.group_shift);
+                float g_den = group_sum(den, p.group_shift);
+                float opt_s = (g_den > 1e-12f) ? (g_num / g_den) : rms;
+                s = float(half(opt_s));
+            }
+            if (n_mults == 1u) {
+                best = cur;
+                best_s = s;
+            } else {
+                float4 d0 = float4(ax[0], ax[1], ax[2], ax[3]) - s_cb0[cur] * s;
+                float4 d1 = float4(ax[4], ax[5], ax[6], ax[7]) - s_cb1[cur] * s;
+                float err = group_sum(dot(d0, d0) + dot(d1, d1), p.group_shift);
+                if (err < best_err) {
+                    best_err = err;
+                    best = cur;
+                    best_s = s;
+                }
+            }
         }
 
         uint pair_idx = simd_shuffle_xor(best, 1u);
@@ -603,19 +728,9 @@ kernel void pack_absvq8d16_slab(
         }
         ch_out[16u + lane] = uchar(sgn);
 
-        uchar4 c0b = *(device const uchar4*)(cb_u8 + best * 8u);
-        uchar4 c1b = *(device const uchar4*)(cb_u8 + best * 8u + 4u);
-        float4 c0f = float4(c0b) * 0.015625f;
-        float4 c1f = float4(c1b) * 0.015625f;
-        float num = fabs(x[0]) * c0f.x + fabs(x[1]) * c0f.y + fabs(x[2]) * c0f.z + fabs(x[3]) * c0f.w
-                  + fabs(x[4]) * c1f.x + fabs(x[5]) * c1f.y + fabs(x[6]) * c1f.z + fabs(x[7]) * c1f.w;
-        float den = dot(c0f, c0f) + dot(c1f, c1f);
-        float g_num = group_sum(num, p.group_shift);
-        float g_den = group_sum(den, p.group_shift);
-        float opt_s = (g_den > 1e-12f) ? (g_num / g_den) : rms;
         uint leader_mask = (p.group_shift == 8u) ? 31u : 15u;
         if ((lane & leader_mask) == 0u) {
-            dst_s[(c0 + lane * 8u) >> p.group_shift] = half(opt_s);
+            dst_s[(c0 + lane * 8u) >> p.group_shift] = half(best_s);
         }
     }
 }
@@ -627,9 +742,11 @@ kernel void pack_absvq8d16_slab(
         n_rows: u32,
         k: u32,
         group_shift: u32,
+        grid_mode: u32,
+        n_cd: u32,
     }
 
-    pub(super) struct MetalPacker {
+    pub(crate) struct MetalPacker {
         dev: MetalDevice,
         _lib: MetalLibrary,
         p_4d256: MetalPipeline,
@@ -638,10 +755,12 @@ kernel void pack_absvq8d16_slab(
         cb_4d256: crate::metal::device::MetalBuffer,
         cb_8d256: crate::metal::device::MetalBuffer,
         cb_8d16: crate::metal::device::MetalBuffer,
+        grid_mode: u32,
+        n_cd: u32,
     }
 
     impl MetalPacker {
-        pub(super) fn new() -> Result<Self> {
+        pub(crate) fn new() -> Result<Self> {
             let dev = MetalDevice::system_default()?;
             let lib = dev.compile_source(PACK_MSL)?;
             let p_4d256 = dev.create_pipeline(&lib, "pack_absvq4d256_slab")?;
@@ -650,6 +769,14 @@ kernel void pack_absvq8d16_slab(
             let cb_4d256 = dev.buffer_from_bytes(ABSVQ_4D256_CB)?;
             let cb_8d256 = dev.buffer_from_bytes(ABSVQ_256_CB)?;
             let cb_8d16 = dev.buffer_from_bytes(ABSVQ_8D16_CB)?;
+            let grid_mode = std::env::var("SIPHON_PACK_GRID")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(9);
+            let n_cd = std::env::var("SIPHON_PACK_CD")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(if grid_mode >= 5 { 2 } else { 1 });
             Ok(Self {
                 dev,
                 _lib: lib,
@@ -659,11 +786,13 @@ kernel void pack_absvq8d16_slab(
                 cb_4d256,
                 cb_8d256,
                 cb_8d16,
+                grid_mode,
+                n_cd,
             })
         }
 
         #[expect(clippy::cast_possible_truncation, reason = "dimensions fit in u32")]
-        pub(super) fn encode_slab(
+        pub(crate) fn encode_slab(
             &self,
             mxfp4_q: &[u8],
             mxfp4_s: &[u8],
@@ -695,6 +824,8 @@ kernel void pack_absvq8d16_slab(
                 n_rows: n_rows as u32,
                 k: k as u32,
                 group_shift,
+                grid_mode: self.grid_mode,
+                n_cd: self.n_cd,
             };
             let mut cmd = self.dev.begin_cmd()?;
             cmd.dispatch(

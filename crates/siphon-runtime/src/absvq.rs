@@ -27,6 +27,9 @@ pub const ABSVQ_256_CB: &[u8; 256 * 8] = include_bytes!("../assets/absvq8d_u8_k2
 /// Trained strictly on synthetic `|N(0, 1)|^8` Gaussian noise (zero model data / zero domain bias).
 pub const ABSVQ_4096_CB: &[u8; 4096 * 8] = include_bytes!("../assets/absvq8d_u8_k4096.bin");
 
+/// 9-point multi-start scale grid for AbsVQ coordinate-descent encoding (`GRID=9, CD=2`).
+pub const ABSVQ_SCALE_GRID9: [f32; 9] = [0.82, 0.88, 0.93, 0.97, 1.00, 1.03, 1.07, 1.13, 1.20];
+
 /// DSA KV cache storage precision for Mistral 5 (`NemoChonk`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -447,7 +450,32 @@ pub fn dequant_mxfp4_row(q_row: &[u8], s_row: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Encodes an FP32 row (`k % 256 == 0`) into `AbsVQ-8D-256` (`u16` codes `[k/8]` + `f16` scales `[k >> group_shift]`).
+/// Splits a rotated group slice (`<= 256` elements) into packed 8-bit signs, absolute values, and RMS.
+fn split_signs_abs_rms(sl: &[f32]) -> ([u8; 32], [f32; 256], f32) {
+    let n_v8 = sl.len() / 8;
+    let mut sgns = [0u8; 32];
+    let mut abs_g = [0.0f32; 256];
+    let mut sum_sq = 0.0f32;
+    for (v8, sgn_slot) in sgns.iter_mut().enumerate().take(n_v8) {
+        let mut sgn = 0u8;
+        for j in 0..8 {
+            let v = sl[v8 * 8 + j];
+            if v < 0.0 {
+                sgn |= 1u8 << j;
+            }
+            let av = v.abs();
+            abs_g[v8 * 8 + j] = av;
+            sum_sq += av * av;
+        }
+        *sgn_slot = sgn;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "group_size <= 256")]
+    let rms = (sum_sq / sl.len() as f32).sqrt().max(1e-8);
+    (sgns, abs_g, rms)
+}
+
+/// Encodes an FP32 row (`k % 256 == 0`) into `AbsVQ-8D-256` (`u16` codes `[k/8]` + `f16` scales `[k >> group_shift]`)
+/// using 9-point multi-start scale-grid coordinate descent (`GRID=9, CD=2`).
 pub fn encode_row_absvq256(
     row: &[f32],
     cb: &AbsVqCodebook,
@@ -460,6 +488,7 @@ pub fn encode_row_absvq256(
     assert_eq!(k % 256, 0);
     let group_size = 1usize << group_shift;
     assert!(group_size == 64 || group_size == 128 || group_size == 256);
+    let n_v8 = group_size / 8;
 
     for ch in 0..(k / 256) {
         let mut buf = [0.0f32; 256];
@@ -468,25 +497,61 @@ pub fn encode_row_absvq256(
 
         for g in 0..(256 / group_size) {
             let g_start = g * group_size;
-            let mut ss = 0.0f32;
-            for &x in &buf[g_start..g_start + group_size] {
-                ss += x * x;
-            }
-            #[expect(clippy::cast_precision_loss, reason = "group_size <= 256")]
-            let rms = (ss / group_size as f32).sqrt();
-            let sc_h = f16::from_f32(rms);
-            let sc = sc_h.to_f32();
-            scales_out[(ch * 256 + g_start) >> group_shift] = sc_h;
-            let inv_sc = if sc > 1e-12 { sc.recip() } else { 0.0 };
+            let (sgns, abs_g, rms) = split_signs_abs_rms(&buf[g_start..g_start + group_size]);
 
-            for v8 in 0..(group_size / 8) {
-                let off = g_start + v8 * 8;
-                let mut u = [0.0f32; 8];
-                for j in 0..8 {
-                    u[j] = buf[off + j] * inv_sc;
+            let mut best_idxs = [0u16; 32];
+            let mut cur_idxs = [0u16; 32];
+            let mut best_s = f16::from_f32(rms);
+            let mut best_err = f64::INFINITY;
+
+            for &mult in &ABSVQ_SCALE_GRID9 {
+                let mut s = rms * mult;
+                for _cd in 0..2 {
+                    let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
+                    let mut num = 0.0f64;
+                    let mut den = 0.0f64;
+                    for (v8, idx_slot) in cur_idxs.iter_mut().enumerate().take(n_v8) {
+                        let off = v8 * 8;
+                        let mut u = [0.0f32; 8];
+                        for j in 0..8 {
+                            u[j] = abs_g[off + j] * inv_s;
+                        }
+                        let (idx, _) = cb.encode_vec8(&u);
+                        *idx_slot = idx;
+                        let c = cb.vecs[usize::from(idx)];
+                        for j in 0..8 {
+                            num += f64::from(abs_g[off + j]) * f64::from(c[j]);
+                            den += f64::from(c[j]) * f64::from(c[j]);
+                        }
+                    }
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "optimal group scale fits f32/f16"
+                    )]
+                    let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+                    s = f16::from_f32(opt_s).to_f32();
                 }
-                let (idx, sgn) = cb.encode_vec8(&u);
-                codes_out[(ch * 256 + off) / 8] = (idx & 0xFF) | (u16::from(sgn) << 8);
+                let mut err = 0.0f64;
+                for (v8, &idx) in cur_idxs.iter().enumerate().take(n_v8) {
+                    let off = v8 * 8;
+                    let c = cb.vecs[usize::from(idx)];
+                    for j in 0..8 {
+                        let d = f64::from(abs_g[off + j]) - f64::from(c[j] * s);
+                        err += d * d;
+                    }
+                }
+                if err < best_err {
+                    best_err = err;
+                    best_s = f16::from_f32(s);
+                    best_idxs[..n_v8].copy_from_slice(&cur_idxs[..n_v8]);
+                }
+            }
+
+            scales_out[(ch * 256 + g_start) >> group_shift] = best_s;
+            for v8 in 0..n_v8 {
+                let off = g_start + v8 * 8;
+                codes_out[(ch * 256 + off) / 8] =
+                    (best_idxs[v8] & 0xFF) | (u16::from(sgns[v8]) << 8);
             }
         }
     }
@@ -829,7 +894,7 @@ impl AbsVq4dCodebook {
 }
 
 /// Encodes one FP32 weight row into `AbsVQ-4D-256` (`96 bytes / 256w`: `64B` u8 indices + `32B` signs)
-/// with closed-form optimal `f16` scale refinement (`s* = (x . c) / (c . c)`).
+/// using 9-point multi-start scale-grid coordinate descent (`GRID=9, CD=2`).
 pub fn encode_row_absvq4d256(
     row: &[f32],
     cb: &AbsVq4dCodebook,
@@ -839,6 +904,7 @@ pub fn encode_row_absvq4d256(
 ) {
     let k = row.len();
     let group_size = 1usize << group_shift;
+    let n_v8 = group_size / 8;
     let mut rot = vec![0.0f32; k];
     for ch in 0..(k / 256) {
         let mut blk = [0.0f32; 256];
@@ -848,62 +914,81 @@ pub fn encode_row_absvq4d256(
     }
 
     for (g_idx, g0) in (0..k).step_by(group_size).enumerate() {
-        let sl = &rot[g0..g0 + group_size];
-        let mut sum_sq = 0.0f32;
-        for &v in sl {
-            sum_sq += v * v;
-        }
-        #[expect(clippy::cast_precision_loss, reason = "group_size <= 256")]
-        let rms = (sum_sq / group_size as f32).sqrt().max(1e-8);
-        let inv_s = rms.recip();
+        let (sgns, abs_g, rms) = split_signs_abs_rms(&rot[g0..g0 + group_size]);
 
-        let mut num = 0.0f64;
-        let mut den = 0.0f64;
-        for s_off in (0..group_size).step_by(8) {
-            let abs_pos = g0 + s_off;
+        let mut best_idx0 = [0u8; 32];
+        let mut best_idx1 = [0u8; 32];
+        let mut cur_idx0 = [0u8; 32];
+        let mut cur_idx1 = [0u8; 32];
+        let mut best_s = f16::from_f32(rms);
+        let mut best_err = f64::INFINITY;
+
+        for &mult in &ABSVQ_SCALE_GRID9 {
+            let mut s = rms * mult;
+            for _cd in 0..2 {
+                let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
+                let mut num = 0.0f64;
+                let mut den = 0.0f64;
+                for v8 in 0..n_v8 {
+                    let off = v8 * 8;
+                    let mut a0 = [0.0f32; 4];
+                    let mut a1 = [0.0f32; 4];
+                    for j in 0..4 {
+                        a0[j] = abs_g[off + j] * inv_s;
+                        a1[j] = abs_g[off + 4 + j] * inv_s;
+                    }
+                    let idx0 = cb.nearest(&a0);
+                    let idx1 = cb.nearest(&a1);
+                    #[expect(clippy::cast_possible_truncation, reason = "codebook size is 256")]
+                    {
+                        cur_idx0[v8] = idx0 as u8;
+                        cur_idx1[v8] = idx1 as u8;
+                    }
+                    let c0 = cb.centroids[idx0];
+                    let c1 = cb.centroids[idx1];
+                    for j in 0..4 {
+                        num += f64::from(abs_g[off + j]) * f64::from(c0[j]);
+                        den += f64::from(c0[j]) * f64::from(c0[j]);
+                        num += f64::from(abs_g[off + 4 + j]) * f64::from(c1[j]);
+                        den += f64::from(c1[j]) * f64::from(c1[j]);
+                    }
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "optimal group scale fits f32/f16"
+                )]
+                let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+                s = f16::from_f32(opt_s).to_f32();
+            }
+            let mut err = 0.0f64;
+            for v8 in 0..n_v8 {
+                let off = v8 * 8;
+                let c0 = cb.centroids[usize::from(cur_idx0[v8])];
+                let c1 = cb.centroids[usize::from(cur_idx1[v8])];
+                for j in 0..4 {
+                    let d0 = f64::from(abs_g[off + j]) - f64::from(c0[j] * s);
+                    let d1 = f64::from(abs_g[off + 4 + j]) - f64::from(c1[j] * s);
+                    err += d0 * d0 + d1 * d1;
+                }
+            }
+            if err < best_err {
+                best_err = err;
+                best_s = f16::from_f32(s);
+                best_idx0[..n_v8].copy_from_slice(&cur_idx0[..n_v8]);
+                best_idx1[..n_v8].copy_from_slice(&cur_idx1[..n_v8]);
+            }
+        }
+
+        for v8 in 0..n_v8 {
+            let abs_pos = g0 + v8 * 8;
             let ch = abs_pos / 256;
             let lane = (abs_pos % 256) / 8;
             let ch_out = &mut out_bytes[ch * 96..(ch + 1) * 96];
-
-            let mut a0 = [0.0f32; 4];
-            let mut a1 = [0.0f32; 4];
-            let mut sgn = 0u8;
-            for j in 0..4 {
-                let v0 = sl[s_off + j];
-                if v0 < 0.0 {
-                    sgn |= 1u8 << j;
-                }
-                a0[j] = v0.abs() * inv_s;
-                let v1 = sl[s_off + 4 + j];
-                if v1 < 0.0 {
-                    sgn |= 1u8 << (j + 4);
-                }
-                a1[j] = v1.abs() * inv_s;
-            }
-            let idx0 = cb.nearest(&a0);
-            let idx1 = cb.nearest(&a1);
-            #[expect(clippy::cast_possible_truncation, reason = "codebook size is 256")]
-            {
-                ch_out[lane * 2] = idx0 as u8;
-                ch_out[lane * 2 + 1] = idx1 as u8;
-            }
-            ch_out[64 + lane] = sgn;
-
-            let c0 = cb.centroids[idx0];
-            let c1 = cb.centroids[idx1];
-            for j in 0..4 {
-                num += f64::from(sl[s_off + j].abs()) * f64::from(c0[j]);
-                den += f64::from(c0[j]) * f64::from(c0[j]);
-                num += f64::from(sl[s_off + 4 + j].abs()) * f64::from(c1[j]);
-                den += f64::from(c1[j]) * f64::from(c1[j]);
-            }
+            ch_out[lane * 2] = best_idx0[v8];
+            ch_out[lane * 2 + 1] = best_idx1[v8];
+            ch_out[64 + lane] = sgns[v8];
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "optimal group scale fits f32/f16"
-        )]
-        let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
-        out_scales[g_idx] = f16::from_f32(opt_s);
+        out_scales[g_idx] = best_s;
     }
 }
 
@@ -949,7 +1034,7 @@ pub fn dequant_row_absvq4d256(
 }
 
 /// Encodes one FP32 weight row into `AbsVQ-8D-16` (`48 bytes / 256w`: `16B` nibbles + `32B` signs)
-/// with closed-form optimal `f16` scale refinement.
+/// using 9-point multi-start scale-grid coordinate descent (`GRID=9, CD=2`).
 pub fn encode_row_absvq8d16(
     row: &[f32],
     cb: &AbsVqCodebook,
@@ -959,6 +1044,7 @@ pub fn encode_row_absvq8d16(
 ) {
     let k = row.len();
     let group_size = 1usize << group_shift;
+    let n_v8 = group_size / 8;
     let mut rot = vec![0.0f32; k];
     for ch in 0..(k / 256) {
         let mut blk = [0.0f32; 256];
@@ -969,49 +1055,74 @@ pub fn encode_row_absvq8d16(
     out_bytes.fill(0);
 
     for (g_idx, g0) in (0..k).step_by(group_size).enumerate() {
-        let sl = &rot[g0..g0 + group_size];
-        let mut sum_sq = 0.0f32;
-        for &v in sl {
-            sum_sq += v * v;
-        }
-        #[expect(clippy::cast_precision_loss, reason = "group_size <= 256")]
-        let rms = (sum_sq / group_size as f32).sqrt().max(1e-8);
-        let inv_s = rms.recip();
+        let (sgns, abs_g, rms) = split_signs_abs_rms(&rot[g0..g0 + group_size]);
 
-        let mut num = 0.0f64;
-        let mut den = 0.0f64;
-        for s_off in (0..group_size).step_by(8) {
-            let abs_pos = g0 + s_off;
+        let mut best_idxs = [0u8; 32];
+        let mut cur_idxs = [0u8; 32];
+        let mut best_s = f16::from_f32(rms);
+        let mut best_err = f64::INFINITY;
+
+        for &mult in &ABSVQ_SCALE_GRID9 {
+            let mut s = rms * mult;
+            for _cd in 0..2 {
+                let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
+                let mut num = 0.0f64;
+                let mut den = 0.0f64;
+                for (v8, idx_slot) in cur_idxs.iter_mut().enumerate().take(n_v8) {
+                    let off = v8 * 8;
+                    let mut u = [0.0f32; 8];
+                    for j in 0..8 {
+                        u[j] = abs_g[off + j] * inv_s;
+                    }
+                    let (idx_u16, _) = cb.encode_vec8(&u);
+                    let idx = usize::from(idx_u16 & 0x0f);
+                    #[expect(clippy::cast_possible_truncation, reason = "idx <= 15")]
+                    {
+                        *idx_slot = idx as u8;
+                    }
+                    let c = cb.vecs[idx];
+                    for j in 0..8 {
+                        num += f64::from(abs_g[off + j]) * f64::from(c[j]);
+                        den += f64::from(c[j]) * f64::from(c[j]);
+                    }
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "optimal group scale fits f32/f16"
+                )]
+                let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+                s = f16::from_f32(opt_s).to_f32();
+            }
+            let mut err = 0.0f64;
+            for (v8, &idx) in cur_idxs.iter().enumerate().take(n_v8) {
+                let off = v8 * 8;
+                let c = cb.vecs[usize::from(idx)];
+                for j in 0..8 {
+                    let d = f64::from(abs_g[off + j]) - f64::from(c[j] * s);
+                    err += d * d;
+                }
+            }
+            if err < best_err {
+                best_err = err;
+                best_s = f16::from_f32(s);
+                best_idxs[..n_v8].copy_from_slice(&cur_idxs[..n_v8]);
+            }
+        }
+
+        for v8 in 0..n_v8 {
+            let abs_pos = g0 + v8 * 8;
             let ch = abs_pos / 256;
             let lane = (abs_pos % 256) / 8;
             let ch_out = &mut out_bytes[ch * 48..(ch + 1) * 48];
-
-            let mut u = [0.0f32; 8];
-            for j in 0..8 {
-                u[j] = sl[s_off + j] * inv_s;
-            }
-            let (idx_u16, sgn) = cb.encode_vec8(&u);
-            let idx = usize::from(idx_u16 & 0x0f);
-            #[expect(clippy::cast_possible_truncation, reason = "idx <= 15")]
+            let idx = best_idxs[v8];
             if (lane & 1) == 0 {
-                ch_out[lane >> 1] |= idx as u8;
+                ch_out[lane >> 1] |= idx;
             } else {
-                ch_out[lane >> 1] |= (idx as u8) << 4;
+                ch_out[lane >> 1] |= idx << 4;
             }
-            ch_out[16 + lane] = sgn;
-
-            let c = cb.vecs[idx];
-            for j in 0..8 {
-                num += f64::from(sl[s_off + j].abs()) * f64::from(c[j]);
-                den += f64::from(c[j]) * f64::from(c[j]);
-            }
+            ch_out[16 + lane] = sgns[v8];
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "optimal group scale fits f32/f16"
-        )]
-        let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
-        out_scales[g_idx] = f16::from_f32(opt_s);
+        out_scales[g_idx] = best_s;
     }
 }
 

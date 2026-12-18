@@ -19,6 +19,7 @@ use crate::absvq::{
     Mistral5KvPrecision, Mistral5MoePrecision, MoeMatrixFormat, SiphonQuantManifest,
     quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab,
 };
+use crate::mistral5_pack::metal_enc::MetalPacker;
 
 use super::device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
 
@@ -225,6 +226,13 @@ struct MoeMxfp4W2Params {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct Fwht256Params {
+    rows: u32,
+    k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct MoeAbsVqW1Params {
     num_tokens: u32,
     topk: u32,
@@ -324,14 +332,15 @@ struct Mistral5Pipelines {
     moe_mxfp4_w2_combine: MetalPipeline,
     moe_nvfp4_w1_act: MetalPipeline,
     moe_nvfp4_w2_combine: MetalPipeline,
-    moe_absvq4d256_w1_act: MetalPipeline,
     moe_absvq4d256_w2_combine: MetalPipeline,
-    moe_absvq256_w1_act: MetalPipeline,
-    moe_absvq256_w2_combine: MetalPipeline,
     moe_absvq8d16_w1_act: MetalPipeline,
-    moe_absvq8d16_w2_combine: MetalPipeline,
     moe_absvq4096_w1_act: MetalPipeline,
     moe_absvq4096_w2_combine: MetalPipeline,
+    fwht256_bf16_to_f32: MetalPipeline,
+    moe_absvq4d256_w1_act_rot: MetalPipeline,
+    moe_absvq8d16_w2_combine_rot: MetalPipeline,
+    moe_absvq256_w1_act_rot: MetalPipeline,
+    moe_absvq256_w2_combine_rot: MetalPipeline,
     copy_f32: MetalPipeline,
     mtp_embed_concat_norm: MetalPipeline,
     add_rmsnorm_bf16: MetalPipeline,
@@ -371,15 +380,19 @@ impl Mistral5Pipelines {
             moe_mxfp4_w2_combine: dev.create_pipeline(&lib, "ml5_moe_mxfp4_w2_combine")?,
             moe_nvfp4_w1_act: dev.create_pipeline(&lib, "ml5_moe_nvfp4_w1_act")?,
             moe_nvfp4_w2_combine: dev.create_pipeline(&lib, "ml5_moe_nvfp4_w2_combine")?,
-            moe_absvq4d256_w1_act: dev.create_pipeline(&lib, "ml5_moe_absvq4d256_w1_act")?,
             moe_absvq4d256_w2_combine: dev
                 .create_pipeline(&lib, "ml5_moe_absvq4d256_w2_combine")?,
-            moe_absvq256_w1_act: dev.create_pipeline(&lib, "ml5_moe_absvq256_w1_act")?,
-            moe_absvq256_w2_combine: dev.create_pipeline(&lib, "ml5_moe_absvq256_w2_combine")?,
             moe_absvq8d16_w1_act: dev.create_pipeline(&lib, "ml5_moe_absvq8d16_w1_act")?,
-            moe_absvq8d16_w2_combine: dev.create_pipeline(&lib, "ml5_moe_absvq8d16_w2_combine")?,
             moe_absvq4096_w1_act: dev.create_pipeline(&lib, "ml5_moe_absvq4096_w1_act")?,
             moe_absvq4096_w2_combine: dev.create_pipeline(&lib, "ml5_moe_absvq4096_w2_combine")?,
+            fwht256_bf16_to_f32: dev.create_pipeline(&lib, "ml5_fwht256_bf16_to_f32")?,
+            moe_absvq4d256_w1_act_rot: dev
+                .create_pipeline(&lib, "ml5_moe_absvq4d256_w1_act_rot")?,
+            moe_absvq8d16_w2_combine_rot: dev
+                .create_pipeline(&lib, "ml5_moe_absvq8d16_w2_combine_rot")?,
+            moe_absvq256_w1_act_rot: dev.create_pipeline(&lib, "ml5_moe_absvq256_w1_act_rot")?,
+            moe_absvq256_w2_combine_rot: dev
+                .create_pipeline(&lib, "ml5_moe_absvq256_w2_combine_rot")?,
             copy_f32: dev.create_pipeline(&lib, "ml5_copy_f32")?,
             mtp_embed_concat_norm: dev.create_pipeline(&lib, "ml5_mtp_embed_concat_norm")?,
             add_rmsnorm_bf16: dev.create_pipeline(&lib, "ml5_add_rmsnorm_bf16")?,
@@ -603,6 +616,16 @@ impl Mistral5MetalWeights {
         let track_wm = |wm: WeightMatrix| -> WeightMatrix {
             total_bytes.set(total_bytes.get() + wm.byte_len());
             wm
+        };
+
+        let gpu_packer = if quant_manifest.is_none()
+            && !matches!(
+                moe_precision,
+                Mistral5MoePrecision::Mxfp4 | Mistral5MoePrecision::Nvfp4
+            ) {
+            MetalPacker::new().ok()
+        } else {
+            None
         };
 
         let embed_tokens = track(load_bf16_buf(dev, &ckpt, &by_canon, "embed_tokens.weight")?);
@@ -925,6 +948,7 @@ impl Mistral5MetalWeights {
                         moe_precision,
                         quant_manifest.as_ref().and_then(|m| m.block_spec(Some(b))),
                         quant_manifest.as_ref().map(|m| m.moe_group_shift),
+                        gpu_packer.as_ref(),
                     )?;
                     let w1_q = track(loaded.w1_q);
                     let w1_s = track(loaded.w1_s);
@@ -981,6 +1005,7 @@ impl Mistral5MetalWeights {
                 moe_precision,
                 quant_manifest.as_ref().and_then(|m| m.block_spec(None)),
                 quant_manifest.as_ref().map(|m| m.moe_group_shift),
+                gpu_packer.as_ref(),
             )?;
             total_bytes.set(total_bytes.get() + mtp_bytes);
             Some(Box::new(mtp_w))
@@ -1038,6 +1063,7 @@ fn load_mtp_weights(
     moe_precision: Mistral5MoePrecision,
     manifest_spec: Option<&BlockMoeQuantSpec>,
     manifest_group_shift: Option<u32>,
+    gpu_packer: Option<&MetalPacker>,
 ) -> Result<(Mistral5MtpWeights, usize)> {
     let bytes = std::cell::Cell::new(0usize);
     let track = |buf: MetalBuffer| -> MetalBuffer {
@@ -1233,6 +1259,7 @@ fn load_mtp_weights(
             moe_precision,
             manifest_spec,
             manifest_group_shift,
+            gpu_packer,
         )?;
         let w1_q = track(loaded.w1_q);
         let w1_s = track(loaded.w1_s);
@@ -1694,7 +1721,7 @@ struct LoadedExpertSlabs {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "forwards optional pre-packed manifest spec alongside block index"
+    reason = "forwards optional pre-packed manifest spec alongside block index and Metal GPU encoder"
 )]
 fn load_stacked_experts(
     dev: &MetalDevice,
@@ -1705,6 +1732,7 @@ fn load_stacked_experts(
     moe_precision: Mistral5MoePrecision,
     manifest_spec: Option<&BlockMoeQuantSpec>,
     manifest_group_shift: Option<u32>,
+    gpu_packer: Option<&MetalPacker>,
 ) -> Result<LoadedExpertSlabs> {
     let prefix = format!("blocks.{block_idx}.mlp.experts");
     load_stacked_experts_prefixed(
@@ -1717,6 +1745,7 @@ fn load_stacked_experts(
         moe_precision,
         manifest_spec,
         manifest_group_shift,
+        gpu_packer,
     )
 }
 
@@ -1749,6 +1778,7 @@ fn load_stacked_experts_prefixed(
     moe_precision: Mistral5MoePrecision,
     manifest_spec: Option<&BlockMoeQuantSpec>,
     manifest_group_shift: Option<u32>,
+    gpu_packer: Option<&MetalPacker>,
 ) -> Result<LoadedExpertSlabs> {
     let (w1_fmt, w2_fmt, group_shift, mut w1_gs, mut w2_gs) = if let Some(spec) = manifest_spec {
         (
@@ -1929,22 +1959,44 @@ fn load_stacked_experts_prefixed(
         h_w2_s[e * w2_s_row..(e + 1) * w2_s_row].copy_from_slice(ckpt.bytes(e_w2s));
     }
 
-    let (q1, s1, gs1) = quantize_mxfp4_slab(
-        &h_w1_q,
-        &h_w1_s,
-        n_exp * mc.expert_hidden_dim,
-        mc.expert_latent_dim,
-        w1_fmt,
-        group_shift,
-    );
-    let (q2, s2, gs2) = quantize_mxfp4_slab(
-        &h_w2_q,
-        &h_w2_s,
-        n_exp * mc.expert_latent_dim,
-        mc.expert_hidden_dim,
-        w2_fmt,
-        group_shift,
-    );
+    let (q1, s1, gs1) = if let Some(gp) = gpu_packer {
+        gp.encode_slab(
+            &h_w1_q,
+            &h_w1_s,
+            n_exp * mc.expert_hidden_dim,
+            mc.expert_latent_dim,
+            w1_fmt,
+            group_shift,
+        )?
+    } else {
+        quantize_mxfp4_slab(
+            &h_w1_q,
+            &h_w1_s,
+            n_exp * mc.expert_hidden_dim,
+            mc.expert_latent_dim,
+            w1_fmt,
+            group_shift,
+        )
+    };
+    let (q2, s2, gs2) = if let Some(gp) = gpu_packer {
+        gp.encode_slab(
+            &h_w2_q,
+            &h_w2_s,
+            n_exp * mc.expert_latent_dim,
+            mc.expert_hidden_dim,
+            w2_fmt,
+            group_shift,
+        )?
+    } else {
+        quantize_mxfp4_slab(
+            &h_w2_q,
+            &h_w2_s,
+            n_exp * mc.expert_latent_dim,
+            mc.expert_hidden_dim,
+            w2_fmt,
+            group_shift,
+        )
+    };
     Ok(LoadedExpertSlabs {
         w1_fmt,
         w2_fmt,
@@ -2083,6 +2135,7 @@ struct ScratchBuffers {
     moe_topk_ids: MetalBuffer,
     moe_topk_weights: MetalBuffer,
     moe_latent_in: MetalBuffer,
+    moe_rot_buf: MetalBuffer,
     moe_expert_hidden: MetalBuffer,
     moe_latent_out: MetalBuffer,
     moe_routed_out: MetalBuffer,
@@ -2291,6 +2344,8 @@ impl Mistral5MetalModel {
             moe_topk_ids: dev.alloc_buffer(max_chunk * moe_topk * 4)?,
             moe_topk_weights: dev.alloc_buffer(max_chunk * moe_topk * 4)?,
             moe_latent_in: dev.alloc_buffer(max_chunk * moe_latent * 2)?,
+            moe_rot_buf: dev
+                .alloc_buffer(max_chunk * (moe_topk * moe_hidden).max(moe_latent) * 4)?,
             moe_expert_hidden: dev.alloc_buffer(max_chunk * moe_topk * moe_hidden * 2)?,
             moe_latent_out: dev.alloc_buffer(max_chunk * moe_latent * 2)?,
             moe_routed_out: dev.alloc_buffer(max_chunk * dim * 2)?,
@@ -4618,16 +4673,52 @@ fn dispatch_moe_experts(
                 Some(&w1_p),
             );
         }
-        MoeMatrixFormat::AbsVq4d256
-        | MoeMatrixFormat::AbsVq8d256
-        | MoeMatrixFormat::AbsVq8d16
-        | MoeMatrixFormat::AbsVq4096 => {
+        MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::AbsVq8d256 => {
+            let rot_p = Fwht256Params {
+                rows: m,
+                k: latent_dim,
+            };
+            cmd.dispatch(
+                &pipes.fwht256_bf16_to_f32,
+                (latent_dim / 256, m, 1),
+                (32, 1, 1),
+                &[(&scratch.moe_latent_in, 0), (&scratch.moe_rot_buf, 0)],
+                Some(&rot_p),
+            );
             let (p_w1, cb) = match moe.w1_fmt {
-                MoeMatrixFormat::AbsVq4d256 => (&pipes.moe_absvq4d256_w1_act, &cbs.k4d_256),
-                MoeMatrixFormat::AbsVq8d256 => (&pipes.moe_absvq256_w1_act, &cbs.k8d_256),
+                MoeMatrixFormat::AbsVq4d256 => (&pipes.moe_absvq4d256_w1_act_rot, &cbs.k4d_256),
+                MoeMatrixFormat::AbsVq8d256 => (&pipes.moe_absvq256_w1_act_rot, &cbs.k8d_256),
+                _ => unreachable!(),
+            };
+            let w1_p = MoeAbsVqW1Params {
+                num_tokens: m,
+                topk,
+                latent_dim,
+                hidden_dim: expert_hidden,
+                group_shift: moe.group_shift,
+                clamp_scale,
+                inv_clamp_scale,
+            };
+            cmd.dispatch(
+                p_w1,
+                (expert_hidden.div_ceil(4), topk, m),
+                (128, 1, 1),
+                &[
+                    (&scratch.moe_rot_buf, 0),
+                    (&scratch.moe_topk_ids, 0),
+                    (&moe.w1_q, 0),
+                    (&moe.w1_s, 0),
+                    (cb, 0),
+                    (&scratch.moe_expert_hidden, 0),
+                ],
+                Some(&w1_p),
+            );
+        }
+        MoeMatrixFormat::AbsVq8d16 | MoeMatrixFormat::AbsVq4096 => {
+            let (p_w1, cb) = match moe.w1_fmt {
                 MoeMatrixFormat::AbsVq8d16 => (&pipes.moe_absvq8d16_w1_act, &cbs.k8d_16),
                 MoeMatrixFormat::AbsVq4096 => (&pipes.moe_absvq4096_w1_act, &cbs.k8d_4096),
-                MoeMatrixFormat::Mxfp4 | MoeMatrixFormat::Nvfp4 => unreachable!(),
+                _ => unreachable!(),
             };
             let w1_p = MoeAbsVqW1Params {
                 num_tokens: m,
@@ -4702,16 +4793,51 @@ fn dispatch_moe_experts(
                 Some(&w2_p),
             );
         }
-        MoeMatrixFormat::AbsVq4d256
-        | MoeMatrixFormat::AbsVq8d256
-        | MoeMatrixFormat::AbsVq8d16
-        | MoeMatrixFormat::AbsVq4096 => {
+        MoeMatrixFormat::AbsVq8d16 | MoeMatrixFormat::AbsVq8d256 => {
+            let rot_p = Fwht256Params {
+                rows: m * topk,
+                k: expert_hidden,
+            };
+            cmd.dispatch(
+                &pipes.fwht256_bf16_to_f32,
+                (expert_hidden / 256, m * topk, 1),
+                (32, 1, 1),
+                &[(&scratch.moe_expert_hidden, 0), (&scratch.moe_rot_buf, 0)],
+                Some(&rot_p),
+            );
+            let (p_w2, cb) = match moe.w2_fmt {
+                MoeMatrixFormat::AbsVq8d16 => (&pipes.moe_absvq8d16_w2_combine_rot, &cbs.k8d_16),
+                MoeMatrixFormat::AbsVq8d256 => (&pipes.moe_absvq256_w2_combine_rot, &cbs.k8d_256),
+                _ => unreachable!(),
+            };
+            let w2_p = MoeAbsVqW2Params {
+                num_tokens: m,
+                topk,
+                latent_dim,
+                hidden_dim: expert_hidden,
+                group_shift: moe.group_shift,
+            };
+            cmd.dispatch(
+                p_w2,
+                (latent_dim, m, 1),
+                (160, 1, 1),
+                &[
+                    (&scratch.moe_rot_buf, 0),
+                    (&scratch.moe_topk_ids, 0),
+                    (&scratch.moe_topk_weights, 0),
+                    (&moe.w2_q, 0),
+                    (&moe.w2_s, 0),
+                    (cb, 0),
+                    (&scratch.moe_latent_out, 0),
+                ],
+                Some(&w2_p),
+            );
+        }
+        MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::AbsVq4096 => {
             let (p_w2, cb) = match moe.w2_fmt {
                 MoeMatrixFormat::AbsVq4d256 => (&pipes.moe_absvq4d256_w2_combine, &cbs.k4d_256),
-                MoeMatrixFormat::AbsVq8d256 => (&pipes.moe_absvq256_w2_combine, &cbs.k8d_256),
-                MoeMatrixFormat::AbsVq8d16 => (&pipes.moe_absvq8d16_w2_combine, &cbs.k8d_16),
                 MoeMatrixFormat::AbsVq4096 => (&pipes.moe_absvq4096_w2_combine, &cbs.k8d_4096),
-                MoeMatrixFormat::Mxfp4 | MoeMatrixFormat::Nvfp4 => unreachable!(),
+                _ => unreachable!(),
             };
             let w2_p = MoeAbsVqW2Params {
                 num_tokens: m,
@@ -6456,41 +6582,93 @@ mod tests {
                 hidden_dim: hid as u32,
                 group_shift: gshift,
             };
-            let (p1, p2) = if is_4096 {
-                (&pipes.moe_absvq4096_w1_act, &pipes.moe_absvq4096_w2_combine)
-            } else {
-                (&pipes.moe_absvq256_w1_act, &pipes.moe_absvq256_w2_combine)
-            };
+            let b_rot = dev
+                .alloc_buffer(m_moe * (topk * hid).max(lat) * 4)
+                .expect("rot256");
             let mut cmd = dev.begin_cmd().expect("cmd");
-            cmd.dispatch(
-                p1,
-                ((hid as u32).div_ceil(4), topk as u32, m_moe as u32),
-                (128, 1, 1),
-                &[
-                    (&b_lat, 0),
-                    (&b_ids, 0),
-                    (&b_w1q, 0),
-                    (&b_w1s, 0),
-                    (&b_cb, 0),
-                    (&b_hid, 0),
-                ],
-                Some(&w1_p),
-            );
-            cmd.dispatch(
-                p2,
-                ((lat as u32).div_ceil(4), m_moe as u32, 1),
-                (128, 1, 1),
-                &[
-                    (&b_hid, 0),
-                    (&b_ids, 0),
-                    (&b_tw, 0),
-                    (&b_w2q, 0),
-                    (&b_w2s, 0),
-                    (&b_cb, 0),
-                    (&b_out, 0),
-                ],
-                Some(&w2_p),
-            );
+            if is_4096 {
+                cmd.dispatch(
+                    &pipes.moe_absvq4096_w1_act,
+                    ((hid as u32).div_ceil(4), topk as u32, m_moe as u32),
+                    (128, 1, 1),
+                    &[
+                        (&b_lat, 0),
+                        (&b_ids, 0),
+                        (&b_w1q, 0),
+                        (&b_w1s, 0),
+                        (&b_cb, 0),
+                        (&b_hid, 0),
+                    ],
+                    Some(&w1_p),
+                );
+                cmd.dispatch(
+                    &pipes.moe_absvq4096_w2_combine,
+                    ((lat as u32).div_ceil(4), m_moe as u32, 1),
+                    (128, 1, 1),
+                    &[
+                        (&b_hid, 0),
+                        (&b_ids, 0),
+                        (&b_tw, 0),
+                        (&b_w2q, 0),
+                        (&b_w2s, 0),
+                        (&b_cb, 0),
+                        (&b_out, 0),
+                    ],
+                    Some(&w2_p),
+                );
+            } else {
+                let rot1_p = Fwht256Params {
+                    rows: m_moe as u32,
+                    k: lat as u32,
+                };
+                let rot2_p = Fwht256Params {
+                    rows: (m_moe * topk) as u32,
+                    k: hid as u32,
+                };
+                cmd.dispatch(
+                    &pipes.fwht256_bf16_to_f32,
+                    ((lat / 256) as u32, m_moe as u32, 1),
+                    (32, 1, 1),
+                    &[(&b_lat, 0), (&b_rot, 0)],
+                    Some(&rot1_p),
+                );
+                cmd.dispatch(
+                    &pipes.moe_absvq256_w1_act_rot,
+                    ((hid as u32).div_ceil(4), topk as u32, m_moe as u32),
+                    (128, 1, 1),
+                    &[
+                        (&b_rot, 0),
+                        (&b_ids, 0),
+                        (&b_w1q, 0),
+                        (&b_w1s, 0),
+                        (&b_cb, 0),
+                        (&b_hid, 0),
+                    ],
+                    Some(&w1_p),
+                );
+                cmd.dispatch(
+                    &pipes.fwht256_bf16_to_f32,
+                    ((hid / 256) as u32, (m_moe * topk) as u32, 1),
+                    (32, 1, 1),
+                    &[(&b_hid, 0), (&b_rot, 0)],
+                    Some(&rot2_p),
+                );
+                cmd.dispatch(
+                    &pipes.moe_absvq256_w2_combine_rot,
+                    (lat as u32, m_moe as u32, 1),
+                    (160, 1, 1),
+                    &[
+                        (&b_rot, 0),
+                        (&b_ids, 0),
+                        (&b_tw, 0),
+                        (&b_w2q, 0),
+                        (&b_w2s, 0),
+                        (&b_cb, 0),
+                        (&b_out, 0),
+                    ],
+                    Some(&w2_p),
+                );
+            }
             cmd.commit_and_wait().expect("absvq gpu");
 
             let got_out = from_bf16_buf(&b_out);
@@ -6606,13 +6784,31 @@ mod tests {
                 hidden_dim: hid as u32,
                 group_shift: gshift_mix,
             };
+            let b_rot = dev
+                .alloc_buffer(m_moe * (topk * hid).max(lat) * 4)
+                .expect("rot");
+            let rot1_p = Fwht256Params {
+                rows: m_moe as u32,
+                k: lat as u32,
+            };
+            let rot2_p = Fwht256Params {
+                rows: (m_moe * topk) as u32,
+                k: hid as u32,
+            };
             let mut cmd = dev.begin_cmd().expect("cmd");
             cmd.dispatch(
-                &pipes.moe_absvq4d256_w1_act,
+                &pipes.fwht256_bf16_to_f32,
+                ((lat / 256) as u32, m_moe as u32, 1),
+                (32, 1, 1),
+                &[(&b_lat, 0), (&b_rot, 0)],
+                Some(&rot1_p),
+            );
+            cmd.dispatch(
+                &pipes.moe_absvq4d256_w1_act_rot,
                 ((hid as u32).div_ceil(4), topk as u32, m_moe as u32),
                 (128, 1, 1),
                 &[
-                    (&b_lat, 0),
+                    (&b_rot, 0),
                     (&b_ids, 0),
                     (&b_w1q, 0),
                     (&b_w1s, 0),
@@ -6622,11 +6818,18 @@ mod tests {
                 Some(&w1_p),
             );
             cmd.dispatch(
-                &pipes.moe_absvq8d16_w2_combine,
-                ((lat as u32).div_ceil(4), m_moe as u32, 1),
-                (128, 1, 1),
+                &pipes.fwht256_bf16_to_f32,
+                ((hid / 256) as u32, (m_moe * topk) as u32, 1),
+                (32, 1, 1),
+                &[(&b_hid, 0), (&b_rot, 0)],
+                Some(&rot2_p),
+            );
+            cmd.dispatch(
+                &pipes.moe_absvq8d16_w2_combine_rot,
+                (lat as u32, m_moe as u32, 1),
+                (160, 1, 1),
                 &[
-                    (&b_hid, 0),
+                    (&b_rot, 0),
                     (&b_ids, 0),
                     (&b_tw, 0),
                     (&b_w2q, 0),
