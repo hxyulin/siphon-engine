@@ -3154,7 +3154,7 @@ impl CudaDecoderBackend {
                             w4a8_prefill_on,
                         )?;
                     }
-                    MixerSpec::None => unreachable!("guarded by has_mixer"),
+                    _ => unreachable!("validated generic decoder mixer"),
                 }
 
                 // Post-mixer norm + residual add + optional pre-FFN norm.
