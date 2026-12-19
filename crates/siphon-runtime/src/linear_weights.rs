@@ -25,6 +25,37 @@ impl DeviceBuffer for crate::metal::device::MetalBuffer {
     }
 }
 
+/// Dense linear weight matrix supporting `BF16`, `OCP MXFP8` (block-32 UE8M0), or per-row `INT8`.
+pub enum WeightMatrix<B> {
+    /// Native `BF16` row-major weight matrix.
+    Bf16(B),
+    /// OCP `MXFP8` (`e4m3fn` + block-32 `ue8m0` scales).
+    Mxfp8 {
+        /// Packed FP8 payloads.
+        q: B,
+        /// Per-32-element UE8M0 scales.
+        s: B,
+    },
+    /// Per-row symmetric `INT8` (`i8` + `f32` row scale).
+    Int8 {
+        /// Signed 8-bit quantized weights.
+        q: B,
+        /// Per-row FP32 scales.
+        s: B,
+    },
+}
+
+impl<B: DeviceBuffer> WeightMatrix<B> {
+    /// Total device bytes occupied by this weight matrix.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Bf16(b) => b.byte_len(),
+            Self::Mxfp8 { q, s } | Self::Int8 { q, s } => q.byte_len() + s.byte_len(),
+        }
+    }
+}
+
 /// ModelOpt `W4A16_NVFP4` linear weight matrix (`[out_dim, in_dim]`) parameterized over buffer type.
 pub struct Nvfp4Linear<B> {
     /// Packed E2M1 nibble payload (`[out_dim, in_dim / 2]` bytes).

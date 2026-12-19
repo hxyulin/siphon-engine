@@ -8,14 +8,25 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use half::{bf16, f16};
 use safetensors::Dtype;
 use siphon::{
-    Checkpoint, Mistral5Config, Mistral5DsaConfig, Mistral5FfnType, Mistral5MixerType,
-    Mistral5MoeConfig, Mistral5MtpConfig, TensorEntry, mistral5::canonicalize_weight_name,
+    Checkpoint, Mistral5Config, Mistral5FfnType, Mistral5MixerType, Mistral5MoeConfig,
+    Mistral5MtpConfig, TensorEntry, mistral5::canonicalize_weight_name,
 };
 
-use crate::absvq::{
-    ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB, BlockMoeQuantSpec,
-    Mistral5MoePrecision, MoeMatrixFormat, SiphonQuantManifest, quantize_bf16_slices_to_int8_host,
-    quantize_mxfp4_slab,
+pub(crate) use crate::mistral5_types::WideConnLogits;
+use crate::{
+    absvq::{
+        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB, BlockMoeQuantSpec,
+        Mistral5MoePrecision, MoeMatrixFormat, SiphonQuantManifest,
+        quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab,
+    },
+    linear_weights::WeightMatrix as GenericWeightMatrix,
+    mistral5_types::{
+        AbsVqCodebooks as GenericAbsVqCodebooks, BlockWeights as GenericBlockWeights,
+        DenseFfnWeights as GenericDenseFfnWeights, DsaIndexerWeights as GenericDsaIndexerWeights,
+        DsaWeights as GenericDsaWeights, FfnWeights as GenericFfnWeights,
+        GdpWeights as GenericGdpWeights, Mistral5MtpWeights as GenericMistral5MtpWeights,
+        MixerWeights as GenericMixerWeights, MoeFfnWeights as GenericMoeFfnWeights,
+    },
 };
 
 /// Dense linear projection storage precision for Mistral 5 CUDA execution.
@@ -32,152 +43,30 @@ pub enum Mistral5DensePrecision {
     Int8,
 }
 
-pub(crate) enum WeightMatrix {
-    Bf16(CudaSlice<u8>),
-    Mxfp8 { q: CudaSlice<u8>, s: CudaSlice<u8> },
-    Int8 { q: CudaSlice<u8>, s: CudaSlice<u8> },
-}
-
-impl WeightMatrix {
-    pub(crate) fn byte_len(&self) -> usize {
-        match self {
-            Self::Bf16(b) => b.len(),
-            Self::Mxfp8 { q, s } | Self::Int8 { q, s } => q.len() + s.len(),
-        }
-    }
-}
-
-pub(crate) struct WideConnLogits {
-    pub read: [f32; 4],
-    pub write: [f32; 4],
-    pub retention: [f32; 4],
-}
-
-pub(crate) struct GdpWeights {
-    /// `[q_dim + k_dim + v_dim + out_dim, dim]` (`[18432, 3072]`).
-    pub wqkv_gate: WeightMatrix,
-    /// `[n_heads * (1 + num_householder), dim]` (`[96, 3072]`) BF16.
-    pub w_decay_beta: CudaSlice<u8>,
-    /// `[conv_dim, 4]` (`[16896, 4]`) BF16.
-    pub conv_w: CudaSlice<u8>,
-    /// `[n_heads]` F32.
-    pub a_log: CudaSlice<u8>,
-    /// `[n_heads]` F32.
-    pub dt_bias: CudaSlice<u8>,
-    /// `[v_head_dim]` BF16.
-    pub o_norm_w: CudaSlice<u8>,
-    /// `[dim, out_dim]` (`[3072, 1536]`).
-    pub o_proj: WeightMatrix,
-}
-
-pub(crate) struct DsaIndexerWeights {
-    pub q_input_norm_w: CudaSlice<u8>,
-    pub q_input_norm_b: CudaSlice<u8>,
-    pub wq_b: WeightMatrix,
-    pub wk_weights_proj: CudaSlice<u8>,
-    pub k_norm_w: CudaSlice<u8>,
-    pub k_norm_b: CudaSlice<u8>,
-}
-
-pub(crate) struct DsaWeights {
-    pub wqkv: WeightMatrix,
-    pub o_proj: WeightMatrix,
-    pub indexer: Option<DsaIndexerWeights>,
-}
-
-pub(crate) enum MixerWeights {
-    Gdp(GdpWeights),
-    Dsa(DsaWeights),
-}
-
-pub(crate) struct DenseFfnWeights {
-    pub w1: WeightMatrix,
-    pub w2: WeightMatrix,
-}
+pub(crate) type WeightMatrix = GenericWeightMatrix<CudaSlice<u8>>;
+pub(crate) type GdpWeights = GenericGdpWeights<CudaSlice<u8>>;
+pub(crate) type DsaIndexerWeights = GenericDsaIndexerWeights<CudaSlice<u8>>;
+pub(crate) type DsaWeights = GenericDsaWeights<CudaSlice<u8>>;
+pub(crate) type MixerWeights = GenericMixerWeights<CudaSlice<u8>>;
+pub(crate) type DenseFfnWeights = GenericDenseFfnWeights<CudaSlice<u8>>;
+pub(crate) type AbsVqCodebooks = GenericAbsVqCodebooks<CudaSlice<u8>>;
+pub(crate) type MoeFfnWeights = GenericMoeFfnWeights<CudaSlice<u8>>;
+pub(crate) type FfnWeights = GenericFfnWeights<CudaSlice<u8>>;
+pub(crate) type BlockWeights = GenericBlockWeights<CudaSlice<u8>>;
+pub(crate) type Mistral5MtpWeights = GenericMistral5MtpWeights<CudaSlice<u8>>;
 
 pub(crate) enum EmbedStorage {
     Gpu(CudaSlice<u8>),
     Host(Vec<u8>),
 }
 
-pub(crate) struct AbsVqCodebooks {
-    pub k4d_256: CudaSlice<u8>,
-    pub k8d_256: CudaSlice<u8>,
-    pub k8d_16: CudaSlice<u8>,
-    pub k8d_4096: CudaSlice<u8>,
-}
-
-impl AbsVqCodebooks {
-    pub(crate) fn upload(stream: &Arc<CudaStream>) -> Result<Self> {
-        Ok(Self {
-            k4d_256: upload_bytes(stream, ABSVQ_4D256_CB)?,
-            k8d_256: upload_bytes(stream, ABSVQ_256_CB)?,
-            k8d_16: upload_bytes(stream, ABSVQ_8D16_CB)?,
-            k8d_4096: upload_bytes(stream, ABSVQ_4096_CB)?,
-        })
-    }
-
-    pub(crate) fn byte_len(&self) -> usize {
-        self.k4d_256.len() + self.k8d_256.len() + self.k8d_16.len() + self.k8d_4096.len()
-    }
-}
-
-pub(crate) struct MoeFfnWeights {
-    pub shortcut_read: [f32; 4],
-    pub shortcut_norm_w: CudaSlice<u8>,
-    pub gate: CudaSlice<u8>,
-    pub router_biases: CudaSlice<u8>,
-    pub down_proj: WeightMatrix,
-    pub latent_norm_w: CudaSlice<u8>,
-    pub up_proj: WeightMatrix,
-    pub shared_w1: WeightMatrix,
-    pub shared_w2: WeightMatrix,
-    pub w1_fmt: MoeMatrixFormat,
-    pub w2_fmt: MoeMatrixFormat,
-    pub group_shift: u32,
-    pub w1_global_scale: f32,
-    pub w2_global_scale: f32,
-    pub w1_q: CudaSlice<u8>,
-    pub w1_s: CudaSlice<u8>,
-    pub w2_q: CudaSlice<u8>,
-    pub w2_s: CudaSlice<u8>,
-}
-
-pub(crate) enum FfnWeights {
-    None,
-    Dense {
-        conn: WideConnLogits,
-        norm_w: CudaSlice<u8>,
-        dense: Box<DenseFfnWeights>,
-    },
-    Moe {
-        conn: WideConnLogits,
-        norm_w: CudaSlice<u8>,
-        moe: Box<MoeFfnWeights>,
-    },
-}
-
-pub(crate) struct BlockWeights {
-    pub attn_conn: WideConnLogits,
-    pub attn_norm_w: CudaSlice<u8>,
-    pub mixer: MixerWeights,
-    pub ffn: FfnWeights,
-}
-
-pub(crate) struct Mistral5MtpWeights {
-    pub depth: usize,
-    pub apply_norms: bool,
-    pub has_shortcut: bool,
-    pub dsa_cfg: Mistral5DsaConfig,
-    pub norm_e_w: Option<CudaSlice<u8>>,
-    pub norm_h_w: Option<CudaSlice<u8>>,
-    pub linear: WeightMatrix,
-    pub final_norm_w: CudaSlice<u8>,
-    pub attn_norm_w: CudaSlice<u8>,
-    pub ffn_norm_w: CudaSlice<u8>,
-    pub dsa: DsaWeights,
-    pub moe: Option<Box<MoeFfnWeights>>,
-    pub dense: Option<DenseFfnWeights>,
+pub(crate) fn upload_absvq_codebooks(stream: &Arc<CudaStream>) -> Result<AbsVqCodebooks> {
+    Ok(AbsVqCodebooks {
+        k4d_256: upload_bytes(stream, ABSVQ_4D256_CB)?,
+        k8d_256: upload_bytes(stream, ABSVQ_256_CB)?,
+        k8d_16: upload_bytes(stream, ABSVQ_8D16_CB)?,
+        k8d_4096: upload_bytes(stream, ABSVQ_4096_CB)?,
+    })
 }
 
 /// Complete Mistral 5 (`NemoChonk`) weights resident in CUDA VRAM (with optional host-pinned embeddings).
@@ -674,7 +563,7 @@ impl Mistral5CudaWeights {
             None
         };
 
-        let absvq_cbs = AbsVqCodebooks::upload(stream)?;
+        let absvq_cbs = upload_absvq_codebooks(stream)?;
         total_bytes.set(total_bytes.get() + absvq_cbs.byte_len());
 
         stream.synchronize()?;

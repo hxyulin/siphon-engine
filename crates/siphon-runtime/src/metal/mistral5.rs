@@ -26,6 +26,40 @@ use super::device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, Met
 /// Default prefill chunk size (trades tiny scratch memory for high GEMM utilization).
 pub const DEFAULT_PREFILL_CHUNK: usize = 64;
 
+pub use crate::mistral5_types::MtpStepResult;
+use crate::{
+    linear_weights::WeightMatrix as GenericWeightMatrix,
+    mistral5_types::{
+        AbsVqCodebooks as GenericAbsVqCodebooks, BlockWeights as GenericBlockWeights,
+        DenseFfnWeights as GenericDenseFfnWeights, DsaIndexerWeights as GenericDsaIndexerWeights,
+        DsaWeights as GenericDsaWeights, FfnWeights as GenericFfnWeights,
+        GdpWeights as GenericGdpWeights, LogitsMode,
+        Mistral5MtpWeights as GenericMistral5MtpWeights, MixerWeights as GenericMixerWeights,
+        MoeFfnWeights as GenericMoeFfnWeights, WideConnLogits,
+    },
+};
+
+type WeightMatrix = GenericWeightMatrix<MetalBuffer>;
+type GdpWeights = GenericGdpWeights<MetalBuffer>;
+type DsaIndexerWeights = GenericDsaIndexerWeights<MetalBuffer>;
+type DsaWeights = GenericDsaWeights<MetalBuffer>;
+type MixerWeights = GenericMixerWeights<MetalBuffer>;
+type DenseFfnWeights = GenericDenseFfnWeights<MetalBuffer>;
+type AbsVqCodebooks = GenericAbsVqCodebooks<MetalBuffer>;
+type MoeFfnWeights = GenericMoeFfnWeights<MetalBuffer>;
+type FfnWeights = GenericFfnWeights<MetalBuffer>;
+type BlockWeights = GenericBlockWeights<MetalBuffer>;
+type Mistral5MtpWeights = GenericMistral5MtpWeights<MetalBuffer>;
+
+fn upload_absvq_codebooks(dev: &MetalDevice) -> Result<AbsVqCodebooks> {
+    Ok(AbsVqCodebooks {
+        k4d_256: dev.buffer_from_bytes(ABSVQ_4D256_CB)?,
+        k8d_256: dev.buffer_from_bytes(ABSVQ_256_CB)?,
+        k8d_16: dev.buffer_from_bytes(ABSVQ_8D16_CB)?,
+        k8d_4096: dev.buffer_from_bytes(ABSVQ_4096_CB)?,
+    })
+}
+
 /// Dense linear projection precision for Mistral 5 on Apple Silicon Metal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mistral5DensePrecision {
@@ -38,21 +72,6 @@ pub enum Mistral5DensePrecision {
     /// Per-row symmetric INT8 (`i8` + `f32` row scale, `8.0 bpw`, `KL ~ 0.0034` — 2.8x lower KL
     /// than MXFP8 with zero per-block scale decode overhead).
     Int8,
-}
-
-enum WeightMatrix {
-    Bf16(MetalBuffer),
-    Mxfp8 { q: MetalBuffer, s: MetalBuffer },
-    Int8 { q: MetalBuffer, s: MetalBuffer },
-}
-
-impl WeightMatrix {
-    const fn byte_len(&self) -> usize {
-        match self {
-            Self::Bf16(b) => b.len(),
-            Self::Mxfp8 { q, s } | Self::Int8 { q, s } => q.len() + s.len(),
-        }
-    }
 }
 
 #[repr(C)]
@@ -401,139 +420,6 @@ impl Mistral5Pipelines {
     }
 }
 
-#[derive(Clone, Copy)]
-struct WideConnLogits {
-    read: [f32; 4],
-    write: [f32; 4],
-    retention: [f32; 4],
-}
-
-struct GdpWeights {
-    /// Stacked `[wq; wk; wv; wo_gate]`: `[18432, dim]`.
-    wqkv_gate: WeightMatrix,
-    /// Stacked `[w_decay; w_beta]`: `[96, dim]` BF16.
-    w_decay_beta: MetalBuffer,
-    /// Stacked `[q_conv1d; k_conv1d; v_conv1d]`: `[16896, 4]` BF16.
-    conv_w: MetalBuffer,
-    /// `[24]` F32.
-    a_log: MetalBuffer,
-    /// `[24]` F32.
-    dt_bias: MetalBuffer,
-    /// `[1536]` BF16.
-    o_norm_w: MetalBuffer,
-    /// `[dim, 1536]`.
-    o_proj: WeightMatrix,
-}
-
-struct DsaIndexerWeights {
-    q_input_norm_w: MetalBuffer,
-    q_input_norm_b: MetalBuffer,
-    wq_b: WeightMatrix,
-    /// Stacked `[wk; weights_proj]`: `[132, dim]` BF16.
-    wk_weights_proj: MetalBuffer,
-    k_norm_w: MetalBuffer,
-    k_norm_b: MetalBuffer,
-}
-
-struct DsaWeights {
-    /// Stacked `[wq; wk; wv]`: `[4608, dim]`.
-    wqkv: WeightMatrix,
-    /// `[dim, 4096]`.
-    o_proj: WeightMatrix,
-    indexer: Option<DsaIndexerWeights>,
-}
-
-enum MixerWeights {
-    Gdp(GdpWeights),
-    Dsa(DsaWeights),
-}
-
-struct DenseFfnWeights {
-    w1: WeightMatrix,
-    w2: WeightMatrix,
-}
-
-struct AbsVqCodebooks {
-    k4d_256: MetalBuffer,
-    k8d_256: MetalBuffer,
-    k8d_16: MetalBuffer,
-    k8d_4096: MetalBuffer,
-}
-
-impl AbsVqCodebooks {
-    fn upload(dev: &MetalDevice) -> Result<Self> {
-        Ok(Self {
-            k4d_256: dev.buffer_from_bytes(ABSVQ_4D256_CB)?,
-            k8d_256: dev.buffer_from_bytes(ABSVQ_256_CB)?,
-            k8d_16: dev.buffer_from_bytes(ABSVQ_8D16_CB)?,
-            k8d_4096: dev.buffer_from_bytes(ABSVQ_4096_CB)?,
-        })
-    }
-
-    const fn byte_len(&self) -> usize {
-        self.k4d_256.len() + self.k8d_256.len() + self.k8d_16.len() + self.k8d_4096.len()
-    }
-}
-
-struct MoeFfnWeights {
-    shortcut_read: [f32; 4],
-    shortcut_norm_w: MetalBuffer,
-    gate: MetalBuffer,
-    router_biases: MetalBuffer,
-    down_proj: WeightMatrix,
-    latent_norm_w: MetalBuffer,
-    up_proj: WeightMatrix,
-    shared_w1: WeightMatrix,
-    shared_w2: WeightMatrix,
-    w1_fmt: MoeMatrixFormat,
-    w2_fmt: MoeMatrixFormat,
-    group_shift: u32,
-    w1_global_scale: f32,
-    w2_global_scale: f32,
-    w1_q: MetalBuffer,
-    w1_s: MetalBuffer,
-    w2_q: MetalBuffer,
-    w2_s: MetalBuffer,
-}
-
-enum FfnWeights {
-    None,
-    Dense {
-        conn: WideConnLogits,
-        norm_w: MetalBuffer,
-        dense: DenseFfnWeights,
-    },
-    Moe {
-        conn: WideConnLogits,
-        norm_w: MetalBuffer,
-        moe: Box<MoeFfnWeights>,
-    },
-}
-
-struct BlockWeights {
-    attn_conn: WideConnLogits,
-    attn_norm_w: MetalBuffer,
-    mixer: MixerWeights,
-    ffn: FfnWeights,
-}
-
-/// Bundled sequential 3-token Multi-Token Prediction (MTP) drafter weights.
-struct Mistral5MtpWeights {
-    depth: usize,
-    apply_norms: bool,
-    has_shortcut: bool,
-    dsa_cfg: siphon::Mistral5DsaConfig,
-    norm_e_w: Option<MetalBuffer>,
-    norm_h_w: Option<MetalBuffer>,
-    linear: WeightMatrix,
-    final_norm_w: MetalBuffer,
-    attn_norm_w: MetalBuffer,
-    ffn_norm_w: MetalBuffer,
-    dsa: DsaWeights,
-    moe: Option<Box<MoeFfnWeights>>,
-    dense: Option<DenseFfnWeights>,
-}
-
 /// Complete Mistral 5 (`NemoChonk`) weights resident in Apple Silicon Metal unified memory.
 pub struct Mistral5MetalWeights {
     embed_tokens: MetalBuffer,
@@ -852,7 +738,7 @@ impl Mistral5MetalWeights {
                     FfnWeights::Dense {
                         conn,
                         norm_w,
-                        dense: DenseFfnWeights { w1, w2 },
+                        dense: Box::new(DenseFfnWeights { w1, w2 }),
                     }
                 }
                 Mistral5FfnType::Moe => {
@@ -1013,7 +899,7 @@ impl Mistral5MetalWeights {
             None
         };
 
-        let absvq_cbs = AbsVqCodebooks::upload(dev)?;
+        let absvq_cbs = upload_absvq_codebooks(dev)?;
         total_bytes.set(total_bytes.get() + absvq_cbs.byte_len());
 
         // Explicitly drop mmap handles so OS page cache can reclaim source pages cleanly.
@@ -2093,26 +1979,6 @@ impl Mistral5PrefixSnapshot {
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
     }
-}
-
-/// Output of one lossless speculative MTP decode round.
-#[derive(Debug, Clone)]
-pub struct MtpStepResult {
-    /// Verified accepted tokens emitted this round (`1..=draft_steps + 1`).
-    pub tokens: Vec<u32>,
-    /// Number of draft tokens proposed this round.
-    pub drafted: usize,
-    /// Number of proposed draft tokens accepted (`0..=drafted`).
-    pub accepted: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LogitsMode {
-    None,
-    LastOnly,
-    TargetHiddenOnly,
-    TargetHiddenAndLast,
-    TargetHiddenAndAll,
 }
 
 struct ScratchBuffers {

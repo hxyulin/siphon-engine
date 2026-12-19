@@ -188,25 +188,8 @@ impl Mistral5PrefixSnapshot {
     }
 }
 
-/// Output of one lossless speculative MTP decode round.
-#[derive(Debug, Clone)]
-pub struct MtpStepResult {
-    /// Verified accepted tokens emitted this round (`1..=draft_steps + 1`).
-    pub tokens: Vec<u32>,
-    /// Number of draft tokens proposed this round.
-    pub drafted: usize,
-    /// Number of proposed draft tokens accepted (`0..=drafted`).
-    pub accepted: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LogitsMode {
-    None,
-    LastOnly,
-    TargetHiddenOnly,
-    TargetHiddenAndLast,
-    TargetHiddenAndAll,
-}
+use crate::mistral5_types::LogitsMode;
+pub use crate::mistral5_types::MtpStepResult;
 
 struct KvStageScratch {
     k_q: CudaSlice<u8>,
@@ -3818,7 +3801,7 @@ mod tests {
             dense: None,
         };
 
-        let absvq_cbs = AbsVqCodebooks::upload(stream)?;
+        let absvq_cbs = weights::upload_absvq_codebooks(stream)?;
         let embed_raw = det_bf16_bytes(vocab_size * dim, 1, 0.2);
         let embed_tokens = if host_embed {
             EmbedStorage::Host(embed_raw)
