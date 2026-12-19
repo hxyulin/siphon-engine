@@ -2651,15 +2651,25 @@ mod cuda {
         } else {
             MuseGlimmerKvMode::Nvfp4
         };
+        let batch = if args.check_batch_parity {
+            args.batch.max(2)
+        } else {
+            args.batch.max(1)
+        };
         let capacity = args
             .capacity
-            .unwrap_or_else(|| (prompt_ids.len() + args.steps + 64).max(4096));
+            .unwrap_or_else(|| ((prompt_ids.len() + args.steps + 64) * batch).max(4096));
 
-        let mut model =
-            MuseGlimmerCudaModel::new(&args.model_dir, args.dflash.as_deref(), kv_mode, capacity)?;
+        let mut model = MuseGlimmerCudaModel::new_batched(
+            &args.model_dir,
+            args.dflash.as_deref(),
+            kv_mode,
+            capacity,
+            batch,
+        )?;
         println!("Model: {}", model.config().summary_line());
         println!(
-            "Device: {} | KV: {:?} | DFlash-2: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {}",
+            "Device: {} | KV: {:?} | DFlash-2: {} | Batch: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {}",
             model.device_name(),
             model.kv_mode(),
             args.dflash
@@ -2667,6 +2677,7 @@ mod cuda {
                 .and_then(|p| p.file_name())
                 .and_then(|s| s.to_str())
                 .unwrap_or("off"),
+            model.max_batch(),
             model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             prompt_ids.len(),
             args.steps,
@@ -2688,6 +2699,109 @@ mod cuda {
             seed: args.seed,
         };
         let stop_ids = model.config().stop_token_ids.clone();
+
+        if args.check_batch_parity || batch > 1 {
+            use siphon::BatchModel as _;
+            let b = batch.max(2);
+            let steps = args.steps.max(1);
+            let slots: Vec<usize> = (0..b).collect();
+            let samplings = vec![
+                if args.temp > 0.0 {
+                    sampling
+                } else {
+                    greedy_sampling
+                };
+                b
+            ];
+
+            if args.check_batch_parity {
+                let parity_steps = steps.min(32);
+                // Build heterogeneous prompts by taking distinct prefixes/extensions of `prompt_ids`.
+                let mut ref_prompts: Vec<Vec<u32>> = Vec::with_capacity(b);
+                for s in 0..b {
+                    let keep = prompt_ids.len().saturating_sub(s * 3).max(8);
+                    ref_prompts.push(prompt_ids[..keep].to_vec());
+                }
+                let mut ref_seqs: Vec<Vec<u32>> = Vec::with_capacity(b);
+                for p in &ref_prompts {
+                    model.reset();
+                    let mut seq = Vec::with_capacity(parity_steps);
+                    let first = model.prefill_slot(0, p, greedy_sampling)?;
+                    seq.push(first);
+                    let mut cur = first;
+                    for _ in 1..parity_steps {
+                        cur = model.step_greedy(cur)?;
+                        seq.push(cur);
+                    }
+                    model.release_slot(0);
+                    ref_seqs.push(seq);
+                }
+
+                let mut cur_toks = Vec::with_capacity(b);
+                let mut got_seqs: Vec<Vec<u32>> = vec![Vec::with_capacity(parity_steps); b];
+                for (s, p) in ref_prompts.iter().enumerate() {
+                    let first = model.prefill_slot(s, p, greedy_sampling)?;
+                    got_seqs[s].push(first);
+                    cur_toks.push(first);
+                }
+                let greedy_vec = vec![greedy_sampling; b];
+                for _ in 1..parity_steps {
+                    cur_toks = model.step_batch(&slots, &cur_toks, &greedy_vec)?;
+                    for (s, &t) in cur_toks.iter().enumerate() {
+                        got_seqs[s].push(t);
+                    }
+                }
+                for s in 0..b {
+                    model.release_slot(s);
+                    anyhow::ensure!(
+                        got_seqs[s] == ref_seqs[s],
+                        "Muse Glimmer batch parity mismatch on slot {s}/{b}:\n  got={:?}\n  ref={:?}",
+                        got_seqs[s],
+                        ref_seqs[s]
+                    );
+                }
+                println!(
+                    "Batch parity PASS: B={b} x {parity_steps} steps (heterogeneous prompts) 100% bit-exact"
+                );
+                if args.batch <= 1 {
+                    return Ok(());
+                }
+            }
+
+            let t_pre = Instant::now();
+            let mut cur_toks = Vec::with_capacity(b);
+            for (s, &samp) in samplings.iter().enumerate() {
+                let first = model.prefill_slot(s, &prompt_ids, samp)?;
+                cur_toks.push(first);
+            }
+            let pre_s = t_pre.elapsed().as_secs_f64();
+
+            let t_dec = Instant::now();
+            for _ in 1..steps {
+                cur_toks = model.step_batch(&slots, &cur_toks, &samplings)?;
+            }
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            for s in 0..b {
+                model.release_slot(s);
+            }
+            let total_gen = b * steps.saturating_sub(1);
+            let agg_tps = total_gen as f64 / dec_s.max(1e-9);
+            let per_stream = agg_tps / b as f64;
+            println!(
+                "Prefill (B={b} x {} tok): {:.3}s ({:.1} tok/s agg)",
+                prompt_ids.len(),
+                pre_s,
+                (b * prompt_ids.len()) as f64 / pre_s.max(1e-9),
+            );
+            println!(
+                "Decode (batched B={b}): {total_gen} tok ({} steps/stream) in {dec_s:.3}s | {:.2} tok/s agg ({:.2} tok/s/stream, {:.2} ms/step)",
+                steps.saturating_sub(1),
+                agg_tps,
+                per_stream,
+                dec_s * 1000.0 / steps.saturating_sub(1).max(1) as f64,
+            );
+            return Ok(());
+        }
 
         if args.eval_ppl || args.save_ref_logprobs.is_some() || args.compare_ref_logprobs.is_some()
         {

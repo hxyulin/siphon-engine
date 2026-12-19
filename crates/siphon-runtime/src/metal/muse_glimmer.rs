@@ -6,7 +6,11 @@ use std::{path::Path, time::Instant};
 
 use anyhow::{Context as _, Result, ensure};
 use safetensors::Dtype;
-use siphon::{Checkpoint, MuseGlimmerConfig, MuseGlimmerDflashConfig, SamplingParams};
+pub use siphon::muse_glimmer::MuseGlimmerKvMode;
+use siphon::{
+    Checkpoint, MuseGlimmerConfig, MuseGlimmerDflashConfig, SamplingParams,
+    muse_glimmer::MG_SWA_RING_EXTRA,
+};
 use siphon_kernels::emit_muse_glimmer_metal_source;
 
 use super::device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
@@ -14,16 +18,6 @@ use super::mistral5::sample_logits;
 
 /// Default prefill chunk size on Apple Silicon Metal.
 pub const DEFAULT_MG_PREFILL_CHUNK: usize = 64;
-
-/// Global NoPE KV cache precision for the 13 full-attention layers (39 SWA-2048 layers stay BF16).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MuseGlimmerKvMode {
-    /// QAT-trained unit-scale NVFP4 (`block_size=16`, `global_scale=1.0`, `3,744 B/tok`, `3.66 GiB @ 1M`).
-    #[default]
-    Nvfp4,
-    /// Unquantized BF16 global KV cache (`13,312 B/tok`, useful for exact reference parity checks).
-    Bf16,
-}
 
 /// ModelOpt `W4A16_NVFP4` linear weight matrix (`[out_dim, in_dim]`).
 struct Nvfp4Linear {
@@ -581,6 +575,7 @@ pub struct MuseGlimmerMetalModel {
     pipes: MgPipelines,
     kv_mode: MuseGlimmerKvMode,
     capacity: usize,
+    swa_ring_cap: usize,
     max_chunk: usize,
     pos: usize,
     kv_caches: Vec<LayerKvCache>,
@@ -617,6 +612,7 @@ impl MuseGlimmerMetalModel {
         let weights = MuseGlimmerMetalWeights::load(&dev, model_dir.as_ref(), &cfg)?;
         let max_chunk = DEFAULT_MG_PREFILL_CHUNK;
         let cap = capacity.max(cfg.sliding_window);
+        let swa_ring_cap = cfg.sliding_window + MG_SWA_RING_EXTRA;
 
         let kv_w = cfg.num_key_value_heads * cfg.head_dim;
         let q_w = cfg.num_attention_heads * cfg.head_dim;
@@ -626,7 +622,7 @@ impl MuseGlimmerMetalModel {
         let mut kv_caches = Vec::with_capacity(cfg.num_hidden_layers);
         for &is_swa in &cfg.is_sliding {
             if is_swa {
-                let bytes = cfg.sliding_window * kv_w * 2;
+                let bytes = swa_ring_cap * kv_w * 2;
                 kv_caches.push(LayerKvCache::SwaBf16 {
                     k: dev.alloc_buffer(bytes)?,
                     v: dev.alloc_buffer(bytes)?,
@@ -683,6 +679,7 @@ impl MuseGlimmerMetalModel {
             pipes,
             kv_mode,
             capacity: cap,
+            swa_ring_cap,
             max_chunk,
             pos: 0,
             kv_caches,
@@ -1127,7 +1124,7 @@ impl MuseGlimmerMetalModel {
                             eps: self.cfg.rms_norm_eps,
                             rope_theta: self.cfg.rope_theta,
                             use_rope: u32::from(is_swa),
-                            kv_cap: self.cfg.sliding_window as u32,
+                            kv_cap: self.swa_ring_cap as u32,
                             is_ring: 1,
                         },
                     );
@@ -1151,7 +1148,7 @@ impl MuseGlimmerMetalModel {
                             head_dim: self.cfg.head_dim as u32,
                             scale: self.cfg.attn_scale(),
                             window: self.cfg.sliding_window as u32,
-                            kv_cap: self.cfg.sliding_window as u32,
+                            kv_cap: self.swa_ring_cap as u32,
                             is_ring: 1,
                             use_gate: 1,
                         },

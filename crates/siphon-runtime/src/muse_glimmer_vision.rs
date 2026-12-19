@@ -26,12 +26,16 @@ use half::bf16;
 use safetensors::Dtype;
 use siphon::{
     Checkpoint,
+    muse_glimmer::{MG_VIT_MLP_CHUNK_PATCHES, muse_glimmer_vision_worst_case_scratch_bytes},
     muse_glimmer_vision::{
         MuseGlimmerPreparedImage, MuseGlimmerVisionConfig, compute_pos_interp_taps,
         compute_rope_cos_sin, compute_window_order,
     },
     vision::PreparedImage,
 };
+
+/// Maximum patches (and merged tokens) processed per chunk through the wide MLP / projection scratch.
+pub const VIT_MLP_CHUNK_PATCHES: usize = MG_VIT_MLP_CHUNK_PATCHES;
 
 use crate::{
     Gpu,
@@ -90,17 +94,6 @@ __device__ __forceinline__ float fp4_e2m1_to_f32(uint8_t nibble) {
         -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
     };
     return LUT[nibble & 0x0fu];
-}
-
-extern "C" __global__ void mg_vis_f32_to_bf16(
-    const float* __restrict__ in,
-    uint16_t* __restrict__ out,
-    uint32_t n
-) {
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        out[idx] = f32_to_bf16(in[idx]);
-    }
 }
 
 // Dequantizes MXFP8 [rows, cols] (F8_E4M3 weights, U8 E8M0 scale per 32 weights) -> BF16.
@@ -511,7 +504,6 @@ extern "C" __global__ void mg_vis_rmsnorm_weightless_bf16(
 
 struct VisionKernels {
     _module: Arc<CudaModule>,
-    f32_to_bf16: CudaFunction,
     dequant_mxfp8: CudaFunction,
     dequant_nvfp4: CudaFunction,
     add_pos_embed: CudaFunction,
@@ -560,7 +552,6 @@ impl VisionKernels {
                 .with_context(|| format!("loading CUDA function {name}"))
         };
         Ok(Self {
-            f32_to_bf16: f("mg_vis_f32_to_bf16")?,
             dequant_mxfp8: f("mg_vis_dequant_mxfp8_to_bf16")?,
             dequant_nvfp4: f("mg_vis_dequant_nvfp4_to_bf16")?,
             add_pos_embed: f("mg_vis_add_pos_embed_bf16")?,
@@ -611,6 +602,18 @@ impl VisionLinearWeight {
             | Self::Nvfp4 {
                 out_dim, in_dim, ..
             } => (*out_dim, *in_dim),
+        }
+    }
+
+    const fn dequant_elems(&self) -> usize {
+        match self {
+            Self::Bf16 { .. } => 0,
+            Self::Mxfp8 {
+                out_dim, in_dim, ..
+            }
+            | Self::Nvfp4 {
+                out_dim, in_dim, ..
+            } => *out_dim * *in_dim,
         }
     }
 
@@ -671,21 +674,26 @@ impl VisionLayerWeights {
 }
 
 /// Reusable device activation buffers sized for up to `max_patches` raw patches.
+///
+/// Aliases `x_b`, `xn`, and `attn_out` into a single `aux` buffer (`5` `[max_patches, h]`
+/// buffers total, down from `7`) and bounds `wide` to `VIT_MLP_CHUNK_PATCHES` (`2048`),
+/// capping worst-case 4K scratch (`16,384` patches) to `275 MiB` (down from `616 MiB`).
 struct VisionScratch {
     max_patches: usize,
-    /// Residual stream ping-pong buffers `[max_patches, hidden_size]`.
-    x_a: CudaSlice<bf16>,
-    x_b: CudaSlice<bf16>,
-    /// LayerNorm output `[max_patches, hidden_size]`.
-    xn: CudaSlice<bf16>,
-    /// Q / K / V / attention output `[max_patches, hidden_size]` (also reused post-ViT for
-    /// merged `[T, 6144]` and adapter `[T, 4096]` activations).
+    /// Residual stream `[max_patches, hidden_size]`.
+    x: CudaSlice<bf16>,
+    /// Multi-purpose scratch `[max_patches, hidden_size]` (`ln_pre`/`rev_permute` temp,
+    /// `norm1`/`norm2` output `xn`, and `varlen_attn` output).
+    aux: CudaSlice<bf16>,
+    /// Q `[max_patches, hidden_size]` (reused for `attn.proj` output, `mlp.fc2` chunk output,
+    /// and post-ViT merged `[T, 6144]` pixel-shuffle output).
     q: CudaSlice<bf16>,
+    /// K `[max_patches, hidden_size]` (reused post-ViT for `adapter_fc1` `[T, 4096]`).
     k: CudaSlice<bf16>,
+    /// V `[max_patches, hidden_size]` (reused post-ViT for `adapter_fc2` `[T, 4096]`).
     v: CudaSlice<bf16>,
-    attn_out: CudaSlice<bf16>,
-    /// Wide scratch `[max_patches, intermediate_size]` (used for patch upload/conversion,
-    /// MLP hidden `[N, 8960]`, and final pre-norm projection `[T, 6656]`).
+    /// Chunk-bounded wide scratch `[min(max_patches, 2048), 8960]` (`35 MiB` max at 4K),
+    /// reused for chunked patch upload, ViT MLP hidden, and chunked `vision_projection`.
     wide: CudaSlice<bf16>,
 }
 
@@ -697,20 +705,20 @@ impl VisionScratch {
     ) -> Result<Self> {
         let h = cfg.hidden_size;
         let max_tokens = max_patches.div_ceil(cfg.merge_size * cfg.merge_size);
+        let chunk_patches = max_patches.min(VIT_MLP_CHUNK_PATCHES);
+        let chunk_tokens = max_tokens.min(VIT_MLP_CHUNK_PATCHES);
         let q_elems = (max_patches * h).max(max_tokens * cfg.out_hidden_size);
         let kv_elems = (max_patches * h).max(max_tokens * cfg.projector_hidden_size);
-        let wide_elems = (max_patches * cfg.intermediate_size)
-            .max(max_patches * cfg.patch_values() * 3)
-            .max(max_tokens * cfg.text_hidden_size);
+        let wide_elems = (chunk_patches * cfg.intermediate_size)
+            .max(chunk_patches * cfg.patch_values())
+            .max(chunk_tokens * cfg.text_hidden_size);
         Ok(Self {
             max_patches,
-            x_a: stream.alloc_zeros(max_patches * h)?,
-            x_b: stream.alloc_zeros(max_patches * h)?,
-            xn: stream.alloc_zeros(max_patches * h)?,
+            x: stream.alloc_zeros(max_patches * h)?,
+            aux: stream.alloc_zeros(max_patches * h)?,
             q: stream.alloc_zeros(q_elems)?,
             k: stream.alloc_zeros(kv_elems)?,
             v: stream.alloc_zeros(kv_elems)?,
-            attn_out: stream.alloc_zeros(max_patches * h)?,
             wide: stream.alloc_zeros(wide_elems)?,
         })
     }
@@ -844,10 +852,20 @@ impl MuseGlimmerVisionCuda {
             cfg.projector_hidden_size,
         )?;
 
-        let max_w_elems = (inter * h)
-            .max(cfg.projector_hidden_size * cfg.out_hidden_size)
-            .max(cfg.text_hidden_size * cfg.projector_hidden_size);
-        let w_bf16_scratch = stream.alloc_zeros::<bf16>(max_w_elems)?;
+        let mut max_w_elems = adapter_fc1
+            .dequant_elems()
+            .max(adapter_fc2.dequant_elems())
+            .max(vision_projection.dequant_elems());
+        for layer in &layers {
+            max_w_elems = max_w_elems
+                .max(layer.q_proj.dequant_elems())
+                .max(layer.k_proj.dequant_elems())
+                .max(layer.v_proj.dequant_elems())
+                .max(layer.proj.dequant_elems())
+                .max(layer.fc1.dequant_elems())
+                .max(layer.fc2.dequant_elems());
+        }
+        let w_bf16_scratch = stream.alloc_zeros::<bf16>(max_w_elems.max(1))?;
 
         let weight_bytes = (patch_embedding.len()
             + position_table.len()
@@ -901,10 +919,29 @@ impl MuseGlimmerVisionCuda {
         &self.cfg
     }
 
-    /// Total GPU memory occupied by vision weights in bytes (excluding dynamic activation scratch).
+    /// Total GPU memory occupied by vision weights in bytes (excluding dequant & activation scratch).
     #[must_use]
     pub const fn weight_bytes(&self) -> usize {
         self.weight_bytes
+    }
+
+    /// Total GPU memory occupied by vision weights in bytes (excluding dequant & activation scratch).
+    #[must_use]
+    pub const fn weight_vram_bytes(&self) -> usize {
+        self.weight_bytes
+    }
+
+    /// GPU memory occupied by the reusable BF16 weight dequantization scratch buffer in bytes.
+    #[must_use]
+    pub fn dequant_scratch_bytes(&self) -> usize {
+        self.w_bf16_scratch.len() * 2
+    }
+
+    /// Exact closed-form worst-case transient GPU scratch + output bytes during vision encoding
+    /// at `max_patches = cfg.max_image_tokens * cfg.merge_size^2` (`16,384` patches at 4K).
+    #[must_use]
+    pub fn worst_case_scratch_bytes(cfg: &MuseGlimmerVisionConfig) -> usize {
+        muse_glimmer_vision_worst_case_scratch_bytes(cfg)
     }
 
     /// The CUDA stream on which all vision kernels are enqueued.
@@ -928,9 +965,10 @@ impl MuseGlimmerVisionCuda {
         Ok(())
     }
 
-    /// Releases cached activation scratch buffers.
+    /// Releases cached activation scratch buffers and trims the CUDA memory pool.
     pub fn release_scratch(&mut self) {
         self.scratch = None;
+        trim_cuda_mem_pool(&self.stream);
     }
 
     /// Convenience wrapper accepting the server's generic [`PreparedImage`].
@@ -942,11 +980,24 @@ impl MuseGlimmerVisionCuda {
     /// Encodes one preprocessed image into `[img.merged_tokens, text_hidden_size]` BF16
     /// embeddings (returned as raw `CudaSlice<u8>` of length `img.merged_tokens * 6656 * 2`)
     /// on the shared CUDA stream, ready to scatter into `MuseGlimmerCudaModel`'s residual buffer.
+    ///
+    /// Immediately releases `self.scratch` on both `Ok` and `Err` so idle vision scratch VRAM
+    /// is always `0 B`.
+    pub fn encode_image_bf16(&mut self, img: &MuseGlimmerPreparedImage) -> Result<CudaSlice<u8>> {
+        let result = self.encode_image_bf16_inner(img);
+        if result.is_err() {
+            let _ = self.stream.synchronize();
+        }
+        self.scratch = None;
+        trim_cuda_mem_pool(&self.stream);
+        result
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "executes the full 50-layer ViT + pixel-shuffle + adapter + projection + RMSNorm pipeline step by step"
     )]
-    pub fn encode_image_bf16(&mut self, img: &MuseGlimmerPreparedImage) -> Result<CudaSlice<u8>> {
+    fn encode_image_bf16_inner(&mut self, img: &MuseGlimmerPreparedImage) -> Result<CudaSlice<u8>> {
         let n_patches = img.num_raw_patches();
         let patch_vals = self.cfg.patch_values();
         let h = self.cfg.hidden_size;
@@ -1027,37 +1078,40 @@ impl MuseGlimmerVisionCuda {
         } = self;
         let s = scratch.as_mut().context("scratch was just reserved")?;
 
-        // 1. Upload raw F32 patches, convert to BF16, and run patch_embedding [N, 1176] -> [N, 1536].
+        // 1. Convert raw F32 patches -> BF16 in `VIT_MLP_CHUNK_PATCHES` chunks on CPU, upload
+        //    directly into `s.wide`, and run `patch_embedding` `[N, 1176] -> [N, 1536]` (`s.x`).
         {
-            let n_vals = n_patches * patch_vals;
-            let d_patches_f32 = stream.clone_htod(&img.patches)?;
-            let mut patches_bf16 = s.wide.slice_mut(..n_vals);
-            launch_f32_to_bf16(
-                stream,
-                &kernels.f32_to_bf16,
-                d_patches_f32.device_ptr(stream).0,
-                patches_bf16.device_ptr_mut(stream).0,
-                n_vals as u32,
-            )?;
-            let mut emb = s.x_a.slice_mut(..n_patches * h);
-            gemm_bf16(
-                stream,
-                cublaslt.as_ref(),
-                linear.as_ref(),
-                patch_embedding,
-                &patches_bf16.as_view(),
-                &mut emb,
-                n_patches,
-                h,
-                patch_vals,
-            )?;
+            let mut patches_bf16_host =
+                Vec::with_capacity(n_patches.min(VIT_MLP_CHUNK_PATCHES) * patch_vals);
+            let mut p0 = 0usize;
+            while p0 < n_patches {
+                let pc = (n_patches - p0).min(VIT_MLP_CHUNK_PATCHES);
+                let src = &img.patches[p0 * patch_vals..(p0 + pc) * patch_vals];
+                patches_bf16_host.clear();
+                patches_bf16_host.extend(src.iter().map(|&v| bf16::from_f32(v)));
+                let mut patches_bf16 = s.wide.slice_mut(..pc * patch_vals);
+                stream.memcpy_htod(&patches_bf16_host, &mut patches_bf16)?;
+                let mut emb = s.x.slice_mut(p0 * h..(p0 + pc) * h);
+                gemm_bf16(
+                    stream,
+                    cublaslt.as_ref(),
+                    linear.as_ref(),
+                    patch_embedding,
+                    &patches_bf16.as_view(),
+                    &mut emb,
+                    pc,
+                    h,
+                    patch_vals,
+                )?;
+                p0 += pc;
+            }
         }
 
         // 2. Add 4-tap bilinear interpolated position embeddings.
         launch_add_pos_embed(
             stream,
             &kernels.add_pos_embed,
-            s.x_a.device_ptr_mut(stream).0,
+            s.x.device_ptr_mut(stream).0,
             position_table.device_ptr(stream).0,
             d_interp_idx.device_ptr(stream).0,
             d_interp_w.device_ptr(stream).0,
@@ -1065,14 +1119,14 @@ impl MuseGlimmerVisionCuda {
             h as u32,
         )?;
 
-        // 3. ln_pre -> s.x_b, then window reorder s.x_b[window_index] -> s.x_a.
+        // 3. ln_pre -> s.aux, then window reorder s.aux[window_index] -> s.x.
         launch_layernorm(
             stream,
             &kernels.layernorm,
-            s.x_a.device_ptr(stream).0,
+            s.x.device_ptr(stream).0,
             ln_pre_w.device_ptr(stream).0,
             ln_pre_b.device_ptr(stream).0,
-            s.x_b.device_ptr_mut(stream).0,
+            s.aux.device_ptr_mut(stream).0,
             n_patches as u32,
             h as u32,
             cfg.layer_norm_eps,
@@ -1080,8 +1134,8 @@ impl MuseGlimmerVisionCuda {
         launch_permute_rows(
             stream,
             &kernels.permute_rows,
-            s.x_b.device_ptr(stream).0,
-            s.x_a.device_ptr_mut(stream).0,
+            s.aux.device_ptr(stream).0,
+            s.x.device_ptr_mut(stream).0,
             d_win_idx.device_ptr(stream).0,
             n_patches as u32,
             h as u32,
@@ -1092,16 +1146,16 @@ impl MuseGlimmerVisionCuda {
         let n_full_tiles = (full_tiles_h.len() / 4) as u32;
         let n_win_tiles = (win_tiles_h.len() / 4) as u32;
 
-        // 4. 50 ViT encoder layers (residual lives in s.x_a).
+        // 4. 50 ViT encoder layers (residual lives in s.x).
         for (layer_idx, layer) in layers.iter().enumerate() {
-            // norm1(x_a) -> xn
+            // norm1(x) -> aux
             launch_layernorm(
                 stream,
                 &kernels.layernorm,
-                s.x_a.device_ptr(stream).0,
+                s.x.device_ptr(stream).0,
                 layer.norm1_w.device_ptr(stream).0,
                 layer.norm1_b.device_ptr(stream).0,
-                s.xn.device_ptr_mut(stream).0,
+                s.aux.device_ptr_mut(stream).0,
                 n_patches as u32,
                 h as u32,
                 cfg.layer_norm_eps,
@@ -1109,7 +1163,7 @@ impl MuseGlimmerVisionCuda {
 
             // Q, K, V projections + bias.
             {
-                let xn_v = s.xn.slice(..n_patches * h);
+                let xn_v = s.aux.slice(..n_patches * h);
                 let mut q_v = s.q.slice_mut(..n_patches * h);
                 run_linear(
                     stream,
@@ -1187,7 +1241,7 @@ impl MuseGlimmerVisionCuda {
                 head_dim as u32,
             )?;
 
-            // Bidirectional window or full attention -> s.attn_out.
+            // Bidirectional window or full attention -> s.aux (reusing `xn` buffer).
             let is_full = cfg.is_full_attention[layer_idx];
             let (tiles_ptr, num_tiles) = if is_full {
                 (d_full_tiles.device_ptr(stream).0, n_full_tiles)
@@ -1200,7 +1254,7 @@ impl MuseGlimmerVisionCuda {
                 s.q.device_ptr(stream).0,
                 s.k.device_ptr(stream).0,
                 s.v.device_ptr(stream).0,
-                s.attn_out.device_ptr_mut(stream).0,
+                s.aux.device_ptr_mut(stream).0,
                 tiles_ptr,
                 num_tiles,
                 num_heads as u32,
@@ -1209,10 +1263,10 @@ impl MuseGlimmerVisionCuda {
                 attn_smem_bytes as u32,
             )?;
 
-            // attn.proj(attn_out) -> xn, then x_a += bf16(xn + proj_bias).
+            // attn.proj(aux) -> q (Q is dead), then x += bf16(q + proj_bias).
             {
-                let ao_v = s.attn_out.slice(..n_patches * h);
-                let mut xn_v = s.xn.slice_mut(..n_patches * h);
+                let ao_v = s.aux.slice(..n_patches * h);
+                let mut proj_v = s.q.slice_mut(..n_patches * h);
                 run_linear(
                     stream,
                     kernels,
@@ -1221,91 +1275,96 @@ impl MuseGlimmerVisionCuda {
                     &layer.proj,
                     w_bf16_scratch,
                     &ao_v,
-                    &mut xn_v,
+                    &mut proj_v,
                     n_patches,
                 )?;
             }
             launch_add_bias_residual(
                 stream,
                 &kernels.add_bias_residual,
-                s.x_a.device_ptr_mut(stream).0,
-                s.xn.device_ptr(stream).0,
+                s.x.device_ptr_mut(stream).0,
+                s.q.device_ptr(stream).0,
                 layer.proj_bias.device_ptr(stream).0,
                 n_patches as u32,
                 h as u32,
             )?;
 
-            // norm2(x_a) -> xn
+            // norm2(x) -> aux
             launch_layernorm(
                 stream,
                 &kernels.layernorm,
-                s.x_a.device_ptr(stream).0,
+                s.x.device_ptr(stream).0,
                 layer.norm2_w.device_ptr(stream).0,
                 layer.norm2_b.device_ptr(stream).0,
-                s.xn.device_ptr_mut(stream).0,
+                s.aux.device_ptr_mut(stream).0,
                 n_patches as u32,
                 h as u32,
                 cfg.layer_norm_eps,
             )?;
 
-            // mlp.fc1(xn) -> wide, then + fc1_bias + GELU.
-            {
-                let xn_v = s.xn.slice(..n_patches * h);
-                let mut wide_v = s.wide.slice_mut(..n_patches * inter);
-                run_linear(
+            // Chunked MLP: fc1 -> +fc1_bias + GELU -> fc2 -> +fc2_bias + residual, bounded by
+            // `VIT_MLP_CHUNK_PATCHES` (`2048`) so `s.wide` stays <= 35 MiB even at 4K.
+            let mut p0 = 0usize;
+            while p0 < n_patches {
+                let pc = (n_patches - p0).min(VIT_MLP_CHUNK_PATCHES);
+                {
+                    let xn_v = s.aux.slice(p0 * h..(p0 + pc) * h);
+                    let mut wide_v = s.wide.slice_mut(..pc * inter);
+                    run_linear(
+                        stream,
+                        kernels,
+                        cublaslt.as_ref(),
+                        linear.as_ref(),
+                        &layer.fc1,
+                        w_bf16_scratch,
+                        &xn_v,
+                        &mut wide_v,
+                        pc,
+                    )?;
+                }
+                launch_add_bias_gelu(
                     stream,
-                    kernels,
-                    cublaslt.as_ref(),
-                    linear.as_ref(),
-                    &layer.fc1,
-                    w_bf16_scratch,
-                    &xn_v,
-                    &mut wide_v,
-                    n_patches,
+                    &kernels.add_bias_gelu,
+                    s.wide.device_ptr_mut(stream).0,
+                    layer.fc1_bias.device_ptr(stream).0,
+                    pc as u32,
+                    inter as u32,
                 )?;
-            }
-            launch_add_bias_gelu(
-                stream,
-                &kernels.add_bias_gelu,
-                s.wide.device_ptr_mut(stream).0,
-                layer.fc1_bias.device_ptr(stream).0,
-                n_patches as u32,
-                inter as u32,
-            )?;
-
-            // mlp.fc2(wide) -> xn, then x_a += bf16(xn + fc2_bias).
-            {
-                let wide_v = s.wide.slice(..n_patches * inter);
-                let mut xn_v = s.xn.slice_mut(..n_patches * h);
-                run_linear(
+                {
+                    let wide_v = s.wide.slice(..pc * inter);
+                    let mut out_v = s.q.slice_mut(..pc * h);
+                    run_linear(
+                        stream,
+                        kernels,
+                        cublaslt.as_ref(),
+                        linear.as_ref(),
+                        &layer.fc2,
+                        w_bf16_scratch,
+                        &wide_v,
+                        &mut out_v,
+                        pc,
+                    )?;
+                }
+                let x_off = (p0 * h * 2) as u64;
+                launch_add_bias_residual(
                     stream,
-                    kernels,
-                    cublaslt.as_ref(),
-                    linear.as_ref(),
-                    &layer.fc2,
-                    w_bf16_scratch,
-                    &wide_v,
-                    &mut xn_v,
-                    n_patches,
+                    &kernels.add_bias_residual,
+                    s.x.device_ptr_mut(stream).0 + x_off,
+                    s.q.device_ptr(stream).0,
+                    layer.fc2_bias.device_ptr(stream).0,
+                    pc as u32,
+                    h as u32,
                 )?;
+                p0 += pc;
             }
-            launch_add_bias_residual(
-                stream,
-                &kernels.add_bias_residual,
-                s.x_a.device_ptr_mut(stream).0,
-                s.xn.device_ptr(stream).0,
-                layer.fc2_bias.device_ptr(stream).0,
-                n_patches as u32,
-                h as u32,
-            )?;
         }
 
-        // 5. Reverse window permutation x_a[reverse_index] -> x_b, then ln_post(x_b) -> x_a.
+        // 5. Reverse window permutation x[reverse_index] -> aux, then ln_post(aux) -> x.
         launch_permute_rows(
             stream,
             &kernels.permute_rows,
-            s.x_a.device_ptr(stream).0,
-            s.x_b.device_ptr_mut(stream).0,
+            s.x.device_ptr(stream).0,
+            s.aux.device_ptr_mut(stream).0,
             d_rev_idx.device_ptr(stream).0,
             n_patches as u32,
             h as u32,
@@ -1313,20 +1372,20 @@ impl MuseGlimmerVisionCuda {
         launch_layernorm(
             stream,
             &kernels.layernorm,
-            s.x_b.device_ptr(stream).0,
+            s.aux.device_ptr(stream).0,
             ln_post_w.device_ptr(stream).0,
             ln_post_b.device_ptr(stream).0,
-            s.x_a.device_ptr_mut(stream).0,
+            s.x.device_ptr_mut(stream).0,
             n_patches as u32,
             h as u32,
             cfg.layer_norm_eps,
         )?;
 
-        // 6. 2x2 channel-major pixel_shuffle: [N, 1536] (s.x_a) -> [tokens, 6144] (s.q).
+        // 6. 2x2 channel-major pixel_shuffle: [N, 1536] (s.x) -> [tokens, 6144] (s.q).
         launch_pixel_shuffle(
             stream,
             &kernels.pixel_shuffle,
-            s.x_a.device_ptr(stream).0,
+            s.x.device_ptr(stream).0,
             s.q.device_ptr_mut(stream).0,
             img.grid_h as u32,
             img.grid_w as u32,
@@ -1382,38 +1441,54 @@ impl MuseGlimmerVisionCuda {
             proj_h as u32,
         )?;
 
-        // 8. vision_projection: [tokens, 4096] -> [tokens, 6656] (s.wide).
-        {
-            let a2_v = s.v.slice(..tokens * proj_h);
-            let mut proj_v = s.wide.slice_mut(..tokens * cfg.text_hidden_size);
-            run_linear(
+        // 8 & 9. Chunked vision_projection ([tc, 4096] -> [tc, 6656] in s.wide) +
+        //        perception_emb_norm (weightless RMSNorm) -> out_bytes.
+        let mut t0 = 0usize;
+        while t0 < tokens {
+            let tc = (tokens - t0).min(VIT_MLP_CHUNK_PATCHES);
+            {
+                let a2_v = s.v.slice(t0 * proj_h..(t0 + tc) * proj_h);
+                let mut proj_v = s.wide.slice_mut(..tc * cfg.text_hidden_size);
+                run_linear(
+                    stream,
+                    kernels,
+                    cublaslt.as_ref(),
+                    linear.as_ref(),
+                    vision_projection,
+                    w_bf16_scratch,
+                    &a2_v,
+                    &mut proj_v,
+                    tc,
+                )?;
+            }
+            let out_off = (t0 * cfg.text_hidden_size * 2) as u64;
+            launch_rmsnorm_weightless(
                 stream,
-                kernels,
-                cublaslt.as_ref(),
-                linear.as_ref(),
-                vision_projection,
-                w_bf16_scratch,
-                &a2_v,
-                &mut proj_v,
-                tokens,
+                &kernels.rmsnorm_weightless,
+                s.wide.device_ptr(stream).0,
+                out_bytes.device_ptr_mut(stream).0 + out_off,
+                tc as u32,
+                cfg.text_hidden_size as u32,
+                cfg.perception_norm_eps,
             )?;
+            t0 += tc;
         }
 
-        // 9. perception_emb_norm (weightless RMSNorm, eps = text_config.rms_norm_eps) -> out_bytes.
-        launch_rmsnorm_weightless(
-            stream,
-            &kernels.rmsnorm_weightless,
-            s.wide.device_ptr(stream).0,
-            out_bytes.device_ptr_mut(stream).0,
-            tokens as u32,
-            cfg.text_hidden_size as u32,
-            cfg.perception_norm_eps,
-        )?;
-
-        // Synchronize before temporary host-uploaded index slices drop.
+        // Synchronize before temporary host-uploaded index slices and `self.scratch` drop.
         stream.synchronize()?;
 
         Ok(out_bytes)
+    }
+}
+
+/// Returns unused stream-ordered memory pool pages back to the CUDA driver so idle VRAM drops
+/// immediately after transient `VisionScratch` allocations are released.
+fn trim_cuda_mem_pool(stream: &CudaStream) {
+    let ctx = stream.context();
+    // SAFETY: `ctx.cu_device()` is the active device for this live CUDA stream/context.
+    if let Ok(pool) = unsafe { cudarc::driver::result::device::get_mem_pool(ctx.cu_device()) } {
+        // SAFETY: `pool` is the device's default memory pool; trimming to 0 frees only unused pages.
+        let _ = unsafe { cudarc::driver::sys::cuMemPoolTrimTo(pool, 0) };
     }
 }
 
@@ -1667,21 +1742,6 @@ const fn lcfg(
         block_dim: block,
         shared_mem_bytes,
     }
-}
-
-fn launch_f32_to_bf16(
-    stream: &CudaStream,
-    func: &CudaFunction,
-    in_ptr: u64,
-    out_ptr: u64,
-    n: u32,
-) -> Result<()> {
-    let mut args = KernelArgs::default();
-    args.u64(in_ptr);
-    args.u64(out_ptr);
-    args.u32(n);
-    // SAFETY: pointers and element count match `mg_vis_f32_to_bf16`.
-    unsafe { args.launch(stream, func, lcfg((n.div_ceil(256), 1, 1), (256, 1, 1), 0)) }
 }
 
 fn launch_dequant_mxfp8(
@@ -2050,14 +2110,23 @@ mod tests {
         let gpu = Gpu::new(0)?;
         let mut vision = MuseGlimmerVisionCuda::load(&gpu, &model_dir)?;
 
-        // Test both single-window (24x32 -> 192 tokens) and multi-window (36x40 -> 360 tokens).
-        for (grid_h, grid_w) in [(24usize, 32usize), (36usize, 40usize)] {
+        // Test single-window (24x32 -> 192 tokens), multi-window (36x40 -> 360 tokens), and
+        // worst-case 4K (128x128 -> 4096 tokens, 16,384 raw patches).
+        for (grid_h, grid_w) in [(24usize, 32usize), (36usize, 40usize), (128usize, 128usize)] {
             let prepared = synthetic_prepared_image(grid_h, grid_w);
             // Warmup + timed run.
             let _ = vision.encode_image_bf16(&prepared)?;
+            assert!(
+                vision.scratch.is_none(),
+                "VisionScratch must be released immediately after encode_image_bf16"
+            );
             let t0 = Instant::now();
             let out_gpu = vision.encode_image_bf16(&prepared)?;
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(
+                vision.scratch.is_none(),
+                "VisionScratch must be released immediately after encode_image_bf16"
+            );
 
             let expected_bytes = prepared.merged_tokens * vision.config().text_hidden_size * 2;
             assert_eq!(out_gpu.len(), expected_bytes);
@@ -2082,14 +2151,17 @@ mod tests {
                 "expected post-perception_emb_norm RMS ~ 1.0, got {rms}"
             );
             eprintln!(
-                "[muse-glimmer-vision-cuda] test ok: {grid_h}x{grid_w} -> {} merged tokens -> [{}, {}] BF16, rms={:.4}, range=[{:.3}, {:.3}], weight_vram={:.2} GiB, latency={:.2} ms",
+                "[muse-glimmer-vision-cuda] test ok: {grid_h}x{grid_w} -> {} merged tokens -> [{}, {}] BF16, rms={:.4}, range=[{:.3}, {:.3}], weight_vram={:.2} GiB, dequant_scratch={:.2} MiB, worst_case_scratch={:.2} MiB, latency={:.2} ms",
                 prepared.merged_tokens,
                 prepared.merged_tokens,
                 vision.config().text_hidden_size,
                 rms,
                 min_v,
                 max_v,
-                vision.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                vision.weight_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                vision.dequant_scratch_bytes() as f64 / (1024.0 * 1024.0),
+                MuseGlimmerVisionCuda::worst_case_scratch_bytes(vision.config()) as f64
+                    / (1024.0 * 1024.0),
                 elapsed_ms,
             );
         }

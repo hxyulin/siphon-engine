@@ -6,11 +6,18 @@ use std::{path::Path, sync::Arc, time::Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr as _, LaunchConfig,
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr as _, LaunchConfig, sys,
 };
+use half::bf16;
 use safetensors::Dtype;
+pub use siphon::muse_glimmer::MuseGlimmerKvMode;
 use siphon::{
-    Checkpoint, MuseGlimmerConfig, MuseGlimmerDflashConfig, SamplingParams, vision::PreparedImage,
+    BatchMedia, BatchModel, BatchPrefillResult, Checkpoint, MuseGlimmerConfig,
+    MuseGlimmerDflashConfig, MuseGlimmerVramBudget, SamplingParams, SpecStepOutput,
+    muse_glimmer::{
+        MG_DEFAULT_PREFILL_CHUNK, MG_MAX_ATTN_PART_SLOTS, MG_MAX_LOGIT_ROWS, MG_SWA_RING_EXTRA,
+    },
+    vision::PreparedImage,
 };
 use siphon_kernels::{ModelKernelProfile, MuseGlimmerProfile};
 
@@ -20,23 +27,24 @@ use crate::{
 };
 
 /// Default prefill chunk size on NVIDIA CUDA GPUs.
-pub const DEFAULT_MG_CUDA_PREFILL_CHUNK: usize = 512;
+pub const DEFAULT_MG_CUDA_PREFILL_CHUNK: usize = MG_DEFAULT_PREFILL_CHUNK;
 
 /// Maximum rows held simultaneously in the `[rows, vocab]` FP32 logits scratch buffer.
-const MAX_MG_LOGIT_ROWS: usize = 64;
+const MAX_MG_LOGIT_ROWS: usize = MG_MAX_LOGIT_ROWS;
 
 /// Maximum `n_toks * n_splits` slots allocated in the Split-K attention partial buffers.
-const MAX_MG_ATTN_PART_SLOTS: usize = 1024;
+const MAX_MG_ATTN_PART_SLOTS: usize = MG_MAX_ATTN_PART_SLOTS;
 
-/// Global NoPE KV cache precision for the 13 full-attention layers (39 SWA-2048 layers stay BF16).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MuseGlimmerKvMode {
-    /// QAT-trained unit-scale NVFP4 (`block_size=16`, `global_scale=1.0`, `3,744 B/tok`, `3.66 GiB @ 1M`).
-    #[default]
-    Nvfp4,
-    /// Unquantized BF16 global KV cache (`13,312 B/tok`).
-    Bf16,
-}
+/// Extra SWA ring slots beyond `sliding_window` (`2048 -> 2080`) so 16-token DFlash-2 verify
+/// blocks never overwrite live historical SWA KV entries on draft rejection.
+const SWA_RING_EXTRA: usize = MG_SWA_RING_EXTRA;
+
+/// Maximum number of host-RAM SWA+DFlash prefix snapshots retained per slot in the LRU cache.
+const MAX_SWA_SNAPSHOTS: usize = 6;
+
+/// Default dynamic decode headroom kept for an active slot when trimming excess reservation
+/// to admit a concurrent request into the shared global KV pool.
+const SHARED_KV_ACTIVE_HEADROOM: usize = 2048;
 
 /// Result of one DFlash-2 speculative draft + target verify round.
 #[derive(Debug, Clone)]
@@ -89,7 +97,6 @@ impl KernelArgsExt for KernelArgs {
 
 struct MgKernels {
     _module: Arc<CudaModule>,
-    embed_nvfp4: CudaFunction,
     rmsnorm_bf16: CudaFunction,
     post_norm_add_rmsnorm: CudaFunction,
     gemv_nvfp4: CudaFunction,
@@ -111,11 +118,16 @@ struct MgKernels {
     lm_head_nvfp4_w4a4: CudaFunction,
     lm_head_nvfp4: CudaFunction,
     gemm_bf16: CudaFunction,
+    gemm_bf16_small_n: CudaFunction,
     qk_norm_rope_kv_bf16: CudaFunction,
     qk_norm_kv_nvfp4: CudaFunction,
     gqa_attn_bf16: CudaFunction,
     gqa_attn_nvfp4_splitk: CudaFunction,
     gqa_attn_splitk_reduce: CudaFunction,
+    qk_norm_rope_kv_bf16_batched: CudaFunction,
+    qk_norm_kv_nvfp4_batched: CudaFunction,
+    gqa_attn_bf16_batched: CudaFunction,
+    gqa_attn_nvfp4_splitk_batched: CudaFunction,
     swiglu_bf16: CudaFunction,
     add_inplace_bf16: CudaFunction,
     argmax_f32: CudaFunction,
@@ -124,8 +136,6 @@ struct MgKernels {
     dflash_conv_apply: CudaFunction,
     dflash_attn_bf16: CudaFunction,
     dflash_topk_vocab: CudaFunction,
-    dflash_selector_score: CudaFunction,
-    dflash_pack_taps: CudaFunction,
 }
 
 impl MgKernels {
@@ -133,7 +143,6 @@ impl MgKernels {
         let module = modules.load(ctx, "muse_glimmer", None)?;
         let f = |name: &str| modules.load_function(ctx, &module, name);
         Ok(Self {
-            embed_nvfp4: f("mg_embed_nvfp4")?,
             rmsnorm_bf16: f("mg_rmsnorm_bf16")?,
             post_norm_add_rmsnorm: f("mg_post_norm_add_rmsnorm_bf16")?,
             gemv_nvfp4: f("mg_gemv_nvfp4_bf16")?,
@@ -157,11 +166,16 @@ impl MgKernels {
             lm_head_nvfp4_w4a4: f("mg_lm_head_nvfp4_w4a4_f32")?,
             lm_head_nvfp4: f("mg_lm_head_nvfp4_f32")?,
             gemm_bf16: f("mg_gemm_bf16")?,
+            gemm_bf16_small_n: f("mg_gemm_bf16_small_n")?,
             qk_norm_rope_kv_bf16: f("mg_qk_norm_rope_kv_append_bf16")?,
             qk_norm_kv_nvfp4: f("mg_qk_norm_kv_append_nvfp4")?,
             gqa_attn_bf16: f("mg_gqa_attn_bf16")?,
             gqa_attn_nvfp4_splitk: f("mg_gqa_attn_nvfp4_splitk")?,
             gqa_attn_splitk_reduce: f("mg_gqa_attn_splitk_reduce")?,
+            qk_norm_rope_kv_bf16_batched: f("mg_qk_norm_rope_kv_append_bf16_batched")?,
+            qk_norm_kv_nvfp4_batched: f("mg_qk_norm_kv_append_nvfp4_batched")?,
+            gqa_attn_bf16_batched: f("mg_gqa_attn_bf16_batched")?,
+            gqa_attn_nvfp4_splitk_batched: f("mg_gqa_attn_nvfp4_splitk_batched")?,
             swiglu_bf16: f("mg_swiglu_bf16")?,
             add_inplace_bf16: f("mg_add_inplace_bf16")?,
             argmax_f32: f("mg_argmax_f32")?,
@@ -170,10 +184,114 @@ impl MgKernels {
             dflash_conv_apply: f("mg_dflash_conv_apply")?,
             dflash_attn_bf16: f("mg_dflash_attn_bf16")?,
             dflash_topk_vocab: f("mg_dflash_topk_vocab")?,
-            dflash_selector_score: f("mg_dflash_selector_score")?,
-            dflash_pack_taps: f("mg_dflash_pack_taps")?,
             _module: module,
         })
+    }
+}
+
+const E2M1_LUT: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+#[inline]
+fn fp8_e4m3_to_f32(b: u8) -> f32 {
+    let sign = (u32::from(b) & 0x80) << 24;
+    let exp4 = (u32::from(b) >> 3) & 0xF;
+    let mant = u32::from(b) & 0x7;
+    if exp4 == 0 {
+        let mag = (mant as f32) * 0.001_953_125;
+        if sign != 0 { -mag } else { mag }
+    } else {
+        f32::from_bits(sign | ((exp4 + 120) << 23) | (mant << 20))
+    }
+}
+
+#[inline]
+const fn bf16_bits_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+/// Host-resident ModelOpt NVFP4 embedding table (`721.4 MiB` in host RAM, `0 B` VRAM).
+///
+/// Dequantizes only the requested token rows on CPU matching `mg_embed_nvfp4` bit-for-bit.
+struct HostNvfp4Table {
+    w_u8: Vec<u8>,
+    sc_u8: Vec<u8>,
+    gs2: f32,
+    vocab_size: usize,
+    hidden_size: usize,
+}
+
+impl HostNvfp4Table {
+    const fn host_byte_len(&self) -> usize {
+        self.w_u8.len() + self.sc_u8.len()
+    }
+
+    fn dequant_rows_to_bf16_bytes(
+        &self,
+        tokens: &[u32],
+        apply_norm: bool,
+        eps: f32,
+        out_bytes: &mut [u8],
+    ) -> Result<()> {
+        let h = self.hidden_size;
+        let half_h = h / 2;
+        let n_blk = h / 16;
+        let row_bytes = h * 2;
+        ensure!(
+            out_bytes.len() >= tokens.len() * row_bytes,
+            "embed staging buffer too small ({} < {})",
+            out_bytes.len(),
+            tokens.len() * row_bytes
+        );
+
+        for (row_idx, &tok) in tokens.iter().enumerate() {
+            let dst_off = row_idx * row_bytes;
+            if row_idx > 0 && tok == tokens[row_idx - 1] {
+                let prev_off = (row_idx - 1) * row_bytes;
+                out_bytes.copy_within(prev_off..prev_off + row_bytes, dst_off);
+                continue;
+            }
+            let tok_usize = tok as usize;
+            ensure!(
+                tok_usize < self.vocab_size,
+                "token id {tok} out of range for vocab_size {}",
+                self.vocab_size
+            );
+            let w_row = &self.w_u8[tok_usize * half_h..(tok_usize + 1) * half_h];
+            let s_row = &self.sc_u8[tok_usize * n_blk..(tok_usize + 1) * n_blk];
+            let dst_row = &mut out_bytes[dst_off..dst_off + row_bytes];
+
+            let mut ss = 0.0_f32;
+            for (blk, &sc_byte) in s_row.iter().enumerate() {
+                let sc = fp8_e4m3_to_f32(sc_byte) * self.gs2;
+                let w_blk = &w_row[blk * 8..(blk + 1) * 8];
+                let out_blk = &mut dst_row[blk * 32..(blk + 1) * 32];
+                for (j, &byte) in w_blk.iter().enumerate() {
+                    let v0 = E2M1_LUT[usize::from(byte & 0xF)] * sc;
+                    let v1 = E2M1_LUT[usize::from((byte >> 4) & 0xF)] * sc;
+                    let b0 = bf16::from_f32(v0).to_le_bytes();
+                    let b1 = bf16::from_f32(v1).to_le_bytes();
+                    let off = j * 4;
+                    out_blk[off] = b0[0];
+                    out_blk[off + 1] = b0[1];
+                    out_blk[off + 2] = b1[0];
+                    out_blk[off + 3] = b1[1];
+                    if apply_norm {
+                        ss = v0.mul_add(v0, ss);
+                        ss = v1.mul_add(v1, ss);
+                    }
+                }
+            }
+            if apply_norm {
+                let inv = 1.0_f32 / (ss / h as f32 + eps).sqrt();
+                for chunk in dst_row.as_chunks_mut::<2>().0 {
+                    let bits = u16::from_le_bytes(*chunk);
+                    *chunk = bf16::from_f32(bf16_bits_to_f32(bits) * inv).to_le_bytes();
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -242,7 +360,7 @@ impl TargetLayerWeights {
 }
 
 struct TargetWeights {
-    embed_tokens: Nvfp4Linear,
+    embed_tokens: HostNvfp4Table,
     layers: Vec<TargetLayerWeights>,
     final_norm: CudaSlice<u8>,
     lm_head: Nvfp4Linear,
@@ -259,13 +377,8 @@ impl TargetWeights {
         let kv_w = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
 
-        let embed_tokens = load_nvfp4(
-            stream,
-            &ckpt,
-            &format!("{pfx}embed_tokens"),
-            cfg.vocab_size,
-            h,
-        )?;
+        let embed_tokens =
+            load_nvfp4_host(&ckpt, &format!("{pfx}embed_tokens"), cfg.vocab_size, h)?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let lp = format!("{pfx}layers.{l}.");
@@ -303,17 +416,17 @@ impl TargetWeights {
         let lm_head = load_nvfp4(stream, &ckpt, "lm_head", cfg.vocab_size, h)?;
         stream.synchronize()?;
 
-        let total_bytes = embed_tokens.byte_len()
-            + layers
-                .iter()
-                .map(TargetLayerWeights::byte_len)
-                .sum::<usize>()
+        let total_bytes = layers
+            .iter()
+            .map(TargetLayerWeights::byte_len)
+            .sum::<usize>()
             + final_norm.len()
             + lm_head.byte_len();
         eprintln!(
-            "[muse-glimmer-cuda] loaded {} layers ({:.2} GiB W4A16_NVFP4 text weights) in {:.2}s",
+            "[muse-glimmer-cuda] loaded {} layers ({:.2} GiB VRAM W4A16_NVFP4 text weights; {:.1} MiB host embed_tokens) in {:.2}s",
             cfg.num_hidden_layers,
             total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            embed_tokens.host_byte_len() as f64 / (1024.0 * 1024.0),
             t0.elapsed().as_secs_f64(),
         );
         Ok(Self {
@@ -355,16 +468,13 @@ struct Dflash2CudaState {
     final_norm: CudaSlice<u8>,
     layers: Vec<DflashLayerWeights>,
     sel_hidden_proj: CudaSlice<u8>,
-    sel_pred_cb: CudaSlice<u8>,
-    sel_succ_cb: CudaSlice<u8>,
+    /// Host-resident candidate selector predecessor codebook (`[vocab, 256]` BF16, `98.7 MiB` RAM, `0 B` VRAM).
+    sel_pred_cb: Vec<u16>,
+    /// Host-resident candidate selector successor codebook (`[vocab, 256]` BF16, `98.7 MiB` RAM, `0 B` VRAM).
+    sel_succ_cb: Vec<u16>,
     kv_k: Vec<CudaSlice<u8>>,
     kv_v: Vec<CudaSlice<u8>>,
-    tap_bufs: Vec<CudaSlice<u8>>,
     packed_taps: CudaSlice<u8>,
-    ctx_hidden: CudaSlice<u8>,
-    ctx_k_tmp: CudaSlice<u8>,
-    ctx_v_tmp: CudaSlice<u8>,
-    blk_toks: CudaSlice<u32>,
     blk_h: CudaSlice<u8>,
     blk_norm: CudaSlice<u8>,
     blk_conv_delta: CudaSlice<u8>,
@@ -379,16 +489,40 @@ struct Dflash2CudaState {
     blk_up: CudaSlice<u8>,
     blk_swiglu: CudaSlice<u8>,
     blk_down: CudaSlice<u8>,
-    draft_logits: CudaSlice<f32>,
     top_ids: CudaSlice<u32>,
     top_vals: CudaSlice<f32>,
     h_proj: CudaSlice<u8>,
-    sel_scores: CudaSlice<f32>,
     ctx_len: usize,
     total_bytes: usize,
 }
 
 impl Dflash2CudaState {
+    fn kv_vram_bytes(&self) -> usize {
+        self.kv_k.iter().map(CudaSlice::len).sum::<usize>()
+            + self.kv_v.iter().map(CudaSlice::len).sum::<usize>()
+    }
+
+    fn scratch_vram_bytes(&self) -> usize {
+        self.packed_taps.len()
+            + self.blk_h.len()
+            + self.blk_norm.len()
+            + self.blk_conv_delta.len()
+            + self.blk_conv_in.len()
+            + self.blk_conv_out.len()
+            + self.blk_q.len()
+            + self.blk_k.len()
+            + self.blk_v.len()
+            + self.blk_attn_out.len()
+            + self.blk_o_out.len()
+            + self.blk_gate.len()
+            + self.blk_up.len()
+            + self.blk_swiglu.len()
+            + self.blk_down.len()
+            + self.top_ids.len() * 4
+            + self.top_vals.len() * 4
+            + self.h_proj.len()
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "loads all DFlash-2 weights and allocates block + SWA ring GPU buffers"
@@ -537,19 +671,18 @@ impl Dflash2CudaState {
             "candidate_selector.hidden_projection.weight",
             &[cfg.selector_rank, h],
         )?;
-        let sel_pred_cb = load_bf16(
-            stream,
+        let sel_pred_cb = load_bf16_host_u16(
             &ckpt,
             "candidate_selector.predecessor_codebook",
             &[cfg.vocab_size, cfg.selector_rank],
         )?;
-        let sel_succ_cb = load_bf16(
-            stream,
+        let sel_succ_cb = load_bf16_host_u16(
             &ckpt,
             "candidate_selector.successor_codebook",
             &[cfg.vocab_size, cfg.selector_rank],
         )?;
-        w_bytes += sel_hidden_proj.len() + sel_pred_cb.len() + sel_succ_cb.len();
+        w_bytes += sel_hidden_proj.len();
+        let host_cb_bytes = (sel_pred_cb.len() + sel_succ_cb.len()) * 2;
 
         let ring_bytes = cfg.sliding_window * kv_w * 2;
         let mut kv_k = Vec::with_capacity(cfg.num_hidden_layers);
@@ -558,20 +691,18 @@ impl Dflash2CudaState {
             kv_k.push(stream.alloc_zeros::<u8>(ring_bytes)?);
             kv_v.push(stream.alloc_zeros::<u8>(ring_bytes)?);
         }
-        let mut tap_bufs = Vec::with_capacity(5);
-        for _ in 0..5 {
-            tap_bufs.push(stream.alloc_zeros::<u8>(max_chunk * h * 2)?);
-        }
         let b = cfg.block_size;
         let n_slots = cfg.num_draft_tokens();
+        let mlp_gate_up_len = if cfg.is_nvfp4 { 1 } else { b * inter * 2 };
         stream.synchronize()?;
 
         eprintln!(
-            "[muse-glimmer-cuda] loaded DFlash-2 drafter ({} layers, {}, block={}, {:.2} GiB) in {:.2}s",
+            "[muse-glimmer-cuda] loaded DFlash-2 drafter ({} layers, {}, block={}, {:.2} GiB VRAM; {:.1} MiB host selector codebooks) in {:.2}s",
             cfg.num_hidden_layers,
             if cfg.is_nvfp4 { "W4A16_NVFP4" } else { "BF16" },
             cfg.block_size,
             w_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            host_cb_bytes as f64 / (1024.0 * 1024.0),
             t0.elapsed().as_secs_f64(),
         );
 
@@ -586,12 +717,7 @@ impl Dflash2CudaState {
             sel_succ_cb,
             kv_k,
             kv_v,
-            tap_bufs,
             packed_taps: stream.alloc_zeros::<u8>(max_chunk * 5 * h * 2)?,
-            ctx_hidden: stream.alloc_zeros::<u8>(max_chunk * h * 2)?,
-            ctx_k_tmp: stream.alloc_zeros::<u8>(max_chunk * kv_w * 2)?,
-            ctx_v_tmp: stream.alloc_zeros::<u8>(max_chunk * kv_w * 2)?,
-            blk_toks: stream.alloc_zeros::<u32>(b)?,
             blk_h: stream.alloc_zeros::<u8>(b * h * 2)?,
             blk_norm: stream.alloc_zeros::<u8>(b * h * 2)?,
             blk_conv_delta: stream.alloc_zeros::<u8>(b * conv_coeffs * 2)?,
@@ -602,15 +728,13 @@ impl Dflash2CudaState {
             blk_v: stream.alloc_zeros::<u8>(b * kv_w * 2)?,
             blk_attn_out: stream.alloc_zeros::<u8>(b * q_w * 2)?,
             blk_o_out: stream.alloc_zeros::<u8>(b * h * 2)?,
-            blk_gate: stream.alloc_zeros::<u8>(b * inter * 2)?,
-            blk_up: stream.alloc_zeros::<u8>(b * inter * 2)?,
+            blk_gate: stream.alloc_zeros::<u8>(mlp_gate_up_len)?,
+            blk_up: stream.alloc_zeros::<u8>(mlp_gate_up_len)?,
             blk_swiglu: stream.alloc_zeros::<u8>(b * inter * 2)?,
             blk_down: stream.alloc_zeros::<u8>(b * h * 2)?,
-            draft_logits: stream.alloc_zeros::<f32>(n_slots * target_cfg.vocab_size)?,
             top_ids: stream.alloc_zeros::<u32>(n_slots * 16)?,
             top_vals: stream.alloc_zeros::<f32>(n_slots * 16)?,
             h_proj: stream.alloc_zeros::<u8>(n_slots * 256 * 2)?,
-            sel_scores: stream.alloc_zeros::<f32>(n_slots * 16 * 16)?,
             ctx_len: 0,
             total_bytes: w_bytes,
         })
@@ -634,15 +758,79 @@ enum LayerKvCache {
     },
 }
 
-/// Exact GPU snapshot of the 39 SWA-2048 target rings and optional 5 DFlash-2 SWA rings
-/// (~90 MiB VRAM total), enabling O(1) bit-exact multi-turn prefix reuse up to 1M tokens while
-/// the 13 global linear KV layers stay untouched in place.
+impl LayerKvCache {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::SwaBf16 { k, v } | Self::GlobalBf16 { k, v } => k.len() + v.len(),
+            Self::GlobalNvfp4 {
+                k_u8,
+                k_sc,
+                v_u8,
+                v_sc,
+            } => k_u8.len() + k_sc.len() + v_u8.len() + v_sc.len(),
+        }
+    }
+}
+
+/// Host-RAM snapshot of the 39 SWA-2048 (+32 slack) target rings and optional 5 DFlash-2 SWA rings
+/// (`0 B` VRAM, `~119 MiB` host RAM per entry), enabling O(1) bit-exact multi-turn prefix reuse
+/// up to 1M tokens while the 13 global linear KV layers stay untouched in place.
 struct SwaPrefixSnapshot {
     tokens: Vec<u32>,
-    swa_k: Vec<CudaSlice<u8>>,
-    swa_v: Vec<CudaSlice<u8>>,
-    dflash_k: Vec<CudaSlice<u8>>,
-    dflash_v: Vec<CudaSlice<u8>>,
+    swa_k: Vec<Vec<u8>>,
+    swa_v: Vec<Vec<u8>>,
+    dflash_k: Vec<Vec<u8>>,
+    dflash_v: Vec<Vec<u8>>,
+}
+
+/// Per-slot KV position, dynamic global-KV slab reservation, and host-RAM prefix cache state.
+struct SlotKvState {
+    /// Whether a request is currently running in this slot (`false` once released, though
+    /// `live_tokens` and `swa_snaps` remain warm for prefix reuse until overwritten).
+    active: bool,
+    /// Current token count stored in this slot (`0..=global_limit()`).
+    pos: usize,
+    /// Start token offset inside the shared global KV pool (`0..total_kv_cap`).
+    global_base: usize,
+    /// Exclusive end token offset reserved for this slot inside `[0..total_kv_cap]`.
+    global_end: usize,
+    /// Cache keys currently stored in this slot's KV (`len == pos`).
+    live_tokens: Vec<u32>,
+    /// Host-RAM LRU of SWA (+ DFlash for slot 0) prefix snapshots (`0 B` VRAM).
+    swa_snaps: Vec<SwaPrefixSnapshot>,
+    /// Per-slot PRNG state used by `BatchModel` sampling.
+    rng_state: u64,
+}
+
+impl SlotKvState {
+    fn new(global_base: usize, global_end: usize) -> Self {
+        Self {
+            active: false,
+            pos: 0,
+            global_base,
+            global_end,
+            live_tokens: Vec::new(),
+            swa_snaps: Vec::with_capacity(MAX_SWA_SNAPSHOTS),
+            rng_state: 0,
+        }
+    }
+
+    #[inline]
+    const fn global_limit(&self) -> usize {
+        self.global_end.saturating_sub(self.global_base)
+    }
+
+    fn invalidate(&mut self) {
+        self.pos = 0;
+        self.live_tokens.clear();
+        self.swa_snaps.clear();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ForwardKvMode<'a> {
+    SingleSlot { slot: usize, pos0: usize },
+    BatchedSlots { slots: &'a [usize] },
 }
 
 /// Complete NVIDIA CUDA runtime for Meta Muse Glimmer 1.5 (+ optional DFlash-2 & 1M NVFP4 KV).
@@ -653,12 +841,13 @@ pub struct MuseGlimmerCudaModel {
     kernels: MgKernels,
     kv_mode: MuseGlimmerKvMode,
     capacity: usize,
+    max_batch: usize,
+    swa_ring_cap: usize,
+    swa_slot_bytes: usize,
     max_chunk: usize,
-    pos: usize,
-    live_tokens: Vec<u32>,
-    swa_snap: Option<SwaPrefixSnapshot>,
+    slots: Vec<SlotKvState>,
     kv_caches: Vec<LayerKvCache>,
-    tok_buf: CudaSlice<u32>,
+    embed_staging: Vec<u8>,
     residual: CudaSlice<u8>,
     normed: CudaSlice<u8>,
     q_buf: CudaSlice<u8>,
@@ -681,6 +870,8 @@ pub struct MuseGlimmerCudaModel {
     sample_out_accept: CudaSlice<u32>,
     sample_out_corr: CudaSlice<u32>,
     sample_out_bonus: CudaSlice<u32>,
+    batch_pos_ids: CudaSlice<u32>,
+    batch_slot_offsets: CudaSlice<u32>,
     use_w4a4: bool,
     use_w4a4_mlp_prefill: bool,
     lm_head_w4a4: bool,
@@ -689,17 +880,31 @@ pub struct MuseGlimmerCudaModel {
 }
 
 impl MuseGlimmerCudaModel {
-    /// Creates a CUDA Muse Glimmer 1.5 engine with optional DFlash-2 drafter directory.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "loads Muse Glimmer config, weights, KV caches, and scratch buffers"
-    )]
+    /// Creates a single-stream CUDA Muse Glimmer 1.5 engine with optional DFlash-2 drafter.
     pub fn new(
         model_dir: impl AsRef<Path>,
         dflash_dir: Option<&Path>,
         kv_mode: MuseGlimmerKvMode,
         capacity: usize,
     ) -> Result<Self> {
+        Self::new_batched(model_dir, dflash_dir, kv_mode, capacity, 1)
+    }
+
+    /// Creates a CUDA Muse Glimmer 1.5 engine with up to `max_batch` concurrent request slots
+    /// (`1..=16`) sharing a contiguous `capacity`-token global KV pool (with dedicated per-slot
+    /// SWA-2048+32 rings and optional solo DFlash-2 drafter on slot 0).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads Muse Glimmer config, weights, multi-slot KV caches, and scratch buffers"
+    )]
+    pub fn new_batched(
+        model_dir: impl AsRef<Path>,
+        dflash_dir: Option<&Path>,
+        kv_mode: MuseGlimmerKvMode,
+        capacity: usize,
+        max_batch: usize,
+    ) -> Result<Self> {
+        let max_batch = max_batch.clamp(1, MAX_MG_LOGIT_ROWS);
         let cfg = MuseGlimmerConfig::load(model_dir.as_ref())?;
         let gpu = Gpu::new(0)?;
         let profile = ModelKernelProfile::MuseGlimmer(MuseGlimmerProfile {
@@ -714,17 +919,19 @@ impl MuseGlimmerCudaModel {
         let weights = TargetWeights::load(stream, model_dir.as_ref(), &cfg)?;
         let max_chunk = DEFAULT_MG_CUDA_PREFILL_CHUNK;
         let cap = capacity.max(cfg.sliding_window);
+        let swa_ring_cap = cfg.sliding_window + SWA_RING_EXTRA;
 
         let kv_w = cfg.num_key_value_heads * cfg.head_dim;
         let q_w = cfg.num_attention_heads * cfg.head_dim;
         let h = cfg.hidden_size;
         let inter = cfg.intermediate_size;
+        let swa_slot_bytes = swa_ring_cap * kv_w * 2;
 
         let mut kv_caches = Vec::with_capacity(cfg.num_hidden_layers);
         let mut kv_bytes = 0usize;
         for &is_swa in &cfg.is_sliding {
             if is_swa {
-                let bytes = cfg.sliding_window * kv_w * 2;
+                let bytes = swa_slot_bytes * max_batch;
                 kv_bytes += bytes * 2;
                 kv_caches.push(LayerKvCache::SwaBf16 {
                     k: stream.alloc_zeros::<u8>(bytes)?,
@@ -755,14 +962,15 @@ impl MuseGlimmerCudaModel {
             }
         }
         eprintln!(
-            "[muse-glimmer-cuda] allocated KV caches (cap={}, mode={:?}): {:.2} GiB VRAM",
+            "[muse-glimmer-cuda] allocated KV caches (cap={}, streams={}, swa_ring={}, mode={:?}): {:.2} GiB VRAM",
             cap,
+            max_batch,
+            swa_ring_cap,
             kv_mode,
             kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         );
 
         let part_slots = MAX_MG_ATTN_PART_SLOTS.max(max_chunk);
-        let max_k = (5 * h).max(inter);
         // Exact k256 Split-K W4A16 (0-ULP, 1.58-1.61 TB/s on RTX 5090) is default for decode on
         // both sm_120a and sm_89; Blackwell QAT-exact W4A4 MLP prefill (601 TFLOPS) is default
         // on sm_120a (opt-out via SIPHON_MG_W4A4_PREFILL=0); full W4A4 remains opt-in via
@@ -781,9 +989,32 @@ impl MuseGlimmerCudaModel {
         let max_df_blk = dflash.as_ref().map_or(16, |d| d.cfg.block_size.max(16));
         let max_df_slots = max_df_blk.saturating_sub(1).max(1);
         let max_df_cand = dflash.as_ref().map_or(16, |d| d.cfg.selector_top_k.max(16));
+        if let Some(df) = dflash.as_ref() {
+            ensure!(
+                df.cfg.block_size <= logit_rows,
+                "DFlash-2 block_size ({}) exceeds MAX_MG_LOGIT_ROWS ({logit_rows})",
+                df.cfg.block_size
+            );
+        }
 
-        Ok(Self {
-            tok_buf: stream.alloc_zeros::<u32>(max_chunk)?,
+        let (act_q_u8_len, act_q_sc_len, act_q_outer_len) = if use_w4a4 {
+            let max_k = (5 * h).max(inter);
+            (max_chunk * (max_k / 2), max_chunk * (max_k / 16), max_chunk)
+        } else if use_w4a4_mlp_prefill {
+            let max_k = inter.max(h);
+            (max_chunk * (max_k / 2), max_chunk * (max_k / 16), max_chunk)
+        } else {
+            (1, 1, 1)
+        };
+
+        let mut slots = Vec::with_capacity(max_batch);
+        slots.push(SlotKvState::new(0, cap));
+        for _ in 1..max_batch {
+            slots.push(SlotKvState::new(0, 0));
+        }
+
+        let model = Self {
+            embed_staging: vec![0u8; max_chunk * h * 2],
             residual: stream.alloc_zeros::<u8>(max_chunk * h * 2)?,
             normed: stream.alloc_zeros::<u8>(max_chunk * h * 2)?,
             q_buf: stream.alloc_zeros::<u8>(max_chunk * q_w * 2)?,
@@ -798,15 +1029,17 @@ impl MuseGlimmerCudaModel {
             part_ml: stream.alloc_zeros::<f32>(part_slots * cfg.num_attention_heads * 2)?,
             logits: stream.alloc_zeros::<f32>(logit_rows * cfg.vocab_size)?,
             argmax_ids: stream.alloc_zeros::<u32>(logit_rows)?,
-            act_q_u8: stream.alloc_zeros::<u8>(max_chunk * (max_k / 2))?,
-            act_q_sc: stream.alloc_zeros::<u8>(max_chunk * (max_k / 16))?,
-            act_q_outer: stream.alloc_zeros::<f32>(max_chunk)?,
+            act_q_u8: stream.alloc_zeros::<u8>(act_q_u8_len)?,
+            act_q_sc: stream.alloc_zeros::<u8>(act_q_sc_len)?,
+            act_q_outer: stream.alloc_zeros::<f32>(act_q_outer_len)?,
             sample_draft_toks: stream.alloc_zeros::<u32>(max_df_slots)?,
             sample_q_rows: stream.alloc_zeros::<f32>(max_df_slots * max_df_cand)?,
             sample_rng_u: stream.alloc_zeros::<f32>(max_df_blk * 2)?,
             sample_out_accept: stream.alloc_zeros::<u32>(max_df_slots)?,
             sample_out_corr: stream.alloc_zeros::<u32>(max_df_slots)?,
             sample_out_bonus: stream.alloc_zeros::<u32>(1)?,
+            batch_pos_ids: stream.alloc_zeros::<u32>(logit_rows)?,
+            batch_slot_offsets: stream.alloc_zeros::<u32>(logit_rows)?,
             use_w4a4,
             use_w4a4_mlp_prefill,
             lm_head_w4a4,
@@ -816,14 +1049,148 @@ impl MuseGlimmerCudaModel {
             kernels,
             kv_mode,
             capacity: cap,
+            max_batch,
+            swa_ring_cap,
+            swa_slot_bytes,
             max_chunk,
-            pos: 0,
-            live_tokens: Vec::new(),
-            swa_snap: None,
+            slots,
             kv_caches,
             dflash,
             vision: None,
-        })
+        };
+        model.verify_vram_budget()?;
+        Ok(model)
+    }
+
+    /// Formal static VRAM budget for the current engine configuration.
+    #[must_use]
+    pub fn vram_budget(&self) -> MuseGlimmerVramBudget {
+        MuseGlimmerVramBudget::compute(
+            &self.cfg,
+            self.dflash.as_ref().map(|d| &d.cfg),
+            self.vision.as_ref().map(MuseGlimmerVisionCuda::config),
+            self.capacity,
+            self.max_batch,
+            self.kv_mode,
+        )
+    }
+
+    /// Exact sum of currently allocated persistent GPU device bytes across weights, KV, and scratch.
+    #[must_use]
+    pub fn actual_allocated_vram_bytes(&self) -> usize {
+        self.weights.total_bytes
+            + self.dflash.as_ref().map_or(0, |d| d.total_bytes)
+            + self
+                .vision
+                .as_ref()
+                .map_or(0, |v| v.weight_vram_bytes() + v.dequant_scratch_bytes())
+            + self.actual_kv_vram_bytes()
+            + self.actual_target_scratch_vram_bytes()
+            + self
+                .dflash
+                .as_ref()
+                .map_or(0, Dflash2CudaState::scratch_vram_bytes)
+    }
+
+    fn actual_kv_vram_bytes(&self) -> usize {
+        self.kv_caches
+            .iter()
+            .map(LayerKvCache::byte_len)
+            .sum::<usize>()
+            + self
+                .dflash
+                .as_ref()
+                .map_or(0, Dflash2CudaState::kv_vram_bytes)
+    }
+
+    fn actual_target_scratch_vram_bytes(&self) -> usize {
+        self.residual.len()
+            + self.normed.len()
+            + self.q_buf.len()
+            + self.k_buf.len()
+            + self.v_buf.len()
+            + self.gate_buf.len()
+            + self.attn_out.len()
+            + self.sub_out.len()
+            + self.mlp_act.len()
+            + self.part_o.len() * 4
+            + self.part_ml.len() * 4
+            + self.logits.len() * 4
+            + self.argmax_ids.len() * 4
+            + self.act_q_u8.len()
+            + self.act_q_sc.len()
+            + self.act_q_outer.len() * 4
+            + self.sample_draft_toks.len() * 4
+            + self.sample_q_rows.len() * 4
+            + self.sample_rng_u.len() * 4
+            + self.sample_out_accept.len() * 4
+            + self.sample_out_corr.len() * 4
+            + self.sample_out_bonus.len() * 4
+            + self.batch_pos_ids.len() * 4
+            + self.batch_slot_offsets.len() * 4
+    }
+
+    fn verify_vram_budget(&self) -> Result<()> {
+        let budget = self.vram_budget();
+        let actual_target_w = self.weights.total_bytes;
+        let actual_df_w = self.dflash.as_ref().map_or(0, |d| d.total_bytes);
+        let actual_vis_w = self
+            .vision
+            .as_ref()
+            .map_or(0, |v| v.weight_vram_bytes() + v.dequant_scratch_bytes());
+        let actual_kv = self.actual_kv_vram_bytes();
+        let actual_target_s = self.actual_target_scratch_vram_bytes();
+        let actual_df_s = self
+            .dflash
+            .as_ref()
+            .map_or(0, Dflash2CudaState::scratch_vram_bytes);
+        let actual_total = self.actual_allocated_vram_bytes();
+
+        ensure!(
+            actual_target_w <= budget.target_weights_vram,
+            "target weights VRAM ({actual_target_w}) exceeded static budget ({})",
+            budget.target_weights_vram
+        );
+        ensure!(
+            actual_df_w <= budget.dflash_weights_vram,
+            "DFlash-2 weights VRAM ({actual_df_w}) exceeded static budget ({})",
+            budget.dflash_weights_vram
+        );
+        ensure!(
+            actual_vis_w <= budget.vision_weights_vram,
+            "vision weights VRAM ({actual_vis_w}) exceeded static budget ({})",
+            budget.vision_weights_vram
+        );
+        ensure!(
+            actual_kv <= budget.kv_cache_vram,
+            "KV cache VRAM ({actual_kv}) exceeded static budget ({})",
+            budget.kv_cache_vram
+        );
+        ensure!(
+            actual_target_s <= budget.target_scratch_vram,
+            "target scratch VRAM ({actual_target_s}) exceeded static budget ({})",
+            budget.target_scratch_vram
+        );
+        ensure!(
+            actual_df_s <= budget.dflash_scratch_vram,
+            "DFlash-2 scratch VRAM ({actual_df_s}) exceeded static budget ({})",
+            budget.dflash_scratch_vram
+        );
+        ensure!(
+            actual_total <= budget.allocated_idle_vram_bytes(),
+            "total allocated idle VRAM ({actual_total}) exceeded static budget ({})",
+            budget.allocated_idle_vram_bytes()
+        );
+
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        eprintln!(
+            "[muse-glimmer-cuda] VRAM budget verified: actual_idle={:.3} GiB <= static_alloc={:.3} GiB | idle_bound={:.3} GiB | worst_case_4k_peak_bound={:.3} GiB",
+            actual_total as f64 / gib,
+            budget.allocated_idle_vram_bytes() as f64 / gib,
+            budget.idle_vram_bytes() as f64 / gib,
+            budget.worst_case_peak_vram_bytes() as f64 / gib,
+        );
+        Ok(())
     }
 
     /// GPU marketing name.
@@ -863,6 +1230,7 @@ impl MuseGlimmerCudaModel {
     pub fn attach_vision(&mut self, model_dir: impl AsRef<Path>) -> Result<()> {
         let vis = MuseGlimmerVisionCuda::load(&self.gpu, model_dir.as_ref())?;
         self.vision = Some(vis);
+        self.verify_vram_budget()?;
         Ok(())
     }
 
@@ -872,127 +1240,380 @@ impl MuseGlimmerCudaModel {
         self.vision.is_some()
     }
 
-    /// Current sequence position.
+    /// Maximum concurrent request slots allocated on this engine.
     #[must_use]
-    pub const fn position(&self) -> usize {
-        self.pos
+    pub const fn max_batch(&self) -> usize {
+        self.max_batch
     }
 
-    /// Resets KV positions for a fresh sequence.
+    /// Aggregate global KV token capacity shared across all slots.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Current sequence position of slot 0.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.slots[0].pos
+    }
+
+    /// Resets KV positions for a fresh sequence on slot 0.
     pub fn reset(&mut self) {
-        self.pos = 0;
-        self.live_tokens.clear();
-        if let Some(df) = self.dflash.as_mut() {
+        self.reset_slot(0);
+    }
+
+    fn reset_slot(&mut self, slot: usize) {
+        self.slots[slot].pos = 0;
+        self.slots[slot].live_tokens.clear();
+        if slot == 0
+            && let Some(df) = self.dflash.as_mut()
+        {
             df.ctx_len = 0;
         }
     }
 
-    /// Captures the 39 SWA-2048 target rings and optional 5 DFlash-2 SWA rings into the
-    /// reusable GPU prefix snapshot (`~90 MiB` VRAM, `<0.1 ms` DtoD).
-    fn capture_swa_snapshot(&mut self) -> Result<()> {
+    /// Returns sorted, non-overlapping `[start, end)` intervals currently held by active slots
+    /// other than `exclude_slot`. When `headroom` is `Some(h)`, excess unused reservation beyond
+    /// `pos + h` is released.
+    fn other_active_intervals(
+        &self,
+        exclude_slot: usize,
+        headroom: Option<usize>,
+    ) -> Vec<(usize, usize)> {
+        let mut ivs: Vec<(usize, usize)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| i != exclude_slot && s.active && s.global_end > s.global_base)
+            .map(|(_, s)| {
+                let end = match headroom {
+                    Some(h) => (s.global_base + s.pos + h).min(s.global_end),
+                    None => s.global_end,
+                };
+                (s.global_base, end)
+            })
+            .collect();
+        ivs.sort_unstable_by_key(|&(lo, _)| lo);
+        ivs
+    }
+
+    /// Computes free contiguous intervals `[lo, hi)` in `[0, self.capacity)` outside `occupied`.
+    fn free_intervals(&self, occupied: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut free = Vec::with_capacity(occupied.len() + 1);
+        let mut cursor = 0usize;
+        for &(lo, hi) in occupied {
+            if lo > cursor {
+                free.push((cursor, lo));
+            }
+            cursor = cursor.max(hi);
+        }
+        if cursor < self.capacity {
+            free.push((cursor, self.capacity));
+        }
+        free
+    }
+
+    /// Trims excess unused global KV reservations on active slots other than `exclude_slot`
+    /// down to `pos + headroom`.
+    fn trim_other_active_reservations(&mut self, exclude_slot: usize, headroom: usize) {
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if i != exclude_slot && s.active && s.global_end > s.global_base {
+                s.global_end = (s.global_base + s.pos + headroom).min(s.global_end);
+            }
+        }
+    }
+
+    /// Returns `true` if `[lo, hi)` is within `[0, self.capacity]` and disjoint from all
+    /// intervals in `occupied`.
+    fn span_is_free(&self, lo: usize, hi: usize, occupied: &[(usize, usize)]) -> bool {
+        hi <= self.capacity && occupied.iter().all(|&(a, b)| hi <= a || lo >= b)
+    }
+
+    /// Invalidates any idle slot whose warm global KV range overlaps `[lo, hi)`.
+    fn invalidate_overlapped_idle_slots(&mut self, keep_slot: usize, lo: usize, hi: usize) {
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if i == keep_slot || s.active {
+                continue;
+            }
+            let s_hi = s.global_base + s.live_tokens.len();
+            if s_hi > s.global_base && !(hi <= s.global_base || lo >= s_hi) {
+                s.invalidate();
+                s.global_base = 0;
+                s.global_end = 0;
+            }
+        }
+    }
+
+    /// Ensures `slot` has room in the shared global KV pool to append `extra` tokens beyond
+    /// its current `pos`, dynamically extending `global_end` into adjacent free space when
+    /// available.
+    fn ensure_slot_growth(&mut self, slot: usize, extra: usize) -> Result<()> {
+        let needed_end = self.slots[slot].global_base + self.slots[slot].pos + extra;
+        if needed_end <= self.slots[slot].global_end {
+            return Ok(());
+        }
+        let occupied = self.other_active_intervals(slot, None);
+        let cur_end = self.slots[slot].global_end;
+        if self.span_is_free(cur_end, needed_end, &occupied) {
+            self.slots[slot].global_end = needed_end;
+            self.invalidate_overlapped_idle_slots(slot, cur_end, needed_end);
+            return Ok(());
+        }
+        for headroom in [SHARED_KV_ACTIVE_HEADROOM, 256, 32, 0] {
+            self.trim_other_active_reservations(slot, headroom);
+            let occupied = self.other_active_intervals(slot, None);
+            if self.span_is_free(cur_end, needed_end, &occupied) {
+                self.slots[slot].global_end = needed_end;
+                self.invalidate_overlapped_idle_slots(slot, cur_end, needed_end);
+                return Ok(());
+            }
+        }
+        bail!(
+            "slot {slot} exhausted shared global KV span [{}, {}) while growing by {extra} tokens (pos={})",
+            self.slots[slot].global_base,
+            self.slots[slot].global_end,
+            self.slots[slot].pos
+        )
+    }
+
+    /// Returns `true` if `slot` can be admitted for `need_tokens` tokens in the shared global
+    /// KV pool without evicting any active slot.
+    #[must_use]
+    pub fn can_admit_slot(&self, slot: usize, need_tokens: usize) -> bool {
+        if slot >= self.max_batch || need_tokens > self.capacity {
+            return false;
+        }
+        let occupied = self.other_active_intervals(slot, Some(32));
+        let free = self.free_intervals(&occupied);
+        free.iter().any(|&(lo, hi)| hi - lo >= need_tokens)
+    }
+
+    /// Reserves a contiguous global KV span for `slot` covering at least `need_tokens`,
+    /// preserving `slot`'s existing `global_base` in place whenever possible for O(1) prefix
+    /// cache reuse. Returns `true` if the existing `global_base` was preserved.
+    fn reserve_slot_global_span(
+        &mut self,
+        slot: usize,
+        need_tokens: usize,
+        has_warm_prefix: bool,
+    ) -> Result<bool> {
+        ensure!(
+            need_tokens <= self.capacity,
+            "prompt ({need_tokens} tokens) exceeds aggregate KV capacity ({})",
+            self.capacity
+        );
+        // Adaptively trim other active slots' unused headroom (capped by a fair share of the
+        // aggregate KV pool so no single slot starves concurrent streams on small capacities).
+        let fair_headroom =
+            (self.capacity / (self.max_batch * 2).max(2)).clamp(32, SHARED_KV_ACTIVE_HEADROOM);
+        let headrooms = [fair_headroom, fair_headroom.min(256), 32];
+        let mut chosen_occupied = Vec::new();
+        let mut preserved_ok = false;
+        let mut best_gap: Option<(usize, usize)> = None;
+        for headroom in headrooms {
+            self.trim_other_active_reservations(slot, headroom);
+            let occupied = self.other_active_intervals(slot, None);
+            if has_warm_prefix {
+                let base = self.slots[slot].global_base;
+                if self.span_is_free(base, base + need_tokens, &occupied) {
+                    chosen_occupied = occupied;
+                    preserved_ok = true;
+                    break;
+                }
+            }
+            let free = self.free_intervals(&occupied);
+            if let Some(&(lo, hi)) = free
+                .iter()
+                .filter(|&&(lo, hi)| hi - lo >= need_tokens)
+                .max_by_key(|&&(lo, hi)| hi - lo)
+            {
+                best_gap = Some((lo, hi));
+                break;
+            }
+        }
+
+        if preserved_ok {
+            let base = self.slots[slot].global_base;
+            let req_end = base + need_tokens;
+            let max_end = chosen_occupied
+                .iter()
+                .find(|&&(lo, _)| lo >= base)
+                .map_or(self.capacity, |&(lo, _)| lo);
+            self.slots[slot].global_end = max_end;
+            self.slots[slot].active = true;
+            self.invalidate_overlapped_idle_slots(slot, base, req_end);
+            return Ok(true);
+        }
+
+        let Some((gap_lo, gap_hi)) = best_gap else {
+            bail!(
+                "no contiguous free global KV span of {need_tokens} tokens available for slot {slot} (capacity={})",
+                self.capacity
+            );
+        };
+
+        // Prior active slots already retain `fair_headroom` above their `pos`, so placing the
+        // new slot cleanly at `gap_lo` distributes space evenly across all `max_batch` streams.
+        let base = gap_lo;
+        self.slots[slot].invalidate();
+        self.slots[slot].global_base = base;
+        self.slots[slot].global_end = gap_hi;
+        self.slots[slot].active = true;
+        if slot == 0
+            && let Some(df) = self.dflash.as_mut()
+        {
+            df.ctx_len = 0;
+        }
+        self.invalidate_overlapped_idle_slots(slot, base, base + need_tokens);
+        Ok(false)
+    }
+
+    /// Captures the 39 SWA-2048 (+32 slack) target rings of `slot` and (for slot 0) optional
+    /// 5 DFlash-2 SWA rings into `slot`'s host-RAM LRU snapshot cache (`0 B` VRAM).
+    fn capture_swa_snapshot_for_slot(&mut self, slot: usize) -> Result<()> {
         let stream = self.gpu.stream();
         let swa_layers = self
             .kv_caches
             .iter()
             .filter(|c| matches!(c, LayerKvCache::SwaBf16 { .. }))
             .count();
-        let df_layers = self.dflash.as_ref().map_or(0, |d| d.kv_k.len());
+        let df_layers = if slot == 0 {
+            self.dflash.as_ref().map_or(0, |d| d.kv_k.len())
+        } else {
+            0
+        };
+        let swa_off = slot * self.swa_slot_bytes;
+        let swa_end = swa_off + self.swa_slot_bytes;
 
-        if self.swa_snap.is_none() {
+        // Reuse matching token-prefix slot, or evict LRU (index 0) once full, or allocate fresh.
+        let mut snap = if let Some(idx) = self.slots[slot]
+            .swa_snaps
+            .iter()
+            .position(|s| s.tokens == self.slots[slot].live_tokens)
+        {
+            self.slots[slot].swa_snaps.remove(idx)
+        } else if self.slots[slot].swa_snaps.len() >= MAX_SWA_SNAPSHOTS {
+            self.slots[slot].swa_snaps.remove(0)
+        } else {
             let mut swa_k = Vec::with_capacity(swa_layers);
             let mut swa_v = Vec::with_capacity(swa_layers);
-            for cache in &self.kv_caches {
-                if let LayerKvCache::SwaBf16 { k, v } = cache {
-                    swa_k.push(stream.alloc_zeros::<u8>(k.len())?);
-                    swa_v.push(stream.alloc_zeros::<u8>(v.len())?);
-                }
+            for _ in 0..swa_layers {
+                swa_k.push(vec![0u8; self.swa_slot_bytes]);
+                swa_v.push(vec![0u8; self.swa_slot_bytes]);
             }
             let mut dflash_k = Vec::with_capacity(df_layers);
             let mut dflash_v = Vec::with_capacity(df_layers);
-            if let Some(df) = self.dflash.as_ref() {
+            if slot == 0
+                && let Some(df) = self.dflash.as_ref()
+            {
                 for (k, v) in df.kv_k.iter().zip(df.kv_v.iter()) {
-                    dflash_k.push(stream.alloc_zeros::<u8>(k.len())?);
-                    dflash_v.push(stream.alloc_zeros::<u8>(v.len())?);
+                    dflash_k.push(vec![0u8; k.len()]);
+                    dflash_v.push(vec![0u8; v.len()]);
                 }
             }
-            self.swa_snap = Some(SwaPrefixSnapshot {
+            SwaPrefixSnapshot {
                 tokens: Vec::new(),
                 swa_k,
                 swa_v,
                 dflash_k,
                 dflash_v,
-            });
-        }
+            }
+        };
 
-        let snap = self.swa_snap.as_mut().expect("initialized");
         snap.tokens.clear();
-        snap.tokens.extend_from_slice(&self.live_tokens);
+        snap.tokens.extend_from_slice(&self.slots[slot].live_tokens);
         let mut s_idx = 0usize;
         for cache in &self.kv_caches {
             if let LayerKvCache::SwaBf16 { k, v } = cache {
-                stream.memcpy_dtod(k, &mut snap.swa_k[s_idx])?;
-                stream.memcpy_dtod(v, &mut snap.swa_v[s_idx])?;
+                stream.memcpy_dtoh(&k.slice(swa_off..swa_end), &mut snap.swa_k[s_idx])?;
+                stream.memcpy_dtoh(&v.slice(swa_off..swa_end), &mut snap.swa_v[s_idx])?;
                 s_idx += 1;
             }
         }
-        if let Some(df) = self.dflash.as_ref() {
+        if slot == 0
+            && let Some(df) = self.dflash.as_ref()
+        {
             for (i, (k, v)) in df.kv_k.iter().zip(df.kv_v.iter()).enumerate() {
-                stream.memcpy_dtod(k, &mut snap.dflash_k[i])?;
-                stream.memcpy_dtod(v, &mut snap.dflash_v[i])?;
+                stream.memcpy_dtoh(k, &mut snap.dflash_k[i])?;
+                stream.memcpy_dtoh(v, &mut snap.dflash_v[i])?;
             }
         }
+        self.slots[slot].swa_snaps.push(snap);
         Ok(())
     }
 
-    /// Restores the SWA target and DFlash-2 rings from `swa_snap` to rewind `self.pos` to
-    /// `snap.tokens.len()` while keeping the 13 global linear KV layers intact in place.
-    fn restore_swa_snapshot(&mut self) -> Result<usize> {
-        let Some(snap) = self.swa_snap.as_ref() else {
-            return Ok(0);
-        };
+    /// Restores `slot`'s SWA target rings (and DFlash-2 rings for slot 0) from `swa_snaps[idx]`
+    /// (promoting it to MRU) to rewind `slot.pos` to `snap.tokens.len()` while keeping the 13
+    /// global linear KV layers intact.
+    fn restore_swa_snapshot_for_slot(&mut self, slot: usize, idx: usize) -> Result<usize> {
+        let snap = self.slots[slot].swa_snaps.remove(idx);
         let snap_len = snap.tokens.len();
+        let swa_off = slot * self.swa_slot_bytes;
+        let swa_end = swa_off + self.swa_slot_bytes;
         let stream = self.gpu.stream();
         let mut s_idx = 0usize;
         for cache in &mut self.kv_caches {
             if let LayerKvCache::SwaBf16 { k, v } = cache {
-                stream.memcpy_dtod(&snap.swa_k[s_idx], k)?;
-                stream.memcpy_dtod(&snap.swa_v[s_idx], v)?;
+                stream.memcpy_htod(&snap.swa_k[s_idx], &mut k.slice_mut(swa_off..swa_end))?;
+                stream.memcpy_htod(&snap.swa_v[s_idx], &mut v.slice_mut(swa_off..swa_end))?;
                 s_idx += 1;
             }
         }
-        if let Some(df) = self.dflash.as_mut() {
+        if slot == 0
+            && let Some(df) = self.dflash.as_mut()
+        {
             for (i, (k, v)) in df.kv_k.iter_mut().zip(df.kv_v.iter_mut()).enumerate() {
-                stream.memcpy_dtod(&snap.dflash_k[i], k)?;
-                stream.memcpy_dtod(&snap.dflash_v[i], v)?;
+                stream.memcpy_htod(&snap.dflash_k[i], k)?;
+                stream.memcpy_htod(&snap.dflash_v[i], v)?;
             }
             df.ctx_len = snap_len;
         }
-        self.pos = snap_len;
-        self.live_tokens.truncate(snap_len);
+        self.slots[slot].pos = snap_len;
+        self.slots[slot].live_tokens.truncate(snap_len);
+        self.slots[slot].swa_snaps.push(snap);
         Ok(snap_len)
     }
 
-    /// Prefills `tokens` with exact in-place prefix caching (reusing the live KV state or the
-    /// SWA+DFlash prefix snapshot whenever `tokens` strictly extends a cached prefix) and
-    /// returns `(last_logits, cached_tokens)`.
+    /// Prefills `tokens` with exact in-place prefix caching on slot 0 (reusing live KV state
+    /// or the SWA+DFlash prefix snapshot whenever `tokens` strictly extends a cached prefix)
+    /// and returns `(last_logits, cached_tokens)`.
     pub fn prefill_cached(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, usize)> {
         self.prefill_cached_with_images(tokens, tokens, &[])
     }
 
     /// Prefills `tokens` with optional multimodal images (`(prompt_offset, &PreparedImage)`) and
-    /// exact prefix caching keyed by `cache_key` (same length as `tokens`, with `<|patch|>`
-    /// tokens replaced by per-image hashes when images are present). Returns
-    /// `(last_logits, cached_tokens)`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "prefix cache lookup, selective vision encoding, and chunked prefill with SWA snapshot"
-    )]
+    /// exact prefix caching on slot 0 keyed by `cache_key`. Returns `(last_logits, cached_tokens)`.
     pub fn prefill_cached_with_images(
         &mut self,
         tokens: &[u32],
         cache_key: &[u32],
         images: &[(usize, &PreparedImage)],
     ) -> Result<(Vec<f32>, usize)> {
+        let (logits, cached, _, _) =
+            self.prefill_slot_cached_internal(0, tokens, cache_key, images, &[])?;
+        Ok((logits, cached))
+    }
+
+    /// Prefills `tokens` into `slot` with exact multi-savepoint host-RAM prefix caching and
+    /// selective vision encoding. Returns `(last_logits, cached_tokens, vision_seconds, vision_cached)`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "shared-KV reservation, prefix cache lookup, selective vision encoding, and multi-savepoint prefill"
+    )]
+    fn prefill_slot_cached_internal(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        cache_key: &[u32],
+        images: &[(usize, &PreparedImage)],
+        save_points: &[usize],
+    ) -> Result<(Vec<f32>, usize, f64, usize)> {
+        ensure!(
+            slot < self.max_batch,
+            "slot {slot} out of bounds (max_batch={})",
+            self.max_batch
+        );
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
         ensure!(
             cache_key.len() == tokens.len(),
@@ -1006,65 +1627,92 @@ impl MuseGlimmerCudaModel {
             self.capacity
         );
 
-        let swa_win = self.cfg.sliding_window;
-        let lcp_live = self
-            .live_tokens
-            .iter()
-            .zip(cache_key.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
+        let has_warm_prefix = !self.slots[slot].live_tokens.is_empty()
+            && self.slots[slot]
+                .live_tokens
+                .first()
+                .zip(cache_key.first())
+                .is_some_and(|(a, b)| a == b);
+        let preserved = self.reserve_slot_global_span(slot, tokens.len(), has_warm_prefix)?;
 
-        // Exact reuse from live KV state:
-        // - Always exact when `lcp_live == live_tokens.len()` (strict extension of live state).
-        // - Also exact for any `lcp_live < tokens.len()` if `live_tokens.len() <= swa_win`
-        //   (no SWA ring slot in `0..lcp_live` has been overwritten by wrap-around).
-        let live_usable = if lcp_live > 0
-            && lcp_live < tokens.len()
-            && (lcp_live == self.live_tokens.len() || self.live_tokens.len() <= swa_win)
-        {
-            lcp_live
-        } else {
-            0
-        };
+        let cached_tokens = if preserved {
+            let swa_win = self.cfg.sliding_window;
+            let live_len = self.slots[slot].live_tokens.len();
+            let lcp_live = self.slots[slot]
+                .live_tokens
+                .iter()
+                .zip(cache_key.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
 
-        // Exact reuse from the 90 MiB SWA+DFlash snapshot:
-        // Valid whenever `cache_key` strictly extends `snap.tokens` AND the 13 global linear KV
-        // layers still hold `snap.tokens` untouched (`live_tokens[..snap_len] == snap.tokens`).
-        let snap_usable = self.swa_snap.as_ref().map_or(0, |snap| {
-            let n = snap.tokens.len();
-            if n > 0
-                && n < tokens.len()
-                && self.live_tokens.len() >= n
-                && self.live_tokens[..n] == snap.tokens[..]
-                && cache_key[..n] == snap.tokens[..]
+            // Exact reuse from live KV state:
+            // - Always exact when `lcp_live == live_tokens.len()` (strict extension of live state).
+            // - Also exact for any `lcp_live < tokens.len()` if `live_tokens.len() <= swa_win`
+            //   (no SWA ring slot in `0..lcp_live` has been overwritten by wrap-around).
+            let live_usable = if lcp_live > 0
+                && lcp_live < tokens.len()
+                && (lcp_live == live_len || live_len <= swa_win)
             {
-                n
+                lcp_live
             } else {
                 0
-            }
-        });
+            };
 
-        let cached_tokens = if live_usable >= snap_usable && live_usable > 0 {
-            self.pos = live_usable;
-            self.live_tokens.truncate(live_usable);
-            if let Some(df) = self.dflash.as_mut() {
-                df.ctx_len = live_usable;
+            // Exact reuse from the host-RAM SWA+DFlash LRU snapshot cache:
+            let best_snap = self.slots[slot]
+                .swa_snaps
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, snap)| {
+                    let n = snap.tokens.len();
+                    if n > 0
+                        && n < tokens.len()
+                        && live_len >= n
+                        && self.slots[slot].live_tokens[..n] == snap.tokens[..]
+                        && cache_key[..n] == snap.tokens[..]
+                    {
+                        Some((idx, n))
+                    } else {
+                        None
+                    }
+                })
+                .max_by_key(|&(_, n)| n);
+            let snap_usable = best_snap.map_or(0, |(_, n)| n);
+
+            if live_usable >= snap_usable && live_usable > 0 {
+                self.slots[slot].pos = live_usable;
+                self.slots[slot].live_tokens.truncate(live_usable);
+                if slot == 0
+                    && let Some(df) = self.dflash.as_mut()
+                {
+                    df.ctx_len = live_usable;
+                }
+                live_usable
+            } else if let Some((snap_idx, _)) = best_snap {
+                self.restore_swa_snapshot_for_slot(slot, snap_idx)?
+            } else {
+                self.reset_slot(slot);
+                0
             }
-            live_usable
-        } else if snap_usable > 0 {
-            self.restore_swa_snapshot()?
         } else {
-            self.reset();
             0
         };
 
         // Encode only images that overlap the uncached suffix `[cached_tokens..tokens.len())`.
         let mut encoded_images: Vec<(usize, CudaSlice<u8>, usize)> = Vec::new();
+        let mut vision_seconds = 0.0_f64;
+        let mut vision_cached = 0usize;
         if !images.is_empty() {
             let need_any = images
                 .iter()
                 .any(|(off, img)| off.saturating_add(img.tokens()) > cached_tokens);
+            for &(off, img) in images {
+                if off.saturating_add(img.tokens()) <= cached_tokens {
+                    vision_cached += 1;
+                }
+            }
             if need_any {
+                let t_vis = Instant::now();
                 let vis = self.vision.as_mut().context(
                     "prompt contains images, but Muse Glimmer vision encoder is not loaded (start with --vision)",
                 )?;
@@ -1075,51 +1723,76 @@ impl MuseGlimmerCudaModel {
                         encoded_images.push((off, emb, n_vis));
                     }
                 }
+                vision_seconds = t_vis.elapsed().as_secs_f64();
             }
         }
-        let vis_spans: Vec<(usize, &CudaSlice<u8>, usize)> = encoded_images
-            .iter()
-            .map(|(off, buf, n)| (*off, buf, *n))
-            .collect();
+        let had_encoded_images = !encoded_images.is_empty();
 
-        let suffix = &tokens[cached_tokens..];
-        let key_suffix = &cache_key[cached_tokens..];
-        // Capture a fresh SWA+DFlash snapshot at `tokens.len() - 1` (just before the final
-        // prompt token, so retries and multi-turn continuations that alter or extend the
-        // assistant turn header still get a full `(prompt_len - 1)` prefix cache hit!).
-        if suffix.len() >= 2 {
-            let split = suffix.len() - 1;
-            self.prefill_chunks_with_vision(
-                &suffix[..split],
-                &key_suffix[..split],
-                &vis_spans,
-                false,
-            )?;
-            self.capture_swa_snapshot()?;
-            let last_logits = self.prefill_chunks_with_vision(
-                &suffix[split..],
-                &key_suffix[split..],
+        // Build sorted snapshot boundaries strictly within `(cached_tokens, tokens.len())`:
+        // keep up to the last 2 turn-boundary `save_points` (so side-channel calls never evict
+        // the prior turn boundary) plus `tokens.len() - 1` (for exact retry/continuation reuse).
+        let mut snap_cuts: Vec<usize> = save_points
+            .iter()
+            .copied()
+            .filter(|&p| p > cached_tokens && p < tokens.len() - 1)
+            .collect();
+        snap_cuts.sort_unstable();
+        snap_cuts.dedup();
+        if snap_cuts.len() > 2 {
+            let keep_from = snap_cuts.len() - 2;
+            snap_cuts.drain(..keep_from);
+        }
+        if tokens.len() - 1 > cached_tokens {
+            snap_cuts.push(tokens.len() - 1);
+        }
+
+        let prefill_res = {
+            let vis_spans: Vec<(usize, &CudaSlice<u8>, usize)> = encoded_images
+                .iter()
+                .map(|(off, buf, n)| (*off, buf, *n))
+                .collect();
+            let mut cursor = cached_tokens;
+            for cut in snap_cuts {
+                if cut > cursor {
+                    self.prefill_chunks_for_slot(
+                        slot,
+                        &tokens[cursor..cut],
+                        &cache_key[cursor..cut],
+                        &vis_spans,
+                        false,
+                    )?;
+                    self.capture_swa_snapshot_for_slot(slot)?;
+                    cursor = cut;
+                }
+            }
+            if cursor == tokens.len() - 1
+                && self.slots[slot].pos > 0
+                && !self.slots[slot]
+                    .swa_snaps
+                    .iter()
+                    .any(|s| s.tokens == self.slots[slot].live_tokens)
+            {
+                self.capture_swa_snapshot_for_slot(slot)?;
+            }
+            self.prefill_chunks_for_slot(
+                slot,
+                &tokens[cursor..],
+                &cache_key[cursor..],
                 &vis_spans,
                 true,
-            )?;
-            Ok((last_logits, cached_tokens))
-        } else {
-            if self.pos > 0
-                && self
-                    .swa_snap
-                    .as_ref()
-                    .is_none_or(|s| s.tokens.len() != self.pos)
-            {
-                self.capture_swa_snapshot()?;
-            }
-            let last_logits =
-                self.prefill_chunks_with_vision(suffix, key_suffix, &vis_spans, true)?;
-            Ok((last_logits, cached_tokens))
+            )
+        };
+        drop(encoded_images);
+        if had_encoded_images {
+            let _ = self.gpu.trim_mem_pool();
         }
+        let last_logits = prefill_res?;
+        Ok((last_logits, cached_tokens, vision_seconds, vision_cached))
     }
 
-    fn prefill_chunks_with_vision(
+    fn prefill_chunks_for_slot(
         &mut self,
+        slot: usize,
         tokens: &[u32],
         cache_keys: &[u32],
         vision_spans: &[(usize, &CudaSlice<u8>, usize)],
@@ -1132,20 +1805,20 @@ impl MuseGlimmerCudaModel {
             let chunk = &tokens[offset..end];
             let key_chunk = &cache_keys[offset..end];
             let is_last = return_last_logits && end == tokens.len();
-            let pos0 = self.pos;
+            let pos0 = self.slots[slot].pos;
             self.forward_target_chunk_with_vision(
                 chunk,
-                pos0,
+                ForwardKvMode::SingleSlot { slot, pos0 },
                 is_last,
                 false,
                 false,
                 vision_spans,
             )?;
-            if self.dflash.is_some() {
+            if slot == 0 && self.dflash.is_some() {
                 self.commit_dflash_context(pos0, chunk.len())?;
             }
-            self.pos += chunk.len();
-            self.live_tokens.extend_from_slice(key_chunk);
+            self.slots[slot].pos += chunk.len();
+            self.slots[slot].live_tokens.extend_from_slice(key_chunk);
             if is_last {
                 let v = self.cfg.vocab_size;
                 let mut host = vec![0.0_f32; v];
@@ -1159,58 +1832,30 @@ impl MuseGlimmerCudaModel {
         Ok(last_logits)
     }
 
-    /// Prefills `tokens` in chunks, committing DFlash-2 context KV if attached, and returns
-    /// the last token's FP32 logits (`[vocab_size]`).
+    /// Prefills `tokens` in chunks on slot 0, committing DFlash-2 context KV if attached, and
+    /// returns the last token's FP32 logits (`[vocab_size]`).
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
-        ensure!(
-            self.pos + tokens.len() <= self.capacity,
-            "prefill exceeds capacity {}",
-            self.capacity
-        );
-        let mut last_logits = Vec::new();
-        let mut offset = 0usize;
-        while offset < tokens.len() {
-            let chunk = &tokens[offset..(offset + self.max_chunk).min(tokens.len())];
-            let is_last = offset + chunk.len() == tokens.len();
-            let pos0 = self.pos;
-            self.forward_target_chunk(chunk, pos0, is_last, false, false)?;
-            if self.dflash.is_some() {
-                self.commit_dflash_context(pos0, chunk.len())?;
-            }
-            self.pos += chunk.len();
-            self.live_tokens.extend_from_slice(chunk);
-            if is_last {
-                let v = self.cfg.vocab_size;
-                let mut host = vec![0.0_f32; v];
-                self.gpu
-                    .stream()
-                    .memcpy_dtoh(&self.logits.slice(0..v), &mut host)?;
-                last_logits = host;
-            }
-            offset += chunk.len();
-        }
-        Ok(last_logits)
+        self.ensure_slot_growth(0, tokens.len())?;
+        self.slots[0].active = true;
+        self.prefill_chunks_for_slot(0, tokens, tokens, &[], true)
     }
 
-    /// Prefills `tokens` and returns logits for EVERY position (`[tokens.len() * vocab_size]`).
+    /// Prefills `tokens` on slot 0 and returns logits for EVERY position (`[tokens.len() * vocab_size]`).
     pub fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
-        ensure!(
-            self.pos + tokens.len() <= self.capacity,
-            "prefill exceeds capacity {}",
-            self.capacity
-        );
+        self.ensure_slot_growth(0, tokens.len())?;
+        self.slots[0].active = true;
         let v = self.cfg.vocab_size;
         let logit_chunk = self.max_chunk.min(MAX_MG_LOGIT_ROWS);
         let mut all = Vec::with_capacity(tokens.len() * v);
         let mut offset = 0usize;
         while offset < tokens.len() {
             let chunk = &tokens[offset..(offset + logit_chunk).min(tokens.len())];
-            let pos0 = self.pos;
+            let pos0 = self.slots[0].pos;
             self.forward_target_chunk(chunk, pos0, true, true, false)?;
-            self.pos += chunk.len();
-            self.live_tokens.extend_from_slice(chunk);
+            self.slots[0].pos += chunk.len();
+            self.slots[0].live_tokens.extend_from_slice(chunk);
             let mut host = vec![0.0_f32; chunk.len() * v];
             self.gpu
                 .stream()
@@ -1221,16 +1866,16 @@ impl MuseGlimmerCudaModel {
         Ok(all)
     }
 
-    /// Runs a single target decode step at `self.pos` and returns the FP32 logits vector.
+    /// Runs a single target decode step at slot 0's `pos` and returns the FP32 logits vector.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
-        ensure!(self.pos < self.capacity, "KV capacity exceeded");
-        let pos0 = self.pos;
+        self.ensure_slot_growth(0, 1)?;
+        let pos0 = self.slots[0].pos;
         self.forward_target_chunk(&[token], pos0, true, true, false)?;
         if self.dflash.is_some() {
             self.commit_dflash_context(pos0, 1)?;
         }
-        self.pos += 1;
-        self.live_tokens.push(token);
+        self.slots[0].pos += 1;
+        self.slots[0].live_tokens.push(token);
         let v = self.cfg.vocab_size;
         let mut host = vec![0.0_f32; v];
         self.gpu
@@ -1239,16 +1884,16 @@ impl MuseGlimmerCudaModel {
         Ok(host)
     }
 
-    /// Runs a single target decode step with GPU-side greedy argmax (copies only 4 bytes DtoH).
+    /// Runs a single target decode step on slot 0 with GPU-side greedy argmax (copies 4 B DtoH).
     pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
-        ensure!(self.pos < self.capacity, "KV capacity exceeded");
-        let pos0 = self.pos;
+        self.ensure_slot_growth(0, 1)?;
+        let pos0 = self.slots[0].pos;
         self.forward_target_chunk(&[token], pos0, true, true, true)?;
         if self.dflash.is_some() {
             self.commit_dflash_context(pos0, 1)?;
         }
-        self.pos += 1;
-        self.live_tokens.push(token);
+        self.slots[0].pos += 1;
+        self.slots[0].live_tokens.push(token);
         let mut out = [0u32; 1];
         self.gpu
             .stream()
@@ -1256,7 +1901,70 @@ impl MuseGlimmerCudaModel {
         Ok(out[0])
     }
 
-    /// Runs one DFlash-2 speculative draft + target verify round anchored at `anchor_tok`.
+    /// Runs one batched plain decode step across `slots` (`1..=max_batch`), reading all 52 dense
+    /// layers + `lm_head` once for the entire batch, and returns one next token ID per slot.
+    pub fn step_batch_tokens(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        samplings: &[SamplingParams],
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            !slots.is_empty() && slots.len() == tokens.len() && slots.len() == samplings.len(),
+            "step_batch_tokens requires equal non-empty slots/tokens/samplings lengths"
+        );
+        ensure!(
+            slots.len() <= MAX_MG_LOGIT_ROWS,
+            "batch size {} exceeds MAX_MG_LOGIT_ROWS ({MAX_MG_LOGIT_ROWS})",
+            slots.len()
+        );
+        for &s in slots {
+            ensure!(
+                s < self.max_batch,
+                "slot {s} out of bounds (max_batch={})",
+                self.max_batch
+            );
+            self.ensure_slot_growth(s, 1)?;
+        }
+
+        let all_greedy = samplings.iter().all(|s| s.is_greedy());
+        self.forward_target_chunk_with_vision(
+            tokens,
+            ForwardKvMode::BatchedSlots { slots },
+            true,
+            true,
+            all_greedy,
+            &[],
+        )?;
+
+        for (&s, &tok) in slots.iter().zip(tokens.iter()) {
+            self.slots[s].pos += 1;
+            self.slots[s].live_tokens.push(tok);
+        }
+
+        let b = slots.len();
+        if all_greedy {
+            let mut ids = vec![0u32; b];
+            self.gpu
+                .stream()
+                .memcpy_dtoh(&self.argmax_ids.slice(0..b), &mut ids)?;
+            Ok(ids)
+        } else {
+            let v = self.cfg.vocab_size;
+            let mut host = vec![0.0_f32; b * v];
+            self.gpu
+                .stream()
+                .memcpy_dtoh(&self.logits.slice(0..b * v), &mut host)?;
+            let mut out = Vec::with_capacity(b);
+            for (bi, (&s, samp)) in slots.iter().zip(samplings.iter()).enumerate() {
+                let row = &host[bi * v..(bi + 1) * v];
+                out.push(sample_logits_host(row, samp, &mut self.slots[s].rng_state));
+            }
+            Ok(out)
+        }
+    }
+
+    /// Runs one DFlash-2 speculative draft + target verify round anchored at `anchor_tok` on slot 0.
     #[expect(
         clippy::too_many_lines,
         reason = "complete DFlash-2 draft, selector walk, target verify, and GPU top-k/top-p sampling round"
@@ -1275,7 +1983,7 @@ impl MuseGlimmerCudaModel {
         let top_k = df.cfg.selector_top_k;
         let vocab = self.cfg.vocab_size;
 
-        if self.pos + blk_size > self.capacity {
+        if self.ensure_slot_growth(0, blk_size).is_err() {
             let logits = self.step(anchor_tok)?;
             let next = sample_logits_host(&logits, sampling, rng);
             return Ok(Dflash2StepResult {
@@ -1287,28 +1995,41 @@ impl MuseGlimmerCudaModel {
 
         self.run_dflash_draft_gpu(anchor_tok)?;
 
-        let (cand_ids, scores) = {
+        let (draft_toks, draft_q_rows) = {
             let df = self.dflash.as_ref().expect("checked");
+            let rank = df.cfg.selector_rank;
             let mut ids = vec![0u32; n_slots * top_k];
-            let mut sc = vec![0.0_f32; n_slots * top_k * top_k];
+            let mut vals = vec![0.0_f32; n_slots * top_k];
+            let mut h_proj_bytes = vec![0u8; n_slots * rank * 2];
             let stream = self.gpu.stream();
             stream.memcpy_dtoh(&df.top_ids, &mut ids)?;
-            stream.memcpy_dtoh(&df.sel_scores, &mut sc)?;
-            (ids, sc)
+            stream.memcpy_dtoh(&df.top_vals, &mut vals)?;
+            stream.memcpy_dtoh(&df.h_proj, &mut h_proj_bytes)?;
+            let h_proj_u16: Vec<u16> = h_proj_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            walk_selector_lattice_host(
+                anchor_tok,
+                &ids,
+                &vals,
+                &h_proj_u16,
+                &df.sel_pred_cb,
+                &df.sel_succ_cb,
+                n_slots,
+                top_k,
+                rank,
+                sampling.temperature,
+                rng,
+            )
         };
-        let (draft_toks, draft_q_rows) = walk_selector_lattice(
-            &cand_ids,
-            &scores,
-            n_slots,
-            top_k,
-            sampling.temperature,
-            rng,
-        );
 
         let mut verify_toks = Vec::with_capacity(blk_size);
         verify_toks.push(anchor_tok);
         verify_toks.extend_from_slice(&draft_toks);
-        let pos0 = self.pos;
+        let pos0 = self.slots[0].pos;
         let greedy = sampling.temperature <= 0.0;
         self.forward_target_chunk(&verify_toks, pos0, true, true, greedy)?;
 
@@ -1407,8 +2128,10 @@ impl MuseGlimmerCudaModel {
 
         let n_commit = accepted + 1;
         self.commit_dflash_context(pos0, n_commit)?;
-        self.pos += n_commit;
-        self.live_tokens.extend_from_slice(&verify_toks[..n_commit]);
+        self.slots[0].pos += n_commit;
+        self.slots[0]
+            .live_tokens
+            .extend_from_slice(&verify_toks[..n_commit]);
 
         Ok(Dflash2StepResult {
             emitted,
@@ -1427,7 +2150,7 @@ impl MuseGlimmerCudaModel {
     ) -> Result<()> {
         self.forward_target_chunk_with_vision(
             tokens,
-            pos0,
+            ForwardKvMode::SingleSlot { slot: 0, pos0 },
             compute_logits,
             all_rows_logits,
             run_argmax,
@@ -1437,12 +2160,12 @@ impl MuseGlimmerCudaModel {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "launches full 52-layer Muse Glimmer CUDA forward pass on one stream"
+        reason = "launches full 52-layer Muse Glimmer CUDA forward pass (single-slot or batched)"
     )]
     fn forward_target_chunk_with_vision(
         &mut self,
         tokens: &[u32],
-        pos0: usize,
+        kv_mode: ForwardKvMode<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,
@@ -1450,38 +2173,48 @@ impl MuseGlimmerCudaModel {
     ) -> Result<()> {
         let n_toks = tokens.len();
         let h = self.cfg.hidden_size;
+        let q_w = self.cfg.num_attention_heads * self.cfg.head_dim;
+        let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
         let vocab = self.cfg.vocab_size;
         let stream = self.gpu.stream();
         let w4a4_on = self.use_w4a4 && n_toks > 1;
+        let w4a4_prefill_on = w4a4_on || (self.use_w4a4_mlp_prefill && n_toks >= 32);
         let aq_u8 = self.act_q_u8.device_ptr(stream).0;
         let aq_sc = self.act_q_sc.device_ptr(stream).0;
         let aq_out = self.act_q_outer.device_ptr(stream).0;
 
-        stream.memcpy_htod(tokens, &mut self.tok_buf.slice_mut(0..n_toks))?;
-
-        // 1. NVFP4 embed_tokens + weightless RMSNorm (apply_norm = 1)
-        let mut args = KernelArgs::default();
-        args.arg(self.tok_buf.device_ptr(stream).0)
-            .arg(self.weights.embed_tokens.w_u8.device_ptr(stream).0)
-            .arg(self.weights.embed_tokens.sc_u8.device_ptr(stream).0)
-            .arg(self.residual.device_ptr(stream).0)
-            .arg(self.weights.embed_tokens.gs2)
-            .arg(self.cfg.rms_norm_eps)
-            .arg(h as u32)
-            .arg(n_toks as u32)
-            .arg(1u32);
-        // SAFETY: arguments match `mg_embed_nvfp4` signature in `stdlib/muse_glimmer.lam`.
-        unsafe {
-            args.launch(
-                stream,
-                &self.kernels.embed_nvfp4,
-                lcfg((n_toks as u32, 1, 1), (256, 1, 1)),
+        // Upload per-slot positions & global KV offsets once for batched decode steps.
+        if let ForwardKvMode::BatchedSlots { slots } = kv_mode {
+            let pos_host: Vec<u32> = slots.iter().map(|&s| self.slots[s].pos as u32).collect();
+            let off_host: Vec<u32> = slots
+                .iter()
+                .map(|&s| self.slots[s].global_base as u32)
+                .collect();
+            stream.memcpy_htod(&pos_host, &mut self.batch_pos_ids.slice_mut(0..slots.len()))?;
+            stream.memcpy_htod(
+                &off_host,
+                &mut self.batch_slot_offsets.slice_mut(0..slots.len()),
             )?;
         }
 
+        // 1. Host-resident NVFP4 embed_tokens + weightless RMSNorm (apply_norm = true) -> upload BF16.
+        let embed_bytes = n_toks * h * 2;
+        self.weights.embed_tokens.dequant_rows_to_bf16_bytes(
+            tokens,
+            true,
+            self.cfg.rms_norm_eps,
+            &mut self.embed_staging[..embed_bytes],
+        )?;
+        stream.memcpy_htod(
+            &self.embed_staging[..embed_bytes],
+            &mut self.residual.slice_mut(0..embed_bytes),
+        )?;
+
         // Splice encoded vision patch embeddings (already weightless-RMSNormed BF16) over any
         // `<|patch|>` token positions overlapping `[pos0, pos0 + n_toks)`.
-        if !vision_spans.is_empty() {
+        if !vision_spans.is_empty()
+            && let ForwardKvMode::SingleSlot { pos0, .. } = kv_mode
+        {
             let chunk_end = pos0 + n_toks;
             let row_bytes = h * 2;
             for &(span_start, emb_buf, span_len) in vision_spans {
@@ -1513,21 +2246,43 @@ impl MuseGlimmerCudaModel {
             1,
         )?;
 
-        let tap_ids: Vec<usize> = self
-            .dflash
-            .as_ref()
-            .map(|d| d.cfg.target_layer_ids.clone())
-            .unwrap_or_default();
+        let capture_taps = matches!(kv_mode, ForwardKvMode::SingleSlot { slot: 0, .. });
+        let tap_ids: Vec<usize> = if capture_taps {
+            self.dflash
+                .as_ref()
+                .map(|d| d.cfg.target_layer_ids.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         for l in 0..self.cfg.num_hidden_layers {
             if let Some(tap_idx) = tap_ids.iter().position(|&id| id == l)
                 && let Some(df) = self.dflash.as_mut()
             {
-                let bytes = n_toks * h * 2;
-                stream.memcpy_dtod(
-                    &self.residual.slice(0..bytes),
-                    &mut df.tap_bufs[tap_idx].slice_mut(0..bytes),
-                )?;
+                let row_bytes = h * 2;
+                let copy = sys::CUDA_MEMCPY2D_v2 {
+                    srcXInBytes: 0,
+                    srcY: 0,
+                    srcMemoryType: sys::CUmemorytype_enum::CU_MEMORYTYPE_DEVICE,
+                    srcHost: std::ptr::null(),
+                    srcDevice: self.residual.device_ptr(stream).0,
+                    srcArray: std::ptr::null_mut(),
+                    srcPitch: row_bytes,
+                    dstXInBytes: tap_idx * row_bytes,
+                    dstY: 0,
+                    dstMemoryType: sys::CUmemorytype_enum::CU_MEMORYTYPE_DEVICE,
+                    dstHost: std::ptr::null_mut(),
+                    dstDevice: df.packed_taps.device_ptr(stream).0,
+                    dstArray: std::ptr::null_mut(),
+                    dstPitch: 5 * row_bytes,
+                    WidthInBytes: row_bytes,
+                    Height: n_toks,
+                };
+                // SAFETY: `residual` holds `[n_toks, h]` BF16 and `packed_taps` holds `[max_chunk, 5, h]` BF16.
+                unsafe { sys::cuMemcpy2DAsync_v2(&raw const copy, stream.cu_stream()) }
+                    .result()
+                    .context("cuMemcpy2DAsync_v2 packing DFlash-2 tap")?;
             }
 
             let lw = &self.weights.layers[l];
@@ -1547,7 +2302,7 @@ impl MuseGlimmerCudaModel {
                     self.v_buf.device_ptr(stream).0,
                     self.gate_buf.device_ptr(stream).0,
                 )?;
-            } else if w4a4_on {
+            } else if w4a4_prefill_on {
                 launch_quant_act_nvfp4(
                     stream,
                     &self.kernels.quant_act_nvfp4,
@@ -1591,218 +2346,16 @@ impl MuseGlimmerCudaModel {
                 )?;
             }
 
-            match &self.kv_caches[l] {
-                LayerKvCache::SwaBf16 { k: kv_k, v: kv_v } => {
-                    let mut a = KernelArgs::default();
-                    a.arg(self.q_buf.device_ptr(stream).0)
-                        .arg(self.k_buf.device_ptr(stream).0)
-                        .arg(self.v_buf.device_ptr(stream).0)
-                        .arg(kv_k.device_ptr(stream).0)
-                        .arg(kv_v.device_ptr(stream).0)
-                        .arg(pos0 as u32)
-                        .arg(n_toks as u32)
-                        .arg(self.cfg.num_attention_heads as u32)
-                        .arg(self.cfg.num_key_value_heads as u32)
-                        .arg(self.cfg.head_dim as u32)
-                        .arg(self.cfg.rms_norm_eps)
-                        .arg(self.cfg.rope_theta)
-                        .arg(u32::from(is_swa))
-                        .arg(self.cfg.sliding_window as u32)
-                        .arg(1u32);
-                    // SAFETY: matches `mg_qk_norm_rope_kv_append_bf16`.
-                    unsafe {
-                        a.launch(
-                            stream,
-                            &self.kernels.qk_norm_rope_kv_bf16,
-                            lcfg(
-                                (
-                                    (self.cfg.num_attention_heads + self.cfg.num_key_value_heads)
-                                        as u32,
-                                    n_toks as u32,
-                                    1,
-                                ),
-                                (64, 1, 1),
-                            ),
-                        )?;
-                    }
-                    let mut b = KernelArgs::default();
-                    b.arg(self.q_buf.device_ptr(stream).0)
-                        .arg(kv_k.device_ptr(stream).0)
-                        .arg(kv_v.device_ptr(stream).0)
-                        .arg(self.gate_buf.device_ptr(stream).0)
-                        .arg(self.attn_out.device_ptr(stream).0)
-                        .arg(pos0 as u32)
-                        .arg(n_toks as u32)
-                        .arg(self.cfg.num_attention_heads as u32)
-                        .arg(self.cfg.num_key_value_heads as u32)
-                        .arg(self.cfg.head_dim as u32)
-                        .arg(self.cfg.attn_scale())
-                        .arg(self.cfg.sliding_window as u32)
-                        .arg(self.cfg.sliding_window as u32)
-                        .arg(1u32)
-                        .arg(1u32);
-                    // SAFETY: matches `mg_gqa_attn_bf16` (4-warp GQA-16 Tensor Core).
-                    unsafe {
-                        b.launch(
-                            stream,
-                            &self.kernels.gqa_attn_bf16,
-                            lcfg(
-                                (self.cfg.num_key_value_heads as u32, n_toks as u32, 1),
-                                (128, 1, 1),
-                            ),
-                        )?;
-                    }
+            match kv_mode {
+                ForwardKvMode::SingleSlot { slot, pos0 } => {
+                    self.launch_layer_kv_attn_single(l, is_swa, slot, pos0, n_toks, 0, q_w, kv_w)?;
                 }
-                LayerKvCache::GlobalBf16 { k: kv_k, v: kv_v } => {
-                    let mut a = KernelArgs::default();
-                    a.arg(self.q_buf.device_ptr(stream).0)
-                        .arg(self.k_buf.device_ptr(stream).0)
-                        .arg(self.v_buf.device_ptr(stream).0)
-                        .arg(kv_k.device_ptr(stream).0)
-                        .arg(kv_v.device_ptr(stream).0)
-                        .arg(pos0 as u32)
-                        .arg(n_toks as u32)
-                        .arg(self.cfg.num_attention_heads as u32)
-                        .arg(self.cfg.num_key_value_heads as u32)
-                        .arg(self.cfg.head_dim as u32)
-                        .arg(self.cfg.rms_norm_eps)
-                        .arg(self.cfg.rope_theta)
-                        .arg(0u32)
-                        .arg(self.capacity as u32)
-                        .arg(0u32);
-                    // SAFETY: matches `mg_qk_norm_rope_kv_append_bf16`.
-                    unsafe {
-                        a.launch(
-                            stream,
-                            &self.kernels.qk_norm_rope_kv_bf16,
-                            lcfg(
-                                (
-                                    (self.cfg.num_attention_heads + self.cfg.num_key_value_heads)
-                                        as u32,
-                                    n_toks as u32,
-                                    1,
-                                ),
-                                (64, 1, 1),
-                            ),
-                        )?;
-                    }
-                    let mut b = KernelArgs::default();
-                    b.arg(self.q_buf.device_ptr(stream).0)
-                        .arg(kv_k.device_ptr(stream).0)
-                        .arg(kv_v.device_ptr(stream).0)
-                        .arg(self.gate_buf.device_ptr(stream).0)
-                        .arg(self.attn_out.device_ptr(stream).0)
-                        .arg(pos0 as u32)
-                        .arg(n_toks as u32)
-                        .arg(self.cfg.num_attention_heads as u32)
-                        .arg(self.cfg.num_key_value_heads as u32)
-                        .arg(self.cfg.head_dim as u32)
-                        .arg(self.cfg.attn_scale())
-                        .arg(0u32)
-                        .arg(self.capacity as u32)
-                        .arg(0u32)
-                        .arg(1u32);
-                    // SAFETY: matches `mg_gqa_attn_bf16` (4-warp GQA-16 Tensor Core).
-                    unsafe {
-                        b.launch(
-                            stream,
-                            &self.kernels.gqa_attn_bf16,
-                            lcfg(
-                                (self.cfg.num_key_value_heads as u32, n_toks as u32, 1),
-                                (128, 1, 1),
-                            ),
-                        )?;
-                    }
-                }
-                LayerKvCache::GlobalNvfp4 {
-                    k_u8,
-                    k_sc,
-                    v_u8,
-                    v_sc,
-                } => {
-                    let mut a = KernelArgs::default();
-                    a.arg(self.q_buf.device_ptr(stream).0)
-                        .arg(self.k_buf.device_ptr(stream).0)
-                        .arg(self.v_buf.device_ptr(stream).0)
-                        .arg(k_u8.device_ptr(stream).0)
-                        .arg(k_sc.device_ptr(stream).0)
-                        .arg(v_u8.device_ptr(stream).0)
-                        .arg(v_sc.device_ptr(stream).0)
-                        .arg(pos0 as u32)
-                        .arg(n_toks as u32)
-                        .arg(self.cfg.num_attention_heads as u32)
-                        .arg(self.cfg.num_key_value_heads as u32)
-                        .arg(self.cfg.head_dim as u32)
-                        .arg(self.cfg.rms_norm_eps);
-                    // SAFETY: matches `mg_qk_norm_kv_append_nvfp4`.
-                    unsafe {
-                        a.launch(
-                            stream,
-                            &self.kernels.qk_norm_kv_nvfp4,
-                            lcfg(
-                                (
-                                    (self.cfg.num_attention_heads + self.cfg.num_key_value_heads)
-                                        as u32,
-                                    n_toks as u32,
-                                    1,
-                                ),
-                                (128, 1, 1),
-                            ),
-                        )?;
-                    }
-                    let seq_end = pos0 + n_toks;
-                    let n_splits = choose_attn_splits(seq_end, n_toks);
-                    let mut b = KernelArgs::default();
-                    b.arg(self.q_buf.device_ptr(stream).0)
-                        .arg(k_u8.device_ptr(stream).0)
-                        .arg(k_sc.device_ptr(stream).0)
-                        .arg(v_u8.device_ptr(stream).0)
-                        .arg(v_sc.device_ptr(stream).0)
-                        .arg(self.part_o.device_ptr(stream).0)
-                        .arg(self.part_ml.device_ptr(stream).0)
-                        .arg(pos0 as u32)
-                        .arg(n_toks as u32)
-                        .arg(self.cfg.num_attention_heads as u32)
-                        .arg(self.cfg.num_key_value_heads as u32)
-                        .arg(self.cfg.head_dim as u32)
-                        .arg(self.cfg.attn_scale())
-                        .arg(n_splits);
-                    // SAFETY: matches `mg_gqa_attn_nvfp4_splitk` (4-warp GQA-16 Tensor Core).
-                    unsafe {
-                        b.launch(
-                            stream,
-                            &self.kernels.gqa_attn_nvfp4_splitk,
-                            lcfg(
-                                (self.cfg.num_key_value_heads as u32, n_toks as u32, n_splits),
-                                (128, 1, 1),
-                            ),
-                        )?;
-                    }
-                    let mut r = KernelArgs::default();
-                    r.arg(self.part_o.device_ptr(stream).0)
-                        .arg(self.part_ml.device_ptr(stream).0)
-                        .arg(self.gate_buf.device_ptr(stream).0)
-                        .arg(self.attn_out.device_ptr(stream).0)
-                        .arg(n_toks as u32)
-                        .arg(self.cfg.num_attention_heads as u32)
-                        .arg(self.cfg.head_dim as u32)
-                        .arg(n_splits)
-                        .arg(1u32);
-                    // SAFETY: matches `mg_gqa_attn_splitk_reduce`.
-                    unsafe {
-                        r.launch(
-                            stream,
-                            &self.kernels.gqa_attn_splitk_reduce,
-                            lcfg(
-                                (self.cfg.num_attention_heads as u32, n_toks as u32, 1),
-                                (128, 1, 1),
-                            ),
-                        )?;
-                    }
+                ForwardKvMode::BatchedSlots { slots } => {
+                    self.launch_layer_kv_attn_batched(l, is_swa, slots, q_w, kv_w)?;
                 }
             }
 
-            if w4a4_on {
+            if w4a4_prefill_on {
                 launch_quant_act_nvfp4(
                     stream,
                     &self.kernels.quant_act_nvfp4,
@@ -2056,6 +2609,441 @@ impl MuseGlimmerCudaModel {
     }
 
     #[expect(
+        clippy::too_many_arguments,
+        reason = "launches per-layer KV append and GQA attention for one slot slice"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles SWA BF16, global BF16, and global NVFP4 Split-K cache paths"
+    )]
+    fn launch_layer_kv_attn_single(
+        &self,
+        layer: usize,
+        is_swa: bool,
+        slot: usize,
+        pos0: usize,
+        n_toks: usize,
+        row_offset: usize,
+        q_w: usize,
+        kv_w: usize,
+    ) -> Result<()> {
+        let stream = self.gpu.stream();
+        let q_ptr = self.q_buf.device_ptr(stream).0 + (row_offset * q_w * 2) as u64;
+        let k_ptr = self.k_buf.device_ptr(stream).0 + (row_offset * kv_w * 2) as u64;
+        let v_ptr = self.v_buf.device_ptr(stream).0 + (row_offset * kv_w * 2) as u64;
+        let g_ptr = self.gate_buf.device_ptr(stream).0 + (row_offset * q_w * 2) as u64;
+        let o_ptr = self.attn_out.device_ptr(stream).0 + (row_offset * q_w * 2) as u64;
+        let global_base = self.slots[slot].global_base;
+        let slot_limit = self.slots[slot].global_limit().max(pos0 + n_toks);
+
+        match &self.kv_caches[layer] {
+            LayerKvCache::SwaBf16 { k: kv_k, v: kv_v } => {
+                let swa_off = (slot * self.swa_slot_bytes) as u64;
+                let mut a = KernelArgs::default();
+                a.arg(q_ptr)
+                    .arg(k_ptr)
+                    .arg(v_ptr)
+                    .arg(kv_k.device_ptr(stream).0 + swa_off)
+                    .arg(kv_v.device_ptr(stream).0 + swa_off)
+                    .arg(pos0 as u32)
+                    .arg(n_toks as u32)
+                    .arg(self.cfg.num_attention_heads as u32)
+                    .arg(self.cfg.num_key_value_heads as u32)
+                    .arg(self.cfg.head_dim as u32)
+                    .arg(self.cfg.rms_norm_eps)
+                    .arg(self.cfg.rope_theta)
+                    .arg(u32::from(is_swa))
+                    .arg(self.swa_ring_cap as u32)
+                    .arg(1u32);
+                // SAFETY: matches `mg_qk_norm_rope_kv_append_bf16`.
+                unsafe {
+                    a.launch(
+                        stream,
+                        &self.kernels.qk_norm_rope_kv_bf16,
+                        lcfg(
+                            (
+                                (self.cfg.num_attention_heads + self.cfg.num_key_value_heads)
+                                    as u32,
+                                n_toks as u32,
+                                1,
+                            ),
+                            (64, 1, 1),
+                        ),
+                    )?;
+                }
+                let mut b = KernelArgs::default();
+                b.arg(q_ptr)
+                    .arg(kv_k.device_ptr(stream).0 + swa_off)
+                    .arg(kv_v.device_ptr(stream).0 + swa_off)
+                    .arg(g_ptr)
+                    .arg(o_ptr)
+                    .arg(pos0 as u32)
+                    .arg(n_toks as u32)
+                    .arg(self.cfg.num_attention_heads as u32)
+                    .arg(self.cfg.num_key_value_heads as u32)
+                    .arg(self.cfg.head_dim as u32)
+                    .arg(self.cfg.attn_scale())
+                    .arg(self.cfg.sliding_window as u32)
+                    .arg(self.swa_ring_cap as u32)
+                    .arg(1u32)
+                    .arg(1u32);
+                // SAFETY: matches `mg_gqa_attn_bf16` (4-warp GQA-16 Tensor Core).
+                unsafe {
+                    b.launch(
+                        stream,
+                        &self.kernels.gqa_attn_bf16,
+                        lcfg(
+                            (self.cfg.num_key_value_heads as u32, n_toks as u32, 1),
+                            (128, 1, 1),
+                        ),
+                    )?;
+                }
+            }
+            LayerKvCache::GlobalBf16 { k: kv_k, v: kv_v } => {
+                let g_off = (global_base * kv_w * 2) as u64;
+                let mut a = KernelArgs::default();
+                a.arg(q_ptr)
+                    .arg(k_ptr)
+                    .arg(v_ptr)
+                    .arg(kv_k.device_ptr(stream).0 + g_off)
+                    .arg(kv_v.device_ptr(stream).0 + g_off)
+                    .arg(pos0 as u32)
+                    .arg(n_toks as u32)
+                    .arg(self.cfg.num_attention_heads as u32)
+                    .arg(self.cfg.num_key_value_heads as u32)
+                    .arg(self.cfg.head_dim as u32)
+                    .arg(self.cfg.rms_norm_eps)
+                    .arg(self.cfg.rope_theta)
+                    .arg(0u32)
+                    .arg(slot_limit as u32)
+                    .arg(0u32);
+                // SAFETY: matches `mg_qk_norm_rope_kv_append_bf16`.
+                unsafe {
+                    a.launch(
+                        stream,
+                        &self.kernels.qk_norm_rope_kv_bf16,
+                        lcfg(
+                            (
+                                (self.cfg.num_attention_heads + self.cfg.num_key_value_heads)
+                                    as u32,
+                                n_toks as u32,
+                                1,
+                            ),
+                            (64, 1, 1),
+                        ),
+                    )?;
+                }
+                let mut b = KernelArgs::default();
+                b.arg(q_ptr)
+                    .arg(kv_k.device_ptr(stream).0 + g_off)
+                    .arg(kv_v.device_ptr(stream).0 + g_off)
+                    .arg(g_ptr)
+                    .arg(o_ptr)
+                    .arg(pos0 as u32)
+                    .arg(n_toks as u32)
+                    .arg(self.cfg.num_attention_heads as u32)
+                    .arg(self.cfg.num_key_value_heads as u32)
+                    .arg(self.cfg.head_dim as u32)
+                    .arg(self.cfg.attn_scale())
+                    .arg(0u32)
+                    .arg(slot_limit as u32)
+                    .arg(0u32)
+                    .arg(1u32);
+                // SAFETY: matches `mg_gqa_attn_bf16` (4-warp GQA-16 Tensor Core).
+                unsafe {
+                    b.launch(
+                        stream,
+                        &self.kernels.gqa_attn_bf16,
+                        lcfg(
+                            (self.cfg.num_key_value_heads as u32, n_toks as u32, 1),
+                            (128, 1, 1),
+                        ),
+                    )?;
+                }
+            }
+            LayerKvCache::GlobalNvfp4 {
+                k_u8,
+                k_sc,
+                v_u8,
+                v_sc,
+            } => {
+                let data_off = (global_base * self.cfg.num_key_value_heads * 64) as u64;
+                let sc_off = (global_base * self.cfg.num_key_value_heads * 8) as u64;
+                let mut a = KernelArgs::default();
+                a.arg(q_ptr)
+                    .arg(k_ptr)
+                    .arg(v_ptr)
+                    .arg(k_u8.device_ptr(stream).0 + data_off)
+                    .arg(k_sc.device_ptr(stream).0 + sc_off)
+                    .arg(v_u8.device_ptr(stream).0 + data_off)
+                    .arg(v_sc.device_ptr(stream).0 + sc_off)
+                    .arg(pos0 as u32)
+                    .arg(n_toks as u32)
+                    .arg(self.cfg.num_attention_heads as u32)
+                    .arg(self.cfg.num_key_value_heads as u32)
+                    .arg(self.cfg.head_dim as u32)
+                    .arg(self.cfg.rms_norm_eps);
+                // SAFETY: matches `mg_qk_norm_kv_append_nvfp4`.
+                unsafe {
+                    a.launch(
+                        stream,
+                        &self.kernels.qk_norm_kv_nvfp4,
+                        lcfg(
+                            (
+                                (self.cfg.num_attention_heads + self.cfg.num_key_value_heads)
+                                    as u32,
+                                n_toks as u32,
+                                1,
+                            ),
+                            (128, 1, 1),
+                        ),
+                    )?;
+                }
+                let seq_end = pos0 + n_toks;
+                let n_splits = choose_attn_splits(seq_end, n_toks);
+                let mut b = KernelArgs::default();
+                b.arg(q_ptr)
+                    .arg(k_u8.device_ptr(stream).0 + data_off)
+                    .arg(k_sc.device_ptr(stream).0 + sc_off)
+                    .arg(v_u8.device_ptr(stream).0 + data_off)
+                    .arg(v_sc.device_ptr(stream).0 + sc_off)
+                    .arg(self.part_o.device_ptr(stream).0)
+                    .arg(self.part_ml.device_ptr(stream).0)
+                    .arg(pos0 as u32)
+                    .arg(n_toks as u32)
+                    .arg(self.cfg.num_attention_heads as u32)
+                    .arg(self.cfg.num_key_value_heads as u32)
+                    .arg(self.cfg.head_dim as u32)
+                    .arg(self.cfg.attn_scale())
+                    .arg(n_splits);
+                // SAFETY: matches `mg_gqa_attn_nvfp4_splitk` (4-warp GQA-16 Tensor Core).
+                unsafe {
+                    b.launch(
+                        stream,
+                        &self.kernels.gqa_attn_nvfp4_splitk,
+                        lcfg(
+                            (self.cfg.num_key_value_heads as u32, n_toks as u32, n_splits),
+                            (128, 1, 1),
+                        ),
+                    )?;
+                }
+                let mut r = KernelArgs::default();
+                r.arg(self.part_o.device_ptr(stream).0)
+                    .arg(self.part_ml.device_ptr(stream).0)
+                    .arg(g_ptr)
+                    .arg(o_ptr)
+                    .arg(n_toks as u32)
+                    .arg(self.cfg.num_attention_heads as u32)
+                    .arg(self.cfg.head_dim as u32)
+                    .arg(n_splits)
+                    .arg(1u32);
+                // SAFETY: matches `mg_gqa_attn_splitk_reduce`.
+                unsafe {
+                    r.launch(
+                        stream,
+                        &self.kernels.gqa_attn_splitk_reduce,
+                        lcfg(
+                            (self.cfg.num_attention_heads as u32, n_toks as u32, 1),
+                            (128, 1, 1),
+                        ),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches single-launch batched SWA BF16 and Global NVFP4 Split-K attention"
+    )]
+    fn launch_layer_kv_attn_batched(
+        &self,
+        layer: usize,
+        is_swa: bool,
+        slots: &[usize],
+        q_w: usize,
+        kv_w: usize,
+    ) -> Result<()> {
+        let stream = self.gpu.stream();
+        let batch = slots.len();
+        let contiguous_prefix = slots.iter().enumerate().all(|(i, &s)| i == s);
+        let q_ptr = self.q_buf.device_ptr(stream).0;
+        let k_ptr = self.k_buf.device_ptr(stream).0;
+        let v_ptr = self.v_buf.device_ptr(stream).0;
+        let g_ptr = self.gate_buf.device_ptr(stream).0;
+        let o_ptr = self.attn_out.device_ptr(stream).0;
+        let pos_ptr = self.batch_pos_ids.device_ptr(stream).0;
+        let off_ptr = self.batch_slot_offsets.device_ptr(stream).0;
+
+        match &self.kv_caches[layer] {
+            LayerKvCache::SwaBf16 { k: kv_k, v: kv_v } if contiguous_prefix => {
+                let slot_kv_stride = (self.swa_ring_cap * kv_w) as u32;
+                let mut a = KernelArgs::default();
+                a.arg(q_ptr)
+                    .arg(k_ptr)
+                    .arg(v_ptr)
+                    .arg(kv_k.device_ptr(stream).0)
+                    .arg(kv_v.device_ptr(stream).0)
+                    .arg(pos_ptr)
+                    .arg(batch as u32)
+                    .arg(self.cfg.num_attention_heads as u32)
+                    .arg(self.cfg.num_key_value_heads as u32)
+                    .arg(self.cfg.head_dim as u32)
+                    .arg(self.cfg.rms_norm_eps)
+                    .arg(self.cfg.rope_theta)
+                    .arg(u32::from(is_swa))
+                    .arg(self.swa_ring_cap as u32)
+                    .arg(1u32)
+                    .arg(slot_kv_stride);
+                // SAFETY: matches `mg_qk_norm_rope_kv_append_bf16_batched`.
+                unsafe {
+                    a.launch(
+                        stream,
+                        &self.kernels.qk_norm_rope_kv_bf16_batched,
+                        lcfg(
+                            (
+                                (self.cfg.num_attention_heads + self.cfg.num_key_value_heads)
+                                    as u32,
+                                batch as u32,
+                                1,
+                            ),
+                            (64, 1, 1),
+                        ),
+                    )?;
+                }
+                let mut b = KernelArgs::default();
+                b.arg(q_ptr)
+                    .arg(kv_k.device_ptr(stream).0)
+                    .arg(kv_v.device_ptr(stream).0)
+                    .arg(g_ptr)
+                    .arg(o_ptr)
+                    .arg(pos_ptr)
+                    .arg(batch as u32)
+                    .arg(self.cfg.num_attention_heads as u32)
+                    .arg(self.cfg.num_key_value_heads as u32)
+                    .arg(self.cfg.head_dim as u32)
+                    .arg(self.cfg.attn_scale())
+                    .arg(self.cfg.sliding_window as u32)
+                    .arg(self.swa_ring_cap as u32)
+                    .arg(1u32)
+                    .arg(1u32)
+                    .arg(slot_kv_stride);
+                // SAFETY: matches `mg_gqa_attn_bf16_batched` (4-warp GQA-16 Tensor Core).
+                unsafe {
+                    b.launch(
+                        stream,
+                        &self.kernels.gqa_attn_bf16_batched,
+                        lcfg(
+                            (self.cfg.num_key_value_heads as u32, batch as u32, 1),
+                            (128, 1, 1),
+                        ),
+                    )?;
+                }
+            }
+            LayerKvCache::GlobalNvfp4 {
+                k_u8,
+                k_sc,
+                v_u8,
+                v_sc,
+            } => {
+                let mut a = KernelArgs::default();
+                a.arg(q_ptr)
+                    .arg(k_ptr)
+                    .arg(v_ptr)
+                    .arg(k_u8.device_ptr(stream).0)
+                    .arg(k_sc.device_ptr(stream).0)
+                    .arg(v_u8.device_ptr(stream).0)
+                    .arg(v_sc.device_ptr(stream).0)
+                    .arg(pos_ptr)
+                    .arg(off_ptr)
+                    .arg(batch as u32)
+                    .arg(self.cfg.num_attention_heads as u32)
+                    .arg(self.cfg.num_key_value_heads as u32)
+                    .arg(self.cfg.head_dim as u32)
+                    .arg(self.cfg.rms_norm_eps);
+                // SAFETY: matches `mg_qk_norm_kv_append_nvfp4_batched`.
+                unsafe {
+                    a.launch(
+                        stream,
+                        &self.kernels.qk_norm_kv_nvfp4_batched,
+                        lcfg(
+                            (
+                                (self.cfg.num_attention_heads + self.cfg.num_key_value_heads)
+                                    as u32,
+                                batch as u32,
+                                1,
+                            ),
+                            (128, 1, 1),
+                        ),
+                    )?;
+                }
+                let max_seq_end = slots
+                    .iter()
+                    .map(|&s| self.slots[s].pos + 1)
+                    .max()
+                    .unwrap_or(1);
+                let n_splits = choose_attn_splits(max_seq_end, batch);
+                let mut b = KernelArgs::default();
+                b.arg(q_ptr)
+                    .arg(k_u8.device_ptr(stream).0)
+                    .arg(k_sc.device_ptr(stream).0)
+                    .arg(v_u8.device_ptr(stream).0)
+                    .arg(v_sc.device_ptr(stream).0)
+                    .arg(self.part_o.device_ptr(stream).0)
+                    .arg(self.part_ml.device_ptr(stream).0)
+                    .arg(pos_ptr)
+                    .arg(off_ptr)
+                    .arg(batch as u32)
+                    .arg(self.cfg.num_attention_heads as u32)
+                    .arg(self.cfg.num_key_value_heads as u32)
+                    .arg(self.cfg.head_dim as u32)
+                    .arg(self.cfg.attn_scale())
+                    .arg(n_splits);
+                // SAFETY: matches `mg_gqa_attn_nvfp4_splitk_batched`.
+                unsafe {
+                    b.launch(
+                        stream,
+                        &self.kernels.gqa_attn_nvfp4_splitk_batched,
+                        lcfg(
+                            (self.cfg.num_key_value_heads as u32, batch as u32, n_splits),
+                            (128, 1, 1),
+                        ),
+                    )?;
+                }
+                let mut r = KernelArgs::default();
+                r.arg(self.part_o.device_ptr(stream).0)
+                    .arg(self.part_ml.device_ptr(stream).0)
+                    .arg(g_ptr)
+                    .arg(o_ptr)
+                    .arg(batch as u32)
+                    .arg(self.cfg.num_attention_heads as u32)
+                    .arg(self.cfg.head_dim as u32)
+                    .arg(n_splits)
+                    .arg(1u32);
+                // SAFETY: matches `mg_gqa_attn_splitk_reduce`.
+                unsafe {
+                    r.launch(
+                        stream,
+                        &self.kernels.gqa_attn_splitk_reduce,
+                        lcfg(
+                            (self.cfg.num_attention_heads as u32, batch as u32, 1),
+                            (128, 1, 1),
+                        ),
+                    )?;
+                }
+            }
+            _ => {
+                for (bi, &slot) in slots.iter().enumerate() {
+                    let pos0 = self.slots[slot].pos;
+                    self.launch_layer_kv_attn_single(layer, is_swa, slot, pos0, 1, bi, q_w, kv_w)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
         clippy::too_many_lines,
         reason = "commits packed target taps through DFlash-2 FC and 5 layer KV rings"
     )]
@@ -2066,23 +3054,12 @@ impl MuseGlimmerCudaModel {
         let stream = self.gpu.stream();
         let h = df.cfg.hidden_size;
 
-        let mut pk = KernelArgs::default();
-        pk.arg(df.tap_bufs[0].device_ptr(stream).0)
-            .arg(df.tap_bufs[1].device_ptr(stream).0)
-            .arg(df.tap_bufs[2].device_ptr(stream).0)
-            .arg(df.tap_bufs[3].device_ptr(stream).0)
-            .arg(df.tap_bufs[4].device_ptr(stream).0)
-            .arg(df.packed_taps.device_ptr(stream).0)
-            .arg(n_toks as u32)
-            .arg(h as u32);
-        // SAFETY: matches `mg_dflash_pack_taps`.
-        unsafe {
-            pk.launch(
-                stream,
-                &self.kernels.dflash_pack_taps,
-                lcfg(((h as u32).div_ceil(256), n_toks as u32, 1), (256, 1, 1)),
-            )?;
-        }
+        // `df.packed_taps` already contains `[n_toks, 5 * h]` packed directly during forward.
+        // Target scratch buffers (`normed`, `residual`, `q_buf`, `gate_buf`) are dead here and
+        // reused for `fc` output, `ctx_hidden`, `ctx_k_tmp`, and `ctx_v_tmp`.
+        let ctx_hidden_ptr = self.residual.device_ptr(stream).0;
+        let key_tmp_ptr = self.q_buf.device_ptr(stream).0;
+        let val_tmp_ptr = self.gate_buf.device_ptr(stream).0;
 
         let w4a4_ctx = self.use_w4a4 && n_toks > 1 && df.cfg.is_nvfp4;
         let aq_u8 = self.act_q_u8.device_ptr(stream).0;
@@ -2124,7 +3101,7 @@ impl MuseGlimmerCudaModel {
             &self.kernels.rmsnorm_bf16,
             self.normed.device_ptr(stream).0,
             df.hidden_norm.device_ptr(stream).0,
-            df.ctx_hidden.device_ptr(stream).0,
+            ctx_hidden_ptr,
             df.cfg.rms_norm_eps,
             h as u32,
             n_toks as u32,
@@ -2135,7 +3112,7 @@ impl MuseGlimmerCudaModel {
             launch_quant_act_nvfp4(
                 stream,
                 &self.kernels.quant_act_nvfp4,
-                df.ctx_hidden.device_ptr(stream).0,
+                ctx_hidden_ptr,
                 aq_u8,
                 aq_sc,
                 aq_out,
@@ -2155,7 +3132,7 @@ impl MuseGlimmerCudaModel {
                     aq_sc,
                     aq_out,
                     kp,
-                    df.ctx_k_tmp.device_ptr(stream).0,
+                    key_tmp_ptr,
                     n_toks,
                 )?;
                 launch_nvfp4_w4a4_linear(
@@ -2165,31 +3142,31 @@ impl MuseGlimmerCudaModel {
                     aq_sc,
                     aq_out,
                     vp,
-                    df.ctx_v_tmp.device_ptr(stream).0,
+                    val_tmp_ptr,
                     n_toks,
                 )?;
             } else {
                 launch_dflash_linear(
                     stream,
                     &self.kernels,
-                    df.ctx_hidden.device_ptr(stream).0,
+                    ctx_hidden_ptr,
                     &lw.k_proj,
-                    df.ctx_k_tmp.device_ptr(stream).0,
+                    key_tmp_ptr,
                     n_toks,
                 )?;
                 launch_dflash_linear(
                     stream,
                     &self.kernels,
-                    df.ctx_hidden.device_ptr(stream).0,
+                    ctx_hidden_ptr,
                     &lw.v_proj,
-                    df.ctx_v_tmp.device_ptr(stream).0,
+                    val_tmp_ptr,
                     n_toks,
                 )?;
             }
             let mut a = KernelArgs::default();
             a.arg(df.blk_q.device_ptr(stream).0)
-                .arg(df.ctx_k_tmp.device_ptr(stream).0)
-                .arg(df.ctx_v_tmp.device_ptr(stream).0)
+                .arg(key_tmp_ptr)
+                .arg(val_tmp_ptr)
                 .arg(lw.q_norm.device_ptr(stream).0)
                 .arg(lw.k_norm.device_ptr(stream).0)
                 .arg(df.kv_k[l].device_ptr(stream).0)
@@ -2236,31 +3213,20 @@ impl MuseGlimmerCudaModel {
 
         let mut toks = vec![df.cfg.mask_token_id; b];
         toks[0] = anchor_tok;
-        stream.memcpy_htod(&toks, &mut df.blk_toks)?;
 
         let norm_embed = std::env::var("SIPHON_DFLASH_NORM_EMBED").ok().as_deref() == Some("1");
         let apply_target_softcap =
             std::env::var("SIPHON_DFLASH_SOFTCAP").ok().as_deref() == Some("1");
 
-        // 1. Target embed_tokens (RAW un-normed by default)
-        let mut em = KernelArgs::default();
-        em.arg(df.blk_toks.device_ptr(stream).0)
-            .arg(self.weights.embed_tokens.w_u8.device_ptr(stream).0)
-            .arg(self.weights.embed_tokens.sc_u8.device_ptr(stream).0)
-            .arg(df.blk_h.device_ptr(stream).0)
-            .arg(self.weights.embed_tokens.gs2)
-            .arg(self.cfg.rms_norm_eps)
-            .arg(h as u32)
-            .arg(b as u32)
-            .arg(u32::from(norm_embed));
-        // SAFETY: matches `mg_embed_nvfp4`.
-        unsafe {
-            em.launch(
-                stream,
-                &self.kernels.embed_nvfp4,
-                lcfg((b as u32, 1, 1), (256, 1, 1)),
-            )?;
-        }
+        // 1. Host-resident target embed_tokens (RAW un-normed by default) -> upload BF16 into `df.blk_h`.
+        let blk_embed_bytes = b * h * 2;
+        self.weights.embed_tokens.dequant_rows_to_bf16_bytes(
+            &toks,
+            norm_embed,
+            self.cfg.rms_norm_eps,
+            &mut self.embed_staging[..blk_embed_bytes],
+        )?;
+        stream.memcpy_htod(&self.embed_staging[..blk_embed_bytes], &mut df.blk_h)?;
 
         let dflash_scale = 1.0_f32 / (df.cfg.head_dim as f32).sqrt();
         let n_blk_h = (b * h) as u32;
@@ -2282,9 +3248,9 @@ impl MuseGlimmerCudaModel {
                 b as u32,
                 0,
             )?;
-            launch_bf16_gemm(
+            launch_bf16_gemm_small_n(
                 stream,
-                &self.kernels.gemm_bf16,
+                &self.kernels.gemm_bf16_small_n,
                 df.blk_norm.device_ptr(stream).0,
                 lw.attn_conv.kernel_projection.device_ptr(stream).0,
                 df.blk_conv_delta.device_ptr(stream).0,
@@ -2514,9 +3480,9 @@ impl MuseGlimmerCudaModel {
                 b as u32,
                 0,
             )?;
-            launch_bf16_gemm(
+            launch_bf16_gemm_small_n(
                 stream,
-                &self.kernels.gemm_bf16,
+                &self.kernels.gemm_bf16_small_n,
                 df.blk_norm.device_ptr(stream).0,
                 lw.mlp_conv.kernel_projection.device_ptr(stream).0,
                 df.blk_conv_delta.device_ptr(stream).0,
@@ -2690,7 +3656,7 @@ impl MuseGlimmerCudaModel {
                 .arg(aq_out)
                 .arg(self.weights.lm_head.w_u8.device_ptr(stream).0)
                 .arg(self.weights.lm_head.sc_u8.device_ptr(stream).0)
-                .arg(df.draft_logits.device_ptr(stream).0)
+                .arg(self.logits.device_ptr(stream).0)
                 .arg(self.weights.lm_head.gs2)
                 .arg(out_mul)
                 .arg(softcap)
@@ -2717,7 +3683,7 @@ impl MuseGlimmerCudaModel {
             lm.arg(df.blk_norm.device_ptr(stream).0)
                 .arg(self.weights.lm_head.w_u8.device_ptr(stream).0)
                 .arg(self.weights.lm_head.sc_u8.device_ptr(stream).0)
-                .arg(df.draft_logits.device_ptr(stream).0)
+                .arg(self.logits.device_ptr(stream).0)
                 .arg(self.weights.lm_head.gs2)
                 .arg(out_mul)
                 .arg(softcap)
@@ -2741,7 +3707,7 @@ impl MuseGlimmerCudaModel {
             }
         }
         let mut tk = KernelArgs::default();
-        tk.arg(df.draft_logits.device_ptr(stream).0)
+        tk.arg(self.logits.device_ptr(stream).0)
             .arg(df.top_ids.device_ptr(stream).0)
             .arg(df.top_vals.device_ptr(stream).0)
             .arg(n_slots as u32)
@@ -2755,9 +3721,9 @@ impl MuseGlimmerCudaModel {
                 lcfg((n_slots as u32, 1, 1), (256, 1, 1)),
             )?;
         }
-        launch_bf16_gemm(
+        launch_bf16_gemm_small_n(
             stream,
-            &self.kernels.gemm_bf16,
+            &self.kernels.gemm_bf16_small_n,
             df.blk_norm.device_ptr(stream).0,
             df.sel_hidden_proj.device_ptr(stream).0,
             df.h_proj.device_ptr(stream).0,
@@ -2765,29 +3731,126 @@ impl MuseGlimmerCudaModel {
             df.cfg.selector_rank,
             h,
         )?;
-        let mut sc = KernelArgs::default();
-        sc.arg(df.top_ids.device_ptr(stream).0)
-            .arg(df.top_vals.device_ptr(stream).0)
-            .arg(df.h_proj.device_ptr(stream).0)
-            .arg(df.sel_pred_cb.device_ptr(stream).0)
-            .arg(df.sel_succ_cb.device_ptr(stream).0)
-            .arg(df.sel_scores.device_ptr(stream).0)
-            .arg(anchor_tok)
-            .arg(n_slots as u32)
-            .arg(df.cfg.selector_top_k as u32)
-            .arg(df.cfg.selector_rank as u32);
-        // SAFETY: matches `mg_dflash_selector_score`.
-        unsafe {
-            sc.launch(
-                stream,
-                &self.kernels.dflash_selector_score,
-                lcfg(
-                    (df.cfg.selector_top_k as u32, n_slots as u32, 1),
-                    (256, 1, 1),
-                ),
-            )?;
-        }
         Ok(())
+    }
+}
+
+impl BatchModel for MuseGlimmerCudaModel {
+    type Sampling = SamplingParams;
+
+    fn name(&self) -> &'static str {
+        "muse_glimmer"
+    }
+
+    fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn has_spec(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    fn make_sampling(&self, sampling: SamplingParams) -> Result<Self::Sampling> {
+        Ok(sampling)
+    }
+
+    fn prefill_slot(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        sampling: Self::Sampling,
+    ) -> Result<u32> {
+        Ok(self
+            .prefill_slot_cached(slot, prompt, prompt, &[], &[], sampling)?
+            .first_token)
+    }
+
+    fn prefill_slot_multimodal(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        media: &[BatchMedia<'_>],
+        sampling: Self::Sampling,
+    ) -> Result<(u32, f64, usize)> {
+        let res = self.prefill_slot_cached(slot, prompt, prompt, media, &[], sampling)?;
+        Ok((res.first_token, res.vision_seconds, res.vision_cached))
+    }
+
+    fn prefill_slot_cached(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        key: &[u32],
+        media: &[BatchMedia<'_>],
+        save_points: &[usize],
+        sampling: Self::Sampling,
+    ) -> Result<BatchPrefillResult> {
+        ensure!(
+            slot < self.max_batch,
+            "slot {slot} out of bounds (max_batch={})",
+            self.max_batch
+        );
+        self.slots[slot].rng_state = sampling.seed;
+        let image_refs: Vec<(usize, &PreparedImage)> =
+            media.iter().map(|m| (m.offset, m.image)).collect();
+        let (logits, cached_tokens, vision_seconds, vision_cached) =
+            self.prefill_slot_cached_internal(slot, prompt, key, &image_refs, save_points)?;
+        let first_token = sample_logits_host(&logits, &sampling, &mut self.slots[slot].rng_state);
+        Ok(BatchPrefillResult {
+            first_token,
+            cached_tokens,
+            vision_seconds,
+            vision_cached,
+        })
+    }
+
+    fn slot_position(&self, slot: usize) -> usize {
+        self.slots.get(slot).map_or(0, |s| s.pos)
+    }
+
+    fn spec_step_slot0(
+        &mut self,
+        token: u32,
+        max_remaining: usize,
+        sampling: Self::Sampling,
+    ) -> Result<SpecStepOutput> {
+        if max_remaining <= 1 || self.dflash.is_none() {
+            let toks = self.step_batch_tokens(&[0], &[token], &[sampling])?;
+            return Ok(SpecStepOutput {
+                tokens: toks,
+                drafted: 0,
+            });
+        }
+        let mut rng = self.slots[0].rng_state;
+        let round = self.step_dflash2(token, &sampling, &mut rng)?;
+        self.slots[0].rng_state = rng;
+        Ok(SpecStepOutput {
+            tokens: round.emitted,
+            drafted: round.proposed_drafts,
+        })
+    }
+
+    fn step_batch(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        samplings: &[Self::Sampling],
+    ) -> Result<Vec<u32>> {
+        self.step_batch_tokens(slots, tokens, samplings)
+    }
+
+    fn can_admit(&self, slot: usize, prompt_tokens: usize) -> bool {
+        self.can_admit_slot(slot, prompt_tokens)
+    }
+
+    fn release_slot(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.active = false;
+        }
     }
 }
 
@@ -2998,14 +4061,18 @@ fn launch_nvfp4_w4a4_linear(
         .arg(w.out_dim as u32)
         .arg(w.in_dim as u32);
     if m >= 32 {
-        // SAFETY: matches `mg_gemm_nvfp4_w4a4_prefill_bf16` (BM=64, BN=64, BK=128, 128t).
+        // SAFETY: matches `mg_gemm_nvfp4_w4a4_prefill_bf16` (BM=128, BN=128, BK=128, 256t).
         unsafe {
             a.launch(
                 stream,
                 &kernels.gemm_nvfp4_w4a4_prefill,
                 lcfg(
-                    ((w.out_dim as u32).div_ceil(64), (m as u32).div_ceil(64), 1),
-                    (128, 1, 1),
+                    (
+                        (w.out_dim as u32).div_ceil(128),
+                        (m as u32).div_ceil(128),
+                        1,
+                    ),
+                    (256, 1, 1),
                 ),
             )
         }
@@ -3230,13 +4297,13 @@ fn launch_nvfp4_w4a4_qkvg(
         .arg(n_kv)
         .arg(wq.in_dim as u32);
     if m >= 32 {
-        let prefill_blks = n_q.div_ceil(64) * 2 + n_kv.div_ceil(64) * 2;
-        // SAFETY: matches `mg_gemm_nvfp4_w4a4_prefill_qkvg_bf16` (BM=64, BN=64, BK=128, 128t).
+        let prefill_blks = n_q.div_ceil(128) * 2 + n_kv.div_ceil(128) * 2;
+        // SAFETY: matches `mg_gemm_nvfp4_w4a4_prefill_qkvg_bf16` (BM=128, BN=128, BK=128, 256t).
         unsafe {
             a.launch(
                 stream,
                 &kernels.gemm_nvfp4_w4a4_prefill_qkvg,
-                lcfg((prefill_blks, (m as u32).div_ceil(64), 1), (128, 1, 1)),
+                lcfg((prefill_blks, (m as u32).div_ceil(128), 1), (256, 1, 1)),
             )
         }
     } else {
@@ -3364,7 +4431,7 @@ fn launch_nvfp4_w4a4_gate_up_swiglu(
         .arg(w_gate.out_dim as u32)
         .arg(w_gate.in_dim as u32);
     if m >= 32 {
-        // SAFETY: matches `mg_gemm_nvfp4_w4a4_prefill_gate_up_swiglu_bf16` (BM=64, BN=64, 256t).
+        // SAFETY: matches `mg_gemm_nvfp4_w4a4_prefill_gate_up_swiglu_bf16` (BM=128, BN=64, BK=128, 256t).
         unsafe {
             a.launch(
                 stream,
@@ -3372,7 +4439,7 @@ fn launch_nvfp4_w4a4_gate_up_swiglu(
                 lcfg(
                     (
                         (w_gate.out_dim as u32).div_ceil(64),
-                        (m as u32).div_ceil(64),
+                        (m as u32).div_ceil(128),
                         1,
                     ),
                     (256, 1, 1),
@@ -3395,6 +4462,41 @@ fn launch_nvfp4_w4a4_gate_up_swiglu(
                 ),
             )
         }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::many_single_char_names,
+    reason = "kernel ABI parameters"
+)]
+fn launch_bf16_gemm_small_n(
+    stream: &CudaStream,
+    func: &CudaFunction,
+    x: u64,
+    w: u64,
+    y: u64,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    let mut a = KernelArgs::default();
+    a.arg(x)
+        .arg(w)
+        .arg(y)
+        .arg(m as u32)
+        .arg(n as u32)
+        .arg(k as u32);
+    // SAFETY: matches `mg_gemm_bf16_small_n` (BM=2, BN=4, 8-warp K-reduction, 256t).
+    unsafe {
+        a.launch(
+            stream,
+            func,
+            lcfg(
+                ((n as u32).div_ceil(4), (m as u32).div_ceil(2), 1),
+                (256, 1, 1),
+            ),
+        )
     }
 }
 
@@ -3511,6 +4613,80 @@ fn launch_add_inplace(
     }
 }
 
+fn load_bf16_host_u16(ckpt: &Checkpoint, name: &str, expected_shape: &[usize]) -> Result<Vec<u16>> {
+    let entry = ckpt
+        .get(name)
+        .with_context(|| format!("missing tensor `{name}`"))?;
+    ensure!(
+        entry.dtype == Dtype::BF16,
+        "expected BF16 for `{name}`, got {:?}",
+        entry.dtype
+    );
+    ensure!(
+        entry.shape == expected_shape,
+        "shape mismatch for `{name}`: got {:?}, expected {expected_shape:?}",
+        entry.shape
+    );
+    Ok(ckpt
+        .bytes(entry)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect())
+}
+
+fn load_nvfp4_host(
+    ckpt: &Checkpoint,
+    prefix: &str,
+    vocab_size: usize,
+    hidden_size: usize,
+) -> Result<HostNvfp4Table> {
+    let weight_name = format!("{prefix}.weight");
+    let scale_name = format!("{prefix}.weight_scale");
+    let global_scale_name = format!("{prefix}.weight_scale_2");
+
+    let weight_entry = ckpt
+        .get(&weight_name)
+        .with_context(|| format!("missing `{weight_name}`"))?;
+    let scale_entry = ckpt
+        .get(&scale_name)
+        .with_context(|| format!("missing `{scale_name}`"))?;
+    let global_scale_entry = ckpt
+        .get(&global_scale_name)
+        .with_context(|| format!("missing `{global_scale_name}`"))?;
+
+    ensure!(
+        weight_entry.dtype == Dtype::U8 && weight_entry.shape == [vocab_size, hidden_size / 2],
+        "unexpected weight `{weight_name}`: {:?} {:?}",
+        weight_entry.dtype,
+        weight_entry.shape
+    );
+    ensure!(
+        (scale_entry.dtype == Dtype::F8_E4M3 || scale_entry.dtype == Dtype::U8)
+            && scale_entry.shape == [vocab_size, hidden_size / 16],
+        "unexpected scale `{scale_name}`: {:?} {:?}",
+        scale_entry.dtype,
+        scale_entry.shape
+    );
+    let global_scale_bytes = ckpt.bytes(global_scale_entry);
+    ensure!(
+        global_scale_entry.dtype == Dtype::F32 && global_scale_bytes.len() == 4,
+        "unexpected `{global_scale_name}`: {:?} ({} bytes)",
+        global_scale_entry.dtype,
+        global_scale_bytes.len()
+    );
+    let gs2 = f32::from_le_bytes(global_scale_bytes.try_into().expect("4 bytes"));
+
+    Ok(HostNvfp4Table {
+        w_u8: ckpt.bytes(weight_entry).to_vec(),
+        sc_u8: ckpt.bytes(scale_entry).to_vec(),
+        gs2,
+        vocab_size,
+        hidden_size,
+    })
+}
+
 fn load_bf16(
     stream: &Arc<CudaStream>,
     ckpt: &Checkpoint,
@@ -3608,23 +4784,58 @@ fn load_dflash_linear(
     }
 }
 
-fn walk_selector_lattice(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes exact DFlash-2 candidate selector bilinear scores on host and walks the 15-slot lattice"
+)]
+fn walk_selector_lattice_host(
+    anchor_tok: u32,
     cand_ids: &[u32],
-    scores: &[f32],
+    unary_logits: &[f32],
+    h_proj: &[u16],
+    pred_cb: &[u16],
+    succ_cb: &[u16],
     n_slots: usize,
     top_k: usize,
+    rank: usize,
     temperature: f32,
     rng: &mut u64,
 ) -> (Vec<u32>, Vec<[f32; 16]>) {
     let mut toks = Vec::with_capacity(n_slots);
     let mut qs = Vec::with_capacity(n_slots);
     let greedy = temperature <= 0.0;
-    let mut prev_idx = 0usize;
+    let mut pred_tok = anchor_tok;
+    let mut ph = vec![0.0_f32; rank];
+    let mut row_scores = [0.0_f32; 16];
 
     for e in 0..n_slots {
-        let p_row = if e == 0 { 0 } else { prev_idx };
-        let base = (e * top_k + p_row) * top_k;
-        let row = &scores[base..base + top_k];
+        let pred_row = &pred_cb[pred_tok as usize * rank..(pred_tok as usize + 1) * rank];
+        let h_row = &h_proj[e * rank..(e + 1) * rank];
+        for d in 0..rank {
+            ph[d] = bf16_bits_to_f32(pred_row[d]) * bf16_bits_to_f32(h_row[d]);
+        }
+
+        for (c, score_slot) in row_scores[..top_k].iter_mut().enumerate() {
+            let succ_tok = cand_ids[e * top_k + c] as usize;
+            let succ_row = &succ_cb[succ_tok * rank..(succ_tok + 1) * rank];
+            // Match `mg_dflash_selector_score`'s 8-warp (32-lane) FP32 reduction order.
+            let mut tot = 0.0_f32;
+            let n_warps = rank / 32;
+            for w in 0..n_warps {
+                let base = w * 32;
+                let mut lane_sum = 0.0_f32;
+                for l in 0..32 {
+                    lane_sum += ph[base + l] * bf16_bits_to_f32(succ_row[base + l]);
+                }
+                tot += lane_sum;
+            }
+            for d in (n_warps * 32)..rank {
+                tot += ph[d] * bf16_bits_to_f32(succ_row[d]);
+            }
+            *score_slot = unary_logits[e * top_k + c] + tot;
+        }
+
+        let row = &row_scores[..top_k];
         let mut q_row = [0.0_f32; 16];
         let chosen_c = if greedy {
             let mut best_c = 0usize;
@@ -3665,9 +4876,10 @@ fn walk_selector_lattice(
             }
             chosen
         };
-        toks.push(cand_ids[e * top_k + chosen_c]);
+        let next_tok = cand_ids[e * top_k + chosen_c];
+        toks.push(next_tok);
         qs.push(q_row);
-        prev_idx = chosen_c;
+        pred_tok = next_tok;
     }
     (toks, qs)
 }
@@ -3835,4 +5047,295 @@ fn softmax_with_sampling(logits: &[f32], sampling: &SamplingParams) -> Vec<f32> 
         }
     }
     probs
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn cuda_mem_used_bytes() -> Result<(usize, usize)> {
+        let mut free = 0usize;
+        let mut total = 0usize;
+        // SAFETY: valid mutable pointers for CUDA driver memory query.
+        unsafe { sys::cuMemGetInfo_v2(&raw mut free, &raw mut total) }
+            .result()
+            .context("cuMemGetInfo_v2")?;
+        Ok((total.saturating_sub(free), total))
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU and SIPHON_MODEL pointing to Muse-Glimmer-1.5-30B-NVFP4"]
+    fn cuda_host_embed_bit_exact_vs_gpu_kernel() -> Result<()> {
+        let model_dir = PathBuf::from(
+            std::env::var("SIPHON_MODEL")
+                .context("set SIPHON_MODEL to Muse-Glimmer-1.5-30B-NVFP4 directory")?,
+        );
+        let cfg = MuseGlimmerConfig::load(&model_dir)?;
+        let gpu = Gpu::new(0)?;
+        let profile = ModelKernelProfile::MuseGlimmer(MuseGlimmerProfile {
+            hidden_size: cfg.hidden_size,
+            intermediate_size: cfg.intermediate_size,
+            n_layers: cfg.num_hidden_layers,
+            rms_norm_eps: cfg.rms_norm_eps,
+        });
+        let modules = Cubins::for_profile(&profile)?;
+        let module = modules.load(gpu.context(), "muse_glimmer", None)?;
+        let embed_fn = modules.load_function(gpu.context(), &module, "mg_embed_nvfp4")?;
+
+        let ckpt = Checkpoint::open(&model_dir)?;
+        let pfx = cfg.weight_prefix();
+        let h = cfg.hidden_size;
+        let host_tbl = load_nvfp4_host(&ckpt, &format!("{pfx}embed_tokens"), cfg.vocab_size, h)?;
+        let gpu_tbl = load_nvfp4(
+            gpu.stream(),
+            &ckpt,
+            &format!("{pfx}embed_tokens"),
+            cfg.vocab_size,
+            h,
+        )?;
+
+        let test_toks: Vec<u32> = vec![
+            0, 1, 42, 1024, 50_000, 100_000, 199_999, 200_000, 200_001, 200_008, 200_092, 201_818,
+            201_818, 201_818, 202_047,
+        ];
+        let n = test_toks.len();
+        let stream = gpu.stream();
+        let d_toks = stream.clone_htod(&test_toks)?;
+        let d_out = stream.alloc_zeros::<u8>(n * h * 2)?;
+
+        for apply_norm in [false, true] {
+            let mut host_out = vec![0u8; n * h * 2];
+            host_tbl.dequant_rows_to_bf16_bytes(
+                &test_toks,
+                apply_norm,
+                cfg.rms_norm_eps,
+                &mut host_out,
+            )?;
+
+            let mut a = KernelArgs::default();
+            a.arg(d_toks.device_ptr(stream).0)
+                .arg(gpu_tbl.w_u8.device_ptr(stream).0)
+                .arg(gpu_tbl.sc_u8.device_ptr(stream).0)
+                .arg(d_out.device_ptr(stream).0)
+                .arg(gpu_tbl.gs2)
+                .arg(cfg.rms_norm_eps)
+                .arg(h as u32)
+                .arg(n as u32)
+                .arg(u32::from(apply_norm));
+            // SAFETY: matches `mg_embed_nvfp4`.
+            unsafe {
+                a.launch(stream, &embed_fn, lcfg((n as u32, 1, 1), (256, 1, 1)))?;
+            }
+            let mut gpu_out = vec![0u8; n * h * 2];
+            stream.memcpy_dtoh(&d_out, &mut gpu_out)?;
+
+            let mut mismatches = 0usize;
+            let mut max_ulp = 0u32;
+            for (hc, gc) in host_out
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(gpu_out.as_chunks::<2>().0.iter())
+            {
+                let hb = u16::from_le_bytes(*hc);
+                let gb = u16::from_le_bytes(*gc);
+                if hb != gb {
+                    mismatches += 1;
+                    max_ulp = max_ulp.max(u32::from(hb.abs_diff(gb)));
+                }
+            }
+            eprintln!(
+                "[embed-parity] apply_norm={apply_norm}: mismatches={mismatches}/{}, max_bf16_ulp={max_ulp}",
+                n * h
+            );
+            if apply_norm {
+                assert!(
+                    max_ulp <= 1,
+                    "normed embed_tokens differed by >1 BF16 ULP ({max_ulp})"
+                );
+            } else {
+                assert_eq!(mismatches, 0, "raw embed_tokens must be 100% bit-exact");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU, SIPHON_MODEL, and SIPHON_DFLASH"]
+    fn cuda_dflash2_4096_swa_wrap_64_token_greedy_parity() -> Result<()> {
+        let model_dir = PathBuf::from(
+            std::env::var("SIPHON_MODEL")
+                .context("set SIPHON_MODEL to Muse-Glimmer-1.5-30B-NVFP4 directory")?,
+        );
+        let dflash_dir = PathBuf::from(
+            std::env::var("SIPHON_DFLASH")
+                .context("set SIPHON_DFLASH to Muse-Glimmer-1.5-30B-NVFP4-assistant directory")?,
+        );
+        let mut model = MuseGlimmerCudaModel::new(
+            &model_dir,
+            Some(&dflash_dir),
+            MuseGlimmerKvMode::Nvfp4,
+            8192,
+        )?;
+
+        // Build a deterministic 4096-token prompt (> 2048 so SWA ring wraps!).
+        let base_prompt: Vec<u32> = vec![
+            200_000, 128_000, 200_006, 9125, 200_007, 1500, 220, 330, 440, 550, 660, 770, 880, 990,
+            1100, 1200,
+        ];
+        let mut prompt_ids = Vec::with_capacity(4096);
+        prompt_ids.push(model.config().bos_token_id);
+        while prompt_ids.len() < 4096 {
+            let idx = prompt_ids.len();
+            prompt_ids.push(base_prompt[idx % base_prompt.len()] % 50_000 + 100);
+        }
+
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            top_k: 0,
+            seed: 42,
+        };
+
+        // 1. Plain M=1 greedy baseline (64 tokens)
+        let mut rng_a = 42u64;
+        let first_logits = model.prefill(&prompt_ids)?;
+        let mut next = sample_logits_host(&first_logits, &greedy, &mut rng_a);
+        let mut plain_toks = Vec::with_capacity(64);
+        plain_toks.push(next);
+        for _ in 1..64 {
+            next = model.step_greedy(next)?;
+            plain_toks.push(next);
+        }
+
+        // 2. DFlash-2 greedy speculative decode (64 tokens) starting at pos = 4096!
+        model.reset();
+        let mut rng_b = 42u64;
+        let first_logits_s = model.prefill(&prompt_ids)?;
+        let mut anchor = sample_logits_host(&first_logits_s, &greedy, &mut rng_b);
+        let mut spec_toks = Vec::with_capacity(64);
+        spec_toks.push(anchor);
+        let mut total_acc = 0usize;
+        let mut total_prop = 0usize;
+        let mut rounds = 0usize;
+        let t_dec = Instant::now();
+        while spec_toks.len() < 64 {
+            let res = model.step_dflash2(anchor, &greedy, &mut rng_b)?;
+            total_acc += res.accepted_drafts;
+            total_prop += res.proposed_drafts;
+            rounds += 1;
+            for &t in &res.emitted {
+                if spec_toks.len() < 64 {
+                    spec_toks.push(t);
+                }
+                anchor = t;
+            }
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        let matches = plain_toks
+            .iter()
+            .zip(&spec_toks)
+            .filter(|(a, b)| a == b)
+            .count();
+        eprintln!(
+            "[swa-wrap-4096-parity] matched={matches}/64 | rounds={rounds} | accept={total_acc}/{total_prop} ({:.2} tok/round) | speed={:.1} tok/s",
+            63.0 / rounds.max(1) as f64,
+            63.0 / dec_s.max(1e-9),
+        );
+        assert_eq!(
+            plain_toks, spec_toks,
+            "DFlash-2 diverged from plain M=1 decode after SWA-2048 wrap (matched {matches}/64)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU (>= 24 GiB), SIPHON_MODEL, and SIPHON_DFLASH"]
+    fn cuda_1m_dflash2_vision_vram_and_4k_peak_proof() -> Result<()> {
+        let model_dir = PathBuf::from(
+            std::env::var("SIPHON_MODEL")
+                .context("set SIPHON_MODEL to Muse-Glimmer-1.5-30B-NVFP4 directory")?,
+        );
+        let dflash_dir = PathBuf::from(
+            std::env::var("SIPHON_DFLASH")
+                .context("set SIPHON_DFLASH to Muse-Glimmer-1.5-30B-NVFP4-assistant directory")?,
+        );
+        let mut model = MuseGlimmerCudaModel::new(
+            &model_dir,
+            Some(&dflash_dir),
+            MuseGlimmerKvMode::Nvfp4,
+            1_048_576,
+        )?;
+        model.attach_vision(&model_dir)?;
+
+        let budget = model.vram_budget();
+        let idle_mem = model.gpu.memory()?;
+        let (idle_used, total_vram) = cuda_mem_used_bytes()?;
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        let mib = 1024.0 * 1024.0;
+        eprintln!(
+            "[vram-1m-proof] IDLE: driver_used={:.3} GiB ({:.1} MiB) / {:.2} GiB | pool_used={:.3} GiB ({:.1} MiB) | actual_alloc={:.3} GiB | idle_bound={:.3} GiB | peak_4k_bound={:.3} GiB",
+            idle_used as f64 / gib,
+            idle_used as f64 / mib,
+            total_vram as f64 / gib,
+            idle_mem.pool_used as f64 / gib,
+            idle_mem.pool_used as f64 / mib,
+            model.actual_allocated_vram_bytes() as f64 / gib,
+            budget.idle_vram_bytes() as f64 / gib,
+            budget.worst_case_peak_vram_bytes() as f64 / gib,
+        );
+
+        // Synthesize a worst-case 4K (128x128 patches = 4096 merged tokens) image and monitor peak VRAM.
+        let grid_h = 128usize;
+        let grid_w = 128usize;
+        let n_patches = grid_h * grid_w;
+        let patches = vec![0.25_f32; n_patches * 1176];
+        let img = siphon::muse_glimmer_vision::MuseGlimmerPreparedImage {
+            grid_h,
+            grid_w,
+            merged_tokens: 4096,
+            patches,
+            hash: [7u8; 32],
+        };
+
+        // Measure VRAM right after reserving 16,384 patches + encoding 4K image.
+        let vis = model.vision.as_mut().expect("vision attached");
+        vis.reserve(n_patches)?;
+        let (reserved_used, _) = cuda_mem_used_bytes()?;
+        let out_emb = vis.encode_image_bf16(&img)?;
+        let (post_encode_with_out_used, _) = cuda_mem_used_bytes()?;
+        let post_encode_mem = model.gpu.memory()?;
+        drop(out_emb);
+        model.gpu.trim_mem_pool()?;
+        let (after_drop_used, _) = cuda_mem_used_bytes()?;
+        let after_drop_mem = model.gpu.memory()?;
+
+        let observed_peak = reserved_used.max(post_encode_with_out_used).max(idle_used);
+        eprintln!(
+            "[vram-1m-proof] 4K ENCODE: reserved_used={:.3} GiB ({:.1} MiB), post_encode_with_out={:.3} GiB ({:.1} MiB, pool_used={:.1} MiB), after_drop={:.3} GiB ({:.1} MiB, pool_used={:.1} MiB), peak_delta={:.1} MiB",
+            reserved_used as f64 / gib,
+            reserved_used as f64 / mib,
+            post_encode_with_out_used as f64 / gib,
+            post_encode_with_out_used as f64 / mib,
+            post_encode_mem.pool_used as f64 / mib,
+            after_drop_used as f64 / gib,
+            after_drop_used as f64 / mib,
+            after_drop_mem.pool_used as f64 / mib,
+            observed_peak.saturating_sub(idle_used) as f64 / mib,
+        );
+        assert_eq!(
+            after_drop_mem.pool_used, idle_mem.pool_used,
+            "VisionScratch + output must return pool_used to exact idle level after drop"
+        );
+        let max_allowed_bytes: usize = 23_347 * 1024 * 1024; // 22.80 GiB
+        assert!(
+            observed_peak < max_allowed_bytes,
+            "1M + DFlash-2 + 4K vision peak ({:.3} GiB) exceeded 22.8 GiB!",
+            observed_peak as f64 / gib,
+        );
+        Ok(())
+    }
 }

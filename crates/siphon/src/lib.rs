@@ -57,7 +57,9 @@ pub use mistral5::{
     blocks_of_sublayers, canonicalize_weight_name, parse_hybrid_layer_pattern,
 };
 pub use models::transformer::TransformerConfig;
-pub use muse_glimmer::{MuseGlimmerConfig, MuseGlimmerDflashConfig};
+pub use muse_glimmer::{
+    MuseGlimmerConfig, MuseGlimmerDflashConfig, MuseGlimmerKvMode, MuseGlimmerVramBudget,
+};
 pub use muse_glimmer_vision::{
     MuseGlimmerPreparedImage, MuseGlimmerVisionConfig, prepare_muse_glimmer_image,
 };

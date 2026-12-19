@@ -102,21 +102,21 @@ Siphon natively runs **Muse Glimmer 1.5 30B** (`W4A16_NVFP4`, 52 layers: 39 SWA-
 
 | Device | Precision & KV | Plain Decode (`M=1`) | DFlash-2 (`M=16`) | 22K Prefill (Cold / Cached) | Context / VRAM |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **RTX 5090** (`sm_120a`, 32 GB) | `W4A16` decode · QAT `W4A4` MLP prefill · `NVFP4` KV | **94.9–97.4 tok/s** | **280–309 tok/s** · **298 tok/s @ 22K** · **407–576 tok/s** tool-call | **5,200 tok/s** (`4.15 s`) / **`38.5 ms`** cached | **1M tok + `--vision`** (`23.1 GiB`) |
-| **RTX 4090** (`sm_89`, 24 GB) | Exact `W4A16_NVFP4` · `NVFP4` KV | **55.8–56.4 tok/s** | **238 tok/s** · **125 tok/s @ 22K** · **289–401 tok/s** tool-call | **1,967 tok/s** (`11.0 s`) / **`58.9 ms`** cached | **512K + `--vision`** (`20.7 GiB`) · **1M text** (`20.7 GiB`) |
+| **RTX 5090** (`sm_120a`, 32 GB) | `W4A16` decode · 1-PFLOPS QAT `W4A4` prefill · `NVFP4` KV | **97.2 tok/s** · **185 / 367 / 723 tok/s** (`B=2/4/8`) | **406 tok/s** · **298 tok/s @ 22K** · **407–576 tok/s** tool-call | **10,105 tok/s** (4K) · **7,902 tok/s** (22K) / **`38.5 ms`** cached | **1M–3.5M + `--vision`** (`21.9 GiB` @ 1M peak) |
+| **RTX 4090** (`sm_89`, 24 GB) | Exact `W4A16_NVFP4` · `NVFP4` KV | **55.8–56.4 tok/s** | **238 tok/s** · **125 tok/s @ 22K** · **289–401 tok/s** tool-call | **1,967 tok/s** (22K) / **`58.9 ms`** cached | **1M + `--vision` (`B=1..4`)** (`<=22.0 GiB` 4K peak) · **1.55M max** |
 | **Apple M5 Max** (128 GB, **Metal 4 NA**) | Exact `W4A16_NVFP4` · `NVFP4` KV | **33.6 tok/s** | **60.0 tok/s** · **84–99 tok/s** tool-call | `287 tok/s` prefill | Auto MSL 3.1 fallback (`M1–M4`) |
 
 ```sh
-# NVIDIA RTX 5090 (32 GB) — DFlash-2 + Vision + 1M NVFP4 KV cache (23.1 GiB VRAM)
+# NVIDIA RTX 5090 (32 GB) — DFlash-2 + Vision + 1M–3.5M NVFP4 KV + continuous batching
 pixi run cargo build --release -p siphon-cli
 target/release/siphon serve /path/to/Muse-Glimmer-1.5-30B-NVFP4 \
   --drafter /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
-  --kv nvfp4 --context 1048576 --vision
+  --kv nvfp4 --context 1048576 --streams 4 --vision
 
-# NVIDIA RTX 4090 (24 GB) — DFlash-2 + Vision + 512K NVFP4 KV (20.7 GiB VRAM)
+# NVIDIA RTX 4090 (24 GB) — DFlash-2 + Vision + full 1M NVFP4 KV + 4 streams (<=22.0 GiB worst-case 4K peak)
 target/release/siphon serve /path/to/Muse-Glimmer-1.5-30B-NVFP4 \
   --drafter /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
-  --kv nvfp4 --context 524288 --vision
+  --kv nvfp4 --context 1048576 --streams 4 --vision
 
 # Apple Silicon Mac (M5+ uses Metal 4 Neural Accelerators automatically)
 cargo build --release -p siphon-cli
