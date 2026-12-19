@@ -3561,10 +3561,15 @@ impl Mistral5MetalModel {
                     {
                         cmd.commit_and_wait()?;
                         let nbytes = (m as usize) * (latent_dim as usize) * 2;
-                        lat_col.record_bf16_bytes(
+                        let id_bytes = (m as usize) * (topk as usize) * 4;
+                        lat_col.record_bf16_bytes_with_routing(
                             b_idx,
                             m as usize,
                             &self.scratch.moe_latent_in.as_bytes()[..nbytes],
+                            Some((
+                                &self.scratch.moe_topk_ids.as_bytes()[..id_bytes],
+                                topk as usize,
+                            )),
                         );
                         cmd = self.dev.begin_cmd()?;
                     }

@@ -43,8 +43,17 @@ struct GdpState {
     ssm_elems: usize,
 }
 
-/// Maximum rows computed simultaneously in `scratch.idx_scores` (`8 * 512K * 4B = 16 MiB`).
+/// Maximum rows computed simultaneously in `scratch.idx_scores` (`8 * 256K * 4B = 8 MiB`).
 const IDX_SCORE_CHUNK: usize = 8;
+
+#[must_use]
+const fn idx_score_chunk_for_capacity(capacity: usize) -> usize {
+    if capacity >= 524_288 {
+        4
+    } else {
+        IDX_SCORE_CHUNK
+    }
+}
 
 enum DsaKvCache {
     Bf16 {
@@ -93,9 +102,28 @@ impl DsaKvCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdxKCacheMode {
+    Bf16,
+    Fp8,
+    Int4,
+    Fp8Host,
+}
+
 enum IdxKCache {
     Bf16(CudaSlice<u8>),
-    Fp8 { q: CudaSlice<u8>, s: CudaSlice<u8> },
+    Fp8 {
+        q: CudaSlice<u8>,
+        s: CudaSlice<u8>,
+    },
+    Int4 {
+        q: CudaSlice<u8>,
+        s: CudaSlice<u8>,
+    },
+    Fp8Host {
+        q: HostMapped<u8>,
+        s: HostMapped<u8>,
+    },
 }
 
 impl IdxKCache {
@@ -103,17 +131,24 @@ impl IdxKCache {
         stream: &std::sync::Arc<CudaStream>,
         capacity: usize,
         idx_dim: usize,
-        use_fp8: bool,
+        mode: IdxKCacheMode,
     ) -> Result<Self> {
-        if use_fp8 {
-            Ok(Self::Fp8 {
+        match mode {
+            IdxKCacheMode::Bf16 => Ok(Self::Bf16(
+                stream.alloc_zeros::<u8>(capacity * idx_dim * 2)?,
+            )),
+            IdxKCacheMode::Fp8 => Ok(Self::Fp8 {
                 q: stream.alloc_zeros::<u8>(capacity * idx_dim)?,
                 s: stream.alloc_zeros::<u8>(capacity * 4)?,
-            })
-        } else {
-            Ok(Self::Bf16(
-                stream.alloc_zeros::<u8>(capacity * idx_dim * 2)?,
-            ))
+            }),
+            IdxKCacheMode::Int4 => Ok(Self::Int4 {
+                q: stream.alloc_zeros::<u8>(capacity * (idx_dim / 2))?,
+                s: stream.alloc_zeros::<u8>(capacity * (idx_dim / 32) * 2)?,
+            }),
+            IdxKCacheMode::Fp8Host => Ok(Self::Fp8Host {
+                q: HostMapped::alloc_zeros(stream, capacity * idx_dim)?,
+                s: HostMapped::alloc_zeros(stream, capacity * 4)?,
+            }),
         }
     }
 }
@@ -560,28 +595,31 @@ impl Mistral5CudaModel {
             .as_ref()
             .map_or(1, |m| (m.depth + 1).clamp(1, 8));
         // Auto-promote NVFP4 KV to zero-copy UVA host-pinned memory when remaining VRAM is
-        // tight (e.g. 256K-1M context on a 32 GB RTX 5090), keeping the compact FP8 indexer
-        // (132 B/tok/layer = 0.58 GiB @ 512K) resident in VRAM for fast top-2048 selection.
-        let n_dsa_layers = weights
+        // tight (e.g. 256K-1M context on a 32 GB RTX 5090), and pick the fastest DSA indexer
+        // tier that fits remaining VRAM: FP8 VRAM (132 B/tok) -> block-32 INT4 VRAM (72 B/tok)
+        // -> zero-copy UVA FP8Host (0 B VRAM, unlocks 1M-2M+ even on tight 29.7 GiB checkpoints).
+        let n_main_dsa = weights
             .blocks
             .iter()
             .filter(|b| matches!(b.mixer, MixerWeights::Dsa(_)))
-            .count()
-            + usize::from(weights.mtp.is_some());
+            .count();
+        let n_dsa_layers = n_main_dsa + usize::from(weights.mtp.is_some());
+        let free_vram = stream
+            .context()
+            .mem_get_info()
+            .map_or(usize::MAX, |(f, _)| f);
+        let fp8_idx_bytes = n_dsa_layers * capacity * (idx_dim + 4);
+        let int4_idx_all_bytes = n_dsa_layers * capacity * (idx_dim / 2 + (idx_dim / 32) * 2);
+        let int4_idx_main_bytes = n_main_dsa * capacity * (idx_dim / 2 + (idx_dim / 32) * 2);
+        let idx_score_chunk = idx_score_chunk_for_capacity(capacity);
+        let score_scratch_bytes = idx_score_chunk.min(max_chunk) * capacity * 4;
+        // GDP states (~124 MiB w/ MTP) + misc scratch (~30 MiB) + CUDA allocator safety (~36 MiB).
+        let state_scratch_headroom = 190 * 1024 * 1024 + score_scratch_bytes;
+
         let kv_precision = if kv_precision == Mistral5KvPrecision::Nvfp4 {
-            let free_vram = stream
-                .context()
-                .mem_get_info()
-                .map_or(usize::MAX, |(f, _)| f);
             let on_gpu_kv_bytes =
                 n_dsa_layers * capacity * (config.head_dim + (config.head_dim / 4));
-            let fp8_idx_bytes = n_dsa_layers * capacity * (idx_dim + 4);
-            let gdp_scratch_headroom = 512 * 1024 * 1024;
-            if free_vram < on_gpu_kv_bytes + fp8_idx_bytes + gdp_scratch_headroom {
-                eprintln!(
-                    "[mistral5-cuda] auto-selected zero-copy UVA Nvfp4Host KV + FP8 indexer for capacity={capacity} (free VRAM {:.2} GiB)",
-                    free_vram as f64 / (1024.0 * 1024.0 * 1024.0)
-                );
+            if free_vram < on_gpu_kv_bytes + fp8_idx_bytes + 512 * 1024 * 1024 {
                 Mistral5KvPrecision::Nvfp4Host
             } else {
                 kv_precision
@@ -589,10 +627,36 @@ impl Mistral5CudaModel {
         } else {
             kv_precision
         };
-        let use_fp8_idx = matches!(
+
+        let idx_env = std::env::var("SIPHON_IDX_CACHE").ok();
+        let (main_idx_mode, mtp_idx_mode) = if !matches!(
             kv_precision,
             Mistral5KvPrecision::Nvfp4 | Mistral5KvPrecision::Nvfp4Host
-        );
+        ) {
+            (IdxKCacheMode::Bf16, IdxKCacheMode::Bf16)
+        } else if let Some(ref forced) = idx_env {
+            match forced.as_str() {
+                "int4" => (IdxKCacheMode::Int4, IdxKCacheMode::Int4),
+                "int4_mtp_host" => (IdxKCacheMode::Int4, IdxKCacheMode::Fp8Host),
+                "fp8_host" | "host" => (IdxKCacheMode::Fp8Host, IdxKCacheMode::Fp8Host),
+                _ => (IdxKCacheMode::Fp8, IdxKCacheMode::Fp8),
+            }
+        } else if free_vram >= fp8_idx_bytes + state_scratch_headroom {
+            (IdxKCacheMode::Fp8, IdxKCacheMode::Fp8)
+        } else if free_vram >= int4_idx_all_bytes + state_scratch_headroom {
+            (IdxKCacheMode::Int4, IdxKCacheMode::Int4)
+        } else if free_vram >= int4_idx_main_bytes + state_scratch_headroom {
+            (IdxKCacheMode::Int4, IdxKCacheMode::Fp8Host)
+        } else {
+            (IdxKCacheMode::Fp8Host, IdxKCacheMode::Fp8Host)
+        };
+
+        if kv_precision == Mistral5KvPrecision::Nvfp4Host || main_idx_mode != IdxKCacheMode::Fp8 {
+            eprintln!(
+                "[mistral5-cuda] capacity={capacity}: kv={kv_precision:?}, idx={main_idx_mode:?} (mtp={mtp_idx_mode:?}), free VRAM {:.2} GiB",
+                free_vram as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+        }
 
         let mut gdp_states = Vec::with_capacity(weights.blocks.len());
         let mut dsa_states = Vec::with_capacity(weights.blocks.len());
@@ -615,7 +679,7 @@ impl Mistral5CudaModel {
                 MixerWeights::Dsa(dsa_w) => {
                     let kv = DsaKvCache::alloc(stream, capacity, config.head_dim, kv_precision)?;
                     let idx_k_cache = if dsa_w.indexer.is_some() {
-                        Some(IdxKCache::alloc(stream, capacity, idx_dim, use_fp8_idx)?)
+                        Some(IdxKCache::alloc(stream, capacity, idx_dim, main_idx_mode)?)
                     } else {
                         None
                     };
@@ -634,7 +698,7 @@ impl Mistral5CudaModel {
                     stream,
                     capacity,
                     mtp_idx_dim,
-                    use_fp8_idx,
+                    mtp_idx_mode,
                 )?)
             } else {
                 None
@@ -686,7 +750,7 @@ impl Mistral5CudaModel {
             idx_q_norm: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
             idx_q: stream.alloc_zeros::<u8>(max_chunk * idx_heads * idx_dim * 2)?,
             idx_kw: stream.alloc_zeros::<u8>(max_chunk * (idx_dim + idx_heads) * 2)?,
-            idx_scores: stream.alloc_zeros::<u8>(IDX_SCORE_CHUNK.min(max_chunk) * capacity * 4)?,
+            idx_scores: stream.alloc_zeros::<u8>(idx_score_chunk.min(max_chunk) * capacity * 4)?,
             topk_indices: stream.alloc_zeros::<u8>(max_chunk * topk_dsa * 4)?,
             kv_stage,
             ffn_hidden: stream.alloc_zeros::<u8>(max_chunk * max_ffn_hidden * 2)?,
@@ -2926,6 +2990,48 @@ fn launch_dsa_indexer_append(
                 )
             }
         }
+        IdxKCache::Int4 { q, s } => {
+            let mut args = KernelArgs::default();
+            args.u64(ptr_at(idx_kw, stream, 0))
+                .u64(ptr_at(k_norm_w, stream, 0))
+                .u64(ptr_at(k_norm_b, stream, 0))
+                .u64(ptr_at(q, stream, 0))
+                .u64(ptr_at(s, stream, 0))
+                .u32(m)
+                .u32(start_pos)
+                .u32(idx_dim)
+                .u32(kw_stride)
+                .f32(norm_eps);
+            // SAFETY: arguments match `ml5_dsa_idx_k_norm_append_int4` ABI.
+            unsafe {
+                args.launch(
+                    stream,
+                    &k.dsa_idx_k_norm_append_int4,
+                    cfg((m, 1, 1), (128, 1, 1)),
+                )
+            }
+        }
+        IdxKCache::Fp8Host { q, s } => {
+            let mut args = KernelArgs::default();
+            args.u64(ptr_at(idx_kw, stream, 0))
+                .u64(ptr_at(k_norm_w, stream, 0))
+                .u64(ptr_at(k_norm_b, stream, 0))
+                .u64(ptr_at(q.slice(), stream, 0))
+                .u64(ptr_at(s.slice(), stream, 0))
+                .u32(m)
+                .u32(start_pos)
+                .u32(idx_dim)
+                .u32(kw_stride)
+                .f32(norm_eps);
+            // SAFETY: arguments match `ml5_dsa_idx_k_norm_append_fp8` ABI over UVA host-mapped memory.
+            unsafe {
+                args.launch(
+                    stream,
+                    &k.dsa_idx_k_norm_append_fp8,
+                    cfg((m, 1, 1), (128, 1, 1)),
+                )
+            }
+        }
     }
 }
 
@@ -2951,7 +3057,8 @@ fn launch_dsa_indexer_scores_and_topk(
 ) -> Result<()> {
     #[expect(clippy::cast_precision_loss, reason = "small dims")]
     let weights_scale = ((idx_dim as f32) * (idx_heads as f32)).sqrt().recip();
-    let chunk_rows = IDX_SCORE_CHUNK as u32;
+    #[expect(clippy::cast_possible_truncation, reason = "chunk <= 8")]
+    let chunk_rows = idx_score_chunk_for_capacity(capacity as usize) as u32;
     let q_row_bytes = u64::from(idx_heads * idx_dim) * 2;
     let kw_row_bytes = u64::from(kw_stride) * 2;
     let topk_row_bytes = u64::from(topk) * 4;
@@ -2988,12 +3095,30 @@ fn launch_dsa_indexer_scores_and_topk(
                     )?;
                 }
             }
-            IdxKCache::Fp8 { q, s } => {
+            IdxKCache::Fp8 { .. } | IdxKCache::Int4 { .. } | IdxKCache::Fp8Host { .. } => {
+                let (q_dev, s_dev, func) = match idx_k_cache {
+                    IdxKCache::Fp8 { q, s } => (
+                        ptr_at(q, stream, 0),
+                        ptr_at(s, stream, 0),
+                        &k.dsa_indexer_scores_fp8,
+                    ),
+                    IdxKCache::Int4 { q, s } => (
+                        ptr_at(q, stream, 0),
+                        ptr_at(s, stream, 0),
+                        &k.dsa_indexer_scores_int4,
+                    ),
+                    IdxKCache::Fp8Host { q, s } => (
+                        ptr_at(q.slice(), stream, 0),
+                        ptr_at(s.slice(), stream, 0),
+                        &k.dsa_indexer_scores_fp8,
+                    ),
+                    IdxKCache::Bf16(_) => unreachable!(),
+                };
                 let mut args = KernelArgs::default();
                 args.u64(q_ptr)
                     .u64(kw_ptr)
-                    .u64(ptr_at(q, stream, 0))
-                    .u64(ptr_at(s, stream, 0))
+                    .u64(q_dev)
+                    .u64(s_dev)
                     .u64(ptr_at(idx_scores, stream, 0))
                     .u32(cur_m)
                     .u32(cur_start)
@@ -3002,11 +3127,11 @@ fn launch_dsa_indexer_scores_and_topk(
                     .u32(kw_stride)
                     .u32(capacity)
                     .f32(weights_scale);
-                // SAFETY: arguments match `ml5_dsa_indexer_scores_fp8` ABI.
+                // SAFETY: arguments match `ml5_dsa_indexer_scores_{fp8,int4}` ABI.
                 unsafe {
                     args.launch(
                         stream,
-                        &k.dsa_indexer_scores_fp8,
+                        func,
                         cfg((max_k_len.div_ceil(4), cur_m, 1), (128, 1, 1)),
                     )?;
                 }

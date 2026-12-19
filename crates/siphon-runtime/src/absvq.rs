@@ -3088,6 +3088,11 @@ pub struct LatentCovCollector {
     sum_h: Vec<f64>,
     sum_hh: Vec<f64>,
     row_f32: Vec<f32>,
+    dump_dir: Option<std::path::PathBuf>,
+    dump_max_toks: u64,
+    dump_counts: Vec<u64>,
+    dump_h_files: Vec<Option<std::io::BufWriter<std::fs::File>>>,
+    dump_id_files: Vec<Option<std::io::BufWriter<std::fs::File>>>,
 }
 
 impl LatentCovCollector {
@@ -3108,6 +3113,33 @@ impl LatentCovCollector {
             }
         }
         let n_moe = moe_blocks.len();
+        let dump_dir = std::env::var_os("SIPHON_DUMP_ROUTED_LAT_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let dump_max_toks = std::env::var("SIPHON_DUMP_ROUTED_MAX_TOKS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(32_768);
+        let mut dump_h_files = Vec::with_capacity(n_moe);
+        let mut dump_id_files = Vec::with_capacity(n_moe);
+        if let Some(ref dir) = dump_dir {
+            let _ = std::fs::create_dir_all(dir);
+            for &b in &moe_blocks {
+                let hf = std::fs::File::create(dir.join(format!("blk_{b:02}.h_bf16")))
+                    .ok()
+                    .map(|f| std::io::BufWriter::with_capacity(1 << 20, f));
+                let idf = std::fs::File::create(dir.join(format!("blk_{b:02}.ids_u16")))
+                    .ok()
+                    .map(|f| std::io::BufWriter::with_capacity(256 << 10, f));
+                dump_h_files.push(hf);
+                dump_id_files.push(idf);
+            }
+        } else {
+            for _ in 0..n_moe {
+                dump_h_files.push(None);
+                dump_id_files.push(None);
+            }
+        }
         Some(Self {
             out_path: std::path::PathBuf::from(out_path),
             block_to_moe,
@@ -3117,6 +3149,11 @@ impl LatentCovCollector {
             sum_h: vec![0.0f64; n_moe * dim],
             sum_hh: vec![0.0f64; n_moe * dim * dim],
             row_f32: vec![0.0f32; dim],
+            dump_dir,
+            dump_max_toks,
+            dump_counts: vec![0u64; n_moe],
+            dump_h_files,
+            dump_id_files,
         })
     }
 
@@ -3128,6 +3165,47 @@ impl LatentCovCollector {
             .copied()
             .flatten()
             .is_some()
+    }
+
+    /// Accumulates `m` BF16 latent vectors (`m * dim * 2` raw LE bytes) for decoder block `block_idx`,
+    /// and optionally streams `(h_lat, topk_ids)` when `SIPHON_DUMP_ROUTED_LAT_DIR` is set.
+    pub fn record_bf16_bytes_with_routing(
+        &mut self,
+        block_idx: usize,
+        m: usize,
+        raw_bytes: &[u8],
+        topk_ids_u32_bytes: Option<(&[u8], usize)>,
+    ) {
+        self.record_bf16_bytes(block_idx, m, raw_bytes);
+        if self.dump_dir.is_none() {
+            return;
+        }
+        let Some(moe_idx) = self.block_to_moe.get(block_idx).copied().flatten() else {
+            return;
+        };
+        let rem = self.dump_max_toks.saturating_sub(self.dump_counts[moe_idx]);
+        if rem == 0 {
+            return;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "rem bounded by m")]
+        let take = m.min(rem as usize);
+        self.dump_counts[moe_idx] += take as u64;
+        if let Some(ref mut hf) = self.dump_h_files[moe_idx] {
+            use std::io::Write as _;
+            let _ = hf.write_all(&raw_bytes[..take * self.dim * 2]);
+        }
+        if let (Some(idf), Some((id_bytes, topk))) =
+            (&mut self.dump_id_files[moe_idx], topk_ids_u32_bytes)
+        {
+            use std::io::Write as _;
+            let n_ids = take * topk;
+            for &chunk in id_bytes[..n_ids * 4].as_chunks::<4>().0 {
+                let id_u32 = u32::from_le_bytes(chunk);
+                #[expect(clippy::cast_possible_truncation, reason = "expert id < 65536")]
+                let id_u16 = id_u32 as u16;
+                let _ = idf.write_all(&id_u16.to_le_bytes());
+            }
+        }
     }
 
     /// Accumulates `m` BF16 latent vectors (`m * dim * 2` raw LE bytes) for decoder block `block_idx`.
