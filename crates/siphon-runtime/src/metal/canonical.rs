@@ -1,0 +1,638 @@
+//! Shared canonical `laminar_*` Apple Silicon Metal dispatch helpers, pipeline subsets, and
+//! `#[repr(C)]` parameter ABI structs shared across `metal::muse_glimmer` and
+//! `decoder_engine::metal`.
+
+use anyhow::Result;
+
+use super::device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
+use crate::linear_weights::Nvfp4Linear;
+
+/// Canonical `W4A16_NVFP4` linear, fused gate+up+SwiGLU, and LM-head Metal compute pipelines.
+pub(crate) struct Nvfp4LinearPipelines {
+    pub(crate) gemv_nvfp4: MetalPipeline,
+    pub(crate) gemm_nvfp4: MetalPipeline,
+    pub(crate) gemm_nvfp4_prefill: MetalPipeline,
+    pub(crate) gemv_nvfp4_gate_up_swiglu: MetalPipeline,
+    pub(crate) gemm_nvfp4_gate_up_swiglu: MetalPipeline,
+    pub(crate) gemm_nvfp4_prefill_gate_up_swiglu: MetalPipeline,
+    pub(crate) lm_head_nvfp4: MetalPipeline,
+}
+
+impl Nvfp4LinearPipelines {
+    /// Compiles all 7 canonical `W4A16_NVFP4` linear + fused gate-up + LM-head pipelines from `lib`.
+    pub(crate) fn compile(dev: &MetalDevice, lib: &MetalLibrary) -> Result<Self> {
+        Ok(Self {
+            gemv_nvfp4: dev.create_pipeline(lib, "laminar_gemv_nvfp4_bf16")?,
+            gemm_nvfp4: dev.create_pipeline(lib, "laminar_gemm_nvfp4_bf16")?,
+            gemm_nvfp4_prefill: dev.create_pipeline(lib, "laminar_gemm_nvfp4_prefill_bf16")?,
+            gemv_nvfp4_gate_up_swiglu: dev
+                .create_pipeline(lib, "laminar_gemv_nvfp4_gate_up_swiglu_bf16")?,
+            gemm_nvfp4_gate_up_swiglu: dev
+                .create_pipeline(lib, "laminar_gemm_nvfp4_gate_up_swiglu_bf16")?,
+            gemm_nvfp4_prefill_gate_up_swiglu: dev
+                .create_pipeline(lib, "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16")?,
+            lm_head_nvfp4: dev.create_pipeline(lib, "laminar_lm_head_nvfp4_f32")?,
+        })
+    }
+}
+
+/// Dispatches a canonical Metal compute pipeline with push-constant parameter struct `params`.
+pub(crate) fn metal_dispatch<P: Copy>(
+    cmd: &mut MetalCmdEncoder,
+    pipe: &MetalPipeline,
+    grid: [u32; 3],
+    tg: [u32; 3],
+    bufs: &[(&MetalBuffer, u64)],
+    params: &P,
+) {
+    cmd.dispatch(
+        pipe,
+        (grid[0], grid[1], grid[2]),
+        (tg[0], tg[1], tg[2]),
+        bufs,
+        Some(params),
+    );
+}
+
+/// Dispatches canonical `W4A16_NVFP4` GEMV (`m == 1`), decode/verify GEMM, or Metal 4 prefill GEMM.
+pub(crate) fn dispatch_nvfp4_linear(
+    cmd: &mut MetalCmdEncoder,
+    pipes: &Nvfp4LinearPipelines,
+    is_metal4: bool,
+    x: &MetalBuffer,
+    w: &Nvfp4Linear<MetalBuffer>,
+    y: &MetalBuffer,
+    m: usize,
+) {
+    if m == 1 {
+        metal_dispatch(
+            cmd,
+            &pipes.gemv_nvfp4,
+            [(w.out_dim as u32).div_ceil(8), 1, 1],
+            [128, 1, 1],
+            &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
+            &GemvNvfp4Params {
+                gs2: w.gs2,
+                n: w.out_dim as u32,
+                k: w.in_dim as u32,
+            },
+        );
+    } else if is_metal4 && m >= 64 {
+        metal_dispatch(
+            cmd,
+            &pipes.gemm_nvfp4_prefill,
+            [(w.out_dim as u32).div_ceil(64), (m as u32).div_ceil(128), 1],
+            [128, 1, 1],
+            &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
+            &GemmNvfp4Params {
+                gs2: w.gs2,
+                m: m as u32,
+                n: w.out_dim as u32,
+                k: w.in_dim as u32,
+            },
+        );
+    } else {
+        let tg_x = if is_metal4 { 256 } else { 64 };
+        metal_dispatch(
+            cmd,
+            &pipes.gemm_nvfp4,
+            [(w.out_dim as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
+            [tg_x, 1, 1],
+            &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
+            &GemmNvfp4Params {
+                gs2: w.gs2,
+                m: m as u32,
+                n: w.out_dim as u32,
+                k: w.in_dim as u32,
+            },
+        );
+    }
+}
+
+/// Dispatches fused canonical `W4A16_NVFP4` gate + up + SwiGLU (`m == 1`, decode/verify, or
+/// Metal 4 prefill using `execution_simdgroups<8>` = 256 threads).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "standard fused gate/up GEMM (x, w_gate, w_up, y, m) parameters"
+)]
+pub(crate) fn dispatch_nvfp4_gate_up_swiglu(
+    cmd: &mut MetalCmdEncoder,
+    pipes: &Nvfp4LinearPipelines,
+    is_metal4: bool,
+    x: &MetalBuffer,
+    w_gate: &Nvfp4Linear<MetalBuffer>,
+    w_up: &Nvfp4Linear<MetalBuffer>,
+    y: &MetalBuffer,
+    m: usize,
+) {
+    if m == 1 {
+        metal_dispatch(
+            cmd,
+            &pipes.gemv_nvfp4_gate_up_swiglu,
+            [(w_gate.out_dim as u32).div_ceil(4), 1, 1],
+            [128, 1, 1],
+            &[
+                (x, 0),
+                (&w_gate.w_u8, 0),
+                (&w_gate.sc_u8, 0),
+                (&w_up.w_u8, 0),
+                (&w_up.sc_u8, 0),
+                (y, 0),
+            ],
+            &GemvGateUpParams {
+                gs2_gate: w_gate.gs2,
+                gs2_up: w_up.gs2,
+                n: w_gate.out_dim as u32,
+                k: w_gate.in_dim as u32,
+            },
+        );
+    } else if is_metal4 && m >= 64 {
+        // `laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16` uses `execution_simdgroups<8>` (256 threads).
+        metal_dispatch(
+            cmd,
+            &pipes.gemm_nvfp4_prefill_gate_up_swiglu,
+            [
+                (w_gate.out_dim as u32).div_ceil(64),
+                (m as u32).div_ceil(128),
+                1,
+            ],
+            [256, 1, 1],
+            &[
+                (x, 0),
+                (&w_gate.w_u8, 0),
+                (&w_gate.sc_u8, 0),
+                (&w_up.w_u8, 0),
+                (&w_up.sc_u8, 0),
+                (y, 0),
+            ],
+            &GemmGateUpParams {
+                gs2_gate: w_gate.gs2,
+                gs2_up: w_up.gs2,
+                m: m as u32,
+                n: w_gate.out_dim as u32,
+                k: w_gate.in_dim as u32,
+            },
+        );
+    } else {
+        let (bn, tg_x) = if is_metal4 { (16, 256) } else { (32, 128) };
+        metal_dispatch(
+            cmd,
+            &pipes.gemm_nvfp4_gate_up_swiglu,
+            [
+                (w_gate.out_dim as u32).div_ceil(bn),
+                (m as u32).div_ceil(16),
+                1,
+            ],
+            [tg_x, 1, 1],
+            &[
+                (x, 0),
+                (&w_gate.w_u8, 0),
+                (&w_gate.sc_u8, 0),
+                (&w_up.w_u8, 0),
+                (&w_up.sc_u8, 0),
+                (y, 0),
+            ],
+            &GemmGateUpParams {
+                gs2_gate: w_gate.gs2,
+                gs2_up: w_up.gs2,
+                m: m as u32,
+                n: w_gate.out_dim as u32,
+                k: w_gate.in_dim as u32,
+            },
+        );
+    }
+}
+
+/// Dispatches canonical `W4A16_NVFP4` LM-head projection into `f32` logits with optional
+/// output multiplier and logit softcapping.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "LM-head dispatch binds input, weight, output, geometry, and scaling parameters"
+)]
+pub(crate) fn dispatch_nvfp4_lm_head(
+    cmd: &mut MetalCmdEncoder,
+    pipes: &Nvfp4LinearPipelines,
+    is_metal4: bool,
+    x: &MetalBuffer,
+    lm_head: &Nvfp4Linear<MetalBuffer>,
+    logits_f32: &MetalBuffer,
+    rows: usize,
+    vocab: usize,
+    hidden: usize,
+    out_mul: f32,
+    softcap: f32,
+) {
+    let (grid_x, grid_y, tg_x) = if rows == 1 {
+        ((vocab as u32).div_ceil(8), 1, 128)
+    } else if is_metal4 {
+        ((vocab as u32).div_ceil(16), (rows as u32).div_ceil(16), 256)
+    } else {
+        ((vocab as u32).div_ceil(64), (rows as u32).div_ceil(16), 128)
+    };
+    metal_dispatch(
+        cmd,
+        &pipes.lm_head_nvfp4,
+        [grid_x, grid_y, 1],
+        [tg_x, 1, 1],
+        &[
+            (x, 0),
+            (&lm_head.w_u8, 0),
+            (&lm_head.sc_u8, 0),
+            (logits_f32, 0),
+        ],
+        &LmHeadParams {
+            gs2: lm_head.gs2,
+            out_mul,
+            softcap,
+            m: rows as u32,
+            vocab: vocab as u32,
+            k: hidden as u32,
+        },
+    );
+}
+
+/// Dispatches canonical dense BF16 GEMM (`laminar_gemm_bf16`, optionally accelerating small-N
+/// multi-row projections via `laminar_gemm_bf16_small_n`).
+#[expect(
+    clippy::too_many_arguments,
+    clippy::many_single_char_names,
+    reason = "standard GEMM (x, w, y, m, n, k) parameters"
+)]
+pub(crate) fn dispatch_bf16_gemm(
+    cmd: &mut MetalCmdEncoder,
+    gemm_bf16: &MetalPipeline,
+    gemm_bf16_small_n: Option<&MetalPipeline>,
+    x: &MetalBuffer,
+    w: &MetalBuffer,
+    y: &MetalBuffer,
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    if let Some(small_n) = gemm_bf16_small_n
+        && m > 1
+        && m <= 16
+        && n <= 2048
+        && k >= 1024
+    {
+        metal_dispatch(
+            cmd,
+            small_n,
+            [(n as u32).div_ceil(4), (m as u32).div_ceil(2), 1],
+            [256, 1, 1],
+            &[(x, 0), (w, 0), (y, 0)],
+            &GemmBf16Params {
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+            },
+        );
+        return;
+    }
+    let (grid_x, grid_y) = if m == 1 {
+        ((n as u32).div_ceil(4), 1)
+    } else if m <= 16 && n <= 512 && k >= 1024 {
+        (n as u32, m as u32)
+    } else {
+        ((n as u32).div_ceil(32), (m as u32).div_ceil(16))
+    };
+    metal_dispatch(
+        cmd,
+        gemm_bf16,
+        [grid_x, grid_y, 1],
+        [128, 1, 1],
+        &[(x, 0), (w, 0), (y, 0)],
+        &GemmBf16Params {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+        },
+    );
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct EmbedParams {
+    pub(crate) gs2: f32,
+    pub(crate) eps: f32,
+    pub(crate) hidden: u32,
+    pub(crate) n_toks: u32,
+    pub(crate) apply_norm: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct RmsNormParams {
+    pub(crate) eps: f32,
+    pub(crate) dim: u32,
+    pub(crate) rows: u32,
+    pub(crate) plus_one: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct PostNormAddRmsNormParams {
+    pub(crate) post_eps: f32,
+    pub(crate) next_eps: f32,
+    pub(crate) dim: u32,
+    pub(crate) rows: u32,
+    pub(crate) do_next: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GemvNvfp4Params {
+    pub(crate) gs2: f32,
+    pub(crate) n: u32,
+    pub(crate) k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GemmNvfp4Params {
+    pub(crate) gs2: f32,
+    pub(crate) m: u32,
+    pub(crate) n: u32,
+    pub(crate) k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GemvQkvgParams {
+    pub(crate) gs2_q: f32,
+    pub(crate) gs2_k: f32,
+    pub(crate) gs2_v: f32,
+    pub(crate) gs2_g: f32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GemmQkvgParams {
+    pub(crate) gs2_q: f32,
+    pub(crate) gs2_k: f32,
+    pub(crate) gs2_v: f32,
+    pub(crate) gs2_g: f32,
+    pub(crate) m: u32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GemvGateUpParams {
+    pub(crate) gs2_gate: f32,
+    pub(crate) gs2_up: f32,
+    pub(crate) n: u32,
+    pub(crate) k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GemmGateUpParams {
+    pub(crate) gs2_gate: f32,
+    pub(crate) gs2_up: f32,
+    pub(crate) m: u32,
+    pub(crate) n: u32,
+    pub(crate) k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GemmBf16Params {
+    pub(crate) m: u32,
+    pub(crate) n: u32,
+    pub(crate) k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct LmHeadParams {
+    pub(crate) gs2: f32,
+    pub(crate) out_mul: f32,
+    pub(crate) softcap: f32,
+    pub(crate) m: u32,
+    pub(crate) vocab: u32,
+    pub(crate) k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct QkNormRopeKvBf16Params {
+    pub(crate) pos0: u32,
+    pub(crate) n_toks: u32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) eps: f32,
+    pub(crate) rope_theta: f32,
+    pub(crate) use_rope: u32,
+    pub(crate) kv_cap: u32,
+    pub(crate) is_ring: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct QkNormKvNvfp4Params {
+    pub(crate) pos0: u32,
+    pub(crate) n_toks: u32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GqaAttnBf16Params {
+    pub(crate) pos0: u32,
+    pub(crate) n_toks: u32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) scale: f32,
+    pub(crate) window: u32,
+    pub(crate) kv_cap: u32,
+    pub(crate) is_ring: u32,
+    pub(crate) use_gate: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GqaAttnBf16SplitkParams {
+    pub(crate) pos0: u32,
+    pub(crate) n_toks: u32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) scale: f32,
+    pub(crate) window: u32,
+    pub(crate) kv_cap: u32,
+    pub(crate) is_ring: u32,
+    pub(crate) n_splits: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GqaAttnNvfp4SplitkParams {
+    pub(crate) pos0: u32,
+    pub(crate) n_toks: u32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) scale: f32,
+    pub(crate) n_splits: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GqaAttnSplitkReduceParams {
+    pub(crate) n_toks: u32,
+    pub(crate) n_q: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) n_splits: u32,
+    pub(crate) use_gate: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct QkNormRopeKvBf16BatchedParams {
+    pub(crate) batch: u32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) eps: f32,
+    pub(crate) rope_theta: f32,
+    pub(crate) use_rope: u32,
+    pub(crate) kv_cap: u32,
+    pub(crate) is_ring: u32,
+    pub(crate) slot_kv_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct QkNormKvNvfp4BatchedParams {
+    pub(crate) batch: u32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GqaAttnBf16BatchedParams {
+    pub(crate) batch: u32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) scale: f32,
+    pub(crate) window: u32,
+    pub(crate) kv_cap: u32,
+    pub(crate) is_ring: u32,
+    pub(crate) use_gate: u32,
+    pub(crate) slot_kv_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GqaAttnBf16BatchedSplitkParams {
+    pub(crate) batch: u32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) scale: f32,
+    pub(crate) window: u32,
+    pub(crate) kv_cap: u32,
+    pub(crate) is_ring: u32,
+    pub(crate) n_splits: u32,
+    pub(crate) slot_kv_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GqaAttnNvfp4SplitkBatchedParams {
+    pub(crate) batch: u32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) scale: f32,
+    pub(crate) n_splits: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ElemParams {
+    pub(crate) n_elems: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct DflashQkNormRopeKvParams {
+    pub(crate) pos0: u32,
+    pub(crate) n_toks: u32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) eps: f32,
+    pub(crate) rope_theta: f32,
+    pub(crate) kv_cap: u32,
+    pub(crate) do_q: u32,
+    pub(crate) write_kv: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct DflashConvParams {
+    pub(crate) block_len: u32,
+    pub(crate) hidden: u32,
+    pub(crate) group_size: u32,
+    pub(crate) side: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct DflashAttnParams {
+    pub(crate) ctx_len: u32,
+    pub(crate) blk_len: u32,
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) scale: f32,
+    pub(crate) window: u32,
+    pub(crate) kv_cap: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct TopkVocabParams {
+    pub(crate) n_rows: u32,
+    pub(crate) vocab: u32,
+    pub(crate) k_top: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct SelectorScoreParams {
+    pub(crate) anchor_tok: u32,
+    pub(crate) n_slots: u32,
+    pub(crate) top_k: u32,
+    pub(crate) rank: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct PackTapsParams {
+    pub(crate) n_toks: u32,
+    pub(crate) hidden: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ArgmaxParams {
+    pub(crate) n_rows: u32,
+    pub(crate) vocab: u32,
+}

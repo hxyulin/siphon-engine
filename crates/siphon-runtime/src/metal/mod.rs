@@ -1,6 +1,7 @@
 //! Apple Silicon Metal runtime backed by Laminar JIT kernels (`MetalRuntime`) and
 //! batched unified-memory execution for Mistral 5 (`NemoChonk`) via `bridge.mm`.
 
+pub(crate) mod canonical;
 pub mod device;
 pub mod mistral5;
 pub mod muse_glimmer;
