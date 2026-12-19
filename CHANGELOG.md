@@ -2,6 +2,17 @@
 
 All notable changes to **Siphon** are documented in this file.
 
+## [0.3.1] — 2026-12-19
+
+### Highlights
+- **Muse Glimmer 1.5 (`Muse-Glimmer-1.5-30B-NVFP4`) + DFlash-2 speculative decoding + 1M NVFP4 KV cache on CUDA & Apple Silicon Metal:**
+  - Full 52-layer hybrid SWA-2048 + global NoPE attention + gated attention + ModelOpt `W4A16_NVFP4` runtime emitted from Laminar's unified 30-kernel `stdlib/muse_glimmer.lam` (zero spills / 0 `LDL`/`STL` on `sm_120a` & `sm_89`).
+  - **NVIDIA RTX 5090 (32 GB, `sm_120a`):** **94.9–97.4 tok/s** plain decode (`10.3–10.5 ms/tok`, ~96% practical ceiling), **280.2 tok/s** DFlash-2 with **1,048,576-token NVFP4 KV cache** (`3.73 GiB` KV / `20.1 GiB` total VRAM), and **up to 308.6 tok/s** DFlash-2 (`15.7 ms/rd`, **64/64 exact greedy parity** with BF16 KV).
+  - **Apple M5 Max (128 GB, Metal 4 Neural Accelerators):** Automatic **Metal 4.0 `mpp::tensor_ops::matmul2d`** hardware Neural Accelerator acceleration on Apple M5+ (with seamless fallback to MSL 3.1 on M1–M4 / `SIPHON_METAL3=1`): **33.6 tok/s** plain decode (~95% practical ceiling), **59.95 tok/s** DFlash-2 (`78.8 ms/rd`, **1.79×** faster than plain decode), **286.7 tok/s** prefill, and **64/64 exact greedy parity**.
+  - Exact 0-ULP `k256` Split-K `W4A16` CUDA Tensor Core kernels (`1,581–1,615 GB/s` on `mlp_down`, `o_proj`, `qkvg`, and fused `gate_up_swiglu`), fused DFlash-2 `qkv` & `gate_up_swiglu`, 1-warp zero-barrier attention, and GPU-side greedy argmax across `siphon bench` and `siphon serve`.
+- **Mistral 5 (`NemoChonk-Nano-95B-A7B`) 32 GB VRAM & 1M–2M context support:**
+  - Added full-768 `Sigma_lat` & `GH^0.5` LDLQ quantization recipes (`24G` / `32G` / `1M` variants) and `Int4` VRAM + `Fp8Host` DSA indexer unlocking 1M–2M context on 32 GB GPUs.
+
 ## [0.3.0] — 2026-12-18
 
 ### Highlights

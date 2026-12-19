@@ -1,6 +1,6 @@
 # Siphon
 
-Siphon is a native Rust inference engine for hybrid Mixture-of-Experts models (**Qwen4-35B-A3B** in `NVFP4` and `HINT4XL`, **Mistral 5 / NemoChonk-Nano-95B-A7B**, and **Inkling 2 Mini**). Built on [Laminar](https://github.com/hxyulin/laminar), 100% of device kernels are emitted from Laminar descriptors and **JIT-compiled & cached on demand by default** (zero handwritten `.cu`/`.metal` files and zero embedded GPU binaries, with optional relocatable `--kernels` packs and `--features aot-embed`). It runs natively on **Blackwell (`sm_120a`)**, **Ada (`sm_89`)**, and **Ampere (`sm_86` RTX 3090 / `sm_80` A100)** via in-process `libnvrtc` JIT with zero cuBLAS fallback, and natively on **Apple Silicon Metal** (MSL 3.1) on macOS with zero Python/PyTorch/MLX runtime.
+Siphon is a native Rust inference engine for dense and hybrid Mixture-of-Experts models (**Muse Glimmer 1.5 30B + DFlash-2**, **Qwen4-35B-A3B** in `NVFP4` and `HINT4XL`, **Mistral 5 / NemoChonk-Nano-95B-A7B**, and **Inkling 2 Mini**). Built on [Laminar](https://github.com/hxyulin/laminar), 100% of device kernels are emitted from Laminar descriptors and **JIT-compiled & cached on demand by default** (zero handwritten `.cu`/`.metal` files and zero embedded GPU binaries, with optional relocatable `--kernels` packs and `--features aot-embed`). It runs natively on **Blackwell (`sm_120a`)**, **Ada (`sm_89`)**, and **Ampere (`sm_86` RTX 3090 / `sm_80` A100)** via in-process `libnvrtc` JIT with zero cuBLAS fallback, and natively on **Apple Silicon Metal** (**Metal 4 Neural Accelerators** on M5+ with automatic MSL 3.1 fallback on M1–M4) on macOS with zero Python/PyTorch/MLX runtime.
 
 > **Interactive Engineering Deep Dive:** [12,000 tok/s and 2M-Token Context for Qwen4-35B-A3B on a Single RTX 5090](https://hxyulin.github.io/siphon-engine/) — step-through kernel diagrams, live VRAM/Host-RAM planner, benchmark explorer, and GDN decay simulator (source in [`site/`](site/)).
 
@@ -94,6 +94,30 @@ target/release/siphon serve "$QWEN4_HINT4XL_DIR" \
 curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"What is 2 + 2?"}],"reasoning_effort":"none","max_tokens":32}'
+```
+
+## Muse Glimmer 1.5 (`30B-NVFP4` + `DFlash-2` + 1M NVFP4 KV) on CUDA & Metal 4
+
+Siphon natively runs **Muse Glimmer 1.5 30B** (`W4A16_NVFP4`, 52 layers: 39 SWA-2048 + 13 global NoPE with gated attention) with **DFlash-2** block-16 speculative decoding and **1,048,576-token NVFP4 KV cache** (`3.73 GiB` KV VRAM) across **NVIDIA CUDA (`sm_120a` / `sm_89`)** and **Apple Silicon Metal** (**Metal 4 Neural Accelerators** via `mpp::tensor_ops::matmul2d` on M5+, automatic MSL 3.1 fallback on M1–M4).
+
+| Device | Precision & KV | Plain Decode (`M=1`) | DFlash-2 (`M=16`) | Context / VRAM |
+| --- | --- | ---: | ---: | ---: |
+| **RTX 5090** (`sm_120a`, 32 GB) | Exact `W4A16_NVFP4` · `BF16` KV | **97.4 tok/s** (`10.3 ms`) | **236–308.6 tok/s** (`15.7 ms/rd`, `64/64` exact) | `16.34 GiB` weights |
+| **RTX 5090** (`sm_120a`, 32 GB) | Exact `W4A16_NVFP4` · `NVFP4` KV | **94.9 tok/s** (`10.5 ms`) | **280.2 tok/s** (`16.9 ms/rd`, `4.72 tok/rd`) | **1,048,576 tok** (`20.1 GiB` total) |
+| **Apple M5 Max** (128 GB, **Metal 4 NA**) | Exact `W4A16_NVFP4` · `NVFP4` KV | **33.6 tok/s** (`29.8 ms`) | **60.0 tok/s** (`78.8 ms/rd`, `1.79×` plain) | `16.34 GiB` · `287 tok/s` prefill |
+| **Apple M5 Max** (128 GB, **Metal 4 NA**) | Exact `W4A16_NVFP4` · `BF16` KV | **33.6 tok/s** | **49.2 tok/s** (`64/64` exact greedy parity) | Auto MSL 3.1 fallback (`M1–M4`) |
+
+```sh
+# NVIDIA RTX 5090 — DFlash-2 + 1M NVFP4 KV cache (280 tok/s, 20.1 GiB VRAM)
+pixi run cargo build --release -p siphon-cli
+target/release/siphon serve /path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  --dflash /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --kv nvfp4 --context 1048576
+
+# Apple Silicon Mac (M5+ uses Metal 4 Neural Accelerators automatically)
+cargo build --release -p siphon-cli
+target/release/siphon serve /path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  --backend metal --dflash /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant --kv nvfp4
 ```
 
 ## Mistral 5 (`NemoChonk-Nano-95B-A7B`) on CUDA & Apple Silicon Metal
