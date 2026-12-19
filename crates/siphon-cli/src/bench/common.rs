@@ -433,6 +433,10 @@ impl<B: DecoderBackend> DecoderBenchModel for GenericDecoderEngine<B> {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 impl<B: MuseGlimmerBackend> DecoderBenchModel for MuseGlimmerEngine<B> {
+    #[expect(
+        clippy::unnecessary_literal_bound,
+        reason = "DecoderBenchModel::arch_label returns &str for dynamic arch names"
+    )]
     fn arch_label(&self) -> &str {
         "muse_glimmer"
     }
