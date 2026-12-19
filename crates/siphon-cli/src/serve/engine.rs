@@ -1326,17 +1326,27 @@ mod metal {
                     break;
                 }
             } else {
-                let next = match model.step(last_tok) {
-                    Ok(logits) => sample_logits(
-                        logits,
-                        sampling.temperature,
-                        sampling.top_p,
-                        sampling.min_p,
-                        &mut rng,
-                    ),
-                    Err(e) => {
-                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                        return;
+                let next = if sampling.temperature <= 0.0 {
+                    match model.step_greedy(last_tok) {
+                        Ok(tok) => tok,
+                        Err(e) => {
+                            let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                            return;
+                        }
+                    }
+                } else {
+                    match model.step(last_tok) {
+                        Ok(logits) => sample_logits(
+                            logits,
+                            sampling.temperature,
+                            sampling.top_p,
+                            sampling.min_p,
+                            &mut rng,
+                        ),
+                        Err(e) => {
+                            let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                            return;
+                        }
                     }
                 };
                 if !job.ignore_eos && stop.contains(&next) {

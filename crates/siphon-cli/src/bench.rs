@@ -993,8 +993,7 @@ mod metal {
             let mut next = sample_logits(&first_logits, 0.0, 1.0, 0.0, &mut rng_a);
             plain_toks.push(next);
             for _ in 1..parity_steps {
-                let logits = model.step(next)?;
-                next = sample_logits(logits, 0.0, 1.0, 0.0, &mut rng_a);
+                next = model.step_greedy(next)?;
                 plain_toks.push(next);
             }
 
@@ -1074,14 +1073,18 @@ mod metal {
             }
         } else {
             while generated.len() < args.steps && !stop_ids.contains(&cur) {
-                let logits = model.step(cur)?;
-                cur = sample_logits(
-                    logits,
-                    sampling.temperature,
-                    sampling.top_p,
-                    sampling.min_p,
-                    &mut rng,
-                );
+                cur = if sampling.temperature <= 0.0 {
+                    model.step_greedy(cur)?
+                } else {
+                    let logits = model.step(cur)?;
+                    sample_logits(
+                        logits,
+                        sampling.temperature,
+                        sampling.top_p,
+                        sampling.min_p,
+                        &mut rng,
+                    )
+                };
                 generated.push(cur);
             }
         }
@@ -2723,8 +2726,7 @@ mod cuda {
             let mut next = sample_logits_host(&first_logits, &greedy_sampling, &mut rng_a);
             plain_toks.push(next);
             for _ in 1..parity_steps {
-                let logits = model.step(next)?;
-                next = sample_logits_host(&logits, &greedy_sampling, &mut rng_a);
+                next = model.step_greedy(next)?;
                 plain_toks.push(next);
             }
 
@@ -2797,8 +2799,12 @@ mod cuda {
             }
         } else {
             while generated.len() < args.steps && !stop_ids.contains(&cur) {
-                let logits = model.step(cur)?;
-                cur = sample_logits_host(&logits, &sampling, &mut rng);
+                cur = if sampling.temperature <= 0.0 {
+                    model.step_greedy(cur)?
+                } else {
+                    let logits = model.step(cur)?;
+                    sample_logits_host(&logits, &sampling, &mut rng)
+                };
                 generated.push(cur);
             }
         }

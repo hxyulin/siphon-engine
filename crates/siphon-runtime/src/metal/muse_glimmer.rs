@@ -512,7 +512,11 @@ struct MgPipelines {
     rmsnorm_bf16: MetalPipeline,
     post_norm_add_rmsnorm: MetalPipeline,
     gemv_nvfp4: MetalPipeline,
+    gemv_nvfp4_qkvg: MetalPipeline,
+    gemv_nvfp4_gate_up_swiglu: MetalPipeline,
     gemm_nvfp4: MetalPipeline,
+    gemm_nvfp4_qkvg: MetalPipeline,
+    gemm_nvfp4_gate_up_swiglu: MetalPipeline,
     lm_head_nvfp4: MetalPipeline,
     gemm_bf16: MetalPipeline,
     qk_norm_rope_kv_bf16: MetalPipeline,
@@ -522,6 +526,7 @@ struct MgPipelines {
     gqa_attn_splitk_reduce: MetalPipeline,
     swiglu_bf16: MetalPipeline,
     add_inplace_bf16: MetalPipeline,
+    argmax_f32: MetalPipeline,
     dflash_qk_norm_rope_kv: MetalPipeline,
     dflash_conv_apply: MetalPipeline,
     dflash_attn_bf16: MetalPipeline,
@@ -539,7 +544,13 @@ impl MgPipelines {
             rmsnorm_bf16: dev.create_pipeline(&lib, "mg_rmsnorm_bf16")?,
             post_norm_add_rmsnorm: dev.create_pipeline(&lib, "mg_post_norm_add_rmsnorm_bf16")?,
             gemv_nvfp4: dev.create_pipeline(&lib, "mg_gemv_nvfp4_bf16")?,
+            gemv_nvfp4_qkvg: dev.create_pipeline(&lib, "mg_gemv_nvfp4_qkvg_bf16")?,
+            gemv_nvfp4_gate_up_swiglu: dev
+                .create_pipeline(&lib, "mg_gemv_nvfp4_gate_up_swiglu_bf16")?,
             gemm_nvfp4: dev.create_pipeline(&lib, "mg_gemm_nvfp4_bf16")?,
+            gemm_nvfp4_qkvg: dev.create_pipeline(&lib, "mg_gemm_nvfp4_qkvg_bf16")?,
+            gemm_nvfp4_gate_up_swiglu: dev
+                .create_pipeline(&lib, "mg_gemm_nvfp4_gate_up_swiglu_bf16")?,
             lm_head_nvfp4: dev.create_pipeline(&lib, "mg_lm_head_nvfp4_f32")?,
             gemm_bf16: dev.create_pipeline(&lib, "mg_gemm_bf16")?,
             qk_norm_rope_kv_bf16: dev.create_pipeline(&lib, "mg_qk_norm_rope_kv_append_bf16")?,
@@ -549,6 +560,7 @@ impl MgPipelines {
             gqa_attn_splitk_reduce: dev.create_pipeline(&lib, "mg_gqa_attn_splitk_reduce")?,
             swiglu_bf16: dev.create_pipeline(&lib, "mg_swiglu_bf16")?,
             add_inplace_bf16: dev.create_pipeline(&lib, "mg_add_inplace_bf16")?,
+            argmax_f32: dev.create_pipeline(&lib, "mg_argmax_f32")?,
             dflash_qk_norm_rope_kv: dev
                 .create_pipeline(&lib, "mg_dflash_qk_norm_rope_kv_append")?,
             dflash_conv_apply: dev.create_pipeline(&lib, "mg_dflash_conv_apply")?,
@@ -582,12 +594,11 @@ pub struct MuseGlimmerMetalModel {
     gate_buf: MetalBuffer,
     attn_out: MetalBuffer,
     sub_out: MetalBuffer,
-    mlp_gate: MetalBuffer,
-    mlp_up: MetalBuffer,
     mlp_act: MetalBuffer,
     part_o: MetalBuffer,
     part_ml: MetalBuffer,
     logits: MetalBuffer,
+    argmax_ids: MetalBuffer,
     /// Optional attached DFlash-2 speculative drafter (NVFP4 or BF16).
     dflash: Option<Dflash2State>,
 }
@@ -659,14 +670,13 @@ impl MuseGlimmerMetalModel {
             gate_buf: dev.alloc_buffer(max_chunk * q_w * 2)?,
             attn_out: dev.alloc_buffer(max_chunk * q_w * 2)?,
             sub_out: dev.alloc_buffer(max_chunk * h * 2)?,
-            mlp_gate: dev.alloc_buffer(max_chunk * inter * 2)?,
-            mlp_up: dev.alloc_buffer(max_chunk * inter * 2)?,
             mlp_act: dev.alloc_buffer(max_chunk * inter * 2)?,
             part_o: dev.alloc_buffer(
                 max_chunk * cfg.num_attention_heads * max_splits * cfg.head_dim * 4,
             )?,
             part_ml: dev.alloc_buffer(max_chunk * cfg.num_attention_heads * max_splits * 2 * 4)?,
             logits: dev.alloc_buffer(max_chunk * cfg.vocab_size * 4)?,
+            argmax_ids: dev.alloc_buffer(max_chunk * 4)?,
             dev,
             cfg,
             weights,
@@ -739,7 +749,7 @@ impl MuseGlimmerMetalModel {
             let chunk = &tokens[offset..(offset + self.max_chunk).min(tokens.len())];
             let is_last = offset + chunk.len() == tokens.len();
             let pos0 = self.pos;
-            self.forward_target_chunk(chunk, pos0, is_last, false)?;
+            self.forward_target_chunk(chunk, pos0, is_last, false, false)?;
             if self.dflash.is_some() {
                 self.commit_dflash_context(pos0, chunk.len())?;
             }
@@ -768,7 +778,7 @@ impl MuseGlimmerMetalModel {
         while offset < tokens.len() {
             let chunk = &tokens[offset..(offset + self.max_chunk).min(tokens.len())];
             let pos0 = self.pos;
-            self.forward_target_chunk(chunk, pos0, true, true)?;
+            self.forward_target_chunk(chunk, pos0, true, true, false)?;
             self.pos += chunk.len();
             all.extend_from_slice(&self.logits.as_f32()[..chunk.len() * v]);
             offset += chunk.len();
@@ -780,12 +790,24 @@ impl MuseGlimmerMetalModel {
     pub fn step(&mut self, token: u32) -> Result<&[f32]> {
         ensure!(self.pos < self.capacity, "KV capacity exceeded");
         let pos0 = self.pos;
-        self.forward_target_chunk(&[token], pos0, true, true)?;
+        self.forward_target_chunk(&[token], pos0, true, true, false)?;
         if self.dflash.is_some() {
             self.commit_dflash_context(pos0, 1)?;
         }
         self.pos += 1;
         Ok(&self.logits.as_f32()[..self.cfg.vocab_size])
+    }
+
+    /// Runs a single target decode step with GPU-side greedy argmax (avoids CPU scan over 202K logits).
+    pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
+        ensure!(self.pos < self.capacity, "KV capacity exceeded");
+        let pos0 = self.pos;
+        self.forward_target_chunk(&[token], pos0, true, true, true)?;
+        if self.dflash.is_some() {
+            self.commit_dflash_context(pos0, 1)?;
+        }
+        self.pos += 1;
+        Ok(self.argmax_ids.as_u32()[0])
     }
 
     /// Runs one DFlash-2 speculative round anchored at `anchor_tok` (position `self.pos`):
@@ -838,19 +860,17 @@ impl MuseGlimmerMetalModel {
         verify_toks.push(anchor_tok);
         verify_toks.extend_from_slice(&draft_toks);
         let pos0 = self.pos;
-        self.forward_target_chunk(&verify_toks, pos0, true, true)?;
+        let greedy = sampling.temperature <= 0.0;
+        self.forward_target_chunk(&verify_toks, pos0, true, true, greedy)?;
 
         // 4. Lossless verification against target logits for rows 0..16.
-        let target_logits = self.logits.as_f32();
-        let greedy = sampling.temperature <= 0.0;
         let mut emitted = Vec::with_capacity(blk_size);
         let mut accepted = 0usize;
 
-        for e in 0..n_slots {
-            let row_logits = &target_logits[e * vocab..(e + 1) * vocab];
-            let cand = draft_toks[e];
-            if greedy {
-                let target_tok = argmax_f32(row_logits);
+        if greedy {
+            let gpu_argmax = self.argmax_ids.as_u32();
+            for (e, &cand) in draft_toks.iter().enumerate() {
+                let target_tok = gpu_argmax[e];
                 if target_tok == cand {
                     emitted.push(cand);
                     accepted += 1;
@@ -858,7 +878,14 @@ impl MuseGlimmerMetalModel {
                     emitted.push(target_tok);
                     break;
                 }
-            } else {
+            }
+            if accepted == n_slots {
+                emitted.push(gpu_argmax[n_slots]);
+            }
+        } else {
+            let target_logits = self.logits.as_f32();
+            for (e, &cand) in draft_toks.iter().enumerate() {
+                let row_logits = &target_logits[e * vocab..(e + 1) * vocab];
                 let target_probs = softmax_with_sampling(row_logits, sampling);
                 let df = self.dflash.as_ref().expect("checked");
                 let cand_ids_e = &df.top_ids.as_u32()[e * top_k..(e + 1) * top_k];
@@ -876,23 +903,17 @@ impl MuseGlimmerMetalModel {
                     break;
                 }
             }
-        }
-
-        // If all 15 draft tokens were accepted, sample the 16th bonus token from row `n_slots`.
-        if accepted == n_slots {
-            let bonus_logits = &target_logits[n_slots * vocab..(n_slots + 1) * vocab];
-            let bonus = if greedy {
-                argmax_f32(bonus_logits)
-            } else {
-                sample_logits(
+            if accepted == n_slots {
+                let bonus_logits = &target_logits[n_slots * vocab..(n_slots + 1) * vocab];
+                let bonus = sample_logits(
                     bonus_logits,
                     sampling.temperature,
                     sampling.top_p,
                     sampling.min_p,
                     rng,
-                )
-            };
-            emitted.push(bonus);
+                );
+                emitted.push(bonus);
+            }
         }
 
         // 5. Commit the `accepted + 1` verified target taps (`pos0 .. pos0 + accepted + 1`) to DFlash-2 KV.
@@ -917,10 +938,10 @@ impl MuseGlimmerMetalModel {
         pos0: usize,
         compute_logits: bool,
         all_rows_logits: bool,
+        run_argmax: bool,
     ) -> Result<()> {
         let n_toks = tokens.len();
         let h = self.cfg.hidden_size;
-        let inter = self.cfg.intermediate_size;
         let vocab = self.cfg.vocab_size;
 
         write_u32s(&mut self.tok_buf, tokens);
@@ -1006,39 +1027,77 @@ impl MuseGlimmerMetalModel {
             let lw = &self.weights.layers[l];
             let is_swa = self.cfg.is_sliding[l];
 
-            // Q, K, V, Gate projections
-            dispatch_nvfp4_linear(
-                &mut cmd,
-                &self.pipes,
-                &self.normed,
-                &lw.q_proj,
-                &self.q_buf,
-                n_toks,
-            );
-            dispatch_nvfp4_linear(
-                &mut cmd,
-                &self.pipes,
-                &self.normed,
-                &lw.k_proj,
-                &self.k_buf,
-                n_toks,
-            );
-            dispatch_nvfp4_linear(
-                &mut cmd,
-                &self.pipes,
-                &self.normed,
-                &lw.v_proj,
-                &self.v_buf,
-                n_toks,
-            );
-            dispatch_nvfp4_linear(
-                &mut cmd,
-                &self.pipes,
-                &self.normed,
-                &lw.gate_proj,
-                &self.gate_buf,
-                n_toks,
-            );
+            // Q, K, V, Gate projections (fused 4-way launch for M=1!)
+            if n_toks == 1 {
+                let q_w = lw.q_proj.out_dim as u32;
+                let kv_w = lw.k_proj.out_dim as u32;
+                let total_blks = q_w.div_ceil(8) * 2 + kv_w.div_ceil(8) * 2;
+                metal_dispatch(
+                    &mut cmd,
+                    &self.pipes.gemv_nvfp4_qkvg,
+                    [total_blks, 1, 1],
+                    [128, 1, 1],
+                    &[
+                        (&self.normed, 0),
+                        (&lw.q_proj.w_u8, 0),
+                        (&lw.q_proj.sc_u8, 0),
+                        (&lw.k_proj.w_u8, 0),
+                        (&lw.k_proj.sc_u8, 0),
+                        (&lw.v_proj.w_u8, 0),
+                        (&lw.v_proj.sc_u8, 0),
+                        (&lw.gate_proj.w_u8, 0),
+                        (&lw.gate_proj.sc_u8, 0),
+                        (&self.q_buf, 0),
+                        (&self.k_buf, 0),
+                        (&self.v_buf, 0),
+                        (&self.gate_buf, 0),
+                    ],
+                    &GemvQkvgParams {
+                        gs2_q: lw.q_proj.gs2,
+                        gs2_k: lw.k_proj.gs2,
+                        gs2_v: lw.v_proj.gs2,
+                        gs2_g: lw.gate_proj.gs2,
+                        n_q: q_w,
+                        n_kv: kv_w,
+                        k: h as u32,
+                    },
+                );
+            } else {
+                let q_w = lw.q_proj.out_dim as u32;
+                let kv_w = lw.k_proj.out_dim as u32;
+                let total_blks = (q_w * 2 + kv_w * 2).div_ceil(32);
+                metal_dispatch(
+                    &mut cmd,
+                    &self.pipes.gemm_nvfp4_qkvg,
+                    [total_blks, (n_toks as u32).div_ceil(16), 1],
+                    [128, 1, 1],
+                    &[
+                        (&self.normed, 0),
+                        (&lw.q_proj.w_u8, 0),
+                        (&lw.q_proj.sc_u8, 0),
+                        (&lw.k_proj.w_u8, 0),
+                        (&lw.k_proj.sc_u8, 0),
+                        (&lw.v_proj.w_u8, 0),
+                        (&lw.v_proj.sc_u8, 0),
+                        (&lw.gate_proj.w_u8, 0),
+                        (&lw.gate_proj.sc_u8, 0),
+                        (&self.q_buf, 0),
+                        (&self.k_buf, 0),
+                        (&self.v_buf, 0),
+                        (&self.gate_buf, 0),
+                    ],
+                    &GemmQkvgParams {
+                        gs2_q: lw.q_proj.gs2,
+                        gs2_k: lw.k_proj.gs2,
+                        gs2_v: lw.v_proj.gs2,
+                        gs2_g: lw.gate_proj.gs2,
+                        m: n_toks as u32,
+                        n_q: q_w,
+                        n_kv: kv_w,
+                        k: h as u32,
+                    },
+                );
+            }
 
             // QK-Norm (+ RoPE on SWA) + KV append + GQA Attention + fused sigmoid(gate)
             match &self.kv_caches[l] {
@@ -1076,7 +1135,7 @@ impl MuseGlimmerMetalModel {
                         &mut cmd,
                         &self.pipes.gqa_attn_bf16,
                         [self.cfg.num_attention_heads as u32, n_toks as u32, 1],
-                        [128, 1, 1],
+                        [32, 1, 1],
                         &[
                             (&self.q_buf, 0),
                             (kv_k, 0),
@@ -1132,7 +1191,7 @@ impl MuseGlimmerMetalModel {
                         &mut cmd,
                         &self.pipes.gqa_attn_bf16,
                         [self.cfg.num_attention_heads as u32, n_toks as u32, 1],
-                        [128, 1, 1],
+                        [32, 1, 1],
                         &[
                             (&self.q_buf, 0),
                             (kv_k, 0),
@@ -1193,7 +1252,7 @@ impl MuseGlimmerMetalModel {
                         &mut cmd,
                         &self.pipes.gqa_attn_nvfp4_splitk,
                         [self.cfg.num_attention_heads as u32, n_toks as u32, n_splits],
-                        [128, 1, 1],
+                        [32, 1, 1],
                         &[
                             (&self.q_buf, 0),
                             (k_u8, 0),
@@ -1267,31 +1326,15 @@ impl MuseGlimmerMetalModel {
                 },
             );
 
-            // SwiGLU MLP: gate_proj, up_proj, swiglu, down_proj
-            dispatch_nvfp4_linear(
+            // Fused SwiGLU MLP: gate_proj + up_proj + SwiGLU in 1 launch (both M=1 and M>1!)
+            dispatch_nvfp4_gate_up_swiglu(
                 &mut cmd,
                 &self.pipes,
                 &self.normed,
                 &lw.mlp_gate,
-                &self.mlp_gate,
-                n_toks,
-            );
-            dispatch_nvfp4_linear(
-                &mut cmd,
-                &self.pipes,
-                &self.normed,
                 &lw.mlp_up,
-                &self.mlp_up,
+                &self.mlp_act,
                 n_toks,
-            );
-            let n_mlp = (n_toks * inter) as u32;
-            metal_dispatch(
-                &mut cmd,
-                &self.pipes.swiglu_bf16,
-                [n_mlp.div_ceil(256), 1, 1],
-                [256, 1, 1],
-                &[(&self.mlp_gate, 0), (&self.mlp_up, 0), (&self.mlp_act, 0)],
-                &ElemParams { n_elems: n_mlp },
             );
             dispatch_nvfp4_linear(
                 &mut cmd,
@@ -1356,9 +1399,9 @@ impl MuseGlimmerMetalModel {
                 },
             );
             let grid_x = if rows == 1 {
-                (vocab as u32).div_ceil(4)
+                (vocab as u32).div_ceil(8)
             } else {
-                (vocab as u32).div_ceil(32)
+                (vocab as u32).div_ceil(64)
             };
             let grid_y = if rows == 1 {
                 1
@@ -1385,6 +1428,19 @@ impl MuseGlimmerMetalModel {
                     k: h as u32,
                 },
             );
+            if run_argmax {
+                metal_dispatch(
+                    &mut cmd,
+                    &self.pipes.argmax_f32,
+                    [rows as u32, 1, 1],
+                    [256, 1, 1],
+                    &[(&self.logits, 0), (&self.argmax_ids, 0)],
+                    &ArgmaxParams {
+                        n_rows: rows as u32,
+                        vocab: vocab as u32,
+                    },
+                );
+            }
         }
 
         // Zero tap buffers right before submit? Wait: we wrote into tap_bufs via `add_inplace`!
@@ -1662,12 +1718,12 @@ impl MuseGlimmerMetalModel {
                 },
             );
 
-            // Hybrid context SWA + bidirectional block attention
+            // Hybrid context SWA + bidirectional block attention (1 simdgroup = 32 threads, zero barriers)
             metal_dispatch(
                 &mut cmd,
                 &self.pipes.dflash_attn_bf16,
                 [df.cfg.num_attention_heads as u32, b as u32, 1],
-                [128, 1, 1],
+                [32, 1, 1],
                 &[
                     (&df.blk_q, 0),
                     (&df.blk_k, 0),
@@ -1766,32 +1822,44 @@ impl MuseGlimmerMetalModel {
                     side: 0,
                 },
             );
-            dispatch_dflash_linear(
-                &mut cmd,
-                &self.pipes,
-                &df.blk_conv_in,
-                &lw.mlp_gate,
-                &df.blk_gate,
-                b,
-            );
-            dispatch_dflash_linear(
-                &mut cmd,
-                &self.pipes,
-                &df.blk_conv_in,
-                &lw.mlp_up,
-                &df.blk_up,
-                b,
-            );
-            metal_dispatch(
-                &mut cmd,
-                &self.pipes.swiglu_bf16,
-                [n_blk_inter.div_ceil(256), 1, 1],
-                [256, 1, 1],
-                &[(&df.blk_gate, 0), (&df.blk_up, 0), (&df.blk_swiglu, 0)],
-                &ElemParams {
-                    n_elems: n_blk_inter,
-                },
-            );
+            if let (DflashLinear::Nvfp4(wg), DflashLinear::Nvfp4(wu)) = (&lw.mlp_gate, &lw.mlp_up) {
+                dispatch_nvfp4_gate_up_swiglu(
+                    &mut cmd,
+                    &self.pipes,
+                    &df.blk_conv_in,
+                    wg,
+                    wu,
+                    &df.blk_swiglu,
+                    b,
+                );
+            } else {
+                dispatch_dflash_linear(
+                    &mut cmd,
+                    &self.pipes,
+                    &df.blk_conv_in,
+                    &lw.mlp_gate,
+                    &df.blk_gate,
+                    b,
+                );
+                dispatch_dflash_linear(
+                    &mut cmd,
+                    &self.pipes,
+                    &df.blk_conv_in,
+                    &lw.mlp_up,
+                    &df.blk_up,
+                    b,
+                );
+                metal_dispatch(
+                    &mut cmd,
+                    &self.pipes.swiglu_bf16,
+                    [n_blk_inter.div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &[(&df.blk_gate, 0), (&df.blk_up, 0), (&df.blk_swiglu, 0)],
+                    &ElemParams {
+                        n_elems: n_blk_inter,
+                    },
+                );
+            }
             dispatch_dflash_linear(
                 &mut cmd,
                 &self.pipes,
@@ -1856,7 +1924,7 @@ impl MuseGlimmerMetalModel {
             &mut cmd,
             &self.pipes.lm_head_nvfp4,
             [
-                (vocab as u32).div_ceil(32),
+                (vocab as u32).div_ceil(64),
                 (n_slots as u32).div_ceil(16),
                 1,
             ],
@@ -2084,7 +2152,7 @@ fn dispatch_nvfp4_linear(
         metal_dispatch(
             cmd,
             &pipes.gemv_nvfp4,
-            [(w.out_dim as u32).div_ceil(4), 1, 1],
+            [(w.out_dim as u32).div_ceil(8), 1, 1],
             [128, 1, 1],
             &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
             &GemvNvfp4Params {
@@ -2097,14 +2165,73 @@ fn dispatch_nvfp4_linear(
         metal_dispatch(
             cmd,
             &pipes.gemm_nvfp4,
-            [(w.out_dim as u32).div_ceil(32), (m as u32).div_ceil(16), 1],
-            [128, 1, 1],
+            [(w.out_dim as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
+            [64, 1, 1],
             &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
             &GemmNvfp4Params {
                 gs2: w.gs2,
                 m: m as u32,
                 n: w.out_dim as u32,
                 k: w.in_dim as u32,
+            },
+        );
+    }
+}
+
+fn dispatch_nvfp4_gate_up_swiglu(
+    cmd: &mut MetalCmdEncoder,
+    pipes: &MgPipelines,
+    x: &MetalBuffer,
+    w_gate: &Nvfp4Linear,
+    w_up: &Nvfp4Linear,
+    y: &MetalBuffer,
+    m: usize,
+) {
+    if m == 1 {
+        metal_dispatch(
+            cmd,
+            &pipes.gemv_nvfp4_gate_up_swiglu,
+            [(w_gate.out_dim as u32).div_ceil(4), 1, 1],
+            [128, 1, 1],
+            &[
+                (x, 0),
+                (&w_gate.w_u8, 0),
+                (&w_gate.sc_u8, 0),
+                (&w_up.w_u8, 0),
+                (&w_up.sc_u8, 0),
+                (y, 0),
+            ],
+            &GemvGateUpParams {
+                gs2_gate: w_gate.gs2,
+                gs2_up: w_up.gs2,
+                n: w_gate.out_dim as u32,
+                k: w_gate.in_dim as u32,
+            },
+        );
+    } else {
+        metal_dispatch(
+            cmd,
+            &pipes.gemm_nvfp4_gate_up_swiglu,
+            [
+                (w_gate.out_dim as u32).div_ceil(32),
+                (m as u32).div_ceil(16),
+                1,
+            ],
+            [128, 1, 1],
+            &[
+                (x, 0),
+                (&w_gate.w_u8, 0),
+                (&w_gate.sc_u8, 0),
+                (&w_up.w_u8, 0),
+                (&w_up.sc_u8, 0),
+                (y, 0),
+            ],
+            &GemmGateUpParams {
+                gs2_gate: w_gate.gs2,
+                gs2_up: w_up.gs2,
+                m: m as u32,
+                n: w_gate.out_dim as u32,
+                k: w_gate.in_dim as u32,
             },
         );
     }
@@ -2125,12 +2252,13 @@ fn dispatch_bf16_gemm(
     n: usize,
     k: usize,
 ) {
-    let grid_x = if m == 1 {
-        (n as u32).div_ceil(4)
+    let (grid_x, grid_y) = if m == 1 {
+        ((n as u32).div_ceil(4), 1)
+    } else if m <= 16 && n <= 512 && k >= 1024 {
+        (n as u32, m as u32)
     } else {
-        (n as u32).div_ceil(32)
+        ((n as u32).div_ceil(32), (m as u32).div_ceil(16))
     };
-    let grid_y = if m == 1 { 1 } else { (m as u32).div_ceil(16) };
     metal_dispatch(
         cmd,
         &pipes.gemm_bf16,
@@ -2452,6 +2580,57 @@ struct SelectorScoreParams {
 struct PackTapsParams {
     n_toks: u32,
     hidden: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ArgmaxParams {
+    n_rows: u32,
+    vocab: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemvQkvgParams {
+    gs2_q: f32,
+    gs2_k: f32,
+    gs2_v: f32,
+    gs2_g: f32,
+    n_q: u32,
+    n_kv: u32,
+    k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemmQkvgParams {
+    gs2_q: f32,
+    gs2_k: f32,
+    gs2_v: f32,
+    gs2_g: f32,
+    m: u32,
+    n_q: u32,
+    n_kv: u32,
+    k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemvGateUpParams {
+    gs2_gate: f32,
+    gs2_up: f32,
+    n: u32,
+    k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemmGateUpParams {
+    gs2_gate: f32,
+    gs2_up: f32,
+    m: u32,
+    n: u32,
+    k: u32,
 }
 
 fn metal_dispatch<P: Copy>(

@@ -82,7 +82,16 @@ struct MgKernels {
     rmsnorm_bf16: CudaFunction,
     post_norm_add_rmsnorm: CudaFunction,
     gemv_nvfp4: CudaFunction,
+    gemv_nvfp4_qkvg: CudaFunction,
+    gemv_nvfp4_gate_up_swiglu: CudaFunction,
     gemm_nvfp4: CudaFunction,
+    gemm_nvfp4_qkvg: CudaFunction,
+    gemm_nvfp4_gate_up_swiglu: CudaFunction,
+    quant_act_nvfp4: CudaFunction,
+    gemm_nvfp4_w4a4: CudaFunction,
+    gemm_nvfp4_w4a4_qkvg: CudaFunction,
+    gemm_nvfp4_w4a4_gate_up_swiglu: CudaFunction,
+    lm_head_nvfp4_w4a4: CudaFunction,
     lm_head_nvfp4: CudaFunction,
     gemm_bf16: CudaFunction,
     qk_norm_rope_kv_bf16: CudaFunction,
@@ -92,6 +101,7 @@ struct MgKernels {
     gqa_attn_splitk_reduce: CudaFunction,
     swiglu_bf16: CudaFunction,
     add_inplace_bf16: CudaFunction,
+    argmax_f32: CudaFunction,
     dflash_qk_norm_rope_kv: CudaFunction,
     dflash_conv_apply: CudaFunction,
     dflash_attn_bf16: CudaFunction,
@@ -109,7 +119,16 @@ impl MgKernels {
             rmsnorm_bf16: f("mg_rmsnorm_bf16")?,
             post_norm_add_rmsnorm: f("mg_post_norm_add_rmsnorm_bf16")?,
             gemv_nvfp4: f("mg_gemv_nvfp4_bf16")?,
+            gemv_nvfp4_qkvg: f("mg_gemv_nvfp4_qkvg_bf16")?,
+            gemv_nvfp4_gate_up_swiglu: f("mg_gemv_nvfp4_gate_up_swiglu_bf16")?,
             gemm_nvfp4: f("mg_gemm_nvfp4_bf16")?,
+            gemm_nvfp4_qkvg: f("mg_gemm_nvfp4_qkvg_bf16")?,
+            gemm_nvfp4_gate_up_swiglu: f("mg_gemm_nvfp4_gate_up_swiglu_bf16")?,
+            quant_act_nvfp4: f("mg_quant_act_nvfp4")?,
+            gemm_nvfp4_w4a4: f("mg_gemm_nvfp4_w4a4_bf16")?,
+            gemm_nvfp4_w4a4_qkvg: f("mg_gemm_nvfp4_w4a4_qkvg_bf16")?,
+            gemm_nvfp4_w4a4_gate_up_swiglu: f("mg_gemm_nvfp4_w4a4_gate_up_swiglu_bf16")?,
+            lm_head_nvfp4_w4a4: f("mg_lm_head_nvfp4_w4a4_f32")?,
             lm_head_nvfp4: f("mg_lm_head_nvfp4_f32")?,
             gemm_bf16: f("mg_gemm_bf16")?,
             qk_norm_rope_kv_bf16: f("mg_qk_norm_rope_kv_append_bf16")?,
@@ -119,6 +138,7 @@ impl MgKernels {
             gqa_attn_splitk_reduce: f("mg_gqa_attn_splitk_reduce")?,
             swiglu_bf16: f("mg_swiglu_bf16")?,
             add_inplace_bf16: f("mg_add_inplace_bf16")?,
+            argmax_f32: f("mg_argmax_f32")?,
             dflash_qk_norm_rope_kv: f("mg_dflash_qk_norm_rope_kv_append")?,
             dflash_conv_apply: f("mg_dflash_conv_apply")?,
             dflash_attn_bf16: f("mg_dflash_attn_bf16")?,
@@ -607,17 +627,25 @@ pub struct MuseGlimmerCudaModel {
     gate_buf: CudaSlice<u8>,
     attn_out: CudaSlice<u8>,
     sub_out: CudaSlice<u8>,
-    mlp_gate: CudaSlice<u8>,
-    mlp_up: CudaSlice<u8>,
     mlp_act: CudaSlice<u8>,
     part_o: CudaSlice<f32>,
     part_ml: CudaSlice<f32>,
     logits: CudaSlice<f32>,
+    argmax_ids: CudaSlice<u32>,
+    act_q_u8: CudaSlice<u8>,
+    act_q_sc: CudaSlice<u8>,
+    act_q_outer: CudaSlice<f32>,
+    use_w4a4: bool,
+    lm_head_w4a4: bool,
     dflash: Option<Dflash2CudaState>,
 }
 
 impl MuseGlimmerCudaModel {
     /// Creates a CUDA Muse Glimmer 1.5 engine with optional DFlash-2 drafter directory.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads Muse Glimmer config, weights, KV caches, and scratch buffers"
+    )]
     pub fn new(
         model_dir: impl AsRef<Path>,
         dflash_dir: Option<&Path>,
@@ -686,6 +714,13 @@ impl MuseGlimmerCudaModel {
         );
 
         let max_splits = 64usize;
+        let max_k = (5 * h).max(inter);
+        // Exact k256 Split-K W4A16 (0-ULP, 1.58-1.61 TB/s on RTX 5090) is default for both
+        // sm_120a and sm_89; Blackwell dynamic W4A4 remains opt-in via SIPHON_MG_W4A4=1.
+        let use_w4a4 = gpu.arch_caps().block_scaled_mma
+            && std::env::var("SIPHON_MG_W4A4").ok().as_deref() == Some("1");
+        let lm_head_w4a4 =
+            use_w4a4 && std::env::var("SIPHON_MG_LMHEAD_W4A16").ok().as_deref() != Some("1");
         let dflash = match dflash_dir {
             Some(dir) => Some(Dflash2CudaState::load(stream, dir, &cfg, max_chunk)?),
             None => None,
@@ -701,8 +736,6 @@ impl MuseGlimmerCudaModel {
             gate_buf: stream.alloc_zeros::<u8>(max_chunk * q_w * 2)?,
             attn_out: stream.alloc_zeros::<u8>(max_chunk * q_w * 2)?,
             sub_out: stream.alloc_zeros::<u8>(max_chunk * h * 2)?,
-            mlp_gate: stream.alloc_zeros::<u8>(max_chunk * inter * 2)?,
-            mlp_up: stream.alloc_zeros::<u8>(max_chunk * inter * 2)?,
             mlp_act: stream.alloc_zeros::<u8>(max_chunk * inter * 2)?,
             part_o: stream.alloc_zeros::<f32>(
                 max_chunk * cfg.num_attention_heads * max_splits * cfg.head_dim,
@@ -710,6 +743,12 @@ impl MuseGlimmerCudaModel {
             part_ml: stream
                 .alloc_zeros::<f32>(max_chunk * cfg.num_attention_heads * max_splits * 2)?,
             logits: stream.alloc_zeros::<f32>(max_chunk * cfg.vocab_size)?,
+            argmax_ids: stream.alloc_zeros::<u32>(max_chunk)?,
+            act_q_u8: stream.alloc_zeros::<u8>(max_chunk * (max_k / 2))?,
+            act_q_sc: stream.alloc_zeros::<u8>(max_chunk * (max_k / 16))?,
+            act_q_outer: stream.alloc_zeros::<f32>(max_chunk)?,
+            use_w4a4,
+            lm_head_w4a4,
             gpu,
             cfg,
             weights,
@@ -785,7 +824,7 @@ impl MuseGlimmerCudaModel {
             let chunk = &tokens[offset..(offset + self.max_chunk).min(tokens.len())];
             let is_last = offset + chunk.len() == tokens.len();
             let pos0 = self.pos;
-            self.forward_target_chunk(chunk, pos0, is_last, false)?;
+            self.forward_target_chunk(chunk, pos0, is_last, false, false)?;
             if self.dflash.is_some() {
                 self.commit_dflash_context(pos0, chunk.len())?;
             }
@@ -817,7 +856,7 @@ impl MuseGlimmerCudaModel {
         while offset < tokens.len() {
             let chunk = &tokens[offset..(offset + self.max_chunk).min(tokens.len())];
             let pos0 = self.pos;
-            self.forward_target_chunk(chunk, pos0, true, true)?;
+            self.forward_target_chunk(chunk, pos0, true, true, false)?;
             self.pos += chunk.len();
             let mut host = vec![0.0_f32; chunk.len() * v];
             self.gpu
@@ -833,7 +872,7 @@ impl MuseGlimmerCudaModel {
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
         ensure!(self.pos < self.capacity, "KV capacity exceeded");
         let pos0 = self.pos;
-        self.forward_target_chunk(&[token], pos0, true, true)?;
+        self.forward_target_chunk(&[token], pos0, true, true, false)?;
         if self.dflash.is_some() {
             self.commit_dflash_context(pos0, 1)?;
         }
@@ -844,6 +883,22 @@ impl MuseGlimmerCudaModel {
             .stream()
             .memcpy_dtoh(&self.logits.slice(0..v), &mut host)?;
         Ok(host)
+    }
+
+    /// Runs a single target decode step with GPU-side greedy argmax (copies only 4 bytes DtoH).
+    pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
+        ensure!(self.pos < self.capacity, "KV capacity exceeded");
+        let pos0 = self.pos;
+        self.forward_target_chunk(&[token], pos0, true, true, true)?;
+        if self.dflash.is_some() {
+            self.commit_dflash_context(pos0, 1)?;
+        }
+        self.pos += 1;
+        let mut out = [0u32; 1];
+        self.gpu
+            .stream()
+            .memcpy_dtoh(&self.argmax_ids.slice(0..1), &mut out)?;
+        Ok(out[0])
     }
 
     /// Runs one DFlash-2 speculative draft + target verify round anchored at `anchor_tok`.
@@ -895,22 +950,19 @@ impl MuseGlimmerCudaModel {
         verify_toks.push(anchor_tok);
         verify_toks.extend_from_slice(&draft_toks);
         let pos0 = self.pos;
-        self.forward_target_chunk(&verify_toks, pos0, true, true)?;
-
-        let mut target_logits = vec![0.0_f32; blk_size * vocab];
-        self.gpu
-            .stream()
-            .memcpy_dtoh(&self.logits.slice(0..blk_size * vocab), &mut target_logits)?;
-
         let greedy = sampling.temperature <= 0.0;
+        self.forward_target_chunk(&verify_toks, pos0, true, true, greedy)?;
+
         let mut emitted = Vec::with_capacity(blk_size);
         let mut accepted = 0usize;
 
-        for e in 0..n_slots {
-            let row_logits = &target_logits[e * vocab..(e + 1) * vocab];
-            let cand = draft_toks[e];
-            if greedy {
-                let target_tok = argmax_f32(row_logits);
+        if greedy {
+            let mut gpu_argmax = vec![0u32; blk_size];
+            self.gpu
+                .stream()
+                .memcpy_dtoh(&self.argmax_ids.slice(0..blk_size), &mut gpu_argmax)?;
+            for (e, &cand) in draft_toks.iter().enumerate() {
+                let target_tok = gpu_argmax[e];
                 if target_tok == cand {
                     emitted.push(cand);
                     accepted += 1;
@@ -918,7 +970,17 @@ impl MuseGlimmerCudaModel {
                     emitted.push(target_tok);
                     break;
                 }
-            } else {
+            }
+            if accepted == n_slots {
+                emitted.push(gpu_argmax[n_slots]);
+            }
+        } else {
+            let mut target_logits = vec![0.0_f32; blk_size * vocab];
+            self.gpu
+                .stream()
+                .memcpy_dtoh(&self.logits.slice(0..blk_size * vocab), &mut target_logits)?;
+            for (e, &cand) in draft_toks.iter().enumerate() {
+                let row_logits = &target_logits[e * vocab..(e + 1) * vocab];
                 let target_probs = softmax_with_sampling(row_logits, sampling);
                 let cand_ids_e = &cand_ids[e * top_k..(e + 1) * top_k];
                 let q_row = &draft_q_rows[e];
@@ -935,16 +997,11 @@ impl MuseGlimmerCudaModel {
                     break;
                 }
             }
-        }
-
-        if accepted == n_slots {
-            let bonus_logits = &target_logits[n_slots * vocab..(n_slots + 1) * vocab];
-            let bonus = if greedy {
-                argmax_f32(bonus_logits)
-            } else {
-                sample_logits_host(bonus_logits, sampling, rng)
-            };
-            emitted.push(bonus);
+            if accepted == n_slots {
+                let bonus_logits = &target_logits[n_slots * vocab..(n_slots + 1) * vocab];
+                let bonus = sample_logits_host(bonus_logits, sampling, rng);
+                emitted.push(bonus);
+            }
         }
 
         let n_commit = accepted + 1;
@@ -968,12 +1025,16 @@ impl MuseGlimmerCudaModel {
         pos0: usize,
         compute_logits: bool,
         all_rows_logits: bool,
+        run_argmax: bool,
     ) -> Result<()> {
         let n_toks = tokens.len();
         let h = self.cfg.hidden_size;
-        let inter = self.cfg.intermediate_size;
         let vocab = self.cfg.vocab_size;
         let stream = self.gpu.stream();
+        let w4a4_on = self.use_w4a4 && n_toks > 1;
+        let aq_u8 = self.act_q_u8.device_ptr(stream).0;
+        let aq_sc = self.act_q_sc.device_ptr(stream).0;
+        let aq_out = self.act_q_outer.device_ptr(stream).0;
 
         stream.memcpy_htod(tokens, &mut self.tok_buf.slice_mut(0..n_toks))?;
 
@@ -1030,38 +1091,63 @@ impl MuseGlimmerCudaModel {
             let lw = &self.weights.layers[l];
             let is_swa = self.cfg.is_sliding[l];
 
-            launch_nvfp4_linear(
-                stream,
-                &self.kernels,
-                self.normed.device_ptr(stream).0,
-                &lw.q_proj,
-                self.q_buf.device_ptr(stream).0,
-                n_toks,
-            )?;
-            launch_nvfp4_linear(
-                stream,
-                &self.kernels,
-                self.normed.device_ptr(stream).0,
-                &lw.k_proj,
-                self.k_buf.device_ptr(stream).0,
-                n_toks,
-            )?;
-            launch_nvfp4_linear(
-                stream,
-                &self.kernels,
-                self.normed.device_ptr(stream).0,
-                &lw.v_proj,
-                self.v_buf.device_ptr(stream).0,
-                n_toks,
-            )?;
-            launch_nvfp4_linear(
-                stream,
-                &self.kernels,
-                self.normed.device_ptr(stream).0,
-                &lw.gate_proj,
-                self.gate_buf.device_ptr(stream).0,
-                n_toks,
-            )?;
+            if n_toks == 1 {
+                launch_nvfp4_qkvg_gemv(
+                    stream,
+                    &self.kernels,
+                    self.normed.device_ptr(stream).0,
+                    &lw.q_proj,
+                    &lw.k_proj,
+                    &lw.v_proj,
+                    &lw.gate_proj,
+                    self.q_buf.device_ptr(stream).0,
+                    self.k_buf.device_ptr(stream).0,
+                    self.v_buf.device_ptr(stream).0,
+                    self.gate_buf.device_ptr(stream).0,
+                )?;
+            } else if w4a4_on {
+                launch_quant_act_nvfp4(
+                    stream,
+                    &self.kernels.quant_act_nvfp4,
+                    self.normed.device_ptr(stream).0,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    n_toks,
+                    h,
+                )?;
+                launch_nvfp4_w4a4_qkvg(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    &lw.q_proj,
+                    &lw.k_proj,
+                    &lw.v_proj,
+                    &lw.gate_proj,
+                    self.q_buf.device_ptr(stream).0,
+                    self.k_buf.device_ptr(stream).0,
+                    self.v_buf.device_ptr(stream).0,
+                    self.gate_buf.device_ptr(stream).0,
+                    n_toks,
+                )?;
+            } else {
+                launch_nvfp4_qkvg(
+                    stream,
+                    &self.kernels,
+                    self.normed.device_ptr(stream).0,
+                    &lw.q_proj,
+                    &lw.k_proj,
+                    &lw.v_proj,
+                    &lw.gate_proj,
+                    self.q_buf.device_ptr(stream).0,
+                    self.k_buf.device_ptr(stream).0,
+                    self.v_buf.device_ptr(stream).0,
+                    self.gate_buf.device_ptr(stream).0,
+                    n_toks,
+                )?;
+            }
 
             match &self.kv_caches[l] {
                 LayerKvCache::SwaBf16 { k: kv_k, v: kv_v } => {
@@ -1120,7 +1206,7 @@ impl MuseGlimmerCudaModel {
                             &self.kernels.gqa_attn_bf16,
                             lcfg(
                                 (self.cfg.num_attention_heads as u32, n_toks as u32, 1),
-                                (128, 1, 1),
+                                (32, 1, 1),
                             ),
                         )?;
                     }
@@ -1181,7 +1267,7 @@ impl MuseGlimmerCudaModel {
                             &self.kernels.gqa_attn_bf16,
                             lcfg(
                                 (self.cfg.num_attention_heads as u32, n_toks as u32, 1),
-                                (128, 1, 1),
+                                (32, 1, 1),
                             ),
                         )?;
                     }
@@ -1246,7 +1332,7 @@ impl MuseGlimmerCudaModel {
                             &self.kernels.gqa_attn_nvfp4_splitk,
                             lcfg(
                                 (self.cfg.num_attention_heads as u32, n_toks as u32, n_splits),
-                                (128, 1, 1),
+                                (32, 1, 1),
                             ),
                         )?;
                     }
@@ -1274,14 +1360,37 @@ impl MuseGlimmerCudaModel {
                 }
             }
 
-            launch_nvfp4_linear(
-                stream,
-                &self.kernels,
-                self.attn_out.device_ptr(stream).0,
-                &lw.o_proj,
-                self.sub_out.device_ptr(stream).0,
-                n_toks,
-            )?;
+            if w4a4_on {
+                launch_quant_act_nvfp4(
+                    stream,
+                    &self.kernels.quant_act_nvfp4,
+                    self.attn_out.device_ptr(stream).0,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    n_toks,
+                    lw.o_proj.in_dim,
+                )?;
+                launch_nvfp4_w4a4_linear(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    &lw.o_proj,
+                    self.sub_out.device_ptr(stream).0,
+                    n_toks,
+                )?;
+            } else {
+                launch_nvfp4_linear(
+                    stream,
+                    &self.kernels,
+                    self.attn_out.device_ptr(stream).0,
+                    &lw.o_proj,
+                    self.sub_out.device_ptr(stream).0,
+                    n_toks,
+                )?;
+            }
 
             launch_post_norm_add_rmsnorm(
                 stream,
@@ -1298,44 +1407,85 @@ impl MuseGlimmerCudaModel {
                 1,
             )?;
 
-            launch_nvfp4_linear(
-                stream,
-                &self.kernels,
-                self.normed.device_ptr(stream).0,
-                &lw.mlp_gate,
-                self.mlp_gate.device_ptr(stream).0,
-                n_toks,
-            )?;
-            launch_nvfp4_linear(
-                stream,
-                &self.kernels,
-                self.normed.device_ptr(stream).0,
-                &lw.mlp_up,
-                self.mlp_up.device_ptr(stream).0,
-                n_toks,
-            )?;
-            let n_mlp = (n_toks * inter) as u32;
-            let mut sw = KernelArgs::default();
-            sw.arg(self.mlp_gate.device_ptr(stream).0)
-                .arg(self.mlp_up.device_ptr(stream).0)
-                .arg(self.mlp_act.device_ptr(stream).0)
-                .arg(n_mlp);
-            // SAFETY: matches `mg_swiglu_bf16`.
-            unsafe {
-                sw.launch(
+            if n_toks == 1 {
+                launch_nvfp4_gate_up_swiglu(
                     stream,
-                    &self.kernels.swiglu_bf16,
-                    lcfg((n_mlp.div_ceil(256), 1, 1), (256, 1, 1)),
+                    &self.kernels,
+                    self.normed.device_ptr(stream).0,
+                    &lw.mlp_gate,
+                    &lw.mlp_up,
+                    self.mlp_act.device_ptr(stream).0,
+                    1,
+                )?;
+                launch_nvfp4_linear(
+                    stream,
+                    &self.kernels,
+                    self.mlp_act.device_ptr(stream).0,
+                    &lw.mlp_down,
+                    self.sub_out.device_ptr(stream).0,
+                    1,
+                )?;
+            } else if w4a4_on {
+                launch_quant_act_nvfp4(
+                    stream,
+                    &self.kernels.quant_act_nvfp4,
+                    self.normed.device_ptr(stream).0,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    n_toks,
+                    h,
+                )?;
+                launch_nvfp4_w4a4_gate_up_swiglu(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    &lw.mlp_gate,
+                    &lw.mlp_up,
+                    self.mlp_act.device_ptr(stream).0,
+                    n_toks,
+                )?;
+                launch_quant_act_nvfp4(
+                    stream,
+                    &self.kernels.quant_act_nvfp4,
+                    self.mlp_act.device_ptr(stream).0,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    n_toks,
+                    lw.mlp_down.in_dim,
+                )?;
+                launch_nvfp4_w4a4_linear(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    &lw.mlp_down,
+                    self.sub_out.device_ptr(stream).0,
+                    n_toks,
+                )?;
+            } else {
+                launch_nvfp4_gate_up_swiglu(
+                    stream,
+                    &self.kernels,
+                    self.normed.device_ptr(stream).0,
+                    &lw.mlp_gate,
+                    &lw.mlp_up,
+                    self.mlp_act.device_ptr(stream).0,
+                    n_toks,
+                )?;
+                launch_nvfp4_linear(
+                    stream,
+                    &self.kernels,
+                    self.mlp_act.device_ptr(stream).0,
+                    &lw.mlp_down,
+                    self.sub_out.device_ptr(stream).0,
+                    n_toks,
                 )?;
             }
-            launch_nvfp4_linear(
-                stream,
-                &self.kernels,
-                self.mlp_act.device_ptr(stream).0,
-                &lw.mlp_down,
-                self.sub_out.device_ptr(stream).0,
-                n_toks,
-            )?;
 
             let has_next = l + 1 < self.cfg.num_hidden_layers;
             let next_w = if has_next {
@@ -1376,40 +1526,96 @@ impl MuseGlimmerCudaModel {
                 rows as u32,
                 0,
             )?;
-            let grid_x = if rows == 1 {
-                (vocab as u32).div_ceil(4)
-            } else {
-                (vocab as u32).div_ceil(32)
-            };
-            let grid_y = if rows == 1 {
-                1
-            } else {
-                (rows as u32).div_ceil(16)
-            };
-            let mut lm = KernelArgs::default();
-            lm.arg(self.normed.device_ptr(stream).0)
-                .arg(self.weights.lm_head.w_u8.device_ptr(stream).0)
-                .arg(self.weights.lm_head.sc_u8.device_ptr(stream).0)
-                .arg(self.logits.device_ptr(stream).0)
-                .arg(self.weights.lm_head.gs2)
-                .arg(self.cfg.output_multiplier)
-                .arg(self.cfg.final_logit_softcapping)
-                .arg(rows as u32)
-                .arg(vocab as u32)
-                .arg(h as u32);
-            // SAFETY: matches `mg_lm_head_nvfp4_f32`.
-            unsafe {
-                lm.launch(
+            if rows > 1 && self.lm_head_w4a4 {
+                launch_quant_act_nvfp4(
                     stream,
-                    &self.kernels.lm_head_nvfp4,
-                    lcfg((grid_x, grid_y, 1), (128, 1, 1)),
+                    &self.kernels.quant_act_nvfp4,
+                    self.normed.device_ptr(stream).0,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    rows,
+                    h,
                 )?;
+                let mut lm = KernelArgs::default();
+                lm.arg(aq_u8)
+                    .arg(aq_sc)
+                    .arg(aq_out)
+                    .arg(self.weights.lm_head.w_u8.device_ptr(stream).0)
+                    .arg(self.weights.lm_head.sc_u8.device_ptr(stream).0)
+                    .arg(self.logits.device_ptr(stream).0)
+                    .arg(self.weights.lm_head.gs2)
+                    .arg(self.cfg.output_multiplier)
+                    .arg(self.cfg.final_logit_softcapping)
+                    .arg(rows as u32)
+                    .arg(vocab as u32)
+                    .arg(h as u32);
+                // SAFETY: matches `mg_lm_head_nvfp4_w4a4_f32`.
+                unsafe {
+                    lm.launch(
+                        stream,
+                        &self.kernels.lm_head_nvfp4_w4a4,
+                        lcfg(
+                            ((vocab as u32).div_ceil(32), (rows as u32).div_ceil(16), 1),
+                            (128, 1, 1),
+                        ),
+                    )?;
+                }
+            } else {
+                let grid_x = if rows == 1 {
+                    (vocab as u32).div_ceil(8)
+                } else {
+                    (vocab as u32).div_ceil(16)
+                };
+                let grid_y = if rows == 1 {
+                    1
+                } else {
+                    (rows as u32).div_ceil(16)
+                };
+                let mut lm = KernelArgs::default();
+                lm.arg(self.normed.device_ptr(stream).0)
+                    .arg(self.weights.lm_head.w_u8.device_ptr(stream).0)
+                    .arg(self.weights.lm_head.sc_u8.device_ptr(stream).0)
+                    .arg(self.logits.device_ptr(stream).0)
+                    .arg(self.weights.lm_head.gs2)
+                    .arg(self.cfg.output_multiplier)
+                    .arg(self.cfg.final_logit_softcapping)
+                    .arg(rows as u32)
+                    .arg(vocab as u32)
+                    .arg(h as u32);
+                // SAFETY: matches `mg_lm_head_nvfp4_f32`.
+                unsafe {
+                    lm.launch(
+                        stream,
+                        &self.kernels.lm_head_nvfp4,
+                        lcfg((grid_x, grid_y, 1), (128, 1, 1)),
+                    )?;
+                }
+            }
+            if run_argmax {
+                let mut am = KernelArgs::default();
+                am.arg(self.logits.device_ptr(stream).0)
+                    .arg(self.argmax_ids.device_ptr(stream).0)
+                    .arg(rows as u32)
+                    .arg(vocab as u32);
+                // SAFETY: matches `mg_argmax_f32`.
+                unsafe {
+                    am.launch(
+                        stream,
+                        &self.kernels.argmax_f32,
+                        lcfg((rows as u32, 1, 1), (256, 1, 1)),
+                    )?;
+                }
             }
         }
 
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "commits packed target taps through DFlash-2 FC and 5 layer KV rings"
+    )]
     fn commit_dflash_context(&mut self, pos0: usize, n_toks: usize) -> Result<()> {
         let Some(df) = self.dflash.as_mut() else {
             return Ok(());
@@ -1435,14 +1641,41 @@ impl MuseGlimmerCudaModel {
             )?;
         }
 
-        launch_dflash_linear(
-            stream,
-            &self.kernels,
-            df.packed_taps.device_ptr(stream).0,
-            &df.fc,
-            self.normed.device_ptr(stream).0,
-            n_toks,
-        )?;
+        let w4a4_ctx = self.use_w4a4 && n_toks > 1 && df.cfg.is_nvfp4;
+        let aq_u8 = self.act_q_u8.device_ptr(stream).0;
+        let aq_sc = self.act_q_sc.device_ptr(stream).0;
+        let aq_out = self.act_q_outer.device_ptr(stream).0;
+        if w4a4_ctx && let DflashLinear::Nvfp4(fc_l) = &df.fc {
+            launch_quant_act_nvfp4(
+                stream,
+                &self.kernels.quant_act_nvfp4,
+                df.packed_taps.device_ptr(stream).0,
+                aq_u8,
+                aq_sc,
+                aq_out,
+                n_toks,
+                5 * h,
+            )?;
+            launch_nvfp4_w4a4_linear(
+                stream,
+                &self.kernels,
+                aq_u8,
+                aq_sc,
+                aq_out,
+                fc_l,
+                self.normed.device_ptr(stream).0,
+                n_toks,
+            )?;
+        } else {
+            launch_dflash_linear(
+                stream,
+                &self.kernels,
+                df.packed_taps.device_ptr(stream).0,
+                &df.fc,
+                self.normed.device_ptr(stream).0,
+                n_toks,
+            )?;
+        }
         launch_rmsnorm(
             stream,
             &self.kernels.rmsnorm_bf16,
@@ -1455,23 +1688,61 @@ impl MuseGlimmerCudaModel {
             0,
         )?;
 
+        if w4a4_ctx {
+            launch_quant_act_nvfp4(
+                stream,
+                &self.kernels.quant_act_nvfp4,
+                df.ctx_hidden.device_ptr(stream).0,
+                aq_u8,
+                aq_sc,
+                aq_out,
+                n_toks,
+                h,
+            )?;
+        }
+
         for (l, lw) in df.layers.iter().enumerate() {
-            launch_dflash_linear(
-                stream,
-                &self.kernels,
-                df.ctx_hidden.device_ptr(stream).0,
-                &lw.k_proj,
-                df.ctx_k_tmp.device_ptr(stream).0,
-                n_toks,
-            )?;
-            launch_dflash_linear(
-                stream,
-                &self.kernels,
-                df.ctx_hidden.device_ptr(stream).0,
-                &lw.v_proj,
-                df.ctx_v_tmp.device_ptr(stream).0,
-                n_toks,
-            )?;
+            if w4a4_ctx
+                && let (DflashLinear::Nvfp4(kp), DflashLinear::Nvfp4(vp)) = (&lw.k_proj, &lw.v_proj)
+            {
+                launch_nvfp4_w4a4_linear(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    kp,
+                    df.ctx_k_tmp.device_ptr(stream).0,
+                    n_toks,
+                )?;
+                launch_nvfp4_w4a4_linear(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    vp,
+                    df.ctx_v_tmp.device_ptr(stream).0,
+                    n_toks,
+                )?;
+            } else {
+                launch_dflash_linear(
+                    stream,
+                    &self.kernels,
+                    df.ctx_hidden.device_ptr(stream).0,
+                    &lw.k_proj,
+                    df.ctx_k_tmp.device_ptr(stream).0,
+                    n_toks,
+                )?;
+                launch_dflash_linear(
+                    stream,
+                    &self.kernels,
+                    df.ctx_hidden.device_ptr(stream).0,
+                    &lw.v_proj,
+                    df.ctx_v_tmp.device_ptr(stream).0,
+                    n_toks,
+                )?;
+            }
             let mut a = KernelArgs::default();
             a.arg(df.blk_q.device_ptr(stream).0)
                 .arg(df.ctx_k_tmp.device_ptr(stream).0)
@@ -1551,6 +1822,10 @@ impl MuseGlimmerCudaModel {
         let dflash_scale = 1.0_f32 / (df.cfg.head_dim as f32).sqrt();
         let n_blk_h = (b * h) as u32;
         let n_blk_inter = (b * inter) as u32;
+        let w4a4_df = self.use_w4a4 && df.cfg.is_nvfp4;
+        let aq_u8 = self.act_q_u8.device_ptr(stream).0;
+        let aq_sc = self.act_q_sc.device_ptr(stream).0;
+        let aq_out = self.act_q_outer.device_ptr(stream).0;
 
         for (l, lw) in df.layers.iter().enumerate() {
             launch_rmsnorm(
@@ -1586,30 +1861,76 @@ impl MuseGlimmerCudaModel {
                 df.cfg.conv_group_size as u32,
                 0,
             )?;
-            launch_dflash_linear(
-                stream,
-                &self.kernels,
-                df.blk_conv_in.device_ptr(stream).0,
-                &lw.q_proj,
-                df.blk_q.device_ptr(stream).0,
-                b,
-            )?;
-            launch_dflash_linear(
-                stream,
-                &self.kernels,
-                df.blk_conv_in.device_ptr(stream).0,
-                &lw.k_proj,
-                df.blk_k.device_ptr(stream).0,
-                b,
-            )?;
-            launch_dflash_linear(
-                stream,
-                &self.kernels,
-                df.blk_conv_in.device_ptr(stream).0,
-                &lw.v_proj,
-                df.blk_v.device_ptr(stream).0,
-                b,
-            )?;
+            if w4a4_df
+                && let (DflashLinear::Nvfp4(qp), DflashLinear::Nvfp4(kp), DflashLinear::Nvfp4(vp)) =
+                    (&lw.q_proj, &lw.k_proj, &lw.v_proj)
+            {
+                launch_quant_act_nvfp4(
+                    stream,
+                    &self.kernels.quant_act_nvfp4,
+                    df.blk_conv_in.device_ptr(stream).0,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    b,
+                    h,
+                )?;
+                launch_nvfp4_w4a4_linear(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    qp,
+                    df.blk_q.device_ptr(stream).0,
+                    b,
+                )?;
+                launch_nvfp4_w4a4_linear(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    kp,
+                    df.blk_k.device_ptr(stream).0,
+                    b,
+                )?;
+                launch_nvfp4_w4a4_linear(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    vp,
+                    df.blk_v.device_ptr(stream).0,
+                    b,
+                )?;
+            } else {
+                launch_dflash_linear(
+                    stream,
+                    &self.kernels,
+                    df.blk_conv_in.device_ptr(stream).0,
+                    &lw.q_proj,
+                    df.blk_q.device_ptr(stream).0,
+                    b,
+                )?;
+                launch_dflash_linear(
+                    stream,
+                    &self.kernels,
+                    df.blk_conv_in.device_ptr(stream).0,
+                    &lw.k_proj,
+                    df.blk_k.device_ptr(stream).0,
+                    b,
+                )?;
+                launch_dflash_linear(
+                    stream,
+                    &self.kernels,
+                    df.blk_conv_in.device_ptr(stream).0,
+                    &lw.v_proj,
+                    df.blk_v.device_ptr(stream).0,
+                    b,
+                )?;
+            }
             let mut qk = KernelArgs::default();
             qk.arg(df.blk_q.device_ptr(stream).0)
                 .arg(df.blk_k.device_ptr(stream).0)
@@ -1663,20 +1984,40 @@ impl MuseGlimmerCudaModel {
                 at.launch(
                     stream,
                     &self.kernels.dflash_attn_bf16,
-                    lcfg(
-                        (df.cfg.num_attention_heads as u32, b as u32, 1),
-                        (128, 1, 1),
-                    ),
+                    lcfg((df.cfg.num_attention_heads as u32, b as u32, 1), (32, 1, 1)),
                 )?;
             }
-            launch_dflash_linear(
-                stream,
-                &self.kernels,
-                df.blk_attn_out.device_ptr(stream).0,
-                &lw.o_proj,
-                df.blk_o_out.device_ptr(stream).0,
-                b,
-            )?;
+            if w4a4_df && let DflashLinear::Nvfp4(op) = &lw.o_proj {
+                launch_quant_act_nvfp4(
+                    stream,
+                    &self.kernels.quant_act_nvfp4,
+                    df.blk_attn_out.device_ptr(stream).0,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    b,
+                    op.in_dim,
+                )?;
+                launch_nvfp4_w4a4_linear(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    op,
+                    df.blk_o_out.device_ptr(stream).0,
+                    b,
+                )?;
+            } else {
+                launch_dflash_linear(
+                    stream,
+                    &self.kernels,
+                    df.blk_attn_out.device_ptr(stream).0,
+                    &lw.o_proj,
+                    df.blk_o_out.device_ptr(stream).0,
+                    b,
+                )?;
+            }
             launch_dflash_conv(
                 stream,
                 &self.kernels.dflash_conv_apply,
@@ -1731,43 +2072,90 @@ impl MuseGlimmerCudaModel {
                 df.cfg.conv_group_size as u32,
                 0,
             )?;
-            launch_dflash_linear(
-                stream,
-                &self.kernels,
-                df.blk_conv_in.device_ptr(stream).0,
-                &lw.mlp_gate,
-                df.blk_gate.device_ptr(stream).0,
-                b,
-            )?;
-            launch_dflash_linear(
-                stream,
-                &self.kernels,
-                df.blk_conv_in.device_ptr(stream).0,
-                &lw.mlp_up,
-                df.blk_up.device_ptr(stream).0,
-                b,
-            )?;
-            let mut sw = KernelArgs::default();
-            sw.arg(df.blk_gate.device_ptr(stream).0)
-                .arg(df.blk_up.device_ptr(stream).0)
-                .arg(df.blk_swiglu.device_ptr(stream).0)
-                .arg(n_blk_inter);
-            // SAFETY: matches `mg_swiglu_bf16`.
-            unsafe {
-                sw.launch(
+            if w4a4_df
+                && let (DflashLinear::Nvfp4(gp), DflashLinear::Nvfp4(up), DflashLinear::Nvfp4(dp)) =
+                    (&lw.mlp_gate, &lw.mlp_up, &lw.mlp_down)
+            {
+                launch_quant_act_nvfp4(
                     stream,
-                    &self.kernels.swiglu_bf16,
-                    lcfg((n_blk_inter.div_ceil(256), 1, 1), (256, 1, 1)),
+                    &self.kernels.quant_act_nvfp4,
+                    df.blk_conv_in.device_ptr(stream).0,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    b,
+                    h,
+                )?;
+                launch_nvfp4_w4a4_gate_up_swiglu(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    gp,
+                    up,
+                    df.blk_swiglu.device_ptr(stream).0,
+                    b,
+                )?;
+                launch_quant_act_nvfp4(
+                    stream,
+                    &self.kernels.quant_act_nvfp4,
+                    df.blk_swiglu.device_ptr(stream).0,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    b,
+                    dp.in_dim,
+                )?;
+                launch_nvfp4_w4a4_linear(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_sc,
+                    aq_out,
+                    dp,
+                    df.blk_down.device_ptr(stream).0,
+                    b,
+                )?;
+            } else {
+                launch_dflash_linear(
+                    stream,
+                    &self.kernels,
+                    df.blk_conv_in.device_ptr(stream).0,
+                    &lw.mlp_gate,
+                    df.blk_gate.device_ptr(stream).0,
+                    b,
+                )?;
+                launch_dflash_linear(
+                    stream,
+                    &self.kernels,
+                    df.blk_conv_in.device_ptr(stream).0,
+                    &lw.mlp_up,
+                    df.blk_up.device_ptr(stream).0,
+                    b,
+                )?;
+                let mut sw = KernelArgs::default();
+                sw.arg(df.blk_gate.device_ptr(stream).0)
+                    .arg(df.blk_up.device_ptr(stream).0)
+                    .arg(df.blk_swiglu.device_ptr(stream).0)
+                    .arg(n_blk_inter);
+                // SAFETY: matches `mg_swiglu_bf16`.
+                unsafe {
+                    sw.launch(
+                        stream,
+                        &self.kernels.swiglu_bf16,
+                        lcfg((n_blk_inter.div_ceil(256), 1, 1), (256, 1, 1)),
+                    )?;
+                }
+                launch_dflash_linear(
+                    stream,
+                    &self.kernels,
+                    df.blk_swiglu.device_ptr(stream).0,
+                    &lw.mlp_down,
+                    df.blk_down.device_ptr(stream).0,
+                    b,
                 )?;
             }
-            launch_dflash_linear(
-                stream,
-                &self.kernels,
-                df.blk_swiglu.device_ptr(stream).0,
-                &lw.mlp_down,
-                df.blk_down.device_ptr(stream).0,
-                b,
-            )?;
             launch_dflash_conv(
                 stream,
                 &self.kernels.dflash_conv_apply,
@@ -1807,31 +2195,72 @@ impl MuseGlimmerCudaModel {
         } else {
             (df.cfg.output_multiplier, df.cfg.final_logit_softcapping)
         };
-        let mut lm = KernelArgs::default();
-        lm.arg(df.blk_norm.device_ptr(stream).0)
-            .arg(self.weights.lm_head.w_u8.device_ptr(stream).0)
-            .arg(self.weights.lm_head.sc_u8.device_ptr(stream).0)
-            .arg(df.draft_logits.device_ptr(stream).0)
-            .arg(self.weights.lm_head.gs2)
-            .arg(out_mul)
-            .arg(softcap)
-            .arg(n_slots as u32)
-            .arg(vocab as u32)
-            .arg(h as u32);
-        // SAFETY: matches `mg_lm_head_nvfp4_f32`.
-        unsafe {
-            lm.launch(
+        if self.lm_head_w4a4 {
+            launch_quant_act_nvfp4(
                 stream,
-                &self.kernels.lm_head_nvfp4,
-                lcfg(
-                    (
-                        (vocab as u32).div_ceil(32),
-                        (n_slots as u32).div_ceil(16),
-                        1,
-                    ),
-                    (128, 1, 1),
-                ),
+                &self.kernels.quant_act_nvfp4,
+                df.blk_norm.device_ptr(stream).0,
+                aq_u8,
+                aq_sc,
+                aq_out,
+                n_slots,
+                h,
             )?;
+            let mut lm = KernelArgs::default();
+            lm.arg(aq_u8)
+                .arg(aq_sc)
+                .arg(aq_out)
+                .arg(self.weights.lm_head.w_u8.device_ptr(stream).0)
+                .arg(self.weights.lm_head.sc_u8.device_ptr(stream).0)
+                .arg(df.draft_logits.device_ptr(stream).0)
+                .arg(self.weights.lm_head.gs2)
+                .arg(out_mul)
+                .arg(softcap)
+                .arg(n_slots as u32)
+                .arg(vocab as u32)
+                .arg(h as u32);
+            // SAFETY: matches `mg_lm_head_nvfp4_w4a4_f32`.
+            unsafe {
+                lm.launch(
+                    stream,
+                    &self.kernels.lm_head_nvfp4_w4a4,
+                    lcfg(
+                        (
+                            (vocab as u32).div_ceil(32),
+                            (n_slots as u32).div_ceil(16),
+                            1,
+                        ),
+                        (128, 1, 1),
+                    ),
+                )?;
+            }
+        } else {
+            let mut lm = KernelArgs::default();
+            lm.arg(df.blk_norm.device_ptr(stream).0)
+                .arg(self.weights.lm_head.w_u8.device_ptr(stream).0)
+                .arg(self.weights.lm_head.sc_u8.device_ptr(stream).0)
+                .arg(df.draft_logits.device_ptr(stream).0)
+                .arg(self.weights.lm_head.gs2)
+                .arg(out_mul)
+                .arg(softcap)
+                .arg(n_slots as u32)
+                .arg(vocab as u32)
+                .arg(h as u32);
+            // SAFETY: matches `mg_lm_head_nvfp4_f32`.
+            unsafe {
+                lm.launch(
+                    stream,
+                    &self.kernels.lm_head_nvfp4,
+                    lcfg(
+                        (
+                            (vocab as u32).div_ceil(16),
+                            (n_slots as u32).div_ceil(16),
+                            1,
+                        ),
+                        (128, 1, 1),
+                    ),
+                )?;
+            }
         }
         let mut tk = KernelArgs::default();
         tk.arg(df.draft_logits.device_ptr(stream).0)
@@ -1984,7 +2413,7 @@ fn launch_nvfp4_linear(
             a.launch(
                 stream,
                 &kernels.gemv_nvfp4,
-                lcfg(((w.out_dim as u32).div_ceil(4), 1, 1), (128, 1, 1)),
+                lcfg(((w.out_dim as u32).div_ceil(8), 1, 1), (128, 1, 1)),
             )
         }
     } else {
@@ -2002,11 +2431,325 @@ fn launch_nvfp4_linear(
                 stream,
                 &kernels.gemm_nvfp4,
                 lcfg(
-                    ((w.out_dim as u32).div_ceil(32), (m as u32).div_ceil(16), 1),
+                    ((w.out_dim as u32).div_ceil(16), (m as u32).div_ceil(16), 1),
                     (128, 1, 1),
                 ),
             )
         }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+fn launch_quant_act_nvfp4(
+    stream: &CudaStream,
+    func: &CudaFunction,
+    x: u64,
+    x_u8: u64,
+    x_sc: u64,
+    x_outer: u64,
+    m: usize,
+    k: usize,
+) -> Result<()> {
+    let mut a = KernelArgs::default();
+    a.arg(x)
+        .arg(x_u8)
+        .arg(x_sc)
+        .arg(x_outer)
+        .arg(m as u32)
+        .arg(k as u32);
+    // SAFETY: matches `mg_quant_act_nvfp4`.
+    unsafe { a.launch(stream, func, lcfg((m as u32, 1, 1), (256, 1, 1))) }
+}
+
+#[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+fn launch_nvfp4_w4a4_linear(
+    stream: &CudaStream,
+    kernels: &MgKernels,
+    x_u8: u64,
+    x_sc: u64,
+    x_outer: u64,
+    w: &Nvfp4Linear,
+    y: u64,
+    m: usize,
+) -> Result<()> {
+    let mut a = KernelArgs::default();
+    a.arg(x_u8)
+        .arg(x_sc)
+        .arg(x_outer)
+        .arg(w.w_u8.device_ptr(stream).0)
+        .arg(w.sc_u8.device_ptr(stream).0)
+        .arg(y)
+        .arg(w.gs2)
+        .arg(m as u32)
+        .arg(w.out_dim as u32)
+        .arg(w.in_dim as u32);
+    // SAFETY: matches `mg_gemm_nvfp4_w4a4_bf16`.
+    unsafe {
+        a.launch(
+            stream,
+            &kernels.gemm_nvfp4_w4a4,
+            lcfg(
+                ((w.out_dim as u32).div_ceil(32), (m as u32).div_ceil(16), 1),
+                (128, 1, 1),
+            ),
+        )
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "fused 4-way Q/K/V/Gate ABI")]
+fn launch_nvfp4_qkvg_gemv(
+    stream: &CudaStream,
+    kernels: &MgKernels,
+    x: u64,
+    wq: &Nvfp4Linear,
+    wk: &Nvfp4Linear,
+    wv: &Nvfp4Linear,
+    wg: &Nvfp4Linear,
+    yq: u64,
+    yk: u64,
+    yv: u64,
+    yg: u64,
+) -> Result<()> {
+    let n_q = wq.out_dim as u32;
+    let n_kv = wk.out_dim as u32;
+    let total_blks = n_q.div_ceil(8) * 2 + n_kv.div_ceil(8) * 2;
+    let mut a = KernelArgs::default();
+    a.arg(x)
+        .arg(wq.w_u8.device_ptr(stream).0)
+        .arg(wq.sc_u8.device_ptr(stream).0)
+        .arg(wk.w_u8.device_ptr(stream).0)
+        .arg(wk.sc_u8.device_ptr(stream).0)
+        .arg(wv.w_u8.device_ptr(stream).0)
+        .arg(wv.sc_u8.device_ptr(stream).0)
+        .arg(wg.w_u8.device_ptr(stream).0)
+        .arg(wg.sc_u8.device_ptr(stream).0)
+        .arg(yq)
+        .arg(yk)
+        .arg(yv)
+        .arg(yg)
+        .arg(wq.gs2)
+        .arg(wk.gs2)
+        .arg(wv.gs2)
+        .arg(wg.gs2)
+        .arg(n_q)
+        .arg(n_kv)
+        .arg(wq.in_dim as u32);
+    // SAFETY: matches `mg_gemv_nvfp4_qkvg_bf16`.
+    unsafe {
+        a.launch(
+            stream,
+            &kernels.gemv_nvfp4_qkvg,
+            lcfg((total_blks, 1, 1), (128, 1, 1)),
+        )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fused 4-way W4A16 Q/K/V/Gate ABI"
+)]
+fn launch_nvfp4_qkvg(
+    stream: &CudaStream,
+    kernels: &MgKernels,
+    x: u64,
+    wq: &Nvfp4Linear,
+    wk: &Nvfp4Linear,
+    wv: &Nvfp4Linear,
+    wg: &Nvfp4Linear,
+    yq: u64,
+    yk: u64,
+    yv: u64,
+    yg: u64,
+    m: usize,
+) -> Result<()> {
+    let n_q = wq.out_dim as u32;
+    let n_kv = wk.out_dim as u32;
+    let total_blks = (n_q * 2 + n_kv * 2).div_ceil(16);
+    let mut a = KernelArgs::default();
+    a.arg(x)
+        .arg(wq.w_u8.device_ptr(stream).0)
+        .arg(wq.sc_u8.device_ptr(stream).0)
+        .arg(wk.w_u8.device_ptr(stream).0)
+        .arg(wk.sc_u8.device_ptr(stream).0)
+        .arg(wv.w_u8.device_ptr(stream).0)
+        .arg(wv.sc_u8.device_ptr(stream).0)
+        .arg(wg.w_u8.device_ptr(stream).0)
+        .arg(wg.sc_u8.device_ptr(stream).0)
+        .arg(yq)
+        .arg(yk)
+        .arg(yv)
+        .arg(yg)
+        .arg(wq.gs2)
+        .arg(wk.gs2)
+        .arg(wv.gs2)
+        .arg(wg.gs2)
+        .arg(m as u32)
+        .arg(n_q)
+        .arg(n_kv)
+        .arg(wq.in_dim as u32);
+    // SAFETY: matches `mg_gemm_nvfp4_qkvg_bf16`.
+    unsafe {
+        a.launch(
+            stream,
+            &kernels.gemm_nvfp4_qkvg,
+            lcfg((total_blks, (m as u32).div_ceil(16), 1), (128, 1, 1)),
+        )
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "fused 4-way W4A4 Q/K/V/Gate ABI")]
+fn launch_nvfp4_w4a4_qkvg(
+    stream: &CudaStream,
+    kernels: &MgKernels,
+    x_u8: u64,
+    x_sc: u64,
+    x_outer: u64,
+    wq: &Nvfp4Linear,
+    wk: &Nvfp4Linear,
+    wv: &Nvfp4Linear,
+    wg: &Nvfp4Linear,
+    yq: u64,
+    yk: u64,
+    yv: u64,
+    yg: u64,
+    m: usize,
+) -> Result<()> {
+    let n_q = wq.out_dim as u32;
+    let n_kv = wk.out_dim as u32;
+    let total_blks = n_q.div_ceil(32) * 2 + n_kv.div_ceil(32) * 2;
+    let mut a = KernelArgs::default();
+    a.arg(x_u8)
+        .arg(x_sc)
+        .arg(x_outer)
+        .arg(wq.w_u8.device_ptr(stream).0)
+        .arg(wq.sc_u8.device_ptr(stream).0)
+        .arg(wk.w_u8.device_ptr(stream).0)
+        .arg(wk.sc_u8.device_ptr(stream).0)
+        .arg(wv.w_u8.device_ptr(stream).0)
+        .arg(wv.sc_u8.device_ptr(stream).0)
+        .arg(wg.w_u8.device_ptr(stream).0)
+        .arg(wg.sc_u8.device_ptr(stream).0)
+        .arg(yq)
+        .arg(yk)
+        .arg(yv)
+        .arg(yg)
+        .arg(wq.gs2)
+        .arg(wk.gs2)
+        .arg(wv.gs2)
+        .arg(wg.gs2)
+        .arg(m as u32)
+        .arg(n_q)
+        .arg(n_kv)
+        .arg(wq.in_dim as u32);
+    // SAFETY: matches `mg_gemm_nvfp4_w4a4_qkvg_bf16`.
+    unsafe {
+        a.launch(
+            stream,
+            &kernels.gemm_nvfp4_w4a4_qkvg,
+            lcfg((total_blks, (m as u32).div_ceil(16), 1), (128, 1, 1)),
+        )
+    }
+}
+
+fn launch_nvfp4_gate_up_swiglu(
+    stream: &CudaStream,
+    kernels: &MgKernels,
+    x: u64,
+    w_gate: &Nvfp4Linear,
+    w_up: &Nvfp4Linear,
+    y: u64,
+    m: usize,
+) -> Result<()> {
+    let mut a = KernelArgs::default();
+    if m == 1 {
+        a.arg(x)
+            .arg(w_gate.w_u8.device_ptr(stream).0)
+            .arg(w_gate.sc_u8.device_ptr(stream).0)
+            .arg(w_up.w_u8.device_ptr(stream).0)
+            .arg(w_up.sc_u8.device_ptr(stream).0)
+            .arg(y)
+            .arg(w_gate.gs2)
+            .arg(w_up.gs2)
+            .arg(w_gate.out_dim as u32)
+            .arg(w_gate.in_dim as u32);
+        // SAFETY: matches `mg_gemv_nvfp4_gate_up_swiglu_bf16`.
+        unsafe {
+            a.launch(
+                stream,
+                &kernels.gemv_nvfp4_gate_up_swiglu,
+                lcfg(((w_gate.out_dim as u32).div_ceil(4), 1, 1), (128, 1, 1)),
+            )
+        }
+    } else {
+        a.arg(x)
+            .arg(w_gate.w_u8.device_ptr(stream).0)
+            .arg(w_gate.sc_u8.device_ptr(stream).0)
+            .arg(w_up.w_u8.device_ptr(stream).0)
+            .arg(w_up.sc_u8.device_ptr(stream).0)
+            .arg(y)
+            .arg(w_gate.gs2)
+            .arg(w_up.gs2)
+            .arg(m as u32)
+            .arg(w_gate.out_dim as u32)
+            .arg(w_gate.in_dim as u32);
+        // SAFETY: matches `mg_gemm_nvfp4_gate_up_swiglu_bf16`.
+        unsafe {
+            a.launch(
+                stream,
+                &kernels.gemm_nvfp4_gate_up_swiglu,
+                lcfg(
+                    (
+                        (w_gate.out_dim as u32).div_ceil(16),
+                        (m as u32).div_ceil(16),
+                        1,
+                    ),
+                    (128, 1, 1),
+                ),
+            )
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "fused W4A4 gate+up+SwiGLU ABI")]
+fn launch_nvfp4_w4a4_gate_up_swiglu(
+    stream: &CudaStream,
+    kernels: &MgKernels,
+    x_u8: u64,
+    x_sc: u64,
+    x_outer: u64,
+    w_gate: &Nvfp4Linear,
+    w_up: &Nvfp4Linear,
+    y: u64,
+    m: usize,
+) -> Result<()> {
+    let mut a = KernelArgs::default();
+    a.arg(x_u8)
+        .arg(x_sc)
+        .arg(x_outer)
+        .arg(w_gate.w_u8.device_ptr(stream).0)
+        .arg(w_gate.sc_u8.device_ptr(stream).0)
+        .arg(w_up.w_u8.device_ptr(stream).0)
+        .arg(w_up.sc_u8.device_ptr(stream).0)
+        .arg(y)
+        .arg(w_gate.gs2)
+        .arg(w_up.gs2)
+        .arg(m as u32)
+        .arg(w_gate.out_dim as u32)
+        .arg(w_gate.in_dim as u32);
+    // SAFETY: matches `mg_gemm_nvfp4_w4a4_gate_up_swiglu_bf16`.
+    unsafe {
+        a.launch(
+            stream,
+            &kernels.gemm_nvfp4_w4a4_gate_up_swiglu,
+            lcfg(
+                (
+                    (w_gate.out_dim as u32).div_ceil(32),
+                    (m as u32).div_ceil(16),
+                    1,
+                ),
+                (128, 1, 1),
+            ),
+        )
     }
 }
 
@@ -2025,12 +2768,11 @@ fn launch_bf16_gemm(
     n: usize,
     k: usize,
 ) -> Result<()> {
-    let grid_x = if m == 1 {
-        (n as u32).div_ceil(4)
+    let (grid_x, grid_y) = if m == 1 {
+        ((n as u32).div_ceil(4), 1)
     } else {
-        (n as u32).div_ceil(32)
+        ((n as u32).div_ceil(16), (m as u32).div_ceil(16))
     };
-    let grid_y = if m == 1 { 1 } else { (m as u32).div_ceil(16) };
     let mut a = KernelArgs::default();
     a.arg(x)
         .arg(w)

@@ -232,11 +232,21 @@ fn run_job(
                 break;
             }
         } else {
-            let next = match model.step(last_tok) {
-                Ok(logits) => sample_logits_host(&logits, &sampling, &mut rng),
-                Err(e) => {
-                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                    return;
+            let next = if sampling.temperature <= 0.0 {
+                match model.step_greedy(last_tok) {
+                    Ok(tok) => tok,
+                    Err(e) => {
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        return;
+                    }
+                }
+            } else {
+                match model.step(last_tok) {
+                    Ok(logits) => sample_logits_host(&logits, &sampling, &mut rng),
+                    Err(e) => {
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        return;
+                    }
                 }
             };
             if !job.ignore_eos && stop.contains(&next) {
