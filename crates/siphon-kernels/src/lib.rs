@@ -32,8 +32,10 @@ pub use emit::{
 pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitCache};
 pub use laminar_core::dsl::{
     CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
-    CanonicalMoeKind, CanonicalWeightPrecision, LoweredBackend, emit_canonical_decoder_cuda_source,
-    emit_canonical_decoder_metal_source, emit_canonical_decoder_vulkan_shaders,
+    CanonicalMoeKind, CanonicalWeightPrecision, KernelAbi, KernelAbiParam, KernelLaunchMeta,
+    LoweredBackend, ScalarParam, TargetArch, canonical_core_programs,
+    emit_canonical_decoder_cuda_source, emit_canonical_decoder_metal_source,
+    emit_canonical_decoder_vulkan_shaders, emit_canonical_rust_param_structs,
     select_canonical_decoder_programs, verify_lowered_source,
 };
 pub use nvrtc::{CudaJitCompiler, ENV_JIT_COMPILER, ENV_NVRTC_PATH, nvrtc_version};
@@ -371,5 +373,38 @@ mod tests {
         assert!(src.contains("qwen4_gdn_recurrence_batch_fp8"));
         assert!(src.contains("qwen4_gdn_recurrence_verify_record_fp8"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reexported_laminar_abi_and_launch_meta_helpers_cover_canonical_core() {
+        let progs = canonical_core_programs();
+        assert_eq!(progs.len(), CANONICAL_CORE_KERNEL_NAMES.len());
+
+        let rms = progs
+            .iter()
+            .find(|p| p.name == "laminar_rmsnorm_bf16")
+            .expect("laminar_rmsnorm_bf16 present");
+        let abi: KernelAbi = rms
+            .kernel_abi()
+            .expect("KernelAbi for laminar_rmsnorm_bf16");
+        let scalars: Vec<&ScalarParam> = abi.scalars().collect();
+        assert_eq!(scalars.len(), 4);
+        assert_eq!(abi.rust_param_struct_size_bytes(), 16);
+
+        let meta = KernelLaunchMeta::from_program(rms, TargetArch::VulkanCoopMat)
+            .expect("Vulkan launch meta");
+        assert_eq!(meta.symbol, "main");
+        assert_eq!(meta.num_bindings, 3);
+        assert_eq!(meta.push_constant_bytes, 16);
+
+        let metal_meta =
+            KernelLaunchMeta::from_program(rms, TargetArch::Metal).expect("Metal launch meta");
+        assert_eq!(metal_meta.symbol, "laminar_rmsnorm_bf16");
+        assert_eq!(metal_meta.num_bindings, 3);
+        assert_eq!(metal_meta.push_constant_bytes, 16);
+
+        let emitted = emit_canonical_rust_param_structs(&progs);
+        assert!(emitted.contains("pub struct LaminarRmsnormBf16Params"));
+        assert!(emitted.contains("assert!(size_of::<LaminarRmsnormBf16Params>() == 16);"));
     }
 }

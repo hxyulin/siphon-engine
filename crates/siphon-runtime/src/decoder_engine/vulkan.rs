@@ -8,7 +8,9 @@
 use std::{collections::HashMap, path::Path, time::Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use laminar_runtime::vulkan::{VulkanBuffer, VulkanGraphBuilder, VulkanPipeline, VulkanRuntime};
+use laminar_runtime::vulkan::{
+    VulkanBuffer, VulkanBufferSlice, VulkanGraphBuilder, VulkanPipeline, VulkanRuntime,
+};
 use siphon::{DecoderArchSpec, FfnSpec, MixerSpec, PosEncSpec, QkNormSpec, WeightNameScheme};
 use siphon_kernels::{
     CanonicalBundleSpec, CanonicalWeightPrecision, canonical_bundle_spec_for_generic_decoder,
@@ -33,6 +35,12 @@ pub const MAX_GENERIC_VULKAN_BATCH: usize = 8;
 
 /// Maximum `head_dim` supported by canonical Vulkan `laminar_gqa_attn_bf16` (`shared float s_q[256]`).
 const MAX_VULKAN_GPU_ATTN_HEAD_DIM: usize = 256;
+
+/// Returns `true` when `byte_offset` satisfies Vulkan's `minStorageBufferOffsetAlignment` limit.
+#[inline]
+const fn is_storage_offset_aligned(byte_offset: usize, min_align: u64) -> bool {
+    min_align == 0 || (byte_offset as u64).is_multiple_of(min_align)
+}
 
 // ============================================================================
 // Exact Canonical Vulkan Push-Constant ABI Structs (matches lower_canonical_vulkan.rs)
@@ -431,9 +439,9 @@ impl GenericVulkanPipelines {
 
 /// Per-layer Vulkan KV storage.
 ///
-/// SWA layers store one dedicated `(k, v)` buffer pair per batch slot so single-slot SWA
-/// dispatches always bind at byte offset 0 (since `VulkanGraphBuilder::add_dispatch` binds
-/// whole buffers at offset 0).
+/// SWA layers store one dedicated `(k, v)` buffer pair per batch slot (offset 0), while global
+/// layers share a single `(k, v)` arena whose per-slot slice (`global_base * kv_w * 2`) is bound
+/// directly on GPU via [`VulkanBufferSlice`] whenever aligned to `minStorageBufferOffsetAlignment`.
 enum VulkanLayerKv {
     SwaBf16(Vec<(VulkanBuffer, VulkanBuffer)>),
     GlobalBf16 { k: VulkanBuffer, v: VulkanBuffer },
@@ -962,11 +970,14 @@ impl VulkanDecoderBackend {
             }
 
             // Attention + KV append.
-            // VulkanGraphBuilder binds storage buffers at offset 0:
-            // - Single-slot SWA has per-slot (k, v) buffers -> always binds at offset 0.
-            // - Single-slot Global binds at offset 0 whenever `global_base == 0`.
-            // - `global_base > 0` or `BatchedSlots` flush and execute exact host attention on
-            //   mapped unified buffers.
+            // `VulkanGraphBuilder::add_dispatch_slices` binds sub-buffer byte offsets directly on
+            // GPU whenever they satisfy `minStorageBufferOffsetAlignment`:
+            // - Single-slot SWA has per-slot `(k, v)` buffers -> always binds at offset 0.
+            // - Single-slot Global binds `kv_k.slice(kv_base_bytes, kv_span_bytes)` / `kv_v.slice(...)`
+            //   directly on GPU for any `global_base >= 0` whose byte offset is aligned.
+            // - Unaligned multi-slot offsets, `head_dim > 256`, or `BatchedSlots` flush and run
+            //   exact host attention on mapped unified buffers.
+            let min_align = self.rt.device_info().min_storage_buffer_offset_alignment;
             let full_rope = matches!(
                 *pos_enc,
                 PosEncSpec::Rope {
@@ -988,14 +999,17 @@ impl VulkanDecoderBackend {
                                 let (k, v) = &mut slots_kv[slot];
                                 (k, v, 0usize, self.swa_ring_cap, true, true)
                             }
-                            VulkanLayerKv::GlobalBf16 { k, v } => (
-                                k,
-                                v,
-                                global_base * kv_w * 2,
-                                global_limit.max(pos0 + n_toks),
-                                false,
-                                global_base == 0,
-                            ),
+                            VulkanLayerKv::GlobalBf16 { k, v } => {
+                                let base_bytes = global_base * kv_w * 2;
+                                (
+                                    k,
+                                    v,
+                                    base_bytes,
+                                    global_limit.max(pos0 + n_toks),
+                                    false,
+                                    is_storage_offset_aligned(base_bytes, min_align),
+                                )
+                            }
                         };
                     let kv_span_bytes = kv_cap * kv_w * 2;
 
@@ -1011,6 +1025,10 @@ impl VulkanDecoderBackend {
                             Some(g) => g,
                             None => active_graph.insert(self.rt.begin_graph(false)?),
                         };
+                        let key_cache_slice =
+                            kv_k.slice(kv_base_bytes as u64, kv_span_bytes as u64)?;
+                        let val_cache_slice =
+                            kv_v.slice(kv_base_bytes as u64, kv_span_bytes as u64)?;
                         let (use_rope, rope_theta) = match *pos_enc {
                             PosEncSpec::Rope { theta, .. } => (1u32, theta as f32),
                             _ => (0u32, 10_000.0_f32),
@@ -1031,9 +1049,15 @@ impl VulkanDecoderBackend {
                             is_ring: u32::from(is_ring),
                         }
                         .to_le_bytes();
-                        gb.add_dispatch(
+                        gb.add_dispatch_slices(
                             &self.pipes.qk_norm_rope_kv_bf16,
-                            &[&self.q_buf, &self.k_buf, &self.v_buf, kv_k, kv_v],
+                            &[
+                                self.q_buf.as_slice_full(),
+                                self.k_buf.as_slice_full(),
+                                self.v_buf.as_slice_full(),
+                                key_cache_slice,
+                                val_cache_slice,
+                            ],
                             &qk_pc,
                             grid_qk_norm_rope_kv(n_q, n_kv, n_toks),
                             true,
@@ -1052,9 +1076,15 @@ impl VulkanDecoderBackend {
                             use_gate: u32::from(output_gate),
                         }
                         .to_le_bytes();
-                        gb.add_dispatch(
+                        gb.add_dispatch_slices(
                             &self.pipes.gqa_attn_bf16,
-                            &[&self.q_buf, kv_k, kv_v, &self.gate_buf, &self.attn_out],
+                            &[
+                                self.q_buf.as_slice_full(),
+                                key_cache_slice,
+                                val_cache_slice,
+                                self.gate_buf.as_slice_full(),
+                                self.attn_out.as_slice_full(),
+                            ],
                             &attn_pc,
                             grid_gqa_attn(n_q, n_toks),
                             true,
@@ -1087,6 +1117,10 @@ impl VulkanDecoderBackend {
                                 Some(g) => g,
                                 None => active_graph.insert(self.rt.begin_graph(false)?),
                             };
+                            let key_cache_slice =
+                                kv_k.slice(kv_base_bytes as u64, kv_span_bytes as u64)?;
+                            let val_cache_slice =
+                                kv_v.slice(kv_base_bytes as u64, kv_span_bytes as u64)?;
                             let attn_pc = GqaAttnBf16Pc {
                                 pos0: pos0 as u32,
                                 n_toks: n_toks as u32,
@@ -1100,9 +1134,15 @@ impl VulkanDecoderBackend {
                                 use_gate: u32::from(output_gate),
                             }
                             .to_le_bytes();
-                            gb.add_dispatch(
+                            gb.add_dispatch_slices(
                                 &self.pipes.gqa_attn_bf16,
-                                &[&self.q_buf, kv_k, kv_v, &self.gate_buf, &self.attn_out],
+                                &[
+                                    self.q_buf.as_slice_full(),
+                                    key_cache_slice,
+                                    val_cache_slice,
+                                    self.gate_buf.as_slice_full(),
+                                    self.attn_out.as_slice_full(),
+                                ],
                                 &attn_pc,
                                 grid_gqa_attn(n_q, n_toks),
                                 true,
@@ -1379,17 +1419,24 @@ impl VulkanDecoderBackend {
         if compute_logits {
             let rows = if all_rows_logits { n_toks } else { 1 };
             let row_bytes = h * 2;
-            let norm_input = if !all_rows_logits && n_toks > 1 {
-                // VulkanGraphBuilder binds buffers at byte offset 0: copy the last residual row
-                // into `sub_out[..h*2]` so `laminar_rmsnorm_bf16` reads from offset 0.
-                Self::flush_graph(&mut active_graph)?;
+            let min_align = self.rt.device_info().min_storage_buffer_offset_alignment;
+            let norm_input_slice: VulkanBufferSlice<'_> = if !all_rows_logits && n_toks > 1 {
                 let last_start = (n_toks - 1) * row_bytes;
-                let last_end = last_start + row_bytes;
-                self.sub_out.as_mut_slice()[..row_bytes]
-                    .copy_from_slice(&self.residual.as_slice()[last_start..last_end]);
-                &self.sub_out
+                if is_storage_offset_aligned(last_start, min_align) {
+                    // Bind the last residual row directly on GPU via `VulkanBufferSlice` without
+                    // flushing the active compute graph or copying through host memory.
+                    self.residual.slice(last_start as u64, row_bytes as u64)?
+                } else {
+                    // Fallback when `(n_toks - 1) * hidden * 2` is not aligned to
+                    // `minStorageBufferOffsetAlignment`: flush and copy the last row to offset 0.
+                    Self::flush_graph(&mut active_graph)?;
+                    let last_end = last_start + row_bytes;
+                    self.sub_out.as_mut_slice()[..row_bytes]
+                        .copy_from_slice(&self.residual.as_slice()[last_start..last_end]);
+                    self.sub_out.slice(0, row_bytes as u64)?
+                }
             } else {
-                &self.residual
+                self.residual.as_slice_full()
             };
 
             let gb = match active_graph.as_mut() {
@@ -1403,9 +1450,13 @@ impl VulkanDecoderBackend {
                 plus_one: norm_plus_one_flag(self.spec.final_norm.kind),
             }
             .to_le_bytes();
-            gb.add_dispatch(
+            gb.add_dispatch_slices(
                 &self.pipes.rmsnorm_bf16,
-                &[norm_input, &self.final_norm, &self.normed],
+                &[
+                    norm_input_slice,
+                    self.final_norm.as_slice_full(),
+                    self.normed.as_slice_full(),
+                ],
                 &final_pc,
                 grid_rmsnorm(rows),
                 true,
@@ -1596,11 +1647,204 @@ impl DecoderBackend for VulkanDecoderBackend {
 
 #[cfg(test)]
 mod tests {
-    use std::mem::size_of;
+    use std::{collections::HashMap, mem::size_of};
 
-    use siphon_kernels::{LoweredBackend, verify_lowered_source};
+    use siphon_kernels::{
+        KernelLaunchMeta, LoweredBackend, TargetArch, canonical_core_programs,
+        emit_canonical_rust_param_structs, verify_lowered_source,
+    };
 
     use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ScalarClass {
+        F32,
+        Int32,
+    }
+
+    fn classify_rust_scalar(rty: &str) -> ScalarClass {
+        match rty {
+            "f32" => ScalarClass::F32,
+            "u32" | "i32" => ScalarClass::Int32,
+            other => {
+                panic!("unexpected canonical 32-bit Vulkan push-constant scalar type `{other}`")
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies all 14 canonical Vulkan pipeline layouts and push-constant structs against Laminar KernelAbi and KernelLaunchMeta"
+    )]
+    fn vulkan_push_constant_structs_match_laminar_kernel_abi_and_launch_meta() {
+        use ScalarClass::{F32, Int32};
+
+        let programs = canonical_core_programs();
+        let by_name: HashMap<&str, _> = programs.iter().map(|p| (p.name.as_str(), p)).collect();
+        let emitted_structs = emit_canonical_rust_param_structs(&programs);
+
+        // Every single Vulkan pipeline compiled by `GenericVulkanPipelines` / `VulkanNvfp4Pipelines`:
+        // (canonical kernel name, Rust push-constant struct size, buffer bindings, ordered field types).
+        let specs: &[(&str, usize, u32, &[ScalarClass])] = &[
+            (
+                "laminar_rmsnorm_bf16",
+                size_of::<RmsNormPc>(),
+                3,
+                &[F32, Int32, Int32, Int32],
+            ),
+            ("laminar_swiglu_bf16", size_of::<ElemPc>(), 3, &[Int32]),
+            ("laminar_add_inplace_bf16", size_of::<ElemPc>(), 2, &[Int32]),
+            (
+                "laminar_gemm_bf16",
+                size_of::<GemmBf16Pc>(),
+                3,
+                &[Int32, Int32, Int32],
+            ),
+            (
+                "laminar_gemv_nvfp4_bf16",
+                size_of::<GemvNvfp4Pc>(),
+                4,
+                &[F32, Int32, Int32],
+            ),
+            (
+                "laminar_gemm_nvfp4_bf16",
+                size_of::<GemmNvfp4Pc>(),
+                4,
+                &[F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_gemm_nvfp4_prefill_bf16",
+                size_of::<GemmNvfp4Pc>(),
+                4,
+                &[F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_gemv_nvfp4_gate_up_swiglu_bf16",
+                size_of::<GemvGateUpPc>(),
+                6,
+                &[F32, F32, Int32, Int32],
+            ),
+            (
+                "laminar_gemm_nvfp4_gate_up_swiglu_bf16",
+                size_of::<GemmGateUpPc>(),
+                6,
+                &[F32, F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16",
+                size_of::<GemmGateUpPc>(),
+                6,
+                &[F32, F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_lm_head_nvfp4_f32",
+                size_of::<LmHeadNvfp4Pc>(),
+                4,
+                &[F32, F32, F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_argmax_f32",
+                size_of::<ArgmaxPc>(),
+                2,
+                &[Int32, Int32],
+            ),
+            (
+                "laminar_qk_norm_rope_kv_append_bf16",
+                size_of::<QkNormRopeKvBf16Pc>(),
+                5,
+                &[
+                    Int32, Int32, Int32, Int32, Int32, F32, F32, Int32, Int32, Int32,
+                ],
+            ),
+            (
+                "laminar_gqa_attn_bf16",
+                size_of::<GqaAttnBf16Pc>(),
+                5,
+                &[
+                    Int32, Int32, Int32, Int32, Int32, F32, Int32, Int32, Int32, Int32,
+                ],
+            ),
+        ];
+
+        for &(kernel_name, rust_bytes, expected_bindings, expected_fields) in specs {
+            let prog = by_name
+                .get(kernel_name)
+                .unwrap_or_else(|| panic!("missing `{kernel_name}` in canonical_core_programs()"));
+            let abi = prog
+                .kernel_abi()
+                .unwrap_or_else(|| panic!("`{kernel_name}` missing KernelAbi"));
+
+            assert_eq!(
+                rust_bytes,
+                abi.rust_param_struct_size_bytes(),
+                "Vulkan push-constant struct size drift for `{kernel_name}`"
+            );
+            let actual_fields: Vec<ScalarClass> = abi
+                .scalars()
+                .map(|s| classify_rust_scalar(s.rust_type()))
+                .collect();
+            assert_eq!(
+                actual_fields.as_slice(),
+                expected_fields,
+                "Vulkan push-constant field count/order/type drift for `{kernel_name}`"
+            );
+
+            let (vk_bindings, vk_push_bytes) = abi.vulkan_binding_and_push_counts();
+            assert_eq!(
+                vk_bindings, expected_bindings,
+                "Vulkan storage buffer binding count drift for `{kernel_name}`"
+            );
+            assert_eq!(
+                vk_push_bytes as usize, rust_bytes,
+                "Vulkan push-constant byte length drift for `{kernel_name}`"
+            );
+
+            let meta = KernelLaunchMeta::from_program(prog, TargetArch::VulkanCoopMat)
+                .unwrap_or_else(|e| {
+                    panic!("Vulkan KernelLaunchMeta failed for `{kernel_name}`: {e:#}")
+                });
+            assert_eq!(meta.symbol, "main");
+            assert_eq!(meta.backend, TargetArch::VulkanCoopMat);
+            assert_eq!(meta.num_bindings, expected_bindings);
+            assert_eq!(meta.push_constant_bytes as usize, rust_bytes);
+            assert_eq!(meta.abi, abi);
+
+            assert!(
+                emitted_structs.contains(&format!("for `{kernel_name}` ({expected_bindings} buffer binding(s), {rust_bytes} bytes)")),
+                "emit_canonical_rust_param_structs() header mismatch for `{kernel_name}`"
+            );
+        }
+    }
+
+    #[test]
+    fn vulkan_storage_offset_alignment_fast_path_checks() {
+        // Zero / unconstrained alignment accepts any offset.
+        assert!(is_storage_offset_aligned(0, 0));
+        assert!(is_storage_offset_aligned(13, 0));
+        assert!(is_storage_offset_aligned(13, 1));
+
+        // Standard Vulkan `minStorageBufferOffsetAlignment` (256B on MoltenVK/NVIDIA, 64B on Intel/AMD).
+        assert!(is_storage_offset_aligned(0, 256));
+        assert!(is_storage_offset_aligned(256, 256));
+        assert!(is_storage_offset_aligned(4096, 256)); // e.g. Muse Glimmer hidden=2048 BF16 row
+        assert!(is_storage_offset_aligned(8192, 256)); // e.g. Llama 3 / Qwen 3 hidden=4096 BF16 row
+        assert!(is_storage_offset_aligned(5120, 256)); // e.g. Gemma 3 hidden=2560 BF16 row
+        assert!(!is_storage_offset_aligned(128, 256));
+        assert!(!is_storage_offset_aligned(384, 256));
+        assert!(is_storage_offset_aligned(128, 64));
+        assert!(!is_storage_offset_aligned(96, 64));
+
+        // Multi-slot Global KV cache offsets (`global_base * n_kv * head_dim * 2`):
+        // n_kv=2, head_dim=128 -> 512B/token (aligned to 256B for every slot base).
+        for base in [1usize, 128, 1024, 4096] {
+            assert!(is_storage_offset_aligned(base * 2 * 128 * 2, 256));
+        }
+        // Unaligned synthetic tiny test model (e.g. hidden=64 -> 128B/row, odd n_toks=2):
+        // triggers safe flush+copy fallback when min_align=256.
+        assert!(!is_storage_offset_aligned(64 * 2, 256));
+        assert!(is_storage_offset_aligned(2 * 64 * 2, 256));
+    }
 
     #[test]
     fn vulkan_push_constant_structs_match_exact_glsl_abi_sizes() {

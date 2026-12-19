@@ -636,3 +636,273 @@ pub(crate) struct ArgmaxParams {
     pub(crate) n_rows: u32,
     pub(crate) vocab: u32,
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, mem::size_of};
+
+    use siphon_kernels::{
+        KernelLaunchMeta, TargetArch, canonical_core_programs, emit_canonical_rust_param_structs,
+    };
+
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ScalarClass {
+        F32,
+        Int32,
+    }
+
+    fn classify_rust_scalar(rty: &str) -> ScalarClass {
+        match rty {
+            "f32" => ScalarClass::F32,
+            "u32" | "i32" => ScalarClass::Int32,
+            other => panic!("unexpected canonical Metal constant param scalar type `{other}`"),
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies all 30 canonical Metal param structs (35 canonical kernels) against Laminar KernelAbi and KernelLaunchMeta"
+    )]
+    fn metal_canonical_param_structs_match_laminar_kernel_abi_and_launch_meta() {
+        use ScalarClass::{F32, Int32};
+
+        let programs = canonical_core_programs();
+        let by_name: HashMap<&str, _> = programs.iter().map(|p| (p.name.as_str(), p)).collect();
+        let emitted_structs = emit_canonical_rust_param_structs(&programs);
+
+        // Every single canonical `#[repr(C)]` param struct in `metal::canonical`:
+        // (canonical kernel name, Rust param struct size, ordered scalar field types).
+        let specs: &[(&str, usize, &[ScalarClass])] = &[
+            (
+                "laminar_embed_nvfp4_bf16",
+                size_of::<EmbedParams>(),
+                &[F32, F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_rmsnorm_bf16",
+                size_of::<RmsNormParams>(),
+                &[F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_post_norm_add_rmsnorm_bf16",
+                size_of::<PostNormAddRmsNormParams>(),
+                &[F32, F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_gemv_nvfp4_bf16",
+                size_of::<GemvNvfp4Params>(),
+                &[F32, Int32, Int32],
+            ),
+            (
+                "laminar_gemm_nvfp4_bf16",
+                size_of::<GemmNvfp4Params>(),
+                &[F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_gemm_nvfp4_prefill_bf16",
+                size_of::<GemmNvfp4Params>(),
+                &[F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_gemv_nvfp4_qkvg_bf16",
+                size_of::<GemvQkvgParams>(),
+                &[F32, F32, F32, F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_gemm_nvfp4_qkvg_bf16",
+                size_of::<GemmQkvgParams>(),
+                &[F32, F32, F32, F32, Int32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_gemm_nvfp4_prefill_qkvg_bf16",
+                size_of::<GemmQkvgParams>(),
+                &[F32, F32, F32, F32, Int32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_gemv_nvfp4_gate_up_swiglu_bf16",
+                size_of::<GemvGateUpParams>(),
+                &[F32, F32, Int32, Int32],
+            ),
+            (
+                "laminar_gemm_nvfp4_gate_up_swiglu_bf16",
+                size_of::<GemmGateUpParams>(),
+                &[F32, F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16",
+                size_of::<GemmGateUpParams>(),
+                &[F32, F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_gemm_bf16",
+                size_of::<GemmBf16Params>(),
+                &[Int32, Int32, Int32],
+            ),
+            (
+                "laminar_gemm_bf16_small_n",
+                size_of::<GemmBf16Params>(),
+                &[Int32, Int32, Int32],
+            ),
+            (
+                "laminar_lm_head_nvfp4_f32",
+                size_of::<LmHeadParams>(),
+                &[F32, F32, F32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_qk_norm_rope_kv_append_bf16",
+                size_of::<QkNormRopeKvBf16Params>(),
+                &[
+                    Int32, Int32, Int32, Int32, Int32, F32, F32, Int32, Int32, Int32,
+                ],
+            ),
+            (
+                "laminar_qk_norm_kv_append_nvfp4",
+                size_of::<QkNormKvNvfp4Params>(),
+                &[Int32, Int32, Int32, Int32, Int32, F32],
+            ),
+            (
+                "laminar_gqa_attn_bf16",
+                size_of::<GqaAttnBf16Params>(),
+                &[
+                    Int32, Int32, Int32, Int32, Int32, F32, Int32, Int32, Int32, Int32,
+                ],
+            ),
+            (
+                "laminar_gqa_attn_bf16_splitk",
+                size_of::<GqaAttnBf16SplitkParams>(),
+                &[
+                    Int32, Int32, Int32, Int32, Int32, F32, Int32, Int32, Int32, Int32,
+                ],
+            ),
+            (
+                "laminar_gqa_attn_nvfp4_splitk",
+                size_of::<GqaAttnNvfp4SplitkParams>(),
+                &[Int32, Int32, Int32, Int32, Int32, F32, Int32],
+            ),
+            (
+                "laminar_gqa_attn_splitk_reduce",
+                size_of::<GqaAttnSplitkReduceParams>(),
+                &[Int32, Int32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_qk_norm_rope_kv_append_bf16_batched",
+                size_of::<QkNormRopeKvBf16BatchedParams>(),
+                &[
+                    Int32, Int32, Int32, Int32, F32, F32, Int32, Int32, Int32, Int32,
+                ],
+            ),
+            (
+                "laminar_qk_norm_kv_append_nvfp4_batched",
+                size_of::<QkNormKvNvfp4BatchedParams>(),
+                &[Int32, Int32, Int32, Int32, F32],
+            ),
+            (
+                "laminar_gqa_attn_bf16_batched",
+                size_of::<GqaAttnBf16BatchedParams>(),
+                &[
+                    Int32, Int32, Int32, Int32, F32, Int32, Int32, Int32, Int32, Int32,
+                ],
+            ),
+            (
+                "laminar_gqa_attn_bf16_batched_splitk",
+                size_of::<GqaAttnBf16BatchedSplitkParams>(),
+                &[
+                    Int32, Int32, Int32, Int32, F32, Int32, Int32, Int32, Int32, Int32,
+                ],
+            ),
+            (
+                "laminar_gqa_attn_nvfp4_splitk_batched",
+                size_of::<GqaAttnNvfp4SplitkBatchedParams>(),
+                &[Int32, Int32, Int32, Int32, F32, Int32],
+            ),
+            ("laminar_swiglu_bf16", size_of::<ElemParams>(), &[Int32]),
+            (
+                "laminar_add_inplace_bf16",
+                size_of::<ElemParams>(),
+                &[Int32],
+            ),
+            (
+                "laminar_dflash_qk_norm_rope_kv_append",
+                size_of::<DflashQkNormRopeKvParams>(),
+                &[
+                    Int32, Int32, Int32, Int32, Int32, F32, F32, Int32, Int32, Int32,
+                ],
+            ),
+            (
+                "laminar_dflash_conv_apply",
+                size_of::<DflashConvParams>(),
+                &[Int32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_dflash_attn_bf16",
+                size_of::<DflashAttnParams>(),
+                &[Int32, Int32, Int32, Int32, Int32, F32, Int32, Int32],
+            ),
+            (
+                "laminar_dflash_topk_vocab",
+                size_of::<TopkVocabParams>(),
+                &[Int32, Int32, Int32],
+            ),
+            (
+                "laminar_dflash_selector_score",
+                size_of::<SelectorScoreParams>(),
+                &[Int32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_dflash_pack_taps",
+                size_of::<PackTapsParams>(),
+                &[Int32, Int32],
+            ),
+            (
+                "laminar_argmax_f32",
+                size_of::<ArgmaxParams>(),
+                &[Int32, Int32],
+            ),
+        ];
+
+        for &(kernel_name, rust_bytes, expected_fields) in specs {
+            let prog = by_name
+                .get(kernel_name)
+                .unwrap_or_else(|| panic!("missing `{kernel_name}` in canonical_core_programs()"));
+            let abi = prog
+                .kernel_abi()
+                .unwrap_or_else(|| panic!("`{kernel_name}` missing KernelAbi"));
+
+            assert_eq!(
+                rust_bytes,
+                abi.rust_param_struct_size_bytes(),
+                "Metal param struct size drift for `{kernel_name}`"
+            );
+            let actual_fields: Vec<ScalarClass> = abi
+                .scalars()
+                .map(|s| classify_rust_scalar(s.rust_type()))
+                .collect();
+            assert_eq!(
+                actual_fields.as_slice(),
+                expected_fields,
+                "Metal param struct field count/order/type drift for `{kernel_name}`"
+            );
+
+            let meta =
+                KernelLaunchMeta::from_program(prog, TargetArch::Metal).unwrap_or_else(|e| {
+                    panic!("Metal KernelLaunchMeta failed for `{kernel_name}`: {e:#}")
+                });
+            assert_eq!(meta.symbol, kernel_name);
+            assert_eq!(meta.backend, TargetArch::Metal);
+            assert_eq!(meta.num_bindings, abi.buffers().count() as u32);
+            assert_eq!(meta.push_constant_bytes as usize, rust_bytes);
+            assert_eq!(meta.abi, abi);
+
+            assert!(
+                emitted_structs.contains(&format!(
+                    "for `{kernel_name}` ({} buffer binding(s), {rust_bytes} bytes)",
+                    meta.num_bindings
+                )),
+                "emit_canonical_rust_param_structs() header mismatch for `{kernel_name}`"
+            );
+        }
+    }
+}
