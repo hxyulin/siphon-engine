@@ -103,6 +103,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ash"
+version = "0.38.0+1.3.281"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
+dependencies = [
+ "libloading 0.8.9",
+]
+
+[[package]]
 name = "async-compression"
 version = "0.4.54"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1121,7 +1130,7 @@ dependencies = [
 [[package]]
 name = "laminar-core"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=d38292452f2781a5b2134819450e221f342592bd#d38292452f2781a5b2134819450e221f342592bd"
+source = "git+https://github.com/hxyulin/laminar.git?rev=2c81fc59d526b7719c40e36fde2a538698a928df#2c81fc59d526b7719c40e36fde2a538698a928df"
 dependencies = [
  "anyhow",
  "serde",
@@ -1131,9 +1140,10 @@ dependencies = [
 [[package]]
 name = "laminar-runtime"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=d38292452f2781a5b2134819450e221f342592bd#d38292452f2781a5b2134819450e221f342592bd"
+source = "git+https://github.com/hxyulin/laminar.git?rev=2c81fc59d526b7719c40e36fde2a538698a928df#2c81fc59d526b7719c40e36fde2a538698a928df"
 dependencies = [
  "anyhow",
+ "ash",
  "laminar-core",
  "libloading 0.8.9",
  "serde",

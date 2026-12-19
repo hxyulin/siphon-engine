@@ -32,8 +32,9 @@ pub use emit::{
 pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitCache};
 pub use laminar_core::dsl::{
     CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
-    CanonicalMoeKind, CanonicalWeightPrecision, emit_canonical_decoder_cuda_source,
-    emit_canonical_decoder_metal_source, select_canonical_decoder_programs,
+    CanonicalMoeKind, CanonicalWeightPrecision, LoweredBackend, emit_canonical_decoder_cuda_source,
+    emit_canonical_decoder_metal_source, emit_canonical_decoder_vulkan_shaders,
+    select_canonical_decoder_programs, verify_lowered_source,
 };
 pub use nvrtc::{CudaJitCompiler, ENV_JIT_COMPILER, ENV_NVRTC_PATH, nvrtc_version};
 pub use profile::{
@@ -347,5 +348,28 @@ mod tests {
             assert!(!cuda_src.contains("dflash") && !cuda_src.contains("moe_router"));
             assert!(!metal_src.contains("dflash") && !metal_src.contains("moe_router"));
         }
+    }
+
+    #[test]
+    fn qwen4_cuda_bindings_emit_clean_types_without_swapped_int_u64() {
+        let tmp =
+            std::env::temp_dir().join(format!("siphon-qwen4-bindings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        let path = emit_qwen4_cuda_bindings(&tmp, &EngineTarget::cuda("sm_120a", true, false))
+            .expect("emit Qwen 4 CUDA Rust bindings");
+        let src = fs::read_to_string(&path).expect("read bindings");
+        assert!(
+            !src.contains("int: u64"),
+            "upstream laminar-core should not emit swapped `int: u64` params"
+        );
+        assert!(
+            !src.contains("args.u64(int)"),
+            "upstream laminar-core should not emit `args.u64(int)`"
+        );
+        assert!(src.contains("pub struct Qwen4LaminarKernels"));
+        assert!(src.contains("qwen4_gdn_recurrence_batch_fp8"));
+        assert!(src.contains("qwen4_gdn_recurrence_verify_record_fp8"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
