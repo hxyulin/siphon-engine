@@ -4,8 +4,7 @@ use std::{fs, time::Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use siphon::{
-    Checkpoint, Dflash2StepResult, Mistral5Config, MuseGlimmerConfig, MuseGlimmerKvMode,
-    Qwen4Config, SamplingParams, TekkenTokenizer,
+    Checkpoint, Mistral5Config, MuseGlimmerKvMode, Qwen4Config, TekkenTokenizer,
     models::qwen4::{
         Qwen4CapacityPlan, Qwen4PlanInputs, Qwen4PooledPlan, available_host_ram_bytes,
     },
@@ -30,107 +29,10 @@ use siphon_runtime::{
 use super::{
     Args,
     common::{
-        Mistral5BenchModel, MtpBenchStep, MuseGlimmerBenchModel, load_muse_glimmer_prompt,
-        parse_tokens_file, run_mistral5_eval_ppl, run_mistral5_one, run_muse_glimmer_bench,
+        load_muse_glimmer_prompt, parse_tokens_file, run_mistral5_eval_ppl, run_mistral5_one,
+        run_muse_glimmer_bench,
     },
 };
-
-impl Mistral5BenchModel for Mistral5CudaModel {
-    fn reset_state(&mut self) -> Result<()> {
-        self.reset()
-    }
-
-    fn has_mtp(&self) -> bool {
-        Self::has_mtp(self)
-    }
-
-    fn prefill_logits(&mut self, prompt: &[u32]) -> Result<&[f32]> {
-        self.prefill(prompt)
-    }
-
-    fn step_logits(&mut self, token: u32) -> Result<&[f32]> {
-        self.step(token)
-    }
-
-    fn prefill_mtp_tok(
-        &mut self,
-        prompt: &[u32],
-        temp: f32,
-        top_p: f32,
-        min_p: f32,
-        rng: &mut u64,
-    ) -> Result<u32> {
-        self.prefill_mtp(prompt, temp, top_p, min_p, rng)
-    }
-
-    fn step_mtp_bench(
-        &mut self,
-        token: u32,
-        k: usize,
-        temp: f32,
-        top_p: f32,
-        min_p: f32,
-        rng: &mut u64,
-    ) -> Result<MtpBenchStep> {
-        let r = self.step_mtp(token, k, temp, top_p, min_p, rng)?;
-        Ok(MtpBenchStep {
-            tokens: r.tokens,
-            drafted: r.drafted,
-            accepted: r.accepted,
-        })
-    }
-}
-
-impl MuseGlimmerBenchModel for MuseGlimmerCudaModel {
-    fn config(&self) -> &MuseGlimmerConfig {
-        Self::config(self)
-    }
-
-    fn device_name(&self) -> String {
-        Self::device_name(self)
-    }
-
-    fn kv_mode(&self) -> MuseGlimmerKvMode {
-        Self::kv_mode(self)
-    }
-
-    fn total_weight_bytes(&self) -> usize {
-        Self::total_weight_bytes(self)
-    }
-
-    fn has_dflash(&self) -> bool {
-        Self::has_dflash(self)
-    }
-
-    fn reset_slot0(&mut self) {
-        self.reset();
-    }
-
-    fn prefill_last(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.prefill(tokens)
-    }
-
-    fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        Self::prefill_all_logits(self, tokens)
-    }
-
-    fn step_last(&mut self, token: u32) -> Result<Vec<f32>> {
-        self.step(token)
-    }
-
-    fn step_greedy(&mut self, token: u32) -> Result<u32> {
-        Self::step_greedy(self, token)
-    }
-
-    fn step_dflash2(
-        &mut self,
-        anchor_tok: u32,
-        sampling: &SamplingParams,
-        rng: &mut u64,
-    ) -> Result<Dflash2StepResult> {
-        Self::step_dflash2(self, anchor_tok, sampling, rng)
-    }
-}
 
 #[expect(
     clippy::cast_precision_loss,

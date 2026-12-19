@@ -12,6 +12,7 @@ use siphon::{
     Mistral5MtpConfig, TensorEntry, mistral5::canonicalize_weight_name,
 };
 
+pub use crate::mistral5_types::Mistral5DensePrecision;
 pub(crate) use crate::mistral5_types::WideConnLogits;
 use crate::{
     absvq::{
@@ -28,20 +29,6 @@ use crate::{
         MixerWeights as GenericMixerWeights, MoeFfnWeights as GenericMoeFfnWeights,
     },
 };
-
-/// Dense linear projection storage precision for Mistral 5 CUDA execution.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Mistral5DensePrecision {
-    /// Native checkpoint BF16 dense projections and `lm_head`.
-    Bf16,
-    /// OCP MXFP8 (`e4m3fn` + block-32 `ue8m0` scales) for large dense projections & `lm_head`,
-    /// halving dense decode memory traffic (~5.43 GB/tok active vs 9.51 GB/tok in BF16).
-    #[default]
-    Mxfp8,
-    /// Per-row symmetric INT8 (`i8` + `f32` row scale, `8.0 bpw`, `KL ~ 0.0034` — 2.8x lower KL
-    /// than MXFP8 with zero per-block scale decode overhead).
-    Int8,
-}
 
 pub(crate) type WeightMatrix = GenericWeightMatrix<CudaSlice<u8>>;
 pub(crate) type GdpWeights = GenericGdpWeights<CudaSlice<u8>>;

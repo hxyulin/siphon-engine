@@ -26,9 +26,10 @@ use super::device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, Met
 /// Default prefill chunk size (trades tiny scratch memory for high GEMM utilization).
 pub const DEFAULT_PREFILL_CHUNK: usize = 64;
 
-pub use crate::mistral5_types::MtpStepResult;
+pub use crate::mistral5_engine::{Mistral5DensePrecision, Mistral5PrefixSnapshot, MtpStepResult};
 use crate::{
     linear_weights::WeightMatrix as GenericWeightMatrix,
+    mistral5_engine::{CapturedPrefixState, Mistral5Backend, Mistral5Engine},
     mistral5_types::{
         AbsVqCodebooks as GenericAbsVqCodebooks, BlockWeights as GenericBlockWeights,
         DenseFfnWeights as GenericDenseFfnWeights, DsaIndexerWeights as GenericDsaIndexerWeights,
@@ -58,20 +59,6 @@ fn upload_absvq_codebooks(dev: &MetalDevice) -> Result<AbsVqCodebooks> {
         k8d_16: dev.buffer_from_bytes(ABSVQ_8D16_CB)?,
         k8d_4096: dev.buffer_from_bytes(ABSVQ_4096_CB)?,
     })
-}
-
-/// Dense linear projection precision for Mistral 5 on Apple Silicon Metal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Mistral5DensePrecision {
-    /// Exact checkpoint BF16 for all dense linear projections (~57.9 GiB total).
-    #[default]
-    Bf16,
-    /// OCP MXFP8 (FP8 E4M3FN + UE8M0 per-32 scales) for large dense linear projections
-    /// and LM head (~53 GiB total, ~1.8x lower decode memory traffic).
-    Mxfp8,
-    /// Per-row symmetric INT8 (`i8` + `f32` row scale, `8.0 bpw`, `KL ~ 0.0034` — 2.8x lower KL
-    /// than MXFP8 with zero per-block scale decode overhead).
-    Int8,
 }
 
 #[repr(C)]
@@ -1963,24 +1950,6 @@ struct Mistral5MtpState {
     draft_logits: MetalBuffer,
 }
 
-/// Saved GDP recurrent/conv state and final target hidden vector at a verified prompt prefix,
-/// enabling bit-exact multi-turn KV+GDP prefix reuse without re-prefilling prior turns.
-#[derive(Debug, Clone)]
-pub struct Mistral5PrefixSnapshot {
-    tokens: Vec<u32>,
-    gdp: Vec<Option<(Vec<u8>, Vec<u8>)>>,
-    last_target_h: Option<Vec<u8>>,
-    mtp_valid: bool,
-}
-
-impl Mistral5PrefixSnapshot {
-    /// Exact token prefix represented by this snapshot.
-    #[must_use]
-    pub fn tokens(&self) -> &[u32] {
-        &self.tokens
-    }
-}
-
 struct ScratchBuffers {
     token_ids: MetalBuffer,
     streams: MetalBuffer,
@@ -2009,9 +1978,11 @@ struct ScratchBuffers {
     logits: MetalBuffer,
 }
 
-/// Stateful Apple Silicon Metal inference engine for Mistral 5 (`NemoChonk`).
-pub struct Mistral5MetalModel {
+/// Low-level Apple Silicon Metal GPU backend for Mistral 5 (`NemoChonk`), driven by the
+/// shared [`Mistral5Engine`] host orchestrator.
+pub struct MetalMistral5Backend {
     dev: MetalDevice,
+    device_name: String,
     pipelines: Mistral5Pipelines,
     config: Mistral5Config,
     weights: Mistral5MetalWeights,
@@ -2023,9 +1994,11 @@ pub struct Mistral5MetalModel {
     max_chunk: usize,
     max_verify: usize,
     kv_precision: Mistral5KvPrecision,
-    pos: usize,
     lat_calib: Option<LatentCovCollector>,
 }
+
+/// Stateful Apple Silicon Metal inference engine for Mistral 5 (`NemoChonk`).
+pub type Mistral5MetalModel = Mistral5Engine<MetalMistral5Backend>;
 
 impl Mistral5MetalModel {
     /// Loads a Mistral 5 checkpoint directory onto the system default Apple Silicon Metal GPU.
@@ -2229,10 +2202,12 @@ impl Mistral5MetalModel {
         let lat_calib =
             LatentCovCollector::from_env(weights.blocks.len(), &moe_block_indices, moe_latent);
 
-        Ok(Self {
+        let device_name = dev.name();
+        let backend = MetalMistral5Backend {
             dev,
+            device_name,
             pipelines,
-            config,
+            config: config.clone(),
             weights,
             gdp_states,
             dsa_states,
@@ -2242,68 +2217,48 @@ impl Mistral5MetalModel {
             max_chunk,
             max_verify,
             kv_precision,
-            pos: 0,
             lat_calib,
-        })
+        };
+        Ok(Mistral5Engine::from_backend(
+            backend, config, capacity, max_chunk, max_verify,
+        ))
+    }
+}
+
+impl Mistral5Backend for MetalMistral5Backend {
+    fn backend_name(&self) -> &'static str {
+        "mistral5-metal"
     }
 
-    /// Reference to the loaded Mistral 5 config.
-    #[must_use]
-    pub const fn config(&self) -> &Mistral5Config {
-        &self.config
+    fn device_name(&self) -> &str {
+        &self.device_name
     }
 
-    /// Marketing name of the Apple Silicon Metal GPU.
-    #[must_use]
-    pub fn device_name(&self) -> String {
-        self.dev.name()
-    }
-
-    /// Total resident weight bytes in Metal memory.
-    #[must_use]
-    pub const fn weight_bytes(&self) -> usize {
+    fn weight_bytes(&self) -> usize {
         self.weights.total_bytes()
     }
 
-    /// Active dense linear precision (`Bf16` or `Mxfp8`).
-    #[must_use]
-    pub const fn dense_precision(&self) -> Mistral5DensePrecision {
+    fn dense_precision(&self) -> Mistral5DensePrecision {
         self.weights.precision
     }
 
-    /// Configured DSA KV cache precision (`Bf16` or `Nvfp4`).
-    #[must_use]
-    pub const fn kv_precision(&self) -> Mistral5KvPrecision {
+    fn kv_precision(&self) -> Mistral5KvPrecision {
         self.kv_precision
     }
 
-    /// Configured routed MoE expert storage precision (`Mxfp4`, `AbsVq256`, or `AbsVq4096`).
-    #[must_use]
-    pub const fn moe_precision(&self) -> Mistral5MoePrecision {
+    fn moe_precision(&self) -> Mistral5MoePrecision {
         self.weights.moe_precision
     }
 
-    /// Current sequence position (number of tokens ingested).
-    #[must_use]
-    pub const fn position(&self) -> usize {
-        self.pos
+    fn has_mtp(&self) -> bool {
+        self.weights.mtp.is_some() && self.mtp_state.is_some()
     }
 
-    /// Whether the bundled sequential MTP speculative drafter was loaded from the checkpoint.
-    #[must_use]
-    pub const fn has_mtp(&self) -> bool {
-        self.weights.mtp.is_some()
-    }
-
-    /// Maximum speculative draft depth supported by the loaded MTP head (`0` if unavailable).
-    #[must_use]
-    pub fn mtp_depth(&self) -> usize {
+    fn mtp_depth(&self) -> usize {
         self.weights.mtp.as_ref().map_or(0, |m| m.depth)
     }
 
-    /// Resets sequence position and zeroes all GDP recurrent/conv states and MTP state.
-    pub fn reset(&mut self) {
-        self.pos = 0;
+    fn reset_gpu_state(&mut self) -> Result<()> {
         for st in self.gdp_states.iter_mut().flatten() {
             st.conv_state.zero();
             st.ssm_state.zero();
@@ -2313,16 +2268,26 @@ impl Mistral5MetalModel {
             mtp_st.ready = false;
             mtp_st.ready_h_offset = 0;
         }
+        Ok(())
     }
 
-    /// Captures a bit-exact GDP + MTP boundary snapshot at the current sequence position (`self.pos`).
-    ///
-    /// Returns `None` if `self.pos == 0` or `tokens.len() != self.pos`.
-    #[must_use]
-    pub fn capture_prefix_snapshot(&self, tokens: Vec<u32>) -> Option<Mistral5PrefixSnapshot> {
-        if self.pos == 0 || tokens.len() != self.pos {
-            return None;
+    fn set_mtp_ready(&mut self, ready: bool) {
+        if let Some(mtp_st) = self.mtp_state.as_mut() {
+            mtp_st.ready = ready;
         }
+    }
+
+    fn set_mtp_pos(&mut self, pos: usize) {
+        if let Some(mtp_st) = self.mtp_state.as_mut() {
+            mtp_st.pos = pos;
+        }
+    }
+
+    fn mtp_is_ready(&self) -> bool {
+        self.mtp_state.as_ref().is_some_and(|s| s.ready)
+    }
+
+    fn capture_prefix_state(&self, pos: usize) -> Result<CapturedPrefixState> {
         let gdp = self
             .gdp_states
             .iter()
@@ -2337,7 +2302,7 @@ impl Mistral5MetalModel {
             .collect();
         let (last_target_h, mtp_valid) = if let Some(mtp_st) = self.mtp_state.as_ref()
             && mtp_st.ready
-            && mtp_st.pos == self.pos
+            && mtp_st.pos == pos
         {
             let h_bytes = self.config.dim * 2;
             let start = mtp_st.ready_h_offset;
@@ -2351,364 +2316,94 @@ impl Mistral5MetalModel {
         } else {
             (None, false)
         };
-        Some(Mistral5PrefixSnapshot {
-            tokens,
+        Ok(CapturedPrefixState {
             gdp,
             last_target_h,
             mtp_valid,
         })
     }
 
-    fn restore_gdp_snapshot(&mut self, snap: &Mistral5PrefixSnapshot) -> Result<()> {
+    fn restore_gdp_state(&mut self, gdp: &[Option<(Vec<u8>, Vec<u8>)>]) -> Result<()> {
         ensure!(
-            snap.gdp.len() == self.gdp_states.len(),
+            gdp.len() == self.gdp_states.len(),
             "prefix snapshot GDP layer count mismatch"
         );
-        for (dst_opt, src_opt) in self.gdp_states.iter_mut().zip(&snap.gdp) {
+        for (dst_opt, src_opt) in self.gdp_states.iter_mut().zip(gdp) {
             if let (Some(dst), Some((conv, ssm))) = (dst_opt.as_mut(), src_opt.as_ref()) {
                 dst.conv_state.as_bytes_mut().copy_from_slice(conv);
                 dst.ssm_state.as_bytes_mut().copy_from_slice(ssm);
             }
         }
-        self.pos = snap.tokens.len();
         Ok(())
     }
 
-    /// Restores `snap` (reusing live append-only DSA KV slots `0..snap.tokens().len()`) and
-    /// prefills only the non-empty `suffix` tokens for plain (non-MTP) decoding.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `suffix` is empty, exceeds capacity, or GPU execution fails.
-    pub fn restore_prefix_and_prefill(
-        &mut self,
-        snap: &Mistral5PrefixSnapshot,
-        suffix: &[u32],
-    ) -> Result<&[f32]> {
-        ensure!(!suffix.is_empty(), "suffix must not be empty");
-        self.restore_gdp_snapshot(snap)?;
-        self.prefill(suffix)
-    }
-
-    /// Restores `snap` (reusing live append-only main and MTP DSA KV slots) and prefills only
-    /// the non-empty `suffix` tokens for lossless MTP speculative decoding.
-    ///
-    /// Returns `Ok(None)` if `snap` does not carry a valid MTP boundary state (caller should
-    /// fall back to `reset()` + `prefill_mtp(full_prompt)`).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `suffix` is empty, exceeds capacity, or GPU execution fails.
-    pub fn restore_prefix_and_prefill_mtp(
-        &mut self,
-        snap: &Mistral5PrefixSnapshot,
-        suffix: &[u32],
-        temp: f32,
-        top_p: f32,
-        min_p: f32,
-        rng: &mut u64,
-    ) -> Result<Option<u32>> {
-        ensure!(!suffix.is_empty(), "suffix must not be empty");
-        if self.weights.mtp.is_none() || self.mtp_state.is_none() {
-            let logits = self.restore_prefix_and_prefill(snap, suffix)?;
-            return Ok(Some(sample_logits(logits, temp, top_p, min_p, rng)));
-        }
-        let Some(ref h_bytes) = snap.last_target_h else {
-            return Ok(None);
-        };
-        if !snap.mtp_valid || snap.tokens.is_empty() {
-            return Ok(None);
-        }
-        ensure!(
-            snap.tokens.len() + suffix.len() <= self.capacity,
-            "prompt length {} exceeds capacity {}",
-            snap.tokens.len() + suffix.len(),
-            self.capacity
-        );
-        self.restore_gdp_snapshot(snap)?;
-        if let Some(mtp_st) = self.mtp_state.as_mut() {
-            mtp_st.pos = self.pos - 1;
-            mtp_st.ready = false;
-        }
+    fn restore_target_h_row0(&mut self, h_bytes: &[u8]) -> Result<()> {
         self.scratch.target_h.as_bytes_mut()[..h_bytes.len()].copy_from_slice(h_bytes);
-        self.run_mtp_from_target_h(&[suffix[0]], false, None)?;
-        let first_tok = self.prefill_mtp(suffix, temp, top_p, min_p, rng)?;
-        Ok(Some(first_tok))
+        Ok(())
     }
 
-    /// Prefills a prompt token sequence and returns the final token's F32 logits (`[vocab_size]`).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `prompt` is empty, exceeds KV capacity, or GPU execution fails.
-    pub fn prefill(&mut self, prompt: &[u32]) -> Result<&[f32]> {
-        ensure!(!prompt.is_empty(), "prompt must not be empty");
-        ensure!(
-            self.pos + prompt.len() <= self.capacity,
-            "prompt length {} + pos {} exceeds capacity {}",
-            prompt.len(),
-            self.pos,
-            self.capacity
-        );
-        if let Some(mtp_st) = self.mtp_state.as_mut() {
-            mtp_st.ready = false;
-        }
-        let chunks: Vec<&[u32]> = prompt.chunks(self.max_chunk).collect();
-        for (i, chunk) in chunks.iter().enumerate() {
-            let mode = if i + 1 == chunks.len() {
-                LogitsMode::LastOnly
-            } else {
-                LogitsMode::None
-            };
-            self.forward_chunk(chunk, mode, false)?;
-        }
-        Ok(&self.scratch.logits.as_f32()[..self.config.vocab_size])
-    }
-
-    /// Runs a single decode step for `token_id` in one batched Metal command buffer and returns
-    /// the F32 logits (`[vocab_size]`).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if KV capacity is exceeded or GPU execution fails.
-    pub fn step(&mut self, token_id: u32) -> Result<&[f32]> {
-        ensure!(
-            self.pos < self.capacity,
-            "decode position {} reached KV capacity {}",
-            self.pos,
-            self.capacity
-        );
-        self.forward_chunk(&[token_id], LogitsMode::LastOnly, false)?;
-        Ok(&self.scratch.logits.as_f32()[..self.config.vocab_size])
-    }
-
-    /// Prefills both the main model and the bundled MTP drafter, sampling and returning the
-    /// first generated token while priming the MTP head with the first speculative draft.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `prompt` is empty, exceeds KV capacity, or GPU execution fails.
-    pub fn prefill_mtp(
+    fn forward_chunk(
         &mut self,
-        prompt: &[u32],
-        temp: f32,
-        top_p: f32,
-        min_p: f32,
-        rng: &mut u64,
-    ) -> Result<u32> {
-        ensure!(!prompt.is_empty(), "prompt must not be empty");
-        ensure!(
-            self.pos + prompt.len() <= self.capacity,
-            "prompt length {} + pos {} exceeds capacity {}",
-            prompt.len(),
-            self.pos,
-            self.capacity
-        );
-        if self.weights.mtp.is_none() || self.mtp_state.is_none() {
-            let logits = self.prefill(prompt)?;
-            return Ok(sample_logits(logits, temp, top_p, min_p, rng));
-        }
-
-        let base_mtp_pos = self.pos;
-        if let Some(mtp_st) = self.mtp_state.as_mut() {
-            mtp_st.pos = base_mtp_pos;
-            mtp_st.ready = false;
-        }
-
-        let mut offset = 0usize;
-        let mut first_tok = 0u32;
-        while offset < prompt.len() {
-            let end = (offset + self.max_chunk).min(prompt.len());
-            let chunk = &prompt[offset..end];
-            let is_last = end == prompt.len();
-            let mode = if is_last {
-                LogitsMode::TargetHiddenAndLast
-            } else {
-                LogitsMode::TargetHiddenOnly
-            };
-            self.forward_chunk(chunk, mode, false)?;
-
-            if is_last {
-                let logits = &self.scratch.logits.as_f32()[..self.config.vocab_size];
-                first_tok = sample_logits(logits, temp, top_p, min_p, rng);
-                let mut mtp_toks = Vec::with_capacity(chunk.len());
-                if offset + 1 < prompt.len() {
-                    mtp_toks.extend_from_slice(&prompt[offset + 1..prompt.len()]);
-                }
-                mtp_toks.push(first_tok);
-                self.run_mtp_from_target_h(&mtp_toks, true, None)?;
-            } else {
-                // Next tokens for every position in this non-final chunk are already in `prompt`.
-                let mtp_toks = &prompt[(offset + 1)..=end];
-                self.run_mtp_from_target_h(mtp_toks, false, None)?;
-            }
-            offset = end;
-        }
-
-        if let Some(mtp_st) = self.mtp_state.as_mut() {
-            mtp_st.ready = true;
-        }
-        Ok(first_tok)
+        start_pos: usize,
+        tokens: &[u32],
+        logits_mode: LogitsMode,
+        save_gdp_snapshots: bool,
+    ) -> Result<()> {
+        Self::forward_chunk(self, start_pos, tokens, logits_mode, save_gdp_snapshots)
     }
 
-    /// Executes one lossless speculative MTP decode round (`1..=draft_steps + 1` tokens).
-    ///
-    /// When `temp <= 0.0`, verification is exact greedy argmax equality (bit-identical to plain
-    /// decode). When `temp > 0.0`, verification uses exact rejection + residual sampling
-    /// (provably lossless with respect to the target distribution).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if KV capacity is exceeded or GPU execution fails.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "sequential draft, single-pass batched verify, lossless rejection, and GPU rollback"
-    )]
-    pub fn step_mtp(
+    fn sync_logits(&mut self, _num_rows: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn logits_rows(&self, num_rows: usize) -> &[f32] {
+        &self.scratch.logits.as_f32()[..num_rows * self.config.vocab_size]
+    }
+
+    fn run_mtp_from_target_h(
         &mut self,
-        last_tok: u32,
-        draft_steps: usize,
-        temp: f32,
-        top_p: f32,
-        min_p: f32,
-        rng: &mut u64,
-    ) -> Result<MtpStepResult> {
-        ensure!(
-            self.pos < self.capacity,
-            "decode position {} reached KV capacity {}",
-            self.pos,
-            self.capacity
-        );
+        next_tokens: &[u32],
+        compute_last_logits: bool,
+        rollback_slot: Option<usize>,
+    ) -> Result<()> {
+        Self::run_mtp_from_target_h(self, next_tokens, compute_last_logits, rollback_slot)
+    }
 
-        let mtp_depth = self.mtp_depth();
-        let mtp_ready = self.mtp_state.as_ref().is_some_and(|s| s.ready);
-        let max_k = draft_steps
-            .min(mtp_depth)
-            .min(self.max_verify.saturating_sub(1))
-            .min(self.capacity.saturating_sub(self.pos + 1));
-
-        if !mtp_ready || max_k == 0 {
-            let logits = self.step(last_tok)?;
-            let next = sample_logits(logits, temp, top_p, min_p, rng);
-            return Ok(MtpStepResult {
-                tokens: vec![next],
-                drafted: 0,
-                accepted: 0,
-            });
-        }
-
-        let vocab = self.config.vocab_size;
+    fn stage_mtp_draft_hidden(&mut self, step: usize) -> Result<()> {
         let dim_bytes = self.config.dim * 2;
-        let base_pos = self.pos;
-
-        // 1. Sequential drafting: d_1 comes from primed `draft_logits[0]`; run k-1 1-token MTP
-        //    steps for d_2..d_k.
-        let mut drafts = Vec::with_capacity(max_k);
-        {
-            let mtp_st = self.mtp_state.as_ref().expect("checked ready");
-            let d1_logits = &mtp_st.draft_logits.as_f32()[..vocab];
-            drafts.push(sample_logits(d1_logits, temp, top_p, min_p, rng));
-        }
-
-        for step in 1..max_k {
-            // Stage previous MTP hidden state into `h_in_buf[0..dim_bytes]`.
-            {
-                let mtp_st = self.mtp_state.as_mut().expect("checked ready");
-                let src_off = if step == 1 { mtp_st.ready_h_offset } else { 0 };
-                let src_bytes = mtp_st.h_out_buf.as_bytes()[src_off..src_off + dim_bytes].to_vec();
-                mtp_st.h_in_buf.as_bytes_mut()[..dim_bytes].copy_from_slice(&src_bytes);
-            }
-            let prev_draft = drafts[step - 1];
-            self.run_mtp_single_draft(prev_draft, base_pos + step - 1, step)?;
-            let mtp_st = self.mtp_state.as_ref().expect("checked ready");
-            let logits_slice = &mtp_st.draft_logits.as_f32()[step * vocab..(step + 1) * vocab];
-            drafts.push(sample_logits(logits_slice, temp, top_p, min_p, rng));
-        }
-
-        // 2. Single-command-buffer batched main-model verify of [last_tok, d_1, ..., d_k]
-        //    saving GDP snapshots at every slot 0..=k and computing all (k+1) target logits.
-        let mut verify_toks = Vec::with_capacity(1 + max_k);
-        verify_toks.push(last_tok);
-        verify_toks.extend_from_slice(&drafts);
-        self.forward_chunk(&verify_toks, LogitsMode::TargetHiddenAndAll, true)?;
-
-        // 3. Lossless verification (exact greedy or exact rejection + residual sampling).
-        let mut accepted_toks = Vec::with_capacity(1 + max_k);
-        let mut accepted_drafts = 0usize;
-        {
-            let target_all = self.scratch.logits.as_f32();
-            let draft_all = self
-                .mtp_state
-                .as_ref()
-                .expect("checked ready")
-                .draft_logits
-                .as_f32();
-
-            if temp <= 0.0 {
-                let mut rejected = false;
-                for (i, &d_tok) in drafts.iter().enumerate() {
-                    let t_logits = &target_all[i * vocab..(i + 1) * vocab];
-                    let t_best = argmax_f32(t_logits);
-                    if d_tok == t_best {
-                        accepted_toks.push(d_tok);
-                        accepted_drafts += 1;
-                    } else {
-                        accepted_toks.push(t_best);
-                        rejected = true;
-                        break;
-                    }
-                }
-                if !rejected {
-                    let bonus_logits = &target_all[max_k * vocab..(max_k + 1) * vocab];
-                    accepted_toks.push(argmax_f32(bonus_logits));
-                }
-            } else {
-                let mut rejected = false;
-                for (i, &d_tok) in drafts.iter().enumerate() {
-                    let t_logits = &target_all[i * vocab..(i + 1) * vocab];
-                    let d_logits = &draft_all[i * vocab..(i + 1) * vocab];
-                    match verify_stochastic_draft(
-                        d_tok, t_logits, d_logits, temp, top_p, min_p, rng,
-                    ) {
-                        None => {
-                            accepted_toks.push(d_tok);
-                            accepted_drafts += 1;
-                        }
-                        Some(resampled) => {
-                            accepted_toks.push(resampled);
-                            rejected = true;
-                            break;
-                        }
-                    }
-                }
-                if !rejected {
-                    let bonus_logits = &target_all[max_k * vocab..(max_k + 1) * vocab];
-                    accepted_toks.push(sample_logits(bonus_logits, temp, top_p, min_p, rng));
-                }
-            }
-        }
-
-        // 4. Roll back main position & GDP states (if any draft rejected) + run verified MTP
-        //    catchup on `accepted_toks[0..accepted_drafts+1]` paired with `target_h[0..a+1]`
-        //    in ONE combined command buffer!
-        self.pos = base_pos + accepted_drafts + 1;
-        let rollback_slot = if accepted_drafts < max_k {
-            Some(accepted_drafts)
-        } else {
-            None
-        };
-        if let Some(mtp_st) = self.mtp_state.as_mut() {
-            mtp_st.pos = base_pos;
-        }
-        self.run_mtp_from_target_h(&accepted_toks, true, rollback_slot)?;
-
-        Ok(MtpStepResult {
-            tokens: accepted_toks,
-            drafted: max_k,
-            accepted: accepted_drafts,
-        })
+        let mtp_st = self.mtp_state.as_mut().context("MTP state missing")?;
+        let src_off = if step == 1 { mtp_st.ready_h_offset } else { 0 };
+        let src_bytes = mtp_st.h_out_buf.as_bytes()[src_off..src_off + dim_bytes].to_vec();
+        mtp_st.h_in_buf.as_bytes_mut()[..dim_bytes].copy_from_slice(&src_bytes);
+        Ok(())
     }
 
+    fn run_mtp_single_draft(
+        &mut self,
+        token_id: u32,
+        mtp_pos: usize,
+        draft_slot: usize,
+    ) -> Result<()> {
+        Self::run_mtp_single_draft(self, token_id, mtp_pos, draft_slot)
+    }
+
+    fn sync_draft_logits_slot(&mut self, _slot: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn draft_logits_slot(&self, slot: usize) -> Result<&[f32]> {
+        let vocab = self.config.vocab_size;
+        let mtp_st = self.mtp_state.as_ref().context("MTP state missing")?;
+        Ok(&mtp_st.draft_logits.as_f32()[slot * vocab..(slot + 1) * vocab])
+    }
+
+    fn draft_logits_rows(&self, num_slots: usize) -> Result<&[f32]> {
+        let mtp_st = self.mtp_state.as_ref().context("MTP state missing")?;
+        Ok(&mtp_st.draft_logits.as_f32()[..num_slots * self.config.vocab_size])
+    }
+}
+
+impl MetalMistral5Backend {
     #[expect(
         clippy::too_many_lines,
         reason = "complete 40-block forward pass encoded into a single command buffer"
@@ -2716,6 +2411,7 @@ impl Mistral5MetalModel {
     #[expect(clippy::cast_possible_truncation, reason = "dimensions fit in u32")]
     fn forward_chunk(
         &mut self,
+        start_pos: usize,
         tokens: &[u32],
         logits_mode: LogitsMode,
         save_gdp_snapshots: bool,
@@ -2734,7 +2430,6 @@ impl Mistral5MetalModel {
             }
         }
 
-        let start_pos = self.pos;
         let dim = self.config.dim as u32;
         let num_streams = self.config.num_residual_streams() as u32;
         let eps = self.config.norm_eps;
@@ -3690,7 +3385,6 @@ impl Mistral5MetalModel {
         }
 
         cmd.commit_and_wait()?;
-        self.pos += t_len;
         Ok(())
     }
 
@@ -4905,7 +4599,6 @@ fn dispatch_linear_bf16_f32(
 }
 
 pub use crate::host_sampling::sample_logits_sparse as sample_logits;
-use crate::host_sampling::{argmax_f32, verify_stochastic_draft};
 
 #[cfg(test)]
 #[expect(

@@ -6,15 +6,15 @@
 //! free VRAM allows for ~1.5 TB/s sub-millisecond capture/restore, or `PrefixSlab::PinnedHost`
 //! when VRAM is tight for full-rate PCIe async DMA with zero pageable-memory bounce stalls).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr as _};
-use siphon::{
-    StateRecoverability,
-    prefix_hash::{PrefixHashes, longest_recoverable_prefix, prefix_hash},
-};
+use siphon::StateRecoverability;
 
-use crate::gpu::HostMapped;
+use crate::{
+    gpu::HostMapped,
+    kv_pool::{PrefixSnapshot, PrefixSnapshotLru},
+};
 
 /// Byte span of one state buffer inside a [`PrefixSlab`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +54,6 @@ impl PrefixSlab {
 #[derive(Debug)]
 pub(super) struct Qwen4PrefixSnapshot {
     pub(super) key: Vec<u32>,
-    pub(super) key_hash: u64,
     pub(super) raw_tokens: Vec<u32>,
     pub(super) pos: usize,
     pub(super) rope_delta: i32,
@@ -64,7 +63,20 @@ pub(super) struct Qwen4PrefixSnapshot {
     pub(super) regions: Vec<SlabRegion>,
     pub(super) slab: PrefixSlab,
     pub(super) byte_size: usize,
-    pub(super) last_used: Instant,
+}
+
+impl PrefixSnapshot for Qwen4PrefixSnapshot {
+    fn key(&self) -> &[u32] {
+        &self.key
+    }
+
+    fn byte_size(&self) -> usize {
+        self.byte_size
+    }
+
+    fn is_valid(&self) -> bool {
+        !self.key.is_empty() && self.key.len() == self.pos
+    }
 }
 
 impl Qwen4PrefixSnapshot {
@@ -85,10 +97,8 @@ impl Qwen4PrefixSnapshot {
         slab_bytes: usize,
     ) -> Self {
         let bytes = slab_bytes + (key.len() + raw_tokens.len()) * std::mem::size_of::<u32>();
-        let key_hash = prefix_hash(&key);
         Self {
             key,
-            key_hash,
             raw_tokens,
             pos,
             rope_delta,
@@ -98,19 +108,15 @@ impl Qwen4PrefixSnapshot {
             regions,
             slab,
             byte_size: bytes,
-            last_used: Instant::now(),
         }
     }
 }
 
-/// Bounded LRU cache of Qwen 4 prompt prefix snapshots (GPU-resident fast path + pinned host).
+/// Bounded LRU cache of Qwen 4 prompt prefix snapshots (GPU-resident fast path + pinned host),
+/// backed by the shared [`PrefixSnapshotLru`].
 #[derive(Debug)]
 pub(super) struct Qwen4PrefixCache {
-    max_entries: usize,
-    max_bytes: usize,
-    ttl: Duration,
-    used_bytes: usize,
-    entries: Vec<Qwen4PrefixSnapshot>,
+    lru: PrefixSnapshotLru<Qwen4PrefixSnapshot>,
 }
 
 impl Qwen4PrefixCache {
@@ -121,118 +127,35 @@ impl Qwen4PrefixCache {
 
     pub(super) fn new(max_entries: usize, max_bytes: usize, ttl: Duration) -> Self {
         Self {
-            max_entries,
-            max_bytes,
-            ttl,
-            used_bytes: 0,
-            entries: Vec::new(),
+            lru: PrefixSnapshotLru::new(max_entries, max_bytes, ttl, Self::RECOVERABILITY),
         }
     }
 
     pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        self.used_bytes = 0;
+        self.lru.clear();
     }
 
     /// Drops all GPU-backed (`PrefixSlab::Device`) entries to reclaim VRAM before allocating a
     /// new large snapshot. Returns the number of bytes reclaimed.
     pub(super) fn evict_device_entries(&mut self) -> usize {
-        let mut freed = 0usize;
-        self.entries.retain(|e| {
-            if e.slab.is_device() {
-                freed += e.byte_size;
-                false
-            } else {
-                true
-            }
-        });
-        self.used_bytes = self.used_bytes.saturating_sub(freed);
-        freed
-    }
-
-    /// Returns `true` if `byte_size` fits inside the cache's total budget.
-    pub(super) const fn can_fit(&self, byte_size: usize) -> bool {
-        self.max_entries > 0 && byte_size > 0 && byte_size <= self.max_bytes
-    }
-
-    fn evict_expired(&mut self, now: Instant) {
-        if self.ttl.is_zero() {
-            return;
-        }
-        let ttl = self.ttl;
-        let mut freed = 0usize;
-        self.entries.retain(|e| {
-            if now.saturating_duration_since(e.last_used) > ttl {
-                freed += e.byte_size;
-                false
-            } else {
-                true
-            }
-        });
-        self.used_bytes = self.used_bytes.saturating_sub(freed);
+        self.lru.retain(|e| !e.slab.is_device())
     }
 
     /// Returns the index of the longest unexpired cached prefix matching `key[..len]` with
     /// `0 < len <= max_prefix_len`, governed by [`Self::RECOVERABILITY`] and touching its LRU
     /// timestamp.
     pub(super) fn find_longest(&mut self, key: &[u32], max_prefix_len: usize) -> Option<usize> {
-        if self.max_entries == 0 || max_prefix_len == 0 || key.is_empty() {
-            return None;
-        }
-        let now = Instant::now();
-        self.evict_expired(now);
-        // `longest_recoverable_prefix` enforces `recovered < prompt.len()`, so slice `key` to
-        // `min(key.len(), max_prefix_len + 1)` when `max_prefix_len < key.len()`.
-        let probe_len = key.len().min(max_prefix_len.saturating_add(1));
-        let probe = &key[..probe_len];
-        let chunk = 256;
-        let hashes = PrefixHashes::new(probe, chunk, probe.len() / chunk);
-        let plan = longest_recoverable_prefix(
-            probe,
-            &hashes,
-            &self.entries,
-            Self::RECOVERABILITY,
-            1,
-            |e| if e.key.len() == e.pos { &e.key } else { &[] },
-            |e| e.key_hash,
-        )?;
-        let best_idx = plan.entry_index;
-        self.entries[best_idx].last_used = now;
-        Some(best_idx)
+        self.lru.find_longest(key, max_prefix_len)
     }
 
     pub(super) fn get(&self, idx: usize) -> &Qwen4PrefixSnapshot {
-        &self.entries[idx]
+        self.lru.get(idx)
     }
 
     /// Inserts a snapshot, replacing any duplicate key and evicting least-recently-used entries
     /// to respect both `max_entries` and `max_bytes`.
     pub(super) fn insert(&mut self, snap: Qwen4PrefixSnapshot) {
-        if !self.can_fit(snap.byte_size) {
-            return;
-        }
-        let now = Instant::now();
-        self.evict_expired(now);
-        if let Some(pos) = self.entries.iter().position(|e| e.key == snap.key) {
-            let old = self.entries.swap_remove(pos);
-            self.used_bytes = self.used_bytes.saturating_sub(old.byte_size);
-        }
-        while self.entries.len() >= self.max_entries
-            || self.used_bytes + snap.byte_size > self.max_bytes
-        {
-            let Some((oldest_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.last_used)
-            else {
-                break;
-            };
-            let evicted = self.entries.swap_remove(oldest_idx);
-            self.used_bytes = self.used_bytes.saturating_sub(evicted.byte_size);
-        }
-        self.used_bytes += snap.byte_size;
-        self.entries.push(snap);
+        self.lru.insert(snap);
     }
 }
 
@@ -274,7 +197,7 @@ mod tests {
         // Inserting a third entry evicts the least-recently-used entry (the 5-token one was
         // touched before the 3-token one).
         cache.insert(dummy_snap(&[9, 9, 9], 64));
-        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.lru.len(), 2);
         assert!(cache.find_longest(&[9, 9, 9, 10], 3).is_some());
     }
 
@@ -283,7 +206,7 @@ mod tests {
         let mut cache = Qwen4PrefixCache::new(8, 256, Duration::from_secs(60));
         cache.insert(dummy_snap(&[1, 2], 128));
         cache.insert(dummy_snap(&[3, 4], 128));
-        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.lru.len(), 1);
         assert!(cache.find_longest(&[3, 4, 5], 2).is_some());
         assert!(cache.find_longest(&[1, 2, 5], 2).is_none());
     }

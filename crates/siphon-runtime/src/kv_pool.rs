@@ -4,9 +4,300 @@
 //! KV models (e.g. Muse Glimmer 1.5), enabling O(1) prefix reuse across concurrent streams
 //! with zero device-memory overhead for prefix snapshots.
 
-use std::ops::{Index, IndexMut};
+use std::{
+    ops::{Index, IndexMut},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Result, bail, ensure};
+use siphon::{
+    StateRecoverability,
+    prefix_hash::{PrefixHashes, longest_recoverable_prefix, prefix_hash},
+};
+
+/// A cached prefix snapshot managed by [`PrefixSnapshotLru`].
+pub trait PrefixSnapshot {
+    /// Token key prefix covered by this snapshot.
+    fn key(&self) -> &[u32];
+
+    /// Total memory footprint (bytes) accounted against the cache's byte budget.
+    fn byte_size(&self) -> usize;
+
+    /// Whether this entry is eligible for prefix matching (defaults to non-empty key).
+    fn is_valid(&self) -> bool {
+        !self.key().is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LruEntry<S> {
+    snapshot: S,
+    key_hash: u64,
+    byte_size: usize,
+    last_used: Instant,
+}
+
+/// Generic bounded LRU + TTL + byte-budget cache of prefix snapshots accelerated by
+/// [`siphon::prefix_hash`] and governed by [`StateRecoverability`].
+///
+/// Shared across Qwen 4 MoE (`Qwen4PrefixCache`), Mistral 5 (`Mistral5Engine`), and
+/// Muse Glimmer 1.5 (`SlotKvState` SWA prefix snapshots).
+#[derive(Debug)]
+pub struct PrefixSnapshotLru<S> {
+    max_entries: usize,
+    max_bytes: usize,
+    ttl: Duration,
+    recoverability: StateRecoverability,
+    used_bytes: usize,
+    entries: Vec<LruEntry<S>>,
+}
+
+impl<S: PrefixSnapshot> PrefixSnapshotLru<S> {
+    /// Creates an empty LRU prefix cache bounded by `max_entries`, `max_bytes`, and `ttl`
+    /// (`Duration::ZERO` disables TTL expiration).
+    #[must_use]
+    pub const fn new(
+        max_entries: usize,
+        max_bytes: usize,
+        ttl: Duration,
+        recoverability: StateRecoverability,
+    ) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            ttl,
+            recoverability,
+            used_bytes: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Number of snapshots currently stored.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no snapshots are stored.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Total accounted bytes across all currently stored snapshots.
+    #[inline]
+    #[must_use]
+    pub const fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    /// Returns `true` if a snapshot of `byte_size` fits inside the cache's configured budget.
+    #[inline]
+    #[must_use]
+    pub const fn can_fit(&self, byte_size: usize) -> bool {
+        self.max_entries > 0 && byte_size > 0 && byte_size <= self.max_bytes
+    }
+
+    /// Removes all cached snapshots.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.used_bytes = 0;
+    }
+
+    /// Returns a reference to entry `idx`.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, idx: usize) -> &S {
+        &self.entries[idx].snapshot
+    }
+
+    /// Removes and returns entry `idx`, updating accounted byte usage.
+    pub fn remove(&mut self, idx: usize) -> S {
+        let old = self.entries.swap_remove(idx);
+        self.used_bytes = self.used_bytes.saturating_sub(old.byte_size);
+        old.snapshot
+    }
+
+    /// Updates entry `idx`'s last-used timestamp to now.
+    #[inline]
+    pub fn touch(&mut self, idx: usize) {
+        if let Some(e) = self.entries.get_mut(idx) {
+            e.last_used = Instant::now();
+        }
+    }
+
+    /// Returns `true` if any stored snapshot has exact key `key`.
+    #[must_use]
+    pub fn contains_key(&self, key: &[u32]) -> bool {
+        if key.is_empty() || self.entries.is_empty() {
+            return false;
+        }
+        let h = prefix_hash(key);
+        self.entries
+            .iter()
+            .any(|e| e.key_hash == h && e.snapshot.key() == key)
+    }
+
+    /// Drops entries failing `keep`, returning total freed bytes.
+    pub fn retain(&mut self, mut keep: impl FnMut(&S) -> bool) -> usize {
+        let mut freed = 0usize;
+        self.entries.retain(|e| {
+            if keep(&e.snapshot) {
+                true
+            } else {
+                freed += e.byte_size;
+                false
+            }
+        });
+        self.used_bytes = self.used_bytes.saturating_sub(freed);
+        freed
+    }
+
+    /// Removes and returns the entry with exact key `key`, if present.
+    pub fn remove_matching(&mut self, key: &[u32]) -> Option<S> {
+        if key.is_empty() || self.entries.is_empty() {
+            return None;
+        }
+        let h = prefix_hash(key);
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.key_hash == h && e.snapshot.key() == key)?;
+        let old = self.entries.swap_remove(pos);
+        self.used_bytes = self.used_bytes.saturating_sub(old.byte_size);
+        Some(old.snapshot)
+    }
+
+    /// Removes and returns the least-recently-used snapshot, if non-empty.
+    pub fn pop_lru(&mut self) -> Option<S> {
+        let (oldest_idx, _) = self
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| e.last_used)?;
+        let old = self.entries.swap_remove(oldest_idx);
+        self.used_bytes = self.used_bytes.saturating_sub(old.byte_size);
+        Some(old.snapshot)
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        if self.ttl.is_zero() {
+            return;
+        }
+        let ttl = self.ttl;
+        let mut freed = 0usize;
+        self.entries.retain(|e| {
+            if now.saturating_duration_since(e.last_used) > ttl {
+                freed += e.byte_size;
+                false
+            } else {
+                true
+            }
+        });
+        self.used_bytes = self.used_bytes.saturating_sub(freed);
+    }
+
+    /// Read-only longest recoverable prefix lookup satisfying `predicate`, returning
+    /// `(entry_index, recovered_tokens)` without mutating LRU timestamps.
+    #[must_use]
+    pub fn find_longest_readonly(
+        &self,
+        key: &[u32],
+        max_prefix_len: usize,
+        mut predicate: impl FnMut(&S) -> bool,
+    ) -> Option<(usize, usize)> {
+        if self.max_entries == 0 || max_prefix_len == 0 || key.len() <= 1 || self.entries.is_empty()
+        {
+            return None;
+        }
+        let probe_len = key.len().min(max_prefix_len.saturating_add(1));
+        let probe = &key[..probe_len];
+        let chunk = 256;
+        let hashes = PrefixHashes::new(probe, chunk, probe.len() / chunk);
+        let plan = longest_recoverable_prefix(
+            probe,
+            &hashes,
+            &self.entries,
+            self.recoverability,
+            1,
+            |e| {
+                if e.snapshot.is_valid() && predicate(&e.snapshot) {
+                    e.snapshot.key()
+                } else {
+                    &[]
+                }
+            },
+            |e| e.key_hash,
+        )?;
+        Some((plan.entry_index, plan.recovered_tokens))
+    }
+
+    /// Returns the index of the longest unexpired cached prefix matching `key[..len]` with
+    /// `0 < len <= max_prefix_len` and satisfying `predicate`, touching its LRU timestamp.
+    pub fn find_longest_filtered(
+        &mut self,
+        key: &[u32],
+        max_prefix_len: usize,
+        predicate: impl FnMut(&S) -> bool,
+    ) -> Option<usize> {
+        if self.max_entries == 0 || max_prefix_len == 0 || key.len() <= 1 {
+            return None;
+        }
+        let now = Instant::now();
+        self.evict_expired(now);
+        let (best_idx, _) = self.find_longest_readonly(key, max_prefix_len, predicate)?;
+        self.entries[best_idx].last_used = now;
+        Some(best_idx)
+    }
+
+    /// Returns the index of the longest unexpired cached prefix matching `key[..len]` with
+    /// `0 < len <= max_prefix_len`, touching its LRU timestamp.
+    pub fn find_longest(&mut self, key: &[u32], max_prefix_len: usize) -> Option<usize> {
+        self.find_longest_filtered(key, max_prefix_len, |_| true)
+    }
+
+    /// Inserts `snap`, replacing any duplicate key and evicting least-recently-used entries
+    /// to respect both `max_entries` and `max_bytes`.
+    pub fn insert(&mut self, snap: S) {
+        let byte_size = snap.byte_size();
+        if !self.can_fit(byte_size) {
+            return;
+        }
+        let now = Instant::now();
+        self.evict_expired(now);
+        let key_hash = prefix_hash(snap.key());
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.key_hash == key_hash && e.snapshot.key() == snap.key())
+        {
+            let old = self.entries.swap_remove(pos);
+            self.used_bytes = self.used_bytes.saturating_sub(old.byte_size);
+        }
+        while self.entries.len() >= self.max_entries || self.used_bytes + byte_size > self.max_bytes
+        {
+            let Some((oldest_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            else {
+                break;
+            };
+            let evicted = self.entries.swap_remove(oldest_idx);
+            self.used_bytes = self.used_bytes.saturating_sub(evicted.byte_size);
+        }
+        self.used_bytes += byte_size;
+        self.entries.push(LruEntry {
+            snapshot: snap,
+            key_hash,
+            byte_size,
+            last_used: now,
+        });
+    }
+}
 
 /// Maximum number of host-RAM SWA (+ optional drafter) prefix snapshots retained per slot (LRU).
 pub const MAX_SWA_SNAPSHOTS: usize = 6;
@@ -30,6 +321,22 @@ pub struct SwaPrefixSnapshot {
     pub dflash_v: Vec<Vec<u8>>,
 }
 
+impl PrefixSnapshot for SwaPrefixSnapshot {
+    fn key(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    fn byte_size(&self) -> usize {
+        let sum = |vs: &[Vec<u8>]| vs.iter().map(Vec::len).sum::<usize>();
+        (self.tokens.len() * std::mem::size_of::<u32>())
+            + sum(&self.swa_k)
+            + sum(&self.swa_v)
+            + sum(&self.dflash_k)
+            + sum(&self.dflash_v)
+            + 1
+    }
+}
+
 /// Per-slot KV position, dynamic global-KV slab reservation, and host-RAM prefix cache state.
 #[derive(Debug)]
 pub struct SlotKvState {
@@ -45,7 +352,7 @@ pub struct SlotKvState {
     /// Cache keys currently stored in this slot's KV (`len == pos`).
     pub live_tokens: Vec<u32>,
     /// Host-RAM LRU of SWA (+ optional drafter for slot 0) prefix snapshots.
-    pub swa_snaps: Vec<SwaPrefixSnapshot>,
+    pub swa_snaps: PrefixSnapshotLru<SwaPrefixSnapshot>,
     /// Per-slot PRNG state used by `BatchModel` sampling.
     pub rng_state: u64,
 }
@@ -60,7 +367,12 @@ impl SlotKvState {
             global_base,
             global_end,
             live_tokens: Vec::new(),
-            swa_snaps: Vec::with_capacity(MAX_SWA_SNAPSHOTS),
+            swa_snaps: PrefixSnapshotLru::new(
+                MAX_SWA_SNAPSHOTS,
+                usize::MAX,
+                Duration::ZERO,
+                StateRecoverability::SnapshotOnly,
+            ),
             rng_state: 0,
         }
     }
@@ -87,15 +399,13 @@ impl SlotKvState {
         swa_slot_bytes: usize,
         dflash_layer_bytes: &[usize],
     ) -> SwaPrefixSnapshot {
-        if let Some(idx) = self
-            .swa_snaps
-            .iter()
-            .position(|s| s.tokens == self.live_tokens)
-        {
-            return self.swa_snaps.remove(idx);
+        if let Some(snap) = self.swa_snaps.remove_matching(&self.live_tokens) {
+            return snap;
         }
-        if self.swa_snaps.len() >= MAX_SWA_SNAPSHOTS {
-            return self.swa_snaps.remove(0);
+        if self.swa_snaps.len() >= MAX_SWA_SNAPSHOTS
+            && let Some(snap) = self.swa_snaps.pop_lru()
+        {
+            return snap;
         }
         let mut swa_k = Vec::with_capacity(swa_layers);
         let mut swa_v = Vec::with_capacity(swa_layers);
@@ -423,24 +733,14 @@ impl SharedKvSpanPool {
             0
         };
 
-        let best_snap = st
-            .swa_snaps
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, snap)| {
+        let best_snap = st.swa_snaps.find_longest_readonly(
+            cache_key,
+            cache_key.len().saturating_sub(1),
+            |snap| {
                 let n = snap.tokens.len();
-                if n > 0
-                    && n < cache_key.len()
-                    && live_len >= n
-                    && st.live_tokens[..n] == snap.tokens[..]
-                    && cache_key[..n] == snap.tokens[..]
-                {
-                    Some((idx, n))
-                } else {
-                    None
-                }
-            })
-            .max_by_key(|&(_, n)| n);
+                live_len >= n && st.live_tokens[..n] == snap.tokens[..]
+            },
+        );
         let snap_usable = best_snap.map_or(0, |(_, n)| n);
 
         if live_usable >= snap_usable && live_usable > 0 {
@@ -527,7 +827,7 @@ mod tests {
         let mut pool = SharedKvSpanPool::new(1, 8192);
         pool.slots[0].live_tokens = (0..3000).collect();
         pool.slots[0].pos = 3000;
-        pool.slots[0].swa_snaps.push(SwaPrefixSnapshot {
+        pool.slots[0].swa_snaps.insert(SwaPrefixSnapshot {
             tokens: (0..2500).collect(),
             swa_k: Vec::new(),
             swa_v: Vec::new(),
@@ -559,5 +859,77 @@ mod tests {
             vec![400, 500, 599]
         );
         assert_eq!(plan_snapshot_cuts(&[], 599, 600), Vec::<usize>::new());
+    }
+
+    #[derive(Debug, Clone)]
+    struct DummySnap {
+        key: Vec<u32>,
+        bytes: usize,
+        tag: bool,
+    }
+
+    impl PrefixSnapshot for DummySnap {
+        fn key(&self) -> &[u32] {
+            &self.key
+        }
+
+        fn byte_size(&self) -> usize {
+            self.bytes
+        }
+    }
+
+    #[test]
+    fn prefix_snapshot_lru_longest_match_budget_and_retain() {
+        let mut lru = PrefixSnapshotLru::new(
+            3,
+            256,
+            Duration::from_secs(60),
+            StateRecoverability::SnapshotOnly,
+        );
+        lru.insert(DummySnap {
+            key: vec![1, 2, 3],
+            bytes: 64,
+            tag: true,
+        });
+        lru.insert(DummySnap {
+            key: vec![1, 2, 3, 4, 5],
+            bytes: 64,
+            tag: false,
+        });
+        assert!(lru.contains_key(&[1, 2, 3]));
+        assert!(!lru.contains_key(&[9, 9]));
+
+        let hit = lru.find_longest(&[1, 2, 3, 4, 5, 6], 5).unwrap();
+        assert_eq!(lru.get(hit).key(), &[1, 2, 3, 4, 5]);
+        // Capped max_prefix_len falls back to shorter prefix.
+        let hit2 = lru.find_longest(&[1, 2, 3, 4, 5, 6], 4).unwrap();
+        assert_eq!(lru.get(hit2).key(), &[1, 2, 3]);
+        // Filtered lookup skips tag == false entry.
+        let hit3 = lru
+            .find_longest_filtered(&[1, 2, 3, 4, 5, 6], 5, |s| s.tag)
+            .unwrap();
+        assert_eq!(lru.get(hit3).key(), &[1, 2, 3]);
+
+        // retain drops tag == true entries and returns freed bytes.
+        assert_eq!(lru.retain(|s| !s.tag), 64);
+        assert_eq!(lru.len(), 1);
+        assert_eq!(lru.used_bytes(), 64);
+
+        // Byte budget evicts old entries when inserting large snapshot.
+        lru.insert(DummySnap {
+            key: vec![7, 8],
+            bytes: 200,
+            tag: false,
+        });
+        assert_eq!(lru.len(), 1);
+        assert_eq!(lru.used_bytes(), 200);
+        assert!(lru.find_longest(&[7, 8, 9], 2).is_some());
+        assert!(lru.find_longest(&[1, 2, 3, 4, 5, 6], 5).is_none());
+
+        // pop_lru and remove_matching recycle cleanly.
+        let popped = lru.pop_lru().unwrap();
+        assert_eq!(popped.key(), &[7, 8]);
+        assert!(lru.is_empty());
+        assert_eq!(lru.used_bytes(), 0);
     }
 }

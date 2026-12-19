@@ -14,7 +14,11 @@ use siphon::{
     BatchModel, Dflash2StepResult, MuseGlimmerConfig, MuseGlimmerKvMode, SamplingParams,
     muse_glimmer::format_single_turn_prompt, tekken::EOS_ID,
 };
-use siphon_runtime::host_sampling::{sample_logits_host, sample_logits_sparse};
+use siphon_runtime::{
+    host_sampling::{sample_logits_host, sample_logits_sparse},
+    mistral5_engine::{Mistral5Backend, Mistral5Engine},
+    muse_glimmer_engine::{MuseGlimmerBackend, MuseGlimmerEngine},
+};
 use tokenizers::Tokenizer;
 
 use super::Args;
@@ -80,6 +84,52 @@ pub(super) trait Mistral5BenchModel {
         min_p: f32,
         rng: &mut u64,
     ) -> Result<MtpBenchStep>;
+}
+
+impl<B: Mistral5Backend> Mistral5BenchModel for Mistral5Engine<B> {
+    fn reset_state(&mut self) -> Result<()> {
+        self.reset()
+    }
+
+    fn has_mtp(&self) -> bool {
+        Self::has_mtp(self)
+    }
+
+    fn prefill_logits(&mut self, prompt: &[u32]) -> Result<&[f32]> {
+        self.prefill(prompt)
+    }
+
+    fn step_logits(&mut self, token: u32) -> Result<&[f32]> {
+        self.step(token)
+    }
+
+    fn prefill_mtp_tok(
+        &mut self,
+        prompt: &[u32],
+        temp: f32,
+        top_p: f32,
+        min_p: f32,
+        rng: &mut u64,
+    ) -> Result<u32> {
+        self.prefill_mtp(prompt, temp, top_p, min_p, rng)
+    }
+
+    fn step_mtp_bench(
+        &mut self,
+        token: u32,
+        k: usize,
+        temp: f32,
+        top_p: f32,
+        min_p: f32,
+        rng: &mut u64,
+    ) -> Result<MtpBenchStep> {
+        let r = self.step_mtp(token, k, temp, top_p, min_p, rng)?;
+        Ok(MtpBenchStep {
+            tokens: r.tokens,
+            drafted: r.drafted,
+            accepted: r.accepted,
+        })
+    }
 }
 
 /// Runs one timed Mistral 5 prefill + decode (plain or MTP) pass on any [`Mistral5BenchModel`].
@@ -332,6 +382,57 @@ pub(super) trait MuseGlimmerBenchModel: BatchModel<Sampling = SamplingParams> {
         sampling: &SamplingParams,
         rng: &mut u64,
     ) -> Result<Dflash2StepResult>;
+}
+
+impl<B: MuseGlimmerBackend> MuseGlimmerBenchModel for MuseGlimmerEngine<B> {
+    fn config(&self) -> &MuseGlimmerConfig {
+        Self::config(self)
+    }
+
+    fn device_name(&self) -> String {
+        Self::device_name(self)
+    }
+
+    fn kv_mode(&self) -> MuseGlimmerKvMode {
+        Self::kv_mode(self)
+    }
+
+    fn total_weight_bytes(&self) -> usize {
+        Self::total_weight_bytes(self)
+    }
+
+    fn has_dflash(&self) -> bool {
+        Self::has_dflash(self)
+    }
+
+    fn reset_slot0(&mut self) {
+        self.reset();
+    }
+
+    fn prefill_last(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.prefill(tokens)
+    }
+
+    fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        Self::prefill_all_logits(self, tokens)
+    }
+
+    fn step_last(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.step(token)
+    }
+
+    fn step_greedy(&mut self, token: u32) -> Result<u32> {
+        Self::step_greedy(self, token)
+    }
+
+    fn step_dflash2(
+        &mut self,
+        anchor_tok: u32,
+        sampling: &SamplingParams,
+        rng: &mut u64,
+    ) -> Result<Dflash2StepResult> {
+        Self::step_dflash2(self, anchor_tok, sampling, rng)
+    }
 }
 
 /// Loads the Muse Glimmer Hugging Face tokenizer and resolves `--tokens-file`, `--tokens`, or

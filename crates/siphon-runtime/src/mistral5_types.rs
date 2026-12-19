@@ -9,6 +9,20 @@ use crate::{
     linear_weights::{DeviceBuffer, WeightMatrix},
 };
 
+/// Dense projection + `lm_head` weight precision for Mistral 5 across CUDA and Metal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mistral5DensePrecision {
+    /// Exact checkpoint BF16 for all dense linear projections and `lm_head`.
+    #[cfg_attr(target_os = "macos", default)]
+    Bf16,
+    /// OCP MXFP8 (`e4m3fn` + block-32 `ue8m0` scales) for large dense linear projections
+    /// and `lm_head`.
+    #[cfg_attr(not(target_os = "macos"), default)]
+    Mxfp8,
+    /// Per-row symmetric INT8 (`i8` + `f32` row scale, `8.0 bpw`).
+    Int8,
+}
+
 /// Output of one lossless speculative MTP decode round.
 #[derive(Debug, Clone)]
 pub struct MtpStepResult {
@@ -21,8 +35,8 @@ pub struct MtpStepResult {
 }
 
 /// Forward-pass output selection mode shared by Mistral 5 CUDA and Metal runtimes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LogitsMode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogitsMode {
     None,
     LastOnly,
     TargetHiddenOnly,

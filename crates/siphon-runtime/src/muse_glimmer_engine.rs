@@ -369,20 +369,22 @@ impl<B: MuseGlimmerBackend> MuseGlimmerEngine<B> {
         snap.tokens.clear();
         snap.tokens.extend_from_slice(&self.slots[slot].live_tokens);
         self.backend.copy_swa_snapshot_to_host(slot, &mut snap)?;
-        self.slots[slot].swa_snaps.push(snap);
+        self.slots[slot].swa_snaps.insert(snap);
         Ok(())
     }
 
     fn restore_swa_snapshot_for_slot(&mut self, slot: usize, idx: usize) -> Result<usize> {
-        let snap = self.slots[slot].swa_snaps.remove(idx);
-        let snap_len = snap.tokens.len();
-        self.backend.restore_swa_snapshot_from_host(slot, &snap)?;
+        self.slots[slot].swa_snaps.touch(idx);
+        let snap_len = {
+            let snap = self.slots[slot].swa_snaps.get(idx);
+            self.backend.restore_swa_snapshot_from_host(slot, snap)?;
+            snap.tokens.len()
+        };
         if slot == 0 {
             self.backend.set_dflash_ctx_len(snap_len);
         }
         self.slots[slot].pos = snap_len;
         self.slots[slot].live_tokens.truncate(snap_len);
-        self.slots[slot].swa_snaps.push(snap);
         Ok(snap_len)
     }
 
@@ -764,8 +766,7 @@ impl<B: MuseGlimmerBackend> MuseGlimmerEngine<B> {
                 && self.slots[slot].pos > 0
                 && !self.slots[slot]
                     .swa_snaps
-                    .iter()
-                    .any(|s| s.tokens == self.slots[slot].live_tokens)
+                    .contains_key(&self.slots[slot].live_tokens)
             {
                 self.capture_swa_snapshot_for_slot(slot)?;
             }

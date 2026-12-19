@@ -7,10 +7,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
-use siphon::{
-    Dflash2StepResult, Mistral5Config, MuseGlimmerConfig, MuseGlimmerKvMode, SamplingParams,
-    TekkenTokenizer,
-};
+use siphon::{Mistral5Config, MuseGlimmerKvMode, TekkenTokenizer};
 use siphon_runtime::metal::{
     Mistral5DensePrecision, Mistral5KvPrecision, Mistral5MetalModel, Mistral5MoePrecision,
     MuseGlimmerMetalModel, mistral5::DEFAULT_PREFILL_CHUNK,
@@ -19,8 +16,8 @@ use siphon_runtime::metal::{
 use super::{
     Args,
     common::{
-        Mistral5BenchModel, MtpBenchStep, MuseGlimmerBenchModel, load_muse_glimmer_prompt,
-        parse_tokens_file, run_mistral5_eval_ppl, run_mistral5_one, run_muse_glimmer_bench,
+        load_muse_glimmer_prompt, parse_tokens_file, run_mistral5_eval_ppl, run_mistral5_one,
+        run_muse_glimmer_bench,
     },
 };
 
@@ -47,104 +44,6 @@ struct BatchOutputRow {
     decode_tok_s: f64,
     stop_reason: String,
     text: String,
-}
-
-impl Mistral5BenchModel for Mistral5MetalModel {
-    fn reset_state(&mut self) -> Result<()> {
-        self.reset();
-        Ok(())
-    }
-
-    fn has_mtp(&self) -> bool {
-        Self::has_mtp(self)
-    }
-
-    fn prefill_logits(&mut self, prompt: &[u32]) -> Result<&[f32]> {
-        self.prefill(prompt)
-    }
-
-    fn step_logits(&mut self, token: u32) -> Result<&[f32]> {
-        self.step(token)
-    }
-
-    fn prefill_mtp_tok(
-        &mut self,
-        prompt: &[u32],
-        temp: f32,
-        top_p: f32,
-        min_p: f32,
-        rng: &mut u64,
-    ) -> Result<u32> {
-        self.prefill_mtp(prompt, temp, top_p, min_p, rng)
-    }
-
-    fn step_mtp_bench(
-        &mut self,
-        token: u32,
-        k: usize,
-        temp: f32,
-        top_p: f32,
-        min_p: f32,
-        rng: &mut u64,
-    ) -> Result<MtpBenchStep> {
-        let r = self.step_mtp(token, k, temp, top_p, min_p, rng)?;
-        Ok(MtpBenchStep {
-            tokens: r.tokens,
-            drafted: r.drafted,
-            accepted: r.accepted,
-        })
-    }
-}
-
-impl MuseGlimmerBenchModel for MuseGlimmerMetalModel {
-    fn config(&self) -> &MuseGlimmerConfig {
-        Self::config(self)
-    }
-
-    fn device_name(&self) -> String {
-        Self::device_name(self)
-    }
-
-    fn kv_mode(&self) -> MuseGlimmerKvMode {
-        Self::kv_mode(self)
-    }
-
-    fn total_weight_bytes(&self) -> usize {
-        Self::total_weight_bytes(self)
-    }
-
-    fn has_dflash(&self) -> bool {
-        Self::has_dflash(self)
-    }
-
-    fn reset_slot0(&mut self) {
-        self.reset();
-    }
-
-    fn prefill_last(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.prefill(tokens)
-    }
-
-    fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        Self::prefill_all_logits(self, tokens)
-    }
-
-    fn step_last(&mut self, token: u32) -> Result<Vec<f32>> {
-        self.step(token)
-    }
-
-    fn step_greedy(&mut self, token: u32) -> Result<u32> {
-        Self::step_greedy(self, token)
-    }
-
-    fn step_dflash2(
-        &mut self,
-        anchor_tok: u32,
-        sampling: &SamplingParams,
-        rng: &mut u64,
-    ) -> Result<Dflash2StepResult> {
-        Self::step_dflash2(self, anchor_tok, sampling, rng)
-    }
 }
 
 #[expect(

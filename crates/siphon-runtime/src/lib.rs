@@ -43,6 +43,7 @@ pub mod host_sampling;
 pub mod jit;
 pub mod kv_pool;
 pub mod linear_weights;
+pub mod mistral5_engine;
 pub mod mistral5_pack;
 pub mod mistral5_types;
 pub mod muse_glimmer_engine;
