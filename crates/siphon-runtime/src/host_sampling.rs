@@ -21,14 +21,20 @@ pub fn argmax_f32(xs: &[f32]) -> u32 {
     best_i as u32
 }
 
-/// Advances a SplitMix64 PRNG state and returns a uniform `f32` in `[0.0, 1.0)`.
+/// Advances a SplitMix64 PRNG state and returns the next 64-bit output.
 #[must_use]
-pub fn splitmix64_f32(state: &mut u64) -> f32 {
+pub const fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
+    z ^ (z >> 31)
+}
+
+/// Advances a SplitMix64 PRNG state and returns a uniform `f32` in `[0.0, 1.0)`.
+#[must_use]
+pub fn splitmix64_f32(state: &mut u64) -> f32 {
+    let z = splitmix64(state);
     ((z >> 40) as f32) * (1.0 / ((1u32 << 24) as f32))
 }
 
