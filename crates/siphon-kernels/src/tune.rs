@@ -26,7 +26,7 @@ use laminar_runtime::{metal::MetalRuntime, metal_tools::autotune_metal_contract}
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    catalog::{KernelUnit, plan_units},
+    catalog::plan_units,
     jit::KernelJitCache,
     profile::ModelKernelProfile,
     target::{EngineBackend, EngineTarget},
@@ -173,11 +173,7 @@ fn collect_tunable_programs(
     let mut seen = std::collections::BTreeSet::new();
 
     for unit in units {
-        if let KernelUnit::Programs {
-            programs: unit_progs,
-            ..
-        } = unit
-        {
+        if let Some(unit_progs) = unit.into_programs() {
             for prog in unit_progs {
                 if is_tunable_body(&prog.body) && seen.insert(prog.name.clone()) {
                     programs.push(prog);

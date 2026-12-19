@@ -133,7 +133,7 @@ pub fn parse_bf16_u16(ckpt: &Checkpoint, name: &str, expected_shape: &[usize]) -
 
 /// Host-resident ModelOpt NVFP4 embedding table (`0 B` GPU VRAM).
 ///
-/// Dequantizes only the requested token rows on CPU, matching `mg_embed_nvfp4` bit-for-bit.
+/// Dequantizes only the requested token rows on CPU, matching `laminar_embed_nvfp4_bf16` bit-for-bit.
 pub struct HostNvfp4Table {
     w_u8: Vec<u8>,
     sc_u8: Vec<u8>,

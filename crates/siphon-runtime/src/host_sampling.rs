@@ -266,7 +266,7 @@ pub fn walk_selector_lattice_host(
         for (c, score_slot) in row_scores[..top_k].iter_mut().enumerate() {
             let succ_tok = cand_ids[e * top_k + c] as usize;
             let succ_row = &succ_cb[succ_tok * rank..(succ_tok + 1) * rank];
-            // Match `mg_dflash_selector_score`'s 8-warp (32-lane) FP32 reduction order.
+            // Match `laminar_dflash_selector_score`'s 8-warp (32-lane) FP32 reduction order.
             let mut tot = 0.0_f32;
             let n_warps = rank / 32;
             for w in 0..n_warps {

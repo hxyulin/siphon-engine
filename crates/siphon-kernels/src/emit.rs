@@ -14,8 +14,9 @@ use anyhow::{Context as _, bail, ensure};
 use laminar_core::{
     codegen_rust::{HostCodegenTarget, emit_rust_bindings},
     dsl::{
-        KernelProgram, emit_cuda_bundle, emit_cuda_stdlib_module, emit_metal_bundle,
-        lower_cpu::emit_cpu, lower_vulkan::emit_vulkan,
+        KernelProgram, emit_canonical_decoder_cuda_source, emit_canonical_decoder_metal_source,
+        emit_cuda_bundle, emit_cuda_stdlib_module, emit_metal_bundle, lower_cpu::emit_cpu,
+        lower_vulkan::emit_vulkan, select_canonical_decoder_programs,
     },
     lang::graph_ast::LamModule,
 };
@@ -66,8 +67,20 @@ pub fn emit_sources_with_recipes(
     let mut units = plan_units(target, profile)?;
     if let Some(recipe_set) = recipes {
         for unit in &mut units {
-            if let KernelUnit::Programs { programs, .. } = unit {
-                let _ = apply_recipes_to_programs(programs, target, recipe_set);
+            match unit {
+                KernelUnit::Programs { programs, .. } => {
+                    let _ = apply_recipes_to_programs(programs, target, recipe_set);
+                }
+                KernelUnit::CanonicalBundle { stem, spec } => {
+                    let mut programs = select_canonical_decoder_programs(spec);
+                    if apply_recipes_to_programs(&mut programs, target, recipe_set) > 0 {
+                        *unit = KernelUnit::Programs {
+                            stem: stem.clone(),
+                            programs,
+                        };
+                    }
+                }
+                KernelUnit::StdlibCudaModule { .. } => {}
             }
         }
     }
@@ -99,6 +112,29 @@ pub fn render_unit_source(
     arch: laminar_core::dsl::TargetArch,
 ) -> anyhow::Result<String> {
     match unit {
+        KernelUnit::CanonicalBundle { stem, spec } => match backend {
+            EngineBackend::Cuda => {
+                emit_canonical_decoder_cuda_source(spec, arch).with_context(|| {
+                    format!("laminar emit_canonical_decoder_cuda_source({stem}, {arch})")
+                })
+            }
+            EngineBackend::Metal => emit_canonical_decoder_metal_source(spec)
+                .with_context(|| format!("laminar emit_canonical_decoder_metal_source({stem})")),
+            EngineBackend::Vulkan => bail!(
+                "CanonicalBundle `{stem}` emits multiple Vulkan shaders; use emit_canonical_decoder_vulkan_shaders"
+            ),
+            EngineBackend::Cpu => {
+                let programs = select_canonical_decoder_programs(spec);
+                let mut combined = String::new();
+                for program in &programs {
+                    let out = emit_cpu(program, arch)
+                        .with_context(|| format!("laminar emit_cpu({}, {arch})", program.name))?;
+                    combined.push_str(&out.source);
+                    combined.push('\n');
+                }
+                Ok(combined)
+            }
+        },
         KernelUnit::StdlibCudaModule { stem } => {
             ensure!(
                 backend == EngineBackend::Cuda,
@@ -544,7 +580,7 @@ pub fn build_metal_aot(
         let planned = plan_units(&target, profile)?;
         let mut all_programs = Vec::new();
         for unit in planned {
-            if let KernelUnit::Programs { programs, .. } = unit {
+            if let Some(programs) = unit.into_programs() {
                 all_programs.extend(programs);
             }
         }

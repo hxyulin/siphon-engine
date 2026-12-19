@@ -78,7 +78,7 @@ pub(super) struct MgDecodeGraphKey {
     pub(super) n_splits_global: u32,
     /// Whether to pack the 5 DFlash-2 target hidden taps via `cuMemcpy2DAsync_v2`.
     pub(super) capture_taps: bool,
-    /// Whether to launch `mg_argmax_f32` after `lm_head`.
+    /// Whether to launch `laminar_argmax_f32` after `lm_head`.
     pub(super) run_argmax: bool,
 }
 

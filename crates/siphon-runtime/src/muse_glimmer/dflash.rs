@@ -115,7 +115,7 @@ impl CudaMuseGlimmerBackend {
             .arg(sampling.top_k)
             .arg(sampling.top_p)
             .arg(sampling.min_p);
-        // SAFETY: matches `mg_sample_topkp_dflash_f32` in `stdlib/muse_glimmer.lam`.
+        // SAFETY: matches `laminar_sample_topkp_dflash_f32` in `stdlib/core_ops.lam`.
         unsafe {
             sa.launch(
                 stream,
@@ -274,7 +274,7 @@ impl CudaMuseGlimmerBackend {
                 .arg(df.cfg.sliding_window as u32)
                 .arg(0u32)
                 .arg(1u32);
-            // SAFETY: matches `mg_dflash_qk_norm_rope_kv_append`.
+            // SAFETY: matches `laminar_dflash_qk_norm_rope_kv_append`.
             unsafe {
                 a.launch(
                     stream,
@@ -469,7 +469,7 @@ impl CudaMuseGlimmerBackend {
                 .arg(df.cfg.sliding_window as u32)
                 .arg(1u32)
                 .arg(0u32);
-            // SAFETY: matches `mg_dflash_qk_norm_rope_kv_append`.
+            // SAFETY: matches `laminar_dflash_qk_norm_rope_kv_append`.
             unsafe {
                 qk.launch(
                     stream,
@@ -499,7 +499,7 @@ impl CudaMuseGlimmerBackend {
                 .arg(dflash_scale)
                 .arg(df.cfg.sliding_window as u32)
                 .arg(df.cfg.sliding_window as u32);
-            // SAFETY: matches `mg_dflash_attn_bf16` (4-warp GQA Tensor Core).
+            // SAFETY: matches `laminar_dflash_attn_bf16` (4-warp GQA Tensor Core).
             unsafe {
                 at.launch(
                     stream,
@@ -675,7 +675,7 @@ impl CudaMuseGlimmerBackend {
                         .arg(df.blk_up.device_ptr(stream).0)
                         .arg(df.blk_swiglu.device_ptr(stream).0)
                         .arg(n_blk_inter);
-                    // SAFETY: matches `mg_swiglu_bf16`.
+                    // SAFETY: matches `laminar_swiglu_bf16`.
                     unsafe {
                         sw.launch(
                             stream,
@@ -756,7 +756,7 @@ impl CudaMuseGlimmerBackend {
                 .arg(n_slots as u32)
                 .arg(vocab as u32)
                 .arg(h as u32);
-            // SAFETY: matches `mg_lm_head_nvfp4_w4a4_f32`.
+            // SAFETY: matches `laminar_lm_head_nvfp4_w4a4_f32`.
             unsafe {
                 lm.launch(
                     stream,
@@ -783,7 +783,7 @@ impl CudaMuseGlimmerBackend {
                 .arg(n_slots as u32)
                 .arg(vocab as u32)
                 .arg(h as u32);
-            // SAFETY: matches `mg_lm_head_nvfp4_f32` (64t for M>1 k256 Split-K).
+            // SAFETY: matches `laminar_lm_head_nvfp4_f32` (64t for M>1 k256 Split-K).
             unsafe {
                 lm.launch(
                     stream,
@@ -806,7 +806,7 @@ impl CudaMuseGlimmerBackend {
             .arg(n_slots as u32)
             .arg(vocab as u32)
             .arg(df.cfg.selector_top_k as u32);
-        // SAFETY: matches `mg_dflash_topk_vocab`.
+        // SAFETY: matches `laminar_dflash_topk_vocab`.
         unsafe {
             tk.launch(
                 stream,

@@ -200,7 +200,7 @@ pub enum ModelKernelProfile {
     Inkling2(Inkling2Profile),
     /// Mistral 5 (`NemoChonk`) hybrid GDP + DSA + MXFP4 MoE suite (Metal + CUDA).
     Mistral5(Mistral5Profile),
-    /// Meta Muse Glimmer 1.5 (+ DFlash-2) unified Metal + CUDA suite (`stdlib/muse_glimmer.lam`).
+    /// Meta Muse Glimmer 1.5 (+ DFlash-2) canonical Metal + CUDA suite (`stdlib/core_ops.lam`).
     MuseGlimmer(MuseGlimmerProfile),
     /// Dynamically synthesized declarative kernels for any dense transformer `config.json`.
     GenericDense(GenericDenseProfile),

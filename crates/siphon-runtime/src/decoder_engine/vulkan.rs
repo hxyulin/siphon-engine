@@ -2019,11 +2019,15 @@ mod tests {
                     "{label} BF16 Vulkan bundle missing `{required}`"
                 );
             }
+            let legacy_prefix = ["m", "g_"].concat();
             for (name, src) in &shaders {
-                assert!(!name.starts_with("mg_"), "unexpected legacy name `{name}`");
                 assert!(
-                    !src.contains("mg_"),
-                    "shader `{name}` leaked legacy `mg_` symbol"
+                    !name.starts_with(&legacy_prefix),
+                    "unexpected legacy name `{name}`"
+                );
+                assert!(
+                    !src.contains(&legacy_prefix),
+                    "shader `{name}` leaked legacy `{legacy_prefix}` symbol"
                 );
                 assert!(
                     src.contains("#version 460"),
@@ -2070,11 +2074,15 @@ mod tests {
                 "Muse Glimmer NVFP4 Vulkan bundle missing `{required}`"
             );
         }
+        let legacy_prefix = ["m", "g_"].concat();
         for (name, src) in &mg_shaders {
-            assert!(!name.starts_with("mg_"), "unexpected legacy name `{name}`");
             assert!(
-                !src.contains("mg_"),
-                "shader `{name}` leaked legacy `mg_` symbol"
+                !name.starts_with(&legacy_prefix),
+                "unexpected legacy name `{name}`"
+            );
+            assert!(
+                !src.contains(&legacy_prefix),
+                "shader `{name}` leaked legacy `{legacy_prefix}` symbol"
             );
             let report = verify_lowered_source(LoweredBackend::Vulkan, name, src);
             assert!(

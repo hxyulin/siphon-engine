@@ -37,7 +37,7 @@ fn cuda_host_embed_bit_exact_vs_gpu_kernel() -> Result<()> {
     });
     let modules = Cubins::for_profile(&profile)?;
     let module = modules.load(gpu.context(), "muse_glimmer", None)?;
-    let embed_fn = modules.load_function(gpu.context(), &module, "mg_embed_nvfp4")?;
+    let embed_fn = modules.load_function(gpu.context(), &module, "laminar_embed_nvfp4_bf16")?;
 
     let ckpt = Checkpoint::open(&model_dir)?;
     let pfx = cfg.weight_prefix();
@@ -79,7 +79,7 @@ fn cuda_host_embed_bit_exact_vs_gpu_kernel() -> Result<()> {
             .arg(h as u32)
             .arg(n as u32)
             .arg(u32::from(apply_norm));
-        // SAFETY: matches `mg_embed_nvfp4`.
+        // SAFETY: matches `laminar_embed_nvfp4_bf16`.
         unsafe {
             a.launch(stream, &embed_fn, lcfg((n as u32, 1, 1), (256, 1, 1)))?;
         }

@@ -165,12 +165,22 @@ impl KernelJitCache {
             .into_iter()
             .find(|u| u.stem() == stem)
             .with_context(|| format!("unknown CUDA kernel module `{stem}`"))?;
-        if let Some((recipes, _)) = load_effective_recipes(target, None, Some(&self.root))?
-            && let KernelUnit::Programs {
-                ref mut programs, ..
-            } = unit
-        {
-            let _ = apply_recipes_to_programs(programs, target, &recipes);
+        if let Some((recipes, _)) = load_effective_recipes(target, None, Some(&self.root))? {
+            match &mut unit {
+                KernelUnit::Programs { programs, .. } => {
+                    let _ = apply_recipes_to_programs(programs, target, &recipes);
+                }
+                KernelUnit::CanonicalBundle { stem, spec } => {
+                    let mut programs = laminar_core::dsl::select_canonical_decoder_programs(spec);
+                    if apply_recipes_to_programs(&mut programs, target, &recipes) > 0 {
+                        unit = KernelUnit::Programs {
+                            stem: stem.clone(),
+                            programs,
+                        };
+                    }
+                }
+                KernelUnit::StdlibCudaModule { .. } => {}
+            }
         }
 
         let source = render_unit_source(&unit, EngineBackend::Cuda, target.to_laminar_arch())?;

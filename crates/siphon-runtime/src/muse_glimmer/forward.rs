@@ -432,7 +432,7 @@ impl CudaMuseGlimmerBackend {
                 .arg(n_toks as u32)
                 .arg(vocab as u32)
                 .arg(h as u32);
-            // SAFETY: matches `mg_lm_head_nvfp4_w4a4_f32`.
+            // SAFETY: matches `laminar_lm_head_nvfp4_w4a4_f32`.
             unsafe {
                 lm.launch(
                     stream,
@@ -466,7 +466,7 @@ impl CudaMuseGlimmerBackend {
                 .arg(vocab as u32)
                 .arg(h as u32);
             let block_x = if n_toks == 1 { 128 } else { 64 };
-            // SAFETY: matches `mg_lm_head_nvfp4_f32` (128t for M=1 GEMV, 64t for M>1 k256 Split-K).
+            // SAFETY: matches `laminar_lm_head_nvfp4_f32` (128t for M=1 GEMV, 64t for M>1 k256 Split-K).
             unsafe {
                 lm.launch(
                     stream,
@@ -481,7 +481,7 @@ impl CudaMuseGlimmerBackend {
                 .arg(self.argmax_ids.device_ptr(stream).0)
                 .arg(n_toks as u32)
                 .arg(vocab as u32);
-            // SAFETY: matches `mg_argmax_f32`.
+            // SAFETY: matches `laminar_argmax_f32`.
             unsafe {
                 am.launch(
                     stream,
@@ -538,7 +538,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(self.swa_ring_cap as u32)
                     .arg(1u32)
                     .arg(slot_kv_stride);
-                // SAFETY: matches `mg_qk_norm_rope_kv_append_bf16_batched`.
+                // SAFETY: matches `laminar_qk_norm_rope_kv_append_bf16_batched`.
                 unsafe {
                     a.launch(
                         stream,
@@ -571,7 +571,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(1u32)
                     .arg(1u32)
                     .arg(slot_kv_stride);
-                // SAFETY: matches `mg_gqa_attn_bf16_batched` (4-warp GQA-16 Tensor Core).
+                // SAFETY: matches `laminar_gqa_attn_bf16_batched` (4-warp GQA-16 Tensor Core).
                 unsafe {
                     b.launch(
                         stream,
@@ -599,7 +599,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(1u32)
                     .arg(0u32)
                     .arg(0u32);
-                // SAFETY: matches `mg_qk_norm_rope_kv_append_bf16_batched`.
+                // SAFETY: matches `laminar_qk_norm_rope_kv_append_bf16_batched`.
                 unsafe {
                     a.launch(
                         stream,
@@ -632,7 +632,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(0u32)
                     .arg(1u32)
                     .arg(0u32);
-                // SAFETY: matches `mg_gqa_attn_bf16_batched` (4-warp GQA-16 Tensor Core).
+                // SAFETY: matches `laminar_gqa_attn_bf16_batched` (4-warp GQA-16 Tensor Core).
                 unsafe {
                     b.launch(
                         stream,
@@ -662,7 +662,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(self.cfg.num_key_value_heads as u32)
                     .arg(self.cfg.head_dim as u32)
                     .arg(self.cfg.rms_norm_eps);
-                // SAFETY: matches `mg_qk_norm_kv_append_nvfp4_batched`.
+                // SAFETY: matches `laminar_qk_norm_kv_append_nvfp4_batched`.
                 unsafe {
                     a.launch(
                         stream,
@@ -695,7 +695,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(self.cfg.head_dim as u32)
                     .arg(self.cfg.attn_scale())
                     .arg(n_splits);
-                // SAFETY: matches `mg_gqa_attn_nvfp4_splitk_batched`.
+                // SAFETY: matches `laminar_gqa_attn_nvfp4_splitk_batched`.
                 unsafe {
                     b.launch(
                         stream,
@@ -716,7 +716,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(self.cfg.head_dim as u32)
                     .arg(n_splits)
                     .arg(1u32);
-                // SAFETY: matches `mg_gqa_attn_splitk_reduce`.
+                // SAFETY: matches `laminar_gqa_attn_splitk_reduce`.
                 unsafe {
                     r.launch(
                         stream,
@@ -777,7 +777,7 @@ impl CudaMuseGlimmerBackend {
             }
             if !self.decode_graphs.contains_key(&key) {
                 let label = format!(
-                    "mg_decode_b{}_ss{}_sp{}_tap{}_am{}",
+                    "muse_glimmer_decode_b{}_ss{}_sp{}_tap{}_am{}",
                     key.batch,
                     usize::from(key.single_slot_kv),
                     key.n_splits_global,
@@ -1287,7 +1287,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(rows as u32)
                     .arg(vocab as u32)
                     .arg(h as u32);
-                // SAFETY: matches `mg_lm_head_nvfp4_w4a4_f32`.
+                // SAFETY: matches `laminar_lm_head_nvfp4_w4a4_f32`.
                 unsafe {
                     lm.launch(
                         stream,
@@ -1321,7 +1321,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(vocab as u32)
                     .arg(h as u32);
                 let block_x = if rows == 1 { 128 } else { 64 };
-                // SAFETY: matches `mg_lm_head_nvfp4_f32` (128t for M=1 GEMV, 64t for M>1 k256 Split-K).
+                // SAFETY: matches `laminar_lm_head_nvfp4_f32` (128t for M=1 GEMV, 64t for M>1 k256 Split-K).
                 unsafe {
                     lm.launch(
                         stream,
@@ -1336,7 +1336,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(self.argmax_ids.device_ptr(stream).0)
                     .arg(rows as u32)
                     .arg(vocab as u32);
-                // SAFETY: matches `mg_argmax_f32`.
+                // SAFETY: matches `laminar_argmax_f32`.
                 unsafe {
                     am.launch(
                         stream,
@@ -1398,7 +1398,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(u32::from(is_swa))
                     .arg(self.swa_ring_cap as u32)
                     .arg(1u32);
-                // SAFETY: matches `mg_qk_norm_rope_kv_append_bf16`.
+                // SAFETY: matches `laminar_qk_norm_rope_kv_append_bf16`.
                 unsafe {
                     a.launch(
                         stream,
@@ -1430,7 +1430,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(self.swa_ring_cap as u32)
                     .arg(1u32)
                     .arg(1u32);
-                // SAFETY: matches `mg_gqa_attn_bf16` (4-warp GQA-16 Tensor Core).
+                // SAFETY: matches `laminar_gqa_attn_bf16` (4-warp GQA-16 Tensor Core).
                 unsafe {
                     b.launch(
                         stream,
@@ -1460,7 +1460,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(0u32)
                     .arg(slot_limit as u32)
                     .arg(0u32);
-                // SAFETY: matches `mg_qk_norm_rope_kv_append_bf16`.
+                // SAFETY: matches `laminar_qk_norm_rope_kv_append_bf16`.
                 unsafe {
                     a.launch(
                         stream,
@@ -1492,7 +1492,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(slot_limit as u32)
                     .arg(0u32)
                     .arg(1u32);
-                // SAFETY: matches `mg_gqa_attn_bf16` (4-warp GQA-16 Tensor Core).
+                // SAFETY: matches `laminar_gqa_attn_bf16` (4-warp GQA-16 Tensor Core).
                 unsafe {
                     b.launch(
                         stream,
@@ -1526,7 +1526,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(self.cfg.num_key_value_heads as u32)
                     .arg(self.cfg.head_dim as u32)
                     .arg(self.cfg.rms_norm_eps);
-                // SAFETY: matches `mg_qk_norm_kv_append_nvfp4`.
+                // SAFETY: matches `laminar_qk_norm_kv_append_nvfp4`.
                 unsafe {
                     a.launch(
                         stream,
@@ -1559,7 +1559,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(self.cfg.head_dim as u32)
                     .arg(self.cfg.attn_scale())
                     .arg(n_splits);
-                // SAFETY: matches `mg_gqa_attn_nvfp4_splitk` (4-warp GQA-16 Tensor Core).
+                // SAFETY: matches `laminar_gqa_attn_nvfp4_splitk` (4-warp GQA-16 Tensor Core).
                 unsafe {
                     b.launch(
                         stream,
@@ -1580,7 +1580,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(self.cfg.head_dim as u32)
                     .arg(n_splits)
                     .arg(1u32);
-                // SAFETY: matches `mg_gqa_attn_splitk_reduce`.
+                // SAFETY: matches `laminar_gqa_attn_splitk_reduce`.
                 unsafe {
                     r.launch(
                         stream,
@@ -1643,7 +1643,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(self.swa_ring_cap as u32)
                     .arg(1u32)
                     .arg(slot_kv_stride);
-                // SAFETY: matches `mg_qk_norm_rope_kv_append_bf16_batched`.
+                // SAFETY: matches `laminar_qk_norm_rope_kv_append_bf16_batched`.
                 unsafe {
                     a.launch(
                         stream,
@@ -1676,7 +1676,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(1u32)
                     .arg(1u32)
                     .arg(slot_kv_stride);
-                // SAFETY: matches `mg_gqa_attn_bf16_batched` (4-warp GQA-16 Tensor Core).
+                // SAFETY: matches `laminar_gqa_attn_bf16_batched` (4-warp GQA-16 Tensor Core).
                 unsafe {
                     b.launch(
                         stream,
@@ -1709,7 +1709,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(self.cfg.num_key_value_heads as u32)
                     .arg(self.cfg.head_dim as u32)
                     .arg(self.cfg.rms_norm_eps);
-                // SAFETY: matches `mg_qk_norm_kv_append_nvfp4_batched`.
+                // SAFETY: matches `laminar_qk_norm_kv_append_nvfp4_batched`.
                 unsafe {
                     a.launch(
                         stream,
@@ -1743,7 +1743,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(self.cfg.head_dim as u32)
                     .arg(self.cfg.attn_scale())
                     .arg(n_splits);
-                // SAFETY: matches `mg_gqa_attn_nvfp4_splitk_batched`.
+                // SAFETY: matches `laminar_gqa_attn_nvfp4_splitk_batched`.
                 unsafe {
                     b.launch(
                         stream,
@@ -1764,7 +1764,7 @@ impl CudaMuseGlimmerBackend {
                     .arg(self.cfg.head_dim as u32)
                     .arg(n_splits)
                     .arg(1u32);
-                // SAFETY: matches `mg_gqa_attn_splitk_reduce`.
+                // SAFETY: matches `laminar_gqa_attn_splitk_reduce`.
                 unsafe {
                     r.launch(
                         stream,

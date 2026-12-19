@@ -6,9 +6,8 @@ use std::path::PathBuf;
 use anyhow::Context as _;
 use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint, value_parser};
 use siphon_kernels::{
-    EngineTarget, KernelJitCache, KernelUnit, ModelKernelProfile, TuneOptions,
-    emit_rust_host_bindings, emit_sources_with_recipes, load_effective_recipes, plan_units,
-    tune_profile,
+    EngineTarget, KernelJitCache, ModelKernelProfile, TuneOptions, emit_rust_host_bindings,
+    emit_sources_with_recipes, load_effective_recipes, plan_units, tune_profile,
 };
 
 pub(crate) fn command() -> Command {
@@ -389,11 +388,7 @@ fn run_emit(matches: &mut ArgMatches) -> anyhow::Result<()> {
         let units = plan_units(&target, &profile)?;
         let mut programs = Vec::new();
         for unit in units {
-            if let KernelUnit::Programs {
-                programs: mut progs,
-                ..
-            } = unit
-            {
+            if let Some(mut progs) = unit.into_programs() {
                 programs.append(&mut progs);
             }
         }

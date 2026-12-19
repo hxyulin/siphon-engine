@@ -64,53 +64,53 @@ impl MgKernels {
         let module = modules.load(ctx, "muse_glimmer", None)?;
         let f = |name: &str| modules.load_function(ctx, &module, name);
         Ok(Self {
-            rmsnorm_bf16: f("mg_rmsnorm_bf16")?,
-            post_norm_add_rmsnorm: f("mg_post_norm_add_rmsnorm_bf16")?,
-            gemv_nvfp4: f("mg_gemv_nvfp4_bf16")?,
-            gemv_nvfp4_qkvg: f("mg_gemv_nvfp4_qkvg_bf16")?,
-            gemv_nvfp4_gate_up_swiglu: f("mg_gemv_nvfp4_gate_up_swiglu_bf16")?,
-            gemm_nvfp4: f("mg_gemm_nvfp4_bf16")?,
-            gemm_nvfp4_qkvg: f("mg_gemm_nvfp4_qkvg_bf16")?,
-            gemm_nvfp4_gate_up_swiglu: f("mg_gemm_nvfp4_gate_up_swiglu_bf16")?,
-            gemm_nvfp4_prefill: f("mg_gemm_nvfp4_prefill_bf16")?,
-            gemm_nvfp4_prefill_qkvg: f("mg_gemm_nvfp4_prefill_qkvg_bf16")?,
-            gemm_nvfp4_prefill_gate_up_swiglu: f("mg_gemm_nvfp4_prefill_gate_up_swiglu_bf16")?,
-            quant_act_nvfp4: f("mg_quant_act_nvfp4")?,
-            gemm_nvfp4_w4a4: f("mg_gemm_nvfp4_w4a4_bf16")?,
-            gemm_nvfp4_w4a4_qkvg: f("mg_gemm_nvfp4_w4a4_qkvg_bf16")?,
-            gemm_nvfp4_w4a4_gate_up_swiglu: f("mg_gemm_nvfp4_w4a4_gate_up_swiglu_bf16")?,
-            gemm_nvfp4_w4a4_prefill: f("mg_gemm_nvfp4_w4a4_prefill_bf16")?,
-            gemm_nvfp4_w4a4_prefill_qkvg: f("mg_gemm_nvfp4_w4a4_prefill_qkvg_bf16")?,
+            rmsnorm_bf16: f("laminar_rmsnorm_bf16")?,
+            post_norm_add_rmsnorm: f("laminar_post_norm_add_rmsnorm_bf16")?,
+            gemv_nvfp4: f("laminar_gemv_nvfp4_bf16")?,
+            gemv_nvfp4_qkvg: f("laminar_gemv_nvfp4_qkvg_bf16")?,
+            gemv_nvfp4_gate_up_swiglu: f("laminar_gemv_nvfp4_gate_up_swiglu_bf16")?,
+            gemm_nvfp4: f("laminar_gemm_nvfp4_bf16")?,
+            gemm_nvfp4_qkvg: f("laminar_gemm_nvfp4_qkvg_bf16")?,
+            gemm_nvfp4_gate_up_swiglu: f("laminar_gemm_nvfp4_gate_up_swiglu_bf16")?,
+            gemm_nvfp4_prefill: f("laminar_gemm_nvfp4_prefill_bf16")?,
+            gemm_nvfp4_prefill_qkvg: f("laminar_gemm_nvfp4_prefill_qkvg_bf16")?,
+            gemm_nvfp4_prefill_gate_up_swiglu: f("laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16")?,
+            quant_act_nvfp4: f("laminar_quant_act_nvfp4")?,
+            gemm_nvfp4_w4a4: f("laminar_gemm_nvfp4_w4a4_bf16")?,
+            gemm_nvfp4_w4a4_qkvg: f("laminar_gemm_nvfp4_w4a4_qkvg_bf16")?,
+            gemm_nvfp4_w4a4_gate_up_swiglu: f("laminar_gemm_nvfp4_w4a4_gate_up_swiglu_bf16")?,
+            gemm_nvfp4_w4a4_prefill: f("laminar_gemm_nvfp4_w4a4_prefill_bf16")?,
+            gemm_nvfp4_w4a4_prefill_qkvg: f("laminar_gemm_nvfp4_w4a4_prefill_qkvg_bf16")?,
             gemm_nvfp4_w4a4_prefill_gate_up_swiglu: f(
-                "mg_gemm_nvfp4_w4a4_prefill_gate_up_swiglu_bf16",
+                "laminar_gemm_nvfp4_w4a4_prefill_gate_up_swiglu_bf16",
             )?,
-            quant_act_fp8_e4m3: f("mg_quant_act_fp8_e4m3")?,
-            gemm_nvfp4_w4a8_prefill: f("mg_gemm_nvfp4_w4a8_prefill_bf16")?,
-            gemm_nvfp4_w4a8_prefill_qkvg: f("mg_gemm_nvfp4_w4a8_prefill_qkvg_bf16")?,
+            quant_act_fp8_e4m3: f("laminar_quant_act_fp8_e4m3")?,
+            gemm_nvfp4_w4a8_prefill: f("laminar_gemm_nvfp4_w4a8_prefill_bf16")?,
+            gemm_nvfp4_w4a8_prefill_qkvg: f("laminar_gemm_nvfp4_w4a8_prefill_qkvg_bf16")?,
             gemm_nvfp4_w4a8_prefill_gate_up_swiglu: f(
-                "mg_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16",
+                "laminar_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16",
             )?,
-            lm_head_nvfp4_w4a4: f("mg_lm_head_nvfp4_w4a4_f32")?,
-            lm_head_nvfp4: f("mg_lm_head_nvfp4_f32")?,
-            gemm_bf16: f("mg_gemm_bf16")?,
-            gemm_bf16_small_n: f("mg_gemm_bf16_small_n")?,
-            qk_norm_rope_kv_bf16: f("mg_qk_norm_rope_kv_append_bf16")?,
-            qk_norm_kv_nvfp4: f("mg_qk_norm_kv_append_nvfp4")?,
-            gqa_attn_bf16: f("mg_gqa_attn_bf16")?,
-            gqa_attn_nvfp4_splitk: f("mg_gqa_attn_nvfp4_splitk")?,
-            gqa_attn_splitk_reduce: f("mg_gqa_attn_splitk_reduce")?,
-            qk_norm_rope_kv_bf16_batched: f("mg_qk_norm_rope_kv_append_bf16_batched")?,
-            qk_norm_kv_nvfp4_batched: f("mg_qk_norm_kv_append_nvfp4_batched")?,
-            gqa_attn_bf16_batched: f("mg_gqa_attn_bf16_batched")?,
-            gqa_attn_nvfp4_splitk_batched: f("mg_gqa_attn_nvfp4_splitk_batched")?,
-            swiglu_bf16: f("mg_swiglu_bf16")?,
-            add_inplace_bf16: f("mg_add_inplace_bf16")?,
-            argmax_f32: f("mg_argmax_f32")?,
-            sample_topkp_dflash: f("mg_sample_topkp_dflash_f32")?,
-            dflash_qk_norm_rope_kv: f("mg_dflash_qk_norm_rope_kv_append")?,
-            dflash_conv_apply: f("mg_dflash_conv_apply")?,
-            dflash_attn_bf16: f("mg_dflash_attn_bf16")?,
-            dflash_topk_vocab: f("mg_dflash_topk_vocab")?,
+            lm_head_nvfp4_w4a4: f("laminar_lm_head_nvfp4_w4a4_f32")?,
+            lm_head_nvfp4: f("laminar_lm_head_nvfp4_f32")?,
+            gemm_bf16: f("laminar_gemm_bf16")?,
+            gemm_bf16_small_n: f("laminar_gemm_bf16_small_n")?,
+            qk_norm_rope_kv_bf16: f("laminar_qk_norm_rope_kv_append_bf16")?,
+            qk_norm_kv_nvfp4: f("laminar_qk_norm_kv_append_nvfp4")?,
+            gqa_attn_bf16: f("laminar_gqa_attn_bf16")?,
+            gqa_attn_nvfp4_splitk: f("laminar_gqa_attn_nvfp4_splitk")?,
+            gqa_attn_splitk_reduce: f("laminar_gqa_attn_splitk_reduce")?,
+            qk_norm_rope_kv_bf16_batched: f("laminar_qk_norm_rope_kv_append_bf16_batched")?,
+            qk_norm_kv_nvfp4_batched: f("laminar_qk_norm_kv_append_nvfp4_batched")?,
+            gqa_attn_bf16_batched: f("laminar_gqa_attn_bf16_batched")?,
+            gqa_attn_nvfp4_splitk_batched: f("laminar_gqa_attn_nvfp4_splitk_batched")?,
+            swiglu_bf16: f("laminar_swiglu_bf16")?,
+            add_inplace_bf16: f("laminar_add_inplace_bf16")?,
+            argmax_f32: f("laminar_argmax_f32")?,
+            sample_topkp_dflash: f("laminar_sample_topkp_dflash_f32")?,
+            dflash_qk_norm_rope_kv: f("laminar_dflash_qk_norm_rope_kv_append")?,
+            dflash_conv_apply: f("laminar_dflash_conv_apply")?,
+            dflash_attn_bf16: f("laminar_dflash_attn_bf16")?,
+            dflash_topk_vocab: f("laminar_dflash_topk_vocab")?,
             _module: module,
         })
     }
@@ -172,7 +172,7 @@ pub(super) fn launch_rmsnorm(
         .arg(dim)
         .arg(rows)
         .arg(plus_one);
-    // SAFETY: matches `mg_rmsnorm_bf16`.
+    // SAFETY: matches `laminar_rmsnorm_bf16`.
     unsafe { a.launch(stream, func, lcfg((rows, 1, 1), (256, 1, 1))) }
 }
 
@@ -202,7 +202,7 @@ pub(super) fn launch_post_norm_add_rmsnorm(
         .arg(dim)
         .arg(rows)
         .arg(do_next);
-    // SAFETY: matches `mg_post_norm_add_rmsnorm_bf16`.
+    // SAFETY: matches `laminar_post_norm_add_rmsnorm_bf16`.
     unsafe { a.launch(stream, func, lcfg((rows, 1, 1), (256, 1, 1))) }
 }
 
@@ -227,7 +227,7 @@ pub(super) fn launch_nvfp4_linear(
             .arg(w.gs2)
             .arg(w.out_dim as u32)
             .arg(w.in_dim as u32);
-        // SAFETY: matches `mg_gemv_nvfp4_bf16`.
+        // SAFETY: matches `laminar_gemv_nvfp4_bf16`.
         unsafe {
             a.launch(
                 stream,
@@ -244,7 +244,7 @@ pub(super) fn launch_nvfp4_linear(
             .arg(m as u32)
             .arg(w.out_dim as u32)
             .arg(w.in_dim as u32);
-        // SAFETY: matches `mg_gemm_nvfp4_prefill_bf16` (BM=64, BN=64, 128t).
+        // SAFETY: matches `laminar_gemm_nvfp4_prefill_bf16` (BM=64, BN=64, 128t).
         unsafe {
             a.launch(
                 stream,
@@ -264,7 +264,7 @@ pub(super) fn launch_nvfp4_linear(
             .arg(m as u32)
             .arg(w.out_dim as u32)
             .arg(w.in_dim as u32);
-        // SAFETY: matches `mg_gemm_nvfp4_bf16`.
+        // SAFETY: matches `laminar_gemm_nvfp4_bf16`.
         unsafe {
             a.launch(
                 stream,
@@ -296,7 +296,7 @@ pub(super) fn launch_quant_act_nvfp4(
         .arg(x_outer)
         .arg(m as u32)
         .arg(k as u32);
-    // SAFETY: matches `mg_quant_act_nvfp4`.
+    // SAFETY: matches `laminar_quant_act_nvfp4`.
     unsafe { a.launch(stream, func, lcfg((m as u32, 1, 1), (256, 1, 1))) }
 }
 
@@ -323,7 +323,7 @@ pub(super) fn launch_nvfp4_w4a4_linear(
         .arg(w.out_dim as u32)
         .arg(w.in_dim as u32);
     if m >= 32 {
-        // SAFETY: matches `mg_gemm_nvfp4_w4a4_prefill_bf16` (BM=128, BN=128, BK=128, 256t).
+        // SAFETY: matches `laminar_gemm_nvfp4_w4a4_prefill_bf16` (BM=128, BN=128, BK=128, 256t).
         unsafe {
             a.launch(
                 stream,
@@ -339,7 +339,7 @@ pub(super) fn launch_nvfp4_w4a4_linear(
             )
         }
     } else {
-        // SAFETY: matches `mg_gemm_nvfp4_w4a4_bf16`.
+        // SAFETY: matches `laminar_gemm_nvfp4_w4a4_bf16`.
         unsafe {
             a.launch(
                 stream,
@@ -391,7 +391,7 @@ pub(super) fn launch_nvfp4_qkvg_gemv(
         .arg(n_q)
         .arg(n_kv)
         .arg(wq.in_dim as u32);
-    // SAFETY: matches `mg_gemv_nvfp4_qkvg_bf16`.
+    // SAFETY: matches `laminar_gemv_nvfp4_qkvg_bf16`.
     unsafe {
         a.launch(
             stream,
@@ -446,7 +446,7 @@ pub(super) fn launch_nvfp4_qkvg(
         .arg(wq.in_dim as u32);
     if m >= 32 {
         let prefill_blks = n_q.div_ceil(64) * 2 + n_kv.div_ceil(64) * 2;
-        // SAFETY: matches `mg_gemm_nvfp4_prefill_qkvg_bf16` (BM=64, BN=64, 128t).
+        // SAFETY: matches `laminar_gemm_nvfp4_prefill_qkvg_bf16` (BM=64, BN=64, 128t).
         unsafe {
             a.launch(
                 stream,
@@ -455,7 +455,7 @@ pub(super) fn launch_nvfp4_qkvg(
             )
         }
     } else {
-        // SAFETY: matches `mg_gemm_nvfp4_qkvg_bf16` (2-warp 64t k256 Split-K).
+        // SAFETY: matches `laminar_gemm_nvfp4_qkvg_bf16` (2-warp 64t k256 Split-K).
         unsafe {
             a.launch(
                 stream,
@@ -504,7 +504,7 @@ pub(super) fn launch_nvfp4_qkv(
         .arg(n_q)
         .arg(n_kv)
         .arg(wq.in_dim as u32);
-    // SAFETY: matches `mg_gemm_nvfp4_qkvg_bf16`; grid.x covers only [0..n_q + 2*n_kv).
+    // SAFETY: matches `laminar_gemm_nvfp4_qkvg_bf16`; grid.x covers only [0..n_q + 2*n_kv).
     unsafe {
         a.launch(
             stream,
@@ -560,7 +560,7 @@ pub(super) fn launch_nvfp4_w4a4_qkvg(
         .arg(wq.in_dim as u32);
     if m >= 32 {
         let prefill_blks = n_q.div_ceil(128) * 2 + n_kv.div_ceil(128) * 2;
-        // SAFETY: matches `mg_gemm_nvfp4_w4a4_prefill_qkvg_bf16` (BM=128, BN=128, BK=128, 256t).
+        // SAFETY: matches `laminar_gemm_nvfp4_w4a4_prefill_qkvg_bf16` (BM=128, BN=128, BK=128, 256t).
         unsafe {
             a.launch(
                 stream,
@@ -569,7 +569,7 @@ pub(super) fn launch_nvfp4_w4a4_qkvg(
             )
         }
     } else {
-        // SAFETY: matches `mg_gemm_nvfp4_w4a4_qkvg_bf16`.
+        // SAFETY: matches `laminar_gemm_nvfp4_w4a4_qkvg_bf16`.
         unsafe {
             a.launch(
                 stream,
@@ -601,7 +601,7 @@ pub(super) fn launch_nvfp4_gate_up_swiglu(
             .arg(w_up.gs2)
             .arg(w_gate.out_dim as u32)
             .arg(w_gate.in_dim as u32);
-        // SAFETY: matches `mg_gemv_nvfp4_gate_up_swiglu_bf16`.
+        // SAFETY: matches `laminar_gemv_nvfp4_gate_up_swiglu_bf16`.
         unsafe {
             a.launch(
                 stream,
@@ -621,7 +621,7 @@ pub(super) fn launch_nvfp4_gate_up_swiglu(
             .arg(m as u32)
             .arg(w_gate.out_dim as u32)
             .arg(w_gate.in_dim as u32);
-        // SAFETY: matches `mg_gemm_nvfp4_prefill_gate_up_swiglu_bf16` (BM=64, BN=64, 256t).
+        // SAFETY: matches `laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16` (BM=64, BN=64, 256t).
         unsafe {
             a.launch(
                 stream,
@@ -648,7 +648,7 @@ pub(super) fn launch_nvfp4_gate_up_swiglu(
             .arg(m as u32)
             .arg(w_gate.out_dim as u32)
             .arg(w_gate.in_dim as u32);
-        // SAFETY: matches `mg_gemm_nvfp4_gate_up_swiglu_bf16`.
+        // SAFETY: matches `laminar_gemm_nvfp4_gate_up_swiglu_bf16`.
         unsafe {
             a.launch(
                 stream,
@@ -693,7 +693,7 @@ pub(super) fn launch_nvfp4_w4a4_gate_up_swiglu(
         .arg(w_gate.out_dim as u32)
         .arg(w_gate.in_dim as u32);
     if m >= 32 {
-        // SAFETY: matches `mg_gemm_nvfp4_w4a4_prefill_gate_up_swiglu_bf16` (BM=128, BN=64, BK=128, 256t).
+        // SAFETY: matches `laminar_gemm_nvfp4_w4a4_prefill_gate_up_swiglu_bf16` (BM=128, BN=64, BK=128, 256t).
         unsafe {
             a.launch(
                 stream,
@@ -709,7 +709,7 @@ pub(super) fn launch_nvfp4_w4a4_gate_up_swiglu(
             )
         }
     } else {
-        // SAFETY: matches `mg_gemm_nvfp4_w4a4_gate_up_swiglu_bf16`.
+        // SAFETY: matches `laminar_gemm_nvfp4_w4a4_gate_up_swiglu_bf16`.
         unsafe {
             a.launch(
                 stream,
@@ -738,7 +738,7 @@ pub(super) fn launch_quant_act_fp8_e4m3(
 ) -> Result<()> {
     let mut a = KernelArgs::default();
     a.arg(x).arg(x_fp8).arg(x_scale).arg(m as u32).arg(k as u32);
-    // SAFETY: matches `mg_quant_act_fp8_e4m3` (grid=(m,1,1), block=(256,1,1)).
+    // SAFETY: matches `laminar_quant_act_fp8_e4m3` (grid=(m,1,1), block=(256,1,1)).
     unsafe { a.launch(stream, func, lcfg((m as u32, 1, 1), (256, 1, 1))) }
 }
 
@@ -761,7 +761,7 @@ pub(super) fn launch_nvfp4_w4a8_prefill_linear(
         .arg(m as u32)
         .arg(w.out_dim as u32)
         .arg(w.in_dim as u32);
-    // SAFETY: matches `mg_gemm_nvfp4_w4a8_prefill_bf16` (BM=128, BN=128, BK=64, 256t).
+    // SAFETY: matches `laminar_gemm_nvfp4_w4a8_prefill_bf16` (BM=128, BN=128, BK=64, 256t).
     unsafe {
         a.launch(
             stream,
@@ -818,7 +818,7 @@ pub(super) fn launch_nvfp4_w4a8_prefill_qkvg(
         .arg(wk.out_dim as u32)
         .arg(wq.in_dim as u32);
     let gx = (wq.out_dim as u32).div_ceil(128) * 2 + (wk.out_dim as u32).div_ceil(128) * 2;
-    // SAFETY: matches `mg_gemm_nvfp4_w4a8_prefill_qkvg_bf16` (BM=128, BN=128, BK=64, 256t).
+    // SAFETY: matches `laminar_gemm_nvfp4_w4a8_prefill_qkvg_bf16` (BM=128, BN=128, BK=64, 256t).
     unsafe {
         a.launch(
             stream,
@@ -852,7 +852,7 @@ pub(super) fn launch_nvfp4_w4a8_prefill_gate_up_swiglu(
         .arg(m as u32)
         .arg(w_gate.out_dim as u32)
         .arg(w_gate.in_dim as u32);
-    // SAFETY: matches `mg_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16` (BM=128, BN=64, BK=64, 256t).
+    // SAFETY: matches `laminar_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16` (BM=128, BN=64, BK=64, 256t).
     unsafe {
         a.launch(
             stream,
@@ -891,7 +891,7 @@ pub(super) fn launch_bf16_gemm_small_n(
         .arg(m as u32)
         .arg(n as u32)
         .arg(k as u32);
-    // SAFETY: matches `mg_gemm_bf16_small_n` (BM=2, BN=4, 8-warp K-reduction, 256t).
+    // SAFETY: matches `laminar_gemm_bf16_small_n` (BM=2, BN=4, 8-warp K-reduction, 256t).
     unsafe {
         a.launch(
             stream,
@@ -931,7 +931,7 @@ pub(super) fn launch_bf16_gemm(
         .arg(m as u32)
         .arg(n as u32)
         .arg(k as u32);
-    // SAFETY: matches `mg_gemm_bf16`.
+    // SAFETY: matches `laminar_gemm_bf16`.
     unsafe { a.launch(stream, func, lcfg((grid_x, grid_y, 1), (128, 1, 1))) }
 }
 
@@ -988,7 +988,7 @@ pub(super) fn launch_dflash_conv(
         .arg(hidden)
         .arg(group_size)
         .arg(side);
-    // SAFETY: matches `mg_dflash_conv_apply`.
+    // SAFETY: matches `laminar_dflash_conv_apply`.
     unsafe {
         a.launch(
             stream,
@@ -1007,7 +1007,7 @@ pub(super) fn launch_add_inplace(
 ) -> Result<()> {
     let mut a = KernelArgs::default();
     a.arg(a_ptr).arg(b_ptr).arg(n_elems);
-    // SAFETY: matches `mg_add_inplace_bf16`.
+    // SAFETY: matches `laminar_add_inplace_bf16`.
     unsafe {
         a.launch(
             stream,

@@ -13,10 +13,9 @@ use anyhow::{Context as _, ensure};
 use laminar_core::dsl::{
     CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
     CanonicalMoeKind, CanonicalWeightPrecision, EpilogueOp, KernelBuilder, KernelProgram,
-    MISTRAL5_KERNEL_NAMES, MUSE_GLIMMER_KERNEL_NAMES, QuantEncoding, STDLIB_CUDA_MODULES,
-    TargetArch, embedded_program, emit_canonical_decoder_cuda_source,
-    emit_canonical_decoder_metal_source, emit_metal_bundle, mistral5_suite_programs,
-    muse_glimmer_suite_programs, select_canonical_decoder_programs,
+    MISTRAL5_KERNEL_NAMES, QuantEncoding, STDLIB_CUDA_MODULES, TargetArch, embedded_program,
+    emit_canonical_decoder_cuda_source, emit_canonical_decoder_metal_source, emit_metal_bundle,
+    mistral5_suite_programs, select_canonical_decoder_programs,
 };
 use siphon::{DecoderArchSpec, FfnSpec, KvCacheEncSpec, MixerSpec, MoeActivation, SpeculatorSpec};
 
@@ -437,14 +436,36 @@ pub fn emit_mistral5_metal_source() -> anyhow::Result<String> {
     emit_metal_bundle(&programs).context("emitting Mistral 5 MSL bundle from laminar-core")
 }
 
-/// Unified Meta Muse Glimmer 1.5 (+ DFlash-2) Metal + CUDA kernel suite (`stdlib/muse_glimmer.lam`).
-pub const MUSE_GLIMMER_KERNELS: &[&str] = MUSE_GLIMMER_KERNEL_NAMES;
+/// Returns the canonical [`CanonicalBundleSpec`] for Meta Muse Glimmer 1.5 (+ DFlash-2):
+/// W4A16/W4A4/W4A8 NVFP4 + BF16 GEMMs, hybrid BF16 SWA / NVFP4 global KV attention
+/// (single-slot, batched, and Split-K), NVFP4 embedding lookup, and DFlash-2 draft/verify
+/// kernels — emitting pure canonical `laminar_*` symbols directly from `stdlib/core_ops.lam`.
+#[must_use]
+pub fn canonical_bundle_spec_for_muse_glimmer() -> CanonicalBundleSpec {
+    CanonicalBundleSpec {
+        weight_precisions: vec![
+            CanonicalWeightPrecision::Nvfp4W4A16,
+            CanonicalWeightPrecision::Nvfp4W4A4,
+            CanonicalWeightPrecision::Nvfp4W4A8,
+            CanonicalWeightPrecision::Bf16,
+        ],
+        kv_precision: CanonicalKvPrecision::HybridBf16Nvfp4,
+        attention_modes: vec![
+            CanonicalAttentionKind::GqaSingleSlot,
+            CanonicalAttentionKind::GqaBatched,
+            CanonicalAttentionKind::GqaSplitK,
+        ],
+        moe: CanonicalMoeKind::None,
+        include_dflash: true,
+        include_nvfp4_embed: true,
+    }
+}
 
-/// Emits the complete MSL 3.1 kernel bundle for Meta Muse Glimmer 1.5 (+ DFlash-2) directly from
-/// Laminar's embedded `stdlib/muse_glimmer.lam`.
+/// Emits the complete canonical MSL 3.1 kernel bundle for Meta Muse Glimmer 1.5 (+ DFlash-2)
+/// directly from Laminar's embedded `stdlib/core_ops.lam`.
 pub fn emit_muse_glimmer_metal_source() -> anyhow::Result<String> {
-    let programs = muse_glimmer_suite_programs();
-    emit_metal_bundle(&programs).context("emitting Muse Glimmer MSL bundle from laminar-core")
+    emit_canonical_decoder_metal_source(&canonical_bundle_spec_for_muse_glimmer())
+        .context("emitting canonical Muse Glimmer MSL bundle from laminar-core")
 }
 
 /// Derives a minimal [`CanonicalBundleSpec`] directly from a [`DecoderArchSpec`] plus explicit
@@ -585,6 +606,14 @@ pub enum KernelUnit {
         /// Ordered programs emitted into this unit.
         programs: Vec<KernelProgram>,
     },
+    /// A canonical cross-model decoder bundle emitted directly via
+    /// `laminar_core::dsl::emit_canonical_decoder_{cuda,metal}_source` (`laminar_*` symbols).
+    CanonicalBundle {
+        /// Output file stem (without extension), e.g. `"muse_glimmer"`.
+        stem: String,
+        /// Exact feature specification selecting canonical `laminar_*` kernels.
+        spec: CanonicalBundleSpec,
+    },
     /// A self-contained CUDA stdlib module hosted in `laminar-core::dsl::STDLIB_CUDA_MODULES`.
     StdlibCudaModule {
         /// Canonical module stem (e.g. `"linear_fp8"`, `"megakernel"`).
@@ -597,7 +626,19 @@ impl KernelUnit {
     #[must_use]
     pub fn stem(&self) -> &str {
         match self {
-            Self::Programs { stem, .. } | Self::StdlibCudaModule { stem } => stem,
+            Self::Programs { stem, .. }
+            | Self::CanonicalBundle { stem, .. }
+            | Self::StdlibCudaModule { stem } => stem,
+        }
+    }
+
+    /// Consumes this unit and returns its declarative [`KernelProgram`]s, if applicable.
+    #[must_use]
+    pub fn into_programs(self) -> Option<Vec<KernelProgram>> {
+        match self {
+            Self::Programs { programs, .. } => Some(programs),
+            Self::CanonicalBundle { spec, .. } => Some(select_canonical_decoder_programs(&spec)),
+            Self::StdlibCudaModule { .. } => None,
         }
     }
 }
@@ -789,7 +830,10 @@ fn plan_cuda_units(
                 bundle_unit("qwen4_qsa", QWEN4_QSA_KERNELS)?,
                 bundle_unit("qwen4_wave3a", QWEN4_WAVE3A_KERNELS)?,
                 bundle_unit("mistral5", MISTRAL5_KERNELS)?,
-                bundle_unit("muse_glimmer", MUSE_GLIMMER_KERNELS)?,
+                KernelUnit::CanonicalBundle {
+                    stem: "muse_glimmer".to_owned(),
+                    spec: canonical_bundle_spec_for_muse_glimmer(),
+                },
             ];
             for &stem in STDLIB_CUDA_MODULES {
                 units.push(KernelUnit::StdlibCudaModule {
@@ -835,9 +879,10 @@ fn plan_cuda_units(
             Ok(units)
         }
         ModelKernelProfile::Mistral5(_) => Ok(vec![bundle_unit("mistral5", MISTRAL5_KERNELS)?]),
-        ModelKernelProfile::MuseGlimmer(_) => {
-            Ok(vec![bundle_unit("muse_glimmer", MUSE_GLIMMER_KERNELS)?])
-        }
+        ModelKernelProfile::MuseGlimmer(_) => Ok(vec![KernelUnit::CanonicalBundle {
+            stem: "muse_glimmer".to_owned(),
+            spec: canonical_bundle_spec_for_muse_glimmer(),
+        }]),
         ModelKernelProfile::GenericDense(dense) => {
             let programs = synthesize_generic_dense_programs(dense, arch)?;
             Ok(vec![KernelUnit::Programs {
@@ -857,13 +902,17 @@ fn plan_metal_units(
             bundle_unit("qwen4_metal", QWEN4_METAL_KERNELS)?,
             bundle_unit("metal_decode", METAL_DECODE_KERNELS)?,
             bundle_unit("mistral5", MISTRAL5_KERNELS)?,
-            bundle_unit("muse_glimmer", MUSE_GLIMMER_KERNELS)?,
+            KernelUnit::CanonicalBundle {
+                stem: "muse_glimmer".to_owned(),
+                spec: canonical_bundle_spec_for_muse_glimmer(),
+            },
         ]),
         ModelKernelProfile::Qwen4(_) => Ok(vec![bundle_unit("qwen4_metal", QWEN4_METAL_KERNELS)?]),
         ModelKernelProfile::Mistral5(_) => Ok(vec![bundle_unit("mistral5", MISTRAL5_KERNELS)?]),
-        ModelKernelProfile::MuseGlimmer(_) => {
-            Ok(vec![bundle_unit("muse_glimmer", MUSE_GLIMMER_KERNELS)?])
-        }
+        ModelKernelProfile::MuseGlimmer(_) => Ok(vec![KernelUnit::CanonicalBundle {
+            stem: "muse_glimmer".to_owned(),
+            spec: canonical_bundle_spec_for_muse_glimmer(),
+        }]),
         ModelKernelProfile::Inkling2(ink) => {
             let programs = synthesize_inkling2_portable_programs(ink, arch)?;
             Ok(vec![KernelUnit::Programs {

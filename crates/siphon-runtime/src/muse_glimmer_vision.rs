@@ -99,7 +99,7 @@ __device__ __forceinline__ float fp4_e2m1_to_f32(uint8_t nibble) {
 
 // Dequantizes MXFP8 [rows, cols] (F8_E4M3 weights, U8 E8M0 scale per 32 weights) -> BF16.
 // Each thread processes 8 consecutive weights inside a single 32-element scale block.
-extern "C" __global__ void mg_vis_dequant_mxfp8_to_bf16(
+extern "C" __global__ void siphon_vis_dequant_mxfp8_to_bf16(
     const uint8_t* __restrict__ w_fp8,
     const uint8_t* __restrict__ scale_inv,
     uint16_t* __restrict__ out_bf16,
@@ -126,7 +126,7 @@ extern "C" __global__ void mg_vis_dequant_mxfp8_to_bf16(
 
 // Dequantizes NVFP4 [rows, cols] (packed U8 [rows, cols/2], F8_E4M3 scale [rows, cols/16], F32 gs2) -> BF16.
 // Each thread processes one 16-element NVFP4 block.
-extern "C" __global__ void mg_vis_dequant_nvfp4_to_bf16(
+extern "C" __global__ void siphon_vis_dequant_nvfp4_to_bf16(
     const uint8_t* __restrict__ w_packed,
     const uint8_t* __restrict__ scale_fp8,
     float gs2,
@@ -154,7 +154,7 @@ extern "C" __global__ void mg_vis_dequant_nvfp4_to_bf16(
 }
 
 // Adds 4-tap bilinear interpolated position embeddings to patch embeddings in-place.
-extern "C" __global__ void mg_vis_add_pos_embed_bf16(
+extern "C" __global__ void siphon_vis_add_pos_embed_bf16(
     uint16_t* __restrict__ emb,
     const uint16_t* __restrict__ pos_table,
     const uint32_t* __restrict__ interp_idx,
@@ -182,7 +182,7 @@ extern "C" __global__ void mg_vis_add_pos_embed_bf16(
 
 // Standard LayerNorm over [rows, dim] in F32 with BF16 input/weight/bias/output.
 // Launch with grid=(rows, 1, 1), block=(256, 1, 1).
-extern "C" __global__ void mg_vis_layernorm_bf16(
+extern "C" __global__ void siphon_vis_layernorm_bf16(
     const uint16_t* __restrict__ x,
     const uint16_t* __restrict__ weight,
     const uint16_t* __restrict__ bias,
@@ -230,7 +230,7 @@ extern "C" __global__ void mg_vis_layernorm_bf16(
 }
 
 // Row gather: dst[r, d] = src[idx[r], d].
-extern "C" __global__ void mg_vis_permute_rows_bf16(
+extern "C" __global__ void siphon_vis_permute_rows_bf16(
     const uint16_t* __restrict__ src,
     uint16_t* __restrict__ dst,
     const uint32_t* __restrict__ idx,
@@ -246,7 +246,7 @@ extern "C" __global__ void mg_vis_permute_rows_bf16(
 }
 
 // In-place broadcast bias add: x[r, c] += bias[c].
-extern "C" __global__ void mg_vis_add_bias_bf16(
+extern "C" __global__ void siphon_vis_add_bias_bf16(
     uint16_t* __restrict__ x,
     const uint16_t* __restrict__ bias,
     uint32_t rows,
@@ -260,7 +260,7 @@ extern "C" __global__ void mg_vis_add_bias_bf16(
 }
 
 // In-place optional bias add + exact erf GELU.
-extern "C" __global__ void mg_vis_add_bias_gelu_bf16(
+extern "C" __global__ void siphon_vis_add_bias_gelu_bf16(
     uint16_t* __restrict__ x,
     const uint16_t* __restrict__ bias,
     uint32_t rows,
@@ -278,7 +278,7 @@ extern "C" __global__ void mg_vis_add_bias_gelu_bf16(
 }
 
 // In-place fused bias + residual add: residual += bf16(delta + bias).
-extern "C" __global__ void mg_vis_add_bias_residual_bf16(
+extern "C" __global__ void siphon_vis_add_bias_residual_bf16(
     uint16_t* __restrict__ residual,
     const uint16_t* __restrict__ delta,
     const uint16_t* __restrict__ bias,
@@ -297,7 +297,7 @@ extern "C" __global__ void mg_vis_add_bias_residual_bf16(
 
 // Applies 2D axial RoPE (rotate_half over full head_dim) to Q and K in-place.
 // Q, K layout: [n_patches, num_heads, head_dim]; cos_half, sin_half: [n_patches, head_dim/2].
-extern "C" __global__ void mg_vis_rope_qk_bf16(
+extern "C" __global__ void siphon_vis_rope_qk_bf16(
     uint16_t* __restrict__ q,
     uint16_t* __restrict__ k,
     const float* __restrict__ cos_half,
@@ -335,7 +335,7 @@ extern "C" __global__ void mg_vis_rope_qk_bf16(
 // Grid: (num_tiles, num_heads, 1), Block: (256, 1, 1) (8 warps, 1 warp per query row).
 // Dynamic shared memory: 2 * 32 * head_dim * sizeof(uint16_t) bytes.
 // tiles[tile_idx * 4 + {0,1,2,3}] = {q_start, q_end, kv_start, kv_end}.
-extern "C" __global__ void mg_vis_varlen_attn_bf16(
+extern "C" __global__ void siphon_vis_varlen_attn_bf16(
     const uint16_t* __restrict__ q,
     const uint16_t* __restrict__ k,
     const uint16_t* __restrict__ v,
@@ -444,7 +444,7 @@ extern "C" __global__ void mg_vis_varlen_attn_bf16(
 // 2x2 pixel-shuffle matching MuseGlimmerVisionModel.pixel_shuffle:
 //   hidden_states[shuffle_index].view(-1, 4, dim).permute(0, 2, 1).reshape(-1, dim * 4)
 // i.e. dst[tok, d * 4 + m] = src[((bh*2 + m/2) * grid_w + (bw*2 + m%2)), d].
-extern "C" __global__ void mg_vis_pixel_shuffle_bf16(
+extern "C" __global__ void siphon_vis_pixel_shuffle_bf16(
     const uint16_t* __restrict__ src,
     uint16_t* __restrict__ dst,
     uint32_t grid_h,
@@ -474,7 +474,7 @@ extern "C" __global__ void mg_vis_pixel_shuffle_bf16(
 
 // Weightless RMSNorm (MuseGlimmerRMSNorm(with_scale=False)) for perception_emb_norm.
 // Launch with grid=(rows, 1, 1), block=(256, 1, 1).
-extern "C" __global__ void mg_vis_rmsnorm_weightless_bf16(
+extern "C" __global__ void siphon_vis_rmsnorm_weightless_bf16(
     const uint16_t* __restrict__ x,
     uint16_t* __restrict__ out,
     uint32_t dim,
@@ -553,18 +553,18 @@ impl VisionKernels {
                 .with_context(|| format!("loading CUDA function {name}"))
         };
         Ok(Self {
-            dequant_mxfp8: f("mg_vis_dequant_mxfp8_to_bf16")?,
-            dequant_nvfp4: f("mg_vis_dequant_nvfp4_to_bf16")?,
-            add_pos_embed: f("mg_vis_add_pos_embed_bf16")?,
-            layernorm: f("mg_vis_layernorm_bf16")?,
-            permute_rows: f("mg_vis_permute_rows_bf16")?,
-            add_bias: f("mg_vis_add_bias_bf16")?,
-            add_bias_gelu: f("mg_vis_add_bias_gelu_bf16")?,
-            add_bias_residual: f("mg_vis_add_bias_residual_bf16")?,
-            rope_qk: f("mg_vis_rope_qk_bf16")?,
-            varlen_attn: f("mg_vis_varlen_attn_bf16")?,
-            pixel_shuffle: f("mg_vis_pixel_shuffle_bf16")?,
-            rmsnorm_weightless: f("mg_vis_rmsnorm_weightless_bf16")?,
+            dequant_mxfp8: f("siphon_vis_dequant_mxfp8_to_bf16")?,
+            dequant_nvfp4: f("siphon_vis_dequant_nvfp4_to_bf16")?,
+            add_pos_embed: f("siphon_vis_add_pos_embed_bf16")?,
+            layernorm: f("siphon_vis_layernorm_bf16")?,
+            permute_rows: f("siphon_vis_permute_rows_bf16")?,
+            add_bias: f("siphon_vis_add_bias_bf16")?,
+            add_bias_gelu: f("siphon_vis_add_bias_gelu_bf16")?,
+            add_bias_residual: f("siphon_vis_add_bias_residual_bf16")?,
+            rope_qk: f("siphon_vis_rope_qk_bf16")?,
+            varlen_attn: f("siphon_vis_varlen_attn_bf16")?,
+            pixel_shuffle: f("siphon_vis_pixel_shuffle_bf16")?,
+            rmsnorm_weightless: f("siphon_vis_rmsnorm_weightless_bf16")?,
             _module: module,
         })
     }
@@ -1482,7 +1482,7 @@ fn trim_cuda_mem_pool(stream: &CudaStream) {
 }
 
 /// Splits cumulative attention segments into `(q_start, q_end, kv_start, kv_end)` tiles of up
-/// to 8 queries each (matching 8 warps per block in `mg_vis_varlen_attn_bf16`).
+/// to 8 queries each (matching 8 warps per block in `siphon_vis_varlen_attn_bf16`).
 fn build_attn_tiles(cu_seqlens: &[u32]) -> Vec<u32> {
     let mut tiles = Vec::new();
     for pair in cu_seqlens.windows(2) {
@@ -1713,7 +1713,7 @@ fn launch_dequant_mxfp8(
     let total = rows * (cols / 8);
     let mut args = KernelArgs::default();
     args.arg(w_ptr).arg(sc_ptr).arg(out_ptr).arg(rows).arg(cols);
-    // SAFETY: buffers match `mg_vis_dequant_mxfp8_to_bf16`.
+    // SAFETY: buffers match `siphon_vis_dequant_mxfp8_to_bf16`.
     unsafe {
         args.launch(
             stream,
@@ -1742,7 +1742,7 @@ fn launch_dequant_nvfp4(
         .arg(out_ptr)
         .arg(rows)
         .arg(cols);
-    // SAFETY: buffers match `mg_vis_dequant_nvfp4_to_bf16`.
+    // SAFETY: buffers match `siphon_vis_dequant_nvfp4_to_bf16`.
     unsafe {
         args.launch(
             stream,
@@ -1771,7 +1771,7 @@ fn launch_add_pos_embed(
         .arg(w_ptr)
         .arg(n_patches)
         .arg(dim);
-    // SAFETY: buffers match `mg_vis_add_pos_embed_bf16`.
+    // SAFETY: buffers match `siphon_vis_add_pos_embed_bf16`.
     unsafe {
         args.launch(
             stream,
@@ -1800,7 +1800,7 @@ fn launch_layernorm(
         .arg(out_ptr)
         .arg(dim)
         .arg(eps);
-    // SAFETY: buffers match `mg_vis_layernorm_bf16`.
+    // SAFETY: buffers match `siphon_vis_layernorm_bf16`.
     unsafe { args.launch(stream, func, lcfg((rows, 1, 1), (256, 1, 1), 0)) }
 }
 
@@ -1820,7 +1820,7 @@ fn launch_permute_rows(
         .arg(idx_ptr)
         .arg(rows)
         .arg(dim);
-    // SAFETY: buffers match `mg_vis_permute_rows_bf16`.
+    // SAFETY: buffers match `siphon_vis_permute_rows_bf16`.
     unsafe {
         args.launch(
             stream,
@@ -1841,7 +1841,7 @@ fn launch_add_bias(
     let total = rows * cols;
     let mut args = KernelArgs::default();
     args.arg(x_ptr).arg(bias_ptr).arg(rows).arg(cols);
-    // SAFETY: buffers match `mg_vis_add_bias_bf16`.
+    // SAFETY: buffers match `siphon_vis_add_bias_bf16`.
     unsafe {
         args.launch(
             stream,
@@ -1862,7 +1862,7 @@ fn launch_add_bias_gelu(
     let total = rows * cols;
     let mut args = KernelArgs::default();
     args.arg(x_ptr).arg(bias_ptr).arg(rows).arg(cols);
-    // SAFETY: buffers match `mg_vis_add_bias_gelu_bf16`.
+    // SAFETY: buffers match `siphon_vis_add_bias_gelu_bf16`.
     unsafe {
         args.launch(
             stream,
@@ -1888,7 +1888,7 @@ fn launch_add_bias_residual(
         .arg(bias_ptr)
         .arg(rows)
         .arg(cols);
-    // SAFETY: buffers match `mg_vis_add_bias_residual_bf16`.
+    // SAFETY: buffers match `siphon_vis_add_bias_residual_bf16`.
     unsafe {
         args.launch(
             stream,
@@ -1919,7 +1919,7 @@ fn launch_rope_qk(
         .arg(n_patches)
         .arg(num_heads)
         .arg(head_dim);
-    // SAFETY: buffers match `mg_vis_rope_qk_bf16`.
+    // SAFETY: buffers match `siphon_vis_rope_qk_bf16`.
     unsafe {
         args.launch(
             stream,
@@ -1953,7 +1953,7 @@ fn launch_varlen_attn(
         .arg(num_heads)
         .arg(head_dim)
         .arg(scale);
-    // SAFETY: buffers and dynamic shared memory size match `mg_vis_varlen_attn_bf16`.
+    // SAFETY: buffers and dynamic shared memory size match `siphon_vis_varlen_attn_bf16`.
     unsafe {
         args.launch(
             stream,
@@ -1980,7 +1980,7 @@ fn launch_pixel_shuffle(
         .arg(grid_h)
         .arg(grid_w)
         .arg(dim);
-    // SAFETY: buffers match `mg_vis_pixel_shuffle_bf16`.
+    // SAFETY: buffers match `siphon_vis_pixel_shuffle_bf16`.
     unsafe {
         args.launch(
             stream,
@@ -2001,7 +2001,7 @@ fn launch_rmsnorm_weightless(
 ) -> Result<()> {
     let mut args = KernelArgs::default();
     args.arg(x_ptr).arg(out_ptr).arg(dim).arg(eps);
-    // SAFETY: buffers match `mg_vis_rmsnorm_weightless_bf16`.
+    // SAFETY: buffers match `siphon_vis_rmsnorm_weightless_bf16`.
     unsafe { args.launch(stream, func, lcfg((rows, 1, 1), (256, 1, 1), 0)) }
 }
 

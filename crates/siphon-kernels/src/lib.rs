@@ -19,8 +19,8 @@ pub mod target;
 pub mod tune;
 
 pub use catalog::{
-    CANONICAL_KERNELS, KernelUnit, MISTRAL5_KERNELS, MUSE_GLIMMER_KERNELS,
-    canonical_bundle_spec_for_arch_spec, canonical_bundle_spec_for_generic_decoder,
+    CANONICAL_KERNELS, KernelUnit, MISTRAL5_KERNELS, canonical_bundle_spec_for_arch_spec,
+    canonical_bundle_spec_for_generic_decoder, canonical_bundle_spec_for_muse_glimmer,
     canonical_programs_for_bundle, emit_canonical_cuda_bundle, emit_canonical_metal_bundle,
     emit_mistral5_metal_source, emit_muse_glimmer_metal_source, plan_units,
     plan_units_for_arch_spec, synthesize_arch_spec_programs, synthesize_generic_dense_programs,
@@ -406,5 +406,55 @@ mod tests {
         let emitted = emit_canonical_rust_param_structs(&progs);
         assert!(emitted.contains("pub struct LaminarRmsnormBf16Params"));
         assert!(emitted.contains("assert!(size_of::<LaminarRmsnormBf16Params>() == 16);"));
+    }
+
+    #[test]
+    fn muse_glimmer_cuda_and_metal_units_emit_pure_canonical_laminar_symbols() {
+        let tmp = std::env::temp_dir().join(format!(
+            "siphon-kernels-mg-canonical-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let profile = ModelKernelProfile::MuseGlimmer(MuseGlimmerProfile::default());
+        let expected = canonical_bundle_spec_for_muse_glimmer().selected_kernel_names();
+        assert_eq!(expected.len(), 48);
+        assert!(expected.contains(&"laminar_embed_nvfp4_bf16"));
+        assert!(expected.contains(&"laminar_sample_topkp_dflash_f32"));
+
+        let legacy_prefix = ["m", "g_"].concat();
+        for arch in ["sm_120a", "sm_89"] {
+            let out_dir = tmp.join(arch);
+            let target = EngineTarget::cuda(arch, arch == "sm_120a", false);
+            let emitted = emit_sources(&out_dir, &target, &profile)
+                .unwrap_or_else(|e| panic!("emit canonical muse_glimmer CUDA ({arch}): {e}"));
+            assert_eq!(emitted.len(), 1);
+            assert_eq!(emitted[0].stem, "muse_glimmer");
+            let src = fs::read_to_string(&emitted[0].source_path).expect("read muse_glimmer.cu");
+            assert!(
+                !src.contains(&legacy_prefix),
+                "muse_glimmer CUDA ({arch}) leaked legacy `{legacy_prefix}` symbol"
+            );
+            for &name in &expected {
+                assert!(
+                    src.contains(&format!("void {name}(")),
+                    "muse_glimmer CUDA ({arch}) missing canonical symbol `{name}`"
+                );
+            }
+        }
+
+        let metal_src = emit_muse_glimmer_metal_source().expect("emit canonical muse_glimmer MSL");
+        assert!(
+            !metal_src.contains(&legacy_prefix),
+            "muse_glimmer MSL leaked legacy `{legacy_prefix}` symbol"
+        );
+        for &name in &expected {
+            assert!(
+                metal_src.contains(&format!("kernel void {name}(")),
+                "muse_glimmer MSL missing canonical symbol `{name}`"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
