@@ -22,6 +22,7 @@ use std::{
 use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
 use clap_complete::{Generator as _, Shell};
 
+pub use laminar_core::graph;
 pub use sdk::{ChatMessage, ChatRequest, ChatResponse, Siphon, load_vocab_and_config};
 pub use serve::{
     chat,
@@ -35,7 +36,6 @@ pub use serve::{
 pub use siphon::{
     BackendKind, BatchModel, Checkpoint, GenericConfig, ModelArch, ModelCapabilities, ModelConfig,
     Qwen4Config, SamplingParams, SpecStepOutput, TextConfig, TransformerConfig, detect_model_arch,
-    graph,
 };
 
 fn pack_command() -> Command {
@@ -282,7 +282,7 @@ struct GraphInspectOptions {
 }
 
 fn inspect_graph(dir: &Path, opts: GraphInspectOptions) -> anyhow::Result<()> {
-    let config = ModelConfig::load(dir)?;
+    let config = laminar_core::ModelConfig::load(dir)?;
     let mut build_opts = graph::GraphBuildOptions::for_model(&config);
     build_opts.kv_cache_len = opts.kv_len;
 

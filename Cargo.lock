@@ -1121,7 +1121,7 @@ dependencies = [
 [[package]]
 name = "laminar-core"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=679b543bd5b409d3d93e52c99b6bf2a923316ae7#679b543bd5b409d3d93e52c99b6bf2a923316ae7"
+source = "git+https://github.com/hxyulin/laminar.git?rev=0ee143b5289a4d10181a951134c08d6a4dea2f98#0ee143b5289a4d10181a951134c08d6a4dea2f98"
 dependencies = [
  "anyhow",
  "serde",
@@ -1131,7 +1131,7 @@ dependencies = [
 [[package]]
 name = "laminar-runtime"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=679b543bd5b409d3d93e52c99b6bf2a923316ae7#679b543bd5b409d3d93e52c99b6bf2a923316ae7"
+source = "git+https://github.com/hxyulin/laminar.git?rev=0ee143b5289a4d10181a951134c08d6a4dea2f98#0ee143b5289a4d10181a951134c08d6a4dea2f98"
 dependencies = [
  "anyhow",
  "laminar-core",
@@ -1925,6 +1925,7 @@ dependencies = [
  "half",
  "http-body",
  "image",
+ "laminar-core",
  "ratatui",
  "serde",
  "serde_json",
