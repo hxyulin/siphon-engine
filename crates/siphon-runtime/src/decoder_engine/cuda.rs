@@ -191,6 +191,10 @@ pub(super) struct GenericCudaKernels {
 }
 
 impl GenericCudaKernels {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads all selected canonical CUDA kernels for the model bundle"
+    )]
     fn load(
         ctx: &Arc<cudarc::driver::CudaContext>,
         module: Arc<CudaModule>,
@@ -219,7 +223,7 @@ impl GenericCudaKernels {
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Nvfp4W4A8);
         let has_moe = bundle_spec.moe != CanonicalMoeKind::None;
-        let (_router_module, router_gemm_bf16_f32) = if has_moe {
+        let (router_module, router_gemm_bf16_f32) = if has_moe {
             let ptx = cudarc::nvrtc::compile_ptx(SIPHON_ROUTER_GEMM_BF16_F32_CUDA)
                 .context("compiling siphon_router_gemm_bf16_f32 PTX via NVRTC")?;
             let rmod = ctx
@@ -316,7 +320,7 @@ impl GenericCudaKernels {
             mamba_rmsnorm_gated: opt("laminar_mamba_rmsnorm_gated_bf16")?,
             dflash,
             _module: module,
-            _router_module,
+            _router_module: router_module,
         })
     }
 }
@@ -1270,7 +1274,7 @@ impl CudaDecoderBackend {
             && next_pre_mixer.is_none_or(|n| is_plus_one_norm(n.kind))
         {
             let next_w =
-                if let Some(ref nw) = self.layers.get(l + 1).and_then(|x| x.input_norm.as_ref()) {
+                if let Some(nw) = self.layers.get(l + 1).and_then(|x| x.input_norm.as_ref()) {
                     nw.device_ptr(stream).0
                 } else {
                     post_ffn_w.device_ptr(stream).0
@@ -1883,6 +1887,7 @@ impl CudaDecoderBackend {
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
+        clippy::fn_params_excessive_bools,
         reason = "dispatches SwiGLU and ReLU^2 dense MLPs across W4A4, W4A8, W4A16 NVFP4, and BF16 kernels"
     )]
     fn launch_mlp_projections(
@@ -2132,7 +2137,6 @@ impl CudaDecoderBackend {
     }
 
     #[expect(
-        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "runs Mamba-2 in_proj, conv1d+SiLU, SSD scan, gated RMSNorm, and out_proj on CUDA"
     )]
@@ -2376,7 +2380,6 @@ impl CudaDecoderBackend {
     }
 
     #[expect(
-        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "runs SigmoidBias ReLU^2 MoE router, expert W1/W2 combine, and optional shared expert on CUDA"
     )]
