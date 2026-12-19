@@ -147,6 +147,50 @@ pub(super) fn start_generic_cpu(
     )
 }
 
+/// Loads any standard dense HF checkpoint on cross-platform Vulkan 1.3 via
+/// `GenericVulkanDecoderModel` and spawns Siphon's continuous-batching serving worker thread.
+#[cfg(feature = "vulkan")]
+pub(super) fn start_generic_vulkan(
+    options: &Options,
+    stop: Vec<u32>,
+    spec: &DecoderArchSpec,
+) -> Result<Engine> {
+    use anyhow::Context as _;
+    use siphon_runtime::decoder_engine::GenericVulkanDecoderModel;
+
+    let queue_len = options.queue.max(1);
+    let greedy = options.greedy;
+    let opts = options.clone();
+    let arch_name = spec.arch_name.clone();
+
+    start_continuous_batch_with_hook(
+        "siphon-generic-vulkan",
+        queue_len,
+        greedy,
+        stop,
+        None,
+        move || {
+            let capacity = opts.capacity.unwrap_or(16_384).max(2048);
+            let streams = opts.streams.clamp(1, 8);
+            let model = GenericVulkanDecoderModel::load(&opts.model_dir, capacity, streams)
+                .with_context(|| format!("loading generic Vulkan model `{arch_name}`"))?;
+            let gib = model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+            log!(
+                "Generic Vulkan engine ready: {} ({}L, {}) | streams={} | weights={gib:.2} GiB | context={}",
+                model.arch_spec().arch_name,
+                model.arch_spec().layers.len(),
+                model.device_name(),
+                model.max_batch(),
+                model.capacity(),
+            );
+            let cap = model.capacity();
+            let max_batch = model.max_batch();
+            Ok((model, cap, max_batch))
+        },
+        |_, _| {},
+    )
+}
+
 /// Loads any standard dense HF checkpoint on Apple Silicon Metal via `GenericMetalDecoderModel`
 /// and spawns Siphon's continuous-batching serving worker thread.
 #[cfg(target_os = "macos")]

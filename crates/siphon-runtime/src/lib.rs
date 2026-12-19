@@ -88,6 +88,8 @@ pub use gpu::{
 };
 
 pub use decoder_engine::{CpuDecoderBackend, GenericCpuDecoderModel};
+#[cfg(feature = "vulkan")]
+pub use decoder_engine::{GenericVulkanDecoderModel, VulkanDecoderBackend};
 
 /// A hash of the compiled kernel images (or JIT target tag), recorded in prefix-cache entries.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -113,10 +115,13 @@ pub const fn native_backend() -> siphon_kernels::EngineBackend {
 /// Lists all runtime backends available in this build of `siphon-runtime`.
 #[must_use]
 pub fn available_backends() -> Vec<siphon_kernels::EngineBackend> {
+    let mut backends = Vec::with_capacity(3);
     let native = native_backend();
-    if native == siphon_kernels::EngineBackend::Cpu {
-        vec![siphon_kernels::EngineBackend::Cpu]
-    } else {
-        vec![native, siphon_kernels::EngineBackend::Cpu]
+    if native != siphon_kernels::EngineBackend::Cpu {
+        backends.push(native);
     }
+    #[cfg(feature = "vulkan")]
+    backends.push(siphon_kernels::EngineBackend::Vulkan);
+    backends.push(siphon_kernels::EngineBackend::Cpu);
+    backends
 }

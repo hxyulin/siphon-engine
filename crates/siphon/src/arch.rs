@@ -81,6 +81,7 @@ impl ModelArch {
             Self::Inkling2 => ModelCapabilities {
                 serve_cuda: true,
                 serve_metal: false,
+                serve_vulkan: false,
                 serve_cpu: false,
                 serve_mlx: true,
                 plan: true,
@@ -95,6 +96,7 @@ impl ModelArch {
             Self::Qwen4Moe => ModelCapabilities {
                 serve_cuda: true,
                 serve_metal: false,
+                serve_vulkan: false,
                 serve_cpu: false,
                 serve_mlx: true,
                 plan: false,
@@ -109,6 +111,7 @@ impl ModelArch {
             Self::Mistral5 => ModelCapabilities {
                 serve_cuda: true,
                 serve_metal: true,
+                serve_vulkan: false,
                 serve_cpu: false,
                 serve_mlx: false,
                 plan: false,
@@ -123,6 +126,7 @@ impl ModelArch {
             Self::MuseGlimmer => ModelCapabilities {
                 serve_cuda: true,
                 serve_metal: true,
+                serve_vulkan: true,
                 serve_cpu: true,
                 serve_mlx: false,
                 plan: false,
@@ -137,6 +141,7 @@ impl ModelArch {
             Self::Llama | Self::Qwen3 | Self::Mistral | Self::Gemma => ModelCapabilities {
                 serve_cuda: true,
                 serve_metal: true,
+                serve_vulkan: true,
                 serve_cpu: true,
                 serve_mlx: true,
                 plan: false,
@@ -151,6 +156,7 @@ impl ModelArch {
             Self::Qwen3Moe | Self::DeepSeek | Self::Other => ModelCapabilities {
                 serve_cuda: false,
                 serve_metal: false,
+                serve_vulkan: false,
                 serve_cpu: false,
                 serve_mlx: true,
                 plan: false,
@@ -183,6 +189,8 @@ pub struct ModelCapabilities {
     pub serve_cuda: bool,
     /// Whether `siphon serve --backend metal` has a native Apple Silicon Metal implementation.
     pub serve_metal: bool,
+    /// Whether `siphon serve --backend vulkan` has a Vulkan 1.3 compute implementation.
+    pub serve_vulkan: bool,
     /// Whether `siphon serve --backend cpu` has a portable CPU implementation.
     pub serve_cpu: bool,
     /// Whether `siphon serve --backend mlx` can attempt to run this checkpoint via MLX-LM.

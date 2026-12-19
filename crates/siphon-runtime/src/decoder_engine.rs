@@ -15,6 +15,8 @@ mod cpu;
 mod cuda;
 #[cfg(target_os = "macos")]
 mod metal;
+#[cfg(feature = "vulkan")]
+mod vulkan;
 
 use anyhow::{Result, ensure};
 use half::bf16;
@@ -34,6 +36,8 @@ pub use self::cpu::{CpuDecoderBackend, GenericCpuDecoderModel};
 pub use self::cuda::{CudaDecoderBackend, GenericCudaDecoderModel};
 #[cfg(target_os = "macos")]
 pub use self::metal::{GenericMetalDecoderModel, MetalDecoderBackend};
+#[cfg(feature = "vulkan")]
+pub use self::vulkan::{GenericVulkanDecoderModel, VulkanDecoderBackend};
 
 /// Default prefill chunk size for [`GenericDecoderEngine`].
 pub const DEFAULT_DECODER_PREFILL_CHUNK: usize = 256;

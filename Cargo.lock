@@ -1988,6 +1988,7 @@ dependencies = [
  "cudarc",
  "half",
  "jobserver",
+ "laminar-runtime",
  "safetensors",
  "serde",
  "serde_json",

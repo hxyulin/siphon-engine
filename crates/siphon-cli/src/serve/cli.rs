@@ -23,6 +23,8 @@ pub(super) enum Backend {
     Cuda,
     /// Native Apple Silicon Metal under macOS.
     Metal,
+    /// Cross-platform Vulkan 1.3 compute (requires `--features vulkan`).
+    Vulkan,
     /// Portable multi-threaded CPU execution for dense GQA checkpoints.
     Cpu,
 }
@@ -39,13 +41,18 @@ impl Backend {
     }
 
     fn is_supported_on(self, native: Option<Self>) -> bool {
-        self == Self::Cpu || native == Some(self)
+        match self {
+            Self::Cpu => true,
+            Self::Vulkan => cfg!(feature = "vulkan"),
+            Self::Cuda | Self::Metal => native == Some(self),
+        }
     }
 
     const fn to_kind(self) -> siphon::BackendKind {
         match self {
             Self::Cuda => siphon::BackendKind::Cuda,
             Self::Metal => siphon::BackendKind::Metal,
+            Self::Vulkan => siphon::BackendKind::Vulkan,
             Self::Cpu => siphon::BackendKind::Cpu,
         }
     }
@@ -54,6 +61,7 @@ impl Backend {
         match self {
             Self::Cuda => "CUDA",
             Self::Metal => "Metal",
+            Self::Vulkan => "Vulkan",
             Self::Cpu => "CPU",
         }
     }
@@ -88,7 +96,7 @@ pub(super) struct Cli {
     #[arg(long, value_enum, env = "SIPHON_PRESET", help_heading = "Server")]
     preset: Option<Preset>,
 
-    /// Select the execution backend (`cuda`, `metal`, or `cpu`). Defaults to CUDA on
+    /// Select the execution backend (`cuda`, `metal`, `vulkan`, or `cpu`). Defaults to CUDA on
     /// Linux/Windows, Metal on macOS, or CPU when no GPU backend is available.
     #[arg(long, visible_alias = "device", value_enum, help_heading = "Server")]
     backend: Option<Backend>,
@@ -438,6 +446,7 @@ impl Args {
             let platform = match backend {
                 Backend::Cuda => "Linux or Windows with an NVIDIA GPU",
                 Backend::Metal => "macOS with Apple Silicon",
+                Backend::Vulkan => "building siphon with `--features vulkan`",
                 Backend::Cpu => unreachable!("CPU backend is supported on all platforms"),
             };
             return Err(command.error(
@@ -835,6 +844,24 @@ mod tests {
         let via_device = try_parse_from(["model", "--device", "cpu"]).expect("--device cpu");
         assert_eq!(via_device.backend, Backend::Cpu);
         assert_eq!(via_device.engine.backend, siphon::BackendKind::Cpu);
+    }
+
+    #[test]
+    fn vulkan_backend_parses_when_enabled_or_reports_feature_requirement() {
+        let res = try_parse_from(["model", "--backend", "vulkan"]);
+        #[cfg(feature = "vulkan")]
+        {
+            let parsed = res.expect("--backend vulkan with feature enabled");
+            assert_eq!(parsed.backend, Backend::Vulkan);
+            assert_eq!(parsed.engine.backend, siphon::BackendKind::Vulkan);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let Err(err) = res else {
+                panic!("--backend vulkan should fail clearly when compiled without feature");
+            };
+            assert!(err.to_string().contains("--features vulkan"), "{err}");
+        }
     }
 
     #[test]

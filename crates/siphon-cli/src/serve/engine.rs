@@ -727,6 +727,26 @@ fn start_cpu_dispatch(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engin
     registry::start_generic_cpu(options, stop, &spec)
 }
 
+#[cfg(feature = "vulkan")]
+fn start_vulkan_dispatch(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
+    let spec = siphon::DecoderArchSpec::from_hf_config_json(&options.model_dir)?;
+    anyhow::ensure!(
+        spec.is_dense_gqa(),
+        "Vulkan backend supports dense GQA checkpoints ({}, muse_glimmer); got `{}`",
+        ModelRegistry::supported_dense_arches().join(", "),
+        spec.arch_name
+    );
+    registry::start_generic_vulkan(options, stop, &spec)
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn start_vulkan_dispatch(_options: &Options, _stop: Vec<u32>) -> anyhow::Result<Engine> {
+    anyhow::bail!(
+        "the Vulkan backend requires building siphon with `--features vulkan` \
+         (e.g. `cargo build --release --features vulkan`)"
+    )
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn start(
     options: &Options,
@@ -734,11 +754,15 @@ pub fn start(
     _warmup: Vec<u32>,
     _calibrate: Vec<u32>,
 ) -> anyhow::Result<Engine> {
+    if options.backend == siphon::BackendKind::Vulkan {
+        return start_vulkan_dispatch(options, stop);
+    }
     start_cpu_dispatch(options, stop)
 }
 
 /// Loads a Mistral 5, Muse Glimmer 1.5, or standard dense Hugging Face checkpoint on Apple
-/// Silicon Metal (or portable CPU when `--backend cpu` is selected) and spawns the serving worker.
+/// Silicon Metal (or Vulkan / portable CPU when `--backend vulkan` / `--backend cpu` is selected)
+/// and spawns the serving worker.
 #[cfg(target_os = "macos")]
 pub fn start(
     options: &Options,
@@ -748,6 +772,9 @@ pub fn start(
 ) -> anyhow::Result<Engine> {
     if options.backend == siphon::BackendKind::Cpu {
         return start_cpu_dispatch(options, stop);
+    }
+    if options.backend == siphon::BackendKind::Vulkan {
+        return start_vulkan_dispatch(options, stop);
     }
     match ModelRegistry::resolve_dir(&options.model_dir)? {
         ArchDispatch::MuseGlimmer => muse_glimmer::start_metal(options, stop),
@@ -791,6 +818,9 @@ pub fn start(
 ) -> anyhow::Result<Engine> {
     if options.backend == siphon::BackendKind::Cpu {
         return start_cpu_dispatch(options, stop);
+    }
+    if options.backend == siphon::BackendKind::Vulkan {
+        return start_vulkan_dispatch(options, stop);
     }
     match ModelRegistry::resolve_dir(&options.model_dir)? {
         ArchDispatch::Qwen4Moe => qwen4::start(options, stop),

@@ -22,6 +22,7 @@ aot-embed = ["siphon-runtime/aot-embed"]
 archive = ["serde_json/raw_value", "dep:tempfile", "dep:zstd"]
 ffmpeg = ["dep:ffmpeg-next"]
 http-zstd = ["tower-http/compression-zstd", "tower-http/decompression-zstd", "dep:zstd"]
+vulkan = ["siphon-runtime/vulkan"]
 
 [dependencies]
 anstream = "1"

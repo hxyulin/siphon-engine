@@ -102,6 +102,21 @@ impl DeviceAllocator for crate::metal::device::MetalDevice {
     }
 }
 
+#[cfg(feature = "vulkan")]
+impl DeviceAllocator for laminar_runtime::vulkan::VulkanRuntime {
+    type Buf = laminar_runtime::vulkan::VulkanBuffer;
+
+    #[inline]
+    fn upload_bytes(&self, bytes: &[u8]) -> Result<Self::Buf> {
+        self.alloc_bytes(bytes)
+    }
+
+    #[inline]
+    fn alloc_zeros(&self, bytes: usize) -> Result<Self::Buf> {
+        self.alloc_buffer(bytes)
+    }
+}
+
 /// Unified safetensors shard index wrapping [`Checkpoint`] with automatic prefix and
 /// quantization-format detection.
 #[derive(Debug)]

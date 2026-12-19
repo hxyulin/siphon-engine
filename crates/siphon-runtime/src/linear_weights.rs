@@ -32,6 +32,14 @@ impl DeviceBuffer for crate::metal::device::MetalBuffer {
     }
 }
 
+#[cfg(feature = "vulkan")]
+impl DeviceBuffer for laminar_runtime::vulkan::VulkanBuffer {
+    #[inline]
+    fn byte_len(&self) -> usize {
+        laminar_runtime::vulkan::VulkanBuffer::byte_len(self)
+    }
+}
+
 /// Dense linear weight matrix supporting `BF16`, `OCP MXFP8` (block-32 UE8M0), or per-row `INT8`.
 pub enum WeightMatrix<B> {
     /// Native `BF16` row-major weight matrix.

@@ -20,10 +20,13 @@ default = []
 # Without this feature (the default), Siphon builds with zero embedded GPU binaries and
 # JIT-compiles/caches kernels on demand (or loads a separate `--kernels` bundle).
 aot-embed = []
+# Opt-in cross-platform Vulkan 1.3 compute backend via `laminar-runtime` (`ash` dynamic loading).
+vulkan = ["dep:laminar-runtime"]
 
 [dependencies]
 anyhow.workspace = true
 half.workspace = true
+laminar-runtime = { workspace = true, optional = true, features = ["vulkan"] }
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true

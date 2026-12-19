@@ -11,6 +11,8 @@ pub enum BackendKind {
     Cuda,
     /// Apple Silicon Metal on macOS (`siphon-runtime::metal`).
     Metal,
+    /// Cross-platform Vulkan 1.3 compute (`siphon-runtime::decoder_engine::VulkanDecoderBackend`).
+    Vulkan,
     /// Portable multi-threaded CPU backend (`siphon-runtime::decoder_engine::CpuDecoderBackend`).
     Cpu,
 }
@@ -22,6 +24,7 @@ impl BackendKind {
         match self {
             Self::Cuda => "CUDA",
             Self::Metal => "Metal",
+            Self::Vulkan => "Vulkan",
             Self::Cpu => "CPU",
         }
     }

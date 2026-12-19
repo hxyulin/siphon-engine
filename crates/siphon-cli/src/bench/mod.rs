@@ -22,13 +22,13 @@ struct Args {
     /// Directory containing the model configuration and weights.
     #[arg(value_name = "MODEL_DIR", value_hint = ValueHint::DirPath)]
     model_dir: PathBuf,
-    /// Execution backend (`auto`, `cuda`, `metal`, or `cpu`).
+    /// Execution backend (`auto`, `cuda`, `metal`, `vulkan`, or `cpu`).
     #[arg(
         long,
         visible_alias = "device",
         value_name = "BACKEND",
         default_value = "auto",
-        value_parser = ["auto", "cuda", "metal", "cpu"]
+        value_parser = ["auto", "cuda", "metal", "vulkan", "cpu"]
     )]
     backend: String,
     /// Optional prebuilt Laminar kernel bundle directory (manifest.json + cubins) to load instead of auto-JIT.
@@ -219,6 +219,26 @@ fn run_cpu(args: &Args) -> anyhow::Result<()> {
     common::run_generic_decoder_bench(args, &mut model)
 }
 
+#[cfg(feature = "vulkan")]
+fn run_vulkan(args: &Args) -> anyhow::Result<()> {
+    let batch = args.batch.clamp(1, 8);
+    let capacity = args.capacity.unwrap_or(4096);
+    let mut model = siphon_runtime::decoder_engine::GenericVulkanDecoderModel::load(
+        &args.model_dir,
+        capacity,
+        batch,
+    )?;
+    common::run_generic_decoder_bench(args, &mut model)
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn run_vulkan(_args: &Args) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "--backend vulkan requires building siphon with `--features vulkan` \
+         (e.g. `cargo build --release --features vulkan`)"
+    )
+}
+
 /// Runs `siphon bench` for arguments parsed by [`command`].
 ///
 /// # Errors
@@ -229,6 +249,9 @@ pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     siphon_runtime::jit::set_kernel_bundle_dir(args.kernels.clone());
     if args.backend == "cpu" {
         return run_cpu(&args);
+    }
+    if args.backend == "vulkan" {
+        return run_vulkan(&args);
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
@@ -273,5 +296,11 @@ mod tests {
             .expect("--device cpu");
         let a2 = Args::from_arg_matches(&m2).expect("from_arg_matches");
         assert_eq!(a2.backend, "cpu");
+
+        let m3 = command()
+            .try_get_matches_from(["bench", "/tmp/model", "--backend", "vulkan", "--steps", "4"])
+            .expect("--backend vulkan");
+        let a3 = Args::from_arg_matches(&m3).expect("from_arg_matches");
+        assert_eq!(a3.backend, "vulkan");
     }
 }
