@@ -171,11 +171,15 @@ impl ShardIndex {
         self.ckpt.tensors()
     }
 
-    /// Detects the leading text-model prefix (`"language_model.model."`, `"model."`, or `""`)
-    /// from the indexed tensor names.
+    /// Detects the leading text-model prefix (`"model.language_model."`,
+    /// `"language_model.model."`, `"model."`, or `""`) from the indexed tensor names.
     #[must_use]
     pub fn detect_weight_prefix(&self) -> &'static str {
-        if self.contains("language_model.model.embed_tokens.weight")
+        if self.contains("model.language_model.embed_tokens.weight")
+            || self.contains("model.language_model.layers.0.input_layernorm.weight")
+        {
+            "model.language_model."
+        } else if self.contains("language_model.model.embed_tokens.weight")
             || self.contains("language_model.model.layers.0.input_layernorm.weight")
         {
             "language_model.model."
