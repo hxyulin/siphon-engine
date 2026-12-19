@@ -2172,8 +2172,8 @@ impl CudaDecoderBackend {
             conv_out_ptr,
             ssm_out_ptr,
             norm_out_ptr,
-            conv_w_ptr,
-            conv_b_ptr,
+            conv_weight_ptr,
+            conv_bias_ptr,
             has_bias,
             dt_bias_ptr,
             a_neg_ptr,
@@ -2292,8 +2292,8 @@ impl CudaDecoderBackend {
 
             let mut ca = KernelArgs::default();
             ca.arg(slice_proj_ptr)
-                .arg(conv_w_ptr)
-                .arg(conv_b_ptr)
+                .arg(conv_weight_ptr)
+                .arg(conv_bias_ptr)
                 .arg(conv_state_ptr)
                 .arg(slice_conv_out_ptr)
                 .arg(rows as u32)
@@ -2595,14 +2595,14 @@ impl CudaDecoderBackend {
             (
                 StackedExpertWeights::Nvfp4 {
                     w_u8: w1_q,
-                    sc_u8: w1_s,
-                    gs2: w1_gs,
+                    sc_u8: w1_sc,
+                    gs2: w1_global_scale,
                     ..
                 },
                 StackedExpertWeights::Nvfp4 {
                     w_u8: w2_q,
-                    sc_u8: w2_s,
-                    gs2: w2_gs,
+                    sc_u8: w2_sc,
+                    gs2: w2_global_scale,
                     ..
                 },
             ) => {
@@ -2620,13 +2620,13 @@ impl CudaDecoderBackend {
                 a1.arg(self.normed.device_ptr(stream).0)
                     .arg(topk_ids.device_ptr(stream).0)
                     .arg(w1_q.device_ptr(stream).0)
-                    .arg(w1_s.device_ptr(stream).0)
+                    .arg(w1_sc.device_ptr(stream).0)
                     .arg(expert_hidden.device_ptr(stream).0)
                     .arg(n_toks as u32)
                     .arg(top_k as u32)
                     .arg(h as u32)
                     .arg(intermediate_size as u32)
-                    .arg(*w1_gs);
+                    .arg(*w1_global_scale);
                 // SAFETY: matches `laminar_moe_nvfp4_w1_relu2`.
                 unsafe {
                     a1.launch(
@@ -2647,13 +2647,13 @@ impl CudaDecoderBackend {
                     .arg(topk_ids.device_ptr(stream).0)
                     .arg(topk_w.device_ptr(stream).0)
                     .arg(w2_q.device_ptr(stream).0)
-                    .arg(w2_s.device_ptr(stream).0)
+                    .arg(w2_sc.device_ptr(stream).0)
                     .arg(self.sub_out.device_ptr(stream).0)
                     .arg(n_toks as u32)
                     .arg(top_k as u32)
                     .arg(h as u32)
                     .arg(intermediate_size as u32)
-                    .arg(*w2_gs);
+                    .arg(*w2_global_scale);
                 // SAFETY: matches `laminar_moe_nvfp4_w2_combine`.
                 unsafe {
                     a2.launch(
@@ -3200,7 +3200,9 @@ impl CudaDecoderBackend {
                             w4a8_prefill_on,
                         )?;
                     }
-                    FfnSpec::DenseRelu2 { intermediate_size } => {
+                    FfnSpec::DenseRelu2 {
+                        intermediate_size, ..
+                    } => {
                         let Some(GenericFfnWeights::Dense(ref ffn)) = self.layers[l].ffn else {
                             unreachable!("validated dense FFN weights");
                         };
