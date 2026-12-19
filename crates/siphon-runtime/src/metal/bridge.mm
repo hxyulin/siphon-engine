@@ -12,6 +12,7 @@ struct SiphonMetalDevice {
 
 struct SiphonMetalLibrary {
     id<MTLLibrary> library;
+    bool is_metal4;
 };
 
 struct SiphonMetalPipeline {
@@ -133,10 +134,14 @@ SiphonMetalLibrary* siphon_metal_compile_source(
         // `__METAL_VERSION__ >= 400`, with automatic fallback to MSL 3.1 on M1-M4 / older macOS.
         const char* force_m3 = std::getenv("SIPHON_METAL3");
         const bool allow_m4 = (force_m3 == nullptr || std::strcmp(force_m3, "1") != 0);
+        bool used_m4 = false;
         if (allow_m4 && std::strstr(src, "__METAL_VERSION__ >= 400") != nullptr &&
             [dev->device supportsFamily:static_cast<MTLGPUFamily>(1010)]) {
             opts.languageVersion = static_cast<MTLLanguageVersion>((4u << 16) | 0u);
             lib = [dev->device newLibraryWithSource:ns_src options:opts error:&err];
+            if (lib) {
+                used_m4 = true;
+            }
         }
         if (!lib) {
             err = nil;
@@ -149,8 +154,13 @@ SiphonMetalLibrary* siphon_metal_compile_source(
         }
         auto* handle = new SiphonMetalLibrary();
         handle->library = lib;
+        handle->is_metal4 = used_m4;
         return handle;
     }
+}
+
+bool siphon_metal_library_is_metal4(const SiphonMetalLibrary* lib) {
+    return lib ? lib->is_metal4 : false;
 }
 
 void siphon_metal_library_destroy(SiphonMetalLibrary* lib) {

@@ -605,8 +605,8 @@ impl MuseGlimmerVramBudget {
             + part_slots * target.num_attention_heads * 2 * 4
             + logit_rows * target.vocab_size * 4
             + logit_rows * 4
-            + max_chunk * (max_k / 2)
-            + max_chunk * (max_k / 16)
+            + (max_chunk * (max_k / 2) + max_chunk * (max_k / 16))
+                .max(max_chunk * inter.max(h) + 1)
             + max_chunk * 4
             + (max_df_slots
                 + max_df_slots * max_df_cand

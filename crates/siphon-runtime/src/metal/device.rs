@@ -53,6 +53,7 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> *mut SiphonMetalLibrary;
+    fn siphon_metal_library_is_metal4(lib: *const SiphonMetalLibrary) -> bool;
     fn siphon_metal_library_destroy(lib: *mut SiphonMetalLibrary);
 
     fn siphon_metal_pipeline_create(
@@ -271,6 +272,16 @@ impl MetalDevice {
 /// Compiled Metal shader library (`MTLLibrary`).
 pub struct MetalLibrary {
     raw: NonNull<SiphonMetalLibrary>,
+}
+
+impl MetalLibrary {
+    /// Returns `true` when this library was compiled with Metal 4.0 (`__METAL_VERSION__ >= 400`)
+    /// on an Apple10+ GPU with hardware Neural Accelerators.
+    #[must_use]
+    pub fn is_metal4(&self) -> bool {
+        // SAFETY: `self.raw` is a live `SiphonMetalLibrary` owned by `self`.
+        unsafe { siphon_metal_library_is_metal4(self.raw.as_ptr()) }
+    }
 }
 
 // SAFETY: `MTLLibrary` is immutable and thread-safe.

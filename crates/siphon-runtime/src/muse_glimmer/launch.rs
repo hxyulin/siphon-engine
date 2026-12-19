@@ -32,6 +32,10 @@ pub(super) struct MgKernels {
     pub(super) gemm_nvfp4_w4a4_prefill: CudaFunction,
     pub(super) gemm_nvfp4_w4a4_prefill_qkvg: CudaFunction,
     pub(super) gemm_nvfp4_w4a4_prefill_gate_up_swiglu: CudaFunction,
+    pub(super) quant_act_fp8_e4m3: CudaFunction,
+    pub(super) gemm_nvfp4_w4a8_prefill: CudaFunction,
+    pub(super) gemm_nvfp4_w4a8_prefill_qkvg: CudaFunction,
+    pub(super) gemm_nvfp4_w4a8_prefill_gate_up_swiglu: CudaFunction,
     pub(super) lm_head_nvfp4_w4a4: CudaFunction,
     pub(super) lm_head_nvfp4: CudaFunction,
     pub(super) gemm_bf16: CudaFunction,
@@ -79,6 +83,12 @@ impl MgKernels {
             gemm_nvfp4_w4a4_prefill_qkvg: f("mg_gemm_nvfp4_w4a4_prefill_qkvg_bf16")?,
             gemm_nvfp4_w4a4_prefill_gate_up_swiglu: f(
                 "mg_gemm_nvfp4_w4a4_prefill_gate_up_swiglu_bf16",
+            )?,
+            quant_act_fp8_e4m3: f("mg_quant_act_fp8_e4m3")?,
+            gemm_nvfp4_w4a8_prefill: f("mg_gemm_nvfp4_w4a8_prefill_bf16")?,
+            gemm_nvfp4_w4a8_prefill_qkvg: f("mg_gemm_nvfp4_w4a8_prefill_qkvg_bf16")?,
+            gemm_nvfp4_w4a8_prefill_gate_up_swiglu: f(
+                "mg_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16",
             )?,
             lm_head_nvfp4_w4a4: f("mg_lm_head_nvfp4_w4a4_f32")?,
             lm_head_nvfp4: f("mg_lm_head_nvfp4_f32")?,
@@ -714,6 +724,148 @@ pub(super) fn launch_nvfp4_w4a4_gate_up_swiglu(
                 ),
             )
         }
+    }
+}
+
+pub(super) fn launch_quant_act_fp8_e4m3(
+    stream: &CudaStream,
+    func: &CudaFunction,
+    x: u64,
+    x_fp8: u64,
+    x_scale: u64,
+    m: usize,
+    k: usize,
+) -> Result<()> {
+    let mut a = KernelArgs::default();
+    a.arg(x).arg(x_fp8).arg(x_scale).arg(m as u32).arg(k as u32);
+    // SAFETY: matches `mg_quant_act_fp8_e4m3` (grid=(m,1,1), block=(256,1,1)).
+    unsafe { a.launch(stream, func, lcfg((m as u32, 1, 1), (256, 1, 1))) }
+}
+
+pub(super) fn launch_nvfp4_w4a8_prefill_linear(
+    stream: &CudaStream,
+    kernels: &MgKernels,
+    x_fp8: u64,
+    x_scale: u64,
+    w: &Nvfp4Linear,
+    y: u64,
+    m: usize,
+) -> Result<()> {
+    let mut a = KernelArgs::default();
+    a.arg(x_fp8)
+        .arg(x_scale)
+        .arg(w.w_u8.device_ptr(stream).0)
+        .arg(w.sc_u8.device_ptr(stream).0)
+        .arg(y)
+        .arg(w.gs2)
+        .arg(m as u32)
+        .arg(w.out_dim as u32)
+        .arg(w.in_dim as u32);
+    // SAFETY: matches `mg_gemm_nvfp4_w4a8_prefill_bf16` (BM=128, BN=128, BK=64, 256t).
+    unsafe {
+        a.launch(
+            stream,
+            &kernels.gemm_nvfp4_w4a8_prefill,
+            lcfg(
+                (
+                    (w.out_dim as u32).div_ceil(128),
+                    (m as u32).div_ceil(128),
+                    1,
+                ),
+                (256, 1, 1),
+            ),
+        )
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+pub(super) fn launch_nvfp4_w4a8_prefill_qkvg(
+    stream: &CudaStream,
+    kernels: &MgKernels,
+    x_fp8: u64,
+    x_scale: u64,
+    wq: &Nvfp4Linear,
+    wk: &Nvfp4Linear,
+    wv: &Nvfp4Linear,
+    wg: &Nvfp4Linear,
+    yq: u64,
+    yk: u64,
+    yv: u64,
+    yg: u64,
+    m: usize,
+) -> Result<()> {
+    let mut a = KernelArgs::default();
+    a.arg(x_fp8)
+        .arg(x_scale)
+        .arg(wq.w_u8.device_ptr(stream).0)
+        .arg(wq.sc_u8.device_ptr(stream).0)
+        .arg(wk.w_u8.device_ptr(stream).0)
+        .arg(wk.sc_u8.device_ptr(stream).0)
+        .arg(wv.w_u8.device_ptr(stream).0)
+        .arg(wv.sc_u8.device_ptr(stream).0)
+        .arg(wg.w_u8.device_ptr(stream).0)
+        .arg(wg.sc_u8.device_ptr(stream).0)
+        .arg(yq)
+        .arg(yk)
+        .arg(yv)
+        .arg(yg)
+        .arg(wq.gs2)
+        .arg(wk.gs2)
+        .arg(wv.gs2)
+        .arg(wg.gs2)
+        .arg(m as u32)
+        .arg(wq.out_dim as u32)
+        .arg(wk.out_dim as u32)
+        .arg(wq.in_dim as u32);
+    let gx = (wq.out_dim as u32).div_ceil(128) * 2 + (wk.out_dim as u32).div_ceil(128) * 2;
+    // SAFETY: matches `mg_gemm_nvfp4_w4a8_prefill_qkvg_bf16` (BM=128, BN=128, BK=64, 256t).
+    unsafe {
+        a.launch(
+            stream,
+            &kernels.gemm_nvfp4_w4a8_prefill_qkvg,
+            lcfg((gx, (m as u32).div_ceil(128), 1), (256, 1, 1)),
+        )
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+pub(super) fn launch_nvfp4_w4a8_prefill_gate_up_swiglu(
+    stream: &CudaStream,
+    kernels: &MgKernels,
+    x_fp8: u64,
+    x_scale: u64,
+    w_gate: &Nvfp4Linear,
+    w_up: &Nvfp4Linear,
+    y: u64,
+    m: usize,
+) -> Result<()> {
+    let mut a = KernelArgs::default();
+    a.arg(x_fp8)
+        .arg(x_scale)
+        .arg(w_gate.w_u8.device_ptr(stream).0)
+        .arg(w_gate.sc_u8.device_ptr(stream).0)
+        .arg(w_up.w_u8.device_ptr(stream).0)
+        .arg(w_up.sc_u8.device_ptr(stream).0)
+        .arg(y)
+        .arg(w_gate.gs2)
+        .arg(w_up.gs2)
+        .arg(m as u32)
+        .arg(w_gate.out_dim as u32)
+        .arg(w_gate.in_dim as u32);
+    // SAFETY: matches `mg_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16` (BM=128, BN=64, BK=64, 256t).
+    unsafe {
+        a.launch(
+            stream,
+            &kernels.gemm_nvfp4_w4a8_prefill_gate_up_swiglu,
+            lcfg(
+                (
+                    (w_gate.out_dim as u32).div_ceil(64),
+                    (m as u32).div_ceil(128),
+                    1,
+                ),
+                (256, 1, 1),
+            ),
+        )
     }
 }
 

@@ -55,6 +55,18 @@ const MAX_SWA_SNAPSHOTS: usize = 6;
 /// to admit a concurrent request into the shared global KV pool.
 const SHARED_KV_ACTIVE_HEADROOM: usize = 2048;
 
+/// Prefill GEMM activation quantization path selected for `M >= 32` target layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrefillPrecision {
+    /// Unquantized BF16 activations (W4A16 MMA, universal fallback).
+    W4a16,
+    /// Ada `sm_89+` 660-TFLOPS FP8 E4M3 activations (W4A8 FP16-accum MMA + FP32 outer accum).
+    W4a8,
+    /// Blackwell `sm_120a` 1,068-TFLOPS NVFP4 block-scaled activations (W4A4 MMA).
+    W4a4,
+}
+
+/// Complete NVIDIA CUDA runtime for Meta Muse Glimmer 1.5 (+ optional DFlash-2 & 1M NVFP4 KV).
 pub struct MuseGlimmerCudaModel {
     gpu: Gpu,
     cfg: MuseGlimmerConfig,
@@ -94,7 +106,7 @@ pub struct MuseGlimmerCudaModel {
     batch_pos_ids: CudaSlice<u32>,
     batch_slot_offsets: CudaSlice<u32>,
     use_w4a4: bool,
-    use_w4a4_mlp_prefill: bool,
+    prefill_prec: PrefillPrecision,
     lm_head_w4a4: bool,
     dflash: Option<Dflash2CudaState>,
     vision: Option<MuseGlimmerVisionCuda>,
@@ -193,13 +205,29 @@ impl MuseGlimmerCudaModel {
 
         let part_slots = MAX_MG_ATTN_PART_SLOTS.max(max_chunk);
         // Exact k256 Split-K W4A16 (0-ULP, 1.58-1.61 TB/s on RTX 5090) is default for decode on
-        // both sm_120a and sm_89; Blackwell QAT-exact W4A4 MLP prefill (601 TFLOPS) is default
-        // on sm_120a (opt-out via SIPHON_MG_W4A4_PREFILL=0); full W4A4 remains opt-in via
-        // SIPHON_MG_W4A4=1.
-        let use_w4a4 = gpu.arch_caps().block_scaled_mma
-            && std::env::var("SIPHON_MG_W4A4").ok().as_deref() == Some("1");
-        let use_w4a4_mlp_prefill = gpu.arch_caps().block_scaled_mma
+        // both sm_120a and sm_89; Blackwell QAT-exact W4A4 prefill (1,068 TFLOPS) is default on
+        // sm_120a (opt-out via SIPHON_MG_W4A4_PREFILL=0); Ada 660-TFLOPS W4A8 FP8-accum prefill is
+        // default on sm_89+ when W4A4 prefill is off (opt-out via SIPHON_MG_W4A8_PREFILL=0); full
+        // W4A4 remains opt-in via SIPHON_MG_W4A4=1.
+        let caps = gpu.arch_caps();
+        let supports_fp8 = caps.cc_major > 8 || (caps.cc_major == 8 && caps.cc_minor >= 9);
+        let use_w4a4 =
+            caps.block_scaled_mma && std::env::var("SIPHON_MG_W4A4").ok().as_deref() == Some("1");
+        let use_w4a4_mlp_prefill = caps.block_scaled_mma
             && std::env::var("SIPHON_MG_W4A4_PREFILL").ok().as_deref() != Some("0");
+        let use_w4a8_prefill = supports_fp8
+            && match std::env::var("SIPHON_MG_W4A8_PREFILL").ok().as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => !use_w4a4_mlp_prefill,
+            };
+        let prefill_prec = if use_w4a4_mlp_prefill {
+            PrefillPrecision::W4a4
+        } else if use_w4a8_prefill {
+            PrefillPrecision::W4a8
+        } else {
+            PrefillPrecision::W4a16
+        };
         let lm_head_w4a4 =
             use_w4a4 && std::env::var("SIPHON_MG_LMHEAD_W4A16").ok().as_deref() != Some("1");
         let dflash = match dflash_dir {
@@ -220,12 +248,24 @@ impl MuseGlimmerCudaModel {
 
         let (act_q_u8_len, act_q_sc_len, act_q_outer_len) = if use_w4a4 {
             let max_k = (5 * h).max(inter);
-            (max_chunk * (max_k / 2), max_chunk * (max_k / 16), max_chunk)
-        } else if use_w4a4_mlp_prefill {
-            let max_k = inter.max(h);
-            (max_chunk * (max_k / 2), max_chunk * (max_k / 16), max_chunk)
+            (
+                (max_chunk * (max_k / 2)).max(if prefill_prec == PrefillPrecision::W4a8 {
+                    max_chunk * inter.max(h)
+                } else {
+                    0
+                }),
+                max_chunk * (max_k / 16),
+                max_chunk,
+            )
         } else {
-            (1, 1, 1)
+            match prefill_prec {
+                PrefillPrecision::W4a4 => {
+                    let max_k = inter.max(h);
+                    (max_chunk * (max_k / 2), max_chunk * (max_k / 16), max_chunk)
+                }
+                PrefillPrecision::W4a8 => (max_chunk * inter.max(h), 1, max_chunk),
+                PrefillPrecision::W4a16 => (1, 1, 1),
+            }
         };
 
         let mut slots = Vec::with_capacity(max_batch);
@@ -262,7 +302,7 @@ impl MuseGlimmerCudaModel {
             batch_pos_ids: stream.alloc_zeros::<u32>(logit_rows)?,
             batch_slot_offsets: stream.alloc_zeros::<u32>(logit_rows)?,
             use_w4a4,
-            use_w4a4_mlp_prefill,
+            prefill_prec,
             lm_head_w4a4,
             gpu,
             cfg,

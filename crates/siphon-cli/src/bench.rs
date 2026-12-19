@@ -882,7 +882,7 @@ mod metal {
         reason = "complete macOS Metal Muse Glimmer 1.5 benchmark, parity check, and PPL eval"
     )]
     fn run_muse_glimmer(args: &Args) -> Result<()> {
-        use siphon::{SamplingParams, muse_glimmer::format_single_turn_prompt};
+        use siphon::{BatchModel, SamplingParams, muse_glimmer::format_single_turn_prompt};
         use siphon_runtime::metal::{MuseGlimmerKvMode, MuseGlimmerMetalModel, sample_logits};
         use tokenizers::Tokenizer;
 
@@ -916,22 +916,37 @@ mod metal {
         } else {
             MuseGlimmerKvMode::Nvfp4
         };
+        let batch = args.batch.clamp(1, 8);
         let capacity = args
             .capacity
-            .unwrap_or_else(|| (prompt_ids.len() + args.steps + 64).max(4096));
+            .unwrap_or_else(|| ((prompt_ids.len() + args.steps + 64) * batch).max(4096));
 
-        let mut model =
-            MuseGlimmerMetalModel::new(&args.model_dir, args.dflash.as_deref(), kv_mode, capacity)?;
+        let mut model = MuseGlimmerMetalModel::new_batched(
+            &args.model_dir,
+            if batch > 1 {
+                None
+            } else {
+                args.dflash.as_deref()
+            },
+            kv_mode,
+            capacity,
+            batch,
+        )?;
         println!("Model: {}", model.config().summary_line());
         println!(
-            "Device: {} | KV: {:?} | DFlash-2: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {}",
+            "Device: {} | KV: {:?} | DFlash-2: {} | Batch: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {}",
             model.device_name(),
             model.kv_mode(),
-            args.dflash
-                .as_deref()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or("off"),
+            if batch > 1 {
+                "off (batch)"
+            } else {
+                args.dflash
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("off")
+            },
+            batch,
             model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             prompt_ids.len(),
             args.steps,
@@ -1033,6 +1048,70 @@ mod metal {
                 (spec_toks.len().saturating_sub(1)) as f64 / ((total_prop as f64 / 15.0).max(1.0)),
             );
             model.reset();
+        }
+
+        if batch > 1 {
+            let slots: Vec<usize> = (0..batch).collect();
+            let samplings = vec![sampling; batch];
+            let t_pre = Instant::now();
+            let mut cur = Vec::with_capacity(batch);
+            for s in 0..batch {
+                cur.push(model.prefill_slot(s, &prompt_ids, sampling)?);
+            }
+            let pre_dt = t_pre.elapsed().as_secs_f64();
+            let total_pre = prompt_ids.len() * batch;
+            println!(
+                "Batch Prefill (B={batch}): {total_pre} tok in {pre_dt:.3}s ({:.1} tok/s)",
+                total_pre as f64 / pre_dt.max(1e-9),
+            );
+
+            let decode_steps = args.steps.saturating_sub(1);
+            let mut slot0_toks = Vec::with_capacity(args.steps);
+            slot0_toks.push(cur[0]);
+            let t_dec = Instant::now();
+            for _ in 0..decode_steps {
+                cur = model.step_batch_tokens(&slots, &cur, &samplings)?;
+                slot0_toks.push(cur[0]);
+            }
+            let dec_dt = t_dec.elapsed().as_secs_f64();
+            let total_dec = decode_steps * batch;
+            let agg_tps = total_dec as f64 / dec_dt.max(1e-9);
+            let per_stream_tps = decode_steps as f64 / dec_dt.max(1e-9);
+            let ms_per_step = (dec_dt * 1e3) / decode_steps.max(1) as f64;
+            println!(
+                "Batch Decode (B={batch}): {total_dec} tok ({decode_steps} steps) in {dec_dt:.3}s | {agg_tps:.2} tok/s total | {per_stream_tps:.2} tok/s/stream | {ms_per_step:.2} ms/step",
+            );
+            if args.check_parity {
+                let mut ref_model = MuseGlimmerMetalModel::new(
+                    &args.model_dir,
+                    None,
+                    kv_mode,
+                    (prompt_ids.len() + args.steps + 64).max(4096),
+                )?;
+                let mut rng_r = args.seed;
+                let l0 = ref_model.prefill(&prompt_ids)?;
+                let mut ref_toks = Vec::with_capacity(args.steps);
+                let mut c = sample_logits(&l0, 0.0, 1.0, 0.0, &mut rng_r);
+                ref_toks.push(c);
+                for _ in 0..decode_steps {
+                    c = ref_model.step_greedy(c)?;
+                    ref_toks.push(c);
+                }
+                let matches = slot0_toks
+                    .iter()
+                    .zip(&ref_toks)
+                    .filter(|(a, b)| a == b)
+                    .count();
+                println!(
+                    "Batch Parity (slot 0 vs B=1 greedy): {matches}/{} exact matches",
+                    slot0_toks.len()
+                );
+            }
+            let text = tok
+                .decode(&slot0_toks, true)
+                .unwrap_or_else(|_| format!("{slot0_toks:?}"));
+            println!("--- Slot 0 Output ---\n{text}");
+            return Ok(());
         }
 
         // Timed Prefill + Decode

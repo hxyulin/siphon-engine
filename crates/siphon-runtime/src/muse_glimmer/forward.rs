@@ -11,12 +11,14 @@ use siphon::{
 use crate::{gpu::KernelArgs, host_sampling::sample_logits_host};
 
 use super::{
-    MAX_MG_LOGIT_ROWS, MuseGlimmerCudaModel,
+    MAX_MG_LOGIT_ROWS, MuseGlimmerCudaModel, PrefillPrecision,
     kv_pool::{ForwardKvMode, LayerKvCache},
     launch::{
         choose_attn_splits, launch_nvfp4_gate_up_swiglu, launch_nvfp4_linear, launch_nvfp4_qkvg,
         launch_nvfp4_qkvg_gemv, launch_nvfp4_w4a4_gate_up_swiglu, launch_nvfp4_w4a4_linear,
-        launch_nvfp4_w4a4_qkvg, launch_post_norm_add_rmsnorm, launch_quant_act_nvfp4,
+        launch_nvfp4_w4a4_qkvg, launch_nvfp4_w4a8_prefill_gate_up_swiglu,
+        launch_nvfp4_w4a8_prefill_linear, launch_nvfp4_w4a8_prefill_qkvg,
+        launch_post_norm_add_rmsnorm, launch_quant_act_fp8_e4m3, launch_quant_act_nvfp4,
         launch_rmsnorm, lcfg,
     },
 };
@@ -192,7 +194,10 @@ impl MuseGlimmerCudaModel {
         let vocab = self.cfg.vocab_size;
         let stream = self.gpu.stream();
         let w4a4_on = self.use_w4a4 && n_toks > 1;
-        let w4a4_prefill_on = w4a4_on || (self.use_w4a4_mlp_prefill && n_toks >= 32);
+        let w4a4_prefill_on =
+            w4a4_on || (self.prefill_prec == PrefillPrecision::W4a4 && n_toks >= 32);
+        let w4a8_prefill_on =
+            !w4a4_prefill_on && self.prefill_prec == PrefillPrecision::W4a8 && n_toks >= 32;
         let aq_u8 = self.act_q_u8.device_ptr(stream).0;
         let aq_sc = self.act_q_sc.device_ptr(stream).0;
         let aq_out = self.act_q_outer.device_ptr(stream).0;
@@ -343,6 +348,31 @@ impl MuseGlimmerCudaModel {
                     self.gate_buf.device_ptr(stream).0,
                     n_toks,
                 )?;
+            } else if w4a8_prefill_on {
+                launch_quant_act_fp8_e4m3(
+                    stream,
+                    &self.kernels.quant_act_fp8_e4m3,
+                    self.normed.device_ptr(stream).0,
+                    aq_u8,
+                    aq_out,
+                    n_toks,
+                    h,
+                )?;
+                launch_nvfp4_w4a8_prefill_qkvg(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_out,
+                    &lw.q_proj,
+                    &lw.k_proj,
+                    &lw.v_proj,
+                    &lw.gate_proj,
+                    self.q_buf.device_ptr(stream).0,
+                    self.k_buf.device_ptr(stream).0,
+                    self.v_buf.device_ptr(stream).0,
+                    self.gate_buf.device_ptr(stream).0,
+                    n_toks,
+                )?;
             } else {
                 launch_nvfp4_qkvg(
                     stream,
@@ -385,6 +415,25 @@ impl MuseGlimmerCudaModel {
                     &self.kernels,
                     aq_u8,
                     aq_sc,
+                    aq_out,
+                    &lw.o_proj,
+                    self.sub_out.device_ptr(stream).0,
+                    n_toks,
+                )?;
+            } else if w4a8_prefill_on {
+                launch_quant_act_fp8_e4m3(
+                    stream,
+                    &self.kernels.quant_act_fp8_e4m3,
+                    self.attn_out.device_ptr(stream).0,
+                    aq_u8,
+                    aq_out,
+                    n_toks,
+                    lw.o_proj.in_dim,
+                )?;
+                launch_nvfp4_w4a8_prefill_linear(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
                     aq_out,
                     &lw.o_proj,
                     self.sub_out.device_ptr(stream).0,
@@ -434,7 +483,7 @@ impl MuseGlimmerCudaModel {
                     self.sub_out.device_ptr(stream).0,
                     1,
                 )?;
-            } else if w4a4_on || (self.use_w4a4_mlp_prefill && n_toks >= 32) {
+            } else if w4a4_prefill_on {
                 launch_quant_act_nvfp4(
                     stream,
                     &self.kernels.quant_act_nvfp4,
@@ -471,6 +520,44 @@ impl MuseGlimmerCudaModel {
                     &self.kernels,
                     aq_u8,
                     aq_sc,
+                    aq_out,
+                    &lw.mlp_down,
+                    self.sub_out.device_ptr(stream).0,
+                    n_toks,
+                )?;
+            } else if w4a8_prefill_on {
+                launch_quant_act_fp8_e4m3(
+                    stream,
+                    &self.kernels.quant_act_fp8_e4m3,
+                    self.normed.device_ptr(stream).0,
+                    aq_u8,
+                    aq_out,
+                    n_toks,
+                    h,
+                )?;
+                launch_nvfp4_w4a8_prefill_gate_up_swiglu(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
+                    aq_out,
+                    &lw.mlp_gate,
+                    &lw.mlp_up,
+                    self.mlp_act.device_ptr(stream).0,
+                    n_toks,
+                )?;
+                launch_quant_act_fp8_e4m3(
+                    stream,
+                    &self.kernels.quant_act_fp8_e4m3,
+                    self.mlp_act.device_ptr(stream).0,
+                    aq_u8,
+                    aq_out,
+                    n_toks,
+                    lw.mlp_down.in_dim,
+                )?;
+                launch_nvfp4_w4a8_prefill_linear(
+                    stream,
+                    &self.kernels,
+                    aq_u8,
                     aq_out,
                     &lw.mlp_down,
                     self.sub_out.device_ptr(stream).0,
