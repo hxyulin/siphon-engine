@@ -11,10 +11,13 @@ pub const E2M1_LUT: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 
-/// Converts an IEEE-style FP8 E4M3 byte (finite values) to `f32`.
+/// Converts an IEEE-style FP8 E4M3FN byte to `f32` (`0x7F`/`0xFF` NaN -> `0.0`).
 #[must_use]
 #[inline]
 pub fn fp8_e4m3_to_f32(b: u8) -> f32 {
+    if (b & 0x7F) == 0x7F {
+        return 0.0;
+    }
     let sign = (u32::from(b) & 0x80) << 24;
     let exp4 = (u32::from(b) >> 3) & 0xF;
     let mant = u32::from(b) & 0x7;
@@ -24,6 +27,59 @@ pub fn fp8_e4m3_to_f32(b: u8) -> f32 {
     } else {
         f32::from_bits(sign | ((exp4 + 120) << 23) | (mant << 20))
     }
+}
+
+/// Decodes an OCP UE8M0 power-of-two exponent scale byte (`2^(byte - 127)`; `0xFF` = NaN -> `0.0`).
+#[must_use]
+#[inline]
+pub const fn ue8m0_to_f32(byte: u8) -> f32 {
+    match byte {
+        0 => f32::from_bits(0x0040_0000), // 2^-127
+        255 => 0.0,
+        e => f32::from_bits((e as u32) << 23),
+    }
+}
+
+/// Dequantizes an OCP MXFP8 (`F8_E4M3` weights + `UE8M0` group-32 scales) 2D matrix into BF16.
+#[must_use]
+pub fn dequant_mxfp8_to_bf16(weights: &[u8], scales: &[u8], rows: usize, k: usize) -> Vec<bf16> {
+    let groups_per_row = k / 32;
+    let mut out = vec![bf16::ZERO; rows * k];
+    for r in 0..rows {
+        let w_row = &weights[r * k..(r + 1) * k];
+        let s_row = &scales[r * groups_per_row..(r + 1) * groups_per_row];
+        let o_row = &mut out[r * k..(r + 1) * k];
+        for (g, &sb) in s_row.iter().enumerate() {
+            let sc = ue8m0_to_f32(sb);
+            let base = g * 32;
+            for i in 0..32 {
+                o_row[base + i] = bf16::from_f32(fp8_e4m3_to_f32(w_row[base + i]) * sc);
+            }
+        }
+    }
+    out
+}
+
+/// Dequantizes a block-128×128 FP8-E4M3 2D matrix (`weight` + F32 `weight_scale_inv`) into BF16.
+#[must_use]
+pub fn dequant_fp8_b128_to_bf16(
+    weights: &[u8],
+    scales: &[f32],
+    rows: usize,
+    k: usize,
+) -> Vec<bf16> {
+    let sb_k = k.div_ceil(128);
+    let mut out = vec![bf16::ZERO; rows * k];
+    for r in 0..rows {
+        let sr = r / 128;
+        let w_row = &weights[r * k..(r + 1) * k];
+        let o_row = &mut out[r * k..(r + 1) * k];
+        for (c, (&wb, dst)) in w_row.iter().zip(o_row.iter_mut()).enumerate() {
+            let sc = scales[sr * sb_k + c / 128];
+            *dst = bf16::from_f32(fp8_e4m3_to_f32(wb) * sc);
+        }
+    }
+    out
 }
 
 /// Converts raw little-endian BF16 bit pattern to `f32`.
@@ -246,7 +302,27 @@ mod tests {
         assert_eq!(fp8_e4m3_to_f32(0x38), 1.0);
         assert_eq!(fp8_e4m3_to_f32(0x40), 2.0);
         assert_eq!(fp8_e4m3_to_f32(0xB8), -1.0);
+        assert!((fp8_e4m3_to_f32(0xBC) + 1.5).abs() < 1e-6);
+        assert_eq!(fp8_e4m3_to_f32(0x7F), 0.0);
+        assert_eq!(fp8_e4m3_to_f32(0xFF), 0.0);
         assert!((fp8_e4m3_to_f32(0x01) - 0.001_953_125).abs() < 1e-12);
+    }
+
+    #[test]
+    fn mxfp8_and_fp8_b128_dequant_match_ocp_spec() {
+        assert!((ue8m0_to_f32(127) - 1.0).abs() < 1e-6);
+        assert!((ue8m0_to_f32(129) - 4.0).abs() < 1e-6);
+        assert_eq!(ue8m0_to_f32(255), 0.0);
+
+        let mut w = [0x38u8; 64]; // 1.0 in E4M3
+        w[32] = 0xBC; // -1.5 in group 1
+        let s = [128u8, 129u8]; // 2.0, 4.0
+        let out = dequant_mxfp8_to_bf16(&w, &s, 1, 64);
+        assert!((out[0].to_f32() - 2.0).abs() < 1e-3);
+        assert!((out[32].to_f32() + 6.0).abs() < 1e-3);
+
+        let b128 = dequant_fp8_b128_to_bf16(&[0x38u8; 4], &[0.5f32], 2, 2);
+        assert!((b128[3].to_f32() - 0.5).abs() < 1e-3);
     }
 
     #[test]

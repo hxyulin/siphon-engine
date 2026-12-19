@@ -895,25 +895,8 @@ impl Qwen4Model {
         let sparse_verify = (old_pos + w) > self.config.indexer_budget;
         let fused_argmax = is_greedy;
         let vkey = (w, sparse_verify, fused_argmax);
-        let need_vcapture = !self
-            .verify
-            .as_ref()
-            .expect("verify runtime present")
-            .verify_graphs
-            .contains_key(&vkey);
-        if need_vcapture {
+        if self.ensure_verify_graph(w, sparse_verify, fused_argmax)? {
             captured_any_graph = true;
-            let label = format!("qwen4_verify_w{w}_{sparse_verify}_{fused_argmax}");
-            let stream = Arc::clone(&self.stream);
-            let graph = capture_graph(&stream, &label, || {
-                self.forward_verify(w, sparse_verify, fused_argmax)
-            })
-            .with_context(|| format!("capturing {label}"))?;
-            self.verify
-                .as_mut()
-                .expect("verify runtime present")
-                .verify_graphs
-                .insert(vkey, graph);
         }
         let use_gpu_accept = self.dflash2.is_none()
             && !used_lookup
@@ -925,11 +908,7 @@ impl Qwen4Model {
             captured_any_graph |= captured_commit;
         }
         if !is_greedy {
-            let mut pairs = [(sampling, 0usize); MAX_QWEN4_VERIFY];
-            for (r, slot_pair) in pairs.iter_mut().enumerate().take(w) {
-                *slot_pair = (sampling, old_pos + r);
-            }
-            self.sample_bufs.upload(&self.stream, &pairs[..w])?;
+            self.upload_verify_sampling(sampling, old_pos, w)?;
         }
         let t_verify_launch = if synced_before_verify {
             Instant::now()
@@ -1278,40 +1257,13 @@ impl Qwen4Model {
                 }
             }
             let fkey = (keep, sparse_mtp, next_head_mode, next_use_shortlist);
-            let need_fused_capture = !self
-                .mtp
-                .as_ref()
-                .expect("checked is_some")
-                .fused_graphs
-                .contains_key(&fkey);
-            if need_fused_capture {
-                let label = format!(
-                    "qwen4_mtp_fused_r{keep}_s{}_m{}_v{}",
-                    usize::from(sparse_mtp),
-                    next_head_mode.tag(),
-                    usize::from(next_use_shortlist)
-                );
-                let stream = Arc::clone(&self.stream);
-                let graph = capture_graph(&stream, &label, || {
-                    self.mtp_forward(
-                        keep,
-                        true,
-                        sparse_mtp,
-                        true,
-                        next_head_mode,
-                        next_shortlist,
-                        false,
-                        false,
-                        true,
-                    )
-                })
-                .with_context(|| format!("capturing {label}"))?;
-                self.mtp
-                    .as_mut()
-                    .expect("checked is_some")
-                    .fused_graphs
-                    .insert(fkey, graph);
-            }
+            let need_fused_capture = self.ensure_mtp_fused_graph(
+                keep,
+                sparse_mtp,
+                next_head_mode,
+                next_shortlist,
+                true,
+            )?;
             if let Some(verify) = &self.verify {
                 verify.ev_phc_start.record(&self.stream)?;
             }
@@ -1336,23 +1288,16 @@ impl Qwen4Model {
                 mtp.prev_phase_c_clean = had_commit_graph && !need_fused_capture;
             }
             if !precommitted_devslot {
-                if use_gpu_accept {
-                    self.verify
-                        .as_ref()
-                        .expect("verify runtime present")
-                        .commit_devslot_graphs
-                        .launch(&false)?;
-                } else if leaf_won && let Some((bp, _)) = leaf_branch {
-                    self.commit_verify_leaf(
-                        bp,
-                        w - 1,
-                        old_pos,
-                        &verify_tokens[..keep],
-                        overlap_aux,
-                    )?;
-                } else {
-                    self.commit_verify_slot(slot, &verify_tokens[..keep], overlap_aux)?;
-                }
+                self.commit_target_verify(
+                    use_gpu_accept,
+                    leaf_branch,
+                    leaf_won,
+                    slot,
+                    w,
+                    old_pos,
+                    &verify_tokens[..keep],
+                    overlap_aux,
+                )?;
                 if overlap_aux && !use_gpu_accept {
                     let verify = self.verify.as_mut().expect("verify runtime present");
                     verify.commit_done_event.record(&self.aux_stream)?;
@@ -1362,28 +1307,19 @@ impl Qwen4Model {
         } else {
             if precommitted_devslot {
                 self.wait_aux_commit()?;
-            } else if use_gpu_accept {
-                self.verify
-                    .as_ref()
-                    .expect("verify runtime present")
-                    .commit_devslot_graphs
-                    .launch(&false)?;
-            } else if leaf_won && let Some((bp, _)) = leaf_branch {
-                self.commit_verify_leaf(bp, w - 1, old_pos, &verify_tokens[..keep], false)?;
             } else {
-                self.commit_verify_slot(slot, &verify_tokens[..keep], false)?;
-            }
-            if let Some(dflash2) = &mut self.dflash2 {
-                dflash2.commit_verify_taps(
-                    &self.stream,
-                    &self.linear,
-                    &self.ops,
-                    keep,
+                self.commit_target_verify(
+                    use_gpu_accept,
+                    leaf_branch,
+                    leaf_won,
+                    slot,
+                    w,
                     old_pos,
+                    &verify_tokens[..keep],
                     false,
                 )?;
-                dflash2.note_tokens(&self.stream, &self.weights.lm_head, &[tokens[keep - 1]])?;
             }
+            self.commit_dflash2_verify_taps(keep, old_pos, false, Some(&[tokens[keep - 1]]))?;
             self.pos = old_pos + keep;
 
             // Synchronize MTP state cleanly with real target hidden states.
@@ -1498,39 +1434,7 @@ impl Qwen4Model {
                 .memcpy_htod(&[bp_i32], &mut verify.branch_parent_dev)?;
         }
         let sparse_verify = (old_pos + w) > self.config.indexer_budget;
-        let fused_argmax = sampling.is_greedy();
-        let vkey = (w, sparse_verify, fused_argmax);
-        let need_vcapture = !self
-            .verify
-            .as_ref()
-            .expect("verify runtime present")
-            .verify_graphs
-            .contains_key(&vkey);
-        if need_vcapture {
-            let label = format!("qwen4_verify_w{w}_{sparse_verify}_{fused_argmax}");
-            let stream = Arc::clone(&self.stream);
-            let graph = capture_graph(&stream, &label, || {
-                self.forward_verify(w, sparse_verify, fused_argmax)
-            })
-            .with_context(|| format!("capturing {label}"))?;
-            self.verify
-                .as_mut()
-                .expect("verify runtime present")
-                .verify_graphs
-                .insert(vkey, graph);
-        }
-        if !sampling.is_greedy() {
-            let mut pairs = [(sampling, 0usize); MAX_QWEN4_VERIFY];
-            for (r, slot_pair) in pairs.iter_mut().enumerate().take(w) {
-                *slot_pair = (sampling, old_pos + r);
-            }
-            self.sample_bufs.upload(&self.stream, &pairs[..w])?;
-        }
-        self.verify
-            .as_ref()
-            .expect("verify runtime present")
-            .verify_graphs
-            .launch(&vkey)?;
+        self.launch_verify_with_sampling(w, old_pos, sparse_verify, sampling)?;
 
         let mut raw_draft = [0i32; MAX_QWEN4_DFLASH2_DRAFT];
         let mut target_preds = [0u32; MAX_QWEN4_VERIFY];
@@ -1579,26 +1483,9 @@ impl Qwen4Model {
         self.aux_stream.wait(&self.fork_event)?;
         self.commit_verify_slot(slot, &verify_tokens[..keep], true)?;
         self.join_event.record(&self.aux_stream)?;
-        if let Some(dflash2) = &mut self.dflash2 {
-            dflash2.commit_verify_taps(
-                &self.stream,
-                &self.linear,
-                &self.ops,
-                keep,
-                old_pos,
-                false,
-            )?;
-            dflash2.note_tokens(
-                &self.stream,
-                &self.weights.lm_head,
-                &[target_preds[accepted]],
-            )?;
-        }
+        self.commit_dflash2_verify_taps(keep, old_pos, false, Some(&[target_preds[accepted]]))?;
         self.stream.wait(&self.join_event)?;
-        if let Some(mtp) = &mut self.mtp {
-            mtp.prompt_lookup.observe_slice(&verify_tokens[..keep]);
-        }
-        self.pos = old_pos + keep;
+        self.advance_spec_pos(old_pos, &verify_tokens[..keep]);
 
         Ok(SpecStepResult {
             tokens: outcome.emitted,
@@ -1837,39 +1724,7 @@ impl Qwen4Model {
                 .memcpy_htod(&[bp_i32], &mut verify.branch_parent_dev)?;
         }
         let sparse_verify = (old_pos + w) > self.config.indexer_budget;
-        let fused_argmax = sampling.is_greedy();
-        let vkey = (w, sparse_verify, fused_argmax);
-        let need_vcapture = !self
-            .verify
-            .as_ref()
-            .expect("verify runtime present")
-            .verify_graphs
-            .contains_key(&vkey);
-        if need_vcapture {
-            let label = format!("qwen4_verify_w{w}_{sparse_verify}_{fused_argmax}");
-            let stream = Arc::clone(&self.stream);
-            let graph = capture_graph(&stream, &label, || {
-                self.forward_verify(w, sparse_verify, fused_argmax)
-            })
-            .with_context(|| format!("capturing {label}"))?;
-            self.verify
-                .as_mut()
-                .expect("verify runtime present")
-                .verify_graphs
-                .insert(vkey, graph);
-        }
-        if !sampling.is_greedy() {
-            let mut pairs = [(sampling, 0usize); MAX_QWEN4_VERIFY];
-            for (r, slot_pair) in pairs.iter_mut().enumerate().take(w) {
-                *slot_pair = (sampling, old_pos + r);
-            }
-            self.sample_bufs.upload(&self.stream, &pairs[..w])?;
-        }
-        self.verify
-            .as_ref()
-            .expect("verify runtime present")
-            .verify_graphs
-            .launch(&vkey)?;
+        self.launch_verify_with_sampling(w, old_pos, sparse_verify, sampling)?;
 
         let mut t1_host = [0u32; 1];
         let mut raw_tail = [0i32; MAX_QWEN4_DFLASH2_DRAFT];
@@ -1944,28 +1799,11 @@ impl Qwen4Model {
             self.aux_stream.wait(&self.fork_event)?;
         }
         self.commit_verify_slot(slot, &verify_tokens[..keep], overlap_aux)?;
-        if let Some(dflash2) = &mut self.dflash2 {
-            let commit_stream = if overlap_aux {
-                &self.aux_stream
-            } else {
-                &self.stream
-            };
-            dflash2.commit_verify_taps(
-                commit_stream,
-                &self.linear,
-                &self.ops,
-                keep,
-                old_pos,
-                overlap_aux,
-            )?;
-        }
+        self.commit_dflash2_verify_taps(keep, old_pos, overlap_aux, None)?;
         if overlap_aux {
             self.join_event.record(&self.aux_stream)?;
         }
-        if let Some(mtp) = &mut self.mtp {
-            mtp.prompt_lookup.observe_slice(&verify_tokens[..keep]);
-        }
-        self.pos = old_pos + keep;
+        self.advance_spec_pos(old_pos, &verify_tokens[..keep]);
 
         // Simultaneously fuse MTP KV sync (`verify_hyper[..keep-1], draft[..accepted]`) + next
         // round's `T1` proposal (`verify_hyper[slot], bonus`) into one captured `keep`-row graph!
@@ -1995,39 +1833,7 @@ impl Qwen4Model {
             MtpHeadMode::FullLogits
         };
         let fkey = (keep, sparse_mtp, dmtp_fused_mode, false);
-        let need_fused_capture = !self
-            .mtp
-            .as_ref()
-            .expect("checked is_some")
-            .fused_graphs
-            .contains_key(&fkey);
-        if need_fused_capture {
-            let label = format!(
-                "qwen4_mtp_fused_r{keep}_s{}_m{}_v0",
-                usize::from(sparse_mtp),
-                dmtp_fused_mode.tag()
-            );
-            let stream = Arc::clone(&self.stream);
-            let graph = capture_graph(&stream, &label, || {
-                self.mtp_forward(
-                    keep,
-                    true,
-                    sparse_mtp,
-                    true,
-                    dmtp_fused_mode,
-                    None,
-                    false,
-                    false,
-                    false,
-                )
-            })
-            .with_context(|| format!("capturing {label}"))?;
-            self.mtp
-                .as_mut()
-                .expect("checked is_some")
-                .fused_graphs
-                .insert(fkey, graph);
-        }
+        let _ = self.ensure_mtp_fused_graph(keep, sparse_mtp, dmtp_fused_mode, None, false)?;
         self.mtp
             .as_ref()
             .expect("checked is_some")
@@ -2055,6 +1861,178 @@ impl Qwen4Model {
             drafted: active_draft,
             accepted,
         })
+    }
+
+    fn ensure_verify_graph(
+        &mut self,
+        w: usize,
+        sparse_verify: bool,
+        fused_argmax: bool,
+    ) -> anyhow::Result<bool> {
+        let vkey = (w, sparse_verify, fused_argmax);
+        let need_capture = !self
+            .verify
+            .as_ref()
+            .expect("verify runtime present")
+            .verify_graphs
+            .contains_key(&vkey);
+        if need_capture {
+            let label = format!("qwen4_verify_w{w}_{sparse_verify}_{fused_argmax}");
+            let stream = Arc::clone(&self.stream);
+            let graph = capture_graph(&stream, &label, || {
+                self.forward_verify(w, sparse_verify, fused_argmax)
+            })
+            .with_context(|| format!("capturing {label}"))?;
+            self.verify
+                .as_mut()
+                .expect("verify runtime present")
+                .verify_graphs
+                .insert(vkey, graph);
+        }
+        Ok(need_capture)
+    }
+
+    fn upload_verify_sampling(
+        &mut self,
+        sampling: Sampling,
+        old_pos: usize,
+        w: usize,
+    ) -> anyhow::Result<()> {
+        let mut pairs = [(sampling, 0usize); MAX_QWEN4_VERIFY];
+        for (r, slot_pair) in pairs.iter_mut().enumerate().take(w) {
+            *slot_pair = (sampling, old_pos + r);
+        }
+        self.sample_bufs.upload(&self.stream, &pairs[..w])
+    }
+
+    fn launch_verify_with_sampling(
+        &mut self,
+        w: usize,
+        old_pos: usize,
+        sparse_verify: bool,
+        sampling: Sampling,
+    ) -> anyhow::Result<()> {
+        let fused_argmax = sampling.is_greedy();
+        let _ = self.ensure_verify_graph(w, sparse_verify, fused_argmax)?;
+        if !fused_argmax {
+            self.upload_verify_sampling(sampling, old_pos, w)?;
+        }
+        self.verify
+            .as_ref()
+            .expect("verify runtime present")
+            .verify_graphs
+            .launch(&(w, sparse_verify, fused_argmax))
+    }
+
+    fn ensure_mtp_fused_graph(
+        &mut self,
+        keep: usize,
+        sparse_mtp: bool,
+        head_mode: MtpHeadMode,
+        shortlist: Option<(usize, usize)>,
+        use_devslot: bool,
+    ) -> anyhow::Result<bool> {
+        let use_shortlist = shortlist.is_some();
+        let fkey = (keep, sparse_mtp, head_mode, use_shortlist);
+        let need_capture = !self
+            .mtp
+            .as_ref()
+            .expect("checked is_some")
+            .fused_graphs
+            .contains_key(&fkey);
+        if need_capture {
+            let label = format!(
+                "qwen4_mtp_fused_r{keep}_s{}_m{}_v{}",
+                usize::from(sparse_mtp),
+                head_mode.tag(),
+                usize::from(use_shortlist)
+            );
+            let stream = Arc::clone(&self.stream);
+            let graph = capture_graph(&stream, &label, || {
+                self.mtp_forward(
+                    keep,
+                    true,
+                    sparse_mtp,
+                    true,
+                    head_mode,
+                    shortlist,
+                    false,
+                    false,
+                    use_devslot,
+                )
+            })
+            .with_context(|| format!("capturing {label}"))?;
+            self.mtp
+                .as_mut()
+                .expect("checked is_some")
+                .fused_graphs
+                .insert(fkey, graph);
+        }
+        Ok(need_capture)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches devslot, branch-leaf, or linear slot target verify commit"
+    )]
+    fn commit_target_verify(
+        &mut self,
+        use_gpu_accept: bool,
+        leaf_branch: Option<(usize, u32)>,
+        leaf_won: bool,
+        slot: usize,
+        w: usize,
+        old_pos: usize,
+        accepted_tokens: &[u32],
+        use_aux: bool,
+    ) -> anyhow::Result<()> {
+        if use_gpu_accept {
+            self.verify
+                .as_ref()
+                .expect("verify runtime present")
+                .commit_devslot_graphs
+                .launch(&false)?;
+        } else if leaf_won && let Some((bp, _)) = leaf_branch {
+            self.commit_verify_leaf(bp, w - 1, old_pos, accepted_tokens, use_aux)?;
+        } else {
+            self.commit_verify_slot(slot, accepted_tokens, use_aux)?;
+        }
+        Ok(())
+    }
+
+    fn commit_dflash2_verify_taps(
+        &mut self,
+        keep: usize,
+        old_pos: usize,
+        use_aux: bool,
+        note_tokens: Option<&[u32]>,
+    ) -> anyhow::Result<()> {
+        if let Some(dflash2) = &mut self.dflash2 {
+            let commit_stream = if use_aux {
+                &self.aux_stream
+            } else {
+                &self.stream
+            };
+            dflash2.commit_verify_taps(
+                commit_stream,
+                &self.linear,
+                &self.ops,
+                keep,
+                old_pos,
+                use_aux,
+            )?;
+            if let Some(tokens) = note_tokens {
+                dflash2.note_tokens(&self.stream, &self.weights.lm_head, tokens)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_spec_pos(&mut self, old_pos: usize, accepted_tokens: &[u32]) {
+        if let Some(mtp) = &mut self.mtp {
+            mtp.prompt_lookup.observe_slice(accepted_tokens);
+        }
+        self.pos = old_pos + accepted_tokens.len();
     }
 
     pub(super) fn ensure_commit_ptr_tables(&mut self, use_aux: bool) -> anyhow::Result<()> {

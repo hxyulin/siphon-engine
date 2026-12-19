@@ -15,7 +15,7 @@
 //!   in pinned, device-mapped host RAM ([`HostMapped`], 0 VRAM) and reuses `draft_topk_*` +
 //!   `draft_select` (with `softcap = 0.0`) for both greedy and coupled Gumbel-max sampling.
 
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{CudaSlice, CudaStream, CudaView, DevicePtr};
@@ -23,12 +23,16 @@ use half::bf16;
 use serde_json::Value;
 use siphon::{Checkpoint, Qwen4Config};
 
+use super::{
+    compact_head::{CompactDraftHead, DFLASH2_COMPACT_CAP},
+    model::{DenseLinear, DenseProj, MAX_QWEN4_VERIFY},
+    weights::{HyperConnectionWeights, Loader as Qwen4Loader, Qwen4DenseMatrix},
+};
 use crate::{
     Gpu,
     dflash2_generic::Dflash2Spec,
     draft::rope_inv_freq_theta,
     gpu::{GraphCache, HostMapped, capture_graph},
-    nvfp4_host::parse_bf16_bytes,
     ops::{
         draft::{
             CONTROL, DEFAULT_DRAFT_TEMP_SCALE, DraftKernels, RACE_WORDS, TOP_K, TopkScratch,
@@ -38,253 +42,7 @@ use crate::{
         qwen4::Qwen4Ops,
         sample::Sampling,
     },
-    qwen4::{
-        model::{DenseLinear, DenseProj, MAX_QWEN4_VERIFY},
-        weights::{HyperConnectionWeights, Qwen4DenseMatrix, Qwen4Fp8Matrix, Qwen4Nvfp4Matrix},
-    },
 };
-
-/// Base L2-resident vocabulary rows kept in the compact DFlash 2 draft head
-/// (~64 MiB in FP8, ~36 MiB in NVFP4).
-const DFLASH2_BASE_VOCAB: usize = 32_768;
-
-/// Maximum per-sequence supplementary rows (`id >= DFLASH2_BASE_VOCAB`) appended to the compact
-/// draft head (special tokens + prompt/generated rare tokens).
-const DFLASH2_SUPP_MAX: usize = 512;
-
-/// Total rows allocated in the compact DFlash 2 draft head (`33,280` rows: ~65 MiB FP8,
-/// ~36.7 MiB NVFP4).
-const DFLASH2_COMPACT_CAP: usize = DFLASH2_BASE_VOCAB + DFLASH2_SUPP_MAX;
-
-/// Qwen 4 special token ID range always seeded into the compact draft head supplement.
-const QWEN4_SPECIAL_START: u32 = 248_044;
-const QWEN4_SPECIAL_END: u32 = 248_078;
-
-/// L2-resident compact FP8 or NVFP4 draft head (`32,768` base BPE tokens + up to `512` dynamic
-/// special/context tokens). Only used during drafting; target verify always evaluates the full
-/// exact vocabulary so target output distributions are 100% unchanged.
-struct CompactDraftHead {
-    head: Qwen4DenseMatrix,
-    map_dev: CudaSlice<i32>,
-    count_dev: CudaSlice<i32>,
-    supp_set: HashSet<u32>,
-    supp_len: usize,
-    base_vocab: usize,
-    cap: usize,
-    vocab_size: usize,
-}
-
-impl CompactDraftHead {
-    fn try_new(
-        stream: &Arc<CudaStream>,
-        lm_head: &Qwen4DenseMatrix,
-        vocab_size: usize,
-    ) -> anyhow::Result<Option<Self>> {
-        let base_vocab = DFLASH2_BASE_VOCAB;
-        let cap = DFLASH2_COMPACT_CAP;
-        ensure!(
-            lm_head.rows() >= vocab_size,
-            "compact draft head lm_head.rows={} < vocab_size={vocab_size}",
-            lm_head.rows()
-        );
-        let head = match lm_head {
-            Qwen4DenseMatrix::Fp8(fp8_head) => {
-                let k = fp8_head.k;
-                let mut q = stream.alloc_zeros::<u8>(cap * k)?;
-                let mut scale = stream.alloc_zeros::<f32>(cap)?;
-                stream.memcpy_dtod(
-                    &fp8_head.q.slice(..base_vocab * k),
-                    &mut q.slice_mut(..base_vocab * k),
-                )?;
-                stream.memcpy_dtod(
-                    &fp8_head.scale.slice(..base_vocab),
-                    &mut scale.slice_mut(..base_vocab),
-                )?;
-                Qwen4DenseMatrix::Fp8(Qwen4Fp8Matrix {
-                    q,
-                    scale,
-                    rows: cap,
-                    k,
-                })
-            }
-            Qwen4DenseMatrix::Int8(int8_head) => {
-                let k = int8_head.k;
-                let mut q = stream.alloc_zeros::<i8>(cap * k)?;
-                let mut scale = stream.alloc_zeros::<f32>(cap)?;
-                stream.memcpy_dtod(
-                    &int8_head.q.slice(..base_vocab * k),
-                    &mut q.slice_mut(..base_vocab * k),
-                )?;
-                stream.memcpy_dtod(
-                    &int8_head.scale.slice(..base_vocab),
-                    &mut scale.slice_mut(..base_vocab),
-                )?;
-                Qwen4DenseMatrix::Int8(super::weights::Qwen4Int8Matrix {
-                    q,
-                    scale,
-                    rows: cap,
-                    k,
-                })
-            }
-            Qwen4DenseMatrix::Nvfp4(nv_head) => {
-                let k = nv_head.k;
-                ensure!(
-                    k.is_multiple_of(16),
-                    "NVFP4 compact draft head requires k % 16 == 0, got {k}"
-                );
-                let half_k = k / 2;
-                let scale_k = k / 16;
-                let mut w = stream.alloc_zeros::<u8>(cap * half_k)?;
-                let mut s = stream.alloc_zeros::<u8>(cap * scale_k)?;
-                let mut s2 = stream.alloc_zeros::<f32>(cap)?;
-                stream.memcpy_dtod(
-                    &nv_head.w.slice(..base_vocab * half_k),
-                    &mut w.slice_mut(..base_vocab * half_k),
-                )?;
-                stream.memcpy_dtod(
-                    &nv_head.s.slice(..base_vocab * scale_k),
-                    &mut s.slice_mut(..base_vocab * scale_k),
-                )?;
-                stream.memcpy_dtod(
-                    &nv_head.s2.slice(..base_vocab),
-                    &mut s2.slice_mut(..base_vocab),
-                )?;
-                Qwen4DenseMatrix::Nvfp4(Box::new(Qwen4Nvfp4Matrix {
-                    w,
-                    s,
-                    s2,
-                    rows: cap,
-                    k,
-                }))
-            }
-            Qwen4DenseMatrix::Bf16 { .. } => return Ok(None),
-        };
-        let mut map_host = vec![0i32; cap];
-        for (i, slot) in map_host.iter_mut().take(base_vocab).enumerate() {
-            *slot = i32::try_from(i)?;
-        }
-        let map_dev = stream.clone_htod(&map_host)?;
-        let count_dev = stream.clone_htod(&[i32::try_from(base_vocab)?])?;
-        let mut me = Self {
-            head,
-            map_dev,
-            count_dev,
-            supp_set: HashSet::with_capacity(DFLASH2_SUPP_MAX),
-            supp_len: 0,
-            base_vocab,
-            cap,
-            vocab_size,
-        };
-        me.seed_specials(stream, lm_head)?;
-        Ok(Some(me))
-    }
-
-    fn seed_specials(
-        &mut self,
-        stream: &Arc<CudaStream>,
-        lm_head: &Qwen4DenseMatrix,
-    ) -> anyhow::Result<()> {
-        let end = QWEN4_SPECIAL_END.min(u32::try_from(self.vocab_size)?);
-        let specials: Vec<u32> = (QWEN4_SPECIAL_START..end).collect();
-        self.note_tokens(stream, lm_head, &specials)
-    }
-
-    fn reset(
-        &mut self,
-        stream: &Arc<CudaStream>,
-        lm_head: &Qwen4DenseMatrix,
-    ) -> anyhow::Result<()> {
-        self.supp_set.clear();
-        self.supp_len = 0;
-        stream.memcpy_htod(&[i32::try_from(self.base_vocab)?], &mut self.count_dev)?;
-        self.seed_specials(stream, lm_head)
-    }
-
-    fn note_tokens(
-        &mut self,
-        stream: &Arc<CudaStream>,
-        lm_head: &Qwen4DenseMatrix,
-        tokens: &[u32],
-    ) -> anyhow::Result<()> {
-        if self.supp_len >= DFLASH2_SUPP_MAX {
-            return Ok(());
-        }
-        if !matches!(
-            (&self.head, lm_head),
-            (Qwen4DenseMatrix::Fp8(_), Qwen4DenseMatrix::Fp8(_))
-                | (Qwen4DenseMatrix::Int8(_), Qwen4DenseMatrix::Int8(_))
-                | (Qwen4DenseMatrix::Nvfp4(_), Qwen4DenseMatrix::Nvfp4(_))
-        ) {
-            return Ok(());
-        }
-        let base_u32 = u32::try_from(self.base_vocab)?;
-        let vocab_u32 = u32::try_from(self.vocab_size)?;
-        let mut added = false;
-        for &tok in tokens {
-            if tok < base_u32 || tok >= vocab_u32 {
-                continue;
-            }
-            if self.supp_len >= DFLASH2_SUPP_MAX {
-                break;
-            }
-            if !self.supp_set.insert(tok) {
-                continue;
-            }
-            let row = self.base_vocab + self.supp_len;
-            let src_row = tok as usize;
-            match (&mut self.head, lm_head) {
-                (Qwen4DenseMatrix::Fp8(dst), Qwen4DenseMatrix::Fp8(src)) => {
-                    let k = dst.k;
-                    stream.memcpy_dtod(
-                        &src.q.slice(src_row * k..(src_row + 1) * k),
-                        &mut dst.q.slice_mut(row * k..(row + 1) * k),
-                    )?;
-                    stream.memcpy_dtod(
-                        &src.scale.slice(src_row..=src_row),
-                        &mut dst.scale.slice_mut(row..=row),
-                    )?;
-                }
-                (Qwen4DenseMatrix::Int8(dst), Qwen4DenseMatrix::Int8(src)) => {
-                    let k = dst.k;
-                    stream.memcpy_dtod(
-                        &src.q.slice(src_row * k..(src_row + 1) * k),
-                        &mut dst.q.slice_mut(row * k..(row + 1) * k),
-                    )?;
-                    stream.memcpy_dtod(
-                        &src.scale.slice(src_row..=src_row),
-                        &mut dst.scale.slice_mut(row..=row),
-                    )?;
-                }
-                (Qwen4DenseMatrix::Nvfp4(dst), Qwen4DenseMatrix::Nvfp4(src)) => {
-                    let half_k = dst.k / 2;
-                    let scale_k = dst.k / 16;
-                    stream.memcpy_dtod(
-                        &src.w.slice(src_row * half_k..(src_row + 1) * half_k),
-                        &mut dst.w.slice_mut(row * half_k..(row + 1) * half_k),
-                    )?;
-                    stream.memcpy_dtod(
-                        &src.s.slice(src_row * scale_k..(src_row + 1) * scale_k),
-                        &mut dst.s.slice_mut(row * scale_k..(row + 1) * scale_k),
-                    )?;
-                    stream.memcpy_dtod(
-                        &src.s2.slice(src_row..=src_row),
-                        &mut dst.s2.slice_mut(row..=row),
-                    )?;
-                }
-                _ => unreachable!("checked matching compact head format above"),
-            }
-            let tok_i32 = i32::try_from(tok)?;
-            stream.memcpy_htod(&[tok_i32], &mut self.map_dev.slice_mut(row..=row))?;
-            self.supp_len += 1;
-            added = true;
-        }
-        if added {
-            let count = i32::try_from(self.base_vocab + self.supp_len)?;
-            stream.memcpy_htod(&[count], &mut self.count_dev)?;
-        }
-        Ok(())
-    }
-}
 
 /// Block size of Qwen 4 DFlash 2 (1 anchor row + 7 mask rows).
 pub const DFLASH2_BLOCK: usize = 8;
@@ -441,40 +199,6 @@ pub struct Qwen4Dflash2Weights {
     pub selector_predecessor: HostMapped<bf16>,
     /// Successor codebook, BF16 `[vocab_size, 256]` in pinned mapped host RAM (0 VRAM).
     pub selector_successor: HostMapped<bf16>,
-}
-
-struct DflashLoader<'a> {
-    checkpoint: &'a Checkpoint,
-    stream: &'a Arc<CudaStream>,
-}
-
-impl DflashLoader<'_> {
-    fn bf16_host(&self, name: &str, expected_shape: &[usize]) -> anyhow::Result<Vec<bf16>> {
-        let bytes = parse_bf16_bytes(self.checkpoint, name, expected_shape)?;
-        Ok(bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| bf16::from_le_bytes(c))
-            .collect())
-    }
-
-    fn bf16(&self, name: &str, expected_shape: &[usize]) -> anyhow::Result<CudaSlice<bf16>> {
-        let vals = self.bf16_host(name, expected_shape)?;
-        self.stream
-            .clone_htod(&vals)
-            .with_context(|| format!("uploading {name}"))
-    }
-
-    fn bf16_mapped(
-        &self,
-        name: &str,
-        expected_shape: &[usize],
-    ) -> anyhow::Result<HostMapped<bf16>> {
-        let vals = self.bf16_host(name, expected_shape)?;
-        HostMapped::new(self.stream, &vals)
-            .with_context(|| format!("allocating HostMapped buffer for {name}"))
-    }
 }
 
 fn json_usize(v: &Value, pointer: &str) -> anyhow::Result<usize> {
@@ -686,10 +410,7 @@ impl Qwen4Dflash2Weights {
         );
 
         let checkpoint = Checkpoint::open(dir)?;
-        let loader = DflashLoader {
-            checkpoint: &checkpoint,
-            stream,
-        };
+        let loader = Qwen4Loader::new(&checkpoint, stream);
 
         let num_taps = target_layer_ids.len();
         let q_dim = num_attention_heads * head_dim;
@@ -697,41 +418,11 @@ impl Qwen4Dflash2Weights {
         let hc_h = hc_count * hidden_size;
         let conv_coeffs = 2 * DFLASH2_CONV_TAPS * (hidden_size / DFLASH2_CONV_GROUP);
 
-        let load_hc = |prefix: &str, with_inject: bool| -> anyhow::Result<HyperConnectionWeights> {
-            Ok(HyperConnectionWeights {
-                hc_norm: loader.bf16(&format!("{prefix}.hc_norm.weight"), &[hc_h])?,
-                input_mix_down: Qwen4DenseMatrix::bf16(
-                    loader.bf16(
-                        &format!("{prefix}.input_mix_weight_down.weight"),
-                        &[hc_lowrank, hc_h],
-                    )?,
-                    hc_lowrank,
-                    hc_h,
-                ),
-                input_mix_up: Qwen4DenseMatrix::bf16(
-                    loader.bf16(
-                        &format!("{prefix}.input_mix_weight_up.weight"),
-                        &[hc_h, hc_lowrank],
-                    )?,
-                    hc_h,
-                    hc_lowrank,
-                ),
-                block_inject: if with_inject {
-                    Some(loader.bf16(
-                        &format!("{prefix}.block_inject_weight.weight"),
-                        &[hc_count, hc_h],
-                    )?)
-                } else {
-                    None
-                },
-            })
+        let load_hc = |prefix: &str, with_inject: bool| {
+            loader.load_hc_dims(prefix, hc_count, hc_lowrank, hc_h, with_inject)
         };
 
-        let fc = Qwen4DenseMatrix::bf16(
-            loader.bf16("fc.weight", &[hidden_size, num_taps * hidden_size])?,
-            hidden_size,
-            num_taps * hidden_size,
-        );
+        let fc = loader.dense_bf16("fc.weight", hidden_size, num_taps * hidden_size)?;
         let hidden_norm = loader.bf16("hidden_norm.weight", &[hidden_size])?;
         let use_final_hc_mixer = use_hc
             && c.pointer("/dflash_config/use_final_hc_mixer")
@@ -756,19 +447,12 @@ impl Qwen4Dflash2Weights {
                 .unwrap_or(f64::from(rms_norm_eps)) as f32;
             Some(DmtpT1ConditionerWeights {
                 norm: loader.bf16("mtp_prefix_conditioner.norm.weight", &[hidden_size])?,
-                down_proj: Qwen4DenseMatrix::bf16(
-                    loader.bf16(
-                        "mtp_prefix_conditioner.down_proj.weight",
-                        &[rank, hidden_size],
-                    )?,
+                down_proj: loader.dense_bf16(
+                    "mtp_prefix_conditioner.down_proj.weight",
                     rank,
                     hidden_size,
-                ),
-                proj: Qwen4DenseMatrix::bf16(
-                    loader.bf16("mtp_prefix_conditioner.proj.weight", &[hidden_size, rank])?,
-                    hidden_size,
-                    rank,
-                ),
+                )?,
+                proj: loader.dense_bf16("mtp_prefix_conditioner.proj.weight", hidden_size, rank)?,
                 rank,
                 eps,
             })
@@ -786,14 +470,11 @@ impl Qwen4Dflash2Weights {
                         &format!("{p}{name}.base_kernel"),
                         &[2, DFLASH2_CONV_TAPS, hidden_size],
                     )?,
-                    kernel_projection: Qwen4DenseMatrix::bf16(
-                        loader.bf16(
-                            &format!("{p}{name}.kernel_projection.weight"),
-                            &[conv_coeffs, hidden_size],
-                        )?,
+                    kernel_projection: loader.dense_bf16(
+                        &format!("{p}{name}.kernel_projection.weight"),
                         conv_coeffs,
                         hidden_size,
-                    ),
+                    )?,
                 })
             };
             let (input_layernorm, post_attention_layernorm, attn_hc, mlp_hc) = if use_hc {
@@ -815,14 +496,11 @@ impl Qwen4Dflash2Weights {
                 )
             };
             let output_gate_proj = if use_attn_output_gate {
-                Some(Qwen4DenseMatrix::bf16(
-                    loader.bf16(
-                        &format!("{attn}output_gate_proj.weight"),
-                        &[q_dim, hidden_size],
-                    )?,
+                Some(loader.dense_bf16(
+                    &format!("{attn}output_gate_proj.weight"),
                     q_dim,
                     hidden_size,
-                ))
+                )?)
             } else {
                 None
             };
@@ -833,65 +511,37 @@ impl Qwen4Dflash2Weights {
                 mlp_hc,
                 attention_conv: load_conv("attention_conv")?,
                 mlp_conv: load_conv("mlp_conv")?,
-                q_proj: Qwen4DenseMatrix::bf16(
-                    loader.bf16(&format!("{attn}q_proj.weight"), &[q_dim, hidden_size])?,
-                    q_dim,
-                    hidden_size,
-                ),
+                q_proj: loader.dense_bf16(&format!("{attn}q_proj.weight"), q_dim, hidden_size)?,
                 output_gate_proj,
-                k_proj: Qwen4DenseMatrix::bf16(
-                    loader.bf16(&format!("{attn}k_proj.weight"), &[kv_dim, hidden_size])?,
-                    kv_dim,
-                    hidden_size,
-                ),
-                v_proj: Qwen4DenseMatrix::bf16(
-                    loader.bf16(&format!("{attn}v_proj.weight"), &[kv_dim, hidden_size])?,
-                    kv_dim,
-                    hidden_size,
-                ),
-                o_proj: Qwen4DenseMatrix::bf16(
-                    loader.bf16(&format!("{attn}o_proj.weight"), &[hidden_size, q_dim])?,
-                    hidden_size,
-                    q_dim,
-                ),
+                k_proj: loader.dense_bf16(&format!("{attn}k_proj.weight"), kv_dim, hidden_size)?,
+                v_proj: loader.dense_bf16(&format!("{attn}v_proj.weight"), kv_dim, hidden_size)?,
+                o_proj: loader.dense_bf16(&format!("{attn}o_proj.weight"), hidden_size, q_dim)?,
                 q_norm: loader.bf16(&format!("{attn}q_norm.weight"), &[head_dim])?,
                 k_norm: loader.bf16(&format!("{attn}k_norm.weight"), &[head_dim])?,
-                gate_proj: Qwen4DenseMatrix::bf16(
-                    loader.bf16(
-                        &format!("{p}mlp.gate_proj.weight"),
-                        &[intermediate_size, hidden_size],
-                    )?,
+                gate_proj: loader.dense_bf16(
+                    &format!("{p}mlp.gate_proj.weight"),
                     intermediate_size,
                     hidden_size,
-                ),
-                up_proj: Qwen4DenseMatrix::bf16(
-                    loader.bf16(
-                        &format!("{p}mlp.up_proj.weight"),
-                        &[intermediate_size, hidden_size],
-                    )?,
+                )?,
+                up_proj: loader.dense_bf16(
+                    &format!("{p}mlp.up_proj.weight"),
                     intermediate_size,
                     hidden_size,
-                ),
-                down_proj: Qwen4DenseMatrix::bf16(
-                    loader.bf16(
-                        &format!("{p}mlp.down_proj.weight"),
-                        &[hidden_size, intermediate_size],
-                    )?,
+                )?,
+                down_proj: loader.dense_bf16(
+                    &format!("{p}mlp.down_proj.weight"),
                     hidden_size,
                     intermediate_size,
-                ),
+                )?,
                 is_full_attention,
             });
         }
 
-        let selector_hidden_proj = Qwen4DenseMatrix::bf16(
-            loader.bf16(
-                "candidate_selector.hidden_projection.weight",
-                &[DFLASH2_SELECTOR_RANK, hidden_size],
-            )?,
+        let selector_hidden_proj = loader.dense_bf16(
+            "candidate_selector.hidden_projection.weight",
             DFLASH2_SELECTOR_RANK,
             hidden_size,
-        );
+        )?;
         let selector_predecessor = loader.bf16_mapped(
             "candidate_selector.predecessor_codebook",
             &[vocab_size, DFLASH2_SELECTOR_RANK],
@@ -1982,10 +1632,344 @@ impl Qwen4Dflash2Runtime {
         )
     }
 
+    /// Runs all 5 DFlash 2 / DMTP transformer layers with exact graph-capture launch order.
+    /// Returns whether `ds.hyper_normed` is already populated for the final DMTP HC mixer.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps unified 5-layer DFlash 2 / DMTP block graph capture order explicit"
+    )]
+    fn run_draft_layers(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        linear: &DenseLinear,
+        ops: &Qwen4Ops,
+        fp8_scratch: &mut Fp8Rows,
+        is_dmtp: bool,
+    ) -> anyhow::Result<bool> {
+        let w = &self.weights;
+        let h = w.hidden_size;
+        let hc_count = w.hc_count;
+        let lr = w.hc_lowrank;
+        let inter = w.intermediate_size;
+        let q_heads = w.num_attention_heads;
+        let kv_heads = w.num_key_value_heads;
+        let eps = w.rms_norm_eps;
+        let rope_theta = w.rope_theta as f32;
+        let num_layers = w.layers.len();
+        let std_ring_slots = w.ring_slots();
+
+        let mut hyper_normed_ready = false;
+        for l in 0..num_layers {
+            let lw = &w.layers[l];
+
+            // Pre-attention norm / HC mix -> `self.h`
+            if is_dmtp {
+                let ds = self.dmtp_scratch.as_mut().expect("DMTP scratch");
+                let attn_hc = lw.attn_hc.as_ref().expect("DMTP attn_hc");
+                Self::run_dmtp_hc(
+                    stream,
+                    linear,
+                    ops,
+                    fp8_scratch,
+                    attn_hc,
+                    ds,
+                    &mut self.h,
+                    h,
+                    hc_count,
+                    lr,
+                    eps,
+                    hyper_normed_ready,
+                )?;
+            } else if l > 0 {
+                ops.dflash2_conv_add_rms_norm(
+                    stream,
+                    &self.mlp,
+                    &self.conv_coef_mlp,
+                    &w.layers[l - 1].mlp_conv.base_kernel,
+                    &mut self.residual,
+                    lw.input_layernorm
+                        .as_ref()
+                        .expect("standard DFlash 2 input_layernorm"),
+                    &mut self.h,
+                    DFLASH2_BLOCK,
+                    h,
+                    DFLASH2_CONV_GROUP,
+                    eps,
+                )?;
+            }
+
+            // Attention input conv (side 0)
+            Self::run_conv_input(
+                stream,
+                linear,
+                ops,
+                fp8_scratch,
+                &lw.attention_conv,
+                &self.h,
+                &mut self.conv_coef_attn,
+                &mut self.conv_in,
+                h,
+            )?;
+
+            // Q, (optional output_gate), K, V projections (batched in one LinearRows launch)
+            {
+                let x_in = self.conv_in.slice(..);
+                let mut q_out = self.q.slice_mut(..);
+                let mut k_out = self.k.slice_mut(..);
+                let mut v_out = self.v.slice_mut(..);
+                if let Some(og_proj) = &lw.output_gate_proj {
+                    let ds = self.dmtp_scratch.as_mut().expect("DMTP scratch");
+                    let mut gate_out = ds.attn_gate.slice_mut(..);
+                    linear.run(
+                        stream,
+                        ops,
+                        &mut [
+                            DenseProj::new(&lw.q_proj, &x_in, &mut q_out),
+                            DenseProj::new(og_proj, &x_in, &mut gate_out),
+                            DenseProj::new(&lw.k_proj, &x_in, &mut k_out),
+                            DenseProj::new(&lw.v_proj, &x_in, &mut v_out),
+                        ],
+                        DFLASH2_BLOCK,
+                        fp8_scratch,
+                    )?;
+                } else {
+                    linear.run(
+                        stream,
+                        ops,
+                        &mut [
+                            DenseProj::new(&lw.q_proj, &x_in, &mut q_out),
+                            DenseProj::new(&lw.k_proj, &x_in, &mut k_out),
+                            DenseProj::new(&lw.v_proj, &x_in, &mut v_out),
+                        ],
+                        DFLASH2_BLOCK,
+                        fp8_scratch,
+                    )?;
+                }
+            }
+
+            // QK RMSNorm + NeoX RoPE + KV ring store + GQA attention
+            if is_dmtp {
+                let ds = self.dmtp_scratch.as_ref().expect("DMTP scratch");
+                let ring_slots = w.layer_ring_slots(l, self.capacity);
+                let sliding_win = w.layer_sliding_window(l);
+                ops.dflash2_rope_store_256(
+                    stream,
+                    Some(&mut self.q),
+                    &self.k,
+                    &self.v,
+                    Some(&lw.q_norm),
+                    &lw.k_norm,
+                    &mut self.k_rings[l],
+                    &mut self.v_rings[l],
+                    &self.block_pos_dev,
+                    DFLASH2_BLOCK,
+                    q_heads,
+                    kv_heads,
+                    ring_slots,
+                    eps,
+                    rope_theta,
+                )?;
+                ops.dflash2_attention_256_gated(
+                    stream,
+                    &self.q,
+                    lw.output_gate_proj.as_ref().map(|_| &ds.attn_gate),
+                    &self.k_rings[l],
+                    &self.v_rings[l],
+                    &mut self.attn,
+                    &self.block_pos_dev,
+                    DFLASH2_BLOCK,
+                    q_heads,
+                    kv_heads,
+                    sliding_win,
+                    ring_slots,
+                    self.causal_block,
+                )?;
+            } else {
+                ops.dflash2_rope_store(
+                    stream,
+                    Some(&mut self.q),
+                    &self.k,
+                    &self.v,
+                    Some(&lw.q_norm),
+                    &lw.k_norm,
+                    &self.inv_freq,
+                    &mut self.k_rings[l],
+                    &mut self.v_rings[l],
+                    &self.block_pos_dev,
+                    DFLASH2_BLOCK,
+                    q_heads,
+                    kv_heads,
+                    std_ring_slots,
+                    eps,
+                )?;
+                ops.dflash2_attention(
+                    stream,
+                    &self.q,
+                    &self.k_rings[l],
+                    &self.v_rings[l],
+                    &mut self.attn,
+                    &self.block_pos_dev,
+                    DFLASH2_BLOCK,
+                    q_heads,
+                    kv_heads,
+                    w.sliding_window,
+                    std_ring_slots,
+                    self.causal_block,
+                )?;
+            }
+
+            // Output projection
+            {
+                let x_in = self.attn.slice(..);
+                let mut o_out = self.o.slice_mut(..);
+                linear.run(
+                    stream,
+                    ops,
+                    &mut [DenseProj::new(&lw.o_proj, &x_in, &mut o_out)],
+                    DFLASH2_BLOCK,
+                    fp8_scratch,
+                )?;
+            }
+
+            // Attention output conv (side 1) + residual / HC transition -> MLP `self.h`
+            if is_dmtp {
+                let ds = self.dmtp_scratch.as_mut().expect("DMTP scratch");
+                let mlp_hc = lw.mlp_hc.as_ref().expect("DMTP mlp_hc");
+                ops.dflash2_conv(
+                    stream,
+                    &self.o,
+                    &self.conv_coef_attn,
+                    1,
+                    &lw.attention_conv.base_kernel,
+                    &mut ds.conv_out,
+                    DFLASH2_BLOCK,
+                    h,
+                    DFLASH2_CONV_GROUP,
+                )?;
+                ops.hc_inject_rms_norm_1p(
+                    stream,
+                    &mut ds.hyper,
+                    &ds.conv_out,
+                    &ds.hc_inj_w,
+                    &mlp_hc.hc_norm,
+                    &mut ds.hyper_normed,
+                    DFLASH2_BLOCK,
+                    h,
+                    hc_count,
+                    eps,
+                )?;
+                Self::run_dmtp_hc(
+                    stream,
+                    linear,
+                    ops,
+                    fp8_scratch,
+                    mlp_hc,
+                    ds,
+                    &mut self.h,
+                    h,
+                    hc_count,
+                    lr,
+                    eps,
+                    true,
+                )?;
+            } else {
+                ops.dflash2_conv_add_rms_norm(
+                    stream,
+                    &self.o,
+                    &self.conv_coef_attn,
+                    &lw.attention_conv.base_kernel,
+                    &mut self.residual,
+                    lw.post_attention_layernorm
+                        .as_ref()
+                        .expect("standard DFlash 2 post_attention_layernorm"),
+                    &mut self.h,
+                    DFLASH2_BLOCK,
+                    h,
+                    DFLASH2_CONV_GROUP,
+                    eps,
+                )?;
+            }
+
+            // MLP input conv (side 0) + SwiGLU MLP body
+            Self::run_conv_input(
+                stream,
+                linear,
+                ops,
+                fp8_scratch,
+                &lw.mlp_conv,
+                &self.h,
+                &mut self.conv_coef_mlp,
+                &mut self.conv_in,
+                h,
+            )?;
+            Self::run_mlp_body(
+                stream,
+                linear,
+                ops,
+                fp8_scratch,
+                lw,
+                &self.conv_in,
+                &mut self.gate,
+                &mut self.up,
+                &mut self.act,
+                &mut self.mlp,
+                inter,
+            )?;
+
+            // Post-MLP output conv + HC inject (DMTP only; standard DFlash 2 fuses into next layer)
+            if is_dmtp {
+                let ds = self.dmtp_scratch.as_mut().expect("DMTP scratch");
+                ops.dflash2_conv_clamped(
+                    stream,
+                    &self.mlp,
+                    &self.conv_coef_mlp,
+                    1,
+                    &lw.mlp_conv.base_kernel,
+                    &mut ds.conv_out,
+                    DFLASH2_BLOCK,
+                    h,
+                    DFLASH2_CONV_GROUP,
+                    w.clip_mlp_output,
+                )?;
+                let next_norm = if l + 1 < num_layers {
+                    w.layers[l + 1].attn_hc.as_ref().map(|hc| &hc.hc_norm)
+                } else {
+                    w.hc_mixer.as_ref().map(|hc| &hc.hc_norm)
+                };
+                if let Some(nn) = next_norm {
+                    ops.hc_inject_rms_norm_1p(
+                        stream,
+                        &mut ds.hyper,
+                        &ds.conv_out,
+                        &ds.hc_inj_w,
+                        nn,
+                        &mut ds.hyper_normed,
+                        DFLASH2_BLOCK,
+                        h,
+                        hc_count,
+                        eps,
+                    )?;
+                    hyper_normed_ready = true;
+                } else {
+                    ops.hc_inject(
+                        stream,
+                        &mut ds.hyper,
+                        &ds.conv_out,
+                        &ds.hc_inj_w,
+                        DFLASH2_BLOCK,
+                        h,
+                        hc_count,
+                    )?;
+                    hyper_normed_ready = false;
+                }
+            }
+        }
+        Ok(hyper_normed_ready)
+    }
+
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "keeps full 5-layer HC DMTP block + selector graph capture order explicit"
+        reason = "keeps DMTP conditioner + 5-layer block + selector graph capture order explicit"
     )]
     fn draft_dmtp_forward(
         &mut self,
@@ -2001,13 +1985,8 @@ impl Qwen4Dflash2Runtime {
         let h = w.hidden_size;
         let hc_count = w.hc_count;
         let lr = w.hc_lowrank;
-        let inter = w.intermediate_size;
-        let q_heads = w.num_attention_heads;
-        let kv_heads = w.num_key_value_heads;
         let vocab = w.vocab_size;
         let eps = w.rms_norm_eps;
-        let rope_theta = w.rope_theta as f32;
-        let num_layers = w.layers.len();
         let dmtp_w = w.dmtp.as_ref().expect("DMTP conditioner weights");
         let ds = self.dmtp_scratch.as_mut().expect("DMTP scratch");
 
@@ -2062,236 +2041,11 @@ impl Qwen4Dflash2Runtime {
         )?;
 
         // 3. 5 HC + DFlash2-conv transformer layers (layers 0..3 sliding window, layer 4 full attn).
-        let mut hyper_normed_ready = false;
-        for l in 0..num_layers {
-            let lw = &w.layers[l];
-            let attn_hc = lw.attn_hc.as_ref().expect("DMTP attn_hc");
-            let mlp_hc = lw.mlp_hc.as_ref().expect("DMTP mlp_hc");
-
-            Self::run_dmtp_hc(
-                stream,
-                linear,
-                ops,
-                fp8_scratch,
-                attn_hc,
-                ds,
-                &mut self.h,
-                h,
-                hc_count,
-                lr,
-                eps,
-                hyper_normed_ready,
-            )?;
-
-            // Attention input conv (side 0)
-            Self::run_conv_input(
-                stream,
-                linear,
-                ops,
-                fp8_scratch,
-                &lw.attention_conv,
-                &self.h,
-                &mut self.conv_coef_attn,
-                &mut self.conv_in,
-                h,
-            )?;
-
-            // Q, K, V, and output_gate projections (batched in one LinearRows launch!)
-            {
-                let x_in = self.conv_in.slice(..);
-                let mut q_out = self.q.slice_mut(..);
-                let mut k_out = self.k.slice_mut(..);
-                let mut v_out = self.v.slice_mut(..);
-                if let Some(og_proj) = &lw.output_gate_proj {
-                    let mut gate_out = ds.attn_gate.slice_mut(..);
-                    linear.run(
-                        stream,
-                        ops,
-                        &mut [
-                            DenseProj::new(&lw.q_proj, &x_in, &mut q_out),
-                            DenseProj::new(og_proj, &x_in, &mut gate_out),
-                            DenseProj::new(&lw.k_proj, &x_in, &mut k_out),
-                            DenseProj::new(&lw.v_proj, &x_in, &mut v_out),
-                        ],
-                        DFLASH2_BLOCK,
-                        fp8_scratch,
-                    )?;
-                } else {
-                    linear.run(
-                        stream,
-                        ops,
-                        &mut [
-                            DenseProj::new(&lw.q_proj, &x_in, &mut q_out),
-                            DenseProj::new(&lw.k_proj, &x_in, &mut k_out),
-                            DenseProj::new(&lw.v_proj, &x_in, &mut v_out),
-                        ],
-                        DFLASH2_BLOCK,
-                        fp8_scratch,
-                    )?;
-                }
-            }
-
-            let ring_slots = w.layer_ring_slots(l, self.capacity);
-            let sliding_win = w.layer_sliding_window(l);
-            ops.dflash2_rope_store_256(
-                stream,
-                Some(&mut self.q),
-                &self.k,
-                &self.v,
-                Some(&lw.q_norm),
-                &lw.k_norm,
-                &mut self.k_rings[l],
-                &mut self.v_rings[l],
-                &self.block_pos_dev,
-                DFLASH2_BLOCK,
-                q_heads,
-                kv_heads,
-                ring_slots,
-                eps,
-                rope_theta,
-            )?;
-
-            ops.dflash2_attention_256_gated(
-                stream,
-                &self.q,
-                lw.output_gate_proj.as_ref().map(|_| &ds.attn_gate),
-                &self.k_rings[l],
-                &self.v_rings[l],
-                &mut self.attn,
-                &self.block_pos_dev,
-                DFLASH2_BLOCK,
-                q_heads,
-                kv_heads,
-                sliding_win,
-                ring_slots,
-                self.causal_block,
-            )?;
-
-            // Output projection + output conv (side 1) + fused HC inject & next RMSNorm
-            {
-                let x_in = self.attn.slice(..);
-                let mut o_out = self.o.slice_mut(..);
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [DenseProj::new(&lw.o_proj, &x_in, &mut o_out)],
-                    DFLASH2_BLOCK,
-                    fp8_scratch,
-                )?;
-            }
-            ops.dflash2_conv(
-                stream,
-                &self.o,
-                &self.conv_coef_attn,
-                1,
-                &lw.attention_conv.base_kernel,
-                &mut ds.conv_out,
-                DFLASH2_BLOCK,
-                h,
-                DFLASH2_CONV_GROUP,
-            )?;
-            ops.hc_inject_rms_norm_1p(
-                stream,
-                &mut ds.hyper,
-                &ds.conv_out,
-                &ds.hc_inj_w,
-                &mlp_hc.hc_norm,
-                &mut ds.hyper_normed,
-                DFLASH2_BLOCK,
-                h,
-                hc_count,
-                eps,
-            )?;
-
-            // MLP HC mix + MLP input conv (side 0)
-            Self::run_dmtp_hc(
-                stream,
-                linear,
-                ops,
-                fp8_scratch,
-                mlp_hc,
-                ds,
-                &mut self.h,
-                h,
-                hc_count,
-                lr,
-                eps,
-                true,
-            )?;
-            Self::run_conv_input(
-                stream,
-                linear,
-                ops,
-                fp8_scratch,
-                &lw.mlp_conv,
-                &self.h,
-                &mut self.conv_coef_mlp,
-                &mut self.conv_in,
-                h,
-            )?;
-
-            // MLP gate + up -> SwiGLU -> down -> output conv (side 1) + optional clamp
-            Self::run_mlp_body(
-                stream,
-                linear,
-                ops,
-                fp8_scratch,
-                lw,
-                &self.conv_in,
-                &mut self.gate,
-                &mut self.up,
-                &mut self.act,
-                &mut self.mlp,
-                inter,
-            )?;
-            ops.dflash2_conv_clamped(
-                stream,
-                &self.mlp,
-                &self.conv_coef_mlp,
-                1,
-                &lw.mlp_conv.base_kernel,
-                &mut ds.conv_out,
-                DFLASH2_BLOCK,
-                h,
-                DFLASH2_CONV_GROUP,
-                w.clip_mlp_output,
-            )?;
-
-            let next_norm = if l + 1 < num_layers {
-                w.layers[l + 1].attn_hc.as_ref().map(|hc| &hc.hc_norm)
-            } else {
-                w.hc_mixer.as_ref().map(|hc| &hc.hc_norm)
-            };
-            if let Some(nn) = next_norm {
-                ops.hc_inject_rms_norm_1p(
-                    stream,
-                    &mut ds.hyper,
-                    &ds.conv_out,
-                    &ds.hc_inj_w,
-                    nn,
-                    &mut ds.hyper_normed,
-                    DFLASH2_BLOCK,
-                    h,
-                    hc_count,
-                    eps,
-                )?;
-                hyper_normed_ready = true;
-            } else {
-                ops.hc_inject(
-                    stream,
-                    &mut ds.hyper,
-                    &ds.conv_out,
-                    &ds.hc_inj_w,
-                    DFLASH2_BLOCK,
-                    h,
-                    hc_count,
-                )?;
-                hyper_normed_ready = false;
-            }
-        }
+        let hyper_normed_ready = self.run_draft_layers(stream, linear, ops, fp8_scratch, true)?;
 
         // 4. Final HC mixer -> `y [8, 2048]`.
-        let hc_mixer = w.hc_mixer.as_ref().expect("DMTP final hc_mixer");
+        let hc_mixer = self.weights.hc_mixer.as_ref().expect("DMTP final hc_mixer");
+        let ds = self.dmtp_scratch.as_mut().expect("DMTP scratch");
         Self::run_dmtp_hc(
             stream,
             linear,
@@ -2313,7 +2067,6 @@ impl Qwen4Dflash2Runtime {
 
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "keeps full 5-layer DFlash 2 block + selector graph capture order explicit"
     )]
     fn draft_forward(
@@ -2328,11 +2081,7 @@ impl Qwen4Dflash2Runtime {
     ) -> anyhow::Result<()> {
         let w = &self.weights;
         let h = w.hidden_size;
-        let inter = w.intermediate_size;
-        let q_heads = w.num_attention_heads;
-        let kv_heads = w.num_key_value_heads;
         let vocab = w.vocab_size;
-        let ring_slots = w.ring_slots();
         let eps = w.rms_norm_eps;
         let num_layers = w.layers.len();
 
@@ -2361,153 +2110,10 @@ impl Qwen4Dflash2Runtime {
         )?;
 
         // 2. 5 sliding-window transformer layers with 2-tap grouped dynamic convolutions.
-        for l in 0..num_layers {
-            if l > 0 {
-                ops.dflash2_conv_add_rms_norm(
-                    stream,
-                    &self.mlp,
-                    &self.conv_coef_mlp,
-                    &w.layers[l - 1].mlp_conv.base_kernel,
-                    &mut self.residual,
-                    w.layers[l]
-                        .input_layernorm
-                        .as_ref()
-                        .expect("standard DFlash 2 input_layernorm"),
-                    &mut self.h,
-                    DFLASH2_BLOCK,
-                    h,
-                    DFLASH2_CONV_GROUP,
-                    eps,
-                )?;
-            }
-
-            let lw = &w.layers[l];
-
-            // Attention input conv (side 0)
-            Self::run_conv_input(
-                stream,
-                linear,
-                ops,
-                fp8_scratch,
-                &lw.attention_conv,
-                &self.h,
-                &mut self.conv_coef_attn,
-                &mut self.conv_in,
-                h,
-            )?;
-
-            // Q, K, V projections (batched into 1 LinearRows launch for both BF16 and FP8)
-            {
-                let x_in = self.conv_in.slice(..);
-                let mut q_out = self.q.slice_mut(..);
-                let mut k_out = self.k.slice_mut(..);
-                let mut v_out = self.v.slice_mut(..);
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [
-                        DenseProj::new(&lw.q_proj, &x_in, &mut q_out),
-                        DenseProj::new(&lw.k_proj, &x_in, &mut k_out),
-                        DenseProj::new(&lw.v_proj, &x_in, &mut v_out),
-                    ],
-                    DFLASH2_BLOCK,
-                    fp8_scratch,
-                )?;
-            }
-
-            // QK standard RMSNorm + NeoX RoPE + block K/V ring store
-            ops.dflash2_rope_store(
-                stream,
-                Some(&mut self.q),
-                &self.k,
-                &self.v,
-                Some(&lw.q_norm),
-                &lw.k_norm,
-                &self.inv_freq,
-                &mut self.k_rings[l],
-                &mut self.v_rings[l],
-                &self.block_pos_dev,
-                DFLASH2_BLOCK,
-                q_heads,
-                kv_heads,
-                ring_slots,
-                eps,
-            )?;
-
-            // Sliding-window GQA attention over ring
-            ops.dflash2_attention(
-                stream,
-                &self.q,
-                &self.k_rings[l],
-                &self.v_rings[l],
-                &mut self.attn,
-                &self.block_pos_dev,
-                DFLASH2_BLOCK,
-                q_heads,
-                kv_heads,
-                w.sliding_window,
-                ring_slots,
-                self.causal_block,
-            )?;
-
-            // Output projection
-            {
-                let x_in = self.attn.slice(..);
-                let mut o_out = self.o.slice_mut(..);
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [DenseProj::new(&lw.o_proj, &x_in, &mut o_out)],
-                    DFLASH2_BLOCK,
-                    fp8_scratch,
-                )?;
-            }
-
-            // Attention output conv (side 1) + residual add + post_attention_layernorm
-            ops.dflash2_conv_add_rms_norm(
-                stream,
-                &self.o,
-                &self.conv_coef_attn,
-                &lw.attention_conv.base_kernel,
-                &mut self.residual,
-                lw.post_attention_layernorm
-                    .as_ref()
-                    .expect("standard DFlash 2 post_attention_layernorm"),
-                &mut self.h,
-                DFLASH2_BLOCK,
-                h,
-                DFLASH2_CONV_GROUP,
-                eps,
-            )?;
-
-            // MLP input conv (side 0) + SwiGLU MLP body
-            Self::run_conv_input(
-                stream,
-                linear,
-                ops,
-                fp8_scratch,
-                &lw.mlp_conv,
-                &self.h,
-                &mut self.conv_coef_mlp,
-                &mut self.conv_in,
-                h,
-            )?;
-            Self::run_mlp_body(
-                stream,
-                linear,
-                ops,
-                fp8_scratch,
-                lw,
-                &self.conv_in,
-                &mut self.gate,
-                &mut self.up,
-                &mut self.act,
-                &mut self.mlp,
-                inter,
-            )?;
-        }
+        let _ = self.run_draft_layers(stream, linear, ops, fp8_scratch, false)?;
 
         // 3. Final layer MLP output conv (side 1) + residual add + final norm -> `y`.
+        let w = &self.weights;
         ops.dflash2_conv_add_rms_norm(
             stream,
             &self.mlp,
