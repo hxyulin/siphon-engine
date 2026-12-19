@@ -17,84 +17,28 @@ use siphon_kernels::emit_muse_glimmer_metal_source;
 use super::device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
 use super::mistral5::sample_logits;
 pub(crate) use crate::host_sampling::{argmax_f32, softmax_with_sampling, splitmix64_f32};
+use crate::{
+    kv_pool::{PrefixReusePlan, SharedKvSpanPool, plan_snapshot_cuts},
+    linear_weights::{
+        DflashConvWeights as GenericDflashConvWeights,
+        DflashLayerWeights as GenericDflashLayerWeights, DflashLinear as GenericDflashLinear,
+        LayerKvCache as GenericLayerKvCache, Nvfp4Linear as GenericNvfp4Linear,
+        TargetLayerWeights as GenericTargetLayerWeights,
+    },
+};
+
+type Nvfp4Linear = GenericNvfp4Linear<MetalBuffer>;
+type DflashLinear = GenericDflashLinear<MetalBuffer>;
+type TargetLayerWeights = GenericTargetLayerWeights<MetalBuffer>;
+type DflashConvWeights = GenericDflashConvWeights<MetalBuffer>;
+type DflashLayerWeights = GenericDflashLayerWeights<MetalBuffer>;
+type LayerKvCache = GenericLayerKvCache<MetalBuffer>;
 
 /// Default prefill chunk size on Apple Silicon Metal (`BM=128` Metal 4 NA prefill peaks at `M=512`).
 pub const DEFAULT_MG_PREFILL_CHUNK: usize = 512;
 
 /// Maximum concurrent request slots supported on Metal (`B = 1..=8`).
 pub const MAX_MG_METAL_BATCH: usize = 8;
-
-/// Maximum number of host-RAM SWA (+ DFlash) prefix snapshots retained per slot (6-entry LRU).
-const MAX_SWA_SNAPSHOTS: usize = 6;
-
-/// Preferred unused token headroom retained for active slots when admitting a new concurrent stream.
-const SHARED_KV_ACTIVE_HEADROOM: usize = 2048;
-
-/// ModelOpt `W4A16_NVFP4` linear weight matrix (`[out_dim, in_dim]`).
-struct Nvfp4Linear {
-    w_u8: MetalBuffer,
-    sc_u8: MetalBuffer,
-    gs2: f32,
-    out_dim: usize,
-    in_dim: usize,
-}
-
-impl Nvfp4Linear {
-    const fn byte_len(&self) -> usize {
-        self.w_u8.len() + self.sc_u8.len()
-    }
-}
-
-/// Linear weight for DFlash-2 drafter (supports both `W4A16_NVFP4` and `BF16` checkpoints).
-enum DflashLinear {
-    Nvfp4(Nvfp4Linear),
-    Bf16 {
-        w: MetalBuffer,
-        out_dim: usize,
-        in_dim: usize,
-    },
-}
-
-impl DflashLinear {
-    const fn byte_len(&self) -> usize {
-        match self {
-            Self::Nvfp4(l) => l.byte_len(),
-            Self::Bf16 { w, .. } => w.len(),
-        }
-    }
-}
-
-struct TargetLayerWeights {
-    input_norm: MetalBuffer,
-    post_attn_norm: MetalBuffer,
-    pre_ffn_norm: MetalBuffer,
-    post_ffn_norm: MetalBuffer,
-    q_proj: Nvfp4Linear,
-    k_proj: Nvfp4Linear,
-    v_proj: Nvfp4Linear,
-    gate_proj: Nvfp4Linear,
-    o_proj: Nvfp4Linear,
-    mlp_gate: Nvfp4Linear,
-    mlp_up: Nvfp4Linear,
-    mlp_down: Nvfp4Linear,
-}
-
-impl TargetLayerWeights {
-    const fn byte_len(&self) -> usize {
-        self.input_norm.len()
-            + self.post_attn_norm.len()
-            + self.pre_ffn_norm.len()
-            + self.post_ffn_norm.len()
-            + self.q_proj.byte_len()
-            + self.k_proj.byte_len()
-            + self.v_proj.byte_len()
-            + self.gate_proj.byte_len()
-            + self.o_proj.byte_len()
-            + self.mlp_gate.byte_len()
-            + self.mlp_up.byte_len()
-            + self.mlp_down.byte_len()
-    }
-}
 
 /// Target Muse Glimmer 1.5 text-decoder weights resident in Apple Silicon unified memory.
 pub struct MuseGlimmerMetalWeights {
@@ -185,28 +129,6 @@ impl MuseGlimmerMetalWeights {
     pub const fn total_bytes(&self) -> usize {
         self.total_bytes
     }
-}
-
-struct DflashConvWeights {
-    base_kernel: MetalBuffer,
-    kernel_projection: MetalBuffer,
-    proj_out_dim: usize,
-}
-
-struct DflashLayerWeights {
-    input_norm: MetalBuffer,
-    post_attn_norm: MetalBuffer,
-    q_norm: MetalBuffer,
-    k_norm: MetalBuffer,
-    q_proj: DflashLinear,
-    k_proj: DflashLinear,
-    v_proj: DflashLinear,
-    o_proj: DflashLinear,
-    mlp_gate: DflashLinear,
-    mlp_up: DflashLinear,
-    mlp_down: DflashLinear,
-    attn_conv: DflashConvWeights,
-    mlp_conv: DflashConvWeights,
 }
 
 struct Dflash2State {
@@ -483,73 +405,6 @@ impl Dflash2State {
     }
 }
 
-enum LayerKvCache {
-    SwaBf16 {
-        k: MetalBuffer,
-        v: MetalBuffer,
-    },
-    GlobalBf16 {
-        k: MetalBuffer,
-        v: MetalBuffer,
-    },
-    GlobalNvfp4 {
-        k_u8: MetalBuffer,
-        k_sc: MetalBuffer,
-        v_u8: MetalBuffer,
-        v_sc: MetalBuffer,
-    },
-}
-
-/// Host-RAM snapshot of the 39 SWA-2048 (+32 slack) target rings and optional 5 DFlash-2 SWA rings
-/// (`~119 MiB` per entry), enabling O(1) bit-exact multi-turn prefix reuse while the 13 global
-/// linear KV layers stay untouched in place.
-struct SwaPrefixSnapshot {
-    tokens: Vec<u32>,
-    swa_k: Vec<Vec<u8>>,
-    swa_v: Vec<Vec<u8>>,
-    dflash_k: Vec<Vec<u8>>,
-    dflash_v: Vec<Vec<u8>>,
-}
-
-/// Per-slot KV position, dynamic global-KV slab reservation, and host-RAM prefix cache state.
-struct SlotKvState {
-    /// Whether a request is currently running in this slot (`false` once released, though
-    /// `live_tokens` and `swa_snaps` remain warm for prefix reuse until overwritten).
-    active: bool,
-    /// Current token count stored in this slot (`0..=global_limit()`).
-    pos: usize,
-    /// Start token offset inside the shared global KV pool (`0..capacity`).
-    global_base: usize,
-    /// Exclusive end token offset reserved for this slot inside `[0..capacity]`.
-    global_end: usize,
-    /// Cache keys currently stored in this slot's KV (`len == pos`).
-    live_tokens: Vec<u32>,
-    /// Host-RAM 6-entry LRU of SWA (+ DFlash for slot 0) prefix snapshots.
-    swa_snaps: Vec<SwaPrefixSnapshot>,
-    /// Per-slot PRNG state used by `BatchModel` sampling.
-    rng_state: u64,
-}
-
-impl SlotKvState {
-    fn new(global_base: usize, global_end: usize) -> Self {
-        Self {
-            active: false,
-            pos: 0,
-            global_base,
-            global_end,
-            live_tokens: Vec::new(),
-            swa_snaps: Vec::with_capacity(MAX_SWA_SNAPSHOTS),
-            rng_state: 0,
-        }
-    }
-
-    fn invalidate(&mut self) {
-        self.pos = 0;
-        self.live_tokens.clear();
-        self.swa_snaps.clear();
-    }
-}
-
 #[derive(Clone, Copy)]
 enum ForwardKvMode<'a> {
     SingleSlot { slot: usize, pos0: usize },
@@ -660,7 +515,7 @@ pub struct MuseGlimmerMetalModel {
     swa_ring_cap: usize,
     swa_slot_bytes: usize,
     max_chunk: usize,
-    slots: Vec<SlotKvState>,
+    slots: SharedKvSpanPool,
     kv_caches: Vec<LayerKvCache>,
     /// Target scratch buffers (sized for `max_chunk`).
     tok_buf: MetalBuffer,
@@ -769,11 +624,7 @@ impl MuseGlimmerMetalModel {
             None => None,
         };
 
-        let mut slots = Vec::with_capacity(max_batch);
-        slots.push(SlotKvState::new(0, cap));
-        for _ in 1..max_batch {
-            slots.push(SlotKvState::new(0, 0));
-        }
+        let slots = SharedKvSpanPool::new(max_batch, cap);
 
         Ok(Self {
             tok_buf: dev.alloc_buffer(max_chunk * 4)?,
@@ -871,115 +722,17 @@ impl MuseGlimmerMetalModel {
         }
     }
 
-    /// Returns sorted, non-overlapping `[start, end)` intervals currently held by active slots
-    /// other than `exclude_slot`.
-    fn other_active_intervals(
-        &self,
-        exclude_slot: usize,
-        headroom: Option<usize>,
-    ) -> Vec<(usize, usize)> {
-        let mut ivs: Vec<(usize, usize)> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|&(i, s)| i != exclude_slot && s.active && s.global_end > s.global_base)
-            .map(|(_, s)| {
-                let end = match headroom {
-                    Some(h) => (s.global_base + s.pos + h).min(s.global_end),
-                    None => s.global_end,
-                };
-                (s.global_base, end)
-            })
-            .collect();
-        ivs.sort_unstable_by_key(|&(lo, _)| lo);
-        ivs
-    }
-
-    /// Computes free contiguous intervals `[lo, hi)` in `[0, self.capacity)` outside `occupied`.
-    fn free_intervals(&self, occupied: &[(usize, usize)]) -> Vec<(usize, usize)> {
-        let mut free = Vec::with_capacity(occupied.len() + 1);
-        let mut cursor = 0usize;
-        for &(lo, hi) in occupied {
-            if lo > cursor {
-                free.push((cursor, lo));
-            }
-            cursor = cursor.max(hi);
-        }
-        if cursor < self.capacity {
-            free.push((cursor, self.capacity));
-        }
-        free
-    }
-
-    /// Trims excess unused global KV reservations on active slots other than `exclude_slot`
-    /// down to `pos + headroom`.
-    fn trim_other_active_reservations(&mut self, exclude_slot: usize, headroom: usize) {
-        for (i, s) in self.slots.iter_mut().enumerate() {
-            if i != exclude_slot && s.active && s.global_end > s.global_base {
-                s.global_end = (s.global_base + s.pos + headroom).min(s.global_end);
-            }
-        }
-    }
-
-    fn span_is_free(&self, lo: usize, hi: usize, occupied: &[(usize, usize)]) -> bool {
-        hi <= self.capacity && occupied.iter().all(|&(a, b)| hi <= a || lo >= b)
-    }
-
-    fn invalidate_overlapped_idle_slots(&mut self, keep_slot: usize, lo: usize, hi: usize) {
-        for (i, s) in self.slots.iter_mut().enumerate() {
-            if i == keep_slot || s.active {
-                continue;
-            }
-            let s_hi = s.global_base + s.live_tokens.len();
-            if s_hi > s.global_base && !(hi <= s.global_base || lo >= s_hi) {
-                s.invalidate();
-                s.global_base = 0;
-                s.global_end = 0;
-            }
-        }
-    }
-
     /// Ensures `slot` has room in the shared global KV pool to append `extra` tokens beyond
     /// its current `pos`, extending `global_end` into adjacent free space when available.
     fn ensure_slot_growth(&mut self, slot: usize, extra: usize) -> Result<()> {
-        let needed_end = self.slots[slot].global_base + self.slots[slot].pos + extra;
-        if needed_end <= self.slots[slot].global_end {
-            return Ok(());
-        }
-        let occupied = self.other_active_intervals(slot, None);
-        let cur_end = self.slots[slot].global_end;
-        if self.span_is_free(cur_end, needed_end, &occupied) {
-            self.slots[slot].global_end = needed_end;
-            self.invalidate_overlapped_idle_slots(slot, cur_end, needed_end);
-            return Ok(());
-        }
-        for headroom in [SHARED_KV_ACTIVE_HEADROOM, 256, 32, 0] {
-            self.trim_other_active_reservations(slot, headroom);
-            let occupied = self.other_active_intervals(slot, None);
-            if self.span_is_free(cur_end, needed_end, &occupied) {
-                self.slots[slot].global_end = needed_end;
-                self.invalidate_overlapped_idle_slots(slot, cur_end, needed_end);
-                return Ok(());
-            }
-        }
-        bail!(
-            "slot {slot} exhausted shared global KV span [{}, {}) while growing by {extra} tokens (pos={})",
-            self.slots[slot].global_base,
-            self.slots[slot].global_end,
-            self.slots[slot].pos
-        )
+        self.slots.ensure_slot_growth(slot, extra)
     }
 
     /// Returns `true` if `slot` can be admitted for `need_tokens` tokens in the shared global
     /// KV pool without evicting any active slot.
     #[must_use]
     pub fn can_admit_slot(&self, slot: usize, need_tokens: usize) -> bool {
-        if slot >= self.max_batch || need_tokens > self.capacity {
-            return false;
-        }
-        let occupied = self.other_active_intervals(slot, Some(32));
-        let free = self.free_intervals(&occupied);
-        free.iter().any(|&(lo, hi)| hi - lo >= need_tokens)
+        self.slots.can_admit_slot(slot, need_tokens)
     }
 
     fn reserve_slot_global_span(
@@ -988,71 +741,16 @@ impl MuseGlimmerMetalModel {
         need_tokens: usize,
         has_warm_prefix: bool,
     ) -> Result<bool> {
-        ensure!(
-            need_tokens <= self.capacity,
-            "prompt ({need_tokens} tokens) exceeds aggregate KV capacity ({})",
-            self.capacity
-        );
-        let fair_headroom =
-            (self.capacity / (self.max_batch * 2).max(2)).clamp(32, SHARED_KV_ACTIVE_HEADROOM);
-        let headrooms = [fair_headroom, fair_headroom.min(256), 32];
-        let mut chosen_occupied = Vec::new();
-        let mut preserved_ok = false;
-        let mut best_gap: Option<(usize, usize)> = None;
-        for headroom in headrooms {
-            self.trim_other_active_reservations(slot, headroom);
-            let occupied = self.other_active_intervals(slot, None);
-            if has_warm_prefix {
-                let base = self.slots[slot].global_base;
-                if self.span_is_free(base, base + need_tokens, &occupied) {
-                    chosen_occupied = occupied;
-                    preserved_ok = true;
-                    break;
-                }
-            }
-            let free = self.free_intervals(&occupied);
-            if let Some(&(lo, hi)) = free
-                .iter()
-                .filter(|&&(lo, hi)| hi - lo >= need_tokens)
-                .max_by_key(|&&(lo, hi)| hi - lo)
-            {
-                best_gap = Some((lo, hi));
-                break;
-            }
-        }
-
-        if preserved_ok {
-            let base = self.slots[slot].global_base;
-            let req_end = base + need_tokens;
-            let max_end = chosen_occupied
-                .iter()
-                .find(|&&(lo, _)| lo >= base)
-                .map_or(self.capacity, |&(lo, _)| lo);
-            self.slots[slot].global_end = max_end;
-            self.slots[slot].active = true;
-            self.invalidate_overlapped_idle_slots(slot, base, req_end);
-            return Ok(true);
-        }
-
-        let Some((gap_lo, gap_hi)) = best_gap else {
-            bail!(
-                "no contiguous free global KV span of {need_tokens} tokens available for slot {slot} (capacity={})",
-                self.capacity
-            );
-        };
-
-        let base = gap_lo;
-        self.slots[slot].invalidate();
-        self.slots[slot].global_base = base;
-        self.slots[slot].global_end = gap_hi;
-        self.slots[slot].active = true;
-        if slot == 0
+        let preserved = self
+            .slots
+            .reserve_slot_global_span(slot, need_tokens, has_warm_prefix)?;
+        if !preserved
+            && slot == 0
             && let Some(df) = self.dflash.as_mut()
         {
             df.ctx_len = 0;
         }
-        self.invalidate_overlapped_idle_slots(slot, base, base + need_tokens);
-        Ok(false)
+        Ok(preserved)
     }
 
     /// Captures the 39 SWA-2048 (+32 slack) target rings of `slot` and (for slot 0) optional
@@ -1063,48 +761,18 @@ impl MuseGlimmerMetalModel {
             .iter()
             .filter(|c| matches!(c, LayerKvCache::SwaBf16 { .. }))
             .count();
-        let df_layers = if slot == 0 {
-            self.dflash.as_ref().map_or(0, |d| d.kv_k.len())
+        let df_bytes: Vec<usize> = if slot == 0 {
+            self.dflash
+                .as_ref()
+                .map_or_else(Vec::new, |d| d.kv_k.iter().map(MetalBuffer::len).collect())
         } else {
-            0
+            Vec::new()
         };
         let swa_off = slot * self.swa_slot_bytes;
         let swa_end = swa_off + self.swa_slot_bytes;
 
-        let mut snap = if let Some(idx) = self.slots[slot]
-            .swa_snaps
-            .iter()
-            .position(|s| s.tokens == self.slots[slot].live_tokens)
-        {
-            self.slots[slot].swa_snaps.remove(idx)
-        } else if self.slots[slot].swa_snaps.len() >= MAX_SWA_SNAPSHOTS {
-            self.slots[slot].swa_snaps.remove(0)
-        } else {
-            let mut swa_k = Vec::with_capacity(swa_layers);
-            let mut swa_v = Vec::with_capacity(swa_layers);
-            for _ in 0..swa_layers {
-                swa_k.push(vec![0u8; self.swa_slot_bytes]);
-                swa_v.push(vec![0u8; self.swa_slot_bytes]);
-            }
-            let mut dflash_k = Vec::with_capacity(df_layers);
-            let mut dflash_v = Vec::with_capacity(df_layers);
-            if slot == 0
-                && let Some(df) = self.dflash.as_ref()
-            {
-                for (k, v) in df.kv_k.iter().zip(df.kv_v.iter()) {
-                    dflash_k.push(vec![0u8; k.len()]);
-                    dflash_v.push(vec![0u8; v.len()]);
-                }
-            }
-            SwaPrefixSnapshot {
-                tokens: Vec::new(),
-                swa_k,
-                swa_v,
-                dflash_k,
-                dflash_v,
-            }
-        };
-
+        let mut snap =
+            self.slots[slot].acquire_snapshot_buffer(swa_layers, self.swa_slot_bytes, &df_bytes);
         snap.tokens.clear();
         snap.tokens.extend_from_slice(&self.slots[slot].live_tokens);
         let mut s_idx = 0usize;
@@ -1163,10 +831,6 @@ impl MuseGlimmerMetalModel {
         self.prefill_slot_cached_internal(0, tokens, tokens, &[])
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "shared-KV reservation, prefix cache lookup, and multi-savepoint prefill"
-    )]
     fn prefill_slot_cached_internal(
         &mut self,
         slot: usize,
@@ -1201,77 +865,33 @@ impl MuseGlimmerMetalModel {
         let preserved = self.reserve_slot_global_span(slot, tokens.len(), has_warm_prefix)?;
 
         let cached_tokens = if preserved {
-            let swa_win = self.cfg.sliding_window;
-            let live_len = self.slots[slot].live_tokens.len();
-            let lcp_live = self.slots[slot]
-                .live_tokens
-                .iter()
-                .zip(cache_key.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
-
-            let live_usable = if lcp_live > 0
-                && lcp_live < tokens.len()
-                && (lcp_live == live_len || live_len <= swa_win)
+            match self
+                .slots
+                .plan_prefix_reuse(slot, cache_key, self.cfg.sliding_window)
             {
-                lcp_live
-            } else {
-                0
-            };
-
-            let best_snap = self.slots[slot]
-                .swa_snaps
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, snap)| {
-                    let n = snap.tokens.len();
-                    if n > 0
-                        && n < tokens.len()
-                        && live_len >= n
-                        && self.slots[slot].live_tokens[..n] == snap.tokens[..]
-                        && cache_key[..n] == snap.tokens[..]
+                PrefixReusePlan::Live(live_usable) => {
+                    self.slots[slot].pos = live_usable;
+                    self.slots[slot].live_tokens.truncate(live_usable);
+                    if slot == 0
+                        && let Some(df) = self.dflash.as_mut()
                     {
-                        Some((idx, n))
-                    } else {
-                        None
+                        df.ctx_len = live_usable;
                     }
-                })
-                .max_by_key(|&(_, n)| n);
-            let snap_usable = best_snap.map_or(0, |(_, n)| n);
-
-            if live_usable >= snap_usable && live_usable > 0 {
-                self.slots[slot].pos = live_usable;
-                self.slots[slot].live_tokens.truncate(live_usable);
-                if slot == 0
-                    && let Some(df) = self.dflash.as_mut()
-                {
-                    df.ctx_len = live_usable;
+                    live_usable
                 }
-                live_usable
-            } else if let Some((snap_idx, _)) = best_snap {
-                self.restore_swa_snapshot_for_slot(slot, snap_idx)
-            } else {
-                self.reset_slot(slot);
-                0
+                PrefixReusePlan::RestoreSnapshot { idx, .. } => {
+                    self.restore_swa_snapshot_for_slot(slot, idx)
+                }
+                PrefixReusePlan::Reset => {
+                    self.reset_slot(slot);
+                    0
+                }
             }
         } else {
             0
         };
 
-        let mut snap_cuts: Vec<usize> = save_points
-            .iter()
-            .copied()
-            .filter(|&p| p > cached_tokens && p < tokens.len() - 1)
-            .collect();
-        snap_cuts.sort_unstable();
-        snap_cuts.dedup();
-        if snap_cuts.len() > 2 {
-            let keep_from = snap_cuts.len() - 2;
-            snap_cuts.drain(..keep_from);
-        }
-        if tokens.len() - 1 > cached_tokens {
-            snap_cuts.push(tokens.len() - 1);
-        }
+        let snap_cuts = plan_snapshot_cuts(save_points, cached_tokens, tokens.len());
 
         let mut cursor = cached_tokens;
         for cut in snap_cuts {

@@ -6,71 +6,20 @@ use anyhow::Result;
 use cudarc::driver::{CudaSlice, CudaStream};
 use siphon::{Checkpoint, MuseGlimmerConfig, MuseGlimmerDflashConfig};
 
-use crate::nvfp4_host::{HostNvfp4Table, parse_bf16_bytes, parse_bf16_u16, parse_nvfp4_slices};
-
-pub(super) struct Nvfp4Linear {
-    pub(super) w_u8: CudaSlice<u8>,
-    pub(super) sc_u8: CudaSlice<u8>,
-    pub(super) gs2: f32,
-    pub(super) out_dim: usize,
-    pub(super) in_dim: usize,
-}
-
-impl Nvfp4Linear {
-    pub(super) fn byte_len(&self) -> usize {
-        self.w_u8.len() + self.sc_u8.len()
-    }
-}
-
-pub(super) enum DflashLinear {
-    Nvfp4(Nvfp4Linear),
-    Bf16 {
-        w: CudaSlice<u8>,
-        out_dim: usize,
-        in_dim: usize,
+use crate::{
+    linear_weights::{
+        DflashConvWeights as GenericDflashConvWeights,
+        DflashLayerWeights as GenericDflashLayerWeights, DflashLinear as GenericDflashLinear,
+        Nvfp4Linear as GenericNvfp4Linear, TargetLayerWeights as GenericTargetLayerWeights,
     },
-}
+    nvfp4_host::{HostNvfp4Table, parse_bf16_bytes, parse_bf16_u16, parse_nvfp4_slices},
+};
 
-impl DflashLinear {
-    pub(super) fn byte_len(&self) -> usize {
-        match self {
-            Self::Nvfp4(l) => l.byte_len(),
-            Self::Bf16 { w, .. } => w.len(),
-        }
-    }
-}
-
-pub(super) struct TargetLayerWeights {
-    pub(super) input_norm: CudaSlice<u8>,
-    pub(super) post_attn_norm: CudaSlice<u8>,
-    pub(super) pre_ffn_norm: CudaSlice<u8>,
-    pub(super) post_ffn_norm: CudaSlice<u8>,
-    pub(super) q_proj: Nvfp4Linear,
-    pub(super) k_proj: Nvfp4Linear,
-    pub(super) v_proj: Nvfp4Linear,
-    pub(super) gate_proj: Nvfp4Linear,
-    pub(super) o_proj: Nvfp4Linear,
-    pub(super) mlp_gate: Nvfp4Linear,
-    pub(super) mlp_up: Nvfp4Linear,
-    pub(super) mlp_down: Nvfp4Linear,
-}
-
-impl TargetLayerWeights {
-    pub(super) fn byte_len(&self) -> usize {
-        self.input_norm.len()
-            + self.post_attn_norm.len()
-            + self.pre_ffn_norm.len()
-            + self.post_ffn_norm.len()
-            + self.q_proj.byte_len()
-            + self.k_proj.byte_len()
-            + self.v_proj.byte_len()
-            + self.gate_proj.byte_len()
-            + self.o_proj.byte_len()
-            + self.mlp_gate.byte_len()
-            + self.mlp_up.byte_len()
-            + self.mlp_down.byte_len()
-    }
-}
+pub(super) type Nvfp4Linear = GenericNvfp4Linear<CudaSlice<u8>>;
+pub(super) type DflashLinear = GenericDflashLinear<CudaSlice<u8>>;
+pub(super) type TargetLayerWeights = GenericTargetLayerWeights<CudaSlice<u8>>;
+pub(super) type DflashConvWeights = GenericDflashConvWeights<CudaSlice<u8>>;
+pub(super) type DflashLayerWeights = GenericDflashLayerWeights<CudaSlice<u8>>;
 
 pub(super) struct TargetWeights {
     pub(super) embed_tokens: HostNvfp4Table,
@@ -154,28 +103,6 @@ impl TargetWeights {
             total_bytes,
         })
     }
-}
-
-pub(super) struct DflashConvWeights {
-    pub(super) base_kernel: CudaSlice<u8>,
-    pub(super) kernel_projection: CudaSlice<u8>,
-    pub(super) proj_out_dim: usize,
-}
-
-pub(super) struct DflashLayerWeights {
-    pub(super) input_norm: CudaSlice<u8>,
-    pub(super) post_attn_norm: CudaSlice<u8>,
-    pub(super) q_norm: CudaSlice<u8>,
-    pub(super) k_norm: CudaSlice<u8>,
-    pub(super) q_proj: DflashLinear,
-    pub(super) k_proj: DflashLinear,
-    pub(super) v_proj: DflashLinear,
-    pub(super) o_proj: DflashLinear,
-    pub(super) mlp_gate: DflashLinear,
-    pub(super) mlp_up: DflashLinear,
-    pub(super) mlp_down: DflashLinear,
-    pub(super) attn_conv: DflashConvWeights,
-    pub(super) mlp_conv: DflashConvWeights,
 }
 
 pub(super) struct Dflash2CudaState {

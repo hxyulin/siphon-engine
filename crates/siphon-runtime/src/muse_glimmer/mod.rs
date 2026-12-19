@@ -26,14 +26,17 @@ use siphon_kernels::{ModelKernelProfile, MuseGlimmerProfile};
 pub use crate::host_sampling::sample_logits_host;
 use crate::{
     gpu::{Cubins, Gpu},
+    kv_pool::SharedKvSpanPool,
+    linear_weights::LayerKvCache as GenericLayerKvCache,
     muse_glimmer_vision::MuseGlimmerVisionCuda,
 };
 
 use self::{
-    kv_pool::{LayerKvCache, SlotKvState},
     launch::MgKernels,
     weights::{Dflash2CudaState, TargetWeights},
 };
+
+pub(super) type LayerKvCache = GenericLayerKvCache<CudaSlice<u8>>;
 
 /// Default prefill chunk size on NVIDIA CUDA GPUs.
 pub const DEFAULT_MG_CUDA_PREFILL_CHUNK: usize = MG_DEFAULT_PREFILL_CHUNK;
@@ -47,13 +50,6 @@ const MAX_MG_ATTN_PART_SLOTS: usize = MG_MAX_ATTN_PART_SLOTS;
 /// Extra SWA ring slots beyond `sliding_window` (`2048 -> 2080`) so 16-token DFlash-2 verify
 /// blocks never overwrite live historical SWA KV entries on draft rejection.
 const SWA_RING_EXTRA: usize = MG_SWA_RING_EXTRA;
-
-/// Maximum number of host-RAM SWA+DFlash prefix snapshots retained per slot in the LRU cache.
-const MAX_SWA_SNAPSHOTS: usize = 6;
-
-/// Default dynamic decode headroom kept for an active slot when trimming excess reservation
-/// to admit a concurrent request into the shared global KV pool.
-const SHARED_KV_ACTIVE_HEADROOM: usize = 2048;
 
 /// Prefill GEMM activation quantization path selected for `M >= 32` target layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +74,7 @@ pub struct MuseGlimmerCudaModel {
     swa_ring_cap: usize,
     swa_slot_bytes: usize,
     max_chunk: usize,
-    slots: Vec<SlotKvState>,
+    slots: SharedKvSpanPool,
     kv_caches: Vec<LayerKvCache>,
     embed_staging: Vec<u8>,
     residual: CudaSlice<u8>,
@@ -268,11 +264,7 @@ impl MuseGlimmerCudaModel {
             }
         };
 
-        let mut slots = Vec::with_capacity(max_batch);
-        slots.push(SlotKvState::new(0, cap));
-        for _ in 1..max_batch {
-            slots.push(SlotKvState::new(0, 0));
-        }
+        let slots = SharedKvSpanPool::new(max_batch, cap);
 
         let model = Self {
             embed_staging: vec![0u8; max_chunk * h * 2],

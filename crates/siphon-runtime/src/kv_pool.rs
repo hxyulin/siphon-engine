@@ -1,0 +1,563 @@
+//! Backend-agnostic shared global KV span allocator and host-RAM SWA prefix snapshot state.
+//!
+//! Shared by both the NVIDIA CUDA and Apple Silicon Metal runtimes for hybrid SWA + global
+//! KV models (e.g. Muse Glimmer 1.5), enabling O(1) prefix reuse across concurrent streams
+//! with zero device-memory overhead for prefix snapshots.
+
+use std::ops::{Index, IndexMut};
+
+use anyhow::{Result, bail, ensure};
+
+/// Maximum number of host-RAM SWA (+ optional drafter) prefix snapshots retained per slot (LRU).
+pub const MAX_SWA_SNAPSHOTS: usize = 6;
+
+/// Preferred unused token headroom retained for active slots when admitting a new concurrent stream.
+pub const SHARED_KV_ACTIVE_HEADROOM: usize = 2048;
+
+/// Host-RAM snapshot of per-slot sliding-window target rings and optional drafter SWA rings,
+/// enabling O(1) bit-exact multi-turn prefix reuse while global linear KV layers stay in place.
+#[derive(Debug, Clone)]
+pub struct SwaPrefixSnapshot {
+    /// Cache key prefix covered by this snapshot.
+    pub tokens: Vec<u32>,
+    /// Per-SWA-layer K ring bytes for this slot.
+    pub swa_k: Vec<Vec<u8>>,
+    /// Per-SWA-layer V ring bytes for this slot.
+    pub swa_v: Vec<Vec<u8>>,
+    /// Optional per-drafter-layer K ring bytes (slot 0 only).
+    pub dflash_k: Vec<Vec<u8>>,
+    /// Optional per-drafter-layer V ring bytes (slot 0 only).
+    pub dflash_v: Vec<Vec<u8>>,
+}
+
+/// Per-slot KV position, dynamic global-KV slab reservation, and host-RAM prefix cache state.
+#[derive(Debug)]
+pub struct SlotKvState {
+    /// Whether a request is currently running in this slot (`false` once released, though
+    /// `live_tokens` and `swa_snaps` remain warm for prefix reuse until overwritten).
+    pub active: bool,
+    /// Current token count stored in this slot (`0..=global_limit()`).
+    pub pos: usize,
+    /// Start token offset inside the shared global KV pool (`0..capacity`).
+    pub global_base: usize,
+    /// Exclusive end token offset reserved for this slot inside `[0..capacity]`.
+    pub global_end: usize,
+    /// Cache keys currently stored in this slot's KV (`len == pos`).
+    pub live_tokens: Vec<u32>,
+    /// Host-RAM LRU of SWA (+ optional drafter for slot 0) prefix snapshots.
+    pub swa_snaps: Vec<SwaPrefixSnapshot>,
+    /// Per-slot PRNG state used by `BatchModel` sampling.
+    pub rng_state: u64,
+}
+
+impl SlotKvState {
+    /// Creates an idle slot with initial global reservation `[global_base, global_end)`.
+    #[must_use]
+    pub fn new(global_base: usize, global_end: usize) -> Self {
+        Self {
+            active: false,
+            pos: 0,
+            global_base,
+            global_end,
+            live_tokens: Vec::new(),
+            swa_snaps: Vec::with_capacity(MAX_SWA_SNAPSHOTS),
+            rng_state: 0,
+        }
+    }
+
+    /// Maximum tokens currently reserved for this slot in the shared global KV slab.
+    #[inline]
+    #[must_use]
+    pub const fn global_limit(&self) -> usize {
+        self.global_end.saturating_sub(self.global_base)
+    }
+
+    /// Clears live token tracking and host-RAM snapshots for this slot.
+    pub fn invalidate(&mut self) {
+        self.pos = 0;
+        self.live_tokens.clear();
+        self.swa_snaps.clear();
+    }
+
+    /// Acquires a reusable [`SwaPrefixSnapshot`] buffer from this slot's LRU (matching the
+    /// current `live_tokens`, evicting the oldest entry if full, or allocating fresh host buffers).
+    pub fn acquire_snapshot_buffer(
+        &mut self,
+        swa_layers: usize,
+        swa_slot_bytes: usize,
+        dflash_layer_bytes: &[usize],
+    ) -> SwaPrefixSnapshot {
+        if let Some(idx) = self
+            .swa_snaps
+            .iter()
+            .position(|s| s.tokens == self.live_tokens)
+        {
+            return self.swa_snaps.remove(idx);
+        }
+        if self.swa_snaps.len() >= MAX_SWA_SNAPSHOTS {
+            return self.swa_snaps.remove(0);
+        }
+        let mut swa_k = Vec::with_capacity(swa_layers);
+        let mut swa_v = Vec::with_capacity(swa_layers);
+        for _ in 0..swa_layers {
+            swa_k.push(vec![0u8; swa_slot_bytes]);
+            swa_v.push(vec![0u8; swa_slot_bytes]);
+        }
+        let mut dflash_k = Vec::with_capacity(dflash_layer_bytes.len());
+        let mut dflash_v = Vec::with_capacity(dflash_layer_bytes.len());
+        for &bytes in dflash_layer_bytes {
+            dflash_k.push(vec![0u8; bytes]);
+            dflash_v.push(vec![0u8; bytes]);
+        }
+        SwaPrefixSnapshot {
+            tokens: Vec::new(),
+            swa_k,
+            swa_v,
+            dflash_k,
+            dflash_v,
+        }
+    }
+}
+
+/// Decision returned by [`SharedKvSpanPool::plan_prefix_reuse`] for an incoming prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixReusePlan {
+    /// No cached prefix can be reused; caller should reset the slot.
+    Reset,
+    /// Reuse `len` tokens directly from the live in-place KV state (truncating `pos` to `len`).
+    Live(usize),
+    /// Restore `swa_snaps[idx]` (covering `len` tokens) while keeping global KV intact in place.
+    RestoreSnapshot { idx: usize, len: usize },
+}
+
+/// Dynamic contiguous global-KV interval allocator managing `max_batch` slots over `[0, capacity)`.
+#[derive(Debug)]
+pub struct SharedKvSpanPool {
+    /// Per-slot KV position, dynamic global span, and host-RAM SWA snapshot LRU.
+    pub slots: Vec<SlotKvState>,
+    /// Total token capacity of the shared global KV slab.
+    capacity: usize,
+}
+
+impl SharedKvSpanPool {
+    /// Initializes `max_batch` idle slots: slot 0 starts with the full `[0, capacity)` span
+    /// (for zero-overhead solo requests) while slots `1..max_batch` start empty `[0, 0)` and
+    /// dynamically claim free spans on admission.
+    #[must_use]
+    pub fn new(max_batch: usize, capacity: usize) -> Self {
+        let max_batch = max_batch.max(1);
+        let mut slots = Vec::with_capacity(max_batch);
+        slots.push(SlotKvState::new(0, capacity));
+        for _ in 1..max_batch {
+            slots.push(SlotKvState::new(0, 0));
+        }
+        Self { slots, capacity }
+    }
+
+    /// Total aggregate token capacity of the shared global KV pool.
+    #[inline]
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Maximum number of concurrent slots managed by this pool.
+    #[inline]
+    #[must_use]
+    pub fn max_batch(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns a reference to slot `index`, if in bounds.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&SlotKvState> {
+        self.slots.get(index)
+    }
+
+    /// Returns a mutable reference to slot `index`, if in bounds.
+    #[inline]
+    #[must_use]
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut SlotKvState> {
+        self.slots.get_mut(index)
+    }
+
+    /// Returns a slice of all slots.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[SlotKvState] {
+        &self.slots
+    }
+
+    /// Returns a mutable slice of all slots.
+    #[inline]
+    #[must_use]
+    pub fn as_mut_slice(&mut self) -> &mut [SlotKvState] {
+        &mut self.slots
+    }
+
+    /// Returns sorted, non-overlapping `[start, end)` intervals currently held by active slots
+    /// other than `exclude_slot`. When `headroom` is `Some(h)`, excess unused reservation beyond
+    /// `pos + h` is excluded.
+    #[must_use]
+    pub fn other_active_intervals(
+        &self,
+        exclude_slot: usize,
+        headroom: Option<usize>,
+    ) -> Vec<(usize, usize)> {
+        let mut ivs: Vec<(usize, usize)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| i != exclude_slot && s.active && s.global_end > s.global_base)
+            .map(|(_, s)| {
+                let end = match headroom {
+                    Some(h) => (s.global_base + s.pos + h).min(s.global_end),
+                    None => s.global_end,
+                };
+                (s.global_base, end)
+            })
+            .collect();
+        ivs.sort_unstable_by_key(|&(lo, _)| lo);
+        ivs
+    }
+
+    /// Computes free contiguous intervals `[lo, hi)` in `[0, self.capacity)` outside `occupied`.
+    #[must_use]
+    pub fn free_intervals(&self, occupied: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut free = Vec::with_capacity(occupied.len() + 1);
+        let mut cursor = 0usize;
+        for &(lo, hi) in occupied {
+            if lo > cursor {
+                free.push((cursor, lo));
+            }
+            cursor = cursor.max(hi);
+        }
+        if cursor < self.capacity {
+            free.push((cursor, self.capacity));
+        }
+        free
+    }
+
+    /// Trims excess unused global KV reservations on active slots other than `exclude_slot`
+    /// down to `pos + headroom`.
+    pub fn trim_other_active_reservations(&mut self, exclude_slot: usize, headroom: usize) {
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if i != exclude_slot && s.active && s.global_end > s.global_base {
+                s.global_end = (s.global_base + s.pos + headroom).min(s.global_end);
+            }
+        }
+    }
+
+    /// Returns `true` if `[lo, hi)` is within `[0, self.capacity]` and disjoint from `occupied`.
+    #[must_use]
+    pub fn span_is_free(&self, lo: usize, hi: usize, occupied: &[(usize, usize)]) -> bool {
+        hi <= self.capacity && occupied.iter().all(|&(a, b)| hi <= a || lo >= b)
+    }
+
+    /// Invalidates any idle slot whose warm global KV range overlaps `[lo, hi)`.
+    pub fn invalidate_overlapped_idle_slots(&mut self, keep_slot: usize, lo: usize, hi: usize) {
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if i == keep_slot || s.active {
+                continue;
+            }
+            let s_hi = s.global_base + s.live_tokens.len();
+            if s_hi > s.global_base && !(hi <= s.global_base || lo >= s_hi) {
+                s.invalidate();
+                s.global_base = 0;
+                s.global_end = 0;
+            }
+        }
+    }
+
+    /// Ensures `slot` has room in the shared global KV pool to append `extra` tokens beyond its
+    /// current `pos`, dynamically extending `global_end` into adjacent free space when available.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no adjacent free space can be reclaimed to grow `slot` by `extra`.
+    pub fn ensure_slot_growth(&mut self, slot: usize, extra: usize) -> Result<()> {
+        let needed_end = self.slots[slot].global_base + self.slots[slot].pos + extra;
+        if needed_end <= self.slots[slot].global_end {
+            return Ok(());
+        }
+        let occupied = self.other_active_intervals(slot, None);
+        let cur_end = self.slots[slot].global_end;
+        if self.span_is_free(cur_end, needed_end, &occupied) {
+            self.slots[slot].global_end = needed_end;
+            self.invalidate_overlapped_idle_slots(slot, cur_end, needed_end);
+            return Ok(());
+        }
+        for headroom in [SHARED_KV_ACTIVE_HEADROOM, 256, 32, 0] {
+            self.trim_other_active_reservations(slot, headroom);
+            let occupied = self.other_active_intervals(slot, None);
+            if self.span_is_free(cur_end, needed_end, &occupied) {
+                self.slots[slot].global_end = needed_end;
+                self.invalidate_overlapped_idle_slots(slot, cur_end, needed_end);
+                return Ok(());
+            }
+        }
+        bail!(
+            "slot {slot} exhausted shared global KV span [{}, {}) while growing by {extra} tokens (pos={})",
+            self.slots[slot].global_base,
+            self.slots[slot].global_end,
+            self.slots[slot].pos
+        )
+    }
+
+    /// Returns `true` if `slot` can be admitted for `need_tokens` tokens in the shared global
+    /// KV pool without evicting any active slot.
+    #[must_use]
+    pub fn can_admit_slot(&self, slot: usize, need_tokens: usize) -> bool {
+        if slot >= self.slots.len() || need_tokens > self.capacity {
+            return false;
+        }
+        let occupied = self.other_active_intervals(slot, Some(32));
+        let free = self.free_intervals(&occupied);
+        free.iter().any(|&(lo, hi)| hi - lo >= need_tokens)
+    }
+
+    /// Reserves a contiguous global KV span for `slot` covering at least `need_tokens`,
+    /// preserving `slot`'s existing `global_base` in place whenever possible for O(1) prefix
+    /// cache reuse. Returns `true` if the existing `global_base` was preserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `need_tokens` exceeds total capacity or no contiguous span is free.
+    pub fn reserve_slot_global_span(
+        &mut self,
+        slot: usize,
+        need_tokens: usize,
+        has_warm_prefix: bool,
+    ) -> Result<bool> {
+        ensure!(
+            need_tokens <= self.capacity,
+            "prompt ({need_tokens} tokens) exceeds aggregate KV capacity ({})",
+            self.capacity
+        );
+        let fair_headroom =
+            (self.capacity / (self.slots.len() * 2).max(2)).clamp(32, SHARED_KV_ACTIVE_HEADROOM);
+        let headrooms = [fair_headroom, fair_headroom.min(256), 32];
+        let mut chosen_occupied = Vec::new();
+        let mut preserved_ok = false;
+        let mut best_gap: Option<(usize, usize)> = None;
+        for headroom in headrooms {
+            self.trim_other_active_reservations(slot, headroom);
+            let occupied = self.other_active_intervals(slot, None);
+            if has_warm_prefix {
+                let base = self.slots[slot].global_base;
+                if self.span_is_free(base, base + need_tokens, &occupied) {
+                    chosen_occupied = occupied;
+                    preserved_ok = true;
+                    break;
+                }
+            }
+            let free = self.free_intervals(&occupied);
+            if let Some(&(lo, hi)) = free
+                .iter()
+                .filter(|&&(lo, hi)| hi - lo >= need_tokens)
+                .max_by_key(|&&(lo, hi)| hi - lo)
+            {
+                best_gap = Some((lo, hi));
+                break;
+            }
+        }
+
+        if preserved_ok {
+            let base = self.slots[slot].global_base;
+            let req_end = base + need_tokens;
+            let max_end = chosen_occupied
+                .iter()
+                .find(|&&(lo, _)| lo >= base)
+                .map_or(self.capacity, |&(lo, _)| lo);
+            self.slots[slot].global_end = max_end;
+            self.slots[slot].active = true;
+            self.invalidate_overlapped_idle_slots(slot, base, req_end);
+            return Ok(true);
+        }
+
+        let Some((gap_lo, gap_hi)) = best_gap else {
+            bail!(
+                "no contiguous free global KV span of {need_tokens} tokens available for slot {slot} (capacity={})",
+                self.capacity
+            );
+        };
+
+        let base = gap_lo;
+        self.slots[slot].invalidate();
+        self.slots[slot].global_base = base;
+        self.slots[slot].global_end = gap_hi;
+        self.slots[slot].active = true;
+        self.invalidate_overlapped_idle_slots(slot, base, base + need_tokens);
+        Ok(false)
+    }
+
+    /// Computes the longest exact prefix reuse plan for `slot` given `cache_key` and
+    /// sliding-window size `swa_window`.
+    #[must_use]
+    pub fn plan_prefix_reuse(
+        &self,
+        slot: usize,
+        cache_key: &[u32],
+        swa_window: usize,
+    ) -> PrefixReusePlan {
+        let st = &self.slots[slot];
+        let live_len = st.live_tokens.len();
+        let lcp_live = st
+            .live_tokens
+            .iter()
+            .zip(cache_key.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        // Exact reuse from live KV state:
+        // - Always exact when `lcp_live == live_len` (strict extension of live state).
+        // - Also exact for any `lcp_live < cache_key.len()` if `live_len <= swa_window`
+        //   (no SWA ring slot in `0..lcp_live` has been overwritten by wrap-around).
+        let live_usable = if lcp_live > 0
+            && lcp_live < cache_key.len()
+            && (lcp_live == live_len || live_len <= swa_window)
+        {
+            lcp_live
+        } else {
+            0
+        };
+
+        let best_snap = st
+            .swa_snaps
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, snap)| {
+                let n = snap.tokens.len();
+                if n > 0
+                    && n < cache_key.len()
+                    && live_len >= n
+                    && st.live_tokens[..n] == snap.tokens[..]
+                    && cache_key[..n] == snap.tokens[..]
+                {
+                    Some((idx, n))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|&(_, n)| n);
+        let snap_usable = best_snap.map_or(0, |(_, n)| n);
+
+        if live_usable >= snap_usable && live_usable > 0 {
+            PrefixReusePlan::Live(live_usable)
+        } else if let Some((idx, len)) = best_snap {
+            PrefixReusePlan::RestoreSnapshot { idx, len }
+        } else {
+            PrefixReusePlan::Reset
+        }
+    }
+}
+
+impl Index<usize> for SharedKvSpanPool {
+    type Output = SlotKvState;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.slots[index]
+    }
+}
+
+impl IndexMut<usize> for SharedKvSpanPool {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        &mut self.slots[index]
+    }
+}
+
+/// Builds sorted snapshot cut points strictly within `(cached_tokens, total_tokens)`:
+/// keeps up to the last 2 turn-boundary `save_points` plus `total_tokens - 1`.
+#[must_use]
+pub fn plan_snapshot_cuts(
+    save_points: &[usize],
+    cached_tokens: usize,
+    total_tokens: usize,
+) -> Vec<usize> {
+    if total_tokens <= 1 {
+        return Vec::new();
+    }
+    let last_cut = total_tokens - 1;
+    let mut cuts: Vec<usize> = save_points
+        .iter()
+        .copied()
+        .filter(|&p| p > cached_tokens && p < last_cut)
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    if cuts.len() > 2 {
+        let keep_from = cuts.len() - 2;
+        cuts.drain(..keep_from);
+    }
+    if last_cut > cached_tokens {
+        cuts.push(last_cut);
+    }
+    cuts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_reservation_and_growth_reclaim_headroom() {
+        let mut pool = SharedKvSpanPool::new(2, 4096);
+        assert!(pool.can_admit_slot(0, 3000));
+        let preserved = pool.reserve_slot_global_span(0, 1000, false).unwrap();
+        assert!(!preserved);
+        pool.slots[0].pos = 1000;
+        pool.slots[0].live_tokens = (0..1000).collect();
+
+        // Slot 1 can be admitted into the remaining ~3000 tokens after trimming slot 0's headroom.
+        assert!(pool.can_admit_slot(1, 2000));
+        pool.reserve_slot_global_span(1, 2000, false).unwrap();
+        pool.slots[1].pos = 2000;
+        assert_ne!(pool.slots[0].global_base, pool.slots[1].global_base);
+
+        // Slot 0 grows dynamically into free space between slot 0 and slot 1.
+        pool.ensure_slot_growth(0, 200).unwrap();
+        assert!(pool.slots[0].global_end >= pool.slots[0].global_base + 1200);
+    }
+
+    #[test]
+    fn prefix_reuse_prefers_snapshot_after_swa_wraparound() {
+        let mut pool = SharedKvSpanPool::new(1, 8192);
+        pool.slots[0].live_tokens = (0..3000).collect();
+        pool.slots[0].pos = 3000;
+        pool.slots[0].swa_snaps.push(SwaPrefixSnapshot {
+            tokens: (0..2500).collect(),
+            swa_k: Vec::new(),
+            swa_v: Vec::new(),
+            dflash_k: Vec::new(),
+            dflash_v: Vec::new(),
+        });
+
+        // Prompt diverges at 2600 (> swa_window=2048) -> cannot rewind live SWA ring, must use snapshot.
+        let mut prompt: Vec<u32> = (0..2600).collect();
+        prompt.push(999_999);
+        assert_eq!(
+            pool.plan_prefix_reuse(0, &prompt, 2048),
+            PrefixReusePlan::RestoreSnapshot { idx: 0, len: 2500 }
+        );
+
+        // Prompt strictly extends 3000 -> live reuse wins.
+        let mut ext: Vec<u32> = (0..3000).collect();
+        ext.push(42);
+        assert_eq!(
+            pool.plan_prefix_reuse(0, &ext, 2048),
+            PrefixReusePlan::Live(3000)
+        );
+    }
+
+    #[test]
+    fn snapshot_cuts_keep_last_two_turn_boundaries_plus_tail() {
+        assert_eq!(
+            plan_snapshot_cuts(&[100, 200, 300, 400, 500], 150, 600),
+            vec![400, 500, 599]
+        );
+        assert_eq!(plan_snapshot_cuts(&[], 599, 600), Vec::<usize>::new());
+    }
+}
