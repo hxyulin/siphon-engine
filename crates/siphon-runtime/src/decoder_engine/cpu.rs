@@ -1,31 +1,34 @@
 //! Portable multi-threaded CPU [`DecoderBackend`] for [`GenericDecoderEngine`].
 //!
 //! Unconditionally compiled on all platforms (macOS, Linux, Windows, and CPU-only targets) with
-//! zero GPU dependencies. Runs any dense GQA/MHA [`DecoderArchSpec`] checkpoint (`Llama 3`,
-//! `Qwen 2/3`, `Gemma 2/3`, `Mistral`, `Muse Glimmer`) supporting `BF16`, `NVFP4`, `MXFP8`,
-//! `FP8`, and `INT8` linear weights, `BF16`/`NVFP4` host embeddings, all `NormKind` variants,
-//! half-split & interleaved RoPE / NoPE, QK-norm, optional sigmoid output gate, `DenseSwiGlu` &
-//! `DenseRelu2` FFNs, multi-slot batching, and SWA prefix snapshots.
+//! zero GPU dependencies. Delegates all canonical dense decoder kernels (`RMSNorm`, `SwiGLU`,
+//! `AddInplace`, `BF16` GEMM, `NVFP4` GEMV/GEMM/fused-SwiGLU/LM-head, `Argmax`, canonical
+//! `QK-norm + RoPE + KV append`, and `GQA` attention) to [`laminar_runtime::cpu_rust::RustCpuRuntime`]
+//! (NEON/AVX2/AVX-512, 0 ms compile, Kani/Miri-verified), and uses
+//! [`laminar_runtime::cpu_pool::RustHybridPool`] for Siphon-specific non-canonical extensions
+//! (`MXFP8`, `FP8`, `INT8`, `DenseRelu2`, partial/interleaved RoPE, and weighted QK-norm).
 
-use std::{path::Path, thread, time::Instant};
+use std::{path::Path, time::Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use half::bf16;
+use laminar_runtime::{
+    cpu_pool::RustHybridPool,
+    cpu_rust::{FP8_E4M3_LUT, RustCpuRuntime, RustCpuScalar, UE8M0_LUT, bf16_to_f32, f32_to_bf16},
+};
 use siphon::{
-    DecoderArchSpec, FfnSpec, MixerSpec, NormKind, PosEncSpec, QkNormSpec, WeightNameScheme,
+    DecoderArchSpec, FfnSpec, MixerSpec, NormKind, NormSpec, PosEncSpec, QkNormSpec,
+    WeightNameScheme,
 };
 
 use crate::{
     decoder_engine::{
         DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvMode, GenericDecoderEngine,
-        MAX_DECODER_LOGIT_ROWS,
+        MAX_DECODER_LOGIT_ROWS, norm_plus_one_flag,
     },
-    host_sampling::argmax_f32,
     kv_pool::SwaPrefixSnapshot,
     linear_weights::{
         DeviceBuffer as _, GenericLayerWeights, LayerKvCache, LinearWeight, Nvfp4Linear,
     },
-    nvfp4_host::{E2M1_LUT, bf16_bits_to_f32, fp8_e4m3_to_f32},
     weight_loader::{
         HostAllocator, HostEmbedTable, ShardIndex, load_bf16_vec, load_target_layer_weights,
         load_weight_matrix,
@@ -35,9 +38,6 @@ use crate::{
 /// Maximum concurrent request slots supported by [`CpuDecoderBackend`].
 pub const MAX_GENERIC_CPU_BATCH: usize = MAX_DECODER_LOGIT_ROWS;
 
-/// Minimum multiply-add work before fanning out across CPU worker threads.
-const PARALLEL_MAC_THRESHOLD: usize = 65_536;
-
 /// Rotary embedding element pairing layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RopeLayout {
@@ -45,20 +45,6 @@ pub enum RopeLayout {
     HalfSplit,
     /// Interleaved complex pairing `(2 * i, 2 * i + 1)`.
     Interleaved,
-}
-
-/// Converts an OCP MX UE8M0 scale byte into its exact `f32` power-of-two factor (`2^(b - 127)`).
-#[inline]
-#[must_use]
-pub fn ue8m0_to_f32(b: u8) -> f32 {
-    if b == 255 {
-        return f32::NAN;
-    }
-    if b == 0 {
-        // 2^-127 is an f32 subnormal: 0x0040_0000.
-        return f32::from_bits(1u32 << 22);
-    }
-    f32::from_bits(u32::from(b) << 23)
 }
 
 /// Returns `true` if `spec` is a dense GQA/MHA architecture executable by [`CpuDecoderBackend`].
@@ -76,10 +62,19 @@ pub fn is_dense_cpu_supported(spec: &DecoderArchSpec) -> bool {
         })
 }
 
-/// Portable multi-threaded CPU backend for [`GenericDecoderEngine`].
+/// Execution engine bundling `RustCpuRuntime`, `RustHybridPool`, and a pre-filled `1.0` BF16
+/// weight slice for weightless RMSNorm delegation.
+struct CpuExec {
+    runtime: RustCpuRuntime,
+    pool: RustHybridPool,
+    ones_bf16: Vec<u8>,
+}
+
+/// Portable multi-threaded CPU backend for [`GenericDecoderEngine`] powered by
+/// [`RustCpuRuntime`] and [`RustHybridPool`].
 pub struct CpuDecoderBackend {
     spec: DecoderArchSpec,
-    num_threads: usize,
+    exec: CpuExec,
     embed_tokens: HostEmbedTable,
     layers: Vec<GenericLayerWeights<Vec<u8>>>,
     final_norm: Vec<u8>,
@@ -102,11 +97,9 @@ pub struct CpuDecoderBackend {
     mlp_gate_buf: Vec<u8>,
     mlp_up_buf: Vec<u8>,
     mlp_act: Vec<u8>,
-    x_f32: Vec<f32>,
-    y_t_bf16: Vec<u8>,
-    logits_t_f32: Vec<f32>,
-    logits_f32: Vec<f32>,
-    argmax_ids: Vec<u32>,
+    lm_bf16: Vec<u8>,
+    logits_bytes: Vec<u8>,
+    argmax_bytes: Vec<u8>,
 }
 
 /// Complete portable CPU runtime for any dense [`DecoderArchSpec`] checkpoint.
@@ -165,11 +158,14 @@ impl CpuDecoderBackend {
             spec.arch_name
         );
 
-        let num_threads = std::env::var("SIPHON_CPU_THREADS")
+        let configured_threads = std::env::var("SIPHON_CPU_THREADS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from));
+            .filter(|&n| n > 0);
+        let runtime =
+            configured_threads.map_or_else(RustCpuRuntime::new, RustCpuRuntime::with_threads);
+        let pool =
+            configured_threads.map_or_else(RustHybridPool::new, RustHybridPool::with_threads);
 
         let index = ShardIndex::open(model_dir)?;
         let pfx = index.detect_weight_prefix();
@@ -269,13 +265,22 @@ impl CpuDecoderBackend {
             .and_then(|s| s.parse::<usize>().ok())
             .map_or(DEFAULT_DECODER_PREFILL_CHUNK, |c| c.clamp(16, 4096));
         let logit_rows = MAX_DECODER_LOGIT_ROWS.min(max_chunk);
-        let max_inner_dim = h.max(max_q_w).max(max_kv_w).max(max_inter);
+        let lm_bf16 = if matches!(lm_head, LinearWeight::Bf16 { .. }) {
+            vec![0u8; logit_rows * spec.vocab * 2]
+        } else {
+            Vec::new()
+        };
+        let one_le = f32_to_bf16(1.0_f32).to_le_bytes();
+        let mut ones_bf16 = Vec::with_capacity(h * 2);
+        for _ in 0..h {
+            ones_bf16.extend_from_slice(&one_le);
+        }
 
         eprintln!(
-            "[generic-cpu] loaded {} ({} layers, {} threads, {:.2} GiB weights, {:.1} MiB embed) in {:.2}s",
+            "[generic-cpu] loaded {} ({} layers, {}, {:.2} GiB weights, {:.1} MiB embed) in {:.2}s",
             spec.arch_name,
             spec.layers.len(),
-            num_threads,
+            runtime.device_name(),
             total_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             embed_tokens.host_byte_len() as f64 / (1024.0 * 1024.0),
             t0.elapsed().as_secs_f64(),
@@ -293,13 +298,15 @@ impl CpuDecoderBackend {
             mlp_gate_buf: vec![0u8; max_chunk * max_inter * 2],
             mlp_up_buf: vec![0u8; max_chunk * max_inter * 2],
             mlp_act: vec![0u8; max_chunk * max_inter * 2],
-            x_f32: vec![0.0_f32; max_chunk * max_inner_dim],
-            y_t_bf16: vec![0u8; max_chunk * max_inner_dim * 2],
-            logits_t_f32: vec![0.0_f32; logit_rows * spec.vocab],
-            logits_f32: vec![0.0_f32; logit_rows * spec.vocab],
-            argmax_ids: vec![0u32; logit_rows],
+            lm_bf16,
+            logits_bytes: vec![0u8; logit_rows * spec.vocab * 4],
+            argmax_bytes: vec![0u8; logit_rows * 4],
             spec,
-            num_threads,
+            exec: CpuExec {
+                runtime,
+                pool,
+                ones_bf16,
+            },
             embed_tokens,
             layers,
             final_norm,
@@ -315,7 +322,7 @@ impl CpuDecoderBackend {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "executes one full CPU forward chunk across all layers for any dense DecoderArchSpec"
+        reason = "executes one full CPU forward chunk across all layers via laminar_runtime::cpu_rust"
     )]
     fn forward_chunk_impl(
         &mut self,
@@ -333,10 +340,9 @@ impl CpuDecoderBackend {
         );
         let h = self.spec.hidden;
         let vocab = self.spec.vocab;
-        let threads = self.num_threads;
+        let emb_bytes = n_toks * h * 2;
 
         // 1. Embedding gather (NVFP4 or BF16) + optional weightless norm / scale.
-        let emb_bytes = n_toks * h * 2;
         self.embed_tokens.gather_rows_to_bf16_bytes(
             tokens,
             self.spec.embed.norm,
@@ -376,7 +382,7 @@ impl CpuDecoderBackend {
         // 2. Decoder layers.
         for l in 0..self.spec.layers.len() {
             let lspec = &self.spec.layers[l];
-            let lw = &self.layers[l];
+            let lw = &mut self.layers[l];
             let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
             let MixerSpec::GqaAttn {
                 n_q,
@@ -400,58 +406,46 @@ impl CpuDecoderBackend {
                 _ => 1.0_f32 / (head_dim as f32).sqrt(),
             };
 
-            // Pre-attention RMSNorm.
-            rmsnorm_bf16_cpu(
-                &self.residual[..emb_bytes],
-                Some(&lw.input_norm),
+            // Pre-attention RMSNorm (`laminar_rmsnorm_bf16`).
+            self.exec.rmsnorm_bf16(
+                &mut self.residual[..emb_bytes],
+                &mut lw.input_norm,
                 &mut self.normed[..emb_bytes],
                 n_toks,
                 h,
-                pre_mixer.eps,
-                pre_mixer.kind,
-                threads,
-            );
+                pre_mixer,
+            )?;
 
-            // Convert `normed` once to f32 for Q, K, V, and optional output gate projections.
-            bf16_bytes_to_f32(&self.normed[..emb_bytes], &mut self.x_f32[..n_toks * h]);
-            let x_slice = &self.x_f32[..n_toks * h];
-
-            linear_f32_to_bf16_cpu(
-                x_slice,
-                &lw.q_proj,
+            // Q, K, V, and optional output gate projections.
+            self.exec.linear_bf16(
+                &mut self.normed[..emb_bytes],
+                &mut lw.q_proj,
                 &mut self.q_buf[..n_toks * q_w * 2],
-                &mut self.y_t_bf16,
                 n_toks,
-                threads,
             )?;
-            linear_f32_to_bf16_cpu(
-                x_slice,
-                &lw.k_proj,
+            self.exec.linear_bf16(
+                &mut self.normed[..emb_bytes],
+                &mut lw.k_proj,
                 &mut self.k_buf[..n_toks * kv_w * 2],
-                &mut self.y_t_bf16,
                 n_toks,
-                threads,
             )?;
-            linear_f32_to_bf16_cpu(
-                x_slice,
-                &lw.v_proj,
+            self.exec.linear_bf16(
+                &mut self.normed[..emb_bytes],
+                &mut lw.v_proj,
                 &mut self.v_buf[..n_toks * kv_w * 2],
-                &mut self.y_t_bf16,
                 n_toks,
-                threads,
             )?;
-            if let Some(ref gp) = lw.attn_gate_proj {
-                linear_f32_to_bf16_cpu(
-                    x_slice,
+            if let Some(ref mut gp) = lw.attn_gate_proj {
+                self.exec.linear_bf16(
+                    &mut self.normed[..emb_bytes],
                     gp,
                     &mut self.gate_buf[..n_toks * q_w * 2],
-                    &mut self.y_t_bf16,
                     n_toks,
-                    threads,
                 )?;
             }
 
-            // Per-slot QK-norm + RoPE + KV append + parallel causal/SWA GQA attention.
+            // Per-slot QK-norm + RoPE + KV append + GQA attention (`laminar_gqa_attn_bf16`).
+            let canonical_qk = canonical_qk_norm_rope_params(qk_norm, pos_enc, head_dim);
             for &(slot, pos0, global_base, global_limit, row_idx) in &slot_slices_buf[..n_slices] {
                 let q_off = row_idx * q_w * 2;
                 let q_len = rows_per_slice * q_w * 2;
@@ -478,120 +472,157 @@ impl CpuDecoderBackend {
                     }
                 };
                 let kv_span_bytes = kv_cap * kv_w * 2;
+                let key_cache = &mut kv_k[kv_base_bytes..kv_base_bytes + kv_span_bytes];
+                let val_cache = &mut kv_v[kv_base_bytes..kv_base_bytes + kv_span_bytes];
 
-                apply_qk_norm_rope_kv_append_cpu(
-                    &mut self.q_buf[q_off..q_off + q_len],
-                    &mut self.k_buf[kv_off..kv_off + kv_len],
-                    &self.v_buf[kv_off..kv_off + kv_len],
-                    &mut kv_k[kv_base_bytes..kv_base_bytes + kv_span_bytes],
-                    &mut kv_v[kv_base_bytes..kv_base_bytes + kv_span_bytes],
-                    pos0,
-                    rows_per_slice,
-                    n_q,
-                    n_kv,
-                    head_dim,
-                    qk_norm,
-                    lw.q_norm.as_deref(),
-                    lw.k_norm.as_deref(),
-                    pos_enc,
-                    kv_cap,
-                    is_ring,
-                );
+                if let Some((eps, rope_theta, use_rope)) = canonical_qk {
+                    use RustCpuScalar::{F32, U32};
+                    self.exec.runtime.dispatch(
+                        "laminar_qk_norm_rope_kv_append_bf16",
+                        &mut [
+                            &mut self.q_buf[q_off..q_off + q_len],
+                            &mut self.k_buf[kv_off..kv_off + kv_len],
+                            &mut self.v_buf[kv_off..kv_off + kv_len],
+                            key_cache,
+                            val_cache,
+                        ],
+                        &[
+                            U32(pos0 as u32),
+                            U32(rows_per_slice as u32),
+                            U32(n_q as u32),
+                            U32(n_kv as u32),
+                            U32(head_dim as u32),
+                            F32(eps),
+                            F32(rope_theta),
+                            U32(u32::from(use_rope)),
+                            U32(kv_cap as u32),
+                            U32(u32::from(is_ring)),
+                        ],
+                    )?;
+                } else {
+                    apply_qk_norm_rope_kv_append_fallback(
+                        &mut self.q_buf[q_off..q_off + q_len],
+                        &mut self.k_buf[kv_off..kv_off + kv_len],
+                        &self.v_buf[kv_off..kv_off + kv_len],
+                        key_cache,
+                        val_cache,
+                        pos0,
+                        rows_per_slice,
+                        n_q,
+                        n_kv,
+                        head_dim,
+                        qk_norm,
+                        lw.q_norm.as_deref(),
+                        lw.k_norm.as_deref(),
+                        pos_enc,
+                        kv_cap,
+                        is_ring,
+                    );
+                }
 
-                let gate_slice = output_gate.then_some(&self.gate_buf[q_off..q_off + q_len]);
-                run_gqa_attn_cpu(
-                    &self.q_buf[q_off..q_off + q_len],
-                    &kv_k[kv_base_bytes..kv_base_bytes + kv_span_bytes],
-                    &kv_v[kv_base_bytes..kv_base_bytes + kv_span_bytes],
-                    gate_slice,
-                    &mut self.attn_out[q_off..q_off + q_len],
-                    pos0,
-                    rows_per_slice,
-                    n_q,
-                    n_kv,
-                    head_dim,
-                    attn_scale,
-                    window.unwrap_or(0),
-                    kv_cap,
-                    is_ring,
-                    threads,
-                );
+                {
+                    use RustCpuScalar::{F32, U32};
+                    self.exec.runtime.dispatch(
+                        "laminar_gqa_attn_bf16",
+                        &mut [
+                            &mut self.q_buf[q_off..q_off + q_len],
+                            key_cache,
+                            val_cache,
+                            &mut self.gate_buf[q_off..q_off + q_len],
+                            &mut self.attn_out[q_off..q_off + q_len],
+                        ],
+                        &[
+                            U32(pos0 as u32),
+                            U32(rows_per_slice as u32),
+                            U32(n_q as u32),
+                            U32(n_kv as u32),
+                            U32(head_dim as u32),
+                            F32(attn_scale),
+                            U32(window.unwrap_or(0) as u32),
+                            U32(kv_cap as u32),
+                            U32(u32::from(is_ring)),
+                            U32(u32::from(output_gate)),
+                        ],
+                    )?;
+                }
             }
 
             // O projection + optional post-attention norm + residual add.
-            bf16_bytes_to_f32(
-                &self.attn_out[..n_toks * q_w * 2],
-                &mut self.x_f32[..n_toks * q_w],
-            );
-            linear_f32_to_bf16_cpu(
-                &self.x_f32[..n_toks * q_w],
-                &lw.o_proj,
+            self.exec.linear_bf16(
+                &mut self.attn_out[..n_toks * q_w * 2],
+                &mut lw.o_proj,
                 &mut self.sub_out[..emb_bytes],
-                &mut self.y_t_bf16,
                 n_toks,
-                threads,
             )?;
-
-            if let Some(post_attn_spec) = lspec.post_mixer_norm {
-                rmsnorm_bf16_cpu(
-                    &self.sub_out[..emb_bytes],
-                    Some(&lw.post_attn_norm),
-                    &mut self.normed[..emb_bytes],
-                    n_toks,
-                    h,
-                    post_attn_spec.eps,
-                    post_attn_spec.kind,
-                    threads,
-                );
-                add_inplace_bf16_cpu(&mut self.residual[..emb_bytes], &self.normed[..emb_bytes]);
-            } else {
-                add_inplace_bf16_cpu(&mut self.residual[..emb_bytes], &self.sub_out[..emb_bytes]);
-            }
+            self.exec.post_norm_add(
+                &mut self.residual[..emb_bytes],
+                &mut self.sub_out[..emb_bytes],
+                &mut self.normed[..emb_bytes],
+                lspec
+                    .post_mixer_norm
+                    .map(|ns| (ns, lw.post_attn_norm.as_mut_slice())),
+                n_toks,
+                h,
+            )?;
 
             // Pre-FFN RMSNorm.
             let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
-            let pre_ffn_w = lw.pre_ffn_norm.as_deref().unwrap_or(&lw.post_attn_norm);
-            rmsnorm_bf16_cpu(
-                &self.residual[..emb_bytes],
-                Some(pre_ffn_w),
+            let pre_ffn_w = lw
+                .pre_ffn_norm
+                .as_deref_mut()
+                .unwrap_or(lw.post_attn_norm.as_mut_slice());
+            self.exec.rmsnorm_bf16(
+                &mut self.residual[..emb_bytes],
+                pre_ffn_w,
                 &mut self.normed[..emb_bytes],
                 n_toks,
                 h,
-                pre_ffn_spec.eps,
-                pre_ffn_spec.kind,
-                threads,
-            );
+                pre_ffn_spec,
+            )?;
 
-            // FFN (`DenseSwiGlu` or `DenseRelu2`).
-            bf16_bytes_to_f32(&self.normed[..emb_bytes], &mut self.x_f32[..n_toks * h]);
+            // FFN (`DenseSwiGlu` with fused NVFP4 fast path, or `DenseRelu2`).
             let inter = match lspec.ffn {
                 Some(FfnSpec::DenseSwiGlu { intermediate_size }) => {
                     let mlp_gate = lw
                         .mlp_gate
-                        .as_ref()
+                        .as_mut()
                         .context("DenseSwiGlu layer missing mlp_gate")?;
                     let inter_bytes = n_toks * intermediate_size * 2;
-                    linear_f32_to_bf16_cpu(
-                        &self.x_f32[..n_toks * h],
-                        mlp_gate,
-                        &mut self.mlp_gate_buf[..inter_bytes],
-                        &mut self.y_t_bf16,
-                        n_toks,
-                        threads,
-                    )?;
-                    linear_f32_to_bf16_cpu(
-                        &self.x_f32[..n_toks * h],
-                        &lw.mlp_up,
-                        &mut self.mlp_up_buf[..inter_bytes],
-                        &mut self.y_t_bf16,
-                        n_toks,
-                        threads,
-                    )?;
-                    swiglu_bf16_cpu(
-                        &self.mlp_gate_buf[..inter_bytes],
-                        &self.mlp_up_buf[..inter_bytes],
-                        &mut self.mlp_act[..inter_bytes],
-                    );
+                    if let (LinearWeight::Nvfp4(nv_gate), LinearWeight::Nvfp4(nv_up)) =
+                        (&mut *mlp_gate, &mut lw.mlp_up)
+                    {
+                        self.exec.nvfp4_gate_up_swiglu(
+                            &mut self.normed[..emb_bytes],
+                            nv_gate,
+                            nv_up,
+                            &mut self.mlp_act[..inter_bytes],
+                            n_toks,
+                            intermediate_size,
+                            h,
+                        )?;
+                    } else {
+                        self.exec.linear_bf16(
+                            &mut self.normed[..emb_bytes],
+                            mlp_gate,
+                            &mut self.mlp_gate_buf[..inter_bytes],
+                            n_toks,
+                        )?;
+                        self.exec.linear_bf16(
+                            &mut self.normed[..emb_bytes],
+                            &mut lw.mlp_up,
+                            &mut self.mlp_up_buf[..inter_bytes],
+                            n_toks,
+                        )?;
+                        self.exec.runtime.dispatch(
+                            "laminar_swiglu_bf16",
+                            &mut [
+                                &mut self.mlp_gate_buf[..inter_bytes],
+                                &mut self.mlp_up_buf[..inter_bytes],
+                                &mut self.mlp_act[..inter_bytes],
+                            ],
+                            &[RustCpuScalar::U32((n_toks * intermediate_size) as u32)],
+                        )?;
+                    }
                     intermediate_size
                 }
                 Some(FfnSpec::DenseRelu2 {
@@ -599,15 +630,14 @@ impl CpuDecoderBackend {
                     tanh_clamp,
                 }) => {
                     let inter_bytes = n_toks * intermediate_size * 2;
-                    linear_f32_to_bf16_cpu(
-                        &self.x_f32[..n_toks * h],
-                        &lw.mlp_up,
+                    self.exec.linear_bf16(
+                        &mut self.normed[..emb_bytes],
+                        &mut lw.mlp_up,
                         &mut self.mlp_up_buf[..inter_bytes],
-                        &mut self.y_t_bf16,
                         n_toks,
-                        threads,
                     )?;
                     relu2_bf16_cpu(
+                        &self.exec.pool,
                         &self.mlp_up_buf[..inter_bytes],
                         tanh_clamp,
                         &mut self.mlp_act[..inter_bytes],
@@ -617,36 +647,20 @@ impl CpuDecoderBackend {
                 _ => unreachable!("validated DenseSwiGlu or DenseRelu2"),
             };
 
-            bf16_bytes_to_f32(
-                &self.mlp_act[..n_toks * inter * 2],
-                &mut self.x_f32[..n_toks * inter],
-            );
-            linear_f32_to_bf16_cpu(
-                &self.x_f32[..n_toks * inter],
-                &lw.mlp_down,
+            self.exec.linear_bf16(
+                &mut self.mlp_act[..n_toks * inter * 2],
+                &mut lw.mlp_down,
                 &mut self.sub_out[..emb_bytes],
-                &mut self.y_t_bf16,
                 n_toks,
-                threads,
             )?;
-
-            if let (Some(post_ffn_spec), Some(post_ffn_w)) =
-                (lspec.post_ffn_norm, lw.post_ffn_norm.as_deref())
-            {
-                rmsnorm_bf16_cpu(
-                    &self.sub_out[..emb_bytes],
-                    Some(post_ffn_w),
-                    &mut self.normed[..emb_bytes],
-                    n_toks,
-                    h,
-                    post_ffn_spec.eps,
-                    post_ffn_spec.kind,
-                    threads,
-                );
-                add_inplace_bf16_cpu(&mut self.residual[..emb_bytes], &self.normed[..emb_bytes]);
-            } else {
-                add_inplace_bf16_cpu(&mut self.residual[..emb_bytes], &self.sub_out[..emb_bytes]);
-            }
+            self.exec.post_norm_add(
+                &mut self.residual[..emb_bytes],
+                &mut self.sub_out[..emb_bytes],
+                &mut self.normed[..emb_bytes],
+                lspec.post_ffn_norm.zip(lw.post_ffn_norm.as_deref_mut()),
+                n_toks,
+                h,
+            )?;
         }
 
         // 3. Final RMSNorm + LM Head + output_multiplier + optional softcap + optional argmax.
@@ -657,31 +671,35 @@ impl CpuDecoderBackend {
                 (1usize, (n_toks - 1) * h * 2)
             };
             let norm_bytes = rows * h * 2;
-            rmsnorm_bf16_cpu(
-                &self.residual[row_byte_off..row_byte_off + norm_bytes],
-                Some(&self.final_norm),
+            self.exec.rmsnorm_bf16(
+                &mut self.residual[row_byte_off..row_byte_off + norm_bytes],
+                &mut self.final_norm,
                 &mut self.normed[..norm_bytes],
                 rows,
                 h,
-                self.spec.final_norm.eps,
-                self.spec.final_norm.kind,
-                threads,
-            );
-            bf16_bytes_to_f32(&self.normed[..norm_bytes], &mut self.x_f32[..rows * h]);
-            linear_f32_logits_cpu(
-                &self.x_f32[..rows * h],
-                &self.lm_head,
-                &mut self.logits_f32[..rows * vocab],
-                &mut self.logits_t_f32,
+                self.spec.final_norm,
+            )?;
+            self.exec.lm_head_logits(
+                &mut self.normed[..norm_bytes],
+                &mut self.lm_head,
+                &mut self.lm_bf16,
+                &mut self.logits_bytes[..rows * vocab * 4],
                 rows,
                 self.spec.lm_head.output_multiplier,
                 self.spec.lm_head.logit_softcap,
-                threads,
             )?;
             if run_argmax {
-                for r in 0..rows {
-                    self.argmax_ids[r] = argmax_f32(&self.logits_f32[r * vocab..(r + 1) * vocab]);
-                }
+                self.exec.runtime.dispatch(
+                    "laminar_argmax_f32",
+                    &mut [
+                        &mut self.logits_bytes[..rows * vocab * 4],
+                        &mut self.argmax_bytes[..rows * 4],
+                    ],
+                    &[
+                        RustCpuScalar::U32(rows as u32),
+                        RustCpuScalar::U32(vocab as u32),
+                    ],
+                )?;
             }
         }
 
@@ -695,7 +713,7 @@ impl DecoderBackend for CpuDecoderBackend {
     }
 
     fn device_name(&self) -> String {
-        format!("CPU ({} threads)", self.num_threads)
+        self.exec.runtime.device_name()
     }
 
     fn arch_spec(&self) -> &DecoderArchSpec {
@@ -722,15 +740,27 @@ impl DecoderBackend for CpuDecoderBackend {
     }
 
     fn read_logits(&self, rows: usize) -> Result<Vec<f32>> {
-        Ok(self.logits_f32[..rows * self.spec.vocab].to_vec())
+        Ok(self.logits_bytes[..rows * self.spec.vocab * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect())
     }
 
     fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
-        Ok(self.argmax_ids[..rows].to_vec())
+        Ok(self.argmax_bytes[..rows * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect())
     }
 
     fn read_argmax_one(&self) -> Result<u32> {
-        Ok(self.argmax_ids[0])
+        Ok(u32::from_le_bytes(
+            self.argmax_bytes[0..4].try_into().expect("4 bytes"),
+        ))
     }
 
     fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
@@ -776,175 +806,277 @@ impl DecoderBackend for CpuDecoderBackend {
 }
 
 // ---------------------------------------------------------------------------
-// Fast, zero-allocation CPU compute primitives
+// Canonical `RustCpuRuntime` Dispatchers & Siphon-Specific Fallback Helpers
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn bf16_bytes_to_f32(src: &[u8], dst: &mut [f32]) {
-    for (ch, out) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
-        *out = bf16_bits_to_f32(u16::from_le_bytes(*ch));
+impl CpuExec {
+    fn rmsnorm_bf16(
+        &mut self,
+        x: &mut [u8],
+        w: &mut [u8],
+        y: &mut [u8],
+        rows: usize,
+        dim: usize,
+        norm: NormSpec,
+    ) -> Result<()> {
+        use RustCpuScalar::{F32, U32};
+        let w_buf = if matches!(norm.kind, NormKind::Weightless) {
+            self.ones_bf16.as_mut_slice()
+        } else {
+            w
+        };
+        self.runtime.dispatch(
+            "laminar_rmsnorm_bf16",
+            &mut [x, w_buf, y],
+            &[
+                F32(norm.eps),
+                U32(dim as u32),
+                U32(rows as u32),
+                U32(norm_plus_one_flag(norm.kind)),
+            ],
+        )
+    }
+
+    fn post_norm_add(
+        &mut self,
+        residual: &mut [u8],
+        sub_out: &mut [u8],
+        normed: &mut [u8],
+        post_norm: Option<(NormSpec, &mut [u8])>,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let add_src = if let Some((ns, w)) = post_norm {
+            self.rmsnorm_bf16(sub_out, w, normed, rows, dim, ns)?;
+            normed
+        } else {
+            sub_out
+        };
+        self.runtime.dispatch(
+            "laminar_add_inplace_bf16",
+            &mut [residual, add_src],
+            &[RustCpuScalar::U32((rows * dim) as u32)],
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fused NVFP4 gate+up+SwiGLU dispatch for both decode (m=1) and prefill (m>1)"
+    )]
+    fn nvfp4_gate_up_swiglu(
+        &self,
+        x_bf16: &mut [u8],
+        nv_gate: &mut Nvfp4Linear<Vec<u8>>,
+        nv_up: &mut Nvfp4Linear<Vec<u8>>,
+        out_bf16: &mut [u8],
+        rows: usize,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<()> {
+        use RustCpuScalar::{F32, U32};
+        let mut bufs: [&mut [u8]; 6] = [
+            x_bf16,
+            nv_gate.w_u8.as_mut_slice(),
+            nv_gate.sc_u8.as_mut_slice(),
+            nv_up.w_u8.as_mut_slice(),
+            nv_up.sc_u8.as_mut_slice(),
+            out_bf16,
+        ];
+        if rows == 1 {
+            self.runtime.dispatch(
+                "laminar_gemv_nvfp4_gate_up_swiglu_bf16",
+                &mut bufs,
+                &[
+                    F32(nv_gate.gs2),
+                    F32(nv_up.gs2),
+                    U32(out_dim as u32),
+                    U32(in_dim as u32),
+                ],
+            )
+        } else {
+            self.runtime.dispatch(
+                "laminar_gemm_nvfp4_gate_up_swiglu_bf16",
+                &mut bufs,
+                &[
+                    F32(nv_gate.gs2),
+                    F32(nv_up.gs2),
+                    U32(rows as u32),
+                    U32(out_dim as u32),
+                    U32(in_dim as u32),
+                ],
+            )
+        }
+    }
+
+    fn linear_bf16(
+        &self,
+        x_bf16: &mut [u8],
+        weight: &mut LinearWeight<Vec<u8>>,
+        out_bf16: &mut [u8],
+        rows: usize,
+    ) -> Result<()> {
+        use RustCpuScalar::{F32, U32};
+        let (out_dim, in_dim) = weight.dims();
+        ensure!(
+            x_bf16.len() == rows * in_dim * 2 && out_bf16.len() == rows * out_dim * 2,
+            "linear buffer shape mismatch ({rows}x{in_dim} -> {rows}x{out_dim})"
+        );
+        match weight {
+            LinearWeight::Bf16 { w, .. } => self.runtime.dispatch(
+                "laminar_gemm_bf16",
+                &mut [x_bf16, w.as_mut_slice(), out_bf16],
+                &[U32(rows as u32), U32(out_dim as u32), U32(in_dim as u32)],
+            ),
+            LinearWeight::Nvfp4(nv) => {
+                let mut bufs: [&mut [u8]; 4] = [
+                    x_bf16,
+                    nv.w_u8.as_mut_slice(),
+                    nv.sc_u8.as_mut_slice(),
+                    out_bf16,
+                ];
+                if rows == 1 {
+                    self.runtime.dispatch(
+                        "laminar_gemv_nvfp4_bf16",
+                        &mut bufs,
+                        &[F32(nv.gs2), U32(out_dim as u32), U32(in_dim as u32)],
+                    )
+                } else {
+                    self.runtime.dispatch(
+                        "laminar_gemm_nvfp4_bf16",
+                        &mut bufs,
+                        &[
+                            F32(nv.gs2),
+                            U32(rows as u32),
+                            U32(out_dim as u32),
+                            U32(in_dim as u32),
+                        ],
+                    )
+                }
+            }
+            other => {
+                extra_weight_gemm::<2>(&self.pool, x_bf16, other, out_bf16, rows, |v| {
+                    f32_to_bf16(v).to_le_bytes()
+                });
+                Ok(())
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "LM head projection supporting NVFP4, BF16, MXFP8, FP8, and INT8 with multiplier and softcap"
+    )]
+    fn lm_head_logits(
+        &self,
+        x_bf16: &mut [u8],
+        lm_head: &mut LinearWeight<Vec<u8>>,
+        lm_bf16: &mut [u8],
+        logits_bytes: &mut [u8],
+        rows: usize,
+        output_multiplier: f32,
+        logit_softcap: Option<f32>,
+    ) -> Result<()> {
+        use RustCpuScalar::{F32, U32};
+        let (vocab, in_dim) = lm_head.dims();
+        ensure!(
+            x_bf16.len() == rows * in_dim * 2 && logits_bytes.len() == rows * vocab * 4,
+            "lm_head buffer shape mismatch"
+        );
+        let softcap = logit_softcap.filter(|&c| c > 0.0);
+        let finalize = |raw: f32| {
+            let v = raw * output_multiplier;
+            softcap.map_or(v, |cap| cap * (v / cap).tanh())
+        };
+        match lm_head {
+            LinearWeight::Nvfp4(nv) => self.runtime.dispatch(
+                "laminar_lm_head_nvfp4_f32",
+                &mut [
+                    x_bf16,
+                    nv.w_u8.as_mut_slice(),
+                    nv.sc_u8.as_mut_slice(),
+                    logits_bytes,
+                ],
+                &[
+                    F32(nv.gs2),
+                    F32(output_multiplier),
+                    F32(softcap.unwrap_or(0.0)),
+                    U32(rows as u32),
+                    U32(vocab as u32),
+                    U32(in_dim as u32),
+                ],
+            ),
+            LinearWeight::Bf16 { w, .. } => {
+                let bf16_slice = &mut lm_bf16[..rows * vocab * 2];
+                self.runtime.dispatch(
+                    "laminar_gemm_bf16",
+                    &mut [x_bf16, w.as_mut_slice(), bf16_slice],
+                    &[U32(rows as u32), U32(vocab as u32), U32(in_dim as u32)],
+                )?;
+                for (src, dst) in bf16_slice
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(logits_bytes.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    *dst = finalize(bf16_to_f32(u16::from_le_bytes(*src))).to_le_bytes();
+                }
+                Ok(())
+            }
+            other => {
+                extra_weight_gemm::<4>(&self.pool, x_bf16, other, logits_bytes, rows, |raw| {
+                    finalize(raw).to_le_bytes()
+                });
+                Ok(())
+            }
+        }
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "RMSNorm across all NormKind variants with optional parallel row execution"
-)]
-fn rmsnorm_bf16_cpu(
-    x: &[u8],
-    w: Option<&[u8]>,
-    y: &mut [u8],
-    rows: usize,
-    dim: usize,
-    eps: f32,
-    kind: NormKind,
-    num_threads: usize,
-) {
-    let row_bytes = dim * 2;
-    let run_range = |x_sub: &[u8], y_sub: &mut [u8]| {
-        for (xr, yr) in x_sub
-            .chunks_exact(row_bytes)
-            .zip(y_sub.chunks_exact_mut(row_bytes))
-        {
-            let mut ss = 0.0_f32;
-            for ch in xr.as_chunks::<2>().0 {
-                let v = bf16_bits_to_f32(u16::from_le_bytes(*ch));
-                ss = v.mul_add(v, ss);
-            }
-            let inv = 1.0_f32 / (ss / dim as f32 + eps).sqrt();
-            match kind {
-                NormKind::Weightless => {
-                    for (xch, ych) in xr.as_chunks::<2>().0.iter().zip(yr.as_chunks_mut::<2>().0) {
-                        let v = bf16_bits_to_f32(u16::from_le_bytes(*xch)) * inv;
-                        *ych = bf16::from_f32(v).to_le_bytes();
-                    }
-                }
-                NormKind::Standard => {
-                    let wb = w.expect("Standard RMSNorm requires weight");
-                    for ((xch, wch), ych) in xr
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .zip(wb.as_chunks::<2>().0)
-                        .zip(yr.as_chunks_mut::<2>().0)
-                    {
-                        let v = bf16_bits_to_f32(u16::from_le_bytes(*xch)) * inv;
-                        let wv = bf16_bits_to_f32(u16::from_le_bytes(*wch));
-                        *ych = bf16::from_f32(v * wv).to_le_bytes();
-                    }
-                }
-                NormKind::OnePlusW | NormKind::Centered => {
-                    let wb = w.expect("OnePlusW/Centered RMSNorm requires weight");
-                    for ((xch, wch), ych) in xr
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .zip(wb.as_chunks::<2>().0)
-                        .zip(yr.as_chunks_mut::<2>().0)
-                    {
-                        let v = bf16_bits_to_f32(u16::from_le_bytes(*xch)) * inv;
-                        let wv = 1.0_f32 + bf16_bits_to_f32(u16::from_le_bytes(*wch));
-                        *ych = bf16::from_f32(v * wv).to_le_bytes();
-                    }
-                }
-            }
-        }
-    };
+#[inline]
+fn decode_bf16_slice(src: &[u8], dst: &mut [f32]) {
+    for (ch, out) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
+        *out = bf16_to_f32(u16::from_le_bytes(*ch));
+    }
+}
 
-    if num_threads > 1 && rows >= 4 && rows * dim >= PARALLEL_MAC_THRESHOLD {
-        let rows_per_t = rows.div_ceil(num_threads);
-        let chunk_bytes = rows_per_t * row_bytes;
-        thread::scope(|s| {
-            for (x_ch, y_ch) in x.chunks(chunk_bytes).zip(y.chunks_mut(chunk_bytes)) {
-                s.spawn(move || run_range(x_ch, y_ch));
+/// Parallel `RustHybridPool` matmul fallback for Siphon-specific non-canonical weight formats
+/// (`MXFP8`, `FP8`, `INT8`), parameterized by output element width (`2` for BF16, `4` for F32).
+fn extra_weight_gemm<const ELEM_BYTES: usize>(
+    pool: &RustHybridPool,
+    x_bf16: &[u8],
+    weight: &LinearWeight<Vec<u8>>,
+    out_bytes: &mut [u8],
+    rows: usize,
+    encode: impl Fn(f32) -> [u8; ELEM_BYTES] + Sync,
+) {
+    let (out_dim, in_dim) = weight.dims();
+    if rows == 1 {
+        let mut x_row = vec![0.0_f32; in_dim];
+        decode_bf16_slice(x_bf16, &mut x_row);
+        pool.parallel_chunks_mut(out_bytes, ELEM_BYTES, 16, |lo_n, y_sub, _| {
+            for (local_n, slot) in y_sub.as_chunks_mut::<ELEM_BYTES>().0.iter_mut().enumerate() {
+                *slot = encode(dot_extra_weight_row(&x_row, weight, lo_n + local_n));
             }
         });
     } else {
-        run_range(x, y);
-    }
-}
-
-#[inline]
-fn add_inplace_bf16_cpu(a: &mut [u8], b: &[u8]) {
-    for (ach, bch) in a
-        .as_chunks_mut::<2>()
-        .0
-        .iter_mut()
-        .zip(b.as_chunks::<2>().0)
-    {
-        let av = bf16_bits_to_f32(u16::from_le_bytes(*ach));
-        let bv = bf16_bits_to_f32(u16::from_le_bytes(*bch));
-        *ach = bf16::from_f32(av + bv).to_le_bytes();
-    }
-}
-
-#[inline]
-fn swiglu_bf16_cpu(gate: &[u8], up: &[u8], out: &mut [u8]) {
-    for ((gch, uch), och) in gate
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(up.as_chunks::<2>().0)
-        .zip(out.as_chunks_mut::<2>().0)
-    {
-        let g = bf16_bits_to_f32(u16::from_le_bytes(*gch));
-        let u = bf16_bits_to_f32(u16::from_le_bytes(*uch));
-        let silu = g / (1.0_f32 + (-g).exp());
-        *och = bf16::from_f32(silu * u).to_le_bytes();
-    }
-}
-
-#[inline]
-fn relu2_bf16_cpu(up: &[u8], tanh_clamp: Option<f32>, out: &mut [u8]) {
-    let clamp = tanh_clamp.filter(|&c| c > 0.0);
-    for (uch, och) in up.as_chunks::<2>().0.iter().zip(out.as_chunks_mut::<2>().0) {
-        let z = bf16_bits_to_f32(u16::from_le_bytes(*uch));
-        let act = if z > 0.0 {
-            let sq = z * z;
-            if let Some(c) = clamp {
-                c * (sq / c).tanh()
-            } else {
-                sq
+        let row_bytes = out_dim * ELEM_BYTES;
+        pool.parallel_chunks_mut(out_bytes, row_bytes, 1, |lo_m, y_sub, scratch| {
+            let x_row = scratch.f32_slice(in_dim);
+            for (local_m, y_row) in y_sub.chunks_exact_mut(row_bytes).enumerate() {
+                let m = lo_m + local_m;
+                decode_bf16_slice(&x_bf16[m * in_dim * 2..(m + 1) * in_dim * 2], x_row);
+                for (n, slot) in y_row.as_chunks_mut::<ELEM_BYTES>().0.iter_mut().enumerate() {
+                    *slot = encode(dot_extra_weight_row(x_row, weight, n));
+                }
             }
-        } else {
-            0.0
-        };
-        *och = bf16::from_f32(act).to_le_bytes();
+        });
     }
 }
 
-/// Computes `dot(x_row, w_row)` for one output row `n` across any [`LinearWeight<Vec<u8>>`] format.
+/// Computes `dot(x_row, w_row)` for Siphon-specific non-canonical formats (`MXFP8`, `FP8`, `INT8`).
 #[inline]
-#[expect(
-    clippy::too_many_lines,
-    reason = "handles all 5 LinearWeight quantization formats (BF16, NVFP4, MXFP8, FP8, INT8)"
-)]
-fn dot_linear_row_f32(x_row: &[f32], weight: &LinearWeight<Vec<u8>>, n: usize) -> f32 {
+fn dot_extra_weight_row(x_row: &[f32], weight: &LinearWeight<Vec<u8>>, n: usize) -> f32 {
     match weight {
-        LinearWeight::Bf16 { w, in_dim, .. } => {
-            let k = *in_dim;
-            let w_row = &w[n * k * 2..(n + 1) * k * 2];
-            let w_pairs = w_row.as_chunks::<2>().0;
-            let mut s0 = 0.0_f32;
-            let mut s1 = 0.0_f32;
-            let mut s2 = 0.0_f32;
-            let mut s3 = 0.0_f32;
-            let mut i = 0usize;
-            while i + 4 <= k {
-                s0 = x_row[i].mul_add(bf16_bits_to_f32(u16::from_le_bytes(w_pairs[i])), s0);
-                s1 = x_row[i + 1].mul_add(bf16_bits_to_f32(u16::from_le_bytes(w_pairs[i + 1])), s1);
-                s2 = x_row[i + 2].mul_add(bf16_bits_to_f32(u16::from_le_bytes(w_pairs[i + 2])), s2);
-                s3 = x_row[i + 3].mul_add(bf16_bits_to_f32(u16::from_le_bytes(w_pairs[i + 3])), s3);
-                i += 4;
-            }
-            let mut acc = (s0 + s1) + (s2 + s3);
-            while i < k {
-                acc = x_row[i].mul_add(bf16_bits_to_f32(u16::from_le_bytes(w_pairs[i])), acc);
-                i += 1;
-            }
-            acc
-        }
-        LinearWeight::Nvfp4(nv) => dot_nvfp4_row_f32(x_row, nv, n),
         LinearWeight::Mxfp8 { q, s, in_dim, .. } => {
             let k = *in_dim;
             let n_blk = k / 32;
@@ -952,12 +1084,12 @@ fn dot_linear_row_f32(x_row: &[f32], weight: &LinearWeight<Vec<u8>>, n: usize) -
             let s_row = &s[n * n_blk..(n + 1) * n_blk];
             let mut acc = 0.0_f32;
             for (blk, &sb) in s_row.iter().enumerate() {
-                let sc = ue8m0_to_f32(sb);
+                let sc = UE8M0_LUT[usize::from(sb)];
                 let q_blk = &q_row[blk * 32..(blk + 1) * 32];
                 let x_blk = &x_row[blk * 32..(blk + 1) * 32];
                 let mut bdot = 0.0_f32;
                 for j in 0..32 {
-                    bdot = x_blk[j].mul_add(fp8_e4m3_to_f32(q_blk[j]), bdot);
+                    bdot = x_blk[j].mul_add(FP8_E4M3_LUT[usize::from(q_blk[j])], bdot);
                 }
                 acc = bdot.mul_add(sc, acc);
             }
@@ -972,22 +1104,15 @@ fn dot_linear_row_f32(x_row: &[f32], weight: &LinearWeight<Vec<u8>>, n: usize) -
             let k = *in_dim;
             let q_row = &q[n * k..(n + 1) * k];
             let s_len = s.len() / 4;
-            if s_len == 1 {
-                let sc = f32::from_le_bytes(s[0..4].try_into().expect("4 bytes"));
+            if s_len == 1 || s_len == *out_dim {
+                let s_off = if s_len == 1 { 0 } else { n * 4 };
+                let sc = f32::from_le_bytes(s[s_off..s_off + 4].try_into().expect("4 bytes"));
                 let mut dot = 0.0_f32;
                 for j in 0..k {
-                    dot = x_row[j].mul_add(fp8_e4m3_to_f32(q_row[j]), dot);
-                }
-                dot * sc
-            } else if s_len == *out_dim {
-                let sc = f32::from_le_bytes(s[n * 4..(n + 1) * 4].try_into().expect("4 bytes"));
-                let mut dot = 0.0_f32;
-                for j in 0..k {
-                    dot = x_row[j].mul_add(fp8_e4m3_to_f32(q_row[j]), dot);
+                    dot = x_row[j].mul_add(FP8_E4M3_LUT[usize::from(q_row[j])], dot);
                 }
                 dot * sc
             } else {
-                // Block-128 FP8 (`[ceil(N/128), ceil(K/128)]`).
                 let k_blocks = k.div_ceil(128);
                 let n_blk = n / 128;
                 let mut acc = 0.0_f32;
@@ -1000,7 +1125,7 @@ fn dot_linear_row_f32(x_row: &[f32], weight: &LinearWeight<Vec<u8>>, n: usize) -
                     let j1 = (j0 + 128).min(k);
                     let mut bdot = 0.0_f32;
                     for j in j0..j1 {
-                        bdot = x_row[j].mul_add(fp8_e4m3_to_f32(q_row[j]), bdot);
+                        bdot = x_row[j].mul_add(FP8_E4M3_LUT[usize::from(q_row[j])], bdot);
                     }
                     acc = bdot.mul_add(sc, acc);
                 }
@@ -1010,11 +1135,8 @@ fn dot_linear_row_f32(x_row: &[f32], weight: &LinearWeight<Vec<u8>>, n: usize) -
         LinearWeight::Int8 { q, s, in_dim, .. } => {
             let k = *in_dim;
             let q_row = &q[n * k..(n + 1) * k];
-            let sc = if s.len() == 4 {
-                f32::from_le_bytes(s[0..4].try_into().expect("4 bytes"))
-            } else {
-                f32::from_le_bytes(s[n * 4..(n + 1) * 4].try_into().expect("4 bytes"))
-            };
+            let s_off = if s.len() == 4 { 0 } else { n * 4 };
+            let sc = f32::from_le_bytes(s[s_off..s_off + 4].try_into().expect("4 bytes"));
             let mut dot = 0.0_f32;
             for j in 0..k {
                 let wv = f32::from(q_row[j].cast_signed());
@@ -1022,220 +1144,73 @@ fn dot_linear_row_f32(x_row: &[f32], weight: &LinearWeight<Vec<u8>>, n: usize) -
             }
             dot * sc
         }
-    }
-}
-
-#[inline]
-fn dot_nvfp4_row_f32(x_row: &[f32], nv: &Nvfp4Linear<Vec<u8>>, n: usize) -> f32 {
-    let k = nv.in_dim;
-    let half_k = k / 2;
-    let n_blk = k / 16;
-    let w_row = &nv.w_u8[n * half_k..(n + 1) * half_k];
-    let s_row = &nv.sc_u8[n * n_blk..(n + 1) * n_blk];
-    let gs2 = nv.gs2;
-    let mut acc = 0.0_f32;
-    for (blk, &sb) in s_row.iter().enumerate() {
-        let sc = fp8_e4m3_to_f32(sb) * gs2;
-        let w_blk = &w_row[blk * 8..(blk + 1) * 8];
-        let x_blk = &x_row[blk * 16..(blk + 1) * 16];
-        let mut bdot = 0.0_f32;
-        for (j, &byte) in w_blk.iter().enumerate() {
-            let w0 = E2M1_LUT[usize::from(byte & 0x0F)];
-            let w1 = E2M1_LUT[usize::from((byte >> 4) & 0x0F)];
-            bdot = x_blk[2 * j].mul_add(w0, bdot);
-            bdot = x_blk[2 * j + 1].mul_add(w1, bdot);
+        LinearWeight::Bf16 { .. } | LinearWeight::Nvfp4(_) => {
+            unreachable!("BF16 and NVFP4 are dispatched via RustCpuRuntime")
         }
-        acc = bdot.mul_add(sc, acc);
     }
-    acc
 }
 
-/// Computes `Y_bf16[rows, out_dim] = X_f32[rows, in_dim] @ W^T` across CPU threads with zero
-/// heap allocations.
-fn linear_f32_to_bf16_cpu(
-    x_f32: &[f32],
-    weight: &LinearWeight<Vec<u8>>,
-    out_bf16: &mut [u8],
-    y_t_bf16: &mut [u8],
-    rows: usize,
-    num_threads: usize,
-) -> Result<()> {
-    let (out_dim, in_dim) = weight.dims();
-    ensure!(
-        x_f32.len() == rows * in_dim,
-        "linear input length {} != {rows} * {in_dim}",
-        x_f32.len()
-    );
-    ensure!(
-        out_bf16.len() == rows * out_dim * 2,
-        "linear output length {} != {rows} * {out_dim} * 2",
-        out_bf16.len()
-    );
-
-    let use_parallel =
-        num_threads > 1 && out_dim >= 32 && rows * out_dim * in_dim >= PARALLEL_MAC_THRESHOLD;
-
-    if rows == 1 {
-        if use_parallel {
-            let chunk_n = out_dim.div_ceil(num_threads);
-            let chunk_bytes = chunk_n * 2;
-            thread::scope(|s| {
-                for (ti, out_ch) in out_bf16.chunks_mut(chunk_bytes).enumerate() {
-                    let n0 = ti * chunk_n;
-                    s.spawn(move || {
-                        for (local_n, slot) in out_ch.as_chunks_mut::<2>().0.iter_mut().enumerate()
-                        {
-                            let v = dot_linear_row_f32(x_f32, weight, n0 + local_n);
-                            *slot = bf16::from_f32(v).to_le_bytes();
-                        }
-                    });
+fn relu2_bf16_cpu(pool: &RustHybridPool, up: &[u8], tanh_clamp: Option<f32>, out: &mut [u8]) {
+    let clamp = tanh_clamp.filter(|&c| c > 0.0);
+    pool.parallel_chunks_mut(out, 2, 256, |lo, out_sub, _| {
+        let up_pairs = up[lo * 2..lo * 2 + out_sub.len()].as_chunks::<2>().0;
+        for (uch, och) in up_pairs.iter().zip(out_sub.as_chunks_mut::<2>().0) {
+            let z = bf16_to_f32(u16::from_le_bytes(*uch));
+            let act = if z > 0.0 {
+                let sq = z * z;
+                if let Some(c) = clamp {
+                    c * (sq / c).tanh()
+                } else {
+                    sq
                 }
-            });
-        } else {
-            for (n, slot) in out_bf16.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let v = dot_linear_row_f32(x_f32, weight, n);
-                *slot = bf16::from_f32(v).to_le_bytes();
-            }
+            } else {
+                0.0
+            };
+            *och = f32_to_bf16(act).to_le_bytes();
         }
-        return Ok(());
-    }
-
-    // Multi-row path (`rows > 1`): compute `[out_dim, rows]` transposed into pre-allocated
-    // `y_t_bf16` (so each output-row thread slice is disjoint and reuses weight rows across `m`),
-    // then transpose-pack into `[rows, out_dim]`.
-    let yt_bytes = out_dim * rows * 2;
-    let yt = &mut y_t_bf16[..yt_bytes];
-    if use_parallel {
-        let chunk_n = out_dim.div_ceil(num_threads);
-        let chunk_bytes = chunk_n * rows * 2;
-        thread::scope(|s| {
-            for (ti, yt_ch) in yt.chunks_mut(chunk_bytes).enumerate() {
-                let n0 = ti * chunk_n;
-                s.spawn(move || {
-                    for (local_n, row_bytes) in yt_ch.chunks_exact_mut(rows * 2).enumerate() {
-                        let n = n0 + local_n;
-                        for (m, slot) in row_bytes.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                            let v =
-                                dot_linear_row_f32(&x_f32[m * in_dim..(m + 1) * in_dim], weight, n);
-                            *slot = bf16::from_f32(v).to_le_bytes();
-                        }
-                    }
-                });
-            }
-        });
-    } else {
-        for (n, row_bytes) in yt.chunks_exact_mut(rows * 2).enumerate() {
-            for (m, slot) in row_bytes.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let v = dot_linear_row_f32(&x_f32[m * in_dim..(m + 1) * in_dim], weight, n);
-                *slot = bf16::from_f32(v).to_le_bytes();
-            }
-        }
-    }
-
-    // Transpose `[out_dim, rows]` -> `[rows, out_dim]` in BF16.
-    let yt_pairs = yt.as_chunks::<2>().0;
-    let out_pairs = out_bf16.as_chunks_mut::<2>().0;
-    for m in 0..rows {
-        let dst_row = &mut out_pairs[m * out_dim..(m + 1) * out_dim];
-        for (n, slot) in dst_row.iter_mut().enumerate() {
-            *slot = yt_pairs[n * rows + m];
-        }
-    }
-    Ok(())
+    });
 }
 
-/// Computes FP32 LM-head logits (`[rows, vocab]`) with `output_multiplier` and optional tanh
-/// `logit_softcap` directly from `x_f32`, parallelized across CPU threads.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "LM head projection with multiplier, softcap, transposed scratch, and threading"
-)]
-fn linear_f32_logits_cpu(
-    x_f32: &[f32],
-    lm_head: &LinearWeight<Vec<u8>>,
-    logits_f32: &mut [f32],
-    logits_t_f32: &mut [f32],
-    rows: usize,
-    output_multiplier: f32,
-    logit_softcap: Option<f32>,
-    num_threads: usize,
-) -> Result<()> {
-    let (vocab, in_dim) = lm_head.dims();
-    ensure!(
-        x_f32.len() == rows * in_dim && logits_f32.len() == rows * vocab,
-        "lm_head buffer shape mismatch"
-    );
-    let softcap = logit_softcap.filter(|&c| c > 0.0);
-    let finalize = |raw: f32| {
-        let v = raw * output_multiplier;
-        if let Some(cap) = softcap {
-            cap * (v / cap).tanh()
-        } else {
-            v
-        }
+/// Returns `Some((eps, rope_theta, use_rope))` when `(qk_norm, pos_enc, head_dim)` matches
+/// `RustCpuRuntime::laminar_qk_norm_rope_kv_append_bf16` (weightless QK-norm + full half-split
+/// RoPE or NoPE).
+fn canonical_qk_norm_rope_params(
+    qk_norm: QkNormSpec,
+    pos_enc: &PosEncSpec,
+    head_dim: usize,
+) -> Option<(f32, f32, bool)> {
+    let QkNormSpec::Weightless { eps, .. } = qk_norm else {
+        return None;
     };
-
-    let use_parallel =
-        num_threads > 1 && vocab >= 32 && rows * vocab * in_dim >= PARALLEL_MAC_THRESHOLD;
-
-    if rows == 1 {
-        if use_parallel {
-            let chunk_n = vocab.div_ceil(num_threads);
-            thread::scope(|s| {
-                for (ti, out_ch) in logits_f32.chunks_mut(chunk_n).enumerate() {
-                    let n0 = ti * chunk_n;
-                    s.spawn(move || {
-                        for (local_n, slot) in out_ch.iter_mut().enumerate() {
-                            *slot = finalize(dot_linear_row_f32(x_f32, lm_head, n0 + local_n));
-                        }
-                    });
-                }
-            });
-        } else {
-            for (n, slot) in logits_f32.iter_mut().enumerate() {
-                *slot = finalize(dot_linear_row_f32(x_f32, lm_head, n));
-            }
-        }
-        return Ok(());
+    if !head_dim.is_multiple_of(2) {
+        return None;
     }
-
-    let lt = &mut logits_t_f32[..vocab * rows];
-    if use_parallel {
-        let chunk_n = vocab.div_ceil(num_threads);
-        thread::scope(|s| {
-            for (ti, lt_ch) in lt.chunks_mut(chunk_n * rows).enumerate() {
-                let n0 = ti * chunk_n;
-                s.spawn(move || {
-                    for (local_n, row_vals) in lt_ch.chunks_exact_mut(rows).enumerate() {
-                        let n = n0 + local_n;
-                        for (m, slot) in row_vals.iter_mut().enumerate() {
-                            let raw = dot_linear_row_f32(
-                                &x_f32[m * in_dim..(m + 1) * in_dim],
-                                lm_head,
-                                n,
-                            );
-                            *slot = finalize(raw);
-                        }
-                    }
-                });
-            }
-        });
-    } else {
-        for (n, row_vals) in lt.chunks_exact_mut(rows).enumerate() {
-            for (m, slot) in row_vals.iter_mut().enumerate() {
-                let raw = dot_linear_row_f32(&x_f32[m * in_dim..(m + 1) * in_dim], lm_head, n);
-                *slot = finalize(raw);
-            }
+    match *pos_enc {
+        PosEncSpec::None => Some((eps, 1.0, false)),
+        PosEncSpec::Rope {
+            theta,
+            partial_rotary_factor,
         }
-    }
-
-    for m in 0..rows {
-        let dst = &mut logits_f32[m * vocab..(m + 1) * vocab];
-        for (n, slot) in dst.iter_mut().enumerate() {
-            *slot = lt[n * rows + m];
+        | PosEncSpec::MRope {
+            theta,
+            partial_rotary_factor,
+            interleaved: false,
+            ..
+        } => {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "head_dim and clamped partial_rotary_factor are non-negative"
+            )]
+            let rd = (((head_dim as f64) * partial_rotary_factor.max(0.0)).round() as usize)
+                .min(head_dim)
+                & !1usize;
+            (rd == head_dim).then_some((eps, theta as f32, true))
         }
+        PosEncSpec::MRope {
+            interleaved: true, ..
+        }
+        | PosEncSpec::RelativeBias { .. } => None,
     }
-    Ok(())
 }
 
 /// Applies one rotary position embedding rotation to a single BF16 head slice (`[head_dim * 2]`)
@@ -1255,28 +1230,81 @@ pub fn apply_rope_head_bf16(
             RopeLayout::HalfSplit => (i * 2, (i + half_rot) * 2),
             RopeLayout::Interleaved => ((2 * i) * 2, (2 * i + 1) * 2),
         };
-        let x0 = f64::from(bf16_bits_to_f32(u16::from_le_bytes([
+        let x0 = f64::from(bf16_to_f32(u16::from_le_bytes([
             head_bytes[o0],
             head_bytes[o0 + 1],
         ])));
-        let x1 = f64::from(bf16_bits_to_f32(u16::from_le_bytes([
+        let x1 = f64::from(bf16_to_f32(u16::from_le_bytes([
             head_bytes[o1],
             head_bytes[o1 + 1],
         ])));
         let r0 = (x0 * cs - x1 * sn) as f32;
         let r1 = (x1 * cs + x0 * sn) as f32;
-        head_bytes[o0..o0 + 2].copy_from_slice(&bf16::from_f32(r0).to_le_bytes());
-        head_bytes[o1..o1 + 2].copy_from_slice(&bf16::from_f32(r1).to_le_bytes());
+        head_bytes[o0..o0 + 2].copy_from_slice(&f32_to_bf16(r0).to_le_bytes());
+        head_bytes[o1..o1 + 2].copy_from_slice(&f32_to_bf16(r1).to_le_bytes());
     }
 }
 
+fn apply_qk_head_norm(
+    vec_bytes: &mut [u8],
+    head_dim: usize,
+    qk_norm: QkNormSpec,
+    w_bytes: Option<&[u8]>,
+) {
+    if matches!(qk_norm, QkNormSpec::None) {
+        return;
+    }
+    let ss: f32 = vec_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .fold(0.0_f32, |acc, ch| {
+            let v = bf16_to_f32(u16::from_le_bytes(*ch));
+            v.mul_add(v, acc)
+        });
+    match qk_norm {
+        QkNormSpec::None => {}
+        QkNormSpec::L2Clip { threshold } => {
+            let norm = ss.sqrt();
+            if norm > threshold && norm > 0.0 {
+                let scale = threshold / norm;
+                for ch in vec_bytes.as_chunks_mut::<2>().0 {
+                    *ch = f32_to_bf16(bf16_to_f32(u16::from_le_bytes(*ch)) * scale).to_le_bytes();
+                }
+            }
+        }
+        QkNormSpec::Weightless { eps, .. } => {
+            let inv = 1.0_f32 / (ss / head_dim as f32 + eps).sqrt();
+            for ch in vec_bytes.as_chunks_mut::<2>().0 {
+                *ch = f32_to_bf16(bf16_to_f32(u16::from_le_bytes(*ch)) * inv).to_le_bytes();
+            }
+        }
+        QkNormSpec::RmsNorm { eps, .. } => {
+            let inv = 1.0_f32 / (ss / head_dim as f32 + eps).sqrt();
+            if let Some(wb) = w_bytes {
+                for (ch, wch) in vec_bytes
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(wb.as_chunks::<2>().0)
+                {
+                    let v = bf16_to_f32(u16::from_le_bytes(*ch)) * inv;
+                    let w = bf16_to_f32(u16::from_le_bytes(*wch));
+                    *ch = f32_to_bf16(v * w).to_le_bytes();
+                }
+            }
+        }
+    }
+}
+
+/// Fallback QK-norm + RoPE/NoPE + BF16 KV append for Siphon-specific non-canonical variants
+/// (`QkNormSpec::None` / `L2Clip` / weighted `RmsNorm`, partial RoPE, or interleaved M-RoPE).
 #[expect(
     clippy::too_many_arguments,
     clippy::similar_names,
-    clippy::too_many_lines,
-    reason = "exact QK-norm + RoPE/NoPE + BF16 KV cache append for CpuDecoderBackend"
+    reason = "handles weighted/clipped QK-norm, partial RoPE, and interleaved M-RoPE fallback"
 )]
-fn apply_qk_norm_rope_kv_append_cpu(
+fn apply_qk_norm_rope_kv_append_fallback(
     q_bytes: &mut [u8],
     k_bytes: &mut [u8],
     v_bytes: &[u8],
@@ -1294,95 +1322,32 @@ fn apply_qk_norm_rope_kv_append_cpu(
     kv_cap: usize,
     is_ring: bool,
 ) {
-    let apply_head_norm = |vec_bytes: &mut [u8], w_bytes: Option<&[u8]>| match qk_norm {
-        QkNormSpec::None => {}
-        QkNormSpec::L2Clip { threshold } => {
-            let mut ss = 0.0_f32;
-            for ch in vec_bytes.as_chunks::<2>().0 {
-                let v = bf16_bits_to_f32(u16::from_le_bytes(*ch));
-                ss = v.mul_add(v, ss);
-            }
-            let norm = ss.sqrt();
-            if norm > threshold && norm > 0.0 {
-                let scale = threshold / norm;
-                for ch in vec_bytes.as_chunks_mut::<2>().0 {
-                    let v = bf16_bits_to_f32(u16::from_le_bytes(*ch)) * scale;
-                    *ch = bf16::from_f32(v).to_le_bytes();
-                }
-            }
-        }
-        QkNormSpec::Weightless { eps, .. } => {
-            let mut ss = 0.0_f32;
-            for ch in vec_bytes.as_chunks::<2>().0 {
-                let v = bf16_bits_to_f32(u16::from_le_bytes(*ch));
-                ss = v.mul_add(v, ss);
-            }
-            let inv = 1.0_f32 / (ss / head_dim as f32 + eps).sqrt();
-            for ch in vec_bytes.as_chunks_mut::<2>().0 {
-                let v = bf16_bits_to_f32(u16::from_le_bytes(*ch)) * inv;
-                *ch = bf16::from_f32(v).to_le_bytes();
-            }
-        }
-        QkNormSpec::RmsNorm { eps, .. } => {
-            let mut ss = 0.0_f32;
-            for ch in vec_bytes.as_chunks::<2>().0 {
-                let v = bf16_bits_to_f32(u16::from_le_bytes(*ch));
-                ss = v.mul_add(v, ss);
-            }
-            let inv = 1.0_f32 / (ss / head_dim as f32 + eps).sqrt();
-            if let Some(wb) = w_bytes {
-                for (ch, wch) in vec_bytes
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .zip(wb.as_chunks::<2>().0)
-                {
-                    let v = bf16_bits_to_f32(u16::from_le_bytes(*ch)) * inv;
-                    let w = bf16_bits_to_f32(u16::from_le_bytes(*wch));
-                    *ch = bf16::from_f32(v * w).to_le_bytes();
-                }
-            }
-        }
-    };
-
-    let (use_rope, theta, rot_dim, layout) = match *pos_enc {
+    let (theta, factor, layout) = match *pos_enc {
         PosEncSpec::Rope {
             theta,
             partial_rotary_factor,
-        } => {
-            #[expect(
-                clippy::cast_sign_loss,
-                reason = "head_dim and clamped partial_rotary_factor are non-negative"
-            )]
-            let rd = (((head_dim as f64) * partial_rotary_factor.max(0.0)).round() as usize)
-                .min(head_dim)
-                & !1usize;
-            (rd > 0, theta, rd, RopeLayout::HalfSplit)
-        }
+        } => (theta, partial_rotary_factor, RopeLayout::HalfSplit),
         PosEncSpec::MRope {
             theta,
             partial_rotary_factor,
             interleaved,
             ..
-        } => {
-            #[expect(
-                clippy::cast_sign_loss,
-                reason = "head_dim and clamped partial_rotary_factor are non-negative"
-            )]
-            let rd = (((head_dim as f64) * partial_rotary_factor.max(0.0)).round() as usize)
-                .min(head_dim)
-                & !1usize;
-            let layout = if interleaved {
+        } => (
+            theta,
+            partial_rotary_factor,
+            if interleaved {
                 RopeLayout::Interleaved
             } else {
                 RopeLayout::HalfSplit
-            };
-            (rd > 0, theta, rd, layout)
-        }
-        PosEncSpec::None | PosEncSpec::RelativeBias { .. } => {
-            (false, 1.0, 0, RopeLayout::HalfSplit)
-        }
+            },
+        ),
+        PosEncSpec::None | PosEncSpec::RelativeBias { .. } => (1.0, 0.0, RopeLayout::HalfSplit),
     };
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "head_dim and clamped partial_rotary_factor are non-negative"
+    )]
+    let rot_dim = (((head_dim as f64) * factor.max(0.0)).round() as usize).min(head_dim) & !1usize;
     let half_rot = rot_dim / 2;
     let head_bytes = head_dim * 2;
     let kv_row_bytes = n_kv * head_bytes;
@@ -1392,8 +1357,8 @@ fn apply_qk_norm_rope_kv_append_cpu(
         for h in 0..n_q {
             let off = (t * n_q + h) * head_bytes;
             let slice = &mut q_bytes[off..off + head_bytes];
-            apply_head_norm(slice, q_norm_w);
-            if use_rope {
+            apply_qk_head_norm(slice, head_dim, qk_norm, q_norm_w);
+            if half_rot > 0 {
                 apply_rope_head_bf16(slice, pos, theta, half_rot, layout);
             }
         }
@@ -1406,8 +1371,8 @@ fn apply_qk_norm_rope_kv_append_cpu(
         for h in 0..n_kv {
             let off = (t * n_kv + h) * head_bytes;
             let slice = &mut k_bytes[off..off + head_bytes];
-            apply_head_norm(slice, k_norm_w);
-            if use_rope {
+            apply_qk_head_norm(slice, head_dim, qk_norm, k_norm_w);
+            if half_rot > 0 {
                 apply_rope_head_bf16(slice, pos, theta, half_rot, layout);
             }
             let dst_off = dst_row_off + h * head_bytes;
@@ -1418,144 +1383,16 @@ fn apply_qk_norm_rope_kv_append_cpu(
     }
 }
 
-/// Parallel, zero-allocation online-softmax causal/SWA GQA attention with optional sigmoid output gate.
-#[expect(
-    clippy::too_many_arguments,
-    clippy::similar_names,
-    reason = "parallel causal/SWA GQA attention kernel over BF16 KV cache"
-)]
-fn run_gqa_attn_cpu(
-    q_bytes: &[u8],
-    kv_k_bytes: &[u8],
-    kv_v_bytes: &[u8],
-    gate_bytes: Option<&[u8]>,
-    out_bytes: &mut [u8],
-    pos0: usize,
-    n_toks: usize,
-    n_q: usize,
-    n_kv: usize,
-    head_dim: usize,
-    scale: f32,
-    window: usize,
-    kv_cap: usize,
-    is_ring: bool,
-    num_threads: usize,
-) {
-    let gqa = n_q / n_kv;
-    let head_bytes = head_dim * 2;
-    let total_heads = n_toks * n_q;
-
-    let run_head = |th: usize, o_slice: &mut [u8]| {
-        let t = th / n_q;
-        let h = th % n_q;
-        let kv_h = h / gqa;
-        let q_pos = pos0 + t;
-        let k_start = if window > 0 {
-            q_pos.saturating_add(1).saturating_sub(window)
-        } else {
-            0
-        };
-        let q_off = th * head_bytes;
-        let q_slice = &q_bytes[q_off..q_off + head_bytes];
-
-        let mut stack_q = [0.0_f32; 256];
-        let mut heap_q;
-        let q_f32: &mut [f32] = if head_dim <= stack_q.len() {
-            &mut stack_q[..head_dim]
-        } else {
-            heap_q = vec![0.0_f32; head_dim];
-            &mut heap_q
-        };
-        bf16_bytes_to_f32(q_slice, q_f32);
-
-        let mut stack_acc = [0.0_f32; 256];
-        let mut heap_acc;
-        let acc: &mut [f32] = if head_dim <= stack_acc.len() {
-            &mut stack_acc[..head_dim]
-        } else {
-            heap_acc = vec![0.0_f32; head_dim];
-            &mut heap_acc
-        };
-
-        let mut max_s = f32::NEG_INFINITY;
-        let mut sum_exp = 0.0_f32;
-        for p in k_start..=q_pos {
-            let slot = if is_ring { p % kv_cap } else { p };
-            let kv_off = (slot * n_kv + kv_h) * head_bytes;
-            let k_pairs = kv_k_bytes[kv_off..kv_off + head_bytes].as_chunks::<2>().0;
-            let mut dot = 0.0_f32;
-            for (d, &qv) in q_f32.iter().enumerate() {
-                let kv = bf16_bits_to_f32(u16::from_le_bytes(k_pairs[d]));
-                dot = qv.mul_add(kv, dot);
-            }
-            let s = dot * scale;
-            let new_max = max_s.max(s);
-            let alpha = if max_s.is_finite() {
-                (max_s - new_max).exp()
-            } else {
-                0.0
-            };
-            let w = (s - new_max).exp();
-            sum_exp = sum_exp.mul_add(alpha, w);
-            max_s = new_max;
-
-            let v_pairs = kv_v_bytes[kv_off..kv_off + head_bytes].as_chunks::<2>().0;
-            for (d, a) in acc.iter_mut().enumerate() {
-                let vv = bf16_bits_to_f32(u16::from_le_bytes(v_pairs[d]));
-                *a = (*a).mul_add(alpha, w * vv);
-            }
-        }
-
-        let inv_sum = 1.0_f32 / sum_exp.max(1e-30);
-        let o_pairs = o_slice.as_chunks_mut::<2>().0;
-        if let Some(gb) = gate_bytes {
-            let g_pairs = gb[q_off..q_off + head_bytes].as_chunks::<2>().0;
-            for (d, &a) in acc.iter().enumerate() {
-                let gv = bf16_bits_to_f32(u16::from_le_bytes(g_pairs[d]));
-                let sig = 1.0_f32 / (1.0_f32 + (-gv).exp());
-                o_pairs[d] = bf16::from_f32(a * inv_sum * sig).to_le_bytes();
-            }
-        } else {
-            for (d, &a) in acc.iter().enumerate() {
-                o_pairs[d] = bf16::from_f32(a * inv_sum).to_le_bytes();
-            }
-        }
-    };
-
-    let avg_k_len = if window > 0 {
-        (pos0 + n_toks).min(window)
-    } else {
-        pos0 + n_toks
-    };
-    let total_work = total_heads * avg_k_len * head_dim;
-    if num_threads > 1 && total_heads >= 4 && total_work >= PARALLEL_MAC_THRESHOLD {
-        let heads_per_t = total_heads.div_ceil(num_threads);
-        let chunk_bytes = heads_per_t * head_bytes;
-        thread::scope(|s| {
-            for (ti, o_chunk) in out_bytes.chunks_mut(chunk_bytes).enumerate() {
-                let th0 = ti * heads_per_t;
-                s.spawn(move || {
-                    for (local_i, o_slice) in o_chunk.chunks_exact_mut(head_bytes).enumerate() {
-                        run_head(th0 + local_i, o_slice);
-                    }
-                });
-            }
-        });
-    } else {
-        for (th, o_slice) in out_bytes.chunks_exact_mut(head_bytes).enumerate() {
-            run_head(th, o_slice);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeMap, fs};
 
+    use half::bf16;
     use safetensors::{Dtype, tensor::TensorView};
     use siphon::{BatchModel as _, SamplingParams};
 
     use super::*;
+    use crate::host_sampling::argmax_f32;
 
     /// Deterministic SplitMix64 PRNG for reproducible synthetic safetensors checkpoints.
     struct Rng(u64);
