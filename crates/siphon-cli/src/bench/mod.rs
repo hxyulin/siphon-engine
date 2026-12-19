@@ -1,0 +1,223 @@
+//! `siphon bench`: benchmark, parity-check, and perplexity/KL evaluation for Qwen 4 MoE checkpoints
+//! (official BF16, official FP8-b128, and RadixArk NVFP4), Mistral 5, and Muse Glimmer 1.5.
+
+mod common;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod cuda;
+#[cfg(target_os = "macos")]
+mod metal;
+
+use std::path::PathBuf;
+
+use clap::{ArgMatches, Command, CommandFactory, FromArgMatches, Parser, ValueHint};
+
+/// Benchmark decode/prefill throughput, speculative parity, or teacher-forcing perplexity.
+#[derive(Parser)]
+#[command(name = "bench", args_override_self = true)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent benchmark, precision, and parity CLI switches"
+)]
+struct Args {
+    /// Directory containing the model configuration and weights.
+    #[arg(value_name = "MODEL_DIR", value_hint = ValueHint::DirPath)]
+    model_dir: PathBuf,
+    /// Optional prebuilt Laminar kernel bundle directory (manifest.json + cubins) to load instead of auto-JIT.
+    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    kernels: Option<PathBuf>,
+    /// Comma-separated prompt token IDs.
+    #[arg(long, value_name = "IDS")]
+    tokens: Option<String>,
+    /// File containing prompt token IDs (JSON array or whitespace/comma-separated integers).
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    tokens_file: Option<PathBuf>,
+    /// Text prompt to encode using the checkpoint's tokenizer (Mistral 5 Tekken v15 chat format on macOS Metal).
+    #[arg(long, value_name = "TEXT")]
+    prompt: Option<String>,
+    /// Optional system prompt used with `--prompt` (Mistral 5 Tekken v15).
+    #[arg(long, value_name = "TEXT")]
+    system: Option<String>,
+    /// Reasoning effort level (`low`, `medium`, `high`, `xhigh`, `max`, or `none`).
+    #[arg(long, value_name = "LEVEL", default_value = "high",
+          value_parser = ["low", "medium", "high", "xhigh", "max", "none"])]
+    reasoning_effort: String,
+    /// Batch evaluation JSONL file (`{"id": ..., "prompt": ..., "system": ..., "reasoning_effort": ...}`)
+    /// evaluated in a single model load with state reset between prompts (macOS Metal).
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    prompts_jsonl: Option<PathBuf>,
+    /// Number of tokens to generate (or decode steps per stream in `--batch` mode).
+    #[arg(long, value_name = "COUNT", default_value_t = 32)]
+    steps: usize,
+    /// KV cache capacity in token positions per stream (defaults to max(4096, prompt_len)).
+    #[arg(long, value_name = "POSITIONS")]
+    capacity: Option<usize>,
+    /// KV cache format (bf16, fp8, nvfp4, fp8-host, or nvfp4-host).
+    #[arg(long, value_name = "FORMAT", default_value = "bf16",
+          value_parser = ["bf16", "fp8", "nvfp4", "fp8-host", "nvfp4-host"])]
+    kv: String,
+    /// Mistral 5 routed MoE expert format (`mxfp4`, `nvfp4`, `absvq4d256`, `absvq256`, `absvq8d16`, `absvq4096`, `5090-maxq`, `5090-1m`, or `24g`).
+    #[arg(long, value_name = "FORMAT", default_value = "mxfp4",
+          value_parser = ["mxfp4", "nvfp4", "absvq4d256", "absvq256", "absvq8d16", "absvq4096", "5090-maxq", "5090-1m", "24g"])]
+    experts: String,
+    /// PLE n-gram table residency (auto, pinned, or mmap; auto uses zero-pinning SSD mmap below 48 GiB free RAM).
+    #[arg(long, value_name = "MODE", default_value = "auto",
+          value_parser = ["auto", "pinned", "mmap"])]
+    ple: String,
+    /// Offload this many tail decoder layers' routed MoE experts to pinned host RAM (0 = all GPU).
+    #[arg(long, value_name = "LAYERS", default_value_t = 0)]
+    offload_experts: usize,
+    /// Execution strategy for offloaded routed MoE experts (`gpu-uva`, `cpu-simd`, `cpu-avx512` alias, or `hybrid` simultaneous dual-bus CPU-SIMD + GPU-UVA).
+    #[arg(long, value_name = "MODE", default_value = "gpu-uva",
+          value_parser = ["gpu-uva", "cpu-simd", "cpu-avx512", "hybrid"])]
+    offload_experts_mode: String,
+    /// Optional cap on how many offloaded layers use CPU-SIMD / dual-bus execution in `hybrid` mode
+    /// (remaining offloaded tail layers use GPU UVA; omitted = all offloaded layers use dual-bus).
+    #[arg(long, value_name = "LAYERS")]
+    offload_cpu_layers: Option<usize>,
+    /// Number of top-K routed experts per hybrid layer dispatched to host CPU SIMD concurrently
+    /// with `top_k - slots` experts on GPU UVA (omitted = auto-tuned split, e.g. 6 CPU + 2 GPU).
+    #[arg(long, value_name = "SLOTS")]
+    offload_cpu_slots: Option<usize>,
+    /// Shorthand for `--offload-experts-mode cpu-simd` (AVX-512 BF16 or AVX2+FMA).
+    #[arg(long)]
+    cpu_offload_experts: bool,
+    /// Back QSA KV and compressed indexer caches with shared CUDA VMM GPU/host page pools.
+    #[arg(long)]
+    pooled: bool,
+    /// GDN recurrent state format (fp16, bf16, fp8, or f32).
+    #[arg(long, value_name = "FORMAT", default_value = "fp16",
+          value_parser = ["f32", "fp16", "bf16", "fp8"])]
+    gdn_state: String,
+    /// QSA compressed indexer key cache format (bf16 or fp8; fp8 cuts GPU indexer VRAM ~1.94x).
+    #[arg(long, value_name = "FORMAT", default_value = "bf16",
+          value_parser = ["bf16", "fp8"])]
+    indexer: String,
+    /// Dense weight format (bf16, fp8, int8, nvfp4, or nvfp4-all).
+    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "int8", "nvfp4", "nvfp4-all"])]
+    weights: Option<String>,
+    /// Shorthand for `--weights fp8`.
+    #[arg(long)]
+    fp8_dense: bool,
+    /// Shorthand for `--weights nvfp4`.
+    #[arg(long)]
+    nvfp4_dense: bool,
+    /// Shorthand for `--weights nvfp4-all`.
+    #[arg(long)]
+    nvfp4_dense_all: bool,
+    /// Quantize dense projections to FP8 while keeping sensitive HC/QSA weights in BF16.
+    #[arg(long)]
+    keep_sensitive_bf16: bool,
+    /// LM head precision override (bf16, fp8, int8, or nvfp4).
+    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "int8", "nvfp4"])]
+    lm_head: Option<String>,
+    /// Enable bundled MTP speculative decoding.
+    #[arg(long, overrides_with = "no_mtp")]
+    mtp: bool,
+    /// Disable bundled MTP speculative decoding.
+    #[arg(long, overrides_with = "mtp")]
+    no_mtp: bool,
+    /// Maximum MTP draft steps per speculative round (implies `--mtp`).
+    #[arg(long, value_name = "STEPS")]
+    mtp_steps: Option<usize>,
+    /// Use adaptive MTP speculative draft width + prompt lookup (default when `--mtp` is set).
+    #[arg(long, overrides_with = "mtp_fixed")]
+    mtp_adaptive: bool,
+    /// Use fixed MTP speculative draft width without adaptive width control.
+    #[arg(
+        long,
+        visible_alias = "no-mtp-adaptive",
+        overrides_with = "mtp_adaptive"
+    )]
+    mtp_fixed: bool,
+    /// External DFlash 2 drafter directory.
+    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    dflash: Option<PathBuf>,
+    /// Number of DFlash 2 draft tokens per round.
+    #[arg(long, value_name = "STEPS")]
+    dflash_steps: Option<usize>,
+    /// Force causal attention for DFlash 2.
+    #[arg(long, overrides_with = "dflash_bidir")]
+    dflash_causal: bool,
+    /// Force bidirectional attention for DFlash 2.
+    #[arg(long, overrides_with = "dflash_causal")]
+    dflash_bidir: bool,
+    /// Sampling temperature (0.0 = greedy).
+    #[arg(
+        long,
+        visible_alias = "temperature",
+        value_name = "FLOAT",
+        default_value_t = 0.0
+    )]
+    temp: f32,
+    /// Nucleus sampling top-p.
+    #[arg(long, value_name = "FLOAT", default_value_t = 0.95)]
+    top_p: f32,
+    /// Minimum probability threshold relative to the top token (`min_p`, 0.0 disables).
+    #[arg(long, value_name = "FLOAT", default_value_t = 0.0)]
+    min_p: f32,
+    /// Top-k sampling cutoff.
+    #[arg(long, value_name = "COUNT", default_value_t = 20)]
+    top_k: u32,
+    /// RNG seed for stochastic sampling.
+    #[arg(long, value_name = "SEED", default_value_t = 42)]
+    seed: u64,
+    /// Runtime output-space directional ablation file (`edit.safetensors`).
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+    abliterate: Option<PathBuf>,
+    /// Multiplier applied to `--abliterate` per-tensor strengths.
+    #[arg(long, value_name = "SCALE", default_value_t = 1.0)]
+    abliterate_scale: f32,
+    /// Concurrent decode streams (`1` = single stream, `2..=256` = batched decode).
+    #[arg(long, value_name = "COUNT", default_value_t = 1)]
+    batch: usize,
+    /// Verify 100% bit-exact parity between batched decode and single-stream decode.
+    #[arg(long)]
+    check_batch_parity: bool,
+    /// Verify 100% bit-exact greedy and coupled-sampling parity between speculative and plain decode.
+    #[arg(long)]
+    check_parity: bool,
+    /// Dump prefill F32 logits to this binary file.
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    dump_logits: Option<PathBuf>,
+    /// Run teacher-forcing perplexity, entropy, and optional KL evaluation.
+    #[arg(long)]
+    eval_ppl: bool,
+    /// Stream exact F32 full-vocabulary log-probs to this file (implies `--eval-ppl`).
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    save_ref_logprobs: Option<PathBuf>,
+    /// Compare against a saved F32 full-vocabulary log-probs reference file (implies `--eval-ppl`).
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    compare_ref_logprobs: Option<PathBuf>,
+    /// Write JSON evaluation summary to this file.
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    json_out: Option<PathBuf>,
+}
+
+/// Defines the `siphon bench` subcommand.
+#[must_use]
+pub fn command() -> Command {
+    Args::command()
+}
+
+/// Runs `siphon bench` for arguments parsed by [`command`].
+///
+/// # Errors
+///
+/// Returns an error if arguments are invalid, CUDA is unavailable, or execution fails.
+pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
+    let args = Args::from_arg_matches_mut(&mut matches)?;
+    siphon_runtime::jit::set_kernel_bundle_dir(args.kernels.clone());
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        cuda::run(args)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        metal::run(&args)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = args;
+        anyhow::bail!("siphon bench requires Linux/Windows (CUDA) or macOS (Apple Silicon Metal)")
+    }
+}

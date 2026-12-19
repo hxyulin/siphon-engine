@@ -1,0 +1,677 @@
+//! Backend-agnostic benchmark helpers shared across macOS Metal and NVIDIA CUDA runners
+//! (token-file parsing, exact FP64 teacher-forcing PPL/KL evaluation, Mistral 5 & Muse Glimmer
+//! generic benchmark loops).
+
+use std::{
+    fs::{self, File},
+    io::{BufReader, BufWriter, Read as _, Write as _},
+    path::Path,
+    time::Instant,
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use siphon::{
+    BatchModel, Dflash2StepResult, MuseGlimmerConfig, MuseGlimmerKvMode, SamplingParams,
+    muse_glimmer::format_single_turn_prompt, tekken::EOS_ID,
+};
+use siphon_runtime::host_sampling::{sample_logits_host, sample_logits_sparse};
+use tokenizers::Tokenizer;
+
+use super::Args;
+
+/// Parses a file containing prompt token IDs as a JSON array (`[1, 2, 3]`) or
+/// whitespace/comma-separated integers.
+pub(super) fn parse_tokens_file(path: &Path) -> Result<Vec<u32>> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let trimmed = text.trim();
+    if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<u32>>(trimmed)
+            .with_context(|| format!("parsing JSON token array from {}", path.display()))
+    } else {
+        trimmed
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                p.parse::<u32>()
+                    .with_context(|| format!("parsing token {p:?} from {}", path.display()))
+            })
+            .collect()
+    }
+}
+
+/// Statistics for one Mistral 5 single-prompt benchmark run.
+pub(super) struct RunStats {
+    pub tokens: Vec<u32>,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub stop_reason: &'static str,
+    pub mtp_rounds: usize,
+    pub mtp_drafted: usize,
+    pub mtp_accepted: usize,
+}
+
+/// Result of one Mistral 5 MTP speculative step for [`Mistral5BenchModel`].
+pub(super) struct MtpBenchStep {
+    pub tokens: Vec<u32>,
+    pub drafted: usize,
+    pub accepted: usize,
+}
+
+/// Backend-agnostic interface over `Mistral5MetalModel` and `Mistral5CudaModel` for `siphon bench`.
+pub(super) trait Mistral5BenchModel {
+    fn reset_state(&mut self) -> Result<()>;
+    fn has_mtp(&self) -> bool;
+    fn prefill_logits(&mut self, prompt: &[u32]) -> Result<&[f32]>;
+    fn step_logits(&mut self, token: u32) -> Result<&[f32]>;
+    fn prefill_mtp_tok(
+        &mut self,
+        prompt: &[u32],
+        temp: f32,
+        top_p: f32,
+        min_p: f32,
+        rng: &mut u64,
+    ) -> Result<u32>;
+    fn step_mtp_bench(
+        &mut self,
+        token: u32,
+        k: usize,
+        temp: f32,
+        top_p: f32,
+        min_p: f32,
+        rng: &mut u64,
+    ) -> Result<MtpBenchStep>;
+}
+
+/// Runs one timed Mistral 5 prefill + decode (plain or MTP) pass on any [`Mistral5BenchModel`].
+#[expect(clippy::too_many_arguments, reason = "benchmark runner parameters")]
+pub(super) fn run_mistral5_one<M: Mistral5BenchModel>(
+    model: &mut M,
+    prompt_ids: &[u32],
+    steps: usize,
+    temp: f32,
+    top_p: f32,
+    min_p: f32,
+    mut rng: u64,
+    mtp_draft_steps: usize,
+) -> Result<RunStats> {
+    model.reset_state()?;
+    let use_mtp = mtp_draft_steps > 0 && model.has_mtp();
+    let t_pre = Instant::now();
+    let mut next_tok = if use_mtp {
+        model.prefill_mtp_tok(prompt_ids, temp, top_p, min_p, &mut rng)?
+    } else {
+        let first_logits = model.prefill_logits(prompt_ids)?;
+        sample_logits_sparse(first_logits, temp, top_p, min_p, &mut rng)
+    };
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+    let mut generated = Vec::with_capacity(steps);
+    generated.push(next_tok);
+    let mut stop_reason = "length";
+    if next_tok == EOS_ID || steps <= 1 {
+        return Ok(RunStats {
+            tokens: generated,
+            prefill_ms,
+            decode_ms: 0.0,
+            stop_reason: if next_tok == EOS_ID { "eos" } else { "length" },
+            mtp_rounds: 0,
+            mtp_drafted: 0,
+            mtp_accepted: 0,
+        });
+    }
+
+    let mut mtp_rounds = 0usize;
+    let mut mtp_drafted = 0usize;
+    let mut mtp_accepted = 0usize;
+    let t_dec = Instant::now();
+    if use_mtp {
+        while generated.len() < steps {
+            let remaining = steps - generated.len();
+            let k = mtp_draft_steps.min(remaining.saturating_sub(1));
+            let res = model.step_mtp_bench(next_tok, k, temp, top_p, min_p, &mut rng)?;
+            mtp_rounds += 1;
+            mtp_drafted += res.drafted;
+            mtp_accepted += res.accepted;
+            let mut hit_eos = false;
+            for tok in res.tokens {
+                generated.push(tok);
+                next_tok = tok;
+                if tok == EOS_ID {
+                    stop_reason = "eos";
+                    hit_eos = true;
+                    break;
+                }
+                if generated.len() >= steps {
+                    break;
+                }
+            }
+            if hit_eos {
+                break;
+            }
+        }
+    } else {
+        for _ in 1..steps {
+            let logits = model.step_logits(next_tok)?;
+            next_tok = sample_logits_sparse(logits, temp, top_p, min_p, &mut rng);
+            generated.push(next_tok);
+            if next_tok == EOS_ID {
+                stop_reason = "eos";
+                break;
+            }
+        }
+    }
+    let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    Ok(RunStats {
+        tokens: generated,
+        prefill_ms,
+        decode_ms,
+        stop_reason,
+        mtp_rounds,
+        mtp_drafted,
+        mtp_accepted,
+    })
+}
+
+/// Runs exact full-vocabulary FP64 teacher-forcing PPL, entropy, and optional KL/Top-1/Top-5
+/// evaluation against a saved reference log-probability file.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    reason = "exact full-vocabulary FP64 teacher-forcing PPL and KL evaluation shared across backends"
+)]
+pub(super) fn run_mistral5_eval_ppl<M: Mistral5BenchModel>(
+    model: &mut M,
+    tokens: &[u32],
+    save_ref: Option<&Path>,
+    compare_ref: Option<&Path>,
+) -> Result<()> {
+    if tokens.len() < 2 {
+        bail!("--eval-ppl requires at least 2 prompt tokens");
+    }
+    model.reset_state()?;
+    let mut writer = match save_ref {
+        Some(p) => Some(BufWriter::new(
+            File::create(p).with_context(|| format!("creating {}", p.display()))?,
+        )),
+        None => None,
+    };
+    let mut reader = match compare_ref {
+        Some(p) => Some(BufReader::new(
+            File::open(p).with_context(|| format!("opening {}", p.display()))?,
+        )),
+        None => None,
+    };
+
+    let n_pos = tokens.len() - 1;
+    let t0 = Instant::now();
+    let mut nll_sum = 0.0f64;
+    let mut ent_sum = 0.0f64;
+    let mut ref_nll_sum = 0.0f64;
+    let mut kl_sum = 0.0f64;
+    let mut kl_max = 0.0f64;
+    let mut top1_ok = 0usize;
+    let mut top5_ok = 0usize;
+    let mut lp_buf: Vec<f32> = Vec::new();
+    let mut ref_raw: Vec<u8> = Vec::new();
+
+    for i in 0..n_pos {
+        let logits = if i == 0 {
+            model.prefill_logits(&tokens[..1])?
+        } else {
+            model.step_logits(tokens[i])?
+        };
+        let v_len = logits.len();
+        if lp_buf.len() != v_len {
+            lp_buf.resize(v_len, 0.0);
+            ref_raw.resize(v_len * 4, 0);
+        }
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum_exp = 0.0f64;
+        for &l in logits {
+            sum_exp += f64::from(l - max_l).exp();
+        }
+        let lse = f64::from(max_l) + sum_exp.ln();
+
+        let mut ent = 0.0f64;
+        let mut best_q_idx = 0usize;
+        let mut best_q_val = f32::NEG_INFINITY;
+        for (v, &l) in logits.iter().enumerate() {
+            let lp = f64::from(l) - lse;
+            let lp32 = lp as f32;
+            lp_buf[v] = lp32;
+            ent -= lp.exp() * lp;
+            if lp32 > best_q_val {
+                best_q_val = lp32;
+                best_q_idx = v;
+            }
+        }
+        let target = tokens[i + 1] as usize;
+        nll_sum += -f64::from(lp_buf[target]);
+        ent_sum += ent;
+
+        if let Some(w) = writer.as_mut() {
+            for &lp32 in &lp_buf {
+                w.write_all(&lp32.to_le_bytes())?;
+            }
+        }
+        if let Some(r) = reader.as_mut() {
+            r.read_exact(&mut ref_raw)?;
+            let mut kl = 0.0f64;
+            let mut top5: [(f32, usize); 5] = [(f32::NEG_INFINITY, 0); 5];
+            for (v, &chunk) in ref_raw.as_chunks::<4>().0.iter().enumerate() {
+                let r_lp = f32::from_le_bytes(chunk);
+                let r_lp64 = f64::from(r_lp);
+                let q_lp64 = f64::from(lp_buf[v]);
+                kl += r_lp64.exp() * (r_lp64 - q_lp64);
+                if r_lp > top5[4].0 {
+                    top5[4] = (r_lp, v);
+                    let mut k = 4;
+                    while k > 0 && top5[k].0 > top5[k - 1].0 {
+                        top5.swap(k, k - 1);
+                        k -= 1;
+                    }
+                }
+                if v == target {
+                    ref_nll_sum += -r_lp64;
+                }
+            }
+            let kl = kl.max(0.0);
+            kl_sum += kl;
+            kl_max = kl_max.max(kl);
+            if best_q_idx == top5[0].1 {
+                top1_ok += 1;
+            }
+            if top5.iter().any(|&(_, idx)| idx == best_q_idx) {
+                top5_ok += 1;
+            }
+        }
+    }
+    if let Some(mut w) = writer {
+        w.flush()?;
+    }
+
+    let elapsed = t0.elapsed().as_secs_f64();
+    let mean_nll = nll_sum / n_pos as f64;
+    let ppl = mean_nll.exp();
+    let mean_ent = ent_sum / n_pos as f64;
+    println!(
+        "EvalPPL: {n_pos} positions in {:.2}s ({:.1} tok/s) | NLL={mean_nll:.5} | PPL={ppl:.4} | Entropy={mean_ent:.4}",
+        elapsed,
+        n_pos as f64 / elapsed
+    );
+    if compare_ref.is_some() {
+        let ref_ppl = (ref_nll_sum / n_pos as f64).exp();
+        let mean_kl = kl_sum / n_pos as f64;
+        let top1_pct = 100.0 * top1_ok as f64 / n_pos as f64;
+        let top5_pct = 100.0 * top5_ok as f64 / n_pos as f64;
+        println!(
+            "EvalKL:  MeanKL={mean_kl:.6} | MaxKL={kl_max:.4} | Top1={top1_pct:.2}% ({top1_ok}/{n_pos}) | Top5={top5_pct:.2}% | RefPPL={ref_ppl:.4} | dPPL={:+.4} ({:+.2}%)",
+            ppl - ref_ppl,
+            100.0 * (ppl - ref_ppl) / ref_ppl
+        );
+    }
+    Ok(())
+}
+
+/// Backend-agnostic interface over `MuseGlimmerMetalModel` and `MuseGlimmerCudaModel` for
+/// `siphon bench`.
+pub(super) trait MuseGlimmerBenchModel: BatchModel<Sampling = SamplingParams> {
+    fn config(&self) -> &MuseGlimmerConfig;
+    fn device_name(&self) -> String;
+    fn kv_mode(&self) -> MuseGlimmerKvMode;
+    fn total_weight_bytes(&self) -> usize;
+    fn has_dflash(&self) -> bool;
+    fn reset_slot0(&mut self);
+    fn prefill_last(&mut self, tokens: &[u32]) -> Result<Vec<f32>>;
+    fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>>;
+    fn step_last(&mut self, token: u32) -> Result<Vec<f32>>;
+    fn step_greedy(&mut self, token: u32) -> Result<u32>;
+    fn step_dflash2(
+        &mut self,
+        anchor_tok: u32,
+        sampling: &SamplingParams,
+        rng: &mut u64,
+    ) -> Result<Dflash2StepResult>;
+}
+
+/// Loads the Muse Glimmer Hugging Face tokenizer and resolves `--tokens-file`, `--tokens`, or
+/// `--prompt` into prompt token IDs.
+pub(super) fn load_muse_glimmer_prompt(args: &Args) -> Result<(Tokenizer, Vec<u32>)> {
+    let tok_path = args.model_dir.join("tokenizer.json");
+    let tok = Tokenizer::from_file(&tok_path)
+        .map_err(|e| anyhow::anyhow!("loading {}: {e}", tok_path.display()))?;
+
+    let prompt_ids: Vec<u32> = if let Some(ref path) = args.tokens_file {
+        parse_tokens_file(path)?
+    } else if let Some(ref s) = args.tokens {
+        s.split(',')
+            .filter(|x| !x.trim().is_empty())
+            .map(|x| x.trim().parse::<u32>())
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
+        let prompt_text = args
+            .prompt
+            .as_deref()
+            .unwrap_or("Write a concise Python function to compute the nth Fibonacci number using matrix exponentiation.");
+        let formatted = format_single_turn_prompt(
+            args.system.as_deref(),
+            prompt_text,
+            Some(&args.reasoning_effort),
+        );
+        let enc = tok
+            .encode(formatted, false)
+            .map_err(|e| anyhow::anyhow!("encoding prompt: {e}"))?;
+        enc.get_ids().to_vec()
+    };
+    Ok((tok, prompt_ids))
+}
+
+/// Shared Muse Glimmer 1.5 benchmark, batch-parity, DFlash-2 parity, and teacher-forcing PPL
+/// runner shared identically by macOS Metal and NVIDIA CUDA.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    reason = "complete backend-agnostic Muse Glimmer 1.5 benchmark, batch parity, DFlash-2 parity, and PPL runner"
+)]
+pub(super) fn run_muse_glimmer_bench<M: MuseGlimmerBenchModel>(
+    args: &Args,
+    tok: &Tokenizer,
+    prompt_ids: &[u32],
+    capacity: usize,
+    batch: usize,
+    model: &mut M,
+) -> Result<()> {
+    println!("Model: {}", model.config().summary_line());
+    println!(
+        "Device: {} | KV: {:?} | DFlash-2: {} | Batch: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {}",
+        model.device_name(),
+        model.kv_mode(),
+        if batch > 1 && !model.has_dflash() {
+            "off (batch)"
+        } else {
+            args.dflash
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("off")
+        },
+        model.max_batch(),
+        model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        prompt_ids.len(),
+        args.steps,
+        capacity,
+    );
+
+    let sampling = SamplingParams {
+        temperature: args.temp,
+        top_p: args.top_p,
+        min_p: args.min_p,
+        top_k: args.top_k,
+        seed: args.seed,
+    };
+    let greedy_sampling = SamplingParams {
+        temperature: 0.0,
+        top_p: 1.0,
+        min_p: 0.0,
+        top_k: 0,
+        seed: args.seed,
+    };
+    let stop_ids = model.config().stop_token_ids.clone();
+
+    if args.check_batch_parity || batch > 1 {
+        let b = batch.max(2);
+        let steps = args.steps.max(1);
+        let slots: Vec<usize> = (0..b).collect();
+        let samplings = vec![
+            if args.temp > 0.0 {
+                sampling
+            } else {
+                greedy_sampling
+            };
+            b
+        ];
+
+        if args.check_batch_parity {
+            let parity_steps = steps.min(32);
+            let mut ref_prompts: Vec<Vec<u32>> = Vec::with_capacity(b);
+            for s in 0..b {
+                let keep = prompt_ids.len().saturating_sub(s * 3).max(8);
+                ref_prompts.push(prompt_ids[..keep].to_vec());
+            }
+            let mut ref_seqs: Vec<Vec<u32>> = Vec::with_capacity(b);
+            for p in &ref_prompts {
+                model.reset_slot0();
+                let mut seq = Vec::with_capacity(parity_steps);
+                let first = model.prefill_slot(0, p, greedy_sampling)?;
+                seq.push(first);
+                let mut cur = first;
+                for _ in 1..parity_steps {
+                    cur = model.step_greedy(cur)?;
+                    seq.push(cur);
+                }
+                model.release_slot(0);
+                ref_seqs.push(seq);
+            }
+
+            let mut cur_toks = Vec::with_capacity(b);
+            let mut got_seqs: Vec<Vec<u32>> = vec![Vec::with_capacity(parity_steps); b];
+            for (s, p) in ref_prompts.iter().enumerate() {
+                let first = model.prefill_slot(s, p, greedy_sampling)?;
+                got_seqs[s].push(first);
+                cur_toks.push(first);
+            }
+            let greedy_vec = vec![greedy_sampling; b];
+            for _ in 1..parity_steps {
+                cur_toks = model.step_batch(&slots, &cur_toks, &greedy_vec)?;
+                for (s, &t) in cur_toks.iter().enumerate() {
+                    got_seqs[s].push(t);
+                }
+            }
+            for s in 0..b {
+                model.release_slot(s);
+                ensure!(
+                    got_seqs[s] == ref_seqs[s],
+                    "Muse Glimmer batch parity mismatch on slot {s}/{b}:\n  got={:?}\n  ref={:?}",
+                    got_seqs[s],
+                    ref_seqs[s]
+                );
+            }
+            println!(
+                "Batch parity PASS: B={b} x {parity_steps} steps (heterogeneous prompts) 100% bit-exact"
+            );
+            if args.batch <= 1 {
+                return Ok(());
+            }
+        }
+
+        let t_pre = Instant::now();
+        let mut cur_toks = Vec::with_capacity(b);
+        for (s, &samp) in samplings.iter().enumerate() {
+            let first = model.prefill_slot(s, prompt_ids, samp)?;
+            cur_toks.push(first);
+        }
+        let pre_s = t_pre.elapsed().as_secs_f64();
+
+        let mut slot0_toks = Vec::with_capacity(steps);
+        slot0_toks.push(cur_toks[0]);
+        let t_dec = Instant::now();
+        for _ in 1..steps {
+            cur_toks = model.step_batch(&slots, &cur_toks, &samplings)?;
+            slot0_toks.push(cur_toks[0]);
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        for s in 0..b {
+            model.release_slot(s);
+        }
+        let total_gen = b * steps.saturating_sub(1);
+        let agg_tps = total_gen as f64 / dec_s.max(1e-9);
+        let per_stream = agg_tps / b as f64;
+        println!(
+            "Prefill (B={b} x {} tok): {:.3}s ({:.1} tok/s agg)",
+            prompt_ids.len(),
+            pre_s,
+            (b * prompt_ids.len()) as f64 / pre_s.max(1e-9),
+        );
+        println!(
+            "Decode (batched B={b}): {total_gen} tok ({} steps/stream) in {dec_s:.3}s | {:.2} tok/s agg ({:.2} tok/s/stream, {:.2} ms/step)",
+            steps.saturating_sub(1),
+            agg_tps,
+            per_stream,
+            dec_s * 1000.0 / steps.saturating_sub(1).max(1) as f64,
+        );
+        if let Ok(text) = tok.decode(&slot0_toks, true) {
+            println!("--- Slot 0 Output ---\n{text}");
+        }
+        return Ok(());
+    }
+
+    if args.eval_ppl || args.save_ref_logprobs.is_some() || args.compare_ref_logprobs.is_some() {
+        let t0 = Instant::now();
+        let all_logits = model.prefill_all_logits(prompt_ids)?;
+        let vocab = model.config().vocab_size;
+        let n_pos = prompt_ids.len().saturating_sub(1);
+        let mut nll_sum = 0.0_f64;
+        for p in 0..n_pos {
+            let row = &all_logits[p * vocab..(p + 1) * vocab];
+            let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let lse = max_l
+                + row
+                    .iter()
+                    .map(|&x| f64::from(x - max_l).exp())
+                    .sum::<f64>()
+                    .ln() as f32;
+            let target = prompt_ids[p + 1] as usize;
+            nll_sum += f64::from(lse - row[target]);
+        }
+        let mean_nll = nll_sum / n_pos.max(1) as f64;
+        let dt = t0.elapsed().as_secs_f64();
+        println!(
+            "EvalPPL: {n_pos} positions in {dt:.2}s ({:.1} tok/s) | NLL={mean_nll:.5} | PPL={:.4}",
+            n_pos as f64 / dt.max(1e-9),
+            mean_nll.exp(),
+        );
+        return Ok(());
+    }
+
+    if args.check_parity && model.has_dflash() {
+        let parity_steps = args.steps.min(64);
+        let mut rng_a = args.seed;
+        let mut plain_toks = Vec::with_capacity(parity_steps);
+        let first_logits = model.prefill_last(prompt_ids)?;
+        let mut next = sample_logits_host(&first_logits, &greedy_sampling, &mut rng_a);
+        plain_toks.push(next);
+        for _ in 1..parity_steps {
+            next = model.step_greedy(next)?;
+            plain_toks.push(next);
+        }
+
+        model.reset_slot0();
+        let mut rng_b = args.seed;
+        let mut spec_toks = Vec::with_capacity(parity_steps);
+        let first_logits_s = model.prefill_last(prompt_ids)?;
+        let mut anchor = sample_logits_host(&first_logits_s, &greedy_sampling, &mut rng_b);
+        spec_toks.push(anchor);
+        let mut total_acc = 0usize;
+        let mut total_prop = 0usize;
+        while spec_toks.len() < parity_steps {
+            let res = model.step_dflash2(anchor, &greedy_sampling, &mut rng_b)?;
+            total_acc += res.accepted_drafts;
+            total_prop += res.proposed_drafts;
+            for &t in &res.emitted {
+                if spec_toks.len() < parity_steps {
+                    spec_toks.push(t);
+                }
+                anchor = t;
+            }
+        }
+        let matches = plain_toks
+            .iter()
+            .zip(&spec_toks)
+            .filter(|(a, b)| a == b)
+            .count();
+        let first_diff = plain_toks.iter().zip(&spec_toks).position(|(a, b)| a != b);
+        println!(
+            "Parity (greedy, {} tok): {}/{} exact matches | first_diff={:?} | accept={}/{} ({:.2} tok/round)",
+            parity_steps,
+            matches,
+            parity_steps,
+            first_diff,
+            total_acc,
+            total_prop,
+            (spec_toks.len().saturating_sub(1)) as f64 / ((total_prop as f64 / 15.0).max(1.0)),
+        );
+        model.reset_slot0();
+    }
+
+    let mut rng = args.seed;
+    let t_pre = Instant::now();
+    let first_logits = model.prefill_last(prompt_ids)?;
+    let pre_dt = t_pre.elapsed().as_secs_f64();
+    let mut generated = Vec::with_capacity(args.steps);
+    let mut cur = sample_logits_host(&first_logits, &sampling, &mut rng);
+    generated.push(cur);
+
+    let t_dec = Instant::now();
+    let mut total_acc = 0usize;
+    let mut total_prop = 0usize;
+    let mut rounds = 0usize;
+
+    if model.has_dflash() {
+        while generated.len() < args.steps && !stop_ids.contains(&cur) {
+            let res = model.step_dflash2(cur, &sampling, &mut rng)?;
+            rounds += 1;
+            total_acc += res.accepted_drafts;
+            total_prop += res.proposed_drafts;
+            for &t in &res.emitted {
+                cur = t;
+                if generated.len() < args.steps {
+                    generated.push(t);
+                }
+                if stop_ids.contains(&t) {
+                    break;
+                }
+            }
+        }
+    } else {
+        while generated.len() < args.steps && !stop_ids.contains(&cur) {
+            cur = if sampling.temperature <= 0.0 {
+                model.step_greedy(cur)?
+            } else {
+                let logits = model.step_last(cur)?;
+                sample_logits_host(&logits, &sampling, &mut rng)
+            };
+            generated.push(cur);
+        }
+    }
+    let dec_dt = t_dec.elapsed().as_secs_f64();
+    let dec_toks = generated.len().saturating_sub(1);
+    println!(
+        "Prefill: {} tok in {:.3}s ({:.1} tok/s)",
+        prompt_ids.len(),
+        pre_dt,
+        prompt_ids.len() as f64 / pre_dt.max(1e-9),
+    );
+    if model.has_dflash() {
+        println!(
+            "Decode (DFlash-2): {} tok in {:.3}s ({:.2} tok/s) | rounds={} | accept={}/{} ({:.2} tok/round)",
+            dec_toks,
+            dec_dt,
+            dec_toks as f64 / dec_dt.max(1e-9),
+            rounds,
+            total_acc,
+            total_prop,
+            dec_toks as f64 / rounds.max(1) as f64,
+        );
+    } else {
+        println!(
+            "Decode (plain): {} tok in {:.3}s ({:.2} tok/s)",
+            dec_toks,
+            dec_dt,
+            dec_toks as f64 / dec_dt.max(1e-9),
+        );
+    }
+    if let Ok(text) = tok.decode(&generated, false) {
+        println!("--- Output ---\n{text}\n--------------");
+    }
+    Ok(())
+}
