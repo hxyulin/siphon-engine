@@ -15,7 +15,9 @@
 
 use serde_json::Value;
 
-use crate::serve::chat::{ChatMlSpecial, ChatProtocol, Ending, Mistral5Special, Special, Vocab};
+use crate::serve::chat::{
+    ChatMlSpecial, ChatProtocol, Ending, Mistral5Special, MuseGlimmerSpecial, Special, Vocab,
+};
 
 /// One tool call the model made.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,6 +174,11 @@ impl Parser {
                 Ending::AnyCall => (State::Header, Vec::new()),
                 Ending::Call(name) => (State::Tool, vocab.encode(name)),
             },
+            ChatProtocol::MuseGlimmer(_) => match ending {
+                Ending::Generate | Ending::Bare | Ending::AnyCall => (State::Header, Vec::new()),
+                Ending::Answer | Ending::Continue => (State::Text, Vec::new()),
+                Ending::Call(name) => (State::Tool, vocab.encode(name)),
+            },
             ChatProtocol::Llama3(_) | ChatProtocol::Gemma(_) | ChatProtocol::Generic(_) => {
                 match ending {
                     Ending::Generate | Ending::Answer | Ending::Bare | Ending::Continue => {
@@ -236,6 +243,9 @@ impl Parser {
             }
             ChatProtocol::Mistral5(m) => {
                 self.push_mistral5(m, vocab, ids, delta);
+            }
+            ChatProtocol::MuseGlimmer(m) => {
+                self.push_muse_glimmer(m, vocab, ids, delta);
             }
             ChatProtocol::Generic(g) => {
                 self.push_simple(g.eos, None, g.think_start, g.think_end, vocab, ids, delta);
@@ -392,6 +402,61 @@ impl Parser {
                             self.tool_scratch = scratch;
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Parses Meta Muse Glimmer 1.5 recipient-routed token streams
+    /// (`<|start|>assistant to={self|user|commentary|tool}<|message|>...<|eom|>/<|eot|>`).
+    fn push_muse_glimmer(
+        &mut self,
+        m: MuseGlimmerSpecial,
+        vocab: &Vocab,
+        ids: &[u32],
+        delta: &mut Delta,
+    ) {
+        for &id in ids {
+            if id == m.start {
+                self.end_tool(vocab, delta);
+                self.state = State::Header;
+                self.header.clear();
+            } else if id == m.message {
+                self.end_tool(vocab, delta);
+                let hdr = vocab.decode(&self.header);
+                self.header.clear();
+                let trimmed = hdr.trim();
+                let recipient = trimmed
+                    .rsplit_once("to=")
+                    .map_or(trimmed, |(_, r)| r)
+                    .trim();
+                if recipient.eq_ignore_ascii_case("self") {
+                    self.state = State::Thinking;
+                } else if recipient.is_empty()
+                    || recipient.eq_ignore_ascii_case("user")
+                    || recipient.eq_ignore_ascii_case("commentary")
+                    || recipient.eq_ignore_ascii_case("assistant")
+                {
+                    self.state = State::Text;
+                } else {
+                    self.state = State::Tool;
+                    self.tool.clear();
+                    self.tool_name = vocab.encode(recipient);
+                }
+            } else if id == m.eom || id == m.eot {
+                self.end_tool(vocab, delta);
+                self.state = State::Text;
+            } else if vocab.is_special(id) {
+                // Other control markers carry no visible text.
+            } else {
+                match self.state {
+                    State::Header => self.header.push(id),
+                    State::Text => self.content.push_into(vocab, id, &mut delta.content),
+                    State::Thinking => {
+                        self.reasoning_tokens += 1;
+                        self.reasoning.push_into(vocab, id, &mut delta.reasoning);
+                    }
+                    State::Tool => self.tool.push(id),
                 }
             }
         }
@@ -566,6 +631,19 @@ impl Parser {
             })
         );
 
+        // Meta Muse Glimmer 1.5 ATEM tool calls (`<atem:function_calls><atem:invoke name="...">...`).
+        let atem_protocol = matches!(self.protocol, ChatProtocol::MuseGlimmer(_));
+        if atem_protocol || raw.contains("<atem:invoke") || raw.contains("<atem:parameter") {
+            let fallback_name = forced
+                .as_deref()
+                .or_else(|| (!header.trim().is_empty()).then_some(header.trim()));
+            let calls = parse_atem_tool_calls(&raw, fallback_name);
+            if !calls.is_empty() {
+                emit_tool_calls(calls, delta);
+                return;
+            }
+        }
+
         // Forced named tool call reconstruction on non-Inkling protocols.
         if let Some(name) = forced {
             if xml_protocol {
@@ -635,6 +713,107 @@ fn extract_json_arguments(payload: &mut serde_json::Map<String, Value>) -> Strin
         Some(Value::String(s)) => s,
         _ => "{}".to_owned(),
     }
+}
+
+/// Parses Meta Muse Glimmer 1.5 ATEM tool calls:
+/// `<atem:invoke name="fn"><atem:parameter name="k">v</atem:parameter></atem:invoke>`.
+fn parse_atem_tool_calls(raw: &str, fallback_name: Option<&str>) -> Vec<ToolCall> {
+    let unescape_attr = |s: &str| {
+        s.replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+    };
+    let parse_params = |body: &str| -> String {
+        let mut args = serde_json::Map::new();
+        let mut cursor = body;
+        while let Some(ps) = cursor.find("<atem:parameter") {
+            let after_tag = &cursor[ps + "<atem:parameter".len()..];
+            let Some(gt) = after_tag.find('>') else {
+                break;
+            };
+            let attr_part = &after_tag[..gt];
+            let pname = attr_part
+                .split("name=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .map(unescape_attr)
+                .unwrap_or_default();
+            let val_rest = &after_tag[gt + 1..];
+            let (raw_val, next) = match val_rest.find("</atem:parameter>") {
+                Some(end) => (
+                    &val_rest[..end],
+                    &val_rest[end + "</atem:parameter>".len()..],
+                ),
+                None => (val_rest, ""),
+            };
+            if !pname.is_empty() {
+                let trimmed = raw_val.trim();
+                let val = if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                    || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+                    || matches!(trimmed, "true" | "false" | "null")
+                {
+                    serde_json::from_str::<Value>(trimmed)
+                        .unwrap_or_else(|_| Value::String(raw_val.to_owned()))
+                } else if let Ok(n) = trimmed.parse::<i64>() {
+                    Value::Number(n.into())
+                } else if let Ok(f) = trimmed.parse::<f64>()
+                    && let Some(n) = serde_json::Number::from_f64(f)
+                {
+                    Value::Number(n)
+                } else {
+                    Value::String(raw_val.to_owned())
+                };
+                args.insert(pname, val);
+            }
+            cursor = next;
+        }
+        Value::Object(args).to_string()
+    };
+
+    let mut calls = Vec::new();
+    let mut rest = raw;
+    while let Some(inv) = rest.find("<atem:invoke") {
+        let after_tag = &rest[inv + "<atem:invoke".len()..];
+        let Some(gt) = after_tag.find('>') else {
+            break;
+        };
+        let attr_part = &after_tag[..gt];
+        let name = attr_part
+            .split("name=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .map(unescape_attr)
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback_name.map(str::to_owned))
+            .unwrap_or_default();
+        let body_rest = &after_tag[gt + 1..];
+        let (body, next) = match body_rest.find("</atem:invoke>") {
+            Some(end) => (
+                &body_rest[..end],
+                &body_rest[end + "</atem:invoke>".len()..],
+            ),
+            None => (body_rest, ""),
+        };
+        if !name.is_empty() {
+            calls.push(ToolCall {
+                name,
+                arguments: parse_params(body),
+            });
+        }
+        rest = next;
+    }
+    if calls.is_empty()
+        && raw.contains("<atem:parameter")
+        && let Some(name) = fallback_name
+    {
+        calls.push(ToolCall {
+            name: name.to_owned(),
+            arguments: parse_params(raw),
+        });
+    }
+    calls
 }
 
 /// Parses Qwen 4 XML tool call bodies (`<function=name>\n<parameter=k>\nv\n</parameter>\n</function>`).
@@ -1536,5 +1715,27 @@ mod tests {
         assert_eq!(f_delta.tool_calls.len(), 1);
         assert_eq!(f_delta.tool_calls[0].name, "read");
         assert_eq!(f_delta.tool_calls[0].arguments, r#"{"path":"b.rs"}"#);
+    }
+
+    #[test]
+    fn muse_glimmer_atem_tool_call_and_recipient_parsing() {
+        let raw = concat!(
+            "<atem:function_calls>\n",
+            "<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Tokyo</atem:parameter>\n",
+            "<atem:parameter name=\"days\">3</atem:parameter>\n",
+            "<atem:parameter name=\"metric\">true</atem:parameter>\n",
+            "<atem:parameter name=\"tags\">[\"rain\",\"wind\"]</atem:parameter>\n",
+            "</atem:invoke>\n",
+            "</atem:function_calls>"
+        );
+        let calls = parse_atem_tool_calls(raw, None);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        let parsed: Value = serde_json::from_str(&calls[0].arguments).expect("valid json");
+        assert_eq!(parsed["city"], "Tokyo");
+        assert_eq!(parsed["days"], 3);
+        assert_eq!(parsed["metric"], true);
+        assert_eq!(parsed["tags"], serde_json::json!(["rain", "wind"]));
     }
 }

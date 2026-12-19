@@ -134,6 +134,30 @@ impl Default for Mistral5Profile {
     }
 }
 
+/// Model-specialized Meta Muse Glimmer 1.5 (`30B` dense hybrid SWA + global NoPE + DFlash-2) profile.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MuseGlimmerProfile {
+    /// Decoder hidden dimension (`6656`).
+    pub hidden_size: usize,
+    /// SwiGLU FFN width (`19968`).
+    pub intermediate_size: usize,
+    /// Number of decoder layers (`52`).
+    pub n_layers: usize,
+    /// RMSNorm epsilon (`1e-5`).
+    pub rms_norm_eps: f32,
+}
+
+impl Default for MuseGlimmerProfile {
+    fn default() -> Self {
+        Self {
+            hidden_size: 6656,
+            intermediate_size: 19968,
+            n_layers: 52,
+            rms_norm_eps: 1e-5,
+        }
+    }
+}
+
 /// Generic transformer profile synthesized directly from any Hugging Face `config.json`
 /// (Llama 3, Qwen 2.5 / Qwen 3, Gemma 2/3, Mistral, DeepSeek, etc.).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -175,6 +199,8 @@ pub enum ModelKernelProfile {
     Inkling2(Inkling2Profile),
     /// Mistral 5 (`NemoChonk`) hybrid GDP + DSA + MXFP4 MoE suite (Metal + CUDA).
     Mistral5(Mistral5Profile),
+    /// Meta Muse Glimmer 1.5 (+ DFlash-2) unified Metal + CUDA suite (`stdlib/muse_glimmer.lam`).
+    MuseGlimmer(MuseGlimmerProfile),
     /// Dynamically synthesized declarative kernels for any dense transformer `config.json`.
     GenericDense(GenericDenseProfile),
 }
@@ -204,8 +230,11 @@ impl ModelKernelProfile {
             })),
             "inkling2" | "inkling2-mini" => Ok(Self::Inkling2(Inkling2Profile::default())),
             "mistral5" | "nemochonk" => Ok(Self::Mistral5(Mistral5Profile::default())),
+            "muse_glimmer" | "muse-glimmer" | "glimmer" => {
+                Ok(Self::MuseGlimmer(MuseGlimmerProfile::default()))
+            }
             other => bail!(
-                "unknown kernel profile `{other}`; expected all, qwen4, qwen4-nvfp4, qwen4-hint4xl, inkling2, or mistral5"
+                "unknown kernel profile `{other}`; expected all, qwen4, qwen4-nvfp4, qwen4-hint4xl, inkling2, mistral5, or muse_glimmer"
             ),
         }
     }
@@ -236,6 +265,10 @@ impl ModelKernelProfile {
     }
 
     /// Parses a Hugging Face `config.json` string into a specialized [`ModelKernelProfile`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parses all supported model architecture config JSON variants"
+    )]
     pub fn from_config_json(json_str: &str) -> anyhow::Result<Self> {
         let root: Value = serde_json::from_str(json_str).context("parsing config.json")?;
         let text = root.get("text_config").unwrap_or(&root);
@@ -310,6 +343,25 @@ impl ModelKernelProfile {
             }));
         }
 
+        // 2c. Meta Muse Glimmer 1.5 (`muse_glimmer` / `muse_glimmer_text`)
+        if matches!(model_type, "muse_glimmer" | "muse_glimmer_text")
+            || root
+                .get("architectures")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .any(|a| a.starts_with("MuseGlimmer"))
+                })
+        {
+            return Ok(Self::MuseGlimmer(MuseGlimmerProfile {
+                hidden_size: get_usize(text, "hidden_size", 6656),
+                intermediate_size: get_usize(text, "intermediate_size", 19968),
+                n_layers: get_usize(text, "num_hidden_layers", 52),
+                rms_norm_eps: get_f32(text, "rms_norm_eps", 1e-5),
+            }));
+        }
+
         // 3. Any other dense transformer checkpoint (Llama 3, Qwen 2.5/3, Gemma 2/3, Mistral, ...)
         let hidden_size = get_usize(text, "hidden_size", 4096);
         let intermediate_size = get_usize(text, "intermediate_size", hidden_size * 3);
@@ -356,6 +408,9 @@ impl ModelKernelProfile {
             .to_ascii_lowercase(),
             Self::Inkling2(ink) => format!("inkling2-h{}-e{}", ink.hidden_size, ink.num_experts),
             Self::Mistral5(m5) => format!("mistral5-d{}-e{}", m5.dim, m5.num_experts),
+            Self::MuseGlimmer(mg) => {
+                format!("muse-glimmer-h{}-l{}", mg.hidden_size, mg.n_layers)
+            }
             Self::GenericDense(g) => format!(
                 "{}-h{}-i{}-d{}-q{}kv{}-{}",
                 g.arch_tag,

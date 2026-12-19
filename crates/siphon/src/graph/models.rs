@@ -88,6 +88,17 @@ impl GraphBuildOptions {
                 include_sample: true,
                 tp_world_size: 1,
             },
+            ModelConfig::MuseGlimmer(_) => Self {
+                weight_dtype: DType::Nvfp4,
+                expert_dtype: DType::Nvfp4,
+                kv_dtype: DType::Nvfp4,
+                lm_head_dtype: DType::Nvfp4,
+                act_dtype: DType::Bf16,
+                kv_cache_len: 4096,
+                quantize_activations: false,
+                include_sample: true,
+                tp_world_size: 1,
+            },
             ModelConfig::Transformer(_, _) | ModelConfig::Other(_) => Self::default(),
         }
     }
@@ -135,6 +146,26 @@ pub fn build_model_graph(
                 max_position_embeddings: m.max_position_embeddings,
                 rms_norm_eps: m.norm_eps,
                 rope_theta: 1_000_000.0,
+                tie_word_embeddings: false,
+            };
+            build_transformer_graph(&synth, opts)
+        }
+        ModelConfig::MuseGlimmer(mg) => {
+            let synth = TransformerConfig {
+                model_type: "muse_glimmer".to_owned(),
+                hidden_size: mg.hidden_size,
+                num_hidden_layers: mg.num_hidden_layers,
+                vocab_size: mg.vocab_size,
+                num_attention_heads: mg.num_attention_heads,
+                num_key_value_heads: Some(mg.num_key_value_heads),
+                head_dim: Some(mg.head_dim),
+                intermediate_size: Some(mg.intermediate_size),
+                moe_intermediate_size: None,
+                num_experts: None,
+                num_experts_per_tok: None,
+                max_position_embeddings: mg.max_position_embeddings,
+                rms_norm_eps: mg.rms_norm_eps,
+                rope_theta: f64::from(mg.rope_theta),
                 tie_word_embeddings: false,
             };
             build_transformer_graph(&synth, opts)

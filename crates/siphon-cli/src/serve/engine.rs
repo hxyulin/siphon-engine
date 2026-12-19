@@ -730,10 +730,11 @@ mod metal {
     };
 
     use anyhow::{Context as _, ensure};
-    use siphon::Mistral5Config;
+    use siphon::{Mistral5Config, ModelArch, detect_model_arch};
     use siphon_runtime::metal::{
         Mistral5DensePrecision, Mistral5KvPrecision, Mistral5MetalModel, Mistral5MoePrecision,
-        Mistral5PrefixSnapshot, mistral5::DEFAULT_PREFILL_CHUNK, sample_logits,
+        Mistral5PrefixSnapshot, MuseGlimmerKvMode, MuseGlimmerMetalModel,
+        mistral5::DEFAULT_PREFILL_CHUNK, sample_logits,
     };
 
     use super::{CANCELLED, Control, Engine, Event, Finish, Job, Load, Options};
@@ -761,16 +762,19 @@ mod metal {
         }
     }
 
-    /// Loads a Mistral 5 checkpoint on Apple Silicon Metal and spawns the serving worker thread.
+    /// Loads a Mistral 5 or Muse Glimmer 1.5 checkpoint on Apple Silicon Metal and spawns the serving worker thread.
     pub fn start(
         options: &Options,
         stop: Vec<u32>,
         _warmup: Vec<u32>,
         _calibrate: Vec<u32>,
     ) -> anyhow::Result<Engine> {
+        if detect_model_arch(&options.model_dir).is_ok_and(|a| a == ModelArch::MuseGlimmer) {
+            return start_muse_glimmer(options, stop);
+        }
         ensure!(
             Mistral5Config::is_mistral5_dir(&options.model_dir),
-            "macOS Metal `siphon serve` currently supports Mistral 5 checkpoints (`params.json` with `hybrid_layer_pattern`)"
+            "macOS Metal `siphon serve` supports Mistral 5 and Muse Glimmer 1.5 checkpoints"
         );
         let capacity = options.capacity.unwrap_or(32_768).max(1024);
         let max_chunk = options
@@ -1120,12 +1124,254 @@ mod metal {
         );
         let _ = job.events.send(Event::Done(finish));
     }
+
+    fn start_muse_glimmer(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
+        let capacity = options.capacity.unwrap_or(32_768).max(4096);
+        let kv_mode = if options.kv.eq_ignore_ascii_case("bf16") {
+            MuseGlimmerKvMode::Bf16
+        } else {
+            MuseGlimmerKvMode::Nvfp4
+        };
+        let use_draft = !options.draft.eq_ignore_ascii_case("off")
+            && !options.draft.eq_ignore_ascii_case("none");
+        let dflash_dir = if use_draft {
+            options.drafter.as_deref()
+        } else {
+            None
+        };
+        let mut model =
+            MuseGlimmerMetalModel::new(&options.model_dir, dflash_dir, kv_mode, capacity)
+                .context("loading Muse Glimmer 1.5 Metal model")?;
+        #[expect(clippy::cast_precision_loss, reason = "display GiB")]
+        let gib = model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+        let dflash_desc = dflash_dir.map_or("off".to_owned(), |p| {
+            p.file_name().map_or_else(
+                || p.display().to_string(),
+                |s| s.to_string_lossy().into_owned(),
+            )
+        });
+        log!(
+            "Muse Glimmer 1.5 Metal engine ready: {} | kv={:?} | dflash2={} | weights={gib:.2} GiB | context={capacity}",
+            model.device_name(),
+            model.kv_mode(),
+            dflash_desc,
+        );
+
+        let queue = options.queue.max(1);
+        let (tx, rx) = sync_channel::<Vec<Job>>(queue + 2);
+        let load = Arc::new(Load::default());
+        let control = Arc::new(Control::default());
+        let thread_control = Arc::clone(&control);
+        let greedy_override = options.greedy;
+
+        thread::Builder::new()
+            .name("siphon-muse-glimmer-metal".to_owned())
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    for mut job in batch {
+                        if thread_control.cancel.load(Ordering::Relaxed) {
+                            let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
+                            continue;
+                        }
+                        if job.events.is_closed() {
+                            continue;
+                        }
+                        if let Some(ticket) = job.ticket.as_mut() {
+                            ticket.start();
+                        }
+                        run_muse_glimmer_job(
+                            &mut model,
+                            &job,
+                            &stop,
+                            capacity,
+                            greedy_override,
+                            &thread_control,
+                        );
+                    }
+                    let stopper = thread_control
+                        .stopped
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    if let Some(tx_stop) = stopper {
+                        let _ = tx_stop
+                            .send("Muse Glimmer 1.5 Metal engine stopped cleanly".to_owned());
+                        return;
+                    }
+                }
+            })
+            .context("spawning Muse Glimmer Metal engine thread")?;
+
+        Ok(Engine {
+            jobs: tx,
+            max_context: capacity,
+            load,
+            queue,
+            streams: 1,
+            control,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "complete Metal Muse Glimmer 1.5 prefill and DFlash-2 decode loop"
+    )]
+    fn run_muse_glimmer_job(
+        model: &mut MuseGlimmerMetalModel,
+        job: &Job,
+        stop: &[u32],
+        capacity: usize,
+        greedy_override: bool,
+        control: &Control,
+    ) {
+        if job.prompt.is_empty() {
+            let _ = job.events.send(Event::Failed("empty prompt".to_owned()));
+            return;
+        }
+        if job.prompt.len() >= capacity {
+            let _ = job.events.send(Event::Failed(format!(
+                "prompt of {} tokens exceeds Metal context limit of {capacity}",
+                job.prompt.len()
+            )));
+            return;
+        }
+        if job.events.send(Event::Started).is_err() {
+            return;
+        }
+        let max_gen = job
+            .max_tokens
+            .min(capacity.saturating_sub(job.prompt.len()));
+        if max_gen == 0 {
+            let _ = job.events.send(Event::Done(Finish::Length));
+            return;
+        }
+
+        let mut sampling = job.sampling;
+        if greedy_override {
+            sampling.temperature = 0.0;
+        }
+        let mut rng = sampling.seed;
+
+        let t_pre = Instant::now();
+        model.reset();
+        let first_tok = match model.prefill(&job.prompt) {
+            Ok(logits) => sample_logits(
+                &logits,
+                sampling.temperature,
+                sampling.top_p,
+                sampling.min_p,
+                &mut rng,
+            ),
+            Err(e) => {
+                let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                return;
+            }
+        };
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        if !job.ignore_eos && stop.contains(&first_tok) {
+            let _ = job.events.send(Event::Done(Finish::Stop));
+            return;
+        }
+        if job.events.send(Event::from_tokens(&[first_tok])).is_err() {
+            return;
+        }
+        let mut generated = 1usize;
+        let mut last_tok = first_tok;
+        if generated >= max_gen {
+            let _ = job.events.send(Event::Done(Finish::Length));
+            return;
+        }
+
+        let t_dec = Instant::now();
+        let mut finish = Finish::Length;
+        let use_dflash = model.has_dflash();
+        while generated < max_gen {
+            if control.cancel.load(Ordering::Relaxed) {
+                let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
+                return;
+            }
+            if job.events.is_closed() {
+                return;
+            }
+            if use_dflash {
+                let round = match model.step_dflash2(last_tok, &sampling, &mut rng) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        return;
+                    }
+                };
+                let mut emit = Vec::with_capacity(round.emitted.len());
+                let mut stopped = false;
+                for tok in round.emitted {
+                    if !job.ignore_eos && stop.contains(&tok) {
+                        stopped = true;
+                        finish = Finish::Stop;
+                        break;
+                    }
+                    emit.push(tok);
+                    last_tok = tok;
+                    generated += 1;
+                    if generated >= max_gen {
+                        stopped = true;
+                        finish = Finish::Length;
+                        break;
+                    }
+                }
+                if !emit.is_empty() && job.events.send(Event::from_tokens(&emit)).is_err() {
+                    return;
+                }
+                if stopped {
+                    break;
+                }
+            } else {
+                let next = match model.step(last_tok) {
+                    Ok(logits) => sample_logits(
+                        logits,
+                        sampling.temperature,
+                        sampling.top_p,
+                        sampling.min_p,
+                        &mut rng,
+                    ),
+                    Err(e) => {
+                        let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                        return;
+                    }
+                };
+                if !job.ignore_eos && stop.contains(&next) {
+                    finish = Finish::Stop;
+                    break;
+                }
+                if job.events.send(Event::from_tokens(&[next])).is_err() {
+                    return;
+                }
+                last_tok = next;
+                generated += 1;
+            }
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        #[expect(clippy::cast_precision_loss, reason = "display tok/s")]
+        let dec_tps = if dec_s > 0.0 {
+            generated.saturating_sub(1) as f64 / dec_s
+        } else {
+            0.0
+        };
+        log!(
+            "[{}] muse_glimmer metal done: prompt={} ({prefill_ms:.1} ms), gen={generated} ({dec_tps:.1} tok/s), finish={finish:?}",
+            job.label,
+            job.prompt.len(),
+        );
+        let _ = job.events.send(Event::Done(finish));
+    }
 }
 
 mod batch;
 pub use batch::start_continuous_batch as start_batch_model;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod mistral5;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod muse_glimmer;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod qwen4;
 
@@ -1302,10 +1548,11 @@ mod cuda {
         match detect_model_arch(&options.model_dir)? {
             ModelArch::Qwen4Moe => return super::qwen4::start(options, stop),
             ModelArch::Mistral5 => return super::mistral5::start(options, stop),
+            ModelArch::MuseGlimmer => return super::muse_glimmer::start(options, stop),
             ModelArch::Inkling2 => {}
             arch => {
                 anyhow::bail!(
-                    "unsupported CUDA model architecture '{arch}' in {}; supported CUDA architectures: inkling2, qwen4_moe, mistral5",
+                    "unsupported CUDA model architecture '{arch}' in {}; supported CUDA architectures: inkling2, qwen4_moe, mistral5, muse_glimmer",
                     options.model_dir.display()
                 );
             }

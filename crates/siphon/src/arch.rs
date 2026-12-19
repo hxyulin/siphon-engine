@@ -5,7 +5,10 @@ use std::{fmt, fs, path::Path};
 use anyhow::Context as _;
 use serde::Deserialize;
 
-use crate::{Mistral5Config, Qwen4Config, TextConfig, models::transformer::TransformerConfig};
+use crate::{
+    Mistral5Config, MuseGlimmerConfig, Qwen4Config, TextConfig,
+    models::transformer::TransformerConfig,
+};
 
 /// Model architecture family detected from a checkpoint's `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -24,6 +27,8 @@ pub enum ModelArch {
     Mistral,
     /// Mistral 5 (`NemoChonk`: 3-stream wide residuals + GDP + DSA sparse MQA + MXFP4 MoE).
     Mistral5,
+    /// Meta Muse Glimmer 1.5 (`muse_glimmer`: 30B dense 3:1 SWA-2048/global NoPE + DFlash-2).
+    MuseGlimmer,
     /// Google Gemma 2 / Gemma 3 transformer (`gemma` / `gemma2` / `gemma3`).
     Gemma,
     /// DeepSeek V2 / V3 / R1 MLA + MoE (`deepseek_v2` / `deepseek_v3`).
@@ -44,6 +49,7 @@ impl ModelArch {
             Self::Qwen3Moe => "qwen3_moe",
             Self::Mistral => "mistral",
             Self::Mistral5 => "mistral5",
+            Self::MuseGlimmer => "muse_glimmer",
             Self::Gemma => "gemma",
             Self::DeepSeek => "deepseek",
             Self::Other => "generic",
@@ -57,6 +63,7 @@ impl ModelArch {
             Self::Inkling2 => Some("inkling-2-mini"),
             Self::Qwen4Moe => Some("qwen4-35b-a3b"),
             Self::Mistral5 => Some("nemochonk-nano"),
+            Self::MuseGlimmer => Some("muse-glimmer-1.5-30b"),
             Self::Llama
             | Self::Qwen3
             | Self::Qwen3Moe
@@ -108,6 +115,19 @@ impl ModelArch {
                 abliterate: false,
                 bundled_draft: true,
                 dflash2: false,
+                max_batch: 1,
+            },
+            Self::MuseGlimmer => ModelCapabilities {
+                serve_cuda: true,
+                serve_metal: true,
+                serve_mlx: false,
+                plan: false,
+                vision: false,
+                prefix_cache: true,
+                host_cache: false,
+                abliterate: false,
+                bundled_draft: false,
+                dflash2: true,
                 max_batch: 1,
             },
             Self::Llama
@@ -237,6 +257,16 @@ pub fn detect_model_arch_str(text: &str) -> anyhow::Result<ModelArch> {
             .is_some_and(|t| t.loop_config.is_some())
     {
         return Ok(ModelArch::Inkling2);
+    }
+
+    if top_type == Some("muse_glimmer")
+        || nested_type == Some("muse_glimmer_text")
+        || probe
+            .architectures
+            .iter()
+            .any(|a| a.starts_with("MuseGlimmer"))
+    {
+        return Ok(ModelArch::MuseGlimmer);
     }
 
     if top_type == Some("qwen3_moe")
@@ -427,6 +457,8 @@ pub enum ModelConfig {
     Qwen4Moe(Box<Qwen4Config>),
     /// Mistral 5 (`NemoChonk`).
     Mistral5(Box<Mistral5Config>),
+    /// Meta Muse Glimmer 1.5 (`muse_glimmer`).
+    MuseGlimmer(Box<MuseGlimmerConfig>),
     /// Standard decoder-only GQA dense or MoE transformer (`Llama`, `Qwen3`, `Qwen3Moe`).
     Transformer(ModelArch, Box<TransformerConfig>),
     /// Generic Hugging Face checkpoint metadata.
@@ -490,6 +522,10 @@ impl ModelConfig {
                 let cfg: Mistral5Config = serde_json::from_str(text)?;
                 Ok(Self::Mistral5(Box::new(cfg)))
             }
+            ModelArch::MuseGlimmer => {
+                let cfg = MuseGlimmerConfig::from_json_str(text)?;
+                Ok(Self::MuseGlimmer(Box::new(cfg)))
+            }
             ModelArch::DeepSeek | ModelArch::Other => {
                 Ok(Self::Other(Box::new(GenericConfig::from_json_str(text)?)))
             }
@@ -503,6 +539,7 @@ impl ModelConfig {
             Self::Inkling2(_) => ModelArch::Inkling2,
             Self::Qwen4Moe(_) => ModelArch::Qwen4Moe,
             Self::Mistral5(_) => ModelArch::Mistral5,
+            Self::MuseGlimmer(_) => ModelArch::MuseGlimmer,
             Self::Transformer(arch, _) => *arch,
             Self::Other(g) => {
                 if g.model_type
@@ -549,7 +586,7 @@ impl ModelConfig {
                 .model_type
                 .clone()
                 .unwrap_or_else(|| "unknown-model".to_owned()),
-            Self::Inkling2(_) | Self::Qwen4Moe(_) | Self::Mistral5(_) => {
+            Self::Inkling2(_) | Self::Qwen4Moe(_) | Self::Mistral5(_) | Self::MuseGlimmer(_) => {
                 unreachable!("handled above")
             }
         }
@@ -562,6 +599,7 @@ impl ModelConfig {
             Self::Inkling2(c) => Some(c.hidden_size),
             Self::Qwen4Moe(c) => Some(c.hidden_size),
             Self::Mistral5(c) => Some(c.dim),
+            Self::MuseGlimmer(c) => Some(c.hidden_size),
             Self::Transformer(_, c) => Some(c.hidden_size),
             Self::Other(c) => c.hidden_size,
         }
@@ -574,6 +612,7 @@ impl ModelConfig {
             Self::Inkling2(c) => Some(c.num_hidden_layers),
             Self::Qwen4Moe(c) => Some(c.num_hidden_layers),
             Self::Mistral5(c) => Some(c.n_layers),
+            Self::MuseGlimmer(c) => Some(c.num_hidden_layers),
             Self::Transformer(_, c) => Some(c.num_hidden_layers),
             Self::Other(c) => c.num_hidden_layers,
         }
@@ -586,6 +625,7 @@ impl ModelConfig {
             Self::Inkling2(c) => Some(c.vocab_size),
             Self::Qwen4Moe(c) => Some(c.vocab_size),
             Self::Mistral5(c) => Some(c.vocab_size),
+            Self::MuseGlimmer(c) => Some(c.vocab_size),
             Self::Transformer(_, c) => Some(c.vocab_size),
             Self::Other(c) => c.vocab_size,
         }
@@ -598,6 +638,7 @@ impl ModelConfig {
             Self::Inkling2(c) => Some(c.model_max_length),
             Self::Qwen4Moe(c) => Some(c.max_position_embeddings),
             Self::Mistral5(c) => Some(c.max_position_embeddings),
+            Self::MuseGlimmer(c) => Some(c.max_position_embeddings),
             Self::Transformer(_, c) => Some(c.max_position_embeddings),
             Self::Other(c) => c.max_position_embeddings,
         }
@@ -630,6 +671,7 @@ impl ModelConfig {
                 c.vocab_size,
             ),
             Self::Mistral5(c) => c.summary_line(),
+            Self::MuseGlimmer(c) => c.summary_line(),
             Self::Transformer(arch, c) => c.summary_line(*arch),
             Self::Other(c) => {
                 let mut parts = Vec::new();

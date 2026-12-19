@@ -30,6 +30,7 @@ pub mod graph;
 pub mod memory;
 pub mod mistral5;
 pub mod models;
+pub mod muse_glimmer;
 pub mod prefix_hash;
 pub mod qwen4;
 pub mod race;
@@ -55,6 +56,7 @@ pub use mistral5::{
     blocks_of_sublayers, canonicalize_weight_name, parse_hybrid_layer_pattern,
 };
 pub use models::transformer::TransformerConfig;
+pub use muse_glimmer::{MuseGlimmerConfig, MuseGlimmerDflashConfig};
 pub use qwen4::{
     Qwen4Config, Qwen4LayerType, Qwen4RopeParameters, Qwen4VisionConfig, Qwen4VisionTokens,
     TokenIdOrList, compute_mrope_positions,

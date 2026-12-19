@@ -214,14 +214,14 @@ fn validate_arch_options(args: &Args, model_config: &siphon::ModelConfig) -> any
     if args.backend == Backend::Cuda && !caps.serve_cuda {
         anyhow::bail!(
             "architecture '{}' does not have a native CUDA backend yet \
-             (supported CUDA architectures: inkling2, qwen4_moe)",
+             (supported CUDA architectures: inkling2, qwen4_moe, mistral5, muse_glimmer)",
             model_config.arch()
         );
     }
     if args.backend == Backend::Metal && !caps.serve_metal {
         anyhow::bail!(
             "architecture '{}' does not have a native Metal backend yet \
-             (supported Metal architectures: mistral5)",
+             (supported Metal architectures: mistral5, muse_glimmer)",
             model_config.arch()
         );
     }

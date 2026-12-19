@@ -350,8 +350,8 @@ struct SpecOptions {
     /// Force greedy decoding for every request.
     #[arg(long)]
     greedy: bool,
-    /// Run this DFlash drafter in place of the bundled draft.
-    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    /// Run this DFlash / DFlash-2 drafter in place of the bundled draft.
+    #[arg(long, alias = "dflash", value_name = "DIR", value_hint = ValueHint::DirPath)]
     drafter: Option<PathBuf>,
     /// Override bundled Qwen 4 MTP weights (`mtp.*`) from another checkpoint directory.
     #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]

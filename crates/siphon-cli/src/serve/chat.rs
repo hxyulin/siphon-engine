@@ -8,6 +8,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    fmt::Write as _,
     hash::{DefaultHasher, Hash as _, Hasher as _},
     path::Path,
     sync::Mutex,
@@ -93,6 +94,16 @@ pub struct Mistral5Special {
     pub model_settings_end: u32,
 }
 
+/// Special tokens for Meta Muse Glimmer 1.5 (`<|begin_of_text|>`, `<|start|>`, `<|message|>`, `<|eot|>`, `<|eom|>`).
+#[derive(Clone, Copy, Debug)]
+pub struct MuseGlimmerSpecial {
+    pub begin_of_text: u32,
+    pub start: u32,
+    pub message: u32,
+    pub eot: u32,
+    pub eom: u32,
+}
+
 /// Generic fallback special tokens for checkpoints without a recognized chat framing.
 #[derive(Clone, Copy, Debug)]
 pub struct GenericSpecial {
@@ -117,6 +128,8 @@ pub enum ChatProtocol {
     DeepSeek(DeepSeekSpecial),
     /// Mistral 5 (`NemoChonk`) Tekken v15 (`[INST]`, `[SYSTEM_PROMPT]`, `[THINK]`, `[MODEL_SETTINGS]`).
     Mistral5(Mistral5Special),
+    /// Meta Muse Glimmer 1.5 (`<|start|>`, `<|message|>`, `<|eot|>`, `<|eom|>`).
+    MuseGlimmer(MuseGlimmerSpecial),
     /// Fallback plain text framing using the tokenizer's EOS token.
     Generic(GenericSpecial),
 }
@@ -560,6 +573,18 @@ impl Vocab {
                 tool_call_end: opt_id(&["</tool_call>"]),
                 xml_tool_calls: tokenizer.token_to_id("<tts_pad>").is_some(),
             })
+        } else if tokenizer.token_to_id("<|start|>").is_some()
+            && tokenizer.token_to_id("<|message|>").is_some()
+            && tokenizer.token_to_id("<|eot|>").is_some()
+            && tokenizer.token_to_id("<|eom|>").is_some()
+        {
+            ChatProtocol::MuseGlimmer(MuseGlimmerSpecial {
+                begin_of_text: id(&["<|begin_of_text|>"])?,
+                start: id(&["<|start|>"])?,
+                message: id(&["<|message|>"])?,
+                eot: id(&["<|eot|>"])?,
+                eom: id(&["<|eom|>"])?,
+            })
         } else if tokenizer.token_to_id("<|start_header_id|>").is_some() {
             ChatProtocol::Llama3(Llama3Special {
                 begin_of_text: id(&["<|begin_of_text|>"])?,
@@ -626,6 +651,11 @@ impl Vocab {
             ChatProtocol::Mistral5(m) => Special {
                 endoftext: m.eos,
                 content_model_end_sampling: m.eos,
+                ..Special::default()
+            },
+            ChatProtocol::MuseGlimmer(m) => Special {
+                endoftext: m.eot,
+                content_model_end_sampling: m.eot,
                 ..Special::default()
             },
             ChatProtocol::Generic(g) => Special {
@@ -779,7 +809,10 @@ impl Vocab {
             ChatProtocol::DeepSeek(d) => d.think_start.zip(d.think_end),
             ChatProtocol::Mistral5(m) => Some((m.think_start, m.think_end)),
             ChatProtocol::Generic(g) => g.think_start.zip(g.think_end),
-            ChatProtocol::Inkling(_) | ChatProtocol::Llama3(_) | ChatProtocol::Gemma(_) => None,
+            ChatProtocol::Inkling(_)
+            | ChatProtocol::Llama3(_)
+            | ChatProtocol::Gemma(_)
+            | ChatProtocol::MuseGlimmer(_) => None,
         }
     }
 
@@ -816,6 +849,7 @@ impl Vocab {
             }
             ChatProtocol::DeepSeek(d) => vec![d.eos],
             ChatProtocol::Mistral5(m) => vec![m.eos],
+            ChatProtocol::MuseGlimmer(m) => vec![m.eot],
             ChatProtocol::Generic(g) => vec![g.eos],
         }
     }
@@ -829,6 +863,7 @@ impl Vocab {
             ChatProtocol::Gemma(g) => g.end_of_turn,
             ChatProtocol::DeepSeek(d) => d.eos,
             ChatProtocol::Mistral5(m) => m.eos,
+            ChatProtocol::MuseGlimmer(m) => m.eot,
             ChatProtocol::Generic(g) => g.eos,
         }
     }
@@ -887,6 +922,9 @@ impl Vocab {
             }
             ChatProtocol::Mistral5(m) => {
                 return self.render_mistral5(m, messages, tools, effort, ending);
+            }
+            ChatProtocol::MuseGlimmer(m) => {
+                return self.render_muse_glimmer(m, messages, tools, effort, ending);
             }
             ChatProtocol::Generic(g) => {
                 return self.render_generic(g, messages, tools, ending);
@@ -1914,6 +1952,343 @@ impl Vocab {
                 ids.push(m.tool_calls);
             }
             Ending::Generate | Ending::Bare | Ending::Continue => {}
+        }
+
+        Ok(Rendered {
+            ids,
+            images: Vec::new(),
+        })
+    }
+
+    /// Renders a chat prompt for Meta Muse Glimmer 1.5 matching `chat_template.jinja`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "renders Muse Glimmer 1.5 system, ATEM tools, reasoning strength, recipients, and turns"
+    )]
+    fn render_muse_glimmer(
+        &self,
+        m: MuseGlimmerSpecial,
+        messages: &[Value],
+        tools: &[Value],
+        effort: f64,
+        ending: &Ending<'_>,
+    ) -> Result<Rendered, InvalidRequest> {
+        let continuing = matches!(ending, Ending::Continue);
+        check_continue_last_assistant(continuing, messages)?;
+        let esc = |s: &str| {
+            s.replace("<|", "< |")
+                .replace("<image>", "< image>")
+                .replace("<video>", "< video>")
+        };
+        let esc_header = |s: &str| esc(s).replace(['\r', '\n'], " ");
+        let esc_attr = |s: &str| {
+            esc_header(s)
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#39;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
+
+        let mut ids = Vec::with_capacity(messages.len().saturating_mul(32).max(128));
+        ids.push(m.begin_of_text);
+
+        let mut first_system = None;
+        let mut rest_start = 0usize;
+        if let Some(first) = messages.first() {
+            let role = message_role(first).map_err(|e| e.within("messages[0]"))?;
+            if matches!(role, "system" | "developer") {
+                let raw = extract_text_content(first).map_err(|e| e.within("messages[0]"))?;
+                let normalized = esc(&raw)
+                    .replace("Reasoning effort", "Reasoning strength")
+                    .replace("Reasoning Effort", "Reasoning Strength")
+                    .replace("reasoning effort", "reasoning strength")
+                    .replace("REASONING EFFORT", "REASONING STRENGTH");
+                if !normalized.is_empty() {
+                    first_system = Some(normalized);
+                }
+                rest_start = 1;
+            }
+        }
+
+        let mut sys_parts: Vec<String> = vec![
+            "You are an open source large language model trained by Meta Superintelligence Labs"
+                .to_owned(),
+            "Knowledge cutoff: 2026-02-28.".to_owned(),
+        ];
+        if let Some(inst) = &first_system {
+            sys_parts.push(inst.clone());
+        }
+        if !tools.is_empty() {
+            let mut block = String::from(
+                "In this environment you have access to a set of tools you can use to answer the user's question.\n\n\
+                 You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n\
+                 <atem:function_calls>\n\
+                 <atem:invoke name=\"$FUNCTION_NAME\">\n\
+                 <atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n\
+                 ...\n\
+                 </atem:invoke>\n\
+                 </atem:function_calls>\n\n\
+                 String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n\
+                 Here are the functions available in JSONSchema format:\n\
+                 // Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas",
+            );
+            for tool in tools {
+                let func = tool.get("function").unwrap_or(tool);
+                let name = func.get("name").and_then(Value::as_str).unwrap_or("");
+                let desc = func
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut params = func
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                if let Value::Object(ref mut obj) = params {
+                    if obj.is_empty() {
+                        obj.insert("type".to_owned(), Value::String("object".to_owned()));
+                        obj.insert("properties".to_owned(), Value::Object(Map::new()));
+                        obj.insert("additionalProperties".to_owned(), Value::Bool(false));
+                    } else if !obj.contains_key("additionalProperties") {
+                        obj.insert("additionalProperties".to_owned(), Value::Bool(false));
+                    }
+                }
+                let name_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_owned());
+                let desc_json = serde_json::to_string(desc).unwrap_or_else(|_| "\"\"".to_owned());
+                let params_json =
+                    serde_json::to_string(&params).unwrap_or_else(|_| "{}".to_owned());
+                let _ = write!(
+                    block,
+                    "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+                    esc(&name_json),
+                    esc(&desc_json),
+                    esc(&params_json),
+                );
+            }
+            block.push_str(
+                "\n\nTool Use Constraints:\n\
+                 You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.",
+            );
+            sys_parts.push(block);
+        }
+
+        let has_custom_strength = first_system
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("reasoning strength:"));
+        if !has_custom_strength && !matches!(ending, Ending::Answer) {
+            let strength = if effort <= 0.35 {
+                8u32
+            } else if effort <= 0.6 {
+                32u32
+            } else if effort <= 0.85 {
+                256u32
+            } else {
+                512u32
+            };
+            sys_parts.push(format!("Reasoning strength: {strength}."));
+        }
+
+        let mut recipients = vec!["\"self\"".to_owned(), "\"commentary\"".to_owned()];
+        let mut valid_block = String::from(
+            "Use the appropriate recipient for each message:\n\n\
+             - \"self\": private reasoning and tool planning.\n\
+             - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+        );
+        if let Some(first_tool) = tools.first() {
+            let fname = first_tool
+                .get("function")
+                .unwrap_or(first_tool)
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            recipients.push(format!("\"[func_name] (e.g., {})\"", esc_header(fname)));
+            valid_block.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+        }
+        recipients.push("\"user\"".to_owned());
+        valid_block.push_str(
+            "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: ",
+        );
+        valid_block.push_str(&recipients.join(", "));
+        valid_block.push('.');
+        sys_parts.push(valid_block);
+
+        ids.push(m.start);
+        self.encode_into("system", &mut ids);
+        ids.push(m.message);
+        self.encode_into(&sys_parts.join("\n\n"), &mut ids);
+        ids.push(m.eot);
+
+        // Map tool_call_id -> tool name for tool role turns lacking `name`.
+        let mut tc_names: HashMap<String, String> = HashMap::new();
+        for msg in messages {
+            if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    if let (Some(id_s), Ok((name, _))) =
+                        (call.get("id").and_then(Value::as_str), tool_call(call))
+                    {
+                        tc_names.insert(id_s.to_owned(), name.to_owned());
+                    }
+                }
+            }
+        }
+
+        let rest = &messages[rest_start..];
+        for (idx, message) in rest.iter().enumerate() {
+            let i = idx + rest_start;
+            let open = continuing && idx + 1 == rest.len();
+            let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+            let role = message_role(message).map_err(at)?;
+            let text = extract_text_content(message).map_err(at)?;
+            let next_same_role = rest
+                .get(idx + 1)
+                .and_then(|n| n.get("role"))
+                .and_then(Value::as_str)
+                == Some(role);
+            let end_tok = if next_same_role { m.eom } else { m.eot };
+            match role {
+                "system" | "developer" => {
+                    ids.push(m.start);
+                    self.encode_into(role, &mut ids);
+                    ids.push(m.message);
+                    self.encode_into(&esc(&text), &mut ids);
+                    ids.push(m.eot);
+                }
+                "user" => {
+                    ids.push(m.start);
+                    self.encode_into("user", &mut ids);
+                    ids.push(m.message);
+                    self.encode_into(&esc(&text), &mut ids);
+                    ids.push(m.eot);
+                }
+                "tool" => {
+                    let tname = message
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            message
+                                .get("tool_call_id")
+                                .and_then(Value::as_str)
+                                .and_then(|cid| tc_names.get(cid).cloned())
+                        })
+                        .unwrap_or_else(|| "tool".to_owned());
+                    ids.push(m.start);
+                    self.encode_into(&format!("tool {}", esc_header(&tname)), &mut ids);
+                    ids.push(m.message);
+                    self.encode_into(
+                        &format!(
+                            "<tool_output name=\"{}\">\n{}\n</tool_output>",
+                            esc_attr(&tname),
+                            esc(&text)
+                        ),
+                        &mut ids,
+                    );
+                    ids.push(m.eot);
+                }
+                "assistant" => {
+                    if let Some(rc) = message
+                        .get("reasoning_content")
+                        .or_else(|| message.get("reasoning"))
+                        .and_then(Value::as_str)
+                        && !rc.is_empty()
+                    {
+                        ids.push(m.start);
+                        self.encode_into("assistant to=self", &mut ids);
+                        ids.push(m.message);
+                        self.encode_into(&esc(rc), &mut ids);
+                        ids.push(m.eom);
+                    }
+                    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array)
+                        && !calls.is_empty()
+                    {
+                        if !text.is_empty() {
+                            ids.push(m.start);
+                            self.encode_into("assistant to=commentary", &mut ids);
+                            ids.push(m.message);
+                            self.encode_into(&esc(&text), &mut ids);
+                            ids.push(m.eom);
+                        }
+                        for (k, call) in calls.iter().enumerate() {
+                            let (name, args) = tool_call(call)
+                                .map_err(|e| at(e.within(format_args!("tool_calls[{k}]"))))?;
+                            ids.push(m.start);
+                            self.encode_into(
+                                &format!("assistant to={}", esc_header(name)),
+                                &mut ids,
+                            );
+                            ids.push(m.message);
+                            let mut atem = format!(
+                                "<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+                                esc_attr(name)
+                            );
+                            for (pk, pv) in &args {
+                                let _ = write!(atem, "<atem:parameter name=\"{}\">", esc_attr(pk));
+                                match pv {
+                                    Value::Bool(b) => {
+                                        atem.push_str(if *b { "true" } else { "false" });
+                                    }
+                                    Value::Null => atem.push_str("null"),
+                                    Value::String(s) => atem.push_str(&esc(s)),
+                                    Value::Number(n) => {
+                                        let _ = write!(atem, "{n}");
+                                    }
+                                    Value::Array(_) | Value::Object(_) => {
+                                        let s = serde_json::to_string(pv)
+                                            .unwrap_or_else(|_| "{}".to_owned());
+                                        atem.push_str(&esc(&s));
+                                    }
+                                }
+                                atem.push_str("</atem:parameter>\n");
+                            }
+                            atem.push_str("</atem:invoke>\n</atem:function_calls>");
+                            self.encode_into(&atem, &mut ids);
+                            if !(open && k + 1 == calls.len()) {
+                                ids.push(if k + 1 == calls.len() { end_tok } else { m.eom });
+                            }
+                        }
+                    } else {
+                        ids.push(m.start);
+                        self.encode_into("assistant to=user", &mut ids);
+                        ids.push(m.message);
+                        if !text.is_empty() {
+                            self.encode_into(&esc(&text), &mut ids);
+                        }
+                        if !open {
+                            ids.push(m.eot);
+                        }
+                    }
+                }
+                _ => unreachable!("validated by message_role"),
+            }
+        }
+
+        match ending {
+            Ending::Generate => {
+                ids.push(m.start);
+                self.encode_into("assistant", &mut ids);
+            }
+            Ending::Answer => {
+                ids.push(m.start);
+                self.encode_into("assistant to=user", &mut ids);
+                ids.push(m.message);
+            }
+            Ending::Call(name) => {
+                ids.push(m.start);
+                self.encode_into(&format!("assistant to={}", esc_header(name)), &mut ids);
+                ids.push(m.message);
+                self.encode_into(
+                    &format!(
+                        "<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+                        esc_attr(name)
+                    ),
+                    &mut ids,
+                );
+            }
+            Ending::AnyCall => {
+                ids.push(m.start);
+                self.encode_into("assistant to=", &mut ids);
+            }
+            Ending::Bare | Ending::Continue => {}
         }
 
         Ok(Rendered {

@@ -19,8 +19,8 @@ pub mod target;
 pub mod tune;
 
 pub use catalog::{
-    KernelUnit, MISTRAL5_KERNELS, emit_mistral5_metal_source, plan_units,
-    synthesize_generic_dense_programs,
+    KernelUnit, MISTRAL5_KERNELS, MUSE_GLIMMER_KERNELS, emit_mistral5_metal_source,
+    emit_muse_glimmer_metal_source, plan_units, synthesize_generic_dense_programs,
 };
 pub use emit::{
     EmittedUnit, MetalAotBundle, build_metal_aot, compile_metal_library, compile_vulkan_spirv,
@@ -30,7 +30,7 @@ pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitC
 pub use nvrtc::{CudaJitCompiler, ENV_JIT_COMPILER, ENV_NVRTC_PATH, nvrtc_version};
 pub use profile::{
     ENV_KERNEL_PROFILE, GenericDenseProfile, Inkling2Profile, Mistral5Profile, ModelKernelProfile,
-    Qwen4ExpertKind, Qwen4Profile,
+    MuseGlimmerProfile, Qwen4ExpertKind, Qwen4Profile,
 };
 pub use target::{CpuSimd, EngineBackend, EngineTarget, cuda_arch_to_laminar, detect_nvidia_gpu};
 pub use tune::{

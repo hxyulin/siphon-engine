@@ -11,8 +11,9 @@
 
 use anyhow::{Context as _, ensure};
 use laminar_core::dsl::{
-    EpilogueOp, KernelBuilder, KernelProgram, MISTRAL5_KERNEL_NAMES, STDLIB_CUDA_MODULES,
-    TargetArch, embedded_program, emit_metal_bundle, mistral5_suite_programs,
+    EpilogueOp, KernelBuilder, KernelProgram, MISTRAL5_KERNEL_NAMES, MUSE_GLIMMER_KERNEL_NAMES,
+    STDLIB_CUDA_MODULES, TargetArch, embedded_program, emit_metal_bundle, mistral5_suite_programs,
+    muse_glimmer_suite_programs,
 };
 
 use crate::{
@@ -432,6 +433,16 @@ pub fn emit_mistral5_metal_source() -> anyhow::Result<String> {
     emit_metal_bundle(&programs).context("emitting Mistral 5 MSL bundle from laminar-core")
 }
 
+/// Unified Meta Muse Glimmer 1.5 (+ DFlash-2) Metal + CUDA kernel suite (`stdlib/muse_glimmer.lam`).
+pub const MUSE_GLIMMER_KERNELS: &[&str] = MUSE_GLIMMER_KERNEL_NAMES;
+
+/// Emits the complete MSL 3.1 kernel bundle for Meta Muse Glimmer 1.5 (+ DFlash-2) directly from
+/// Laminar's embedded `stdlib/muse_glimmer.lam`.
+pub fn emit_muse_glimmer_metal_source() -> anyhow::Result<String> {
+    let programs = muse_glimmer_suite_programs();
+    emit_metal_bundle(&programs).context("emitting Muse Glimmer MSL bundle from laminar-core")
+}
+
 /// One logical compilation unit planned for a backend target.
 #[derive(Clone, Debug)]
 pub enum KernelUnit {
@@ -510,6 +521,7 @@ fn plan_cuda_units(
                 bundle_unit("qwen4_qsa", QWEN4_QSA_KERNELS)?,
                 bundle_unit("qwen4_wave3a", QWEN4_WAVE3A_KERNELS)?,
                 bundle_unit("mistral5", MISTRAL5_KERNELS)?,
+                bundle_unit("muse_glimmer", MUSE_GLIMMER_KERNELS)?,
             ];
             for &stem in STDLIB_CUDA_MODULES {
                 units.push(KernelUnit::StdlibCudaModule {
@@ -555,6 +567,9 @@ fn plan_cuda_units(
             Ok(units)
         }
         ModelKernelProfile::Mistral5(_) => Ok(vec![bundle_unit("mistral5", MISTRAL5_KERNELS)?]),
+        ModelKernelProfile::MuseGlimmer(_) => {
+            Ok(vec![bundle_unit("muse_glimmer", MUSE_GLIMMER_KERNELS)?])
+        }
         ModelKernelProfile::GenericDense(dense) => {
             let programs = synthesize_generic_dense_programs(dense, arch)?;
             Ok(vec![KernelUnit::Programs {
@@ -574,9 +589,13 @@ fn plan_metal_units(
             bundle_unit("qwen4_metal", QWEN4_METAL_KERNELS)?,
             bundle_unit("metal_decode", METAL_DECODE_KERNELS)?,
             bundle_unit("mistral5", MISTRAL5_KERNELS)?,
+            bundle_unit("muse_glimmer", MUSE_GLIMMER_KERNELS)?,
         ]),
         ModelKernelProfile::Qwen4(_) => Ok(vec![bundle_unit("qwen4_metal", QWEN4_METAL_KERNELS)?]),
         ModelKernelProfile::Mistral5(_) => Ok(vec![bundle_unit("mistral5", MISTRAL5_KERNELS)?]),
+        ModelKernelProfile::MuseGlimmer(_) => {
+            Ok(vec![bundle_unit("muse_glimmer", MUSE_GLIMMER_KERNELS)?])
+        }
         ModelKernelProfile::Inkling2(ink) => {
             let programs = synthesize_inkling2_portable_programs(ink, arch)?;
             Ok(vec![KernelUnit::Programs {
@@ -635,6 +654,22 @@ fn plan_portable_units(
                 rope_theta: 1_000_000.0,
                 weight_enc: laminar_core::dsl::QuantEncoding::Fp8E4m3,
                 kv_enc: laminar_core::dsl::QuantEncoding::F16,
+            },
+            arch,
+        )?,
+        ModelKernelProfile::MuseGlimmer(mg) => synthesize_generic_dense_programs(
+            &GenericDenseProfile {
+                arch_tag: "muse_glimmer".to_owned(),
+                hidden_size: mg.hidden_size,
+                intermediate_size: mg.intermediate_size,
+                head_dim: 128,
+                num_q_heads: 32,
+                num_kv_heads: 2,
+                rms_norm_eps: mg.rms_norm_eps,
+                one_plus_weight: true,
+                rope_theta: 500_000.0,
+                weight_enc: laminar_core::dsl::QuantEncoding::Nvfp4,
+                kv_enc: laminar_core::dsl::QuantEncoding::Nvfp4,
             },
             arch,
         )?,
